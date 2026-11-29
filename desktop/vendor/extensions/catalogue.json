@@ -1,0 +1,16 @@
+[
+  {
+    "id": "google-qr-sms-helper",
+    "name": "Google QR 短信验证助手",
+    "summary": {
+      "en": "Switches Google's mandatory cross-device QR code verification back to standard 6-digit SMS verification on desktop browsers.",
+      "ru": "Переключает обязательную QR-верификацию Google обратно на ввод 6-значного SMS-кода.",
+      "zh": "将 Google 扫码验证一键降级回传统的 6 位短信验证码。"
+    },
+    "category": "Authentication",
+    "homepage": "https://github.com/havenicec/google-qr-sms-helper",
+    "licence": "MIT",
+    "added_by": "havenicec",
+    "added_on": "2026-11-29"
+  }
+]

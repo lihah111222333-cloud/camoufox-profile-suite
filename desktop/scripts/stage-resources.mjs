@@ -84,6 +84,12 @@ if (fs.existsSync(vendorNetd)) {
     }
 }
 
+// Staged extensions (such as google-qr-sms-helper)
+const vendorExtensions = path.join(desktopDir, 'vendor', 'extensions');
+if (fs.existsSync(vendorExtensions)) {
+    copyDir(vendorExtensions, path.join(stageRoot, 'desktop', 'vendor', 'extensions'));
+}
+
 // Pure Node.js Camoufox engine, device presets, hardware SKU models, utils & diagnostics
 copyDir(path.join(repoRoot, 'src', 'camoufox'), path.join(stageRoot, 'src', 'camoufox'));
 copyDir(path.join(repoRoot, 'src', 'utils'), path.join(stageRoot, 'src', 'utils'));

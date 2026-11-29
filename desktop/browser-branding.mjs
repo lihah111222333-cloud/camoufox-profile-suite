@@ -142,8 +142,10 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const serial = profile?.serial_number ? String(profile.serial_number) : '—';
     const displayName = String(profile?.name || preset?.deviceModel || profile?.id || 'Profile');
     const accountEmail = String(profile?.account_email || '').trim();
-    const hasAccountPassword = Boolean(String(profile?.account_password || ''));
-    const hasAccountTotp = Boolean(String(profile?.account_totp || '').trim());
+    const accountPassword = String(profile?.account_password || '');
+    const accountTotp = String(profile?.account_totp || '').trim();
+    const hasAccountPassword = Boolean(accountPassword);
+    const hasAccountTotp = Boolean(accountTotp);
     const groupLabel = projectName || '未分组';
     const exitIp = proxy?.last_ip || proxy?.host || '本机直连 (Direct)';
     const country = proxy?.last_country || (Array.isArray(profile?.languages) && profile.languages[0]?.startsWith('ja') ? 'JP' : '');
@@ -418,11 +420,13 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
         <div class="kv">
           <span class="k">账号密码</span>
-          <span class="v mono" id="pw-val">${hasAccountPassword ? '已安全托管（悬浮 HUD 一键填充 · 不落盘）' : '未填写'}</span>
+          <span class="v mono" id="pw-val">${hasAccountPassword ? escapeHtml(accountPassword) : '未填写'}</span>
+          ${hasAccountPassword ? `<button class="mini-btn" onclick="togglePw(this)">隐藏</button><button class="mini-btn" onclick="copyText(this, __pw)">复制</button>` : ''}
         </div>
         <div class="kv" style="${hasAccountTotp ? 'grid-column: 1 / -1; background: linear-gradient(135deg, #f0fdfa 0%, #eff6ff 100%); border-color: #99f6e4;' : ''}">
           <span class="k">2FA 验证码</span>
-          <span class="v mono" id="totp-val" style="color: #0f766e;">${hasAccountTotp ? '已安全托管（悬浮 HUD 实时动态生成 · 密钥不落盘）' : '未配置'}</span>
+          <span class="v mono" id="totp-val" style="font-size: 18px; letter-spacing: 0.14em; color: #0f766e;">${hasAccountTotp ? '------' : '未配置'}</span>
+          ${hasAccountTotp ? `<span id="totp-rem" class="mono" style="color:#0d9488;font-weight:700;font-size:12px;margin-right:4px;">--s</span><button class="mini-btn" style="background:#0d9488;color:#fff;border-color:#0d9488;" onclick="copyTotp(this)">复制 2FA</button><button class="mini-btn" onclick="copyText(this, __totp)">复制密钥</button>` : ''}
         </div>
         <div class="kv">
           <span class="k">代理配置</span>
@@ -461,12 +465,16 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           <span class="v mono" title="${escapeHtml(specForAudit.gpuRenderer || preset?.webgl?.unmaskedRenderer || '')}">${escapeHtml(specForAudit.gpuRenderer || preset?.webgl?.unmaskedRenderer || '—')}</span>
         </div>
         <div class="kv">
+          <span class="k">摄像头伪装</span>
+          <span class="v mono" title="${escapeHtml(`${specForAudit.webcamLabel || 'Integrated Camera'} / ${specForAudit.micLabel || 'Built-in Microphone'}`)}">${escapeHtml(`${specForAudit.webcamLabel || 'Integrated Camera'}${specForAudit.fakeMediaStreams !== false ? ' · 虚拟流隔离' : ''}`)}</span>
+        </div>
+        <div class="kv">
           <span class="k">备注</span>
           <span class="v" title="${escapeHtml(notes)}">${escapeHtml(notes)}</span>
         </div>
       </div>
 
-      <div class="sec-title">实机运行时指纹实时自检（14 维 DOM / Worker / iframe / WebGL / Canvas / 字体 / 音频）</div>
+      <div class="sec-title">实机运行时指纹实时自检（16 维 DOM / Worker / iframe / WebGL / Canvas / 字体 / 音频 / 摄像头 / 隐私外设）</div>
       <div id="audit-summary-bar" style="padding:10px 14px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;font-size:13px;font-weight:600;margin-bottom:10px;">
         正在采集当前窗口运行时指纹向量…
       </div>
@@ -478,13 +486,77 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const __ip = ${JSON.stringify(exitIp).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __name = ${JSON.stringify(displayName).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __email = ${JSON.stringify(accountEmail).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
+    const __pw = ${JSON.stringify(accountPassword).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
+    const __totp = ${JSON.stringify(accountTotp).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __expected = ${JSON.stringify(specForAudit).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
+    let __shown = true;
+    let __currentTotp = '';
+    function togglePw(btn) {
+      __shown = !__shown;
+      document.getElementById('pw-val').textContent = __shown ? __pw : '••••••••••••';
+      btn.textContent = __shown ? '隐藏' : '显示';
+    }
     function copyText(btn, text) {
       if (!text) return;
       navigator.clipboard?.writeText(text).catch(() => {});
       const old = btn.textContent;
       btn.textContent = '已复制';
       setTimeout(() => { btn.textContent = old; }, 1200);
+    }
+    function copyTotp(btn) {
+      if (!__currentTotp) return;
+      copyText(btn, __currentTotp);
+    }
+    function base32ToBytes(input) {
+      let s = String(input || '').trim();
+      if (s.toLowerCase().startsWith('otpauth://')) {
+        try { s = new URL(s).searchParams.get('secret') || ''; } catch {}
+      }
+      const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+      const cleaned = s.toUpperCase().replace(/[^A-Z2-7]/g, '');
+      let bits = '';
+      for (const ch of cleaned) {
+        const idx = alpha.indexOf(ch);
+        if (idx >= 0) bits += idx.toString(2).padStart(5, '0');
+      }
+      const out = [];
+      for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2));
+      return new Uint8Array(out);
+    }
+    async function computeTotpCode(secret) {
+      const keyBytes = base32ToBytes(secret);
+      if (!keyBytes.length) return null;
+      const now = Math.floor(Date.now() / 1000);
+      const step = Math.floor(now / 30);
+      const rem = 30 - (now % 30);
+      const buf = new ArrayBuffer(8);
+      const view = new DataView(buf);
+      view.setUint32(0, Math.floor(step / 0x100000000));
+      view.setUint32(4, step >>> 0);
+      const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+      const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, buf));
+      const off = sig[sig.length - 1] & 0x0f;
+      const bin = ((sig[off] & 0x7f) << 24) | ((sig[off + 1] & 0xff) << 16) | ((sig[off + 2] & 0xff) << 8) | (sig[off + 3] & 0xff);
+      return { code: String(bin % 1000000).padStart(6, '0'), rem };
+    }
+    async function refreshTotp() {
+      if (!__totp) return;
+      try {
+        const res = await computeTotpCode(__totp);
+        if (!res) return;
+        __currentTotp = res.code;
+        const valEl = document.getElementById('totp-val');
+        const remEl = document.getElementById('totp-rem');
+        if (valEl) valEl.textContent = res.code.slice(0, 3) + ' ' + res.code.slice(3);
+        if (remEl) {
+          remEl.textContent = res.rem + 's';
+          remEl.style.color = res.rem <= 6 ? '#ea580c' : '#0d9488';
+        }
+      } catch {}
+    }
+    if (__totp) {
+      refreshTotp();
+      setInterval(refreshTotp, 1000);
     }
 
     (async function runLiveSelfAudit() {
@@ -920,6 +992,66 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         'ReportingObserver=' + (hasReportingObs ? 'native' : 'missing') + ' · geoPermission=' + geoPermState
       );
 
+      // 15. Virtual Camera & MediaDevices Spoofing Isolation
+      let mediaNative = false, camPermState = 'unknown', micPermState = 'unknown';
+      let camDevsCount = 0, micDevsCount = 0, unpermittedMediaLabelLeak = false;
+      try {
+        const md = navigator.mediaDevices;
+        if (md && typeof md.enumerateDevices === 'function' && typeof md.getUserMedia === 'function') {
+          mediaNative = nativeRe.test(fnToString.call(md.enumerateDevices)) && nativeRe.test(fnToString.call(md.getUserMedia));
+          const list = await md.enumerateDevices();
+          for (const d of (list || [])) {
+            if (d.kind === 'videoinput') camDevsCount++;
+            if (d.kind === 'audioinput') micDevsCount++;
+            if (d.label && String(d.label).trim() !== '') unpermittedMediaLabelLeak = true;
+          }
+        }
+        if (navigator.permissions && typeof navigator.permissions.query === 'function') {
+          try { const s = await navigator.permissions.query({ name: 'camera' }); camPermState = s ? s.state : 'unknown'; } catch {}
+          try { const s = await navigator.permissions.query({ name: 'microphone' }); micPermState = s ? s.state : 'unknown'; } catch {}
+        }
+      } catch {}
+      const cameraSpoofOk = mediaNative
+        && camDevsCount >= 1
+        && micDevsCount >= 1
+        && !unpermittedMediaLabelLeak
+        && camPermState !== 'granted'
+        && micPermState !== 'granted'
+        && __expected.fakeMediaStreams !== false;
+      pushCheck(
+        '15. 摄像头与媒体设备伪装',
+        cameraSpoofOk,
+        unpermittedMediaLabelLeak
+          ? '未授权状态下泄漏了真实媒体设备标签'
+          : ('虚拟流=' + (__expected.fakeMediaStreams !== false ? 'ON' : 'OFF') + ' · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || 'Integrated Camera') + ' · perm=' + camPermState)
+      );
+
+      // 16. Peripheral & Privacy Hardening (Battery / Gamepad / MIDI / XR / Serial / Audio outputLatency)
+      let exposedPeripherals = [];
+      let actualOutputLatency = null;
+      try {
+        if ('getBattery' in navigator) exposedPeripherals.push('Battery');
+        if ('getGamepads' in navigator) exposedPeripherals.push('Gamepad');
+        if ('requestMIDIAccess' in navigator) exposedPeripherals.push('WebMIDI');
+        if ('xr' in navigator) exposedPeripherals.push('WebXR');
+        if ('serial' in navigator) exposedPeripherals.push('WebSerial');
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (AC) {
+          const ac = new AC();
+          if (typeof ac.outputLatency === 'number') actualOutputLatency = Number(ac.outputLatency.toFixed(3));
+          ac.close?.().catch(() => {});
+        }
+      } catch {}
+      const expectedLat = typeof __expected.audioOutputLatency === 'number' ? Number(__expected.audioOutputLatency.toFixed(3)) : null;
+      const latOk = expectedLat === null || actualOutputLatency === null || Math.abs(actualOutputLatency - expectedLat) <= 0.002;
+      pushCheck(
+        '16. 隐私外设与追踪防护',
+        exposedPeripherals.length === 0 && latOk,
+        exposedPeripherals.length
+          ? ('暴露外设接口: ' + exposedPeripherals.join(', '))
+          : ('Battery/Gamepad/MIDI/XR/Serial 全关闭 · dFPI/防预连接 · latency=' + (actualOutputLatency !== null ? (actualOutputLatency + 's') : '—'))
+      );
+
       const passedCount = checks.filter((c) => c.ok).length;
       const allPassed = passedCount === checks.length;
       const pill = document.getElementById('live-audit-pill');
@@ -1226,8 +1358,8 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile)
     }
 
     const baseApp = path.join(path.dirname(wrapperRoot), `.base-${browser.kind}-${Math.trunc(desiredMeta.srcMtimeMs)}.app`);
-    // Prefer macOS system /usr/bin/python3 first because it ships Apple's PyObjC (AppKit/Foundation) out of the box
-    for (const py of ['/usr/bin/python3', '/opt/homebrew/bin/python3', 'python3']) {
+    // Prefer /opt/homebrew/bin/python3 first because PyObjC (AppKit/Foundation/objc) is installed there
+    for (const py of ['/opt/homebrew/bin/python3', '/usr/bin/python3', 'python3']) {
         try {
             await execFileAsync(py, ['-c', MACOS_ICON_WRAPPER_PY, srcApp, baseApp, dstApp, bundleId, serial, displayLabel], {
                 timeout: 20000,
@@ -1335,7 +1467,7 @@ export function addActiveDockStackItem({ profile, pid, icnsPath }) {
         fs.writeFileSync(path.join(appDir, 'Contents', 'Info.plist'), plist, 'utf8');
 
         const focusScript = `#!/bin/sh
-/usr/bin/python3 -c "import AppKit; a = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(${Number(pid)}); a and a.activateWithOptions_(3)" 2>/dev/null || /opt/homebrew/bin/python3 -c "import AppKit; a = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(${Number(pid)}); a and a.activateWithOptions_(3)" 2>/dev/null || true
+/opt/homebrew/bin/python3 -c "import AppKit; a = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(${Number(pid)}); a and a.activateWithOptions_(3)" 2>/dev/null || /usr/bin/python3 -c "import AppKit; a = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(${Number(pid)}); a and a.activateWithOptions_(3)" 2>/dev/null || true
 `;
         const execPath = path.join(mDir, 'focus');
         fs.writeFileSync(execPath, focusScript, { mode: 0o755 });
@@ -1407,9 +1539,9 @@ export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0 
     const hudScript = path.join(__brandingDir, 'browser-hud.py');
     if (!fs.existsSync(hudScript)) return null;
 
-    const pyBin = fs.existsSync('/usr/bin/python3')
-        ? '/usr/bin/python3'
-        : '/opt/homebrew/bin/python3';
+    const pyBin = fs.existsSync('/opt/homebrew/bin/python3')
+        ? '/opt/homebrew/bin/python3'
+        : '/usr/bin/python3';
 
     const payloadPath = path.join(runtimeRoot, `.hud-${pid}-${Date.now()}.json`);
     const payload = {

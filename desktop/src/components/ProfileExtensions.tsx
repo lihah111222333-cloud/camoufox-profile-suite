@@ -98,8 +98,75 @@ export function ProfileExtensions({ profile }: { profile: Profile }) {
   const notHere = catalogue.filter((c) => !list?.some((x) => x.id === c.id));
   const disabled = busy || open;
 
+  const hasQrHelper = list?.some((x) => x.id === "google-qr-sms-helper") ?? false;
+
+  const toggleQrHelper = async () => {
+    if (disabled) return;
+    if (hasQrHelper) {
+      setBusy(true);
+      setError(null);
+      setNote(null);
+      try {
+        await api.removeExtension(profile.id, "google-qr-sms-helper");
+        setNote("已为该环境停用 Google QR 降级助手。");
+        await reload();
+      } catch (e) {
+        setError(say(e));
+      } finally {
+        setBusy(false);
+      }
+    } else {
+      await fromStore("google-qr-sms-helper", "Google QR 自动降级短信助手");
+    }
+  };
+
   return (
     <>
+      <div className="field">
+        <label>常用增强功能</label>
+        <div
+          style={{
+            background: "var(--bg-card, rgba(255,255,255,0.03))",
+            border: "1px solid var(--border, rgba(255,255,255,0.08))",
+            borderRadius: 8,
+            padding: "12px 14px",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12
+          }}
+        >
+          <div>
+            <div style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+              <span>⚡ Google QR 扫码降级短信助手</span>
+              <span
+                className="muted small"
+                style={{
+                  fontSize: 11,
+                  background: "rgba(26,115,232,0.15)",
+                  color: "#8ab4f8",
+                  padding: "1px 6px",
+                  borderRadius: 4
+                }}
+              >
+                v1.1
+              </span>
+            </div>
+            <div className="muted small" style={{ marginTop: 4, lineHeight: 1.4 }}>
+              遇到 Google 跨设备扫码验证时，自动识别二维码并降级为 6 位短信验证码。
+            </div>
+          </div>
+          <button
+            className={hasQrHelper ? "ghost" : "primary"}
+            disabled={disabled}
+            onClick={toggleQrHelper}
+            style={{ whiteSpace: "nowrap", minWidth: 92 }}
+          >
+            {hasQrHelper ? "✓ 已开启 (停用)" : "+ 手动开启"}
+          </button>
+        </div>
+      </div>
+
       <div className="field">
         <label>{t("pe.installed")}</label>
         <div>

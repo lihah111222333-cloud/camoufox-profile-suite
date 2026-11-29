@@ -78,6 +78,28 @@ export function Extensions({
     }
   };
 
+  const hasQrHelper = list?.some((x) => x.id === "google-qr-sms-helper") ?? false;
+
+  const toggleQrHelper = async () => {
+    setBusy(true);
+    setError(null);
+    setNote(null);
+    try {
+      if (hasQrHelper) {
+        await api.removeExtension(profile.id, "google-qr-sms-helper");
+        setNote("已为该环境停用 Google QR 降级助手。");
+      } else {
+        await api.installExtensionFromStore([profile.id], "google-qr-sms-helper");
+        setNote("已为该环境启用 Google QR 降级助手。");
+      }
+      await reload();
+    } catch (e) {
+      setError(say(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   return (
     <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal" style={{ height: "auto", maxHeight: "88vh" }} role="dialog" aria-modal="true">
@@ -86,6 +108,51 @@ export function Extensions({
         </div>
 
         <div className="form" style={{ paddingTop: "var(--s-5)", overflowY: "auto" }}>
+          <div className="field">
+            <label>快速功能开关</label>
+            <div
+              style={{
+                background: "var(--bg-card, rgba(255,255,255,0.03))",
+                border: "1px solid var(--border, rgba(255,255,255,0.08))",
+                borderRadius: 8,
+                padding: "12px 14px",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 12
+              }}
+            >
+              <div>
+                <div style={{ fontWeight: 600, fontSize: 13, display: "flex", alignItems: "center", gap: 6 }}>
+                  <span>⚡ Google QR 扫码降级短信助手</span>
+                  <span
+                    className="muted small"
+                    style={{
+                      fontSize: 11,
+                      background: "rgba(26,115,232,0.15)",
+                      color: "#8ab4f8",
+                      padding: "1px 6px",
+                      borderRadius: 4
+                    }}
+                  >
+                    v1.1
+                  </span>
+                </div>
+                <div className="muted small" style={{ marginTop: 4, lineHeight: 1.4 }}>
+                  遇到 Google 跨设备扫码验证时，自动识别二维码并降级为 6 位短信验证码。
+                </div>
+              </div>
+              <button
+                className={hasQrHelper ? "ghost" : "primary"}
+                disabled={busy}
+                onClick={toggleQrHelper}
+                style={{ whiteSpace: "nowrap", minWidth: 92 }}
+              >
+                {hasQrHelper ? "✓ 已开启 (停用)" : "+ 手动开启"}
+              </button>
+            </div>
+          </div>
+
           <div className="field">
             <label>{t("ext.installedHeading")}</label>
             <div>

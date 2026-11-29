@@ -260,8 +260,20 @@ export function linkXfrpcNetd({
         return { linked: false, reason: 'xfrpc-ios-not-found', vendorDir };
     }
 
-    const coreRebuilt = buildCoreHostIfNeeded(xfrpcDir, { rebuild, quiet });
-    const dohResult = buildNexusDohIfNeeded(xfrpcDir, { rebuild, quiet });
+    let coreRebuilt = false;
+    try {
+        coreRebuilt = buildCoreHostIfNeeded(xfrpcDir, { rebuild, quiet });
+    } catch (err) {
+        if (strict) throw err;
+        if (!quiet) console.warn(`[xfrpc-link] Rebuilding xfrpc-ios failed, using existing artifacts: ${err.message}`);
+    }
+    let dohResult = { built: false, present: false, outputPath: null };
+    try {
+        dohResult = buildNexusDohIfNeeded(xfrpcDir, { rebuild, quiet });
+    } catch (err) {
+        if (strict) throw err;
+        if (!quiet) console.warn(`[xfrpc-link] Rebuilding nexus-doh failed, using existing artifacts: ${err.message}`);
+    }
 
     const distHost = path.join(xfrpcDir, 'dist-host');
     const dstPluginsDir = path.join(vendorDir, 'plugins');
