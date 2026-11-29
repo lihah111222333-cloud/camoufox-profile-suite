@@ -1,38 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useI18n, type Key } from "./i18n";
 import { api, ApiError, type LocalProxy, type Me, type MirrorStatus, type Profile, type Project, type Shell, type SuiteOverview, type SuitePreset, type UpdateProgress, type WarmProgress, type Farm } from "./api";
 import { SuiteSummaryBar } from "./components/donut/SuiteSummaryBar";
-import { SuiteLabView, type LabTab } from "./components/donut/SuiteLabView";
-import { ApiCliView } from "./components/donut/ApiCliView";
-import { Login } from "./components/Login";
-import { ProfileDialog } from "./components/ProfileDialog";
-import { BulkProfiles } from "./components/BulkProfiles";
-import { Cookies } from "./components/Cookies";
-import { Extensions } from "./components/Extensions";
+import type { LabTab } from "./components/donut/SuiteLabView";
 import { RecoveryBanners } from "./components/RecoveryKey";
-import { NetworkReport } from "./components/NetworkReport";
-import { BookmarksView } from "./components/BookmarksView";
-import { ExtensionsView } from "./components/ExtensionsView";
-import { AssistantsView } from "./components/AssistantsView";
-import { WarmDialog } from "./components/WarmDialog";
 import { useAsk } from "./components/Ask";
-import { CommandPalette, type Command } from "./components/CommandPalette";
+import type { Command } from "./components/CommandPalette";
 import { ProfileTable, isOpenHere } from "./components/ProfileTable";
-import { Proxies } from "./components/Proxies";
-import { Trash } from "./components/Trash";
-import { Users } from "./components/Users";
-import { ServerSetup } from "./components/ServerSetup";
-import { Enrol } from "./components/Enrol";
-import { Signup } from "./components/Signup";
-import { Settings } from "./components/Settings";
 import { Sidebar, type View } from "./components/Sidebar";
-import { ShareDialog } from "./components/ShareDialog";
-import { CsvImport } from "./components/CsvImport";
-import { AntidetectImport } from "./components/AntidetectImport";
-import { AccountImportModal } from "./components/AccountImportModal";
 import { IconButton } from "./components/Icon";
 import { useTheme } from "./theme";
 import { exitSharing } from "./consistency";
@@ -41,6 +19,31 @@ import { isSuggested, setStage as saveStage } from "./status";
 import { Select } from "./components/Select";
 import { OUR_SERVERS, versionNewer } from "./defaults";
 import { proxyActionKey, type ProxyAction } from "./proxyAction";
+
+const SuiteLabView = lazy(() => import("./components/donut/SuiteLabView").then((m) => ({ default: m.SuiteLabView })));
+const ApiCliView = lazy(() => import("./components/donut/ApiCliView").then((m) => ({ default: m.ApiCliView })));
+const Login = lazy(() => import("./components/Login").then((m) => ({ default: m.Login })));
+const ProfileDialog = lazy(() => import("./components/ProfileDialog").then((m) => ({ default: m.ProfileDialog })));
+const BulkProfiles = lazy(() => import("./components/BulkProfiles").then((m) => ({ default: m.BulkProfiles })));
+const Cookies = lazy(() => import("./components/Cookies").then((m) => ({ default: m.Cookies })));
+const Extensions = lazy(() => import("./components/Extensions").then((m) => ({ default: m.Extensions })));
+const NetworkReport = lazy(() => import("./components/NetworkReport").then((m) => ({ default: m.NetworkReport })));
+const BookmarksView = lazy(() => import("./components/BookmarksView").then((m) => ({ default: m.BookmarksView })));
+const ExtensionsView = lazy(() => import("./components/ExtensionsView").then((m) => ({ default: m.ExtensionsView })));
+const AssistantsView = lazy(() => import("./components/AssistantsView").then((m) => ({ default: m.AssistantsView })));
+const WarmDialog = lazy(() => import("./components/WarmDialog").then((m) => ({ default: m.WarmDialog })));
+const CommandPalette = lazy(() => import("./components/CommandPalette").then((m) => ({ default: m.CommandPalette })));
+const Proxies = lazy(() => import("./components/Proxies").then((m) => ({ default: m.Proxies })));
+const Trash = lazy(() => import("./components/Trash").then((m) => ({ default: m.Trash })));
+const Users = lazy(() => import("./components/Users").then((m) => ({ default: m.Users })));
+const ServerSetup = lazy(() => import("./components/ServerSetup").then((m) => ({ default: m.ServerSetup })));
+const Enrol = lazy(() => import("./components/Enrol").then((m) => ({ default: m.Enrol })));
+const Signup = lazy(() => import("./components/Signup").then((m) => ({ default: m.Signup })));
+const Settings = lazy(() => import("./components/Settings").then((m) => ({ default: m.Settings })));
+const ShareDialog = lazy(() => import("./components/ShareDialog").then((m) => ({ default: m.ShareDialog })));
+const CsvImport = lazy(() => import("./components/CsvImport").then((m) => ({ default: m.CsvImport })));
+const AntidetectImport = lazy(() => import("./components/AntidetectImport").then((m) => ({ default: m.AntidetectImport })));
+const AccountImportModal = lazy(() => import("./components/AccountImportModal").then((m) => ({ default: m.AccountImportModal })));
 
 /** What the browser build the agent asks for changes, for the bar that offers
  *  it. One sentence for every build told a Mac being offered 0.3.8 about a
@@ -183,9 +186,10 @@ export function App() {
   const [warmFor, setWarmFor] = useState<Profile[] | null>(null);
   const [warm, setWarm] = useState<WarmProgress[]>([]);
   useEffect(() => {
-    if (!shell?.agent_ready) return;
+    if (!shell?.agent_ready || shell.mode === "local") return;
     let stop = false;
     const tick = async () => {
+      if (document.visibilityState === "hidden") return;
       try {
         const s = await api.warmStatus();
         if (!stop) setWarm(s);
@@ -199,7 +203,7 @@ export function App() {
       stop = true;
       clearInterval(h);
     };
-  }, [shell?.agent_ready]);
+  }, [shell?.agent_ready, shell?.mode]);
   // Farming plans (agent/src/farm.rs). The agent starts local sessions on
   // its own; a team one needs this window -- the lock and the keys are here --
   // so while it is open it claims the due ones and starts them the way the
@@ -208,9 +212,10 @@ export function App() {
   const profilesNow = useRef<Profile[]>([]);
   profilesNow.current = profiles;
   useEffect(() => {
-    if (!shell?.agent_ready) return;
+    if (!shell?.agent_ready || shell.mode === "local") return;
     let stop = false;
     const tick = async () => {
+      if (document.visibilityState === "hidden") return;
       try {
         for (const d of await api.farmDue()) {
           let plan;
@@ -256,15 +261,16 @@ export function App() {
       stop = true;
       clearInterval(h);
     };
-  }, [shell?.agent_ready]);
+  }, [shell?.agent_ready, shell?.mode]);
   const refreshFarms = async () => {
     const list = await api.farmList();
     setFarms(list.farms.length > 0 ? list : null);
   };
   useEffect(() => {
-    if (!shell?.agent_ready) return;
+    if (!shell?.agent_ready || shell.mode === "local") return;
     let stop = false;
     const tick = async () => {
+      if (document.visibilityState === "hidden") return;
       try {
         const s = await api.mirrorStatus();
         if (!stop) setMirror(s.active ? s : null);
@@ -278,7 +284,7 @@ export function App() {
       stop = true;
       clearInterval(h);
     };
-  }, [shell?.agent_ready]);
+  }, [shell?.agent_ready, shell?.mode]);
   const [view, setView] = useState<View>("profiles");
   const [labTab, setLabTab] = useState<LabTab>("coherence");
   const [suiteOverview, setSuiteOverview] = useState<SuiteOverview | null>(null);
@@ -358,6 +364,7 @@ export function App() {
       // they had to make. A project that disappears while selected drops the
       // filter rather than jumping to another one.
       setActive((current) => (current ? (list.find((p) => p.id === current.id) ?? null) : null));
+      void api.personas().then((ps) => setPersonaIds(new Set(ps.map((x) => x.id))), () => {});
       // Identity only exists with a server.
       setMe(local ? null : await api.me());
     } catch (e) {
@@ -376,45 +383,30 @@ export function App() {
   // the old value and would ask the server for a project that no longer
   // exists — which answers 404, and 404 renders as "not found, or you no
   // longer have access" next to a delete that in fact worked.
-  const refreshProfiles = useCallback(async (scope?: string | null) => {
+  const lastOverviewFetchRef = useRef(0);
+  const refreshProfiles = useCallback(async (scope?: string | null, forceOverview = false) => {
     if (!ready) {
       setProfiles([]);
       return;
     }
     try {
-      // Projects come along, because their counts change whenever a profile is
-      // created, deleted or restored — including from another window or from
-      // the agent directly. Refreshing only the rows left the sidebar showing a
-      // number the table contradicted.
-      // No project selected means every profile on this machine. That is the
-      // Profiles view: the master list an operator actually works from, with a
-      // project as a filter over it rather than the only way in.
       const [rows, list, current] = await Promise.all([
         api.profiles(
           scope === undefined ? active?.id : (scope ?? undefined),
-          // Which side the chosen folder is on. A local folder's contents come
-          // from the agent; asking the server about it returns "not found"
-          // about a project it has never heard of.
           scope === undefined ? active?.origin : projects.find((p) => p.id === scope)?.origin,
         ),
         api.projects(),
-        // The shell too, on every poll rather than only at startup.
-        //
-        // shell_state is what restarts the agent if it died, and it was called
-        // once, on mount. So an agent that stopped while the app was open — a
-        // crash, a machine waking from sleep — left the warning on screen for
-        // ever and every persona list, launch and proxy call failing, with
-        // nothing trying to fix it.
         api.shell(),
       ]);
       setProfiles(rows);
       setProjects(list);
       setShell(current);
-      // Not awaited with the rows: a failure here costs the verdicts, not
-      // the list.
-      void api.personas().then((ps) => setPersonaIds(new Set(ps.map((x) => x.id))), () => {});
       void api.proxies().then(setProxyList, () => {});
-      void api.suiteOverview().then(setSuiteOverview, () => {});
+      const now = Date.now();
+      if (forceOverview || now - lastOverviewFetchRef.current >= 15_000) {
+        lastOverviewFetchRef.current = now;
+        void api.suiteOverview().then(setSuiteOverview, () => {});
+      }
       // A launch notice outlives its launch by exactly one poll.
       //
       // Here rather than in the Close button, because the browser is closed
@@ -455,13 +447,22 @@ export function App() {
   }, [active, ready, me?.user_id]);
 
   useEffect(() => {
-    void refreshProfiles();
-    // A browser can be closed from its own window, and in team mode a colleague
-    // can take or release a lock. Either way the table has to notice without
-    // being asked, or "is this open?" becomes a chat message — the problem the
-    // column exists to remove.
-    const timer = setInterval(() => void refreshProfiles(), 5_000);
-    return () => clearInterval(timer);
+    void refreshProfiles(undefined, true);
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "hidden") {
+        void refreshProfiles();
+      }
+    }, 5_000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") {
+        void refreshProfiles(undefined, true);
+      }
+    };
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, [refreshProfiles]);
 
   if (fatal) {
@@ -482,72 +483,76 @@ export function App() {
 
   if (signingUp) {
     return (
-      <Signup
-        version={shell.version}
-        onDone={() => {
-          setSigningUp(false);
-          void api.shell().then(setShell);
-        }}
-        onCancel={() => setSigningUp(false)}
-        serverUrl={shell.server_url}
-      />
+      <Suspense fallback={<div className="splash">Fury</div>}>
+        <Signup
+          version={shell.version}
+          onDone={() => {
+            setSigningUp(false);
+            void api.shell().then(setShell);
+          }}
+          onCancel={() => setSigningUp(false)}
+          serverUrl={shell.server_url}
+        />
+      </Suspense>
     );
   }
 
   if (enrolling) {
     return (
-      <Enrol
-        version={shell.version}
-        onDone={() => {
-          setEnrolling(false);
-          void api.shell().then(setShell);
-        }}
-        onCancel={() => setEnrolling(false)}
-        serverUrl={shell.server_url}
-      />
+      <Suspense fallback={<div className="splash">Fury</div>}>
+        <Enrol
+          version={shell.version}
+          onDone={() => {
+            setEnrolling(false);
+            void api.shell().then(setShell);
+          }}
+          onCancel={() => setEnrolling(false)}
+          serverUrl={shell.server_url}
+        />
+      </Suspense>
     );
   }
 
   if (!local && !shell.signed_in) {
-    return shell.server_url ? (
-      <Login
-        version={shell.version}
-        onSuccess={() => void api.shell().then(setShell)}
-        onEnrol={() => setEnrolling(true)}
-        onSignup={() => setSigningUp(true)}
-        onLocal={() => void api.shell().then(setShell)}
-        lastEmail={shell.last_email}
-      />
-    ) : (
-      <ServerSetup
-        version={shell.version}
-        onDone={setShell}
-        onSignup={() => setSigningUp(true)}
-        onEnrol={() => setEnrolling(true)}
-        onLocal={() => void api.shell().then(setShell)}
-        lastServer={shell.last_server}
-        lastEmail={shell.last_email}
-      />
+    return (
+      <Suspense fallback={<div className="splash">Fury</div>}>
+        {shell.server_url ? (
+          <Login
+            version={shell.version}
+            onSuccess={() => void api.shell().then(setShell)}
+            onEnrol={() => setEnrolling(true)}
+            onSignup={() => setSigningUp(true)}
+            onLocal={() => void api.shell().then(setShell)}
+            lastEmail={shell.last_email}
+          />
+        ) : (
+          <ServerSetup
+            version={shell.version}
+            onDone={setShell}
+            onSignup={() => setSigningUp(true)}
+            onEnrol={() => setEnrolling(true)}
+            onLocal={() => void api.shell().then(setShell)}
+            lastServer={shell.last_server}
+            lastEmail={shell.last_email}
+          />
+        )}
+      </Suspense>
     );
   }
 
-  // Signed in and holding nothing that can open a profile.
-  //
-  // With the key remembered — the default — this does not happen: it comes
-  // back from the keychain with the session. It is reached by someone who
-  // turned that off, and by a member who has not been handed the key yet, and
-  // for the second the password is not the answer. Both are told which.
   if (!local && !shell.org_key_ready) {
     return (
-      <Login
-        version={shell.version}
-        onSuccess={() => void api.shell().then(setShell)}
-        onEnrol={() => setEnrolling(true)}
-        onSignup={() => setSigningUp(true)}
-        onLocal={() => void api.shell().then(setShell)}
-        unlockFor={shell.last_email}
-        awaitingKey={shell.awaiting_key}
-      />
+      <Suspense fallback={<div className="splash">Fury</div>}>
+        <Login
+          version={shell.version}
+          onSuccess={() => void api.shell().then(setShell)}
+          onEnrol={() => setEnrolling(true)}
+          onSignup={() => setSigningUp(true)}
+          onLocal={() => void api.shell().then(setShell)}
+          unlockFor={shell.last_email}
+          awaitingKey={shell.awaiting_key}
+        />
+      </Suspense>
     );
   }
 
@@ -1841,6 +1846,7 @@ export function App() {
         {/* No project selected is not the same as a project with no profiles,
             and saying the latter to someone who has been granted nothing sends
             them looking for a profile list that was never theirs. */}
+        <Suspense fallback={null}>
         {view === "suiteLab" && (
           <SuiteLabView
             isZh={isZh}
@@ -2139,6 +2145,7 @@ export function App() {
             onClose={() => setExtFor(null)}
           />
         )}
+        </Suspense>
       </main>
     </div>
   );

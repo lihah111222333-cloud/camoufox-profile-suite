@@ -15,7 +15,9 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import time
+import urllib.request
 
 import AppKit
 import Foundation
@@ -101,6 +103,8 @@ class HudController(Foundation.NSObject):
             return None
         self.payload = payload
         self.target_pid = int(payload.get("pid") or 0)
+        self.profile_id = str(payload.get("profile_id") or "").strip()
+        self.rpc_port = int(payload.get("rpc_port") or 0)
         self.serial = str(payload.get("serial") or "•")
         self.email = str(payload.get("email") or "").strip()
         self.password = str(payload.get("password") or "")
@@ -109,7 +113,11 @@ class HudController(Foundation.NSObject):
         self.dismissed = False
         self.flash_until = 0.0
         self.flash_text = ""
+        self.translate_busy = False
+        self.translate_flash_until = 0.0
+        self.translate_flash_text = ""
         self.panel = None
+        self.translate_btn = None
         self.totp_btn = None
         self.status_lbl = None
         self._build_panel()
@@ -171,6 +179,11 @@ class HudController(Foundation.NSObject):
         badge.layer().setCornerRadius_(11.0)
         controls.append(badge)
         x += badge_w + 8
+
+        if self.rpc_port > 0 and self.profile_id:
+            self.translate_btn = self._make_btn("🌐 译中文", x, 6, 76, 26, "onTranslateZh:", (0.11, 0.45, 0.86, 0.94))
+            controls.append(self.translate_btn)
+            x += 82
 
         if self.email:
             btn_email = self._make_btn("⚡ 填账号", x, 6, 70, 26, "onFillEmail:", (0.15, 0.39, 0.92, 0.92))
@@ -248,7 +261,20 @@ class HudController(Foundation.NSObject):
         self._refresh_totp()
 
     @objc.python_method
+    def _refresh_translate_btn(self):
+        if not self.translate_btn:
+            return
+        if self.translate_busy:
+            self._set_btn_text(self.translate_btn, "⏳ 翻译中", (0.96, 0.92, 0.55, 1.0), 11.2, False)
+            return
+        if time.time() < self.translate_flash_until and self.translate_flash_text:
+            self._set_btn_text(self.translate_btn, self.translate_flash_text, (0.68, 0.99, 0.85, 1.0), 11.2, False)
+            return
+        self._set_btn_text(self.translate_btn, "🌐 译中文", (1.0, 1.0, 1.0, 0.96), 11.5, False)
+
+    @objc.python_method
     def _refresh_totp(self):
+        self._refresh_translate_btn()
         if not self.totp_btn:
             return
         if time.time() < self.flash_until and self.flash_text:
@@ -259,6 +285,56 @@ class HudController(Foundation.NSObject):
             formatted = f"2FA {code[:3]} {code[3:]} · {rem:02d}s"
             fg = (1.0, 0.72, 0.35, 1.0) if rem <= 6 else (0.56, 0.98, 0.88, 1.0)
             self._set_btn_text(self.totp_btn, formatted, fg, 12.0, True)
+
+    def onFinishTranslate_(self, label):
+        self.translate_busy = False
+        self.translate_flash_text = str(label or "✓ 已译中文")
+        self.translate_flash_until = time.time() + 1.6
+        self._refresh_translate_btn()
+
+    def onTranslateZh_(self, _sender):
+        if self.translate_busy or self.rpc_port <= 0 or not self.profile_id:
+            return
+        self.translate_busy = True
+        self._refresh_translate_btn()
+        port = self.rpc_port
+        prof_id = self.profile_id
+
+        def worker():
+            label = "✓ 已译中文"
+            try:
+                url = f"http://127.0.0.1:{port}/rpc"
+                body = json.dumps({
+                    "method": "translate_profile_page",
+                    "params": {"profileId": prof_id, "targetLang": "zh-CN"},
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=14) as resp:
+                    res_json = json.loads(resp.read().decode("utf-8"))
+                    result = res_json.get("result") or {}
+                    mode = result.get("mode")
+                    count = int(result.get("translatedCount") or 0)
+                    if mode == "restored":
+                        label = "↩ 已还原"
+                    elif mode == "opened_tab":
+                        label = "✓ 谷歌翻译"
+                    elif count == 0:
+                        label = "✓ 已是中文"
+                    else:
+                        label = "✓ 已译中文"
+            except Exception:
+                label = "⚠ 翻译失败"
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("onFinishTranslate:", label, False)
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def onFillEmail_(self, _sender):
         paste_into_active_input(self.email, press_enter=False)

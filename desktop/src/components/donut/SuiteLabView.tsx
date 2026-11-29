@@ -244,6 +244,7 @@ export function SuiteLabView({
         });
         setTrafficDetail(res);
       } catch (e: any) {
+        setTrafficDetail(null);
         setError(e?.message || String(e));
       } finally {
         setTrafficBusy(false);
@@ -257,6 +258,25 @@ export function SuiteLabView({
       void loadReplayQuery(selectedReplayProfileId);
     }
   }, [tab, selectedReplayProfileId, loadReplayQuery]);
+
+  const selectableTrafficProfiles = useMemo(() => {
+    const byId = new Map(trafficProfiles.map((tp) => [tp.profileId, tp]));
+    const merged: SuiteTrafficProfileItem[] = [...trafficProfiles];
+    for (const sp of savedProfiles) {
+      if (!byId.has(sp.id)) {
+        merged.push({
+          profileId: sp.id,
+          serialNumber: sp.serial_number ?? null,
+          profileName: sp.name || sp.id,
+          accountEmail: sp.account_email || "",
+          running: Boolean((sp as { running?: boolean }).running),
+          recordingActive: false,
+          totals: { totalRequests: 0, totalResponses: 0 },
+        });
+      }
+    }
+    return merged;
+  }, [trafficProfiles, savedProfiles]);
 
   const filteredPresets = useMemo(() => {
     const q = presetQuery.trim().toLowerCase();
@@ -380,7 +400,7 @@ export function SuiteLabView({
     if (!profileId) return;
     setError(null);
     try {
-      await api.launch(profileId);
+      await api.launch(profileId, false, undefined, true);
       onProfilesChanged();
       setTimeout(() => {
         void refreshTraffic();
@@ -733,7 +753,7 @@ export function SuiteLabView({
                   <span className={`donut-pill ${singleAuditResult.passed ? "donut-pill-success" : "donut-pill-failed"}`}>
                     <span className="donut-dot" />
                     {singleAuditResult.serialNumber != null ? `#${singleAuditResult.serialNumber} ` : ""}
-                    {singleAuditResult.accountEmail || singleAuditResult.profileName}: {singleAuditResult.passed ? "21/21 PASS" : `SCORE ${singleAuditResult.score}`}
+                    {singleAuditResult.accountEmail || singleAuditResult.profileName}: {singleAuditResult.passed ? "21/21 PASS" : `FAIL · SCORE ${singleAuditResult.score}`}
                   </span>
                   <span className={`donut-pill ${singleAuditResult.integrity?.valid ? "donut-pill-success" : "donut-pill-failed"}`}>
                     SHA-256 哈希链: {singleAuditResult.integrity?.valid ? `VALID (${singleAuditResult.integrity.eventCount ?? 0} events)` : "INVALID"}
@@ -914,11 +934,11 @@ export function SuiteLabView({
                 }}
               >
                 <option value="">{isZh ? "— 选择要回放审计的环境捕获库 —" : "— Select Recorded Profile —"}</option>
-                {trafficProfiles.map((tp) => (
+                {selectableTrafficProfiles.map((tp) => (
                   <option key={tp.profileId} value={tp.profileId}>
                     {tp.serialNumber != null ? `#${tp.serialNumber} · ` : ""}
                     {tp.accountEmail || tp.profileName} · req={tp.totals?.totalRequests ?? 0} res={tp.totals?.totalResponses ?? 0}
-                    {tp.recordingActive ? " [🔴 实时录制中]" : ""}
+                    {tp.recordingActive ? " [🔴 实时录制中]" : (tp.recordingHaltedReason ? " [⚠️ 已满停录]" : "")}
                   </option>
                 ))}
               </select>
@@ -952,12 +972,45 @@ export function SuiteLabView({
                 onChange={(e) => setFilterStep(e.target.value)}
               />
               {savedProfiles.length > 0 && (
-                <button
-                  onClick={() => void launchProfileForRecording(selectedReplayProfileId || savedProfiles[0].id)}
-                  title={isZh ? "打开选中环境的浏览器窗口并实时录制全部 Pre-TLS 流量" : "Launch browser window with live Pre-TLS recording"}
-                >
-                  {isZh ? "▶ 启动实时录制窗口" : "▶ Launch Recorded Window"}
-                </button>
+                <>
+                  <button
+                    disabled={trafficBusy || !selectedReplayProfileId}
+                    onClick={() => void launchProfileForRecording(selectedReplayProfileId)}
+                    title={isZh ? "打开选中环境的浏览器窗口并实时录制全部 Pre-TLS 流量" : "Launch browser window with live Pre-TLS recording"}
+                  >
+                    {isZh ? "▶ 启动实时录制窗口" : "▶ Launch Recorded Window"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={trafficBusy || !selectedReplayProfileId}
+                    onClick={async () => {
+                      const pid = selectedReplayProfileId;
+                      if (!pid) return;
+                      try {
+                        setTrafficBusy(true);
+                        setError(null);
+                        const rot = await api.suiteTrafficRotate(pid);
+                        setActiveWireDump(null);
+                        setHarNotice(
+                          isZh
+                            ? (rot.rotated
+                              ? `已将旧账本归档至 traffic-archives（共 ${rot.archiveCount} 份归档），下次打开窗口将启用全新 128 MiB 账本`
+                              : "当前账本为空，无需归档")
+                            : (rot.rotated ? `Archived ledger (${rot.archiveCount} total archives)` : "Ledger is already empty"),
+                        );
+                        await loadAll();
+                        await loadReplayQuery(pid);
+                      } catch (e: any) {
+                        setError(e?.message || String(e));
+                      } finally {
+                        setTrafficBusy(false);
+                      }
+                    }}
+                    title={isZh ? "将当前录制账本归档至 traffic-archives 并开启全新录制容量" : "Archive current ledger and reset capture quota"}
+                  >
+                    {isZh ? "🗄 归档重置账本" : "🗄 Rotate Ledger"}
+                  </button>
+                </>
               )}
             </div>
 
@@ -965,19 +1018,82 @@ export function SuiteLabView({
               <div style={{ marginTop: 14 }}>
                 {/* SHA-256 Cryptographic Integrity Banner */}
                 <div className="donut-neg-bar" style={{ flexWrap: "wrap", gap: 10 }}>
-                  <span className={`donut-pill ${trafficDetail.integrity?.valid ? "donut-pill-success" : "donut-pill-failed"}`}>
+                  <span className={`donut-pill ${trafficDetail.integrity?.valid ? "donut-pill-success" : (trafficDetail.recordingActive ? "donut-pill-manual" : "donut-pill-failed")}`}>
                     <span className="donut-dot" />
                     {trafficDetail.integrity?.valid
                       ? isZh ? "SHA-256 事件哈希链 & 载荷清单校验通过" : "SHA-256 Hash Chain Verified"
-                      : isZh ? "完整性校验未通过 / 录制进行中" : "Integrity Unverified / Recording"}
+                      : trafficDetail.recordingActive
+                        ? isZh ? "实时录制进行中（关闭窗口后封存最终 Native 哈希）" : "Live Recording Active"
+                        : isZh ? "完整性校验未通过（发现篡改或未封存日志）" : "Integrity Check Failed"}
                   </span>
+                  {trafficDetail.recordingHaltedReason && (
+                    <span className="donut-pill donut-pill-failed">
+                      <span className="donut-dot" />
+                      {isZh
+                        ? `⚠️ 录制账本已满停录 (${trafficDetail.recordingHaltedReason}) · 下次启动或点“归档重置账本”自动恢复`
+                        : `Capture Halted (${trafficDetail.recordingHaltedReason})`}
+                    </span>
+                  )}
+                  {trafficDetail.wireLeakAudit && (
+                    <span className={`donut-pill ${trafficDetail.wireLeakAudit.pending ? "donut-pill-manual" : (trafficDetail.wireLeakAudit.passed ? "donut-pill-success" : "donut-pill-failed")}`}>
+                      <span className="donut-dot" />
+                      {trafficDetail.wireLeakAudit.pending
+                        ? (isZh ? "Pre-TLS 报文对账就绪（浏览外网网页后自动校验）" : "Wire Leak Audit Ready (awaiting HTTP traffic)")
+                        : trafficDetail.wireLeakAudit.passed
+                          ? (isZh ? `Pre-TLS 报文指纹对账 PASS (${trafficDetail.wireLeakAudit.score}/100)` : `Wire Leak Audit PASS (${trafficDetail.wireLeakAudit.score}/100)`)
+                          : (isZh ? `⚠️ 检出 Pre-TLS 报文指纹/代理泄漏 (${trafficDetail.wireLeakAudit.score}/100)` : `Wire Leak Detected (${trafficDetail.wireLeakAudit.score}/100)`)}
+                    </span>
+                  )}
                   <span className="mono muted small">
-                    events={trafficDetail.integrity?.eventCount ?? trafficDetail.eventsCount} · payloads={trafficDetail.integrity?.verifiedPayloads ?? 0} · head={(trafficDetail.integrity?.chainHeadHash || "").slice(0, 16)}…
+                    events={trafficDetail.integrity?.eventCount ?? trafficDetail.eventsCount} · payloads={trafficDetail.integrity?.verifiedPayloads ?? 0}
+                    {trafficDetail.captureLimits?.bytes !== undefined && trafficDetail.captureLimits?.maxBytes
+                      ? ` · quota=${(trafficDetail.captureLimits.bytes / 1048576).toFixed(1)}/${(trafficDetail.captureLimits.maxBytes / 1048576).toFixed(0)}MiB`
+                      : ""}
+                    {trafficDetail.archiveCount ? ` · archives=${trafficDetail.archiveCount}` : ""}
+                    {` · head=${(trafficDetail.integrity?.chainHeadHash || "").slice(0, 16)}…`}
                   </span>
                   {trafficDetail.artifacts?.sslKeyLogPath && <span className="donut-chip mono">SSLKEYLOGFILE ✓</span>}
                   {trafficDetail.artifacts?.preTlsWireLogPath && <span className="donut-chip mono">pre-tls-wire.log ✓</span>}
                   {trafficDetail.artifacts?.neckoMozLogPath && <span className="donut-chip mono">necko-pre-tls.moz_log ✓</span>}
                 </div>
+
+                {trafficDetail.integrity && !trafficDetail.integrity.valid && (trafficDetail.integrity.errors?.length || 0) > 0 && (
+                  <div className="verdict bad" style={{ marginTop: 8 }}>
+                    SHA-256 Integrity Errors: {trafficDetail.integrity.errors?.join("; ")}
+                  </div>
+                )}
+
+                {trafficDetail.wireLeakAudit && trafficDetail.wireLeakAudit.checks.length > 0 && (
+                  <div className="donut-checks-list" style={{ marginTop: 10 }}>
+                    {trafficDetail.wireLeakAudit.checks.map((wchk) => {
+                      const isPending = wchk.status === "pending";
+                      return (
+                        <div key={wchk.name} className={`donut-check-item ${wchk.passed ? "ok" : "fail"}`}>
+                          <div className="row" style={{ justifyContent: "space-between", gap: 6 }}>
+                            <strong className="mono small">
+                              {isPending ? "•" : wchk.passed ? "✓" : "✗"} {wchk.name}
+                            </strong>
+                            <div className="row" style={{ gap: 6 }}>
+                              {!wchk.passed && wchk.correlationId && (
+                                <button
+                                  type="button"
+                                  className="acctMiniBtn"
+                                  onClick={() => void openWireReplay(trafficDetail.profileId, wchk.correlationId!)}
+                                >
+                                  {isZh ? "定位泄漏报文" : "Inspect Leak"}
+                                </button>
+                              )}
+                              <span className={`donut-pill ${isPending ? "donut-pill-manual" : (wchk.passed ? "donut-pill-success" : "donut-pill-failed")}`}>
+                                Pre-TLS · {isPending ? "PENDING" : (wchk.passed ? "PASS" : "LEAK")}
+                              </span>
+                            </div>
+                          </div>
+                          <div className="muted small" style={{ wordBreak: "break-word" }}>{wchk.details}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
 
                 {/* Sub-tabs */}
                 <div className="segmented" style={{ marginTop: 12 }}>
@@ -1187,7 +1303,9 @@ export function SuiteLabView({
                               <td className="mono small">
                                 <span className="donut-pill donut-pill-failed">{an.severity || "warn"}</span> {an.type}
                               </td>
-                              <td className="mono small">{an.status ?? "BLOCK"} · {an.failureText || an.reason || "—"}</td>
+                              <td className="mono small">
+                                {an.type?.startsWith("security-block") ? "BLOCK" : (an.status ?? "EGRESS")} · {an.failureText || an.reason || "—"}
+                              </td>
                               <td className="mono small ellipsis" style={{ maxWidth: 320 }} title={an.url || ""}>{an.url || "—"}</td>
                               <td>
                                 {an.correlationId && (
@@ -1402,16 +1520,30 @@ export function SuiteLabView({
 
             {envCfg && (
               <div className="donut-env-grid">
-                {envCfg.keys.map((key) => (
-                  <label key={key} className="donut-env-field">
-                    <span className="mono small muted">{key}</span>
-                    <input
-                      value={envDraft[key] ?? ""}
-                      placeholder={key === "PROFILE_SERVICE" ? "camoufox" : ""}
-                      onChange={(e) => setEnvDraft((cur) => ({ ...cur, [key]: e.target.value }))}
-                    />
-                  </label>
-                ))}
+                {envCfg.keys.map((key) => {
+                  const isBoolEnv = /^CAMOUFOX_(?:HEADLESS|HUMANIZE|GEOIP|CANVAS_NOISE|ALLOW_DIRECT|AUDIT_ON_START|RECORD_TRAFFIC|RECORD_BODIES|RECORD_WIRE_LOG|SSLKEYLOG|NECKO_MOZ_LOG|RECORD_HAR)$/.test(key);
+                  return (
+                    <label key={key} className="donut-env-field">
+                      <span className="mono small muted">{key}</span>
+                      {isBoolEnv ? (
+                        <select
+                          value={envDraft[key] ?? ""}
+                          onChange={(e) => setEnvDraft((cur) => ({ ...cur, [key]: e.target.value }))}
+                        >
+                          <option value="">{isZh ? "（默认）" : "(default)"}</option>
+                          <option value="true">true</option>
+                          <option value="false">false</option>
+                        </select>
+                      ) : (
+                        <input
+                          value={envDraft[key] ?? ""}
+                          placeholder={key === "PROFILE_SERVICE" ? "camoufox" : ""}
+                          onChange={(e) => setEnvDraft((cur) => ({ ...cur, [key]: e.target.value }))}
+                        />
+                      )}
+                    </label>
+                  );
+                })}
               </div>
             )}
           </div>

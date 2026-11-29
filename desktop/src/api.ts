@@ -650,11 +650,15 @@ export interface Shell {
  *  so in the desktop build it stays in Rust — the interface only needs to know
  *  when the lock lapses and how a launch would be constrained. */
 export interface LaunchResult {
-  /** True when a browser actually started. False in team mode, where all that
-   *  happened was taking the lock — saying otherwise would have the operator
-   *  waiting for a window that never appears. */
   launched: boolean;
-  pid?: number;
+  pid?: number | null;
+  recording?: boolean;
+  engine?: string;
+  network_engine?: string;
+  relay_port?: number | null;
+  dns_stub_port?: number | null;
+  tcp2udp_port?: number | null;
+  udp_proxied?: boolean;
   expires_at?: string;
   restrictions?: Record<string, boolean>;
   renewed?: boolean;
@@ -755,9 +759,13 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
   const controller = new AbortController();
   const longRunning =
     name === "launch_many" ||
+    name === "import_accounts_batch" ||
     name === "suite_run_coherence" ||
     name === "suite_audit_profile" ||
     name === "suite_ensure_baseline" ||
+    name === "suite_traffic_query" ||
+    name === "suite_traffic_export_har" ||
+    name === "suite_heal_adspower" ||
     name === "suite_run_cli";
   const timeoutMs = longRunning ? 120000 : 25000;
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
@@ -1143,9 +1151,14 @@ export const api = {
       ? cmd<{ moved: number }>("move_profiles", { ids, projectId, origin: origin ?? null })
       : Promise.reject(new ApiError(0, "Moving profiles is desktop-only for now.")),
 
-  launch: (profileId: string, force = false, origin?: Origin): Promise<LaunchResult> =>
+  launch: (profileId: string, force = false, origin?: Origin, recordTraffic?: boolean): Promise<LaunchResult> =>
     isDesktop
-      ? cmd<LaunchResult>("launch", { profileId, force, origin: origin ?? null })
+      ? cmd<LaunchResult>("launch", {
+          profileId,
+          force,
+          origin: origin ?? null,
+          ...(recordTraffic !== undefined ? { recordTraffic } : {}),
+        })
       : http<LaunchResult>(`/v1/profiles/${profileId}/lock`, {
           method: "POST",
           body: JSON.stringify({
@@ -1494,6 +1507,8 @@ export const api = {
     cmd<SuiteTrafficWireDumpResult>("suite_traffic_wire_dump", { profileId, correlationId }),
   suiteTrafficExportHar: (profileId: string, domain?: string, status?: string): Promise<{ harPath?: string; entryCount?: number; bytes?: number }> =>
     cmd("suite_traffic_export_har", { profileId, domain: domain || undefined, status: status || undefined }),
+  suiteTrafficRotate: (profileId: string): Promise<{ ok: boolean; rotated: boolean; reason: string | null; archiveCount: number }> =>
+    cmd("suite_traffic_rotate", { profileId }),
   suiteAuditAdspower: (cacheDir: string): Promise<SuiteAdsPowerAudit> =>
     cmd<SuiteAdsPowerAudit>("suite_audit_adspower", { cacheDir }),
   suiteHealAdspower: (cacheDir: string, fbccIds?: string[]): Promise<{ imported: { id: string; source: string; presetId: string }[] }> =>
@@ -1520,6 +1535,11 @@ export const api = {
     cmd("stop_many", { ids }),
   autofillProfile: (profileId: string, field: "email" | "password" | "totp"): Promise<{ ok: boolean; field: string }> =>
     cmd("autofill_profile", { profileId, field }),
+  translateProfilePage: (
+    profileId: string,
+    targetLang = "zh-CN",
+  ): Promise<{ ok: boolean; mode: string; translatedCount: number; url?: string }> =>
+    cmd("translate_profile_page", { profileId, targetLang }),
   importAccountsBatch: (payload: {
     items: { email: string; password: string; totp: string; proxyLine?: string; name?: string }[];
     projectId?: string | null;
@@ -1692,6 +1712,8 @@ export interface SuiteTrafficProfileItem {
   os?: string | null;
   running: boolean;
   recordingActive: boolean;
+  recordingHaltedReason?: string | null;
+  archiveCount?: number;
   anomalyCount?: number;
   totals?: {
     totalRequests?: number;
@@ -1766,12 +1788,49 @@ export interface SuiteTrafficAnomalyItem {
   triggerAction?: { actionType?: string; target?: string } | null;
 }
 
+export interface SuiteWireLeakCheck {
+  name: string;
+  passed: boolean;
+  status?: string;
+  details: string;
+  correlationId?: string | null;
+}
+
+export interface SuiteWireLeakAudit {
+  passed: boolean;
+  pending?: boolean;
+  score: number;
+  inspectedEgress: number;
+  expected: {
+    os: string;
+    primaryLang: string;
+    timezone: string;
+    proxyExpected: boolean;
+  };
+  observed: {
+    distinctUserAgents: string[];
+    distinctAcceptLanguages: string[];
+    proxiedRequests: number;
+    unproxiedRequests: number;
+  };
+  checks: SuiteWireLeakCheck[];
+}
+
 export interface SuiteTrafficQueryResult {
   profileId: string;
   serialNumber: number | null;
   profileName: string;
   accountEmail: string;
   recordingActive: boolean;
+  recordingHaltedReason?: string | null;
+  captureLimits?: {
+    maxBytes?: number;
+    maxEvents?: number;
+    bytes?: number;
+    stoppedReason?: string | null;
+  } | null;
+  archiveCount?: number;
+  wireLeakAudit?: SuiteWireLeakAudit | null;
   integrity: {
     valid: boolean;
     scope?: string;
@@ -1779,6 +1838,7 @@ export interface SuiteTrafficQueryResult {
     verifiedPayloads?: number;
     payloadManifestVerified?: boolean;
     chainHeadHash?: string;
+    unverifiedNativeArtifacts?: string[];
     errors?: string[];
   } | null;
   cookies: SuiteTrafficCookieItem[];
@@ -1797,8 +1857,8 @@ export interface SuiteTrafficQueryResult {
     preTlsWireLogPath?: string | null;
     neckoMozLogPath?: string | null;
   };
-  byActionStep: Record<string, { requests?: number; responses?: number; failed?: number }>;
-  byDomain: Record<string, { requests?: number; responses?: number; failed?: number }>;
+  byActionStep: Record<string, { requests?: number; responses?: number; failed?: number; failedRequests?: number }>;
+  byDomain: Record<string, { requests?: number; responses?: number; failed?: number; failedRequests?: number }>;
   platformSignatures: {
     totalDetected: number;
     byPlatform: Record<string, number>;

@@ -19,6 +19,6 @@ export function isCamoufoxModuleResolvable() {
     return isPackageEntryResolvable(CAMOUFOX_PACKAGE);
 }
 
-export function loadCamoufoxModule() {
+export async function loadCamoufoxModule() {
     return import(CAMOUFOX_PACKAGE);
 }

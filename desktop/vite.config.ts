@@ -8,6 +8,21 @@ const bridgeTarget = process.env.CAMOUFOX_UI_BRIDGE ?? "http://127.0.0.1:5274";
 
 export default defineConfig({
   plugins: [react()],
+  build: {
+    target: "es2022",
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/react") || id.includes("node_modules/scheduler")) {
+            return "vendor-react";
+          }
+          if (id.includes("/src/i18n.ts")) {
+            return "i18n-core";
+          }
+        },
+      },
+    },
+  },
   server: {
     host: "127.0.0.1",
     port: 5273,

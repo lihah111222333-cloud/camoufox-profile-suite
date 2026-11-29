@@ -332,42 +332,56 @@ function buildSocks5Reply(rep, port = 0) {
 }
 
 async function openUpstreamUdpAssociate(socksHost, socksPort) {
-    const ctrl = net.createConnection({ host: socksHost, port: socksPort });
-    await new Promise((resolve, reject) => {
-        ctrl.once('connect', resolve);
-        ctrl.once('error', reject);
-    });
-    ctrl.write(Buffer.from([0x05, 0x01, 0x00]));
-    const greet = await readExact(ctrl, 2);
-    if (greet[0] !== 0x05 || greet[1] !== 0x00) {
-        ctrl.destroy();
-        throw new Error('Upstream local SOCKS5 rejected no-auth');
-    }
-    // Bind local UDP first and declare its port in UDP ASSOCIATE (required by xfrpc-ios netd)
-    const udp = dgram.createSocket('udp4');
-    await new Promise((resolve, reject) => {
-        udp.once('error', reject);
-        udp.bind(0, '127.0.0.1', () => {
-            udp.off('error', reject);
-            resolve();
+    const ctrl = net.createConnection({ host: socksHost, port: socksPort, noDelay: true });
+    let udp = null;
+    try {
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                ctrl.destroy();
+                reject(new Error('Upstream local SOCKS5 connect timeout'));
+            }, 5000);
+            ctrl.once('connect', () => {
+                clearTimeout(timer);
+                resolve();
+            });
+            ctrl.once('error', (err) => {
+                clearTimeout(timer);
+                reject(err);
+            });
         });
-    });
-    const localPort = udp.address().port;
-    const req = Buffer.from([
-        0x05, 0x03, 0x00,
-        0x01, 127, 0, 0, 1,
-        (localPort >> 8) & 0xff, localPort & 0xff
-    ]);
-    ctrl.write(req);
-    const repHead = await readExact(ctrl, 3);
-    const bound = await readSocksAddr(ctrl);
-    if (repHead[1] !== 0x00 || !bound.port) {
-        udp.close();
-        ctrl.destroy();
-        throw new Error(`UDP ASSOCIATE rejected (${repHead[1]})`);
+        ctrl.write(Buffer.from([0x05, 0x01, 0x00]));
+        const greet = await readExact(ctrl, 2);
+        if (greet[0] !== 0x05 || greet[1] !== 0x00) {
+            throw new Error('Upstream local SOCKS5 rejected no-auth');
+        }
+        // Bind local UDP first and declare its port in UDP ASSOCIATE (required by xfrpc-ios netd)
+        udp = dgram.createSocket('udp4');
+        await new Promise((resolve, reject) => {
+            udp.once('error', reject);
+            udp.bind(0, '127.0.0.1', () => {
+                udp.off('error', reject);
+                resolve();
+            });
+        });
+        const localPort = udp.address().port;
+        const req = Buffer.from([
+            0x05, 0x03, 0x00,
+            0x01, 127, 0, 0, 1,
+            (localPort >> 8) & 0xff, localPort & 0xff
+        ]);
+        ctrl.write(req);
+        const repHead = await readExact(ctrl, 3);
+        const bound = await readSocksAddr(ctrl);
+        if (repHead[1] !== 0x00 || !bound.port) {
+            throw new Error(`UDP ASSOCIATE rejected (${repHead[1]})`);
+        }
+        const relayHost = (!bound.host || bound.host === '0.0.0.0') ? socksHost : bound.host;
+        return { ctrl, udp, relayHost, relayPort: bound.port };
+    } catch (err) {
+        try { udp?.close(); } catch { /* ignore */ }
+        try { ctrl.destroy(); } catch { /* ignore */ }
+        throw err;
     }
-    const relayHost = (!bound.host || bound.host === '0.0.0.0') ? socksHost : bound.host;
-    return { ctrl, udp, relayHost, relayPort: bound.port };
 }
 
 async function startTcp2UdpBridge(socksHost, socksPort) {
@@ -466,6 +480,11 @@ async function startTcp2UdpBridge(socksHost, socksPort) {
                 };
                 flushFrames();
                 client.on('data', (chunk) => {
+                    if (rxBuf.length + chunk.length > 262144) {
+                        cleanup();
+                        client.destroy();
+                        return;
+                    }
                     rxBuf = Buffer.concat([rxBuf, chunk]);
                     flushFrames();
                 });
@@ -520,114 +539,15 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     // Only start an engine when a proxy is configured OR DNS disguise / TCP2UDP is requested
     const hasProxy = Boolean(proxy && proxy.host && proxy.port && proxy.kind !== 'wireguard');
 
-    // Note: vendored `libnetd_router.dylib` only supports `default=direct|proxy|reject` (not inline
-    // authenticated `socks5://user:pass@host:port` URLs). When an upstream proxy is assigned, launch
-    // `startLocalProxyRelay(proxy)` directly (<2ms, 100% authenticated TCP + remote DNS + UDP ASSOCIATE)
-    // plus the xfrpc-ios `0xF1`/`0xF2` TCP<->UDP bridge — zero failed netd boots and zero IP leak!
-    if (!hasProxy && cfg.engine === 'xfrpc-netd' && netdInfo.available) {
-        try {
-            const proxyPort = await reserveLoopbackPort();
-            const dnsPort = await reserveLoopbackPort();
-
-            const { bin: netdExec, pluginsDir: execPluginsDir } = resolveExecutableNetdPaths();
-            const runtimeBase = process.platform === 'darwin'
-                ? path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio')
-                : ensureStateDirectory();
-            const runtimeRoot = path.join(runtimeBase, 'netd-runtime');
-            ensurePrivateDirectory(runtimeBase, { requireOwner: true });
-            ensurePrivateDirectory(runtimeRoot, { requireOwner: true });
-            const safeId = String(profileId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
-            const profRunDir = path.join(runtimeRoot, safeId);
-            ensurePrivateDirectory(profRunDir, { requireOwner: true });
-
-            const preset = DNS_DISGUISE_PRESETS[cfg.dns_disguise] || DNS_DISGUISE_PRESETS['dot-cloudflare'];
-            const dotServers = cfg.dns_custom_servers || preset.servers;
-            const splitPart = cfg.dns_split_rules ? `;split_dns=${cfg.dns_split_rules}` : '';
-            const upstreamRoute = formatUpstreamRouteUrl(proxy);
-
-            const iniLines = [
-                '[common]',
-                'server_addr=none',
-                `egress=${cfg.egress}`,
-                '[plugins]',
-                'async_load=0',
-                `plugin=tls|${path.join(execPluginsDir, 'libnetd_tls.dylib')}||backend=auto`,
-                `plugin=dot|${path.join(execPluginsDir, 'libnetd_dot.dylib')}||servers=${dotServers};listen=127.0.0.1:${dnsPort};fallback_plain=0${splitPart}`,
-                `plugin=router|${path.join(execPluginsDir, 'libnetd_router.dylib')}||default=${upstreamRoute}`,
-                `plugin=fwd_local|${path.join(execPluginsDir, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${proxyPort};mode=mixed;workers=1`
-            ];
-
-            const iniPath = path.join(profRunDir, 'netd.ini');
-            const logPath = path.join(profRunDir, 'netd.log');
-            writePrivateFile(iniPath, iniLines.join('\n') + '\n', { requireOwner: true });
-
-            const logFd = fs.openSync(logPath, 'w', 0o600);
-            const child = spawn(netdExec, ['-c', iniPath, '-f'], {
-                detached: false,
-                stdio: ['ignore', logFd, logFd]
-            });
-            child.on('error', () => {});
-            fs.closeSync(logFd);
-
-            try {
-                await waitForTcpListen('127.0.0.1', proxyPort, 4000, child);
-            } catch (err) {
-                try { child.kill('SIGTERM'); } catch { /* ignore */ }
-                throw err;
-            }
-
-            let tcp2udp = null;
-            if (cfg.tcp2udp_enable) {
-                try {
-                    tcp2udp = await startTcp2UdpBridge('127.0.0.1', proxyPort);
-                } catch {
-                    tcp2udp = null;
-                }
-            }
-
-            let closed = false;
-            return {
-                engine: 'xfrpc-netd',
-                host: '127.0.0.1',
-                port: proxyPort,
-                kind: 'socks5',
-                dnsStubPort: dnsPort,
-                dnsDisguise: preset.id,
-                dnsServers: dotServers,
-                udpMode: cfg.udp_mode,
-                udpSupported: cfg.udp_mode !== 'block-udp',
-                tcp2udpPort: tcp2udp?.port || null,
-                upstreamMode: hasProxy ? String(proxy.kind || 'socks5') : 'direct',
-                pid: child.pid,
-                close: () => {
-                    if (closed) return;
-                    closed = true;
-                    try { tcp2udp?.close(); } catch { /* ignore */ }
-                    try {
-                        if (child && !child.killed && child.exitCode === null) {
-                            child.kill('SIGTERM');
-                            const killTimer = setTimeout(() => {
-                                try {
-                                    if (child.exitCode === null) child.kill('SIGKILL');
-                                } catch { /* ignore */ }
-                            }, 1500);
-                            killTimer.unref?.();
-                        }
-                    } catch { /* ignore */ }
-                }
-            };
-        } catch {
-            // Fall through gracefully to pure Node.js relay if netd startup fails
-        }
-    }
-
+    // Never wrap direct no-proxy sessions in a loopback SOCKS5 proxy (which triggers proxy-only ICE suppression)
     if (!hasProxy) return null;
 
-    const fallback = await startLocalProxyRelay(proxy);
+    const blockUdp = cfg.udp_mode === 'block-udp';
+    const fallback = await startLocalProxyRelay(proxy, { blockUdp });
     if (!fallback) return null;
 
     let tcp2udp = null;
-    if (cfg.tcp2udp_enable && fallback.kind === 'socks5') {
+    if (cfg.tcp2udp_enable && !blockUdp && fallback.kind === 'socks5') {
         try {
             tcp2udp = await startTcp2UdpBridge(fallback.host, fallback.port);
         } catch {

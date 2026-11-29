@@ -53,10 +53,13 @@ import {
     parseNeckoMozLog,
     parseSetCookieHeader,
     parseCookieHeader,
+    detectRiskSignals,
     detectWireHeaderAnomalies,
     extractPlatformSignatures,
     observedHttpResponseBodyBytes,
     observedWebSocketPayloadBytes,
+    isBenignRequestAbortFailure,
+    normalizePersistedTrafficAnomaly,
     classifyTrafficLifecycleAnomaly,
     trafficAnomalyKey,
     securityBlockAnomaly,
@@ -726,11 +729,81 @@ function captureProfileSelector(paths, selector = null) {
     };
 }
 
-function ledgerAnomaly(event) {
+function ledgerEventExtraAnomalies(event, { hasIngressResponse = false, resourceType = '' } = {}) {
+    const { type } = event;
+    if (type !== 'egress' && type !== 'ingress') return [];
+    const traceId = captureEventTraceId(event);
+    const out = [];
+    const wireAnoms = detectWireHeaderAnomalies({
+        headers: event.headers || {},
+        headersArray: Array.isArray(event.headersArray) ? event.headersArray : [],
+        expectedOs: event.attribution?.os || null,
+        direction: type
+    });
+    for (const wa of wireAnoms) {
+        out.push({
+            timestamp: event.timestamp,
+            correlationId: event.correlationId || null,
+            traceId,
+            [SOURCE_EVENT]: event,
+            actionStep: extractActionStep(event),
+            triggerAction: extractTriggerAction(event),
+            type: wa.type,
+            name: wa.name || wa.type,
+            severity: wa.severity || 'critical',
+            method: event.method || null,
+            url: event.url || null,
+            status: type === 'ingress' ? Number(event.status) : null,
+            failureText: wa.reason || wa.type,
+            reason: wa.reason || null,
+            payloadFile: event.payloadFile ?? null
+        });
+    }
+    const rawSignals = type === 'egress' && Array.isArray(event.riskSignals)
+        ? event.riskSignals.filter((s) => s && typeof s === 'object' && typeof s.name === 'string')
+        : detectRiskSignals({
+            url: event.url || '',
+            bodyPreview: event.bodyPreview ?? event.postData ?? null,
+            headers: event.headers || {},
+            resourceType: event.resourceType || resourceType || ''
+        });
+    if (rawSignals.length > 0) {
+        const highestSeverity = rawSignals.some((s) => s.severity === 'critical')
+            ? 'critical'
+            : rawSignals.some((s) => s.severity === 'high')
+              ? 'high'
+              : 'medium';
+        const combined = normalizePersistedTrafficAnomaly({
+            timestamp: event.timestamp,
+            correlationId: event.correlationId || null,
+            traceId,
+            [SOURCE_EVENT]: event,
+            actionStep: extractActionStep(event),
+            triggerAction: extractTriggerAction(event),
+            type: `risk-signal:${rawSignals.map((s) => s.name).join('+')}`,
+            severity: highestSeverity,
+            method: event.method || null,
+            url: event.url || null,
+            status: type === 'ingress' ? Number(event.status) : null,
+            failureText: null,
+            payloadFile: event.payloadFile ?? null,
+            matchedSignals: rawSignals
+        }, { hasIngressResponse: type === 'ingress' || hasIngressResponse });
+        if (combined) {
+            out.push(combined);
+        }
+    }
+    return out;
+}
+function ledgerAnomaly(event, { hasIngressResponse = false, txStatus = null } = {}) {
     const { type } = event;
     const traceId = captureEventTraceId(event);
     if (type === 'security-block') return { ...securityBlockAnomaly(event), traceId, [SOURCE_EVENT]: event };
-    const classification = classifyTrafficLifecycleAnomaly(event);
+    const classification = classifyTrafficLifecycleAnomaly({
+        ...event,
+        status: event.status ?? txStatus,
+        hasIngressResponse
+    });
     if (!classification) return null;
 
     const status = type === 'ingress' ? Number(event.status) : null;
@@ -845,6 +918,9 @@ function summarizeCapture(events, indexData, ownership) {
     const profileContinuity = createCaptureProfileContinuityCheck();
     const securityBlocks = [];
     const observedAnomalies = [];
+    const corrIdsWithIngress = new Set();
+    const corrStatuses = new Map();
+    const corrResourceTypes = new Map();
     const checkpoint = indexData?.integrity;
     let checkpointHash = checkpoint?.eventCount === 0 ? '0'.repeat(64) : null;
     let eventCount = 0;
@@ -872,9 +948,24 @@ function summarizeCapture(events, indexData, ownership) {
         if (step) steps.add(step);
         if (host) domains.add(host);
         if (triggerId) triggers.add(triggerId);
-        const anomaly = ledgerAnomaly(event);
+        if (event.type === 'egress' && event.correlationId && event.resourceType) {
+            corrResourceTypes.set(event.correlationId, event.resourceType);
+        }
+        if (event.type === 'ingress' && event.correlationId) {
+            corrIdsWithIngress.add(event.correlationId);
+            if (event.status !== null && event.status !== undefined) {
+                corrStatuses.set(event.correlationId, Number(event.status));
+            }
+        }
+        const hasIngressResponse = Boolean(event.correlationId && corrIdsWithIngress.has(event.correlationId));
+        const txStatus = event.correlationId ? corrStatuses.get(event.correlationId) ?? null : null;
+        const txResourceType = event.resourceType || (event.correlationId ? corrResourceTypes.get(event.correlationId) || '' : '');
+        const anomaly = ledgerAnomaly(event, { hasIngressResponse, txStatus });
         if (event.type === 'security-block') securityBlocks.push(anomaly);
         else if (anomaly) observedAnomalies.push({ ...anomaly, [SOURCE_EVENT]: source });
+        for (const extra of ledgerEventExtraAnomalies(event, { hasIngressResponse, resourceType: txResourceType })) {
+            observedAnomalies.push({ ...extra, [SOURCE_EVENT]: source });
+        }
     }
 
     const checkpointMatches = typeof checkpointHash === 'string' && /^[0-9a-f]{64}$/.test(checkpointHash) &&
@@ -891,7 +982,12 @@ function summarizeCapture(events, indexData, ownership) {
     if (staleIndex) {
         indexWarnings.push('The capture index is out of sync with the traffic ledger. The report uses ledger counts.');
     }
-    const withoutTrace = ({ traceId, [SOURCE_EVENT]: source, ...anomaly }) => anomaly;
+    const withoutTrace = ({ traceId, [SOURCE_EVENT]: source, ...anomaly }) => ({
+        ...anomaly,
+        ...(typeof anomaly.type === 'string' && /^security-block:security-block:/i.test(anomaly.type)
+            ? { type: anomaly.type.replace(/^(?:security-block:)+/i, 'security-block:') }
+            : {})
+    });
     if (indexData && (indexedAnomalies || securityBlocks.length) &&
         !isDeepStrictEqual(indexedAnomalies?.filter(isSecurityBlock).map(withoutTrace), securityBlocks.map(withoutTrace))) {
         indexWarnings.push('Security block anomalies in the capture index differ from the traffic ledger. The report uses the ledger.');
@@ -905,19 +1001,42 @@ function summarizeCapture(events, indexData, ownership) {
         const source = anomaly[SOURCE_EVENT];
         const transaction = attribution.get(source) ?? source;
         const key = anomalyKey(anomaly);
-        if (!observedByTransaction.has(transaction)) observedByTransaction.set(transaction, new Set());
+        if (!observedByTransaction.has(transaction)) observedByTransaction.set(transaction, new Map());
         const observedKeys = observedByTransaction.get(transaction);
-        if (observedKeys.has(key)) continue;
-        observedKeys.add(key);
+        const existing = observedKeys.get(key);
+        if (existing) {
+            if (existing.status == null && anomaly.status != null) {
+                existing.status = anomaly.status;
+            }
+            continue;
+        }
+        observedKeys.set(key, anomaly);
         otherAnomalies.push(anomaly);
     }
 
     if ((checkpoint == null || checkpointMatches) && indexedAnomalies) {
         let unresolved = false;
-        const candidates = indexedAnomalies.filter((anomaly) => !isSecurityBlock(anomaly));
+        const candidates = indexedAnomalies
+            .filter((anomaly) => !isSecurityBlock(anomaly))
+            .map((anomaly) => {
+                const hasIngressResponse = Boolean(anomaly?.correlationId && corrIdsWithIngress.has(anomaly.correlationId));
+                const txStatus = anomaly?.correlationId ? corrStatuses.get(anomaly.correlationId) ?? null : null;
+                return normalizePersistedTrafficAnomaly(anomaly, { hasIngressResponse, status: txStatus });
+            })
+            .filter(Boolean);
         for (const resolved of indexedAnomaliesWithSources(candidates, attribution)) {
-            const transaction = attribution.get(resolved[SOURCE_EVENT]);
-            if (observedByTransaction.get(transaction)?.has(anomalyKey(resolved))) continue;
+            const transaction = attribution.get(resolved[SOURCE_EVENT]) ?? resolved[SOURCE_EVENT] ?? resolved;
+            const key = anomalyKey(resolved);
+            if (!observedByTransaction.has(transaction)) observedByTransaction.set(transaction, new Map());
+            const observedKeys = observedByTransaction.get(transaction);
+            const existing = observedKeys.get(key);
+            if (existing) {
+                if (existing.status == null && resolved.status != null) {
+                    existing.status = resolved.status;
+                }
+                continue;
+            }
+            observedKeys.set(key, resolved);
             unresolved ||= resolved.attributionStatus === 'unresolved';
             otherAnomalies.push(resolved);
         }
@@ -2529,6 +2648,7 @@ export {
     parseNeckoMozLog,
     parseSetCookieHeader,
     parseCookieHeader,
+    detectRiskSignals,
     detectWireHeaderAnomalies,
     extractPlatformSignatures,
     redactUrlSecrets
@@ -2544,6 +2664,7 @@ export default {
     parseNeckoMozLog,
     parseSetCookieHeader,
     parseCookieHeader,
+    detectRiskSignals,
     detectWireHeaderAnomalies,
     extractPlatformSignatures,
     redactUrlSecrets,

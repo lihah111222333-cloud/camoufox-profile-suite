@@ -123,6 +123,11 @@ export function isLocalOrPrivateTarget(rawHost) {
         return { isLocalOrPrivate: false, scope: 'public' };
     }
 
+    // Strip RFC 6874 IPv6 zone identifiers (e.g. ::1%25lo0 or fe80::1%en0) before WHATWG normalization
+    if (host.includes(':') && host.includes('%')) {
+        host = host.replace(/%(?:25)?[^/?#\]]+$/i, '');
+    }
+
     // Normalize 1-to-4 segment hex / octal / integer IPv4 literals (e.g. "2130706433", "0x7f000001", "0177.0.0.1", "0x7f.1", "012.0.0.1")
     if (/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$/i.test(host)) {
         try {
@@ -139,7 +144,7 @@ export function isLocalOrPrivateTarget(rawHost) {
         }
     }
 
-    // Check pure IPv6 loopback (::1) and unspecified (::) before IPv4-compatible unwrapping
+    // Check pure IPv6 loopback (::1), unspecified (::), and RFC 6666 discard prefix (100::/64)
     if (
         host === '::1' ||
         host === '::' ||
@@ -148,18 +153,22 @@ export function isLocalOrPrivateTarget(rawHost) {
     ) {
         return { isLocalOrPrivate: true, scope: 'loopback' };
     }
+    if (/^100:(?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,3})?|(?:0+:){3}[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){3})$/i.test(host)) {
+        return { isLocalOrPrivate: true, scope: 'private-lan' };
+    }
 
-    // Unwrap IPv4-mapped (::ffff:w.x.y.z), SIIT (::ffff:0:w.x.y.z), IPv4-compatible (::w.x.y.z), and RFC 6052 NAT64 (64:ff9b::w.x.y.z) IPv6 addresses:
-    // 1. Dotted-quad form: "::ffff:127.0.0.1", "::127.0.0.1", "64:ff9b::127.0.0.1"
+    // Unwrap IPv4-mapped (::ffff:w.x.y.z), SIIT (::ffff:0:w.x.y.z), IPv4-compatible (::w.x.y.z),
+    // RFC 6052 NAT64 (64:ff9b::/96), and RFC 8215 Local-Use NAT64 (64:ff9b:1::/48) IPv6 addresses:
+    // 1. Dotted-quad form: "::ffff:127.0.0.1", "::127.0.0.1", "64:ff9b::127.0.0.1", "64:ff9b:1::127.0.0.1"
     const mappedDottedMatch = host.match(
-        /^(?:64:ff9b:(?:(?:0+:){0,3}0*:|:)|(?:(?:0+:){0,5}0*:|::)(?:ffff:(?:0+:)?|0+:)?)+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i
+        /^(?:64:ff9b:(?:1:(?:(?:0+:){0,2}0*:|:)|(?:0+:){0,3}0*:|:)|(?:(?:0+:){0,5}0*:|::)(?:ffff:(?:0+:)?|0+:)?)+(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/i
     );
     if (mappedDottedMatch) {
         host = mappedDottedMatch[1];
     } else {
-        // 2. WHATWG URL canonical hex-pair form: "::ffff:7f00:1", "::7f00:1", "0:0:0:0:0:0:7f00:1", "64:ff9b::7f00:1"
+        // 2. WHATWG URL canonical hex-pair form: "::ffff:7f00:1", "::7f00:1", "64:ff9b::7f00:1", "64:ff9b:1::7f00:1"
         const mappedHexMatch = host.match(
-            /^(?:64:ff9b:(?:(?:0+:){0,3}0*:|:)|(?:(?:0+:){0,5}0*:|::)(?:ffff:(?:0+:)?|0+:)?)+([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i
+            /^(?:64:ff9b:(?:1:(?:(?:0+:){0,2}0*:|:)|(?:0+:){0,3}0*:|:)|(?:(?:0+:){0,5}0*:|::)(?:ffff:(?:0+:)?|0+:)?)+([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i
         );
         if (mappedHexMatch) {
             const hi = parseInt(mappedHexMatch[1], 16);
@@ -327,6 +336,8 @@ export function evaluatePortScanRequest(targetUrl, options = {}) {
     } else if (normalizedTarget.startsWith('//')) {
         normalizedTarget = `http:${normalizedTarget}`;
     }
+    // Strip RFC 6874 IPv6 zone identifiers inside bracketed literals so WHATWG URL never fails open
+    normalizedTarget = normalizedTarget.replace(/(\[[0-9a-fA-F:.]+)%(?:25)?[^\]/?#]+(\])/g, '$1$2');
 
     let parsed;
     try {
@@ -392,7 +403,12 @@ export function evaluatePortScanRequest(targetUrl, options = {}) {
 
     if (allowSameOriginLocalDev && options.initiatorUrl && !parsed.username && !parsed.password) {
         try {
-            const initParsed = new URL(options.initiatorUrl);
+            let cleanInitiator = String(options.initiatorUrl).trim();
+            while (/^(?:blob|view-source|filesystem):/i.test(cleanInitiator)) {
+                cleanInitiator = cleanInitiator.replace(/^(?:blob|view-source|filesystem):/i, '').trim();
+            }
+            cleanInitiator = cleanInitiator.replace(/(\[[0-9a-fA-F:.]+)%(?:25)?[^\]/?#]+(\])/g, '$1$2');
+            const initParsed = new URL(cleanInitiator);
             const initDefaultPort = getDefaultPortForProtocol(initParsed.protocol.toLowerCase());
             const initPort = initParsed.port ? Number(initParsed.port) : initDefaultPort;
             const normInitHost = initParsed.hostname.toLowerCase().replace(/\.+$/, '');
@@ -1517,15 +1533,19 @@ export function buildZiniaoWebRtcSecurityInitScript(options = {}) {
         ) {
             return true;
         }
-        if (/^fe[89ab][0-9a-f]:/i.test(host) || /^(?:fc|fd)[0-9a-f]{2}:/i.test(host)) {
+        if (
+            /^fe[89ab][0-9a-f]:/i.test(host) ||
+            /^(?:fc|fd)[0-9a-f]{2}:/i.test(host) ||
+            /^100:(?::(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,3})?|(?:0+:){3}[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){3})$/i.test(host)
+        ) {
             return true;
         }
         const mappedDottedMatch = host.match(
-            /^(?:(?:::(?:ffff:(?:0:)?)?)|(?:(?:0+:){5}(?:ffff|0+))|(?:64:ff9b:(?:0+:){4}|64:ff9b::))(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})$/i
+            /^(?:(?:::(?:ffff:(?:0:)?)?)|(?:(?:0+:){5}(?:ffff|0+))|(?:64:ff9b:(?:0+:){4}|64:ff9b::)|(?:64:ff9b:1:(?:[0-9a-f]{1,4}:){0,3}:|64:ff9b:1:(?:[0-9a-f]{1,4}:){4}))(\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3})$/i
         );
         const mappedHexMatch = !mappedDottedMatch
             ? host.match(
-                  /^(?:(?:::(?:ffff:(?:0:)?)?)|(?:(?:0+:){5}(?:ffff|0+):)|(?:64:ff9b:(?:0+:){4}|64:ff9b::))([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i
+                  /^(?:(?:::(?:ffff:(?:0:)?)?)|(?:(?:0+:){5}(?:ffff|0+):)|(?:64:ff9b:(?:0+:){4}|64:ff9b::)|(?:64:ff9b:1:(?:[0-9a-f]{1,4}:){0,3}:|64:ff9b:1:(?:[0-9a-f]{1,4}:){4}))([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i
               )
             : null;
         const sixToFourMatch =
@@ -1711,16 +1731,73 @@ export function buildZiniaoWebRtcSecurityInitScript(options = {}) {
         return win;
     };
 
-    if (typeof HTMLIFrameElement !== 'undefined' && HTMLIFrameElement.prototype) {
-        defineCloakedGetter(HTMLIFrameElement.prototype, 'contentWindow', function (cw) {
+    const hookFrameElementProto = (Proto) => {
+        if (!Proto) return;
+        defineCloakedGetter(Proto, 'contentWindow', function (cw) {
             return hookSameOriginIframeRealm(cw);
         });
-        defineCloakedGetter(HTMLIFrameElement.prototype, 'contentDocument', function (cd) {
+        defineCloakedGetter(Proto, 'contentDocument', function (cd) {
             if (cd && cd.defaultView) {
                 hookSameOriginIframeRealm(cd.defaultView);
             }
             return cd;
         });
+        if (Object.getOwnPropertyDescriptor(Proto, 'getSVGDocument')) {
+            const origGetSvg = Proto.getSVGDocument;
+            if (typeof origGetSvg === 'function') {
+                const wrappedGetSvg = createNativeMethodWrapper('getSVGDocument', function (...args) {
+                    const doc = applyNative(origGetSvg, this, args);
+                    if (doc && doc.defaultView) hookSameOriginIframeRealm(doc.defaultView);
+                    return doc;
+                });
+                defineCloakedMethod(Proto, 'getSVGDocument', wrappedGetSvg, origGetSvg);
+            }
+        }
+    };
+
+    if (typeof HTMLIFrameElement !== 'undefined') hookFrameElementProto(HTMLIFrameElement.prototype);
+    if (typeof HTMLFrameElement !== 'undefined') hookFrameElementProto(HTMLFrameElement.prototype);
+    if (typeof HTMLObjectElement !== 'undefined') hookFrameElementProto(HTMLObjectElement.prototype);
+
+    const hookInsertedSubtreeFrames = (node) => {
+        if (!node || typeof node !== 'object') return;
+        try {
+            const tag = typeof node.tagName === 'string' ? node.tagName.toUpperCase() : '';
+            if (tag === 'IFRAME' || tag === 'FRAME' || tag === 'OBJECT') {
+                if (node.contentWindow) hookSameOriginIframeRealm(node.contentWindow);
+            }
+            if (typeof node.querySelectorAll === 'function') {
+                const nested = node.querySelectorAll('iframe, frame, object');
+                for (let i = 0; i < nested.length; i++) {
+                    if (nested[i].contentWindow) hookSameOriginIframeRealm(nested[i].contentWindow);
+                }
+            }
+        } catch {}
+    };
+
+    if (typeof Node !== 'undefined' && Node.prototype) {
+        for (const mName of ['appendChild', 'insertBefore', 'replaceChild']) {
+            const origFn = Node.prototype[mName];
+            if (typeof origFn !== 'function') continue;
+            const wrappedFn = createNativeMethodWrapper(mName, function (...args) {
+                const res = applyNative(origFn, this, args);
+                hookInsertedSubtreeFrames(args[0]);
+                return res;
+            });
+            defineCloakedMethod(Node.prototype, mName, wrappedFn, origFn);
+        }
+    }
+    if (typeof Element !== 'undefined' && Element.prototype) {
+        for (const mName of ['append', 'prepend', 'after', 'before', 'replaceWith']) {
+            const origFn = Element.prototype[mName];
+            if (typeof origFn !== 'function') continue;
+            const wrappedFn = createNativeMethodWrapper(mName, function (...args) {
+                const res = applyNative(origFn, this, args);
+                for (let i = 0; i < args.length; i++) hookInsertedSubtreeFrames(args[i]);
+                return res;
+            });
+            defineCloakedMethod(Element.prototype, mName, wrappedFn, origFn);
+        }
     }
 })();`;
 }

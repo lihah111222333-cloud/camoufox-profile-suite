@@ -118,7 +118,9 @@ function readStaticConfig(profileDir, fbccId) {
 }
 
 function syncProxiesTxt(state) {
-    const proxiesFile = path.join(REPO_ROOT, 'config', 'proxies.txt');
+    const stateDir = ensureStateDirectory();
+    fs.mkdirSync(path.join(stateDir, 'config'), { recursive: true, mode: 0o700 });
+    const proxiesFile = path.join(stateDir, 'config', 'proxies.txt');
     const lines = ['# Proxy format: ip:port:username:password (synced by Camoufox Studio UI)'];
     for (const p of state.proxies) {
         if (!p.host || !p.port || p.kind === 'wireguard') continue;

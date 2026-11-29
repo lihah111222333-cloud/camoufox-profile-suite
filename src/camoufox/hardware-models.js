@@ -2662,9 +2662,22 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
     const pciVendorId = hw.pciVendorId ? String(hw.pciVendorId).trim().toLowerCase() : null;
     const pciDeviceId = hw.pciDeviceId ? String(hw.pciDeviceId).trim().toLowerCase() : null;
 
-    const gpuAppleSkuName = parseAppleSiliconSkuName(renderer);
+    const isGeckoSanitizedRenderer = /,\s*or\s+similar$/i.test(renderer);
+    const matchesGeckoSanitizedPattern = (pattern) => {
+        if (!isGeckoSanitizedRenderer || !(pattern instanceof RegExp)) return false;
+        const patSrc = pattern.source;
+        if (/Intel|UHD|Iris|Arc/i.test(patSrc) && /Intel/i.test(renderer)) return true;
+        if (/AMD|Radeon/i.test(patSrc) && /AMD|Radeon/i.test(renderer)) return true;
+        if (/NVIDIA|GeForce|RTX|GTX|Quadro/i.test(patSrc) && /NVIDIA|GeForce/i.test(renderer)) return true;
+        if (/Apple/i.test(patSrc) && /^Apple\s+M\d/i.test(renderer)) return true;
+        return false;
+    };
+
     const cpuAppleSkuName = parseAppleSiliconSkuName(cpuModel);
     const explicitGpuAppleSkuName = parseAppleSiliconSkuName(gpuModel);
+    const gpuAppleSkuName = isGeckoSanitizedRenderer
+        ? (/^Apple\s+M\d/i.test(renderer) ? (cpuAppleSkuName || explicitGpuAppleSkuName || 'Apple M1') : null)
+        : parseAppleSiliconSkuName(renderer);
 
     let matchedSku = gpuAppleSkuName || cpuAppleSkuName || explicitGpuAppleSkuName || null;
 
@@ -2964,6 +2977,7 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
             }
             // 6th–9th Gen Intel GPUs (HD 520/530/620/630, Iris 540/550/Pro/6100, Iris Plus 640/645/650/655, UHD 617/620/630) are Gen8/Gen9, NEVER Gen12LP!
             const isLegacyGen8Or9Intel =
+                !isGeckoSanitizedRenderer &&
                 /Iris(?:\(TM\))?\s+(?:Pro|Graphics\s+(?:540|550|6100)|Plus\s+Graphics(?:\s+6[45]\d)?)|(?:HD|UHD)\s+Graphics\s+(?:5\d\d|6\d\d)|Iris\s+OpenGL\s+Engine/i.test(
                     renderer
                 );
@@ -3066,7 +3080,7 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
                 `Intel Mac SKU "${intelMacSku.id}" CPU vendor violation: requires an Intel Core/Xeon CPU, got "${cpuModel}"`
             );
         }
-        if (renderer && !intelMacSku.gpuPattern.test(renderer)) {
+        if (renderer && !intelMacSku.gpuPattern.test(renderer) && !matchesGeckoSanitizedPattern(intelMacSku.gpuPattern)) {
             issues.push(
                 `Intel Mac SKU "${intelMacSku.id}" GPU mismatch: WebGL renderer "${renderer}" does not match factory GPU specification`
             );
@@ -3145,7 +3159,7 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
     // =========================================================================
     const oemDeviceSku = lookupOemDeviceSku(deviceModel);
     const pcCpuSku = lookupPcCpuSku(cpuModel);
-    const pcGpuSku = lookupPcGpuSku(renderer);
+    const pcGpuSku = isGeckoSanitizedRenderer ? null : lookupPcGpuSku(renderer);
 
     if (oemDeviceSku) {
         matchedSku = oemDeviceSku.model;
@@ -3199,7 +3213,7 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
                 `OEM Ultrabook "${oemDeviceSku.model}" is integrated-GPU only and cannot house discrete GPU "${renderer}"`
             );
         }
-        if (renderer && oemDeviceSku.gpuPattern && !oemDeviceSku.gpuPattern.test(renderer)) {
+        if (renderer && oemDeviceSku.gpuPattern && !oemDeviceSku.gpuPattern.test(renderer) && !matchesGeckoSanitizedPattern(oemDeviceSku.gpuPattern)) {
             issues.push(
                 `OEM device model "${oemDeviceSku.model}" GPU mismatch: WebGL renderer "${renderer}" is not offered on ${oemDeviceSku.model}`
             );
@@ -3520,7 +3534,8 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
     }
     if (webgl.maxTextureSize !== undefined && webgl.maxTextureSize !== null) {
         const maxTex = Number(webgl.maxTextureSize);
-        if ((activeAppleSkuName || pcGpuSku) && maxTex !== 16384) {
+        const validSkuTex = isGeckoSanitizedRenderer ? (maxTex === 8192 || maxTex === 16384) : maxTex === 16384;
+        if ((activeAppleSkuName || pcGpuSku) && !validSkuTex) {
             const skuLabel = activeAppleSkuName || pcGpuSku.id;
             issues.push(
                 `WebGL MAX_TEXTURE_SIZE=${maxTex} contradicts GPU SKU "${skuLabel}" hardware specification (expected 16384)`
@@ -3532,7 +3547,8 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
 
     if (webgl.maxCubeMapTextureSize !== undefined && webgl.maxCubeMapTextureSize !== null) {
         const maxCube = Number(webgl.maxCubeMapTextureSize);
-        if ((activeAppleSkuName || pcGpuSku) && maxCube !== 16384) {
+        const validSkuCube = isGeckoSanitizedRenderer ? (maxCube === 8192 || maxCube === 16384) : maxCube === 16384;
+        if ((activeAppleSkuName || pcGpuSku) && !validSkuCube) {
             const skuLabel = activeAppleSkuName || pcGpuSku.id;
             issues.push(
                 `WebGL MAX_CUBE_MAP_TEXTURE_SIZE=${maxCube} contradicts GPU SKU "${skuLabel}" hardware specification (expected 16384)`
@@ -3542,10 +3558,11 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
 
     if (webgl.maxRenderbufferSize !== undefined && webgl.maxRenderbufferSize !== null) {
         const maxRb = Number(webgl.maxRenderbufferSize);
-        if ((activeAppleSkuName || pcGpuSku) && maxRb < 16384) {
+        const minExpectedRb = isGeckoSanitizedRenderer ? 8192 : 16384;
+        if ((activeAppleSkuName || pcGpuSku) && maxRb < minExpectedRb) {
             const skuLabel = activeAppleSkuName || pcGpuSku.id;
             issues.push(
-                `WebGL MAX_RENDERBUFFER_SIZE=${maxRb} contradicts GPU SKU "${skuLabel}" hardware specification (expected >= 16384)`
+                `WebGL MAX_RENDERBUFFER_SIZE=${maxRb} contradicts GPU SKU "${skuLabel}" hardware specification (expected >= ${minExpectedRb})`
             );
         }
     }

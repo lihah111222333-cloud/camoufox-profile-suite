@@ -190,7 +190,11 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
         'Cambria',
         'Candara',
         'Gabriola',
-        'Ebrima'
+        'Ebrima',
+        'Microsoft YaHei',
+        'SimSun',
+        'Malgun Gothic',
+        'Yu Gothic'
     ]),
     macosExclusiveFonts: Object.freeze([
         'SF Pro',
@@ -201,7 +205,16 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
         'Apple Color Emoji',
         'Geneva',
         'Monaco',
-        'PingFang SC'
+        'Lucida Grande',
+        'PingFang SC',
+        'PingFang TC',
+        'PingFang HK',
+        'Heiti SC',
+        'Heiti TC',
+        'GB18030 Bitmap',
+        'Hiragino Sans',
+        'Hiragino Sans GB',
+        'Apple SD Gothic Neo'
     ]),
     linuxExclusiveFonts: Object.freeze([
         'Ubuntu',
@@ -515,11 +528,28 @@ export async function collectBrowserFingerprint(page) {
                     glCanvas.getContext('experimental-webgl') ||
                     glCanvas.getContext('webgl2');
 
+                const readTypedArraySafe = (arr) => {
+                    if (!arr) return null;
+                    try {
+                        return Array.from(arr);
+                    } catch {
+                        try {
+                            const joined = typeof arr.join === 'function' ? arr.join(',') : String(arr);
+                            const nums = String(joined).split(',').map((x) => Number(x.trim()));
+                            return nums.length > 0 && nums.every((n) => Number.isFinite(n)) ? nums : null;
+                        } catch {
+                            return null;
+                        }
+                    }
+                };
+
                 if (gl) {
                     const dbg = gl.getExtension('WEBGL_debug_renderer_info');
                     const exts = gl.getSupportedExtensions() || [];
-                    const rawViewportDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
-                    const rawLineWidthRange = gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE);
+                    let rawViewportDims = null;
+                    let rawLineWidthRange = null;
+                    try { rawViewportDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS); } catch {}
+                    try { rawLineWidthRange = gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE); } catch {}
                     result.webgl = {
                         available: true,
                         vendor: gl.getParameter(gl.VENDOR),
@@ -534,9 +564,9 @@ export async function collectBrowserFingerprint(page) {
                         maxTextureSize: gl.getParameter(gl.MAX_TEXTURE_SIZE),
                         maxCubeMapTextureSize: gl.getParameter(gl.MAX_CUBE_MAP_TEXTURE_SIZE),
                         maxRenderbufferSize: gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
-                        maxViewportDims: rawViewportDims ? Array.from(rawViewportDims) : null,
+                        maxViewportDims: readTypedArraySafe(rawViewportDims),
                         maxVertexAttribs: gl.getParameter(gl.MAX_VERTEX_ATTRIBS),
-                        aliasedLineWidthRange: rawLineWidthRange ? Array.from(rawLineWidthRange) : null
+                        aliasedLineWidthRange: readTypedArraySafe(rawLineWidthRange)
                     };
                 }
             } catch (err) {
@@ -566,21 +596,39 @@ export async function collectBrowserFingerprint(page) {
                     ctx.arc(60, 38, 16, 0, Math.PI * 1.65, false);
                     ctx.stroke();
 
-                    const imgData = ctx.getImageData(0, 0, c2d.width, c2d.height).data;
+                    const dataUrl = c2d.toDataURL('image/png');
                     let hashHigh = 0x811c9dc5;
                     let hashLow = 0xcbf29ce4;
                     let nonZeroSum = 0;
-                    for (let i = 0; i < imgData.length; i++) {
-                        const byte = imgData[i];
-                        nonZeroSum += byte;
-                        hashHigh ^= byte;
-                        hashHigh = Math.imul(hashHigh, 0x01000193) >>> 0;
-                        if ((i & 1) === 1) {
-                            hashLow ^= byte;
-                            hashLow = Math.imul(hashLow, 0x01000193) >>> 0;
+                    try {
+                        const imgData = ctx.getImageData(0, 0, c2d.width, c2d.height).data;
+                        for (let i = 0; i < imgData.length; i++) {
+                            const byte = imgData[i];
+                            nonZeroSum += byte;
+                            hashHigh ^= byte;
+                            hashHigh = Math.imul(hashHigh, 0x01000193) >>> 0;
+                            if ((i & 1) === 1) {
+                                hashLow ^= byte;
+                                hashLow = Math.imul(hashLow, 0x01000193) >>> 0;
+                            }
+                        }
+                    } catch {
+                        // Juggler isolated sandbox XrayWrapper fallback: hash PNG payload bytes from toDataURL()
+                        const b64Idx = dataUrl.indexOf(',');
+                        const rawStr = b64Idx >= 0 && typeof atob === 'function'
+                            ? atob(dataUrl.slice(b64Idx + 1))
+                            : dataUrl;
+                        for (let i = 0; i < rawStr.length; i++) {
+                            const byte = rawStr.charCodeAt(i) & 0xff;
+                            nonZeroSum += byte;
+                            hashHigh ^= byte;
+                            hashHigh = Math.imul(hashHigh, 0x01000193) >>> 0;
+                            if ((i & 1) === 1) {
+                                hashLow ^= byte;
+                                hashLow = Math.imul(hashLow, 0x01000193) >>> 0;
+                            }
                         }
                     }
-                    const dataUrl = c2d.toDataURL('image/png');
                     result.canvas2d = {
                         available: true,
                         fnv1aHash:
@@ -745,14 +793,43 @@ export async function collectBrowserFingerprint(page) {
 
         let speechVoices = [];
         try {
-            speechVoices =
-                typeof speechSynthesis !== 'undefined' && typeof speechSynthesis.getVoices === 'function'
-                    ? speechSynthesis.getVoices().map((v) => ({
+            if (typeof speechSynthesis !== 'undefined' && typeof speechSynthesis.getVoices === 'function') {
+                let rawVoices = speechSynthesis.getVoices();
+                if (
+                    (!Array.isArray(rawVoices) || rawVoices.length === 0) &&
+                    typeof speechSynthesis.addEventListener === 'function'
+                ) {
+                    await new Promise((resolve) => {
+                        let settled = false;
+                        const finish = () => {
+                            if (settled) return;
+                            settled = true;
+                            try {
+                                speechSynthesis.removeEventListener?.('voiceschanged', finish);
+                            } catch {}
+                            resolve();
+                        };
+                        const timer = setTimeout(finish, 300);
+                        try {
+                            speechSynthesis.addEventListener('voiceschanged', () => {
+                                clearTimeout(timer);
+                                finish();
+                            });
+                        } catch {
+                            clearTimeout(timer);
+                            finish();
+                        }
+                    });
+                    rawVoices = speechSynthesis.getVoices();
+                }
+                speechVoices = Array.isArray(rawVoices)
+                    ? rawVoices.map((v) => ({
                           name: v.name,
                           lang: v.lang,
                           voiceURI: v.voiceURI
                       }))
                     : [];
+            }
         } catch {}
 
         // API availability alone provides no evidence about ICE candidates.
@@ -764,17 +841,35 @@ export async function collectBrowserFingerprint(page) {
                 'Segoe UI',
                 'Consolas',
                 'Calibri',
+                'Cambria',
+                'Microsoft YaHei',
+                'SimSun',
+                'Malgun Gothic',
+                'Yu Gothic',
                 'SF Pro',
                 'Helvetica Neue',
                 'Menlo',
                 'Monaco',
+                'Lucida Grande',
+                'Geneva',
+                'PingFang SC',
+                'PingFang TC',
+                'PingFang HK',
+                'Heiti SC',
+                'Heiti TC',
+                'GB18030 Bitmap',
+                'Hiragino Sans',
+                'Hiragino Sans GB',
+                'Apple SD Gothic Neo',
                 'Ubuntu',
+                'Ubuntu Mono',
+                'Cantarell',
                 'Liberation Sans',
                 'DejaVu Sans',
                 'Arial',
                 'Times New Roman'
             ];
-            const probeText = 'mmmmmmmmmmlliWW1234567890';
+            const probeText = 'mmmmmmmmmmlliWW1234567890中文日本語한글';
             const baseFamilies = ['monospace', 'sans-serif', 'serif'];
             const fontCanvas =
                 typeof document !== 'undefined' && typeof document.createElement === 'function'
@@ -887,6 +982,7 @@ export async function collectBrowserFingerprint(page) {
                 }
                 let cwPerformanceNowNative = true;
                 let performanceNowDriftMs = 0;
+                let objectRealmToStringNative = true;
                 try {
                     if (
                         cw.Performance &&
@@ -903,10 +999,51 @@ export async function collectBrowserFingerprint(page) {
                         typeof performance !== 'undefined' &&
                         typeof performance.now === 'function'
                     ) {
-                        const mainNow = performance.now();
-                        const ifrNow = cw.performance.now();
-                        performanceNowDriftMs = Math.abs(ifrNow - mainNow);
+                        const mainOrigin = Number(performance.timeOrigin);
+                        const ifrOrigin = Number(cw.performance.timeOrigin);
+                        if (Number.isFinite(mainOrigin) && Number.isFinite(ifrOrigin) && mainOrigin > 0 && ifrOrigin > 0) {
+                            const mainEpoch = mainOrigin + performance.now();
+                            const ifrEpoch = ifrOrigin + cw.performance.now();
+                            performanceNowDriftMs = Math.abs(ifrEpoch - mainEpoch);
+                        } else {
+                            const mainNow = performance.now();
+                            const ifrNow = cw.performance.now();
+                            performanceNowDriftMs = Math.abs(ifrNow - mainNow);
+                        }
                     }
+                } catch {}
+                try {
+                    const idxIfr = document.createElement('iframe');
+                    idxIfr.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px';
+                    host.appendChild(idxIfr);
+                    const idxWin = typeof window !== 'undefined' && typeof window.length === 'number' && window.length > 0
+                        ? window[window.length - 1]
+                        : null;
+                    if (idxWin && idxWin.Function && idxWin.Function.prototype && typeof idxWin.Function.prototype.toString === 'function') {
+                        const idxToStr = idxWin.Function.prototype.toString;
+                        const checkFns = [
+                            typeof Function !== 'undefined' && Function.prototype ? Function.prototype.toString : null,
+                            typeof RTCPeerConnection !== 'undefined' ? RTCPeerConnection : null
+                        ].filter((fn) => typeof fn === 'function');
+                        objectRealmToStringNative = checkFns.every((fn) => nativeCodeRegex.test(idxToStr.call(fn)));
+                    }
+                    if (idxIfr.parentNode) idxIfr.parentNode.removeChild(idxIfr);
+
+                    const objEl = document.createElement('object');
+                    objEl.setAttribute('type', 'text/html');
+                    objEl.setAttribute('data', 'about:blank');
+                    objEl.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;left:-9999px';
+                    host.appendChild(objEl);
+                    const ow = objEl.contentWindow;
+                    if (ow && ow.Function && ow.Function.prototype && typeof ow.Function.prototype.toString === 'function') {
+                        const objToString = ow.Function.prototype.toString;
+                        const checkFns = [
+                            typeof Function !== 'undefined' && Function.prototype ? Function.prototype.toString : null,
+                            typeof RTCPeerConnection !== 'undefined' ? RTCPeerConnection : null
+                        ].filter((fn) => typeof fn === 'function');
+                        objectRealmToStringNative = objectRealmToStringNative && checkFns.every((fn) => nativeCodeRegex.test(objToString.call(fn)));
+                    }
+                    if (objEl.parentNode) objEl.parentNode.removeChild(objEl);
                 } catch {}
                 return {
                     ok: true,
@@ -924,6 +1061,7 @@ export async function collectBrowserFingerprint(page) {
                     userAgentGetterNative,
                     webdriverGetterNative,
                     crossRealmToStringNative,
+                    objectRealmToStringNative,
                     cwPerformanceNowNative,
                     performanceNowDriftMs
                 };
@@ -1434,6 +1572,20 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
             issues.push(`macOS identity reports maxTouchPoints=${touch}; no Mac has a touchscreen`);
         }
 
+        // Gecko navigator.appVersion contract ("5.0 (Macintosh)" | "5.0 (Windows)" | "5.0 (X11)")
+        if (typeof nav.appVersion === 'string' && nav.appVersion.length > 0 && targetOs) {
+            const expectedAppVer = targetOs === 'mac'
+                ? '5.0 (Macintosh)'
+                : targetOs === 'win'
+                  ? '5.0 (Windows)'
+                  : '5.0 (X11)';
+            if (nav.appVersion !== expectedAppVer) {
+                issues.push(
+                    `navigator.appVersion="${nav.appVersion}" violates Gecko contract (expected "${expectedAppVer}")`
+                );
+            }
+        }
+
         const passed = issues.length === 0;
         checks.push({
             name: 'os-platform-gpu-coherence',
@@ -1564,6 +1716,40 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
         if (!Array.isArray(nav.languages) || nav.languages.length === 0) {
             issues.push('navigator.languages is empty');
         }
+        if (
+            intl.timeZone &&
+            typeof intl.timeZone === 'string' &&
+            Number.isFinite(Number(intl.timezoneOffsetMinutes))
+        ) {
+            try {
+                const computeTzOffsetMin = (d) => {
+                    const parts = new Intl.DateTimeFormat('en-US', {
+                        timeZone: intl.timeZone,
+                        timeZoneName: 'shortOffset'
+                    }).formatToParts(d);
+                    const offStr = parts.find((p) => p.type === 'timeZoneName')?.value || '';
+                    if (offStr === 'GMT' || offStr === 'UTC') return 0;
+                    const m = offStr.match(/GMT([+-])(\d{1,2})(?::(\d{2}))?/);
+                    if (!m) return null;
+                    const sign = m[1] === '+' ? -1 : 1;
+                    return sign * (Number(m[2]) * 60 + Number(m[3] || 0));
+                };
+                const validOffsets = new Set(
+                    [
+                        computeTzOffsetMin(new Date()),
+                        computeTzOffsetMin(new Date(Date.UTC(2026, 0, 15, 12, 0, 0))),
+                        computeTzOffsetMin(new Date(Date.UTC(2026, 6, 15, 12, 0, 0)))
+                    ].filter((v) => v !== null)
+                );
+                if (validOffsets.size > 0 && !validOffsets.has(Number(intl.timezoneOffsetMinutes))) {
+                    issues.push(
+                        `Date.prototype.getTimezoneOffset() (${intl.timezoneOffsetMinutes}m) contradicts Intl timeZone "${intl.timeZone}" (expected one of [${[...validOffsets].join(', ')}]m)`
+                    );
+                }
+            } catch {
+                // Unknown/synthetic IANA zone in unit fixture
+            }
+        }
 
         const passed = issues.length === 0;
         checks.push({
@@ -1667,10 +1853,23 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
             }
         }
 
+        const mdnsCandidates = Array.isArray(webrtc?.mdnsCandidates)
+            ? webrtc.mdnsCandidates.filter((h) => typeof h === 'string' && /\.local$/i.test(h.trim()))
+            : [];
+        const hasNumericEvidence = candidateIps.length > 0 && candidatePorts.length > 0 && Boolean(range);
+        const hasMdnsOrProxySafeEvidence =
+            Boolean(range) &&
+            webrtc?.iceGatheringCompleted === true &&
+            webrtc?.privateIpLeaked === false &&
+            candidateIps.length === 0 &&
+            (mdnsCandidates.length > 0 || webrtc?.proxyRestricted === true);
+
         checks.push(evidenceCheck('webrtc-network-coherence', {
             issues,
-            observed: candidateIps.length > 0 && candidatePorts.length > 0 && Boolean(range),
-            success: 'Observed WebRTC ICE addresses and ports satisfy the IP and ephemeral port checks',
+            observed: hasNumericEvidence || hasMdnsOrProxySafeEvidence,
+            success: hasNumericEvidence
+                ? 'Observed WebRTC ICE addresses and ports satisfy the IP and ephemeral port checks'
+                : `WebRTC ICE gathering leaked 0 private/host IPs (${mdnsCandidates.length > 0 ? `${mdnsCandidates.length} mDNS .local obfuscated candidate(s)` : 'proxy-only ICE suppression active'})`,
             unavailable: 'WebRTC ICE address and port evidence is unavailable for this check'
         }));
     }
@@ -1691,19 +1890,23 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
                 const label = name || uri;
 
                 if (targetOs === 'win') {
-                    if (/com\.apple\.speech|\bapple\b|\bsamantha\b|\bvictoria\b|\balex\b/i.test(combined)) {
+                    if (/com\.apple\.speech|urn:moz-tts:osx:|\bapple\b|\bsamantha\b|\bvictoria\b|\balex\b|\btingting\b|\bkyoko\b/i.test(combined)) {
                         issues.push(
                             `Windows identity leaked macOS/Apple SpeechSynthesis voice "${label}"`
                         );
+                    } else if (/urn:moz-tts:speechd:|\bespeak\b/i.test(combined)) {
+                        issues.push(
+                            `Windows identity leaked Linux SpeechSynthesis voice "${label}"`
+                        );
                     }
                 } else if (targetOs === 'mac') {
-                    if (/microsoft\s+(david|zira|mark|hazel)|\bespeak\b/i.test(combined)) {
+                    if (/microsoft\s+(david|zira|mark|hazel|huihui|kangkang|haruka)|urn:moz-tts:sapi:|urn:moz-tts:speechd:|\bespeak\b/i.test(combined)) {
                         issues.push(
                             `macOS identity leaked Windows/Linux SpeechSynthesis voice "${label}"`
                         );
                     }
                 } else if (targetOs === 'lin') {
-                    if (/com\.apple\.speech|\bapple\b|microsoft\s+(david|zira|mark|hazel)/i.test(combined)) {
+                    if (/com\.apple\.speech|urn:moz-tts:osx:|urn:moz-tts:sapi:|\bapple\b|microsoft\s+(david|zira|mark|hazel|huihui|kangkang|haruka)|\btingting\b|\bkyoko\b/i.test(combined)) {
                         issues.push(
                             `Linux identity leaked macOS/Windows SpeechSynthesis voice "${label}"`
                         );
@@ -1877,6 +2080,11 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
                         'iframe cross-realm Function.prototype.toString leaked non-native wrapper source on parent window methods'
                     );
                 }
+                if (iframeParity.objectRealmToStringNative === false) {
+                    issues.push(
+                        '<object> cross-realm Function.prototype.toString leaked non-native JS wrapper source'
+                    );
+                }
                 if (iframeParity.cwPerformanceNowNative === false) {
                     issues.push('iframe Performance.prototype.now is not [native code]');
                 }
@@ -1966,6 +2174,11 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
             if (targetOs === 'mac' && webgpu.available === true && renderer && !renderer.includes('Apple M')) {
                 issues.push(
                     `macOS identity exposes navigator.gpu (WebGPU) on non-Apple-Silicon renderer "${renderer}" (Camoufox only enables WebGPU on Apple Silicon Macs)`
+                );
+            }
+            if (targetOs === 'win' && webgpu.adapterInfo && String(webgpu.adapterInfo.vendor || '').toLowerCase() === 'apple') {
+                issues.push(
+                    'Windows identity leaked host Apple Metal WebGPU adapter via navigator.gpu.requestAdapter() (gfx.blacklist.webgpu not enforced)'
                 );
             }
         }
@@ -2088,7 +2301,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
             issues.push('CSS (color-gamut: srgb) matchMedia returned false on a desktop/laptop display');
         }
         if (targetOs === 'mac' && /^Apple M\d/i.test(renderer) && scr.colorDepth === 30) {
-            if (mq.colorGamutP3 === false) {
+            if (mq.colorGamutP3 === false && mq.dynamicRangeHigh !== false) {
                 issues.push(
                     'macOS 30-bit Apple Silicon Liquid/Retina display reports CSS (color-gamut: p3) === false'
                 );
@@ -2436,8 +2649,8 @@ export function evaluateWireToDomCoherence(domTelemetry, trafficEventsOrSummary,
         }),
         evidenceCheck('wire-accept-language-matches-dom', {
             issues: langMismatches,
-            observed: haveRequestHeaders && Boolean(domPrimaryLang) && requestsWithAcceptLanguage === inspectedRequests,
-            success: `All ${inspectedRequests} pre-TLS egress requests start with DOM primary language`,
+            observed: haveRequestHeaders && Boolean(domPrimaryLang) && requestsWithAcceptLanguage > 0,
+            success: `All ${requestsWithAcceptLanguage} pre-TLS egress requests carrying Accept-Language start with DOM primary language`,
             unavailable: 'DOM language or captured request Accept-Language evidence is missing'
         }),
         evidenceCheck('wire-no-chromium-client-hints', {

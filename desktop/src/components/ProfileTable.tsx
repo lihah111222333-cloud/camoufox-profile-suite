@@ -178,6 +178,7 @@ export function ProfileTable({
   const [revealedPass, setRevealedPass] = useState<Set<string>>(() => new Set());
   const [copiedCell, setCopiedCell] = useState<string | null>(null);
   const [autofillingKey, setAutofillingKey] = useState<string | null>(null);
+  const [translateBadge, setTranslateBadge] = useState<Record<string, string>>({});
   const copyCell = (key: string, value: string) => {
     void navigator.clipboard?.writeText(value).catch(() => {});
     setCopiedCell(key);
@@ -192,6 +193,33 @@ export function ProfileTable({
       // ignore
     } finally {
       window.setTimeout(() => setAutofillingKey((cur) => (cur === k ? null : cur)), 900);
+    }
+  };
+  const triggerTranslate = async (profileId: string) => {
+    const k = `${profileId}:translate`;
+    if (autofillingKey === k) return;
+    setAutofillingKey(k);
+    setTranslateBadge((prev) => ({ ...prev, [profileId]: isZh ? "⏳ 翻译中" : "⏳ Translating" }));
+    try {
+      const res = await api.translateProfilePage(profileId, "zh-CN");
+      const doneText = res.mode === "restored"
+        ? (isZh ? "↩ 已还原" : "↩ Restored")
+        : res.translatedCount === 0
+          ? (isZh ? "✓ 已是中文" : "✓ Chinese")
+          : (isZh ? "✓ 已译中文" : "✓ Translated");
+      setTranslateBadge((prev) => ({ ...prev, [profileId]: doneText }));
+    } catch {
+      setTranslateBadge((prev) => ({ ...prev, [profileId]: isZh ? "⚠ 失败" : "⚠ Failed" }));
+    } finally {
+      setAutofillingKey((cur) => (cur === k ? null : cur));
+      window.setTimeout(() => {
+        setTranslateBadge((prev) => {
+          if (!prev[profileId]) return prev;
+          const next = { ...prev };
+          delete next[profileId];
+          return next;
+        });
+      }, 1600);
     }
   };
   const togglePass = (id: string) => {
@@ -673,9 +701,20 @@ export function ProfileTable({
                   </button>
                 )}
                 {open && (
-                  <button className="ghost" disabled={busy} onClick={() => onStop(p)}>
-                    {t("row.close")}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="ghost"
+                      disabled={autofillingKey === `${p.id}:translate`}
+                      title={isZh ? "谷歌翻译当前活动标签页为简体中文（再次点击还原原文）" : "Translate active tab to Simplified Chinese via Google Translate (click again to restore)"}
+                      onClick={() => void triggerTranslate(p.id)}
+                    >
+                      {translateBadge[p.id] || (isZh ? "🌐 译中文" : "🌐 译中文")}
+                    </button>
+                    <button className="ghost" disabled={busy} onClick={() => onStop(p)}>
+                      {t("row.close")}
+                    </button>
+                  </>
                 )}
                 {!open && locked && canForce && (
                   <button className="danger" disabled={busy || starting} onClick={() => onLaunch(p, true)}>

@@ -7,12 +7,73 @@
 // Strictly binds to 127.0.0.1 on an ephemeral port and never logs credentials.
 
 import dgram from 'node:dgram';
+import dns from 'node:dns/promises';
 import net from 'node:net';
+import { pipeline } from 'node:stream';
+import tls from 'node:tls';
 
 const SOCKS_VER = 0x05;
+const MAX_HANDSHAKE_BUFFER_BYTES = 65536;
+const IDLE_SOCKET_TIMEOUT_MS = 180_000;
+const DNS_CACHE_TTL_MS = 30_000;
+
+function configureRelaySocket(socket, onTimeout) {
+    try {
+        socket.setNoDelay(true);
+        socket.setKeepAlive(true, 30_000);
+        if (typeof onTimeout === 'function') {
+            socket.setTimeout(IDLE_SOCKET_TIMEOUT_MS, onTimeout);
+        }
+    } catch {
+        // ignore socket option errors on closing fds
+    }
+}
+
+function createCachedHostResolver(rawHost) {
+    const host = String(rawHost || '').trim();
+    if (!host || net.isIP(host) !== 0) {
+        return {
+            resolve: async () => host,
+            invalidate: () => {}
+        };
+    }
+    let cachedIp = null;
+    let expiresAt = 0;
+    let inflight = null;
+
+    return {
+        async resolve() {
+            const now = Date.now();
+            if (cachedIp && now < expiresAt) return cachedIp;
+            if (inflight) return inflight;
+            inflight = dns.lookup(host)
+                .then((res) => {
+                    if (res?.address) {
+                        cachedIp = res.address;
+                        expiresAt = Date.now() + DNS_CACHE_TTL_MS;
+                        return res.address;
+                    }
+                    return host;
+                })
+                .catch(() => host)
+                .finally(() => {
+                    inflight = null;
+                });
+            return inflight;
+        },
+        invalidate() {
+            cachedIp = null;
+            expiresAt = 0;
+        }
+    };
+}
 
 function readExact(socket, length, timeoutMs = 15000) {
     return new Promise((resolve, reject) => {
+        if (length <= 0) {
+            resolve(Buffer.alloc(0));
+            return;
+        }
         if (!socket.__rxBuf) socket.__rxBuf = Buffer.alloc(0);
         if (socket.__rxBuf.length >= length) {
             const head = socket.__rxBuf.subarray(0, length);
@@ -40,6 +101,10 @@ function readExact(socket, length, timeoutMs = 15000) {
         const timer = setTimeout(() => finish(new Error('SOCKS5 handshake timeout')), timeoutMs);
 
         const onData = (chunk) => {
+            if (socket.__rxBuf.length + chunk.length > MAX_HANDSHAKE_BUFFER_BYTES) {
+                finish(new Error('SOCKS5 handshake buffer limit exceeded'));
+                return;
+            }
             socket.__rxBuf = Buffer.concat([socket.__rxBuf, chunk]);
             if (socket.__rxBuf.length >= length) {
                 const head = socket.__rxBuf.subarray(0, length);
@@ -113,94 +178,148 @@ function buildSocks5Reply(rep, ip = '127.0.0.1', port = 0) {
     return buf;
 }
 
-async function connectUpstreamSocks5(upstream) {
+async function connectUpstreamSocks5(upstream, { hostResolver, activeSockets, isCancelled }) {
+    const connectHost = await hostResolver.resolve();
+    if (isCancelled()) {
+        throw new Error('Client cancelled before upstream dial');
+    }
+
     const socket = net.createConnection({
-        host: upstream.host,
-        port: Number(upstream.port)
+        host: connectHost,
+        port: Number(upstream.port),
+        noDelay: true,
+        keepAlive: true,
+        keepAliveInitialDelay: 30_000
     });
+    socket.on('error', () => {});
+    activeSockets.add(socket);
+    socket.once('close', () => activeSockets.delete(socket));
 
-    await new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
-            socket.destroy();
-            reject(new Error('Upstream SOCKS5 connect timeout'));
-        }, 15000);
-        socket.once('connect', () => {
-            clearTimeout(timer);
-            resolve();
+    try {
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                hostResolver.invalidate();
+                socket.destroy();
+                reject(new Error('Upstream SOCKS5 connect timeout'));
+            }, 15000);
+            const onConnect = () => {
+                clearTimeout(timer);
+                socket.off('error', onErr);
+                resolve();
+            };
+            const onErr = (err) => {
+                clearTimeout(timer);
+                socket.off('connect', onConnect);
+                hostResolver.invalidate();
+                reject(err);
+            };
+            socket.once('connect', onConnect);
+            socket.once('error', onErr);
         });
-        socket.once('error', (err) => {
-            clearTimeout(timer);
-            reject(err);
-        });
-    });
 
-    const hasAuth = Boolean(upstream.username);
-    const methods = hasAuth ? [0x00, 0x02] : [0x00];
-    socket.write(Buffer.from([SOCKS_VER, methods.length, ...methods]));
-
-    const greeting = await readExact(socket, 2);
-    if (greeting[0] !== SOCKS_VER || greeting[1] === 0xff) {
-        socket.destroy();
-        throw new Error('Upstream SOCKS5 rejected auth methods');
-    }
-
-    if (greeting[1] === 0x02) {
-        const userBuf = Buffer.from(String(upstream.username || ''), 'utf8').subarray(0, 255);
-        const passBuf = Buffer.from(String(upstream.password || ''), 'utf8').subarray(0, 255);
-        const authReq = Buffer.concat([
-            Buffer.from([0x01, userBuf.length]),
-            userBuf,
-            Buffer.from([passBuf.length]),
-            passBuf
-        ]);
-        socket.write(authReq);
-        const authResp = await readExact(socket, 2);
-        if (authResp[1] !== 0x00) {
+        if (isCancelled()) {
             socket.destroy();
-            throw new Error('Upstream SOCKS5 authentication failed');
+            throw new Error('Client cancelled during upstream connect');
         }
-    }
 
-    return socket;
+        const hasAuth = Boolean(upstream.username);
+        const methods = hasAuth ? [0x00, 0x02] : [0x00];
+        socket.write(Buffer.from([SOCKS_VER, methods.length, ...methods]));
+
+        const greeting = await readExact(socket, 2);
+        if (greeting[0] !== SOCKS_VER || greeting[1] === 0xff) {
+            socket.destroy();
+            throw new Error('Upstream SOCKS5 rejected auth methods');
+        }
+
+        if (greeting[1] === 0x02) {
+            const userBuf = Buffer.from(String(upstream.username || ''), 'utf8').subarray(0, 255);
+            const passBuf = Buffer.from(String(upstream.password || ''), 'utf8').subarray(0, 255);
+            const authReq = Buffer.concat([
+                Buffer.from([0x01, userBuf.length]),
+                userBuf,
+                Buffer.from([passBuf.length]),
+                passBuf
+            ]);
+            socket.write(authReq);
+            const authResp = await readExact(socket, 2);
+            if (authResp[1] !== 0x00) {
+                socket.destroy();
+                throw new Error('Upstream SOCKS5 authentication failed');
+            }
+        }
+
+        if (isCancelled()) {
+            socket.destroy();
+            throw new Error('Client cancelled after upstream auth');
+        }
+
+        return socket;
+    } catch (err) {
+        try { socket.destroy(); } catch { /* ignore */ }
+        throw err;
+    }
 }
 
-async function handleSocks5Client(clientSocket, upstream, activeSockets) {
+async function readLocalSocks5Request(clientSocket) {
+    const head = await readExact(clientSocket, 2);
+    if (head[0] !== SOCKS_VER) {
+        throw new Error('Invalid SOCKS5 version');
+    }
+    await readExact(clientSocket, head[1]);
+    clientSocket.write(Buffer.from([SOCKS_VER, 0x00]));
+
+    const reqHead = await readExact(clientSocket, 3);
+    const cmd = reqHead[1];
+    const target = await readSocks5Address(clientSocket);
+    return { cmd, target };
+}
+
+async function handleSocks5Client(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, blockUdp = false }) {
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
-    clientSocket.once('close', () => activeSockets.delete(clientSocket));
 
+    let closed = false;
     let upstreamSocket = null;
     let localUdp = null;
     let upstreamUdp = null;
 
     const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        activeClosers.delete(cleanup);
+        activeSockets.delete(clientSocket);
         try { upstreamSocket?.destroy(); } catch { /* ignore */ }
+        try { clientSocket.destroy(); } catch { /* ignore */ }
         try { localUdp?.close(); } catch { /* ignore */ }
         try { upstreamUdp?.close(); } catch { /* ignore */ }
         localUdp = null;
         upstreamUdp = null;
     };
 
+    activeClosers.add(cleanup);
+    configureRelaySocket(clientSocket, cleanup);
+    clientSocket.once('close', cleanup);
+    clientSocket.once('error', cleanup);
+
+    // Overlap WAN TCP + SOCKS5 auth handshake with local loopback SOCKS5 greeting
+    const upstreamPromise = connectUpstreamSocks5(upstream, {
+        hostResolver,
+        activeSockets,
+        isCancelled: () => closed || clientSocket.destroyed
+    });
+    upstreamPromise.catch(() => {});
+
     try {
-        // 1. Local browser SOCKS5 greeting (no auth required on 127.0.0.1)
-        const head = await readExact(clientSocket, 2);
-        if (head[0] !== SOCKS_VER) {
-            clientSocket.destroy();
+        const { cmd, target } = await readLocalSocks5Request(clientSocket);
+        upstreamSocket = await upstreamPromise;
+        if (closed || clientSocket.destroyed) {
+            cleanup();
             return;
         }
-        await readExact(clientSocket, head[1]);
-        clientSocket.write(Buffer.from([SOCKS_VER, 0x00]));
-
-        // 2. Local browser SOCKS5 request header
-        const reqHead = await readExact(clientSocket, 3);
-        const cmd = reqHead[1];
-        const target = await readSocks5Address(clientSocket);
-
-        // 3. Connect & authenticate with upstream SOCKS5
-        upstreamSocket = await connectUpstreamSocks5(upstream);
-        upstreamSocket.on('error', () => cleanup());
-        activeSockets.add(upstreamSocket);
-        upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+        configureRelaySocket(upstreamSocket, cleanup);
+        upstreamSocket.once('error', cleanup);
+        upstreamSocket.once('close', cleanup);
 
         if (cmd === 0x01) {
             // ---- TCP CONNECT ----
@@ -210,8 +329,10 @@ async function handleSocks5Client(clientSocket, upstream, activeSockets) {
             const respHead = await readExact(upstreamSocket, 3);
             const bound = await readSocks5Address(upstreamSocket);
             if (respHead[1] !== 0x00) {
-                clientSocket.write(buildSocks5Reply(respHead[1]));
-                clientSocket.end();
+                try {
+                    clientSocket.write(buildSocks5Reply(respHead[1]));
+                    clientSocket.end();
+                } catch { /* ignore */ }
                 cleanup();
                 return;
             }
@@ -221,40 +342,49 @@ async function handleSocks5Client(clientSocket, upstream, activeSockets) {
             const leftU = drainBuffered(upstreamSocket);
             if (leftC) upstreamSocket.write(leftC);
             if (leftU) clientSocket.write(leftU);
-            clientSocket.pipe(upstreamSocket);
-            upstreamSocket.pipe(clientSocket);
-            clientSocket.once('error', cleanup);
-            clientSocket.once('close', cleanup);
-            upstreamSocket.once('error', () => clientSocket.destroy());
-            upstreamSocket.once('close', () => clientSocket.destroy());
+            pipeline(clientSocket, upstreamSocket, cleanup);
+            pipeline(upstreamSocket, clientSocket, cleanup);
             return;
         }
 
         if (cmd === 0x03) {
+            if (blockUdp) {
+                try {
+                    clientSocket.write(buildSocks5Reply(0x07));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
             // ---- UDP ASSOCIATE (RFC 1928 §7) ----
             const udpAssocReq = Buffer.from([
                 SOCKS_VER, 0x03, 0x00,
-                0x01, 0, 0, 0, 0, // 0.0.0.0
-                0, 0              // port 0
+                0x01, 0, 0, 0, 0,
+                0, 0
             ]);
             upstreamSocket.write(udpAssocReq);
 
             const respHead = await readExact(upstreamSocket, 3);
             const upstreamBound = await readSocks5Address(upstreamSocket);
             if (respHead[1] !== 0x00 || !upstreamBound.port) {
-                clientSocket.write(buildSocks5Reply(respHead[1] || 0x01));
-                clientSocket.end();
+                try {
+                    clientSocket.write(buildSocks5Reply(respHead[1] || 0x01));
+                    clientSocket.end();
+                } catch { /* ignore */ }
                 cleanup();
                 return;
             }
 
-            const upstreamUdpHost = (!upstreamBound.host || upstreamBound.host === '0.0.0.0' || upstreamBound.host === '::')
+            const rawUdpHost = (!upstreamBound.host || upstreamBound.host === '0.0.0.0' || upstreamBound.host === '::')
                 ? upstream.host
                 : upstreamBound.host;
+            const upstreamUdpHost = rawUdpHost === upstream.host
+                ? await hostResolver.resolve()
+                : rawUdpHost;
             const upstreamUdpPort = upstreamBound.port;
 
             localUdp = dgram.createSocket('udp4');
-            upstreamUdp = dgram.createSocket('udp4');
+            upstreamUdp = dgram.createSocket(net.isIP(upstreamUdpHost) === 6 ? 'udp6' : 'udp4');
 
             await new Promise((resolve, reject) => {
                 localUdp.once('error', reject);
@@ -266,21 +396,28 @@ async function handleSocks5Client(clientSocket, upstream, activeSockets) {
 
             await new Promise((resolve, reject) => {
                 upstreamUdp.once('error', reject);
-                upstreamUdp.bind(0, () => {
+                upstreamUdp.connect(upstreamUdpPort, upstreamUdpHost, () => {
                     upstreamUdp.off('error', reject);
                     resolve();
                 });
             });
 
+            if (closed || clientSocket.destroyed) {
+                cleanup();
+                return;
+            }
+
             let clientUdpEndpoint = null;
 
             localUdp.on('message', (msg, rinfo) => {
-                // Only accept UDP packets from loopback
                 if (rinfo.address !== '127.0.0.1') return;
-                clientUdpEndpoint = { address: rinfo.address, port: rinfo.port };
-                // Forward RFC 1928 SOCKS5 UDP datagram verbatim to upstream UDP relay
+                if (!clientUdpEndpoint) {
+                    clientUdpEndpoint = { address: rinfo.address, port: rinfo.port };
+                } else if (clientUdpEndpoint.port !== rinfo.port) {
+                    return;
+                }
                 try {
-                    upstreamUdp?.send(msg, upstreamUdpPort, upstreamUdpHost);
+                    upstreamUdp?.send(msg);
                 } catch {
                     // ignore transient send errors
                 }
@@ -301,27 +438,21 @@ async function handleSocks5Client(clientSocket, upstream, activeSockets) {
             const localUdpPort = localUdp.address().port;
             clientSocket.write(buildSocks5Reply(0x00, '127.0.0.1', localUdpPort));
 
-            // Keep UDP relay alive strictly for the lifetime of the TCP control channel
             clientSocket.on('data', () => {});
             upstreamSocket.on('data', () => {});
-            clientSocket.once('close', cleanup);
-            clientSocket.once('error', cleanup);
-            upstreamSocket.once('close', () => {
-                cleanup();
-                clientSocket.destroy();
-            });
-            upstreamSocket.once('error', () => {
-                cleanup();
-                clientSocket.destroy();
-            });
             return;
         }
 
-        // Unsupported command (BIND etc.)
-        clientSocket.write(buildSocks5Reply(0x07));
-        clientSocket.end();
+        try {
+            clientSocket.write(buildSocks5Reply(0x07));
+            clientSocket.end();
+        } catch { /* ignore */ }
         cleanup();
     } catch {
+        try {
+            const up = await upstreamPromise.catch(() => null);
+            up?.destroy();
+        } catch { /* ignore */ }
         try {
             if (!clientSocket.destroyed) {
                 clientSocket.write(buildSocks5Reply(0x01));
@@ -334,10 +465,9 @@ async function handleSocks5Client(clientSocket, upstream, activeSockets) {
     }
 }
 
-function handleHttpProxyClient(clientSocket, upstream, activeSockets) {
+function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, tlsSessionBox }) {
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
-    clientSocket.once('close', () => activeSockets.delete(clientSocket));
 
     const authHeader = upstream.username
         ? `Proxy-Authorization: Basic ${Buffer.from(`${upstream.username}:${upstream.password || ''}`).toString('base64')}\r\n`
@@ -345,55 +475,124 @@ function handleHttpProxyClient(clientSocket, upstream, activeSockets) {
 
     let buffered = Buffer.alloc(0);
     let upstreamSocket = null;
+    let closed = false;
+    let connectTimer = setTimeout(() => cleanup(), 15000);
+
+    const clearConnectTimer = () => {
+        if (connectTimer) {
+            clearTimeout(connectTimer);
+            connectTimer = null;
+        }
+    };
 
     const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        clearConnectTimer();
+        activeClosers.delete(cleanup);
+        activeSockets.delete(clientSocket);
         try { upstreamSocket?.destroy(); } catch { /* ignore */ }
         try { clientSocket.destroy(); } catch { /* ignore */ }
     };
 
+    activeClosers.add(cleanup);
+    configureRelaySocket(clientSocket, cleanup);
+    clientSocket.once('error', cleanup);
+    clientSocket.once('close', cleanup);
+
     const onData = (chunk) => {
+        if (buffered.length + chunk.length > MAX_HANDSHAKE_BUFFER_BYTES) {
+            cleanup();
+            return;
+        }
         buffered = Buffer.concat([buffered, chunk]);
         const headerEnd = buffered.indexOf('\r\n\r\n');
         if (headerEnd === -1) {
-            if (buffered.length > 65536) cleanup();
             return;
         }
         clientSocket.off('data', onData);
+        clientSocket.pause();
 
         const rawHead = buffered.subarray(0, headerEnd).toString('latin1');
         const rest = buffered.subarray(headerEnd + 4);
+        buffered = Buffer.alloc(0);
+
         const lines = rawHead.split('\r\n');
-        const filtered = lines.filter((line, idx) => idx === 0 || !/^proxy-authorization:/i.test(line));
-        const injected = `${filtered.join('\r\n')}\r\n${authHeader}\r\n`;
-
-        upstreamSocket = net.createConnection({
-            host: upstream.host,
-            port: Number(upstream.port)
+        const isConnectTunnel = /^CONNECT\s+/i.test(lines[0] || '');
+        const hasUpgrade = lines.some((l, i) => i > 0 && /^upgrade:/i.test(l));
+        const forceClosePlainHttp = !isConnectTunnel && !hasUpgrade;
+        const filtered = lines.filter((line, idx) => {
+            if (idx === 0) return true;
+            if (/^proxy-authorization:/i.test(line)) return false;
+            if (forceClosePlainHttp && /^(?:connection|proxy-connection):/i.test(line)) return false;
+            return true;
         });
-        activeSockets.add(upstreamSocket);
-        upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+        const connHeaders = forceClosePlainHttp ? 'Connection: close\r\nProxy-Connection: close\r\n' : '';
+        const injected = `${filtered.join('\r\n')}\r\n${authHeader}${connHeaders}\r\n`;
 
-        upstreamSocket.once('connect', () => {
-            upstreamSocket.write(Buffer.from(injected, 'latin1'));
-            if (rest.length > 0) upstreamSocket.write(rest);
-            clientSocket.pipe(upstreamSocket);
-            upstreamSocket.pipe(clientSocket);
-        });
-        upstreamSocket.once('error', cleanup);
-        upstreamSocket.once('close', () => clientSocket.destroy());
-        clientSocket.once('error', cleanup);
-        clientSocket.once('close', () => upstreamSocket?.destroy());
+        void (async () => {
+            const connectHost = await hostResolver.resolve();
+            if (closed || clientSocket.destroyed) {
+                cleanup();
+                return;
+            }
+            const isTlsUpstream = String(upstream.kind || '').toLowerCase() === 'https';
+            const connectEvent = isTlsUpstream ? 'secureConnect' : 'connect';
+            upstreamSocket = isTlsUpstream
+                ? tls.connect({
+                    host: connectHost,
+                    port: Number(upstream.port),
+                    servername: net.isIP(upstream.host) ? undefined : upstream.host,
+                    noDelay: true,
+                    keepAlive: true,
+                    keepAliveInitialDelay: 30_000,
+                    ...(tlsSessionBox.session ? { session: tlsSessionBox.session } : {})
+                })
+                : net.createConnection({
+                    host: connectHost,
+                    port: Number(upstream.port),
+                    noDelay: true,
+                    keepAlive: true,
+                    keepAliveInitialDelay: 30_000
+                });
+            activeSockets.add(upstreamSocket);
+            upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+            configureRelaySocket(upstreamSocket, cleanup);
+
+            if (isTlsUpstream) {
+                upstreamSocket.once('session', (sess) => {
+                    tlsSessionBox.session = sess;
+                });
+            }
+
+            upstreamSocket.once(connectEvent, () => {
+                clearConnectTimer();
+                if (closed || clientSocket.destroyed) {
+                    cleanup();
+                    return;
+                }
+                upstreamSocket.write(Buffer.from(injected, 'latin1'));
+                if (rest.length > 0) upstreamSocket.write(rest);
+                clientSocket.resume();
+                pipeline(clientSocket, upstreamSocket, cleanup);
+                pipeline(upstreamSocket, clientSocket, cleanup);
+            });
+            upstreamSocket.once('error', () => {
+                hostResolver.invalidate();
+                cleanup();
+            });
+            upstreamSocket.once('close', cleanup);
+        })().catch(cleanup);
     };
 
     clientSocket.on('data', onData);
-    clientSocket.once('error', cleanup);
 }
 
 /**
  * Start a local loopback proxy relay for a single browser profile session.
  * Returns `{ host: '127.0.0.1', port, kind, udpSupported, close() }`.
  */
-export async function startLocalProxyRelay(proxy) {
+export async function startLocalProxyRelay(proxy, { blockUdp = false } = {}) {
     if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
         return null;
     }
@@ -407,13 +606,29 @@ export async function startLocalProxyRelay(proxy) {
     }
 
     const activeSockets = new Set();
+    const activeClosers = new Set();
+    const hostResolver = createCachedHostResolver(proxy.host);
+    const tlsSessionBox = { session: null };
+
+    // Pre-warm DNS resolution of upstream gateway asynchronously on relay creation
+    void hostResolver.resolve();
+
     const server = net.createServer((socket) => {
         socket.on('error', () => {});
-        socket.setNoDelay(true);
         if (isSocks5) {
-            void handleSocks5Client(socket, proxy, activeSockets);
+            void handleSocks5Client(socket, proxy, {
+                activeSockets,
+                activeClosers,
+                hostResolver,
+                blockUdp
+            });
         } else {
-            handleHttpProxyClient(socket, proxy, activeSockets);
+            handleHttpProxyClient(socket, proxy, {
+                activeSockets,
+                activeClosers,
+                hostResolver,
+                tlsSessionBox
+            });
         }
     });
     server.on('error', () => {});
@@ -433,8 +648,12 @@ export async function startLocalProxyRelay(proxy) {
         host: '127.0.0.1',
         port,
         kind: isSocks5 ? 'socks5' : 'http',
-        udpSupported: isSocks5,
+        udpSupported: isSocks5 && !blockUdp,
         close: () => {
+            for (const closeFn of [...activeClosers]) {
+                try { closeFn(); } catch { /* ignore */ }
+            }
+            activeClosers.clear();
             for (const sock of activeSockets) {
                 try { sock.destroy(); } catch { /* ignore */ }
             }

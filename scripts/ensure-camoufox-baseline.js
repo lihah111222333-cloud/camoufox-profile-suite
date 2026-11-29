@@ -10,10 +10,11 @@
 
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 
@@ -103,6 +104,17 @@ export async function ensureCamoufoxBaseline({ quiet = false, allowSkipInCi = fa
         return { skipped: true, executablePath: null };
     }
 
+    const loadFpgen = async () => {
+        try {
+            return await import('fpgen-js');
+        } catch {
+            const reqFromSelf = createRequire(import.meta.url);
+            const camouPkgPath = reqFromSelf.resolve('camoufox/package.json');
+            const reqFromCamou = createRequire(camouPkgPath);
+            return import(pathToFileURL(reqFromCamou.resolve('fpgen-js')).href);
+        }
+    };
+
     const [
         pkgmanMod,
         multiversionMod,
@@ -116,7 +128,7 @@ export async function ensureCamoufoxBaseline({ quiet = false, allowSkipInCi = fa
         import('camoufox/dist/paths.js'),
         import('camoufox/dist/browser-pin.js'),
         import('camoufox/dist/geolocation.js'),
-        import('fpgen-js')
+        loadFpgen()
     ]);
 
     const { CamoufoxFetcher, RepoConfig, taggedVersions, launchPath } = pkgmanMod;
@@ -126,13 +138,17 @@ export async function ensureCamoufoxBaseline({ quiet = false, allowSkipInCi = fa
     const { allowGeoip, downloadMmdb } = geoMod;
     const { ensureModel } = fpgenMod;
 
-    // Fast path: check if a valid paired Camoufox binary is already installed
+    const config = loadConfig();
+    const pin = effectivePin(config);
+    const expectedSubstr = pin ? `${pin.version}-${pin.build}` : null;
+
+    // Fast path: check if the exact pinned/active Camoufox binary is already installed
     let activeDir = null;
     try {
         if (fs.existsSync(COMPAT_FLAG)) {
             activeDir = getActivePath();
         }
-        if (activeDir) {
+        if (activeDir && (!expectedSubstr || activeDir.includes(expectedSubstr))) {
             const execPath = launchPath(activeDir);
             if (fs.existsSync(execPath)) {
                 ensureFlatMacAppSymlink(INSTALL_DIR, activeDir);
@@ -176,8 +192,6 @@ export async function ensureCamoufoxBaseline({ quiet = false, allowSkipInCi = fa
         }
     }
 
-    const config = loadConfig();
-    const pin = effectivePin(config);
     let repoConfig = null;
     let selectedVersion = undefined;
     if (pin) {

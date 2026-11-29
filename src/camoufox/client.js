@@ -20,6 +20,7 @@ import {
     resolveConfiguredNetworkPolicyMode,
     resolveNetworkPolicyMode
 } from './network-policy.js';
+import { installPersistentHostGpuCache } from './host-gpu-cache.js';
 import { loadCamoufoxModule } from './sdk-resolution.js';
 import {
     acquireProfileDeletionStaging,
@@ -158,6 +159,7 @@ export async function resolveCamoufoxModule() {
 
     try {
         cachedCamoufoxModule = await loadCamoufoxModule();
+        await installPersistentHostGpuCache();
         return cachedCamoufoxModule;
     } catch (cause) {
         throw new Error("Unable to load the installed 'camoufox' package", { cause });
@@ -818,7 +820,7 @@ function resolveRecordingSettings(options, useSharedBrowser, nativeHarOptions, l
         neckoMozLog,
         neckoMozLogModules: neckoMozLog
             ? options.neckoMozLogModules || process.env.CAMOUFOX_NECKO_MOZ_LOG_MODULES ||
-                'timestamp,nsHttp:5,nsSocketTransport:5,nsHostResolver:4'
+                'timestamp,nsHttp:3,nsHostResolver:4'
             : null
     };
 }
@@ -1459,6 +1461,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     ...(mergedOptions.firefox_user_prefs
                         ? { firefox_user_prefs: mergedOptions.firefox_user_prefs }
                         : {}),
+                    ...(effectiveLaunchConfig ? { i_know_what_im_doing: true } : {}),
                     ...launchOptions,
                     env: buildNativeLogEnvironment(env, {
                         sslKeyLogPath: trafficPaths.sslKeyLogPath,

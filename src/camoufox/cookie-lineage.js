@@ -10,7 +10,7 @@ import { redactDiagnosticText, redactUrlSecrets } from './traffic-redaction.js';
  * Google, Cloudflare, Meta/Instagram, TikTok, and X/Twitter.
  */
 export const ANTI_BOT_COOKIE_REGEX =
-    /^(datr|sb|fr|c_user|xs|ig_did|mid|csrftoken|rur|ttwid|msToken|s_v_web_id|verifyFp|odin_tt|passport_csrf_token|guest_id|guest_id_marketing|guest_id_ads|ct0|auth_token|kdt|_twitter_sess|__cf_bm|cf_clearance|_cfuvid|NID|AEC|SOCS|SID|HSID|SSID|APISID|SAPISID|__Secure-[0-9A-Za-z_-]+|__Host-[0-9A-Za-z_-]+)$/i;
+    /^(datr|sb|fr|c_user|xs|ig_did|mid|csrftoken|rur|ttwid|msToken|s_v_web_id|verifyFp|odin_tt|passport_csrf_token|guest_id|guest_id_marketing|guest_id_ads|ct0|auth_token|kdt|_twitter_sess|__cf_bm|cf_clearance|_cfuvid|NID|AEC|SOCS|SID|HSID|SSID|APISID|SAPISID|OTZ|UULE|OSID|LSID|__Secure-[0-9A-Za-z_-]+|__Host-[0-9A-Za-z_-]+)$/i;
 
 const COOKIE_VALUE_MASK = '[REDACTED]';
 const COOKIE_PATH_MASK = /\[REDACTED(?::[a-f\d]{8})?\]|%5BREDACTED(?:%3A[a-f\d]{8})?%5D|\bprofile-legacy-\d{13}(?:-\d{1,8})?(?![a-z\d_-])/i;

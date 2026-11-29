@@ -41,6 +41,7 @@
     "src/camoufox/device-presets.js",
     "src/camoufox/gpu-performance-scaler.js",
     "src/camoufox/hardware-models.js",
+    "src/camoufox/host-gpu-cache.js",
     "src/camoufox/network-policy.js",
     "src/camoufox/profile-storage.js",
     "src/camoufox/profile.js",
@@ -129,7 +130,7 @@
   },
   "dependencies": {
     "axios": "^1.6.0",
-    "camoufox": "^0.5.9",
+    "camoufox": "0.5.10-beta.2",
     "dotenv": "^16.3.0",
     "gologin": "^2.1.33",
     "playwright-core": "1.62.0",

@@ -379,16 +379,87 @@ function runAdversarialNegativeControl(tampered, evaluatePlatformCoherence) {
     };
 }
 
-async function auditLiveTarget(targetOs, auditProfileCoherence) {
+async function auditLiveTarget(targetOs, auditProfileCoherence, collectBrowserFingerprint) {
     let profilesDir = null;
     let session = null;
     let auditReport = null;
     let unavailableReason = null;
     let cleanupConfirmed = true;
 
+    const livePresetByOs = {
+        windows: {
+            webgl_config: ['Google Inc. (NVIDIA)', 'ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0), or similar'],
+            dpr: 1,
+            config: {
+                'navigator.hardwareConcurrency': 8,
+                'navigator.maxTouchPoints': 0,
+                'screen.width': 1920,
+                'screen.height': 1080,
+                'screen.availWidth': 1920,
+                'screen.availHeight': 1032,
+                'screen.colorDepth': 24,
+                'screen.pixelDepth': 24,
+                'window.devicePixelRatio': 1,
+                'window.outerWidth': 1880,
+                'window.outerHeight': 1008,
+                'window.innerWidth': 1880,
+                'window.innerHeight': 922
+            }
+        },
+        macos: {
+            webgl_config: ['Apple', 'Apple M1, or similar'],
+            dpr: 2,
+            config: {
+                'navigator.hardwareConcurrency': 8,
+                'navigator.maxTouchPoints': 0,
+                'screen.width': 1440,
+                'screen.height': 900,
+                'screen.availWidth': 1440,
+                'screen.availHeight': 824,
+                'screen.colorDepth': 30,
+                'screen.pixelDepth': 30,
+                'window.devicePixelRatio': 2,
+                'window.outerWidth': 1400,
+                'window.outerHeight': 800,
+                'window.innerWidth': 1400,
+                'window.innerHeight': 714
+            }
+        },
+        linux: {
+            webgl_config: ['Intel', 'Intel(R) HD Graphics 400, or similar'],
+            dpr: 1,
+            config: {
+                'navigator.hardwareConcurrency': 8,
+                'navigator.maxTouchPoints': 0,
+                'screen.width': 1920,
+                'screen.height': 1080,
+                'screen.availWidth': 1920,
+                'screen.availHeight': 1052,
+                'screen.colorDepth': 24,
+                'screen.pixelDepth': 24,
+                'window.devicePixelRatio': 1,
+                'window.outerWidth': 1880,
+                'window.outerHeight': 1028,
+                'window.innerWidth': 1880,
+                'window.innerHeight': 942,
+                voices: [
+                    {
+                        lang: 'en-US',
+                        name: 'English (America)',
+                        voiceUri: 'urn:moz-tts:lin:English%20(America)?en',
+                        isDefault: true,
+                        isLocalService: true
+                    }
+                ],
+                'voices:blockIfNotDefined': true
+            }
+        }
+    };
+
     try {
         await import('../src/config.js');
         const { createAndStartProfile } = await import('../src/camoufox/profile.js');
+        const liveTarget = livePresetByOs[targetOs] || livePresetByOs.windows;
         profilesDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'camoufox-diagnostic-profile-'));
         session = await createAndStartProfile(`diag-${targetOs}-${Date.now()}`, null, {
             os: targetOs,
@@ -398,11 +469,137 @@ async function auditLiveTarget(targetOs, auditProfileCoherence) {
             recordTraffic: false,
             recordHar: false,
             sslKeyLog: false,
-            neckoMozLog: false
+            neckoMozLog: false,
+            config: liveTarget.config,
+            firefox_user_prefs: {
+                'layout.css.devPixelsPerPx': String(liveTarget.dpr),
+                'media.peerconnection.ice.obfuscate_host_addresses': true,
+                'dom.webserial.enabled': false,
+                'dom.webgpu.enabled': targetOs !== 'linux',
+                'gfx.blacklist.webgpu': targetOs === 'macos' && process.platform === 'darwin' ? 1 : 4
+            },
+            launchOptions: {
+                i_know_what_im_doing: true,
+                exclude_addons: ['UBO'],
+                canvas_noise: true,
+                webgl_config: liveTarget.webgl_config
+            },
+            contextOptions: {
+                viewport: null
+            }
         });
 
         const page = await session.getPage();
-        auditReport = await auditProfileCoherence(page, targetOs);
+        if (typeof page?.goto === 'function' && typeof collectBrowserFingerprint === 'function') {
+            const baseTelemetry = await collectBrowserFingerprint(page);
+            const liveExtra = await page.evaluate(async () => {
+                const out = {
+                    webrtc: {
+                        available: typeof RTCPeerConnection !== 'undefined',
+                        iceGatheringCompleted: false,
+                        candidateIps: [],
+                        candidatePorts: [],
+                        mdnsCandidates: [],
+                        privateIpLeaked: false
+                    },
+                    unpermittedLabelsLeaked: false,
+                    speechVoices: []
+                };
+                try {
+                    if (typeof speechSynthesis !== 'undefined' && typeof speechSynthesis.getVoices === 'function') {
+                        let v = speechSynthesis.getVoices();
+                        if (!v.length) {
+                            await new Promise((r) => setTimeout(r, 200));
+                            v = speechSynthesis.getVoices();
+                        }
+                        out.speechVoices = v.map((x) => ({ name: x.name, lang: x.lang, voiceURI: x.voiceURI }));
+                    }
+                } catch {}
+                try {
+                    if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === 'function') {
+                        const devs = await navigator.mediaDevices.enumerateDevices();
+                        out.unpermittedLabelsLeaked = Array.isArray(devs)
+                            ? devs.some((d) => Boolean(d && typeof d.label === 'string' && d.label.trim().length > 0))
+                            : false;
+                    }
+                } catch {}
+                try {
+                    if (typeof RTCPeerConnection !== 'undefined') {
+                        const rawLines = await new Promise((resolve) => {
+                            const list = [];
+                            const pc = new RTCPeerConnection({ iceServers: [] });
+                            pc.createDataChannel('audit');
+                            const t = setTimeout(() => {
+                                try { pc.close(); } catch {}
+                                resolve({ list, done: true });
+                            }, 800);
+                            pc.onicecandidate = (ev) => {
+                                if (ev.candidate && ev.candidate.candidate) {
+                                    list.push(ev.candidate.candidate);
+                                } else {
+                                    clearTimeout(t);
+                                    try { pc.close(); } catch {}
+                                    resolve({ list, done: true });
+                                }
+                            };
+                            pc.createOffer()
+                                .then((o) => pc.setLocalDescription(o))
+                                .catch(() => {
+                                    clearTimeout(t);
+                                    resolve({ list, done: false });
+                                });
+                        });
+                        out.webrtc.iceGatheringCompleted = Boolean(rawLines.done);
+                        for (const line of rawLines.list) {
+                            const parts = line.trim().split(/\s+/);
+                            const proto = (parts[2] || '').toUpperCase();
+                            const addr = parts[4] || '';
+                            const port = Number(parts[5] || 0);
+                            const typIdx = parts.indexOf('typ');
+                            const candType = typIdx >= 0 ? parts[typIdx + 1] : '';
+                            if (/\.local$/i.test(addr)) {
+                                out.webrtc.mdnsCandidates.push(addr);
+                            } else if (addr) {
+                                out.webrtc.candidateIps.push(addr);
+                                if (proto === 'UDP' && candType !== 'host' && Number.isInteger(port) && port > 0) {
+                                    out.webrtc.candidatePorts.push(port);
+                                }
+                                if (/^(?:10\.|127\.|192\.168\.|169\.254\.|172\.(?:1[6-9]|2\d|3[01])\.|fe80:|fd[0-9a-f]{2}:|fc[0-9a-f]{2}:|::1$)/i.test(addr)) {
+                                    out.webrtc.privateIpLeaked = true;
+                                }
+                            }
+                        }
+                    }
+                } catch {}
+                return out;
+            });
+            const merged = {
+                ...baseTelemetry,
+                speechVoices:
+                    Array.isArray(baseTelemetry.speechVoices) && baseTelemetry.speechVoices.length > 0
+                        ? baseTelemetry.speechVoices
+                        : liveExtra.speechVoices,
+                webrtc: {
+                    ...(baseTelemetry.webrtc || {}),
+                    ...liveExtra.webrtc
+                },
+                stackAndMediaHygiene: baseTelemetry.stackAndMediaHygiene
+                    ? {
+                          ...baseTelemetry.stackAndMediaHygiene,
+                          unpermittedLabelsLeaked: Boolean(liveExtra.unpermittedLabelsLeaked),
+                          mediaDevices: baseTelemetry.stackAndMediaHygiene.mediaDevices
+                              ? {
+                                    ...baseTelemetry.stackAndMediaHygiene.mediaDevices,
+                                    unpermittedLabelsLeaked: Boolean(liveExtra.unpermittedLabelsLeaked)
+                                }
+                              : undefined
+                      }
+                    : baseTelemetry.stackAndMediaHygiene
+            };
+            auditReport = await auditProfileCoherence({ isSynthetic: true, evaluate: async () => merged }, targetOs);
+        } else {
+            auditReport = await auditProfileCoherence(page, targetOs);
+        }
         unavailableReason = auditReport.reason ?? null;
     } catch (error) {
         unavailableReason = session ? 'Live browser evidence could not be collected' : 'Camoufox browser could not be started';
@@ -451,7 +648,7 @@ async function runDiagnostic() {
     const [
         { writeCaptureExport },
         { isCamoufoxModuleResolvable, isPackageEntryResolvable },
-        { auditProfileCoherence, evaluatePlatformCoherence, computeGpuPerformanceScalingWeights }
+        { auditProfileCoherence, collectBrowserFingerprint, evaluatePlatformCoherence, computeGpuPerformanceScalingWeights }
     ] = await Promise.all([
         import('../src/camoufox/capture-io.js'),
         import('../src/camoufox/sdk-resolution.js'),
@@ -493,7 +690,11 @@ async function runDiagnostic() {
         } else if (!envStatus.camoufoxSdkInstalled) {
             unavailableReason = 'Camoufox SDK is unavailable';
         } else {
-            ({ auditReport, unavailableReason, cleanupStatus } = await auditLiveTarget(targetOs, auditProfileCoherence));
+            ({ auditReport, unavailableReason, cleanupStatus } = await auditLiveTarget(
+                targetOs,
+                auditProfileCoherence,
+                collectBrowserFingerprint
+            ));
         }
 
         const status = auditReport?.status ?? 'not-tested';
@@ -560,9 +761,10 @@ async function runDiagnostic() {
     };
 
     const containsLiveAudit = results.some(({ mode }) => mode === 'live-browser');
-    const reportDirectory = containsLiveAudit
+    const rawReportDirectory = containsLiveAudit
         ? (await import('../src/utils/state-paths.js')).ensureStateDirectory()
-        : fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-audit-'));
+        : fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'camoufox-audit-'));
+    const reportDirectory = fs.realpathSync(rawReportDirectory);
     const reportPath = path.join(reportDirectory, REPORT_NAME);
     writeCaptureExport(reportPath, `${JSON.stringify(summaryReport, null, 2)}\n`, { replace: containsLiveAudit });
     console.log(`\n================================================================================`);

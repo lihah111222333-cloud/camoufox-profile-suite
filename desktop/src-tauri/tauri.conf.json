@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Camoufox Studio",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "identifier": "dev.camoufox.studio",
   "build": {
     "devUrl": "http://127.0.0.1:5273",
@@ -44,7 +44,7 @@
     "copyright": "Camoufox Studio (AGPL-3.0-or-later; adapted from Fury & Donut Browser)",
     "category": "DeveloperTool",
     "shortDescription": "Camoufox anti-detect profile manager & coherence auditor",
-    "longDescription": "Local-first Camoufox profile manager with 37 SKU-verified hardware presets, 17-check cross-OS fingerprint coherence auditing, pre-TLS traffic attribution, and isolated browser launching.",
+    "longDescription": "Local-first Camoufox profile manager with 37 SKU-verified hardware presets, 21-check cross-OS fingerprint coherence auditing, pre-TLS traffic attribution, and isolated browser launching.",
     "macOS": {
       "minimumSystemVersion": "11.0"
     }

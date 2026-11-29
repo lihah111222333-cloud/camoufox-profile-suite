@@ -89,19 +89,79 @@ export function assess(
     raise("warn");
   }
 
+  // Enforce fail-closed direct-connection block when proxy was deleted or unassigned
+  if (!p.proxy && p.allow_no_proxy === false) {
+    customNotes.push({
+      zh: "该环境已开启「禁止无代理直连」，当前未绑定有效代理，已拦截启动以防泄漏真实 IP",
+      en: "Direct launch without a proxy is disabled for this profile — bind a proxy first",
+    });
+    raise("block");
+  }
+
+  // Country vs pinned IANA timezone continent/zone sanity check (even before live proxy check completes)
+  const COUNTRY_TZ_PREFIXES: Record<string, string[]> = {
+    US: [
+      "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+      "America/Phoenix", "America/Anchorage", "America/Detroit", "America/Indiana/",
+      "America/Kentucky/", "America/Boise", "America/Juneau", "America/Adak",
+      "Pacific/Honolulu",
+    ],
+    CA: [
+      "America/Toronto", "America/Vancouver", "America/Edmonton", "America/Winnipeg",
+      "America/Halifax", "America/St_Johns", "America/Regina", "America/Moncton",
+    ],
+    GB: ["Europe/London"],
+    DE: ["Europe/Berlin", "Europe/Busingen"],
+    FR: ["Europe/Paris"],
+    NL: ["Europe/Amsterdam"],
+    JP: ["Asia/Tokyo"],
+    KR: ["Asia/Seoul"],
+    SG: ["Asia/Singapore"],
+    HK: ["Asia/Hong_Kong"],
+    TW: ["Asia/Taipei"],
+    EG: ["Africa/Cairo"],
+    AU: ["Australia/"],
+  };
+  const inferCountryFromTz = (tz: string | null | undefined): string | null => {
+    if (!tz) return null;
+    for (const [iso, prefs] of Object.entries(COUNTRY_TZ_PREFIXES)) {
+      if (prefs.some((pref) => tz.startsWith(pref) || tz === pref)) return iso;
+    }
+    return null;
+  };
+  if (country && p.timezone && COUNTRY_TZ_PREFIXES[country]) {
+    const okPrefix = COUNTRY_TZ_PREFIXES[country].some((pref) => p.timezone!.startsWith(pref) || p.timezone === pref);
+    if (!okPrefix) {
+      customNotes.push({
+        zh: `环境固定时区 (${p.timezone}) 与代理出口国家 (${country}) 地理矛盾，会导致系统时钟与 IP 归属国不一致`,
+        en: `Pinned timezone (${p.timezone}) contradicts proxy country (${country})`,
+      });
+      raise("block");
+    }
+  }
+  if (p.proxy && !exitTz && !country) {
+    customNotes.push({
+      zh: "绑定代理尚未完成真实出口 IP/时区探测，建议先在「代理」页检测出口归属地",
+      en: "Proxy exit IP/timezone has not been verified yet — run Check Proxy to confirm exit geolocation",
+    });
+    raise("warn");
+  }
+
   // Cross-profile same-account multi-country / multi-timezone collision check:
   // Logging the exact same Google account simultaneously across JP and US exits
   // triggers Google Family Group country mismatch & BotGuard session challenges.
   const acct = (p.account_email ?? "").trim().toLowerCase();
   if (acct && Array.isArray(allProfiles) && allProfiles.length > 1) {
-    const myRegion = country || (p.timezone ?? exitTz ?? "");
+    const myTz = p.timezone ?? exitTz ?? null;
+    const myCountryNorm = country || inferCountryFromTz(myTz);
     const conflicts = allProfiles.filter((other) => {
       if (other.id === p.id) return false;
       const otherAcct = (other.account_email ?? "").trim().toLowerCase();
       if (otherAcct !== acct) return false;
-      const otherCountry = other.proxy?.country?.toUpperCase() ?? null;
-      const otherRegion = otherCountry || (other.timezone ?? other.proxy?.last_timezone ?? "");
-      return Boolean(myRegion && otherRegion && myRegion !== otherRegion);
+      const otherTz = other.timezone ?? other.proxy?.last_timezone ?? null;
+      const otherCountryNorm = other.proxy?.country?.toUpperCase() || inferCountryFromTz(otherTz);
+      if (myCountryNorm && otherCountryNorm) return myCountryNorm !== otherCountryNorm;
+      return Boolean(myTz && otherTz && myTz !== otherTz);
     });
     if (conflicts.length > 0) {
       const labels = conflicts

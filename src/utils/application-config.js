@@ -45,7 +45,7 @@ function buildApplicationConfig(env) {
             maxHammingDistance: parseInt(env.CAMOUFOX_CANVAS_MAX_HAMMING_DISTANCE || '0', 10),
             storageDir: getDefaultProfilesDirectory(env),
             ...resolveRecordingOptions({}, env),
-            neckoMozLogModules: env.CAMOUFOX_NECKO_MOZ_LOG_MODULES || 'timestamp,nsHttp:5,nsSocketTransport:5,nsHostResolver:4'
+            neckoMozLogModules: env.CAMOUFOX_NECKO_MOZ_LOG_MODULES || 'timestamp,nsHttp:3,nsHostResolver:4'
         },
         gologin: {
             get apiKey() {

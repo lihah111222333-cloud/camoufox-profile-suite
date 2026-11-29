@@ -81,6 +81,8 @@ const HAR_SESSION_RANGE = Symbol('HAR session range');
 const HAR_PROTECTED_PATHS = Symbol('HAR protected paths');
 const MAX_HAR_BYTES = 32 * 1024 * 1024;
 const MAX_HAR_ENTRIES = 10_000;
+const TRUSTED_LOCAL_MAX_HAR_BYTES = 128 * 1024 * 1024;
+const TRUSTED_LOCAL_MAX_HAR_ENTRIES = 20_000;
 const MAX_HAR_EVENT_BYTES = 2 * 1024 * 1024;
 const PAYLOAD_OWNER_TYPES = new Set(['egress', 'ingress', 'ws-egress', 'ws-ingress']);
 const PENDING_PAYLOAD_PATTERN = /^payloads\/\.pending-((?:req|res|ws)-[1-9]\d*-[a-f\d]{12}\.(?:json|txt|bin))$/;
@@ -116,12 +118,17 @@ const RISK_SIGNAL_PATTERNS = [
     { name: 'captcha', regex: /\b(captcha|g-recaptcha|recaptcha|hcaptcha|funcaptcha)\b/i, severity: 'high' },
     { name: 'arkose', regex: /\b(arkose|arkoselabs|enforcement\.[a-z0-9.-]+)\b/i, severity: 'high' },
     { name: 'turnstile', regex: /\b(turnstile|cf-chl-|cf_chl_opt|challenges\.cloudflare\.com)\b/i, severity: 'high' },
-    { name: 'botguard', regex: /\b(botguard|bgRequest|baa\.google|accounts\.google\.com\/v3\/signin\/challenge)\b/i, severity: 'medium' },
-    { name: 'challenge', regex: /(?:\/challenge\b|[?&]challenge=|signin\/challenge|challenge\/ootp|challenge\/ipp|challenge\/pwd)/i, severity: 'high' },
+    { name: 'botguard', regex: /\b(botguard|bgRequest|baa\.google|accounts\.google\.com\/v3\/signin\/challenge(?!\/(?:pwd|totp|selection|dp|pk|bc|sk|itp)\b))\b/i, severity: 'medium' },
+    { name: 'challenge', regex: /(?:\/challenge\b(?![/-](?:pwd|totp|selection|dp|pk|bc|sk|itp)\b)|[?&]challenge=|signin\/challenge\/(?:arkose|recaptcha|captcha|phone|iap|ipp|ootp|idv)|challenge\/ootp|challenge\/ipp)/i, severity: 'high' },
     { name: 'checkpoint', regex: /(?:\/checkpoint\b|security_checkpoint|checkpoint_required)/i, severity: 'high' },
-    { name: 'verify', regex: /(?:\/verify\b|phoneverification|idvreenable|sendidv|verifyphone)/i, severity: 'medium' },
+    { name: 'verify', regex: /(?:\/verify\b(?![.-][a-z0-9_-]*\.(?:m?js|css|png|jpe?g|gif|svg|webp|ico|woff2?)\b)(?!\.(?:m?js|css|png|jpe?g|gif|svg|webp|ico|woff2?)\b)|phoneverification|idvreenable|sendidv|verifyphone)/i, severity: 'medium' },
     { name: 'deny', regex: /(?:\/deny\b|access_denied|account_disabled|unusual[_\s-]+traffic|automated[_\s-]+queries|sorry\/index)/i, severity: 'critical' }
 ];
+
+export const STATIC_SDK_OR_ASSET_URL_RE =
+    /\.(?:m?js|css|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot|otf|wasm)(?:$|[?#])/i;
+export const PASSIVE_TELEMETRY_BEACON_URL_RE =
+    /(?:\/monitor_browser\/collect|\/monitor_web\/collect|\/log\/sentry\/|(?:^|\/\/|\.)play\.google\.com\/log\b|\/gen_204\b|\/generate_204\b|\/client_204\b|\/cspreport\b|(?:^|\/\/|\.)(?:mcs|mssdk|rtlog|log)[a-z0-9-]*\.(?:tiktokw\.(?:us|com|eu)|tiktokv\.(?:us|com|eu)|byteoversea\.com|zijieapi\.com)\b|(?:^|\/\/|\.)mon\d*[^/]*\.(?:tiktokv\.(?:us|com|eu)|byteoversea\.com)\b|(?:^|\/\/|\.)collector\.github\.com\b|\/_private\/browser\/(?:stats|errors)\b|(?:^|\/\/|\.)browser\.events\.data\.microsoft\.com\b|(?:^|\/\/|\.)dc\.services\.visualstudio\.com\/v2\/track\b|(?:^|\/\/|\.)xp\.apple\.com\/report\b|(?:^|\/\/|\.)cloudflareinsights\.com\/cdn-cgi\/rum\b)/i;
 
 const TEXTUAL_MIME_PATTERNS =
     /\b(json|text|html|xml|javascript|ecmascript|x-www-form-urlencoded|graphql|csv|plain|svg|css)\b/i;
@@ -270,8 +277,142 @@ function parseUrlComponents(rawUrl) {
     }
 }
 
+const BENIGN_REQUEST_ABORT_REGEX = /^\s*(?:NS_BINDING_ABORTED|NS_ERROR_ABORT|NS_ERROR_PARSED_DATA_CACHED|NS_BASE_STREAM_CLOSED)\s*$/i;
+
+/**
+ * Return true when a Gecko request-failed error code represents a benign browser-internal
+ * navigation abort, AbortController cancel, media/range cache reuse, stream close, or post-ingress cancel.
+ */
+export function isBenignRequestAbortFailure(failureText, { hasIngressResponse = false, status = null } = {}) {
+    const text = String(failureText || '');
+    if (BENIGN_REQUEST_ABORT_REGEX.test(text)) {
+        return true;
+    }
+    if (hasIngressResponse && /^\s*(?:NS_ERROR_DOM_NETWORK_ERR|NS_ERROR_NET_INTERRUPT)\s*$/i.test(text)) {
+        return true;
+    }
+    if (
+        hasIngressResponse &&
+        /^\s*NS_ERROR_CORRUPTED_CONTENT\s*$/i.test(text) &&
+        Number(status) >= 300 &&
+        Number(status) < 400
+    ) {
+        return true;
+    }
+    return false;
+}
+
+const ROUTINE_SIGNIN_FACTOR_CHALLENGE_URL_RE =
+    /\/signin\/(?:v\d+\/)?challenge\/(?:pwd|totp|selection|dp|pk|bc|sk|itp|az)(?:$|[/?#])/i;
+const ROUTINE_AUTH_CRYPTO_CHALLENGE_URL_RE =
+    /(?:\/(?:device\/key|webauthn|passkeys?|fido2?|pki)\/challenge(?:$|[/?#])|\/appleauth\/auth\/verify\/(?:device\/key\/challenge|trusteddevice|device)(?:$|[/?#])|\/sessions\/(?:two-factor|verified-device)(?:$|[/?#])|\/login\/device\/verify(?:$|[/?#])|\/(?:common|organizations|consumers|[0-9a-f-]{36})\/fido\/(?:get|challenge|verify)(?:$|[/?#]))/i;
+const ROUTINE_SIGNIN_ENTRYPOINT_URL_RE =
+    /\/(?:InteractiveLogin|ServiceLogin|AccountChooser|v3\/signin\/identifier)(?:$|[/?#])/i;
+const STATIC_VERIFY_ASSET_URL_RE =
+    /\/verify[.-]?[a-z0-9_-]*\.(?:m?js|css|png|jpe?g|gif|svg|webp|ico|woff2?)(?:$|[?#])/i;
+const FORWARD_PROXY_VIA_MARKER_RE =
+    /\b(?:squid|privoxy|tinyproxy|polipo|3proxy|mikrotik|ccproxy|wingate|localhost)\b|\.(?:local|internal|lan)\b|\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b/i;
+
+export function isBenignReverseCdnViaValue(value) {
+    const text = String(value || '').trim();
+    if (!text) return false;
+    return !FORWARD_PROXY_VIA_MARKER_RE.test(text);
+}
+
+/**
+ * Filter or downgrade legacy persisted anomalies (e.g. benign aborts, static SDK/verify.js assets,
+ * passive RUM beacons, origin CDN Via headers, or routine first-party password/TOTP login steps).
+ */
+export function normalizePersistedTrafficAnomaly(anomaly, { hasIngressResponse = false, status = null } = {}) {
+    if (!anomaly || typeof anomaly !== 'object') return null;
+    if (isBenignRequestAbortFailure(anomaly.failureText, { hasIngressResponse, status: status ?? anomaly.status ?? null })) {
+        return null;
+    }
+    let type = String(anomaly.type || '');
+    if (/^security-block:security-block:/i.test(type)) {
+        type = type.replace(/^(?:security-block:)+/i, 'security-block:');
+    }
+    const url = String(anomaly.url || '');
+    if (type === 'proxy-anonymity-leak' && anomaly.status != null) {
+        if (Array.isArray(anomaly.matchedHeaders) && anomaly.matchedHeaders.length > 0) {
+            const allBenignVia = anomaly.matchedHeaders.every(
+                (h) => String(h?.name || '').toLowerCase() === 'via' && isBenignReverseCdnViaValue(h?.value)
+            );
+            if (allBenignVia) return null;
+        } else if (
+            /^https:\/\//i.test(url) &&
+            /^Proxy anonymity leak header\(s\) detected on ingress:\s*via(?:\s*,\s*via)*\s*$/i.test(String(anomaly.failureText || ''))
+        ) {
+            return null;
+        }
+    }
+    if (type.startsWith('risk-signal:')) {
+        if (PASSIVE_TELEMETRY_BEACON_URL_RE.test(url)) {
+            return null;
+        }
+        if (STATIC_SDK_OR_ASSET_URL_RE.test(url) && !/\/cdn-cgi\/challenge-platform\//i.test(url)) {
+            return null;
+        }
+        if (type === 'risk-signal:verify' && STATIC_VERIFY_ASSET_URL_RE.test(url)) {
+            return null;
+        }
+        const isRoutineCryptoNonceChallenge =
+            ROUTINE_AUTH_CRYPTO_CHALLENGE_URL_RE.test(url) &&
+            anomaly.status !== 403 &&
+            anomaly.status !== 429;
+        if (isRoutineCryptoNonceChallenge) {
+            const parts = type
+                .slice('risk-signal:'.length)
+                .split('+')
+                .filter((p) => p && p !== 'challenge' && p !== 'verify');
+            if (parts.length === 0) return null;
+            const matchedSignals = Array.isArray(anomaly.matchedSignals)
+                ? anomaly.matchedSignals.filter((s) => s?.name !== 'challenge' && s?.name !== 'verify')
+                : undefined;
+            const severity = parts.some((p) => p === 'deny')
+                ? 'critical'
+                : parts.some((p) => p === 'captcha' || p === 'arkose' || p === 'turnstile' || p === 'checkpoint')
+                    ? 'high'
+                    : 'medium';
+            return {
+                ...anomaly,
+                type: `risk-signal:${parts.join('+')}`,
+                severity,
+                ...(matchedSignals ? { matchedSignals } : {})
+            };
+        }
+        const isRoutineSigninRedirect =
+            ROUTINE_SIGNIN_ENTRYPOINT_URL_RE.test(url) &&
+            (anomaly.status === 302 || anomaly.status === 303 || anomaly.status === null) &&
+            (!Array.isArray(anomaly.matchedSignals) ||
+                anomaly.matchedSignals.every((s) => s?.name !== 'challenge' || s?.source === 'headers'));
+        if (ROUTINE_SIGNIN_FACTOR_CHALLENGE_URL_RE.test(url) || isRoutineSigninRedirect) {
+            const parts = type
+                .slice('risk-signal:'.length)
+                .split('+')
+                .filter((p) => p && p !== 'challenge' && !(isRoutineSigninRedirect && p === 'botguard'));
+            if (parts.length === 0) return null;
+            const matchedSignals = Array.isArray(anomaly.matchedSignals)
+                ? anomaly.matchedSignals.filter((s) => s?.name !== 'challenge' && !(isRoutineSigninRedirect && s?.name === 'botguard'))
+                : undefined;
+            const severity = parts.some((p) => p === 'deny')
+                ? 'critical'
+                : parts.some((p) => p === 'captcha' || p === 'arkose' || p === 'turnstile' || p === 'checkpoint')
+                    ? 'high'
+                    : 'medium';
+            return {
+                ...anomaly,
+                type: `risk-signal:${parts.join('+')}`,
+                severity,
+                ...(matchedSignals ? { matchedSignals } : {})
+            };
+        }
+    }
+    return type !== anomaly.type ? { ...anomaly, type } : anomaly;
+}
+
 /** Classify anomalies directly represented by traffic lifecycle events. */
-export function classifyTrafficLifecycleAnomaly({ type, status, failureText }) {
+export function classifyTrafficLifecycleAnomaly({ type, status, failureText, hasIngressResponse = false }) {
     if (type === 'ingress') {
         const code = Number(status);
         if (code === 401) return { type: 'http-401-unauthorized', severity: 'medium' };
@@ -280,6 +421,9 @@ export function classifyTrafficLifecycleAnomaly({ type, status, failureText }) {
         if (code >= 500) return { type: `http-${code}-server-error`, severity: 'high' };
     }
     if (type === 'request-failed') {
+        if (isBenignRequestAbortFailure(failureText, { hasIngressResponse, status })) {
+            return null;
+        }
         const isProxyOrTlsFailure =
             /proxy|tunnel|ssl|tls|cert|ns_error_proxy|ns_error_net_timeout|ns_error_connection_refused|timed?\s*out/i.test(
                 failureText
@@ -293,17 +437,19 @@ export function classifyTrafficLifecycleAnomaly({ type, status, failureText }) {
 }
 
 export function trafficAnomalyKey({ correlationId, type, status, failureText, url }) {
-    return [correlationId || '', type || '', status ?? '', failureText || '', url || ''].join('|');
+    const effectiveStatus = typeof type === 'string' && type.startsWith('risk-signal:') ? '' : (status ?? '');
+    return [correlationId || '', type || '', effectiveStatus, failureText || '', url || ''].join('|');
 }
 
 /** Project a security block from the event ledger into the anomaly report. */
 export function securityBlockAnomaly(event) {
+    const cleanBlockType = String(event.blockType || 'security-probe').replace(/^(?:security-block:)+/i, '') || 'security-probe';
     return {
         timestamp: event.timestamp || null,
         correlationId: event.correlationId || null,
         actionStep: event.attribution?.actionStep || event.actionStep || 'init',
         triggerAction: event.triggerAction || event.attribution?.triggerAction || null,
-        type: `security-block:${event.blockType || 'security-probe'}`,
+        type: `security-block:${cleanBlockType}`,
         severity: event.severity || 'critical',
         method: event.method || 'GET',
         url: event.url || event.targetUrl || null,
@@ -674,27 +820,55 @@ export function extractPlatformSignatures({
  * @param {Record<string, string>} [params.headers]
  * @returns {Array<{ name: string, severity: string }>}
  */
-export function detectRiskSignals({ url = '', bodyPreview = null, headers = {} } = {}) {
+export function detectRiskSignals({ url = '', bodyPreview = null, headers = {}, resourceType = '' } = {}) {
     const matched = [];
     const seen = new Set();
 
     const urlText = String(url || '');
-    const headerText = headers && typeof headers === 'object'
+    const normResType = String(resourceType || '').toLowerCase();
+    if (
+        normResType === 'beacon' ||
+        normResType === 'ping' ||
+        PASSIVE_TELEMETRY_BEACON_URL_RE.test(urlText) ||
+        (STATIC_SDK_OR_ASSET_URL_RE.test(urlText) && !/\/cdn-cgi\/challenge-platform\//i.test(urlText))
+    ) {
+        return matched;
+    }
+
+    const stripBenignEmbeddedUrls = (txt) =>
+        txt
+            .replace(/https?:\/\/[^\s"'<>]+?\.(?:m?js|css|map|png|jpe?g|gif|svg|webp|avif|ico|woff2?|ttf|eot|otf|wasm)\b[^\s"'<>]*/gi, ' ')
+            .replace(/https?:\/\/[^\s"'<>]*\/signin\/challenge\/(?:pwd|totp|selection|dp|pk|bc|sk|itp)\b[^\s"'<>]*/gi, ' ')
+            .replace(/\/signin\/challenge\/(?:pwd|totp|selection|dp|pk|bc|sk|itp)\b[^\s"'<>]*/gi, ' ')
+            .replace(/https?:\/\/[^\s"'<>]*\/(?:device\/key|webauthn|passkeys?|fido2?|pki)\/challenge\b[^\s"'<>]*/gi, ' ')
+            .replace(/\/(?:appleauth\/auth\/verify\/device\/key|device\/key|webauthn|passkeys?|fido2?|pki)\/challenge\b[^\s"'<>]*/gi, ' ');
+
+    const isRoutineCryptoNonceUrl = ROUTINE_AUTH_CRYPTO_CHALLENGE_URL_RE.test(urlText);
+
+    const rawHeaderText = headers && typeof headers === 'object'
         ? Object.entries(headers)
-            .filter(([k]) => /location|www-authenticate|cf-mitigated|x-frame-options|server/i.test(k))
+            .filter(([k]) => /^(?:location|www-authenticate|cf-mitigated|x-frame-options|server)$/i.test(k))
             .map(([k, v]) => `${k}: ${v}`)
             .join('\n')
         : '';
-    const bodyText = typeof bodyPreview === 'string' && !bodyPreview.startsWith('[binary ')
+    const headerText = rawHeaderText ? stripBenignEmbeddedUrls(rawHeaderText) : '';
+    const rawBodyText = typeof bodyPreview === 'string' && !bodyPreview.startsWith('[binary ')
         ? bodyPreview.slice(0, 2048)
         : '';
+    const bodyText = rawBodyText ? stripBenignEmbeddedUrls(rawBodyText) : '';
 
     for (const pattern of RISK_SIGNAL_PATTERNS) {
-        const hitInUrl = pattern.regex.test(urlText);
+        const hitInUrl =
+            isRoutineCryptoNonceUrl && (pattern.name === 'challenge' || pattern.name === 'verify')
+                ? false
+                : pattern.regex.test(urlText);
         const hitInHeaders = !hitInUrl && headerText ? pattern.regex.test(headerText) : false;
-        // For body inspection, only flag high-confidence challenge markers or small challenge payloads
-        const hitInBody = !hitInUrl && !hitInHeaders && bodyText
-            ? (pattern.name !== 'verify' && pattern.regex.test(bodyText))
+        // For body inspection, avoid matching bare URL path prefixes (/deny, /challenge, /checkpoint) in form/JSON text
+        const cleanBodyForPattern = bodyText
+            ? bodyText.replace(/\/(?:deny|challenge|checkpoint)\b/gi, ' ')
+            : '';
+        const hitInBody = !hitInUrl && !hitInHeaders && cleanBodyForPattern
+            ? (pattern.name !== 'verify' && pattern.regex.test(cleanBodyForPattern))
             : false;
 
         if ((hitInUrl || hitInHeaders || hitInBody) && !seen.has(pattern.name)) {
@@ -711,7 +885,7 @@ export function detectRiskSignals({ url = '', bodyPreview = null, headers = {} }
 }
 
 const CHROMIUM_CLIENT_HINT_HEADER_REGEX =
-    /^sec-ch-ua(-mobile|-platform|-platform-version|-arch|-bitness|-full-version|-full-version-list|-model|-wow64|-form-factors)?$/i;
+    /^(?:sec-ch-ua(-mobile|-platform|-platform-version|-arch|-bitness|-full-version|-full-version-list|-model|-wow64|-form-factors)?|x-client-data)$/i;
 
 const PROXY_ANONYMITY_LEAK_HEADER_REGEX =
     /^(x-forwarded-for|x-real-ip|forwarded|via|x-proxy-id|proxy-connection)$/i;
@@ -845,10 +1019,25 @@ export function detectWireHeaderAnomalies({
         }
     }
 
-    // 3. Proxy anonymity leak headers (on both egress and ingress)
-    const proxyLeakMatches = entries.filter((e) => PROXY_ANONYMITY_LEAK_HEADER_REGEX.test(e.name));
+    // 3. Proxy anonymity leak headers (on both egress and ingress; exempt standard origin reverse-CDN Via on ingress)
+    const proxyLeakMatches = entries.filter((e) => {
+        if (!PROXY_ANONYMITY_LEAK_HEADER_REGEX.test(e.name)) return false;
+        if (normDirection === 'ingress' && String(e.name).toLowerCase() === 'via' && isBenignReverseCdnViaValue(e.value)) {
+            return false;
+        }
+        return true;
+    });
     if (proxyLeakMatches.length > 0) {
         const type = 'proxy-anonymity-leak';
+        const distinctHeaderNames = [];
+        const seenNames = new Set();
+        for (const m of proxyLeakMatches) {
+            const key = String(m.name).toLowerCase();
+            if (!seenNames.has(key)) {
+                seenNames.add(key);
+                distinctHeaderNames.push(m.name);
+            }
+        }
         anomalies.push({
             type,
             name: type,
@@ -857,7 +1046,7 @@ export function detectWireHeaderAnomalies({
             headerName: proxyLeakMatches[0].name,
             headerValue: proxyLeakMatches[0].value,
             matchedHeaders: proxyLeakMatches,
-            reason: `Proxy anonymity leak header(s) detected on ${normDirection}: ${proxyLeakMatches.map((m) => m.name).join(', ')}`
+            reason: `Proxy anonymity leak header(s) detected on ${normDirection}: ${distinctHeaderNames.join(', ')}`
         });
     }
 
@@ -994,7 +1183,7 @@ export function redactNeckoMozLogSummary(summary) {
 
 /**
  * Parse and validate a Firefox C++ Necko `MOZ_LOG` file (`necko-pre-tls.moz_log`
- * generated with `MOZ_LOG=timestamp,nsHttp:5,nsSocketTransport:5,nsHostResolver:4,sync`),
+ * generated with `MOZ_LOG=timestamp,nsHttp:3,nsSocketTransport:2,nsHostResolver:4`),
  * extracting `http request [ ... ]` and `http response [ ... ]` header blocks,
  * HTTP/2 frame counts, DNS resolver lookups, socket transport events, and SHA-256 integrity.
  *
@@ -1044,10 +1233,12 @@ function parseNeckoMozLogBytes(rawBuffer) {
     let http2FrameCount = 0;
     let dnsLookupCount = 0;
     let socketEventCount = 0;
+    const MAX_PARSED_NECKO_BLOCKS = 500;
+    const VALID_HEADER_TOKEN_RE = /^:?[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
     const parsedRequests = [];
     const parsedResponses = [];
 
-    let currentBlock = null;
+    const openBlocksByThread = new Map();
 
     const finalizeBlock = (block) => {
         if (!block || block.lines.length === 0) {
@@ -1059,6 +1250,7 @@ function parseNeckoMozLogBytes(rawBuffer) {
         for (let i = 1; i < block.lines.length; i += 1) {
             const hdrLine = block.lines[i].trim();
             if (!hdrLine) continue;
+            if (/^OriginalHeaders$/i.test(hdrLine)) break;
 
             const colonIdx = hdrLine.startsWith(':')
                 ? hdrLine.indexOf(':', 1)
@@ -1066,6 +1258,7 @@ function parseNeckoMozLogBytes(rawBuffer) {
             if (colonIdx <= 0) continue;
 
             const rawName = hdrLine.slice(0, colonIdx).trim();
+            if (!VALID_HEADER_TOKEN_RE.test(rawName)) continue;
             const lowerName = rawName.toLowerCase();
             const value = hdrLine.slice(colonIdx + 1).trim();
 
@@ -1078,18 +1271,22 @@ function parseNeckoMozLogBytes(rawBuffer) {
 
         if (block.type === 'request') {
             requestBlockCount += 1;
-            const host = headers.host || headers[':authority'] || null;
-            parsedRequests.push({
-                requestLine: firstLine,
-                host,
-                headers
-            });
+            if (parsedRequests.length < MAX_PARSED_NECKO_BLOCKS) {
+                const host = headers.host || headers[':authority'] || null;
+                parsedRequests.push({
+                    requestLine: firstLine,
+                    host,
+                    headers
+                });
+            }
         } else if (block.type === 'response') {
             responseBlockCount += 1;
-            parsedResponses.push({
-                statusLine: firstLine,
-                headers
-            });
+            if (parsedResponses.length < MAX_PARSED_NECKO_BLOCKS) {
+                parsedResponses.push({
+                    statusLine: firstLine,
+                    headers
+                });
+            }
         }
     };
 
@@ -1120,26 +1317,38 @@ function parseNeckoMozLogBytes(rawBuffer) {
             socketEventCount += 1;
         }
 
-        // Strip optional MOZ_LOG timestamp/thread/module prefix (e.g. "...: V/nsHttp ")
-        const nsHttpPrefixMatch = trimmedRaw.match(/(?:^|\s)[IDVWE]\/nsHttp:?\s+(.*)$/i);
-        const payloadText = nsHttpPrefixMatch ? nsHttpPrefixMatch[1].trim() : trimmedRaw;
+        // Ignore interleaved MOZ_LOG lines from non-nsHttp modules (e.g. nsSocketTransport / nsHostResolver)
+        if (/(?:^|\s)[IDVWE]\/(?!nsHttp\b)[A-Za-z0-9_-]+:?/i.test(trimmedRaw)) {
+            continue;
+        }
+
+        const threadMatch = trimmedRaw.match(/\[([^\]]+)\]:\s*[IDVWE]\/nsHttp\b/i);
+        const threadKey = threadMatch ? threadMatch[1] : 'default';
+        const currentBlock = openBlocksByThread.get(threadKey) || null;
+
+        // Strip optional MOZ_LOG timestamp/thread/module prefix (e.g. "...: V/nsHttp " or empty "...: E/nsHttp")
+        const nsHttpPrefixMatch = trimmedRaw.match(/(?:^|\s)[IDVWE]\/nsHttp:?(?:\s+(.*)|$)/i);
+        const payloadText = nsHttpPrefixMatch ? (nsHttpPrefixMatch[1] ?? '').trim() : trimmedRaw;
+        if (!payloadText && nsHttpPrefixMatch) {
+            continue;
+        }
 
         if (!currentBlock) {
             if (/^http\s+request\s*\[$/i.test(payloadText)) {
-                currentBlock = { type: 'request', lines: [] };
+                openBlocksByThread.set(threadKey, { type: 'request', lines: [] });
             } else if (/^http\s+response\s*\[$/i.test(payloadText)) {
-                currentBlock = { type: 'response', lines: [] };
+                openBlocksByThread.set(threadKey, { type: 'response', lines: [] });
             }
         } else if (payloadText === ']') {
             finalizeBlock(currentBlock);
-            currentBlock = null;
-        } else {
+            openBlocksByThread.delete(threadKey);
+        } else if (!payloadText.includes('::')) {
             currentBlock.lines.push(payloadText);
         }
     }
 
-    if (currentBlock) {
-        finalizeBlock(currentBlock);
+    for (const block of openBlocksByThread.values()) {
+        finalizeBlock(block);
     }
 
     return redactNeckoMozLogSummary({
@@ -1464,8 +1673,23 @@ function profileNativeArtifactName(prefix, fileName) {
 }
 
 function isNeckoChildLog(parentFile, name) {
-    return typeof name === 'string' && name.startsWith(parentFile) &&
-        /^\.child-\d+(?:\.\d+)?$/.test(name.slice(parentFile.length));
+    if (typeof name !== 'string' || typeof parentFile !== 'string') return false;
+    if (name.startsWith(parentFile)) {
+        const suffix = name.slice(parentFile.length);
+        if (/^\.child-\d+(?:\.\d+)?(?:\.moz_log)?$/.test(suffix) || suffix === '.moz_log') {
+            return true;
+        }
+    }
+    if (parentFile.endsWith('.moz_log')) {
+        const stem = parentFile.slice(0, -'.moz_log'.length);
+        if (name.startsWith(stem)) {
+            const stemSuffix = name.slice(stem.length);
+            if (/^\.child-\d+(?:\.\d+)?\.moz_log$/.test(stemSuffix)) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 function profileNativeEntries(nativeDir, trustedLocal) {
@@ -1553,7 +1777,7 @@ function omittedNativeSummary(describe, bytes) {
     return { ...describe(null), exists: true, bytes, diagnosticsOmitted: 'size-limit' };
 }
 
-function captureNativeFile(nativeDir, file, trustedLocal, describe, checkpoint) {
+function captureNativeFile(nativeDir, file, trustedLocal, describe, checkpoint, priorSummary = null) {
     restrictPrivateFile(path.join(nativeDir, file), PRIVATE_NATIVE_LOG);
     const options = { trustedLocal, maxBytes: MAX_INTEGRITY_LOG_BYTES };
     const raw = readNativeFileForSummary(nativeDir, file, options);
@@ -1562,6 +1786,9 @@ function captureNativeFile(nativeDir, file, trustedLocal, describe, checkpoint) 
             if (raw.length < checkpoint.bytes) throw new Error(`${file} byte length mismatch`);
             const prefix = raw.subarray(0, checkpoint.hashedBytes ?? checkpoint.bytes);
             if (hashPayload(prefix).sha256 !== checkpoint.sha256) throw new Error(`${file} SHA-256 mismatch`);
+            if (priorSummary && checkpoint.hashedBytes === undefined && raw.length === checkpoint.bytes) {
+                return { evidence: { file, sha256: checkpoint.sha256, bytes: raw.length }, summary: priorSummary };
+            }
         }
         const summary = describe(raw);
         return { evidence: { file, sha256: summary.sha256, bytes: summary.bytes }, summary };
@@ -2008,6 +2235,8 @@ export class CamoufoxTrafficRecorder {
         this.requestCorrelationMap = new WeakMap();
         this.requestAttributions = new WeakMap();
         this.requestTasks = new WeakMap();
+        this.routeMutations = new WeakMap();
+        this.securityBlockedRequests = new WeakMap();
         this.recordedRequests = new WeakSet();
         this.completedRequests = new WeakSet();
         this.transactions = new Map();
@@ -2039,6 +2268,7 @@ export class CamoufoxTrafficRecorder {
         this.platformSignatures = [];
         this.anomaliesAndRiskSignals = [];
         this.recordedAnomalyKeys = new Set();
+        this.recordedAnomalyByKey = new Map();
 
         if (location) inspectProfileDirectory({ profileDir: this.profileNativeDir });
         this.#captureLease = acquireTrafficDirectoryLease(this.trafficDir);
@@ -2213,6 +2443,7 @@ export class CamoufoxTrafficRecorder {
         const txStepByCorr = new Map();
         const txTriggerByCorr = new Map();
         const txReqPayloadByCorr = new Map();
+        const txStatusByCorr = new Map();
 
         for (const ev of validEvents) {
             if (ev.correlationId) {
@@ -2312,7 +2543,7 @@ export class CamoufoxTrafficRecorder {
                     txReqPayloadByCorr.set(ev.correlationId, ev.payloadFile);
                 }
 
-                const egressRiskSignals = Array.isArray(ev.riskSignals)
+                const rawEgressRiskSignals = Array.isArray(ev.riskSignals)
                     ? RISK_SIGNAL_PATTERNS.flatMap(({ name, severity }) => {
                           const source = ev.riskSignals.find((signal) => signal?.name === name)?.source;
                           return ['url', 'headers', 'body'].includes(source) ? [{ name, severity, source }] : [];
@@ -2320,28 +2551,32 @@ export class CamoufoxTrafficRecorder {
                     : detectRiskSignals({
                           url: ev.url || '',
                           bodyPreview: ev.bodyPreview ?? ev.postData ?? null,
-                          headers: ev.headers || {}
+                          headers: ev.headers || {},
+                          resourceType: ev.resourceType || ''
                       });
-                if (egressRiskSignals.length > 0) {
-                    const highestSeverity = egressRiskSignals.some((s) => s.severity === 'critical')
+                if (rawEgressRiskSignals.length > 0) {
+                    const highestSeverity = rawEgressRiskSignals.some((s) => s.severity === 'critical')
                         ? 'critical'
-                        : egressRiskSignals.some((s) => s.severity === 'high')
+                        : rawEgressRiskSignals.some((s) => s.severity === 'high')
                           ? 'high'
                           : 'medium';
-                    this._recordAnomaly({
+                    const normalizedEgressRisk = normalizePersistedTrafficAnomaly({
                         timestamp: ev.timestamp,
                         correlationId: ev.correlationId || null,
                         actionStep: stepName,
                         triggerAction: ev.triggerAction || null,
-                        type: `risk-signal:${egressRiskSignals.map((s) => s.name).join('+')}`,
+                        type: `risk-signal:${rawEgressRiskSignals.map((s) => s.name).join('+')}`,
                         severity: highestSeverity,
                         method: ev.method || 'GET',
                         url: ev.url || null,
                         status: null,
                         failureText: null,
                         payloadFile: ev.payloadFile || null,
-                        matchedSignals: egressRiskSignals
+                        matchedSignals: rawEgressRiskSignals
                     });
+                    if (normalizedEgressRisk) {
+                        this._recordAnomaly(normalizedEgressRisk);
+                    }
                 }
 
                 const egressWireAnomalies = detectWireHeaderAnomalies({
@@ -2376,6 +2611,7 @@ export class CamoufoxTrafficRecorder {
                 );
                 const estimatedIngressBytes = headerByteEstimate + (Number(ev.bodyBytes) || 0);
                 if (ev.correlationId) {
+                    txStatusByCorr.set(ev.correlationId, status);
                     txSizesByCorr.set(ev.correlationId, {
                         estimatedEgressBytes: txSizesByCorr.get(ev.correlationId)?.estimatedEgressBytes ?? 0,
                         countedIngressBytes: estimatedIngressBytes
@@ -2438,7 +2674,8 @@ export class CamoufoxTrafficRecorder {
                 const ingressRiskSignals = detectRiskSignals({
                     url: ev.url || '',
                     bodyPreview: ev.bodyPreview ?? null,
-                    headers: ev.headers || {}
+                    headers: ev.headers || {},
+                    resourceType: ev.resourceType || ''
                 });
                 if (ingressRiskSignals.length > 0) {
                     const highestSeverity = ingressRiskSignals.some((s) => s.severity === 'critical')
@@ -2446,7 +2683,7 @@ export class CamoufoxTrafficRecorder {
                         : ingressRiskSignals.some((s) => s.severity === 'high')
                           ? 'high'
                           : 'medium';
-                    this._recordAnomaly({
+                    const normalizedIngressRisk = normalizePersistedTrafficAnomaly({
                         timestamp: ev.timestamp,
                         correlationId: ev.correlationId || null,
                         actionStep: effectiveStepName,
@@ -2459,7 +2696,10 @@ export class CamoufoxTrafficRecorder {
                         failureText: null,
                         payloadFile: effectivePayloadFile,
                         matchedSignals: ingressRiskSignals
-                    });
+                    }, { hasIngressResponse: true });
+                    if (normalizedIngressRisk) {
+                        this._recordAnomaly(normalizedIngressRisk);
+                    }
                 }
 
                 const ingressWireAnomalies = detectWireHeaderAnomalies({
@@ -2533,17 +2773,21 @@ export class CamoufoxTrafficRecorder {
                     }
                 }
                 const failureText = ev.failureText || 'UNKNOWN_NETWORK_FAILURE';
-                this._recordAnomaly({
-                    timestamp: ev.timestamp,
-                    correlationId: ev.correlationId || null,
-                    actionStep: effectiveStepName,
-                    triggerAction: effectiveTrigger,
-                    ...classifyTrafficLifecycleAnomaly(ev),
-                    method: ev.method || null,
-                    url: ev.url || null,
-                    status: null,
-                    failureText
-                });
+                const hasIngressResponse = Boolean(ev.correlationId && txStatusByCorr.has(ev.correlationId));
+                const failedAnom = classifyTrafficLifecycleAnomaly({ ...ev, hasIngressResponse });
+                if (failedAnom) {
+                    this._recordAnomaly({
+                        timestamp: ev.timestamp,
+                        correlationId: ev.correlationId || null,
+                        actionStep: effectiveStepName,
+                        triggerAction: effectiveTrigger,
+                        ...failedAnom,
+                        method: ev.method || null,
+                        url: ev.url || null,
+                        status: null,
+                        failureText
+                    });
+                }
             } else if (ev.type === 'security-block') {
                 this.totals.failedRequests += 1;
                 const parsedUrl = parseUrlComponents(ev.url || ev.targetUrl || '');
@@ -2600,9 +2844,12 @@ export class CamoufoxTrafficRecorder {
 
         // Restore persisted anomalies from attribution-index.json if available
         if (Array.isArray(existingIndex?.anomaliesAndRiskSignals)) {
-            for (const anomaly of existingIndex.anomaliesAndRiskSignals) {
-                if (!anomaly || typeof anomaly !== 'object' ||
-                    /^security-block(?::|$)/.test(anomaly.type)) continue;
+            for (const rawAnomaly of existingIndex.anomaliesAndRiskSignals) {
+                if (!rawAnomaly || typeof rawAnomaly !== 'object' ||
+                    /^security-block(?::|$)/.test(rawAnomaly.type)) continue;
+                const hasIngressResponse = Boolean(rawAnomaly.correlationId && txStatusByCorr.has(rawAnomaly.correlationId));
+                const anomaly = normalizePersistedTrafficAnomaly(rawAnomaly, { hasIngressResponse });
+                if (!anomaly) continue;
                 if (anomaly.correlationId && !validCorrIds.has(anomaly.correlationId)) {
                     continue;
                 }
@@ -3317,9 +3564,22 @@ export class CamoufoxTrafficRecorder {
      * Register the capture before its handler calls methods on the event target.
      */
     _trackTask(handler, target, cookieJarId) {
-        if (!this._canStartRecording()) return;
+        const dropTerminalRequestState = () => {
+            if ((handler === this._handleRequestFinished || handler === this._handleRequestFailed) &&
+                target && typeof target === 'object') {
+                const existingCorr = this.requestCorrelationMap.get(target)?.correlationId;
+                if (existingCorr) this.transactions.delete(existingCorr);
+                this.routeMutations.delete(target);
+                this.securityBlockedRequests.delete(target);
+            }
+        };
+        if (!this._canStartRecording()) {
+            dropTerminalRequestState();
+            return;
+        }
         if (this.pendingTasks.size >= this.maxPendingEvents) {
             this.pendingEventLimitReached = true;
+            dropTerminalRequestState();
             return;
         }
 
@@ -3413,6 +3673,10 @@ export class CamoufoxTrafficRecorder {
         const dedupeKey = trafficAnomalyKey({ ...anomaly, url, failureText });
 
         if (this.recordedAnomalyKeys.has(dedupeKey)) {
+            const existing = this.recordedAnomalyByKey?.get(dedupeKey);
+            if (existing && existing.status == null && anomaly.status != null) {
+                existing.status = anomaly.status;
+            }
             return;
         }
         this.recordedAnomalyKeys.add(dedupeKey);
@@ -3427,7 +3691,7 @@ export class CamoufoxTrafficRecorder {
             triggerBucket.anomalyCount += 1;
         }
 
-        this.anomaliesAndRiskSignals.push({
+        const entry = {
             timestamp: anomaly.timestamp || new Date().toISOString(),
             correlationId: anomaly.correlationId || null,
             actionStep: stepName,
@@ -3440,7 +3704,9 @@ export class CamoufoxTrafficRecorder {
             failureText,
             payloadFile: anomaly.payloadFile ?? null,
             ...(anomaly.matchedSignals ? { matchedSignals: anomaly.matchedSignals } : {})
-        });
+        };
+        this.recordedAnomalyByKey?.set(dedupeKey, entry);
+        this.anomaliesAndRiskSignals.push(entry);
     }
 
     /**
@@ -3451,6 +3717,56 @@ export class CamoufoxTrafficRecorder {
      * @param {object} blockEvent
      * @returns {object | null}
      */
+    annotateRouteMutation(request, mutation = {}) {
+        if (!request || typeof request !== 'object' || !mutation || typeof mutation !== 'object') {
+            return null;
+        }
+        const clean = {
+            effectiveUrl: mutation.effectiveUrl ? redactUrlSecrets(String(mutation.effectiveUrl)) : null,
+            sanitized: Boolean(mutation.sanitized),
+            locallyFulfilled: Boolean(mutation.locallyFulfilled),
+            routeKind: mutation.routeKind ? String(mutation.routeKind) : null
+        };
+        if (mutation.preRouteSignals && typeof mutation.preRouteSignals === 'object') {
+            const rawQp = mutation.preRouteSignals.queryParams;
+            const cleanQp = {};
+            if (rawQp && typeof rawQp === 'object') {
+                for (const [k, v] of Object.entries(rawQp)) {
+                    if (!SENSITIVE_URL_PARAM_REGEX.test(k)) {
+                        cleanQp[String(k).slice(0, 32)] = redactDiagnosticText(String(v ?? '').slice(0, 128));
+                    }
+                }
+            }
+            clean.preRouteSignals = {
+                hasSignals: Boolean(mutation.preRouteSignals.hasSignals),
+                queryParams: cleanQp,
+                bodyLocales: Array.isArray(mutation.preRouteSignals.bodyLocales)
+                    ? mutation.preRouteSignals.bodyLocales.slice(0, 16).map((x) => redactDiagnosticText(String(x).slice(0, 32)))
+                    : [],
+                bodyTimezones: Array.isArray(mutation.preRouteSignals.bodyTimezones)
+                    ? mutation.preRouteSignals.bodyTimezones.slice(0, 16).map((x) => redactDiagnosticText(String(x).slice(0, 64)))
+                    : []
+            };
+        }
+        this.routeMutations.set(request, clean);
+        return clean;
+    }
+
+    markSecurityBlockedRequest(request, blockEvent = {}) {
+        if (!request || typeof request !== 'object') {
+            return this.recordSecurityBlock(blockEvent);
+        }
+        const { correlationId } = this._resolveRequestCorrelation(request);
+        const enriched = {
+            ...blockEvent,
+            correlationId,
+            method: blockEvent.method || (typeof request.method === 'function' ? request.method() : 'GET'),
+            url: blockEvent.url || (typeof request.url === 'function' ? request.url() : '')
+        };
+        this.securityBlockedRequests.set(request, enriched);
+        return this.recordSecurityBlock(enriched);
+    }
+
     recordSecurityBlock(blockEvent = {}) {
         if (!this._canStartRecording() || !blockEvent || typeof blockEvent !== 'object') {
             return null;
@@ -3460,7 +3776,7 @@ export class CamoufoxTrafficRecorder {
         const rawUrl = String(blockEvent.targetUrl || blockEvent.url || '');
         const redactedUrl = redactUrlSecrets(rawUrl);
         const parsedUrl = parseUrlComponents(redactedUrl);
-        const blockType = String(blockEvent.type || 'security-probe');
+        const blockType = String(blockEvent.type || 'security-probe').replace(/^(?:security-block:)+/i, '') || 'security-probe';
         const method = String(blockEvent.method || 'GET');
         const rawReason = String(blockEvent.reason || `Blocked ${blockType} to ${redactedUrl}`);
         const reason = redactDiagnosticText(rawUrl ? rawReason.replaceAll(rawUrl, redactedUrl) : rawReason);
@@ -3974,7 +4290,7 @@ export class CamoufoxTrafficRecorder {
             headers,
             bodyPreview: bodyTextForInspection
         });
-        const riskSignals = detectRiskSignals({ url, bodyPreview: bodyTextForInspection, headers });
+        const riskSignals = detectRiskSignals({ url, bodyPreview: bodyTextForInspection, headers, resourceType });
         const egressEvent = {
             type: 'egress',
             eventType: 'egress',
@@ -4056,7 +4372,9 @@ export class CamoufoxTrafficRecorder {
             triggerBucket.requests += 1;
             triggerBucket.egressBytes += estimatedEgressBytes;
             triggerBucket.domainsSet.add(parsedUrl.host);
-            triggerBucket.correlationIdsSet.add(correlationId);
+            if (triggerBucket.correlationIdsSet.size < 512) {
+                triggerBucket.correlationIdsSet.add(correlationId);
+            }
         }
 
         const triggerSummary = this._formatTriggerSummary(triggerSnapshot);
@@ -4071,7 +4389,11 @@ export class CamoufoxTrafficRecorder {
             bodyPreview
         }) : null;
 
-        // Store transaction metadata for response / finish / failure linking
+        // Store transaction metadata for response / finish / failure linking (bounded for long-running sessions)
+        if (!this.transactions.has(correlationId) && this.transactions.size >= 2048) {
+            const oldestKey = this.transactions.keys().next().value;
+            if (oldestKey !== undefined) this.transactions.delete(oldestKey);
+        }
         this.transactions.set(correlationId, {
             correlationId,
             seq,
@@ -4122,7 +4444,7 @@ export class CamoufoxTrafficRecorder {
                 : riskSignals.some((s) => s.severity === 'high')
                     ? 'high'
                     : 'medium';
-            this._recordAnomaly({
+            const normalizedEgressRisk = normalizePersistedTrafficAnomaly({
                 timestamp,
                 correlationId,
                 actionStep: attributionSnapshot.actionStep,
@@ -4136,6 +4458,9 @@ export class CamoufoxTrafficRecorder {
                 payloadFile,
                 matchedSignals: riskSignals
             });
+            if (normalizedEgressRisk) {
+                this._recordAnomaly(normalizedEgressRisk);
+            }
         }
 
         // Inspect pre-TLS egress wire headers for Client-Hints leaks, UA/OS mismatch, and proxy anonymity leaks
@@ -4312,7 +4637,9 @@ export class CamoufoxTrafficRecorder {
             triggerBucket.responses += 1;
             triggerBucket.ingressBytes += estimatedIngressBytes;
             triggerBucket.domainsSet.add(parsedUrl.host);
-            triggerBucket.correlationIdsSet.add(correlationId);
+            if (triggerBucket.correlationIdsSet.size < 512) {
+                triggerBucket.correlationIdsSet.add(correlationId);
+            }
             triggerBucket.statusCounts[statusKey] = (triggerBucket.statusCounts[statusKey] || 0) + 1;
         }
 
@@ -4335,6 +4662,10 @@ export class CamoufoxTrafficRecorder {
             const elapsed = Math.max(0, epochMs - tx.startedAtEpochMs);
             tx.responseDurationMs = elapsed;
         } else {
+            if (!this.transactions.has(correlationId) && this.transactions.size >= 2048) {
+                const oldestKey = this.transactions.keys().next().value;
+                if (oldestKey !== undefined) this.transactions.delete(oldestKey);
+            }
             this.transactions.set(correlationId, {
                 correlationId,
                 seq,
@@ -4376,14 +4707,14 @@ export class CamoufoxTrafficRecorder {
             });
         }
 
-        const riskSignals = detectRiskSignals({ url, headers });
+        const riskSignals = detectRiskSignals({ url, headers, resourceType: tx?.resourceType || '' });
         if (riskSignals.length > 0) {
             const highestSeverity = riskSignals.some((s) => s.severity === 'critical')
                 ? 'critical'
                 : riskSignals.some((s) => s.severity === 'high')
                     ? 'high'
                     : 'medium';
-            this._recordAnomaly({
+            const normalizedIngressRisk = normalizePersistedTrafficAnomaly({
                 timestamp,
                 correlationId,
                 actionStep: effectiveStepName,
@@ -4396,7 +4727,10 @@ export class CamoufoxTrafficRecorder {
                 failureText: null,
                 payloadFile: tx?.requestPayloadFile || null,
                 matchedSignals: riskSignals
-            });
+            }, { hasIngressResponse: true });
+            if (normalizedIngressRisk) {
+                this._recordAnomaly(normalizedIngressRisk);
+            }
         }
 
         // Inspect post-TLS ingress headers for proxy anonymity leaks
@@ -4480,6 +4814,9 @@ export class CamoufoxTrafficRecorder {
             durationMs = Math.max(0, epochMs - tx.startedAtEpochMs);
         }
 
+        const routeMutation = this.routeMutations.get(request) || null;
+        this.routeMutations.delete(request);
+        this.securityBlockedRequests.delete(request);
         if (!this._appendNdjsonEvent({
             type: 'request-finished',
             eventType: 'request-finished',
@@ -4491,6 +4828,7 @@ export class CamoufoxTrafficRecorder {
             correlationId,
             method,
             url,
+            ...(routeMutation ? { routeMutation } : {}),
             host: parsedUrl.host,
             status: tx?.status ?? null,
             durationMs,
@@ -4567,6 +4905,10 @@ export class CamoufoxTrafficRecorder {
         const effectiveStepName = tx?.actionStep || attributionSnapshot.actionStep;
         const effectiveStepIndex = tx?.stepIndex ?? attributionSnapshot.stepIndex;
 
+        const routeMutation = this.routeMutations.get(request) || null;
+        this.routeMutations.delete(request);
+        const wasSecurityBlocked = this.securityBlockedRequests.has(request);
+        this.securityBlockedRequests.delete(request);
         if (!this._appendNdjsonEvent({
             type: 'request-failed',
             eventType: 'request-failed',
@@ -4578,6 +4920,7 @@ export class CamoufoxTrafficRecorder {
             correlationId,
             method,
             url,
+            ...(routeMutation ? { routeMutation } : {}),
             host: parsedUrl.host,
             pathname: parsedUrl.pathname,
             resourceType,
@@ -4605,21 +4948,34 @@ export class CamoufoxTrafficRecorder {
         if (triggerBucket) {
             triggerBucket.failedRequests += 1;
             triggerBucket.domainsSet.add(parsedUrl.host);
-            triggerBucket.correlationIdsSet.add(correlationId);
+            if (triggerBucket.correlationIdsSet.size < 512) {
+                triggerBucket.correlationIdsSet.add(correlationId);
+            }
         }
 
-        this._recordAnomaly({
-            timestamp,
-            correlationId,
-            actionStep: effectiveStepName,
-            triggerAction: triggerSnapshot,
-            ...classifyTrafficLifecycleAnomaly({ type: 'request-failed', failureText }),
-            method,
-            url,
-            status: null,
-            failureText,
-            payloadFile: tx?.requestPayloadFile || null
-        });
+        if (!wasSecurityBlocked) {
+            const hasIngressResponse = tx?.status !== null && tx?.status !== undefined;
+            const failedAnom = classifyTrafficLifecycleAnomaly({
+                type: 'request-failed',
+                status: tx?.status ?? null,
+                failureText,
+                hasIngressResponse
+            });
+            if (failedAnom) {
+                this._recordAnomaly({
+                    timestamp,
+                    correlationId,
+                    actionStep: effectiveStepName,
+                    triggerAction: triggerSnapshot,
+                    ...failedAnom,
+                    method,
+                    url,
+                    status: null,
+                    failureText,
+                    payloadFile: tx?.requestPayloadFile || null
+                });
+            }
+        }
     }
 
     /**
@@ -4914,13 +5270,16 @@ export class CamoufoxTrafficRecorder {
                 profileNativeArtifactName(type, file)) {
                 const lastGeneration = this.#nativeLogCheckpoint?.nativeArtifacts?.[type];
                 const priorEvidence = lastGeneration?.file === file ? lastGeneration : undefined;
-                const { evidence, summary } = captureNativeFile(
-                    this.profileNativeDir, file, this.trustedLocal, describe, priorEvidence
-                );
                 const childNames = type === 'neckoMozLog'
                     ? profileNativeEntries(this.profileNativeDir, this.trustedLocal)
                         .map(({ name }) => name).filter((name) => isNeckoChildLog(file, name))
                     : [];
+                const priorSummary = childNames.length === 0 && !priorEvidence?.children?.length
+                    ? this.#nativeLogCheckpoint?.[type] ?? null
+                    : null;
+                const { evidence, summary } = captureNativeFile(
+                    this.profileNativeDir, file, this.trustedLocal, describe, priorEvidence, priorSummary
+                );
                 const previousChildren = new Map(priorEvidence?.children?.map((child) => [child.file, child]));
                 if (previousChildren.size > 0) {
                     const present = new Set(childNames);
@@ -5400,6 +5759,7 @@ export function verifyTrafficIntegrity(trafficDir, {
 }
 
 export const MAX_HAR_LEDGER_BYTES = 32 * 1024 * 1024;
+export const TRUSTED_LOCAL_MAX_HAR_LEDGER_BYTES = 128 * 1024 * 1024;
 export { MAX_HAR_EVENT_BYTES as MAX_HAR_RECORD_BYTES };
 
 /** Project a complete recorded HTTP body without returning the original bytes. */
@@ -5550,9 +5910,13 @@ function buildHarFromTrafficDir(trafficDir, fallbackSession = {}, {
         entries: []
     };
 
+    const effectiveMaxHarBytes = trustedLocal ? TRUSTED_LOCAL_MAX_HAR_BYTES : MAX_HAR_BYTES;
+    const effectiveMaxHarEntries = trustedLocal ? TRUSTED_LOCAL_MAX_HAR_ENTRIES : MAX_HAR_ENTRIES;
+    const effectiveMaxHarLedgerBytes = trustedLocal ? TRUSTED_LOCAL_MAX_HAR_LEDGER_BYTES : MAX_HAR_LEDGER_BYTES;
+
     // Account for JSON escaping, field names and delimiters using the output representation.
-    let remainingBytes = MAX_HAR_BYTES - Buffer.byteLength(JSON.stringify({ log })) - 1;
-    let remainingBodyBytes = MAX_HAR_BYTES;
+    let remainingBytes = effectiveMaxHarBytes - Buffer.byteLength(JSON.stringify({ log })) - 1;
+    let remainingBodyBytes = effectiveMaxHarBytes;
     const reserve = (bytes) => {
         if (bytes > remainingBytes) throw harLimitError('serialized byte');
         remainingBytes -= bytes;
@@ -5585,7 +5949,7 @@ function buildHarFromTrafficDir(trafficDir, fallbackSession = {}, {
         payloadCaptureIssues.storageOmissions += counts.storageOmissions;
     };
     const captureBytes = readCaptureFile(resolvedTrafficDir, 'traffic.ndjson', {
-        optional: true, trustedLocal, maxBytes: MAX_HAR_LEDGER_BYTES
+        optional: true, trustedLocal, maxBytes: effectiveMaxHarLedgerBytes
     });
     const pagesMap = new Map();
     const ensurePageForStep = (traceId, stepName, stepIndex, timestamp) => {
@@ -5593,7 +5957,7 @@ function buildHarFromTrafficDir(trafficDir, fallbackSession = {}, {
         const idx = Number.isFinite(Number(stepIndex)) ? Number(stepIndex) : pagesMap.size;
         const pageKey = JSON.stringify([traceId, idx, cleanStep]);
         if (!pagesMap.has(pageKey)) {
-            if (pagesMap.size >= MAX_HAR_ENTRIES) throw harLimitError('page count');
+            if (pagesMap.size >= effectiveMaxHarEntries) throw harLimitError('page count');
             const page = {
                 startedDateTime: timestamp || new Date().toISOString(),
                 id: `page_${pagesMap.size}_${idx}_${cleanStep}`,
@@ -5672,7 +6036,7 @@ function buildHarFromTrafficDir(trafficDir, fallbackSession = {}, {
 
         if (!ev.correlationId || !captureTransactionPhase(ev)) continue;
         // A transaction contributes at most three HTTP lifecycle observations.
-        if (transactionRows.length >= MAX_HAR_ENTRIES * 3) throw harLimitError('transaction count');
+        if (transactionRows.length >= effectiveMaxHarEntries * 3) throw harLimitError('transaction count');
         correlationIds.add(ev.correlationId);
         if (ev.redirectedFromCorrelationId) correlationIds.add(ev.redirectedFromCorrelationId);
         transactionRows.push({ ...captureIdentityObservation(ev), rawLine });
@@ -5692,7 +6056,7 @@ function buildHarFromTrafficDir(trafficDir, fallbackSession = {}, {
     validateCaptureProfile?.(observedProfileIds, indexData?.session, observedProfileTraces, profileContinuityUnproven);
 
     const { transactions } = createCaptureTransactionIndex(transactionRows);
-    if (transactions.length > MAX_HAR_ENTRIES) throw harLimitError('transaction count');
+    if (transactions.length > effectiveMaxHarEntries) throw harLimitError('transaction count');
     for (const transaction of transactions) {
         if (transaction.hasProfileConflict) throw harIntegrityError('HAR transaction has multiple recorded profile identities');
         if (transaction.hasAmbiguousAlias && transaction.hasSharedCorrelation) {
