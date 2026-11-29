@@ -548,8 +548,29 @@ export async function collectBrowserFingerprint(page) {
                     const exts = gl.getSupportedExtensions() || [];
                     let rawViewportDims = null;
                     let rawLineWidthRange = null;
+                    let readPixelsDeterministic = null;
+                    let readPixelsMatchesClearColor = null;
                     try { rawViewportDims = gl.getParameter(gl.MAX_VIEWPORT_DIMS); } catch {}
                     try { rawLineWidthRange = gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE); } catch {}
+                    try {
+                        gl.clearColor(0.2, 0.4, 0.6, 1.0);
+                        gl.clear(gl.COLOR_BUFFER_BIT);
+                        const p1 = new Uint8Array(16);
+                        const p2 = new Uint8Array(16);
+                        gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, p1);
+                        gl.readPixels(0, 0, 2, 2, gl.RGBA, gl.UNSIGNED_BYTE, p2);
+                        let same = true;
+                        let matchesExpected = true;
+                        for (let i = 0; i < 16; i++) {
+                            if (p1[i] !== p2[i]) same = false;
+                            const exp = i % 4 === 0 ? 51 : i % 4 === 1 ? 102 : i % 4 === 2 ? 153 : 255;
+                            if (Math.abs(p1[i] - exp) > 2 || (i % 4 === 3 && p1[i] !== 255)) {
+                                matchesExpected = false;
+                            }
+                        }
+                        readPixelsDeterministic = same;
+                        readPixelsMatchesClearColor = matchesExpected;
+                    } catch {}
                     result.webgl = {
                         available: true,
                         vendor: gl.getParameter(gl.VENDOR),
@@ -566,7 +587,9 @@ export async function collectBrowserFingerprint(page) {
                         maxRenderbufferSize: gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
                         maxViewportDims: readTypedArraySafe(rawViewportDims),
                         maxVertexAttribs: gl.getParameter(gl.MAX_VERTEX_ATTRIBS),
-                        aliasedLineWidthRange: readTypedArraySafe(rawLineWidthRange)
+                        aliasedLineWidthRange: readTypedArraySafe(rawLineWidthRange),
+                        readPixelsDeterministic,
+                        readPixelsMatchesClearColor
                     };
                 }
             } catch (err) {
@@ -597,6 +620,7 @@ export async function collectBrowserFingerprint(page) {
                     ctx.stroke();
 
                     const dataUrl = c2d.toDataURL('image/png');
+                    const dataUrlRepeat = c2d.toDataURL('image/png');
                     let hashHigh = 0x811c9dc5;
                     let hashLow = 0xcbf29ce4;
                     let nonZeroSum = 0;
@@ -634,7 +658,8 @@ export async function collectBrowserFingerprint(page) {
                         fnv1aHash:
                             hashHigh.toString(16).padStart(8, '0') + hashLow.toString(16).padStart(8, '0'),
                         pixelSampleSum: nonZeroSum,
-                        dataUrlLength: dataUrl.length
+                        dataUrlLength: dataUrl.length,
+                        deterministicReadback: dataUrl === dataUrlRepeat
                     };
                 }
             } catch (err) {
@@ -826,7 +851,8 @@ export async function collectBrowserFingerprint(page) {
                     ? rawVoices.map((v) => ({
                           name: v.name,
                           lang: v.lang,
-                          voiceURI: v.voiceURI
+                          voiceURI: v.voiceURI,
+                          default: Boolean(v.default)
                       }))
                     : [];
             }
@@ -1240,7 +1266,7 @@ export function summarizeCoherenceChecks(checks) {
  * @param {string} [expectedOs] Expected target OS ('win'/'windows', 'mac'/'macos', 'lin'/'linux')
  * @returns {{ passed: boolean, status: string, score: number | null, checks: Array<{ name: string, passed: boolean, status?: string, details: string }> }}
  */
-export function evaluatePlatformCoherence(telemetry, expectedOs) {
+export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
     if (!telemetry || typeof telemetry !== 'object') {
         throw new TypeError('evaluatePlatformCoherence requires a telemetry object');
     }
@@ -1629,6 +1655,18 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
         ) {
             issues.push(`window.innerHeight (${scr.innerHeight}) exceeds window.outerHeight (${scr.outerHeight})`);
         }
+        if (Number.isFinite(scr.outerWidth) && scr.outerWidth > width) {
+            issues.push(`window.outerWidth (${scr.outerWidth}) exceeds screen.width (${width})`);
+        }
+        if (Number.isFinite(scr.outerHeight) && scr.outerHeight > height) {
+            issues.push(`window.outerHeight (${scr.outerHeight}) exceeds screen.height (${height})`);
+        }
+        if (Number.isFinite(scr.innerWidth) && scr.innerWidth > width) {
+            issues.push(`window.innerWidth (${scr.innerWidth}) exceeds screen.width (${width})`);
+        }
+        if (Number.isFinite(scr.innerHeight) && scr.innerHeight > height) {
+            issues.push(`window.innerHeight (${scr.innerHeight}) exceeds screen.height (${height})`);
+        }
         if (!CAMOUFOX_COHERENCE_CONSTANTS.plausibleColorDepth.has(colorDepth)) {
             issues.push(`screen.colorDepth=${colorDepth} is not a valid Firefox value (24 or 30)`);
         }
@@ -1677,6 +1715,12 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
     // Check 6: WebGL, Canvas 2D, AudioContext & CPU Math Precision Integrity
     {
         const issues = [];
+        const expectDeterministicCanvas = options?.expectDeterministicCanvas === true;
+        const hasHardwareWebGpuAdapter = Boolean(
+            telemetry.webgpu?.adapterAvailable === true ||
+            (telemetry.webgpu?.adapterInfo && typeof telemetry.webgpu.adapterInfo === 'object')
+        );
+        const enforceDeterministicGraphics = expectDeterministicCanvas || hasHardwareWebGpuAdapter;
         if (!webgl.available || !webgl.unmaskedRenderer || !(webgl.extensionsCount > 0)) {
             issues.push(
                 `WebGL context incomplete (available=${webgl.available}, renderer=${webgl.unmaskedRenderer}, extensions=${webgl.extensionsCount})`
@@ -1684,6 +1728,20 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
         }
         if (!canvas2d.available || !canvas2d.fnv1aHash || !(canvas2d.pixelSampleSum > 0)) {
             issues.push('Canvas 2D rendering failed or returned blank zero-filled buffer');
+        }
+        if (enforceDeterministicGraphics && canvas2d.deterministicReadback === false) {
+            issues.push(
+                'Canvas 2D toDataURL() returned randomized non-deterministic noise across consecutive reads (RFP/BFP canvas poisoning active)'
+            );
+        }
+        if (enforceDeterministicGraphics && webgl.readPixelsDeterministic === false) {
+            issues.push(
+                'WebGL readPixels() returned randomized non-deterministic bytes across consecutive reads (RFP/BFP canvas poisoning active)'
+            );
+        } else if (enforceDeterministicGraphics && webgl.readPixelsMatchesClearColor === false) {
+            issues.push(
+                'WebGL readPixels() pixels/alpha diverged from solid clearColor(0.2, 0.4, 0.6, 1.0) (canvas noise corruption)'
+            );
         }
         if (!audio.available || !(audio.sampleRate >= 8000 && audio.sampleRate <= 192000)) {
             issues.push(`AudioContext invalid or unavailable (sampleRate=${audio.sampleRate})`);
@@ -1881,6 +1939,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
         let observed = false;
 
         if (Array.isArray(voices) && voices.length > 0 && targetOs) {
+            const defaultVoices = [];
             for (const v of voices) {
                 const name = typeof v === 'string' ? v : String(v?.name || '');
                 const uri = typeof v === 'string' ? v : String(v?.voiceURI || '');
@@ -1888,6 +1947,9 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
                 if (!combined.trim()) continue;
                 observed = true;
                 const label = name || uri;
+                if (v && typeof v === 'object' && v.default === true) {
+                    defaultVoices.push({ name: label, lang: String(v.lang || '').trim(), uri });
+                }
 
                 if (targetOs === 'win') {
                     if (/com\.apple\.speech|urn:moz-tts:osx:|\bapple\b|\bsamantha\b|\bvictoria\b|\balex\b|\btingting\b|\bkyoko\b/i.test(combined)) {
@@ -1909,6 +1971,23 @@ export function evaluatePlatformCoherence(telemetry, expectedOs) {
                     if (/com\.apple\.speech|urn:moz-tts:osx:|urn:moz-tts:sapi:|\bapple\b|microsoft\s+(david|zira|mark|hazel|huihui|kangkang|haruka)|\btingting\b|\bkyoko\b/i.test(combined)) {
                         issues.push(
                             `Linux identity leaked macOS/Windows SpeechSynthesis voice "${label}"`
+                        );
+                    }
+                }
+            }
+
+            if (defaultVoices.length > 1) {
+                issues.push(
+                    `Multiple SpeechSynthesis default voices detected (${defaultVoices.map((d) => `${d.name} [${d.lang || 'unknown'}]`).join(', ')}) — host OS default voice leak`
+                );
+            }
+            const navPrimaryLangFamily = String(nav.language || '').trim().replace(/_/g, '-').split('-')[0].toLowerCase();
+            if (navPrimaryLangFamily && defaultVoices.length > 0) {
+                for (const dv of defaultVoices) {
+                    const dvFamily = dv.lang.replace(/_/g, '-').split('-')[0].toLowerCase();
+                    if (dvFamily && dvFamily !== navPrimaryLangFamily) {
+                        issues.push(
+                            `SpeechSynthesis default voice "${dv.name}" (${dv.lang}) conflicts with navigator.language "${nav.language}"`
                         );
                     }
                 }

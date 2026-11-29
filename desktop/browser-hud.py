@@ -19,8 +19,11 @@ import threading
 import time
 import urllib.request
 
-import AppKit
 import Foundation
+_bundle_info = Foundation.NSBundle.mainBundle().infoDictionary()
+if _bundle_info is not None:
+    _bundle_info["LSUIElement"] = "1"
+import AppKit
 import objc
 
 

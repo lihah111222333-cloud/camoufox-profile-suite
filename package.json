@@ -87,6 +87,8 @@
     "start": "node src/index.js",
     "dev": "node --watch src/index.js",
     "ui": "node desktop/server.mjs",
+    "link:xfrpc": "node desktop/scripts/link-xfrpc-netd.mjs",
+    "sync:app": "node scripts/sync-studio-app.mjs",
     "ui:build": "npm --prefix desktop run build",
     "desktop:build": "npm --prefix desktop run app:build",
     "setup:camoufox": "node scripts/ensure-camoufox-baseline.js",

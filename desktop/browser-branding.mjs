@@ -142,8 +142,8 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const serial = profile?.serial_number ? String(profile.serial_number) : '—';
     const displayName = String(profile?.name || preset?.deviceModel || profile?.id || 'Profile');
     const accountEmail = String(profile?.account_email || '').trim();
-    const accountPassword = String(profile?.account_password || '');
-    const accountTotp = String(profile?.account_totp || '').trim();
+    const hasAccountPassword = Boolean(String(profile?.account_password || ''));
+    const hasAccountTotp = Boolean(String(profile?.account_totp || '').trim());
     const groupLabel = projectName || '未分组';
     const exitIp = proxy?.last_ip || proxy?.host || '本机直连 (Direct)';
     const country = proxy?.last_country || (Array.isArray(profile?.languages) && profile.languages[0]?.startsWith('ja') ? 'JP' : '');
@@ -151,10 +151,15 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const proxyKind = proxy?.host
         ? `${String(proxy.kind || 'socks5').toUpperCase()} Proxy (${proxy.host}:${proxy.port})`
         : '无代理（本机直连）';
+    const dnsLabel = relay?.dohPort
+        ? `私有加密 DNS · xfrpc-ios nexus-doh :${relay.dohPort}${relay.dnsStubPort ? ` + DoT :${relay.dnsStubPort}` : ''}（代理隧道加密 · 零本地 ISP 泄漏）`
+        : relay?.dnsStubPort
+            ? `xfrpc-ios DoT 加密 DNS :${relay.dnsStubPort}（Fail-Closed）`
+            : '远端代理 DNS / 系统默认';
     const engineLabel = relay?.engine === 'xfrpc-netd'
-        ? `xfrpc-ios 原生 netd · SOCKS5/HTTP :${relay.port}${relay.dnsStubPort ? ` · DoT DNS :${relay.dnsStubPort}` : ''}${relay.tcp2udpPort ? ` · TCP↔UDP :${relay.tcp2udpPort}` : ''}`
+        ? `xfrpc-ios 原生 netd · SOCKS5/HTTP :${relay.port}${relay.dohPort ? ` · 私有 DoH :${relay.dohPort}` : ''}${relay.dnsStubPort ? ` · DoT :${relay.dnsStubPort}` : ''}${relay.tcp2udpPort ? ` · TCP↔UDP :${relay.tcp2udpPort}` : ''}`
         : relay?.port
-            ? `Node Relay · 127.0.0.1:${relay.port}`
+            ? `Node Relay · 127.0.0.1:${relay.port}${relay.dohPort ? ` · 私有 DoH :${relay.dohPort}` : ''}`
             : '直连模式';
     const kernelBadgeLabel = browserKind === 'camoufox'
         ? `Camoufox C++ 内核${browserVersion ? ` v${browserVersion}` : ''}`
@@ -413,17 +418,19 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
         <div class="kv">
           <span class="k">账号密码</span>
-          <span class="v mono" id="pw-val">${accountPassword ? '••••••••••••' : '未填写'}</span>
-          ${accountPassword ? `<button class="mini-btn" onclick="togglePw(this)">显示</button><button class="mini-btn" onclick="copyText(this, __pw)">复制</button>` : ''}
+          <span class="v mono" id="pw-val">${hasAccountPassword ? '已安全托管（悬浮 HUD 一键填充 · 不落盘）' : '未填写'}</span>
         </div>
-        <div class="kv" style="${accountTotp ? 'grid-column: 1 / -1; background: linear-gradient(135deg, #f0fdfa 0%, #eff6ff 100%); border-color: #99f6e4;' : ''}">
+        <div class="kv" style="${hasAccountTotp ? 'grid-column: 1 / -1; background: linear-gradient(135deg, #f0fdfa 0%, #eff6ff 100%); border-color: #99f6e4;' : ''}">
           <span class="k">2FA 验证码</span>
-          <span class="v mono" id="totp-val" style="font-size: 18px; letter-spacing: 0.14em; color: #0f766e;">${accountTotp ? '------' : '未配置'}</span>
-          ${accountTotp ? `<span id="totp-rem" class="mono" style="color:#0d9488;font-weight:700;font-size:12px;margin-right:4px;">--s</span><button class="mini-btn" style="background:#0d9488;color:#fff;border-color:#0d9488;" onclick="copyTotp(this)">复制 2FA</button><button class="mini-btn" onclick="copyText(this, __totp)">复制密钥</button>` : ''}
+          <span class="v mono" id="totp-val" style="color: #0f766e;">${hasAccountTotp ? '已安全托管（悬浮 HUD 实时动态生成 · 密钥不落盘）' : '未配置'}</span>
         </div>
         <div class="kv">
           <span class="k">代理配置</span>
           <span class="v mono" title="${escapeHtml(proxyKind)}">${escapeHtml(proxyKind)}</span>
+        </div>
+        <div class="kv">
+          <span class="k">加密 DNS</span>
+          <span class="v mono" title="${escapeHtml(dnsLabel)}">${escapeHtml(dnsLabel)}</span>
         </div>
         <div class="kv">
           <span class="k">标签</span>
@@ -471,77 +478,13 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const __ip = ${JSON.stringify(exitIp).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __name = ${JSON.stringify(displayName).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __email = ${JSON.stringify(accountEmail).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    const __pw = ${JSON.stringify(accountPassword).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    const __totp = ${JSON.stringify(accountTotp).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __expected = ${JSON.stringify(specForAudit).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    let __shown = false;
-    let __currentTotp = '';
-    function togglePw(btn) {
-      __shown = !__shown;
-      document.getElementById('pw-val').textContent = __shown ? __pw : '••••••••••••';
-      btn.textContent = __shown ? '隐藏' : '显示';
-    }
     function copyText(btn, text) {
       if (!text) return;
       navigator.clipboard?.writeText(text).catch(() => {});
       const old = btn.textContent;
       btn.textContent = '已复制';
       setTimeout(() => { btn.textContent = old; }, 1200);
-    }
-    function copyTotp(btn) {
-      if (!__currentTotp) return;
-      copyText(btn, __currentTotp);
-    }
-    function base32ToBytes(input) {
-      let s = String(input || '').trim();
-      if (s.toLowerCase().startsWith('otpauth://')) {
-        try { s = new URL(s).searchParams.get('secret') || ''; } catch {}
-      }
-      const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-      const cleaned = s.toUpperCase().replace(/[^A-Z2-7]/g, '');
-      let bits = '';
-      for (const ch of cleaned) {
-        const idx = alpha.indexOf(ch);
-        if (idx >= 0) bits += idx.toString(2).padStart(5, '0');
-      }
-      const out = [];
-      for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2));
-      return new Uint8Array(out);
-    }
-    async function computeTotpCode(secret) {
-      const keyBytes = base32ToBytes(secret);
-      if (!keyBytes.length) return null;
-      const now = Math.floor(Date.now() / 1000);
-      const step = Math.floor(now / 30);
-      const rem = 30 - (now % 30);
-      const buf = new ArrayBuffer(8);
-      const view = new DataView(buf);
-      view.setUint32(0, Math.floor(step / 0x100000000));
-      view.setUint32(4, step >>> 0);
-      const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
-      const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, buf));
-      const off = sig[sig.length - 1] & 0x0f;
-      const bin = ((sig[off] & 0x7f) << 24) | ((sig[off + 1] & 0xff) << 16) | ((sig[off + 2] & 0xff) << 8) | (sig[off + 3] & 0xff);
-      return { code: String(bin % 1000000).padStart(6, '0'), rem };
-    }
-    async function refreshTotp() {
-      if (!__totp) return;
-      try {
-        const res = await computeTotpCode(__totp);
-        if (!res) return;
-        __currentTotp = res.code;
-        const valEl = document.getElementById('totp-val');
-        const remEl = document.getElementById('totp-rem');
-        if (valEl) valEl.textContent = res.code.slice(0, 3) + ' ' + res.code.slice(3);
-        if (remEl) {
-          remEl.textContent = res.rem + 's';
-          remEl.style.color = res.rem <= 6 ? '#ea580c' : '#0d9488';
-        }
-      } catch {}
-    }
-    if (__totp) {
-      refreshTotp();
-      setInterval(refreshTotp, 1000);
     }
 
     (async function runLiveSelfAudit() {
@@ -804,7 +747,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       } catch (e) { iframeDetail = String(e); }
       pushCheck('9. 动态 iframe 沙箱一致性', iframeOk, iframeDetail);
 
-      // 10. Canvas 2D FNV-1a & IEEE-754 Math Precision
+      // 10. Canvas 2D, WebGL readPixels Determinism & IEEE-754 Math Precision
+      let canvasDeterministic = true;
+      let glReadPixelsOk = true;
       try {
         const c = document.createElement('canvas');
         c.width = 240; c.height = 60;
@@ -812,6 +757,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         ctx.fillStyle = '#f60'; ctx.fillRect(100, 2, 62, 20);
         ctx.fillStyle = '#1a73e8'; ctx.font = '15px sans-serif';
         ctx.fillText('Camoufox Studio 🦊 123.45', 4, 18);
+        const u1 = c.toDataURL('image/png');
+        const u2 = c.toDataURL('image/png');
+        canvasDeterministic = u1 === u2;
         const data = ctx.getImageData(0, 0, 240, 60).data;
         let hi = 0x811c9dc5, lo = 0xcbf29ce4;
         for (let i = 0; i < data.length; i++) {
@@ -820,15 +768,38 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         }
         canvasHash = hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
       } catch {}
+      try {
+        const gc = document.createElement('canvas');
+        gc.width = 16; gc.height = 16;
+        const g = gc.getContext('webgl') || gc.getContext('experimental-webgl');
+        if (g) {
+          g.clearColor(0.2, 0.4, 0.6, 1.0);
+          g.clear(g.COLOR_BUFFER_BIT);
+          const a = new Uint8Array(16), b = new Uint8Array(16);
+          g.readPixels(0, 0, 2, 2, g.RGBA, g.UNSIGNED_BYTE, a);
+          g.readPixels(0, 0, 2, 2, g.RGBA, g.UNSIGNED_BYTE, b);
+          for (let i = 0; i < 16; i++) {
+            const exp = i % 4 === 0 ? 51 : i % 4 === 1 ? 102 : i % 4 === 2 ? 153 : 255;
+            if (a[i] !== b[i] || Math.abs(a[i] - exp) > 2 || (i % 4 === 3 && a[i] !== 255)) {
+              glReadPixelsOk = false;
+              break;
+            }
+          }
+        }
+      } catch {}
       const sinHex = float64Hex(Math.sin(1e6));
+      const expectDeterministic = __expected.canvasNoiseActive !== true;
+      const graphicsDetOk = !expectDeterministic || (canvasDeterministic && glReadPixelsOk);
       pushCheck(
-        '10. Canvas 2D 与浮点指令指纹',
-        canvasHash !== 'unavailable' && __expected.browserKind === 'camoufox',
-        'Canvas=' + canvasHash + ' · sin(1e6)=' + sinHex
+        '10. Canvas 2D · WebGL 像素与浮点指纹',
+        canvasHash !== 'unavailable' && __expected.browserKind === 'camoufox' && graphicsDetOk,
+        graphicsDetOk
+          ? ('Canvas=' + canvasHash + (expectDeterministic ? ' · 2D/WebGL 读回一致' : ' · 跨平台占位噪点') + ' · sin(1e6)=' + sinHex)
+          : ('检测到随机 Canvas/WebGL 噪点污染 (2D确定=' + canvasDeterministic + ', WebGL像素一致=' + glReadPixelsOk + ')')
       );
 
       // 11. AudioContext & SpeechVoices OS Coherence
-      let sampleRate = null, voices = [], leakedVoice = null;
+      let sampleRate = null, voices = [], leakedVoice = null, defaultVoiceLeak = null;
       try {
         const AC = window.AudioContext || window.webkitAudioContext;
         if (AC) { const ac = new AC(); sampleRate = ac.sampleRate; ac.close?.().catch(() => {}); }
@@ -841,7 +812,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             });
             voices = speechSynthesis.getVoices();
           }
+          const defaultVoices = [];
           for (const v of voices) {
+            if (v && v.default === true) defaultVoices.push(v);
             const s = (v.name || '') + ' ' + (v.voiceURI || '');
             if (__expected.os === 'windows' && /com\\.apple|urn:moz-tts:osx:|urn:moz-tts:speechd:|\\bSamantha\\b|\\bTingting\\b/i.test(s)) {
               leakedVoice = v.name || v.voiceURI; break;
@@ -853,17 +826,29 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
               leakedVoice = v.name || v.voiceURI; break;
             }
           }
+          if (!leakedVoice && defaultVoices.length > 1) {
+            defaultVoiceLeak = '检测到多个默认语音 (' + defaultVoices.map((d) => (d.name || '?') + '/' + (d.lang || '?')).join(', ') + ')';
+          } else if (!leakedVoice && defaultVoices.length === 1) {
+            const expectedLangFam = String(__expected.primaryLang || 'en-US').replace(/_/g, '-').split('-')[0].toLowerCase();
+            const actualLangFam = String(defaultVoices[0].lang || '').replace(/_/g, '-').split('-')[0].toLowerCase();
+            if (expectedLangFam && actualLangFam && actualLangFam !== expectedLangFam) {
+              defaultVoiceLeak = '默认语音区域泄漏: ' + (defaultVoices[0].name || '?') + ' (' + defaultVoices[0].lang + ') ≠ ' + __expected.primaryLang;
+            }
+          }
         }
       } catch {}
-      const sampleRateOk = sampleRate === 48000 || sampleRate === 44100;
+      const expectedSampleRate = __expected.os === 'macos' ? 48000 : 44100;
+      const sampleRateOk = sampleRate === expectedSampleRate;
       pushCheck(
         '11. AudioContext 与语音库隔离',
-        voices.length > 0 && sampleRateOk && !leakedVoice,
+        voices.length > 0 && sampleRateOk && !leakedVoice && !defaultVoiceLeak,
         leakedVoice
           ? ('语音引擎跨系统泄漏: ' + leakedVoice)
-          : (voices.length === 0
-            ? 'SpeechSynthesis 语音列表为空 (0 voices)'
-            : ('sampleRate=' + (sampleRate || '—') + 'Hz · voices=' + voices.length + ' (0 跨系统语音泄漏)'))
+          : (defaultVoiceLeak
+            ? defaultVoiceLeak
+            : (voices.length === 0
+              ? 'SpeechSynthesis 语音列表为空 (0 voices)'
+              : ('sampleRate=' + (sampleRate || '—') + 'Hz · voices=' + voices.length + ' (0 跨系统/默认语音泄漏)')))
       );
 
       // 12. OS & Host CJK Exclusive Font Leak Check
@@ -974,7 +959,11 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
 }
 
 const MACOS_ICON_WRAPPER_PY = `
-import AppKit, Foundation, os, plistlib, shutil, subprocess, sys
+import Foundation, os, plistlib, shutil, subprocess, sys
+_bundle_info = Foundation.NSBundle.mainBundle().infoDictionary()
+if _bundle_info is not None:
+    _bundle_info["LSUIElement"] = "1"
+import AppKit
 
 src_app, base_app, dst_app, bundle_id, serial_text, display_label = sys.argv[1:7]
 src_contents = os.path.join(src_app, "Contents")

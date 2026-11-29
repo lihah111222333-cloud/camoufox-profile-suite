@@ -259,6 +259,7 @@ fn spawn_bridge(node_bin: &Path, suite_root: &Path, port: u16, nonce: &str) -> R
         .env("CAMOUFOX_UI_DESKTOP", "1")
         .env("CAMOUFOX_UI_PARENT_PID", std::process::id().to_string())
         .env("CAMOUFOX_UI_HEALTH_NONCE", nonce)
+        .env("CAMOUFOX_SUPERVISED_RESTART", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit())
@@ -425,6 +426,56 @@ fn main() {
                     let _ = win.set_focus();
                 } else {
                     ready.store(true, Ordering::Release);
+                }
+
+                // Supervise backend hot-restarts (exit code 75) on the exact same port
+                const RESTART_EXIT_CODE: i32 = 75;
+                while !shutting_down.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(400));
+                    if shutting_down.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let exit_code = {
+                        let mut guard = match bridge_slot.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        match guard.as_mut() {
+                            Some(child) => match child.try_wait() {
+                                Ok(Some(status)) => {
+                                    let _ = guard.take();
+                                    status.code()
+                                }
+                                Ok(None) => None,
+                                Err(_) => None,
+                            },
+                            None => break,
+                        }
+                    };
+                    if exit_code == Some(RESTART_EXIT_CODE) && !shutting_down.load(Ordering::Acquire) {
+                        match spawn_bridge(&node_bin, &suite_root, port, &nonce) {
+                            Ok(next_child) => {
+                                if let Ok(mut guard) = bridge_slot.lock() {
+                                    if shutting_down.load(Ordering::Acquire) {
+                                        drop(guard);
+                                        terminate_child_gracefully(next_child);
+                                        break;
+                                    }
+                                    *guard = Some(next_child);
+                                }
+                                let _ = wait_for_health(
+                                    port,
+                                    &nonce,
+                                    &bridge_slot,
+                                    &shutting_down,
+                                    Duration::from_secs(20),
+                                );
+                            }
+                            Err(_) => break,
+                        }
+                    } else if exit_code.is_some() {
+                        break;
+                    }
                 }
             });
 

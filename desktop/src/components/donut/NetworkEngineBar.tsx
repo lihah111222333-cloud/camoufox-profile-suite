@@ -51,6 +51,8 @@ export function NetworkEngineBar({ isZh }: { isZh: boolean }) {
   if (!status || !draft) return null;
 
   const netdReady = status.netd.available;
+  const dohReady = Boolean(status.netd.dohAvailable);
+  const shortCommit = status.netd.linkedCommit ? status.netd.linkedCommit.slice(0, 8) : null;
   const activeCount = status.active_relays.length;
 
   return (
@@ -61,13 +63,19 @@ export function NetworkEngineBar({ isZh }: { isZh: boolean }) {
           <div>
             <div className="netdTitleRow">
               <strong>
-                {isZh ? "xfrpc-ios (netd) 代理 · DNS 伪装 · TCP↔UDP 引擎" : "xfrpc-ios (netd) Proxy · DNS Disguise · TCP↔UDP"}
+                {isZh ? "xfrpc-ios (netd) 代理 · 私有加密 DNS · TCP↔UDP 引擎" : "xfrpc-ios (netd) Proxy · Private Encrypted DNS · TCP↔UDP"}
               </strong>
               <span className="netdPill ok">
-                {netdReady ? (isZh ? "原生 C23 netd 就绪" : "Native netd Ready") : (isZh ? "Node 中继模式" : "Node Relay")}
+                {netdReady
+                  ? (isZh ? `原生 C23 netd${shortCommit ? ` @ ${shortCommit}` : ""}` : `Native netd${shortCommit ? ` @ ${shortCommit}` : ""}`)
+                  : (isZh ? "Node 中继模式" : "Node Relay")}
               </span>
               <span className="netdPill accent">SOCKS5 TCP+UDP</span>
-              <span className="netdPill blue">DoT RFC 7858</span>
+              <span className="netdPill blue">
+                {dohReady
+                  ? (isZh ? "私有加密 DNS (nexus-doh + DoT)" : "Private DNS (nexus-doh + DoT)")
+                  : "DoT RFC 7858"}
+              </span>
               {draft.tcp2udp_enable && <span className="netdPill purple">0xF1/0xF2 TCP↔UDP</span>}
               {activeCount > 0 && (
                 <span className="netdPill">
@@ -77,8 +85,8 @@ export function NetworkEngineBar({ isZh }: { isZh: boolean }) {
             </div>
             <div className="muted small">
               {isZh
-                ? "每个环境启动时自动拉起独立回环混合代理、DoT 加密防泄漏 DNS 存根与 SOCKS5 UDP / 0xF1 TCP→UDP 转换桥（免认证弹窗）。"
-                : "Spawns an isolated loopback mixed proxy, fail-closed DoT DNS stub, and SOCKS5 UDP / 0xF1 TCP→UDP bridge per launched profile."}
+                ? "自动链接 xfrpc-ios 编译产物；每个环境拉起独立回环混合代理与自建私有加密 DNS（nexus-doh RFC 8484 + DoT RFC 7858，严格经由代理出口隧道加密解析，零本地 ISP 泄漏）。"
+                : "Auto-linked from xfrpc-ios; spawns an isolated loopback mixed proxy and private encrypted DNS (nexus-doh RFC 8484 + DoT RFC 7858) tunnelled strictly through the profile proxy."}
             </div>
           </div>
         </div>
@@ -176,10 +184,41 @@ export function NetworkEngineBar({ isZh }: { isZh: boolean }) {
               </span>
             </label>
 
+            <div className="netdSplitInput" style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, width: "100%" }}>
+              <input
+                value={draft.dns_custom_servers || ""}
+                placeholder={
+                  isZh
+                    ? "可选：自定义私有加密 DNS（DoH https://dns.yourdomain/dns-query 或 DoT IP:853#SNI，逗号分隔）"
+                    : "Optional private encrypted DNS (DoH https://.../dns-query or DoT IP:853#SNI)"
+                }
+                onChange={(e) => setDraft({ ...draft, dns_custom_servers: e.target.value })}
+                onBlur={() => {
+                  if ((draft.dns_custom_servers || "") !== (status.defaults.dns_custom_servers || "")) {
+                    void saveConfig(draft);
+                  }
+                }}
+              />
+              <input
+                value={draft.dns_custom_ca_file || ""}
+                placeholder={
+                  isZh
+                    ? "可选：私有加密 DNS 根证书绝对路径 (/path/to/ca.pem)"
+                    : "Optional private DNS CA PEM absolute path (/path/to/ca.pem)"
+                }
+                onChange={(e) => setDraft({ ...draft, dns_custom_ca_file: e.target.value })}
+                onBlur={() => {
+                  if ((draft.dns_custom_ca_file || "") !== (status.defaults.dns_custom_ca_file || "")) {
+                    void saveConfig(draft);
+                  }
+                }}
+              />
+            </div>
+
             <div className="netdSplitInput">
               <input
                 value={draft.dns_split_rules}
-                placeholder={isZh ? "可选 Split-DNS 分流规则，如 *.jp->1.1.1.1:853#cloudflare-dns.com" : "Optional split_dns rules"}
+                placeholder={isZh ? "可选 Split-DNS 分流规则，如 *.internal->127.0.0.1:5353" : "Optional split_dns rules"}
                 onChange={(e) => setDraft({ ...draft, dns_split_rules: e.target.value })}
                 onBlur={() => {
                   if (draft.dns_split_rules !== status.defaults.dns_split_rules) {
@@ -196,9 +235,12 @@ export function NetworkEngineBar({ isZh }: { isZh: boolean }) {
                 <div key={r.profile_id} className="netdRelayItem">
                   <strong>{r.profile_name}</strong>
                   <span className="mono small">SOCKS5/HTTP 127.0.0.1:{r.proxy_port}</span>
-                  {r.dns_stub_port && <span className="mono small">DoT DNS 127.0.0.1:{r.dns_stub_port}</span>}
+                  {r.doh_port && <span className="mono small">Private DoH 127.0.0.1:{r.doh_port}</span>}
+                  {r.dns_stub_port && <span className="mono small">DoT Stub 127.0.0.1:{r.dns_stub_port}</span>}
                   {r.tcp2udp_port && <span className="mono small">TCP↔UDP 127.0.0.1:{r.tcp2udp_port}</span>}
-                  <span className="muted small">{r.engine} · {r.upstream_mode}</span>
+                  <span className="muted small">
+                    {r.engine} · {r.dns_mode || r.dns_disguise} · {r.upstream_mode}
+                  </span>
                 </div>
               ))}
             </div>

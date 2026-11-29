@@ -5,11 +5,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { linkXfrpcNetd } from './link-xfrpc-netd.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(desktopDir, '..');
 const stageRoot = path.join(desktopDir, 'src-tauri', 'resources', 'suite');
+
+// Automatically compile (when stale) & link sibling xfrpc-ios native netd + plugins + nexus-doh
+linkXfrpcNetd({ repoRoot, vendorDir: path.join(desktopDir, 'vendor', 'netd') });
 
 function copyDir(src, dst, { skipNodeModules = false, boundaryRoot = src } = {}) {
     fs.mkdirSync(dst, { recursive: true });
@@ -59,13 +63,25 @@ copyFile('desktop/browser-branding.mjs');
 copyFile('desktop/browser-hud.py');
 copyDir(path.join(desktopDir, 'dist'), path.join(stageRoot, 'desktop', 'dist'));
 
-// Vendored xfrpc-ios (NexusEdge netd) native engine & core plugins
+// Vendored xfrpc-ios (NexusEdge netd) native engine, nexus-doh & core plugins
 const vendorNetd = path.join(desktopDir, 'vendor', 'netd');
 if (fs.existsSync(vendorNetd)) {
-    copyDir(vendorNetd, path.join(stageRoot, 'desktop', 'vendor', 'netd'));
-    fs.chmodSync(path.join(stageRoot, 'desktop', 'vendor', 'netd'), 0o755);
-    fs.chmodSync(path.join(stageRoot, 'desktop', 'vendor', 'netd', 'plugins'), 0o755);
-    fs.chmodSync(path.join(stageRoot, 'desktop', 'vendor', 'netd', 'netd'), 0o755);
+    const stagedVendorNetd = path.join(stageRoot, 'desktop', 'vendor', 'netd');
+    copyDir(vendorNetd, stagedVendorNetd);
+    fs.chmodSync(stagedVendorNetd, 0o755);
+    const stagedPlugins = path.join(stagedVendorNetd, 'plugins');
+    if (fs.existsSync(stagedPlugins)) {
+        fs.chmodSync(stagedPlugins, 0o755);
+        for (const f of fs.readdirSync(stagedPlugins)) {
+            if (f.endsWith('.dylib') || f.endsWith('.so')) {
+                fs.chmodSync(path.join(stagedPlugins, f), 0o755);
+            }
+        }
+    }
+    for (const binName of ['netd', 'libnetd.dylib', 'libnetd.so', 'nexus-doh']) {
+        const p = path.join(stagedVendorNetd, binName);
+        if (fs.existsSync(p)) fs.chmodSync(p, 0o755);
+    }
 }
 
 // Pure Node.js Camoufox engine, device presets, hardware SKU models, utils & diagnostics

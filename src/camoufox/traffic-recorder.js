@@ -3724,6 +3724,7 @@ export class CamoufoxTrafficRecorder {
         const clean = {
             effectiveUrl: mutation.effectiveUrl ? redactUrlSecrets(String(mutation.effectiveUrl)) : null,
             sanitized: Boolean(mutation.sanitized),
+            ...(mutation.bodySanitized ? { bodySanitized: true } : {}),
             locallyFulfilled: Boolean(mutation.locallyFulfilled),
             routeKind: mutation.routeKind ? String(mutation.routeKind) : null
         };

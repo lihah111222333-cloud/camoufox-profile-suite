@@ -2020,6 +2020,7 @@ export interface SuiteNetworkConfig {
   udp_mode: "socks5-udp" | "udp-over-tcp" | "block-udp";
   dns_disguise: string;
   dns_custom_servers: string;
+  dns_custom_ca_file?: string;
   dns_split_rules: string;
   egress: "v4" | "v6" | "prefer_v4" | "prefer_v6";
   tcp2udp_enable: boolean;
@@ -2030,6 +2031,7 @@ export interface SuiteDnsPreset {
   label: string;
   sni: string;
   servers: string;
+  mode?: string;
 }
 
 export interface SuiteActiveRelay {
@@ -2038,6 +2040,9 @@ export interface SuiteActiveRelay {
   engine: string;
   proxy_port: number;
   dns_stub_port: number | null;
+  doh_port?: number | null;
+  doh_url?: string | null;
+  dns_mode?: string | null;
   dns_disguise: string;
   tcp2udp_port: number | null;
   udp_mode: string;
@@ -2048,9 +2053,14 @@ export interface SuiteActiveRelay {
 export interface SuiteNetworkStatus {
   netd: {
     available: boolean;
+    dohAvailable?: boolean;
     binPath: string;
+    dohBinPath?: string | null;
     pluginsDir: string;
     plugins: { name: string; present: boolean }[];
+    linkedCommit?: string | null;
+    linkedSourceRepo?: string | null;
+    linkedAt?: string | null;
   };
   defaults: SuiteNetworkConfig;
   dns_presets: SuiteDnsPreset[];

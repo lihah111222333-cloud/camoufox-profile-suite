@@ -6,13 +6,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "link:xfrpc": "node scripts/link-xfrpc-netd.mjs",
+    "build": "node scripts/link-xfrpc-netd.mjs && tsc --noEmit && vite build",
     "preview": "vite preview",
     "start": "node server.mjs",
     "stage": "node scripts/stage-resources.mjs",
     "postinstall": "node ../scripts/ensure-camoufox-baseline.js --postinstall",
     "tauri": "tauri",
-    "app:dev": "tauri dev",
+    "app:dev": "node scripts/link-xfrpc-netd.mjs && tauri dev",
     "app:build": "tauri build"
   },
   "dependencies": {

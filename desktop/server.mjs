@@ -899,7 +899,7 @@ function isPlaylogEndpoint(host, pathname) {
     if (host === 'play.google.com' || host === 'play.googleapis.com') {
         return /^\/(?:play\/)?log(?:\/|$)/.test(pathname);
     }
-    if (host === 'clients2.google.com' || host === 'clients6.google.com') {
+    if (host === 'clients2.google.com' || host === 'clients6.google.com' || host === 'cloud.google.com') {
         return /^\/log(?:\/|$)/.test(pathname);
     }
     return false;
@@ -951,7 +951,7 @@ function extractPreRouteLeakSignals(rawUrl, rawPostBuf, reqHeaders = {}) {
             const u = new URL(rawUrl);
             for (const [k, v] of u.searchParams.entries()) {
                 const kl = k.toLowerCase();
-                if (kl === 'ctz' || kl === 'tz' || kl === 'timezone' || kl === 'hl' || kl === 'ul' || kl === 'gl' || kl === 'tmambps' || kl === 'rtembps') {
+                if (kl === 'ctz' || kl === 'tz' || kl === 'timezone' || kl === 'hl' || kl === 'ul' || kl === 'gl') {
                     queryParams[kl] = v;
                 }
             }
@@ -1051,11 +1051,9 @@ function isLosslessUtf8PlainText(buf, reqHeaders = {}) {
     return Buffer.from(decoded, 'utf8').equals(buf);
 }
 
-function sanitizeOutboundTelemetryRequest(urlStr, postBuf, kind, { profileId, geoLocale, reqHeaders = {} } = {}) {
+function sanitizeOutboundTelemetryRequest(urlStr, postBuf, kind, { geoLocale, reqHeaders = {} } = {}) {
     let parsed;
     try { parsed = new URL(urlStr); } catch { return { url: urlStr, postBuf, changed: false }; }
-    const seedHex = crypto.createHash('md5').update(String(profileId || 'default')).digest('hex');
-    const seedNum = parseInt(seedHex.slice(0, 8), 16);
     let urlChanged = false;
 
     if (geoLocale) {
@@ -1078,32 +1076,8 @@ function sanitizeOutboundTelemetryRequest(urlStr, postBuf, kind, { profileId, ge
         }
     }
 
-    if (kind === 'gen204') {
-        // Replace throttled-proxy throughput/RTT signatures (e.g. tmambps=0.00032, rtembps=-1) with realistic fiber metrics
-        const baseMbps = 46 + (seedNum % 4800) / 100;
-        const baseRtt = 14 + ((seedNum >>> 8) % 1600) / 100;
-        if (parsed.searchParams.has('tmambps')) {
-            const v = Number(parsed.searchParams.get('tmambps'));
-            if (!Number.isFinite(v) || v < 5) {
-                parsed.searchParams.set('tmambps', baseMbps.toFixed(4));
-                urlChanged = true;
-            }
-        }
-        if (parsed.searchParams.has('rtembps')) {
-            const v = Number(parsed.searchParams.get('rtembps'));
-            if (!Number.isFinite(v) || v <= 0) {
-                parsed.searchParams.set('rtembps', (baseMbps * 0.87).toFixed(4));
-                urlChanged = true;
-            }
-        }
-        if (parsed.searchParams.has('rttms')) {
-            const v = Number(parsed.searchParams.get('rttms'));
-            if (!Number.isFinite(v) || v <= 0 || v > 120) {
-                parsed.searchParams.set('rttms', baseRtt.toFixed(2));
-                urlChanged = true;
-            }
-        }
-    }
+    // Preserve native Firefox gen204 network telemetry (e.g. rtembps=-1 because Gecko does not expose
+    // Chromium's navigator.connection.downlink); mutating it to fixed constants creates a Gecko/Chromium tell.
 
     let nextBuf = postBuf;
     let bodyChanged = false;
@@ -1305,21 +1279,10 @@ function buildSanitizedTelemetryFulfillment(urlStr, resourceType = '', reqOrigin
 async function handleSanitizedTelemetryRoute(route, req, telemetryMatch, { profileId, geoLocale, trafficRecorder = null } = {}) {
     const { kind } = telemetryMatch;
     const reqHeaders = req.headers();
-    const reqOrigin = reqHeaders.origin || '';
-    const reqReferer = reqHeaders.referer || '';
 
+    // Always continue OPTIONS preflights natively inside Firefox Necko + NSS TLS + proxy
     if (req.method() === 'OPTIONS') {
-        const acrh = reqHeaders['access-control-request-headers'] || TELEMETRY_CORS_ALLOW_HEADERS;
-        await route.fulfill({
-            status: 204,
-            headers: {
-                ...sanitizeTelemetryResponseHeaders(reqOrigin, reqReferer, kind),
-                'access-control-allow-methods': 'POST, GET, HEAD, OPTIONS',
-                'access-control-allow-headers': acrh,
-                'access-control-max-age': '86400'
-            },
-            body: ''
-        });
+        await route.continue();
         return;
     }
 
@@ -1333,33 +1296,21 @@ async function handleSanitizedTelemetryRoute(route, req, telemetryMatch, { profi
         { profileId, geoLocale, reqHeaders }
     );
 
-    // Stateful same-origin browserinfo continues natively inside Firefox Necko + NSS TLS + SOCKS5/HTTP proxy
-    // (never via Node route.fetch, preserving TLS JA3/JA4, HTTP/2 frames, BotGuard parity, and Pre-TLS MOZ_LOG)
-    if (kind === 'browserinfo') {
-        trafficRecorder?.annotateRouteMutation?.(req, {
-            effectiveUrl: sanitizedUrl,
-            sanitized: changed,
-            locallyFulfilled: false,
-            routeKind: kind,
-            ...(preRouteSignals.hasSignals ? { preRouteSignals } : {})
-        });
-        const continueOverrides = {};
-        if (sanitizedUrl !== rawUrl) continueOverrides.url = sanitizedUrl;
-        if (bodyChanged && Buffer.isBuffer(nextBuf)) continueOverrides.postData = nextBuf;
-        await route.continue(continueOverrides);
-        return;
-    }
-
-    // Fire-and-forget passive beacons (playlog, gen204, cspreport, analytics) fulfill locally inside Juggler
-    // with clean sanitized responses: 0 host IP/OpenSSL leak, 0 proxy packet-drop timeout, 0 tracking NID/Accept-CH/NEL
+    // Continue ALL matched telemetry/analytics requests natively through Firefox Necko + NSS TLS + SOCKS5/HTTP proxy
+    // (never fake via local route.fulfill(), which erases PerformanceResourceTiming entries, drops authenticated
+    // SAPISIDHASH playlog beacons, injects synthetic headers/noop scripts, and distorts RTT to 2-5ms)
     trafficRecorder?.annotateRouteMutation?.(req, {
         effectiveUrl: sanitizedUrl,
-        sanitized: true,
-        locallyFulfilled: true,
+        sanitized: changed,
+        ...(bodyChanged ? { bodySanitized: true } : {}),
+        locallyFulfilled: false,
         routeKind: kind,
         ...(preRouteSignals.hasSignals ? { preRouteSignals } : {})
     });
-    await route.fulfill(buildSanitizedTelemetryFulfillment(sanitizedUrl, req.resourceType?.() || '', reqOrigin, reqReferer, reqHeaders));
+    const continueOverrides = {};
+    if (sanitizedUrl !== rawUrl) continueOverrides.url = sanitizedUrl;
+    if (bodyChanged && Buffer.isBuffer(nextBuf)) continueOverrides.postData = nextBuf;
+    await route.continue(continueOverrides);
 }
 
 const CRITICAL_LOCAL_ADMIN_PORTS = new Set([
@@ -1748,6 +1699,160 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
         await route.continue();
     });
 }
+let cachedHostMacLocaleHints = null;
+
+function getHostMacLocaleHints() {
+    if (cachedHostMacLocaleHints) return cachedHostMacLocaleHints;
+    const exactLocales = new Set();
+    const primaryFamilies = new Set();
+    const addTag = (raw) => {
+        const norm = String(raw || '')
+            .trim()
+            .replace(/^["']|["']$/g, '')
+            .replace(/@.*$/, '')
+            .replace(/_/g, '-')
+            .toLowerCase();
+        if (!norm || norm === 'c' || norm === 'posix') return;
+        exactLocales.add(norm);
+        const parts = norm.split('-').filter(Boolean);
+        if (parts.length > 0) primaryFamilies.add(parts[0]);
+        if (parts.length >= 3 && (parts[1] === 'hans' || parts[1] === 'hant')) {
+            exactLocales.add(`${parts[0]}-${parts[2]}`);
+        }
+    };
+    if (process.platform === 'darwin') {
+        try {
+            const loc = execFileSync('defaults', ['read', '-g', 'AppleLocale'], {
+                encoding: 'utf8',
+                timeout: 1500,
+                stdio: ['ignore', 'pipe', 'ignore']
+            });
+            addTag(loc);
+        } catch {}
+        try {
+            const langsRaw = execFileSync('defaults', ['read', '-g', 'AppleLanguages'], {
+                encoding: 'utf8',
+                timeout: 1500,
+                stdio: ['ignore', 'pipe', 'ignore']
+            });
+            const firstMatch = langsRaw.match(/["']?([A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,4})*)["']?\s*,/);
+            if (firstMatch?.[1]) addTag(firstMatch[1]);
+        } catch {}
+    }
+    if (exactLocales.size === 0) {
+        try {
+            addTag(Intl.DateTimeFormat().resolvedOptions().locale);
+        } catch {}
+    }
+    cachedHostMacLocaleHints = {
+        exactLocales,
+        primaryFamilies
+    };
+    return cachedHostMacLocaleHints;
+}
+
+const MACOS_CANONICAL_DEFAULT_VOICES = Object.freeze({
+    'en-us': 'samantha',
+    'en-gb': 'daniel',
+    'en-au': 'karen',
+    'en-in': 'rishi',
+    'en-ie': 'moira',
+    'en-za': 'tessa',
+    'zh-cn': 'tingting',
+    'zh-tw': 'meijia',
+    'zh-hk': 'sinji',
+    'ja-jp': 'kyoko',
+    'ko-kr': 'yuna',
+    'de-de': 'anna',
+    'fr-fr': 'thomas',
+    'fr-ca': 'amelie',
+    'es-es': 'monica',
+    'es-mx': 'paulina',
+    'it-it': 'alice',
+    'pt-br': 'luciana',
+    'pt-pt': 'joana',
+    'ru-ru': 'milena',
+    'nl-nl': 'xander',
+    'pl-pl': 'zosia',
+    'tr-tr': 'yelda',
+    'vi-vn': 'linh',
+    'th-th': 'kanya',
+    'ar-001': 'majed',
+    'hi-in': 'lekha',
+    'id-id': 'damayanti'
+});
+
+function sanitizeMacOsSpeechVoices(rawVoices, geoLocale) {
+    if (!Array.isArray(rawVoices) || rawVoices.length === 0) return rawVoices;
+    const targetPrimary = String(geoLocale?.primaryLang || 'en-US').trim().replace(/_/g, '-').toLowerCase();
+    const targetPrimaryFamily = targetPrimary.split('-')[0] || 'en';
+    const hostHints = getHostMacLocaleHints();
+
+    // Camoufox's macOS OSXSpeechSynthesizer promotes any voice matching the live host macOS
+    // default voice (e.g. Tingting on a zh_CN Mac) to default=true even when CAMOU_CONFIG
+    // sets isDefault:false. Filter out host-locale Apple compact/default voices whenever the
+    // host locale differs from the profile's target primary locale so strictly one target-locale
+    // voice ever reports default=true.
+    const filtered = rawVoices.filter((v) => {
+        if (!v || typeof v !== 'object') return false;
+        if (process.platform !== 'darwin') return true;
+        const vLang = String(v.lang || '').trim().replace(/_/g, '-').toLowerCase();
+        const vFamily = vLang.split('-')[0];
+        const vName = String(v.name || '').trim().toLowerCase();
+        const vUri = String(v.voiceUri || v.voiceURI || '').trim().toLowerCase();
+        const isAppleSystemDefaultCandidate =
+            vUri.includes('com.apple.voice.compact.') ||
+            vUri.includes('com.apple.speech.synthesis.voice.');
+        if (!isAppleSystemDefaultCandidate) return true;
+
+        const matchesHostExact = Boolean(vLang && hostHints.exactLocales.has(vLang));
+        const matchesHostFamily = Boolean(vFamily && hostHints.primaryFamilies.has(vFamily));
+        const matchesTargetExact = vLang === targetPrimary;
+        const matchesTargetFamily = vFamily === targetPrimaryFamily;
+
+        if (matchesHostExact && !matchesTargetExact) return false;
+        if (matchesHostFamily && !matchesTargetFamily) return false;
+        // Belt-and-suspenders: if host locale family matches a canonical macOS default voice name
+        // whose locale differs from target primary locale, drop it.
+        if (vLang && MACOS_CANONICAL_DEFAULT_VOICES[vLang] === vName && matchesHostFamily && !matchesTargetExact) {
+            return false;
+        }
+        return true;
+    });
+
+    const list = filtered.length > 0 ? filtered : rawVoices;
+    const preferredVoiceName = MACOS_CANONICAL_DEFAULT_VOICES[targetPrimary] || null;
+    let defaultIdx = -1;
+    if (preferredVoiceName) {
+        defaultIdx = list.findIndex((v) => {
+            const vl = String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase();
+            const vn = String(v?.name || '').trim().toLowerCase();
+            return vn === preferredVoiceName && (vl === targetPrimary || vl.split('-')[0] === targetPrimaryFamily);
+        });
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = list.findIndex(
+            (v) => v?.isDefault && String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase() === targetPrimary
+        );
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = list.findIndex(
+            (v) => String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase() === targetPrimary
+        );
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = list.findIndex(
+            (v) => String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase().split('-')[0] === targetPrimaryFamily
+        );
+    }
+    if (defaultIdx < 0) defaultIdx = 0;
+
+    return list.map((v, idx) => ({
+        ...v,
+        isDefault: idx === defaultIdx
+    }));
+}
+
 async function buildCamoufoxLaunchBundle({
     profile,
     preset,
@@ -1827,12 +1932,17 @@ async function buildCamoufoxLaunchBundle({
             'privacy.clearOnShutdown_v2.historyFormDataAndDownloads': false,
             'privacy.clearOnShutdown_v2.browsingHistoryAndDownloads': false,
             'privacy.clearOnShutdown_v2.cookiesAndStorage': false,
-            'browser.startup.page': 3,
+            // Avoid dual-restore race with Studio's deduplicated/filtered session-tabs.json restoration
+            'browser.startup.page': 1,
             ...(homepageUrl ? { 'browser.startup.homepage': homepageUrl } : {}),
-            'browser.sessionstore.resume_from_crash': true,
-            'browser.sessionstore.max_resumed_crashes': 3,
+            'browser.link.open_newwindow': 3,
+            'browser.link.open_newwindow.restriction': 0,
+            'browser.tabs.loadDivertedInBackground': true,
+            'browser.tabs.loadInBackground': true,
+            'browser.sessionstore.resume_from_crash': false,
+            'browser.sessionstore.max_resumed_crashes': 0,
             'browser.sessionstore.privacy_level': 0,
-            'browser.sessionstore.restore_on_demand': false,
+            'browser.sessionstore.restore_on_demand': true,
             'browser.sessionstore.max_tabs_undo': 25,
             'browser.sessionstore.max_windows_undo': 5
         };
@@ -1852,11 +1962,12 @@ async function buildCamoufoxLaunchBundle({
         };
     }
 
-    const [, { launchOptions }, utilsMod, pycompatMod] = await Promise.all([
-        installPersistentHostGpuCache(),
+    const [, { launchOptions }, utilsMod, pycompatMod, hostRenderingMod] = await Promise.all([
+        installPersistentHostGpuCache(cachedCanonicalStateDir || ensureStateDirectory()),
         import('camoufox'),
         import('camoufox/dist/utils.js'),
-        import('camoufox/dist/pycompat.js')
+        import('camoufox/dist/pycompat.js'),
+        import('camoufox/dist/host_rendering.js')
     ]);
     const verifiedExitIpv4 = isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null;
     const osTaskbarReserve = preset.os === 'macos' ? 76 : preset.os === 'windows' ? 48 : 0;
@@ -1872,10 +1983,13 @@ async function buildCamoufoxLaunchBundle({
             const screenCons = utilsMod.utilsDeps?.getScreenCons?.(false);
             if (screenCons?.maxWidth && screenCons?.maxHeight) {
                 hostScreenMaxKey = `${screenCons.maxWidth}x${screenCons.maxHeight}`;
+                const hostUsableMaxH = process.platform === 'darwin'
+                    ? Math.max(600, screenCons.maxHeight - 122)
+                    : screenCons.maxHeight;
                 outerW = Math.min(outerW, screenCons.maxWidth);
-                outerH = Math.min(outerH, screenCons.maxHeight);
+                outerH = Math.min(outerH, hostUsableMaxH);
                 screenX = Math.max(0, Math.min(screenX, screenCons.maxWidth - outerW));
-                screenY = Math.max(0, Math.min(screenY, screenCons.maxHeight - outerH));
+                screenY = Math.max(0, Math.min(screenY, Math.max(0, screenCons.maxHeight - outerH)));
             }
         } catch {
             // ignore monitor probe failure
@@ -1895,14 +2009,58 @@ async function buildCamoufoxLaunchBundle({
         : /AMD|Ryzen|EPYC|Threadripper/i.test(String(preset.cpuModel || ''))
             ? 'amd'
             : 'intel';
-    const canvasNoiseOpt = profile?.overrides?.canvas === 'noise'
+    const explicitCanvasNoiseOpt = profile?.overrides?.canvas === 'noise'
         ? true
         : profile?.overrides?.canvas === 'real'
             ? false
             : undefined;
+    const baseEnvForLaunchOptions = buildSanitizedDesktopBrowserEnv({}, geoLocale);
+    const donorTuple = selectFpgenDonorWebglTuple(preset.os, geoLocale.effectiveGpuVendor, geoLocale.effectiveGpuRenderer);
+    let canvasNoiseOpt = explicitCanvasNoiseOpt;
+    if (canvasNoiseOpt === undefined) {
+        const hostOsShort = utilsMod.utilsDeps?.hostOsKey?.()
+            || (process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'lin');
+        if (osShort === hostOsShort && Array.isArray(donorTuple) && donorTuple.length === 2) {
+            let probedHostGpu = null;
+            try {
+                // On macOS, headless Metal reports the identical WebGL vendor/renderer tuple without flashing a window
+                const probeHeadless = process.platform === 'darwin' ? true : Boolean(headless);
+                probedHostGpu = await utilsMod.utilsDeps?.hostGpu?.(
+                    executablePath,
+                    probeHeadless,
+                    baseEnvForLaunchOptions,
+                    baseFirefoxPrefs
+                );
+            } catch {
+                probedHostGpu = null;
+            }
+            const hostRendersHardware = typeof hostRenderingMod?.rendersOnHardware === 'function'
+                ? hostRenderingMod.rendersOnHardware(probedHostGpu)
+                : Boolean(Array.isArray(probedHostGpu) && probedHostGpu[0] && probedHostGpu[1]);
+            const exactHostGpuMatch = Boolean(
+                hostRendersHardware &&
+                Array.isArray(probedHostGpu) &&
+                probedHostGpu[0] === donorTuple[0] &&
+                probedHostGpu[1] === donorTuple[1]
+            );
+            const appleSiliconMetalFallback = Boolean(
+                probedHostGpu === null &&
+                process.platform === 'darwin' &&
+                process.arch === 'arm64' &&
+                donorTuple[0] === 'Apple' &&
+                /^Apple\s+M\d/i.test(String(donorTuple[1] || ''))
+            );
+            // Camoufox's planRendering skips hostGpu matching whenever webgl_config is passed and injects
+            // Tor/LibreWolf Canvas/WebGL random readback overrides. Disable placeholder noise when host OS
+            // and hardware GPU natively match the claimed profile GPU.
+            if (exactHostGpuMatch || appleSiliconMetalFallback) {
+                canvasNoiseOpt = false;
+            }
+        }
+    }
 
     const bundleCoreCacheKey = JSON.stringify([
-        'v6',
+        'v8',
         String(profile?.id || ''),
         preset.presetId,
         preset.os,
@@ -1952,6 +2110,7 @@ async function buildCamoufoxLaunchBundle({
             'window.outerHeight': outerH,
             'window.screenX': screenX,
             'window.screenY': screenY,
+            'AudioContext:sampleRate': preset.os === 'macos' ? 48000 : 44100,
             'AudioContext:maxChannelCount': 2,
             timezone: geoLocale.timezone,
             'geolocation:latitude': geoLocale.geolocation.latitude,
@@ -1960,8 +2119,6 @@ async function buildCamoufoxLaunchBundle({
             ...(verifiedExitIpv4 ? { 'webrtc:ipv4': verifiedExitIpv4 } : {})
         };
 
-        const baseEnvForLaunchOptions = buildSanitizedDesktopBrowserEnv({}, geoLocale);
-        const donorTuple = selectFpgenDonorWebglTuple(preset.os, geoLocale.effectiveGpuVendor, geoLocale.effectiveGpuRenderer);
         const fallbackWinIntelTuple = ['Google Inc. (Intel)', 'ANGLE (Intel, Intel(R) HD Graphics 400 Direct3D11 vs_5_0 ps_5_0), or similar'];
         let built;
         try {
@@ -2025,6 +2182,8 @@ async function buildCamoufoxLaunchBundle({
         parsedCfg['window.devicePixelRatio'] = Number.isInteger(geoLocale.effectiveDpr)
             ? geoLocale.effectiveDpr
             : new pycompatMod.PyFloat(Number(geoLocale.effectiveDpr));
+        parsedCfg['AudioContext:sampleRate'] = preset.os === 'macos' ? 48000 : 44100;
+        parsedCfg['AudioContext:maxChannelCount'] = 2;
         parsedCfg.timezone = geoLocale.timezone;
 
         // Populate sanitized SKU-coherent MediaDevices & codec return values instead of host hardware
@@ -2132,6 +2291,9 @@ async function buildCamoufoxLaunchBundle({
                 };
             });
         }
+        if (preset.os === 'macos') {
+            parsedCfg.voices = sanitizeMacOsSpeechVoices(parsedCfg.voices, geoLocale);
+        }
 
         // Persist static fonts & voices per saved profile so reopening never mutates OS font/TTS packs across sessions
         const stableProfileId = String(profile?.id || '').trim();
@@ -2145,7 +2307,7 @@ async function buildCamoufoxLaunchBundle({
                 const storageInfo = ensureProfileStorage(stableProfileId, getCanonicalProfilesDirectory());
                 const staticCatalogPath = path.join(storageInfo.profileDir, 'camou-static-catalog.json');
                 const cacheKey = JSON.stringify([
-                    'v4',
+                    'v5',
                     preset.presetId,
                     preset.os,
                     geoLocale.country || '',
@@ -2172,7 +2334,9 @@ async function buildCamoufoxLaunchBundle({
                 }
                 if (loadedCatalog) {
                     parsedCfg.fonts = loadedCatalog.fonts;
-                    parsedCfg.voices = loadedCatalog.voices;
+                    parsedCfg.voices = preset.os === 'macos'
+                        ? sanitizeMacOsSpeechVoices(loadedCatalog.voices, geoLocale)
+                        : loadedCatalog.voices;
                 } else {
                     writePrivateFile(
                         staticCatalogPath,
@@ -2214,6 +2378,8 @@ async function buildCamoufoxLaunchBundle({
     const cpuIdentityCode = cpuArch === 'arm' ? 3 : cpuManufacturer === 'amd' ? 2 : 1;
     const isAppleSiliconTarget = preset.os === 'macos' && /^Apple\s+M\d/i.test(String(geoLocale.effectiveGpuRenderer));
     const webgpuShouldEnable = preset.os === 'windows' || isAppleSiliconTarget;
+    const canvasNoiseActive = String(cachedCore.builtPrefs?.['privacy.baselineFingerprintingProtection.overrides'] || '')
+        .includes('CanvasImageExtractionPrompt');
     const mergedPrefs = {
         ...cachedCore.builtPrefs,
         ...baseFirefoxPrefs,
@@ -2225,8 +2391,9 @@ async function buildCamoufoxLaunchBundle({
         'webgl.forbid-software': false,
         'dom.webserial.enabled': false,
         'dom.webgpu.enabled': webgpuShouldEnable,
-        // Block host Apple Metal adapter whenever target OS is not macOS or target GPU is not Apple Silicon
-        'gfx.blacklist.webgpu': isAppleSiliconTarget && process.platform === 'darwin' ? 1 : 4,
+        // Block host Apple Metal adapter whenever target OS is not macOS, target GPU is not Apple Silicon,
+        // or canvas placeholder noise is active (exposing hardware WebGPU alongside RFP canvas noise is a contradiction)
+        'gfx.blacklist.webgpu': isAppleSiliconTarget && process.platform === 'darwin' && !canvasNoiseActive ? 1 : 4,
         // Pin CSS resolution explicitly so Retina macOS hosts match both 1x Windows/Linux and 2x Mac DPRs
         'layout.css.devPixelsPerPx': String(geoLocale.effectiveDpr)
     };
@@ -2241,7 +2408,8 @@ async function buildCamoufoxLaunchBundle({
         env: buildSanitizedDesktopBrowserEnv(finalCamouEnv, geoLocale),
         firefoxUserPrefs: mergedPrefs,
         effectiveWebglVendor: cachedCore.effectiveWebglVendor,
-        effectiveWebglRenderer: cachedCore.effectiveWebglRenderer
+        effectiveWebglRenderer: cachedCore.effectiveWebglRenderer,
+        canvasNoiseActive
     };
 }
 
@@ -2507,11 +2675,30 @@ function rotateProfileTrafficIfNeeded(storageInfo, { force = false, maxArchives 
     }
 }
 
+const NON_RESTORABLE_EPHEMERAL_TAB_URL_RE =
+    /(?:^https?:\/\/accounts\.google\.com(?:\/[^?#]*)?\/(?:(?:v3\/)?signin\/(?:challenge|continue|info\/sessionexpired|rejected|recovery)|uplevelingstep|restart)(?:\/|\?|$)|\/cdn-cgi\/challenge-platform\/|\/sorry\/index\b|^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/[^?#]*(?:oauth|callback))/i;
+
 function isRestorableSessionTabUrl(rawUrl) {
     if (typeof rawUrl !== 'string') return false;
     const trimmed = rawUrl.trim();
     if (!trimmed || trimmed.length > 4096) return false;
-    return /^https?:\/\//i.test(trimmed);
+    if (!/^https?:\/\//i.test(trimmed)) return false;
+    if (NON_RESTORABLE_EPHEMERAL_TAB_URL_RE.test(trimmed)) return false;
+    return true;
+}
+
+function sanitizeSessionTabUrls(urls, maxCount = 12) {
+    const deduped = [];
+    const seen = new Set();
+    for (const raw of Array.isArray(urls) ? urls : []) {
+        if (!isRestorableSessionTabUrl(raw)) continue;
+        const normalized = raw.trim();
+        if (seen.has(normalized)) continue;
+        seen.add(normalized);
+        deduped.push(normalized);
+        if (deduped.length >= maxCount) break;
+    }
+    return deduped;
 }
 
 function readSavedSessionTabs(profileRoot) {
@@ -2520,7 +2707,7 @@ function readSavedSessionTabs(profileRoot) {
         if (!fs.existsSync(sessionTabsPath)) return [];
         const parsed = JSON.parse(readPrivateFile(sessionTabsPath, 'utf8'));
         if (!Array.isArray(parsed?.urls)) return [];
-        return parsed.urls.filter(isRestorableSessionTabUrl).slice(0, 24);
+        return sanitizeSessionTabUrls(parsed.urls);
     } catch {
         return [];
     }
@@ -2528,7 +2715,7 @@ function readSavedSessionTabs(profileRoot) {
 
 function persistSessionTabs(profileRoot, urls) {
     try {
-        const clean = (Array.isArray(urls) ? urls : []).filter(isRestorableSessionTabUrl).slice(0, 24);
+        const clean = sanitizeSessionTabUrls(urls);
         const sessionTabsPath = path.join(profileRoot, 'session-tabs.json');
         writePrivateFile(
             sessionTabsPath,
@@ -2970,6 +3157,42 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     } catch {
         // ignore prefs cleanup error
     }
+    // Clamp persisted xulstore.json window bounds inside the profile's spoofed screen so reopening on
+    // a larger host display (e.g. 1728x1117 MBP hosting a 1710x1107 MBA profile) never restores
+    // maximized/overflowed dimensions (window.outerWidth > screen.width or outerHeight < innerHeight)
+    try {
+        const xulStorePath = path.join(browserDataDir, 'xulstore.json');
+        if (fs.existsSync(xulStorePath)) {
+            const xulRaw = fs.readFileSync(xulStorePath, 'utf8');
+            const xulObj = JSON.parse(xulRaw);
+            const mainWin = xulObj?.['chrome://browser/content/browser.xhtml']?.['main-window'];
+            if (mainWin && typeof mainWin === 'object') {
+                const osReserve = preset.os === 'macos' ? 76 : preset.os === 'windows' ? 48 : 0;
+                const maxWinW = geoLocale.effectiveScreenW;
+                const maxWinH = Math.max(600, geoLocale.effectiveScreenH - osReserve);
+                let xulChanged = false;
+                const curW = Number(mainWin.width);
+                const curH = Number(mainWin.height);
+                if (Number.isFinite(curW) && curW > maxWinW) {
+                    mainWin.width = String(Math.min(maxWinW, Math.max(960, maxWinW - 40)));
+                    xulChanged = true;
+                }
+                if (Number.isFinite(curH) && curH > maxWinH) {
+                    mainWin.height = String(Math.min(maxWinH, Math.max(680, maxWinH - 24)));
+                    xulChanged = true;
+                }
+                if (mainWin.sizemode === 'maximized' || mainWin.sizemode === 'fullscreen') {
+                    mainWin.sizemode = 'normal';
+                    xulChanged = true;
+                }
+                if (xulChanged) {
+                    writePrivateFile(xulStorePath, JSON.stringify(xulObj), { requireOwner: true });
+                }
+            }
+        }
+    } catch {
+        // ignore xulstore cleanup error
+    }
 
     const savedSessionTabs = readSavedSessionTabs(profileRoot);
     const startUrls = Array.isArray(profile.start_urls)
@@ -3059,11 +3282,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 screenH: geoLocale.effectiveScreenH,
                 dpr: geoLocale.effectiveDpr,
                 timezone: geoLocale.timezone,
-                primaryLang: geoLocale.primaryLang
+                primaryLang: geoLocale.primaryLang,
+                canvasNoiseActive: Boolean(launchBundle.canvasNoiseActive)
             }
         });
         const startPageUrl = pathToFileURL(startPagePath).href;
-        const targetUrls = savedSessionTabs.length > 0 ? savedSessionTabs : [startPageUrl, ...startUrls];
+        const targetUrls = savedSessionTabs.length > 0
+            ? [startPageUrl, ...savedSessionTabs]
+            : [startPageUrl, ...sanitizeSessionTabUrls(startUrls)];
 
         if (browser.kind === 'firefox' || browser.kind === 'camoufox') {
             writeFirefoxUserJs(browserDataDir, launchBundle.firefoxUserPrefs);
@@ -3209,9 +3435,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 const urls = livePages
                     .map((p) => { try { return p.url() || ''; } catch { return ''; } })
                     .filter(isRestorableSessionTabUrl);
-                if (urls.length > 0) {
-                    persistSessionTabs(profileRoot, urls);
-                }
+                // When livePages is non-empty (e.g. only start.html remains), also allow clearing stale saved tabs
+                persistSessionTabs(profileRoot, urls);
             } catch {}
         };
         const scheduleLiveSessionTabSave = (allowEmptyOverwrite = false) => {
@@ -3254,7 +3479,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             removeActiveDockStackItem(profile.id);
             try { session.hud?.close(); } catch { /* ignore */ }
             session.hud = null;
-            void finalizeTrafficRecorder();
+            void finalizeTrafficRecorder().finally(() => {
+                if (pendingCodeReloadInfo && activeLocalProcesses.size === 0 && !bridgeShutdownPromise) {
+                    void gracefulBridgeRestart('deferred-code-update', pendingCodeReloadInfo);
+                }
+            });
             try { relay?.close(); } catch { /* ignore */ }
         };
 
@@ -3315,6 +3544,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     5274,
                     relay?.port,
                     relay?.dnsStubPort,
+                    relay?.dohPort,
                     relay?.tcp2udpPort
                 ].filter((p) => Number.isInteger(p) && p > 0);
                 await attachNetworkOnlySecurityGuard(pwContext, {
@@ -3370,9 +3600,6 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     } catch {}
                 });
 
-                if (savedSessionTabs.length > 0) {
-                    await new Promise((r) => setTimeout(r, 120));
-                }
                 const existingPages = pwContext.pages();
                 for (const ep of existingPages) {
                     wirePassivePageAttribution(ep);
@@ -3380,28 +3607,78 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         await trafficRecorder.attachPage(ep);
                     }
                 }
-                const nativelyRestoredHttp = existingPages.some((ep) => {
-                    try { return isRestorableSessionTabUrl(ep.url()); } catch { return false; }
-                });
-                if (!nativelyRestoredHttp) {
-                    const firstPage = existingPages.length > 0 ? existingPages[0] : await pwContext.newPage();
-                    if (existingPages.length === 0) {
-                        wirePassivePageAttribution(firstPage);
-                        if (trafficRecorder) {
-                            await trafficRecorder.attachPage(firstPage);
-                        }
+                const alreadyOpenUrls = new Set(
+                    existingPages.map((ep) => {
+                        try { return String(ep.url() || '').trim(); } catch { return ''; }
+                    }).filter(Boolean)
+                );
+
+                // Ensure Tab 1 in Window 0 is ALWAYS `start.html` (IP & fingerprint dashboard)
+                let startTab = existingPages.find((ep) => {
+                    try {
+                        const cur = String(ep.url() || '').trim();
+                        return cur === startPageUrl || cur.startsWith(`${startPageUrl}#`) || cur.startsWith(`${startPageUrl}?`);
+                    } catch {
+                        return false;
                     }
-                    const urlsToOpen = savedSessionTabs.length > 0 ? savedSessionTabs : [startPageUrl, ...startUrls];
-                    await firstPage.goto(urlsToOpen[0], { waitUntil: 'domcontentloaded' }).catch(() => {});
-                    for (const extraUrl of urlsToOpen.slice(1)) {
-                        const tab = await pwContext.newPage();
-                        wirePassivePageAttribution(tab);
-                        if (trafficRecorder) {
-                            await trafficRecorder.attachPage(tab);
-                        }
-                        void tab.goto(extraUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+                }) || existingPages.find((ep) => {
+                    try {
+                        const cur = String(ep.url() || '').trim();
+                        return !cur || cur === 'about:blank' || cur === 'about:home' || cur === 'about:newtab';
+                    } catch {
+                        return false;
+                    }
+                }) || existingPages[0] || null;
+
+                if (!startTab) {
+                    startTab = await pwContext.newPage();
+                    wirePassivePageAttribution(startTab);
+                    if (trafficRecorder) {
+                        await trafficRecorder.attachPage(startTab);
                     }
                 }
+
+                const curStartTabUrl = (() => {
+                    try { return String(startTab.url() || '').trim(); } catch { return ''; }
+                })();
+                if (curStartTabUrl !== startPageUrl) {
+                    await startTab.goto(startPageUrl, { waitUntil: 'domcontentloaded' }).catch((err) => {
+                        console.warn(`[Camoufox Studio] start.html navigation error: ${err?.message || err}`);
+                    });
+                }
+
+                // Open extra restored/start tabs INSIDE the same Window 0 (never pwContext.newPage(), which spawns a
+                // second Firefox window covering Window 0) with rel="noopener noreferrer" so file:// never leaks!
+                const extraUrls = targetUrls
+                    .filter((u) => u && u !== startPageUrl && !alreadyOpenUrls.has(u));
+                for (const extraUrl of extraUrls) {
+                    try {
+                        const popupPromise = pwContext.waitForEvent('page', { timeout: 3500 });
+                        await startTab.evaluate((u) => {
+                            const prev = document.getElementById('__camoufox_studio_tab_opener');
+                            if (prev) prev.remove();
+                            const a = document.createElement('a');
+                            a.id = '__camoufox_studio_tab_opener';
+                            a.href = u;
+                            a.target = '_blank';
+                            a.rel = 'noopener noreferrer';
+                            a.textContent = '.';
+                            a.style.cssText = 'position:fixed;left:0;top:0;width:6px;height:6px;opacity:0.01;z-index:2147483647';
+                            document.body.appendChild(a);
+                        }, extraUrl);
+                        await startTab.locator('#__camoufox_studio_tab_opener').click({ force: true, timeout: 2000 });
+                        await popupPromise.catch(() => null);
+                        await startTab.evaluate(() => {
+                            document.getElementById('__camoufox_studio_tab_opener')?.remove();
+                        }).catch(() => {});
+                    } catch {
+                        await startTab.evaluate(() => {
+                            document.getElementById('__camoufox_studio_tab_opener')?.remove();
+                        }).catch(() => {});
+                    }
+                }
+                // Always keep Tab 1 (`start.html` IP + fingerprint dashboard) active in the foreground on open
+                await startTab.bringToFront().catch(() => {});
                 scheduleLiveSessionTabSave(false);
 
                 pwContext.on('close', () => {
@@ -3440,6 +3717,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     networkEngine: relay?.engine || 'direct',
                     relayPort: relay?.port || null,
                     dnsStubPort: relay?.dnsStubPort || null,
+                    dohPort: relay?.dohPort || null,
+                    dnsMode: relay?.dnsMode || null,
                     tcp2udpPort: relay?.tcp2udpPort || null,
                     udpProxied: Boolean(relay?.udpSupported)
                 };
@@ -3452,10 +3731,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
         let args;
         if (browser.kind === 'firefox' || browser.kind === 'camoufox') {
-            const hasFirefoxSessionStore = fs.existsSync(path.join(browserDataDir, 'sessionstore.jsonlz4'));
-            args = (hasFirefoxSessionStore || savedSessionTabs.length > 0)
-                ? ['--no-remote', '--profile', browserDataDir, ...(hasFirefoxSessionStore ? [] : savedSessionTabs)]
-                : ['--no-remote', '--profile', browserDataDir, '--new-window', ...targetUrls];
+            args = ['--no-remote', '--profile', browserDataDir, '--new-window', ...targetUrls];
         } else {
             args = [
                 `--user-data-dir=${browserDataDir}`,
@@ -3501,6 +3777,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             networkEngine: relay?.engine || 'direct',
             relayPort: relay?.port || null,
             dnsStubPort: relay?.dnsStubPort || null,
+            dohPort: relay?.dohPort || null,
+            dnsMode: relay?.dnsMode || null,
             tcp2udpPort: relay?.tcp2udpPort || null,
             udpProxied: Boolean(relay?.udpSupported)
         };
@@ -3808,6 +4086,23 @@ function loadState() {
             dirty = true;
         }
         if (ensureProfileSerialNumbers(merged)) {
+            dirty = true;
+        }
+        // One-time migration: switch legacy default 'dot-cloudflare' (without custom servers) to our own private encrypted DNS
+        if (
+            !merged.privateDnsDefaultMigrated
+            && merged.networkDefaults
+            && merged.networkDefaults.dns_disguise === 'dot-cloudflare'
+            && !String(merged.networkDefaults.dns_custom_servers || '').trim()
+        ) {
+            merged.networkDefaults = normalizeNetworkConfig({
+                ...merged.networkDefaults,
+                dns_disguise: 'xfrpc-private-dns'
+            });
+            merged.privateDnsDefaultMigrated = true;
+            dirty = true;
+        } else if (!merged.privateDnsDefaultMigrated) {
+            merged.privateDnsDefaultMigrated = true;
             dirty = true;
         }
         // Backfill account_totp from profile credential vault if already stored there
@@ -4894,7 +5189,12 @@ async function runSingleHeadlessCamoufoxProbe({
                         await new Promise((r) => setTimeout(r, 200));
                         v = speechSynthesis.getVoices();
                     }
-                    out.speechVoices = v.map((x) => ({ name: x.name, lang: x.lang, voiceURI: x.voiceURI }));
+                    out.speechVoices = v.map((x) => ({
+                        name: x.name,
+                        lang: x.lang,
+                        voiceURI: x.voiceURI,
+                        default: Boolean(x.default)
+                    }));
                 }
             } catch {}
 
@@ -5002,6 +5302,7 @@ async function runSingleHeadlessCamoufoxProbe({
         }
         if (telemetry.webgpu && liveExtra.webgpuAdapterInfo) {
             telemetry.webgpu.adapterInfo = liveExtra.webgpuAdapterInfo;
+            telemetry.webgpu.adapterAvailable = true;
         }
     }
 
@@ -5021,7 +5322,9 @@ async function runSingleHeadlessCamoufoxProbe({
     };
 
     const targetOsShort = preset.os === 'macos' ? 'mac' : preset.os === 'windows' ? 'win' : 'lin';
-    const domEval = evaluatePlatformCoherence(telemetry, preset.os);
+    const domEval = evaluatePlatformCoherence(telemetry, preset.os, {
+        expectDeterministicCanvas: !launchBundle.canvasNoiseActive
+    });
     let ledgerRaw = null;
     try {
         ledgerRaw = readCaptureFile(trafficDir, 'traffic.ndjson', { optional: true, trustedLocal: true });
@@ -5723,21 +6026,11 @@ function evaluateRecordedTrafficForLeaks(profile, preset, proxy, trafficDir, bas
                         actionStep,
                         detail: `URL 地区参数 gl="${qv}" 与环境期望国家 "${expectedCountryUpper}" 不一致`
                     };
-                } else if (kl === 'tmambps' || kl === 'rtembps') {
-                    const num = Number(qv);
-                    if (!Number.isFinite(num) || num <= 0 || (kl === 'tmambps' && num < 1)) {
-                        urlTzLangLeak ||= {
-                            corrId,
-                            url: urlStr,
-                            actionStep,
-                            detail: `遥测查询参数 ${qk}="${qv}" 暴露了代理限速/异常链路特征`
-                        };
-                    }
                 }
             }
         }
 
-        if (!urlTzLangLeak && !routeMut?.locallyFulfilled) {
+        if (!urlTzLangLeak && !routeMut?.locallyFulfilled && !routeMut?.bodySanitized) {
             const bodyTxt = readEventBodyTextForLeakScan(trafficDir, ev);
             if (bodyTxt) {
                 let decodedTxt = bodyTxt;
@@ -6907,6 +7200,8 @@ async function handleRpc(method, params = {}) {
                 network_engine: launched.networkEngine,
                 relay_port: launched.relayPort,
                 dns_stub_port: launched.dnsStubPort,
+                doh_port: launched.dohPort,
+                dns_mode: launched.dnsMode,
                 tcp2udp_port: launched.tcp2udpPort,
                 udp_proxied: launched.udpProxied
             };
@@ -7673,6 +7968,9 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
                     engine: entry.relay.engine,
                     proxy_port: entry.relay.port,
                     dns_stub_port: entry.relay.dnsStubPort,
+                    doh_port: entry.relay.dohPort || null,
+                    doh_url: entry.relay.dohUrl || null,
+                    dns_mode: entry.relay.dnsMode || null,
                     dns_disguise: entry.relay.dnsDisguise,
                     tcp2udp_port: entry.relay.tcp2udpPort,
                     udp_mode: entry.relay.udpMode,
@@ -7703,6 +8001,35 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
             return {
                 ok: true,
                 defaults: state.networkDefaults
+            };
+        }
+
+        case 'suite_restart_bridge': {
+            const force = Boolean(params?.force);
+            if (!force && activeLocalProcesses.size > 0) {
+                pendingCodeReloadInfo = {
+                    changedFiles: ['rpc:suite_restart_bridge'],
+                    detectedAt: new Date().toISOString()
+                };
+                return {
+                    ok: true,
+                    restarting: false,
+                    deferred: true,
+                    activeSessions: activeLocalProcesses.size,
+                    pid: process.pid,
+                    reexecGeneration: BRIDGE_REEXEC_GENERATION
+                };
+            }
+            setTimeout(() => {
+                void gracefulBridgeRestart('rpc-restart', { force });
+            }, 80);
+            return {
+                ok: true,
+                restarting: true,
+                deferred: false,
+                pid: process.pid,
+                reexecGeneration: BRIDGE_REEXEC_GENERATION,
+                nextGeneration: BRIDGE_REEXEC_GENERATION + 1
             };
         }
 
@@ -8064,6 +8391,10 @@ const server = http.createServer(async (req, res) => {
             service: 'camoufox-studio-ui',
             version: '1.1.0',
             port: activePort,
+            pid: process.pid,
+            bootedAt: BRIDGE_BOOTED_AT,
+            reexecGeneration: BRIDGE_REEXEC_GENERATION,
+            codeUpdatePending: Boolean(pendingCodeReloadInfo),
             nonce: process.env.CAMOUFOX_UI_HEALTH_NONCE || null
         });
         return;
@@ -8109,45 +8440,216 @@ const server = http.createServer(async (req, res) => {
     res.end('Method Not Allowed');
 });
 
+const BRIDGE_BOOTED_AT = new Date().toISOString();
+const BRIDGE_REEXEC_GENERATION = Number.parseInt(String(process.env.CAMOUFOX_REEXEC_GENERATION || '0'), 10) || 0;
+const BRIDGE_RESTART_EXIT_CODE = 75;
+const BRIDGE_WATCHED_DIRS = [
+    { dir: 'desktop', extRe: /\.mjs$/i },
+    { dir: 'src/camoufox', extRe: /\.js$/i },
+    { dir: 'src/utils', extRe: /\.js$/i }
+];
+const BRIDGE_WATCHED_EXTRA_FILES = [
+    'scripts/query-traffic-attribution.js'
+];
+let pendingCodeReloadInfo = null;
+let codeWatchPollTimer = null;
+let codeWatchDebounceTimer = null;
+
+function listBridgeWatchedRelPaths() {
+    const out = new Set();
+    for (const { dir, extRe } of BRIDGE_WATCHED_DIRS) {
+        const absDir = path.join(REPO_ROOT, dir);
+        try {
+            for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+                if (!entry.isFile()) continue;
+                if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
+                if (!extRe.test(entry.name)) continue;
+                out.add(`${dir}/${entry.name}`);
+            }
+        } catch {
+            // Optional directory absent
+        }
+    }
+    for (const rel of BRIDGE_WATCHED_EXTRA_FILES) {
+        if (fs.existsSync(path.join(REPO_ROOT, rel))) {
+            out.add(rel);
+        }
+    }
+    return [...out].sort();
+}
+
+function captureWatchedCodeSignatures() {
+    const map = new Map();
+    for (const rel of listBridgeWatchedRelPaths()) {
+        const abs = path.join(REPO_ROOT, rel);
+        try {
+            const st = fs.statSync(abs);
+            map.set(rel, `${st.size}:${Math.trunc(st.mtimeMs)}`);
+        } catch {
+            // Optional file absent
+        }
+    }
+    return map;
+}
+
+async function verifyJsFilesSyntaxOk(relPaths) {
+    for (const rel of relPaths) {
+        if (!/\.(?:m?js|cjs)$/i.test(rel)) continue;
+        const abs = path.join(REPO_ROOT, rel);
+        try {
+            await execFileAsync(process.execPath, ['--check', abs], { timeout: 5000 });
+        } catch (err) {
+            console.warn(`[Camoufox Studio] Auto-restart skipped: syntax check failed for ${rel}: ${err?.message || err}`);
+            return false;
+        }
+    }
+    return true;
+}
+
 let bridgeShutdownPromise = null;
-const gracefulBridgeShutdown = () => {
-    if (bridgeShutdownPromise) return bridgeShutdownPromise;
-    bridgeShutdownPromise = (async () => {
-        try { server.close(); } catch {}
-        try { flushPendingStateSync(); } catch {}
-        const entries = [...activeLocalProcesses.values()];
-        await Promise.allSettled(
-            entries.map(async (entry) => {
-                try { entry?.flushLiveSessionTabsNow?.(); } catch {}
-                if (typeof entry?.closeAsync === 'function') {
-                    if (entry?.child && !entry.child.killed) {
-                        try { entry.child.kill('SIGTERM'); } catch {}
-                    }
-                    try { await entry.closeAsync(); } catch {}
-                    return;
-                }
-                try { entry?.hud?.close?.(); } catch {}
-                if (entry?.pwContext) {
-                    try { await entry.pwContext.close(); } catch {}
-                }
+const closeAllBridgeResources = async () => {
+    if (codeWatchPollTimer) {
+        clearInterval(codeWatchPollTimer);
+        codeWatchPollTimer = null;
+    }
+    if (codeWatchDebounceTimer) {
+        clearTimeout(codeWatchDebounceTimer);
+        codeWatchDebounceTimer = null;
+    }
+    try { server.close(); } catch {}
+    try { server.closeAllConnections?.(); } catch {}
+    try { flushPendingStateSync(); } catch {}
+    const entries = [...activeLocalProcesses.values()];
+    await Promise.allSettled(
+        entries.map(async (entry) => {
+            try { entry?.flushLiveSessionTabsNow?.(); } catch {}
+            if (typeof entry?.closeAsync === 'function') {
                 if (entry?.child && !entry.child.killed) {
                     try { entry.child.kill('SIGTERM'); } catch {}
                 }
-                if (entry?.trafficRecorder) {
-                    try {
-                        await entry.trafficRecorder.stop({ nativeLogsClosed: false });
-                    } catch {
-                        try { await entry.trafficRecorder.abandon(); } catch {}
-                    }
+                try { await entry.closeAsync(); } catch {}
+                return;
+            }
+            try { entry?.hud?.close?.(); } catch {}
+            if (entry?.pwContext) {
+                try { await entry.pwContext.close(); } catch {}
+            }
+            if (entry?.child && !entry.child.killed) {
+                try { entry.child.kill('SIGTERM'); } catch {}
+            }
+            if (entry?.trafficRecorder) {
+                try {
+                    await entry.trafficRecorder.stop({ nativeLogsClosed: false });
+                } catch {
+                    try { await entry.trafficRecorder.abandon(); } catch {}
                 }
-                try { await entry?.relay?.close?.(); } catch {}
-            })
-        );
-        try { flushPendingStateSync(); } catch {}
+            }
+            try { await entry?.relay?.close?.(); } catch {}
+        })
+    );
+    try { flushPendingStateSync(); } catch {}
+};
+
+const gracefulBridgeShutdown = () => {
+    if (bridgeShutdownPromise) return bridgeShutdownPromise;
+    bridgeShutdownPromise = (async () => {
+        await closeAllBridgeResources();
         process.exit(0);
     })();
     return bridgeShutdownPromise;
 };
+
+const gracefulBridgeRestart = (reason = 'code-update', info = {}) => {
+    if (bridgeShutdownPromise) return bridgeShutdownPromise;
+    bridgeShutdownPromise = (async () => {
+        const activePort = getBoundServerPort();
+        const changedList = Array.isArray(info?.changedFiles) && info.changedFiles.length > 0
+            ? ` (${info.changedFiles.join(', ')})`
+            : '';
+        console.log(`[Camoufox Studio] Auto-restarting backend [${reason}]${changedList} on http://${HOST}:${activePort} (gen ${BRIDGE_REEXEC_GENERATION} -> ${BRIDGE_REEXEC_GENERATION + 1})...`);
+        await closeAllBridgeResources();
+
+        if (process.env.CAMOUFOX_SUPERVISED_RESTART === '1') {
+            process.exit(BRIDGE_RESTART_EXIT_CODE);
+            return;
+        }
+
+        try {
+            const child = spawn(process.execPath, process.argv.slice(1), {
+                cwd: process.cwd(),
+                detached: true,
+                stdio: ['ignore', 'ignore', 'inherit'],
+                env: {
+                    ...process.env,
+                    CAMOUFOX_UI_HOST: HOST,
+                    CAMOUFOX_UI_PORT: String(activePort),
+                    CAMOUFOX_REEXEC_GENERATION: String(BRIDGE_REEXEC_GENERATION + 1)
+                }
+            });
+            child.unref();
+        } catch (err) {
+            console.error(`[Camoufox Studio] Failed to spawn replacement backend process: ${err?.message || err}`);
+        }
+        process.exit(0);
+    })();
+    return bridgeShutdownPromise;
+};
+
+function startBackendCodeAutoRestartWatcher() {
+    if (process.env.CAMOUFOX_DISABLE_AUTO_RESTART === '1' || process.env.NODE_ENV === 'test') return;
+    let baseline = captureWatchedCodeSignatures();
+    let checking = false;
+
+    const scheduleVerifiedReload = (changedFiles) => {
+        if (codeWatchDebounceTimer) clearTimeout(codeWatchDebounceTimer);
+        codeWatchDebounceTimer = setTimeout(async () => {
+            codeWatchDebounceTimer = null;
+            if (bridgeShutdownPromise || checking) return;
+            checking = true;
+            try {
+                // Re-scan after debounce so multi-file copies are all included
+                const current = captureWatchedCodeSignatures();
+                const allChanged = [];
+                for (const [rel, sig] of current.entries()) {
+                    if (baseline.get(rel) !== sig) allChanged.push(rel);
+                }
+                const targetFiles = allChanged.length > 0 ? allChanged : changedFiles;
+                const syntaxOk = await verifyJsFilesSyntaxOk(targetFiles);
+                if (!syntaxOk) return;
+                // Update baseline only after syntax succeeds or when we queue/trigger reload
+                baseline = current;
+                if (activeLocalProcesses.size > 0 && process.env.CAMOUFOX_AUTO_RESTART_FORCE !== '1') {
+                    pendingCodeReloadInfo = {
+                        changedFiles: targetFiles,
+                        detectedAt: new Date().toISOString()
+                    };
+                    console.log(`[Camoufox Studio] Code update detected (${targetFiles.join(', ')}); queued backend auto-restart until ${activeLocalProcesses.size} active browser(s) close.`);
+                    return;
+                }
+                void gracefulBridgeRestart('code-update', { changedFiles: targetFiles });
+            } finally {
+                checking = false;
+            }
+        }, 650);
+        codeWatchDebounceTimer.unref?.();
+    };
+
+    codeWatchPollTimer = setInterval(() => {
+        if (bridgeShutdownPromise || checking) return;
+        const current = captureWatchedCodeSignatures();
+        const changed = [];
+        for (const [rel, sig] of current.entries()) {
+            if (baseline.get(rel) !== sig) {
+                changed.push(rel);
+            }
+        }
+        if (changed.length > 0) {
+            scheduleVerifiedReload(changed);
+        }
+    }, 2000);
+    codeWatchPollTimer.unref?.();
+}
+
 process.once('SIGINT', () => { void gracefulBridgeShutdown(); });
 process.once('SIGTERM', () => { void gracefulBridgeShutdown(); });
 
@@ -8165,6 +8667,19 @@ if (Number.isInteger(parentDesktopPid) && parentDesktopPid > 1) {
     }, 3000);
     parentWatchdog.unref();
 }
+
+let reexecBindRetries = 0;
+server.on('error', (err) => {
+    if (err && err.code === 'EADDRINUSE' && BRIDGE_REEXEC_GENERATION > 0 && reexecBindRetries < 30) {
+        reexecBindRetries += 1;
+        setTimeout(() => {
+            try { server.listen(PORT, HOST); } catch {}
+        }, 100);
+        return;
+    }
+    console.error(`[Camoufox Studio] HTTP server failed to bind ${HOST}:${PORT}: ${err?.message || err}`);
+    process.exit(1);
+});
 
 server.listen(PORT, HOST, () => {
     const addr = server.address();
@@ -8185,6 +8700,7 @@ server.listen(PORT, HOST, () => {
         if (isCamoufoxModuleResolvable()) {
             void installPersistentHostGpuCache(stateDir).catch(() => {});
         }
+        startBackendCodeAutoRestartWatcher();
     });
     console.log('================================================================');
     console.log('  Camoufox Studio (HTTP Web UI Mode)');
@@ -8192,5 +8708,6 @@ server.listen(PORT, HOST, () => {
     console.log(`  State Dir  : ${stateDir}`);
     console.log(`  Presets    : ${getStudioUsablePresets().length} SKU-verified hardware models`);
     console.log(`  Camoufox   : ${detected ? detected.label : 'Auto-installing baseline Camoufox engine in background...'}`);
+    console.log(`  AutoReload : enabled (pid=${process.pid}, gen=${BRIDGE_REEXEC_GENERATION})`);
     console.log('================================================================');
 });

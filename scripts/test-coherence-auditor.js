@@ -1790,6 +1790,10 @@ const tests = [
             surfaceOk.screen.height = 960;
             surfaceOk.screen.availWidth = 1440;
             surfaceOk.screen.availHeight = 920;
+            surfaceOk.screen.outerWidth = 1400;
+            surfaceOk.screen.outerHeight = 880;
+            surfaceOk.screen.innerWidth = 1400;
+            surfaceOk.screen.innerHeight = 794;
             surfaceOk.screen.devicePixelRatio = 2;
             surfaceOk.iframeParity.width = 1440;
             surfaceOk.iframeParity.height = 960;
@@ -2358,6 +2362,21 @@ const tests = [
             assert.ok(labeledDevices.every((d) => d.label.length > 0));
             const videoDev = labeledDevices.find((d) => d.kind === 'videoinput');
             assert.ok(videoDev.label.includes('Camera') || videoDev.label.includes('Webcam') || videoDev.label.includes('HD'));
+
+            // macOS SKU-coherent camera matching (MacBook/iMac use built-in FaceTime HD Camera, Mac Studio uses Studio Display Camera)
+            const mbaDevices = createCoherentMediaDevices('camoufox-2bdcefa4-32e', 'macos', {
+                deviceModel: 'MacBook Air 15.3" (M3, 2024)',
+                includeLabels: true
+            });
+            assert.equal(mbaDevices.find((d) => d.kind === 'audioinput').hardwareLabel, 'MacBook Air Microphone');
+            assert.equal(mbaDevices.find((d) => d.kind === 'audiooutput').hardwareLabel, 'MacBook Air Speakers');
+            assert.ok(/FaceTime HD Camera/i.test(mbaDevices.find((d) => d.kind === 'videoinput').hardwareLabel));
+
+            const studioDevices = createCoherentMediaDevices('camoufox-2bdcefa4-32e', 'macos', {
+                deviceModel: 'Mac Studio (M2 Ultra, 2023)',
+                includeLabels: true
+            });
+            assert.equal(studioDevices.find((d) => d.kind === 'videoinput').hardwareLabel, 'Studio Display Camera');
         }
     },
     {
@@ -3806,6 +3825,127 @@ const tests = [
                 true,
                 `Expected Ryzen 9 7940HS + Radeon RX 6800M laptop to pass, got: ${resRx6800m.issues.join('; ')}`
             );
+        }
+    },
+    {
+        name: '104. Detects host OS default SpeechSynthesis voice leak (dual defaults / mismatched default language) and window bounds exceeding spoofed screen',
+        fn: () => {
+            // 1. Dual default voices leak (e.g. Samantha en-US + host macOS Tingting zh-CN both default: true)
+            const dualDefaultTel = buildCoherentTelemetry('macos');
+            dualDefaultTel.speechVoices = [
+                {
+                    name: 'Samantha',
+                    lang: 'en-US',
+                    voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.en-US.Samantha',
+                    default: true
+                },
+                {
+                    name: 'Tingting',
+                    lang: 'zh-CN',
+                    voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.zh-CN.Tingting',
+                    default: true
+                }
+            ];
+            const dualRes = evaluatePlatformCoherence(dualDefaultTel, 'macos');
+            assert.equal(dualRes.passed, false);
+            const dualVoiceChk = findCheck(dualRes, 'speech-voices-coherence');
+            assert.equal(dualVoiceChk.passed, false);
+            assert.match(dualVoiceChk.details, /Multiple SpeechSynthesis default voices detected/);
+            assert.match(dualVoiceChk.details, /Tingting/);
+
+            // 2. Single mismatched default voice (zh-CN default on en-US profile)
+            const mismatchDefaultTel = buildCoherentTelemetry('macos');
+            mismatchDefaultTel.speechVoices = [
+                {
+                    name: 'Samantha',
+                    lang: 'en-US',
+                    voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.en-US.Samantha',
+                    default: false
+                },
+                {
+                    name: 'Tingting',
+                    lang: 'zh-CN',
+                    voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.zh-CN.Tingting',
+                    default: true
+                }
+            ];
+            const mismatchRes = evaluatePlatformCoherence(mismatchDefaultTel, 'macos');
+            assert.equal(mismatchRes.passed, false);
+            const mismatchVoiceChk = findCheck(mismatchRes, 'speech-voices-coherence');
+            assert.equal(mismatchVoiceChk.passed, false);
+            assert.match(mismatchVoiceChk.details, /conflicts with navigator\.language/);
+
+            // 3. Clean single target-matched default voice passes
+            const cleanVoiceTel = buildCoherentTelemetry('macos');
+            cleanVoiceTel.speechVoices = [
+                {
+                    name: 'Samantha',
+                    lang: 'en-US',
+                    voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.en-US.Samantha',
+                    default: true
+                },
+                {
+                    name: 'Alex',
+                    lang: 'en-US',
+                    voiceURI: 'urn:moz-tts:osx:com.apple.speech.synthesis.voice.Alex',
+                    default: false
+                }
+            ];
+            const cleanRes = evaluatePlatformCoherence(cleanVoiceTel, 'macos');
+            assert.equal(cleanRes.passed, true, `Expected single matched default voice to pass, got: ${JSON.stringify(cleanRes.checks.filter((c) => !c.passed))}`);
+
+            // 4. Window dimensions exceeding spoofed screen bounds (e.g. 1720 > 1710) must fail
+            const overflowTel = buildCoherentTelemetry('macos');
+            overflowTel.screen.outerWidth = overflowTel.screen.width + 10;
+            overflowTel.screen.innerWidth = overflowTel.screen.width + 10;
+            const overflowRes = evaluatePlatformCoherence(overflowTel, 'macos');
+            assert.equal(overflowRes.passed, false);
+            const screenChk = findCheck(overflowRes, 'screen-media-query-parity');
+            assert.equal(screenChk.passed, false);
+            assert.match(screenChk.details, /exceeds screen\.width/);
+        }
+    },
+    {
+        name: '105. Detects randomized Canvas 2D / WebGL readPixels RFP poisoning when deterministic graphics or hardware WebGPU is active',
+        fn: () => {
+            // 1. Hardware WebGPU adapter exposed alongside randomized Canvas 2D / WebGL readPixels must FAIL
+            const poisonedTel = buildCoherentTelemetry('macos');
+            poisonedTel.webgpu = { available: true, requestAdapterNative: true, adapterAvailable: true };
+            poisonedTel.canvas2d.deterministicReadback = false;
+            poisonedTel.webgl.readPixelsDeterministic = false;
+            poisonedTel.webgl.readPixelsMatchesClearColor = false;
+            const poisonedRes = evaluatePlatformCoherence(poisonedTel, 'macos');
+            assert.equal(poisonedRes.passed, false);
+            const gfxChk = findCheck(poisonedRes, 'graphics-audio-math-integrity');
+            assert.equal(gfxChk.passed, false);
+            assert.match(gfxChk.details, /Canvas 2D toDataURL\(\) returned randomized/);
+            assert.match(gfxChk.details, /WebGL readPixels\(\) returned randomized/);
+
+            // 2. Explicit expectDeterministicCanvas: true also rejects corrupted WebGL clearColor alpha
+            const alphaCorruptTel = buildCoherentTelemetry('macos');
+            alphaCorruptTel.canvas2d.deterministicReadback = true;
+            alphaCorruptTel.webgl.readPixelsDeterministic = true;
+            alphaCorruptTel.webgl.readPixelsMatchesClearColor = false;
+            const alphaRes = evaluatePlatformCoherence(alphaCorruptTel, 'macos', { expectDeterministicCanvas: true });
+            assert.equal(alphaRes.passed, false);
+            assert.match(findCheck(alphaRes, 'graphics-audio-math-integrity').details, /clearColor/);
+
+            // 3. Cross-OS intentional placeholder noise with WebGPU hardware adapter blocked must NOT false-fail
+            const crossOsNoiseTel = buildCoherentTelemetry('windows');
+            crossOsNoiseTel.webgpu = { available: true, requestAdapterNative: true, adapterAvailable: false };
+            crossOsNoiseTel.canvas2d.deterministicReadback = false;
+            crossOsNoiseTel.webgl.readPixelsDeterministic = false;
+            const crossOsRes = evaluatePlatformCoherence(crossOsNoiseTel, 'windows');
+            assert.equal(crossOsRes.passed, true, `Expected cross-OS blocked-WebGPU placeholder noise not to false-fail, got: ${JSON.stringify(crossOsRes.checks.filter((c) => !c.passed))}`);
+
+            // 4. Clean deterministic Apple Silicon macOS with hardware WebGPU passes
+            const cleanMacTel = buildCoherentTelemetry('macos');
+            cleanMacTel.webgpu = { available: true, requestAdapterNative: true, adapterAvailable: true };
+            cleanMacTel.canvas2d.deterministicReadback = true;
+            cleanMacTel.webgl.readPixelsDeterministic = true;
+            cleanMacTel.webgl.readPixelsMatchesClearColor = true;
+            const cleanMacRes = evaluatePlatformCoherence(cleanMacTel, 'macos', { expectDeterministicCanvas: true });
+            assert.equal(cleanMacRes.passed, true);
         }
     }
 ];

@@ -1602,7 +1602,17 @@ export function createCoherentMediaDevices(profileId = 'default-profile', os = '
     // AdsPower Module 82088 USB VID:PID camera suffix derivation for Windows
     const vid = hashHex.slice(0, 4);
     const pid = hashHex.slice(4, 8);
-    const baseCam = catalog.cameras[seedInt % catalog.cameras.length];
+    let baseCam = catalog.cameras[seedInt % catalog.cameras.length];
+    if (normOs === 'macos' && options.deviceModel) {
+        if (/MacBook|iMac/i.test(options.deviceModel)) {
+            const builtInCams = catalog.cameras.filter((c) => /FaceTime/i.test(c));
+            if (builtInCams.length > 0) {
+                baseCam = builtInCams[seedInt % builtInCams.length];
+            }
+        } else if (/Mac\s+(?:Studio|mini|Pro)/i.test(options.deviceModel)) {
+            baseCam = catalog.cameras.find((c) => /Studio Display/i.test(c)) || baseCam;
+        }
+    }
     const camHardwareLabel =
         normOs === 'windows' && baseCam === 'Integrated Camera'
             ? `Integrated Camera (${vid}:${pid})`
