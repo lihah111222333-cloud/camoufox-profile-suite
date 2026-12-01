@@ -98,7 +98,18 @@ function emptyTrafficTotals() {
     );
 }
 
-function countTrafficEvent(event, totals) {
+function isBenignPostResponseBeaconCloseEvent(event, { hasIngressResponse = false, txStatus = null, txResourceType = '' } = {}) {
+    if (!event || event.type !== 'request-failed') return false;
+    if (!hasIngressResponse || txStatus === null || txStatus < 200 || txStatus >= 400) return false;
+    const effectiveResourceType = String(event.resourceType || txResourceType || '').toLowerCase();
+    if (effectiveResourceType !== 'beacon') return false;
+    return isBenignRequestAbortFailure(event.failureText, { hasIngressResponse: true, status: txStatus });
+}
+
+function countTrafficEvent(event, totals, txContext = undefined) {
+    if (event?.type === 'request-failed' && txContext && isBenignPostResponseBeaconCloseEvent(event, txContext)) {
+        return;
+    }
     const field = EVENT_COUNT_FIELDS.get(event.type);
     if (!field) return;
     totals[field] += 1;
@@ -938,16 +949,6 @@ function summarizeCapture(events, indexData, ownership) {
         }
         eventCount += 1;
         if (eventCount === checkpoint?.eventCount) checkpointHash = event.eventHash;
-        countTrafficEvent(event, observedTotals);
-        profileIds.add(captureEventProfileId(event));
-        profileTraces.add(captureEventTraceId(event));
-        profileContinuityUnproven ||= profileContinuity(event);
-        const step = extractActionStep(event);
-        const host = extractHost(event);
-        const triggerId = extractTriggerAction(event)?.actionId;
-        if (step) steps.add(step);
-        if (host) domains.add(host);
-        if (triggerId) triggers.add(triggerId);
         if (event.type === 'egress' && event.correlationId && event.resourceType) {
             corrResourceTypes.set(event.correlationId, event.resourceType);
         }
@@ -960,6 +961,16 @@ function summarizeCapture(events, indexData, ownership) {
         const hasIngressResponse = Boolean(event.correlationId && corrIdsWithIngress.has(event.correlationId));
         const txStatus = event.correlationId ? corrStatuses.get(event.correlationId) ?? null : null;
         const txResourceType = event.resourceType || (event.correlationId ? corrResourceTypes.get(event.correlationId) || '' : '');
+        countTrafficEvent(event, observedTotals, { hasIngressResponse, txStatus, txResourceType });
+        profileIds.add(captureEventProfileId(event));
+        profileTraces.add(captureEventTraceId(event));
+        profileContinuityUnproven ||= profileContinuity(event);
+        const step = extractActionStep(event);
+        const host = extractHost(event);
+        const triggerId = extractTriggerAction(event)?.actionId;
+        if (step) steps.add(step);
+        if (host) domains.add(host);
+        if (triggerId) triggers.add(triggerId);
         const anomaly = ledgerAnomaly(event, { hasIngressResponse, txStatus });
         if (event.type === 'security-block') securityBlocks.push(anomaly);
         else if (anomaly) observedAnomalies.push({ ...anomaly, [SOURCE_EVENT]: source });
@@ -1057,12 +1068,23 @@ function summarizeFilteredTraffic(events, txTriggerByCorrelation, getTransaction
     const steps = new Map();
     const domains = new Map();
     const triggers = new Map();
+    const corrStatuses = new Map();
+    const corrResourceTypes = new Map();
+    for (const event of events) {
+        if (!event || typeof event !== 'object') continue;
+        const txKey = getTransactionKey(event);
+        if (event.type === 'egress' && txKey && event.resourceType) {
+            corrResourceTypes.set(txKey, event.resourceType);
+        } else if (event.type === 'ingress' && txKey && event.status !== null && event.status !== undefined) {
+            corrStatuses.set(txKey, Number(event.status));
+        }
+    }
 
-    const countGroup = (groups, key, event, metadata) => {
+    const countGroup = (groups, key, event, txContext, metadata) => {
         if (!key) return;
         if (!groups.has(key)) groups.set(key, { ...metadata?.(), ...emptyTrafficTotals(), statusCounts: {} });
         const group = groups.get(key);
-        countTrafficEvent(event, group);
+        countTrafficEvent(event, group, txContext);
         if (event.type !== 'ingress') return;
         const status = Number(event.status);
         if (Number.isInteger(status) && status >= 100 && status <= 599) {
@@ -1071,13 +1093,20 @@ function summarizeFilteredTraffic(events, txTriggerByCorrelation, getTransaction
     };
 
     for (const event of events) {
-        if (!countTrafficEvent(event, totals)) continue;
+        const txKey = getTransactionKey(event);
+        const txStatus = txKey ? corrStatuses.get(txKey) ?? null : null;
+        const txContext = {
+            hasIngressResponse: txStatus !== null,
+            txStatus,
+            txResourceType: event.resourceType || (txKey ? corrResourceTypes.get(txKey) || '' : '')
+        };
+        if (!countTrafficEvent(event, totals, txContext)) continue;
         const step = extractActionStep(event);
-        const trigger = extractTriggerAction(event) ?? txTriggerByCorrelation.get(getTransactionKey(event));
+        const trigger = extractTriggerAction(event) ?? txTriggerByCorrelation.get(txKey);
         const actionId = redactDiagnosticText(trigger?.actionId);
-        countGroup(steps, step === null ? null : String(step), event);
-        countGroup(domains, parsedUrlHost(event), event);
-        countGroup(triggers, actionId, event, () => redactTriggerAction(redactDiagnosticMetadata(trigger)));
+        countGroup(steps, step === null ? null : String(step), event, txContext);
+        countGroup(domains, parsedUrlHost(event), event, txContext);
+        countGroup(triggers, actionId, event, txContext, () => redactTriggerAction(redactDiagnosticMetadata(trigger)));
     }
 
     const groupedTotals = (groups, displayKey) => Object.fromEntries(Array.from(groups, ([key, stats]) => {

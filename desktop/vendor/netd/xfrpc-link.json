@@ -1,44 +1,44 @@
 {
   "schemaVersion": 1,
   "sourceRepo": "../xfrpc-ios",
-  "commit": "0646436eb2b86f68635e4818c842f367fc8ac7b0",
+  "commit": "e35c14cb0d7b9b4e87a6f337bda8da58a34595d9",
   "platform": "darwin-arm64",
-  "linkedAt": "2026-11-29T17:44:38.636Z",
+  "linkedAt": "2026-12-01T09:42:10.062Z",
   "artifacts": {
     "netd": {
-      "size": 239776,
-      "sourceSha256": "d957cb5b06efe53295a549c1f8ac19afeedaf72dc04390f86a4d208e8734f36c",
-      "sha256": "97f29ae838aad6c900775eb2a131d61b18e9f89c85193a5174c81df3a2857471"
+      "size": 239744,
+      "sourceSha256": "d009a7e13fe0655be83bec64834b97cb3d2a9a42d6ef0f98ad4c224cf2476f14",
+      "sha256": "1001ef2ddb6ff325915bf539ae2fb25557f82b75fa0d18d50c47cfd57cda84a7"
     },
     "libnetd.dylib": {
-      "size": 241440,
-      "sourceSha256": "ee6ef68fbe8255ec378236baac9a2818aa10f497f2b74d31bd1ade9cd1c71b8c",
-      "sha256": "b259933efca56217f77eeb52dcae96e11878da01ca0ca563061721d394b18a47"
+      "size": 241392,
+      "sourceSha256": "bd908fc3129827259e80b149542ff848ebbbd9f5e898596fb9255215651848cc",
+      "sha256": "c8e45f939a07d08d856b60a1ca440c107a680806b1e8a3d1e25088f9fcb7d4ec"
     },
     "plugins/libnetd_tls.dylib": {
       "size": 91024,
-      "sourceSha256": "49334daa7103c11955fa91095e08d6c6ecb77528a712f1d3549bdd059451560a",
-      "sha256": "00e4543431509e25e890311799e800f4c852a8ed08b399361c0844954ead1b5e"
+      "sourceSha256": "aa526394ab28124e2a50c78525931bce601bfdbe1a87324714fac7e10f30ad42",
+      "sha256": "5a7c9a49c3cbe1df3c6dc80a1ddfd0f316779f677a8b2d1a44d9cf629ff63272"
     },
     "plugins/libnetd_dot.dylib": {
       "size": 86848,
-      "sourceSha256": "c6d7194cfbf5512dd0f9b1fb4f3014ef92513e5df28dd4f53316a1a1581a9d87",
-      "sha256": "b20aa475d9e636fc78aec9a84e4e57b6b2d2f27026d826294497dfd1c22f7f1a"
+      "sourceSha256": "67f204fe7746c966233c3ed5593cfa41020b94f14bf878c9999b21a6cbc08585",
+      "sha256": "e5500f93635890a74b8aef3a1f022455e3c4a6815f7a8056caad25384a24ce09"
     },
     "plugins/libnetd_router.dylib": {
       "size": 154928,
-      "sourceSha256": "9478fbaa795152d24bcdd0e815949c1ba0c30afada71f0aa0da20748f3785bb4",
-      "sha256": "86fc3c5d483f4cb44b969ac8def21a41acad3cf681d10118a844eb62c1478a33"
+      "sourceSha256": "db728f457aea6c13e3b0448034dfccfd96e1cdb438894767aedc6fe903838ab6",
+      "sha256": "b9b4d1c337d649948fb16a7b36f3d4b1238a0240b3234731ab30ed9a6df8b6cf"
     },
     "plugins/libnetd_fwd_local.dylib": {
-      "size": 270176,
-      "sourceSha256": "3e1fb1ca493ae525c468994f37c1bce01e755bf188ded335fe57d732fb2ca162",
-      "sha256": "f2d14c5da6d7f2a5109d2e18ee27ef8a47ff240dde9fbf4d1389e21adf09fa2a"
+      "size": 319520,
+      "sourceSha256": "12f8ba6218c2bcf28400d3463d892b489fdcbdf4e741a863ab210d1323240169",
+      "sha256": "9857d23133b240be59d96667cccce4fa0a0329428a5efe699d139e2da9253160"
     },
     "plugins/libnetd_revhttp.dylib": {
-      "size": 336784,
-      "sourceSha256": "f6ed722d6a23e5e42547cd750d8602fb0c5518848269f84f53e8826a8632ff79",
-      "sha256": "11d352a02ee253f12029831084715136bf6d576c4b26ed3eb51da9c5eeb8528f"
+      "size": 353120,
+      "sourceSha256": "5f37b9757ae6c7445a0f8859d0b91aa49c6f1065b711cdc991c9972f97458add",
+      "sha256": "d431c7db3f4805d3a4e5728a6ac6ccd2fda7121087d64803de1d0359938a4489"
     },
     "nexus-doh": {
       "size": 7204448,

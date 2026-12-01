@@ -251,8 +251,8 @@ function getSyntheticCamoufoxTelemetry(targetOs, computeGpuPerformanceScalingWei
                 orientationPortrait: false,
                 colorBitsAtLeast8: true,
                 colorGamutSrgb: true,
-                colorGamutP3: targetOs === 'macos',
-                dynamicRangeHigh: targetOs === 'macos',
+                colorGamutP3: false,
+                dynamicRangeHigh: false,
                 pointerFine: true,
                 pointerCoarse: false,
                 hoverSupported: true

@@ -3218,6 +3218,86 @@ async function runTests() {
             }
         );
 
+        // =========================================================================
+        // Test 17: Gecko BeaconStreamListener Post-Response NS_ERROR_DOM_NETWORK_ERR (Zero False failedRequests)
+        // =========================================================================
+        await testSection(
+            'Test 17: Gecko BeaconStreamListener Post-Response NS_ERROR_DOM_NETWORK_ERR Accounting',
+            async () => {
+                const profile = await createAndStartProfile(
+                    'Traffic_Test_17_BeaconPostResponseClose',
+                    'http://10.106.0.1:8080',
+                    {
+                        profileId: 'traffic-test-17-beacon-post-response',
+                        recordBodies: true,
+                        os: 'macos',
+                        profilesDir: tempProfilesDir,
+                        useSharedBrowser: false
+                    }
+                );
+
+                const context = await profile.getContext();
+                const trafficDir = profile.trafficPaths.trafficDir;
+                profile.setTrafficStep('step-17-playlog-beacon');
+
+                // 1) Beacon receives HTTP 200 ingress, then Gecko BeaconStreamListener cancels stream with NS_ERROR_DOM_NETWORK_ERR
+                const beaconOkReq = createMockRequest({
+                    method: 'POST',
+                    url: 'https://play.google.com/log?format=json&hasfast=true',
+                    resourceType: 'beacon',
+                    postData: '[[1,null,null,null,null,null,null,null,null,null,[null,null,"en-US"]]]',
+                    failure: 'NS_ERROR_DOM_NETWORK_ERR'
+                });
+                const beaconOkRes = createMockResponse({
+                    request: beaconOkReq,
+                    status: 200,
+                    statusText: 'OK',
+                    headers: { 'content-type': 'text/plain; charset=UTF-8' },
+                    body: '["175000"]'
+                });
+                context.emit('request', beaconOkReq);
+                await new Promise((resolve) => setImmediate(resolve));
+                context.emit('response', beaconOkRes);
+                await new Promise((resolve) => setImmediate(resolve));
+                context.emit('requestfailed', beaconOkReq);
+                await new Promise((resolve) => setImmediate(resolve));
+
+                // 2) Genuine pre-response beacon network failure MUST still be counted as failedRequests
+                const beaconFailReq = createMockRequest({
+                    method: 'POST',
+                    url: 'https://play.google.com/log?format=json&retry=1',
+                    resourceType: 'beacon',
+                    postData: '[]',
+                    failure: 'NS_ERROR_DOM_NETWORK_ERR'
+                });
+                await emitFailedHttpTransaction(context, beaconFailReq);
+
+                const summary = await profile.getTrafficAttribution();
+                await profile.stop();
+                assert.equal(summary.totals.totalRequests, 2);
+                assert.equal(summary.totals.totalResponses, 1);
+                assert.equal(
+                    summary.totals.failedRequests,
+                    1,
+                    'Post-200 beacon NS_ERROR_DOM_NETWORK_ERR must be recorded as request-finished, while pre-response beacon failure remains failedRequests=1'
+                );
+
+                const ndjsonEvents = readNdjsonFile(profile.trafficPaths.trafficNdjsonPath);
+                const finishedBeacon = ndjsonEvents.find((e) => e.type === 'request-finished' && e.beaconStreamClosedAfterResponse === true);
+                assert.ok(finishedBeacon, 'Expected request-finished with beaconStreamClosedAfterResponse=true');
+                assert.equal(finishedBeacon.status, 200);
+
+                const queried = queryProfileTraffic({
+                    profilesDir: tempProfilesDir,
+                    profile: 'traffic-test-17-beacon-post-response'
+                });
+                assert.equal(queried.totals.failedRequests, 1);
+                assert.equal(queried.anomalies.length, 1);
+
+                await profile.delete();
+            }
+        );
+
         console.log(`\n🎉 All ${passedTests} Camoufox pre-TLS traffic attribution & isolation test suites passed!`);
     } finally {
         setCamoufoxModule(null);

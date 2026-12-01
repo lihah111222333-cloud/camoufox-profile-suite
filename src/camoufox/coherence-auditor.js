@@ -6,6 +6,7 @@
  * inspected by Google BotGuard, Arkose BDA, Meta Device Graph, and ByteDance JSVMP.
  */
 
+import { execFileSync } from 'node:child_process';
 import { isIP } from 'node:net';
 import { readCaptureFile } from './capture-io.js';
 import { captureEventTraceId } from './capture-export-policy.js';
@@ -174,7 +175,13 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
     }),
     forbiddenAutomationGlobals: Object.freeze([
         '__playwright',
+        '__playwright__binding__',
+        '__playwright__binding__controller__',
         '__pw_manual',
+        '__camoufox_proxy_country__',
+        '__camoufox_resolve_qr_target__',
+        '__camoufox_downgrade_qr__',
+        '__googleQrSmsHelper',
         '__puppeteer_evaluation_script__',
         '_selenium',
         'callPhantom',
@@ -182,6 +189,21 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
         'domAutomation',
         'domAutomationController',
         '_WEBDRIVER_ELEM_CACHE'
+    ]),
+    navigatorCoreGetterProps: Object.freeze([
+        'userAgent',
+        'appVersion',
+        'platform',
+        'vendor',
+        'oscpu',
+        'hardwareConcurrency',
+        'maxTouchPoints',
+        'languages',
+        'language',
+        'webdriver',
+        'buildID',
+        'pdfViewerEnabled',
+        'cookieEnabled'
     ]),
     windowsExclusiveFonts: Object.freeze([
         'Segoe UI',
@@ -298,23 +320,84 @@ export async function collectBrowserFingerprint(page) {
         const fnToString = Function.prototype.toString;
         const nativeCodeRegex = /^function\s+(?:get\s+|set\s+)?[\w$]*\(\)\s*\{\s*\[native code\]\s*\}$/s;
 
-        const inspectGetter = (proto, prop) => {
+        const navCoreProps = [
+            'userAgent',
+            'appVersion',
+            'platform',
+            'vendor',
+            'oscpu',
+            'hardwareConcurrency',
+            'maxTouchPoints',
+            'languages',
+            'language',
+            'webdriver',
+            'buildID',
+            'pdfViewerEnabled',
+            'cookieEnabled'
+        ];
+
+        const inspectGetter = (proto, prop, realmFnToString = fnToString, realmTypeError = TypeError) => {
             try {
-                const desc = Object.getOwnPropertyDescriptor(proto, prop);
+                const desc = proto ? Object.getOwnPropertyDescriptor(proto, prop) : undefined;
                 if (!desc || typeof desc.get !== 'function') {
-                    return { exists: Boolean(desc), isGetter: false, source: null, isNative: false };
+                    return {
+                        exists: Boolean(desc),
+                        isGetter: false,
+                        enumerable: desc ? Boolean(desc.enumerable) : false,
+                        configurable: desc ? Boolean(desc.configurable) : false,
+                        getterName: null,
+                        hasPrototype: false,
+                        brandCheckThrowsTypeError: false,
+                        source: null,
+                        isNative: false
+                    };
                 }
-                const source = fnToString.call(desc.get);
-                const hasOwnName = desc.get.name === `get ${prop}` || desc.get.name === prop;
+                const source = realmFnToString.call(desc.get);
+                const getterName = desc.get.name;
+                const hasOwnName = getterName === `get ${prop}`;
                 const hasPrototype = 'prototype' in desc.get;
+                const enumerable = desc.enumerable === true;
+                const configurable = desc.configurable === true;
+                let brandCheckThrowsTypeError = false;
+                try {
+                    desc.get.call({});
+                } catch (brandErr) {
+                    brandCheckThrowsTypeError = Boolean(
+                        brandErr &&
+                        ((typeof realmTypeError === 'function' && brandErr instanceof realmTypeError) ||
+                            brandErr instanceof TypeError ||
+                            brandErr.name === 'TypeError')
+                    );
+                }
                 return {
                     exists: true,
                     isGetter: true,
+                    enumerable,
+                    configurable,
+                    getterName,
+                    hasPrototype,
+                    brandCheckThrowsTypeError,
                     source,
-                    isNative: nativeCodeRegex.test(source) && hasOwnName && !hasPrototype
+                    isNative:
+                        nativeCodeRegex.test(source) &&
+                        hasOwnName &&
+                        !hasPrototype &&
+                        enumerable &&
+                        configurable &&
+                        brandCheckThrowsTypeError
                 };
             } catch (err) {
-                return { exists: false, isGetter: false, source: String(err), isNative: false };
+                return {
+                    exists: false,
+                    isGetter: false,
+                    enumerable: false,
+                    configurable: false,
+                    getterName: null,
+                    hasPrototype: false,
+                    brandCheckThrowsTypeError: false,
+                    source: String(err),
+                    isNative: false
+                };
             }
         };
 
@@ -356,16 +439,15 @@ export async function collectBrowserFingerprint(page) {
 
         // 1. Navigator & Prototype Integrity
         const navProto = Object.getPrototypeOf(navigator);
-        const ownNavigatorOverrides = [
-            'userAgent',
-            'platform',
-            'oscpu',
-            'hardwareConcurrency',
-            'languages',
-            'language',
-            'webdriver',
-            'maxTouchPoints'
-        ].filter((prop) => Object.prototype.hasOwnProperty.call(navigator, prop));
+        const ownNavigatorOverrides =
+            typeof Navigator === 'function' && navigator instanceof Navigator
+                ? Object.getOwnPropertyNames(navigator)
+                : navCoreProps.filter((prop) => Object.prototype.hasOwnProperty.call(navigator, prop));
+
+        const navigatorGetters = {};
+        for (const prop of navCoreProps) {
+            navigatorGetters[prop] = inspectGetter(navProto, prop);
+        }
 
         const toStringSelfSource = fnToString.call(fnToString);
         const functionToString = inspectMethod(Function.prototype, 'toString', 0);
@@ -376,10 +458,11 @@ export async function collectBrowserFingerprint(page) {
             toStringIntact,
             functionToString,
             ownNavigatorOverrides,
-            userAgentGetter: inspectGetter(navProto, 'userAgent'),
-            webdriverGetter: inspectGetter(navProto, 'webdriver'),
-            platformGetter: inspectGetter(navProto, 'platform'),
-            hardwareConcurrencyGetter: inspectGetter(navProto, 'hardwareConcurrency'),
+            navigatorGetters,
+            userAgentGetter: navigatorGetters.userAgent,
+            webdriverGetter: navigatorGetters.webdriver,
+            platformGetter: navigatorGetters.platform,
+            hardwareConcurrencyGetter: navigatorGetters.hardwareConcurrency,
             performanceNow:
                 typeof Performance !== 'undefined' && Performance.prototype
                     ? inspectMethod(Performance.prototype, 'now', 0)
@@ -404,6 +487,7 @@ export async function collectBrowserFingerprint(page) {
 
         const navigatorInfo = {
             userAgent: navigator.userAgent,
+            appVersion: 'appVersion' in navigator ? navigator.appVersion : null,
             platform: navigator.platform,
             oscpu: 'oscpu' in navigator ? navigator.oscpu : null,
             hardwareConcurrency: navigator.hardwareConcurrency,
@@ -796,7 +880,13 @@ export async function collectBrowserFingerprint(page) {
         // 7. Automation Globals, SpeechSynthesis Voices & WebRTC Surface
         const forbiddenGlobalsSet = new Set([
             '__playwright',
+            '__playwright__binding__',
+            '__playwright__binding__controller__',
             '__pw_manual',
+            '__camoufox_proxy_country__',
+            '__camoufox_resolve_qr_target__',
+            '__camoufox_downgrade_qr__',
+            '__googleQrSmsHelper',
             '__puppeteer_evaluation_script__',
             '_selenium',
             'callPhantom',
@@ -805,7 +895,8 @@ export async function collectBrowserFingerprint(page) {
             'domAutomationController',
             '_WEBDRIVER_ELEM_CACHE'
         ]);
-        const forbiddenGlobalRegex = /^(\$?cdc_|__webdriver|__selenium|__fxdriver|__playwright)/i;
+        const forbiddenGlobalRegex =
+            /^(\$?cdc_|__webdriver|__selenium|__fxdriver|__playwright|__camoufox|__googleQrSmsHelper|__pw_)/i;
         const isForbiddenGlobal = (key) => forbiddenGlobalsSet.has(key) || forbiddenGlobalRegex.test(key);
         let automationGlobals = [];
         try {
@@ -858,8 +949,101 @@ export async function collectBrowserFingerprint(page) {
             }
         } catch {}
 
-        // API availability alone provides no evidence about ICE candidates.
-        const webrtcInfo = { available: typeof RTCPeerConnection !== 'undefined' };
+        const collectWebRtcLocalSurface = async () => {
+            if (typeof RTCPeerConnection !== 'function') {
+                return { available: false };
+            }
+            const candidateIps = [];
+            const candidatePorts = [];
+            const mdnsHostPorts = [];
+            const mdnsCandidates = [];
+            const rawCandidates = [];
+            let privateIpLeaked = false;
+            let pc = null;
+            try {
+                pc = new RTCPeerConnection({ iceServers: [] });
+                if (typeof pc.createDataChannel === 'function') {
+                    pc.createDataChannel('coherence');
+                }
+                await new Promise((resolve) => {
+                    let settled = false;
+                    const finish = () => {
+                        if (settled) return;
+                        settled = true;
+                        resolve();
+                    };
+                    const timer = setTimeout(finish, 1400);
+                    pc.onicecandidate = (ev) => {
+                        const candStr = ev?.candidate?.candidate ? String(ev.candidate.candidate).trim() : '';
+                        if (!candStr) {
+                            clearTimeout(timer);
+                            finish();
+                            return;
+                        }
+                        rawCandidates.push(candStr);
+                        // candidate:<foundation> <component> <transport> <priority> <addr> <port> typ <type> ...
+                        const parts = candStr.split(/\s+/);
+                        if (parts.length >= 8 && parts[6] === 'typ') {
+                            const transport = String(parts[2] || '').toUpperCase();
+                            const addr = String(parts[4] || '').trim();
+                            const portNum = Number(parts[5]);
+                            if (/\.local$/i.test(addr)) {
+                                if (!mdnsCandidates.includes(addr)) mdnsCandidates.push(addr);
+                                if (transport === 'UDP' && Number.isInteger(portNum) && portNum > 0) {
+                                    mdnsHostPorts.push(portNum);
+                                }
+                            } else if (addr) {
+                                if (!candidateIps.includes(addr)) candidateIps.push(addr);
+                                if (transport === 'UDP' && Number.isInteger(portNum) && portNum > 0) {
+                                    candidatePorts.push(portNum);
+                                }
+                                if (
+                                    /^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(addr) ||
+                                    /^(::1|fe80:|fc[0-9a-f]{2}:|fd[0-9a-f]{2}:)/i.test(addr)
+                                ) {
+                                    privateIpLeaked = true;
+                                }
+                            }
+                        }
+                    };
+                    pc.onicegatheringstatechange = () => {
+                        if (pc.iceGatheringState === 'complete') {
+                            clearTimeout(timer);
+                            finish();
+                        }
+                    };
+                    Promise.resolve(pc.createOffer())
+                        .then((offer) => pc.setLocalDescription(offer))
+                        .catch(() => {
+                            clearTimeout(timer);
+                            finish();
+                        });
+                });
+                return {
+                    available: true,
+                    iceGatheringCompleted: true,
+                    candidateIps,
+                    candidatePorts,
+                    mdnsHostPorts,
+                    mdnsCandidates,
+                    rawCandidates,
+                    privateIpLeaked,
+                    proxyRestricted: mdnsCandidates.length === 0 && candidateIps.length === 0
+                };
+            } catch (err) {
+                return {
+                    available: true,
+                    iceGatheringCompleted: false,
+                    error: String(err)
+                };
+            } finally {
+                try {
+                    if (pc && typeof pc.close === 'function') pc.close();
+                } catch {}
+            }
+        };
+
+        const webrtcInfo = await collectWebRtcLocalSurface();
 
         let fonts = [];
         try {
@@ -965,22 +1149,60 @@ export async function collectBrowserFingerprint(page) {
                 const ifrNav = cw.navigator;
                 const ifrScr = cw.screen;
                 const ifrNavProto = Object.getPrototypeOf(ifrNav);
-                const uaGetterDesc = ifrNavProto
-                    ? Object.getOwnPropertyDescriptor(ifrNavProto, 'userAgent')
-                    : null;
-                const wdGetterDesc = ifrNavProto
-                    ? Object.getOwnPropertyDescriptor(ifrNavProto, 'webdriver')
-                    : null;
-                const userAgentGetterNative = Boolean(
-                    uaGetterDesc &&
-                        typeof uaGetterDesc.get === 'function' &&
-                        nativeCodeRegex.test(ifrFnToString.call(uaGetterDesc.get))
-                );
-                const webdriverGetterNative = Boolean(
-                    wdGetterDesc &&
-                        typeof wdGetterDesc.get === 'function' &&
-                        nativeCodeRegex.test(ifrFnToString.call(wdGetterDesc.get))
-                );
+                const ifrTypeError = typeof cw.TypeError === 'function' ? cw.TypeError : TypeError;
+                const iframeOwnNavigatorOverrides =
+                    typeof cw.Navigator === 'function' && ifrNav instanceof cw.Navigator
+                        ? Object.getOwnPropertyNames(ifrNav)
+                        : navCoreProps.filter((prop) => Object.prototype.hasOwnProperty.call(ifrNav, prop));
+                const ifrNavigatorGetters = {};
+                const descriptorAsymmetries = [];
+                let navigatorGettersNative = true;
+                for (const prop of navCoreProps) {
+                    const topDesc = navigatorGetters[prop];
+                    const ifrDesc = inspectGetter(ifrNavProto, prop, ifrFnToString, ifrTypeError);
+                    ifrNavigatorGetters[prop] = ifrDesc;
+                    if (ifrDesc.exists && !ifrDesc.isNative) {
+                        navigatorGettersNative = false;
+                    }
+                    if (Boolean(topDesc?.exists) !== Boolean(ifrDesc.exists)) {
+                        descriptorAsymmetries.push(
+                            `Navigator.prototype.${prop} exists mismatch (main=${Boolean(topDesc?.exists)} vs iframe=${Boolean(ifrDesc.exists)})`
+                        );
+                    } else if (topDesc?.exists && ifrDesc.exists) {
+                        if (topDesc.enumerable !== ifrDesc.enumerable) {
+                            descriptorAsymmetries.push(
+                                `Navigator.prototype.${prop} enumerable mismatch (main=${topDesc.enumerable} vs iframe=${ifrDesc.enumerable})`
+                            );
+                        }
+                        if (topDesc.configurable !== ifrDesc.configurable) {
+                            descriptorAsymmetries.push(
+                                `Navigator.prototype.${prop} configurable mismatch (main=${topDesc.configurable} vs iframe=${ifrDesc.configurable})`
+                            );
+                        }
+                        if (topDesc.getterName !== ifrDesc.getterName) {
+                            descriptorAsymmetries.push(
+                                `Navigator.prototype.${prop} getter.name mismatch (main="${topDesc.getterName}" vs iframe="${ifrDesc.getterName}")`
+                            );
+                        }
+                        if (topDesc.hasPrototype !== ifrDesc.hasPrototype) {
+                            descriptorAsymmetries.push(
+                                `Navigator.prototype.${prop} prototype slot mismatch (main=${topDesc.hasPrototype} vs iframe=${ifrDesc.hasPrototype})`
+                            );
+                        }
+                        if (topDesc.brandCheckThrowsTypeError !== ifrDesc.brandCheckThrowsTypeError) {
+                            descriptorAsymmetries.push(
+                                `Navigator.prototype.${prop} brand-check mismatch (main=${topDesc.brandCheckThrowsTypeError} vs iframe=${ifrDesc.brandCheckThrowsTypeError})`
+                            );
+                        }
+                        if (topDesc.isNative !== ifrDesc.isNative) {
+                            descriptorAsymmetries.push(
+                                `Navigator.prototype.${prop} native integrity mismatch (main=${topDesc.isNative} vs iframe=${ifrDesc.isNative})`
+                            );
+                        }
+                    }
+                }
+                const userAgentGetterNative = Boolean(ifrNavigatorGetters.userAgent?.isNative);
+                const webdriverGetterNative = Boolean(ifrNavigatorGetters.webdriver?.isNative);
                 let crossRealmToStringNative = true;
                 try {
                     const parentTargets = [
@@ -1074,9 +1296,12 @@ export async function collectBrowserFingerprint(page) {
                 return {
                     ok: true,
                     userAgent: ifrNav.userAgent,
+                    appVersion: 'appVersion' in ifrNav ? ifrNav.appVersion : null,
                     platform: ifrNav.platform,
+                    vendor: ifrNav.vendor || '',
                     oscpu: 'oscpu' in ifrNav ? ifrNav.oscpu : null,
                     hardwareConcurrency: ifrNav.hardwareConcurrency,
+                    maxTouchPoints: typeof ifrNav.maxTouchPoints === 'number' ? ifrNav.maxTouchPoints : 0,
                     webdriver: ifrNav.webdriver,
                     language: ifrNav.language,
                     languages: Array.isArray(ifrNav.languages) ? [...ifrNav.languages] : [],
@@ -1084,6 +1309,10 @@ export async function collectBrowserFingerprint(page) {
                     height: ifrScr.height,
                     colorDepth: ifrScr.colorDepth,
                     pixelDepth: ifrScr.pixelDepth,
+                    ownNavigatorOverrides: iframeOwnNavigatorOverrides,
+                    navigatorGetters: ifrNavigatorGetters,
+                    navigatorGettersNative,
+                    descriptorAsymmetries,
                     userAgentGetterNative,
                     webdriverGetterNative,
                     crossRealmToStringNative,
@@ -1131,19 +1360,49 @@ export async function collectBrowserFingerprint(page) {
         // 10. WebGPU Availability & Native Method Probe
         const hasWebGpu = typeof navigator !== 'undefined' && 'gpu' in navigator && Boolean(navigator.gpu);
         let requestAdapterNative = true;
+        let webgpuAdapterAvailable = null;
+        let webgpuLimits = null;
+        let webgpuAdapterInfo = null;
         if (hasWebGpu) {
             try {
                 const reqAdapter = navigator.gpu.requestAdapter;
                 requestAdapterNative =
                     typeof reqAdapter === 'function' &&
                     nativeCodeRegex.test(fnToString.call(reqAdapter));
+                if (typeof reqAdapter === 'function') {
+                    const adapter = await Promise.race([
+                        navigator.gpu.requestAdapter(),
+                        new Promise((resolve) => setTimeout(() => resolve(undefined), 800))
+                    ]);
+                    if (adapter !== undefined) {
+                        webgpuAdapterAvailable = Boolean(adapter);
+                        if (adapter && adapter.limits) {
+                            webgpuLimits = {
+                                maxBufferSize: adapter.limits.maxBufferSize,
+                                maxTextureDimension2D: adapter.limits.maxTextureDimension2D,
+                                maxComputeWorkgroupSizeX: adapter.limits.maxComputeWorkgroupSizeX
+                            };
+                        }
+                        if (adapter && adapter.info) {
+                            webgpuAdapterInfo = {
+                                vendor: adapter.info.vendor || '',
+                                architecture: adapter.info.architecture || '',
+                                device: adapter.info.device || '',
+                                description: adapter.info.description || ''
+                            };
+                        }
+                    }
+                }
             } catch {
                 requestAdapterNative = false;
             }
         }
         const webgpu = {
             available: hasWebGpu,
-            requestAdapterNative
+            requestAdapterNative,
+            ...(webgpuAdapterAvailable !== null ? { adapterAvailable: webgpuAdapterAvailable } : {}),
+            ...(webgpuLimits ? { limits: webgpuLimits } : {}),
+            ...(webgpuAdapterInfo ? { adapterInfo: webgpuAdapterInfo } : {})
         };
 
         // 11. Error Stack Trace & MediaDevices Hygiene Probe
@@ -1182,16 +1441,63 @@ export async function collectBrowserFingerprint(page) {
             }
         }
 
+        // Probe unpermitted enumerateDevices() labels ONLY when Permissions API confirms camera & microphone
+        // are not granted (eliminating 'not-tested' on real browsers while never touching permitted labels).
+        let unpermittedLabelsLeaked = null;
+        if (
+            mediaDevicesAvailable &&
+            typeof navigator.permissions !== 'undefined' &&
+            typeof navigator.permissions?.query === 'function'
+        ) {
+            try {
+                const mkPermDesc = (permName) => {
+                    const raw = { name: permName };
+                    if (typeof cloneInto === 'function' && typeof window !== 'undefined') {
+                        try {
+                            return cloneInto(raw, window);
+                        } catch {
+                            return raw;
+                        }
+                    }
+                    return raw;
+                };
+                const [camPerm, micPerm] = await Promise.race([
+                    Promise.all([
+                        navigator.permissions.query(mkPermDesc('camera')).catch(() => null),
+                        navigator.permissions.query(mkPermDesc('microphone')).catch(() => null)
+                    ]),
+                    new Promise((resolve) => setTimeout(() => resolve([null, null]), 400))
+                ]);
+                if (
+                    camPerm &&
+                    micPerm &&
+                    camPerm.state !== 'granted' &&
+                    micPerm.state !== 'granted'
+                ) {
+                    const devs = await Promise.race([
+                        navigator.mediaDevices.enumerateDevices(),
+                        new Promise((resolve) => setTimeout(() => resolve(null), 600))
+                    ]);
+                    if (Array.isArray(devs)) {
+                        unpermittedLabelsLeaked = devs.some(
+                            (d) => Boolean(d && typeof d.label === 'string' && d.label.trim().length > 0)
+                        );
+                    }
+                }
+            } catch {
+                unpermittedLabelsLeaked = null;
+            }
+        }
+
         const stackAndMediaHygiene = {
             hasAtSignFormat,
             leakedStackMarkers,
             enumerateDevicesNative,
-            // Enumerating devices alone cannot establish whether a label was exposed without permission.
-            unpermittedLabelsLeaked: null,
+            unpermittedLabelsLeaked,
             mediaDevices: {
                 available: mediaDevicesAvailable,
                 enumerateDevicesNative,
-                unpermittedLabelsLeaked: null
+                unpermittedLabelsLeaked
             }
         };
 
@@ -1241,10 +1547,41 @@ export async function collectBrowserFingerprint(page) {
     });
 }
 
-function evidenceCheck(name, { issues, observed, success, unavailable }) {
+let cachedDarwinHostPortRange = undefined;
+
+function getDarwinHostKernelPortRange() {
+    if (cachedDarwinHostPortRange !== undefined) return cachedDarwinHostPortRange;
+    if (process.platform !== 'darwin') {
+        cachedDarwinHostPortRange = null;
+        return null;
+    }
+    try {
+        const out = execFileSync('/usr/sbin/sysctl', ['-n', 'net.inet.ip.portrange.first', 'net.inet.ip.portrange.last'], {
+            encoding: 'utf8',
+            timeout: 1200,
+            stdio: ['ignore', 'pipe', 'ignore']
+        });
+        const nums = String(out || '').trim().split(/\s+/).map((n) => Number.parseInt(n, 10));
+        if (Number.isInteger(nums[0]) && Number.isInteger(nums[1]) && nums[0] > 0 && nums[1] >= nums[0]) {
+            cachedDarwinHostPortRange = [nums[0], nums[1]];
+            return cachedDarwinHostPortRange;
+        }
+    } catch {}
+    cachedDarwinHostPortRange = null;
+    return null;
+}
+
+function evidenceCheck(name, { issues, warnings = [], observed, success, unavailable }) {
     if (issues.length > 0) return { name, passed: false, status: 'failed', details: issues.join('; ') };
     if (!observed) return { name, passed: false, status: 'not-tested', details: unavailable };
-    return { name, passed: true, status: 'passed', details: success };
+    const warnSuffix = Array.isArray(warnings) && warnings.length > 0 ? ` [WARN: ${warnings.join('; ')}]` : '';
+    return {
+        name,
+        passed: true,
+        status: 'passed',
+        ...(Array.isArray(warnings) && warnings.length > 0 ? { warnings } : {}),
+        details: `${success}${warnSuffix}`
+    };
 }
 
 export function summarizeCoherenceChecks(checks) {
@@ -1297,10 +1634,65 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         const webdriverClean = nav.webdriver === false;
         const noOwnOverrides =
             Array.isArray(proto.ownNavigatorOverrides) && proto.ownNavigatorOverrides.length === 0;
-        const platformGetterOk = proto.platformGetter ? Boolean(proto.platformGetter.isNative) : true;
-        const hcGetterOk = proto.hardwareConcurrencyGetter
-            ? Boolean(proto.hardwareConcurrencyGetter.isNative)
-            : true;
+        const validateNavGetterDesc = (descInfo, propName) => {
+            if (!descInfo || typeof descInfo !== 'object') return [];
+            const descIssues = [];
+            if (!descInfo.isNative) {
+                descIssues.push(`Navigator.prototype.${propName} getter is not [native code]`);
+            }
+            if (descInfo.enumerable !== undefined && descInfo.enumerable !== true) {
+                descIssues.push(
+                    `Navigator.prototype.${propName} getter enumerable=${String(descInfo.enumerable)} (WebIDL requires enumerable=true)`
+                );
+            }
+            if (descInfo.configurable !== undefined && descInfo.configurable !== true) {
+                descIssues.push(
+                    `Navigator.prototype.${propName} getter configurable=${String(descInfo.configurable)} (WebIDL requires configurable=true)`
+                );
+            }
+            if (descInfo.getterName !== undefined && descInfo.getterName !== `get ${propName}`) {
+                descIssues.push(
+                    `Navigator.prototype.${propName} getter.name="${String(descInfo.getterName)}" (expected "get ${propName}")`
+                );
+            }
+            if (descInfo.hasPrototype === true) {
+                descIssues.push(`Navigator.prototype.${propName} getter leaked own .prototype property`);
+            }
+            if (descInfo.brandCheckThrowsTypeError === false) {
+                descIssues.push(
+                    `Navigator.prototype.${propName} getter.call({}) did not throw WebIDL TypeError brand check`
+                );
+            }
+            return descIssues;
+        };
+
+        const getterIssues = [];
+        const checkedProps = new Set();
+        if (proto.navigatorGetters && typeof proto.navigatorGetters === 'object') {
+            for (const prop of CAMOUFOX_COHERENCE_CONSTANTS.navigatorCoreGetterProps) {
+                const entry = proto.navigatorGetters[prop];
+                if (entry && entry.exists !== false) {
+                    checkedProps.add(prop);
+                    getterIssues.push(...validateNavGetterDesc(entry, prop));
+                }
+            }
+        }
+        const legacyMap = [
+            ['userAgent', proto.userAgentGetter, true],
+            ['webdriver', proto.webdriverGetter, true],
+            ['platform', proto.platformGetter, false],
+            ['hardwareConcurrency', proto.hardwareConcurrencyGetter, false]
+        ];
+        for (const [prop, entry, required] of legacyMap) {
+            if (checkedProps.has(prop)) continue;
+            if (!entry) {
+                if (required) getterIssues.push(`Navigator.prototype.${prop} getter is not [native code]`);
+                continue;
+            }
+            if (entry.exists === false && !required) continue;
+            getterIssues.push(...validateNavGetterDesc(entry, prop));
+        }
+
         const webgl2GetterOk =
             proto.webgl2GetParameter && proto.webgl2GetParameter.exists !== false
                 ? Boolean(proto.webgl2GetParameter.isNative)
@@ -1330,10 +1722,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         const toStringOk = proto.toStringIntact !== false && functionToStringOk;
         const gettersNative =
             toStringOk &&
-            Boolean(proto.userAgentGetter?.isNative) &&
-            Boolean(proto.webdriverGetter?.isNative) &&
-            platformGetterOk &&
-            hcGetterOk &&
+            getterIssues.length === 0 &&
             Boolean(proto.webglGetParameter?.isNative) &&
             webgl2GetterOk &&
             performanceNowOk &&
@@ -1348,10 +1737,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             );
         }
         if (!toStringOk) issues.push('Function.prototype.toString tampered');
-        if (!proto.userAgentGetter?.isNative) issues.push('Navigator.prototype.userAgent getter is not [native code]');
-        if (!proto.webdriverGetter?.isNative) issues.push('Navigator.prototype.webdriver getter is not [native code]');
-        if (!platformGetterOk) issues.push('Navigator.prototype.platform getter is not [native code]');
-        if (!hcGetterOk) issues.push('Navigator.prototype.hardwareConcurrency getter is not [native code]');
+        issues.push(...getterIssues);
         if (!proto.webglGetParameter?.isNative) {
             issues.push('WebGLRenderingContext.prototype.getParameter is not [native code]');
         }
@@ -1835,7 +2221,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
 
         const forbiddenSet = new Set(CAMOUFOX_COHERENCE_CONSTANTS.forbiddenAutomationGlobals);
         const forbiddenRegex =
-            /^(\$?cdc_|__webdriver|__selenium|__fxdriver|__playwright|__pw_manual|__puppeteer|_selenium|callPhantom|_phantom|domAutomation|_WEBDRIVER_ELEM_CACHE)/i;
+            /^(\$?cdc_|__webdriver|__selenium|__fxdriver|__playwright|__camoufox|__googleQrSmsHelper|__pw_|__puppeteer|_selenium|callPhantom|_phantom|domAutomation|_WEBDRIVER_ELEM_CACHE)/i;
         const leaked = Array.from(
             new Set(
                 collected
@@ -1862,7 +2248,35 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         const candidateIps = checkIps && Array.isArray(webrtc?.candidateIps)
             ? webrtc.candidateIps.filter((ip) => typeof ip === 'string').map((ip) => ip.trim()).filter((ip) => isIP(ip) !== 0)
             : [];
+        const rawCandList = Array.isArray(webrtc?.rawCandidates)
+            ? webrtc.rawCandidates
+            : Array.isArray(webrtc?.candidates)
+              ? webrtc.candidates
+              : [];
+        const extractedMdnsPorts = [];
+        const extractedMdnsHosts = [];
+        for (const rawLine of rawCandList) {
+            const parts = String(rawLine || '').trim().split(/\s+/);
+            if (parts.length >= 8 && parts[6] === 'typ') {
+                const transport = String(parts[2] || '').toUpperCase();
+                const addr = String(parts[4] || '').trim();
+                const pNum = Number(parts[5]);
+                if (/\.local$/i.test(addr)) {
+                    extractedMdnsHosts.push(addr);
+                    if (transport === 'UDP' && Number.isInteger(pNum) && pNum > 0) {
+                        extractedMdnsPorts.push(pNum);
+                    }
+                }
+            }
+        }
         const candidatePorts = Array.isArray(webrtc?.candidatePorts) ? webrtc.candidatePorts : [];
+        const mdnsHostPorts = Array.from(
+            new Set([
+                ...(Array.isArray(webrtc?.mdnsHostPorts) ? webrtc.mdnsHostPorts : []),
+                ...extractedMdnsPorts
+            ])
+        );
+        const portWarnings = [];
         const range = targetOs ? CAMOUFOX_COHERENCE_CONSTANTS.ephemeralPortRanges[targetOs] : null;
 
         const isRfc1918PrivateIpv4 = (ip) => {
@@ -1909,11 +2323,45 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
                     );
                 }
             }
+            const strictEphemeral = options?.strictEphemeralPortRange === true;
+            const hostKernelRange =
+                Array.isArray(webrtc?.hostKernelEphemeralRange) && webrtc.hostKernelEphemeralRange.length === 2
+                    ? webrtc.hostKernelEphemeralRange
+                    : targetOs === 'mac' && process.platform === 'darwin'
+                      ? getDarwinHostKernelPortRange()
+                      : null;
+            for (const port of mdnsHostPorts) {
+                const portNum = Number(port);
+                if (!Number.isInteger(portNum) || portNum < minPort || portNum > maxPort) {
+                    if (
+                        !strictEphemeral &&
+                        targetOs === 'mac' &&
+                        hostKernelRange &&
+                        hostKernelRange[0] < minPort &&
+                        Number.isInteger(portNum) &&
+                        portNum >= hostKernelRange[0] &&
+                        portNum <= Math.max(maxPort, hostKernelRange[1])
+                    ) {
+                        portWarnings.push(
+                            `Host macOS sysctl net.inet.ip.portrange.first=${hostKernelRange[0]} (< ${minPort}) produced UDP .local host port ${portNum}; restore stock range via: sudo sysctl -w net.inet.ip.portrange.first=49152`
+                        );
+                    } else {
+                        issues.push(
+                            `WebRTC ICE candidate UDP port ${port} falls outside ${targetOs} ephemeral range [${minPort}–${maxPort}]`
+                        );
+                    }
+                }
+            }
         }
 
-        const mdnsCandidates = Array.isArray(webrtc?.mdnsCandidates)
-            ? webrtc.mdnsCandidates.filter((h) => typeof h === 'string' && /\.local$/i.test(h.trim()))
-            : [];
+        const mdnsCandidates = Array.from(
+            new Set([
+                ...(Array.isArray(webrtc?.mdnsCandidates)
+                    ? webrtc.mdnsCandidates.filter((h) => typeof h === 'string' && /\.local$/i.test(h.trim()))
+                    : []),
+                ...extractedMdnsHosts
+            ])
+        );
         const hasNumericEvidence = candidateIps.length > 0 && candidatePorts.length > 0 && Boolean(range);
         const hasMdnsOrProxySafeEvidence =
             Boolean(range) &&
@@ -1924,6 +2372,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
 
         checks.push(evidenceCheck('webrtc-network-coherence', {
             issues,
+            warnings: portWarnings,
             observed: hasNumericEvidence || hasMdnsOrProxySafeEvidence,
             success: hasNumericEvidence
                 ? 'Observed WebRTC ICE addresses and ports satisfy the IP and ephemeral port checks'
@@ -2154,6 +2603,78 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
                 if (iframeParity.webdriverGetterNative === false) {
                     issues.push('iframe Navigator.prototype.webdriver getter is not [native code]');
                 }
+                if (iframeParity.navigatorGettersNative === false) {
+                    issues.push('iframe Navigator.prototype contains non-native or tampered WebIDL getter descriptor(s)');
+                }
+                if (
+                    Array.isArray(iframeParity.ownNavigatorOverrides) &&
+                    iframeParity.ownNavigatorOverrides.length > 0
+                ) {
+                    issues.push(
+                        `iframe navigator own-property overrides detected: [${iframeParity.ownNavigatorOverrides.join(', ')}]`
+                    );
+                }
+                if (
+                    iframeParity.appVersion !== undefined &&
+                    iframeParity.appVersion !== null &&
+                    nav.appVersion !== undefined &&
+                    nav.appVersion !== null &&
+                    iframeParity.appVersion !== nav.appVersion
+                ) {
+                    issues.push(
+                        `iframe navigator.appVersion mismatch (main="${nav.appVersion}" vs iframe="${iframeParity.appVersion}")`
+                    );
+                }
+                if (
+                    iframeParity.vendor !== undefined &&
+                    nav.vendor !== undefined &&
+                    iframeParity.vendor !== nav.vendor
+                ) {
+                    issues.push(
+                        `iframe navigator.vendor mismatch (main="${nav.vendor}" vs iframe="${iframeParity.vendor}")`
+                    );
+                }
+                if (
+                    iframeParity.maxTouchPoints !== undefined &&
+                    nav.maxTouchPoints !== undefined &&
+                    Number(iframeParity.maxTouchPoints) !== Number(nav.maxTouchPoints)
+                ) {
+                    issues.push(
+                        `iframe navigator.maxTouchPoints mismatch (main=${nav.maxTouchPoints} vs iframe=${iframeParity.maxTouchPoints})`
+                    );
+                }
+                if (
+                    Array.isArray(iframeParity.descriptorAsymmetries) &&
+                    iframeParity.descriptorAsymmetries.length > 0
+                ) {
+                    issues.push(...iframeParity.descriptorAsymmetries);
+                }
+                // Cross-check top-level prototypeIntegrity.navigatorGetters vs iframeParity.navigatorGetters when supplied
+                if (
+                    (!Array.isArray(iframeParity.descriptorAsymmetries) ||
+                        iframeParity.descriptorAsymmetries.length === 0) &&
+                    proto.navigatorGetters &&
+                    typeof proto.navigatorGetters === 'object' &&
+                    iframeParity.navigatorGetters &&
+                    typeof iframeParity.navigatorGetters === 'object'
+                ) {
+                    for (const prop of CAMOUFOX_COHERENCE_CONSTANTS.navigatorCoreGetterProps) {
+                        const tDesc = proto.navigatorGetters[prop];
+                        const iDesc = iframeParity.navigatorGetters[prop];
+                        if (!tDesc || !iDesc) continue;
+                        if (
+                            tDesc.enumerable !== iDesc.enumerable ||
+                            tDesc.configurable !== iDesc.configurable ||
+                            tDesc.getterName !== iDesc.getterName ||
+                            tDesc.hasPrototype !== iDesc.hasPrototype ||
+                            tDesc.isNative !== iDesc.isNative
+                        ) {
+                            issues.push(
+                                `Top-level vs iframe Navigator.prototype.${prop} descriptor asymmetry detected`
+                            );
+                        }
+                    }
+                }
                 if (iframeParity.crossRealmToStringNative === false) {
                     issues.push(
                         'iframe cross-realm Function.prototype.toString leaked non-native wrapper source on parent window methods'
@@ -2375,14 +2896,24 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         const issues = [];
         const renderer = String(webgl.unmaskedRenderer || '').trim();
 
-        // 1. Display Color Gamut (sRGB / Display-P3) vs ColorDepth & Hardware Panel Coherence
+        // 1. Display Color Gamut (sRGB / Display-P3) vs ColorDepth & Gecko Engine Coherence
         if (mq.colorGamutSrgb === false) {
             issues.push('CSS (color-gamut: srgb) matchMedia returned false on a desktop/laptop display');
         }
-        if (targetOs === 'mac' && /^Apple M\d/i.test(renderer) && scr.colorDepth === 30) {
-            if (mq.colorGamutP3 === false && mq.dynamicRangeHigh !== false) {
+        if (targetOs === 'mac') {
+            if (scr.colorDepth !== 30) {
                 issues.push(
-                    'macOS 30-bit Apple Silicon Liquid/Retina display reports CSS (color-gamut: p3) === false'
+                    `macOS Gecko identity must report screen.colorDepth=30, got ${scr.colorDepth}`
+                );
+            }
+            if (mq.colorGamutP3 === true) {
+                issues.push(
+                    'macOS Gecko/Camoufox identity reports CSS (color-gamut: p3) === true (stock Gecko always evaluates color-gamut: p3 to false; Bugzilla #1422237)'
+                );
+            }
+            if (mq.dynamicRangeHigh === true) {
+                issues.push(
+                    'macOS Gecko/Camoufox identity reports CSS (dynamic-range: high) === true (stock Gecko BFP/HDR defaults evaluate dynamic-range: high to false)'
                 );
             }
         }

@@ -5,6 +5,7 @@
 // and `nexus-doh` (RFC 8484 private encrypted DoH over proxy uplink) with a zero-dependency
 // Node.js fallback relay and 0xF1/0xF2 TCP<->UDP bridge.
 
+import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
@@ -275,13 +276,26 @@ function ensurePrivateDnsIdentity(runtimeRoot = getRuntimeRootDir()) {
         try {
             const st = fs.statSync(identityPath);
             const ageDays = (Date.now() - st.mtimeMs) / (24 * 3600 * 1000);
-            const raw = fs.readFileSync(identityPath, 'utf8');
+            const rawIdentity = fs.readFileSync(identityPath, 'utf8');
+            const rawCa = fs.readFileSync(caPath, 'utf8');
             if (
                 ageDays < 300
-                && raw.includes('-----BEGIN CERTIFICATE-----')
-                && raw.includes('-----BEGIN PRIVATE KEY-----')
+                && rawIdentity.includes('-----BEGIN CERTIFICATE-----')
+                && rawIdentity.includes('-----BEGIN PRIVATE KEY-----')
             ) {
-                needsGenerate = false;
+                const x509 = new crypto.X509Certificate(rawCa);
+                const validToMs = Date.parse(x509.validTo);
+                const pkDer = crypto.createPrivateKey(rawIdentity).export({ type: 'pkcs8', format: 'der' });
+                // Standard RFC 5480 namedCurve P-256 PKCS#8 DER is ~138B; LibreSSL explicit EC domain
+                // parameters (~381B) fail Go crypto/x509 ParsePKCS8PrivateKey in nexus-doh.
+                if (
+                    Number.isFinite(validToMs)
+                    && validToMs > Date.now() + 7 * 24 * 3600 * 1000
+                    && pkDer.length > 0
+                    && pkDer.length <= 180
+                ) {
+                    needsGenerate = false;
+                }
             }
         } catch {
             needsGenerate = true;
@@ -312,7 +326,9 @@ function ensurePrivateDnsIdentity(runtimeRoot = getRuntimeRootDir()) {
                 'openssl',
                 [
                     'req', '-new', '-x509',
-                    '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+                    '-newkey', 'ec',
+                    '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+                    '-pkeyopt', 'ec_param_enc:named_curve',
                     '-nodes', '-days', '365',
                     '-config', cnfPath,
                     '-keyout', keyPath,
@@ -322,6 +338,10 @@ function ensurePrivateDnsIdentity(runtimeRoot = getRuntimeRootDir()) {
             );
             const certPem = fs.readFileSync(certPath, 'utf8').trim() + '\n';
             const keyPem = fs.readFileSync(keyPath, 'utf8').trim() + '\n';
+            const pkDer = crypto.createPrivateKey(keyPem).export({ type: 'pkcs8', format: 'der' });
+            if (pkDer.length <= 0 || pkDer.length > 180) {
+                throw new Error(`Generated EC private key uses unsupported encoding (${pkDer.length}B DER)`);
+            }
             writePrivateFile(caPath, certPem);
             writePrivateFile(identityPath, certPem + keyPem);
         } finally {
@@ -827,7 +847,7 @@ async function startDotToDohBridge({ identityPath, caPath, dohPort }) {
             servername: 'localhost',
             ca: caPem,
             agent,
-            timeout: 5500,
+            timeout: 6500,
             headers: {
                 'Content-Type': 'application/dns-message',
                 'Accept': 'application/dns-message',
@@ -1276,7 +1296,9 @@ async function startTcp2UdpBridge(socksHost, socksPort) {
 
 async function startCustomCaDohBridge({ identityPath, customCaFile, endpoints, proxy, resolvedProxyHost }) {
     const identityPem = fs.readFileSync(identityPath, 'utf8');
-    const customCaPem = fs.readFileSync(customCaFile, 'utf8');
+    const customCaPem = customCaFile && fs.existsSync(customCaFile)
+        ? fs.readFileSync(customCaFile, 'utf8')
+        : undefined;
     const tunnels = [];
     const targets = [];
 
@@ -1292,7 +1314,7 @@ async function startCustomCaDohBridge({ identityPath, customCaFile, endpoints, p
                 targets.push({ ep, connectHost: ip, connectPort: ep.port });
             }
         }
-        if (targets.length === 0) throw new Error('No HTTPS DoH endpoints for custom CA bridge');
+        if (targets.length === 0) throw new Error('No HTTPS DoH endpoints for Node DoH bridge');
 
         const queryOne = (t, wire) => new Promise((resolve, reject) => {
             const u = new URL(t.ep.url);
@@ -1304,7 +1326,7 @@ async function startCustomCaDohBridge({ identityPath, customCaFile, endpoints, p
                 method: 'POST',
                 servername: isIpSni ? undefined : t.ep.sni,
                 checkServerIdentity: (_host, cert) => tls.checkServerIdentity(t.ep.sni, cert),
-                ca: customCaPem,
+                ...(customCaPem ? { ca: customCaPem } : {}),
                 rejectUnauthorized: true,
                 timeout: 5500,
                 headers: {
@@ -1427,6 +1449,111 @@ async function startCustomCaDohBridge({ identityPath, customCaFile, endpoints, p
     }
 }
 
+async function startProxyTunnelledNodeDnsFallback({
+    identityPath,
+    caPath,
+    customCaFile,
+    endpoints,
+    proxy,
+    resolvedProxyHost
+}) {
+    if (!proxy) {
+        throw new Error('Proxy-tunnelled Node DNS fallback requires an active upstream proxy');
+    }
+    const dohOnly = endpoints.filter((e) => e.kind === 'doh');
+    const dotOnly = endpoints.filter((e) => e.kind === 'dot');
+
+    // Verify at least one upstream encrypted DNS endpoint is reachable through the proxy tunnel
+    // so a dead/broken proxy fails closed immediately rather than binding an inert loopback stub.
+    let reachableCount = 0;
+    let lastDialErr = null;
+    for (const ep of endpoints) {
+        try {
+            const probeSock = await dialTargetThroughProxy(proxy, resolvedProxyHost, ep.host, ep.port, 4500);
+            try { probeSock.destroy(); } catch { /* ignore */ }
+            reachableCount += 1;
+            break;
+        } catch (err) {
+            lastDialErr = err;
+        }
+    }
+    if (reachableCount === 0) {
+        throw new Error(`Proxy tunnel dial to encrypted DNS upstream failed (${lastDialErr?.message || 'unreachable'})`);
+    }
+
+    if (dohOnly.length > 0) {
+        const bridge = await startCustomCaDohBridge({
+            identityPath,
+            customCaFile,
+            endpoints: dohOnly,
+            proxy,
+            resolvedProxyHost
+        });
+        return {
+            dohPort: null,
+            dohUrl: null,
+            dohPid: null,
+            dotBridgePort: bridge.port,
+            caPath,
+            identityPath,
+            serversSummary: dohOnly.map((e) => e.url).join(','),
+            tunnelledViaProxy: true,
+            fallbackBridge: 'node-doh-tunnel',
+            close: bridge.close
+        };
+    }
+
+    if (dotOnly.length > 0) {
+        const tunnels = [];
+        try {
+            const dotSpecs = [];
+            for (const ep of dotOnly) {
+                const t = await startProxyUplinkTunnel(proxy, resolvedProxyHost, ep.host, ep.port);
+                tunnels.push(t);
+                dotSpecs.push(`127.0.0.1:${t.port}#${ep.sni}`);
+            }
+            const hasCustomCa = Boolean(customCaFile && fs.existsSync(customCaFile));
+            return {
+                dohPort: null,
+                dohUrl: null,
+                dohPid: null,
+                dotBridgePort: null,
+                directDotServers: dotSpecs.join(','),
+                caPath: hasCustomCa ? customCaFile : null,
+                identityPath,
+                serversSummary: dotOnly.map((e) => e.netdSpec).join(','),
+                tunnelledViaProxy: true,
+                fallbackBridge: 'node-dot-tunnel',
+                close: () => {
+                    for (const t of tunnels) {
+                        try { t.close(); } catch { /* ignore */ }
+                    }
+                }
+            };
+        } catch (err) {
+            for (const t of tunnels) {
+                try { t.close(); } catch { /* ignore */ }
+            }
+            throw err;
+        }
+    }
+
+    throw new Error('No proxy-tunnelled DoH or DoT endpoints available for Node DNS fallback');
+}
+
+function assertLoopbackOnlyDotServers(dotServers) {
+    const tokens = String(dotServers || '').split(',').map((s) => s.trim()).filter(Boolean);
+    if (tokens.length === 0) {
+        throw new Error('Fail-closed: empty DoT server specification under proxied profile');
+    }
+    for (const token of tokens) {
+        const addrPart = token.split('#')[0].trim();
+        if (!addrPart.startsWith('127.0.0.1:') && !addrPart.startsWith('[::1]:')) {
+            throw new Error(`Fail-closed: refusing non-loopback DoT server "${token}" on proxied profile`);
+        }
+    }
+}
+
 /**
  * Builds and starts the per-profile private encrypted DNS stack powered by xfrpc-ios `nexus-doh`,
  * tunneling encrypted DoH/DoT queries strictly through the profile's own proxy exit.
@@ -1436,14 +1563,21 @@ async function startPrivateEncryptedDnsStack({
     runtimeRoot,
     proxy,
     resolvedProxyHost,
-    cfg
+    cfg,
+    disableNodeDnsFallback = false
 }) {
     const preset = DNS_DISGUISE_PRESETS[cfg.dns_disguise] || DNS_DISGUISE_PRESETS['xfrpc-private-dns'];
     const customSpec = cfg.dns_custom_servers;
-    const rawSpec = customSpec || preset.servers || DNS_DISGUISE_PRESETS['xfrpc-private-dns'].servers;
+    const rawSpec = cfg.dns_disguise === 'dot-private'
+        ? customSpec
+        : (customSpec || preset.servers || DNS_DISGUISE_PRESETS['xfrpc-private-dns'].servers);
     const endpoints = parseDnsEndpointList(rawSpec);
     if (endpoints.length === 0) {
-        throw new Error('No valid encrypted DNS endpoints configured');
+        throw new Error(
+            cfg.dns_disguise === 'dot-private'
+                ? 'No custom encrypted DNS endpoints configured for dot-private mode'
+                : 'No valid encrypted DNS endpoints configured'
+        );
     }
 
     const { identityPath, caPath } = ensurePrivateDnsIdentity(runtimeRoot);
@@ -1453,60 +1587,28 @@ async function startPrivateEncryptedDnsStack({
     // - Custom DoT endpoints tunnel straight into libnetd_dot + libnetd_tls `private_dns.ca=...`
     // - Custom HTTPS DoH endpoints verify against `customCaFile` directly via Node TLS
     if (hasCustomCa && customSpec) {
-        const dotOnly = endpoints.filter((e) => e.kind === 'dot');
-        const dohOnly = endpoints.filter((e) => e.kind === 'doh');
-        if (dohOnly.length > 0) {
-            const bridge = await startCustomCaDohBridge({
+        return await startProxyTunnelledNodeDnsFallback({
+            identityPath,
+            caPath,
+            customCaFile: cfg.dns_custom_ca_file,
+            endpoints,
+            proxy,
+            resolvedProxyHost
+        });
+    }
+
+    if (!dohBin || !fs.existsSync(dohBin)) {
+        if (proxy && !disableNodeDnsFallback) {
+            return await startProxyTunnelledNodeDnsFallback({
                 identityPath,
+                caPath,
                 customCaFile: cfg.dns_custom_ca_file,
-                endpoints: dohOnly,
+                endpoints,
                 proxy,
                 resolvedProxyHost
             });
-            return {
-                dohPort: null,
-                dohUrl: null,
-                dohPid: null,
-                dotBridgePort: bridge.port,
-                caPath,
-                identityPath,
-                serversSummary: dohOnly.map((e) => e.url).join(','),
-                tunnelledViaProxy: Boolean(proxy),
-                close: bridge.close
-            };
         }
-        if (dotOnly.length > 0 && proxy) {
-            const tunnels = [];
-            try {
-                const dotSpecs = [];
-                for (const ep of dotOnly) {
-                    const t = await startProxyUplinkTunnel(proxy, resolvedProxyHost, ep.host, ep.port);
-                    tunnels.push(t);
-                    dotSpecs.push(`127.0.0.1:${t.port}#${ep.sni}`);
-                }
-                return {
-                    dohPort: null,
-                    dohUrl: null,
-                    dohPid: null,
-                    dotBridgePort: null,
-                    directDotServers: dotSpecs.join(','),
-                    caPath: cfg.dns_custom_ca_file,
-                    identityPath,
-                    serversSummary: dotOnly.map((e) => e.netdSpec).join(','),
-                    tunnelledViaProxy: true,
-                    close: () => {
-                        for (const t of tunnels) {
-                            try { t.close(); } catch { /* ignore */ }
-                        }
-                    }
-                };
-            } catch (err) {
-                for (const t of tunnels) {
-                    try { t.close(); } catch { /* ignore */ }
-                }
-                throw err;
-            }
-        }
+        throw new Error(`nexus-doh binary unavailable: ${dohBin || '<unset>'}`);
     }
 
     const tunnels = [];
@@ -1580,6 +1682,17 @@ async function startPrivateEncryptedDnsStack({
         for (const t of tunnels) {
             try { t.close(); } catch { /* ignore */ }
         }
+        if (proxy && !disableNodeDnsFallback) {
+            console.warn(`[netd-bridge] nexus-doh init failed (${err?.message || err}); trying proxy-tunnelled Node DoH/DoT fallback.`);
+            return await startProxyTunnelledNodeDnsFallback({
+                identityPath,
+                caPath,
+                customCaFile: cfg.dns_custom_ca_file,
+                endpoints,
+                proxy,
+                resolvedProxyHost
+            });
+        }
         throw err;
     }
 }
@@ -1632,7 +1745,7 @@ async function startDirectTcpForwarder(targetIp, targetPort) {
  *   + 0xF1/0xF2 TCP<->UDP bridge.
  * - Automatic fallback: pure Node.js `proxy-relay.mjs` + `nexus-doh` if `netd` is unavailable or fails to boot.
  */
-export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig = {}) {
+export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig = {}, _internalOpts = {}) {
     const cfg = normalizeNetworkConfig(rawNetConfig);
     const netdInfo = detectNetdAvailability();
 
@@ -1644,22 +1757,33 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     const resolvedProxyHost = await resolveProxyBootstrapIp(proxy.host);
     const runtimeRoot = getRuntimeRootDir();
     const { bin: netdExec, dohBin: dohExec, pluginsDir: execPluginsDir } = resolveExecutableNetdPaths();
+    const effectiveDohExec = _internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'dohBin')
+        ? _internalOpts.dohBin
+        : dohExec;
 
-    // 1. Start our own xfrpc-ios `nexus-doh` private encrypted DNS engine (tunnelled via profile proxy)
+    // 1. Start our own xfrpc-ios `nexus-doh` private encrypted DNS engine (tunnelled via profile proxy).
+    // Fail-closed: when dns_disguise !== 'remote-proxy' on a proxied profile, we allow fallback ONLY
+    // to a proxy-tunnelled (127.0.0.1:<tunnelPort>) Node DoH/DoT bridge, NEVER to direct WAN DoT or
+    // silent unencrypted remote DNS.
     let privateDns = null;
-    const usePrivateDoh = Boolean(dohExec && cfg.dns_disguise !== 'remote-proxy');
-    if (usePrivateDoh) {
+    if (cfg.dns_disguise !== 'remote-proxy') {
         try {
             privateDns = await startPrivateEncryptedDnsStack({
-                dohBin: dohExec,
+                dohBin: effectiveDohExec,
                 runtimeRoot,
                 proxy,
                 resolvedProxyHost,
-                cfg
+                cfg,
+                disableNodeDnsFallback: Boolean(_internalOpts?.disableNodeDnsFallback)
             });
         } catch (err) {
-            console.warn(`[netd-bridge] Private nexus-doh init failed (${err?.message || err}); falling back to direct DoT/remote DNS.`);
-            privateDns = null;
+            throw new Error(
+                `[netd-bridge] Fail-closed: encrypted DNS tunnel over proxy failed (${err?.message || err}); refusing to fall back to direct public DoT or unencrypted DNS.`
+            );
+        }
+        if (!privateDns || !privateDns.tunnelledViaProxy) {
+            try { privateDns?.close(); } catch { /* ignore */ }
+            throw new Error('[netd-bridge] Fail-closed: encrypted DNS stack did not establish a proxy-tunnelled upstream.');
         }
     }
 
@@ -1670,7 +1794,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         let tcp2udp = null;
         try {
             const proxyPort = await reserveLoopbackPort();
-            const dnsPort = await reserveLoopbackPort();
+            const dnsPort = privateDns ? await reserveLoopbackPort() : null;
 
             const safeId = String(profileId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
             const profRunDir = path.join(runtimeRoot, safeId);
@@ -1694,37 +1818,42 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 upstreamUri = `${effectiveKind}://${innerRelay.host}:${innerRelay.port}`;
             }
 
-            // Configure libnetd_tls + libnetd_dot
+            // Configure libnetd_tls (+ libnetd_dot ONLY when proxy-tunnelled privateDns is active).
+            // Never load libnetd_dot with public WAN IPs (1.1.1.1:853 / 8.8.8.8:853) on a proxied profile!
             const tlsCfgParts = ['backend=auto'];
-            let dotServers;
+            let dotServers = null;
             let dotTlsProfile = '';
             if (privateDns) {
-                tlsCfgParts.push(`private_dns.ca=${privateDns.caPath}`, 'private_dns.verify=1');
                 dotServers = privateDns.directDotServers || `127.0.0.1:${privateDns.dotBridgePort}#localhost`;
-                dotTlsProfile = ';tls_profile=private_dns';
-            } else {
-                const preset = DNS_DISGUISE_PRESETS[cfg.dns_disguise] || DNS_DISGUISE_PRESETS['dot-cloudflare'];
-                const parsedDot = parseDnsEndpointList(cfg.dns_custom_servers || preset.servers)
-                    .filter((e) => e.kind === 'dot');
-                dotServers = parsedDot.length > 0
-                    ? parsedDot.map((e) => e.netdSpec).join(',')
-                    : '1.1.1.1:853#cloudflare-dns.com,8.8.8.8:853#dns.google';
-                if (cfg.dns_custom_ca_file && fs.existsSync(cfg.dns_custom_ca_file)) {
-                    tlsCfgParts.push(`private_dns.ca=${cfg.dns_custom_ca_file}`, 'private_dns.verify=1');
+                assertLoopbackOnlyDotServers(dotServers);
+                if (privateDns.caPath) {
+                    tlsCfgParts.push(`private_dns.ca=${privateDns.caPath}`, 'private_dns.verify=1');
                     dotTlsProfile = ';tls_profile=private_dns';
                 }
             }
 
             const splitPart = cfg.dns_split_rules ? `;split_dns=${cfg.dns_split_rules}` : '';
             // When using our own proxy-tunnelled private encrypted DNS over a SOCKS5 upstream,
-            // enable socks5_local_dns=1 so netd resolves every domain via libnetd_dot -> nexus-doh!
-            // Keep socks5_local_dns=0 for 'remote-proxy' or when privateDns isn't proxy-tunnelled
-            // (so we never leak host IP via direct DoT!).
+            // enable socks5_local_dns=1 so netd resolves every domain via libnetd_dot -> nexus-doh/proxy-tunnel!
+            // Keep socks5_local_dns=0 for 'remote-proxy' (where libnetd_dot is omitted completely).
             const useSocks5LocalDns = Boolean(
                 privateDns
                 && privateDns.tunnelledViaProxy
                 && cfg.dns_disguise !== 'remote-proxy'
                 && effectiveKind === 'socks5'
+            );
+
+            const pluginLines = [
+                `plugin = tls|${path.join(execPluginsDir, 'libnetd_tls.dylib')}||${tlsCfgParts.join(';')}`
+            ];
+            if (privateDns && dnsPort) {
+                pluginLines.push(
+                    `plugin = dot|${path.join(execPluginsDir, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${dnsPort};timeout_ms=6000;fallback_plain=0;min_ttl=5;max_ttl=300${splitPart}`
+                );
+            }
+            pluginLines.push(
+                `plugin = router|${path.join(execPluginsDir, 'libnetd_router.dylib')}||default=proxy;upstream=${upstreamUri}`,
+                `plugin = fwd_local|${path.join(execPluginsDir, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${proxyPort};mode=mixed;workers=1;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
             );
 
             const iniPath = path.join(profRunDir, 'netd.ini');
@@ -1735,19 +1864,20 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 '',
                 '[plugins]',
                 'async_load = false',
-                `plugin = tls|${path.join(execPluginsDir, 'libnetd_tls.dylib')}||${tlsCfgParts.join(';')}`,
-                `plugin = dot|${path.join(execPluginsDir, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${dnsPort};fallback_plain=0;min_ttl=5;max_ttl=300${splitPart}`,
-                `plugin = router|${path.join(execPluginsDir, 'libnetd_router.dylib')}||default=proxy;upstream=${upstreamUri}`,
-                `plugin = fwd_local|${path.join(execPluginsDir, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${proxyPort};mode=mixed;workers=1;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`,
+                ...pluginLines,
                 ''
             ].join('\n');
             writePrivateFile(iniPath, iniContent);
 
             const netdEnv = {
                 ...process.env,
-                NETD_EGRESS: cfg.egress,
-                NETD_DNS: `127.0.0.1:${dnsPort}`
+                NETD_EGRESS: cfg.egress
             };
+            if (privateDns && dnsPort) {
+                netdEnv.NETD_DNS = `127.0.0.1:${dnsPort}`;
+            } else {
+                delete netdEnv.NETD_DNS;
+            }
             netdChild = spawn(netdExec, ['-f', '-c', iniPath], {
                 cwd: path.dirname(netdExec),
                 env: netdEnv,
@@ -1802,10 +1932,10 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 dohUrl: privateDns?.dohUrl || null,
                 dnsCaPath: privateDns?.caPath || null,
                 dnsDisguise: cfg.dns_disguise,
-                dnsServers: privateDns ? privateDns.serversSummary : dotServers,
+                dnsServers: privateDns ? privateDns.serversSummary : null,
                 dnsMode: privateDns
                     ? (useSocks5LocalDns ? 'xfrpc-private-doh+dot-local' : 'xfrpc-private-doh+dot')
-                    : 'xfrpc-dot',
+                    : 'remote-proxy',
                 udpMode: cfg.udp_mode,
                 udpSupported: effectiveKind === 'socks5' && !blockUdp,
                 tcp2udpPort: tcp2udp?.port || null,
@@ -1815,6 +1945,13 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 close: closeAll
             };
         } catch (err) {
+            if (String(err?.message || '').includes('Fail-closed:')) {
+                try { tcp2udp?.close(); } catch { /* ignore */ }
+                try { netdChild?.kill('SIGKILL'); } catch { /* ignore */ }
+                try { innerRelay?.close(); } catch { /* ignore */ }
+                try { privateDns?.close(); } catch { /* ignore */ }
+                throw err;
+            }
             console.warn(`[netd-bridge] Native netd boot failed (${err?.message || err}); falling back to node-relay.`);
             try { tcp2udp?.close(); } catch { /* ignore */ }
             try { netdChild?.kill('SIGKILL'); } catch { /* ignore */ }

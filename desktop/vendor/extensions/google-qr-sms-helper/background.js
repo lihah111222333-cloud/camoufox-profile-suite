@@ -79,6 +79,14 @@ if (runtimeApi.webRequest && runtimeApi.webRequest.onBeforeSendHeaders) {
       }
 
       // 3. Clear downgraded state on clean service login, continue, restart, or initial challenge navigation without idv_xdevice
+      const refIsCleanSignin =
+        referer.includes("/signin/continue") ||
+        referer.includes("/v3/signin/continue") ||
+        referer.includes("/signin/challenge/continue") ||
+        referer.includes("/v3/signin/challenge/continue") ||
+        referer.includes("/restart") ||
+        referer.includes("/servicelogin");
+
       const isUnDowngradedNav =
         path.includes("/signin/continue") ||
         path.includes("/v3/signin/continue") ||
@@ -94,6 +102,9 @@ if (runtimeApi.webRequest && runtimeApi.webRequest.onBeforeSendHeaders) {
         path.includes("/speedbump") ||
         path.includes("/signin/rejected") ||
         path.includes("/v3/signin/rejected") ||
+        path.includes("/_/bscframe") ||
+        path === "/generate_204" ||
+        refIsCleanSignin ||
         ((path.includes("/challenge/iap") || path.includes("/challenge/selection")) && !hasIdvXdevice && !refHasIdvXdevice);
 
       if (isUnDowngradedNav) {
@@ -184,10 +195,69 @@ if (runtimeApi.webRequest && runtimeApi.webRequest.onBeforeSendHeaders) {
   );
 }
 
+function buildRedirectUrl(curHref) {
+  try {
+    const curObj = new URL(curHref);
+    let cont = curObj.searchParams.get("continue") || "";
+    if (cont && cont.startsWith("https://accounts.google.com/uplevelingstep/")) {
+      cont = cont.replace(/&idv_xdevice=[^&]*/g, "");
+      cont = cont.replace(/([?&])authuser(&|$)/, "$1authuser=0$2");
+      return `${cont}${cont.includes("?") ? "&" : "?"}idv_xdevice=1`;
+    }
+    curObj.pathname = curObj.pathname.replace(/\/qrcode\/?$/, "").replace("/qrcode", "");
+    curObj.searchParams.set("idv_xdevice", "1");
+    return curObj.toString();
+  } catch {
+    const cleaned = curHref.replace("/challenge/iap/qrcode", "/challenge/iap").replace(/&idv_xdevice=[^&]*/g, "");
+    return `${cleaned}${cleaned.includes("?") ? "&" : "?"}idv_xdevice=1`;
+  }
+}
+
+async function runDowngradeOnActiveTab() {
+  const tabs = await new Promise((resolve) => {
+    runtimeApi.tabs.query({ active: true, currentWindow: true }, (res) => resolve(res || []));
+  });
+  const tab = tabs[0];
+  if (!tab || !tab.id || !tab.url || !tab.url.includes("accounts.google.com")) {
+    return { ok: false, error: "Open an accounts.google.com QR challenge tab first." };
+  }
+
+  const execFile = (file) =>
+    new Promise((resolve, reject) => {
+      runtimeApi.tabs.executeScript(tab.id, { file, runAt: "document_idle" }, (res) => {
+        const err = runtimeApi.runtime.lastError;
+        if (err) reject(new Error(err.message));
+        else resolve(res);
+      });
+    });
+
+  await execFile("vendor/jsQR.js");
+  const scanRes = await execFile("content.js");
+  const qrUrl = Array.isArray(scanRes) ? scanRes[0] : null;
+  if (!qrUrl) {
+    return { ok: false, error: "No Google QR code detected on current page." };
+  }
+
+  const res = await handleDowngrade(qrUrl);
+  downgradedTabIds.add(tab.id);
+  const redirectUrl = buildRedirectUrl(tab.url);
+  await new Promise((resolve) => {
+    runtimeApi.tabs.update(tab.id, { url: redirectUrl }, () => resolve());
+  });
+  return { ...res, redirectUrl };
+}
+
 // Handle QR downgrade RPC sequence & tab state messages
 runtimeApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
   const senderTabId = sender?.tab?.id;
+
+  if (msg.action === "downgradeActiveTab") {
+    runDowngradeOnActiveTab()
+      .then((res) => sendResponse(res))
+      .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+    return true;
+  }
 
   if (msg.action === "downgradeQr") {
     handleDowngrade(msg.qrUrl)
@@ -195,7 +265,7 @@ runtimeApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         sendResponse(res);
       })
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
-    return true; // Keep message channel open for async response
+    return true;
   }
 
   if (msg.action === "markDowngraded") {
@@ -286,5 +356,8 @@ async function handleDowngrade(qrUrl) {
   const rid = uuidMatch[0];
 
   const ydResp = await callRpc("YDtwf", [null, rid, dsh, 7, null, tl, false], "%2Fdevicephoneverification%2Fmodacintro");
+  if (!ydResp || !ydResp.includes("[3,null,4]")) {
+    throw new Error("Server did not return [3,null,4] downgrade token");
+  }
   return { ok: true, rid, ydResp, tl };
 }

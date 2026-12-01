@@ -3577,7 +3577,7 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
         }
     }
 
-    // Direct WebGPU GPUSupportedLimits (maxBufferSize & maxComputeWorkgroupSizeX) SKU validation in Rule H
+    // Direct WebGPU GPUSupportedLimits (maxBufferSize, maxTextureDimension2D & maxComputeWorkgroupSizeX) SKU validation in Rule H
     const webgpuLimits =
         telemetry.webgpu?.limits ||
         hw.webgpuLimits ||
@@ -3587,24 +3587,34 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
         let expectedWebgpuLimits = null;
         if (activeAppleSkuName && APPLE_SILICON_SKU_CATALOG[activeAppleSkuName]) {
             const appleSku = APPLE_SILICON_SKU_CATALOG[activeAppleSkuName];
+            // Stock Gecko/Camoufox wgpu Metal backend caps Apple Silicon maxBufferSize at 2147483644 (0x7ffffffc)
+            // or 2147483648 (2 GiB), and reports maxTextureDimension2D as 32767 (Apple9/Apple10) or 16384 (Apple7/Apple8).
             expectedWebgpuLimits =
                 appleSku.tier === 'base'
-                    ? { maxBufferSize: 2147483648, maxComputeWorkgroupSizeX: 1024 }
-                    : { maxBufferSize: 4294967296, maxComputeWorkgroupSizeX: 1024 };
+                    ? {
+                          allowedMaxBufferSizes: [2147483644, 2147483648],
+                          allowedMaxTexture2D: [16384, 32767],
+                          maxComputeWorkgroupSizeX: 1024
+                      }
+                    : {
+                          allowedMaxBufferSizes: [2147483644, 2147483648, 4294967296],
+                          allowedMaxTexture2D: [16384, 32767],
+                          maxComputeWorkgroupSizeX: 1024
+                      };
         } else if (
             /(?:HD|UHD)\s+Graphics(?:\s+(?:4\d\d|5\d\d|6\d\d|7[37]0))?\b|Iris(?:\(TM\))?\s+(?:Pro|Plus|Graphics\s+(?:540|550|6100)|OpenGL)/i.test(
                 renderer
             )
         ) {
-            expectedWebgpuLimits = { maxBufferSize: 1073741824, maxComputeWorkgroupSizeX: 512 };
+            expectedWebgpuLimits = { allowedMaxBufferSizes: [1073741824], maxComputeWorkgroupSizeX: 512 };
         } else if (
             /RTX\s*(?:4090|4080|3500\s*Ada|4000\s*Ada|5000\s*Ada)|RTX\s*(?:4070|3090|3080)(?!.*\b(?:Laptop|Mobile|Max-Q)\b)|RTX\s*4060\s*Ti(?!.*\b(?:Laptop|Mobile|Max-Q)\b)|Radeon\s+RX\s+(?:7900|7800|7700|7600|6950|6900|6800|6750|6700)(?!\s*[MS]\b)(?!.*\b(?:Laptop|Mobile)\b)|Radeon\s+Pro\s+(?:W6800X|W6900X|Vega\s+II)|Arc\(TM\)\s+A[57]\d0/i.test(
                 renderer
             )
         ) {
-            expectedWebgpuLimits = { maxBufferSize: 4294967296, maxComputeWorkgroupSizeX: 1024 };
+            expectedWebgpuLimits = { allowedMaxBufferSizes: [4294967296], maxComputeWorkgroupSizeX: 1024 };
         } else if (pcGpuSku || intelMacSku || snapdragonSku) {
-            expectedWebgpuLimits = { maxBufferSize: 2147483648, maxComputeWorkgroupSizeX: 1024 };
+            expectedWebgpuLimits = { allowedMaxBufferSizes: [2147483648], maxComputeWorkgroupSizeX: 1024 };
         }
 
         if (expectedWebgpuLimits) {
@@ -3614,9 +3624,21 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
                 webgpuLimits.maxBufferSize !== null
             ) {
                 const maxBuf = Number(webgpuLimits.maxBufferSize);
-                if (maxBuf !== expectedWebgpuLimits.maxBufferSize) {
+                if (!expectedWebgpuLimits.allowedMaxBufferSizes.includes(maxBuf)) {
                     issues.push(
-                        `WebGPU maxBufferSize mismatch: reported ${maxBuf} contradicts GPU SKU "${skuLabel}" hardware specification (expected ${expectedWebgpuLimits.maxBufferSize})`
+                        `WebGPU maxBufferSize mismatch: reported ${maxBuf} contradicts GPU SKU "${skuLabel}" hardware specification (expected one of [${expectedWebgpuLimits.allowedMaxBufferSizes.join(', ')}])`
+                    );
+                }
+            }
+            if (
+                Array.isArray(expectedWebgpuLimits.allowedMaxTexture2D) &&
+                webgpuLimits.maxTextureDimension2D !== undefined &&
+                webgpuLimits.maxTextureDimension2D !== null
+            ) {
+                const maxTex2d = Number(webgpuLimits.maxTextureDimension2D);
+                if (!expectedWebgpuLimits.allowedMaxTexture2D.includes(maxTex2d)) {
+                    issues.push(
+                        `WebGPU maxTextureDimension2D mismatch: reported ${maxTex2d} contradicts GPU SKU "${skuLabel}" hardware specification (expected one of [${expectedWebgpuLimits.allowedMaxTexture2D.join(', ')}])`
                     );
                 }
             }

@@ -1812,8 +1812,8 @@ export function resolveDeterministicDeviceProfile(profileId = 'camoufox-profile-
             orientationPortrait: preset.screen.height > preset.screen.width,
             colorBitsAtLeast8: true,
             colorGamutSrgb: true,
-            colorGamutP3: normOs === 'macos',
-            dynamicRangeHigh: normOs === 'macos',
+            colorGamutP3: false,
+            dynamicRangeHigh: false,
             pointerFine: true,
             pointerCoarse: (preset.maxTouchPoints ?? 0) > 0,
             hoverSupported: true

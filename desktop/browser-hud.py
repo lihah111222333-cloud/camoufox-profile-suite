@@ -119,8 +119,12 @@ class HudController(Foundation.NSObject):
         self.translate_busy = False
         self.translate_flash_until = 0.0
         self.translate_flash_text = ""
+        self.qr_busy = False
+        self.qr_flash_until = 0.0
+        self.qr_flash_text = ""
         self.panel = None
         self.translate_btn = None
+        self.qr_btn = None
         self.totp_btn = None
         self.status_lbl = None
         self._build_panel()
@@ -186,6 +190,10 @@ class HudController(Foundation.NSObject):
         if self.rpc_port > 0 and self.profile_id:
             self.translate_btn = self._make_btn("🌐 译中文", x, 6, 76, 26, "onTranslateZh:", (0.11, 0.45, 0.86, 0.94))
             controls.append(self.translate_btn)
+            x += 82
+
+            self.qr_btn = self._make_btn("📲 转短信", x, 6, 76, 26, "onQrToSms:", (0.52, 0.28, 0.86, 0.94))
+            controls.append(self.qr_btn)
             x += 82
 
         if self.email:
@@ -276,8 +284,21 @@ class HudController(Foundation.NSObject):
         self._set_btn_text(self.translate_btn, "🌐 译中文", (1.0, 1.0, 1.0, 0.96), 11.5, False)
 
     @objc.python_method
+    def _refresh_qr_btn(self):
+        if not self.qr_btn:
+            return
+        if self.qr_busy:
+            self._set_btn_text(self.qr_btn, "⏳ 处理中", (0.96, 0.92, 0.55, 1.0), 11.2, False)
+            return
+        if time.time() < self.qr_flash_until and self.qr_flash_text:
+            self._set_btn_text(self.qr_btn, self.qr_flash_text, (0.68, 0.99, 0.85, 1.0), 11.2, False)
+            return
+        self._set_btn_text(self.qr_btn, "📲 转短信", (1.0, 1.0, 1.0, 0.96), 11.5, False)
+
+    @objc.python_method
     def _refresh_totp(self):
         self._refresh_translate_btn()
+        self._refresh_qr_btn()
         if not self.totp_btn:
             return
         if time.time() < self.flash_until and self.flash_text:
@@ -336,6 +357,52 @@ class HudController(Foundation.NSObject):
             except Exception:
                 label = "⚠ 翻译失败"
             self.performSelectorOnMainThread_withObject_waitUntilDone_("onFinishTranslate:", label, False)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def onFinishQrToSms_(self, label):
+        self.qr_busy = False
+        self.qr_flash_text = str(label or "✓ 已转短信")
+        self.qr_flash_until = time.time() + 2.2
+        self._refresh_qr_btn()
+
+    def onQrToSms_(self, _sender):
+        if self.qr_busy or self.rpc_port <= 0 or not self.profile_id:
+            return
+        self.qr_busy = True
+        self._refresh_qr_btn()
+        port = self.rpc_port
+        prof_id = self.profile_id
+
+        def worker():
+            label = "✓ 已转短信"
+            try:
+                url = f"http://127.0.0.1:{port}/rpc"
+                body = json.dumps({
+                    "method": "profile.downgradeGoogleQr",
+                    "params": {"profileId": prof_id},
+                }).encode("utf-8")
+                req = urllib.request.Request(
+                    url,
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=22) as resp:
+                    res_json = json.loads(resp.read().decode("utf-8"))
+                    result = res_json.get("result") or {}
+                    if result.get("ok"):
+                        label = "✓ 已转短信"
+                    elif result.get("code") == "qr_not_found" or result.get("code") == "no_qr_page":
+                        label = "⚠ 无二维码"
+                    else:
+                        label = "⚠ 转换失败"
+            except Exception:
+                label = "⚠ 转换失败"
+            self.performSelectorOnMainThread_withObject_waitUntilDone_("onFinishQrToSms:", label, False)
 
         threading.Thread(target=worker, daemon=True).start()
 

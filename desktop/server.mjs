@@ -3,6 +3,7 @@
 // Connects the adapted Fury + Donut-inspired Web/Desktop UI to Camoufox Profile Suite.
 
 import crypto from 'node:crypto';
+import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -11,6 +12,8 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { pipeline } from 'node:stream';
@@ -111,6 +114,7 @@ import {
     normalizeNetworkConfig,
     startProfileNetworkEngine
 } from './netd-bridge.mjs';
+import { startLocalProxyRelay } from './proxy-relay.mjs';
 import {
     addActiveDockStackItem,
     cleanActiveDockStack,
@@ -743,7 +747,7 @@ function buildSanitizedDesktopBrowserEnv(extraEnv = {}, { timezone, posixLocale 
     return clean;
 }
 
-function buildProxyPrefsObject(effective) {
+function buildProxyPrefsObject(effective, { ipv4Only = false } = {}) {
     const p = {};
     if (effective && effective.host && effective.port && effective.kind !== 'wireguard') {
         p['network.proxy.type'] = 1;
@@ -753,9 +757,10 @@ function buildProxyPrefsObject(effective) {
         p['network.proxy.no_proxies_on'] = 'localhost, .localhost, 127.0.0.1, 127.0.0.0/8, [::1], ::1';
         p['network.proxy.allow_hijacking_localhost'] = false;
         p['network.proxy.failover_direct'] = false;
-        // Keep IPv6 DNS/socket enabled so literal [::1] and Happy-Eyeballs localhost -> [::1] OAuth listeners work;
-        // all non-loopback IPv4 & IPv6 traffic remains strictly locked to 127.0.0.1:<relay.port> (failover_direct=false).
-        p['network.dns.disableIPv6'] = false;
+        // When upstream proxy exit is IPv4-only, disable IPv6 DNS/ICE dual-stack sockets so Firefox nICEr
+        // emits a single .local host candidate and completes SOCKS5 UDP STUN srflx gathering cleanly
+        // (loopback http://localhost:<port> and http://127.0.0.1:<port> OAuth callbacks remain intact).
+        p['network.dns.disableIPv6'] = Boolean(ipv4Only);
         p['network.trr.mode'] = 5;
         p['network.http.http3.enable'] = false;
         // Raise backup-socket retry timeout from Firefox's 250ms LAN default to 3000ms over proxies
@@ -869,6 +874,266 @@ function isVerifiedPublicExitIpv4(proxy) {
         return false;
     }
     return true;
+}
+
+function isVerifiedPublicExitIpv6(proxy) {
+    for (const candidate of [proxy?.last_ipv6, proxy?.last_ip]) {
+        const ip = String(candidate || '').trim();
+        if (ip && net.isIP(ip) === 6 && !isLocalOrPrivateTarget(ip).isLocalOrPrivate) {
+            return true;
+        }
+    }
+    return false;
+}
+
+let cachedMacEphemeralPortCheck = null;
+let loggedMacEphemeralPortWarning = false;
+
+export function checkMacOsEphemeralPortRange({ forceRefresh = false } = {}) {
+    if (cachedMacEphemeralPortCheck && !forceRefresh) {
+        return cachedMacEphemeralPortCheck;
+    }
+    if (process.platform !== 'darwin') {
+        cachedMacEphemeralPortCheck = {
+            supported: false,
+            platform: process.platform,
+            first: null,
+            last: null,
+            expectedMin: 49152,
+            expectedMax: 65535,
+            healthy: true,
+            warning: null,
+            remediationCommand: null
+        };
+        return cachedMacEphemeralPortCheck;
+    }
+    const remediationCommand = 'sudo sysctl -w net.inet.ip.portrange.first=49152';
+    try {
+        const raw = execFileSync('/usr/sbin/sysctl', ['-n', 'net.inet.ip.portrange.first', 'net.inet.ip.portrange.last'], {
+            encoding: 'utf8',
+            timeout: 1500,
+            stdio: ['ignore', 'pipe', 'ignore']
+        });
+        const nums = String(raw || '')
+            .trim()
+            .split(/\s+/)
+            .map((x) => Number.parseInt(x, 10));
+        const first = Number.isInteger(nums[0]) ? nums[0] : null;
+        const last = Number.isInteger(nums[1]) ? nums[1] : null;
+        const healthy = first !== null && last !== null && first >= 49152 && last <= 65535;
+        const warning = !healthy && first !== null
+            ? `Host macOS net.inet.ip.portrange.first=${first} (stock macOS default is 49152); WebRTC local UDP host ports may fall below 49152. Restore via: ${remediationCommand}`
+            : null;
+        cachedMacEphemeralPortCheck = {
+            supported: true,
+            platform: 'darwin',
+            first,
+            last,
+            expectedMin: 49152,
+            expectedMax: 65535,
+            healthy,
+            warning,
+            remediationCommand
+        };
+        if (warning && !loggedMacEphemeralPortWarning) {
+            loggedMacEphemeralPortWarning = true;
+            console.warn(`[Camoufox Studio] [WARN] ${warning}`);
+        }
+        return cachedMacEphemeralPortCheck;
+    } catch {
+        cachedMacEphemeralPortCheck = {
+            supported: false,
+            platform: 'darwin',
+            first: null,
+            last: null,
+            expectedMin: 49152,
+            expectedMax: 65535,
+            healthy: true,
+            warning: null,
+            remediationCommand
+        };
+        return cachedMacEphemeralPortCheck;
+    }
+}
+
+const socks5UdpStunCache = new Map();
+const SOCKS5_UDP_STUN_CACHE_TTL_MS = 5 * 60 * 1000;
+
+function parseStunMappedIpv4(pkt, txId) {
+    if (!Buffer.isBuffer(pkt) || pkt.length < 20) return null;
+    const msgType = pkt.readUInt16BE(0);
+    const msgLen = pkt.readUInt16BE(2);
+    const cookie = pkt.readUInt32BE(4);
+    // Binding Success Response = 0x0101, RFC 5389 magic cookie = 0x2112A442
+    if (msgType !== 0x0101 || cookie !== 0x2112a442) return null;
+    if (!pkt.subarray(8, 20).equals(txId)) return null;
+    const end = Math.min(pkt.length, 20 + msgLen);
+    let off = 20;
+    let fallbackMapped = null;
+    while (off + 4 <= end) {
+        const attrType = pkt.readUInt16BE(off);
+        const attrLen = pkt.readUInt16BE(off + 2);
+        const valStart = off + 4;
+        if (valStart + attrLen > end) break;
+        if (attrLen >= 8) {
+            const family = pkt[valStart + 1];
+            if (family === 0x01) {
+                // RFC 5389 XOR-MAPPED-ADDRESS (0x0020) and Google STUN draft XOR-MAPPED-ADDRESS (0x8020)
+                if (attrType === 0x0020 || attrType === 0x8020) {
+                    const a = pkt[valStart + 4] ^ 0x21;
+                    const b = pkt[valStart + 5] ^ 0x12;
+                    const c = pkt[valStart + 6] ^ 0xa4;
+                    const d = pkt[valStart + 7] ^ 0x42;
+                    return `${a}.${b}.${c}.${d}`;
+                }
+                if (attrType === 0x0001) {
+                    fallbackMapped = `${pkt[valStart + 4]}.${pkt[valStart + 5]}.${pkt[valStart + 6]}.${pkt[valStart + 7]}`;
+                }
+            }
+        }
+        off = valStart + ((attrLen + 3) & ~3);
+    }
+    return fallbackMapped;
+}
+
+async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 2500) {
+    if (!proxy || !proxy.host || !proxy.port) return null;
+    if (String(proxy.kind || 'socks5').toLowerCase() !== 'socks5') return null;
+
+    const cacheKey = `${proxy.host}:${proxy.port}:${proxy.username || ''}`;
+    const cached = socks5UdpStunCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < SOCKS5_UDP_STUN_CACHE_TTL_MS) {
+        return cached.udpExitIpv4;
+    }
+
+    let tempRelay = null;
+    try {
+        tempRelay = await startLocalProxyRelay(proxy, { blockUdp: false });
+        if (!tempRelay || tempRelay.kind !== 'socks5') {
+            try { tempRelay?.close(); } catch {}
+            return null;
+        }
+    } catch {
+        return null;
+    }
+
+    const udpExitIpv4 = await new Promise((resolve) => {
+        let settled = false;
+        let ctrl = null;
+        let udp = null;
+        const finish = (ip) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { udp?.close(); } catch {}
+            try { ctrl?.destroy(); } catch {}
+            try { tempRelay?.close(); } catch {}
+            resolve(ip);
+        };
+        const timer = setTimeout(() => finish(null), timeoutMs);
+        timer.unref?.();
+
+        try {
+            ctrl = net.createConnection({ host: tempRelay.host, port: tempRelay.port, noDelay: true });
+            let stage = 0;
+            let rx = Buffer.alloc(0);
+            ctrl.on('connect', () => {
+                ctrl.write(Buffer.from([0x05, 0x01, 0x00]));
+            });
+            ctrl.on('data', (chunk) => {
+                rx = Buffer.concat([rx, chunk]);
+                if (stage === 0) {
+                    if (rx.length < 2) return;
+                    if (rx[0] !== 0x05 || rx[1] !== 0x00) {
+                        finish(null);
+                        return;
+                    }
+                    rx = rx.subarray(2);
+                    stage = 1;
+                    ctrl.write(Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                }
+                if (stage === 1) {
+                    if (rx.length < 10) return;
+                    if (rx[0] !== 0x05 || rx[1] !== 0x00 || rx[3] !== 0x01) {
+                        finish(null);
+                        return;
+                    }
+                    const udpPort = rx.readUInt16BE(8);
+                    rx = rx.subarray(10);
+                    stage = 2;
+                    if (!udpPort) {
+                        finish(null);
+                        return;
+                    }
+                    const txId = crypto.randomBytes(12);
+                    const stunReq = Buffer.alloc(20);
+                    stunReq.writeUInt16BE(0x0001, 0);
+                    stunReq.writeUInt16BE(0x0000, 2);
+                    stunReq.writeUInt32BE(0x2112a442, 4);
+                    txId.copy(stunReq, 8);
+                    // Send RFC 1928 ATYP=0x03 domain header (stun.l.google.com:19302) matching Firefox nICEr
+                    const dom = Buffer.from('stun.l.google.com', 'utf8');
+                    const hdrDom = Buffer.concat([
+                        Buffer.from([0x00, 0x00, 0x00, 0x03, dom.length]),
+                        dom,
+                        Buffer.from([(19302 >> 8) & 0xff, 19302 & 0xff])
+                    ]);
+                    const pktDom = Buffer.concat([hdrDom, stunReq]);
+                    udp = dgram.createSocket('udp4');
+                    udp.on('error', () => finish(null));
+                    udp.on('message', (msg) => {
+                        if (msg.length < 24 || msg[2] !== 0x00) return;
+                        const rAtyp = msg[3];
+                        const hdrLen = rAtyp === 0x01 ? 10 : rAtyp === 0x04 ? 22 : rAtyp === 0x03 ? (5 + msg[4] + 2) : 0;
+                        if (!hdrLen || msg.length < hdrLen + 20) return;
+                        const mappedIp = parseStunMappedIpv4(msg.subarray(hdrLen), txId);
+                        if (mappedIp && net.isIP(mappedIp) === 4) {
+                            finish(mappedIp);
+                        }
+                    });
+                    udp.send(pktDom, udpPort, '127.0.0.1');
+                    const retryTimer = setTimeout(() => {
+                        if (!settled && udp) {
+                            try { udp.send(pktDom, udpPort, '127.0.0.1'); } catch {}
+                        }
+                    }, 800);
+                    retryTimer.unref?.();
+                }
+            });
+            ctrl.on('error', () => finish(null));
+            ctrl.on('close', () => { if (stage !== 2) finish(null); });
+        } catch {
+            finish(null);
+        }
+    });
+
+    if (udpExitIpv4) {
+        if (socks5UdpStunCache.size > 256) socks5UdpStunCache.clear();
+        socks5UdpStunCache.set(cacheKey, { udpExitIpv4, ts: Date.now() });
+    }
+    return udpExitIpv4;
+}
+
+export async function resolveEffectiveNetworkConfigForProxy(proxy, rawNetworkConfig = {}) {
+    const normalized = normalizeNetworkConfig(rawNetworkConfig);
+    if (
+        normalized.udp_mode === 'socks5-udp' &&
+        isVerifiedPublicExitIpv4(proxy) &&
+        String(proxy?.kind || 'socks5').toLowerCase() === 'socks5'
+    ) {
+        const expectedIpv4 = String(proxy.last_ip).trim();
+        const udpExitIpv4 = await probeSocks5UdpStunExitIpv4(proxy, 2500);
+        if (udpExitIpv4 && udpExitIpv4 !== expectedIpv4) {
+            console.warn(
+                `[Camoufox Studio] Multi-hop SOCKS5 UDP STUN exit IP (${udpExitIpv4}) !== verified TCP exit IP (${expectedIpv4}); auto-downgrading session udp_mode to "block-udp" to prevent WebRTC srflx mismatch.`
+            );
+            return {
+                ...rawNetworkConfig,
+                udp_mode: 'block-udp'
+            };
+        }
+    }
+    return rawNetworkConfig;
 }
 
 const TRANSPARENT_1X1_GIF = Buffer.from('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7', 'base64');
@@ -1278,7 +1543,13 @@ function buildSanitizedTelemetryFulfillment(urlStr, resourceType = '', reqOrigin
     };
 }
 
-async function handleSanitizedTelemetryRoute(route, req, telemetryMatch, { profileId, geoLocale, trafficRecorder = null, initiatorUrl = null } = {}) {
+async function handleSanitizedTelemetryRoute(route, req, telemetryMatch, {
+    profileId,
+    geoLocale,
+    trafficRecorder = null,
+    initiatorUrl = null,
+    allowGoogleUaSpoof = false
+} = {}) {
     const { kind } = telemetryMatch;
     const reqHeaders = req.headers();
 
@@ -1298,7 +1569,9 @@ async function handleSanitizedTelemetryRoute(route, req, telemetryMatch, { profi
         { profileId, geoLocale, reqHeaders }
     );
 
-    const googleSpoofUa = getGoogleVerificationSpoofUa(sanitizedUrl || rawUrl, reqHeaders, initiatorUrl);
+    const googleSpoofUa = allowGoogleUaSpoof
+        ? getGoogleVerificationSpoofUa(sanitizedUrl || rawUrl, reqHeaders, initiatorUrl)
+        : null;
 
     // Continue ALL matched telemetry/analytics requests natively through Firefox Necko + NSS TLS + SOCKS5/HTTP proxy
     // (never fake via local route.fulfill(), which erases PerformanceResourceTiming entries, drops authenticated
@@ -1577,7 +1850,8 @@ export function getGoogleVerificationSpoofUa(rawUrl, headersOrReferer = null, in
         return null;
     }
 
-    // 关键防御：任何登录继续 (signin/continue)、重启 (restart)、服务登录 (servicelogin)、标识符、风控拦截 (speedbump) 或完成回调页面，
+    // 关键防御：任何登录继续 (signin/continue)、重启 (restart)、服务登录 (servicelogin)、标识符、风控拦截 (speedbump)、已完成回调页面或 /_/bscframe /generate_204，
+    // 或者发起方页面 (refLower) 本身位于 /signin/continue、/servicelogin、/restart 等主登录流时，
     // 必须 100% 保持桌面 Desktop Mac UA！严禁伪装 iPad Mini！
     // 否则 Google 会话令牌交换检测到 UA 突变为移动端直接判定会话劫持并触发 500 (Server Error)!!1 崩溃！
     const isCleanSigninEndpoint =
@@ -1594,9 +1868,21 @@ export function getGoogleVerificationSpoofUa(rawUrl, headersOrReferer = null, in
         path.includes('/checkcookie') ||
         path.includes('/speedbump') ||
         path.includes('/signin/rejected') ||
-        path.includes('/v3/signin/rejected');
+        path.includes('/v3/signin/rejected') ||
+        path.includes('/_/bscframe') ||
+        path === '/generate_204';
 
-    if (isCleanSigninEndpoint) {
+    const refIsCleanSigninPage =
+        refLower.includes('/signin/continue') ||
+        refLower.includes('/v3/signin/continue') ||
+        refLower.includes('/signin/challenge/continue') ||
+        refLower.includes('/v3/signin/challenge/continue') ||
+        refLower.includes('/restart') ||
+        refLower.includes('/servicelogin') ||
+        refLower.includes('/signin/v2/identifier') ||
+        refLower.includes('/v3/signin/identifier');
+
+    if (isCleanSigninEndpoint || refIsCleanSigninPage) {
         return null;
     }
 
@@ -1673,1058 +1959,500 @@ export function getGoogleVerificationSpoofUa(rawUrl, headersOrReferer = null, in
     return null;
 }
 
-async function attachGoogleVerificationDualFallback(pwContext, { geoLocale = null } = {}) {
-    if (!pwContext) return;
+let cachedJsQrFn = undefined;
 
-    const proxyCountry = geoLocale?.resolvedCountry || geoLocale?.hintCountry || 'JP';
+function getNodeJsQrDecoder() {
+    if (cachedJsQrFn !== undefined) return cachedJsQrFn;
     try {
-        await pwContext.addInitScript(`
-            if (typeof window !== 'undefined') {
-                window.__camoufox_proxy_country__ = ${JSON.stringify(proxyCountry)};
+        const req = createRequire(import.meta.url);
+        const mod = req('./vendor/extensions/google-qr-sms-helper/vendor/jsQR.js');
+        cachedJsQrFn = typeof mod === 'function' ? mod : (typeof mod?.default === 'function' ? mod.default : null);
+    } catch {
+        cachedJsQrFn = null;
+    }
+    return cachedJsQrFn;
+}
+
+function decodePngToRgba(pngBuf) {
+    if (!Buffer.isBuffer(pngBuf) || pngBuf.length < 33) return null;
+    const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    if (!pngBuf.subarray(0, 8).equals(PNG_SIG)) return null;
+
+    let offset = 8;
+    let width = 0;
+    let height = 0;
+    let bitDepth = 0;
+    let colorType = 0;
+    let interlace = 0;
+    let palette = null;
+    let trns = null;
+    const idatChunks = [];
+
+    while (offset + 8 <= pngBuf.length) {
+        const chunkLen = pngBuf.readUInt32BE(offset);
+        const chunkType = pngBuf.toString('ascii', offset + 4, offset + 8);
+        const dataStart = offset + 8;
+        const dataEnd = dataStart + chunkLen;
+        if (dataEnd + 4 > pngBuf.length) break;
+
+        if (chunkType === 'IHDR' && chunkLen >= 13) {
+            width = pngBuf.readUInt32BE(dataStart);
+            height = pngBuf.readUInt32BE(dataStart + 4);
+            bitDepth = pngBuf[dataStart + 8];
+            colorType = pngBuf[dataStart + 9];
+            interlace = pngBuf[dataStart + 12];
+        } else if (chunkType === 'PLTE') {
+            palette = pngBuf.subarray(dataStart, dataEnd);
+        } else if (chunkType === 'tRNS') {
+            trns = pngBuf.subarray(dataStart, dataEnd);
+        } else if (chunkType === 'IDAT') {
+            idatChunks.push(pngBuf.subarray(dataStart, dataEnd));
+        } else if (chunkType === 'IEND') {
+            break;
+        }
+        offset = dataEnd + 4;
+    }
+
+    if (!width || !height || bitDepth !== 8 || interlace !== 0 || idatChunks.length === 0) {
+        return null;
+    }
+
+    const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : (colorType === 0 || colorType === 3) ? 1 : 0;
+    if (!channels) return null;
+
+    const bpp = channels;
+    const stride = width * bpp;
+    let inflated;
+    try {
+        inflated = zlib.inflateSync(Buffer.concat(idatChunks));
+    } catch {
+        return null;
+    }
+    if (inflated.length < height * (1 + stride)) return null;
+
+    const rawPixels = new Uint8Array(width * height * bpp);
+    const paethPredictor = (a, b, c) => {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        if (pa <= pb && pa <= pc) return a;
+        return pb <= pc ? b : c;
+    };
+
+    for (let y = 0; y < height; y++) {
+        const rowStart = y * (1 + stride);
+        const filter = inflated[rowStart];
+        const dstRow = y * stride;
+        const prevRow = (y - 1) * stride;
+
+        for (let x = 0; x < stride; x++) {
+            const raw = inflated[rowStart + 1 + x];
+            const left = x >= bpp ? rawPixels[dstRow + x - bpp] : 0;
+            const up = y > 0 ? rawPixels[prevRow + x] : 0;
+            const upLeft = y > 0 && x >= bpp ? rawPixels[prevRow + x - bpp] : 0;
+
+            let val = raw;
+            if (filter === 1) val = (raw + left) & 0xff;
+            else if (filter === 2) val = (raw + up) & 0xff;
+            else if (filter === 3) val = (raw + ((left + up) >> 1)) & 0xff;
+            else if (filter === 4) val = (raw + paethPredictor(left, up, upLeft)) & 0xff;
+            rawPixels[dstRow + x] = val;
+        }
+    }
+
+    const rgba = new Uint8ClampedArray(width * height * 4);
+    if (colorType === 6) {
+        rgba.set(rawPixels);
+    } else if (colorType === 2) {
+        for (let i = 0, j = 0; i < rawPixels.length; i += 3, j += 4) {
+            rgba[j] = rawPixels[i];
+            rgba[j + 1] = rawPixels[i + 1];
+            rgba[j + 2] = rawPixels[i + 2];
+            rgba[j + 3] = 255;
+        }
+    } else if (colorType === 0) {
+        for (let i = 0, j = 0; i < rawPixels.length; i += 1, j += 4) {
+            const g = rawPixels[i];
+            rgba[j] = g;
+            rgba[j + 1] = g;
+            rgba[j + 2] = g;
+            rgba[j + 3] = 255;
+        }
+    } else if (colorType === 4) {
+        for (let i = 0, j = 0; i < rawPixels.length; i += 2, j += 4) {
+            const g = rawPixels[i];
+            rgba[j] = g;
+            rgba[j + 1] = g;
+            rgba[j + 2] = g;
+            rgba[j + 3] = rawPixels[i + 1];
+        }
+    } else if (colorType === 3 && palette) {
+        for (let i = 0, j = 0; i < rawPixels.length; i += 1, j += 4) {
+            const idx = rawPixels[i] * 3;
+            rgba[j] = palette[idx] ?? 0;
+            rgba[j + 1] = palette[idx + 1] ?? 0;
+            rgba[j + 2] = palette[idx + 2] ?? 0;
+            rgba[j + 3] = trns && rawPixels[i] < trns.length ? trns[rawPixels[i]] : 255;
+        }
+    } else {
+        return null;
+    }
+
+    return { width, height, data: rgba };
+}
+
+function decodeQrFromPngBuffer(pngBuf) {
+    const jsqr = getNodeJsQrDecoder();
+    if (!jsqr) return null;
+    const decoded = decodePngToRgba(pngBuf);
+    if (!decoded) return null;
+
+    const fullHit = jsqr(decoded.data, decoded.width, decoded.height, { inversionAttempts: 'attemptBoth' });
+    if (fullHit?.data) return fullHit.data;
+
+    // On Retina 2x screenshots (>1800px wide), try a 2x downsampled pass so dense QR modules decode fast & reliably
+    if (decoded.width >= 1400 && decoded.height >= 900) {
+        const hw = Math.floor(decoded.width / 2);
+        const hh = Math.floor(decoded.height / 2);
+        const half = new Uint8ClampedArray(hw * hh * 4);
+        for (let y = 0; y < hh; y++) {
+            const srcRow = y * 2 * decoded.width * 4;
+            const dstRow = y * hw * 4;
+            for (let x = 0; x < hw; x++) {
+                const s = srcRow + x * 2 * 4;
+                const d = dstRow + x * 4;
+                half[d] = decoded.data[s];
+                half[d + 1] = decoded.data[s + 1];
+                half[d + 2] = decoded.data[s + 2];
+                half[d + 3] = decoded.data[s + 3];
             }
-        `);
-    } catch {}
+        }
+        const halfHit = jsqr(half, hw, hh, { inversionAttempts: 'attemptBoth' });
+        if (halfHit?.data) return halfHit.data;
+    }
+    return null;
+}
 
-    // 1. 暴露 Node 侧短链接解析能力，确保即使受限也能解析 g.co/verify
+function shouldClearGoogleQrDowngradeForUrl(rawUrl) {
+    if (!rawUrl || rawUrl.startsWith('about:')) return false;
+    let u;
     try {
-        await pwContext.exposeFunction('__camoufox_resolve_qr_target__', async (qrUrl) => {
-            if (!qrUrl || typeof qrUrl !== 'string') return null;
+        u = new URL(rawUrl);
+    } catch {
+        return true;
+    }
+    const host = u.hostname.toLowerCase();
+    if (!host.includes('accounts.google.com')) return true;
+    const p = u.pathname.toLowerCase();
+    return (
+        p.includes('/qrcode') ||
+        p.includes('/signin/continue') ||
+        p.includes('/v3/signin/continue') ||
+        p.includes('/signin/challenge/continue') ||
+        p.includes('/v3/signin/challenge/continue') ||
+        p.includes('/restart') ||
+        p.includes('/v3/signin/restart') ||
+        p.includes('/servicelogin') ||
+        p.includes('/v3/signin/servicelogin') ||
+        p.includes('/signin/v2/identifier') ||
+        p.includes('/v3/signin/identifier') ||
+        p.includes('/speedbump')
+    );
+}
+
+function wireQrDowngradePageLifecycle(page, downgradedPages) {
+    if (!page || !downgradedPages) return;
+    try {
+        page.on('framenavigated', (frame) => {
             try {
-                if (qrUrl.includes('g.co/verify/')) {
-                    const resp = await fetch(qrUrl, {
-                        headers: { 'User-Agent': GOOGLE_VERIF_IPHONE_UA }
-                    });
-                    if (resp.url && resp.url.includes('devicephoneverification/begin')) {
-                        return resp.url;
-                    }
-                    const text = await resp.text();
-                    const m = text.match(/devicephoneverification\/begin\?[^"'\s<>]+/);
-                    if (m) {
-                        return (
-                            'https://accounts.google.com/' +
-                            m[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&').replace(/&quot;.*$/, '')
-                        );
-                    }
+                if (frame !== page.mainFrame()) return;
+                const navUrl = frame.url() || '';
+                if (shouldClearGoogleQrDowngradeForUrl(navUrl)) {
+                    downgradedPages.delete(page);
                 }
-            } catch {
-                // ignore
-            }
-            return qrUrl;
+            } catch {}
+        });
+        page.on('close', () => {
+            try { downgradedPages.delete(page); } catch {}
         });
     } catch {}
+}
 
-    // 2. 注入动态 Navigator User-Agent 伪装 (/devicephoneverification/ -> iPhone UA, /uplevelingstep/ & idv_xdevice=1 -> iPad Mini UA)
-    await pwContext.addInitScript(() => {
-        try {
-            const IPAD_MINI_UA =
-                'Mozilla/5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1';
-            const IPHONE_UA =
-                'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
-
-            const getSpoofConfig = () => {
-                const path = String(window.location.pathname || '').toLowerCase();
-                const search = String(window.location.search || '').toLowerCase();
-                if (path.includes('/qrcode')) {
-                    return null;
-                }
-                if (path.includes('/devicephoneverification/')) {
-                    return { ua: IPHONE_UA, platform: 'iPhone' };
-                }
-                const params = new URLSearchParams(window.location.search || '');
-                const hasIdvXdevice =
-                    params.get('idv_xdevice') === '1' ||
-                    search.includes('idv_xdevice=1') ||
-                    search.includes('idv_xdevice%3d1');
-
-                let isDowngradedSession = false;
-                try {
-                    isDowngradedSession = sessionStorage.getItem('camoufox_qr_downgraded') === '1';
-                } catch {}
-
-                const isUpleveling = path.includes('/uplevelingstep/') || path.includes('/idvuplevelingui/');
-                if (
-                    (isUpleveling && (hasIdvXdevice || isDowngradedSession)) ||
-                    (hasIdvXdevice && (path.includes('/challenge/iap') || !path.includes('/servicelogin')))
-                ) {
-                    return { ua: IPAD_MINI_UA, platform: 'iPad' };
-                }
-                return null;
-            };
-
-            const origUaDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'userAgent');
-            const origAppVerDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'appVersion');
-            const origPlatformDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'platform');
-            const origVendorDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'vendor');
-            const origTouchDesc = Object.getOwnPropertyDescriptor(Navigator.prototype, 'maxTouchPoints');
-
-            Object.defineProperty(Navigator.prototype, 'userAgent', {
-                get: function () {
-                    const cfg = getSpoofConfig();
-                    if (cfg) return cfg.ua;
-                    return origUaDesc?.get ? origUaDesc.get.call(this) : 'Mozilla/5.0';
-                },
-                configurable: true
-            });
-            Object.defineProperty(Navigator.prototype, 'appVersion', {
-                get: function () {
-                    const cfg = getSpoofConfig();
-                    if (cfg) return '5.0 ' + cfg.ua.slice(cfg.ua.indexOf('('));
-                    return origAppVerDesc?.get ? origAppVerDesc.get.call(this) : '5.0';
-                },
-                configurable: true
-            });
-            Object.defineProperty(Navigator.prototype, 'platform', {
-                get: function () {
-                    const cfg = getSpoofConfig();
-                    if (cfg) return cfg.platform;
-                    return origPlatformDesc?.get ? origPlatformDesc.get.call(this) : 'MacIntel';
-                },
-                configurable: true
-            });
-            Object.defineProperty(Navigator.prototype, 'vendor', {
-                get: function () {
-                    const cfg = getSpoofConfig();
-                    if (cfg) return 'Apple Computer, Inc.';
-                    return origVendorDesc?.get ? origVendorDesc.get.call(this) : 'Google Inc.';
-                },
-                configurable: true
-            });
-            Object.defineProperty(Navigator.prototype, 'maxTouchPoints', {
-                get: function () {
-                    const cfg = getSpoofConfig();
-                    if (cfg) return 5;
-                    return origTouchDesc?.get ? origTouchDesc.get.call(this) : 0;
-                },
-                configurable: true
-            });
-            try {
-                delete window.navigator.userAgentData;
-            } catch {}
-        } catch {}
-    });
-
-    // 3. 注入内置 jsQR 二维码解码器 (当访问 google.com 且 window.jsQR 尚未加载时)
+async function extractGoogleQrUrlReadOnly(page) {
+    if (!page) return null;
     try {
-        const jsqrPath = fileURLToPath(
-            new URL('./vendor/extensions/google-qr-sms-helper/vendor/jsQR.js', import.meta.url)
-        );
-        if (fs.existsSync(jsqrPath)) {
-            const jsqrSource = fs.readFileSync(jsqrPath, 'utf8');
-            await pwContext.addInitScript(`
-                if (typeof window !== 'undefined' && location.hostname.endsWith('google.com')) {
-                    if (typeof window.jsQR !== 'function') {
-                        ${jsqrSource}
-                    }
+        const pngBuf = await page.screenshot({ type: 'png', fullPage: false, timeout: 6000 });
+        const qrFromPng = decodeQrFromPngBuffer(pngBuf);
+        if (qrFromPng && (qrFromPng.includes('g.co/verify') || qrFromPng.includes('devicephoneverification'))) {
+            return qrFromPng;
+        }
+        // Try element-level screenshots on visible <img> / <canvas> / <svg> candidates without touching page DOM
+        const mediaLocators = page.locator('img, canvas, svg');
+        const count = Math.min(await mediaLocators.count().catch(() => 0), 8);
+        for (let i = 0; i < count; i++) {
+            try {
+                const loc = mediaLocators.nth(i);
+                const box = await loc.boundingBox({ timeout: 500 });
+                if (box && box.width >= 40 && box.height >= 40 && box.width <= 800 && box.height <= 800) {
+                    const elPng = await loc.screenshot({ type: 'png', timeout: 1500 });
+                    const hit = decodeQrFromPngBuffer(elPng);
+                    if (hit) return hit;
                 }
-            `);
+            } catch {}
         }
     } catch {}
 
-    // 4. 为 Playwright Persistent Context 注入降级助手悬浮面板兜底 (#google-qr-sms-helper-panel)
-    await pwContext.addInitScript(() => {
-        try {
-            const isCloudConsole = location.hostname === 'console.cloud.google.com';
-            const isAccountsGoogle = location.hostname === 'accounts.google.com';
-            if (!isCloudConsole && !isAccountsGoogle) return;
-
-            function isVerificationStage() {
-                if (isCloudConsole) return true;
-                const path = location.pathname.toLowerCase();
-                if (
-                    path.includes('/challenge/iap') ||
-                    path.includes('/challenge/dpv') ||
-                    path.includes('/challenge/selection') ||
-                    path.includes('/devicephoneverification') ||
-                    path.includes('/uplevelingstep')
-                ) {
-                    return true;
-                }
-                if (
-                    document.querySelector(
-                        'img[src*="devicephoneverification"], img[src*="data:image"], canvas, svg, [aria-label*="QR" i], [aria-label*="二维码" i], [data-qr]'
-                    )
-                ) {
-                    return true;
-                }
-                const txt = document.body ? document.body.innerText || '' : '';
-                if (/g\.co\/verify|devicephoneverification|使用手机扫码|使用手机|Scan with your phone|扫码/i.test(txt)) {
-                    return true;
-                }
-                return false;
-            }
-
-            function checkIsDowngraded() {
-                const currentPath = location.pathname.toLowerCase();
-                if (currentPath.includes('/qrcode')) return false;
-                const isDowngradeTarget =
-                    currentPath.includes('/challenge/iap') ||
-                    currentPath.includes('/challenge/ipp') ||
-                    currentPath.includes('/challenge/dpv') ||
-                    currentPath.includes('/challenge/selection') ||
-                    currentPath.includes('/uplevelingstep/') ||
-                    currentPath.includes('/idvuplevelingui/');
-                if (!isDowngradeTarget) return false;
-                const hasIdv =
-                    location.search.includes('idv_xdevice=1') || location.search.includes('idv_xdevice%3d1');
-                let isSessionDowngraded = false;
-                try {
-                    isSessionDowngraded = sessionStorage.getItem('camoufox_qr_downgraded') === '1';
-                } catch {}
-
-                if (hasIdv) return true;
-                if (isSessionDowngraded && (currentPath.includes('/uplevelingstep/') || currentPath.includes('/idvuplevelingui/'))) {
-                    return true;
-                }
-                return false;
-            }
-
-            const COUNTRY_PRESETS = {
-                JP: { code: 'JP', calling: '81', nameZh: '日本', nameEn: 'Japan' },
-                US: { code: 'US', calling: '1', nameZh: '美国', nameEn: 'United States' },
-                CA: { code: 'CA', calling: '1', nameZh: '加拿大', nameEn: 'Canada' },
-                GB: { code: 'GB', calling: '44', nameZh: '英国', nameEn: 'United Kingdom' },
-                CN: { code: 'CN', calling: '86', nameZh: '中国', nameEn: 'China' },
-                HK: { code: 'HK', calling: '852', nameZh: '中国香港', nameEn: 'Hong Kong' },
-                TW: { code: 'TW', calling: '886', nameZh: '中国台湾', nameEn: 'Taiwan' },
-                KR: { code: 'KR', calling: '82', nameZh: '韩国', nameEn: 'South Korea' },
-                SG: { code: 'SG', calling: '65', nameZh: '新加坡', nameEn: 'Singapore' },
-                DE: { code: 'DE', calling: '49', nameZh: '德国', nameEn: 'Germany' },
-                FR: { code: 'FR', calling: '33', nameZh: '法国', nameEn: 'France' },
-                AU: { code: 'AU', calling: '61', nameZh: '澳大利亚', nameEn: 'Australia' },
-                IN: { code: 'IN', calling: '91', nameZh: '印度', nameEn: 'India' },
-                RU: { code: 'RU', calling: '7', nameZh: '俄罗斯', nameEn: 'Russia' },
-                PH: { code: 'PH', calling: '63', nameZh: '菲律宾', nameEn: 'Philippines' },
-                VN: { code: 'VN', calling: '84', nameZh: '越南', nameEn: 'Vietnam' },
-                TH: { code: 'TH', calling: '66', nameZh: '泰国', nameEn: 'Thailand' },
-                MY: { code: 'MY', calling: '60', nameZh: '马来西亚', nameEn: 'Malaysia' },
-                ID: { code: 'ID', calling: '62', nameZh: '印度尼西亚', nameEn: 'Indonesia' },
-                BR: { code: 'BR', calling: '55', nameZh: '巴西', nameEn: 'Brazil' },
-                MX: { code: 'MX', calling: '52', nameZh: '墨西哥', nameEn: 'Mexico' },
-                NL: { code: 'NL', calling: '31', nameZh: '荷兰', nameEn: 'Netherlands' }
-            };
-
-            function detectSelectedCountry() {
-                try {
-                    if (typeof window !== 'undefined' && window.__camoufox_selected_country__) {
-                        return window.__camoufox_selected_country__;
-                    }
-                } catch {}
-                try {
-                    const selectedOpts = Array.from(
-                        document.querySelectorAll(
-                            '[aria-selected="true"][data-value], [aria-selected="true"][data-country-code], #countryList [aria-selected="true"], [role="listbox"] [aria-selected="true"]'
-                        )
-                    );
-                    for (const opt of selectedOpts) {
-                        const iso = String(
-                            opt.getAttribute('data-value') ||
-                            opt.getAttribute('data-country-code') ||
-                            opt.getAttribute('data-region-code') ||
-                            ''
-                        ).trim().toUpperCase();
-                        if (iso && COUNTRY_PRESETS[iso]) {
-                            return COUNTRY_PRESETS[iso];
-                        }
-                        const optText = (
-                            (opt.getAttribute('aria-label') || '') +
-                            ' ' +
-                            (opt.innerText || opt.textContent || '')
-                        ).trim();
-                        const optCodeMatch = optText.match(/\+\s*(\d{1,4})/);
-                        if (optCodeMatch) {
-                            const calling = optCodeMatch[1];
-                            const match = Object.values(COUNTRY_PRESETS).find((c) => c.calling === calling);
-                            if (match) return match;
-                            return { code: iso || '', calling, nameZh: '当前', nameEn: 'Selected' };
-                        }
-                        for (const preset of Object.values(COUNTRY_PRESETS)) {
-                            if (
-                                (preset.nameEn && new RegExp(`\\b${preset.nameEn}\\b`, 'i').test(optText)) ||
-                                (preset.nameZh && optText.includes(preset.nameZh))
-                            ) {
-                                return preset;
-                            }
-                        }
-                    }
-
-                    const candidates = Array.from(
-                        document.querySelectorAll(
-                            '[aria-haspopup="listbox"], [role="combobox"], [data-calling-code], [data-country-code], [data-region-code], button[aria-expanded], div[aria-expanded], [aria-label*="+"]'
-                        )
-                    );
-                    for (const el of candidates) {
-                        const attrCalling = el.getAttribute('data-calling-code');
-                        if (attrCalling && /^\d+$/.test(attrCalling)) {
-                            const match = Object.values(COUNTRY_PRESETS).find((c) => c.calling === attrCalling);
-                            if (match) return match;
-                            return { code: '', calling: attrCalling, nameZh: '当前', nameEn: 'Selected' };
-                        }
-                        const attrIso = String(
-                            el.getAttribute('data-country-code') ||
-                            el.getAttribute('data-region-code') ||
-                            el.getAttribute('data-value') ||
-                            ''
-                        ).trim().toUpperCase();
-                        if (attrIso && COUNTRY_PRESETS[attrIso]) {
-                            return COUNTRY_PRESETS[attrIso];
-                        }
-                        const hasOptionChildren =
-                            typeof el.querySelectorAll === 'function' &&
-                            el.querySelectorAll('[role="option"], [data-value]').length > 1;
-                        const label =
-                            (el.getAttribute('aria-label') || '') +
-                            ' ' +
-                            (hasOptionChildren ? '' : (el.innerText || el.textContent || '')) +
-                            ' ' +
-                            (el.title || '');
-                        const codeMatch = label.match(/\+\s*(\d{1,4})/);
-                        if (codeMatch) {
-                            const calling = codeMatch[1];
-                            const match = Object.values(COUNTRY_PRESETS).find((c) => c.calling === calling);
-                            if (match) return match;
-                            return { code: '', calling, nameZh: '当前', nameEn: 'Selected' };
-                        }
-                        for (const preset of Object.values(COUNTRY_PRESETS)) {
-                            if (
-                                (preset.nameEn && new RegExp(`\\b${preset.nameEn}\\b`, 'i').test(label)) ||
-                                (preset.nameZh && label.includes(preset.nameZh))
-                            ) {
-                                return preset;
-                            }
-                        }
-                    }
-                } catch {}
-                try {
-                    const proxyCode =
-                        (typeof window !== 'undefined' &&
-                            (window.__camoufox_proxy_country__ || window.__camoufox_profile_country__)) ||
-                        '';
-                    if (proxyCode && COUNTRY_PRESETS[String(proxyCode).toUpperCase()]) {
-                        return COUNTRY_PRESETS[String(proxyCode).toUpperCase()];
-                    }
-                } catch {}
-                return COUNTRY_PRESETS.JP;
-            }
-
-            function inferPhoneCountryByPrefix(phoneNumber) {
-                const raw = String(phoneNumber || '').trim();
-                const digits = raw.replace(/[^\d+]/g, '');
-                const cleanDigits = digits.startsWith('+') ? digits.slice(1) : digits;
-                if (!cleanDigits || cleanDigits.length < 7) return null;
-                const prefixRules = [
-                    { prefix: '852', code: 'HK', minLen: 11, maxLen: 11 },
-                    { prefix: '886', code: 'TW', minLen: 11, maxLen: 12 },
-                    { prefix: '628', code: 'ID', minLen: 11, maxLen: 15 },
-                    { prefix: '62', code: 'ID', minLen: 10, maxLen: 15 },
-                    { prefix: '861', code: 'CN', minLen: 13, maxLen: 13 },
-                    { prefix: '86', code: 'CN', minLen: 13, maxLen: 13 },
-                    { prefix: '81', code: 'JP', minLen: 11, maxLen: 12 },
-                    { prefix: '82', code: 'KR', minLen: 11, maxLen: 12 },
-                    { prefix: '65', code: 'SG', minLen: 10, maxLen: 10 },
-                    { prefix: '60', code: 'MY', minLen: 10, maxLen: 12 },
-                    { prefix: '63', code: 'PH', minLen: 11, maxLen: 12 },
-                    { prefix: '84', code: 'VN', minLen: 10, maxLen: 12 },
-                    { prefix: '66', code: 'TH', minLen: 10, maxLen: 11 },
-                    { prefix: '44', code: 'GB', minLen: 11, maxLen: 12 },
-                    { prefix: '49', code: 'DE', minLen: 11, maxLen: 13 },
-                    { prefix: '33', code: 'FR', minLen: 11, maxLen: 11 },
-                    { prefix: '61', code: 'AU', minLen: 11, maxLen: 11 },
-                    { prefix: '91', code: 'IN', minLen: 12, maxLen: 12 },
-                    { prefix: '55', code: 'BR', minLen: 12, maxLen: 13 },
-                    { prefix: '52', code: 'MX', minLen: 12, maxLen: 13 },
-                    { prefix: '31', code: 'NL', minLen: 11, maxLen: 11 },
-                    { prefix: '79', code: 'RU', minLen: 11, maxLen: 11 }
-                ];
-                for (const rule of prefixRules) {
-                    if (
-                        cleanDigits.startsWith(rule.prefix) &&
-                        cleanDigits.length >= rule.minLen &&
-                        cleanDigits.length <= rule.maxLen
-                    ) {
-                        return COUNTRY_PRESETS[rule.code] || null;
-                    }
-                }
-                if (digits.startsWith('+1') && cleanDigits.length === 11) {
-                    return COUNTRY_PRESETS.US;
-                }
-                if (!digits.startsWith('+') && /^1[2-9]\d{9}$/.test(cleanDigits)) {
-                    return COUNTRY_PRESETS.US;
-                }
-                return null;
-            }
-
-            function applyCountryPrefixToPhoneInput(phoneInput, callingCode, countryCode) {
-                if (!phoneInput) return;
-                phoneInput.focus();
-                const code = String(callingCode || '').trim();
-                try {
-                    if (typeof window !== 'undefined') {
-                        const iso = String(countryCode || '').trim().toUpperCase();
-                        const preset =
-                            (iso && COUNTRY_PRESETS[iso]) ||
-                            Object.values(COUNTRY_PRESETS).find((c) => c.calling === code) ||
-                            (code ? { code: iso, calling: code, nameZh: '已选', nameEn: 'Selected' } : null);
-                        if (preset) {
-                            window.__camoufox_selected_country__ = preset;
-                        }
-                    }
-                } catch {}
-                const current = String(phoneInput.value || '').trim();
-                let cleaned = current.replace(/^\+\s*\d{1,4}\s*/, '').replace(/^[^\d]*/, '');
-                const rawDigits = cleaned.replace(/[^\d]/g, '');
-                if (code && rawDigits.startsWith(code) && rawDigits.length >= code.length + 7) {
-                    cleaned = rawDigits.slice(code.length);
-                }
-                phoneInput.value = cleaned ? `+${code} ${cleaned}` : `+${code} `;
-                phoneInput.dispatchEvent(new Event('input', { bubbles: true }));
-                phoneInput.dispatchEvent(new Event('change', { bubbles: true }));
-                try {
-                    phoneInput.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true, key: ' ' }));
-                } catch {}
-            }
-
-            function checkPhoneCountryMismatch(phoneNumber, countryInfo) {
-                if (!phoneNumber || !countryInfo) return { isMismatched: false, message: '' };
-                const raw = String(phoneNumber).trim();
-                const digits = raw.replace(/[^\d+]/g, '');
-                if (!digits || digits.length < 1) return { isMismatched: false, message: '' };
-                const calling = String(countryInfo.calling || '81');
-                const nameZh = countryInfo.nameZh || '日本';
-                const inferredCountry = inferPhoneCountryByPrefix(raw);
-                if (digits.startsWith('+')) {
-                    const isDoubledPrefix =
-                        (inferredCountry &&
-                            inferredCountry.calling.length >= 2 &&
-                            digits.startsWith('+' + inferredCountry.calling + inferredCountry.calling) &&
-                            digits.length >= inferredCountry.calling.length * 2 + 8) ||
-                        (calling.length >= 2 &&
-                            digits.startsWith('+' + calling + calling) &&
-                            digits.length >= calling.length * 2 + 8);
-                    if (!isDoubledPrefix) {
-                        return { isMismatched: false, message: '', ...(inferredCountry ? { suggestedCountry: inferredCountry } : {}) };
-                    }
-                }
-                let mismatched = false;
-                if (inferredCountry && inferredCountry.calling !== calling) {
-                    mismatched = true;
-                } else if (calling === '81') {
-                    if (digits.startsWith('+')) {
-                        if (digits.startsWith('+8181') && digits.length >= 13) mismatched = true;
-                    } else if (digits.startsWith('1')) {
-                        mismatched = true;
-                    } else if (digits.startsWith('81') && digits.length >= 3 && !/^[2-9]\d{9}$/.test(digits)) {
-                        mismatched = true;
-                    } else if (digits.startsWith('86') && digits.length >= 4 && !/^[2-9]\d{9}$/.test(digits)) {
-                        mismatched = true;
-                    } else if (digits.startsWith('44') && digits.length >= 4 && !/^[2-9]\d{9}$/.test(digits)) {
-                        mismatched = true;
-                    } else if (digits.startsWith('62') && digits.length >= 4 && !/^[2-9]\d{9}$/.test(digits)) {
-                        mismatched = true;
-                    }
-                } else {
-                    if (digits.startsWith('+')) {
-                        if (calling.length >= 2 && digits.startsWith('+' + calling + calling) && digits.length >= calling.length * 2 + 8) {
-                            mismatched = true;
-                        }
-                    } else if (calling.length >= 2 && digits.startsWith(calling) && digits.length >= calling.length + 8) {
-                        mismatched = true;
-                    } else if (calling !== '1' && digits.startsWith('1') && digits.length >= 11) {
-                        mismatched = true;
-                    }
-                }
-                if (mismatched) {
-                    if (inferredCountry && inferredCountry.calling !== calling && !digits.startsWith('+')) {
-                        const localPart = digits.slice(inferredCountry.calling.length);
-                        const formatted = `+${inferredCountry.calling} ${localPart}`;
-                        const msg = `识别到${inferredCountry.nameZh}(+${inferredCountry.calling})号码，当前未加 "+" 号（默认按${nameZh}+${calling}解析会报错），请点击下方按钮一键补齐 "+${inferredCountry.calling}" 或切换国旗！`;
-                        return {
-                            isMismatched: true,
-                            message: msg,
-                            suggestedCountry: inferredCountry,
-                            formattedSuggestion: formatted
-                        };
-                    }
-                    const msg = `提示：当前为${nameZh}代理(+${calling})，若使用美国(+1)或其他地区号码，请点击国旗图标切换国家！`;
-                    return { isMismatched: true, message: msg, suggestedCountry: inferredCountry || null };
-                }
-                return { isMismatched: false, message: '' };
-            }
-
-            function detectSomethingWentWrong() {
-                try {
-                    const errorEls = Array.from(
-                        document.querySelectorAll(
-                            '[role="dialog"], [role="alert"], [aria-live="assertive"], [aria-modal="true"], .Ekjuhf, .dEOOab, .o6cuMc'
-                        )
-                    );
-                    const errorRegex =
-                        /Something went wrong|出了点问题|出错了|There was a problem|This phone number cannot be used|此电话号码无法用于|此号码无法用于|Too many attempts|尝试次数过多/i;
-                    for (const el of errorEls) {
-                        const text = (el.innerText || el.textContent || '').trim();
-                        if (text && errorRegex.test(text)) {
-                            const buttons = Array.from(el.querySelectorAll('button, [role="button"], a'));
-                            const retryBtn = buttons.find((b) =>
-                                /try again|重试|确定|ok|close|关闭/i.test(b.innerText || b.textContent || '')
-                            );
-                            return { hasError: true, text: text.slice(0, 150), dialogEl: el, retryBtn: retryBtn || null };
-                        }
-                    }
-                    const bodyText = document.body ? document.body.innerText || document.body.textContent || '' : '';
-                    if (errorRegex.test(bodyText)) {
-                        return { hasError: true, text: 'Something went wrong', dialogEl: null, retryBtn: null };
-                    }
-                } catch {}
-                return { hasError: false };
-            }
-
-            function handleRetryAndKeepDowngrade() {
-                try {
-                    if (typeof sessionStorage !== 'undefined') sessionStorage.setItem('camoufox_qr_downgraded', '1');
-                } catch {}
-                const err = detectSomethingWentWrong();
-                if (err && err.retryBtn) {
-                    try { err.retryBtn.click(); } catch {}
-                }
-                try {
-                    const targetObj = new URL(location.href);
-                    targetObj.pathname = targetObj.pathname.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
-                    targetObj.searchParams.set('idv_xdevice', '1');
-                    location.replace(targetObj.toString());
-                } catch {
-                    const cleaned = location.href.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
-                    const sep = cleaned.includes('?') ? '&' : '?';
-                    location.replace(cleaned + sep + 'idv_xdevice=1');
+    // Strictly read-only isolated Juggler sandbox lookup (0 main-world globals, 0 DOM writes, 0 prototype edits)
+    try {
+        const fallbackUrl = await page.evaluate(() => {
+            const attrEl = document.querySelector(
+                '[src*="devicephoneverification" i], [href*="devicephoneverification" i], [data-url*="devicephoneverification" i]'
+            );
+            if (attrEl) {
+                const val = attrEl.getAttribute('src') || attrEl.getAttribute('href') || attrEl.getAttribute('data-url');
+                if (val && val.includes('devicephoneverification/begin')) {
+                    return val.startsWith('http')
+                        ? val
+                        : `https://accounts.google.com${val.startsWith('/') ? '' : '/'}${val}`;
                 }
             }
-
-            let monitoredPhoneInput = null;
-            function renderCountryHint(mismatch, phoneInput) {
-                const panel = document.getElementById('google-qr-sms-helper-panel');
-                let noticeEl = document.getElementById('google-qr-sms-country-notice');
-                if (mismatch && mismatch.isMismatched) {
-                    if (!noticeEl && panel) {
-                        noticeEl = document.createElement('div');
-                        noticeEl.id = 'google-qr-sms-country-notice';
-                        noticeEl.style.cssText =
-                            'background:#fef7e0;color:#b06000;border:1.5px solid #f9ab00;border-radius:8px;padding:9px 12px;font-size:12px;line-height:1.45;font-weight:600;box-shadow:0 2px 6px rgba(0,0,0,0.12);display:flex;align-items:flex-start;gap:6px;margin-top:4px;';
-                        const btn = document.getElementById('google-qr-sms-helper-btn');
-                        if (btn) panel.insertBefore(noticeEl, btn);
-                        else panel.appendChild(noticeEl);
-                    }
-                    if (noticeEl) {
-                        noticeEl.style.display = 'flex';
-                        noticeEl.innerHTML = `<span style="font-size:14px;line-height:1.2;">⚠️</span><span>${mismatch.message}</span>`;
-                    }
-                } else if (noticeEl) {
-                    noticeEl.style.display = 'none';
-                }
-
-                let formHint = document.getElementById('google-qr-sms-country-form-hint');
-                if (mismatch && mismatch.isMismatched && phoneInput && (phoneInput.isConnected || phoneInput.parentElement)) {
-                    if (!formHint) {
-                        formHint = document.createElement('div');
-                        formHint.id = 'google-qr-sms-country-form-hint';
-                        formHint.style.cssText =
-                            'background:#fef7e0;color:#854900;border:1.5px solid #f9ab00;border-radius:8px;padding:10px 14px;margin:8px 0 12px 0;font-size:13px;line-height:1.4;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;font-weight:600;display:flex;flex-direction:column;gap:6px;box-shadow:0 2px 8px rgba(249,171,0,0.2);';
-                    }
-                    const rawVal = String(phoneInput.value || '').trim();
-                    const suggested = mismatch.suggestedCountry || inferPhoneCountryByPrefix(rawVal);
-                    const isUsCandidate = !rawVal.startsWith('+') && /^[2-9]\d{9}$/.test(rawVal);
-                    let autoFixHtml = '';
-                    let fixCalling = '1';
-                    if (suggested && !rawVal.startsWith('+')) {
-                        fixCalling = suggested.calling;
-                        const cleanDigits = rawVal.replace(/[^\d]/g, '');
-                        const localPart = cleanDigits.startsWith(fixCalling) ? cleanDigits.slice(fixCalling.length) : cleanDigits;
-                        autoFixHtml = `<button type="button" id="google-qr-sms-autofix-us-btn" style="background:#1a73e8;color:#fff;border:none;border-radius:6px;padding:6px 12px;font-size:12.5px;font-weight:600;cursor:pointer;align-self:flex-start;margin-top:2px;">✨ 识别为${suggested.nameZh}(+${fixCalling})号码？点击一键修正为: +${fixCalling} ${localPart}</button>`;
-                    } else if (isUsCandidate) {
-                        autoFixHtml = `<button type="button" id="google-qr-sms-autofix-us-btn" style="background:#1a73e8;color:#fff;border:none;border-radius:6px;padding:6px 12px;font-size:12.5px;font-weight:600;cursor:pointer;align-self:flex-start;margin-top:2px;">🇺🇸 识别为美国号码？点击一键修正为: +1 ${rawVal}</button>`;
-                    }
-                    formHint.innerHTML = `<div style="display:flex;align-items:center;gap:6px;"><span style="font-size:16px;">⚠️</span><span>${mismatch.message}</span></div>${autoFixHtml}`;
-                    const fixBtn = typeof formHint.querySelector === 'function' ? formHint.querySelector('#google-qr-sms-autofix-us-btn') : null;
-                    if (fixBtn) {
-                        fixBtn.onclick = (e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            applyCountryPrefixToPhoneInput(phoneInput, fixCalling);
-                        };
-                    }
-                    const formEl = (typeof phoneInput.closest === 'function' ? phoneInput.closest('form') : null) || phoneInput.parentElement;
-                    if (formEl && formEl.parentElement && formHint.parentElement !== formEl.parentElement) {
-                        formEl.parentElement.insertBefore(formHint, formEl);
-                    } else if (formEl && !formHint.parentElement) {
-                        formEl.insertBefore(formHint, formEl.firstChild);
-                    }
-                    formHint.style.display = 'flex';
-                } else if (formHint) {
-                    formHint.style.display = 'none';
-                }
-            }
-
-            function setupPhoneInputMonitor() {
-                const phoneInput = document.querySelector(
-                    'input[type="tel"], input#phoneNumberId, input[name="phoneNumber"], input[autocomplete="tel"], input[aria-label*="phone" i], input[aria-label*="电话" i], input[aria-label*="手机" i]'
-                );
-                if (!phoneInput) {
-                    renderCountryHint({ isMismatched: false }, null);
-                    return;
-                }
-                function handleInput() {
-                    const countryInfo = detectSelectedCountry();
-                    const mismatch = checkPhoneCountryMismatch(phoneInput.value, countryInfo);
-                    renderCountryHint(mismatch, phoneInput);
-                }
-                if (monitoredPhoneInput !== phoneInput) {
-                    monitoredPhoneInput = phoneInput;
-                    if (typeof phoneInput.addEventListener === 'function') {
-                        phoneInput.addEventListener('input', handleInput);
-                        phoneInput.addEventListener('change', handleInput);
-                        phoneInput.addEventListener('paste', () => setTimeout(handleInput, 50));
-                        phoneInput.addEventListener('keyup', handleInput);
-                    }
-                }
-                handleInput();
-            }
-
-            function updateFallbackPanelState() {
-                const panel = document.getElementById('google-qr-sms-helper-panel');
-                if (!panel) return;
-                const statusEl = document.getElementById('google-qr-sms-helper-status');
-                const btn = document.getElementById('google-qr-sms-helper-btn');
-                if (!statusEl || !btn) return;
-
-                if (isCloudConsole) return;
-
-                const isDowngraded = checkIsDowngraded();
-                if (isDowngraded) {
-                    setupPhoneInputMonitor();
-                    const err = detectSomethingWentWrong();
-                    const countryInfo = detectSelectedCountry();
-
-                    if (err.hasError) {
-                        statusEl.innerHTML =
-                            `<div style="background:rgba(217,48,37,0.22);border:1px solid #ea4335;border-radius:8px;padding:9px 12px;margin-bottom:6px;color:#fff;">` +
-                            `<b style="color:#ff8a80;font-size:13px;">❌ 检测到 Google 报错：Something went wrong</b><br/>` +
-                            `<span style="font-size:11.5px;color:#fce8e6;line-height:1.45;display:block;margin-top:4px;">` +
-                            `常见原因：手机号国家代码不匹配（如日本+81下输入了+1号码）、或该号码已被风控限制。<br/>` +
-                            `建议：检查国旗图标是否正确，或点击下方【一键重试/刷新并保持降级】。` +
-                            `</span></div>`;
-                        btn.style.display = 'block';
-                        btn.disabled = false;
-                        btn.style.background = '#ea4335';
-                        btn.style.color = '#fff';
-                        btn.textContent = '🔄 一键重试 / 刷新并保持降级';
-                        btn.onclick = handleRetryAndKeepDowngrade;
-                        return;
-                    }
-
-                    statusEl.innerHTML =
-                        `✅ <b>已成功切换为短信验证</b><br/>` +
-                        `当前环境：<span style="color:#8ab4f8;font-weight:600;">${countryInfo.nameZh}代理 (+${countryInfo.calling})</span><br/>` +
-                        `<span style="font-size:11px;opacity:0.9;">请在页面表单中输入手机号码 / 6位验证码完成验证。若使用其他地区号码，请点击国旗图标切换国家。</span>`;
-                    btn.style.display = 'block';
-                    btn.disabled = false;
-                    btn.style.background = 'rgba(255,255,255,0.18)';
-                    btn.style.color = '#fff';
-                    btn.textContent = '🔄 刷新并保持短信降级';
-                    btn.onclick = handleRetryAndKeepDowngrade;
-                    return;
-                }
-
-                // Normal QR presentation
-                const existingNotice = document.getElementById('google-qr-sms-country-notice');
-                if (existingNotice) existingNotice.style.display = 'none';
-                const existingFormHint = document.getElementById('google-qr-sms-country-form-hint');
-                if (existingFormHint) existingFormHint.style.display = 'none';
-                statusEl.textContent = '已就绪：点击下方按钮一键注入 [3,null,4] 降级为短信接收验证码';
-                btn.style.display = 'block';
-                btn.disabled = false;
-                btn.style.background = '#fff';
-                btn.style.color = '#1a73e8';
-                btn.textContent = '⚡ 一键降级到短信选择框';
-                btn.onclick = runDowngradeInPage;
-            }
-
-            function mountFallbackPanel() {
-                if (document.getElementById('google-qr-sms-helper-panel')) {
-                    updateFallbackPanelState();
-                    return;
-                }
-                if (!isVerificationStage()) return;
-
-                const panel = document.createElement('div');
-                panel.id = 'google-qr-sms-helper-panel';
-                panel.style.cssText =
-                    'position:fixed;bottom:24px;right:24px;z-index:2147483647;background:#1a73e8;color:#fff;padding:14px 18px;border-radius:12px;box-shadow:0 6px 20px rgba(0,0,0,0.35);font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;font-size:13px;display:flex;flex-direction:column;gap:10px;min-width:260px;max-width:360px;border:1px solid rgba(255,255,255,0.25);';
-
-                const header = document.createElement('div');
-                header.style.cssText =
-                    'font-weight:700;font-size:14px;display:flex;justify-content:space-between;align-items:center;letter-spacing:0.2px;';
-                header.innerHTML =
-                    '<span>⚡ Google 验证降级助手</span><span style="font-size:11px;opacity:0.85;">Camoufox</span>';
-                panel.appendChild(header);
-
-                const statusEl = document.createElement('div');
-                statusEl.id = 'google-qr-sms-helper-status';
-                statusEl.style.cssText = 'font-size:12px;color:#e8f0fe;word-break:break-word;line-height:1.45;';
-                panel.appendChild(statusEl);
-
-                const btn = document.createElement('button');
-                btn.id = 'google-qr-sms-helper-btn';
-                btn.style.cssText =
-                    'background:#fff;color:#1a73e8;border:none;padding:9px 14px;border-radius:8px;font-weight:700;cursor:pointer;font-size:13px;box-shadow:0 2px 6px rgba(0,0,0,0.15);transition:all 0.2s;';
-                btn.onmouseover = () => {
-                    btn.style.opacity = '0.92';
-                };
-                btn.onmouseout = () => {
-                    btn.style.opacity = '1';
-                };
-                panel.appendChild(btn);
-
-                if (isCloudConsole) {
-                    statusEl.textContent = '第一步：点击右上角终端图标 [>_] 唤出 Verify 弹窗，或点击下方按钮自动唤起';
-                    btn.textContent = '1. 自动点击 Cloud Shell 终端图标';
-                    btn.onclick = () => {
-                        const shellBtn = document.querySelector(
-                            'button[aria-label*="Cloud Shell" i], button[mattooltip*="Cloud Shell" i], [id*="cloudshell" i], [data-tourid="cloudshell-button"]'
-                        );
-                        if (shellBtn) {
-                            shellBtn.click();
-                            statusEl.textContent = '✅ 已点击终端图标，等待底部弹出 Verify 按钮...';
-                            let checkCount = 0;
-                            const verifyTimer = setInterval(() => {
-                                checkCount++;
-                                const allBtns = Array.from(document.querySelectorAll('button, a'));
-                                const verifyBtn = allBtns.find((b) => {
-                                    const t = (b.textContent || '').trim();
-                                    return t === 'Verify' || t === '验证' || t === 'Verify identity';
-                                });
-                                if (verifyBtn) {
-                                    clearInterval(verifyTimer);
-                                    verifyBtn.click();
-                                    statusEl.textContent = '✅ 已自动点击 Verify 按钮！';
-                                } else if (checkCount > 15) {
-                                    clearInterval(verifyTimer);
-                                    statusEl.textContent =
-                                        '⚠️ 未自动弹出 Verify 按钮，请查看右下角终端弹窗并手动点击 Verify';
-                                }
-                            }, 800);
-                        } else {
-                            statusEl.textContent = '⚠️ 未找到终端按钮，请手动点击右上角 [>_] 图标';
-                        }
-                    };
-                } else {
-                    statusEl.textContent = '已就绪：点击下方按钮一键注入 [3,null,4] 降级为短信接收验证码';
-                    btn.textContent = '⚡ 一键降级到短信选择框';
-                    btn.onclick = runDowngradeInPage;
-                }
-
-                (document.body || document.documentElement).appendChild(panel);
-            }
-
-            async function extractQrUrl() {
-                if ('BarcodeDetector' in window) {
-                    try {
-                        const detector = new BarcodeDetector({ formats: ['qr_code'] });
-                        const mediaEls = Array.from(document.querySelectorAll('img, canvas'));
-                        for (const el of mediaEls) {
-                            if (el.clientWidth > 40 && el.clientHeight > 40) {
-                                const c = document.createElement('canvas');
-                                c.width = el.naturalWidth || el.clientWidth || 300;
-                                c.height = el.naturalHeight || el.clientHeight || 300;
-                                const ctx = c.getContext('2d');
-                                ctx.fillStyle = '#fff';
-                                ctx.fillRect(0, 0, c.width, c.height);
-                                ctx.drawImage(el, 0, 0, c.width, c.height);
-                                const codes = await detector.detect(c);
-                                if (codes && codes.length > 0 && codes[0].rawValue) {
-                                    return codes[0].rawValue;
-                                }
-                            }
-                        }
-                    } catch {}
-                }
-
-                const jsqrFn = window.jsQR || (typeof jsQR === 'function' ? jsQR : null);
-                if (typeof jsqrFn === 'function') {
-                    const mediaEls = Array.from(document.querySelectorAll('img, canvas'));
-                    for (const el of mediaEls) {
-                        try {
-                            if (el.clientWidth > 40 && el.clientHeight > 40) {
-                                let imgData = null;
-                                if (el.tagName.toLowerCase() === 'canvas') {
-                                    const ctx = el.getContext('2d');
-                                    if (ctx) {
-                                        try {
-                                            imgData = ctx.getImageData(0, 0, el.width, el.height);
-                                        } catch {}
-                                    }
-                                }
-                                if (!imgData) {
-                                    const c = document.createElement('canvas');
-                                    c.width = el.naturalWidth || el.clientWidth || 300;
-                                    c.height = el.naturalHeight || el.clientHeight || 300;
-                                    const ctx = c.getContext('2d');
-                                    ctx.fillStyle = '#fff';
-                                    ctx.fillRect(0, 0, c.width, c.height);
-                                    ctx.drawImage(el, 0, 0, c.width, c.height);
-                                    imgData = ctx.getImageData(0, 0, c.width, c.height);
-                                }
-                                if (imgData) {
-                                    const code = jsqrFn(imgData.data, imgData.width, imgData.height, {
-                                        inversionAttempts: 'dontInvert'
-                                    });
-                                    if (code && code.data) {
-                                        return code.data;
-                                    }
-                                }
-                            }
-                        } catch {}
-                    }
-                }
-
-                const mediaEls = Array.from(document.querySelectorAll('img, canvas, svg'));
-                const visibleMedia = mediaEls.filter((el) => {
-                    const w = el.offsetWidth || el.clientWidth || 0;
-                    const h = el.offsetHeight || el.clientHeight || 0;
-                    if (w < 40 || h < 40) return false;
-                    try {
-                        const style = window.getComputedStyle(el);
-                        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
-                    } catch {}
-                    return true;
-                });
-
-                const bodyText = document.body ? document.body.innerText || '' : '';
-                const shortTextMatch = bodyText.match(/g\.co\/verify\/[A-Za-z0-9_-]+/);
-                if (shortTextMatch && visibleMedia.length > 0) return 'https://' + shortTextMatch[0];
-
-                const attrEl = document.querySelector(
-                    '[src*="devicephoneverification" i], [href*="devicephoneverification" i], [data-url*="devicephoneverification" i]'
-                );
-                if (attrEl && visibleMedia.length > 0) {
-                    const val =
-                        attrEl.getAttribute('src') || attrEl.getAttribute('href') || attrEl.getAttribute('data-url');
-                    if (val && val.includes('devicephoneverification/begin')) {
-                        return val.startsWith('http')
-                            ? val
-                            : 'https://accounts.google.com' + (val.startsWith('/') ? '' : '/') + val;
-                    }
-                }
-
-                const rawHtml = document.documentElement ? document.documentElement.innerHTML : '';
-                const cleanHtml = rawHtml.replace(/\\u002f/gi, '/').replace(/\\\//g, '/');
-
-                const m = cleanHtml.match(/https:\/\/accounts\.google\.com\/devicephoneverification\/begin\?[^"'\s<>]+/);
-                if (m && visibleMedia.length > 0) {
-                    return m[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&');
-                }
-
-                const shortHtmlMatch = cleanHtml.match(/https:\/\/g\.co\/verify\/[A-Za-z0-9_-]+/);
-                if (shortHtmlMatch && visibleMedia.length > 0) {
-                    return shortHtmlMatch[0];
-                }
-
-                throw new Error('未能在当前页面识别到二维码，请确认二维码图案已完全加载显示后再点击');
-            }
-
-            async function runDowngradeInPage() {
-                const statusEl = document.getElementById('google-qr-sms-helper-status');
-                const btn = document.getElementById('google-qr-sms-helper-btn');
-                try {
-                    if (btn) {
-                        btn.disabled = true;
-                        btn.textContent = '正在识别二维码...';
-                    }
-                    const qrUrl = await extractQrUrl();
-                    if (statusEl) statusEl.textContent = '已提取二维码，正在后台注入 [3,null,4]...';
-
-                    let targetUrl = qrUrl;
-                    if (targetUrl.includes('g.co/verify/')) {
-                        if (typeof window.__camoufox_resolve_qr_target__ === 'function') {
-                            try {
-                                targetUrl = await window.__camoufox_resolve_qr_target__(qrUrl);
-                            } catch {}
-                        }
-                        if (targetUrl.includes('g.co/verify/')) {
-                            const shortResp = await fetch(targetUrl, { credentials: 'include' });
-                            if (shortResp.url && shortResp.url.includes('devicephoneverification/begin')) {
-                                targetUrl = shortResp.url;
-                            } else {
-                                const shortHtml = await shortResp.text();
-                                const sm = shortHtml.match(/devicephoneverification\/begin\?[^"'\s<>]+/);
-                                if (sm) {
-                                    targetUrl =
-                                        'https://accounts.google.com/' +
-                                        sm[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&').replace(/&quot;.*$/, '');
-                                }
-                            }
-                        }
-                    }
-
-                    const initResp = await fetch(targetUrl, { credentials: 'include' });
-                    const html = await initResp.text();
-
-                    const atMatch = html.match(/["']?SNlM0e["']?\s*[:=,]\s*["']([^"']+)["']/);
-                    const dshMatch = html.match(/["']?Qzxixc["']?\s*[:=,]\s*["']([^"']+)["']/);
-                    let tl = '';
-                    const ds0Match = html.match(/key:\s*['"]ds:0['"][^\}]*data:\["([^"]+)"\]/);
-                    if (ds0Match) {
-                        tl = ds0Match[1];
-                    } else {
-                        const tlMatch = html.match(/ADG-[A-Za-z0-9_-]+/);
-                        if (tlMatch) {
-                            tl = tlMatch[0];
-                        } else {
-                            try {
-                                const u = new URL(targetUrl);
-                                tl = u.searchParams.get('tl') || u.searchParams.get('TL') || '';
-                            } catch {}
-                        }
-                    }
-
-                    if (!atMatch || !dshMatch || !tl) {
-                        throw new Error('未能从二维码页面提取出 SNlM0e / Qzxixc / TL 参数');
-                    }
-                    const at = atMatch[1];
-                    const dsh = dshMatch[1];
-
-                    async function callRpc(rpcid, payload, sourcePath) {
-                        const url =
-                            'https://accounts.google.com/devicephoneverification/_/DevicePhoneVerificationUi/data/batchexecute?rpcids=' +
-                            rpcid +
-                            '&source-path=' +
-                            sourcePath +
-                            '&hl=en&tl=' +
-                            encodeURIComponent(tl) +
-                            '&rt=c';
-                        const body = new URLSearchParams({
-                            'f.req': JSON.stringify([[[rpcid, JSON.stringify(payload), null, 'generic']]]),
-                            at: at
-                        });
-                        const r = await fetch(url, {
-                            method: 'POST',
-                            credentials: 'include',
-                            headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
-                            body: body.toString()
-                        });
-                        return await r.text();
-                    }
-
-                    await callRpc(
-                        'MypxBd',
-                        [tl, dsh, false, null, null, false, null, null, 'browser'],
-                        '%2Fdevicephoneverification%2Finitiate'
-                    );
-
-                    const consentUrl =
-                        'https://accounts.google.com/devicephoneverification/consent?flow=browser&plt&dsh=' +
-                        encodeURIComponent(dsh) +
-                        '&hl=en&tl=' +
-                        encodeURIComponent(tl);
-                    const consentResp = await fetch(consentUrl, { credentials: 'include' });
-                    const consentHtml = await consentResp.text();
-                    const uuidMatch = consentHtml.match(
-                        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
-                    );
-                    if (!uuidMatch) {
-                        throw new Error('未能从 consent 页面提取到 UUID');
-                    }
-                    const rid = uuidMatch[0];
-
-                    const ydResp = await callRpc(
-                        'YDtwf',
-                        [null, rid, dsh, 7, null, tl, false],
-                        '%2Fdevicephoneverification%2Fmodacintro'
-                    );
-                    if (!ydResp || !ydResp.includes('[3,null,4]')) {
-                        if (statusEl)
-                            statusEl.textContent =
-                                '⚠️ 服务端响应未包含 [3,null,4]: ' + String(ydResp || '').slice(0, 80);
-                        if (btn) {
-                            btn.disabled = false;
-                            btn.textContent = '重试一键降级';
-                        }
-                        return;
-                    }
-
-                    if (statusEl) statusEl.textContent = '✅ [3,null,4] 注入成功！正在跳转短信验证页...';
-                    try {
-                        if (typeof sessionStorage !== 'undefined') {
-                            sessionStorage.setItem('camoufox_qr_downgraded', '1');
-                        }
-                    } catch {}
-                    const params = new URLSearchParams(location.search);
-                    let cont = params.get('continue') || '';
-                    let redirectTarget = '';
-                    const activeTL = params.get('TL') || params.get('tl') || '';
-                    const currentPathLower = location.pathname.toLowerCase();
-                    const isAlreadyChallengeIap = currentPathLower.includes('/challenge/iap');
-
-                    if (!isAlreadyChallengeIap && cont && cont.includes('/uplevelingstep/')) {
-                        try {
-                            const contObj = new URL(cont, location.origin);
-                            if (activeTL) {
-                                contObj.searchParams.delete('tl');
-                                contObj.searchParams.set('TL', activeTL);
-                            }
-                            contObj.searchParams.set('authuser', '0');
-                            contObj.searchParams.set('idv_xdevice', '1');
-                            redirectTarget = contObj.toString();
-                        } catch {
-                            const sep = cont.includes('?') ? '&' : '?';
-                            redirectTarget = cont + sep + 'idv_xdevice=1';
-                        }
-                    } else {
-                        try {
-                            const targetObj = new URL(location.href);
-                            targetObj.pathname = targetObj.pathname.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
-                            if (activeTL) {
-                                targetObj.searchParams.delete('tl');
-                                targetObj.searchParams.set('TL', activeTL);
-                            }
-                            if (!targetObj.searchParams.has('cid')) targetObj.searchParams.set('cid', '1');
-                            if (!targetObj.searchParams.has('flowName') && params.get('flowName')) {
-                                targetObj.searchParams.set('flowName', params.get('flowName'));
-                            }
-                            if (!targetObj.searchParams.has('sarp') && params.get('sarp')) {
-                                targetObj.searchParams.set('sarp', params.get('sarp'));
-                            }
-                            if (!targetObj.searchParams.has('scc') && params.get('scc')) {
-                                targetObj.searchParams.set('scc', params.get('scc'));
-                            }
-                            targetObj.searchParams.set('idv_xdevice', '1');
-                            redirectTarget = targetObj.toString();
-                        } catch {
-                            redirectTarget = location.href.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
-                            const sep = redirectTarget.includes('?') ? '&' : '?';
-                            redirectTarget = redirectTarget + sep + 'idv_xdevice=1';
-                        }
-                    }
-                    location.replace(redirectTarget);
-                } catch (e) {
-                    if (statusEl) statusEl.textContent = '❌ ' + (e?.message || e);
-                    if (btn) {
-                        btn.disabled = false;
-                        btn.textContent = '重试一键降级';
-                    }
-                }
-            }
-
-            // 监听 DOM 变化并在进入验证页时随时挂载面板
-            mountFallbackPanel();
-            if (document.readyState !== 'complete') {
-                window.addEventListener('load', mountFallbackPanel, { once: true });
-            }
-            try {
-                const obs = new MutationObserver(() => mountFallbackPanel());
-                obs.observe(document.documentElement, { childList: true, subtree: true });
-            } catch {}
-            const tm = setInterval(mountFallbackPanel, 1000);
-            window.addEventListener('unload', () => clearInterval(tm), { once: true });
-        } catch {}
-    });
+            const bodyText = document.body ? document.body.innerText || '' : '';
+            const shortText = bodyText.match(/g\.co\/verify\/[A-Za-z0-9_-]+/);
+            if (shortText) return `https://${shortText[0]}`;
+            const rawHtml = document.documentElement ? document.documentElement.innerHTML : '';
+            const cleanHtml = rawHtml.replace(/\\u002f/gi, '/').replace(/\\\//g, '/');
+            const m = cleanHtml.match(/https:\/\/accounts\.google\.com\/devicephoneverification\/begin\?[^"'\s<>]+/);
+            if (m) return m[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&');
+            const sm = cleanHtml.match(/https:\/\/g\.co\/verify\/[A-Za-z0-9_-]+/);
+            if (sm) return sm[0];
+            return null;
+        });
+        if (fallbackUrl) return fallbackUrl;
+    } catch {}
+    return null;
 }
+
+async function executeGoogleQrDowngradeViaContextRequest(pwContext, qrUrl) {
+    if (!pwContext?.request) {
+        return { ok: false, error: '当前浏览器上下文不支持代理网络请求' };
+    }
+    const baseHeaders = {
+        'User-Agent': GOOGLE_VERIF_IPHONE_UA,
+        'Accept-Language': 'en-US,en;q=0.9'
+    };
+
+    let targetUrl = qrUrl;
+    if (targetUrl.includes('g.co/verify/')) {
+        const shortResp = await pwContext.request.get(targetUrl, { headers: baseHeaders });
+        const finalUrl = shortResp.url();
+        if (finalUrl && finalUrl.includes('devicephoneverification/begin')) {
+            targetUrl = finalUrl;
+        } else {
+            const shortHtml = await shortResp.text();
+            const sm = shortHtml.match(/devicephoneverification\/begin\?[^"'\s<>]+/);
+            if (sm) {
+                targetUrl =
+                    'https://accounts.google.com/' +
+                    sm[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&').replace(/&quot;.*$/, '');
+            }
+        }
+    }
+
+    const initResp = await pwContext.request.get(targetUrl, { headers: baseHeaders });
+    const html = await initResp.text();
+    const atMatch = html.match(/["']?SNlM0e["']?\s*[:=,]\s*["']([^"']+)["']/);
+    const dshMatch = html.match(/["']?Qzxixc["']?\s*[:=,]\s*["']([^"']+)["']/);
+    let tl = '';
+    const ds0Match = html.match(/key:\s*['"]ds:0['"][^\}]*data:\["([^"]+)"\]/);
+    if (ds0Match) {
+        tl = ds0Match[1];
+    } else {
+        const tlMatch = html.match(/ADG-[A-Za-z0-9_-]+/);
+        if (tlMatch) {
+            tl = tlMatch[0];
+        } else {
+            try {
+                const u = new URL(targetUrl);
+                tl = u.searchParams.get('tl') || u.searchParams.get('TL') || '';
+            } catch {}
+        }
+    }
+
+    if (!atMatch || !dshMatch || !tl) {
+        return { ok: false, error: '未能从二维码验证链接提取 SNlM0e / Qzxixc / TL 参数' };
+    }
+    const at = atMatch[1];
+    const dsh = dshMatch[1];
+
+    async function callRpc(rpcid, payload, sourcePath) {
+        const url =
+            `https://accounts.google.com/devicephoneverification/_/DevicePhoneVerificationUi/data/batchexecute?rpcids=${rpcid}&source-path=${sourcePath}&hl=en&tl=${encodeURIComponent(tl)}&rt=c`;
+        const body = new URLSearchParams({
+            'f.req': JSON.stringify([[[rpcid, JSON.stringify(payload), null, 'generic']]]),
+            at
+        });
+        const r = await pwContext.request.post(url, {
+            headers: {
+                ...baseHeaders,
+                'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                Origin: 'https://accounts.google.com',
+                Referer: targetUrl
+            },
+            data: body.toString()
+        });
+        return await r.text();
+    }
+
+    await callRpc(
+        'MypxBd',
+        [tl, dsh, false, null, null, false, null, null, 'browser'],
+        '%2Fdevicephoneverification%2Finitiate'
+    );
+
+    const consentUrl =
+        `https://accounts.google.com/devicephoneverification/consent?flow=browser&plt&dsh=${encodeURIComponent(dsh)}&hl=en&tl=${encodeURIComponent(tl)}`;
+    const consentResp = await pwContext.request.get(consentUrl, { headers: baseHeaders });
+    const consentHtml = await consentResp.text();
+    const uuidMatch = consentHtml.match(
+        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+    );
+    if (!uuidMatch) {
+        return { ok: false, error: '未能从 consent 页面提取验证会话 UUID' };
+    }
+    const rid = uuidMatch[0];
+
+    const ydResp = await callRpc(
+        'YDtwf',
+        [null, rid, dsh, 7, null, tl, false],
+        '%2Fdevicephoneverification%2Fmodacintro'
+    );
+    if (!ydResp || !ydResp.includes('[3,null,4]')) {
+        return {
+            ok: false,
+            error: `服务端未返回 [3,null,4] 降级许可: ${String(ydResp || '').slice(0, 80)}`
+        };
+    }
+    return { ok: true, rid, ydResp, tl };
+}
+
+async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
+    const id = String(profileId || '').trim();
+    if (!id) throw new RpcError(400, '缺少环境 ID');
+    const session = activeLocalProcesses.get(id);
+    if (!session?.pwContext) {
+        throw new RpcError(409, '请先打开该环境的浏览器窗口后再执行二维码转短信');
+    }
+    const pages = session.pwContext.pages?.() || [];
+    const googlePages = pages.filter((p) => {
+        try {
+            const u = new URL(p.url() || '');
+            return u.hostname === 'accounts.google.com';
+        } catch {
+            return false;
+        }
+    });
+    const qrPage =
+        googlePages.find((p) => {
+            try { return p.url().toLowerCase().includes('/qrcode'); } catch { return false; }
+        }) ||
+        googlePages[googlePages.length - 1] ||
+        null;
+
+    if (!qrPage) {
+        return { ok: false, code: 'no_qr_page', error: '当前未打开 accounts.google.com 验证页面' };
+    }
+
+    const qrUrl = await extractGoogleQrUrlReadOnly(qrPage);
+    if (!qrUrl) {
+        return { ok: false, code: 'qr_not_found', error: '未在当前页面识别到 Google 验证二维码' };
+    }
+
+    const res = await executeGoogleQrDowngradeViaContextRequest(session.pwContext, qrUrl);
+    if (!res.ok) {
+        return { ok: false, code: 'rpc_failed', error: res.error || '降级请求失败' };
+    }
+
+    if (!session.downgradedPages) {
+        session.downgradedPages = new WeakSet();
+    }
+    session.downgradedPages.add(qrPage);
+
+    const curHref = qrPage.url();
+    let redirectTarget = '';
+    try {
+        const curObj = new URL(curHref);
+        let cont = curObj.searchParams.get('continue') || '';
+        if (cont && cont.startsWith('https://accounts.google.com/uplevelingstep/')) {
+            cont = cont.replace(/&idv_xdevice=[^&]*/g, '');
+            cont = cont.replace(/([?&])authuser(&|$)/, '$1authuser=0$2');
+            redirectTarget = `${cont}${cont.includes('?') ? '&' : '?'}idv_xdevice=1`;
+        } else {
+            curObj.pathname = curObj.pathname.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
+            curObj.searchParams.set('idv_xdevice', '1');
+            redirectTarget = curObj.toString();
+        }
+    } catch {
+        const cleaned = curHref.replace('/challenge/iap/qrcode', '/challenge/iap').replace(/&idv_xdevice=[^&]*/g, '');
+        redirectTarget = `${cleaned}${cleaned.includes('?') ? '&' : '?'}idv_xdevice=1`;
+    }
+
+    await qrPage.goto(redirectTarget, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+    return {
+        ok: true,
+        rid: res.rid,
+        tl: res.tl,
+        redirectUrl: redirectTarget
+    };
+}
+
+export async function attachStandardStudioContextHooks(pwContext, {
+    profileId,
+    geoLocale = null,
+    trafficRecorder = null,
+    allowedPorts = [],
+    protectedPorts = [],
+    allowSameOriginLocalDev = false,
+    allowInteractiveLoopbackNavigation = false,
+    allowedFileUrls = [],
+    blocklists = [],
+    qrHelperEnabled = false,
+    downgradedPages = null,
+    onBlockedAttempt = null
+} = {}) {
+    const effectiveDowngradedPages = downgradedPages || new WeakSet();
+    try {
+        for (const p of pwContext.pages?.() || []) {
+            wireQrDowngradePageLifecycle(p, effectiveDowngradedPages);
+        }
+        pwContext.on?.('page', (newPage) => wireQrDowngradePageLifecycle(newPage, effectiveDowngradedPages));
+    } catch {}
+
+    await attachNetworkOnlySecurityGuard(pwContext, {
+        profileId,
+        geoLocale,
+        trafficRecorder,
+        allowedPorts,
+        protectedPorts,
+        allowSameOriginLocalDev,
+        allowInteractiveLoopbackNavigation,
+        allowedFileUrls,
+        blocklists,
+        qrHelperEnabled,
+        downgradedPages: effectiveDowngradedPages,
+        onBlockedAttempt
+    });
+
+    if (trafficRecorder) {
+        await trafficRecorder.attachContext(pwContext);
+    }
+
+    return { downgradedPages: effectiveDowngradedPages };
+}
+
+
+
+
 
 async function attachNetworkOnlySecurityGuard(pwContext, {
     profileId,
@@ -2736,6 +2464,8 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
     allowInteractiveLoopbackNavigation = false,
     allowedFileUrls = [],
     blocklists = [],
+    qrHelperEnabled = false,
+    downgradedPages = null,
     onBlockedAttempt = null
 } = {}) {
     const allowedFiles = new Set((allowedFileUrls || []).filter(Boolean));
@@ -2871,36 +2601,34 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
                 return;
             }
         }
+        let reqPage = null;
+        try {
+            reqPage = req.frame()?.page?.() || null;
+        } catch {}
+        if (isMainFrameDoc && reqPage && downgradedPages && shouldClearGoogleQrDowngradeForUrl(url)) {
+            try { downgradedPages.delete(reqPage); } catch {}
+        }
+        const allowGoogleUaSpoof = Boolean(
+            qrHelperEnabled || (reqPage && downgradedPages && typeof downgradedPages.has === 'function' && downgradedPages.has(reqPage))
+        );
+
         if (!isMainFrameDoc) {
             const telemetryMatch = classifyTelemetryEndpoint(url);
             if (telemetryMatch) {
-                await handleSanitizedTelemetryRoute(route, req, telemetryMatch, { profileId, geoLocale, trafficRecorder, initiatorUrl });
-                return;
-            }
-        }
-
-        // Google QR 降级与短信验证流底线保障：为 g.co/verify 添加跨域头支持页内直读，并强制将协议层 User-Agent 替换为移动/平板端
-        if (url.includes('g.co/verify/')) {
-            try {
-                const upstream = await route.fetch();
-                const reqOrigin = req.headers()['origin'] || 'https://accounts.google.com';
-                const hdrs = {
-                    ...upstream.headers(),
-                    'access-control-allow-origin': reqOrigin,
-                    'access-control-allow-credentials': 'true',
-                    'vary': 'Origin'
-                };
-                await route.fulfill({
-                    response: upstream,
-                    headers: hdrs
+                await handleSanitizedTelemetryRoute(route, req, telemetryMatch, {
+                    profileId,
+                    geoLocale,
+                    trafficRecorder,
+                    initiatorUrl,
+                    allowGoogleUaSpoof
                 });
                 return;
-            } catch {
-                // fall through to continue
             }
         }
 
-        const googleSpoofUa = getGoogleVerificationSpoofUa(url, req.headers(), initiatorUrl);
+        const googleSpoofUa = allowGoogleUaSpoof
+            ? getGoogleVerificationSpoofUa(url, req.headers(), initiatorUrl)
+            : null;
         if (googleSpoofUa) {
             const reqHdrs = { ...req.headers() };
             // 剥离可能泄露桌面端特征的 Client Hints
@@ -3128,15 +2856,38 @@ async function buildCamoufoxLaunchBundle({
         accuracy: geoLocale.geolocation.accuracy
     }))}`;
 
+    const activeState = loadState();
+    const profileAddons = (activeState.extensions?.[profile?.id] || [])
+        .map((e) => {
+            const rawPath = e?.path;
+            if (rawPath && fs.existsSync(rawPath)) return path.resolve(rawPath);
+            const resolved = resolveExtensionDir(e?.id);
+            if (resolved) return path.resolve(resolved);
+            return null;
+        })
+        .filter(Boolean);
+    const hasEnabledExtensions = profileAddons.length > 0;
+    const verifiedExitIpv4 = isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null;
+    const hasVerifiedExitIpv6 = isVerifiedPublicExitIpv6(proxy);
+    const ipv4OnlyProxy = Boolean(verifiedExitIpv4 && !hasVerifiedExitIpv6);
+    const rawColorScheme = String(profile?.overrides?.colorScheme || '').trim().toLowerCase();
+    const colorSchemeMode = rawColorScheme === 'dark' ? 'dark' : 'light';
+    const useDarkTheme = colorSchemeMode === 'dark';
+    const rawWebgpuOverride = String(profile?.overrides?.webgpu || '').trim().toLowerCase();
+    const webgpuMode = rawWebgpuOverride === 'enabled' || rawWebgpuOverride === 'disabled'
+        ? rawWebgpuOverride
+        : 'auto';
+
     const baseFirefoxPrefs = {
-        'xpinstall.signatures.required': false,
-        'extensions.autoDisableScopes': 0,
-        'extensions.enabledScopes': 15,
-        'extensions.startupScanScopes': 15,
-        'extensions.install.requireSecureURI': false,
-        'extensions.installDistroAddons': true,
-        'extensions.experiments.enabled': true,
-        'extensions.webextensions.restrictedDomains': '',
+        ...(hasEnabledExtensions
+            ? {
+                'xpinstall.signatures.required': false,
+                'extensions.autoDisableScopes': 0,
+                'extensions.enabledScopes': 15,
+                'extensions.startupScanScopes': 15,
+                'extensions.install.requireSecureURI': false
+            }
+            : {}),
         'browser.shell.checkDefaultBrowser': false,
         'browser.startup.homepage_override.mstone': 'ignore',
         'datareporting.policy.firstRunURL': '',
@@ -3213,7 +2964,7 @@ async function buildCamoufoxLaunchBundle({
         'geo.provider.use_gpsd': false,
         'geo.provider.use_geoclue': false,
         'geo.provider.network.url': geoDataUrl,
-        ...buildProxyPrefsObject(relay || proxy)
+        ...buildProxyPrefsObject(relay || proxy, { ipv4Only: ipv4OnlyProxy })
     };
 
     const interactiveHistoryAndSessionPrefs = headless
@@ -3259,6 +3010,8 @@ async function buildCamoufoxLaunchBundle({
             firefoxUserPrefs: {
                 ...baseFirefoxPrefs,
                 ...interactiveHistoryAndSessionPrefs,
+                'ui.systemUsesDarkTheme': useDarkTheme ? 1 : 0,
+                'layout.css.prefers-color-scheme.content-override': useDarkTheme ? 0 : 1,
                 'general.useragent.override': fallbackUa,
                 ...(allowedFonts ? { 'font.system.whitelist': allowedFonts } : {})
             },
@@ -3274,7 +3027,6 @@ async function buildCamoufoxLaunchBundle({
         import('camoufox/dist/pycompat.js'),
         import('camoufox/dist/host_rendering.js')
     ]);
-    const verifiedExitIpv4 = isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null;
     const osTaskbarReserve = preset.os === 'macos' ? 76 : preset.os === 'windows' ? 48 : 0;
     const availW = geoLocale.effectiveScreenW;
     const availH = Math.max(600, geoLocale.effectiveScreenH - osTaskbarReserve);
@@ -3364,19 +3116,8 @@ async function buildCamoufoxLaunchBundle({
         }
     }
 
-    const activeState = loadState();
-    const profileAddons = (activeState.extensions?.[profile?.id] || [])
-        .map((e) => {
-            const rawPath = e?.path;
-            if (rawPath && fs.existsSync(rawPath)) return path.resolve(rawPath);
-            const resolved = resolveExtensionDir(e?.id);
-            if (resolved) return path.resolve(resolved);
-            return null;
-        })
-        .filter(Boolean);
-
     const bundleCoreCacheKey = JSON.stringify([
-        'v9',
+        'v11',
         String(profile?.id || ''),
         profileAddons.join('|'),
         preset.presetId,
@@ -3387,6 +3128,9 @@ async function buildCamoufoxLaunchBundle({
         Boolean(headless),
         hostScreenMaxKey,
         canvasNoiseOpt ?? 'auto',
+        colorSchemeMode,
+        webgpuMode,
+        ipv4OnlyProxy,
         profile?.fp_seed ?? '',
         geoLocale.country || '',
         geoLocale.primaryLang || '',
@@ -3433,7 +3177,12 @@ async function buildCamoufoxLaunchBundle({
             'geolocation:latitude': geoLocale.geolocation.latitude,
             'geolocation:longitude': geoLocale.geolocation.longitude,
             'geolocation:accuracy': geoLocale.geolocation.accuracy,
-            ...(verifiedExitIpv4 ? { 'webrtc:ipv4': verifiedExitIpv4 } : {})
+            ...(verifiedExitIpv4
+                ? {
+                      'webrtc:ipv4': verifiedExitIpv4,
+                      ...(ipv4OnlyProxy ? { 'network:ipv4Only': true } : {})
+                  }
+                : {})
         };
 
         const fallbackWinIntelTuple = ['Google Inc. (Intel)', 'ANGLE (Intel, Intel(R) HD Graphics 400 Direct3D11 vs_5_0 ps_5_0), or similar'];
@@ -3445,7 +3194,7 @@ async function buildCamoufoxLaunchBundle({
                 headless: Boolean(headless),
                 humanize: true,
                 exclude_addons: ['UBO'],
-                ...(profileAddons.length > 0 ? { addons: profileAddons } : {}),
+                ...(headless && hasEnabledExtensions ? { addons: profileAddons } : {}),
                 ...(canvasNoiseOpt !== undefined ? { canvas_noise: canvasNoiseOpt } : {}),
                 locale: geoLocale.languages,
                 webgl_config: donorTuple,
@@ -3461,7 +3210,7 @@ async function buildCamoufoxLaunchBundle({
                 headless: Boolean(headless),
                 humanize: true,
                 exclude_addons: ['UBO'],
-                ...(profileAddons.length > 0 ? { addons: profileAddons } : {}),
+                ...(headless && hasEnabledExtensions ? { addons: profileAddons } : {}),
                 ...(canvasNoiseOpt !== undefined ? { canvas_noise: canvasNoiseOpt } : {}),
                 locale: geoLocale.languages,
                 ...(preset.os === 'windows' ? { webgl_config: fallbackWinIntelTuple } : {}),
@@ -3479,8 +3228,9 @@ async function buildCamoufoxLaunchBundle({
 
         // Parse with Camoufox's Python-compatible parser so integral PyFloats (1.0, 0.0) in WebGL params stay intact
         const parsedCfg = pycompatMod.parsePyJson(rawBlob);
-        // Strip default uBlock Origin addon while keeping custom profile extensions active
-        if (profileAddons.length > 0) {
+        // Single-path extension loading: persistent profiles load exclusively from browser-data/extensions/*.xpi;
+        // ephemeral headless probes load enabled addons via CAMOU_CONFIG.addons.
+        if (headless && hasEnabledExtensions) {
             parsedCfg.addons = profileAddons;
         } else {
             delete parsedCfg.addons;
@@ -3507,14 +3257,25 @@ async function buildCamoufoxLaunchBundle({
             : new pycompatMod.PyFloat(Number(geoLocale.effectiveDpr));
         parsedCfg['AudioContext:sampleRate'] = preset.os === 'macos' ? 48000 : 44100;
         parsedCfg['AudioContext:maxChannelCount'] = 2;
-        // Deterministic per-profile AudioContext outputLatency matching target OS hardware audio buffer
-        const audioLatencySeed = Math.abs(Number(profile?.fp_seed || seedFromId(profile?.id || preset.presetId || 'default'))) % 7;
-        const spoofedAudioLatency = preset.os === 'macos'
-            ? Number((0.005 + audioLatencySeed * 0.001).toFixed(3))
-            : (preset.os === 'windows'
-                ? Number((0.010 + audioLatencySeed * 0.002).toFixed(3))
-                : Number((0.008 + audioLatencySeed * 0.002).toFixed(3)));
-        parsedCfg['AudioContext:outputLatency'] = new pycompatMod.PyFloat(spoofedAudioLatency);
+        // On native macOS hosts running macOS presets, omit AudioContext:outputLatency so Gecko natively
+        // reports outputLatency === 0 while state === "suspended" and > 0 only after user-gesture resume().
+        // Inject deterministic OS-matched outputLatency only when emulating cross-OS (e.g. Windows/Linux on Mac).
+        const isNativeMacAudio = preset.os === 'macos' && process.platform === 'darwin';
+        let spoofedAudioLatency = null;
+        if (isNativeMacAudio) {
+            delete parsedCfg['AudioContext:outputLatency'];
+        } else {
+            const audioLatencySeed = Math.abs(Number(profile?.fp_seed || seedFromId(profile?.id || preset.presetId || 'default'))) % 7;
+            spoofedAudioLatency = preset.os === 'macos'
+                ? Number((0.005 + audioLatencySeed * 0.001).toFixed(3))
+                : (preset.os === 'windows'
+                    ? Number((0.010 + audioLatencySeed * 0.002).toFixed(3))
+                    : Number((0.008 + audioLatencySeed * 0.002).toFixed(3)));
+            parsedCfg['AudioContext:outputLatency'] = new pycompatMod.PyFloat(spoofedAudioLatency);
+        }
+        if (ipv4OnlyProxy) {
+            parsedCfg['network:ipv4Only'] = true;
+        }
         if (preset.os === 'windows') {
             parsedCfg['input:windowsKeyboard'] = true;
         }
@@ -3719,14 +3480,32 @@ async function buildCamoufoxLaunchBundle({
 
     const cpuIdentityCode = cpuArch === 'arm' ? 3 : cpuManufacturer === 'amd' ? 2 : 1;
     const isAppleSiliconTarget = preset.os === 'macos' && /^Apple\s+M\d/i.test(String(geoLocale.effectiveGpuRenderer));
-    const webgpuShouldEnable = preset.os === 'windows' || isAppleSiliconTarget;
+    const isM3OrNewerAppleTarget = preset.os === 'macos' && /^Apple\s+M[3-9]/i.test(String(geoLocale.effectiveGpuRenderer));
     const canvasNoiseActive = String(cachedCore.builtPrefs?.['privacy.baselineFingerprintingProtection.overrides'] || '')
         .includes('CanvasImageExtractionPrompt');
+    const webgpuShouldEnable = webgpuMode === 'disabled'
+        ? false
+        : (preset.os === 'windows' || isAppleSiliconTarget);
+    let webgpuBlacklistCode = 4;
+    if (isAppleSiliconTarget && process.platform === 'darwin' && !canvasNoiseActive) {
+        if (webgpuMode === 'enabled') {
+            webgpuBlacklistCode = 1;
+        } else if (webgpuMode === 'disabled') {
+            webgpuBlacklistCode = 4;
+        } else {
+            // In 'auto' mode, expose native Apple9/Apple10 Metal limits (maxTextureDimension2D=32767)
+            // only on M3/M4/M5 presets; mask adapter (4) on M1/M2 presets to prevent Apple7/8 vs Apple9/10 skew.
+            webgpuBlacklistCode = isM3OrNewerAppleTarget ? 1 : 4;
+        }
+    }
     const mergedPrefs = {
         ...cachedCore.builtPrefs,
         ...baseFirefoxPrefs,
         ...interactiveHistoryAndSessionPrefs,
         'general.cpu_identity': cpuIdentityCode,
+        // Pin OS/content color-scheme deterministically per profile (default light) so host Dark Mode never leaks
+        'ui.systemUsesDarkTheme': useDarkTheme ? 1 : 0,
+        'layout.css.prefers-color-scheme.content-override': useDarkTheme ? 0 : 1,
         // Keep geolocation permission at default "prompt" (0) instead of Camoufox launchOptions' global "granted" (1)
         'permissions.default.geo': 0,
         // Use Camoufox C++ virtual spoofed camera/microphone streams instead of opening physical host webcam/mic
@@ -3735,9 +3514,7 @@ async function buildCamoufoxLaunchBundle({
         'webgl.forbid-software': false,
         'dom.webserial.enabled': false,
         'dom.webgpu.enabled': webgpuShouldEnable,
-        // Block host Apple Metal adapter whenever target OS is not macOS, target GPU is not Apple Silicon,
-        // or canvas placeholder noise is active (exposing hardware WebGPU alongside RFP canvas noise is a contradiction)
-        'gfx.blacklist.webgpu': isAppleSiliconTarget && process.platform === 'darwin' && !canvasNoiseActive ? 1 : 4,
+        'gfx.blacklist.webgpu': webgpuBlacklistCode,
         // Pin CSS resolution explicitly so Retina macOS hosts match both 1x Windows/Linux and 2x Mac DPRs
         'layout.css.devPixelsPerPx': String(geoLocale.effectiveDpr)
     };
@@ -3758,23 +3535,35 @@ async function buildCamoufoxLaunchBundle({
     };
 }
 
-function writeFirefoxUserJs(browserDataDir, firefoxUserPrefs = {}) {
+function writeFirefoxUserJs(browserDataDir, firefoxUserPrefs = {}, { allowUnsignedExtensions = false } = {}) {
     const lines = [
         '// Generated by Camoufox Studio — per-profile C++ & network isolation prefs'
     ];
-    // Enforce unsigned sideloading addon prefs so Firefox never disables app/system extensions
-    const enforcedAddonPrefs = {
-        'xpinstall.signatures.required': false,
-        'extensions.autoDisableScopes': 0,
-        'extensions.enabledScopes': 15,
-        'extensions.startupScanScopes': 15,
-        'extensions.install.requireSecureURI': false,
-        'extensions.installDistroAddons': true,
-        'extensions.experiments.enabled': true,
-        'extensions.webextensions.restrictedDomains': ''
-    };
+    const shouldAllowUnsigned = Boolean(
+        allowUnsignedExtensions || firefoxUserPrefs['xpinstall.signatures.required'] === false
+    );
+    const sanitizedPrefs = { ...firefoxUserPrefs };
+    delete sanitizedPrefs['extensions.experiments.enabled'];
+    delete sanitizedPrefs['extensions.webextensions.restrictedDomains'];
+    delete sanitizedPrefs['extensions.installDistroAddons'];
+    if (!shouldAllowUnsigned) {
+        delete sanitizedPrefs['xpinstall.signatures.required'];
+        delete sanitizedPrefs['extensions.autoDisableScopes'];
+        delete sanitizedPrefs['extensions.enabledScopes'];
+        delete sanitizedPrefs['extensions.startupScanScopes'];
+        delete sanitizedPrefs['extensions.install.requireSecureURI'];
+    }
+    const enforcedAddonPrefs = shouldAllowUnsigned
+        ? {
+            'xpinstall.signatures.required': false,
+            'extensions.autoDisableScopes': 0,
+            'extensions.enabledScopes': 15,
+            'extensions.startupScanScopes': 15,
+            'extensions.install.requireSecureURI': false
+        }
+        : {};
     const finalPrefs = {
-        ...firefoxUserPrefs,
+        ...sanitizedPrefs,
         ...enforcedAddonPrefs
     };
     for (const [k, v] of Object.entries(finalPrefs)) {
@@ -4483,16 +4272,17 @@ async function debugInspectProfile(state, { profileId, action = null, targetUrl 
             await allPages[allPages.length - 1].goto(targetUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
         } catch {}
     }
+    let downgradeActionResult = null;
+    if (action === 'click_downgrade') {
+        downgradeActionResult = await downgradeGoogleQrForProfile(state, { profileId: id });
+    }
     const pageReports = [];
     for (let i = 0; i < allPages.length; i++) {
         const p = allPages[i];
         try {
             const url = p.url();
             const title = await p.title().catch(() => '');
-            const report = await p.evaluate(async (doAction) => {
-                const panel = document.getElementById('google-qr-sms-helper-panel');
-                const statusEl = document.getElementById('google-qr-sms-helper-status');
-                const btn = document.getElementById('google-qr-sms-helper-btn');
+            const report = await p.evaluate(() => {
                 const images = Array.from(document.querySelectorAll('img')).map((img) => ({
                     src: (img.src || '').slice(0, 100),
                     w: img.clientWidth,
@@ -4507,25 +4297,20 @@ async function debugInspectProfile(state, { profileId, action = null, targetUrl 
                 }));
                 const bodySnippet = (document.body ? document.body.innerText || '' : '').slice(0, 400);
 
-                let actionResult = null;
-                if (doAction === 'click_downgrade' && btn) {
-                    btn.click();
-                    actionResult = 'clicked';
-                }
-
                 return {
-                    hasPanel: Boolean(panel),
-                    panelVisible: panel ? window.getComputedStyle(panel).display !== 'none' : false,
-                    statusText: statusEl ? statusEl.textContent : null,
-                    btnText: btn ? btn.textContent : null,
-                    btnDisabled: btn ? btn.disabled : null,
                     images,
                     canvases,
-                    bodySnippet,
-                    actionResult
+                    bodySnippet
                 };
-            }, action);
-            pageReports.push({ pageIndex: i, url, title, ...report });
+            });
+            pageReports.push({
+                pageIndex: i,
+                url,
+                title,
+                qrDowngraded: Boolean(session.downgradedPages?.has(p)),
+                actionResult: downgradeActionResult,
+                ...report
+            });
         } catch (err) {
             pageReports.push({ pageIndex: i, url: p.url(), error: err.message });
         }
@@ -4609,7 +4394,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const prefsJsPath = path.join(browserDataDir, 'prefs.js');
         if (fs.existsSync(prefsJsPath)) {
             const rawPrefs = fs.readFileSync(prefsJsPath, 'utf8');
-            const stalePrefRegex = /general\.useragent\.override|general\.cpu_identity|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.provider\.network\.url|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.devPixelsPerPx|gfx\.blacklist\.webgpu|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.scrollToClick|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:baselineFingerprintingProtection\.overrides|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|installedDistroAddon\.)|xpinstall\.signatures\.required/;
+            const stalePrefRegex = /general\.useragent\.override|general\.cpu_identity|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.provider\.network\.url|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|gfx\.blacklist\.webgpu|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme)|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:baselineFingerprintingProtection\.overrides|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
             const cleanedPrefs = rawPrefs
                 .split(/\r?\n/)
                 .filter((line) => !stalePrefRegex.test(line))
@@ -4738,9 +4523,15 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 const extData = JSON.parse(fs.readFileSync(extJsonPath, 'utf8'));
                 let modified = false;
                 if (Array.isArray(extData.addons)) {
-                    for (const addon of extData.addons) {
-                        if (addon.id === 'google-qr-sms-helper@camoufox.local') {
-                            if (enabledExtIds.has('google-qr-sms-helper')) {
+                    if (enabledExtIds.has('google-qr-sms-helper')) {
+                        // Purge shadowed app-global entries so only app-profile remains active
+                        const beforeLen = extData.addons.length;
+                        extData.addons = extData.addons.filter(
+                            (addon) => !(addon.id === 'google-qr-sms-helper@camoufox.local' && addon.location && addon.location !== 'app-profile')
+                        );
+                        if (extData.addons.length !== beforeLen) modified = true;
+                        for (const addon of extData.addons) {
+                            if (addon.id === 'google-qr-sms-helper@camoufox.local') {
                                 if (!addon.active || !addon.visible || addon.userDisabled || addon.appDisabled || addon.embedderDisabled || addon.softDisabled) {
                                     addon.active = true;
                                     addon.visible = true;
@@ -4752,6 +4543,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                 }
                             }
                         }
+                    } else {
+                        const beforeLen = extData.addons.length;
+                        extData.addons = extData.addons.filter((addon) => addon.id !== 'google-qr-sms-helper@camoufox.local');
+                        if (extData.addons.length !== beforeLen) modified = true;
                     }
                 }
                 if (modified) {
@@ -4776,9 +4571,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         );
     }
 
+    // Check macOS ephemeral port range health once (read-only warning if sysctl portrange.first < 49152)
+    checkMacOsEphemeralPortRange();
+
+    const effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
+
     // Start per-profile proxy relay + TCP<->UDP bridge in parallel with Dock icon wrapper
     const [relay, branded] = await Promise.all([
-        startProfileNetworkEngine(profile.id, proxy, networkConfig),
+        startProfileNetworkEngine(profile.id, proxy, effectiveNetworkConfig),
         (browser.kind === 'firefox' || browser.kind === 'camoufox')
             ? ensureProfileDockExecutable(runtimeRoot, browser, profile)
             : Promise.resolve({ executable: browser.executable, appPath: null, icnsPath: null })
@@ -4798,57 +4598,24 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const executable = branded.executable || browser.executable;
         const dockIcnsPath = branded.icnsPath || null;
 
-        // Deploy application-level extensions to distribution/extensions and browser/extensions.
-        // Firefox compiled with --with-unsigned-addon-scopes=app,system only loads unsigned extensions
-        // from application/system scopes.
+        // Single-path extension hygiene: purge legacy app-global / distribution copies so addons
+        // load exclusively from per-profile browser-data/extensions/*.xpi when enabled.
         try {
             const isMacApp = executable.includes('/Contents/MacOS/');
             const appResourcesDir = isMacApp
                 ? path.resolve(path.dirname(executable), '..', 'Resources')
                 : path.dirname(executable);
 
-            const browserExtDir = path.join(appResourcesDir, 'browser', 'extensions');
-            const browserQrXpi = path.join(browserExtDir, 'google-qr-sms-helper@camoufox.local.xpi');
-            const distExtDir = path.join(appResourcesDir, 'distribution', 'extensions');
-            const distQrXpi = path.join(distExtDir, 'google-qr-sms-helper@camoufox.local.xpi');
+            const browserQrXpi = path.join(appResourcesDir, 'browser', 'extensions', 'google-qr-sms-helper@camoufox.local.xpi');
+            const distQrXpi = path.join(appResourcesDir, 'distribution', 'extensions', 'google-qr-sms-helper@camoufox.local.xpi');
 
-            // Purge distribution/extensions to avoid Firefox copying unsigned addons into app-profile
-            try {
-                if (fs.existsSync(distQrXpi)) fs.rmSync(distQrXpi, { force: true });
-            } catch {}
-
-            if (enabledExtIds.has('google-qr-sms-helper')) {
-                const xpiSrc = resolveExtensionXpi('google-qr-sms-helper');
-                if (xpiSrc && fs.existsSync(xpiSrc)) {
-                    const target = browserQrXpi;
-                    try {
-                        fs.mkdirSync(path.dirname(target), { recursive: true });
-                        let needCopy = true;
-                        if (fs.existsSync(target)) {
-                            const srcStat = fs.statSync(xpiSrc);
-                            const dstStat = fs.statSync(target);
-                            if (srcStat.size === dstStat.size && Math.abs(srcStat.mtimeMs - dstStat.mtimeMs) < 1000) {
-                                needCopy = false;
-                            }
-                        }
-                        if (needCopy) {
-                            fs.copyFileSync(xpiSrc, target);
-                        }
-                    } catch (err) {
-                        console.warn(`[Camoufox Studio] Failed to deploy extension to ${target}:`, err?.message || err);
-                    }
-                } else {
-                    console.warn('[Camoufox Studio] google-qr-sms-helper.xpi not found for deployment.');
-                }
-            } else {
+            for (const legacyAppXpi of [distQrXpi, browserQrXpi]) {
                 try {
-                    if (fs.existsSync(browserQrXpi)) {
-                        fs.rmSync(browserQrXpi, { force: true });
-                    }
+                    if (fs.existsSync(legacyAppXpi)) fs.rmSync(legacyAppXpi, { force: true });
                 } catch {}
             }
         } catch (deployErr) {
-            console.warn('[Camoufox Studio] Failed to synchronize application extensions:', deployErr?.message || deployErr);
+            console.warn('[Camoufox Studio] Failed to clean legacy application extensions:', deployErr?.message || deployErr);
         }
 
         const envCfg = readEditableEnv();
@@ -4918,7 +4685,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             : [startPageUrl, ...sanitizeSessionTabUrls(startUrls)];
 
         if (browser.kind === 'firefox' || browser.kind === 'camoufox') {
-            writeFirefoxUserJs(browserDataDir, launchBundle.firefoxUserPrefs);
+            writeFirefoxUserJs(browserDataDir, launchBundle.firefoxUserPrefs, {
+                allowUnsignedExtensions: enabledExtIds.size > 0
+            });
             writeFirefoxUserChrome(browserDataDir, { profile, projectName });
         }
 
@@ -5173,7 +4942,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     relay?.dohPort,
                     relay?.tcp2udpPort
                 ].filter((p) => Number.isInteger(p) && p > 0);
-                await attachNetworkOnlySecurityGuard(pwContext, {
+                const { downgradedPages } = await attachStandardStudioContextHooks(pwContext, {
                     profileId: profile.id,
                     geoLocale,
                     trafficRecorder,
@@ -5183,6 +4952,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     allowInteractiveLoopbackNavigation: true,
                     allowedFileUrls: [startPageUrl],
                     blocklists: profile.blocklists || [],
+                    qrHelperEnabled: enabledExtIds.has('google-qr-sms-helper'),
                     onBlockedAttempt: (blockedEvent) => {
                         try {
                             trafficRecorder?.recordSecurityBlock?.(blockedEvent);
@@ -5191,12 +4961,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         }
                     }
                 });
-
-                // 双重保障机制：为 Playwright Context 注入 Google 验证码降级全流程兜底 (DOM Navigator + jsQR + InitScript 卡片)
-                await attachGoogleVerificationDualFallback(pwContext, { geoLocale });
-
+                session.downgradedPages = downgradedPages;
                 if (trafficRecorder) {
-                    await trafficRecorder.attachContext(pwContext);
                     trafficRecorder.setStep('session-open');
                 }
 
@@ -5284,10 +5050,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     try {
                         const popupPromise = pwContext.waitForEvent('page', { timeout: 3500 });
                         await startTab.evaluate((u) => {
-                            const prev = document.getElementById('__camoufox_studio_tab_opener');
+                            const prev = document.querySelector('a[data-open-tab="1"]');
                             if (prev) prev.remove();
                             const a = document.createElement('a');
-                            a.id = '__camoufox_studio_tab_opener';
+                            a.setAttribute('data-open-tab', '1');
                             a.href = u;
                             a.target = '_blank';
                             a.rel = 'noopener noreferrer';
@@ -5295,14 +5061,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             a.style.cssText = 'position:fixed;left:0;top:0;width:6px;height:6px;opacity:0.01;z-index:2147483647';
                             document.body.appendChild(a);
                         }, extraUrl);
-                        await startTab.locator('#__camoufox_studio_tab_opener').click({ force: true, timeout: 2000 });
+                        await startTab.locator('a[data-open-tab="1"]').click({ force: true, timeout: 2000 });
                         await popupPromise.catch(() => null);
                         await startTab.evaluate(() => {
-                            document.getElementById('__camoufox_studio_tab_opener')?.remove();
+                            document.querySelector('a[data-open-tab="1"]')?.remove();
                         }).catch(() => {});
                     } catch {
                         await startTab.evaluate(() => {
-                            document.getElementById('__camoufox_studio_tab_opener')?.remove();
+                            document.querySelector('a[data-open-tab="1"]')?.remove();
                         }).catch(() => {});
                     }
                 }
@@ -6638,7 +6404,55 @@ function startEphemeralProbeServer() {
                 res.end(body);
                 return;
             }
-            const html = `<!doctype html><html><head><meta charset="utf-8"><title>Camoufox Live Coherence Probe</title></head><body><h1>Camoufox Runtime & Pre-TLS Wire Probe</h1><button id="probe-btn">Trigger Probe</button></body></html>`;
+            const mwProbeScript = [
+                '(function(){',
+                '  var fnToString = Function.prototype.toString;',
+                '  var nativeRe = /^function\\s+(?:get\\s+|set\\s+)?[\\w$]*\\(\\)\\s*\\{\\s*\\[native code\\]\\s*\\}$/s;',
+                '  var forbidden = [',
+                '    "__playwright", "__playwright__binding__", "__playwright__binding__controller__",',
+                '    "__pw_manual", "__camoufox_proxy_country__", "__camoufox_resolve_qr_target__",',
+                '    "__camoufox_downgrade_qr__", "__googleQrSmsHelper", "__puppeteer_evaluation_script__",',
+                '    "_selenium", "callPhantom", "_phantom", "domAutomation", "domAutomationController",',
+                '    "_WEBDRIVER_ELEM_CACHE"',
+                '  ];',
+                '  var winOwn = Object.getOwnPropertyNames(window);',
+                '  var leakedGlobals = forbidden.filter(function(k){ return k in window; });',
+                '  for (var i = 0; i < winOwn.length; i++) {',
+                '    var k = winOwn[i];',
+                '    if ((k.indexOf("__playwright") === 0 || k.indexOf("__camoufox") === 0 || k.indexOf("__googleQr") === 0) && leakedGlobals.indexOf(k) < 0) {',
+                '      leakedGlobals.push(k);',
+                '    }',
+                '  }',
+                '  var navProps = ["userAgent","appVersion","platform","vendor","oscpu","hardwareConcurrency","maxTouchPoints","languages","language","webdriver","buildID","pdfViewerEnabled","cookieEnabled"];',
+                '  var ownNav = (typeof Navigator === "function" && navigator instanceof Navigator) ? Object.getOwnPropertyNames(navigator) : navProps.filter(function(p){ return Object.prototype.hasOwnProperty.call(navigator, p); });',
+                '  var navProto = Object.getPrototypeOf(navigator);',
+                '  var getters = {};',
+                '  for (var j = 0; j < navProps.length; j++) {',
+                '    var p = navProps[j];',
+                '    var d = navProto ? Object.getOwnPropertyDescriptor(navProto, p) : undefined;',
+                '    if (!d || typeof d.get !== "function") {',
+                '      getters[p] = { exists: Boolean(d), isGetter: false, enumerable: Boolean(d && d.enumerable), configurable: Boolean(d && d.configurable), getterName: null, hasPrototype: false, brandCheckThrowsTypeError: false, source: null, isNative: false };',
+                '    } else {',
+                '      var src = fnToString.call(d.get);',
+                '      var gName = d.get.name;',
+                '      var hasProto = "prototype" in d.get;',
+                '      var brandThrows = false;',
+                '      try { d.get.call({}); } catch (e) { brandThrows = Boolean(e && (e instanceof TypeError || e.name === "TypeError")); }',
+                '      getters[p] = {',
+                '        exists: true, isGetter: true, enumerable: d.enumerable === true, configurable: d.configurable === true,',
+                '        getterName: gName, hasPrototype: hasProto, brandCheckThrowsTypeError: brandThrows, source: src,',
+                '        isNative: nativeRe.test(src) && gName === ("get " + p) && !hasProto && d.enumerable === true && d.configurable === true && brandThrows',
+                '      };',
+                '    }',
+                '  }',
+                '  var out = document.createElement("script");',
+                '  out.id = "mw-probe-result";',
+                '  out.type = "application/json";',
+                '  out.textContent = JSON.stringify({ automationGlobals: leakedGlobals, ownNavigatorOverrides: ownNav, navigatorGetters: getters });',
+                '  (document.body || document.documentElement).appendChild(out);',
+                '})();'
+            ].join('\n');
+            const html = `<!doctype html><html><head><meta charset="utf-8"><title>Camoufox Live Coherence Probe</title></head><body><h1>Camoufox Runtime & Pre-TLS Wire Probe</h1><button id="probe-btn">Trigger Probe</button><script>${mwProbeScript}</script></body></html>`;
             res.writeHead(200, {
                 'Content-Type': 'text/html; charset=utf-8',
                 'Set-Cookie': 'OTZ=8517545_88_88_104100_84_446760; Path=/; SameSite=Lax',
@@ -6849,18 +6663,22 @@ async function runSingleHeadlessCamoufoxProbe({
             geolocation: geoLocale.geolocation
         });
 
-        await attachNetworkOnlySecurityGuard(pwContext, {
+        const probeState = loadState();
+        const enabledProbeExtIds = new Set(
+            (probeState.extensions?.[profile?.id] || []).map((x) => x.id)
+        );
+        await attachStandardStudioContextHooks(pwContext, {
             profileId: probeId,
             geoLocale,
             trafficRecorder: recorder,
             allowedPorts: probePort ? [probePort] : [],
             allowSameOriginLocalDev: Boolean(probePort),
+            qrHelperEnabled: enabledProbeExtIds.has('google-qr-sms-helper'),
             onBlockedAttempt: (blockedEvent) => {
                 try { recorder.recordSecurityBlock?.(blockedEvent); } catch {}
             }
         });
 
-        await recorder.attachContext(pwContext);
         recorder.setStep('live-audit-navigation');
         const page = await pwContext.newPage();
         await recorder.attachPage(page);
@@ -6878,6 +6696,45 @@ async function runSingleHeadlessCamoufoxProbe({
         }
         await new Promise((r) => setTimeout(r, 200));
         telemetry = await collectBrowserFingerprint(page);
+        const mwProbe = await page.evaluate(() => {
+            const el = document.getElementById('mw-probe-result');
+            if (!el || !el.textContent) return null;
+            try { return JSON.parse(el.textContent); } catch { return null; }
+        }).catch(() => null);
+        if (mwProbe && telemetry) {
+            if (Array.isArray(mwProbe.automationGlobals) && mwProbe.automationGlobals.length > 0) {
+                telemetry.automationGlobals = [
+                    ...new Set([...(telemetry.automationGlobals || []), ...mwProbe.automationGlobals])
+                ];
+            }
+            if (telemetry.prototypeIntegrity) {
+                if (Array.isArray(mwProbe.ownNavigatorOverrides) && mwProbe.ownNavigatorOverrides.length > 0) {
+                    telemetry.prototypeIntegrity.ownNavigatorOverrides = [
+                        ...new Set([...(telemetry.prototypeIntegrity.ownNavigatorOverrides || []), ...mwProbe.ownNavigatorOverrides])
+                    ];
+                }
+                if (mwProbe.navigatorGetters && typeof mwProbe.navigatorGetters === 'object') {
+                    telemetry.prototypeIntegrity.navigatorGetters = telemetry.prototypeIntegrity.navigatorGetters || {};
+                    for (const [prop, desc] of Object.entries(mwProbe.navigatorGetters)) {
+                        if (desc && desc.exists && !desc.isNative) {
+                            telemetry.prototypeIntegrity.navigatorGetters[prop] = desc;
+                        }
+                    }
+                    if (telemetry.prototypeIntegrity.navigatorGetters.userAgent) {
+                        telemetry.prototypeIntegrity.userAgentGetter = telemetry.prototypeIntegrity.navigatorGetters.userAgent;
+                    }
+                    if (telemetry.prototypeIntegrity.navigatorGetters.webdriver) {
+                        telemetry.prototypeIntegrity.webdriverGetter = telemetry.prototypeIntegrity.navigatorGetters.webdriver;
+                    }
+                    if (telemetry.prototypeIntegrity.navigatorGetters.platform) {
+                        telemetry.prototypeIntegrity.platformGetter = telemetry.prototypeIntegrity.navigatorGetters.platform;
+                    }
+                    if (telemetry.prototypeIntegrity.navigatorGetters.hardwareConcurrency) {
+                        telemetry.prototypeIntegrity.hardwareConcurrencyGetter = telemetry.prototypeIntegrity.navigatorGetters.hardwareConcurrency;
+                    }
+                }
+            }
+        }
 
         // Live active probe for WebRTC ICE candidates, unpermitted mediaDevices labels, WebGPU adapter & lazy voices
         liveExtra = await page.evaluate(async () => {
@@ -6887,12 +6744,15 @@ async function runSingleHeadlessCamoufoxProbe({
                     iceGatheringCompleted: false,
                     candidateIps: [],
                     candidatePorts: [],
+                    mdnsHostPorts: [],
                     mdnsCandidates: [],
                     privateIpLeaked: false
                 },
                 unpermittedLabelsLeaked: false,
                 mediaDevicesCount: 0,
+                webgpuAdapterAvailable: null,
                 webgpuAdapterInfo: null,
+                webgpuLimits: null,
                 speechVoices: []
             };
             try {
@@ -6925,8 +6785,20 @@ async function runSingleHeadlessCamoufoxProbe({
                 if (navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
                     const adp = await Promise.race([
                         navigator.gpu.requestAdapter(),
-                        new Promise((r) => setTimeout(() => r(null), 600))
+                        new Promise((r) => setTimeout(() => r(undefined), 600))
                     ]);
+                    if (adp !== undefined) {
+                        out.webgpuAdapterAvailable = Boolean(adp);
+                    }
+                    if (adp && adp.limits) {
+                        out.webgpuLimits = {
+                            maxBufferSize: adp.limits.maxBufferSize,
+                            maxTextureDimension2D: adp.limits.maxTextureDimension2D,
+                            maxComputeWorkgroupSizeX: adp.limits.maxComputeWorkgroupSizeX,
+                            maxStorageBufferBindingSize: adp.limits.maxStorageBufferBindingSize,
+                            maxComputeInvocationsPerWorkgroup: adp.limits.maxComputeInvocationsPerWorkgroup
+                        };
+                    }
                     if (adp && adp.info) {
                         out.webgpuAdapterInfo = {
                             vendor: adp.info.vendor || '',
@@ -6974,6 +6846,9 @@ async function runSingleHeadlessCamoufoxProbe({
                         const candType = typIdx >= 0 ? parts[typIdx + 1] : '';
                         if (/\.local$/i.test(addr)) {
                             out.webrtc.mdnsCandidates.push(addr);
+                            if (proto === 'UDP' && Number.isInteger(port) && port > 0) {
+                                out.webrtc.mdnsHostPorts.push(port);
+                            }
                         } else if (addr) {
                             out.webrtc.candidateIps.push(addr);
                             if (proto === 'UDP' && candType !== 'host' && Number.isInteger(port) && port > 0) {
@@ -6997,6 +6872,8 @@ async function runSingleHeadlessCamoufoxProbe({
         wireSummary = await recorder.stop({ nativeLogsClosed: true }).catch(() => null);
     }
 
+    const hostPortRangeCheck = checkMacOsEphemeralPortRange();
+
     if (liveExtra) {
         if ((!telemetry.speechVoices || telemetry.speechVoices.length === 0) && liveExtra.speechVoices?.length > 0) {
             telemetry.speechVoices = liveExtra.speechVoices;
@@ -7005,6 +6882,9 @@ async function runSingleHeadlessCamoufoxProbe({
             ...telemetry.webrtc,
             ...liveExtra.webrtc,
             proxyRestricted: Boolean(relay || proxy),
+            ...(hostPortRangeCheck.supported && hostPortRangeCheck.first !== null && hostPortRangeCheck.last !== null
+                ? { hostKernelEphemeralRange: [hostPortRangeCheck.first, hostPortRangeCheck.last] }
+                : {}),
             ...(isVerifiedPublicExitIpv4(proxy) ? { expectedPublicIp: String(proxy.last_ip).trim() } : {})
         };
         if (telemetry.stackAndMediaHygiene) {
@@ -7013,9 +6893,17 @@ async function runSingleHeadlessCamoufoxProbe({
                 telemetry.stackAndMediaHygiene.mediaDevices.unpermittedLabelsLeaked = Boolean(liveExtra.unpermittedLabelsLeaked);
             }
         }
-        if (telemetry.webgpu && liveExtra.webgpuAdapterInfo) {
-            telemetry.webgpu.adapterInfo = liveExtra.webgpuAdapterInfo;
-            telemetry.webgpu.adapterAvailable = true;
+        if (telemetry.webgpu) {
+            if (liveExtra.webgpuAdapterAvailable !== null) {
+                telemetry.webgpu.adapterAvailable = Boolean(liveExtra.webgpuAdapterAvailable);
+            }
+            if (liveExtra.webgpuLimits) {
+                telemetry.webgpu.limits = liveExtra.webgpuLimits;
+            }
+            if (liveExtra.webgpuAdapterInfo) {
+                telemetry.webgpu.adapterInfo = liveExtra.webgpuAdapterInfo;
+                telemetry.webgpu.adapterAvailable = true;
+            }
         }
     }
 
@@ -7192,7 +7080,8 @@ async function runSingleHeadlessCamoufoxProbe({
         browserVersion: browser.version,
         geoLocale,
         expectedWebglVendor,
-        expectedWebglRenderer
+        expectedWebglRenderer,
+        hostEphemeralPortRange: hostPortRangeCheck
     };
 }
 
@@ -7384,7 +7273,8 @@ async function auditSingleSavedProfile(state, { profileId, targetUrl } = {}) {
     try {
         let liveProxyExit = null;
         if (linkedProxy && linkedProxy.host && linkedProxy.port && linkedProxy.kind !== 'wireguard') {
-            relay = await startProfileNetworkEngine(`audit-${p.id}`, linkedProxy, state.networkDefaults);
+            const effectiveAuditNetCfg = await resolveEffectiveNetworkConfigForProxy(linkedProxy, state.networkDefaults);
+            relay = await startProfileNetworkEngine(`audit-${p.id}`, linkedProxy, effectiveAuditNetCfg);
             if (!relay) {
                 throw new RpcError(502, `环境 #${p.serial_number || p.id} 代理中继连接失败，无法执行实机代理链路审计。`);
             }
@@ -8995,6 +8885,10 @@ async function handleRpc(method, params = {}) {
         case 'translate_profile_page':
             return translateProfileActivePage(state, params);
 
+        case 'downgrade_google_qr':
+        case 'profile.downgradeGoogleQr':
+            return downgradeGoogleQrForProfile(state, params);
+
         case 'debug_inspect_profile':
             return debugInspectProfile(state, params);
 
@@ -9475,7 +9369,7 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
             if (!extDir) {
                 throw new RpcError(404, `Extension "${extId}" not found in catalogue.`);
             }
-            let extMeta = { id: extId, name: catEntry?.name || extId, version: '1.1.0', path: extDir };
+            let extMeta = { id: extId, name: catEntry?.name || extId, version: '1.2.0', path: extDir };
             try {
                 const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
                 extMeta.name = manifest.name || extMeta.name;
@@ -9510,7 +9404,7 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
             if (!prof) throw new RpcError(404, 'Profile not found.');
             const extDir = resolveExtensionDir(params.extId || 'google-qr-sms-helper');
             if (!extDir) throw new RpcError(404, 'Extension not found.');
-            let extMeta = { id: params.extId || 'google-qr-sms-helper', name: 'Google QR 短信验证助手', version: '1.1.0', path: extDir };
+            let extMeta = { id: params.extId || 'google-qr-sms-helper', name: 'Google QR 短信验证助手', version: '1.2.0', path: extDir };
             try {
                 const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
                 extMeta.name = manifest.name || extMeta.name;
@@ -9528,7 +9422,7 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
             const targetIds = Array.isArray(params.profileIds) ? params.profileIds : [];
             const extDir = resolveExtensionDir(params.extId || 'google-qr-sms-helper');
             if (!extDir) throw new RpcError(404, 'Extension not found.');
-            let extMeta = { id: params.extId || 'google-qr-sms-helper', name: 'Google QR 短信验证助手', version: '1.1.0', path: extDir };
+            let extMeta = { id: params.extId || 'google-qr-sms-helper', name: 'Google QR 短信验证助手', version: '1.2.0', path: extDir };
             try {
                 const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
                 extMeta.name = manifest.name || extMeta.name;
@@ -9862,7 +9756,8 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
                 netd,
                 defaults,
                 dns_presets: Object.values(DNS_DISGUISE_PRESETS),
-                active_relays: activeRelays
+                active_relays: activeRelays,
+                host_ephemeral_port_range: checkMacOsEphemeralPortRange()
             };
         }
 
@@ -10266,6 +10161,7 @@ const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
 
     if (reqUrl.pathname === '/api/health' && req.method === 'GET') {
+        const portRangeStatus = checkMacOsEphemeralPortRange();
         sendJson(res, 200, {
             ok: true,
             service: 'camoufox-studio-ui',
@@ -10275,6 +10171,7 @@ const server = http.createServer(async (req, res) => {
             bootedAt: BRIDGE_BOOTED_AT,
             reexecGeneration: BRIDGE_REEXEC_GENERATION,
             codeUpdatePending: Boolean(pendingCodeReloadInfo),
+            hostEphemeralPortRange: portRangeStatus,
             nonce: process.env.CAMOUFOX_UI_HEALTH_NONCE || null
         });
         return;
@@ -10595,6 +10492,10 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
         console.log(`  Presets    : ${getStudioUsablePresets().length} SKU-verified hardware models`);
         console.log(`  Camoufox   : ${detected ? detected.label : 'Auto-installing baseline Camoufox engine in background...'}`);
         console.log(`  AutoReload : enabled (pid=${process.pid}, gen=${BRIDGE_REEXEC_GENERATION})`);
+        const bootPortRange = checkMacOsEphemeralPortRange();
+        if (bootPortRange.warning) {
+            console.log(`  PortRange  : WARN (${bootPortRange.first}..${bootPortRange.last}) -> ${bootPortRange.remediationCommand}`);
+        }
         console.log('================================================================');
     });
 }

@@ -312,8 +312,8 @@ function buildCoherentTelemetry(os = 'windows') {
                 orientationPortrait: false,
                 colorBitsAtLeast8: true,
                 colorGamutSrgb: true,
-                colorGamutP3: os === 'macos',
-                dynamicRangeHigh: os === 'macos',
+                colorGamutP3: false,
+                dynamicRangeHigh: false,
                 pointerFine: true,
                 pointerCoarse: false,
                 hoverSupported: true
@@ -2163,10 +2163,11 @@ const tests = [
         }
     },
     {
-        name: '69. Check 17 (display-gamut-touch-and-audio-coherence): Detects Apple Silicon P3 gamut mismatch, macOS touch points > 0, pointer:coarse on non-touch desktop, and abnormal AudioContext sampleRate/channels',
+        name: '69. Check 17 (display-gamut-touch-and-audio-coherence): Enforces Gecko macOS colorDepth=30 + p3=false + dynamicRangeHigh=false, macOS touch points === 0, pointer:coarse on non-touch desktop, and AudioContext sampleRate/channels',
         fn: () => {
             const macTampered = buildCoherentTelemetry('macos');
-            macTampered.screen.mediaQueries.colorGamutP3 = false;
+            macTampered.screen.mediaQueries.colorGamutP3 = true;
+            macTampered.screen.mediaQueries.dynamicRangeHigh = true;
             macTampered.navigator.maxTouchPoints = 5;
             macTampered.audio.sampleRate = 8000;
             macTampered.audio.maxChannelCount = 1;
@@ -2175,7 +2176,8 @@ const tests = [
             assert.equal(resMac.passed, false);
             const checkMac = findCheck(resMac, 'display-gamut-touch-and-audio-coherence');
             assert.equal(checkMac.passed, false);
-            assert.match(checkMac.details, /macOS 30-bit Apple Silicon Liquid\/Retina display reports CSS \(color-gamut: p3\) === false/);
+            assert.match(checkMac.details, /macOS Gecko\/Camoufox identity reports CSS \(color-gamut: p3\) === true/);
+            assert.match(checkMac.details, /macOS Gecko\/Camoufox identity reports CSS \(dynamic-range: high\) === true/);
             assert.match(checkMac.details, /macOS desktop\/MacBook identity reports navigator\.maxTouchPoints=5/);
             assert.match(checkMac.details, /AudioContext sampleRate=8000Hz is non-standard/);
             assert.match(checkMac.details, /AudioContext destination\.maxChannelCount=1 is invalid/);
@@ -3946,6 +3948,192 @@ const tests = [
             cleanMacTel.webgl.readPixelsMatchesClearColor = true;
             const cleanMacRes = evaluatePlatformCoherence(cleanMacTel, 'macos', { expectDeterministicCanvas: true });
             assert.equal(cleanMacRes.passed, true);
+        }
+    },
+    {
+        name: '101. Browser-3 Audit Regressions: __camoufox_*/__googleQrSmsHelper/__pw_* globals, 13-prop WebIDL enumerable/getter.name/brand-check, top-level vs iframe descriptor symmetry, Gecko macOS colorDepth=30+p3=false, Gecko wgpu Metal 2147483644 limits, and UDP .local low ephemeral ports',
+        fn: () => {
+            // 1. Detects __camoufox_*, __googleQrSmsHelper, __pw_*, __playwright__binding__* globals
+            for (const leakedGlobal of [
+                '__camoufox_proxy_country__',
+                '__camoufox_downgrade_qr__',
+                '__googleQrSmsHelper',
+                '__pw_custom_hook__',
+                '__playwright__binding__',
+                '__playwright__binding__controller__'
+            ]) {
+                const gTel = buildCoherentTelemetry('macos');
+                gTel.automationGlobals = [leakedGlobal];
+                const gRes = evaluatePlatformCoherence(gTel, 'macos');
+                assert.equal(gRes.passed, false, `Expected leaked global ${leakedGlobal} to fail`);
+                const gChk = findCheck(gRes, 'automation-globals-absence');
+                assert.equal(gChk.passed, false);
+                assert.ok(gChk.details.includes(leakedGlobal));
+            }
+
+            // 2. Detects non-enumerable WebIDL getter, wrong getter.name ("get"), own .prototype, or missing TypeError brand check across 13 Navigator.prototype getters
+            const buildCleanNavGetters = () => {
+                const out = {};
+                for (const prop of CAMOUFOX_COHERENCE_CONSTANTS.navigatorCoreGetterProps) {
+                    out[prop] = {
+                        exists: true,
+                        isGetter: true,
+                        enumerable: true,
+                        configurable: true,
+                        getterName: `get ${prop}`,
+                        hasPrototype: false,
+                        brandCheckThrowsTypeError: true,
+                        source: `function get ${prop}() {\n    [native code]\n}`,
+                        isNative: true
+                    };
+                }
+                return out;
+            };
+
+            const cleanProtoTel = buildCoherentTelemetry('macos');
+            cleanProtoTel.prototypeIntegrity.navigatorGetters = buildCleanNavGetters();
+            cleanProtoTel.iframeParity.navigatorGetters = buildCleanNavGetters();
+            assert.equal(evaluatePlatformCoherence(cleanProtoTel, 'macos').passed, true);
+
+            // Tamper enumerable=false on appVersion (one of the 13 core getters)
+            const enumTampered = buildCoherentTelemetry('macos');
+            enumTampered.prototypeIntegrity.navigatorGetters = buildCleanNavGetters();
+            enumTampered.prototypeIntegrity.navigatorGetters.appVersion.enumerable = false;
+            const enumRes = evaluatePlatformCoherence(enumTampered, 'macos');
+            assert.equal(enumRes.passed, false);
+            assert.match(findCheck(enumRes, 'navigator-prototype-integrity').details, /appVersion getter enumerable=false/);
+
+            // Tamper getter.name="get", hasPrototype=true, brandCheckThrowsTypeError=false on maxTouchPoints
+            const nameTampered = buildCoherentTelemetry('macos');
+            nameTampered.prototypeIntegrity.navigatorGetters = buildCleanNavGetters();
+            nameTampered.prototypeIntegrity.navigatorGetters.maxTouchPoints.getterName = 'get';
+            nameTampered.prototypeIntegrity.navigatorGetters.maxTouchPoints.hasPrototype = true;
+            nameTampered.prototypeIntegrity.navigatorGetters.maxTouchPoints.brandCheckThrowsTypeError = false;
+            const nameRes = evaluatePlatformCoherence(nameTampered, 'macos');
+            assert.equal(nameRes.passed, false);
+            const protoDetails = findCheck(nameRes, 'navigator-prototype-integrity').details;
+            assert.match(protoDetails, /maxTouchPoints getter\.name="get"/);
+            assert.match(protoDetails, /leaked own \.prototype/);
+            assert.match(protoDetails, /did not throw WebIDL TypeError brand check/);
+
+            // 3. Detects top-level vs iframe Navigator.prototype descriptor asymmetry
+            const asymTel = buildCoherentTelemetry('macos');
+            asymTel.prototypeIntegrity.navigatorGetters = buildCleanNavGetters();
+            asymTel.iframeParity.navigatorGetters = buildCleanNavGetters();
+            asymTel.iframeParity.navigatorGetters.vendor.enumerable = false;
+            const asymRes = evaluatePlatformCoherence(asymTel, 'macos');
+            assert.equal(asymRes.passed, false);
+            assert.match(findCheck(asymRes, 'iframe-contentwindow-parity').details, /Navigator\.prototype\.vendor descriptor asymmetry/);
+
+            // 4. Gecko macOS authentic display profile (colorDepth=30, srgb=true, p3=false, dynamicRangeHigh=false) passes; colorDepth=24 fails
+            const macDisplayOk = buildCoherentTelemetry('macos');
+            assert.equal(macDisplayOk.screen.colorDepth, 30);
+            assert.equal(macDisplayOk.screen.mediaQueries.colorGamutSrgb, true);
+            assert.equal(macDisplayOk.screen.mediaQueries.colorGamutP3, false);
+            assert.equal(macDisplayOk.screen.mediaQueries.dynamicRangeHigh, false);
+            assert.equal(evaluatePlatformCoherence(macDisplayOk, 'macos').passed, true);
+
+            const macDepth24 = buildCoherentTelemetry('macos');
+            macDepth24.screen.colorDepth = 24;
+            macDepth24.screen.pixelDepth = 24;
+            macDepth24.iframeParity.colorDepth = 24;
+            macDepth24.iframeParity.pixelDepth = 24;
+            const macDepth24Res = evaluatePlatformCoherence(macDepth24, 'macos');
+            assert.equal(macDepth24Res.passed, false);
+            assert.match(findCheck(macDepth24Res, 'display-gamut-touch-and-audio-coherence').details, /colorDepth=30/);
+
+            // 5. Gecko wgpu Metal Apple Silicon limits (maxBufferSize=2147483644, maxTextureDimension2D=32767, maxComputeWorkgroupSizeX=1024) pass Rule H
+            const m4ProGecko = buildCoherentTelemetry('macos');
+            m4ProGecko.navigator.hardwareConcurrency = 14;
+            m4ProGecko.worker.hardwareConcurrency = 14;
+            m4ProGecko.iframeParity.hardwareConcurrency = 14;
+            m4ProGecko.webgl.unmaskedVendor = 'Apple';
+            m4ProGecko.webgl.unmaskedRenderer = 'Apple M1, or similar';
+            m4ProGecko.webgl.maxTextureSize = 8192;
+            m4ProGecko.webgl.maxCubeMapTextureSize = 16384;
+            m4ProGecko.webgl.maxRenderbufferSize = 8192;
+            m4ProGecko.hardwareProfile = {
+                deviceModel: 'MacBook Pro (14-inch, Nov 2024)',
+                cpuModel: 'Apple M4 Pro',
+                gpuModel: 'Apple M4 Pro',
+                ramGb: 48,
+                storageGb: 1024
+            };
+            m4ProGecko.webgpu = {
+                available: true,
+                requestAdapterNative: true,
+                adapterAvailable: true,
+                limits: {
+                    maxBufferSize: 2147483644,
+                    maxTextureDimension2D: 32767,
+                    maxComputeWorkgroupSizeX: 1024
+                }
+            };
+            const m4SkuRes = validateHardwareModelSpec(m4ProGecko, 'macos');
+            assert.equal(m4SkuRes.passed, true, `Expected Gecko wgpu Metal limits to pass Rule H, got: ${m4SkuRes.issues.join(' | ')}`);
+
+            // Rejects invalid maxTextureDimension2D (e.g. 8192) on Apple Silicon WebGPU Metal
+            m4ProGecko.webgpu.limits.maxTextureDimension2D = 8192;
+            const m4BadTexRes = validateHardwareModelSpec(m4ProGecko, 'macos');
+            assert.equal(m4BadTexRes.passed, false);
+            assert.ok(m4BadTexRes.issues.some((i) => /WebGPU maxTextureDimension2D mismatch/.test(i)));
+
+            // 6. WebRTC UDP .local host candidate port range check:
+            //    - Strict mode (or healthy host [49152, 65535]) rejects low ports (1369) while ignoring TCP active port 9;
+            //    - Unremediated host kernel (hostKernelEphemeralRange=[1024, 65535]) surfaces explicit WARN without false-failing protocol-healthy runs.
+            const mdnsLowPortTel = buildCoherentTelemetry('macos');
+            mdnsLowPortTel.webrtc = {
+                available: true,
+                iceGatheringCompleted: true,
+                candidateIps: [],
+                candidatePorts: [],
+                hostKernelEphemeralRange: [49152, 65535],
+                privateIpLeaked: false,
+                rawCandidates: [
+                    'candidate:0 1 UDP 2122252543 9a21f4c1-1111-4444-8888-abcdef123456.local 1369 typ host',
+                    'candidate:2 1 TCP 2105524479 9a21f4c1-1111-4444-8888-abcdef123456.local 9 typ host tcptype active'
+                ]
+            };
+            const mdnsLowRes = evaluatePlatformCoherence(mdnsLowPortTel, 'macos');
+            assert.equal(mdnsLowRes.passed, false);
+            assert.match(findCheck(mdnsLowRes, 'webrtc-network-coherence').details, /UDP port 1369 falls outside mac ephemeral range/);
+
+            const mdnsHostWarnTel = buildCoherentTelemetry('macos');
+            mdnsHostWarnTel.webrtc = {
+                available: true,
+                iceGatheringCompleted: true,
+                candidateIps: [],
+                candidatePorts: [],
+                hostKernelEphemeralRange: [1024, 65535],
+                privateIpLeaked: false,
+                rawCandidates: [
+                    'candidate:0 1 UDP 2122252543 9a21f4c1-1111-4444-8888-abcdef123456.local 1369 typ host',
+                    'candidate:2 1 TCP 2105524479 9a21f4c1-1111-4444-8888-abcdef123456.local 9 typ host tcptype active'
+                ]
+            };
+            const mdnsHostWarnRes = evaluatePlatformCoherence(mdnsHostWarnTel, 'macos');
+            assert.equal(mdnsHostWarnRes.passed, true);
+            const mdnsWarnChk = findCheck(mdnsHostWarnRes, 'webrtc-network-coherence');
+            assert.ok(Array.isArray(mdnsWarnChk.warnings) && mdnsWarnChk.warnings.length === 1);
+            assert.match(mdnsWarnChk.details, /sudo sysctl -w net\.inet\.ip\.portrange\.first=49152/);
+
+            const mdnsStrictFailRes = evaluatePlatformCoherence(mdnsHostWarnTel, 'macos', { strictEphemeralPortRange: true });
+            assert.equal(mdnsStrictFailRes.passed, false);
+
+            const mdnsValidPortTel = buildCoherentTelemetry('macos');
+            mdnsValidPortTel.webrtc = {
+                available: true,
+                iceGatheringCompleted: true,
+                candidateIps: [],
+                candidatePorts: [],
+                privateIpLeaked: false,
+                rawCandidates: [
+                    'candidate:0 1 UDP 2122252543 9a21f4c1-1111-4444-8888-abcdef123456.local 58241 typ host',
+                    'candidate:2 1 TCP 2105524479 9a21f4c1-1111-4444-8888-abcdef123456.local 9 typ host tcptype active'
+                ]
+            };
+            const mdnsValidRes = evaluatePlatformCoherence(mdnsValidPortTel, 'macos');
+            assert.equal(mdnsValidRes.passed, true);
         }
     }
 ];

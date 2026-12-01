@@ -2751,18 +2751,31 @@ export class CamoufoxTrafficRecorder {
                 const effectiveTrigger =
                     ev.triggerAction ||
                     (ev.correlationId ? txTriggerByCorr.get(ev.correlationId) || null : null);
+                const failureText = ev.failureText || 'UNKNOWN_NETWORK_FAILURE';
+                const txStatus = ev.correlationId ? txStatusByCorr.get(ev.correlationId) ?? null : null;
+                const hasIngressResponse = txStatus !== null;
+                const isBenignPostResponseBeaconClose =
+                    hasIngressResponse &&
+                    txStatus >= 200 &&
+                    txStatus < 400 &&
+                    String(ev.resourceType || '').toLowerCase() === 'beacon' &&
+                    isBenignRequestAbortFailure(failureText, { hasIngressResponse: true, status: txStatus });
+
+                const domainBucket = this._ensureDomainRecord(parsedUrl.host);
+                if (typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs)) {
+                    domainBucket.totalDurationMs += ev.durationMs;
+                    domainBucket.completedWithDurationCount += 1;
+                }
+                if (isBenignPostResponseBeaconClose) {
+                    continue;
+                }
 
                 this.totals.failedRequests += 1;
                 const stepBucket = this._ensureStepRecord(effectiveStepName, effectiveStepIndex);
                 stepBucket.failedRequests += 1;
                 stepBucket.domainsSet.add(parsedUrl.host);
 
-                const domainBucket = this._ensureDomainRecord(parsedUrl.host);
                 domainBucket.failedRequests += 1;
-                if (typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs)) {
-                    domainBucket.totalDurationMs += ev.durationMs;
-                    domainBucket.completedWithDurationCount += 1;
-                }
 
                 const triggerBucket = this._ensureTriggerActionRecord(effectiveTrigger);
                 if (triggerBucket) {
@@ -2772,9 +2785,7 @@ export class CamoufoxTrafficRecorder {
                         triggerBucket.correlationIdsSet.add(ev.correlationId);
                     }
                 }
-                const failureText = ev.failureText || 'UNKNOWN_NETWORK_FAILURE';
-                const hasIngressResponse = Boolean(ev.correlationId && txStatusByCorr.has(ev.correlationId));
-                const failedAnom = classifyTrafficLifecycleAnomaly({ ...ev, hasIngressResponse });
+                const failedAnom = classifyTrafficLifecycleAnomaly({ ...ev, status: txStatus, hasIngressResponse });
                 if (failedAnom) {
                     this._recordAnomaly({
                         timestamp: ev.timestamp,
@@ -4910,6 +4921,54 @@ export class CamoufoxTrafficRecorder {
         this.routeMutations.delete(request);
         const wasSecurityBlocked = this.securityBlockedRequests.has(request);
         this.securityBlockedRequests.delete(request);
+
+        // Gecko's BeaconStreamListener::OnStartRequest intentionally cancels navigator.sendBeacon
+        // streams with NS_ERROR_DOM_NETWORK_ERR after receiving 2xx/3xx HTTP response headers.
+        // Record this normal post-response stream teardown as request-finished rather than a failed request.
+        const hasSuccessfulIngress =
+            tx &&
+            typeof tx.status === 'number' &&
+            tx.status >= 200 &&
+            tx.status < 400;
+        if (
+            !wasSecurityBlocked &&
+            hasSuccessfulIngress &&
+            String(resourceType || '').toLowerCase() === 'beacon' &&
+            isBenignRequestAbortFailure(failureText, { hasIngressResponse: true, status: tx.status })
+        ) {
+            this.completedRequests.add(request);
+            if (!this._appendNdjsonEvent({
+                type: 'request-finished',
+                eventType: 'request-finished',
+                direction: 'lifecycle',
+                stage: 'necko-transaction-complete',
+                timestamp,
+                epochMs,
+                seq,
+                correlationId,
+                method,
+                url,
+                ...(routeMutation ? { routeMutation } : {}),
+                host: parsedUrl.host,
+                pathname: parsedUrl.pathname,
+                resourceType,
+                status: tx.status,
+                beaconStreamClosedAfterResponse: true,
+                durationMs,
+                timing: null,
+                sizes: null,
+                triggerAction: triggerSnapshot,
+                attribution: attributionSnapshot
+            })) return;
+
+            const domainBucket = this._ensureDomainRecord(parsedUrl.host);
+            if (typeof durationMs === 'number' && Number.isFinite(durationMs)) {
+                domainBucket.totalDurationMs += durationMs;
+                domainBucket.completedWithDurationCount += 1;
+            }
+            return;
+        }
+
         if (!this._appendNdjsonEvent({
             type: 'request-failed',
             eventType: 'request-failed',

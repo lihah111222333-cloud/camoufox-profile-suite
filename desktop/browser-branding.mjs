@@ -607,14 +607,39 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         (__expected.browserKind === 'camoufox' ? 'Camoufox C++' : '降级 Firefox') + ' · Firefox/' + (uaMajor || '?') + ' · appVer=' + actualAppVer + ' · plat=' + actualPlatform
       );
 
-      // 2. WebIDL Prototype & Cross-Realm [native code] Integrity
+      // 2. WebIDL Prototype, Window Globals & Cross-Realm [native code] Integrity
       const navProto = Object.getPrototypeOf(navigator);
-      const ownOverrides = ['userAgent', 'platform', 'oscpu', 'hardwareConcurrency', 'languages', 'language', 'webdriver']
-        .filter((k) => Object.prototype.hasOwnProperty.call(navigator, k));
+      const ownOverrides = (typeof Navigator === 'function' && navigator instanceof Navigator)
+        ? Object.getOwnPropertyNames(navigator)
+        : ['userAgent', 'appVersion', 'platform', 'vendor', 'oscpu', 'hardwareConcurrency', 'maxTouchPoints', 'languages', 'language', 'webdriver']
+          .filter((k) => Object.prototype.hasOwnProperty.call(navigator, k));
+      const leakedWinGlobals = Object.getOwnPropertyNames(window).filter((k) => (
+        k.startsWith('__playwright')
+        || k.startsWith('__camoufox')
+        || k.startsWith('__googleQr')
+        || k === '__pw_manual'
+        || k === '__puppeteer_evaluation_script__'
+        || k === '_selenium'
+        || k === 'callPhantom'
+        || k === '_phantom'
+        || k === 'domAutomation'
+        || k === 'domAutomationController'
+        || k === '_WEBDRIVER_ELEM_CACHE'
+      ));
       const getterNative = (proto, prop) => {
         try {
           const d = Object.getOwnPropertyDescriptor(proto, prop);
-          return Boolean(d && typeof d.get === 'function' && nativeRe.test(fnToString.call(d.get)) && !('prototype' in d.get));
+          if (!d || typeof d.get !== 'function') return false;
+          let brandThrows = false;
+          try { d.get.call({}); } catch (e) { brandThrows = Boolean(e && (e instanceof TypeError || e.name === 'TypeError')); }
+          return Boolean(
+            nativeRe.test(fnToString.call(d.get))
+            && d.get.name === ('get ' + prop)
+            && !('prototype' in d.get)
+            && d.enumerable === true
+            && d.configurable === true
+            && brandThrows
+          );
         } catch { return false; }
       };
       let objRealmNative = true;
@@ -644,18 +669,24 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         document.body.removeChild(obj);
       } catch {}
       const protoOk = ownOverrides.length === 0
+        && leakedWinGlobals.length === 0
         && objRealmNative
         && nativeRe.test(fnToString.call(fnToString))
         && getterNative(navProto, 'userAgent')
-        && getterNative(navProto, 'webdriver')
+        && getterNative(navProto, 'appVersion')
         && getterNative(navProto, 'platform')
+        && getterNative(navProto, 'vendor')
+        && getterNative(navProto, 'maxTouchPoints')
+        && getterNative(navProto, 'webdriver')
         && getterNative(navProto, 'hardwareConcurrency');
       pushCheck(
         '2. WebIDL 原型链完整性',
         protoOk,
-        ownOverrides.length
-          ? ('发现 JS 注入痕迹: ' + ownOverrides.join(','))
-          : (!objRealmNative ? '检测到跨 Realm toString 包装泄漏' : '全部 Getter 与跨 Realm 均为 [native code]')
+        leakedWinGlobals.length
+          ? ('发现全局属性泄漏: ' + leakedWinGlobals.join(','))
+          : (ownOverrides.length
+            ? ('发现 JS 注入痕迹: ' + ownOverrides.join(','))
+            : (!objRealmNative ? '检测到跨 Realm toString 包装泄漏' : '0 全局泄漏 · 全部 Getter 均为 enumerable [native code]'))
       );
 
       // 3. CPU Cores

@@ -1883,7 +1883,15 @@ export async function attachZiniaoSecurityGuardsToContext(context, options = {})
         portProtOpts.enabled !== undefined ? Boolean(portProtOpts.enabled) : true;
     let webrtcInitScriptAttached = false;
 
-    if (context && typeof context.addInitScript === 'function' && portProtOpts.enabled !== false) {
+    // Default off on Camoufox C++ (which enforces ICE/IP isolation natively via Necko/libwebrtc prefs
+    // and CAMOU_CONFIG['webrtc:ipv4']) so Function.prototype.toString, RTCPeerConnection, and DOM
+    // prototypes remain 100% untouched [native code] unless explicitly opted in via injectWebRtcInitScript: true.
+    if (
+        options.injectWebRtcInitScript === true &&
+        context &&
+        typeof context.addInitScript === 'function' &&
+        portProtOpts.enabled !== false
+    ) {
         const webrtcInitScript = buildZiniaoWebRtcSecurityInitScript({
             enabled: true,
             allowedPorts: portProtOpts.allowedPorts || [],

@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { linkXfrpcNetd } from '../desktop/scripts/link-xfrpc-netd.mjs';
 import { packageGoogleQrSmsHelper } from '../desktop/scripts/package-extensions.mjs';
+import { ensureStateDirectory } from '../src/utils/state-paths.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -17,6 +18,8 @@ const SYNC_DIRS = [
     { dir: 'src/utils', extRe: /\.js$/i }
 ];
 const SYNC_EXTRA_FILES = [
+    'desktop/browser-hud.py',
+    'desktop/scripts/package-extensions.mjs',
     'scripts/query-traffic-attribution.js'
 ];
 
@@ -86,8 +89,8 @@ function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false } = {})
             }
         }
     }
-    // Remove stale hashed assets in desktop/dist/assets when frontend rebuilds
-    if (relPrefix.startsWith('desktop/dist') && fs.existsSync(dstDir)) {
+    // Remove stale assets in desktop/dist and removed extension files (e.g. ua_spoof.js) in desktop/vendor/extensions
+    if ((relPrefix.startsWith('desktop/dist') || relPrefix.startsWith('desktop/vendor/extensions')) && fs.existsSync(dstDir)) {
         for (const existing of fs.readdirSync(dstDir)) {
             if (!srcNames.has(existing)) {
                 try {
@@ -115,7 +118,11 @@ const syncFiles = collectSyncRelPaths();
 // 1. Validate syntax in source workspace first so broken code never gets synced
 for (const rel of syncFiles) {
     const src = path.join(REPO_ROOT, rel);
-    execFileSync(process.execPath, ['--check', src], { stdio: 'inherit' });
+    if (/\.(?:m?js|cjs)$/i.test(rel)) {
+        execFileSync(process.execPath, ['--check', src], { stdio: 'inherit' });
+    } else if (/\.py$/i.test(rel)) {
+        execFileSync('python3', ['-m', 'py_compile', src], { stdio: 'inherit' });
+    }
 }
 
 // 2. Sync native xfrpc-ios vendor artifacts, extensions & built frontend dist first (before triggering JS watcher)
@@ -137,10 +144,34 @@ assetCopiedCount += syncTreeRecursive(
     'desktop/dist'
 );
 
-// 3. Sync extension directly into existing browser profile caches (including profile #98)
+// 3. Sync extension directly into existing browser profile caches ONLY where enabled in desktop-state.json
 function syncProfileExtensions() {
+    if (process.env.CAMOUFOX_SKIP_PROFILE_EXT_SYNC === '1') return 0;
     const xpiSrc = path.join(REPO_ROOT, 'desktop', 'vendor', 'extensions', 'google-qr-sms-helper.xpi');
     if (!fs.existsSync(xpiSrc)) return 0;
+
+    let manifestVersion = '1.3.0';
+    try {
+        const manifestRaw = fs.readFileSync(
+            path.join(REPO_ROOT, 'desktop', 'vendor', 'extensions', 'google-qr-sms-helper', 'manifest.json'),
+            'utf8'
+        );
+        manifestVersion = JSON.parse(manifestRaw).version || manifestVersion;
+    } catch {}
+
+    let enabledProfileSet = null;
+    try {
+        const statePath = path.join(ensureStateDirectory(), 'desktop-state.json');
+        if (fs.existsSync(statePath)) {
+            const parsedState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+            enabledProfileSet = new Set();
+            for (const [profId, extList] of Object.entries(parsedState?.extensions || {})) {
+                if (Array.isArray(extList) && extList.some((x) => x?.id === 'google-qr-sms-helper')) {
+                    enabledProfileSet.add(profId);
+                }
+            }
+        }
+    } catch {}
 
     const profilesDir = path.join(
         process.env.HOME || '/Users/mima0000',
@@ -153,16 +184,17 @@ function syncProfileExtensions() {
 
     let updated = 0;
     for (const dirName of fs.readdirSync(profilesDir)) {
-        const extDir = path.join(profilesDir, dirName, 'browser-data', 'extensions');
+        const browserDataDir = path.join(profilesDir, dirName, 'browser-data');
+        const extDir = path.join(browserDataDir, 'extensions');
         const targetXpi = path.join(extDir, 'google-qr-sms-helper@camoufox.local.xpi');
-        if (fs.existsSync(targetXpi) || fs.existsSync(extDir)) {
+        const shouldEnable = enabledProfileSet ? enabledProfileSet.has(dirName) : fs.existsSync(targetXpi);
+
+        if (shouldEnable && (fs.existsSync(targetXpi) || fs.existsSync(browserDataDir))) {
             fs.mkdirSync(extDir, { recursive: true });
             if (syncFileAtomic(xpiSrc, targetXpi)) {
                 updated += 1;
                 console.log(`Synced extension to profile: ${dirName}`);
             }
-            // Clear startup caches so Firefox picks up new bytecode cleanly
-            const browserDataDir = path.join(profilesDir, dirName, 'browser-data');
             for (const stale of [
                 path.join(browserDataDir, 'addonStartup.json.lz4'),
                 path.join(browserDataDir, 'startupCache', 'addonStartup.json.lz4'),
@@ -171,13 +203,17 @@ function syncProfileExtensions() {
                 try { if (fs.existsSync(stale)) fs.rmSync(stale, { force: true }); } catch {}
             }
 
-            // Ensure extension is marked active in extensions.json
             const extJsonPath = path.join(browserDataDir, 'extensions.json');
             if (fs.existsSync(extJsonPath)) {
                 try {
                     const extData = JSON.parse(fs.readFileSync(extJsonPath, 'utf8'));
                     let modified = false;
                     if (Array.isArray(extData.addons)) {
+                        const beforeLen = extData.addons.length;
+                        extData.addons = extData.addons.filter(
+                            (addon) => !(addon.id === 'google-qr-sms-helper@camoufox.local' && addon.location && addon.location !== 'app-profile')
+                        );
+                        if (extData.addons.length !== beforeLen) modified = true;
                         for (const addon of extData.addons) {
                             if (addon.id === 'google-qr-sms-helper@camoufox.local') {
                                 addon.active = true;
@@ -186,7 +222,7 @@ function syncProfileExtensions() {
                                 addon.appDisabled = false;
                                 addon.embedderDisabled = false;
                                 addon.softDisabled = false;
-                                addon.version = '1.1.1';
+                                addon.version = manifestVersion;
                                 modified = true;
                             }
                         }
@@ -202,12 +238,13 @@ function syncProfileExtensions() {
 }
 const profileExtCount = syncProfileExtensions();
 
-// 4. Copy backend JS/MJS atomically via temp file + rename so watchers trigger clean restart
+// 4. Copy backend JS/MJS/PY atomically via temp file + rename so watchers trigger clean restart
 let copiedCount = 0;
 for (const rel of syncFiles) {
     const src = path.join(REPO_ROOT, rel);
     const dst = path.join(APP_SUITE_ROOT, rel);
-    if (syncFileAtomic(src, dst)) {
+    const mode = rel.endsWith('.py') ? 0o755 : null;
+    if (syncFileAtomic(src, dst, mode)) {
         copiedCount += 1;
         console.log(`Synced: ${rel}`);
     }
