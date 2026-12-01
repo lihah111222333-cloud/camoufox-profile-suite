@@ -559,7 +559,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       setInterval(refreshTotp, 1000);
     }
 
-    (async function runLiveSelfAudit() {
+    async function runLiveSelfAudit() {
       const checks = [];
       const pushCheck = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail: String(detail ?? '') });
       const fnToString = Function.prototype.toString;
@@ -1111,7 +1111,29 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           + '</div>'
         )).join('');
       }
-    })();
+    }
+
+    // Defer heavy 16-vector DOM/Worker/WebGL/Canvas/WebRTC probes until after first paint
+    // so the startup dashboard renders instantaneously and never contends with tab restoration.
+    const __scheduleSelfAudit = () => {
+      const trigger = () => {
+        if (typeof window.requestIdleCallback === 'function') {
+          window.requestIdleCallback(() => { runLiveSelfAudit().catch(() => {}); }, { timeout: 250 });
+        } else {
+          setTimeout(() => { runLiveSelfAudit().catch(() => {}); }, 60);
+        }
+      };
+      if (typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(trigger);
+      } else {
+        trigger();
+      }
+    };
+    if (document.readyState === 'loading') {
+      document.addEventListener('DOMContentLoaded', __scheduleSelfAudit, { once: true });
+    } else {
+      __scheduleSelfAudit();
+    }
   </script>
 </body>
 </html>

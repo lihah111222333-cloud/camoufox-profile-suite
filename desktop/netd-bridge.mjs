@@ -261,6 +261,9 @@ function getRuntimeRootDir() {
     return runtimeRoot;
 }
 
+let cachedPrivateDnsIdentity = null;
+const PRIVATE_DNS_IDENTITY_MEM_TTL_MS = 10 * 60 * 1000;
+
 /**
  * Generates (and caches) a private self-signed TLS identity (EC P-256, 365 days, SAN=localhost/127.0.0.1,
  * CA:TRUE + serverAuth) trusted by Apple Security.framework, OpenSSL, and Go crypto/tls.
@@ -270,6 +273,27 @@ function ensurePrivateDnsIdentity(runtimeRoot = getRuntimeRootDir()) {
     ensurePrivateDirectory(dnsDir, { requireOwner: true });
     const identityPath = path.join(dnsDir, 'dns-identity.pem');
     const caPath = path.join(dnsDir, 'dns-ca.pem');
+
+    const now = Date.now();
+    if (
+        cachedPrivateDnsIdentity &&
+        cachedPrivateDnsIdentity.identityPath === identityPath &&
+        cachedPrivateDnsIdentity.caPath === caPath &&
+        now < cachedPrivateDnsIdentity.expiresAt
+    ) {
+        try {
+            const idStat = fs.statSync(identityPath);
+            const caStat = fs.statSync(caPath);
+            if (
+                idStat.mtimeMs === cachedPrivateDnsIdentity.idMtimeMs &&
+                caStat.mtimeMs === cachedPrivateDnsIdentity.caMtimeMs
+            ) {
+                return { identityPath, caPath };
+            }
+        } catch {
+            cachedPrivateDnsIdentity = null;
+        }
+    }
 
     let needsGenerate = true;
     if (fs.existsSync(identityPath) && fs.existsSync(caPath)) {
@@ -347,6 +371,20 @@ function ensurePrivateDnsIdentity(runtimeRoot = getRuntimeRootDir()) {
         } finally {
             try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
         }
+    }
+
+    try {
+        const idStat = fs.statSync(identityPath);
+        const caStat = fs.statSync(caPath);
+        cachedPrivateDnsIdentity = {
+            identityPath,
+            caPath,
+            idMtimeMs: idStat.mtimeMs,
+            caMtimeMs: caStat.mtimeMs,
+            expiresAt: Date.now() + PRIVATE_DNS_IDENTITY_MEM_TTL_MS
+        };
+    } catch {
+        cachedPrivateDnsIdentity = null;
     }
 
     return { identityPath, caPath };
@@ -443,6 +481,7 @@ function parseDnsEndpointList(rawSpec) {
 function waitForTcpReady(host, port, timeoutMs = 4500, isAliveFn = null) {
     const deadline = Date.now() + timeoutMs;
     return new Promise((resolve, reject) => {
+        let retryDelayMs = 8;
         const tryConnect = () => {
             if (isAliveFn && !isAliveFn()) {
                 reject(new Error('Process exited before listening'));
@@ -464,7 +503,9 @@ function waitForTcpReady(host, port, timeoutMs = 4500, isAliveFn = null) {
                     reject(new Error(`Timeout waiting for ${host}:${port}`));
                     return;
                 }
-                setTimeout(tryConnect, 60);
+                const delay = retryDelayMs;
+                retryDelayMs = Math.min(60, Math.trunc(retryDelayMs * 1.8));
+                setTimeout(tryConnect, delay);
             };
             sock.setTimeout(350, onErr);
             sock.once('connect', onOk);

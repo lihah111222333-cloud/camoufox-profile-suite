@@ -972,6 +972,7 @@ export function checkMacOsEphemeralPortRange({ forceRefresh = false } = {}) {
 }
 
 const socks5UdpStunCache = new Map();
+const inFlightSocks5UdpProbes = new Map();
 const SOCKS5_UDP_STUN_CACHE_TTL_MS = 5 * 60 * 1000;
 
 function parseStunMappedIpv4(pkt, txId) {
@@ -1011,122 +1012,136 @@ function parseStunMappedIpv4(pkt, txId) {
     return fallbackMapped;
 }
 
-async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 2500) {
+async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
     if (!proxy || !proxy.host || !proxy.port) return null;
     if (String(proxy.kind || 'socks5').toLowerCase() !== 'socks5') return null;
 
     const cacheKey = `${proxy.host}:${proxy.port}:${proxy.username || ''}`;
     const cached = socks5UdpStunCache.get(cacheKey);
     if (cached && Date.now() - cached.ts < SOCKS5_UDP_STUN_CACHE_TTL_MS) {
-        return cached.udpExitIpv4;
+        return cached.udpExitIpv4 ?? null;
     }
 
-    let tempRelay = null;
-    try {
-        tempRelay = await startLocalProxyRelay(proxy, { blockUdp: false });
-        if (!tempRelay || tempRelay.kind !== 'socks5') {
-            try { tempRelay?.close(); } catch {}
+    if (inFlightSocks5UdpProbes.has(cacheKey)) {
+        return inFlightSocks5UdpProbes.get(cacheKey);
+    }
+
+    const probePromise = (async () => {
+        let tempRelay = null;
+        try {
+            tempRelay = await startLocalProxyRelay(proxy, { blockUdp: false });
+            if (!tempRelay || tempRelay.kind !== 'socks5') {
+                try { tempRelay?.close(); } catch {}
+                return null;
+            }
+        } catch {
             return null;
         }
-    } catch {
-        return null;
-    }
 
-    const udpExitIpv4 = await new Promise((resolve) => {
-        let settled = false;
-        let ctrl = null;
-        let udp = null;
-        const finish = (ip) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            try { udp?.close(); } catch {}
-            try { ctrl?.destroy(); } catch {}
-            try { tempRelay?.close(); } catch {}
-            resolve(ip);
-        };
-        const timer = setTimeout(() => finish(null), timeoutMs);
-        timer.unref?.();
+        const udpExitIpv4 = await new Promise((resolve) => {
+            let settled = false;
+            let ctrl = null;
+            let udp = null;
+            const finish = (ip) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                try { udp?.close(); } catch {}
+                try { ctrl?.destroy(); } catch {}
+                try { tempRelay?.close(); } catch {}
+                resolve(ip);
+            };
+            const timer = setTimeout(() => finish(null), timeoutMs);
+            timer.unref?.();
 
-        try {
-            ctrl = net.createConnection({ host: tempRelay.host, port: tempRelay.port, noDelay: true });
-            let stage = 0;
-            let rx = Buffer.alloc(0);
-            ctrl.on('connect', () => {
-                ctrl.write(Buffer.from([0x05, 0x01, 0x00]));
-            });
-            ctrl.on('data', (chunk) => {
-                rx = Buffer.concat([rx, chunk]);
-                if (stage === 0) {
-                    if (rx.length < 2) return;
-                    if (rx[0] !== 0x05 || rx[1] !== 0x00) {
-                        finish(null);
-                        return;
-                    }
-                    rx = rx.subarray(2);
-                    stage = 1;
-                    ctrl.write(Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
-                }
-                if (stage === 1) {
-                    if (rx.length < 10) return;
-                    if (rx[0] !== 0x05 || rx[1] !== 0x00 || rx[3] !== 0x01) {
-                        finish(null);
-                        return;
-                    }
-                    const udpPort = rx.readUInt16BE(8);
-                    rx = rx.subarray(10);
-                    stage = 2;
-                    if (!udpPort) {
-                        finish(null);
-                        return;
-                    }
-                    const txId = crypto.randomBytes(12);
-                    const stunReq = Buffer.alloc(20);
-                    stunReq.writeUInt16BE(0x0001, 0);
-                    stunReq.writeUInt16BE(0x0000, 2);
-                    stunReq.writeUInt32BE(0x2112a442, 4);
-                    txId.copy(stunReq, 8);
-                    // Send RFC 1928 ATYP=0x03 domain header (stun.l.google.com:19302) matching Firefox nICEr
-                    const dom = Buffer.from('stun.l.google.com', 'utf8');
-                    const hdrDom = Buffer.concat([
-                        Buffer.from([0x00, 0x00, 0x00, 0x03, dom.length]),
-                        dom,
-                        Buffer.from([(19302 >> 8) & 0xff, 19302 & 0xff])
-                    ]);
-                    const pktDom = Buffer.concat([hdrDom, stunReq]);
-                    udp = dgram.createSocket('udp4');
-                    udp.on('error', () => finish(null));
-                    udp.on('message', (msg) => {
-                        if (msg.length < 24 || msg[2] !== 0x00) return;
-                        const rAtyp = msg[3];
-                        const hdrLen = rAtyp === 0x01 ? 10 : rAtyp === 0x04 ? 22 : rAtyp === 0x03 ? (5 + msg[4] + 2) : 0;
-                        if (!hdrLen || msg.length < hdrLen + 20) return;
-                        const mappedIp = parseStunMappedIpv4(msg.subarray(hdrLen), txId);
-                        if (mappedIp && net.isIP(mappedIp) === 4) {
-                            finish(mappedIp);
+            try {
+                ctrl = net.createConnection({ host: tempRelay.host, port: tempRelay.port, noDelay: true });
+                let stage = 0;
+                let rx = Buffer.alloc(0);
+                ctrl.on('connect', () => {
+                    ctrl.write(Buffer.from([0x05, 0x01, 0x00]));
+                });
+                ctrl.on('data', (chunk) => {
+                    rx = Buffer.concat([rx, chunk]);
+                    if (stage === 0) {
+                        if (rx.length < 2) return;
+                        if (rx[0] !== 0x05 || rx[1] !== 0x00) {
+                            finish(null);
+                            return;
                         }
-                    });
-                    udp.send(pktDom, udpPort, '127.0.0.1');
-                    const retryTimer = setTimeout(() => {
-                        if (!settled && udp) {
-                            try { udp.send(pktDom, udpPort, '127.0.0.1'); } catch {}
+                        rx = rx.subarray(2);
+                        stage = 1;
+                        ctrl.write(Buffer.from([0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                    }
+                    if (stage === 1) {
+                        if (rx.length < 10) return;
+                        if (rx[0] !== 0x05 || rx[1] !== 0x00 || rx[3] !== 0x01) {
+                            finish(null);
+                            return;
                         }
-                    }, 800);
-                    retryTimer.unref?.();
-                }
-            });
-            ctrl.on('error', () => finish(null));
-            ctrl.on('close', () => { if (stage !== 2) finish(null); });
-        } catch {
-            finish(null);
+                        const udpPort = rx.readUInt16BE(8);
+                        rx = rx.subarray(10);
+                        stage = 2;
+                        if (!udpPort) {
+                            finish(null);
+                            return;
+                        }
+                        const txId = crypto.randomBytes(12);
+                        const stunReq = Buffer.alloc(20);
+                        stunReq.writeUInt16BE(0x0001, 0);
+                        stunReq.writeUInt16BE(0x0000, 2);
+                        stunReq.writeUInt32BE(0x2112a442, 4);
+                        txId.copy(stunReq, 8);
+                        // Send RFC 1928 ATYP=0x03 domain header (stun.l.google.com:19302) matching Firefox nICEr
+                        const dom = Buffer.from('stun.l.google.com', 'utf8');
+                        const hdrDom = Buffer.concat([
+                            Buffer.from([0x00, 0x00, 0x00, 0x03, dom.length]),
+                            dom,
+                            Buffer.from([(19302 >> 8) & 0xff, 19302 & 0xff])
+                        ]);
+                        const pktDom = Buffer.concat([hdrDom, stunReq]);
+                        udp = dgram.createSocket('udp4');
+                        udp.on('error', () => finish(null));
+                        udp.on('message', (msg) => {
+                            if (msg.length < 24 || msg[2] !== 0x00) return;
+                            const rAtyp = msg[3];
+                            const hdrLen = rAtyp === 0x01 ? 10 : rAtyp === 0x04 ? 22 : rAtyp === 0x03 ? (5 + msg[4] + 2) : 0;
+                            if (!hdrLen || msg.length < hdrLen + 20) return;
+                            const mappedIp = parseStunMappedIpv4(msg.subarray(hdrLen), txId);
+                            if (mappedIp && net.isIP(mappedIp) === 4) {
+                                finish(mappedIp);
+                            }
+                        });
+                        udp.send(pktDom, udpPort, '127.0.0.1');
+                        const retryDelayMs = Math.min(450, Math.max(150, Math.trunc(timeoutMs * 0.38)));
+                        const retryTimer = setTimeout(() => {
+                            if (!settled && udp) {
+                                try { udp.send(pktDom, udpPort, '127.0.0.1'); } catch {}
+                            }
+                        }, retryDelayMs);
+                        retryTimer.unref?.();
+                    }
+                });
+                ctrl.on('error', () => finish(null));
+                ctrl.on('close', () => { if (stage !== 2) finish(null); });
+            } catch {
+                finish(null);
+            }
+        });
+
+        // Cache both positive and negative (`null`) UDP STUN results so proxies without
+        // SOCKS5 UDP ASSOCIATE support do not re-block every subsequent browser launch.
+        if (socks5UdpStunCache.size > 256) socks5UdpStunCache.clear();
+        socks5UdpStunCache.set(cacheKey, { udpExitIpv4: udpExitIpv4 || null, ts: Date.now() });
+        return udpExitIpv4;
+    })().finally(() => {
+        if (inFlightSocks5UdpProbes.get(cacheKey) === probePromise) {
+            inFlightSocks5UdpProbes.delete(cacheKey);
         }
     });
 
-    if (udpExitIpv4) {
-        if (socks5UdpStunCache.size > 256) socks5UdpStunCache.clear();
-        socks5UdpStunCache.set(cacheKey, { udpExitIpv4, ts: Date.now() });
-    }
-    return udpExitIpv4;
+    inFlightSocks5UdpProbes.set(cacheKey, probePromise);
+    return probePromise;
 }
 
 export async function resolveEffectiveNetworkConfigForProxy(proxy, rawNetworkConfig = {}) {
@@ -1137,7 +1152,7 @@ export async function resolveEffectiveNetworkConfigForProxy(proxy, rawNetworkCon
         String(proxy?.kind || 'socks5').toLowerCase() === 'socks5'
     ) {
         const expectedIpv4 = String(proxy.last_ip).trim();
-        const udpExitIpv4 = await probeSocks5UdpStunExitIpv4(proxy, 2500);
+        const udpExitIpv4 = await probeSocks5UdpStunExitIpv4(proxy, 1200);
         if (udpExitIpv4 && udpExitIpv4 !== expectedIpv4) {
             console.warn(
                 `[Camoufox Studio] Multi-hop SOCKS5 UDP STUN exit IP (${udpExitIpv4}) !== verified TCP exit IP (${expectedIpv4}); auto-downgrading session udp_mode to "block-udp" to prevent WebRTC srflx mismatch.`
@@ -2678,6 +2693,7 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
     onBlockedAttempt = null
 } = {}) {
     const allowedFiles = new Set((allowedFileUrls || []).filter(Boolean));
+    const allowedFileList = Array.from(allowedFiles);
     const protectedPortSet = new Set((protectedPorts || []).map(Number).filter((p) => Number.isInteger(p) && p > 0));
     const authorizedOAuthPorts = new Map();
     const crossSitePopupPages = new WeakSet();
@@ -2723,7 +2739,7 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
         const resourceType = req.resourceType?.() || '';
         const isMainFrameDoc = isRequestMainFrameDocument(req);
         recordOAuthRedirectLoopbackPorts(req, url, authorizedOAuthPorts, protectedPortSet, crossSitePopupPages);
-        if (allowedFiles.has(url) || Array.from(allowedFiles).some((f) => url.startsWith(`${f}#`) || url.startsWith(`${f}?`))) {
+        if (allowedFiles.has(url) || (allowedFileList.length > 0 && allowedFileList.some((f) => url.startsWith(`${f}#`) || url.startsWith(`${f}?`)))) {
             await route.continue();
             return;
         }
@@ -3230,13 +3246,15 @@ async function buildCamoufoxLaunchBundle({
         };
     }
 
+    const stateDirForGpuCache = cachedCanonicalStateDir || ensureStateDirectory();
     const [, { launchOptions }, utilsMod, pycompatMod, hostRenderingMod] = await Promise.all([
-        installPersistentHostGpuCache(cachedCanonicalStateDir || ensureStateDirectory()),
+        installPersistentHostGpuCache(stateDirForGpuCache),
         import('camoufox'),
         import('camoufox/dist/utils.js'),
         import('camoufox/dist/pycompat.js'),
         import('camoufox/dist/host_rendering.js')
     ]);
+    await installPersistentHostGpuCache(stateDirForGpuCache, utilsMod);
     const osTaskbarReserve = preset.os === 'macos' ? 76 : preset.os === 'windows' ? 48 : 0;
     const availW = geoLocale.effectiveScreenW;
     const availH = Math.max(600, geoLocale.effectiveScreenH - osTaskbarReserve);
@@ -3245,10 +3263,12 @@ async function buildCamoufoxLaunchBundle({
     let screenX = 20;
     let screenY = 28;
     let hostScreenMaxKey = 'headless';
+    let hostScreenCons = null;
     if (!headless) {
         try {
             const screenCons = utilsMod.utilsDeps?.getScreenCons?.(false);
             if (screenCons?.maxWidth && screenCons?.maxHeight) {
+                hostScreenCons = screenCons;
                 hostScreenMaxKey = `${screenCons.maxWidth}x${screenCons.maxHeight}`;
                 const hostUsableMaxH = process.platform === 'darwin'
                     ? Math.max(600, screenCons.maxHeight - 122)
@@ -3404,6 +3424,7 @@ async function buildCamoufoxLaunchBundle({
                 headless: Boolean(headless),
                 humanize: true,
                 exclude_addons: ['UBO'],
+                ...(hostScreenCons ? { screen: hostScreenCons } : {}),
                 ...(headless && hasEnabledExtensions ? { addons: profileAddons } : {}),
                 ...(canvasNoiseOpt !== undefined ? { canvas_noise: canvasNoiseOpt } : {}),
                 locale: geoLocale.languages,
@@ -3420,6 +3441,7 @@ async function buildCamoufoxLaunchBundle({
                 headless: Boolean(headless),
                 humanize: true,
                 exclude_addons: ['UBO'],
+                ...(hostScreenCons ? { screen: hostScreenCons } : {}),
                 ...(headless && hasEnabledExtensions ? { addons: profileAddons } : {}),
                 ...(canvasNoiseOpt !== undefined ? { canvas_noise: canvasNoiseOpt } : {}),
                 locale: geoLocale.languages,
@@ -4659,7 +4681,12 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         if (fs.existsSync(permsDbPath)) {
             const db = new DatabaseSync(permsDbPath);
             try {
-                db.exec("DELETE FROM moz_perms WHERE type = 'geo' AND permission = 1");
+                const hasLegacyGeoGrant = db
+                    .prepare("SELECT 1 FROM moz_perms WHERE type = 'geo' AND permission = 1 LIMIT 1")
+                    .get();
+                if (hasLegacyGeoGrant) {
+                    db.exec("DELETE FROM moz_perms WHERE type = 'geo' AND permission = 1");
+                }
             } finally {
                 db.close();
             }
@@ -4668,22 +4695,23 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         // ignore permissions.sqlite cleanup error
     }
 
-    // Synchronize profile extensions and clean corrupted/stale addon caches
+    // Synchronize profile extensions and clean corrupted/stale addon caches ONLY when addon state changes
     const activeState = loadState();
     const profileAddonsList = activeState.extensions?.[profile.id] || [];
     const enabledExtIds = new Set(profileAddonsList.map((x) => x.id));
     try {
         const extProfileDir = path.join(browserDataDir, 'extensions');
         fs.mkdirSync(extProfileDir, { recursive: true });
+        let addonCacheInvalidated = false;
 
         // Deploy enabled extension directly to profile extensions directory
         if (enabledExtIds.has('google-qr-sms-helper')) {
             const xpiSrc = resolveExtensionXpi('google-qr-sms-helper');
             if (xpiSrc && fs.existsSync(xpiSrc)) {
                 const target = path.join(extProfileDir, 'google-qr-sms-helper@camoufox.local.xpi');
+                const srcStat = fs.statSync(xpiSrc);
                 let needCopy = true;
                 if (fs.existsSync(target)) {
-                    const srcStat = fs.statSync(xpiSrc);
                     const dstStat = fs.statSync(target);
                     if (srcStat.size === dstStat.size && Math.abs(srcStat.mtimeMs - dstStat.mtimeMs) < 1000) {
                         needCopy = false;
@@ -4691,39 +4719,18 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 }
                 if (needCopy) {
                     fs.copyFileSync(xpiSrc, target);
+                    try {
+                        fs.utimesSync(target, srcStat.atime, srcStat.mtime);
+                    } catch {}
+                    addonCacheInvalidated = true;
                 }
             }
         } else {
             const staleProfileXpi = path.join(extProfileDir, 'google-qr-sms-helper@camoufox.local.xpi');
-            if (fs.existsSync(staleProfileXpi)) fs.rmSync(staleProfileXpi, { force: true });
-        }
-
-        // Clean stale installedDistroAddon pref from prefs.js if present so it doesn't block loading
-        const prefsJsPath = path.join(browserDataDir, 'prefs.js');
-        if (fs.existsSync(prefsJsPath)) {
-            try {
-                const prefsContent = fs.readFileSync(prefsJsPath, 'utf8');
-                if (prefsContent.includes('extensions.installedDistroAddon.google-qr-sms-helper@camoufox.local')) {
-                    const cleanedPrefs = prefsContent
-                        .split('\n')
-                        .filter((line) => !line.includes('extensions.installedDistroAddon.google-qr-sms-helper@camoufox.local'))
-                        .join('\n');
-                    fs.writeFileSync(prefsJsPath, cleanedPrefs, 'utf8');
-                }
-            } catch {}
-        }
-
-        // Clear stale addon startup caches so Firefox re-scans profile extensions
-        for (const staleFile of [
-            path.join(browserDataDir, 'addonStartup.json.lz4'),
-            path.join(browserDataDir, 'startupCache', 'addonStartup.json.lz4'),
-            path.join(browserDataDir, 'startupCache', 'webext.sc.lz4')
-        ]) {
-            try {
-                if (fs.existsSync(staleFile)) {
-                    fs.rmSync(staleFile, { force: true });
-                }
-            } catch {}
+            if (fs.existsSync(staleProfileXpi)) {
+                fs.rmSync(staleProfileXpi, { force: true });
+                addonCacheInvalidated = true;
+            }
         }
 
         // Ensure extension entry in extensions.json is active and not disabled
@@ -4740,8 +4747,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             (addon) => !(addon.id === 'google-qr-sms-helper@camoufox.local' && addon.location && addon.location !== 'app-profile')
                         );
                         if (extData.addons.length !== beforeLen) modified = true;
+                        let foundProfileAddon = false;
                         for (const addon of extData.addons) {
                             if (addon.id === 'google-qr-sms-helper@camoufox.local') {
+                                foundProfileAddon = true;
                                 if (!addon.active || !addon.visible || addon.userDisabled || addon.appDisabled || addon.embedderDisabled || addon.softDisabled) {
                                     addon.active = true;
                                     addon.visible = true;
@@ -4753,6 +4762,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                 }
                             }
                         }
+                        if (!foundProfileAddon) {
+                            addonCacheInvalidated = true;
+                        }
                     } else {
                         const beforeLen = extData.addons.length;
                         extData.addons = extData.addons.filter((addon) => addon.id !== 'google-qr-sms-helper@camoufox.local');
@@ -4761,8 +4773,27 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 }
                 if (modified) {
                     writePrivateFile(extJsonPath, JSON.stringify(extData) + '\n', { requireOwner: true });
+                    addonCacheInvalidated = true;
                 }
             } catch {}
+        } else if (enabledExtIds.size > 0) {
+            addonCacheInvalidated = true;
+        }
+
+        // Only clear Firefox addon startup caches when extension XPI or extensions.json changed,
+        // preserving warm Gecko startupCache/webext.sc.lz4 on routine launches
+        if (addonCacheInvalidated) {
+            for (const staleFile of [
+                path.join(browserDataDir, 'addonStartup.json.lz4'),
+                path.join(browserDataDir, 'startupCache', 'addonStartup.json.lz4'),
+                path.join(browserDataDir, 'startupCache', 'webext.sc.lz4')
+            ]) {
+                try {
+                    if (fs.existsSync(staleFile)) {
+                        fs.rmSync(staleFile, { force: true });
+                    }
+                } catch {}
+            }
         }
     } catch {
         // non-fatal profile extensions sync
@@ -4784,15 +4815,44 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     // Check macOS ephemeral port range health once (read-only warning if sysctl portrange.first < 49152)
     checkMacOsEphemeralPortRange();
 
-    const effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
+    const anticipatedStartPageUrl = pathToFileURL(path.join(runtimeRoot, 'start.html')).href;
 
-    // Start per-profile proxy relay + TCP<->UDP bridge in parallel with Dock icon wrapper
-    const [relay, branded] = await Promise.all([
-        startProfileNetworkEngine(profile.id, proxy, effectiveNetworkConfig),
-        (browser.kind === 'firefox' || browser.kind === 'camoufox')
-            ? ensureProfileDockExecutable(runtimeRoot, browser, profile)
-            : Promise.resolve({ executable: browser.executable, appPath: null, icnsPath: null })
+    // Run UDP STUN precheck + per-profile netd/nexus-doh engine, macOS Dock .app wrapper,
+    // and Camoufox fingerprint bundle generation concurrently instead of sequentially!
+    const networkTask = (async () => {
+        const effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
+        return startProfileNetworkEngine(profile.id, proxy, effectiveNetworkConfig);
+    })();
+    const dockTask = (browser.kind === 'firefox' || browser.kind === 'camoufox')
+        ? ensureProfileDockExecutable(runtimeRoot, browser, profile)
+        : Promise.resolve({ executable: browser.executable, appPath: null, icnsPath: null });
+    const warmBundleTask = browser.kind === 'camoufox'
+        ? buildCamoufoxLaunchBundle({
+            profile,
+            preset,
+            proxy,
+            relay: null,
+            executablePath: browser.executable,
+            browserMajor: browser.majorVersion,
+            browserKind: browser.kind,
+            geoLocale,
+            headless: false,
+            homepageUrl: anticipatedStartPageUrl
+        }).catch(() => null)
+        : Promise.resolve(null);
+
+    const [relaySettled, brandedSettled] = await Promise.allSettled([
+        networkTask,
+        dockTask,
+        warmBundleTask
     ]);
+    if (relaySettled.status === 'rejected') {
+        throw relaySettled.reason;
+    }
+    const relay = relaySettled.value;
+    const branded = brandedSettled.status === 'fulfilled' && brandedSettled.value
+        ? brandedSettled.value
+        : { executable: browser.executable, appPath: null, icnsPath: null };
     let sessionRegistered = false;
     try {
         // Fail-closed: if this profile is configured with a proxy, NEVER allow a direct fallback that leaks local IP!
@@ -4847,7 +4907,6 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             10
         );
 
-        const anticipatedStartPageUrl = pathToFileURL(path.join(runtimeRoot, 'start.html')).href;
         const launchBundle = await buildCamoufoxLaunchBundle({
             profile,
             preset,
@@ -5032,6 +5091,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         };
 
         let tabPersistTimer = null;
+        let pendingRestoreUrls = [];
+        const collectPersistedTabUrls = (livePages) => {
+            const liveUrls = livePages
+                .map((p) => { try { return p.url() || ''; } catch { return ''; } })
+                .filter(isRestorableSessionTabUrl);
+            if (pendingRestoreUrls.length === 0) return liveUrls;
+            return [...new Set([...liveUrls, ...pendingRestoreUrls.filter(isRestorableSessionTabUrl)])];
+        };
         const flushLiveSessionTabsNow = () => {
             if (tabPersistTimer) {
                 clearTimeout(tabPersistTimer);
@@ -5041,9 +5108,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             try {
                 const livePages = session.pwContext.pages();
                 if (!livePages || livePages.length === 0) return;
-                const urls = livePages
-                    .map((p) => { try { return p.url() || ''; } catch { return ''; } })
-                    .filter(isRestorableSessionTabUrl);
+                const urls = collectPersistedTabUrls(livePages);
                 // When livePages is non-empty (e.g. only start.html remains), also allow clearing stale saved tabs
                 persistSessionTabs(profileRoot, urls);
             } catch {}
@@ -5057,9 +5122,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 try {
                     const livePages = session.pwContext.pages();
                     if (!livePages || livePages.length === 0) return;
-                    const urls = livePages
-                        .map((p) => { try { return p.url() || ''; } catch { return ''; } })
-                        .filter(isRestorableSessionTabUrl);
+                    const urls = collectPersistedTabUrls(livePages);
                     if (urls.length > 0 || allowEmptyOverwrite) {
                         persistSessionTabs(profileRoot, urls);
                     }
@@ -5256,39 +5319,56 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     });
                 }
 
-                // Open extra restored/start tabs INSIDE the same Window 0 (never pwContext.newPage(), which spawns a
-                // second Firefox window covering Window 0) with rel="noopener noreferrer" so file:// never leaks!
-                const extraUrls = targetUrls
-                    .filter((u) => u && u !== startPageUrl && !alreadyOpenUrls.has(u));
-                for (const extraUrl of extraUrls) {
-                    try {
-                        const popupPromise = pwContext.waitForEvent('page', { timeout: 3500 });
-                        await startTab.evaluate((u) => {
-                            const prev = document.querySelector('a[data-open-tab="1"]');
-                            if (prev) prev.remove();
-                            const a = document.createElement('a');
-                            a.setAttribute('data-open-tab', '1');
-                            a.href = u;
-                            a.target = '_blank';
-                            a.rel = 'noopener noreferrer';
-                            a.textContent = '.';
-                            a.style.cssText = 'position:fixed;left:0;top:0;width:6px;height:6px;opacity:0.01;z-index:2147483647';
-                            document.body.appendChild(a);
-                        }, extraUrl);
-                        await startTab.locator('a[data-open-tab="1"]').click({ force: true, timeout: 2000 });
-                        await popupPromise.catch(() => null);
-                        await startTab.evaluate(() => {
-                            document.querySelector('a[data-open-tab="1"]')?.remove();
-                        }).catch(() => {});
-                    } catch {
-                        await startTab.evaluate(() => {
-                            document.querySelector('a[data-open-tab="1"]')?.remove();
-                        }).catch(() => {});
-                    }
-                }
                 // Always keep Tab 1 (`start.html` IP + fingerprint dashboard) active in the foreground on open
                 await startTab.bringToFront().catch(() => {});
-                scheduleLiveSessionTabSave(false);
+
+                // Restore extra tabs asynchronously in the background inside Window 0 (browser.tabs.loadDivertedInBackground=true)
+                // so RPC `launch` returns immediately as soon as Tab 1 (`start.html`) is visible!
+                const extraUrls = targetUrls
+                    .filter((u) => u && u !== startPageUrl && !alreadyOpenUrls.has(u));
+                if (extraUrls.length > 0) {
+                    pendingRestoreUrls = [...extraUrls];
+                    void (async () => {
+                        try {
+                            for (const extraUrl of extraUrls) {
+                                if (session.closing || activeLocalProcesses.get(profile.id) !== session) break;
+                                try {
+                                    const popupPromise = pwContext.waitForEvent('page', { timeout: 3500 });
+                                    await startTab.evaluate((u) => {
+                                        const prev = document.querySelector('a[data-open-tab="1"]');
+                                        if (prev) prev.remove();
+                                        const a = document.createElement('a');
+                                        a.setAttribute('data-open-tab', '1');
+                                        a.href = u;
+                                        a.target = '_blank';
+                                        a.rel = 'noopener noreferrer';
+                                        a.textContent = '.';
+                                        a.style.cssText = 'position:fixed;left:0;top:0;width:6px;height:6px;opacity:0.01;z-index:2147483647';
+                                        document.body.appendChild(a);
+                                    }, extraUrl);
+                                    await startTab.locator('a[data-open-tab="1"]').click({ force: true, timeout: 2000 });
+                                    await popupPromise.catch(() => null);
+                                    await startTab.evaluate(() => {
+                                        document.querySelector('a[data-open-tab="1"]')?.remove();
+                                    }).catch(() => {});
+                                } catch {
+                                    await startTab.evaluate(() => {
+                                        document.querySelector('a[data-open-tab="1"]')?.remove();
+                                    }).catch(() => {});
+                                } finally {
+                                    pendingRestoreUrls = pendingRestoreUrls.filter((u) => u !== extraUrl);
+                                }
+                            }
+                        } finally {
+                            pendingRestoreUrls = [];
+                            if (!session.closing) {
+                                scheduleLiveSessionTabSave(false);
+                            }
+                        }
+                    })();
+                } else {
+                    scheduleLiveSessionTabSave(false);
+                }
 
                 pwContext.on('close', () => {
                     void session.closeAsync();

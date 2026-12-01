@@ -4,6 +4,9 @@ import { getStateDirectory } from '../utils/state-paths.js';
 import { ensurePrivateDirectory, writePrivateFile } from '../utils/private-storage.js';
 
 const HOST_GPU_CACHE_INSTALLED = Symbol.for('gmail-account-creator.persistentHostGpuCacheInstalled');
+const HOST_DISPLAY_CACHE_INSTALLED = Symbol.for('gmail-account-creator.hostDisplayCacheInstalled');
+const DISPLAY_CACHE_HIT_TTL_MS = 60_000;
+const DISPLAY_CACHE_NULL_TTL_MS = 5_000;
 const DISPLAY_ENV_KEYS = [
     'DISPLAY',
     'WAYLAND_DISPLAY',
@@ -82,85 +85,132 @@ function persistDiskHostGpuCache(cacheFilePath) {
     }
 }
 
-/**
- * Wrap `camoufox/dist/utils.js` `utilsDeps.hostGpu` so the 9.2s hidden-browser WebGL probe
- * is cached across per-profile `Browser-<serial>.app` wrappers, per-profile `MOZ_LOG_FILE`
- * env vars, and process restarts (`<stateDir>/host-gpu-cache.json`).
- */
-export async function installPersistentHostGpuCache(stateDirHint = null) {
-    try {
-        const utilsMod = await import('camoufox/dist/utils.js');
-        const deps = utilsMod?.utilsDeps;
-        if (!deps || typeof deps.hostGpu !== 'function') return false;
-        if (deps.hostGpu[HOST_GPU_CACHE_INSTALLED]) return true;
+let cachedDisplayEntry = null;
 
-        const originalHostGpu = deps.hostGpu.bind(deps);
-        const wrappedHostGpu = async function cachedHostGpu(executablePath, headless, env = {}, prefs = {}) {
-            const cacheFilePath = resolveHostGpuCacheFilePath(stateDirHint);
-            loadDiskHostGpuCacheOnce(cacheFilePath);
+function patchCamoufoxUtilsDeps(utilsMod, stateDirHint = null) {
+    const deps = utilsMod?.utilsDeps;
+    if (!deps) return false;
 
-            let defaultLaunchPath = '';
-            let verStr = 'unknown';
-            try {
-                defaultLaunchPath = String(deps.launchPath?.() || '');
-            } catch {}
-            try {
-                verStr = String(deps.installedVerStr?.() || 'unknown');
-            } catch {}
-
-            const execStr = String(executablePath || defaultLaunchPath || '');
-            const isProfileDockClone = /\/Browser-[^/]+\.app\/Contents\/MacOS\/camoufox$/i.test(execStr);
-            const canonicalExecKey = isProfileDockClone && defaultLaunchPath ? defaultLaunchPath : execStr;
-
-            const sourceEnv = env && typeof env === 'object' ? env : process.env;
-            const displayEnv = DISPLAY_ENV_KEYS
-                .filter((k) => sourceEnv[k] !== undefined && sourceEnv[k] !== '')
-                .map((k) => [k, String(sourceEnv[k])]);
-            const sourcePrefs = prefs && typeof prefs === 'object' ? prefs : {};
-            const gpuPrefs = GPU_PREF_KEYS
-                .filter((k) => k in sourcePrefs)
-                .map((k) => [k, sourcePrefs[k]]);
-
-            const cacheKey = JSON.stringify([
-                verStr,
-                process.platform,
-                process.arch,
-                canonicalExecKey,
-                Boolean(headless),
-                displayEnv,
-                gpuPrefs
-            ]);
-
-            if (memoryHostGpuCache.has(cacheKey)) {
-                const hit = memoryHostGpuCache.get(cacheKey);
-                return hit ? [hit[0], hit[1]] : null;
+    if (typeof deps.largestDisplay === 'function' && !deps.largestDisplay[HOST_DISPLAY_CACHE_INSTALLED]) {
+        const originalLargestDisplay = deps.largestDisplay.bind(deps);
+        const wrappedLargestDisplay = function cachedLargestDisplay() {
+            const now = Date.now();
+            if (cachedDisplayEntry && now < cachedDisplayEntry.expiresAt) {
+                return cachedDisplayEntry.value ? { ...cachedDisplayEntry.value } : null;
             }
-
-            let pending = inFlightHostGpuProbes.get(cacheKey);
-            if (!pending) {
-                const probeExecutable = isProfileDockClone && defaultLaunchPath ? defaultLaunchPath : executablePath;
-                pending = Promise.resolve()
-                    .then(() => originalHostGpu(probeExecutable, headless, env, prefs))
-                    .then((gpu) => {
-                        if (isValidCachedGpuValue(gpu)) {
-                            memoryHostGpuCache.set(cacheKey, gpu ? [gpu[0], gpu[1]] : null);
-                            persistDiskHostGpuCache(cacheFilePath);
-                        }
-                        return gpu;
-                    })
-                    .finally(() => {
-                        inFlightHostGpuProbes.delete(cacheKey);
-                    });
-                inFlightHostGpuProbes.set(cacheKey, pending);
-            }
-            const resolved = await pending;
-            return Array.isArray(resolved) ? [resolved[0], resolved[1]] : resolved;
+            const probed = originalLargestDisplay();
+            const isValid = Boolean(
+                probed &&
+                typeof probed === 'object' &&
+                Number.isFinite(probed.width) &&
+                Number.isFinite(probed.height) &&
+                probed.width > 0 &&
+                probed.height > 0
+            );
+            cachedDisplayEntry = {
+                value: isValid ? { width: probed.width, height: probed.height } : null,
+                expiresAt: now + (isValid ? DISPLAY_CACHE_HIT_TTL_MS : DISPLAY_CACHE_NULL_TTL_MS)
+            };
+            return cachedDisplayEntry.value ? { ...cachedDisplayEntry.value } : null;
         };
-
-        Object.defineProperty(wrappedHostGpu, HOST_GPU_CACHE_INSTALLED, { value: true });
-        deps.hostGpu = wrappedHostGpu;
-        return true;
-    } catch {
-        return false;
+        Object.defineProperty(wrappedLargestDisplay, HOST_DISPLAY_CACHE_INSTALLED, { value: true });
+        deps.largestDisplay = wrappedLargestDisplay;
     }
+
+    if (typeof deps.hostGpu !== 'function') return false;
+    if (deps.hostGpu[HOST_GPU_CACHE_INSTALLED]) return true;
+
+    const originalHostGpu = deps.hostGpu.bind(deps);
+    const wrappedHostGpu = async function cachedHostGpu(executablePath, headless, env = {}, prefs = {}) {
+        const cacheFilePath = resolveHostGpuCacheFilePath(stateDirHint);
+        loadDiskHostGpuCacheOnce(cacheFilePath);
+
+        let defaultLaunchPath = '';
+        let verStr = 'unknown';
+        try {
+            defaultLaunchPath = String(deps.launchPath?.() || '');
+        } catch {}
+        try {
+            verStr = String(deps.installedVerStr?.() || 'unknown');
+        } catch {}
+
+        const execStr = String(executablePath || defaultLaunchPath || '');
+        const isProfileDockClone = /\/Browser-[^/]+\.app\/Contents\/MacOS\/camoufox$/i.test(execStr);
+        const canonicalExecKey = isProfileDockClone && defaultLaunchPath ? defaultLaunchPath : execStr;
+
+        const sourceEnv = env && typeof env === 'object' ? env : process.env;
+        const displayEnv = DISPLAY_ENV_KEYS
+            .filter((k) => sourceEnv[k] !== undefined && sourceEnv[k] !== '')
+            .map((k) => [k, String(sourceEnv[k])]);
+        const sourcePrefs = prefs && typeof prefs === 'object' ? prefs : {};
+        const gpuPrefs = GPU_PREF_KEYS
+            .filter((k) => k in sourcePrefs)
+            .map((k) => [k, sourcePrefs[k]]);
+
+        const cacheKey = JSON.stringify([
+            verStr,
+            process.platform,
+            process.arch,
+            canonicalExecKey,
+            Boolean(headless),
+            displayEnv,
+            gpuPrefs
+        ]);
+
+        if (memoryHostGpuCache.has(cacheKey)) {
+            const hit = memoryHostGpuCache.get(cacheKey);
+            return hit ? [hit[0], hit[1]] : null;
+        }
+
+        let pending = inFlightHostGpuProbes.get(cacheKey);
+        if (!pending) {
+            const probeExecutable = isProfileDockClone && defaultLaunchPath ? defaultLaunchPath : executablePath;
+            pending = Promise.resolve()
+                .then(() => originalHostGpu(probeExecutable, headless, env, prefs))
+                .then((gpu) => {
+                    if (isValidCachedGpuValue(gpu)) {
+                        memoryHostGpuCache.set(cacheKey, gpu ? [gpu[0], gpu[1]] : null);
+                        persistDiskHostGpuCache(cacheFilePath);
+                    }
+                    return gpu;
+                })
+                .finally(() => {
+                    inFlightHostGpuProbes.delete(cacheKey);
+                });
+            inFlightHostGpuProbes.set(cacheKey, pending);
+        }
+        const resolved = await pending;
+        return Array.isArray(resolved) ? [resolved[0], resolved[1]] : resolved;
+    };
+
+    Object.defineProperty(wrappedHostGpu, HOST_GPU_CACHE_INSTALLED, { value: true });
+    deps.hostGpu = wrappedHostGpu;
+    return true;
+}
+
+/**
+ * Wrap `camoufox/dist/utils.js` `utilsDeps.hostGpu` and `utilsDeps.largestDisplay` across BOTH
+ * root `node_modules/camoufox` and `desktop/node_modules/camoufox` ESM instances so the hidden-browser
+ * WebGL probe (~2-9s) and `system_profiler SPDisplaysDataType` (~260ms sync) are cached across
+ * per-profile `Browser-<serial>.app` wrappers and process restarts (`<stateDir>/host-gpu-cache.json`).
+ */
+export async function installPersistentHostGpuCache(stateDirHint = null, extraUtilsMod = null) {
+    let patchedAny = false;
+    if (extraUtilsMod) {
+        try {
+            patchedAny = patchCamoufoxUtilsDeps(extraUtilsMod, stateDirHint) || patchedAny;
+        } catch {}
+    }
+    try {
+        const rootUtilsMod = await import('camoufox/dist/utils.js');
+        patchedAny = patchCamoufoxUtilsDeps(rootUtilsMod, stateDirHint) || patchedAny;
+    } catch {}
+    try {
+        const desktopUtilsUrl = new URL('../../desktop/node_modules/camoufox/dist/utils.js', import.meta.url);
+        if (fs.existsSync(desktopUtilsUrl)) {
+            const desktopUtilsMod = await import(desktopUtilsUrl.href);
+            patchedAny = patchCamoufoxUtilsDeps(desktopUtilsMod, stateDirHint) || patchedAny;
+        }
+    } catch {}
+    return patchedAny;
 }
