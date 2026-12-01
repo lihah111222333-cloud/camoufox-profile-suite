@@ -107,15 +107,41 @@ sequenceDiagram
 
 ```text
 google-qr-sms-helper/
-├── assets/
-│   └── cloud-shell-verify.png  # Cloud Shell Verify 入口示意图
-├── manifest.json               # Chrome Extension Manifest V3 配置文件
-├── background.js               # DNR 全路径 iPad Mini 请求头伪装 + [3,null,4] RPC 注入
-├── content.js                  # 悬浮控制面板 + BarcodeDetector 二维码识别 + URL 清洗跳转
-├── ua_spoof.js                 # Main-world navigator 属性对齐
+├── manifest.json               # Firefox Manifest V2（browser_action + webRequestBlocking）
+├── qr-ua-rules.js              # 【唯一事实来源】UA 判定 / 降级状态重置 / 跳转 URL 构造
+├── background.js               # webRequest 请求头伪装 + [3,null,4] RPC 注入（调用 qr-ua-rules.js）
+├── content.js                  # 只读二维码提取（<a> / <svg> / <img> / <canvas> / 文本回退）
+├── popup.html / popup.js       # 工具栏弹窗（Firefox Promise API 与 Chrome 回调 API 双兼容）
+├── scripts/cloudshell-open.js  # Cloud Shell 入口：按需点击终端图标（仅 popup 触发注入）
+├── scripts/cloudshell-verify.js# Cloud Shell 入口：按需点击 Verify 打开二维码验证窗
+├── vendor/jsQR.js              # 本地二维码解码器
 ├── LICENSE                     # MIT 开源协议
 └── README.md                   # 项目说明与图文教程
 ```
+
+> `qr-ua-rules.js` 同时被 `desktop/server.mjs` 以 ESM 方式 import。两套拦截层（扩展 webRequest
+> 与 Playwright route）因此共用同一份判定条件，不会再出现「一边发 iPad UA、一边发桌面 UA」的
+> 请求头冲突；`/_/bscframe`、`/generate_204` 等子请求也不会再清除降级状态。
+
+### Cloud Shell 入口（上游 v1.1.0 能力，本 fork 以「按需注入」方式保留）
+
+1. 在 `console.cloud.google.com` 标签页点击工具栏图标 → 自动点开 Cloud Shell 终端；
+2. 约 2.5 秒后自动点击 **Verify**，弹出 Google 二维码验证窗口；
+3. 在该验证窗口再次点击工具栏图标 → 一键降级为 6 位短信验证。
+
+脚本不注册 `content_scripts`，只在用户点击时通过 `tabs.executeScript` 注入，除单次 `.click()`
+外不写 DOM、不注入任何页面状态（与上游常驻注入 + 自动点击面板的做法不同）。
+
+### 与上游 (havenicec/google-qr-sms-helper v1.1.0) 的差异
+
+| 能力 | 上游 v1.1.0 | 本 fork |
+| --- | --- | --- |
+| 运行平台 | Chrome MV3 + declarativeNetRequest | Firefox MV2 + webRequestBlocking（Camoufox） |
+| UA 判定 | 全路径 iPad Mini（含二维码页） | 仅降级链路；二维码页/登录流保持桌面 UA |
+| 页面注入 | 常驻 content_script + MAIN world navigator 改写 + 悬浮面板 | 零常驻脚本、零 MAIN world、零 DOM 面板 |
+| QR 解码 | BarcodeDetector（Chromium 专有） | 内置 jsQR + 服务端 PNG 解码 |
+| TL 提取 | `ds:0` → `ADG-` | `ds:0` → `ADG-` → URL `tl/TL` |
+| Cloud Shell 入口 | 常驻面板自动点击 | 按需注入点击（保留，见上） |
 
 ---
 

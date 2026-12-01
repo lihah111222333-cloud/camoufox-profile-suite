@@ -19,6 +19,9 @@ const MANIFEST_PATH = path.join(EXT_DIR, 'manifest.json');
 const BACKGROUND_PATH = path.join(EXT_DIR, 'background.js');
 const CONTENT_PATH = path.join(EXT_DIR, 'content.js');
 const UA_SPOOF_PATH = path.join(EXT_DIR, 'ua_spoof.js');
+const RULES_PATH = path.join(EXT_DIR, 'qr-ua-rules.js');
+const HUD_PATH = path.join(REPO_ROOT, 'desktop', 'browser-hud.py');
+const SERVER_PATH = path.join(REPO_ROOT, 'desktop', 'server.mjs');
 
 test('getGoogleVerificationSpoofUa: QR code pages MUST keep Desktop UA (return null)', () => {
     assert.equal(
@@ -202,23 +205,40 @@ test('content.js: read-only on-demand QR extraction with zero DOM, window, proto
     assert.deepEqual(Object.getOwnPropertyNames(sandbox.window), []);
 });
 
-function setupBackgroundEnvironment({ mockFetch = null, activeTabUrl = 'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=ADG-1&cid=1', qrScanResult = 'https://g.co/verify/testtoken' } = {}) {
+function setupBackgroundEnvironment({
+    mockFetch = null,
+    activeTabUrl = 'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=ADG-1&cid=1',
+    qrScanResult = 'https://g.co/verify/testtoken',
+    apiMode = 'callback'
+} = {}) {
     let beforeSendHeadersListener = null;
     let onMessageListener = null;
     let updatedTab = null;
+    const promiseMode = apiMode === 'promise';
     const backgroundScriptContent = fs.readFileSync(BACKGROUND_PATH, 'utf8');
+    const rulesScriptContent = fs.readFileSync(RULES_PATH, 'utf8');
     const sandbox = {
         browser: {
             tabs: {
                 onRemoved: { addListener: () => {} },
-                query: (_q, cb) => cb([{ id: 77, url: activeTabUrl }]),
+                // Firefox `browser.tabs.*` is Promise-only and ignores callback arguments.
+                query: (_q, cb) => {
+                    const res = [{ id: 77, url: activeTabUrl }];
+                    if (promiseMode) return Promise.resolve(res);
+                    cb(res);
+                    return undefined;
+                },
                 executeScript: (_tabId, details, cb) => {
-                    if (details.file === 'content.js') cb([qrScanResult]);
-                    else cb([null]);
+                    const res = [details.file === 'content.js' ? qrScanResult : null];
+                    if (promiseMode) return Promise.resolve(res);
+                    cb(res);
+                    return undefined;
                 },
                 update: (tabId, props, cb) => {
                     updatedTab = { tabId, ...props };
+                    if (promiseMode) return Promise.resolve(updatedTab);
                     cb?.();
+                    return undefined;
                 }
             },
             webRequest: {
@@ -245,6 +265,8 @@ function setupBackgroundEnvironment({ mockFetch = null, activeTabUrl = 'https://
         console
     };
     sandbox.chrome = sandbox.browser;
+    // Load order matters: manifest.json lists vendor/qr-ua-rules.js before background.js.
+    vm.runInNewContext(rulesScriptContent, sandbox);
     vm.runInNewContext(backgroundScriptContent, sandbox);
     return {
         beforeSendHeadersListener,

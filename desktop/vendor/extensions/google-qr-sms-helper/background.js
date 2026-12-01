@@ -1,7 +1,74 @@
-const IPAD_MINI_UA = "Mozilla/5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
-const IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-
 const runtimeApi = typeof browser !== "undefined" ? browser : chrome;
+
+// Shared predicate module (manifest background.scripts[0] = vendor/qr-ua-rules.js).
+// Single source of truth with desktop/server.mjs so both interception layers agree.
+const qrRules = (typeof globalThis !== "undefined" && globalThis.CamoufoxQrUaRules) || null;
+if (!qrRules) {
+  console.error("[qr-helper] vendor/qr-ua-rules.js missing: User-Agent downgrade rules disabled.");
+}
+
+const API_CALL_TIMEOUT_MS = 15000;
+
+const IPAD_MINI_UA = qrRules ? qrRules.IPAD_MINI_UA : null;
+const IPHONE_UA = qrRules ? qrRules.IPHONE_UA : null;
+
+/**
+ * Call a WebExtension API that may be either Firefox (browser.*, Promise-only, NO callbacks)
+ * or Chromium (chrome.*, callback + runtime.lastError).
+ *
+ * Firefox rejects/hangs callback-style calls such as `browser.tabs.query(q, cb)`, which is why
+ * the toolbar popup used to do nothing at all. Passing a trailing callback to a Promise-returning
+ * API is harmless (it is ignored), so one invocation path serves both engines.
+ */
+function callApi(invoke) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const stopTimer = () => {
+      if (timer !== null && typeof clearTimeout === "function") clearTimeout(timer);
+      timer = null;
+    };
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      stopTimer();
+      resolve(value);
+    };
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      stopTimer();
+      reject(err instanceof Error ? err : new Error(String(err && err.message ? err.message : err)));
+    };
+    const callback = (value) => {
+      const lastError = runtimeApi && runtimeApi.runtime ? runtimeApi.runtime.lastError : null;
+      if (lastError) fail(new Error(lastError.message || String(lastError)));
+      else done(value);
+    };
+
+    // A WebExtension API that neither returns a Promise nor invokes the callback would leave the
+    // toolbar button spinning forever (the original "popup does nothing" report). Bound the wait.
+    if (typeof setTimeout === "function") {
+      timer = setTimeout(
+        () => fail(new Error("Extension API did not answer within " + API_CALL_TIMEOUT_MS / 1000 + "s.")),
+        API_CALL_TIMEOUT_MS
+      );
+    }
+
+    let result;
+    try {
+      result = invoke(callback);
+    } catch (err) {
+      fail(err);
+      return;
+    }
+    if (result && typeof result.then === "function") {
+      result.then(done, fail);
+      return;
+    }
+    if (result !== undefined) done(result);
+  });
+}
 
 // Set of tab IDs currently executing the downgraded SMS verification challenge
 const downgradedTabIds = new Set();
@@ -15,25 +82,26 @@ if (runtimeApi.tabs && runtimeApi.tabs.onRemoved) {
 }
 
 function applyUa(details, targetUa) {
-  const headers = (details.requestHeaders || []).filter((h) => {
+  const headers = details.requestHeaders || [];
+  const currentUa = headers.find((h) => (h.name || "").toLowerCase() === "user-agent")?.value;
+  const hasClientHints = headers.some((h) => (h.name || "").toLowerCase().startsWith("sec-ch-ua"));
+  // Already coherent (typically rewritten by the Camoufox Studio Playwright layer with the
+  // exact same shared predicate): leave the request untouched instead of fighting over headers.
+  if (currentUa === targetUa && !hasClientHints) return undefined;
+  const next = headers.filter((h) => {
     const name = (h.name || "").toLowerCase();
     return name !== "user-agent" && !name.startsWith("sec-ch-ua");
   });
-  headers.push({ name: "User-Agent", value: targetUa });
-  return { requestHeaders: headers };
+  next.push({ name: "User-Agent", value: targetUa });
+  return { requestHeaders: next };
 }
 
-// Modify headers via webRequest (blocking):
-// 1. /devicephoneverification/* -> iPhone UA (simulating phone scanning the QR code)
-// 2. Initial QR presentation page, login homepage, or standard servicelogin page
-//    MUST NOT be spoofed if NOT downgraded, so Google renders the QR code!
-// 3. Downgraded SMS challenge:
-//    - URL with idv_xdevice=1 (including /challenge/iap?idv_xdevice=1)
-//    - /uplevelingstep/*, /idvuplevelingui/*
-//    - Batchexecute RPCs for challenge submission: B4hajb (phone submit), QDvE4b, w262nb (SMS code submit)
-//    - Any request from a tab marked as downgraded
-//    -> iPad Mini UA + stripped Sec-CH-UA* headers
-if (runtimeApi.webRequest && runtimeApi.webRequest.onBeforeSendHeaders) {
+// Modify headers via webRequest (blocking), delegating every decision to vendor/qr-ua-rules.js:
+// 1. /devicephoneverification/* -> iPhone UA (simulating a phone scanning the QR code)
+// 2. QR presentation pages and the sign-in flow -> untouched desktop UA
+// 3. Downgraded SMS challenge (/challenge/iap with idv_xdevice=1, /uplevelingstep/*,
+//    /idvuplevelingui/*, and the verification batchexecute RPCs) -> iPad Mini UA
+if (qrRules && runtimeApi.webRequest && runtimeApi.webRequest.onBeforeSendHeaders) {
   runtimeApi.webRequest.onBeforeSendHeaders.addListener(
     (details) => {
       const url = details.url || "";
@@ -45,148 +113,26 @@ if (runtimeApi.webRequest && runtimeApi.webRequest.onBeforeSendHeaders) {
       }
       if (!urlObj.hostname.includes("accounts.google.com")) return;
 
-      const path = urlObj.pathname.toLowerCase();
-      const rawUrlLower = url.toLowerCase();
       const tabId = details.tabId;
+      const hasTab = tabId != null && tabId > 0;
+
+      // Only real page navigations reset the downgrade state; /_/bscframe and /generate_204 are
+      // loaded by the QR page itself (and by background keepalives) and must never wipe it.
+      if (hasTab && details.type === "main_frame" && qrRules.shouldResetDowngradeState(url)) {
+        downgradedTabIds.delete(tabId);
+      }
 
       const reqHeaders = details.requestHeaders || [];
       const reqReferer = reqHeaders.find((h) => (h.name || "").toLowerCase() === "referer")?.value || "";
-      const referer = `${reqReferer} ${details.documentUrl || ""} ${details.originUrl || ""}`.toLowerCase();
+      const ua = qrRules.computeGoogleVerificationUa(url, {
+        referer: reqReferer,
+        initiatorUrl: `${details.documentUrl || ""} ${details.originUrl || ""}`,
+        isDowngradedTab: hasTab && downgradedTabIds.has(tabId)
+      });
+      if (!ua) return; // Pass through untouched with the native desktop UA
 
-      const hasIdvXdevice =
-        urlObj.searchParams.get("idv_xdevice") === "1" ||
-        rawUrlLower.includes("idv_xdevice=1") ||
-        rawUrlLower.includes("idv_xdevice%3d1");
-
-      const refHasIdvXdevice =
-        referer.includes("idv_xdevice=1") ||
-        referer.includes("idv_xdevice%3d1");
-
-      // 1. Device phone verification simulation (scanning QR code in background) -> iPhone UA
-      if (path.includes("/devicephoneverification/")) {
-        return applyUa(details, IPHONE_UA);
-      }
-
-      // 2. The Golden Rule of /qrcode:
-      // - If path.includes("/qrcode"): ALWAYS a QR code presentation page!
-      // - MUST NEVER spoof mobile/iPad UA! MUST pass through untouched with Desktop UA!
-      // - MUST NOT add tabId to downgradedTabIds! In fact, if a tab navigates to /qrcode, delete from downgradedTabIds!
-      if (path.includes("/qrcode")) {
-        if (tabId != null && tabId > 0) {
-          downgradedTabIds.delete(tabId);
-        }
-        return; // Pass through untouched with desktop UA!
-      }
-
-      // 3. Clear downgraded state on clean service login, continue, restart, or initial challenge navigation without idv_xdevice
-      const refIsCleanSignin =
-        referer.includes("/signin/continue") ||
-        referer.includes("/v3/signin/continue") ||
-        referer.includes("/signin/challenge/continue") ||
-        referer.includes("/v3/signin/challenge/continue") ||
-        referer.includes("/restart") ||
-        referer.includes("/servicelogin");
-
-      const isUnDowngradedNav =
-        path.includes("/signin/continue") ||
-        path.includes("/v3/signin/continue") ||
-        path.includes("/signin/challenge/continue") ||
-        path.includes("/v3/signin/challenge/continue") ||
-        path.includes("/restart") ||
-        path.includes("/v3/signin/restart") ||
-        path.includes("/servicelogin") ||
-        path.includes("/v3/signin/servicelogin") ||
-        path.includes("/signin/v2/identifier") ||
-        path.includes("/v3/signin/identifier") ||
-        path.includes("/checkcookie") ||
-        path.includes("/speedbump") ||
-        path.includes("/signin/rejected") ||
-        path.includes("/v3/signin/rejected") ||
-        path.includes("/_/bscframe") ||
-        path === "/generate_204" ||
-        refIsCleanSignin ||
-        ((path.includes("/challenge/iap") || path.includes("/challenge/selection")) && !hasIdvXdevice && !refHasIdvXdevice);
-
-      if (isUnDowngradedNav) {
-        if (tabId != null && tabId > 0) {
-          downgradedTabIds.delete(tabId);
-        }
-        return; // Pass through untouched with desktop UA!
-      }
-
-      // 4. Downgraded SMS challenge tracking:
-      // ONLY when tabId navigates to /challenge/iap (without /qrcode) WITH idv_xdevice=1,
-      // or to /idvuplevelingui/ or /uplevelingstep/ WITH idv_xdevice=1:
-      const isDowngradedNav =
-        (path.includes("/challenge/iap") && !path.includes("/qrcode") && (hasIdvXdevice || refHasIdvXdevice)) ||
-        path.includes("/idvuplevelingui/") ||
-        (path.includes("/uplevelingstep/") && (hasIdvXdevice || refHasIdvXdevice));
-
-      if (isDowngradedNav && tabId != null && tabId > 0) {
-        downgradedTabIds.add(tabId);
-      }
-
-      const isDowngradedTab = (tabId != null && tabId > 0 && downgradedTabIds.has(tabId));
-
-      // 5. If Referer is from /qrcode and this is NOT a downgraded navigation,
-      // it is a subresource of the QR code page (scripts, CSS, images, telemetry, status check RPCs).
-      // Keep Desktop UA untouched!
-      if (referer.includes("/qrcode") && !isDowngradedNav) {
-        return; // Pass through untouched with desktop UA!
-      }
-
-      // 6. Initial /challenge/iap page before downgrade (without idv_xdevice and not downgraded tab):
-      // Must NOT be spoofed so Google renders the desktop challenge / QR presentation!
-      if (path.includes("/challenge/iap") && !hasIdvXdevice && !refHasIdvXdevice && !isDowngradedTab) {
-        return; // Pass through untouched with desktop UA!
-      }
-
-      // 7. SMS verification flow - MUST have iPad Mini UA:
-      const isUplevelingDowngraded =
-        path.includes("/idvuplevelingui/") ||
-        (path.includes("/uplevelingstep/") && (hasIdvXdevice || refHasIdvXdevice || isDowngradedTab));
-
-      const refIsUplevelingDowngraded =
-        referer.includes("/idvuplevelingui/") ||
-        (referer.includes("/uplevelingstep/") && (hasIdvXdevice || refHasIdvXdevice || isDowngradedTab));
-
-      const rpcids = urlObj.searchParams.get("rpcids") || "";
-      const isVerifRpc =
-        rpcids.includes("B4hajb") ||
-        rpcids.includes("QDvE4b") ||
-        rpcids.includes("w262nb") ||
-        path.includes("/idvuplevelingui/");
-
-      let sourcePath = "";
-      try {
-        sourcePath = decodeURIComponent(urlObj.searchParams.get("source-path") || "").toLowerCase();
-      } catch {
-        sourcePath = String(urlObj.searchParams.get("source-path") || "").toLowerCase();
-      }
-
-      const isIapChallenge =
-        (path.includes("/challenge/iap") || sourcePath.includes("/challenge/iap")) &&
-        !path.includes("/qrcode") &&
-        !sourcePath.includes("/qrcode") &&
-        (hasIdvXdevice || refHasIdvXdevice || isVerifRpc || isDowngradedTab);
-
-      const isSmsVerifFlow =
-        isDowngradedNav ||
-        isDowngradedTab ||
-        refHasIdvXdevice ||
-        isUplevelingDowngraded ||
-        refIsUplevelingDowngraded ||
-        isVerifRpc ||
-        isIapChallenge;
-
-      if (isSmsVerifFlow) {
-        if (tabId != null && tabId > 0) {
-          downgradedTabIds.add(tabId);
-        }
-        return applyUa(details, IPAD_MINI_UA);
-      }
-
-      return; // Pass through untouched
+      if (hasTab && ua === IPAD_MINI_UA) downgradedTabIds.add(tabId);
+      return applyUa(details, ua);
     },
     {
       urls: ["*://accounts.google.com/*"]
@@ -196,93 +142,79 @@ if (runtimeApi.webRequest && runtimeApi.webRequest.onBeforeSendHeaders) {
 }
 
 function buildRedirectUrl(curHref) {
-  try {
-    const curObj = new URL(curHref);
-    let cont = curObj.searchParams.get("continue") || "";
-    if (cont && cont.startsWith("https://accounts.google.com/uplevelingstep/")) {
-      cont = cont.replace(/&idv_xdevice=[^&]*/g, "");
-      cont = cont.replace(/([?&])authuser(&|$)/, "$1authuser=0$2");
-      return `${cont}${cont.includes("?") ? "&" : "?"}idv_xdevice=1`;
-    }
-    curObj.pathname = curObj.pathname.replace(/\/qrcode\/?$/, "").replace("/qrcode", "");
-    curObj.searchParams.set("idv_xdevice", "1");
-    return curObj.toString();
-  } catch {
-    const cleaned = curHref.replace("/challenge/iap/qrcode", "/challenge/iap").replace(/&idv_xdevice=[^&]*/g, "");
-    return `${cleaned}${cleaned.includes("?") ? "&" : "?"}idv_xdevice=1`;
-  }
+  if (!qrRules) return curHref;
+  return qrRules.buildDowngradeRedirectUrl(curHref);
 }
 
 async function runDowngradeOnActiveTab() {
-  const tabs = await new Promise((resolve) => {
-    runtimeApi.tabs.query({ active: true, currentWindow: true }, (res) => resolve(res || []));
-  });
-  const tab = tabs[0];
+  const tabs = await callApi((cb) => runtimeApi.tabs.query({ active: true, currentWindow: true }, cb));
+  const tab = Array.isArray(tabs) ? tabs[0] : null;
   if (!tab || !tab.id || !tab.url || !tab.url.includes("accounts.google.com")) {
     return { ok: false, error: "Open an accounts.google.com QR challenge tab first." };
   }
 
   const execFile = (file) =>
-    new Promise((resolve, reject) => {
-      runtimeApi.tabs.executeScript(tab.id, { file, runAt: "document_idle" }, (res) => {
-        const err = runtimeApi.runtime.lastError;
-        if (err) reject(new Error(err.message));
-        else resolve(res);
-      });
-    });
+    callApi((cb) => runtimeApi.tabs.executeScript(tab.id, { file, runAt: "document_idle" }, cb));
 
   await execFile("vendor/jsQR.js");
   const scanRes = await execFile("content.js");
-  const qrUrl = Array.isArray(scanRes) ? scanRes[0] : null;
-  if (!qrUrl) {
+  const qrUrl = Array.isArray(scanRes) ? scanRes[0] : scanRes;
+  if (!qrUrl || typeof qrUrl !== "string") {
     return { ok: false, error: "No Google QR code detected on current page." };
   }
 
   const res = await handleDowngrade(qrUrl);
   downgradedTabIds.add(tab.id);
   const redirectUrl = buildRedirectUrl(tab.url);
-  await new Promise((resolve) => {
-    runtimeApi.tabs.update(tab.id, { url: redirectUrl }, () => resolve());
-  });
+  await callApi((cb) => runtimeApi.tabs.update(tab.id, { url: redirectUrl }, cb));
   return { ...res, redirectUrl };
 }
 
 // Handle QR downgrade RPC sequence & tab state messages
 runtimeApi.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg) return;
-  const senderTabId = sender?.tab?.id;
 
-  if (msg.action === "downgradeActiveTab") {
+  // Message payloads are untrusted: only react to the three documented actions.
+  const action = typeof msg.action === "string" ? msg.action : "";
+  if (!action) return;
+
+  const senderTabId = sender && sender.tab ? sender.tab.id : undefined;
+
+  if (action === "downgradeActiveTab") {
     runDowngradeOnActiveTab()
       .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;
   }
 
-  if (msg.action === "downgradeQr") {
+  if (action === "downgradeQr") {
+    if (typeof msg.qrUrl !== "string" || !msg.qrUrl) {
+      sendResponse({ ok: false, error: "Missing QR URL." });
+      return false;
+    }
     handleDowngrade(msg.qrUrl)
-      .then((res) => {
-        sendResponse(res);
-      })
+      .then((res) => sendResponse(res))
       .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
     return true;
   }
 
-  if (msg.action === "markDowngraded") {
+  if (action === "markDowngraded") {
     if (senderTabId != null && senderTabId > 0) {
       downgradedTabIds.add(senderTabId);
     }
     sendResponse({ ok: true, downgraded: true });
-    return;
+    return false;
   }
 
-  if (msg.action === "clearDowngraded") {
+  if (action === "clearDowngraded") {
     if (senderTabId != null && senderTabId > 0) {
       downgradedTabIds.delete(senderTabId);
     }
     sendResponse({ ok: true, downgraded: false });
-    return;
+    return false;
   }
+
+  return false;
 });
 
 async function handleDowngrade(qrUrl) {

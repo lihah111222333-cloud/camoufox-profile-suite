@@ -12,11 +12,13 @@ import hashlib
 import hmac
 import json
 import os
+import socket
 import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import Foundation
@@ -25,6 +27,11 @@ if _bundle_info is not None:
     _bundle_info["LSUIElement"] = "1"
 import AppKit
 import objc
+
+# The QR→SMS downgrade performs 4 sequential Google round-trips through the residential proxy;
+# 22s used to abort legitimate slow exits and collapse every failure into "转换失败".
+DEFAULT_QR_RPC_TIMEOUT = 45.0
+QR_TIMEOUT_ENV = "CAMOUFOX_QR_RPC_TIMEOUT"
 
 
 def compute_totp(secret_or_uri: str, step_offset: int = 0):
@@ -92,6 +99,47 @@ def paste_into_active_input(text: str, press_enter: bool = False):
     Foundation.NSTimer.scheduledTimerWithTimeInterval_repeats_block_(0.45, False, lambda _t: restore())
 
 
+def resolve_qr_rpc_timeout(payload: dict) -> float:
+    raw = payload.get("qr_rpc_timeout") or os.environ.get(QR_TIMEOUT_ENV) or ""
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_QR_RPC_TIMEOUT
+    if value <= 0 or value > 600:
+        return DEFAULT_QR_RPC_TIMEOUT
+    return value
+
+
+def shorten_label(text: str, limit: int = 16) -> str:
+    cleaned = " ".join(str(text or "").split())
+    if not cleaned:
+        return ""
+    return cleaned if len(cleaned) <= limit else f"{cleaned[: limit - 1]}…"
+
+
+def qr_failure_label(res_json: dict) -> str:
+    """Map a bridge RPC response to a *specific* button label (never a blanket "转换失败")."""
+    result = res_json.get("result") if isinstance(res_json, dict) else None
+    result = result if isinstance(result, dict) else {}
+
+    if result.get("ok"):
+        return "✓ 已转短信"
+
+    code = str(result.get("code") or res_json.get("code") or "")
+    detail = str(result.get("error") or res_json.get("message") or "")
+
+    by_code = {
+        "no_qr_page": "⚠ 无验证页",
+        "qr_not_found": "⚠ 无二维码",
+        "rpc_failed": "⚠ 请求失败",
+    }
+    if code in by_code:
+        return by_code[code]
+    if detail:
+        return f"⚠ {shorten_label(detail, 12)}"
+    return "⚠ 转换失败"
+
+
 class DraggableHudView(AppKit.NSView):
     def mouseDown_(self, event):
         win = self.window()
@@ -122,6 +170,7 @@ class HudController(Foundation.NSObject):
         self.qr_busy = False
         self.qr_flash_until = 0.0
         self.qr_flash_text = ""
+        self.qr_rpc_timeout = resolve_qr_rpc_timeout(payload)
         self.panel = None
         self.translate_btn = None
         self.qr_btn = None
@@ -360,10 +409,26 @@ class HudController(Foundation.NSObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def onFinishQrToSms_(self, label):
+    def onFinishQrToSms_(self, payload):
+        label = "✓ 已转短信"
+        detail = ""
+        try:
+            if hasattr(payload, "objectForKey_"):
+                label = str(payload.objectForKey_("label") or label)
+                detail = str(payload.objectForKey_("detail") or "")
+            else:
+                label = str(payload or label)
+        except Exception:
+            label = str(payload or label)
         self.qr_busy = False
-        self.qr_flash_text = str(label or "✓ 已转短信")
+        self.qr_flash_text = label
         self.qr_flash_until = time.time() + 2.2
+        # The bridge error text is longer than the 76px button: keep it discoverable as a tooltip.
+        if self.qr_btn is not None:
+            try:
+                self.qr_btn.setToolTip_(detail or label)
+            except Exception:
+                pass
         self._refresh_qr_btn()
 
     def onQrToSms_(self, _sender):
@@ -373,9 +438,11 @@ class HudController(Foundation.NSObject):
         self._refresh_qr_btn()
         port = self.rpc_port
         prof_id = self.profile_id
+        q_timeout = self.qr_rpc_timeout
 
         def worker():
-            label = "✓ 已转短信"
+            label = "⚠ 转换失败"
+            qr_detail = ""
             try:
                 url = f"http://127.0.0.1:{port}/rpc"
                 body = json.dumps({
@@ -391,18 +458,51 @@ class HudController(Foundation.NSObject):
                     },
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=22) as resp:
+                with urllib.request.urlopen(req, timeout=q_timeout) as resp:
                     res_json = json.loads(resp.read().decode("utf-8"))
-                    result = res_json.get("result") or {}
-                    if result.get("ok"):
-                        label = "✓ 已转短信"
-                    elif result.get("code") == "qr_not_found" or result.get("code") == "no_qr_page":
-                        label = "⚠ 无二维码"
-                    else:
-                        label = "⚠ 转换失败"
-            except Exception:
-                label = "⚠ 转换失败"
-            self.performSelectorOnMainThread_withObject_waitUntilDone_("onFinishQrToSms:", label, False)
+                label = qr_failure_label(res_json)
+                detail = (res_json.get("result") or {}).get("error") or res_json.get("message") or ""
+                qr_detail = str(detail or "")
+                if detail:
+                    print(f"[browser-hud] QR downgrade detail: {detail}", file=sys.stderr, flush=True)
+            except urllib.error.HTTPError as err:
+                payload = {}
+                try:
+                    payload = json.loads(err.read().decode("utf-8", "replace"))
+                except Exception:
+                    payload = {}
+                label = qr_failure_label(payload if isinstance(payload, dict) else {})
+                message = payload.get("message") if isinstance(payload, dict) else ""
+                qr_detail = str(message or err.reason or "")
+                print(
+                    f"[browser-hud] QR downgrade HTTP {err.code}: {message or err.reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except (socket.timeout, TimeoutError):
+                label = "⚠ 请求超时"
+                qr_detail = f"RPC 超时（{q_timeout:.0f}s）"
+                print(
+                    f"[browser-hud] QR downgrade timed out after {q_timeout:.0f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except urllib.error.URLError as err:
+                if isinstance(getattr(err, "reason", None), (socket.timeout, TimeoutError)):
+                    label = "⚠ 请求超时"
+                else:
+                    label = "⚠ 服务未响应"
+                qr_detail = str(getattr(err, "reason", None) or err)
+                print(f"[browser-hud] QR downgrade transport error: {err}", file=sys.stderr, flush=True)
+            except Exception as err:  # noqa: BLE001 - never let the HUD thread die silently
+                label = f"⚠ {shorten_label(err, 12)}" or "⚠ 转换失败"
+                qr_detail = str(err)
+                print(f"[browser-hud] QR downgrade failed: {err}", file=sys.stderr, flush=True)
+            self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                "onFinishQrToSms:",
+                {"label": label, "detail": qr_detail},
+                False,
+            )
 
         threading.Thread(target=worker, daemon=True).start()
 

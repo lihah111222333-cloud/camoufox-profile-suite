@@ -115,6 +115,21 @@ import {
     startProfileNetworkEngine
 } from './netd-bridge.mjs';
 import { startLocalProxyRelay } from './proxy-relay.mjs';
+
+// Single source of truth for the Google QR→SMS User-Agent / redirect rules.
+// The very same file is loaded first by the bundled WebExtension
+// (manifest.json -> background.scripts[0]), so the extension webRequest listener and the
+// Playwright route guard below can never disagree about which requests to rewrite.
+import './vendor/extensions/google-qr-sms-helper/qr-ua-rules.js';
+
+const QR_UA_RULES = globalThis.CamoufoxQrUaRules || null;
+let warnedMissingQrRules = false;
+
+function warnMissingQrRulesOnce() {
+    if (warnedMissingQrRules) return;
+    warnedMissingQrRules = true;
+    console.warn('[Camoufox Studio] vendor/extensions/google-qr-sms-helper/qr-ua-rules.js is missing: Google QR verification UA downgrade rules are disabled.');
+}
 import {
     addActiveDockStackItem,
     cleanActiveDockStack,
@@ -1818,146 +1833,39 @@ function isAllowedInteractiveLoopbackRequest(req, targetUrl, {
     return false;
 }
 
-export const GOOGLE_VERIF_IPAD_MINI_UA =
-    'Mozilla/5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1';
-export const GOOGLE_VERIF_IPHONE_UA =
-    'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
+export const GOOGLE_VERIF_IPAD_MINI_UA = QR_UA_RULES
+    ? QR_UA_RULES.IPAD_MINI_UA
+    : 'Mozilla/5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1';
+export const GOOGLE_VERIF_IPHONE_UA = QR_UA_RULES
+    ? QR_UA_RULES.IPHONE_UA
+    : 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1';
 
-export function getGoogleVerificationSpoofUa(rawUrl, headersOrReferer = null, initiatorUrl = '') {
-    if (!rawUrl) return null;
-    let urlObj;
-    try {
-        urlObj = new URL(rawUrl);
-    } catch {
+/**
+ * Decide whether a request to accounts.google.com must carry a spoofed verification UA.
+ *
+ * The decision itself lives in vendor/extensions/google-qr-sms-helper/qr-ua-rules.js, which the
+ * bundled extension loads as its first background script. Both layers therefore evaluate the
+ * exact same predicate (path / referer / initiator / rpcids / source-path / tab state) instead of
+ * maintaining two diverging copies — the previous drift produced iPad-vs-desktop header fights.
+ *
+ * @param {string} rawUrl
+ * @param {string|object|null} headersOrReferer referer string or a headers object carrying `referer`
+ * @param {string} [initiatorUrl] requesting frame URL
+ * @param {{isDowngradedTab?: boolean}} [options] marks a page/tab already inside the SMS challenge
+ * @returns {string|null} null => pass through with the native desktop User-Agent
+ */
+export function getGoogleVerificationSpoofUa(rawUrl, headersOrReferer = null, initiatorUrl = '', options = {}) {
+    if (!QR_UA_RULES) {
+        warnMissingQrRulesOnce();
         return null;
     }
-    if (!urlObj.hostname.includes('accounts.google.com')) return null;
-
-    let referer = '';
-    if (typeof headersOrReferer === 'string') {
-        referer = headersOrReferer;
-    } else if (headersOrReferer && typeof headersOrReferer === 'object') {
-        referer = String(headersOrReferer.referer || headersOrReferer.Referer || '');
-    }
-
-    const path = urlObj.pathname.toLowerCase();
-    const rawUrlLower = rawUrl.toLowerCase();
-    const refLower = `${referer} ${String(initiatorUrl || '')}`.toLowerCase();
-
-    // 严禁在二维码展示页伪装移动/平板 UA！
-    // 否则 Google 认为当前设备是移动端，无法自身扫码，会立即跳过/踢出二维码页面 ("没出二维码就跳了")！
-    if (path.includes('/qrcode')) {
-        return null;
-    }
-
-    // 关键防御：任何登录继续 (signin/continue)、重启 (restart)、服务登录 (servicelogin)、标识符、风控拦截 (speedbump)、已完成回调页面或 /_/bscframe /generate_204，
-    // 或者发起方页面 (refLower) 本身位于 /signin/continue、/servicelogin、/restart 等主登录流时，
-    // 必须 100% 保持桌面 Desktop Mac UA！严禁伪装 iPad Mini！
-    // 否则 Google 会话令牌交换检测到 UA 突变为移动端直接判定会话劫持并触发 500 (Server Error)!!1 崩溃！
-    const isCleanSigninEndpoint =
-        path.includes('/signin/continue') ||
-        path.includes('/v3/signin/continue') ||
-        path.includes('/signin/challenge/continue') ||
-        path.includes('/v3/signin/challenge/continue') ||
-        path.includes('/restart') ||
-        path.includes('/v3/signin/restart') ||
-        path.includes('/servicelogin') ||
-        path.includes('/v3/signin/servicelogin') ||
-        path.includes('/signin/v2/identifier') ||
-        path.includes('/v3/signin/identifier') ||
-        path.includes('/checkcookie') ||
-        path.includes('/speedbump') ||
-        path.includes('/signin/rejected') ||
-        path.includes('/v3/signin/rejected') ||
-        path.includes('/_/bscframe') ||
-        path === '/generate_204';
-
-    const refIsCleanSigninPage =
-        refLower.includes('/signin/continue') ||
-        refLower.includes('/v3/signin/continue') ||
-        refLower.includes('/signin/challenge/continue') ||
-        refLower.includes('/v3/signin/challenge/continue') ||
-        refLower.includes('/restart') ||
-        refLower.includes('/servicelogin') ||
-        refLower.includes('/signin/v2/identifier') ||
-        refLower.includes('/v3/signin/identifier');
-
-    if (isCleanSigninEndpoint || refIsCleanSigninPage) {
-        return null;
-    }
-
-    // 1. 扫码发起/设备交互阶段 -> 模拟 iPhone 扫码
-    if (path.includes('/devicephoneverification/')) {
-        return GOOGLE_VERIF_IPHONE_UA;
-    }
-
-    // 2. 扫码降级选择/短信验证表单及验证码提交阶段 (含 batchexecute B4hajb / browserinfo) -> 强制 iPad Mini UA
-    const hasIdvXdevice =
-        urlObj.searchParams.get('idv_xdevice') === '1' ||
-        rawUrlLower.includes('idv_xdevice=1') ||
-        rawUrlLower.includes('idv_xdevice%3d1');
-
-    const refHasIdvXdevice =
-        refLower.includes('idv_xdevice=1') ||
-        refLower.includes('idv_xdevice%3d1');
-
-    // 关键修正：严禁在未携带 idv_xdevice=1 的原生 /uplevelingstep/ 页面上篡改 UA！
-    // /uplevelingstep/selection 属于主流程桌面核验方式选择页，缺少 idv_xdevice=1 突变移动端会导致 Google 抛出 302 重定向并触发 500！
-    const isUplevelingDowngraded =
-        (path.includes('/uplevelingstep/') || path.includes('/idvuplevelingui/')) &&
-        (hasIdvXdevice || refHasIdvXdevice);
-
-    const isDowngradeTarget =
-        (path.includes('/challenge/iap') && (hasIdvXdevice || refHasIdvXdevice)) ||
-        isUplevelingDowngraded;
-
-    // 如果 Referer 来自 /qrcode，但本请求不是降级跳转目标，说明是二维码页面的子资源，保持桌面 UA！
-    if (refLower.includes('/qrcode') && !isDowngradeTarget) {
-        return null;
-    }
-
-    const refIsUplevelingDowngraded =
-        (refLower.includes('/uplevelingstep/') || refLower.includes('/idvuplevelingui/')) &&
-        (hasIdvXdevice || refHasIdvXdevice);
-
-    const rpcids = urlObj.searchParams.get('rpcids') || '';
-    const isVerifRpc =
-        rpcids.includes('B4hajb') ||
-        rpcids.includes('QDvE4b') ||
-        rpcids.includes('w262nb');
-    const isB4hajb = isVerifRpc;
-
-    let sourcePath = '';
-    try {
-        sourcePath = decodeURIComponent(urlObj.searchParams.get('source-path') || '').toLowerCase();
-    } catch {
-        sourcePath = String(urlObj.searchParams.get('source-path') || '').toLowerCase();
-    }
-
-    const isIapSource =
-        sourcePath.includes('/challenge/iap') && !sourcePath.includes('/qrcode');
-
-    // 命中短信降级 flow 的关键场景:
-    // a. 带有 idv_xdevice=1 标记的 uplevelingstep / idvuplevelingui
-    // b. Referer 带有 idv_xdevice=1 的 uplevelingstep / idvuplevelingui
-    // c. 当前页面是 /challenge/iap 且包含 idv_xdevice=1
-    // d. 请求带有包含 idv_xdevice=1 的 Referer (batchexecute, browserinfo 等)
-    // e. 提交手机号及验证码的专用 RPC (B4hajb, QDvE4b, w262nb)
-    // f. source-path 为 /challenge/iap 且来自 Google Accounts (非 qrcode)
-    const isSmsVerifFlow =
-        isUplevelingDowngraded ||
-        refIsUplevelingDowngraded ||
-        (hasIdvXdevice && path.includes('/challenge/iap')) ||
-        refHasIdvXdevice ||
-        isVerifRpc ||
-        (isIapSource && (refHasIdvXdevice || isVerifRpc));
-
-    if (isSmsVerifFlow) {
-        return GOOGLE_VERIF_IPAD_MINI_UA;
-    }
-
-    return null;
+    return QR_UA_RULES.computeGoogleVerificationUa(rawUrl, {
+        referer: headersOrReferer,
+        initiatorUrl,
+        isDowngradedTab: options?.isDowngradedTab === true
+    });
 }
+
 
 let cachedJsQrFn = undefined;
 
@@ -2135,30 +2043,15 @@ function decodeQrFromPngBuffer(pngBuf) {
 }
 
 function shouldClearGoogleQrDowngradeForUrl(rawUrl) {
-    if (!rawUrl || rawUrl.startsWith('about:')) return false;
-    let u;
-    try {
-        u = new URL(rawUrl);
-    } catch {
-        return true;
+    // Shared with the extension (qr-ua-rules.js): only real page navigations back into the
+    // sign-in flow / QR page clear the downgrade mark. Subresource endpoints such as
+    // /_/bscframe and /generate_204 MUST NOT reset it, otherwise every QR page asset wipes the
+    // downgraded state mid-challenge.
+    if (!QR_UA_RULES) {
+        warnMissingQrRulesOnce();
+        return false;
     }
-    const host = u.hostname.toLowerCase();
-    if (!host.includes('accounts.google.com')) return true;
-    const p = u.pathname.toLowerCase();
-    return (
-        p.includes('/qrcode') ||
-        p.includes('/signin/continue') ||
-        p.includes('/v3/signin/continue') ||
-        p.includes('/signin/challenge/continue') ||
-        p.includes('/v3/signin/challenge/continue') ||
-        p.includes('/restart') ||
-        p.includes('/v3/signin/restart') ||
-        p.includes('/servicelogin') ||
-        p.includes('/v3/signin/servicelogin') ||
-        p.includes('/signin/v2/identifier') ||
-        p.includes('/v3/signin/identifier') ||
-        p.includes('/speedbump')
-    );
+    return QR_UA_RULES.shouldResetDowngradeState(rawUrl);
 }
 
 function wireQrDowngradePageLifecycle(page, downgradedPages) {
@@ -2179,7 +2072,58 @@ function wireQrDowngradePageLifecycle(page, downgradedPages) {
     } catch {}
 }
 
-async function extractGoogleQrUrlReadOnly(page) {
+const QR_MEDIA_SELECTOR = 'img, canvas, svg';
+const QR_MEDIA_MIN_SIDE = 40;
+const QR_MEDIA_MAX_SIDE = 1024;
+const QR_MEDIA_MAX_CANDIDATES = 24;
+// Hard wall-clock budget for the candidate sweep: 24 element screenshots plus the full-page
+// capture plus the DOM fallback must stay far inside the HUD's RPC timeout.
+const QR_EXTRACT_BUDGET_MS = 8000;
+
+// Read-only DOM measurement: returns bounding boxes so the QR candidate can be picked WITHOUT
+// touching the page (no globals, no prototype edits, no DOM writes).
+async function collectQrMediaCandidates(page) {
+    try {
+        const measured = await page.evaluate((selector) => {
+            const out = [];
+            const nodes = document.querySelectorAll(selector);
+            for (let i = 0; i < nodes.length; i += 1) {
+                const el = nodes[i];
+                const rect = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+                if (!rect) continue;
+                out.push({
+                    index: i,
+                    width: Math.round(rect.width || 0),
+                    height: Math.round(rect.height || 0)
+                });
+            }
+            return out;
+        }, QR_MEDIA_SELECTOR);
+        return Array.isArray(measured) ? measured : [];
+    } catch {
+        return [];
+    }
+}
+
+// The old scan stopped after the first 8 media nodes, so a page whose leading icons/avatars came
+// first never reached the QR bitmap. Rank by squareness + size instead and keep every plausible
+// candidate (bounded so a huge page cannot stall the RPC).
+function rankQrMediaCandidates(candidates) {
+    const scored = [];
+    for (const candidate of Array.isArray(candidates) ? candidates : []) {
+        const width = Number(candidate?.width) || 0;
+        const height = Number(candidate?.height) || 0;
+        if (width < QR_MEDIA_MIN_SIDE || height < QR_MEDIA_MIN_SIDE) continue;
+        if (width > QR_MEDIA_MAX_SIDE || height > QR_MEDIA_MAX_SIDE) continue;
+        const ratio = Math.min(width, height) / Math.max(width, height);
+        if (!Number.isFinite(ratio) || ratio < 0.55) continue;
+        scored.push({ index: candidate.index, score: ratio * 10000 + Math.min(width, height) });
+    }
+    scored.sort((a, b) => b.score - a.score);
+    return scored.slice(0, QR_MEDIA_MAX_CANDIDATES).map((entry) => entry.index);
+}
+
+export async function extractGoogleQrUrlReadOnly(page) {
     if (!page) return null;
     try {
         const pngBuf = await page.screenshot({ type: 'png', fullPage: false, timeout: 6000 });
@@ -2187,18 +2131,18 @@ async function extractGoogleQrUrlReadOnly(page) {
         if (qrFromPng && (qrFromPng.includes('g.co/verify') || qrFromPng.includes('devicephoneverification'))) {
             return qrFromPng;
         }
-        // Try element-level screenshots on visible <img> / <canvas> / <svg> candidates without touching page DOM
-        const mediaLocators = page.locator('img, canvas, svg');
-        const count = Math.min(await mediaLocators.count().catch(() => 0), 8);
-        for (let i = 0; i < count; i++) {
+        // Element-level screenshots on ranked <img> / <canvas> / <svg> candidates
+        // (no DOM mutation: only read-only bounding boxes + element screenshots).
+        const candidateIndexes = rankQrMediaCandidates(await collectQrMediaCandidates(page));
+        const mediaLocator = page.locator(QR_MEDIA_SELECTOR);
+        const sweepStartedAt = Date.now();
+        for (const index of candidateIndexes) {
+            if (Date.now() - sweepStartedAt > QR_EXTRACT_BUDGET_MS) break;
             try {
-                const loc = mediaLocators.nth(i);
-                const box = await loc.boundingBox({ timeout: 500 });
-                if (box && box.width >= 40 && box.height >= 40 && box.width <= 800 && box.height <= 800) {
-                    const elPng = await loc.screenshot({ type: 'png', timeout: 1500 });
-                    const hit = decodeQrFromPngBuffer(elPng);
-                    if (hit) return hit;
-                }
+                const loc = mediaLocator.nth(index);
+                const elPng = await loc.screenshot({ type: 'png', timeout: 1500 });
+                const hit = decodeQrFromPngBuffer(elPng);
+                if (hit) return hit;
             } catch {}
         }
     } catch {}
@@ -2206,24 +2150,68 @@ async function extractGoogleQrUrlReadOnly(page) {
     // Strictly read-only isolated Juggler sandbox lookup (0 main-world globals, 0 DOM writes, 0 prototype edits)
     try {
         const fallbackUrl = await page.evaluate(() => {
-            const attrEl = document.querySelector(
-                '[src*="devicephoneverification" i], [href*="devicephoneverification" i], [data-url*="devicephoneverification" i]'
-            );
-            if (attrEl) {
-                const val = attrEl.getAttribute('src') || attrEl.getAttribute('href') || attrEl.getAttribute('data-url');
-                if (val && val.includes('devicephoneverification/begin')) {
-                    return val.startsWith('http')
-                        ? val
-                        : `https://accounts.google.com${val.startsWith('/') ? '' : '/'}${val}`;
+            const toAbsolute = (value) => {
+                if (!value) return '';
+                if (/^https?:\/\//i.test(value)) return value;
+                return `https://accounts.google.com${value.startsWith('/') ? '' : '/'}${value}`;
+            };
+            const looksLikeVerification = (value) =>
+                typeof value === 'string' &&
+                (value.includes('devicephoneverification/begin') || /g\.co\/verify\//i.test(value));
+
+            const readRef = (el) => {
+                if (!el || typeof el.getAttribute !== 'function') return '';
+                return (
+                    el.getAttribute('href') ||
+                    (typeof el.getAttributeNS === 'function'
+                        ? el.getAttributeNS('http://www.w3.org/1999/xlink', 'href')
+                        : '') ||
+                    el.getAttribute('src') ||
+                    el.getAttribute('data-url') ||
+                    ''
+                );
+            };
+
+            // a. Anything carrying the verification URL as an attribute (covers <img>, <a>, and
+            //    SVG <image>/<use> nodes whose xlink:href holds the payload).
+            const refSelectors = [
+                '[src*="devicephoneverification" i]',
+                '[href*="devicephoneverification" i]',
+                '[data-url*="devicephoneverification" i]',
+                'svg image',
+                'svg use',
+                'svg a',
+                'a[href*="g.co/verify" i]'
+            ];
+            for (const selector of refSelectors) {
+                let nodes = [];
+                try {
+                    nodes = document.querySelectorAll(selector);
+                } catch {
+                    continue;
+                }
+                for (const el of nodes) {
+                    const raw = readRef(el);
+                    if (looksLikeVerification(raw)) return toAbsolute(raw);
                 }
             }
-            const bodyText = document.body ? document.body.innerText || '' : '';
+
+            // b. Visible text: Google's "trouble scanning?" fallback link.
+            const bodyText = document.body && typeof document.body.innerText === 'string' ? document.body.innerText : '';
             const shortText = bodyText.match(/g\.co\/verify\/[A-Za-z0-9_-]+/);
             if (shortText) return `https://${shortText[0]}`;
+            const longText = bodyText.match(/devicephoneverification\/begin\?[^\s"'<>]+/);
+            if (longText) return toAbsolute(longText[0]);
+
+            // c. Serialized markup (inline scripts, SVG markup, JSON blobs).
             const rawHtml = document.documentElement ? document.documentElement.innerHTML : '';
-            const cleanHtml = rawHtml.replace(/\\u002f/gi, '/').replace(/\\\//g, '/');
+            const cleanHtml = rawHtml
+                .replace(/\\u002f/gi, '/')
+                .replace(/\\u003d/gi, '=')
+                .replace(/\\u0026/gi, '&')
+                .replace(/\\\//g, '/');
             const m = cleanHtml.match(/https:\/\/accounts\.google\.com\/devicephoneverification\/begin\?[^"'\s<>]+/);
-            if (m) return m[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&');
+            if (m) return m[0];
             const sm = cleanHtml.match(/https:\/\/g\.co\/verify\/[A-Za-z0-9_-]+/);
             if (sm) return sm[0];
             return null;
@@ -2233,8 +2221,51 @@ async function extractGoogleQrUrlReadOnly(page) {
     return null;
 }
 
-async function executeGoogleQrDowngradeViaContextRequest(pwContext, qrUrl) {
-    if (!pwContext?.request) {
+/**
+ * Playwright proxy descriptor for the profile's own egress.
+ *
+ * Network is configured only through firefoxUserPrefs (network.proxy.*), which the browser's
+ * Necko stack honours. `context.request` / `request.newContext` run outside Necko, so without an
+ * explicit descriptor the background RPCs would leave the machine directly and hand Google a
+ * datacenter IP that does not match the browser session at all.
+ */
+export function resolveSessionProxyOption(session) {
+    const node = session?.networkProxy || session?.relay || null;
+    if (!node || !node.host || !node.port) return null;
+    const kind = String(node.kind || 'socks5').toLowerCase();
+    const scheme = kind === 'http' || kind === 'https' ? 'http' : 'socks5';
+    const option = { server: `${scheme}://${node.host}:${node.port}` };
+    if (node.username) option.username = String(node.username);
+    if (node.password) option.password = String(node.password);
+    return option;
+}
+
+/**
+ * Open an APIRequestContext that (a) egresses through the profile proxy and (b) reuses the live
+ * browser cookies, so Google sees the same device/IP/session as the browser window.
+ */
+export async function openSessionApiRequestContext({ proxy = null, cookieSource = null, requestFactory = null } = {}) {
+    const factory =
+        typeof requestFactory === 'function'
+            ? requestFactory
+            : async (options) => {
+                  const { request } = await import('playwright-core');
+                  return request.newContext(options);
+              };
+    const apiContext = await factory(proxy ? { proxy } : {});
+    if (apiContext && typeof apiContext.addCookies === 'function' && cookieSource) {
+        try {
+            const cookies = await cookieSource.cookies?.();
+            if (Array.isArray(cookies) && cookies.length > 0) {
+                await apiContext.addCookies(cookies);
+            }
+        } catch {}
+    }
+    return apiContext;
+}
+
+export async function executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl) {
+    if (!apiRequest || typeof apiRequest.get !== 'function') {
         return { ok: false, error: '当前浏览器上下文不支持代理网络请求' };
     }
     const baseHeaders = {
@@ -2244,7 +2275,7 @@ async function executeGoogleQrDowngradeViaContextRequest(pwContext, qrUrl) {
 
     let targetUrl = qrUrl;
     if (targetUrl.includes('g.co/verify/')) {
-        const shortResp = await pwContext.request.get(targetUrl, { headers: baseHeaders });
+        const shortResp = await apiRequest.get(targetUrl, { headers: baseHeaders });
         const finalUrl = shortResp.url();
         if (finalUrl && finalUrl.includes('devicephoneverification/begin')) {
             targetUrl = finalUrl;
@@ -2259,7 +2290,7 @@ async function executeGoogleQrDowngradeViaContextRequest(pwContext, qrUrl) {
         }
     }
 
-    const initResp = await pwContext.request.get(targetUrl, { headers: baseHeaders });
+    const initResp = await apiRequest.get(targetUrl, { headers: baseHeaders });
     const html = await initResp.text();
     const atMatch = html.match(/["']?SNlM0e["']?\s*[:=,]\s*["']([^"']+)["']/);
     const dshMatch = html.match(/["']?Qzxixc["']?\s*[:=,]\s*["']([^"']+)["']/);
@@ -2292,7 +2323,7 @@ async function executeGoogleQrDowngradeViaContextRequest(pwContext, qrUrl) {
             'f.req': JSON.stringify([[[rpcid, JSON.stringify(payload), null, 'generic']]]),
             at
         });
-        const r = await pwContext.request.post(url, {
+        const r = await apiRequest.post(url, {
             headers: {
                 ...baseHeaders,
                 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
@@ -2312,7 +2343,7 @@ async function executeGoogleQrDowngradeViaContextRequest(pwContext, qrUrl) {
 
     const consentUrl =
         `https://accounts.google.com/devicephoneverification/consent?flow=browser&plt&dsh=${encodeURIComponent(dsh)}&hl=en&tl=${encodeURIComponent(tl)}`;
-    const consentResp = await pwContext.request.get(consentUrl, { headers: baseHeaders });
+    const consentResp = await apiRequest.get(consentUrl, { headers: baseHeaders });
     const consentHtml = await consentResp.text();
     const uuidMatch = consentHtml.match(
         /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
@@ -2334,6 +2365,118 @@ async function executeGoogleQrDowngradeViaContextRequest(pwContext, qrUrl) {
         };
     }
     return { ok: true, rid, ydResp, tl };
+}
+
+/**
+ * Page-context fallback for the QR downgrade RPC chain.
+ *
+ * `openSessionApiRequestContext` talks to Google from the Node process (correct proxy, correct
+ * cookies) but with Node's TLS/HTTP2 stack, i.e. a different transport fingerprint than the
+ * Firefox session it is supposed to belong to. When Google rejects that shape the RPC returns
+ * without `[3,null,4]`; retrying inside the live page uses Necko, the profile proxy prefs, the
+ * Firefox TLS fingerprint and the real cookie jar — a strictly more faithful client.
+ */
+export async function executeGoogleQrDowngradeInPage(page, qrUrl) {
+    if (!page || typeof page.evaluate !== 'function') {
+        return { ok: false, error: '当前页面不支持页内降级请求' };
+    }
+    try {
+        const result = await page.evaluate(async (startUrl) => {
+            let targetUrl = startUrl;
+            if (targetUrl.includes('g.co/verify/')) {
+                const shortResp = await fetch(targetUrl, { credentials: 'include' });
+                if (shortResp.url && shortResp.url.includes('devicephoneverification/begin')) {
+                    targetUrl = shortResp.url;
+                } else {
+                    const shortHtml = await shortResp.text();
+                    const m = shortHtml.match(/devicephoneverification\/begin\?[^"'\s<>]+/);
+                    if (m) {
+                        targetUrl =
+                            'https://accounts.google.com/' +
+                            m[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&').replace(/&quot;.*$/, '');
+                    }
+                }
+            }
+
+            const initResp = await fetch(targetUrl, { credentials: 'include' });
+            const html = await initResp.text();
+            const atMatch = html.match(/["']?SNlM0e["']?\s*[:=,]\s*["']([^"']+)["']/);
+            const dshMatch = html.match(/["']?Qzxixc["']?\s*[:=,]\s*["']([^"']+)["']/);
+            let tl = '';
+            const ds0Match = html.match(/key:\s*['"]ds:0['"][^\}]*data:\["([^"]+)"\]/);
+            if (ds0Match) {
+                tl = ds0Match[1];
+            }
+            if (!tl) {
+                const tlMatch = html.match(/ADG-[A-Za-z0-9_-]+/);
+                if (tlMatch) tl = tlMatch[0];
+            }
+            if (!tl) {
+                try {
+                    const u = new URL(targetUrl);
+                    tl = u.searchParams.get('tl') || u.searchParams.get('TL') || '';
+                } catch {}
+            }
+            if (!atMatch || !dshMatch || !tl) {
+                return { ok: false, error: '未能从二维码验证链接提取 SNlM0e / Qzxixc / TL 参数' };
+            }
+            const at = atMatch[1];
+            const dsh = dshMatch[1];
+
+            const callRpc = async (rpcid, payload, sourcePath) => {
+                const url =
+                    `https://accounts.google.com/devicephoneverification/_/DevicePhoneVerificationUi/data/batchexecute?rpcids=${rpcid}&source-path=${sourcePath}&hl=en&tl=${encodeURIComponent(tl)}&rt=c`;
+                const body = new URLSearchParams({
+                    'f.req': JSON.stringify([[[rpcid, JSON.stringify(payload), null, 'generic']]]),
+                    at
+                });
+                const r = await fetch(url, {
+                    method: 'POST',
+                    credentials: 'include',
+                    headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8' },
+                    body: body.toString()
+                });
+                return await r.text();
+            };
+
+            await callRpc(
+                'MypxBd',
+                [tl, dsh, false, null, null, false, null, null, 'browser'],
+                '%2Fdevicephoneverification%2Finitiate'
+            );
+
+            const consentUrl =
+                `https://accounts.google.com/devicephoneverification/consent?flow=browser&plt&dsh=${encodeURIComponent(dsh)}&hl=en&tl=${encodeURIComponent(tl)}`;
+            const consentResp = await fetch(consentUrl, { credentials: 'include' });
+            const consentHtml = await consentResp.text();
+            const uuidMatch = consentHtml.match(
+                /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
+            );
+            if (!uuidMatch) {
+                return { ok: false, error: '未能从 consent 页面提取验证会话 UUID' };
+            }
+            const rid = uuidMatch[0];
+
+            const ydResp = await callRpc(
+                'YDtwf',
+                [null, rid, dsh, 7, null, tl, false],
+                '%2Fdevicephoneverification%2Fmodacintro'
+            );
+            if (!ydResp || !ydResp.includes('[3,null,4]')) {
+                return {
+                    ok: false,
+                    error: `服务端未返回 [3,null,4] 降级许可: ${String(ydResp || '').slice(0, 80)}`
+                };
+            }
+            return { ok: true, rid, ydResp, tl, transport: 'page' };
+        }, qrUrl);
+        if (!result || typeof result !== 'object') {
+            return { ok: false, error: '页内降级未返回结果' };
+        }
+        return result;
+    } catch (err) {
+        return { ok: false, error: String(err?.message || err) };
+    }
 }
 
 async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
@@ -2368,7 +2511,41 @@ async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
         return { ok: false, code: 'qr_not_found', error: '未在当前页面识别到 Google 验证二维码' };
     }
 
-    const res = await executeGoogleQrDowngradeViaContextRequest(session.pwContext, qrUrl);
+    // Background RPCs must egress through the profile proxy and reuse the live browser
+    // cookies: context.request would otherwise connect from the host IP and mismatch the session.
+    const proxyOption = resolveSessionProxyOption(session);
+    let apiRequest = null;
+    let res;
+    try {
+        apiRequest = await openSessionApiRequestContext({
+            proxy: proxyOption,
+            cookieSource: session.pwContext
+        });
+        res = await executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl);
+        if (!res.ok) {
+            // Transport fingerprint mismatch (Node TLS vs Necko): retry inside the live page.
+            const inPage = await executeGoogleQrDowngradeInPage(qrPage, qrUrl);
+            if (inPage.ok) {
+                res = inPage;
+            } else if (!res.error && inPage.error) {
+                res = inPage;
+            } else {
+                res = { ...res, error: `${res.error || '降级请求失败'}（页内重试：${inPage.error || '未知错误'}）` };
+            }
+        }
+        try {
+            const storage = apiRequest?.storageState ? await apiRequest.storageState() : null;
+            if (Array.isArray(storage?.cookies) && storage.cookies.length > 0) {
+                await session.pwContext.addCookies?.(storage.cookies);
+            }
+        } catch {}
+    } catch (err) {
+        return { ok: false, code: 'rpc_failed', error: String(err?.message || err) };
+    } finally {
+        try {
+            await apiRequest?.dispose?.();
+        } catch {}
+    }
     if (!res.ok) {
         return { ok: false, code: 'rpc_failed', error: res.error || '降级请求失败' };
     }
@@ -2379,30 +2556,21 @@ async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
     session.downgradedPages.add(qrPage);
 
     const curHref = qrPage.url();
-    let redirectTarget = '';
-    try {
-        const curObj = new URL(curHref);
-        let cont = curObj.searchParams.get('continue') || '';
-        if (cont && cont.startsWith('https://accounts.google.com/uplevelingstep/')) {
-            cont = cont.replace(/&idv_xdevice=[^&]*/g, '');
-            cont = cont.replace(/([?&])authuser(&|$)/, '$1authuser=0$2');
-            redirectTarget = `${cont}${cont.includes('?') ? '&' : '?'}idv_xdevice=1`;
-        } else {
-            curObj.pathname = curObj.pathname.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
-            curObj.searchParams.set('idv_xdevice', '1');
-            redirectTarget = curObj.toString();
-        }
-    } catch {
-        const cleaned = curHref.replace('/challenge/iap/qrcode', '/challenge/iap').replace(/&idv_xdevice=[^&]*/g, '');
-        redirectTarget = `${cleaned}${cleaned.includes('?') ? '&' : '?'}idv_xdevice=1`;
-    }
+    // Shared with the extension: never follow `continue=.../uplevelingstep/...` while the tab is
+    // already inside /challenge/iap (that dropped the live session path and caused a 302 loop).
+    const redirectTarget = QR_UA_RULES
+        ? QR_UA_RULES.buildDowngradeRedirectUrl(curHref)
+        : curHref;
 
-    await qrPage.goto(redirectTarget, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+    if (redirectTarget && redirectTarget !== curHref) {
+        await qrPage.goto(redirectTarget, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+    }
     return {
         ok: true,
         rid: res.rid,
         tl: res.tl,
-        redirectUrl: redirectTarget
+        redirectUrl: redirectTarget,
+        proxied: Boolean(proxyOption)
     };
 }
 
@@ -2608,9 +2776,10 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
         if (isMainFrameDoc && reqPage && downgradedPages && shouldClearGoogleQrDowngradeForUrl(url)) {
             try { downgradedPages.delete(reqPage); } catch {}
         }
-        const allowGoogleUaSpoof = Boolean(
-            qrHelperEnabled || (reqPage && downgradedPages && typeof downgradedPages.has === 'function' && downgradedPages.has(reqPage))
+        const isDowngradedPage = Boolean(
+            reqPage && downgradedPages && typeof downgradedPages.has === 'function' && downgradedPages.has(reqPage)
         );
+        const allowGoogleUaSpoof = Boolean(qrHelperEnabled || isDowngradedPage);
 
         if (!isMainFrameDoc) {
             const telemetryMatch = classifyTelemetryEndpoint(url);
@@ -2627,7 +2796,7 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
         }
 
         const googleSpoofUa = allowGoogleUaSpoof
-            ? getGoogleVerificationSpoofUa(url, req.headers(), initiatorUrl)
+            ? getGoogleVerificationSpoofUa(url, req.headers(), initiatorUrl, { isDowngradedTab: isDowngradedPage })
             : null;
         if (googleSpoofUa) {
             const reqHdrs = { ...req.headers() };
@@ -4770,6 +4939,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             browserKind: browser.kind,
             browserDataDir,
             relay,
+            // Effective egress (netd/xfrpc relay or the raw upstream). Needed by the background
+            // APIRequestContext used for Google verification RPCs, which does NOT inherit
+            // firefoxUserPrefs network.proxy.* settings.
+            networkProxy: effectiveProxy,
             launchedAtMs,
             startedAt: new Date().toISOString(),
             cleanupSession: null,
