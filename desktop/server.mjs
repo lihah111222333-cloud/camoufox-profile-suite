@@ -8637,7 +8637,8 @@ const RPC_METHODS_NEEDING_ACTIVE_SET = new Set([
     'stop_many',
     'suite_overview',
     'suite_traffic_profiles',
-    'suite_traffic_rotate'
+    'suite_traffic_rotate',
+    'suite_hot_reload'
 ]);
 
 let cachedCanonicalStateDir = null;
@@ -9993,6 +9994,16 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
             };
         }
 
+        case 'suite_hot_reload': {
+            // Close → restart backend → relaunch with the current code and current XPI.
+            return performSuiteHotReload({
+                profiles: Array.isArray(params?.profiles) ? params.profiles : null,
+                reason: String(params?.reason || 'rpc'),
+                restartBackend: params?.restartBackend !== false,
+                dryRun: params?.dryRun === true
+            });
+        }
+
         case 'suite_restart_bridge': {
             const force = Boolean(params?.force);
             if (!force && activeLocalProcesses.size > 0) {
@@ -10442,6 +10453,12 @@ const BRIDGE_WATCHED_DIRS = [
 const BRIDGE_WATCHED_EXTRA_FILES = [
     'scripts/query-traffic-attribution.js'
 ];
+// The bundled QR helper is hot-reloadable too: editing its sources or repacking the XPI must
+// invalidate the running backend/extension pair, otherwise a window keeps the old behaviour.
+const BRIDGE_WATCHED_TREES = [
+    'desktop/vendor/extensions'
+];
+const BRIDGE_WATCHED_TREE_EXT_RE = /\.(?:js|mjs|json|xpi)$/i;
 let pendingCodeReloadInfo = null;
 let codeWatchPollTimer = null;
 let codeWatchDebounceTimer = null;
@@ -10465,6 +10482,28 @@ function listBridgeWatchedRelPaths() {
         if (fs.existsSync(path.join(REPO_ROOT, rel))) {
             out.add(rel);
         }
+    }
+    for (const relDir of BRIDGE_WATCHED_TREES) {
+        const absRoot = path.join(REPO_ROOT, relDir);
+        const walk = (dirAbs, dirRel) => {
+            let entries = [];
+            try {
+                entries = fs.readdirSync(dirAbs, { withFileTypes: true });
+            } catch {
+                return;
+            }
+            for (const entry of entries) {
+                if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
+                const childAbs = path.join(dirAbs, entry.name);
+                const childRel = `${dirRel}/${entry.name}`;
+                if (entry.isDirectory()) {
+                    walk(childAbs, childRel);
+                } else if (entry.isFile() && BRIDGE_WATCHED_TREE_EXT_RE.test(entry.name)) {
+                    out.add(childRel);
+                }
+            }
+        };
+        if (fs.existsSync(absRoot)) walk(absRoot, relDir);
     }
     return [...out].sort();
 }
@@ -10586,6 +10625,167 @@ const gracefulBridgeRestart = (reason = 'code-update', info = {}) => {
     return bridgeShutdownPromise;
 };
 
+// ---------------------------------------------------------------------------
+// Hot reload: close managed windows (tabs flushed), restart the backend so edited
+// desktop/*.mjs / extension sources apply, then relaunch the very same profiles.
+// ---------------------------------------------------------------------------
+
+const HOT_RELOAD_RESUME_MAX_AGE_MS = 10 * 60 * 1000;
+
+export function normalizeHotReloadPlan(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const profiles = [...new Set((Array.isArray(raw.profiles) ? raw.profiles : [])
+        .map((entry) => String(entry || '').trim())
+        .filter(Boolean))];
+    if (profiles.length === 0) return null;
+    const parsed = Date.parse(String(raw.requestedAt || ''));
+    const requestedAtMs = Number.isFinite(parsed) ? parsed : 0;
+    return {
+        profiles: profiles.slice(0, 64),
+        requestedAtMs,
+        requestedAt: new Date(requestedAtMs || Date.now()).toISOString(),
+        reason: String(raw.reason || 'manual').slice(0, 64),
+        generation: Number.isInteger(raw.generation) ? raw.generation : null
+    };
+}
+
+export function isHotReloadPlanFresh(plan, nowMs = Date.now()) {
+    if (!plan || !plan.requestedAtMs) return false;
+    const age = nowMs - plan.requestedAtMs;
+    return age >= 0 && age <= HOT_RELOAD_RESUME_MAX_AGE_MS;
+}
+
+/**
+ * Relaunch the profiles recorded by a hot reload. The launch path re-installs the current
+ * google-qr-sms-helper.xpi and clears addon startup caches, so the windows come back with the
+ * new backend + new extension while keeping their saved tabs.
+ */
+export async function resumeHotReloadAfterBoot() {
+    let state;
+    try {
+        state = loadState();
+    } catch {
+        return { resumed: 0, skipped: 'state-unavailable' };
+    }
+    const plan = normalizeHotReloadPlan(state.hotReload);
+    if (!plan) return { resumed: 0, skipped: 'no-plan' };
+
+    // Clear first: a crash mid-relaunch must never turn into an endless restart loop.
+    delete state.hotReload;
+    saveState(state);
+
+    if (!isHotReloadPlanFresh(plan)) {
+        console.log('[Camoufox Studio] Hot reload resume skipped: the request is older than 10 minutes.');
+        return { resumed: 0, skipped: 'stale' };
+    }
+
+    const profilesDir = getDefaultProfilesDirectory();
+    const results = [];
+    for (const profileId of plan.profiles) {
+        const profile = (state.profiles || []).find((entry) => entry.id === profileId);
+        if (!profile) {
+            results.push({ id: profileId, ok: false, reason: 'missing' });
+            continue;
+        }
+        try {
+            const preset = findPreset(profile.persona_id);
+            const linkedProxy = profile.proxy_id
+                ? (state.proxies || []).find((px) => px.id === profile.proxy_id)
+                : null;
+            if (!linkedProxy && profile.allow_no_proxy === false) {
+                results.push({ id: profileId, ok: false, reason: 'no-proxy' });
+                continue;
+            }
+            const projectObj = profile.project_id
+                ? (state.projects || []).find((entry) => entry.id === profile.project_id)
+                : null;
+            await launchLocalBrowserWindow(
+                profile,
+                preset,
+                linkedProxy,
+                profilesDir,
+                state.networkDefaults,
+                projectObj?.name || ''
+            );
+            profile.last_opened_at = new Date().toISOString();
+            results.push({ id: profileId, ok: true });
+        } catch (err) {
+            results.push({ id: profileId, ok: false, reason: String(err?.message || err) });
+        }
+    }
+    try {
+        appendAudit(state, 'suite.hot_reload_resume', null, {
+            requested: plan.profiles.length,
+            resumed: results.filter((entry) => entry.ok).length,
+            generation: BRIDGE_REEXEC_GENERATION
+        });
+        saveState(state);
+    } catch {}
+    const okCount = results.filter((entry) => entry.ok).length;
+    console.log(`[Camoufox Studio] Hot reload resumed ${okCount}/${results.length} environment(s) on gen ${BRIDGE_REEXEC_GENERATION}.`);
+    return { resumed: okCount, results };
+}
+
+/**
+ * Close + relaunch managed windows against the current code. Shared by the RPC and the watcher.
+ */
+async function performSuiteHotReload({ profiles = null, reason = 'manual', restartBackend = true, dryRun = false } = {}) {
+    const state = loadState();
+    const running = [...new Set([...activeLocalProcesses.keys(), ...getActiveProfileIds()])];
+    const requested = Array.isArray(profiles) ? profiles.map((entry) => String(entry || '').trim()).filter(Boolean) : [];
+    const targets = [...new Set(requested.length > 0 ? requested : running)];
+
+    if (dryRun) {
+        // Report what a real hot reload would do without closing anything.
+        return {
+            ok: true,
+            dryRun: true,
+            profiles: targets,
+            stopped: 0,
+            restarting: false,
+            reexecGeneration: BRIDGE_REEXEC_GENERATION,
+            extensionXpi: resolveExtensionXpi('google-qr-sms-helper')
+        };
+    }
+
+    if (targets.length > 0) {
+        state.hotReload = {
+            profiles: targets,
+            requestedAt: new Date().toISOString(),
+            reason: String(reason || 'manual'),
+            generation: BRIDGE_REEXEC_GENERATION
+        };
+        saveState(state);
+    }
+
+    const stopped = targets.length > 0
+        ? await stopManyLocalBrowserWindows(targets)
+        : { stopped: 0, total: 0 };
+
+    try {
+        appendAudit(state, 'suite.hot_reload', null, {
+            profiles: targets.length,
+            stopped: stopped.stopped,
+            restartBackend,
+            reason: String(reason || 'manual').slice(0, 64)
+        });
+        saveState(state);
+    } catch {}
+
+    if (restartBackend) {
+        setTimeout(() => {
+            void gracefulBridgeRestart('hot-reload', { changedFiles: [`rpc:${reason}`] });
+        }, 150);
+    }
+    return {
+        ok: true,
+        profiles: targets,
+        stopped: stopped.stopped,
+        restarting: restartBackend,
+        reexecGeneration: BRIDGE_REEXEC_GENERATION
+    };
+}
+
 function startBackendCodeAutoRestartWatcher() {
     if (process.env.CAMOUFOX_DISABLE_AUTO_RESTART === '1' || process.env.NODE_ENV === 'test') return;
     let baseline = captureWatchedCodeSignatures();
@@ -10609,6 +10809,14 @@ function startBackendCodeAutoRestartWatcher() {
                 if (!syntaxOk) return;
                 // Update baseline only after syntax succeeds or when we queue/trigger reload
                 baseline = current;
+                if (activeLocalProcesses.size > 0 && process.env.CAMOUFOX_HOT_RELOAD === '1') {
+                    // Opt-in hot reload: close the managed windows, re-exec, relaunch them.
+                    console.log(`[Camoufox Studio] Code update detected (${targetFiles.join(', ')}); hot-reloading ${activeLocalProcesses.size} environment(s).`);
+                    void performSuiteHotReload({ reason: 'watch' }).catch((err) => {
+                        console.warn(`[Camoufox Studio] Hot reload failed: ${err?.message || err}`);
+                    });
+                    return;
+                }
                 if (activeLocalProcesses.size > 0 && process.env.CAMOUFOX_AUTO_RESTART_FORCE !== '1') {
                     pendingCodeReloadInfo = {
                         changedFiles: targetFiles,
@@ -10698,6 +10906,13 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
                 void installPersistentHostGpuCache(stateDir).catch(() => {});
             }
             startBackendCodeAutoRestartWatcher();
+            // A hot reload that just restarted this process relaunches its windows once the
+            // HTTP bridge is actually listening again.
+            setTimeout(() => {
+                void resumeHotReloadAfterBoot().catch((err) => {
+                    console.warn(`[Camoufox Studio] Hot reload resume failed: ${err?.message || err}`);
+                });
+            }, 600);
         });
         console.log('================================================================');
         console.log('  Camoufox Studio (HTTP Web UI Mode)');

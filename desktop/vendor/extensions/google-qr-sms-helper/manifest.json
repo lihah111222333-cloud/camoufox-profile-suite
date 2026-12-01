@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Google QR Verification Helper",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "description": "Toolbar action for switching Google cross-device QR verification to standard 6-digit SMS verification without page DOM or prototype injection.",
   "browser_specific_settings": {
     "gecko": {

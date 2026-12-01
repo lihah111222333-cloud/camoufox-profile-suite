@@ -31,11 +31,16 @@ function readJsonlSafe(file) {
     return fs.readFileSync(file, 'utf8');
 }
 
-function setupExtensionSandbox({ apiMode = 'promise', qrScanResult = 'https://g.co/verify/token' } = {}) {
+function setupExtensionSandbox({
+    apiMode = 'promise',
+    qrScanResult = 'https://g.co/verify/token',
+    activeTabUrl = 'https://accounts.google.com/challenge/iap/qrcode?TL=ADG-1&cid=1'
+} = {}) {
     let beforeSendHeadersListener = null;
     let onMessageListener = null;
     let updatedTab = null;
-    const activeUrl = 'https://accounts.google.com/challenge/iap/qrcode?TL=ADG-1&cid=1';
+    let updateCalls = 0;
+    const activeUrl = activeTabUrl;
     // Firefox validates WebExtension arguments against its schema, so a trailing callback on a
     // Promise-only API raises "Incorrect argument types". The mocks enforce exactly that.
     const arity = (name, expected) => (...args) => {
@@ -67,6 +72,7 @@ function setupExtensionSandbox({ apiMode = 'promise', qrScanResult = 'https://g.
         },
         update: (...args) => {
             const record = () => {
+                updateCalls += 1;
                 updatedTab = { tabId: args[0], ...(args[1] || {}) };
             };
             if (mode === 'promise') {
@@ -130,7 +136,8 @@ function setupExtensionSandbox({ apiMode = 'promise', qrScanResult = 'https://g.
     return {
         beforeSendHeadersListener,
         onMessageListener,
-        getUpdatedTab: () => updatedTab
+        getUpdatedTab: () => updatedTab,
+        getUpdateCalls: () => updateCalls
     };
 }
 
@@ -850,4 +857,82 @@ test('verification RPC ids alone never spoof the ordinary password / TOTP steps'
         );
         assert.match(source, /promiseStyleApi/, `${file} must branch on the engine API style`);
     }
+});
+
+test('hot reload: plan safety, RPC wiring, watcher opt-in and CLI helper', async () => {
+    const server = await import('../../desktop/server.mjs');
+    const { normalizeHotReloadPlan, isHotReloadPlanFresh, resumeHotReloadAfterBoot } = server;
+
+    // Plans are normalised, de-duplicated and bounded.
+    assert.equal(normalizeHotReloadPlan(null), null);
+    assert.equal(normalizeHotReloadPlan({ profiles: [] }), null);
+    const plan = normalizeHotReloadPlan({
+        profiles: [' a ', 'a', 'b', ''],
+        requestedAt: new Date().toISOString(),
+        reason: 'watch',
+        generation: 3
+    });
+    assert.deepEqual(plan.profiles, ['a', 'b']);
+    assert.equal(plan.reason, 'watch');
+    assert.equal(plan.generation, 3);
+    assert.equal(normalizeHotReloadPlan({ profiles: Array.from({ length: 100 }, (_, i) => `p${i}`) }).profiles.length, 64);
+
+    // Only recent plans may relaunch windows; stale ones are dropped (no restart loops).
+    const now = Date.parse('2026-12-02T00:00:00Z');
+    assert.equal(isHotReloadPlanFresh({ requestedAtMs: now - 60_000 }, now), true);
+    assert.equal(isHotReloadPlanFresh({ requestedAtMs: now - 11 * 60_000 }, now), false);
+    assert.equal(isHotReloadPlanFresh({ requestedAtMs: now + 5_000 }, now), false);
+    assert.equal(isHotReloadPlanFresh(null, now), false);
+
+    // Nothing persisted -> the boot hook is a no-op instead of throwing.
+    const resume = await resumeHotReloadAfterBoot();
+    assert.equal(resume.resumed, 0);
+    assert.equal(typeof resume.skipped, 'string');
+
+    const source = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.match(source, /case 'suite_hot_reload':/);
+    assert.match(source, /state\.hotReload = \{/);
+    assert.match(source, /await stopManyLocalBrowserWindows\(targets\)/);
+    assert.match(source, /scheduleVerifiedReload[\s\S]{0,4000}CAMOUFOX_HOT_RELOAD === '1'/);
+    assert.match(source, /setTimeout\(\(\) => \{\s*void resumeHotReloadAfterBoot\(\)/, 'boot must resume the hot reload');
+    // Extension sources/XPI are part of the watched signature set.
+    assert.match(source, /BRIDGE_WATCHED_TREES = \[\s*'desktop\/vendor\/extensions'\s*\]/);
+
+    const cliPath = path.join(REPO_ROOT, 'scripts', 'hot-reload.mjs');
+    assert.equal(fs.existsSync(cliPath), true);
+    const cliSource = fs.readFileSync(cliPath, 'utf8');
+    assert.match(cliSource, /suite_hot_reload/);
+    assert.match(cliSource, /--keep-backend/);
+    const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
+    assert.equal(pkg.scripts['hot:reload'], 'node scripts/hot-reload.mjs');
+    assert.ok(pkg.files.includes('scripts/hot-reload.mjs'));
+});
+
+test('extension skips tabs.update when the tab already sits on the downgraded challenge URL', async () => {
+    // 1. QR page -> the shared builder produces a different URL, so exactly one navigation happens.
+    const firstRun = setupExtensionSandbox({
+        activeTabUrl: 'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=ADG-1&cid=1'
+    });
+    const first = await new Promise((resolve) => {
+        firstRun.onMessageListener({ action: 'downgradeActiveTab' }, {}, resolve);
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.navigated, true);
+    assert.equal(firstRun.getUpdateCalls(), 1);
+    assert.equal(
+        firstRun.getUpdatedTab().url,
+        'https://accounts.google.com/v3/signin/challenge/iap?TL=ADG-1&cid=1&idv_xdevice=1'
+    );
+
+    // 2. Already downgraded tab -> identical target, so no tabs.update at all (no challenge reload).
+    const alreadyDowngradedUrl = 'https://accounts.google.com/challenge/iap?idv_xdevice=1&TL=ADG-2';
+    const secondRun = setupExtensionSandbox({ activeTabUrl: alreadyDowngradedUrl });
+    const second = await new Promise((resolve) => {
+        secondRun.onMessageListener({ action: 'downgradeActiveTab' }, {}, resolve);
+    });
+    assert.equal(second.ok, true);
+    assert.equal(second.navigated, false);
+    assert.equal(second.redirectUrl, alreadyDowngradedUrl);
+    assert.equal(secondRun.getUpdateCalls(), 0, 'tabs.update must not fire for an unchanged URL');
+    assert.equal(secondRun.getUpdatedTab(), null);
 });

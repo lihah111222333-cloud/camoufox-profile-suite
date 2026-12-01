@@ -169,8 +169,13 @@ async function runDowngradeOnActiveTab() {
   const res = await handleDowngrade(qrUrl);
   downgradedTabIds.add(tab.id);
   const redirectUrl = buildRedirectUrl(tab.url);
-  await callApi(runtimeApi.tabs, "update", [tab.id, { url: redirectUrl }]);
-  return { ...res, redirectUrl };
+  // Mirror the bridge: a tab that already sits on the downgraded challenge URL (idv_xdevice=1)
+  // must not be reloaded again — that only re-runs the challenge and can drop the session.
+  const navigated = Boolean(redirectUrl) && redirectUrl !== tab.url;
+  if (navigated) {
+    await callApi(runtimeApi.tabs, "update", [tab.id, { url: redirectUrl }]);
+  }
+  return { ...res, redirectUrl, navigated };
 }
 
 // Handle QR downgrade RPC sequence & tab state messages
