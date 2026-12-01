@@ -11,13 +11,23 @@
   const CLOUD_SHELL_SETTLE_MS = 2500;
   const VERIFY_WINDOW_SETTLE_MS = 1800;
 
-  /**
-   * Firefox exposes Promise-only `browser.*` APIs that ignore callback arguments; Chromium
-   * exposes callback-based `chrome.*` APIs. Resolve whichever shape the current engine has so
-   * the toolbar button never hangs silently.
-   */
-  const callApi = (invoke) =>
-    new Promise((resolve, reject) => {
+  // Firefox: Promise-only `browser.*` with strict schema validation (a trailing callback throws
+  // "Incorrect argument types"). Chromium: callback-based `chrome.*`. Keep the two paths explicit.
+  const promiseStyleApi = typeof browser !== "undefined" && !!browser && !!browser.runtime;
+
+  const callApi = (owner, method, args) => {
+    const target = owner ? owner[method] : null;
+    if (typeof target !== "function") {
+      return Promise.reject(new Error("Extension API " + method + " is unavailable."));
+    }
+    if (promiseStyleApi) {
+      try {
+        return Promise.resolve(target.apply(owner, args || []));
+      } catch (err) {
+        return Promise.reject(err);
+      }
+    }
+    return new Promise((resolve, reject) => {
       let settled = false;
       let timer = null;
       const stopTimer = () => {
@@ -41,26 +51,21 @@
         if (lastError) fail(new Error(lastError.message || String(lastError)));
         else done(value);
       };
-      // Never leave the popup spinning if an API neither returns a Promise nor calls back.
+      // Never leave the popup spinning if an API never calls back.
       if (typeof setTimeout === "function") {
         timer = setTimeout(
           () => fail(new Error("Extension API did not answer within " + API_CALL_TIMEOUT_MS / 1000 + "s.")),
           API_CALL_TIMEOUT_MS
         );
       }
-      let result;
       try {
-        result = invoke(callback);
+        const result = target.apply(owner, [...(args || []), callback]);
+        if (result && typeof result.then === "function") result.then(done, fail);
       } catch (err) {
         fail(err);
-        return;
       }
-      if (result && typeof result.then === "function") {
-        result.then(done, fail);
-        return;
-      }
-      if (result !== undefined) done(result);
     });
+  };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -73,24 +78,24 @@
   };
 
   const activeTab = async () => {
-    const tabs = await callApi((cb) => runtimeApi.tabs.query({ active: true, currentWindow: true }, cb));
+    const tabs = await callApi(runtimeApi.tabs, "query", [{ active: true, currentWindow: true }]);
     return Array.isArray(tabs) ? tabs[0] : null;
   };
 
   const injectFile = async (tabId, file) => {
-    const result = await callApi((cb) => runtimeApi.tabs.executeScript(tabId, { file, runAt: "document_idle" }, cb));
+    const result = await callApi(runtimeApi.tabs, "executeScript", [tabId, { file, runAt: "document_idle" }]);
     const value = Array.isArray(result) ? result[0] : result;
     return value && typeof value === "object" ? value : { ok: false, reason: "no_result" };
   };
 
   const focusVerificationTab = async () => {
-    const tabs = await callApi((cb) => runtimeApi.tabs.query({}, cb));
+    const tabs = await callApi(runtimeApi.tabs, "query", [{}]);
     const googleTabs = (Array.isArray(tabs) ? tabs : []).filter(
       (tab) => tab && tab.id && hostOf(tab.url) === GOOGLE_ACCOUNTS_HOST
     );
     const newest = googleTabs.sort((a, b) => (b.lastAccessed || 0) - (a.lastAccessed || 0))[0];
     if (!newest) return false;
-    await callApi((cb) => runtimeApi.tabs.update(newest.id, { active: true }, cb));
+    await callApi(runtimeApi.tabs, "update", [newest.id, { active: true }]);
     return true;
   };
 
@@ -138,7 +143,7 @@
 
       if (host === GOOGLE_ACCOUNTS_HOST) {
         statusEl.textContent = "Scanning QR challenge...";
-        const resp = await callApi((cb) => runtimeApi.runtime.sendMessage({ action: "downgradeActiveTab" }, cb));
+        const resp = await callApi(runtimeApi.runtime, "sendMessage", [{ action: "downgradeActiveTab" }]);
         if (resp && resp.ok) {
           statusEl.textContent = "Switched to SMS verification.";
           setTimeout(() => window.close(), 700);

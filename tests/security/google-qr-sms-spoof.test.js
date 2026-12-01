@@ -214,49 +214,82 @@ function setupBackgroundEnvironment({
     let beforeSendHeadersListener = null;
     let onMessageListener = null;
     let updatedTab = null;
-    const promiseMode = apiMode === 'promise';
+    // Firefox validates WebExtension arguments against its schema: a trailing callback on a
+    // Promise-only API is a hard TypeError ("Incorrect argument types"), never silently ignored.
+    const firefoxStrict = (name, expected) =>
+        (...args) => {
+            if (args.length !== expected) {
+                throw new TypeError(`Incorrect argument types for ${name}.`);
+            }
+        };
+    const tabsApi = (mode) => ({
+        onRemoved: { addListener: () => {} },
+        query: (...args) => {
+            if (mode === 'promise') {
+                firefoxStrict('tabs.query', 1)(...args);
+                return Promise.resolve([{ id: 77, url: activeTabUrl }]);
+            }
+            const cb = args[args.length - 1];
+            if (typeof cb !== 'function') throw new TypeError('chrome.tabs.query requires a callback');
+            cb([{ id: 77, url: activeTabUrl }]);
+            return undefined;
+        },
+        executeScript: (...args) => {
+            if (mode === 'promise') {
+                firefoxStrict('tabs.executeScript', 2)(...args);
+                const details = args[1] || {};
+                return Promise.resolve([details.file === 'content.js' ? qrScanResult : null]);
+            }
+            const cb = args[args.length - 1];
+            if (typeof cb !== 'function') throw new TypeError('chrome.tabs.executeScript requires a callback');
+            const details = args[1] || {};
+            cb([details.file === 'content.js' ? qrScanResult : null]);
+            return undefined;
+        },
+        update: (...args) => {
+            if (mode === 'promise') {
+                firefoxStrict('tabs.update', 2)(...args);
+                updatedTab = { tabId: args[0], ...(args[1] || {}) };
+                return Promise.resolve({ id: args[0] });
+            }
+            const cb = args[args.length - 1];
+            if (typeof cb !== 'function') throw new TypeError('chrome.tabs.update requires a callback');
+            updatedTab = { tabId: args[0], ...(args[1] || {}) };
+            cb({ id: args[0] });
+            return undefined;
+        }
+    });
     const backgroundScriptContent = fs.readFileSync(BACKGROUND_PATH, 'utf8');
     const rulesScriptContent = fs.readFileSync(RULES_PATH, 'utf8');
-    const sandbox = {
-        browser: {
-            tabs: {
-                onRemoved: { addListener: () => {} },
-                // Firefox `browser.tabs.*` is Promise-only and ignores callback arguments.
-                query: (_q, cb) => {
-                    const res = [{ id: 77, url: activeTabUrl }];
-                    if (promiseMode) return Promise.resolve(res);
-                    cb(res);
-                    return undefined;
-                },
-                executeScript: (_tabId, details, cb) => {
-                    const res = [details.file === 'content.js' ? qrScanResult : null];
-                    if (promiseMode) return Promise.resolve(res);
-                    cb(res);
-                    return undefined;
-                },
-                update: (tabId, props, cb) => {
-                    updatedTab = { tabId, ...props };
-                    if (promiseMode) return Promise.resolve(updatedTab);
-                    cb?.();
-                    return undefined;
-                }
-            },
-            webRequest: {
-                onBeforeSendHeaders: {
-                    addListener: (cb) => {
-                        beforeSendHeadersListener = cb;
-                    }
-                }
-            },
-            runtime: {
-                lastError: null,
-                onMessage: {
-                    addListener: (cb) => {
-                        onMessageListener = cb;
-                    }
+    const firefoxApi = {
+        tabs: tabsApi('promise'),
+        webRequest: {
+            onBeforeSendHeaders: {
+                addListener: (cb) => {
+                    beforeSendHeadersListener = cb;
                 }
             }
         },
+        runtime: {
+            lastError: null,
+            onMessage: {
+                addListener: (cb) => {
+                    onMessageListener = cb;
+                }
+            }
+        }
+    };
+    const chromeApi = {
+        tabs: tabsApi('callback'),
+        webRequest: firefoxApi.webRequest,
+        runtime: {
+            lastError: null,
+            onMessage: firefoxApi.runtime.onMessage
+        }
+    };
+    const sandbox = {
+        // Firefox mode exposes `browser`; Chrome mode exposes only `chrome`.
+        ...(apiMode === 'promise' ? { browser: firefoxApi } : { chrome: chromeApi }),
         fetch: mockFetch || (async () => ({ url: '', text: async () => '' })),
         URL,
         URLSearchParams,
@@ -264,8 +297,8 @@ function setupBackgroundEnvironment({
         Object,
         console
     };
-    sandbox.chrome = sandbox.browser;
-    // Load order matters: manifest.json lists vendor/qr-ua-rules.js before background.js.
+    if (apiMode === 'promise') sandbox.chrome = chromeApi;
+    // Load order matters: manifest.json lists qr-ua-rules.js before background.js.
     vm.runInNewContext(rulesScriptContent, sandbox);
     vm.runInNewContext(backgroundScriptContent, sandbox);
     return {

@@ -2252,16 +2252,31 @@ export async function openSessionApiRequestContext({ proxy = null, cookieSource 
                   const { request } = await import('playwright-core');
                   return request.newContext(options);
               };
-    const apiContext = await factory(proxy ? { proxy } : {});
-    if (apiContext && typeof apiContext.addCookies === 'function' && cookieSource) {
+
+    let cookies = [];
+    if (cookieSource && typeof cookieSource.cookies === 'function') {
         try {
-            const cookies = await cookieSource.cookies?.();
-            if (Array.isArray(cookies) && cookies.length > 0) {
-                await apiContext.addCookies(cookies);
-            }
+            const jar = await cookieSource.cookies();
+            if (Array.isArray(jar) && jar.length > 0) cookies = jar;
         } catch {}
     }
-    return apiContext;
+
+    const baseOptions = {};
+    if (proxy) baseOptions.proxy = proxy;
+
+    // Playwright's APIRequestContext exposes NO addCookies() (that method only exists on
+    // BrowserContext); cookies can only be seeded through the `storageState` constructor option.
+    if (cookies.length === 0) return factory(baseOptions);
+
+    const seededOptions = { ...baseOptions, storageState: { cookies, origins: [] } };
+    try {
+        return await factory(seededOptions);
+    } catch (err) {
+        // A single malformed cookie must never break the whole downgrade: fall back to a plain
+        // context and let the in-page (cookie-authenticated) retry cover the session.
+        console.warn(`[Camoufox Studio] QR downgrade cookie seeding rejected (${err?.message || err}); continuing without a shared cookie jar.`);
+        return factory(baseOptions);
+    }
 }
 
 export async function executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl) {
@@ -2382,21 +2397,13 @@ export async function executeGoogleQrDowngradeInPage(page, qrUrl) {
     }
     try {
         const result = await page.evaluate(async (startUrl) => {
-            let targetUrl = startUrl;
-            if (targetUrl.includes('g.co/verify/')) {
-                const shortResp = await fetch(targetUrl, { credentials: 'include' });
-                if (shortResp.url && shortResp.url.includes('devicephoneverification/begin')) {
-                    targetUrl = shortResp.url;
-                } else {
-                    const shortHtml = await shortResp.text();
-                    const m = shortHtml.match(/devicephoneverification\/begin\?[^"'\s<>]+/);
-                    if (m) {
-                        targetUrl =
-                            'https://accounts.google.com/' +
-                            m[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&').replace(/&quot;.*$/, '');
-                    }
-                }
+            // Same-origin only: a credentialed fetch to g.co from an accounts.google.com page is a
+            // cross-origin request and is blocked by CORS (NetworkError). g.co short links must be
+            // resolved through the proxied API context before the in-page retry.
+            if (!/^https:\/\/accounts\.google\.com\//i.test(startUrl)) {
+                return { ok: false, code: 'cross_origin', error: '页内降级仅支持 accounts.google.com 同源链接' };
             }
+            const targetUrl = startUrl;
 
             const initResp = await fetch(targetUrl, { credentials: 'include' });
             const html = await initResp.text();
@@ -2479,6 +2486,34 @@ export async function executeGoogleQrDowngradeInPage(page, qrUrl) {
     }
 }
 
+/**
+ * Resolve a `g.co/verify/...` short link to the canonical accounts.google.com
+ * `devicephoneverification/begin` URL using the proxied API context (no CORS involved).
+ * Returns null when the link cannot be resolved; the caller then skips the in-page retry.
+ */
+export async function resolveGoogleQrBeginUrl(apiRequest, qrUrl) {
+    const raw = String(qrUrl || '');
+    if (!raw) return null;
+    if (/^https:\/\/accounts\.google\.com\//i.test(raw)) return raw;
+    if (!apiRequest || typeof apiRequest.get !== 'function') return null;
+    try {
+        const resp = await apiRequest.get(raw, { headers: { 'User-Agent': GOOGLE_VERIF_IPHONE_UA } });
+        const finalUrl = resp.url();
+        if (finalUrl && /^https:\/\/accounts\.google\.com\/.*devicephoneverification\/begin/i.test(finalUrl)) {
+            return finalUrl;
+        }
+        const html = await resp.text();
+        const m = html.match(/devicephoneverification\/begin\?[^"'\s<>]+/);
+        if (m) {
+            return (
+                'https://accounts.google.com/' +
+                m[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&').replace(/&quot;.*$/, '')
+            );
+        }
+    } catch {}
+    return null;
+}
+
 async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
     const id = String(profileId || '').trim();
     if (!id) throw new RpcError(400, '缺少环境 ID');
@@ -2524,13 +2559,19 @@ async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
         res = await executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl);
         if (!res.ok) {
             // Transport fingerprint mismatch (Node TLS vs Necko): retry inside the live page.
-            const inPage = await executeGoogleQrDowngradeInPage(qrPage, qrUrl);
-            if (inPage.ok) {
-                res = inPage;
-            } else if (!res.error && inPage.error) {
-                res = inPage;
+            // g.co short links are cross-origin there, so resolve them through the API context first.
+            const pageTarget = await resolveGoogleQrBeginUrl(apiRequest, qrUrl);
+            if (!pageTarget) {
+                res = { ...res, error: `${res.error || '降级请求失败'}（页内重试：无法在代理通道解析二维码短链）` };
             } else {
-                res = { ...res, error: `${res.error || '降级请求失败'}（页内重试：${inPage.error || '未知错误'}）` };
+                const inPage = await executeGoogleQrDowngradeInPage(qrPage, pageTarget);
+                if (inPage.ok) {
+                    res = inPage;
+                } else if (!res.error && inPage.error) {
+                    res = inPage;
+                } else {
+                    res = { ...res, error: `${res.error || '降级请求失败'}（页内重试：${inPage.error || '未知错误'}）` };
+                }
             }
         }
         try {

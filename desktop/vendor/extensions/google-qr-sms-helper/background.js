@@ -13,14 +13,25 @@ const IPAD_MINI_UA = qrRules ? qrRules.IPAD_MINI_UA : null;
 const IPHONE_UA = qrRules ? qrRules.IPHONE_UA : null;
 
 /**
- * Call a WebExtension API that may be either Firefox (browser.*, Promise-only, NO callbacks)
- * or Chromium (chrome.*, callback + runtime.lastError).
- *
- * Firefox rejects/hangs callback-style calls such as `browser.tabs.query(q, cb)`, which is why
- * the toolbar popup used to do nothing at all. Passing a trailing callback to a Promise-returning
- * API is harmless (it is ignored), so one invocation path serves both engines.
+ * Firefox exposes Promise-only `browser.*` AND validates arguments against its schema, so an extra
+ * trailing callback raises "Incorrect argument types" instead of being ignored. Chromium exposes
+ * callback-based `chrome.*`. Both styles are therefore explicit: promise callers get no callback,
+ * chrome callers always get one.
  */
-function callApi(invoke) {
+const promiseStyleApi = typeof browser !== "undefined" && !!browser && !!browser.runtime;
+
+function callApi(owner, method, args) {
+  const target = owner ? owner[method] : null;
+  if (typeof target !== "function") {
+    return Promise.reject(new Error("Extension API " + method + " is unavailable."));
+  }
+  if (promiseStyleApi) {
+    try {
+      return Promise.resolve(target.apply(owner, args || []));
+    } catch (err) {
+      return Promise.reject(err);
+    }
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
     let timer = null;
@@ -46,8 +57,7 @@ function callApi(invoke) {
       else done(value);
     };
 
-    // A WebExtension API that neither returns a Promise nor invokes the callback would leave the
-    // toolbar button spinning forever (the original "popup does nothing" report). Bound the wait.
+    // A callback-style API that never calls back would leave the toolbar button spinning forever.
     if (typeof setTimeout === "function") {
       timer = setTimeout(
         () => fail(new Error("Extension API did not answer within " + API_CALL_TIMEOUT_MS / 1000 + "s.")),
@@ -55,18 +65,12 @@ function callApi(invoke) {
       );
     }
 
-    let result;
     try {
-      result = invoke(callback);
+      const result = target.apply(owner, [...(args || []), callback]);
+      if (result && typeof result.then === "function") result.then(done, fail);
     } catch (err) {
       fail(err);
-      return;
     }
-    if (result && typeof result.then === "function") {
-      result.then(done, fail);
-      return;
-    }
-    if (result !== undefined) done(result);
   });
 }
 
@@ -147,14 +151,13 @@ function buildRedirectUrl(curHref) {
 }
 
 async function runDowngradeOnActiveTab() {
-  const tabs = await callApi((cb) => runtimeApi.tabs.query({ active: true, currentWindow: true }, cb));
+  const tabs = await callApi(runtimeApi.tabs, "query", [{ active: true, currentWindow: true }]);
   const tab = Array.isArray(tabs) ? tabs[0] : null;
   if (!tab || !tab.id || !tab.url || !tab.url.includes("accounts.google.com")) {
     return { ok: false, error: "Open an accounts.google.com QR challenge tab first." };
   }
 
-  const execFile = (file) =>
-    callApi((cb) => runtimeApi.tabs.executeScript(tab.id, { file, runAt: "document_idle" }, cb));
+  const execFile = (file) => callApi(runtimeApi.tabs, "executeScript", [tab.id, { file, runAt: "document_idle" }]);
 
   await execFile("vendor/jsQR.js");
   const scanRes = await execFile("content.js");
@@ -166,7 +169,7 @@ async function runDowngradeOnActiveTab() {
   const res = await handleDowngrade(qrUrl);
   downgradedTabIds.add(tab.id);
   const redirectUrl = buildRedirectUrl(tab.url);
-  await callApi((cb) => runtimeApi.tabs.update(tab.id, { url: redirectUrl }, cb));
+  await callApi(runtimeApi.tabs, "update", [tab.id, { url: redirectUrl }]);
   return { ...res, redirectUrl };
 }
 

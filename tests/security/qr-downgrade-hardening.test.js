@@ -31,60 +31,85 @@ function readJsonlSafe(file) {
     return fs.readFileSync(file, 'utf8');
 }
 
-function setupExtensionSandbox({ apiMode = 'callback', qrScanResult = 'https://g.co/verify/token' } = {}) {
+function setupExtensionSandbox({ apiMode = 'promise', qrScanResult = 'https://g.co/verify/token' } = {}) {
     let beforeSendHeadersListener = null;
     let onMessageListener = null;
     let updatedTab = null;
-    const promiseMode = apiMode === 'promise';
-    const sandbox = {
-        browser: {
-            tabs: {
-                onRemoved: { addListener: () => {} },
-                query: (_q, cb) => {
-                    const res = [{ id: 91, url: 'https://accounts.google.com/challenge/iap/qrcode?TL=ADG-1&cid=1' }];
-                    if (promiseMode) return Promise.resolve(res);
-                    cb(res);
-                    return undefined;
-                },
-                executeScript: (_tabId, details, cb) => {
-                    const res = [details.file === 'content.js' ? qrScanResult : null];
-                    if (promiseMode) return Promise.resolve(res);
-                    cb(res);
-                    return undefined;
-                },
-                update: (tabId, props, cb) => {
-                    updatedTab = { tabId, ...props };
-                    if (promiseMode) return Promise.resolve(updatedTab);
-                    cb?.();
-                    return undefined;
-                }
-            },
-            webRequest: {
-                onBeforeSendHeaders: {
-                    addListener: (cb) => {
-                        beforeSendHeadersListener = cb;
-                    }
-                }
-            },
-            runtime: {
-                lastError: null,
-                onMessage: {
-                    addListener: (cb) => {
-                        onMessageListener = cb;
-                    }
+    const activeUrl = 'https://accounts.google.com/challenge/iap/qrcode?TL=ADG-1&cid=1';
+    // Firefox validates WebExtension arguments against its schema, so a trailing callback on a
+    // Promise-only API raises "Incorrect argument types". The mocks enforce exactly that.
+    const arity = (name, expected) => (...args) => {
+        if (args.length !== expected) throw new TypeError(`Incorrect argument types for ${name}.`);
+    };
+    const makeTabs = (mode) => ({
+        onRemoved: { addListener: () => {} },
+        query: (...args) => {
+            if (mode === 'promise') {
+                arity('tabs.query', 1)(...args);
+                return Promise.resolve([{ id: 91, url: activeUrl }]);
+            }
+            const cb = args[args.length - 1];
+            if (typeof cb !== 'function') throw new TypeError('chrome.tabs.query requires a callback');
+            cb([{ id: 91, url: activeUrl }]);
+            return undefined;
+        },
+        executeScript: (...args) => {
+            const details = args[1] || {};
+            const result = [details.file === 'content.js' ? qrScanResult : null];
+            if (mode === 'promise') {
+                arity('tabs.executeScript', 2)(...args);
+                return Promise.resolve(result);
+            }
+            const cb = args[args.length - 1];
+            if (typeof cb !== 'function') throw new TypeError('chrome.tabs.executeScript requires a callback');
+            cb(result);
+            return undefined;
+        },
+        update: (...args) => {
+            const record = () => {
+                updatedTab = { tabId: args[0], ...(args[1] || {}) };
+            };
+            if (mode === 'promise') {
+                arity('tabs.update', 2)(...args);
+                record();
+                return Promise.resolve({ id: args[0] });
+            }
+            const cb = args[args.length - 1];
+            if (typeof cb !== 'function') throw new TypeError('chrome.tabs.update requires a callback');
+            record();
+            cb({ id: args[0] });
+            return undefined;
+        }
+    });
+    const shared = {
+        webRequest: {
+            onBeforeSendHeaders: {
+                addListener: (cb) => {
+                    beforeSendHeadersListener = cb;
                 }
             }
         },
+        runtime: {
+            lastError: null,
+            onMessage: {
+                addListener: (cb) => {
+                    onMessageListener = cb;
+                }
+            }
+        }
+    };
+    const firefoxApi = { tabs: makeTabs('promise'), ...shared };
+    const chromeApi = { tabs: makeTabs('callback'), ...shared };
+    const sandbox = {
+        // Firefox exposes `browser`; Chrome exposes only `chrome`.
+        ...(apiMode === 'promise' ? { browser: firefoxApi } : { chrome: chromeApi }),
         fetch: async (url) => {
             const u = String(url);
             if (u.includes('g.co/verify/')) {
                 return { url: 'https://accounts.google.com/devicephoneverification/begin?tl=ADG-xyz', text: async () => '' };
             }
             if (u.includes('devicephoneverification/begin')) {
-                return {
-                    url: u,
-                    text: async () => '"SNlM0e":"AT_1","Qzxixc":"DSH_1","ADG-xyz"'
-                };
+                return { url: u, text: async () => '"SNlM0e":"AT_1","Qzxixc":"DSH_1","ADG-xyz"' };
             }
             if (u.includes('devicephoneverification/consent')) {
                 return { url: u, text: async () => 'session=123e4567-e89b-12d3-a456-426614174000' };
@@ -100,7 +125,6 @@ function setupExtensionSandbox({ apiMode = 'callback', qrScanResult = 'https://g
         Object,
         console
     };
-    sandbox.chrome = sandbox.browser;
     vm.runInNewContext(fs.readFileSync(RULES_PATH, 'utf8'), sandbox);
     vm.runInNewContext(fs.readFileSync(BACKGROUND_PATH, 'utf8'), sandbox);
     return {
@@ -393,23 +417,37 @@ test('server background RPCs use the profile proxy and reuse browser cookies', a
     );
 
     let capturedOptions = null;
-    const addedCookies = [];
-    const fakeContext = {
-        addCookies: async (cookies) => addedCookies.push(...cookies),
-        dispose: async () => {}
-    };
+    const fakeContext = { dispose: async () => {} };
     const apiContext = await openSessionApiRequestContext({
         proxy: { server: 'socks5://127.0.0.1:1080' },
-        cookieSource: { cookies: async () => [{ name: 'NID', value: 'v', domain: '.google.com', path: '/' }] },
+        cookieSource: { cookies: async () => [{ name: 'NID', value: 'v', domain: '.google.com', path: '/', httpOnly: true, secure: true, sameSite: 'None', expires: -1 }] },
         requestFactory: async (options) => {
             capturedOptions = options;
             return fakeContext;
         }
     });
     assert.equal(apiContext, fakeContext);
-    assert.deepEqual(capturedOptions, { proxy: { server: 'socks5://127.0.0.1:1080' } });
-    assert.equal(addedCookies.length, 1);
-    assert.equal(addedCookies[0].name, 'NID');
+    // APIRequestContext has NO addCookies(): the jar must travel through `storageState`.
+    assert.equal(typeof apiContext.addCookies, 'undefined');
+    assert.deepEqual(capturedOptions.proxy, { server: 'socks5://127.0.0.1:1080' });
+    assert.equal(capturedOptions.storageState.origins.length, 0);
+    assert.equal(capturedOptions.storageState.cookies.length, 1);
+    assert.equal(capturedOptions.storageState.cookies[0].name, 'NID');
+
+    // A rejected cookie jar must degrade to a plain context instead of failing the downgrade.
+    capturedOptions = null;
+    const fallbackContext = { dispose: async () => {} };
+    const fallback = await openSessionApiRequestContext({
+        proxy: { server: 'http://127.0.0.1:8811' },
+        cookieSource: { cookies: async () => [{ name: 'BAD', value: 'x', domain: '', path: '' }] },
+        requestFactory: async (options) => {
+            capturedOptions = options;
+            if (options.storageState) throw new Error('bad cookie');
+            return fallbackContext;
+        }
+    });
+    assert.equal(fallback, fallbackContext);
+    assert.deepEqual(capturedOptions, { proxy: { server: 'http://127.0.0.1:8811' } });
 
     // Without a proxy the context is created plain (direct sessions stay functional).
     capturedOptions = null;
@@ -418,7 +456,7 @@ test('server background RPCs use the profile proxy and reuse browser cookies', a
         cookieSource: { cookies: async () => [] },
         requestFactory: async (options) => {
             capturedOptions = options;
-            return { addCookies: async () => {}, dispose: async () => {} };
+            return { dispose: async () => {} };
         }
     });
     assert.deepEqual(capturedOptions, {});
@@ -603,16 +641,16 @@ test('shared rules survive malformed input and reject look-alike hosts', () => {
 
 test('extension API calls cannot hang the toolbar popup forever', async () => {
     const backgroundSource = fs.readFileSync(BACKGROUND_PATH, 'utf8');
+    const popupSource = fs.readFileSync(path.join(EXT_DIR, 'popup.js'), 'utf8');
     assert.match(backgroundSource, /API_CALL_TIMEOUT_MS = 15000/);
     assert.match(backgroundSource, /typeof setTimeout === ['"]function['"]/);
-    const popupSource = fs.readFileSync(path.join(EXT_DIR, 'popup.js'), 'utf8');
     assert.match(popupSource, /API_CALL_TIMEOUT_MS = 15000/);
 
-    // Reproduce a browser API that neither returns a Promise nor invokes the callback.
+    // Callback-style engine whose API never calls back: the watchdog must settle the popup.
     const timers = [];
     let messageListener = null;
     const sandbox = {
-        browser: {
+        chrome: {
             tabs: {
                 onRemoved: { addListener: () => {} },
                 query: () => undefined,
@@ -640,16 +678,14 @@ test('extension API calls cannot hang the toolbar popup forever', async () => {
         Object,
         console
     };
-    sandbox.chrome = sandbox.browser;
     vm.runInNewContext(fs.readFileSync(RULES_PATH, 'utf8'), sandbox);
-    assert.equal(timers.length, 0, 'no timer before any API call');
     vm.runInNewContext(backgroundSource, sandbox);
     assert.equal(timers.length, 0, 'registering listeners must not arm the watchdog');
     assert.ok(typeof messageListener === 'function');
 
     const response = await new Promise((resolve) => {
         messageListener({ action: 'downgradeActiveTab' }, {}, resolve);
-        assert.equal(timers.length, 1, 'a watchdog timer must guard the hanging call');
+        assert.equal(timers.length, 1, 'a watchdog timer must guard the silent call');
         timers[0]();
     });
     assert.equal(response.ok, false);
@@ -745,8 +781,73 @@ test('downgrade retries inside the page when the Node transport is rejected', as
         globalThis.fetch = realFetch;
     }
 
-    // The RPC path must actually call the fallback when the API transport fails.
+    // The RPC path must call the fallback with the *same-origin* URL resolved first.
     const serverSource = fs.readFileSync(SERVER_PATH, 'utf8');
-    assert.match(serverSource, /await executeGoogleQrDowngradeInPage\(qrPage, qrUrl\)/);
+    assert.match(serverSource, /const pageTarget = await resolveGoogleQrBeginUrl\(apiRequest, qrUrl\)/);
+    assert.match(serverSource, /await executeGoogleQrDowngradeInPage\(qrPage, pageTarget\)/);
     assert.match(serverSource, /页内重试/);
+
+    // A g.co short link is cross-origin inside the page (CORS NetworkError): refuse it explicitly.
+    const crossOrigin = await executeGoogleQrDowngradeInPage(
+        { evaluate: async (fn, arg) => fn(arg) },
+        'https://g.co/verify/abc123'
+    );
+    assert.equal(crossOrigin.ok, false);
+    assert.equal(crossOrigin.code, 'cross_origin');
+
+    // ...and resolve it through the proxied API context instead.
+    const { resolveGoogleQrBeginUrl } = await import('../../desktop/server.mjs');
+    const resolvingApi = {
+        get: async () => ({
+            url: () => 'https://accounts.google.com/devicephoneverification/begin?tl=ADG-x',
+            text: async () => ''
+        })
+    };
+    assert.equal(
+        await resolveGoogleQrBeginUrl(resolvingApi, 'https://g.co/verify/abc123'),
+        'https://accounts.google.com/devicephoneverification/begin?tl=ADG-x'
+    );
+    assert.equal(
+        await resolveGoogleQrBeginUrl(resolvingApi, 'https://accounts.google.com/devicephoneverification/begin?tl=1'),
+        'https://accounts.google.com/devicephoneverification/begin?tl=1',
+        'same-origin URLs pass through untouched'
+    );
+    assert.equal(await resolveGoogleQrBeginUrl(null, 'https://g.co/verify/abc123'), null);
+});
+
+test('verification RPC ids alone never spoof the ordinary password / TOTP steps', () => {
+    const batchexecute = (rpcids, sourcePath, extra = '') =>
+        `https://accounts.google.com/v3/signin/_/AccountsSignInUi/data/batchexecute?rpcids=${rpcids}&source-path=${encodeURIComponent(sourcePath)}${extra}`;
+
+    // Ordinary sign-in steps: password, TOTP and phone-recovery pages post to the same host with
+    // verification-looking ids — the UA must stay the native desktop one.
+    for (const rpcid of ['B4hajb', 'QDvE4b', 'w262nb']) {
+        assert.equal(
+            getGoogleVerificationSpoofUa(batchexecute(rpcid, '/v3/signin/challenge/pwd'), 'https://accounts.google.com/v3/signin/challenge/pwd'),
+            null,
+            `${rpcid} on the password step must keep the desktop UA`
+        );
+        assert.equal(
+            getGoogleVerificationSpoofUa(batchexecute(rpcid, '/v3/signin/challenge/totp'), 'https://accounts.google.com/v3/signin/challenge/totp'),
+            null,
+            `${rpcid} on the TOTP step must keep the desktop UA`
+        );
+        // Real verification context still spoofs.
+        assert.equal(
+            getGoogleVerificationSpoofUa(batchexecute(rpcid, '/challenge/iap')),
+            GOOGLE_VERIF_IPAD_MINI_UA,
+            `${rpcid} with an IAP source-path must spoof`
+        );
+    }
+
+    // Extension layers must not resurrect the broad rule behind our back.
+    for (const file of ['background.js', 'popup.js']) {
+        const source = fs.readFileSync(path.join(EXT_DIR, file), 'utf8');
+        assert.equal(
+            /runtimeApi\.(tabs|runtime)\.[A-Za-z]+\([^)]*,\s*cb\)/.test(source),
+            false,
+            `${file} must never pass a trailing callback to browser.* APIs`
+        );
+        assert.match(source, /promiseStyleApi/, `${file} must branch on the engine API style`);
+    }
 });

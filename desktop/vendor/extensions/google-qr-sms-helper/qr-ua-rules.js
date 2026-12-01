@@ -140,15 +140,6 @@
         // 4. Subresources of the QR page keep the desktop UA unless they are the downgrade itself.
         if (refLower.indexOf('/qrcode') !== -1 && !isDowngradeTarget) return null;
 
-        const rpcIds = searchParam(urlObj, 'rpcids');
-        let isVerificationRpc = false;
-        for (let i = 0; i < VERIFICATION_RPC_IDS.length; i += 1) {
-            if (rpcIds.indexOf(VERIFICATION_RPC_IDS[i]) !== -1) {
-                isVerificationRpc = true;
-                break;
-            }
-        }
-
         let sourcePath = '';
         try {
             sourcePath = lower(decodeURIComponent(searchParam(urlObj, 'source-path')));
@@ -156,6 +147,21 @@
             sourcePath = lower(searchParam(urlObj, 'source-path'));
         }
         const isIapSource = sourcePath.indexOf(IAP_PATH_FRAGMENT) !== -1 && sourcePath.indexOf('/qrcode') === -1;
+
+        // The same RPC ids also fire on the ordinary password / TOTP steps, so the id alone must
+        // never force a UA swap: require explicit evidence that this really is the verification
+        // challenge (idv_xdevice flag, downgraded tab/page, IAP or upleveling path, IAP source-path).
+        const rpcIds = searchParam(urlObj, 'rpcids');
+        let rpcIdMatched = false;
+        for (let i = 0; i < VERIFICATION_RPC_IDS.length; i += 1) {
+            if (rpcIds.indexOf(VERIFICATION_RPC_IDS[i]) !== -1) {
+                rpcIdMatched = true;
+                break;
+            }
+        }
+        const isVerificationRpc = Boolean(
+            rpcIdMatched && (idvXdeviceInUrl || idvXdeviceInReferer || isDowngradedTab || isIapPath || isUplevelingPath || isIapSource)
+        );
 
         const isSmsVerificationFlow = Boolean(
             isUplevelingDowngraded ||
