@@ -9,6 +9,7 @@ import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http2 from 'node:http2';
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
@@ -178,7 +179,7 @@ export const DEFAULT_NETWORK_CONFIG = {
     dns_custom_servers: '',          // e.g. https://dns.private.example/dns-query or 203.0.113.53:853#dns.private.example
     dns_custom_ca_file: '',          // optional absolute PEM path for private CA verification
     dns_split_rules: '',
-    egress: 'prefer_v4',             // 'v4' | 'v6' | 'prefer_v4' | 'prefer_v6'
+    egress: 'v4',                    // 'v4' | 'v6' | 'prefer_v4' | 'prefer_v6'
     tcp2udp_enable: true
 };
 
@@ -1335,43 +1336,314 @@ async function startTcp2UdpBridge(socksHost, socksPort) {
     };
 }
 
-async function startCustomCaDohBridge({ identityPath, customCaFile, endpoints, proxy, resolvedProxyHost }) {
-    const identityPem = fs.readFileSync(identityPath, 'utf8');
-    const customCaPem = customCaFile && fs.existsSync(customCaFile)
-        ? fs.readFileSync(customCaFile, 'utf8')
-        : undefined;
-    const tunnels = [];
-    const targets = [];
+const PERSISTENT_DOH_QUERY_TIMEOUT_MS = 8000;
+const PERSISTENT_DOH_HEDGE_DELAY_MS = 1200;
+const PERSISTENT_DOH_PING_INTERVAL_MS = 25000;
+const PERSISTENT_DOH_MIN_POSITIVE_TTL_SEC = 30;
+const PERSISTENT_DOH_MAX_POSITIVE_TTL_SEC = 600;
+const PERSISTENT_DOH_STALE_GRACE_SEC = 300;
+const PERSISTENT_DOH_MIN_NEGATIVE_TTL_SEC = 15;
+const PERSISTENT_DOH_MAX_NEGATIVE_TTL_SEC = 60;
+const PERSISTENT_DOH_MAX_CACHE_ENTRIES = 512;
 
-    try {
-        for (const ep of endpoints) {
-            if (ep.kind !== 'doh') continue;
-            if (proxy) {
-                const tunnel = await startProxyUplinkTunnel(proxy, resolvedProxyHost, ep.host, ep.port);
-                tunnels.push(tunnel);
-                targets.push({ ep, connectHost: '127.0.0.1', connectPort: tunnel.port });
-            } else {
-                const ip = net.isIP(ep.host) ? ep.host : await resolveProxyBootstrapIp(ep.host);
-                targets.push({ ep, connectHost: ip, connectPort: ep.port });
-            }
+export function parseDnsQuestionKey(wire) {
+    if (!Buffer.isBuffer(wire) || wire.length < 17) return null;
+    const txid = wire.readUInt16BE(0);
+    const qdcount = wire.readUInt16BE(4);
+    if (qdcount !== 1) return null;
+    let off = 12;
+    const labels = [];
+    while (off < wire.length) {
+        const len = wire[off];
+        if (len === 0) {
+            off += 1;
+            break;
         }
-        if (targets.length === 0) throw new Error('No HTTPS DoH endpoints for Node DoH bridge');
+        if ((len & 0xc0) !== 0 || off + 1 + len > wire.length) return null;
+        labels.push(wire.subarray(off + 1, off + 1 + len).toString('ascii').toLowerCase());
+        off += 1 + len;
+        if (labels.length > 128) return null;
+    }
+    if (off + 4 > wire.length) return null;
+    const qtype = wire.readUInt16BE(off);
+    const qclass = wire.readUInt16BE(off + 2);
+    const qname = labels.join('.');
+    return {
+        txid,
+        qname,
+        qtype,
+        qclass,
+        key: `${qname}\0${qtype}\0${qclass}`
+    };
+}
 
-        const queryOne = (t, wire) => new Promise((resolve, reject) => {
-            const u = new URL(t.ep.url);
-            const isIpSni = net.isIP(t.ep.sni) !== 0;
+function skipDnsName(buf, startOff) {
+    let off = startOff;
+    let steps = 0;
+    while (off < buf.length && steps < 128) {
+        steps += 1;
+        const len = buf[off];
+        if (len === 0) return off + 1;
+        if ((len & 0xc0) === 0xc0) {
+            return off + 2 <= buf.length ? off + 2 : -1;
+        }
+        if ((len & 0xc0) !== 0) return -1;
+        off += 1 + len;
+    }
+    return -1;
+}
+
+export function parseDnsReplyMeta(reply) {
+    if (!Buffer.isBuffer(reply) || reply.length < 12) return null;
+    const flags = reply.readUInt16BE(2);
+    const qr = (flags & 0x8000) !== 0;
+    if (!qr) return null;
+    const tc = (flags & 0x0200) !== 0;
+    const rcode = flags & 0x0f;
+    const qdcount = reply.readUInt16BE(4);
+    const ancount = reply.readUInt16BE(6);
+    const nscount = reply.readUInt16BE(8);
+
+    let off = 12;
+    for (let i = 0; i < qdcount; i += 1) {
+        off = skipDnsName(reply, off);
+        if (off < 0 || off + 4 > reply.length) return { qr, tc, rcode, ancount, nscount, minTtlSec: null };
+        off += 4;
+    }
+
+    let minAnswerTtl = null;
+    for (let i = 0; i < ancount; i += 1) {
+        off = skipDnsName(reply, off);
+        if (off < 0 || off + 10 > reply.length) break;
+        const ttl = reply.readUInt32BE(off + 4);
+        const rdlen = reply.readUInt16BE(off + 8);
+        off += 10 + rdlen;
+        if (off > reply.length) break;
+        if (minAnswerTtl === null || ttl < minAnswerTtl) minAnswerTtl = ttl;
+    }
+
+    let minAuthTtl = null;
+    if (ancount === 0) {
+        for (let i = 0; i < nscount; i += 1) {
+            off = skipDnsName(reply, off);
+            if (off < 0 || off + 10 > reply.length) break;
+            const ttl = reply.readUInt32BE(off + 4);
+            const rdlen = reply.readUInt16BE(off + 8);
+            off += 10 + rdlen;
+            if (off > reply.length) break;
+            if (minAuthTtl === null || ttl < minAuthTtl) minAuthTtl = ttl;
+        }
+    }
+
+    return {
+        qr,
+        tc,
+        rcode,
+        ancount,
+        nscount,
+        minTtlSec: ancount > 0 ? minAnswerTtl : minAuthTtl
+    };
+}
+
+function rewriteDnsTxid(reply, txid) {
+    const out = Buffer.from(reply);
+    if (out.length >= 2) out.writeUInt16BE(txid & 0xffff, 0);
+    return out;
+}
+
+function buildDnsServfail(wire) {
+    const sf = Buffer.from(wire);
+    if (sf.length >= 12) {
+        sf[2] = (sf[2] | 0x80) & ~0x02;
+        sf[3] = (sf[3] & 0xf0) | 0x02;
+        sf.writeUInt16BE(0, 6);
+        sf.writeUInt16BE(0, 8);
+        sf.writeUInt16BE(0, 10);
+    }
+    return sf;
+}
+
+function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, customCaPem }) {
+    let closed = false;
+    let h2Session = null;
+    let h2ConnectPromise = null;
+    let forceHttp1 = false;
+    let h1Tunnel = null;
+    let h1TunnelPromise = null;
+    let h1Agent = null;
+    let dotSock = null;
+    let dotConnectPromise = null;
+    let dotRxBuf = Buffer.alloc(0);
+    let dotNextTxid = 1;
+    const dotPending = new Map();
+    let consecutiveFailures = 0;
+    let unhealthyUntil = 0;
+    let lastUsedMs = 0;
+    const isIpSni = net.isIP(ep.sni) !== 0;
+
+    const parsedDohUrl = ep.kind === 'doh' ? new URL(ep.url) : null;
+    const dohPath = parsedDohUrl ? `${parsedDohUrl.pathname}${parsedDohUrl.search || ''}` : '/dns-query';
+
+    const dropH2 = (target) => {
+        if (target && h2Session !== target) return;
+        const s = h2Session;
+        h2Session = null;
+        if (s) {
+            try { s.destroy(); } catch { /* ignore */ }
+        }
+    };
+
+    const failAllDotPending = (err) => {
+        for (const [id, entry] of dotPending.entries()) {
+            dotPending.delete(id);
+            clearTimeout(entry.timer);
+            entry.reject(err);
+        }
+    };
+
+    const dropDot = (target, err = new Error('DoT upstream socket closed')) => {
+        if (target && dotSock !== target) return;
+        const s = dotSock;
+        dotSock = null;
+        dotRxBuf = Buffer.alloc(0);
+        if (s) {
+            try { s.destroy(); } catch { /* ignore */ }
+        }
+        failAllDotPending(err);
+    };
+
+    const pingTimer = ep.kind === 'doh'
+        ? setInterval(() => {
+            if (closed || !h2Session || h2Session.closed || h2Session.destroyed) return;
+            const sess = h2Session;
+            let pingDone = false;
+            const t = setTimeout(() => {
+                if (!pingDone) {
+                    pingDone = true;
+                    dropH2(sess);
+                }
+            }, 5000);
+            t.unref?.();
+            try {
+                sess.ping((err) => {
+                    if (pingDone) return;
+                    pingDone = true;
+                    clearTimeout(t);
+                    if (err) dropH2(sess);
+                });
+            } catch {
+                if (!pingDone) {
+                    pingDone = true;
+                    clearTimeout(t);
+                }
+                dropH2(sess);
+            }
+        }, PERSISTENT_DOH_PING_INTERVAL_MS)
+        : null;
+    pingTimer?.unref?.();
+
+    const dialVerifiedTlsThroughProxy = async (alpnProtocols, timeoutMs = 8000) => {
+        const proxySock = await dialTargetThroughProxy(proxy, resolvedProxyHost, ep.host, ep.port, timeoutMs);
+        proxySock.on('error', () => {});
+        proxySock.setNoDelay?.(true);
+        proxySock.setKeepAlive?.(true, 15000);
+        if (proxySock.__rxBuf?.length) {
+            proxySock.unshift(proxySock.__rxBuf);
+            proxySock.__rxBuf = Buffer.alloc(0);
+        }
+        const tlsSock = tls.connect({
+            socket: proxySock,
+            servername: isIpSni ? undefined : ep.sni,
+            checkServerIdentity: (_host, cert) => tls.checkServerIdentity(ep.sni, cert),
+            ALPNProtocols: alpnProtocols,
+            ...(customCaPem ? { ca: customCaPem } : {}),
+            rejectUnauthorized: true
+        });
+        tlsSock.on('error', () => {});
+        tlsSock.setNoDelay?.(true);
+        await new Promise((resolve, reject) => {
+            let settled = false;
+            const finish = (err) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                tlsSock.off('secureConnect', onConnect);
+                tlsSock.off('error', onErr);
+                tlsSock.off('close', onClose);
+                if (err) {
+                    try { tlsSock.destroy(); } catch { /* ignore */ }
+                    try { proxySock.destroy(); } catch { /* ignore */ }
+                    reject(err);
+                } else {
+                    resolve();
+                }
+            };
+            const timer = setTimeout(() => finish(new Error(`TLS handshake timeout for ${ep.sni}`)), timeoutMs);
+            const onConnect = () => finish(null);
+            const onErr = (err) => finish(err);
+            const onClose = () => finish(new Error(`TLS socket closed during handshake for ${ep.sni}`));
+            tlsSock.once('secureConnect', onConnect);
+            tlsSock.once('error', onErr);
+            tlsSock.once('close', onClose);
+        });
+        if (closed) {
+            try { tlsSock.destroy(); } catch { /* ignore */ }
+            throw new Error('DNS client closed');
+        }
+        return tlsSock;
+    };
+
+    const ensureH1Pool = async () => {
+        if (h1Tunnel && h1Agent) return { tunnel: h1Tunnel, agent: h1Agent };
+        if (h1TunnelPromise) return h1TunnelPromise;
+        h1TunnelPromise = (async () => {
+            const tunnel = await startProxyUplinkTunnel(proxy, resolvedProxyHost, ep.host, ep.port);
+            if (closed) {
+                try { tunnel.close(); } catch { /* ignore */ }
+                throw new Error('DNS client closed');
+            }
+            const agent = new https.Agent({
+                keepAlive: true,
+                keepAliveMsecs: 20000,
+                maxSockets: 6,
+                scheduling: 'lifo',
+                servername: isIpSni ? undefined : ep.sni,
+                checkServerIdentity: (_host, cert) => tls.checkServerIdentity(ep.sni, cert),
+                ...(customCaPem ? { ca: customCaPem } : {}),
+                rejectUnauthorized: true
+            });
+            h1Tunnel = tunnel;
+            h1Agent = agent;
+            return { tunnel, agent };
+        })().finally(() => {
+            h1TunnelPromise = null;
+        });
+        return h1TunnelPromise;
+    };
+
+    const queryViaH1 = async (wire, timeoutMs) => {
+        const { tunnel, agent } = await ensureH1Pool();
+        return await new Promise((resolve, reject) => {
+            let settled = false;
+            const finish = (err, val) => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                if (err) reject(err);
+                else resolve(val);
+            };
             const req = https.request({
-                host: t.connectHost,
-                port: t.connectPort,
-                path: `${u.pathname}${u.search || ''}`,
+                host: '127.0.0.1',
+                port: tunnel.port,
+                path: dohPath,
                 method: 'POST',
-                servername: isIpSni ? undefined : t.ep.sni,
-                checkServerIdentity: (_host, cert) => tls.checkServerIdentity(t.ep.sni, cert),
+                servername: isIpSni ? undefined : ep.sni,
+                checkServerIdentity: (_host, cert) => tls.checkServerIdentity(ep.sni, cert),
                 ...(customCaPem ? { ca: customCaPem } : {}),
                 rejectUnauthorized: true,
-                timeout: 5500,
+                agent,
                 headers: {
-                    'Host': u.host,
+                    'Host': parsedDohUrl.host,
                     'Content-Type': 'application/dns-message',
                     'Accept': 'application/dns-message',
                     'Content-Length': wire.length
@@ -1385,109 +1657,712 @@ async function startCustomCaDohBridge({ identityPath, customCaFile, endpoints, p
                 });
                 res.on('end', () => {
                     if (res.statusCode !== 200) {
-                        reject(new Error(`Custom DoH HTTP ${res.statusCode}`));
+                        finish(new Error(`DoH H1 HTTP ${res.statusCode}`));
                         return;
                     }
-                    resolve(Buffer.concat(chunks));
+                    const body = Buffer.concat(chunks);
+                    if (body.length < 12) {
+                        finish(new Error('DoH H1 short DNS reply'));
+                        return;
+                    }
+                    lastUsedMs = Date.now();
+                    finish(null, body);
                 });
+                res.on('error', (err) => finish(err));
             });
-            req.on('timeout', () => req.destroy(new Error('Custom DoH query timeout')));
-            req.on('error', reject);
+            const timer = setTimeout(() => {
+                try { req.destroy(new Error('DoH H1 query timeout')); } catch { /* ignore */ }
+                finish(new Error('DoH H1 query timeout'));
+            }, timeoutMs);
+            req.on('error', (err) => finish(err));
             req.end(wire);
         });
+    };
 
-        const queryAny = async (wire) => {
-            let lastErr = null;
-            for (const t of targets) {
-                try {
-                    return await queryOne(t, wire);
-                } catch (err) {
-                    lastErr = err;
-                }
+    const ensureH2Session = async (timeoutMs = 8000) => {
+        if (forceHttp1) return { session: null, reused: false, useH1: true };
+        if (h2Session && !h2Session.closed && !h2Session.destroyed) {
+            return { session: h2Session, reused: true, useH1: false };
+        }
+        if (h2ConnectPromise) {
+            const sess = await h2ConnectPromise;
+            if (forceHttp1 || !sess) return { session: null, reused: false, useH1: true };
+            return { session: sess, reused: false, useH1: false };
+        }
+        h2ConnectPromise = (async () => {
+            const tlsSock = await dialVerifiedTlsThroughProxy(['h2', 'http/1.1'], timeoutMs);
+            if (tlsSock.alpnProtocol !== 'h2') {
+                forceHttp1 = true;
+                try { tlsSock.destroy(); } catch { /* ignore */ }
+                await ensureH1Pool();
+                return null;
             }
-            throw lastErr || new Error('All custom DoH upstreams failed');
-        };
+            const sess = http2.connect(parsedDohUrl.origin, {
+                createConnection: () => tlsSock
+            });
+            sess.on('error', () => dropH2(sess));
+            sess.on('close', () => dropH2(sess));
+            sess.on('goaway', () => dropH2(sess));
+            if (closed) {
+                try { sess.destroy(); } catch { /* ignore */ }
+                throw new Error('DNS client closed');
+            }
+            h2Session = sess;
+            lastUsedMs = Date.now();
+            return sess;
+        })().finally(() => {
+            h2ConnectPromise = null;
+        });
+        const sess = await h2ConnectPromise;
+        if (forceHttp1 || !sess) return { session: null, reused: false, useH1: true };
+        return { session: sess, reused: false, useH1: false };
+    };
 
-        const activeSockets = new Set();
-        const server = tls.createServer({
-            key: identityPem,
-            cert: identityPem,
-            minVersion: 'TLSv1.2'
-        }, (sock) => {
-            activeSockets.add(sock);
-            sock.setNoDelay(true);
-            let buf = Buffer.alloc(0);
-            let closed = false;
-            const cleanup = () => {
-                if (closed) return;
-                closed = true;
-                activeSockets.delete(sock);
-                try { sock.destroy(); } catch { /* ignore */ }
-            };
-            sock.on('error', cleanup);
-            sock.on('close', cleanup);
-            sock.on('data', (chunk) => {
-                if (buf.length + chunk.length > 131072) { cleanup(); return; }
-                buf = Buffer.concat([buf, chunk]);
-                while (buf.length >= 2) {
-                    const msgLen = buf.readUInt16BE(0);
-                    if (msgLen < 12 || msgLen > 65535) { cleanup(); return; }
-                    if (buf.length < 2 + msgLen) break;
-                    const wire = Buffer.from(buf.subarray(2, 2 + msgLen));
-                    buf = buf.subarray(2 + msgLen);
-                    queryAny(wire)
-                        .then((reply) => {
-                            if (closed || sock.destroyed) return;
-                            const hdr = Buffer.allocUnsafe(2);
-                            hdr.writeUInt16BE(reply.length, 0);
-                            sock.write(Buffer.concat([hdr, reply]));
-                        })
-                        .catch(() => {
-                            if (closed || sock.destroyed) return;
-                            const sf = Buffer.from(wire);
-                            if (sf.length >= 12) {
-                                sf[2] = (sf[2] | 0x80) & ~0x02;
-                                sf[3] = (sf[3] & 0xf0) | 0x02;
-                                sf.writeUInt16BE(0, 6);
-                                sf.writeUInt16BE(0, 8);
-                                sf.writeUInt16BE(0, 10);
-                                const hdr = Buffer.allocUnsafe(2);
-                                hdr.writeUInt16BE(sf.length, 0);
-                                sock.write(Buffer.concat([hdr, sf]));
-                            }
-                        });
+    const runH2Request = (sess, wire, timeoutMs) => new Promise((resolve, reject) => {
+        if (!sess || sess.closed || sess.destroyed) {
+            reject(new Error('DoH H2 session closed'));
+            return;
+        }
+        let settled = false;
+        let req = null;
+        const finish = (err, val) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (err) reject(err);
+            else resolve(val);
+        };
+        const timer = setTimeout(() => {
+            try { req?.close(http2.constants.NGHTTP2_CANCEL); } catch { /* ignore */ }
+            finish(new Error('DoH H2 query timeout'));
+        }, timeoutMs);
+        try {
+            req = sess.request({
+                ':method': 'POST',
+                ':path': dohPath,
+                'content-type': 'application/dns-message',
+                'accept': 'application/dns-message',
+                'content-length': String(wire.length)
+            });
+        } catch (err) {
+            finish(err);
+            return;
+        }
+        let status = 0;
+        const chunks = [];
+        let total = 0;
+        req.on('response', (headers) => {
+            status = Number(headers[':status'] || 0);
+        });
+        req.on('data', (c) => {
+            total += c.length;
+            if (total <= 65535) chunks.push(c);
+        });
+        req.on('end', () => {
+            if (status !== 200) {
+                finish(new Error(`DoH H2 HTTP ${status || 'unknown'}`));
+                return;
+            }
+            const body = Buffer.concat(chunks);
+            if (body.length < 12) {
+                finish(new Error('DoH H2 short DNS reply'));
+                return;
+            }
+            lastUsedMs = Date.now();
+            finish(null, body);
+        });
+        req.on('error', (err) => finish(err));
+        req.on('close', () => {
+            if (!settled) finish(new Error('DoH H2 stream closed before response'));
+        });
+        req.end(wire);
+    });
+
+    const ensureDotSocket = async (timeoutMs = 8000) => {
+        if (dotSock && !dotSock.destroyed && dotSock.writable) {
+            return { sock: dotSock, reused: true };
+        }
+        if (dotConnectPromise) {
+            const s = await dotConnectPromise;
+            return { sock: s, reused: false };
+        }
+        dotConnectPromise = (async () => {
+            const tlsSock = await dialVerifiedTlsThroughProxy(['dot'], timeoutMs);
+            dotSock = tlsSock;
+            dotRxBuf = Buffer.alloc(0);
+            lastUsedMs = Date.now();
+            tlsSock.on('data', (chunk) => {
+                if (dotSock !== tlsSock) return;
+                if (dotRxBuf.length + chunk.length > 262144) {
+                    dropDot(tlsSock, new Error('DoT receive buffer overflow'));
+                    return;
+                }
+                dotRxBuf = Buffer.concat([dotRxBuf, chunk]);
+                while (dotRxBuf.length >= 2) {
+                    const msgLen = dotRxBuf.readUInt16BE(0);
+                    if (msgLen < 12 || msgLen > 65535) {
+                        dropDot(tlsSock, new Error('DoT invalid frame length'));
+                        return;
+                    }
+                    if (dotRxBuf.length < 2 + msgLen) break;
+                    const msg = Buffer.from(dotRxBuf.subarray(2, 2 + msgLen));
+                    dotRxBuf = dotRxBuf.subarray(2 + msgLen);
+                    const replyTxid = msg.readUInt16BE(0);
+                    const entry = dotPending.get(replyTxid);
+                    if (entry) {
+                        dotPending.delete(replyTxid);
+                        clearTimeout(entry.timer);
+                        lastUsedMs = Date.now();
+                        entry.resolve(rewriteDnsTxid(msg, entry.origTxid));
+                    }
                 }
             });
+            tlsSock.on('error', (err) => dropDot(tlsSock, err));
+            tlsSock.on('close', () => dropDot(tlsSock, new Error('DoT socket closed')));
+            return tlsSock;
+        })().finally(() => {
+            dotConnectPromise = null;
         });
+        const s = await dotConnectPromise;
+        return { sock: s, reused: false };
+    };
 
+    const runDotRequest = (sock, wire, timeoutMs) => new Promise((resolve, reject) => {
+        if (!sock || sock.destroyed || !sock.writable) {
+            reject(new Error('DoT socket not writable'));
+            return;
+        }
+        const origTxid = wire.readUInt16BE(0);
+        let upTxid = 0;
+        for (let tries = 0; tries < 256; tries += 1) {
+            dotNextTxid = (dotNextTxid % 65535) + 1;
+            if (!dotPending.has(dotNextTxid)) {
+                upTxid = dotNextTxid;
+                break;
+            }
+        }
+        if (!upTxid) {
+            reject(new Error('DoT TXID pool exhausted'));
+            return;
+        }
+        const framed = Buffer.allocUnsafe(2 + wire.length);
+        framed.writeUInt16BE(wire.length, 0);
+        wire.copy(framed, 2);
+        framed.writeUInt16BE(upTxid, 2);
+
+        const timer = setTimeout(() => {
+            dotPending.delete(upTxid);
+            reject(new Error('DoT query timeout'));
+        }, timeoutMs);
+        dotPending.set(upTxid, { origTxid, resolve, reject, timer });
+        try {
+            sock.write(framed);
+        } catch (err) {
+            dotPending.delete(upTxid);
+            clearTimeout(timer);
+            reject(err);
+        }
+    });
+
+    const query = async (wire, timeoutMs = PERSISTENT_DOH_QUERY_TIMEOUT_MS) => {
+        if (closed) throw new Error('DNS client closed');
+        const startedAt = Date.now();
+        try {
+            let reply;
+            if (ep.kind === 'doh') {
+                const { session, reused, useH1 } = await ensureH2Session(timeoutMs);
+                if (useH1) {
+                    const rem = Math.max(1500, timeoutMs - (Date.now() - startedAt));
+                    reply = await queryViaH1(wire, rem);
+                } else {
+                    const rem = Math.max(1500, timeoutMs - (Date.now() - startedAt));
+                    try {
+                        reply = await runH2Request(session, wire, rem);
+                    } catch (err) {
+                        dropH2(session);
+                        const retryRem = timeoutMs - (Date.now() - startedAt);
+                        if (!reused || retryRem < 1800) throw err;
+                        const fresh = await ensureH2Session(retryRem);
+                        const rem2 = Math.max(1500, timeoutMs - (Date.now() - startedAt));
+                        reply = fresh.useH1
+                            ? await queryViaH1(wire, rem2)
+                            : await runH2Request(fresh.session, wire, rem2);
+                    }
+                }
+            } else {
+                const { sock, reused } = await ensureDotSocket(timeoutMs);
+                const rem = Math.max(1500, timeoutMs - (Date.now() - startedAt));
+                try {
+                    reply = await runDotRequest(sock, wire, rem);
+                } catch (err) {
+                    dropDot(sock, err);
+                    const retryRem = timeoutMs - (Date.now() - startedAt);
+                    if (!reused || retryRem < 1800) throw err;
+                    const fresh = await ensureDotSocket(retryRem);
+                    const rem2 = Math.max(1500, timeoutMs - (Date.now() - startedAt));
+                    reply = await runDotRequest(fresh.sock, wire, rem2);
+                }
+            }
+            const meta = parseDnsReplyMeta(reply);
+            if (!meta || (meta.rcode !== 0 && meta.rcode !== 3)) {
+                throw new Error(`DNS upstream returned RCODE ${meta ? meta.rcode : 'invalid'}`);
+            }
+            consecutiveFailures = 0;
+            unhealthyUntil = 0;
+            return reply;
+        } catch (err) {
+            consecutiveFailures += 1;
+            if (consecutiveFailures >= 2) {
+                unhealthyUntil = Date.now() + Math.min(30000, 4000 * consecutiveFailures);
+            }
+            throw err;
+        }
+    };
+
+    const warm = async () => {
+        if (closed) return;
+        try {
+            if (ep.kind === 'doh') {
+                await ensureH2Session(8000);
+            } else {
+                await ensureDotSocket(8000);
+            }
+        } catch {
+            // Non-blocking warmup; failures are handled cleanly on live queries
+        }
+    };
+
+    const close = () => {
+        if (closed) return;
+        closed = true;
+        if (pingTimer) clearInterval(pingTimer);
+        dropH2();
+        dropDot(null, new Error('DNS client closed'));
+        try { h1Agent?.destroy(); } catch { /* ignore */ }
+        try { h1Tunnel?.close(); } catch { /* ignore */ }
+        h1Agent = null;
+        h1Tunnel = null;
+    };
+
+    return {
+        ep,
+        query,
+        warm,
+        close,
+        isHealthy: () => Date.now() >= unhealthyUntil,
+        getStats: () => ({ consecutiveFailures, unhealthyUntil, lastUsedMs, forceHttp1 })
+    };
+}
+
+/**
+ * High-performance persistent proxy-tunnelled encrypted DNS stack (HTTP/2 multiplexed DoH
+ * with HTTP/1.1 Keep-Alive fallback + persistent DoT, non-blocking warmup, in-flight
+ * deduplication, hedged failover, and stale-while-revalidate caching).
+ *
+ * Strictly fail-closed: every upstream DNS query travels over `dialTargetThroughProxy`
+ * through the profile's own proxy exit with full TLS certificate verification.
+ * Exposes both a verified local RFC 7858 DoT listener (`dotBridgePort`) for `libnetd_dot`
+ * and a verified local RFC 8484 HTTPS DoH listener (`dohPort` / `dohUrl`).
+ */
+export async function startPersistentProxyEncryptedDnsStack({
+    identityPath,
+    caPath,
+    customCaFile = '',
+    endpoints,
+    proxy,
+    resolvedProxyHost,
+    requireUpfrontProbe = false,
+    queryTimeoutMs = PERSISTENT_DOH_QUERY_TIMEOUT_MS,
+    hedgeDelayMs = PERSISTENT_DOH_HEDGE_DELAY_MS
+}) {
+    if (!proxy) {
+        throw new Error('Fail-closed: persistent proxy encrypted DNS stack requires an active upstream proxy');
+    }
+    if (!Array.isArray(endpoints) || endpoints.length === 0) {
+        throw new Error('No valid encrypted DNS endpoints configured');
+    }
+
+    if (requireUpfrontProbe) {
+        let reachable = false;
+        let lastDialErr = null;
+        for (const ep of endpoints) {
+            try {
+                const probeSock = await dialTargetThroughProxy(proxy, resolvedProxyHost, ep.host, ep.port, 4500);
+                try { probeSock.destroy(); } catch { /* ignore */ }
+                reachable = true;
+                break;
+            } catch (err) {
+                lastDialErr = err;
+            }
+        }
+        if (!reachable) {
+            throw new Error(`Proxy tunnel dial to encrypted DNS upstream failed (${lastDialErr?.message || 'unreachable'})`);
+        }
+    }
+
+    const identityPem = fs.readFileSync(identityPath, 'utf8');
+    const customCaPem = customCaFile && fs.existsSync(customCaFile)
+        ? fs.readFileSync(customCaFile, 'utf8')
+        : undefined;
+
+    const clients = endpoints.map((ep) => createProxyTunnelledUpstreamClient(ep, {
+        proxy,
+        resolvedProxyHost,
+        customCaPem
+    }));
+
+    const cache = new Map();
+    const inFlight = new Map();
+    let closed = false;
+
+    const cachePut = (key, reply) => {
+        const meta = parseDnsReplyMeta(reply);
+        if (!meta || meta.tc || (meta.rcode !== 0 && meta.rcode !== 3)) return;
+        const now = Date.now();
+        const isPositive = meta.rcode === 0 && meta.ancount > 0;
+        const rawTtl = Number.isFinite(meta.minTtlSec) ? meta.minTtlSec : (isPositive ? 60 : 30);
+        const ttlSec = isPositive
+            ? Math.max(PERSISTENT_DOH_MIN_POSITIVE_TTL_SEC, Math.min(PERSISTENT_DOH_MAX_POSITIVE_TTL_SEC, rawTtl))
+            : Math.max(PERSISTENT_DOH_MIN_NEGATIVE_TTL_SEC, Math.min(PERSISTENT_DOH_MAX_NEGATIVE_TTL_SEC, rawTtl));
+        const freshUntil = now + ttlSec * 1000;
+        const staleUntil = isPositive ? freshUntil + PERSISTENT_DOH_STALE_GRACE_SEC * 1000 : freshUntil;
+
+        if (cache.has(key)) cache.delete(key);
+        cache.set(key, { reply: Buffer.from(reply), freshUntil, staleUntil });
+        while (cache.size > PERSISTENT_DOH_MAX_CACHE_ENTRIES) {
+            const oldestKey = cache.keys().next().value;
+            if (oldestKey === undefined) break;
+            cache.delete(oldestKey);
+        }
+    };
+
+    const queryUpstreamsHedged = async (wire) => {
+        const ordered = [
+            ...clients.filter((c) => c.isHealthy()),
+            ...clients.filter((c) => !c.isHealthy())
+        ];
+        if (ordered.length === 1) {
+            return await ordered[0].query(wire, queryTimeoutMs);
+        }
+
+        const primary = ordered[0];
+        const secondary = ordered[1];
+        let hedgeTimer = null;
+        let primaryErr = null;
+        let secondaryErr = null;
+        let settled = false;
+
+        try {
+            return await new Promise((resolve, reject) => {
+                let pendingCount = 1;
+                let secondaryStarted = false;
+
+                const maybeRejectAll = () => {
+                    if (settled) return;
+                    if (pendingCount === 0 && secondaryStarted) {
+                        settled = true;
+                        clearTimeout(hedgeTimer);
+                        reject(secondaryErr || primaryErr || new Error('All hedged DNS upstreams failed'));
+                    }
+                };
+
+                const startSecondary = () => {
+                    if (settled || secondaryStarted) return;
+                    secondaryStarted = true;
+                    pendingCount += 1;
+                    secondary.query(wire, queryTimeoutMs)
+                        .then((reply) => {
+                            if (settled) return;
+                            settled = true;
+                            clearTimeout(hedgeTimer);
+                            resolve(reply);
+                        })
+                        .catch((err) => {
+                            secondaryErr = err;
+                            pendingCount -= 1;
+                            maybeRejectAll();
+                        });
+                };
+
+                hedgeTimer = setTimeout(startSecondary, hedgeDelayMs);
+                hedgeTimer.unref?.();
+
+                primary.query(wire, queryTimeoutMs)
+                    .then((reply) => {
+                        if (settled) return;
+                        settled = true;
+                        clearTimeout(hedgeTimer);
+                        resolve(reply);
+                    })
+                    .catch((err) => {
+                        primaryErr = err;
+                        pendingCount -= 1;
+                        clearTimeout(hedgeTimer);
+                        if (!secondaryStarted) {
+                            startSecondary();
+                        } else {
+                            maybeRejectAll();
+                        }
+                    });
+            });
+        } catch (err) {
+            let lastErr = err;
+            for (let i = 2; i < ordered.length; i += 1) {
+                try {
+                    return await ordered[i].query(wire, queryTimeoutMs);
+                } catch (e) {
+                    lastErr = e;
+                }
+            }
+            throw lastErr;
+        }
+    };
+
+    const resolveUncached = (key, wire) => {
+        if (key && inFlight.has(key)) {
+            return inFlight.get(key);
+        }
+        const promise = queryUpstreamsHedged(wire)
+            .then((reply) => {
+                if (key && !closed) cachePut(key, reply);
+                return reply;
+            })
+            .finally(() => {
+                if (key) inFlight.delete(key);
+            });
+        if (key) inFlight.set(key, promise);
+        return promise;
+    };
+
+    const resolveWire = async (wire) => {
+        if (closed) throw new Error('Persistent proxy DNS stack closed');
+        const parsed = parseDnsQuestionKey(wire);
+        if (!parsed) {
+            return await queryUpstreamsHedged(wire);
+        }
+        const now = Date.now();
+        const cached = cache.get(parsed.key);
+        if (cached) {
+            if (now < cached.freshUntil) {
+                return rewriteDnsTxid(cached.reply, parsed.txid);
+            }
+            if (now < cached.staleUntil) {
+                // Stale-while-revalidate: serve instantly and refresh in background
+                void resolveUncached(parsed.key, Buffer.from(wire)).catch(() => {});
+                return rewriteDnsTxid(cached.reply, parsed.txid);
+            }
+            cache.delete(parsed.key);
+        }
+        const reply = await resolveUncached(parsed.key, wire);
+        return rewriteDnsTxid(reply, parsed.txid);
+    };
+
+    // 1. Local RFC 7858 DoT listener for `libnetd_dot` (strictly 127.0.0.1, verified private CA)
+    const activeDotSockets = new Set();
+    const dotServer = tls.createServer({
+        key: identityPem,
+        cert: identityPem,
+        minVersion: 'TLSv1.2'
+    }, (sock) => {
+        activeDotSockets.add(sock);
+        sock.setNoDelay(true);
+        let buf = Buffer.alloc(0);
+        let sockClosed = false;
+        const cleanup = () => {
+            if (sockClosed) return;
+            sockClosed = true;
+            activeDotSockets.delete(sock);
+            try { sock.destroy(); } catch { /* ignore */ }
+        };
+        sock.on('error', cleanup);
+        sock.on('close', cleanup);
+        sock.on('data', (chunk) => {
+            if (buf.length + chunk.length > 131072) {
+                cleanup();
+                return;
+            }
+            buf = Buffer.concat([buf, chunk]);
+            while (buf.length >= 2) {
+                const msgLen = buf.readUInt16BE(0);
+                if (msgLen < 12 || msgLen > 65535) {
+                    cleanup();
+                    return;
+                }
+                if (buf.length < 2 + msgLen) break;
+                const wire = Buffer.from(buf.subarray(2, 2 + msgLen));
+                buf = buf.subarray(2 + msgLen);
+                resolveWire(wire)
+                    .then((reply) => {
+                        if (sockClosed || sock.destroyed) return;
+                        const hdr = Buffer.allocUnsafe(2);
+                        hdr.writeUInt16BE(reply.length, 0);
+                        sock.write(Buffer.concat([hdr, reply]));
+                    })
+                    .catch(() => {
+                        if (sockClosed || sock.destroyed) return;
+                        const sf = buildDnsServfail(wire);
+                        const hdr = Buffer.allocUnsafe(2);
+                        hdr.writeUInt16BE(sf.length, 0);
+                        sock.write(Buffer.concat([hdr, sf]));
+                    });
+            }
+        });
+    });
+
+    // 2. Local RFC 8484 HTTPS DoH listener (strictly 127.0.0.1, verified private CA)
+    const activeDohSockets = new Set();
+    const dohServer = https.createServer({
+        key: identityPem,
+        cert: identityPem,
+        minVersion: 'TLSv1.2'
+    }, (req, res) => {
+        let reqUrl;
+        try {
+            reqUrl = new URL(req.url || '/', 'https://127.0.0.1');
+        } catch {
+            res.writeHead(400);
+            res.end();
+            return;
+        }
+        if (reqUrl.pathname !== '/dns-query') {
+            res.writeHead(404);
+            res.end();
+            return;
+        }
+
+        const handleWire = (wire) => {
+            if (!wire || wire.length < 12 || wire.length > 65535) {
+                res.writeHead(400);
+                res.end();
+                return;
+            }
+            resolveWire(wire)
+                .then((reply) => {
+                    if (res.writableEnded) return;
+                    res.writeHead(200, {
+                        'Content-Type': 'application/dns-message',
+                        'Content-Length': reply.length,
+                        'Cache-Control': 'no-store'
+                    });
+                    res.end(reply);
+                })
+                .catch(() => {
+                    if (res.writableEnded) return;
+                    res.writeHead(502);
+                    res.end();
+                });
+        };
+
+        if (req.method === 'GET') {
+            const b64 = reqUrl.searchParams.get('dns') || '';
+            if (!b64) {
+                res.writeHead(400);
+                res.end();
+                return;
+            }
+            try {
+                handleWire(Buffer.from(b64, 'base64url'));
+            } catch {
+                res.writeHead(400);
+                res.end();
+            }
+            return;
+        }
+
+        if (req.method !== 'POST') {
+            res.writeHead(405);
+            res.end();
+            return;
+        }
+
+        const chunks = [];
+        let total = 0;
+        let overflowed = false;
+        req.on('data', (c) => {
+            total += c.length;
+            if (total > 65535) {
+                overflowed = true;
+                res.writeHead(413);
+                res.end();
+                req.destroy();
+                return;
+            }
+            chunks.push(c);
+        });
+        req.on('end', () => {
+            if (overflowed) return;
+            handleWire(Buffer.concat(chunks));
+        });
+    });
+    dohServer.on('connection', (s) => {
+        activeDohSockets.add(s);
+        s.on('close', () => activeDohSockets.delete(s));
+    });
+
+    try {
         await new Promise((resolve, reject) => {
-            server.once('error', reject);
-            server.listen(0, '127.0.0.1', () => {
-                server.off('error', reject);
-                server.on('error', () => {});
+            dotServer.once('error', reject);
+            dotServer.listen(0, '127.0.0.1', () => {
+                dotServer.off('error', reject);
+                dotServer.on('error', () => {});
                 resolve();
             });
         });
-
-        return {
-            port: server.address().port,
-            close: () => {
-                for (const s of activeSockets) {
-                    try { s.destroy(); } catch { /* ignore */ }
-                }
-                activeSockets.clear();
-                try { server.close(); } catch { /* ignore */ }
-                for (const t of tunnels) {
-                    try { t.close(); } catch { /* ignore */ }
-                }
-            }
-        };
+        await new Promise((resolve, reject) => {
+            dohServer.once('error', reject);
+            dohServer.listen(0, '127.0.0.1', () => {
+                dohServer.off('error', reject);
+                dohServer.on('error', () => {});
+                resolve();
+            });
+        });
     } catch (err) {
-        for (const t of tunnels) {
-            try { t.close(); } catch { /* ignore */ }
+        try { dotServer.close(); } catch { /* ignore */ }
+        try { dohServer.close(); } catch { /* ignore */ }
+        for (const c of clients) {
+            try { c.close(); } catch { /* ignore */ }
         }
         throw err;
     }
+
+    // Non-blocking warm preconnect of primary & backup encrypted DNS tunnels through the proxy
+    for (const c of clients.slice(0, 2)) {
+        void c.warm();
+    }
+
+    const dotBridgePort = dotServer.address().port;
+    const dohPort = dohServer.address().port;
+
+    return {
+        dohPort,
+        dohUrl: `https://127.0.0.1:${dohPort}/dns-query`,
+        dohPid: null,
+        dotBridgePort,
+        caPath,
+        identityPath,
+        serversSummary: endpoints.map((e) => (e.kind === 'doh' ? e.url : e.netdSpec)).join(','),
+        tunnelledViaProxy: true,
+        bridgeKind: 'persistent-proxy-doh-h2',
+        close: () => {
+            if (closed) return;
+            closed = true;
+            cache.clear();
+            inFlight.clear();
+            for (const s of activeDotSockets) {
+                try { s.destroy(); } catch { /* ignore */ }
+            }
+            activeDotSockets.clear();
+            for (const s of activeDohSockets) {
+                try { s.destroy(); } catch { /* ignore */ }
+            }
+            activeDohSockets.clear();
+            try { dotServer.close(); } catch { /* ignore */ }
+            try { dohServer.close(); } catch { /* ignore */ }
+            for (const c of clients) {
+                try { c.close(); } catch { /* ignore */ }
+            }
+        }
+    };
 }
 
 async function startProxyTunnelledNodeDnsFallback({
@@ -1498,88 +2373,19 @@ async function startProxyTunnelledNodeDnsFallback({
     proxy,
     resolvedProxyHost
 }) {
-    if (!proxy) {
-        throw new Error('Proxy-tunnelled Node DNS fallback requires an active upstream proxy');
-    }
-    const dohOnly = endpoints.filter((e) => e.kind === 'doh');
-    const dotOnly = endpoints.filter((e) => e.kind === 'dot');
-
-    // Verify at least one upstream encrypted DNS endpoint is reachable through the proxy tunnel
-    // so a dead/broken proxy fails closed immediately rather than binding an inert loopback stub.
-    let reachableCount = 0;
-    let lastDialErr = null;
-    for (const ep of endpoints) {
-        try {
-            const probeSock = await dialTargetThroughProxy(proxy, resolvedProxyHost, ep.host, ep.port, 4500);
-            try { probeSock.destroy(); } catch { /* ignore */ }
-            reachableCount += 1;
-            break;
-        } catch (err) {
-            lastDialErr = err;
-        }
-    }
-    if (reachableCount === 0) {
-        throw new Error(`Proxy tunnel dial to encrypted DNS upstream failed (${lastDialErr?.message || 'unreachable'})`);
-    }
-
-    if (dohOnly.length > 0) {
-        const bridge = await startCustomCaDohBridge({
-            identityPath,
-            customCaFile,
-            endpoints: dohOnly,
-            proxy,
-            resolvedProxyHost
-        });
-        return {
-            dohPort: null,
-            dohUrl: null,
-            dohPid: null,
-            dotBridgePort: bridge.port,
-            caPath,
-            identityPath,
-            serversSummary: dohOnly.map((e) => e.url).join(','),
-            tunnelledViaProxy: true,
-            fallbackBridge: 'node-doh-tunnel',
-            close: bridge.close
-        };
-    }
-
-    if (dotOnly.length > 0) {
-        const tunnels = [];
-        try {
-            const dotSpecs = [];
-            for (const ep of dotOnly) {
-                const t = await startProxyUplinkTunnel(proxy, resolvedProxyHost, ep.host, ep.port);
-                tunnels.push(t);
-                dotSpecs.push(`127.0.0.1:${t.port}#${ep.sni}`);
-            }
-            const hasCustomCa = Boolean(customCaFile && fs.existsSync(customCaFile));
-            return {
-                dohPort: null,
-                dohUrl: null,
-                dohPid: null,
-                dotBridgePort: null,
-                directDotServers: dotSpecs.join(','),
-                caPath: hasCustomCa ? customCaFile : null,
-                identityPath,
-                serversSummary: dotOnly.map((e) => e.netdSpec).join(','),
-                tunnelledViaProxy: true,
-                fallbackBridge: 'node-dot-tunnel',
-                close: () => {
-                    for (const t of tunnels) {
-                        try { t.close(); } catch { /* ignore */ }
-                    }
-                }
-            };
-        } catch (err) {
-            for (const t of tunnels) {
-                try { t.close(); } catch { /* ignore */ }
-            }
-            throw err;
-        }
-    }
-
-    throw new Error('No proxy-tunnelled DoH or DoT endpoints available for Node DNS fallback');
+    const stack = await startPersistentProxyEncryptedDnsStack({
+        identityPath,
+        caPath,
+        customCaFile,
+        endpoints,
+        proxy,
+        resolvedProxyHost,
+        requireUpfrontProbe: true
+    });
+    return {
+        ...stack,
+        fallbackBridge: 'node-persistent-doh-tunnel'
+    };
 }
 
 function assertLoopbackOnlyDotServers(dotServers) {
@@ -1596,8 +2402,14 @@ function assertLoopbackOnlyDotServers(dotServers) {
 }
 
 /**
- * Builds and starts the per-profile private encrypted DNS stack powered by xfrpc-ios `nexus-doh`,
- * tunneling encrypted DoH/DoT queries strictly through the profile's own proxy exit.
+ * Builds and starts the per-profile private encrypted DNS stack, tunneling encrypted DoH/DoT
+ * queries strictly through the profile's own proxy exit.
+ *
+ * On proxied profiles, defaults to `startPersistentProxyEncryptedDnsStack` (persistent HTTP/2
+ * multiplexed DoH with HTTP/1.1 Keep-Alive fallback + persistent DoT, non-blocking warmup,
+ * hedged failover across upstreams, in-flight dedup, and stale-while-revalidate cache) to avoid
+ * per-query SOCKS5+TLS handshake stalls and 5s/15s timeouts. Preserves the `nexus-doh` path when
+ * explicitly requested (`useNexusDoh`) or when Node DNS fallback is disabled (`disableNodeDnsFallback`).
  */
 async function startPrivateEncryptedDnsStack({
     dohBin,
@@ -1605,7 +2417,8 @@ async function startPrivateEncryptedDnsStack({
     proxy,
     resolvedProxyHost,
     cfg,
-    disableNodeDnsFallback = false
+    disableNodeDnsFallback = false,
+    useNexusDoh = false
 }) {
     const preset = DNS_DISGUISE_PRESETS[cfg.dns_disguise] || DNS_DISGUISE_PRESETS['xfrpc-private-dns'];
     const customSpec = cfg.dns_custom_servers;
@@ -1624,9 +2437,8 @@ async function startPrivateEncryptedDnsStack({
     const { identityPath, caPath } = ensurePrivateDnsIdentity(runtimeRoot);
     const hasCustomCa = Boolean(cfg.dns_custom_ca_file && fs.existsSync(cfg.dns_custom_ca_file));
 
-    // macOS Go crypto/x509 ignores SSL_CERT_FILE; when a private custom CA is supplied:
-    // - Custom DoT endpoints tunnel straight into libnetd_dot + libnetd_tls `private_dns.ca=...`
-    // - Custom HTTPS DoH endpoints verify against `customCaFile` directly via Node TLS
+    // macOS Go crypto/x509 ignores SSL_CERT_FILE; when a private custom CA is supplied,
+    // verify directly against `customCaFile` via Node TLS over the proxy tunnel.
     if (hasCustomCa && customSpec) {
         return await startProxyTunnelledNodeDnsFallback({
             identityPath,
@@ -1638,7 +2450,20 @@ async function startPrivateEncryptedDnsStack({
         });
     }
 
-    if (!dohBin || !fs.existsSync(dohBin)) {
+    const hasDohBin = Boolean(dohBin && fs.existsSync(dohBin));
+    if (proxy && !disableNodeDnsFallback && !useNexusDoh) {
+        return await startPersistentProxyEncryptedDnsStack({
+            identityPath,
+            caPath,
+            customCaFile: hasCustomCa ? cfg.dns_custom_ca_file : '',
+            endpoints,
+            proxy,
+            resolvedProxyHost,
+            requireUpfrontProbe: !hasDohBin
+        });
+    }
+
+    if (!hasDohBin) {
         if (proxy && !disableNodeDnsFallback) {
             return await startProxyTunnelledNodeDnsFallback({
                 identityPath,
@@ -1815,7 +2640,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 proxy,
                 resolvedProxyHost,
                 cfg,
-                disableNodeDnsFallback: Boolean(_internalOpts?.disableNodeDnsFallback)
+                disableNodeDnsFallback: Boolean(_internalOpts?.disableNodeDnsFallback),
+                useNexusDoh: Boolean(_internalOpts?.useNexusDoh)
             });
         } catch (err) {
             throw new Error(
@@ -1889,12 +2715,12 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             ];
             if (privateDns && dnsPort) {
                 pluginLines.push(
-                    `plugin = dot|${path.join(execPluginsDir, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${dnsPort};timeout_ms=6000;fallback_plain=0;min_ttl=5;max_ttl=300${splitPart}`
+                    `plugin = dot|${path.join(execPluginsDir, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${dnsPort};timeout_ms=10000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
                 );
             }
             pluginLines.push(
                 `plugin = router|${path.join(execPluginsDir, 'libnetd_router.dylib')}||default=proxy;upstream=${upstreamUri}`,
-                `plugin = fwd_local|${path.join(execPluginsDir, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${proxyPort};mode=mixed;workers=1;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
+                `plugin = fwd_local|${path.join(execPluginsDir, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${proxyPort};mode=mixed;workers=4;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
             );
 
             const iniPath = path.join(profRunDir, 'netd.ini');
@@ -1910,9 +2736,17 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             ].join('\n');
             writePrivateFile(iniPath, iniContent);
 
+            // Firefox profiles enforce network.dns.disableIPv6=true; avoid wasted serial AAAA lookups
+            // in libnetd_dot when running over an IPv4 proxy with legacy 'prefer_v4' defaults.
+            const effectiveNetdEgress = (
+                cfg.egress === 'prefer_v4'
+                && net.isIP(resolvedProxyHost) === 4
+                && !rawNetConfig?.forceDualStackDns
+            ) ? 'v4' : cfg.egress;
+
             const netdEnv = {
                 ...process.env,
-                NETD_EGRESS: cfg.egress
+                NETD_EGRESS: effectiveNetdEgress
             };
             if (privateDns && dnsPort) {
                 netdEnv.NETD_DNS = `127.0.0.1:${dnsPort}`;

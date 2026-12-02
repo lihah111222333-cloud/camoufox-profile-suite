@@ -308,6 +308,10 @@ const ROUTINE_AUTH_CRYPTO_CHALLENGE_URL_RE =
     /(?:\/(?:device\/key|webauthn|passkeys?|fido2?|pki)\/challenge(?:$|[/?#])|\/appleauth\/auth\/verify\/(?:device\/key\/challenge|trusteddevice|device)(?:$|[/?#])|\/sessions\/(?:two-factor|verified-device)(?:$|[/?#])|\/login\/device\/verify(?:$|[/?#])|\/(?:common|organizations|consumers|[0-9a-f-]{36})\/fido\/(?:get|challenge|verify)(?:$|[/?#]))/i;
 const ROUTINE_SIGNIN_ENTRYPOINT_URL_RE =
     /\/(?:InteractiveLogin|ServiceLogin|AccountChooser|v3\/signin\/identifier)(?:$|[/?#])/i;
+const PASSIVE_CLOUDFLARE_JSD_URL_RE =
+    /\/cdn-cgi\/challenge-platform\/(?:h\/[^/]+\/)?(?:scripts\/jsd\/|jsd\/oneshot\/)/i;
+const ROUTINE_FIRST_PARTY_LOGIN_VERIFY_URL_RE =
+    /^https:\/\/auth\.openai\.com\/api\/accounts\/(?:password|mfa|email-otp)\/(?:verify|validate)(?:$|[/?#])/i;
 const STATIC_VERIFY_ASSET_URL_RE =
     /\/verify[.-]?[a-z0-9_-]*\.(?:m?js|css|png|jpe?g|gif|svg|webp|ico|woff2?)(?:$|[?#])/i;
 const FORWARD_PROXY_VIA_MARKER_RE =
@@ -355,6 +359,22 @@ export function normalizePersistedTrafficAnomaly(anomaly, { hasIngressResponse =
         }
         if (type === 'risk-signal:verify' && STATIC_VERIFY_ASSET_URL_RE.test(url)) {
             return null;
+        }
+        if (
+            PASSIVE_CLOUDFLARE_JSD_URL_RE.test(url) &&
+            (anomaly.status === 200 || anomaly.status === 204 || anomaly.status === 302 || anomaly.status === null)
+        ) {
+            return null;
+        }
+        if (
+            ROUTINE_FIRST_PARTY_LOGIN_VERIFY_URL_RE.test(url) &&
+            (anomaly.status === 200 || anomaly.status === 204 || anomaly.status === null)
+        ) {
+            const parts = type
+                .slice('risk-signal:'.length)
+                .split('+')
+                .filter((p) => p && p !== 'verify' && p !== 'challenge');
+            if (parts.length === 0) return null;
         }
         const isRoutineCryptoNonceChallenge =
             ROUTINE_AUTH_CRYPTO_CHALLENGE_URL_RE.test(url) &&
@@ -4001,19 +4021,22 @@ export class CamoufoxTrafficRecorder {
         headersArray,
         bodyPreview
     }) {
+        const hasHostHeader = Array.isArray(headersArray)
+            && headersArray.some((h) => String(h?.name || '').toLowerCase() === 'host');
         const headersText = Array.isArray(headersArray)
             ? headersArray.map((h) => `${h.name}: ${h.value}`).join('\r\n')
             : '';
-        return [
+        const lines = [
             WIRE_EGRESS_SEPARATOR,
             `>>> EGRESS [PRE-TLS NECKO CHANNEL] [${timestamp}] [corr=${correlationId}] [step=${actionStep}] [trigger=${triggerSummary}]`,
             `${method} ${parsedUrl.pathname}${parsedUrl.search} HTTP/1.1`,
-            `Host: ${parsedUrl.host}`,
+            ...(hasHostHeader ? [] : [`Host: ${parsedUrl.host}`]),
             headersText,
             '',
             bodyPreview || '',
             WIRE_EGRESS_SEPARATOR
-        ].join('\n');
+        ];
+        return lines.join('\n');
     }
 
     /**

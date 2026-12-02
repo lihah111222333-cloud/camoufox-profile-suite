@@ -70,33 +70,77 @@ def is_pid_alive(pid: int) -> bool:
         return False
 
 
-def paste_into_active_input(text: str, press_enter: bool = False):
+_paste_seq = 0
+
+
+def paste_into_active_input(text: str, press_enter: bool = False, on_fallback=None):
+    """Copy text to pasteboard and send physical Cmd+V (key code 9, IME/layout-independent).
+
+    Waits for osascript to complete before scheduling clipboard restoration so a slow
+    osascript cold-start never reverts the clipboard before Cmd+V lands.
+    """
+    global _paste_seq
     if not text:
         return
+    _paste_seq += 1
+    my_seq = _paste_seq
+
     pb = AppKit.NSPasteboard.generalPasteboard()
     prev = pb.stringForType_(AppKit.NSPasteboardTypeString)
     pb.clearContents()
     pb.setString_forType_(text, AppKit.NSPasteboardTypeString)
 
-    script = 'tell application "System Events" to keystroke "v" using command down'
+    # Physical ANSI key code 9 = 'V' (works under Chinese/Japanese/non-Latin IMEs where keystroke "v" can fail)
+    script = 'tell application "System Events" to key code 9 using command down'
     if press_enter:
         script = (
             'tell application "System Events"\n'
-            '  keystroke "v" using command down\n'
+            '  key code 9 using command down\n'
             '  delay 0.08\n'
             '  key code 36\n'
             'end tell'
         )
-    subprocess.Popen(["osascript", "-e", script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
-    def restore():
-        if prev is not None:
-            cur = pb.stringForType_(AppKit.NSPasteboardTypeString)
-            if cur == text:
-                pb.clearContents()
-                pb.setString_forType_(prev, AppKit.NSPasteboardTypeString)
+    def schedule_restore(delay_sec: float):
+        def _do_restore(_timer):
+            if _paste_seq != my_seq:
+                return
+            if prev is not None:
+                cur = pb.stringForType_(AppKit.NSPasteboardTypeString)
+                if cur == text:
+                    pb.clearContents()
+                    pb.setString_forType_(prev, AppKit.NSPasteboardTypeString)
 
-    Foundation.NSTimer.scheduledTimerWithTimeInterval_repeats_block_(0.45, False, lambda _t: restore())
+        Foundation.NSTimer.scheduledTimerWithTimeInterval_repeats_block_(delay_sec, False, _do_restore)
+
+    def run_paste():
+        ok = False
+        try:
+            proc = subprocess.run(
+                ["osascript", "-e", script],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=3.0,
+                check=False,
+            )
+            ok = proc.returncode == 0
+        except Exception:
+            ok = False
+
+        if ok:
+            # Restore previous clipboard only AFTER osascript finished delivering Cmd+V
+            Foundation.NSOperationQueue.mainQueue().addOperationWithBlock_(
+                lambda: schedule_restore(0.65)
+            )
+        else:
+            # Keep text on clipboard for 6s so user can press Cmd+V manually if Accessibility blocked System Events
+            if callable(on_fallback):
+                Foundation.NSOperationQueue.mainQueue().addOperationWithBlock_(on_fallback)
+            Foundation.NSOperationQueue.mainQueue().addOperationWithBlock_(
+                lambda: schedule_restore(6.0)
+            )
+
+    threading.Thread(target=run_paste, daemon=True).start()
 
 
 def resolve_qr_rpc_timeout(payload: dict) -> float:
@@ -507,11 +551,19 @@ class HudController(Foundation.NSObject):
         threading.Thread(target=worker, daemon=True).start()
 
     def onFillEmail_(self, _sender):
-        paste_into_active_input(self.email, press_enter=False)
+        paste_into_active_input(
+            self.email,
+            press_enter=False,
+            on_fallback=lambda: self._flash("✓ 已复制账号(⌘V)"),
+        )
         self._flash("✓ 已填入账号")
 
     def onFillPass_(self, _sender):
-        paste_into_active_input(self.password, press_enter=False)
+        paste_into_active_input(
+            self.password,
+            press_enter=False,
+            on_fallback=lambda: self._flash("✓ 已复制密码(⌘V)"),
+        )
         self._flash("✓ 已填入密码")
 
     def onCopyTotp_(self, _sender):
@@ -525,7 +577,11 @@ class HudController(Foundation.NSObject):
     def onFillTotp_(self, _sender):
         code, _rem = compute_totp(self.totp_secret)
         if code:
-            paste_into_active_input(code, press_enter=False)
+            paste_into_active_input(
+                code,
+                press_enter=False,
+                on_fallback=lambda: self._flash(f"✓ 已复制 {code}(⌘V)"),
+            )
             self._flash(f"✓ 已填 {code}")
 
     def onCloseHud_(self, _sender):
