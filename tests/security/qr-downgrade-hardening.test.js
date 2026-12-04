@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
     executeGoogleQrDowngradeViaApiRequest,
+    isThirdPartyVerificationChallenge,
     getGoogleVerificationSpoofUa,
     GOOGLE_VERIF_IPAD_MINI_UA,
     GOOGLE_VERIF_IPHONE_UA,
@@ -220,16 +221,17 @@ test('downgrade redirect never re-enters the outer /uplevelingstep/selection (30
     assert.ok(loopTarget.includes('TL=ADG-1'), 'challenge TL token must survive the rewrite');
     assert.equal(loopTarget.includes('tl='), false);
 
-    // Pre-challenge step: following `continue` is still the correct behaviour.
+    // Pre-challenge step: following `continue` is still the correct behaviour — and, as upstream
+    // does, the continue URL is used verbatim (no TL/authuser is invented on its behalf).
     const preChallenge =
         'https://accounts.google.com/signin/continue?continue=' +
-        encodeURIComponent('https://accounts.google.com/uplevelingstep/selection') +
-        '&TL=ADG-2';
+        encodeURIComponent('https://accounts.google.com/uplevelingstep/selection?TL=ADG-2&authuser=0') +
+        '&TL=ADG-OUTER';
     const followed = new URL(rules.buildDowngradeRedirectUrl(preChallenge));
     assert.equal(followed.pathname, '/uplevelingstep/selection');
     assert.equal(followed.searchParams.get('idv_xdevice'), '1');
     assert.equal(followed.searchParams.get('authuser'), '0');
-    assert.equal(followed.searchParams.get('TL'), 'ADG-2');
+    assert.equal(followed.searchParams.get('TL'), 'ADG-2', 'the continue URL keeps its own TL');
 
     // A tab already inside the downgraded challenge must not be reloaded with extra parameters.
     const alreadyDowngraded = 'https://accounts.google.com/challenge/iap?idv_xdevice=1&plt=AKgn&TL=ADG-9';
@@ -245,6 +247,151 @@ test('downgrade redirect never re-enters the outer /uplevelingstep/selection (30
     assert.equal(rewritten.searchParams.get('flowName'), 'GlifWebSignIn');
     assert.equal(rewritten.searchParams.get('sarp'), '1');
     assert.equal(rewritten.searchParams.get('scc'), '1');
+
+    // Regression: the QR page carries `continue=…/uplevelingstep/selection`. Treating the mere
+    // presence of '/challenge/iap' in the path as "already inside the challenge" suppressed that
+    // documented redirect and dropped the tab on the legacy /challenge/iap phone form, whose
+    // submit RPC answers with a bare error ("Something went wrong. Try again.").
+    const qrWithContinue =
+        'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=ADG-4&cid=1&flowName=GlifWebSignIn&continue=' +
+        encodeURIComponent('https://accounts.google.com/uplevelingstep/selection?TL=ADG-4&authuser=0&continue=https://developers.google.com/x');
+    const upgraded = new URL(rules.buildDowngradeRedirectUrl(qrWithContinue));
+    assert.equal(upgraded.pathname, '/uplevelingstep/selection');
+    assert.equal(upgraded.searchParams.get('idv_xdevice'), '1');
+    assert.equal(upgraded.searchParams.get('authuser'), '0');
+    assert.equal(upgraded.searchParams.get('TL'), 'ADG-4');
+
+    // …but a tab that already carries idv_xdevice=1 must still never re-enter it (302 loop guard).
+    const qrAlreadyDowngraded =
+        'https://accounts.google.com/v3/signin/challenge/iap/qrcode?idv_xdevice=1&TL=ADG-5&continue=' +
+        encodeURIComponent('https://accounts.google.com/uplevelingstep/selection');
+    assert.equal(
+        rules.buildDowngradeRedirectUrl(qrAlreadyDowngraded).includes('/uplevelingstep/'),
+        false
+    );
+});
+
+test('third-party QR challenges are detected and re-acquired through the Cloud Shell entry', () => {
+    // Antigravity / Gemini Code Assist: nested `continue` -> Google re-intercepts uplevelingstep.
+    const thirdParty =
+        'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=ADG-7&cid=1&continue=' +
+        encodeURIComponent(
+            'https://accounts.google.com/uplevelingstep/selection?TL=ADG-7&authuser=0&continue=' +
+                encodeURIComponent('https://developers.google.com/gemini-code-assist/auth/auth_success_gemini') +
+                '&flowName=GlifWebSignIn&sarp=1&scc=1&pli=1'
+        ) +
+        '&flowName=GlifWebSignIn';
+    const cloudShellClean =
+        'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=ADG-8&cid=1&continue=' +
+        encodeURIComponent(
+            'https://accounts.google.com/uplevelingstep/selection?TL=ADG-8&authuser=0&flowName=GlifWebSignIn&sarp=1&scc=1'
+        );
+
+    const serverSource = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.match(serverSource, /export function isThirdPartyVerificationChallenge/);
+    assert.match(serverSource, /openCloudShellVerifyChallenge/);
+    assert.match(serverSource, /console\.cloud\.google\.com/);
+    assert.match(serverSource, /profile\.openVerifyChallenge/);
+    assert.match(serverSource, /'cloud-shell'/);
+    assert.match(serverSource, /no_cloud_shell_button|cloudshell_no_button/);
+    assert.match(serverSource, /challengeSource/);
+
+    // Behavioural check of the exported predicate (imported from the server module).
+    assert.equal(isThirdPartyVerificationChallenge(thirdParty), true);
+    assert.equal(isThirdPartyVerificationChallenge(cloudShellClean), false);
+    assert.equal(isThirdPartyVerificationChallenge('https://myaccount.google.com/'), false);
+    assert.equal(isThirdPartyVerificationChallenge(''), false);
+});
+
+test('uplevelingstep redirect uses the continue URL verbatim (upstream content.js behaviour)', () => {
+    // Upstream: `cont` is used as-is and only idv_xdevice is appended — its TL is NOT the QR
+    // challenge TL. Overwriting it (our old behaviour) made Google 302 back to the QR page.
+    const qrPage =
+        'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=OUTER-TL&cid=1&continue=' +
+        encodeURIComponent(
+            'https://accounts.google.com/uplevelingstep/selection?TL=NESTED-TL&authuser=0&flowName=GlifWebSignIn&sarp=1&scc=1'
+        ) +
+        '&flowName=GlifWebSignIn';
+    const target = new URL(rules.buildDowngradeRedirectUrl(qrPage));
+    assert.equal(target.pathname, '/uplevelingstep/selection');
+    assert.equal(target.searchParams.get('TL'), 'NESTED-TL', 'the nested upleveling TL must survive');
+    assert.equal(target.searchParams.get('idv_xdevice'), '1');
+    assert.equal(target.searchParams.get('authuser'), '0');
+    assert.equal(target.searchParams.get('flowName'), 'GlifWebSignIn');
+    assert.equal(target.searchParams.get('sarp'), '1');
+    assert.equal(target.searchParams.get('scc'), '1');
+
+    // Idempotent: an already-tagged continue URL must not accumulate idv_xdevice.
+    const tagged = rules.buildDowngradeRedirectUrl(qrPage).replace('&idv_xdevice=1', '&idv_xdevice=1');
+    const again = rules.buildDowngradeRedirectUrl(
+        'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=OUTER-TL&continue=' +
+            encodeURIComponent(tagged)
+    );
+    assert.equal((again.match(/idv_xdevice/g) || []).length, 1);
+});
+
+test('device SMS challenge parser handles deep links and plain text', async () => {
+    const { parseDeviceSmsChallenge } = await import('../../desktop/server.mjs');
+    const link = parseDeviceSmsChallenge({ text: '', links: ['sms:+16502530000?body=G-123456'] });
+    assert.equal(link.number, '+16502530000');
+    assert.equal(link.message, 'G-123456');
+    assert.equal(link.source, 'sms-link');
+
+    const text = parseDeviceSmsChallenge({
+        text: 'Your phone will open an SMS message. Send this message to (+1) 650-253-0000: G-654321 to verify.'
+    });
+    assert.equal(text.source, 'text');
+    assert.ok(text.number.replace(/[^0-9]/g, '').endsWith('6502530000'));
+    assert.equal(text.message, 'G-654321');
+
+    const empty = parseDeviceSmsChallenge({ text: 'Cloud Shell is loading…' });
+    assert.equal(empty.number, null);
+    assert.equal(empty.message, null);
+
+    const serverSource = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.match(serverSource, /profile\.openDeviceVerifySms/);
+    assert.match(serverSource, /GOOGLE_VERIF_IPHONE_UA/);
+});
+
+test('every 转短信 attempt ends with an actionable verdict', async () => {
+    const { classifyQrOutcome } = await import('../../desktop/server.mjs');
+    assert.equal(classifyQrOutcome({ ok: true, stage: 'selection' }).verdict, 'sms-selection');
+    assert.equal(classifyQrOutcome({ ok: true, stage: 'iap-mobile' }).verdict, 'sms-fallback');
+    assert.equal(classifyQrOutcome({ ok: false, stage: 'bounced' }).verdict, 'challenge-spent');
+    assert.equal(classifyQrOutcome({ ok: false, stage: 'grant' }).verdict, 'grant-failed');
+    assert.equal(
+        classifyQrOutcome({ ok: false, stage: 'bounced', error: 'Cloud Shell 未打开二维码验证页：POST /cloudshell/setupsession 403' }).verdict,
+        'environment-blocked',
+        'a devshell failure must be reported as an environment block, not a retryable failure'
+    );
+    for (const sample of [{}, { stage: 'x' }, { ok: false }]) {
+        const out = classifyQrOutcome(sample);
+        assert.ok(out.verdict && out.hint, 'verdict + hint are always present');
+    }
+
+    // The HUD must show a verdict-specific label and hand the RPC over to the one-button entry.
+    const hud = fs.readFileSync(HUD_PATH, 'utf8');
+    assert.match(hud, /profile\.verifyAccount/);
+    assert.match(hud, /environment-blocked/);
+    assert.match(hud, /✓ 选短信/);
+    assert.match(hud, /hint/);
+});
+
+test('bounced upleveling redirect falls back to the in-challenge SMS page', () => {
+    const bounced =
+        'https://accounts.google.com/v3/signin/challenge/iap/qrcode?TL=ADG-6&cid=1&continue=' +
+        encodeURIComponent('https://accounts.google.com/uplevelingstep/selection');
+    const fallback = new URL(rules.buildChallengeFallbackUrl(bounced));
+    assert.equal(fallback.pathname, '/v3/signin/challenge/iap');
+    assert.equal(fallback.searchParams.get('TL'), 'ADG-6');
+    assert.equal(fallback.searchParams.get('cid'), '1');
+    assert.equal(fallback.searchParams.get('idv_xdevice'), '1');
+
+    // The bounce is no longer papered over with the legacy in-challenge page: a bounced redirect is
+    // reported and the caller retries through the Cloud Shell challenge instead.
+    const serverSource = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.match(serverSource, /redirect_bounced/);
+    assert.match(serverSource, /uplevelingstep\|idvuplevelingui/);
 });
 
 test('extension must not reset the downgrade state on /_/bscframe or /generate_204 subresources', () => {
@@ -507,6 +654,66 @@ test('downgrade RPC chain runs through the injected proxied request context', as
 
     const missingApi = await executeGoogleQrDowngradeViaApiRequest(null, 'https://g.co/verify/x');
     assert.equal(missingApi.ok, false);
+});
+
+test('QR downgrade survives a dropped proxy connection and names the failing round-trip', async () => {
+    // Live measurement on a residential profile egress: a fresh TLS connection is dropped with
+    // `socket hang up` / `aborted` often enough that a single unretried attempt surfaced in the HUD
+    // as "⚠ 转换失败" while the browser tab itself stayed healthy.
+    const state = { dropped: 0 };
+    const flaky = {
+        get: async (url) => {
+            if (url.includes('devicephoneverification/begin') && state.dropped < 2) {
+                state.dropped += 1;
+                throw new Error('apiRequestContext.get: socket hang up');
+            }
+            if (url.includes('devicephoneverification/begin')) {
+                return { url, text: async () => '"SNlM0e":"AT_1","Qzxixc":"DSH_1","ADG-tl"' };
+            }
+            if (url.includes('devicephoneverification/consent')) {
+                return { url, text: async () => 'session=123e4567-e89b-12d3-a456-426614174000' };
+            }
+            return { url, text: async () => '' };
+        },
+        post: async (url) => ({
+            url,
+            text: async () => (url.includes('rpcids=YDtwf') ? '[3,null,4]' : 'ok')
+        })
+    };
+
+    const recovered = await executeGoogleQrDowngradeViaApiRequest(
+        flaky,
+        'https://accounts.google.com/devicephoneverification/begin?tl=ADG-tl'
+    );
+    assert.equal(state.dropped, 2, 'both dropped connections were retried');
+    assert.equal(recovered.ok, true);
+
+    // A semantic failure must not be retried and must keep its own message.
+    let attempts = 0;
+    const semantic = {
+        get: async () => {
+            attempts += 1;
+            throw new Error('some permanent configuration problem');
+        },
+        post: async () => ({ text: async () => '' })
+    };
+    await assert.rejects(
+        () => executeGoogleQrDowngradeViaApiRequest(semantic, 'https://accounts.google.com/devicephoneverification/begin?tl=ADG-tl'),
+        /打开二维码验证页失败：some permanent configuration problem/
+    );
+    assert.equal(attempts, 1, 'non-transport errors are not retried');
+
+    // The RPC path must turn a thrown transport error into an in-page fallback attempt, not a 500.
+    const serverSource = fs.readFileSync(SERVER_PATH, 'utf8');
+    assert.match(serverSource, /withQrTransportRetry/);
+    assert.match(serverSource, /isQrTransportError/);
+    // A silent UA-spoof miss is what makes Google serve the desktop challenge and fail the submit,
+    // and the downgrade must push the UA through a channel that actually reaches the wire.
+    assert.match(serverSource, /readDowngradeUaDiagnostic/);
+    assert.match(serverSource, /uaSpoofed/);
+    assert.match(serverSource, /setExtraHTTPHeaders/);
+    assert.match(serverSource, /GOOGLE_VERIF_IPHONE_UA/);
+    assert.match(serverSource, /GOOGLE_VERIF_IPAD_MINI_UA/);
 });
 
 test('browser HUD surfaces concrete QR downgrade failures with a longer timeout', () => {
@@ -788,16 +995,66 @@ test('downgrade retries inside the page when the Node transport is rejected', as
         globalThis.fetch = realFetch;
     }
 
-    // The RPC path must call the fallback with the *same-origin* URL resolved first.
+    // The page resolves the g.co short link through the same-origin /shorturl redirect target, so
+    // the whole chain stays on the tab's own Necko stack instead of the flaky Node transport.
     const serverSource = fs.readFileSync(SERVER_PATH, 'utf8');
-    assert.match(serverSource, /const pageTarget = await resolveGoogleQrBeginUrl\(apiRequest, qrUrl\)/);
-    assert.match(serverSource, /await executeGoogleQrDowngradeInPage\(qrPage, pageTarget\)/);
-    assert.match(serverSource, /页内重试/);
+    assert.match(serverSource, /executeGoogleQrDowngradeInPage\(page, url\)/);
+    assert.match(serverSource, /attempt\(qrPage, qrUrl, 'current-tab'\)/);
+    assert.match(serverSource, /attempt\(entry\.page, entryQr, 'cloud-shell'\)/);
+    assert.match(serverSource, /accounts\.google\.com\/shorturl\?ns=1&sc=/);
+    assert.match(serverSource, /short_link_unresolved/);
 
-    // A g.co short link is cross-origin inside the page (CORS NetworkError): refuse it explicitly.
+    // A g.co short link is resolved inside the page through accounts.google.com/shorturl (the
+    // redirect target is same-origin). Without a begin link in that page the failure is explicit.
+    const realFetch2 = globalThis.fetch;
+    try {
+        globalThis.fetch = async (url) => {
+            const target = String(url);
+            if (target.includes('/shorturl?')) {
+                return { url: target, text: async () => 'no begin link here' };
+            }
+            return { url: target, text: async () => '' };
+        };
+        const unresolved = await executeGoogleQrDowngradeInPage(
+            { evaluate: async (fn, arg) => fn(arg) },
+            'https://g.co/verify/abc123'
+        );
+        assert.equal(unresolved.ok, false);
+        assert.equal(unresolved.code, 'short_link_unresolved');
+
+        globalThis.fetch = async (url) => {
+            const target = String(url);
+            if (target.includes('/shorturl?')) {
+                return {
+                    url: target,
+                    text: async () => 'href="https://accounts.google.com/devicephoneverification/begin?tl=ADG-short"'
+                };
+            }
+            if (target.includes('devicephoneverification/begin')) {
+                return { url: target, text: async () => '"SNlM0e":"AT_1","Qzxixc":"DSH_1","ADG-short"' };
+            }
+            if (target.includes('devicephoneverification/consent')) {
+                return { url: target, text: async () => 'session=123e4567-e89b-12d3-a456-426614174000' };
+            }
+            if (target.includes('rpcids=YDtwf')) {
+                return { url: target, text: async () => '[3,null,4]' };
+            }
+            return { url: target, text: async () => 'ok' };
+        };
+        const viaShort = await executeGoogleQrDowngradeInPage(
+            { evaluate: async (fn, arg) => fn(arg) },
+            'https://g.co/verify/abc123'
+        );
+        assert.equal(viaShort.ok, true);
+        assert.equal(viaShort.tl, 'ADG-short');
+    } finally {
+        globalThis.fetch = realFetch2;
+    }
+
+    // Anything else that is not accounts.google.com stays explicitly out of scope.
     const crossOrigin = await executeGoogleQrDowngradeInPage(
         { evaluate: async (fn, arg) => fn(arg) },
-        'https://g.co/verify/abc123'
+        'https://evil.example.com/devicephoneverification/begin'
     );
     assert.equal(crossOrigin.ok, false);
     assert.equal(crossOrigin.code, 'cross_origin');

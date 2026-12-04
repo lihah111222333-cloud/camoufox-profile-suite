@@ -224,23 +224,26 @@
     function buildDowngradeRedirectUrlFrom(cur, href) {
 
         const pathLower = lower(cur.pathname);
-        const isAlreadyChallengeIap = pathLower.indexOf(IAP_PATH_FRAGMENT) !== -1;
+        // `idv_xdevice=1` is the only thing that means "this tab is already inside the downgraded
+        // challenge". `/challenge/iap/qrcode` merely contains the IAP path fragment — matching it
+        // suppressed the documented `uplevelingstep/selection` redirect for the QR page itself and
+        // left the tab on the legacy `/challenge/iap` phone form, whose submit RPC answers with a
+        // bare error and Google renders "Something went wrong. Try again.".
+        const alreadyDowngradedTab = searchParam(cur, 'idv_xdevice') === '1';
         const cont = searchParam(cur, 'continue');
         const activeTL = searchParam(cur, 'TL') || searchParam(cur, 'tl');
 
-        if (!isAlreadyChallengeIap && cont && cont.indexOf('/uplevelingstep/') !== -1) {
-            const contObj = parseUrl(cont, cur.origin);
-            if (contObj) {
-                if (activeTL) {
-                    contObj.searchParams.delete('tl');
-                    contObj.searchParams.set('TL', activeTL);
-                }
-                contObj.searchParams.set('authuser', '0');
-                contObj.searchParams.set('idv_xdevice', '1');
-                return contObj.toString();
-            }
-            const sep = cont.indexOf('?') === -1 ? '?' : '&';
-            return `${cont}${sep}idv_xdevice=1`;
+        if (!alreadyDowngradedTab && cont && cont.indexOf('/uplevelingstep/') !== -1) {
+            // Upstream (content.js): when the QR page carries
+            //   continue=https://accounts.google.com/uplevelingstep/...
+            // that URL is used VERBATIM — only `idv_xdevice=1` is stripped/re-appended.
+            //
+            // It carries its own `TL`, which is NOT the QR challenge's TL. Overwriting it with the
+            // outer `TL` makes Google reject the token and 302 straight back to /challenge/iap/qrcode
+            // (measured: outer TL → 302, upstream's nested TL → 200 uplevelingstep page).
+            const cleaned = cont.replace(/([?&])idv_xdevice=[^&#]*&?/g, '$1').replace(/[?&]$/, '');
+            const sep = cleaned.indexOf('?') === -1 ? '?' : '&';
+            return `${cleaned}${sep}idv_xdevice=1`;
         }
 
         const target = new URL(href, cur.origin);
@@ -265,6 +268,29 @@
         return target.toString();
     }
 
+    /**
+     * Legacy in-challenge target: the QR presentation page minus `/qrcode`, tagged `idv_xdevice=1`.
+     *
+     * Used only as a fallback when Google bounces the documented `uplevelingstep/selection`
+     * redirect back to the QR page (the 302 ping-pong) — a dead-end on the QR page is worse than
+     * the legacy phone form, which at least renders the SMS option.
+     */
+    function buildChallengeFallbackUrl(href) {
+        const raw = String(href || '');
+        const cur = parseUrl(raw, 'https://accounts.google.com/');
+        if (!cur) return raw;
+        const target = new URL(raw, cur.origin);
+        target.pathname = target.pathname.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
+        const activeTL = searchParam(cur, 'TL') || searchParam(cur, 'tl');
+        if (activeTL) {
+            target.searchParams.delete('tl');
+            target.searchParams.set('TL', activeTL);
+        }
+        if (!target.searchParams.has('cid')) target.searchParams.set('cid', '1');
+        target.searchParams.set('idv_xdevice', '1');
+        return target.toString();
+    }
+
     const api = {
         version: 2,
         IPHONE_UA,
@@ -276,7 +302,8 @@
         isGoogleAccountsHost,
         computeGoogleVerificationUa,
         shouldResetDowngradeState,
-        buildDowngradeRedirectUrl
+        buildDowngradeRedirectUrl,
+        buildChallengeFallbackUrl
     };
 
     root.CamoufoxQrUaRules = api;

@@ -171,11 +171,26 @@ def qr_failure_label(res_json: dict) -> str:
 
     code = str(result.get("code") or res_json.get("code") or "")
     detail = str(result.get("error") or res_json.get("message") or "")
+    verdict = str(result.get("verdict") or "")
+
+    # The server classifies every attempt, so the button can say "this environment can never pass"
+    # instead of a generic failure that invites ten more clicks.
+    by_verdict = {
+        "sms-selection": "✓ 选短信",
+        "sms-fallback": "✓ 到短信页",
+        "environment-blocked": "⛔ 环境受限",
+        "challenge-spent": "⚠ 挑战已废",
+        "grant-failed": "⚠ 网络抖动",
+        "no-challenge": "⚠ 无验证页",
+    }
+    if verdict in by_verdict:
+        return by_verdict[verdict]
 
     by_code = {
         "no_qr_page": "⚠ 无验证页",
         "qr_not_found": "⚠ 无二维码",
         "rpc_failed": "⚠ 请求失败",
+        "redirect_bounced": "⚠ 挑战已废",
     }
     if code in by_code:
         return by_code[code]
@@ -490,7 +505,7 @@ class HudController(Foundation.NSObject):
             try:
                 url = f"http://127.0.0.1:{port}/rpc"
                 body = json.dumps({
-                    "method": "profile.downgradeGoogleQr",
+                    "method": "profile.verifyAccount",
                     "params": {"profileId": prof_id},
                 }).encode("utf-8")
                 req = urllib.request.Request(
@@ -505,8 +520,10 @@ class HudController(Foundation.NSObject):
                 with urllib.request.urlopen(req, timeout=q_timeout) as resp:
                     res_json = json.loads(resp.read().decode("utf-8"))
                 label = qr_failure_label(res_json)
-                detail = (res_json.get("result") or {}).get("error") or res_json.get("message") or ""
-                qr_detail = str(detail or "")
+                result_obj = res_json.get("result") or {}
+                detail = result_obj.get("error") or res_json.get("message") or ""
+                hint = result_obj.get("hint") or ""
+                qr_detail = str(hint or detail or "")
                 if detail:
                     print(f"[browser-hud] QR downgrade detail: {detail}", file=sys.stderr, flush=True)
             except urllib.error.HTTPError as err:

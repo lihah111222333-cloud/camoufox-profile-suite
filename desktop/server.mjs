@@ -95,6 +95,37 @@ function getCanonicalProfilesDirectory() {
     }
 }
 
+/**
+ * phone-edge 客户端的凭据来源：进程环境优先，其次 /etc/phone-edge/phone-edge.env（deb 安装后的位置）。
+ * 只在需要时才读文件，凭据不会出现在返回值里。
+ */
+function loadEdgeEnvFile(filePath) {
+    const target = filePath || process.env.PHONE_EDGE_ENV_FILE || '/etc/phone-edge/phone-edge.env';
+    const out = {};
+    try {
+        const raw = fs.readFileSync(target, 'utf8');
+        for (const line of raw.split('\n')) {
+            const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/.exec(line);
+            if (m) out[m[1]] = m[2];
+        }
+    } catch {
+        // 没有文件就只用进程环境
+    }
+    return out;
+}
+
+function buildEdgeClient(params = {}) {
+    const fileEnv = loadEdgeEnvFile(params.envFile);
+    const env = { ...fileEnv, ...process.env };
+    return createEdgeClient({
+        baseUrl: params.baseUrl || env.PHONE_EDGE_BASE || undefined,
+        username: params.username || env.EDGE_USERNAME || '',
+        password: params.password || env.EDGE_PASSWORD || '',
+        shellKey: params.shellKey || env.PHONE_SHELL_KEY || '',
+        timeoutMs: Number(params.timeoutMs) || 30000
+    });
+}
+
 function getDefaultProfilesDirectory() {
     return getCanonicalProfilesDirectory();
 }
@@ -115,6 +146,7 @@ import {
     startProfileNetworkEngine
 } from './netd-bridge.mjs';
 import { startLocalProxyRelay } from './proxy-relay.mjs';
+import { createEdgeClient, extractVerificationCode, normalizeTunnelEgress } from './edge-client.mjs';
 
 // Single source of truth for the Google QR→SMS User-Agent / redirect rules.
 // The very same file is loaded first by the bundled WebExtension
@@ -2294,18 +2326,70 @@ export async function openSessionApiRequestContext({ proxy = null, cookieSource 
     }
 }
 
-export async function executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl) {
-    if (!apiRequest || typeof apiRequest.get !== 'function') {
+/**
+ * Transport-level retry for the sequential Google round-trips below.
+ *
+ * Profile egress is host → local netd/relay → xfrpc tunnel → rotating residential proxy. A single
+ * fresh TLS connection through that chain is dropped often enough (socket hang up / aborted /
+ * SOCKS rejection) that one hiccup used to surface in the HUD as "⚠ 转换失败" without the request
+ * ever reaching Google — the QR page and the live tab were perfectly healthy.
+ *
+ * Every step here is a GET or an idempotent batchexecute call, so retrying a transport error only
+ * repeats work that never produced a response.
+ */
+const QR_TRANSPORT_ATTEMPTS = 3;
+const QR_TRANSPORT_BACKOFF_MS = 350;
+
+export function isQrTransportError(err) {
+    const message = String(err?.message || err || '');
+    return /socket hang up|aborted|ECONNRESET|ECONNREFUSED|ECONNABORTED|ETIMEDOUT|EPIPE|EAI_AGAIN|ENETUNREACH|ENETDOWN|Socks5 proxy rejected|Proxy connection ended|Connection closed|connection closed/i.test(message);
+}
+
+export function withQrTransportRetry(apiRequest, attempts = QR_TRANSPORT_ATTEMPTS) {
+    const run = async (kind, url, options) => {
+        let lastError = null;
+        for (let attempt = 1; attempt <= attempts; attempt += 1) {
+            try {
+                return await apiRequest[kind](url, options);
+            } catch (err) {
+                lastError = err;
+                if (attempt === attempts || !isQrTransportError(err)) throw err;
+                await new Promise((resolve) => setTimeout(resolve, QR_TRANSPORT_BACKOFF_MS * attempt));
+            }
+        }
+        throw lastError;
+    };
+    return {
+        get: (url, options) => run('get', url, options),
+        post: (url, options) => run('post', url, options)
+    };
+}
+
+export async function executeGoogleQrDowngradeViaApiRequest(rawApiRequest, qrUrl) {
+    if (!rawApiRequest || typeof rawApiRequest.get !== 'function') {
         return { ok: false, error: '当前浏览器上下文不支持代理网络请求' };
     }
+    const apiRequest = withQrTransportRetry(rawApiRequest);
     const baseHeaders = {
         'User-Agent': GOOGLE_VERIF_IPHONE_UA,
         'Accept-Language': 'en-US,en;q=0.9'
     };
+    // Keep the failing round-trip in the surfaced message: the HUD tooltip and the app log need
+    // to distinguish "short link resolve" from "modacintro permission" at a glance.
+    async function step(label, run) {
+        try {
+            return await run();
+        } catch (err) {
+            const detail = String(err?.message || err).split('\n')[0];
+            throw new Error(`${label}失败：${detail}`);
+        }
+    }
 
     let targetUrl = qrUrl;
     if (targetUrl.includes('g.co/verify/')) {
-        const shortResp = await apiRequest.get(targetUrl, { headers: baseHeaders });
+        const shortResp = await step('解析二维码短链', () =>
+            apiRequest.get(targetUrl, { headers: baseHeaders })
+        );
         const finalUrl = shortResp.url();
         if (finalUrl && finalUrl.includes('devicephoneverification/begin')) {
             targetUrl = finalUrl;
@@ -2320,7 +2404,9 @@ export async function executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl) {
         }
     }
 
-    const initResp = await apiRequest.get(targetUrl, { headers: baseHeaders });
+    const initResp = await step('打开二维码验证页', () =>
+        apiRequest.get(targetUrl, { headers: baseHeaders })
+    );
     const html = await initResp.text();
     const atMatch = html.match(/["']?SNlM0e["']?\s*[:=,]\s*["']([^"']+)["']/);
     const dshMatch = html.match(/["']?Qzxixc["']?\s*[:=,]\s*["']([^"']+)["']/);
@@ -2353,7 +2439,7 @@ export async function executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl) {
             'f.req': JSON.stringify([[[rpcid, JSON.stringify(payload), null, 'generic']]]),
             at
         });
-        const r = await apiRequest.post(url, {
+        const r = await step(`提交 ${rpcid} RPC`, () => apiRequest.post(url, {
             headers: {
                 ...baseHeaders,
                 'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
@@ -2361,7 +2447,7 @@ export async function executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl) {
                 Referer: targetUrl
             },
             data: body.toString()
-        });
+        }));
         return await r.text();
     }
 
@@ -2373,7 +2459,9 @@ export async function executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl) {
 
     const consentUrl =
         `https://accounts.google.com/devicephoneverification/consent?flow=browser&plt&dsh=${encodeURIComponent(dsh)}&hl=en&tl=${encodeURIComponent(tl)}`;
-    const consentResp = await apiRequest.get(consentUrl, { headers: baseHeaders });
+    const consentResp = await step('打开 consent 页面', () =>
+        apiRequest.get(consentUrl, { headers: baseHeaders })
+    );
     const consentHtml = await consentResp.text();
     const uuidMatch = consentHtml.match(
         /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i
@@ -2412,13 +2500,30 @@ export async function executeGoogleQrDowngradeInPage(page, qrUrl) {
     }
     try {
         const result = await page.evaluate(async (startUrl) => {
-            // Same-origin only: a credentialed fetch to g.co from an accounts.google.com page is a
-            // cross-origin request and is blocked by CORS (NetworkError). g.co short links must be
-            // resolved through the proxied API context before the in-page retry.
-            if (!/^https:\/\/accounts\.google\.com\//i.test(startUrl)) {
+            // g.co/verify/<code> is cross-origin for a credentialed fetch, but the redirect target
+            // (accounts.google.com/shorturl?ns=1&sc=<code>) is same-origin and holds the begin URL.
+            // Resolving it here keeps the whole chain on the tab's own Necko stack instead of the
+            // flaky Node APIRequestContext (which drops a large share of connections on the
+            // residential egress and used to fail the entire downgrade before it started).
+            let targetUrl = String(startUrl || '');
+            const shortMatch = /^https:\/\/g\.co\/verify\/([A-Za-z0-9_-]+)/i.exec(targetUrl);
+            if (shortMatch) {
+                const shortResp = await fetch(
+                    'https://accounts.google.com/shorturl?ns=1&sc=' + shortMatch[1],
+                    { credentials: 'include' }
+                );
+                const shortHtml = await shortResp.text();
+                const beginMatch = shortHtml.match(/devicephoneverification\/begin\?[^"'<>\s]+/);
+                if (!beginMatch) {
+                    return { ok: false, code: 'short_link_unresolved', error: '短链页未包含 devicephoneverification/begin 链接' };
+                }
+                targetUrl =
+                    'https://accounts.google.com/' +
+                    beginMatch[0].replace(/\\u003d/g, '=').replace(/\\u0026/g, '&').replace(/&quot;.*$/, '');
+            }
+            if (!/^https:\/\/accounts\.google\.com\//i.test(targetUrl)) {
                 return { ok: false, code: 'cross_origin', error: '页内降级仅支持 accounts.google.com 同源链接' };
             }
-            const targetUrl = startUrl;
 
             const initResp = await fetch(targetUrl, { credentials: 'include' });
             const html = await initResp.text();
@@ -2490,7 +2595,7 @@ export async function executeGoogleQrDowngradeInPage(page, qrUrl) {
                     error: `服务端未返回 [3,null,4] 降级许可: ${String(ydResp || '').slice(0, 80)}`
                 };
             }
-            return { ok: true, rid, ydResp, tl, transport: 'page' };
+            return { ok: true, rid, ydResp, tl, consentUrl, transport: 'page' };
         }, qrUrl);
         if (!result || typeof result !== 'object') {
             return { ok: false, error: '页内降级未返回结果' };
@@ -2511,8 +2616,10 @@ export async function resolveGoogleQrBeginUrl(apiRequest, qrUrl) {
     if (!raw) return null;
     if (/^https:\/\/accounts\.google\.com\//i.test(raw)) return raw;
     if (!apiRequest || typeof apiRequest.get !== 'function') return null;
+    // Same egress chain as the RPC path: retry the transport before giving up on the in-page retry.
+    const request = typeof apiRequest.get === 'function' ? withQrTransportRetry(apiRequest) : apiRequest;
     try {
-        const resp = await apiRequest.get(raw, { headers: { 'User-Agent': GOOGLE_VERIF_IPHONE_UA } });
+        const resp = await request.get(raw, { headers: { 'User-Agent': GOOGLE_VERIF_IPHONE_UA } });
         const finalUrl = resp.url();
         if (finalUrl && /^https:\/\/accounts\.google\.com\/.*devicephoneverification\/begin/i.test(finalUrl)) {
             return finalUrl;
@@ -2527,6 +2634,501 @@ export async function resolveGoogleQrBeginUrl(apiRequest, qrUrl) {
         }
     } catch {}
     return null;
+}
+
+/**
+ * Read the User-Agent that the downgraded tab will actually send.
+ *
+ * The QR→SMS downgrade depends on the tab looking like an iPad: the extension's
+ * webRequest listener and the Playwright route guard are both supposed to rewrite it, and when
+ * neither reaches the wire Google serves the desktop challenge whose submit RPC returns a bare
+ * error ("Something went wrong. Try again."). Reporting the observed value turns that silent
+ * miss into something the HUD tooltip, the app log and the caller can see.
+ */
+/**
+ * Record the challenge's own batchexecute round-trips (status + body) in the session.
+ *
+ * Google renders "Something went wrong. Try again." for a whole family of backend failures; the
+ * only way to tell an internal error from a rejected phone number is the raw RPC payload, which the
+ * traffic recorder does not keep (it stores request bodies only).
+ */
+function attachQrRpcLog(page, session) {
+    if (!page || typeof page.on !== 'function' || page.__qrRpcLogAttached) return;
+    page.__qrRpcLogAttached = true;
+    page.on('response', async (response) => {
+        try {
+            const url = String(response.url() || '');
+            if (!url.includes('/data/batchexecute')) return;
+            const body = await response.text().catch(() => '');
+            session.qrRpcLog = session.qrRpcLog || [];
+            session.qrRpcLog.push({
+                at: new Date().toISOString(),
+                status: response.status(),
+                rpc: (url.match(/rpcids=([^&]+)/) || [null, ''])[1],
+                sourcePath: decodeURIComponent((url.match(/source-path=([^&]+)/) || [null, ''])[1] || ''),
+                body: String(body).slice(0, 4000)
+            });
+            if (session.qrRpcLog.length > 30) session.qrRpcLog.shift();
+        } catch {}
+    });
+}
+
+/**
+ * Upstream `ua_spoof.js`: make the challenge page *report* itself as an iPad Mini, not just send the
+ * header. Without this the page's own fingerprint (navigator + browserinfo RPC) still describes a
+ * desktop Firefox while the header claims iPad — exactly the split identity Google rejects.
+ * Width/height are deliberately untouched (upstream does the same: resizing triggers a Closure relayout
+ * that resets the challenge).
+ */
+/**
+ * document_start 钩子：捕获 Google "用手机发短信" 页里 JS 拼出来的 `sms:` 深链。
+ * 这个 URI 里有目标号码和短信正文，但只在点击 Send SMS 的瞬间由 JS 生成；页面 DOM 里查不到。
+ * 存 localStorage（同源导航后仍可读），所以点击后即使页面跳走也能取回。
+ */
+const SMS_CAPTURE_INIT_SCRIPT = `(() => {
+    const KEY = '__smsCapture';
+    const isSms = (u) => typeof u === 'string' && /^(sms|smsto):/i.test(u.trim());
+    const save = (u) => {
+        try { if (isSms(u)) localStorage.setItem(KEY, String(u).trim()); } catch (e) {}
+    };
+    try {
+        const realOpen = window.open;
+        window.open = function (u) { save(u); return null; };
+    } catch (e) {}
+    // location.href = 'sms:...' 这种写法只能靠改 Location.prototype 的 setter 拦。
+    try {
+        const desc = Object.getOwnPropertyDescriptor(Location.prototype, 'href');
+        if (desc && desc.set) {
+            Object.defineProperty(Location.prototype, 'href', {
+                configurable: true,
+                enumerable: desc.enumerable,
+                get: desc.get,
+                set: function (value) {
+                    if (isSms(value)) { save(value); return; }
+                    return desc.set.call(this, value);
+                }
+            });
+        }
+    } catch (e) {}
+    try { if (typeof Location !== 'undefined' && Location.prototype) { Location.prototype.assign = function (u) { save(u); }; } } catch (e) {}
+    try { if (typeof Location !== 'undefined' && Location.prototype) { Location.prototype.replace = function (u) { save(u); }; } } catch (e) {}
+    try {
+        const proto = HTMLAnchorElement.prototype;
+        const realClick = proto.click;
+        proto.click = function () { save(this.getAttribute('href')); return realClick.apply(this, arguments); };
+    } catch (e) {}
+})();`;
+
+const IPHONE_UA_SPOOF_INIT_SCRIPT = `(() => {
+    const IPHONE_UA = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
+    const define = (name, value) => {
+        try { Object.defineProperty(navigator, name, { get: () => value, configurable: true }); } catch {}
+    };
+    define('userAgent', IPHONE_UA);
+    define('appVersion', "5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1");
+    define('platform', 'iPhone');
+    define('vendor', 'Apple Computer, Inc.');
+    define('maxTouchPoints', 5);
+    define('userAgentData', undefined);
+})();`;
+
+const IPAD_UA_SPOOF_INIT_SCRIPT = `(() => {
+    const IPAD_MINI_UA = "Mozilla/5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1";
+    const define = (name, value) => {
+        try { Object.defineProperty(navigator, name, { get: () => value, configurable: true }); } catch {}
+    };
+    define('userAgent', IPAD_MINI_UA);
+    define('appVersion', "5.0 (iPad; CPU OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1");
+    define('platform', 'iPad');
+    define('vendor', 'Apple Computer, Inc.');
+    define('maxTouchPoints', 5);
+    define('userAgentData', undefined);
+})();`;
+
+/**
+ * One-shot verdict for a 转短信 attempt.
+ *
+ * Google accepts exactly two shapes: the mobile-scan path, or `uplevelingstep/selection` reached
+ * through a *clean* (Google-owned) `continue`. Everything else is refused server-side, so a click
+ * must end with an actionable verdict instead of a generic failure the operator retries ten times.
+ */
+export function classifyQrOutcome(outcome = {}) {
+    const stage = String(outcome.stage || '');
+    const text = String(outcome.error || '');
+    if (outcome.ok && stage === 'selection') {
+        return {
+            verdict: 'sms-selection',
+            hint: '已进入短信/语音选择页：选 Text message → 填号 → 收 6 位码。'
+        };
+    }
+    if (outcome.ok && stage === 'iap-mobile') {
+        return {
+            verdict: 'sms-fallback',
+            hint: '已落到 IAP 短信页（移动 UA）。该页在拿不到干净挑战的环境里提交通常被回 [13]，只能算兜底。'
+        };
+    }
+    if (/cloudshell|setupsession|devshell|Cloud Shell/i.test(text)) {
+        return {
+            verdict: 'environment-blocked',
+            hint: 'Cloud Shell 建不了 devshell（setupsession 403），拿不到干净挑战；IAP 填号提交必被拒。换能开 Cloud Shell 的账号/环境，或用真实手机完成验证。'
+        };
+    }
+    if (stage === 'bounced') {
+        return {
+            verdict: 'challenge-spent',
+            hint: 'Google 把 uplevelingstep 打回了二维码（这条挑战的 continue 是第三方的）。改从 Cloud Shell 的 Verify 取一条干净挑战再点。'
+        };
+    }
+    if (stage === 'grant') {
+        return {
+            verdict: 'grant-failed',
+            hint: '降级链没跑通（出口网络丢连接的概率很高），隔几秒再点一次即可。'
+        };
+    }
+    if (stage === 'no_challenge') {
+        return { verdict: 'no-challenge', hint: '当前没有可用挑战：先用客户端/Cloud Shell 唤起二维码页。' };
+    }
+    return { verdict: 'unknown', hint: '未分类失败，看 landedUrl 与 profile.qrRpcLog。' };
+}
+
+/**
+ * Parse the "send this SMS from your phone" challenge out of the device-verification page.
+ *
+ * Google renders either an `sms:` deep link (number + pre-filled body) or plain text such as
+ * "Send this message to (+1) 650-253-0000: G-123456". Both shapes are handled, and the parser is
+ * pure so it can be unit-tested without a browser.
+ */
+export function parseDeviceSmsChallenge({ text = '', links = [] } = {}) {
+    const rawText = String(text || '');
+    for (const href of Array.isArray(links) ? links : []) {
+        const raw = String(href || '');
+        const m = /^sms(t o)?:([^?]+)(?:\?(?:body=)?(.+))?$/i.exec(raw);
+        if (m) {
+            const number = decodeURIComponent(m[2] || '').trim();
+            const message = decodeURIComponent((m[3] || '').replace(/\+/g, ' ')).trim();
+            if (number) return { number, message, source: 'sms-link' };
+        }
+    }
+    const numMatch = rawText.match(/(\+?\d[\d\s().-]{6,20}\d)/);
+    const codeMatch =
+        rawText.match(/\b(G-\d{6})\b/) ||
+        rawText.match(/\b([A-Z0-9]{1,4}-\d{4,8})\b/) ||
+        rawText.match(/\b(\d{6})\b/);
+    if (numMatch && codeMatch) {
+        return {
+            number: numMatch[1].replace(/\s+/g, ' ').trim(),
+            message: codeMatch[1],
+            source: 'text'
+        };
+    }
+    return { number: null, message: null, source: 'none' };
+}
+
+/**
+ * RFC 6238 TOTP（Base32 secret，SHA-1，30s，6 位）——与 HUD 里那份实现等价，服务端自用。
+ */
+export function computeTotpCode(secretOrUri, nowMs = Date.now()) {
+    let raw = String(secretOrUri || '').trim();
+    if (!raw) return null;
+    if (/^otpauth:\/\//i.test(raw)) {
+        try {
+            raw = new URL(raw).searchParams.get('secret') || '';
+        } catch {
+            return null;
+        }
+    }
+    const cleaned = raw.toUpperCase().replace(/[^A-Z2-7]/g, '');
+    if (cleaned.length < 8) return null;
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    let bits = '';
+    for (const ch of cleaned) {
+        const idx = alphabet.indexOf(ch);
+        if (idx < 0) continue;
+        bits += idx.toString(2).padStart(5, '0');
+    }
+    const bytes = [];
+    for (let i = 0; i + 8 <= bits.length; i += 8) bytes.push(parseInt(bits.slice(i, i + 8), 2));
+    const counter = Math.floor(nowMs / 1000 / 30);
+    const msg = Buffer.alloc(8);
+    msg.writeBigUInt64BE(BigInt(counter));
+    const digest = crypto.createHmac('sha1', Buffer.from(bytes)).update(msg).digest();
+    const offset = digest[digest.length - 1] & 0x0f;
+    const code = (digest.readUInt32BE(offset) & 0x7fffffff) % 1_000_000;
+    return String(code).padStart(6, '0');
+}
+
+async function readDowngradeUaDiagnostic(page) {
+    if (!page || typeof page.evaluate !== 'function') return null;
+    try {
+        const info = await page.evaluate(() => ({ userAgent: navigator.userAgent, url: location.href }));
+        const userAgent = String(info?.userAgent || '');
+        return {
+            userAgent,
+            url: String(info?.url || ''),
+            spoofed: userAgent === GOOGLE_VERIF_IPAD_MINI_UA
+        };
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Upstream (github.com/havenicec/google-qr-sms-helper) 的核心前提：
+ * 只有从 Google Cloud Console 的 Cloud Shell「Verify」入口唤出的二维码页，`continue` 才是纯净的
+ * `https://accounts.google.com/uplevelingstep/selection?TL=…&authuser=0&flowName=…&sarp=1&scc=1`。
+ * 第三方客户端（Antigravity / Gemini Code Assist）弹出的二维码页带多层嵌套 `continue`，Google 会把它
+ * 重新拦截回二维码页 —— 此时无论怎么降级都拿不到短信选择页，强行跳到 /challenge/iap 还会在提交手机号时
+ * 得到 "Something went wrong"。
+ */
+const CLOUD_CONSOLE_URL = 'https://console.cloud.google.com/';
+const CLOUD_SHELL_BUTTON_SELECTORS = [
+    'button[aria-label*="Cloud Shell"]',
+    'button[mattooltip*="Cloud Shell"]',
+    '[id*="cloudshell"] button',
+    '[id*="cloudshell"]'
+];
+
+export function isThirdPartyVerificationChallenge(rawHref) {
+    const raw = String(rawHref || '');
+    if (!raw.includes('/challenge/iap')) return false;
+    try {
+        const url = new URL(raw);
+        const cont = url.searchParams.get('continue') || '';
+        if (!cont) return false;
+        const contUrl = new URL(cont);
+        if (contUrl.hostname !== 'accounts.google.com') return false;
+        // A nested `continue=` points at a third-party OAuth client: Google re-intercepts the
+        // uplevelingstep redirect for those challenges.
+        return contUrl.searchParams.has('continue');
+    } catch {
+        return false;
+    }
+}
+
+const CLOUD_SHELL_ADVANCE_SCRIPT = `(() => {
+    const deepCollect = (root, out) => {
+        const queue = [root];
+        let guard = 0;
+        while (queue.length && guard < 4000) {
+            guard += 1;
+            const node = queue.shift();
+            if (!node) continue;
+            try {
+                if (node.querySelectorAll) {
+                    for (const el of node.querySelectorAll('button, a, [role="button"]')) out.push(el);
+                    for (const el of node.querySelectorAll('*')) if (el.shadowRoot) queue.push(el.shadowRoot);
+                }
+            } catch {}
+        }
+        return out;
+    };
+    const text = (el) => ((el.textContent || '').trim().replace(/\\s+/g, ' '));
+    const label = (el) => ((el.getAttribute && (el.getAttribute('aria-label') || '')) || '').trim();
+    const wanted = [
+        /^continue$/i,
+        /^ok,? got it$/i,
+        /^got it$/i,
+        /^dismiss$/i,
+        /^select a project$/i,
+        /^verify$/i,
+        /^verify now$/i
+    ];
+    const nodes = deepCollect(document, []);
+    for (const pattern of wanted) {
+        const hit = nodes.find((el) => pattern.test(text(el)) || pattern.test(label(el)));
+        if (!hit) continue;
+        const clickable = (hit.closest && hit.closest('button, a, [role="button"]')) || hit;
+        if (clickable.disabled) continue;
+        try {
+            clickable.click();
+            return { ok: true, clicked: text(hit) || label(hit) };
+        } catch {}
+    }
+    return { ok: false, reason: 'nothing_to_advance' };
+})()`;
+
+function safePageHref(page) {
+    try { return String(page?.url() || ''); } catch { return ''; }
+}
+
+/**
+ * Cloud Shell first-run wizard walker: dismiss banners, accept the free-tier consent, open the
+ * project picker and finally click Verify, until Google opens the QR challenge popup.
+ */
+async function advanceCloudShellUntilQr(context, page, deadline) {
+    const clicked = [];
+    while (Date.now() < deadline) {
+        for (const candidate of context.pages?.() || []) {
+            const href = safePageHref(candidate);
+            if (href.includes('/challenge/iap') && href.includes('/qrcode')) {
+                try {
+                    await candidate.waitForLoadState?.('domcontentloaded', { timeout: 15000 });
+                } catch {}
+                return candidate;
+            }
+        }
+        const frames = [page, ...(page.frames?.() || []).filter((f) => f !== page)];
+        for (const frame of frames) {
+            try {
+                const res = await frame.evaluate(CLOUD_SHELL_ADVANCE_SCRIPT);
+                if (res?.ok) {
+                    clicked.push(String(res.clicked || '').slice(0, 30));
+                    break;
+                }
+            } catch {}
+        }
+        await new Promise((resolve) => setTimeout(resolve, 900));
+    }
+    return null;
+}
+
+async function describePageForDiagnostics(page) {
+    try {
+        const info = await page.evaluate(() => ({
+            url: location.href,
+            text: (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 220)
+        }));
+        const frames = (page.frames?.() || []).filter((f) => f !== page).length;
+        return `url=${info.url} frames=${frames} text="${info.text}"`;
+    } catch (err) {
+        return `diagnostics failed: ${String(err?.message || err).split('\n')[0]}`;
+    }
+}
+
+async function clickInAnyFrame(page, clickScript, { totalMs = 20000, pollMs = 400 } = {}) {
+    const deadline = Date.now() + totalMs;
+    let lastReason = 'not_found';
+    while (Date.now() < deadline) {
+        const frames = [page, ...(page.frames?.() || []).filter((f) => f !== page)];
+        for (const frame of frames) {
+            try {
+                const res = await frame.evaluate(clickScript);
+                if (res && res.ok) return res;
+                if (res && res.reason) lastReason = res.reason;
+            } catch {}
+        }
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
+    }
+    return { ok: false, reason: lastReason };
+}
+
+const DEEP_CLICK_HELPER = `
+    const deepCollect = (root, out) => {
+        const queue = [root];
+        let guard = 0;
+        while (queue.length && guard < 4000) {
+            guard += 1;
+            const node = queue.shift();
+            if (!node) continue;
+            try {
+                if (node.querySelectorAll) {
+                    for (const el of node.querySelectorAll('button, a, [role="button"], [aria-label], [mattooltip]')) out.push(el);
+                    for (const el of node.querySelectorAll('*')) if (el.shadowRoot) queue.push(el.shadowRoot);
+                }
+            } catch {}
+        }
+        return out;
+    };
+    const labelOf = (el) => ((el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('mattooltip') || el.getAttribute('title'))) || '').trim();
+    const textOf = (el) => ((el.textContent || '').trim());
+`;
+
+const CLOUD_SHELL_CLICK_SCRIPT = `(() => {
+    ${DEEP_CLICK_HELPER}
+    const nodes = deepCollect(document, []);
+    const match = nodes.find((el) => /cloud\\s*shell/i.test(labelOf(el)) || /cloud\\s*shell/i.test(textOf(el)));
+    if (!match) return { ok: false, reason: 'no_cloud_shell_button', seen: nodes.length };
+    const clickable = (match.closest && match.closest('button, a, [role="button"]')) || match;
+    if (typeof clickable.click !== 'function') return { ok: false, reason: 'no_cloud_shell_button' };
+    clickable.click();
+    return { ok: true, clicked: 'cloud-shell', label: labelOf(match) || textOf(match).slice(0, 40) };
+})()`;
+
+const CLOUD_SHELL_VERIFY_SCRIPT = `(() => {
+    ${DEEP_CLICK_HELPER}
+    const nodes = deepCollect(document, []);
+    const match = nodes.find((el) => {
+        const text = textOf(el);
+        if (/^verify$/i.test(text)) return true;
+        return /^verify$/i.test(labelOf(el));
+    });
+    if (!match) return { ok: false, reason: 'no_verify_button', seen: nodes.length };
+    const clickable = (match.closest && match.closest('button, a, [role="button"]')) || match;
+    if (clickable.disabled) return { ok: false, reason: 'verify_disabled' };
+    clickable.click();
+    return { ok: true, clicked: 'verify', label: labelOf(match) || textOf(match).slice(0, 40) };
+})()`;
+
+const DISMISS_MODAL_SCRIPT = `(() => {
+    ${DEEP_CLICK_HELPER}
+    const nodes = deepCollect(document, []);
+    const match = nodes.find((el) => /^(dismiss|no thanks|got it|maybe later|关闭)$/i.test(textOf(el) || labelOf(el)));
+    if (!match) return { ok: false, reason: 'no_dismiss' };
+    const clickable = (match.closest && match.closest('button, a, [role="button"]')) || match;
+    if (typeof clickable.click === 'function') { clickable.click(); return { ok: true }; }
+    return { ok: false, reason: 'no_dismiss' };
+})()`;
+
+/**
+ * Drive Cloud Console → Cloud Shell → Verify and return the QR challenge page Google opens.
+ * That challenge is the only one whose `uplevelingstep/selection` redirect is not re-intercepted.
+ */
+export async function openCloudShellVerifyChallenge(session, { timeoutMs = 180000 } = {}) {
+    const context = session?.pwContext;
+    if (!context) throw new RpcError(409, '请先打开该环境的浏览器窗口后再执行二维码转短信');
+
+    // Google's Verify prompt only exists inside Cloud Shell, and which entry URL renders it depends
+    // on the account's project state: a console window with ?cloudshell=true, the web IDE URL, or
+    // the editor route. Walk them and retry once — the prompt is timing sensitive.
+    const entries = [
+        'https://console.cloud.google.com/welcome/new?cloudshell=true',
+        'https://shell.cloud.google.com/?show=ide%2Cterminal',
+        'https://console.cloud.google.com/cloudshell/editor'
+    ];
+    const page = await context.newPage();
+    const deadline = Date.now() + timeoutMs;
+    let lastError = null;
+
+    for (let round = 0; round < 2 && Date.now() < deadline; round += 1) {
+        for (const url of entries) {
+            if (Date.now() >= deadline) break;
+            try {
+                await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+                await clickInAnyFrame(page, DISMISS_MODAL_SCRIPT, { totalMs: 5000, pollMs: 400 });
+                await clickInAnyFrame(page, CLOUD_SHELL_CLICK_SCRIPT, { totalMs: 8000, pollMs: 400 });
+                const qrPage = await advanceCloudShellUntilQr(context, page, Math.min(deadline, Date.now() + 45000));
+                if (!qrPage) continue;
+                const qrUrl = safePageHref(qrPage);
+                // The Verify window is transient and can be closed by its opener: keep a stable tab.
+                await new Promise((resolve) => setTimeout(resolve, 1200));
+                if (qrPage.isClosed?.()) {
+                    const stable = await context.newPage();
+                    await stable.goto(qrUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+                    return { page: stable, url: safePageHref(stable) || qrUrl };
+                }
+                return { page: qrPage, url: qrUrl };
+            } catch (err) {
+                lastError = err;
+            }
+        }
+    }
+
+    const snapshot = await describePageForDiagnostics(page);
+    // 403 on /cloudshell/setupsession (visible as a shell stuck on "Cloud Shell is loading...") means
+    // the account has no usable GCP project, so Google never raises its Verify prompt. Say that
+    // outright instead of leaving a generic timeout.
+    const noProject =
+        /Try Google Cloud with \$300|Try for free|Start your Free Trial|Cloud Shell is loading/i.test(snapshot);
+    throw new RpcError(
+        502,
+        `Cloud Shell 未打开二维码验证页：${snapshot}${lastError ? `（最后一次错误：${String(lastError?.message || lastError).split('\n')[0]}）` : ''}` +
+            (noProject
+                ? '｜判定：该账号还没有可用的 GCP 项目，Cloud Shell 建不了 devshell（setupsession 403），Google 也就不会弹 Verify。先在 console.cloud.google.com 点一次「Try for free」开通试用项目（试用期不扣费），再重试。'
+                : '') +
+            '｜手动路径：本窗口打开 console.cloud.google.com → 右上角 >_ 打开 Cloud Shell → 面板里点 Continue/Verify，' +
+            '弹出的二维码窗口就是干净挑战（continue 指向 uplevelingstep/selection，无第三方嵌套），在那窗口再点「转短信」即可。',
+        'cloudshell_no_verify'
+    );
 }
 
 async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
@@ -2545,88 +3147,208 @@ async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
             return false;
         }
     });
-    const qrPage =
+    let qrPage =
         googlePages.find((p) => {
             try { return p.url().toLowerCase().includes('/qrcode'); } catch { return false; }
         }) ||
         googlePages[googlePages.length - 1] ||
         null;
 
-    if (!qrPage) {
-        return { ok: false, code: 'no_qr_page', error: '当前未打开 accounts.google.com 验证页面' };
+    const hrefOf = (p) => {
+        try { return String(p?.url() || ''); } catch { return ''; }
+    };
+
+    // 1) Try the challenge already on screen. The UA now actually reaches the wire, so a
+    //    third-party challenge can succeed on its own — no Cloud Shell detour required.
+    // 2) If Google bounces `uplevelingstep/selection` back to the QR page, re-acquire a canonical
+    //    challenge through Cloud Console → Cloud Shell → Verify (upstream's stated precondition)
+    //    and retry there.
+    let qrUrl = null;
+
+    const readQr = async (page, waitMs = 0) => {
+        const deadline = Date.now() + waitMs;
+        let hit = await extractGoogleQrUrlReadOnly(page);
+        while (!hit && Date.now() < deadline) {
+            await new Promise((resolve) => setTimeout(resolve, 700));
+            hit = await extractGoogleQrUrlReadOnly(page);
+        }
+        return hit;
+    };
+
+    // A tab that already sits on the SMS form (`/challenge/iap` + idv_xdevice=1) must NOT run the
+    // chain again: the challenge is single-use, and a second pass makes Google 500 the OAuth
+    // `signin/continue` of an already spent `plt`.
+    const existingHref = safePageHref(qrPage);
+    if (qrPage && /\/challenge\/iap(?!\/qrcode)/i.test(existingHref) && existingHref.includes('idv_xdevice=1')) {
+        return {
+            ok: true,
+            alreadyAtChallenge: true,
+            landedUrl: existingHref,
+            message: '当前标签页已经停在短信验证页，直接填号码提交即可（不要再点转短信，挑战只能用一次）。'
+        };
     }
 
-    const qrUrl = await extractGoogleQrUrlReadOnly(qrPage);
+    const attempt = async (page, url, source) => {
+        // Phone-scanning leg must look like an iPhone: the extension's webRequest rewrite never
+        // reaches the wire on this build, a page-level extra header does (verified from the
+        // pre-TLS wire log), so set it explicitly and switch to iPad Mini for the challenge page.
+        await page
+            .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA, 'Accept-Language': 'en-US,en;q=0.9' })
+            .catch(() => {});
+        const grant = await executeGoogleQrDowngradeInPage(page, url).catch((err) => ({
+            ok: false,
+            error: String(err?.message || err).split('\n')[0]
+        }));
+        if (!grant.ok) return { ok: false, stage: 'grant', source, error: grant.error || '降级请求失败' };
+
+        const curHref = safePageHref(page);
+        const target = QR_UA_RULES ? QR_UA_RULES.buildDowngradeRedirectUrl(curHref) : curHref;
+        let navResponse = null;
+        if (target && target !== curHref) {
+            await page
+                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA, 'Accept-Language': 'en-US,en;q=0.9' })
+                .catch(() => {});
+            await page.addInitScript?.(IPAD_UA_SPOOF_INIT_SCRIPT).catch(() => {});
+            navResponse = await page
+                .goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 })
+                .catch(() => null);
+        }
+        attachQrRpcLog(page, session);
+        // Google answers a rejected uplevelingstep with a 302 chain into /signin/continue and back to
+        // /challenge/iap/qrcode. Reading the URL immediately after `goto` catches an intermediate
+        // state and used to report ok:true for a bounce — settle first, then require a 200 landing on
+        // the selection page.
+        await new Promise((resolve) => setTimeout(resolve, 1200));
+        const landed = safePageHref(page);
+        const navStatus = navResponse ? navResponse.status() : null;
+        const reachedSelection =
+            /uplevelingstep|idvuplevelingui/i.test(landed) &&
+            !/signin\/continue|challenge\/iap/i.test(landed) &&
+            (navStatus === null || navStatus === 200);
+        if (reachedSelection) {
+            return { ok: true, stage: 'selection', source, grant, redirectUrl: target, landedUrl: landed };
+        }
+
+        // Third-party challenges always bounce here (Google re-intercepts a nested `continue`).
+        // Fallback 1: the same IAP challenge without `/qrcode`, opened as an iPad Mini. Google only
+        // serves the mobile SMS variant (and accepts its phone submit) for a mobile-looking client;
+        // with the desktop UA this page renders but answers every submit with `[13]`.
+        try {
+            const iap = new URL(curHref);
+            iap.pathname = iap.pathname.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
+            if (!iap.searchParams.has('cid')) iap.searchParams.set('cid', '1');
+            iap.searchParams.set('authuser', '0');
+            iap.searchParams.set('idv_xdevice', '1');
+            await page
+                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA, 'Accept-Language': 'en-US,en;q=0.9' })
+                .catch(() => {});
+            await page.addInitScript?.(IPAD_UA_SPOOF_INIT_SCRIPT).catch(() => {});
+            await page.goto(iap.toString(), { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            const iapLanded = safePageHref(page);
+            if (/\/challenge\/iap(?!\/qrcode)/i.test(iapLanded)) {
+                return {
+                    ok: true,
+                    stage: 'iap-mobile',
+                    source,
+                    grant,
+                    redirectUrl: target,
+                    landedUrl: iapLanded,
+                    consentUrl: grant.consentUrl
+                };
+            }
+        } catch {}
+
+        // Fallback 2: the device-verification UI the scanning phone would see (grant-driven).
+        if (grant.consentUrl) {
+            await page
+                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA, 'Accept-Language': 'en-US,en;q=0.9' })
+                .catch(() => {});
+            await page.addInitScript?.(IPHONE_UA_SPOOF_INIT_SCRIPT).catch(() => {});
+            await page.goto(grant.consentUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            const consentLanded = safePageHref(page);
+            const consentOk = /devicephoneverification\/(consent|begin|initiate)/i.test(consentLanded);
+            return {
+                ok: consentOk,
+                stage: consentOk ? 'device-ui' : 'bounced',
+                source,
+                grant,
+                redirectUrl: target,
+                landedUrl: consentLanded,
+                consentUrl: grant.consentUrl
+            };
+        }
+
+        return { ok: false, stage: 'bounced', source, grant, redirectUrl: target, landedUrl: landed };
+    };
+
+    if (!qrPage) {
+        // Fail fast: the HUD gives this RPC 45s, and hunting for a challenge through Cloud Console
+        // must never be the price of clicking 转短信 on a tab without a QR page.
+        return {
+            ...classifyQrOutcome({ stage: 'no_challenge' }),
+            ok: false,
+            code: 'no_qr_page',
+            error: '当前标签页不是 Google 二维码验证页：先用客户端重新唤起二维码页，再点转短信'
+        };
+    }
+
+    qrUrl = await readQr(qrPage);
     if (!qrUrl) {
         return { ok: false, code: 'qr_not_found', error: '未在当前页面识别到 Google 验证二维码' };
     }
 
-    // Background RPCs must egress through the profile proxy and reuse the live browser
-    // cookies: context.request would otherwise connect from the host IP and mismatch the session.
-    const proxyOption = resolveSessionProxyOption(session);
-    let apiRequest = null;
-    let res;
-    try {
-        apiRequest = await openSessionApiRequestContext({
-            proxy: proxyOption,
-            cookieSource: session.pwContext
-        });
-        res = await executeGoogleQrDowngradeViaApiRequest(apiRequest, qrUrl);
-        if (!res.ok) {
-            // Transport fingerprint mismatch (Node TLS vs Necko): retry inside the live page.
-            // g.co short links are cross-origin there, so resolve them through the API context first.
-            const pageTarget = await resolveGoogleQrBeginUrl(apiRequest, qrUrl);
-            if (!pageTarget) {
-                res = { ...res, error: `${res.error || '降级请求失败'}（页内重试：无法在代理通道解析二维码短链）` };
-            } else {
-                const inPage = await executeGoogleQrDowngradeInPage(qrPage, pageTarget);
-                if (inPage.ok) {
-                    res = inPage;
-                } else if (!res.error && inPage.error) {
-                    res = inPage;
-                } else {
-                    res = { ...res, error: `${res.error || '降级请求失败'}（页内重试：${inPage.error || '未知错误'}）` };
-                }
+    let outcome = await attempt(qrPage, qrUrl, 'current-tab');
+
+    // Only a *bounced* redirect justifies the Cloud Shell detour: the challenge is spent, so a new
+    // canonical one is the only way forward. Everything else returns immediately.
+    if (!outcome.ok && outcome.stage === 'bounced') {
+        try {
+            const entry = await openCloudShellVerifyChallenge(session, { timeoutMs: 60000 });
+            const entryQr = await readQr(entry.page, 12000);
+            if (entryQr) {
+                qrPage = entry.page;
+                const second = await attempt(entry.page, entryQr, 'cloud-shell');
+                if (second.ok) outcome = second;
             }
+        } catch (err) {
+            // Keep the reason: it is what tells the operator "this environment can never pass"
+            // instead of leaving them to click again and again.
+            const reason = String(err?.message || err).split('\n')[0];
+            console.warn(`[Camoufox Studio] Cloud Shell entry failed: ${reason}`);
+            outcome = {
+                ...outcome,
+                error: `${outcome.error || 'Google 把 uplevelingstep 打回了二维码页'}｜Cloud Shell：${reason}`
+            };
         }
-        try {
-            const storage = apiRequest?.storageState ? await apiRequest.storageState() : null;
-            if (Array.isArray(storage?.cookies) && storage.cookies.length > 0) {
-                await session.pwContext.addCookies?.(storage.cookies);
-            }
-        } catch {}
-    } catch (err) {
-        return { ok: false, code: 'rpc_failed', error: String(err?.message || err) };
-    } finally {
-        try {
-            await apiRequest?.dispose?.();
-        } catch {}
     }
-    if (!res.ok) {
-        return { ok: false, code: 'rpc_failed', error: res.error || '降级请求失败' };
+    if (!outcome.ok) {
+        return {
+            ...classifyQrOutcome(outcome),
+            ok: false,
+            code: outcome.stage === 'bounced' ? 'redirect_bounced' : 'page_failed',
+            error:
+                outcome.stage === 'bounced'
+                    ? `Google 把 uplevelingstep 打回了二维码页，继续在那页提交只会得到旧表单报错。着陆：${outcome.landedUrl}`
+                    : outcome.error || '降级请求失败',
+            stage: outcome.stage,
+            landedUrl: outcome.landedUrl || null
+        };
     }
 
-    if (!session.downgradedPages) {
-        session.downgradedPages = new WeakSet();
-    }
-    session.downgradedPages.add(qrPage);
-
-    const curHref = qrPage.url();
-    // Shared with the extension: never follow `continue=.../uplevelingstep/...` while the tab is
-    // already inside /challenge/iap (that dropped the live session path and caused a 302 loop).
-    const redirectTarget = QR_UA_RULES
-        ? QR_UA_RULES.buildDowngradeRedirectUrl(curHref)
-        : curHref;
-
-    if (redirectTarget && redirectTarget !== curHref) {
-        await qrPage.goto(redirectTarget, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
-    }
+    const uaDiagnostic = await readDowngradeUaDiagnostic(qrPage);
     return {
+        ...classifyQrOutcome(outcome),
         ok: true,
-        rid: res.rid,
-        tl: res.tl,
-        redirectUrl: redirectTarget,
-        proxied: Boolean(proxyOption)
+        rid: outcome.grant?.rid,
+        tl: outcome.grant?.tl,
+        redirectUrl: outcome.redirectUrl,
+        landedUrl: outcome.landedUrl,
+        proxied: Boolean(resolveSessionProxyOption(session)),
+        ua: uaDiagnostic?.userAgent || null,
+        uaSpoofed: uaDiagnostic ? uaDiagnostic.spoofed : null,
+        challengeSource: outcome.source
     };
 }
 
@@ -3796,7 +4518,12 @@ function writeFirefoxUserJs(browserDataDir, firefoxUserPrefs = {}, { allowUnsign
         : {};
     const finalPrefs = {
         ...sanitizedPrefs,
-        ...enforcedAddonPrefs
+        ...enforcedAddonPrefs,
+        // 短信验证流程要的是「点 Send SMS 就把 sms: 深链交给系统处理程序」：
+        // 关掉外链协议确认框，否则每次都要人工点「Open Link」，自动化断在这里。
+        'network.protocol-handler.external.sms': true,
+        'network.protocol-handler.warn-external.sms': false,
+        'network.protocol-handler.expose.sms': true
     };
     for (const [k, v] of Object.entries(finalPrefs)) {
         if (v === undefined || v === null) continue;
@@ -9186,6 +9913,519 @@ async function handleRpc(method, params = {}) {
 
         case 'debug_inspect_profile':
             return debugInspectProfile(state, params);
+
+        // Diagnostics: does a per-page extra header actually reach the wire on Camoufox?
+        case 'profile.uaProbe': {
+            const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
+            if (!target?.pwContext) throw new RpcError(409, '请先打开该环境的浏览器窗口');
+            const pages = target.pwContext.pages?.() || [];
+            const page = pages[pages.length - 1];
+            if (!page) throw new RpcError(409, '没有可用标签页');
+            const probeUrl = String(params?.url || 'https://accounts.google.com/devicephoneverification/ua-probe-extra-headers');
+            let extraApplied = false;
+            try {
+                await page.setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA });
+                extraApplied = true;
+            } catch (err) {
+                return { ok: false, extraApplied: false, error: String(err?.message || err).split('\n')[0] };
+            }
+            await page.goto(probeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+            const ua = await page.evaluate(() => navigator.userAgent).catch(() => null);
+            return { ok: true, extraApplied, probeUrl, landedUrl: safePageHref(page), pageUserAgent: ua };
+        }
+
+        // Small, explicit page-driving primitive: the classic 转短信 chain is useless once a
+        // challenge is spent, and the remaining paths (project / Cloud Shell / Verify dialogs) are
+        // ordinary UI. Actions are literal and idempotent-ish; nothing is injected into Google's JS.
+        case 'profile.pageAction': {
+            const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
+            if (!target?.pwContext) throw new RpcError(409, '请先打开该环境的浏览器窗口');
+            const pages = target.pwContext.pages?.() || [];
+            const page = params?.pageIndex != null ? pages[Number(params.pageIndex)] : pages[pages.length - 1];
+            if (!page) throw new RpcError(409, '没有可用标签页');
+            if (params?.userAgent) {
+                await page.setExtraHTTPHeaders?.({ 'User-Agent': String(params.userAgent) }).catch(() => {});
+            }
+            const done = [];
+            for (const action of Array.isArray(params?.actions) ? params.actions : []) {
+                try {
+                    if (action.goto) {
+                        await page.goto(String(action.goto), { waitUntil: 'domcontentloaded', timeout: 45000 });
+                        done.push({ goto: action.goto });
+                    } else if (action.fill) {
+                        await page.locator(String(action.fill.selector)).first().fill(String(action.fill.text ?? ''), { timeout: 12000 });
+                        done.push({ fill: action.fill.selector });
+                    } else if (action.clickText) {
+                        await page.getByText(new RegExp(String(action.clickText), 'i')).first().click({ timeout: 12000 });
+                        done.push({ clickText: action.clickText });
+                    } else if (action.clickRole) {
+                        await page.getByRole(action.clickRole.role || 'button', { name: new RegExp(String(action.clickRole.name), 'i') }).first()
+                            .click({ timeout: 12000 });
+                        done.push({ clickRole: action.clickRole.name });
+                    } else if (action.clickSelector || action.clickAt) {
+                        // 真实鼠标点击（走 page.mouse），带 user activation —— 外链协议(sms:) 只认这个，
+                        // JS 的 element.click() 没有 user gesture，Firefox 不会交给系统。
+                        let x = action.clickAt?.x;
+                        let y = action.clickAt?.y;
+                        if (action.clickSelector) {
+                            const box = await page.locator(String(action.clickSelector)).first().boundingBox({ timeout: 12000 });
+                            if (!box) throw new Error(`selector 无可见区域: ${action.clickSelector}`);
+                            x = box.x + box.width / 2;
+                            y = box.y + box.height / 2;
+                        }
+                        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('clickAt 需要 x/y');
+                        await page.mouse.move(x, y);
+                        await page.mouse.down();
+                        await page.mouse.up();
+                        done.push({ clickAt: { x: Math.round(x), y: Math.round(y) } });
+                    } else if (action.eval) {
+                        const value = await page.evaluate(String(action.eval));
+                        done.push({ eval: String(action.eval).slice(0, 60), value: value === undefined ? null : value });
+                    } else if (action.press) {
+                        await page.keyboard.press(String(action.press));
+                        done.push({ press: action.press });
+                    } else if (action.wait) {
+                        await new Promise((resolve) => setTimeout(resolve, Number(action.wait) || 1000));
+                        done.push({ wait: action.wait });
+                    }
+                } catch (err) {
+                    done.push({ error: `${JSON.stringify(action).slice(0, 60)}: ${String(err?.message || err).split('\n')[0]}` });
+                    if (action.optional !== true) break;
+                }
+            }
+            const maxText = Number.isInteger(params?.maxText) ? params.maxText : 300;
+            const info = await page
+                .evaluate(() => ({
+                    text: (document.body?.innerText || '').replace(/[ \t]+/g, ' ').slice(0, 4000),
+                    smsLinks: Array.from(document.querySelectorAll('a[href^="sms:"], a[href^="SMSTO:"]'))
+                        .map((a) => a.getAttribute('href'))
+                        .filter(Boolean)
+                        .slice(0, 5),
+                    inputs: Array.from(document.querySelectorAll('input')).map((i) => ({
+                        type: i.getAttribute('type') || '',
+                        name: i.getAttribute('name') || '',
+                        value: String(i.value || '').slice(0, 40)
+                    })).slice(0, 10)
+                }))
+                .catch(() => ({ text: '', smsLinks: [], inputs: [] }));
+            return { ok: true, done, url: safePageHref(page), text: String(info.text || '').slice(0, maxText), smsLinks: info.smsLinks, inputs: info.inputs };
+        }
+
+        // One-button entry (HUD 的「转短信」): acquire a challenge when the tab has none, then run the
+        // whole downgrade, and always answer with a verdict the operator can act on.
+        case 'profile.verifyAccount': {
+            const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
+            if (!target?.pwContext) {
+                throw new RpcError(409, '请先打开该环境的浏览器窗口后再执行二维码转短信');
+            }
+            const pages = target.pwContext.pages?.() || [];
+            const hasChallenge = pages.some((p) => {
+                try {
+                    const u = String(p.url() || '');
+                    return u.includes('/challenge/iap');
+                } catch {
+                    return false;
+                }
+            });
+            if (!hasChallenge) {
+                try {
+                    await openCloudShellVerifyChallenge(target, { timeoutMs: 60000 });
+                } catch (err) {
+                    const reason = String(err?.message || err).split('\n')[0];
+                    const outcome = { ok: false, stage: 'no_challenge', error: reason };
+                    return {
+                        ...classifyQrOutcome(outcome),
+                        ok: false,
+                        code: 'environment_blocked',
+                        error: `拿不到验证挑战：${reason}`
+                    };
+                }
+            }
+            return downgradeGoogleQrForProfile(state, { profileId: params?.profileId });
+        }
+
+        // 「手机发短信」验证：用 iPhone UA 打开 g.co/verify 链接，走完 consent，读出目标号码与短信内容。
+        // 使用者只需要用自己的手机把这条短信发出去，无需扫码、无需收码。
+        case 'profile.openDeviceVerifySms': {
+            const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
+            if (!target?.pwContext) throw new RpcError(409, '请先打开该环境的浏览器窗口');
+            const verifyUrl = String(params?.url || '').trim();
+            if (!/^https:\/\/(g\.co|accounts\.google\.com)\//i.test(verifyUrl)) {
+                throw new RpcError(400, '需要 g.co/verify/… 或 accounts.google.com 的验证链接');
+            }
+            const pages = target.pwContext.pages?.() || [];
+            const page = pages[pages.length - 1];
+            if (!page) throw new RpcError(409, '没有可用标签页');
+
+            await page
+                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA, 'Accept-Language': 'en-US,en;q=0.9' })
+                .catch(() => {});
+            await page.addInitScript?.(IPHONE_UA_SPOOF_INIT_SCRIPT).catch(() => {});
+            await page.addInitScript?.(SMS_CAPTURE_INIT_SCRIPT).catch(() => {});
+            await page.goto(verifyUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
+
+            // g.co short links land on an interstitial ("Tap to continue to the URL you entered").
+            try {
+                await page.getByRole('button', { name: /^continue$/i }).first().click({ timeout: 6000 });
+            } catch {}
+
+            // Capture the `sms:` deep link Google builds in JS: intercept window.open and remember the
+            // URI in localStorage so it survives the navigation that clicking "Send SMS" triggers.
+            await page
+                .evaluate(() => {
+                    try {
+                        localStorage.removeItem('__smsCapture');
+                        window.open = function (u) {
+                            try {
+                                localStorage.setItem('__smsCapture', String(u));
+                            } catch {}
+                            return null;
+                        };
+                    } catch {}
+                })
+                .catch(() => {});
+
+            const deadline = Date.now() + (Number(params?.timeoutMs) || 90000);
+            let best = { number: null, message: null, source: 'none' };
+            let lastText = '';
+            while (Date.now() < deadline) {
+                const info = await page
+                    .evaluate(() => ({
+                        text: (document.body?.innerText || '').slice(0, 4000),
+                        links: Array.from(document.querySelectorAll('a[href^="sms:"], a[href^="SMSTO:"]')).map((a) =>
+                            a.getAttribute('href')
+                        )
+                    }))
+                    .catch(() => ({ text: '', links: [] }));
+                lastText = String(info.text || '');
+                const captured = await page
+                    .evaluate(() => {
+                        try {
+                            return localStorage.getItem('__smsCapture') || '';
+                        } catch {
+                            return '';
+                        }
+                    })
+                    .catch(() => '');
+                const parsed = parseDeviceSmsChallenge({
+                    text: lastText,
+                    links: [...(info.links || []), captured].filter(Boolean)
+                });
+                if (parsed.number && parsed.message) {
+                    best = parsed;
+                    break;
+                }
+                // Walk the wizard: consent → continue → send/verify.
+                let advanced = false;
+                for (const label of ['send sms', 'continue', 'next', 'send', 'verify', 'got it', 'agree']) {
+                    try {
+                        await page.getByRole('button', { name: new RegExp(`^${label}$`, 'i') }).first().click({ timeout: 1200 });
+                        advanced = true;
+                        break;
+                    } catch {}
+                }
+                await new Promise((resolve) => setTimeout(resolve, advanced ? 1500 : 900));
+            }
+            return {
+                ok: Boolean(best.number && best.message),
+                ...best,
+                url: safePageHref(page),
+                snippet: lastText.replace(/\s+/g, ' ').slice(0, 400)
+            };
+        }
+
+        // ---- phone-edge (NexusEdge/netd) 接入 ------------------------------------------------
+        // 客户端（phone-edge.service / 容器）在 127.0.0.1:18080 透出后台接口；这里只做 HTTP。
+        // 敲门 + mTLS + CONNECT 隧道由 netd 负责，所以前置判据就是 /healthz 是否 ok。
+        case 'edge.status': {
+            const client = buildEdgeClient(params);
+            const health = await client.health();
+            let me = null;
+            let authError = null;
+            if (health.ok) {
+                try {
+                    me = await client.me();
+                } catch (err) {
+                    authError = String(err?.message || err).split('\n')[0];
+                }
+            }
+            return {
+                ok: Boolean(health.ok),
+                baseUrl: client.baseUrl,
+                health,
+                authError,
+                user: me?.user || me || null,
+                hint: health.ok
+                    ? null
+                    : 'phone-edge 客户端没通：先 `curl http://127.0.0.1:18080/healthz` 应为 ok；不通时检查容器/deb 是否在跑、客户端证书与敲门是否正常。'
+            };
+        }
+
+        case 'edge.login': {
+            const client = buildEdgeClient(params);
+            const session = await client.login();
+            return { ok: true, expiresAt: session.expiresAt, user: session.user };
+        }
+
+        case 'edge.registerIp': {
+            const client = buildEdgeClient(params);
+            const result = await client.registerIp();
+            return { ok: Boolean(result?.ok), result };
+        }
+
+        case 'edge.tunnels': {
+            const client = buildEdgeClient(params);
+            const list = await client.tunnels({ limit: params?.limit, offset: params?.offset, status: params?.status });
+            return { ok: true, total: list.total, items: list.items };
+        }
+
+        // 隧道出口 → 可直接喂给代理设置；这是「用他的 VPN」那一步。
+        case 'edge.tunnelEgress': {
+            const client = buildEdgeClient(params);
+            const list = await client.tunnels({ limit: params?.limit || 50 });
+            const egress = list.items.map((item) => normalizeTunnelEgress(item)).filter(Boolean);
+            return { ok: true, total: list.total, egress };
+        }
+
+        case 'edge.tunnelAction': {
+            const client = buildEdgeClient(params);
+            const result = await client.tunnelAction(params?.sn, String(params?.action || 'status'));
+            return { ok: true, result };
+        }
+
+        // 取验证码：短信消息按号码/任务过滤，直接给最新一条里的验证码。
+        case 'edge.smsCode': {
+            const client = buildEdgeClient(params);
+            const messages = await client.smsMessages({
+                phone: params?.phone,
+                task_id: params?.taskId,
+                limit: params?.limit || 10
+            });
+            const items = messages.items
+                .map((item) => ({
+                    text: String(item.text || item.body || item.content || ''),
+                    from: item.from || item.sender || null,
+                    at: item.created_at || item.received_at || item.time || null
+                }))
+                .filter((item) => item.text);
+            const latest = items[0] || null;
+            return {
+                ok: Boolean(latest),
+                code: latest ? extractVerificationCode(latest.text) : null,
+                latest,
+                count: items.length,
+                hint: latest ? null : '该号码暂无短信记录：确认任务已下发、设备在线，或稍后重试。'
+            };
+        }
+
+        case 'edge.smsTasks': {
+            const client = buildEdgeClient(params);
+            const list = await client.smsTasks({
+                phone: params?.phone,
+                status: params?.status,
+                limit: params?.limit || 20
+            });
+            return { ok: true, total: list.total, items: list.items };
+        }
+
+        // ---- Antigravity 账号验证链接（复用 cockpit-tools 侧的 CLI）-------------------------
+        // App 里「验证 / 复制验证链接」按钮的等价物：读账号 OAuth token → loadCodeAssist →
+        // 取 validation_url。CLI 自己处理 token 刷新与 curl 传输，这里只做进程编排与解析。
+        case 'antigravity.link':
+        case 'antigravity.links': {
+            const cliCandidates = [
+                process.env.ANTIGRAVITY_CLI,
+                path.join(getDefaultProfilesDirectory(), '../../cockpit-tools/scripts/antigravity-verify-cli.mjs'),
+                '/Volumes/hello/wj/cockpit-tools/scripts/antigravity-verify-cli.mjs'
+            ].filter(Boolean);
+            const cli = cliCandidates.find((candidate) => {
+                try {
+                    return fs.existsSync(candidate);
+                } catch {
+                    return false;
+                }
+            });
+            if (!cli) throw new RpcError(500, '找不到 antigravity-verify-cli.mjs（用 ANTIGRAVITY_CLI 指定）');
+            const argv = [cli, params?.account || params?.home ? 'link' : 'accounts'];
+            if (params?.home) argv.push('--home', String(params.home));
+            const out = await new Promise((resolve, reject) => {
+                execFile(process.execPath, argv, { timeout: 180000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
+                    if (err) return reject(new RpcError(502, `CLI 失败：${String(stderr || err.message).split('\n')[0]}`));
+                    resolve(String(stdout || ''));
+                });
+            });
+            const rows = out
+                .split('\n')
+                .map((line) => line.trim())
+                .filter((line) => line.startsWith('{'))
+                .map((line) => {
+                    try {
+                        return JSON.parse(line);
+                    } catch {
+                        return null;
+                    }
+                })
+                .filter(Boolean);
+            const needle = String(params?.account || '').toLowerCase();
+            const filtered = needle
+                ? rows.filter(
+                      (row) =>
+                          String(row.email || '').toLowerCase() === needle ||
+                          String(row.hash || '').toLowerCase().startsWith(needle.slice(0, 12)) ||
+                          decodeURIComponent(String(row.validation_url || '')).toLowerCase().includes(needle)
+                  )
+                : rows;
+            return {
+                ok: filtered.some((row) => row.validation_url) || filtered.some((row) => row.needsVerification === false),
+                rows: filtered,
+                links: filtered.filter((row) => row.validation_url).map((row) => ({ hash: row.hash, email: row.email, url: row.validation_url }))
+            };
+        }
+
+        // 按地区给环境换代理：验证/收码必须「IP 地区 == 收码号码地区」，否则 Google 下发的短码
+        // 那边根本收不到。地区用代理的 last_country（探测过一次就有）。
+        case 'profile.setProxyRegion': {
+            const profileId = String(params?.profileId || '').trim();
+            const region = String(params?.region || '').trim().toUpperCase();
+            const profile = state.profiles.find((item) => item.id === profileId);
+            if (!profile) throw new RpcError(404, 'Profile not found.');
+            if (!region) throw new RpcError(400, '需要 region（US / JP …）');
+            const candidates = state.proxies.filter(
+                (proxy) => String(proxy.last_country || '').toUpperCase() === region && proxy.kind !== 'wireguard'
+            );
+            if (!candidates.length) {
+                const available = [...new Set(state.proxies.map((proxy) => String(proxy.last_country || '').toUpperCase()).filter(Boolean))];
+                throw new RpcError(
+                    409,
+                    `没有 ${region} 地区的代理；当前可用地区：${available.join(' / ') || '无'}`,
+                    'no_region_proxy'
+                );
+            }
+            const picked = candidates.find((proxy) => proxy.id !== profile.proxy_id) || candidates[0];
+            const previousProxyId = profile.proxy_id;
+            profile.proxy_id = picked.id;
+            profile.allow_no_proxy = false;
+            saveState(state);
+            try {
+                syncDiskProfileMetadata(profilesDir, profile, findPreset(profile.persona_id), profile.timezone || null, picked);
+            } catch (err) {
+                console.warn(`[Camoufox Studio] proxy metadata sync failed: ${String(err?.message || err).split('\n')[0]}`);
+            }
+            appendAudit(state, 'profile.set_proxy_region', profile.id, {
+                from: previousProxyId,
+                to: picked.id,
+                region
+            });
+            return {
+                ok: true,
+                profileId,
+                region,
+                proxy: { id: picked.id, host: picked.host, port: picked.port, kind: picked.kind, last_country: picked.last_country },
+                note: '代理已切换；需要重启该环境窗口才会生效（stop → launch）。'
+            };
+        }
+
+        // 把 phone-edge 隧道出口导入成 studio 代理（任意地区），可选直接绑到某个环境。
+        // 这就是「先看哪个地区短信多，再切到那个地区的 IP」里「切 IP」那一半：
+        // 隧道一通，edge.tunnels 里每个出口带地区，这里落成代理记录，再用 profile.setProxyRegion 选中。
+        case 'edge.importEgress': {
+            const client = buildEdgeClient(params);
+            const list = await client.tunnels({ limit: params?.limit || 100 });
+            const egress = list.items.map((item) => normalizeTunnelEgress(item)).filter(Boolean);
+            if (!egress.length) {
+                throw new RpcError(409, '隧道列表里没有可用的出口（egress）', 'no_egress');
+            }
+            const wantRegion = String(params?.region || '').toUpperCase();
+            const chosen = wantRegion ? egress.filter((item) => String(item.region || '').toUpperCase().includes(wantRegion)) : egress;
+            if (!chosen.length) {
+                const regions = [...new Set(egress.map((item) => item.region).filter(Boolean))];
+                throw new RpcError(409, `没有 ${wantRegion} 地区的出口；隧道里现有：${regions.join(' / ') || '未知'}`, 'no_region_egress');
+            }
+            const imported = [];
+            for (const item of chosen) {
+                const existing = state.proxies.find(
+                    (proxy) => proxy.host === item.host && Number(proxy.port) === Number(item.port) && proxy.kind === item.kind
+                );
+                if (existing) {
+                    existing.last_country = item.region || existing.last_country;
+                    imported.push(existing);
+                    continue;
+                }
+                const record = {
+                    id: crypto.randomUUID(),
+                    name: `edge ${item.region || ''} ${item.host}:${item.port}`.trim(),
+                    kind: item.kind === 'http' ? 'http' : 'socks5',
+                    host: item.host,
+                    port: Number(item.port),
+                    username: item.username || '',
+                    password: item.password || '',
+                    rotate_url: '',
+                    checker_url: 'https://api.ipify.org',
+                    last_country: item.region ? String(item.region).toUpperCase().slice(0, 2) : null,
+                    last_ip: item.host,
+                    last_timezone: null
+                };
+                state.proxies.push(record);
+                imported.push(record);
+            }
+            saveState(state);
+            let bound = null;
+            const profileId = String(params?.profileId || '').trim();
+            if (profileId) {
+                const profile = state.profiles.find((item) => item.id === profileId);
+                if (!profile) throw new RpcError(404, 'Profile not found.');
+                profile.proxy_id = imported[0].id;
+                profile.allow_no_proxy = false;
+                saveState(state);
+                bound = { profileId, proxyId: imported[0].id };
+            }
+            return {
+                ok: true,
+                imported: imported.map((item) => ({ id: item.id, name: item.name, kind: item.kind, host: item.host, port: item.port, last_country: item.last_country })),
+                bound,
+                note: '导入的出口需要重启环境窗口才生效；之后可用 profile.setProxyRegion 换地区。'
+            };
+        }
+
+        case 'profile.qrRpcLog':
+            return { ok: true, entries: activeLocalProcesses.get(String(params?.profileId || '').trim())?.qrRpcLog || [] };
+
+        // Drive the challenge's own phone form once so the backend answer becomes observable.
+        case 'profile.qrSubmitProbe': {
+            const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
+            if (!target?.pwContext) throw new RpcError(409, '请先打开该环境的浏览器窗口');
+            const pages = target.pwContext.pages?.() || [];
+            const page = pages.filter((p) => {
+                try { return p.url().includes('/challenge/iap'); } catch { return false; }
+            }).pop();
+            if (!page) throw new RpcError(409, '当前没有 /challenge/iap 验证页');
+            attachQrRpcLog(page, target);
+            target.qrRpcLog = [];
+            const number = String(params?.phone || '000000000');
+            let filled = false;
+            try {
+                const input = page.locator('input[type="tel"], input[name="identifier"]').first();
+                await input.fill(number, { timeout: 8000 });
+                filled = true;
+                await page.getByRole('button', { name: /next|下一步/i }).first().click({ timeout: 8000 });
+            } catch (err) {
+                console.warn(`[Camoufox Studio] QR submit probe could not drive the form: ${String(err?.message || err).split('\n')[0]}`);
+            }
+            await new Promise((resolve) => setTimeout(resolve, 8000));
+            return { ok: true, filled, phone: number, url: safePageHref(page), entries: target.qrRpcLog || [] };
+        }
+
+        // Cloud Console → Cloud Shell → Verify: the canonical (upstream-documented) way to obtain a
+        // QR challenge whose `uplevelingstep/selection` redirect Google does not re-intercept.
+        case 'profile.openVerifyChallenge': {
+            const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
+            if (!target?.pwContext) {
+                throw new RpcError(409, '请先打开该环境的浏览器窗口后再执行二维码转短信');
+            }
+            const entry = await openCloudShellVerifyChallenge(target);
+            return { ok: true, url: entry.url, reused: false };
+        }
 
         case 'autofill_profile': {
             const p = state.profiles.find((x) => x.id === params.profileId);

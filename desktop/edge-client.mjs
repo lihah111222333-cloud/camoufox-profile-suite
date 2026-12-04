@@ -1,0 +1,280 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// phone-edge（NexusEdge/netd）客户端桥：把 127.0.0.1:18080 透传出来的后台接口包成可复用的一组方法。
+//
+// 链路：本机 127.0.0.1:18080 --(netd: knock + 客户端证书 + CONNECT 隧道)--> edge :8443 --> nginx :8088 --> phone-api
+// 这个模块只做 HTTP，不参与敲门；敲门/证书由 phone-edge 服务（netd）负责。因此它的唯一前提是
+// `curl http://127.0.0.1:18080/healthz` 返回 ok。
+//
+// 认证：POST /api/v1/frontend/auth/login {username,password} → {token,expires_at,user}；
+// token 固定 24h、不自动续期，401 必须重登。这里做文件级 token 缓存，避免脚本每次登录
+// （连续登录失败会按账号锁 15 分钟）。
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+export const EDGE_DEFAULT_BASE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18080';
+export const EDGE_DEFAULT_TOKEN_FILE =
+    process.env.PHONE_EDGE_TOKEN_FILE || path.join(process.env.TMPDIR || '/tmp', 'phone-edge.token');
+
+export class EdgeApiError extends Error {
+    constructor(message, { status = 0, code = 'edge_error', body = null } = {}) {
+        super(message);
+        this.name = 'EdgeApiError';
+        this.status = status;
+        this.code = code;
+        this.body = body;
+    }
+}
+
+function trimBase(base) {
+    return String(base || EDGE_DEFAULT_BASE).replace(/\/+$/, '');
+}
+
+async function readJson(response) {
+    const text = await response.text().catch(() => '');
+    if (!text) return null;
+    try {
+        return JSON.parse(text);
+    } catch {
+        return { raw: text.slice(0, 2000) };
+    }
+}
+
+/**
+ * 极简 phone-edge 客户端。
+ * @param {{baseUrl?: string, username?: string, password?: string, shellKey?: string, tokenFile?: string, fetchImpl?: Function, timeoutMs?: number}} options
+ */
+export function createEdgeClient(options = {}) {
+    const baseUrl = trimBase(options.baseUrl);
+    const tokenFile = options.tokenFile || EDGE_DEFAULT_TOKEN_FILE;
+    const fetchImpl = options.fetchImpl || globalThis.fetch;
+    const timeoutMs = Number(options.timeoutMs) || 30000;
+    const creds = {
+        username: options.username || process.env.EDGE_USERNAME || '',
+        password: options.password || process.env.EDGE_PASSWORD || '',
+        shellKey: options.shellKey || process.env.PHONE_SHELL_KEY || ''
+    };
+    let token = '';
+
+    function loadCachedToken() {
+        if (token) return token;
+        try {
+            token = fs.readFileSync(tokenFile, 'utf8').trim();
+        } catch {
+            token = '';
+        }
+        return token;
+    }
+
+    function storeToken(value) {
+        token = String(value || '');
+        try {
+            fs.writeFileSync(tokenFile, token, { mode: 0o600 });
+        } catch {
+            // 缓存失败不影响调用，只是下次要重登
+        }
+    }
+
+    async function rawRequest(pathname, { method = 'GET', body, headers = {}, auth = true, signalless = false } = {}) {
+        const url = `${baseUrl}${pathname}`;
+        const finalHeaders = { Accept: 'application/json', ...headers };
+        if (body !== undefined && !finalHeaders['Content-Type']) {
+            finalHeaders['Content-Type'] = 'application/json';
+        }
+        if (auth) {
+            const current = loadCachedToken();
+            if (current) finalHeaders.Authorization = `Bearer ${current}`;
+        }
+        const controller = signalless || typeof AbortSignal === 'undefined' ? null : AbortSignal.timeout(timeoutMs);
+        let response;
+        try {
+            response = await fetchImpl(url, {
+                method,
+                headers: finalHeaders,
+                body: body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body),
+                ...(controller ? { signal: controller } : {})
+            });
+        } catch (err) {
+            throw new EdgeApiError(`phone-edge 不可达（${url}）：${String(err?.message || err).split('\n')[0]}`, {
+                code: 'edge_unreachable'
+            });
+        }
+        const payload = await readJson(response);
+        if (!response.ok) {
+            const detail =
+                (payload && (payload.error || payload.message)) || `${response.status} ${response.statusText}`;
+            throw new EdgeApiError(String(detail), {
+                status: response.status,
+                code: response.status === 401 ? 'edge_unauthorized' : 'edge_http_error',
+                body: payload
+            });
+        }
+        return payload;
+    }
+
+    async function health() {
+        const url = `${baseUrl}/healthz`;
+        try {
+            const response = await fetchImpl(url, {
+                method: 'GET',
+                ...(typeof AbortSignal === 'undefined' ? {} : { signal: AbortSignal.timeout(8000) })
+            });
+            const text = (await response.text().catch(() => '')).trim();
+            return { ok: response.ok && /ok/i.test(text), status: response.status, body: text.slice(0, 80) };
+        } catch (err) {
+            return { ok: false, status: 0, body: '', error: String(err?.message || err).split('\n')[0] };
+        }
+    }
+
+    async function login(override = {}) {
+        const username = override.username || creds.username;
+        const password = override.password || creds.password;
+        if (!username || !password) {
+            throw new EdgeApiError('缺少 EDGE_USERNAME / EDGE_PASSWORD', { code: 'edge_no_credentials' });
+        }
+        const payload = await rawRequest('/api/v1/frontend/auth/login', {
+            method: 'POST',
+            auth: false,
+            body: { username, password }
+        });
+        if (!payload || !payload.token) {
+            throw new EdgeApiError('登录未返回 token', { code: 'edge_login_failed', body: payload });
+        }
+        storeToken(payload.token);
+        return {
+            token: payload.token,
+            expiresAt: payload.expires_at || null,
+            user: payload.user || null
+        };
+    }
+
+    /** 带 401 重登的调用包装：token 过期是常态（固定 24h、不续期）。 */
+    async function withAuth(pathname, options = {}) {
+        try {
+            return await rawRequest(pathname, options);
+        } catch (err) {
+            if (err instanceof EdgeApiError && err.status === 401) {
+                await login();
+                return await rawRequest(pathname, options);
+            }
+            throw err;
+        }
+    }
+
+    async function me() {
+        return withAuth('/api/v1/frontend/auth/me');
+    }
+
+    /** 把本机出口 IP 加进后台白名单（壳子同款，X-Shell-Key 鉴权）。 */
+    async function registerIp() {
+        if (!creds.shellKey) throw new EdgeApiError('缺少 PHONE_SHELL_KEY', { code: 'edge_no_shell_key' });
+        return rawRequest('/api/v1/frontend/auth/register-ip', {
+            method: 'POST',
+            auth: false,
+            headers: { 'X-Shell-Key': creds.shellKey }
+        });
+    }
+
+    async function tunnels(query = {}) {
+        const limit = Number(query.limit) || 20;
+        const params = new URLSearchParams({ limit: String(limit) });
+        if (query.offset) params.set('offset', String(query.offset));
+        if (query.status) params.set('status', String(query.status));
+        const payload = await withAuth(`/api/v1/frontend/tunnels?${params.toString()}`);
+        const items = Array.isArray(payload?.items) ? payload.items : Array.isArray(payload) ? payload : [];
+        return { total: payload?.total_count ?? payload?.total ?? items.length, items };
+    }
+
+    /** 单条隧道的状态/启停/出口（VPN）信息。 */
+    async function tunnelAction(sn, action = 'status') {
+        const safeSn = encodeURIComponent(String(sn || '').trim());
+        if (!safeSn) throw new EdgeApiError('缺少隧道 sn', { code: 'edge_no_sn' });
+        const suffix = action === 'status' ? 'status' : action;
+        return withAuth(`/api/v1/frontend/tunnels/${safeSn}/${suffix}`, {
+            method: action === 'status' ? 'GET' : 'POST'
+        });
+    }
+
+    async function ipWhitelists(query = {}) {
+        const limit = Number(query.limit) || 10;
+        return withAuth(`/api/v1/frontend/ip-whitelists?limit=${limit}`);
+    }
+
+    /** 短信任务：用于取验证码（任务 = 号码 + 目标业务）。 */
+    async function smsTasks(query = {}) {
+        const params = new URLSearchParams();
+        for (const key of ['limit', 'offset', 'status', 'phone', 'country']) {
+            if (query[key] !== undefined && query[key] !== '') params.set(key, String(query[key]));
+        }
+        const qs = params.toString();
+        const payload = await withAuth(`/api/v1/sms/tasks${qs ? `?${qs}` : ''}`);
+        const items = Array.isArray(payload?.items) ? payload.items : Array.isArray(payload) ? payload : [];
+        return { total: payload?.total_count ?? items.length, items };
+    }
+
+    async function smsMessages(query = {}) {
+        const params = new URLSearchParams();
+        for (const key of ['limit', 'offset', 'phone', 'task_id', 'since']) {
+            if (query[key] !== undefined && query[key] !== '') params.set(key, String(query[key]));
+        }
+        const qs = params.toString();
+        const payload = await withAuth(`/api/v1/sms/messages${qs ? `?${qs}` : ''}`);
+        const items = Array.isArray(payload?.items) ? payload.items : Array.isArray(payload) ? payload : [];
+        return { total: payload?.total_count ?? items.length, items };
+    }
+
+    async function createSmsTask(body = {}) {
+        return withAuth('/api/v1/sms/tasks', { method: 'POST', body });
+    }
+
+    return {
+        baseUrl,
+        tokenFile,
+        health,
+        login,
+        me,
+        registerIp,
+        tunnels,
+        tunnelAction,
+        ipWhitelists,
+        smsTasks,
+        smsMessages,
+        createSmsTask,
+        request: withAuth
+    };
+}
+
+/** 从短信消息里抽 6 位（或 G-xxxxxx）验证码，供登录流程直接用。 */
+export function extractVerificationCode(message) {
+    const text = String(message || '');
+    const g = text.match(/\bG-(\d{6})\b/i);
+    if (g) return g[1];
+    const six = text.match(/(?:^|[^\d])(\d{6})(?![\d])/);
+    if (six) return six[1];
+    const four = text.match(/(?:^|[^\d])(\d{4,8})(?![\d])/);
+    return four ? four[1] : null;
+}
+
+/** 隧道条目 → 可直接给代理用的 {kind,host,port,username,password}（字段名兼容多种后台版本）。 */
+export function normalizeTunnelEgress(item = {}) {
+    const pick = (...keys) => {
+        for (const key of keys) {
+            const value = item[key];
+            if (value !== undefined && value !== null && value !== '') return value;
+        }
+        return undefined;
+    };
+    const host = pick('egress_host', 'egressHost', 'proxy_host', 'host', 'server_ip', 'ip');
+    const port = pick('egress_port', 'egressPort', 'proxy_port', 'port');
+    if (!host || !port) return null;
+    const kind = String(pick('egress_kind', 'proxy_type', 'kind', 'protocol') || 'socks5').toLowerCase();
+    return {
+        kind: kind.includes('http') ? 'http' : 'socks5',
+        host: String(host),
+        port: Number(port),
+        username: pick('egress_username', 'proxy_username', 'username') || undefined,
+        password: pick('egress_password', 'proxy_password', 'password') || undefined,
+        sn: pick('sn', 'id', 'tunnel_sn') || null,
+        region: pick('region', 'country', 'area') || null
+    };
+}

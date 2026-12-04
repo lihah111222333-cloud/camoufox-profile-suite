@@ -91,3 +91,5 @@ desktop/src-tauri/target/
 desktop/src-tauri/resources/
 __pycache__/
 *.pyc
+farm/state/
+farm/.cache/
