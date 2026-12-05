@@ -197,7 +197,8 @@ function buildAccountData() {
 //   · 短信 SIM → 从该国任意可收发短信的在线设备取号（Google 验证码发到这个号）
 // ---------------------------------------------------------------------------
 async function pickCandidate(client, country, usedSns) {
-    const cand = await client.deviceCandidates({ limit: 60, online: 1, exclude_has_tunnel: 1, exclude_precious: 0 });
+    // exclude_precious 默认 1：可发 iMessage 且没发过的「珍贵设备」留给短信业务（团队策略）；确需动用设 EDGE_INCLUDE_PRECIOUS=1
+    const cand = await client.deviceCandidates({ limit: 60, online: 1, exclude_has_tunnel: 1, exclude_precious: process.env.EDGE_INCLUDE_PRECIOUS ? 0 : 1 });
     // 服务端 online=1 不会真正过滤（会混入 offline 设备），必须客户端按 online 再筛一遍；
     // offline 设备建隧道后引擎不接管，永远连不上。online 可能返回 boolean/1/'1'，做归一化。
     const isOnline = (it) => it.online === true || it.online === 1 || it.online === '1' || it.online === 'true';

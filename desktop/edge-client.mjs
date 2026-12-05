@@ -245,13 +245,19 @@ export function createEdgeClient(options = {}) {
 
     /** 批量建隧道：POST /tunnels/batch。
      *  2026-12-05 实测：后端要求显式传中继地址 + 中继反向口 + 手机侧监听口，只传 sns 会 400「中继地址必填」。
-     *  host=中继地址(域名 relay.cnetios.cc)，port=中继反向口 11446，remote_port=手机侧 socks5 监听口 18888。 */
+     *  host=中继 IP（54.251.38.194；手机引擎拨不通域名），port=中继反向口 11446，remote_port=手机侧 socks5 监听口 18888。 */
     async function createTunnels(sns = [], relay = {}) {
         const list = Array.isArray(sns) ? sns : [sns];
         if (!list.length) throw new EdgeApiError('缺少 sns', { code: 'edge_no_sn' });
+        const host = relay.host || process.env.PHONE_EDGE_RELAY_HOST || '54.251.38.194';
+        if (!/^\d+\.\d+\.\d+\.\d+$/.test(String(host))) {
+            throw new EdgeApiError(`host 必须是中继 IP，不能是域名（手机引擎拨不通域名）：${host}`, { code: 'edge_relay_host_not_ip' });
+        }
         const body = {
             sns: list,
-            host: relay.host || process.env.PHONE_EDGE_RELAY_HOST || 'relay.cnetios.cc',
+            // ⚠️ host 是手机引擎去拨的中继地址，iPhone 引擎按域名拨不通（2026-12-05 试点：start 回 ok 但 0 会话）。
+            // 必须用中继 IP；relay.cnetios.cc 只是扫描器入口域名，只出现在返回的 scanner_entry 里。
+            host,
             port: relay.port ?? (Number(process.env.PHONE_EDGE_RELAY_PORT) || 11446),
             remote_port: relay.remote_port ?? (Number(process.env.PHONE_EDGE_REMOTE_PORT) || 18888)
         };
