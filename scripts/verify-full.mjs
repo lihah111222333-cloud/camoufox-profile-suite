@@ -197,6 +197,22 @@ async function ensureProfile(rpc, profileId) {
  * 隧道/代理没挂上时页面会是 net_error（"Problem loading page"），
  * 后面所有步骤都会白跑，所以这里先断言出口 IP。
  */
+async function verifyGoogle(rpc, profileId) {
+    // 出口能出网 ≠ 能开 Google：隧道抖动时常出现 ipify 通、accounts.google.com 直接
+    // "Problem loading page"。抓链前必须确认 Google 可打开，否则整轮白跑。
+    const res = await rpc('profile.pageAction', {
+        profileId, pageIndex: 0, maxText: 60,
+        actions: [
+            { goto: 'https://accounts.google.com/' },
+            { wait: 6000 },
+            { eval: "document.title.slice(0,60)+'|'+location.pathname" }
+        ]
+    }, 120000).catch(() => null);
+    const text = String(((res?.done || []).map((d) => d.value).filter(Boolean).pop()) || '');
+    if (/Problem loading page/i.test(text) || !text) return false;
+    return true;
+}
+
 async function verifyEgress(rpc, profileId) {
     const res = await rpc('profile.pageAction', {
         profileId, pageIndex: 0, maxText: 60,
@@ -568,6 +584,9 @@ async function main() {
     for (let attempt = 1; attempt <= 3 && !egress; attempt += 1) {
         try {
             egress = await verifyEgress(rpc, args.profile);
+            if (!(await verifyGoogle(rpc, args.profile))) {
+                throw new VerifyError('出口能出网但打不开 accounts.google.com', 'google_unreachable');
+            }
         } catch (err) {
             log(`出口不可用（第 ${attempt}/3 次）：${err.message}`);
             if (attempt === 3) throw err;

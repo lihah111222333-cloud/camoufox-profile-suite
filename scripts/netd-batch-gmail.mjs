@@ -1,0 +1,1236 @@
+#!/usr/bin/env node
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// netd-batch-gmail.mjs —— 批量注册 Google(Gmail) 账号，出口 IP 与短信验证码全部走 netd-edge（phone-edge），注册完自动绑 2FA。
+//
+// 数据面（全部经本机 netd-edge 客户端隧道 127.0.0.1:18080，等价 CLI：phone-device.py / sms-cli.py / edge-cli.mjs）：
+//   1. 每账号挑一台在线的真实 iPhone 设备（按国家）建 socks5 隧道 → 每账号独立手机蜂窝出口 IP。
+//   2. 短信验证码用「同国家的任意可收发短信设备 SIM 号」（不必是代理那台），Google 验证码发到这个号。
+//   3. Google 下发短信验证码后，轮询 /api/v1/sms/messages?phone=<SIM> 取回 6 位码。
+//   4. 注册成功 → 打开两步验证页 → 读 TOTP secret → 回填 6 位码完成 2FA 绑定，secret/otpauth:// 写入结果。
+//
+// 浏览器：playwright-core + 系统 Chrome（无浏览器时可用 --dry-run 只做链路/取号演练）。
+//
+// 用法：
+//   node scripts/netd-batch-gmail.mjs --count 5 --country VN
+//   node scripts/netd-batch-gmail.mjs --count 3 --country ID --concurrency 2 --headful
+//   node scripts/netd-batch-gmail.mjs --dry-run                       # 不建号，只验证 netd-edge 链路
+//   node scripts/netd-batch-gmail.mjs --count 1 --country VN --manual # 自动化卡住时保留窗口人工接管
+//
+// 凭据来源（与 edge-cli.mjs 一致）：EDGE_USERNAME / EDGE_PASSWORD / PHONE_EDGE_BASE / PHONE_EDGE_TOKEN_FILE，
+// 或 /etc/phone-edge/phone-edge.env（生产机 phone-edge 包自带的账号口令，勿外传）。
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { spawn, execFileSync } from 'node:child_process';
+import { createHmac, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import {
+    createEdgeClient,
+    extractVerificationCode,
+    normalizeTunnelEgress
+} from '../desktop/edge-client.mjs';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+// ---------------------------------------------------------------------------
+// 日志
+// ---------------------------------------------------------------------------
+function ts() {
+    return new Date().toISOString().replace('T', ' ').replace('Z', '');
+}
+function log(msg, extra) {
+    const line = `[${ts()}] ${msg}${extra ? ' ' + JSON.stringify(extra) : ''}`;
+    console.log(line);
+    return line;
+}
+function warn(msg, extra) {
+    return console.error(`[${ts()}] [warn] ${msg}${extra ? ' ' + JSON.stringify(extra) : ''}`);
+}
+
+// ---------------------------------------------------------------------------
+// 国家 → 拨号前缀 / 语言 / 时区（用于把后端 SIM 号归一成 E.164，并给浏览器配地理一致性环境）
+// ---------------------------------------------------------------------------
+const COUNTRY_META = {
+    VN: { dial: '+84', locale: 'vi-VN', tz: 'Asia/Ho_Chi_Minh' },
+    ID: { dial: '+62', locale: 'id-ID', tz: 'Asia/Jakarta' },
+    PH: { dial: '+63', locale: 'en-PH', tz: 'Asia/Manila' },
+    TH: { dial: '+66', locale: 'th-TH', tz: 'Asia/Bangkok' },
+    KH: { dial: '+855', locale: 'km-KH', tz: 'Asia/Phnom_Penh' },
+    MY: { dial: '+60', locale: 'ms-MY', tz: 'Asia/Kuala_Lumpur' },
+    SG: { dial: '+65', locale: 'en-SG', tz: 'Asia/Singapore' },
+    IN: { dial: '+91', locale: 'en-IN', tz: 'Asia/Kolkata' },
+    AR: { dial: '+54', locale: 'es-AR', tz: 'America/Argentina/Buenos_Aires' },
+    BR: { dial: '+55', locale: 'pt-BR', tz: 'America/Sao_Paulo' },
+    US: { dial: '+1', locale: 'en-US', tz: 'America/New_York' },
+    GB: { dial: '+44', locale: 'en-GB', tz: 'Europe/London' },
+    JP: { dial: '+81', locale: 'ja-JP', tz: 'Asia/Tokyo' },
+    KR: { dial: '+82', locale: 'ko-KR', tz: 'Asia/Seoul' }
+};
+
+function countryMeta(cc) {
+    return COUNTRY_META[String(cc || '').toUpperCase()] || { dial: '', locale: 'en-US', tz: 'UTC' };
+}
+
+/** 把后端给的各种 SIM 号形态（+84..., 84..., 0123456789 本地号）归一成 E.164。 */
+function normalizePhone(raw, countryCode) {
+    let s = String(raw || '').replace(/[^\d+]/g, '');
+    if (!s) return '';
+    const meta = countryMeta(countryCode);
+    if (s.startsWith('+')) return s;
+    if (meta.dial && s.startsWith(meta.dial.slice(1))) return '+' + s;
+    // 本地号（去掉前导 0）拼上拨号前缀
+    if (s.startsWith('0')) s = s.replace(/^0+/, '');
+    return meta.dial ? meta.dial + s : '+' + s;
+}
+
+// ---------------------------------------------------------------------------
+// 参数解析
+// ---------------------------------------------------------------------------
+function parseArgs(argv) {
+    const a = { count: 1, country: '', concurrency: 1, headless: true, manual: false, dryRun: false, relayTunnel: false, browser: 'camoufox' };
+    // 取值：仅当下一 token 不以 -- 开头时才视为该参数的值，否则返回 undefined，
+    // 避免「参数缺值」时把下一个 flag 吞掉（例如 `--country --count 5` 会把 --count 当成值并跳过）。
+    const valueOf = (i) => (i + 1 < argv.length && !argv[i + 1].startsWith('--') ? argv[i + 1] : undefined);
+    for (let i = 0; i < argv.length; i++) {
+        const k = argv[i];
+        if (k === '--count') { const v = valueOf(i); if (v !== undefined) { a.count = Number(v) || 1; i++; } }
+        else if (k === '--country' || k === '-c') { const v = valueOf(i); if (v !== undefined) { a.country = String(v).toUpperCase(); i++; } }
+        else if (k === '--concurrency' || k === '-j') { const v = valueOf(i); if (v !== undefined) { a.concurrency = Math.max(1, Number(v) || 1); i++; } }
+        else if (k === '--headful' || k === '--headed') a.headless = false;
+        else if (k === '--headless') a.headless = true;
+        else if (k === '--manual') a.manual = true;
+        else if (k === '--dry-run') a.dryRun = true;
+        else if (k === '--output' || k === '-o') { const v = valueOf(i); if (v !== undefined) { a.output = String(v); i++; } }
+        else if (k === '--chrome') { const v = valueOf(i); if (v !== undefined) { a.chromePath = String(v); i++; } }
+        else if (k === '--relay-tunnel') a.relayTunnel = true;
+        else if (k === '--relay-host') { const v = valueOf(i); if (v !== undefined) { a.relayHost = String(v); i++; } }
+        else if (k === '--browser') { const v = valueOf(i); if (v !== undefined) { a.browser = String(v).toLowerCase(); i++; } }
+        else if (k === '--help' || k === '-h') { a.help = true; }
+    }
+    return a;
+}
+
+function printHelp() {
+    console.log(`
+批量注册 Google(Gmail) 账号 —— netd-edge(phone-edge) 出口 + 同国家真实 SIM 短信验证码 + 自动绑 2FA
+
+  node scripts/netd-batch-gmail.mjs [选项]
+
+  选项:
+    --count N            注册账号数（默认 1）
+    -c, --country CC     优先国家（如 VN/ID/PH；不填则取任意在线设备）
+    -j, --concurrency N  并发数（默认 1，注册建议 ≤2）
+    --headful            显示浏览器窗口（默认无头）
+    --manual             自动化某步卡住时保留窗口人工接管并继续
+    --dry-run            只验证 netd-edge 链路 + 取号/建隧道演练，不建号
+    --relay-tunnel       本机 18080 不可达时，SSH 隧道接到中继机(54.251.38.194)的白名单 phone-edge
+    --relay-host <h>     中继机地址（默认 54.251.38.194）
+    --browser <b>        浏览器：camoufox(默认，指纹) 或 chrome
+    --chrome <path>      指定 Chrome 可执行文件（默认自动探测）
+    -o, --output <path>  结果输出（默认 <项目>/accounts/netd-gmail.jsonl）
+
+  凭据（环境变量）:
+    PHONE_EDGE_BASE       默认 http://127.0.0.1:18080
+    EDGE_USERNAME / EDGE_PASSWORD   后台主号（或 /etc/phone-edge/phone-edge.env）
+    PHONE_EDGE_TOKEN_FILE token 缓存（默认 /tmp/phone-edge.token）
+`);
+}
+
+// ---------------------------------------------------------------------------
+// 名字 / 账号数据生成
+// ---------------------------------------------------------------------------
+const FIRST = ['Minh', 'Anh', 'Linh', 'Quang', 'Hieu', 'Tuan', 'Ngoc', 'Bao', 'Duc', 'Khanh',
+    'Putu', 'Made', 'Nyoman', 'Ketut', 'Budi', 'Siti', 'Dewi', 'Rizky', 'Ahmad', 'Slamet',
+    'Juan', 'Maria', 'Jose', 'Ana', 'Pedro', 'Luis', 'Carmen', 'Diego', 'Lucia', 'Mateo'];
+const LAST = ['Nguyen', 'Tran', 'Le', 'Pham', 'Hoang', 'Vu', 'Dang', 'Bui', 'Do', 'Ngo',
+    'Sari', 'Wijaya', 'Santoso', 'Putra', 'Pratama', 'Hidayat', 'Nugroho', 'Wibowo', 'Halim', 'Kusuma',
+    'Garcia', 'Martinez', 'Lopez', 'Gonzalez', 'Rodriguez', 'Fernandez', 'Perez', 'Sanchez', 'Romero', 'Torres'];
+
+function randInt(min, max) {
+    return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+function pick(arr) {
+    return arr[randInt(0, arr.length - 1)];
+}
+function randDigits(n) {
+    let s = '';
+    for (let i = 0; i < n; i++) s += String(randInt(0, 9));
+    return s;
+}
+function randomUsername() {
+    // 实测：常见姓名的 3 位数字后缀极大概率「That username is taken」，改用更长随机后缀
+    const base = (pick(FIRST).toLowerCase() + pick(LAST).toLowerCase()).replace(/[^a-z]/g, '');
+    const suffix = randDigits(4) + randInt(0, 9).toString(36) + randDigits(2);
+    return `${base}${suffix}`;
+}
+function randomPassword() {
+    // Google 要求 8 位以上，这里给混合大小写+数字，避开易被判为弱口令的纯字母
+    return `${pick(FIRST)}${pick(LAST)}${randDigits(3)}!Aa`;
+}
+function randomBirthday() {
+    const y = randInt(1985, 2002);
+    const m = randInt(1, 12);
+    const d = randInt(1, 28);
+    return { year: String(y), month: String(m), day: String(d) };
+}
+function buildAccountData() {
+    const first = pick(FIRST);
+    const last = pick(LAST);
+    return {
+        firstName: first,
+        lastName: last,
+        username: randomUsername(),
+        password: randomPassword(),
+        gender: Math.random() < 0.5 ? 'female' : 'male', // 用文本标签选，避免不同语言 option value 不一致
+        birthday: randomBirthday(),
+        recovery: ''
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 设备 / 隧道 / SIM 分配（netd-edge）
+// 注意：出口代理设备 与 收短信的 SIM 号 是两件事，只要求同一个国家即可。
+//   · 代理设备 → 建隧道拿 socks5 出口（浏览器用）
+//   · 短信 SIM → 从该国任意可收发短信的在线设备取号（Google 验证码发到这个号）
+// ---------------------------------------------------------------------------
+async function pickCandidate(client, country, usedSns) {
+    const cand = await client.deviceCandidates({ limit: 60, online: 1, exclude_has_tunnel: 1, exclude_precious: 0 });
+    // 服务端 online=1 不会真正过滤（会混入 offline 设备），必须客户端按 online 再筛一遍；
+    // offline 设备建隧道后引擎不接管，永远连不上。online 可能返回 boolean/1/'1'，做归一化。
+    const isOnline = (it) => it.online === true || it.online === 1 || it.online === '1' || it.online === 'true';
+    // 心跳时间（UTC，格式 YYYY-MM-DD HH:MM:SS）：越新越优先；解析失败排最后
+    const pollTs = (it) => {
+        const m = String(it.last_poll || '').match(/^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/);
+        return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : 0;
+    };
+    let items = (cand.items || [])
+        .filter((it) => it.sn && !usedSns.has(it.sn) && isOnline(it))
+        .sort((a, b) => pollTs(b) - pollTs(a));
+    if (country) {
+        const ccItems = items.filter((it) => String(it.country_code || '').toUpperCase() === country);
+        if (ccItems.length) items = ccItems;
+    }
+    const chosen = items[0] || null;
+    // 在同一个同步连续块里完成「选号 + 占位」，避免并发 worker 在 await 之间重复选到同一台设备
+    if (chosen) usedSns.add(chosen.sn);
+    return chosen;
+}
+
+/** 释放一条隧道（DELETE），让设备重新进入「无隧道」候选池；best-effort，失败只告警不抛。 */
+async function releaseTunnel(client, sn) {
+    if (!sn) return;
+    try {
+        await client.request(`/api/v1/frontend/tunnels/${encodeURIComponent(String(sn))}`, { method: 'DELETE' });
+    } catch (err) {
+        warn('释放隧道失败', { sn, code: err?.code, message: err?.message });
+    }
+}
+
+/** 只为浏览器出口分配一台代理设备 + 隧道。 */
+/**
+ * 本机 DNS 被 cage 代理劫持成假 IP（198.18.x），relay.cnetios.cc 会解析到假 IP 导致浏览器连不上设备代理。
+ * 用 DoH 解析真实 IP；浏览器代理必须用真实 IP（如 54.251.38.194）。
+ */
+async function resolveRelayRealIp(host) {
+    if (!host || /^\d+\.\d+\.\d+\.\d+$/.test(host)) return host;
+    try {
+        const r = await fetch(`https://dns.google/resolve?name=${encodeURIComponent(host)}&type=A`, {
+            signal: AbortSignal.timeout(8000)
+        });
+        const j = await r.json();
+        const a = Array.isArray(j?.Answer) ? j.Answer.find((x) => x.type === 1) : null;
+        if (a?.data) return a.data;
+    } catch { /* 解析失败退回原 host */ }
+    return host;
+}
+
+/** 设备 socks5 数据面真正可通前会有一段接管时间：status=running 后仍可能 connection refused，这里重试到出口 IP 可用。 */
+async function verifyProxy(egress, { retries = 12, intervalMs = 5000 } = {}) {
+    if (!egress?.host || !egress?.port) return null;
+    const scheme = egress.kind === 'http' ? 'http' : 'socks5h';
+    const auth = egress.username ? `${encodeURIComponent(egress.username)}:${encodeURIComponent(egress.password || '')}@` : '';
+    const proxyUrl = `${scheme}://${auth}${egress.host}:${egress.port}`;
+    for (let i = 0; i < retries; i++) {
+        try {
+            const out = execFileSync('curl', ['-s', '-m', '15', '--proxy', proxyUrl, 'https://api.ipify.org'], {
+                encoding: 'utf8', timeout: 20000, stdio: ['ignore', 'pipe', 'ignore']
+            });
+            const ip = String(out || '').trim();
+            if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return ip;
+        } catch { /* 设备引擎还没接管，重试 */ }
+        await sleep(intervalMs);
+    }
+    return null;
+}
+
+async function allocateProxy(client, country, usedSns) {
+    const maxAttempts = Number(process.env.EDGE_PROXY_MAX_DEVICES) || 8;
+    let lastErr = null;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const cand = await pickCandidate(client, country, usedSns);
+        if (!cand) {
+            const cc = country || 'ANY';
+            throw Object.assign(new Error(`候选池里没有可用代理设备（country=${cc}）`), { code: 'edge_no_candidate' });
+        }
+        const sn = cand.sn;
+        try {
+            // 1) 建隧道（中继地址/端口由 createTunnels 自动带）
+            await client.createTunnels([sn]);
+            // 2) 等到 running，拿到 socks5 入口
+            const entry = await client.waitTunnelRunning(sn, { timeoutMs: 120000, intervalMs: 5000 });
+            if (!entry) {
+                throw Object.assign(new Error(`隧道 ${sn} 未等到 running`), { code: 'edge_tunnel_not_running', sn });
+            }
+            const egress = normalizeTunnelEgress({ ...cand, sn, scanner_entry: entry });
+            // 浏览器代理必须用真实 IP（本机 DNS 假 IP 连不上 relay.cnetios.cc）
+            if (egress?.host) {
+                egress.host = await resolveRelayRealIp(egress.host);
+            }
+            // 3) 等设备 socks5 数据面真正可通（status=running 后设备引擎可能还要几秒接管；很多设备其实离线/引擎不接管）
+            const exitIp = await verifyProxy(egress);
+            if (!exitIp) {
+                throw Object.assign(new Error(`设备 ${sn} socks5 未就绪（引擎未接管或设备离线）`), { code: 'edge_proxy_not_ready', sn });
+            }
+            log('  设备代理就绪', { sn, exitIp, attempt: attempt + 1 });
+            return {
+                sn,
+                country: String(cand.country_code || country || '').toUpperCase(),
+                proxy: egress,
+                scannerEntry: entry
+            };
+        } catch (err) {
+            lastErr = err;
+            warn(`  设备 ${sn} 不可用，换下一台`, { code: err?.code, message: err?.message });
+            await releaseTunnel(client, sn); // 释放不可用设备的隧道，避免占池
+        }
+    }
+    throw lastErr || Object.assign(new Error('多台设备代理都未就绪'), { code: 'edge_proxy_all_not_ready' });
+}
+
+/** 从同国家「可收发短信的在线设备」里取一个 SIM 号（不必是代理那台设备）。 */
+async function allocateSmsNumber(client, country, usedSims) {
+    const cc = String(country || '').toUpperCase();
+    // 1) 优先：/api/v1/sms/sendable-devices（带 SIM + 在线，可收发）
+    try {
+        const payload = await client.request(`/api/v1/sms/sendable-devices?limit=100${cc ? `&country=${cc}` : ''}`);
+        const rows = Array.isArray(payload?.devices) ? payload.devices
+            : Array.isArray(payload?.items) ? payload.items
+                : Array.isArray(payload) ? payload : [];
+        for (const r of rows) {
+            const simRaw = r.sim_phone_number || r.phone_number || r.phone || r.sim;
+            if (!simRaw) continue;
+            const sim = normalizePhone(simRaw, r.country_code || cc);
+            if (!sim || usedSims.has(sim)) continue;
+            if (cc && String(r.country_code || '').toUpperCase() !== cc) continue;
+            if (r.frozen) continue; // 冻结设备别用
+            usedSims.add(sim); // 同步占位，避免并发 worker 重复取同一 SIM
+            return {
+                sim,
+                deviceNumber: r.device_number || r.device_id || r.sn || null,
+                deviceId: r.device_id ? String(r.device_id) : null,
+                country: String(r.country_code || cc).toUpperCase()
+            };
+        }
+    } catch (err) {
+        warn('sendable-devices 取号失败，尝试前端设备列表兜底', { code: err?.code, message: err?.message });
+    }
+    // 2) 兜底：前端设备列表里挑一台同国家在线、带 SIM 号的设备
+    const list = await client.request('/api/v1/frontend/devices?limit=200');
+    const items = Array.isArray(list?.items) ? list.items : Array.isArray(list) ? list : [];
+    for (const it of items) {
+        const simRaw = it.sim_phone_number || it.phone_number || it.phone || it.sim;
+        if (!simRaw) continue;
+        const sim = normalizePhone(simRaw, it.country_code || cc);
+        if (!sim || usedSims.has(sim)) continue;
+        if (cc && String(it.country_code || '').toUpperCase() !== cc) continue;
+        if (it.frozen) continue; // 与 sendable-devices 口径一致：冻结设备别用
+        usedSims.add(sim); // 同步占位，避免并发 worker 重复取同一 SIM
+        return {
+            sim,
+            deviceNumber: it.device_number || it.sn || null,
+            deviceId: it.device_id ? String(it.device_id) : null,
+            country: String(it.country_code || cc).toUpperCase()
+        };
+    }
+    return null;
+}
+
+// ---------------------------------------------------------------------------
+// 短信验证码（netd-edge）
+// ---------------------------------------------------------------------------
+async function waitForCode(client, sim, { timeoutMs = 120000, intervalMs = 4000 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    let lastSeen = '';
+    while (Date.now() < deadline) {
+        const res = await client.smsMessages({ phone: sim, limit: 10 });
+        const items = Array.isArray(res?.items) ? res.items : [];
+        for (const it of items) {
+            const text = String(it.message_text || it.text || it.body || it.content || '');
+            const code = extractVerificationCode(text);
+            if (code) {
+                return { code, text, at: it.created_at || it.received_at || null, message: it };
+            }
+            if (!lastSeen && text) lastSeen = text.slice(0, 80);
+        }
+        await sleep(intervalMs);
+    }
+    return { code: null, text: lastSeen, at: null, message: null };
+}
+
+function sleep(ms) {
+    return new Promise((r) => setTimeout(r, ms));
+}
+
+// ---------------------------------------------------------------------------
+// TOTP（RFC 6238，零依赖，用 node:crypto 实现）—— 注册完给账号绑 2FA 用
+// ---------------------------------------------------------------------------
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function base32Decode(input) {
+    const cleaned = String(input || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+    let bits = 0;
+    let value = 0;
+    const bytes = [];
+    for (const ch of cleaned) {
+        value = (value << 5) | BASE32_ALPHABET.indexOf(ch);
+        bits += 5;
+        if (bits >= 8) {
+            bytes.push((value >>> (bits - 8)) & 0xff);
+            bits -= 8;
+        }
+    }
+    return Buffer.from(bytes);
+}
+
+/** 生成当前 TOTP 码（Google Authenticator 兼容：sha1 / 6 位 / 30s）。 */
+function generateTotp(secret, { digits = 6, period = 30, timestamp = Date.now() } = {}) {
+    const key = base32Decode(secret);
+    const counter = Math.floor(timestamp / 1000 / period);
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64BE(BigInt(counter));
+    const hmac = createHmac('sha1', key).update(buf).digest();
+    const offset = hmac[hmac.length - 1] & 0x0f;
+    const bin =
+        ((hmac[offset] & 0x7f) << 24) |
+        (hmac[offset + 1] << 16) |
+        (hmac[offset + 2] << 8) |
+        hmac[offset + 3];
+    return String(bin % 10 ** digits).padStart(digits, '0');
+}
+
+/** 由 secret 构造 otpauth:// URI，可直接导入任意认证器 / 后台。 */
+function otpauthUri(secret, account, issuer = 'Google') {
+    const label = encodeURIComponent(`${issuer}:${account}`);
+    return `otpauth://totp/${label}?secret=${secret}&issuer=${encodeURIComponent(issuer)}&algorithm=SHA1&digits=6&period=30`;
+}
+
+// ---------------------------------------------------------------------------
+// 浏览器（playwright-core + 系统 Chrome）
+// ---------------------------------------------------------------------------
+function detectChrome() {
+    const candidates = [
+        process.env.GOOGLE_CHROME_PATH,
+        '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+        '/Applications/Chromium.app/Contents/MacOS/Chromium',
+        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        '/usr/bin/google-chrome',
+        '/usr/bin/google-chrome-stable',
+        '/usr/bin/chromium',
+        '/usr/bin/chromium-browser',
+        'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+        'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe'
+    ].filter(Boolean);
+    for (const p of candidates) {
+        try {
+            if (fs.existsSync(p)) return p;
+        } catch { /* 忽略 */ }
+    }
+    return null;
+}
+
+async function launchBrowser({ proxy, locale, timezone, headless, browser = 'camoufox', chromePath }) {
+    const proxyOpt = (proxy && proxy.host && proxy.port)
+        ? {
+            server: `${proxy.kind === 'http' ? 'http' : 'socks5'}://${proxy.host}:${proxy.port}`,
+            username: proxy.username,
+            password: proxy.password
+        }
+        : null;
+
+    if (browser === 'chrome') {
+        const { chromium } = await import('playwright-core');
+        const executablePath = chromePath || detectChrome();
+        if (!executablePath) {
+            throw Object.assign(new Error('未找到 Chrome，用 --chrome <path> 指定'), { code: 'browser_no_chrome' });
+        }
+        const launchOpts = {
+            headless,
+            executablePath,
+            args: [
+                '--disable-blink-features=AutomationControlled',
+                '--no-default-browser-check',
+                '--no-first-run',
+                '--disable-infobars',
+                '--disable-dev-shm-usage'
+            ]
+        };
+        if (proxyOpt) launchOpts.proxy = proxyOpt;
+        const browserObj = await chromium.launch(launchOpts);
+        const context = await browserObj.newContext({
+            locale,
+            timezoneId: timezone,
+            viewport: { width: 1366, height: 800 },
+            userAgent:
+                'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+        });
+        await context.addInitScript(() => {
+            Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+        });
+        const page = await context.newPage();
+        return { browser: browserObj, context, page };
+    }
+
+    // 默认 camoufox（Firefox 内核指纹浏览器）：geoip 关闭——geoip 会在启动时经代理查出口 IP，
+    // 代理路径抖一下就抛 "Failed to get IP address"，导致启动失败；locale/timezone 由脚本按设备国家给定。
+    const { Camoufox } = await import('camoufox');
+    const browserObj = await Camoufox({
+        headless,
+        i_know_what_im_doing: true,
+        proxy: proxyOpt || undefined,
+        geoip: false,
+        locale,
+        timezone_id: timezone
+    });
+    const page = await browserObj.newPage();
+    const context = page.context();
+    return { browser: browserObj, context, page };
+}
+
+// ---------------------------------------------------------------------------
+// Google 注册流程（Playwright，选择器尽力而为；卡住 → 抛 manual，主循环按 --manual 决定是否接管）
+// ---------------------------------------------------------------------------
+class ManualIntervention extends Error {
+    constructor(step) {
+        super(`需要人工接管：${step}`);
+        this.code = 'MANUAL_INTERVENTION';
+        this.step = step;
+    }
+}
+
+async function clickText(page, names) {
+    for (const name of names) {
+        const loc = page.getByRole('button', { name, exact: false }).first();
+        try {
+            if ((await loc.count()) > 0) {
+                await loc.click({ timeout: 8000 });
+                return true;
+            }
+        } catch { /* 尝试下一个 */ }
+    }
+    return false;
+}
+
+async function fillIfPresent(page, selectors, value) {
+    // 逐个尝试（避免依赖逗号选择器列表在各引擎下的兼容性差异）
+    for (const sel of Array.isArray(selectors) ? selectors : [selectors]) {
+        const loc = page.locator(sel).first();
+        try {
+            if ((await loc.count()) > 0) {
+                await loc.fill(String(value));
+                return true;
+            }
+        } catch { /* 尝试下一个 */ }
+    }
+    return false;
+}
+
+async function selectIfPresent(page, selectors, valueOrIndex) {
+    for (const sel of Array.isArray(selectors) ? selectors : [selectors]) {
+        const loc = page.locator(sel).first();
+        try {
+            if ((await loc.count()) > 0) {
+                if (typeof valueOrIndex === 'number') {
+                    await loc.selectOption({ index: valueOrIndex });
+                } else {
+                    await loc.selectOption(String(valueOrIndex));
+                }
+                return true;
+            }
+        } catch { /* 尝试下一个 */ }
+    }
+    return false;
+}
+
+async function selectByLabel(page, selectors, labelPatterns) {
+    for (const sel of Array.isArray(selectors) ? selectors : [selectors]) {
+        const loc = page.locator(sel).first();
+        try {
+            if ((await loc.count()) > 0) {
+                for (const re of labelPatterns) {
+                    try {
+                        await loc.selectOption({ label: re });
+                        return true;
+                    } catch { /* 下一个正则 */ }
+                }
+            }
+        } catch { /* 尝试下一个选择器 */ }
+    }
+    return false;
+}
+
+async function waitForAny(page, selectors, timeoutMs = 20000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        for (const sel of selectors) {
+            try {
+                if ((await page.locator(sel).first().count()) > 0) return sel;
+            } catch { /* 忽略 */ }
+        }
+        await sleep(500);
+    }
+    return null;
+}
+
+async function gotoSignup(page) {
+    await page.goto('https://accounts.google.com/signup', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout(2500);
+}
+
+async function fillName(page, data) {
+    const ok = await waitForAny(page, ['input[name="firstName"]', 'input[name="lastName"]']);
+    if (!ok) throw new ManualIntervention('name');
+    await fillIfPresent(page, ['input[name="firstName"]'], data.firstName);
+    await fillIfPresent(page, ['input[name="lastName"]'], data.lastName);
+    await clickText(page, ['Next', 'Siguiente', 'التالي', '下一步']);
+    await page.waitForTimeout(1800);
+}
+
+const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+
+/** 点开第 nth 个 Material 下拉（div[role=combobox]），再点匹配 labelRe 的选项（li[role=option]）。 */
+async function selectComboboxOption(page, nth, labelRe) {
+    try {
+        const cb = page.getByRole('combobox').nth(nth);
+        if ((await cb.count()) === 0) return false;
+        await cb.click();
+        await sleep(500);
+        const opt = page.getByRole('option', { name: labelRe }).first();
+        if ((await opt.count()) === 0) return false;
+        await opt.click();
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+async function fillBirthdayGender(page, data) {
+    // 2026 实测：月/性别是 Material 下拉（div[role=combobox] + li[role=option]），日/年是 input[type=tel]。
+    // combobox 顺序：0=Month, 1=Gender, 2=代词(可选,跳过), 3=语言。
+    const reached = await waitForAny(page, ['input[name="day"]', 'input#day', 'input[name="year"]']);
+    if (!reached) throw new ManualIntervention('birthday');
+    const monthName = MONTH_NAMES[(Number(data.birthday.month) || 1) - 1] || 'January';
+    await selectComboboxOption(page, 0, new RegExp(`^${monthName}$`, 'i'));
+    await fillIfPresent(page, ['input[name="day"]', 'input#day'], data.birthday.day);
+    await fillIfPresent(page, ['input[name="year"]', 'input#year'], data.birthday.year);
+    const genderRe = /female|woman|女/i.test(data.gender)
+        ? /female|woman|女/i
+        : /male|man|男/i;
+    await selectComboboxOption(page, 1, genderRe);
+    // 代词（第 2 个 combobox）可留空，直接下一步
+    await clickText(page, ['Next', 'Siguiente', 'التالي', '下一步']);
+    await page.waitForTimeout(1800);
+}
+
+async function fillUsername(page, data) {
+    const reached = await waitForAny(page, ['input[name="Username"]', 'input[name="username"]']);
+    if (!reached) throw new ManualIntervention('username');
+    // 实测：用户名撞车会停在原页提示「That username is taken」，需换号重试
+    for (let attempt = 0; attempt < 5; attempt++) {
+        if (attempt > 0) {
+            data.username = randomUsername();
+            const body = await page.evaluate(() => document.body.innerText).catch(() => '');
+            if (!/taken|已使用|已被占用|try another/i.test(body)) break; // 已离开用户名页
+            await fillIfPresent(page, ['input[name="Username"]', 'input[name="username"]'], data.username);
+        }
+        await clickText(page, ['Next', 'Siguiente', 'التالي', '下一步']);
+        await page.waitForTimeout(2200);
+        // 已前进到密码页则成功
+        if (/password/i.test(page.url()) || (await page.locator('input[name="Passwd"]').count()) > 0) {
+            return;
+        }
+        // 仍停在用户名页且报「taken」→ 换号重试
+        const body = await page.evaluate(() => document.body.innerText).catch(() => '');
+        if (/taken|已使用|已被占用|try another/i.test(body)) continue;
+        // 其它错误（非撞车）→ 人工
+        throw new ManualIntervention('username');
+    }
+    throw new ManualIntervention('username-taken-retries-exhausted');
+}
+
+async function fillPassword(page, data) {
+    const reached = await waitForAny(page, ['input[name="Passwd"]', 'input[name="password"]']);
+    if (!reached) throw new ManualIntervention('password');
+    await fillIfPresent(page, ['input[name="Passwd"]', 'input[name="password"]'], data.password);
+    await fillIfPresent(page, ['input[name="PasswdAgain"]', 'input[name="ConfirmPasswd"]', 'input[name="confirmPassword"]'], data.password);
+    await clickText(page, ['Next', 'Siguiente', 'التالي', '下一步']);
+    await page.waitForTimeout(2000);
+}
+
+/**
+ * 2026 实测：注册完密码后 Google 会进入 crossflow QR 跨设备验证页（/crossflowverification/initial）。
+ * 不降级二维码：改成用本机 vphone（Lakr233/vphone-cli 虚拟 iPhone）扫码，前提是 vphone 与浏览器挂同一出口 IP。
+ * 流程：① 从页面读 devicephoneverification/begin（或 g.co/verify）URL；② apps.open_url 喂给 vphone；
+ * ③ 等浏览器离开 QR 页（手机侧确认后 Google 放行）。
+ */
+const VPHONE_CLI = process.env.VPHONE_CLI || '/Applications/vphone-launchpad.app/Contents/MacOS/vphone-launchpad-cli';
+const VPHONE_MACHINE = () => process.env.VPHONE_MACHINE || 'myphone';
+
+async function extractQrUrl(page) {
+    return page.evaluate(() => {
+        const toAbsolute = (v) => {
+            if (!v) return '';
+            if (/^https?:\/\//i.test(v)) return v;
+            return `https://accounts.google.com/${String(v).replace(/^\//, '')}`;
+        };
+        const looks = (v) => typeof v === 'string' && (v.includes('devicephoneverification/begin') || /g\.co\/verify\//i.test(v));
+        const refs = [
+            '[src*="devicephoneverification" i]',
+            '[href*="devicephoneverification" i]',
+            '[data-url*="devicephoneverification" i]',
+            'svg image', 'svg use', 'svg a',
+            'a[href*="g.co/verify" i]'
+        ];
+        for (const sel of refs) {
+            let nodes = [];
+            try { nodes = document.querySelectorAll(sel); } catch { continue; }
+            for (const el of nodes) {
+                const raw = (el.getAttribute && el.getAttribute('href')) ||
+                    (el.getAttribute && el.getAttribute('src')) ||
+                    (el.getAttribute && el.getAttribute('data-url')) ||
+                    (el.getAttributeNS && el.getAttributeNS('http://www.w3.org/1999/xlink', 'href')) || '';
+                if (looks(raw)) return toAbsolute(raw);
+            }
+        }
+        const bodyText = (document.body && document.body.innerText) || '';
+        const short = bodyText.match(/g\.co\/verify\/[A-Za-z0-9_-]+/);
+        if (short) return `https://${short[0]}`;
+        const long = bodyText.match(/devicephoneverification\/begin\?[^\s"'<>]+/);
+        if (long) return toAbsolute(long[0]);
+        const html = ((document.documentElement && document.documentElement.innerHTML) || '')
+            .replace(/\\u002f/gi, '/').replace(/\\u003d/gi, '=').replace(/\\u0026/gi, '&').replace(/\\\//g, '/');
+        const m = html.match(/https:\/\/accounts\.google\.com\/devicephoneverification\/begin\?[^"'\s<>]+/);
+        if (m) return m[0];
+        const sm = html.match(/https:\/\/g\.co\/verify\/[A-Za-z0-9_-]+/);
+        return sm ? sm[0] : null;
+    }).catch(() => null);
+}
+
+function feedQrToVphone(qrUrl, machine) {
+    const out = execFileSync(VPHONE_CLI, ['guest', 'rpc', machine, 'apps.open_url', JSON.stringify({ url: qrUrl })], {
+        encoding: 'utf8',
+        timeout: 30000,
+        stdio: ['ignore', 'pipe', 'pipe']
+    });
+    return out;
+}
+
+async function handleCrossflowQr(page) {
+    const onQr = /crossflowverification|challenge\/iap\/qrcode|devicephoneverification/i.test(page.url());
+    if (!onQr) return false;
+    log('  检测到 crossflow QR 验证页，改用本机 vphone 扫码（不降级）');
+
+    let qrUrl = null;
+    for (let i = 0; i < 15 && !qrUrl; i++) {
+        qrUrl = await extractQrUrl(page);
+        if (!qrUrl) await sleep(1000);
+    }
+    if (!qrUrl) {
+        throw new ManualIntervention('qr-extract');
+    }
+    log('  提取到二维码 URL，喂给 vphone', { machine: VPHONE_MACHINE(), url: qrUrl.slice(0, 90) });
+    try {
+        const out = feedQrToVphone(qrUrl, VPHONE_MACHINE());
+        log('  vphone apps.open_url 已提交', { reply: String(out).trim().slice(0, 160) });
+    } catch (err) {
+        warn('  vphone 扫码失败', { message: String(err?.stderr || err?.message || err).split('\n').slice(-3).join(' ') });
+        throw new ManualIntervention('vphone-scan');
+    }
+
+    // 等浏览器离开 QR 页（手机侧确认后 Google 放行；也可能直接进短信/电话验证）
+    for (let i = 0; i < 30; i++) {
+        await sleep(2000);
+        const u = page.url();
+        if (!/crossflowverification|challenge\/iap\/qrcode|devicephoneverification/i.test(u)) return true;
+    }
+    throw new ManualIntervention('qr-verify-timeout');
+}
+
+async function fillPhone(page, phone) {
+    // 手机号这步是风控驱动的动态步骤：可能不出现、出现带 Skip（可选）、或强制。
+    // 先检测「让用户主动发短信 / 扫码」的破坏性变体 → 直接人工，别空等收码。
+    const bodyText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (/send an? sms|发送短信|scan the QR|扫描二维码|verify by sending/i.test(bodyText)) {
+        throw new ManualIntervention('phone-send-sms-variant');
+    }
+    // 有 Skip 说明这一步可选 → 跳过（低风险环境）
+    const skip = page.getByRole('button', { name: /Skip|跳过|稍后/i }).first();
+    if ((await skip.count()) > 0) {
+        await skip.click().catch(() => {});
+        await page.waitForTimeout(1500);
+        return false;
+    }
+    const reached = await waitForAny(page, ['input[type="tel"]', '#phoneNumberId', 'input[name="phoneNumber"]'], 12000);
+    if (!reached) return false;
+    await fillIfPresent(page, ['input[type="tel"]', '#phoneNumberId', 'input[name="phoneNumber"]'], phone);
+    await clickText(page, ['Send', 'Next', 'Enviar', '发送']);
+    return true;
+}
+
+async function fillCode(page, code) {
+    const reached = await waitForAny(page, [
+        'input[name="code"]',
+        '#code',
+        'input[autocomplete="one-time-code"]',
+        'input[type="tel"]'
+    ], 8000);
+    if (!reached) throw new ManualIntervention('code');
+    await fillIfPresent(page, [reached], code);
+    await clickText(page, ['Verify', 'Next', 'Verificar', '验证', '下一步']);
+    await page.waitForTimeout(2500);
+}
+
+async function finishSignup(page) {
+    // 回收邮箱 / 个性化等可跳过项 → 点「Skip / 跳过 / Not now」；最后条款「I agree / Create account」。
+    for (let i = 0; i < 6; i++) {
+        const onHome = page.url().includes('myaccount.google.com') || page.url().includes('accounts.google.com/signup/v2/success');
+        if (onHome) return true;
+        const clicked = await clickText(page, ['Skip', 'Not now', '跳过', '稍后']);
+        if (!clicked) {
+            // 条款按钮常需滚动到底才可见/可点
+            try { await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight)); } catch { /* 忽略 */ }
+            const agreed = await clickText(page, ['I agree', 'Agree', 'Acepto', '同意', 'Create account']);
+            if (!agreed) break;
+        }
+        await page.waitForTimeout(1500);
+    }
+    return page.url().includes('myaccount.google.com') || /signup\/v2\/success/.test(page.url());
+}
+
+async function runSignup(page, { phone, sim, data, waitCode }) {
+    await gotoSignup(page);
+    await fillName(page, data);
+    await fillBirthdayGender(page, data);
+    await fillUsername(page, data);
+    await fillPassword(page, data);
+    await page.waitForTimeout(1500);
+
+    // 2026 实测：密码后先过 crossflow QR 验证（能降级就降级，不能则人工）
+    await handleCrossflowQr(page);
+
+    const hasPhoneStep = await fillPhone(page, phone);
+    let code = null;
+    if (hasPhoneStep) {
+        log('  已触发短信验证码，等待 netd-edge 回码', { sim });
+        const got = await waitCode();
+        code = got.code;
+        if (!code) {
+            warn('  未在窗口内取到验证码', { sim, lastSeen: got.text });
+            throw new ManualIntervention('sms-code-timeout');
+        }
+        log('  取到验证码', { code, sim });
+        await fillCode(page, code);
+    }
+
+    const done = await finishSignup(page);
+    return { done, phone, sim, code };
+}
+
+// ---------------------------------------------------------------------------
+// 绑定 2FA（两步验证 → Google Authenticator / TOTP）
+// ---------------------------------------------------------------------------
+async function clickLinkByText(page, patterns) {
+    for (const re of patterns) {
+        const loc = page.getByText(re).first();
+        try {
+            if ((await loc.count()) > 0) {
+                await loc.click({ timeout: 6000 });
+                return true;
+            }
+        } catch { /* 尝试下一个 */ }
+    }
+    return false;
+}
+
+async function readTotpSecretFromPage(page) {
+    // Google 显示 secret 时是「4 位一组、空格分隔」的 base32：常见 8 组=32 位，
+    // 也可能 7 组=28 / 6 组=24 / 5 组=20 / 4 组=16 位。放宽匹配并校验长度。
+    const bodyText = await page.evaluate(() => document.body.innerText).catch(() => '');
+    if (!bodyText) return null;
+    const candidates = [];
+    // 分组写法（组间至少一个空格）
+    for (const m of bodyText.matchAll(/\b([A-Za-z2-7]{4}(?:\s+[A-Za-z2-7]{4}){3,7})\b/g)) {
+        const s = m[1].replace(/\s+/g, '').toUpperCase();
+        if (s.length >= 16 && s.length <= 32 && !candidates.includes(s)) candidates.push(s);
+    }
+    // 连续写法兜底（16–32 位 base32）
+    for (const m of bodyText.matchAll(/\b([A-Za-z2-7]{16,32})\b/g)) {
+        const s = m[1].toUpperCase();
+        if (!candidates.includes(s)) candidates.push(s);
+    }
+    return candidates[0] || null;
+}
+
+async function bindTwoFactor(page, { email, password, data }) {
+    log('  绑定 2FA：进入两步验证设置页');
+    await page.goto('https://myaccount.google.com/signinoptions/two-step-verification', {
+        waitUntil: 'domcontentloaded',
+        timeout: 60000
+    });
+    await page.waitForTimeout(3000);
+
+    // 有时要求重新输入密码确认身份
+    const pwdSel = 'input[type="password"], input[name="Passwd"], input[name="password"]';
+    if ((await page.locator(pwdSel).first().count()) > 0) {
+        await fillIfPresent(page, [pwdSel], password);
+        await clickText(page, ['Next', '下一步']);
+        await page.waitForTimeout(3000);
+    }
+
+    // 开启两步验证入口
+    await clickText(page, ['Get started', 'Turn on', 'Start', '开始使用', '开启']);
+
+    // 走到「Authenticator app」：先点「Show more options / 选择其他方式」再选 Authenticator
+    await clickLinkByText(page, [/Show more options/i, /Choose another option/i, /更多选项/i, /选择其他方式/i]);
+    await clickLinkByText(page, [/Authenticator app/i, /身份验证器/i]);
+
+    // 设置验证器 → 显示二维码 + secret
+    await clickText(page, ['Set up authenticator', 'Next', '设置验证器', '下一步']);
+    await page.waitForTimeout(2500);
+
+    // 展开「Can't scan it?」拿到明文 secret
+    await clickLinkByText(page, [/Can'?t scan/i, /无法扫描/i, /显示密钥/i, /Use a secret key/i]);
+
+    let secret = await readTotpSecretFromPage(page);
+    if (!secret) {
+        warn('  未读到 TOTP secret，尝试从二维码 alt/数据里兜底');
+        secret = await readTotpSecretFromPage(page); // 点击后 DOM 可能延迟
+    }
+    if (!secret) {
+        throw new ManualIntervention('2fa-read-secret');
+    }
+
+    const uri = otpauthUri(secret, email);
+    const code = generateTotp(secret);
+    log('  已读 TOTP secret，生成验证码', { secret: secret.slice(0, 4) + '...', code });
+
+    // 回填 6 位码验证
+    const codeSel = await waitForAny(page, [
+        'input[autocomplete="one-time-code"]',
+        'input[type="tel"]',
+        '#totpPin',
+        'input[name="totp"]'
+    ], 8000);
+    if (!codeSel) throw new ManualIntervention('2fa-enter-code');
+    await fillIfPresent(page, [codeSel], code);
+    await clickText(page, ['Verify', 'Next', '验证', '下一步']);
+    await page.waitForTimeout(2500);
+
+    const verified = /two-step-verification/.test(page.url()) &&
+        await page.getByText(/2-Step Verification is on/i).count() > 0;
+    return { totpSecret: secret, otpauthUri: uri, verified: Boolean(verified) };
+}
+
+// ---------------------------------------------------------------------------
+// 结果持久化
+// ---------------------------------------------------------------------------
+function ensureOutputFile(output) {
+    const dir = path.dirname(output);
+    fs.mkdirSync(dir, { recursive: true });
+    return output;
+}
+
+function appendResult(output, record) {
+    fs.appendFileSync(output, JSON.stringify(record) + '\n', 'utf8');
+}
+
+// ---------------------------------------------------------------------------
+// 单账号注册（出口代理设备 + 同国家短信 SIM + 注册 + 绑 2FA）
+// ---------------------------------------------------------------------------
+async function createOne({ client, index, country, usedSns, usedSims, headless, manual, chromePath, browser: browserKind, output }) {
+    log(`[${index}] 分配出口代理设备 + 同国家短信 SIM`, { country: country || 'ANY' });
+
+    const proxyDev = await allocateProxy(client, country, usedSns);
+    const meta = countryMeta(proxyDev.country); // 用实际出口设备国家配 locale/timezone，避免 ANY 模式下的地理不一致
+
+    let sms = null;
+    try {
+        sms = await allocateSmsNumber(client, proxyDev.country, usedSims);
+    } catch (err) {
+        await releaseTunnel(client, proxyDev.sn); // SIM 分配失败也要释放已建的代理隧道
+        throw err;
+    }
+    const phone = sms?.sim || '';
+    log(`[${index}] 资源就绪`, {
+        proxySn: proxyDev.sn,
+        cc: proxyDev.country,
+        proxy: proxyDev.scannerEntry,
+        simSn: sms?.deviceNumber || null,
+        sim: phone
+    });
+
+    const data = buildAccountData();
+    const record = {
+        id: randomUUID(),
+        index,
+        status: 'pending',
+        country: proxyDev.country,
+        proxySn: proxyDev.sn,
+        proxy: proxyDev.scannerEntry,
+        simSn: sms?.deviceNumber || null,
+        sim: phone,
+        username: data.username,
+        email: `${data.username}@gmail.com`,
+        password: data.password,
+        firstName: data.firstName,
+        lastName: data.lastName,
+        birthday: data.birthday,
+        gender: data.gender,
+        verificationCode: null,
+        totpSecret: null,
+        otpauthUri: null,
+        twoFactor: false,
+        createdAt: new Date().toISOString(),
+        error: null
+    };
+
+    let browser = null;
+    let context = null;
+    try {
+        const { browser: b, context: c, page } = await launchBrowser({
+            proxy: proxyDev.proxy,
+            locale: meta.locale,
+            timezone: meta.tz,
+            headless,
+            browser: browserKind,
+            chromePath
+        });
+        browser = b;
+        context = c;
+        log(`[${index}] 浏览器已启动（出口走 ${proxyDev.sn} 手机蜂窝）`);
+
+        const waitCode = () => waitForCode(client, phone, { timeoutMs: 150000 });
+        const outcome = await runSignup(page, {
+            phone,
+            sim: phone,
+            data,
+            waitCode
+        });
+        record.verificationCode = outcome.code || null;
+        record.status = outcome.done ? 'success' : 'manual-fallback';
+        record.done = outcome.done;
+        record.error = outcome.done ? null : 'signup-not-completed';
+
+        // 注册成功后绑定 2FA（Google Authenticator / TOTP）
+        if (outcome.done) {
+            try {
+                const two = await bindTwoFactor(page, { email: record.email, password: data.password, data });
+                record.totpSecret = two.totpSecret;
+                record.otpauthUri = two.otpauthUri;
+                record.twoFactor = Boolean(two.verified);
+                log(`[${index}] 2FA 绑定完成`, { verified: two.verified, secret: two.totpSecret ? two.totpSecret.slice(0, 4) + '...' : null });
+            } catch (err) {
+                if (err?.code === 'MANUAL_INTERVENTION') {
+                    record.status = 'manual-fallback';
+                    record.error = '2fa:' + (err.step || 'unknown');
+                    warn(`[${index}] 2FA 需人工`, { step: err.step });
+                } else {
+                    record.error = '2fa:' + String(err?.message || err).split('\n')[0];
+                    warn(`[${index}] 2FA 绑定失败`, { message: err?.message });
+                }
+            }
+        }
+
+        log(`[${index}] 完成`, { status: record.status, email: record.email, twoFactor: record.twoFactor });
+    } catch (err) {
+        record.status = err?.code === 'MANUAL_INTERVENTION' ? 'manual-fallback' : 'failed';
+        record.error = String(err?.message || err).split('\n')[0];
+        warn(`[${index}] 失败/需接管`, { code: err?.code, error: record.error, step: err?.step });
+    } finally {
+        if (manual && record.status === 'manual-fallback' && context && context.pages().length) {
+            // --manual：保留窗口，让用户人工补完；回车后继续下一单
+            console.error(`[${index}] 请人工完成该窗口剩余步骤（注册/2FA），然后按回车继续...`);
+            await new Promise((resolve) => process.stdin.once('data', () => resolve()));
+        }
+        try {
+            if (browser) await browser.close();
+        } catch { /* 用户可能已手动关闭窗口 */ }
+        await releaseTunnel(client, proxyDev.sn); // 无论成败都释放代理隧道，防止设备候选池被耗尽
+        appendResult(output, record);
+    }
+    return record;
+}
+
+// ---------------------------------------------------------------------------
+// 主流程
+// ---------------------------------------------------------------------------
+/**
+ * 傻瓜式兜底：本机 phone-edge(18080) 不可达时，SSH 隧道把「中继机」上白名单免敲门的 phone-edge 接回本机。
+ * 中继机(54.251.38.194) 上跑着 phone-edge.service，其 healthz 正常时是 200（它被边缘 allow_cidrs 免敲门）。
+ */
+async function setupRelayTunnel(relayHost) {
+    const host = relayHost || process.env.EDGE_RELAY_HOST || '54.251.38.194';
+    const key = process.env.EDGE_SSH_KEY || path.join(os.homedir(), '.ssh/central-2.pem');
+    log('本机 phone-edge 不可达，改用 SSH 隧道接到中继机', { host });
+    // 杀掉本机占着 18080 的 netd（避免端口冲突）
+    try {
+        const { execSync } = await import('node:child_process');
+        const pid = execSync(`lsof -t -iTCP:18080 -sTCP:LISTEN 2>/dev/null`, { shell: '/bin/bash' }).toString().trim();
+        if (pid) execSync(`kill ${pid}`, { shell: '/bin/bash' });
+    } catch { /* 没有占用就继续 */ }
+    await sleep(500);
+    const sshArgs = [
+        '-N', '-i', key,
+        '-o', 'StrictHostKeyChecking=no',
+        '-o', 'IdentityAgent=none', '-o', 'IdentitiesOnly=yes', '-o', 'BatchMode=yes',
+        '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=4',
+        '-o', 'ExitOnForwardFailure=yes',
+        '-L', '127.0.0.1:18080:127.0.0.1:18080',
+        `ubuntu@${host}`
+    ];
+    const child = spawn('ssh', sshArgs, { detached: true, stdio: 'ignore' });
+    child.unref();
+    // 等 healthz 变 200（最多 30s）
+    for (let i = 0; i < 15; i++) {
+        await sleep(2000);
+        try {
+            const r = await fetch('http://127.0.0.1:18080/healthz', { signal: AbortSignal.timeout(5000) });
+            if (r.ok) { log('SSH 隧道已通，healthz 200'); return true; }
+        } catch { /* 继续等 */ }
+    }
+    warn('SSH 隧道建立失败或中继机 phone-edge 也不可用', { host });
+    return false;
+}
+
+async function main() {
+    const args = parseArgs(process.argv.slice(2));
+    if (args.help) {
+        printHelp();
+        return 0;
+    }
+    const country = args.country || process.env.BATCH_COUNTRY || '';
+    const output = ensureOutputFile(args.output || path.join(PROJECT_ROOT, 'accounts', 'netd-gmail.jsonl'));
+
+    const client = createEdgeClient({
+        baseUrl: process.env.PHONE_EDGE_BASE || undefined,
+        username: process.env.EDGE_USERNAME || '',
+        password: process.env.EDGE_PASSWORD || '',
+        shellKey: process.env.PHONE_SHELL_KEY || ''
+    });
+
+    // 链路自检：healthz + 登录（拿 token）
+    log('netd-edge 链路自检', { baseUrl: client.baseUrl });
+    let health = await client.health();
+    if (!health.ok) {
+        warn('本机 phone-edge 不可达（healthz 非 200）', health);
+        console.error(`[${ts()}] [hint] 本机 18080 是 phone-edge 客户端 → 敲门(mTLS) → 边缘(admin.g484qsqojqligey.net:8443) → 后台。常见原因：`);
+        console.error('       1) 本机 phone-edge 没起 / 敲门经代理路径丢包（可用 --relay-tunnel 改走中继机白名单通道）');
+        console.error('       2) netd 配置里 CONNECT 目标(default_backend)写错：必须是 127.0.0.1:8088，边缘地址只能出现在 router 规则 -> 右边');
+        if (args.relayTunnel) {
+            const ok = await setupRelayTunnel(args.relayHost);
+            if (ok) health = await client.health();
+        }
+    }
+    if (!health.ok) {
+        console.error(`[${ts()}] [fatal] healthz 仍非 200，终止。可手动执行：ssh -N -i ~/.ssh/central-2.pem -o IdentityAgent=none -L 127.0.0.1:18080:127.0.0.1:18080 ubuntu@54.251.38.194`);
+        return 1;
+    }
+    log('healthz ok', health);
+    const me = await client.me().catch((err) => {
+        warn('登录失败', { code: err?.code, hint: err?.hint, message: err?.message });
+        return null;
+    });
+    if (me) {
+        log('已登录', { user: me?.user?.username || me?.user?.id || 'ok' });
+    } else {
+        console.error(`[${ts()}] [fatal] 登录失败（healthz 通过但 /auth/me 失败）。请检查 EDGE_USERNAME/EDGE_PASSWORD，以及后台账号是否被锁（连续登录失败锁 15 分钟）。`);
+        return 1;
+    }
+
+    if (args.dryRun) {
+        log('dry-run：演练分配出口代理设备 + 同国家短信 SIM（不建号）');
+        const usedSns = new Set();
+        const usedSims = new Set();
+        const proxyDev = await allocateProxy(client, country, usedSns);
+        let sms = null;
+        try {
+            sms = await allocateSmsNumber(client, proxyDev.country, usedSims);
+        } finally {
+            // 演练完释放代理隧道，避免 dry-run 也占用设备
+            await releaseTunnel(client, proxyDev.sn);
+        }
+        log('dry-run 成功拿到出口 + SIM', {
+            proxySn: proxyDev.sn,
+            cc: proxyDev.country,
+            proxy: proxyDev.scannerEntry,
+            simSn: sms?.deviceNumber || null,
+            sim: sms?.sim || null
+        });
+        return 0;
+    }
+
+    const usedSns = new Set();
+    const usedSims = new Set();
+    const total = Math.max(1, args.count);
+    log('开始批量注册', { total, country: country || 'ANY', concurrency: args.concurrency, headless: args.headless, output });
+
+    const records = [];
+    // 简单并发：按窗口切分；每窗口一个账号（注册环节并发过高容易被风控）
+    const jobs = [];
+    for (let i = 1; i <= total; i++) {
+        jobs.push(i);
+    }
+
+    let cursor = 0;
+    const workers = Math.min(args.concurrency, total);
+    async function worker() {
+        while (true) {
+            const idx = cursor++;
+            if (idx >= jobs.length) return;
+            const index = jobs[idx];
+            try {
+                const rec = await createOne({ client, index, country, usedSns, usedSims, headless: args.headless, manual: args.manual, chromePath: args.chromePath, browser: args.browser, output });
+                records.push(rec);
+            } catch (err) {
+                // createOne 在资源分配阶段（try 块外）抛错时走到这里：也要进 records，才能被末尾汇总准确统计
+                const rec = {
+                    id: randomUUID(),
+                    index,
+                    status: 'failed',
+                    country: country || '',
+                    error: String(err?.message || err).split('\n')[0],
+                    createdAt: new Date().toISOString()
+                };
+                records.push(rec);
+                warn(`[${index}] 顶层异常`, { code: err?.code, message: err?.message });
+                appendResult(output, rec);
+            }
+        }
+    }
+
+    await Promise.all(Array.from({ length: workers }, () => worker()));
+
+    const ok = records.filter((r) => r.status === 'success').length;
+    const manual = records.filter((r) => r.status === 'manual-fallback').length;
+    const failed = records.filter((r) => r.status === 'failed').length;
+    const twoFactor = records.filter((r) => r.twoFactor).length;
+    log('批量完成', { total, success: ok, twoFactor, manualFallback: manual, failed, output });
+    return 0;
+}
+
+main().then((code) => process.exit(code)).catch((err) => {
+    console.error(`[${ts()}] [fatal] ${String(err?.stack || err).split('\n').slice(0, 6).join('\n')}`);
+    process.exit(1);
+});

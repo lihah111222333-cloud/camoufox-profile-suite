@@ -93,3 +93,6 @@ __pycache__/
 *.pyc
 farm/state/
 farm/.cache/
+
+# Runtime account output (SIM numbers / proxy creds)
+accounts/

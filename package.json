@@ -108,6 +108,7 @@
     "prepack": "node scripts/check-distribution.mjs pack && node --check src/index.js && node --check bin/gmail-account-creator.js",
     "verify:auto": "node scripts/verify-auto.mjs",
     "edge:cli": "node scripts/edge-cli.mjs",
+    "netd-batch-gmail": "node scripts/netd-batch-gmail.mjs",
     "verify:full": "node scripts/verify-full.mjs"
   },
   "keywords": [

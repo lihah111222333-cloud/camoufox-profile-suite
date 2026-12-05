@@ -10441,6 +10441,56 @@ async function handleRpc(method, params = {}) {
             return { ok: true, profileId, proxy: { id: target.id, host: target.host, port: target.port, kind: target.kind, last_country: target.last_country } };
         }
 
+        // 用环境里存的账号密码 + TOTP 走一遍 Google 登录（会话过期时用）
+        case 'profile.googleSignIn': {
+            const profileId = String(params?.profileId || '').trim();
+            const profile = state.profiles.find((item) => item.id === profileId);
+            if (!profile) throw new RpcError(404, 'Profile not found.');
+            const email = String(params?.email || profile.account_email || '').trim();
+            const password = String(params?.password || profile.account_password || '');
+            if (!email || !password) throw new RpcError(400, '该环境没有保存账号密码', 'no_credentials');
+            const totp = computeTotpCode(params?.totp || profile.account_totp || '');
+            const entry = activeLocalProcesses.get(profileId);
+            const page = entry?.pwContext?.pages?.().slice(-1)[0];
+            if (!page) throw new RpcError(409, '请先打开该环境的浏览器窗口', 'no_page');
+            const steps = [];
+            const url1 = await page.goto('https://accounts.google.com/ServiceLogin?hl=en', { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => null);
+            await new Promise((r) => setTimeout(r, 3500));
+            let href = page.url();
+            steps.push({ step: 'open', url: href.slice(0, 90) });
+
+            if (/signin\/identifier/.test(href)) {
+                await page.locator('input[name="identifier"]').first().fill(email, { timeout: 15000 });
+                await page.getByRole('button', { name: /next/i }).first().click({ timeout: 15000 }).catch(async () => {
+                    await page.keyboard.press('Enter');
+                });
+                await new Promise((r) => setTimeout(r, 4000));
+                href = page.url();
+                steps.push({ step: 'identifier', url: href.slice(0, 90) });
+            }
+            if (/challenge\/pwd/.test(href)) {
+                await page.locator('input[name="Passwd"]').first().fill(password, { timeout: 15000 });
+                await page.getByRole('button', { name: /next/i }).first().click({ timeout: 15000 }).catch(async () => {
+                    await page.keyboard.press('Enter');
+                });
+                await new Promise((r) => setTimeout(r, 4500));
+                href = page.url();
+                steps.push({ step: 'password', url: href.slice(0, 90) });
+            }
+            if (/challenge\/totp|challenge\/ipp|challenge\/otp/.test(href) && totp) {
+                const otpInput = page.locator('input[name="totpPin"], input[type="tel"], input[autocomplete="one-time-code"]').first();
+                await otpInput.fill(totp, { timeout: 15000 }).catch(() => {});
+                await page.getByRole('button', { name: /next|verify/i }).first().click({ timeout: 15000 }).catch(async () => {
+                    await page.keyboard.press('Enter');
+                });
+                await new Promise((r) => setTimeout(r, 4500));
+                href = page.url();
+                steps.push({ step: 'totp', url: href.slice(0, 90) });
+            }
+            const signedIn = !/signin|challenge/.test(href);
+            return { ok: signedIn, url: href.slice(0, 120), steps, totpUsed: Boolean(totp) };
+        }
+
         case 'profile.qrRpcLog':
             return { ok: true, entries: activeLocalProcesses.get(String(params?.profileId || '').trim())?.qrRpcLog || [] };
 

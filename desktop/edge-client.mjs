@@ -243,11 +243,19 @@ export function createEdgeClient(options = {}) {
         return { total: payload?.total_count ?? items.length, items };
     }
 
-    /** 批量建隧道：POST /tunnels/batch {"sns":[...]}（只传 sns，中继/端口/TTL 走服务端默认）。 */
-    async function createTunnels(sns = []) {
+    /** 批量建隧道：POST /tunnels/batch。
+     *  2026-12-05 实测：后端要求显式传中继地址 + 中继反向口 + 手机侧监听口，只传 sns 会 400「中继地址必填」。
+     *  host=中继地址(域名 relay.cnetios.cc)，port=中继反向口 11446，remote_port=手机侧 socks5 监听口 18888。 */
+    async function createTunnels(sns = [], relay = {}) {
         const list = Array.isArray(sns) ? sns : [sns];
         if (!list.length) throw new EdgeApiError('缺少 sns', { code: 'edge_no_sn' });
-        return withAuth('/api/v1/frontend/tunnels/batch', { method: 'POST', body: { sns: list } });
+        const body = {
+            sns: list,
+            host: relay.host || process.env.PHONE_EDGE_RELAY_HOST || 'relay.cnetios.cc',
+            port: relay.port ?? (Number(process.env.PHONE_EDGE_RELAY_PORT) || 11446),
+            remote_port: relay.remote_port ?? (Number(process.env.PHONE_EDGE_REMOTE_PORT) || 18888)
+        };
+        return withAuth('/api/v1/frontend/tunnels/batch', { method: 'POST', body });
     }
 
     /** 建隧道后轮询到 status=="running"（且 relay_ok!=false），返回 scanner_entry。 */
