@@ -38,11 +38,19 @@ TIMEOUT = int(os.environ.get("SMS_TIMEOUT", "40"))
 
 
 class ApiError(RuntimeError):
-    def __init__(self, message, status=0, code=None, body=None):
+    def __init__(self, message, status=0, code=None, body=None,
+                 kind=None, hint=None, retry_after_sec=0,
+                 http_status=None, body_snippet=None, edge_error=None):
         super().__init__(message)
         self.status = status
         self.code = code
         self.body = body
+        self.kind = kind
+        self.hint = hint
+        self.retry_after_sec = int(retry_after_sec or 0)
+        self.http_status = http_status
+        self.body_snippet = body_snippet
+        self.edge_error = edge_error
 
 
 def die(msg, code=1):
@@ -87,22 +95,40 @@ def http(method, path, body=None, token=None, timeout=TIMEOUT):
     if token:
         headers["Authorization"] = "Bearer " + token
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    resp_headers = {}
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
             status = resp.status
+            resp_headers = {k.lower(): v for k, v in resp.headers.items()}
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8", "replace")
         status = exc.code
+        resp_headers = {k.lower(): v for k, v in exc.headers.items()}
     except urllib.error.URLError as exc:
         raise ApiError("连不上 %s（%s）" % (url, exc.reason), code="unreachable")
     try:
         payload = json.loads(raw) if raw.strip() else None
     except json.JSONDecodeError:
         payload = {"raw": raw[:400]}
+    edge_error = resp_headers.get("x-edge-error")
     if status >= 400:
-        msg = (payload or {}).get("error") or (payload or {}).get("message") or "HTTP %s" % status
-        raise ApiError(str(msg), status=status, code=(payload or {}).get("code"), body=payload)
+        p = payload if isinstance(payload, dict) else {}
+        msg = p.get("error") or p.get("message") or "HTTP %s" % status
+        # 非 2xx 先看 kind（login/upstream/timeout/edge/backend）；后台自己的 JSON 报错原样透传，
+        # 只在响应头 X-Edge-Error 标 backend。
+        raise ApiError(
+            str(msg),
+            status=status,
+            code=p.get("code"),
+            body=payload,
+            kind=p.get("kind") or edge_error,
+            hint=p.get("hint"),
+            retry_after_sec=p.get("retry_after_sec", 0),
+            http_status=p.get("http_status"),
+            body_snippet=p.get("body_snippet"),
+            edge_error=edge_error,
+        )
     return payload
 
 
@@ -137,14 +163,30 @@ def token(force=False):
     return login()[0]
 
 
+def describe_error(exc):
+    """把 ApiError 转成一行可打日志的文本（kind / hint / retry_after 都带进去）。"""
+    parts = []
+    if exc.kind:
+        parts.append("kind=%s" % exc.kind)
+    if exc.hint:
+        parts.append("hint=%s" % exc.hint)
+    if exc.retry_after_sec:
+        parts.append("retry_after=%ss" % exc.retry_after_sec)
+    msg = str(exc)
+    return (" ".join(parts) + " " + msg).strip() if parts else msg
+
+
 def api(method, path, body=None):
-    """带 401 重登的标准调用。"""
+    """带 401 重登的标准调用；非 2xx 先看 kind，retry_after_sec>0 就按它等一次。"""
     tok = token()
     try:
         return http(method, path, body, token=tok)
     except ApiError as exc:
         if exc.status in (401, 403):
             tok = token(force=True)
+            return http(method, path, body, token=tok)
+        if exc.retry_after_sec and exc.retry_after_sec > 0:
+            time.sleep(exc.retry_after_sec)
             return http(method, path, body, token=tok)
         raise
 
@@ -191,9 +233,9 @@ def cmd_tunnels(args):
     rows = as_items(payload, "items")
     print("total=%s" % (payload.get("total_count", len(rows)) if isinstance(payload, dict) else len(rows)))
     for r in rows:
-        print("%-14s %s:%s running=%s online=%s poll=%s" % (
-            r.get("sn"), r.get("host"), r.get("port"), r.get("last_running"),
-            r.get("device_online"), r.get("device_last_poll")))
+        print("%-14s status=%-8s relay_ok=%-5s online=%s entry=%s" % (
+            r.get("sn"), r.get("status"), r.get("relay_ok"), r.get("device_online"),
+            r.get("scanner_entry") or "-"))
 
 
 def cmd_devices(args):
@@ -217,12 +259,16 @@ def cmd_candidates(args):
         print("%-14s %-3s online=%s precious=%s" % (r.get("sn"), r.get("country_code"), r.get("online"), r.get("precious")))
 
 
+def is_running(d):
+    """status=="running" 且 relay_ok!=false 才算可用；last_running 只代表设备上引擎活着。"""
+    return d.get("status") == "running" and d.get("relay_ok") is not False
+
+
 def proxy_entry(sn):
     d = api("GET", "/api/v1/frontend/tunnels/" + sn)
-    pw = (d.get("scanner_auth") or "").partition(":")[2]
-    if not pw:
-        return None, d
-    return "socks5h://scanner+%s:%s@%s:%s" % (d.get("sn"), pw, d.get("host"), d.get("entry_port")), d
+    # 拿代理直接用后台拼好的 scanner_entry（socks5h://scanner+<SN>:<口令>@relay.cnetios.cc:11001），
+    # 不再按 host/entry_port 自己拼。
+    return d.get("scanner_entry"), d
 
 
 def cmd_proxies(args):
@@ -234,7 +280,7 @@ def cmd_proxies(args):
             entry, d = proxy_entry(sn)
         except ApiError:
             continue
-        if entry and d.get("last_running") == 1:
+        if entry and is_running(d):
             print("%s online=%s %s" % (sn, d.get("device_online"), entry))
 
 
@@ -251,18 +297,34 @@ def cmd_proxy(args):
         print("exit: %s" % (out or "fail"))
 
 
+def wait_tunnel_running(sn, timeout=120, interval=5):
+    """建隧道后轮询到 status==running（且 relay_ok!=false），返回 scanner_entry。"""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        d = api("GET", "/api/v1/frontend/tunnels/" + sn)
+        if is_running(d) and d.get("scanner_entry"):
+            return d.get("scanner_entry")
+        time.sleep(interval)
+    return None
+
+
 def cmd_new(args):
     cand = as_items(api("GET", "/api/v1/frontend/tunnels/device-candidates?limit=60&online=1&exclude_has_tunnel=1&exclude_precious=0"), "items")
     want = (args.country or "VN").upper()
     sns = [r.get("sn") for r in cand if (r.get("country_code") or "").upper() == want and r.get("online")][: args.count or 1]
     if not sns:
         die("没有 %s 的在线候选设备" % want)
-    payload = {"sns": sns, "host": "54.251.38.194", "port": 18888,
-               "remote_port": 11446, "entry_port": 11001, "ttl_sec": 600}
-    res = api("POST", "/api/v1/frontend/tunnels/batch", payload)
+    # 只传 sns：中继/端口/TTL 走服务端默认，不再传 port / remote_port。
+    res = api("POST", "/api/v1/frontend/tunnels/batch", {"sns": sns})
     print("created=%s exists=%s failed=%s" % (res.get("created"), res.get("exists"), res.get("failed")), file=sys.stderr)
-    for item in res.get("items", []):
-        print(item.get("sn"), item.get("status"), item.get("entry") or "")
+    for w in res.get("warnings") or []:
+        print("warning: %s" % w, file=sys.stderr)
+    for sn in sns:
+        entry = wait_tunnel_running(sn)
+        if entry:
+            print("%s running %s" % (sn, entry))
+        else:
+            print("%s 未等到 running" % sn, file=sys.stderr)
 
 
 def cmd_tunnel_action(args):
@@ -441,7 +503,8 @@ def cmd_send(args):
             continue
         print("第 %d 轮 %s（候选 %s，sim=%s）campaign=%s" % (
             i, cc, dev["device_number"], dev["sim"], str((created or {}).get("id"))[:14]), file=sys.stderr)
-        for wait in range(12):
+        # 30 秒内拿不到回执就换下一台（用户定的规则）
+        for wait in range(4):
             time.sleep(6 if wait == 0 else 8)
             task = latest_task()
             if task.get("sent"):
@@ -532,7 +595,7 @@ def main(argv):
         rc = args.func(args)
         return rc or 0
     except ApiError as exc:
-        die("%s%s" % ("[%s] " % exc.code if exc.code else "", exc))
+        die(describe_error(exc))
     except KeyboardInterrupt:
         return 130
 

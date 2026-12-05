@@ -223,15 +223,21 @@ function armCapture() {
     } catch (err) {
         log(`切换 sms: 处理程序失败（继续）: ${String(err?.message || err).split('\n')[0]}`);
     }
-    try {
-        fs.rmSync(CFG.uriLog, { force: true });
-    } catch {}
+    // 两个路径都要清：SmsCapture 固定写 /tmp/sms-uri.log，脚本可能读另一个路径；
+    // 只要有一个残留旧串，就会把上一条挑战的 token 当成新的发出去（实测踩过）。
+    for (const f of new Set([CFG.uriLog, '/tmp/sms-uri.log'])) {
+        try { fs.rmSync(f, { force: true }); } catch {}
+    }
 }
 
 function readCaptured() {
+    // SmsCapture 固定写到 /tmp/sms-uri.log；CFG.uriLog 可能是别的路径，两个都看
+    const candidates = [CFG.uriLog, '/tmp/sms-uri.log'].filter((v, i, a) => a.indexOf(v) === i);
+    const existing = candidates.filter((f) => { try { return fs.existsSync(f); } catch { return false; } });
+    const target = existing.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0] || CFG.uriLog;
     try {
         const lines = fs
-            .readFileSync(CFG.uriLog, 'utf8')
+            .readFileSync(target, 'utf8')
             .trim()
             .split('\n')
             .filter((l) => /^sms:/i.test(l.trim()));
@@ -451,7 +457,8 @@ export async function sendSms({ number, body }) {
             await sleep(2500);
             continue;
         }
-        for (let wait = 0; wait < 12; wait += 1) {
+        // 30 秒内没回执就换设备（4 次轮询：6+8+8+8）
+        for (let wait = 0; wait < 4; wait += 1) {
             await sleep(wait === 0 ? 6000 : 8000);
             const task = await latestTask();
             if (task.sent) {
@@ -565,6 +572,18 @@ async function main() {
         throw new VerifyError('没抓到 sms: 深链（SmsCapture 未接管或点击未触发）', 'capture_failed');
     }
     const parsed = parseSmsUri(uri);
+    // 新鲜度校验：文件 mtime 必须晚于本轮启动，否则是上一轮的残留 token
+    try {
+        const mtime = Math.max(
+            ...[CFG.uriLog, '/tmp/sms-uri.log'].filter((f) => fs.existsSync(f)).map((f) => fs.statSync(f).mtimeMs),
+            0
+        );
+        if (mtime && mtime < T0) {
+            throw new VerifyError('抓到的是上一轮残留的 sms 深链（非本轮挑战），已拒绝发送', 'stale_capture');
+        }
+    } catch (err) {
+        if (err instanceof VerifyError) throw err;
+    }
     if (!parsed) {
         writeResult({ ...result, ok: false, stage: 'parse', uri: uri.slice(0, 120) });
         throw new VerifyError(`深链解析失败: ${uri.slice(0, 120)}`, 'parse_failed');
