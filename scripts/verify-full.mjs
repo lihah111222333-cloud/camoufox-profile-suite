@@ -31,8 +31,11 @@ const CFG = {
     profile: process.env.VERIFY_PROFILE || 'camoufox-cd14f6df-0ee',
     sshKey: process.env.EDGE_SSH_KEY || path.join(os.homedir(), '.ssh/central-2.pem'),
     edgeHost: process.env.EDGE_HOST || 'ubuntu@54.251.38.194',
-    uriLog: process.env.SMS_URI_LOG || '/tmp/sms-uri.log',
-    captureBin: process.env.SMS_CAPTURE_BIN || '/tmp/set_handler',
+    uriLog: process.env.SMS_URI_LOG || path.join(os.homedir(), '.cache/sms-uri.log'),
+    captureBin: process.env.SMS_CAPTURE_BIN
+        || (fs.existsSync(path.join(os.homedir(), '.local/bin/set_sms_handler'))
+            ? path.join(os.homedir(), '.local/bin/set_sms_handler')
+            : '/tmp/set_handler'),
     captureBundle: 'com.local.smscapture',
     iphoneUA: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1',
     countries: (process.env.SEND_COUNTRIES || 'ID,PH,KH,TH,AR,VN').split(',').map((c) => c.trim()).filter(Boolean),
@@ -187,6 +190,23 @@ async function ensureProfile(rpc, profileId) {
         if ((await pageInfo(rpc, profileId)).length) return;
     }
     throw new VerifyError('环境拉起失败（无可用页面）', 'profile_launch_failed');
+}
+
+/**
+ * 前置自检：浏览器必须真的走代理出网。
+ * 隧道/代理没挂上时页面会是 net_error（"Problem loading page"），
+ * 后面所有步骤都会白跑，所以这里先断言出口 IP。
+ */
+async function verifyEgress(rpc, profileId) {
+    const res = await rpc('profile.pageAction', {
+        profileId, pageIndex: 0, maxText: 60,
+        actions: [{ goto: 'https://api.ipify.org' }, { wait: 4000 }]
+    }, 120000).catch(() => null);
+    const ip = String(((res?.done || [])[0]?.value) || '').trim();
+    if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+        throw new VerifyError('浏览器出网失败（出口 IP 拿不到）——隧道/代理没挂上，页面会 net_error', 'egress_down');
+    }
+    return ip;
 }
 
 function armCapture() {
@@ -500,6 +520,11 @@ async function main() {
 
     armCapture();
     await ensureProfile(rpc, args.profile);
+    const egress = await verifyEgress(rpc, args.profile).catch((e) => {
+        throw e;
+    });
+    log(`浏览器出口 IP ${egress}`);
+    result.egress = egress;
     const edgeOk = await ensureEdge();
     log(`phone-edge ${edgeOk ? 'ready' : '不可用'}`);
     result.edgeReady = edgeOk;
