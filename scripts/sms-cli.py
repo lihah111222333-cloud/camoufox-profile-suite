@@ -312,11 +312,31 @@ def cmd_code(args):
 
 
 # --------------------------------------------------------------- 发送（核心）
-def build_campaign(number, body, cc, tag):
+def list_sendable(country):
+    """按国家列出可用于 SMS 的设备（有本机 SIM 号 +在线），按后台给出的顺序。"""
+    q = "/api/v1/sms/sendable-devices?limit=100"
+    if country:
+        q += "&country=" + urllib.parse.quote(country)
+    rows = as_items(api("GET", q), "devices")
+    out = []
+    for r in rows:
+        if not r.get("sim_phone_number") or not r.get("online") or r.get("frozen"):
+            continue
+        if country and (r.get("country_code") or "").upper() != country.upper():
+            continue
+        out.append({
+            "device_id": str(r.get("device_id")),
+            "device_number": r.get("device_number"),
+            "sim": r.get("sim_phone_number"),
+        })
+    return out
+
+
+def build_campaign(number, body, cc, tag, device_ids=None):
     payload = {
         "name": "verify-%s-%s" % (number, tag),
         "group_ids": [],
-        "device_ids": [],
+        "device_ids": list(device_ids or []),
         "to_numbers_raw": number,
         "text_variants": [body],
         "sender_mode": "distribute",
@@ -326,7 +346,11 @@ def build_campaign(number, body, cc, tag):
         "hide_wait_min": 1,
         "send_gap_sec": 0,
     }
-    if cc:
+    # 注意：钉了具体设备就不要再带 country_codes —— 两者同时出现后台会判 no_sendable_devices。
+    if device_ids:
+        payload["country_codes"] = []
+        payload["default_country_code"] = ""
+    elif cc:
         payload["country_codes"] = [cc]
         payload["default_country_code"] = cc
     else:
@@ -391,34 +415,47 @@ def cmd_send(args):
         print_json(api("POST", "/api/v1/sms/campaigns/preview", payload))
         return 0
 
-    attempts = args.attempts or len(pool) * 2
-    for i in range(1, attempts + 1):
-        cc = pool[(i - 1) % len(pool)]
+    # 一台一台发：每次只钉一台设备，发完必须等到回执终态，再决定是否换下一台
+    plan = []
+    for cc in pool:
+        if cc is None:
+            continue
+        for dev in list_sendable(cc):
+            plan.append((cc, dev))
+    if not plan:
+        die("目标国家里没有带 SIM 且在线的可发设备")
+
+    attempts = args.attempts or len(plan)
+    tried = 0
+    for i, (cc, dev) in enumerate(plan, start=1):
+        if tried >= attempts:
+            break
+        tried += 1
+        # 不钉设备：后台对「1 个号码」只会生成 1 条任务并派给 1 台设备，
+        # 天然就是「一次一台」；钉 device_ids 反而会因设备状态被判 no_sendable_devices。
         payload = build_campaign(number, body, cc, "%d%02d" % (int(time.time()) % 10000, i))
         try:
             created = api("POST", "/api/v1/sms/campaigns", payload)
         except ApiError as exc:
-            print("attempt %d (%s) 建批失败: %s %s" % (i, cc or "any", exc.code or exc.status, exc), file=sys.stderr)
+            print("device %s (%s) 建批失败: %s %s" % (dev["device_number"], cc, exc.code or exc.status, exc), file=sys.stderr)
             continue
-        cid = (created or {}).get("id")
-        print("attempt %d (%s) campaign=%s" % (i, cc or "any", str(cid)[:14]), file=sys.stderr)
+        print("第 %d 轮 %s（候选 %s，sim=%s）campaign=%s" % (
+            i, cc, dev["device_number"], dev["sim"], str((created or {}).get("id"))[:14]), file=sys.stderr)
         for wait in range(12):
             time.sleep(6 if wait == 0 else 8)
             task = latest_task()
             if task.get("sent"):
-                print("  → 回执 delivered（设备 %s，%s）" % (task.get("device"), task.get("result_code")), file=sys.stderr)
+                print("  → 回执 delivered（result_code=%s）" % task.get("result_code"), file=sys.stderr)
                 if args.json:
-                    print_json({"ok": True, "device": task.get("device"), "attempt": i, "country": cc,
+                    print_json({"ok": True, "device": dev["device_number"], "country": cc,
                                 "receipt": {"status": task.get("status"), "result_code": task.get("result_code")}})
                 else:
                     print("OK")
                 return 0
             if task.get("failed"):
-                print("  → 回执 failed（%s），换设备" % (task.get("reason") or task.get("status")), file=sys.stderr)
+                print("  → 回执 failed（%s），换下一台" % (task.get("reason") or task.get("status")), file=sys.stderr)
                 break
-            if wait == 3:
-                print("  … 仍 %s，等回执" % (task.get("status") or "pending"), file=sys.stderr)
-    print("FAILED: %d 次都没真正发出" % attempts, file=sys.stderr)
+    print("FAILED: %d 台都没拿到 delivered 回执" % tried, file=sys.stderr)
     return 1
 
 
