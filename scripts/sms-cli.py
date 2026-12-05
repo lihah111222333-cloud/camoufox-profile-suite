@@ -335,19 +335,45 @@ def build_campaign(number, body, cc, tag):
     return payload
 
 
+TERMINAL_OK = {"delivered", "sent", "success"}
+TERMINAL_FAIL = {"failed", "error", "rejected"}
+
+
 def latest_task():
+    """取最新一条任务，并解析「发送回执」。
+
+    回执字段：status（pending/dispatched/delivered/failed）、result_code（0 成功 / 1 失败）、
+    result_message（JSON，含 reason 如 smc_unreachable、steps、via）。`sent_sms` 只表示交到电台，
+    必须等 status 落到终态才算数。
+    """
     payload = api("GET", "/api/v1/sms/tasks?limit=1")
     rows = as_items(payload, "tasks")
     if not rows:
         return {}
     t = rows[0]
     msg = str(t.get("result_message") or "")
+    status = (t.get("status") or "").lower()
+    code = t.get("result_code")
+    receipt = None
+    try:
+        receipt = json.loads(msg) if msg.startswith("{") else None
+    except json.JSONDecodeError:
+        receipt = None
+    terminal_ok = status in TERMINAL_OK and (code in (0, None)) and not (
+        receipt and receipt.get("status", "").startswith("fail"))
+    terminal_fail = status in TERMINAL_FAIL or code == 1 or (
+        receipt and str(receipt.get("status", "")).startswith("fail"))
     return {
         "raw": t,
-        "status": t.get("status"),
+        "status": status,
+        "result_code": code,
         "device": t.get("device_number"),
-        "sent": "sent_sms" in msg,
-        "failed": ("smc_unreachable" in msg) or ("fail_sms_not_sent" in msg),
+        "sender": t.get("sender_phone"),
+        "to": t.get("to_number"),
+        "reason": (receipt or {}).get("reason") or (receipt or {}).get("status"),
+        "terminal": terminal_ok or terminal_fail,
+        "sent": terminal_ok,
+        "failed": terminal_fail,
     }
 
 
@@ -376,26 +402,35 @@ def cmd_send(args):
             continue
         cid = (created or {}).get("id")
         print("attempt %d (%s) campaign=%s" % (i, cc or "any", str(cid)[:14]), file=sys.stderr)
-        for wait in range(6):
-            time.sleep(6 if wait == 0 else 9)
+        for wait in range(12):
+            time.sleep(6 if wait == 0 else 8)
             task = latest_task()
             if task.get("sent"):
-                time.sleep(12)
-                again = latest_task()
-                if again.get("failed"):
-                    print("  → %s（sent_sms 后又翻车），换设备" % again.get("status"), file=sys.stderr)
-                    break
-                print("  → sent_sms 稳定，设备 %s" % task.get("device"), file=sys.stderr)
+                print("  → 回执 delivered（设备 %s，%s）" % (task.get("device"), task.get("result_code")), file=sys.stderr)
                 if args.json:
-                    print_json({"ok": True, "device": task.get("device"), "attempt": i, "country": cc})
+                    print_json({"ok": True, "device": task.get("device"), "attempt": i, "country": cc,
+                                "receipt": {"status": task.get("status"), "result_code": task.get("result_code")}})
                 else:
                     print("OK")
                 return 0
             if task.get("failed"):
-                print("  → %s，换设备" % task.get("status"), file=sys.stderr)
+                print("  → 回执 failed（%s），换设备" % (task.get("reason") or task.get("status")), file=sys.stderr)
                 break
+            if wait == 3:
+                print("  … 仍 %s，等回执" % (task.get("status") or "pending"), file=sys.stderr)
     print("FAILED: %d 次都没真正发出" % attempts, file=sys.stderr)
     return 1
+
+
+def cmd_receipt(args):
+    if args.task_id:
+        payload = api("GET", "/api/v1/sms/tasks?limit=50")
+        rows = [r for r in as_items(payload, "tasks") if str(r.get("task_id")) == args.task_id or str(r.get("id")) == args.task_id]
+        print_json(rows[0] if rows else {"error": "not found"})
+        return 0
+    task = latest_task()
+    print_json({k: task.get(k) for k in ("status", "result_code", "reason", "device", "sender", "to", "terminal", "sent", "failed")})
+    return 0
 
 
 def cmd_post(args):
@@ -446,6 +481,8 @@ def main(argv):
     sd.add_argument("--dry-run", action="store_true")
     sd.add_argument("--json", action="store_true")
     sd.set_defaults(func=cmd_send)
+
+    rc = sub.add_parser("receipt"); rc.add_argument("task_id", nargs="?"); rc.set_defaults(func=cmd_receipt)
 
     ps = sub.add_parser("post"); ps.add_argument("path"); ps.add_argument("json", nargs="?"); ps.set_defaults(func=cmd_post)
     ap = sub.add_parser("api"); ap.add_argument("path"); ap.set_defaults(func=cmd_api)

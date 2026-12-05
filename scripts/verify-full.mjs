@@ -376,16 +376,28 @@ async function createCampaign(payload) {
 }
 
 async function latestTask() {
+    // 读「发送回执」：status 落到终态 + result_code 才可信；
+    // sent_sms 只是交到电台，国际号常在 30~90 秒后翻成 failed(smc_unreachable)。
     const out = await ssh(
         'T=$(cat $HOME/.cache/sms.token); curl -s -m 30 "http://127.0.0.1:18080/api/v1/sms/tasks?limit=1" -H "Authorization: Bearer $T"',
         60000
     ).catch(() => '');
+    const status = String(/"status":"([^"]+)"/.exec(out)?.[1] || '').toLowerCase();
+    const codeMatch = /"result_code":\s*(\d+)/.exec(out);
+    const code = codeMatch ? Number(codeMatch[1]) : null;
+    const reason = /"reason":"([^"]+)"/.exec(out)?.[1] || null;
+    const failed = ['failed', 'error', 'rejected'].includes(status) || code === 1 ||
+        /smc_unreachable|fail_sms_not_sent/.test(out);
+    const ok = ['delivered', 'sent', 'success'].includes(status) && (code === 0 || code === null) && !failed;
     return {
         raw: out,
-        sent: /sent_sms/.test(out),
-        failed: /smc_unreachable|fail_sms_not_sent/.test(out),
-        device: /"device_number":"([^"]+)"/.exec(out)?.[1] || null,
-        status: /"status":"([^"]+)"/.exec(out)?.[1] || null
+        status,
+        resultCode: code,
+        reason,
+        terminal: ok || failed,
+        sent: ok,
+        failed,
+        device: /"device_number":"([^"]+)"/.exec(out)?.[1] || null
     };
 }
 
@@ -412,23 +424,15 @@ export async function sendSms({ number, body }) {
             await sleep(2500);
             continue;
         }
-        for (let wait = 0; wait < 6; wait += 1) {
-            await sleep(wait === 0 ? 6000 : 9000);
+        for (let wait = 0; wait < 12; wait += 1) {
+            await sleep(wait === 0 ? 6000 : 8000);
             const task = await latestTask();
             if (task.sent) {
-                // sent_sms 只是"交到电台"，国际号常见 20~30 秒后翻成 smc_unreachable；
-                // 所以要先确认它稳定，才敢认为真的发出去了。
-                await sleep(12000);
-                const again = await latestTask();
-                if (again.failed) {
-                    log(`attempt ${attempt} (${cc || 'any'}) → ${again.status}（sent_sms 后又翻车），换设备`);
-                    break;
-                }
-                log(`attempt ${attempt} (${cc || 'any'}) → sent_sms 稳定，设备 ${task.device}`);
-                return { ok: true, device: task.device, attempts: attempt };
+                log(`attempt ${attempt} (${cc || 'any'}) → 回执 delivered，设备 ${task.device}（result_code=${task.resultCode}）`);
+                return { ok: true, device: task.device, attempts: attempt, receipt: task.status, resultCode: task.resultCode };
             }
             if (task.failed) {
-                log(`attempt ${attempt} (${cc || 'any'}) → ${task.status}，换设备重试`);
+                log(`attempt ${attempt} (${cc || 'any'}) → 回执 failed（${task.reason || task.status}），换设备`);
                 break;
             }
         }
