@@ -488,7 +488,7 @@ async function findVerifyPageIndex(rpc, profileId) {
     return hit ? hit.pageIndex : null;
 }
 
-async function watchPage(rpc, profileId, seconds) {
+async function watchPage(rpc, profileId, seconds, continueTarget = null) {
     const deadline = Date.now() + seconds * 1000;
     let last = '';
     while (Date.now() < deadline) {
@@ -499,7 +499,23 @@ async function watchPage(rpc, profileId, seconds) {
         if (/devicephoneverification\/success/.test(state) || /Return to your other device/i.test(state)) {
             return { ok: true, page: state };
         }
-        if (/\b400\b|That.s an error/.test(state)) return { ok: false, reason: 'challenge_expired_400', page: state };
+        if (/idvphonecontinue/.test(state) || /\b400\b|That.s an error/.test(state)) {
+            // Google 在验证通过后会跳 /challenge/idvphonecontinue，这个 hop 常因参数不全报 400。
+            // 真正的判据是 continue 目标页：出现 "Authentication successful" 即验证通过。
+            if (continueTarget) {
+                const probe = await rpc('profile.pageAction', {
+                    profileId, pageIndex: index, maxText: 400,
+                    actions: [{ goto: continueTarget }, { wait: 8000 },
+                        { eval: "location.href.slice(0,120)+' || '+document.body.innerText.replace(/\\s+/g,' ').slice(0,200)" }]
+                }, 120000).catch(() => null);
+                const text = String(((probe?.done || []).map((d) => d.value).filter(Boolean).pop()) || '');
+                if (/Authentication successful|authentication was successful/i.test(text)) {
+                    return { ok: true, page: text, via: 'continue_target' };
+                }
+                return { ok: false, reason: 'idv400_and_continue_not_confirmed', page: text || state };
+            }
+            return { ok: false, reason: 'challenge_expired_400', page: state };
+        }
         await sleep(9000);
     }
     return { ok: false, reason: 'timeout', page: last };
@@ -518,6 +534,11 @@ function parseArgs(argv) {
         else rest.push(a);
     }
     args.url = rest[0] || null;
+    try {
+        args.continueTarget = new URL(args.url || '').searchParams.get('continue') || null;
+    } catch {
+        args.continueTarget = null;
+    }
     return args;
 }
 
@@ -612,7 +633,7 @@ async function main() {
         throw new VerifyError(`短信 ${CFG.maxSendAttempts} 次都没发出去（smc_unreachable）`, 'send_failed');
     }
     log('短信已发出，盯验证页…');
-    const watched = await watchPage(rpc, args.profile, CFG.watchSeconds);
+    const watched = await watchPage(rpc, args.profile, CFG.watchSeconds, args.continueTarget);
     result.watch = watched;
 
     writeResult({ ...result, ok: watched.ok });
