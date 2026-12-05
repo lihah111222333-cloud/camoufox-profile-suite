@@ -200,9 +200,16 @@ async function ensureProfile(rpc, profileId) {
 async function verifyEgress(rpc, profileId) {
     const res = await rpc('profile.pageAction', {
         profileId, pageIndex: 0, maxText: 60,
-        actions: [{ goto: 'https://api.ipify.org' }, { wait: 4000 }]
+        actions: [
+            { goto: 'https://api.ipify.org' },
+            { wait: 4000 },
+            { eval: "document.body.innerText.trim().slice(0,40)" }
+        ]
     }, 120000).catch(() => null);
-    const ip = String(((res?.done || [])[0]?.value) || '').trim();
+    // 取值要读最后一个 eval 动作的 value，goto/wait 本身不带返回
+    const ip = String(
+        ((res?.done || []).map((d) => d.value).filter(Boolean).pop()) || ''
+    ).trim();
     if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
         throw new VerifyError('浏览器出网失败（出口 IP 拿不到）——隧道/代理没挂上，页面会 net_error', 'egress_down');
     }
@@ -520,9 +527,26 @@ async function main() {
 
     armCapture();
     await ensureProfile(rpc, args.profile);
-    const egress = await verifyEgress(rpc, args.profile).catch((e) => {
-        throw e;
-    });
+    // 前置自检 + 自动换代理：设备隧道会掉线（同一 SN 前一轮还在、下一轮 rep=1），
+    // 拿不到出口就换一条同地区代理重启再试，最多 3 次。
+    let egress = '';
+    for (let attempt = 1; attempt <= 3 && !egress; attempt += 1) {
+        try {
+            egress = await verifyEgress(rpc, args.profile);
+        } catch (err) {
+            log(`出口不可用（第 ${attempt}/3 次）：${err.message}`);
+            if (attempt === 3) throw err;
+            const region = process.env.VERIFY_REGION || 'VN';
+            await rpc('profile.setProxyRegion', { profileId: args.profile, region }, 60000).catch(() => {});
+            await rpc('stop', { profileId: args.profile }, 120000).catch(() => {});
+            await sleep(3000);
+            await rpc('launch', { profileId: args.profile, force: true }, 240000).catch(() => {});
+            for (let i = 0; i < 12; i += 1) {
+                await sleep(3000);
+                if ((await pageInfo(rpc, args.profile)).length) break;
+            }
+        }
+    }
     log(`浏览器出口 IP ${egress}`);
     result.egress = egress;
     const edgeOk = await ensureEdge();
