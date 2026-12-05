@@ -4,6 +4,9 @@
 //   node scripts/edge-cli.mjs status
 //   node scripts/edge-cli.mjs login
 //   node scripts/edge-cli.mjs tunnels [limit]
+//   node scripts/edge-cli.mjs candidates [limit]     # device-candidates 挑在线设备
+//   node scripts/edge-cli.mjs new --country VN [--count 1]   # 建隧道并等到 running
+//   node scripts/edge-cli.mjs proxy --sn SN [--verify]       # 输出 scanner_entry
 //   node scripts/edge-cli.mjs egress
 //   node scripts/edge-cli.mjs register-ip
 //   node scripts/edge-cli.mjs sms-tasks --phone +201146404150
@@ -58,6 +61,47 @@ try {
             console.log(JSON.stringify({ total: list.total, items: list.items }, null, 2));
             break;
         }
+        case 'candidates': {
+            const list = await client.deviceCandidates({ limit: Number(process.argv[3]) || 20, online: 1 });
+            console.log(JSON.stringify({ total: list.total, items: list.items }, null, 2));
+            break;
+        }
+        case 'new': {
+            const country = String(arg('country', 'VN')).toUpperCase();
+            const count = Number(arg('count', 1));
+            const cand = await client.deviceCandidates({ limit: 60, online: 1, exclude_has_tunnel: 1, exclude_precious: 0 });
+            const sns = cand.items
+                .filter((item) => String(item.country_code || '').toUpperCase() === country && item.online)
+                .slice(0, count)
+                .map((item) => item.sn)
+                .filter(Boolean);
+            if (!sns.length) {
+                console.error(`没有 ${country} 的在线候选设备`);
+                process.exit(2);
+            }
+            const res = await client.createTunnels(sns);
+            console.error(JSON.stringify({ created: res?.created, exists: res?.exists, failed: res?.failed, warnings: res?.warnings }, null, 2));
+            for (const sn of sns) {
+                const entry = await client.waitTunnelRunning(sn);
+                console.log(JSON.stringify({ sn, running: Boolean(entry), scanner_entry: entry }, null, 2));
+            }
+            break;
+        }
+        case 'proxy': {
+            const sn = arg('sn');
+            if (!sn) {
+                console.error('缺少 --sn');
+                process.exit(2);
+            }
+            const detail = await client.tunnelDetail(sn);
+            const entry = detail?.scanner_entry;
+            if (!entry) {
+                console.error(`隧道 ${sn} 无 scanner_entry（status=${detail?.status} relay_ok=${detail?.relay_ok}）`);
+                process.exit(1);
+            }
+            console.log(entry);
+            break;
+        }
         case 'egress': {
             const list = await client.tunnels({ limit: Number(arg('limit', 50)) });
             console.log(JSON.stringify(list.items.map(normalizeTunnelEgress).filter(Boolean), null, 2));
@@ -86,6 +130,14 @@ try {
             process.exit(2);
     }
 } catch (err) {
-    console.error(`[edge-cli] ${err?.code || 'error'}: ${String(err?.message || err).split('\n')[0]}`);
+    const extra = [
+        err?.code && `[${err.code}]`,
+        err?.kind && `kind=${err.kind}`,
+        err?.hint && `hint=${err.hint}`,
+        err?.retryAfterSec && `retry_after=${err.retryAfterSec}s`
+    ]
+        .filter(Boolean)
+        .join(' ');
+    console.error(`[edge-cli] ${extra ? `${extra} ` : ''}${String(err?.message || err).split('\n')[0]}`);
     process.exit(1);
 }

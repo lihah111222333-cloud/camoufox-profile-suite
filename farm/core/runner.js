@@ -1,0 +1,238 @@
+/**
+ * farm/core/runner.js
+ * 批量注册编排：队列 + 并发 + 节流 + 环境绑定 + 落库 + resume
+ *
+ * 依赖注入点（全部可选，缺省时降级）：
+ *   sms     { acquire({target,country}), waitCode({lease,timeoutMs}), release(lease) }
+ *   mailbox { readCode({address,timeoutMs}) }
+ *   captcha { solve({page,kind}) }
+ */
+
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+import { Ledger } from './ledger.js';
+import { FlowRunner, FarmError, FAILURE, classifyError } from './flow.js';
+import { resolveTarget, listTargets, SELECTORS } from './registry.js';
+import { buildEnvSlice, parseCountryList } from './env-matrix.js';
+import { generateIdentity } from './identity.js';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 规划阶段：只算不跑，用于 dry-run 与容量评估 */
+export function buildPlan({ targets, count = 1, countries = ['US'] }) {
+    const codes = parseCountryList(countries);
+    const plan = [];
+    let seq = 0;
+    for (const id of targets) {
+        const target = resolveTarget(id);
+        for (let i = 0; i < count; i += 1) {
+            const country = codes[seq % codes.length];
+            plan.push({
+                seq: seq++,
+                targetId: target.id,
+                sku: target.sku,
+                tier: target.tier,
+                country,
+                phoneStage: target.phoneStage,
+                captcha: target.captcha,
+                signupUrl: target.signupUrl,
+                steps: target.flow.length
+            });
+        }
+    }
+    return plan;
+}
+
+/** 校验 flow 里的选择器键是否都有定义 */
+export function validateTargets(targetIds) {
+    const problems = [];
+    for (const id of targetIds) {
+        const t = resolveTarget(id);
+        for (const [i, step] of t.flow.entries()) {
+            const keys = [];
+            if (step.to) keys.push(...(Array.isArray(step.to) ? step.to : [step.to]));
+            if (step.codeTo) keys.push(step.codeTo);
+            for (const k of keys) {
+                const custom = (t.selectors || {})[k];
+                if (!custom && !SELECTORS[k]) problems.push(`${t.id} step#${i} 未定义选择器键: ${k}`);
+            }
+        }
+    }
+    return problems;
+}
+
+function pickProxy(proxyPool, index) {
+    if (!Array.isArray(proxyPool) || proxyPool.length === 0) return null;
+    return proxyPool[index % proxyPool.length];
+}
+
+/**
+ * 执行一个 job
+ */
+async function runJob({ job, options, ledger, log }) {
+    const target = resolveTarget(job.targetId);
+    const profileId = `farm-${target.id}-${job.country.toLowerCase()}-${job.seq}-${randomUUID().slice(0, 8)}`;
+    const env = buildEnvSlice({ country: job.country, profileId, index: job.seq });
+    const identity = generateIdentity({ country: job.country, seed: profileId });
+    identity.email = `${identity.localpart}@${options.emailDomain}`;
+
+    const record = {
+        profileId, targetId: target.id, sku: target.sku, country: job.country,
+        email: identity.email, status: 'pending', failureCode: null, step: null, ms: 0
+    };
+    const started = Date.now();
+    let manager = null;
+
+    try {
+        const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
+        log?.(`[${profileId}] 启动 Camoufox 环境 (${job.country})`);
+        manager = await createAndStartProfile(profileId, pickProxy(options.proxyPool, job.seq), {
+            os: env.os,
+            geoip: true,
+            humanize: true
+        });
+
+        const page = await manager.getPage();
+
+        // warmup：先访问无关页面，产生正常轨迹
+        if (target.warmup?.pages > 0) {
+            const { humanScroll, simulateReading } = await import('../../src/utils/human-behavior.js');
+            try {
+                await page.goto('https://example.com', { waitUntil: 'domcontentloaded', timeout: 30000 });
+                for (let i = 0; i < target.warmup.pages; i += 1) {
+                    await humanScroll(page, {}).catch(() => {});
+                    await simulateReading(page, {}).catch(() => {});
+                    await sleep(target.warmup.dwellMs[0] + Math.random() * (target.warmup.dwellMs[1] - target.warmup.dwellMs[0]));
+                }
+            } catch { /* warmup 失败不阻断 */ }
+        }
+
+        const human = await import('../../src/utils/human-behavior.js').catch(() => null);
+
+        // 专用 handler：Google 复用仓库已有的分步流程，不在 farm 里重写
+        const handlers = {
+            gmail: async ({ page: p2, identity: id }) => {
+                const { createGmailAccount } = await import('../../src/gmail/creator.js');
+                return createGmailAccount(p2, {
+                    firstName: id.firstName,
+                    lastName: id.lastName,
+                    username: id.localpart,
+                    password: id.password,
+                    email: id.email
+                }, { profile: manager });
+            }
+        };
+        const runner = new FlowRunner({
+            page, target, env, identity,
+            deps: {
+                sms: options.sms,
+                mailbox: options.mailbox,
+                captcha: options.captcha,
+                captchaPolicy: options.captchaPolicy,
+                human,
+                handlers,
+                log
+            }
+        });
+
+        await runner.run();
+        record.status = 'success';
+        log?.(`[${profileId}] 成功`);
+    } catch (err) {
+        record.status = 'failed';
+        record.failureCode = classifyError(err);
+        record.error = String(err?.message || err).slice(0, 300);
+        log?.(`[${profileId}] 失败 ${record.failureCode}: ${record.error}`);
+    } finally {
+        record.ms = Date.now() - started;
+        record.profileId = profileId;
+        ledger.append(record);
+        if (manager?.stop) {
+            try { await manager.stop(); } catch { /* 关闭失败不影响结论 */ }
+        }
+    }
+    return record;
+}
+
+/**
+ * @param {object} options
+ * @param {string[]} options.targets      目标 id 列表
+ * @param {number}  [options.count=1]     每个目标跑几单
+ * @param {number}  [options.concurrency=1]
+ * @param {string[]} [options.countries=['US']]
+ * @param {string}  [options.emailDomain] catch-all 域名
+ * @param {string[]} [options.proxyPool]
+ * @param {boolean} [options.dryRun=false]
+ * @param {boolean} [options.resume=false] 跳过账本里已成功的 (target,country)
+ * @param {string}  [options.ledgerPath]
+ * @param {AbortSignal} [options.signal]
+ */
+export async function runFarm(options = {}) {
+    const {
+        targets = ['mexc'],
+        count = 1,
+        concurrency = 1,
+        countries = ['US'],
+        emailDomain = process.env.FARM_EMAIL_DOMAIN || 'example.com',
+        proxyPool = null,
+        dryRun = false,
+        resume = false,
+        signal
+    } = options;
+
+    const ledgerPath = options.ledgerPath
+        || path.join(process.cwd(), 'farm', 'state', 'ledger.jsonl');
+    const ledger = new Ledger(ledgerPath);
+    const log = options.log || ((msg) => console.log(msg));
+
+    for (const id of targets) resolveTarget(id);       // 提前校验目标存在
+
+    let plan = buildPlan({ targets, count, countries });
+    if (resume) {
+        const done = ledger.succeededKeys();
+        plan = plan.filter((j) => !done.has(`${j.targetId}:${j.country}`));
+    }
+
+    if (dryRun) {
+        return { dryRun: true, plan, ledgerPath, counters: ledger.counters() };
+    }
+
+    const queue = [...plan];
+    const results = [];
+
+    const worker = async () => {
+        while (queue.length > 0) {
+            if (signal?.aborted) return;
+            const job = queue.shift();
+            if (!job) return;
+            try {
+                const target = resolveTarget(job.targetId);
+                const res = await runJob({ job, options: { ...options, emailDomain, proxyPool }, ledger, log });
+                results.push(res);
+                // 节流：按 target 的最小间隔
+                const gap = target.limits.minIntervalMs;
+                if (gap > 0 && queue.length > 0) {
+                    log?.(`  节流 ${Math.round(gap / 1000)}s（${target.id}）`);
+                    await sleep(gap);
+                }
+            } catch (err) {
+                log?.(`  调度异常: ${err?.message || err}`);
+            }
+        }
+    };
+
+    const lanes = Math.max(1, Math.min(concurrency, plan.length || 1));
+    await Promise.all(Array.from({ length: lanes }, worker));
+
+    return {
+        dryRun: false,
+        planned: plan.length,
+        executed: results.length,
+        counters: ledger.counters(),
+        results,
+        ledgerPath
+    };
+}
+
+export { listTargets, resolveTarget, FAILURE, FarmError };
+export default { runFarm, buildPlan, validateTargets };

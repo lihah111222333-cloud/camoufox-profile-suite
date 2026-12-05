@@ -138,6 +138,36 @@ Ordinary attribution reports omit Cookie value digests. The explicit `--cookies`
 
 When a HAR-only export fails, the recorder keeps the captured data in private scratch storage. After correcting the output problem, call `stopProfile(profileId, { profilesDir })` again to retry the original export. An ordinary startup leaves a pending export for the operator to resolve.
 
+## Human Warmup and Mouse Trajectory
+
+قبل بدء تدفق تسجيل Gmail، يمكن تشغيل جلسة إحماء بشرية كاملة (`src/utils/warmup.js`) تتصرف كزائر حقيقي قبل أي تفاعل جوهري، مع مسار ماوس واقعي وفق قانون فيتس (`src/utils/human-behavior.js`). تساعد هذه الجلسة على تقليل ملامح الأتمتة في التصرف والحركة:
+
+```env
+# Enable the pre-signup warmup session (default: true)
+WARMUP_ENABLED=true
+
+# Randomized warmup duration bounds, in milliseconds (defaults: 8000 / 18000)
+WARMUP_MIN_MS=8000
+WARMUP_MAX_MS=18000
+
+# Visit a benign homepage to seed history/cookies during warmup (default: true)
+WARMUP_HOMEPAGE=true
+WARMUP_HOMEPAGE_URL=https://www.google.com/
+
+# Comma-separated extra benign sites to browse during warmup
+# WARMUP_EXPLORE_SITES=https://www.wikipedia.org/,https://www.bing.com/
+
+# Return to about:blank after warmup so the signup flow starts clean (default: true)
+WARMUP_RETURN_TO_BLANK=true
+
+# Use the Fitts's-law human-like mouse trajectory for every move/click (default: true)
+HUMAN_MOUSE=true
+```
+
+The warmup phases are: settle → mouse exploration → scroll/read → optional homepage visit (with hover over visible controls and an occasional benign link click followed by `goBack`) → idle dwell with random micro-actions → occasional tab focus drift → final settle → return to `about:blank`. The whole session is budget-aware (it truncates remaining phases near the randomized duration), abortable, and logs each phase at debug level.
+
+The mouse trajectory generator (`generateMousePath`) builds a two-phase gesture: a fast ballistic cubic-bezier sweep to a landing zone (which overshoots the target on roughly half of fast motions), then a slow corrective phase that homes onto the exact point. It uses a consistent handed curvature, an accelerate/cruise/decelerate speed profile, low-frequency hand sway plus fading hand-tremor jitter, and Fitts's-law timing. `humanMouseMove` adds a reaction delay and micro-corrections before the final point, and `humanClick` uses a trusted `mousedown`/`mouseup` with a brief hold. Before each signup step the cursor also performs a trusted approach sweep over the form (`humanizeApproach` in `src/gmail/creator.js`), so the visible cursor never teleports. Set `HUMAN_MOUSE=false` to fall back to direct moves everywhere (warmup, signup approach, and any human-click call).
+
 ## Host filesystem permissions
 
 On POSIX hosts, the app sets private directory and file modes to `0700` and `0600`. These settings follow the host running Node.js.

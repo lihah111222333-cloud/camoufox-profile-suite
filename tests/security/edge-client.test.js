@@ -20,8 +20,8 @@ async function withMockServer(handler, run) {
     }
 }
 
-function json(res, status, payload) {
-    res.writeHead(status, { 'Content-Type': 'application/json' });
+function json(res, status, payload, headers = {}) {
+    res.writeHead(status, { 'Content-Type': 'application/json', ...headers });
     res.end(JSON.stringify(payload));
 }
 
@@ -39,7 +39,9 @@ test('edge client logs in, caches the token and retries once on 401', async () =
             if (req.url.startsWith('/api/v1/frontend/tunnels')) {
                 return json(res, 200, {
                     total_count: 1,
-                    items: [{ sn: 'SN1', egress_host: '203.0.113.9', egress_port: 1080, region: 'JP' }]
+                    items: [
+                        { sn: 'SN1', status: 'running', relay_ok: true, region: 'JP', scanner_entry: 'socks5h://scanner+SN1:pw@relay.cnetios.cc:11001' }
+                    ]
                 });
             }
             return json(res, 404, {});
@@ -92,13 +94,91 @@ test('unreachable phone-edge reports a clear error instead of hanging', async ()
     });
 });
 
-test('tunnel egress normalization tolerates backend field variants', () => {
-    assert.deepEqual(
-        normalizeTunnelEgress({ sn: 'A', egress_host: '1.1.1.1', egress_port: '1080', region: 'US' }),
-        { kind: 'socks5', host: '1.1.1.1', port: 1080, username: undefined, password: undefined, sn: 'A', region: 'US' }
+test('edge unified error JSON is parsed into kind/hint/retryAfterSec', async () => {
+    await withMockServer(
+        (req, res) => {
+            if (req.url === '/healthz') return res.end('ok');
+            if (req.url === '/api/v1/frontend/auth/login') {
+                req.resume();
+                return req.on('end', () => json(res, 200, { token: 'tok' }));
+            }
+            if (req.url.startsWith('/api/v1/frontend/tunnels')) {
+                return json(
+                    res,
+                    502,
+                    {
+                        ok: false,
+                        kind: 'upstream',
+                        error: 'upstream unreachable',
+                        http_status: 502,
+                        hint: '本机 netd 隧道没起，先查 journalctl -u phone-edge',
+                        retry_after_sec: 10,
+                        body_snippet: '...'
+                    },
+                    { 'X-Edge-Error': 'upstream' }
+                );
+            }
+            return json(res, 404, {});
+        },
+        async (baseUrl) => {
+            const client = createEdgeClient({ baseUrl, username: 'u', password: 'p', tokenFile: `/tmp/edge-test-${process.pid}.token` });
+            await assert.rejects(() => client.tunnels(), (err) => {
+                assert.ok(err instanceof EdgeApiError);
+                assert.equal(err.kind, 'upstream');
+                assert.equal(err.hint, '本机 netd 隧道没起，先查 journalctl -u phone-edge');
+                assert.equal(err.retryAfterSec, 10);
+                assert.equal(err.edgeError, 'upstream');
+                return true;
+            });
+        }
     );
-    assert.equal(normalizeTunnelEgress({ sn: 'B' }), null, 'a tunnel without egress is not a proxy');
-    assert.equal(normalizeTunnelEgress({ host: 'h', port: 1, proxy_type: 'http' }).kind, 'http');
+});
+
+test('backend passthrough error keeps original body and X-Edge-Error: backend', async () => {
+    await withMockServer(
+        (req, res) => {
+            if (req.url === '/healthz') return res.end('ok');
+            if (req.url === '/api/v1/frontend/auth/login') {
+                req.resume();
+                return req.on('end', () => json(res, 200, { token: 'tok' }));
+            }
+            return json(res, 400, { error: 'sns 必填' }, { 'X-Edge-Error': 'backend' });
+        },
+        async (baseUrl) => {
+            const client = createEdgeClient({ baseUrl, username: 'u', password: 'p', tokenFile: `/tmp/edge-test-${process.pid}.token` });
+            await assert.rejects(
+                () => client.request('/api/v1/frontend/tunnels/batch', { method: 'POST', body: {} }),
+                (err) => {
+                    assert.ok(err instanceof EdgeApiError);
+                    assert.equal(err.kind, 'backend');
+                    assert.equal(err.message, 'sns 必填');
+                    assert.equal(err.status, 400);
+                    return true;
+                }
+            );
+        }
+    );
+});
+
+test('tunnel egress normalization uses scanner_entry instead of host/port', () => {
+    assert.deepEqual(
+        normalizeTunnelEgress({ sn: 'A', region: 'US', scanner_entry: 'socks5h://scanner+A:pw@relay.cnetios.cc:11001' }),
+        {
+            kind: 'socks5',
+            host: 'relay.cnetios.cc',
+            port: 11001,
+            username: 'scanner+A',
+            password: 'pw',
+            sn: 'A',
+            region: 'US',
+            entry: 'socks5h://scanner+A:pw@relay.cnetios.cc:11001'
+        }
+    );
+    assert.equal(normalizeTunnelEgress({ sn: 'B' }), null, 'a tunnel without scanner_entry is not a proxy');
+    // host/port 字段不再自己拼
+    assert.equal(normalizeTunnelEgress({ sn: 'C', host: 'h', port: 1, egress_host: '1.1.1.1', egress_port: 1080 }), null);
+    // http 入口仍识别 kind
+    assert.equal(normalizeTunnelEgress({ sn: 'D', scanner_entry: 'http://u:p@relay.cnetios.cc:8080' }).kind, 'http');
 });
 
 test('verification code extraction prefers the Google G- format', () => {

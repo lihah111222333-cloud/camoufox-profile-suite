@@ -82,6 +82,21 @@ function buildApplicationConfig(env) {
             get threadsCount() { return parseThreadCount(configuredThreadsCount); },
             testProxy: env.TEST_PROXY !== 'false', // Controls the optional proxy preflight.
             allowDirectConnection: env.CAMOUFOX_ALLOW_DIRECT === 'true'
+        },
+        humanize: {
+            // Pre-signup human warmup session (mouse exploration, scroll/read,
+            // homepage visit, idle dwell) before the Gmail flow starts.
+            warmupEnabled: env.WARMUP_ENABLED !== 'false', // Default: true
+            warmupMinMs: (() => { const v = parseInt(env.WARMUP_MIN_MS, 10); return Number.isFinite(v) ? v : 8000; })(),
+            warmupMaxMs: (() => { const v = parseInt(env.WARMUP_MAX_MS, 10); return Number.isFinite(v) ? v : 18000; })(),
+            warmupHomepage: env.WARMUP_HOMEPAGE !== 'false', // Default: true
+            warmupHomepageUrl: env.WARMUP_HOMEPAGE_URL || 'https://www.google.com/',
+            warmupExploreSites: env.WARMUP_EXPLORE_SITES
+                ? env.WARMUP_EXPLORE_SITES.split(',').map(s => s.trim()).filter(Boolean)
+                : [],
+            warmupReturnToBlank: env.WARMUP_RETURN_TO_BLANK !== 'false', // Default: true
+            // Realistic Fitts's-law mouse trajectory used for every move/click.
+            mouseEnabled: env.HUMAN_MOUSE !== 'false' // Default: true
         }
     };
 

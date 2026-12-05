@@ -17,12 +17,30 @@ export const EDGE_DEFAULT_TOKEN_FILE =
     process.env.PHONE_EDGE_TOKEN_FILE || path.join(process.env.TMPDIR || '/tmp', 'phone-edge.token');
 
 export class EdgeApiError extends Error {
-    constructor(message, { status = 0, code = 'edge_error', body = null } = {}) {
+    constructor(message, {
+        status = 0,
+        code = 'edge_error',
+        body = null,
+        kind = null,
+        hint = null,
+        retryAfterSec = 0,
+        httpStatus = null,
+        bodySnippet = null,
+        edgeError = null
+    } = {}) {
         super(message);
         this.name = 'EdgeApiError';
         this.status = status;
         this.code = code;
         this.body = body;
+        // phone-edge 1.3 统一错误口径：kind=login/upstream/timeout/edge/backend，
+        // hint 是原因+处理办法，retryAfterSec>0 就按它等。
+        this.kind = kind;
+        this.hint = hint;
+        this.retryAfterSec = Number(retryAfterSec) || 0;
+        this.httpStatus = httpStatus;
+        this.bodySnippet = bodySnippet;
+        this.edgeError = edgeError;
     }
 }
 
@@ -100,13 +118,24 @@ export function createEdgeClient(options = {}) {
             });
         }
         const payload = await readJson(response);
+        const edgeError = String(
+            (response.headers && response.headers.get && response.headers.get('X-Edge-Error')) ||
+                (response.headers && response.headers['x-edge-error']) ||
+                ''
+        ).trim();
         if (!response.ok) {
-            const detail =
-                (payload && (payload.error || payload.message)) || `${response.status} ${response.statusText}`;
+            const p = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
+            const detail = p.error || p.message || `${response.status} ${response.statusText}`;
             throw new EdgeApiError(String(detail), {
                 status: response.status,
                 code: response.status === 401 ? 'edge_unauthorized' : 'edge_http_error',
-                body: payload
+                body: payload,
+                kind: p.kind || edgeError || null,
+                hint: p.hint || null,
+                retryAfterSec: p.retry_after_sec || 0,
+                httpStatus: p.http_status ?? null,
+                bodySnippet: p.body_snippet || null,
+                edgeError: edgeError || null
             });
         }
         return payload;
@@ -195,6 +224,47 @@ export function createEdgeClient(options = {}) {
         });
     }
 
+    /** 单条隧道详情（含 scanner_entry / status / relay_ok / warnings）。 */
+    async function tunnelDetail(sn) {
+        const safeSn = encodeURIComponent(String(sn || '').trim());
+        if (!safeSn) throw new EdgeApiError('缺少隧道 sn', { code: 'edge_no_sn' });
+        return withAuth(`/api/v1/frontend/tunnels/${safeSn}`);
+    }
+
+    /** 可建隧道的在线候选设备：GET /tunnels/device-candidates。 */
+    async function deviceCandidates(query = {}) {
+        const params = new URLSearchParams();
+        for (const key of ['limit', 'online', 'exclude_has_tunnel', 'exclude_precious', 'country']) {
+            if (query[key] !== undefined && query[key] !== '') params.set(key, String(query[key]));
+        }
+        const qs = params.toString();
+        const payload = await withAuth(`/api/v1/frontend/tunnels/device-candidates${qs ? `?${qs}` : ''}`);
+        const items = Array.isArray(payload?.items) ? payload.items : Array.isArray(payload) ? payload : [];
+        return { total: payload?.total_count ?? items.length, items };
+    }
+
+    /** 批量建隧道：POST /tunnels/batch {"sns":[...]}（只传 sns，中继/端口/TTL 走服务端默认）。 */
+    async function createTunnels(sns = []) {
+        const list = Array.isArray(sns) ? sns : [sns];
+        if (!list.length) throw new EdgeApiError('缺少 sns', { code: 'edge_no_sn' });
+        return withAuth('/api/v1/frontend/tunnels/batch', { method: 'POST', body: { sns: list } });
+    }
+
+    /** 建隧道后轮询到 status=="running"（且 relay_ok!=false），返回 scanner_entry。 */
+    async function waitTunnelRunning(sn, { timeoutMs = 120000, intervalMs = 5000 } = {}) {
+        const safeSn = encodeURIComponent(String(sn || '').trim());
+        if (!safeSn) throw new EdgeApiError('缺少隧道 sn', { code: 'edge_no_sn' });
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+            const detail = await withAuth(`/api/v1/frontend/tunnels/${safeSn}`);
+            if (detail?.status === 'running' && detail?.relay_ok !== false && detail?.scanner_entry) {
+                return detail.scanner_entry;
+            }
+            await new Promise((resolve) => setTimeout(resolve, intervalMs));
+        }
+        return null;
+    }
+
     async function ipWhitelists(query = {}) {
         const limit = Number(query.limit) || 10;
         return withAuth(`/api/v1/frontend/ip-whitelists?limit=${limit}`);
@@ -236,6 +306,10 @@ export function createEdgeClient(options = {}) {
         registerIp,
         tunnels,
         tunnelAction,
+        tunnelDetail,
+        deviceCandidates,
+        createTunnels,
+        waitTunnelRunning,
         ipWhitelists,
         smsTasks,
         smsMessages,
@@ -255,26 +329,33 @@ export function extractVerificationCode(message) {
     return four ? four[1] : null;
 }
 
-/** 隧道条目 → 可直接给代理用的 {kind,host,port,username,password}（字段名兼容多种后台版本）。 */
+/** 隧道条目 → 可直接给代理用的 {kind,host,port,username,password}。
+ *  代理串以后台拼好的 scanner_entry 为准（socks5h://scanner+<SN>:<口令>@relay.cnetios.cc:11001），
+ *  不再按 host/port 自己拼；入口主机已是域名 relay.cnetios.cc。 */
 export function normalizeTunnelEgress(item = {}) {
-    const pick = (...keys) => {
-        for (const key of keys) {
-            const value = item[key];
-            if (value !== undefined && value !== null && value !== '') return value;
+    const entry = item && typeof item === 'object'
+        ? (item.scanner_entry ?? item.scannerEntry ?? item.entry ?? '')
+        : '';
+    if (!entry) return null;
+    const m = /^([a-zA-Z][a-zA-Z0-9+.-]*):\/\/(?:([^:@/]+)(?::([^@/]*))?@)?(\[[^\]]+\]|[^:/]+)(?::(\d+))?/.exec(String(entry));
+    if (!m) return null;
+    const safeDecode = (value) => {
+        try {
+            return decodeURIComponent(value);
+        } catch {
+            return value;
         }
-        return undefined;
     };
-    const host = pick('egress_host', 'egressHost', 'proxy_host', 'host', 'server_ip', 'ip');
-    const port = pick('egress_port', 'egressPort', 'proxy_port', 'port');
-    if (!host || !port) return null;
-    const kind = String(pick('egress_kind', 'proxy_type', 'kind', 'protocol') || 'socks5').toLowerCase();
+    const kindRaw = (m[1] || 'socks5').toLowerCase();
+    const username = m[2] ? safeDecode(m[2]) : undefined;
     return {
-        kind: kind.includes('http') ? 'http' : 'socks5',
-        host: String(host),
-        port: Number(port),
-        username: pick('egress_username', 'proxy_username', 'username') || undefined,
-        password: pick('egress_password', 'proxy_password', 'password') || undefined,
-        sn: pick('sn', 'id', 'tunnel_sn') || null,
-        region: pick('region', 'country', 'area') || null
+        kind: kindRaw.includes('http') ? 'http' : 'socks5',
+        host: m[4] ? String(m[4]).replace(/^\[|\]$/g, '') : undefined,
+        port: m[5] ? Number(m[5]) : undefined,
+        username,
+        password: m[3] !== undefined ? safeDecode(m[3]) : undefined,
+        sn: item.sn || item.id || item.tunnel_sn || (username ? String(username).replace(/^scanner\+/, '') : null) || null,
+        region: item.region || item.country || item.area || null,
+        entry: String(entry)
     };
 }

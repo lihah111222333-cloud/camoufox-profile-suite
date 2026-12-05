@@ -607,7 +607,9 @@ export async function startLocalProxyRelay(proxy, { blockUdp = false } = {}) {
 
     const activeSockets = new Set();
     const activeClosers = new Set();
-    const hostResolver = createCachedHostResolver(proxy.host);
+    // upstream 可变：隧道/代理会"假活"（上一秒可用、下一秒 rep=1），支持热切换而不用重启浏览器。
+    // 只在“新连接”上生效，已在传输中的连接保持原路径，避免把正在跑的页面打断。
+    let hostResolver = createCachedHostResolver(proxy.host);
     const tlsSessionBox = { session: null };
 
     // Pre-warm DNS resolution of upstream gateway asynchronously on relay creation
@@ -649,6 +651,24 @@ export async function startLocalProxyRelay(proxy, { blockUdp = false } = {}) {
         port,
         kind: isSocks5 ? 'socks5' : 'http',
         udpSupported: isSocks5 && !blockUdp,
+        /** 热切换上游代理（无需重启浏览器）；返回是否接受 */
+        setUpstream: (next) => {
+            if (!next || !next.host || !next.port) return false;
+            const nextKind = String(next.kind || 'http').toLowerCase();
+            const nextIsSocks = nextKind === 'socks5' || nextKind === 'socks5h';
+            if (nextIsSocks !== isSocks5) return false; // 协议必须一致，否则要重建监听
+            Object.assign(proxy, {
+                host: next.host,
+                port: Number(next.port),
+                kind: next.kind,
+                username: next.username ?? null,
+                password: next.password ?? null
+            });
+            // 连接处理器每条新连接都会读取这两个变量，所以重新绑定即可生效
+            hostResolver = createCachedHostResolver(proxy.host);
+            void hostResolver.resolve();
+            return true;
+        },
         close: () => {
             for (const closeFn of [...activeClosers]) {
                 try { closeFn(); } catch { /* ignore */ }

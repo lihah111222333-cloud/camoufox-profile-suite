@@ -316,6 +316,31 @@ async function createAccountWithRuntime(runtime, accountNumber, { signal, active
             throw new Error(`Failed to get browser instance from ${serviceName} profile`);
         }
 
+        // Step 4.5: Human warmup + mouse toggle before the signup flow.
+        const humanize = config.humanize;
+        // Lazily load the mouse toggle only when human features are actually used,
+        // and warmup.js only when a warmup will run (avoids loading them on every
+        // account attempt when both are disabled).
+        if (humanize?.warmupEnabled === true || humanize?.mouseEnabled === false) {
+            const { setHumanMouseEnabled } = await import('./utils/human-behavior.js');
+            if (typeof setHumanMouseEnabled === 'function') {
+                setHumanMouseEnabled(humanize?.mouseEnabled !== false);
+            }
+        }
+        if (humanize?.warmupEnabled === true) {
+            logger.info(`${accountLabel} Running human warmup session`);
+            const { performWarmup } = await import('./utils/warmup.js');
+            await performWarmup(page, {
+                minDurationMs: humanize.warmupMinMs ?? 8000,
+                maxDurationMs: humanize.warmupMaxMs ?? 18000,
+                visitHomepage: humanize.warmupHomepage ?? true,
+                homepageUrl: humanize.warmupHomepageUrl ?? 'https://www.google.com/',
+                exploreSites: humanize.warmupExploreSites ?? [],
+                returnToBlank: humanize.warmupReturnToBlank ?? true,
+                signal
+            });
+        }
+
         // Step 5: Create Gmail account
         logger.info(`${accountLabel} Starting Gmail account creation process`);
         if (typeof profile.setTrafficStep === 'function') {

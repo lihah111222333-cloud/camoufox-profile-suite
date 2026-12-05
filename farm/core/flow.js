@@ -1,0 +1,266 @@
+/**
+ * farm/core/flow.js
+ * 声明式注册流程执行器：把 registry 里的 steps 数组解释成真实页面操作。
+ *
+ * 步骤类型：
+ *   goto      {url}
+ *   fill      {to, value}          value 支持 $email/$password/$phone/$code/...
+ *   check     {to, optional}
+ *   click     {to, optional}
+ *   captcha   {optional}           策略由 deps.captchaPolicy 决定
+ *   waitAny   {to:[key...], timeout}
+ *   sms       {to, codeTo}         取号 → 填号 → 等码 → 填码
+ *   emailOtp  {to, codeTo}         从邮箱读码 → 填码
+ *   delegate  {handler}            交给 skus/ 里的专用实现
+ */
+
+import { SELECTORS } from './registry.js';
+
+export const FAILURE = Object.freeze({
+    UNKNOWN: 'UNKNOWN',
+    UNKNOWN_TARGET: 'UNKNOWN_TARGET',
+    SELECTOR_MISS: 'SELECTOR_MISS',
+    NAV_FAILED: 'NAV_FAILED',
+    CAPTCHA_BLOCKED: 'CAPTCHA_BLOCKED',
+    EMAIL_CODE_REQUIRED: 'EMAIL_CODE_REQUIRED',
+    SMS_UNAVAILABLE: 'SMS_UNAVAILABLE',
+    SMS_TIMEOUT: 'SMS_TIMEOUT',
+    RATE_LIMITED: 'RATE_LIMITED',
+    DEVICE_TRUST: 'DEVICE_TRUST',
+    MANUAL_REVIEW: 'MANUAL_REVIEW',
+    ASSERT_FAILED: 'ASSERT_FAILED'
+});
+
+export class FarmError extends Error {
+    constructor(code, message, meta = {}) {
+        super(message);
+        this.name = 'FarmError';
+        this.code = code;
+        this.meta = meta;
+    }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 从错误信息推断失败大类 */
+export function classifyError(err) {
+    if (err instanceof FarmError) return err.code;
+    const m = String(err?.message || '').toLowerCase();
+    if (/timeout|timed out/.test(m)) return FAILURE.SELECTOR_MISS;
+    if (/net::err|econnrefused|enotfound|socket hang up/.test(m)) return FAILURE.NAV_FAILED;
+    if (/captcha|challenge/.test(m)) return FAILURE.CAPTCHA_BLOCKED;
+    if (/429|too many requests|rate limit/.test(m)) return FAILURE.RATE_LIMITED;
+    if (/already (exists|registered)|taken/.test(m)) return FAILURE.ASSERT_FAILED;
+    if (/403|forbidden|blocked/.test(m)) return FAILURE.DEVICE_TRUST;
+    return FAILURE.UNKNOWN;
+}
+
+export class FlowRunner {
+    /**
+     * @param {object} o
+     * @param {object} o.page      Playwright/Camoufox 页面
+     * @param {object} o.target    registry 里的 target
+     * @param {object} o.env       环境切片（country/timezone/locale）
+     * @param {object} o.identity  身份物料
+     * @param {object} [o.deps]    {sms, mailbox, captcha, captchaPolicy, log}
+     */
+    constructor({ page, target, env, identity, deps = {} }) {
+        this.page = page;
+        this.target = target;
+        this.env = env;
+        this.identity = identity;
+        this.deps = deps;
+        this.log = deps.log || (() => {});
+        this.vars = {
+            email: identity.email,
+            password: identity.password,
+            firstName: identity.firstName,
+            lastName: identity.lastName,
+            fullName: identity.fullName,
+            phone: '',
+            code: '',
+            signupUrl: target.signupUrl
+        };
+    }
+
+    /** 解析步骤里的 to 键 -> 选择器候选数组 */
+    resolve(key) {
+        const custom = (this.target.selectors || {})[key];
+        if (custom) return Array.isArray(custom) ? custom : [custom];
+        if (SELECTORS[key]) return SELECTORS[key];
+        throw new FarmError(FAILURE.SELECTOR_MISS, `未定义的选择器键: ${key}`, { key });
+    }
+
+    /** 逐个候选尝试，返回第一个可见元素 */
+    async find(key, { timeout = 12000 } = {}) {
+        const candidates = this.resolve(key);
+        const slice = Math.max(1500, Math.floor(timeout / candidates.length));
+        for (const sel of candidates) {
+            try {
+                const el = await this.page.waitForSelector(sel, { state: 'visible', timeout: slice });
+                if (el) return { el, sel };
+            } catch { /* 试下一个 */ }
+        }
+        return null;
+    }
+
+    /** 模板替换：$email / $password / $phone / $code */
+    render(value) {
+        if (typeof value !== 'string') return value;
+        return value.replace(/\$(\w+)/g, (_, k) => (this.vars[k] ?? ''));
+    }
+
+    async step(step) {
+        const kind = step.kind;
+        this.log?.(`step:${kind}`, { to: step.to });
+        switch (kind) {
+            case 'goto': {
+                const url = this.render(step.url || this.target.signupUrl);
+                await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: step.timeout || 60000 });
+                return;
+            }
+            case 'fill': {
+                const found = await this.find(step.to, { timeout: step.timeout });
+                if (!found) {
+                    if (step.optional) return;
+                    throw new FarmError(FAILURE.SELECTOR_MISS, `找不到输入框: ${step.to}`);
+                }
+                const text = this.render(step.value);
+                await this.typeInto(found.el, text);
+                return;
+            }
+            case 'check': {
+                const found = await this.find(step.to, { timeout: step.timeout || 6000 });
+                if (!found) {
+                    if (step.optional) return;
+                    throw new FarmError(FAILURE.SELECTOR_MISS, `找不到勾选框: ${step.to}`);
+                }
+                try { await found.el.check({ timeout: 4000 }); }
+                catch { try { await found.el.click(); } catch { /* 已是选中态 */ } }
+                return;
+            }
+            case 'click': {
+                const found = await this.find(step.to, { timeout: step.timeout });
+                if (!found) {
+                    if (step.optional) return;
+                    throw new FarmError(FAILURE.SELECTOR_MISS, `找不到按钮: ${step.to}`);
+                }
+                await this.clickEl(found.el);
+                return;
+            }
+            case 'captcha':
+                return this.handleCaptcha(step);
+            case 'waitAny': {
+                const keys = Array.isArray(step.to) ? step.to : [step.to];
+                const deadline = Date.now() + (step.timeout || 45000);
+                while (Date.now() < deadline) {
+                    for (const k of keys) {
+                        const hit = await this.find(k, { timeout: 1200 });
+                        if (hit) return hit;
+                    }
+                    await sleep(800);
+                }
+                throw new FarmError(FAILURE.SELECTOR_MISS, `等待超时: ${keys.join('|')}`);
+            }
+            case 'sms':
+                return this.handleSms(step);
+            case 'emailOtp':
+                return this.handleEmailOtp(step);
+            case 'delegate': {
+                const fn = this.deps.handlers?.[step.handler];
+                if (!fn) throw new FarmError(FAILURE.UNKNOWN, `缺少 delegate handler: ${step.handler}`);
+                return fn({ runner: this, page: this.page, target: this.target, identity: this.identity });
+            }
+            default:
+                throw new FarmError(FAILURE.UNKNOWN, `未知步骤类型: ${kind}`);
+        }
+    }
+
+    async run() {
+        for (const step of this.target.flow || []) {
+            await this.step(step);
+        }
+    }
+
+    // ───────────── 原子动作 ─────────────
+
+    async typeInto(el, text) {
+        const human = this.deps.human;
+        if (human?.humanType) {
+            try { await human.humanType(this.page, el, text, { minDelay: 45, maxDelay: 140 }); return; }
+            catch { /* 退回原生 */ }
+        }
+        try { await el.fill(text); }
+        catch { await el.type(text, { delay: 60 }); }
+    }
+
+    async clickEl(el) {
+        const human = this.deps.human;
+        if (human?.humanClick) {
+            try { await human.humanClick(this.page, el); return; }
+            catch { /* 退回原生 */ }
+        }
+        try { await el.click({ timeout: 8000 }); } catch { try { await el.evaluate((n) => n.click()); } catch { /* noop */ } }
+    }
+
+    /** 验证码：inject（外部解题）| wait（等扩展/人工解完）| skip */
+    async handleCaptcha(step) {
+        const policy = this.deps.captchaPolicy || 'wait';
+        if (policy === 'skip' || this.target.captcha === 'none') return;
+
+        if (policy === 'inject' && this.deps.captcha?.solve) {
+            await this.deps.captcha.solve({ page: this.page, kind: this.target.captcha });
+            return;
+        }
+
+        // wait 策略：轮询挑战是否消失
+        const timeout = step?.timeout || 120000;
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+            const present = await this.find('captchaFrames', { timeout: 1200 });
+            if (!present) return;
+            await sleep(2500);
+        }
+        if (step?.optional) return;
+        throw new FarmError(FAILURE.CAPTCHA_BLOCKED, `验证码未清除（${this.target.captcha}）`);
+    }
+
+    /** 取号 → 填号 → 等码 → 填码 */
+    async handleSms(step) {
+        const sms = this.deps.sms;
+        if (!sms?.acquire) throw new FarmError(FAILURE.SMS_UNAVAILABLE, '未注入 sms 适配器');
+        const lease = await sms.acquire({ target: this.target.id, country: this.env.country });
+        if (!lease?.msisdn) throw new FarmError(FAILURE.SMS_UNAVAILABLE, '号码池未返回号码');
+        this.vars.phone = lease.msisdn;
+
+        const found = await this.find(step.to, { timeout: 15000 });
+        if (!found) throw new FarmError(FAILURE.SELECTOR_MISS, `找不到手机号输入框: ${step.to}`);
+        await this.typeInto(found.el, this.vars.phone);
+        const submit = await this.find('submitButton', { timeout: 6000 });
+        if (submit) await this.clickEl(submit.el);
+
+        const code = await sms.waitCode({ lease, timeoutMs: step.timeout || 180000 });
+        if (!code) throw new FarmError(FAILURE.SMS_TIMEOUT, '未收到短信验证码');
+        this.vars.code = code;
+
+        const codeEl = await this.find(step.codeTo || 'codeInput', { timeout: 20000 });
+        if (!codeEl) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到验证码输入框');
+        await this.typeInto(codeEl.el, code);
+        return lease;
+    }
+
+    /** 从邮箱读验证码 */
+    async handleEmailOtp(step) {
+        const mailbox = this.deps.mailbox;
+        if (!mailbox?.readCode) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '未注入 mailbox 适配器');
+        const code = await mailbox.readCode({ address: this.vars.email, timeoutMs: step.timeout || 120000 });
+        if (!code) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '邮箱未收到验证码');
+        this.vars.code = code;
+        const el = await this.find(step.codeTo || 'emailCodeInput', { timeout: 20000 });
+        if (!el) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到邮箱验证码输入框');
+        await this.typeInto(el.el, code);
+        return code;
+    }
+}
+
+export default { FlowRunner, FarmError, FAILURE, classifyError };

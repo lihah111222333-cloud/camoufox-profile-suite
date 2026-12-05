@@ -462,7 +462,14 @@ export async function sendSms({ number, body }) {
             await sleep(wait === 0 ? 6000 : 8000);
             const task = await latestTask();
             if (task.sent) {
-                log(`attempt ${attempt} (${cc || 'any'}) → 回执 delivered，设备 ${task.device}（result_code=${task.resultCode}）`);
+                // 复核：运营商回执会 delivered → failed(smc_unreachable) 二次翻转
+                await sleep(15000);
+                const confirmed = await latestTask();
+                if (confirmed.failed) {
+                    log(`attempt ${attempt} (${cc || 'any'}) → 回执复核转 failed（${confirmed.reason || confirmed.status}），换设备`);
+                    break;
+                }
+                log(`attempt ${attempt} (${cc || 'any'}) → 回执 delivered 且稳定，设备 ${task.device}（result_code=${task.resultCode}）`);
                 return { ok: true, device: task.device, attempts: attempt, receipt: task.status, resultCode: task.resultCode };
             }
             if (task.failed) {

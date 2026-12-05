@@ -82,6 +82,7 @@
     "src/utils/proxy-manager.js",
     "src/utils/proxy-protocol.js",
     "src/utils/state-paths.js",
+    "src/utils/warmup.js",
     "scripts/hot-reload.mjs"
   ],
   "scripts": {

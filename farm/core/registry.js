@@ -1,0 +1,278 @@
+/**
+ * farm/core/registry.js
+ * 批量注册目标注册表（仅收「网页可完成注册」的目标）
+ *
+ * 设计原则：
+ *  1. 数据与流程分离 —— 这里只有事实，执行逻辑在 core/flow.js
+ *  2. flow 是声明式步骤数组，由 flow.js 解释执行
+ *  3. phoneStage 标注手机介入点：none / kyc / withdrawal / signup（signup 的已排除）
+ *  4. limits 是硬预算，runner 强制执行
+ */
+
+export const PHONE_STAGE = Object.freeze({
+    NONE: 'none',
+    KYC: 'kyc',
+    WITHDRAWAL: 'withdrawal',
+    SIGNUP: 'signup'
+});
+
+export const SKU = Object.freeze({
+    AI: 'ai',                 // AI 订阅号
+    EXCHANGE: 'exchange',     // 交易所
+    GOOGLE: 'google',         // Google / Gmail
+    WEBMAIL: 'webmail',       // 邮箱池
+    CLOUD: 'cloud',           // 云与基建
+    ADS: 'ads',               // 广告账户
+    SAAS: 'saas',             // SaaS / 生产力
+    MEDIA: 'media'            // 流媒体 / 订阅
+});
+
+/** 通用选择器候选池：任一命中即用 */
+export const SELECTORS = Object.freeze({
+    emailInput: ['input[type="email"]', 'input[name="email"]', 'input[autocomplete="email"]', 'input[id*="email" i]'],
+    passwordInput: ['input[type="password"]', 'input[name="password"]', 'input[autocomplete="new-password"]'],
+    confirmPassword: ['input[name="confirmPassword"]', 'input[name="password2"]', 'input[autocomplete="new-password"]:nth-of-type(2)'],
+    nameInput: ['input[name="name"]', 'input[name="full_name"]', 'input[autocomplete="name"]'],
+    agreeCheckbox: ['input[type="checkbox"][name*="agree" i]', 'input[type="checkbox"][name*="terms" i]', '[data-testid*="terms" i] input[type="checkbox"]'],
+    submitButton: ['button[type="submit"]', '[data-testid*="submit" i]', 'button:has-text("Sign up")', 'button:has-text("Sign up for free")', 'button:has-text("Create account")', 'button:has-text("Continue")', 'button:has-text("注册")'],
+    phoneInput: ['input[type="tel"]', 'input[name="phone"]', 'input[name="mobile"]', 'input[autocomplete="tel"]'],
+    codeInput: ['input[autocomplete="one-time-code"]', 'input[name="code"]', 'input[name="otp"]', '[data-testid*="verification-code" i]'],
+    emailCodeInput: ['input[autocomplete="one-time-code"]', 'input[name="emailCode"]', '[data-testid*="email-code" i] input'],
+    captchaFrames: ['iframe[src*="recaptcha"]', 'iframe[src*="hcaptcha"]', 'iframe[src*="turnstile"]', '.cf-turnstile', '[data-sitekey]'],
+    successMarker: ['[data-testid*="user-menu" i]', '[data-testid*="account" i]', 'a[href*="/account"]', 'a[href*="/settings"]', '[aria-label*="profile" i]']
+});
+
+const COMMON = Object.freeze({
+    sku: null,
+    tier: 'standard',
+    webOnly: true,
+    emailMode: 'catchall',       // catchall = 自有域名别名 | external = 号池邮箱
+    phoneStage: PHONE_STAGE.NONE,
+    captcha: 'none',
+    limits: Object.freeze({ perEnvPerDay: 2, perIpPerDay: 3, minIntervalMs: 5 * 60_000 }),
+    warmup: Object.freeze({ pages: 2, dwellMs: [3000, 9000] }),
+    selectors: Object.freeze([]),
+    flow: Object.freeze([])
+});
+
+function def(o) {
+    return {
+        ...COMMON,
+        ...o,
+        limits: { ...COMMON.limits, ...(o.limits || {}) },
+        warmup: { ...COMMON.warmup, ...(o.warmup || {}) },
+        selectors: o.selectors || []
+    };
+}
+
+/** 标准「邮箱 + 密码」注册流：绝大多数 SaaS / 云 / 交易所都是这三步 */
+const EMAIL_SIGNUP = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'fill', to: 'passwordInput', value: '$password' },
+    { kind: 'check', to: 'agreeCheckbox', optional: true },
+    { kind: 'captcha', optional: true },
+    { kind: 'click', to: 'submitButton' },
+    { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 45000 }
+];
+
+export const TARGETS = Object.freeze({
+    // ───────────── AI 订阅号（当前需求最大） ─────────────
+    chatgpt: def({
+        id: 'chatgpt', label: 'OpenAI / ChatGPT', sku: SKU.AI, tier: 'premium',
+        signupUrl: 'https://chatgpt.com/auth/login',
+        phoneStage: PHONE_STAGE.NONE,
+        captcha: 'cloudflare-turnstile',
+        limits: { perEnvPerDay: 1, perIpPerDay: 2, minIntervalMs: 15 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+    claude: def({
+        id: 'claude', label: 'Anthropic / Claude', sku: SKU.AI, tier: 'premium',
+        signupUrl: 'https://claude.ai/login',
+        phoneStage: PHONE_STAGE.NONE,
+        captcha: 'cloudflare-turnstile',
+        limits: { perEnvPerDay: 1, perIpPerDay: 2, minIntervalMs: 15 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+    gemini: def({
+        id: 'gemini', label: 'Google / Gemini', sku: SKU.AI, tier: 'premium',
+        signupUrl: 'https://gemini.google.com/',
+        phoneStage: PHONE_STAGE.NONE,
+        captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+    perplexity: def({
+        id: 'perplexity', label: 'Perplexity', sku: SKU.AI, tier: 'standard',
+        signupUrl: 'https://www.perplexity.ai/',
+        captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+
+    // ───────────── 交易所（纯网页、邮箱注册） ─────────────
+    mexc: def({
+        id: 'mexc', label: 'MEXC', sku: SKU.EXCHANGE, tier: 'tier2',
+        signupUrl: 'https://www.mexc.com/register',
+        phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'recaptcha-v2',
+        limits: { perEnvPerDay: 2, perIpPerDay: 3, minIntervalMs: 8 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+    gate: def({
+        id: 'gate', label: 'Gate.io', sku: SKU.EXCHANGE, tier: 'tier2',
+        signupUrl: 'https://www.gate.io/signup',
+        phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+    kucoin: def({
+        id: 'kucoin', label: 'KuCoin', sku: SKU.EXCHANGE, tier: 'tier2',
+        signupUrl: 'https://www.kucoin.com/ucenter/signup',
+        phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+    lbank: def({
+        id: 'lbank', label: 'LBank', sku: SKU.EXCHANGE, tier: 'tier2',
+        signupUrl: 'https://www.lbank.com/register',
+        phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'none',
+        limits: { perEnvPerDay: 3, perIpPerDay: 4, minIntervalMs: 5 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+    weex: def({
+        id: 'weex', label: 'WEEX', sku: SKU.EXCHANGE, tier: 'tier2',
+        signupUrl: 'https://www.weex.com/register',
+        phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'cloudflare-turnstile',
+        flow: EMAIL_SIGNUP
+    }),
+    okx: def({
+        id: 'okx', label: 'OKX', sku: SKU.EXCHANGE, tier: 'tier1',
+        signupUrl: 'https://www.okx.com/account/register',
+        phoneStage: PHONE_STAGE.KYC, captcha: 'recaptcha-v2',
+        limits: { perEnvPerDay: 1, perIpPerDay: 1, minIntervalMs: 30 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+    bybit: def({
+        id: 'bybit', label: 'Bybit', sku: SKU.EXCHANGE, tier: 'tier1',
+        signupUrl: 'https://www.bybit.com/register',
+        phoneStage: PHONE_STAGE.KYC, captcha: 'recaptcha-v2',
+        limits: { perEnvPerDay: 1, perIpPerDay: 1, minIntervalMs: 30 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+    binance: def({
+        id: 'binance', label: 'Binance', sku: SKU.EXCHANGE, tier: 'tier1',
+        signupUrl: 'https://accounts.binance.com/register',
+        phoneStage: PHONE_STAGE.KYC, captcha: 'cloudflare-turnstile',
+        limits: { perEnvPerDay: 1, perIpPerDay: 1, minIntervalMs: 30 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+
+    // ───────────── Google / 邮箱池 ─────────────
+    google: def({
+        id: 'google', label: 'Google / Gmail', sku: SKU.GOOGLE, tier: 'premium',
+        signupUrl: 'https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp',
+        emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        limits: { perEnvPerDay: 1, perIpPerDay: 2, minIntervalMs: 20 * 60_000 },
+        warmup: { pages: 4, dwellMs: [8000, 20000] },
+        flow: [{ kind: 'delegate', handler: 'gmail' }]
+    }),
+    outlook: def({
+        id: 'outlook', label: 'Outlook / Microsoft', sku: SKU.WEBMAIL, tier: 'standard',
+        signupUrl: 'https://signup.live.com/signup',
+        emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        limits: { perEnvPerDay: 2, perIpPerDay: 3, minIntervalMs: 10 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+    proton: def({
+        id: 'proton', label: 'Proton Mail', sku: SKU.WEBMAIL, tier: 'standard',
+        signupUrl: 'https://account.proton.me/mail/signup',
+        emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+    zoho: def({
+        id: 'zoho', label: 'Zoho Mail', sku: SKU.WEBMAIL, tier: 'standard',
+        signupUrl: 'https://accounts.zoho.com/signup',
+        emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+
+    // ───────────── 云与基建 ─────────────
+    cloudflare: def({
+        id: 'cloudflare', label: 'Cloudflare', sku: SKU.CLOUD, tier: 'standard',
+        signupUrl: 'https://dash.cloudflare.com/sign-up',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'cloudflare-turnstile',
+        flow: EMAIL_SIGNUP
+    }),
+    digitalocean: def({
+        id: 'digitalocean', label: 'DigitalOcean', sku: SKU.CLOUD, tier: 'standard',
+        signupUrl: 'https://cloud.digitalocean.com/registrations/new',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+    vultr: def({
+        id: 'vultr', label: 'Vultr', sku: SKU.CLOUD, tier: 'standard',
+        signupUrl: 'https://my.vultr.com/signup/',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+
+    // ───────────── SaaS / 生产力 ─────────────
+    notion: def({
+        id: 'notion', label: 'Notion', sku: SKU.SAAS, tier: 'standard',
+        signupUrl: 'https://www.notion.so/signup',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+    figma: def({
+        id: 'figma', label: 'Figma', sku: SKU.SAAS, tier: 'standard',
+        signupUrl: 'https://www.figma.com/signup',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+    canva: def({
+        id: 'canva', label: 'Canva', sku: SKU.SAAS, tier: 'standard',
+        signupUrl: 'https://www.canva.com/signup',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    }),
+    github: def({
+        id: 'github', label: 'GitHub', sku: SKU.SAAS, tier: 'standard',
+        signupUrl: 'https://github.com/signup',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        limits: { perEnvPerDay: 1, perIpPerDay: 2, minIntervalMs: 15 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+
+    // ───────────── 流媒体 ─────────────
+    netflix: def({
+        id: 'netflix', label: 'Netflix', sku: SKU.MEDIA, tier: 'standard',
+        signupUrl: 'https://www.netflix.com/signup',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'none',
+        limits: { perEnvPerDay: 3, perIpPerDay: 5, minIntervalMs: 3 * 60_000 },
+        flow: EMAIL_SIGNUP
+    }),
+    spotify: def({
+        id: 'spotify', label: 'Spotify', sku: SKU.MEDIA, tier: 'standard',
+        signupUrl: 'https://www.spotify.com/signup',
+        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        flow: EMAIL_SIGNUP
+    })
+});
+
+export function resolveTarget(id) {
+    const t = TARGETS[String(id || '').trim().toLowerCase()];
+    if (!t) {
+        const e = new Error(`未知目标: ${id}`);
+        e.code = 'UNKNOWN_TARGET';
+        throw e;
+    }
+    return t;
+}
+
+export function listTargets({ sku, tier } = {}) {
+    return Object.values(TARGETS).filter((t) => (!sku || t.sku === sku) && (!tier || t.tier === tier));
+}
+
+export function listSkus() {
+    const out = {};
+    for (const t of Object.values(TARGETS)) (out[t.sku] ??= []).push(t.id);
+    return out;
+}
+
+export default { TARGETS, SKU, PHONE_STAGE, SELECTORS, resolveTarget, listTargets, listSkus };

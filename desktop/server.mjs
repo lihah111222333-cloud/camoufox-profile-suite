@@ -146,6 +146,10 @@ import {
     startProfileNetworkEngine
 } from './netd-bridge.mjs';
 import { startLocalProxyRelay } from './proxy-relay.mjs';
+
+// 固定本地中继：浏览器始终连 127.0.0.1:<port>（无需认证），
+// 隧道“假活”时只需 setUpstream 换上游，不重启浏览器。
+const pinnedRelays = new Map();
 import { createEdgeClient, extractVerificationCode, normalizeTunnelEgress } from './edge-client.mjs';
 
 // Single source of truth for the Google QR→SMS User-Agent / redirect rules.
@@ -5576,7 +5580,26 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     if (relaySettled.status === 'rejected') {
         throw relaySettled.reason;
     }
-    const relay = relaySettled.value;
+    let relay = relaySettled.value;
+    // 开关：环境变量或标记文件（Tauri 拉起 bridge 时无法注入 env）
+    const pinnedRelayOn = process.env.CAMOUFOX_PINNED_RELAY === '1'
+        || fs.existsSync(path.join(os.homedir(), '.camoufox-pinned-relay'));
+    if (pinnedRelayOn) {
+        const px = state.proxies.find((item) => item.id === profile.proxy_id);
+        if (px && px.kind !== 'wireguard' && px.host && px.port) {
+            const existing = pinnedRelays.get(profile.id);
+            if (existing) {
+                existing.setUpstream(px);
+                relay = existing;
+            } else {
+                const created = await startLocalProxyRelay(px, { blockUdp: false }).catch(() => null);
+                if (created) {
+                    pinnedRelays.set(profile.id, created);
+                    relay = created;
+                }
+            }
+        }
+    }
     const branded = brandedSettled.status === 'fulfilled' && brandedSettled.value
         ? brandedSettled.value
         : { executable: browser.executable, appPath: null, icnsPath: null };
@@ -10386,6 +10409,36 @@ async function handleRpc(method, params = {}) {
                 bound,
                 note: '导入的出口需要重启环境窗口才生效；之后可用 profile.setProxyRegion 换地区。'
             };
+        }
+
+        // 隧道"假活"（上一秒可用、下一秒 rep=1）时热切换上游代理：
+        // relay.setUpstream 只影响新连接，不重启浏览器、不打断正在跑的页面。
+        case 'profile.setRelayUpstream': {
+            const profileId = String(params?.profileId || '').trim();
+            const proxyId = String(params?.proxyId || '').trim();
+            const profile = state.profiles.find((item) => item.id === profileId);
+            if (!profile) throw new RpcError(404, 'Profile not found.');
+            const target = proxyId
+                ? state.proxies.find((item) => item.id === proxyId)
+                : state.proxies.filter((item) => String(item.last_country || '').toUpperCase() === String(params?.region || '').toUpperCase())[params?.index || 0];
+            if (!target) throw new RpcError(404, 'Proxy not found.');
+            const entry = activeLocalProcesses.get(profileId);
+            const relay = pinnedRelays.get(profileId) || entry?.relay || entry?.session?.relay || null;
+            if (!relay || typeof relay.setUpstream !== 'function') {
+                throw new RpcError(409, '该环境没有可热切的本地中继（请先启动环境）', 'no_relay');
+            }
+            const ok = relay.setUpstream({
+                host: target.host,
+                port: target.port,
+                kind: target.kind,
+                username: target.username,
+                password: target.password
+            });
+            if (!ok) throw new RpcError(409, '协议不一致，无法热切（socks5↔http 需要重启环境）', 'relay_kind_mismatch');
+            profile.proxy_id = target.id;
+            profile.allow_no_proxy = false;
+            saveState(state);
+            return { ok: true, profileId, proxy: { id: target.id, host: target.host, port: target.port, kind: target.kind, last_country: target.last_country } };
         }
 
         case 'profile.qrRpcLog':

@@ -508,7 +508,13 @@ def cmd_send(args):
             time.sleep(6 if wait == 0 else 8)
             task = latest_task()
             if task.get("sent"):
-                print("  → 回执 delivered（result_code=%s）" % task.get("result_code"), file=sys.stderr)
+                # 回执会二次翻转：delivered → failed(smc_unreachable)，必须复核
+                time.sleep(15)
+                again = latest_task()
+                if again.get("failed"):
+                    print("  → 回执复核转 failed（%s），换下一台" % (again.get("reason") or again.get("status")), file=sys.stderr)
+                    break
+                print("  → 回执 delivered 且稳定（result_code=%s）" % task.get("result_code"), file=sys.stderr)
                 if args.json:
                     print_json({"ok": True, "device": dev["device_number"], "country": cc,
                                 "receipt": {"status": task.get("status"), "result_code": task.get("result_code")}})

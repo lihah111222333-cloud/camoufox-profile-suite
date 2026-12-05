@@ -9,6 +9,34 @@ import {
 
 const GMAIL_URL = 'https://gmail.com';
 
+/**
+ * Emit trusted mouse movement around the signup form before each step so the
+ * visible cursor behaves like a human, not an instant jump. This is purely a
+ * presentation layer: it never mutates form state and is skipped entirely on
+ * pages without CDP mouse control (e.g. test fixtures).
+ * يحرّك المؤشر حول نموذج التسجيل بحركة موثوقة قبل كل خطوة ليشبه الإنسان.
+ */
+async function humanizeApproach(page, signal) {
+    if (typeof page?.mouse?.move !== 'function') return;
+    try {
+        signal?.throwIfAborted?.();
+        const { humanMouseMove, idleMouseMovement, humanSleep, randomDelay } =
+            await import('../utils/human-behavior.js');
+        const viewport = await page.evaluate(() => ({
+            width: window.innerWidth,
+            height: window.innerHeight
+        })).catch(() => ({ width: 1280, height: 800 }));
+        const x = Math.round(viewport.width * (0.3 + Math.random() * 0.4));
+        const y = Math.round(viewport.height * (0.35 + Math.random() * 0.3));
+        await humanMouseMove(page, x, y, { reactionDelay: false });
+        await idleMouseMovement(page, { movements: 1 + Math.floor(Math.random() * 2) });
+        await humanSleep(randomDelay(300, 700));
+    } catch (error) {
+        signal?.throwIfAborted?.();
+        logger.debug('Human signup approach skipped', { error: error.message });
+    }
+}
+
 function setRegistrationStep(page, profile, step, metadata = {}) {
     try {
         const target = profile || page?._camoufoxProfile;
@@ -263,6 +291,7 @@ export async function createGmailAccount(page, accountData, options = {}) {
                 if (getSignupStage(address) !== step) continue;
                 if (step === 'username' && !advancedName) break;
                 setRegistrationStep(page, profile, telemetryStep);
+                await humanizeApproach(page, signal);
                 await advanceSignupStep(page, address, step, accountData, signal);
                 signal?.throwIfAborted();
                 if (step === 'username') break;

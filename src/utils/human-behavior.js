@@ -75,45 +75,152 @@ function cubicBezierPoint(t, p0, p1, p2, p3) {
 }
 
 /**
- * Generate natural mouse path using bezier curves
- * توليد مسار ماوس طبيعي باستخدام منحنيات بيزير
+ * Generate a natural mouse path using a cubic bezier with a Fitts's-law
+ * velocity profile, one-sided overshoot, handed curvature, and fading
+ * hand-tremor jitter. Each returned point carries a per-step delay (dt)
+ * so the movement accelerates, cruises, then decelerates like a human.
+ * توليد مسار ماوس طبيعي باستخدام منحنى بيزير مكعب مع ملف سرعة وفق قانون فيتس،
+ * وتجاوز للهدف، وانحناء طبيعي، واهتزاز يدوي يتلاشى عند الوصول.
+ *
+ * @returns {{x:number,y:number,dt:number}[]}
  */
-export function generateMousePath(startX, startY, endX, endY, steps = 25) {
-    const points = [];
-    
-    // Add slight randomness to control points for natural curve
-    // إضافة عشوائية طفيفة لنقاط التحكم للمنحنى الطبيعي
-    const midX = (startX + endX) / 2;
-    const midY = (startY + endY) / 2;
-    
-    // Random control point offset (20-40% of distance)
-    const offsetX = (endX - startX) * (0.2 + Math.random() * 0.2) * (Math.random() > 0.5 ? 1 : -1);
-    const offsetY = (endY - startY) * (0.2 + Math.random() * 0.2) * (Math.random() > 0.5 ? 1 : -1);
-    
-    const cp1x = midX + offsetX;
-    const cp1y = midY + offsetY;
-    
-    // Second control point for more natural curve
-    const cp2x = midX - offsetX * 0.5;
-    const cp2y = midY - offsetY * 0.5;
-    
-    for (let i = 0; i <= steps; i++) {
-        const t = i / steps;
-        
-        // Use cubic bezier for smoother movement
-        const x = cubicBezierPoint(t, startX, cp1x, cp2x, endX);
-        const y = cubicBezierPoint(t, startY, cp1y, cp2y, endY);
-        
-        // Add micro-jitter for realism (human hands aren't perfectly steady)
-        const jitterX = (Math.random() - 0.5) * 2;
-        const jitterY = (Math.random() - 0.5) * 2;
-        
-        points.push({
-            x: Math.round(x + jitterX),
-            y: Math.round(y + jitterY)
-        });
+export function generateMousePath(startX, startY, endX, endY, options = {}) {
+    const {
+        steps = null,
+        targetWidth = 24,
+        handBias = null,
+        overshoot = true,
+        jitter = 1.2,
+        drift = 3,
+        curvature = null,
+        landingZone = null
+    } = options;
+
+    const dx = endX - startX;
+    const dy = endY - startY;
+    const distance = Math.hypot(dx, dy);
+
+    // Non-finite or sub-pixel inputs short-circuit to a single finite landing
+    // so NaN/Infinity coordinates never propagate into NaN path points.
+    if (!Number.isFinite(distance) || !Number.isFinite(startX) || !Number.isFinite(startY) ||
+        !Number.isFinite(endX) || !Number.isFinite(endY) || distance < 1) {
+        const x = Number.isFinite(endX) ? endX : (Number.isFinite(startX) ? startX : 0);
+        const y = Number.isFinite(endY) ? endY : (Number.isFinite(startY) ? startY : 0);
+        return [{ x: Math.round(x), y: Math.round(y), dt: 0 }];
     }
-    
+
+    // Fitts's law informs total movement time and point density.
+    const width = Math.max(8, targetWidth);
+    const fittsMs = 55 + 115 * Math.log2(distance / width + 1);
+    const totalMs = Math.max(200, fittsMs * (0.85 + Math.random() * 0.35));
+    const safeSteps = Number.isInteger(steps) && steps >= 1 ? steps : null;
+    const pointCount = safeSteps ?? Math.max(14, Math.min(120, Math.round(distance / 6)));
+
+    // Unit perpendicular vector gives a consistent handed curvature rather
+    // than a symmetric wobble, which reads as artificial.
+    const nx = distance > 0.001 ? -dy / distance : 0;
+    const ny = distance > 0.001 ? dx / distance : 0;
+    const bias = handBias ?? (0.3 + (Math.random() - 0.5) * 0.7);
+    const arc = distance * (curvature ?? 0.05 + Math.random() * 0.09);
+
+    // Two-phase model: a fast ballistic sweep ends at a "landing zone" just
+    // short of (or, when overshooting, past) the target; a slow corrective
+    // phase then homes in on the exact point. Real humans rarely move in one
+    // continuous gesture for the whole distance.
+    const landFrac = landingZone ?? (0.82 + Math.random() * 0.08);
+    let landingX = startX + dx * landFrac + nx * arc * bias * 0.15;
+    let landingY = startY + dy * landFrac + ny * arc * bias * 0.15;
+
+    if (overshoot && distance > 90 && Math.random() < 0.5) {
+        const magnitude = distance * (0.02 + Math.random() * 0.05);
+        landingX = endX + (dx / distance) * magnitude;
+        landingY = endY + (dy / distance) * magnitude;
+    }
+
+    const ballisticCount = Math.max(5, Math.round(pointCount * landFrac));
+    const correctiveCount = Math.max(3, pointCount - ballisticCount);
+
+    const points = [];
+
+    // Low-frequency drift plus high-frequency tremor: the drift is a slow sway
+    // across the whole gesture, the tremor is per-sample hand shake.
+    const driftPhaseX = Math.random() * Math.PI * 2;
+    const driftPhaseY = Math.random() * Math.PI * 2;
+    const driftFreq = 1.5 + Math.random() * 2;
+
+    const pushPoint = (u, x, y, speed) => {
+        const settle = u < 0.85 ? 1 : Math.max(0, 1 - (u - 0.85) / 0.15);
+        const tremorX = (Math.random() - 0.5) * 2 * jitter * settle;
+        const tremorY = (Math.random() - 0.5) * 2 * jitter * settle;
+        const swayX = Math.sin(u * Math.PI * driftFreq + driftPhaseX) * drift;
+        const swayY = Math.cos(u * Math.PI * driftFreq + driftPhaseY) * drift;
+        const slowness = 1 / Math.max(0.22, speed);
+        points.push({
+            x: Math.round(x + tremorX + swayX),
+            y: Math.round(y + tremorY + swayY),
+            slowness
+        });
+    };
+
+    // Ballistic phase: accelerate, cruise, decelerate toward the landing zone.
+    const bp0 = { x: startX, y: startY };
+    const bp3 = { x: landingX, y: landingY };
+    const bp1 = {
+        x: startX + dx * 0.25 + nx * arc * bias,
+        y: startY + dy * 0.25 + ny * arc * bias
+    };
+    const bp2 = {
+        x: startX + dx * 0.55 + nx * arc * bias * 0.6,
+        y: startY + dy * 0.55 + ny * arc * bias * 0.6
+    };
+
+    for (let i = 0; i <= ballisticCount; i++) {
+        const u = i / ballisticCount;
+        const eased = 0.5 - 0.5 * Math.cos(Math.PI * u);
+        const speed = Math.sin(Math.PI * eased);
+        pushPoint(eased, cubicBezierPoint(eased, bp0.x, bp1.x, bp2.x, bp3.x),
+            cubicBezierPoint(eased, bp0.y, bp1.y, bp2.y, bp3.y), speed);
+    }
+
+    // Corrective phase: slow, near-straight approach onto the target.
+    const cp0 = { x: landingX, y: landingY };
+    const cp3 = { x: endX, y: endY };
+    const corrX = nx * arc * 0.06;
+    const corrY = ny * arc * 0.06;
+    const cp1 = { x: landingX + (endX - landingX) * 0.4 + corrX, y: landingY + (endY - landingY) * 0.4 + corrY };
+    const cp2 = { x: landingX + (endX - landingX) * 0.7 + corrX * 0.5, y: landingY + (endY - landingY) * 0.7 + corrY * 0.5 };
+
+    for (let i = 1; i <= correctiveCount; i++) {
+        const u = i / correctiveCount;
+        const eased = 0.5 - 0.5 * Math.cos(Math.PI * u);
+        const speed = 0.5 + 0.5 * Math.sin(Math.PI * eased);
+        pushPoint(eased, cubicBezierPoint(eased, cp0.x, cp1.x, cp2.x, cp3.x),
+            cubicBezierPoint(eased, cp0.y, cp1.y, cp2.y, cp3.y), speed);
+    }
+
+    // Normalize per-point delays so the whole gesture matches the Fitts total,
+    // instead of letting 1/speed blow up the edge delays (which used to make a
+    // nominal ~600ms move actually take ~1.7s). The final landing point is
+    // reserved (dt 0) and excluded from the divisor so it does not shrink the
+    // total below the Fitts estimate.
+    let sumSlowness = 0;
+    for (const p of points) sumSlowness += p.slowness;
+    if (sumSlowness > 0) {
+        const lastSlowness = points.length > 1 ? points[points.length - 1].slowness : 0;
+        const budgetSlowness = Math.max(sumSlowness - lastSlowness, 1);
+        for (const p of points) {
+            p.dt = Math.round((totalMs * p.slowness) / budgetSlowness);
+            delete p.slowness;
+        }
+    } else {
+        for (const p of points) delete p.slowness;
+    }
+
+    // Guarantee the exact target as the final landing point.
+    if (points.length) {
+        points[points.length - 1] = { x: Math.round(endX), y: Math.round(endY), dt: 0 };
+    }
+
     return points;
 }
 
@@ -123,18 +230,40 @@ export function generateMousePath(startX, startY, endX, endY, steps = 25) {
  */
 const pageMousePositions = new WeakMap();
 
+// Global toggle so the whole session can fall back to direct moves on demand.
+let humanMouseEnabled = true;
+export function setHumanMouseEnabled(enabled) {
+    humanMouseEnabled = enabled === true;
+    return humanMouseEnabled;
+}
+export function isHumanMouseEnabled() {
+    return humanMouseEnabled;
+}
+
 export async function humanMouseMove(page, targetX, targetY, options = {}) {
     const {
-        steps = 20 + Math.floor(Math.random() * 15),
-        baseDelay = 5,
-        startFromCurrent = true
+        steps,
+        targetWidth,
+        reactionDelay = true,
+        startFromCurrent = true,
+        landingCorrection = true
     } = options;
-    
+
     try {
+        if (!humanMouseEnabled || typeof page?.mouse?.move !== 'function') {
+            if (typeof page?.mouse?.move === 'function') {
+                await page.mouse.move(targetX, targetY);
+                if (page && typeof page === 'object') {
+                    pageMousePositions.set(page, { x: targetX, y: targetY });
+                }
+            }
+            return;
+        }
+
         // Get current mouse position from Node-side WeakMap (never pollute target page window.mouseX/mouseY)
         let startX = 100 + Math.random() * 200;
         let startY = 100 + Math.random() * 200;
-        
+
         if (startFromCurrent && page && typeof page === 'object') {
             const currentPos = pageMousePositions.get(page);
             if (currentPos && (currentPos.x > 0 || currentPos.y > 0)) {
@@ -142,35 +271,84 @@ export async function humanMouseMove(page, targetX, targetY, options = {}) {
                 startY = currentPos.y;
             }
         }
-        
-        const path = generateMousePath(startX, startY, targetX, targetY, steps);
-        
-        for (let i = 0; i < path.length; i++) {
-            const point = path[i];
-            await page.mouse.move(point.x, point.y);
-            
-            // Variable delay - slower at start and end (like real mouse movement)
-            const progress = i / path.length;
-            let delay = baseDelay;
-            
-            if (progress < 0.2 || progress > 0.8) {
-                delay = baseDelay * (1.5 + Math.random() * 0.5); // Slower at edges
-            } else {
-                delay = baseDelay * (0.8 + Math.random() * 0.4); // Faster in middle
-            }
-            
-            await new Promise(resolve => setTimeout(resolve, delay));
+
+        // Human reaction latency before the hand even starts moving.
+        if (reactionDelay) {
+            await humanSleep(randomDelay(180, 420));
         }
-        
+
+        const path = generateMousePath(startX, startY, targetX, targetY, { steps, targetWidth });
+
+        for (const point of path) {
+            await page.mouse.move(point.x, point.y);
+            if (point.dt > 0) {
+                await new Promise(resolve => setTimeout(resolve, point.dt));
+            }
+        }
+
+        // Micro-corrections near the target: humans re-aim before clicking.
+        if (landingCorrection) {
+            const corrections = 1 + Math.floor(Math.random() * 2);
+            for (let i = 0; i < corrections; i++) {
+                const offX = (Math.random() - 0.5) * 6;
+                const offY = (Math.random() - 0.5) * 6;
+                await page.mouse.move(targetX + offX, targetY + offY);
+                await humanSleep(randomDelay(25, 70));
+            }
+            await page.mouse.move(targetX, targetY);
+        }
+
         // Save current position for next move in Node-side WeakMap
         if (page && typeof page === 'object') {
             pageMousePositions.set(page, { x: targetX, y: targetY });
         }
-        
-        logger.debug('Human mouse move completed', { targetX, targetY, steps });
+
+        logger.debug('Human mouse move completed', { targetX, targetY, points: path.length });
     } catch (error) {
         logger.warn('Error in human mouse move, using direct move', { error: error.message });
-        await page.mouse.move(targetX, targetY);
+        try {
+            await page.mouse.move(targetX, targetY);
+        } catch {
+            // Ignore secondary failure.
+        }
+    }
+}
+
+/**
+ * Hover over an element and dwell like a human inspecting a control/tooltip.
+ * التحويم فوق عنصر والتوقف كإنسان يفحص عنصراً أو تلميحاً.
+ */
+export async function humanHover(page, element, options = {}) {
+    const {
+        moveFirst = true,
+        hoverDuration = 300 + Math.random() * 700,
+        microMove = true
+    } = options;
+
+    try {
+        const center = await getElementCenter(page, element);
+        if (!center) return false;
+
+        if (moveFirst) {
+            await humanMouseMove(page, center.x, center.y);
+        } else {
+            await page.mouse.move(center.x, center.y);
+        }
+
+        await humanSleep(hoverDuration);
+
+        // Small re-aim while dwelling, like a person settling on the element.
+        if (microMove && typeof page?.mouse?.move === 'function') {
+            await page.mouse.move(
+                center.x + (Math.random() - 0.5) * 3,
+                center.y + (Math.random() - 0.5) * 3
+            );
+        }
+
+        return true;
+    } catch (error) {
+        logger.debug('Human hover skipped', { error: error.message });
+        return false;
     }
 }
 
@@ -206,7 +384,8 @@ export async function humanClick(page, element, options = {}) {
         moveFirst = true,
         preClickDelay = true,
         postClickDelay = true,
-        doubleClick = false
+        doubleClick = false,
+        pressDuration = true
     } = options;
     
     try {
@@ -222,9 +401,17 @@ export async function humanClick(page, element, options = {}) {
             }
         }
         
-        // Perform click
+        // Perform click. A trusted mousedown/up with a brief hold reads more
+        // human than an instantaneous programmatic click.
         if (doubleClick) {
             await element.click({ clickCount: 2 });
+        } else if (center && typeof page?.mouse?.down === 'function') {
+            await page.mouse.move(center.x, center.y);
+            await page.mouse.down();
+            if (pressDuration) {
+                await humanSleep(randomDelay(45, 130));
+            }
+            await page.mouse.up();
         } else {
             await element.click();
         }
@@ -299,12 +486,22 @@ export async function humanScroll(page, options = {}) {
     } = options;
     
     try {
+        const safeSteps = Math.max(1, steps);
         const scrollAmount = direction === 'down' ? distance : -distance;
-        const stepDistance = scrollAmount / steps;
-        
-        for (let i = 0; i < steps; i++) {
-            if (page?.mouse && typeof page.mouse.wheel === 'function') {
+        const stepDistance = scrollAmount / safeSteps;
+
+        // Playwright's mouse.wheel(deltaX, deltaY) is positional; Puppeteer's
+        // mouse.wheel({deltaX, deltaY}) takes a single options object. Detect
+        // by arity so scrolling works on both drivers (dolphin/gpm = Puppeteer,
+        // camoufox = Playwright) instead of silently no-oping on Puppeteer.
+        const wheel = page?.mouse?.wheel;
+        const wheelKind = typeof wheel === 'function' ? (wheel.length >= 2 ? 'positional' : 'options') : 'none';
+
+        for (let i = 0; i < safeSteps; i++) {
+            if (wheelKind === 'positional') {
                 await page.mouse.wheel(0, stepDistance);
+            } else if (wheelKind === 'options') {
+                await page.mouse.wheel({ deltaX: 0, deltaY: stepDistance });
             } else {
                 await page.evaluate((dist) => {
                     window.scrollBy({
@@ -319,7 +516,7 @@ export async function humanScroll(page, options = {}) {
             await new Promise(resolve => setTimeout(resolve, delay));
             
             // Occasional pause (like human reading)
-            if (Math.random() < pauseChance && i > steps / 3 && i < steps * 2 / 3) {
+            if (Math.random() < pauseChance && i > safeSteps / 3 && i < safeSteps * 2 / 3) {
                 await humanSleep(500, 50);
             }
         }
@@ -477,9 +674,13 @@ export async function humanType(page, element, text, options = {}) {
         
         let burstMode = false;
         let burstCount = 0;
+
+        // Iterate Unicode code points (not UTF-16 units) so astral characters
+        // (emoji, etc.) are typed intact instead of as lone surrogates.
+        const chars = Array.from(text);
         
-        for (let i = 0; i < text.length; i++) {
-            const char = text[i];
+        for (let i = 0; i < chars.length; i++) {
+            const char = chars[i];
             
             // Random burst typing (fast typing for a few characters)
             if (!burstMode && Math.random() < burstTypingChance) {
@@ -493,7 +694,7 @@ export async function humanType(page, element, text, options = {}) {
             }
             
             // Occasional mistake
-            if (Math.random() < mistakeChance && i > 0 && i < text.length - 1 && !burstMode) {
+            if (Math.random() < mistakeChance && i > 0 && i < chars.length - 1 && !burstMode) {
                 const wrongChars = 'abcdefghijklmnopqrstuvwxyz0123456789';
                 const wrongChar = wrongChars[Math.floor(Math.random() * wrongChars.length)];
                 await element.type(wrongChar, { delay: 30 + Math.random() * 30 });
@@ -690,9 +891,14 @@ export async function humanWait(page, baseMs, options = {}) {
         doRandomActions = true,
         actionInterval = 1500
     } = options;
+
+    const base = Number(baseMs);
+    // Non-finite (e.g. Infinity) or non-positive waits resolve immediately;
+    // an infinite target would otherwise loop forever.
+    if (!Number.isFinite(base) || base <= 0) return;
     
     const startTime = Date.now();
-    const targetTime = startTime + baseMs + (Math.random() * baseMs * 0.3);
+    const targetTime = startTime + base + (Math.random() * base * 0.3);
     
     while (Date.now() < targetTime) {
         if (doRandomActions && (Date.now() - startTime) > actionInterval) {
@@ -746,6 +952,9 @@ export default {
     // Mouse
     generateMousePath,
     humanMouseMove,
+    humanHover,
+    setHumanMouseEnabled,
+    isHumanMouseEnabled,
     getElementCenter,
     humanClick,
     humanClickAt,
