@@ -32,6 +32,7 @@ import {
     normalizeTunnelEgress
 } from '../desktop/edge-client.mjs';
 import { TunnelPool } from './tunnel-pool.mjs';
+import { createJournal } from './tunnel-journal.mjs';
 import {
     profileIdFor,
     loadProfile,
@@ -149,7 +150,7 @@ function printHelp() {
     -j, --concurrency N  并发数（默认 1；现在只受设备池与带宽约束，不再是固定 ≤2）
     --per-tunnel N       单条出口隧道承载几个浏览器（默认 4，1 = 每账号独占一条）
     --profile-prefix P   profileId 前缀（默认 netd → netd-001/netd-002…），同名 profile 会带着上次的 storage-state 启动
-    --reap-orphans       启动前回收上次异常退出留下的孤儿隧道
+    --reap-orphans       启动前回收「本工具账本里」上次异常退出遗留的隧道（不碰别人的会话）
     --list-profiles      只列已落盘的 profile（含 cookie 数 + 出口绑定）后退出
     --headful            显示浏览器窗口（默认无头）
     --manual             自动化某步卡住时保留窗口人工接管并继续
@@ -1270,33 +1271,56 @@ async function main() {
         return 1;
     }
 
-    // 孤儿隧道回收：上次 kill -9 / 断电留下的隧道会一直占着设备，
-    // 而 pickCandidate 的 exclude_has_tunnel=1 会把它们悄悄跳过 —— 设备就这么"消失"了。
-    if (args.reapOrphans) {
-        try {
-            const live = await client.tunnels({ status: 'running', limit: 200 });
-            const sns = (live.items || []).map((t) => t.sn).filter(Boolean);
-            let reaped = 0;
-            for (const sn of sns) {
-                try {
-                    await releaseTunnel(client, sn);
-                    reaped += 1;
-                } catch { /* 单条失败继续 */ }
-            }
-            log('孤儿隧道回收', { found: sns.length, reaped });
-        } catch (err) {
-            warn('孤儿隧道回收失败（不影响后续）', { code: err?.code, message: err?.message });
-        }
-    }
-
     const usedSns = new Set(); // 与 pickCandidate / TunnelPool 共用同一份设备占位集合
+    const journal = createJournal(accountsRoot);
     const pool = new TunnelPool({
         client,
         create: (cc, sns) => allocateProxy(client, cc, sns),
         releaseRemote: (sn) => releaseTunnel(client, sn),
         usedSns,
-        perTunnel: args.perTunnel
+        perTunnel: args.perTunnel,
+        journal
     });
+
+    // 孤儿隧道回收：只回收本工具账上（journal）没销掉的隧道。
+    // ⚠️ 绝不能按 status=running 全删 —— /frontend/tunnels 是全局列表、不带 owner，
+    // 中继上跑着几百条别的会话，全删等于把整台机器打掉。
+    if (args.reapOrphans) {
+        const accounted = journal.entries();
+        if (!accounted.length) {
+            log('孤儿隧道回收：账本为空，无需处理', { file: journal.file });
+        } else {
+            // 先核对服务端现状：账上的 SN 现在是否还真的在跑
+            let liveSns = new Set();
+            try {
+                const live = await client.tunnels({ limit: 200 });
+                liveSns = new Set((live.items || []).filter((t) => t.status === 'running').map((t) => t.sn));
+            } catch (err) {
+                warn('读取隧道列表失败，按账本直接回收', { message: err?.message });
+            }
+            const targets = accounted.filter((e) => liveSns.size === 0 || liveSns.has(e.sn));
+            log('孤儿隧道回收：候选', {
+                accounted: accounted.length,
+                stillRunning: targets.length,
+                sns: targets.map((e) => e.sn).join(',') || '(none)'
+            });
+            const reaped = [];
+            const failed = [];
+            for (const e of targets) {
+                try {
+                    await releaseTunnel(client, e.sn);
+                    journal.remove(e.sn);
+                    reaped.push(e.sn);
+                } catch (err) {
+                    failed.push({ sn: e.sn, message: String(err?.message || err).split('\n')[0] });
+                }
+            }
+            // 账上但不属于 targets 的（服务端已不在运行）也一并销账，避免越积越多
+            const stale = accounted.filter((e) => !targets.some((t) => t.sn === e.sn)).map((e) => e.sn);
+            if (stale.length) journal.removeMany(stale);
+            log('孤儿隧道回收完成', { reaped: reaped.length, failed: failed.length, clearedStale: stale.length });
+        }
+    }
 
     // 退出兜底：Ctrl-C / kill 时把池里的隧道都拆掉，别留给下一轮当孤儿
     let draining = false;

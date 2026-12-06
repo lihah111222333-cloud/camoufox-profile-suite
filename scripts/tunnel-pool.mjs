@@ -21,13 +21,15 @@ export class TunnelPool {
      * @param {Function} opts.releaseRemote async (sn) => void  真正 DELETE 隧道
      * @param {Set} [opts.usedSns]         设备占位集合（与 pickCandidate 共用同一份）
      * @param {number} [opts.perTunnel]   单条隧道承载的浏览器数
+     * @param {object} [opts.journal]      流水账（tunnel-journal.mjs），用于精确圈定孤儿
      */
-    constructor({ client, create, releaseRemote, usedSns, perTunnel = 4 }) {
+    constructor({ client, create, releaseRemote, usedSns, perTunnel = 4, journal = null }) {
         if (typeof create !== 'function') throw new TypeError('TunnelPool 需要 create 函数');
         if (typeof releaseRemote !== 'function') throw new TypeError('TunnelPool 需要 releaseRemote 函数');
         this.client = client;
         this.create = create;
         this.releaseRemote = releaseRemote;
+        this.journal = journal; // 建隧道登记、释放销账；异常退出留下的条目即孤儿
         this.usedSns = usedSns || new Set();
         this.perTunnel = Math.max(1, Number(perTunnel) || 1);
         this.entries = new Map(); // sn -> { dev, refs, capacity }
@@ -81,6 +83,9 @@ export class TunnelPool {
             const dev = await this.create(country, this.usedSns);
             this.entries.set(dev.sn, { dev, refs: 1, capacity: this.perTunnel });
             this.createdCount += 1;
+            if (this.journal) {
+                this.journal.add(dev.sn, { country: dev.country || null, exitIp: dev.exitIp || null, perTunnel: this.perTunnel });
+            }
             return { dev, reused: false, sticky: false };
         } finally {
             free();
@@ -96,6 +101,7 @@ export class TunnelPool {
         if (e.refs > 0) return { released: false, refs: e.refs };
         this.entries.delete(sn);
         await this.releaseRemote(sn);
+        if (this.journal) this.journal.remove(sn); // 销账：正常释放的隧道不该再被当孤儿
         this.usedSns.delete(sn); // 隧道确实删掉了，设备重新入池（Patch A）
         return { released: true };
     }
@@ -106,6 +112,7 @@ export class TunnelPool {
         this.entries.clear();
         for (const sn of sns) {
             await this.releaseRemote(sn);
+            if (this.journal) this.journal.remove(sn);
             this.usedSns.delete(sn);
         }
         return sns;

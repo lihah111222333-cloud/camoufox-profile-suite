@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 import { TunnelPool } from './tunnel-pool.mjs';
+import { createJournal } from './tunnel-journal.mjs';
 import {
     profileIdFor,
     profilePaths,
@@ -178,5 +179,72 @@ test('坏掉的 storage-state 不影响启动（当新 profile 处理）', () =>
     const got = loadProfile(id, root);
     assert.equal(got.storageState, undefined);
     assert.equal(got.existed, false);
+    fs.rmSync(root, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// tunnel-journal：孤儿只能认「本工具建的」，不能按 status=running 全删
+// ---------------------------------------------------------------------------
+
+test('journal 只在建隧道时登记、正常释放后销账', async () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pg-journal-'));
+    const journal = createJournal(root);
+    const edge = makeFakeEdge();
+    const usedSns = new Set();
+    const pool = new TunnelPool({
+        client: {}, create: edge.create, releaseRemote: edge.releaseRemote, usedSns, perTunnel: 1, journal
+    });
+
+    const a1 = await pool.acquire('VN');
+    assert.equal(journal.entries().length, 1, '建隧道即登记');
+    assert.equal(journal.entries()[0].sn, a1.dev.sn);
+
+    await pool.release(a1.dev.sn);
+    assert.equal(journal.entries().length, 0, '正常释放后销账，不留孤儿');
+
+    fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('进程异常退出留下的账本条目就是孤儿，drainAll 后清空', async () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pg-journal-crash-'));
+    const journal = createJournal(root);
+    const edge = makeFakeEdge();
+    const usedSns = new Set();
+    const pool = new TunnelPool({
+        client: {}, create: edge.create, releaseRemote: edge.releaseRemote, usedSns, perTunnel: 1, journal
+    });
+
+    const a = await pool.acquire('VN');
+    const b = await pool.acquire('VN');
+    assert.equal(journal.entries().length, 2);
+    assert.deepEqual(edge.deleted, [], '异常退出前没有任何 DELETE');
+
+    const drained = await pool.drainAll();
+    assert.equal(drained.length, 2);
+    assert.equal(journal.entries().length, 0, 'drainAll 后账本清空');
+    assert.equal(edge.deleted.length, 2);
+
+    fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('journal 是原子写：文件损坏时当空账本处理而不是抛错', () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pg-journal-bad-'));
+    const journal = createJournal(root);
+    fs.writeFileSync(journal.file, '{ broken', 'utf8');
+    assert.deepEqual(journal.entries(), [], '坏账本读成空，不炸');
+    journal.add('SN-X');
+    assert.equal(journal.entries().length, 1, '坏账本之后仍可正常写入');
+    assert.equal(JSON.parse(fs.readFileSync(journal.file, 'utf8'))['SN-X'] !== undefined, true);
+    fs.rmSync(root, { recursive: true, force: true });
+});
+
+test('removeMany 只清指定 SN', () => {
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pg-journal-many-'));
+    const journal = createJournal(root);
+    journal.add('SN-A');
+    journal.add('SN-B');
+    journal.add('SN-C');
+    assert.equal(journal.removeMany(['SN-A', 'SN-C']), 2);
+    assert.deepEqual(journal.entries().map((e) => e.sn), ['SN-B']);
     fs.rmSync(root, { recursive: true, force: true });
 });
