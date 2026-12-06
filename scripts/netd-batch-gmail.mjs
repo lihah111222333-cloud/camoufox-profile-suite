@@ -1647,6 +1647,32 @@ async function fillUsername(page, data) {
         if (!directFound) throw new ManualIntervention('username-input-hidden');
     }
 
+    // 关键：输入框「可见」≠「可提交」。2026-12-06 实测这个版本里
+    // 输入框默认可见，但「Create your own Gmail address」对应的 radio 并没有选中，
+    // 于是点 Next 原地不动——既没有 taken 提示也进不到密码页，历史上被误报成 username 卡住。
+    // 这里先确认 radio 已选中，没选中就去点那行文案把它选上。
+    const anyUsernameRadioChecked = async () => {
+        if (typeof page.evaluate !== 'function') return true; // 轻量 mock，无从判断
+        return page.evaluate(() => {
+            const radios = Array.from(document.querySelectorAll('input[name="usernameRadio"], input[type="radio"]'));
+            return radios.length === 0 || radios.some((r) => r.checked);
+        }).catch(() => true);
+    };
+    // 无条件先选「Create your own Gmail address」：三种形态都见过——
+    // ①推荐项被选中（此时填自定义输入框不生效）；②一个都没选；③已经选中自定义项。
+    // 点这一行文案对三种形态都安全（幂等），所以不再拿「输入框是否可见」当条件。
+    {
+        const ownLabel = typeof page.getByText === 'function'
+            ? firstLocator(page.getByText(/Create your own Gmail address|Tạo địa chỉ Gmail của riêng bạn|Crear tu propia dirección de Gmail|创建自己的 Gmail 地址|建立自己的 Gmail 地址/i))
+            : null;
+        if (ownLabel && (await safeCount(ownLabel)) > 0) {
+            const before = await anyUsernameRadioChecked();
+            await ownLabel.click().catch(() => {});
+            await page.waitForTimeout?.(1200);
+            log('  已选中「自定义 Gmail 地址」', { radioCheckedBefore: before, radioCheckedAfter: await anyUsernameRadioChecked() });
+        }
+    }
+
     // 实测：用户名撞车会停在原页提示「That username is taken」，需换号重试；attempt 0 必须先填入 data.username 再点 Next
     for (let attempt = 0; attempt < 5; attempt++) {
         if (attempt > 0) {
