@@ -7,14 +7,15 @@
 ```
 farm/
 ├── bin/
-│   ├── farm.mjs            CLI 入口（list / plan / validate / check-proxies / run）
+│   ├── farm.mjs            CLI 入口（list / plan / validate / check-proxies / pool-status / pool-import / pool-seed / run）
 │   └── probe.mjs           逐站探测注册页真实 URL、DOM 表单控件与 CF 挑战
 ├── core/
 │   ├── registry.js         目标注册表（25 个目标，实测选择器 + emailOtp/sms flow）
 │   ├── flow.js             声明式流程执行器 + 失败分类
-│   ├── runner.js           队列 / 并发 / 节流 / 代理故障切换 / 落库
+│   ├── runner.js           队列 / 并发 / 节流 / 代理故障切换 / 两阶段邮箱池编排 / 落库
+│   ├── email-pool.js       Stage 1 邮箱池落盘与 Stage 2 借号去重分配器
 │   ├── proxy-pool.js       出口代理健康探活、轮换与掉线冷却摘除
-│   ├── mailbox.js          catch-all 邮箱 OTP 收码适配器（IMAP / HTTP / 本地目录）
+│   ├── mailbox.js          收码适配器（账号 IMAP / 同浏览器 Webmail / HTTP / 本地目录）
 │   ├── sms.js              SMS 验证码适配器（netd-edge / sms-verification）
 │   ├── captcha.js          验证码适配器（OMO Captcha / 自定义求解回调）
 │   ├── identity.js         身份物料（姓名/生日/密码/邮箱 localpart）
@@ -49,10 +50,15 @@ node farm/bin/farm.mjs plan --targets mexc,chatgpt --count 2 --countries US,GB
 # 校验目标定义（选择器键是否都定义了）
 node farm/bin/farm.mjs validate --targets mexc,gate,chatgpt
 
+# 查看 / 导入 / 预热邮箱池（Stage 1）
+node farm/bin/farm.mjs pool-status
+node farm/bin/farm.mjs pool-import --file accounts/netd-gmail.jsonl
+node farm/bin/farm.mjs pool-seed --count 2 --countries US,GB
+
 # 干跑：打印排单与节流，不碰网络
 node farm/bin/farm.mjs run --targets mexc --count 2 --dry-run
 
-# 真跑
+# 真跑（默认优先从邮箱池借号并用同浏览器 Webmail 收码；若走自有 catch-all 域名可加 --no-email-pool）
 FARM_EMAIL_DOMAIN=your-catchall.example \
 node farm/bin/farm.mjs run \
   --targets mexc --count 3 --countries US,GB --concurrency 2 \

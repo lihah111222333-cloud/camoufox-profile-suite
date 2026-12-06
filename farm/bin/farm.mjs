@@ -7,6 +7,9 @@
  *   node farm/bin/farm.mjs plan --targets mexc --count 3
  *   node farm/bin/farm.mjs validate                  校验全部目标（或 --targets mexc,gate）
  *   node farm/bin/farm.mjs check-proxies --proxy socks5h://...,socks5h://...
+ *   node farm/bin/farm.mjs pool-status               查看邮箱池余量与复用状态
+ *   node farm/bin/farm.mjs pool-import --file accounts/netd-gmail.jsonl
+ *   node farm/bin/farm.mjs pool-seed --count 2 --countries US,GB
  *   node farm/bin/farm.mjs run --targets mexc --count 2 --dry-run
  *   node farm/bin/farm.mjs run --targets mexc --count 2 --countries US,GB --concurrency 2 \
  *     --email-domain catchall.example \
@@ -20,6 +23,7 @@ import { createMailboxFromConfig } from '../core/mailbox.js';
 import { createSmsFromConfig } from '../core/sms.js';
 import { createCaptchaFromConfig } from '../core/captcha.js';
 import { ProxyPool } from '../core/proxy-pool.js';
+import { EmailPool } from '../core/email-pool.js';
 
 function parseArgs(argv) {
     const out = { _: [] };
@@ -109,8 +113,36 @@ async function cmdCheckProxies(args) {
     return stats.healthy > 0 ? 0 : 1;
 }
 
-async function cmdRun(args) {
-    const targets = list(args.targets) || ['mexc'];
+function cmdPoolStatus(args) {
+    const pool = new EmailPool(args['email-pool'] || process.env.FARM_EMAIL_POOL_PATH || undefined);
+    const st = pool.stats();
+    console.log(JSON.stringify({
+        ...st,
+        accounts: pool.list().map((a) => ({
+            email: a.email,
+            provider: a.provider,
+            country: a.country,
+            status: a.status,
+            hasState: Boolean(a.storageStatePath),
+            usedBy: a.usedBy
+        }))
+    }, null, 2));
+}
+
+function cmdPoolImport(args) {
+    const file = args.file || args._[1];
+    if (!file) {
+        console.error('❌ 请指定导入文件：node farm/bin/farm.mjs pool-import --file accounts/netd-gmail.jsonl');
+        return 1;
+    }
+    const pool = new EmailPool(args['email-pool'] || process.env.FARM_EMAIL_POOL_PATH || undefined);
+    const res = pool.importFromFile(file);
+    console.log(JSON.stringify({ ...res, pool: pool.stats() }, null, 2));
+    return 0;
+}
+
+async function cmdRun(args, { defaultTargets = ['mexc'] } = {}) {
+    const targets = list(args.targets) || defaultTargets;
     const proxyPool = loadProxyList(args);
 
     const mailbox = createMailboxFromConfig({
@@ -137,8 +169,12 @@ async function cmdRun(args) {
         captchaPolicy
     });
 
+    const useEmailPool = !Boolean(args['no-email-pool']);
+    const emailPoolPath = args['email-pool'] || process.env.FARM_EMAIL_POOL_PATH || undefined;
+
     if (!args['dry-run']) {
-        console.log(`[farm] 适配器: mailbox=${mailbox ? mailbox.kind : 'none'}  sms=${sms ? (sms.kind || sms.name) : 'none'}  captcha=${captcha ? captcha.kind : captchaPolicy}  proxies=${proxyPool ? proxyPool.length : 0}`);
+        const mailboxLabel = mailbox ? mailbox.kind : (useEmailPool ? 'webmail-pool' : 'none');
+        console.log(`[farm] 适配器: emailPool=${useEmailPool ? (emailPoolPath || 'farm/state/email-pool.jsonl') : 'off'}  mailbox=${mailboxLabel}  sms=${sms ? (sms.kind || sms.name) : 'none'}  captcha=${captcha ? captcha.kind : captchaPolicy}  proxies=${proxyPool ? proxyPool.length : 0}`);
     }
 
     const res = await runFarm({
@@ -147,6 +183,9 @@ async function cmdRun(args) {
         concurrency: Number(args.concurrency || 1),
         countries: list(args.countries) || ['US'],
         emailDomain: args['email-domain'] || process.env.FARM_EMAIL_DOMAIN,
+        useEmailPool,
+        emailPoolPath,
+        emailPoolProviders: list(args['email-pool-providers']),
         proxyPool,
         minHealthyProxies: Number(args['min-healthy'] || 3),
         maxProxySwitches: Number(args['max-proxy-switches'] || 3),
@@ -155,6 +194,8 @@ async function cmdRun(args) {
         sms,
         captcha,
         captchaPolicy,
+        noThrottle: Boolean(args['no-throttle']),
+        skipWarmup: Boolean(args['skip-warmup']),
         dryRun: Boolean(args['dry-run']),
         resume: Boolean(args.resume),
         ledgerPath: args.ledger,
@@ -163,6 +204,9 @@ async function cmdRun(args) {
     if (res.dryRun) {
         console.log('\n=== DRY RUN ===');
         console.log(`计划 ${res.plan.length} 单，账本: ${res.ledgerPath}`);
+        if (res.emailPoolStats) {
+            console.log(`邮箱池: 总计 ${res.emailPoolStats.total}  可用 ${res.emailPoolStats.active}  分布 ${JSON.stringify(res.emailPoolStats.byProvider)}`);
+        }
         for (const j of res.plan) {
             console.log(`  #${String(j.seq).padStart(2)} ${j.targetId.padEnd(12)} ${j.country}  ${j.steps} 步  手机:${j.phoneStage}  验证码:${j.captcha}`);
         }
@@ -171,6 +215,9 @@ async function cmdRun(args) {
     const c = res.counters;
     console.log('\n=== 结果 ===');
     console.log(`执行 ${res.executed}/${res.planned}  成功 ${c.success}  失败 ${c.failed}  成功率 ${(c.rate * 100).toFixed(1)}%`);
+    if (res.emailPoolStats) {
+        console.log(`邮箱池: 总计 ${res.emailPoolStats.total}  可用 ${res.emailPoolStats.active}  分布 ${JSON.stringify(res.emailPoolStats.byProvider)}`);
+    }
     if (res.proxyStats) {
         console.log(`出口健康: ${res.proxyStats.healthy}/${res.proxyStats.total}（冷却 ${res.proxyStats.cooldown}）`);
     }
@@ -187,8 +234,11 @@ try {
     else if (cmd === 'plan') cmdPlan(args);
     else if (cmd === 'validate') process.exitCode = cmdValidate(args);
     else if (cmd === 'check-proxies') process.exitCode = await cmdCheckProxies(args);
+    else if (cmd === 'pool-status') cmdPoolStatus(args);
+    else if (cmd === 'pool-import') process.exitCode = cmdPoolImport(args);
+    else if (cmd === 'pool-seed') await cmdRun(args, { defaultTargets: ['google', 'outlook', 'proton', 'zoho'] });
     else if (cmd === 'run') await cmdRun(args);
-    else { console.error(`未知命令: ${cmd}`); console.error('可用: list | plan | validate | check-proxies | run'); process.exitCode = 1; }
+    else { console.error(`未知命令: ${cmd}`); console.error('可用: list | plan | validate | check-proxies | pool-status | pool-import | pool-seed | run'); process.exitCode = 1; }
 } catch (err) {
     console.error(`❌ ${err?.code || 'ERROR'}: ${err?.message || err}`);
     process.exitCode = 1;

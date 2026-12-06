@@ -129,7 +129,7 @@ export class FlowRunner {
                     throw new FarmError(FAILURE.SELECTOR_MISS, `找不到输入框: ${step.to}`);
                 }
                 const text = this.render(step.value);
-                await this.typeInto(found.el, text);
+                await this.typeInto(found.el, text, { sel: found.sel, key: step.to });
                 return;
             }
             case 'check': {
@@ -139,7 +139,9 @@ export class FlowRunner {
                     throw new FarmError(FAILURE.SELECTOR_MISS, `找不到勾选框: ${step.to}`);
                 }
                 try { await found.el.check({ timeout: 4000 }); }
-                catch { try { await found.el.click(); } catch { /* 已是选中态 */ } }
+                catch {
+                    try { await this.clickEl(found.el, { sel: found.sel, key: step.to }); } catch { /* 已是选中态 */ }
+                }
                 return;
             }
             case 'click': {
@@ -148,7 +150,7 @@ export class FlowRunner {
                     if (step.optional) return;
                     throw new FarmError(FAILURE.SELECTOR_MISS, `找不到按钮: ${step.to}`);
                 }
-                await this.clickEl(found.el);
+                await this.clickEl(found.el, { sel: found.sel, key: step.to });
                 return;
             }
             case 'captcha':
@@ -185,25 +187,63 @@ export class FlowRunner {
         }
     }
 
-    // ───────────── 原子动作 ─────────────
+    // ───────────── 原子动作（带 React/SPA DOM 重渲染自动重定位） ─────────────
 
-    async typeInto(el, text) {
-        const human = this.deps.human;
-        if (human?.humanType) {
-            try { await human.humanType(this.page, el, text, { minDelay: 45, maxDelay: 140 }); return; }
-            catch { /* 退回原生 */ }
+    async _reacquire(sel, key) {
+        if (sel && typeof this.page?.waitForSelector === 'function') {
+            try {
+                const fresh = await this.page.waitForSelector(sel, { state: 'visible', timeout: 5000 });
+                if (fresh) return fresh;
+            } catch { /* 退回全候选查找 */ }
         }
-        try { await el.fill(text); }
-        catch { await el.type(text, { delay: 60 }); }
+        if (key) {
+            const hit = await this.find(key, { timeout: 6000 });
+            if (hit?.el) return hit.el;
+        }
+        return null;
     }
 
-    async clickEl(el) {
+    async typeInto(el, text, { sel = null, key = null } = {}) {
+        const human = this.deps.human;
+        if (human?.humanType) {
+            try {
+                const ok = await human.humanType(this.page, el, text, { minDelay: 45, maxDelay: 140 });
+                if (ok !== false) return;
+            } catch { /* 退回重定位原生输入 */ }
+        }
+
+        // SPA 输入框常在 focus/clear 瞬间被 React 重建导致旧 ElementHandle 脱钩；优先用 locator 或重查句柄
+        if (sel && typeof this.page?.locator === 'function') {
+            try {
+                const loc = this.page.locator(sel).first();
+                await loc.fill(text, { timeout: 8000 });
+                return;
+            } catch { /* 退回重新获取句柄 */ }
+        }
+
+        const fresh = (await this._reacquire(sel, key)) || el;
+        try { await fresh.fill(text); }
+        catch { await fresh.type(text, { delay: 60 }); }
+    }
+
+    async clickEl(el, { sel = null, key = null } = {}) {
         const human = this.deps.human;
         if (human?.humanClick) {
-            try { await human.humanClick(this.page, el); return; }
-            catch { /* 退回原生 */ }
+            try {
+                const ok = await human.humanClick(this.page, el);
+                if (ok !== false) return;
+            } catch { /* 退回重定位原生点击 */ }
         }
-        try { await el.click({ timeout: 8000 }); } catch { try { await el.evaluate((n) => n.click()); } catch { /* noop */ } }
+
+        if (sel && typeof this.page?.locator === 'function') {
+            try {
+                await this.page.locator(sel).first().click({ timeout: 8000 });
+                return;
+            } catch { /* 退回句柄点击 */ }
+        }
+
+        const fresh = (await this._reacquire(sel, key)) || el;
+        try { await fresh.click({ timeout: 8000 }); } catch { try { await fresh.evaluate((n) => n.click()); } catch { /* noop */ } }
     }
 
     /** 验证码：inject（外部解题）| wait（等扩展/人工解完）| skip */
@@ -248,23 +288,24 @@ export class FlowRunner {
         let succeeded = false;
         try {
             this.vars.phone = lease.msisdn;
-            await this.typeInto(phoneEl.el, this.vars.phone);
+            await this.typeInto(phoneEl.el, this.vars.phone, { sel: phoneEl.sel, key: phoneKey });
             const sendKey = step.sendTrigger || 'submitButton';
             const submit = await this.find(sendKey, { timeout: 6000 });
-            if (submit) await this.clickEl(submit.el);
+            if (submit) await this.clickEl(submit.el, { sel: submit.sel, key: sendKey });
 
             const code = await sms.waitCode({ lease, timeoutMs: step.timeout || 180000 });
             if (!code) throw new FarmError(FAILURE.SMS_TIMEOUT, '未收到短信验证码');
             this.vars.code = code;
 
-            const codeEl = await this.find(step.codeTo || 'codeInput', { timeout: 20000 });
+            const codeKey = step.codeTo || 'codeInput';
+            const codeEl = await this.find(codeKey, { timeout: 20000 });
             if (!codeEl) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到验证码输入框');
-            await this.typeInto(codeEl.el, code);
+            await this.typeInto(codeEl.el, code, { sel: codeEl.sel, key: codeKey });
 
             if (step.submit !== false) {
                 const confirmKey = typeof step.submit === 'string' ? step.submit : 'submitButton';
                 const confirmBtn = await this.find(confirmKey, { timeout: 6000 });
-                if (confirmBtn) await this.clickEl(confirmBtn.el);
+                if (confirmBtn) await this.clickEl(confirmBtn.el, { sel: confirmBtn.sel, key: confirmKey });
             }
             succeeded = true;
             return lease;
@@ -281,7 +322,7 @@ export class FlowRunner {
         // 如果设置了 triggerSelector（例如需要先点「发送验证码」按钮）
         if (step.sendTrigger) {
             const trigger = await this.find(step.sendTrigger, { timeout: step.triggerTimeout || 8000 });
-            if (trigger) await this.clickEl(trigger.el);
+            if (trigger) await this.clickEl(trigger.el, { sel: trigger.sel, key: step.sendTrigger });
         }
 
         // 先等验证码输入框真正出现，避免不需要邮箱验证码或页面还没跳过来时白等邮箱
@@ -299,18 +340,21 @@ export class FlowRunner {
         const code = await mailbox.readCode({
             address: this.vars.email,
             timeoutMs: step.timeout || 120_000,
-            codePattern: step.codePattern || null
+            codePattern: step.codePattern || null,
+            page: this.page,
+            context: typeof this.page?.context === 'function' ? this.page.context() : null,
+            account: this.identity?.emailAccount || null
         });
         if (!code) {
             throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, `邮箱未收到验证码: ${this.vars.email}`);
         }
         this.vars.code = code;
-        await this.typeInto(el.el, code);
+        await this.typeInto(el.el, code, { sel: el.sel, key: codeKey });
 
         if (step.submit !== false) {
             const submitKey = typeof step.submit === 'string' ? step.submit : 'submitButton';
             const submit = await this.find(submitKey, { timeout: 6000 });
-            if (submit) await this.clickEl(submit.el);
+            if (submit) await this.clickEl(submit.el, { sel: submit.sel, key: submitKey });
         }
         return code;
     }

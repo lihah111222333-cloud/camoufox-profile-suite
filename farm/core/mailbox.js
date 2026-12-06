@@ -17,6 +17,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import tls from 'node:tls';
 import net from 'node:net';
+import { normalizeEmailProvider } from './email-pool.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -348,6 +349,132 @@ export function createDirMailbox(cfg) {
 }
 
 /**
+ * 各主流邮箱的网页收件箱入口与默认 IMAP 参数（用于 Stage 2 读验证码）
+ */
+export const WEBMAIL_CONFIG = Object.freeze({
+    google: {
+        inboxUrl: 'https://mail.google.com/mail/u/0/#inbox',
+        messageRowSelectors: ['tr.zA', '[role="row"]'],
+        imapHost: 'imap.gmail.com',
+        imapPort: 993
+    },
+    outlook: {
+        inboxUrl: 'https://outlook.live.com/mail/0/inbox',
+        messageRowSelectors: ['[role="option"]', '[data-convid]'],
+        imapHost: 'outlook.office365.com',
+        imapPort: 993
+    },
+    proton: {
+        inboxUrl: 'https://mail.proton.me/u/0/inbox',
+        messageRowSelectors: ['[data-testid="message-item:message-row"]', '.item-container'],
+        imapHost: null,
+        imapPort: null
+    },
+    zoho: {
+        inboxUrl: 'https://mail.zoho.com/zm/#mail/folder/inbox',
+        messageRowSelectors: ['.zmList', '[role="listitem"]'],
+        imapHost: 'imap.zoho.com',
+        imapPort: 993
+    }
+});
+
+/**
+ * 在同一个已登录的浏览器 context 中新开一个标签页读取 Webmail 验证码，读完关闭标签页。
+ * 适合「邮箱池账号在 Stage 1 已落盘 storageState / 同浏览器已登录」的场景，无需第三方域名。
+ */
+export async function readOtpFromWebmailTab({ context, provider, timeoutMs = 120_000, pollIntervalMs = 5000, codePattern = null, excludeCodes = null, log } = {}) {
+    if (!context || typeof context.newPage !== 'function') return null;
+    const normalizedProvider = normalizeEmailProvider(provider);
+    const cfg = WEBMAIL_CONFIG[normalizedProvider];
+    if (!cfg?.inboxUrl) return null;
+
+    const ignored = new Set(Array.isArray(excludeCodes) ? excludeCodes.map((c) => String(c).trim()) : []);
+    const acceptCode = (code) => {
+        if (!code) return null;
+        const clean = String(code).trim();
+        return clean && !ignored.has(clean) ? clean : null;
+    };
+
+    const mailPage = await context.newPage();
+    const deadline = Date.now() + timeoutMs;
+    try {
+        while (Date.now() < deadline) {
+            try {
+                await mailPage.goto(cfg.inboxUrl, { waitUntil: 'domcontentloaded', timeout: 45_000 });
+                await sleep(2500);
+                // 1) 先扫收件箱列表前几封的标题 + 预览摘要（多数 OTP 就在预览或标题里）
+                const listText = await mailPage.evaluate(() => (document.body?.innerText || '').slice(0, 6000)).catch(() => '');
+                const previewCode = acceptCode(extractEmailOtp(listText, { codePattern }));
+                if (previewCode) return previewCode;
+
+                // 2) 点开第一封未读/最新邮件正文再提取
+                for (const sel of cfg.messageRowSelectors) {
+                    const row = await mailPage.waitForSelector(sel, { state: 'visible', timeout: 2500 }).catch(() => null);
+                    if (row) {
+                        await row.click().catch(() => {});
+                        await sleep(2000);
+                        const detailText = await mailPage.evaluate(() => (document.body?.innerText || '').slice(0, 12000)).catch(() => '');
+                        const detailCode = acceptCode(extractEmailOtp(detailText, { codePattern }));
+                        if (detailCode) return detailCode;
+                        break;
+                    }
+                }
+            } catch (err) {
+                log?.(`[mailbox:webmail:${normalizedProvider}] 轮询异常: ${String(err?.message || err).slice(0, 100)}`);
+            }
+            const left = deadline - Date.now();
+            if (left <= 0) break;
+            await sleep(Math.min(pollIntervalMs, left));
+        }
+        return null;
+    } finally {
+        await mailPage.close().catch(() => {});
+    }
+}
+
+/**
+ * 邮箱池驱动的复合收码适配器：
+ *   1) 账号本身带有 IMAP 凭据时走该账号的 IMAP；
+ *   2) 否则若提供了浏览器 context（如 Stage 1 持久化下来的已登录 profile/storageState），
+ *      新开 Webmail 标签页直接读码；
+ *   3) 否则降级到 fallbackMailbox（如全局 IMAP/HTTP/Dir）。
+ */
+export function createPoolMailbox({ emailPool, fallbackMailbox = null, pollIntervalMs = 5000, log } = {}) {
+    return {
+        kind: 'email-pool',
+        async readCode({ address, timeoutMs = 120_000, codePattern = null, context = null, account = null, excludeCodes = null } = {}) {
+            const acc = account || emailPool?.get(address) || null;
+            const provider = acc ? normalizeEmailProvider(acc.provider, acc.email) : normalizeEmailProvider('', address);
+
+            if (acc?.imap?.host && acc?.imap?.user && acc?.imap?.pass) {
+                const imapBox = createImapMailbox({ ...acc.imap, pollIntervalMs, log });
+                const code = await imapBox.readCode({ address: acc.email, timeoutMs, codePattern });
+                if (code) return code;
+            }
+
+            if (context && WEBMAIL_CONFIG[provider]) {
+                const code = await readOtpFromWebmailTab({
+                    context,
+                    provider,
+                    timeoutMs,
+                    pollIntervalMs,
+                    codePattern,
+                    excludeCodes,
+                    log
+                });
+                if (code) return code;
+            }
+
+            if (fallbackMailbox?.readCode) {
+                return fallbackMailbox.readCode({ address, timeoutMs, codePattern });
+            }
+
+            return null;
+        }
+    };
+}
+
+/**
  * 从 CLI 参数或环境变量自动构造 mailbox 适配器；未配置任何后端时返回 null（保持降级语义）。
  */
 export function createMailboxFromConfig(opts = {}, env = process.env) {
@@ -385,10 +512,13 @@ export function createMailboxFromConfig(opts = {}, env = process.env) {
 }
 
 export default {
+    WEBMAIL_CONFIG,
     extractEmailOtp,
     decodeEmailPayload,
+    readOtpFromWebmailTab,
     createImapMailbox,
     createHttpMailbox,
     createDirMailbox,
+    createPoolMailbox,
     createMailboxFromConfig
 };

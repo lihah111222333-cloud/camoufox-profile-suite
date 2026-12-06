@@ -8,7 +8,8 @@ import { listTargets, resolveTarget } from '../farm/core/registry.js';
 import { validateTargets, runFarm } from '../farm/core/runner.js';
 import { FlowRunner, FAILURE } from '../farm/core/flow.js';
 import { ProxyPool, isProxyTransportError, redactProxyUrl } from '../farm/core/proxy-pool.js';
-import { extractEmailOtp, createDirMailbox, createHttpMailbox, createMailboxFromConfig } from '../farm/core/mailbox.js';
+import { extractEmailOtp, createDirMailbox, createHttpMailbox, createMailboxFromConfig, createPoolMailbox } from '../farm/core/mailbox.js';
+import { EmailPool, normalizeEmailProvider } from '../farm/core/email-pool.js';
 
 test('registry: 25 个目标全部唯一且通过选择器校验', () => {
     const targets = listTargets();
@@ -21,7 +22,7 @@ test('registry: 25 个目标全部唯一且通过选择器校验', () => {
 
 test('registry: mexc / lbank / weex / zoho / vultr / claude 使用实测 URL 与选择器，且包含 OTP 步骤', () => {
     assert.equal(resolveTarget('lbank').signupUrl, 'https://www.lbank.com/login?type=register');
-    assert.equal(resolveTarget('zoho').signupUrl, 'https://www.zoho.com/signup.html');
+    assert.equal(resolveTarget('zoho').signupUrl, 'https://www.zoho.com/mail/');
     assert.equal(resolveTarget('vultr').signupUrl, 'https://www.vultr.com/register/');
     assert.ok(resolveTarget('mexc').selectors.emailInput.includes('input#mx_sign_account_mixed_input'));
     assert.ok(resolveTarget('weex').selectors.emailInput.includes('input[name="username"]'));
@@ -134,6 +135,7 @@ test('FlowRunner & runFarm: 出口掉线自动切换代理重试，并通过 mai
             count: 1,
             countries: ['US'],
             emailDomain: 'catchall.example',
+            useEmailPool: false,
             ledgerPath,
             noThrottle: true,
             skipWarmup: true,
@@ -186,6 +188,147 @@ test('FlowRunner & runFarm: 出口掉线自动切换代理重试，并通过 mai
             () => runnerNoBox.handleEmailOtp({ codeTo: 'emailCodeInput' }),
             (err) => err.code === FAILURE.EMAIL_CODE_REQUIRED
         );
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('EmailPool 两阶段闭环: 先注册邮箱池(Stage 1)再借号注册业务站(Stage 2)并同浏览器读 Webmail OTP', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'farm-pool-'));
+    const ledgerPath = path.join(tmpDir, 'ledger.jsonl');
+    const emailPoolPath = path.join(tmpDir, 'email-pool.jsonl');
+    const order = [];
+    const typedValues = [];
+    const addedCookies = [];
+    let stage1SavedState = false;
+
+    try {
+        const fakeElement = () => ({
+            fill: async (val) => { typedValues.push(val); },
+            type: async (val) => { typedValues.push(val); },
+            click: async () => {},
+            check: async () => {}
+        });
+
+        // 即使把 mexc 排在 outlook 前面传入，runner 也必须先跑完 Stage 1(outlook) 再跑 Stage 2(mexc)
+        const res = await runFarm({
+            targets: ['mexc', 'outlook'],
+            count: 1,
+            countries: ['US'],
+            ledgerPath,
+            emailPoolPath,
+            noThrottle: true,
+            skipWarmup: true,
+            captchaPolicy: 'skip',
+            startProfile: async (profileId) => {
+                const targetId = profileId.split('-')[1];
+                order.push(targetId);
+                const statePath = path.join(tmpDir, `${profileId}.json`);
+                return {
+                    storageStatePath: statePath,
+                    saveStorageState: async () => {
+                        stage1SavedState = true;
+                        fs.writeFileSync(statePath, JSON.stringify({
+                            cookies: [{ name: 'MSAuth', value: 'tok123', domain: '.live.com', path: '/' }],
+                            origins: []
+                        }));
+                        return statePath;
+                    },
+                    getPage: async () => ({
+                        goto: async () => {},
+                        waitForSelector: async (sel) => {
+                            // Stage 1 outlook 不要求 emailOtp，模拟跳过 emailOtp 并命中 successMarker
+                            if (targetId === 'outlook' && /one-time-code|emailCode|code|otp|numeric|verification/i.test(String(sel))) return null;
+                            return fakeElement();
+                        },
+                        context: () => ({
+                            addCookies: async (cookies) => {
+                                addedCookies.push(...cookies);
+                            },
+                            newPage: async () => ({
+                                goto: async () => {},
+                                evaluate: async () => 'MEXC security verification code: 774411',
+                                waitForSelector: async () => null,
+                                close: async () => {}
+                            })
+                        })
+                    }),
+                    stop: async () => true
+                };
+            },
+            log: () => {}
+        });
+
+        assert.deepEqual(order, ['outlook', 'mexc']);
+        assert.equal(stage1SavedState, true);
+        assert.equal(addedCookies.length, 1);
+        assert.equal(addedCookies[0].name, 'MSAuth');
+        assert.equal(res.counters.success, 2);
+        assert.equal(res.counters.failed, 0);
+        assert.equal(res.emailPoolStats.total, 1);
+        assert.equal(res.emailPoolStats.byProvider.outlook, 1);
+
+        // 重读持久化后的邮箱池，确认 mexc 已记入 usedBy，且同邮箱不会重复分配给 mexc
+        const reloaded = new EmailPool(emailPoolPath);
+        const accounts = reloaded.list();
+        assert.equal(accounts.length, 1);
+        assert.ok(accounts[0].email.endsWith('@outlook.com'));
+        assert.deepEqual(accounts[0].usedBy, ['mexc']);
+        assert.equal(reloaded.acquire({ targetId: 'mexc' }), null);
+        assert.equal(reloaded.acquire({ targetId: 'weex' }).email, accounts[0].email);
+        assert.ok(typedValues.includes('774411'));
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('EmailPool 导入与 provider 归一化: 保留密码中的冒号、过滤带 error 失败行并归一化 gmail->google', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'farm-import-'));
+    const poolPath = path.join(tmpDir, 'email-pool.jsonl');
+    const srcPath = path.join(tmpDir, 'seed.txt');
+
+    try {
+        fs.writeFileSync(srcPath, [
+            '# comment',
+            JSON.stringify({ email: 'ok1@gmail.com', password: 'pw1', provider: 'gmail', country: 'us', status: 'success' }),
+            JSON.stringify({ email: 'bad@gmail.com', error: '502 Bad Gateway' }),
+            'colon@outlook.com:pass:with:colons',
+            'csv@proton.me,csvPass,protonmail,gb'
+        ].join('\n'));
+
+        const pool = new EmailPool(poolPath);
+        const res = pool.importFromFile(srcPath);
+        assert.equal(res.imported, 3);
+        assert.equal(res.skipped, 1);
+        assert.equal(pool.get('ok1@gmail.com').provider, 'google');
+        assert.equal(pool.get('colon@outlook.com').password, 'pass:with:colons');
+        assert.equal(pool.get('csv@proton.me').provider, 'proton');
+        assert.equal(pool.get('csv@proton.me').country, 'GB');
+        assert.equal(pool.get('bad@gmail.com'), null);
+        assert.equal(normalizeEmailProvider('gmail'), 'google');
+
+        // createPoolMailbox 在 provider 为 gmail 时能归一化到 google 并忽略旧验证码
+        let evalCount = 0;
+        const box = createPoolMailbox({ emailPool: pool, pollIntervalMs: 100 });
+        const code = await box.readCode({
+            address: 'ok1@gmail.com',
+            timeoutMs: 8000,
+            excludeCodes: ['111111'],
+            context: {
+                newPage: async () => ({
+                    goto: async () => {},
+                    evaluate: async () => {
+                        evalCount += 1;
+                        return evalCount === 1
+                            ? 'Old verification code: 111111'
+                            : 'New verification code: 882299';
+                    },
+                    waitForSelector: async () => null,
+                    close: async () => {}
+                })
+            }
+        });
+        assert.equal(code, '882299');
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }

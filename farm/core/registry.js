@@ -441,9 +441,11 @@ export const TARGETS = Object.freeze({
     }),
     zoho: def({
         id: 'zoho', label: 'Zoho Mail', sku: SKU.WEBMAIL, tier: 'standard',
-        signupUrl: 'https://www.zoho.com/signup.html',
+        signupUrl: 'https://www.zoho.com/mail/',
         emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         selectors: {
+            emailOptionButton: ['input#personal', 'label[for="personal"]'],
+            nameInput: ['input#fullname', 'input[name="firstname"]'],
             emailInput: ['input#email', 'input[name="email"]'],
             passwordInput: ['input#password', 'input[name="password"]'],
             phoneInput: ['input#mobile', 'input[name="r_address/1.phone"]'],
@@ -453,6 +455,8 @@ export const TARGETS = Object.freeze({
         flow: [
             { kind: 'goto', url: '$signupUrl' },
             { kind: 'click', to: 'cookieAccept', optional: true, timeout: 3000 },
+            { kind: 'click', to: 'emailOptionButton', optional: true, timeout: 4000 },
+            { kind: 'fill', to: 'nameInput', value: '$fullName', optional: true },
             { kind: 'fill', to: 'emailInput', value: '$email' },
             { kind: 'fill', to: 'passwordInput', value: '$password' },
             { kind: 'check', to: 'agreeCheckbox' },
