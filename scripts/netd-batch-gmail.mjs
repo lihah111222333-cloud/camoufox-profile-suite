@@ -254,8 +254,12 @@ async function pickCandidate(client, country, usedSns, { preferSn } = {}) {
         const preferred = items.find((it) => it.sn === preferSn);
         if (preferred) {
             usedSns.add(preferred.sn);
+            log('  命中粘性出口设备', { preferSn });
             return preferred;
         }
+        // 没有这条日志时，「粘性没生效」和「粘性生效但绑定设备不在池里」看起来完全一样
+        // （2026-12-06 实测 DNPR4PDNGRY5 不在 60 台在线候选内 → 正常回退走普通选路）
+        log('  粘性出口设备不在候选池，回退普通选路', { preferSn, candidates: items.length });
     }
     const chosen = items[0] || null;
     // 在同一个同步连续块里完成「选号 + 占位」，避免并发 worker 在 await 之间重复选到同一台设备
