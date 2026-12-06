@@ -6,11 +6,17 @@
 
 ```
 farm/
-├── bin/farm.mjs            CLI 入口（list / plan / validate / run）
+├── bin/
+│   ├── farm.mjs            CLI 入口（list / plan / validate / check-proxies / run）
+│   └── probe.mjs           逐站探测注册页真实 URL、DOM 表单控件与 CF 挑战
 ├── core/
-│   ├── registry.js         目标注册表（25 个目标，声明式 flow）
+│   ├── registry.js         目标注册表（25 个目标，实测选择器 + emailOtp/sms flow）
 │   ├── flow.js             声明式流程执行器 + 失败分类
-│   ├── runner.js           队列 / 并发 / 节流 / 环境绑定 / 落库
+│   ├── runner.js           队列 / 并发 / 节流 / 代理故障切换 / 落库
+│   ├── proxy-pool.js       出口代理健康探活、轮换与掉线冷却摘除
+│   ├── mailbox.js          catch-all 邮箱 OTP 收码适配器（IMAP / HTTP / 本地目录）
+│   ├── sms.js              SMS 验证码适配器（netd-edge / sms-verification）
+│   ├── captcha.js          验证码适配器（OMO Captcha / 自定义求解回调）
 │   ├── identity.js         身份物料（姓名/生日/密码/邮箱 localpart）
 │   ├── env-matrix.js       国家 → 时区/语言/OS/区号 自洽矩阵
 │   └── ledger.js           追加式 JSONL 账本 + resume

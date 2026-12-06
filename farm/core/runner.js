@@ -15,6 +15,7 @@ import { FlowRunner, FarmError, FAILURE, classifyError } from './flow.js';
 import { resolveTarget, listTargets, SELECTORS } from './registry.js';
 import { buildEnvSlice, parseCountryList } from './env-matrix.js';
 import { generateIdentity } from './identity.js';
+import { ProxyPool, isProxyTransportError, redactProxyUrl } from './proxy-pool.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -52,6 +53,8 @@ export function validateTargets(targetIds) {
             const keys = [];
             if (step.to) keys.push(...(Array.isArray(step.to) ? step.to : [step.to]));
             if (step.codeTo) keys.push(step.codeTo);
+            if (step.sendTrigger) keys.push(step.sendTrigger);
+            if (typeof step.submit === 'string') keys.push(step.submit);
             for (const k of keys) {
                 const custom = (t.selectors || {})[k];
                 if (!custom && !SELECTORS[k]) problems.push(`${t.id} step#${i} 未定义选择器键: ${k}`);
@@ -61,15 +64,27 @@ export function validateTargets(targetIds) {
     return problems;
 }
 
-function pickProxy(proxyPool, index) {
-    if (!Array.isArray(proxyPool) || proxyPool.length === 0) return null;
-    return proxyPool[index % proxyPool.length];
+/** 构造代理池实例：支持传入已有 ProxyPool 或字符串/对象数组 */
+function ensureProxyPool(proxyPool, { proxyProbe, proxyHealthTtlMs, proxyCooldownMs, minHealthyProxies, log }) {
+    if (!proxyPool) return null;
+    if (proxyPool instanceof ProxyPool) return proxyPool;
+    if (Array.isArray(proxyPool) && proxyPool.length > 0) {
+        return new ProxyPool({
+            proxies: proxyPool,
+            probe: proxyProbe,
+            healthCheckTtlMs: proxyHealthTtlMs,
+            cooldownMs: proxyCooldownMs,
+            minHealthy: minHealthyProxies ?? 3,
+            log
+        });
+    }
+    return null;
 }
 
 /**
- * 执行一个 job
+ * 执行一个 job（支持出口掉线自动切换代理重试）
  */
-async function runJob({ job, options, ledger, log }) {
+async function runJob({ job, options, ledger, proxyPool, log }) {
     const target = resolveTarget(job.targetId);
     const profileId = `farm-${target.id}-${job.country.toLowerCase()}-${job.seq}-${randomUUID().slice(0, 8)}`;
     const env = buildEnvSlice({ country: job.country, profileId, index: job.seq });
@@ -78,66 +93,132 @@ async function runJob({ job, options, ledger, log }) {
 
     const record = {
         profileId, targetId: target.id, sku: target.sku, country: job.country,
-        email: identity.email, status: 'pending', failureCode: null, step: null, ms: 0
+        email: identity.email, status: 'pending', failureCode: null, step: null,
+        proxy: null, exitIp: null, attempts: 0, ms: 0
     };
     const started = Date.now();
-    let manager = null;
+    const maxProxySwitches = proxyPool ? Math.max(1, Number(options.maxProxySwitches ?? 3)) : 1;
+    const triedProxyIds = new Set();
 
     try {
-        const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
-        log?.(`[${profileId}] 启动 Camoufox 环境 (${job.country})`);
-        manager = await createAndStartProfile(profileId, pickProxy(options.proxyPool, job.seq), {
-            os: env.os,
-            geoip: true,
-            humanize: true
-        });
+        for (let attempt = 1; attempt <= maxProxySwitches; attempt += 1) {
+            record.attempts = attempt;
+            let lease = null;
+            let manager = null;
 
-        const page = await manager.getPage();
-
-        // warmup：先访问无关页面，产生正常轨迹
-        if (target.warmup?.pages > 0) {
-            const { humanScroll, simulateReading } = await import('../../src/utils/human-behavior.js');
-            try {
-                await page.goto('https://example.com', { waitUntil: 'domcontentloaded', timeout: 30000 });
-                for (let i = 0; i < target.warmup.pages; i += 1) {
-                    await humanScroll(page, {}).catch(() => {});
-                    await simulateReading(page, {}).catch(() => {});
-                    await sleep(target.warmup.dwellMs[0] + Math.random() * (target.warmup.dwellMs[1] - target.warmup.dwellMs[0]));
+            if (proxyPool) {
+                lease = await proxyPool.acquire({
+                    country: job.country,
+                    excludeIds: triedProxyIds,
+                    verify: options.verifyProxy !== false
+                });
+                if (!lease) {
+                    throw new FarmError(
+                        FAILURE.NAV_FAILED,
+                        `无可用健康出口（已排除 ${triedProxyIds.size} 条，country=${job.country}）`
+                    );
                 }
-            } catch { /* warmup 失败不阻断 */ }
+                triedProxyIds.add(lease.id);
+                record.proxy = redactProxyUrl(lease.url);
+                record.exitIp = lease.exitIp || null;
+            }
+
+            let transportFailed = false;
+            try {
+                const startProfile = options.startProfile || (async (id, proxy, opts) => {
+                    const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
+                    return createAndStartProfile(id, proxy, opts);
+                });
+
+                log?.(`[${profileId}] 启动 Camoufox 环境 (${job.country}${lease ? `, exit=${lease.exitIp || redactProxyUrl(lease.url)}` : ', direct'})`);
+                // 经代理启动时必须 geoip: false，避免 Camoufox 启动期拉出口 IP 报错 Failed to get IP address
+                manager = await startProfile(profileId, lease ? lease.proxyString : null, {
+                    os: env.os,
+                    country: env.country,
+                    locale: env.locale,
+                    timezoneId: env.timezone,
+                    geoip: options.geoip ?? (lease ? false : true),
+                    humanize: true
+                });
+
+                const page = await manager.getPage();
+
+                // warmup：先访问无关页面，产生正常轨迹
+                if (target.warmup?.pages > 0 && !options.skipWarmup) {
+                    const { humanScroll, simulateReading } = await import('../../src/utils/human-behavior.js');
+                    try {
+                        await page.goto('https://example.com', { waitUntil: 'domcontentloaded', timeout: Number(options.gotoTimeoutMs || 90_000) });
+                        for (let i = 0; i < target.warmup.pages; i += 1) {
+                            await humanScroll(page, {}).catch(() => {});
+                            await simulateReading(page, {}).catch(() => {});
+                            await sleep(target.warmup.dwellMs[0] + Math.random() * (target.warmup.dwellMs[1] - target.warmup.dwellMs[0]));
+                        }
+                    } catch (warmupErr) {
+                        if (lease && isProxyTransportError(warmupErr)) {
+                            throw warmupErr;
+                        }
+                        /* 非代理掉线的 warmup 失败不阻断 */
+                    }
+                }
+
+                const human = await import('../../src/utils/human-behavior.js').catch(() => null);
+
+                // 专用 handler：Google 复用仓库已有的分步流程，不在 farm 里重写
+                const handlers = {
+                    gmail: async ({ page: p2, identity: id }) => {
+                        const { createGmailAccount } = await import('../../src/gmail/creator.js');
+                        return createGmailAccount(p2, {
+                            firstName: id.firstName,
+                            lastName: id.lastName,
+                            username: id.localpart,
+                            password: id.password,
+                            email: id.email
+                        }, { profile: manager });
+                    },
+                    ...(options.handlers || {})
+                };
+
+                const runner = new FlowRunner({
+                    page, target, env, identity,
+                    deps: {
+                        sms: options.sms,
+                        mailbox: options.mailbox,
+                        captcha: options.captcha,
+                        captchaPolicy: options.captchaPolicy,
+                        gotoTimeoutMs: options.gotoTimeoutMs,
+                        human,
+                        handlers,
+                        log
+                    }
+                });
+
+                await runner.run();
+                if (proxyPool && lease) proxyPool.reportSuccess(lease);
+                record.status = 'success';
+                record.failureCode = null;
+                record.error = undefined;
+                log?.(`[${profileId}] 成功`);
+                break;
+            } catch (err) {
+                transportFailed = Boolean(lease && isProxyTransportError(err));
+                if (proxyPool && lease) {
+                    if (transportFailed) {
+                        proxyPool.reportFailure(lease, err?.message || 'proxy_transport_error', { immediate: true });
+                    } else {
+                        proxyPool.release(lease);
+                    }
+                }
+                if (transportFailed && attempt < maxProxySwitches) {
+                    log?.(`[${profileId}] 出口掉线 (${String(err?.message || err).slice(0, 120)})，切换下一条健康出口重试 (${attempt + 1}/${maxProxySwitches})`);
+                    continue;
+                }
+                throw err;
+            } finally {
+                if (manager?.stop) {
+                    try { await manager.stop(); } catch { /* 关闭失败不影响结论 */ }
+                }
+            }
         }
-
-        const human = await import('../../src/utils/human-behavior.js').catch(() => null);
-
-        // 专用 handler：Google 复用仓库已有的分步流程，不在 farm 里重写
-        const handlers = {
-            gmail: async ({ page: p2, identity: id }) => {
-                const { createGmailAccount } = await import('../../src/gmail/creator.js');
-                return createGmailAccount(p2, {
-                    firstName: id.firstName,
-                    lastName: id.lastName,
-                    username: id.localpart,
-                    password: id.password,
-                    email: id.email
-                }, { profile: manager });
-            }
-        };
-        const runner = new FlowRunner({
-            page, target, env, identity,
-            deps: {
-                sms: options.sms,
-                mailbox: options.mailbox,
-                captcha: options.captcha,
-                captchaPolicy: options.captchaPolicy,
-                human,
-                handlers,
-                log
-            }
-        });
-
-        await runner.run();
-        record.status = 'success';
-        log?.(`[${profileId}] 成功`);
     } catch (err) {
         record.status = 'failed';
         record.failureCode = classifyError(err);
@@ -147,9 +228,6 @@ async function runJob({ job, options, ledger, log }) {
         record.ms = Date.now() - started;
         record.profileId = profileId;
         ledger.append(record);
-        if (manager?.stop) {
-            try { await manager.stop(); } catch { /* 关闭失败不影响结论 */ }
-        }
     }
     return record;
 }
@@ -197,6 +275,18 @@ export async function runFarm(options = {}) {
         return { dryRun: true, plan, ledgerPath, counters: ledger.counters() };
     }
 
+    const pool = ensureProxyPool(proxyPool, {
+        proxyProbe: options.proxyProbe,
+        proxyHealthTtlMs: options.proxyHealthTtlMs,
+        proxyCooldownMs: options.proxyCooldownMs,
+        minHealthyProxies: options.minHealthyProxies,
+        log
+    });
+    if (pool && options.preflightProxies !== false) {
+        const st = await pool.checkAll({ concurrency: Math.min(4, Math.max(1, pool.size())) });
+        log?.(`[proxy-pool] 启动探活完成: 健康 ${st.healthy}/${st.total}，冷却 ${st.cooldown}`);
+    }
+
     const queue = [...plan];
     const results = [];
 
@@ -207,10 +297,16 @@ export async function runFarm(options = {}) {
             if (!job) return;
             try {
                 const target = resolveTarget(job.targetId);
-                const res = await runJob({ job, options: { ...options, emailDomain, proxyPool }, ledger, log });
+                const res = await runJob({
+                    job,
+                    options: { ...options, emailDomain, proxyPool },
+                    ledger,
+                    proxyPool: pool,
+                    log
+                });
                 results.push(res);
                 // 节流：按 target 的最小间隔
-                const gap = target.limits.minIntervalMs;
+                const gap = options.noThrottle ? 0 : target.limits.minIntervalMs;
                 if (gap > 0 && queue.length > 0) {
                     log?.(`  节流 ${Math.round(gap / 1000)}s（${target.id}）`);
                     await sleep(gap);
@@ -229,6 +325,7 @@ export async function runFarm(options = {}) {
         planned: plan.length,
         executed: results.length,
         counters: ledger.counters(),
+        proxyStats: pool ? pool.stats() : null,
         results,
         ledgerPath
     };

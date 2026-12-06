@@ -74,6 +74,7 @@ export class FlowRunner {
         this.vars = {
             email: identity.email,
             password: identity.password,
+            username: identity.localpart,
             firstName: identity.firstName,
             lastName: identity.lastName,
             fullName: identity.fullName,
@@ -116,7 +117,9 @@ export class FlowRunner {
         switch (kind) {
             case 'goto': {
                 const url = this.render(step.url || this.target.signupUrl);
-                await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: step.timeout || 60000 });
+                // 手机蜂窝出口首包较慢，默认 120s（避免 30-60s 误报超时）
+                const gotoTimeout = Number(step.timeout || this.deps.gotoTimeoutMs || 120_000);
+                await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: gotoTimeout });
                 return;
             }
             case 'fill': {
@@ -206,7 +209,10 @@ export class FlowRunner {
     /** 验证码：inject（外部解题）| wait（等扩展/人工解完）| skip */
     async handleCaptcha(step) {
         const policy = this.deps.captchaPolicy || 'wait';
-        if (policy === 'skip' || this.target.captcha === 'none') return;
+        if (policy === 'skip') return;
+        // 即使 target.captcha === 'none'，若页面真的弹出了 CF/Turnstile 挑战，依然按策略检测
+        const initiallyPresent = await this.find('captchaFrames', { timeout: 1200 });
+        if (!initiallyPresent && this.target.captcha === 'none') return;
 
         if (policy === 'inject' && this.deps.captcha?.solve) {
             await this.deps.captcha.solve({ page: this.page, kind: this.target.captcha });
@@ -225,40 +231,87 @@ export class FlowRunner {
         throw new FarmError(FAILURE.CAPTCHA_BLOCKED, `验证码未清除（${this.target.captcha}）`);
     }
 
-    /** 取号 → 填号 → 等码 → 填码 */
+    /** 取号 → 填号 → 等码 → 填码（保证 release 被调用，避免号池泄漏） */
     async handleSms(step) {
+        const phoneKey = step.to || 'phoneInput';
+        const phoneEl = await this.find(phoneKey, { timeout: step.waitInputMs || (step.optional ? 8000 : 15000) });
+        if (!phoneEl) {
+            if (step.optional) return null;
+            throw new FarmError(FAILURE.SELECTOR_MISS, `找不到手机号输入框: ${phoneKey}`);
+        }
+
         const sms = this.deps.sms;
         if (!sms?.acquire) throw new FarmError(FAILURE.SMS_UNAVAILABLE, '未注入 sms 适配器');
         const lease = await sms.acquire({ target: this.target.id, country: this.env.country });
         if (!lease?.msisdn) throw new FarmError(FAILURE.SMS_UNAVAILABLE, '号码池未返回号码');
-        this.vars.phone = lease.msisdn;
 
-        const found = await this.find(step.to, { timeout: 15000 });
-        if (!found) throw new FarmError(FAILURE.SELECTOR_MISS, `找不到手机号输入框: ${step.to}`);
-        await this.typeInto(found.el, this.vars.phone);
-        const submit = await this.find('submitButton', { timeout: 6000 });
-        if (submit) await this.clickEl(submit.el);
+        let succeeded = false;
+        try {
+            this.vars.phone = lease.msisdn;
+            await this.typeInto(phoneEl.el, this.vars.phone);
+            const sendKey = step.sendTrigger || 'submitButton';
+            const submit = await this.find(sendKey, { timeout: 6000 });
+            if (submit) await this.clickEl(submit.el);
 
-        const code = await sms.waitCode({ lease, timeoutMs: step.timeout || 180000 });
-        if (!code) throw new FarmError(FAILURE.SMS_TIMEOUT, '未收到短信验证码');
-        this.vars.code = code;
+            const code = await sms.waitCode({ lease, timeoutMs: step.timeout || 180000 });
+            if (!code) throw new FarmError(FAILURE.SMS_TIMEOUT, '未收到短信验证码');
+            this.vars.code = code;
 
-        const codeEl = await this.find(step.codeTo || 'codeInput', { timeout: 20000 });
-        if (!codeEl) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到验证码输入框');
-        await this.typeInto(codeEl.el, code);
-        return lease;
+            const codeEl = await this.find(step.codeTo || 'codeInput', { timeout: 20000 });
+            if (!codeEl) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到验证码输入框');
+            await this.typeInto(codeEl.el, code);
+
+            if (step.submit !== false) {
+                const confirmKey = typeof step.submit === 'string' ? step.submit : 'submitButton';
+                const confirmBtn = await this.find(confirmKey, { timeout: 6000 });
+                if (confirmBtn) await this.clickEl(confirmBtn.el);
+            }
+            succeeded = true;
+            return lease;
+        } finally {
+            if (typeof sms.release === 'function') {
+                await sms.release(lease, { ok: succeeded }).catch(() => {});
+            }
+        }
     }
 
-    /** 从邮箱读验证码 */
+    /** 从邮箱读验证码并填码（支持先检测输入框是否出现、填完后自动点击确认按钮） */
     async handleEmailOtp(step) {
+        const codeKey = step.codeTo || 'emailCodeInput';
+        // 如果设置了 triggerSelector（例如需要先点「发送验证码」按钮）
+        if (step.sendTrigger) {
+            const trigger = await this.find(step.sendTrigger, { timeout: step.triggerTimeout || 8000 });
+            if (trigger) await this.clickEl(trigger.el);
+        }
+
+        // 先等验证码输入框真正出现，避免不需要邮箱验证码或页面还没跳过来时白等邮箱
+        const codeWaitMs = step.waitInputMs || (step.optional ? 10_000 : 25_000);
+        const el = await this.find(codeKey, { timeout: codeWaitMs });
+        if (!el) {
+            if (step.optional) return null;
+            throw new FarmError(FAILURE.SELECTOR_MISS, `找不到邮箱验证码输入框: ${codeKey}`);
+        }
+
         const mailbox = this.deps.mailbox;
-        if (!mailbox?.readCode) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '未注入 mailbox 适配器');
-        const code = await mailbox.readCode({ address: this.vars.email, timeoutMs: step.timeout || 120000 });
-        if (!code) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '邮箱未收到验证码');
+        if (!mailbox?.readCode) {
+            throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '未注入 mailbox 适配器');
+        }
+        const code = await mailbox.readCode({
+            address: this.vars.email,
+            timeoutMs: step.timeout || 120_000,
+            codePattern: step.codePattern || null
+        });
+        if (!code) {
+            throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, `邮箱未收到验证码: ${this.vars.email}`);
+        }
         this.vars.code = code;
-        const el = await this.find(step.codeTo || 'emailCodeInput', { timeout: 20000 });
-        if (!el) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到邮箱验证码输入框');
         await this.typeInto(el.el, code);
+
+        if (step.submit !== false) {
+            const submitKey = typeof step.submit === 'string' ? step.submit : 'submitButton';
+            const submit = await this.find(submitKey, { timeout: 6000 });
+            if (submit) await this.clickEl(submit.el);
+        }
         return code;
     }
 }
