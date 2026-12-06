@@ -64,10 +64,23 @@ export class TunnelPool {
             }
         }
 
-        // 2) 复用还有余量的现有隧道
+        // 2) 复用还有余量的现有隧道。
+        // 2026-12-06 实测出现过 capacity=5 却挂到 6 个 worker 的超订，
+        // 这里加一条不变量日志：下次再现时能直接看到每次 acquire 前后的 refs。
         const reusable = this._findReusable(country);
         if (reusable) {
+            const before = reusable.refs;
             reusable.refs += 1;
+            if (reusable.refs > reusable.capacity) {
+                console.log(JSON.stringify({
+                    t: new Date().toISOString(),
+                    warn: 'perTunnel 超订',
+                    sn: reusable.dev.sn,
+                    before,
+                    after: reusable.refs,
+                    capacity: reusable.capacity
+                }));
+            }
             return { dev: reusable.dev, reused: true, sticky: false };
         }
 

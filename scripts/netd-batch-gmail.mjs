@@ -1079,9 +1079,54 @@ async function gotoSignup(page, locale = 'en-US') {
 async function fillName(page, data) {
     const ok = await waitForAny(page, ['input[name="firstName"]', 'input[name="lastName"]']);
     if (!ok) throw new ManualIntervention('name');
-    await fillIfPresent(page, ['input[name="firstName"]'], data.firstName);
-    await fillIfPresent(page, ['input[name="lastName"]'], data.lastName);
+
+    // 姓名页和生日页一样会被整页重渲染抹掉内容（2026-12-06 实测 t8b 三个 worker
+    // 全部停在姓名页、两个输入框都是空的，而旧代码填完就点 Next，于是空点、下游误报 birthday）。
+    // 所以这里同样要做「回填 + 回读校验」。
+    const readNameValues = async () => {
+        if (typeof page.evaluate !== 'function') return null;
+        return page.evaluate(() => {
+            const val = (sel) => {
+                const el = document.querySelector(sel);
+                return el ? String(el.value || '') : '';
+            };
+            return { first: val('input[name="firstName"]'), last: val('input[name="lastName"]') };
+        }).catch(() => null);
+    };
+
+    let vals = null;
+    for (let round = 1; round <= 3; round++) {
+        await fillIfPresent(page, ['input[name="firstName"]'], data.firstName);
+        await fillIfPresent(page, ['input[name="lastName"]'], data.lastName);
+        vals = await readNameValues();
+        if (vals === null) break; // 轻量 mock：拨不到回读能力，按填入成功处理
+        const firstOk = vals.first.trim() === String(data.firstName).trim();
+        const lastOk = !vals.last.trim() || vals.last.trim() === String(data.lastName).trim();
+        if (firstOk && lastOk) break;
+        warn('  姓名页字段被重渲染抹掉，重填一轮', { round, first: vals.first, last: vals.last });
+        await page.waitForTimeout?.(600);
+    }
+    if (vals && !vals.first.trim()) {
+        throw new ManualIntervention('name-fields-empty');
+    }
+
     // 点不中必须当场点名报错：静默失败会让下游 fillBirthdayGender 等不到输入框
+    if (!(await clickNext(page, { selectors: ['#collectNameNext button', '#collectNameNext [role="button"]'] }))) {
+        throw new ManualIntervention('name-next');
+    }
+
+    // 等真实视图切换：生日页控件出现，或 URL 已经离开 /signup/name
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+        const curUrl = typeof page.url === 'function' ? String(page.url() || '') : '';
+        const leftName = !/\/signup\/name(?![a-z])/i.test(curUrl);
+        const birthdayReady = typeof page.locator === 'function'
+            ? (await safeCount(firstLocator(page.locator('input[name="day"], input#day')))) > 0
+            : false;
+        if (leftName || birthdayReady) return;
+        await sleep(500);
+    }
+    warn('  姓名页点完 Next 未离开，重试一次');
     if (!(await clickNext(page, { selectors: ['#collectNameNext button', '#collectNameNext [role="button"]'] }))) {
         throw new ManualIntervention('name-next');
     }
@@ -1662,6 +1707,23 @@ async function fillUsername(page, data) {
             return radios.length === 0 || radios.some((r) => r.checked);
         }).catch(() => true);
     };
+    // 决定性一步：直接把「最后一个 usernameRadio」选上。
+    // 之前只判断「有没有 radio 被选中」，可被选中的往往是推荐项，此时填自定义输入框无效、
+    // 点 Next 静默不动（2026-12-06 十并发实测 6/10 挂在这里）。自定义项在列表最后一位，
+    // 位置判据与语言无关。
+    const ensureCustomRadio = async () => {
+        if (typeof page.evaluate !== 'function') return true;
+        return page.evaluate(() => {
+            const radios = Array.from(document.querySelectorAll('input[name="usernameRadio"], input[type="radio"]'));
+            if (!radios.length) return true;
+            const radio = radios[radios.length - 1];
+            if (!radio.checked) radio.click();
+            return Boolean(radio.checked);
+        }).catch(() => true);
+    };
+    const customRadioOk = await ensureCustomRadio();
+    log('  自定义 Gmail 地址项选中状态', { ok: customRadioOk });
+
     // 无条件先选「Create your own Gmail address」：三种形态都见过——
     // ①推荐项被选中（此时填自定义输入框不生效）；②一个都没选；③已经选中自定义项。
     // 点这一行文案对三种形态都安全（幂等），所以不再拿「输入框是否可见」当条件。
