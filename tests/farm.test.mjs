@@ -25,6 +25,8 @@ test('registry: mexc / lbank / weex / zoho / vultr / claude 使用实测 URL 与
     assert.equal(resolveTarget('vultr').signupUrl, 'https://www.vultr.com/register/');
     assert.ok(resolveTarget('mexc').selectors.emailInput.includes('input#mx_sign_account_mixed_input'));
     assert.ok(resolveTarget('weex').selectors.emailInput.includes('input[name="username"]'));
+    assert.ok(resolveTarget('gemini_ex').selectors.emailInput.includes('[data-testid="emailAddressInput"]'));
+    assert.ok(resolveTarget('kucoin').selectors.submitButton.includes('button:has-text("Unlock Your Bonus Now")'));
 
     const withEmailOtp = listTargets().filter((t) => t.flow.some((s) => s.kind === 'emailOtp'));
     const withSms = listTargets().filter((t) => t.flow.some((s) => s.kind === 'sms'));
@@ -58,6 +60,9 @@ test('ProxyPool: 健康检查、掉线冷却摘除、最小出口阈值与密钥
     assert.equal(stats.cooldown, 1);
     assert.equal(stats.belowMinimum, true);
     assert.equal(redactProxyUrl('http://user:secret@1.1.1.1:8080'), 'http://user:***@1.1.1.1:8080');
+    const plusPool = new ProxyPool({ proxies: ['socks5h://scanner+ABC123:pw@127.0.0.1:11001'] });
+    assert.equal(plusPool.slots[0].entry.id, 'scanner+ABC123@127.0.0.1:11001');
+    assert.equal(plusPool.slots[0].entry.browserUrl, 'socks5://scanner+ABC123:pw@127.0.0.1:11001');
 
     const lease1 = await pool.acquire({ verify: false });
     assert.ok(['203.0.113.2', '203.0.113.3'].includes(lease1.exitIp));

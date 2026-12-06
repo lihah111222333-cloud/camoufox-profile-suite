@@ -33,6 +33,11 @@ export function toBrowserProxyUrl(url) {
     return String(url).replace(/^socks5h:\/\//i, 'socks5://');
 }
 
+/** 仅对 URL userinfo 中会破坏 authority 解析的字符做转义，保留 `+`（如 scanner+SN） */
+function encodeUserinfoPart(value) {
+    return encodeURIComponent(String(value ?? '')).replace(/%2B/gi, '+');
+}
+
 export function normalizeProxyEntry(raw, index = 0) {
     if (!raw) return null;
     if (typeof raw === 'object') {
@@ -42,11 +47,11 @@ export function normalizeProxyEntry(raw, index = 0) {
         const type = String(raw.type || raw.kind || raw.protocol || 'http').toLowerCase();
         const username = raw.username || '';
         const password = raw.password || '';
-        const auth = username ? `${encodeURIComponent(username)}:${encodeURIComponent(password)}@` : '';
+        const auth = username ? `${encodeUserinfoPart(username)}:${encodeUserinfoPart(password)}@` : '';
         const hostFmt = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
         const url = raw.url || raw.entry || `${type}://${auth}${hostFmt}:${port}`;
         return {
-            id: raw.id || raw.sn || `proxy-${index}`,
+            id: raw.id || raw.sn || (username ? `${username}@${host}:${port}` : `proxy-${index}-${host}:${port}`),
             url,
             browserUrl: toBrowserProxyUrl(url),
             type: type === 'socks5h' ? 'socks5' : type,
@@ -64,11 +69,11 @@ export function normalizeProxyEntry(raw, index = 0) {
     if (!parsed) return null;
     const rawType = String(parsed.type || 'http').toLowerCase();
     const auth = parsed.username
-        ? `${encodeURIComponent(parsed.username)}:${encodeURIComponent(parsed.password || '')}@`
+        ? `${encodeUserinfoPart(parsed.username)}:${encodeUserinfoPart(parsed.password || '')}@`
         : '';
     const url = `${rawType}://${auth}${parsed.ip}:${parsed.port}`;
     return {
-        id: `proxy-${index}-${parsed.ip}:${parsed.port}`,
+        id: parsed.username ? `${parsed.username}@${parsed.ip}:${parsed.port}` : `proxy-${index}-${parsed.ip}:${parsed.port}`,
         url,
         browserUrl: toBrowserProxyUrl(url),
         type: rawType === 'socks5h' ? 'socks5' : rawType,
@@ -116,7 +121,7 @@ export async function probeProxyWithCurl(entry, {
             const httpCode = Number(lines.pop() || 0);
             const body = lines.join('\n').trim();
             if (httpCode >= 200 && httpCode < 400) {
-                const ipMatch = body.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/) || body.match(/ip=([^\s]+)/);
+                const ipMatch = body.match(/^ip=([^\s]+)/m) || body.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
                 return {
                     ok: true,
                     httpCode,

@@ -236,9 +236,9 @@ export const TARGETS = Object.freeze({
         id: 'perplexity', label: 'Perplexity', sku: SKU.AI, tier: 'standard',
         signupUrl: 'https://www.perplexity.ai/',
         captcha: 'cloudflare-turnstile',
-        probeStatus: 'cf_challenge',
+        probeStatus: 'verified',
         selectors: {
-            emailOptionButton: ['button:has-text("Sign up")', 'button:has-text("Continue with email")', 'button:has-text("Sign in")'],
+            emailOptionButton: ['button:has-text("Sign In")', 'button:has-text("Sign up")', 'button:has-text("Continue with email")'],
             emailInput: ['input[type="email"]', 'input[placeholder*="email" i]']
         },
         flow: PASSWORDLESS_EMAIL_OTP
@@ -260,13 +260,14 @@ export const TARGETS = Object.freeze({
         id: 'gate', label: 'Gate.com', sku: SKU.EXCHANGE, tier: 'tier2',
         signupUrl: 'https://www.gate.com/signup',
         phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'recaptcha-v2',
-        probeStatus: 'spa_gated',
+        probeStatus: 'verified',
         selectors: {
-            emailOptionButton: ['input[type="radio"][value*="email" i]', 'button:has-text("Email")', '[role="tab"]:has-text("Email")'],
+            emailOptionButton: ['button:has-text("Create Account")', 'input[type="radio"][value*="email" i]', 'button:has-text("Email")', '[role="tab"]:has-text("Email")'],
             emailInput: ['input[name="email"]', 'input[type="email"]', 'input[placeholder*="Email" i]']
         },
         flow: [
             { kind: 'goto', url: '$signupUrl' },
+            { kind: 'check', to: 'agreeCheckbox', optional: true },
             { kind: 'click', to: 'emailOptionButton', optional: true, timeout: 6000 },
             { kind: 'fill', to: 'emailInput', value: '$email' },
             { kind: 'fill', to: 'passwordInput', value: '$password', optional: true },
@@ -281,14 +282,14 @@ export const TARGETS = Object.freeze({
         id: 'kucoin', label: 'KuCoin', sku: SKU.EXCHANGE, tier: 'tier2',
         signupUrl: 'https://www.kucoin.com/ucenter/signup',
         phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'recaptcha-v2',
-        probeStatus: 'geo_or_proxy_gated',
+        probeStatus: 'verified',
         selectors: {
-            emailOptionButton: ['[role="tab"]:has-text("Email")', 'button:has-text("Email")'],
-            emailInput: ['input[name="email"]', 'input#email', 'input[type="text"]']
+            emailInput: ['input[placeholder*="Email/Phone" i]', 'input[name="email"]', 'input#email', 'input[type="text"]'],
+            agreeCheckbox: ['input[type="checkbox"]'],
+            submitButton: ['button:has-text("Unlock Your Bonus Now")', 'button:has-text("Sign Up")', 'button:has-text("Continue")', 'button[type="submit"]']
         },
         flow: [
             { kind: 'goto', url: '$signupUrl' },
-            { kind: 'click', to: 'emailOptionButton', optional: true, timeout: 5000 },
             { kind: 'fill', to: 'emailInput', value: '$email' },
             { kind: 'check', to: 'agreeCheckbox', optional: true },
             { kind: 'captcha', optional: true },
@@ -324,9 +325,14 @@ export const TARGETS = Object.freeze({
         id: 'gemini_ex', label: 'Gemini Exchange', sku: SKU.EXCHANGE, tier: 'tier1',
         signupUrl: 'https://exchange.gemini.com/register',
         phoneStage: PHONE_STAGE.KYC, captcha: 'cloudflare-turnstile',
-        probeStatus: 'spa_gated',
+        probeStatus: 'verified',
         limits: { perEnvPerDay: 1, perIpPerDay: 2, minIntervalMs: 15 * 60_000 },
-        flow: EMAIL_PASS_OTP
+        selectors: {
+            cookieAccept: ['[data-testid="cookie-accept-all"]', 'button:has-text("Accept all")'],
+            emailInput: ['[data-testid="emailAddressInput"]', 'input[name="email"]'],
+            submitButton: ['[data-testid="submitRegistration"]', 'button[type="submit"]']
+        },
+        flow: EMAIL_FIRST_THEN_OTP
     }),
     okx: def({
         id: 'okx', label: 'OKX', sku: SKU.EXCHANGE, tier: 'tier1',
