@@ -96,3 +96,7 @@ farm/.cache/
 
 # Runtime account output (SIM numbers / proxy creds)
 accounts/
+
+# 服务器接入资料（含 SSH 私钥），只放本地，绝不入库
+服务器/
+

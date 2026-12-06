@@ -69,6 +69,10 @@ async function cmdRun(args) {
         countries: list(args.countries) || ['US'],
         emailDomain: args['email-domain'] || process.env.FARM_EMAIL_DOMAIN,
         proxyPool: list(args.proxy),
+        // --sms netd：把 netd-edge（deb CLI 同一套 HTTP 接口）接成 farm 的号码池
+        sms: (args.sms === 'netd' || process.env.FARM_SMS === 'netd')
+            ? (await import('../core/adapters/netd-sms.mjs')).createNetdSmsAdapter()
+            : undefined,
         dryRun: Boolean(args['dry-run']),
         resume: Boolean(args.resume),
         ledgerPath: args.ledger,
