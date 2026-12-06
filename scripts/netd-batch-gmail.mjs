@@ -296,11 +296,40 @@ async function verifyProxy(egress, { retries = 12, intervalMs = 5000 } = {}) {
     return null;
 }
 
+/** edge 侧 5xx / 连不上属瞬时抖动，值得等一会儿重试；4xx 是确定性错误，不该空转。 */
+function isTransientEdgeError(err) {
+    const status = Number(err?.status || err?.httpStatus || 0);
+    if (status >= 500 && status <= 599) return true;
+    return err?.code === 'edge_unreachable';
+}
+
+/** 瞬时错误的退避毫秒数；非瞬时返回 0（不等待，直接换下一台/抛错）。 */
+function transientBackoffMs(err, attempt) {
+    if (!isTransientEdgeError(err)) return 0;
+    return Math.min(2000 * (attempt + 1), 8000);
+}
+
 async function allocateProxy(client, country, usedSns) {
     const maxAttempts = Number(process.env.EDGE_PROXY_MAX_DEVICES) || 8;
     let lastErr = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const cand = await pickCandidate(client, country, usedSns);
+        // 拉候选也必须容错：这一句原先在 try 之外，edge 偶发 502 时会直接抛穿
+        // 整个 allocateProxy，几个并发 worker 会同时扑空（2026-12-06 实测：
+        // 一次 502 窗口打掉了整轮 4 个账号，tunnelsCreated=0）。
+        let cand = null;
+        try {
+            cand = await pickCandidate(client, country, usedSns);
+        } catch (err) {
+            lastErr = err;
+            const wait = transientBackoffMs(err, attempt);
+            warn(`  拉取候选设备失败，${wait}ms 后重试（第 ${attempt + 1}/${maxAttempts} 次）`, {
+                code: err?.code,
+                status: err?.status,
+                message: String(err?.message || err).split('\n')[0]
+            });
+            if (wait) await sleep(wait);
+            continue;
+        }
         if (!cand) {
             const cc = country || 'ANY';
             throw Object.assign(new Error(`候选池里没有可用代理设备（country=${cc}）`), { code: 'edge_no_candidate' });
@@ -334,8 +363,10 @@ async function allocateProxy(client, country, usedSns) {
             };
         } catch (err) {
             lastErr = err;
-            warn(`  设备 ${sn} 不可用，换下一台`, { code: err?.code, message: err?.message });
+            warn(`  设备 ${sn} 不可用，换下一台`, { code: err?.code, status: err?.status, message: err?.message });
             await releaseTunnel(client, sn); // 释放不可用设备的隧道，避免占池
+            const wait = transientBackoffMs(err, attempt);
+            if (wait) await sleep(wait); // 502 窗口里连续猛打只会更糟
         }
     }
     throw lastErr || Object.assign(new Error('多台设备代理都未就绪'), { code: 'edge_proxy_all_not_ready' });
