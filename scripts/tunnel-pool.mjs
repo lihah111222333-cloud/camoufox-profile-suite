@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// tunnel-pool.mjs —— 出口隧道引用计数池。
+//
+// 背景：批量任务里「一个账号一条独占隧道」会让设备池变成硬上限
+// （EDGE_PROXY_MAX_DEVICES 默认 8 → 第 9 个账号直接 edge_no_candidate 抛错）。
+// 实际需要的是「单个出口 IP 承载多个浏览器」，所以把隧道做成可共享资源：
+//
+//   · 同一条隧道被 N 个 profile 共用（N = perTunnel），refs 归零才真正 DELETE
+//   · acquire 内部单飞：一次只有一个 worker 在建新隧道，避免并发 worker
+//     同时判定「没余量」各自建一条，反而多耗一台设备
+//   · release 时必须先把服务端隧道 DELETE 掉，再从 usedSns 摘除设备。
+//     顺序反了会出现「本地已放、服务端还在」的空窗，下一个 worker 挑到它
+//     会被 exclude_has_tunnel 挡住，白等 2 分钟到 edge_tunnel_not_running。
+
+export class TunnelPool {
+    /**
+     * @param {object} opts
+     * @param {object} opts.client         netd-edge 客户端（需有 request 方法）
+     * @param {Function} opts.create       async (country, usedSns) => { sn, country, proxy, scannerEntry, exitIp }
+     * @param {Function} opts.releaseRemote async (sn) => void  真正 DELETE 隧道
+     * @param {Set} [opts.usedSns]         设备占位集合（与 pickCandidate 共用同一份）
+     * @param {number} [opts.perTunnel]   单条隧道承载的浏览器数
+     */
+    constructor({ client, create, releaseRemote, usedSns, perTunnel = 4 }) {
+        if (typeof create !== 'function') throw new TypeError('TunnelPool 需要 create 函数');
+        if (typeof releaseRemote !== 'function') throw new TypeError('TunnelPool 需要 releaseRemote 函数');
+        this.client = client;
+        this.create = create;
+        this.releaseRemote = releaseRemote;
+        this.usedSns = usedSns || new Set();
+        this.perTunnel = Math.max(1, Number(perTunnel) || 1);
+        this.entries = new Map(); // sn -> { dev, refs, capacity }
+        this._slot = Promise.resolve();
+        this.createdCount = 0;
+    }
+
+    /** 当前池状态（给日志用）。 */
+    stats() {
+        const rows = [...this.entries.entries()].map(([sn, e]) => ({
+            sn,
+            refs: e.refs,
+            capacity: e.capacity,
+            country: e.dev.country
+        }));
+        return { tunnels: rows.length, browsers: rows.reduce((n, r) => n + r.refs, 0), perTunnel: this.perTunnel, rows };
+    }
+
+    /**
+     * 取一个出口（可能复用已有隧道，也可能新建一条）。
+     * @param {string} country 优先国家
+     * @param {object} [opts]
+     * @param {string} [opts.preferSn] profile 绑定过某台设备时的粘性优先
+     */
+    async acquire(country, { preferSn } = {}) {
+        // 1) 粘性：这个 profile 上次走的就是这台设备，且它还有余量
+        if (preferSn) {
+            const hit = this.entries.get(preferSn);
+            if (hit && hit.refs < hit.capacity) {
+                hit.refs += 1;
+                return { dev: hit.dev, reused: true, sticky: true };
+            }
+        }
+
+        // 2) 复用还有余量的现有隧道
+        const reusable = this._findReusable(country);
+        if (reusable) {
+            reusable.refs += 1;
+            return { dev: reusable.dev, reused: true, sticky: false };
+        }
+
+        // 3) 单飞建新隧道
+        const free = await this._acquireSlot();
+        try {
+            // 双检：排队期间别的 worker 可能已经建好一条有余量的隧道
+            const again = this._findReusable(country);
+            if (again) {
+                again.refs += 1;
+                return { dev: again.dev, reused: true, sticky: false };
+            }
+            const dev = await this.create(country, this.usedSns);
+            this.entries.set(dev.sn, { dev, refs: 1, capacity: this.perTunnel });
+            this.createdCount += 1;
+            return { dev, reused: false, sticky: false };
+        } finally {
+            free();
+        }
+    }
+
+    /** 归还一个出口引用；refs 归零才释放服务端隧道并把设备放回候选池。 */
+    async release(sn) {
+        if (!sn) return { released: false };
+        const e = this.entries.get(sn);
+        if (!e) return { released: false, reason: 'not_pooled' };
+        e.refs -= 1;
+        if (e.refs > 0) return { released: false, refs: e.refs };
+        this.entries.delete(sn);
+        await this.releaseRemote(sn);
+        this.usedSns.delete(sn); // 隧道确实删掉了，设备重新入池（Patch A）
+        return { released: true };
+    }
+
+    /** 退出/信号兜底：把所有隧道一次性拆掉。 */
+    async drainAll() {
+        const sns = [...this.entries.keys()];
+        this.entries.clear();
+        for (const sn of sns) {
+            await this.releaseRemote(sn);
+            this.usedSns.delete(sn);
+        }
+        return sns;
+    }
+
+    _findReusable(country) {
+        const cc = String(country || '').toUpperCase();
+        for (const e of this.entries.values()) {
+            if (e.refs >= e.capacity) continue;
+            if (!cc) return e;
+            if (String(e.dev.country || '').toUpperCase() === cc) return e;
+        }
+        return null; // 国家不匹配不降级：宁可新开一条，也不打乱地理一致性
+    }
+
+    _acquireSlot() {
+        const prev = this._slot;
+        let release;
+        this._slot = new Promise((resolve) => { release = resolve; });
+        return prev.then(() => release);
+    }
+}
+
+export default TunnelPool;

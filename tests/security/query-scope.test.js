@@ -16,7 +16,9 @@ const cliPath = fileURLToPath(new URL('../../scripts/query-traffic-attribution.j
 const supported = process.platform === 'darwin' || process.platform === 'linux';
 
 function fixture(t) {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'query-scope-'));
+    // macOS 的 os.tmpdir() 是 /var/...，真实路径是 /private/var/...；不归一的话，
+    // 库返回的 realpath 与测试里拼出来的路径字符串必然不等。仓库其它用例统一这么做。
+    const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'query-scope-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const profilesDir = path.join(root, 'profiles');
     fs.mkdirSync(profilesDir);

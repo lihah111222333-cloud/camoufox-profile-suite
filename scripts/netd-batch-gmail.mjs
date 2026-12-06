@@ -31,6 +31,14 @@ import {
     extractVerificationCode,
     normalizeTunnelEgress
 } from '../desktop/edge-client.mjs';
+import { TunnelPool } from './tunnel-pool.mjs';
+import {
+    profileIdFor,
+    loadProfile,
+    saveContextState,
+    saveBinding,
+    listProfiles
+} from './profile-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');
@@ -90,7 +98,19 @@ function normalizePhone(raw, countryCode) {
 // 参数解析
 // ---------------------------------------------------------------------------
 function parseArgs(argv) {
-    const a = { count: 1, country: '', concurrency: 1, headless: true, manual: false, dryRun: false, relayTunnel: false, browser: 'camoufox' };
+    const a = {
+        count: 1,
+        country: '',
+        concurrency: 1,
+        headless: true,
+        manual: false,
+        dryRun: false,
+        relayTunnel: false,
+        browser: 'camoufox',
+        perTunnel: Number(process.env.BATCH_PER_TUNNEL) || 4, // 单条隧道承载几个浏览器（1 = 每账号独占一条）
+        reapOrphans: false,
+        profilePrefix: process.env.BATCH_PROFILE_PREFIX || 'netd'
+    };
     // 取值：仅当下一 token 不以 -- 开头时才视为该参数的值，否则返回 undefined，
     // 避免「参数缺值」时把下一个 flag 吞掉（例如 `--country --count 5` 会把 --count 当成值并跳过）。
     const valueOf = (i) => (i + 1 < argv.length && !argv[i + 1].startsWith('--') ? argv[i + 1] : undefined);
@@ -108,6 +128,10 @@ function parseArgs(argv) {
         else if (k === '--relay-tunnel') a.relayTunnel = true;
         else if (k === '--relay-host') { const v = valueOf(i); if (v !== undefined) { a.relayHost = String(v); i++; } }
         else if (k === '--browser') { const v = valueOf(i); if (v !== undefined) { a.browser = String(v).toLowerCase(); i++; } }
+        else if (k === '--per-tunnel') { const v = valueOf(i); if (v !== undefined) { a.perTunnel = Math.max(1, Number(v) || 1); i++; } }
+        else if (k === '--profile-prefix') { const v = valueOf(i); if (v !== undefined) { a.profilePrefix = String(v); i++; } }
+        else if (k === '--reap-orphans') a.reapOrphans = true;
+        else if (k === '--list-profiles') a.listProfiles = true;
         else if (k === '--help' || k === '-h') { a.help = true; }
     }
     return a;
@@ -122,7 +146,11 @@ function printHelp() {
   选项:
     --count N            注册账号数（默认 1）
     -c, --country CC     优先国家（如 VN/ID/PH；不填则取任意在线设备）
-    -j, --concurrency N  并发数（默认 1，注册建议 ≤2）
+    -j, --concurrency N  并发数（默认 1；现在只受设备池与带宽约束，不再是固定 ≤2）
+    --per-tunnel N       单条出口隧道承载几个浏览器（默认 4，1 = 每账号独占一条）
+    --profile-prefix P   profileId 前缀（默认 netd → netd-001/netd-002…），同名 profile 会带着上次的 storage-state 启动
+    --reap-orphans       启动前回收上次异常退出留下的孤儿隧道
+    --list-profiles      只列已落盘的 profile（含 cookie 数 + 出口绑定）后退出
     --headful            显示浏览器窗口（默认无头）
     --manual             自动化某步卡住时保留窗口人工接管并继续
     --dry-run            只验证 netd-edge 链路 + 取号/建隧道演练，不建号
@@ -300,7 +328,8 @@ async function allocateProxy(client, country, usedSns) {
                 sn,
                 country: String(cand.country_code || country || '').toUpperCase(),
                 proxy: egress,
-                scannerEntry: entry
+                scannerEntry: entry,
+                exitIp // 记下来给 profile 绑定落盘，下一轮可核「同一 profile 出口是否漂移」
             };
         } catch (err) {
             lastErr = err;
@@ -385,6 +414,20 @@ function sleep(ms) {
     return new Promise((r) => setTimeout(r, ms));
 }
 
+// --manual 下多个 worker 都会等回车：stdin 只有一个，串行排队。
+// 原先每个 worker 各自 process.stdin.once('data')，一次回车只唤醒其中一个，其余永久挂住。
+let stdinChain = Promise.resolve();
+function waitForEnter(label) {
+    const next = stdinChain.then(
+        () => new Promise((resolve) => {
+            console.error(`[${label}] 人工处理完该窗口剩余步骤后按回车继续...`);
+            process.stdin.once('data', resolve);
+        })
+    );
+    stdinChain = next.catch(() => {});
+    return next;
+}
+
 // ---------------------------------------------------------------------------
 // TOTP（RFC 6238，零依赖，用 node:crypto 实现）—— 注册完给账号绑 2FA 用
 // ---------------------------------------------------------------------------
@@ -452,7 +495,7 @@ function detectChrome() {
     return null;
 }
 
-async function launchBrowser({ proxy, locale, timezone, headless, browser = 'camoufox', chromePath }) {
+async function launchBrowser({ proxy, locale, timezone, headless, browser = 'camoufox', chromePath, storageState }) {
     const proxyOpt = (proxy && proxy.host && proxy.port)
         ? {
             server: `${proxy.kind === 'http' ? 'http' : 'socks5'}://${proxy.host}:${proxy.port}`,
@@ -483,6 +526,7 @@ async function launchBrowser({ proxy, locale, timezone, headless, browser = 'cam
         const context = await browserObj.newContext({
             locale,
             timezoneId: timezone,
+            ...(storageState ? { storageState } : {}),
             viewport: { width: 1366, height: 800 },
             userAgent:
                 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
@@ -501,12 +545,27 @@ async function launchBrowser({ proxy, locale, timezone, headless, browser = 'cam
         headless,
         i_know_what_im_doing: true,
         proxy: proxyOpt || undefined,
-        geoip: false,
+        geoip: false, // geoip 会在启动时经代理查出口 IP，代理抖一下就 "Failed to get IP address"；locale/tz 由设备国家给定
         locale,
         timezone_id: timezone
     });
-    const page = await browserObj.newPage();
-    const context = page.context();
+    // 有落盘的 storage-state 就恢复进 context（cookie/localStorage 延续）；失败退回裸 newPage，不让持久化拖垮注册。
+    // locale/timezoneId 必须跟着 context 走（照抄 src/camoufox/client.js 的 shared-browser 用法），
+    // 否则新 context 用默认指纹，跟出口设备国家对不上。
+    let context = null;
+    if (storageState && typeof browserObj.newContext === 'function') {
+        try {
+            context = await browserObj.newContext({ locale, timezoneId: timezone, storageState });
+        } catch (err) {
+            warn('storage-state 恢复失败，按全新 context 启动', { message: String(err?.message || err).split('\n')[0] });
+            context = null;
+        }
+    }
+    if (!context) {
+        const page = await browserObj.newPage();
+        return { browser: browserObj, context: page.context(), page };
+    }
+    const page = await context.newPage();
     return { browser: browserObj, context, page };
 }
 
@@ -960,17 +1019,28 @@ function appendResult(output, record) {
 // ---------------------------------------------------------------------------
 // 单账号注册（出口代理设备 + 同国家短信 SIM + 注册 + 绑 2FA）
 // ---------------------------------------------------------------------------
-async function createOne({ client, index, country, usedSns, usedSims, headless, manual, chromePath, browser: browserKind, output }) {
-    log(`[${index}] 分配出口代理设备 + 同国家短信 SIM`, { country: country || 'ANY' });
+async function createOne({ client, pool, index, country, usedSims, headless, manual, chromePath, browser: browserKind, output, profilePrefix, profilesRoot }) {
+    const profileId = profileIdFor(profilePrefix, index);
+    const profile = loadProfile(profileId, profilesRoot);
+    const stickySn = profile.binding?.proxySn || null;
 
-    const proxyDev = await allocateProxy(client, country, usedSns);
+    log(`[${index}] 分配出口 + 同国家短信 SIM`, {
+        profile: profileId,
+        sticky: stickySn || null,
+        hasState: Boolean(profile.storageState),
+        country: country || 'ANY'
+    });
+
+    // 出口从池里取：可能复用已有隧道（单 IP 多浏览器），也可能新开一条
+    const acquired = await pool.acquire(country, { preferSn: stickySn });
+    const proxyDev = acquired.dev;
     const meta = countryMeta(proxyDev.country); // 用实际出口设备国家配 locale/timezone，避免 ANY 模式下的地理不一致
 
     let sms = null;
     try {
         sms = await allocateSmsNumber(client, proxyDev.country, usedSims);
     } catch (err) {
-        await releaseTunnel(client, proxyDev.sn); // SIM 分配失败也要释放已建的代理隧道
+        await pool.release(proxyDev.sn); // SIM 分配失败也要还掉出口引用
         throw err;
     }
     const phone = sms?.sim || '';
@@ -986,9 +1056,11 @@ async function createOne({ client, index, country, usedSns, usedSims, headless, 
     const record = {
         id: randomUUID(),
         index,
+        profileId,
         status: 'pending',
         country: proxyDev.country,
         proxySn: proxyDev.sn,
+        exitIp: proxyDev.exitIp || null,
         proxy: proxyDev.scannerEntry,
         simSn: sms?.deviceNumber || null,
         sim: phone,
@@ -1016,7 +1088,8 @@ async function createOne({ client, index, country, usedSns, usedSims, headless, 
             timezone: meta.tz,
             headless,
             browser: browserKind,
-            chromePath
+            chromePath,
+            storageState: profile.storageState // 上次落盘的 cookie/localStorage
         });
         browser = b;
         context = c;
@@ -1061,14 +1134,27 @@ async function createOne({ client, index, country, usedSns, usedSims, headless, 
         warn(`[${index}] 失败/需接管`, { code: err?.code, error: record.error, step: err?.step });
     } finally {
         if (manual && record.status === 'manual-fallback' && context && context.pages().length) {
-            // --manual：保留窗口，让用户人工补完；回车后继续下一单
-            console.error(`[${index}] 请人工完成该窗口剩余步骤（注册/2FA），然后按回车继续...`);
-            await new Promise((resolve) => process.stdin.once('data', () => resolve()));
+            // --manual：保留窗口，让用户人工补完；回车后继续下一单（多 worker 串行排队等 stdin）
+            await waitForEnter(index);
+        }
+        // 必须在 close 之前取 storageState —— context 关掉之后就拿不到 cookie 了
+        if (context) {
+            const savedPath = await saveContextState(profileId, context, profilesRoot);
+            if (savedPath) log(`[${index}] storage-state 已落盘`, { profileId, path: savedPath });
         }
         try {
             if (browser) await browser.close();
         } catch { /* 用户可能已手动关闭窗口 */ }
-        await releaseTunnel(client, proxyDev.sn); // 无论成败都释放代理隧道，防止设备候选池被耗尽
+        saveBinding(profileId, {
+            proxySn: proxyDev.sn,
+            country: proxyDev.country,
+            exitIp: proxyDev.exitIp || null,
+            sim: phone || null,
+            email: record.email || null,
+            status: record.status
+        }, profilesRoot);
+        // 引用计数归零才 DELETE 隧道；删成功后才把设备放回候选池（顺序不能反）
+        await pool.release(proxyDev.sn);
         appendResult(output, record);
     }
     return record;
@@ -1122,7 +1208,31 @@ async function main() {
         return 0;
     }
     const country = args.country || process.env.BATCH_COUNTRY || '';
+    const accountsRoot = args.output
+        ? path.dirname(path.resolve(args.output))
+        : path.join(PROJECT_ROOT, 'accounts');
     const output = ensureOutputFile(args.output || path.join(PROJECT_ROOT, 'accounts', 'netd-gmail.jsonl'));
+
+    // --list-profiles：只读，不连网，给审计用
+    if (args.listProfiles) {
+        const rows = listProfiles(accountsRoot);
+        if (!rows.length) {
+            log('还没有落盘的 profile', { root: accountsRoot });
+            return 0;
+        }
+        for (const r of rows) {
+            log('profile', {
+                profileId: r.profileId,
+                cookies: r.hasCookies,
+                sn: r.binding?.proxySn || null,
+                exitIp: r.binding?.exitIp || null,
+                email: r.binding?.email || null,
+                status: r.binding?.status || null
+            });
+        }
+        log('profile 合计', { count: rows.length, root: accountsRoot });
+        return 0;
+    }
 
     const client = createEdgeClient({
         baseUrl: process.env.PHONE_EDGE_BASE || undefined,
@@ -1160,17 +1270,57 @@ async function main() {
         return 1;
     }
 
+    // 孤儿隧道回收：上次 kill -9 / 断电留下的隧道会一直占着设备，
+    // 而 pickCandidate 的 exclude_has_tunnel=1 会把它们悄悄跳过 —— 设备就这么"消失"了。
+    if (args.reapOrphans) {
+        try {
+            const live = await client.tunnels({ status: 'running', limit: 200 });
+            const sns = (live.items || []).map((t) => t.sn).filter(Boolean);
+            let reaped = 0;
+            for (const sn of sns) {
+                try {
+                    await releaseTunnel(client, sn);
+                    reaped += 1;
+                } catch { /* 单条失败继续 */ }
+            }
+            log('孤儿隧道回收', { found: sns.length, reaped });
+        } catch (err) {
+            warn('孤儿隧道回收失败（不影响后续）', { code: err?.code, message: err?.message });
+        }
+    }
+
+    const usedSns = new Set(); // 与 pickCandidate / TunnelPool 共用同一份设备占位集合
+    const pool = new TunnelPool({
+        client,
+        create: (cc, sns) => allocateProxy(client, cc, sns),
+        releaseRemote: (sn) => releaseTunnel(client, sn),
+        usedSns,
+        perTunnel: args.perTunnel
+    });
+
+    // 退出兜底：Ctrl-C / kill 时把池里的隧道都拆掉，别留给下一轮当孤儿
+    let draining = false;
+    const drain = async (signal) => {
+        if (draining) return;
+        draining = true;
+        warn(`收到 ${signal}，回收 ${pool.entries.size} 条隧道后退出`);
+        try { await pool.drainAll(); } catch { /* best-effort */ }
+        process.exit(130);
+    };
+    process.once('SIGINT', () => { void drain('SIGINT'); });
+    process.once('SIGTERM', () => { void drain('SIGTERM'); });
+
     if (args.dryRun) {
         log('dry-run：演练分配出口代理设备 + 同国家短信 SIM（不建号）');
-        const usedSns = new Set();
         const usedSims = new Set();
-        const proxyDev = await allocateProxy(client, country, usedSns);
+        const acquired = await pool.acquire(country);
+        const proxyDev = acquired.dev;
         let sms = null;
         try {
             sms = await allocateSmsNumber(client, proxyDev.country, usedSims);
         } finally {
-            // 演练完释放代理隧道，避免 dry-run 也占用设备
-            await releaseTunnel(client, proxyDev.sn);
+            // 演练完归还出口引用（refs 归零自动删隧道），避免 dry-run 也占用设备
+            await pool.release(proxyDev.sn);
         }
         log('dry-run 成功拿到出口 + SIM', {
             proxySn: proxyDev.sn,
@@ -1182,10 +1332,18 @@ async function main() {
         return 0;
     }
 
-    const usedSns = new Set();
     const usedSims = new Set();
     const total = Math.max(1, args.count);
-    log('开始批量注册', { total, country: country || 'ANY', concurrency: args.concurrency, headless: args.headless, output });
+    log('开始批量注册', {
+        total,
+        country: country || 'ANY',
+        concurrency: args.concurrency,
+        perTunnel: args.perTunnel,
+        headless: args.headless,
+        profilePrefix: args.profilePrefix,
+        accountsRoot,
+        output
+    });
 
     const records = [];
     // 简单并发：按窗口切分；每窗口一个账号（注册环节并发过高容易被风控）
@@ -1202,7 +1360,20 @@ async function main() {
             if (idx >= jobs.length) return;
             const index = jobs[idx];
             try {
-                const rec = await createOne({ client, index, country, usedSns, usedSims, headless: args.headless, manual: args.manual, chromePath: args.chromePath, browser: args.browser, output });
+                const rec = await createOne({
+                    client,
+                    pool,
+                    index,
+                    country,
+                    usedSims,
+                    headless: args.headless,
+                    manual: args.manual,
+                    chromePath: args.chromePath,
+                    browser: args.browser,
+                    output,
+                    profilePrefix: args.profilePrefix,
+                    profilesRoot: accountsRoot
+                });
                 records.push(rec);
             } catch (err) {
                 // createOne 在资源分配阶段（try 块外）抛错时走到这里：也要进 records，才能被末尾汇总准确统计
@@ -1227,7 +1398,18 @@ async function main() {
     const manual = records.filter((r) => r.status === 'manual-fallback').length;
     const failed = records.filter((r) => r.status === 'failed').length;
     const twoFactor = records.filter((r) => r.twoFactor).length;
-    log('批量完成', { total, success: ok, twoFactor, manualFallback: manual, failed, output });
+    const poolStats = pool.stats();
+    log('批量完成', {
+        total,
+        success: ok,
+        twoFactor,
+        manualFallback: manual,
+        failed,
+        tunnelsCreated: pool.createdCount,
+        tunnelsLeft: poolStats.tunnels,
+        browsersOnTunnels: poolStats.browsers,
+        output
+    });
     return 0;
 }
 

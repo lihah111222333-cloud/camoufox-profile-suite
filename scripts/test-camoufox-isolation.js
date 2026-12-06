@@ -281,7 +281,8 @@ function createMockCamoufoxEngine() {
 }
 
 async function runTests() {
-    const tempProfilesDir = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-isolation-test-'));
+    // macOS 的 os.tmpdir() 是 /var/...，真实路径是 /private/var/...；先归一，避免路径字符串比较误判。
+    const tempProfilesDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'camoufox-isolation-test-'));
     const mockEngine = createMockCamoufoxEngine();
     setCamoufoxModule(mockEngine);
 
