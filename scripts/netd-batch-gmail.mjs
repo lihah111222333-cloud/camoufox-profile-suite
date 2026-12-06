@@ -225,7 +225,7 @@ function buildAccountData() {
 //   · 代理设备 → 建隧道拿 socks5 出口（浏览器用）
 //   · 短信 SIM → 从该国任意可收发短信的在线设备取号（Google 验证码发到这个号）
 // ---------------------------------------------------------------------------
-async function pickCandidate(client, country, usedSns) {
+async function pickCandidate(client, country, usedSns, { preferSn } = {}) {
     // exclude_precious 默认 1：可发 iMessage 且没发过的「珍贵设备」留给短信业务（团队策略）；确需动用设 EDGE_INCLUDE_PRECIOUS=1
     const cand = await client.deviceCandidates({ limit: 60, online: 1, exclude_has_tunnel: 1, exclude_precious: process.env.EDGE_INCLUDE_PRECIOUS ? 0 : 1 });
     // 服务端 online=1 不会真正过滤（会混入 offline 设备），必须客户端按 online 再筛一遍；
@@ -242,6 +242,15 @@ async function pickCandidate(client, country, usedSns) {
     if (country) {
         const ccItems = items.filter((it) => String(it.country_code || '').toUpperCase() === country);
         if (ccItems.length) items = ccItems;
+    }
+    // profile 绑定的设备优先：跨轮次粘性只能落在这里 ——
+    // TunnelPool 的 entries 是新进程的内存状态，启动时是空的，靠它拿不到上一轮的设备。
+    if (preferSn) {
+        const preferred = items.find((it) => it.sn === preferSn);
+        if (preferred) {
+            usedSns.add(preferred.sn);
+            return preferred;
+        }
     }
     const chosen = items[0] || null;
     // 在同一个同步连续块里完成「选号 + 占位」，避免并发 worker 在 await 之间重复选到同一台设备
@@ -309,31 +318,44 @@ function transientBackoffMs(err, attempt) {
     return Math.min(2000 * (attempt + 1), 8000);
 }
 
-async function allocateProxy(client, country, usedSns) {
+async function allocateProxy(client, country, usedSns, { preferSn } = {}) {
+    // 两套预算分开：换了多少台设备（maxAttempts），以及最多愿意等多久（deadlineMs）。
+    // 2026-12-06 实测 edge 的 502 窗口能持续 1~2 分钟：只按次数重试时，8 次里前 2 次
+    // 被设备本身的失败吃掉，留给拉候选的只剩 ~66 秒，窗口一长就整轮报废。
     const maxAttempts = Number(process.env.EDGE_PROXY_MAX_DEVICES) || 8;
+    const deadlineMs = Number(process.env.EDGE_PROXY_DEADLINE_MS) || 300000;
+    const deadline = Date.now() + deadlineMs;
     let lastErr = null;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    let deviceAttempt = 0;
+    let candidateRetries = 0;
+
+    while (deviceAttempt < maxAttempts && Date.now() < deadline) {
         // 拉候选也必须容错：这一句原先在 try 之外，edge 偶发 502 时会直接抛穿
         // 整个 allocateProxy，几个并发 worker 会同时扑空（2026-12-06 实测：
         // 一次 502 窗口打掉了整轮 4 个账号，tunnelsCreated=0）。
         let cand = null;
         try {
-            cand = await pickCandidate(client, country, usedSns);
+            cand = await pickCandidate(client, country, usedSns, { preferSn });
         } catch (err) {
             lastErr = err;
-            const wait = transientBackoffMs(err, attempt);
-            warn(`  拉取候选设备失败，${wait}ms 后重试（第 ${attempt + 1}/${maxAttempts} 次）`, {
+            if (!isTransientEdgeError(err)) break; // 4xx 之类重试也没用
+            candidateRetries += 1;
+            const wait = transientBackoffMs(err, candidateRetries);
+            const left = Math.max(0, deadline - Date.now());
+            if (wait >= left) break; // 等下去也超预算了
+            warn(`  拉取候选设备失败，${wait}ms 后重试（已重试 ${candidateRetries} 次，剩余 ${Math.ceil(left / 1000)}s）`, {
                 code: err?.code,
                 status: err?.status,
                 message: String(err?.message || err).split('\n')[0]
             });
-            if (wait) await sleep(wait);
-            continue;
+            await sleep(wait);
+            continue; // 拉候选失败不消耗设备预算
         }
         if (!cand) {
             const cc = country || 'ANY';
             throw Object.assign(new Error(`候选池里没有可用代理设备（country=${cc}）`), { code: 'edge_no_candidate' });
         }
+        deviceAttempt += 1;
         const sn = cand.sn;
         try {
             // 1) 建隧道（中继地址/端口由 createTunnels 自动带）
@@ -353,7 +375,7 @@ async function allocateProxy(client, country, usedSns) {
             if (!exitIp) {
                 throw Object.assign(new Error(`设备 ${sn} socks5 未就绪（引擎未接管或设备离线）`), { code: 'edge_proxy_not_ready', sn });
             }
-            log('  设备代理就绪', { sn, exitIp, attempt: attempt + 1 });
+            log('  设备代理就绪', { sn, exitIp, attempt: deviceAttempt });
             return {
                 sn,
                 country: String(cand.country_code || country || '').toUpperCase(),
@@ -365,7 +387,7 @@ async function allocateProxy(client, country, usedSns) {
             lastErr = err;
             warn(`  设备 ${sn} 不可用，换下一台`, { code: err?.code, status: err?.status, message: err?.message });
             await releaseTunnel(client, sn); // 释放不可用设备的隧道，避免占池
-            const wait = transientBackoffMs(err, attempt);
+            const wait = transientBackoffMs(err, deviceAttempt);
             if (wait) await sleep(wait); // 502 窗口里连续猛打只会更糟
         }
     }
@@ -558,6 +580,7 @@ async function launchBrowser({ proxy, locale, timezone, headless, browser = 'cam
         const context = await browserObj.newContext({
             locale,
             timezoneId: timezone,
+            extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9' },
             ...(storageState ? { storageState } : {}),
             viewport: { width: 1366, height: 800 },
             userAgent:
@@ -581,15 +604,25 @@ async function launchBrowser({ proxy, locale, timezone, headless, browser = 'cam
         locale,
         timezone_id: timezone
     });
-    // 有落盘的 storage-state 就恢复进 context（cookie/localStorage 延续）；失败退回裸 newPage，不让持久化拖垮注册。
-    // locale/timezoneId 必须跟着 context 走（照抄 src/camoufox/client.js 的 shared-browser 用法），
-    // 否则新 context 用默认指纹，跟出口设备国家对不上。
+    // 关键：必须显式建 context，不能走 browserObj.newPage() 的默认 context。
+    // 默认 context 用的是 camoufox 自带语言集，Google 按 Accept-Language 判界面语言，
+    // 2026-12-06 实测同一轮里 hl 在 vi→az→bs→ca 之间乱跳，每次切语言都整页重渲染，
+    // 把刚填好的生日/性别全部抹掉（截图里 Gün/Ay/İl/Gender 全空），
+    // 表现成「birthday 卡住 → username 卡住」的连环误报。
+    // 界面语言钉成英语（timezone 仍按设备国家，geo 信号主要在时区与出口 IP）。
+    const uiLocale = 'en-US';
+    const contextOpts = {
+        locale: uiLocale,
+        timezoneId: timezone,
+        extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9' },
+        ...(storageState ? { storageState } : {})
+    };
     let context = null;
-    if (storageState && typeof browserObj.newContext === 'function') {
+    if (typeof browserObj.newContext === 'function') {
         try {
-            context = await browserObj.newContext({ locale, timezoneId: timezone, storageState });
+            context = await browserObj.newContext(contextOpts);
         } catch (err) {
-            warn('storage-state 恢复失败，按全新 context 启动', { message: String(err?.message || err).split('\n')[0] });
+            warn('显式 context 创建失败，退回默认 context（界面语言可能不稳定）', { message: String(err?.message || err).split('\n')[0] });
             context = null;
         }
     }
@@ -610,6 +643,44 @@ class ManualIntervention extends Error {
         this.code = 'MANUAL_INTERVENTION';
         this.step = step;
     }
+}
+
+// 所有 COUNTRY_META 覆盖语种的「下一步」写法。
+// 只写英文会让非英语页面静默点不中（2026-12-06 实测：vi-VN 页面按钮是「Tiếp theo」，
+// clickText 返回 false 被忽略，流程干卡在姓名页，最后误报成 birthday 卡住）。
+const NEXT_LABELS = [
+    'Next', 'Tiếp theo', 'Siguiente', 'Berikutnya', 'Susunod', 'ถัดไป', 'បន្ទាប់',
+    'Seterusnya', 'अगला', 'Próximo', 'التالي', '下一步', '次へ', '다음'
+];
+
+/** 点「下一步」：先试词表，再用 Google 主按钮的稳定标记兜底，避免新语种把流程卡死。 */
+async function clickNext(page) {
+    if (await clickText(page, NEXT_LABELS)) return true;
+    for (const sel of ['button[jsname="V67aGc"]', 'div[jsname="V67aGc"]', 'button[type="submit"]']) {
+        try {
+            const loc = page.locator(sel).first();
+            if ((await loc.count()) > 0 && (await loc.isVisible())) {
+                await loc.click({ timeout: 8000 });
+                return true;
+            }
+        } catch { /* 试下一个 */ }
+    }
+    // 结构化兜底：语言词表永远追不上（实测同一轮 vi→az→bs→ca→cy）。
+    // 这一步的表单里只有一个可见按钮，取最后一个可见 button 即可，与语言无关。
+    try {
+        const btns = page.locator('button:visible');
+        const n = await btns.count();
+        for (let i = n - 1; i >= 0; i -= 1) {
+            const b = btns.nth(i);
+            try {
+                const text = String(await b.innerText()).trim();
+                if (!text) continue;
+                await b.click({ timeout: 8000 });
+                return true;
+            } catch { /* 换前一个 */ }
+        }
+    } catch { /* 忽略 */ }
+    return false;
 }
 
 async function clickText(page, names) {
@@ -687,7 +758,10 @@ async function waitForAny(page, selectors, timeoutMs = 20000) {
 }
 
 async function gotoSignup(page) {
-    await page.goto('https://accounts.google.com/signup', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    // 强制 hl=en：Google 会按出口 IP / Accept-Language 自行决定界面语言，
+    // 2026-12-06 实测同一轮里从 vi 跳到 az，整页重渲染把已填的生日/性别全部抹掉，
+    // 表现为「生日页空白 + Növbəti 点不动」。把语言钉死比维护十几套语种词表可靠得多。
+    await page.goto('https://accounts.google.com/signup?hl=en', { waitUntil: 'domcontentloaded', timeout: 60000 });
     await page.waitForTimeout(2500);
 }
 
@@ -696,23 +770,53 @@ async function fillName(page, data) {
     if (!ok) throw new ManualIntervention('name');
     await fillIfPresent(page, ['input[name="firstName"]'], data.firstName);
     await fillIfPresent(page, ['input[name="lastName"]'], data.lastName);
-    await clickText(page, ['Next', 'Siguiente', 'التالي', '下一步']);
+    // 点不中必须当场点名报错：静默失败会让下游 fillBirthdayGender 等不到输入框，
+    // 最终把故障错报成「birthday 卡住」，真正的故障点被藏掉。
+    if (!(await clickNext(page))) throw new ManualIntervention('name-next');
     await page.waitForTimeout(1800);
 }
 
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
-/** 点开第 nth 个 Material 下拉（div[role=combobox]），再点匹配 labelRe 的选项（li[role=option]）。 */
-async function selectComboboxOption(page, nth, labelRe) {
+/** 点开第 nth 个 Material 下拉（div[role=combobox]），再点匹配 labelRe 的选项（li[role=option]）。
+ *  fallbackIndex：语种不同导致选项文案对不上时，按固定顺序选第 N 项（月/性别下拉顺序稳定）。 */
+async function selectComboboxOption(page, nth, labelRe, { fallbackIndex = null } = {}) {
+    // 策略 1：原生 <select>，最可靠
+    try {
+        const native = page.locator('select').nth(nth);
+        if ((await native.count()) > 0) {
+            const opts = await native.locator('option').allTextContents();
+            let pick = opts.findIndex((t) => labelRe.test(String(t).trim()));
+            if (pick < 0 && fallbackIndex !== null) pick = fallbackIndex;
+            if (pick >= 0 && pick < opts.length) {
+                await native.selectOption({ index: pick });
+                return true;
+            }
+        }
+    } catch { /* 继续下一策略 */ }
+
+    // 策略 2：ARIA combobox + option（Google 的 Material 下拉）
     try {
         const cb = page.getByRole('combobox').nth(nth);
         if ((await cb.count()) === 0) return false;
         await cb.click();
-        await sleep(500);
-        const opt = page.getByRole('option', { name: labelRe }).first();
-        if ((await opt.count()) === 0) return false;
-        await opt.click();
-        return true;
+        await sleep(600);
+        const byName = page.getByRole('option', { name: labelRe }).first();
+        if ((await byName.count()) > 0) {
+            await byName.click();
+            await sleep(300);
+            return true;
+        }
+        if (fallbackIndex !== null) {
+            const byIdx = page.getByRole('option').nth(fallbackIndex);
+            if ((await byIdx.count()) > 0) {
+                await byIdx.click();
+                await sleep(300);
+                return true;
+            }
+        }
+        await page.keyboard.press('Escape').catch(() => {});
+        return false;
     } catch {
         return false;
     }
@@ -723,22 +827,87 @@ async function fillBirthdayGender(page, data) {
     // combobox 顺序：0=Month, 1=Gender, 2=代词(可选,跳过), 3=语言。
     const reached = await waitForAny(page, ['input[name="day"]', 'input#day', 'input[name="year"]']);
     if (!reached) throw new ManualIntervention('birthday');
-    const monthName = MONTH_NAMES[(Number(data.birthday.month) || 1) - 1] || 'January';
-    await selectComboboxOption(page, 0, new RegExp(`^${monthName}$`, 'i'));
+    const monthIdx = Math.max(1, Number(data.birthday.month) || 1) - 1;
+    const monthName = MONTH_NAMES[monthIdx] || 'January';
+    // 月名按语种不同（vi = "Tháng 1"，id = "Bulan 1"…），词表兜不住时用下拉顺序兜底：
+    // 月份下拉永远是 1..12 顺序，序号就是 month-1。
+    const monthRe = new RegExp(`^(${monthName}|Tháng\\s*${monthIdx + 1}|Bulan\\s*${monthIdx + 1}|${monthIdx + 1})$`, 'i');
+    // 占位文本随语言变（Month / Mes / Ay / Tháng…），不能拿固定英文词比对，
+    // 只能跟「点击前的文本」比：没变化就说明没选上。
+    const monthBefore = String(await page.getByRole('combobox').nth(0).innerText().catch(() => '')).trim();
+    await selectComboboxOption(page, 0, monthRe, { fallbackIndex: monthIdx });
+    const monthAfter = String(await page.getByRole('combobox').nth(0).innerText().catch(() => '')).trim();
+    if (!monthAfter || monthAfter === monthBefore) {
+        throw new ManualIntervention('birthday-month');
+    }
     await fillIfPresent(page, ['input[name="day"]', 'input#day'], data.birthday.day);
     await fillIfPresent(page, ['input[name="year"]', 'input#year'], data.birthday.year);
-    const genderRe = /female|woman|女/i.test(data.gender)
-        ? /female|woman|女/i
-        : /male|man|男/i;
-    await selectComboboxOption(page, 1, genderRe);
+    // 性别同理：顺序一般是 女/男/不愿透露
+    const female = /female|woman|female|nữ|perempuan|女/i.test(data.gender);
+    const genderRe = female
+        ? /female|woman|nữ|perempuan|女/i
+        : /male|man|nam|laki-laki|男/i;
+    await selectComboboxOption(page, 1, genderRe, { fallbackIndex: female ? 0 : 1 });
+
+    // 回读校验：页面重渲染一次就会把已填内容抹掉（2026-12-06 实测语言从 vi 跳到 az
+    // 触发整页重载，截图里 Gün/Ay/İl/Gender 全空，下一步只会误报「等不到用户名页」）。
+    const filled = await page.evaluate(() => {
+        const val = (sel) => {
+            const el = document.querySelector(sel);
+            return el ? String(el.value || '').trim() : '';
+        };
+        return { day: val('input[name="day"], input#day'), year: val('input[name="year"], input#year') };
+    }).catch(() => ({ day: '', year: '' }));
+    if (!filled.day || !filled.year) {
+        throw new ManualIntervention('birthday-fields-empty');
+    }
+
     // 代词（第 2 个 combobox）可留空，直接下一步
-    await clickText(page, ['Next', 'Siguiente', 'التالي', '下一步']);
+    if (!(await clickNext(page))) throw new ManualIntervention('birthday-next');
     await page.waitForTimeout(1800);
 }
 
+/** 等到某个选择器「可见」为止。waitForAny 只看存在不看可见，
+ *  新 UI 里隐藏的 input 会被误判成已就绪（2026-12-06 实测用户名页）。 */
+async function waitForAnyVisible(page, selectors, timeoutMs = 20000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        for (const sel of selectors) {
+            try {
+                const loc = page.locator(sel).first();
+                if ((await loc.count()) > 0 && (await loc.isVisible())) return sel;
+            } catch { /* 忽略 */ }
+        }
+        await sleep(500);
+    }
+    return null;
+}
+
 async function fillUsername(page, data) {
-    const reached = await waitForAny(page, ['input[name="Username"]', 'input[name="username"]']);
-    if (!reached) throw new ManualIntervention('username');
+    // 2026-12 新 UI：用户名页先给 3 个推荐用户名（input[name="usernameRadio"] 单选），
+    // 自定义输入框 input[name="Username"] 在点「创建自己的 Gmail 地址」之前是隐藏的。
+    // 旧 UI 直接给输入框。两种都要兼容。
+    const ready = await waitForAnyVisible(page, [
+        'input[name="Username"]',
+        'input[name="username"]',
+        'input[name="usernameRadio"]'
+    ], 30000);
+    if (!ready) throw new ManualIntervention('username');
+
+    const userInput = page.locator('input[name="Username"], input[name="username"]').first();
+    let visible = await userInput.isVisible().catch(() => false);
+    if (!visible) {
+        // 点「创建自己的 Gmail 地址」把输入框露出来
+        const own = page.getByText(/Create your own Gmail address|Tạo địa chỉ Gmail của riêng bạn|创建自己的 Gmail 地址|建立自己的 Gmail 地址/i).first();
+        if ((await own.count()) > 0) {
+            await own.click().catch(() => {});
+            await page.waitForTimeout(1500);
+        }
+        visible = await userInput.isVisible().catch(() => false);
+    }
+    if (!visible) throw new ManualIntervention('username-input-hidden');
+    await fillIfPresent(page, ['input[name="Username"]', 'input[name="username"]'], data.username);
+    await page.waitForTimeout(600);
     // 实测：用户名撞车会停在原页提示「That username is taken」，需换号重试
     for (let attempt = 0; attempt < 5; attempt++) {
         if (attempt > 0) {
@@ -747,7 +916,7 @@ async function fillUsername(page, data) {
             if (!/taken|已使用|已被占用|try another/i.test(body)) break; // 已离开用户名页
             await fillIfPresent(page, ['input[name="Username"]', 'input[name="username"]'], data.username);
         }
-        await clickText(page, ['Next', 'Siguiente', 'التالي', '下一步']);
+        await clickNext(page);
         await page.waitForTimeout(2200);
         // 已前进到密码页则成功
         if (/password/i.test(page.url()) || (await page.locator('input[name="Passwd"]').count()) > 0) {
@@ -767,7 +936,7 @@ async function fillPassword(page, data) {
     if (!reached) throw new ManualIntervention('password');
     await fillIfPresent(page, ['input[name="Passwd"]', 'input[name="password"]'], data.password);
     await fillIfPresent(page, ['input[name="PasswdAgain"]', 'input[name="ConfirmPasswd"]', 'input[name="confirmPassword"]'], data.password);
-    await clickText(page, ['Next', 'Siguiente', 'التالي', '下一步']);
+    await clickNext(page);
     await page.waitForTimeout(2000);
 }
 
@@ -987,7 +1156,7 @@ async function bindTwoFactor(page, { email, password, data }) {
     const pwdSel = 'input[type="password"], input[name="Passwd"], input[name="password"]';
     if ((await page.locator(pwdSel).first().count()) > 0) {
         await fillIfPresent(page, [pwdSel], password);
-        await clickText(page, ['Next', '下一步']);
+        await clickNext(page);
         await page.waitForTimeout(3000);
     }
 
@@ -999,7 +1168,7 @@ async function bindTwoFactor(page, { email, password, data }) {
     await clickLinkByText(page, [/Authenticator app/i, /身份验证器/i]);
 
     // 设置验证器 → 显示二维码 + secret
-    await clickText(page, ['Set up authenticator', 'Next', '设置验证器', '下一步']);
+    await clickText(page, ['Set up authenticator', 'Thiết lập trình xác thực', '设置验证器']);
     await page.waitForTimeout(2500);
 
     // 展开「Can't scan it?」拿到明文 secret
@@ -1046,6 +1215,47 @@ function ensureOutputFile(output) {
 
 function appendResult(output, record) {
     fs.appendFileSync(output, JSON.stringify(record) + '\n', 'utf8');
+}
+
+// ---------------------------------------------------------------------------
+// 失败现场取证
+// ---------------------------------------------------------------------------
+/**
+ * 失败时把页面状态落盘：URL、标题、可见文本、input/combobox 清单、截图。
+ * 目的：waitForAny 超时只说"没等到"，看不出是页面没跳、选择器变了、还是被风控拦了。
+ * 全部 best-effort —— 取证自身失败不能把原来的错误盖掉。
+ */
+async function dumpFailureEvidence(page, { index, profileId, step, profilesRoot }) {
+    const dir = path.join(profilesRoot || path.join(PROJECT_ROOT, 'accounts'), 'diagnostics');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const stem = path.join(dir, `${profileId}-${step}-${stamp}`);
+    const out = { step, url: null, title: null, text: null, inputs: [], comboboxes: [], screenshot: null };
+    try {
+        fs.mkdirSync(dir, { recursive: true });
+        out.url = page.url();
+        out.title = await page.title().catch(() => null);
+        out.text = await page.evaluate(() => document.body.innerText.slice(0, 3000)).catch(() => null);
+        out.inputs = await page.evaluate(() => Array.from(document.querySelectorAll('input')).map((el) => ({
+            name: el.getAttribute('name') || null,
+            id: el.id || null,
+            type: el.getAttribute('type') || null,
+            ariaLabel: el.getAttribute('aria-label') || null,
+            visible: Boolean(el.offsetParent)
+        }))).catch(() => []);
+        out.comboboxes = await page.evaluate(() => Array.from(document.querySelectorAll('[role="combobox"]')).map((el) => ({
+            id: el.id || null,
+            ariaLabel: el.getAttribute('aria-label') || null,
+            text: (el.innerText || '').slice(0, 60)
+        }))).catch(() => []);
+        const png = `${stem}.png`;
+        await page.screenshot({ path: png, fullPage: false }).catch(() => null);
+        if (fs.existsSync(png)) out.screenshot = png;
+        fs.writeFileSync(`${stem}.json`, JSON.stringify(out, null, 2), 'utf8');
+        log(`[${index}] 失败现场已落盘`, { step, url: out.url, shot: out.screenshot });
+    } catch (err) {
+        warn(`[${index}] 取证失败（不影响主流程）`, { message: String(err?.message || err).split('\n')[0] });
+    }
+    return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -1113,8 +1323,9 @@ async function createOne({ client, pool, index, country, usedSims, headless, man
 
     let browser = null;
     let context = null;
+    let page = null; // 提到 try 外层：失败时要靠它抓页面快照
     try {
-        const { browser: b, context: c, page } = await launchBrowser({
+        const launched = await launchBrowser({
             proxy: proxyDev.proxy,
             locale: meta.locale,
             timezone: meta.tz,
@@ -1123,8 +1334,9 @@ async function createOne({ client, pool, index, country, usedSims, headless, man
             chromePath,
             storageState: profile.storageState // 上次落盘的 cookie/localStorage
         });
-        browser = b;
-        context = c;
+        browser = launched.browser;
+        context = launched.context;
+        page = launched.page;
         log(`[${index}] 浏览器已启动（出口走 ${proxyDev.sn} 手机蜂窝）`);
 
         const waitCode = () => waitForCode(client, phone, { timeoutMs: 150000 });
@@ -1164,6 +1376,12 @@ async function createOne({ client, pool, index, country, usedSims, headless, man
         record.status = err?.code === 'MANUAL_INTERVENTION' ? 'manual-fallback' : 'failed';
         record.error = String(err?.message || err).split('\n')[0];
         warn(`[${index}] 失败/需接管`, { code: err?.code, error: record.error, step: err?.step });
+        // 失败现场取证：waitForAny 超时会把"页面到底长什么样"整个丢掉，
+        // 只剩一句"需要人工接管：birthday"，没法判断是选择器变了还是被拦了。
+        if (page) {
+            const diag = await dumpFailureEvidence(page, { index, profileId, step: err?.step || err?.code || 'unknown', profilesRoot });
+            if (diag) record.diagnostic = diag;
+        }
     } finally {
         if (manual && record.status === 'manual-fallback' && context && context.pages().length) {
             // --manual：保留窗口，让用户人工补完；回车后继续下一单（多 worker 串行排队等 stdin）
@@ -1306,7 +1524,7 @@ async function main() {
     const journal = createJournal(accountsRoot);
     const pool = new TunnelPool({
         client,
-        create: (cc, sns) => allocateProxy(client, cc, sns),
+        create: (cc, sns, opts) => allocateProxy(client, cc, sns, opts || {}),
         releaseRemote: (sn) => releaseTunnel(client, sn),
         usedSns,
         perTunnel: args.perTunnel,

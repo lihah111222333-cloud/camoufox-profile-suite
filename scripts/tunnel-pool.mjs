@@ -80,7 +80,9 @@ export class TunnelPool {
                 again.refs += 1;
                 return { dev: again.dev, reused: true, sticky: false };
             }
-            const dev = await this.create(country, this.usedSns);
+            // preferSn 要一路传到 create：跨轮次的粘性靠设备选择落地，
+            // 不能只查 entries（新进程启动时 entries 是空的）。
+            const dev = await this.create(country, this.usedSns, { preferSn });
             this.entries.set(dev.sn, { dev, refs: 1, capacity: this.perTunnel });
             this.createdCount += 1;
             if (this.journal) {
