@@ -78,6 +78,7 @@ export function validateTargets(targetIds) {
         for (const [i, step] of t.flow.entries()) {
             const keys = [];
             if (step.to) keys.push(...(Array.isArray(step.to) ? step.to : [step.to]));
+            if (step.ifPresent) keys.push(step.ifPresent);
             if (step.codeTo) keys.push(step.codeTo);
             if (step.sendTrigger) keys.push(step.sendTrigger);
             if (typeof step.submit === 'string') keys.push(step.submit);
@@ -207,13 +208,15 @@ async function runJob({ job, options, ledger, proxyPool, emailPool, log }) {
                     return createAndStartProfile(id, proxy, opts);
                 });
 
+                // Camoufox 0.5.10-beta.2 的内置 myuri humanize 与 Playwright 1.62 viewport() 存在兼容性崩溃，
+                // 拟人鼠标/打字统一由仓库的 src/utils/human-behavior.js 驱动，因此默认关闭 Camoufox 内置 humanize。
                 const launchOpts = {
                     os: env.os,
                     country: env.country,
                     locale: env.locale,
                     timezoneId: env.timezone,
-                    geoip: options.geoip ?? (lease ? false : true),
-                    humanize: true
+                    geoip: options.geoip ?? false,
+                    humanize: options.camoufoxHumanize ?? false
                 };
 
                 log?.(`[${profileId}] 启动 Camoufox 环境 (${job.country}, email=${emailSource}${lease ? `, exit=${lease.exitIp || redactProxyUrl(lease.url)}` : ', direct'})`);
@@ -278,7 +281,19 @@ async function runJob({ job, options, ledger, proxyPool, emailPool, log }) {
                     }
                 });
 
-                await runner.run();
+                try {
+                    await runner.run();
+                } catch (runErr) {
+                    record.step = runner.currentStep || record.step;
+                    try {
+                        if (typeof page?.url === 'function') record.lastUrl = page.url();
+                    } catch { /* ignore */ }
+                    throw runErr;
+                }
+                record.step = runner.currentStep || 'done';
+                try {
+                    if (typeof page?.url === 'function') record.lastUrl = page.url();
+                } catch { /* ignore */ }
                 if (proxyPool && lease) proxyPool.reportSuccess(lease);
                 record.status = 'success';
                 record.failureCode = null;

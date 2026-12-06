@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-import { listTargets, resolveTarget } from '../farm/core/registry.js';
+import { listTargets, resolveTarget, SELECTORS } from '../farm/core/registry.js';
 import { validateTargets, runFarm } from '../farm/core/runner.js';
 import { FlowRunner, FAILURE } from '../farm/core/flow.js';
 import { ProxyPool, isProxyTransportError, redactProxyUrl } from '../farm/core/proxy-pool.js';
@@ -28,6 +28,8 @@ test('registry: mexc / lbank / weex / zoho / vultr / claude 使用实测 URL 与
     assert.ok(resolveTarget('weex').selectors.emailInput.includes('input[name="username"]'));
     assert.ok(resolveTarget('gemini_ex').selectors.emailInput.includes('[data-testid="emailAddressInput"]'));
     assert.ok(resolveTarget('kucoin').selectors.submitButton.includes('button:has-text("Unlock Your Bonus Now")'));
+    // emailCodeInput 不得裸匹配 BirthYear 这类 number/numeric 生日输入框
+    assert.ok(!SELECTORS.emailCodeInput.includes('input[inputmode="numeric"]'));
 
     const withEmailOtp = listTargets().filter((t) => t.flow.some((s) => s.kind === 'emailOtp'));
     const withSms = listTargets().filter((t) => t.flow.some((s) => s.kind === 'sms'));
@@ -81,6 +83,27 @@ test('ProxyPool: 健康检查、掉线冷却摘除、最小出口阈值与密钥
     assert.equal(lease3.exitIp, '203.0.113.99');
     assert.equal(isProxyTransportError(new Error('page.goto: net::ERR_TUNNEL_CONNECTION_FAILED')), true);
     assert.equal(isProxyTransportError(new Error('403 Forbidden')), false);
+
+    // 并发签出遇到冷却槽位时仍必须分配到不同空闲出口，避免多任务撞车
+    const concPool = new ProxyPool({
+        proxies: [
+            'socks5h://10.1.0.1:1080',
+            'socks5h://10.1.0.2:1080',
+            'socks5h://10.1.0.3:1080',
+            'socks5h://10.1.0.4:1080'
+        ],
+        probe: async (entry) => entry.url.includes('10.1.0.2')
+            ? { ok: false, reason: 'connection_refused' }
+            : { ok: true, exitIp: entry.ip },
+        minHealthy: 2
+    });
+    await concPool.checkAll();
+    const [a, b, c] = await Promise.all([
+        concPool.acquire({ verify: false }),
+        concPool.acquire({ verify: false }),
+        concPool.acquire({ verify: false })
+    ]);
+    assert.equal(new Set([a.id, b.id, c.id]).size, 3);
 });
 
 test('mailbox: 提取 OTP 验证码（含 Quoted-Printable 与 HTML 邮件）及 Dir/HTTP 适配器', async () => {
@@ -307,9 +330,24 @@ test('EmailPool 导入与 provider 归一化: 保留密码中的冒号、过滤�
         assert.equal(pool.get('bad@gmail.com'), null);
         assert.equal(normalizeEmailProvider('gmail'), 'google');
 
-        // createPoolMailbox 在 provider 为 gmail 时能归一化到 google 并忽略旧验证码
-        let evalCount = 0;
+        // createPoolMailbox: 无 storageState 且无 IMAP 的导入账号不该盲等 Webmail 120s，直接快速返回 null
         const box = createPoolMailbox({ emailPool: pool, pollIntervalMs: 100 });
+        const noStateCode = await box.readCode({
+            address: 'ok1@gmail.com',
+            timeoutMs: 2000,
+            context: {
+                newPage: async () => {
+                    throw new Error('should not open webmail without storageState');
+                }
+            }
+        });
+        assert.equal(noStateCode, null);
+
+        // 绑定有效 storageState 后，provider=gmail 归一化到 google 并忽略旧验证码
+        const statePath = path.join(tmpDir, 'ok1-state.json');
+        fs.writeFileSync(statePath, JSON.stringify({ cookies: [], origins: [] }));
+        pool.addAccount({ email: 'ok1@gmail.com', provider: 'gmail', storageStatePath: statePath });
+        let evalCount = 0;
         const code = await box.readCode({
             address: 'ok1@gmail.com',
             timeoutMs: 8000,

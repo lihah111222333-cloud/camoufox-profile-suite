@@ -71,6 +71,7 @@ export class FlowRunner {
         this.identity = identity;
         this.deps = deps;
         this.log = deps.log || (() => {});
+        this.currentStep = null;
         this.vars = {
             email: identity.email,
             password: identity.password,
@@ -111,9 +112,15 @@ export class FlowRunner {
         return value.replace(/\$(\w+)/g, (_, k) => (this.vars[k] ?? ''));
     }
 
-    async step(step) {
+    async step(step, index = null) {
         const kind = step.kind;
-        this.log?.(`step:${kind}`, { to: step.to });
+        const targetLabel = Array.isArray(step.to) ? step.to.join('|') : (step.to || step.codeTo || step.handler || '');
+        this.currentStep = `${index !== null ? `#${index} ` : ''}${kind}${targetLabel ? `:${targetLabel}` : ''}`;
+        this.log?.(`step:${this.currentStep}`, { to: step.to });
+        if (step.ifPresent) {
+            const cond = await this.find(step.ifPresent, { timeout: step.ifPresentTimeout || 3000 });
+            if (!cond) return;
+        }
         switch (kind) {
             case 'goto': {
                 const url = this.render(step.url || this.target.signupUrl);
@@ -182,8 +189,8 @@ export class FlowRunner {
     }
 
     async run() {
-        for (const step of this.target.flow || []) {
-            await this.step(step);
+        for (const [idx, step] of (this.target.flow || []).entries()) {
+            await this.step(step, idx);
         }
     }
 
@@ -205,11 +212,21 @@ export class FlowRunner {
 
     async typeInto(el, text, { sel = null, key = null } = {}) {
         const human = this.deps.human;
+        // 避免 humanType 在失效/被遮挡的 ElementHandle 上卡满 Playwright 30s*2 默认超时
+        const typeTimeoutMs = Math.max(8000, Math.min(20_000, 4000 + String(text || '').length * 300));
         if (human?.humanType) {
+            let timer = null;
             try {
-                const ok = await human.humanType(this.page, el, text, { minDelay: 45, maxDelay: 140 });
+                const humanPromise = Promise.resolve(human.humanType(this.page, el, text, { minDelay: 45, maxDelay: 140 }))
+                    .catch(() => false);
+                const ok = await Promise.race([
+                    humanPromise,
+                    new Promise((resolve) => { timer = setTimeout(() => resolve(false), typeTimeoutMs); })
+                ]);
                 if (ok !== false) return;
-            } catch { /* 退回重定位原生输入 */ }
+            } catch { /* 退回重定位原生输入 */ } finally {
+                if (timer) clearTimeout(timer);
+            }
         }
 
         // SPA 输入框常在 focus/clear 瞬间被 React 重建导致旧 ElementHandle 脱钩；优先用 locator 或重查句柄
@@ -229,10 +246,17 @@ export class FlowRunner {
     async clickEl(el, { sel = null, key = null } = {}) {
         const human = this.deps.human;
         if (human?.humanClick) {
+            let timer = null;
             try {
-                const ok = await human.humanClick(this.page, el);
+                const clickPromise = Promise.resolve(human.humanClick(this.page, el)).catch(() => false);
+                const ok = await Promise.race([
+                    clickPromise,
+                    new Promise((resolve) => { timer = setTimeout(() => resolve(false), 10_000); })
+                ]);
                 if (ok !== false) return;
-            } catch { /* 退回重定位原生点击 */ }
+            } catch { /* 退回重定位原生点击 */ } finally {
+                if (timer) clearTimeout(timer);
+            }
         }
 
         if (sel && typeof this.page?.locator === 'function') {

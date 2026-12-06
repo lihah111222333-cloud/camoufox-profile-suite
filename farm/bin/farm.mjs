@@ -190,6 +190,7 @@ async function cmdRun(args, { defaultTargets = ['mexc'] } = {}) {
         minHealthyProxies: Number(args['min-healthy'] || 3),
         maxProxySwitches: Number(args['max-proxy-switches'] || 3),
         gotoTimeoutMs: Number(args['goto-timeout'] || process.env.FARM_GOTO_TIMEOUT_MS || 120_000),
+        geoip: args.geoip !== undefined ? String(args.geoip) !== 'false' : undefined,
         mailbox,
         sms,
         captcha,

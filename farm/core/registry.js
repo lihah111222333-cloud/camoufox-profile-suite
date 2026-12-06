@@ -55,6 +55,20 @@ export const SELECTORS = Object.freeze({
         'input[name="firstname"]',
         'input[autocomplete="name"]'
     ],
+    firstNameInput: [
+        'input#firstNameInput',
+        'input#sfirstname',
+        'input[name="firstName"]',
+        'input[name="firstname"]',
+        'input[autocomplete="given-name"]'
+    ],
+    lastNameInput: [
+        'input#lastNameInput',
+        'input#lastname',
+        'input[name="lastName"]',
+        'input[name="lastname"]',
+        'input[autocomplete="family-name"]'
+    ],
     usernameInput: [
         'input#username',
         'input[name="username"]',
@@ -114,7 +128,7 @@ export const SELECTORS = Object.freeze({
         'input[name="code"]',
         'input[name="otp"]',
         '[data-testid*="verification-code" i]',
-        'input[inputmode="numeric"]'
+        'input[inputmode="numeric"]:not([name*="year" i]):not([name*="birth" i]):not([name*="day" i]):not([name*="month" i]):not([name*="age" i]):not([type="number"])'
     ],
     emailCodeInput: [
         'input[autocomplete="one-time-code"]',
@@ -124,7 +138,8 @@ export const SELECTORS = Object.freeze({
         '[data-testid*="email-code" i] input',
         '[data-testid*="verification" i] input',
         'input[placeholder*="code" i]',
-        'input[inputmode="numeric"]'
+        'input[placeholder*="otp" i]',
+        'input[inputmode="numeric"]:not([name*="year" i]):not([name*="birth" i]):not([name*="day" i]):not([name*="month" i]):not([name*="age" i]):not([type="number"])'
     ],
     captchaFrames: [
         'iframe[src*="recaptcha"]',
@@ -405,14 +420,21 @@ export const TARGETS = Object.freeze({
         limits: { perEnvPerDay: 2, perIpPerDay: 3, minIntervalMs: 10 * 60_000 },
         selectors: {
             emailInput: ['input[type="email"]', 'input[name="email"]', 'input[aria-label="Email"]'],
+            domainDropdown: ['#domainDropdownId', 'button[id*="domainDropdown"]'],
             submitButton: ['[data-testid="primaryButton"]', 'button[type="submit"]']
         },
         flow: [
             { kind: 'goto', url: '$signupUrl' },
             { kind: 'fill', to: 'emailInput', value: '$email' },
             { kind: 'click', to: 'submitButton' },
+            // Microsoft 检测到 @outlook.com 后会切到 "New email + @outlook.com 下拉框" 模式，此时只填 localpart
+            { kind: 'fill', to: 'emailInput', value: '$username', ifPresent: 'domainDropdown', ifPresentTimeout: 4500 },
+            { kind: 'click', to: 'submitButton', ifPresent: 'domainDropdown', ifPresentTimeout: 1500 },
             { kind: 'fill', to: 'passwordInput', value: '$password' },
             { kind: 'click', to: 'submitButton' },
+            { kind: 'fill', to: 'firstNameInput', value: '$firstName', optional: true, timeout: 6000 },
+            { kind: 'fill', to: 'lastNameInput', value: '$lastName', optional: true, timeout: 4000 },
+            { kind: 'click', to: 'submitButton', optional: true, timeout: 4000 },
             { kind: 'captcha', optional: true },
             { kind: 'emailOtp', codeTo: 'emailCodeInput', optional: true },
             { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 45000 }
@@ -423,15 +445,17 @@ export const TARGETS = Object.freeze({
         signupUrl: 'https://account.proton.me/mail/signup',
         emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         selectors: {
+            planNextButton: ['button:has-text("Free")'],
             usernameInput: ['input#username', '[data-testid="input-input-element"]'],
             passwordInput: ['input#password', 'input[type="password"]'],
-            submitButton: ['button[type="submit"]', 'button:has-text("Create account")', 'button:has-text("Start using Proton")']
+            submitButton: ['[data-testid="signup-submit"]', 'button[type="submit"]', 'button:has-text("Start using Proton")', 'button:has-text("Create account")']
         },
         flow: [
             { kind: 'goto', url: '$signupUrl' },
             { kind: 'fill', to: 'usernameInput', value: '$username' },
             { kind: 'fill', to: 'passwordInput', value: '$password' },
-            { kind: 'fill', to: 'confirmPassword', value: '$password', optional: true },
+            { kind: 'fill', to: 'confirmPassword', value: '$password', optional: true, timeout: 3000 },
+            { kind: 'click', to: 'planNextButton', optional: true, timeout: 5000 },
             { kind: 'click', to: 'submitButton' },
             { kind: 'captcha', optional: true },
             { kind: 'emailOtp', codeTo: 'emailCodeInput', optional: true },
@@ -444,22 +468,26 @@ export const TARGETS = Object.freeze({
         signupUrl: 'https://www.zoho.com/mail/',
         emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         selectors: {
-            emailOptionButton: ['input#personal', 'label[for="personal"]'],
-            nameInput: ['input#fullname', 'input[name="firstname"]'],
-            emailInput: ['input#email', 'input[name="email"]'],
+            emailOptionButton: ['label[for="personal"]', 'input#personal'],
+            usernameInput: ['input#usernameid', 'input[name="username"]'],
+            emailInput: ['input#email', 'input[name="email"]', 'input#emailmoile', 'input[name="emailormobile"]'],
+            firstNameInput: ['input#sfirstname', 'input#fullname', 'input[name="firstname"]'],
+            lastNameInput: ['input#lastname', 'input[name="lastname"]'],
             passwordInput: ['input#password', 'input[name="password"]'],
-            phoneInput: ['input#mobile', 'input[name="r_address/1.phone"]'],
+            phoneInput: ['input#rmobile', 'input[name="rmobile"]', 'input#mobile', 'input[name="r_address/1.phone"]'],
             agreeCheckbox: ['input#tos', 'input[name="tos"]'],
             submitButton: ['input#signupbtn', 'button[type="submit"]']
         },
         flow: [
             { kind: 'goto', url: '$signupUrl' },
             { kind: 'click', to: 'cookieAccept', optional: true, timeout: 3000 },
-            { kind: 'click', to: 'emailOptionButton', optional: true, timeout: 4000 },
-            { kind: 'fill', to: 'nameInput', value: '$fullName', optional: true },
+            { kind: 'click', to: 'emailOptionButton', optional: true, timeout: 5000 },
             { kind: 'fill', to: 'emailInput', value: '$email' },
+            { kind: 'fill', to: 'usernameInput', value: '$username', optional: true, timeout: 4000 },
             { kind: 'fill', to: 'passwordInput', value: '$password' },
-            { kind: 'check', to: 'agreeCheckbox' },
+            { kind: 'fill', to: 'firstNameInput', value: '$firstName', optional: true, timeout: 4000 },
+            { kind: 'fill', to: 'lastNameInput', value: '$lastName', optional: true, timeout: 4000 },
+            { kind: 'check', to: 'agreeCheckbox', optional: true },
             { kind: 'sms', to: 'phoneInput', codeTo: 'codeInput', optional: true },
             { kind: 'click', to: 'submitButton' },
             { kind: 'emailOtp', codeTo: 'emailCodeInput', optional: true },

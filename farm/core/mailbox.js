@@ -452,7 +452,11 @@ export function createPoolMailbox({ emailPool, fallbackMailbox = null, pollInter
                 if (code) return code;
             }
 
-            if (context && WEBMAIL_CONFIG[provider]) {
+            // 仅当账号具备已落盘的登录态（或未提供 emailPool 且调用方显式注入了已登录 context）时才尝试 Webmail 读码；
+            // 纯文本导入的无 storageState 账号打开 Webmail 只会被跳去登录页白等满 120s。
+            const hasSavedState = Boolean(acc?.storageStatePath && fs.existsSync(acc.storageStatePath));
+            const canTryWebmail = Boolean(context && WEBMAIL_CONFIG[provider] && (hasSavedState || !acc));
+            if (canTryWebmail) {
                 const code = await readOtpFromWebmailTab({
                     context,
                     provider,
@@ -463,6 +467,8 @@ export function createPoolMailbox({ emailPool, fallbackMailbox = null, pollInter
                     log
                 });
                 if (code) return code;
+            } else if (acc && context && WEBMAIL_CONFIG[provider] && !hasSavedState) {
+                log?.(`[mailbox:pool] 账号 ${acc.email} 未绑定 storageState/IMAP，跳过同浏览器 Webmail 轮询`);
             }
 
             if (fallbackMailbox?.readCode) {

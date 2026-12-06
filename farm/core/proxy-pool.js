@@ -300,6 +300,10 @@ export class ProxyPool {
             }
             slot.inFlight += 1;
             slot.totalUses += 1;
+            const chosenIdx = this.slots.indexOf(slot);
+            if (chosenIdx >= 0 && this.slots.length > 0) {
+                this._cursor = (chosenIdx + 1) % this.slots.length;
+            }
             return {
                 id: slot.entry.id,
                 url: slot.entry.url,
@@ -345,7 +349,6 @@ export class ProxyPool {
         const len = this.slots.length;
         if (len === 0) return [];
         const start = this._cursor % len;
-        this._cursor = (this._cursor + 1) % len;
 
         const matching = [];
         const generic = [];
@@ -358,6 +361,10 @@ export class ProxyPool {
             if (country && slot.entry.country === country) matching.push(slot);
             else generic.push(slot);
         }
+        // 并发签出时优先挑空闲（inFlight 最小）出口，避免多任务撞到同一条线路
+        const byLoad = (a, b) => (a.inFlight - b.inFlight) || (a.totalUses - b.totalUses);
+        matching.sort(byLoad);
+        generic.sort(byLoad);
         return [...matching, ...generic];
     }
 

@@ -8,8 +8,6 @@
  * FARM_CAPTCHA_POLICY=wait（默认），会等待挑战消失；若显式接入外部求解器回调则由回调处理。
  */
 
-import { clickRecaptchaRefreshButton, setupOMOCaptchaExtension } from '../../src/captcha/omo-handler.js';
-
 export function createCaptchaAdapter(opts = {}) {
     const mode = String(opts.mode || process.env.FARM_CAPTCHA_MODE || 'omo').toLowerCase();
 
@@ -20,6 +18,8 @@ export function createCaptchaAdapter(opts = {}) {
             if (typeof opts.solver === 'function') {
                 return opts.solver({ page, kind });
             }
+            // 懒加载 src/captcha/omo-handler.js，避免仅执行 list/plan/pool-status 等只读子命令时触发全局 config 告警
+            const { clickRecaptchaRefreshButton, setupOMOCaptchaExtension } = await import('../../src/captcha/omo-handler.js');
             // 复用 src/captcha/omo-handler.js 的扩展触发逻辑（Firefox/Camoufox 会安全跳过）
             await setupOMOCaptchaExtension(page).catch(() => false);
             if (kind === 'recaptcha-v2') {
