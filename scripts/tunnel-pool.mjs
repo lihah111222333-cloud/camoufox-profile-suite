@@ -94,7 +94,11 @@ export class TunnelPool {
         }
     }
 
-    /** 归还一个出口引用；refs 归零才释放服务端隧道并把设备放回候选池。 */
+    /** 归还一个出口引用；refs 归零才释放服务端隧道并把设备放回候选池。
+     *  顺序是硬约束：先远端 DELETE 成功，才销账 + 把设备放回候选池。
+     *  远端 5xx / 网络抖动导致 DELETE 失败时，**保留账本条目**（它成了孤儿，
+     *  交给 --reap-orphans 按账本回收），设备也不放回池——否则下一个 worker 挑到它
+     *  会被 exclude_has_tunnel 挡住，白等到超时。 */
     async release(sn) {
         if (!sn) return { released: false };
         const e = this.entries.get(sn);
@@ -102,22 +106,30 @@ export class TunnelPool {
         e.refs -= 1;
         if (e.refs > 0) return { released: false, refs: e.refs };
         this.entries.delete(sn);
-        await this.releaseRemote(sn);
+        const remote = await this.releaseRemote(sn);
+        if (remote === false) {
+            // 远端没删掉：账本留着，把引用补回去，让 drainAll / reap 继续负责它
+            e.refs = 0;
+            this.entries.set(sn, e);
+            return { released: false, orphan: true, sn };
+        }
         if (this.journal) this.journal.remove(sn); // 销账：正常释放的隧道不该再被当孤儿
         this.usedSns.delete(sn); // 隧道确实删掉了，设备重新入池（Patch A）
         return { released: true };
     }
 
-    /** 退出/信号兜底：把所有隧道一次性拆掉。 */
+    /** 退出/信号兜底：把所有隧道一次性拆掉。远端删不掉的留在账本里当孤儿。 */
     async drainAll() {
         const sns = [...this.entries.keys()];
         this.entries.clear();
+        const orphans = [];
         for (const sn of sns) {
-            await this.releaseRemote(sn);
+            const remote = await this.releaseRemote(sn);
+            if (remote === false) { orphans.push(sn); continue; }
             if (this.journal) this.journal.remove(sn);
             this.usedSns.delete(sn);
         }
-        return sns;
+        return { sns, orphans };
     }
 
     _findReusable(country) {

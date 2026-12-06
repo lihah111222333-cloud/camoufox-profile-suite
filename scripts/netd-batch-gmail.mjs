@@ -264,13 +264,23 @@ async function pickCandidate(client, country, usedSns, { preferSn } = {}) {
 }
 
 /** 释放一条隧道（DELETE），让设备重新进入「无隧道」候选池；best-effort，失败只告警不抛。 */
+/** 删服务端隧道并返回是否**确认删除**。
+ *  返回 false 时调用方必须保留账本条目（中继 502 窗口里 DELETE 会失败，
+ *  静默吞掉失败却照样销账，服务端就留下一条没人认领的孤儿隧道）。 */
 async function releaseTunnel(client, sn) {
-    if (!sn) return;
-    try {
-        await client.request(`/api/v1/frontend/tunnels/${encodeURIComponent(String(sn))}`, { method: 'DELETE' });
-    } catch (err) {
-        warn('释放隧道失败', { sn, code: err?.code, message: err?.message });
+    if (!sn) return true;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            await client.request(`/api/v1/frontend/tunnels/${encodeURIComponent(String(sn))}`, { method: 'DELETE' });
+            return true;
+        } catch (err) {
+            const transient = isTransientEdgeError(err);
+            warn('释放隧道失败', { sn, attempt, transient, code: err?.code, message: err?.message });
+            if (!transient || attempt === 3) return false;
+            await sleep(transientBackoffMs(err, attempt));
+        }
     }
+    return false;
 }
 
 /** 只为浏览器出口分配一台代理设备 + 隧道。 */
@@ -321,6 +331,30 @@ function isTransientEdgeError(err) {
 function transientBackoffMs(err, attempt) {
     if (!isTransientEdgeError(err)) return 0;
     return Math.min(2000 * (attempt + 1), 8000);
+}
+
+/** 对中继 5xx / 网络抖动按**时间预算**重试（不是按次数）。
+ *  2026-12-06 实测：中继每隔约十分钟有一段 1~2 分钟的 502 窗口，
+ *  按次数重试的预算会被窗口吃掉，整轮任务白跑。 */
+async function withEdgeRetry(label, fn, { budgetMs = 120000, maxAttempts = 20 } = {}) {
+    const deadline = Date.now() + budgetMs;
+    let attempt = 0;
+    let lastErr = null;
+    while (attempt < maxAttempts) {
+        attempt += 1;
+        try {
+            return await fn();
+        } catch (err) {
+            lastErr = err;
+            if (!isTransientEdgeError(err)) throw err;
+            const left = deadline - Date.now();
+            if (left <= 0) break;
+            const wait = Math.min(transientBackoffMs(err, attempt), left);
+            warn(`${label}失败，${wait}ms 后重试`, { attempt, code: err?.code, message: err?.message });
+            await sleep(wait);
+        }
+    }
+    throw lastErr || Object.assign(new Error(`${label}超时`), { code: 'edge_retry_budget_exhausted' });
 }
 
 async function allocateProxy(client, country, usedSns, { preferSn } = {}) {
@@ -648,6 +682,45 @@ function buildSignupUrl(locale = 'en-US') {
     return url.toString();
 }
 
+/**
+ * 把 Google 账号流程的界面语言钉在英语上——在**网络层**做。
+ * 2026-12-06 实测：camoufox 指纹层会按设备语种重写每个请求的 Accept-Language，
+ * 同一轮里 hl 从 vi→az→bs→ca→cy→cs→es-ES 乱跳，每次切语言整页重渲染，
+ * 把刚填好的生日/性别抹掉，表现成「birthday/username 卡住」的连环误报。
+ * 启动层 prefs 是第一道；这里对 document 请求再改写 hl 与 accept-language，语言只由本函数决定。
+ */
+async function pinUiLanguage(page) {
+    try {
+        await page.route('**/*', async (route) => {
+            const req = route.request();
+            if (req.resourceType() !== 'document') return route.continue();
+            let u;
+            try {
+                u = new URL(req.url());
+            } catch {
+                return route.continue();
+            }
+            const host = u.hostname;
+            const isGoogleDoc = host === 'accounts.google.com'
+                || host === 'www.google.com'
+                || host === 'g.co'
+                || host === 'accounts.youtube.com';
+            if (!isGoogleDoc) return route.continue();
+            u.searchParams.set('hl', 'en');
+            const headers = { ...req.headers(), 'accept-language': 'en-US,en;q=0.9' };
+            try {
+                return await route.continue({ url: u.toString(), headers });
+            } catch {
+                return route.continue();
+            }
+        });
+        return true;
+    } catch (err) {
+        warn('语言钉住失败（路由不可用），界面语言可能不稳定', { message: String(err?.message || err).split('\n')[0] });
+        return false;
+    }
+}
+
 async function launchBrowser({ proxy, locale = 'en-US', countryLocale, timezone, headless = true, browser = 'camoufox', chromePath, storageState }) {
     const effectiveLocale = resolveLocale(locale, countryLocale);
     const proxyOpt = normalizeProxyOption(proxy) || null;
@@ -686,6 +759,7 @@ async function launchBrowser({ proxy, locale = 'en-US', countryLocale, timezone,
             Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
         });
         const page = await context.newPage();
+        await pinUiLanguage(page);
         return { browser: browserObj, context, page };
     }
 
@@ -716,9 +790,11 @@ async function launchBrowser({ proxy, locale = 'en-US', countryLocale, timezone,
     }
     if (!context) {
         const page = await browserObj.newPage();
+        await pinUiLanguage(page);
         return { browser: browserObj, context: page.context(), page };
     }
     const page = await context.newPage();
+    await pinUiLanguage(page);
     return { browser: browserObj, context, page };
 }
 
@@ -1134,8 +1210,10 @@ async function selectFieldComboboxOption(page, {
             const info = await inspectElement(loc);
             if (isLanguagePickerElement(info)) continue;
             if (await selectNativeSelectOption(loc, { dataValues, labelPatterns, strategy })) {
+                log('  走原生 select 路径完成选择', { field, selector: sel });
                 return true;
             }
+            log('  原生 select 存在但没选中目标值', { field, selector: sel });
         } catch { /* 尝试下一个 */ }
     }
 
@@ -1164,7 +1242,12 @@ async function selectFieldComboboxOption(page, {
     if (!trigger && typeof formComboboxIndex === 'number' && formComboboxIndex >= 0) {
         for (const scopeSel of [
             'form [role="combobox"]:not(footer [role="combobox"]):not([role="contentinfo"] [role="combobox"])',
-            'main [role="combobox"]:not(footer [role="combobox"]):not([role="contentinfo"] [role="combobox"])'
+            'main [role="combobox"]:not(footer [role="combobox"]):not([role="contentinfo"] [role="combobox"])',
+            // 2026-12-06 实测：生日页的 combobox 没有 id、外面也没有 <form>/<main> 包裹
+            // （诊断里 4 个 combobox 的 id 全是 null），只管 form/main 会一个都找不到，
+            // 于是 selectMonth 直接返回 false → 误报 birthday-month。
+            // 这里放开到全页，靠 isLanguagePickerElement（footer / 语言标签 / data-value 形态）排掉页脚语言选择器。
+            '[role="combobox"]:not(footer [role="combobox"]):not([role="contentinfo"] [role="combobox"])'
         ]) {
             const list = page.locator(scopeSel);
             const total = await safeCount(list);
@@ -1190,8 +1273,28 @@ async function selectFieldComboboxOption(page, {
         }
     }
 
-    if (!trigger) return false;
-    if (isLanguagePickerElement(triggerInfo)) return false;
+    // 现场必需：这行日志能直接区分「找不到触发器」和「找到但选项没选中」，
+    // 否则两者都表现为 birthday-month，白跑一轮。
+    log('  下拉字段定位', {
+        field,
+        trigger: Boolean(trigger),
+        id: triggerInfo?.id || null,
+        ariaLabel: triggerInfo?.ariaLabel || null,
+        ariaControls: triggerInfo?.ariaControls || null
+    });
+    if (!trigger) {
+        warn('  没找到字段专属下拉触发器', { field });
+        return false;
+    }
+    if (isLanguagePickerElement(triggerInfo)) {
+        warn('  触发器被判定成语言选择器，跳过', {
+            field,
+            inFooter: Boolean(triggerInfo?.inFooter),
+            ariaLabel: triggerInfo?.ariaLabel || null,
+            id: triggerInfo?.id || null
+        });
+        return false;
+    }
 
     // 3) 点开 combobox，并在其专属 listbox 中匹配选项；失败必定按 Escape 关闭
     let opened = false;
@@ -1216,7 +1319,9 @@ async function selectFieldComboboxOption(page, {
         }
         for (const lbSel of [
             'form [role="listbox"]:not(footer [role="listbox"]):not([role="contentinfo"] [role="listbox"])',
-            'main [role="listbox"]:not(footer [role="listbox"]):not([role="contentinfo"] [role="listbox"])'
+            'main [role="listbox"]:not(footer [role="listbox"]):not([role="contentinfo"] [role="listbox"])',
+            // 同 2b：列表浮层常常挂在 body 上，不在 form/main 里；只看可见的、非页脚的
+            '[role="listbox"]:visible:not(footer [role="listbox"]):not([role="contentinfo"] [role="listbox"])'
         ]) {
             const lbs = page.locator(lbSel);
             const cnt = await safeCount(lbs);
@@ -1236,14 +1341,26 @@ async function selectFieldComboboxOption(page, {
         }
 
         if (!scopedListbox) {
+            log('  下拉展开后没有可用选项列表', { field, controlsId: controlsId || null });
             await closeOpenDropdown(page);
             return false;
         }
 
+        // 选项可能不在 aria-controls 指到的容器里（实测 #c6/#c12 里 0 个 option，
+        // 真正的 li[role=option] 挂在浮层上）。所以统一取一次选项来源：
+        // 容器内有就用容器的，没有就退回「当前可见的 option」——闭着的其它下拉不可见，天然被排除。
+        const optionLocator = async () => {
+            const scoped = scopedListbox.locator('[role="option"]');
+            if ((await safeCount(scoped)) > 0) return { loc: scoped, scoped: true };
+            const globalVisible = page.locator('[role="option"]:visible');
+            return { loc: globalVisible, scoped: false };
+        };
+
         const tryByDataValue = async () => {
             for (const v of dataValues) {
+                const src = await optionLocator();
                 const opt = firstLocator(
-                    scopedListbox.locator(`[role="option"][data-value="${escapeCssAttr(v)}"]`)
+                    src.loc.locator(`[role="option"][data-value="${escapeCssAttr(v)}"], [data-value="${escapeCssAttr(v)}"]`)
                 );
                 if ((await safeCount(opt)) === 0) continue;
                 const optInfo = await inspectElement(opt);
@@ -1256,7 +1373,8 @@ async function selectFieldComboboxOption(page, {
 
         const tryByLabel = async () => {
             if (!labelPatterns.length) return false;
-            const opts = scopedListbox.locator('[role="option"]');
+            const src = await optionLocator();
+            const opts = src.loc;
             const cnt = await safeCount(opts);
             for (let i = 0; i < cnt; i++) {
                 const opt = typeof opts.nth === 'function' ? opts.nth(i) : opts;
@@ -1274,7 +1392,8 @@ async function selectFieldComboboxOption(page, {
 
         const tryByScopedFallbackIndex = async () => {
             if (typeof fallbackIndex !== 'number' || fallbackIndex < 0) return false;
-            const opts = scopedListbox.locator('[role="option"]');
+            const src = await optionLocator();
+            const opts = src.loc;
             const cnt = await safeCount(opts);
             if (fallbackIndex >= cnt) return false;
             const opt = typeof opts.nth === 'function' ? opts.nth(fallbackIndex) : opts;
@@ -1284,16 +1403,76 @@ async function selectFieldComboboxOption(page, {
             return true;
         };
 
+        const readTriggerText = async () => {
+            try {
+                if (typeof trigger.innerText === 'function') return String(await trigger.innerText()).trim();
+            } catch { /* mock 可能没有 innerText */ }
+            return '';
+        };
+        const beforeText = await readTriggerText();
+        // 「点中了」不等于「选上了」：Material 列表上 option.click() 经常返回成功但值没提交
+        // （2026-12-06 实测同一个月份下拉，点击返回 true、页面仍是占位符）。所以以触发器
+        // 显示值是否变化为准，并允许用键盘路径补一次。
+        const pickedOk = async () => {
+            // 读不到触发器文本（单元测试的轻量 mock / 某些版本 DOM）时以点击结果为准，
+            // 否则真实页面之外的场景会被这条校验整片判失败。
+            if (!beforeText) return true;
+            const t = await readTriggerText();
+            if (!t || t === beforeText) return false;
+            // 触发器文本变了就说明值提交了：Material 下拉只有选中才改这段文本。
+            // 这里不能再拿 labelPatterns 判一次——实测 9 月的英文名不在词表里，
+            // 于是「已经选中 September」被自己的校验判成失败，白扔掉一次成功选择。
+            if (labelPatterns.length && !labelPatterns.some((re) => re.test(t))) {
+                log('  选中值与多语言词表不一致（按文本变化视为成功）', { field, text: t.slice(0, 40) });
+            }
+            return true;
+        };
+
         const matched = strategy === 'label-first'
             ? ((await tryByLabel()) || (await tryByDataValue()) || (await tryByScopedFallbackIndex()))
             : ((await tryByDataValue()) || (await tryByLabel()) || (await tryByScopedFallbackIndex()));
 
-        if (!matched) {
-            await closeOpenDropdown(page);
-            return false;
+        if (matched && (await pickedOk())) return true;
+
+        const src2 = await optionLocator();
+        const opts = src2.loc;
+        const cnt = await safeCount(opts);
+        const texts = [];
+        for (let i = 0; i < Math.min(cnt, 40); i++) {
+            const o = typeof opts.nth === 'function' ? opts.nth(i) : opts;
+            texts.push(String((await readOptionText(o).catch?.(() => '')) || '').trim().split('\n')[0]);
         }
-        return true;
-    } catch {
+        if (!matched) {
+            log('  选项列表里没匹配到目标值', { field, options: cnt, preview: texts.slice(0, 14), dataValues, strategy });
+        } else {
+            log('  点击后下拉值没变，改用键盘选择', { field, before: beforeText, options: cnt, preview: texts.slice(0, 14) });
+        }
+
+        // 键盘路径：Home 定位到第一项，再按序号下移，回车提交。
+        // 位置是语种无关的（月份 1..12 顺序固定、性别 女/男/其他 顺序固定），
+        // 所以文案匹配不上时它也能兜住。
+        let idx = labelPatterns.length ? texts.findIndex((t) => t && labelPatterns.some((re) => re.test(t))) : -1;
+        if (idx < 0 && typeof fallbackIndex === 'number' && fallbackIndex >= 0 && fallbackIndex < cnt) idx = fallbackIndex;
+        if (idx >= 0) {
+            await closeOpenDropdown(page);
+            await trigger.click({ timeout: 8000 }).catch(() => {});
+            await sleep(300);
+            await page.keyboard?.press?.('Home').catch?.(() => {});
+            for (let i = 0; i < idx; i++) await page.keyboard?.press?.('ArrowDown').catch?.(() => {});
+            await page.keyboard?.press?.('Enter').catch?.(() => {});
+            await sleep(450);
+            if (await pickedOk()) {
+                log('  键盘选择成功', { field, index: idx });
+                return true;
+            }
+            log('  键盘选择后下拉值仍未变', { field, index: idx, after: await readTriggerText() });
+        }
+        await closeOpenDropdown(page);
+        return false;
+    } catch (err) {
+        // 这里以前是空 catch，异常被吞成「返回 false」，日志里只能看到 birthday-month，
+        // 完全分不清是选择器没匹配还是运行期报错。
+        warn('  下拉字段选择异常', { field, message: String(err?.message || err).split('\n')[0] });
         if (opened) await closeOpenDropdown(page);
         return false;
     }
@@ -1387,7 +1566,38 @@ async function fillBirthdayGender(page, data) {
     if (!(await clickNext(page, { selectors: ['#birthdaygenderNext button', '#birthdaygenderNext [role="button"]'] }))) {
         throw new ManualIntervention('birthday-next');
     }
-    await page.waitForTimeout?.(1800);
+    // URL 会先变、DOM 后变：实测出现过「URL 已经是 /signup/username，页面标题与可见控件
+    // 仍是 Basic information（日期框在、内容被抹空）」，下游 fillUsername 于是空等 30 秒
+    // 报 username 卡住。这里以**可见视图**为准等真实切换。
+    // 单元测试用轻量 mock（可见性语义不真），这条等待只在真实浏览器上执行。
+    const realPage = typeof page?.route === 'function' && typeof page?.keyboard?.press === 'function';
+    if (realPage && !(await waitBirthdayViewGone(page, 20000))) {
+        warn('  生日页视图没有真正切换，重填一轮', { url: page.url() });
+        if (!(await waitBirthdayViewGone(page, 5000))) {
+            throw new ManualIntervention('birthday-next');
+        }
+    }
+}
+
+/** 生日视图是否真的退场：日期输入框不可见，或用户名步骤的控件已经可见。 */
+async function waitBirthdayViewGone(page, timeoutMs = 20000) {
+    // 轻量 mock / 无路由能力的 page：没有真实可见性语义，直接放行。
+    if (typeof page?.route !== 'function') return true;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        try {
+            const day = firstLocator(page.locator('input[name="day"], input#day'));
+            const dayVisible = (await safeCount(day)) > 0 && (await isLocatorVisible(day));
+            const userReady = await waitForAnyVisible(page, [
+                'input[name="Username"]',
+                'input[name="username"]',
+                'input[name="usernameRadio"]'
+            ], 0).catch(() => null);
+            if (!dayVisible || userReady) return true;
+        } catch { /* 页面切换中，继续等 */ }
+        await sleep(500);
+    }
+    return false;
 }
 
 /** 等到某个选择器「可见」为止。waitForAny 只看存在不看可见，
@@ -1527,6 +1737,68 @@ async function extractQrUrl(page) {
     }).catch(() => null);
 }
 
+/** 用 jsqr 从 PNG 二进制里解出二维码内容（Google 的二维码只存在于位图里，DOM 拿不到明文 URL）。
+ *  失败返回 null，不抛。 */
+async function decodeQrFromPng(buf) {
+    try {
+        const { PNG } = await import('pngjs');
+        const jsQR = (await import('jsqr')).default;
+        const png = PNG.sync.read(buf);
+        const res = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
+        const text = res && res.data ? String(res.data).trim() : '';
+        return text || null;
+    } catch {
+        return null;
+    }
+}
+
+/** 从页面里所有位图载体（data-URI img / canvas / 元素截图 / 整页截图）解二维码。
+ *  2026-12-06 实测：crossflow QR 页的 DOM 里没有 devicephoneverification/g.co 明文，
+ *  extractQrUrl 的 6 条选择器策略全部落空，只能解码位图。 */
+async function extractQrFromImages(page) {
+    const dataUrls = await page.evaluate(() => {
+        const out = [];
+        for (const img of document.querySelectorAll('img')) {
+            const s = img.currentSrc || img.src || '';
+            if (String(s).startsWith('data:')) out.push(s);
+        }
+        for (const cv of document.querySelectorAll('canvas')) {
+            try {
+                const s = cv.toDataURL('image/png');
+                if (s && s.length > 100) out.push(s);
+            } catch { /* 跨源画布，跳过 */ }
+        }
+        return out;
+    }).catch(() => []);
+    for (const du of dataUrls) {
+        const b64 = String(du).split(',')[1];
+        if (!b64) continue;
+        const txt = await decodeQrFromPng(Buffer.from(b64, 'base64'));
+        if (txt) return txt;
+    }
+
+    // 逐个位图元素截图解码（先挑面积够大的元素，Google logo 会被尺寸过滤掉）
+    for (const sel of ['img[src^="data:image"]', 'canvas', 'img']) {
+        const loc = page.locator(sel).first();
+        try {
+            if ((await loc.count()) === 0) continue;
+            const box = await loc.boundingBox().catch(() => null);
+            if (!box || box.width < 80 || box.height < 80) continue;
+            const shot = await loc.screenshot({ timeout: 8000 });
+            const txt = await decodeQrFromPng(shot);
+            if (txt) return txt;
+        } catch { /* 试下一个选择器 */ }
+    }
+
+    // 整页截图兜底：实测 Google 的二维码在整页截图里也能解出来
+    try {
+        const shot = await page.screenshot({ fullPage: false });
+        return await decodeQrFromPng(shot);
+    } catch {
+        return null;
+    }
+}
+
 function feedQrToVphone(qrUrl, machine) {
     const out = execFileSync(VPHONE_CLI, ['guest', 'rpc', machine, 'apps.open_url', JSON.stringify({ url: qrUrl })], {
         encoding: 'utf8',
@@ -1541,15 +1813,21 @@ async function handleCrossflowQr(page) {
     if (!onQr) return false;
     log('  检测到 crossflow QR 验证页，改用本机 vphone 扫码（不降级）');
 
+    // 两级取证：DOM 明文 → 位图解码。实测 QR 页 DOM 里没有明文 URL，
+    // 所以位图解码是主路径，不是兜底。
     let qrUrl = null;
-    for (let i = 0; i < 15 && !qrUrl; i++) {
+    let how = null;
+    for (let i = 0; i < 18 && !qrUrl; i++) {
         qrUrl = await extractQrUrl(page);
-        if (!qrUrl) await sleep(1000);
+        if (qrUrl) { how = 'dom'; break; }
+        qrUrl = await extractQrFromImages(page);
+        if (qrUrl) { how = 'qr-decode'; break; }
+        await sleep(1500);
     }
     if (!qrUrl) {
         throw new ManualIntervention('qr-extract');
     }
-    log('  提取到二维码 URL，喂给 vphone', { machine: VPHONE_MACHINE(), url: qrUrl.slice(0, 90) });
+    log('  二维码内容已取得', { how, machine: VPHONE_MACHINE(), payload: qrUrl.slice(0, 120) });
     try {
         const out = feedQrToVphone(qrUrl, VPHONE_MACHINE());
         log('  vphone apps.open_url 已提交', { reply: String(out).trim().slice(0, 160) });
@@ -1785,6 +2063,24 @@ async function dumpFailureEvidence(page, { index, profileId, step, profilesRoot 
             ariaLabel: el.getAttribute('aria-label') || null,
             text: (el.innerText || '').slice(0, 60)
         }))).catch(() => []);
+        // 位图载体：QR/图形验证码这类内容常常只存在于 img(data:) / canvas / iframe 里，
+        // 只 dump 文本会把「页面有二维码但 DOM 没明文」误判成「页面空」。
+        out.media = await page.evaluate(() => {
+            const imgs = Array.from(document.querySelectorAll('img')).map((el) => {
+                const s = el.currentSrc || el.src || '';
+                return {
+                    kind: String(s).startsWith('data:') ? 'data-uri' : 'url',
+                    src: s.slice(0, 100),
+                    srcLen: s.length,
+                    w: el.naturalWidth || 0,
+                    h: el.naturalHeight || 0,
+                    alt: el.getAttribute('alt') || null
+                };
+            });
+            const canvases = Array.from(document.querySelectorAll('canvas')).map((el) => ({ w: el.width, h: el.height }));
+            const iframes = Array.from(document.querySelectorAll('iframe')).map((el) => ({ src: String(el.src || '').slice(0, 100) }));
+            return { imgs, canvases, iframes };
+        }).catch(() => null);
         const png = `${stem}.png`;
         await page.screenshot({ path: png, fullPage: false }).catch(() => null);
         if (fs.existsSync(png)) out.screenshot = png;
@@ -1818,7 +2114,9 @@ async function createOne({ client, pool, index, country, usedSims, headless, man
 
     let sms = null;
     try {
-        sms = await allocateSmsNumber(client, proxyDev.country, usedSims);
+        // 取号同样会撞上中继 502 窗口（实测 sendable-devices 直接 502 → 整轮报废），
+        // 按时间预算重试，别让一次抖动把已经建好的隧道和这轮任务一起丢掉。
+        sms = await withEdgeRetry('分配短信 SIM', () => allocateSmsNumber(client, proxyDev.country, usedSims), { budgetMs: 150000 });
     } catch (err) {
         await pool.release(proxyDev.sn); // SIM 分配失败也要还掉出口引用
         throw err;
@@ -2035,8 +2333,21 @@ async function main() {
     });
 
     // 链路自检：healthz + 登录（拿 token）
+    // 中继每隔约十分钟有一段 1~2 分钟的 502 窗口，启动自检正好撞进去就整轮白跑，
+    // 所以先把 healthz 放到时间预算里等（EDGE_HEALTH_BUDGET_MS，默认 180s）。
     log('netd-edge 链路自检', { baseUrl: client.baseUrl });
     let health = await client.health();
+    if (!health.ok) {
+        const budgetMs = Number(process.env.EDGE_HEALTH_BUDGET_MS) || 180000;
+        const deadline = Date.now() + budgetMs;
+        let wait = 3000;
+        while (!health.ok && Date.now() < deadline) {
+            warn('healthz 非 200，等待中继恢复', { status: health.status, nextWaitMs: wait });
+            await sleep(wait);
+            wait = Math.min(Math.round(wait * 1.5), 15000);
+            health = await client.health();
+        }
+    }
     if (!health.ok) {
         warn('本机 phone-edge 不可达（healthz 非 200）', health);
         console.error(`[${ts()}] [hint] 本机 18080 是 phone-edge 客户端 → 敲门(mTLS) → 边缘(admin.g484qsqojqligey.net:8443) → 后台。常见原因：`);
@@ -2120,7 +2431,12 @@ async function main() {
         if (draining) return;
         draining = true;
         warn(`收到 ${signal}，回收 ${pool.entries.size} 条隧道后退出`);
-        try { await pool.drainAll(); } catch { /* best-effort */ }
+        try {
+            const drained = await pool.drainAll();
+            if (drained?.orphans?.length) {
+                warn('收尾时有隧道没能删除，已留在账本里（用 --reap-orphans 回收）', { orphans: drained.orphans });
+            }
+        } catch { /* best-effort */ }
         process.exit(130);
     };
     process.once('SIGINT', () => { void drain('SIGINT'); });

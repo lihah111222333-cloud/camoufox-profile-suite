@@ -125,10 +125,38 @@ test('drainAll 清空所有隧道', async () => {
     await pool.acquire('VN');
     await pool.acquire('VN');
     const drained = await pool.drainAll();
-    assert.equal(drained.length, 2);
+    assert.equal(drained.sns.length, 2);
+    assert.equal(drained.orphans.length, 0, '全部删除成功时没有孤儿');
     assert.equal(edge.deleted.length, 2);
     assert.equal(pool.stats().tunnels, 0);
     assert.equal(usedSns.size, 0);
+});
+
+test('远端 DELETE 失败时保留账本与设备占位，不假装释放成功', async () => {
+    // 中继 502 窗口里 DELETE 会失败。以前的实现静默吞掉失败照样销账，
+    // 服务端就留下一条没人认领的孤儿隧道，账本也查不到它。
+    const journalDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'pg-journal-orphan-'));
+    const journal = createJournal(journalDir);
+    const usedSns = new Set();
+    const edge = makeFakeEdge();
+    const flaky = {
+        create: edge.create,
+        releaseRemote: async () => false // 远端删除失败
+    };
+    const pool = new TunnelPool({ client: {}, create: flaky.create, releaseRemote: flaky.releaseRemote, usedSns, perTunnel: 1, journal });
+
+    const first = await pool.acquire('VN');
+    assert.ok(journal.entries().some((e) => e.sn === first.dev.sn), '建隧道即登记账本');
+
+    const res = await pool.release(first.dev.sn);
+    assert.equal(res.released, false);
+    assert.equal(res.orphan, true, '删除失败必须报 orphan');
+    assert.ok(journal.entries().some((e) => e.sn === first.dev.sn), '账本条目必须留着，交给 --reap-orphans');
+    assert.equal(usedSns.has(first.dev.sn), true, '设备不能放回候选池（服务端还有它的隧道）');
+    assert.equal(pool.stats().tunnels, 1, '条目留在池里，等 drainAll 收尾');
+
+    const drained = await pool.drainAll();
+    assert.deepEqual(drained.orphans, [first.dev.sn], '收尾时仍删不掉就报进 orphans');
 });
 
 test('profileIdFor 生成稳定的三位序号', () => {
@@ -220,7 +248,8 @@ test('进程异常退出留下的账本条目就是孤儿，drainAll 后清空',
     assert.deepEqual(edge.deleted, [], '异常退出前没有任何 DELETE');
 
     const drained = await pool.drainAll();
-    assert.equal(drained.length, 2);
+    assert.equal(drained.sns.length, 2);
+    assert.equal(drained.orphans.length, 0);
     assert.equal(journal.entries().length, 0, 'drainAll 后账本清空');
     assert.equal(edge.deleted.length, 2);
 
