@@ -98,7 +98,8 @@ function normalizePhone(raw, countryCode) {
 // ---------------------------------------------------------------------------
 // 参数解析
 // ---------------------------------------------------------------------------
-function parseArgs(argv) {
+function parseArgs(argv, env = process.env) {
+    const defaultLocale = String((env && env.BATCH_LOCALE) || '').trim() || 'en-US';
     const a = {
         count: 1,
         country: '',
@@ -108,9 +109,10 @@ function parseArgs(argv) {
         dryRun: false,
         relayTunnel: false,
         browser: 'camoufox',
-        perTunnel: Number(process.env.BATCH_PER_TUNNEL) || 4, // 单条隧道承载几个浏览器（1 = 每账号独占一条）
+        locale: defaultLocale,
+        perTunnel: Number((env && env.BATCH_PER_TUNNEL) || '') || 4, // 单条隧道承载几个浏览器（1 = 每账号独占一条）
         reapOrphans: false,
-        profilePrefix: process.env.BATCH_PROFILE_PREFIX || 'netd'
+        profilePrefix: (env && env.BATCH_PROFILE_PREFIX) || 'netd'
     };
     // 取值：仅当下一 token 不以 -- 开头时才视为该参数的值，否则返回 undefined，
     // 避免「参数缺值」时把下一个 flag 吞掉（例如 `--country --count 5` 会把 --count 当成值并跳过）。
@@ -129,6 +131,7 @@ function parseArgs(argv) {
         else if (k === '--relay-tunnel') a.relayTunnel = true;
         else if (k === '--relay-host') { const v = valueOf(i); if (v !== undefined) { a.relayHost = String(v); i++; } }
         else if (k === '--browser') { const v = valueOf(i); if (v !== undefined) { a.browser = String(v).toLowerCase(); i++; } }
+        else if (k === '--locale') { const v = valueOf(i); if (v !== undefined) { a.locale = String(v).trim(); i++; } }
         else if (k === '--per-tunnel') { const v = valueOf(i); if (v !== undefined) { a.perTunnel = Math.max(1, Number(v) || 1); i++; } }
         else if (k === '--profile-prefix') { const v = valueOf(i); if (v !== undefined) { a.profilePrefix = String(v); i++; } }
         else if (k === '--reap-orphans') a.reapOrphans = true;
@@ -158,6 +161,7 @@ function printHelp() {
     --relay-tunnel       本机 18080 不可达时，SSH 隧道接到中继机(54.251.38.194)的白名单 phone-edge
     --relay-host <h>     中继机地址（默认 54.251.38.194）
     --browser <b>        浏览器：camoufox(默认，指纹) 或 chrome
+    --locale <loc>       浏览器与页面语言：默认 en-US（或指定 BCP-47 如 vi-VN；传 country 则跟随出口国家）
     --chrome <path>      指定 Chrome 可执行文件（默认自动探测）
     -o, --output <path>  结果输出（默认 <项目>/accounts/netd-gmail.jsonl）
 
@@ -165,6 +169,7 @@ function printHelp() {
     PHONE_EDGE_BASE       默认 http://127.0.0.1:18080
     EDGE_USERNAME / EDGE_PASSWORD   后台主号（或 /etc/phone-edge/phone-edge.env）
     PHONE_EDGE_TOKEN_FILE token 缓存（默认 /tmp/phone-edge.token）
+    BATCH_LOCALE          默认语言（同 --locale，默认 en-US）
 `);
 }
 
@@ -549,14 +554,103 @@ function detectChrome() {
     return null;
 }
 
-async function launchBrowser({ proxy, locale, timezone, headless, browser = 'camoufox', chromePath, storageState }) {
-    const proxyOpt = (proxy && proxy.host && proxy.port)
-        ? {
+function resolveLocale(localeOpt, countryOrLocale) {
+    const raw = String(localeOpt || '').trim();
+    if (!raw) return 'en-US';
+    if (raw.toLowerCase() === 'country') {
+        const c = String(countryOrLocale || '').trim();
+        if (!c) return 'en-US';
+        if (c.includes('-') || c.includes('_')) return c.replace(/_/g, '-');
+        return countryMeta(c).locale || 'en-US';
+    }
+    return raw.replace(/_/g, '-');
+}
+
+function normalizeProxyOption(proxy) {
+    if (!proxy) return undefined;
+    if (typeof proxy === 'string') return { server: proxy };
+    if (proxy.server) {
+        return {
+            server: proxy.server,
+            ...(proxy.username ? { username: proxy.username } : {}),
+            ...(proxy.password ? { password: proxy.password } : {})
+        };
+    }
+    if (proxy.host && proxy.port) {
+        return {
             server: `${proxy.kind === 'http' ? 'http' : 'socks5'}://${proxy.host}:${proxy.port}`,
-            username: proxy.username,
-            password: proxy.password
-        }
-        : null;
+            ...(proxy.username ? { username: proxy.username } : {}),
+            ...(proxy.password ? { password: proxy.password } : {})
+        };
+    }
+    return undefined;
+}
+
+/**
+ * 构造 Camoufox() 启动参数（对齐 node_modules/camoufox/dist/utils.js 与 desktop/server.mjs）：
+ * - locale 传 [primaryLocale, primaryLang]（如 ['en-US', 'en']），确保 CAMOU_CONFIG 的 locale:language/region/all 一致；
+ *   原先给 Camoufox() 传 vi-VN 后再在 newContext({ locale: 'en-US' }) 覆写会被 C++ MaskConfig 盖掉；
+ * - timezone 写入 config.timezone（Camoufox 不识别顶层 timezone_id）；
+ * - firefox_user_prefs 同步写 intl.accept_languages 与 intl.locale.requested；
+ * - geoip 保持 false，避免经代理探测出口 IP 抖动导致启动失败。
+ */
+function buildCamoufoxLaunchOptions({
+    proxy,
+    locale = 'en-US',
+    countryLocale,
+    country,
+    timezone,
+    headless = true
+} = {}) {
+    const effectiveLocale = resolveLocale(locale, countryLocale || country);
+    const parts = effectiveLocale.split('-').filter(Boolean);
+    const primaryLang = (parts[0] || 'en').toLowerCase();
+    const region = parts.length >= 2 ? parts[parts.length - 1].toUpperCase() : '';
+    const primaryLocale = region
+        ? `${primaryLang}-${region}`
+        : (primaryLang === 'en' ? 'en-US' : primaryLang);
+    const localeList = [...new Set(region ? [primaryLocale, primaryLang] : [primaryLocale])];
+    const acceptLanguages = localeList.join(', ');
+
+    const config = {};
+    if (timezone) {
+        config.timezone = String(timezone);
+    }
+
+    const proxyOpt = normalizeProxyOption(proxy);
+    const opts = {
+        headless: Boolean(headless),
+        i_know_what_im_doing: true,
+        geoip: false,
+        locale: localeList,
+        firefox_user_prefs: {
+            'intl.accept_languages': acceptLanguages,
+            'intl.locale.requested': primaryLocale
+        },
+        config
+    };
+    if (proxyOpt) {
+        opts.proxy = proxyOpt;
+    }
+    return opts;
+}
+
+/** 构造带 hl=<lang> 的 Google 注册入口 URL，使页面语言与浏览器 locale 对齐。 */
+function buildSignupUrl(locale = 'en-US') {
+    const resolved = resolveLocale(locale);
+    const parts = resolved.split('-').filter(Boolean);
+    const lang = (parts[0] || 'en').toLowerCase();
+    const hl = (lang === 'zh' && parts.length >= 2)
+        ? `${lang}-${parts[parts.length - 1].toUpperCase()}`
+        : lang;
+    const url = new URL('https://accounts.google.com/signup');
+    url.searchParams.set('hl', hl);
+    return url.toString();
+}
+
+async function launchBrowser({ proxy, locale = 'en-US', countryLocale, timezone, headless = true, browser = 'camoufox', chromePath, storageState }) {
+    const effectiveLocale = resolveLocale(locale, countryLocale);
+    const proxyOpt = normalizeProxyOption(proxy) || null;
 
     if (browser === 'chrome') {
         const { chromium } = await import('playwright-core');
@@ -577,10 +671,12 @@ async function launchBrowser({ proxy, locale, timezone, headless, browser = 'cam
         };
         if (proxyOpt) launchOpts.proxy = proxyOpt;
         const browserObj = await chromium.launch(launchOpts);
+        const primaryLang = effectiveLocale.split('-')[0].toLowerCase() || 'en';
+        const acceptLang = effectiveLocale.includes('-') ? `${effectiveLocale},${primaryLang};q=0.9` : effectiveLocale;
         const context = await browserObj.newContext({
-            locale,
-            timezoneId: timezone,
-            extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9' },
+            locale: effectiveLocale,
+            ...(timezone ? { timezoneId: timezone } : {}),
+            extraHTTPHeaders: { 'Accept-Language': acceptLang },
             ...(storageState ? { storageState } : {}),
             viewport: { width: 1366, height: 800 },
             userAgent:
@@ -593,28 +689,20 @@ async function launchBrowser({ proxy, locale, timezone, headless, browser = 'cam
         return { browser: browserObj, context, page };
     }
 
-    // 默认 camoufox（Firefox 内核指纹浏览器）：geoip 关闭——geoip 会在启动时经代理查出口 IP，
-    // 代理路径抖一下就抛 "Failed to get IP address"，导致启动失败；locale/timezone 由脚本按设备国家给定。
+    // 默认 camoufox（Firefox 内核指纹浏览器）：
+    // 语言必须在 Camoufox() 启动层通过 locale + firefox_user_prefs 写入 CAMOU_CONFIG / CAMOU_PREFS，
+    // 不能先传 vi-VN 启动再在 newContext({ locale: 'en-US' }) 里覆盖（会被 C++ MaskConfig 盖掉）；
+    // 时区通过 config.timezone + context.timezoneId 双保险对齐出口国家，context 不传 locale 避免与 MaskConfig 冲突。
     const { Camoufox } = await import('camoufox');
-    const browserObj = await Camoufox({
-        headless,
-        i_know_what_im_doing: true,
-        proxy: proxyOpt || undefined,
-        geoip: false, // geoip 会在启动时经代理查出口 IP，代理抖一下就 "Failed to get IP address"；locale/tz 由设备国家给定
-        locale,
-        timezone_id: timezone
+    const launchOpts = buildCamoufoxLaunchOptions({
+        proxy: proxyOpt,
+        locale: effectiveLocale,
+        timezone,
+        headless
     });
-    // 关键：必须显式建 context，不能走 browserObj.newPage() 的默认 context。
-    // 默认 context 用的是 camoufox 自带语言集，Google 按 Accept-Language 判界面语言，
-    // 2026-12-06 实测同一轮里 hl 在 vi→az→bs→ca 之间乱跳，每次切语言都整页重渲染，
-    // 把刚填好的生日/性别全部抹掉（截图里 Gün/Ay/İl/Gender 全空），
-    // 表现成「birthday 卡住 → username 卡住」的连环误报。
-    // 界面语言钉成英语（timezone 仍按设备国家，geo 信号主要在时区与出口 IP）。
-    const uiLocale = 'en-US';
+    const browserObj = await Camoufox(launchOpts);
     const contextOpts = {
-        locale: uiLocale,
-        timezoneId: timezone,
-        extraHTTPHeaders: { 'Accept-Language': 'en-US,en;q=0.9' },
+        ...(timezone ? { timezoneId: timezone } : {}),
         ...(storageState ? { storageState } : {})
     };
     let context = null;
@@ -622,7 +710,7 @@ async function launchBrowser({ proxy, locale, timezone, headless, browser = 'cam
         try {
             context = await browserObj.newContext(contextOpts);
         } catch (err) {
-            warn('显式 context 创建失败，退回默认 context（界面语言可能不稳定）', { message: String(err?.message || err).split('\n')[0] });
+            warn('显式 context 创建失败，退回默认 context', { message: String(err?.message || err).split('\n')[0] });
             context = null;
         }
     }
@@ -635,7 +723,7 @@ async function launchBrowser({ proxy, locale, timezone, headless, browser = 'cam
 }
 
 // ---------------------------------------------------------------------------
-// Google 注册流程（Playwright，选择器尽力而为；卡住 → 抛 manual，主循环按 --manual 决定是否接管）
+// Google 注册流程（Playwright，语义化定位 + 严防误触页脚语言选择器；卡住 → 抛 manual）
 // ---------------------------------------------------------------------------
 class ManualIntervention extends Error {
     constructor(step) {
@@ -645,34 +733,201 @@ class ManualIntervention extends Error {
     }
 }
 
-// 所有 COUNTRY_META 覆盖语种的「下一步」写法。
-// 只写英文会让非英语页面静默点不中（2026-12-06 实测：vi-VN 页面按钮是「Tiếp theo」，
-// clickText 返回 false 被忽略，流程干卡在姓名页，最后误报成 birthday 卡住）。
-const NEXT_LABELS = [
-    'Next', 'Tiếp theo', 'Siguiente', 'Berikutnya', 'Susunod', 'ถัดไป', 'បន្ទាប់',
-    'Seterusnya', 'अगला', 'Próximo', 'التالي', '下一步', '次へ', '다음'
+const NEXT_BUTTON_TEXTS = [
+    'Next', 'Tiếp theo', 'Növbəti', 'Siguiente', 'Berikutnya', 'Selanjutnya',
+    'Susunod', 'ถัดไป', 'បន្ទាប់', 'Seterusnya', 'अगला', 'Próximo',
+    'Dalje', 'Següent', 'Nesaf', 'التالي', '下一步', '繼續', '次へ', '다음',
+    'Avançar', 'Suivant', 'Weiter', 'Далее'
+];
+const SKIP_BUTTON_TEXTS = [
+    'Skip', 'Not now', 'Bỏ qua', 'Lúc khác', 'Keç', 'Omitir', 'Ahora no',
+    'Lewati', 'Nanti saja', '跳过', '稍后', 'スキップ', '건너뛰기', 'Pular', 'Ignorer'
+];
+const SEND_BUTTON_TEXTS = [
+    'Send', 'Gửi', 'Göndər', 'Enviar', 'Kirim', '发送', '送信', '보내기',
+    ...NEXT_BUTTON_TEXTS
+];
+const VERIFY_BUTTON_TEXTS = [
+    'Verify', 'Xác minh', 'Doğrula', 'Verificar', 'Verifikasi', '验证', '確認', '확인',
+    ...NEXT_BUTTON_TEXTS
+];
+const AGREE_BUTTON_TEXTS = [
+    'I agree', 'Agree', 'Tôi đồng ý', 'Đồng ý', 'Razıyam', 'Acepto',
+    'Saya setuju', 'Setuju', '同意', '我同意', 'Create account', 'Tạo tài khoản', '创建账号'
 ];
 
-/** 点「下一步」：先试词表，再用 Google 主按钮的稳定标记兜底，避免新语种把流程卡死。 */
-async function clickNext(page) {
-    if (await clickText(page, NEXT_LABELS)) return true;
-    for (const sel of ['button[jsname="V67aGc"]', 'div[jsname="V67aGc"]', 'button[type="submit"]']) {
+function firstLocator(loc) {
+    return loc && typeof loc.first === 'function' ? loc.first() : loc;
+}
+
+async function safeCount(loc) {
+    if (!loc || typeof loc.count !== 'function') return 0;
+    try { return Number(await loc.count()) || 0; } catch { return 0; }
+}
+
+function escapeCssAttr(val) {
+    return String(val || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+}
+
+function escapeCssId(id) {
+    return String(id || '').replace(/([!"#$%&'()*+,./:;<=>?@[\\\]^`{|}~])/g, '\\$1');
+}
+
+const LANGUAGE_PICKER_LABEL_RE = /language|change\s+language|select\s+language|ngôn\s*ngữ|idioma|bahasa|\bdil\b|语言|語言|言語|언어|لغة|ภาษา|langue|sprache|язык/i;
+
+/**
+ * 纯函数判定：给定元素特征，判断其是否属于页脚或语言切换器（combobox / listbox / option）。
+ * 任何返回 true 的元素严禁点击，防止误触页脚语言选择器导致中途切语种（vi→az→bs→ca→cy→es-ES）并清空表单。
+ */
+function isLanguagePickerElement(info) {
+    if (!info || typeof info !== 'object') return false;
+    if (info.inFooter) return true;
+    const labelText = [info.ariaLabel, info.title, info.id, info.name]
+        .filter(Boolean)
+        .join(' ');
+    if (labelText && LANGUAGE_PICKER_LABEL_RE.test(labelText)) return true;
+    if (info.id && /(?:^|[-_])(?:lang|language|locale)(?:$|[-_])/i.test(String(info.id))) return true;
+    if (info.name && /(?:^|[-_])(?:lang|language|locale)(?:$|[-_])/i.test(String(info.name))) return true;
+    const dv = String(info.dataValue || '').trim();
+    if (dv && /^[a-z]{2,3}-[A-Za-z0-9]{2,8}(?:-[A-Za-z0-9]{2,8})?$/.test(dv)) return true;
+    if (Array.isArray(info.optionValues) && info.optionValues.length >= 3) {
+        const langLike = info.optionValues.filter((v) => {
+            const s = String(v || '').trim();
+            return /^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,2}$/.test(s) && !/^\d+$/.test(s);
+        });
+        if (langLike.length >= 3 && langLike.length / info.optionValues.length >= 0.6) {
+            return true;
+        }
+    }
+    return false;
+}
+
+async function inspectElement(locator) {
+    if (!locator) return {};
+    if (typeof locator.evaluate === 'function') {
         try {
-            const loc = page.locator(sel).first();
-            if ((await loc.count()) > 0 && (await loc.isVisible())) {
+            const evaluated = await locator.evaluate((el) => {
+                if (!el) return {};
+                const inFooter = Boolean(
+                    typeof el.closest === 'function' &&
+                    el.closest('footer, [role="contentinfo"]')
+                );
+                const ariaLabel = el.getAttribute?.('aria-label') || '';
+                const title = el.getAttribute?.('title') || '';
+                const id = el.getAttribute?.('id') || el.id || '';
+                const name = el.getAttribute?.('name') || '';
+                const dataValue = el.getAttribute?.('data-value') || '';
+                const role = el.getAttribute?.('role') || '';
+                const ariaControls = el.getAttribute?.('aria-controls') || el.getAttribute?.('aria-owns') || '';
+                let optionValues = [];
+                if (typeof el.querySelectorAll === 'function') {
+                    const opts = el.querySelectorAll('[role="option"], option');
+                    optionValues = Array.from(opts)
+                        .map((o) => o.getAttribute?.('data-value') || o.getAttribute?.('value') || '')
+                        .filter(Boolean);
+                }
+                return { inFooter, ariaLabel, title, id, name, dataValue, role, ariaControls, optionValues };
+            });
+            if (evaluated && typeof evaluated === 'object') return evaluated;
+        } catch {
+            // 轻量级 mock 可能未实现 evaluate，退回 getAttribute 探测
+        }
+    }
+    const getAttr = async (attr) => {
+        if (typeof locator.getAttribute !== 'function') return '';
+        try { return String((await locator.getAttribute(attr)) || ''); } catch { return ''; }
+    };
+    const info = {
+        inFooter: (await getAttr('data-in-footer')) === 'true',
+        ariaLabel: await getAttr('aria-label'),
+        title: await getAttr('title'),
+        id: await getAttr('id'),
+        name: await getAttr('name'),
+        dataValue: await getAttr('data-value'),
+        role: await getAttr('role'),
+        ariaControls: (await getAttr('aria-controls')) || (await getAttr('aria-owns')),
+        optionValues: []
+    };
+    if (typeof locator.locator === 'function') {
+        try {
+            const opts = locator.locator('[role="option"]');
+            const n = Math.min(await safeCount(opts), 10);
+            for (let i = 0; i < n; i++) {
+                const o = typeof opts.nth === 'function' ? opts.nth(i) : opts;
+                if (typeof o.getAttribute === 'function') {
+                    const v = await o.getAttribute('data-value');
+                    if (v) info.optionValues.push(String(v));
+                }
+            }
+        } catch { /* 忽略 */ }
+    }
+    return info;
+}
+
+async function closeOpenDropdown(page) {
+    try {
+        if (page?.keyboard && typeof page.keyboard.press === 'function') {
+            await page.keyboard.press('Escape');
+        }
+    } catch { /* 忽略 */ }
+}
+
+async function clickText(page, names) {
+    if (typeof page?.getByRole !== 'function') return false;
+    for (const name of names) {
+        const loc = firstLocator(page.getByRole('button', { name, exact: false }));
+        try {
+            if ((await safeCount(loc)) > 0) {
+                const info = await inspectElement(loc);
+                if (isLanguagePickerElement(info)) continue;
                 await loc.click({ timeout: 8000 });
                 return true;
             }
-        } catch { /* 试下一个 */ }
+        } catch { /* 尝试下一个 */ }
     }
-    // 结构化兜底：语言词表永远追不上（实测同一轮 vi→az→bs→ca→cy）。
-    // 这一步的表单里只有一个可见按钮，取最后一个可见 button 即可，与语言无关。
+    return false;
+}
+
+/** 语言无关主按钮点击：先按稳定 ID 容器，再按多语言文案，最后退回表单主按钮（严禁点页脚元素）。 */
+async function clickPrimaryButton(page, { selectors = [], textNames = [], fallbackSelectors = [] } = {}) {
+    const trySelectors = async (list) => {
+        for (const sel of list) {
+            const loc = firstLocator(page.locator(sel));
+            try {
+                if ((await safeCount(loc)) > 0) {
+                    const info = await inspectElement(loc);
+                    if (isLanguagePickerElement(info)) continue;
+                    await loc.click({ timeout: 8000 });
+                    return true;
+                }
+            } catch { /* 尝试下一个 */ }
+        }
+        return false;
+    };
+    if (await trySelectors(selectors)) return true;
+    if (textNames.length && (await clickText(page, textNames))) return true;
+    if (await trySelectors(fallbackSelectors)) return true;
+    return false;
+}
+
+/** 点「下一步」：结构化 ID → 多语言词表 → jsname/submit → 非页脚最后一个可见按钮。 */
+async function clickNext(page, { selectors = [] } = {}) {
+    if (await clickPrimaryButton(page, {
+        selectors,
+        textNames: NEXT_BUTTON_TEXTS,
+        fallbackSelectors: ['form button[type="submit"]', 'button[jsname="V67aGc"]', 'div[jsname="V67aGc"]', 'button[type="submit"]']
+    })) {
+        return true;
+    }
+    // 兜底：最后一个非页脚的可见 button
     try {
         const btns = page.locator('button:visible');
-        const n = await btns.count();
+        const n = await safeCount(btns);
         for (let i = n - 1; i >= 0; i -= 1) {
-            const b = btns.nth(i);
+            const b = typeof btns.nth === 'function' ? btns.nth(i) : btns;
             try {
+                const info = await inspectElement(b);
+                if (isLanguagePickerElement(info)) continue;
                 const text = String(await b.innerText()).trim();
                 if (!text) continue;
                 await b.click({ timeout: 8000 });
@@ -683,25 +938,12 @@ async function clickNext(page) {
     return false;
 }
 
-async function clickText(page, names) {
-    for (const name of names) {
-        const loc = page.getByRole('button', { name, exact: false }).first();
-        try {
-            if ((await loc.count()) > 0) {
-                await loc.click({ timeout: 8000 });
-                return true;
-            }
-        } catch { /* 尝试下一个 */ }
-    }
-    return false;
-}
-
 async function fillIfPresent(page, selectors, value) {
     // 逐个尝试（避免依赖逗号选择器列表在各引擎下的兼容性差异）
     for (const sel of Array.isArray(selectors) ? selectors : [selectors]) {
-        const loc = page.locator(sel).first();
+        const loc = firstLocator(page.locator(sel));
         try {
-            if ((await loc.count()) > 0) {
+            if ((await safeCount(loc)) > 0) {
                 await loc.fill(String(value));
                 return true;
             }
@@ -710,38 +952,30 @@ async function fillIfPresent(page, selectors, value) {
     return false;
 }
 
-async function selectIfPresent(page, selectors, valueOrIndex) {
+async function getInputValue(page, selectors) {
     for (const sel of Array.isArray(selectors) ? selectors : [selectors]) {
-        const loc = page.locator(sel).first();
+        const loc = firstLocator(page.locator(sel));
         try {
-            if ((await loc.count()) > 0) {
-                if (typeof valueOrIndex === 'number') {
-                    await loc.selectOption({ index: valueOrIndex });
-                } else {
-                    await loc.selectOption(String(valueOrIndex));
+            if ((await safeCount(loc)) > 0) {
+                if (typeof loc.inputValue === 'function') {
+                    return String((await loc.inputValue()) || '');
                 }
-                return true;
+                if (typeof loc.evaluate === 'function') {
+                    return String((await loc.evaluate((el) => el?.value ?? '')) || '');
+                }
             }
         } catch { /* 尝试下一个 */ }
     }
-    return false;
+    return null;
 }
 
-async function selectByLabel(page, selectors, labelPatterns) {
-    for (const sel of Array.isArray(selectors) ? selectors : [selectors]) {
-        const loc = page.locator(sel).first();
-        try {
-            if ((await loc.count()) > 0) {
-                for (const re of labelPatterns) {
-                    try {
-                        await loc.selectOption({ label: re });
-                        return true;
-                    } catch { /* 下一个正则 */ }
-                }
-            }
-        } catch { /* 尝试下一个选择器 */ }
+async function getPageLanguage(page) {
+    if (typeof page?.evaluate !== 'function') return '';
+    try {
+        return String((await page.evaluate(() => document.documentElement?.lang || '')) || '').trim();
+    } catch {
+        return '';
     }
-    return false;
 }
 
 async function waitForAny(page, selectors, timeoutMs = 20000) {
@@ -749,7 +983,7 @@ async function waitForAny(page, selectors, timeoutMs = 20000) {
     while (Date.now() < deadline) {
         for (const sel of selectors) {
             try {
-                if ((await page.locator(sel).first().count()) > 0) return sel;
+                if ((await safeCount(firstLocator(page.locator(sel)))) > 0) return sel;
             } catch { /* 忽略 */ }
         }
         await sleep(500);
@@ -757,12 +991,9 @@ async function waitForAny(page, selectors, timeoutMs = 20000) {
     return null;
 }
 
-async function gotoSignup(page) {
-    // 强制 hl=en：Google 会按出口 IP / Accept-Language 自行决定界面语言，
-    // 2026-12-06 实测同一轮里从 vi 跳到 az，整页重渲染把已填的生日/性别全部抹掉，
-    // 表现为「生日页空白 + Növbəti 点不动」。把语言钉死比维护十几套语种词表可靠得多。
-    await page.goto('https://accounts.google.com/signup?hl=en', { waitUntil: 'domcontentloaded', timeout: 60000 });
-    await page.waitForTimeout(2500);
+async function gotoSignup(page, locale = 'en-US') {
+    await page.goto(buildSignupUrl(locale), { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForTimeout?.(2500);
 }
 
 async function fillName(page, data) {
@@ -770,101 +1001,393 @@ async function fillName(page, data) {
     if (!ok) throw new ManualIntervention('name');
     await fillIfPresent(page, ['input[name="firstName"]'], data.firstName);
     await fillIfPresent(page, ['input[name="lastName"]'], data.lastName);
-    // 点不中必须当场点名报错：静默失败会让下游 fillBirthdayGender 等不到输入框，
-    // 最终把故障错报成「birthday 卡住」，真正的故障点被藏掉。
-    if (!(await clickNext(page))) throw new ManualIntervention('name-next');
-    await page.waitForTimeout(1800);
+    // 点不中必须当场点名报错：静默失败会让下游 fillBirthdayGender 等不到输入框
+    if (!(await clickNext(page, { selectors: ['#collectNameNext button', '#collectNameNext [role="button"]'] }))) {
+        throw new ManualIntervention('name-next');
+    }
+    await page.waitForTimeout?.(1800);
 }
 
 const MONTH_NAMES = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
-/** 点开第 nth 个 Material 下拉（div[role=combobox]），再点匹配 labelRe 的选项（li[role=option]）。
- *  fallbackIndex：语种不同导致选项文案对不上时，按固定顺序选第 N 项（月/性别下拉顺序稳定）。 */
-async function selectComboboxOption(page, nth, labelRe, { fallbackIndex = null } = {}) {
-    // 策略 1：原生 <select>，最可靠
-    try {
-        const native = page.locator('select').nth(nth);
-        if ((await native.count()) > 0) {
-            const opts = await native.locator('option').allTextContents();
-            let pick = opts.findIndex((t) => labelRe.test(String(t).trim()));
-            if (pick < 0 && fallbackIndex !== null) pick = fallbackIndex;
-            if (pick >= 0 && pick < opts.length) {
-                await native.selectOption({ index: pick });
-                return true;
-            }
-        }
-    } catch { /* 继续下一策略 */ }
+const MONTH_LABEL_PATTERNS = {
+    1: [/^January$/i, /^Jan\b/i, /Tháng\s*(?:1\b|Một)/i, /^Yanvar$/i, /^Enero$/i, /^Januari$/i, /^(?:0?1|一)月$/],
+    2: [/^February$/i, /^Feb\b/i, /Tháng\s*(?:2\b|Hai)/i, /^Fevral$/i, /^Febrero$/i, /^Februari$/i, /^(?:0?2|二)月$/],
+    3: [/^March$/i, /^Mar\b/i, /Tháng\s*(?:3\b|Ba)/i, /^Mart$/i, /^Marzo$/i, /^Maret$/i, /^(?:0?3|三)月$/],
+    4: [/^April$/i, /^Apr\b/i, /Tháng\s*(?:4\b|Tư|Bốn)/i, /^Aprel$/i, /^Abril$/i, /^(?:0?4|四)月$/],
+    5: [/^May$/i, /Tháng\s*(?:5\b|Năm)/i, /^Mayo$/i, /^Mei$/i, /^(?:0?5|五)月$/],
+    6: [/^June$/i, /^Jun\b/i, /Tháng\s*(?:6\b|Sáu)/i, /^[İI]yun$/i, /^Junio$/i, /^Juni$/i, /^(?:0?6|六)月$/],
+    7: [/^July$/i, /^Jul\b/i, /Tháng\s*(?:7\b|Bảy)/i, /^[İI]yul$/i, /^Julio$/i, /^Juli$/i, /^(?:0?7|七)月$/],
+    8: [/^August$/i, /^Aug\b/i, /Tháng\s*(?:8\b|Tám)/i, /^Avqust$/i, /^Agosto$/i, /^Agustus$/i, /^(?:0?8|八)月$/],
+    9: [/^September$/i, /^Sep/i, /Tháng\s*(?:9\b|Chín)/i, /^Sentyabr$/i, /^Septiembre$/i, /^(?:0?9|九)月$/],
+    10: [/^October$/i, /^Oct\b/i, /Tháng\s*(?:10\b|Mười\b)/i, /^Oktyabr$/i, /^Octubre$/i, /^Oktober$/i, /^(?:10|十)月$/],
+    11: [/^November$/i, /^Nov\b/i, /Tháng\s*(?:11\b|Mười\s+Một)/i, /^Noyabr$/i, /^Noviembre$/i, /^(?:11|十一)月$/],
+    12: [/^December$/i, /^Dec\b/i, /Tháng\s*(?:12\b|Mười\s+Hai)/i, /^Dekabr$/i, /^Diciembre$/i, /^Desember$/i, /^(?:12|十二)月$/]
+};
 
-    // 策略 2：ARIA combobox + option（Google 的 Material 下拉）
+const GENDER_LABEL_PATTERNS = {
+    female: [
+        /(?<![\p{L}])(?:female|woman|nữ|mujer|femenino|wanita|perempuan|qadın|dona|benyw|žensko|femme|weiblich|feminino)(?![\p{L}])|女|أنثى|หญิง|女性|여성|женск/iu
+    ],
+    male: [
+        /(?<![\p{L}])(?:male|man|nam|hombre|masculino|pria|laki-laki|kişi|home|gwryw|muško|homme|männlich)(?![\p{L}])|男|ذكر|ชาย|男性|남성|мужск/iu
+    ]
+};
+
+async function readOptionText(opt) {
     try {
-        const cb = page.getByRole('combobox').nth(nth);
-        if ((await cb.count()) === 0) return false;
-        await cb.click();
-        await sleep(600);
-        const byName = page.getByRole('option', { name: labelRe }).first();
-        if ((await byName.count()) > 0) {
-            await byName.click();
-            await sleep(300);
-            return true;
+        if (typeof opt.textContent === 'function') {
+            const t = await opt.textContent();
+            if (t && String(t).trim()) return String(t).trim();
         }
-        if (fallbackIndex !== null) {
-            const byIdx = page.getByRole('option').nth(fallbackIndex);
-            if ((await byIdx.count()) > 0) {
-                await byIdx.click();
-                await sleep(300);
+    } catch { /* 忽略 */ }
+    try {
+        if (typeof opt.innerText === 'function') {
+            const t = await opt.innerText();
+            if (t && String(t).trim()) return String(t).trim();
+        }
+    } catch { /* 忽略 */ }
+    try {
+        if (typeof opt.getAttribute === 'function') {
+            const t = await opt.getAttribute('aria-label');
+            if (t && String(t).trim()) return String(t).trim();
+        }
+    } catch { /* 忽略 */ }
+    return '';
+}
+
+async function selectNativeSelectOption(loc, { dataValues = [], labelPatterns = [], strategy = 'value-first' }) {
+    const tryValues = async () => {
+        for (const v of dataValues) {
+            try {
+                await loc.selectOption(String(v));
+                return true;
+            } catch { /* 尝试下一个 */ }
+        }
+        return false;
+    };
+    const tryLabels = async () => {
+        if (!labelPatterns.length) return false;
+        if (typeof loc.locator === 'function') {
+            try {
+                const opts = loc.locator('option');
+                const n = await safeCount(opts);
+                for (let i = 0; i < n; i++) {
+                    const opt = typeof opts.nth === 'function' ? opts.nth(i) : opts;
+                    const text = await readOptionText(opt);
+                    if (!text) continue;
+                    if (labelPatterns.some((re) => re.test(text))) {
+                        const val = typeof opt.getAttribute === 'function' ? await opt.getAttribute('value') : null;
+                        if (val !== null && val !== undefined && val !== '') {
+                            await loc.selectOption(String(val));
+                        } else {
+                            await loc.selectOption({ label: text });
+                        }
+                        return true;
+                    }
+                }
+            } catch { /* 退回 */ }
+        }
+        return false;
+    };
+    if (strategy === 'label-first') {
+        if (await tryLabels()) return true;
+        if (await tryValues()) return true;
+    } else {
+        if (await tryValues()) return true;
+        if (await tryLabels()) return true;
+    }
+    return false;
+}
+
+async function isLocatorVisible(loc) {
+    if (!loc) return false;
+    if (typeof loc.isVisible === 'function') {
+        try { return Boolean(await loc.isVisible()); } catch { return false; }
+    }
+    return (await safeCount(loc)) > 0;
+}
+
+/**
+ * 仅在语义化表单字段内定位并选择原生 <select> 或 Material 下拉选项：
+ * 1. 绝不使用全局 page.getByRole('combobox').nth(n) 或全局 page.getByRole('option')（防止误点页脚语言列表 af/az/bs/ca/cy/es-ES）；
+ * 2. 严格排除 footer / [role="contentinfo"] / 语言切换器；
+ * 3. 选项查找（含可选 fallbackIndex）严格限定在当前打开的专属非页脚 listbox 内；
+ * 4. 未找到匹配选项时一律按 Escape 关闭弹窗，避免残留打开菜单。
+ */
+async function selectFieldComboboxOption(page, {
+    field = '',
+    selectSelectors = [],
+    containerSelectors = [],
+    comboboxSelectors = [],
+    dataValues = [],
+    labelPatterns = [],
+    strategy = 'value-first',
+    formComboboxIndex = null,
+    fallbackIndex = null
+} = {}) {
+    // 1) 优先原生 <select>
+    for (const sel of selectSelectors) {
+        const loc = firstLocator(page.locator(sel));
+        try {
+            if ((await safeCount(loc)) === 0) continue;
+            const info = await inspectElement(loc);
+            if (isLanguagePickerElement(info)) continue;
+            if (await selectNativeSelectOption(loc, { dataValues, labelPatterns, strategy })) {
                 return true;
             }
+        } catch { /* 尝试下一个 */ }
+    }
+
+    // 2) 定位字段专属 Material combobox 触发器（严格排除 footer 与语言切换器）
+    let trigger = null;
+    let triggerInfo = null;
+    for (const sel of comboboxSelectors) {
+        const loc = firstLocator(page.locator(sel));
+        try {
+            if ((await safeCount(loc)) === 0) continue;
+            const info = await inspectElement(loc);
+            if (isLanguagePickerElement(info)) continue;
+            if (info.ariaControls) {
+                const ctrlLb = firstLocator(page.locator(`#${escapeCssId(info.ariaControls)}`));
+                if ((await safeCount(ctrlLb)) > 0 && isLanguagePickerElement(await inspectElement(ctrlLb))) {
+                    continue;
+                }
+            }
+            trigger = loc;
+            triggerInfo = info;
+            break;
+        } catch { /* 尝试下一个 */ }
+    }
+
+    // 2b) 兜底：仅在 form / main 内扫描非页脚、非语言切换器的 combobox
+    if (!trigger && typeof formComboboxIndex === 'number' && formComboboxIndex >= 0) {
+        for (const scopeSel of [
+            'form [role="combobox"]:not(footer [role="combobox"]):not([role="contentinfo"] [role="combobox"])',
+            'main [role="combobox"]:not(footer [role="combobox"]):not([role="contentinfo"] [role="combobox"])'
+        ]) {
+            const list = page.locator(scopeSel);
+            const total = await safeCount(list);
+            if (total === 0) continue;
+            const safeTriggers = [];
+            for (let i = 0; i < total; i++) {
+                const cand = typeof list.nth === 'function' ? list.nth(i) : list;
+                const info = await inspectElement(cand);
+                if (isLanguagePickerElement(info)) continue;
+                if (info.ariaControls) {
+                    const ctrlLb = firstLocator(page.locator(`#${escapeCssId(info.ariaControls)}`));
+                    if ((await safeCount(ctrlLb)) > 0 && isLanguagePickerElement(await inspectElement(ctrlLb))) {
+                        continue;
+                    }
+                }
+                safeTriggers.push({ loc: cand, info });
+            }
+            if (safeTriggers[formComboboxIndex]) {
+                trigger = safeTriggers[formComboboxIndex].loc;
+                triggerInfo = safeTriggers[formComboboxIndex].info;
+                break;
+            }
         }
-        await page.keyboard.press('Escape').catch(() => {});
-        return false;
+    }
+
+    if (!trigger) return false;
+    if (isLanguagePickerElement(triggerInfo)) return false;
+
+    // 3) 点开 combobox，并在其专属 listbox 中匹配选项；失败必定按 Escape 关闭
+    let opened = false;
+    try {
+        await trigger.click({ timeout: 8000 });
+        opened = true;
+        if (typeof page.waitForTimeout === 'function') {
+            await page.waitForTimeout(250);
+        } else {
+            await sleep(50);
+        }
+
+        const postInfo = await inspectElement(trigger);
+        const controlsId = postInfo.ariaControls || triggerInfo?.ariaControls || '';
+
+        const candidateListboxes = [];
+        if (controlsId) {
+            candidateListboxes.push(firstLocator(page.locator(`#${escapeCssId(controlsId)}`)));
+        }
+        for (const cSel of containerSelectors) {
+            candidateListboxes.push(firstLocator(page.locator(`${cSel} [role="listbox"]`)));
+        }
+        for (const lbSel of [
+            'form [role="listbox"]:not(footer [role="listbox"]):not([role="contentinfo"] [role="listbox"])',
+            'main [role="listbox"]:not(footer [role="listbox"]):not([role="contentinfo"] [role="listbox"])'
+        ]) {
+            const lbs = page.locator(lbSel);
+            const cnt = await safeCount(lbs);
+            for (let i = 0; i < cnt; i++) {
+                const lb = typeof lbs.nth === 'function' ? lbs.nth(i) : lbs;
+                if (await isLocatorVisible(lb)) candidateListboxes.push(lb);
+            }
+        }
+
+        let scopedListbox = null;
+        for (const lb of candidateListboxes) {
+            if ((await safeCount(lb)) === 0) continue;
+            const lbInfo = await inspectElement(lb);
+            if (isLanguagePickerElement(lbInfo)) continue;
+            scopedListbox = lb;
+            break;
+        }
+
+        if (!scopedListbox) {
+            await closeOpenDropdown(page);
+            return false;
+        }
+
+        const tryByDataValue = async () => {
+            for (const v of dataValues) {
+                const opt = firstLocator(
+                    scopedListbox.locator(`[role="option"][data-value="${escapeCssAttr(v)}"]`)
+                );
+                if ((await safeCount(opt)) === 0) continue;
+                const optInfo = await inspectElement(opt);
+                if (isLanguagePickerElement(optInfo)) continue;
+                await opt.click({ timeout: 8000 });
+                return true;
+            }
+            return false;
+        };
+
+        const tryByLabel = async () => {
+            if (!labelPatterns.length) return false;
+            const opts = scopedListbox.locator('[role="option"]');
+            const cnt = await safeCount(opts);
+            for (let i = 0; i < cnt; i++) {
+                const opt = typeof opts.nth === 'function' ? opts.nth(i) : opts;
+                const optInfo = await inspectElement(opt);
+                if (isLanguagePickerElement(optInfo)) continue;
+                const text = await readOptionText(opt);
+                const candidateText = text || optInfo.ariaLabel || '';
+                if (candidateText && labelPatterns.some((re) => re.test(candidateText))) {
+                    await opt.click({ timeout: 8000 });
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const tryByScopedFallbackIndex = async () => {
+            if (typeof fallbackIndex !== 'number' || fallbackIndex < 0) return false;
+            const opts = scopedListbox.locator('[role="option"]');
+            const cnt = await safeCount(opts);
+            if (fallbackIndex >= cnt) return false;
+            const opt = typeof opts.nth === 'function' ? opts.nth(fallbackIndex) : opts;
+            const optInfo = await inspectElement(opt);
+            if (isLanguagePickerElement(optInfo)) return false;
+            await opt.click({ timeout: 8000 });
+            return true;
+        };
+
+        const matched = strategy === 'label-first'
+            ? ((await tryByLabel()) || (await tryByDataValue()) || (await tryByScopedFallbackIndex()))
+            : ((await tryByDataValue()) || (await tryByLabel()) || (await tryByScopedFallbackIndex()));
+
+        if (!matched) {
+            await closeOpenDropdown(page);
+            return false;
+        }
+        return true;
     } catch {
+        if (opened) await closeOpenDropdown(page);
         return false;
     }
 }
 
 async function fillBirthdayGender(page, data) {
-    // 2026 实测：月/性别是 Material 下拉（div[role=combobox] + li[role=option]），日/年是 input[type=tel]。
-    // combobox 顺序：0=Month, 1=Gender, 2=代词(可选,跳过), 3=语言。
-    const reached = await waitForAny(page, ['input[name="day"]', 'input#day', 'input[name="year"]']);
+    // 2026 实测：月/性别可能是 Material 下拉（#month / #gender 内含 [role=combobox] + [role=listbox]），也可能是原生 <select>；
+    // 日/年为 input[name="day"]/input[name="year"]。绝不使用全局 combobox/option 序号，严防误触页脚语言选择器。
+    const reached = await waitForAny(page, ['input[name="day"]', 'input#day', 'input[name="year"]', 'input#year']);
     if (!reached) throw new ManualIntervention('birthday');
-    const monthIdx = Math.max(1, Number(data.birthday.month) || 1) - 1;
-    const monthName = MONTH_NAMES[monthIdx] || 'January';
-    // 月名按语种不同（vi = "Tháng 1"，id = "Bulan 1"…），词表兜不住时用下拉顺序兜底：
-    // 月份下拉永远是 1..12 顺序，序号就是 month-1。
-    const monthRe = new RegExp(`^(${monthName}|Tháng\\s*${monthIdx + 1}|Bulan\\s*${monthIdx + 1}|${monthIdx + 1})$`, 'i');
-    // 占位文本随语言变（Month / Mes / Ay / Tháng…），不能拿固定英文词比对，
-    // 只能跟「点击前的文本」比：没变化就说明没选上。
-    const monthBefore = String(await page.getByRole('combobox').nth(0).innerText().catch(() => '')).trim();
-    await selectComboboxOption(page, 0, monthRe, { fallbackIndex: monthIdx });
-    const monthAfter = String(await page.getByRole('combobox').nth(0).innerText().catch(() => '')).trim();
-    if (!monthAfter || monthAfter === monthBefore) {
-        throw new ManualIntervention('birthday-month');
-    }
+
+    const initialLang = await getPageLanguage(page);
+    const monthNum = Math.min(12, Math.max(1, Number(data.birthday.month) || 1));
+    const isFemale = /female|woman|女|nữ|perempuan/i.test(String(data.gender || ''));
+    const genderKey = isFemale ? 'female' : 'male';
+    // Google 注册页 protobuf 枚举：Female=2, Male=1（label-first 优先匹配多语言文本，未知语言再按 data-value 兜底）
+    const genderDataValues = isFemale ? ['2', 'female'] : ['1', 'male'];
+
+    const selectMonth = () => selectFieldComboboxOption(page, {
+        field: 'month',
+        selectSelectors: ['select#month', 'select[name="month"]', 'form select[aria-label*="Month" i]'],
+        containerSelectors: ['#month', 'div[jsname="O1htCb"]'],
+        comboboxSelectors: [
+            '#month [role="combobox"]',
+            '[role="combobox"]#month',
+            'form [id="month"] [role="combobox"]',
+            'form [role="combobox"][aria-labelledby*="month" i]',
+            'form [role="combobox"][aria-label*="month" i]'
+        ],
+        dataValues: [String(monthNum)],
+        labelPatterns: MONTH_LABEL_PATTERNS[monthNum] || [new RegExp(`^${MONTH_NAMES[monthNum - 1] || 'January'}$`, 'i')],
+        strategy: 'value-first',
+        formComboboxIndex: 0
+    });
+
+    const selectGender = () => selectFieldComboboxOption(page, {
+        field: 'gender',
+        selectSelectors: ['select#gender', 'select[name="gender"]', 'form select[aria-label*="Gender" i]'],
+        containerSelectors: ['#gender', 'div[jsname="ZU2VHd"]'],
+        comboboxSelectors: [
+            '#gender [role="combobox"]',
+            '[role="combobox"]#gender',
+            'form [id="gender"] [role="combobox"]',
+            'div[jsname="ZU2VHd"] [role="combobox"]',
+            'form [role="combobox"][aria-labelledby*="gender" i]',
+            'form [role="combobox"][aria-label*="gender" i]'
+        ],
+        dataValues: genderDataValues,
+        labelPatterns: GENDER_LABEL_PATTERNS[genderKey],
+        strategy: 'label-first',
+        formComboboxIndex: 1
+    });
+
+    let monthOk = await selectMonth();
     await fillIfPresent(page, ['input[name="day"]', 'input#day'], data.birthday.day);
     await fillIfPresent(page, ['input[name="year"]', 'input#year'], data.birthday.year);
-    // 性别同理：顺序一般是 女/男/不愿透露
-    const female = /female|woman|female|nữ|perempuan|女/i.test(data.gender);
-    const genderRe = female
-        ? /female|woman|nữ|perempuan|女/i
-        : /male|man|nam|laki-laki|男/i;
-    await selectComboboxOption(page, 1, genderRe, { fallbackIndex: female ? 0 : 1 });
+    let genderOk = await selectGender();
 
-    // 回读校验：页面重渲染一次就会把已填内容抹掉（2026-12-06 实测语言从 vi 跳到 az
-    // 触发整页重载，截图里 Gün/Ay/İl/Gender 全空，下一步只会误报「等不到用户名页」）。
-    const filled = await page.evaluate(() => {
-        const val = (sel) => {
-            const el = document.querySelector(sel);
-            return el ? String(el.value || '').trim() : '';
-        };
-        return { day: val('input[name="day"], input#day'), year: val('input[name="year"], input#year') };
-    }).catch(() => ({ day: '', year: '' }));
-    if (!filled.day || !filled.year) {
+    // 提交前守卫：检测页面是否发生意外语言切换或字段被清空，如被清空则回填
+    const currentLang = await getPageLanguage(page);
+    const langChanged = Boolean(initialLang && currentLang && initialLang.toLowerCase() !== currentLang.toLowerCase());
+    if (langChanged) {
+        warn('  生日/性别页检测到页面语言意外切换，重新校验表单字段', { from: initialLang, to: currentLang });
+    }
+    const dayVal = await getInputValue(page, ['input[name="day"]', 'input#day']);
+    const yearVal = await getInputValue(page, ['input[name="year"]', 'input#year']);
+    if (dayVal !== null && dayVal.trim() !== String(data.birthday.day).trim()) {
+        await fillIfPresent(page, ['input[name="day"]', 'input#day'], data.birthday.day);
+    }
+    if (yearVal !== null && yearVal.trim() !== String(data.birthday.year).trim()) {
+        await fillIfPresent(page, ['input[name="year"]', 'input#year'], data.birthday.year);
+    }
+    if (langChanged || !monthOk) {
+        monthOk = await selectMonth();
+    }
+    if (langChanged || !genderOk) {
+        genderOk = await selectGender();
+    }
+
+    // 最终防静默失败校验：月份没选上或回填后日/年仍空 → 当场点名报错
+    if (!monthOk) {
+        throw new ManualIntervention('birthday-month');
+    }
+    const finalDay = await getInputValue(page, ['input[name="day"]', 'input#day']);
+    const finalYear = await getInputValue(page, ['input[name="year"]', 'input#year']);
+    if ((finalDay !== null && !finalDay.trim()) || (finalYear !== null && !finalYear.trim())) {
         throw new ManualIntervention('birthday-fields-empty');
     }
 
-    // 代词（第 2 个 combobox）可留空，直接下一步
-    if (!(await clickNext(page))) throw new ManualIntervention('birthday-next');
-    await page.waitForTimeout(1800);
+    // 代词下拉可留空，直接下一步
+    if (!(await clickNext(page, { selectors: ['#birthdaygenderNext button', '#birthdaygenderNext [role="button"]'] }))) {
+        throw new ManualIntervention('birthday-next');
+    }
+    await page.waitForTimeout?.(1800);
 }
 
 /** 等到某个选择器「可见」为止。waitForAny 只看存在不看可见，
@@ -874,8 +1397,8 @@ async function waitForAnyVisible(page, selectors, timeoutMs = 20000) {
     while (Date.now() < deadline) {
         for (const sel of selectors) {
             try {
-                const loc = page.locator(sel).first();
-                if ((await loc.count()) > 0 && (await loc.isVisible())) return sel;
+                const loc = firstLocator(page.locator(sel));
+                if ((await safeCount(loc)) > 0 && (await isLocatorVisible(loc))) return sel;
             } catch { /* 忽略 */ }
         }
         await sleep(500);
@@ -883,48 +1406,63 @@ async function waitForAnyVisible(page, selectors, timeoutMs = 20000) {
     return null;
 }
 
+const USERNAME_TAKEN_RE = /taken|已使用|已被占用|try another|đã được sử dụng|hãy thử tên khác|ya está en uso|sudah digunakan|artıq istifadə olunur/i;
+
 async function fillUsername(page, data) {
-    // 2026-12 新 UI：用户名页先给 3 个推荐用户名（input[name="usernameRadio"] 单选），
-    // 自定义输入框 input[name="Username"] 在点「创建自己的 Gmail 地址」之前是隐藏的。
-    // 旧 UI 直接给输入框。两种都要兼容。
+    // 2026-12 新 UI：用户名页可能先给 3 个推荐用户名（input[name="usernameRadio"] 单选），
+    // 自定义输入框 input[name="Username"] 在点「创建自己的 Gmail 地址」之前是隐藏的；旧 UI 直接给输入框。两种都兼容。
     const ready = await waitForAnyVisible(page, [
         'input[name="Username"]',
         'input[name="username"]',
+        'input[autocomplete="username"]',
         'input[name="usernameRadio"]'
     ], 30000);
     if (!ready) throw new ManualIntervention('username');
 
-    const userInput = page.locator('input[name="Username"], input[name="username"]').first();
-    let visible = await userInput.isVisible().catch(() => false);
+    const userInput = firstLocator(page.locator('input[name="Username"], input[name="username"], input[autocomplete="username"]'));
+    let visible = (await safeCount(userInput)) > 0 && (await isLocatorVisible(userInput));
     if (!visible) {
-        // 点「创建自己的 Gmail 地址」把输入框露出来
-        const own = page.getByText(/Create your own Gmail address|Tạo địa chỉ Gmail của riêng bạn|创建自己的 Gmail 地址|建立自己的 Gmail 地址/i).first();
-        if ((await own.count()) > 0) {
+        const own = typeof page.getByText === 'function'
+            ? firstLocator(page.getByText(/Create your own Gmail address|Tạo địa chỉ Gmail của riêng bạn|Crear tu propia dirección de Gmail|创建自己的 Gmail 地址|建立自己的 Gmail 地址/i))
+            : null;
+        if (own && (await safeCount(own)) > 0) {
             await own.click().catch(() => {});
-            await page.waitForTimeout(1500);
+            await page.waitForTimeout?.(1500);
         }
-        visible = await userInput.isVisible().catch(() => false);
+        visible = (await safeCount(userInput)) > 0 && (await isLocatorVisible(userInput));
     }
-    if (!visible) throw new ManualIntervention('username-input-hidden');
-    await fillIfPresent(page, ['input[name="Username"]', 'input[name="username"]'], data.username);
-    await page.waitForTimeout(600);
-    // 实测：用户名撞车会停在原页提示「That username is taken」，需换号重试
+    // 兼容只单独 mock input[name="Username"]（不支持逗号选择器）的场景
+    if (!visible) {
+        const directFound = await waitForAny(page, ['input[name="Username"]', 'input[name="username"]', 'input[autocomplete="username"]'], 1000);
+        if (!directFound) throw new ManualIntervention('username-input-hidden');
+    }
+
+    // 实测：用户名撞车会停在原页提示「That username is taken」，需换号重试；attempt 0 必须先填入 data.username 再点 Next
     for (let attempt = 0; attempt < 5; attempt++) {
         if (attempt > 0) {
             data.username = randomUsername();
-            const body = await page.evaluate(() => document.body.innerText).catch(() => '');
-            if (!/taken|已使用|已被占用|try another/i.test(body)) break; // 已离开用户名页
-            await fillIfPresent(page, ['input[name="Username"]', 'input[name="username"]'], data.username);
         }
-        await clickNext(page);
-        await page.waitForTimeout(2200);
+        await fillIfPresent(
+            page,
+            ['input[name="Username"]', 'input[name="username"]', 'input[autocomplete="username"]'],
+            data.username
+        );
+        await clickNext(page, { selectors: ['#next button', '#next [role="button"]', '#usernameNext button'] });
+        await page.waitForTimeout?.(2200);
         // 已前进到密码页则成功
-        if (/password/i.test(page.url()) || (await page.locator('input[name="Passwd"]').count()) > 0) {
-            return;
+        const curUrl = typeof page.url === 'function' ? String(page.url() || '') : '';
+        if (
+            /password/i.test(curUrl) ||
+            (await safeCount(firstLocator(page.locator('input[name="Passwd"]')))) > 0 ||
+            (await safeCount(firstLocator(page.locator('input[name="password"]')))) > 0
+        ) {
+            return data.username;
         }
         // 仍停在用户名页且报「taken」→ 换号重试
-        const body = await page.evaluate(() => document.body.innerText).catch(() => '');
-        if (/taken|已使用|已被占用|try another/i.test(body)) continue;
+        const body = typeof page.evaluate === 'function'
+            ? await page.evaluate(() => document.body.innerText).catch(() => '')
+            : '';
+        if (USERNAME_TAKEN_RE.test(body)) continue;
         // 其它错误（非撞车）→ 人工
         throw new ManualIntervention('username');
     }
@@ -1080,8 +1618,8 @@ async function finishSignup(page) {
     return page.url().includes('myaccount.google.com') || /signup\/v2\/success/.test(page.url());
 }
 
-async function runSignup(page, { phone, sim, data, waitCode }) {
-    await gotoSignup(page);
+async function runSignup(page, { phone, sim, data, waitCode, locale = 'en-US' }) {
+    await gotoSignup(page, locale);
     await fillName(page, data);
     await fillBirthdayGender(page, data);
     await fillUsername(page, data);
@@ -1261,7 +1799,7 @@ async function dumpFailureEvidence(page, { index, profileId, step, profilesRoot 
 // ---------------------------------------------------------------------------
 // 单账号注册（出口代理设备 + 同国家短信 SIM + 注册 + 绑 2FA）
 // ---------------------------------------------------------------------------
-async function createOne({ client, pool, index, country, usedSims, headless, manual, chromePath, browser: browserKind, output, profilePrefix, profilesRoot }) {
+async function createOne({ client, pool, index, country, usedSims, headless, manual, chromePath, browser: browserKind, locale = 'en-US', output, profilePrefix, profilesRoot }) {
     const profileId = profileIdFor(profilePrefix, index);
     const profile = loadProfile(profileId, profilesRoot);
     const stickySn = profile.binding?.proxySn || null;
@@ -1325,9 +1863,11 @@ async function createOne({ client, pool, index, country, usedSims, headless, man
     let context = null;
     let page = null; // 提到 try 外层：失败时要靠它抓页面快照
     try {
+        const effectiveLocale = resolveLocale(locale, meta.locale);
         const launched = await launchBrowser({
             proxy: proxyDev.proxy,
-            locale: meta.locale,
+            locale: effectiveLocale,
+            countryLocale: meta.locale,
             timezone: meta.tz,
             headless,
             browser: browserKind,
@@ -1337,15 +1877,18 @@ async function createOne({ client, pool, index, country, usedSims, headless, man
         browser = launched.browser;
         context = launched.context;
         page = launched.page;
-        log(`[${index}] 浏览器已启动（出口走 ${proxyDev.sn} 手机蜂窝）`);
+        log(`[${index}] 浏览器已启动（出口走 ${proxyDev.sn} 手机蜂窝）`, { locale: effectiveLocale, timezone: meta.tz });
 
         const waitCode = () => waitForCode(client, phone, { timeoutMs: 150000 });
         const outcome = await runSignup(page, {
             phone,
             sim: phone,
             data,
-            waitCode
+            waitCode,
+            locale: effectiveLocale
         });
+        record.username = data.username;
+        record.email = `${data.username}@gmail.com`;
         record.verificationCode = outcome.code || null;
         record.status = outcome.done ? 'success' : 'manual-fallback';
         record.done = outcome.done;
@@ -1643,6 +2186,7 @@ async function main() {
                     manual: args.manual,
                     chromePath: args.chromePath,
                     browser: args.browser,
+                    locale: args.locale,
                     output,
                     profilePrefix: args.profilePrefix,
                     profilesRoot: accountsRoot
@@ -1686,7 +2230,51 @@ async function main() {
     return 0;
 }
 
-main().then((code) => process.exit(code)).catch((err) => {
-    console.error(`[${ts()}] [fatal] ${String(err?.stack || err).split('\n').slice(0, 6).join('\n')}`);
-    process.exit(1);
-});
+export {
+    COUNTRY_META,
+    countryMeta,
+    normalizePhone,
+    parseArgs,
+    resolveLocale,
+    buildCamoufoxLaunchOptions,
+    buildSignupUrl,
+    ManualIntervention,
+    MONTH_NAMES,
+    MONTH_LABEL_PATTERNS,
+    GENDER_LABEL_PATTERNS,
+    NEXT_BUTTON_TEXTS,
+    SKIP_BUTTON_TEXTS,
+    SEND_BUTTON_TEXTS,
+    VERIFY_BUTTON_TEXTS,
+    AGREE_BUTTON_TEXTS,
+    isLanguagePickerElement,
+    selectFieldComboboxOption,
+    clickPrimaryButton,
+    clickNext,
+    gotoSignup,
+    fillName,
+    fillBirthdayGender,
+    fillUsername,
+    fillPassword,
+    fillPhone,
+    fillCode,
+    finishSignup,
+    runSignup,
+    main
+};
+
+function isDirectExecution() {
+    if (!process.argv[1]) return false;
+    try {
+        return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+    } catch {
+        return path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+    }
+}
+
+if (isDirectExecution()) {
+    main().then((code) => process.exit(code)).catch((err) => {
+        console.error(`[${ts()}] [fatal] ${String(err?.stack || err).split('\n').slice(0, 6).join('\n')}`);
+        process.exit(1);
+    });
+}
