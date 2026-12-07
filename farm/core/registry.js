@@ -182,6 +182,23 @@ const EMAIL_GATEWAY_SIGNUP = [
     { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
 ];
 
+// 「先验邮箱、后设密码」型（微软 outlook 实测）：
+//   填邮箱 → Next → 立刻发码（POST /API/Proofs/SendOtt 200）→ "Verify your email" 六格输入
+//   → 填码 → 密码 → 姓名/生日 ……
+// 与 EMAIL_STAGED_SIGNUP 的区别是「密码在验证码之后」，不能直接套。
+const EMAIL_VERIFY_FIRST_SIGNUP = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'click', to: 'continueButton', timeout: 12000, requestsEmail: true, receiptWaitMs: 3000 },
+    { kind: 'captcha', optional: true, handoff: false },
+    // 微软是六格分格输入（#codeEntry-0..5），整串塞进第一格会被截成一位
+    { kind: 'emailOtp', codeTo: 'emailCodeInput', cellPrefix: 'codeEntry', timeout: 150000 },
+    { kind: 'click', to: 'continueButton', timeout: 8000, optional: true },
+    { kind: 'waitVisible', ready: [{ key: 'passwordInput' }], dismissOnStall: true, timeout: 30000 },
+    { kind: 'fill', to: 'passwordInput', value: '$password' },
+    { kind: 'click', to: 'continueButton', timeout: 10000 }
+];
+
 // 提交后发「码/链接」并要求验证才算激活的站点（notion 型）。
 // 与 magic-link 的差别：链接里带的是 isSignup=true 的注册码；激活必须在同一次热会话里完成，
 // 否则只停在 registered（邮箱已登记），拿不到可用登录态。
@@ -328,7 +345,16 @@ export const TARGETS = Object.freeze({
         signupUrl: 'https://signup.live.com/signup',
         emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         limits: { perEnvPerDay: 2, perIpPerDay: 3, minIntervalMs: 10 * 60_000 },
-        flow: EMAIL_SIGNUP
+        // 2026-12-07 dump 实测：首屏只有 input[type=email] + <button type=submit>Next，
+        // 密码框在点 Next 之后才渲染；且后续还有姓名/生日段（微软多段注册）。
+        // 先用分步模板跑到密码段，再加后续段。
+        selectors: {
+            emailInput: ['input[type="email"]', 'input[name="email"]'],
+            passwordInput: ['input[type="password"]', 'input[name="passwd"]'],
+            continueButton: ['button[type="submit"]'],
+            submitButton: ['button[type="submit"]']
+        },
+        flow: EMAIL_VERIFY_FIRST_SIGNUP
     }),
     proton: def({
         id: 'proton', label: 'Proton Mail', sku: SKU.WEBMAIL, tier: 'standard',

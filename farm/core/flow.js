@@ -841,6 +841,33 @@ export class FlowRunner {
         return res.link;
     }
 
+    /** 找分格验证码输入框组：id 形如 <prefix>-0 … <prefix>-N，必须凑齐 count 个可见框 */
+    async findCodeCells(prefix, count) {
+        const out = [];
+        for (let i = 0; i < count; i += 1) {
+            const sel = `input[id="${prefix}-${i}"]`;
+            const handle = await this.page.waitForSelector(sel, { state: 'visible', timeout: i === 0 ? 12000 : 2000 }).catch(() => null);
+            if (!handle) { out.length = 0; break; }
+            const usable = await handle.evaluate((n) => n.getAttribute('aria-hidden') !== 'true' && n.disabled !== true).catch(() => false);
+            if (!usable) { out.length = 0; break; }
+            out.push(handle);
+        }
+        return out.length === count ? out : null;
+    }
+
+    /** 逐格填码：分格输入对 React 受控组件要求逐框派发 input 事件，整串塞进去会被截断 */
+    async fillCodeCells(cells, code) {
+        const chars = Array.from(String(code));
+        for (let i = 0; i < cells.length && i < chars.length; i += 1) {
+            await cells[i].click({ timeout: 4000 }).catch(() => {});
+            await cells[i].type(chars[i], { delay: 40 }).catch(async () => {
+                await this.setInputValue(cells[i], chars[i]);
+            });
+            await this.page.waitForTimeout(60);
+        }
+        this.log(`[emailOtp] 已按分格填入 ${Math.min(cells.length, chars.length)} 位`);
+    }
+
     /**
      * 热接管：把挑战交给人工，但保持当前页签与出口不关。
      * 判定链：挑战消失 → 自动重试一次提交 → 只认非挑战类 2xx 业务回执。
@@ -929,10 +956,22 @@ export class FlowRunner {
             throw err;
         }
         this.vars.code = code;
-        const el = await this.find(step.codeTo || 'emailCodeInput', { timeout: 20000 });
-        if (!el) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到邮箱验证码输入框');
-        await this.typeInto(el.el, code);
-        return code;
+
+        // 两种输入形态都要支持：
+        //  ① 单个 6 位框（figma/notion 那一类）
+        //  ② 分格输入：微软实测是 #codeEntry-0 … #codeEntry-5 六个独立 input，
+        //     往第一个框里塞整串码会被截成一位。
+        const single = await this.find(step.codeTo || 'emailCodeInput', { timeout: 8000 });
+        if (single) {
+            await this.typeInto(single.el, code);
+            return code;
+        }
+        const cells = await this.findCodeCells(step.cellPrefix || 'codeEntry', code.length);
+        if (cells) {
+            await this.fillCodeCells(cells, code);
+            return code;
+        }
+        throw new FarmError(FAILURE.SELECTOR_MISS, '找不到邮箱验证码输入框（单框与分格都没命中）');
     }
 }
 
