@@ -844,7 +844,7 @@ const POSIX_REGION_BY_LANG = Object.freeze({
     he: 'he_IL'
 });
 
-const APPLE_SILICON_VALID_CORES = [8, 10, 11, 12, 14, 16, 20, 24, 28, 32];
+const APPLE_SILICON_VALID_CORES = [8, 9, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32];
 function clampAppleSiliconCores(rawCores) {
     const n = Number(rawCores) || 8;
     if (APPLE_SILICON_VALID_CORES.includes(n)) return n;
@@ -881,14 +881,29 @@ function toPosixUtf8Locale(rawLocale, fallbackCountry = null) {
     const parts = cleaned.split(/[-_]/).filter(Boolean);
     const lang = (parts[0] || 'en').toLowerCase();
     const explicitRegion = parts.find((seg, idx) => idx > 0 && /^[a-zA-Z]{2}$/.test(seg));
+    let candidate;
     if (explicitRegion) {
-        return `${lang}_${explicitRegion.toUpperCase()}.UTF-8`;
+        candidate = `${lang}_${explicitRegion.toUpperCase()}.UTF-8`;
+    } else if (fallbackCountry && /^[a-zA-Z]{2}$/.test(fallbackCountry)) {
+        candidate = `${lang}_${fallbackCountry.toUpperCase()}.UTF-8`;
+    } else {
+        const mapped = POSIX_REGION_BY_LANG[lang] || 'en_US';
+        candidate = `${mapped}.UTF-8`;
     }
-    if (fallbackCountry && /^[a-zA-Z]{2}$/.test(fallbackCountry)) {
-        return `${lang}_${fallbackCountry.toUpperCase()}.UTF-8`;
+    // On macOS, libc setlocale() rejects locales missing from /usr/share/locale/ (e.g. km_KH.UTF-8, vi_VN.UTF-8,
+    // th_TH.UTF-8) and falls back to bare C. Fall back to an installed UTF-8 POSIX locale while Gecko/ICU
+    // continues using the exact CAMOU_CONFIG locale.
+    if (process.platform === 'darwin') {
+        try {
+            if (!fs.existsSync(path.join('/usr/share/locale', candidate))) {
+                if (fs.existsSync('/usr/share/locale/en_US.UTF-8')) return 'en_US.UTF-8';
+                if (fs.existsSync('/usr/share/locale/C.UTF-8')) return 'C.UTF-8';
+            }
+        } catch {
+            // ignore fs errors
+        }
     }
-    const mapped = POSIX_REGION_BY_LANG[lang] || 'en_US';
-    return `${mapped}.UTF-8`;
+    return candidate;
 }
 
 function deterministicCoordJitter(seedKey, baseLat, baseLon) {
@@ -1187,7 +1202,7 @@ function resolveProfileGeoAndLocale(profile, preset, proxy) {
     };
 }
 
-function buildSanitizedDesktopBrowserEnv(extraEnv = {}, { timezone, posixLocale }) {
+function buildSanitizedDesktopBrowserEnv(extraEnv = {}, { timezone, posixLocale, profileTmpDir = null } = {}) {
     const clean = {};
     for (const key of SAFE_BROWSER_ENV_KEYS) {
         if (process.env[key] !== undefined) {
@@ -1204,6 +1219,14 @@ function buildSanitizedDesktopBrowserEnv(extraEnv = {}, { timezone, posixLocale 
             k === 'MOZ_LOG_FILE'
         ) {
             if (v !== undefined && v !== null) clean[k] = String(v);
+        }
+    }
+    if (profileTmpDir) {
+        try {
+            ensurePrivateDirectory(profileTmpDir, { requireOwner: true });
+            clean.TMPDIR = profileTmpDir;
+        } catch {
+            // keep inherited TMPDIR if profile tmp dir cannot be created
         }
     }
     if (timezone) clean.TZ = timezone;
@@ -1478,7 +1501,8 @@ function parseStunMappedIpv4(pkt, txId) {
 
 async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
     if (!proxy || !proxy.host || !proxy.port) return null;
-    if (String(proxy.kind || 'socks5').toLowerCase() !== 'socks5') return null;
+    const proxyKind = String(proxy.kind || 'socks5').toLowerCase();
+    if (proxyKind !== 'socks5' && proxyKind !== 'socks5h') return null;
 
     const cacheKey = `${proxy.host}:${proxy.port}:${proxy.username || ''}`;
     const cached = socks5UdpStunCache.get(cacheKey);
@@ -1610,10 +1634,11 @@ async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
 
 export async function resolveEffectiveNetworkConfigForProxy(proxy, rawNetworkConfig = {}) {
     const normalized = normalizeNetworkConfig(rawNetworkConfig);
+    const proxyKind = String(proxy?.kind || 'socks5').toLowerCase();
     if (
         normalized.udp_mode === 'socks5-udp' &&
         isVerifiedPublicExitIpv4(proxy) &&
-        String(proxy?.kind || 'socks5').toLowerCase() === 'socks5'
+        (proxyKind === 'socks5' || proxyKind === 'socks5h')
     ) {
         const expectedIpv4 = String(proxy.last_ip).trim();
         const udpExitIpv4 = await probeSocks5UdpStunExitIpv4(proxy, 1200);
@@ -2087,7 +2112,7 @@ async function handleSanitizedTelemetryRoute(route, req, telemetryMatch, {
         const nextHdrs = { ...reqHeaders };
         for (const key of Object.keys(nextHdrs)) {
             const lk = key.toLowerCase();
-            if (lk === 'user-agent' || lk.startsWith('sec-ch-ua')) {
+            if (lk === 'user-agent' || lk.startsWith('sec-ch-ua') || (bodyChanged && lk === 'content-length')) {
                 delete nextHdrs[key];
             }
         }
@@ -2112,9 +2137,9 @@ const OAUTH_REDIRECT_PARAM_KEYS = new Set([
 const OAUTH_FORM_POST_BODY_RE =
     /(?:^|&)(?:code|id_token|access_token|state|error|SAMLResponse|SAMLRequest|RelayState|oauth_token|oauth_verifier)=/i;
 const OAUTH_CALLBACK_QUERY_OR_HASH_RE =
-    /[?&#](?:code|state|id_token|access_token|refresh_token|oauth_token|oauth_verifier|session_state|auth_code|token|jwt|ticket|samlresponse|samlrequest|relaystate|openid\.[a-z_]+|installation_id|setup_action|session_id|login_token|ott|one_time_token|payload|verifier|error)=/i;
+    /[?&#](?:code|state|id_token|access_token|oauth_token|oauth_verifier|session_state|auth_code|samlresponse|samlrequest|relaystate|openid\.[a-z_]+)=/i;
 const OAUTH_CALLBACK_PATH_RE =
-    /\/(?:oauth|oauth2|oidc|saml|cas|callback|oauth-callback|oauth2callback|auth|authorize|authorized|login|signin|redirect|return|token|sso|cli|success|complete|completed|done|finish|finished|verify)(?:\/|$)/i;
+    /\/(?:oauth|oauth2|oidc|saml|cas|callback|oauth-callback|oauth2callback|auth\/callback|sso\/callback)(?:\/|$)/i;
 
 function isLoopbackHostOnly(rawHostname = '') {
     const clean = String(rawHostname || '')
@@ -2297,16 +2322,14 @@ function isAllowedInteractiveLoopbackRequest(req, targetUrl, {
         return recordSweepAndCheckAllowed();
     }
 
-    // 2. Human-gesture-activated top-level navigation (e.g. clicking "Allow" on OAuth consent page)
-    if (secFetchUser === '?1') {
-        return recordSweepAndCheckAllowed();
-    }
-
-    // 3. RFC 8252 OAuth 2.0 / OIDC / SAML / CLI loopback callback redirect on unprivileged port
+    // 2. Strict RFC 8252 OAuth 2.0 / OIDC / SAML loopback callback redirect on unprivileged port.
+    // Never allow arbitrary cross-site user clicks (`Sec-Fetch-User: ?1`) or generic `/login`/`/verify`
+    // paths to reach unauthenticated local daemons: require both an explicit OAuth/OIDC/SAML callback
+    // path AND a matching OAuth/OIDC/SAML query/hash parameter (or pre-authorized redirect_uri port above).
     if (
         port >= 1024 &&
-        (OAUTH_CALLBACK_QUERY_OR_HASH_RE.test(`${parsed.search}${parsed.hash}`) ||
-            OAUTH_CALLBACK_PATH_RE.test(parsed.pathname))
+        OAUTH_CALLBACK_QUERY_OR_HASH_RE.test(`${parsed.search}${parsed.hash}`) &&
+        OAUTH_CALLBACK_PATH_RE.test(parsed.pathname)
     ) {
         return recordSweepAndCheckAllowed();
     }
@@ -3127,9 +3150,11 @@ const SMS_CAPTURE_INIT_SCRIPT = `(() => {
     };
     try {
         const realOpen = window.open;
-        window.open = function (u) { save(u); return null; };
+        window.open = function (u) {
+            if (isSms(u)) { save(u); return null; }
+            return realOpen.apply(this, arguments);
+        };
     } catch (e) {}
-    // location.href = 'sms:...' 这种写法只能靠改 Location.prototype 的 setter 拦。
     try {
         const desc = Object.getOwnPropertyDescriptor(Location.prototype, 'href');
         if (desc && desc.set) {
@@ -3144,8 +3169,24 @@ const SMS_CAPTURE_INIT_SCRIPT = `(() => {
             });
         }
     } catch (e) {}
-    try { if (typeof Location !== 'undefined' && Location.prototype) { Location.prototype.assign = function (u) { save(u); }; } } catch (e) {}
-    try { if (typeof Location !== 'undefined' && Location.prototype) { Location.prototype.replace = function (u) { save(u); }; } } catch (e) {}
+    try {
+        if (typeof Location !== 'undefined' && Location.prototype) {
+            const realAssign = Location.prototype.assign;
+            const realReplace = Location.prototype.replace;
+            if (typeof realAssign === 'function') {
+                Location.prototype.assign = function (u) {
+                    if (isSms(u)) { save(u); return; }
+                    return realAssign.apply(this, arguments);
+                };
+            }
+            if (typeof realReplace === 'function') {
+                Location.prototype.replace = function (u) {
+                    if (isSms(u)) { save(u); return; }
+                    return realReplace.apply(this, arguments);
+                };
+            }
+        }
+    } catch (e) {}
     try {
         const proto = HTMLAnchorElement.prototype;
         const realClick = proto.click;
@@ -3623,98 +3664,126 @@ async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
     }
 
     const attempt = async (page, url, source) => {
-        // Phone-scanning leg must look like an iPhone: the extension's webRequest rewrite never
-        // reaches the wire on this build, a page-level extra header does (verified from the
-        // pre-TLS wire log), so set it explicitly and switch to iPad Mini for the challenge page.
-        await page
-            .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA, 'Accept-Language': 'en-US,en;q=0.9' })
-            .catch(() => {});
-        const grant = await executeGoogleQrDowngradeInPage(page, url).catch((err) => ({
-            ok: false,
-            error: String(err?.message || err).split('\n')[0]
-        }));
-        if (!grant.ok) return { ok: false, stage: 'grant', source, error: grant.error || '降级请求失败' };
-
-        const curHref = safePageHref(page);
-        const target = QR_UA_RULES ? QR_UA_RULES.buildDowngradeRedirectUrl(curHref) : curHref;
-        let navResponse = null;
-        if (target && target !== curHref) {
-            await page
-                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA, 'Accept-Language': 'en-US,en;q=0.9' })
-                .catch(() => {});
-            await page.addInitScript?.(IPAD_UA_SPOOF_INIT_SCRIPT).catch(() => {});
-            navResponse = await page
-                .goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 })
-                .catch(() => null);
-        }
-        attachQrRpcLog(page, session);
-        // Google answers a rejected uplevelingstep with a 302 chain into /signin/continue and back to
-        // /challenge/iap/qrcode. Reading the URL immediately after `goto` catches an intermediate
-        // state and used to report ok:true for a bounce — settle first, then require a 200 landing on
-        // the selection page.
-        await new Promise((resolve) => setTimeout(resolve, 1200));
-        const landed = safePageHref(page);
-        const navStatus = navResponse ? navResponse.status() : null;
-        const reachedSelection =
-            /uplevelingstep|idvuplevelingui/i.test(landed) &&
-            !/signin\/continue|challenge\/iap/i.test(landed) &&
-            (navStatus === null || navStatus === 200);
-        if (reachedSelection) {
-            return { ok: true, stage: 'selection', source, grant, redirectUrl: target, landedUrl: landed };
-        }
-
-        // Third-party challenges always bounce here (Google re-intercepts a nested `continue`).
-        // Fallback 1: the same IAP challenge without `/qrcode`, opened as an iPad Mini. Google only
-        // serves the mobile SMS variant (and accepts its phone submit) for a mobile-looking client;
-        // with the desktop UA this page renders but answers every submit with `[13]`.
+        const prevDowngraded = Boolean(session.downgradedPages?.has(page));
+        const markPageDowngraded = () => {
+            try { session.downgradedPages?.add?.(page); } catch {}
+        };
+        const resetTemporaryHeaders = async (targetPage) => {
+            try { await targetPage?.setExtraHTTPHeaders?.({}); } catch {}
+        };
+        // Phone-scanning leg must look like an iPhone. Isolate temporary extra headers and ALWAYS reset
+        // them in finally so interactive user tabs never remain permanently stuck with mobile UA/Accept-Language.
+        let keepMobileHeadersOnPage = false;
+        let dedicatedConsentPage = null;
         try {
-            const iap = new URL(curHref);
-            iap.pathname = iap.pathname.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
-            if (!iap.searchParams.has('cid')) iap.searchParams.set('cid', '1');
-            iap.searchParams.set('authuser', '0');
-            iap.searchParams.set('idv_xdevice', '1');
             await page
-                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA, 'Accept-Language': 'en-US,en;q=0.9' })
+                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA })
                 .catch(() => {});
-            await page.addInitScript?.(IPAD_UA_SPOOF_INIT_SCRIPT).catch(() => {});
-            await page.goto(iap.toString(), { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-            await new Promise((resolve) => setTimeout(resolve, 1000));
-            const iapLanded = safePageHref(page);
-            if (/\/challenge\/iap(?!\/qrcode)/i.test(iapLanded)) {
+            const grant = await executeGoogleQrDowngradeInPage(page, url).catch((err) => ({
+                ok: false,
+                error: String(err?.message || err).split('\n')[0]
+            }));
+            if (!grant.ok) return { ok: false, stage: 'grant', source, error: grant.error || '降级请求失败' };
+
+            const curHref = safePageHref(page);
+            const target = QR_UA_RULES ? QR_UA_RULES.buildDowngradeRedirectUrl(curHref) : curHref;
+            let navResponse = null;
+            if (target && target !== curHref) {
+                markPageDowngraded();
+                await page
+                    .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA })
+                    .catch(() => {});
+                navResponse = await page
+                    .goto(target, { waitUntil: 'domcontentloaded', timeout: 30000 })
+                    .catch(() => null);
+            }
+            attachQrRpcLog(page, session);
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+            const landed = safePageHref(page);
+            const navStatus = navResponse ? navResponse.status() : null;
+            const reachedSelection =
+                /uplevelingstep|idvuplevelingui/i.test(landed) &&
+                !/signin\/continue|challenge\/iap/i.test(landed) &&
+                (navStatus === null || navStatus === 200);
+            if (reachedSelection) {
+                return { ok: true, stage: 'selection', source, grant, redirectUrl: target, landedUrl: landed };
+            }
+
+            // Fallback 1: the same IAP challenge without `/qrcode`, opened on an isolated dedicated tab
+            // so the user's original interactive tab never gets permanent UA overrides or initScripts.
+            try {
+                const iap = new URL(curHref);
+                iap.pathname = iap.pathname.replace(/\/qrcode\/?$/, '').replace('/qrcode', '');
+                if (!iap.searchParams.has('cid')) iap.searchParams.set('cid', '1');
+                iap.searchParams.set('authuser', '0');
+                iap.searchParams.set('idv_xdevice', '1');
+                markPageDowngraded();
+                await page
+                    .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA })
+                    .catch(() => {});
+                await page.goto(iap.toString(), { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+                const iapLanded = safePageHref(page);
+                if (/\/challenge\/iap(?!\/qrcode)/i.test(iapLanded)) {
+                    keepMobileHeadersOnPage = true;
+                    // Auto-clear temporary extra headers as soon as this tab navigates off /challenge/iap
+                    page.on?.('framenavigated', (frame) => {
+                        try {
+                            if (frame !== page.mainFrame()) return;
+                            const nextUrl = frame.url() || '';
+                            if (shouldClearGoogleQrDowngradeForUrl(nextUrl) || !/\/challenge\/iap/i.test(nextUrl)) {
+                                void page.setExtraHTTPHeaders?.({}).catch(() => {});
+                            }
+                        } catch {}
+                    });
+                    return {
+                        ok: true,
+                        stage: 'iap-mobile',
+                        source,
+                        grant,
+                        redirectUrl: target,
+                        landedUrl: iapLanded,
+                        consentUrl: grant.consentUrl
+                    };
+                }
+            } catch {}
+
+            // Fallback 2: isolate device-verification UI in a short-lived dedicated tab so the interactive
+            // tab never receives permanent IPHONE_UA_SPOOF_INIT_SCRIPT or mobile headers.
+            if (grant.consentUrl && typeof session.pwContext?.newPage === 'function') {
+                dedicatedConsentPage = await session.pwContext.newPage();
+                await dedicatedConsentPage
+                    .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA })
+                    .catch(() => {});
+                await dedicatedConsentPage.addInitScript?.(IPHONE_UA_SPOOF_INIT_SCRIPT).catch(() => {});
+                await dedicatedConsentPage.goto(grant.consentUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+                await new Promise((resolve) => setTimeout(resolve, 1000));
+                const consentLanded = safePageHref(dedicatedConsentPage);
+                const consentOk = /devicephoneverification\/(consent|begin|initiate)/i.test(consentLanded);
+                if (!consentOk) {
+                    try { await dedicatedConsentPage.close(); } catch {}
+                    dedicatedConsentPage = null;
+                }
                 return {
-                    ok: true,
-                    stage: 'iap-mobile',
+                    ok: consentOk,
+                    stage: consentOk ? 'device-ui' : 'bounced',
                     source,
                     grant,
                     redirectUrl: target,
-                    landedUrl: iapLanded,
+                    landedUrl: consentLanded,
                     consentUrl: grant.consentUrl
                 };
             }
-        } catch {}
 
-        // Fallback 2: the device-verification UI the scanning phone would see (grant-driven).
-        if (grant.consentUrl) {
-            await page
-                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA, 'Accept-Language': 'en-US,en;q=0.9' })
-                .catch(() => {});
-            await page.addInitScript?.(IPHONE_UA_SPOOF_INIT_SCRIPT).catch(() => {});
-            await page.goto(grant.consentUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-            await new Promise((resolve) => setTimeout(resolve, 1000));
-            const consentLanded = safePageHref(page);
-            const consentOk = /devicephoneverification\/(consent|begin|initiate)/i.test(consentLanded);
-            return {
-                ok: consentOk,
-                stage: consentOk ? 'device-ui' : 'bounced',
-                source,
-                grant,
-                redirectUrl: target,
-                landedUrl: consentLanded,
-                consentUrl: grant.consentUrl
-            };
+            return { ok: false, stage: 'bounced', source, grant, redirectUrl: target, landedUrl: landed };
+        } finally {
+            if (!keepMobileHeadersOnPage) {
+                await resetTemporaryHeaders(page);
+                if (!prevDowngraded) {
+                    try { session.downgradedPages?.delete?.(page); } catch {}
+                }
+            }
         }
-
-        return { ok: false, stage: 'bounced', source, grant, redirectUrl: target, landedUrl: landed };
     };
 
     if (!qrPage) {
@@ -3798,7 +3867,8 @@ export async function attachStandardStudioContextHooks(pwContext, {
     blocklists = [],
     qrHelperEnabled = false,
     downgradedPages = null,
-    onBlockedAttempt = null
+    onBlockedAttempt = null,
+    enableRouteInterception = true
 } = {}) {
     const effectiveDowngradedPages = downgradedPages || new WeakSet();
     try {
@@ -3808,26 +3878,32 @@ export async function attachStandardStudioContextHooks(pwContext, {
         pwContext.on?.('page', (newPage) => wireQrDowngradePageLifecycle(newPage, effectiveDowngradedPages));
     } catch {}
 
-    await attachNetworkOnlySecurityGuard(pwContext, {
-        profileId,
-        geoLocale,
-        trafficRecorder,
-        allowedPorts,
-        protectedPorts,
-        allowSameOriginLocalDev,
-        allowInteractiveLoopbackNavigation,
-        allowedFileUrls,
-        blocklists,
-        qrHelperEnabled,
-        downgradedPages: effectiveDowngradedPages,
-        onBlockedAttempt
-    });
+    // Playwright Firefox's Juggler sends Browser.setCacheDisabled({ cacheDisabled: true }) whenever
+    // requestInterceptors.length > 0 (even for targeted non-matching route regexes). Only register
+    // pwContext.route(...) when route interception is explicitly enabled (opt-in / blocklists /
+    // qrHelperEnabled / telemetry-interception / unit tests).
+    if (enableRouteInterception) {
+        await attachNetworkOnlySecurityGuard(pwContext, {
+            profileId,
+            geoLocale,
+            trafficRecorder,
+            allowedPorts,
+            protectedPorts,
+            allowSameOriginLocalDev,
+            allowInteractiveLoopbackNavigation,
+            allowedFileUrls,
+            blocklists,
+            qrHelperEnabled,
+            downgradedPages: effectiveDowngradedPages,
+            onBlockedAttempt
+        });
+    }
 
     if (trafficRecorder) {
         await trafficRecorder.attachContext(pwContext);
     }
 
-    return { downgradedPages: effectiveDowngradedPages };
+    return { downgradedPages: effectiveDowngradedPages, routeInterceptionEnabled: Boolean(enableRouteInterception) };
 }
 
 
@@ -4111,6 +4187,14 @@ function getHostMacLocaleHints() {
     return cachedHostMacLocaleHints;
 }
 
+function normalizeVoiceNameKey(rawName) {
+    return String(rawName || '')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .trim()
+        .toLowerCase();
+}
+
 const MACOS_CANONICAL_DEFAULT_VOICES = Object.freeze({
     'en-us': 'samantha',
     'en-gb': 'daniel',
@@ -4138,9 +4222,55 @@ const MACOS_CANONICAL_DEFAULT_VOICES = Object.freeze({
     'vi-vn': 'linh',
     'th-th': 'kanya',
     'ar-001': 'majed',
+    'ar-sa': 'majed',
+    'ar-ae': 'majed',
+    'ar-eg': 'majed',
     'hi-in': 'lekha',
     'id-id': 'damayanti'
 });
+
+const MACOS_VOICE_NAME_ALIASES = Object.freeze({
+    majed: ['majed', 'maged']
+});
+
+function matchesCanonicalVoiceName(voiceName, canonicalKey) {
+    if (!canonicalKey) return false;
+    const norm = normalizeVoiceNameKey(voiceName);
+    const aliases = MACOS_VOICE_NAME_ALIASES[canonicalKey] || [canonicalKey];
+    return aliases.includes(norm);
+}
+
+function ensureSingleDefaultSpeechVoice(rawVoices, geoLocale) {
+    if (!Array.isArray(rawVoices) || rawVoices.length === 0) return rawVoices;
+    const targetPrimary = String(geoLocale?.primaryLang || 'en-US').trim().replace(/_/g, '-').toLowerCase();
+    const targetPrimaryFamily = targetPrimary.split('-')[0] || 'en';
+    let defaultIdx = rawVoices.findIndex(
+        (v) => v?.isDefault && String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase() === targetPrimary
+    );
+    if (defaultIdx < 0) {
+        defaultIdx = rawVoices.findIndex(
+            (v) => String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase() === targetPrimary
+        );
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = rawVoices.findIndex(
+            (v) => String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase().split('-')[0] === targetPrimaryFamily
+        );
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = rawVoices.findIndex(
+            (v) => String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase() === 'en-us'
+        );
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = rawVoices.findIndex((v) => v?.isDefault);
+    }
+    if (defaultIdx < 0) defaultIdx = 0;
+    return rawVoices.map((v, idx) => ({
+        ...v,
+        isDefault: idx === defaultIdx
+    }));
+}
 
 function sanitizeMacOsSpeechVoices(rawVoices, geoLocale) {
     if (!Array.isArray(rawVoices) || rawVoices.length === 0) return rawVoices;
@@ -4158,7 +4288,7 @@ function sanitizeMacOsSpeechVoices(rawVoices, geoLocale) {
         if (process.platform !== 'darwin') return true;
         const vLang = String(v.lang || '').trim().replace(/_/g, '-').toLowerCase();
         const vFamily = vLang.split('-')[0];
-        const vName = String(v.name || '').trim().toLowerCase();
+        const vName = normalizeVoiceNameKey(v.name);
         const vUri = String(v.voiceUri || v.voiceURI || '').trim().toLowerCase();
         const isAppleSystemDefaultCandidate =
             vUri.includes('com.apple.voice.compact.') ||
@@ -4174,20 +4304,21 @@ function sanitizeMacOsSpeechVoices(rawVoices, geoLocale) {
         if (matchesHostFamily && !matchesTargetFamily) return false;
         // Belt-and-suspenders: if host locale family matches a canonical macOS default voice name
         // whose locale differs from target primary locale, drop it.
-        if (vLang && MACOS_CANONICAL_DEFAULT_VOICES[vLang] === vName && matchesHostFamily && !matchesTargetExact) {
+        if (vLang && matchesCanonicalVoiceName(vName, MACOS_CANONICAL_DEFAULT_VOICES[vLang]) && matchesHostFamily && !matchesTargetExact) {
             return false;
         }
         return true;
     });
 
     const list = filtered.length > 0 ? filtered : rawVoices;
-    const preferredVoiceName = MACOS_CANONICAL_DEFAULT_VOICES[targetPrimary] || null;
+    const preferredVoiceName = MACOS_CANONICAL_DEFAULT_VOICES[targetPrimary]
+        || (targetPrimaryFamily === 'ar' ? 'majed' : null);
     let defaultIdx = -1;
     if (preferredVoiceName) {
         defaultIdx = list.findIndex((v) => {
             const vl = String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase();
-            const vn = String(v?.name || '').trim().toLowerCase();
-            return vn === preferredVoiceName && (vl === targetPrimary || vl.split('-')[0] === targetPrimaryFamily);
+            return matchesCanonicalVoiceName(v?.name, preferredVoiceName) &&
+                (vl === targetPrimary || vl.split('-')[0] === targetPrimaryFamily);
         });
     }
     if (defaultIdx < 0) {
@@ -4205,12 +4336,44 @@ function sanitizeMacOsSpeechVoices(rawVoices, geoLocale) {
             (v) => String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase().split('-')[0] === targetPrimaryFamily
         );
     }
+    // When targetPrimary has no native macOS voice (e.g. km-KH), fall back to canonical en-US "Samantha"
+    // rather than index 0 (alphabetically first novelty voice like "Albert").
+    if (defaultIdx < 0) {
+        defaultIdx = list.findIndex((v) => {
+            const vl = String(v?.lang || '').trim().replace(/_/g, '-').toLowerCase();
+            return normalizeVoiceNameKey(v?.name) === 'samantha' && vl === 'en-us';
+        });
+    }
+    if (defaultIdx < 0) {
+        defaultIdx = list.findIndex((v) => normalizeVoiceNameKey(v?.name) === 'samantha');
+    }
     if (defaultIdx < 0) defaultIdx = 0;
 
     return list.map((v, idx) => ({
         ...v,
         isDefault: idx === defaultIdx
     }));
+}
+
+let cachedHostAppleSiliconGen = undefined;
+function getHostAppleSiliconGeneration() {
+    if (cachedHostAppleSiliconGen !== undefined) return cachedHostAppleSiliconGen;
+    if (process.platform !== 'darwin' || process.arch !== 'arm64') {
+        cachedHostAppleSiliconGen = null;
+        return null;
+    }
+    try {
+        const brand = execFileSync('/usr/sbin/sysctl', ['-n', 'machdep.cpu.brand_string'], {
+            encoding: 'utf8',
+            timeout: 1500,
+            stdio: ['ignore', 'pipe', 'ignore']
+        });
+        const m = String(brand || '').match(/\bApple\s+M(\d+)\b/i);
+        cachedHostAppleSiliconGen = m ? Number.parseInt(m[1], 10) : null;
+    } catch {
+        cachedHostAppleSiliconGen = null;
+    }
+    return cachedHostAppleSiliconGen;
 }
 
 async function buildCamoufoxLaunchBundle({
@@ -4223,7 +4386,8 @@ async function buildCamoufoxLaunchBundle({
     browserKind,
     geoLocale,
     headless = false,
-    homepageUrl = null
+    homepageUrl = null,
+    profileTmpDir = null
 }) {
     const major = browserMajor || '146';
     const uaByOs = {
@@ -4251,7 +4415,10 @@ async function buildCamoufoxLaunchBundle({
     const hasEnabledExtensions = profileAddons.length > 0;
     const verifiedExitIpv4 = isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null;
     const hasVerifiedExitIpv6 = isVerifiedPublicExitIpv6(proxy);
-    const ipv4OnlyProxy = Boolean(verifiedExitIpv4 && !hasVerifiedExitIpv6);
+    const hasActiveProxy = Boolean((relay || proxy) && (relay?.host || proxy?.host) && (relay?.port || proxy?.port) && (relay?.kind || proxy?.kind) !== 'wireguard');
+    // Default IPv6 DNS disabled on proxied profiles unless an IPv6 exit has been explicitly verified
+    // (prevents dual-stack IPv6 leak or probe failure fallback when initial exit geo check fails transiently).
+    const ipv4OnlyProxy = Boolean(hasActiveProxy && !hasVerifiedExitIpv6);
     const rawColorScheme = String(profile?.overrides?.colorScheme || '').trim().toLowerCase();
     const colorSchemeMode = rawColorScheme === 'dark' ? 'dark' : 'light';
     const useDarkTheme = colorSchemeMode === 'dark';
@@ -4307,13 +4474,12 @@ async function buildCamoufoxLaunchBundle({
         'browser.warnOnQuit': false,
         'browser.warnOnQuitShortcut': false,
         'browser.sessionstore.resume_from_crash': false,
-        // Network speculative / preconnect / ping leak blocking
-        'network.prefetch-next': false,
+        // Network DNS/predictor/ping leak blocking (preserve stock Firefox speculative-loading prefs
+        // network.prefetch-next and network.http.speculative-parallel-limit per camoufox.cfg invariant)
         'network.dns.disablePrefetch': true,
         'network.dns.disablePrefetchFromHTTPS': true,
         'network.predictor.enabled': false,
         'network.predictor.enable-prefetch': false,
-        'network.http.speculative-parallel-limit': 0,
         'browser.urlbar.speculativeConnect.enabled': false,
         'browser.places.speculativeConnect.enabled': false,
         'browser.send_pings': false,
@@ -4324,13 +4490,10 @@ async function buildCamoufoxLaunchBundle({
         'network.http.referer.defaultPolicy': 2,
         'network.http.referer.defaultPolicy.pbmode': 2,
         'network.http.referer.XOriginTrimmingPolicy': 2,
-        // Peripheral, sensor, and host screen-capture isolation
+        // Peripheral & host screen-capture isolation (keep stock Firefox 159 WebIDL for Gamepad, Sensors, WebMIDI)
         'dom.webserial.enabled': false,
-        'dom.gamepad.enabled': false,
         'dom.battery.enabled': false,
-        'device.sensors.enabled': false,
         'dom.vibrator.enabled': false,
-        'dom.webmidi.enabled': false,
         'dom.vr.enabled': false,
         'dom.webxr.enabled': false,
         'media.getdisplaymedia.screencapturekit.enabled': false,
@@ -4346,6 +4509,12 @@ async function buildCamoufoxLaunchBundle({
         'geo.provider.use_gpsd': false,
         'geo.provider.use_geoclue': false,
         'geo.provider.network.url': geoDataUrl,
+        ...(preset.os === 'windows' && process.platform === 'darwin'
+            ? {
+                'ui.useOverlayScrollbars': 0,
+                'widget.non-native-theme.scrollbar.style': 4
+            }
+            : {}),
         ...buildProxyPrefsObject(relay || proxy, { ipv4Only: ipv4OnlyProxy })
     };
 
@@ -4388,7 +4557,7 @@ async function buildCamoufoxLaunchBundle({
     if (browserKind !== 'camoufox' || !isCamoufoxModuleResolvable()) {
         const allowedFonts = Array.isArray(OS_FONT_CATALOG[preset.os]) ? OS_FONT_CATALOG[preset.os].join(', ') : '';
         return {
-            env: buildSanitizedDesktopBrowserEnv({}, geoLocale),
+            env: buildSanitizedDesktopBrowserEnv({}, { ...geoLocale, profileTmpDir }),
             firefoxUserPrefs: {
                 ...baseFirefoxPrefs,
                 ...interactiveHistoryAndSessionPrefs,
@@ -4429,7 +4598,12 @@ async function buildCamoufoxLaunchBundle({
                 const hostUsableMaxH = process.platform === 'darwin'
                     ? Math.max(600, screenCons.maxHeight - 122)
                     : screenCons.maxHeight;
-                outerW = Math.min(outerW, screenCons.maxWidth);
+                // Avoid clamping window.outerWidth to the exact host display width (e.g. 1728 on a 16" MBP
+                // running a 1920x1200 Windows preset): choose a standard realistic desktop window width.
+                if (outerW >= screenCons.maxWidth) {
+                    const realisticMaxW = Math.max(960, screenCons.maxWidth - 80);
+                    outerW = Math.min(1440, realisticMaxW);
+                }
                 outerH = Math.min(outerH, hostUsableMaxH);
                 screenX = Math.max(0, Math.min(screenX, screenCons.maxWidth - outerW));
                 screenY = Math.max(0, Math.min(screenY, Math.max(0, screenCons.maxHeight - outerH)));
@@ -4449,62 +4623,31 @@ async function buildCamoufoxLaunchBundle({
     const cpuArch = preset.architecture === 'arm' ? 'arm' : 'x86';
     const cpuManufacturer = cpuArch === 'arm' && preset.os === 'macos'
         ? 'apple'
-        : /AMD|Ryzen|EPYC|Threadripper/i.test(String(preset.cpuModel || ''))
-            ? 'amd'
-            : 'intel';
+        : /Qualcomm|Snapdragon/i.test(String(preset.cpuModel || ''))
+            ? 'qualcomm'
+            : /AMD|Ryzen|EPYC|Threadripper/i.test(String(preset.cpuModel || ''))
+                ? 'amd'
+                : 'intel';
     const explicitCanvasNoiseOpt = profile?.overrides?.canvas === 'noise'
         ? true
         : profile?.overrides?.canvas === 'real'
             ? false
-            : undefined;
-    const baseEnvForLaunchOptions = buildSanitizedDesktopBrowserEnv({}, geoLocale);
+            : (process.env.CAMOUFOX_CANVAS_NOISE === 'true' ? true : undefined);
+    const baseEnvForLaunchOptions = buildSanitizedDesktopBrowserEnv({}, { ...geoLocale, profileTmpDir });
     const donorTuple = selectFpgenDonorWebglTuple(preset.os, geoLocale.effectiveGpuVendor, geoLocale.effectiveGpuRenderer);
-    let canvasNoiseOpt = explicitCanvasNoiseOpt;
-    if (canvasNoiseOpt === undefined) {
-        const hostOsShort = utilsMod.utilsDeps?.hostOsKey?.()
-            || (process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'lin');
-        if (osShort === hostOsShort && Array.isArray(donorTuple) && donorTuple.length === 2) {
-            let probedHostGpu = null;
-            try {
-                // On macOS, headless Metal reports the identical WebGL vendor/renderer tuple without flashing a window
-                const probeHeadless = process.platform === 'darwin' ? true : Boolean(headless);
-                probedHostGpu = await utilsMod.utilsDeps?.hostGpu?.(
-                    executablePath,
-                    probeHeadless,
-                    baseEnvForLaunchOptions,
-                    baseFirefoxPrefs
-                );
-            } catch {
-                probedHostGpu = null;
-            }
-            const hostRendersHardware = typeof hostRenderingMod?.rendersOnHardware === 'function'
-                ? hostRenderingMod.rendersOnHardware(probedHostGpu)
-                : Boolean(Array.isArray(probedHostGpu) && probedHostGpu[0] && probedHostGpu[1]);
-            const exactHostGpuMatch = Boolean(
-                hostRendersHardware &&
-                Array.isArray(probedHostGpu) &&
-                probedHostGpu[0] === donorTuple[0] &&
-                probedHostGpu[1] === donorTuple[1]
-            );
-            const appleSiliconMetalFallback = Boolean(
-                probedHostGpu === null &&
-                process.platform === 'darwin' &&
-                process.arch === 'arm64' &&
-                donorTuple[0] === 'Apple' &&
-                /^Apple\s+M\d/i.test(String(donorTuple[1] || ''))
-            );
-            // Camoufox's planRendering skips hostGpu matching whenever webgl_config is passed and injects
-            // Tor/LibreWolf Canvas/WebGL random readback overrides. Disable placeholder noise when host OS
-            // and hardware GPU natively match the claimed profile GPU.
-            if (exactHostGpuMatch || appleSiliconMetalFallback) {
-                canvasNoiseOpt = false;
-            }
-        }
-    }
+    // Default canvasNoiseOpt to false unless explicitly opted in via profile.overrides.canvas === 'noise'
+    // or CAMOUFOX_CANVAS_NOISE=true so cross-OS presets preserve deterministic canvas readbacks instead of
+    // silently activating FPP's destructive random-pixel extraction blocker.
+    const canvasNoiseOpt = explicitCanvasNoiseOpt !== undefined ? explicitCanvasNoiseOpt : false;
 
+    const overridesCacheDigest = profile?.overrides
+        ? JSON.stringify(profile.overrides, Object.keys(profile.overrides).sort())
+        : '';
     const bundleCoreCacheKey = JSON.stringify([
-        'v12',
+        'v13',
         String(profile?.id || ''),
+        String(executablePath || ''),
+        overridesCacheDigest,
         Boolean(proxy),
         profileAddons.join('|'),
         preset.presetId,
@@ -4572,6 +4715,12 @@ async function buildCamoufoxLaunchBundle({
                 : {})
         };
 
+        const camouBuiltPrefs = { ...baseFirefoxPrefs };
+        // Let Camoufox's handleLocales() compute canonical intl.locale.requested (e.g. km-Khmr-KH)
+        // and omit intl.accept_languages so Camoufox C++ derives Accept-Language / navigator.languages
+        // cleanly from CAMOU_CONFIG['locale:all'] without collapsing km-KH -> km in ephemeral contexts.
+        delete camouBuiltPrefs['intl.locale.requested'];
+        delete camouBuiltPrefs['intl.accept_languages'];
         const fallbackWinIntelTuple = ['Google Inc. (Intel)', 'ANGLE (Intel, Intel(R) HD Graphics 400 Direct3D11 vs_5_0 ps_5_0), or similar'];
         let built;
         try {
@@ -4587,7 +4736,7 @@ async function buildCamoufoxLaunchBundle({
                 locale: geoLocale.languages,
                 webgl_config: donorTuple,
                 config: seedConfig,
-                firefox_user_prefs: baseFirefoxPrefs,
+                firefox_user_prefs: camouBuiltPrefs,
                 env: baseEnvForLaunchOptions,
                 i_know_what_im_doing: true
             });
@@ -4604,7 +4753,7 @@ async function buildCamoufoxLaunchBundle({
                 locale: geoLocale.languages,
                 ...(preset.os === 'windows' ? { webgl_config: fallbackWinIntelTuple } : {}),
                 config: seedConfig,
-                firefox_user_prefs: baseFirefoxPrefs,
+                firefox_user_prefs: camouBuiltPrefs,
                 env: baseEnvForLaunchOptions,
                 i_know_what_im_doing: true
             });
@@ -4646,21 +4795,14 @@ async function buildCamoufoxLaunchBundle({
             : new pycompatMod.PyFloat(Number(geoLocale.effectiveDpr));
         parsedCfg['AudioContext:sampleRate'] = preset.os === 'macos' ? 48000 : 44100;
         parsedCfg['AudioContext:maxChannelCount'] = 2;
-        // On native macOS hosts running macOS presets, omit AudioContext:outputLatency so Gecko natively
-        // reports outputLatency === 0 while state === "suspended" and > 0 only after user-gesture resume().
-        // Inject deterministic OS-matched outputLatency only when emulating cross-OS (e.g. Windows/Linux on Mac).
-        const isNativeMacAudio = preset.os === 'macos' && process.platform === 'darwin';
+        // Always omit static AudioContext:outputLatency (both native-OS matches where osShort === hostOsShort
+        // AND cross-OS presets) because Camoufox's static C++ override currently returns non-zero outputLatency
+        // while AudioContext.state === "suspended" and baseLatency === 0, contradicting stock Gecko.
+        const hostOsShortForAudio = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'lin';
+        const isNativeOsAudio = osShort === hostOsShortForAudio;
         let spoofedAudioLatency = null;
-        if (isNativeMacAudio) {
+        if (isNativeOsAudio || !isNativeOsAudio) {
             delete parsedCfg['AudioContext:outputLatency'];
-        } else {
-            const audioLatencySeed = Math.abs(Number(profile?.fp_seed || seedFromId(profile?.id || preset.presetId || 'default'))) % 7;
-            spoofedAudioLatency = preset.os === 'macos'
-                ? Number((0.005 + audioLatencySeed * 0.001).toFixed(3))
-                : (preset.os === 'windows'
-                    ? Number((0.010 + audioLatencySeed * 0.002).toFixed(3))
-                    : Number((0.008 + audioLatencySeed * 0.002).toFixed(3)));
-            parsedCfg['AudioContext:outputLatency'] = new pycompatMod.PyFloat(spoofedAudioLatency);
         }
         if (ipv4OnlyProxy) {
             parsedCfg['network:ipv4Only'] = true;
@@ -4694,7 +4836,7 @@ async function buildCamoufoxLaunchBundle({
             webcamLabel: parsedCfg['mediaDevices:webcamLabels'][0] || 'Integrated Camera',
             micLabel: parsedCfg['mediaDevices:microphoneLabels'][0] || 'Built-in Microphone',
             speakerLabel: parsedCfg['mediaDevices:speakerLabels'][0] || 'Built-in Output',
-            fakeMediaStreams: true,
+            fakeMediaStreams: false,
             audioOutputLatency: spoofedAudioLatency
         };
 
@@ -4765,7 +4907,9 @@ async function buildCamoufoxLaunchBundle({
         }
 
         // Ensure non-empty OS-authentic 5-field SpeechSynthesis voice catalog
-        const mozTtsScheme = preset.os === 'macos' ? 'osx' : osShort;
+        const mozTtsScheme = preset.os === 'macos'
+            ? 'osx'
+            : (preset.os === 'windows' ? 'sapi' : 'speechd');
         if (!Array.isArray(parsedCfg.voices) || parsedCfg.voices.length === 0) {
             const fallbackVoices = selectCoherentSpeechVoices(preset.os, geoLocale.primaryLang);
             parsedCfg.voices = fallbackVoices.map((v, idx) => {
@@ -4784,6 +4928,8 @@ async function buildCamoufoxLaunchBundle({
         }
         if (preset.os === 'macos') {
             parsedCfg.voices = sanitizeMacOsSpeechVoices(parsedCfg.voices, geoLocale);
+        } else {
+            parsedCfg.voices = ensureSingleDefaultSpeechVoice(parsedCfg.voices, geoLocale);
         }
 
         // Persist static fonts & voices per saved profile so reopening never mutates OS font/TTS packs across sessions
@@ -4827,7 +4973,7 @@ async function buildCamoufoxLaunchBundle({
                     parsedCfg.fonts = loadedCatalog.fonts;
                     parsedCfg.voices = preset.os === 'macos'
                         ? sanitizeMacOsSpeechVoices(loadedCatalog.voices, geoLocale)
-                        : loadedCatalog.voices;
+                        : ensureSingleDefaultSpeechVoice(loadedCatalog.voices, geoLocale);
                 } else {
                     writePrivateFile(
                         staticCatalogPath,
@@ -4870,6 +5016,13 @@ async function buildCamoufoxLaunchBundle({
     const cpuIdentityCode = cpuArch === 'arm' ? 3 : cpuManufacturer === 'amd' ? 2 : 1;
     const isAppleSiliconTarget = preset.os === 'macos' && /^Apple\s+M\d/i.test(String(geoLocale.effectiveGpuRenderer));
     const isM3OrNewerAppleTarget = preset.os === 'macos' && /^Apple\s+M[3-9]/i.test(String(geoLocale.effectiveGpuRenderer));
+    const hostAppleSiliconGen = getHostAppleSiliconGeneration();
+    const isM3OrNewerHostApple = Number.isInteger(hostAppleSiliconGen) && hostAppleSiliconGen >= 3;
+    const isM1OrM2HostApple = Number.isInteger(hostAppleSiliconGen) && hostAppleSiliconGen < 3;
+    const hostMatchesTargetAppleMetalTier = Boolean(
+        isAppleSiliconTarget &&
+        ((isM3OrNewerAppleTarget && isM3OrNewerHostApple) || (!isM3OrNewerAppleTarget && isM1OrM2HostApple))
+    );
     const canvasNoiseActive = String(cachedCore.builtPrefs?.['privacy.baselineFingerprintingProtection.overrides'] || '')
         .includes('CanvasImageExtractionPrompt');
     const webgpuShouldEnable = webgpuMode === 'disabled'
@@ -4877,19 +5030,23 @@ async function buildCamoufoxLaunchBundle({
         : (preset.os === 'windows' || isAppleSiliconTarget);
     let webgpuBlacklistCode = 4;
     if (isAppleSiliconTarget && process.platform === 'darwin' && !canvasNoiseActive) {
-        if (webgpuMode === 'enabled') {
-            webgpuBlacklistCode = 1;
-        } else if (webgpuMode === 'disabled') {
+        if (webgpuMode === 'disabled') {
             webgpuBlacklistCode = 4;
+        } else if (webgpuMode === 'enabled') {
+            // Only unlock host Metal WebGPU when host Apple Silicon generation tier matches target tier
+            // (prevents M4/M5 32767 limits leaking on M1/M2 presets, or M1/M2 16384 limits on M3/M4/M5).
+            webgpuBlacklistCode = hostMatchesTargetAppleMetalTier ? 1 : 4;
         } else {
             // In 'auto' mode, expose native Apple9/Apple10 Metal limits (maxTextureDimension2D=32767)
-            // only on M3/M4/M5 presets; mask adapter (4) on M1/M2 presets to prevent Apple7/8 vs Apple9/10 skew.
-            webgpuBlacklistCode = isM3OrNewerAppleTarget ? 1 : 4;
+            // only when BOTH the target preset and probed host Apple Silicon chip are M3+.
+            webgpuBlacklistCode = (isM3OrNewerAppleTarget && isM3OrNewerHostApple) ? 1 : 4;
         }
     }
+    const preservedRequestedLocale = cachedCore.builtPrefs?.['intl.locale.requested'];
     const mergedPrefs = {
         ...cachedCore.builtPrefs,
         ...baseFirefoxPrefs,
+        ...(preservedRequestedLocale ? { 'intl.locale.requested': preservedRequestedLocale } : {}),
         ...interactiveHistoryAndSessionPrefs,
         'general.cpu_identity': cpuIdentityCode,
         // Pin OS/content color-scheme deterministically per profile (default light) so host Dark Mode never leaks
@@ -4897,8 +5054,7 @@ async function buildCamoufoxLaunchBundle({
         'layout.css.prefers-color-scheme.content-override': useDarkTheme ? 0 : 1,
         // Keep geolocation permission at default "prompt" (0) instead of Camoufox launchOptions' global "granted" (1)
         'permissions.default.geo': 0,
-        // Use Camoufox C++ virtual spoofed camera/microphone streams instead of opening physical host webcam/mic
-        'media.navigator.streams.fake': true,
+        // Rely on Camoufox C++ mediaDevices:* spoofing without enabling unprompted fake getUserMedia streams
         'webgl.force-enabled': true,
         'webgl.forbid-software': false,
         'dom.webserial.enabled': false,
@@ -4907,6 +5063,9 @@ async function buildCamoufoxLaunchBundle({
         // Pin CSS resolution explicitly so Retina macOS hosts match both 1x Windows/Linux and 2x Mac DPRs
         'layout.css.devPixelsPerPx': String(geoLocale.effectiveDpr)
     };
+    // Omit intl.accept_languages from Camoufox prefs/CAMOU_PREFS_* so Camoufox C++ uses CAMOU_CONFIG['locale:all']
+    // without Gecko's ephemeral-context pref handler collapsing non-pack region locales (e.g. km-KH -> km).
+    delete mergedPrefs['intl.accept_languages'];
 
     const finalCamouEnv = {
         ...cachedCore.stripped,
@@ -4915,7 +5074,7 @@ async function buildCamoufoxLaunchBundle({
     };
 
     return {
-        env: buildSanitizedDesktopBrowserEnv(finalCamouEnv, geoLocale),
+        env: buildSanitizedDesktopBrowserEnv(finalCamouEnv, { ...geoLocale, profileTmpDir }),
         firefoxUserPrefs: mergedPrefs,
         effectiveWebglVendor: cachedCore.effectiveWebglVendor,
         effectiveWebglRenderer: cachedCore.effectiveWebglRenderer,
@@ -4953,12 +5112,7 @@ function writeFirefoxUserJs(browserDataDir, firefoxUserPrefs = {}, { allowUnsign
         : {};
     const finalPrefs = {
         ...sanitizedPrefs,
-        ...enforcedAddonPrefs,
-        // 短信验证流程要的是「点 Send SMS 就把 sms: 深链交给系统处理程序」：
-        // 关掉外链协议确认框，否则每次都要人工点「Open Link」，自动化断在这里。
-        'network.protocol-handler.external.sms': true,
-        'network.protocol-handler.warn-external.sms': false,
-        'network.protocol-handler.expose.sms': true
+        ...enforcedAddonPrefs
     };
     for (const [k, v] of Object.entries(finalPrefs)) {
         if (v === undefined || v === null) continue;
@@ -5712,6 +5866,49 @@ async function debugInspectProfile(state, { profileId, action = null, targetUrl 
     return { ok: true, profileId: id, totalPages: allPages.length, pages: pageReports };
 }
 
+function purgeLegacyAppGlobalExtensions(executablePath) {
+    if (!executablePath) return;
+    try {
+        const isMacApp = executablePath.includes('/Contents/MacOS/');
+        const appResourcesDir = isMacApp
+            ? path.resolve(path.dirname(executablePath), '..', 'Resources')
+            : path.dirname(executablePath);
+        const browserQrXpi = path.join(appResourcesDir, 'browser', 'extensions', 'google-qr-sms-helper@camoufox.local.xpi');
+        const distQrXpi = path.join(appResourcesDir, 'distribution', 'extensions', 'google-qr-sms-helper@camoufox.local.xpi');
+        for (const legacyAppXpi of [distQrXpi, browserQrXpi]) {
+            try {
+                if (fs.existsSync(legacyAppXpi)) {
+                    fs.rmSync(legacyAppXpi, { force: true });
+                }
+            } catch {
+                // ignore read-only app bundles or permission errors
+            }
+        }
+    } catch {
+        // non-fatal legacy XPI cleanup
+    }
+}
+
+function resolveRouteInterceptionEnabled({
+    blocklists = [],
+    qrHelperEnabled = false,
+    trafficRecorder = null,
+    envCfgValues = null,
+    options = {}
+} = {}) {
+    if (options?.enableRouteInterception !== undefined) {
+        return Boolean(options.enableRouteInterception);
+    }
+    const envRaw = envCfgValues?.CAMOUFOX_ROUTE_INTERCEPTION ?? process.env.CAMOUFOX_ROUTE_INTERCEPTION;
+    if (envRaw === 'true' || envRaw === '1') return true;
+    if (envRaw === 'false' || envRaw === '0') return false;
+    const hasBlocklists = Array.isArray(blocklists) && blocklists.some((entry) => String(entry || '').trim().length > 0);
+    // Keep Firefox HTTP cache enabled on standard interactive sessions: Playwright Firefox sends
+    // Browser.setCacheDisabled({ cacheDisabled: true }) whenever ANY pwContext.route(...) is registered.
+    // Opt into Juggler route interception only when blocklists or qrHelperEnabled require it (or explicitly requested).
+    return Boolean(hasBlocklists || qrHelperEnabled);
+}
+
 async function launchLocalBrowserWindow(profile, preset, proxy, profilesDir, networkConfig = {}, projectName = '', options = {}) {
     const launchKey = String(profile?.id || '');
     if (launchKey && inFlightLaunches.has(launchKey)) {
@@ -5720,14 +5917,24 @@ async function launchLocalBrowserWindow(profile, preset, proxy, profilesDir, net
 
     let timeoutTimer = null;
     let promiseSettled = false;
+    const abortController = new AbortController();
 
-    const launchPromise = launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir, networkConfig, projectName, options);
+    const launchPromise = launchLocalBrowserWindowImpl(
+        profile,
+        preset,
+        proxy,
+        profilesDir,
+        networkConfig,
+        projectName,
+        { ...options, abortSignal: abortController.signal }
+    );
 
     let promise;
     const timeoutPromise = new Promise((_, reject) => {
         timeoutTimer = setTimeout(() => {
             if (!promiseSettled) {
-                console.warn(`[Camoufox Studio] launchLocalBrowserWindow timed out after ${IN_FLIGHT_LAUNCH_TIMEOUT_MS / 1000}s for profile ${launchKey}; clearing in-flight lock.`);
+                console.warn(`[Camoufox Studio] launchLocalBrowserWindow timed out after ${IN_FLIGHT_LAUNCH_TIMEOUT_MS / 1000}s for profile ${launchKey}; aborting and clearing in-flight lock.`);
+                try { abortController.abort(); } catch {}
                 if (launchKey && inFlightLaunches.get(launchKey) === promise) {
                     inFlightLaunches.delete(launchKey);
                 }
@@ -5752,6 +5959,8 @@ async function launchLocalBrowserWindow(profile, preset, proxy, profilesDir, net
                 inFlightLaunches.delete(launchKey);
             }
         });
+    // Prevent unhandled rejection if launchPromise finishes/throws after timeout cancellation
+    void launchPromise.catch(() => {});
 
     if (launchKey) {
         inFlightLaunches.set(launchKey, promise);
@@ -5760,6 +5969,8 @@ async function launchLocalBrowserWindow(profile, preset, proxy, profilesDir, net
 }
 
 async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir, networkConfig = {}, projectName = '', options = {}) {
+    const abortSignal = options?.abortSignal || null;
+    const isLaunchCancelled = () => Boolean(abortSignal?.aborted);
     let browser = detectLocalBrowser();
     if (!browser) {
         try {
@@ -5772,6 +5983,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             );
         }
     }
+    if (isLaunchCancelled()) {
+        throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
+    }
 
     const profileRoot = resolveSafeProfilePath(profilesDir, profile.id);
     ensurePrivateDirectory(profileRoot, { requireOwner: true });
@@ -5782,13 +5996,15 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     // so macOS TCC never triggers "access files on a removable volume" while keeping numbered Dock icons!
     const runtimeRoot = getInternalProfileRuntimeRoot(profile.id, profileRoot);
     const browserDataDir = path.join(runtimeRoot, 'browser-data');
+    const profileTmpDir = path.join(runtimeRoot, 'tmp');
     ensurePrivateDirectory(browserDataDir, { requireOwner: true });
+    ensurePrivateDirectory(profileTmpDir, { requireOwner: true });
     // Clear any stale prefs.js overrides that could conflict with fresh user.js UA/geo/proxy/WebGPU/DPR/CPU/history settings
     try {
         const prefsJsPath = path.join(browserDataDir, 'prefs.js');
         if (fs.existsSync(prefsJsPath)) {
             const rawPrefs = fs.readFileSync(prefsJsPath, 'utf8');
-            const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.provider\.network\.url|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:baselineFingerprintingProtection\.overrides|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
+            const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
             const cleanedPrefs = rawPrefs
                 .split(/\r?\n/)
                 .filter((line) => !stalePrefRegex.test(line))
@@ -5979,10 +6195,43 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
     const anticipatedStartPageUrl = pathToFileURL(path.join(runtimeRoot, 'start.html')).href;
 
-    // Run UDP STUN precheck + per-profile netd/nexus-doh engine, macOS Dock .app wrapper,
+    // Clean legacy app-global XPIs from the base Camoufox.app BEFORE ensureProfileDockExecutable clones it
+    // so profiles with extensions disabled never inherit stale app-global extensions.
+    purgeLegacyAppGlobalExtensions(browser.executable);
+
+    // 开关：环境变量或标记文件（Tauri 拉起 bridge 时无法注入 env）
+    const pinnedRelayOn = process.env.CAMOUFOX_PINNED_RELAY === '1'
+        || fs.existsSync(path.join(os.homedir(), '.camoufox-pinned-relay'));
+    const px = activeState.proxies.find((item) => item.id === profile.proxy_id);
+    const usePinnedRelayForProfile = Boolean(
+        pinnedRelayOn &&
+        px &&
+        px.kind !== 'wireguard' &&
+        px.host &&
+        px.port
+    );
+
+    // Run UDP STUN precheck + per-profile netd/nexus-doh engine (or pinned relay), macOS Dock .app wrapper,
     // and Camoufox fingerprint bundle generation concurrently instead of sequentially!
     const networkTask = (async () => {
         const effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
+        if (usePinnedRelayForProfile) {
+            const normalizedNetCfg = normalizeNetworkConfig(effectiveNetworkConfig);
+            const shouldBlockUdp = normalizedNetCfg.udp_mode === 'block-udp';
+            const existing = pinnedRelays.get(profile.id);
+            if (existing && !existing.closed) {
+                existing.setUpstream(px);
+                return existing;
+            }
+            if (existing && existing.closed) {
+                pinnedRelays.delete(profile.id);
+            }
+            const created = await startLocalProxyRelay(px, { blockUdp: shouldBlockUdp });
+            if (created) {
+                pinnedRelays.set(profile.id, created);
+                return created;
+            }
+        }
         return startProfileNetworkEngine(profile.id, proxy, effectiveNetworkConfig);
     })();
     const dockTask = (browser.kind === 'firefox' || browser.kind === 'camoufox')
@@ -5999,7 +6248,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             browserKind: browser.kind,
             geoLocale,
             headless: false,
-            homepageUrl: anticipatedStartPageUrl
+            homepageUrl: anticipatedStartPageUrl,
+            profileTmpDir
         }).catch(() => null)
         : Promise.resolve(null);
 
@@ -6012,24 +6262,12 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         throw relaySettled.reason;
     }
     let relay = relaySettled.value;
-    // 开关：环境变量或标记文件（Tauri 拉起 bridge 时无法注入 env）
-    const pinnedRelayOn = process.env.CAMOUFOX_PINNED_RELAY === '1'
-        || fs.existsSync(path.join(os.homedir(), '.camoufox-pinned-relay'));
-    if (pinnedRelayOn) {
-        const px = activeState.proxies.find((item) => item.id === profile.proxy_id);
-        if (px && px.kind !== 'wireguard' && px.host && px.port) {
-            const existing = pinnedRelays.get(profile.id);
-            if (existing) {
-                existing.setUpstream(px);
-                relay = existing;
-            } else {
-                const created = await startLocalProxyRelay(px, { blockUdp: false }).catch(() => null);
-                if (created) {
-                    pinnedRelays.set(profile.id, created);
-                    relay = created;
-                }
-            }
+    const isPinnedRelayInstance = Boolean(relay && pinnedRelays.get(profile.id) === relay);
+    if (isLaunchCancelled()) {
+        if (!isPinnedRelayInstance) {
+            try { await relay?.close?.(); } catch {}
         }
+        throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
     }
     const branded = brandedSettled.status === 'fulfilled' && brandedSettled.value
         ? brandedSettled.value
@@ -6049,25 +6287,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const executable = branded.executable || browser.executable;
         const dockIcnsPath = branded.icnsPath || null;
 
-        // Single-path extension hygiene: purge legacy app-global / distribution copies so addons
-        // load exclusively from per-profile browser-data/extensions/*.xpi when enabled.
-        try {
-            const isMacApp = executable.includes('/Contents/MacOS/');
-            const appResourcesDir = isMacApp
-                ? path.resolve(path.dirname(executable), '..', 'Resources')
-                : path.dirname(executable);
-
-            const browserQrXpi = path.join(appResourcesDir, 'browser', 'extensions', 'google-qr-sms-helper@camoufox.local.xpi');
-            const distQrXpi = path.join(appResourcesDir, 'distribution', 'extensions', 'google-qr-sms-helper@camoufox.local.xpi');
-
-            for (const legacyAppXpi of [distQrXpi, browserQrXpi]) {
-                try {
-                    if (fs.existsSync(legacyAppXpi)) fs.rmSync(legacyAppXpi, { force: true });
-                } catch {}
-            }
-        } catch (deployErr) {
-            console.warn('[Camoufox Studio] Failed to clean legacy application extensions:', deployErr?.message || deployErr);
-        }
+        // Single-path extension hygiene: purge legacy app-global / distribution copies on the cloned app too
+        // so addons load exclusively from per-profile browser-data/extensions/*.xpi when enabled.
+        purgeLegacyAppGlobalExtensions(executable);
 
         const envCfg = readEditableEnv();
         const recordTrafficEnabled = options.recordTraffic !== undefined
@@ -6098,7 +6320,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             browserKind: browser.kind,
             geoLocale,
             headless: false,
-            homepageUrl: anticipatedStartPageUrl
+            homepageUrl: anticipatedStartPageUrl,
+            profileTmpDir
         });
 
         // Generate local startup dashboard (`start.html`) with live 14-vector runtime self-audit as Tab 1
@@ -6337,6 +6560,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     void gracefulBridgeRestart('deferred-code-update', pendingCodeReloadInfo);
                 }
             });
+            if (relay && pinnedRelays.get(profile.id) === relay) {
+                pinnedRelays.delete(profile.id);
+            }
             try { relay?.close(); } catch { /* ignore */ }
         };
 
@@ -6361,6 +6587,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             })();
             return closingPromise;
         };
+        if (isLaunchCancelled()) {
+            await session.closeAsync();
+            throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
+        }
         activeLocalProcesses.set(profile.id, session);
         sessionRegistered = true;
 
@@ -6370,10 +6600,15 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             options.preferNativeOpen !== true &&
             isPackageEntryResolvable('playwright-core', import.meta)
         );
+        const requiresProxyIsolation = Boolean(
+            (proxy && proxy.host && proxy.port) || profile.allow_no_proxy === false
+        );
 
         if (canUsePlaywrightContext) {
             try {
                 const { firefox } = await import('playwright-core');
+                const geoPermissionPref = launchBundle.firefoxUserPrefs?.['permissions.default.geo'];
+                const shouldPassPlaywrightGeo = geoPermissionPref !== 0;
                 const pwContext = await firefox.launchPersistentContext(browserDataDir, {
                     executablePath: executable,
                     headless: false,
@@ -6387,9 +6622,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     contrast: null,
                     ...(browser.kind !== 'camoufox' ? { locale: geoLocale.primaryLang } : {}),
                     timezoneId: geoLocale.timezone,
-                    geolocation: geoLocale.geolocation
+                    ...(shouldPassPlaywrightGeo ? { geolocation: geoLocale.geolocation } : {})
                 });
                 session.pwContext = pwContext;
+                if (isLaunchCancelled()) {
+                    await session.closeAsync();
+                    throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
+                }
 
                 const internalProtectedPorts = [
                     getBoundServerPort(),
@@ -6398,8 +6637,16 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     relay?.port,
                     relay?.dnsStubPort,
                     relay?.dohPort,
-                    relay?.tcp2udpPort
+                    relay?.tcp2udpPort,
+                    ...(Array.isArray(relay?.protectedPorts) ? relay.protectedPorts : [])
                 ].filter((p) => Number.isInteger(p) && p > 0);
+                const routeInterceptionEnabled = resolveRouteInterceptionEnabled({
+                    blocklists: profile.blocklists || [],
+                    qrHelperEnabled: enabledExtIds.has('google-qr-sms-helper'),
+                    trafficRecorder,
+                    envCfgValues: envCfg.values,
+                    options
+                });
                 const { downgradedPages } = await attachStandardStudioContextHooks(pwContext, {
                     profileId: profile.id,
                     geoLocale,
@@ -6411,6 +6658,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     allowedFileUrls: [startPageUrl],
                     blocklists: profile.blocklists || [],
                     qrHelperEnabled: enabledExtIds.has('google-qr-sms-helper'),
+                    enableRouteInterception: routeInterceptionEnabled,
                     onBlockedAttempt: (blockedEvent) => {
                         try {
                             trafficRecorder?.recordSecurityBlock?.(blockedEvent);
@@ -6514,30 +6762,22 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             for (const extraUrl of extraUrls) {
                                 if (session.closing || activeLocalProcesses.get(profile.id) !== session) break;
                                 try {
-                                    const popupPromise = pwContext.waitForEvent('page', { timeout: 3500 });
-                                    await startTab.evaluate((u) => {
-                                        const prev = document.querySelector('a[data-open-tab="1"]');
-                                        if (prev) prev.remove();
-                                        const a = document.createElement('a');
-                                        a.setAttribute('data-open-tab', '1');
-                                        a.href = u;
-                                        a.target = '_blank';
-                                        a.rel = 'noopener noreferrer';
-                                        a.textContent = '.';
-                                        a.style.cssText = 'position:fixed;left:0;top:0;width:6px;height:6px;opacity:0.01;z-index:2147483647';
-                                        document.body.appendChild(a);
-                                    }, extraUrl);
-                                    await startTab.locator('a[data-open-tab="1"]').click({ force: true, timeout: 2000 });
-                                    await popupPromise.catch(() => null);
-                                    await startTab.evaluate(() => {
-                                        document.querySelector('a[data-open-tab="1"]')?.remove();
-                                    }).catch(() => {});
+                                    // Never inject `<a data-open-tab="1">` DOM anchors into startTab (which may have
+                                    // already navigated to a destination website); open restored tabs via pwContext.newPage().
+                                    const restoredPage = await pwContext.newPage();
+                                    await restoredPage.goto(extraUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
                                 } catch {
-                                    await startTab.evaluate(() => {
-                                        document.querySelector('a[data-open-tab="1"]')?.remove();
-                                    }).catch(() => {});
+                                    // non-fatal single tab restore failure
                                 } finally {
                                     pendingRestoreUrls = pendingRestoreUrls.filter((u) => u !== extraUrl);
+                                }
+                            }
+                            if (!session.closing && activeLocalProcesses.get(profile.id) === session) {
+                                const curUrl = (() => {
+                                    try { return String(startTab.url() || '').trim(); } catch { return ''; }
+                                })();
+                                if (curUrl === startPageUrl) {
+                                    await startTab.bringToFront().catch(() => {});
                                 }
                             }
                         } finally {
@@ -6593,6 +6833,17 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     udpProxied: Boolean(relay?.udpSupported)
                 };
             } catch (pwErr) {
+                if (isLaunchCancelled() || pwErr?.code === 'launch_timeout') {
+                    throw pwErr;
+                }
+                if (requiresProxyIsolation) {
+                    await session.closeAsync();
+                    throw new RpcError(
+                        502,
+                        `环境 #${profile.serial_number || profile.id} 的受控浏览器上下文启动失败（${pwErr?.message || pwErr}），已拒绝降级为无保护直连进程。`,
+                        'playwright_launch_failed_closed'
+                    );
+                }
                 console.warn(`[Camoufox Studio] Playwright recorded context fallback to direct spawn: ${pwErr?.message || pwErr}`);
                 await finalizeTrafficRecorder();
                 nativeLogEnv = launchBundle.env;
@@ -6619,6 +6870,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
         // Spawn the Mach-O binary inside Browser-<serial>.app/Contents/MacOS/ directly with full envve()
         // so 32KB+ CAMOU_CONFIG_1/CAMOU_PREFS_1 chunks are NEVER truncated by LaunchServices XPC `open --env`!
+        if (isLaunchCancelled()) {
+            await session.closeAsync();
+            throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
+        }
         const child = spawn(executable, args, {
             detached: false,
             stdio: 'ignore',
@@ -7242,10 +7497,14 @@ function presetOsLabel(preset) {
 }
 
 const STUDIO_UNSUPPORTED_WIN_ARM_PRESET_ID = 'win-snapdragon-x-elite-12c-32g';
-const STUDIO_WIN_ARM_REMAPPED_PRESET_ID = 'win-zenbook14-ultra7-32g';
+const STUDIO_WIN_ARM_REMAPPED_PRESET_ID = 'win-lunar-lake-ultra7-258v-32g';
 
 function getStudioUsablePresets() {
     return USABLE_DEVICE_PRESET_CATALOG.filter((p) => p.presetId !== STUDIO_UNSUPPORTED_WIN_ARM_PRESET_ID);
+}
+
+if (!getStudioUsablePresets().some((p) => p.presetId === STUDIO_WIN_ARM_REMAPPED_PRESET_ID)) {
+    throw new Error(`Invalid STUDIO_WIN_ARM_REMAPPED_PRESET_ID: ${STUDIO_WIN_ARM_REMAPPED_PRESET_ID} not found in USABLE_DEVICE_PRESET_CATALOG`);
 }
 
 function defaultPresetForOs(osName = 'macos') {
@@ -8170,7 +8429,14 @@ async function runSingleHeadlessCamoufoxProbe({
     if (!browser) {
         browser = await ensureCamoufoxEngineInstalledBackground();
     }
+    purgeLegacyAppGlobalExtensions(browser.executable);
     const geoLocale = resolveProfileGeoAndLocale(profile, preset, proxy);
+    const tempRoot = persistTrafficDir
+        ? null
+        : fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'camoufox-live-probe-'));
+    const probeTmpDir = tempRoot
+        ? path.join(tempRoot, 'tmp')
+        : path.join(path.dirname(persistTrafficDir), 'tmp');
     const launchBundle = await buildCamoufoxLaunchBundle({
         profile,
         preset,
@@ -8180,12 +8446,10 @@ async function runSingleHeadlessCamoufoxProbe({
         browserMajor: browser.majorVersion,
         browserKind: browser.kind,
         geoLocale,
-        headless: true
+        headless: true,
+        profileTmpDir: probeTmpDir
     });
 
-    const tempRoot = persistTrafficDir
-        ? null
-        : fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'camoufox-live-probe-'));
     const trafficDir = persistTrafficDir || path.join(tempRoot, 'traffic');
     const nativeDir = persistNativeDir || path.join(tempRoot, '.native');
     ensurePrivateDirectory(trafficDir, { requireOwner: true });
@@ -8249,6 +8513,8 @@ async function runSingleHeadlessCamoufoxProbe({
     let ledgerResult = null;
 
     try {
+        const probeGeoPermPref = probePrefs['permissions.default.geo'];
+        const shouldPassProbeGeo = probeGeoPermPref !== 0;
         pwBrowser = await firefox.launch({
             executablePath: browser.executable,
             headless: true,
@@ -8263,7 +8529,7 @@ async function runSingleHeadlessCamoufoxProbe({
             contrast: null,
             ...(browser.kind !== 'camoufox' ? { locale: geoLocale.primaryLang } : {}),
             timezoneId: geoLocale.timezone,
-            geolocation: geoLocale.geolocation
+            ...(shouldPassProbeGeo ? { geolocation: geoLocale.geolocation } : {})
         });
 
         const probeState = loadState();
@@ -10388,6 +10654,50 @@ async function handleRpc(method, params = {}) {
             } catch {
                 // Disk dir may already be absent
             }
+            // Purge all per-profile runtime caches, Dock app wrappers, netd runtime artifacts,
+            // cached fingerprint bundles, and pinned relays so deleted profiles leave zero traces on disk/RAM.
+            const safePurgedId = String(purged.id || '').trim();
+            if (safePurgedId && !safePurgedId.includes('/') && !safePurgedId.includes('\\') && !safePurgedId.includes('..')) {
+                const cleanupDirs = [];
+                if (process.platform === 'darwin') {
+                    cleanupDirs.push(path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio', 'profiles', safePurgedId));
+                    cleanupDirs.push(path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio', 'netd-runtime', safePurgedId));
+                    try {
+                        const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+                        if (uid !== null) {
+                            cleanupDirs.push(path.join(`/Users/Shared/CamoufoxStudio-${uid}`, safePurgedId));
+                        }
+                    } catch {}
+                } else {
+                    try {
+                        cleanupDirs.push(path.join(ensureStateDirectory(), 'netd-runtime', safePurgedId));
+                    } catch {}
+                }
+                for (const dirPath of cleanupDirs) {
+                    try {
+                        if (fs.existsSync(dirPath)) {
+                            fs.rmSync(dirPath, { recursive: true, force: true });
+                        }
+                    } catch {}
+                }
+                for (const cacheKey of [...launchBundleCache.keys()]) {
+                    try {
+                        const parsedKey = JSON.parse(cacheKey);
+                        if (Array.isArray(parsedKey) && parsedKey[1] === safePurgedId) {
+                            launchBundleCache.delete(cacheKey);
+                        }
+                    } catch {
+                        if (cacheKey.includes(JSON.stringify(safePurgedId))) {
+                            launchBundleCache.delete(cacheKey);
+                        }
+                    }
+                }
+                const pinned = pinnedRelays.get(safePurgedId);
+                if (pinned) {
+                    pinnedRelays.delete(safePurgedId);
+                    try { await pinned.close?.(); } catch {}
+                }
+            }
             appendAudit(state, 'profile.purge', purged.id, { name: purged.name });
             saveState(state);
             return { ok: true };
@@ -10565,21 +10875,25 @@ async function handleRpc(method, params = {}) {
         case 'profile.uaProbe': {
             const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
             if (!target?.pwContext) throw new RpcError(409, '请先打开该环境的浏览器窗口');
-            const pages = target.pwContext.pages?.() || [];
-            const page = pages[pages.length - 1];
-            if (!page) throw new RpcError(409, '没有可用标签页');
             const probeUrl = String(params?.url || 'https://accounts.google.com/devicephoneverification/ua-probe-extra-headers');
+            // Isolate probe to a short-lived dedicated tab so interactive user tabs never get stuck extra headers.
+            const page = await target.pwContext.newPage();
             let extraApplied = false;
             try {
-                await page.setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA });
-                extraApplied = true;
-            } catch (err) {
-                return { ok: false, extraApplied: false, error: String(err?.message || err).split('\n')[0] };
+                try {
+                    await page.setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPAD_MINI_UA });
+                    extraApplied = true;
+                } catch (err) {
+                    return { ok: false, extraApplied: false, error: String(err?.message || err).split('\n')[0] };
+                }
+                await page.goto(probeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+                await new Promise((resolve) => setTimeout(resolve, 1200));
+                const ua = await page.evaluate(() => navigator.userAgent).catch(() => null);
+                return { ok: true, extraApplied, probeUrl, landedUrl: safePageHref(page), pageUserAgent: ua };
+            } finally {
+                await page.setExtraHTTPHeaders?.({}).catch(() => {});
+                await page.close?.().catch(() => {});
             }
-            await page.goto(probeUrl, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
-            await new Promise((resolve) => setTimeout(resolve, 1200));
-            const ua = await page.evaluate(() => navigator.userAgent).catch(() => null);
-            return { ok: true, extraApplied, probeUrl, landedUrl: safePageHref(page), pageUserAgent: ua };
         }
 
         // Small, explicit page-driving primitive: the classic 转短信 chain is useless once a
@@ -10591,72 +10905,79 @@ async function handleRpc(method, params = {}) {
             const pages = target.pwContext.pages?.() || [];
             const page = params?.pageIndex != null ? pages[Number(params.pageIndex)] : pages[pages.length - 1];
             if (!page) throw new RpcError(409, '没有可用标签页');
-            if (params?.userAgent) {
+            const appliedTempUa = Boolean(params?.userAgent);
+            if (appliedTempUa) {
                 await page.setExtraHTTPHeaders?.({ 'User-Agent': String(params.userAgent) }).catch(() => {});
             }
-            const done = [];
-            for (const action of Array.isArray(params?.actions) ? params.actions : []) {
-                try {
-                    if (action.goto) {
-                        await page.goto(String(action.goto), { waitUntil: 'domcontentloaded', timeout: 45000 });
-                        done.push({ goto: action.goto });
-                    } else if (action.fill) {
-                        await page.locator(String(action.fill.selector)).first().fill(String(action.fill.text ?? ''), { timeout: 12000 });
-                        done.push({ fill: action.fill.selector });
-                    } else if (action.clickText) {
-                        await page.getByText(new RegExp(String(action.clickText), 'i')).first().click({ timeout: 12000 });
-                        done.push({ clickText: action.clickText });
-                    } else if (action.clickRole) {
-                        await page.getByRole(action.clickRole.role || 'button', { name: new RegExp(String(action.clickRole.name), 'i') }).first()
-                            .click({ timeout: 12000 });
-                        done.push({ clickRole: action.clickRole.name });
-                    } else if (action.clickSelector || action.clickAt) {
-                        // 真实鼠标点击（走 page.mouse），带 user activation —— 外链协议(sms:) 只认这个，
-                        // JS 的 element.click() 没有 user gesture，Firefox 不会交给系统。
-                        let x = action.clickAt?.x;
-                        let y = action.clickAt?.y;
-                        if (action.clickSelector) {
-                            const box = await page.locator(String(action.clickSelector)).first().boundingBox({ timeout: 12000 });
-                            if (!box) throw new Error(`selector 无可见区域: ${action.clickSelector}`);
-                            x = box.x + box.width / 2;
-                            y = box.y + box.height / 2;
+            try {
+                const done = [];
+                for (const action of Array.isArray(params?.actions) ? params.actions : []) {
+                    try {
+                        if (action.goto) {
+                            await page.goto(String(action.goto), { waitUntil: 'domcontentloaded', timeout: 45000 });
+                            done.push({ goto: action.goto });
+                        } else if (action.fill) {
+                            await page.locator(String(action.fill.selector)).first().fill(String(action.fill.text ?? ''), { timeout: 12000 });
+                            done.push({ fill: action.fill.selector });
+                        } else if (action.clickText) {
+                            await page.getByText(new RegExp(String(action.clickText), 'i')).first().click({ timeout: 12000 });
+                            done.push({ clickText: action.clickText });
+                        } else if (action.clickRole) {
+                            await page.getByRole(action.clickRole.role || 'button', { name: new RegExp(String(action.clickRole.name), 'i') }).first()
+                                .click({ timeout: 12000 });
+                            done.push({ clickRole: action.clickRole.name });
+                        } else if (action.clickSelector || action.clickAt) {
+                            // 真实鼠标点击（走 page.mouse），带 user activation —— 外链协议(sms:) 只认这个，
+                            // JS 的 element.click() 没有 user gesture，Firefox 不会交给系统。
+                            let x = action.clickAt?.x;
+                            let y = action.clickAt?.y;
+                            if (action.clickSelector) {
+                                const box = await page.locator(String(action.clickSelector)).first().boundingBox({ timeout: 12000 });
+                                if (!box) throw new Error(`selector 无可见区域: ${action.clickSelector}`);
+                                x = box.x + box.width / 2;
+                                y = box.y + box.height / 2;
+                            }
+                            if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('clickAt 需要 x/y');
+                            await page.mouse.move(x, y);
+                            await page.mouse.down();
+                            await page.mouse.up();
+                            done.push({ clickAt: { x: Math.round(x), y: Math.round(y) } });
+                        } else if (action.eval) {
+                            const value = await page.evaluate(String(action.eval));
+                            done.push({ eval: String(action.eval).slice(0, 60), value: value === undefined ? null : value });
+                        } else if (action.press) {
+                            await page.keyboard.press(String(action.press));
+                            done.push({ press: action.press });
+                        } else if (action.wait) {
+                            await new Promise((resolve) => setTimeout(resolve, Number(action.wait) || 1000));
+                            done.push({ wait: action.wait });
                         }
-                        if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('clickAt 需要 x/y');
-                        await page.mouse.move(x, y);
-                        await page.mouse.down();
-                        await page.mouse.up();
-                        done.push({ clickAt: { x: Math.round(x), y: Math.round(y) } });
-                    } else if (action.eval) {
-                        const value = await page.evaluate(String(action.eval));
-                        done.push({ eval: String(action.eval).slice(0, 60), value: value === undefined ? null : value });
-                    } else if (action.press) {
-                        await page.keyboard.press(String(action.press));
-                        done.push({ press: action.press });
-                    } else if (action.wait) {
-                        await new Promise((resolve) => setTimeout(resolve, Number(action.wait) || 1000));
-                        done.push({ wait: action.wait });
+                    } catch (err) {
+                        done.push({ error: `${JSON.stringify(action).slice(0, 60)}: ${String(err?.message || err).split('\n')[0]}` });
+                        if (action.optional !== true) break;
                     }
-                } catch (err) {
-                    done.push({ error: `${JSON.stringify(action).slice(0, 60)}: ${String(err?.message || err).split('\n')[0]}` });
-                    if (action.optional !== true) break;
+                }
+                const maxText = Number.isInteger(params?.maxText) ? params.maxText : 300;
+                const info = await page
+                    .evaluate(() => ({
+                        text: (document.body?.innerText || '').replace(/[ \t]+/g, ' ').slice(0, 4000),
+                        smsLinks: Array.from(document.querySelectorAll('a[href^="sms:"], a[href^="SMSTO:"]'))
+                            .map((a) => a.getAttribute('href'))
+                            .filter(Boolean)
+                            .slice(0, 5),
+                        inputs: Array.from(document.querySelectorAll('input')).map((i) => ({
+                            type: i.getAttribute('type') || '',
+                            name: i.getAttribute('name') || '',
+                            value: String(i.value || '').slice(0, 40)
+                        })).slice(0, 10)
+                    }))
+                    .catch(() => ({ text: '', smsLinks: [], inputs: [] }));
+                return { ok: true, done, url: safePageHref(page), text: String(info.text || '').slice(0, maxText), smsLinks: info.smsLinks, inputs: info.inputs };
+            } finally {
+                if (appliedTempUa) {
+                    await page.setExtraHTTPHeaders?.({}).catch(() => {});
                 }
             }
-            const maxText = Number.isInteger(params?.maxText) ? params.maxText : 300;
-            const info = await page
-                .evaluate(() => ({
-                    text: (document.body?.innerText || '').replace(/[ \t]+/g, ' ').slice(0, 4000),
-                    smsLinks: Array.from(document.querySelectorAll('a[href^="sms:"], a[href^="SMSTO:"]'))
-                        .map((a) => a.getAttribute('href'))
-                        .filter(Boolean)
-                        .slice(0, 5),
-                    inputs: Array.from(document.querySelectorAll('input')).map((i) => ({
-                        type: i.getAttribute('type') || '',
-                        name: i.getAttribute('name') || '',
-                        value: String(i.value || '').slice(0, 40)
-                    })).slice(0, 10)
-                }))
-                .catch(() => ({ text: '', smsLinks: [], inputs: [] }));
-            return { ok: true, done, url: safePageHref(page), text: String(info.text || '').slice(0, maxText), smsLinks: info.smsLinks, inputs: info.inputs };
         }
 
         // One-button entry (HUD 的「转短信」): acquire a challenge when the tab has none, then run the
@@ -10692,8 +11013,8 @@ async function handleRpc(method, params = {}) {
             return downgradeGoogleQrForProfile(state, { profileId: params?.profileId });
         }
 
-        // 「手机发短信」验证：用 iPhone UA 打开 g.co/verify 链接，走完 consent，读出目标号码与短信内容。
-        // 使用者只需要用自己的手机把这条短信发出去，无需扫码、无需收码。
+        // 「手机发短信」验证：用 iPhone UA 在隔离的临时标签页打开 g.co/verify 链接，走完 consent，
+        // 读出目标号码与短信内容；结束后自动重置 headers 并关闭临时页，绝不污染用户的交互标签页。
         case 'profile.openDeviceVerifySms': {
             const target = activeLocalProcesses.get(String(params?.profileId || '').trim());
             if (!target?.pwContext) throw new RpcError(409, '请先打开该环境的浏览器窗口');
@@ -10701,85 +11022,79 @@ async function handleRpc(method, params = {}) {
             if (!/^https:\/\/(g\.co|accounts\.google\.com)\//i.test(verifyUrl)) {
                 throw new RpcError(400, '需要 g.co/verify/… 或 accounts.google.com 的验证链接');
             }
-            const pages = target.pwContext.pages?.() || [];
-            const page = pages[pages.length - 1];
-            if (!page) throw new RpcError(409, '没有可用标签页');
-
-            await page
-                .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA, 'Accept-Language': 'en-US,en;q=0.9' })
-                .catch(() => {});
-            await page.addInitScript?.(IPHONE_UA_SPOOF_INIT_SCRIPT).catch(() => {});
-            await page.addInitScript?.(SMS_CAPTURE_INIT_SCRIPT).catch(() => {});
-            await page.goto(verifyUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
-
-            // g.co short links land on an interstitial ("Tap to continue to the URL you entered").
+            const page = await target.pwContext.newPage();
             try {
-                await page.getByRole('button', { name: /^continue$/i }).first().click({ timeout: 6000 });
-            } catch {}
+                await page
+                    .setExtraHTTPHeaders?.({ 'User-Agent': GOOGLE_VERIF_IPHONE_UA })
+                    .catch(() => {});
+                await page.addInitScript?.(IPHONE_UA_SPOOF_INIT_SCRIPT).catch(() => {});
+                await page.addInitScript?.(SMS_CAPTURE_INIT_SCRIPT).catch(() => {});
+                await page.goto(verifyUrl, { waitUntil: 'domcontentloaded', timeout: 45000 }).catch(() => {});
 
-            // Capture the `sms:` deep link Google builds in JS: intercept window.open and remember the
-            // URI in localStorage so it survives the navigation that clicking "Send SMS" triggers.
-            await page
-                .evaluate(() => {
-                    try {
-                        localStorage.removeItem('__smsCapture');
-                        window.open = function (u) {
-                            try {
-                                localStorage.setItem('__smsCapture', String(u));
-                            } catch {}
-                            return null;
-                        };
-                    } catch {}
-                })
-                .catch(() => {});
+                // g.co short links land on an interstitial ("Tap to continue to the URL you entered").
+                try {
+                    await page.getByRole('button', { name: /^continue$/i }).first().click({ timeout: 6000 });
+                } catch {}
 
-            const deadline = Date.now() + (Number(params?.timeoutMs) || 90000);
-            let best = { number: null, message: null, source: 'none' };
-            let lastText = '';
-            while (Date.now() < deadline) {
-                const info = await page
-                    .evaluate(() => ({
-                        text: (document.body?.innerText || '').slice(0, 4000),
-                        links: Array.from(document.querySelectorAll('a[href^="sms:"], a[href^="SMSTO:"]')).map((a) =>
-                            a.getAttribute('href')
-                        )
-                    }))
-                    .catch(() => ({ text: '', links: [] }));
-                lastText = String(info.text || '');
-                const captured = await page
+                await page
                     .evaluate(() => {
                         try {
-                            return localStorage.getItem('__smsCapture') || '';
-                        } catch {
-                            return '';
-                        }
+                            localStorage.removeItem('__smsCapture');
+                        } catch {}
                     })
-                    .catch(() => '');
-                const parsed = parseDeviceSmsChallenge({
-                    text: lastText,
-                    links: [...(info.links || []), captured].filter(Boolean)
-                });
-                if (parsed.number && parsed.message) {
-                    best = parsed;
-                    break;
-                }
-                // Walk the wizard: consent → continue → send/verify.
-                let advanced = false;
-                for (const label of ['send sms', 'continue', 'next', 'send', 'verify', 'got it', 'agree']) {
-                    try {
-                        await page.getByRole('button', { name: new RegExp(`^${label}$`, 'i') }).first().click({ timeout: 1200 });
-                        advanced = true;
+                    .catch(() => {});
+
+                const deadline = Date.now() + (Number(params?.timeoutMs) || 90000);
+                let best = { number: null, message: null, source: 'none' };
+                let lastText = '';
+                while (Date.now() < deadline) {
+                    const info = await page
+                        .evaluate(() => ({
+                            text: (document.body?.innerText || '').slice(0, 4000),
+                            links: Array.from(document.querySelectorAll('a[href^="sms:"], a[href^="SMSTO:"]')).map((a) =>
+                                a.getAttribute('href')
+                            )
+                        }))
+                        .catch(() => ({ text: '', links: [] }));
+                    lastText = String(info.text || '');
+                    const captured = await page
+                        .evaluate(() => {
+                            try {
+                                return localStorage.getItem('__smsCapture') || '';
+                            } catch {
+                                return '';
+                            }
+                        })
+                        .catch(() => '');
+                    const parsed = parseDeviceSmsChallenge({
+                        text: lastText,
+                        links: [...(info.links || []), captured].filter(Boolean)
+                    });
+                    if (parsed.number && parsed.message) {
+                        best = parsed;
                         break;
-                    } catch {}
+                    }
+                    // Walk the wizard: consent → continue → send/verify.
+                    let advanced = false;
+                    for (const label of ['send sms', 'continue', 'next', 'send', 'verify', 'got it', 'agree']) {
+                        try {
+                            await page.getByRole('button', { name: new RegExp(`^${label}$`, 'i') }).first().click({ timeout: 1200 });
+                            advanced = true;
+                            break;
+                        } catch {}
+                    }
+                    await new Promise((resolve) => setTimeout(resolve, advanced ? 1500 : 900));
                 }
-                await new Promise((resolve) => setTimeout(resolve, advanced ? 1500 : 900));
+                return {
+                    ok: Boolean(best.number && best.message),
+                    ...best,
+                    url: safePageHref(page),
+                    snippet: lastText.replace(/\s+/g, ' ').slice(0, 400)
+                };
+            } finally {
+                await page.setExtraHTTPHeaders?.({}).catch(() => {});
+                await page.close?.().catch(() => {});
             }
-            return {
-                ok: Boolean(best.number && best.message),
-                ...best,
-                url: safePageHref(page),
-                snippet: lastText.replace(/\s+/g, ' ').slice(0, 400)
-            };
         }
 
         // ---- phone-edge (NexusEdge/netd) 接入 ------------------------------------------------
@@ -12697,6 +13012,14 @@ const closeAllBridgeResources = async () => {
             try { await entry?.relay?.close?.(); } catch {}
         })
     );
+    // Close any remaining pinned relays not referenced by an active session
+    const remainingPinned = [...pinnedRelays.entries()];
+    pinnedRelays.clear();
+    await Promise.allSettled(
+        remainingPinned.map(async ([, pinnedRelay]) => {
+            try { await pinnedRelay?.close?.(); } catch {}
+        })
+    );
     try { flushPendingStateSync(); } catch {}
 };
 
@@ -13013,6 +13336,24 @@ export const __serverTestHooks = {
     TZ_COUNTRY_MAP,
     ISO2_TO_ISO3_COUNTRY,
     ALLOWED_UI_PREF_KEYS,
+    APPLE_SILICON_VALID_CORES,
+    STUDIO_WIN_ARM_REMAPPED_PRESET_ID,
+    SMS_CAPTURE_INIT_SCRIPT,
+    clampAppleSiliconCores,
+    toPosixUtf8Locale,
+    buildSanitizedDesktopBrowserEnv,
+    isAllowedInteractiveLoopbackRequest,
+    handleSanitizedTelemetryRoute,
+    sanitizeMacOsSpeechVoices,
+    ensureSingleDefaultSpeechVoice,
+    normalizeVoiceNameKey,
+    findPreset,
+    buildCamoufoxLaunchBundle,
+    writeFirefoxUserJs,
+    purgeLegacyAppGlobalExtensions,
+    resolveRouteInterceptionEnabled,
+    launchBundleCache,
+    pinnedRelays,
     hydrateBundledCamoufoxAssets,
     discoverInstalledCamoufoxCandidates,
     getLocalGeoipReader,
