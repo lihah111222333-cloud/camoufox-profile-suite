@@ -106,6 +106,13 @@ export const SELECTORS = Object.freeze({
         'iframe[src*="enforcement"]', 'iframe[src*="/v2/4."]',
         '.cf-turnstile', '[data-sitekey]'
     ],
+    // digitalocean 实测：注册成功后落 /welcome?onboarding_step=confirm_email_address，
+    // 文案是 'Confirm your email address / We sent an email to ...'
+    confirmEmailMarker: [
+        'text=Confirm your email address',
+        'text=/We sent an email to/i',
+        '[data-testid*="confirm-email" i]'
+    ],
     successMarker: ['[data-testid*="user-menu" i]', '[data-testid*="account" i]', 'a[href*="/account"]', 'a[href*="/settings"]', '[aria-label*="profile" i]']
 });
 
@@ -210,12 +217,15 @@ const EMAIL_GATEWAY_SIGNUP = [
 //   必须 ① 关 OneTrust ② 勾 TOS（不勾会报 "Agreeing to the terms is required" 且 URL 不变）
 //   ③ 点 "Sign Up with Email" → URL 切到 /registrations/email 才出现 name/email/password。
 // 这是「同一逻辑跨了两个 URL」，所以中间必须用 urlPattern 做步间就绪判据。
+// 各步骤的 settleMs 来自 2026-12-07 那次 action:pass 的成功实践：
+//   关 OneTrust 后 600ms、点网关后 3000ms、提交后留 25000ms 给 PoW 从 next 跑到 pass。
+// 不声明这些停顿的版本在同一站点会被判定为脚本，直接进 /security/registrations。
 const EMAIL_GATEWAY_TOS_SIGNUP = [
-    { kind: 'goto', url: '$signupUrl' },
-    { kind: 'dismissOverlays', timeout: 6000, maxClicks: 2 },
+    { kind: 'goto', url: '$signupUrl', settleMs: 2000 },
+    { kind: 'dismissOverlays', timeout: 6000, maxClicks: 2, settleMs: 600 },
     // TOS 是必经勾选，不能标 optional：不勾点了也不会推进，只会报错停在原地
     { kind: 'check', to: 'agreeCheckbox', timeout: 8000 },
-    { kind: 'click', to: 'gatewayButton', timeout: 12000 },
+    { kind: 'click', to: 'gatewayButton', timeout: 12000, settleMs: 3000 },
     {
         kind: 'waitVisible',
         ready: [{ urlPattern: '/registrations/email' }, { key: 'emailInput' }],
@@ -226,9 +236,14 @@ const EMAIL_GATEWAY_TOS_SIGNUP = [
     { kind: 'fill', to: 'emailInput', value: '$email' },
     { kind: 'fill', to: 'passwordInput', value: '$password' },
     { kind: 'captcha', optional: true, handoff: false },
-    { kind: 'click', to: 'submitButton', requestsEmail: true, receiptWaitMs: 5000, requireSignupPost: true },
-    { kind: 'captcha', timeout: 20000, handoffRetrySubmit: 'submitButton' },
-    { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }, { key: 'successMarker' }], timeout: 60000 }
+    // 提交后不能立刻断言：Friendly Captcha 的 PoW 要 20s 量级才从 next 走到 pass
+    { kind: 'click', to: 'submitButton', requestsEmail: true, receiptWaitMs: 5000, requireSignupPost: true, settleMs: 25000 },
+    { kind: 'captcha', timeout: 30000, handoffRetrySubmit: 'submitButton' },
+    {
+        kind: 'waitVisible',
+        ready: [{ key: 'emailCodeInput' }, { key: 'successMarker' }, { key: 'confirmEmailMarker' }],
+        timeout: 60000
+    }
 ];
 
 // 「先验邮箱、后设密码」型（微软 outlook 实测）：

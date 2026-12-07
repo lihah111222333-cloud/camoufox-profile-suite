@@ -146,6 +146,19 @@ export class FlowRunner {
     async step(step) {
         const kind = step.kind;
         this.log?.(`step:${kind}`, { to: step.to });
+        // 步间停顿：站点的人机评分会看「从打开到提交用了多久」。
+        // 2026-12-07 实测：digitalocean 的 Friendly Captcha 在真人节奏下返回 {"action":"pass"}，
+        // 而脚本全速跑时同一站点直接进 /security/registrations 挑战页。
+        // 所以停顿不是"慢一点好看"，是评分输入之一，必须可声明。
+        const settle = Number(step.settleMs || 0);
+        try {
+            return await this.dispatchStep(step, kind);
+        } finally {
+            if (settle > 0) await this.page.waitForTimeout(settle);
+        }
+    }
+
+    async dispatchStep(step, kind) {
         switch (kind) {
             case 'goto': {
                 const url = this.render(step.url || this.target.signupUrl);
