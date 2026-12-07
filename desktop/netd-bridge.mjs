@@ -264,12 +264,89 @@ function getRuntimeRootDir() {
 
 let cachedPrivateDnsIdentity = null;
 const PRIVATE_DNS_IDENTITY_MEM_TTL_MS = 10 * 60 * 1000;
+const PRIVATE_DNS_LOCK_WAIT_MS = 8000;
+const PRIVATE_DNS_LOCK_STALE_MS = 30000;
+const privateDnsWaitArray = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms) {
+    try {
+        Atomics.wait(privateDnsWaitArray, 0, 0, Math.max(1, ms));
+    } catch {
+        const end = Date.now() + Math.max(1, ms);
+        while (Date.now() < end) { /* fallback spin */ }
+    }
+}
+
+function isValidPrivateDnsIdentityPair(identityPath, caPath) {
+    if (!fs.existsSync(identityPath) || !fs.existsSync(caPath)) return false;
+    try {
+        const st = fs.statSync(identityPath);
+        const ageDays = (Date.now() - st.mtimeMs) / (24 * 3600 * 1000);
+        const rawIdentity = fs.readFileSync(identityPath, 'utf8');
+        const rawCa = fs.readFileSync(caPath, 'utf8');
+        if (
+            ageDays >= 300
+            || !rawIdentity.includes('-----BEGIN CERTIFICATE-----')
+            || !rawIdentity.includes('-----BEGIN PRIVATE KEY-----')
+        ) {
+            return false;
+        }
+        const x509 = new crypto.X509Certificate(rawCa);
+        const validToMs = Date.parse(x509.validTo);
+        const pkDer = crypto.createPrivateKey(rawIdentity).export({ type: 'pkcs8', format: 'der' });
+        // Standard RFC 5480 namedCurve P-256 PKCS#8 DER is ~138B; LibreSSL explicit EC domain
+        // parameters (~381B) fail Go crypto/x509 ParsePKCS8PrivateKey in nexus-doh.
+        return Boolean(
+            Number.isFinite(validToMs)
+            && validToMs > Date.now() + 7 * 24 * 3600 * 1000
+            && pkDer.length > 0
+            && pkDer.length <= 180
+            && rawIdentity.includes(rawCa.trim())
+        );
+    } catch {
+        return false;
+    }
+}
+
+function withPrivateDnsIdentityLock(dnsDir, fn) {
+    const lockDir = path.join(dnsDir, '.dns-identity.lock');
+    const deadline = Date.now() + PRIVATE_DNS_LOCK_WAIT_MS;
+    let acquired = false;
+    while (!acquired) {
+        try {
+            fs.mkdirSync(lockDir, { mode: 0o700 });
+            acquired = true;
+            break;
+        } catch (err) {
+            if (err?.code !== 'EEXIST') throw err;
+            try {
+                const st = fs.statSync(lockDir);
+                if (Date.now() - st.mtimeMs > PRIVATE_DNS_LOCK_STALE_MS) {
+                    try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch { /* ignore */ }
+                    continue;
+                }
+            } catch {
+                // Lock disappeared between mkdir and stat; retry immediately.
+                continue;
+            }
+            if (Date.now() >= deadline) {
+                throw new Error('Timed out waiting for private DNS identity lock');
+            }
+            sleepSyncMs(25);
+        }
+    }
+    try {
+        return fn();
+    } finally {
+        try { fs.rmSync(lockDir, { recursive: true, force: true }); } catch { /* ignore */ }
+    }
+}
 
 /**
  * Generates (and caches) a private self-signed TLS identity (EC P-256, 365 days, SAN=localhost/127.0.0.1,
  * CA:TRUE + serverAuth) trusted by Apple Security.framework, OpenSSL, and Go crypto/tls.
  */
-function ensurePrivateDnsIdentity(runtimeRoot = getRuntimeRootDir()) {
+export function ensurePrivateDnsIdentity(runtimeRoot = getRuntimeRootDir()) {
     const dnsDir = path.join(runtimeRoot, 'private-dns');
     ensurePrivateDirectory(dnsDir, { requireOwner: true });
     const identityPath = path.join(dnsDir, 'dns-identity.pem');
@@ -296,82 +373,59 @@ function ensurePrivateDnsIdentity(runtimeRoot = getRuntimeRootDir()) {
         }
     }
 
-    let needsGenerate = true;
-    if (fs.existsSync(identityPath) && fs.existsSync(caPath)) {
-        try {
-            const st = fs.statSync(identityPath);
-            const ageDays = (Date.now() - st.mtimeMs) / (24 * 3600 * 1000);
-            const rawIdentity = fs.readFileSync(identityPath, 'utf8');
-            const rawCa = fs.readFileSync(caPath, 'utf8');
-            if (
-                ageDays < 300
-                && rawIdentity.includes('-----BEGIN CERTIFICATE-----')
-                && rawIdentity.includes('-----BEGIN PRIVATE KEY-----')
-            ) {
-                const x509 = new crypto.X509Certificate(rawCa);
-                const validToMs = Date.parse(x509.validTo);
-                const pkDer = crypto.createPrivateKey(rawIdentity).export({ type: 'pkcs8', format: 'der' });
-                // Standard RFC 5480 namedCurve P-256 PKCS#8 DER is ~138B; LibreSSL explicit EC domain
-                // parameters (~381B) fail Go crypto/x509 ParsePKCS8PrivateKey in nexus-doh.
-                if (
-                    Number.isFinite(validToMs)
-                    && validToMs > Date.now() + 7 * 24 * 3600 * 1000
-                    && pkDer.length > 0
-                    && pkDer.length <= 180
-                ) {
-                    needsGenerate = false;
+    if (!isValidPrivateDnsIdentityPair(identityPath, caPath)) {
+        withPrivateDnsIdentityLock(dnsDir, () => {
+            // Double-check after acquiring lock in case a concurrent launcher already generated the pair.
+            if (isValidPrivateDnsIdentityPair(identityPath, caPath)) {
+                return;
+            }
+            const tmpDir = fs.mkdtempSync(path.join(dnsDir, 'gen-'));
+            try {
+                const cnfPath = path.join(tmpDir, 'openssl.cnf');
+                const certPath = path.join(tmpDir, 'cert.pem');
+                const keyPath = path.join(tmpDir, 'key.pem');
+                const cnf = [
+                    '[req]',
+                    'prompt=no',
+                    'distinguished_name=dn',
+                    'x509_extensions=ext',
+                    '[dn]',
+                    'CN=localhost',
+                    '[ext]',
+                    'subjectAltName=DNS:localhost,IP:127.0.0.1',
+                    'basicConstraints=critical,CA:TRUE',
+                    'keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign',
+                    'extendedKeyUsage=serverAuth'
+                ].join('\n') + '\n';
+                fs.writeFileSync(cnfPath, cnf, { mode: 0o600 });
+                execFileSync(
+                    'openssl',
+                    [
+                        'req', '-new', '-x509',
+                        '-newkey', 'ec',
+                        '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+                        '-pkeyopt', 'ec_param_enc:named_curve',
+                        '-nodes', '-days', '365',
+                        '-config', cnfPath,
+                        '-keyout', keyPath,
+                        '-out', certPath
+                    ],
+                    { stdio: 'pipe' }
+                );
+                const certPem = fs.readFileSync(certPath, 'utf8').trim() + '\n';
+                const keyPem = fs.readFileSync(keyPath, 'utf8').trim() + '\n';
+                const pkDer = crypto.createPrivateKey(keyPem).export({ type: 'pkcs8', format: 'der' });
+                if (pkDer.length <= 0 || pkDer.length > 180) {
+                    throw new Error(`Generated EC private key uses unsupported encoding (${pkDer.length}B DER)`);
                 }
+                // Write atomically via temp file + rename under exclusive lock so concurrent readers
+                // never observe mismatched dns-ca.pem / dns-identity.pem pairs or racing temp overwrites.
+                writePrivateFile(caPath, certPem);
+                writePrivateFile(identityPath, certPem + keyPem);
+            } finally {
+                try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
             }
-        } catch {
-            needsGenerate = true;
-        }
-    }
-
-    if (needsGenerate) {
-        const tmpDir = fs.mkdtempSync(path.join(dnsDir, 'gen-'));
-        try {
-            const cnfPath = path.join(tmpDir, 'openssl.cnf');
-            const certPath = path.join(tmpDir, 'cert.pem');
-            const keyPath = path.join(tmpDir, 'key.pem');
-            const cnf = [
-                '[req]',
-                'prompt=no',
-                'distinguished_name=dn',
-                'x509_extensions=ext',
-                '[dn]',
-                'CN=localhost',
-                '[ext]',
-                'subjectAltName=DNS:localhost,IP:127.0.0.1',
-                'basicConstraints=critical,CA:TRUE',
-                'keyUsage=critical,digitalSignature,keyEncipherment,keyCertSign',
-                'extendedKeyUsage=serverAuth'
-            ].join('\n') + '\n';
-            fs.writeFileSync(cnfPath, cnf, { mode: 0o600 });
-            execFileSync(
-                'openssl',
-                [
-                    'req', '-new', '-x509',
-                    '-newkey', 'ec',
-                    '-pkeyopt', 'ec_paramgen_curve:prime256v1',
-                    '-pkeyopt', 'ec_param_enc:named_curve',
-                    '-nodes', '-days', '365',
-                    '-config', cnfPath,
-                    '-keyout', keyPath,
-                    '-out', certPath
-                ],
-                { stdio: 'pipe' }
-            );
-            const certPem = fs.readFileSync(certPath, 'utf8').trim() + '\n';
-            const keyPem = fs.readFileSync(keyPath, 'utf8').trim() + '\n';
-            const pkDer = crypto.createPrivateKey(keyPem).export({ type: 'pkcs8', format: 'der' });
-            if (pkDer.length <= 0 || pkDer.length > 180) {
-                throw new Error(`Generated EC private key uses unsupported encoding (${pkDer.length}B DER)`);
-            }
-            writePrivateFile(caPath, certPem);
-            writePrivateFile(identityPath, certPem + keyPem);
-        } finally {
-            try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch { /* ignore */ }
-        }
+        });
     }
 
     try {
@@ -560,6 +614,123 @@ function readExact(socket, length, timeoutMs = 15000) {
     });
 }
 
+function encodeSocks5Address(host) {
+    const rawHost = String(host || '').trim();
+    const unwrapped = rawHost.startsWith('[') && rawHost.endsWith(']')
+        ? rawHost.slice(1, -1)
+        : rawHost;
+    const ipVer = net.isIP(unwrapped);
+    if (ipVer === 4) {
+        return Buffer.from([0x01, ...unwrapped.split('.').map(Number)]);
+    }
+    if (ipVer === 6) {
+        const ipv6NoZone = unwrapped.split('%')[0];
+        let ipv6 = ipv6NoZone;
+        // Handle IPv4-mapped IPv6 literals such as ::ffff:192.0.2.1
+        const lastColon = ipv6.lastIndexOf(':');
+        if (lastColon !== -1 && ipv6.slice(lastColon + 1).includes('.')) {
+            const v4Parts = ipv6.slice(lastColon + 1).split('.').map(Number);
+            if (v4Parts.length === 4 && v4Parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+                const hi = ((v4Parts[0] << 8) | v4Parts[1]).toString(16);
+                const lo = ((v4Parts[2] << 8) | v4Parts[3]).toString(16);
+                ipv6 = `${ipv6.slice(0, lastColon)}:${hi}:${lo}`;
+            }
+        }
+        const halves = ipv6.split('::');
+        const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+        const right = halves.length > 1 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+        const fill = halves.length > 1 ? Math.max(0, 8 - left.length - right.length) : 0;
+        const full = halves.length > 1 ? [...left, ...Array(fill).fill('0'), ...right] : left;
+        const raw = Buffer.alloc(16);
+        for (let i = 0; i < 8; i += 1) {
+            raw.writeUInt16BE(parseInt(full[i] || '0', 16) || 0, i * 2);
+        }
+        return Buffer.concat([Buffer.from([0x04]), raw]);
+    }
+    const hostBuf = Buffer.from(unwrapped, 'utf8');
+    if (hostBuf.length > 255) {
+        throw new Error(`SOCKS5 domain target too long (${hostBuf.length}B)`);
+    }
+    return Buffer.concat([Buffer.from([0x03, hostBuf.length]), hostBuf]);
+}
+
+function collectValidLoopbackPorts(...sources) {
+    const out = [];
+    const seen = new Set();
+    const pushPort = (value) => {
+        const num = Number(value);
+        if (Number.isInteger(num) && num > 0 && num <= 65535 && !seen.has(num)) {
+            seen.add(num);
+            out.push(num);
+        }
+    };
+    for (const src of sources) {
+        if (Array.isArray(src)) {
+            for (const item of src) pushPort(item);
+        } else if (src !== null && src !== undefined) {
+            pushPort(src);
+        }
+    }
+    return out;
+}
+
+const CHILD_EXIT_SIGKILL_GRACE_MS = 650;
+const CHILD_EXIT_HARD_WAIT_MS = 250;
+
+function terminateChildProcess(child, { graceMs = CHILD_EXIT_SIGKILL_GRACE_MS } = {}) {
+    if (!child) return Promise.resolve();
+    if (child.exitCode !== null || child.signalCode !== null) {
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        let settled = false;
+        let killTimer = null;
+        let hardTimer = null;
+        const finish = () => {
+            if (settled) return;
+            settled = true;
+            if (killTimer) clearTimeout(killTimer);
+            if (hardTimer) clearTimeout(hardTimer);
+            child.off('exit', finish);
+            child.off('close', finish);
+            child.off('error', finish);
+            resolve();
+        };
+        child.once('exit', finish);
+        child.once('close', finish);
+        child.once('error', finish);
+
+        try {
+            child.kill('SIGTERM');
+        } catch {
+            finish();
+            return;
+        }
+
+        if (child.exitCode !== null || child.signalCode !== null) {
+            finish();
+            return;
+        }
+
+        killTimer = setTimeout(() => {
+            if (settled) return;
+            if (child.exitCode !== null || child.signalCode !== null) {
+                finish();
+                return;
+            }
+            try {
+                child.kill('SIGKILL');
+            } catch {
+                finish();
+                return;
+            }
+            hardTimer = setTimeout(finish, CHILD_EXIT_HARD_WAIT_MS);
+            hardTimer.unref?.();
+        }, graceMs);
+        killTimer.unref?.();
+    });
+}
+
 function normalizeProxyKindForNetd(rawKind) {
     const k = String(rawKind || 'socks5').trim().toLowerCase();
     return k === 'socks5h' ? 'socks5' : k;
@@ -569,7 +740,7 @@ function normalizeProxyKindForNetd(rawKind) {
  * Dial a remote host:port through an upstream SOCKS5 or HTTP/HTTPS proxy (used to tunnel
  * nexus-doh encrypted DNS queries through the profile's own proxy exit with zero ISP DNS leak).
  */
-async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHost, targetPort, timeoutMs = 8000) {
+export async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHost, targetPort, timeoutMs = 8000) {
     const kind = normalizeProxyKindForNetd(proxy.kind);
     const host = resolvedProxyHost || proxy.host;
     const port = Number(proxy.port);
@@ -605,17 +776,7 @@ async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHost, targ
                 if (authRep[1] !== 0x00) throw new Error('Upstream SOCKS5 auth failed');
             }
 
-            const ipVer = net.isIP(targetHost);
-            let addrBuf;
-            if (ipVer === 4) {
-                addrBuf = Buffer.from([0x01, ...targetHost.split('.').map(Number)]);
-            } else if (ipVer === 6) {
-                const hostBuf = Buffer.from(targetHost, 'utf8');
-                addrBuf = Buffer.concat([Buffer.from([0x03, hostBuf.length]), hostBuf]);
-            } else {
-                const hostBuf = Buffer.from(targetHost, 'utf8');
-                addrBuf = Buffer.concat([Buffer.from([0x03, hostBuf.length]), hostBuf]);
-            }
+            const addrBuf = encodeSocks5Address(targetHost);
             const portBuf = Buffer.from([(targetPort >> 8) & 0xff, targetPort & 0xff]);
             sock.write(Buffer.concat([Buffer.from([0x05, 0x01, 0x00]), addrBuf, portBuf]));
 
@@ -849,14 +1010,12 @@ async function startNexusDohEngine({ dohBin, identityPath, caPath, upstreams, cu
         throw err;
     });
 
+    let closePromise = null;
     const close = () => {
+        if (closePromise) return closePromise;
         try { child.stdin.end(); } catch { /* ignore */ }
-        try { child.kill('SIGTERM'); } catch { /* ignore */ }
-        setTimeout(() => {
-            try {
-                if (child.exitCode === null && !child.killed) child.kill('SIGKILL');
-            } catch { /* ignore */ }
-        }, 1200).unref?.();
+        closePromise = terminateChildProcess(child);
+        return closePromise;
     };
 
     return {
@@ -1034,31 +1193,7 @@ async function resolveProxyBootstrapIp(host) {
  * length-prefixed framing over TCP -> upstream SOCKS5 UDP ASSOCIATE.
  */
 function encodeSocks5UdpPacket(host, port, payload) {
-    const ipVer = net.isIP(host);
-    let addrPart;
-    if (ipVer === 4) {
-        addrPart = Buffer.from([0x01, ...host.split('.').map(Number)]);
-    } else if (ipVer === 6) {
-        const groups = host.split(':');
-        const full = [];
-        const emptyIdx = groups.indexOf('');
-        if (emptyIdx !== -1) {
-            const left = groups.slice(0, emptyIdx).filter(Boolean);
-            const right = groups.slice(emptyIdx + 1).filter(Boolean);
-            const fill = Math.max(0, 8 - left.length - right.length);
-            full.push(...left, ...Array(fill).fill('0'), ...right);
-        } else {
-            full.push(...groups);
-        }
-        const raw = Buffer.alloc(16);
-        for (let i = 0; i < 8; i++) {
-            raw.writeUInt16BE(parseInt(full[i] || '0', 16) || 0, i * 2);
-        }
-        addrPart = Buffer.concat([Buffer.from([0x04]), raw]);
-    } else {
-        const hBuf = Buffer.from(String(host), 'utf8');
-        addrPart = Buffer.concat([Buffer.from([0x03, hBuf.length]), hBuf]);
-    }
+    const addrPart = encodeSocks5Address(host);
     const head = Buffer.concat([
         Buffer.from([0x00, 0x00, 0x00]),
         addrPart,
@@ -1215,9 +1350,7 @@ async function startTcp2UdpBridge(socksHost, socksPort) {
                         up.write(Buffer.from([0x05, 0x01, 0x00]));
                     });
                     await readExact(up, 2);
-                    const hostPart = net.isIP(dst.host) === 4
-                        ? Buffer.from([0x01, ...dst.host.split('.').map(Number)])
-                        : Buffer.concat([Buffer.from([0x03, Buffer.byteLength(dst.host)]), Buffer.from(dst.host, 'utf8')]);
+                    const hostPart = encodeSocks5Address(dst.host);
                     up.write(Buffer.concat([
                         Buffer.from([0x05, 0x01, 0x00]),
                         hostPart,
@@ -1468,7 +1601,7 @@ function buildDnsServfail(wire) {
     return sf;
 }
 
-function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, customCaPem }) {
+function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, customCaPem, onAuxiliaryPort = null }) {
     let closed = false;
     let h2Session = null;
     let h2ConnectPromise = null;
@@ -1619,6 +1752,9 @@ function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, cust
             });
             h1Tunnel = tunnel;
             h1Agent = agent;
+            if (typeof onAuxiliaryPort === 'function' && Number.isInteger(tunnel?.port) && tunnel.port > 0) {
+                try { onAuxiliaryPort(tunnel.port); } catch { /* ignore */ }
+            }
             return { tunnel, agent };
         })().finally(() => {
             h1TunnelPromise = null;
@@ -1954,6 +2090,7 @@ function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, cust
         query,
         warm,
         close,
+        getAuxiliaryPorts: () => collectValidLoopbackPorts(h1Tunnel?.port),
         isHealthy: () => Date.now() >= unhealthyUntil,
         getStats: () => ({ consecutiveFailures, unhealthyUntil, lastUsedMs, forceHttp1 })
     };
@@ -2010,10 +2147,20 @@ export async function startPersistentProxyEncryptedDnsStack({
         ? fs.readFileSync(customCaFile, 'utf8')
         : undefined;
 
+    const dynamicAuxiliaryPorts = [];
+    const stackProtectedPorts = [];
+    const registerAuxiliaryPort = (port) => {
+        const num = Number(port);
+        if (Number.isInteger(num) && num > 0 && num <= 65535) {
+            if (!dynamicAuxiliaryPorts.includes(num)) dynamicAuxiliaryPorts.push(num);
+            if (!stackProtectedPorts.includes(num)) stackProtectedPorts.push(num);
+        }
+    };
     const clients = endpoints.map((ep) => createProxyTunnelledUpstreamClient(ep, {
         proxy,
         resolvedProxyHost,
-        customCaPem
+        customCaPem,
+        onAuxiliaryPort: registerAuxiliaryPort
     }));
 
     const cache = new Map();
@@ -2337,12 +2484,23 @@ export async function startPersistentProxyEncryptedDnsStack({
 
     const dotBridgePort = dotServer.address().port;
     const dohPort = dohServer.address().port;
+    for (const p of collectValidLoopbackPorts(dohPort, dotBridgePort, dynamicAuxiliaryPorts)) {
+        if (!stackProtectedPorts.includes(p)) stackProtectedPorts.push(p);
+    }
 
     return {
         dohPort,
         dohUrl: `https://127.0.0.1:${dohPort}/dns-query`,
         dohPid: null,
         dotBridgePort,
+        uplinkTunnelPorts: dynamicAuxiliaryPorts,
+        protectedPorts: stackProtectedPorts,
+        getProtectedPorts: () => collectValidLoopbackPorts(
+            dohPort,
+            dotBridgePort,
+            dynamicAuxiliaryPorts,
+            ...clients.map((c) => c.getAuxiliaryPorts?.() || [])
+        ),
         caPath,
         identityPath,
         serversSummary: endpoints.map((e) => (e.kind === 'doh' ? e.url : e.netdSpec)).join(','),
@@ -2530,19 +2688,22 @@ async function startPrivateEncryptedDnsStack({
             dohPort: doh.port
         });
 
-        const cleanup = () => {
+        const cleanup = async () => {
             try { dotBridge.close(); } catch { /* ignore */ }
-            try { doh.close(); } catch { /* ignore */ }
+            try { await doh.close(); } catch { /* ignore */ }
             for (const t of tunnels) {
                 try { t.close(); } catch { /* ignore */ }
             }
         };
 
+        const uplinkTunnelPorts = collectValidLoopbackPorts(tunnels.map((t) => t?.port));
         return {
             dohPort: doh.port,
             dohUrl: doh.url,
             dohPid: doh.pid,
             dotBridgePort: dotBridge.port,
+            uplinkTunnelPorts,
+            protectedPorts: collectValidLoopbackPorts(doh.port, dotBridge.port, uplinkTunnelPorts),
             caPath,
             identityPath,
             serversSummary: endpoints.map((e) => (e.kind === 'doh' ? e.url : e.netdSpec)).join(','),
@@ -2628,12 +2789,24 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     const resolvedProxyHost = await resolveProxyBootstrapIp(proxy.host);
     const runtimeRoot = getRuntimeRootDir();
     const { bin: netdExec, dohBin: dohExec, pluginsDir: execPluginsDir } = resolveExecutableNetdPaths();
+    const effectiveNetdExec = _internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'netdBin')
+        ? _internalOpts.netdBin
+        : netdExec;
     const effectiveDohExec = _internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'dohBin')
         ? _internalOpts.dohBin
         : dohExec;
 
     const normalizedProxyKind = normalizeProxyKindForNetd(proxy.kind);
     const willAttemptNetd = cfg.engine === 'xfrpc-netd' && netdInfo.available;
+    const explicitEncryptedDnsDisguise = (
+        rawNetConfig?.dns_disguise === 'dot-private'
+        || rawNetConfig?.dns_disguise === 'xfrpc-private-dns'
+    );
+    const failClosedEncryptedDns = Boolean(
+        explicitEncryptedDnsDisguise
+        && normalizedProxyKind === 'socks5'
+        && cfg.engine === 'xfrpc-netd'
+    );
     // Only SOCKS5 upstreams running through native xfrpc-netd consume the local DoT/DoH
     // encrypted DNS stack (via `socks5_local_dns=1` -> `libnetd_dot`). HTTP/HTTPS proxies
     // resolve hostnames remotely at the CONNECT proxy, and `node-relay` does not run `libnetd_dot`,
@@ -2770,8 +2943,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             } else {
                 delete netdEnv.NETD_DNS;
             }
-            netdChild = spawn(netdExec, ['-f', '-c', iniPath], {
-                cwd: path.dirname(netdExec),
+            netdChild = spawn(effectiveNetdExec, ['-f', '-c', iniPath], {
+                cwd: path.dirname(effectiveNetdExec || netdExec),
                 env: netdEnv,
                 stdio: ['ignore', 'pipe', 'pipe']
             });
@@ -2783,11 +2956,20 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             netdChild.stdout.on('data', () => {});
 
             let exitedEarly = false;
+            let spawnErr = null;
+            netdChild.once('error', (err) => {
+                spawnErr = err;
+                exitedEarly = true;
+            });
             netdChild.once('exit', () => { exitedEarly = true; });
 
-            await waitForTcpReady('127.0.0.1', proxyPort, 4500, () => !exitedEarly && netdChild.exitCode === null);
+            const bootTimeoutMs = Number.isFinite(Number(_internalOpts?.netdBootTimeoutMs)) && Number(_internalOpts.netdBootTimeoutMs) > 0
+                ? Number(_internalOpts.netdBootTimeoutMs)
+                : 4500;
+            await waitForTcpReady('127.0.0.1', proxyPort, bootTimeoutMs, () => !exitedEarly && netdChild.exitCode === null);
             if (exitedEarly || netdChild.exitCode !== null) {
-                throw new Error(`netd exited early${netdStderr ? `: ${netdStderr.trim()}` : ''}`);
+                const detail = spawnErr?.message || netdStderr.trim();
+                throw new Error(`netd exited early${detail ? `: ${detail}` : ''}`);
             }
 
             if (cfg.tcp2udp_enable && !blockUdp && effectiveKind === 'socks5') {
@@ -2798,21 +2980,31 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 }
             }
 
+            let closeAllPromise = null;
             const closeAll = () => {
-                try { tcp2udp?.close(); } catch { /* ignore */ }
-                if (netdChild) {
-                    try { netdChild.kill('SIGTERM'); } catch { /* ignore */ }
-                    const childRef = netdChild;
-                    setTimeout(() => {
-                        try {
-                            if (childRef.exitCode === null && !childRef.killed) childRef.kill('SIGKILL');
-                        } catch { /* ignore */ }
-                    }, 1200).unref?.();
-                }
-                try { innerRelay?.close(); } catch { /* ignore */ }
-                try { privateDns?.close(); } catch { /* ignore */ }
-                try { fs.rmSync(iniPath, { force: true }); } catch { /* ignore */ }
+                if (closeAllPromise) return closeAllPromise;
+                closeAllPromise = (async () => {
+                    try { tcp2udp?.close(); } catch { /* ignore */ }
+                    await Promise.allSettled([
+                        terminateChildProcess(netdChild),
+                        Promise.resolve().then(() => privateDns?.close?.())
+                    ]);
+                    try { innerRelay?.close(); } catch { /* ignore */ }
+                    try { fs.rmSync(iniPath, { force: true }); } catch { /* ignore */ }
+                })();
+                return closeAllPromise;
             };
+
+            const protectedPorts = collectValidLoopbackPorts(
+                proxyPort,
+                dnsPort,
+                privateDns?.dohPort,
+                privateDns?.dotBridgePort,
+                privateDns?.uplinkTunnelPorts,
+                privateDns?.getProtectedPorts?.() || privateDns?.protectedPorts,
+                innerRelay?.port,
+                tcp2udp?.port
+            );
 
             return {
                 engine: 'xfrpc-netd',
@@ -2822,6 +3014,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 dnsStubPort: dnsPort,
                 dohPort: privateDns?.dohPort || null,
                 dohUrl: privateDns?.dohUrl || null,
+                dotBridgePort: privateDns?.dotBridgePort || null,
+                innerRelayPort: innerRelay?.port || null,
                 dnsCaPath: privateDns?.caPath || null,
                 dnsDisguise: cfg.dns_disguise,
                 dnsServers: privateDns ? privateDns.serversSummary : null,
@@ -2831,27 +3025,33 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 udpMode: cfg.udp_mode,
                 udpSupported: effectiveKind === 'socks5' && !blockUdp,
                 tcp2udpPort: tcp2udp?.port || null,
+                protectedPorts,
                 upstreamMode: innerRelay ? `${proxy.kind || 'socks5'}-via-relay` : String(proxy.kind || 'socks5'),
                 pid: netdChild.pid || null,
                 dohPid: privateDns?.dohPid || null,
                 close: closeAll
             };
         } catch (err) {
+            try { tcp2udp?.close(); } catch { /* ignore */ }
+            try { await terminateChildProcess(netdChild, { graceMs: 300 }); } catch { /* ignore */ }
+            try { innerRelay?.close(); } catch { /* ignore */ }
+            try { await privateDns?.close?.(); } catch { /* ignore */ }
+            privateDns = null;
+
             if (String(err?.message || '').includes('Fail-closed:')) {
-                try { tcp2udp?.close(); } catch { /* ignore */ }
-                try { netdChild?.kill('SIGKILL'); } catch { /* ignore */ }
-                try { innerRelay?.close(); } catch { /* ignore */ }
-                try { privateDns?.close(); } catch { /* ignore */ }
                 throw err;
             }
+            if (failClosedEncryptedDns) {
+                throw new Error(
+                    `[netd-bridge] Fail-closed: native netd boot failed (${err?.message || err}) under explicit encrypted DNS disguise "${cfg.dns_disguise}"; refusing to fall back to unencrypted node-relay.`
+                );
+            }
             console.warn(`[netd-bridge] Native netd boot failed (${err?.message || err}); falling back to node-relay.`);
-            try { tcp2udp?.close(); } catch { /* ignore */ }
-            try { netdChild?.kill('SIGKILL'); } catch { /* ignore */ }
-            try { innerRelay?.close(); } catch { /* ignore */ }
-            // Tear down unused privateDns stack when falling back to node-relay (which does not run libnetd_dot)
-            try { privateDns?.close(); } catch { /* ignore */ }
-            privateDns = null;
         }
+    } else if (failClosedEncryptedDns) {
+        throw new Error(
+            `[netd-bridge] Fail-closed: native netd unavailable under explicit encrypted DNS disguise "${cfg.dns_disguise}"; refusing to fall back to unencrypted node-relay.`
+        );
     }
 
     // 3. Fallback: pure Node.js SOCKS5/HTTP relay (DNS resolved remotely by upstream proxy)
@@ -2869,6 +3069,15 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         }
     }
 
+    const fallbackProtectedPorts = collectValidLoopbackPorts(
+        fallback.port,
+        privateDns?.dohPort,
+        privateDns?.dotBridgePort,
+        privateDns?.uplinkTunnelPorts,
+        privateDns?.getProtectedPorts?.() || privateDns?.protectedPorts,
+        tcp2udp?.port
+    );
+
     return {
         engine: 'node-relay',
         host: fallback.host,
@@ -2877,6 +3086,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         dnsStubPort: null,
         dohPort: privateDns?.dohPort || null,
         dohUrl: privateDns?.dohUrl || null,
+        dotBridgePort: privateDns?.dotBridgePort || null,
+        innerRelayPort: null,
         dnsCaPath: privateDns?.caPath || null,
         dnsDisguise: cfg.dns_disguise,
         dnsServers: privateDns?.serversSummary || null,
@@ -2884,13 +3095,14 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         udpMode: cfg.udp_mode,
         udpSupported: Boolean(fallback.udpSupported) && cfg.udp_mode !== 'block-udp',
         tcp2udpPort: tcp2udp?.port || null,
+        protectedPorts: fallbackProtectedPorts,
         upstreamMode: String(proxy.kind || 'socks5'),
         pid: null,
         dohPid: privateDns?.dohPid || null,
-        close: () => {
+        close: async () => {
             try { tcp2udp?.close(); } catch { /* ignore */ }
             try { fallback.close(); } catch { /* ignore */ }
-            try { privateDns?.close(); } catch { /* ignore */ }
+            try { await privateDns?.close?.(); } catch { /* ignore */ }
         }
     };
 }

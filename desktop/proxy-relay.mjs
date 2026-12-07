@@ -375,12 +375,21 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
                 return;
             }
 
-            const rawUdpHost = (!upstreamBound.host || upstreamBound.host === '0.0.0.0' || upstreamBound.host === '::')
+            const rawUdpHost = (!upstreamBound.host || upstreamBound.host === '0.0.0.0' || upstreamBound.host === '::' || upstreamBound.host === '0:0:0:0:0:0:0:0')
                 ? upstream.host
                 : upstreamBound.host;
             const upstreamUdpHost = rawUdpHost === upstream.host
                 ? await hostResolver.resolve()
                 : rawUdpHost;
+            if (!upstreamUdpHost || net.isIP(upstreamUdpHost) === 0) {
+                // Fail-closed: never resolve an unproxied SOCKS5 UDP ASSOCIATE domain BND.ADDR via host OS DNS.
+                try {
+                    clientSocket.write(buildSocks5Reply(0x01));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
             const upstreamUdpPort = upstreamBound.port;
 
             localUdp = dgram.createSocket('udp4');
@@ -664,6 +673,8 @@ export async function startLocalProxyRelay(proxy, { blockUdp = false } = {}) {
                 username: next.username ?? null,
                 password: next.password ?? null
             });
+            // Reset cached TLS session ticket when switching upstreams so the new server never receives a stale ticket.
+            tlsSessionBox.session = null;
             // 连接处理器每条新连接都会读取这两个变量，所以重新绑定即可生效
             hostResolver = createCachedHostResolver(proxy.host);
             void hostResolver.resolve();
