@@ -503,7 +503,12 @@ export const TARGETS = Object.freeze({
         id: 'spotify', label: 'Spotify', sku: SKU.MEDIA, tier: 'standard',
         signupUrl: 'https://www.spotify.com/signup',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
-        // 2026-12-06 实测：邮箱字段的 name 是 username（type=email），继续按钮文案是 Next
+        // 2026-12-06 实测：邮箱字段的 name 是 username（type=email），继续按钮文案是 Next。
+        // 2026-12-07 复盘：点 Next 后 validate 接口 200 但页面不推进，当时判为「站点侧门控」——
+        // 那是在没有 effectGate 的情况下判的（只看了接口 200）。现在用效果门禁重测一次：
+        //   若报「效果=network 但页面不动」→ 确认站点侧门控；
+        //   若报 CLICK_NO_EFFECT → 说明当初是点击根本没生效，判断需要推翻。
+        effectGateClick: true,
         selectors: {
             emailInput: ['input[name="username"]', 'input[type="email"]'],
             continueButton: ['button:has-text("Next")', 'button[type="submit"]'],
