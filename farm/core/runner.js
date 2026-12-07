@@ -315,7 +315,10 @@ export async function runFarm(options = {}) {
                     await sleep(gap);
                 }
             } catch (err) {
+                // 只打 message 会把「runner is not defined」这类 ReferenceError 的
+                // 出错位置完全藏掉（2026-12-07 实测踩到，查了半天找不到源头）。
                 log?.(`  调度异常: ${err?.message || err}`);
+                if (process.env.FARM_DEBUG_JOBS) log?.(String(err?.stack || '').split('\n').slice(0, 6).join('\n'));
             }
         }
     };

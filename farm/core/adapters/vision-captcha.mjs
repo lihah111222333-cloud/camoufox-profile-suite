@@ -175,6 +175,44 @@ export function createVisionCaptcha({
             return this.askJson({ imageBase64, prompt, maxTokens: 150 });
         },
 
+        /**
+         * 九宫格选择（reCAPTCHA v2 那一类）。
+         *
+         * 设计取舍：不把整图丢给模型问「哪几格含目标」—— 实测这类模型对网格坐标容易臆测，
+         * 而且一张图 9 个判断揉在一次生成里，错一个就整题废。
+         * 改为调用方传入已切好的 9 张小图，这里只做「单格是否含目标」的二分类，
+         * 每题 9 次独立判断，可用投票压住抖动。
+         *
+         * 切图不需要图像库：Playwright 的 page.screenshot({clip}) 可以按坐标裁，
+         * 见 farm/core/grid.js 的 sliceGrid（浏览器侧裁，零依赖）。
+         *
+         * @param {object} p
+         * @param {Array<{index:number, base64:string}>} p.cells  9 张小图
+         * @param {string} p.target  要找的目标，如 "traffic light"
+         * @param {number} [p.votes=1] 每格重复判定次数，取多数
+         * @returns {Promise<{ok:boolean, picked:number[], detail:Array}>}
+         */
+        async classifyGrid({ cells, target, votes = 1 }) {
+            if (!Array.isArray(cells) || cells.length === 0) {
+                return { ok: false, picked: [], detail: [], reason: 'no-cells' };
+            }
+            const detail = [];
+            for (const cell of cells) {
+                const votesArr = [];
+                for (let v = 0; v < Math.max(1, votes); v += 1) {
+                    const r = await this.classifyCell({ imageBase64: cell.base64, target });
+                    if (r.ok) votesArr.push({ contains: Boolean(r.data?.contains), conf: Number(r.data?.confidence) || 0 });
+                }
+                const yes = votesArr.filter((x) => x.contains).length;
+                const avgConf = votesArr.length ? votesArr.reduce((a, b) => a + b.conf, 0) / votesArr.length : 0;
+                // 过半即判含目标；单次投票时就是直接采纳
+                const contains = votesArr.length > 0 && yes * 2 > votesArr.length;
+                detail.push({ index: cell.index, contains, yes, total: votesArr.length, avgConf: Number(avgConf.toFixed(3)) });
+            }
+            const picked = detail.filter((d) => d.contains).map((d) => d.index);
+            return { ok: true, picked, detail, reason: picked.length ? 'picked' : 'none-matched' };
+        },
+
         /** 点选/滑块：用 grounding-dino 返回坐标（开放词表，prompt 用英文句号分隔） */
         async locate({ imageBase64, prompt, conf = 0.25, model = 'grounding-dino' }) {
             const body = { model, prompt, conf, image_base64: imageBase64 };

@@ -266,7 +266,17 @@ export class FlowRunner {
                     const gateRes = await this.clickWithEffectGate(step.to, step);
                     // 业务回执判定：effectGate 已经看到 effect=network，但那只说明「发了请求」，
                     // 不说明「请求被受理」。这里用同一套排除挑战类 URL 的口径补判一次。
+                    //
+                    // 关键细节：observe() 在「发出请求」那一刻就提前返回了（netCount>0），
+                    // 此时响应还没回来，effPosts 必然是空的。所以判定前必须留一个响应窗口，
+                    // 否则永远得到「未见业务提交回执（无）」——这正是 2026-12-07 实测踩到的现象。
                     if (step.requireSignupPost) {
+                        const waitReceipt = Number(step.receiptWaitMs || 5000);
+                        const t0 = Date.now();
+                        while (Date.now() - t0 < waitReceipt) {
+                            if ((this.vars.lastEffectPosts || []).length > 0) break;
+                            await this.page.waitForTimeout(120);
+                        }
                         const posts = this.vars.lastEffectPosts || [];
                         const ok = posts.some((p) => p.status >= 200 && p.status < 300
                             && !/arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i.test(String(p.url)));
