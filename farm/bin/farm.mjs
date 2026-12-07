@@ -246,6 +246,20 @@ async function cmdLogin(args) {
     }
 }
 
+/** 视觉挑战识别：有 key 就启用（领导部署的 tp4 模型），否则不注入让 flow 直接走人工 */
+async function buildVision(args) {
+    const visionKey = args['vision-key'] || process.env.TP4_VISION_KEY;
+    const qwenKey = args['qwen-key'] || process.env.TP4_QWEN_KEY;
+    if (!visionKey || !qwenKey) return undefined;
+    const { createVisionCaptcha } = await import('../core/adapters/vision-captcha.mjs');
+    return createVisionCaptcha({
+        visionUrl: args['vision-url'] || process.env.TP4_VISION_URL,
+        qwenUrl: args['qwen-url'] || process.env.TP4_QWEN_URL,
+        visionKey, qwenKey,
+        log: (m) => console.log(m),
+    });
+}
+
 /** 热接管控制器：只在显式 --handoff 时启用（默认关，避免无人值守时白等 5 分钟） */
 async function buildHandoff(args) {
     const on = args.handoff === true || args.handoff === 'true' || process.env.FARM_HANDOFF === '1';
@@ -318,6 +332,7 @@ async function cmdRun(args) {
             : undefined,
         mailbox: await buildMailboxPool(args, (m) => console.log(m)),
         handoff: await buildHandoff(args),
+        vision: await buildVision(args),
         dryRun: Boolean(args['dry-run']),
         resume: Boolean(args.resume),
         ledgerPath: args.ledger,

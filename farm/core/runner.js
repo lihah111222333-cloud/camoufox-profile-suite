@@ -162,6 +162,8 @@ async function runJob({ job, options, ledger, log }) {
                 sms: options.sms,
                 mailbox: options.mailbox,
                 handoff: options.handoff,
+                // 视觉模型：只用于「看得见的那一类」挑战；PoW/行为型由 flow 内部短路转人工
+                vision: options.vision,
                 captcha: options.captcha,
                 captchaPolicy: options.captchaPolicy,
                 human,
