@@ -394,6 +394,14 @@ async function resolveEgress(args) {
     const { createTunnelRegistry } = await import('../core/tunnels.js');
     const reg = createTunnelRegistry({ log: (m) => console.log(m) });
     const r = reg.resolve(group);
+    // 组级健康门禁：最近一次探活是 DEAD 就直接拒绝，别让浏览器去打一条死隧道。
+    // 表现上「隧道死」和「站点挂」都长成「页面打不开」，不拦住会白跑一整轮。
+    const row = reg.list().find((x) => x.name === group);
+    if (row?.probeState === 'DEAD') {
+        const alt = reg.pickHealthy();
+        throw new Error(`隧道组 ${group} 最近一次探活为 DEAD（${row.probeAt || '?'}）`
+            + (alt ? `，可直接改用 ${alt}` : '，先跑 farm tunnel health 复查'));
+    }
     const cool = reg.cooldownMs(group);
     const minCool = Number(args['min-cooldown-ms'] || 0);
     if (cool != null && minCool > 0 && cool < minCool) {
@@ -455,12 +463,26 @@ async function cmdTunnel(args) {
     if (sub === 'list') {
         const rows = reg.list();
         if (!rows.length) { console.log('（还没有任何隧道组）'); return 0; }
-        console.log('组名'.padEnd(14) + '国别'.padEnd(8) + '账号'.padEnd(6) + '上次使用'.padEnd(22) + '备注');
+        console.log('组名'.padEnd(14) + '国别'.padEnd(6) + '健康'.padEnd(12) + '出口'.padEnd(17) + '账号'.padEnd(5) + '备注');
         for (const r of rows) {
-            console.log(String(r.name).padEnd(14) + String(r.country || '-').padEnd(8)
-                + String(r.accounts).padEnd(6) + String(r.lastUsedAt || '-').padEnd(22) + r.note);
+            console.log(String(r.name).padEnd(14) + String(r.country || '-').padEnd(6)
+                + String(r.probeState || '未探').padEnd(12) + String(r.exitIp || '-').padEnd(17)
+                + String(r.accounts).padEnd(5) + r.note);
         }
         return 0;
+    }
+    if (sub === 'health') {
+        // 批量探活：8 条组并行 4 路，约 20 秒出全量结论。
+        // 不探活就 run 的代价更大 —— 隧道死了会表现成「打不开网站」，容易误判成站点问题。
+        console.log('探活中…');
+        const res = await reg.probeAll({ concurrency: Number(args.concurrency || 4), timeoutMs: Number(args['probe-timeout-ms'] || 15000) });
+        for (const r of res) {
+            const tag = r.state === 'ALIVE' ? 'ALIVE' : r.state;
+            console.log(tag.padEnd(12) + String(r.group).padEnd(14) + String(r.ip || '-').padEnd(17) + (r.org || r.error || ''));
+        }
+        const dead = res.filter((r) => r.state !== 'ALIVE');
+        console.log('\n可用 ' + (res.length - dead.length) + '/' + res.length + (dead.length ? '，异常: ' + dead.map((d) => d.group + '(' + d.state + ')').join(' ') : ''));
+        return dead.length === res.length ? 1 : 0;
     }
     if (sub === 'set') {
         const group = args._[2];

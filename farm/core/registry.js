@@ -114,6 +114,10 @@ export const SELECTORS = Object.freeze({
         '[data-testid*="confirm-email" i]'
     ],
     // outlook「Add some details」页（2026-12-07 dump）：月/日/国家都是 button 触发的自定义下拉
+    // outlook「Add your name」页（2026-12-07 dump）：生日页之后还有一步填姓名
+    firstNameInput: ['#firstNameInput', 'input[name="firstName"]', 'input[autocomplete="given-name"]'],
+    lastNameInput: ['#lastNameInput', 'input[name="lastName"]', 'input[autocomplete="family-name"]'],
+    marketingOptIn: ['#marketingOptIn', 'input[type="checkbox"][name*="marketing" i]'],
     birthMonthDropdown: ['#BirthMonthDropdown', '[aria-label="Birth month"]'],
     birthDayDropdown: ['#BirthDayDropdown', '[aria-label="Birth day"]'],
     birthYearInput: ['input#floatingLabelInput19', 'input[type="number"][aria-label*="Year" i]', 'input[type="number"]'],
@@ -270,7 +274,12 @@ const EMAIL_VERIFY_FIRST_SIGNUP = [
     { kind: 'pickOption', open: 'birthDayDropdown', index: 12, optional: true, settleMs: 600 },
     { kind: 'fill', to: 'birthYearInput', value: '$birthYear', optional: true },
     { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 4000 },
-    { kind: 'waitVisible', ready: [{ key: 'passwordInput' }, { key: 'birthYearInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 30000 },
+    // 生日页之后是「Add your name」：First name / Last name / 营销勾选（默认不勾）
+    { kind: 'waitVisible', ready: [{ key: 'firstNameInput' }, { key: 'passwordInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 30000 },
+    { kind: 'fill', to: 'firstNameInput', value: '$firstName', optional: true },
+    { kind: 'fill', to: 'lastNameInput', value: '$lastName', optional: true },
+    { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 4000 },
+    { kind: 'waitVisible', ready: [{ key: 'passwordInput' }, { key: 'firstNameInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 30000 },
     { kind: 'fill', to: 'passwordInput', value: '$password' },
     { kind: 'click', to: 'continueButton', timeout: 10000 }
 ];

@@ -54,6 +54,10 @@ export function createTunnelRegistry({ file = DEFAULT_FILE, log = () => {} } = {
                 createdAt: g.createdAt || null,
                 lastUsedAt: g.lastUsedAt || null,
                 accounts: g.accounts || 0,
+                // 探活结论：ALIVE / DEAD / PROBE_ERROR / undefined（从未探过）
+                probeState: g.lastProbe?.state || null,
+                probeAt: g.lastProbe?.at || null,
+                exitIp: g.lastProbe?.ip || null,
             }));
         },
 
@@ -105,6 +109,79 @@ export function createTunnelRegistry({ file = DEFAULT_FILE, log = () => {} } = {
             g.accounts = Number(g.accounts || 0) + addAccounts;
             fs.writeFileSync(abs, JSON.stringify(data, null, 2) + '\n');
             return g;
+        },
+
+        /**
+         * 探活单个组：走它自己的 socks5 拉一次 ipinfo，返回 ALIVE/DEAD/PROBE_ERROR。
+         *
+         * 为什么必须做：2026-12-07 实测，8 条登记时全 ALIVE 的越南隧道，
+         * 用 1 小时后 2 条开始返回 NS_ERROR_CONNECTION_REFUSED。
+         * 不探活就直接跑，表现为「浏览器打开网站失败」，看起来像站点问题，
+         * 实际是隧道死了 —— 排查方向会完全跑偏。
+         *
+         * 三态区分沿用隧道池纪律：只有明确的连接失败才算 DEAD，
+         * 探针自身装配错误记 PROBE_ERROR，不当成设备死亡。
+         */
+        async probe(group, { timeoutMs = 15000 } = {}) {
+            const r = this.resolve(group);
+            const { execFile } = await import('node:child_process');
+            const host = r.proxy.replace(/^socks5:\/\//i, '');
+            return new Promise((resolve) => {
+                execFile('curl', ['-s', '-m', String(Math.ceil(timeoutMs / 1000)), '--socks5-hostname', host, 'https://ipinfo.io/json'],
+                    { timeout: timeoutMs + 5000 }, (err, stdout) => {
+                        if (err && !stdout) {
+                            const msg = String(err.message || err);
+                            const dead = /refused|reset|timeout|timed out|could not resolve|exit code (6|7|28|52|56)/i.test(msg);
+                            return resolve({ group, state: dead ? 'DEAD' : 'PROBE_ERROR', error: msg.slice(0, 90) });
+                        }
+                        try {
+                            const j = JSON.parse(stdout);
+                            this.markProbe(group, { state: 'ALIVE', ip: j.ip, country: j.country, org: (j.org || '').slice(0, 40) });
+                            return resolve({ group, state: 'ALIVE', ip: j.ip, country: j.country, org: (j.org || '').slice(0, 40) });
+                        } catch {
+                            return resolve({ group, state: 'PROBE_ERROR', error: 'unparseable ipinfo output' });
+                        }
+                    });
+            });
+        },
+
+        /** 探活全部组（并行）；DEAD 的写进 lastProbe 供下次选组时跳过 */
+        async probeAll({ concurrency = 4, timeoutMs = 15000 } = {}) {
+            const names = this.list().map((x) => x.name);
+            const out = [];
+            let i = 0;
+            const worker = async () => {
+                while (i < names.length) {
+                    const name = names[i++];
+                    const r = await this.probe(name, { timeoutMs }).catch((e) => ({ group: name, state: 'PROBE_ERROR', error: String(e?.message || e).slice(0, 80) }));
+                    if (r.state === 'DEAD') this.markProbe(name, { state: 'DEAD', error: r.error });
+                    out.push(r);
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(concurrency, names.length) }, worker));
+            return out;
+        },
+
+        /** 记录一次探活结果 */
+        markProbe(group, { state, ip = null, country = null, org = null, error = null }) {
+            const data = load();
+            const g = data.groups[group];
+            if (!g) return null;
+            g.lastProbe = { state, ip, country, org, error, at: new Date().toISOString() };
+            fs.writeFileSync(abs, JSON.stringify(data, null, 2) + '\n');
+            return g.lastProbe;
+        },
+
+        /** 挑一个当前健康的组（lastProbe 为 ALIVE 或从未探过），供 run 自动降级用 */
+        pickHealthy() {
+            const rows = this.list();
+            // 只跳过明确的 DEAD。PROBE_ERROR 是探针自身异常（超时/装配/解析），
+            // 按隧道池纪律「代码异常一律保留」，不能被当成设备死亡而排除。
+            const alive = rows.filter((x) => {
+                const g = load().groups[x.name];
+                return !g?.lastProbe || g.lastProbe.state !== 'DEAD';
+            });
+            return alive.length ? alive[0].name : null;
         },
 
         /** 最近一次使用距今多少毫秒（没有记录返回 null）—— 冷却判据用 */

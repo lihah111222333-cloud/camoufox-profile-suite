@@ -90,6 +90,8 @@ export class FlowRunner {
             code: '',
             // identity 里已经有 dob / country（identity.js:128-140），但之前没暴露成模板变量，
             // 导致生日页、国家选择这类步骤无法用 $birthYear 之类的占位符，只能硬编码。
+            firstName: identity.firstName || '',
+            lastName: identity.lastName || '',
             birthYear: identity.dob?.year ?? '',
             birthMonth: identity.dob?.month ?? '',
             birthDay: identity.dob?.day ?? '',
@@ -1113,16 +1115,40 @@ export class FlowRunner {
     }
 
     /** 失败时附带的现场快照：只看错误名永远不知道页面停在哪一步 */
+    /**
+     * 超时现场的自动取证。
+     * 2026-12-07 教训：outlook 在「生日页点 Next」之后反复超时，
+     * 但每次都要另写诊断脚本才知道下一页长什么样，而诊断脚本又常被隧道抖动打断。
+     * 所以把「超时那一刻的页面结构」直接塞进错误信息 —— 一次失败就带回够用的证据。
+     * 只输出可见元素，并限制条目数，避免日志爆量。
+     */
     async debugSnapshot() {
-        if (!process.env.FARM_DEBUG_FILL) return '';
         try {
-            const s = await this.page.evaluate(() => ({
-                url: location.href,
-                title: document.title,
-                body: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 200),
-            }));
+            const s = await this.page.evaluate(() => {
+                const vis = (el) => {
+                    const r = el.getBoundingClientRect();
+                    if (!(r.width > 2 && r.height > 2)) return false;
+                    if (el.getAttribute('aria-hidden') === 'true') return false;
+                    if (el.getAttribute('tabindex') === '-1') return false;
+                    return true;
+                };
+                const inputs = [...document.querySelectorAll('input,textarea')].filter(vis)
+                    .map((el) => `${el.type || 'text'}#${el.id || el.name || '?'}`).slice(0, 8);
+                const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(vis)
+                    .map((el) => (el.innerText || el.getAttribute('aria-label') || el.id || '').trim()).filter(Boolean).slice(0, 8);
+                const alerts = [...document.querySelectorAll('[role="alert"],[aria-invalid="true"]')]
+                    .map((n) => (n.innerText || '').trim()).filter(Boolean).slice(0, 2);
+                return {
+                    url: location.href,
+                    title: document.title,
+                    inputs, buttons, alerts,
+                    body: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 160),
+                };
+            });
             this.log('[debugSnapshot] ' + JSON.stringify(s));
-            return `\n  现场: url=${s.url} title=${s.title} body=${s.body.slice(0, 120)}`;
+            return `\n  现场: url=${s.url} title="${s.title}" inputs=${JSON.stringify(s.inputs)} buttons=${JSON.stringify(s.buttons)}`
+                + (s.alerts.length ? ` alerts=${JSON.stringify(s.alerts)}` : '')
+                + ` body="${s.body.slice(0, 100)}"`;
         } catch { return ''; }
     }
 
