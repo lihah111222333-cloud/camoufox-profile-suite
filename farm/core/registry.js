@@ -60,7 +60,20 @@ export const SELECTORS = Object.freeze({
         'button[aria-label*="dismiss" i]',
         '[role="dialog"] button:has-text("Accept")'
     ],
-    submitButton: ['button[type="submit"]', '[data-testid*="submit" i]', 'button:has-text("Sign up")', 'button:has-text("Sign up for free")', 'button:has-text("Create account")', 'button:has-text("Continue")', 'button:has-text("注册")'],
+    // 现代站点常把按钮画成 div[role="button"]：notion 实测 10 个可交互元素里 0 个是 <button>，
+    // 只匹配 <button> 会让整类站点误报 SELECTOR_MISS。语义按钮排在前，div 伪装按钮作为兜底。
+    submitButton: [
+        'button[type="submit"]',
+        '[data-testid*="submit" i]',
+        '[role="button"]:has-text("Create account")',
+        'button:has-text("Sign up")',
+        'button:has-text("Sign up for free")',
+        'button:has-text("Create account")',
+        '[role="button"]:has-text("Sign up")',
+        '[role="button"]:has-text("Continue")',
+        'button:has-text("Continue")',
+        'button:has-text("注册")'
+    ],
     phoneInput: ['input[type="tel"]', 'input[name="phone"]', 'input[name="mobile"]', 'input[autocomplete="tel"]'],
     codeInput: ['input[autocomplete="one-time-code"]', 'input[name="code"]', 'input[name="otp"]', '[data-testid*="verification-code" i]'],
     emailCodeInput: ['input[autocomplete="one-time-code"]', 'input[name="emailCode"]', '[data-testid*="email-code" i] input'],
@@ -340,8 +353,24 @@ export const TARGETS = Object.freeze({
         // 2026-12-07 实测：email+password 同屏（不分步），但推进按钮文案是 "Continue" 不是 "Sign up"，
         // 全局 submitButton 池匹配不到 → 报 SELECTOR_MISS。
         selectors: {
-            submitButton: ['button:has-text("Continue")', 'button:has-text("Sign up")', 'button[type="submit"]']
+            // 2026-12-07 dump 实测：推进控件是 <div role="button">Continue</div>，
+            // 不是 <button>。只用 button:has-text() 永远匹配不到（页面共 10 个可交互元素，无一是 button）。
+            submitButton: [
+                '[role="button"]:has-text("Continue")',
+                'div:text-is("Continue")',
+                'button:has-text("Continue")',
+                'button:has-text("Sign up")',
+                'button[type="submit"]'
+            ]
         },
+        // farm login 用：登录页同样是 div 伪装按钮，密码框在填完邮箱后才渲染
+        loginUrl: 'https://www.notion.so/login',
+        loginSelectors: {
+            emailInput: ['input[type="email"]'],
+            passwordInput: ['input[type="password"]'],
+            submitButton: ['[role="button"]:has-text("Continue")', 'div:text-is("Continue")', 'button:has-text("Continue")']
+        },
+        successUrlPatterns: ['/workspace', 'notion.so/'],
         flow: EMAIL_SIGNUP
     }),
     figma: def({
