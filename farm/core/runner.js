@@ -9,6 +9,7 @@
  */
 
 import path from 'node:path';
+import { appendFileSync, mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { Ledger } from './ledger.js';
 import { FlowRunner, FarmError, FAILURE, classifyError } from './flow.js';
@@ -174,6 +175,27 @@ async function runJob({ job, options, ledger, log }) {
         await runner.run();
         record.status = 'success';
         log?.(`[${profileId}] 成功`);
+        // 账号必须落盘：密码是 generateIdentity 按 profileId 派生出来的，
+        // 只留在账本里等于"能复现但没人记得"，规则一改账号就废。
+        try {
+            const dir = path.join(process.cwd(), 'accounts');
+            mkdirSync(dir, { recursive: true });
+            const account = {
+                ts: new Date().toISOString(),
+                target: target.id,
+                email: identity.email,
+                password: identity.password,
+                fullName: identity.fullName,
+                country: job.country,
+                profileId,
+                twoFactor: null,          // farm 目前没有 2FA 步骤，字段留位便于后续对齐
+                exitProxy: proxy ? String(proxy).replace(/:[^:@/]+@/, ':***@') : '(直连)',
+            };
+            appendFileSync(path.join(dir, `${target.id}.jsonl`), JSON.stringify(account) + '\n');
+            log?.(`[${profileId}] 账号已写入 accounts/${target.id}.jsonl`);
+        } catch (e) {
+            log?.(`[${profileId}] 账号落盘失败: ${e?.message || e}`);
+        }
         if (mailboxLease) options.mailbox.commit?.({ leaseId: mailboxLease.leaseId, target: target.id, status: 'bound' });
     } catch (err) {
         record.status = 'failed';
