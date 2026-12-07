@@ -84,6 +84,14 @@ export const SELECTORS = Object.freeze({
         'iframe[src*="recaptcha"]', 'iframe[src*="hcaptcha"]', 'iframe[src*="turnstile"]',
         // Arkose FunCaptcha（figma 用这家）：提交后才注入，src 与环境域名都可能出现 arkose
         'iframe[src*="arkose"]', 'iframe[src*="funcaptcha"]', '#arkose', '[data-arkose]',
+        // Friendly Captcha（digitalocean 实测）：widget 是 div.frc-captcha，
+        // 后端域名形如 <hash>.<site>/fc/gt2/…，并配套 /pows/* 工作量证明接口
+        'div.frc-captcha', '.frc-captcha', 'iframe[src*="friendlycaptcha"]', 'iframe[src*="/fc/gt2/"]',
+        // Friendly Captcha 的 enforcement 页实际 iframe 形如
+        // https://eb15f.digitalocean.com/v2/4.9.0/enforcement.<hash>（不含 fc/gt2 字样），
+        // 只按域名/路径匹配会漏 —— 实测 60 秒内 "Checking for bots…" 之后停在
+        // "please complete this security check"，PoW 未过，必须人工。
+        'iframe[src*="enforcement"]', 'iframe[src*="/v2/4."]',
         '.cf-turnstile', '[data-sitekey]'
     ],
     successMarker: ['[data-testid*="user-menu" i]', '[data-testid*="account" i]', 'a[href*="/account"]', 'a[href*="/settings"]', '[aria-label*="profile" i]']
@@ -422,6 +430,14 @@ export const TARGETS = Object.freeze({
         id: 'digitalocean', label: 'DigitalOcean', sku: SKU.CLOUD, tier: 'standard',
         signupUrl: 'https://cloud.digitalocean.com/registrations/new',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        // 2026-12-07 实测提交后：POST /graphql/public/register 200 +
+        // POST /api/v1/registrations/email 302，然后整页跳到
+        //   /security/registrations  正文 "In order to keep DigitalOcean bot-free,
+        //   please complete this security check"
+        // 回执里出现 eb15f.digitalocean.com/fc/gt2/public_key/… 与 /pows/split|check|started
+        // → 这是 Friendly Captcha（含 PoW 工作量证明），第三种挑战类型（前两种是 Arkose / Turnstile）。
+        // 所以「提交成功但收不到信」的根因是挑战未过、账号未激活，不是邮件投递问题。
+        captcha: 'friendly-captcha',
         // 2026-12-07 子 agent 只读补采：首屏只有 TOS checkbox + 三个 SSO 按钮，
         // 勾 TOS 并点 "Sign Up with Email" 后 URL 才切到 /registrations/email，
         // 那时才出现三个带 data-testid 的字段。
