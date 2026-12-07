@@ -96,6 +96,7 @@ export function createWorkerMailboxReader({ baseUrl, secret, pollMs = DEFAULT_PO
                         log(`[mailbox] ${address} 命中验证码 ${hit.code}（subject=${item?.subject || ''} ts=${item?.ts}）`);
                         return {
                             code: hit.code,
+                            codes: Array.isArray(item?.codes) ? item.codes : [],
                             messageId: `${address}:${item?.ts}`,
                             receivedAt: Number(item?.ts || Date.now()),
                             subject: item?.subject || '',

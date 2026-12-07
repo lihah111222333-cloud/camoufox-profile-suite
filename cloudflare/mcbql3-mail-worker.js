@@ -165,19 +165,55 @@ function codesFromText(text) {
   return found;
 }
 
-/** 按可信度排序：正文 plain > 正文 html > 标题 */
-function rankCodes({ plainText, htmlText, subject }) {
-  const out = [];
-  const push = (arr) => { for (const c of arr) if (!out.includes(c)) out.push(c); };
-  push(codesFromText(plainText));
-  push(codesFromText(htmlText));
-  push(codesFromText(subject));
-  return out;
+const CODE_CONTEXT_RE = /(code|passcode|otp|one[- ]?time|verification|verify|security code|验证码|校验码|确认码|动态码|激活码)/i;
+
+/** 该码在文本里的最佳上下文是否带「验证码」类关键词 */
+function contextScore(text, code) {
+  const hay = String(text || '');
+  let idx = -1;
+  while ((idx = hay.indexOf(code, idx + 1)) !== -1) {
+    const ctx = hay.slice(Math.max(0, idx - 100), idx + code.length + 100);
+    if (CODE_CONTEXT_RE.test(ctx)) return 1;
+  }
+  return 0;
+}
+
+/**
+ * 排序：先看「上下文有没有验证码关键词」，再看来源权重（正文 plain 3 > html 2 > 标题 1），
+ * 同分按出现顺序。只按来源排序会在「码放标题、正文另有 6 位数字」的邮件上取错。
+ */
+function rankCodes(mail) {
+  return rankCodesDetailed(mail).map((r) => r.code);
+}
+
+/** 带来源与打分的候选表，供下游排查「为什么取了这个码」 */
+function rankCodesDetailed(mail) {
+  const sources = [
+    { name: 'plain', text: mail.plainText, weight: 3 },
+    { name: 'html', text: mail.htmlText, weight: 2 },
+    { name: 'subject', text: mail.subject, weight: 1 },
+  ];
+  const seen = new Map();
+  const rows = [];
+  for (const s of sources) {
+    for (const c of codesFromText(s.text)) {
+      if (!seen.has(c)) {
+        const row = { code: c, score: 0, source: s.name, order: rows.length };
+        seen.set(c, row);
+        rows.push(row);
+      }
+      const row = seen.get(c);
+      row.score = Math.max(row.score, contextScore(s.text, c) * 10 + s.weight);
+    }
+  }
+  rows.sort((a, b) => b.score - a.score || a.order - b.order);
+  return rows;
 }
 
 export {
   b64ToText, decodeQuotedPrintable, decodeRfc2047,
-  splitHeaders, headerValue, htmlToText, extractMail, codesFromText, rankCodes,
+  splitHeaders, headerValue, htmlToText, extractMail, codesFromText,
+  rankCodes, rankCodesDetailed, contextScore,
 };
 
 export default {
@@ -188,7 +224,8 @@ export default {
       const raw = await new Response(message.raw).text();
       const mail = extractMail(raw);
       const subject = mail.subject || message.headers.get('subject') || '';
-      const codes = rankCodes(mail);
+      const codeDetails = rankCodesDetailed(mail);
+      const codes = codeDetails.map((r) => r.code);
       const ts = Date.now();
 
       const record = {
@@ -197,6 +234,7 @@ export default {
         from,
         subject,
         codes,
+        codeDetails,
         plain: mail.plainText.slice(0, 6000),
         html: mail.htmlText.slice(0, 6000),
         text: (mail.plainText + '\n' + mail.htmlText).trim().slice(0, 8000),

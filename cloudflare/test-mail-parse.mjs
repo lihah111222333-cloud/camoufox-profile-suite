@@ -55,6 +55,17 @@ check('subject RFC2047 解码为 哈哈', mail.subject === '哈哈', JSON.string
 check('plain 段 base64 已解码', mail.plainText.includes('123321'), JSON.stringify(mail.plainText.slice(0, 40)));
 check('html 段去标签后含中文', mail.htmlText.includes('东方购购中心'), JSON.stringify(mail.htmlText.slice(0, 60)));
 
+// 上下文加权用例：码放标题时，标题里的码要压过正文里的无关 6 位数字
+check('标题带关键词的码优先于正文无关数字',
+  rankCodes({ plainText: 'order 123456 shipped', htmlText: '', subject: 'Your verification code is 451251' })[0] === '451251',
+  JSON.stringify(rankCodes({ plainText: 'order 123456 shipped', htmlText: '', subject: 'Your verification code is 451251' })));
+check('正文带关键词的码优先于标题数字',
+  rankCodes({ plainText: 'Your code is 222222 thanks', htmlText: '', subject: 'Security alert 111111' })[0] === '222222',
+  JSON.stringify(rankCodes({ plainText: 'Your code is 222222 thanks', htmlText: '', subject: 'Security alert 111111' })));
+check('都无关键词时正文优先于标题',
+  rankCodes({ plainText: 'blah 222222 blah', htmlText: '', subject: 'note 111111' })[0] === '222222',
+  JSON.stringify(rankCodes({ plainText: 'blah 222222 blah', htmlText: '', subject: 'note 111111' })));
+
 // 边界用例
 check('header 里的 6 位数字不参与提取', codesFromText('From: a@123456.com\nhello').length === 0, JSON.stringify(codesFromText('From: a@123456.com\nhello')));
 check('正文里的 6 位数字能提取', codesFromText('your code is 654321 now').includes('654321'), '');
