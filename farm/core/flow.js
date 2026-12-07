@@ -496,6 +496,23 @@ export class FlowRunner {
             return buf ? buf.toString('base64') : null;
         };
 
+        // ① 先把题目渲染出来：Arkose 这类需要先点 Start puzzle，否则截到的是空壳。
+        //    实测症状：5 次采样 click_direction 全空，但 confidence 却是 0.99。
+        const startBtn = await this.find('captchaStart', { timeout: 2500 }).catch(() => null);
+        if (startBtn) {
+            this.log('[vision] 命中 Start puzzle，先点开题目');
+            await this.clickEl(startBtn.el).catch(() => {});
+            // ② 不用固定 sleep，等「页面出现尺寸非 0 的新内容」作为渲染判据
+            await this.page.waitForFunction(() => {
+                const cands = [...document.querySelectorAll('iframe, canvas, svg, [class*="puzzle" i], [class*="challenge" i]')];
+                return cands.some((el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 80 && r.height > 80;
+                });
+            }, { timeout: 15000 }).catch(() => {});
+            await this.page.waitForTimeout(800);
+        }
+
         const container = await this.find('captchaFrames', { timeout: 2000 }).catch(() => null);
         const base64 = await shot(container?.el || this.page);
         if (!base64) { this.log('[vision] 截图失败，转人工'); return false; }

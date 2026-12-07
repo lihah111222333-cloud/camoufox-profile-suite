@@ -83,6 +83,14 @@ export const SELECTORS = Object.freeze({
     captchaArrowLeft: ['button[aria-label*="left" i]', '[class*="left" i][role="button"]', 'button:has-text("←")'],
     captchaArrowRight: ['button[aria-label*="right" i]', '[class*="right" i][role="button"]', 'button:has-text("→")'],
     captchaSubmit: ['button:has-text("Submit")', 'button:has-text("Verify")', '[class*="submit" i] button'],
+    // Arkose 的题目是点了这个才渲染的：不点它直接截图，模型看到的是空壳
+    // （实测 agree=0/5 但 conf=0.99 的矛盾就出在这里）
+    captchaStart: [
+        'button:has-text("Start puzzle")',
+        'button:has-text("Start")',
+        '[class*="start" i][role="button"]',
+        '[data-testid*="start" i]'
+    ],
     emailCodeInput: ['input[autocomplete="one-time-code"]', 'input[name="emailCode"]', '[data-testid*="email-code" i] input'],
     captchaFrames: [
         'iframe[src*="recaptcha"]', 'iframe[src*="hcaptcha"]', 'iframe[src*="turnstile"]',
