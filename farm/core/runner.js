@@ -164,6 +164,9 @@ async function runJob({ job, options, ledger, log }) {
                 handoff: options.handoff,
                 // 视觉模型：只用于「看得见的那一类」挑战；PoW/行为型由 flow 内部短路转人工
                 vision: options.vision,
+                // 远端带来的另一套邮箱池（IMAP/HTTP 通道），与本地的 adapters/mailbox-pool 并存：
+                // 本地那套走 Cloudflare Worker+KV，这套走 IMAP/HTTP 自助邮箱，按需注入
+                emailPool: options.emailPool,
                 captcha: options.captcha,
                 captchaPolicy: options.captchaPolicy,
                 human,
@@ -254,6 +257,8 @@ export async function runFarm(options = {}) {
         requireProxy = process.env.FARM_REQUIRE_PROXY === '1',
         emailDomain = process.env.FARM_EMAIL_DOMAIN || 'example.com',
         proxyPool = null,
+        emailPool = null,
+        emailPoolPath = process.env.FARM_EMAIL_POOL_PATH || null,
         dryRun = false,
         resume = false,
         signal

@@ -10,8 +10,72 @@
  *   node farm/bin/farm.mjs run --targets mexc --count 2 --countries US,GB --concurrency 2
  */
 
+import fs from 'node:fs';
 import { listTargets, listSkus } from '../core/registry.js';
 import { runFarm, buildPlan, validateTargets } from '../core/runner.js';
+import { EmailPool } from '../core/email-pool.js';
+import { ProxyPool } from '../core/proxy-pool.js';
+
+function loadProxyList(args) {
+    const proxies = [];
+    const fromArg = list(args.proxy);
+    if (fromArg) proxies.push(...fromArg);
+    const fromEnv = list(process.env.FARM_PROXIES);
+    if (fromEnv) proxies.push(...fromEnv);
+    const proxyFile = args['proxy-file'] || process.env.FARM_PROXY_FILE;
+    if (proxyFile) {
+        const raw = fs.readFileSync(proxyFile, 'utf8');
+        for (const line of raw.split(/\r?\n/)) {
+            const t = line.trim();
+            if (t && !t.startsWith('#')) proxies.push(t);
+        }
+    }
+    return proxies.length ? [...new Set(proxies)] : null;
+}
+
+function cmdPoolImport(args) {
+    const file = args.file || args._[1];
+    if (!file) {
+        console.error('❌ 请指定导入文件：node farm/bin/farm.mjs pool-import --file accounts/netd-gmail.jsonl');
+        return 1;
+    }
+    const pool = new EmailPool(args['email-pool'] || process.env.FARM_EMAIL_POOL_PATH || undefined);
+    const res = pool.importFromFile(file);
+    console.log(JSON.stringify({ ...res, pool: pool.stats() }, null, 2));
+    return 0;
+}
+
+function cmdPoolStatus(args) {
+    const pool = new EmailPool(args['email-pool'] || process.env.FARM_EMAIL_POOL_PATH || undefined);
+    const st = pool.stats();
+    console.log(JSON.stringify({
+        ...st,
+        accounts: pool.list().map((a) => ({
+            email: a.email,
+            provider: a.provider,
+            country: a.country,
+            status: a.status,
+            hasState: Boolean(a.storageStatePath),
+            usedBy: a.usedBy
+        }))
+    }, null, 2));
+}
+
+async function cmdCheckProxies(args) {
+    const proxies = loadProxyList(args);
+    if (!proxies || proxies.length === 0) {
+        console.error('❌ 请通过 --proxy / --proxy-file / FARM_PROXIES 提供出口列表');
+        return 1;
+    }
+    const pool = new ProxyPool({
+        proxies,
+        minHealthy: Number(args['min-healthy'] || 3),
+        log: (m) => console.log(m)
+    });
+    const stats = await pool.checkAll({ concurrency: Number(args.concurrency || 4) });
+    console.log(JSON.stringify(stats, null, 2));
+    return stats.healthy > 0 ? 0 : 1;
+}
 
 function parseArgs(argv) {
     const out = { _: [] };
@@ -367,6 +431,9 @@ try {
     else if (cmd === 'run') await cmdRun(args);
     else if (cmd === 'mailbox') process.exitCode = await cmdMailbox(args);
     else if (cmd === 'login') process.exitCode = await cmdLogin(args);
+    else if (cmd === 'pool-import') process.exitCode = cmdPoolImport(args);
+    else if (cmd === 'pool-status') process.exitCode = cmdPoolStatus(args);
+    else if (cmd === 'check-proxies') process.exitCode = await cmdCheckProxies(args);
     else { console.error(`未知命令: ${cmd}`); console.error('可用: list | plan | validate | contract | probe | trace | run | mailbox'); process.exitCode = 1; }
 } catch (err) {
     console.error(`❌ ${err?.code || 'ERROR'}: ${err?.message || err}`);
