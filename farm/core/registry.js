@@ -182,6 +182,24 @@ const EMAIL_GATEWAY_SIGNUP = [
     { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
 ];
 
+// 提交后发「码/链接」并要求验证才算激活的站点（notion 型）。
+// 与 magic-link 的差别：链接里带的是 isSignup=true 的注册码；激活必须在同一次热会话里完成，
+// 否则只停在 registered（邮箱已登记），拿不到可用登录态。
+const EMAIL_CODE_SIGNUP_ACTIVATE = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    // 密码框必须是可选的：notion 是纯邮件码注册，页面那个 password 输入是
+    // aria-hidden 诱饵（find 过滤掉之后这里就会"找不到输入框"）。
+    // 有这个框就填（figma 那类要设密码的站可以复用同一模板），没有就跳过。
+    { kind: 'fill', to: 'passwordInput', value: '$password', optional: true },
+    { kind: 'check', to: 'agreeCheckbox', optional: true },
+    { kind: 'captcha', optional: true, handoff: false },
+    { kind: 'click', to: 'submitButton', requestsEmail: true, receiptWaitMs: 5000, requireSignupPost: true },
+    { kind: 'captcha', timeout: 20000, handoffRetrySubmit: 'submitButton' },
+    // linkMatch / landOn 由 target 级声明提供（RegExp 无法从模板字符串渲染）
+    { kind: 'emailLink', timeout: 150000, gotoTimeout: 60000, landTimeout: 45000 }
+];
+
 // magic-link 型：提交后站点只发「Verify your email address」链接，不发 6 位码。
 // 2026-12-07 实测 figma 属于这一类（邮件 subject=Verify your email address，正文无数字码），
 // 走 emailOtp 会一直等到超时且看不出原因。
@@ -371,6 +389,10 @@ export const TARGETS = Object.freeze({
         // 首屏那个 password 输入是 aria-hidden/tabindex=-1 的诱饵框，永远不可操作。
         // 因此 notion 走 loginMode: 'emailLink'，注册时设的密码对它无效。
         loginMode: 'emailLink',
+        // 注册即激活：提交后 notion 发 isSignup=true 的码信，链接打开直接落 /onboarding。
+        // 不接这一步的话，success 只代表"邮箱已登记"，拿不到可用登录态。
+        linkMatch: /app\.notion\.com\/loginwithemail/,
+        landOn: [{ urlPattern: '/onboarding' }, { urlPattern: '/workspace' }],
         loginUrl: 'https://www.notion.so/login',
         loginLinkMatch: /app\.notion\.com\/loginwithemail/,
         loginSelectors: {
@@ -378,7 +400,8 @@ export const TARGETS = Object.freeze({
             submitButton: ['[role="button"]:has-text("Continue")', 'div:text-is("Continue")', 'button:has-text("Continue")']
         },
         successUrlPatterns: ['/onboarding', '/workspace', 'notion.so/'],
-        flow: EMAIL_SIGNUP
+        // 注册即激活：提交 → 发 isSignup=true 的码信 → 打开链接直接落 /onboarding
+        flow: EMAIL_CODE_SIGNUP_ACTIVATE
     }),
     figma: def({
         id: 'figma', label: 'Figma', sku: SKU.SAAS, tier: 'standard',

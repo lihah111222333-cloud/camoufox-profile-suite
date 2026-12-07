@@ -830,10 +830,10 @@ export class FlowRunner {
         this.log(`[emailLink] 打开 ${res.link.slice(0, 110)}`);
         await this.page.goto(res.link, { waitUntil: 'domcontentloaded', timeout: step.gotoTimeout || 60000 });
         await this.page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
-        if (Array.isArray(step.landOn) && step.landOn.length) {
+        const landOn = step.landOn || this.target.landOn;
+        if (Array.isArray(landOn) && landOn.length) {
             await this.waitVisible({
-                ready: step.landOn,
-                abortOn: [{ key: 'loginMarker', reason: 'ASSERT_FAILED' }].filter(() => false),
+                ready: landOn,
                 timeout: step.landTimeout || 45000,
                 dismissOnStall: true,
             });
