@@ -151,6 +151,24 @@ const EMAIL_STAGED_SIGNUP_WITH_OTP = [
     { kind: 'waitVisible', ready: [{ key: 'successMarker' }], dismissOnStall: true, timeout: 45000 }
 ];
 
+// 网关分流型：首屏没有任何输入框，必须先点「Continue with email」才出邮箱框，
+// 且邮箱框的 name 是 username（canva 实测，与 spotify 相同）。
+const EMAIL_GATEWAY_SIGNUP = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'click', to: 'gatewayButton', timeout: 12000 },
+    { kind: 'waitVisible', ready: [{ key: 'emailInput' }], dismissOnStall: true, timeout: 25000 },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'click', to: 'continueButton', timeout: 10000 },
+    { kind: 'dismissOverlays', timeout: 6000, maxClicks: 2 },
+    { kind: 'waitVisible', ready: [{ key: 'passwordInput' }], dismissOnStall: true, timeout: 25000 },
+    { kind: 'fill', to: 'passwordInput', value: '$password' },
+    { kind: 'check', to: 'agreeCheckbox', optional: true },
+    { kind: 'captcha', optional: true, handoff: false },
+    { kind: 'click', to: 'submitButton', requestsEmail: true, receiptWaitMs: 5000, requireSignupPost: true },
+    { kind: 'captcha', timeout: 20000, handoffRetrySubmit: 'submitButton' },
+    { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
+];
+
 // magic-link 型：提交后站点只发「Verify your email address」链接，不发 6 位码。
 // 2026-12-07 实测 figma 属于这一类（邮件 subject=Verify your email address，正文无数字码），
 // 走 emailOtp 会一直等到超时且看不出原因。
@@ -319,6 +337,11 @@ export const TARGETS = Object.freeze({
         id: 'notion', label: 'Notion', sku: SKU.SAAS, tier: 'standard',
         signupUrl: 'https://www.notion.so/signup',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        // 2026-12-07 实测：email+password 同屏（不分步），但推进按钮文案是 "Continue" 不是 "Sign up"，
+        // 全局 submitButton 池匹配不到 → 报 SELECTOR_MISS。
+        selectors: {
+            submitButton: ['button:has-text("Continue")', 'button:has-text("Sign up")', 'button[type="submit"]']
+        },
         flow: EMAIL_SIGNUP
     }),
     figma: def({
@@ -356,9 +379,20 @@ export const TARGETS = Object.freeze({
     }),
     canva: def({
         id: 'canva', label: 'Canva', sku: SKU.SAAS, tier: 'standard',
-        signupUrl: 'https://www.canva.com/signup',
+        // 2026-12-07 实测：canva 按出口 IP 做地区重定向，/signup 会跳到 /vi_vn/signup/（越南语站），
+        // 英文选择器全部失配。强制指到 en_us 版本绕过地区重定向。
+        signupUrl: 'https://www.canva.com/en_us/signup/',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
-        flow: EMAIL_SIGNUP
+        // 2026-12-07 实测：首屏 inputs=[]，只有 "Continue with Google/Facebook/email" 三个分流按钮。
+        // 点 "Continue with email" 才出现 input[name="username"]（不是 type=email）+ "Continue"。
+        selectors: {
+            gatewayButton: ['button:has-text("Continue with email")'],
+            emailInput: ['input[name="username"]', 'input[type="email"]'],
+            continueButton: ['button:has-text("Continue")'],
+            passwordInput: ['input[type="password"]'],
+            submitButton: ['button:has-text("Sign up")', 'button:has-text("Continue")', 'button[type="submit"]']
+        },
+        flow: EMAIL_GATEWAY_SIGNUP
     }),
     github: def({
         id: 'github', label: 'GitHub', sku: SKU.SAAS, tier: 'standard',

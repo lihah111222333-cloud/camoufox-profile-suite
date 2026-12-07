@@ -124,6 +124,9 @@ async function runJob({ job, options, ledger, log }) {
         });
 
         const page = await manager.getPage();
+        // 站点按 Accept-Language 本地化时，英文选择器会在越南/日本出口下全部失配。
+        // locale 只影响 navigator.language，请求头必须单独钉。
+        try { await page.context().setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' }); } catch { /* 忽略 */ }
 
         // warmup：先访问无关页面，产生正常轨迹
         if (target.warmup?.pages > 0) {

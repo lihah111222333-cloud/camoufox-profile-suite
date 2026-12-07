@@ -104,7 +104,7 @@ async function startProbeProfile(profileId, proxy, country, extra = {}) {
     const { buildEnvSlice } = await import('../core/env-matrix.js');
     const env = buildEnvSlice({ country, profileId, index: 0 });
     const p = proxy ? String(proxy).replace(/^socks5h:\/\//i, 'socks5://') : null;
-    return createAndStartProfile(profileId, p, {
+    const mgr = await createAndStartProfile(profileId, p, {
         os: 'windows',
         geoip: false,
         locale: env.locale,
@@ -113,6 +113,14 @@ async function startProbeProfile(profileId, proxy, country, extra = {}) {
         firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
         ...extra,
     });
+    // locale 只改 navigator.language，不改 HTTP 头。实测 notion 按 Accept-Language 本地化，
+    // 越南出口下返回越南语页（title "Notion - Đăng ký"），英文选择器全部失配。
+    // 显式钉住请求头，让页面语言与选择器语言一致。
+    try {
+        const page = await mgr.getPage();
+        await page.context().setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
+    } catch { /* 不支持就跳过 */ }
+    return mgr;
 }
 
 async function cmdTrace(args) {
