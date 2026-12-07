@@ -37,18 +37,43 @@ const client = createEdgeClient({
     shellKey: env.PHONE_SHELL_KEY || ''
 });
 
-/** 经 socks5h 隧道真实取一次 ipinfo，确认设备是否承载流量（running ≠ 可用） */
+/**
+ * 经 socks5h 隧道真实取一次 ipinfo，确认设备是否承载流量（running ≠ 可用）。
+ *
+ * 三态判据（2026-12-07 外部评审采纳）：把「探针自身失败」与「目标不可用」分开，
+ * 因为首版宽泛 catch 把 require 未定义这种代码错误也判成 dead 并删除了一条健康隧道。
+ *   ALIVE       正常拿到 ip
+ *   DEAD        明确的网络/协议失败（curl 退出码 6/7/28/52/56 或 SOCKS 握手失败/超时/无响应）
+ *   PROBE_ERROR 其它一切（代码装配、JSON 解析、未知异常）→ 保留隧道、只告警
+ */
 function verifyTunnelEgress(scannerEntry, timeoutSec = 20) {
-    if (!scannerEntry || typeof scannerEntry !== 'string') return { ok: false, error: 'no scanner_entry' };
+    if (!scannerEntry || typeof scannerEntry !== 'string') {
+        return { state: 'PROBE_ERROR', error: 'no scanner_entry' };
+    }
     const proxy = scannerEntry.replace(/^socks5h:\/\//i, 'socks5h://');
     try {
         const out = execFileSync('curl', ['-s', '-m', String(timeoutSec), '-x', proxy, 'https://ipinfo.io/json'], {
             encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
         });
-        const j = JSON.parse(out);
-        return { ok: Boolean(j && j.ip), ip: j.ip, country: String(j.country || '').toUpperCase(), org: j.org };
+        if (!String(out || '').trim()) {
+            // curl 成功但空响应：属对端无数据，按协议失败处理
+            return { state: 'DEAD', error: 'empty response body' };
+        }
+        let j = null;
+        try { j = JSON.parse(out); } catch (e) {
+            return { state: 'PROBE_ERROR', error: 'unparsable body: ' + String(out).slice(0, 40) };
+        }
+        if (j && j.ip) {
+            return { state: 'ALIVE', ip: j.ip, country: String(j.country || '').toUpperCase(), org: j.org };
+        }
+        return { state: 'DEAD', error: 'no ip field in response' };
     } catch (err) {
-        return { ok: false, error: String(err?.message || err).split('\n')[0].slice(0, 80) };
+        const status = Number(err?.status ?? err?.code ?? NaN);
+        // curl 的 I/O 类退出码：6=host解析 7=连接失败 28=超时 52=空回复 56=收包失败
+        const ioCodes = new Set([6, 7, 28, 52, 56]);
+        const msg = String(err?.stderr || err?.message || err).split('\n')[0].slice(0, 80);
+        const ioLike = ioCodes.has(status) || /refused|timed out|timeout|reset|socks|handshake|no route/i.test(msg);
+        return { state: ioLike ? 'DEAD' : 'PROBE_ERROR', code: Number.isNaN(status) ? null : status, error: msg };
     }
 }
 
@@ -101,25 +126,34 @@ try {
                 const entry = await client.waitTunnelRunning(sn);
                 // 2026-12-07 实测：waitTunnelRunning 返回 running 但设备不承载流量（零会话），
                 // 必须经隧道实际拉一次数据才算可用。这里用 curl 走 socks5h 取 ipinfo。
-                const probe = verifyTunnelEgress(entry || '');
+                let probe = verifyTunnelEgress(entry || '');
+                // DEAD 需二次复核，排除单次瞬断；PROBE_ERROR 不参与删除
+                if (probe.state === 'DEAD') {
+                    await new Promise((r) => setTimeout(r, 3000));
+                    const again = verifyTunnelEgress(entry || '');
+                    if (again.state !== 'DEAD') probe = again;
+                }
                 console.log(JSON.stringify({
                     sn,
                     running: Boolean(entry),
                     scanner_entry: entry,
-                    verified: probe.ok,
+                    state: probe.state,
+                    verified: probe.state === 'ALIVE',
                     exitIp: probe.ip || null,
                     exitCountry: probe.country || null,
                     countryMatch: probe.country ? probe.country === country : null,
                     probeError: probe.error || null
                 }, null, 2));
-                if (!probe.ok) {
-                    // 哑设备（running 但无流量）不留在池里：删掉并如实报告
+                if (probe.state === 'DEAD') {
+                    // 只有确认的死设备才删；探针自身异常一律保留并告警
                     try {
                         await client.request(`/api/v1/frontend/tunnels/${encodeURIComponent(String(sn))}`, { method: 'DELETE' });
-                        console.error(`[dead] ${sn} 无流量，已删除`);
+                        console.error(`[dead] ${sn} 两次复核均无流量，已删除`);
                     } catch (err) {
                         console.error(`[dead] ${sn} 无流量，删除失败：${err?.message}`);
                     }
+                } else if (probe.state === 'PROBE_ERROR') {
+                    console.error(`[probe-error] ${sn} 探针自身异常，保留隧道待人工核对：${probe.error}`);
                 }
             }
             break;
