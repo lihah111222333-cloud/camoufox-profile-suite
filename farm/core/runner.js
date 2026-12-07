@@ -157,10 +157,16 @@ async function runJob({ job, options, ledger, log }) {
         record.failureCode = classifyError(err);
         record.error = String(err?.message || err).slice(0, 300);
         log?.(`[${profileId}] 失败 ${record.failureCode}: ${record.error}`);
-        // 失败释放租约，地址可被下一单复用；只有明确「邮箱本身不可用」才把地址判死
+        // 失败一律先释放租约（地址可复用），死亡判定交给 noteFailure 的门禁：
+        // 单次收不到码只记账；只有「读信通道正常 + 原始来信 0 + 跨≥2 目标连续≥3 次」才判死。
         if (mailboxLease) {
-            const dead = record.failureCode === 'EMAIL_CODE_REQUIRED';
-            options.mailbox.commit?.({ leaseId: mailboxLease.leaseId, target: target.id, status: dead ? 'dead' : 'released' });
+            if (record.failureCode === 'EMAIL_CODE_REQUIRED' && options.mailbox?.noteFailure) {
+                const verdict = options.mailbox.noteFailure({
+                    address: identity.email, target: target.id, evidence: err?.evidence || null,
+                });
+                log?.(`[${profileId}] 邮箱健康评估: ${verdict.reason} streak=${verdict.streak ?? '-'} targets=${(verdict.targets || []).length}${verdict.dead ? ' → dead' : ' → 保留'}`);
+            }
+            options.mailbox.commit?.({ leaseId: mailboxLease.leaseId, target: target.id, status: 'released' });
         }
     } finally {
         record.ms = Date.now() - started;

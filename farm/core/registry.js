@@ -130,6 +130,20 @@ const EMAIL_STAGED_SIGNUP = [
     { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 45000 }
 ];
 
+// 分步注册 + 邮箱验证码：提交后站点发 6 位码的那一类（figma 等）。
+// 与 EMAIL_STAGED_SIGNUP 的差别只在提交之后：
+//   · 提交那一下打 requestsEmail，记下发码时刻，emailOtp 以它作 sinceTs 下界；
+//   · 用 waitAny 分辨「弹了验证码框」还是「直接进工作区」，emailOtp 只在弹了框时执行。
+const EMAIL_STAGED_SIGNUP_WITH_OTP = [
+    ...EMAIL_STAGED_SIGNUP.slice(0, 8),
+    { kind: 'click', to: 'submitButton', requestsEmail: true },
+    { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 60000 },
+    { kind: 'emailOtp', codeTo: 'emailCodeInput', onlyIfWaitAny: 'emailCodeInput', timeout: 180000 },
+    // 有的站点填完码自动提交，按钮可有可无
+    { kind: 'click', to: 'verifyButton', optional: true, timeout: 5000 },
+    { kind: 'waitVisible', ready: [{ key: 'successMarker' }], dismissOnStall: true, timeout: 45000 }
+];
+
 export const TARGETS = Object.freeze({
     // ───────────── AI 订阅号（当前需求最大） ─────────────
     chatgpt: def({
@@ -282,9 +296,18 @@ export const TARGETS = Object.freeze({
         selectors: {
             emailInput: ['input[type="email"]', 'input[name="email"]'],
             continueButton: ['button:has-text("Continue with email")', 'a:has-text("Continue with email")', '[role="button"]:has-text("Continue with email")'],
-            passwordInput: ['input[type="password"]']
+            passwordInput: ['input[type="password"]'],
+            // 提交后 figma 发 6 位码；单框与分格两种渲染都覆盖
+            emailCodeInput: [
+                'input[autocomplete="one-time-code"]',
+                'input[name="code"]',
+                'input[inputmode="numeric"]',
+                'input[maxlength="6"]'
+            ],
+            verifyButton: ['button:has-text("Verify")', 'button:has-text("Continue")', 'button[type="submit"]'],
+            successMarker: ['a[href="/files"]', '[data-testid="profile-button"]', '[aria-label*="account" i]']
         },
-        flow: EMAIL_STAGED_SIGNUP
+        flow: EMAIL_STAGED_SIGNUP_WITH_OTP
     }),
     canva: def({
         id: 'canva', label: 'Canva', sku: SKU.SAAS, tier: 'standard',

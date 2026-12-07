@@ -165,17 +165,44 @@ function codesFromText(text) {
   return found;
 }
 
-const CODE_CONTEXT_RE = /(code|passcode|otp|one[- ]?time|verification|verify|security code|验证码|校验码|确认码|动态码|激活码)/i;
+const CODE_POS_RE = /(code|passcode|otp|one[- ]?time|verification|verify|security code|验证码|校验码|确认码|动态码|激活码)/i;
+// 负向词：紧邻这些词的数字多是订单号/工单号/金额，不是验证码
+const CODE_NEG_RE = /\b(order|invoice|ref|reference|ticket|tracking|total|amount|price|phone|zip|postal|no\.|#)\b/i;
+const SENT_END = /[.\n。！!?？]/;
 
-/** 该码在文本里的最佳上下文是否带「验证码」类关键词 */
-function contextScore(text, code) {
+/**
+ * 候选打分（0-10）。2026-12-07 外部复核：只看「100 字符内有无关键词」太粗，
+ * 必须区分「关键词在同一句且位于数字之前」「关键词在数字之后」「跨句」，
+ * 并对紧邻负向词（order/invoice/#）扣分。
+ */
+function scoreCandidate(text, code) {
   const hay = String(text || '');
+  let best = 0;
   let idx = -1;
   while ((idx = hay.indexOf(code, idx + 1)) !== -1) {
-    const ctx = hay.slice(Math.max(0, idx - 100), idx + code.length + 100);
-    if (CODE_CONTEXT_RE.test(ctx)) return 1;
+    const before = hay.slice(Math.max(0, idx - 60), idx);
+    const after = hay.slice(idx + code.length, idx + code.length + 60);
+    // 同句片段：从 before 里最后一个句末标点之后开始
+    let cut = -1;
+    for (let i = before.length - 1; i >= 0; i--) {
+      if (SENT_END.test(before[i])) { cut = i; break; }
+    }
+    const sameSentence = before.slice(cut + 1);
+    const afterSentence = after.split(SENT_END)[0];
+
+    let s = 0;
+    if (CODE_POS_RE.test(sameSentence)) s = 10;        // 关键词在前、同句：最强
+    else if (CODE_POS_RE.test(afterSentence)) s = 6;   // 关键词紧随其后
+    else if (CODE_POS_RE.test(before + after)) s = 3;  // 附近有但跨句
+    if (s > 0 && CODE_NEG_RE.test(sameSentence)) s -= 5; // 紧邻负向词降权
+    if (s > best) best = s;
   }
-  return 0;
+  return Math.max(0, best);
+}
+
+/** 布尔版：附近是否带「验证码」类关键词 */
+function contextScore(text, code) {
+  return scoreCandidate(text, code) > 0 ? 1 : 0;
 }
 
 /**
@@ -203,7 +230,7 @@ function rankCodesDetailed(mail) {
         rows.push(row);
       }
       const row = seen.get(c);
-      row.score = Math.max(row.score, contextScore(s.text, c) * 10 + s.weight);
+      row.score = Math.max(row.score, scoreCandidate(s.text, c) * 10 + s.weight);
     }
   }
   rows.sort((a, b) => b.score - a.score || a.order - b.order);
@@ -213,7 +240,7 @@ function rankCodesDetailed(mail) {
 export {
   b64ToText, decodeQuotedPrintable, decodeRfc2047,
   splitHeaders, headerValue, htmlToText, extractMail, codesFromText,
-  rankCodes, rankCodesDetailed, contextScore,
+  rankCodes, rankCodesDetailed, contextScore, scoreCandidate,
 };
 
 export default {

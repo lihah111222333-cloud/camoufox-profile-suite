@@ -86,6 +86,7 @@ export class FlowRunner {
             phone: '',
             code: '',
             emailRequestedAt: 0,
+            lastWaitAny: '',
             signupUrl: target.signupUrl
         };
     }
@@ -155,10 +156,20 @@ export class FlowRunner {
                     if (step.optional) return;
                     throw new FarmError(FAILURE.SELECTOR_MISS, `找不到按钮: ${step.to}`);
                 }
+                // 该点击会触发站点发验证码邮件：必须在 click 之前打点。
+                // 打点晚于点击时，边缘节点秒收的邮件会因 receivedAt < sinceTs 被过滤掉。
+                // 同时取一次收件快照，emailOtp 只接受快照之后的新邮件，避免串上一单的旧码。
+                if (step.requestsEmail) {
+                    this.vars.emailRequestedAt = Date.now();
+                    this.vars.emailSeenIds = [];
+                    if (this.deps.mailbox?.snapshot) {
+                        try {
+                            this.vars.emailSeenIds = await this.deps.mailbox.snapshot({ address: this.vars.email });
+                        } catch { /* 快照失败不阻断，退化为纯时间下界 */ }
+                    }
+                    this.log(`[requestsEmail] ${this.vars.email} at=${this.vars.emailRequestedAt} seen=${this.vars.emailSeenIds.length}`);
+                }
                 await this.clickEl(found.el);
-                // 该点击会触发站点发验证码邮件：记下时刻，emailOtp 以它为 sinceTs 下界，
-                // 否则默认取 Date.now() 会把「已经到达」的那封信过滤掉。
-                if (step.requestsEmail) this.vars.emailRequestedAt = Date.now();
                 return;
             }
             case 'captcha':
@@ -187,7 +198,11 @@ export class FlowRunner {
                 while (Date.now() < deadline) {
                     for (const k of keys) {
                         const hit = await this.find(k, { timeout: 1200 });
-                        if (hit) return hit;
+                        if (hit) {
+                            // 记录命中的是哪一支，后续步骤可据此条件执行（如「只有弹了验证码框才去取码」）
+                            this.vars.lastWaitAny = k;
+                            return hit;
+                        }
                     }
                     await sleep(800);
                 }
@@ -497,20 +512,39 @@ export class FlowRunner {
 
     /** 从邮箱读验证码 */
     async handleEmailOtp(step) {
+        // 条件执行：站点可能「有验证码」也可能「提交后直接进工作区」，由前一个 waitAny 的分支决定
+        if (step.onlyIfWaitAny && this.vars.lastWaitAny !== step.onlyIfWaitAny) {
+            this.log(`[emailOtp] 跳过：上一处等待命中 ${this.vars.lastWaitAny || '(无)'}，不是 ${step.onlyIfWaitAny}`);
+            return null;
+        }
         const mailbox = this.deps.mailbox;
         if (!mailbox?.readCode) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '未注入 mailbox 适配器');
-        // sinceTs 三档回退：步骤显式 since > 发码点击时刻 > 回溯窗口起点。
-        // 缺了它，适配器默认取 Date.now()，会把已到达的信全部过滤掉（2026-12-07 实测缺陷）。
+        // sinceTs 三档回退：步骤显式 since > (发码点击时刻 - 时钟冗余) > 回溯窗口起点。
+        // 减冗余是因为本机与边缘节点时钟有秒级偏差，且站点可能秒发信；
+        // 缺了 sinceTs，适配器默认取 Date.now()，会把已到达的信全部过滤掉。
+        const skew = Number(step.clockSkewMs ?? 10000);
         const sinceTs = Number(
-            step.since || this.vars.emailRequestedAt || (Date.now() - (step.lookbackMs || 15 * 60 * 1000))
+            step.since
+            || (this.vars.emailRequestedAt ? this.vars.emailRequestedAt - skew : Date.now() - (step.lookbackMs || 15 * 60 * 1000))
         );
-        this.log(`[emailOtp] ${this.vars.email} sinceTs=${sinceTs}`);
+        const excludeIds = this.vars.emailSeenIds || [];
+        this.log(`[emailOtp] ${this.vars.email} sinceTs=${sinceTs} exclude=${excludeIds.length}`);
         const res = await mailbox.readCode({
-            address: this.vars.email, sinceTs, matcher: step.matcher || null,
+            address: this.vars.email,
+            sinceTs,
+            matcher: step.matcher || null,
+            excludeIds,
+            fromMatch: step.fromMatch ? new RegExp(step.fromMatch, 'i') : null,
             timeoutMs: step.timeout || 120000
         });
         const code = typeof res === 'string' ? res : res?.code;
-        if (!code) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '邮箱未收到验证码');
+        if (!code) {
+            const err = new FarmError(FAILURE.EMAIL_CODE_REQUIRED, `邮箱未收到验证码（${res?.reason || 'unknown'}）`);
+            // 把证据带出去：池子靠它区分「链路异常 / 有信没提出码 / 真没收到信」，避免误判死亡
+            err.evidence = res?.evidence || null;
+            err.reason = res?.reason || 'unknown';
+            throw err;
+        }
         this.vars.code = code;
         const el = await this.find(step.codeTo || 'emailCodeInput', { timeout: 20000 });
         if (!el) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到邮箱验证码输入框');

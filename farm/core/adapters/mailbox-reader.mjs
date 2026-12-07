@@ -4,20 +4,26 @@
 //
 // 契约（与 worker 端 index.js 严格一致）：
 //   GET {baseUrl}/?secret=<INGEST_SECRET>&to=<address>&since=<ms>&limit=<n>
-//   200 {to, count, items:[{ts,to,from,subject,codes:[...],text}]}
+//   200 {to, count, items:[{ts,to,from,subject,codes,codeDetails,plain,html}]}
 //   403 secret 不符
 //
 // 为什么不用 IMAP / 不用转发到自己 Gmail：
 //   catch-all 转发到同账号 Gmail 会形成回环（同域再投一次），而且 Gmail 侧没有
-//   「按收件地址 + 时间戳」的可程序化查询。Worker 直接落 KV 是唯一同时满足
-//   「按地址取」「按时间戳取」「无回环」的形态。
+//   「按收件地址 + 时间戳」的可程序化查询。
 //
-// 关键设计：
-//   · sinceTs 是硬边界，只认 `ts >= since`，避免读到上一封的历史验证码；
-//   · matcher 支持 RegExp / 函数，用来过滤掉非本次业务的码；
-//   · 轮询到 timeoutMs 仍无命中返回 null（不抛），由 flow 决定重试还是放弃。
+// 取码纪律（2026-12-07 外部复核采纳）：
+//   · sinceTs 是硬下界，但调用方应从「点击发码之前」打点并留 10s 时钟冗余；
+//   · excludeIds 做同址重发去重：点击前快照已有 messageId，只接受新增的那封；
+//   · 超时返回 {code:null, reason, evidence} 而不是裸 null，
+//     evidence 里带 readerStatus / rawMailCount / matchedCodeCount，
+//     供池子区分「链路异常」「有信没提出码」「真没收到信」，避免误判邮箱死亡。
 
 const DEFAULT_POLL_MS = 3000;
+const DEFAULT_TIMEOUT_MS = 120000;
+
+function msgId(address, item) {
+    return `${String(address || '').toLowerCase()}:${Number(item?.ts || 0)}`;
+}
 
 function pickCode(item, matcher) {
     const codes = Array.isArray(item?.codes) ? item.codes : [];
@@ -52,16 +58,21 @@ export function createWorkerMailboxReader({ baseUrl, secret, pollMs = DEFAULT_PO
     if (typeof doFetch !== 'function') throw Object.assign(new Error('当前运行时没有 fetch'), { code: 'MAILBOX_READER_CONFIG' });
     const root = String(baseUrl).replace(/\/+$/, '');
 
-    async function query({ address, sinceTs, limit = 20 }) {
+    async function query({ address, sinceTs, limit = 20 } = {}) {
         const u = new URL(root + '/');
         u.searchParams.set('secret', secret);
         u.searchParams.set('to', String(address || '').toLowerCase());
         u.searchParams.set('since', String(Number(sinceTs) || 0));
         u.searchParams.set('limit', String(limit));
-        const res = await doFetch(u, { method: 'GET', headers: { accept: 'application/json' } });
+        let res;
+        try {
+            res = await doFetch(u, { method: 'GET', headers: { accept: 'application/json' } });
+        } catch (e) {
+            throw Object.assign(new Error(`worker 不可达: ${e?.message || e}`), { code: 'MAILBOX_READER_UNREACHABLE' });
+        }
         const text = await res.text();
         if (res.status === 403) {
-            throw Object.assign(new Error('worker 拒绝：secret 不符'), { code: 'MAILBOX_READER_FORBIDDEN' });
+            throw Object.assign(new Error('worker 拒绝：secret 不符'), { code: 'MAILBOX_READER_FORBIDDEN', status: 403 });
         }
         if (!res.ok) {
             throw Object.assign(new Error(`worker ${res.status}: ${text.slice(0, 200)}`), {
@@ -79,34 +90,54 @@ export function createWorkerMailboxReader({ baseUrl, secret, pollMs = DEFAULT_PO
         name: 'worker-mailbox-reader',
         query,
 
-        /** flow 的 emailOtp 契约：({address, sinceTs, matcher, timeoutMs}) → {code,...} | null */
-        async readMailbox({ address, sinceTs, matcher = null, timeoutMs = 120000 } = {}) {
+        /** 当前该地址已有的 messageId 快照（发码前调用，用于同址重发去重） */
+        async snapshot({ address, limit = 50 } = {}) {
+            const body = await query({ address, sinceTs: 0, limit });
+            const items = Array.isArray(body?.items) ? body.items : [];
+            return items.map((it) => msgId(address, it));
+        },
+
+        /** flow 的 emailOtp 契约：({address, sinceTs, matcher, excludeIds, timeoutMs}) → 命中对象 | {code:null,...} */
+        async readMailbox({ address, sinceTs, matcher = null, excludeIds = [], fromMatch = null, timeoutMs } = {}) {
             const since = Number(sinceTs) || 0;
             const budget = Number(timeoutMs);
-            const deadline = Date.now() + (Number.isFinite(budget) && budget >= 0 ? budget : 120000);
-            let lastCount = 0;
+            const deadline = Date.now() + (Number.isFinite(budget) && budget >= 0 ? budget : DEFAULT_TIMEOUT_MS);
+            const seen = new Set((excludeIds || []).map(String));
+            let rawMailCount = 0;
+
             for (;;) {
                 const body = await query({ address, sinceTs: since });
                 const items = Array.isArray(body?.items) ? body.items : [];
-                lastCount = items.length;
-                const sorted = [...items].sort((a, b) => Number(b?.ts || 0) - Number(a?.ts || 0));
-                for (const item of sorted) {
+                rawMailCount = items.length;
+
+                // 多封新信按到达时间降序，重发场景优先取最新
+                const fresh = items
+                    .filter((it) => !seen.has(msgId(address, it)))
+                    .filter((it) => !fromMatch || fromMatch.test(String(it?.from || '')))
+                    .sort((a, b) => Number(b?.ts || 0) - Number(a?.ts || 0));
+
+                for (const item of fresh) {
                     const hit = pickCode(item, matcher);
                     if (hit) {
                         log(`[mailbox] ${address} 命中验证码 ${hit.code}（subject=${item?.subject || ''} ts=${item?.ts}）`);
                         return {
                             code: hit.code,
                             codes: Array.isArray(item?.codes) ? item.codes : [],
-                            messageId: `${address}:${item?.ts}`,
+                            messageId: msgId(address, item),
                             receivedAt: Number(item?.ts || Date.now()),
                             subject: item?.subject || '',
                             from: item?.from || '',
                         };
                     }
                 }
+
                 if (Date.now() >= deadline) {
-                    log(`[mailbox] ${address} 超时未取到验证码（since=${since} items=${lastCount}）`);
-                    return null;
+                    log(`[mailbox] ${address} 超时未取到验证码（since=${since} 原始来信=${rawMailCount} 去重后=${fresh.length}）`);
+                    return {
+                        code: null,
+                        reason: rawMailCount > 0 ? 'OTP_PARSE_MISS' : 'MAILBOX_EMPTY',
+                        evidence: { readerStatus: 200, rawMailCount, excluded: seen.size, matchedCodeCount: 0 },
+                    };
                 }
                 await new Promise((r) => setTimeout(r, pollMs));
             }

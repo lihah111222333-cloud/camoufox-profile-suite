@@ -66,6 +66,14 @@ check('都无关键词时正文优先于标题',
   rankCodes({ plainText: 'blah 222222 blah', htmlText: '', subject: 'note 111111' })[0] === '222222',
   JSON.stringify(rankCodes({ plainText: 'blah 222222 blah', htmlText: '', subject: 'note 111111' })));
 
+// 复核给的冲突样例：同一封里两个 6 位数字，靠同句距离与负向词分开
+check('同句 code 在前的码压过紧邻 order 的码',
+  rankCodes({ plainText: 'Your code is 123456. Order 654321 confirmed.', htmlText: '', subject: '' })[0] === '123456',
+  JSON.stringify(rankCodes({ plainText: 'Your code is 123456. Order 654321 confirmed.', htmlText: '', subject: '' })));
+check('紧邻 # 的工单号被负向词降权',
+  rankCodes({ plainText: 'Ticket #778899. Verification code 123456.', htmlText: '', subject: '' })[0] === '123456',
+  JSON.stringify(rankCodes({ plainText: 'Ticket #778899. Verification code 123456.', htmlText: '', subject: '' })));
+
 // 边界用例
 check('header 里的 6 位数字不参与提取', codesFromText('From: a@123456.com\nhello').length === 0, JSON.stringify(codesFromText('From: a@123456.com\nhello')));
 check('正文里的 6 位数字能提取', codesFromText('your code is 654321 now').includes('654321'), '');

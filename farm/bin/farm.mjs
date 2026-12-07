@@ -173,7 +173,11 @@ async function buildMailboxPool(args, log = () => {}) {
     const { createWorkerMailboxReader } = await import('../core/adapters/mailbox-reader.mjs');
     const { createMailboxPool } = await import('../core/adapters/mailbox-pool.mjs');
     const reader = createWorkerMailboxReader({ baseUrl: workerUrl, secret, log });
-    return createMailboxPool({ dbPath: args['mailbox-db'] || process.env.MAILBOX_DB, readMailbox: reader.readMailbox });
+    return createMailboxPool({
+        dbPath: args['mailbox-db'] || process.env.MAILBOX_DB,
+        readMailbox: reader.readMailbox,
+        reader, // 带上快照能力，取码时可排除发码前已存在的旧信
+    });
 }
 
 async function cmdMailbox(args) {
