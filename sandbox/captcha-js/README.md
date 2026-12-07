@@ -88,3 +88,15 @@ iteration_count 实际尝试次数
 - 本目录只放**已脱敏**的静态代码，不含 site key / 签名 / 会话 token。
 - 原始抓取文件（`friendly/`）含真实 key，**不进版本库**（已在 .gitignore）。
 - 分析目标是理解校验逻辑，不涉及运行环境伪造的落地实现。
+
+## 七、另两类挑战的抓取现状（2026-12-07）
+
+- **Turnstile**：抓取 0 个文件。原因：chatgpt 登录页首屏没有 turnstile iframe
+  （子 agent 早先只读探活也记为「本步未判定」），需要先点 Continue 触发才可能加载，
+  而触发点又依赖真实邮箱。待有可控触发路径再抓。
+- **Arkose**：抓取 0 个文件。figma 的 iframe 是 verify.figma.com/arkose/arkose_frame.html，
+  但自动化环境下该 iframe 内容为空（40 秒观测 body/btn/media 全 0），
+  真正的 client 脚本来自 client-api.arkoselabs.com，且同样受渲染条件限制。
+  **结论：Arkose 连代码都难拿 —— 和「拿不到题目」是同一个根因。**
+
+所以目前沙箱里真正可用的是 **Friendly Captcha 的完整链路**，而它恰好是 digitalocean 的实际卡点。
