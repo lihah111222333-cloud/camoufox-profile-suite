@@ -381,15 +381,38 @@ async function cmdMailbox(args) {
     }
 }
 
+/**
+ * 解析出口：--tunnel-group 优先于 --proxy。
+ * 按组绑定的理由（2026-12-07 实测）：同出口连续注册会让风险评分累积
+ * （digitalocean 第一次 action:pass、3 分钟后同 IP 直接进挑战页）。
+ * 而一批号本就该共用同一个出口身份，所以粒度是「一组号一条隧道」，
+ * 不同组物理隔离 IP，一组号的注册频率不会连累另一组。
+ */
+async function resolveEgress(args) {
+    const group = args['tunnel-group'];
+    if (!group) return { proxyList: list(args.proxy), group: null };
+    const { createTunnelRegistry } = await import('../core/tunnels.js');
+    const reg = createTunnelRegistry({ log: (m) => console.log(m) });
+    const r = reg.resolve(group);
+    const cool = reg.cooldownMs(group);
+    const minCool = Number(args['min-cooldown-ms'] || 0);
+    if (cool != null && minCool > 0 && cool < minCool) {
+        throw new Error(`隧道组 ${group} 距上次使用仅 ${Math.round(cool / 1000)}s，未达冷却 ${Math.round(minCool / 1000)}s`);
+    }
+    console.log(`[tunnel] 组=${group} 国别=${r.country || '未知'} 累计账号=${reg.list().find((x) => x.name === group)?.accounts ?? 0}${r.note ? ' · ' + r.note : ''}`);
+    return { proxyList: [r.proxy], group };
+}
+
 async function cmdRun(args) {
     const targets = list(args.targets) || ['mexc'];
+    const egress = await resolveEgress(args);
     const res = await runFarm({
         targets,
         count: Number(args.count || 1),
         concurrency: Number(args.concurrency || 1),
         countries: list(args.countries) || ['US'],
         emailDomain: args['email-domain'] || process.env.FARM_EMAIL_DOMAIN,
-        proxyPool: list(args.proxy),
+        proxyPool: egress.proxyList,
         // --sms netd：把 netd-edge（deb CLI 同一套 HTTP 接口）接成 farm 的号码池
         sms: (args.sms === 'netd' || process.env.FARM_SMS === 'netd')
             ? (await import('../core/adapters/netd-sms.mjs')).createNetdSmsAdapter()
@@ -419,6 +442,40 @@ async function cmdRun(args) {
     }
 }
 
+/** farm tunnel list | set <group> --proxy P [--country VN] [--note "..."] | show <group> */
+async function cmdTunnel(args) {
+    const { createTunnelRegistry } = await import('../core/tunnels.js');
+    const reg = createTunnelRegistry({ log: (m) => console.log(m) });
+    const sub = args._[1] || 'list';
+    if (sub === 'list') {
+        const rows = reg.list();
+        if (!rows.length) { console.log('（还没有任何隧道组）'); return 0; }
+        console.log('组名'.padEnd(14) + '国别'.padEnd(8) + '账号'.padEnd(6) + '上次使用'.padEnd(22) + '备注');
+        for (const r of rows) {
+            console.log(String(r.name).padEnd(14) + String(r.country || '-').padEnd(8)
+                + String(r.accounts).padEnd(6) + String(r.lastUsedAt || '-').padEnd(22) + r.note);
+        }
+        return 0;
+    }
+    if (sub === 'set') {
+        const group = args._[2];
+        if (!group) { console.error('用法: farm tunnel set <group> --proxy P [--country VN] [--note ...]'); return 2; }
+        reg.upsert(group, { proxy: args.proxy, country: args.country || null, note: args.note || '' });
+        console.log(`已登记组 ${group}`);
+        return 0;
+    }
+    if (sub === 'show') {
+        const group = args._[2];
+        const r = reg.resolve(group);
+        console.log(JSON.stringify({ group: r.group, country: r.country, note: r.note,
+            proxy: r.proxy.replace(/:[^:@/]+@/, ':***@'),
+            cooldownMs: reg.cooldownMs(group) }, null, 2));
+        return 0;
+    }
+    console.error('可用: farm tunnel list | set | show');
+    return 2;
+}
+
 const args = parseArgs(process.argv.slice(2));
 const cmd = args._[0] || 'list';
 try {
@@ -434,6 +491,7 @@ try {
     else if (cmd === 'pool-import') process.exitCode = cmdPoolImport(args);
     else if (cmd === 'pool-status') process.exitCode = cmdPoolStatus(args);
     else if (cmd === 'check-proxies') process.exitCode = await cmdCheckProxies(args);
+    else if (cmd === 'tunnel') process.exitCode = await cmdTunnel(args);
     else { console.error(`未知命令: ${cmd}`); console.error('可用: list | plan | validate | contract | probe | trace | run | mailbox'); process.exitCode = 1; }
 } catch (err) {
     console.error(`❌ ${err?.code || 'ERROR'}: ${err?.message || err}`);
