@@ -12,7 +12,9 @@
 import { FlowRunner, FAILURE } from './flow.js';
 
 const STOP_KINDS = new Set(['captcha', 'sms', 'emailOtp', 'delegate']);
-const SUBMIT_KEY_RE = /submit|next|continue|sign\s?up|register|create/i;
+// 只有「最终提交」类点击算副作用边界；分步表单里的 Continue / Next 只是步骤推进，必须放行，
+// 否则 trace 会在第 2 步就停住，看不到后面真实失败点（2026-12-06 实测踩到）。
+const SUBMIT_KEY_RE = /submit/i;
 
 /**
  * @param {object} o
@@ -44,7 +46,8 @@ export async function traceTarget({ page, target, env, identity, deps = {}, maxS
 
         // 停住规则
         if (runUntilStop) {
-            const isSubmitClick = step.kind === 'click' && SUBMIT_KEY_RE.test(String(step.to || ''));
+            const isSubmitClick = step.kind === 'click'
+                && (step.sideEffect === true || SUBMIT_KEY_RE.test(String(step.to || '')));
             if (STOP_KINDS.has(step.kind) || isSubmitClick) {
                 entry.status = 'stopped';
                 entry.cls = 'STOP-BEFORE-SIDE-EFFECT';
@@ -68,6 +71,25 @@ export async function traceTarget({ page, target, env, identity, deps = {}, maxS
                     } catch { /* 未定义键 */ }
                     if (entry.sel) break;
                 }
+            }
+            // click 步骤额外记录：匹配数与点击前禁用态（歧义/时序问题一眼可见）
+            if (step.kind === 'click' && step.to) {
+                try {
+                    const keys = Array.isArray(step.to) ? step.to : [step.to];
+                    let total = 0;
+                    let disabledBefore = null;
+                    for (const k of keys) {
+                        for (const sel of runner.resolve(k)) {
+                            const loc = page.locator(sel);
+                            total += await loc.count().catch(() => 0);
+                            if (disabledBefore === null) {
+                                disabledBefore = await loc.first().evaluate((el) => el.disabled === true || el.getAttribute('aria-disabled') === 'true').catch(() => null);
+                            }
+                        }
+                    }
+                    entry.matchCount = total;
+                    entry.disabledBeforeClick = disabledBefore;
+                } catch { /* 只读采样失败不影响主流程 */ }
             }
             const out = await runner.step(step);
             entry.status = 'ok';
@@ -104,6 +126,7 @@ export function formatTrace(trace) {
             `  #${String(s.index).padStart(2)} ${String(s.kind).padEnd(12)} ${String(s.status).padEnd(8)}`
             + ` ${String(s.to || '').slice(0, 18).padEnd(18)} ${String(s.sel || '-').slice(0, 34).padEnd(34)}`
             + ` ${String(s.ms).padStart(5)}ms ${s.cls || ''} ${s.err || ''}`
+            + (s.matchCount !== undefined ? ` [matches=${s.matchCount} disabledBefore=${s.disabledBeforeClick}]` : '')
         );
     }
     return lines.join('\n');

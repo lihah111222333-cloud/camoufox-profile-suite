@@ -32,7 +32,9 @@ export const FAILURE = Object.freeze({
     // 2026-12-06 外部评审：把「页面报错」与「元素没出现」拆开，否则无法区分没加载 vs 被表单校验拒绝
     FORM_VALIDATION_ERROR: 'FORM_VALIDATION_ERROR',
     // 点完按钮页面没往前走（首屏元素在、但没有发生跳转）
-    TRANSITION_TIMEOUT: 'TRANSITION_TIMEOUT'
+    TRANSITION_TIMEOUT: 'TRANSITION_TIMEOUT',
+    // 必选点击目标存在但处于 disabled / aria-disabled，短预算内没变可点
+    ELEMENT_DISABLED: 'ELEMENT_DISABLED'
 });
 
 export class FarmError extends Error {
@@ -144,6 +146,9 @@ export class FlowRunner {
                 return;
             }
             case 'click': {
+                // 必选点击：先等「可见且可点」（吸收前端校验防抖），再点。
+                // 2026-12-06 外部评审：不要把长等可点塞进 clickIfPresent —— 那会掩盖必选步骤失败。
+                await this.waitClickable(step.to, step.timeout || 2500);
                 const found = await this.find(step.to, { timeout: step.timeout });
                 if (!found) {
                     if (step.optional) return;
@@ -161,6 +166,11 @@ export class FlowRunner {
                 //   errorText 页面报错的 RegExp，命中即判断言失败
                 //   timeout   总预算（默认 20000）
                 return this.waitVisible(step);
+            }
+            case 'dismissOverlays': {
+                // 环境清障：只清遮挡物，短超时、最多两下、永不阻断流程。
+                // 2026-12-06 外部评审：必须与业务 click 分开，避免误点「Continue / Next」。
+                return this.dismissOverlays(step);
             }
             case 'clickIfPresent': {
                 // 可选的清理动作：Cookie 横幅/「用邮箱继续」这类中间遮挡。
@@ -360,6 +370,62 @@ export class FlowRunner {
             await this.page.waitForTimeout(250);
         }
         throw new FarmError(FAILURE.SELECTOR_MISS, `等待就绪超时: ${keys.join(',') || urlPattern || 'n/a'}`);
+    }
+
+    /** 等元素「可见且非 disabled」；超时抛 ELEMENT_DISABLED，不盲点后空等 */
+    async waitClickable(key, budgetMs = 2500) {
+        const keys = Array.isArray(key) ? key : [key];
+        const deadline = Date.now() + budgetMs;
+        let lastDisabled = false;
+        while (Date.now() < deadline) {
+            for (const k of keys) {
+                let cands = [];
+                try { cands = this.resolve(k); } catch { continue; }
+                for (const sel of cands) {
+                    try {
+                        const loc = this.page.locator(sel).first();
+                        if ((await loc.count()) === 0) continue;
+                        if (!(await loc.isVisible().catch(() => false))) continue;
+                        const state = await loc.evaluate((el) => ({
+                            disabled: el.disabled === true,
+                            ariaDisabled: el.getAttribute('aria-disabled') === 'true'
+                        })).catch(() => ({ disabled: false, ariaDisabled: false }));
+                        lastDisabled = state.disabled || state.ariaDisabled;
+                        if (!lastDisabled) return { key: k, sel };
+                    } catch { /* 下一个候选 */ }
+                }
+            }
+            await this.page.waitForTimeout(200);
+        }
+        throw new FarmError(FAILURE.ELEMENT_DISABLED,
+            `元素存在但不可点: ${keys.join(',')}`, { lastDisabled });
+    }
+
+    /** 环境清障：Cookie 横幅/地区提示，最多点 maxClicks 次，任何异常都不阻断 */
+    async dismissOverlays(step = {}) {
+        const maxClicks = Number(step.maxClicks || 2);
+        const budget = Number(step.timeout || 1200);
+        let clicked = 0;
+        const deadline = Date.now() + budget;
+        while (clicked < maxClicks && Date.now() < deadline) {
+            let hit = false;
+            for (const sel of (this.target.selectors?.overlayClose || SELECTORS.overlayClose || [])) {
+                try {
+                    const loc = this.page.locator(sel).first();
+                    if ((await loc.count()) > 0 && await loc.isVisible().catch(() => false)) {
+                        await loc.click({ timeout: 1500 }).catch(() => {});
+                        clicked += 1;
+                        hit = true;
+                        this.log('dismissOverlays:hit', { sel });
+                        break;
+                    }
+                } catch { /* 下一个 */ }
+            }
+            if (!hit) break;
+            await this.page.waitForTimeout(400);
+        }
+        if (!clicked) this.log('dismissOverlays:miss', {});
+        return clicked;
     }
 
     /** 可选点击：命中即点，不命中直接放过，永不抛错 */

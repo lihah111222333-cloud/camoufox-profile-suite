@@ -183,6 +183,26 @@ export async function probeAll({
     return { rows, summary, total: rows.length };
 }
 
+/** 出口国别校验：探活前先看真实出口，与请求国家比对（2026-12-06 实测请求 US 落地 VN） */
+export async function checkExitCountry(page, expectedCountry) {
+    try {
+        const res = await page.goto('https://ipinfo.io/json', { waitUntil: 'domcontentloaded', timeout: 20000 });
+        const body = await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => '');
+        const json = JSON.parse(String(body || '{}'));
+        const actual = String(json.country || '').toUpperCase();
+        const expected = String(expectedCountry || '').toUpperCase();
+        return {
+            ip: json.ip || null,
+            actualCountry: actual || null,
+            expectedCountry: expected || null,
+            match: expected ? actual === expected : null,
+            org: json.org || null
+        };
+    } catch (err) {
+        return { error: String(err?.message || err).split('\n')[0].slice(0, 60) };
+    }
+}
+
 export function formatProbeTable(rows) {
     const head = ['目标'.padEnd(13), '结构分型'.padEnd(19), '池命中', '原始输入', '重定向', 'CTA'].join(' | ');
     const lines = [head, '-'.repeat(head.length + 10)];

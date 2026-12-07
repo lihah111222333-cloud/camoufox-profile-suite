@@ -144,6 +144,14 @@ async function cmdProbe(args) {
     });
     try {
         const page = await mgr.getPage();
+        // 出口国别先校验：请求国家与实际出口不一致时，站点侧地域结论一律不可信
+        const { checkExitCountry } = await import('../core/probe.js');
+        const expected = String(args.countries || 'US').split(',')[0];
+        const exitInfo = await checkExitCountry(page, expected);
+        console.log('出口校验: ' + JSON.stringify(exitInfo));
+        if (exitInfo.match === false) {
+            console.log(`⚠️ 出口国家不符：请求 ${exitInfo.expectedCountry}，实际 ${exitInfo.actualCountry}（${exitInfo.ip}）—— 地域相关结论作废`);
+        }
         const res = await probeAll({
             page, targets,
             log: (r) => console.log(`  ${String(r.target).padEnd(13)} ${String(r.cls).padEnd(18)} ${r.err || ''}`)

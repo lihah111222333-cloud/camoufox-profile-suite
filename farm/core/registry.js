@@ -44,6 +44,18 @@ export const SELECTORS = Object.freeze({
         'button[aria-label*="continue" i]',
         'button[type="submit"]:not([formnovalidate])'
     ],
+    // 环境清障：Cookie 横幅/地区提示/隐私弹窗的「关闭」类控件。
+    // 与 continueButton / submitButton 严格分开，避免把业务推进按钮当遮挡点掉。
+    overlayClose: [
+        'button:has-text("Accept")',
+        'button:has-text("Accept all")',
+        'button:has-text("I agree")',
+        'button:has-text("Got it")',
+        'button:has-text("Close")',
+        'button[aria-label*="close" i]',
+        'button[aria-label*="dismiss" i]',
+        '[role="dialog"] button:has-text("Accept")'
+    ],
     submitButton: ['button[type="submit"]', '[data-testid*="submit" i]', 'button:has-text("Sign up")', 'button:has-text("Sign up for free")', 'button:has-text("Create account")', 'button:has-text("Continue")', 'button:has-text("注册")'],
     phoneInput: ['input[type="tel"]', 'input[name="phone"]', 'input[name="mobile"]', 'input[autocomplete="tel"]'],
     codeInput: ['input[autocomplete="one-time-code"]', 'input[name="code"]', 'input[name="otp"]', '[data-testid*="verification-code" i]'],
@@ -92,7 +104,8 @@ const EMAIL_SIGNUP = [
 const EMAIL_STAGED_SIGNUP = [
     { kind: 'goto', url: '$signupUrl' },
     { kind: 'fill', to: 'emailInput', value: '$email' },
-    { kind: 'clickIfPresent', to: 'continueButton', timeout: 2500 },
+    // 必选推进步：用 click（内含等可点），不用 clickIfPresent —— 后者只留给可有可无的分流/清障
+    { kind: 'click', to: 'continueButton', timeout: 3000 },
     {
         kind: 'waitVisible',
         ready: [{ key: 'passwordInput' }],
