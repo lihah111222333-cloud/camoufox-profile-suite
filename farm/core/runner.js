@@ -191,7 +191,10 @@ async function runJob({ job, options, ledger, log }) {
                 fullName: identity.fullName,
                 country: job.country,
                 profileId,
-                twoFactor: null,          // farm 目前没有 2FA 步骤，字段留位便于后续对齐
+                // 登录方式必须显式标注：notion 走邮件链接/验证码登录，注册时设的密码对它无效；
+                // 不标清楚，后续登录器会拿着无用密码反复失败。
+                authMethod: target.loginMode === 'emailLink' ? 'email_link' : (target.loginMode === 'emailOtp' ? 'email_otp' : 'password'),
+                twoFactor: null,          // farm 目前没有 2FA 步骤，字段留位便于后续对齐"
                 exitProxy: proxy ? String(proxy).replace(/:[^:@/]+@/, ':***@') : '(直连)',
             };
             appendFileSync(path.join(dir, `${target.id}.jsonl`), JSON.stringify(account) + '\n');

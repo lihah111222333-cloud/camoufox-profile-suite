@@ -102,14 +102,29 @@ export class FlowRunner {
         throw new FarmError(FAILURE.SELECTOR_MISS, `未定义的选择器键: ${key}`, { key });
     }
 
-    /** 逐个候选尝试，返回第一个可见元素 */
+    /**
+     * 逐个候选尝试，返回第一个「可见且可操作」的元素。
+     *
+     * 必须叠加 aria-hidden / tabindex=-1 / disabled 过滤（2026-12-07 外部复核采纳）：
+     * notion 登录页常驻一个 input[type=password]，aria-hidden="true" tabindex="-1"，
+     * 尺寸非 0 所以 Playwright 的 state:'visible' 判真 —— 选中它就是点不动、填不进，
+     * 而且报出来的错误是 'form intercepts pointer events'，完全指错方向。
+     */
     async find(key, { timeout = 12000 } = {}) {
         const candidates = this.resolve(key);
         const slice = Math.max(1500, Math.floor(timeout / candidates.length));
         for (const sel of candidates) {
             try {
                 const el = await this.page.waitForSelector(sel, { state: 'visible', timeout: slice });
-                if (el) return { el, sel };
+                if (!el) continue;
+                const usable = await el.evaluate((node) => {
+                    if (node.getAttribute('aria-hidden') === 'true') return false;
+                    if (node.getAttribute('tabindex') === '-1') return false;
+                    if (node.disabled === true) return false;
+                    const r = node.getBoundingClientRect();
+                    return r.width > 2 && r.height > 2;
+                }).catch(() => true);
+                if (usable) return { el, sel };
             } catch { /* 试下一个 */ }
         }
         return null;
@@ -571,6 +586,9 @@ export class FlowRunner {
         const onReq = () => { netCount += 1; };
         this.page.on('request', onReq);
 
+        // 早退式观察：只要命中任一前端即时信号立刻返回，不等满窗口。
+        // 注意「新请求」用的是 request 发出事件 —— 它的延迟只取决于本地 JS（<100ms），
+        // 与越南蜂窝隧道 1-3s 的 RTT 无关，所以慢站也不会被误判成"点了没反应"。
         const observe = async () => {
             const deadline = Date.now() + receiptMs;
             while (Date.now() < deadline) {
@@ -581,10 +599,15 @@ export class FlowRunner {
                 if (busy) return 'busy';
                 const alerted = await this.page.locator('[role="alert"],[aria-invalid="true"]').count().catch(() => 0);
                 if (alerted > 0) return 'alert';
-                await this.page.waitForTimeout(200);
+                await this.page.waitForTimeout(80);
             }
             return null;
         };
+
+        // 点前 0ms 预判：被 form/遮罩压住时，普通 click 只会吃满 Playwright 的 actionability 重试
+        // （notion 实测每次卡 10s+），直接从「元素键盘」这一级起手。
+        const startIndex = blocker.occluded ? 1 : 0;
+        if (blocker.occluded) this.log(`[effectGate] ${key} 点前有遮挡（${blocker.by}），跳过普通 click`);
 
         const levels = [
             ['click', async () => { await el.click({ timeout: 4000 }); }],
@@ -606,7 +629,7 @@ export class FlowRunner {
         ];
 
         try {
-            for (const [name, act] of levels) {
+            for (const [name, act] of levels.slice(startIndex)) {
                 netCount = 0;
                 try { await act(); } catch (e) { this.log(`[effectGate] ${key} 第 ${name} 级抛错: ${String(e?.message || e).slice(0, 60)}`); }
                 const eff = await observe();
@@ -801,10 +824,20 @@ export class FlowRunner {
             err.reason = res?.reason || 'unknown';
             throw err;
         }
+        // landOn：链接打开后的落地判据，与其他步骤共用同一套三路竞速
+        // （figma 落 /files、notion 落 /onboarding，硬编码在步骤里会把同一逻辑复制两份）
         this.vars.emailLink = res.link;
         this.log(`[emailLink] 打开 ${res.link.slice(0, 110)}`);
         await this.page.goto(res.link, { waitUntil: 'domcontentloaded', timeout: step.gotoTimeout || 60000 });
         await this.page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+        if (Array.isArray(step.landOn) && step.landOn.length) {
+            await this.waitVisible({
+                ready: step.landOn,
+                abortOn: [{ key: 'loginMarker', reason: 'ASSERT_FAILED' }].filter(() => false),
+                timeout: step.landTimeout || 45000,
+                dismissOnStall: true,
+            });
+        }
         return res.link;
     }
 
