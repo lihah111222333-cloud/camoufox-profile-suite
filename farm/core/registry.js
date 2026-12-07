@@ -507,7 +507,10 @@ export const TARGETS = Object.freeze({
     figma: def({
         id: 'figma', label: 'Figma', sku: SKU.SAAS, tier: 'standard',
         signupUrl: 'https://www.figma.com/signup',
-        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        phoneStage: PHONE_STAGE.NONE,
+        // 2026-12-07 实测：figma 用的是 Arkose FunCaptcha（提交只发 /api/arkose/on_for_user），
+        // 原标注 recaptcha-v2 是错的 —— 正是它让 vision 策略匹配不上（'暂无对应视觉策略'）。
+        captcha: 'arkose',
         // 2026-12-06 trace 实测：首屏是「Continue with Google / Continue with email」二选一，
         // 通用 continueButton 池会误点 Google SSO；必须点 email 那条才出密码框。
         selectors: {
