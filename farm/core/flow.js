@@ -194,7 +194,20 @@ export class FlowRunner {
                 // 该点击会触发站点发验证码邮件：必须在 click 之前打点。
                 // 打点晚于点击时，边缘节点秒收的邮件会因 receivedAt < sinceTs 被过滤掉。
                 // 同时取一次收件快照，emailOtp 只接受快照之后的新邮件，避免串上一单的旧码。
+                // 提交回执监听：只等信箱而不看提交有没有被受理，会把
+                // 「提交被 403/429 拒」和「受理了但站点没发信」混成同一个「收不到码」。
+                const posts = [];
+                const onResponse = (res) => {
+                    try {
+                        const req = res.request();
+                        if (req.method() !== 'POST') return;
+                        const url = String(res.url());
+                        if (!/signup|register|account|verify|api|graphql/i.test(url)) return;
+                        posts.push({ url: url.slice(0, 140), status: res.status() });
+                    } catch { /* 忽略单个响应解析失败 */ }
+                };
                 if (step.requestsEmail) {
+                    this.page.on('response', onResponse);
                     this.vars.emailRequestedAt = Date.now();
                     this.vars.emailSeenIds = [];
                     if (this.deps.mailbox?.snapshot) {
@@ -205,6 +218,23 @@ export class FlowRunner {
                     this.log(`[requestsEmail] ${this.vars.email} at=${this.vars.emailRequestedAt} seen=${this.vars.emailSeenIds.length}`);
                 }
                 await this.clickEl(found.el);
+                if (step.requestsEmail) {
+                    // 给提交与发信请求留出落地时间，再把回执写进日志/变量
+                    await this.page.waitForTimeout(Number(step.receiptWaitMs || 4000));
+                    try { this.page.off('response', onResponse); } catch { /* 已卸载 */ }
+                    this.vars.submitReceipts = posts;
+                    this.log('[submitReceipt] ' + JSON.stringify(posts.slice(0, 6)));
+                }
+                if (step.requireSignupPost) {
+                    // 硬判据：提交后必须看到一次「业务提交」的成功回执才算受理。
+                    // 只有反机器人挑战的请求（如 figma 的 /api/arkose/on_for_user 200）说明注册请求根本没发出，
+                    // 此时再等信箱只会把「被挑战拦截」记成「站点不发信」。
+                    const ok = posts.some((p) => p.status >= 200 && p.status < 300 && !/arkose|recaptcha|hcaptcha|turnstile|captcha/i.test(p.url));
+                    if (!ok) {
+                        throw new FarmError(FAILURE.CAPTCHA_BLOCKED,
+                            `提交未发出注册请求（回执: ${posts.map((p) => `${p.status} ${p.url}`).join(' | ') || '无'}）`);
+                    }
+                }
                 return;
             }
             case 'captcha':

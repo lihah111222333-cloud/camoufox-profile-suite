@@ -64,7 +64,12 @@ export const SELECTORS = Object.freeze({
     phoneInput: ['input[type="tel"]', 'input[name="phone"]', 'input[name="mobile"]', 'input[autocomplete="tel"]'],
     codeInput: ['input[autocomplete="one-time-code"]', 'input[name="code"]', 'input[name="otp"]', '[data-testid*="verification-code" i]'],
     emailCodeInput: ['input[autocomplete="one-time-code"]', 'input[name="emailCode"]', '[data-testid*="email-code" i] input'],
-    captchaFrames: ['iframe[src*="recaptcha"]', 'iframe[src*="hcaptcha"]', 'iframe[src*="turnstile"]', '.cf-turnstile', '[data-sitekey]'],
+    captchaFrames: [
+        'iframe[src*="recaptcha"]', 'iframe[src*="hcaptcha"]', 'iframe[src*="turnstile"]',
+        // Arkose FunCaptcha（figma 用这家）：提交后才注入，src 与环境域名都可能出现 arkose
+        'iframe[src*="arkose"]', 'iframe[src*="funcaptcha"]', '#arkose', '[data-arkose]',
+        '.cf-turnstile', '[data-sitekey]'
+    ],
     successMarker: ['[data-testid*="user-menu" i]', '[data-testid*="account" i]', 'a[href*="/account"]', 'a[href*="/settings"]', '[aria-label*="profile" i]']
 });
 
@@ -149,7 +154,11 @@ const EMAIL_STAGED_SIGNUP_WITH_OTP = [
 // 走 emailOtp 会一直等到超时且看不出原因。
 const EMAIL_MAGIC_LINK_SIGNUP = [
     ...EMAIL_STAGED_SIGNUP.slice(0, 8),
-    { kind: 'click', to: 'submitButton', requestsEmail: true },
+    { kind: 'click', to: 'submitButton', requestsEmail: true, receiptWaitMs: 5000, requireSignupPost: true },
+    // 提交后才触发的反机器人挑战（figma 用 Arkose）：2026-12-07 实测提交只发出
+    // POST /api/arkose/on_for_user 200，没有任何 signup 请求 —— 注册被挑战拦住。
+    // 这里必须再查一次，否则会变成「空等 180 秒收信」，把挑战拦截误记成站点不发信。
+    { kind: 'captcha', timeout: 20000 },
     { kind: 'emailLink', linkMatch: 'figma\\.com', timeout: 180000, gotoTimeout: 60000 },
     { kind: 'waitVisible', ready: [{ key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
 ];
