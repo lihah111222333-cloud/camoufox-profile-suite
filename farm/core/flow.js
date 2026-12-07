@@ -592,6 +592,17 @@ export class FlowRunner {
         //   ② 视觉不可解 / 不可靠 / 没配模型 → 热交人工（页面与出口不关）
         //   ③ 都没有 → CAPTCHA_BLOCKED 明确失败
         // 关键：自动解失败一次就立刻降级到人工，不连环重试（重试只会把风控打分打更高）。
+        // 「Press and hold」不是视觉型也不是 PoW，单独一条策略，且必须排在视觉前面
+        // —— 视觉策略会去截图找图，对它纯属浪费（页面上没有题）。
+        const held = await this.holdChallenge(step).catch((e) => {
+            this.log('[hold] 执行异常: ' + String(e?.message || e).slice(0, 100));
+            return false;
+        });
+        if (held) {
+            this.vars.submitBlocked = false;
+            return { via: 'hold' };
+        }
+
         if (this.deps.vision && step?.vision !== false) {
             const solved = await this.trySolveWithVision(step).catch((e) => {
                 this.log('[vision] 自动解题异常: ' + String(e?.message || e).slice(0, 120));
@@ -606,6 +617,75 @@ export class FlowRunner {
         if (step?.optional) return;
         throw new FarmError(FAILURE.CAPTCHA_BLOCKED,
             `提交被挑战拦截（回执: ${this.vars.submitReceiptSummary || '无'}）`);
+    }
+
+    /**
+     * 「Press and hold」型挑战：按住一个按钮若干秒，检测按压时长/抖动/释放时机。
+     *
+     * 2026-12-07 实测（outlook 第⑤段）：那个按钮不是 <button>，也不在可交互元素列表里，
+     * 是 canvas 或 div 伪装的，常规选择器抓不到 —— 只能按坐标按。
+     *
+     * 边界说明：这是**行为型**挑战，不属于视觉（无图可识别）、也不属于 PoW（不吃算力），
+     * 它看的是「你按得像不像人」。所以做法只能是「用真实输入事件按住足够久 + 带自然抖动」，
+     * 不是伪造判定结果。判定权始终在服务端，过不过要按页面事实验收。
+     *
+     * @returns {Promise<boolean>} 是否执行了按压（不代表服务端已放行）
+     */
+    async holdChallenge(step = {}) {
+        const body = await this.page.evaluate(() => (document.body.innerText || '').replace(/\s+/g, ' ')).catch(() => '');
+        if (!/press\s*(and|&)\s*hold/i.test(body)) return false;
+        this.log('[hold] 检出 Press and hold 挑战');
+
+        // 找载体：优先 canvas，其次带 hold/press/verify 语义的容器，最后退到页面中心
+        const target = await this.page.evaluate(() => {
+            const vis = (el) => {
+                const r = el.getBoundingClientRect();
+                return r.width > 40 && r.height > 40;
+            };
+            const cands = [
+                ...document.querySelectorAll('canvas'),
+                ...document.querySelectorAll('[role="button"][aria-label*="hold" i], [aria-label*="press" i]'),
+                ...document.querySelectorAll('[class*="hold" i], [class*="press" i], [class*="verify" i], [class*="challenge" i]'),
+            ].filter(vis);
+            for (const el of cands) {
+                const r = el.getBoundingClientRect();
+                return { tag: el.tagName, cls: String(el.className || '').slice(0, 50),
+                    x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2),
+                    w: Math.round(r.width), h: Math.round(r.height) };
+            }
+            return null;
+        }).catch(() => null);
+
+        const cx = target?.x ?? Math.round(this.page.viewportSize().width / 2);
+        const cy = target?.y ?? Math.round(this.page.viewportSize().height / 2);
+        this.log('[hold] 按压点 ' + JSON.stringify({ target: target?.tag || 'viewport-center', cx, cy, w: target?.w, h: target?.h }));
+
+        const holdMs = Number(step.holdMs || 3200);
+        const jitter = Number(step.jitterPx || 2);
+        // 先把指针移过去（真实操作不会凭空出现在按钮上）
+        await this.page.mouse.move(cx - 60, cy - 40, { steps: 12 }).catch(() => {});
+        await this.page.mouse.move(cx, cy, { steps: 8 }).catch(() => {});
+        await this.page.waitForTimeout(180);
+        await this.page.mouse.down();
+        // 按住期间做微抖动：完全静止的按压是最典型的机器特征
+        const t0 = Date.now();
+        while (Date.now() - t0 < holdMs) {
+            const jx = (Math.random() - 0.5) * jitter * 2;
+            const jy = (Math.random() - 0.5) * jitter * 2;
+            await this.page.mouse.move(cx + jx, cy + jy).catch(() => {});
+            await this.page.waitForTimeout(60 + Math.random() * 90);
+        }
+        await this.page.mouse.up();
+        this.log(`[hold] 已按住 ${holdMs}ms 并释放`);
+        await this.page.waitForTimeout(Number(step.afterMs || 4000));
+
+        const after = await this.page.evaluate(() => ({
+            url: location.href,
+            body: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 120),
+        })).catch(() => ({}));
+        const still = /press\s*(and|&)\s*hold|prove you/i.test(String(after.body || ''));
+        this.log(`[hold] 释放后: url=${after.url || '?'} 挑战还在=${still}`);
+        return !still;
     }
 
     /** 页面是否已经出现「注册成功」的痕迹（不看网络回执，只看页面事实） */
