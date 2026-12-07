@@ -11,14 +11,61 @@ import { linkXfrpcNetd, MACOS_MIN_DEPLOYMENT_TARGET, readMachOMinos } from './li
 import { packageGoogleQrSmsHelper } from './package-extensions.mjs';
 import { isMachOFile } from './sign-macos-app.mjs';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 const desktopDir = path.resolve(__dirname, '..');
 const repoRoot = path.resolve(desktopDir, '..');
 const stageRoot = path.join(desktopDir, 'src-tauri', 'resources', 'suite');
 
-// Automatically compile (when stale) & link sibling xfrpc-ios native netd + plugins + nexus-doh
-linkXfrpcNetd({ repoRoot, vendorDir: path.join(desktopDir, 'vendor', 'netd') });
-packageGoogleQrSmsHelper({ repoRoot });
+/**
+ * Purge legacy app-global / distribution `google-qr-sms-helper*.xpi` copies and
+ * machine-specific `addons/google-qr-sms-helper` symlinks from a staged `Camoufox.app`
+ * BEFORE ad-hoc codesigning (P0 #7), so disabled profiles never silently load an
+ * app-global extension.
+ */
+export function purgeLegacyBundledAppExtensions(appBundlePath) {
+    const removed = [];
+    if (!appBundlePath) return removed;
+    const resourcesDir = path.join(appBundlePath, 'Contents', 'Resources');
+
+    const qrAddonLink = path.join(resourcesDir, 'addons', 'google-qr-sms-helper');
+    try {
+        const st = fs.lstatSync(qrAddonLink);
+        if (st.isSymbolicLink() || st.isFile() || st.isDirectory()) {
+            fs.rmSync(qrAddonLink, { recursive: true, force: true });
+            removed.push(qrAddonLink);
+        }
+    } catch {
+        // not present
+    }
+
+    const extensionDirs = [
+        path.join(resourcesDir, 'browser', 'extensions'),
+        path.join(resourcesDir, 'distribution', 'extensions')
+    ];
+    for (const extDir of extensionDirs) {
+        if (!fs.existsSync(extDir)) continue;
+        let entries = [];
+        try {
+            entries = fs.readdirSync(extDir);
+        } catch {
+            continue;
+        }
+        for (const entry of entries) {
+            if (/^google-qr-sms-helper.*\.xpi$/i.test(entry)) {
+                const targetPath = path.join(extDir, entry);
+                try {
+                    fs.rmSync(targetPath, { force: true });
+                    removed.push(targetPath);
+                } catch {
+                    // ignore
+                }
+            }
+        }
+    }
+
+    return removed;
+}
 
 function shouldSkipStagingEntry(name) {
     if (name === '.DS_Store') return true;
@@ -167,6 +214,11 @@ function copyFile(rel) {
     fs.mkdirSync(path.dirname(dst), { recursive: true });
     fs.copyFileSync(src, dst);
 }
+
+function runStageResources() {
+// Automatically compile (when stale) & link sibling xfrpc-ios native netd + plugins + nexus-doh
+linkXfrpcNetd({ repoRoot, vendorDir: path.join(desktopDir, 'vendor', 'netd') });
+packageGoogleQrSmsHelper({ repoRoot });
 
 fs.rmSync(stageRoot, { recursive: true, force: true });
 fs.mkdirSync(stageRoot, { recursive: true });
@@ -381,17 +433,13 @@ if (bundleOffline) {
                 fs.copyFileSync(srcVerJson, path.join(dstVersionDir, 'version.json'));
             }
 
-            // Clean any machine-specific symlinks or per-profile branding from bundled Camoufox.app
+            // Clean any machine-specific symlinks, legacy app-global .xpi extensions (P0 #7),
+            // or per-profile branding from bundled Camoufox.app BEFORE ad-hoc codesigning
+            const purgedLegacyExts = purgeLegacyBundledAppExtensions(dstApp);
+            if (purgedLegacyExts.length > 0) {
+                console.log(`[stage-resources] Purged ${purgedLegacyExts.length} legacy app-global extension artifact(s) from staged Camoufox.app`);
+            }
             if (process.platform === 'darwin') {
-                const addonsDir = path.join(dstApp, 'Contents', 'Resources', 'addons');
-                const qrAddonLink = path.join(addonsDir, 'google-qr-sms-helper');
-                try {
-                    const st = fs.lstatSync(qrAddonLink);
-                    if (st.isSymbolicLink()) {
-                        fs.unlinkSync(qrAddonLink);
-                    }
-                } catch {}
-
                 // Restore clean generic bundle metadata in Info.plist
                 const plistPath = path.join(dstApp, 'Contents', 'Info.plist');
                 if (fs.existsSync(plistPath)) {
@@ -478,3 +526,9 @@ if (process.platform === 'darwin' && stagedCamoufoxApp) {
 verifyStagedMachOMinos(stageRoot, getConfiguredMinSystemVersion());
 
 console.log(`Staged standalone runtime -> ${stageRoot}`);
+}
+
+const isDirectEntry = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (isDirectEntry) {
+    runStageResources();
+}
