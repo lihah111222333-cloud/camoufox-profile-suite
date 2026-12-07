@@ -463,7 +463,17 @@ export class FlowRunner {
         //   ② 提交后没拿到业务回执 —— 被挑战拦截的间接证据（figma 实测：只有 arkose 接口 200，无 signup 请求）
         const container = await this.find('captchaFrames', { timeout: 1500 }).catch(() => null);
         const blockedByReceipt = this.vars.submitBlocked === true;
-        if (!container && !blockedByReceipt) return;
+
+        // 「iframe 存在」不等于「有挑战」。
+        // 实测（2026-12-07 digitalocean）：Friendly Captcha 的 enforcement iframe 在 PoW 通过、
+        // 页面已经跳到 /welcome 之后仍可能残留一小段时间；只按容器存在判定，会把
+        // 「已经通过、正在跳转」误判成「被拦截」，直接推进热接管。
+        // 判据改为：容器存在但内部没有渲染内容 → 不算挑战。
+        const containerIsReal = container ? await this.captchaHasContent() : false;
+        if (!containerIsReal && !blockedByReceipt) {
+            if (container) this.log('[captcha] 容器存在但内部为空，视为无挑战');
+            return;
+        }
 
         // 三级决策（2026-12-07 接入视觉模型后）：
         //   ① 视觉可解且投票达标 → 自动解，然后用「挑战消失 + 业务回执」双重判据验收
@@ -484,6 +494,33 @@ export class FlowRunner {
         if (step?.optional) return;
         throw new FarmError(FAILURE.CAPTCHA_BLOCKED,
             `提交被挑战拦截（回执: ${this.vars.submitReceiptSummary || '无'}）`);
+    }
+
+    /**
+     * 判断挑战容器里是否真有内容。
+     * 空 iframe（body 无文本、无 img/canvas/svg）不算挑战 —— 这是 PoW 已通过、
+     * 页面正在跳转时的典型状态，误判会把成功当失败。
+     */
+    async captchaHasContent() {
+        const re = new RegExp('captcha|arkose|challenge|enforcement|turnstile|recaptcha|hcaptcha|friendly|/fc/', 'i');
+        const frames = this.page.frames().filter((f) => re.test(f.url()));
+        for (const f of frames) {
+            const sig = await f.evaluate(() => ({
+                text: (document.body?.innerText || '').trim().length,
+                media: document.querySelectorAll('img,canvas,svg').length,
+                inputs: document.querySelectorAll('input,button,[role="button"]').length,
+            })).catch(() => null);
+            if (sig && (sig.text > 3 || sig.media > 0 || sig.inputs > 0)) return true;
+        }
+        // 主文档里也可能有非 iframe 形态的挑战（div.frc-captcha、.cf-turnstile 等）
+        const inline = await this.page.evaluate(() => {
+            const nodes = [...document.querySelectorAll('.frc-captcha, .cf-turnstile, #arkose, [data-arkose]')];
+            return nodes.some((n) => {
+                const r = n.getBoundingClientRect();
+                return r.width > 20 && r.height > 20 && (n.innerText || '').trim().length > 0;
+            });
+        }).catch(() => false);
+        return Boolean(inline);
     }
 
     /**
