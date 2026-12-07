@@ -119,7 +119,17 @@ export function createWorkerMailboxReader({ baseUrl, secret, pollMs = DEFAULT_PO
                     .sort((a, b) => Number(b?.ts || 0) - Number(a?.ts || 0));
 
                 for (const item of fresh) {
-                    const links = Array.isArray(item?.links) ? item.links : [];
+                    // &amp; 可能被编码多次（实测对方模板里就有 &amp;amp;），循环解码到稳定为止
+                    const decodeEntities = (u) => {
+                        let s = String(u || '');
+                        for (let i = 0; i < 3; i++) {
+                            const next = s.replace(/&amp;/gi, '&').replace(/&#0*38;/g, '&');
+                            if (next === s) break;
+                            s = next;
+                        }
+                        return s;
+                    };
+                    const links = (Array.isArray(item?.links) ? item.links : []).map(decodeEntities);
                     const link = re ? links.find((u) => re.test(u)) : links[0];
                     if (link) {
                         log(`[mailbox] ${address} 命中链接 ${link.slice(0, 90)}（subject=${item?.subject || ''}）`);
