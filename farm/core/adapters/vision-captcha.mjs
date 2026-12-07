@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// vision-captcha.mjs —— 用领导部署的视觉模型做挑战「识别层」。
+//
+// 端点（2026-12-07 实测可用，自签证书 → 需要 rejectUnauthorized:false）：
+//   视觉检测  https://156.238.245.223:8450  yolov8 / yolov11 / grounding-dino
+//   多模态    https://156.238.245.223:8451  qwen3-vl-8b-instruct（OpenAI 兼容）
+//
+// 边界（务必先读）：这个模块只做「看懂画面 → 输出可执行动作」，
+// 不负责生成绕过策略。它覆盖的是**视觉型**挑战；PoW/行为型挑战（Friendly Captcha、
+// Turnstile）本质上不是视觉问题，这套模型帮不上，不要指望。
+//
+// 覆盖矩阵（实测/推断分别标注）：
+//   ✅ 实测：Arkose「方向匹配」—— Qwen3-VL 能读出左右朝向并给出该点哪个箭头
+//   ✅ 可做：九宫格选择（需把整图切成 3×3 逐格判定）
+//   ✅ 可做：滑块缺口定位（grounding-dino 找缺口）
+//   ✅ 可做：点选类（返回坐标，脚本按坐标点击）
+//   ❌ 无效：Friendly Captcha / Turnstile 的 PoW —— 不是视觉问题
+//   ❌ 无效：行为分析型 —— 看的是轨迹与指纹，不是画面
+
+const DEFAULT_VISION = 'https://156.238.245.223:8450';
+const DEFAULT_QWEN = 'https://156.238.245.223:8451';
+
+function jsonFetch(url, { method = 'GET', headers = {}, body } = {}) {
+    // 自签证书：Node 默认拒绝，联网前必须关掉校验（内网自签场景）
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+    return fetch(url, { method, headers, body });
+}
+
+/** 从模型回复里抠出 JSON（它常包一层 ```json 围栏） */
+export function extractJson(text) {
+    const s = String(text || '');
+    const fence = /\`\`\`(?:json)?\s*([\s\S]*?)\`\`\`/i.exec(s);
+    const cand = fence ? fence[1] : s;
+    const start = cand.indexOf('{');
+    const end = cand.lastIndexOf('}');
+    if (start < 0 || end <= start) return null;
+    try { return JSON.parse(cand.slice(start, end + 1)); } catch { return null; }
+}
+
+/**
+ * @param {object} [opts]
+ * @param {string} [opts.visionUrl]
+ * @param {string} [opts.qwenUrl]
+ * @param {string} [opts.visionKey]
+ * @param {string} [opts.qwenKey]
+ */
+export function createVisionCaptcha({
+    visionUrl = process.env.TP4_VISION_URL || DEFAULT_VISION,
+    qwenUrl = process.env.TP4_QWEN_URL || DEFAULT_QWEN,
+    visionKey = process.env.TP4_VISION_KEY || '',
+    qwenKey = process.env.TP4_QWEN_KEY || '',
+    log = () => {},
+} = {}) {
+    const vKey = visionKey;
+    const qKey = qwenKey;
+
+    return {
+        name: 'vision-captcha',
+
+        async health() {
+            const out = {};
+            try {
+                const r = await jsonFetch(visionUrl + '/healthz');
+                out.vision = r.ok ? await r.json() : { error: r.status };
+            } catch (e) { out.vision = { error: String(e?.message || e) }; }
+            try {
+                const r = await jsonFetch(qwenUrl + '/health');
+                out.qwen = { status: r.status };
+            } catch (e) { out.qwen = { error: String(e?.message || e) }; }
+            return out;
+        },
+
+        /**
+         * 多模态问一句：给图 + 要求严格 JSON 输出。
+         * @returns {Promise<{ok:boolean, data:object|null, raw:string, usage?:object}>}
+         */
+        async askJson({ imageBase64, prompt, maxTokens = 500, mime = 'image/png' }) {
+            const body = {
+                model: 'qwen3-vl-8b-instruct',
+                max_tokens: maxTokens,
+                temperature: 0,
+                messages: [{
+                    role: 'user',
+                    content: [
+                        { type: 'image_url', image_url: { url: `data:${mime};base64,${imageBase64}` } },
+                        { type: 'text', text: prompt },
+                    ],
+                }],
+            };
+            const res = await jsonFetch(qwenUrl + '/v1/chat/completions', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + qKey },
+                body: JSON.stringify(body),
+            });
+            const text = await res.text();
+            if (!res.ok) return { ok: false, data: null, raw: text.slice(0, 400) };
+            let raw = '';
+            let usage = null;
+            try {
+                const j = JSON.parse(text);
+                raw = j.choices?.[0]?.message?.content || '';
+                usage = j.usage || null;
+            } catch { raw = text; }
+            const data = extractJson(raw);
+            if (!data) log('[vision] 模型输出不是合法 JSON，原文前 200 字: ' + raw.slice(0, 200));
+            return { ok: Boolean(data), data, raw, usage };
+        },
+
+        /** Arkose 方向匹配：读出左右朝向与该点哪个箭头 */
+        async matchDirection({ imageBase64 }) {
+            const prompt = [
+                '这是一张 CAPTCHA 截图。严格输出 JSON，不要解释：',
+                '{"challenge_type":"方向匹配/九宫格/滑块/点选/其他",',
+                ' "left_target":"左图朝向 up|down|left|right",',
+                ' "right_current":"右图当前朝向 up|down|left|right",',
+                ' "click_direction":"left|right",',
+                ' "click_count":整数,',
+                ' "confidence":0到1,',
+                ' "reason":"一句话"}',
+            ].join('\n');
+            return this.askJson({ imageBase64, prompt, maxTokens: 400 });
+        },
+
+        /**
+         * 九宫格选择：调用方需先把整图切成 9 块分别传进来，
+         * 这里只做「单格是否包含目标」的判定，避免模型对网格坐标的臆测。
+         */
+        async classifyCell({ imageBase64, target }) {
+            const prompt = [
+                `判断这张图里是否包含「${target}」。严格输出 JSON：`,
+                '{"contains":true|false,"confidence":0到1,"reason":"一句话"}',
+            ].join('\n');
+            return this.askJson({ imageBase64, prompt, maxTokens: 150 });
+        },
+
+        /** 点选/滑块：用 grounding-dino 返回坐标（开放词表，prompt 用英文句号分隔） */
+        async locate({ imageBase64, prompt, conf = 0.25, model = 'grounding-dino' }) {
+            const body = { model, prompt, conf, image_base64: imageBase64 };
+            const res = await jsonFetch(visionUrl + '/v1/detect', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + vKey },
+                body: JSON.stringify(body),
+            });
+            const text = await res.text();
+            if (!res.ok) return { ok: false, error: text.slice(0, 300) };
+            try { return { ok: true, ...JSON.parse(text) }; } catch { return { ok: false, error: text.slice(0, 300) }; }
+        },
+    };
+}
+
+export default createVisionCaptcha;
