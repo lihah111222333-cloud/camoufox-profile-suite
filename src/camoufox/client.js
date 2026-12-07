@@ -493,9 +493,16 @@ async function getOrCreateSharedBrowser(options) {
     const targetOs = normalizeTargetOs(options.os);
     const headless = options.headless ?? (process.env.CAMOUFOX_HEADLESS === 'true');
     const humanize = options.humanize !== undefined ? options.humanize : true;
+    const canvasNoise = options.canvas_noise ?? true;
     const profilesDir = resolveProfilesRoot(options.profilesDir || getDefaultProfilesDirectory());
     const env = buildNativeLogEnvironment(options.env);
-    const configKey = JSON.stringify({ profilesDir, headless, humanize, env });
+    const configKey = JSON.stringify({
+        profilesDir,
+        headless,
+        humanize,
+        canvas_noise: canvasNoise,
+        env
+    });
 
     const existing = sharedBrowsers.get(configKey);
     if (existing && existing.browser?.isConnected?.() !== false) return existing.promise;
@@ -515,7 +522,7 @@ async function getOrCreateSharedBrowser(options) {
             os: targetOs,
             headless,
             humanize,
-            canvas_noise: options.canvas_noise ?? true,
+            canvas_noise: canvasNoise,
             env
         });
 
@@ -1403,15 +1410,70 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 mergedOptions.locale || (!geoip ? mergedOptions.resolvedLocale : null) || null;
             const effectiveTimezoneId =
                 mergedOptions.timezoneId || (!geoip ? mergedOptions.resolvedTimezoneId : null) || null;
-            const effectiveLaunchConfig =
-                hasExplicitGeolocation && playwrightGeolocation
+            const effectiveFirefoxUserPrefs = {
+                ...(mergedOptions.firefox_user_prefs || {}),
+                ...(launchOptions.firefox_user_prefs || {}),
+                ...(launchOptions.firefoxUserPrefs || {})
+            };
+            const geoPermissionPref = effectiveFirefoxUserPrefs['permissions.default.geo'];
+            const explicitPermissions = Array.isArray(contextOptions.permissions)
+                ? contextOptions.permissions
+                : [];
+            const geolocationExplicitlyGranted =
+                explicitPermissions.includes('geolocation') || geoPermissionPref === 1;
+            const shouldPassPlaywrightGeolocation = Boolean(
+                hasExplicitGeolocation &&
+                    playwrightGeolocation &&
+                    geolocationExplicitlyGranted &&
+                    geoPermissionPref !== 0
+            );
+            const hardwareProfilePreset =
+                !useSharedBrowser &&
+                (mergedOptions.presetId || mergedOptions.hardwareProfile)
+                    ? resolveDeterministicDeviceProfile(profileId, {
+                          os: targetOs,
+                          presetId: mergedOptions.presetId || mergedOptions.preset || undefined
+                      })
+                    : null;
+            const hardwareProfileConfig = {};
+            if (hardwareProfilePreset) {
+                const hwCores = hardwareProfilePreset.navigator?.hardwareConcurrency;
+                if (Number.isInteger(hwCores) && hwCores > 0) {
+                    hardwareProfileConfig['navigator.hardwareConcurrency'] = hwCores;
+                }
+                const hwVendor = hardwareProfilePreset.webgl?.unmaskedVendor;
+                const hwRenderer = hardwareProfilePreset.webgl?.unmaskedRenderer;
+                if (hwVendor) hardwareProfileConfig['webGl:vendor'] = hwVendor;
+                if (hwRenderer) hardwareProfileConfig['webGl:renderer'] = hwRenderer;
+                const hwScreen = hardwareProfilePreset.screen;
+                if (hwScreen && Number.isFinite(hwScreen.width) && Number.isFinite(hwScreen.height)) {
+                    hardwareProfileConfig['screen.width'] = hwScreen.width;
+                    hardwareProfileConfig['screen.height'] = hwScreen.height;
+                    if (Number.isFinite(hwScreen.availWidth)) {
+                        hardwareProfileConfig['screen.availWidth'] = hwScreen.availWidth;
+                    }
+                    if (Number.isFinite(hwScreen.availHeight)) {
+                        hardwareProfileConfig['screen.availHeight'] = hwScreen.availHeight;
+                    }
+                    if (Number.isFinite(hwScreen.colorDepth)) {
+                        hardwareProfileConfig['screen.colorDepth'] = hwScreen.colorDepth;
+                        hardwareProfileConfig['screen.pixelDepth'] = hwScreen.colorDepth;
+                    }
+                }
+            }
+            const mergedLaunchConfig = {
+                ...hardwareProfileConfig,
+                ...(hasExplicitGeolocation && playwrightGeolocation
                     ? {
                           'geolocation:latitude': playwrightGeolocation.latitude,
                           'geolocation:longitude': playwrightGeolocation.longitude,
-                          'geolocation:accuracy': playwrightGeolocation.accuracy ?? 35,
-                          ...(mergedOptions.config || {})
+                          'geolocation:accuracy': playwrightGeolocation.accuracy ?? 35
                       }
-                    : mergedOptions.config || null;
+                    : {}),
+                ...(mergedOptions.config || {})
+            };
+            const effectiveLaunchConfig =
+                Object.keys(mergedLaunchConfig).length > 0 ? mergedLaunchConfig : null;
 
             if (useSharedBrowser) {
                 browser = await getOrCreateSharedBrowser({
@@ -1419,7 +1481,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     headless,
                     humanize,
                     profilesDir,
-                    canvas_noise: true,
+                    canvas_noise: mergedOptions.canvas_noise ?? true,
                     env
                 });
                 ownsBrowser = false;
@@ -1429,7 +1491,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     os: targetOs,
                     ...(normalizedProxy ? { proxy: normalizedProxy } : {}),
                     ...(mergedOptions.webrtc_ip ? { webrtc_ip: mergedOptions.webrtc_ip } : {}),
-                    ...(hasExplicitGeolocation && playwrightGeolocation
+                    ...(shouldPassPlaywrightGeolocation
                         ? { geolocation: playwrightGeolocation }
                         : {}),
                     ...(effectiveLocale ? { locale: effectiveLocale } : {}),
@@ -1492,7 +1554,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
 
                 const contextOpts = {
                     ...(effectiveTimezoneId ? { timezoneId: effectiveTimezoneId } : {}),
-                    ...(hasExplicitGeolocation && playwrightGeolocation
+                    ...(shouldPassPlaywrightGeolocation
                         ? { geolocation: playwrightGeolocation }
                         : {}),
                     ...contextOptions,

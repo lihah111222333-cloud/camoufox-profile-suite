@@ -239,6 +239,19 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         webgpuMaxBufferSize: 2147483648,
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
+    'NVIDIA GeForce GTX 980': Object.freeze({
+        model: 'NVIDIA GeForce GTX 980',
+        vendor: 'nvidia',
+        architecture: 'maxwell',
+        tier: 'mid-discrete',
+        gpuCores: 16,
+        fp32Tflops: 4.98,
+        memoryBandwidthGBps: 224.3,
+        pixelFillRateGPixels: 77.8,
+        textureFillRateGTexels: 155.6,
+        webgpuMaxBufferSize: 2147483648,
+        webgpuMaxComputeWorkgroupSizeX: 1024
+    }),
 
     // =========================================================================
     // B. Apple Silicon Unified GPUs (M1 / M2 / M3 / M4 / M5 Base, Pro, Max, Ultra)
@@ -253,7 +266,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 68.25,
         pixelFillRateGPixels: 41.0,
         textureFillRateGTexels: 82.0,
-        webgpuMaxBufferSize: 2147483648,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M1 Pro': Object.freeze({
@@ -266,7 +280,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 204.8,
         pixelFillRateGPixels: 82.0,
         textureFillRateGTexels: 164.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M1 Max': Object.freeze({
@@ -279,7 +294,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 409.6,
         pixelFillRateGPixels: 164.0,
         textureFillRateGTexels: 328.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M1 Ultra': Object.freeze({
@@ -292,7 +308,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 819.2,
         pixelFillRateGPixels: 328.0,
         textureFillRateGTexels: 656.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M2': Object.freeze({
@@ -305,7 +322,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 102.4,
         pixelFillRateGPixels: 55.0,
         textureFillRateGTexels: 110.0,
-        webgpuMaxBufferSize: 2147483648,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M2 Pro': Object.freeze({
@@ -318,7 +336,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 204.8,
         pixelFillRateGPixels: 108.0,
         textureFillRateGTexels: 216.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M2 Max': Object.freeze({
@@ -331,7 +350,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 409.6,
         pixelFillRateGPixels: 216.0,
         textureFillRateGTexels: 432.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M2 Ultra': Object.freeze({
@@ -344,7 +364,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 819.2,
         pixelFillRateGPixels: 432.0,
         textureFillRateGTexels: 864.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M3': Object.freeze({
@@ -357,7 +378,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 102.4,
         pixelFillRateGPixels: 64.0,
         textureFillRateGTexels: 128.0,
-        webgpuMaxBufferSize: 2147483648,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M3 Pro': Object.freeze({
@@ -370,7 +392,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 153.6,
         pixelFillRateGPixels: 116.0,
         textureFillRateGTexels: 232.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M3 Max': Object.freeze({
@@ -383,7 +406,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 409.6,
         pixelFillRateGPixels: 256.0,
         textureFillRateGTexels: 512.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M3 Ultra': Object.freeze({
@@ -396,7 +420,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 819.2,
         pixelFillRateGPixels: 512.0,
         textureFillRateGTexels: 1024.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M4': Object.freeze({
@@ -409,7 +434,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 120.0,
         pixelFillRateGPixels: 72.0,
         textureFillRateGTexels: 144.0,
-        webgpuMaxBufferSize: 2147483648,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M4 Pro': Object.freeze({
@@ -422,7 +448,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 273.0,
         pixelFillRateGPixels: 162.0,
         textureFillRateGTexels: 324.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M4 Max': Object.freeze({
@@ -435,7 +462,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 546.0,
         pixelFillRateGPixels: 288.0,
         textureFillRateGTexels: 576.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M4 Ultra': Object.freeze({
@@ -448,7 +476,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 1092.0,
         pixelFillRateGPixels: 576.0,
         textureFillRateGTexels: 1152.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M5': Object.freeze({
@@ -461,7 +490,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 153.6,
         pixelFillRateGPixels: 86.0,
         textureFillRateGTexels: 172.0,
-        webgpuMaxBufferSize: 2147483648,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M5 Pro': Object.freeze({
@@ -474,7 +504,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 300.0,
         pixelFillRateGPixels: 185.0,
         textureFillRateGTexels: 370.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M5 Max': Object.freeze({
@@ -487,7 +518,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 600.0,
         pixelFillRateGPixels: 350.0,
         textureFillRateGTexels: 700.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
     'Apple M5 Ultra': Object.freeze({
@@ -500,7 +532,8 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         memoryBandwidthGBps: 1200.0,
         pixelFillRateGPixels: 700.0,
         textureFillRateGTexels: 1400.0,
-        webgpuMaxBufferSize: 4294967296,
+        webgpuMaxBufferSize: 2147483644,
+        allowedWebgpuMaxBufferSizes: Object.freeze([2147483644, 2147483648, 4294967296]),
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
 
@@ -611,6 +644,19 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
         webgpuMaxBufferSize: 2147483648,
         webgpuMaxComputeWorkgroupSizeX: 1024
     }),
+    'AMD Radeon R9 200 Series': Object.freeze({
+        model: 'AMD Radeon R9 200 Series',
+        vendor: 'amd',
+        architecture: 'gcn-2',
+        tier: 'mid-discrete',
+        gpuCores: 40,
+        fp32Tflops: 4.85,
+        memoryBandwidthGBps: 320.0,
+        pixelFillRateGPixels: 60.6,
+        textureFillRateGTexels: 151.5,
+        webgpuMaxBufferSize: 2147483648,
+        webgpuMaxComputeWorkgroupSizeX: 1024
+    }),
 
     // =========================================================================
     // D. Intel Arc, Iris Xe, Iris Plus & UHD Graphics + Qualcomm Adreno X1
@@ -618,7 +664,7 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
     'Intel(R) Arc(TM) 140V Graphics': Object.freeze({
         model: 'Intel(R) Arc(TM) 140V Graphics',
         vendor: 'intel',
-        architecture: 'xe-2',
+        architecture: 'xe2-lpg',
         tier: 'modern-igpu',
         gpuCores: 8,
         fp32Tflops: 4.2,
@@ -892,15 +938,15 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
 
 /**
  * Lookup the physical GPU performance specification for a WebGL `unmaskedRenderer` string
- * or explicit `gpuModel` name.
+ * or explicit `gpuModel` name. Returns `null` when the GPU string is empty or unrecognized.
  *
  * @param {string} rendererOrModel
- * @returns {object}
+ * @returns {object | null}
  */
 export function lookupGpuPerformanceSpec(rendererOrModel) {
     const raw = String(rendererOrModel || '').trim();
     if (!raw) {
-        return GPU_PERFORMANCE_SPEC_CATALOG['Apple M5 Pro'];
+        return null;
     }
 
     if (GPU_PERFORMANCE_SPEC_CATALOG[raw]) {
@@ -942,11 +988,13 @@ export function lookupGpuPerformanceSpec(rendererOrModel) {
     if (/GTX\s*1660\s*(?:SUPER|Ti)/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['NVIDIA GeForce GTX 1660 SUPER'];
     if (/GTX\s*1660/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['NVIDIA GeForce GTX 1660'];
     if (/GTX\s*1650/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['NVIDIA GeForce GTX 1650'];
+    if (/GTX\s*980/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['NVIDIA GeForce GTX 980'];
     if (/RX\s*7900/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon RX 7900 XTX'];
     if (/RX\s*(?:7800|7700|6950|6900)/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon RX 7800 XT'];
     if (/RX\s*6800|RX\s*6000M?\/7000M?/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon RX 6800 XT'];
     if (/RX\s*(?:6750|6700|7600)/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon RX 6700 XT'];
     if (/RX\s*66\d0/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon RX 6600'];
+    if (/Radeon(?:\(TM\))?\s*R9\s*2\d{2}/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon R9 200 Series'];
     if (/W6[89]00X|Vega\s*II/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon Pro W6800X'];
     if (/5700(?:\s*XT)?|W5[57]00X|W6600X|Vega\s*(?:48|56|64)|Radeon\s+Pro\s+Desktop/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon Pro 5700 XT'];
     if (/5500(?:\s*XT|M)?|5600M|5300M?|580X|575X|570X|560X|555X|Vega\s*(?:16|20)|Radeon\s+Pro\s+Mobile/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['AMD Radeon Pro 5500M'];
@@ -964,7 +1012,7 @@ export function lookupGpuPerformanceSpec(rendererOrModel) {
     if (/Adreno.*X1-45/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['Qualcomm(R) Adreno(TM) X1-45 GPU'];
     if (/Adreno.*X1|Qualcomm.*Adreno/i.test(raw)) return GPU_PERFORMANCE_SPEC_CATALOG['Qualcomm(R) Adreno(TM) X1-85 GPU'];
 
-    return GPU_PERFORMANCE_SPEC_CATALOG['Apple M5 Pro'];
+    return null;
 }
 
 const BASELINE_REQUIRED = 'GPU diagnostics require an explicit baseline with positive performance metrics';
@@ -1001,6 +1049,9 @@ export function computeGpuPerformanceScalingWeights(targetGpuOrProfile, options 
     }
 
     const targetGpuSpec = lookupGpuPerformanceSpec(rendererOrModel);
+    if (!targetGpuSpec) {
+        throw new Error(`Unknown GPU performance model: "${rendererOrModel || '(empty)'}"`);
+    }
 
     const computeTimeMultiplier = Number(
         (hostBaseline.hostFp32Tflops / targetGpuSpec.fp32Tflops).toFixed(6)
@@ -1094,7 +1145,7 @@ export function scaleGpuExecutionDurationMs(hostElapsedMs, scalingWeights, optio
 export function validateGpuPerformanceScalingCoherence(telemetry) {
     const issues = [];
     if (!telemetry || typeof telemetry !== 'object') {
-        return { passed: true, issues };
+        return { passed: true, measured: false, skipped: true, issues };
     }
 
     const rawGpuPerf = telemetry.gpuPerformance || telemetry.hardwareProfile?.gpuPerformance || null;
@@ -1104,7 +1155,7 @@ export function validateGpuPerformanceScalingCoherence(telemetry) {
             ? telemetry.gpuPerformanceState
             : null;
     if (!gpuPerf && !reportedState) {
-        return { passed: true, issues };
+        return { passed: true, measured: false, skipped: true, issues };
     }
     const activePerf = gpuPerf || reportedState;
 
@@ -1120,7 +1171,7 @@ export function validateGpuPerformanceScalingCoherence(telemetry) {
             hostBaseline: activePerf.hostBaseline
         });
     } catch (error) {
-        return { passed: false, issues: [error.message] };
+        return { passed: false, measured: true, skipped: false, issues: [error.message] };
     }
     const targetSpec = expectedWeights.targetGpuSpec;
     const hostBase = expectedWeights.hostBaseline;
@@ -1132,15 +1183,14 @@ export function validateGpuPerformanceScalingCoherence(telemetry) {
             );
         }
         const expectedModel = gpuPerf.targetGpuSpec?.model || gpuPerf.targetGpuModel || targetSpec.model;
-        if (
-            reportedState.targetGpuModel &&
-            expectedModel &&
-            lookupGpuPerformanceSpec(reportedState.targetGpuModel).model !==
-                lookupGpuPerformanceSpec(expectedModel).model
-        ) {
-            issues.push(
-                `Reported GPU performance state model "${reportedState.targetGpuModel}" contradicts expected profile GPU "${expectedModel}"`
-            );
+        if (reportedState.targetGpuModel && expectedModel) {
+            const reportedSpec = lookupGpuPerformanceSpec(reportedState.targetGpuModel);
+            const expectedSpec = lookupGpuPerformanceSpec(expectedModel);
+            if (!reportedSpec || !expectedSpec || reportedSpec.model !== expectedSpec.model) {
+                issues.push(
+                    `Reported GPU performance state model "${reportedState.targetGpuModel}" contradicts expected profile GPU "${expectedModel}"`
+                );
+            }
         }
         if (
             reportedState.computeTimeMultiplier !== undefined &&
@@ -1160,14 +1210,13 @@ export function validateGpuPerformanceScalingCoherence(telemetry) {
     }
 
     const claimedGpuModel = activePerf.targetGpuSpec?.model || activePerf.targetGpuModel || null;
-    if (
-        claimedGpuModel &&
-        telemetry.webgl?.unmaskedRenderer &&
-        lookupGpuPerformanceSpec(claimedGpuModel).model !== targetSpec.model
-    ) {
-        issues.push(
-            `GPU performance scaler model mismatch: gpuPerformance targets "${claimedGpuModel}" but WebGL renderer resolves to "${targetSpec.model}"`
-        );
+    if (claimedGpuModel && telemetry.webgl?.unmaskedRenderer) {
+        const claimedSpec = lookupGpuPerformanceSpec(claimedGpuModel);
+        if (!claimedSpec || claimedSpec.model !== targetSpec.model) {
+            issues.push(
+                `GPU performance scaler model mismatch: gpuPerformance targets "${claimedGpuModel}" but WebGL renderer resolves to "${targetSpec.model}"`
+            );
+        }
     }
 
     if (activePerf.antiPenetrationActive === false) {
@@ -1225,14 +1274,19 @@ export function validateGpuPerformanceScalingCoherence(telemetry) {
         telemetry.webgpu?.limits?.maxBufferSize ??
         reportedState?.webgpuMaxBufferSize ??
         activePerf.webgpuMaxBufferSize;
+    const allowedMaxBuffers = Array.isArray(targetSpec.allowedWebgpuMaxBufferSizes)
+        ? targetSpec.allowedWebgpuMaxBufferSizes
+        : targetSpec.webgpuMaxBufferSize
+          ? [targetSpec.webgpuMaxBufferSize]
+          : [];
     if (
         reportedMaxBuf !== undefined &&
         reportedMaxBuf !== null &&
-        targetSpec.webgpuMaxBufferSize &&
-        Number(reportedMaxBuf) !== targetSpec.webgpuMaxBufferSize
+        allowedMaxBuffers.length > 0 &&
+        !allowedMaxBuffers.includes(Number(reportedMaxBuf))
     ) {
         issues.push(
-            `WebGPU maxBufferSize mismatch for "${targetSpec.model}": reported ${reportedMaxBuf} vs expected ${targetSpec.webgpuMaxBufferSize}`
+            `WebGPU maxBufferSize mismatch for "${targetSpec.model}": reported ${reportedMaxBuf} vs expected ${allowedMaxBuffers.join(' or ')}`
         );
     }
 
@@ -1253,6 +1307,8 @@ export function validateGpuPerformanceScalingCoherence(telemetry) {
 
     return {
         passed: issues.length === 0,
+        measured: true,
+        skipped: false,
         issues
     };
 }
