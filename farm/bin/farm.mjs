@@ -192,6 +192,19 @@ async function buildMailboxPool(args, log = () => {}) {
     });
 }
 
+/** 热接管控制器：只在显式 --handoff 时启用（默认关，避免无人值守时白等 5 分钟） */
+async function buildHandoff(args) {
+    const on = args.handoff === true || args.handoff === 'true' || process.env.FARM_HANDOFF === '1';
+    if (!on) return undefined;
+    const { createHandoffStore, createHandoffController } = await import('../core/handoff.js');
+    const ttlSec = Number(args['handoff-ttl'] || 300);
+    return createHandoffController({
+        store: createHandoffStore({ file: args['handoff-log'] || process.env.FARM_HANDOFF_LOG }),
+        ttlMs: (Number.isFinite(ttlSec) && ttlSec > 0 ? ttlSec : 300) * 1000,
+        log: (m) => console.log(m),
+    });
+}
+
 async function cmdMailbox(args) {
     const action = args._[1] || 'balance';
     const pool = await buildMailboxPool(args, (m) => console.log(m));
@@ -250,6 +263,7 @@ async function cmdRun(args) {
             ? (await import('../core/adapters/netd-sms.mjs')).createNetdSmsAdapter()
             : undefined,
         mailbox: await buildMailboxPool(args, (m) => console.log(m)),
+        handoff: await buildHandoff(args),
         dryRun: Boolean(args['dry-run']),
         resume: Boolean(args.resume),
         ledgerPath: args.ledger,

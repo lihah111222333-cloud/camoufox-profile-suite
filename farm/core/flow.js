@@ -381,6 +381,12 @@ export class FlowRunner {
             return;
         }
 
+        // 挑战存在且没有自动解题器：
+        //   有热接管能力就交给人工（不关页面、不换出口），否则停在 CAPTCHA_BLOCKED。
+        if (this.deps.handoff && step?.handoff !== false) {
+            return this.handoffToHuman(step);
+        }
+
         // wait 策略：轮询挑战是否消失
         const timeout = step?.timeout || 120000;
         const deadline = Date.now() + timeout;
@@ -692,6 +698,56 @@ export class FlowRunner {
         await this.page.goto(res.link, { waitUntil: 'domcontentloaded', timeout: step.gotoTimeout || 60000 });
         await this.page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
         return res.link;
+    }
+
+    /**
+     * 热接管：把挑战交给人工，但保持当前页签与出口不关。
+     * 判定链：挑战消失 → 自动重试一次提交 → 只认非挑战类 2xx 业务回执。
+     */
+    async handoffToHuman(step) {
+        const handoff = this.deps.handoff;
+        // 接管期间重新挂回执监听：click 阶段的监听已经卸掉了，
+        // 而人工过完挑战后触发的那次提交才是要认的证据。
+        const posts = [];
+        const onResponse = (res) => {
+            try {
+                const req = res.request();
+                if (req.method() !== 'POST') return;
+                posts.push({ url: String(res.url()).slice(0, 140), status: res.status() });
+            } catch { /* 忽略 */ }
+        };
+        try { this.page.on('response', onResponse); } catch { /* 忽略 */ }
+
+        let result;
+        try {
+            result = await handoff.awaitHuman({
+                meta: {
+                    jobId: this.vars.jobId || '',
+                    targetId: this.target.id,
+                    country: this.env?.country || '',
+                    profileId: this.vars.profileId || '',
+                    email: this.vars.email,
+                    exitProxy: this.vars.exitProxy || '',
+                    url: this.page.url(),
+                    challengeType: this.target.captcha,
+                },
+                isChallengePresent: async () => Boolean(await this.find('captchaFrames', { timeout: 800 })),
+                retrySubmit: step.handoffRetrySubmit
+                    ? async () => {
+                        const btn = await this.find(step.handoffRetrySubmit, { timeout: 8000 });
+                        if (btn) await this.clickEl(btn.el);
+                    }
+                    : null,
+                hasSuccessReceipt: async () => handoff.isBusinessReceipt(posts),
+            });
+        } finally {
+            try { this.page.off('response', onResponse); } catch { /* 忽略 */ }
+        }
+
+        if (!result?.resumed) {
+            throw new FarmError(FAILURE.CAPTCHA_BLOCKED, `人工接管未完成（${result?.evidence || 'unknown'}）`);
+        }
+        return result;
     }
 
     /** 从邮箱读验证码 */

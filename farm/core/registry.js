@@ -130,7 +130,9 @@ const EMAIL_STAGED_SIGNUP = [
     },
     { kind: 'fill', to: 'passwordInput', value: '$password' },
     { kind: 'check', to: 'agreeCheckbox', optional: true },
-    { kind: 'captcha', optional: true },
+    // 提交前的挑战检测保持「可选」语义，不触发接管：
+    // Arkose 是点了提交才拉起，提交前接管会把人工叫到错误的时机。
+    { kind: 'captcha', optional: true, handoff: false },
     { kind: 'click', to: 'submitButton' },
     { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 45000 }
 ];
@@ -158,7 +160,8 @@ const EMAIL_MAGIC_LINK_SIGNUP = [
     // 提交后才触发的反机器人挑战（figma 用 Arkose）：2026-12-07 实测提交只发出
     // POST /api/arkose/on_for_user 200，没有任何 signup 请求 —— 注册被挑战拦住。
     // 这里必须再查一次，否则会变成「空等 180 秒收信」，把挑战拦截误记成站点不发信。
-    { kind: 'captcha', timeout: 20000 },
+    // 挑战交给人工：热接管期间页面与出口不关；人工过完后自动重试一次提交并只认业务回执
+    { kind: 'captcha', timeout: 20000, handoffRetrySubmit: 'submitButton' },
     { kind: 'emailLink', linkMatch: 'figma\\.com', timeout: 180000, gotoTimeout: 60000 },
     { kind: 'waitVisible', ready: [{ key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
 ];

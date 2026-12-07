@@ -157,6 +157,7 @@ async function runJob({ job, options, ledger, log }) {
             deps: {
                 sms: options.sms,
                 mailbox: options.mailbox,
+                handoff: options.handoff,
                 captcha: options.captcha,
                 captchaPolicy: options.captchaPolicy,
                 human,
@@ -164,6 +165,11 @@ async function runJob({ job, options, ledger, log }) {
                 log
             }
         });
+
+        // 接管需要这些上下文：profileId 用于人工定位窗口，exitProxy 用于确认出口没被换掉
+        runner.vars.jobId = profileId;
+        runner.vars.profileId = profileId;
+        runner.vars.exitProxy = proxy ? String(proxy).replace(/:[^:@/]+@/, ':***@') : '(直连)';
 
         await runner.run();
         record.status = 'success';
