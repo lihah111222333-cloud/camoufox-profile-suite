@@ -182,6 +182,32 @@ const EMAIL_GATEWAY_SIGNUP = [
     { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
 ];
 
+// 「网关分流 + 跨 URL 表单」型（digitalocean 实测）：
+//   /registrations/new 首屏只有一个 TOS checkbox + 三个 SSO 按钮，没有邮箱字段；
+//   必须 ① 关 OneTrust ② 勾 TOS（不勾会报 "Agreeing to the terms is required" 且 URL 不变）
+//   ③ 点 "Sign Up with Email" → URL 切到 /registrations/email 才出现 name/email/password。
+// 这是「同一逻辑跨了两个 URL」，所以中间必须用 urlPattern 做步间就绪判据。
+const EMAIL_GATEWAY_TOS_SIGNUP = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'dismissOverlays', timeout: 6000, maxClicks: 2 },
+    // TOS 是必经勾选，不能标 optional：不勾点了也不会推进，只会报错停在原地
+    { kind: 'check', to: 'agreeCheckbox', timeout: 8000 },
+    { kind: 'click', to: 'gatewayButton', timeout: 12000 },
+    {
+        kind: 'waitVisible',
+        ready: [{ urlPattern: '/registrations/email' }, { key: 'emailInput' }],
+        dismissOnStall: true,
+        timeout: 30000
+    },
+    { kind: 'fill', to: 'nameInput', value: '$fullName', optional: true },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'fill', to: 'passwordInput', value: '$password' },
+    { kind: 'captcha', optional: true, handoff: false },
+    { kind: 'click', to: 'submitButton', requestsEmail: true, receiptWaitMs: 5000, requireSignupPost: true },
+    { kind: 'captcha', timeout: 20000, handoffRetrySubmit: 'submitButton' },
+    { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }, { key: 'successMarker' }], timeout: 60000 }
+];
+
 // 「先验邮箱、后设密码」型（微软 outlook 实测）：
 //   填邮箱 → Next → 立刻发码（POST /API/Proofs/SendOtt 200）→ "Verify your email" 六格输入
 //   → 填码 → 密码 → 姓名/生日 ……
@@ -264,10 +290,14 @@ export const TARGETS = Object.freeze({
     }),
     gemini: def({
         id: 'gemini', label: 'Google / Gemini', sku: SKU.AI, tier: 'premium',
-        signupUrl: 'https://gemini.google.com/',
+        // 2026-12-07 子 agent 只读补采：gemini.google.com 是未登录产品落地页（inputs=[]，只有 Sign in），
+        // 根本没有邮箱注册表单。真注册走 accounts.google.com（302 到 lifecycle/steps/signup/name）。
+        // 而且那里的挑战是 reCAPTCHA **Enterprise**，registry 原先写的 recaptcha-v2 不符。
+        // 结论：Gemini 没有独立注册链，复用 google 的 delegate gmail 流程。
+        signupUrl: 'https://accounts.google.com/signup',
         phoneStage: PHONE_STAGE.NONE,
-        captcha: 'recaptcha-v2',
-        flow: EMAIL_SIGNUP
+        captcha: 'recaptcha-enterprise',
+        flow: [{ kind: 'delegate', handler: 'gmail' }]
     }),
     perplexity: def({
         id: 'perplexity', label: 'Perplexity', sku: SKU.AI, tier: 'standard',
@@ -380,7 +410,20 @@ export const TARGETS = Object.freeze({
         id: 'digitalocean', label: 'DigitalOcean', sku: SKU.CLOUD, tier: 'standard',
         signupUrl: 'https://cloud.digitalocean.com/registrations/new',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
-        flow: EMAIL_SIGNUP
+        // 2026-12-07 子 agent 只读补采：首屏只有 TOS checkbox + 三个 SSO 按钮，
+        // 勾 TOS 并点 "Sign Up with Email" 后 URL 才切到 /registrations/email，
+        // 那时才出现三个带 data-testid 的字段。
+        selectors: {
+            agreeCheckbox: ['#agreeTosRegistration-agreeTosRegistration', '[data-testid="checkbox-input"]'],
+            gatewayButton: ['button:has-text("Sign Up with Email")'],
+            nameInput: ['[data-testid="name-input"]'],
+            emailInput: ['[data-testid="email-input"]'],
+            passwordInput: ['[data-testid="password-input"]'],
+            // 提交按钮没有 testid，只能按文案；配合 effectGateClick 防静默点空
+            submitButton: ['button:has-text("Sign Up")', 'button[type="submit"]']
+        },
+        effectGateClick: true,
+        flow: EMAIL_GATEWAY_TOS_SIGNUP
     }),
     vultr: def({
         id: 'vultr', label: 'Vultr', sku: SKU.CLOUD, tier: 'standard',
