@@ -1,0 +1,203 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// probe.js —— 只读探活 v2：把「原始页面事实」与「候选池命中」拆成两层。
+//
+// v1 的问题（2026-12-06 外部评审指出，实测复核成立）：用「全局候选池是否命中」
+// 反推页面有没有表单，导致 NO-FORM 成了大杂烩 —— google 首屏是 firstName/lastName、
+// bybit 有 email+password、okx 首屏本来就有输入框，只因候选池没覆盖就被错归成 NO-FORM。
+//
+// v2 每站记录四组零副作用信号：
+//   S1 原始可见输入计数（脱离候选池，含同源 iframe 与开放 Shadow DOM），有输入但池 0 命中 → CUSTOM-FORM
+//   S2 URL/重定向指纹：HTTP 状态码、signupUrl 与 finalUrl 的路径差异、title 与 h1/h2
+//   S3 只读 CTA 盘点（不点击）：区分「<a href=注册路径>」（入口 URL 指错页）与「<button>继续」（展示页需先点）
+//   S4 都不明显 → NO-FORM-UNKNOWN，留给人工抽查，不用脆弱启发式硬猜
+//
+// 运行前提（2026-12-06 实测）：浏览器经 socks 代理必须开
+// firefox pref network.proxy.socks_remote_dns=true，否则本机代理软件把域名解析成
+// 198.18.x 假地址，代理侧直接拒绝连接；出口 10–20 分钟掉线一次，前后都要验健康。
+
+import { TARGETS, SELECTORS } from './registry.js';
+
+const DEFAULT_KEYS = ['emailInput', 'passwordInput', 'submitButton'];
+
+const CTA_TEXT_RE = /sign\s?up|signup|create (an )?account|get started|continue with email|register|join (now|free)|注册|创建账号|立即注册/i;
+const SIGNUP_PATH_RE = /(sign[\s_-]?up|register|create[-_]?account|join|registrieren|inscription)/i;
+const LOGIN_PATH_RE = /(login|log-in|sign[\s_-]?in|auth|passport)/i;
+
+/** S1：原始可见输入（脱离候选池） */
+async function rawVisibleInputs(page) {
+    return page.evaluate(() => {
+        const ok = ['text', 'email', 'password', 'tel', 'search', ''];
+        const out = [];
+        const push = (el, scope) => {
+            const r = el.getBoundingClientRect();
+            const st = getComputedStyle(el);
+            if (r.width <= 2 || r.height <= 2) return;
+            if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return;
+            const type = (el.getAttribute('type') || 'text').toLowerCase();
+            if (!ok.includes(type)) return;
+            out.push({
+                name: el.getAttribute('name') || null,
+                id: el.id || null,
+                type,
+                scope
+            });
+        };
+        for (const el of document.querySelectorAll('input')) push(el, 'main');
+        for (const f of Array.from(document.querySelectorAll('iframe'))) {
+            try {
+                const d = f.contentDocument;
+                if (!d) continue;
+                for (const el of d.querySelectorAll('input')) push(el, 'iframe');
+            } catch { /* 跨源 */ }
+        }
+        const walk = (root) => {
+            for (const el of root.querySelectorAll('*')) {
+                if (el.shadowRoot) {
+                    for (const inner of el.shadowRoot.querySelectorAll('input')) push(inner, 'shadow');
+                    walk(el.shadowRoot);
+                }
+            }
+        };
+        try { walk(document); } catch { /* 忽略 */ }
+        return out.slice(0, 20);
+    }).catch(() => []);
+}
+
+/** S3：只读 CTA 盘点（不点击） */
+async function ctaInventory(page) {
+    return page.evaluate(() => {
+        const re = /sign\s?up|signup|create (an )?account|get started|continue with email|register|join (now|free)/i;
+        const links = [];
+        for (const a of document.querySelectorAll('a[href]')) {
+            const txt = (a.innerText || a.textContent || '').trim().slice(0, 40);
+            if (!txt || !re.test(txt)) continue;
+            const r = a.getBoundingClientRect();
+            if (r.width <= 2 || r.height <= 2) continue;
+            links.push({ text: txt, href: a.getAttribute('href') });
+        }
+        const buttons = [];
+        for (const b of document.querySelectorAll('button, [role="button"]')) {
+            const txt = (b.innerText || b.textContent || '').trim().slice(0, 40);
+            if (!txt || !re.test(txt)) continue;
+            const r = b.getBoundingClientRect();
+            if (r.width <= 2 || r.height <= 2) continue;
+            buttons.push({ text: txt });
+        }
+        return { links: links.slice(0, 8), buttons: buttons.slice(0, 8) };
+    }).catch(() => ({ links: [], buttons: [] }));
+}
+
+function pathOf(u) {
+    try { return new URL(u).pathname + new URL(u).search; } catch { return ''; }
+}
+
+/** 结构分型（v2） */
+export function classifyV2({ keysFound, rawInputs, signupUrl, finalUrl, cta, status }) {
+    const hasEmail = Boolean(keysFound.emailInput);
+    const hasPwd = Boolean(keysFound.passwordInput);
+    const hasSubmit = Boolean(keysFound.submitButton);
+    const poolHit = Boolean(hasEmail || hasPwd || hasSubmit);
+    const rawCount = Array.isArray(rawInputs) ? rawInputs.length : 0;
+
+    if (hasEmail && hasPwd && hasSubmit) return 'FULL';
+    if (hasEmail && hasSubmit && !hasPwd) return 'STAGED-EMAIL-FIRST';
+    if (hasSubmit && !hasEmail && !hasPwd) return 'SUBMIT-ONLY';
+    if (hasEmail || hasPwd) return 'PARTIAL';
+
+    // 池 0 命中，但页面确有可见输入框 → 候选池未覆盖（不是没有表单）
+    if (rawCount > 0) return 'CUSTOM-FORM';
+
+    const sp = pathOf(signupUrl);
+    const fp = pathOf(finalUrl || signupUrl);
+    const redirectedToLogin = LOGIN_PATH_RE.test(fp) && !LOGIN_PATH_RE.test(sp);
+    const hasSignupLink = (cta.links || []).some((l) => SIGNUP_PATH_RE.test(String(l.href || '')));
+    const hasSignupButton = (cta.buttons || []).length > 0;
+
+    if (redirectedToLogin || (hasSignupLink && !SIGNUP_PATH_RE.test(fp))) return 'ENTRY-URL-WRONG';
+    if (hasSignupButton && SIGNUP_PATH_RE.test(fp)) return 'CTA-REQUIRED';
+    if (status && status >= 400) return 'ENTRY-URL-WRONG';
+    return 'NO-FORM-UNKNOWN';
+}
+
+/** 单站探活 */
+export async function probeTarget(page, id, { timeoutMs = 30000, settleMs = 3000, keys = DEFAULT_KEYS } = {}) {
+    const t = TARGETS[id];
+    if (!t) return { target: id, cls: 'UNKNOWN-TARGET' };
+    const signupUrl = t.signupUrl || ((t.flow || []).find((s) => s.kind === 'goto') || {}).url || '';
+    const out = { target: id, signupUrl, keys: {} };
+    try {
+        const resp = await page.goto(signupUrl, { waitUntil: 'domcontentloaded', timeout: timeoutMs });
+        out.status = resp ? resp.status() : null;
+        await page.waitForTimeout(settleMs);
+        out.finalUrl = page.url();
+        out.redirected = pathOf(out.finalUrl) !== pathOf(signupUrl);
+        out.title = (await page.title().catch(() => '')).slice(0, 40);
+        out.h1 = await page.evaluate(() => {
+            const h = document.querySelector('h1, h2');
+            return h ? (h.innerText || '').trim().slice(0, 60) : '';
+        }).catch(() => '');
+
+        for (const key of keys) {
+            let hit = null;
+            for (const sel of (SELECTORS[key] || [])) {
+                try {
+                    const loc = page.locator(sel);
+                    const n = await loc.count();
+                    if (n > 0 && await loc.first().isVisible().catch(() => false)) { hit = sel; break; }
+                } catch { /* 下一个候选 */ }
+            }
+            out.keys[key] = hit;
+        }
+        out.rawInputs = await rawVisibleInputs(page);
+        out.cta = await ctaInventory(page);
+        out.cls = classifyV2({
+            keysFound: out.keys,
+            rawInputs: out.rawInputs,
+            signupUrl,
+            finalUrl: out.finalUrl,
+            cta: out.cta,
+            status: out.status
+        });
+    } catch (err) {
+        out.err = String(err?.message || err).split('\n')[0].slice(0, 60);
+        out.cls = /REFUSED|RESET|UNKNOWN_HOST|CONNECTION/i.test(out.err) ? 'NAV-FAIL' : 'TIMEOUT';
+    }
+    return out;
+}
+
+/** 批量探活（复用同一个浏览器） */
+export async function probeAll({
+    page, targets = null, log = () => {}, keys = DEFAULT_KEYS, settleMs = 3000, shouldStop = () => false
+} = {}) {
+    const ids = targets && targets.length ? targets : Object.keys(TARGETS);
+    const rows = [];
+    for (const id of ids) {
+        if (shouldStop()) break;
+        const row = await probeTarget(page, id, { keys, settleMs });
+        rows.push(row);
+        log(row);
+    }
+    const summary = {};
+    for (const r of rows) summary[r.cls] = (summary[r.cls] || 0) + 1;
+    return { rows, summary, total: rows.length };
+}
+
+export function formatProbeTable(rows) {
+    const head = ['目标'.padEnd(13), '结构分型'.padEnd(19), '池命中', '原始输入', '重定向', 'CTA'].join(' | ');
+    const lines = [head, '-'.repeat(head.length + 10)];
+    for (const r of rows) {
+        const pool = ['emailInput', 'passwordInput', 'submitButton'].filter((k) => r.keys?.[k]).length;
+        lines.push([
+            String(r.target).padEnd(13),
+            String(r.cls).padEnd(19),
+            String(pool) + '/3',
+            String((r.rawInputs || []).length),
+            r.redirected ? 'Y' : '-',
+            r.cta?.buttons?.length || r.cta?.links?.length ? 'Y' : '-'
+        ].join(' | '));
+    }
+    return lines.join('\n');
+}
+
+export default probeAll;

@@ -34,6 +34,16 @@ export const SELECTORS = Object.freeze({
     confirmPassword: ['input[name="confirmPassword"]', 'input[name="password2"]', 'input[autocomplete="new-password"]:nth-of-type(2)'],
     nameInput: ['input[name="name"]', 'input[name="full_name"]', 'input[autocomplete="name"]'],
     agreeCheckbox: ['input[type="checkbox"][name*="agree" i]', 'input[type="checkbox"][name*="terms" i]', '[data-testid*="terms" i] input[type="checkbox"]'],
+    // 分步表单的「继续」分流按钮（邮箱先、密码后）。与 submitButton 分开登记：
+    // 点它只是进入下一步，不产生账号，trace 里也据此判断是否可以安全停住。
+    continueButton: [
+        'button:has-text("Continue")',
+        'button:has-text("Next")',
+        'button:has-text("Tiếp tục")',
+        'button:has-text("سالیان")',
+        'button[aria-label*="continue" i]',
+        'button[type="submit"]:not([formnovalidate])'
+    ],
     submitButton: ['button[type="submit"]', '[data-testid*="submit" i]', 'button:has-text("Sign up")', 'button:has-text("Sign up for free")', 'button:has-text("Create account")', 'button:has-text("Continue")', 'button:has-text("注册")'],
     phoneInput: ['input[type="tel"]', 'input[name="phone"]', 'input[name="mobile"]', 'input[autocomplete="tel"]'],
     codeInput: ['input[autocomplete="one-time-code"]', 'input[name="code"]', 'input[name="otp"]', '[data-testid*="verification-code" i]'],
@@ -69,6 +79,26 @@ function def(o) {
 const EMAIL_SIGNUP = [
     { kind: 'goto', url: '$signupUrl' },
     { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'fill', to: 'passwordInput', value: '$password' },
+    { kind: 'check', to: 'agreeCheckbox', optional: true },
+    { kind: 'captcha', optional: true },
+    { kind: 'click', to: 'submitButton' },
+    { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 45000 }
+];
+
+// 分步注册：先填邮箱 → 点「继续」→ 等密码框出现 → 再填密码。
+// 2026-12-06 trace 实测：figma / spotify 用 EMAIL_SIGNUP 会在 fill:passwordInput 处
+// 等 12 秒超时（密码框要点了继续才渲染），所以它们走这一版流程。
+const EMAIL_STAGED_SIGNUP = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'clickIfPresent', to: 'continueButton', timeout: 2500 },
+    {
+        kind: 'waitVisible',
+        ready: [{ key: 'passwordInput' }],
+        abortOn: [{ key: 'agreeCheckbox', reason: 'SKIP' }],
+        timeout: 20000
+    },
     { kind: 'fill', to: 'passwordInput', value: '$password' },
     { kind: 'check', to: 'agreeCheckbox', optional: true },
     { kind: 'captcha', optional: true },
@@ -223,7 +253,14 @@ export const TARGETS = Object.freeze({
         id: 'figma', label: 'Figma', sku: SKU.SAAS, tier: 'standard',
         signupUrl: 'https://www.figma.com/signup',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
-        flow: EMAIL_SIGNUP
+        // 2026-12-06 trace 实测：首屏是「Continue with Google / Continue with email」二选一，
+        // 通用 continueButton 池会误点 Google SSO；必须点 email 那条才出密码框。
+        selectors: {
+            emailInput: ['input[type="email"]', 'input[name="email"]'],
+            continueButton: ['button:has-text("Continue with email")', 'a:has-text("Continue with email")', '[role="button"]:has-text("Continue with email")'],
+            passwordInput: ['input[type="password"]']
+        },
+        flow: EMAIL_STAGED_SIGNUP
     }),
     canva: def({
         id: 'canva', label: 'Canva', sku: SKU.SAAS, tier: 'standard',
@@ -251,7 +288,13 @@ export const TARGETS = Object.freeze({
         id: 'spotify', label: 'Spotify', sku: SKU.MEDIA, tier: 'standard',
         signupUrl: 'https://www.spotify.com/signup',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
-        flow: EMAIL_SIGNUP
+        // 2026-12-06 实测：邮箱字段的 name 是 username（type=email），继续按钮文案是 Next
+        selectors: {
+            emailInput: ['input[name="username"]', 'input[type="email"]'],
+            continueButton: ['button:has-text("Next")', 'button[type="submit"]'],
+            passwordInput: ['input[type="password"]']
+        },
+        flow: EMAIL_STAGED_SIGNUP
     })
 });
 

@@ -60,6 +60,103 @@ function cmdValidate(args) {
     return 1;
 }
 
+async function cmdContract(args) {
+    const { checkContract } = await import('../core/contract.js');
+    const targets = list(args.targets);
+    const withList = list(args.with) || [];
+    const deps = {
+        sms: withList.includes('sms') || args.sms === 'netd' || process.env.FARM_SMS === 'netd',
+        captcha: withList.includes('captcha') || Boolean(process.env.FARM_CAPTCHA),
+        mailbox: withList.includes('mailbox') || (Boolean(args['email-domain'] || process.env.FARM_EMAIL_DOMAIN) && withList.includes('mailbox'))
+    };
+    const r = checkContract({ targets, deps });
+    console.log('\n=== 契约预检（声明 × 注入） ===');
+    console.log('依赖注入: ' + JSON.stringify(deps));
+    for (const [kind, c] of Object.entries(r.coverage)) {
+        if (typeof c !== 'object') continue;
+        console.log(
+            `  ${kind.padEnd(9)} 声明 ${String(c.declaredTargets).padStart(2)}/${c.totalTargets}  注入 ${c.injected ? 'Y' : 'N'}`
+            + (c.sample.length ? `  示例: ${c.sample.slice(0, 3).join(',')}` : '')
+        );
+    }
+    if (r.missingSelector.length) {
+        console.log(`  \u672a\u5b9a\u4e49\u9009\u62e9\u5668\u952e: ${r.missingSelector.length}`);
+        r.missingSelector.slice(0, 5).forEach((m) => console.log('    - ' + m));
+    }
+    if (r.blockers.length) {
+        console.log('\n阻断项:');
+        r.blockers.forEach((b) => console.log('  - ' + b));
+    }
+    if (r.warnings.length) {
+        console.log('\n告警:');
+        r.warnings.forEach((w) => console.log('  - ' + w));
+    }
+    console.log(r.blockers.length ? `\n结论: ${r.blockers.length} 项阻断，不允许启动\n` : '\n结论: 契约齐备\n');
+    return r.blockers.length ? 1 : 0;
+}
+
+async function cmdTrace(args) {
+    const { traceTarget, formatTrace } = await import('../core/trace.js');
+    const { TARGETS } = await import('../core/registry.js');
+    const { buildEnvSlice } = await import('../core/env-matrix.js');
+    const { generateIdentity } = await import('../core/identity.js');
+    const targets = list(args.targets) || ['figma'];
+    const proxy = String(args.proxy || '').split(',')[0] || '';
+    const country = String(args.countries || 'US').split(',')[0];
+    const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
+    console.log(`trace 开始  targets=${targets.join(',')}  country=${country}`);
+    const mgr = await createAndStartProfile(`trace-${Date.now()}`, proxy || null, {
+        os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'America/New_York', humanize: false,
+        firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }
+    });
+    const results = [];
+    try {
+        for (const [i, id] of targets.entries()) {
+            const target = TARGETS[id];
+            if (!target) { console.log(`  [${id}] 未知目标`); continue; }
+            const env = buildEnvSlice({ country, profileId: `trace-${i}`, index: i });
+            const identity = generateIdentity({ country, seed: `${id}-${i}` });
+            identity.email = `${identity.localpart}@${args['email-domain'] || process.env.FARM_EMAIL_DOMAIN || 'example.com'}`;
+            const page = await mgr.getPage();
+            const tr = await traceTarget({ page, target, env, identity, deps: { log: () => {} } });
+            console.log('\n' + formatTrace(tr));
+            results.push(tr);
+        }
+        const summary = {};
+        for (const r of results) summary[r.cls] = (summary[r.cls] || 0) + 1;
+        console.log('\n=== trace 汇总 ===');
+        console.log(JSON.stringify(summary));
+        if (args.json) console.log(JSON.stringify(results, null, 2));
+    } finally {
+        await mgr.stop?.();
+    }
+}
+
+async function cmdProbe(args) {
+    const { probeAll, formatProbeTable } = await import('../core/probe.js');
+    const targets = list(args.targets);
+    const proxy = String(args.proxy || '').split(',')[0] || '';
+    const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
+    console.log(`探活开始  proxy=${proxy ? proxy.replace(/:[^:@/]+@/, ':***@') : '(直连)'}  targets=${targets ? targets.length : 'all'}`);
+    const mgr = await createAndStartProfile(`probe-${Date.now()}`, proxy || null, {
+        os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'America/New_York', humanize: false,
+        firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }
+    });
+    try {
+        const page = await mgr.getPage();
+        const res = await probeAll({
+            page, targets,
+            log: (r) => console.log(`  ${String(r.target).padEnd(13)} ${String(r.cls).padEnd(18)} ${r.err || ''}`)
+        });
+        console.log('\n=== 结构分型汇总 ===');
+        console.log(JSON.stringify(res.summary));
+        console.log('\n' + formatProbeTable(res.rows));
+        if (args.json) console.log('\n' + JSON.stringify(res, null, 2));
+    } finally {
+        await mgr.stop?.();
+    }
+}
+
 async function cmdRun(args) {
     const targets = list(args.targets) || ['mexc'];
     const res = await runFarm({
@@ -101,6 +198,9 @@ try {
     if (cmd === 'list') cmdList(args);
     else if (cmd === 'plan') cmdPlan(args);
     else if (cmd === 'validate') process.exitCode = cmdValidate(args);
+    else if (cmd === 'contract') process.exitCode = await cmdContract(args);
+    else if (cmd === 'probe') await cmdProbe(args);
+    else if (cmd === 'trace') await cmdTrace(args);
     else if (cmd === 'run') await cmdRun(args);
     else { console.error(`未知命令: ${cmd}`); console.error('可用: list | plan | validate | run'); process.exitCode = 1; }
 } catch (err) {

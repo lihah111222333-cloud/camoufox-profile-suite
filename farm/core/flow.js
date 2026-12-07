@@ -28,7 +28,11 @@ export const FAILURE = Object.freeze({
     RATE_LIMITED: 'RATE_LIMITED',
     DEVICE_TRUST: 'DEVICE_TRUST',
     MANUAL_REVIEW: 'MANUAL_REVIEW',
-    ASSERT_FAILED: 'ASSERT_FAILED'
+    ASSERT_FAILED: 'ASSERT_FAILED',
+    // 2026-12-06 外部评审：把「页面报错」与「元素没出现」拆开，否则无法区分没加载 vs 被表单校验拒绝
+    FORM_VALIDATION_ERROR: 'FORM_VALIDATION_ERROR',
+    // 点完按钮页面没往前走（首屏元素在、但没有发生跳转）
+    TRANSITION_TIMEOUT: 'TRANSITION_TIMEOUT'
 });
 
 export class FarmError extends Error {
@@ -150,6 +154,19 @@ export class FlowRunner {
             }
             case 'captcha':
                 return this.handleCaptcha(step);
+            case 'waitVisible': {
+                // 分步表单的「步间就绪」原语：三选一命中即推进，替代固定延时
+                //   to        逐步字段的 key（可数组）——出现即可见即就绪
+                //   url       目标步的 URL 片段（字符串包含或 RegExp）
+                //   errorText 页面报错的 RegExp，命中即判断言失败
+                //   timeout   总预算（默认 20000）
+                return this.waitVisible(step);
+            }
+            case 'clickIfPresent': {
+                // 可选的清理动作：Cookie 横幅/「用邮箱继续」这类中间遮挡。
+                // 永远不抛错，返回 true/false，调用方按需忽略。
+                return this.clickIfPresent(step);
+            }
             case 'waitAny': {
                 const keys = Array.isArray(step.to) ? step.to : [step.to];
                 const deadline = Date.now() + (step.timeout || 45000);
@@ -223,6 +240,152 @@ export class FlowRunner {
         }
         if (step?.optional) return;
         throw new FarmError(FAILURE.CAPTCHA_BLOCKED, `验证码未清除（${this.target.captcha}）`);
+    }
+
+    /**
+     * 步间就绪：字段出现 / URL 进入下一步 / 页面报错，三选一。
+     * 返回 { ready: 'field'|'url', sel?, url? }；超时抛 SELECTOR_MISS，报错抛 ASSERT_FAILED。
+     */
+    async waitVisible(step = {}) {
+        // 契约（外部评审）：ready 分支竞速 —— [{key}|{urlPattern}]；abortOn 提前终止 —— [{key,reason}]
+        // 兼容旧写法：to / url / errorText
+        const branches = [];
+        if (Array.isArray(step.ready)) {
+            for (const b of step.ready) {
+                if (b && b.key) branches.push({ kind: 'key', key: b.key });
+                else if (b && b.urlPattern) branches.push({ kind: 'url', pattern: b.urlPattern });
+            }
+        }
+        if (!branches.length && step.to) {
+            for (const k of (Array.isArray(step.to) ? step.to : [step.to])) branches.push({ kind: 'key', key: k });
+        }
+        if (!branches.length && step.url) branches.push({ kind: 'url', pattern: step.url });
+
+        const aborts = [];
+        if (Array.isArray(step.abortOn)) {
+            for (const a of step.abortOn) if (a && a.key) aborts.push({ key: a.key, reason: a.reason || 'FORM_VALIDATION_ERROR' });
+        }
+        const errorRe = step.errorText
+            ? (step.errorText instanceof RegExp ? step.errorText : new RegExp(step.errorText, 'i'))
+            : null;
+        const timeout = step.timeout || step.timeoutMs || 20000;
+        const startedAt = Date.now();
+        const deadline = startedAt + timeout;
+
+        while (Date.now() < deadline) {
+            // ① 提前终止分支
+            for (const a of aborts) {
+                let cands = [];
+                try { cands = this.resolve(a.key); } catch { continue; }
+                for (const sel of cands) {
+                    try {
+                        const l = this.page.locator(sel).first();
+                        if ((await l.count()) > 0 && await l.isVisible().catch(() => false)) {
+                            const code = a.reason === 'CAPTCHA_BLOCKED' ? FAILURE.CAPTCHA_BLOCKED : FAILURE.FORM_VALIDATION_ERROR;
+                            throw new FarmError(code, `就绪等待被中止: ${a.key}`, { key: a.key, sel });
+                        }
+                    } catch (err) {
+                        if (err instanceof FarmError) throw err;
+                    }
+                }
+            }
+            // ② ready 分支竞速
+            for (const b of branches) {
+                if (b.kind === 'url') {
+                    const re = b.pattern instanceof RegExp ? b.pattern : new RegExp(String(b.pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+                    if (re.test(this.page.url())) {
+                        return { matched: 'ready', branch: 'url', url: this.page.url(), elapsedMs: Date.now() - startedAt };
+                    }
+                    continue;
+                }
+                let cands = [];
+                try { cands = this.resolve(b.key); } catch { continue; }
+                for (const sel of cands) {
+                    try {
+                        const l = this.page.locator(sel);
+                        if ((await l.count()) > 0 && await l.first().isVisible().catch(() => false)) {
+                            return { matched: 'ready', branch: 'key', key: b.key, sel, elapsedMs: Date.now() - startedAt };
+                        }
+                    } catch { /* 下一个候选 */ }
+                }
+            }
+            if (errorRe) {
+                const body = await this.page.evaluate(() => (document.body ? document.body.innerText.slice(0, 1200) : '')).catch(() => '');
+                if (errorRe.test(body)) {
+                    throw new FarmError(FAILURE.FORM_VALIDATION_ERROR, `页面报错命中: ${errorRe}`, { sample: body.slice(0, 200) });
+                }
+            }
+            await this.page.waitForTimeout(250);
+        }
+        const onlyUrl = branches.length && branches.every((b) => b.kind === 'url');
+        throw new FarmError(onlyUrl ? FAILURE.TRANSITION_TIMEOUT : FAILURE.SELECTOR_MISS,
+            `等待就绪超时: ${branches.map((b) => b.key || b.pattern).join(',') || 'n/a'}`);
+    }
+
+    /** 旧签名保留（to/url/errorText），内部走新契约 */
+    async waitVisibleLegacy(step = {}) {
+        const keys = step.to ? (Array.isArray(step.to) ? step.to : [step.to]) : [];
+        const urlPattern = step.url
+            ? (step.url instanceof RegExp ? step.url : new RegExp(String(step.url).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+            : null;
+        const errorRe = step.errorText ? (step.errorText instanceof RegExp ? step.errorText : new RegExp(step.errorText, 'i')) : null;
+        const timeout = step.timeout || 20000;
+        const deadline = Date.now() + timeout;
+
+        while (Date.now() < deadline) {
+            for (const key of keys) {
+                try {
+                    const loc = this.page.locator((this.resolve(key) || [])[0] || '');
+                    // 逐候选判断可见性（不能用 find，它会吞掉等待时间）
+                    for (const sel of this.resolve(key)) {
+                        try {
+                            const l = this.page.locator(sel);
+                            if ((await l.count()) > 0 && await l.first().isVisible().catch(() => false)) {
+                                return { ready: 'field', key, sel };
+                            }
+                        } catch { /* 下一个候选 */ }
+                    }
+                    void loc;
+                } catch { /* 未定义的键，跳过 */ }
+            }
+            if (urlPattern && urlPattern.test(this.page.url())) {
+                return { ready: 'url', url: this.page.url() };
+            }
+            if (errorRe) {
+                const body = await this.page.evaluate(() => (document.body ? document.body.innerText.slice(0, 1200) : '')).catch(() => '');
+                if (errorRe.test(body)) {
+                    throw new FarmError(FAILURE.ASSERT_FAILED, `页面报错命中: ${errorRe}`, { sample: body.slice(0, 200) });
+                }
+            }
+            await this.page.waitForTimeout(250);
+        }
+        throw new FarmError(FAILURE.SELECTOR_MISS, `等待就绪超时: ${keys.join(',') || urlPattern || 'n/a'}`);
+    }
+
+    /** 可选点击：命中即点，不命中直接放过，永不抛错 */
+    async clickIfPresent(step = {}) {
+        const keys = step.to ? (Array.isArray(step.to) ? step.to : [step.to]) : [];
+        const timeout = step.timeout || 2500;
+        const deadline = Date.now() + timeout;
+        while (Date.now() < deadline) {
+            for (const key of keys) {
+                let candidates = [];
+                try { candidates = this.resolve(key); } catch { continue; }
+                for (const sel of candidates) {
+                    try {
+                        const loc = this.page.locator(sel).first();
+                        if ((await loc.count()) > 0 && await loc.isVisible().catch(() => false)) {
+                            await loc.click({ timeout: 3000 }).catch(() => {});
+                            this.log('clickIfPresent:hit', { key, sel });
+                            return true;
+                        }
+                    } catch { /* 下一个候选 */ }
+                }
+            }
+            await this.page.waitForTimeout(200);
+        }
+        this.log('clickIfPresent:miss', { keys });
+        return false;
     }
 
     /** 取号 → 填号 → 等码 → 填码 */
