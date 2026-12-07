@@ -14,6 +14,7 @@
 //   probeClass       结构分型
 //   challengeTriggerRate  最近 N 次触发率，未测为 null
 
+import fs from 'node:fs';
 import { TARGETS, listTargets } from './registry.js';
 
 const RANKABLE_PROBE = new Set(['STAGED-EMAIL-FIRST', 'PARTIAL', 'CUSTOM-FORM']);
@@ -72,6 +73,22 @@ const EMAIL_RANK = { none: 0, otp: 1, magic_link: 2 };
  * @param {object} [opts.observations]  { [targetId]: { probeClass, challengeTriggerRate } }
  * @param {string[]} [opts.ids]         只排这些（默认全部）
  */
+/** 读 farm/state/probe-observations.json（probe 跑完落盘的分型），没有就返回空 */
+export function loadObservations(file = null) {
+    const p = file || 'farm/state/probe-observations.json';
+    let raw;
+    try { raw = JSON.parse(fs.readFileSync(p, 'utf8')); }
+    catch (e) {
+        // 只有「文件不存在」是可以静默返回空的；解析失败说明观测数据坏了，必须喊出来，
+        // 否则排序会悄悄退回「全部未探活」，看起来像是没跑过 probe。
+        if (e?.code !== 'ENOENT') console.error('[schedule] 读探活观测失败:', e?.message || e);
+        return {};
+    }
+    const out = {};
+    for (const [id, cls] of Object.entries(raw.classes || {})) out[id] = { probeClass: cls };
+    return out;
+}
+
 export function rankTargets({ observations = {}, ids = null } = {}) {
     // listTargets() 返回的是目标对象数组（不是 id 数组）
     const list = ids && ids.length
