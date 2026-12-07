@@ -252,7 +252,12 @@ export class FlowRunner {
                 // 依赖 onPointerDown」的现代站点（notion/canva 实测都会静默点空）。
                 // target 级开关用于「整站按钮都是 div 伪装」的那些站（notion/canva），
                 // 避免把共享模板 EMAIL_SIGNUP 一起改成慢路径。
-                if (step.effectGate || (this.target.effectGateClick && /submit|continue/i.test(String(step.to)))) {
+                // plainClick：强制走原生 Playwright 点击，用于做单变量对照。
+                // 背景：2026-12-07 digitalocean 手写脚本（原生 locator().click()）第一次就 pass，
+                // 而 farm 走 effectGate 连试三条隧道全挂 —— 需要把「点击实现」这一个变量隔离出来。
+                const useEffectGate = !this.deps.plainClick
+                    && (step.effectGate || (this.target.effectGateClick && /submit|continue/i.test(String(step.to))));
+                if (useEffectGate) {
                     // 打点必须在点击之前：邮件可能秒到，打点晚了会因 receivedAt < sinceTs 被过滤掉。
                     // 2026-12-07 实测踩过：digitalocean 走 effectGate 路径时整段 requestsEmail 逻辑被跳过，
                     // 结果既没有发码时刻、也没做 submitBlocked 判定 —— 两个能力在快路径上凭空消失。
@@ -281,7 +286,7 @@ export class FlowRunner {
                             await this.page.waitForTimeout(120);
                         }
                         const posts = this.vars.lastEffectPosts || [];
-                        const ok = posts.some((p) => p.status >= 200 && p.status < 300
+                        const ok = posts.some((p) => p.status >= 200 && p.status < 400
                             && !/arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i.test(String(p.url)));
                         this.vars.submitBlocked = !ok;
                         this.vars.submitReceiptSummary = posts.map((p) => `${p.status} ${p.url}`).join(' | ') || '无';
@@ -379,7 +384,11 @@ export class FlowRunner {
                     // 提交后必须看到一次「业务提交」的成功回执才算受理。
                     // 只有挑战类请求（如 figma 的 /api/arkose/on_for_user 200）说明注册请求根本没发出。
                     // 注意：这里只标记、不抛错 —— 拦截的真正处置在后面的 captcha 步骤（可能要走热接管）。
-                    const ok = posts.some((p) => p.status >= 200 && p.status < 300 && !/arkose|recaptcha|hcaptcha|turnstile|captcha/i.test(p.url));
+                    // 3xx 必须算受理：digitalocean 的提交回执就是
+                    //   POST /api/v1/registrations/email → 302
+                    // 只认 2xx 会把「表单被受理并重定向到下一步」判成「没有回执」
+                    // （2026-12-07 实测：plain-click 下拿到了 302，却因为不在 200-299 被判失败）。
+                    const ok = posts.some((p) => p.status >= 200 && p.status < 400 && !/arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i.test(p.url));
                     this.vars.submitBlocked = !ok;
                     this.vars.submitReceiptSummary = posts.map((p) => `${p.status} ${p.url}`).join(' | ') || '无';
                     if (!ok) this.log(`[submitBlocked] 未见业务提交回执（${this.vars.submitReceiptSummary}），交给挑战处置`);

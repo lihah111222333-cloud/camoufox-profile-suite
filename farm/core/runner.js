@@ -169,6 +169,8 @@ async function runJob({ job, options, ledger, log }) {
                 handoff: options.handoff,
                 // 视觉模型：只用于「看得见的那一类」挑战；PoW/行为型由 flow 内部短路转人工
                 vision: options.vision,
+                // 单变量对照开关：true 时强制原生点击，绕过 effectGate
+                plainClick: options.plainClick,
                 // 远端带来的另一套邮箱池（IMAP/HTTP 通道），与本地的 adapters/mailbox-pool 并存：
                 // 本地那套走 Cloudflare Worker+KV，这套走 IMAP/HTTP 自助邮箱，按需注入
                 emailPool: options.emailPool,

@@ -420,6 +420,8 @@ async function cmdRun(args) {
         mailbox: await buildMailboxPool(args, (m) => console.log(m)),
         handoff: await buildHandoff(args),
         vision: await buildVision(args),
+        // --plain-click：强制原生点击，用于对照 effectGate 的影响（排查用）
+        plainClick: Boolean(args['plain-click']),
         dryRun: Boolean(args['dry-run']),
         resume: Boolean(args.resume),
         ledgerPath: args.ledger,
