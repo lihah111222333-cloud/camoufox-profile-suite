@@ -95,6 +95,26 @@ async function cmdContract(args) {
     return r.blockers.length ? 1 : 0;
 }
 
+/**
+ * 统一的浏览器启动参数：trace/probe/run 必须完全一致，否则同一目标在不同命令下结论不同。
+ * 关键三点：socks5h 改写为 socks5（Firefox 不认前者）、远端 DNS、locale/时区显式给定（不靠 geoip 推断）。
+ */
+async function startProbeProfile(profileId, proxy, country, extra = {}) {
+    const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
+    const { buildEnvSlice } = await import('../core/env-matrix.js');
+    const env = buildEnvSlice({ country, profileId, index: 0 });
+    const p = proxy ? String(proxy).replace(/^socks5h:\/\//i, 'socks5://') : null;
+    return createAndStartProfile(profileId, p, {
+        os: 'windows',
+        geoip: false,
+        locale: env.locale,
+        timezoneId: env.timezone,
+        humanize: false,
+        firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
+        ...extra,
+    });
+}
+
 async function cmdTrace(args) {
     const { traceTarget, formatTrace } = await import('../core/trace.js');
     const { TARGETS } = await import('../core/registry.js');
@@ -103,12 +123,8 @@ async function cmdTrace(args) {
     const targets = list(args.targets) || ['figma'];
     const proxy = String(args.proxy || '').split(',')[0] || '';
     const country = String(args.countries || 'US').split(',')[0];
-    const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
-    console.log(`trace 开始  targets=${targets.join(',')}  country=${country}`);
-    const mgr = await createAndStartProfile(`trace-${Date.now()}`, proxy || null, {
-        os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'America/New_York', humanize: false,
-        firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }
-    });
+    console.log(`trace 开始  targets=${targets.join(',')}  country=${country}  出口=${proxy ? proxy.replace(/:[^:@/]+@/, ':***@') : '(直连)'}`);
+    const mgr = await startProbeProfile(`trace-${Date.now()}`, proxy, country);
     const results = [];
     try {
         for (const [i, id] of targets.entries()) {
@@ -136,12 +152,8 @@ async function cmdProbe(args) {
     const { probeAll, formatProbeTable } = await import('../core/probe.js');
     const targets = list(args.targets);
     const proxy = String(args.proxy || '').split(',')[0] || '';
-    const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
     console.log(`探活开始  proxy=${proxy ? proxy.replace(/:[^:@/]+@/, ':***@') : '(直连)'}  targets=${targets ? targets.length : 'all'}`);
-    const mgr = await createAndStartProfile(`probe-${Date.now()}`, proxy || null, {
-        os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'America/New_York', humanize: false,
-        firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }
-    });
+    const mgr = await startProbeProfile(`probe-${Date.now()}`, proxy, String(args.countries || 'US').split(',')[0]);
     try {
         const page = await mgr.getPage();
         // 出口国别先校验：请求国家与实际出口不一致时，站点侧地域结论一律不可信

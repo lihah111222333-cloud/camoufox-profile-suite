@@ -36,11 +36,19 @@ async function rawVisibleInputs(page) {
             if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return;
             const type = (el.getAttribute('type') || 'text').toLowerCase();
             if (!ok.includes(type)) return;
+            // 站内搜索框不是注册输入（lbank 的「迷路页」里就只有一个搜索框 + 一个诱饵框）
+            if (type === 'search') return;
+            const nm = String(el.getAttribute('name') || '');
+            const idv = String(el.id || '');
+            if (/^(fake_|honeypot|trap_)/i.test(nm) || /^(fake_|honeypot|trap_)/i.test(idv)) return;
             out.push({
                 name: el.getAttribute('name') || null,
                 id: el.id || null,
                 type,
                 scope
+                // 蜜罐/搜索框已在上面直接 return 掉：lbank 在非允许地区返回「迷路页」，
+                // 只有一个 search 输入 + 一个 name=fake_username 的诱饵。把它们计入原始输入
+                // 会把分型误判成 CUSTOM-FORM，掩盖「注册入口根本不存在」这个事实。
             });
         };
         for (const el of document.querySelectorAll('input')) push(el, 'main');
