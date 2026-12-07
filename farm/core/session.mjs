@@ -68,7 +68,15 @@ export async function loginAndSaveSession({
 
     const btn = await firstVisible(sel.submitButton);
     if (!btn) throw Object.assign(new Error('登录页找不到提交按钮'), { code: 'LOGIN_NO_SUBMIT' });
-    await btn.click({ timeout: 10000 });
+    // 站点的 <form> 常覆盖在 div 伪装按钮上，普通 click 会被 "form intercepts pointer events" 卡死；
+    // 依次降级：普通点击 → force → 元素自身 click()。
+    try {
+        await btn.click({ timeout: 10000 });
+    } catch {
+        log('[session] 普通点击被拦截，降级 force / 元素 click()');
+        try { await btn.click({ force: true, timeout: 8000 }); }
+        catch { await btn.evaluate((el) => el.click()); }
+    }
 
     // 判成功：URL 命中业务路径 / cookie 数量增长 / 页面文案，三者任一；不靠固定延时
     const deadline = Date.now() + timeoutMs;
