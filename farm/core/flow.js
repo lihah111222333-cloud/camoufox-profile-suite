@@ -166,7 +166,10 @@ export class FlowRunner {
         switch (kind) {
             case 'goto': {
                 const url = this.render(step.url || this.target.signupUrl);
-                await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: step.timeout || 60000 });
+                // 默认 120s 而不是 60s：蜂窝出口首包慢，账本里确实踩过 frame.goto 60s 超时
+                // （2026-12-07 外部复核指出，对方实现用的是 120s + deps.gotoTimeoutMs 可调）。
+                const gotoMs = Number(step.timeout || this.deps.gotoTimeoutMs || 120000);
+                await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: gotoMs });
                 // 单页应用在 domcontentloaded 之后才挂载框架；此时把值写进 DOM 不会同步到受控组件，
                 // 表现为「值写对了但按钮一直 disabled」。这里等一次网络空闲作为挂载信号，超时不阻断。
                 await this.page.waitForLoadState('networkidle', { timeout: step.networkIdleTimeout || 15000 }).catch(() => {});
@@ -443,15 +446,32 @@ export class FlowRunner {
 
     // ───────────── 原子动作 ─────────────
 
+    /**
+     * 带硬超时的 Promise 包装。
+     * 为什么需要：ElementHandle 在 React/SPA 重建 DOM 后会脱钩，此时 el.type()/el.click()
+     * 会卡满 Playwright 默认 30s，且内部还会重试一次 → 单步能吃掉 60s，
+     * 表现为「整批超时」而日志里没有任何报错（2026-12-07 外部复核指出）。
+     */
+    withTimeout(promise, ms, label) {
+        let timer = null;
+        const guard = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`硬超时 ${ms}ms: ${label || 'op'}`)), ms);
+        });
+        return Promise.race([promise, guard]).finally(() => { if (timer) clearTimeout(timer); });
+    }
+
     async typeInto(el, text) {
         const human = this.deps.human;
+        const hardMs = Number(this.deps.typeTimeoutMs || 20000);
         // FARM_PLAIN_TYPE=1 直接走原生键入，用于二分定位「拟人输入 vs 页面逻辑」的问题
         if (!process.env.FARM_PLAIN_TYPE && human?.humanType) {
-            try { await human.humanType(this.page, el, text, { minDelay: 45, maxDelay: 140 }); return; }
-            catch { /* 退回原生 */ }
+            try {
+                await this.withTimeout(human.humanType(this.page, el, text, { minDelay: 45, maxDelay: 140 }), hardMs, 'humanType');
+                return;
+            } catch { /* 退回原生 */ }
         }
         // ElementHandle 上没有 fill()（那是 Locator 的方法），只能 type 或自己写值
-        try { await el.type(text, { delay: 60 }); }
+        try { await this.withTimeout(el.type(text, { delay: 60 }), hardMs, 'type'); }
         catch { await this.setInputValue(el, text); }
     }
 
@@ -479,11 +499,17 @@ export class FlowRunner {
 
     async clickEl(el) {
         const human = this.deps.human;
+        const hardMs = Number(this.deps.clickTimeoutMs || 15000);
         if (human?.humanClick) {
-            try { await human.humanClick(this.page, el); return; }
+            try { await this.withTimeout(human.humanClick(this.page, el), hardMs, 'humanClick'); return; }
             catch { /* 退回原生 */ }
         }
-        try { await el.click({ timeout: 8000 }); } catch { try { await el.evaluate((n) => n.click()); } catch { /* noop */ } }
+        try {
+            await this.withTimeout(el.click({ timeout: 8000 }), hardMs, 'click');
+        } catch {
+            // 元素脱钩时 el.click 会失败；DOM 原生 click 还能派发一次，避免整步白等
+            try { await el.evaluate((n) => n.click()); } catch { /* noop */ }
+        }
     }
 
     /** 验证码：inject（外部解题）| wait（等扩展/人工解完）| skip */
@@ -1176,7 +1202,7 @@ export class FlowRunner {
         // （figma 落 /files、notion 落 /onboarding，硬编码在步骤里会把同一逻辑复制两份）
         this.vars.emailLink = res.link;
         this.log(`[emailLink] 打开 ${res.link.slice(0, 110)}`);
-        await this.page.goto(res.link, { waitUntil: 'domcontentloaded', timeout: step.gotoTimeout || 60000 });
+        await this.page.goto(res.link, { waitUntil: 'domcontentloaded', timeout: step.gotoTimeout || this.deps.gotoTimeoutMs || 120000 });
         await this.page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
         const landOn = step.landOn || this.target.landOn;
         if (Array.isArray(landOn) && landOn.length) {
