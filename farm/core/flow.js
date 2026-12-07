@@ -237,10 +237,23 @@ export class FlowRunner {
                 }
                 // 必选点击：先等「可见且可点」（吸收前端校验防抖），再点。
                 // 2026-12-06 外部评审：不要把长等可点塞进 clickIfPresent —— 那会掩盖必选步骤失败。
-                await this.waitClickable(step.to, step.timeout || 2500);
+                //
+                // 2026-12-07 外部复核指出：waitClickable 内部不看 step.optional，所以标了 optional 的
+                // click 依然会在这一步直接抛错，走不到下面的 optional 分支。optional 的语义必须在这里
+                // 一次性兜住，否则「可选点击」名不副实（outlook 的验证码确认按钮就踩了这个坑）。
+                try {
+                    await this.waitClickable(step.to, step.timeout || 2500);
+                } catch (e) {
+                    if (!step.optional) throw e;
+                    this.log(`[click] optional 步骤不可点，跳过: ${step.to}（${e?.code || ''}）`);
+                    return;
+                }
                 const found = await this.find(step.to, { timeout: step.timeout });
                 if (!found) {
-                    if (step.optional) return;
+                    if (step.optional) {
+                        this.log(`[click] optional 步骤找不到元素，跳过: ${step.to}`);
+                        return;
+                    }
                     throw new FarmError(FAILURE.SELECTOR_MISS, `找不到按钮: ${step.to}`);
                 }
                 // 该点击会触发站点发验证码邮件：必须在 click 之前打点。
@@ -892,7 +905,24 @@ export class FlowRunner {
             });
             await this.page.waitForTimeout(60);
         }
-        this.log(`[emailOtp] 已按分格填入 ${Math.min(cells.length, chars.length)} 位`);
+        // 回读校验：分格框常在键入后自动跳焦，逐格 click 可能与自动跳焦打架导致某格没进 React state。
+        // 不回读就会出现「以为填了 6 位、其实只有 5 位」，下游报的是密码框超时，方向完全跑偏。
+        await this.page.waitForTimeout(150);
+        const readback = [];
+        for (const c of cells) readback.push(String(await c.inputValue().catch(() => '')).trim());
+        const got = readback.join('');
+        if (got !== chars.slice(0, cells.length).join('')) {
+            this.log(`[emailOtp] 分格回读不符：期望 ${code} 实际 "${got}"，逐格重填`);
+            for (let i = 0; i < cells.length; i += 1) {
+                await this.setInputValue(cells[i], chars[i] ?? '').catch(() => {});
+                await this.page.waitForTimeout(40);
+            }
+            const again = [];
+            for (const c of cells) again.push(String(await c.inputValue().catch(() => '')).trim());
+            this.log(`[emailOtp] 重填后回读: "${again.join('')}"`);
+        } else {
+            this.log(`[emailOtp] 已按分格填入并回读确认 ${got.length} 位`);
+        }
     }
 
     /**
