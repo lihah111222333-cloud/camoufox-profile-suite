@@ -58,7 +58,10 @@ export const SELECTORS = Object.freeze({
         'button:has-text("Close")',
         'button[aria-label*="close" i]',
         'button[aria-label*="dismiss" i]',
-        '[role="dialog"] button:has-text("Accept")'
+        '[role="dialog"] button:has-text("Accept")',
+        // chatgpt 实测：cookie 条是覆盖层，且提供「只留必要」的按钮，比 Accept all 更不打扰站点状态
+        'button:has-text("Reject non-essential")',
+        'button:has-text("Reject all")'
     ],
     // 现代站点常把按钮画成 div[role="button"]：notion 实测 10 个可交互元素里 0 个是 <button>，
     // 只匹配 <button> 会让整类站点误报 SELECTOR_MISS。语义按钮排在前，div 伪装按钮作为兜底。
@@ -276,9 +279,18 @@ export const TARGETS = Object.freeze({
         id: 'chatgpt', label: 'OpenAI / ChatGPT', sku: SKU.AI, tier: 'premium',
         signupUrl: 'https://chatgpt.com/auth/login',
         phoneStage: PHONE_STAGE.NONE,
-        captcha: 'cloudflare-turnstile',
+        // 2026-12-07 子 agent 只读补采：首屏只有 email（无密码框），提交按钮是 button[type=submit] 文案 Continue。
+        // 挑战在这一步「未判定」—— 页面既无 turnstile iframe 也无可见挑战，只有点 Continue 之后才可能露出。
+        // 所以标 unknown 而不是写死 cloudflare-turnstile（标注未验证等于给后面埋雷）。
+        captcha: 'unknown-pending',
         limits: { perEnvPerDay: 1, perIpPerDay: 2, minIntervalMs: 15 * 60_000 },
-        flow: EMAIL_SIGNUP
+        selectors: {
+            emailInput: ['input[name="username"][type="email"]', 'input[type="email"]'],
+            continueButton: ['button[type="submit"]'],
+            submitButton: ['button[type="submit"]'],
+            passwordInput: ['input[type="password"]']
+        },
+        flow: EMAIL_STAGED_SIGNUP
     }),
     claude: def({
         id: 'claude', label: 'Anthropic / Claude', sku: SKU.AI, tier: 'premium',
