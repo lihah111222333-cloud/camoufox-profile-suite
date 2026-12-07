@@ -99,7 +99,13 @@ async function runJob({ job, options, ledger, log }) {
     try {
         const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
         log?.(`[${profileId}] 启动 Camoufox 环境 (${job.country})`);
-        manager = await createAndStartProfile(profileId, pickProxy(options.proxyPool, job.seq), {
+        // Firefox 不认 socks5h：远端 DNS 要靠 prefs 打开，否则 figma.com 在本地解析失败，
+        // 表现是 goto 60s 超时（不是站点拒绝、也不是隧道不可用）。
+        const rawProxy = pickProxy(options.proxyPool, job.seq);
+        const proxy = rawProxy ? String(rawProxy).replace(/^socks5h:\/\//i, 'socks5://') : null;
+        if (proxy) log?.(`[${profileId}] 出口: ${String(proxy).replace(/:[^:@/]+@/, ':***@')}`);
+
+        manager = await createAndStartProfile(profileId, proxy, {
             os: env.os,
             // 关掉 geoip 推断：本机出口经代理常常不在目标国（实测 US 单实际出口日本），
             // Camoufox 会据此把语言设成日文，页面返回「メールアドレスで続行」，
@@ -112,7 +118,8 @@ async function runJob({ job, options, ledger, log }) {
             // 异常被上游 catch 吞掉后降级成"直接写值"，受控组件（React）收不到 onChange，
             // 表现为「值写对了但按钮一直 disabled」。实测：humanize=false 时按钮 enabled。
             // 人工节奏改由 flow.typeInto → human-behavior.humanType 承担（原生 ElementHandle.type）。
-            humanize: false
+            humanize: false,
+            firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }
         });
 
         const page = await manager.getPage();
@@ -208,6 +215,7 @@ export async function runFarm(options = {}) {
         count = 1,
         concurrency = 1,
         countries = ['US'],
+        requireProxy = process.env.FARM_REQUIRE_PROXY === '1',
         emailDomain = process.env.FARM_EMAIL_DOMAIN || 'example.com',
         proxyPool = null,
         dryRun = false,
@@ -221,6 +229,18 @@ export async function runFarm(options = {}) {
     const log = options.log || ((msg) => console.log(msg));
 
     for (const id of targets) resolveTarget(id);       // 提前校验目标存在
+
+    // 出口纪律：注册类任务必须经手机隧道。没给代理就直连，等于用本机出口去撞站点风控，
+    // 既污染结论（地域/风控现象会被误记成站点行为），也不符合「自有蜂窝出口」的设计前提。
+    const noProxy = !Array.isArray(proxyPool) || proxyPool.length === 0;
+    if (requireProxy && noProxy) {
+        const err = new Error('已要求走代理（--require-proxy / FARM_REQUIRE_PROXY=1），但未提供 --proxy，拒绝直连运行');
+        err.code = 'PROXY_REQUIRED';
+        throw err;
+    }
+    if (noProxy && !dryRun) {
+        log?.('⚠️ 未提供 --proxy：本次走本机出口（只适合链路验证；生产注册必须走隧道）');
+    }
 
     let plan = buildPlan({ targets, count, countries });
     if (resume) {
