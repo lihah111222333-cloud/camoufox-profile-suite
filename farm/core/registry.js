@@ -501,6 +501,12 @@ export const TARGETS = Object.freeze({
     }),
     spotify: def({
         id: 'spotify', label: 'Spotify', sku: SKU.MEDIA, tier: 'standard',
+        // 2026-12-07 实测两条：
+        //  · /signup 会 302 到 /vn-vi/signup/（越南语站，但表单结构正常、可注册）
+        //  · /us/signup 不重定向，可页面正文直接写 "Looks like you're in Vietnam.
+        //    You'll need to sign up on a different page." —— 站点按 IP 强拒
+        // 所以只能走地区站。用 /signup 让它自然跳转，选择器全部锚定结构属性
+        // （data-testid="submit" / name="username"），与语言无关。
         signupUrl: 'https://www.spotify.com/signup',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         // 2026-12-06 实测：邮箱字段的 name 是 username（type=email），继续按钮文案是 Next。
@@ -511,7 +517,9 @@ export const TARGETS = Object.freeze({
         effectGateClick: true,
         selectors: {
             emailInput: ['input[name="username"]', 'input[type="email"]'],
-            continueButton: ['button:has-text("Next")', 'button[type="submit"]'],
+            // 全部用结构属性：地区站文案会变，data-testid 不会
+            continueButton: ['[data-testid="submit"]', 'button:has-text("Next")', 'button[type="submit"]'],
+            submitButton: ['[data-testid="submit"]', 'button[type="submit"]'],
             passwordInput: ['input[type="password"]']
         },
         flow: EMAIL_STAGED_SIGNUP
