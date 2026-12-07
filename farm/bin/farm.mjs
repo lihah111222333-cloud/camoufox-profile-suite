@@ -192,6 +192,52 @@ async function buildMailboxPool(args, log = () => {}) {
     });
 }
 
+/** 登录并落盘会话：farm login --target figma --email X [--password Y] [--proxy P] */
+async function cmdLogin(args) {
+    const { loginAndSaveSession, saveSessionState, sessionPathFor } = await import('../core/session.mjs');
+    const { TARGETS } = await import('../core/registry.js');
+    const targetId = String(args.target || '').toLowerCase();
+    const target = TARGETS[targetId];
+    if (!target) { console.error('未知目标: ' + targetId); return 1; }
+
+    // 账号来源：命令行 > accounts/<target>.jsonl 的最新一条
+    let email = args.email;
+    let password = args.password;
+    if (!email || !password) {
+        try {
+            const fs = await import('node:fs');
+            const path = await import('node:path');
+            const f = path.join(process.cwd(), 'accounts', `${targetId}.jsonl`);
+            const rows = fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+            const last = rows.filter((r) => !email || r.email === email).pop();
+            if (last) { email = email || last.email; password = password || last.password; }
+        } catch { /* 没有账号文件 */ }
+    }
+    if (!email || !password) { console.error('缺账号：--email/--password，或先让注册成功写入 accounts/' + targetId + '.jsonl'); return 1; }
+
+    const proxy = String(args.proxy || '').split(',')[0] || null;
+    const country = String(args.countries || 'VN').split(',')[0];
+    const mgr = await startProbeProfile(`login-${targetId}-${Date.now()}`, proxy, country);
+    try {
+        const page = await mgr.getPage();
+        const loginUrl = args.url || target.loginUrl;
+        if (!loginUrl) { console.error('该目标未声明 loginUrl，请用 --url 指定'); return 1; }
+        const r = await loginAndSaveSession({
+            page, loginUrl, email, password,
+            selectors: target.loginSelectors || {},
+            successUrlPatterns: target.successUrlPatterns || ['/files', '/dashboard', '/home'],
+            log: (m) => console.log(m),
+        });
+        if (!r.ok) { console.error('登录未确认成功，不落盘会话'); return 1; }
+        const file = sessionPathFor({ target: targetId, email });
+        const saved = await saveSessionState({ page, file, log: (m) => console.log(m) });
+        console.log('会话已保存: ' + saved.file + `（cookies=${saved.cookies}）`);
+        return 0;
+    } finally {
+        try { await mgr.stop?.(); } catch { /* ignore */ }
+    }
+}
+
 /** 热接管控制器：只在显式 --handoff 时启用（默认关，避免无人值守时白等 5 分钟） */
 async function buildHandoff(args) {
     const on = args.handoff === true || args.handoff === 'true' || process.env.FARM_HANDOFF === '1';
@@ -297,6 +343,7 @@ try {
     else if (cmd === 'trace') await cmdTrace(args);
     else if (cmd === 'run') await cmdRun(args);
     else if (cmd === 'mailbox') process.exitCode = await cmdMailbox(args);
+    else if (cmd === 'login') process.exitCode = await cmdLogin(args);
     else { console.error(`未知命令: ${cmd}`); console.error('可用: list | plan | validate | contract | probe | trace | run | mailbox'); process.exitCode = 1; }
 } catch (err) {
     console.error(`❌ ${err?.code || 'ERROR'}: ${err?.message || err}`);

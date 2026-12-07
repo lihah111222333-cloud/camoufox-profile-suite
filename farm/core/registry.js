@@ -341,6 +341,15 @@ export const TARGETS = Object.freeze({
             verifyButton: ['button:has-text("Verify")', 'button:has-text("Continue")', 'button[type="submit"]'],
             successMarker: ['a[href="/files"]', '[data-testid="profile-button"]', '[aria-label*="account" i]']
         },
+        // 登录（farm login 用）：实测邮箱+密码同屏，提交按钮文案 "Log in"，
+        // 成功后落地 /files/team/.../recents。登录不走验证码，不需要热接管。
+        loginUrl: 'https://www.figma.com/login',
+        loginSelectors: {
+            emailInput: ['input[type="email"]', '#email'],
+            passwordInput: ['#current-password', 'input[type="password"]'],
+            submitButton: ['button:has-text("Log in")', 'button[type="submit"]']
+        },
+        successUrlPatterns: ['/files', '/dashboard'],
         flow: EMAIL_MAGIC_LINK_SIGNUP,
         // 验证链接的域名约束：只认 figma 自己发的，避免把邮件里的跟踪/退订链接当验证链接打开
         linkMatch: 'figma\\.com/(email/link_redirect|verify)'
