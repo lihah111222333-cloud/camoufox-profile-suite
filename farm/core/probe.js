@@ -101,6 +101,28 @@ function pathOf(u) {
 }
 
 /** 结构分型（v2） */
+/**
+ * 地区变体检测：站点按 IP 把 /signup 302 到 /vi_vn/、/vn-vi/、/ja-jp/ 这类前缀时，
+ * 用英文站文案写的选择器必然全失配 —— 这不是选择器问题，是入口问题。
+ * 探活阶段就必须把这一维记下来，否则后面会按错误的假设批量补采。
+ * 返回 { region, samePage } —— region 是检测到的地区前缀，samePage 表示路径除前缀外是否一致。
+ */
+export function detectRegionVariant(signupUrl, finalUrl) {
+    try {
+        const a = new URL(signupUrl);
+        const b = new URL(finalUrl);
+        if (a.host !== b.host) return { region: null, samePage: false, crossHost: true };
+        const m = /^\/([a-z]{2}(?:[-_][a-z]{2,4})?)(\/|$)/i.exec(b.pathname);
+        const seg = m ? m[1].toLowerCase() : null;
+        // 常见地区前缀形态：vi_vn / vn-vi / en-us / ja-jp / us
+        const looksRegional = seg && (/^[a-z]{2}[-_][a-z]{2,4}$/.test(seg) || /^(us|uk|vn|jp|kr|sg|th|id|ph|my|br|mx|de|fr|nl|au|ca)$/.test(seg));
+        if (!looksRegional) return { region: null, samePage: a.pathname === b.pathname };
+        const restA = a.pathname.replace(/^\/[a-z]{2}([-_][a-z]{2,4})?/i, '') || '/';
+        const restB = b.pathname.replace(/^\/[a-z]{2}([-_][a-z]{2,4})?/i, '') || '/';
+        return { region: seg, samePage: restA === restB };
+    } catch { return { region: null, samePage: false }; }
+}
+
 export function classifyV2({ keysFound, rawInputs, signupUrl, finalUrl, cta, status }) {
     const hasEmail = Boolean(keysFound.emailInput);
     const hasPwd = Boolean(keysFound.passwordInput);
@@ -159,6 +181,12 @@ export async function probeTarget(page, id, { timeoutMs = 30000, settleMs = 3000
         }
         out.rawInputs = await rawVisibleInputs(page);
         out.cta = await ctaInventory(page);
+        // 地区变体先行：落到 /vi_vn/ 这类前缀时，后面所有「选择器失配」都不该按选择器问题处理
+        out.regionVariant = detectRegionVariant(signupUrl, out.finalUrl);
+        if (out.regionVariant.region) {
+            out.cls = 'REGION-VARIANT';
+            return out;
+        }
         out.cls = classifyV2({
             keysFound: out.keys,
             rawInputs: out.rawInputs,
