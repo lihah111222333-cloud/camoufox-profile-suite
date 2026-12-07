@@ -250,7 +250,31 @@ export class FlowRunner {
                 // target 级开关用于「整站按钮都是 div 伪装」的那些站（notion/canva），
                 // 避免把共享模板 EMAIL_SIGNUP 一起改成慢路径。
                 if (step.effectGate || (this.target.effectGateClick && /submit|continue/i.test(String(step.to)))) {
-                    return this.clickWithEffectGate(step.to, step);
+                    // 打点必须在点击之前：邮件可能秒到，打点晚了会因 receivedAt < sinceTs 被过滤掉。
+                    // 2026-12-07 实测踩过：digitalocean 走 effectGate 路径时整段 requestsEmail 逻辑被跳过，
+                    // 结果既没有发码时刻、也没做 submitBlocked 判定 —— 两个能力在快路径上凭空消失。
+                    if (step.requestsEmail) {
+                        this.vars.emailRequestedAt = Date.now();
+                        this.vars.emailSeenIds = [];
+                        if (this.deps.mailbox?.snapshot) {
+                            try {
+                                this.vars.emailSeenIds = await this.deps.mailbox.snapshot({ address: this.vars.email });
+                            } catch { /* 快照失败不阻断，只是少一层去重 */ }
+                        }
+                        this.log(`[requestsEmail] ${this.vars.email} at=${this.vars.emailRequestedAt} seen=${this.vars.emailSeenIds.length}`);
+                    }
+                    const gateRes = await this.clickWithEffectGate(step.to, step);
+                    // 业务回执判定：effectGate 已经看到 effect=network，但那只说明「发了请求」，
+                    // 不说明「请求被受理」。这里用同一套排除挑战类 URL 的口径补判一次。
+                    if (step.requireSignupPost) {
+                        const posts = this.vars.lastEffectPosts || [];
+                        const ok = posts.some((p) => p.status >= 200 && p.status < 300
+                            && !/arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i.test(String(p.url)));
+                        this.vars.submitBlocked = !ok;
+                        this.vars.submitReceiptSummary = posts.map((p) => `${p.status} ${p.url}`).join(' | ') || '无';
+                        if (!ok) this.log(`[submitBlocked] 未见业务提交回执（${this.vars.submitReceiptSummary}），交给挑战处置`);
+                    }
+                    return gateRes;
                 }
                 // 必选点击：先等「可见且可点」（吸收前端校验防抖），再点。
                 // 2026-12-06 外部评审：不要把长等可点塞进 clickIfPresent —— 那会掩盖必选步骤失败。
@@ -570,6 +594,19 @@ export class FlowRunner {
         const container = await this.find('captchaFrames', { timeout: 2000 }).catch(() => null);
         const base64 = await shot(container?.el || this.page);
         if (!base64) { this.log('[vision] 截图失败，转人工'); return false; }
+        // 调试落盘：模型读不出题目时，第一件要确认的是「截图里到底有没有题目」。
+        // 不看图就调 prompt 是在猜。FARM_VISION_DEBUG=1 时把截图存到 farm/state/vision/。
+        if (process.env.FARM_VISION_DEBUG) {
+            try {
+                const fs = await import('node:fs');
+                const path = await import('node:path');
+                const dir = path.join(process.cwd(), 'farm', 'state', 'vision');
+                fs.mkdirSync(dir, { recursive: true });
+                const f = path.join(dir, `${this.target.id}-${Date.now()}.png`);
+                fs.writeFileSync(f, Buffer.from(base64, 'base64'));
+                this.log(`[vision] 截图已存: ${f}（${Math.round(base64.length / 1024)}KB, 容器=${container ? '命中' : '整页'}）`);
+            } catch (e) { this.log('[vision] 截图落盘失败: ' + String(e?.message || e).slice(0, 60)); }
+        }
 
         // 方向匹配型：投票 → 点箭头 → 提交
         if (/arkose|direction/i.test(kind) || step?.visionMode === 'direction') {
@@ -776,8 +813,21 @@ export class FlowRunner {
 
         const urlBefore = this.page.url();
         let netCount = 0;
+        // 顺带把响应回执收集起来，供 requireSignupPost 判定使用。
+        // 之前 effectGate 路径完全不知道「发出去的是什么请求、有没有被受理」，
+        // 只能靠 effect=network 说明「点了会动」，那和「提交被受理」是两件事。
+        const effPosts = [];
         const onReq = () => { netCount += 1; };
+        const onRes = (res) => {
+            try {
+                const req = res.request();
+                if (req.method() === 'GET') return;
+                effPosts.push({ status: res.status(), method: req.method(), url: String(req.url()).slice(0, 140) });
+                this.vars.lastEffectPosts = effPosts;
+            } catch { /* 忽略 */ }
+        };
         this.page.on('request', onReq);
+        this.page.on('response', onRes);
 
         // 早退式观察：只要命中任一前端即时信号立刻返回，不等满窗口。
         // 注意「新请求」用的是 request 发出事件 —— 它的延迟只取决于本地 JS（<100ms），
@@ -833,6 +883,8 @@ export class FlowRunner {
             }
         } finally {
             try { this.page.off('request', onReq); } catch { /* 已卸载 */ }
+            try { this.page.off('response', onRes); } catch { /* 已卸载 */ }
+            this.vars.lastEffectPosts = effPosts;
         }
 
         throw new FarmError(FAILURE.CLICK_NO_EFFECT,
