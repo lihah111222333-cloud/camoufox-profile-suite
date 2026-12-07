@@ -34,7 +34,10 @@ export const FAILURE = Object.freeze({
     // 点完按钮页面没往前走（首屏元素在、但没有发生跳转）
     TRANSITION_TIMEOUT: 'TRANSITION_TIMEOUT',
     // 必选点击目标存在但处于 disabled / aria-disabled，短预算内没变可点
-    ELEMENT_DISABLED: 'ELEMENT_DISABLED'
+    ELEMENT_DISABLED: 'ELEMENT_DISABLED',
+    // 四级递增点击（普通 → 元素键盘 → 表单 Enter → force+完整指针序列）全部无效果：
+    // 说明点了但站点没任何反应，不是"没找到"也不是"不可点"，必须单独成类。
+    CLICK_NO_EFFECT: 'CLICK_NO_EFFECT'
 });
 
 export class FarmError extends Error {
@@ -183,6 +186,13 @@ export class FlowRunner {
                 return;
             }
             case 'click': {
+                // effectGate：点了必须有反应才算成功。适用于「按钮画成 div / 被 form 覆盖 /
+                // 依赖 onPointerDown」的现代站点（notion/canva 实测都会静默点空）。
+                // target 级开关用于「整站按钮都是 div 伪装」的那些站（notion/canva），
+                // 避免把共享模板 EMAIL_SIGNUP 一起改成慢路径。
+                if (step.effectGate || (this.target.effectGateClick && /submit|continue/i.test(String(step.to)))) {
+                    return this.clickWithEffectGate(step.to, step);
+                }
                 // 必选点击：先等「可见且可点」（吸收前端校验防抖），再点。
                 // 2026-12-06 外部评审：不要把长等可点塞进 clickIfPresent —— 那会掩盖必选步骤失败。
                 await this.waitClickable(step.to, step.timeout || 2500);
@@ -525,6 +535,93 @@ export class FlowRunner {
             await this.page.waitForTimeout(250);
         }
         throw new FarmError(FAILURE.SELECTOR_MISS, `等待就绪超时: ${keys.join(',') || urlPattern || 'n/a'}${await this.debugSnapshot()}`);
+    }
+
+    /**
+     * 带效果门禁的点击（外部复核 2026-12-07 采纳）：
+     * 「click 没抛错」不等于点击生效。站点常把按钮画成 div、被父级 form/遮罩覆盖、
+     * 或把监听挂在 onPointerDown 上 —— 纯 el.click() 会静默点空。
+     *
+     * 四级递增 + 效果观察，任何一级命中效果立刻停止升级（避免慢响应被重复提交）：
+     *   ① 普通 locator click
+     *   ② 对元素 focus() 后按 Enter（React 的 role=button 会绑 onKeyDown，且绕过 pointer-events 遮挡）
+     *   ③ 在页面按 Enter（表单默认提交）
+     *   ④ force click + 派发完整指针序列（pointerdown/mousedown/pointerup/mouseup/click）
+     * 效果判据（任一即可）：发出新请求 / URL 变化 / 元素进入 busy·disabled / 出现 alert·aria-invalid
+     */
+    async clickWithEffectGate(key, step = {}) {
+        const receiptMs = Number(step.receiptMs || 2000);
+        const found = await this.find(key, { timeout: step.timeout || 8000 });
+        if (!found) throw new FarmError(FAILURE.SELECTOR_MISS, `找不到按钮: ${key}`);
+        const el = found.el;
+
+        // 点前验遮挡：挡路的是不是它自己（或自身祖先）
+        const blocker = await el.evaluate((node) => {
+            const r = node.getBoundingClientRect();
+            const cx = r.left + r.width / 2;
+            const cy = r.top + r.height / 2;
+            const top = document.elementFromPoint(cx, cy);
+            if (!top) return { occluded: true, by: 'none' };
+            const same = top === node || node.contains(top) || top.contains(node);
+            return same ? { occluded: false } : { occluded: true, by: top.tagName + (top.id ? '#' + top.id : '') };
+        }).catch(() => ({ occluded: false }));
+
+        const urlBefore = this.page.url();
+        let netCount = 0;
+        const onReq = () => { netCount += 1; };
+        this.page.on('request', onReq);
+
+        const observe = async () => {
+            const deadline = Date.now() + receiptMs;
+            while (Date.now() < deadline) {
+                if (netCount > 0) return 'network';
+                if (this.page.url() !== urlBefore) return 'url';
+                const busy = await el.evaluate((n) => n.getAttribute('aria-busy') === 'true' || n.disabled === true)
+                    .catch(() => false);
+                if (busy) return 'busy';
+                const alerted = await this.page.locator('[role="alert"],[aria-invalid="true"]').count().catch(() => 0);
+                if (alerted > 0) return 'alert';
+                await this.page.waitForTimeout(200);
+            }
+            return null;
+        };
+
+        const levels = [
+            ['click', async () => { await el.click({ timeout: 4000 }); }],
+            ['elementEnter', async () => {
+                await el.focus().catch(() => {});
+                await this.page.keyboard.press('Enter');
+                await this.page.waitForTimeout(300);
+                await this.page.keyboard.press('Space').catch(() => {});
+            }],
+            ['formEnter', async () => { await this.page.keyboard.press('Enter'); }],
+            ['forceSequence', async () => {
+                await el.click({ force: true, timeout: 3000 }).catch(() => {});
+                await el.evaluate((n) => {
+                    for (const t of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
+                        n.dispatchEvent(new MouseEvent(t, { bubbles: true, cancelable: true, view: window }));
+                    }
+                }).catch(() => {});
+            }],
+        ];
+
+        try {
+            for (const [name, act] of levels) {
+                netCount = 0;
+                try { await act(); } catch (e) { this.log(`[effectGate] ${key} 第 ${name} 级抛错: ${String(e?.message || e).slice(0, 60)}`); }
+                const eff = await observe();
+                if (eff) {
+                    this.log(`[effectGate] ${key} 命中: 级别=${name} 效果=${eff}${blocker.occluded ? `（点前遮挡: ${blocker.by}）` : ''}`);
+                    return { level: name, effect: eff, blocker };
+                }
+            }
+        } finally {
+            try { this.page.off('request', onReq); } catch { /* 已卸载 */ }
+        }
+
+        throw new FarmError(FAILURE.CLICK_NO_EFFECT,
+            `点击无效果（四级全过）: ${key}${blocker.occluded ? `，点前遮挡元素=${blocker.by}` : ''}`,
+            { key, blocker });
     }
 
     /** 失败时附带的现场快照：只看错误名永远不知道页面停在哪一步 */

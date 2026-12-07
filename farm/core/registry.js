@@ -352,6 +352,8 @@ export const TARGETS = Object.freeze({
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         // 2026-12-07 实测：email+password 同屏（不分步），但推进按钮文案是 "Continue" 不是 "Sign up"，
         // 全局 submitButton 池匹配不到 → 报 SELECTOR_MISS。
+        // 推进控件是 div 伪装且被 form 覆盖 → 走效果门禁
+        effectGateClick: true,
         selectors: {
             // 2026-12-07 dump 实测：推进控件是 <div role="button">Continue</div>，
             // 不是 <button>。只用 button:has-text() 永远匹配不到（页面共 10 个可交互元素，无一是 button）。
@@ -421,6 +423,8 @@ export const TARGETS = Object.freeze({
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         // 2026-12-07 实测：首屏 inputs=[]，只有 "Continue with Google/Facebook/email" 三个分流按钮。
         // 点 "Continue with email" 才出现 input[name="username"]（不是 type=email）+ "Continue"。
+        // 整站按钮会被 form 覆盖 / 监听挂在指针事件上 → 走效果门禁
+        effectGateClick: true,
         selectors: {
             gatewayButton: ['button:has-text("Continue with email")'],
             emailInput: ['input[name="username"]', 'input[type="email"]'],
