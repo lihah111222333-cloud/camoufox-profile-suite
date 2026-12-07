@@ -280,7 +280,10 @@ export class FlowRunner {
             : null;
         const timeout = step.timeout || step.timeoutMs || 20000;
         const startedAt = Date.now();
-        const deadline = startedAt + timeout;
+        let deadline = startedAt + timeout;
+        // 超时后先清一次遮挡再等一轮：Cookie/隐私弹层的出现时机不稳定
+        // （2026-12-07 实测 spotify 同一流程有时 4s 就弹、有时 6s 后才弹）。
+        let dismissed = false;
 
         while (Date.now() < deadline) {
             // ① 提前终止分支
@@ -326,6 +329,14 @@ export class FlowRunner {
                 }
             }
             await this.page.waitForTimeout(250);
+        }
+        if (step.dismissOnStall && !dismissed) {
+            dismissed = true;
+            const clicked = await this.dismissOverlays({ timeout: step.dismissTimeout || 4000, maxClicks: 2 });
+            this.log('waitVisible:stall-dismiss', { clicked });
+            deadline = Date.now() + timeout;
+            // 再等一轮（返回后由上层判断）
+            return this.waitVisible({ ...step, dismissOnStall: false, timeout });
         }
         const onlyUrl = branches.length && branches.every((b) => b.kind === 'url');
         throw new FarmError(onlyUrl ? FAILURE.TRANSITION_TIMEOUT : FAILURE.SELECTOR_MISS,
@@ -412,19 +423,21 @@ export class FlowRunner {
             for (const sel of (this.target.selectors?.overlayClose || SELECTORS.overlayClose || [])) {
                 try {
                     const loc = this.page.locator(sel).first();
-                    if ((await loc.count()) > 0 && await loc.isVisible().catch(() => false)) {
-                        await loc.click({ timeout: 1500 }).catch(() => {});
-                        clicked += 1;
-                        hit = true;
-                        this.log('dismissOverlays:hit', { sel });
-                        break;
-                    }
+                    if ((await loc.count()) === 0) continue;
+                    // 图标类关闭按钮（如 OneTrust 的 ot-close-icon）尺寸可能为 0，
+                    // isVisible() 会判 false，所以这里只要求存在，点击用 force。
+                    await loc.click({ force: true, timeout: 1500 }).catch(() => {});
+                    clicked += 1;
+                    hit = true;
+                    this.log('dismissOverlays:hit', { sel });
+                    break;
                 } catch { /* 下一个 */ }
             }
-            if (!hit) break;
-            await this.page.waitForTimeout(400);
+            // 没命中不能立刻退出：弹层出现时机不稳定（实测 spotify 点完 Next 约 6 秒才弹），
+            // 必须轮询到预算用完再放弃。
+            if (!hit) await this.page.waitForTimeout(300);
         }
-        if (!clicked) this.log('dismissOverlays:miss', {});
+        if (!clicked) this.log('dismissOverlays:miss', { budgetMs: budget });
         return clicked;
     }
 

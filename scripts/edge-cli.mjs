@@ -15,6 +15,7 @@
 // 凭据来源：环境变量（EDGE_USERNAME / EDGE_PASSWORD / PHONE_SHELL_KEY）或 /etc/phone-edge/phone-edge.env。
 
 import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { createEdgeClient, extractVerificationCode, normalizeTunnelEgress } from '../desktop/edge-client.mjs';
 
 function loadEnvFile(filePath) {
@@ -35,6 +36,21 @@ const client = createEdgeClient({
     password: env.EDGE_PASSWORD || '',
     shellKey: env.PHONE_SHELL_KEY || ''
 });
+
+/** 经 socks5h 隧道真实取一次 ipinfo，确认设备是否承载流量（running ≠ 可用） */
+function verifyTunnelEgress(scannerEntry, timeoutSec = 20) {
+    if (!scannerEntry || typeof scannerEntry !== 'string') return { ok: false, error: 'no scanner_entry' };
+    const proxy = scannerEntry.replace(/^socks5h:\/\//i, 'socks5h://');
+    try {
+        const out = execFileSync('curl', ['-s', '-m', String(timeoutSec), '-x', proxy, 'https://ipinfo.io/json'], {
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe']
+        });
+        const j = JSON.parse(out);
+        return { ok: Boolean(j && j.ip), ip: j.ip, country: String(j.country || '').toUpperCase(), org: j.org };
+    } catch (err) {
+        return { ok: false, error: String(err?.message || err).split('\n')[0].slice(0, 80) };
+    }
+}
 
 function arg(name, fallback = undefined) {
     const index = process.argv.indexOf(`--${name}`);
@@ -83,7 +99,28 @@ try {
             console.error(JSON.stringify({ created: res?.created, exists: res?.exists, failed: res?.failed, warnings: res?.warnings }, null, 2));
             for (const sn of sns) {
                 const entry = await client.waitTunnelRunning(sn);
-                console.log(JSON.stringify({ sn, running: Boolean(entry), scanner_entry: entry }, null, 2));
+                // 2026-12-07 实测：waitTunnelRunning 返回 running 但设备不承载流量（零会话），
+                // 必须经隧道实际拉一次数据才算可用。这里用 curl 走 socks5h 取 ipinfo。
+                const probe = verifyTunnelEgress(entry || '');
+                console.log(JSON.stringify({
+                    sn,
+                    running: Boolean(entry),
+                    scanner_entry: entry,
+                    verified: probe.ok,
+                    exitIp: probe.ip || null,
+                    exitCountry: probe.country || null,
+                    countryMatch: probe.country ? probe.country === country : null,
+                    probeError: probe.error || null
+                }, null, 2));
+                if (!probe.ok) {
+                    // 哑设备（running 但无流量）不留在池里：删掉并如实报告
+                    try {
+                        await client.request(`/api/v1/frontend/tunnels/${encodeURIComponent(String(sn))}`, { method: 'DELETE' });
+                        console.error(`[dead] ${sn} 无流量，已删除`);
+                    } catch (err) {
+                        console.error(`[dead] ${sn} 无流量，删除失败：${err?.message}`);
+                    }
+                }
             }
             break;
         }

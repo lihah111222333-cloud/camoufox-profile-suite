@@ -47,6 +47,10 @@ export const SELECTORS = Object.freeze({
     // 环境清障：Cookie 横幅/地区提示/隐私弹窗的「关闭」类控件。
     // 与 continueButton / submitButton 严格分开，避免把业务推进按钮当遮挡点掉。
     overlayClose: [
+        // OneTrust 系 Cookie 弹层：按钮文案为空、只有 aria-label 与 class（2026-12-07 实测 spotify）
+        'button.onetrust-close-btn-handler',
+        '.ot-close-icon',
+        '[role="dialog"] button[aria-label="Close" i]',
         'button:has-text("Accept")',
         'button:has-text("Accept all")',
         'button:has-text("I agree")',
@@ -106,11 +110,18 @@ const EMAIL_STAGED_SIGNUP = [
     { kind: 'fill', to: 'emailInput', value: '$email' },
     // 必选推进步：用 click（内含等可点），不用 clickIfPresent —— 后者只留给可有可无的分流/清障
     { kind: 'click', to: 'continueButton', timeout: 3000 },
+    // 2026-12-07 实测：spotify 点完 Next 会弹「We and our partners use cookies」同意层，
+    // 遮挡后续渲染（dialogs-before 为空、after 出现且可见）。清障必须放在推进之后、等待下一步之前。
+    // 弹层约 6 秒后才出现，预算给到 8 秒（轮询等待，不是一次扫描）
+    { kind: 'dismissOverlays', timeout: 8000, maxClicks: 2 },
     {
         kind: 'waitVisible',
         ready: [{ key: 'passwordInput' }],
         abortOn: [{ key: 'agreeCheckbox', reason: 'SKIP' }],
-        timeout: 20000
+        timeout: 20000,
+        // 遮挡出现时机不稳定，超时后先清障再等一轮
+        dismissOnStall: true,
+        dismissTimeout: 4000
     },
     { kind: 'fill', to: 'passwordInput', value: '$password' },
     { kind: 'check', to: 'agreeCheckbox', optional: true },
