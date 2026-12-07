@@ -113,6 +113,11 @@ export const SELECTORS = Object.freeze({
         'text=/We sent an email to/i',
         '[data-testid*="confirm-email" i]'
     ],
+    // outlook「Add some details」页（2026-12-07 dump）：月/日/国家都是 button 触发的自定义下拉
+    birthMonthDropdown: ['#BirthMonthDropdown', '[aria-label="Birth month"]'],
+    birthDayDropdown: ['#BirthDayDropdown', '[aria-label="Birth day"]'],
+    birthYearInput: ['input#floatingLabelInput19', 'input[type="number"][aria-label*="Year" i]', 'input[type="number"]'],
+    countryDropdown: ['#countryDropdownId', '[aria-label="Country/Region"]'],
     successMarker: ['[data-testid*="user-menu" i]', '[data-testid*="account" i]', 'a[href*="/account"]', 'a[href*="/settings"]', '[aria-label*="profile" i]']
 });
 
@@ -257,8 +262,15 @@ const EMAIL_VERIFY_FIRST_SIGNUP = [
     { kind: 'captcha', optional: true, handoff: false },
     // 微软是六格分格输入（#codeEntry-0..5），整串塞进第一格会被截成一位
     { kind: 'emailOtp', codeTo: 'emailCodeInput', cellPrefix: 'codeEntry', timeout: 150000 },
-    { kind: 'click', to: 'continueButton', timeout: 8000, optional: true },
-    { kind: 'waitVisible', ready: [{ key: 'passwordInput' }], dismissOnStall: true, timeout: 30000 },
+    { kind: 'click', to: 'continueButton', timeout: 8000, optional: true, settleMs: 2500 },
+    // 填码之后不是密码页，是「Add some details」：国家/地区（默认已按 IP 填 Vietnam）+ 月/日/年。
+    // 2026-12-07 dump 实测：三个字段里两个是 <button> 触发的自定义下拉，一个是数字输入框。
+    { kind: 'waitVisible', ready: [{ key: 'birthMonthDropdown' }, { key: 'birthYearInput' }, { key: 'passwordInput' }], dismissOnStall: true, timeout: 40000 },
+    { kind: 'pickOption', open: 'birthMonthDropdown', index: 3, optional: true, settleMs: 600 },
+    { kind: 'pickOption', open: 'birthDayDropdown', index: 12, optional: true, settleMs: 600 },
+    { kind: 'fill', to: 'birthYearInput', value: '$birthYear', optional: true },
+    { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 4000 },
+    { kind: 'waitVisible', ready: [{ key: 'passwordInput' }, { key: 'birthYearInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 30000 },
     { kind: 'fill', to: 'passwordInput', value: '$password' },
     { kind: 'click', to: 'continueButton', timeout: 10000 }
 ];

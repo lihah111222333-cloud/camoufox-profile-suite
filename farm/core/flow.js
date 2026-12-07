@@ -237,6 +237,31 @@ export class FlowRunner {
                 this.log(`[select] ${step.to} = ${value}`);
                 return;
             }
+            case 'pickOption': {
+                // 自定义下拉（button 触发的 listbox）不能用 selectOption —— 那是原生 <select> 专用。
+                // 微软 outlook 的「Add some details」页三个字段全是这种：
+                //   #BirthMonthDropdown / #BirthDayDropdown / #countryDropdownId 都是 <button>，
+                // 点开后由 [role="option"] 承载选项。整组操作必须显式拆开，否则中间少一次等待就点空。
+                const trigger = await this.find(step.open, { timeout: step.timeout || 8000 });
+                if (!trigger) {
+                    if (step.optional) return;
+                    throw new FarmError(FAILURE.SELECTOR_MISS, `找不到下拉触发器: ${step.open}`);
+                }
+                await this.clickEl(trigger.el).catch(() => {});
+                await this.page.waitForTimeout(Number(step.openWaitMs || 500));
+                const optSel = step.optionSel || '[role="option"]';
+                const opts = await this.page.$$(optSel);
+                if (!opts.length) {
+                    if (step.optional) return;
+                    throw new FarmError(FAILURE.SELECTOR_MISS, `下拉点开后没有选项: ${optSel}`);
+                }
+                const idx = Number(this.render(String(step.index ?? '0')));
+                const target = opts[idx] || null;
+                if (!target) throw new FarmError(FAILURE.SELECTOR_MISS, `下拉选项索引越界: ${idx}/${opts.length}`);
+                await target.click({ timeout: 5000 }).catch(() => {});
+                this.log(`[pickOption] ${step.open} -> 第 ${idx} 项（共 ${opts.length}）`);
+                return;
+            }
             case 'check': {
                 const found = await this.find(step.to, { timeout: step.timeout || 6000 });
                 if (!found) {
