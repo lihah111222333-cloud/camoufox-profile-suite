@@ -667,8 +667,57 @@ export class FlowRunner {
             return this.verifyCaptchaCleared(step);
         }
 
+        // 九宫格型：reCAPTCHA v2 那一类「选出所有含 X 的方块」。
+        // 零依赖切图（grid.js 用 page.screenshot 按 clip 裁），逐格二分类后点击选中格。
+        if (/recaptcha|grid|captcha-v2/i.test(kind) || step?.visionMode === 'grid') {
+            const cellsBox = await this.findCaptchaTargetBox(step);
+            if (!cellsBox) { this.log('[vision] 找不到九宫格容器，转人工'); return false; }
+            const { sliceGrid, cellCenters } = await import('./grid.js');
+            const cells = await sliceGrid(this.page, cellsBox, { rows: 3, cols: 3 });
+            if (cells.length !== 9) { this.log(`[vision] 切图不足 9 格（${cells.length}），转人工`); return false; }
+
+            const target = step?.gridTarget || this.target.gridTarget || 'the object shown in the instruction';
+            const r = await vision.classifyGrid({ cells, target, votes: Number(step?.gridVotes || 2) });
+            if (!r.ok || r.picked.length === 0) {
+                this.log(`[vision] 九宫格未选出目标格（${r.reason}），转人工`);
+                return false;
+            }
+            this.log(`[vision] 九宫格选中 ${r.picked.length} 格: [${r.picked.join(',')}]`);
+
+            const centers = cellCenters(cellsBox, r.picked, { rows: 3, cols: 3 });
+            for (const c of centers) {
+                await this.page.mouse.click(c.x, c.y);
+                await this.page.waitForTimeout(220);
+            }
+            // reCAPTCHA 选完要点 Verify
+            const verify = await this.find('captchaSubmit', { timeout: 3000 }).catch(() => null);
+            if (verify) await this.clickEl(verify.el).catch(() => {});
+            return this.verifyCaptchaCleared(step);
+        }
+
         this.log(`[vision] ${kind || '未知类型'} 暂无对应视觉策略，转人工`);
         return false;
+    }
+
+    /**
+     * 找九宫格的可裁切区域。
+     * 优先用挑战 iframe 的 boundingBox；拿不到就退回容器元素本身。
+     * 注意：reCAPTCHA 的九宫格在 iframe 内，页面坐标要用 iframe 元素自身的 box，
+     * 不能进 frame 内部取 —— 截图 clip 用的是主页面视口坐标系。
+     */
+    async findCaptchaTargetBox(step) {
+        const sel = step?.gridSelector;
+        if (sel) {
+            const el = await this.page.$(sel).catch(() => null);
+            const box = el ? await el.boundingBox().catch(() => null) : null;
+            if (box) return box;
+        }
+        const container = await this.find('captchaFrames', { timeout: 2000 }).catch(() => null);
+        if (container?.el) {
+            const box = await container.el.boundingBox().catch(() => null);
+            if (box && box.width > 60 && box.height > 60) return box;
+        }
+        return null;
     }
 
     /** 验收：挑战容器消失 + （若在提交后）出现业务回执，两者都满足才算过 */
