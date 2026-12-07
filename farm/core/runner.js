@@ -76,6 +76,19 @@ async function runJob({ job, options, ledger, log }) {
     const identity = generateIdentity({ country: job.country, seed: profileId });
     identity.email = `${identity.localpart}@${options.emailDomain}`;
 
+    // 邮箱池优先：有池就租一个真 catch-all 地址，池空/未注入则退回随机地址（不阻断本单）
+    let mailboxLease = null;
+    if (options.mailbox?.acquire) {
+        try {
+            mailboxLease = options.mailbox.acquire({ target: target.id });
+            identity.email = mailboxLease.address;
+            identity.localpart = mailboxLease.address.split('@')[0];
+            log?.(`[${profileId}] 邮箱池租借 ${mailboxLease.address}`);
+        } catch (e) {
+            log?.(`[${profileId}] 邮箱池无可用地址（${e?.code || e?.message}），退回随机地址 ${identity.email}`);
+        }
+    }
+
     const record = {
         profileId, targetId: target.id, sku: target.sku, country: job.country,
         email: identity.email, status: 'pending', failureCode: null, step: null, ms: 0
@@ -138,11 +151,17 @@ async function runJob({ job, options, ledger, log }) {
         await runner.run();
         record.status = 'success';
         log?.(`[${profileId}] 成功`);
+        if (mailboxLease) options.mailbox.commit?.({ leaseId: mailboxLease.leaseId, target: target.id, status: 'bound' });
     } catch (err) {
         record.status = 'failed';
         record.failureCode = classifyError(err);
         record.error = String(err?.message || err).slice(0, 300);
         log?.(`[${profileId}] 失败 ${record.failureCode}: ${record.error}`);
+        // 失败释放租约，地址可被下一单复用；只有明确「邮箱本身不可用」才把地址判死
+        if (mailboxLease) {
+            const dead = record.failureCode === 'EMAIL_CODE_REQUIRED';
+            options.mailbox.commit?.({ leaseId: mailboxLease.leaseId, target: target.id, status: dead ? 'dead' : 'released' });
+        }
     } finally {
         record.ms = Date.now() - started;
         record.profileId = profileId;

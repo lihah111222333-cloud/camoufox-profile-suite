@@ -67,7 +67,7 @@ async function cmdContract(args) {
     const deps = {
         sms: withList.includes('sms') || args.sms === 'netd' || process.env.FARM_SMS === 'netd',
         captcha: withList.includes('captcha') || Boolean(process.env.FARM_CAPTCHA),
-        mailbox: withList.includes('mailbox') || (Boolean(args['email-domain'] || process.env.FARM_EMAIL_DOMAIN) && withList.includes('mailbox'))
+        mailbox: withList.includes('mailbox') || Boolean(process.env.MAILBOX_WORKER_URL && process.env.MAILBOX_INGEST_SECRET)
     };
     const r = checkContract({ targets, deps });
     console.log('\n=== 契约预检（声明 × 注入） ===');
@@ -165,6 +165,61 @@ async function cmdProbe(args) {
     }
 }
 
+/** 组装邮箱池：worker 取信通道 + SQLite 池状态。缺配置返回 undefined（下游 fail-fast 报缺注入） */
+async function buildMailboxPool(args, log = () => {}) {
+    const workerUrl = args['mailbox-url'] || process.env.MAILBOX_WORKER_URL;
+    const secret = args['mailbox-secret'] || process.env.MAILBOX_INGEST_SECRET;
+    if (!workerUrl || !secret) return undefined;
+    const { createWorkerMailboxReader } = await import('../core/adapters/mailbox-reader.mjs');
+    const { createMailboxPool } = await import('../core/adapters/mailbox-pool.mjs');
+    const reader = createWorkerMailboxReader({ baseUrl: workerUrl, secret, log });
+    return createMailboxPool({ dbPath: args['mailbox-db'] || process.env.MAILBOX_DB, readMailbox: reader.readMailbox });
+}
+
+async function cmdMailbox(args) {
+    const action = args._[1] || 'balance';
+    const pool = await buildMailboxPool(args, (m) => console.log(m));
+    if (!pool) {
+        console.error('缺配置：MAILBOX_WORKER_URL / MAILBOX_INGEST_SECRET');
+        return 1;
+    }
+    try {
+        if (action === 'balance') {
+            console.log(JSON.stringify(pool.balance()));
+            return 0;
+        }
+        if (action === 'seed') {
+            const domain = args.domain || args['email-domain'] || process.env.FARM_EMAIL_DOMAIN;
+            if (!domain) { console.error('缺 --domain（如 mcbql3.cc）'); return 1; }
+            const n = Number(args.count || 20);
+            const prefix = String(args.prefix || 'box');
+            const addrs = Array.from({ length: n }, (_, i) => `${prefix}${String(i + 1).padStart(3, '0')}@${domain}`);
+            console.log('灌池: ' + JSON.stringify(pool.seed(addrs, args.provider || 'catchall')));
+            console.log('池状态: ' + JSON.stringify(pool.balance()));
+            return 0;
+        }
+        if (action === 'read') {
+            if (!args.to) { console.error('缺 --to'); return 1; }
+            const r = await pool.readCode({
+                address: args.to,
+                sinceTs: Number(args.since || 0),
+                matcher: args.match ? new RegExp(args.match) : null,
+                timeoutMs: Number(args.wait || 0),
+            });
+            console.log(JSON.stringify(r, null, 2));
+            return r?.code ? 0 : 1;
+        }
+        if (action === 'acquire') {
+            console.log(JSON.stringify(pool.acquire({ target: args.target || 'generic' }), null, 2));
+            return 0;
+        }
+        console.error('可用: balance | seed | read | acquire');
+        return 1;
+    } finally {
+        pool.close?.();
+    }
+}
+
 async function cmdRun(args) {
     const targets = list(args.targets) || ['mexc'];
     const res = await runFarm({
@@ -178,6 +233,7 @@ async function cmdRun(args) {
         sms: (args.sms === 'netd' || process.env.FARM_SMS === 'netd')
             ? (await import('../core/adapters/netd-sms.mjs')).createNetdSmsAdapter()
             : undefined,
+        mailbox: await buildMailboxPool(args, (m) => console.log(m)),
         dryRun: Boolean(args['dry-run']),
         resume: Boolean(args.resume),
         ledgerPath: args.ledger,
@@ -210,7 +266,8 @@ try {
     else if (cmd === 'probe') await cmdProbe(args);
     else if (cmd === 'trace') await cmdTrace(args);
     else if (cmd === 'run') await cmdRun(args);
-    else { console.error(`未知命令: ${cmd}`); console.error('可用: list | plan | validate | run'); process.exitCode = 1; }
+    else if (cmd === 'mailbox') process.exitCode = await cmdMailbox(args);
+    else { console.error(`未知命令: ${cmd}`); console.error('可用: list | plan | validate | contract | probe | trace | run | mailbox'); process.exitCode = 1; }
 } catch (err) {
     console.error(`❌ ${err?.code || 'ERROR'}: ${err?.message || err}`);
     process.exitCode = 1;

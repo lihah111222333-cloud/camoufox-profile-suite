@@ -85,6 +85,7 @@ export class FlowRunner {
             fullName: identity.fullName,
             phone: '',
             code: '',
+            emailRequestedAt: 0,
             signupUrl: target.signupUrl
         };
     }
@@ -155,6 +156,9 @@ export class FlowRunner {
                     throw new FarmError(FAILURE.SELECTOR_MISS, `找不到按钮: ${step.to}`);
                 }
                 await this.clickEl(found.el);
+                // 该点击会触发站点发验证码邮件：记下时刻，emailOtp 以它为 sinceTs 下界，
+                // 否则默认取 Date.now() 会把「已经到达」的那封信过滤掉。
+                if (step.requestsEmail) this.vars.emailRequestedAt = Date.now();
                 return;
             }
             case 'captcha':
@@ -495,7 +499,17 @@ export class FlowRunner {
     async handleEmailOtp(step) {
         const mailbox = this.deps.mailbox;
         if (!mailbox?.readCode) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '未注入 mailbox 适配器');
-        const code = await mailbox.readCode({ address: this.vars.email, timeoutMs: step.timeout || 120000 });
+        // sinceTs 三档回退：步骤显式 since > 发码点击时刻 > 回溯窗口起点。
+        // 缺了它，适配器默认取 Date.now()，会把已到达的信全部过滤掉（2026-12-07 实测缺陷）。
+        const sinceTs = Number(
+            step.since || this.vars.emailRequestedAt || (Date.now() - (step.lookbackMs || 15 * 60 * 1000))
+        );
+        this.log(`[emailOtp] ${this.vars.email} sinceTs=${sinceTs}`);
+        const res = await mailbox.readCode({
+            address: this.vars.email, sinceTs, matcher: step.matcher || null,
+            timeoutMs: step.timeout || 120000
+        });
+        const code = typeof res === 'string' ? res : res?.code;
         if (!code) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '邮箱未收到验证码');
         this.vars.code = code;
         const el = await this.find(step.codeTo || 'emailCodeInput', { timeout: 20000 });

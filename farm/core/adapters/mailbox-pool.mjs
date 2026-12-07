@@ -125,7 +125,9 @@ export function createMailboxPool({ dbPath, readMailbox, leaseTtlMs = 30 * 60 * 
                 err.code = 'MAILBOX_READER_MISSING';
                 throw err;
             }
-            const since = Number(sinceTs || Date.now());
+            // sinceTs=0 是合法值（不限下界），不能被 || 吞成 Date.now()，否则会把已到达的信全部过滤掉
+            const raw = Number(sinceTs);
+            const since = Number.isFinite(raw) && raw >= 0 ? raw : Date.now();
             const res = await readMailbox({ address, sinceTs: since, matcher, timeoutMs });
             if (res?.code) {
                 db.prepare('UPDATE mailbox SET last_verified_at = ? WHERE email = ?').run(now(), String(address).toLowerCase());
