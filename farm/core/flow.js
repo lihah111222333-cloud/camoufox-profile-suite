@@ -533,6 +533,18 @@ export class FlowRunner {
         // 页面已经跳到 /welcome 之后仍可能残留一小段时间；只按容器存在判定，会把
         // 「已经通过、正在跳转」误判成「被拦截」，直接推进热接管。
         // 判据改为：容器存在但内部没有渲染内容 → 不算挑战。
+        // 先看「是不是其实已经成功了」。
+        // 2026-12-07 实测：digitalocean 的提交后页面会落到 /welcome?onboarding_step=confirm_email_address
+        // （明确写了 We sent an email to ...），但 submitBlocked 因为拿不到 POST 回执被判 true，
+        // 于是直接进热接管，把已经成功的注册当成被拦截。
+        // 顺序必须是「先认成功，再判拦截」—— 反过来会把成功判成失败，且要人工白等 200 秒。
+        const looksDone = await this.pageHasSuccessMarker().catch(() => false);
+        if (looksDone) {
+            this.log('[captcha] 页面已出现成功标记，判定已通过（不看回执）');
+            this.vars.submitBlocked = false;
+            return { via: 'page-marker' };
+        }
+
         const containerIsReal = container ? await this.captchaHasContent() : false;
         if (!containerIsReal && !blockedByReceipt) {
             if (container) this.log('[captcha] 容器存在但内部为空，视为无挑战');
@@ -558,6 +570,25 @@ export class FlowRunner {
         if (step?.optional) return;
         throw new FarmError(FAILURE.CAPTCHA_BLOCKED,
             `提交被挑战拦截（回执: ${this.vars.submitReceiptSummary || '无'}）`);
+    }
+
+    /** 页面是否已经出现「注册成功」的痕迹（不看网络回执，只看页面事实） */
+    async pageHasSuccessMarker() {
+        const url = String(this.page.url() || '');
+        // 各站成功后的落地路径特征
+        if (/\/welcome(\?|$)|onboarding_step=confirm_email|\/onboarding|\/files(\/|$)|\/app(\/|$)/.test(url)) return true;
+        const keys = ['successMarker', 'confirmEmailMarker'];
+        for (const k of keys) {
+            const sel = (this.target.selectors || {})[k] || SELECTORS[k];
+            if (!sel) continue;
+            for (const s of (Array.isArray(sel) ? sel : [sel])) {
+                try {
+                    const n = await this.page.locator(s).count();
+                    if (n > 0 && await this.page.locator(s).first().isVisible().catch(() => false)) return true;
+                } catch { /* 试下一个 */ }
+            }
+        }
+        return false;
     }
 
     /**
