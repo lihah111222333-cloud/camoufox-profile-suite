@@ -172,9 +172,16 @@ fs.rmSync(stageRoot, { recursive: true, force: true });
 fs.mkdirSync(stageRoot, { recursive: true });
 
 // Minimal ESM package marker so Node treats .js files as ES modules
+let studioVersion = '1.1.0';
+try {
+    const desktopPkg = JSON.parse(fs.readFileSync(path.join(desktopDir, 'package.json'), 'utf8'));
+    if (desktopPkg?.version) studioVersion = String(desktopPkg.version).trim();
+} catch {
+    // fallback to default
+}
 fs.writeFileSync(
     path.join(stageRoot, 'package.json'),
-    JSON.stringify({ name: 'camoufox-studio-runtime', version: '1.1.0', private: true, type: 'module' }, null, 2) + '\n'
+    JSON.stringify({ name: 'camoufox-studio-runtime', version: studioVersion, private: true, type: 'module' }, null, 2) + '\n'
 );
 
 // Backend bridge & built frontend

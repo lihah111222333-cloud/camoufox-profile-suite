@@ -6754,6 +6754,23 @@ async function stopLocalBrowserWindow(profileId) {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const DIST_DIR = path.join(__dirname, 'dist');
+const STUDIO_VERSION = (() => {
+    for (const candidate of [
+        path.join(__dirname, 'package.json'),
+        path.join(REPO_ROOT, 'package.json')
+    ]) {
+        try {
+            if (!fs.existsSync(candidate)) continue;
+            const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+            if (parsed?.version && (parsed.name === 'camoufox-studio-ui' || parsed.name === 'camoufox-studio-runtime')) {
+                return String(parsed.version).trim();
+            }
+        } catch {
+            // continue
+        }
+    }
+    return '1.1.0';
+})();
 const HOST = process.env.CAMOUFOX_UI_HOST || '127.0.0.1';
 const parsedEnvPort = Number.parseInt(process.env.CAMOUFOX_UI_PORT ?? '5274', 10);
 const PORT = Number.isInteger(parsedEnvPort) && parsedEnvPort >= 0 && parsedEnvPort <= 65535 ? parsedEnvPort : 5274;
@@ -10054,7 +10071,7 @@ async function handleRpc(method, params = {}) {
                 log_file: path.join(stateDir, 'logs'),
                 core_download: null,
                 remember_org_key: false,
-                version: '1.1.0 (Camoufox Studio HTTP)',
+                version: `${STUDIO_VERSION} (Camoufox Studio HTTP)`,
                 org_key_ready: false,
                 last_email: null,
                 last_server: null,
@@ -10063,7 +10080,7 @@ async function handleRpc(method, params = {}) {
 
         case 'check_update':
             return {
-                current: '1.1.0',
+                current: STUDIO_VERSION,
                 latest: null,
                 url: null,
                 download: null,
@@ -12214,7 +12231,7 @@ async function runAllowlistedCli(commandId) {
         'cli-version': {
             cmd: 'node bin/gmail-account-creator.js --version',
             args: [path.join(REPO_ROOT, 'bin', 'gmail-account-creator.js'), '--version'],
-            fallback: `Camoufox Studio 1.1.0 (Node ${process.version})`
+            fallback: `Camoufox Studio ${STUDIO_VERSION} (Node ${process.version})`
         }
     };
     const spec = map[commandId];
@@ -12285,7 +12302,7 @@ async function handleApiV1(req, res, pathname) {
             sendJson(res, 200, {
                 ok: true,
                 service: 'camoufox-studio',
-                version: '1.1.0',
+                version: STUDIO_VERSION,
                 endpoint: `http://${HOST}:${getBoundServerPort()}`,
                 node: process.version
             });
@@ -12493,7 +12510,7 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, {
             ok: true,
             service: 'camoufox-studio-ui',
-            version: '1.1.0',
+            version: STUDIO_VERSION,
             port: activePort,
             pid: process.pid,
             bootedAt: BRIDGE_BOOTED_AT,
