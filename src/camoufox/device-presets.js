@@ -339,13 +339,16 @@ export const LOCALE_FALLBACK_CHAINS = Object.freeze([
     Object.freeze(['it-IT', 'it', 'en-US', 'en']),
     Object.freeze(['ja-JP', 'ja', 'en-US', 'en']),
     Object.freeze(['ja', 'en-US', 'en']),
+    Object.freeze(['km-KH', 'km', 'en-US', 'en']),
     Object.freeze(['kn-IN', 'kn', 'en-US', 'en']),
     Object.freeze(['ko-KR', 'ko', 'en-US', 'en']),
+    Object.freeze(['lo-LA', 'lo', 'en-US', 'en']),
     Object.freeze(['lt', 'en-US', 'en', 'ru', 'pl']),
     Object.freeze(['lv-LV', 'lv', 'en-US', 'en']),
     Object.freeze(['ml-IN', 'ml', 'en-US', 'en']),
     Object.freeze(['mr-IN', 'mr', 'hi-IN', 'hi', 'en-US', 'en']),
     Object.freeze(['ms-MY', 'ms', 'en-US', 'en']),
+    Object.freeze(['my-MM', 'my', 'en-US', 'en']),
     Object.freeze(['nb-NO', 'nb', 'no', 'nn', 'en-US', 'en']),
     Object.freeze(['nl-NL', 'nl', 'en-US', 'en']),
     Object.freeze(['pl-PL', 'pl', 'en-US', 'en']),
@@ -404,15 +407,34 @@ export const COUNTRY_GEO_PROFILE_CATALOG = Object.freeze({
     MY: Object.freeze({ country: 'MY', primaryLang: 'ms-MY', timeZone: 'Asia/Kuala_Lumpur', allTimeZones: Object.freeze(['Asia/Kuala_Lumpur']) }),
     TH: Object.freeze({ country: 'TH', primaryLang: 'th-TH', timeZone: 'Asia/Bangkok', allTimeZones: Object.freeze(['Asia/Bangkok']) }),
     VN: Object.freeze({ country: 'VN', primaryLang: 'vi-VN', timeZone: 'Asia/Ho_Chi_Minh', allTimeZones: Object.freeze(['Asia/Ho_Chi_Minh']) }),
+    KH: Object.freeze({ country: 'KH', primaryLang: 'km-KH', timeZone: 'Asia/Phnom_Penh', allTimeZones: Object.freeze(['Asia/Phnom_Penh']) }),
+    LA: Object.freeze({ country: 'LA', primaryLang: 'lo-LA', timeZone: 'Asia/Vientiane', allTimeZones: Object.freeze(['Asia/Vientiane']) }),
+    MM: Object.freeze({ country: 'MM', primaryLang: 'my-MM', timeZone: 'Asia/Yangon', allTimeZones: Object.freeze(['Asia/Yangon']) }),
     ID: Object.freeze({ country: 'ID', primaryLang: 'id-ID', timeZone: 'Asia/Jakarta', allTimeZones: Object.freeze(['Asia/Jakarta']) }),
     PH: Object.freeze({ country: 'PH', primaryLang: 'fil-PH', timeZone: 'Asia/Manila', allTimeZones: Object.freeze(['Asia/Manila']) }),
     IN: Object.freeze({ country: 'IN', primaryLang: 'hi-IN', timeZone: 'Asia/Kolkata', allTimeZones: Object.freeze(['Asia/Kolkata']) }),
+    PK: Object.freeze({ country: 'PK', primaryLang: 'en-US', timeZone: 'Asia/Karachi', allTimeZones: Object.freeze(['Asia/Karachi']) }),
+    BD: Object.freeze({ country: 'BD', primaryLang: 'bn-BD', timeZone: 'Asia/Dhaka', allTimeZones: Object.freeze(['Asia/Dhaka']) }),
     AE: Object.freeze({ country: 'AE', primaryLang: 'ar-AE', timeZone: 'Asia/Dubai', allTimeZones: Object.freeze(['Asia/Dubai']) }),
     SA: Object.freeze({ country: 'SA', primaryLang: 'ar-SA', timeZone: 'Asia/Riyadh', allTimeZones: Object.freeze(['Asia/Riyadh']) }),
+    EG: Object.freeze({ country: 'EG', primaryLang: 'ar-EG', timeZone: 'Africa/Cairo', allTimeZones: Object.freeze(['Africa/Cairo']) }),
+    ZA: Object.freeze({ country: 'ZA', primaryLang: 'en-ZA', timeZone: 'Africa/Johannesburg', allTimeZones: Object.freeze(['Africa/Johannesburg']) }),
+    NG: Object.freeze({ country: 'NG', primaryLang: 'en-NG', timeZone: 'Africa/Lagos', allTimeZones: Object.freeze(['Africa/Lagos']) }),
     IL: Object.freeze({ country: 'IL', primaryLang: 'he-IL', timeZone: 'Asia/Jerusalem', allTimeZones: Object.freeze(['Asia/Jerusalem']) }),
+    NZ: Object.freeze({ country: 'NZ', primaryLang: 'en-NZ', timeZone: 'Pacific/Auckland', allTimeZones: Object.freeze(['Pacific/Auckland']) }),
+    IE: Object.freeze({ country: 'IE', primaryLang: 'en-IE', timeZone: 'Europe/Dublin', allTimeZones: Object.freeze(['Europe/Dublin']) }),
+    BE: Object.freeze({ country: 'BE', primaryLang: 'nl-BE', timeZone: 'Europe/Brussels', allTimeZones: Object.freeze(['Europe/Brussels']) }),
+    BG: Object.freeze({ country: 'BG', primaryLang: 'bg-BG', timeZone: 'Europe/Sofia', allTimeZones: Object.freeze(['Europe/Sofia']) }),
+    SK: Object.freeze({ country: 'SK', primaryLang: 'sk-SK', timeZone: 'Europe/Bratislava', allTimeZones: Object.freeze(['Europe/Bratislava']) }),
+    HR: Object.freeze({ country: 'HR', primaryLang: 'hr-HR', timeZone: 'Europe/Zagreb', allTimeZones: Object.freeze(['Europe/Zagreb']) }),
+    RS: Object.freeze({ country: 'RS', primaryLang: 'sr-RS', timeZone: 'Europe/Belgrade', allTimeZones: Object.freeze(['Europe/Belgrade']) }),
+    KZ: Object.freeze({ country: 'KZ', primaryLang: 'ru-RU', timeZone: 'Asia/Almaty', allTimeZones: Object.freeze(['Asia/Almaty']) }),
     BR: Object.freeze({ country: 'BR', primaryLang: 'pt-BR', timeZone: 'America/Sao_Paulo', allTimeZones: Object.freeze(['America/Sao_Paulo']) }),
     MX: Object.freeze({ country: 'MX', primaryLang: 'es-MX', timeZone: 'America/Mexico_City', allTimeZones: Object.freeze(['America/Mexico_City']) }),
-    AR: Object.freeze({ country: 'AR', primaryLang: 'es-AR', timeZone: 'America/Argentina/Buenos_Aires', allTimeZones: Object.freeze(['America/Argentina/Buenos_Aires']) })
+    AR: Object.freeze({ country: 'AR', primaryLang: 'es-AR', timeZone: 'America/Argentina/Buenos_Aires', allTimeZones: Object.freeze(['America/Argentina/Buenos_Aires']) }),
+    CO: Object.freeze({ country: 'CO', primaryLang: 'es-CO', timeZone: 'America/Bogota', allTimeZones: Object.freeze(['America/Bogota']) }),
+    CL: Object.freeze({ country: 'CL', primaryLang: 'es-CL', timeZone: 'America/Santiago', allTimeZones: Object.freeze(['America/Santiago']) }),
+    PE: Object.freeze({ country: 'PE', primaryLang: 'es-PE', timeZone: 'America/Lima', allTimeZones: Object.freeze(['America/Lima']) })
 });
 
 /**
@@ -1500,7 +1522,19 @@ export function buildAcceptLanguageHeader(languages) {
  */
 export function resolveCountryGeoProfile(countryCode = 'US', preferredTimeZone = null) {
     const code = String(countryCode || 'US').trim().toUpperCase();
-    const entry = COUNTRY_GEO_PROFILE_CATALOG[code] || COUNTRY_GEO_PROFILE_CATALOG.US;
+    const entry = COUNTRY_GEO_PROFILE_CATALOG[code] || null;
+    if (!entry) {
+        // Unknown ISO-2 country: preserve the real country code & preferredTimeZone
+        // instead of silently overwriting the country with US / America/New_York.
+        const languages = expandCompatibleLanguages('en-US');
+        return {
+            country: /^[A-Z]{2}$/.test(code) ? code : 'US',
+            primaryLang: languages[0],
+            languages,
+            acceptLanguage: buildAcceptLanguageHeader(languages),
+            timeZone: preferredTimeZone || 'UTC'
+        };
+    }
     const languages = expandCompatibleLanguages(entry.primaryLang);
     const acceptLanguage = buildAcceptLanguageHeader(languages);
     const timeZone =

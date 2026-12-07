@@ -83,12 +83,17 @@ fn check_node_version(bin: &Path, require_zstd: bool) -> bool {
     }
 }
 
-fn resolve_node_binary() -> Option<PathBuf> {
+fn resolve_node_binary(suite_root: Option<&Path>) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Ok(env_node) = std::env::var("CAMOUFOX_STUDIO_NODE") {
         if !env_node.trim().is_empty() {
             candidates.push(PathBuf::from(env_node.trim()));
         }
+    }
+    // Prefer bundled Node.js runtime inside the .app bundle so the package works
+    // out-of-the-box on any macOS machine without requiring a preinstalled Node.js.
+    if let Some(root) = suite_root {
+        candidates.push(root.join("runtime").join("node").join("bin").join("node"));
     }
     candidates.push(PathBuf::from("/opt/homebrew/bin/node"));
     candidates.push(PathBuf::from("/usr/local/bin/node"));
@@ -348,18 +353,18 @@ fn main() {
             }
 
             std::thread::spawn(move || {
-                let node_bin = match resolve_node_binary() {
-                    Some(b) => b,
-                    None => {
-                        show_fatal_startup_html(&handle, "Node.js (>=18) was not found on this machine.");
-                        ready.store(true, Ordering::Release);
-                        return;
-                    }
-                };
                 let suite_root = match suite_root_res {
                     Ok(r) => r,
                     Err(e) => {
                         show_fatal_startup_html(&handle, &e);
+                        ready.store(true, Ordering::Release);
+                        return;
+                    }
+                };
+                let node_bin = match resolve_node_binary(Some(&suite_root)) {
+                    Some(b) => b,
+                    None => {
+                        show_fatal_startup_html(&handle, "Node.js (>=20) was not found on this machine.");
                         ready.store(true, Ordering::Release);
                         return;
                     }

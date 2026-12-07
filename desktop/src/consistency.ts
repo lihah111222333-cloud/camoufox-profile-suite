@@ -42,7 +42,7 @@ const FIRST_LANGUAGES: Record<string, string[]> = {
   TR: ["tr"], IL: ["he", "ru"], AE: ["ar"], SA: ["ar"], EG: ["ar"],
   SE: ["sv"], NO: ["nb", "no"], DK: ["da"], FI: ["fi", "sv"],
   JP: ["ja"], KR: ["ko"], CN: ["zh"], TW: ["zh"], HK: ["zh"],
-  ID: ["id"], VN: ["vi"], TH: ["th"], IN: ["hi"], PH: ["fil", "tl"],
+  ID: ["id"], VN: ["vi"], TH: ["th"], KH: ["km"], LA: ["lo"], MM: ["my"], MY: ["ms"], IN: ["hi"], PH: ["fil", "tl"],
 };
 
 /** Judge one row. `personas` is the catalogue's ids, or null while unknown.
@@ -119,6 +119,14 @@ export function assess(
     SG: ["Asia/Singapore"],
     HK: ["Asia/Hong_Kong"],
     TW: ["Asia/Taipei"],
+    TH: ["Asia/Bangkok"],
+    VN: ["Asia/Ho_Chi_Minh"],
+    KH: ["Asia/Phnom_Penh"],
+    LA: ["Asia/Vientiane"],
+    MM: ["Asia/Yangon"],
+    MY: ["Asia/Kuala_Lumpur"],
+    ID: ["Asia/Jakarta", "Asia/Makassar", "Asia/Jayapura"],
+    PH: ["Asia/Manila"],
     EG: ["Africa/Cairo"],
     AU: ["Australia/"],
   };

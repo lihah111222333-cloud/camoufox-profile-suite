@@ -2,10 +2,13 @@
 // Stages the minimal self-contained Camoufox Studio Node.js runtime into
 // desktop/src-tauri/resources/suite/ for standalone macOS .app / .dmg packaging.
 
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { linkXfrpcNetd } from './link-xfrpc-netd.mjs';
+import { packageGoogleQrSmsHelper } from './package-extensions.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, '..');
@@ -14,6 +17,7 @@ const stageRoot = path.join(desktopDir, 'src-tauri', 'resources', 'suite');
 
 // Automatically compile (when stale) & link sibling xfrpc-ios native netd + plugins + nexus-doh
 linkXfrpcNetd({ repoRoot, vendorDir: path.join(desktopDir, 'vendor', 'netd') });
+packageGoogleQrSmsHelper({ repoRoot });
 
 function copyDir(src, dst, { skipNodeModules = false, boundaryRoot = src } = {}) {
     fs.mkdirSync(dst, { recursive: true });
@@ -57,6 +61,7 @@ fs.writeFileSync(
 
 // Backend bridge & built frontend
 copyFile('desktop/server.mjs');
+copyFile('desktop/edge-client.mjs');
 copyFile('desktop/proxy-relay.mjs');
 copyFile('desktop/netd-bridge.mjs');
 copyFile('desktop/browser-branding.mjs');
@@ -166,6 +171,158 @@ while (queue.length > 0) {
         }
     } catch {
         // ignore unreadable package.json
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Out-of-the-box standalone runtime assets (Node.js + Camoufox C++ browser + fpgen + GeoIP)
+// Controlled by CAMOUFOX_BUNDLE_OFFLINE (defaults to enabled unless set to '0' / 'false').
+// ---------------------------------------------------------------------------
+const bundleOffline = !['0', 'false'].includes(String(process.env.CAMOUFOX_BUNDLE_OFFLINE ?? '1').toLowerCase());
+if (bundleOffline) {
+    // 1. Bundle Node.js binary so target machines don't need Node preinstalled
+    const bundledNodeDst = path.join(stageRoot, 'runtime', 'node', 'bin', 'node');
+    const nodeSrc = fs.realpathSync(process.execPath);
+    fs.mkdirSync(path.dirname(bundledNodeDst), { recursive: true });
+    fs.copyFileSync(nodeSrc, bundledNodeDst);
+    fs.chmodSync(bundledNodeDst, 0o755);
+    if (process.platform === 'darwin' && fs.existsSync('/usr/bin/codesign')) {
+        try {
+            execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', bundledNodeDst], { stdio: 'pipe' });
+        } catch {}
+    }
+    console.log(`[stage-resources] Bundled Node.js runtime (${process.version}) -> ${bundledNodeDst}`);
+
+    // 2. Bundle Camoufox C++ browser kernel, fpgen model, and GeoIP mmdb
+    const cacheRoot = process.platform === 'darwin'
+        ? path.join(os.homedir(), 'Library', 'Caches', 'camoufox')
+        : path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'camoufox');
+    const bundledCamoufoxRoot = path.join(stageRoot, 'runtime', 'camoufox');
+
+    if (fs.existsSync(cacheRoot)) {
+        let activeRel = null;
+        try {
+            const cfg = JSON.parse(fs.readFileSync(path.join(cacheRoot, 'config.json'), 'utf8'));
+            if (cfg?.active_version) activeRel = cfg.active_version;
+        } catch {}
+
+        let activeDir = activeRel ? path.join(cacheRoot, activeRel) : null;
+        if (!activeDir || !fs.existsSync(path.join(activeDir, 'Camoufox.app'))) {
+            // Fallback: find newest version folder under browsers/
+            const browsersRoot = path.join(cacheRoot, 'browsers');
+            if (fs.existsSync(browsersRoot)) {
+                outer: for (const repoEntry of fs.readdirSync(browsersRoot, { withFileTypes: true })) {
+                    if (!repoEntry.isDirectory() || repoEntry.name.startsWith('.')) continue;
+                    const repoDir = path.join(browsersRoot, repoEntry.name);
+                    const versions = fs.readdirSync(repoDir, { withFileTypes: true })
+                        .filter((d) => d.isDirectory())
+                        .map((d) => d.name)
+                        .sort()
+                        .reverse();
+                    for (const ver of versions) {
+                        const cand = path.join(repoDir, ver);
+                        if (fs.existsSync(path.join(cand, 'Camoufox.app'))) {
+                            activeRel = `browsers/${repoEntry.name}/${ver}`;
+                            activeDir = cand;
+                            break outer;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (activeDir && activeRel && fs.existsSync(path.join(activeDir, 'Camoufox.app'))) {
+            const dstVersionDir = path.join(bundledCamoufoxRoot, activeRel);
+            const dstApp = path.join(dstVersionDir, 'Camoufox.app');
+            fs.mkdirSync(dstVersionDir, { recursive: true });
+            const srcApp = path.join(activeDir, 'Camoufox.app');
+
+            // Copy Camoufox.app preserving executable bits & internal structure via ditto/cp
+            if (process.platform === 'darwin') {
+                execFileSync('/bin/cp', ['-R', srcApp, dstApp], { stdio: 'inherit' });
+            } else {
+                copyDir(srcApp, dstApp);
+            }
+
+            // Copy version.json alongside Camoufox.app
+            const srcVerJson = path.join(activeDir, 'version.json');
+            if (fs.existsSync(srcVerJson)) {
+                fs.copyFileSync(srcVerJson, path.join(dstVersionDir, 'version.json'));
+            }
+
+            // Clean any machine-specific symlinks or per-profile branding from bundled Camoufox.app
+            if (process.platform === 'darwin') {
+                const addonsDir = path.join(dstApp, 'Contents', 'Resources', 'addons');
+                const qrAddonLink = path.join(addonsDir, 'google-qr-sms-helper');
+                try {
+                    const st = fs.lstatSync(qrAddonLink);
+                    if (st.isSymbolicLink()) {
+                        fs.unlinkSync(qrAddonLink);
+                    }
+                } catch {}
+
+                // Restore clean generic bundle metadata in Info.plist
+                const plistPath = path.join(dstApp, 'Contents', 'Info.plist');
+                if (fs.existsSync(plistPath)) {
+                    for (const [key, val] of [
+                        ['CFBundleIdentifier', 'org.mozilla.camoufox'],
+                        ['CFBundleName', 'Camoufox'],
+                        ['CFBundleDisplayName', 'Camoufox']
+                    ]) {
+                        try {
+                            execFileSync('/usr/libexec/PlistBuddy', ['-c', `Set :${key} ${val}`, plistPath], { stdio: 'pipe' });
+                        } catch {
+                            try {
+                                execFileSync('/usr/libexec/PlistBuddy', ['-c', `Add :${key} string ${val}`, plistPath], { stdio: 'pipe' });
+                            } catch {}
+                        }
+                    }
+                }
+
+                // Restore clean unbadged firefox.icns from Studio icon if needed? Keep Camoufox icon clean:
+                // Remove stale xattrs and re-apply ad-hoc signature to Camoufox.app
+                try { execFileSync('/usr/bin/xattr', ['-cr', dstApp], { stdio: 'pipe' }); } catch {}
+                if (fs.existsSync('/usr/bin/codesign')) {
+                    try {
+                        execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', dstApp], { stdio: 'pipe' });
+                    } catch (err) {
+                        console.warn(`[stage-resources] Warning: Camoufox.app ad-hoc codesign failed: ${err?.message || err}`);
+                    }
+                }
+            }
+
+            fs.writeFileSync(
+                path.join(bundledCamoufoxRoot, 'config.json'),
+                JSON.stringify({ active_version: activeRel }, null, 2) + '\n'
+            );
+            fs.writeFileSync(path.join(bundledCamoufoxRoot, '.0.5_FLAG'), '');
+            console.log(`[stage-resources] Bundled Camoufox browser kernel (${activeRel}) -> ${dstApp}`);
+        } else {
+            throw new Error(`Camoufox browser kernel not found under ${cacheRoot}. Run "npm run setup:camoufox" first.`);
+        }
+
+        // 3. Bundle fpgen model (compressed .zst files + .pinned-model; skip 200MB uncompressed values.dat since fpgen-js auto-decompresses it in <1s)
+        const srcFpgen = path.join(cacheRoot, 'fpgen');
+        if (fs.existsSync(srcFpgen)) {
+            const dstFpgen = path.join(bundledCamoufoxRoot, 'fpgen');
+            fs.mkdirSync(dstFpgen, { recursive: true });
+            for (const entry of fs.readdirSync(srcFpgen, { withFileTypes: true })) {
+                if (!entry.isFile()) continue;
+                if (entry.name === 'values.dat') continue; // auto-decompressed from values.dat.zst on first run
+                fs.copyFileSync(path.join(srcFpgen, entry.name), path.join(dstFpgen, entry.name));
+            }
+            console.log(`[stage-resources] Bundled fpgen model -> ${dstFpgen}`);
+        }
+
+        // 4. Bundle GeoIP database (mmdb + config.yml)
+        const srcGeoip = path.join(cacheRoot, 'geoip');
+        if (fs.existsSync(srcGeoip)) {
+            const dstGeoip = path.join(bundledCamoufoxRoot, 'geoip');
+            copyDir(srcGeoip, dstGeoip);
+            console.log(`[stage-resources] Bundled GeoIP database -> ${dstGeoip}`);
+        }
+    } else {
+        throw new Error(`Camoufox cache directory not found: ${cacheRoot}. Run "npm run setup:camoufox" first.`);
     }
 }
 

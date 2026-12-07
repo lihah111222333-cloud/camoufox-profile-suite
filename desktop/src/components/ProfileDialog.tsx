@@ -392,6 +392,9 @@ export function ProfileDialog({
   useEffect(() => {
     if (!personaId) return;
     let cancelled = false;
+    const selectedProxy = proxyMode === "saved" ? proxies.find((x) => x.id === proxyId) : null;
+    const inferredCountry = pxCheck?.country ?? selectedProxy?.last_country ?? editing?.proxy?.country ?? null;
+    const inferredTz = timezone.trim() || pxCheck?.timezone || selectedProxy?.last_timezone || editing?.proxy?.last_timezone || null;
     void api
       .preview({
         persona_id: personaId,
@@ -399,8 +402,9 @@ export function ProfileDialog({
         is_new: !editing,
         // An empty field follows the exit, and the preview has to say what the
         // launch will claim rather than what the field contains. When the proxy
-        // has been checked, that is its zone.
-        timezone: timezone.trim() || pxCheck?.timezone || null,
+        // has been checked, that is its zone & country.
+        timezone: inferredTz,
+        country: inferredCountry,
         languages: languages.trim() ? splitList(languages) : null,
         overrides,
       })
@@ -409,7 +413,7 @@ export function ProfileDialog({
     return () => {
       cancelled = true;
     };
-  }, [personaId, timezone, languages, overrides, pxCheck?.timezone, editing?.fp_seed]);
+  }, [personaId, timezone, languages, overrides, pxCheck?.timezone, pxCheck?.country, proxyMode, proxyId, proxies, editing?.fp_seed, editing?.proxy?.country, editing?.proxy?.last_timezone]);
 
   useEffect(() => {
     // `nearest` rather than `center`: it scrolls the list only when the card is
@@ -437,6 +441,7 @@ export function ProfileDialog({
           password: pxWg ? pxConf : (pxPass || null),
           last_country: pxCheck?.country ?? null,
           last_ip: pxCheck?.ip ?? null,
+          last_timezone: pxCheck?.timezone ?? null,
           rotate_url: pxWg ? null : (pxRotate.trim() || null),
           checker_url: pxChecker.trim() || null,
         }, target === "shared" ? undefined : target);

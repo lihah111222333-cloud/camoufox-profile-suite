@@ -272,52 +272,135 @@ function hasCamoufoxPatchBundle(execPath) {
     );
 }
 
+function getBundledCamoufoxRoot() {
+    const suiteRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const candidate = path.join(suiteRoot, 'runtime', 'camoufox');
+    return fs.existsSync(candidate) ? candidate : null;
+}
+
+function hydrateBundledCamoufoxAssets() {
+    const bundledRoot = getBundledCamoufoxRoot();
+    if (!bundledRoot) return { hydrated: false };
+    const cacheRoot = getCamoufoxCacheRoot();
+    let hydratedAny = false;
+    try {
+        fs.mkdirSync(cacheRoot, { recursive: true });
+        // 1. Seed fpgen model (compressed .zst files + .pinned-model stamp) if missing in user cache
+        const srcFpgen = path.join(bundledRoot, 'fpgen');
+        const dstFpgen = path.join(cacheRoot, 'fpgen');
+        if (fs.existsSync(srcFpgen) && !fs.existsSync(path.join(dstFpgen, '.pinned-model'))) {
+            fs.mkdirSync(dstFpgen, { recursive: true });
+            for (const entry of fs.readdirSync(srcFpgen, { withFileTypes: true })) {
+                if (!entry.isFile()) continue;
+                const s = path.join(srcFpgen, entry.name);
+                const d = path.join(dstFpgen, entry.name);
+                if (!fs.existsSync(d)) {
+                    fs.copyFileSync(s, d);
+                    hydratedAny = true;
+                }
+            }
+        }
+        // 2. Seed GeoIP mmdb & config.yml if missing in user cache
+        const srcGeoip = path.join(bundledRoot, 'geoip');
+        const dstGeoip = path.join(cacheRoot, 'geoip');
+        if (fs.existsSync(srcGeoip)) {
+            const srcMmdbDir = path.join(srcGeoip, 'mmdb');
+            const dstMmdbDir = path.join(dstGeoip, 'mmdb');
+            if (fs.existsSync(srcMmdbDir)) {
+                fs.mkdirSync(dstMmdbDir, { recursive: true });
+                for (const entry of fs.readdirSync(srcMmdbDir, { withFileTypes: true })) {
+                    if (!entry.isFile() || !entry.name.endsWith('.mmdb')) continue;
+                    const s = path.join(srcMmdbDir, entry.name);
+                    const d = path.join(dstMmdbDir, entry.name);
+                    if (!fs.existsSync(d)) {
+                        fs.copyFileSync(s, d);
+                        // Touch mtime so camoufox geolocation doesn't immediately try to redownload offline
+                        const now = new Date();
+                        try { fs.utimesSync(d, now, now); } catch {}
+                        hydratedAny = true;
+                    }
+                }
+            }
+            const srcCfg = path.join(srcGeoip, 'config.yml');
+            const dstCfg = path.join(dstGeoip, 'config.yml');
+            if (fs.existsSync(srcCfg) && !fs.existsSync(dstCfg)) {
+                fs.mkdirSync(dstGeoip, { recursive: true });
+                fs.copyFileSync(srcCfg, dstCfg);
+                hydratedAny = true;
+            }
+        }
+        // 3. Ensure .0.5_FLAG & config.json exist if user cache has no installed browser yet
+        const bundledBrowsers = path.join(bundledRoot, 'browsers');
+        if (fs.existsSync(bundledBrowsers)) {
+            const flagFile = path.join(cacheRoot, '.0.5_FLAG');
+            if (!fs.existsSync(flagFile)) {
+                try { fs.writeFileSync(flagFile, ''); } catch {}
+            }
+        }
+    } catch (err) {
+        console.warn(`[Camoufox Studio] Bundled asset hydration warning: ${err?.message || err}`);
+    }
+    return { hydrated: hydratedAny, bundledRoot };
+}
+
 function discoverInstalledCamoufoxCandidates() {
     const out = [];
+    const seen = new Set();
     const pushIfValid = (execPath, label) => {
-        if (execPath && hasCamoufoxPatchBundle(execPath)) {
-            out.push({ kind: 'camoufox', executable: execPath, label });
+        if (!execPath) return;
+        const resolved = path.resolve(execPath);
+        if (seen.has(resolved)) return;
+        if (hasCamoufoxPatchBundle(resolved)) {
+            seen.add(resolved);
+            out.push({ kind: 'camoufox', executable: resolved, label });
         }
     };
     const envBin = String(process.env.CAMOUFOX_BINARY || process.env.CAMOUFOX_EXECUTABLE_PATH || '').trim();
     if (envBin) {
         pushIfValid(path.resolve(envBin), 'Camoufox Binary (ENV)');
     }
-    const cacheRoot = getCamoufoxCacheRoot();
-    try {
-        const cfgFile = path.join(cacheRoot, 'config.json');
-        if (fs.existsSync(cfgFile)) {
-            const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
-            if (cfg?.active_version) {
-                const activeExec = camoufoxExecutableInDir(path.join(cacheRoot, cfg.active_version));
-                pushIfValid(activeExec, `Camoufox C++ (${path.basename(cfg.active_version)})`);
-            }
-        }
-    } catch {
-        // ignore config read error
-    }
-    try {
-        const browsersRoot = path.join(cacheRoot, 'browsers');
-        if (fs.existsSync(browsersRoot)) {
-            for (const repoEntry of fs.readdirSync(browsersRoot, { withFileTypes: true })) {
-                if (!repoEntry.isDirectory() || repoEntry.name.startsWith('.')) continue;
-                const repoDir = path.join(browsersRoot, repoEntry.name);
-                const versions = fs.readdirSync(repoDir, { withFileTypes: true })
-                    .filter((d) => d.isDirectory())
-                    .map((d) => d.name)
-                    .sort()
-                    .reverse();
-                for (const ver of versions) {
-                    const execPath = camoufoxExecutableInDir(path.join(repoDir, ver));
-                    pushIfValid(execPath, `Camoufox C++ (${ver})`);
+    const scanRoot = (rootDir, suffix = '') => {
+        if (!rootDir || !fs.existsSync(rootDir)) return;
+        try {
+            const cfgFile = path.join(rootDir, 'config.json');
+            if (fs.existsSync(cfgFile)) {
+                const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+                if (cfg?.active_version) {
+                    const activeExec = camoufoxExecutableInDir(path.join(rootDir, cfg.active_version));
+                    pushIfValid(activeExec, `Camoufox C++ (${path.basename(cfg.active_version)})${suffix}`);
                 }
             }
+        } catch {
+            // ignore config read error
         }
-    } catch {
-        // ignore scan error
+        try {
+            const browsersRoot = path.join(rootDir, 'browsers');
+            if (fs.existsSync(browsersRoot)) {
+                for (const repoEntry of fs.readdirSync(browsersRoot, { withFileTypes: true })) {
+                    if (!repoEntry.isDirectory() || repoEntry.name.startsWith('.')) continue;
+                    const repoDir = path.join(browsersRoot, repoEntry.name);
+                    const versions = fs.readdirSync(repoDir, { withFileTypes: true })
+                        .filter((d) => d.isDirectory())
+                        .map((d) => d.name)
+                        .sort()
+                        .reverse();
+                    for (const ver of versions) {
+                        const execPath = camoufoxExecutableInDir(path.join(repoDir, ver));
+                        pushIfValid(execPath, `Camoufox C++ (${ver})${suffix}`);
+                    }
+                }
+            }
+        } catch {
+            // ignore scan error
+        }
+        const flatExec = camoufoxExecutableInDir(rootDir);
+        pushIfValid(flatExec, `Camoufox C++ App${suffix}`);
+    };
+    scanRoot(getCamoufoxCacheRoot(), '');
+    const bundledRoot = getBundledCamoufoxRoot();
+    if (bundledRoot) {
+        scanRoot(bundledRoot, ' [Bundled]');
     }
-    const flatExec = camoufoxExecutableInDir(cacheRoot);
-    pushIfValid(flatExec, 'Camoufox C++ App');
     return out;
 }
 
@@ -560,6 +643,11 @@ const TIMEZONE_METRO_COORDINATES = Object.freeze({
     'Asia/Taipei': { latitude: 25.0330, longitude: 121.5654 },
     'Asia/Shanghai': { latitude: 31.2304, longitude: 121.4737 },
     'Asia/Bangkok': { latitude: 13.7563, longitude: 100.5018 },
+    'Asia/Phnom_Penh': { latitude: 11.5564, longitude: 104.9282 },
+    'Asia/Vientiane': { latitude: 17.9757, longitude: 102.6331 },
+    'Asia/Yangon': { latitude: 16.8661, longitude: 96.1951 },
+    'Asia/Kuala_Lumpur': { latitude: 3.1390, longitude: 101.6869 },
+    'Asia/Manila': { latitude: 14.5995, longitude: 120.9842 },
     'Asia/Ho_Chi_Minh': { latitude: 10.8231, longitude: 106.6297 },
     'Asia/Jakarta': { latitude: -6.2088, longitude: 106.8456 },
     'Asia/Kolkata': { latitude: 19.0760, longitude: 72.8777 },
@@ -595,6 +683,10 @@ const POSIX_REGION_BY_LANG = Object.freeze({
     id: 'id_ID',
     vi: 'vi_VN',
     th: 'th_TH',
+    km: 'km_KH',
+    lo: 'lo_LA',
+    my: 'my_MM',
+    bn: 'bn_BD',
     pl: 'pl_PL',
     fil: 'fil_PH',
     tl: 'fil_PH',
@@ -669,10 +761,147 @@ function deterministicCoordJitter(seedKey, baseLat, baseLon) {
     };
 }
 
+let cachedGeoipReader = null;
+let cachedGeoipMmdbPath = null;
+let geoipReaderInitPromise = null;
+
+async function getLocalGeoipReader() {
+    if (cachedGeoipReader) return cachedGeoipReader;
+    if (geoipReaderInitPromise) return geoipReaderInitPromise;
+    geoipReaderInitPromise = (async () => {
+        try {
+            const candidateDirs = [
+                path.join(getCamoufoxCacheRoot(), 'geoip', 'mmdb'),
+                ...(getBundledCamoufoxRoot() ? [path.join(getBundledCamoufoxRoot(), 'geoip', 'mmdb')] : [])
+            ];
+            let mmdbPath = null;
+            for (const dir of candidateDirs) {
+                if (!fs.existsSync(dir)) continue;
+                const file = fs.readdirSync(dir).find((f) => f.endsWith('.mmdb'));
+                if (file) {
+                    mmdbPath = path.join(dir, file);
+                    break;
+                }
+            }
+            if (!mmdbPath) return null;
+            let maxmindMod = null;
+            try {
+                maxmindMod = await import('maxmind');
+            } catch {
+                try {
+                    const req = createRequire(import.meta.url);
+                    maxmindMod = await import(pathToFileURL(req.resolve('maxmind')).href);
+                } catch {
+                    return null;
+                }
+            }
+            const ReaderCtor = maxmindMod?.Reader || maxmindMod?.default?.Reader;
+            if (!ReaderCtor) return null;
+            const buf = fs.readFileSync(mmdbPath);
+            cachedGeoipReader = new ReaderCtor(buf);
+            cachedGeoipMmdbPath = mmdbPath;
+            return cachedGeoipReader;
+        } catch {
+            return null;
+        } finally {
+            geoipReaderInitPromise = null;
+        }
+    })();
+    return geoipReaderInitPromise;
+}
+
+async function lookupIpInLocalMmdb(ip) {
+    const cleanIp = String(ip || '').trim();
+    if (!cleanIp || !net.isIP(cleanIp)) return null;
+    try {
+        const reader = await getLocalGeoipReader();
+        if (!reader) return null;
+        const rec = reader.get(cleanIp);
+        if (!rec) return null;
+        const country = rec?.country?.iso_code || rec?.registered_country?.iso_code || null;
+        const timezone = rec?.location?.time_zone || null;
+        const latitude = Number(rec?.location?.latitude);
+        const longitude = Number(rec?.location?.longitude);
+        return {
+            ip: cleanIp,
+            country: country ? String(country).trim().toUpperCase() : null,
+            timezone: timezone ? String(timezone).trim() : null,
+            latitude: Number.isFinite(latitude) ? latitude : null,
+            longitude: Number.isFinite(longitude) ? longitude : null
+        };
+    } catch {
+        return null;
+    }
+}
+
+async function ensureProxyExitGeoBeforeLaunch(proxy, stateToPersist = null) {
+    if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
+        return proxy;
+    }
+    const needsProbe = Boolean(
+        !proxy.last_country ||
+        !proxy.last_timezone ||
+        !isVerifiedPublicExitIpv4(proxy) ||
+        proxy.rotate_url
+    );
+    if (!needsProbe) {
+        // Backfill precise coordinates from local mmdb when missing
+        if (proxy.last_ip && (!Number.isFinite(Number(proxy.last_lat)) || !Number.isFinite(Number(proxy.last_lon)))) {
+            const localGeo = await lookupIpInLocalMmdb(proxy.last_ip);
+            if (localGeo && localGeo.latitude !== null && localGeo.longitude !== null) {
+                proxy.last_lat = localGeo.latitude;
+                proxy.last_lon = localGeo.longitude;
+                if (stateToPersist) saveState(stateToPersist);
+            }
+        }
+        return proxy;
+    }
+
+    try {
+        const exitGeo = await probeExitThroughProxy(proxy, 6);
+        if (exitGeo?.ip) {
+            if (exitGeo.kind && (!proxy.kind || proxy.kind === 'auto')) {
+                proxy.kind = exitGeo.kind;
+            }
+            proxy.last_ip = exitGeo.ip;
+            const mmdbGeo = await lookupIpInLocalMmdb(exitGeo.ip);
+            const country = exitGeo.country || mmdbGeo?.country || null;
+            const timezone = exitGeo.timezone || mmdbGeo?.timezone || null;
+            if (country) proxy.last_country = String(country).trim().toUpperCase();
+            if (timezone) proxy.last_timezone = String(timezone).trim();
+            if (mmdbGeo && mmdbGeo.latitude !== null && mmdbGeo.longitude !== null) {
+                proxy.last_lat = mmdbGeo.latitude;
+                proxy.last_lon = mmdbGeo.longitude;
+            }
+            if (stateToPersist) saveState(stateToPersist);
+            return proxy;
+        }
+    } catch {
+        // non-fatal: fall back to mmdb on cached last_ip or proxy host IP
+    }
+
+    const fallbackIp = (proxy.last_ip && net.isIP(proxy.last_ip))
+        ? proxy.last_ip
+        : (net.isIP(proxy.host) ? proxy.host : null);
+    if (fallbackIp && !isLocalOrPrivateTarget(fallbackIp).isLocalOrPrivate) {
+        const mmdbGeo = await lookupIpInLocalMmdb(fallbackIp);
+        if (mmdbGeo) {
+            if (!proxy.last_country && mmdbGeo.country) proxy.last_country = mmdbGeo.country;
+            if (!proxy.last_timezone && mmdbGeo.timezone) proxy.last_timezone = mmdbGeo.timezone;
+            if (mmdbGeo.latitude !== null && mmdbGeo.longitude !== null) {
+                proxy.last_lat = mmdbGeo.latitude;
+                proxy.last_lon = mmdbGeo.longitude;
+            }
+            if (stateToPersist) saveState(stateToPersist);
+        }
+    }
+    return proxy;
+}
+
 function resolveProfileGeoAndLocale(profile, preset, proxy) {
     const overrides = profile?.overrides || {};
     const hintCountry = proxy?.last_country || profile?.country || null;
-    const countryGeo = hintCountry ? resolveCountryGeoProfile(hintCountry) : null;
+    const countryGeo = hintCountry ? resolveCountryGeoProfile(hintCountry, proxy?.last_timezone || null) : null;
     const rawPrimary = Array.isArray(profile?.languages) && profile.languages.length > 0
         ? String(profile.languages[0]).trim()
         : String(overrides.ui_locale || countryGeo?.primaryLang || 'en-US').trim();
@@ -701,6 +930,7 @@ function resolveProfileGeoAndLocale(profile, preset, proxy) {
         'America/Sao_Paulo': 'BR', 'Asia/Kolkata': 'IN', 'America/Mexico_City': 'MX',
         'Europe/Madrid': 'ES', 'Europe/Rome': 'IT', 'Europe/Istanbul': 'TR', 'Africa/Cairo': 'EG',
         'Asia/Manila': 'PH', 'Asia/Dubai': 'AE', 'Asia/Bangkok': 'TH', 'Asia/Ho_Chi_Minh': 'VN',
+        'Asia/Phnom_Penh': 'KH', 'Asia/Vientiane': 'LA', 'Asia/Yangon': 'MM', 'Asia/Kuala_Lumpur': 'MY',
         'Asia/Jakarta': 'ID', 'Europe/Warsaw': 'PL'
     };
     const resolvedCountry = String(
@@ -715,12 +945,16 @@ function resolveProfileGeoAndLocale(profile, preset, proxy) {
     const rawGeo = overrides.geolocation;
     const overrideLat = rawGeo ? Number(rawGeo.latitude ?? rawGeo.lat) : NaN;
     const overrideLon = rawGeo ? Number(rawGeo.longitude ?? rawGeo.lon ?? rawGeo.lng) : NaN;
+    const proxyLat = proxy ? Number(proxy.last_lat) : NaN;
+    const proxyLon = proxy ? Number(proxy.last_lon) : NaN;
     if (rawGeo && Number.isFinite(overrideLat) && Number.isFinite(overrideLon)) {
         geolocation = {
             latitude: overrideLat,
             longitude: overrideLon,
             accuracy: Number(rawGeo.accuracy) || 35
         };
+    } else if (Number.isFinite(proxyLat) && Number.isFinite(proxyLon) && (proxyLat !== 0 || proxyLon !== 0)) {
+        geolocation = deterministicCoordJitter(profile?.id || profile?.fp_seed, proxyLat, proxyLon);
     } else if (TIMEZONE_METRO_COORDINATES[timezone]) {
         const base = TIMEZONE_METRO_COORDINATES[timezone];
         geolocation = deterministicCoordJitter(profile?.id || profile?.fp_seed, base.latitude, base.longitude);
@@ -6839,13 +7073,15 @@ function buildPreview(spec) {
     const preset = findPreset(spec?.persona_id);
     const seed = Number(spec?.fp_seed) || 1;
     const overrides = spec?.overrides || {};
+    const hintCountry = spec?.country ? String(spec.country).trim().toUpperCase() : null;
+    const countryGeo = hintCountry ? resolveCountryGeoProfile(hintCountry, spec?.timezone || null) : null;
     const primaryLang = Array.isArray(spec?.languages) && spec.languages.length > 0
         ? spec.languages[0]
-        : (overrides.ui_locale || 'en-US');
+        : (overrides.ui_locale || countryGeo?.primaryLang || 'en-US');
     const expandedLangs = Array.isArray(spec?.languages) && spec.languages.length > 0
         ? spec.languages
         : expandCompatibleLanguages(primaryLang);
-    const timeZone = spec?.timezone || 'America/New_York';
+    const timeZone = spec?.timezone || countryGeo?.timeZone || 'America/New_York';
 
     const resolved = resolveDeterministicDeviceProfile(`preview-${preset.presetId}-${seed}`, {
         os: preset.os,
@@ -7344,12 +7580,15 @@ async function diagnoseProxyTarget(state, { url, proxyId }) {
 
     const exitStart = Date.now();
     const exitGeo = await probeExitThroughProxy(target);
+    const mmdbGeo = exitGeo?.ip ? await lookupIpInLocalMmdb(exitGeo.ip) : null;
+    const mergedCountry = exitGeo?.country || mmdbGeo?.country || null;
+    const mergedTimezone = exitGeo?.timezone || mmdbGeo?.timezone || null;
     steps.push({
         step: 'exit',
         ok: Boolean(exitGeo?.ip),
         ms: Date.now() - exitStart,
         detail: exitGeo?.ip
-            ? `Verified exit ${exitGeo.ip} (${exitGeo.country || '?'} · ${exitGeo.timezone || '?'})`
+            ? `Verified exit ${exitGeo.ip} (${mergedCountry || '?'} · ${mergedTimezone || '?'})`
             : 'Could not verify exit IP through proxy tunnel (auth/upstream failed)',
         code: exitGeo?.ip ? null : 'exit_probe_failed'
     });
@@ -7359,8 +7598,12 @@ async function diagnoseProxyTarget(state, { url, proxyId }) {
         if (saved) {
             if (exitGeo.kind) saved.kind = exitGeo.kind;
             saved.last_ip = exitGeo.ip;
-            if (exitGeo.country) saved.last_country = exitGeo.country;
-            if (exitGeo.timezone) saved.last_timezone = exitGeo.timezone;
+            if (mergedCountry) saved.last_country = String(mergedCountry).trim().toUpperCase();
+            if (mergedTimezone) saved.last_timezone = String(mergedTimezone).trim();
+            if (mmdbGeo && mmdbGeo.latitude !== null && mmdbGeo.longitude !== null) {
+                saved.last_lat = mmdbGeo.latitude;
+                saved.last_lon = mmdbGeo.longitude;
+            }
             saveState(state);
         }
     }
@@ -7370,10 +7613,10 @@ async function diagnoseProxyTarget(state, { url, proxyId }) {
         steps,
         exit: {
             ip: exitGeo?.ip || null,
-            country: exitGeo?.country || null,
+            country: mergedCountry,
             region: exitGeo?.region || null,
             city: exitGeo?.city || null,
-            timezone: exitGeo?.timezone || null,
+            timezone: mergedTimezone,
             org: exitGeo?.org || null
         },
         notes: exitGeo?.ip
@@ -9824,6 +10067,10 @@ async function handleRpc(method, params = {}) {
             if (!linkedProxy && p.allow_no_proxy === false && !params?.force) {
                 throw new RpcError(409, `环境 #${p.serial_number || p.name} 已开启“禁止无代理直连”，请先绑定有效代理后再启动。`, 'err.noProxy');
             }
+            // Resolve live exit IP / country / timezone / coords when following proxy exit
+            if (linkedProxy) {
+                await ensureProxyExitGeoBeforeLaunch(linkedProxy, state);
+            }
             const projectObj = p.project_id ? state.projects.find((x) => x.id === p.project_id) : null;
             const launched = await launchLocalBrowserWindow(
                 p,
@@ -9876,6 +10123,9 @@ async function handleRpc(method, params = {}) {
                         const linkedProxy = p.proxy_id ? state.proxies.find((px) => px.id === p.proxy_id) : null;
                         if (!linkedProxy && p.allow_no_proxy === false && !params?.force) {
                             throw new RpcError(409, `环境 #${p.serial_number || p.name} 已开启“禁止无代理直连”`, 'err.noProxy');
+                        }
+                        if (linkedProxy) {
+                            await ensureProxyExitGeoBeforeLaunch(linkedProxy, state);
                         }
                         const projectObj = p.project_id ? state.projects.find((x) => x.id === p.project_id) : null;
                         await launchLocalBrowserWindow(p, preset, linkedProxy, profilesDir, state.networkDefaults, projectObj?.name || '');
@@ -12317,7 +12567,11 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
         const stateDir = ensureStateDirectory();
         cachedCanonicalStateDir = stateDir;
         cleanActiveDockStack();
+        hydrateBundledCamoufoxAssets();
         const detected = detectLocalBrowser({ allowStockFallback: false });
+        if (detected?.kind === 'camoufox' && !process.env.CAMOUFOX_EXECUTABLE_PATH) {
+            process.env.CAMOUFOX_EXECUTABLE_PATH = detected.executable;
+        }
         if (!detected && isCamoufoxModuleResolvable()) {
             void ensureCamoufoxEngineInstalledBackground().catch(() => {});
         }

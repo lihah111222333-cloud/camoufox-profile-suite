@@ -1185,6 +1185,7 @@ export const api = {
     /** Null follows the exit; the caller passes what it knows of it so the
      *  panel shows what the launch will claim, not what the field contains. */
     timezone: string | null;
+    country?: string | null;
     languages: string[] | null;
     overrides?: MachineOverrides;
     /** Not saved yet: answer with what saving it will store. */

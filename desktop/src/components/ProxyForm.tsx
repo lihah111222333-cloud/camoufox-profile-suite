@@ -273,6 +273,7 @@ export function ProxyForm({
                   password: wg ? (conf || null) : (pass || null),
                   last_country: check?.country ?? editing?.last_country ?? null,
                   last_ip: check?.ip ?? editing?.last_ip ?? null,
+                  last_timezone: check?.timezone ?? editing?.last_timezone ?? null,
                   rotate_url: wg ? null : (rotate.trim() || null),
                   checker_url: checker.trim() || null,
                 });
