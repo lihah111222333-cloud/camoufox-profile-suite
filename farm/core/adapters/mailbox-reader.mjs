@@ -120,10 +120,15 @@ export function createWorkerMailboxReader({ baseUrl, secret, pollMs = DEFAULT_PO
 
                 for (const item of fresh) {
                     // &amp; 可能被编码多次（实测对方模板里就有 &amp;amp;），循环解码到稳定为止
+                    // 邮件里的链接可能被编码多次，而且实体类型不止 &amp;：
+                    // notion 实测是 &#37;（= %），只解 &amp; 会把 state=...%3A... 变成乱码，链接直接 400。
                     const decodeEntities = (u) => {
                         let s = String(u || '');
-                        for (let i = 0; i < 3; i++) {
-                            const next = s.replace(/&amp;/gi, '&').replace(/&#0*38;/g, '&');
+                        for (let i = 0; i < 4; i++) {
+                            const next = s
+                                .replace(/&amp;/gi, '&')
+                                .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(Number(d)))
+                                .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCharCode(parseInt(h, 16)));
                             if (next === s) break;
                             s = next;
                         }

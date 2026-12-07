@@ -363,14 +363,19 @@ export const TARGETS = Object.freeze({
                 'button[type="submit"]'
             ]
         },
-        // farm login 用：登录页同样是 div 伪装按钮，密码框在填完邮箱后才渲染
+        // 登录形态实测（2026-12-07）：**邮件链接/验证码登录**，不是密码登录。
+        // 提交邮箱 → notion 发 "Your Notion signup code"（链接内嵌 password=<6位码>，
+        //   isSignup=false）→ 打开 https://app.notion.com/loginwithemail?... → 落 /onboarding。
+        // 首屏那个 password 输入是 aria-hidden/tabindex=-1 的诱饵框，永远不可操作。
+        // 因此 notion 走 loginMode: 'emailLink'，注册时设的密码对它无效。
+        loginMode: 'emailLink',
         loginUrl: 'https://www.notion.so/login',
+        loginLinkMatch: /app\.notion\.com\/loginwithemail/,
         loginSelectors: {
             emailInput: ['input[type="email"]'],
-            passwordInput: ['input[type="password"]'],
             submitButton: ['[role="button"]:has-text("Continue")', 'div:text-is("Continue")', 'button:has-text("Continue")']
         },
-        successUrlPatterns: ['/workspace', 'notion.so/'],
+        successUrlPatterns: ['/onboarding', '/workspace', 'notion.so/'],
         flow: EMAIL_SIGNUP
     }),
     figma: def({
