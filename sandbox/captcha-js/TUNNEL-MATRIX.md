@@ -69,3 +69,34 @@ device_online  137   <- 实际设备在线的只有这么多
 
 用 `--plain-click` 之类开关让 farm 走原生 Playwright 点击跑一次 digitalocean，
 与 effectGate 版做单变量对照 —— 这是定位「手写能过、farm 不过」的最短路径。
+## 追加对照（2026-12-07 12:5x）：域名不是变量，是环境整体不受信
+
+| 组合 | 出口 | 域名 | pows/check | 结果 |
+|---|---|---|---|---|
+| 手写脚本（首次成功） | C38SY37QHFY7 | `@mcbql3.com`（不存在） | `{"action":"pass"}` | 落 /welcome + 发信 |
+| 手写脚本（本次） | FCFW3BM0HFXW（Viettel，首次用） | `@mcbql3.cc`（真实） | `{"action":"next"}` ×3 | 卡 security check |
+| farm + plain-click + en-US | FK1Q9UTQGRY8 | `@mcbql3.cc` | — | 卡 security check |
+| farm + plain-click + en-US | F2LSJ12XHFYM | `@mcbql3.cc` | — | 卡 security check |
+
+**`action:next` 连续出现 3 次**（多轮 PoW 反复下发），说明它认定这个客户端不可信，
+在持续加大难度而不是一次性拒绝。
+
+### 已排除的变量（逐个单变量对照过）
+
+| 假设 | 怎么排除的 |
+|---|---|
+| 同 IP 频率累积 | 跨 5 条不同运营商隧道复现，结果一致 |
+| effectGate 点击实现 | `--plain-click` 强制原生点击，仍失败 |
+| locale/时区不自洽（vi-VN vs en-US） | 强制 `en-US` + `America/New_York`，仍失败 |
+| 邮箱域名可投递性 | 手写流程用 `.cc` 真域名也失败 |
+| 设备/隧道质量 | 每条都是首次使用的新隧道，ALIVE 且 ASN 正确 |
+
+### 剩下的差异只有「时间」和「指纹累计」
+
+首次成功那次到现在约 1 小时，中间同一套 camoufox 配置反复注册。
+最可能：**这个指纹组合已被标记**，或者 Friendly Captcha 对该 ASN 段整体提级。
+
+### 处置
+
+不在这条路上继续堆算力（doctrine：路径被证伪即改道）。digitalocean 标记为
+「需换指纹组合或长冷却（隔天）后再试」，当前转向其它目标。
