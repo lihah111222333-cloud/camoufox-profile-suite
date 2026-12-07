@@ -422,6 +422,9 @@ async function cmdRun(args) {
         vision: await buildVision(args),
         // --plain-click：强制原生点击，用于对照 effectGate 的影响（排查用）
         plainClick: Boolean(args['plain-click']),
+        // --locale / --timezone：隔离「语言时区」这一个变量（排查用）
+        locale: args.locale || null,
+        timezone: args.timezone || null,
         dryRun: Boolean(args['dry-run']),
         resume: Boolean(args.resume),
         ledgerPath: args.ledger,

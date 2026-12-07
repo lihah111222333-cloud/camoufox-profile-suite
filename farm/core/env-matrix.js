@@ -50,12 +50,16 @@ export function parseCountryList(value) {
  * 为一个 job 生成自洽的环境切片。
  * @param {{country: string, profileId: string, index?: number}} input
  */
-export function buildEnvSlice({ country = 'US', profileId = 'p0', index = 0 }) {
+export function buildEnvSlice({ country = 'US', profileId = 'p0', index = 0, locale = null, timezone = null }) {
     const matrix = COUNTRY_MATRIX[country] || COUNTRY_MATRIX.US;
-    const languages = [...matrix.languages];
+    // locale / timezone 显式覆盖：默认取国家矩阵（同源自洽），
+    // 但排查时需要隔离「语言时区」这一个变量 —— 例如 digitalocean 手写脚本用
+    // en-US + America/New_York 能过，而 farm 的 VN 矩阵（vi-VN + Asia/Ho_Chi_Minh）
+    // 跨 5 条隧道全挂，就必须能把这一维单独改掉做对照，否则无法归因。
+    const languages = locale ? [locale, ...matrix.languages.filter((x) => x !== locale)] : [...matrix.languages];
     return {
         country,
-        timezone: matrix.timezone,
+        timezone: timezone || matrix.timezone,
         languages,
         acceptLanguage: languages.join(','),
         os: matrix.os,
@@ -63,8 +67,7 @@ export function buildEnvSlice({ country = 'US', profileId = 'p0', index = 0 }) {
         proxyRegion: country,
         profileId,
         index,
-        // 与 Camoufox 侧一致：语言/时区来自同一矩阵，不允许单独覆盖
-        locale: languages[0]
+        locale: locale || languages[0]
     };
 }
 

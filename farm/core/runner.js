@@ -73,7 +73,13 @@ function pickProxy(proxyPool, index) {
 async function runJob({ job, options, ledger, log }) {
     const target = resolveTarget(job.targetId);
     const profileId = `farm-${target.id}-${job.country.toLowerCase()}-${job.seq}-${randomUUID().slice(0, 8)}`;
-    const env = buildEnvSlice({ country: job.country, profileId, index: job.seq });
+    const env = buildEnvSlice({
+        country: job.country,
+        profileId,
+        index: job.seq,
+        locale: options.locale || null,
+        timezone: options.timezone || null
+    });
     const identity = generateIdentity({ country: job.country, seed: profileId });
     identity.email = `${identity.localpart}@${options.emailDomain}`;
 
