@@ -68,3 +68,31 @@ PARTIAL             1  proton
 1. **你看不到我的代码**（除非我给绝对路径）。你给的是判据，我负责落地和实测。
 2. 你的结论如果和我的实测冲突，我会以实测为准并回告你 —— 今晚有三条被你判错：冷恢复可行、canva 可用 `?lang=en` 强切、notion 注册可能假成功。
 3. 需要读文件时，路径在 `/Users/rich/Desktop/develop/work/camoufox-profile-suite/` 下。
+
+## Arkose 在自动化环境下不渲染（2026-12-07 实测，硬阻碍）
+
+figma 的 Arkose 位于 iframe：`https://verify.figma.com/arkose/arkose_frame.html?publicKey=...`（400x450）。
+脚本跑完整注册流程到提交后，对这个 iframe 连续观察 40 秒：
+
+| 观测 | 结果 |
+|---|---|
+| iframe 内部 body.innerText | 空 |
+| iframe 内部 button / role=button | 0 个 |
+| iframe 内部 img / canvas / svg | 0 个 |
+| 加入人类鼠标轨迹（曲线+抖动+停顿，提交后持续移动）重测 | 仍然全空 |
+| 整页截图 | 只有 figma logo + 一个加载转圈 |
+
+对照事实：同一站点、同一出口，**人工在浏览器里操作时 Arkose 正常出题并能通过**。
+
+结论：Arkose 的题目渲染依赖「非 CDP 驱动的真实输入」，自动化环境下 iframe 一直是空壳。
+这不是选择器/时序问题，也不是「没点 Start puzzle」—— Start puzzle 本身也在那个空 iframe 里。
+
+**对视觉方案的影响**：模型能力不是瓶颈，**拿不到题目图片才是瓶颈**。
+在 iframe 空渲染的前提下，方向匹配/九宫格/点选策略全部无从下手。
+因此「视觉自动解」只对**不用这种反自动化 iframe 的站点**有意义（如常规 reCAPTCHA v2 的图像选择，待验证）。
+
+## orch 通道状态（2026-12-07）
+
+- `orch_send_to_session`：报「找不到拥有该会话的原生客户端」—— 需要 antigravity 客户端重新持有该会话。
+- `orch_research_peer`：报「did not provide a complete conversation result」。
+- 结论：两条通道当前均不可用，复核需等客户端上线。
