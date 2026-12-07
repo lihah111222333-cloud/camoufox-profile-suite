@@ -278,55 +278,122 @@ function getBundledCamoufoxRoot() {
     return fs.existsSync(candidate) ? candidate : null;
 }
 
-function hydrateBundledCamoufoxAssets() {
-    const bundledRoot = getBundledCamoufoxRoot();
+function atomicCopyFileSync(src, dst) {
+    const tmp = `${dst}.tmp.${process.pid}.${Date.now()}`;
+    try {
+        fs.copyFileSync(src, tmp);
+        fs.renameSync(tmp, dst);
+    } catch (err) {
+        try { fs.rmSync(tmp, { force: true }); } catch {}
+        throw err;
+    }
+}
+
+function hydrateBundledCamoufoxAssets({
+    syncMmdb = false,
+    bundledRoot: bundledRootOverride = undefined,
+    cacheRoot: cacheRootOverride = undefined
+} = {}) {
+    const bundledRoot = bundledRootOverride !== undefined ? bundledRootOverride : getBundledCamoufoxRoot();
     if (!bundledRoot) return { hydrated: false };
-    const cacheRoot = getCamoufoxCacheRoot();
+    const cacheRoot = cacheRootOverride || getCamoufoxCacheRoot();
     let hydratedAny = false;
     try {
         fs.mkdirSync(cacheRoot, { recursive: true });
-        // 1. Seed fpgen model (compressed .zst files + .pinned-model stamp) if missing in user cache
+        // 1. Seed fpgen model (compressed .zst files + .pinned-model stamp) atomically.
+        // Compare bundled .pinned-model content against cached stamp and verify every bundled .zst exists;
+        // write .pinned-model LAST via .tmp + renameSync so interrupted copies never leave a half-seeded cache.
         const srcFpgen = path.join(bundledRoot, 'fpgen');
         const dstFpgen = path.join(cacheRoot, 'fpgen');
-        if (fs.existsSync(srcFpgen) && !fs.existsSync(path.join(dstFpgen, '.pinned-model'))) {
-            fs.mkdirSync(dstFpgen, { recursive: true });
-            for (const entry of fs.readdirSync(srcFpgen, { withFileTypes: true })) {
-                if (!entry.isFile()) continue;
-                const s = path.join(srcFpgen, entry.name);
-                const d = path.join(dstFpgen, entry.name);
-                if (!fs.existsSync(d)) {
-                    fs.copyFileSync(s, d);
+        if (fs.existsSync(srcFpgen)) {
+            const entries = fs.readdirSync(srcFpgen, { withFileTypes: true }).filter((e) => e.isFile());
+            const srcPinPath = path.join(srcFpgen, '.pinned-model');
+            const dstPinPath = path.join(dstFpgen, '.pinned-model');
+            const srcPinContent = fs.existsSync(srcPinPath) ? fs.readFileSync(srcPinPath, 'utf8').trim() : null;
+            const dstPinContent = fs.existsSync(dstPinPath) ? fs.readFileSync(dstPinPath, 'utf8').trim() : null;
+            const zstFiles = entries.filter((e) => e.name.endsWith('.zst')).map((e) => e.name);
+            const allZstPresent = zstFiles.every((name) => {
+                const p = path.join(dstFpgen, name);
+                try {
+                    return fs.existsSync(p) && fs.statSync(p).size > 0;
+                } catch {
+                    return false;
+                }
+            });
+            const pinMatches = srcPinContent === null ? fs.existsSync(dstPinPath) : (dstPinContent === srcPinContent);
+            const needsFpgenHydration = !pinMatches || !allZstPresent;
+            if (needsFpgenHydration) {
+                fs.mkdirSync(dstFpgen, { recursive: true });
+                const nonPinEntries = entries.filter((e) => e.name !== '.pinned-model');
+                for (const entry of nonPinEntries) {
+                    const s = path.join(srcFpgen, entry.name);
+                    const d = path.join(dstFpgen, entry.name);
+                    let needCopy = !pinMatches || !fs.existsSync(d);
+                    if (!needCopy) {
+                        try {
+                            needCopy = fs.statSync(d).size !== fs.statSync(s).size;
+                        } catch {
+                            needCopy = true;
+                        }
+                    }
+                    if (needCopy) {
+                        atomicCopyFileSync(s, d);
+                        hydratedAny = true;
+                    }
+                }
+                if (fs.existsSync(srcPinPath)) {
+                    atomicCopyFileSync(srcPinPath, dstPinPath);
                     hydratedAny = true;
                 }
             }
         }
-        // 2. Seed GeoIP mmdb & config.yml if missing in user cache
+        // 2. Seed GeoIP config.yml immediately, and copy large .mmdb files via .tmp + renameSync
+        // asynchronously via setImmediate (unless syncMmdb=true) so server.listen() startup is never blocked.
         const srcGeoip = path.join(bundledRoot, 'geoip');
         const dstGeoip = path.join(cacheRoot, 'geoip');
         if (fs.existsSync(srcGeoip)) {
-            const srcMmdbDir = path.join(srcGeoip, 'mmdb');
-            const dstMmdbDir = path.join(dstGeoip, 'mmdb');
-            if (fs.existsSync(srcMmdbDir)) {
-                fs.mkdirSync(dstMmdbDir, { recursive: true });
-                for (const entry of fs.readdirSync(srcMmdbDir, { withFileTypes: true })) {
-                    if (!entry.isFile() || !entry.name.endsWith('.mmdb')) continue;
-                    const s = path.join(srcMmdbDir, entry.name);
-                    const d = path.join(dstMmdbDir, entry.name);
-                    if (!fs.existsSync(d)) {
-                        fs.copyFileSync(s, d);
-                        // Touch mtime so camoufox geolocation doesn't immediately try to redownload offline
-                        const now = new Date();
-                        try { fs.utimesSync(d, now, now); } catch {}
-                        hydratedAny = true;
-                    }
-                }
-            }
             const srcCfg = path.join(srcGeoip, 'config.yml');
             const dstCfg = path.join(dstGeoip, 'config.yml');
             if (fs.existsSync(srcCfg) && !fs.existsSync(dstCfg)) {
                 fs.mkdirSync(dstGeoip, { recursive: true });
-                fs.copyFileSync(srcCfg, dstCfg);
+                atomicCopyFileSync(srcCfg, dstCfg);
                 hydratedAny = true;
+            }
+            const srcMmdbDir = path.join(srcGeoip, 'mmdb');
+            const dstMmdbDir = path.join(dstGeoip, 'mmdb');
+            if (fs.existsSync(srcMmdbDir)) {
+                const copyMmdbFiles = () => {
+                    try {
+                        fs.mkdirSync(dstMmdbDir, { recursive: true });
+                        for (const entry of fs.readdirSync(srcMmdbDir, { withFileTypes: true })) {
+                            if (!entry.isFile() || !entry.name.endsWith('.mmdb')) continue;
+                            const s = path.join(srcMmdbDir, entry.name);
+                            const d = path.join(dstMmdbDir, entry.name);
+                            let needCopy = !fs.existsSync(d);
+                            if (!needCopy) {
+                                try {
+                                    needCopy = fs.statSync(d).size === 0;
+                                } catch {
+                                    needCopy = true;
+                                }
+                            }
+                            if (needCopy) {
+                                atomicCopyFileSync(s, d);
+                                // Touch mtime so camoufox geolocation doesn't immediately try to redownload offline
+                                const now = new Date();
+                                try { fs.utimesSync(d, now, now); } catch {}
+                                hydratedAny = true;
+                            }
+                        }
+                    } catch (err) {
+                        console.warn(`[Camoufox Studio] Bundled GeoIP mmdb hydration warning: ${err?.message || err}`);
+                    }
+                };
+                if (syncMmdb) {
+                    copyMmdbFiles();
+                } else {
+                    setImmediate(copyMmdbFiles);
+                }
             }
         }
         // 3. Ensure .0.5_FLAG & config.json exist if user cache has no installed browser yet
@@ -343,7 +410,10 @@ function hydrateBundledCamoufoxAssets() {
     return { hydrated: hydratedAny, bundledRoot };
 }
 
-function discoverInstalledCamoufoxCandidates() {
+function discoverInstalledCamoufoxCandidates({
+    bundledRoot: bundledRootOverride = undefined,
+    cacheRoot: cacheRootOverride = undefined
+} = {}) {
     const out = [];
     const seen = new Set();
     const pushIfValid = (execPath, label) => {
@@ -396,11 +466,13 @@ function discoverInstalledCamoufoxCandidates() {
         const flatExec = camoufoxExecutableInDir(rootDir);
         pushIfValid(flatExec, `Camoufox C++ App${suffix}`);
     };
-    scanRoot(getCamoufoxCacheRoot(), '');
-    const bundledRoot = getBundledCamoufoxRoot();
+    const bundledRoot = bundledRootOverride !== undefined ? bundledRootOverride : getBundledCamoufoxRoot();
     if (bundledRoot) {
+        // In packaged desktop mode, prefer the bundled pinned Camoufox.app over stale user-cache browsers.
+        // ENV overrides (CAMOUFOX_BINARY / CAMOUFOX_EXECUTABLE_PATH) remain highest priority above.
         scanRoot(bundledRoot, ' [Bundled]');
     }
+    scanRoot(cacheRootOverride || getCamoufoxCacheRoot(), '');
     return out;
 }
 
@@ -632,10 +704,18 @@ const TIMEZONE_METRO_COORDINATES = Object.freeze({
     'America/Chicago': { latitude: 41.8781, longitude: -87.6298 },
     'America/Denver': { latitude: 39.7392, longitude: -104.9903 },
     'America/Phoenix': { latitude: 33.4484, longitude: -112.0740 },
+    'America/Anchorage': { latitude: 61.2181, longitude: -149.9003 },
+    'Pacific/Honolulu': { latitude: 21.3069, longitude: -157.8583 },
     'America/Toronto': { latitude: 43.6532, longitude: -79.3832 },
     'America/Vancouver': { latitude: 49.2827, longitude: -123.1207 },
+    'America/Edmonton': { latitude: 53.5461, longitude: -113.4938 },
+    'America/Halifax': { latitude: 44.6488, longitude: -63.5752 },
     'America/Sao_Paulo': { latitude: -23.5505, longitude: -46.6333 },
     'America/Mexico_City': { latitude: 19.4326, longitude: -99.1332 },
+    'America/Argentina/Buenos_Aires': { latitude: -34.6037, longitude: -58.3816 },
+    'America/Bogota': { latitude: 4.7110, longitude: -74.0721 },
+    'America/Santiago': { latitude: -33.4489, longitude: -70.6693 },
+    'America/Lima': { latitude: -12.0464, longitude: -77.0428 },
     'Asia/Tokyo': { latitude: 35.6762, longitude: 139.6503 },
     'Asia/Seoul': { latitude: 37.5665, longitude: 126.9780 },
     'Asia/Singapore': { latitude: 1.3521, longitude: 103.8198 },
@@ -647,21 +727,82 @@ const TIMEZONE_METRO_COORDINATES = Object.freeze({
     'Asia/Vientiane': { latitude: 17.9757, longitude: 102.6331 },
     'Asia/Yangon': { latitude: 16.8661, longitude: 96.1951 },
     'Asia/Kuala_Lumpur': { latitude: 3.1390, longitude: 101.6869 },
+    'Asia/Kuching': { latitude: 1.5533, longitude: 110.3592 },
     'Asia/Manila': { latitude: 14.5995, longitude: 120.9842 },
     'Asia/Ho_Chi_Minh': { latitude: 10.8231, longitude: 106.6297 },
+    'Asia/Saigon': { latitude: 10.8231, longitude: 106.6297 },
     'Asia/Jakarta': { latitude: -6.2088, longitude: 106.8456 },
     'Asia/Kolkata': { latitude: 19.0760, longitude: 72.8777 },
+    'Asia/Calcutta': { latitude: 19.0760, longitude: 72.8777 },
+    'Asia/Karachi': { latitude: 24.8607, longitude: 67.0011 },
+    'Asia/Dhaka': { latitude: 23.8103, longitude: 90.4125 },
+    'Asia/Almaty': { latitude: 43.2220, longitude: 76.8512 },
     'Asia/Dubai': { latitude: 25.2048, longitude: 55.2708 },
+    'Asia/Riyadh': { latitude: 24.7136, longitude: 46.6753 },
+    'Asia/Jerusalem': { latitude: 32.0853, longitude: 34.7818 },
+    'Asia/Yekaterinburg': { latitude: 56.8389, longitude: 60.6057 },
+    'Asia/Novosibirsk': { latitude: 55.0084, longitude: 82.9357 },
+    'Africa/Cairo': { latitude: 30.0444, longitude: 31.2357 },
+    'Africa/Johannesburg': { latitude: -26.2041, longitude: 28.0473 },
+    'Africa/Lagos': { latitude: 6.5244, longitude: 3.3792 },
     'Europe/London': { latitude: 51.5074, longitude: -0.1278 },
+    'Europe/Dublin': { latitude: 53.3498, longitude: -6.2603 },
     'Europe/Berlin': { latitude: 52.5200, longitude: 13.4050 },
+    'Europe/Vienna': { latitude: 48.2082, longitude: 16.3738 },
     'Europe/Paris': { latitude: 48.8566, longitude: 2.3522 },
+    'Europe/Brussels': { latitude: 50.8503, longitude: 4.3517 },
     'Europe/Amsterdam': { latitude: 52.3676, longitude: 4.9041 },
     'Europe/Madrid': { latitude: 40.4168, longitude: -3.7038 },
+    'Europe/Lisbon': { latitude: 38.7223, longitude: -9.1393 },
     'Europe/Rome': { latitude: 41.9028, longitude: 12.4964 },
     'Europe/Warsaw': { latitude: 52.2297, longitude: 21.0122 },
     'Europe/Zurich': { latitude: 47.3769, longitude: 8.5417 },
+    'Europe/Stockholm': { latitude: 59.3293, longitude: 18.0686 },
+    'Europe/Oslo': { latitude: 59.9139, longitude: 10.7522 },
+    'Europe/Helsinki': { latitude: 60.1699, longitude: 24.9384 },
+    'Europe/Copenhagen': { latitude: 55.6761, longitude: 12.5683 },
+    'Europe/Prague': { latitude: 50.0755, longitude: 14.4378 },
+    'Europe/Bratislava': { latitude: 48.1486, longitude: 17.1077 },
+    'Europe/Budapest': { latitude: 47.4979, longitude: 19.0402 },
+    'Europe/Bucharest': { latitude: 44.4268, longitude: 26.1025 },
+    'Europe/Sofia': { latitude: 42.6977, longitude: 23.3219 },
+    'Europe/Zagreb': { latitude: 45.8150, longitude: 15.9819 },
+    'Europe/Belgrade': { latitude: 44.7866, longitude: 20.4489 },
+    'Europe/Athens': { latitude: 37.9838, longitude: 23.7275 },
     'Europe/Istanbul': { latitude: 41.0082, longitude: 28.9784 },
-    'Australia/Sydney': { latitude: -33.8688, longitude: 151.2093 }
+    'Europe/Kyiv': { latitude: 50.4501, longitude: 30.5234 },
+    'Europe/Kiev': { latitude: 50.4501, longitude: 30.5234 },
+    'Europe/Moscow': { latitude: 55.7558, longitude: 37.6173 },
+    'Australia/Sydney': { latitude: -33.8688, longitude: 151.2093 },
+    'Australia/Melbourne': { latitude: -37.8136, longitude: 144.9631 },
+    'Australia/Brisbane': { latitude: -27.4698, longitude: 153.0251 },
+    'Australia/Perth': { latitude: -31.9505, longitude: 115.8605 },
+    'Pacific/Auckland': { latitude: -36.8509, longitude: 174.7645 }
+});
+
+const TZ_COUNTRY_MAP = Object.freeze({
+    'America/New_York': 'US', 'America/Chicago': 'US', 'America/Denver': 'US', 'America/Los_Angeles': 'US',
+    'America/Phoenix': 'US', 'America/Anchorage': 'US', 'Pacific/Honolulu': 'US',
+    'America/Toronto': 'CA', 'America/Vancouver': 'CA', 'America/Edmonton': 'CA', 'America/Halifax': 'CA',
+    'America/Sao_Paulo': 'BR', 'America/Mexico_City': 'MX', 'America/Argentina/Buenos_Aires': 'AR',
+    'America/Bogota': 'CO', 'America/Santiago': 'CL', 'America/Lima': 'PE',
+    'Asia/Tokyo': 'JP', 'Asia/Seoul': 'KR', 'Asia/Shanghai': 'CN', 'Asia/Taipei': 'TW', 'Asia/Hong_Kong': 'HK',
+    'Asia/Singapore': 'SG', 'Asia/Kuala_Lumpur': 'MY', 'Asia/Kuching': 'MY', 'Asia/Bangkok': 'TH',
+    'Asia/Ho_Chi_Minh': 'VN', 'Asia/Saigon': 'VN', 'Asia/Phnom_Penh': 'KH', 'Asia/Vientiane': 'LA',
+    'Asia/Yangon': 'MM', 'Asia/Jakarta': 'ID', 'Asia/Manila': 'PH',
+    'Asia/Kolkata': 'IN', 'Asia/Calcutta': 'IN', 'Asia/Karachi': 'PK', 'Asia/Dhaka': 'BD', 'Asia/Almaty': 'KZ',
+    'Asia/Dubai': 'AE', 'Asia/Riyadh': 'SA', 'Asia/Jerusalem': 'IL',
+    'Asia/Yekaterinburg': 'RU', 'Asia/Novosibirsk': 'RU',
+    'Africa/Cairo': 'EG', 'Africa/Johannesburg': 'ZA', 'Africa/Lagos': 'NG',
+    'Europe/London': 'GB', 'Europe/Dublin': 'IE', 'Europe/Berlin': 'DE', 'Europe/Vienna': 'AT',
+    'Europe/Zurich': 'CH', 'Europe/Paris': 'FR', 'Europe/Brussels': 'BE', 'Europe/Amsterdam': 'NL',
+    'Europe/Madrid': 'ES', 'Europe/Lisbon': 'PT', 'Europe/Rome': 'IT', 'Europe/Warsaw': 'PL',
+    'Europe/Stockholm': 'SE', 'Europe/Oslo': 'NO', 'Europe/Helsinki': 'FI', 'Europe/Copenhagen': 'DK',
+    'Europe/Prague': 'CZ', 'Europe/Bratislava': 'SK', 'Europe/Budapest': 'HU', 'Europe/Bucharest': 'RO',
+    'Europe/Sofia': 'BG', 'Europe/Zagreb': 'HR', 'Europe/Belgrade': 'RS', 'Europe/Athens': 'GR',
+    'Europe/Istanbul': 'TR', 'Europe/Kyiv': 'UA', 'Europe/Kiev': 'UA', 'Europe/Moscow': 'RU',
+    'Australia/Sydney': 'AU', 'Australia/Melbourne': 'AU', 'Australia/Brisbane': 'AU', 'Australia/Perth': 'AU',
+    'Pacific/Auckland': 'NZ'
 });
 
 const POSIX_REGION_BY_LANG = Object.freeze({
@@ -765,49 +906,75 @@ let cachedGeoipReader = null;
 let cachedGeoipMmdbPath = null;
 let geoipReaderInitPromise = null;
 
-async function getLocalGeoipReader() {
-    if (cachedGeoipReader) return cachedGeoipReader;
-    if (geoipReaderInitPromise) return geoipReaderInitPromise;
-    geoipReaderInitPromise = (async () => {
+async function getLocalGeoipReader({
+    cacheRoot: cacheRootOverride = undefined,
+    bundledRoot: bundledRootOverride = undefined,
+    readerCtor: readerCtorOverride = undefined,
+    bypassCache = false
+} = {}) {
+    if (!bypassCache && cachedGeoipReader) return cachedGeoipReader;
+    if (!bypassCache && geoipReaderInitPromise) return geoipReaderInitPromise;
+    const initPromise = (async () => {
         try {
+            const effectiveCacheRoot = cacheRootOverride || getCamoufoxCacheRoot();
+            const effectiveBundledRoot = bundledRootOverride !== undefined ? bundledRootOverride : getBundledCamoufoxRoot();
             const candidateDirs = [
-                path.join(getCamoufoxCacheRoot(), 'geoip', 'mmdb'),
-                ...(getBundledCamoufoxRoot() ? [path.join(getBundledCamoufoxRoot(), 'geoip', 'mmdb')] : [])
+                path.join(effectiveCacheRoot, 'geoip', 'mmdb'),
+                ...(effectiveBundledRoot ? [path.join(effectiveBundledRoot, 'geoip', 'mmdb')] : [])
             ];
-            let mmdbPath = null;
+            const candidatePaths = [];
             for (const dir of candidateDirs) {
                 if (!fs.existsSync(dir)) continue;
-                const file = fs.readdirSync(dir).find((f) => f.endsWith('.mmdb'));
-                if (file) {
-                    mmdbPath = path.join(dir, file);
-                    break;
-                }
-            }
-            if (!mmdbPath) return null;
-            let maxmindMod = null;
-            try {
-                maxmindMod = await import('maxmind');
-            } catch {
                 try {
-                    const req = createRequire(import.meta.url);
-                    maxmindMod = await import(pathToFileURL(req.resolve('maxmind')).href);
+                    const files = fs.readdirSync(dir).filter((f) => f.endsWith('.mmdb'));
+                    for (const file of files) {
+                        candidatePaths.push(path.join(dir, file));
+                    }
                 } catch {
-                    return null;
+                    // ignore directory read error and try next dir
                 }
             }
-            const ReaderCtor = maxmindMod?.Reader || maxmindMod?.default?.Reader;
+            if (candidatePaths.length === 0) return null;
+            let ReaderCtor = readerCtorOverride || null;
+            if (!ReaderCtor) {
+                let maxmindMod = null;
+                try {
+                    maxmindMod = await import('maxmind');
+                } catch {
+                    try {
+                        const req = createRequire(import.meta.url);
+                        maxmindMod = await import(pathToFileURL(req.resolve('maxmind')).href);
+                    } catch {
+                        return null;
+                    }
+                }
+                ReaderCtor = maxmindMod?.Reader || maxmindMod?.default?.Reader;
+            }
             if (!ReaderCtor) return null;
-            const buf = fs.readFileSync(mmdbPath);
-            cachedGeoipReader = new ReaderCtor(buf);
-            cachedGeoipMmdbPath = mmdbPath;
-            return cachedGeoipReader;
+            // Try user cache first, then fall back to bundled .mmdb if user cache file is corrupt/truncated
+            for (const mmdbPath of candidatePaths) {
+                try {
+                    const buf = fs.readFileSync(mmdbPath);
+                    if (!buf || buf.length === 0) continue;
+                    const reader = new ReaderCtor(buf);
+                    if (!bypassCache) {
+                        cachedGeoipReader = reader;
+                        cachedGeoipMmdbPath = mmdbPath;
+                    }
+                    return reader;
+                } catch {
+                    // corrupt/truncated mmdb -> continue to fallback candidate
+                }
+            }
+            return null;
         } catch {
             return null;
         } finally {
-            geoipReaderInitPromise = null;
+            if (!bypassCache) geoipReaderInitPromise = null;
         }
     })();
-    return geoipReaderInitPromise;
+    if (!bypassCache) geoipReaderInitPromise = initPromise;
+    return initPromise;
 }
 
 async function lookupIpInLocalMmdb(ip) {
@@ -834,7 +1001,11 @@ async function lookupIpInLocalMmdb(ip) {
     }
 }
 
-async function ensureProxyExitGeoBeforeLaunch(proxy, stateToPersist = null) {
+async function ensureProxyExitGeoBeforeLaunch(
+    proxy,
+    stateToPersist = null,
+    { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb } = {}
+) {
     if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
         return proxy;
     }
@@ -847,7 +1018,7 @@ async function ensureProxyExitGeoBeforeLaunch(proxy, stateToPersist = null) {
     if (!needsProbe) {
         // Backfill precise coordinates from local mmdb when missing
         if (proxy.last_ip && (!Number.isFinite(Number(proxy.last_lat)) || !Number.isFinite(Number(proxy.last_lon)))) {
-            const localGeo = await lookupIpInLocalMmdb(proxy.last_ip);
+            const localGeo = await mmdbFn(proxy.last_ip);
             if (localGeo && localGeo.latitude !== null && localGeo.longitude !== null) {
                 proxy.last_lat = localGeo.latitude;
                 proxy.last_lon = localGeo.longitude;
@@ -858,13 +1029,16 @@ async function ensureProxyExitGeoBeforeLaunch(proxy, stateToPersist = null) {
     }
 
     try {
-        const exitGeo = await probeExitThroughProxy(proxy, 6);
+        const exitGeo = await probeFn(proxy, 6);
         if (exitGeo?.ip) {
             if (exitGeo.kind && (!proxy.kind || proxy.kind === 'auto')) {
                 proxy.kind = exitGeo.kind;
             }
-            proxy.last_ip = exitGeo.ip;
-            const mmdbGeo = await lookupIpInLocalMmdb(exitGeo.ip);
+            const prevIp = String(proxy.last_ip || '').trim();
+            const nextIp = String(exitGeo.ip).trim();
+            const ipChanged = prevIp !== nextIp;
+            proxy.last_ip = nextIp;
+            const mmdbGeo = await mmdbFn(nextIp);
             const country = exitGeo.country || mmdbGeo?.country || null;
             const timezone = exitGeo.timezone || mmdbGeo?.timezone || null;
             if (country) proxy.last_country = String(country).trim().toUpperCase();
@@ -872,19 +1046,24 @@ async function ensureProxyExitGeoBeforeLaunch(proxy, stateToPersist = null) {
             if (mmdbGeo && mmdbGeo.latitude !== null && mmdbGeo.longitude !== null) {
                 proxy.last_lat = mmdbGeo.latitude;
                 proxy.last_lon = mmdbGeo.longitude;
+            } else if (ipChanged) {
+                // Clear stale coordinates when exit IP changed and new IP lacks mmdb coordinates
+                proxy.last_lat = null;
+                proxy.last_lon = null;
             }
             if (stateToPersist) saveState(stateToPersist);
             return proxy;
         }
     } catch {
-        // non-fatal: fall back to mmdb on cached last_ip or proxy host IP
+        // non-fatal: fall back to mmdb ONLY for an already-verified cached exit IP (never ingress proxy.host)
     }
 
-    const fallbackIp = (proxy.last_ip && net.isIP(proxy.last_ip))
-        ? proxy.last_ip
-        : (net.isIP(proxy.host) ? proxy.host : null);
-    if (fallbackIp && !isLocalOrPrivateTarget(fallbackIp).isLocalOrPrivate) {
-        const mmdbGeo = await lookupIpInLocalMmdb(fallbackIp);
+    // Only backfill from an already-verified cached last_ip (never persist ingress proxy.host geo as verified exit geo)
+    const cachedExitIp = (proxy.last_ip && net.isIP(proxy.last_ip) && String(proxy.last_ip).trim() !== String(proxy.host).trim())
+        ? String(proxy.last_ip).trim()
+        : null;
+    if (cachedExitIp && !isLocalOrPrivateTarget(cachedExitIp).isLocalOrPrivate) {
+        const mmdbGeo = await mmdbFn(cachedExitIp);
         if (mmdbGeo) {
             if (!proxy.last_country && mmdbGeo.country) proxy.last_country = mmdbGeo.country;
             if (!proxy.last_timezone && mmdbGeo.timezone) proxy.last_timezone = mmdbGeo.timezone;
@@ -898,10 +1077,29 @@ async function ensureProxyExitGeoBeforeLaunch(proxy, stateToPersist = null) {
     return proxy;
 }
 
+function getHostDefaultTimezone() {
+    try {
+        const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+        if (tz && typeof tz === 'string' && tz.includes('/')) return tz;
+    } catch {
+        // ignore
+    }
+    return 'America/New_York';
+}
+
 function resolveProfileGeoAndLocale(profile, preset, proxy) {
     const overrides = profile?.overrides || {};
-    const hintCountry = proxy?.last_country || profile?.country || null;
-    const countryGeo = hintCountry ? resolveCountryGeoProfile(hintCountry, proxy?.last_timezone || null) : null;
+    const isDirect = !proxy;
+    const hostTz = isDirect ? getHostDefaultTimezone() : null;
+    const inferredHostCountry = isDirect && !profile?.country && !profile?.timezone
+        ? (TZ_COUNTRY_MAP[hostTz] || null)
+        : null;
+    const hintCountry = proxy?.last_country
+        || profile?.country
+        || (profile?.timezone ? TZ_COUNTRY_MAP[profile.timezone] : null)
+        || inferredHostCountry
+        || null;
+    const countryGeo = hintCountry ? resolveCountryGeoProfile(hintCountry, proxy?.last_timezone || profile?.timezone || hostTz || null) : null;
     const rawPrimary = Array.isArray(profile?.languages) && profile.languages.length > 0
         ? String(profile.languages[0]).trim()
         : String(overrides.ui_locale || countryGeo?.primaryLang || 'en-US').trim();
@@ -917,26 +1115,13 @@ function resolveProfileGeoAndLocale(profile, preset, proxy) {
 
     const timezone = profile?.timezone
         || proxy?.last_timezone
-        || countryGeo?.timeZone
-        || 'America/New_York';
+        || (isDirect ? (countryGeo?.timeZone || hostTz) : countryGeo?.timeZone)
+        || (isDirect ? hostTz : 'America/New_York');
     const bcpRegionMatch = primaryBcp47.match(/^[a-z]{2,3}-([A-Za-z]{2})\b/);
-    const tzCountryMap = {
-        'America/New_York': 'US', 'America/Chicago': 'US', 'America/Denver': 'US', 'America/Los_Angeles': 'US',
-        'America/Phoenix': 'US', 'America/Anchorage': 'US', 'Pacific/Honolulu': 'US',
-        'Asia/Tokyo': 'JP', 'Europe/London': 'GB', 'Europe/Berlin': 'DE', 'Europe/Paris': 'FR',
-        'America/Toronto': 'CA', 'America/Vancouver': 'CA', 'Australia/Sydney': 'AU',
-        'Asia/Singapore': 'SG', 'Asia/Hong_Kong': 'HK', 'Asia/Taipei': 'TW', 'Asia/Seoul': 'KR',
-        'Europe/Amsterdam': 'NL', 'Europe/Zurich': 'CH', 'Europe/Stockholm': 'SE',
-        'America/Sao_Paulo': 'BR', 'Asia/Kolkata': 'IN', 'America/Mexico_City': 'MX',
-        'Europe/Madrid': 'ES', 'Europe/Rome': 'IT', 'Europe/Istanbul': 'TR', 'Africa/Cairo': 'EG',
-        'Asia/Manila': 'PH', 'Asia/Dubai': 'AE', 'Asia/Bangkok': 'TH', 'Asia/Ho_Chi_Minh': 'VN',
-        'Asia/Phnom_Penh': 'KH', 'Asia/Vientiane': 'LA', 'Asia/Yangon': 'MM', 'Asia/Kuala_Lumpur': 'MY',
-        'Asia/Jakarta': 'ID', 'Europe/Warsaw': 'PL'
-    };
     const resolvedCountry = String(
         proxy?.last_country
         || profile?.country
-        || tzCountryMap[timezone]
+        || TZ_COUNTRY_MAP[timezone]
         || (bcpRegionMatch ? bcpRegionMatch[1] : '')
     ).trim().toUpperCase() || null;
     const posixLocale = toPosixUtf8Locale(primaryBcp47, resolvedCountry || proxy?.last_country);
@@ -945,8 +1130,8 @@ function resolveProfileGeoAndLocale(profile, preset, proxy) {
     const rawGeo = overrides.geolocation;
     const overrideLat = rawGeo ? Number(rawGeo.latitude ?? rawGeo.lat) : NaN;
     const overrideLon = rawGeo ? Number(rawGeo.longitude ?? rawGeo.lon ?? rawGeo.lng) : NaN;
-    const proxyLat = proxy ? Number(proxy.last_lat) : NaN;
-    const proxyLon = proxy ? Number(proxy.last_lon) : NaN;
+    const proxyLat = proxy && proxy.last_lat !== null && proxy.last_lat !== undefined ? Number(proxy.last_lat) : NaN;
+    const proxyLon = proxy && proxy.last_lon !== null && proxy.last_lon !== undefined ? Number(proxy.last_lon) : NaN;
     if (rawGeo && Number.isFinite(overrideLat) && Number.isFinite(overrideLon)) {
         geolocation = {
             latitude: overrideLat,
@@ -1082,7 +1267,16 @@ function buildProxyPrefsObject(effective, { ipv4Only = false } = {}) {
         }
     } else {
         p['network.proxy.type'] = 0;
+        p['network.proxy.socks'] = '';
+        p['network.proxy.socks_port'] = 0;
+        p['network.proxy.http'] = '';
+        p['network.proxy.http_port'] = 0;
+        p['network.proxy.ssl'] = '';
+        p['network.proxy.ssl_port'] = 0;
+        p['network.proxy.failover_direct'] = true;
+        p['network.trr.mode'] = 0;
         p['network.dns.disableIPv6'] = false;
+        p['media.peerconnection.ice.proxy_only_if_behind_proxy'] = false;
         p['media.peerconnection.ice.relay_only'] = false;
         p['network.http.http3.enable'] = true;
         p['network.http.connection-retry-timeout'] = 250;
@@ -1459,7 +1653,9 @@ const ISO2_TO_ISO3_COUNTRY = Object.freeze({
     CN: 'CHN', VN: 'VNM', TH: 'THA', ID: 'IDN', PH: 'PHL', MY: 'MYS', PL: 'POL',
     AT: 'AUT', BE: 'BEL', DK: 'DNK', FI: 'FIN', NO: 'NOR', IE: 'IRL', PT: 'PRT',
     CZ: 'CZE', RO: 'ROU', HU: 'HUN', UA: 'UKR', AR: 'ARG', CL: 'CHL', CO: 'COL',
-    PE: 'PER', ZA: 'ZAF', AE: 'ARE', SA: 'SAU', IL: 'ISR', NZ: 'NZL'
+    PE: 'PER', ZA: 'ZAF', AE: 'ARE', SA: 'SAU', IL: 'ISR', NZ: 'NZL',
+    GR: 'GRC', RU: 'RUS', KH: 'KHM', LA: 'LAO', MM: 'MMR', PK: 'PAK', BD: 'BGD',
+    NG: 'NGA', BG: 'BGR', SK: 'SVK', HR: 'HRV', RS: 'SRB', KZ: 'KAZ'
 });
 
 function isPlaylogEndpoint(host, pathname) {
@@ -4307,8 +4503,9 @@ async function buildCamoufoxLaunchBundle({
     }
 
     const bundleCoreCacheKey = JSON.stringify([
-        'v11',
+        'v12',
         String(profile?.id || ''),
+        Boolean(proxy),
         profileAddons.join('|'),
         preset.presetId,
         preset.os,
@@ -5591,7 +5788,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const prefsJsPath = path.join(browserDataDir, 'prefs.js');
         if (fs.existsSync(prefsJsPath)) {
             const rawPrefs = fs.readFileSync(prefsJsPath, 'utf8');
-            const stalePrefRegex = /general\.useragent\.override|general\.cpu_identity|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.provider\.network\.url|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|gfx\.blacklist\.webgpu|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme)|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:baselineFingerprintingProtection\.overrides|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
+            const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.provider\.network\.url|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:baselineFingerprintingProtection\.overrides|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
             const cleanedPrefs = rawPrefs
                 .split(/\r?\n/)
                 .filter((line) => !stalePrefRegex.test(line))
@@ -5819,7 +6016,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     const pinnedRelayOn = process.env.CAMOUFOX_PINNED_RELAY === '1'
         || fs.existsSync(path.join(os.homedir(), '.camoufox-pinned-relay'));
     if (pinnedRelayOn) {
-        const px = state.proxies.find((item) => item.id === profile.proxy_id);
+        const px = activeState.proxies.find((item) => item.id === profile.proxy_id);
         if (px && px.kind !== 'wireguard' && px.host && px.port) {
             const existing = pinnedRelays.get(profile.id);
             if (existing) {
@@ -6754,6 +6951,7 @@ function defaultState() {
         cookies: {},
         audit: [],
         lastCoherence: null,
+        uiPrefs: {},
         networkDefaults: { ...DEFAULT_NETWORK_CONFIG }
     };
 }
@@ -7073,7 +7271,9 @@ function buildPreview(spec) {
     const preset = findPreset(spec?.persona_id);
     const seed = Number(spec?.fp_seed) || 1;
     const overrides = spec?.overrides || {};
-    const hintCountry = spec?.country ? String(spec.country).trim().toUpperCase() : null;
+    const hintCountry = spec?.country
+        ? String(spec.country).trim().toUpperCase()
+        : (spec?.timezone ? (TZ_COUNTRY_MAP[String(spec.timezone).trim()] || null) : null);
     const countryGeo = hintCountry ? resolveCountryGeoProfile(hintCountry, spec?.timezone || null) : null;
     const primaryLang = Array.isArray(spec?.languages) && spec.languages.length > 0
         ? spec.languages[0]
@@ -7235,12 +7435,15 @@ function buildPreview(spec) {
                 const [, r] = selectFpgenDonorWebglTuple(p.os, p.webgl.unmaskedVendor, p.webgl.unmaskedRenderer);
                 return { id: p.presetId, renderer: r || p.webgl.unmaskedRenderer };
             }),
-            ui_locales: ['en-US', 'en-GB', 'zh-CN', 'de-DE', 'fr-FR', 'ja-JP', 'ko-KR', 'es-ES', 'ru-RU']
+            ui_locales: [
+                'en-US', 'en-GB', 'zh-CN', 'de-DE', 'fr-FR', 'ja-JP', 'ko-KR', 'es-ES', 'ru-RU',
+                'km-KH', 'th-TH', 'vi-VN', 'id-ID', 'ms-MY'
+            ]
         },
         base: {
             screen: [preset.screen.width, preset.screen.height],
             device_pixel_ratio: preset.screen.devicePixelRatio,
-            cores: effectiveCores,
+            cores: preset.hardwareConcurrency,
             memory_gb: preset.ramGb,
             gpu: donorRenderer || preset.webgl.unmaskedRenderer
         },
@@ -7304,22 +7507,73 @@ function serializeProfile(state, p, activeSet) {
 // Proxy parsing, TCP sniffing & diagnostics
 // ---------------------------------------------------------------------------
 
+function normalizeProxyKind(rawKind) {
+    const k = String(rawKind || '').trim().toLowerCase();
+    if (k === 'wireguard') return 'wireguard';
+    if (k === 'auto') return 'auto';
+    if (k === 'socks5h' || k === 'socks5') return 'socks5';
+    if (k === 'socks4' || k === 'socks4a') return 'socks4';
+    if (k === 'https') return 'https';
+    if (k === 'http') return 'http';
+    return 'http';
+}
+
+function safeDecodeProxyCredential(raw) {
+    if (raw === null || raw === undefined || raw === '') return null;
+    const s = String(raw);
+    try {
+        return decodeURIComponent(s);
+    } catch {
+        // Preserve raw credentials containing unescaped '%' (e.g., p%ss)
+        return s;
+    }
+}
+
 function parseSingleProxyLine(rawLine) {
     const line = String(rawLine || '').trim();
-    if (!line || line.startsWith('#')) return null;
+    if (!line || line.startsWith('#') || line.startsWith('//')) return null;
 
-    if (/^[a-z0-9+.-]+:\/\//i.test(line)) {
+    const schemeMatch = /^([a-z][a-z0-9+.-]*):\/\//i.exec(line);
+    if (schemeMatch) {
+        const rawScheme = schemeMatch[1].toLowerCase();
+        const kind = normalizeProxyKind(rawScheme);
+        const rest = line.slice(schemeMatch[0].length).trim();
+
+        // Parse manually first when userinfo is present so raw '@', '#', '?', '%' in credentials never crash new URL().
+        const lastAt = rest.lastIndexOf('@');
+        if (lastAt !== -1) {
+            const rawAuth = rest.slice(0, lastAt);
+            const rawHostPart = rest.slice(lastAt + 1).replace(/\/+$/, '');
+            const hostPortMatch = rawHostPart.match(/^(\[[^\]]+\]|[^/:?#\\]+):(\d+)$/);
+            if (hostPortMatch) {
+                const host = hostPortMatch[1].replace(/^\[|\]$/g, '');
+                const port = Number(hostPortMatch[2]);
+                if (host && Number.isInteger(port) && port >= 1 && port <= 65535) {
+                    const colon = rawAuth.indexOf(':');
+                    const rawUser = colon >= 0 ? rawAuth.slice(0, colon) : rawAuth;
+                    const rawPass = colon >= 0 ? rawAuth.slice(colon + 1) : '';
+                    return {
+                        kind,
+                        host,
+                        port,
+                        username: safeDecodeProxyCredential(rawUser),
+                        password: colon >= 0 ? safeDecodeProxyCredential(rawPass) : null,
+                        shape: 'Url'
+                    };
+                }
+            }
+        }
+
         try {
             const u = new URL(line);
             const port = Number(u.port);
             if (!u.hostname || !Number.isInteger(port) || port < 1 || port > 65535) return null;
-            const kind = u.protocol.replace(/:$/, '').toLowerCase();
             return {
-                kind: ['http', 'https', 'socks5', 'socks4'].includes(kind) ? kind : 'http',
+                kind,
                 host: u.hostname.replace(/^\[|\]$/g, ''),
                 port,
-                username: u.username ? decodeURIComponent(u.username) : null,
-                password: u.password ? decodeURIComponent(u.password) : null,
+                username: u.username ? safeDecodeProxyCredential(u.username) : null,
+                password: u.password ? safeDecodeProxyCredential(u.password) : null,
                 shape: 'Url'
             };
         } catch {
@@ -7341,8 +7595,8 @@ function parseSingleProxyLine(rawLine) {
                     kind: 'http',
                     host: mRight[1].replace(/^\[|\]$/g, ''),
                     port,
-                    username: colon >= 0 ? left.slice(0, colon) : left,
-                    password: colon >= 0 ? left.slice(colon + 1) : null,
+                    username: colon >= 0 ? safeDecodeProxyCredential(left.slice(0, colon)) : safeDecodeProxyCredential(left),
+                    password: colon >= 0 ? safeDecodeProxyCredential(left.slice(colon + 1)) : null,
                     shape: 'AtSign'
                 };
             }
@@ -7351,15 +7605,15 @@ function parseSingleProxyLine(rawLine) {
 
     try {
         const parsed = parseProxyAddress(line);
-        const port = Number(parsed.port);
-        if (!parsed.ip || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+        const port = Number(parsed?.port);
+        if (!parsed?.ip || !Number.isInteger(port) || port < 1 || port > 65535) return null;
         return {
-            kind: parsed.type || 'http',
-            host: parsed.ip,
+            kind: normalizeProxyKind(parsed.type || 'http'),
+            host: parsed.ip.replace(/^\[|\]$/g, ''),
             port,
             username: parsed.username || null,
             password: parsed.password || null,
-            shape: parsed.username ? 'HostPortUserPass' : 'HostPort'
+            shape: (parsed.username || parsed.password) ? 'HostPortUserPass' : 'HostPort'
         };
     } catch {
         return null;
@@ -7421,6 +7675,55 @@ function escapeCurlConfigString(val) {
         .replace(/[\r\n]/g, '');
 }
 
+function formatHostPortForProxyUrl(host, port) {
+    const cleanHost = String(host || '').trim().replace(/^\[|\]$/g, '');
+    const bracketed = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
+    return `${bracketed}:${port}`;
+}
+
+function buildCurlProxyConfigLines(parsedProxy, proto, endpointUrl, timeoutSec = 8) {
+    const hostPort = formatHostPortForProxyUrl(parsedProxy.host, parsedProxy.port);
+    const normalizedProto = proto === 'socks5h' ? 'socks5' : proto;
+    const proxyLine = normalizedProto === 'socks5'
+        ? `socks5-hostname = "${escapeCurlConfigString(hostPort)}"`
+        : normalizedProto === 'https'
+            ? `proxy = "${escapeCurlConfigString(`https://${hostPort}`)}"`
+            : `proxy = "${escapeCurlConfigString(`http://${hostPort}`)}"`;
+    const cfgLines = [
+        'silent',
+        'show-error',
+        `max-time = "${Number(timeoutSec) || 8}"`,
+        proxyLine,
+        `url = "${endpointUrl}"`
+    ];
+    if (parsedProxy.username || parsedProxy.password) {
+        cfgLines.push(`proxy-user = "${escapeCurlConfigString(`${parsedProxy.username || ''}:${parsedProxy.password || ''}`)}"`);
+    }
+    return cfgLines;
+}
+
+function getProxyProbeProtocolOrder(rawKind) {
+    const k = String(rawKind || '').trim().toLowerCase();
+    if (k === 'https') return ['https', 'http', 'socks5'];
+    if (k === 'http') return ['http', 'socks5'];
+    return ['socks5', 'http'];
+}
+
+function proxyEndpointMatches(a, b) {
+    if (!a || !b) return false;
+    const normKind = (v) => {
+        const k = String(v || '').trim().toLowerCase();
+        return k === 'socks5h' ? 'socks5' : k;
+    };
+    return (
+        normKind(a.kind) === normKind(b.kind) &&
+        String(a.host || '').trim() === String(b.host || '').trim() &&
+        Number(a.port) === Number(b.port) &&
+        String(a.username || '') === String(b.username || '') &&
+        String(a.password || '') === String(b.password || '')
+    );
+}
+
 async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     if (!parsedProxy || !parsedProxy.host || !parsedProxy.port || parsedProxy.kind === 'wireguard') {
         return null;
@@ -7457,18 +7760,7 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     ];
 
     const runCurlOnce = (proto, endpoint) => new Promise((resolve) => {
-        const cfgLines = [
-            'silent',
-            'show-error',
-            `max-time = "${Number(timeoutSec) || 8}"`,
-            proto === 'socks5'
-                ? `socks5-hostname = "${escapeCurlConfigString(`${parsedProxy.host}:${parsedProxy.port}`)}"`
-                : `proxy = "${escapeCurlConfigString(`http://${parsedProxy.host}:${parsedProxy.port}`)}"`,
-            `url = "${endpoint.url}"`
-        ];
-        if (parsedProxy.username) {
-            cfgLines.push(`proxy-user = "${escapeCurlConfigString(`${parsedProxy.username}:${parsedProxy.password || ''}`)}"`);
-        }
+        const cfgLines = buildCurlProxyConfigLines(parsedProxy, proto, endpoint.url, timeoutSec);
         const c = spawn('curl', ['--config', '-'], { stdio: ['pipe', 'pipe', 'ignore'] });
         let out = '';
         c.stdout.on('data', (d) => { out += d; });
@@ -7502,28 +7794,30 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
         return null;
     };
 
-    const firstKind = parsedProxy.kind === 'http' || parsedProxy.kind === 'https' ? 'http' : 'socks5';
-    const first = await runProto(firstKind);
-    if (first) return first;
-    return runProto(firstKind === 'socks5' ? 'http' : 'socks5');
+    const protoOrder = getProxyProbeProtocolOrder(parsedProxy.kind);
+    for (const proto of protoOrder) {
+        const res = await runProto(proto);
+        if (res) return res;
+    }
+    return null;
 }
 
-async function diagnoseProxyTarget(state, { url, proxyId }) {
+async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup } = {}) {
+    const rawUrl = String(url || '').trim();
+    const saved = proxyId ? state.proxies.find((p) => p.id === proxyId) : null;
     let target = null;
-    if (proxyId) {
-        const saved = state.proxies.find((p) => p.id === proxyId);
-        if (saved) {
-            target = {
-                kind: saved.kind,
-                host: saved.host,
-                port: saved.port,
-                username: saved.username || null,
-                password: saved.password || null
-            };
-        }
-    }
-    if (!target && url) {
-        target = parseSingleProxyLine(url);
+    // When non-empty url is supplied (e.g. edited proxy form), parse & probe url FIRST so edited fields are tested
+    // instead of the stale saved proxy record. Only load saved by proxyId when url is empty.
+    if (rawUrl) {
+        target = parseSingleProxyLine(rawUrl);
+    } else if (saved) {
+        target = {
+            kind: saved.kind,
+            host: saved.host,
+            port: saved.port,
+            username: saved.username || null,
+            password: saved.password || null
+        };
     }
     if (!target) {
         throw new RpcError(400, 'Invalid or missing proxy address.', 'invalid_proxy');
@@ -7534,7 +7828,7 @@ async function diagnoseProxyTarget(state, { url, proxyId }) {
     const dnsStart = Date.now();
     try {
         if (!net.isIP(target.host)) {
-            const lookup = await dns.lookup(target.host);
+            const lookup = await dnsLookupFn(target.host);
             resolvedIp = lookup.address;
         }
         steps.push({
@@ -7560,7 +7854,7 @@ async function diagnoseProxyTarget(state, { url, proxyId }) {
         };
     }
 
-    const tcp = await tcpProbe(resolvedIp, target.port, 4000);
+    const tcp = await tcpProbeFn(resolvedIp, target.port, 4000);
     steps.push({
         step: 'connect',
         ok: tcp.ok,
@@ -7579,8 +7873,8 @@ async function diagnoseProxyTarget(state, { url, proxyId }) {
     }
 
     const exitStart = Date.now();
-    const exitGeo = await probeExitThroughProxy(target);
-    const mmdbGeo = exitGeo?.ip ? await lookupIpInLocalMmdb(exitGeo.ip) : null;
+    const exitGeo = await probeFn(target);
+    const mmdbGeo = exitGeo?.ip ? await mmdbFn(exitGeo.ip) : null;
     const mergedCountry = exitGeo?.country || mmdbGeo?.country || null;
     const mergedTimezone = exitGeo?.timezone || mmdbGeo?.timezone || null;
     steps.push({
@@ -7593,19 +7887,24 @@ async function diagnoseProxyTarget(state, { url, proxyId }) {
         code: exitGeo?.ip ? null : 'exit_probe_failed'
     });
 
-    if (proxyId && exitGeo?.ip) {
-        const saved = state.proxies.find((p) => p.id === proxyId);
-        if (saved) {
-            if (exitGeo.kind) saved.kind = exitGeo.kind;
-            saved.last_ip = exitGeo.ip;
-            if (mergedCountry) saved.last_country = String(mergedCountry).trim().toUpperCase();
-            if (mergedTimezone) saved.last_timezone = String(mergedTimezone).trim();
-            if (mmdbGeo && mmdbGeo.latitude !== null && mmdbGeo.longitude !== null) {
-                saved.last_lat = mmdbGeo.latitude;
-                saved.last_lon = mmdbGeo.longitude;
-            }
-            saveState(state);
+    if (saved && exitGeo?.ip && (!rawUrl || proxyEndpointMatches(target, saved))) {
+        if (exitGeo.kind && (!saved.kind || saved.kind === 'auto')) {
+            saved.kind = exitGeo.kind;
         }
+        const prevIp = String(saved.last_ip || '').trim();
+        const nextIp = String(exitGeo.ip).trim();
+        const ipChanged = prevIp !== nextIp;
+        saved.last_ip = nextIp;
+        if (mergedCountry) saved.last_country = String(mergedCountry).trim().toUpperCase();
+        if (mergedTimezone) saved.last_timezone = String(mergedTimezone).trim();
+        if (mmdbGeo && mmdbGeo.latitude !== null && mmdbGeo.longitude !== null) {
+            saved.last_lat = mmdbGeo.latitude;
+            saved.last_lon = mmdbGeo.longitude;
+        } else if (ipChanged) {
+            saved.last_lat = null;
+            saved.last_lon = null;
+        }
+        saveState(state);
     }
 
     return {
@@ -9717,6 +10016,16 @@ const RPC_METHODS_NEEDING_ACTIVE_SET = new Set([
 let cachedCanonicalStateDir = null;
 let cachedCanonicalProfilesDir = null;
 
+const ALLOWED_UI_PREF_KEYS = new Set([
+    'language',
+    'theme',
+    'when',
+    'sort',
+    'update_auto',
+    'update_dismissed',
+    'server_update_dismissed'
+]);
+
 async function handleRpc(method, params = {}) {
     const state = loadState();
     if (!cachedCanonicalStateDir) cachedCanonicalStateDir = ensureStateDirectory();
@@ -9768,6 +10077,38 @@ async function handleRpc(method, params = {}) {
 
         case 'open_url':
             return { ok: true, url: params.url || '' };
+
+        case 'get_ui_prefs':
+            return (state.uiPrefs && typeof state.uiPrefs === 'object' && !Array.isArray(state.uiPrefs))
+                ? state.uiPrefs
+                : {};
+
+        case 'set_ui_prefs': {
+            const patch = params?.patch;
+            if (!state.uiPrefs || typeof state.uiPrefs !== 'object' || Array.isArray(state.uiPrefs)) {
+                state.uiPrefs = {};
+            }
+            if (patch && typeof patch === 'object' && !Array.isArray(patch)) {
+                let changed = false;
+                for (const [k, v] of Object.entries(patch)) {
+                    if (!ALLOWED_UI_PREF_KEYS.has(k)) continue;
+                    if (v === null || v === undefined) {
+                        if (Object.prototype.hasOwnProperty.call(state.uiPrefs, k)) {
+                            delete state.uiPrefs[k];
+                            changed = true;
+                        }
+                    } else if (typeof v === 'string' || typeof v === 'number' || typeof v === 'boolean') {
+                        const nextVal = String(v);
+                        if (state.uiPrefs[k] !== nextVal) {
+                            state.uiPrefs[k] = nextVal;
+                            changed = true;
+                        }
+                    }
+                }
+                if (changed) saveState(state);
+            }
+            return state.uiPrefs;
+        }
 
         // ---- Projects / Folders --------------------------------------------
         case 'projects':
@@ -9858,6 +10199,9 @@ async function handleRpc(method, params = {}) {
                 (max, x) => Math.max(max, Number.isInteger(x.serial_number) ? x.serial_number : 0),
                 0
             );
+            const normalizedProxyId = (incoming.proxy_id === '' || incoming.proxy_id === null || incoming.proxy_id === undefined)
+                ? null
+                : String(incoming.proxy_id).trim() || null;
             const record = {
                 id,
                 origin: 'local',
@@ -9874,10 +10218,10 @@ async function handleRpc(method, params = {}) {
                 tags: Array.isArray(incoming.tags) ? incoming.tags : (existing?.tags ?? []),
                 persona_id: preset.presetId,
                 fp_seed: Number(incoming.fp_seed) || existing?.fp_seed || seedFromId(id),
-                proxy_id: incoming.proxy_id ?? null,
+                proxy_id: normalizedProxyId,
                 allow_no_proxy: incoming.allow_no_proxy !== undefined
                     ? Boolean(incoming.allow_no_proxy)
-                    : (existing?.allow_no_proxy ?? !incoming.proxy_id),
+                    : (existing?.allow_no_proxy ?? !normalizedProxyId),
                 timezone: incoming.timezone ?? null,
                 languages: Array.isArray(incoming.languages) && incoming.languages.length ? incoming.languages : null,
                 overrides: incoming.overrides ?? existing?.overrides ?? {},
@@ -10112,6 +10456,19 @@ async function handleRpc(method, params = {}) {
             const launched = [];
             const failed = [];
             const concurrency = 4;
+            const proxyProbeInflight = new Map();
+            const dedupEnsureProxyGeo = (linkedProxy) => {
+                if (!linkedProxy) return Promise.resolve(null);
+                const key = linkedProxy.id || `${linkedProxy.kind}:${linkedProxy.host}:${linkedProxy.port}:${linkedProxy.username || ''}`;
+                let inflight = proxyProbeInflight.get(key);
+                if (!inflight) {
+                    inflight = ensureProxyExitGeoBeforeLaunch(linkedProxy, state).finally(() => {
+                        proxyProbeInflight.delete(key);
+                    });
+                    proxyProbeInflight.set(key, inflight);
+                }
+                return inflight;
+            };
             for (let i = 0; i < ids.length; i += concurrency) {
                 const batch = ids.slice(i, i + concurrency);
                 const results = await Promise.allSettled(
@@ -10125,7 +10482,7 @@ async function handleRpc(method, params = {}) {
                             throw new RpcError(409, `环境 #${p.serial_number || p.name} 已开启“禁止无代理直连”`, 'err.noProxy');
                         }
                         if (linkedProxy) {
-                            await ensureProxyExitGeoBeforeLaunch(linkedProxy, state);
+                            await dedupEnsureProxyGeo(linkedProxy);
                         }
                         const projectObj = p.project_id ? state.projects.find((x) => x.id === p.project_id) : null;
                         await launchLocalBrowserWindow(p, preset, linkedProxy, profilesDir, state.networkDefaults, projectObj?.name || '');
@@ -10509,9 +10866,16 @@ async function handleRpc(method, params = {}) {
         case 'antigravity.links': {
             const cliCandidates = [
                 process.env.ANTIGRAVITY_CLI,
-                path.join(getDefaultProfilesDirectory(), '../../cockpit-tools/scripts/antigravity-verify-cli.mjs'),
-                '/Volumes/hello/wj/cockpit-tools/scripts/antigravity-verify-cli.mjs'
+                path.join(getDefaultProfilesDirectory(), '../../cockpit-tools/scripts/antigravity-verify-cli.mjs')
             ].filter(Boolean);
+            if (!__dirname.includes('.app/Contents/Resources')) {
+                const devFallbackCli = '/Volumes/hello/wj/cockpit-tools/scripts/antigravity-verify-cli.mjs';
+                try {
+                    if (fs.existsSync(devFallbackCli)) cliCandidates.push(devFallbackCli);
+                } catch {
+                    // ignore missing dev path
+                }
+            }
             const cli = cliCandidates.find((candidate) => {
                 try {
                     return fs.existsSync(candidate);
@@ -10581,7 +10945,9 @@ async function handleRpc(method, params = {}) {
             profile.allow_no_proxy = false;
             saveState(state);
             try {
-                syncDiskProfileMetadata(profilesDir, profile, findPreset(profile.persona_id), profile.timezone || null, picked);
+                const preset = findPreset(profile.persona_id);
+                const geoLocale = resolveProfileGeoAndLocale(profile, preset, picked);
+                syncDiskProfileMetadata(profilesDir, profile, preset, geoLocale, picked);
             } catch (err) {
                 console.warn(`[Camoufox Studio] proxy metadata sync failed: ${String(err?.message || err).split('\n')[0]}`);
             }
@@ -10816,19 +11182,35 @@ app = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(pid)
 if app:
     app.activateWithOptions_(3)
 time.sleep(0.18)
-subprocess.run(["osascript", "-e", 'tell application "System Events" to keystroke "v" using command down'], check=False)
+res = subprocess.run(["osascript", "-e", 'tell application "System Events" to keystroke "v" using command down'], check=False, capture_output=True, text=True)
 time.sleep(0.35)
 if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text:
     pb.clearContents()
     pb.setString_forType_(prev, AppKit.NSPasteboardTypeString)
+if res.returncode != 0:
+    sys.stderr.write(res.stderr or f"osascript exited with code {res.returncode}\\n")
+    sys.exit(res.returncode)
 `;
                 const pyBin = fs.existsSync('/usr/bin/python3') ? '/usr/bin/python3' : '/opt/homebrew/bin/python3';
-                await new Promise((resolve, reject) => {
+                const pasteResult = await new Promise((resolve) => {
+                    let stderr = '';
                     const proc = spawn(pyBin, ['-c', pyPaste, String(targetPid)], { stdio: ['pipe', 'ignore', 'pipe'] });
-                    proc.on('error', reject);
-                    proc.on('close', () => resolve());
-                    proc.stdin.end(value);
+                    proc.stderr?.on('data', (chunk) => { stderr += String(chunk || ''); });
+                    proc.on('error', (err) => resolve({ ok: false, code: -1, error: err?.message || String(err) }));
+                    proc.on('close', (code) => resolve({
+                        ok: code === 0,
+                        code: code ?? -1,
+                        error: code === 0 ? null : (stderr.trim().split('\n')[0] || `autofill helper exited with code ${code}`)
+                    }));
+                    try {
+                        proc.stdin.end(value);
+                    } catch (err) {
+                        resolve({ ok: false, code: -1, error: err?.message || String(err) });
+                    }
                 });
+                if (!pasteResult.ok) {
+                    return { ok: false, field, error: pasteResult.error || 'Autofill failed' };
+                }
             }
             return { ok: true, field };
         }
@@ -10935,9 +11317,11 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
                             persona_id: chosen.presetId,
                             proxy_id: useProxyId,
                             allow_no_proxy: !useProxyId,
-                            timezone: tz,
-                            languages: langs,
-                            overrides: { ui_locale: langs[0] },
+                            // When autoGeo is true, keep timezone/languages/ui_locale unpinned (null/omitted)
+                            // so resolveProfileGeoAndLocale dynamically follows the proxy's live exit geo!
+                            timezone: autoGeo ? null : tz,
+                            languages: autoGeo ? null : langs,
+                            overrides: autoGeo ? {} : { ui_locale: langs[0] },
                             start_urls: defaultStartUrls,
                             tags,
                             notes: [countryCode ? `${countryCode}${geo?.city ? ` ${geo.city}` : ''}` : null, tz, totp ? '含 2FA 密钥' : null].filter(Boolean).join(' · ')
@@ -10981,25 +11365,63 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
             const incoming = params.proxy || {};
             const existing = incoming.id ? state.proxies.find((x) => x.id === incoming.id) : null;
             const id = existing ? existing.id : crypto.randomUUID();
+            const nextKind = normalizeProxyKind(incoming.kind || existing?.kind || 'http');
+            const nextHost = String(incoming.host || '').trim();
+            const nextPort = Number(incoming.port) || 0;
+            const nextUsername = incoming.username ?? null;
+            const nextPassword = incoming.password ?? null;
+            const endpointChanged = Boolean(
+                existing &&
+                !proxyEndpointMatches(
+                    { kind: nextKind, host: nextHost, port: nextPort, username: nextUsername, password: nextPassword },
+                    existing
+                )
+            );
+            const incomingHasFreshIp = Boolean(
+                incoming.last_ip &&
+                String(incoming.last_ip).trim() &&
+                String(incoming.last_ip).trim() !== String(existing?.last_ip || '').trim()
+            );
+            const clearStaleGeo = endpointChanged && !incomingHasFreshIp;
+            const ipChanged = Boolean(
+                existing &&
+                incomingHasFreshIp &&
+                String(incoming.last_ip).trim() !== String(existing.last_ip || '').trim()
+            );
             const record = {
                 id,
-                name: String(incoming.name || '').trim() || `${incoming.host}:${incoming.port}`,
-                kind: incoming.kind || existing?.kind || 'http',
-                host: String(incoming.host || '').trim(),
-                port: Number(incoming.port) || 0,
-                username: incoming.username ?? null,
-                password: incoming.password ?? null,
-                last_country: incoming.last_country ?? existing?.last_country ?? null,
-                last_ip: incoming.last_ip ?? existing?.last_ip ?? null,
-                last_timezone: incoming.last_timezone ?? existing?.last_timezone ?? null,
+                name: String(incoming.name || '').trim() || `${nextHost}:${nextPort}`,
+                kind: nextKind,
+                host: nextHost,
+                port: nextPort,
+                username: nextUsername,
+                password: nextPassword,
+                last_country: clearStaleGeo
+                    ? null
+                    : (incoming.last_country !== undefined ? incoming.last_country : (existing?.last_country ?? null)),
+                last_ip: clearStaleGeo
+                    ? null
+                    : (incoming.last_ip !== undefined ? incoming.last_ip : (existing?.last_ip ?? null)),
+                last_timezone: clearStaleGeo
+                    ? null
+                    : (incoming.last_timezone !== undefined ? incoming.last_timezone : (existing?.last_timezone ?? null)),
+                last_lat: (clearStaleGeo || ipChanged)
+                    ? (incoming.last_lat !== undefined ? incoming.last_lat : null)
+                    : (incoming.last_lat !== undefined ? incoming.last_lat : (existing?.last_lat ?? null)),
+                last_lon: (clearStaleGeo || ipChanged)
+                    ? (incoming.last_lon !== undefined ? incoming.last_lon : null)
+                    : (incoming.last_lon !== undefined ? incoming.last_lon : (existing?.last_lon ?? null)),
                 rotate_url: incoming.rotate_url ?? existing?.rotate_url ?? null,
                 checker_url: incoming.checker_url ?? existing?.checker_url ?? null
             };
             if (!record.host || !record.port) {
                 throw new RpcError(400, 'Proxy host and port are required.');
             }
-            if (existing) Object.assign(existing, record);
-            else state.proxies.unshift(record);
+            if (existing) {
+                Object.assign(existing, record);
+            } else {
+                state.proxies.unshift(record);
+            }
             syncProxiesTxt(state);
             appendAudit(state, existing ? 'proxy.update' : 'proxy.create', id, { display: `${record.kind}://${record.host}:${record.port}` });
             saveState(state);
@@ -11031,7 +11453,7 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
             lines.forEach((raw, idx) => {
                 const lineNum = idx + 1;
                 const trimmed = raw.trim();
-                if (!trimmed || trimmed.startsWith('#')) return;
+                if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) return;
                 const parsed = parseSingleProxyLine(trimmed);
                 if (!parsed) {
                     rejected.push({ line: lineNum, error: 'Unrecognized proxy format' });
@@ -11087,6 +11509,14 @@ if prev is not None and pb.stringForType_(AppKit.NSPasteboardTypeString) == text
             }
             try {
                 const resp = await fetch(px.rotate_url, { signal: AbortSignal.timeout(8000) });
+                if (resp.ok) {
+                    px.last_ip = null;
+                    px.last_country = null;
+                    px.last_timezone = null;
+                    px.last_lat = null;
+                    px.last_lon = null;
+                    saveState(state);
+                }
                 return { ok: resp.ok, status: resp.status, error: resp.ok ? undefined : `HTTP ${resp.status}` };
             } catch (err) {
                 return { ok: false, error: err.message, error_code: 'rotate_failed' };
@@ -12459,8 +12889,16 @@ async function performSuiteHotReload({ profiles = null, reason = 'manual', resta
     };
 }
 
+function shouldDisableAutoRestartWatcher(dirPath = __dirname, env = process.env) {
+    return (
+        env?.CAMOUFOX_DISABLE_AUTO_RESTART === '1' ||
+        env?.NODE_ENV === 'test' ||
+        String(dirPath || '').includes('.app/Contents/Resources')
+    );
+}
+
 function startBackendCodeAutoRestartWatcher() {
-    if (process.env.CAMOUFOX_DISABLE_AUTO_RESTART === '1' || process.env.NODE_ENV === 'test') return;
+    if (shouldDisableAutoRestartWatcher(__dirname, process.env)) return;
     let baseline = captureWatchedCodeSignatures();
     let checking = false;
 
@@ -12552,6 +12990,30 @@ server.on('error', (err) => {
     console.error(`[Camoufox Studio] HTTP server failed to bind ${HOST}:${PORT}: ${err?.message || err}`);
     process.exit(1);
 });
+
+export const __serverTestHooks = {
+    TIMEZONE_METRO_COORDINATES,
+    TZ_COUNTRY_MAP,
+    ISO2_TO_ISO3_COUNTRY,
+    ALLOWED_UI_PREF_KEYS,
+    hydrateBundledCamoufoxAssets,
+    discoverInstalledCamoufoxCandidates,
+    getLocalGeoipReader,
+    ensureProxyExitGeoBeforeLaunch,
+    resolveProfileGeoAndLocale,
+    buildProxyPrefsObject,
+    buildPreview,
+    parseSingleProxyLine,
+    buildCurlProxyConfigLines,
+    getProxyProbeProtocolOrder,
+    proxyEndpointMatches,
+    diagnoseProxyTarget,
+    shouldDisableAutoRestartWatcher,
+    handleRpc,
+    loadState,
+    saveState,
+    flushPendingStateSync
+};
 
 const isDirectEntry =
     Boolean(process.argv[1]) &&
