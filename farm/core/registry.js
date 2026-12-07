@@ -308,6 +308,47 @@ const EMAIL_MAGIC_LINK_SIGNUP = [
     }
 ];
 
+
+// ── 以下三个模板来自远端的 TP5 实测批次（lbank/weex/mexc/vultr/zoho/kucoin 用过）──
+// 与本地模板的差别：它们把「cookie 接受 / 同意勾选 / 可选密码」都显式写出，
+// 且 emailOtp 之后用 waitAny(['successMarker','emailCodeInput']) 收尾。
+
+const EMAIL_FIRST_THEN_OTP = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'click', to: 'cookieAccept', optional: true, timeout: 3000 },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'check', to: 'agreeCheckbox', optional: true },
+    { kind: 'captcha', optional: true },
+    { kind: 'click', to: 'submitButton' },
+    { kind: 'fill', to: 'passwordInput', value: '$password', optional: true, timeout: 10000 },
+    { kind: 'click', to: 'submitButton', optional: true, timeout: 5000 },
+    { kind: 'emailOtp', codeTo: 'emailCodeInput' },
+    { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 45000 }
+];
+
+const EMAIL_PASS_OTP = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'click', to: 'cookieAccept', optional: true, timeout: 3000 },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'fill', to: 'passwordInput', value: '$password' },
+    { kind: 'check', to: 'agreeCheckbox', optional: true },
+    { kind: 'captcha', optional: true },
+    { kind: 'click', to: 'submitButton' },
+    { kind: 'emailOtp', codeTo: 'emailCodeInput', optional: true },
+    { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 45000 }
+];
+
+const PASSWORDLESS_EMAIL_OTP = [
+    { kind: 'goto', url: '$signupUrl' },
+    { kind: 'click', to: 'cookieAccept', optional: true, timeout: 3000 },
+    { kind: 'click', to: 'emailOptionButton', optional: true, timeout: 5000 },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'captcha', optional: true },
+    { kind: 'click', to: 'submitButton' },
+    { kind: 'emailOtp', codeTo: 'emailCodeInput' },
+    { kind: 'waitAny', to: ['successMarker'], timeout: 45000 }
+];
+
 export const TARGETS = Object.freeze({
     // ───────────── AI 订阅号（当前需求最大） ─────────────
     chatgpt: def({
@@ -359,7 +400,13 @@ export const TARGETS = Object.freeze({
         signupUrl: 'https://www.mexc.com/register',
         phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'recaptcha-v2',
         limits: { perEnvPerDay: 2, perIpPerDay: 3, minIntervalMs: 8 * 60_000 },
-        flow: EMAIL_SIGNUP
+        // 远端 TP5 实测：邮箱框是 input#mx_sign_account_mixed_input（混合输入，不是 type=email）
+        selectors: {
+            emailInput: ['input#mx_sign_account_mixed_input', 'input[aria-label*="email" i]', 'input[type="email"]'],
+            continueButton: ['button[type="submit"]', 'button:has-text("Continue")'],
+            submitButton: ['button[type="submit"]', 'button:has-text("Continue")']
+        },
+        flow: EMAIL_FIRST_THEN_OTP
     }),
     gate: def({
         id: 'gate', label: 'Gate.io', sku: SKU.EXCHANGE, tier: 'tier2',
@@ -375,7 +422,8 @@ export const TARGETS = Object.freeze({
     }),
     lbank: def({
         id: 'lbank', label: 'LBank', sku: SKU.EXCHANGE, tier: 'tier2',
-        signupUrl: 'https://www.lbank.com/register',
+        // 远端 TP5 实测：/register 是 404 类入口，真正可用的是 /login?type=register
+        signupUrl: 'https://www.lbank.com/login?type=register',
         phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'none',
         limits: { perEnvPerDay: 3, perIpPerDay: 4, minIntervalMs: 5 * 60_000 },
         flow: EMAIL_SIGNUP
@@ -384,7 +432,13 @@ export const TARGETS = Object.freeze({
         id: 'weex', label: 'WEEX', sku: SKU.EXCHANGE, tier: 'tier2',
         signupUrl: 'https://www.weex.com/register',
         phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'cloudflare-turnstile',
-        flow: EMAIL_SIGNUP
+        // 远端 TP5 实测：邮箱框 name=username
+        selectors: {
+            emailInput: ['input[name="username"]', 'input[placeholder*="email" i]', 'input[type="email"]'],
+            continueButton: ['button:has-text("Sign up")', 'button[type="submit"]'],
+            submitButton: ['button:has-text("Sign up")', 'button[type="submit"]']
+        },
+        flow: EMAIL_FIRST_THEN_OTP
     }),
     okx: def({
         id: 'okx', label: 'OKX', sku: SKU.EXCHANGE, tier: 'tier1',
@@ -426,7 +480,8 @@ export const TARGETS = Object.freeze({
         // 密码框在点 Next 之后才渲染；且后续还有姓名/生日段（微软多段注册）。
         // 先用分步模板跑到密码段，再加后续段。
         selectors: {
-            emailInput: ['input[type="email"]', 'input[name="email"]'],
+            // 远端 TP5 实测：MEXC 的邮箱框是 input#mx_sign_account_mixed_input（混合输入，不是 type=email）
+            emailInput: ['input#mx_sign_account_mixed_input', 'input[aria-label*="email" i]', 'input[type="email"]', 'input[name="email"]'],
             passwordInput: ['input[type="password"]', 'input[name="passwd"]'],
             continueButton: ['button[type="submit"]'],
             submitButton: ['button[type="submit"]']
@@ -441,7 +496,9 @@ export const TARGETS = Object.freeze({
     }),
     zoho: def({
         id: 'zoho', label: 'Zoho Mail', sku: SKU.WEBMAIL, tier: 'standard',
-        signupUrl: 'https://accounts.zoho.com/signup',
+        // 远端 TP5 实测：通用账号页 accounts.zoho.com/signup 进不到邮箱注册表单，
+        // Zoho Mail 的入口是 www.zoho.com/mail/，进去后选 personal 计划再走表单
+        signupUrl: 'https://www.zoho.com/mail/',
         emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         flow: EMAIL_SIGNUP
     }),
@@ -482,7 +539,8 @@ export const TARGETS = Object.freeze({
     }),
     vultr: def({
         id: 'vultr', label: 'Vultr', sku: SKU.CLOUD, tier: 'standard',
-        signupUrl: 'https://my.vultr.com/signup/',
+        // 远端 TP5 实测：公开注册入口是 /register/（my.vultr.com 是登录后）
+        signupUrl: 'https://www.vultr.com/register/',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         flow: EMAIL_SIGNUP
     }),
@@ -537,7 +595,8 @@ export const TARGETS = Object.freeze({
         // 2026-12-06 trace 实测：首屏是「Continue with Google / Continue with email」二选一，
         // 通用 continueButton 池会误点 Google SSO；必须点 email 那条才出密码框。
         selectors: {
-            emailInput: ['input[type="email"]', 'input[name="email"]'],
+            // 远端 TP5 实测：WEEX 的邮箱框 name=username
+            emailInput: ['input[name="username"]', 'input[placeholder*="email" i]', 'input[type="email"]'],
             continueButton: ['button:has-text("Continue with email")', 'a:has-text("Continue with email")', '[role="button"]:has-text("Continue with email")'],
             passwordInput: ['input[type="password"]'],
             // 提交后 figma 发 6 位码；单框与分格两种渲染都覆盖
