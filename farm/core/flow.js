@@ -88,6 +88,13 @@ export class FlowRunner {
             fullName: identity.fullName,
             phone: '',
             code: '',
+            // identity 里已经有 dob / country（identity.js:128-140），但之前没暴露成模板变量，
+            // 导致生日页、国家选择这类步骤无法用 $birthYear 之类的占位符，只能硬编码。
+            birthYear: identity.dob?.year ?? '',
+            birthMonth: identity.dob?.month ?? '',
+            birthDay: identity.dob?.day ?? '',
+            dobISO: identity.dobISO || '',
+            country: identity.country || '',
             emailRequestedAt: 0,
             lastWaitAny: '',
             signupUrl: target.signupUrl
@@ -188,6 +195,26 @@ export class FlowRunner {
                     }).catch((e) => ({ err: String(e?.message || e).slice(0, 120) }));
                     this.log('[debugFill] ' + JSON.stringify(info));
                 }
+                return;
+            }
+            case 'select': {
+                // 原生 <select> 与自定义下拉是两类东西：这里只处理原生，
+                // 自定义下调用 clickIfPresent + click 组合去点选项，不复用本原语。
+                const found = await this.find(step.to, { timeout: step.timeout || 8000 });
+                if (!found) {
+                    if (step.optional) return;
+                    throw new FarmError(FAILURE.SELECTOR_MISS, `找不到下拉: ${step.to}`);
+                }
+                const value = String(this.render(step.value ?? ''));
+                try {
+                    await found.el.selectOption(value);
+                } catch (e) {
+                    // 原生 select 里没有该 value 时，退回按可见文本选
+                    await found.el.selectOption({ label: value }).catch(() => {
+                        throw new FarmError(FAILURE.SELECTOR_MISS, `下拉无可选项 "${value}": ${step.to}`, { cause: String(e?.message || e).slice(0, 120) });
+                    });
+                }
+                this.log(`[select] ${step.to} = ${value}`);
                 return;
             }
             case 'check': {
