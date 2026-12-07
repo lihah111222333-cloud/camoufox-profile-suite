@@ -145,6 +145,10 @@ export class FlowRunner {
 
     async step(step) {
         const kind = step.kind;
+        // 步骤追踪：失败时账本里要有「挂在哪一步」，否则只有 failureCode 没有落点。
+        // 2026-12-07 外部复核指出账本 step 字段一直是 null。
+        this.currentStep = `#${this.stepIndex ?? 0} ${kind}${step.to ? ':' + step.to : ''}`;
+        this.stepIndex = (this.stepIndex ?? 0) + 1;
         this.log?.(`step:${kind}`, { to: step.to });
         // 步间停顿：站点的人机评分会看「从打开到提交用了多久」。
         // 2026-12-07 实测：digitalocean 的 Friendly Captcha 在真人节奏下返回 {"action":"pass"}，
@@ -964,7 +968,13 @@ export class FlowRunner {
         return false;
     }
 
-    /** 取号 → 填号 → 等码 → 填码 */
+    /**
+     * 取号 → 填号 → 等码 → 填码
+     *
+     * 2026-12-07 外部复核指出：原实现没有 finally 释放，只要 waitCode 超时或
+     * 找不到验证码输入框就 throw，号码租约就永久挂在池里（号池泄漏）。
+     * 现在用 try/finally 保证「无论成败都 release」，并把成功与否作为 ok 传下去。
+     */
     async handleSms(step) {
         const sms = this.deps.sms;
         if (!sms?.acquire) throw new FarmError(FAILURE.SMS_UNAVAILABLE, '未注入 sms 适配器');
@@ -972,20 +982,29 @@ export class FlowRunner {
         if (!lease?.msisdn) throw new FarmError(FAILURE.SMS_UNAVAILABLE, '号码池未返回号码');
         this.vars.phone = lease.msisdn;
 
-        const found = await this.find(step.to, { timeout: 15000 });
-        if (!found) throw new FarmError(FAILURE.SELECTOR_MISS, `找不到手机号输入框: ${step.to}`);
-        await this.typeInto(found.el, this.vars.phone);
-        const submit = await this.find('submitButton', { timeout: 6000 });
-        if (submit) await this.clickEl(submit.el);
+        let ok = false;
+        try {
+            const found = await this.find(step.to, { timeout: 15000 });
+            if (!found) throw new FarmError(FAILURE.SELECTOR_MISS, `找不到手机号输入框: ${step.to}`);
+            await this.typeInto(found.el, this.vars.phone);
+            const submit = await this.find('submitButton', { timeout: 6000 });
+            if (submit) await this.clickEl(submit.el);
 
-        const code = await sms.waitCode({ lease, timeoutMs: step.timeout || 180000 });
-        if (!code) throw new FarmError(FAILURE.SMS_TIMEOUT, '未收到短信验证码');
-        this.vars.code = code;
+            const code = await sms.waitCode({ lease, timeoutMs: step.timeout || 180000 });
+            if (!code) throw new FarmError(FAILURE.SMS_TIMEOUT, '未收到短信验证码');
+            this.vars.code = code;
 
-        const codeEl = await this.find(step.codeTo || 'codeInput', { timeout: 20000 });
-        if (!codeEl) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到验证码输入框');
-        await this.typeInto(codeEl.el, code);
-        return lease;
+            const codeEl = await this.find(step.codeTo || 'codeInput', { timeout: 20000 });
+            if (!codeEl) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到验证码输入框');
+            await this.typeInto(codeEl.el, code);
+            ok = true;
+            return lease;
+        } finally {
+            // 号池纪律：拿过就必须还。失败的租约带 ok:false 让池子判死/回收
+            try { await sms.release?.(lease, { ok }); } catch (e) {
+                this.log(`[sms] release 失败（租约可能残留）: ${String(e?.message || e).slice(0, 80)}`);
+            }
+        }
     }
 
     /**

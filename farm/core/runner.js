@@ -212,6 +212,9 @@ async function runJob({ job, options, ledger, log }) {
         record.status = 'failed';
         record.failureCode = classifyError(err);
         record.error = String(err?.message || err).slice(0, 300);
+        // 落点是排查第一要素：只记 failureCode 不记「挂在哪一步」，事后只能靠时间猜。
+        // 2026-12-07 外部复核指出账本 step 字段一直是 null。
+        record.step = err?.step || runner?.currentStep || null;
         log?.(`[${profileId}] 失败 ${record.failureCode}: ${record.error}`);
         // 失败一律先释放租约（地址可复用），死亡判定交给 noteFailure 的门禁：
         // 单次收不到码只记账；只有「读信通道正常 + 原始来信 0 + 跨≥2 目标连续≥3 次」才判死。
