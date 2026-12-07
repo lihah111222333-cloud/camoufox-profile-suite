@@ -109,7 +109,7 @@ const EMAIL_STAGED_SIGNUP = [
     { kind: 'goto', url: '$signupUrl' },
     { kind: 'fill', to: 'emailInput', value: '$email' },
     // 必选推进步：用 click（内含等可点），不用 clickIfPresent —— 后者只留给可有可无的分流/清障
-    { kind: 'click', to: 'continueButton', timeout: 3000 },
+    { kind: 'click', to: 'continueButton', timeout: 8000 },
     // 2026-12-07 实测：spotify 点完 Next 会弹「We and our partners use cookies」同意层，
     // 遮挡后续渲染（dialogs-before 为空、after 出现且可见）。清障必须放在推进之后、等待下一步之前。
     // 弹层约 6 秒后才出现，预算给到 8 秒（轮询等待，不是一次扫描）
@@ -142,6 +142,16 @@ const EMAIL_STAGED_SIGNUP_WITH_OTP = [
     // 有的站点填完码自动提交，按钮可有可无
     { kind: 'click', to: 'verifyButton', optional: true, timeout: 5000 },
     { kind: 'waitVisible', ready: [{ key: 'successMarker' }], dismissOnStall: true, timeout: 45000 }
+];
+
+// magic-link 型：提交后站点只发「Verify your email address」链接，不发 6 位码。
+// 2026-12-07 实测 figma 属于这一类（邮件 subject=Verify your email address，正文无数字码），
+// 走 emailOtp 会一直等到超时且看不出原因。
+const EMAIL_MAGIC_LINK_SIGNUP = [
+    ...EMAIL_STAGED_SIGNUP.slice(0, 8),
+    { kind: 'click', to: 'submitButton', requestsEmail: true },
+    { kind: 'emailLink', linkMatch: 'figma\\.com', timeout: 180000, gotoTimeout: 60000 },
+    { kind: 'waitVisible', ready: [{ key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
 ];
 
 export const TARGETS = Object.freeze({
@@ -307,7 +317,9 @@ export const TARGETS = Object.freeze({
             verifyButton: ['button:has-text("Verify")', 'button:has-text("Continue")', 'button[type="submit"]'],
             successMarker: ['a[href="/files"]', '[data-testid="profile-button"]', '[aria-label*="account" i]']
         },
-        flow: EMAIL_STAGED_SIGNUP_WITH_OTP
+        flow: EMAIL_MAGIC_LINK_SIGNUP,
+        // 验证链接的域名约束：只认 figma 自己发的，避免把邮件里的跟踪/退订链接当验证链接打开
+        linkMatch: 'figma\\.com'
     }),
     canva: def({
         id: 'canva', label: 'Canva', sku: SKU.SAAS, tier: 'standard',

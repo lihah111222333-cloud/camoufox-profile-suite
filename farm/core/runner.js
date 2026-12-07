@@ -101,8 +101,18 @@ async function runJob({ job, options, ledger, log }) {
         log?.(`[${profileId}] 启动 Camoufox 环境 (${job.country})`);
         manager = await createAndStartProfile(profileId, pickProxy(options.proxyPool, job.seq), {
             os: env.os,
-            geoip: true,
-            humanize: true
+            // 关掉 geoip 推断：本机出口经代理常常不在目标国（实测 US 单实际出口日本），
+            // Camoufox 会据此把语言设成日文，页面返回「メールアドレスで続行」，
+            // 英文选择器全部失配，最终报成「按钮不可点」。语言/时区一律由目标国别显式给定。
+            geoip: false,
+            locale: env.locale,
+            timezoneId: env.timezone,
+            // camoufox 自带的 humanize 层不走原生 Playwright 事件链：它把 page/element 包成
+            // Actions，click 在 measure→here 处抛 "(intermediate value) is not iterable"，
+            // 异常被上游 catch 吞掉后降级成"直接写值"，受控组件（React）收不到 onChange，
+            // 表现为「值写对了但按钮一直 disabled」。实测：humanize=false 时按钮 enabled。
+            // 人工节奏改由 flow.typeInto → human-behavior.humanType 承担（原生 ElementHandle.type）。
+            humanize: false
         });
 
         const page = await manager.getPage();

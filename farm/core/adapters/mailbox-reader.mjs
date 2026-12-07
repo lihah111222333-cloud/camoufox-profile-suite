@@ -97,6 +97,56 @@ export function createWorkerMailboxReader({ baseUrl, secret, pollMs = DEFAULT_PO
             return items.map((it) => msgId(address, it));
         },
 
+        /**
+         * magic-link 型取信：figma 实测只发「Verify your email address」链接，不发 6 位码。
+         * 命中条件是「邮件里出现匹配的链接」而不是「出现验证码」。
+         */
+        async readLink({ address, sinceTs, linkMatch = null, excludeIds = [], fromMatch = null, timeoutMs } = {}) {
+            const since = Number(sinceTs) || 0;
+            const budget = Number(timeoutMs);
+            const deadline = Date.now() + (Number.isFinite(budget) && budget >= 0 ? budget : DEFAULT_TIMEOUT_MS);
+            const seen = new Set((excludeIds || []).map(String));
+            const re = linkMatch instanceof RegExp ? linkMatch : (linkMatch ? new RegExp(linkMatch, 'i') : null);
+            let rawMailCount = 0;
+
+            for (;;) {
+                const body = await query({ address, sinceTs: since });
+                const items = Array.isArray(body?.items) ? body.items : [];
+                rawMailCount = items.length;
+                const fresh = items
+                    .filter((it) => !seen.has(msgId(address, it)))
+                    .filter((it) => !fromMatch || fromMatch.test(String(it?.from || '')))
+                    .sort((a, b) => Number(b?.ts || 0) - Number(a?.ts || 0));
+
+                for (const item of fresh) {
+                    const links = Array.isArray(item?.links) ? item.links : [];
+                    const link = re ? links.find((u) => re.test(u)) : links[0];
+                    if (link) {
+                        log(`[mailbox] ${address} 命中链接 ${link.slice(0, 90)}（subject=${item?.subject || ''}）`);
+                        return {
+                            link: String(link).replace(/&amp;/g, '&'),
+                            links,
+                            messageId: msgId(address, item),
+                            receivedAt: Number(item?.ts || Date.now()),
+                            subject: item?.subject || '',
+                            from: item?.from || '',
+                        };
+                    }
+                }
+
+                if (Date.now() >= deadline) {
+                    log(`[mailbox] ${address} 超时未取到链接（since=${since} 原始来信=${rawMailCount} 去重后=${fresh.length}）`);
+                    const anyLinks = fresh.flatMap((it) => (Array.isArray(it?.links) ? it.links : []));
+                    return {
+                        link: null,
+                        reason: rawMailCount > 0 ? 'LINK_MISS' : 'MAILBOX_EMPTY',
+                        evidence: { readerStatus: 200, rawMailCount, excluded: seen.size, linkCount: anyLinks.length },
+                    };
+                }
+                await new Promise((r) => setTimeout(r, pollMs));
+            }
+        },
+
         /** flow 的 emailOtp 契约：({address, sinceTs, matcher, excludeIds, timeoutMs}) → 命中对象 | {code:null,...} */
         async readMailbox({ address, sinceTs, matcher = null, excludeIds = [], fromMatch = null, timeoutMs } = {}) {
             const since = Number(sinceTs) || 0;

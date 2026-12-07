@@ -3,7 +3,7 @@
 // 用例来自 2026-12-07 真实收信事故：旧解析把 from 域名 800890 当成验证码，
 // 真实验证码 123321（正文 base64 段）被漏掉。修复后必须两个断言都过。
 
-import { extractMail, rankCodes, codesFromText, decodeRfc2047, htmlToText } from './mcbql3-mail-worker.js';
+import { extractMail, rankCodes, codesFromText, decodeRfc2047, htmlToText, extractLinks } from './mcbql3-mail-worker.js';
 
 const CRLF = '\r\n';
 const lines = [
@@ -34,7 +34,7 @@ const lines = [
   '\tcharset="utf-8"',
   'Content-Transfer-Encoding: base64',
   '',
-  'PGRpdj7kuJzmlrnotK3otK3kuK3lv4M8L2Rpdj4=',   // <div>东方购购中心</div>
+  'PGRpdj7kuJzmlrnotK3otK3kuK3lv4M8L2Rpdj48YSBocmVmPSJodHRwczovL3d3dy5maWdtYS5jb20vdmVyaWZ5P3Rva2VuPWFiYyZhbXA7eD0xIj5WZXJpZnk8L2E+',   // div + a[href=https://www.figma.com/verify?token=abc&amp;x=1]
   '------=_NextPart_6B161FA9_33666280_5419EE36--',
   '',
 ];
@@ -42,6 +42,7 @@ const raw = lines.join(CRLF);
 
 const mail = extractMail(raw);
 const codes = rankCodes(mail);
+const links = extractLinks(mail);
 
 const results = [];
 function check(name, cond, detail) {
@@ -54,6 +55,8 @@ check('codes 只有真码一个', codes.length === 1, JSON.stringify(codes));
 check('subject RFC2047 解码为 哈哈', mail.subject === '哈哈', JSON.stringify(mail.subject));
 check('plain 段 base64 已解码', mail.plainText.includes('123321'), JSON.stringify(mail.plainText.slice(0, 40)));
 check('html 段去标签后含中文', mail.htmlText.includes('东方购购中心'), JSON.stringify(mail.htmlText.slice(0, 60)));
+check('从原文 href 提取链接并解码 &amp;', links.some((u) => u === 'https://www.figma.com/verify?token=abc&x=1'), JSON.stringify(links));
+check('链接不混入去标签后的正文', !mail.htmlText.includes('figma.com'), JSON.stringify(mail.htmlText.slice(0, 80)));
 
 // 上下文加权用例：码放标题时，标题里的码要压过正文里的无关 6 位数字
 check('标题带关键词的码优先于正文无关数字',

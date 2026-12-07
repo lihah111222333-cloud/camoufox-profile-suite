@@ -125,6 +125,9 @@ export class FlowRunner {
             case 'goto': {
                 const url = this.render(step.url || this.target.signupUrl);
                 await this.page.goto(url, { waitUntil: 'domcontentloaded', timeout: step.timeout || 60000 });
+                // 单页应用在 domcontentloaded 之后才挂载框架；此时把值写进 DOM 不会同步到受控组件，
+                // 表现为「值写对了但按钮一直 disabled」。这里等一次网络空闲作为挂载信号，超时不阻断。
+                await this.page.waitForLoadState('networkidle', { timeout: step.networkIdleTimeout || 15000 }).catch(() => {});
                 return;
             }
             case 'fill': {
@@ -135,6 +138,38 @@ export class FlowRunner {
                 }
                 const text = this.render(step.value);
                 await this.typeInto(found.el, text);
+                // 回读校验：humanize 逐字输入偶发丢字，丢掉一个字符会让「继续」按钮永远 disabled，
+                // 而报错停在下一步的 ELEMENT_DISABLED（受害步骤不是元凶）。回读不符就整段重写。
+                const actual = await found.el.inputValue().catch(() => null);
+                const mismatch = actual !== null && actual !== text;
+                // humanize 键盘输入只保证「DOM 值对」；受控组件里框架 state 可能没跟上，
+                // 于是值看着对、按钮却一直 disabled。再同步一次（幂等）。
+                // 只在真的丢字时才重写重同步；无条件重写会多派发一轮事件，干扰站点自己的校验时序
+                const synced = mismatch ? await this.setInputValue(found.el, text) : actual;
+                if (mismatch) this.log(`[fill] ${step.to} 回读不符（期望 "${text}" 实际 "${actual}"），已重写并重同步`);
+                else if (synced !== null && synced !== text) this.log(`[fill] ${step.to} 重同步后回读异常: "${synced}"`);
+                if (process.env.FARM_DEBUG_FILL) {
+                    const info = await this.page.evaluate(() => {
+                        const inputs = [...document.querySelectorAll('input')].map((el, i) => ({
+                            i, type: el.type, value: el.value,
+                            visible: !!(el.offsetWidth || el.offsetHeight),
+                            name: el.name, id: el.id,
+                        })).filter((x) => x.type === 'email');
+                        const allBtns = [...document.querySelectorAll('button,a,[role="button"]')]
+                            .map((b) => (b.innerText || '').trim().replace(/s+/g, ' ').slice(0, 32))
+                            .filter(Boolean);
+                        return {
+                            url: location.href,
+                            readyState: document.readyState,
+                            buttonCount: document.querySelectorAll('button').length,
+                            inputs,
+                            allBtns: allBtns.slice(0, 10),
+                            frames: window.frames.length,
+                            bodyHead: (document.body.innerText || '').replace(/s+/g, ' ').slice(0, 220),
+                        };
+                    }).catch((e) => ({ err: String(e?.message || e).slice(0, 120) }));
+                    this.log('[debugFill] ' + JSON.stringify(info));
+                }
                 return;
             }
             case 'check': {
@@ -212,6 +247,8 @@ export class FlowRunner {
                 return this.handleSms(step);
             case 'emailOtp':
                 return this.handleEmailOtp(step);
+            case 'emailLink':
+                return this.handleEmailLink(step);
             case 'delegate': {
                 const fn = this.deps.handlers?.[step.handler];
                 if (!fn) throw new FarmError(FAILURE.UNKNOWN, `缺少 delegate handler: ${step.handler}`);
@@ -232,12 +269,36 @@ export class FlowRunner {
 
     async typeInto(el, text) {
         const human = this.deps.human;
-        if (human?.humanType) {
+        // FARM_PLAIN_TYPE=1 直接走原生键入，用于二分定位「拟人输入 vs 页面逻辑」的问题
+        if (!process.env.FARM_PLAIN_TYPE && human?.humanType) {
             try { await human.humanType(this.page, el, text, { minDelay: 45, maxDelay: 140 }); return; }
             catch { /* 退回原生 */ }
         }
-        try { await el.fill(text); }
-        catch { await el.type(text, { delay: 60 }); }
+        // ElementHandle 上没有 fill()（那是 Locator 的方法），只能 type 或自己写值
+        try { await el.type(text, { delay: 60 }); }
+        catch { await this.setInputValue(el, text); }
+    }
+
+    /**
+     * 绕过受控组件拦截地写值并派发原生 input/change。
+     * 为什么不用 el.fill()：ElementHandle 没有这个方法，调用即抛；包在 catch 里等于「以为执行了、其实没执行」。
+     * 用原型上的 value setter 写，React 的 onChange 才能收到。
+     */
+    async setInputValue(el, text) {
+        const out = await el.evaluate((node, v) => {
+            const proto = node.tagName === 'TEXTAREA' ? HTMLTextAreaElement : HTMLInputElement;
+            const desc = Object.getOwnPropertyDescriptor(proto.prototype, 'value');
+            if (desc?.set) desc.set.call(node, v); else node.value = v;
+            node.dispatchEvent(new Event('input', { bubbles: true }));
+            node.dispatchEvent(new Event('change', { bubbles: true }));
+            // 不要 blur：实测 figma 在输入框失焦时会提交邮箱并切换视图，
+            // 把「Continue with email」按钮整块移走，下一步就只能报「元素不存在」。
+            return node.value;
+        }, text).catch((e) => {
+            this.log(`[fill] 写值失败: ${e?.message || e}`);
+            return null;
+        });
+        return out;
     }
 
     async clickEl(el) {
@@ -407,6 +468,7 @@ export class FlowRunner {
         const keys = Array.isArray(key) ? key : [key];
         const deadline = Date.now() + budgetMs;
         let lastDisabled = false;
+        let sawAny = false;
         while (Date.now() < deadline) {
             for (const k of keys) {
                 let cands = [];
@@ -416,6 +478,7 @@ export class FlowRunner {
                         const loc = this.page.locator(sel).first();
                         if ((await loc.count()) === 0) continue;
                         if (!(await loc.isVisible().catch(() => false))) continue;
+                        sawAny = true;
                         const state = await loc.evaluate((el) => ({
                             disabled: el.disabled === true,
                             ariaDisabled: el.getAttribute('aria-disabled') === 'true'
@@ -427,8 +490,36 @@ export class FlowRunner {
             }
             await this.page.waitForTimeout(200);
         }
+        if (process.env.FARM_DEBUG_FILL) {
+            const dump = [];
+            for (const k of keys) {
+                let cands = [];
+                try { cands = this.resolve(k); } catch { continue; }
+                for (const sel of cands) {
+                    try {
+                        const loc = this.page.locator(sel).first();
+                        if ((await loc.count()) === 0) { dump.push({ sel, count: 0 }); continue; }
+                        const info = await loc.evaluate((el) => ({
+                            tag: el.tagName,
+                            disabled: el.disabled === true,
+                            aria: el.getAttribute('aria-disabled'),
+                            html: String(el.outerHTML).slice(0, 200),
+                            parent: String(el.parentElement?.outerHTML || '').slice(0, 260),
+                        })).catch(() => null);
+                        dump.push({ sel, visible: await loc.isVisible().catch(() => false), info });
+                    } catch { dump.push({ sel, err: true }); }
+                }
+            }
+            this.log('[debugClick] ' + JSON.stringify(dump));
+        }
+        // 区分「一直没出现」与「出现但 disabled」：混在一起会把「按钮被站点移走」
+        // 误报成「按钮不可点」，排查方向直接跑偏（2026-12-07 实测踩过）。
+        if (!sawAny) {
+            throw new FarmError(FAILURE.SELECTOR_MISS,
+                `等待出现超时: ${keys.join(',')}（${budgetMs}ms 内未找到可见元素）`, { lastDisabled });
+        }
         throw new FarmError(FAILURE.ELEMENT_DISABLED,
-            `元素存在但不可点: ${keys.join(',')}`, { lastDisabled });
+            `元素存在但不可点: ${keys.join(',')}（等待 ${budgetMs}ms）`, { lastDisabled });
     }
 
     /** 环境清障：Cookie 横幅/地区提示，最多点 maxClicks 次，任何异常都不阻断 */
@@ -508,6 +599,38 @@ export class FlowRunner {
         if (!codeEl) throw new FarmError(FAILURE.SELECTOR_MISS, '找不到验证码输入框');
         await this.typeInto(codeEl.el, code);
         return lease;
+    }
+
+    /**
+     * magic-link 验证：从邮件里取验证链接并在当前浏览器上下文打开。
+     * figma 实测只发「Verify your email address」链接（不含 6 位码），走 emailOtp 会一直等空。
+     */
+    async handleEmailLink(step) {
+        const mailbox = this.deps.mailbox;
+        if (!mailbox?.readLink) throw new FarmError(FAILURE.EMAIL_CODE_REQUIRED, '未注入 mailbox.readLink');
+        const skew = Number(step.clockSkewMs ?? 10000);
+        const sinceTs = Number(
+            step.since
+            || (this.vars.emailRequestedAt ? this.vars.emailRequestedAt - skew : Date.now() - (step.lookbackMs || 15 * 60 * 1000))
+        );
+        const res = await mailbox.readLink({
+            address: this.vars.email,
+            sinceTs,
+            linkMatch: step.linkMatch || this.target.linkMatch || null,
+            excludeIds: this.vars.emailSeenIds || [],
+            timeoutMs: step.timeout || 180000,
+        });
+        if (!res?.link) {
+            const err = new FarmError(FAILURE.EMAIL_CODE_REQUIRED, `邮箱未收到验证链接（${res?.reason || 'unknown'}）`);
+            err.evidence = res?.evidence || null;
+            err.reason = res?.reason || 'unknown';
+            throw err;
+        }
+        this.vars.emailLink = res.link;
+        this.log(`[emailLink] 打开 ${res.link.slice(0, 110)}`);
+        await this.page.goto(res.link, { waitUntil: 'domcontentloaded', timeout: step.gotoTimeout || 60000 });
+        await this.page.waitForLoadState('networkidle', { timeout: 15000 }).catch(() => {});
+        return res.link;
     }
 
     /** 从邮箱读验证码 */

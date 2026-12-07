@@ -146,6 +146,21 @@ export function createMailboxPool({ dbPath, readMailbox, reader = null, leaseTtl
             return snapshotFn({ address, limit });
         },
 
+        /** magic-link 取信：透传给 reader（figma 这类只发验证链接的站点用） */
+        async readLink(opts = {}) {
+            if (typeof source?.readLink !== 'function') {
+                const err = new Error('取信通道没有 readLink 能力（magic-link 站点无法处理）');
+                err.code = 'MAILBOX_READER_MISSING';
+                throw err;
+            }
+            const res = await source.readLink(opts);
+            if (res?.link) {
+                db.prepare('UPDATE mailbox SET last_verified_at = ?, fail_streak = 0, fail_targets = ? WHERE email = ?')
+                    .run(now(), '[]', String(opts.address || '').toLowerCase());
+            }
+            return res;
+        },
+
         /** 读验证码：sinceTs 必给；excludeIds 排除发码前已存在的旧信 */
         async readCode({ address, sinceTs, matcher = null, excludeIds = [], fromMatch = null, timeoutMs = 120000 } = {}) {
             if (!readMailbox) {

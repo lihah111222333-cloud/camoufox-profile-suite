@@ -148,7 +148,24 @@ function extractMail(raw) {
     subject: decodeRfc2047(headerValue(header, 'subject')),
     plainText: out.plain.join('\n'),
     htmlText: out.html.map(htmlToText).join('\n'),
+    rawHtml: out.html.join('\n'),
   };
+}
+
+/**
+ * 提取邮件里的链接。magic-link 型站点（figma 实测：只发「Verify your email address」链接，
+ * 根本不发 6 位码）必须靠这个，光提数字永远取不到。
+ */
+function extractLinks({ rawHtml, plainText }) {
+  const out = [];
+  const push = (u) => {
+    const s = String(u || '').replace(/&amp;/g, '&').trim();
+    if (!/^https?:\/\//i.test(s)) return;
+    if (!out.includes(s)) out.push(s);
+  };
+  for (const m of String(rawHtml || '').matchAll(/href\s*=\s*["']([^"']+)["']/gi)) push(m[1]);
+  for (const m of String(plainText || '').matchAll(/https?:\/\/[^\s<>"')]+/g)) push(m[0]);
+  return out.slice(0, 40);
 }
 
 const ADDR_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g;
@@ -240,7 +257,7 @@ function rankCodesDetailed(mail) {
 export {
   b64ToText, decodeQuotedPrintable, decodeRfc2047,
   splitHeaders, headerValue, htmlToText, extractMail, codesFromText,
-  rankCodes, rankCodesDetailed, contextScore, scoreCandidate,
+  rankCodes, rankCodesDetailed, contextScore, scoreCandidate, extractLinks,
 };
 
 export default {
@@ -255,6 +272,7 @@ export default {
       const codes = codeDetails.map((r) => r.code);
       const ts = Date.now();
 
+      const links = extractLinks(mail);
       const record = {
         ts,
         to,
@@ -262,6 +280,7 @@ export default {
         subject,
         codes,
         codeDetails,
+        links,
         plain: mail.plainText.slice(0, 6000),
         html: mail.htmlText.slice(0, 6000),
         text: (mail.plainText + '\n' + mail.htmlText).trim().slice(0, 8000),
