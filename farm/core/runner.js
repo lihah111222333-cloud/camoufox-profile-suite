@@ -90,6 +90,8 @@ async function runJob({ job, options, ledger, log }) {
         }
     }
 
+    // runner 要在 catch 里用（记录失败落点），所以声明必须在 try 之外
+    let runner = null;
     const record = {
         profileId, targetId: target.id, sku: target.sku, country: job.country,
         email: identity.email, status: 'pending', failureCode: null, step: null, ms: 0
@@ -156,7 +158,10 @@ async function runJob({ job, options, ledger, log }) {
                 }, { profile: manager });
             }
         };
-        const runner = new FlowRunner({
+        // 这行原本是 try 内的 const，catch 引用它会抛 ReferenceError，
+        // 把真实失败原因盖成「调度异常: runner is not defined」（2026-12-07 实测踩到，
+        // 一单被误报成 UNKNOWN）。现由外层 let 承载，catch 里仍能读 currentStep。
+        runner = new FlowRunner({
             page, target, env, identity,
             deps: {
                 sms: options.sms,

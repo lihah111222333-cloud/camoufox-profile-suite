@@ -587,6 +587,36 @@ export class FlowRunner {
         return Boolean(inline);
     }
 
+    /**
+     * 从挑战 frame 里读九宫格指令（"Select all images with ..."）。
+     * reCAPTCHA 的文案挂点在不同版本会变，按「先精准后兜底」多层取：
+     *   strong / .rc-imageselect-desc-no-canonical / .rc-imageselect-desc / 整段 body 首行
+     * 拿到后去掉前缀短语，只留目标短语喂给模型。
+     */
+    async readGridInstruction(frame) {
+        const raw = await frame.evaluate(() => {
+            const pick = (sel) => {
+                const el = document.querySelector(sel);
+                return el ? (el.innerText || el.textContent || '').trim() : '';
+            };
+            return pick('.rc-imageselect-desc-no-canonical strong')
+                || pick('.rc-imageselect-desc strong')
+                || pick('#rc-imageselect .rc-imageselect-desc-no-canonical')
+                || pick('#rc-imageselect .rc-imageselect-desc')
+                || pick('.rc-imageselect-instructions')
+                || (document.body ? (document.body.innerText || '').split('\n').map((s) => s.trim()).filter(Boolean).slice(0, 3).join(' | ') : '');
+        }).catch(() => '');
+        if (!raw) return null;
+        // 去掉「Select all images with / Click verify once there are none left」这类框架话术
+        const cleaned = String(raw)
+            .replace(/select all (images|squares|tiles) (with|that)\s*/i, '')
+            .replace(/click verify once there are none left\.?/i, '')
+            .replace(/if there are none, click skip\.?/i, '')
+            .replace(/\s+/g, ' ')
+            .trim();
+        return cleaned.length >= 3 ? cleaned : null;
+    }
+
     /** 找出承载挑战的那个 iframe（Arkose/Turnstile/reCAPTCHA 都在 iframe 里，主文档里点不到） */
     async findCaptchaFrame() {
         const re = /arkose|funcaptcha|challenge|enforcement|recaptcha|hcaptcha|turnstile|captcha/i;
@@ -702,7 +732,18 @@ export class FlowRunner {
             const cells = await sliceGrid(this.page, cellsBox, { rows: 3, cols: 3 });
             if (cells.length !== 9) { this.log(`[vision] 切图不足 9 格（${cells.length}），转人工`); return false; }
 
-            const target = step?.gridTarget || this.target.gridTarget || 'the object shown in the instruction';
+            // 九宫格必须先读出「要找什么」。reCAPTCHA 的指令文案在挑战 iframe 内
+            // （#rc-imageselect .rc-imageselect-desc / strong），不读它就只能拿一句
+            // 'the object shown in the instruction' 去问模型 —— 模型当然答不准。
+            // 这是「先确认输入存在，再谈识别能力」在九宫格上的具体落点。
+            const frame = await this.findCaptchaFrame();
+            const instruction = frame ? await this.readGridInstruction(frame) : null;
+            const target = step?.gridTarget || instruction || this.target.gridTarget || '';
+            if (!target) {
+                this.log('[vision] 读不到九宫格指令文案，无法确定目标，转人工');
+                return false;
+            }
+            this.log(`[vision] 九宫格目标: "${target}"`);
             const r = await vision.classifyGrid({ cells, target, votes: Number(step?.gridVotes || 2) });
             if (!r.ok || r.picked.length === 0) {
                 this.log(`[vision] 九宫格未选出目标格（${r.reason}），转人工`);
