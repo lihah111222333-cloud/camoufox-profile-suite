@@ -87,6 +87,86 @@ function persistDiskHostGpuCache(cacheFilePath) {
 
 let cachedDisplayEntry = null;
 
+function resolveFallbackLaunchPath(execStr, env = {}) {
+    const candidates = [];
+    const envObj = env && typeof env === 'object' ? env : {};
+    for (const raw of [
+        envObj.CAMOUFOX_EXECUTABLE_PATH,
+        envObj.CAMOUFOX_BINARY,
+        process.env.CAMOUFOX_EXECUTABLE_PATH,
+        process.env.CAMOUFOX_BINARY
+    ]) {
+        const val = typeof raw === 'string' ? raw.trim() : '';
+        if (val) candidates.push(val);
+    }
+    if (execStr) {
+        const match = execStr.match(/^(.*)\/Browser-[^/]+\.app\/Contents\/MacOS\/camoufox$/i);
+        if (match && match[1]) {
+            candidates.push(path.join(match[1], 'Camoufox.app', 'Contents', 'MacOS', 'camoufox'));
+        }
+    }
+    for (const cand of candidates) {
+        if (!/\/Browser-[^/]+\.app\/Contents\/MacOS\/camoufox$/i.test(cand)) {
+            return cand;
+        }
+    }
+    return '';
+}
+
+function readVersionFromAdjacentFiles(execPath) {
+    if (!execPath || typeof execPath !== 'string') return '';
+    try {
+        const resolved = path.resolve(execPath);
+        const dir = path.dirname(resolved);
+        const versionJsonCandidates = [];
+        const appIniCandidates = [];
+
+        if (path.basename(dir) === 'MacOS') {
+            const contentsDir = path.dirname(dir); // .../Camoufox.app/Contents
+            const appDir = path.dirname(contentsDir); // .../Camoufox.app
+            const parentDir = path.dirname(appDir); // .../<installDir>
+            versionJsonCandidates.push(
+                path.join(parentDir, 'version.json'),
+                path.join(appDir, 'version.json'),
+                path.join(contentsDir, 'Resources', 'version.json')
+            );
+            appIniCandidates.push(path.join(contentsDir, 'Resources', 'application.ini'));
+        }
+        versionJsonCandidates.push(path.join(dir, 'version.json'), path.join(path.dirname(dir), 'version.json'));
+        appIniCandidates.push(path.join(dir, 'application.ini'));
+
+        for (const verFile of versionJsonCandidates) {
+            if (!fs.existsSync(verFile)) continue;
+            try {
+                const data = JSON.parse(fs.readFileSync(verFile, 'utf8'));
+                const build = data?.release ?? data?.tag ?? data?.build;
+                const version = data?.version;
+                if (version && build) return `${String(version).trim()}-${String(build).trim()}`;
+                if (version) return String(version).trim();
+                if (build) return String(build).trim();
+            } catch {
+                // try next candidate
+            }
+        }
+
+        for (const iniFile of appIniCandidates) {
+            if (!fs.existsSync(iniFile)) continue;
+            try {
+                const raw = fs.readFileSync(iniFile, 'utf8');
+                const m = raw.match(/^Version=([^\r\n]+)/m);
+                if (m && m[1] && m[1].trim()) {
+                    return m[1].trim();
+                }
+            } catch {
+                // try next candidate
+            }
+        }
+    } catch {
+        // ignore
+    }
+    return '';
+}
+
 function patchCamoufoxUtilsDeps(utilsMod, stateDirHint = null) {
     const deps = utilsMod?.utilsDeps;
     if (!deps) return false;
@@ -126,17 +206,27 @@ function patchCamoufoxUtilsDeps(utilsMod, stateDirHint = null) {
         loadDiskHostGpuCacheOnce(cacheFilePath);
 
         let defaultLaunchPath = '';
-        let verStr = 'unknown';
+        let verStr = '';
         try {
             defaultLaunchPath = String(deps.launchPath?.() || '');
         } catch {}
+        if (!defaultLaunchPath) {
+            defaultLaunchPath = resolveFallbackLaunchPath(String(executablePath || ''), env);
+        }
         try {
-            verStr = String(deps.installedVerStr?.() || 'unknown');
+            verStr = String(deps.installedVerStr?.() || '');
         } catch {}
 
         const execStr = String(executablePath || defaultLaunchPath || '');
         const isProfileDockClone = /\/Browser-[^/]+\.app\/Contents\/MacOS\/camoufox$/i.test(execStr);
         const canonicalExecKey = isProfileDockClone && defaultLaunchPath ? defaultLaunchPath : execStr;
+
+        if (!verStr || verStr === 'unknown') {
+            verStr =
+                readVersionFromAdjacentFiles(canonicalExecKey) ||
+                readVersionFromAdjacentFiles(execStr) ||
+                'unknown';
+        }
 
         const sourceEnv = env && typeof env === 'object' ? env : process.env;
         const displayEnv = DISPLAY_ENV_KEYS

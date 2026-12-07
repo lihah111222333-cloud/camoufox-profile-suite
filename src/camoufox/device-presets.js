@@ -316,10 +316,10 @@ export const LOCALE_FALLBACK_CHAINS = Object.freeze([
     Object.freeze(['de-AT', 'de-DE', 'de', 'en-US', 'en']),
     Object.freeze(['de-CH', 'de-DE', 'de', 'en-US', 'en']),
     Object.freeze(['el-GR', 'el']),
+    Object.freeze(['en-US', 'en']),
     Object.freeze(['en-GB', 'en-US', 'en']),
     Object.freeze(['en-AU', 'en-GB', 'en-US', 'en']),
     Object.freeze(['en-CA', 'en-US', 'en']),
-    Object.freeze(['en-US', 'en']),
     Object.freeze(['es-ES', 'es']),
     Object.freeze(['es-MX', 'es-419', 'es', 'en-US', 'en']),
     Object.freeze(['es-AR', 'es-419', 'es']),
@@ -327,7 +327,7 @@ export const LOCALE_FALLBACK_CHAINS = Object.freeze([
     Object.freeze(['et-EE', 'et', 'en-US', 'en']),
     Object.freeze(['fa', 'en-US', 'en']),
     Object.freeze(['fi-FI', 'fi', 'en-US', 'en']),
-    Object.freeze(['fil', 'fil-PH', 'tl', 'en-US', 'en']),
+    Object.freeze(['fil-PH', 'fil', 'tl', 'en-US', 'en']),
     Object.freeze(['fr-FR', 'fr', 'en-US', 'en']),
     Object.freeze(['fr-CA', 'fr', 'en-CA', 'en-US', 'en']),
     Object.freeze(['gu-IN', 'gu', 'hi-IN', 'hi', 'en-US', 'en']),
@@ -499,7 +499,18 @@ export const OS_SPEECH_VOICES_CATALOG = Object.freeze({
         Object.freeze({ name: 'Mariska', lang: 'hu-HU', voiceURI: 'com.apple.voice.compact.hu-HU.Mariska' }),
         Object.freeze({ name: 'Melina', lang: 'el-GR', voiceURI: 'com.apple.voice.compact.el-GR.Melina' }),
         Object.freeze({ name: 'Carmit', lang: 'he-IL', voiceURI: 'com.apple.voice.compact.he-IL.Carmit' }),
-        Object.freeze({ name: 'Maged', lang: 'ar-SA', voiceURI: 'com.apple.voice.compact.ar-001.Maged' })
+        Object.freeze({ name: 'Maged', lang: 'ar-SA', voiceURI: 'com.apple.voice.compact.ar-001.Maged' }),
+        Object.freeze({ name: 'Amira', lang: 'ms-MY', voiceURI: 'com.apple.voice.compact.ms-MY.Amira' }),
+        Object.freeze({ name: 'Linh', lang: 'vi-VN', voiceURI: 'com.apple.voice.compact.vi-VN.Linh' }),
+        Object.freeze({ name: 'Lekha', lang: 'hi-IN', voiceURI: 'com.apple.voice.compact.hi-IN.Lekha' }),
+        Object.freeze({ name: 'Piya', lang: 'bn-IN', voiceURI: 'com.apple.voice.compact.bn-IN.Paya' }),
+        Object.freeze({ name: 'Daria', lang: 'bg-BG', voiceURI: 'com.apple.voice.compact.bg-BG.Daria' }),
+        Object.freeze({ name: 'Ellen', lang: 'nl-BE', voiceURI: 'com.apple.voice.compact.nl-BE.Ellen' }),
+        Object.freeze({ name: 'Ioana', lang: 'ro-RO', voiceURI: 'com.apple.voice.compact.ro-RO.Ioana' }),
+        Object.freeze({ name: 'Joana', lang: 'pt-PT', voiceURI: 'com.apple.voice.compact.pt-PT.Joana' }),
+        Object.freeze({ name: 'Lana', lang: 'hr-HR', voiceURI: 'com.apple.voice.compact.hr-HR.Lana' }),
+        Object.freeze({ name: 'Laura', lang: 'sk-SK', voiceURI: 'com.apple.voice.compact.sk-SK.Laura' }),
+        Object.freeze({ name: 'Lesya', lang: 'uk-UA', voiceURI: 'com.apple.voice.compact.uk-UA.Lesya' })
     ]),
     linux: Object.freeze([
         Object.freeze({ name: 'English (America)', lang: 'en-US', voiceURI: 'urn:moz-tts:speechd:English%20(America)?en' }),
@@ -511,7 +522,20 @@ export const OS_SPEECH_VOICES_CATALOG = Object.freeze({
         Object.freeze({ name: 'Portuguese (Brazil)', lang: 'pt-BR', voiceURI: 'urn:moz-tts:speechd:Portuguese%20(Brazil)?pt-br' }),
         Object.freeze({ name: 'Russian', lang: 'ru-RU', voiceURI: 'urn:moz-tts:speechd:Russian?ru' }),
         Object.freeze({ name: 'Mandarin', lang: 'zh-CN', voiceURI: 'urn:moz-tts:speechd:Mandarin?zh' }),
-        Object.freeze({ name: 'Japanese', lang: 'ja-JP', voiceURI: 'urn:moz-tts:speechd:Japanese?ja' })
+        Object.freeze({ name: 'Japanese', lang: 'ja-JP', voiceURI: 'urn:moz-tts:speechd:Japanese?ja' }),
+        Object.freeze({ name: 'Vietnamese (Northern)', lang: 'vi-VN', voiceURI: 'urn:moz-tts:speechd:Vietnamese%20(Northern)?vi' }),
+        Object.freeze({ name: 'Thai', lang: 'th-TH', voiceURI: 'urn:moz-tts:speechd:Thai?th' }),
+        Object.freeze({ name: 'Indonesian', lang: 'id-ID', voiceURI: 'urn:moz-tts:speechd:Indonesian?id' }),
+        Object.freeze({ name: 'Malay', lang: 'ms-MY', voiceURI: 'urn:moz-tts:speechd:Malay?ms' }),
+        Object.freeze({ name: 'Bengali', lang: 'bn-BD', voiceURI: 'urn:moz-tts:speechd:Bengali?bn' }),
+        Object.freeze({ name: 'Myanmar (Burmese)', lang: 'my-MM', voiceURI: 'urn:moz-tts:speechd:Myanmar%20(Burmese)?my' }),
+        Object.freeze({ name: 'Hindi', lang: 'hi-IN', voiceURI: 'urn:moz-tts:speechd:Hindi?hi' }),
+        Object.freeze({ name: 'Bulgarian', lang: 'bg-BG', voiceURI: 'urn:moz-tts:speechd:Bulgarian?bg' }),
+        Object.freeze({ name: 'Croatian', lang: 'hr-HR', voiceURI: 'urn:moz-tts:speechd:Croatian?hr' }),
+        Object.freeze({ name: 'Romanian', lang: 'ro-RO', voiceURI: 'urn:moz-tts:speechd:Romanian?ro' }),
+        Object.freeze({ name: 'Slovak', lang: 'sk-SK', voiceURI: 'urn:moz-tts:speechd:Slovak?sk' }),
+        Object.freeze({ name: 'Serbian', lang: 'sr-RS', voiceURI: 'urn:moz-tts:speechd:Serbian?sr' }),
+        Object.freeze({ name: 'Ukrainian', lang: 'uk-UA', voiceURI: 'urn:moz-tts:speechd:Ukrainian?uk' })
     ])
 });
 
@@ -1440,12 +1464,22 @@ export function expandCompatibleLanguages(primaryLangOrList) {
     if (input.length === 1) {
         const target = input[0];
         const lower = target.toLowerCase();
-        // Search exact match at index 0 first, then case-insensitive match
+        // 1. Exact match on chain primary (index 0)
         for (const chain of LOCALE_FALLBACK_CHAINS) {
             if (chain[0].toLowerCase() === lower) {
                 return [...chain];
             }
         }
+        // 2. Primary language prefix match for bare tags (e.g. 'en' -> 'en-US', 'ru' -> 'ru-RU', 'hi' -> 'hi-IN')
+        if (!lower.includes('-') && !lower.includes('_')) {
+            const prefix = `${lower}-`;
+            for (const chain of LOCALE_FALLBACK_CHAINS) {
+                if (chain[0].toLowerCase().startsWith(prefix)) {
+                    return [...chain];
+                }
+            }
+        }
+        // 3. Fallback to secondary member match only when no primary chain matches
         for (const chain of LOCALE_FALLBACK_CHAINS) {
             if (chain.some((item) => item.toLowerCase() === lower)) {
                 return [...chain];

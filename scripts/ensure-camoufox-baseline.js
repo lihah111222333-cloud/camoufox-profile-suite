@@ -91,6 +91,47 @@ function ensureFlatMacAppSymlink(installDir, activeDir) {
     }
 }
 
+export async function ensureGeoipMmdbReady(geoMod, { quiet = false } = {}) {
+    if (!geoMod || typeof geoMod.allowGeoip !== 'function' || !geoMod.allowGeoip()) {
+        return { skipped: true, downloaded: false, keptLocalOnError: false };
+    }
+    const { downloadMmdb, getMmdbPath, needsUpdate } = geoMod;
+    let mmdbPath = null;
+    try {
+        if (typeof getMmdbPath === 'function') {
+            mmdbPath = getMmdbPath();
+        }
+    } catch {
+        mmdbPath = null;
+    }
+    const hasLocalMmdb = Boolean(mmdbPath && fs.existsSync(mmdbPath));
+    let shouldDownload = !hasLocalMmdb;
+    if (!shouldDownload && typeof needsUpdate === 'function') {
+        try {
+            shouldDownload = Boolean(await needsUpdate());
+        } catch {
+            shouldDownload = false;
+        }
+    }
+    if (!shouldDownload) {
+        return { skipped: false, downloaded: false, keptLocalOnError: false, mmdbPath };
+    }
+    try {
+        await downloadMmdb();
+        return { skipped: false, downloaded: true, keptLocalOnError: false, mmdbPath };
+    } catch (error) {
+        if (hasLocalMmdb) {
+            if (!quiet) {
+                console.warn(
+                    `[camoufox-baseline] GeoIP mmdb update failed (${error?.message || error}); keeping existing local database: ${mmdbPath}`
+                );
+            }
+            return { skipped: false, downloaded: false, keptLocalOnError: true, mmdbPath, error };
+        }
+        throw error;
+    }
+}
+
 export async function ensureCamoufoxBaseline({ quiet = false, allowSkipInCi = false } = {}) {
     if (
         process.env.CAMOUFOX_SKIP_AUTO_FETCH === '1' ||
@@ -135,7 +176,6 @@ export async function ensureCamoufoxBaseline({ quiet = false, allowSkipInCi = fa
     const { COMPAT_FLAG, getActivePath, loadConfig } = multiversionMod;
     const { INSTALL_DIR } = pathsMod;
     const { effectivePin } = pinMod;
-    const { allowGeoip, downloadMmdb } = geoMod;
     const { ensureModel } = fpgenMod;
 
     const config = loadConfig();
@@ -152,9 +192,7 @@ export async function ensureCamoufoxBaseline({ quiet = false, allowSkipInCi = fa
             const execPath = launchPath(activeDir);
             if (fs.existsSync(execPath)) {
                 ensureFlatMacAppSymlink(INSTALL_DIR, activeDir);
-                if (allowGeoip()) {
-                    await downloadMmdb();
-                }
+                await ensureGeoipMmdbReady(geoMod, { quiet });
                 await ensureModel();
                 if (!quiet) {
                     console.log(`[camoufox-baseline] Camoufox engine ready: ${execPath}`);
@@ -206,9 +244,7 @@ export async function ensureCamoufoxBaseline({ quiet = false, allowSkipInCi = fa
     }
     await fetcher.install(false);
 
-    if (allowGeoip()) {
-        await downloadMmdb();
-    }
+    await ensureGeoipMmdbReady(geoMod, { quiet });
     await ensureModel();
 
     const finalActive = getActivePath();
