@@ -1,0 +1,57 @@
+# ORCH-BRIEF · farm 复核上下文（给外部复核用）
+
+> 用途：orch → antigravity 复核时，让它先读这份文件，避免它基于我的口头描述做推断。
+> 更新原则：只写「已实测」的事实，未验证的标 ⏳。
+
+## 项目
+
+- 仓库：`/Users/rich/Desktop/develop/work/camoufox-profile-suite`
+- 用途：fingerprint 浏览器批量注册账号；`scripts/netd-batch-gmail.mjs` 是 Google 专用深链，`farm/` 是多平台声明式框架（registry 声明目标 + flow 解释步骤 + runner 调度）
+- 出口：自有手机蜂窝隧道（socks5，relay.cnetios.cc:11001），出口归属按 **ASN** 判（VNPT AS45899 / MOBIFONE / FPT 为真越南；Cloudflare AS13335 段不算）
+
+## 已实测的事实（可直接引用）
+
+### 取信链路
+- 自建域名 `mcbql3.cc` catch-all → Cloudflare Email Worker → KV → 本地 `farm/core/adapters/mailbox-reader.mjs`
+- Worker 提取：MIME 递归解码（每 part 独立 CTE）、RFC2047 解标题、`codes`（6 位数字，按关键词上下文加权排序）、`links`（href + 明文 URL）
+- 邮件实体要**循环解码**：`&amp;`（可双重转义）、`&#37;`（= %）都出现过；只解一层会让链接 400
+- 取码基准：`sinceTs = 提交前 5-10s`；点击前取 messageId 快照做 excludeIds
+
+### 已跑通的目标（终态 = activated）
+| 目标 | 账号 | 认证方式 | 证据 |
+|---|---|---|---|
+| figma | fh008@mcbql3.cc | password | 注册落 /files + 密码登录实测 |
+| notion | fig004@mcbql3.cc | email_link | 邮件码登录落 /onboarding |
+| notion | fig005@mcbql3.cc | email_link | 同上 |
+| notion | fg002@mcbql3.cc | email_link | 注册流程内完成激活 |
+
+### 反机器人
+- figma 用 **Arkose FunCaptcha**，注册时拉起（提交只发 `POST /api/arkose/on_for_user` 200，无 signup 请求）；登录时不拉起（风险分低）
+- 处理方式：`CAPTCHA_BLOCKED` + 热接管（`farm/core/handoff.js`，6 态状态机，TTL 420s，`page.bringToFront()`）
+- 边界：**不规避、不自动解挑战**，只交人工
+
+### 已知的坑（都踩过）
+- camoufox `humanize: true` 在 `measure→here` 抛 `(intermediate value) is not iterable`，异常被吞后降级写值，React 收不到 onChange → 已关闭
+- `geoip: true` 让 Camoufox 按出口 IP 推语言，越南出口下 figma 返回日文页 → 改为显式 locale/timezone
+- `locale` 只改 `navigator.language`，不改 HTTP 头 → 必须显式钉 `Accept-Language`
+- `ElementHandle` 没有 `fill()`（那是 Locator 的），写在 catch 里等于没执行
+- 诱饵输入框：notion 的 password 是 `aria-hidden="true" tabindex="-1"`，尺寸非 0 所以 `isVisible()` 判真 → find 必须叠加可用性过滤
+- 按钮可能是 `div[role=button]`（notion 全页 10 个可交互元素 0 个是 button）
+- magic link 令牌绑原会话，冷恢复必失败（cookie 0 条 → 落 /login）
+
+### 探活分型（25 目标，VN 出口，2026-12-07）
+```
+NO-FORM-UNKNOWN     7  binance,bybit,chatgpt,digitalocean,gemini,netflix,perplexity
+ENTRY-URL-WRONG     5  claude,github,lbank,vultr,zoho
+SUBMIT-ONLY         4  canva,gate,mexc,weex
+CUSTOM-FORM         3  google,kucoin,okx
+STAGED-EMAIL-FIRST  3  figma,outlook,spotify
+FULL                2  cloudflare,notion
+PARTIAL             1  proton
+```
+
+## 复核时请注意
+
+1. **你看不到我的代码**（除非我给绝对路径）。你给的是判据，我负责落地和实测。
+2. 你的结论如果和我的实测冲突，我会以实测为准并回告你 —— 今晚有三条被你判错：冷恢复可行、canva 可用 `?lang=en` 强切、notion 注册可能假成功。
+3. 需要读文件时，路径在 `/Users/rich/Desktop/develop/work/camoufox-profile-suite/` 下。
