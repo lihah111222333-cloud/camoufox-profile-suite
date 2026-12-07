@@ -25,6 +25,22 @@
 | notion | fig005@mcbql3.cc | email_link | 同上 |
 | notion | fg002@mcbql3.cc | email_link | 注册流程内完成激活 |
 
+### 入口/选择器对齐后实测走通的表单段（2026-12-07）
+
+远端 TP5 实测值并入 registry 后，两站在 captcha 步之前全部走通：
+
+```
+mexc    #0 goto 14.7s #1 cookieAccept #2 fill input#mx_sign_account_mixed_input
+        #3 check agreeCheckbox  → #4 captcha stop     finalUrl=/register
+vultr   #0 goto 17.3s #1 fill email #2 fill password #3 check agreeCheckbox
+        → #4 captcha stop     finalUrl=/register/
+```
+
+三处入口修正是关键（原来都是错的）：
+- lbank  `/register` → `/login?type=register`
+- vultr  `my.vultr.com/signup` → `www.vultr.com/register/`（前者是登录后页面）
+- zoho   `accounts.zoho.com/signup` → `www.zoho.com/mail/`（通用账号页进不到邮箱表单）
+
 ### 反机器人
 - figma 用 **Arkose FunCaptcha**，注册时拉起（提交只发 `POST /api/arkose/on_for_user` 200，无 signup 请求）；登录时不拉起（风险分低）
 - 处理方式：`CAPTCHA_BLOCKED` + 热接管（`farm/core/handoff.js`，6 态状态机，TTL 420s，`page.bringToFront()`）
