@@ -39,6 +39,15 @@ fn generate_health_nonce() -> String {
 }
 
 fn pick_free_port() -> Result<u16, String> {
+    // Prefer a deterministic loopback port range so WKWebView reuses the exact same
+    // origin (http://127.0.0.1:<port>) across restarts and preserves localStorage
+    // (language, theme, sort, dismissed banners) instead of wiping it every launch.
+    for port in 17420..=17435u16 {
+        if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            return Ok(port);
+        }
+    }
     let listener = TcpListener::bind("127.0.0.1:0")
         .map_err(|e| format!("Failed to bind ephemeral loopback port: {e}"))?;
     let port = listener
@@ -256,8 +265,8 @@ fn wait_for_health(
 
 fn spawn_bridge(node_bin: &Path, suite_root: &Path, port: u16, nonce: &str) -> Result<Child, String> {
     let script = suite_root.join("desktop").join("server.mjs");
-    Command::new(node_bin)
-        .arg(&script)
+    let mut cmd = Command::new(node_bin);
+    cmd.arg(&script)
         .current_dir(suite_root)
         .env("CAMOUFOX_UI_HOST", "127.0.0.1")
         .env("CAMOUFOX_UI_PORT", port.to_string())
@@ -267,8 +276,14 @@ fn spawn_bridge(node_bin: &Path, suite_root: &Path, port: u16, nonce: &str) -> R
         .env("CAMOUFOX_SUPERVISED_RESTART", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit())
-        .spawn()
+        .stderr(Stdio::inherit());
+    // In release builds running from a packaged .app bundle, disable the 2s synchronous
+    // source-file auto-restart watcher (P2 #28).
+    #[cfg(not(debug_assertions))]
+    {
+        cmd.env("CAMOUFOX_DISABLE_AUTO_RESTART", "1");
+    }
+    cmd.spawn()
         .map_err(|e| format!("Failed to start Node.js bridge ({}): {e}", node_bin.display()))
 }
 

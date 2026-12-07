@@ -62,8 +62,12 @@ fn link_xfrpc_ios_if_present(node_bin: &str) {
 }
 
 fn main() {
+    let profile = std::env::var("PROFILE").unwrap_or_default();
     if let Some(node_bin) = detect_build_node() {
-        println!("cargo:rustc-env=BUILD_NODE_BIN={}", node_bin);
+        // Never leak build-host absolute Node path into release binaries (P2 #29).
+        if profile == "debug" {
+            println!("cargo:rustc-env=BUILD_NODE_BIN={}", node_bin);
+        }
         link_xfrpc_ios_if_present(&node_bin);
     }
     tauri_build::build();

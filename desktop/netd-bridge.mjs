@@ -560,12 +560,17 @@ function readExact(socket, length, timeoutMs = 15000) {
     });
 }
 
+function normalizeProxyKindForNetd(rawKind) {
+    const k = String(rawKind || 'socks5').trim().toLowerCase();
+    return k === 'socks5h' ? 'socks5' : k;
+}
+
 /**
  * Dial a remote host:port through an upstream SOCKS5 or HTTP/HTTPS proxy (used to tunnel
  * nexus-doh encrypted DNS queries through the profile's own proxy exit with zero ISP DNS leak).
  */
 async function dialTargetThroughProxy(proxy, resolvedProxyHost, targetHost, targetPort, timeoutMs = 8000) {
-    const kind = String(proxy.kind || 'socks5').toLowerCase();
+    const kind = normalizeProxyKindForNetd(proxy.kind);
     const host = resolvedProxyHost || proxy.host;
     const port = Number(proxy.port);
 
@@ -999,7 +1004,7 @@ async function startDotToDohBridge({ identityPath, caPath, dohPort }) {
 
 function canPassProxyDirectlyToNetdRouter(proxy, blockUdp) {
     if (!proxy || blockUdp) return false;
-    const kind = String(proxy.kind || 'socks5').toLowerCase();
+    const kind = normalizeProxyKindForNetd(proxy.kind);
     if (kind !== 'socks5' && kind !== 'http') return false;
     // Never write upstream proxy credentials into netd.ini on disk; chain through in-memory loopback relay instead
     if (proxy.username || proxy.password) return false;
@@ -2627,12 +2632,24 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         ? _internalOpts.dohBin
         : dohExec;
 
+    const normalizedProxyKind = normalizeProxyKindForNetd(proxy.kind);
+    const willAttemptNetd = cfg.engine === 'xfrpc-netd' && netdInfo.available;
+    // Only SOCKS5 upstreams running through native xfrpc-netd consume the local DoT/DoH
+    // encrypted DNS stack (via `socks5_local_dns=1` -> `libnetd_dot`). HTTP/HTTPS proxies
+    // resolve hostnames remotely at the CONNECT proxy, and `node-relay` does not run `libnetd_dot`,
+    // so starting `privateDns` in those modes would allocate unused loopback listeners/tunnels (P2 #33).
+    const needsPrivateDnsForNetd = Boolean(
+        willAttemptNetd
+        && cfg.dns_disguise !== 'remote-proxy'
+        && normalizedProxyKind === 'socks5'
+    );
+
     // 1. Start our own xfrpc-ios `nexus-doh` private encrypted DNS engine (tunnelled via profile proxy).
-    // Fail-closed: when dns_disguise !== 'remote-proxy' on a proxied profile, we allow fallback ONLY
+    // Fail-closed: when dns_disguise !== 'remote-proxy' on a SOCKS5 native-netd profile, we allow fallback ONLY
     // to a proxy-tunnelled (127.0.0.1:<tunnelPort>) Node DoH/DoT bridge, NEVER to direct WAN DoT or
     // silent unencrypted remote DNS.
     let privateDns = null;
-    if (cfg.dns_disguise !== 'remote-proxy') {
+    if (needsPrivateDnsForNetd) {
         try {
             privateDns = await startPrivateEncryptedDnsStack({
                 dohBin: effectiveDohExec,
@@ -2655,7 +2672,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     }
 
     // 2. Launch native xfrpc-ios `netd` engine when enabled & available
-    if (cfg.engine === 'xfrpc-netd' && netdInfo.available) {
+    if (willAttemptNetd) {
         let innerRelay = null;
         let netdChild = null;
         let tcp2udp = null;
@@ -2669,7 +2686,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
 
             // Determine upstream router target for libnetd_router
             let upstreamUri;
-            let effectiveKind = String(proxy.kind || 'socks5').toLowerCase();
+            let effectiveKind = normalizedProxyKind;
             if (canPassProxyDirectlyToNetdRouter(proxy, blockUdp)) {
                 const authPrefix = (proxy.username || proxy.password)
                     ? `${proxy.username || ''}:${proxy.password || ''}@`
@@ -2681,7 +2698,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 if (!innerRelay) {
                     throw new Error('Failed to start inner proxy relay for netd');
                 }
-                effectiveKind = innerRelay.kind;
+                effectiveKind = normalizeProxyKindForNetd(innerRelay.kind);
                 upstreamUri = `${effectiveKind}://${innerRelay.host}:${innerRelay.port}`;
             }
 
@@ -2831,13 +2848,15 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             try { tcp2udp?.close(); } catch { /* ignore */ }
             try { netdChild?.kill('SIGKILL'); } catch { /* ignore */ }
             try { innerRelay?.close(); } catch { /* ignore */ }
+            // Tear down unused privateDns stack when falling back to node-relay (which does not run libnetd_dot)
+            try { privateDns?.close(); } catch { /* ignore */ }
+            privateDns = null;
         }
     }
 
-    // 3. Fallback: pure Node.js SOCKS5/HTTP relay (+ private nexus-doh if started)
+    // 3. Fallback: pure Node.js SOCKS5/HTTP relay (DNS resolved remotely by upstream proxy)
     const fallback = await startLocalProxyRelay(proxy, { blockUdp });
     if (!fallback) {
-        try { privateDns?.close(); } catch { /* ignore */ }
         return null;
     }
 

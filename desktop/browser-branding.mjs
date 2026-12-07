@@ -4,7 +4,7 @@
 // 2. Firefox native chrome `userChrome.css` pill (`#91 · email`) beside the URL bar (zero web DOM footprint)
 // 3. Local startup dashboard (`start.html`) showing exit IP, account info, netd ports & hardware SKU
 
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1143,24 +1143,17 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     return startPath;
 }
 
-const MACOS_ICON_WRAPPER_PY = `
-import Foundation, os, plistlib, shutil, subprocess, sys
+// Optional PyObjC numbered-badge renderer: ONLY invoked when a real PyObjC-capable Python is
+// safely detected (never triggering macOS `/usr/bin/python3` Xcode CLT install popups).
+const MACOS_ICON_BADGE_ONLY_PY = `
+import Foundation, os, shutil, subprocess, sys
 _bundle_info = Foundation.NSBundle.mainBundle().infoDictionary()
 if _bundle_info is not None:
     _bundle_info["LSUIElement"] = "1"
 import AppKit
 
-src_app, base_app, dst_app, bundle_id, serial_text, display_label = sys.argv[1:7]
-src_contents = os.path.join(src_app, "Contents")
-src_icns = os.path.join(src_contents, "Resources", "firefox.icns")
-if not os.path.exists(src_icns):
-    for fn in os.listdir(os.path.join(src_contents, "Resources")):
-        if fn.endswith(".icns"):
-            src_icns = os.path.join(src_contents, "Resources", fn)
-            break
-
-icns_name = os.path.basename(src_icns)
-iconset = dst_app + ".iconset"
+src_icns, out_icns, serial_text = sys.argv[1:4]
+iconset = out_icns + ".iconset"
 shutil.rmtree(iconset, ignore_errors=True)
 os.makedirs(iconset, exist_ok=True)
 base_img = AppKit.NSImage.alloc().initWithContentsOfFile_(src_icns)
@@ -1217,68 +1210,225 @@ for sz in (128, 256, 512):
     if sz == 512:
         png.writeToFile_atomically_(os.path.join(iconset, "icon_256x256@2x.png"), True)
 
-out_icns = dst_app + ".icns"
-subprocess.run(["iconutil", "-c", "icns", iconset, "-o", out_icns], check=True)
+subprocess.run(["/usr/bin/iconutil", "-c", "icns", iconset, "-o", out_icns], check=True)
 shutil.rmtree(iconset, ignore_errors=True)
-
-# Stage ONE pre-cleaned golden base bundle per Camoufox engine version on /Users/Shared
-# so per-profile creation is a ~15ms same-volume APFS CoW clone (0 bytes extra disk, 0 11s codesign/xattr stall!)
-if not os.path.exists(os.path.join(base_app, "Contents", "Info.plist")):
-    tmp_base = f"{base_app}.staging-{os.getpid()}"
-    shutil.rmtree(tmp_base, ignore_errors=True)
-    try:
-        subprocess.run(["cp", "-cR", src_app, tmp_base], check=True)
-    except subprocess.CalledProcessError:
-        shutil.rmtree(tmp_base, ignore_errors=True)
-        subprocess.run(["cp", "-R", src_app, tmp_base], check=True)
-    bc_dir = os.path.join(tmp_base, "Contents")
-    br_dir = os.path.join(bc_dir, "Resources")
-    for item in list(os.listdir(br_dir)):
-        if item == "Assets.car" or item.endswith(".lproj"):
-            rp = os.path.join(br_dir, item)
-            if os.path.isdir(rp) and not os.path.islink(rp):
-                shutil.rmtree(rp, ignore_errors=True)
-            elif os.path.lexists(rp):
-                os.remove(rp)
-    subprocess.run(["xattr", "-cr", tmp_base], check=False)
-    try:
-        os.replace(tmp_base, base_app)
-    except OSError:
-        shutil.rmtree(tmp_base, ignore_errors=True)
-
-shutil.rmtree(dst_app, ignore_errors=True)
-try:
-    subprocess.run(["cp", "-cR", base_app, dst_app], check=True)
-except subprocess.CalledProcessError:
-    shutil.rmtree(dst_app, ignore_errors=True)
-    subprocess.run(["cp", "-R", base_app, dst_app], check=True)
-
-c_dir = os.path.join(dst_app, "Contents")
-m_dir = os.path.join(c_dir, "MacOS")
-r_dir = os.path.join(c_dir, "Resources")
-
-shutil.copy2(out_icns, os.path.join(r_dir, icns_name))
-try:
-    os.remove(out_icns)
-except OSError:
-    pass
-
-with open(os.path.join(c_dir, "Info.plist"), "rb") as f:
-    pl = plistlib.load(f)
-exec_name = pl.get("CFBundleExecutable", "firefox")
-
-pl.pop("CFBundleIconName", None)
-pl["CFBundleIconFile"] = icns_name
-pl["CFBundleIdentifier"] = bundle_id
-pl["CFBundleName"] = display_label
-pl["CFBundleDisplayName"] = display_label
-pl["LSHasLocalizedDisplayName"] = False
-with open(os.path.join(c_dir, "Info.plist"), "wb") as f:
-    plistlib.dump(pl, f)
-
-# Preserve embedded Mach-O LC_CODE_SIGNATURE on camoufox & XUL untouched (~0ms vs ~10,500ms 450MB bundle re-hash)
-print(os.path.join(m_dir, exec_name))
 `;
+
+let cachedXcodeCltInstalled = null;
+let cachedPyObjcPythonBin = undefined; // undefined = unchecked, null = unavailable, string = path
+
+/**
+ * Safely checks whether Xcode Command Line Tools are installed WITHOUT triggering
+ * macOS's interactive `/usr/bin/python3` CLT install prompt.
+ */
+function hasXcodeCltInstalled() {
+    if (process.platform !== 'darwin') return false;
+    if (cachedXcodeCltInstalled !== null) return cachedXcodeCltInstalled;
+    try {
+        const out = execFileSync('/usr/bin/xcode-select', ['-p'], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore'],
+            timeout: 2000
+        }).trim();
+        cachedXcodeCltInstalled = Boolean(out && fs.existsSync(out));
+    } catch {
+        cachedXcodeCltInstalled = false;
+    }
+    return cachedXcodeCltInstalled;
+}
+
+/**
+ * Resolves a Python 3 binary that has PyObjC (Foundation + AppKit) installed,
+ * strictly avoiding `/usr/bin/python3` when Xcode CLT is not installed.
+ * Set `CAMOUFOX_DISABLE_PYOBJC=1` to force the pure-Node fallback path (useful for testing).
+ */
+export function resolvePyObjcPythonSync() {
+    if (process.platform !== 'darwin') return null;
+    if (process.env.CAMOUFOX_DISABLE_PYOBJC === '1') return null;
+    if (cachedPyObjcPythonBin !== undefined) return cachedPyObjcPythonBin;
+
+    const candidates = [];
+    if (process.env.CAMOUFOX_PYOBJC_PYTHON && fs.existsSync(process.env.CAMOUFOX_PYOBJC_PYTHON)) {
+        candidates.push(process.env.CAMOUFOX_PYOBJC_PYTHON);
+    }
+    for (const p of ['/opt/homebrew/bin/python3', '/usr/local/bin/python3']) {
+        if (fs.existsSync(p)) candidates.push(p);
+    }
+    // Only probe /usr/bin/python3 if Xcode CLT is actually installed (prevents CLT GUI popup)
+    if (hasXcodeCltInstalled() && fs.existsSync('/usr/bin/python3')) {
+        candidates.push('/usr/bin/python3');
+    }
+
+    for (const py of candidates) {
+        try {
+            execFileSync(py, ['-c', 'import Foundation, AppKit'], {
+                stdio: 'ignore',
+                timeout: 3000
+            });
+            cachedPyObjcPythonBin = py;
+            return py;
+        } catch {
+            // PyObjC not available in this interpreter
+        }
+    }
+    cachedPyObjcPythonBin = null;
+    return null;
+}
+
+async function copyAppBundleCow(src, dst) {
+    fs.rmSync(dst, { recursive: true, force: true });
+    try {
+        await execFileAsync('/bin/cp', ['-cR', src, dst], { timeout: 25000 });
+    } catch {
+        fs.rmSync(dst, { recursive: true, force: true });
+        await execFileAsync('/bin/cp', ['-R', src, dst], { timeout: 45000 });
+    }
+}
+
+async function setPlistKey(plistPath, key, type, value) {
+    try {
+        await execFileAsync('/usr/libexec/PlistBuddy', ['-c', `Set :${key} ${value}`, plistPath], { timeout: 5000 });
+    } catch {
+        await execFileAsync('/usr/libexec/PlistBuddy', ['-c', `Add :${key} ${type} ${value}`, plistPath], { timeout: 5000 });
+    }
+}
+
+async function deletePlistKeyIfPresent(plistPath, key) {
+    try {
+        await execFileAsync('/usr/libexec/PlistBuddy', ['-c', `Delete :${key}`, plistPath], { timeout: 5000 });
+    } catch {
+        // key did not exist
+    }
+}
+
+function escapePlistXml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+
+function escapePlistBuddyString(value) {
+    // PlistBuddy treats unquoted spaces/quotes/backslashes specially; quote the value safely
+    const s = String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+    return `"${s}"`;
+}
+
+function findBundleIcnsFile(srcApp) {
+    const resDir = path.join(srcApp, 'Contents', 'Resources');
+    const preferred = path.join(resDir, 'firefox.icns');
+    if (fs.existsSync(preferred)) return preferred;
+    try {
+        for (const fn of fs.readdirSync(resDir)) {
+            if (fn.endsWith('.icns')) return path.join(resDir, fn);
+        }
+    } catch {
+        // ignore
+    }
+    return null;
+}
+
+/**
+ * Pure Node.js + macOS built-ins (`/bin/cp`, `/bin/chmod`, `/usr/libexec/PlistBuddy`,
+ * `/usr/bin/xattr`, `/usr/bin/codesign`) per-profile `.app` wrapper builder.
+ * Zero Python/PyObjC dependency for Seatbelt-safe `/Users/Shared` cloning & Info.plist editing;
+ * optionally overlays a numbered badge icon if PyObjC is already installed.
+ */
+async function buildMacosProfileWrapperPureNode({
+    srcApp,
+    baseApp,
+    dstApp,
+    bundleId,
+    serial,
+    displayLabel
+}) {
+    const srcIcns = findBundleIcnsFile(srcApp);
+    const icnsName = srcIcns ? path.basename(srcIcns) : 'firefox.icns';
+
+    // 1. Stage ONE pre-cleaned golden base bundle per Camoufox engine version on /Users/Shared
+    //    so per-profile creation is a ~15ms same-volume APFS CoW clone.
+    if (!fs.existsSync(path.join(baseApp, 'Contents', 'Info.plist'))) {
+        const tmpBase = `${baseApp}.staging-${process.pid}-${Date.now()}`;
+        try {
+            await copyAppBundleCow(srcApp, tmpBase);
+            // Fix P1 #16: ensure cloned bundle is user-writable even when source /Applications/*.app is 0555/0444
+            await execFileAsync('/bin/chmod', ['-R', 'u+w', tmpBase], { timeout: 15000 });
+            const brDir = path.join(tmpBase, 'Contents', 'Resources');
+            if (fs.existsSync(brDir)) {
+                for (const item of fs.readdirSync(brDir)) {
+                    if (item === 'Assets.car' || item.endsWith('.lproj')) {
+                        const rp = path.join(brDir, item);
+                        fs.rmSync(rp, { recursive: true, force: true });
+                    }
+                }
+            }
+            if (fs.existsSync('/usr/bin/xattr')) {
+                try {
+                    await execFileAsync('/usr/bin/xattr', ['-cr', tmpBase], { timeout: 10000 });
+                } catch {
+                    // ignore xattr errors on non-supporting FS
+                }
+            }
+            try {
+                fs.renameSync(tmpBase, baseApp);
+            } catch {
+                // Another concurrent launch may have staged baseApp first
+                fs.rmSync(tmpBase, { recursive: true, force: true });
+            }
+        } catch (err) {
+            fs.rmSync(tmpBase, { recursive: true, force: true });
+            throw err;
+        }
+    }
+
+    // 2. Clone golden base bundle -> dstApp (APFS CoW) and ensure writable
+    await copyAppBundleCow(baseApp, dstApp);
+    await execFileAsync('/bin/chmod', ['-R', 'u+w', dstApp], { timeout: 15000 });
+
+    const cDir = path.join(dstApp, 'Contents');
+    const rDir = path.join(cDir, 'Resources');
+    const plistPath = path.join(cDir, 'Info.plist');
+
+    // 3. Optional enhancement: draw numbered badge icon if PyObjC is safely available
+    const pyObjcBin = resolvePyObjcPythonSync();
+    if (pyObjcBin && srcIcns && fs.existsSync('/usr/bin/iconutil')) {
+        const outIcns = `${dstApp}.icns`;
+        try {
+            await execFileAsync(
+                pyObjcBin,
+                ['-c', MACOS_ICON_BADGE_ONLY_PY, srcIcns, outIcns, serial],
+                { timeout: 12000, maxBuffer: 2 * 1024 * 1024 }
+            );
+            if (fs.existsSync(outIcns)) {
+                fs.copyFileSync(outIcns, path.join(rDir, icnsName));
+            }
+        } catch {
+            // Keep clean unbadged firefox.icns
+        } finally {
+            try { fs.rmSync(outIcns, { force: true }); } catch { /* ignore */ }
+            try { fs.rmSync(`${outIcns}.iconset`, { recursive: true, force: true }); } catch { /* ignore */ }
+        }
+    }
+
+    // 4. Edit Info.plist using macOS built-in PlistBuddy (zero Python dependency)
+    if (fs.existsSync(plistPath)) {
+        await deletePlistKeyIfPresent(plistPath, 'CFBundleIconName');
+        await setPlistKey(plistPath, 'CFBundleIconFile', 'string', escapePlistBuddyString(icnsName));
+        await setPlistKey(plistPath, 'CFBundleIdentifier', 'string', escapePlistBuddyString(bundleId));
+        await setPlistKey(plistPath, 'CFBundleName', 'string', escapePlistBuddyString(displayLabel));
+        await setPlistKey(plistPath, 'CFBundleDisplayName', 'string', escapePlistBuddyString(displayLabel));
+        await setPlistKey(plistPath, 'LSHasLocalizedDisplayName', 'bool', 'false');
+    }
+
+    // 5. Re-apply lightweight ad-hoc signature to outer wrapper (without --deep so we don't re-hash 450MB XUL)
+    if (fs.existsSync('/usr/bin/codesign')) {
+        try {
+            await execFileAsync('/usr/bin/codesign', ['--force', '--sign', '-', dstApp], { timeout: 15000 });
+        } catch (err) {
+            console.warn(`[browser-branding] Ad-hoc codesign of profile wrapper ${dstApp} failed: ${err?.message || err}`);
+        }
+    }
+}
 
 /**
  * Returns a directory OUTSIDE `$HOME` on the INTERNAL macOS APFS boot volume
@@ -1364,11 +1514,12 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile)
 
     const labelHash = crypto.createHash('sha256').update(displayLabel).digest('hex').slice(0, 16);
     const desiredMeta = {
-        brandVersion: 11,
+        brandVersion: 12,
         srcApp,
         serial,
         labelHash,
         bundleId,
+        hasPyObjcBadge: Boolean(resolvePyObjcPythonSync()),
         srcMtimeMs: fs.statSync(browser.executable).mtimeMs
     };
     const copyVersionJsonIfPresent = () => {
@@ -1411,21 +1562,22 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile)
     }
 
     const baseApp = path.join(path.dirname(wrapperRoot), `.base-${browser.kind}-${Math.trunc(desiredMeta.srcMtimeMs)}.app`);
-    // Prefer /opt/homebrew/bin/python3 first because PyObjC (AppKit/Foundation/objc) is installed there
-    for (const py of ['/opt/homebrew/bin/python3', '/usr/bin/python3', 'python3']) {
-        try {
-            await execFileAsync(py, ['-c', MACOS_ICON_WRAPPER_PY, srcApp, baseApp, dstApp, bundleId, serial, displayLabel], {
-                timeout: 20000,
-                maxBuffer: 2 * 1024 * 1024
-            });
-            if (fs.existsSync(dstExec)) {
-                copyVersionJsonIfPresent();
-                fs.writeFileSync(metaPath, JSON.stringify(desiredMeta, null, 2) + '\n', { mode: 0o600 });
-                return { executable: dstExec, appPath: dstApp, icnsPath: fs.existsSync(dstIcns) ? dstIcns : null };
-            }
-        } catch {
-            // try next python candidate
+    try {
+        await buildMacosProfileWrapperPureNode({
+            srcApp,
+            baseApp,
+            dstApp,
+            bundleId,
+            serial,
+            displayLabel
+        });
+        if (fs.existsSync(dstExec)) {
+            copyVersionJsonIfPresent();
+            fs.writeFileSync(metaPath, JSON.stringify(desiredMeta, null, 2) + '\n', { mode: 0o600 });
+            return { executable: dstExec, appPath: dstApp, icnsPath: fs.existsSync(dstIcns) ? dstIcns : null };
         }
+    } catch (err) {
+        console.warn(`[browser-branding] Failed to build /Users/Shared profile wrapper for ${dstApp}: ${err?.message || err}`);
     }
 
     return { executable: browser.executable, appPath: srcApp, icnsPath: null };
@@ -1519,8 +1671,10 @@ export function addActiveDockStackItem({ profile, pid, icnsPath }) {
 `;
         fs.writeFileSync(path.join(appDir, 'Contents', 'Info.plist'), plist, 'utf8');
 
+        // Use macOS built-in osascript (zero Python/PyObjC/CLT dependency) to focus the browser PID
+        const safePid = Number.parseInt(String(pid), 10);
         const focusScript = `#!/bin/sh
-/opt/homebrew/bin/python3 -c "import AppKit; a = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(${Number(pid)}); a and a.activateWithOptions_(3)" 2>/dev/null || /usr/bin/python3 -c "import AppKit; a = AppKit.NSRunningApplication.runningApplicationWithProcessIdentifier_(${Number(pid)}); a and a.activateWithOptions_(3)" 2>/dev/null || true
+/usr/bin/osascript -e 'tell application "System Events" to set frontmost of (first process whose unix id is ${safePid}) to true' >/dev/null 2>&1 || true
 `;
         const execPath = path.join(mDir, 'focus');
         fs.writeFileSync(execPath, focusScript, { mode: 0o755 });
@@ -1530,53 +1684,57 @@ export function addActiveDockStackItem({ profile, pid, icnsPath }) {
     }
 }
 
-const PIN_DOCK_STACK_PY = `
-import os, subprocess, sys, urllib.parse
-
-target_dir = os.path.realpath(os.path.abspath(sys.argv[1]))
-target_url = "file://" + urllib.parse.quote(target_dir) + "/"
-cur = subprocess.run(["defaults", "read", "com.apple.dock", "persistent-others"], capture_output=True, text=True).stdout
-if "gmail-account-creator/active-browsers" in cur or target_url.rstrip("/") in cur or target_dir in cur:
-    print("ALREADY_PINNED")
-    sys.exit(0)
-
-xml = (
-    '<dict>'
-    '<key>tile-type</key><string>directory-tile</string>'
-    '<key>tile-data</key><dict>'
-    '<key>arrangement</key><integer>2</integer>'
-    '<key>displayas</key><integer>0</integer>'
-    '<key>showas</key><integer>1</integer>'
-    '<key>file-label</key><string>Camoufox 窗口</string>'
-    '<key>file-data</key><dict>'
-    f'<key>_CFURLString</key><string>{target_url}</string>'
-    '<key>_CFURLStringType</key><integer>15</integer>'
-    '</dict>'
-    '</dict>'
-    '</dict>'
-)
-subprocess.run(["defaults", "write", "com.apple.dock", "persistent-others", "-array-add", xml], check=True)
-subprocess.run(["killall", "Dock"], check=False)
-print("PINNED_OK")
-`;
-
 let dockStackPinnedOnce = false;
 
 export async function ensureDockFanStackPinned() {
     if (process.platform !== 'darwin') return false;
     if (dockStackPinnedOnce) return true;
-    const dir = fs.realpathSync(getActiveDockStackDir());
-    for (const py of ['/usr/bin/python3', '/opt/homebrew/bin/python3', 'python3']) {
+    try {
+        const dir = fs.realpathSync(getActiveDockStackDir());
+        const targetUrl = `file://${encodeURI(dir)}/`;
+        let cur = '';
         try {
-            await execFileAsync(py, ['-c', PIN_DOCK_STACK_PY, dir], { timeout: 8000 });
+            const { stdout } = await execFileAsync('/usr/bin/defaults', ['read', 'com.apple.dock', 'persistent-others'], {
+                timeout: 5000,
+                maxBuffer: 4 * 1024 * 1024
+            });
+            cur = String(stdout || '');
+        } catch {
+            cur = '';
+        }
+        if (cur.includes('gmail-account-creator/active-browsers') || cur.includes(targetUrl.replace(/\/$/, '')) || cur.includes(dir)) {
             dockStackPinnedOnce = true;
             return true;
-        } catch {
-            // try next python
         }
+        const xml =
+            '<dict>' +
+            '<key>tile-type</key><string>directory-tile</string>' +
+            '<key>tile-data</key><dict>' +
+            '<key>arrangement</key><integer>2</integer>' +
+            '<key>displayas</key><integer>0</integer>' +
+            '<key>showas</key><integer>1</integer>' +
+            '<key>file-label</key><string>Camoufox 窗口</string>' +
+            '<key>file-data</key><dict>' +
+            `<key>_CFURLString</key><string>${escapePlistXml(targetUrl)}</string>` +
+            '<key>_CFURLStringType</key><integer>15</integer>' +
+            '</dict>' +
+            '</dict>' +
+            '</dict>';
+        await execFileAsync('/usr/bin/defaults', ['write', 'com.apple.dock', 'persistent-others', '-array-add', xml], { timeout: 5000 });
+        try {
+            await execFileAsync('/usr/bin/killall', ['Dock'], { timeout: 5000 });
+        } catch {
+            // ignore killall errors
+        }
+        dockStackPinnedOnce = true;
+        return true;
+    } catch (err) {
+        console.warn(`[browser-branding] Failed to pin Dock fan stack: ${err?.message || err}`);
+        return false;
     }
-    return false;
 }
+
+let loggedMissingHudPyObjc = false;
 
 /**
  * Launch the native macOS non-activating floating 2FA & One-Click Autofill HUD
@@ -1592,9 +1750,15 @@ export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0 
     const hudScript = path.join(__brandingDir, 'browser-hud.py');
     if (!fs.existsSync(hudScript)) return null;
 
-    const pyBin = fs.existsSync('/opt/homebrew/bin/python3')
-        ? '/opt/homebrew/bin/python3'
-        : '/usr/bin/python3';
+    // Safely resolve a PyObjC-capable Python WITHOUT invoking /usr/bin/python3 CLT stub
+    const pyBin = resolvePyObjcPythonSync();
+    if (!pyBin) {
+        if (!loggedMissingHudPyObjc) {
+            loggedMissingHudPyObjc = true;
+            console.warn('[browser-branding] Skipping floating Account HUD: Python with PyObjC (Foundation/AppKit) is not installed on this Mac.');
+        }
+        return null;
+    }
 
     const payloadPath = path.join(runtimeRoot, `.hud-${pid}-${Date.now()}.json`);
     const payload = {

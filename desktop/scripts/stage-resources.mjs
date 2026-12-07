@@ -7,8 +7,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { linkXfrpcNetd } from './link-xfrpc-netd.mjs';
+import { linkXfrpcNetd, MACOS_MIN_DEPLOYMENT_TARGET, readMachOMinos } from './link-xfrpc-netd.mjs';
 import { packageGoogleQrSmsHelper } from './package-extensions.mjs';
+import { isMachOFile } from './sign-macos-app.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const desktopDir = path.resolve(__dirname, '..');
@@ -19,11 +20,18 @@ const stageRoot = path.join(desktopDir, 'src-tauri', 'resources', 'suite');
 linkXfrpcNetd({ repoRoot, vendorDir: path.join(desktopDir, 'vendor', 'netd') });
 packageGoogleQrSmsHelper({ repoRoot });
 
+function shouldSkipStagingEntry(name) {
+    if (name === '.DS_Store') return true;
+    // Skip transient download temp dirs/files (e.g. geoip/.download-wyXSwW)
+    if (name.startsWith('.download-')) return true;
+    return false;
+}
+
 function copyDir(src, dst, { skipNodeModules = false, boundaryRoot = src } = {}) {
     fs.mkdirSync(dst, { recursive: true });
     const resolvedBoundary = fs.realpathSync(boundaryRoot);
     for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-        if (entry.name === '.DS_Store') continue;
+        if (shouldSkipStagingEntry(entry.name)) continue;
         if (skipNodeModules && entry.name === 'node_modules') continue;
         const s = path.join(src, entry.name);
         const d = path.join(dst, entry.name);
@@ -41,6 +49,116 @@ function copyDir(src, dst, { skipNodeModules = false, boundaryRoot = src } = {})
             fs.copyFileSync(s, d);
         }
     }
+}
+
+function parseVersionTuple(ver) {
+    return String(ver || '')
+        .trim()
+        .split('.')
+        .map((n) => Number.parseInt(n, 10))
+        .filter((n) => Number.isFinite(n));
+}
+
+function compareVersionTuples(a, b) {
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i += 1) {
+        const av = a[i] || 0;
+        const bv = b[i] || 0;
+        if (av !== bv) return av - bv;
+    }
+    return 0;
+}
+
+function getConfiguredMinSystemVersion() {
+    try {
+        const conf = JSON.parse(fs.readFileSync(path.join(desktopDir, 'src-tauri', 'tauri.conf.json'), 'utf8'));
+        const minVer = conf?.bundle?.macOS?.minimumSystemVersion;
+        if (typeof minVer === 'string' && minVer.trim()) return minVer.trim();
+    } catch {
+        // fallback
+    }
+    return MACOS_MIN_DEPLOYMENT_TARGET || '13.5';
+}
+
+function shouldKeepExecutableMode(filePath, currentMode) {
+    if ((currentMode & 0o111) !== 0) return true;
+    const ext = path.extname(filePath).toLowerCase();
+    if (ext === '.dylib' || ext === '.so' || ext === '.node') return true;
+    if (isMachOFile(filePath)) return true;
+    return false;
+}
+
+/**
+ * Normalize staged permissions (P1 #16) so no world-writable (0666) `.mmdb` or
+ * owner-only (0600) `.js` files ship inside the bundle, while keeping 0755 on
+ * directories, Mach-O binaries, dylibs, and scripts that already have +x.
+ */
+function normalizeStagedPermissions(rootDir) {
+    const walk = (p) => {
+        const st = fs.lstatSync(p);
+        if (st.isSymbolicLink()) return;
+        if (st.isDirectory()) {
+            fs.chmodSync(p, 0o755);
+            for (const entry of fs.readdirSync(p)) {
+                walk(path.join(p, entry));
+            }
+            return;
+        }
+        if (st.isFile()) {
+            const targetMode = shouldKeepExecutableMode(p, st.mode) ? 0o755 : 0o644;
+            if ((st.mode & 0o777) !== targetMode) {
+                fs.chmodSync(p, targetMode);
+            }
+        }
+    };
+    walk(rootDir);
+}
+
+function getStagedCamoufoxAppPath(rootDir) {
+    try {
+        const cfgPath = path.join(rootDir, 'runtime', 'camoufox', 'config.json');
+        if (!fs.existsSync(cfgPath)) return null;
+        const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        if (!cfg?.active_version) return null;
+        const app = path.join(rootDir, 'runtime', 'camoufox', cfg.active_version, 'Camoufox.app');
+        return fs.existsSync(app) ? app : null;
+    } catch {
+        return null;
+    }
+}
+
+/**
+ * Verify every staged macOS Mach-O binary/dylib obeys `minimumSystemVersion` (P0 #1).
+ */
+function verifyStagedMachOMinos(rootDir, maxMinos) {
+    if (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/otool')) return;
+    const maxTuple = parseVersionTuple(maxMinos);
+    const checked = [];
+    const violations = [];
+    const walk = (p) => {
+        const st = fs.lstatSync(p);
+        if (st.isSymbolicLink()) return;
+        if (st.isDirectory()) {
+            for (const entry of fs.readdirSync(p)) {
+                walk(path.join(p, entry));
+            }
+            return;
+        }
+        if (!st.isFile() || !isMachOFile(p)) return;
+        const minos = readMachOMinos(p);
+        checked.push(p);
+        if (minos && compareVersionTuples(parseVersionTuple(minos), maxTuple) > 0) {
+            violations.push(`${path.relative(rootDir, p)} (minos ${minos} > ${maxMinos})`);
+        }
+    };
+    walk(rootDir);
+    if (violations.length > 0) {
+        throw new Error(
+            `[stage-resources] Bundled Mach-O minos exceeds tauri.conf.json minimumSystemVersion (${maxMinos}):\n  - `
+            + violations.join('\n  - ')
+        );
+    }
+    console.log(`[stage-resources] Verified ${checked.length} Mach-O binaries against macOS minos <= ${maxMinos}`);
 }
 
 function copyFile(rel) {
@@ -186,10 +304,16 @@ if (bundleOffline) {
     fs.mkdirSync(path.dirname(bundledNodeDst), { recursive: true });
     fs.copyFileSync(nodeSrc, bundledNodeDst);
     fs.chmodSync(bundledNodeDst, 0o755);
-    if (process.platform === 'darwin' && fs.existsSync('/usr/bin/codesign')) {
+    if (process.platform === 'darwin') {
+        if (!fs.existsSync('/usr/bin/codesign')) {
+            throw new Error('[stage-resources] /usr/bin/codesign not found; cannot sign bundled Node.js binary.');
+        }
         try {
             execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', bundledNodeDst], { stdio: 'pipe' });
-        } catch {}
+            execFileSync('/usr/bin/codesign', ['--verify', '--strict', bundledNodeDst], { stdio: 'pipe' });
+        } catch (err) {
+            throw new Error(`[stage-resources] Bundled Node.js codesign failed: ${err?.message || err}`);
+        }
     }
     console.log(`[stage-resources] Bundled Node.js runtime (${process.version}) -> ${bundledNodeDst}`);
 
@@ -279,15 +403,18 @@ if (bundleOffline) {
                     }
                 }
 
-                // Restore clean unbadged firefox.icns from Studio icon if needed? Keep Camoufox icon clean:
                 // Remove stale xattrs and re-apply ad-hoc signature to Camoufox.app
-                try { execFileSync('/usr/bin/xattr', ['-cr', dstApp], { stdio: 'pipe' }); } catch {}
-                if (fs.existsSync('/usr/bin/codesign')) {
-                    try {
-                        execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', dstApp], { stdio: 'pipe' });
-                    } catch (err) {
-                        console.warn(`[stage-resources] Warning: Camoufox.app ad-hoc codesign failed: ${err?.message || err}`);
-                    }
+                if (fs.existsSync('/usr/bin/xattr')) {
+                    execFileSync('/usr/bin/xattr', ['-cr', dstApp], { stdio: 'pipe' });
+                }
+                if (!fs.existsSync('/usr/bin/codesign')) {
+                    throw new Error('[stage-resources] /usr/bin/codesign not found; cannot sign staged Camoufox.app.');
+                }
+                try {
+                    execFileSync('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', dstApp], { stdio: 'pipe' });
+                    execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', dstApp], { stdio: 'pipe' });
+                } catch (err) {
+                    throw new Error(`[stage-resources] Camoufox.app ad-hoc codesign failed: ${err?.message || err}`);
                 }
             }
 
@@ -325,5 +452,22 @@ if (bundleOffline) {
         throw new Error(`Camoufox cache directory not found: ${cacheRoot}. Run "npm run setup:camoufox" first.`);
     }
 }
+
+// Normalize permissions across the entire staged runtime (0644 files, 0755 dirs/executables/Mach-Os)
+normalizeStagedPermissions(stageRoot);
+
+// Re-verify staged Camoufox.app signature after permission normalization (chmod only changes mode bits,
+// but verifying after guarantees the staged bundle is sealed and untouched).
+const stagedCamoufoxApp = getStagedCamoufoxAppPath(stageRoot);
+if (process.platform === 'darwin' && stagedCamoufoxApp) {
+    try {
+        execFileSync('/usr/bin/codesign', ['--verify', '--deep', '--strict', stagedCamoufoxApp], { stdio: 'pipe' });
+    } catch (err) {
+        throw new Error(`[stage-resources] Staged Camoufox.app signature invalid after permission normalization: ${err?.message || err}`);
+    }
+}
+
+// Verify every staged macOS Mach-O binary complies with tauri.conf.json minimumSystemVersion
+verifyStagedMachOMinos(stageRoot, getConfiguredMinSystemVersion());
 
 console.log(`Staged standalone runtime -> ${stageRoot}`);
