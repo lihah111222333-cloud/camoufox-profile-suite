@@ -410,7 +410,9 @@ export const TARGETS = Object.freeze({
         id: 'canva', label: 'Canva', sku: SKU.SAAS, tier: 'standard',
         // 2026-12-07 实测：canva 按出口 IP 做地区重定向，/signup 会跳到 /vi_vn/signup/（越南语站），
         // 英文选择器全部失配。强制指到 en_us 版本绕过地区重定向。
-        signupUrl: 'https://www.canva.com/en_us/signup/',
+        // /en_us/signup/ 实测是 404（"That link doesn't work"）；只能用 /signup/，
+        // 它会按 IP 重定向到地区站（VN → /vi_vn/signup/）。等补采地区变体选择器后再进桶。
+        signupUrl: 'https://www.canva.com/signup/',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
         // 2026-12-07 实测：首屏 inputs=[]，只有 "Continue with Google/Facebook/email" 三个分流按钮。
         // 点 "Continue with email" 才出现 input[name="username"]（不是 type=email）+ "Continue"。
