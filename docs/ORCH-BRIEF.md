@@ -50,6 +50,19 @@ FULL                2  cloudflare,notion
 PARTIAL             1  proton
 ```
 
+## 已经证伪的假设（别再重复走这些路）
+
+| 曾经的想法 | 实测结果 |
+|---|---|
+| POST_SUBMIT 之后可安全冷恢复 | ❌ 冷启动 cookie 0 条，magic link 落 /login |
+| canva 可用 `?lang=en` 强切英文站 | ❌ `/en_us/signup/` 直接 404 |
+| notion 注册可能假成功 | ❌ KV 有 `isSignup=true` 的信，是真的 |
+| notify：`/us/signup` 不重定向就能注册 | ❌ 页面正文直接写 "You'll need to sign up on a different page." |
+| **VN 出口抑制注册邮件投递** | ❌ **对照实验推翻**：digitalocean 在 VN 隧道与本机出口下都是"提交成功但 0 封来信" |
+| spotify 点 Next 不推进＝站点门控 | ⚠️ 改判为「地区站差异 + 按钮 `matches=2` 点错」 |
+
+最后一条的意义：**现象（多站不发信）≠ 结论（出口造成）**，中间必须有一次单变量对照。
+
 ## 复核时请注意
 
 1. **你看不到我的代码**（除非我给绝对路径）。你给的是判据，我负责落地和实测。
