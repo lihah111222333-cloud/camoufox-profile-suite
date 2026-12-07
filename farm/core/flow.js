@@ -551,6 +551,17 @@ export class FlowRunner {
         return Boolean(inline);
     }
 
+    /** 找出承载挑战的那个 iframe（Arkose/Turnstile/reCAPTCHA 都在 iframe 里，主文档里点不到） */
+    async findCaptchaFrame() {
+        const re = /arkose|funcaptcha|challenge|enforcement|recaptcha|hcaptcha|turnstile|captcha/i;
+        const frames = this.page.frames().filter((f) => f !== this.page.mainFrame() && re.test(f.url()));
+        for (const f of frames) {
+            const ok = await f.evaluate(() => Boolean(document.body && document.body.childElementCount > 0)).catch(() => false);
+            if (ok) return f;
+        }
+        return null;
+    }
+
     /**
      * 用视觉模型尝试自动解当前挑战。
      * 只做「看得见的那一类」：方向匹配 / 九宫格 / 点选 / 滑块。
@@ -574,22 +585,40 @@ export class FlowRunner {
             return buf ? buf.toString('base64') : null;
         };
 
-        // ① 先把题目渲染出来：Arkose 这类需要先点 Start puzzle，否则截到的是空壳。
-        //    实测症状：5 次采样 click_direction 全空，但 confidence 却是 0.99。
-        const startBtn = await this.find('captchaStart', { timeout: 2500 }).catch(() => null);
-        if (startBtn) {
-            this.log('[vision] 命中 Start puzzle，先点开题目');
-            await this.clickEl(startBtn.el).catch(() => {});
-            // ② 不用固定 sleep，等「页面出现尺寸非 0 的新内容」作为渲染判据
-            await this.page.waitForFunction(() => {
-                const cands = [...document.querySelectorAll('iframe, canvas, svg, [class*="puzzle" i], [class*="challenge" i]')];
-                return cands.some((el) => {
-                    const r = el.getBoundingClientRect();
-                    return r.width > 80 && r.height > 80;
-                });
-            }, { timeout: 15000 }).catch(() => {});
-            await this.page.waitForTimeout(800);
+        // ① 先把题目渲染出来：Arkose 需要先点 Start puzzle，否则截到的是空壳。
+        //
+        // 2026-12-07 实测踩坑 + 看图确认：Start puzzle 按钮在 **iframe 内部**，
+        // 主页面 find('captchaStart') 永远找不到（日志里从没打印过「命中」），
+        // 于是每次都截到那张「Verification / Please solve this puzzle / [Start puzzle]」的空壳，
+        // 模型当然说不出方向 —— agree=0/5 而 conf 高，正是「图里没题目」的典型特征。
+        // 修复：到 Arkose frame 内部去找并点击，再用 frame 内的 DOM 变化作渲染判据。
+        const arkoseFrame = await this.findCaptchaFrame();
+        let tapped = false;
+        if (arkoseFrame) {
+            const startSel = ['button:has-text("Start puzzle")', '[role="button"]:has-text("Start puzzle")', 'text=Start puzzle'];
+            for (const sel of startSel) {
+                const h = await arkoseFrame.$(sel).catch(() => null);
+                if (!h) continue;
+                this.log(`[vision] 在 Arkose frame 内命中 Start puzzle（${sel}），点开题目`);
+                await h.click({ timeout: 5000 }).catch(() => {});
+                tapped = true;
+                break;
+            }
+            if (tapped) {
+                // 渲染判据：frame 内出现尺寸>80 的 canvas/img/svg，或 body 文本不再是空壳文案
+                await arkoseFrame.waitForFunction(() => {
+                    const big = [...document.querySelectorAll('canvas, img, svg')].some((el) => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 80 && r.height > 80;
+                    });
+                    const txt = (document.body?.innerText || '').replace(/\s+/g, ' ');
+                    const stillShell = /Please solve this puzzle|Start puzzle/i.test(txt) && !big;
+                    return big || !stillShell;
+                }, { timeout: 20000 }).catch(() => {});
+                await this.page.waitForTimeout(600);
+            }
         }
+        if (!tapped) this.log('[vision] 未在 frame 内找到 Start puzzle（可能题目已直接渲染）');
 
         const container = await this.find('captchaFrames', { timeout: 2000 }).catch(() => null);
         const base64 = await shot(container?.el || this.page);
