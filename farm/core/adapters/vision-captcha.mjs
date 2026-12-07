@@ -107,6 +107,47 @@ export function createVisionCaptcha({
             return { ok: Boolean(data), data, raw, usage };
         },
 
+        /**
+         * 方向匹配 + 投票。
+         * 实测（2026-12-07）：同一张图连调两次，模型给出**相反**的朝向判断，
+         * 所以单次结果不能直接驱动点击。这里采 N 次取众数，并设一致性门槛与置信度门槛，
+         * 不达标就返回 reliable:false —— 宁可交人工，也不要 50% 概率点反。
+         */
+        async matchDirectionVoted({ imageBase64, samples = 5, minAgree = 3, minConfidence = 0.7 }) {
+            const votes = [];
+            for (let i = 0; i < samples; i += 1) {
+                const r = await this.matchDirection({ imageBase64 });
+                if (r.ok && r.data) votes.push(r.data);
+            }
+            if (!votes.length) return { ok: false, reliable: false, reason: 'no-valid-samples', samples: 0 };
+
+            const tally = new Map();
+            for (const v of votes) {
+                const k = String(v.click_direction || '');
+                if (!k) continue;
+                tally.set(k, (tally.get(k) || 0) + 1);
+            }
+            const ranked = [...tally.entries()].sort((a, b) => b[1] - a[1]);
+            const [topDir, topCount] = ranked[0] || ['', 0];
+            const confidences = votes.map((v) => Number(v.confidence) || 0);
+            const avgConf = confidences.reduce((a, b) => a + b, 0) / confidences.length;
+            const counts = votes.map((v) => Number(v.click_count)).filter((n) => Number.isFinite(n));
+            const clickCount = counts.length ? Math.round(counts.sort((a, b) => a - b)[Math.floor(counts.length / 2)]) : 0;
+
+            const reliable = Boolean(topDir) && topCount >= minAgree && avgConf >= minConfidence;
+            return {
+                ok: true,
+                reliable,
+                click_direction: topDir || null,
+                click_count: clickCount,
+                agree: topCount,
+                samples: votes.length,
+                avgConfidence: Number(avgConf.toFixed(3)),
+                votes,
+                reason: reliable ? 'consensus' : `not-reliable(agree=${topCount}/${votes.length}, conf=${avgConf.toFixed(2)})`,
+            };
+        },
+
         /** Arkose 方向匹配：读出左右朝向与该点哪个箭头 */
         async matchDirection({ imageBase64 }) {
             const prompt = [
