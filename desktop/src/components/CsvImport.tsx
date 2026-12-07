@@ -205,7 +205,7 @@ export function CsvImport({
       // phone of a spreadsheet row.
       const known = new Set(personas.map((p) => p.id));
       const host = hostOs();
-      const same = personas.filter((p) => p.os === host);
+      const same = host ? personas.filter((p) => p.os.split(" ")[0] === host) : [];
       const pool = same.length > 0 ? same : personas;
       const total = pool.reduce((s, p) => s + p.weight, 0);
       const pick = (): string => {

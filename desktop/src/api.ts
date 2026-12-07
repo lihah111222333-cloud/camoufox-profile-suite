@@ -758,7 +758,10 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
   let res: Response;
   const controller = new AbortController();
   const longRunning =
+    name === "launch" ||
     name === "launch_many" ||
+    name === "check_proxy" ||
+    name === "diagnose_proxy" ||
     name === "import_accounts_batch" ||
     name === "suite_run_coherence" ||
     name === "suite_audit_profile" ||
@@ -777,8 +780,9 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
       signal: controller.signal,
     });
   } catch (err: any) {
+    const isZh = typeof document !== "undefined" && document.documentElement?.lang?.toLowerCase().startsWith("zh");
     const msg = err?.name === "AbortError"
-      ? "本地服务响应超时，请稍后重试。"
+      ? (isZh ? "本地服务响应超时，请稍后重试。" : "Local service request timed out. Please try again.")
       : (err?.message || "Could not reach local Camoufox Studio HTTP bridge.");
     throw new ApiError(0, msg);
   } finally {
@@ -1552,7 +1556,24 @@ export const api = {
     created: { id: string; email: string; country: string | null; timezone: string | null; hasTotp: boolean }[];
     failed: { index: number; email: string; error: string }[];
   }> => cmd("import_accounts_batch", payload),
+
+  /** UI preferences persisted in local server state so they survive ephemeral
+   *  loopback port changes across Tauri restarts. */
+  getUiPrefs: (): Promise<UiPrefs> => cmd<UiPrefs>("get_ui_prefs", {}),
+  setUiPrefs: (patch: Record<string, string | null>): Promise<UiPrefs> =>
+    cmd<UiPrefs>("set_ui_prefs", { patch }),
 };
+
+export interface UiPrefs {
+  language?: string;
+  theme?: string;
+  when?: string;
+  sort?: string;
+  update_auto?: string;
+  update_dismissed?: string;
+  server_update_dismissed?: string;
+  [key: string]: string | undefined;
+}
 
 export interface SuiteTrafficBucket {
   time: number;

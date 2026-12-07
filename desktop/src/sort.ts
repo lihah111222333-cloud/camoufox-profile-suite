@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { api } from "./api";
 
 /** Sorting a table by its column headers.
  *
@@ -20,19 +21,72 @@ export interface SortState<K extends string> {
   dir: Dir;
 }
 
-export function useSort<K extends string>(storageKey: string, keys: readonly K[]) {
-  const [state, setState] = useState<SortState<K>>(() => {
-    try {
-      const raw = localStorage.getItem(storageKey);
-      if (raw) {
-        const v = JSON.parse(raw) as SortState<K>;
-        if (v && keys.includes(v.key as K) && (v.dir === "asc" || v.dir === "desc")) return v;
-      }
-    } catch {
-      // A blocked or corrupt store means the list's own order, nothing worse.
+const sortListeners = new Map<string, Set<() => void>>();
+const sortMemory = new Map<string, string | null>();
+
+function readStoredSort<K extends string>(storageKey: string, keys: readonly K[]): SortState<K> {
+  try {
+    const raw = sortMemory.has(storageKey) ? sortMemory.get(storageKey) : localStorage.getItem(storageKey);
+    if (raw) {
+      const v = JSON.parse(raw) as SortState<K>;
+      if (v && keys.includes(v.key as K) && (v.dir === "asc" || v.dir === "desc")) return v;
     }
-    return { key: null, dir: "asc" };
-  });
+  } catch {
+    // A blocked or corrupt store means the list's own order, nothing worse.
+  }
+  return { key: null, dir: "asc" };
+}
+
+function serializeAllSorts(): string | null {
+  const out: Record<string, unknown> = {};
+  for (const [k, raw] of sortMemory.entries()) {
+    if (!raw) continue;
+    try {
+      out[k] = JSON.parse(raw);
+    } catch {
+      // ignore invalid
+    }
+  }
+  return Object.keys(out).length > 0 ? JSON.stringify(out) : null;
+}
+
+export function hydrateSortPrefs(raw: string | null | undefined): void {
+  if (!raw) return;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return;
+    for (const [k, v] of Object.entries(parsed)) {
+      if (v && typeof v === "object") {
+        const encoded = JSON.stringify(v);
+        sortMemory.set(k, encoded);
+        try {
+          localStorage.setItem(k, encoded);
+        } catch {
+          // ignore
+        }
+        sortListeners.get(k)?.forEach((fn) => fn());
+      }
+    }
+  } catch {
+    // ignore corrupt prefs
+  }
+}
+
+export function useSort<K extends string>(storageKey: string, keys: readonly K[]) {
+  const [state, setState] = useState<SortState<K>>(() => readStoredSort(storageKey, keys));
+
+  useEffect(() => {
+    const reload = () => setState(readStoredSort(storageKey, keys));
+    let set = sortListeners.get(storageKey);
+    if (!set) {
+      set = new Set();
+      sortListeners.set(storageKey, set);
+    }
+    set.add(reload);
+    return () => {
+      set?.delete(reload);
+    };
+  }, [storageKey, keys]);
 
   const click = (key: K, first: Dir = "asc") =>
     setState((s) => {
@@ -42,12 +96,15 @@ export function useSort<K extends string>(storageKey: string, keys: readonly K[]
           : s.dir === first
             ? { key, dir: first === "asc" ? "desc" : "asc" }
             : { key: null, dir: "asc" };
+      const encoded = next.key === null ? null : JSON.stringify(next);
+      sortMemory.set(storageKey, encoded);
       try {
-        if (next.key === null) localStorage.removeItem(storageKey);
-        else localStorage.setItem(storageKey, JSON.stringify(next));
+        if (encoded === null) localStorage.removeItem(storageKey);
+        else localStorage.setItem(storageKey, encoded);
       } catch {
         // Remembered for this window only.
       }
+      void api.setUiPrefs({ sort: serializeAllSorts() }).catch(() => {});
       return next;
     });
 

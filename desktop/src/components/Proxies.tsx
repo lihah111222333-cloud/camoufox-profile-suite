@@ -255,7 +255,10 @@ export function Proxies({
                           label={checkLabel}
                           title={checkTitle}
                           disabled={checking !== null || action?.status === "pending"}
-                          onClick={() => void onCheckProxy(p)}
+                          onClick={async () => {
+                            await onCheckProxy(p);
+                            await load();
+                          }}
                         />
                       )}
                       {canRotate && !!p.rotate_url && locked === null && (
@@ -264,7 +267,10 @@ export function Proxies({
                           label={rotationLabel}
                           title={rotationTitle}
                           disabled={checking !== null || action?.status === "pending"}
-                          onClick={() => void onRotateProxy(p)}
+                          onClick={async () => {
+                            await onRotateProxy(p);
+                            await load();
+                          }}
                         />
                       )}
                       <IconButton icon="pencil" label={t("row.edit")} onClick={() => setEditing(p)} />

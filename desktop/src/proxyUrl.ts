@@ -15,8 +15,15 @@ export function proxyUrl(kind: string, host: string, port: number | string, user
   if (kind === "wireguard") {
     return `wireguard://wg:${base64url(pass ?? "")}@${host.trim()}:${Number(port)}`;
   }
-  const auth = user ? `${user}:${pass ?? ""}@` : "";
-  return `${kind}://${auth}${host.trim()}:${Number(port)}`;
+  const hasAuth = Boolean(user || pass);
+  const auth = hasAuth
+    ? `${encodeURIComponent(user ?? "")}:${encodeURIComponent(pass ?? "")}@`
+    : "";
+  const trimmedHost = host.trim();
+  const formattedHost = trimmedHost.includes(":") && !trimmedHost.startsWith("[")
+    ? `[${trimmedHost}]`
+    : trimmedHost;
+  return `${kind}://${auth}${formattedHost}:${Number(port)}`;
 }
 
 function base64url(text: string): string {

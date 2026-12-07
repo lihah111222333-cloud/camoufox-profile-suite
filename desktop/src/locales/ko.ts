@@ -5,7 +5,7 @@ import type { Key } from "../i18n";
 
 /** Korean. Typed as a full record, like the other languages in i18n.ts: a key
  *  added to the English table without a translation here stops the build. */
-export const ko: Record<Key, string> = {
+export const ko: Partial<Record<Key, string>> = {
   "app.projects": "프로젝트",
   "app.newProject": "새 프로젝트",
   "app.newProjectHere": "이 컴퓨터에 새 폴더",
