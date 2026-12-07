@@ -257,14 +257,13 @@ export class FlowRunner {
                         + ' fails=' + JSON.stringify(fails) + ' errs=' + JSON.stringify(errs) + ' navs=' + JSON.stringify(navs));
                 }
                 if (step.requireSignupPost) {
-                    // 硬判据：提交后必须看到一次「业务提交」的成功回执才算受理。
-                    // 只有反机器人挑战的请求（如 figma 的 /api/arkose/on_for_user 200）说明注册请求根本没发出，
-                    // 此时再等信箱只会把「被挑战拦截」记成「站点不发信」。
+                    // 提交后必须看到一次「业务提交」的成功回执才算受理。
+                    // 只有挑战类请求（如 figma 的 /api/arkose/on_for_user 200）说明注册请求根本没发出。
+                    // 注意：这里只标记、不抛错 —— 拦截的真正处置在后面的 captcha 步骤（可能要走热接管）。
                     const ok = posts.some((p) => p.status >= 200 && p.status < 300 && !/arkose|recaptcha|hcaptcha|turnstile|captcha/i.test(p.url));
-                    if (!ok) {
-                        throw new FarmError(FAILURE.CAPTCHA_BLOCKED,
-                            `提交未发出注册请求（回执: ${posts.map((p) => `${p.status} ${p.url}`).join(' | ') || '无'}）`);
-                    }
+                    this.vars.submitBlocked = !ok;
+                    this.vars.submitReceiptSummary = posts.map((p) => `${p.status} ${p.url}`).join(' | ') || '无';
+                    if (!ok) this.log(`[submitBlocked] 未见业务提交回执（${this.vars.submitReceiptSummary}），交给挑战处置`);
                 }
                 return;
             }
@@ -381,22 +380,20 @@ export class FlowRunner {
             return;
         }
 
-        // 挑战存在且没有自动解题器：
-        //   有热接管能力就交给人工（不关页面、不换出口），否则停在 CAPTCHA_BLOCKED。
+        // 「有挑战」有两个来源，任一成立都算：
+        //   ① 看得见的挑战容器（recaptcha/turnstile/arkose 的 iframe）
+        //   ② 提交后没拿到业务回执 —— 被挑战拦截的间接证据（figma 实测：只有 arkose 接口 200，无 signup 请求）
+        const container = await this.find('captchaFrames', { timeout: 1500 }).catch(() => null);
+        const blockedByReceipt = this.vars.submitBlocked === true;
+        if (!container && !blockedByReceipt) return;
+
+        // 有热接管能力就交给人工（保持页签与出口不关），否则明确停在 CAPTCHA_BLOCKED。
         if (this.deps.handoff && step?.handoff !== false) {
             return this.handoffToHuman(step);
         }
-
-        // wait 策略：轮询挑战是否消失
-        const timeout = step?.timeout || 120000;
-        const deadline = Date.now() + timeout;
-        while (Date.now() < deadline) {
-            const present = await this.find('captchaFrames', { timeout: 1200 });
-            if (!present) return;
-            await sleep(2500);
-        }
         if (step?.optional) return;
-        throw new FarmError(FAILURE.CAPTCHA_BLOCKED, `验证码未清除（${this.target.captcha}）`);
+        throw new FarmError(FAILURE.CAPTCHA_BLOCKED,
+            `提交被挑战拦截（回执: ${this.vars.submitReceiptSummary || '无'}）`);
     }
 
     /**
@@ -487,7 +484,7 @@ export class FlowRunner {
         }
         const onlyUrl = branches.length && branches.every((b) => b.kind === 'url');
         throw new FarmError(onlyUrl ? FAILURE.TRANSITION_TIMEOUT : FAILURE.SELECTOR_MISS,
-            `等待就绪超时: ${branches.map((b) => b.key || b.pattern).join(',') || 'n/a'}`);
+            `等待就绪超时: ${branches.map((b) => b.key || b.pattern).join(',') || 'n/a'}${await this.debugSnapshot()}`);
     }
 
     /** 旧签名保留（to/url/errorText），内部走新契约 */
@@ -527,7 +524,21 @@ export class FlowRunner {
             }
             await this.page.waitForTimeout(250);
         }
-        throw new FarmError(FAILURE.SELECTOR_MISS, `等待就绪超时: ${keys.join(',') || urlPattern || 'n/a'}`);
+        throw new FarmError(FAILURE.SELECTOR_MISS, `等待就绪超时: ${keys.join(',') || urlPattern || 'n/a'}${await this.debugSnapshot()}`);
+    }
+
+    /** 失败时附带的现场快照：只看错误名永远不知道页面停在哪一步 */
+    async debugSnapshot() {
+        if (!process.env.FARM_DEBUG_FILL) return '';
+        try {
+            const s = await this.page.evaluate(() => ({
+                url: location.href,
+                title: document.title,
+                body: (document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 200),
+            }));
+            this.log('[debugSnapshot] ' + JSON.stringify(s));
+            return `\n  现场: url=${s.url} title=${s.title} body=${s.body.slice(0, 120)}`;
+        } catch { return ''; }
     }
 
     /** 等元素「可见且非 disabled」；超时抛 ELEMENT_DISABLED，不盲点后空等 */
@@ -706,6 +717,8 @@ export class FlowRunner {
      */
     async handoffToHuman(step) {
         const handoff = this.deps.handoff;
+        // 把人叫过来：窗口不置前，人工很容易错过（实测有一单 300s TTL 全程没人动）
+        try { await this.page.bringToFront(); } catch { /* 无头环境忽略 */ }
         // 接管期间重新挂回执监听：click 阶段的监听已经卸掉了，
         // 而人工过完挑战后触发的那次提交才是要认的证据。
         const posts = [];

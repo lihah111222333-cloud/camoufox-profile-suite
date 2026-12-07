@@ -162,8 +162,20 @@ const EMAIL_MAGIC_LINK_SIGNUP = [
     // 这里必须再查一次，否则会变成「空等 180 秒收信」，把挑战拦截误记成站点不发信。
     // 挑战交给人工：热接管期间页面与出口不关；人工过完后自动重试一次提交并只认业务回执
     { kind: 'captcha', timeout: 20000, handoffRetrySubmit: 'submitButton' },
-    { kind: 'emailLink', linkMatch: 'figma\\.com', timeout: 180000, gotoTimeout: 60000 },
-    { kind: 'waitVisible', ready: [{ key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
+    // 必须精确匹配验证链接：figma 的验证信里 links 依次是
+    //   https://www.figma.com?utm_source=...            ← logo，命中就会打开首页
+    //   https://www.figma.com/email/link_redirect?link_uuid=figlink_...  ← 真正的验证链接
+    //   ...help/x/instagram/youtube 等社交链接
+    // 用 'figma\.com' 这种宽匹配会取到第一个（logo），链路必然走空。
+    { kind: 'emailLink', linkMatch: 'figma\\.com/(email/link_redirect|verify)', timeout: 180000, gotoTimeout: 60000 },
+    // 验证成功的落地形态有好几种（/files、/dashboard、onboarding 引导页），
+    // 只认"页面上有某个元素"太脆；URL 分支更稳，两条并行竞速。
+    {
+        kind: 'waitVisible',
+        ready: [{ urlPattern: '/files' }, { key: 'successMarker' }, { urlPattern: '/dashboard' }],
+        dismissOnStall: true,
+        timeout: 60000
+    }
 ];
 
 export const TARGETS = Object.freeze({
@@ -331,7 +343,7 @@ export const TARGETS = Object.freeze({
         },
         flow: EMAIL_MAGIC_LINK_SIGNUP,
         // 验证链接的域名约束：只认 figma 自己发的，避免把邮件里的跟踪/退订链接当验证链接打开
-        linkMatch: 'figma\\.com'
+        linkMatch: 'figma\\.com/(email/link_redirect|verify)'
     }),
     canva: def({
         id: 'canva', label: 'Canva', sku: SKU.SAAS, tier: 'standard',
