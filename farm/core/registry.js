@@ -79,6 +79,10 @@ export const SELECTORS = Object.freeze({
     ],
     phoneInput: ['input[type="tel"]', 'input[name="phone"]', 'input[name="mobile"]', 'input[autocomplete="tel"]'],
     codeInput: ['input[autocomplete="one-time-code"]', 'input[name="code"]', 'input[name="otp"]', '[data-testid*="verification-code" i]'],
+    // Arkose 方向匹配的两个旋转箭头与确认按钮（视觉解题后自动点）
+    captchaArrowLeft: ['button[aria-label*="left" i]', '[class*="left" i][role="button"]', 'button:has-text("←")'],
+    captchaArrowRight: ['button[aria-label*="right" i]', '[class*="right" i][role="button"]', 'button:has-text("→")'],
+    captchaSubmit: ['button:has-text("Submit")', 'button:has-text("Verify")', '[class*="submit" i] button'],
     emailCodeInput: ['input[autocomplete="one-time-code"]', 'input[name="emailCode"]', '[data-testid*="email-code" i] input'],
     captchaFrames: [
         'iframe[src*="recaptcha"]', 'iframe[src*="hcaptcha"]', 'iframe[src*="turnstile"]',

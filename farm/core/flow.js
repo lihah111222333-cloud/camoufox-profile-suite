@@ -452,13 +452,95 @@ export class FlowRunner {
         const blockedByReceipt = this.vars.submitBlocked === true;
         if (!container && !blockedByReceipt) return;
 
-        // 有热接管能力就交给人工（保持页签与出口不关），否则明确停在 CAPTCHA_BLOCKED。
+        // 三级决策（2026-12-07 接入视觉模型后）：
+        //   ① 视觉可解且投票达标 → 自动解，然后用「挑战消失 + 业务回执」双重判据验收
+        //   ② 视觉不可解 / 不可靠 / 没配模型 → 热交人工（页面与出口不关）
+        //   ③ 都没有 → CAPTCHA_BLOCKED 明确失败
+        // 关键：自动解失败一次就立刻降级到人工，不连环重试（重试只会把风控打分打更高）。
+        if (this.deps.vision && step?.vision !== false) {
+            const solved = await this.trySolveWithVision(step).catch((e) => {
+                this.log('[vision] 自动解题异常: ' + String(e?.message || e).slice(0, 120));
+                return false;
+            });
+            if (solved) return { via: 'vision' };
+        }
+
         if (this.deps.handoff && step?.handoff !== false) {
             return this.handoffToHuman(step);
         }
         if (step?.optional) return;
         throw new FarmError(FAILURE.CAPTCHA_BLOCKED,
             `提交被挑战拦截（回执: ${this.vars.submitReceiptSummary || '无'}）`);
+    }
+
+    /**
+     * 用视觉模型尝试自动解当前挑战。
+     * 只做「看得见的那一类」：方向匹配 / 九宫格 / 点选 / 滑块。
+     * PoW 与行为型挑战不是视觉问题，这里直接返回 false，交人工。
+     *
+     * @returns {Promise<boolean>} 是否解掉并通过验收
+     */
+    async trySolveWithVision(step) {
+        const vision = this.deps.vision;
+        const kind = String(this.target.captcha || '');
+        if (/friendly|turnstile|pow/i.test(kind)) {
+            this.log(`[vision] ${kind} 属 PoW/行为型，视觉无解，转人工`);
+            return false;
+        }
+        // 截图：只截挑战区域，整页截图会让模型把小字/导航当目标
+        const shot = async (el) => {
+            const box = await el.boundingBox().catch(() => null);
+            const buf = box
+                ? await this.page.screenshot({ clip: box }).catch(() => null)
+                : await this.page.screenshot().catch(() => null);
+            return buf ? buf.toString('base64') : null;
+        };
+
+        const container = await this.find('captchaFrames', { timeout: 2000 }).catch(() => null);
+        const base64 = await shot(container?.el || this.page);
+        if (!base64) { this.log('[vision] 截图失败，转人工'); return false; }
+
+        // 方向匹配型：投票 → 点箭头 → 提交
+        if (/arkose|direction/i.test(kind) || step?.visionMode === 'direction') {
+            const r = await vision.matchDirectionVoted({ imageBase64: base64 });
+            if (!r?.reliable) { this.log(`[vision] 方向判定不可靠（${r?.reason}），转人工`); return false; }
+            this.log(`[vision] 方向匹配可信：dir=${r.click_direction} count=${r.click_count}（${r.agree}/${r.samples}, conf=${r.avgConfidence}）`);
+            const arrowSel = r.click_direction === 'left'
+                ? ['button[aria-label*="left" i]', '[class*="left" i][role="button"]', 'button:has-text("←")']
+                : ['button[aria-label*="right" i]', '[class*="right" i][role="button"]', 'button:has-text("→")'];
+            for (let i = 0; i < Math.max(1, Math.min(6, r.click_count || 1)); i += 1) {
+                const arrow = await this.find(arrowSel, { timeout: 3000 }).catch(() => null);
+                if (!arrow) { this.log('[vision] 找不到箭头按钮，转人工'); return false; }
+                await this.clickEl(arrow.el).catch(() => {});
+                await this.page.waitForTimeout(500);
+            }
+            const submit = await this.find('captchaSubmit', { timeout: 3000 }).catch(() => null)
+                || await this.find('submitButton', { timeout: 1000 }).catch(() => null);
+            if (submit) { await this.clickEl(submit.el).catch(() => {}); }
+            return this.verifyCaptchaCleared(step);
+        }
+
+        this.log(`[vision] ${kind || '未知类型'} 暂无对应视觉策略，转人工`);
+        return false;
+    }
+
+    /** 验收：挑战容器消失 + （若在提交后）出现业务回执，两者都满足才算过 */
+    async verifyCaptchaCleared(step) {
+        const waitMs = Number(step?.verifyMs || 12000);
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline) {
+            await this.page.waitForTimeout(1200);
+            const still = await this.find('captchaFrames', { timeout: 800 }).catch(() => null);
+            if (still) continue;
+            const receipt = (this.vars.submitReceipts || []).some((p) => p.status >= 200 && p.status < 300
+                && !/arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i.test(String(p.url || '')));
+            if (receipt || !this.vars.submitBlocked) {
+                this.log('[vision] 挑战已消失' + (receipt ? '且收到业务回执' : ''));
+                return true;
+            }
+        }
+        this.log('[vision] 挑战未消失，判定未通过');
+        return false;
     }
 
     /**
