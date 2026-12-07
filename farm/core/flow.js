@@ -196,18 +196,42 @@ export class FlowRunner {
                 // 同时取一次收件快照，emailOtp 只接受快照之后的新邮件，避免串上一单的旧码。
                 // 提交回执监听：只等信箱而不看提交有没有被受理，会把
                 // 「提交被 403/429 拒」和「受理了但站点没发信」混成同一个「收不到码」。
+                // 回执取证：只听 response 会漏掉「已发出但失败/中止」的请求，
+                // 也会漏掉 form 导航提交与前端脚本自身报错（后者会让提交流程静默中断）。
                 const posts = [];
+                const netlog = [];
                 const onResponse = (res) => {
                     try {
                         const req = res.request();
-                        if (req.method() !== 'POST') return;
+                        if (req.method() === 'GET') return;
                         const url = String(res.url());
-                        if (!/signup|register|account|verify|api|graphql/i.test(url)) return;
-                        posts.push({ url: url.slice(0, 140), status: res.status() });
+                        const rec = { t: 'resp', method: req.method(), url: url.slice(0, 140), status: res.status() };
+                        netlog.push(rec);
+                        if (req.method() === 'POST' && /signup|register|account|verify|api|graphql/i.test(url)) {
+                            posts.push({ url: rec.url, status: rec.status });
+                        }
                     } catch { /* 忽略单个响应解析失败 */ }
+                };
+                const onRequestFailed = (req) => {
+                    try {
+                        if (req.method() === 'GET') return;
+                        netlog.push({
+                            t: 'fail', method: req.method(), url: String(req.url()).slice(0, 140),
+                            error: String(req.failure()?.errorText || '').slice(0, 60),
+                        });
+                    } catch { /* 忽略 */ }
+                };
+                const onPageError = (err) => {
+                    netlog.push({ t: 'pageerror', msg: String(err?.message || err).slice(0, 140) });
+                };
+                const onNav = (frame) => {
+                    if (frame === this.page.mainFrame()) netlog.push({ t: 'nav', url: String(frame.url()).slice(0, 140) });
                 };
                 if (step.requestsEmail) {
                     this.page.on('response', onResponse);
+                    this.page.on('requestfailed', onRequestFailed);
+                    this.page.on('pageerror', onPageError);
+                    this.page.on('framenavigated', onNav);
                     this.vars.emailRequestedAt = Date.now();
                     this.vars.emailSeenIds = [];
                     if (this.deps.mailbox?.snapshot) {
@@ -221,9 +245,16 @@ export class FlowRunner {
                 if (step.requestsEmail) {
                     // 给提交与发信请求留出落地时间，再把回执写进日志/变量
                     await this.page.waitForTimeout(Number(step.receiptWaitMs || 4000));
-                    try { this.page.off('response', onResponse); } catch { /* 已卸载 */ }
+                    for (const [ev, fn] of [['response', onResponse], ['requestfailed', onRequestFailed], ['pageerror', onPageError], ['framenavigated', onNav]]) {
+                        try { this.page.off(ev, fn); } catch { /* 已卸载 */ }
+                    }
                     this.vars.submitReceipts = posts;
-                    this.log('[submitReceipt] ' + JSON.stringify(posts.slice(0, 6)));
+                    this.vars.netlog = netlog;
+                    const fails = netlog.filter((x) => x.t === 'fail').slice(0, 3);
+                    const errs = netlog.filter((x) => x.t === 'pageerror').slice(0, 3);
+                    const navs = netlog.filter((x) => x.t === 'nav').slice(0, 2);
+                    this.log('[submitReceipt] posts=' + JSON.stringify(posts.slice(0, 6))
+                        + ' fails=' + JSON.stringify(fails) + ' errs=' + JSON.stringify(errs) + ' navs=' + JSON.stringify(navs));
                 }
                 if (step.requireSignupPost) {
                     // 硬判据：提交后必须看到一次「业务提交」的成功回执才算受理。
