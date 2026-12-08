@@ -108,6 +108,8 @@ export const SELECTORS = Object.freeze({
     ],
     // digitalocean 实测：注册成功后落 /welcome?onboarding_step=confirm_email_address，
     // 文案是 'Confirm your email address / We sent an email to ...'
+    // chatgpt 注册完成后的欢迎弹层（2026-12-08 实测）："You're all set"
+    chatgptWelcomeMarker: ['text="You\'re all set"', 'text=/You.re all set/i', 'text=/Chats may be reviewed and used for training/i'],
     confirmEmailMarker: [
         'text=Confirm your email address',
         'text=/We sent an email to/i',
@@ -289,7 +291,8 @@ const EMAIL_OTP_THEN_PROFILE = [
     { kind: 'fill', to: 'nameInput', value: '$fullName', optional: true },
     { kind: 'fill', to: 'ageInput', value: '$age', optional: true },
     { kind: 'click', to: 'continueButton', settleMs: 5000 },
-    { kind: 'waitVisible', ready: [{ key: 'successMarker' }, { urlPattern: 'chatgpt\\.com\\/?$|/c/|onboarding' }], timeout: 45000 }
+    // 成功判据：实测落 https://chatgpt.com/ 且文案 "You're all set"（一个欢迎弹层，不是错误）
+    { kind: 'waitVisible', ready: [{ key: 'chatgptWelcomeMarker' }, { key: 'successMarker' }, { urlPattern: '^https://chatgpt\\.com/?$' }], timeout: 45000 }
 ];
 
 // 「先验邮箱、后设密码」型（微软 outlook 实测）：
