@@ -4,7 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
-import { pipeline } from 'node:stream';
+import { Transform, pipeline } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { WebSocketServer } from 'ws';
@@ -183,30 +183,336 @@ function detectSyncArchiveCodecMagic(buf) {
     return null;
 }
 
-function readRawBody(req, maxBytes = DEFAULT_MAX_ARCHIVE_BYTES) {
+const DEFAULT_BANDWIDTH_UP_MBPS = Math.max(1, Number(process.env.CAMOUFOX_BANDWIDTH_UP_MBPS) || 12);
+const DEFAULT_BANDWIDTH_DOWN_MBPS = Math.max(1, Number(process.env.CAMOUFOX_BANDWIDTH_DOWN_MBPS) || 12);
+const WATERMARK_WINDOW_MS = 3_000;
+const NIC_SAMPLE_MIN_INTERVAL_MS = 500;
+const VIRTUAL_NIC_PREFIXES = ['lo', 'docker', 'veth', 'br-', 'virbr', 'tailscale', 'wg', 'tun', 'tap', 'cni', 'flannel', 'kube'];
+
+/**
+ * Pure watermark rate allocator for constrained VPS links (e.g. 12 Mbps up/down).
+ * Always reserves >=20% headroom for control-plane API, auth, heartbeats, SSH and metadataOnly pulls.
+ */
+export function computeBandwidthWatermarkPolicy({
+    upMbps = 12,
+    downMbps = 12,
+    txBps = 0,
+    rxBps = 0,
+    activeUploads = 0,
+    activeDownloads = 0,
+    activeStreams = 0,
+    maxConcurrentUploads = 2,
+    ewmaUploadMs = 0
+} = {}) {
+    const safeUpMbps = Math.max(1, Number(upMbps) || 12);
+    const safeDownMbps = Math.max(1, Number(downMbps) || 12);
+    const upCapBps = Math.round((safeUpMbps * 1_000_000) / 8);
+    const downCapBps = Math.round((safeDownMbps * 1_000_000) / 8);
+    const curTx = Math.max(0, Number(txBps) || 0);
+    const curRx = Math.max(0, Number(rxBps) || 0);
+    const rxWatermark = downCapBps > 0 ? (curRx / downCapBps) : 0;
+    const txWatermark = upCapBps > 0 ? (curTx / upCapBps) : 0;
+    const watermark = Math.max(rxWatermark, txWatermark);
+
+    const uploads = Math.max(0, Number(activeUploads) || 0);
+    const downloads = Math.max(0, Number(activeDownloads) || 0);
+    const streams = Math.max(0, Number(activeStreams) || 0);
+    const maxUploads = Math.max(1, Number(maxConcurrentUploads) || 2);
+    const avgMs = Math.max(0, Number(ewmaUploadMs) || 0);
+
+    let level = 'idle';
+    if (watermark >= 0.85 || uploads >= maxUploads + 1) {
+        level = 'critical';
+    } else if (
+        watermark >= 0.65 ||
+        uploads >= maxUploads ||
+        downloads >= 3 ||
+        streams >= 2 ||
+        (avgMs > 12_000 && uploads >= 1)
+    ) {
+        level = 'high';
+    } else if (
+        watermark >= 0.35 ||
+        uploads >= 1 ||
+        downloads >= 1 ||
+        streams >= 1 ||
+        avgMs > 8_000
+    ) {
+        level = 'moderate';
+    }
+
+    // Per-direction dynamic ratios so a heavy upload doesn't starve downloads and vice versa,
+    // while still respecting combined congestion when overall level is high/critical.
+    const upRatio = level === 'critical'
+        ? 0.12
+        : (rxWatermark >= 0.65 || level === 'high'
+            ? 0.22
+            : (rxWatermark >= 0.35 || level === 'moderate' ? 0.42 : 0.65));
+    const downRatio = level === 'critical'
+        ? 0.20
+        : (txWatermark >= 0.65 || level === 'high'
+            ? 0.35
+            : (txWatermark >= 0.35 || level === 'moderate' ? 0.55 : 0.75));
+
+    const minUploadFloor = Math.min(Math.round(downCapBps * 0.10), 96 * 1024);
+    const minDownloadFloor = Math.min(Math.round(upCapBps * 0.12), 128 * 1024);
+    const recommendedUploadBps = Math.max(
+        Math.max(32 * 1024, minUploadFloor),
+        Math.round((downCapBps * upRatio) / Math.max(1, uploads))
+    );
+    const recommendedDownloadBps = Math.max(
+        Math.max(48 * 1024, minDownloadFloor),
+        Math.round((upCapBps * downRatio) / Math.max(1, downloads))
+    );
+
+    const busy = level === 'high' || level === 'critical';
+    const recommendedDelayMs = level === 'critical'
+        ? Math.min(15_000, 8_000 + uploads * 2_000 + streams * 1_500)
+        : (level === 'high'
+            ? Math.min(10_000, 4_500 + uploads * 1_500 + streams * 1_000)
+            : (level === 'moderate'
+                ? Math.min(4_000, 1_200 + uploads * 800 + streams * 600)
+                : 0));
+
+    return {
+        level,
+        busy,
+        upMbps: safeUpMbps,
+        downMbps: safeDownMbps,
+        upCapBps,
+        downCapBps,
+        txBps: Math.round(curTx),
+        rxBps: Math.round(curRx),
+        txWatermarkPct: Math.round(txWatermark * 1000) / 10,
+        rxWatermarkPct: Math.round(rxWatermark * 1000) / 10,
+        watermarkPct: Math.round(watermark * 1000) / 10,
+        recommendedUploadBps,
+        recommendedDownloadBps,
+        recommendedDelayMs
+    };
+}
+
+function readLinuxHostNicTotals() {
+    if (process.platform !== 'linux') return null;
+    try {
+        const text = fs.readFileSync('/proc/net/dev', 'utf8');
+        let rxTotal = 0;
+        let txTotal = 0;
+        let matched = 0;
+        for (const rawLine of text.split('\n')) {
+            const colonIdx = rawLine.indexOf(':');
+            if (colonIdx <= 0) continue;
+            const iface = rawLine.slice(0, colonIdx).trim();
+            if (!iface) continue;
+            if (VIRTUAL_NIC_PREFIXES.some((p) => iface === p || iface.startsWith(p))) continue;
+            const fields = rawLine.slice(colonIdx + 1).trim().split(/\s+/);
+            if (fields.length < 9) continue;
+            const rx = Number(fields[0]);
+            const tx = Number(fields[8]);
+            if (Number.isFinite(rx) && Number.isFinite(tx)) {
+                rxTotal += rx;
+                txTotal += tx;
+                matched += 1;
+            }
+        }
+        return matched > 0 ? { rxTotal, txTotal, at: Date.now() } : null;
+    } catch {
+        return null;
+    }
+}
+
+function createAdaptiveRateThrottleTransform({ getRateBps, onBytes, chunkSize = 32 * 1024 } = {}) {
+    let windowStartMs = Date.now();
+    let windowBytes = 0;
+    let delayTimer = null;
+
+    const tr = new Transform({
+        transform(chunk, _encoding, callback) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (buf.length === 0) {
+                callback();
+                return;
+            }
+            let offset = 0;
+            const pump = () => {
+                if (tr.destroyed) {
+                    callback();
+                    return;
+                }
+                const slice = buf.length - offset <= chunkSize
+                    ? buf.subarray(offset)
+                    : buf.subarray(offset, offset + chunkSize);
+                offset += slice.length;
+                if (typeof onBytes === 'function') {
+                    try { onBytes(slice.length); } catch {}
+                }
+                tr.push(slice);
+
+                const rateBps = typeof getRateBps === 'function' ? Number(getRateBps()) : 0;
+                const now = Date.now();
+                if (now - windowStartMs > 2000) {
+                    windowStartMs = now;
+                    windowBytes = 0;
+                }
+                windowBytes += slice.length;
+                let waitMs = 0;
+                if (Number.isFinite(rateBps) && rateBps > 0) {
+                    const expectedMs = (windowBytes * 1000) / rateBps;
+                    const elapsedMs = now - windowStartMs;
+                    waitMs = Math.min(1000, Math.max(0, Math.round(expectedMs - elapsedMs)));
+                }
+
+                const next = () => {
+                    if (offset < buf.length) pump();
+                    else callback();
+                };
+                if (waitMs >= 10) {
+                    delayTimer = setTimeout(() => {
+                        delayTimer = null;
+                        next();
+                    }, waitMs);
+                    delayTimer.unref?.();
+                } else {
+                    next();
+                }
+            };
+            pump();
+        },
+        destroy(err, callback) {
+            if (delayTimer) {
+                clearTimeout(delayTimer);
+                delayTimer = null;
+            }
+            callback(err);
+        }
+    });
+    return tr;
+}
+
+async function sendPacedBuffer(res, buf, { getRateBps, onBytes, chunkSize = 32 * 1024 } = {}) {
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        res.end();
+        return;
+    }
+    const initialRate = typeof getRateBps === 'function' ? Number(getRateBps()) : 0;
+    if (buf.length <= chunkSize || !Number.isFinite(initialRate) || initialRate <= 0) {
+        if (typeof onBytes === 'function') {
+            try { onBytes(buf.length); } catch {}
+        }
+        res.end(buf);
+        return;
+    }
+    let windowStartMs = Date.now();
+    let windowBytes = 0;
+    for (let offset = 0; offset < buf.length; offset += chunkSize) {
+        if (res.destroyed || res.writableEnded) return;
+        const slice = buf.subarray(offset, Math.min(buf.length, offset + chunkSize));
+        if (typeof onBytes === 'function') {
+            try { onBytes(slice.length); } catch {}
+        }
+        const ok = res.write(slice);
+        if (!ok && !res.destroyed) {
+            await new Promise((resolve) => {
+                const done = () => {
+                    res.removeListener('drain', done);
+                    res.removeListener('close', done);
+                    res.removeListener('error', done);
+                    resolve();
+                };
+                res.once('drain', done);
+                res.once('close', done);
+                res.once('error', done);
+            });
+        }
+        if (res.destroyed || res.writableEnded) return;
+        const rateBps = typeof getRateBps === 'function' ? Number(getRateBps()) : initialRate;
+        const now = Date.now();
+        if (now - windowStartMs > 2000) {
+            windowStartMs = now;
+            windowBytes = 0;
+        }
+        windowBytes += slice.length;
+        if (Number.isFinite(rateBps) && rateBps > 0 && offset + slice.length < buf.length) {
+            const expectedMs = (windowBytes * 1000) / rateBps;
+            const elapsedMs = now - windowStartMs;
+            const waitMs = Math.min(1000, Math.max(0, Math.round(expectedMs - elapsedMs)));
+            if (waitMs >= 10) {
+                await new Promise((r) => setTimeout(r, waitMs));
+            }
+        }
+    }
+    if (!res.destroyed && !res.writableEnded) {
+        res.end();
+    }
+}
+
+function readRawBody(req, maxBytes = DEFAULT_MAX_ARCHIVE_BYTES, { getRateBps = null, onBytes = null } = {}) {
     return new Promise((resolve, reject) => {
         const chunks = [];
         let total = 0;
         let settled = false;
+        let windowStartMs = Date.now();
+        let windowBytes = 0;
+        let resumeTimer = null;
+
+        const clearResume = () => {
+            if (resumeTimer) {
+                clearTimeout(resumeTimer);
+                resumeTimer = null;
+            }
+        };
+
         req.on('data', (chunk) => {
             if (settled) return;
             total += chunk.length;
+            if (typeof onBytes === 'function') {
+                try { onBytes(chunk.length); } catch {}
+            }
             if (total > maxBytes) {
                 settled = true;
+                clearResume();
                 reject(Object.assign(new Error(`上传内容超过最大限制 (${Math.round(maxBytes / (1024 * 1024))} MB)`), { status: 413 }));
                 req.destroy();
                 return;
             }
             chunks.push(chunk);
+
+            if (typeof getRateBps === 'function' && total > 32 * 1024) {
+                const rateBps = Number(getRateBps());
+                const now = Date.now();
+                if (now - windowStartMs > 2000) {
+                    windowStartMs = now;
+                    windowBytes = 0;
+                }
+                windowBytes += chunk.length;
+                if (Number.isFinite(rateBps) && rateBps > 0) {
+                    const expectedMs = (windowBytes * 1000) / rateBps;
+                    const elapsedMs = now - windowStartMs;
+                    const waitMs = Math.min(1000, Math.max(0, Math.round(expectedMs - elapsedMs)));
+                    if (waitMs >= 15 && !resumeTimer) {
+                        req.pause();
+                        resumeTimer = setTimeout(() => {
+                            resumeTimer = null;
+                            if (!settled && !req.destroyed) req.resume();
+                        }, waitMs);
+                        resumeTimer.unref?.();
+                    }
+                }
+            }
         });
         req.on('end', () => {
             if (settled) return;
             settled = true;
+            clearResume();
             resolve(Buffer.concat(chunks));
+        });
+        req.on('close', () => {
+            clearResume();
         });
         req.on('error', (err) => {
             if (settled) return;
             settled = true;
+            clearResume();
             reject(err);
         });
     });
@@ -515,7 +821,10 @@ export function createCloudGateway({
     trustProxy = TRUST_PROXY,
     internalToken = STUDIO_INTERNAL_TOKEN,
     allowedOrigins = ALLOWED_ORIGINS,
-    telemetryDuplexOptions = null
+    telemetryDuplexOptions = null,
+    bandwidthUpMbps = DEFAULT_BANDWIDTH_UP_MBPS,
+    bandwidthDownMbps = DEFAULT_BANDWIDTH_DOWN_MBPS,
+    enableHostNicMeter = true
 } = {}) {
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
@@ -667,10 +976,71 @@ export function createCloudGateway({
         1,
         Number(process.env.CAMOUFOX_MAX_CONCURRENT_SYNC_UPLOADS) || 2
     );
+    const configuredUpMbps = Math.max(1, Number(bandwidthUpMbps) || DEFAULT_BANDWIDTH_UP_MBPS);
+    const configuredDownMbps = Math.max(1, Number(bandwidthDownMbps) || DEFAULT_BANDWIDTH_DOWN_MBPS);
     let activeSyncUploads = 0;
     let activeSyncDownloads = 0;
+    let activeReleaseDownloads = 0;
     let ewmaUploadMs = 0;
     let ewmaUploadBps = 0;
+
+    // 3-second sliding window gateway byte counters + Linux /proc/net/dev NIC sampler
+    const rxSamples = [];
+    const txSamples = [];
+    let prevNicSample = enableHostNicMeter ? readLinuxHostNicTotals() : null;
+    let cachedNicRates = { at: 0, rxBps: 0, txBps: 0 };
+
+    function pruneAndSumWindow(arr, now) {
+        const cutoff = now - WATERMARK_WINDOW_MS;
+        let i = 0;
+        while (i < arr.length && arr[i].t < cutoff) i += 1;
+        if (i > 0) arr.splice(0, i);
+        let sum = 0;
+        for (let j = 0; j < arr.length; j += 1) sum += arr[j].b;
+        const spanMs = arr.length > 0 ? Math.max(1000, now - arr[0].t) : WATERMARK_WINDOW_MS;
+        return (sum * 1000) / spanMs;
+    }
+
+    function recordGatewayRxBytes(n) {
+        const b = Number(n) || 0;
+        if (b <= 0) return;
+        const now = Date.now();
+        rxSamples.push({ t: now, b });
+        if (rxSamples.length > 256) pruneAndSumWindow(rxSamples, now);
+    }
+
+    function recordGatewayTxBytes(n) {
+        const b = Number(n) || 0;
+        if (b <= 0) return;
+        const now = Date.now();
+        txSamples.push({ t: now, b });
+        if (txSamples.length > 256) pruneAndSumWindow(txSamples, now);
+    }
+
+    function sampleHostNicRates(now) {
+        if (!enableHostNicMeter || process.platform !== 'linux') {
+            return { rxBps: 0, txBps: 0, active: false };
+        }
+        if (now - cachedNicRates.at < NIC_SAMPLE_MIN_INTERVAL_MS) {
+            return { rxBps: cachedNicRates.rxBps, txBps: cachedNicRates.txBps, active: true };
+        }
+        const cur = readLinuxHostNicTotals();
+        if (!cur) return { rxBps: 0, txBps: 0, active: false };
+        if (prevNicSample && cur.at > prevNicSample.at) {
+            const dtSec = (cur.at - prevNicSample.at) / 1000;
+            const dRx = Math.max(0, cur.rxTotal - prevNicSample.rxTotal);
+            const dTx = Math.max(0, cur.txTotal - prevNicSample.txTotal);
+            cachedNicRates = {
+                at: cur.at,
+                rxBps: dtSec > 0 ? dRx / dtSec : 0,
+                txBps: dtSec > 0 ? dTx / dtSec : 0
+            };
+        } else {
+            cachedNicRates.at = cur.at;
+        }
+        prevNicSample = cur;
+        return { rxBps: cachedNicRates.rxBps, txBps: cachedNicRates.txBps, active: true };
+    }
 
     function recordSyncUploadMetrics(durationMs, wireBytes) {
         const dur = Math.max(1, Number(durationMs) || 1);
@@ -684,42 +1054,54 @@ export function createCloudGateway({
     }
 
     function getSyncLoadSnapshot() {
+        const now = Date.now();
+        const gwRxBps = pruneAndSumWindow(rxSamples, now);
+        const gwTxBps = pruneAndSumWindow(txSamples, now);
+        const nic = sampleHostNicRates(now);
+        const rxBps = Math.max(gwRxBps, nic.rxBps);
+        const txBps = Math.max(gwTxBps, nic.txBps);
         const activeStreamsCount = typeof streams.listSessions === 'function'
             ? (streams.listSessions() || []).length
             : 0;
-        let level = 'idle';
-        if (
-            activeSyncUploads >= maxConcurrentSyncUploads ||
-            activeSyncDownloads >= 2 ||
-            activeStreamsCount >= 2 ||
-            (ewmaUploadMs > 12_000 && activeSyncUploads >= 1)
-        ) {
-            level = 'busy';
-        } else if (
-            activeSyncUploads >= 1 ||
-            activeSyncDownloads >= 1 ||
-            activeStreamsCount >= 1 ||
-            ewmaUploadMs > 8_000
-        ) {
-            level = 'moderate';
-        }
-        const recommendedDelayMs = level === 'busy'
-            ? Math.min(15_000, 5_000 + activeSyncUploads * 2_500 + activeStreamsCount * 1_500)
-            : (level === 'moderate'
-                ? Math.min(6_000, 1_500 + activeSyncUploads * 1_000 + activeStreamsCount * 1_000)
-                : 0);
+        const totalDownloads = activeSyncDownloads + activeReleaseDownloads;
+        const policy = computeBandwidthWatermarkPolicy({
+            upMbps: configuredUpMbps,
+            downMbps: configuredDownMbps,
+            txBps,
+            rxBps,
+            activeUploads: activeSyncUploads,
+            activeDownloads: totalDownloads,
+            activeStreams: activeStreamsCount,
+            maxConcurrentUploads: maxConcurrentSyncUploads,
+            ewmaUploadMs
+        });
         return {
             ok: true,
-            busy: level === 'busy',
-            level,
+            busy: policy.busy,
+            level: policy.level,
             activeUploads: activeSyncUploads,
-            activeDownloads: activeSyncDownloads,
+            activeDownloads: totalDownloads,
+            activeReleaseDownloads,
             activeStreams: activeStreamsCount,
             maxConcurrentUploads: maxConcurrentSyncUploads,
             ewmaUploadMs: Math.round(ewmaUploadMs),
             ewmaUploadBps: Math.round(ewmaUploadBps),
-            recommendedDelayMs,
-            timestamp: new Date().toISOString()
+            recommendedUploadBps: policy.recommendedUploadBps,
+            recommendedDownloadBps: policy.recommendedDownloadBps,
+            recommendedDelayMs: policy.recommendedDelayMs,
+            bandwidth: {
+                upMbps: policy.upMbps,
+                downMbps: policy.downMbps,
+                upCapBps: policy.upCapBps,
+                downCapBps: policy.downCapBps,
+                txBps: policy.txBps,
+                rxBps: policy.rxBps,
+                txWatermarkPct: policy.txWatermarkPct,
+                rxWatermarkPct: policy.rxWatermarkPct,
+                watermarkPct: policy.watermarkPct,
+                source: nic.active ? 'nic+gateway' : 'gateway'
+            },
+            timestamp: new Date(now).toISOString()
         };
     }
 
@@ -1148,7 +1530,19 @@ export function createCloudGateway({
                     return;
                 }
                 const stream = fs.createReadStream(asset.filePath, { start, end });
-                pipeline(stream, res, (err) => {
+                activeReleaseDownloads += 1;
+                let released = false;
+                const finishDl = () => {
+                    if (released) return;
+                    released = true;
+                    activeReleaseDownloads = Math.max(0, activeReleaseDownloads - 1);
+                };
+                const throttle = createAdaptiveRateThrottleTransform({
+                    getRateBps: () => getSyncLoadSnapshot().recommendedDownloadBps,
+                    onBytes: recordGatewayTxBytes
+                });
+                pipeline(stream, throttle, res, (err) => {
+                    finishDl();
                     if (err && !res.destroyed) {
                         try { res.destroy(); } catch {}
                     }
@@ -1165,7 +1559,19 @@ export function createCloudGateway({
                 return;
             }
             const stream = fs.createReadStream(asset.filePath);
-            pipeline(stream, res, (err) => {
+            activeReleaseDownloads += 1;
+            let released = false;
+            const finishDl = () => {
+                if (released) return;
+                released = true;
+                activeReleaseDownloads = Math.max(0, activeReleaseDownloads - 1);
+            };
+            const throttle = createAdaptiveRateThrottleTransform({
+                getRateBps: () => getSyncLoadSnapshot().recommendedDownloadBps,
+                onBytes: recordGatewayTxBytes
+            });
+            pipeline(stream, throttle, res, (err) => {
+                finishDl();
                 if (err && !res.destroyed) {
                     try { res.destroy(); } catch {}
                 }
@@ -2459,6 +2865,7 @@ export function createCloudGateway({
                 const rawBytesHeader = Number.isFinite(Number(metaBundle?.dataArchiveRawBytes))
                     ? Number(metaBundle.dataArchiveRawBytes)
                     : 0;
+                const pullLoad = getSyncLoadSnapshot();
                 const headers = {
                     'Content-Type': SYNC_FRAME_CONTENT_TYPE,
                     'Content-Length': String(encoded.frame.length),
@@ -2471,13 +2878,29 @@ export function createCloudGateway({
                     'X-Sync-Raw-Bytes': String(rawBytesHeader),
                     'X-Sync-Archive-Bytes': String(encoded.archiveBytes),
                     'X-Sync-Meta-Encoding': encoded.metaEncoding,
-                    'X-Sync-Archive-Unchanged': archiveUnchanged ? '1' : '0'
+                    'X-Sync-Archive-Unchanged': archiveUnchanged ? '1' : '0',
+                    'X-Sync-Load-Level': pullLoad.level,
+                    'X-Sync-Watermark-Pct': String(pullLoad.bandwidth.watermarkPct),
+                    'X-Sync-Recommended-Upload-Bps': String(pullLoad.recommendedUploadBps)
                 };
                 for (const [k, v] of Object.entries(headers)) {
                     res.setHeader(k, v);
                 }
                 res.writeHead(200);
-                res.end(encoded.frame);
+                if (!archiveUnchanged && encoded.frame.length > 32 * 1024) {
+                    activeSyncDownloads += 1;
+                    try {
+                        await sendPacedBuffer(res, encoded.frame, {
+                            getRateBps: () => getSyncLoadSnapshot().recommendedDownloadBps,
+                            onBytes: recordGatewayTxBytes
+                        });
+                    } finally {
+                        activeSyncDownloads = Math.max(0, activeSyncDownloads - 1);
+                    }
+                } else {
+                    recordGatewayTxBytes(encoded.frame.length);
+                    res.end(encoded.frame);
+                }
                 return;
             }
 
@@ -2492,17 +2915,23 @@ export function createCloudGateway({
 
         if (pathname === '/api/sync/push-profile' && req.method === 'POST') {
             const syncPriority = String(req.headers['x-camoufox-sync-priority'] || 'user').trim().toLowerCase();
-            if (syncPriority === 'background' && activeSyncUploads >= maxConcurrentSyncUploads) {
-                const load = getSyncLoadSnapshot();
-                res.setHeader('Retry-After', String(Math.max(3, Math.ceil((load.recommendedDelayMs || 5000) / 1000))));
-                res.setHeader('X-Sync-Load-Level', load.level);
-                res.setHeader('X-Sync-Retry-After-Ms', String(load.recommendedDelayMs || 5000));
+            const preLoad = getSyncLoadSnapshot();
+            if (
+                syncPriority === 'background' &&
+                (activeSyncUploads >= maxConcurrentSyncUploads || preLoad.level === 'critical' || preLoad.bandwidth.rxWatermarkPct >= 80)
+            ) {
+                const retryMs = preLoad.recommendedDelayMs || 5000;
+                res.setHeader('Retry-After', String(Math.max(3, Math.ceil(retryMs / 1000))));
+                res.setHeader('X-Sync-Load-Level', preLoad.level);
+                res.setHeader('X-Sync-Watermark-Pct', String(preLoad.bandwidth.watermarkPct));
+                res.setHeader('X-Sync-Recommended-Upload-Bps', String(preLoad.recommendedUploadBps));
+                res.setHeader('X-Sync-Retry-After-Ms', String(retryMs));
                 sendJson(res, 503, {
-                    error: '云服务器当前同步通道繁忙，后台将稍后自动异步上传。',
+                    error: `云服务器带宽水位较高（${preLoad.bandwidth.watermarkPct}%），后台将稍后自动异步上传。`,
                     code: 'server_busy',
                     busy: true,
-                    retryAfterMs: load.recommendedDelayMs || 5000,
-                    load
+                    retryAfterMs: retryMs,
+                    load: preLoad
                 });
                 return;
             }
@@ -2515,7 +2944,10 @@ export function createCloudGateway({
             let wireBytes = 0;
 
             if (hasSyncBinaryContentType(req)) {
-                const wireBuf = await readRawBody(req, SYNC_MAX_BODY_BYTES);
+                const wireBuf = await readRawBody(req, SYNC_MAX_BODY_BYTES, {
+                    getRateBps: () => getSyncLoadSnapshot().recommendedUploadBps,
+                    onBytes: recordGatewayRxBytes
+                });
                 wireBytes = wireBuf.length;
                 let decoded;
                 try {
@@ -2881,6 +3313,8 @@ export function createCloudGateway({
             recordSyncUploadMetrics(Date.now() - pushStartedAt, wireBytes || dataBytes);
             const postLoad = getSyncLoadSnapshot();
             res.setHeader('X-Sync-Load-Level', postLoad.level);
+            res.setHeader('X-Sync-Watermark-Pct', String(postLoad.bandwidth.watermarkPct));
+            res.setHeader('X-Sync-Recommended-Upload-Bps', String(postLoad.recommendedUploadBps));
             res.setHeader('X-Sync-Retry-After-Ms', String(postLoad.recommendedDelayMs || 0));
             sendTelemetryJson(req, res, 200, {
                 ...(result && typeof result === 'object' ? result : {}),

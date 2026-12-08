@@ -266,7 +266,8 @@ export async function requestCloudGatewayBinary(
         headers: extraHeaders = {},
         duplex = null,
         timeoutMs = 180_000,
-        signal = null
+        signal = null,
+        maxBytesPerSec = 0
     } = {}
 ) {
     const parsed = new URL(serverUrl);
@@ -405,9 +406,76 @@ export async function requestCloudGatewayBinary(
         }
 
         if (payloadBuf) {
-            req.write(payloadBuf);
+            const resolveRateBps = () => {
+                const raw = typeof maxBytesPerSec === 'function' ? Number(maxBytesPerSec()) : Number(maxBytesPerSec);
+                return Number.isFinite(raw) && raw > 0 ? raw : 0;
+            };
+            const initialRate = resolveRateBps();
+            const chunkSize = 16 * 1024;
+            if (initialRate > 0 && payloadBuf.length > chunkSize * 2) {
+                void (async () => {
+                    let windowStartMs = Date.now();
+                    let windowBytes = 0;
+                    for (let offset = 0; offset < payloadBuf.length; offset += chunkSize) {
+                        if (settled || signal?.aborted || req.destroyed) return;
+                        const slice = payloadBuf.subarray(offset, Math.min(payloadBuf.length, offset + chunkSize));
+                        const ok = req.write(slice);
+                        if (!ok && !settled && !req.destroyed) {
+                            await new Promise((r) => {
+                                const done = () => {
+                                    req.removeListener('drain', done);
+                                    req.removeListener('close', done);
+                                    req.removeListener('error', done);
+                                    r();
+                                };
+                                req.once('drain', done);
+                                req.once('close', done);
+                                req.once('error', done);
+                            });
+                        }
+                        if (settled || signal?.aborted || req.destroyed) return;
+                        const rateBps = resolveRateBps() || initialRate;
+                        const now = Date.now();
+                        if (now - windowStartMs > 2000) {
+                            windowStartMs = now;
+                            windowBytes = 0;
+                        }
+                        windowBytes += slice.length;
+                        if (rateBps > 0 && offset + slice.length < payloadBuf.length) {
+                            const expectedMs = (windowBytes * 1000) / rateBps;
+                            const elapsedMs = now - windowStartMs;
+                            const waitMs = Math.min(1000, Math.max(0, Math.round(expectedMs - elapsedMs)));
+                            if (waitMs >= 10) {
+                                await new Promise((r) => {
+                                    let onAbortWait = null;
+                                    const t = setTimeout(() => {
+                                        if (signal && onAbortWait) {
+                                            try { signal.removeEventListener('abort', onAbortWait); } catch {}
+                                        }
+                                        r();
+                                    }, waitMs);
+                                    if (signal && typeof signal.addEventListener === 'function') {
+                                        onAbortWait = () => {
+                                            clearTimeout(t);
+                                            r();
+                                        };
+                                        signal.addEventListener('abort', onAbortWait, { once: true });
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    if (!settled && !signal?.aborted && !req.destroyed) {
+                        req.end();
+                    }
+                })().catch(finishReject);
+            } else {
+                req.write(payloadBuf);
+                req.end();
+            }
+        } else {
+            req.end();
         }
-        req.end();
     });
 }
 

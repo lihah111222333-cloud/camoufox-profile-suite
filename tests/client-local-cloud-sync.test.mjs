@@ -4,9 +4,13 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createCloudGateway } from '../ops/cloud-server/gateway.mjs';
+import {
+    computeBandwidthWatermarkPolicy,
+    createCloudGateway
+} from '../ops/cloud-server/gateway.mjs';
 import {
     extractCloudSessionCookieFromHeaders,
+    requestCloudGatewayBinary,
     requestCloudGatewayJson
 } from '../fingerprint/desktop/cloud-bridge.mjs';
 import {
@@ -986,6 +990,66 @@ test('v1.1.18 non-blocking reopen, server load-aware async upload, cross-device 
         assert.ok(html.includes('const canShowCloudLaunch = Boolean(state.isAdmin);'));
         assert.ok(html.includes('canShowCloudLaunch && canLaunch && !isRunningLocallyHere'));
         assert.ok(html.includes('data-action="pull-local-profile"'));
+    } finally {
+        await stack.gw.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('v1.1.19 12Mbps watermark bandwidth policy & real byte-level pacing on server + client', async () => {
+    // 1. Pure 4-tier watermark policy verification on 12 Mbps up/down link (1,500,000 B/s)
+    const pIdle = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 100_000, txBps: 50_000 });
+    assert.equal(pIdle.level, 'idle');
+    assert.equal(pIdle.busy, false);
+    assert.equal(pIdle.recommendedUploadBps, 975_000);
+    assert.equal(pIdle.recommendedDownloadBps, 1_125_000);
+
+    const pMod = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 750_000, txBps: 100_000 });
+    assert.equal(pMod.level, 'moderate');
+    assert.equal(pMod.busy, false);
+    assert.equal(pMod.recommendedUploadBps, 630_000);
+
+    const pHigh = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 1_080_000, txBps: 100_000 });
+    assert.equal(pHigh.level, 'high');
+    assert.equal(pHigh.busy, true);
+    assert.equal(pHigh.recommendedUploadBps, 330_000);
+    assert.ok(pHigh.recommendedDelayMs >= 4500);
+
+    const pCrit = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 1_350_000, txBps: 1_350_000, activeUploads: 2 });
+    assert.equal(pCrit.level, 'critical');
+    assert.equal(pCrit.busy, true);
+    assert.ok(pCrit.recommendedUploadBps <= 180_000);
+    assert.ok(pCrit.recommendedDownloadBps <= 300_000);
+
+    // 2. Live gateway /api/sync/load bandwidth telemetry + real client paced upload timing
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-v1119-'));
+    const stack = await createTestCloudStack(tmpDir);
+    try {
+        const loadRes = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/sync/load',
+            method: 'GET',
+            cookie: stack.adminCookie
+        });
+        assert.equal(loadRes.status, 200);
+        assert.equal(loadRes.json?.bandwidth?.upMbps, 12);
+        assert.equal(loadRes.json?.bandwidth?.downMbps, 12);
+        assert.ok(loadRes.json?.recommendedUploadBps > 0);
+        assert.ok(loadRes.json?.recommendedDownloadBps > 0);
+
+        // Verify real client-side byte pacing in requestCloudGatewayBinary (128 KB @ 256 KB/s -> >= 250ms)
+        const payload = Buffer.alloc(128 * 1024, 0x41);
+        const t0 = Date.now();
+        await requestCloudGatewayBinary(stack.serverUrl, {
+            path: '/api/sync/push-profile',
+            method: 'POST',
+            cookie: stack.adminCookie,
+            contentType: 'application/octet-stream',
+            body: payload,
+            maxBytesPerSec: 256 * 1024,
+            timeoutMs: 10_000
+        }).catch(() => {});
+        const elapsedMs = Date.now() - t0;
+        assert.ok(elapsedMs >= 250, `Expected paced 128KB @ 256KB/s upload to take >=250ms, got ${elapsedMs}ms`);
     } finally {
         await stack.gw.close();
         fs.rmSync(tmpDir, { recursive: true, force: true });

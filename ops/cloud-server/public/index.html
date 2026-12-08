@@ -2656,11 +2656,12 @@
 
         if (inFlight.length > 0) {
           const first = inFlight[0];
+          const limitKb = first.maxUploadBps > 0 ? ` · 水位限速 ${Math.round(first.maxUploadBps / 1024)} KB/s` : '';
           badge.className = 'pill warn';
-          badge.textContent = first.phase === 'pulling' ? '⬇ 压缩拉取中…' : '⬆ 后台异步上传中…';
+          badge.textContent = first.phase === 'pulling' ? '⬇ 压缩拉取中…' : '⬆ 后台限速上传中…';
           summary.textContent = first.phase === 'pulling'
             ? `正在拉取「${first.profileName || first.profileId}」并准备本地启动…`
-            : `正在后台 Zstd-LDM 异步上传「${first.profileName || first.profileId}」到云端（不影响随时二次打开）…`;
+            : `正在后台 Zstd-LDM 异步上传「${first.profileName || first.profileId}」${limitKb}（不影响随时二次打开）…`;
         } else if (pending.length > 0) {
           const allDeferred = pending.every((x) => x && (x.deferred || x.serverBusy));
           badge.className = allDeferred ? 'pill warn' : 'danger';
@@ -2725,6 +2726,7 @@
             supported: Boolean(res?.supported),
             localRunnerReady: Boolean(res?.localRunnerReady),
             autoSyncOnClose: res?.autoSyncOnClose !== false,
+            serverLoad: res?.serverLoad || null,
             activeSessions: Array.isArray(res?.activeSessions) ? res.activeSessions : [],
             runningLocalIds: Array.isArray(res?.runningLocalIds) ? res.runningLocalIds : [],
             inFlight: Array.isArray(res?.inFlight) ? res.inFlight : [],

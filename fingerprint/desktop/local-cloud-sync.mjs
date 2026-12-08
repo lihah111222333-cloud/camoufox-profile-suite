@@ -555,19 +555,34 @@ export function createLocalCloudSyncManager({
         return false;
     }
 
+    function applyRttUploadCap(serverRecommendedBps, rttMs) {
+        const base = Number(serverRecommendedBps) > 0 ? Number(serverRecommendedBps) : (960 * 1024);
+        const rtt = Number(rttMs) || 0;
+        if (rtt >= busyProbeRttMs) return Math.min(base, 192 * 1024);
+        if (rtt >= 1000) return Math.min(base, 256 * 1024);
+        if (rtt >= 600) return Math.min(base, 512 * 1024);
+        return base;
+    }
+
     async function probeServerSyncLoad(cfg, cookie) {
         const startedAt = Date.now();
         if (typeof serverLoadProber === 'function') {
             try {
                 const custom = await Promise.resolve(serverLoadProber({ cfg, cookie }));
                 if (custom && typeof custom === 'object') {
-                    const busy = Boolean(custom.busy || custom.level === 'busy');
-                    const level = busy ? 'busy' : (custom.level === 'moderate' ? 'moderate' : 'idle');
+                    const busy = Boolean(custom.busy || custom.level === 'busy' || custom.level === 'high' || custom.level === 'critical');
+                    const level = custom.level || (busy ? 'high' : 'idle');
+                    const rttMs = Number(custom.rttMs) || (Date.now() - startedAt);
+                    const recUp = applyRttUploadCap(custom.recommendedUploadBps, rttMs);
                     lastServerLoad = {
                         level,
                         busy,
-                        rttMs: Number(custom.rttMs) || (Date.now() - startedAt),
+                        rttMs,
                         recommendedDelayMs: Number(custom.recommendedDelayMs) || (busy ? busyBaseDelayMs : 0),
+                        recommendedUploadBps: recUp,
+                        recommendedDownloadBps: Number(custom.recommendedDownloadBps) || 0,
+                        watermarkPct: Number(custom.watermarkPct ?? custom.bandwidth?.watermarkPct) || 0,
+                        bandwidth: custom.bandwidth || null,
                         activeUploads: Number(custom.activeUploads) || 0,
                         activeStreams: Number(custom.activeStreams) || 0,
                         checkedAt: new Date().toISOString()
@@ -580,6 +595,10 @@ export function createLocalCloudSyncManager({
                     busy: true,
                     rttMs: Date.now() - startedAt,
                     recommendedDelayMs: busyBaseDelayMs,
+                    recommendedUploadBps: 192 * 1024,
+                    recommendedDownloadBps: 0,
+                    watermarkPct: 100,
+                    bandwidth: null,
                     activeUploads: 0,
                     activeStreams: 0,
                     checkedAt: new Date().toISOString(),
@@ -598,18 +617,25 @@ export function createLocalCloudSyncManager({
             });
             const rttMs = Date.now() - startedAt;
             if (res.status === 200 && res.json?.ok) {
-                const busy = Boolean(res.json.busy) || rttMs >= busyProbeRttMs;
+                const srvLevel = String(res.json.level || 'idle');
+                const busy = Boolean(res.json.busy) || srvLevel === 'high' || srvLevel === 'critical' || rttMs >= busyProbeRttMs;
                 const level = busy
-                    ? 'busy'
-                    : ((res.json.level === 'moderate' || rttMs >= Math.max(600, Math.floor(busyProbeRttMs * 0.5))) ? 'moderate' : 'idle');
+                    ? (srvLevel === 'critical' ? 'critical' : 'high')
+                    : ((srvLevel === 'moderate' || rttMs >= Math.max(600, Math.floor(busyProbeRttMs * 0.5))) ? 'moderate' : 'idle');
                 const recommendedDelayMs = busy
                     ? Math.max(Number(res.json.recommendedDelayMs) || 0, busyBaseDelayMs)
                     : (level === 'moderate' ? Math.max(Number(res.json.recommendedDelayMs) || 0, 1500) : 0);
+                const recommendedUploadBps = applyRttUploadCap(res.json.recommendedUploadBps, rttMs);
+                const watermarkPct = Number(res.json.bandwidth?.watermarkPct) || 0;
                 lastServerLoad = {
                     level,
                     busy,
                     rttMs,
                     recommendedDelayMs,
+                    recommendedUploadBps,
+                    recommendedDownloadBps: Number(res.json.recommendedDownloadBps) || 0,
+                    watermarkPct,
+                    bandwidth: res.json.bandwidth || null,
                     activeUploads: Number(res.json.activeUploads) || 0,
                     activeDownloads: Number(res.json.activeDownloads) || 0,
                     activeStreams: Number(res.json.activeStreams) || 0,
@@ -621,10 +647,14 @@ export function createLocalCloudSyncManager({
                 // Backward compatibility with older gateways without /api/sync/load: fall back to RTT probe
                 const busy = rttMs >= busyProbeRttMs;
                 lastServerLoad = {
-                    level: busy ? 'busy' : 'idle',
+                    level: busy ? 'high' : 'idle',
                     busy,
                     rttMs,
                     recommendedDelayMs: busy ? busyBaseDelayMs : 0,
+                    recommendedUploadBps: applyRttUploadCap(960 * 1024, rttMs),
+                    recommendedDownloadBps: 0,
+                    watermarkPct: 0,
+                    bandwidth: null,
                     activeUploads: 0,
                     activeStreams: 0,
                     checkedAt: new Date().toISOString()
@@ -633,10 +663,14 @@ export function createLocalCloudSyncManager({
             }
             const busy = res.status === 503 || res.status === 429 || rttMs >= busyProbeRttMs;
             lastServerLoad = {
-                level: busy ? 'busy' : 'idle',
+                level: busy ? 'high' : 'idle',
                 busy,
                 rttMs,
                 recommendedDelayMs: busy ? busyBaseDelayMs : 0,
+                recommendedUploadBps: applyRttUploadCap(busy ? 256 * 1024 : 960 * 1024, rttMs),
+                recommendedDownloadBps: 0,
+                watermarkPct: 0,
+                bandwidth: null,
                 activeUploads: 0,
                 activeStreams: 0,
                 checkedAt: new Date().toISOString()
@@ -644,10 +678,14 @@ export function createLocalCloudSyncManager({
             return lastServerLoad;
         } catch (err) {
             lastServerLoad = {
-                level: 'busy',
+                level: 'high',
                 busy: true,
                 rttMs: Date.now() - startedAt,
                 recommendedDelayMs: busyBaseDelayMs,
+                recommendedUploadBps: 192 * 1024,
+                recommendedDownloadBps: 0,
+                watermarkPct: 100,
+                bandwidth: null,
                 activeUploads: 0,
                 activeStreams: 0,
                 checkedAt: new Date().toISOString(),
@@ -1158,6 +1196,7 @@ export function createLocalCloudSyncManager({
                     const scaled = Math.min(busyMaxDelayMs, Math.round(baseDelay * Math.pow(1.35, Math.min(4, deferCount - 1))));
                     const jitter = Math.round(scaled * (0.1 + Math.random() * 0.2));
                     const totalDelay = Math.min(busyMaxDelayMs, scaled + jitter);
+                    const wmText = load.watermarkPct > 0 ? `（水位 ${load.watermarkPct}%）` : '';
                     upsertPendingQueue({
                         ...nextReady,
                         deferred: true,
@@ -1165,7 +1204,7 @@ export function createLocalCloudSyncManager({
                         serverLoadLevel: load.level,
                         busyDeferCount: deferCount,
                         nextRetryAt: new Date(Date.now() + totalDelay).toISOString(),
-                        lastError: '服务器网络繁忙，空闲后将自动异步上传（可直接二次打开）'
+                        lastError: `服务器带宽繁忙${wmText}，空闲后自动限速上传（可直接二次打开）`
                     });
                     scheduleBackgroundDrain(totalDelay);
                     break;
@@ -1182,6 +1221,7 @@ export function createLocalCloudSyncManager({
                         auto: true,
                         forcePush: false,
                         priority: 'background',
+                        maxUploadBps: Number(load.recommendedUploadBps) || 0,
                         profileName: nextReady.profileName || '',
                         serverUrl: nextReady.serverUrl || cfg.serverUrl,
                         accountUser: nextReady.accountUser || '',
@@ -1252,6 +1292,7 @@ export function createLocalCloudSyncManager({
         forcePush = false,
         forceOverwrite = false,
         priority = 'user',
+        maxUploadBps = 0,
         profileName = '',
         serverUrl = '',
         accountUser = '',
@@ -1458,6 +1499,16 @@ export function createLocalCloudSyncManager({
                 let usedWireBytes = encoded.wireBytes;
 
                 const syncPriorityHeader = priority === 'background' ? 'background' : 'user';
+                // Resolve dynamic upload rate limit from server watermark guidance (always leaving headroom on 12M links)
+                let effectiveUploadBps = Number(maxUploadBps) || Number(lastServerLoad?.recommendedUploadBps) || 0;
+                if (effectiveUploadBps <= 0 && encoded.frame.length > 64 * 1024) {
+                    const freshLoad = await probeServerSyncLoad({ ...cfg, serverUrl: targetServerUrl }, cookie);
+                    effectiveUploadBps = Number(freshLoad?.recommendedUploadBps) || (960 * 1024);
+                }
+                const inFlightEntry = inFlightOps.get(id);
+                if (inFlightEntry) {
+                    inFlightEntry.maxUploadBps = effectiveUploadBps;
+                }
                 let pushRes = await requestWithReknock({ ...cfg, serverUrl: targetServerUrl }, {
                     path: '/api/sync/push-profile',
                     method: 'POST',
@@ -1471,6 +1522,7 @@ export function createLocalCloudSyncManager({
                     body: encoded.frame,
                     duplex: syncDuplex,
                     signal: uploadCtrl.signal,
+                    maxBytesPerSec: effectiveUploadBps,
                     timeoutMs: 180_000
                 });
 
@@ -1503,8 +1555,29 @@ export function createLocalCloudSyncManager({
                         body: legacyBody,
                         duplex: syncDuplex,
                         signal: uploadCtrl.signal,
+                        maxBytesPerSec: effectiveUploadBps,
                         timeoutMs: 180_000
                     });
+                }
+
+                if (pushRes.json?.load && typeof pushRes.json.load === 'object') {
+                    lastServerLoad = {
+                        ...pushRes.json.load,
+                        watermarkPct: Number(pushRes.json.load.bandwidth?.watermarkPct) || 0,
+                        checkedAt: new Date().toISOString()
+                    };
+                } else if (pushRes.headers?.['x-sync-recommended-upload-bps']) {
+                    const nextRec = Number(pushRes.headers['x-sync-recommended-upload-bps']) || 0;
+                    const nextWm = Number(pushRes.headers['x-sync-watermark-pct']) || 0;
+                    if (nextRec > 0) {
+                        lastServerLoad = {
+                            ...(lastServerLoad || {}),
+                            level: String(pushRes.headers['x-sync-load-level'] || lastServerLoad?.level || 'idle'),
+                            recommendedUploadBps: nextRec,
+                            watermarkPct: nextWm,
+                            checkedAt: new Date().toISOString()
+                        };
+                    }
                 }
 
                 if (pushRes.status === 503 && (pushRes.json?.code === 'server_busy' || pushRes.json?.busy)) {
