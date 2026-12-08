@@ -1441,10 +1441,10 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 if (Number.isInteger(hwCores) && hwCores > 0) {
                     hardwareProfileConfig['navigator.hardwareConcurrency'] = hwCores;
                 }
-                const hwVendor = hardwareProfilePreset.webgl?.unmaskedVendor;
-                const hwRenderer = hardwareProfilePreset.webgl?.unmaskedRenderer;
-                if (hwVendor) hardwareProfileConfig['webGl:vendor'] = hwVendor;
-                if (hwRenderer) hardwareProfileConfig['webGl:renderer'] = hwRenderer;
+                // Do NOT inject unrecorded SKU webGl:vendor / webGl:renderer strings raw into
+                // AsyncCamoufox({ config }), because Camoufox's fpgen database throws ValueError
+                // for any renderer outside its recorded donor set unless a matching webgl_config
+                // donor tuple is explicitly supplied by the caller.
                 const hwScreen = hardwareProfilePreset.screen;
                 if (hwScreen && Number.isFinite(hwScreen.width) && Number.isFinite(hwScreen.height)) {
                     hardwareProfileConfig['screen.width'] = hwScreen.width;
@@ -1461,6 +1461,20 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     }
                 }
             }
+            const defaultOsFirefoxPrefs =
+                targetOs === 'windows' && process.platform === 'darwin'
+                    ? {
+                          'ui.useOverlayScrollbars': 0,
+                          'widget.non-native-theme.scrollbar.style': 4
+                      }
+                    : null;
+            const mergedFirefoxUserPrefs =
+                defaultOsFirefoxPrefs || mergedOptions.firefox_user_prefs
+                    ? {
+                          ...(defaultOsFirefoxPrefs || {}),
+                          ...(mergedOptions.firefox_user_prefs || {})
+                      }
+                    : null;
             const mergedLaunchConfig = {
                 ...hardwareProfileConfig,
                 ...(hasExplicitGeolocation && playwrightGeolocation
@@ -1520,8 +1534,8 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     ...(mergedOptions.screen ? { screen: mergedOptions.screen } : {}),
                     ...(mergedOptions.window ? { window: mergedOptions.window } : {}),
                     ...(effectiveLaunchConfig ? { config: effectiveLaunchConfig } : {}),
-                    ...(mergedOptions.firefox_user_prefs
-                        ? { firefox_user_prefs: mergedOptions.firefox_user_prefs }
+                    ...(mergedFirefoxUserPrefs
+                        ? { firefox_user_prefs: mergedFirefoxUserPrefs }
                         : {}),
                     ...(effectiveLaunchConfig ? { i_know_what_im_doing: true } : {}),
                     ...launchOptions,

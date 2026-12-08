@@ -15,6 +15,7 @@ import {
     validateGpuPerformanceScalingCoherence
 } from '../src/camoufox/gpu-performance-scaler.js';
 import {
+    USABLE_DEVICE_PRESET_CATALOG,
     createCoherentMediaDevices,
     resolveDeterministicDeviceProfile
 } from '../src/camoufox/device-presets.js';
@@ -150,7 +151,7 @@ test('P1 #13 (client.js): getOrCreateSharedBrowser configKey separates canvas_no
     assert.equal(launches[1].canvas_noise, false);
 });
 
-test('P1 #23 (client.js): startProfile wires stored hardwareProfile/presetId into dedicated launchOpts.config without overriding explicit user config', async (t) => {
+test('P1 #23 (client.js): startProfile wires stored hardwareProfile/presetId (cores & screen, not unrecorded WebGL) into dedicated launchOpts.config and injects Windows classic scrollbar prefs on darwin', async (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-fp-hw-'));
     const { launches } = createMockCamoufoxHarness();
     t.after(async () => {
@@ -173,10 +174,14 @@ test('P1 #23 (client.js): startProfile wires stored hardwareProfile/presetId int
 
     const cfg = launches[0].config;
     assert.equal(cfg['navigator.hardwareConcurrency'], 32);
-    assert.equal(cfg['webGl:vendor'], 'Google Inc. (NVIDIA)');
-    assert.match(cfg['webGl:renderer'], /RTX 4090/);
+    assert.equal(Object.hasOwn(cfg, 'webGl:vendor'), false);
+    assert.equal(Object.hasOwn(cfg, 'webGl:renderer'), false);
     assert.ok(Number.isFinite(cfg['screen.width']));
     assert.ok(Number.isFinite(cfg['screen.height']));
+    if (process.platform === 'darwin') {
+        assert.equal(launches[0].firefox_user_prefs['ui.useOverlayScrollbars'], 0);
+        assert.equal(launches[0].firefox_user_prefs['widget.non-native-theme.scrollbar.style'], 4);
+    }
     await client.stopProfile(profile.id, { profilesDir: tmpDir });
 
     // Explicit caller config takes precedence over preset hardware defaults
@@ -186,8 +191,63 @@ test('P1 #23 (client.js): startProfile wires stored hardwareProfile/presetId int
         config: { 'navigator.hardwareConcurrency': 16 }
     });
     assert.equal(launches[1].config['navigator.hardwareConcurrency'], 16);
-    assert.match(launches[1].config['webGl:renderer'], /RTX 4090/);
+    assert.equal(Object.hasOwn(launches[1].config, 'webGl:renderer'), false);
     await client.stopProfile(profile.id, { profilesDir: tmpDir });
+});
+
+test('BLOCKER 1 regression: real camoufox launchOptions() succeeds with 0 ValueErrors across representative USABLE_DEVICE_PRESET_CATALOG presets', async (t) => {
+    let camoufoxUtils;
+    try {
+        camoufoxUtils = await import('camoufox/dist/utils.js');
+    } catch {
+        t.skip('camoufox package is not installed in this environment');
+        return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-fp-real-launchopts-'));
+    const { launches } = createMockCamoufoxHarness();
+    t.after(async () => {
+        await client.stopAllActiveProfiles('test-cleanup');
+        client.setCamoufoxModule(null);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const targetPresetIds = [
+        'win-desktop-i9-14900k-rtx4090-64g',
+        'win-dell-xps16-9640-rtx4070-32g',
+        'win-lunar-lake-ultra7-258v-32g',
+        'mac-mbp14-m3-pro-12c-18g',
+        'mac-mbp16-m5-pro-18c-64g',
+        'lin-thinkpad-x1-i7-16g'
+    ];
+    const presetsToCheck = targetPresetIds
+        .map((id) => USABLE_DEVICE_PRESET_CATALOG.find((p) => p.presetId === id))
+        .filter(Boolean);
+    assert.ok(presetsToCheck.length >= 4);
+
+    for (const preset of presetsToCheck) {
+        const created = await client.createProfile(`real-${preset.presetId}`, null, {
+            os: preset.os,
+            presetId: preset.presetId,
+            profilesDir: tmpDir,
+            useSharedBrowser: false,
+            country: 'US'
+        });
+        await client.startProfile(created.id, {
+            profilesDir: tmpDir,
+            useSharedBrowser: false,
+            headless: true
+        });
+        const capturedLaunchOpts = launches.at(-1);
+        await client.stopProfile(created.id, { profilesDir: tmpDir });
+
+        const resolved = await camoufoxUtils.launchOptions({
+            ...capturedLaunchOpts,
+            headless: true
+        });
+        assert.ok(resolved && typeof resolved === 'object', `launchOptions failed for ${preset.presetId}`);
+        assert.ok(resolved.env && typeof resolved.env === 'object');
+    }
 });
 
 test('P0 #4, P0 #8, P1 #11, P1 #18, P2 #29 (coherence-auditor.js): flags canvasNoiseActive non-determinism, -apple-system leak, suspended audio outputLatency, 0px Windows scrollbar, browserChromeHeight=85, and Check 16 unmeasured GPU scaling', () => {
@@ -218,18 +278,47 @@ test('P0 #4, P0 #8, P1 #11, P1 #18, P2 #29 (coherence-auditor.js): flags canvasN
     assert.equal(gfxChk.passed, false);
     assert.match(gfxChk.details, /Canvas 2D toDataURL\(\) returned randomized/);
 
-    // P0 #8: -apple-system font metric leak on non-macOS preset fails Check 11
+    // BLOCKER 2a: when navigator.gpu is absent (adapterAvailable === undefined) and neither
+    // expectDeterministicCanvas nor canvasNoiseActive is set, Check 6 must NOT invert and false-fail
+    const noWebGpuCrossOsTel = structuredClone(winProfile.telemetry);
+    noWebGpuCrossOsTel.webgpu = { available: false, requestAdapterNative: true };
+    noWebGpuCrossOsTel.canvas2d.deterministicReadback = false;
+    noWebGpuCrossOsTel.webgl.readPixelsDeterministic = false;
+    const noWebGpuRes = evaluatePlatformCoherence(noWebGpuCrossOsTel, 'windows');
+    assert.equal(noWebGpuRes.passed, true);
+    assert.equal(
+        noWebGpuRes.checks.find((c) => c.name === 'graphics-audio-math-integrity').passed,
+        true
+    );
+
+    // P0 #8: -apple-system font metric leak on non-macOS preset surfaces advisory WARN by default
+    // (without failing Check 12 iframe parity!), and hard-fails when strictAppleSystemFont: true
     const appleFontTel = structuredClone(winProfile.telemetry);
     appleFontTel.appleSystemFontMetrics = {
         appleSystemMonospaceWidth: 2507.73,
         monospaceWidth: 2622.08,
         leaked: true
     };
-    const appleFontRes = evaluatePlatformCoherence(appleFontTel, 'windows');
-    assert.equal(appleFontRes.passed, false);
-    const fontChk = appleFontRes.checks.find((c) => c.name === 'storage-pdf-fonts-coherence');
-    assert.equal(fontChk.passed, false);
-    assert.match(fontChk.details, /-apple-system font metrics/);
+    const appleFontAdvisory = evaluatePlatformCoherence(appleFontTel, 'windows');
+    assert.equal(appleFontAdvisory.passed, true);
+    const fontChkWarn = appleFontAdvisory.checks.find((c) => c.name === 'storage-pdf-fonts-coherence');
+    assert.equal(fontChkWarn.passed, true);
+    assert.ok(Array.isArray(fontChkWarn.warnings) && fontChkWarn.warnings.length === 1);
+    assert.match(fontChkWarn.details, /\[WARN:.*-apple-system font metrics/);
+    const iframeChkClean = appleFontAdvisory.checks.find((c) => c.name === 'iframe-contentwindow-parity');
+    assert.equal(iframeChkClean.passed, true);
+
+    const appleFontStrict = evaluatePlatformCoherence(appleFontTel, 'windows', {
+        strictAppleSystemFont: true
+    });
+    assert.equal(appleFontStrict.passed, false);
+    const fontChkStrict = appleFontStrict.checks.find((c) => c.name === 'storage-pdf-fonts-coherence');
+    assert.equal(fontChkStrict.passed, false);
+    assert.match(fontChkStrict.details, /-apple-system font metrics/);
+    assert.equal(
+        appleFontStrict.checks.find((c) => c.name === 'iframe-contentwindow-parity').passed,
+        true
+    );
 
     // macOS preset with -apple-system metrics is normal and must NOT fail
     const macProfile = resolveDeterministicDeviceProfile('audit-mac-core-fp', {

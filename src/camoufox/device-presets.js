@@ -2429,8 +2429,8 @@ export function sanitizeAdsPowerProfileToCoherentPreset(rawAdsPowerProfile = {})
         }
         const gpuSpec = lookupGpuPerformanceSpec(sku.gpuRenderer);
         healedProfile.telemetry.webgpu.limits = {
-            maxBufferSize: gpuSpec.webgpuMaxBufferSize,
-            maxComputeWorkgroupSizeX: gpuSpec.webgpuMaxComputeWorkgroupSizeX
+            maxBufferSize: gpuSpec?.webgpuMaxBufferSize ?? 2147483644,
+            maxComputeWorkgroupSizeX: gpuSpec?.webgpuMaxComputeWorkgroupSizeX ?? 1024
         };
         healedProfile.webgpu = healedProfile.telemetry.webgpu;
 

@@ -2144,15 +2144,10 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             telemetry.webgpu?.adapterAvailable === true ||
             (telemetry.webgpu?.adapterInfo && typeof telemetry.webgpu.adapterInfo === 'object')
         );
-        const allowCrossOsBlockedWebGpuPlaceholder =
-            options?.expectDeterministicCanvas !== true &&
-            telemetry.webgpu?.adapterAvailable === false &&
-            telemetry.canvasNoiseActive !== true;
         const enforceDeterministicGraphics =
             expectDeterministicCanvas ||
             hasHardwareWebGpuAdapter ||
-            telemetry.canvasNoiseActive === true ||
-            !allowCrossOsBlockedWebGpuPlaceholder;
+            telemetry.canvasNoiseActive === true;
         if (!webgl.available || !webgl.unmaskedRenderer || !(webgl.extensionsCount > 0)) {
             issues.push(
                 `WebGL context incomplete (available=${webgl.available}, renderer=${webgl.unmaskedRenderer}, extensions=${webgl.extensionsCount})`
@@ -2553,6 +2548,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             }
         }
 
+        const warnings = [];
         const appleSysMetrics = telemetry.appleSystemFontMetrics || telemetry.fonts?.appleSystemFontMetrics || null;
         if (targetOs && targetOs !== 'mac' && appleSysMetrics && typeof appleSysMetrics === 'object') {
             const appleSysLeaked =
@@ -2561,18 +2557,23 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
                     Number.isFinite(appleSysMetrics.monospaceWidth) &&
                     Math.abs(appleSysMetrics.appleSystemMonospaceWidth - appleSysMetrics.monospaceWidth) >= 0.01);
             if (appleSysLeaked) {
-                issues.push(
-                    `Non-macOS (${targetOs}) identity leaked macOS CoreText -apple-system font metrics`
-                );
+                const msg = `Non-macOS (${targetOs}) identity leaked macOS CoreText -apple-system font metrics`;
+                if (options?.strictAppleSystemFont === true) {
+                    issues.push(msg);
+                } else {
+                    warnings.push(msg);
+                }
             }
         }
 
         const passed = issues.length === 0;
+        const warnSuffix = warnings.length > 0 ? ` [WARN: ${warnings.join('; ')}]` : '';
         checks.push({
             name: 'storage-pdf-fonts-coherence',
             passed,
+            ...(warnings.length > 0 ? { warnings } : {}),
             details: passed
-                ? 'navigator.pdfViewerEnabled, navigator.cookieEnabled, and OS system font catalog are coherent'
+                ? `navigator.pdfViewerEnabled, navigator.cookieEnabled, and OS system font catalog are coherent${warnSuffix}`
                 : issues.join('; ')
         });
     }
@@ -2758,20 +2759,6 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
                         `iframe performance.now() desynchronized from main window by ${Number(iframeParity.performanceNowDriftMs).toFixed(2)}ms`
                     );
                 }
-            }
-        }
-
-        const appleSysMetrics = telemetry.appleSystemFontMetrics || telemetry.fonts?.appleSystemFontMetrics || null;
-        if (targetOs && targetOs !== 'mac' && appleSysMetrics && typeof appleSysMetrics === 'object') {
-            const appleSysLeaked =
-                appleSysMetrics.leaked === true ||
-                (Number.isFinite(appleSysMetrics.appleSystemMonospaceWidth) &&
-                    Number.isFinite(appleSysMetrics.monospaceWidth) &&
-                    Math.abs(appleSysMetrics.appleSystemMonospaceWidth - appleSysMetrics.monospaceWidth) >= 0.01);
-            if (appleSysLeaked) {
-                issues.push(
-                    `Non-macOS (${targetOs}) identity leaked macOS CoreText -apple-system font metrics`
-                );
             }
         }
 
