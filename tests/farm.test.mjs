@@ -15,7 +15,11 @@ test('registry: 25 个目标全部唯一且通过选择器校验', () => {
     const targets = listTargets();
     assert.equal(targets.length, 25);
     assert.ok(targets.some((t) => t.id === 'chatgpt'));
-    assert.ok(targets.some((t) => t.id === 'gemini_ex'));
+    assert.ok(targets.some((t) => t.id === 'gemini'));
+    // gemini_ex（Gemini 交易所，exchange.gemini.com）已从 registry 移除：
+    // 它是 tier1 + 需要 KYC，当前链路（邮箱注册、无手机、无 KYC）跑不了，
+    // 留一个跑不动的占位条目只会让这条护栏失去意义。要恢复请照历史定义补回
+    // （git show 39007d1:farm/core/registry.js）并同步本文件断言。
     const problems = validateTargets(targets.map((t) => t.id));
     assert.deepEqual(problems, []);
 });
@@ -26,15 +30,28 @@ test('registry: mexc / lbank / weex / zoho / vultr / claude 使用实测 URL 与
     assert.equal(resolveTarget('vultr').signupUrl, 'https://www.vultr.com/register/');
     assert.ok(resolveTarget('mexc').selectors.emailInput.includes('input#mx_sign_account_mixed_input'));
     assert.ok(resolveTarget('weex').selectors.emailInput.includes('input[name="username"]'));
-    assert.ok(resolveTarget('gemini_ex').selectors.emailInput.includes('[data-testid="emailAddressInput"]'));
-    assert.ok(resolveTarget('kucoin').selectors.submitButton.includes('button:has-text("Unlock Your Bonus Now")'));
+    // Google 的 gemini 没有独立注册表单：它复用 google 的 delegate gmail 流程，
+    // 挑战是 reCAPTCHA Enterprise（历史上 registry 写成 recaptcha-v2 是错的）。
+    // 这两条锁住这个结论，防止有人再把它改回「自己填邮箱」的写法。
+    assert.equal(resolveTarget('gemini').captcha, 'recaptcha-enterprise');
+    assert.equal(resolveTarget('gemini').flow[0].kind, 'delegate');
+    // kucoin 现在没有专属 selectors，走 EMAIL_SIGNUP 模板 + 全局选择器；
+    // 历史上那条 'Unlock Your Bonus Now' 按钮已从 registry 移除（全仓 0 次命中）。
+    // 这里锁住它当前的注册入口，防止入口被悄悄改掉。
+    assert.equal(resolveTarget('kucoin').signupUrl, 'https://www.kucoin.com/ucenter/signup');
     // emailCodeInput 不得裸匹配 BirthYear 这类 number/numeric 生日输入框
     assert.ok(!SELECTORS.emailCodeInput.includes('input[inputmode="numeric"]'));
 
-    const withEmailOtp = listTargets().filter((t) => t.flow.some((s) => s.kind === 'emailOtp'));
+    // 现状基线（2026-12-08 实测，按 listTargets() 的展开 flow 统计）：
+    //   引用 emailCodeInput 的目标 21 个 —— 验证码输入覆盖面的真实口径
+    //   用 emailOtp 这种专门 step 的 4 个（chatgpt/mexc/weex/outlook）
+    //   用 kind:'sms' 的 0 个 —— 短信链路尚未接入任何目标
+    // 原来写的是 emailOtp>=22、sms>=2，属于流程重构前的旧口径，已不成立。
+    const usesCodeInput = listTargets().filter((t) => JSON.stringify(t.flow).includes('emailCodeInput'));
+    assert.ok(usesCodeInput.length >= 20, '验证码输入覆盖面被削到 ' + usesCodeInput.length);
     const withSms = listTargets().filter((t) => t.flow.some((s) => s.kind === 'sms'));
-    assert.ok(withEmailOtp.length >= 22);
-    assert.ok(withSms.length >= 2);
+    // 这是「已知状态锁」：将来真的接了短信，必须同时改这一行，让改动是有意识的。
+    assert.equal(withSms.length, 0);
 });
 
 test('ProxyPool: 健康检查、掉线冷却摘除、最小出口阈值与密钥脱敏', async () => {

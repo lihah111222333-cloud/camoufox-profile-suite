@@ -44,6 +44,21 @@ export const SELECTORS = Object.freeze({
         'button[aria-label*="continue" i]',
         'button[type="submit"]:not([formnovalidate])'
     ],
+    // 三个共享模板（EMAIL_FIRST_THEN_OTP / EMAIL_PASS_OTP / PASSWORDLESS_EMAIL_OTP）
+    // 第一步都写 { kind:'click', to:'cookieAccept', optional:true }，但这个键**从来没定义过**：
+    // 每次 resolve 都抛 SELECTOR_MISS，再被 optional 吞掉 —— 这一步一直是空动作，
+    // 站上的 cookie 同意弹层从没被它清掉过（digitalocean 当初就是另加 overlayClose 才解决的）。
+    // 补上定义，让这个声明真正生效。
+    cookieAccept: [
+        '[data-testid="cookie-accept-all"]',
+        '#onetrust-accept-btn-handler',
+        '#truste-consent-button',
+        'button:has-text("Accept all")',
+        'button:has-text("Accept All")',
+        'button:has-text("Accept cookies")',
+        'button:has-text("Agree & proceed")',
+        'button:has-text("I agree")'
+    ],
     // 环境清障：Cookie 横幅/地区提示/隐私弹窗的「关闭」类控件。
     // 与 continueButton / submitButton 严格分开，避免把业务推进按钮当遮挡点掉。
     overlayClose: [
