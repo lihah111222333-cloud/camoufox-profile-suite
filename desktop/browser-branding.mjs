@@ -886,8 +886,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
               : ('sampleRate=' + (sampleRate || '—') + 'Hz · voices=' + voices.length + ' (0 跨系统/默认语音泄漏)')))
       );
 
-      // 12. OS & Host CJK Exclusive Font Leak Check (including -apple-system on non-macOS)
+      // 12. OS & Host CJK Exclusive Font Leak Check (with -apple-system advisory on non-macOS)
       let leakedFonts = [];
+      let appleSystemAdvisory = false;
       try {
         const fc = document.createElement('canvas').getContext('2d');
         const txt = 'mmmmmmmmmmlliWW1234567890中文日本語한글';
@@ -898,10 +899,10 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         const hasCssKeywordFont = (kw) => bases.some((b) => { fc.font = '72px ' + kw + ', ' + b; return Math.abs(fc.measureText(txt).width - bw[b]) > 0.5; });
         if (__expected.os === 'windows') {
           leakedFonts = ['Helvetica Neue', 'Menlo', 'Monaco', 'Lucida Grande', 'Geneva', 'PingFang SC', 'PingFang TC', 'PingFang HK', 'Heiti SC', 'Heiti TC', 'GB18030 Bitmap', 'Hiragino Sans', 'Hiragino Sans GB', 'Apple SD Gothic Neo', 'Ubuntu', 'Cantarell', 'Liberation Sans'].filter(hasFont);
-          if (hasCssKeywordFont('-apple-system')) leakedFonts.push('-apple-system');
+          if (hasCssKeywordFont('-apple-system')) appleSystemAdvisory = true;
         } else if (__expected.os === 'linux') {
           leakedFonts = ['Segoe UI', 'Consolas', 'Microsoft YaHei', 'SimSun', 'Malgun Gothic', 'Yu Gothic', 'Helvetica Neue', 'Menlo', 'Monaco', 'Lucida Grande', 'Geneva', 'PingFang SC', 'PingFang TC', 'PingFang HK', 'Heiti SC', 'Heiti TC', 'GB18030 Bitmap', 'Hiragino Sans', 'Hiragino Sans GB', 'Apple SD Gothic Neo'].filter(hasFont);
-          if (hasCssKeywordFont('-apple-system')) leakedFonts.push('-apple-system');
+          if (hasCssKeywordFont('-apple-system')) appleSystemAdvisory = true;
         } else {
           leakedFonts = ['Segoe UI', 'Consolas', 'Calibri', 'Microsoft YaHei', 'SimSun', 'Malgun Gothic', 'Yu Gothic', 'Ubuntu', 'Cantarell', 'Liberation Sans'].filter(hasFont);
         }
@@ -909,7 +910,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       pushCheck(
         '12. 跨系统与宿主机字体隔离',
         leakedFonts.length === 0,
-        leakedFonts.length ? ('检测到跨系统泄漏字体: ' + leakedFonts.join(', ')) : ('0 跨系统/异构 CJK/-apple-system 字体泄漏 (' + __expected.os + ')')
+        leakedFonts.length
+          ? ('检测到跨系统泄漏字体: ' + leakedFonts.join(', '))
+          : ('0 跨系统/异构 CJK 字体泄漏 (' + __expected.os + ')' + (appleSystemAdvisory ? ' · 提示: -apple-system 由宿主机 CoreText 解析' : ''))
       );
 
       // 13. Live WebRTC Local/RFC1918 IP Leak Check
@@ -943,48 +946,24 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         webrtcLeakedIps.length ? ('泄漏内网/回环 IP: ' + webrtcLeakedIps.join(', ')) : ('0 内网 IP 泄漏 (ICE 候选=' + webrtcCandsCount + ')')
       );
 
-      // 14. WebIDL ReportingObserver & Geolocation Permission-vs-API Coherence
+      // 14. WebIDL ReportingObserver & Geolocation Permission State Hygiene (strictly passive — never trigger permission doorhanger on auto-load)
       let geoPermState = 'unknown';
-      let geoSilentResolve = false;
       const hasReportingObs = typeof window.ReportingObserver === 'function';
       try {
         if (navigator.permissions && typeof navigator.permissions.query === 'function') {
           const st = await navigator.permissions.query({ name: 'geolocation' });
           geoPermState = st ? st.state : 'unknown';
         }
-        // Detect Juggler permission-vs-API contradiction: permission says 'prompt', yet
-        // getCurrentPosition() resolves silently without user gesture (P0 #2).
-        if (geoPermState === 'prompt' && navigator.geolocation && typeof navigator.geolocation.getCurrentPosition === 'function') {
-          const geoProbe = await new Promise((resolve) => {
-            let settled = false;
-            const done = (v) => { if (!settled) { settled = true; resolve(v); } };
-            const timer = setTimeout(() => done({ state: 'pending' }), 150);
-            try {
-              navigator.geolocation.getCurrentPosition(
-                () => { clearTimeout(timer); done({ state: 'resolved' }); },
-                () => { clearTimeout(timer); done({ state: 'rejected' }); },
-                { timeout: 120, maximumAge: 0 }
-              );
-            } catch {
-              clearTimeout(timer);
-              done({ state: 'threw' });
-            }
-          });
-          if (geoProbe && geoProbe.state === 'resolved') geoSilentResolve = true;
-        }
       } catch {}
       pushCheck(
         '14. WebIDL 构造器与权限状态',
-        hasReportingObs && geoPermState !== 'granted' && !geoSilentResolve,
-        geoSilentResolve
-          ? '权限矛盾: geoPermission=prompt 但 getCurrentPosition 静默返回坐标'
-          : ('ReportingObserver=' + (hasReportingObs ? 'native' : 'missing') + ' · geoPermission=' + geoPermState)
+        hasReportingObs && geoPermState !== 'granted',
+        'ReportingObserver=' + (hasReportingObs ? 'native' : 'missing') + ' · geoPermission=' + geoPermState
       );
 
-      // 15. Virtual Camera & MediaDevices Spoofing Isolation
+      // 15. Virtual Camera & MediaDevices Spoofing Isolation (strictly passive — never call getUserMedia on auto-load)
       let mediaNative = false, camPermState = 'unknown', micPermState = 'unknown';
       let camDevsCount = 0, micDevsCount = 0, unpermittedMediaLabelLeak = false;
-      let fakeStreamSilentLeak = false;
       try {
         const md = navigator.mediaDevices;
         if (md && typeof md.enumerateDevices === 'function' && typeof md.getUserMedia === 'function') {
@@ -1000,20 +979,8 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           try { const s = await navigator.permissions.query({ name: 'camera' }); camPermState = s ? s.state : 'unknown'; } catch {}
           try { const s = await navigator.permissions.query({ name: 'microphone' }); micPermState = s ? s.state : 'unknown'; } catch {}
         }
-        if (camPermState !== 'granted' && md && typeof md.getUserMedia === 'function') {
-          try {
-            const fakeProbe = await Promise.race([
-              md.getUserMedia({ video: true, fake: true }).then((stream) => {
-                try { for (const t of stream.getTracks()) t.stop(); } catch {}
-                return 'resolved';
-              }).catch(() => 'rejected'),
-              new Promise((r) => setTimeout(() => r('pending'), 180))
-            ]);
-            if (fakeProbe === 'resolved') fakeStreamSilentLeak = true;
-          } catch {}
-        }
       } catch {}
-      const fakeStreamsDisabledOk = __expected.fakeMediaStreams !== true && !fakeStreamSilentLeak;
+      const fakeStreamsDisabledOk = __expected.fakeMediaStreams !== true;
       const cameraSpoofOk = mediaNative
         && camDevsCount >= 1
         && micDevsCount >= 1
@@ -1026,11 +993,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         cameraSpoofOk,
         unpermittedMediaLabelLeak
           ? '未授权状态下泄漏了真实媒体设备标签'
-          : (fakeStreamSilentLeak
-            ? 'media.navigator.streams.fake=true 导致未授权 getUserMedia({fake:true}) 静默成功'
-            : (__expected.fakeMediaStreams === true
-              ? '配置异常: fakeMediaStreams 不应为 true'
-              : ('fakeStreams=OFF · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || 'Integrated Camera') + ' · perm=' + camPermState)))
+          : (__expected.fakeMediaStreams === true
+            ? '配置异常: fakeMediaStreams 不应为 true'
+            : ('fakeStreams=OFF · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || 'Integrated Camera') + ' · perm=' + camPermState))
       );
 
       // 16. Peripheral & Privacy Hardening (Firefox 159 Stock WebIDL + Audio outputLatency State Coherence)

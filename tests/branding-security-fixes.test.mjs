@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 
 import {
@@ -68,12 +69,16 @@ async function runStartPageSelfAuditInSandbox(html, envOverrides = {}) {
     const origToString = Function.prototype.toString;
     const customNativeFns = new Set();
 
+    let getCurrentPositionCalls = 0;
+    let getUserMediaCalls = 0;
+
     const makeMediaDevices = () => {
         const enumerateDevices = async () => envOverrides.mediaDevicesList ?? [
             { kind: 'videoinput', label: '' },
             { kind: 'audioinput', label: '' }
         ];
         const getUserMedia = async (constraints) => {
+            getUserMediaCalls += 1;
             if (typeof envOverrides.getUserMedia === 'function') {
                 return envOverrides.getUserMedia(constraints);
             }
@@ -108,12 +113,12 @@ async function runStartPageSelfAuditInSandbox(html, envOverrides = {}) {
         },
         geolocation: {
             getCurrentPosition(success, error) {
+                getCurrentPositionCalls += 1;
                 if (envOverrides.geoSilentResolve) {
                     setTimeout(() => success({ coords: { latitude: 40.7128, longitude: -74.006 } }), 1);
                 } else if (envOverrides.geoReject) {
                     setTimeout(() => error({ code: 1 }), 1);
                 }
-                // Otherwise stay pending (normal prompt behavior)
             }
         },
         ...(envOverrides.extraNavigator || {})
@@ -197,7 +202,11 @@ async function runStartPageSelfAuditInSandbox(html, envOverrides = {}) {
 
     vm.runInContext(instrumentedScript, ctx);
     await vm.runInContext('runLiveSelfAudit()', ctx);
-    return ctx.__capturedChecks;
+    return {
+        checks: ctx.__capturedChecks,
+        getCurrentPositionCalls,
+        getUserMediaCalls
+    };
 }
 
 test('P0 #5: start.html never writes plaintext password, TOTP secret, or target="_self" links', () => {
@@ -249,7 +258,7 @@ test('P0 #5: start.html never writes plaintext password, TOTP secret, or target=
     }
 });
 
-test('P0 #2, #3, #8, #9 & P1 #11: start.html self-audit checks detect leaks and accept stock Firefox 159', async () => {
+test('P0 #2, #3, #8, #9 & P1 #11: start.html self-audit checks stay strictly passive and accept stock Firefox 159', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'branding-audit-'));
     try {
         const startPath = writeProfileStartPage(tmp, {
@@ -265,55 +274,56 @@ test('P0 #2, #3, #8, #9 & P1 #11: start.html self-audit checks detect leaks and 
         const html = fs.readFileSync(startPath, 'utf8');
 
         // 1. Clean stock Firefox 159 Windows profile (Gamepad + WebMIDI present, fakeMediaStreams=false,
-        //    geo prompt pending, suspended AudioContext outputLatency === 0, -apple-system matches fallback)
-        const cleanChecks = await runStartPageSelfAuditInSandbox(html, {
+        //    geo prompt passive, suspended AudioContext outputLatency === 0, -apple-system matches fallback)
+        const cleanRun = await runStartPageSelfAuditInSandbox(html, {
             extraNavigator: {
                 getGamepads: () => [],
                 requestMIDIAccess: async () => ({})
             },
             audioState: 'suspended',
             audioOutputLatency: 0,
-            geoSilentResolve: false,
             measureText: () => 500
         });
         const byPrefix = (list, prefix) => list.find((c) => c.name.startsWith(prefix));
-        assert.equal(byPrefix(cleanChecks, '12.').ok, true, 'Check 12 should pass when -apple-system falls back');
-        assert.equal(byPrefix(cleanChecks, '14.').ok, true, 'Check 14 should pass when geo prompt stays pending');
-        assert.equal(byPrefix(cleanChecks, '15.').ok, true, 'Check 15 should pass when fakeMediaStreams=false and getUserMedia rejects');
-        assert.equal(byPrefix(cleanChecks, '16.').ok, true, 'Check 16 should pass with stock Gamepad/WebMIDI and suspended outputLatency===0');
+        assert.equal(cleanRun.getCurrentPositionCalls, 0, 'start.html must NEVER call getCurrentPosition() on auto-load (triggers doorhanger)');
+        assert.equal(cleanRun.getUserMediaCalls, 0, 'start.html must NEVER call getUserMedia() on auto-load');
+        assert.equal(byPrefix(cleanRun.checks, '12.').ok, true, 'Check 12 should pass when -apple-system falls back');
+        assert.equal(byPrefix(cleanRun.checks, '14.').ok, true, 'Check 14 should pass passively when geoPermission=prompt');
+        assert.equal(byPrefix(cleanRun.checks, '15.').ok, true, 'Check 15 should pass passively when fakeMediaStreams=false');
+        assert.equal(byPrefix(cleanRun.checks, '16.').ok, true, 'Check 16 should pass with stock Gamepad/WebMIDI and suspended outputLatency===0');
 
-        // 2. Detect -apple-system font leak on Windows (P0 #8)
-        const fontLeakChecks = await runStartPageSelfAuditInSandbox(html, {
+        // 2. Surface -apple-system CoreText resolution on Windows as an advisory note (not a red hard fail)
+        const appleSysRun = await runStartPageSelfAuditInSandbox(html, {
             measureText: (font) => (font.includes('-apple-system') ? 450 : 500)
         });
-        const c12Leak = byPrefix(fontLeakChecks, '12.');
-        assert.equal(c12Leak.ok, false, 'Check 12 must fail when -apple-system resolves differently on Windows');
-        assert.ok(c12Leak.detail.includes('-apple-system'));
+        const c12Advisory = byPrefix(appleSysRun.checks, '12.');
+        assert.equal(c12Advisory.ok, true, 'Check 12 must not red-fail Windows profiles for upstream CoreText -apple-system alias');
+        assert.ok(c12Advisory.detail.includes('-apple-system'), 'Check 12 should surface -apple-system advisory note in detail');
 
-        // 3. Detect Geolocation permission-vs-API contradiction (P0 #2)
-        const geoLeakChecks = await runStartPageSelfAuditInSandbox(html, {
-            geoSilentResolve: true
+        // 2b. Named macOS font leak on Windows must still hard-fail Check 12
+        const namedFontLeakRun = await runStartPageSelfAuditInSandbox(html, {
+            measureText: (font) => (font.includes('PingFang SC') ? 420 : 500)
         });
-        const c14Leak = byPrefix(geoLeakChecks, '14.');
-        assert.equal(c14Leak.ok, false, 'Check 14 must fail when geoPermission=prompt silently resolves coordinates');
+        const c12Leak = byPrefix(namedFontLeakRun.checks, '12.');
+        assert.equal(c12Leak.ok, false, 'Check 12 must fail when a named macOS font leaks on Windows');
+        assert.ok(c12Leak.detail.includes('PingFang SC'));
 
-        // 4. Detect silent getUserMedia({ video: true, fake: true }) leak (P0 #3)
-        const fakeStreamChecks = await runStartPageSelfAuditInSandbox(html, {
-            getUserMedia: async () => ({ getTracks: () => [{ stop() {} }] })
+        // 3. Check 14 fails if geolocation permission is pre-granted
+        const geoGrantedRun = await runStartPageSelfAuditInSandbox(html, {
+            permissions: { geolocation: 'granted', camera: 'prompt', microphone: 'prompt' }
         });
-        const c15Leak = byPrefix(fakeStreamChecks, '15.');
-        assert.equal(c15Leak.ok, false, 'Check 15 must fail when unpermitted getUserMedia({fake:true}) succeeds');
+        assert.equal(byPrefix(geoGrantedRun.checks, '14.').ok, false, 'Check 14 must fail when geoPermission=granted');
 
-        // 5. Detect suspended AudioContext non-zero outputLatency contradiction (P1 #11)
-        const audioLeakChecks = await runStartPageSelfAuditInSandbox(html, {
+        // 4. Detect suspended AudioContext non-zero outputLatency contradiction (P1 #11)
+        const audioLeakRun = await runStartPageSelfAuditInSandbox(html, {
             audioState: 'suspended',
             audioOutputLatency: 0.022
         });
-        const c16Leak = byPrefix(audioLeakChecks, '16.');
+        const c16Leak = byPrefix(audioLeakRun.checks, '16.');
         assert.equal(c16Leak.ok, false, 'Check 16 must fail when AudioContext.state=suspended reports outputLatency !== 0');
         assert.ok(c16Leak.detail.includes('suspended'));
 
-        // 6. Check 15 must also reject expectedSpec.fakeMediaStreams === true
+        // 5. Check 15 must reject expectedSpec.fakeMediaStreams === true
         const badSpecPath = writeProfileStartPage(tmp, {
             profile: { id: 'prof-win-2', serial_number: 2, name: 'Bad Fake Stream Spec' },
             preset: { os: 'windows', deviceModel: 'Dell XPS 16' },
@@ -323,8 +333,8 @@ test('P0 #2, #3, #8, #9 & P1 #11: start.html self-audit checks detect leaks and 
                 fakeMediaStreams: true
             }
         });
-        const badSpecChecks = await runStartPageSelfAuditInSandbox(fs.readFileSync(badSpecPath, 'utf8'));
-        assert.equal(byPrefix(badSpecChecks, '15.').ok, false, 'Check 15 must fail when fakeMediaStreams is true');
+        const badSpecRun = await runStartPageSelfAuditInSandbox(fs.readFileSync(badSpecPath, 'utf8'));
+        assert.equal(byPrefix(badSpecRun.checks, '15.').ok, false, 'Check 15 must fail when fakeMediaStreams is true');
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -362,7 +372,8 @@ test('P0 #7: purgeLegacyBundledAppExtensions removes stale app-global and distri
         assert.equal(fs.existsSync(uboDir), true, 'UBO addon dir must be preserved');
 
         // Verify stage-resources.mjs invokes purgeLegacyBundledAppExtensions BEFORE codesign
-        const stageSrc = fs.readFileSync(path.resolve('desktop/scripts/stage-resources.mjs'), 'utf8');
+        const stageScriptPath = fileURLToPath(new URL('../desktop/scripts/stage-resources.mjs', import.meta.url));
+        const stageSrc = fs.readFileSync(stageScriptPath, 'utf8');
         const purgePos = stageSrc.indexOf('purgeLegacyBundledAppExtensions(dstApp)');
         const codesignPos = stageSrc.indexOf("'/usr/bin/codesign', ['--force', '--deep', '--sign', '-', dstApp]");
         assert.ok(purgePos > 0 && codesignPos > 0 && purgePos < codesignPos, 'purge must run BEFORE ad-hoc codesigning');
