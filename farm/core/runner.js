@@ -114,18 +114,16 @@ async function runJob({ job, options, ledger, log }) {
         const proxy = rawProxy ? String(rawProxy).replace(/^socks5h:\/\//i, 'socks5://') : null;
         if (proxy) log?.(`[${profileId}] 出口: ${String(proxy).replace(/:[^:@/]+@/, ':***@')}`);
 
-        // WebGL 指纹：用 camoufox 原生的 fingerprint_preset 传整份预设，一次启动定全。
+        // WebGL 指纹：选一份 renderer 不带 ', or similar' 的预设。
         //
-        // 要解决的问题：camoufox 预设库里 284 条 renderer 100% 带 ', or similar' 后缀，
-        // 真实浏览器永不返回，是所有 profile 共用的可识别标记。
+        // 背景：预设库里 windows 的 renderer 100% 带这个后缀（400 次抽样 0 条干净），
+        // 真实浏览器永不返回，是所有 camoufox profile 共用的可识别标记。
         //
-        // 为什么是整份预设而不是逐字段覆盖（三次实测教训）：
-        //   ① 传 webGl:vendor 会让 camoufox 启动直接失败
-        //   ② 只传 renderer 再重启，camoufox 会按 screen 重新采样 GPU，vendor 变了、
-        //      renderer 没变，等于用一个破绽换另一个破绽
-        //   ③ fingerprint_preset 走 utils.js:1706 那条分支，vendor/renderer/screen/UA
-        //      一次定全，天然自洽 —— 这是正解
-        // 另外过滤掉软件光栅器（Basic Render Driver / SwiftShader 之类），真实用户极少见。
+        // 关键约束：camoufox 内部有真实采集库，启动时校验 vendor+renderer 是否在库里。
+        // 剥后缀后的串不一定在库里，哪些能过外部无法预测 —— 所以带重试，
+        // 且只在报 'No recorded WebGL data' 时才换一份（其它错误换 preset 没用）。
+        // 传法：fingerprint_preset 必须在 createAndStartProfile 的【顶层】，
+        // 放 launchOptions 里会失败（A/B/C 三组实测）。
         const baseOpts = {
             os: env.os,
             geoip: false,
@@ -135,22 +133,14 @@ async function runJob({ job, options, ledger, log }) {
             firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
         };
         {
-            const { buildPatchedPreset } = await import('./webgl-fp.js');
-            const picked = await buildPatchedPreset(env.os).catch(() => null);
-            if (picked) {
-                baseOpts.launchOptions = { fingerprint_preset: picked.preset };
-                log?.('[' + profileId + '] 指纹预设: vendor=' + picked.vendor + ' screen=' + picked.screen + ' renderer=' + String(picked.renderer).slice(0, 52));
-            } else {
-                log?.('[' + profileId + '] 指纹预设构建失败，回退 camoufox 默认（renderer 将带 or similar）');
-            }
-        }
-        manager = await createAndStartProfile(profileId, proxy, baseOpts);
-        {
-            // 启动后验收：读真实暴露值，确认破绽确实消除且四项自洽
-            const { readWebgl, OR_SIMILAR_SUFFIX } = await import('./webgl-fp.js');
-            const fp = await readWebgl(await manager.getPage()).catch(() => ({}));
-            const broken = String(fp.renderer || '').includes(OR_SIMILAR_SUFFIX);
-            log?.('[' + profileId + '] 指纹验收: vendor=' + fp.vendor + ' screen=' + fp.screen + ' ua=' + String(fp.ua || '').slice(-22) + ' renderer=' + String(fp.renderer || '').slice(0, 52) + (broken ? ' [仍带破绽]' : ' [干净]'));
+            const { startWithCleanFingerprint } = await import('./webgl-fp.js');
+            const r = await startWithCleanFingerprint(
+                (id, p, o) => createAndStartProfile(id, p, o),
+                (m) => m.stop?.(),
+                profileId, proxy, baseOpts,
+                { log: (m) => log?.(m) }
+            );
+            manager = r.manager;
         }
 
         const page = await manager.getPage();

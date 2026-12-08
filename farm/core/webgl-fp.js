@@ -1,70 +1,62 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// webgl-fp.js —— 给 camoufox 的 WebGL renderer 去掉 ", or similar" 破绽，
-//                并保证 vendor / renderer / screen / UA 四者来自同一份预设。
+// webgl-fp.js —— 给 camoufox 选一份「renderer 不带 ", or similar"」的预设。
 //
-// 为什么：camoufox 预设库里 284 条 renderer 100% 以 ", or similar" 结尾，
-// 真实浏览器永不返回这个后缀，它是一个所有 camoufox profile 共用的可识别标记。
+// 背景：camoufox 预设库里 windows 的 400 次抽样，381 条带后缀、19 条是软件光栅器、
+// 0 条干净。真实浏览器永不返回 ", or similar"，它是所有 camoufox profile 共用的可识别标记。
 //
-// 演进过程（三次都被实测否掉，留作教训）：
-//   ① 逐字段覆盖 webGl:renderer + webGl:vendor → 启动直接失败
-//   ② 只覆盖 webGl:renderer，启动后读 vendor 再重启 → 重启时 camoufox 按 screen
-//      重新采样 GPU，vendor 从 NVIDIA 变成 Intel，与给定 renderer 不配套
-//      （等于用一个破绽换另一个破绽）
-//   ③ 现方案：用 camoufox 原生的 fingerprint_preset 参数，整份 preset 一次传进去。
-//      utils.js:1706 那条分支会同时用 vendor 与 renderer，四者天然自洽。
+// 关键约束（实测）：camoufox 内部有一份「真实采集的 WebGL 数据库」，启动时会校验
+// vendor+renderer 组合是否在库里。报错原文：
+//   No recorded WebGL data for vendor '...' and renderer '...' from Firefox on Windows
+// 所以不能随便剥后缀 —— 剥完的串可能不在采集库里。哪些能过取决于 camoufox 内部数据，
+// 外部无法预测，只能「试到过为止」。
 //
-// 用法：把 buildPatchedPreset() 的返回值作为 fingerprint_preset 传给
-//       createAndStartProfile 的 launchOptions（client.js 会 structuredClone 透传）。
+// 传法：fingerprint_preset 必须放在 createAndStartProfile 的【顶层】，
+// 放进 launchOptions 会失败（实测 A/B/C 三组对照）。
+//
+// 演进教训：
+//   ① 传 webGl:vendor 会让启动直接失败
+//   ② 只传 renderer 再重启，camoufox 按 screen 重采样 GPU，vendor 变了 renderer 没变
+//   ③ 剥后缀后可能不在采集库 —— 所以要重试
 
 import { createRequire } from 'node:module';
-
 const require = createRequire(import.meta.url);
-const SUFFIX = ', or similar';
 
-/** 取 camoufox 导出的 getRandomPreset（避免硬编码预设文件路径与内部结构） */
+const SUFFIX = ', or similar';
+const SOFTWARE_RE = /Basic Render Driver|SwiftShader|llvmpipe|Software Rasterizer|Mesa OffScreen/i;
+
 async function loadCamoufox() {
     return import('camoufox');
 }
 
 /**
- * 取一份指定 OS 的完整预设，并把 renderer 的 ", or similar" 剥掉。
- * @param {string} os 'windows' | 'macos' | 'linux'
- * @returns {Promise<{preset: object, vendor: string, renderer: string, screen: string}|null>}
+ * 抽一份预设：过滤软件光栅器，并剥掉 renderer 后缀。
+ * 注意：剥完后是否在 camoufox 采集库里，要靠启动时的重试验证。
  */
-// 软件光栅器的特征串：抽到就重抽。camoufox 自己的 isSoftwareRenderer 也在防这个，
-// 说明预设库里确实混了这类条目。真实用户很少用无 GPU 的机器，抽到反而更可疑。
-const SOFTWARE_RENDERER_RE = /Basic Render Driver|SwiftShader|llvmpipe|Software Rasterizer|Mesa OffScreen/i;
-
-export async function buildPatchedPreset(os = 'windows', { maxDraws = 12 } = {}) {
+export async function buildPatchedPreset(os = 'windows') {
     const mod = await loadCamoufox();
     if (typeof mod.getRandomPreset !== 'function') return null;
-    let preset = null;
-    for (let i = 0; i < maxDraws; i += 1) {
+    for (let i = 0; i < 12; i += 1) {
         const cand = await mod.getRandomPreset(os);
         if (!cand || typeof cand !== 'object') continue;
         const r = String(cand.webgl?.unmaskedRenderer || '');
-        if (SOFTWARE_RENDERER_RE.test(r)) continue; // 软件渲染器，重抽
-        preset = cand;
-        break;
+        if (SOFTWARE_RE.test(r)) continue;
+        const preset = structuredClone(cand);
+        const w = preset.webgl || (preset.webgl = {});
+        if (typeof w.unmaskedRenderer === 'string' && w.unmaskedRenderer.endsWith(SUFFIX)) {
+            w.unmaskedRenderer = w.unmaskedRenderer.slice(0, -SUFFIX.length);
+        }
+        return {
+            preset,
+            vendor: w.unmaskedVendor || null,
+            renderer: w.unmaskedRenderer || null,
+            screen: preset.screen ? preset.screen.width + 'x' + preset.screen.height : null,
+        };
     }
-    if (!preset) return null;
-
-    const patched = structuredClone(preset);
-    const w = patched.webgl || (patched.webgl = {});
-    if (typeof w.unmaskedRenderer === 'string' && w.unmaskedRenderer.endsWith(SUFFIX)) {
-        w.unmaskedRenderer = w.unmaskedRenderer.slice(0, -SUFFIX.length);
-    }
-    return {
-        preset: patched,
-        vendor: w.unmaskedVendor || null,
-        renderer: w.unmaskedRenderer || null,
-        screen: preset.screen ? preset.screen.width + 'x' + preset.screen.height : null,
-        ua: preset.navigator?.userAgent || null,
-    };
+    return null;
 }
 
-/** 读当前页面真实暴露的 WebGL vendor/renderer（用于启动后验收） */
+/** 读页面真实暴露的 WebGL / screen / UA，用于启动后验收 */
 export async function readWebgl(page) {
     return page.evaluate(() => {
         const gl = document.createElement('canvas').getContext('webgl');
@@ -78,5 +70,35 @@ export async function readWebgl(page) {
     }).catch(() => ({ vendor: null, renderer: null, screen: null, ua: null }));
 }
 
+/**
+ * 带 preset 启动，失败就换一份重试。
+ * @param {Function} start  (profileId, proxy, opts) => Promise<manager>
+ * @param {Function} stop   (manager) => Promise<void>
+ */
+export async function startWithCleanFingerprint(start, stop, profileId, proxy, baseOpts, { maxAttempts = 6, log = () => {} } = {}) {
+    let lastErr = null;
+    for (let i = 0; i < maxAttempts; i += 1) {
+        const picked = await buildPatchedPreset(baseOpts.os || 'windows');
+        if (!picked) { lastErr = new Error('预设构建失败'); continue; }
+        const id = i === 0 ? profileId : profileId + '-fp' + i;
+        log('[' + profileId + '] 指纹尝试 ' + (i + 1) + '/' + maxAttempts + ': vendor=' + picked.vendor + ' screen=' + picked.screen + ' renderer=' + String(picked.renderer).slice(0, 50));
+        let mgr = null;
+        try {
+            mgr = await start(id, proxy, { ...baseOpts, fingerprint_preset: picked.preset });
+        } catch (e) {
+            lastErr = e;
+            const msg = String(e?.cause?.message || e?.message || e);
+            // 只有「不在采集库」才值得换一份重试；其它错误（代理/显示尺寸）换 preset 没用
+            if (!/No recorded WebGL data/i.test(msg)) throw e;
+            continue;
+        }
+        const fp = await readWebgl(await mgr.getPage()).catch(() => ({}));
+        const broken = String(fp.renderer || '').includes(SUFFIX);
+        log('[' + profileId + '] 指纹验收: vendor=' + fp.vendor + ' screen=' + fp.screen + ' renderer=' + String(fp.renderer || '').slice(0, 52) + (broken ? ' [仍带破绽]' : ' [干净]'));
+        return { manager: mgr, fp, attempts: i + 1 };
+    }
+    throw lastErr || new Error('指纹预设重试耗尽');
+}
+
 export const OR_SIMILAR_SUFFIX = SUFFIX;
-export default { buildPatchedPreset, readWebgl, OR_SIMILAR_SUFFIX };
+export default { buildPatchedPreset, readWebgl, startWithCleanFingerprint, OR_SIMILAR_SUFFIX };
