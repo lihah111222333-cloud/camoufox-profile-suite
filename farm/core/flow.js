@@ -1247,7 +1247,10 @@ export class FlowRunner {
                 minAgree: Number(step?.arkoseMinAgree || 2)
             }).catch((e) => ({ ok: false, reason: 'vision-error:' + String(e?.message || e).slice(0, 60) }));
             if (r?.ok) {
-                this.log('[arkose] 视觉投票通过 row=' + r.row + ' col=' + r.col + ' ' + JSON.stringify(r.detail));
+                this.log('[arkose] 视觉投票通过 row=' + r.row + ' col=' + r.col +
+                    ' 模型=' + (this.deps.vision?.name || '?') +
+                    (this.deps.visionFallback ? '/备=' + (this.deps.visionFallback.name || '?') : '') +
+                    ' verdict=' + (r.verdict || '-') + ' ' + JSON.stringify(r.detail));
                 return { ok: true, row: r.row, col: r.col, via: 'vision-vote' };
             }
             this.log('[arkose] 视觉投票未达标: ' + JSON.stringify(r?.detail || r?.reason || 'n/a').slice(0, 200));
