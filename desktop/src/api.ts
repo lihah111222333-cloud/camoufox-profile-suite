@@ -1534,6 +1534,14 @@ export const api = {
     cmd<SuiteNetworkStatus>("suite_network_status"),
   suiteSaveNetworkDefaults: (config: Partial<SuiteNetworkConfig>): Promise<{ ok: boolean; defaults: SuiteNetworkConfig }> =>
     cmd("suite_save_network_defaults", { config }),
+  cloudGetConfig: (): Promise<CloudGatewayConfig> =>
+    cmd<CloudGatewayConfig>("cloud_get_config"),
+  cloudSaveConfig: (config: Partial<CloudGatewayConfig>): Promise<CloudGatewayConfig> =>
+    cmd<CloudGatewayConfig>("cloud_save_config", { config }),
+  cloudProbe: (params?: { serverUrl?: string; tlsFingerprintSha256?: string }): Promise<CloudProbeResult> =>
+    cmd<CloudProbeResult>("cloud_probe", params || {}),
+  cloudKnock: (params?: { serverUrl?: string; knockToken?: string; tlsFingerprintSha256?: string; delayMs?: number }): Promise<CloudKnockResult> =>
+    cmd<CloudKnockResult>("cloud_knock", params || {}),
   launchMany: (ids: string[]): Promise<{ launched: string[]; failed: { id: string; error: string }[] }> =>
     cmd("launch_many", { ids }),
   stopMany: (ids: string[]): Promise<{ ok: boolean; stopped: number; total: number }> =>
@@ -2070,6 +2078,46 @@ export interface SuiteActiveRelay {
   udp_mode: string;
   udp_supported: boolean;
   upstream_mode: string;
+}
+
+export interface CloudGatewayConfig {
+  serverUrl: string;
+  knockToken: string;
+  tlsFingerprintSha256: string;
+  lastUsername: string;
+  lastKnockedAt: string | null;
+  tokenValid: boolean;
+  knockHost: string | null;
+  knockPorts: number[] | null;
+  proxyBase: string;
+}
+
+export interface CloudProbeResult {
+  ok: boolean;
+  reachable: boolean;
+  status: number;
+  latencyMs: number;
+  serverUrl: string;
+  health: {
+    ok?: boolean;
+    service?: string;
+    mode?: string;
+    version?: string;
+    directEgressDisabled?: boolean;
+    strictEgressVerified?: boolean;
+    activeStreams?: number;
+  } | null;
+  error: string | null;
+}
+
+export interface CloudKnockResult {
+  ok: boolean;
+  knocked: boolean;
+  elapsedMs: number;
+  lastKnockedAt: string;
+  serverUrl: string;
+  proxyBase: string;
+  probe: CloudProbeResult;
 }
 
 export interface SuiteNetworkStatus {

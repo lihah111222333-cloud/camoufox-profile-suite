@@ -1,0 +1,115 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import dgram from 'node:dgram';
+import http from 'node:http';
+import {
+    DEFAULT_CLOUD_CONFIG,
+    decodeKnockToken,
+    normalizeCloudConfig,
+    probeCloudHealth,
+    proxyCloudHttpRequest,
+    sendCloudKnockSequence
+} from '../desktop/cloud-bridge.mjs';
+
+test('decodeKnockToken & normalizeCloudConfig parse base64url token and derive serverUrl', () => {
+    const tokenObj = {
+        host: '156.240.236.16',
+        ports: [58806, 53848, 50710],
+        secret: 'deadbeef12345678',
+        url: 'https://156.240.236.16:8443'
+    };
+    const token = Buffer.from(JSON.stringify(tokenObj), 'utf8').toString('base64url');
+    const decoded = decodeKnockToken(token);
+    assert.deepEqual(decoded, tokenObj);
+
+    const cfg = normalizeCloudConfig({ knockToken: token });
+    assert.equal(cfg.serverUrl, 'https://156.240.236.16:8443');
+    assert.equal(cfg.knockToken, token);
+    assert.ok(DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256.length > 32);
+});
+
+test('sendCloudKnockSequence delivers 3 signed UDP packets in order', async () => {
+    const received = [];
+    const socks = [];
+    const ports = [];
+    try {
+        for (let i = 0; i < 3; i++) {
+            const s = dgram.createSocket('udp4');
+            await new Promise((resolve) => s.bind(0, '127.0.0.1', resolve));
+            const p = s.address().port;
+            s.on('message', (msg) => received.push({ port: p, text: msg.toString('utf8') }));
+            socks.push(s);
+            ports.push(p);
+        }
+        const res = await sendCloudKnockSequence({
+            host: '127.0.0.1',
+            ports,
+            secret: 'test-secret-hex',
+            delayMs: 20
+        });
+        assert.equal(res.ok, true);
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(received.length, 3);
+        assert.equal(received[0].port, ports[0]);
+        assert.ok(received[0].text.startsWith('v1:1:'));
+        assert.equal(received[1].port, ports[1]);
+        assert.ok(received[1].text.startsWith('v1:2:'));
+        assert.equal(received[2].port, ports[2]);
+        assert.ok(received[2].text.startsWith('v1:3:'));
+    } finally {
+        for (const s of socks) {
+            try { s.close(); } catch {}
+        }
+    }
+});
+
+test('proxyCloudHttpRequest rewrites HTML paths, Set-Cookie, and strips frame-ancestors none for embedded desktop console', async () => {
+    const upstream = http.createServer((req, res) => {
+        if (req.url === '/api/health') {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, version: '1.1.2' }));
+            return;
+        }
+        if (req.url === '/') {
+            res.writeHead(200, {
+                'Content-Type': 'text/html; charset=utf-8',
+                'X-Frame-Options': 'SAMEORIGIN',
+                'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'",
+                'Set-Cookie': 'cfx_cloud_token=abc123; Path=/; HttpOnly; SameSite=Strict; Secure'
+            });
+            res.end(`<script>fetch('/api/auth/me'); import RFB from '/novnc/core/rfb.js'; const u = \`\${proto}//\${location.host}/ws/vnc/p1\`;</script>`);
+            return;
+        }
+        res.writeHead(404);
+        res.end('nope');
+    });
+    await new Promise((r) => upstream.listen(0, '127.0.0.1', r));
+    const upUrl = `http://127.0.0.1:${upstream.address().port}`;
+
+    const proxySrv = http.createServer((req, res) => {
+        proxyCloudHttpRequest(req, res, { serverUrl: upUrl, proxyPrefix: '/cloud-proxy' });
+    });
+    await new Promise((r) => proxySrv.listen(0, '127.0.0.1', r));
+    const pxBase = `http://127.0.0.1:${proxySrv.address().port}`;
+
+    try {
+        const probe = await probeCloudHealth(upUrl);
+        assert.equal(probe.ok, true);
+        assert.equal(probe.health.version, '1.1.2');
+
+        const res = await fetch(`${pxBase}/cloud-proxy/`);
+        assert.equal(res.status, 200);
+        assert.equal(res.headers.get('x-frame-options'), null);
+        assert.match(res.headers.get('content-security-policy') || '', /frame-ancestors 'self'/);
+        const cookie = res.headers.get('set-cookie') || '';
+        assert.ok(!/;\s*Secure\b/i.test(cookie));
+        assert.match(cookie, /Path=\/cloud-proxy/);
+        const html = await res.text();
+        assert.ok(html.includes("'/cloud-proxy/api/auth/me'"));
+        assert.ok(html.includes("'/cloud-proxy/novnc/core/rfb.js'"));
+        assert.ok(html.includes('/cloud-proxy/ws/vnc/p1'));
+    } finally {
+        await new Promise((r) => proxySrv.close(r));
+        await new Promise((r) => upstream.close(r));
+    }
+});

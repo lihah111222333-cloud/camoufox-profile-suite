@@ -238,6 +238,7 @@ fs.writeFileSync(
 
 // Backend bridge & built frontend
 copyFile('desktop/server.mjs');
+copyFile('desktop/cloud-bridge.mjs');
 copyFile('desktop/edge-client.mjs');
 copyFile('desktop/proxy-relay.mjs');
 copyFile('desktop/netd-bridge.mjs');

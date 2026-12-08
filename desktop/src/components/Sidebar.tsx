@@ -7,7 +7,7 @@ import { useState } from "react";
 import type { Me, Project, Shell } from "../api";
 import { useTheme } from "../theme";
 
-export type View = "profiles" | "suiteLab" | "apiCli" | "sharedWithMe" | "proxies" | "extensions" | "bookmarks" | "assistants" | "trash" | "users";
+export type View = "profiles" | "cloudConsole" | "suiteLab" | "apiCli" | "sharedWithMe" | "proxies" | "extensions" | "bookmarks" | "assistants" | "trash" | "users";
 
 function NavIcon({ view }: { view: View }) {
   const props = {
@@ -28,6 +28,13 @@ function NavIcon({ view }: { view: View }) {
         <svg {...props}>
           <rect x="3" y="4" width="18" height="14" rx="2.5" />
           <path d="M8 21h8M12 18v3M7 9h4M7 13h10" />
+        </svg>
+      );
+    case "cloudConsole":
+      return (
+        <svg {...props}>
+          <path d="M7.5 19h9.5a4 4 0 0 0 .7-7.9A5.5 5.5 0 0 0 7 9.5a3.8 3.8 0 0 0 .5 7.5Z" />
+          <path d="M12 13v4M10 15l2 2 2-2" />
         </svg>
       );
     case "suiteLab":
@@ -133,11 +140,13 @@ export function Sidebar({
   const [menu, setMenu] = useState<string | null>(null);
 
   const labelFor = (v: View) =>
-    v === "suiteLab"
-      ? (isZh ? "Suite Lab · 审计" : "Suite Lab")
-      : v === "apiCli"
-        ? (isZh ? "API & CLI 密钥" : "API & CLI")
-        : t(`nav.${v}` as never);
+    v === "cloudConsole"
+      ? (isZh ? "云端控制台 · 敲门" : "Cloud Console")
+      : v === "suiteLab"
+        ? (isZh ? "Suite Lab · 审计" : "Suite Lab")
+        : v === "apiCli"
+          ? (isZh ? "API & CLI 密钥" : "API & CLI")
+          : t(`nav.${v}` as never);
 
   const toggleTheme = () => {
     const isLight =
@@ -168,8 +177,8 @@ export function Sidebar({
 
       <nav>
         {((local
-          ? (["profiles", "suiteLab", "apiCli", "proxies", "extensions", "bookmarks", "trash"] as const)
-          : (["profiles", "suiteLab", "apiCli", "sharedWithMe", "proxies", "extensions", "bookmarks", "assistants", "users", "trash"] as const)) as readonly View[]
+          ? (["profiles", "cloudConsole", "suiteLab", "apiCli", "proxies", "extensions", "bookmarks", "trash"] as const)
+          : (["profiles", "cloudConsole", "suiteLab", "apiCli", "sharedWithMe", "proxies", "extensions", "bookmarks", "assistants", "users", "trash"] as const)) as readonly View[]
         ).map((v) => (
           <button
             key={v}
@@ -183,6 +192,7 @@ export function Sidebar({
               <NavIcon view={v} />
               <span>{labelFor(v)}</span>
             </span>
+            {v === "cloudConsole" && <span className="navPill navPillKey">TP5</span>}
             {v === "suiteLab" && <span className="navPill">LAB</span>}
             {v === "apiCli" && <span className="navPill navPillKey">KEY</span>}
           </button>

@@ -227,6 +227,7 @@ fn wait_for_health(
     let request = format!(
         "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
+    let mut last_probe_detail = String::from("no TCP listener yet");
 
     while Instant::now() < deadline {
         if shutting_down.load(Ordering::Acquire) {
@@ -241,30 +242,94 @@ fn wait_for_health(
                 return Err("Local Node.js bridge terminated.".to_string());
             }
         }
-        if let Ok(mut stream) = TcpStream::connect(&addr) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(300)));
-            if stream.write_all(request.as_bytes()).is_ok() {
-                let mut buf = Vec::with_capacity(2048);
-                if stream.take(4096).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-                    let resp = String::from_utf8_lossy(&buf);
-                    if (resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"))
-                        && resp.contains("camoufox-studio-ui")
-                        && resp.contains(expected_nonce)
-                    {
-                        return Ok(());
+        match TcpStream::connect(&addr) {
+            Ok(mut stream) => {
+                // Allow up to 2s per health read so an initial cold-start event loop tick
+                // never times out prematurely at 300ms.
+                let _ = stream.set_read_timeout(Some(Duration::from_millis(2000)));
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+                if stream.write_all(request.as_bytes()).is_ok() {
+                    let mut buf = Vec::with_capacity(2048);
+                    match stream.take(8192).read_to_end(&mut buf) {
+                        Ok(_) if !buf.is_empty() => {
+                            let resp = String::from_utf8_lossy(&buf);
+                            if (resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200"))
+                                && resp.contains("camoufox-studio-ui")
+                                && resp.contains(expected_nonce)
+                            {
+                                return Ok(());
+                            }
+                            let first_line = resp.lines().next().unwrap_or("empty response");
+                            last_probe_detail = format!("unexpected health response: {first_line}");
+                        }
+                        Ok(_) => {
+                            last_probe_detail = "empty response from /api/health".to_string();
+                        }
+                        Err(e) => {
+                            last_probe_detail = format!("health read error: {e}");
+                        }
                     }
                 }
             }
+            Err(e) => {
+                last_probe_detail = format!("connect failed: {e}");
+            }
         }
-        std::thread::sleep(Duration::from_millis(12));
+        std::thread::sleep(Duration::from_millis(40));
     }
 
-    Err(format!("Timed out waiting for local HTTP bridge on {addr}."))
+    Err(format!(
+        "Timed out waiting for local HTTP bridge on {addr} ({last_probe_detail})."
+    ))
 }
 
-fn spawn_bridge(node_bin: &Path, suite_root: &Path, port: u16, nonce: &str) -> Result<Child, String> {
+fn spawn_bridge_stderr_log() -> (Stdio, Option<PathBuf>) {
+    let base = std::env::var("GMAIL_CREATOR_STATE_DIR")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".local/state/gmail-account-creator"))
+        });
+    if let Some(state_dir) = base {
+        let log_dir = state_dir.join("logs");
+        if std::fs::create_dir_all(&log_dir).is_ok() {
+            let log_path = log_dir.join("tauri-bridge-stderr.log");
+            if let Ok(file) = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&log_path)
+            {
+                return (Stdio::from(file), Some(log_path));
+            }
+        }
+    }
+    (Stdio::inherit(), None)
+}
+
+fn read_recent_bridge_stderr(log_path: Option<&Path>) -> Option<String> {
+    let path = log_path?;
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    let tail_start = lines.len().saturating_sub(15);
+    Some(lines[tail_start..].join("\n"))
+}
+
+fn spawn_bridge(
+    node_bin: &Path,
+    suite_root: &Path,
+    port: u16,
+    nonce: &str,
+) -> Result<(Child, Option<PathBuf>), String> {
     let script = suite_root.join("desktop").join("server.mjs");
+    let (stderr_io, log_path) = spawn_bridge_stderr_log();
     let mut cmd = Command::new(node_bin);
     cmd.arg(&script)
         .current_dir(suite_root)
@@ -276,15 +341,17 @@ fn spawn_bridge(node_bin: &Path, suite_root: &Path, port: u16, nonce: &str) -> R
         .env("CAMOUFOX_SUPERVISED_RESTART", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
+        .stderr(stderr_io);
     // In release builds running from a packaged .app bundle, disable the 2s synchronous
     // source-file auto-restart watcher (P2 #28).
     #[cfg(not(debug_assertions))]
     {
         cmd.env("CAMOUFOX_DISABLE_AUTO_RESTART", "1");
     }
-    cmd.spawn()
-        .map_err(|e| format!("Failed to start Node.js bridge ({}): {e}", node_bin.display()))
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to start Node.js bridge ({}): {e}", node_bin.display()))?;
+    Ok((child, log_path))
 }
 
 fn percent_encode_uri_component(input: &str) -> String {
@@ -384,54 +451,86 @@ fn main() {
                         return;
                     }
                 };
-                let port = match pick_free_port() {
-                    Ok(p) => p,
-                    Err(e) => {
-                        show_fatal_startup_html(&handle, &e);
-                        ready.store(true, Ordering::Release);
-                        return;
-                    }
-                };
-                let nonce = generate_health_nonce();
+                // Retry up to 2 times with a generous cold-start timeout (90s first try for
+                // post-install macOS XProtect scans of bundled Node + native dylibs, 45s retry).
+                let mut boot_port: Option<u16> = None;
+                let mut boot_nonce = String::new();
+                let mut last_err = String::new();
+                let attempt_timeouts = [Duration::from_secs(90), Duration::from_secs(45)];
 
-                let child = match spawn_bridge(&node_bin, &suite_root, port, &nonce) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        show_fatal_startup_html(&handle, &e);
-                        ready.store(true, Ordering::Release);
-                        return;
-                    }
-                };
-
-                // Store immediately so RunEvent::Exit can gracefully terminate even during cold startup
-                if let Ok(mut guard) = bridge_slot.lock() {
+                for (attempt_idx, attempt_timeout) in attempt_timeouts.iter().enumerate() {
                     if shutting_down.load(Ordering::Acquire) {
-                        drop(guard);
-                        terminate_child_gracefully(child);
                         return;
                     }
-                    *guard = Some(child);
-                }
+                    let port = match pick_free_port() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            last_err = e;
+                            break;
+                        }
+                    };
+                    let nonce = generate_health_nonce();
+                    let (child, stderr_log) = match spawn_bridge(&node_bin, &suite_root, port, &nonce) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            last_err = e;
+                            break;
+                        }
+                    };
 
-                // Allow up to 45s on first launch after install while macOS XProtect scans bundled Node addons
-                if let Err(err) = wait_for_health(
-                    port,
-                    &nonce,
-                    &bridge_slot,
-                    &shutting_down,
-                    Duration::from_secs(45),
-                ) {
+                    // Store immediately so RunEvent::Exit can gracefully terminate even during cold startup
                     if let Ok(mut guard) = bridge_slot.lock() {
-                        if let Some(c) = guard.take() {
-                            terminate_child_gracefully(c);
+                        if shutting_down.load(Ordering::Acquire) {
+                            drop(guard);
+                            terminate_child_gracefully(child);
+                            return;
+                        }
+                        *guard = Some(child);
+                    }
+
+                    match wait_for_health(
+                        port,
+                        &nonce,
+                        &bridge_slot,
+                        &shutting_down,
+                        *attempt_timeout,
+                    ) {
+                        Ok(()) => {
+                            boot_port = Some(port);
+                            boot_nonce = nonce;
+                            break;
+                        }
+                        Err(err) => {
+                            if let Ok(mut guard) = bridge_slot.lock() {
+                                if let Some(c) = guard.take() {
+                                    terminate_child_gracefully(c);
+                                }
+                            }
+                            if shutting_down.load(Ordering::Acquire) {
+                                return;
+                            }
+                            let stderr_tail = read_recent_bridge_stderr(stderr_log.as_deref());
+                            last_err = match stderr_tail {
+                                Some(tail) => format!("{err}\n\nBridge stderr:\n{tail}"),
+                                None => err,
+                            };
+                            if attempt_idx + 1 < attempt_timeouts.len() {
+                                std::thread::sleep(Duration::from_millis(300));
+                            }
                         }
                     }
-                    if !shutting_down.load(Ordering::Acquire) {
-                        show_fatal_startup_html(&handle, &err);
-                        ready.store(true, Ordering::Release);
-                    }
-                    return;
                 }
+
+                let (port, nonce) = match boot_port {
+                    Some(p) => (p, boot_nonce),
+                    None => {
+                        if !shutting_down.load(Ordering::Acquire) {
+                            show_fatal_startup_html(&handle, &last_err);
+                            ready.store(true, Ordering::Release);
+                        }
+                        return;
+                    }
+                };
 
                 if shutting_down.load(Ordering::Acquire) {
                     return;
@@ -474,7 +573,7 @@ fn main() {
                     };
                     if exit_code == Some(RESTART_EXIT_CODE) && !shutting_down.load(Ordering::Acquire) {
                         match spawn_bridge(&node_bin, &suite_root, port, &nonce) {
-                            Ok(next_child) => {
+                            Ok((next_child, _)) => {
                                 if let Ok(mut guard) = bridge_slot.lock() {
                                     if shutting_down.load(Ordering::Acquire) {
                                         drop(guard);
@@ -488,7 +587,7 @@ fn main() {
                                     &nonce,
                                     &bridge_slot,
                                     &shutting_down,
-                                    Duration::from_secs(20),
+                                    Duration::from_secs(30),
                                 );
                             }
                             Err(_) => break,

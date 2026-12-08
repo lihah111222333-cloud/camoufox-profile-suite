@@ -24,6 +24,7 @@ import { proxyActionKey, type ProxyAction } from "./proxyAction";
 
 const SuiteLabView = lazy(() => import("./components/donut/SuiteLabView").then((m) => ({ default: m.SuiteLabView })));
 const ApiCliView = lazy(() => import("./components/donut/ApiCliView").then((m) => ({ default: m.ApiCliView })));
+const CloudConsoleView = lazy(() => import("./components/donut/CloudConsoleView").then((m) => ({ default: m.CloudConsoleView })));
 const Login = lazy(() => import("./components/Login").then((m) => ({ default: m.Login })));
 const ProfileDialog = lazy(() => import("./components/ProfileDialog").then((m) => ({ default: m.ProfileDialog })));
 const BulkProfiles = lazy(() => import("./components/BulkProfiles").then((m) => ({ default: m.BulkProfiles })));
@@ -1168,7 +1169,9 @@ export function App() {
       <main className="main">
         <header className="head">
           <h1>
-            {view === "suiteLab"
+            {view === "cloudConsole"
+              ? (isZh ? "云端浏览器控制台 · 敲门与多用户管理" : "Cloud Browser Console")
+              : view === "suiteLab"
               ? (isZh ? "Suite Lab · 指纹审计与流量归因" : "Camoufox Suite Lab")
               : view === "apiCli"
               ? (isZh ? "API & CLI · 本地接口与密钥管理" : "API & CLI Access")
@@ -2035,6 +2038,10 @@ export function App() {
             and saying the latter to someone who has been granted nothing sends
             them looking for a profile list that was never theirs. */}
         <Suspense fallback={null}>
+        {view === "cloudConsole" && (
+          <CloudConsoleView isZh={isZh} />
+        )}
+
         {view === "suiteLab" && (
           <SuiteLabView
             isZh={isZh}

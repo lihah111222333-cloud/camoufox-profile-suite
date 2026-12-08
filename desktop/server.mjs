@@ -151,6 +151,14 @@ import { classifyPrivateOrLoopbackHost, startLocalProxyRelay } from './proxy-rel
 // 隧道“假活”时只需 setUpstream 换上游，不重启浏览器。
 const pinnedRelays = new Map();
 import { createEdgeClient, extractVerificationCode, normalizeTunnelEgress } from './edge-client.mjs';
+import {
+    decodeKnockToken,
+    normalizeCloudConfig,
+    probeCloudHealth,
+    proxyCloudHttpRequest,
+    proxyCloudWebSocketUpgrade,
+    sendCloudKnockSequence
+} from './cloud-bridge.mjs';
 
 // Single source of truth for the Google QR→SMS User-Agent / redirect rules.
 // The very same file is loaded first by the bundled WebExtension
@@ -12953,6 +12961,90 @@ if res.returncode != 0:
             });
         }
 
+        case 'cloud_get_config': {
+            const cfg = normalizeCloudConfig(state.cloudConfig || {});
+            const parsed = decodeKnockToken(cfg.knockToken);
+            return {
+                ...cfg,
+                tokenValid: Boolean(parsed),
+                knockHost: parsed?.host || null,
+                knockPorts: parsed?.ports || null,
+                proxyBase: '/cloud-proxy'
+            };
+        }
+
+        case 'cloud_save_config': {
+            const prev = normalizeCloudConfig(state.cloudConfig || {});
+            const next = normalizeCloudConfig({
+                ...prev,
+                ...(params?.config && typeof params.config === 'object' ? params.config : params)
+            });
+            state.cloudConfig = next;
+            saveState(state);
+            const parsed = decodeKnockToken(next.knockToken);
+            return {
+                ...next,
+                tokenValid: Boolean(parsed),
+                knockHost: parsed?.host || null,
+                knockPorts: parsed?.ports || null,
+                proxyBase: '/cloud-proxy'
+            };
+        }
+
+        case 'cloud_probe': {
+            const cfg = normalizeCloudConfig({
+                ...(state.cloudConfig || {}),
+                ...(params?.serverUrl ? { serverUrl: params.serverUrl } : {}),
+                ...(params?.tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256: params.tlsFingerprintSha256 } : {})
+            });
+            const health = await probeCloudHealth(cfg.serverUrl, {
+                tlsFingerprintSha256: cfg.tlsFingerprintSha256
+            });
+            return { ...health, serverUrl: cfg.serverUrl };
+        }
+
+        case 'cloud_knock': {
+            const cfg = normalizeCloudConfig({
+                ...(state.cloudConfig || {}),
+                ...(params?.serverUrl ? { serverUrl: params.serverUrl } : {}),
+                ...(params?.knockToken !== undefined ? { knockToken: params.knockToken } : {}),
+                ...(params?.tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256: params.tlsFingerprintSha256 } : {})
+            });
+            const parsed = decodeKnockToken(cfg.knockToken);
+            const host = parsed?.host || String(params?.host || '').trim();
+            const ports = parsed?.ports || (Array.isArray(params?.ports) ? params.ports.map(Number) : []);
+            const secret = parsed?.secret || String(params?.secret || '').trim();
+            if (!host || !secret || ports.length !== 3) {
+                throw new RpcError(400, '请先粘贴有效的敲门 Token（包含服务器地址、3 个敲门端口与密钥）。', 'cloud_knock_config_missing');
+            }
+            const knockResult = await sendCloudKnockSequence({
+                host,
+                ports,
+                secret,
+                delayMs: Number(params?.delayMs) || 120
+            });
+            // Persist updated token & lastKnockedAt so next launch remembers it
+            cfg.lastKnockedAt = new Date().toISOString();
+            if (!cfg.serverUrl && parsed?.url) cfg.serverUrl = parsed.url;
+            state.cloudConfig = cfg;
+            saveState(state);
+            // Brief settle for nftables element insertion then verify gateway reachability
+            await new Promise((r) => setTimeout(r, 180));
+            const probe = await probeCloudHealth(cfg.serverUrl, {
+                tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                timeoutMs: 5000
+            });
+            return {
+                ok: probe.ok,
+                knocked: true,
+                elapsedMs: knockResult.elapsedMs,
+                lastKnockedAt: cfg.lastKnockedAt,
+                serverUrl: cfg.serverUrl,
+                proxyBase: '/cloud-proxy',
+                probe
+            };
+        }
+
         case 'suite_restart_bridge': {
             const force = Boolean(params?.force);
             if (!force && activeLocalProcesses.size > 0) {
@@ -13335,7 +13427,19 @@ const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
 
     if (reqUrl.pathname === '/api/health' && req.method === 'GET') {
-        const portRangeStatus = checkMacOsEphemeralPortRange();
+        // Avoid spawning a synchronous `sysctl` child process on the critical health-probe path
+        // during cold launch; return cached port-range info if already computed.
+        const portRangeStatus = cachedMacEphemeralPortCheck || {
+            supported: process.platform === 'darwin',
+            platform: process.platform,
+            first: null,
+            last: null,
+            expectedMin: 49152,
+            expectedMax: 65535,
+            healthy: true,
+            warning: null,
+            remediationCommand: null
+        };
         sendJson(res, 200, {
             ok: true,
             service: 'camoufox-studio-ui',
@@ -13349,6 +13453,17 @@ const server = http.createServer(async (req, res) => {
             cloudMode: CLOUD_MODE,
             hostEphemeralPortRange: portRangeStatus,
             nonce: process.env.CAMOUFOX_UI_HEALTH_NONCE || null
+        });
+        return;
+    }
+
+    if (!CLOUD_MODE && (reqUrl.pathname === '/cloud-proxy' || reqUrl.pathname.startsWith('/cloud-proxy/'))) {
+        const state = loadState();
+        const cloudCfg = normalizeCloudConfig(state.cloudConfig || {});
+        proxyCloudHttpRequest(req, res, {
+            serverUrl: cloudCfg.serverUrl,
+            tlsFingerprintSha256: cloudCfg.tlsFingerprintSha256,
+            proxyPrefix: '/cloud-proxy'
         });
         return;
     }
@@ -13399,6 +13514,32 @@ const server = http.createServer(async (req, res) => {
 
     res.writeHead(405);
     res.end('Method Not Allowed');
+});
+
+server.on('upgrade', (req, socket, head) => {
+    try {
+        if (CLOUD_MODE || !isAllowedLoopbackRequest(req)) {
+            socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+            socket.destroy();
+            return;
+        }
+        const activePort = getBoundServerPort();
+        const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
+        if (reqUrl.pathname.startsWith('/cloud-proxy/')) {
+            const state = loadState();
+            const cloudCfg = normalizeCloudConfig(state.cloudConfig || {});
+            proxyCloudWebSocketUpgrade(req, socket, head, {
+                serverUrl: cloudCfg.serverUrl,
+                tlsFingerprintSha256: cloudCfg.tlsFingerprintSha256,
+                proxyPrefix: '/cloud-proxy'
+            });
+            return;
+        }
+        socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+        socket.destroy();
+    } catch {
+        try { socket.destroy(); } catch {}
+    }
 });
 
 const BRIDGE_BOOTED_AT = new Date().toISOString();
@@ -13921,19 +14062,20 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
         if (addr && typeof addr === 'object' && Number.isInteger(addr.port) && addr.port > 0) {
             boundServerPort = addr.port;
         }
-        const stateDir = ensureStateDirectory();
-        cachedCanonicalStateDir = stateDir;
-        cleanActiveDockStack();
-        hydrateBundledCamoufoxAssets();
-        const detected = detectLocalBrowser({ allowStockFallback: false });
-        if (detected?.kind === 'camoufox' && !process.env.CAMOUFOX_EXECUTABLE_PATH) {
-            process.env.CAMOUFOX_EXECUTABLE_PATH = detected.executable;
-        }
-        if (!detected && isCamoufoxModuleResolvable()) {
-            void ensureCamoufoxEngineInstalledBackground().catch(() => {});
-        }
-        // Pre-warm state, async PID table, and persistent hostGpu cache off the critical HTTP health-probe path
+        // Defer all filesystem hydration, browser detection, and sysctl checks off the
+        // synchronous listen() callback so /api/health answers immediately on cold boots.
         setImmediate(() => {
+            const stateDir = ensureStateDirectory();
+            cachedCanonicalStateDir = stateDir;
+            cleanActiveDockStack();
+            hydrateBundledCamoufoxAssets();
+            const detected = detectLocalBrowser({ allowStockFallback: false });
+            if (detected?.kind === 'camoufox' && !process.env.CAMOUFOX_EXECUTABLE_PATH) {
+                process.env.CAMOUFOX_EXECUTABLE_PATH = detected.executable;
+            }
+            if (!detected && isCamoufoxModuleResolvable()) {
+                void ensureCamoufoxEngineInstalledBackground().catch(() => {});
+            }
             try { loadState(); } catch {}
             void refreshRunningProfilePidsAsync(true).catch(() => {});
             if (!CLOUD_MODE && isCamoufoxModuleResolvable()) {
@@ -13947,18 +14089,18 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
                     console.warn(`[Camoufox Studio] Hot reload resume failed: ${err?.message || err}`);
                 });
             }, 600);
+            console.log('================================================================');
+            console.log('  Camoufox Studio (HTTP Web UI Mode)');
+            console.log(`  URL        : http://${HOST}:${getBoundServerPort()}`);
+            console.log(`  State Dir  : ${stateDir}`);
+            console.log(`  Presets    : ${getStudioUsablePresets().length} SKU-verified hardware models`);
+            console.log(`  Camoufox   : ${detected ? detected.label : 'Auto-installing baseline Camoufox engine in background...'}`);
+            console.log(`  AutoReload : enabled (pid=${process.pid}, gen=${BRIDGE_REEXEC_GENERATION})`);
+            const bootPortRange = checkMacOsEphemeralPortRange();
+            if (bootPortRange.warning) {
+                console.log(`  PortRange  : WARN (${bootPortRange.first}..${bootPortRange.last}) -> ${bootPortRange.remediationCommand}`);
+            }
+            console.log('================================================================');
         });
-        console.log('================================================================');
-        console.log('  Camoufox Studio (HTTP Web UI Mode)');
-        console.log(`  URL        : http://${HOST}:${getBoundServerPort()}`);
-        console.log(`  State Dir  : ${stateDir}`);
-        console.log(`  Presets    : ${getStudioUsablePresets().length} SKU-verified hardware models`);
-        console.log(`  Camoufox   : ${detected ? detected.label : 'Auto-installing baseline Camoufox engine in background...'}`);
-        console.log(`  AutoReload : enabled (pid=${process.pid}, gen=${BRIDGE_REEXEC_GENERATION})`);
-        const bootPortRange = checkMacOsEphemeralPortRange();
-        if (bootPortRange.warning) {
-            console.log(`  PortRange  : WARN (${bootPortRange.first}..${bootPortRange.last}) -> ${bootPortRange.remediationCommand}`);
-        }
-        console.log('================================================================');
     });
 }
