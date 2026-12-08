@@ -191,7 +191,8 @@ async function runJob({ job, options, ledger, log }) {
         // 专用 handler：Google 复用仓库已有的分步流程，不在 farm 里重写
         const handlers = {
             gmail: async ({ page: p2, identity: id }) => {
-                const { createGmailAccount } = await import('../../src/gmail/creator.js');
+                // 走真实路径：gmail 已随重组落到 farm/src/，不再依赖仓库根的兼容软链
+                const { createGmailAccount } = await import('../../farm/src/gmail/creator.js');
                 return createGmailAccount(p2, {
                     firstName: id.firstName,
                     lastName: id.lastName,

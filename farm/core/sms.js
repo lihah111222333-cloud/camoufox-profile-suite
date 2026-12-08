@@ -103,7 +103,8 @@ export function createEdgeSmsAdapter(opts = {}) {
 export function createProviderSmsAdapter() {
     let mod = null;
     const load = async () => {
-        if (!mod) mod = await import('../../src/providers/sms-provider.js');
+        // 真实路径：providers 已迁到 biz/src/，不再走仓库根软链
+        if (!mod) mod = await import('../../biz/src/providers/sms-provider.js');
         return mod;
     };
 

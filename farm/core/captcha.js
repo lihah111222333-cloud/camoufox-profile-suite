@@ -19,7 +19,8 @@ export function createCaptchaAdapter(opts = {}) {
                 return opts.solver({ page, kind });
             }
             // 懒加载 src/captcha/omo-handler.js，避免仅执行 list/plan/pool-status 等只读子命令时触发全局 config 告警
-            const { clickRecaptchaRefreshButton, setupOMOCaptchaExtension } = await import('../../src/captcha/omo-handler.js');
+            // 真实路径：captcha 已迁到 farm/src/，不再走仓库根软链
+            const { clickRecaptchaRefreshButton, setupOMOCaptchaExtension } = await import('../../farm/src/captcha/omo-handler.js');
             // 复用 src/captcha/omo-handler.js 的扩展触发逻辑（Firefox/Camoufox 会安全跳过）
             await setupOMOCaptchaExtension(page).catch(() => false);
             if (kind === 'recaptcha-v2') {
