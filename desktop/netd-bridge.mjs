@@ -614,18 +614,20 @@ function readExact(socket, length, timeoutMs = 15000) {
     });
 }
 
-function encodeSocks5Address(host) {
+export function encodeSocks5Address(host) {
     const rawHost = String(host || '').trim();
     const unwrapped = rawHost.startsWith('[') && rawHost.endsWith(']')
         ? rawHost.slice(1, -1)
         : rawHost;
-    const ipVer = net.isIP(unwrapped);
+    // Strip IPv6 zone identifier (e.g. fe80::1%en0) BEFORE net.isIP() because Node's net.isIP returns 0 for scoped literals.
+    const pctIdx = unwrapped.indexOf('%');
+    const zoneStripped = pctIdx !== -1 ? unwrapped.slice(0, pctIdx) : unwrapped;
+    const ipVer = net.isIP(zoneStripped);
     if (ipVer === 4) {
-        return Buffer.from([0x01, ...unwrapped.split('.').map(Number)]);
+        return Buffer.from([0x01, ...zoneStripped.split('.').map(Number)]);
     }
     if (ipVer === 6) {
-        const ipv6NoZone = unwrapped.split('%')[0];
-        let ipv6 = ipv6NoZone;
+        let ipv6 = zoneStripped;
         // Handle IPv4-mapped IPv6 literals such as ::ffff:192.0.2.1
         const lastColon = ipv6.lastIndexOf(':');
         if (lastColon !== -1 && ipv6.slice(lastColon + 1).includes('.')) {
@@ -1161,8 +1163,12 @@ async function startDotToDohBridge({ identityPath, caPath, dohPort }) {
     };
 }
 
-function canPassProxyDirectlyToNetdRouter(proxy, blockUdp) {
+function canPassProxyDirectlyToNetdRouter(proxy, blockUdp, { enforceTargetFirewall = true } = {}) {
     if (!proxy || blockUdp) return false;
+    // Always route netd's upstream through innerRelay (proxy-relay.mjs) when the transport-layer
+    // loopback/RFC1918 destination firewall is enabled so even unauthenticated upstream proxies
+    // cannot be used to reach localhost, RFC1918, link-local, ULA, or protected loopback ports.
+    if (enforceTargetFirewall) return false;
     const kind = normalizeProxyKindForNetd(proxy.kind);
     if (kind !== 'socks5' && kind !== 'http') return false;
     // Never write upstream proxy credentials into netd.ini on disk; chain through in-memory loopback relay instead
@@ -2786,6 +2792,15 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     if (!hasProxy) return null;
 
     const blockUdp = cfg.udp_mode === 'block-udp';
+    const blockPrivateTargets = rawNetConfig?.block_private_targets !== false && _internalOpts?.blockPrivateTargets !== false;
+    const initialProtectedPorts = collectValidLoopbackPorts(
+        rawNetConfig?.protected_ports,
+        _internalOpts?.protectedPorts
+    );
+    const allowedLoopbackPorts = collectValidLoopbackPorts(
+        rawNetConfig?.allowed_loopback_ports,
+        _internalOpts?.allowedLoopbackPorts
+    );
     const resolvedProxyHost = await resolveProxyBootstrapIp(proxy.host);
     const runtimeRoot = getRuntimeRootDir();
     const { bin: netdExec, dohBin: dohExec, pluginsDir: execPluginsDir } = resolveExecutableNetdPaths();
@@ -2860,14 +2875,19 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             // Determine upstream router target for libnetd_router
             let upstreamUri;
             let effectiveKind = normalizedProxyKind;
-            if (canPassProxyDirectlyToNetdRouter(proxy, blockUdp)) {
+            if (canPassProxyDirectlyToNetdRouter(proxy, blockUdp, { enforceTargetFirewall: blockPrivateTargets })) {
                 const authPrefix = (proxy.username || proxy.password)
                     ? `${proxy.username || ''}:${proxy.password || ''}@`
                     : '';
                 const targetHost = resolvedProxyHost.includes(':') ? `[${resolvedProxyHost}]` : resolvedProxyHost;
                 upstreamUri = `${effectiveKind}://${authPrefix}${targetHost}:${proxy.port}`;
             } else {
-                innerRelay = await startLocalProxyRelay(proxy, { blockUdp });
+                innerRelay = await startLocalProxyRelay(proxy, {
+                    blockUdp,
+                    blockPrivateTargets,
+                    protectedPorts: initialProtectedPorts,
+                    allowedLoopbackPorts
+                });
                 if (!innerRelay) {
                     throw new Error('Failed to start inner proxy relay for netd');
                 }
@@ -2995,7 +3015,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 return closeAllPromise;
             };
 
-            const protectedPorts = collectValidLoopbackPorts(
+            const getProtectedPorts = () => collectValidLoopbackPorts(
+                initialProtectedPorts,
                 proxyPort,
                 dnsPort,
                 privateDns?.dohPort,
@@ -3005,6 +3026,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 innerRelay?.port,
                 tcp2udp?.port
             );
+            const protectedPorts = getProtectedPorts();
+            innerRelay?.updateTargetPolicy?.({ protectedPorts });
 
             return {
                 engine: 'xfrpc-netd',
@@ -3026,6 +3049,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 udpSupported: effectiveKind === 'socks5' && !blockUdp,
                 tcp2udpPort: tcp2udp?.port || null,
                 protectedPorts,
+                getProtectedPorts,
                 upstreamMode: innerRelay ? `${proxy.kind || 'socks5'}-via-relay` : String(proxy.kind || 'socks5'),
                 pid: netdChild.pid || null,
                 dohPid: privateDns?.dohPid || null,
@@ -3055,7 +3079,12 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     }
 
     // 3. Fallback: pure Node.js SOCKS5/HTTP relay (DNS resolved remotely by upstream proxy)
-    const fallback = await startLocalProxyRelay(proxy, { blockUdp });
+    const fallback = await startLocalProxyRelay(proxy, {
+        blockUdp,
+        blockPrivateTargets,
+        protectedPorts: initialProtectedPorts,
+        allowedLoopbackPorts
+    });
     if (!fallback) {
         return null;
     }
@@ -3069,7 +3098,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         }
     }
 
-    const fallbackProtectedPorts = collectValidLoopbackPorts(
+    const getFallbackProtectedPorts = () => collectValidLoopbackPorts(
+        initialProtectedPorts,
         fallback.port,
         privateDns?.dohPort,
         privateDns?.dotBridgePort,
@@ -3077,6 +3107,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         privateDns?.getProtectedPorts?.() || privateDns?.protectedPorts,
         tcp2udp?.port
     );
+    const fallbackProtectedPorts = getFallbackProtectedPorts();
+    fallback.updateTargetPolicy?.({ protectedPorts: fallbackProtectedPorts });
 
     return {
         engine: 'node-relay',
@@ -3096,6 +3128,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         udpSupported: Boolean(fallback.udpSupported) && cfg.udp_mode !== 'block-udp',
         tcp2udpPort: tcp2udp?.port || null,
         protectedPorts: fallbackProtectedPorts,
+        getProtectedPorts: getFallbackProtectedPorts,
         upstreamMode: String(proxy.kind || 'socks5'),
         pid: null,
         dohPid: privateDns?.dohPid || null,

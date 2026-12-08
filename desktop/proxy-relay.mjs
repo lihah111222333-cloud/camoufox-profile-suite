@@ -17,6 +17,226 @@ const MAX_HANDSHAKE_BUFFER_BYTES = 65536;
 const IDLE_SOCKET_TIMEOUT_MS = 180_000;
 const DNS_CACHE_TTL_MS = 30_000;
 
+function normalizePortSet(ports) {
+    const out = new Set();
+    if (!ports) return out;
+    for (const raw of ports) {
+        const num = Number(raw);
+        if (Number.isInteger(num) && num > 0 && num <= 65535) {
+            out.add(num);
+        }
+    }
+    return out;
+}
+
+function stripHostFormatting(rawHost) {
+    let host = String(rawHost || '').trim().toLowerCase();
+    if (host.startsWith('[') && host.endsWith(']')) {
+        host = host.slice(1, -1);
+    }
+    // Strip IPv6 zone identifier (e.g. fe80::1%en0)
+    const pct = host.indexOf('%');
+    if (pct !== -1) host = host.slice(0, pct);
+    // Strip trailing DNS root dot
+    while (host.endsWith('.')) host = host.slice(0, -1);
+    return host;
+}
+
+function parseIpv4Octets(ip) {
+    if (net.isIP(ip) !== 4) return null;
+    const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+    return parts;
+}
+
+function expandIpv6Words(ip) {
+    if (net.isIP(ip) !== 6) return null;
+    let normalized = ip;
+    const lastColon = normalized.lastIndexOf(':');
+    if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+        const v4 = parseIpv4Octets(normalized.slice(lastColon + 1));
+        if (!v4) return null;
+        const hi = ((v4[0] << 8) | v4[1]).toString(16);
+        const lo = ((v4[2] << 8) | v4[3]).toString(16);
+        normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+    }
+    const halves = normalized.split('::');
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+    const fill = halves.length === 2 ? 8 - left.length - right.length : 0;
+    if (fill < 0) return null;
+    const full = halves.length === 2 ? [...left, ...Array(fill).fill('0'), ...right] : left;
+    if (full.length !== 8) return null;
+    const words = full.map((w) => Number.parseInt(w, 16));
+    if (words.some((w) => !Number.isInteger(w) || w < 0 || w > 0xffff)) return null;
+    return words;
+}
+
+function classifyIpv4Address(octets) {
+    const [a, b] = octets;
+    if (a === 127) return 'loopback';
+    if (a === 0) return 'loopback'; // 0.0.0.0/8 ("this host" / unspecified)
+    if (a === 10) return 'rfc1918';
+    if (a === 172 && b >= 16 && b <= 31) return 'rfc1918';
+    if (a === 192 && b === 168) return 'rfc1918';
+    if (a === 169 && b === 254) return 'link-local';
+    if (a === 100 && b >= 64 && b <= 127) return 'cgnat';
+    return null;
+}
+
+/**
+ * Classifies whether a target host is loopback, RFC1918 private, link-local, or ULA.
+ * Returns null for public/non-private targets, or a reason string ('loopback' | 'rfc1918' | 'link-local' | 'ula' | 'cgnat').
+ */
+export function classifyPrivateOrLoopbackHost(rawHost) {
+    const host = stripHostFormatting(rawHost);
+    if (!host) return 'loopback';
+    if (host === 'localhost' || host.endsWith('.localhost')) {
+        return 'loopback';
+    }
+    const v4 = parseIpv4Octets(host);
+    if (v4) {
+        return classifyIpv4Address(v4);
+    }
+    const v6 = expandIpv6Words(host);
+    if (v6) {
+        const isZero = v6.every((w) => w === 0);
+        if (isZero) return 'loopback'; // ::
+        const isLoopback = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
+            && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1;
+        if (isLoopback) return 'loopback'; // ::1
+        // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d)
+        const isV4Mapped = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
+            && v6[4] === 0 && v6[5] === 0xffff;
+        if (isV4Mapped) {
+            return classifyIpv4Address([
+                (v6[6] >> 8) & 0xff, v6[6] & 0xff,
+                (v6[7] >> 8) & 0xff, v6[7] & 0xff
+            ]);
+        }
+        // Link-local fe80::/10
+        if ((v6[0] & 0xffc0) === 0xfe80) return 'link-local';
+        // Unique Local Address (ULA) fc00::/7
+        if ((v6[0] & 0xfe00) === 0xfc00) return 'ula';
+    }
+    return null;
+}
+
+/**
+ * Evaluates whether a target host:port is blocked by the relay's fail-closed private/loopback firewall.
+ * - Protected loopback ports are ALWAYS blocked.
+ * - Loopback targets are blocked unless explicitly listed in `allowedLoopbackPorts` (and not protected).
+ * - RFC1918, link-local, ULA, and CGNAT targets are ALWAYS blocked when `blockPrivateTargets` is enabled.
+ */
+export function evaluateRelayTargetPolicy(rawHost, rawPort, {
+    blockPrivateTargets = true,
+    protectedPorts = null,
+    allowedLoopbackPorts = null
+} = {}) {
+    if (!blockPrivateTargets) return { blocked: false, reason: null };
+    const category = classifyPrivateOrLoopbackHost(rawHost);
+    if (!category) return { blocked: false, reason: null };
+
+    const port = Number(rawPort);
+    if (category === 'loopback') {
+        if (protectedPorts && Number.isInteger(port) && protectedPorts.has(port)) {
+            return { blocked: true, reason: 'protected-loopback-port' };
+        }
+        if (
+            allowedLoopbackPorts &&
+            Number.isInteger(port) &&
+            allowedLoopbackPorts.has(port) &&
+            !(protectedPorts && protectedPorts.has(port))
+        ) {
+            return { blocked: false, reason: null };
+        }
+        return { blocked: true, reason: 'loopback' };
+    }
+    return { blocked: true, reason: category };
+}
+
+function parseSocks5UdpTarget(msg) {
+    if (!Buffer.isBuffer(msg) || msg.length < 10) return null;
+    const atyp = msg[3];
+    let host = '';
+    let off = 4;
+    if (atyp === 0x01) {
+        if (msg.length < off + 6) return null;
+        host = `${msg[off]}.${msg[off + 1]}.${msg[off + 2]}.${msg[off + 3]}`;
+        off += 4;
+    } else if (atyp === 0x03) {
+        const len = msg[off];
+        off += 1;
+        if (msg.length < off + len + 2) return null;
+        host = msg.subarray(off, off + len).toString('utf8');
+        off += len;
+    } else if (atyp === 0x04) {
+        if (msg.length < off + 18) return null;
+        const parts = [];
+        for (let i = 0; i < 16; i += 2) {
+            parts.push(msg.readUInt16BE(off + i).toString(16));
+        }
+        host = parts.join(':');
+        off += 16;
+    } else {
+        return null;
+    }
+    const port = msg.readUInt16BE(off);
+    return { host, port };
+}
+
+function extractHttpProxyTarget(requestLine, headerLines) {
+    const parts = String(requestLine || '').trim().split(/\s+/);
+    const method = (parts[0] || '').toUpperCase();
+    const target = parts[1] || '';
+
+    const parseHostPort = (authority, defaultPort) => {
+        const trimmed = String(authority || '').trim();
+        if (!trimmed) return null;
+        if (trimmed.startsWith('[')) {
+            const close = trimmed.indexOf(']');
+            if (close === -1) return null;
+            const host = trimmed.slice(1, close);
+            const rest = trimmed.slice(close + 1);
+            if (rest.startsWith(':')) {
+                const port = Number.parseInt(rest.slice(1), 10);
+                return { host, port: Number.isInteger(port) ? port : defaultPort };
+            }
+            return { host, port: defaultPort };
+        }
+        const colon = trimmed.lastIndexOf(':');
+        if (colon !== -1 && trimmed.indexOf(':') === colon) {
+            const host = trimmed.slice(0, colon);
+            const port = Number.parseInt(trimmed.slice(colon + 1), 10);
+            return { host, port: Number.isInteger(port) ? port : defaultPort };
+        }
+        return { host: trimmed, port: defaultPort };
+    };
+
+    if (method === 'CONNECT') {
+        return parseHostPort(target, 443);
+    }
+    if (/^https?:\/\//i.test(target) || /^wss?:\/\//i.test(target)) {
+        try {
+            const u = new URL(target);
+            const defaultPort = (u.protocol === 'https:' || u.protocol === 'wss:') ? 443 : 80;
+            const port = u.port ? Number.parseInt(u.port, 10) : defaultPort;
+            return { host: u.hostname, port: Number.isInteger(port) ? port : defaultPort };
+        } catch {
+            return null;
+        }
+    }
+    // Fallback to Host header if origin-form HTTP request
+    for (let i = 1; i < (headerLines || []).length; i += 1) {
+        const line = headerLines[i];
+        if (/^host:/i.test(line)) {
+            return parseHostPort(line.slice(line.indexOf(':') + 1), 80);
+        }
+    }
+    return null;
+}
+
 function configureRelaySocket(socket, onTimeout) {
     try {
         socket.setNoDelay(true);
@@ -275,7 +495,7 @@ async function readLocalSocks5Request(clientSocket) {
     return { cmd, target };
 }
 
-async function handleSocks5Client(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, blockUdp = false }) {
+async function handleSocks5Client(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, blockUdp = false, targetPolicy = {} }) {
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
 
@@ -312,6 +532,30 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
 
     try {
         const { cmd, target } = await readLocalSocks5Request(clientSocket);
+        if (cmd === 0x01) {
+            const policyCheck = evaluateRelayTargetPolicy(target.host, target.port, targetPolicy);
+            if (policyCheck.blocked) {
+                // Allow a brief grace window for any already-started upstream handshake to settle cleanly with FIN
+                // (never forwarding the blocked CONNECT) without delaying fail-closed rejection if upstream is unreachable.
+                const up = await Promise.race([
+                    upstreamPromise.catch(() => null),
+                    new Promise((r) => setTimeout(() => r(null), 50))
+                ]);
+                if (up) {
+                    try { up.end(); } catch { /* ignore */ }
+                } else {
+                    upstreamPromise.then((lateUp) => {
+                        try { lateUp?.end(); } catch { /* ignore */ }
+                    }).catch(() => {});
+                }
+                try {
+                    clientSocket.write(buildSocks5Reply(0x02));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
+        }
         upstreamSocket = await upstreamPromise;
         if (closed || clientSocket.destroyed) {
             cleanup();
@@ -425,6 +669,11 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
                 } else if (clientUdpEndpoint.port !== rinfo.port) {
                     return;
                 }
+                const udpTarget = parseSocks5UdpTarget(msg);
+                if (!udpTarget) return;
+                if (evaluateRelayTargetPolicy(udpTarget.host, udpTarget.port, targetPolicy).blocked) {
+                    return;
+                }
                 try {
                     upstreamUdp?.send(msg);
                 } catch {
@@ -474,7 +723,7 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
     }
 }
 
-function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, tlsSessionBox }) {
+function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, tlsSessionBox, targetPolicy = {} }) {
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
 
@@ -527,6 +776,15 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
         buffered = Buffer.alloc(0);
 
         const lines = rawHead.split('\r\n');
+        const httpTarget = extractHttpProxyTarget(lines[0], lines);
+        if (httpTarget && evaluateRelayTargetPolicy(httpTarget.host, httpTarget.port, targetPolicy).blocked) {
+            try {
+                clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+                clientSocket.end();
+            } catch { /* ignore */ }
+            cleanup();
+            return;
+        }
         const isConnectTunnel = /^CONNECT\s+/i.test(lines[0] || '');
         const hasUpgrade = lines.some((l, i) => i > 0 && /^upgrade:/i.test(l));
         const forceClosePlainHttp = !isConnectTunnel && !hasUpgrade;
@@ -599,9 +857,14 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
 
 /**
  * Start a local loopback proxy relay for a single browser profile session.
- * Returns `{ host: '127.0.0.1', port, kind, udpSupported, close() }`.
+ * Returns `{ host: '127.0.0.1', port, kind, udpSupported, setUpstream(), updateTargetPolicy(), close() }`.
  */
-export async function startLocalProxyRelay(proxy, { blockUdp = false } = {}) {
+export async function startLocalProxyRelay(proxy, {
+    blockUdp = false,
+    blockPrivateTargets = true,
+    protectedPorts = null,
+    allowedLoopbackPorts = null
+} = {}) {
     if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
         return null;
     }
@@ -616,6 +879,11 @@ export async function startLocalProxyRelay(proxy, { blockUdp = false } = {}) {
 
     const activeSockets = new Set();
     const activeClosers = new Set();
+    const targetPolicy = {
+        blockPrivateTargets: blockPrivateTargets !== false,
+        protectedPorts: normalizePortSet(protectedPorts),
+        allowedLoopbackPorts: normalizePortSet(allowedLoopbackPorts)
+    };
     // upstream 可变：隧道/代理会"假活"（上一秒可用、下一秒 rep=1），支持热切换而不用重启浏览器。
     // 只在“新连接”上生效，已在传输中的连接保持原路径，避免把正在跑的页面打断。
     let hostResolver = createCachedHostResolver(proxy.host);
@@ -631,14 +899,16 @@ export async function startLocalProxyRelay(proxy, { blockUdp = false } = {}) {
                 activeSockets,
                 activeClosers,
                 hostResolver,
-                blockUdp
+                blockUdp,
+                targetPolicy
             });
         } else {
             handleHttpProxyClient(socket, proxy, {
                 activeSockets,
                 activeClosers,
                 hostResolver,
-                tlsSessionBox
+                tlsSessionBox,
+                targetPolicy
             });
         }
     });
@@ -654,12 +924,27 @@ export async function startLocalProxyRelay(proxy, { blockUdp = false } = {}) {
 
     const address = server.address();
     const port = typeof address === 'object' && address ? address.port : 0;
+    if (port > 0) {
+        targetPolicy.protectedPorts.add(port);
+    }
 
     return {
         host: '127.0.0.1',
         port,
         kind: isSocks5 ? 'socks5' : 'http',
         udpSupported: isSocks5 && !blockUdp,
+        updateTargetPolicy: (next = {}) => {
+            if (next.blockPrivateTargets !== undefined) {
+                targetPolicy.blockPrivateTargets = Boolean(next.blockPrivateTargets);
+            }
+            if (next.protectedPorts !== undefined) {
+                targetPolicy.protectedPorts = normalizePortSet(next.protectedPorts);
+                if (port > 0) targetPolicy.protectedPorts.add(port);
+            }
+            if (next.allowedLoopbackPorts !== undefined) {
+                targetPolicy.allowedLoopbackPorts = normalizePortSet(next.allowedLoopbackPorts);
+            }
+        },
         /** 热切换上游代理（无需重启浏览器）；返回是否接受 */
         setUpstream: (next) => {
             if (!next || !next.host || !next.port) return false;
