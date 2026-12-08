@@ -1244,11 +1244,11 @@ function buildProxyPrefsObject(effective, { ipv4Only = false } = {}) {
     const p = {};
     if (effective && effective.host && effective.port && effective.kind !== 'wireguard') {
         p['network.proxy.type'] = 1;
-        // Bypass remote proxy strictly for local loopback so RFC 8252 OAuth CLI callbacks
-        // (http://localhost:<port>/..., http://127.0.0.1:<port>/..., http://[::1]:<port>/...) reach host listeners;
-        // subresource/background localhost port-scan probes remain blocked in Juggler before Necko connects.
-        p['network.proxy.no_proxies_on'] = 'localhost, .localhost, 127.0.0.1, 127.0.0.0/8, [::1], ::1';
-        p['network.proxy.allow_hijacking_localhost'] = false;
+        // Force localhost / 127.0.0.0/8 / [::1] through the local proxy engine (proxy-relay / netd)
+        // so transport-layer destination filtering blocks loopback, RFC1918, and protectedPorts even
+        // when Juggler pwContext.route('**/*') is disabled to preserve Firefox HTTP caching.
+        p['network.proxy.no_proxies_on'] = '';
+        p['network.proxy.allow_hijacking_localhost'] = true;
         p['network.proxy.failover_direct'] = false;
         // When upstream proxy exit is IPv4-only, disable IPv6 DNS/ICE dual-stack sockets so Firefox nICEr
         // emits a single .local host candidate and completes SOCKS5 UDP STUN srflx gathering cleanly
@@ -3727,15 +3727,19 @@ async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
                 if (/\/challenge\/iap(?!\/qrcode)/i.test(iapLanded)) {
                     keepMobileHeadersOnPage = true;
                     // Auto-clear temporary extra headers as soon as this tab navigates off /challenge/iap
-                    page.on?.('framenavigated', (frame) => {
+                    // and detach this listener once cleared so repeated invocations never accumulate listeners.
+                    const onIapFrameNav = (frame) => {
                         try {
                             if (frame !== page.mainFrame()) return;
                             const nextUrl = frame.url() || '';
                             if (shouldClearGoogleQrDowngradeForUrl(nextUrl) || !/\/challenge\/iap/i.test(nextUrl)) {
                                 void page.setExtraHTTPHeaders?.({}).catch(() => {});
+                                try { session.downgradedPages?.delete?.(page); } catch {}
+                                page.off?.('framenavigated', onIapFrameNav);
                             }
                         } catch {}
-                    });
+                    };
+                    page.on?.('framenavigated', onIapFrameNav);
                     return {
                         ok: true,
                         stage: 'iap-mobile',
@@ -3761,8 +3765,22 @@ async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
                 const consentLanded = safePageHref(dedicatedConsentPage);
                 const consentOk = /devicephoneverification\/(consent|begin|initiate)/i.test(consentLanded);
                 if (!consentOk) {
+                    try { await dedicatedConsentPage.setExtraHTTPHeaders?.({}); } catch {}
                     try { await dedicatedConsentPage.close(); } catch {}
                     dedicatedConsentPage = null;
+                } else {
+                    const consentPageRef = dedicatedConsentPage;
+                    const onConsentFrameNav = (frame) => {
+                        try {
+                            if (frame !== consentPageRef.mainFrame()) return;
+                            const nextUrl = frame.url() || '';
+                            if (shouldClearGoogleQrDowngradeForUrl(nextUrl) || !/devicephoneverification/i.test(nextUrl)) {
+                                void consentPageRef.setExtraHTTPHeaders?.({}).catch(() => {});
+                                consentPageRef.off?.('framenavigated', onConsentFrameNav);
+                            }
+                        } catch {}
+                    };
+                    consentPageRef.on?.('framenavigated', onConsentFrameNav);
                 }
                 return {
                     ok: consentOk,
@@ -3861,6 +3879,7 @@ export async function attachStandardStudioContextHooks(pwContext, {
     trafficRecorder = null,
     allowedPorts = [],
     protectedPorts = [],
+    getProtectedPorts = null,
     allowSameOriginLocalDev = false,
     allowInteractiveLoopbackNavigation = false,
     allowedFileUrls = [],
@@ -3880,8 +3899,8 @@ export async function attachStandardStudioContextHooks(pwContext, {
 
     // Playwright Firefox's Juggler sends Browser.setCacheDisabled({ cacheDisabled: true }) whenever
     // requestInterceptors.length > 0 (even for targeted non-matching route regexes). Only register
-    // pwContext.route(...) when route interception is explicitly enabled (opt-in / blocklists /
-    // qrHelperEnabled / telemetry-interception / unit tests).
+    // pwContext.route(...) when route interception is explicitly enabled (direct no-proxy profiles,
+    // blocklists, qrHelperEnabled, or explicit opt-in).
     if (enableRouteInterception) {
         await attachNetworkOnlySecurityGuard(pwContext, {
             profileId,
@@ -3889,6 +3908,7 @@ export async function attachStandardStudioContextHooks(pwContext, {
             trafficRecorder,
             allowedPorts,
             protectedPorts,
+            getProtectedPorts,
             allowSameOriginLocalDev,
             allowInteractiveLoopbackNavigation,
             allowedFileUrls,
@@ -3916,6 +3936,7 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
     trafficRecorder = null,
     allowedPorts = [],
     protectedPorts = [],
+    getProtectedPorts = null,
     allowSameOriginLocalDev = false,
     allowInteractiveLoopbackNavigation = false,
     allowedFileUrls = [],
@@ -3926,7 +3947,22 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
 } = {}) {
     const allowedFiles = new Set((allowedFileUrls || []).filter(Boolean));
     const allowedFileList = Array.from(allowedFiles);
-    const protectedPortSet = new Set((protectedPorts || []).map(Number).filter((p) => Number.isInteger(p) && p > 0));
+    const staticProtectedPorts = (protectedPorts || []).map(Number).filter((p) => Number.isInteger(p) && p > 0);
+    const resolveDynamicProtectedPortSet = () => {
+        const set = new Set(staticProtectedPorts);
+        if (typeof getProtectedPorts === 'function') {
+            try {
+                const dyn = getProtectedPorts();
+                if (Array.isArray(dyn)) {
+                    for (const p of dyn) {
+                        const n = Number(p);
+                        if (Number.isInteger(n) && n > 0) set.add(n);
+                    }
+                }
+            } catch {}
+        }
+        return set;
+    };
     const authorizedOAuthPorts = new Map();
     const crossSitePopupPages = new WeakSet();
     const portSweepState = { windowStartMs: Date.now(), ports: new Set() };
@@ -3970,7 +4006,8 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
         const url = req.url();
         const resourceType = req.resourceType?.() || '';
         const isMainFrameDoc = isRequestMainFrameDocument(req);
-        recordOAuthRedirectLoopbackPorts(req, url, authorizedOAuthPorts, protectedPortSet, crossSitePopupPages);
+        const currentProtectedPorts = resolveDynamicProtectedPortSet();
+        recordOAuthRedirectLoopbackPorts(req, url, authorizedOAuthPorts, currentProtectedPorts, crossSitePopupPages);
         if (allowedFiles.has(url) || (allowedFileList.length > 0 && allowedFileList.some((f) => url.startsWith(`${f}#`) || url.startsWith(`${f}?`)))) {
             await route.continue();
             return;
@@ -4006,7 +4043,7 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
             portCheck.shouldBlock &&
             !(allowInteractiveLoopbackNavigation && isAllowedInteractiveLoopbackRequest(req, url, {
                 initiatorUrl,
-                protectedPorts: protectedPortSet,
+                protectedPorts: currentProtectedPorts,
                 allowedFiles,
                 authorizedOAuthPorts,
                 crossSitePopupPages,
@@ -4795,15 +4832,11 @@ async function buildCamoufoxLaunchBundle({
             : new pycompatMod.PyFloat(Number(geoLocale.effectiveDpr));
         parsedCfg['AudioContext:sampleRate'] = preset.os === 'macos' ? 48000 : 44100;
         parsedCfg['AudioContext:maxChannelCount'] = 2;
-        // Always omit static AudioContext:outputLatency (both native-OS matches where osShort === hostOsShort
-        // AND cross-OS presets) because Camoufox's static C++ override currently returns non-zero outputLatency
-        // while AudioContext.state === "suspended" and baseLatency === 0, contradicting stock Gecko.
-        const hostOsShortForAudio = process.platform === 'darwin' ? 'mac' : process.platform === 'win32' ? 'win' : 'lin';
-        const isNativeOsAudio = osShort === hostOsShortForAudio;
+        // Always omit static AudioContext:outputLatency (both native-OS matches and cross-OS presets)
+        // because Camoufox's static C++ override currently returns non-zero outputLatency while
+        // AudioContext.state === "suspended" and baseLatency === 0, contradicting stock Gecko.
         let spoofedAudioLatency = null;
-        if (isNativeOsAudio || !isNativeOsAudio) {
-            delete parsedCfg['AudioContext:outputLatency'];
-        }
+        delete parsedCfg['AudioContext:outputLatency'];
         if (ipv4OnlyProxy) {
             parsedCfg['network:ipv4Only'] = true;
         }
@@ -5892,6 +5925,7 @@ function purgeLegacyAppGlobalExtensions(executablePath) {
 function resolveRouteInterceptionEnabled({
     blocklists = [],
     qrHelperEnabled = false,
+    hasProxyRelay = false,
     trafficRecorder = null,
     envCfgValues = null,
     options = {}
@@ -5902,10 +5936,13 @@ function resolveRouteInterceptionEnabled({
     const envRaw = envCfgValues?.CAMOUFOX_ROUTE_INTERCEPTION ?? process.env.CAMOUFOX_ROUTE_INTERCEPTION;
     if (envRaw === 'true' || envRaw === '1') return true;
     if (envRaw === 'false' || envRaw === '0') return false;
+    // On direct (no-proxy) profiles there is no transport-layer proxy relay to block loopback/RFC1918
+    // port scans, so keep the Juggler route guard enabled to prevent local daemon/LAN exposure.
+    if (!hasProxyRelay) return true;
     const hasBlocklists = Array.isArray(blocklists) && blocklists.some((entry) => String(entry || '').trim().length > 0);
-    // Keep Firefox HTTP cache enabled on standard interactive sessions: Playwright Firefox sends
-    // Browser.setCacheDisabled({ cacheDisabled: true }) whenever ANY pwContext.route(...) is registered.
-    // Opt into Juggler route interception only when blocklists or qrHelperEnabled require it (or explicitly requested).
+    // On proxied profiles where proxy-relay/netd enforces transport-layer loopback/RFC1918 blocking
+    // (with network.proxy.no_proxies_on='' + allow_hijacking_localhost=true), omit global pwContext.route()
+    // unless blocklists or qrHelperEnabled require it so Firefox HTTP caching stays enabled!
     return Boolean(hasBlocklists || qrHelperEnabled);
 }
 
@@ -6593,6 +6630,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         }
         activeLocalProcesses.set(profile.id, session);
         sessionRegistered = true;
+        if (abortSignal && typeof abortSignal.addEventListener === 'function') {
+            abortSignal.addEventListener('abort', () => {
+                void session.closeAsync();
+            }, { once: true });
+        }
 
         // Keep Playwright Juggler security guard active even when CAMOUFOX_RECORD_TRAFFIC=false
         const canUsePlaywrightContext = Boolean(
@@ -6612,6 +6654,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 const pwContext = await firefox.launchPersistentContext(browserDataDir, {
                     executablePath: executable,
                     headless: false,
+                    timeout: 40_000,
                     args: ['--no-remote'],
                     env: nativeLogEnv,
                     firefoxUserPrefs: launchBundle.firefoxUserPrefs,
@@ -6630,19 +6673,29 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
                 }
 
-                const internalProtectedPorts = [
-                    getBoundServerPort(),
-                    PORT,
-                    5274,
-                    relay?.port,
-                    relay?.dnsStubPort,
-                    relay?.dohPort,
-                    relay?.tcp2udpPort,
-                    ...(Array.isArray(relay?.protectedPorts) ? relay.protectedPorts : [])
-                ].filter((p) => Number.isInteger(p) && p > 0);
+                const collectInternalProtectedPorts = () => {
+                    const dynamicRelayPorts = typeof relay?.getProtectedPorts === 'function'
+                        ? relay.getProtectedPorts()
+                        : relay?.protectedPorts;
+                    return [
+                        getBoundServerPort(),
+                        PORT,
+                        5274,
+                        relay?.port,
+                        relay?.dnsStubPort,
+                        relay?.dohPort,
+                        relay?.tcp2udpPort,
+                        ...(Array.isArray(dynamicRelayPorts) ? dynamicRelayPorts : [])
+                    ].filter((p) => Number.isInteger(p) && p > 0);
+                };
+                const internalProtectedPorts = collectInternalProtectedPorts();
+                const hasActiveProxyRelay = Boolean(
+                    relay && relay.host && relay.port && relay.kind !== 'wireguard'
+                );
                 const routeInterceptionEnabled = resolveRouteInterceptionEnabled({
                     blocklists: profile.blocklists || [],
                     qrHelperEnabled: enabledExtIds.has('google-qr-sms-helper'),
+                    hasProxyRelay: hasActiveProxyRelay,
                     trafficRecorder,
                     envCfgValues: envCfg.values,
                     options
@@ -6653,6 +6706,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     trafficRecorder,
                     allowedPorts: [],
                     protectedPorts: internalProtectedPorts,
+                    getProtectedPorts: collectInternalProtectedPorts,
                     allowSameOriginLocalDev: true,
                     allowInteractiveLoopbackNavigation: true,
                     allowedFileUrls: [startPageUrl],
@@ -6834,6 +6888,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 };
             } catch (pwErr) {
                 if (isLaunchCancelled() || pwErr?.code === 'launch_timeout') {
+                    await session.closeAsync();
                     throw pwErr;
                 }
                 if (requiresProxyIsolation) {
@@ -10657,7 +10712,7 @@ async function handleRpc(method, params = {}) {
             // Purge all per-profile runtime caches, Dock app wrappers, netd runtime artifacts,
             // cached fingerprint bundles, and pinned relays so deleted profiles leave zero traces on disk/RAM.
             const safePurgedId = String(purged.id || '').trim();
-            if (safePurgedId && !safePurgedId.includes('/') && !safePurgedId.includes('\\') && !safePurgedId.includes('..')) {
+            if (safePurgedId && safePurgedId !== '.' && !safePurgedId.includes('/') && !safePurgedId.includes('\\') && !safePurgedId.includes('..')) {
                 const cleanupDirs = [];
                 if (process.platform === 'darwin') {
                     cleanupDirs.push(path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio', 'profiles', safePurgedId));

@@ -27,18 +27,29 @@ test.after(() => {
     } catch {}
 });
 
-test('P0 #1: standard interactive sessions disable pwContext.route by default to preserve Firefox HTTP cache', async () => {
-    assert.equal(hooks.resolveRouteInterceptionEnabled({ blocklists: [], qrHelperEnabled: false }), false);
-    assert.equal(hooks.resolveRouteInterceptionEnabled({ blocklists: ['tracker.example'], qrHelperEnabled: false }), true);
-    assert.equal(hooks.resolveRouteInterceptionEnabled({ blocklists: [], qrHelperEnabled: true }), true);
+test('P0 #1: proxied sessions force localhost through proxy and disable pwContext.route by default; direct sessions keep route guard active', async () => {
+    // Proxied profiles have transport-layer loopback/RFC1918 blocking in proxy-relay/netd,
+    // so pwContext.route is disabled by default to preserve Firefox HTTP caching.
+    assert.equal(hooks.resolveRouteInterceptionEnabled({ blocklists: [], qrHelperEnabled: false, hasProxyRelay: true }), false);
+    assert.equal(hooks.resolveRouteInterceptionEnabled({ blocklists: ['tracker.example'], qrHelperEnabled: false, hasProxyRelay: true }), true);
+    assert.equal(hooks.resolveRouteInterceptionEnabled({ blocklists: [], qrHelperEnabled: true, hasProxyRelay: true }), true);
     assert.equal(
         hooks.resolveRouteInterceptionEnabled({
             blocklists: [],
             qrHelperEnabled: false,
+            hasProxyRelay: true,
             envCfgValues: { CAMOUFOX_ROUTE_INTERCEPTION: 'true' }
         }),
         true
     );
+    // Direct (no-proxy) profiles have NO transport-layer relay, so route guard MUST stay enabled by default!
+    assert.equal(hooks.resolveRouteInterceptionEnabled({ blocklists: [], qrHelperEnabled: false, hasProxyRelay: false }), true);
+    assert.equal(hooks.resolveRouteInterceptionEnabled({ blocklists: [], qrHelperEnabled: false }), true);
+
+    // Proxied prefs force localhost / 127.0.0.0/8 / [::1] through local proxy relay instead of bypassing via no_proxies_on
+    const proxyPrefs = hooks.buildProxyPrefsObject({ kind: 'socks5', host: '127.0.0.1', port: 1080 }, { ipv4Only: true });
+    assert.equal(proxyPrefs['network.proxy.no_proxies_on'], '');
+    assert.equal(proxyPrefs['network.proxy.allow_hijacking_localhost'], true);
 
     let routeCalls = 0;
     const mockContext = {
@@ -140,6 +151,14 @@ test('P0 #6: SMS_CAPTURE_INIT_SCRIPT preserves non-sms navigation and helper RPC
     assert.ok(deviceVerifyBlock.includes('target.pwContext.newPage()'));
     assert.ok(deviceVerifyBlock.includes('setExtraHTTPHeaders?.({})'));
     assert.ok(deviceVerifyBlock.includes('page.close?.()'));
+
+    // MAJOR 1: named removable framenavigated listeners for Fallback 1 and dedicatedConsentPage
+    const downgradeBlock = serverSource.slice(
+        serverSource.indexOf('async function downgradeGoogleQrForProfile'),
+        serverSource.indexOf('export async function attachStandardStudioContextHooks')
+    );
+    assert.ok(downgradeBlock.includes("page.off?.('framenavigated', onIapFrameNav)"));
+    assert.ok(downgradeBlock.includes("consentPageRef.off?.('framenavigated', onConsentFrameNav)"));
 });
 
 test('P0 #7: purgeLegacyAppGlobalExtensions removes stale app-global and distribution XPIs', () => {
@@ -167,9 +186,13 @@ test('P0 #7: purgeLegacyAppGlobalExtensions removes stale app-global and distrib
     assert.ok(serverSource.includes('purgeLegacyAppGlobalExtensions(browser.executable);'));
 });
 
-test('P0 #10: protectedPorts contract, tightened isAllowedInteractiveLoopbackRequest, and fail-closed Playwright fallback', () => {
+test('P0 #10: protectedPorts contract (including dynamic getProtectedPorts), tightened isAllowedInteractiveLoopbackRequest, and fail-closed Playwright fallback', async () => {
     assert.ok(
-        serverSource.includes('...(Array.isArray(relay?.protectedPorts) ? relay.protectedPorts : [])'),
+        serverSource.includes("typeof relay?.getProtectedPorts === 'function'"),
+        'internalProtectedPorts must consume relay.getProtectedPorts() dynamically when provided'
+    );
+    assert.ok(
+        serverSource.includes('...(Array.isArray(dynamicRelayPorts) ? dynamicRelayPorts : [])'),
         'internalProtectedPorts must include relay.protectedPorts defensively'
     );
     assert.ok(
@@ -177,6 +200,37 @@ test('P0 #10: protectedPorts contract, tightened isAllowedInteractiveLoopbackReq
         serverSource.includes("'playwright_launch_failed_closed'"),
         'Proxied profiles must fail closed instead of direct spawn downgrade'
     );
+
+    // Dynamic getProtectedPorts() picks up newly added late ports (e.g. H1 fallback tunnel port)
+    const dynPorts = [41111];
+    let capturedRouteHandler = null;
+    const mockCtx = {
+        pages: () => [],
+        on: () => {},
+        route: async (_pat, handler) => { capturedRouteHandler = handler; }
+    };
+    await attachStandardStudioContextHooks(mockCtx, {
+        profileId: 'dyn-port-test',
+        protectedPorts: [5274],
+        getProtectedPorts: () => dynPorts,
+        allowInteractiveLoopbackNavigation: true,
+        enableRouteInterception: true
+    });
+    dynPorts.push(42222);
+    let abortedReason = null;
+    await capturedRouteHandler({
+        request: () => ({
+            url: () => 'http://127.0.0.1:42222/oauth2/callback?code=abc&state=xyz',
+            method: () => 'GET',
+            resourceType: () => 'document',
+            isNavigationRequest: () => true,
+            headers: () => ({ 'sec-fetch-site': 'cross-site', 'sec-fetch-mode': 'navigate' }),
+            frame: () => ({ url: () => 'https://accounts.google.com/', page: () => null, parentFrame: () => null })
+        }),
+        abort: async (reason) => { abortedReason = reason; },
+        continue: async () => {}
+    });
+    assert.equal(abortedReason, 'connectionrefused', 'Late dynamic protectedPort must be blocked even for OAuth callback shape');
 
     const makeNavReq = (url, headers = {}) => ({
         url: () => url,
@@ -233,11 +287,16 @@ test('P0 #10: protectedPorts contract, tightened isAllowedInteractiveLoopbackReq
     );
 });
 
-test('P1 #11: AudioContext:outputLatency is omitted for both native and cross-OS profiles', () => {
+test('P1 #11: AudioContext:outputLatency is omitted cleanly without tautological condition', () => {
     assert.equal(
         serverSource.includes("parsedCfg['AudioContext:outputLatency'] ="),
         false,
         'Static AudioContext:outputLatency assignment must be removed so suspended AudioContext reports 0'
+    );
+    assert.equal(
+        serverSource.includes('isNativeOsAudio || !isNativeOsAudio'),
+        false,
+        'Tautological isNativeOsAudio check must be removed'
     );
 });
 
@@ -286,9 +345,13 @@ test('P1 #13: purge_profile cleans launchBundleCache + pinnedRelays + runtime di
     assert.equal(hooks.launchBundleCache.has(fakeCacheKey), false);
     assert.equal(hooks.pinnedRelays.has(purgeId), false);
     assert.equal(pinnedClosed, true);
+    assert.ok(
+        serverSource.includes("safePurgedId && safePurgedId !== '.'"),
+        'purge_profile must reject "." to avoid deleting parent profiles cache dir'
+    );
 });
 
-test('P1 #14: launchLocalBrowserWindow wires AbortController cancellation on timeout', () => {
+test('P1 #14: launchLocalBrowserWindow wires AbortController cancellation, bounded 40s launch timeout, and session.closeAsync on cancel', () => {
     const wrapperFn = serverSource.slice(
         serverSource.indexOf('async function launchLocalBrowserWindow('),
         serverSource.indexOf('async function launchLocalBrowserWindowImpl(')
@@ -301,6 +364,10 @@ test('P1 #14: launchLocalBrowserWindow wires AbortController cancellation on tim
         serverSource.indexOf('async function stopLocalBrowserWindow(')
     );
     assert.ok(implFn.includes('if (isLaunchCancelled())'));
+    assert.ok(implFn.includes('timeout: 40_000'));
+    assert.ok(implFn.includes("abortSignal.addEventListener('abort'"));
+    const catchBlock = implFn.slice(implFn.indexOf('} catch (pwErr) {'), implFn.indexOf('if (requiresProxyIsolation)'));
+    assert.ok(catchBlock.includes('await session.closeAsync();'), 'Cancelled Playwright catch path must close session before rethrowing');
 });
 
 test('P1 #15 & #16: STUDIO_WIN_ARM_REMAPPED_PRESET_ID maps to Windows Lunar Lake, Qualcomm manufacturer detected, and Apple Silicon allows 9 and 18 cores', () => {
