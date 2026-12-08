@@ -15,7 +15,7 @@ import { IconButton } from "./components/Icon";
 import { hydrateTheme, useTheme } from "./theme";
 import { hydrateWhenStyle } from "./when";
 import { hydrateSortPrefs } from "./sort";
-import { exitSharing } from "./consistency";
+import { assess, exitSharing } from "./consistency";
 import { countryPrefix } from "./flag";
 import { isSuggested, setStage as saveStage } from "./status";
 import { Select } from "./components/Select";
@@ -102,6 +102,14 @@ export function App() {
   // first), and holding every button in the list for that long read as the
   // application having frozen -- "the Open button does not press", 27.09.2026.
   const [launching, setLaunching] = useState<Set<string>>(new Set());
+  // Pending geo-mismatch confirmation before launching a profile whose pinned
+  // timezone contradicts the bound proxy exit (convert to follow exit vs open as-is).
+  const [geoLaunchConfirm, setGeoLaunchConfirm] = useState<{
+    profile: Profile;
+    force: boolean;
+    reasons: string[];
+  } | null>(null);
+  const [geoConfirmBusy, setGeoConfirmBusy] = useState(false);
   // The release feed's answer, and the version the operator said "later" to.
   const [update, setUpdate] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(() => {
@@ -605,7 +613,7 @@ export function App() {
     setShell(await api.shell());
   };
 
-  const onLaunch = async (profile: Profile, force = false) => {
+  const launchProfileNow = async (profile: Profile, force = false) => {
     if (launching.has(profile.id)) return;
     setLaunching((prev) => new Set(prev).add(profile.id));
     setError(null);
@@ -642,6 +650,74 @@ export function App() {
         next.delete(profile.id);
         return next;
       });
+    }
+  };
+
+  const onLaunch = async (profile: Profile, force = false) => {
+    if (launching.has(profile.id)) return;
+    const verdict = assess(profile, personaIds, profiles);
+    if (verdict.level === "block" && !verdict.hardBlock && verdict.geoMismatch) {
+      const reasons = [
+        ...verdict.notes.map((n) => t(n.key, n.vars)),
+        ...(verdict.customNotes?.map((cn) => (isZh ? cn.zh : cn.en)) ?? []),
+      ].filter(Boolean);
+      setGeoLaunchConfirm({ profile, force, reasons });
+      return;
+    }
+    await launchProfileNow(profile, force);
+  };
+
+  const confirmGeoLaunch = async (mode: "convert" | "keep") => {
+    if (!geoLaunchConfirm || geoConfirmBusy) return;
+    const { profile, force } = geoLaunchConfirm;
+    if (mode === "keep") {
+      setGeoLaunchConfirm(null);
+      await launchProfileNow(profile, force);
+      return;
+    }
+    setGeoConfirmBusy(true);
+    setError(null);
+    try {
+      // Switch pinned timezone/languages to follow the proxy exit (null = dynamic follow-IP)
+      const nextOverrides = profile.overrides ? { ...profile.overrides } : {};
+      if ("geolocation" in nextOverrides) delete (nextOverrides as Record<string, unknown>).geolocation;
+      const proxyId = profile.proxy?.id ?? profile.proxy_id ?? null;
+      await api.saveProfile(
+        profile.origin === "local"
+          ? {
+            ...profile,
+            proxy_id: proxyId,
+            proxy: null,
+            timezone: null,
+            languages: null,
+            overrides: nextOverrides,
+            allow_no_proxy: proxyId ? false : profile.allow_no_proxy,
+          }
+          : {
+            ...profile,
+            proxy: proxyId ? { id: proxyId } : null,
+            timezone: null,
+            languages: null,
+            overrides: nextOverrides,
+          },
+        profile.origin,
+      );
+      await refreshProfiles();
+      setGeoLaunchConfirm(null);
+      setNotice({
+        text: isZh
+          ? `已将「${profile.name}」环境转换为跟随出口 IP（${profile.proxy?.country || ""}${profile.proxy?.last_timezone ? ` · ${profile.proxy.last_timezone}` : ""}），正在打开…`
+          : `Converted "${profile.name}" to follow proxy exit${profile.proxy?.last_timezone ? ` (${profile.proxy.last_timezone})` : ""}; opening…`,
+        forProfile: profile.id,
+      });
+      await launchProfileNow(
+        { ...profile, timezone: null, languages: null, overrides: nextOverrides },
+        force,
+      );
+    } catch (e) {
+      setError(say(e));
+    } finally {
+      setGeoConfirmBusy(false);
     }
   };
 
@@ -891,6 +967,72 @@ export function App() {
   return (
     <div className="app">
       {askDialog}
+      {geoLaunchConfirm && (
+        <div
+          className="scrim"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget && !geoConfirmBusy) setGeoLaunchConfirm(null);
+          }}
+        >
+          <div
+            className="palette"
+            style={{ maxHeight: "none", maxWidth: 540 }}
+            role="dialog"
+            aria-modal="true"
+          >
+            <div style={{ padding: "var(--s-5) var(--s-5) var(--s-3)" }}>
+              <div className="name" style={{ marginBottom: "var(--s-2)" }}>
+                {isZh ? "环境地理/时区与代理出口不一致" : "Profile timezone contradicts proxy exit"}
+              </div>
+              <p className="hint" style={{ margin: "0 0 var(--s-3)" }}>
+                {isZh
+                  ? `环境「${geoLaunchConfirm.profile.name}」当前固定时区为 ${geoLaunchConfirm.profile.timezone || "—"}，而绑定代理出口为 ${geoLaunchConfirm.profile.proxy?.country || "?"}${geoLaunchConfirm.profile.proxy?.last_timezone ? ` (${geoLaunchConfirm.profile.proxy.last_timezone})` : ""}。`
+                  : `Profile "${geoLaunchConfirm.profile.name}" pins ${geoLaunchConfirm.profile.timezone || "—"}, while its proxy exits in ${geoLaunchConfirm.profile.proxy?.country || "?"}${geoLaunchConfirm.profile.proxy?.last_timezone ? ` (${geoLaunchConfirm.profile.proxy.last_timezone})` : ""}.`}
+              </p>
+              {geoLaunchConfirm.reasons.length > 0 && (
+                <div className="verdict bad" style={{ marginBottom: "var(--s-3)" }}>
+                  {geoLaunchConfirm.reasons.join(" · ")}
+                </div>
+              )}
+              <p className="hint" style={{ margin: 0 }}>
+                {isZh
+                  ? "选择「同意转换环境」将把时区与语言改为跟随代理出口并立即打开；选择「不转换打开」将保留当前固定配置强行启动。"
+                  : "Choose \"Convert & Open\" to follow the proxy exit timezone/locale and launch, or \"Open Without Converting\" to keep current settings."}
+              </p>
+            </div>
+            <div className="modalFoot" style={{ flexWrap: "wrap" }}>
+              <div className="spacer" />
+              <button
+                type="button"
+                className="ghost"
+                disabled={geoConfirmBusy}
+                onClick={() => setGeoLaunchConfirm(null)}
+              >
+                {t("ui.cancel")}
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={geoConfirmBusy}
+                onClick={() => void confirmGeoLaunch("keep")}
+              >
+                {isZh ? "不转换打开" : "Open Without Converting"}
+              </button>
+              <button
+                type="button"
+                className="primary"
+                autoFocus
+                disabled={geoConfirmBusy}
+                onClick={() => void confirmGeoLaunch("convert")}
+              >
+                {geoConfirmBusy
+                  ? (isZh ? "转换中…" : "Converting…")
+                  : (isZh ? "同意转换环境并打开" : "Convert & Open")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       <Sidebar
         projects={projects}
         active={active}

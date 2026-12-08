@@ -1,19 +1,19 @@
 {
   "schemaVersion": 1,
   "sourceRepo": "../xfrpc-ios",
-  "commit": "4014c97098b2d3f9f183d4bf4293122d4ed2f8a0",
+  "commit": "07e3bb2438988eaeec187d506ff9b14e4559f0bc",
   "platform": "darwin-arm64",
-  "linkedAt": "2026-12-08T03:36:25.522Z",
+  "linkedAt": "2026-12-08T05:27:10.744Z",
   "artifacts": {
     "netd": {
-      "size": 239808,
-      "sourceSha256": "a5aaf04bd9ad60ccbb0f5dbee2aa95696a5605e5d1af84f999302a91e80527ce",
-      "sha256": "568a09d0419edf4f2feb1b4c1bfc0cabad2fed219614d7ab76224660aa0179e2"
+      "size": 239856,
+      "sourceSha256": "a6bef0b6d870362d0c0ec5c258f52aae11985267eb6cdd5a1f58136ffbd4dd66",
+      "sha256": "2b83fbb262a246bdad7c7dcbc5e7b9cf3282640ec8e610843203d72bef729ad9"
     },
     "libnetd.dylib": {
-      "size": 241456,
-      "sourceSha256": "8bb6ca419b863843fe5ad423eb9b2ccffc5a788d85876cfab3618251f6f5a49d",
-      "sha256": "e66f1ada3a1ba0a7f7bee55e0ed0d51f068f5a605530ab22e4d8c9f913cf6052"
+      "size": 257968,
+      "sourceSha256": "01f8ab4213c472e87ae673a2bd728b92dcfcddbdf83b4482ae0b9c58cdf23a16",
+      "sha256": "a1d6ed3e4c1dd9cbc353e5fc59ee88a7ae0633db20bda0277a7e6b58d0be1ffc"
     },
     "plugins/libnetd_tls.dylib": {
       "size": 91024,

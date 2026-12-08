@@ -1,0 +1,500 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+    createKnockServer,
+    buildKnockPacket,
+    loadOrCreateKnockConfig,
+    encodeKnockToken,
+    normalizeAndValidateIp
+} from '../cloud-server/knockd.mjs';
+import {
+    sendKnockSequence,
+    decodeKnockToken,
+    parseArgs,
+    resolveClientOptions
+} from '../scripts/knock-client.mjs';
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function sendRawUdp(port, payload, host = '127.0.0.1') {
+    const sock = dgram.createSocket('udp4');
+    let replyReceived = false;
+    sock.on('message', () => {
+        replyReceived = true;
+    });
+    const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+    await new Promise((resolve, reject) => {
+        sock.send(buf, port, host, (err) => {
+            if (err) reject(err);
+            else resolve();
+        });
+    });
+    await sleep(30);
+    await new Promise((resolve) => sock.close(() => resolve()));
+    return { replyReceived };
+}
+
+async function waitFor(predicate, timeoutMs = 1500, intervalMs = 15) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (predicate()) return true;
+        await sleep(intervalMs);
+    }
+    return predicate();
+}
+
+test('valid 3-step sequence within 5s triggers onAllowIp cleanly and sends zero UDP replies', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        windowMs: 5000,
+        allowTtlSec: 1200,
+        onAllowIp: (ip, ttlSec, meta) => {
+            allowed.push({ ip, ttlSec, meta });
+        }
+    });
+
+    await server.start();
+    try {
+        const [p1, p2, p3] = server.ports;
+        assert.equal(new Set([p1, p2, p3]).size, 3);
+
+        const r1 = await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret }));
+        const r2 = await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
+        const r3 = await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+
+        assert.equal(r1.replyReceived, false, 'step 1 must be 100% silent');
+        assert.equal(r2.replyReceived, false, 'step 2 must be 100% silent');
+        assert.equal(r3.replyReceived, false, 'step 3 must be 100% silent');
+
+        const matched = await waitFor(() => allowed.length === 1);
+        assert.equal(matched, true, 'onAllowIp should have been triggered');
+        assert.equal(allowed[0].ip, '127.0.0.1');
+        assert.equal(allowed[0].ttlSec, 1200);
+        assert.equal(allowed[0].meta.family, 'ipv4');
+        assert.equal(allowed[0].meta.setName, 'knock_allow4');
+
+        const listed = server.listAllowedIps();
+        assert.equal(listed.length, 1);
+        assert.equal(listed[0].ip, '127.0.0.1');
+        assert.equal(listed[0].ttlSec, 1200);
+    } finally {
+        await server.stop();
+    }
+});
+
+test('out-of-order ports (p1 -> p3 -> p2) are rejected and reset in-progress state', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const events = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        windowMs: 5000,
+        onAllowIp: (ip, ttlSec) => allowed.push({ ip, ttlSec }),
+        onEvent: (ev) => events.push(ev)
+    });
+
+    await server.start();
+    try {
+        const [p1, p2, p3] = server.ports;
+
+        // Send step 1 to p1, then step 3 to p3 (out of order), then step 2 to p2, then step 3 to p3
+        await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+        await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+
+        await sleep(80);
+        assert.equal(allowed.length, 0, 'out-of-order sequence must never allow IP');
+        assert.ok(events.some((e) => e.type === 'reject' && e.reason === 'out_of_order'));
+        assert.equal(server._getStats().trackedIps, 0, 'state should be reset after invalid order');
+
+        // A clean fresh 1 -> 2 -> 3 sequence afterwards should succeed
+        await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret }));
+        await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+
+        const matched = await waitFor(() => allowed.length === 1);
+        assert.equal(matched, true, 'subsequent valid knock after reset should succeed');
+    } finally {
+        await server.stop();
+    }
+});
+
+test('wrong HMAC / wrong secret is rejected silently and clears state', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const wrongSecret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const events = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        windowMs: 5000,
+        onAllowIp: (ip, ttlSec) => allowed.push({ ip, ttlSec }),
+        onEvent: (ev) => events.push(ev)
+    });
+
+    await server.start();
+    try {
+        const [p1, p2, p3] = server.ports;
+
+        // Valid step 1, then invalid HMAC on step 2 -> should reset state
+        await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret }));
+        const badReply = await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret: wrongSecret }));
+        assert.equal(badReply.replyReceived, false, 'invalid HMAC must remain silent');
+
+        // Even valid step 2 + step 3 now fails because step 1 state was cleared
+        await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+
+        // Also send garbage / oversized packets
+        const garbageReply = await sendRawUdp(p1, 'garbage-probe-packet');
+        const oversizedReply = await sendRawUdp(p1, 'A'.repeat(300));
+        assert.equal(garbageReply.replyReceived, false);
+        assert.equal(oversizedReply.replyReceived, false);
+
+        await sleep(80);
+        assert.equal(allowed.length, 0);
+        assert.ok(events.some((e) => e.type === 'reject' && e.reason === 'hmac'));
+        assert.ok(events.some((e) => e.type === 'reject' && e.reason === 'size'));
+    } finally {
+        await server.stop();
+    }
+});
+
+test('stale timestamp (now - 6000ms) and future timestamp (now + 6000ms) are rejected', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const events = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        windowMs: 5000,
+        onAllowIp: (ip, ttlSec) => allowed.push({ ip, ttlSec }),
+        onEvent: (ev) => events.push(ev)
+    });
+
+    await server.start();
+    try {
+        const [p1, p2, p3] = server.ports;
+        const staleTs = Date.now() - 6000;
+        const futureTs = Date.now() + 6000;
+
+        await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret, timestampMs: staleTs }));
+        await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+
+        await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret, timestampMs: futureTs }));
+        await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+
+        await sleep(80);
+        assert.equal(allowed.length, 0);
+        const skewRejects = events.filter((e) => e.type === 'reject' && e.reason === 'timestamp_skew');
+        assert.equal(skewRejects.length, 2);
+    } finally {
+        await server.stop();
+    }
+});
+
+test('sequence exceeding windowMs (150ms window with 250ms delay) is rejected', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const events = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        windowMs: 150,
+        onAllowIp: (ip, ttlSec) => allowed.push({ ip, ttlSec }),
+        onEvent: (ev) => events.push(ev)
+    });
+
+    await server.start();
+    try {
+        const [p1, p2, p3] = server.ports;
+
+        await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret }));
+        await sleep(250);
+        await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+
+        await sleep(80);
+        assert.equal(allowed.length, 0, 'slow sequence exceeding windowMs must be rejected');
+        assert.ok(
+            events.some((e) => e.type === 'reject' && (e.reason === 'window_expired' || e.reason === 'out_of_order'))
+        );
+    } finally {
+        await server.stop();
+    }
+});
+
+test('replaying the exact same step packet / nonce is rejected', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const events = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        windowMs: 5000,
+        onAllowIp: (ip, ttlSec) => allowed.push({ ip, ttlSec }),
+        onEvent: (ev) => events.push(ev)
+    });
+
+    await server.start();
+    try {
+        const [p1, p2, p3] = server.ports;
+        const pkt1 = buildKnockPacket({ step: 1, port: p1, secret });
+        const pkt2 = buildKnockPacket({ step: 2, port: p2, secret });
+        const pkt3 = buildKnockPacket({ step: 3, port: p3, secret });
+
+        // First full sequence succeeds
+        await sendRawUdp(p1, pkt1);
+        await sendRawUdp(p2, pkt2);
+        await sendRawUdp(p3, pkt3);
+        const firstAllowed = await waitFor(() => allowed.length === 1);
+        assert.equal(firstAllowed, true);
+
+        // Replaying the exact captured packets must be rejected
+        await sendRawUdp(p1, pkt1);
+        await sendRawUdp(p2, pkt2);
+        await sendRawUdp(p3, pkt3);
+
+        await sleep(80);
+        assert.equal(allowed.length, 1, 'replayed sequence must not trigger allowIp again');
+        const replayRejects = events.filter((e) => e.type === 'reject' && e.reason === 'replay');
+        assert.ok(replayRejects.length >= 3, 'all replayed nonces should be rejected as replay');
+    } finally {
+        await server.stop();
+    }
+});
+
+test('scripts/knock-client.mjs sendKnockSequence works end-to-end against real UDP server', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        windowMs: 5000,
+        allowTtlSec: 600,
+        onAllowIp: (ip, ttlSec) => allowed.push({ ip, ttlSec })
+    });
+
+    await server.start();
+    try {
+        const token = encodeKnockToken({
+            host: '127.0.0.1',
+            ports: server.ports,
+            secret,
+            url: 'https://127.0.0.1:8443'
+        });
+
+        const decoded = decodeKnockToken(token);
+        assert.equal(decoded.host, '127.0.0.1');
+        assert.deepEqual(decoded.ports, server.ports);
+        assert.equal(decoded.secret, secret);
+        assert.equal(decoded.url, 'https://127.0.0.1:8443');
+
+        const cliOpts = resolveClientOptions(parseArgs(['--token', token, '--delay', '25', '--open', '--no-browser']));
+        assert.equal(cliOpts.host, '127.0.0.1');
+        assert.deepEqual(cliOpts.ports, server.ports);
+        assert.equal(cliOpts.targetPort, 8443);
+
+        const res = await sendKnockSequence({
+            host: cliOpts.host,
+            ports: cliOpts.ports,
+            secret: cliOpts.secret,
+            delayMs: cliOpts.delayMs
+        });
+        assert.equal(res.ok, true);
+        assert.equal(res.sent.length, 3);
+        assert.ok(res.elapsedMs < 5000);
+
+        const matched = await waitFor(() => allowed.length === 1);
+        assert.equal(matched, true, 'knock-client end-to-end sequence should trigger onAllowIp');
+        assert.equal(allowed[0].ip, '127.0.0.1');
+        assert.equal(allowed[0].ttlSec, 600);
+    } finally {
+        await server.stop();
+    }
+});
+
+test('allowIp / revokeIp reject invalid or injection IP strings safely and construct safe nft args', async () => {
+    const execCalls = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret: crypto.randomBytes(32).toString('hex'),
+        execFileFn: async (bin, args) => {
+            execCalls.push({ bin, args });
+            return { stdout: '', stderr: '' };
+        }
+    });
+
+    const maliciousInputs = [
+        '1.2.3.4; rm -rf /',
+        '1.2.3.4 } ; flush ruleset ; {',
+        '1.2.3.4\n2.3.4.5',
+        'not-an-ip',
+        '',
+        '256.1.1.1',
+        '127.0.0.1 timeout 999999s',
+        null,
+        undefined
+    ];
+
+    for (const bad of maliciousInputs) {
+        await assert.rejects(() => server.allowIp(bad, 3600), /Invalid IP address/);
+        await assert.rejects(() => server.revokeIp(bad), /Invalid IP address/);
+    }
+    assert.equal(execCalls.length, 0, 'nft must never be invoked for invalid IPs');
+
+    // Invalid TTL rejected
+    await assert.rejects(() => server.allowIp('203.0.113.10', 1), /Invalid allowTtlSec/);
+    await assert.rejects(() => server.allowIp('203.0.113.10', 999999), /Invalid allowTtlSec/);
+
+    // Valid IPv4 (including IPv4-mapped IPv6 unwrap) & IPv6 invoke nft with exact expected args
+    await server.allowIp('::ffff:203.0.113.10', 1800);
+    assert.equal(execCalls.length, 1);
+    assert.equal(execCalls[0].bin, 'nft');
+    assert.deepEqual(execCalls[0].args, [
+        'add',
+        'element',
+        'inet',
+        'tp5_guard',
+        'knock_allow4',
+        '{ 203.0.113.10 timeout 1800s }'
+    ]);
+
+    await server.allowIp('2001:db8::1', 600);
+    assert.equal(execCalls.length, 2);
+    assert.deepEqual(execCalls[1].args, [
+        'add',
+        'element',
+        'inet',
+        'tp5_guard',
+        'knock_allow6',
+        '{ 2001:db8::1 timeout 600s }'
+    ]);
+
+    await server.revokeIp('203.0.113.10');
+    assert.equal(execCalls.length, 3);
+    assert.deepEqual(execCalls[2].args, [
+        'delete',
+        'element',
+        'inet',
+        'tp5_guard',
+        'knock_allow4',
+        '{ 203.0.113.10 }'
+    ]);
+
+    assert.equal(normalizeAndValidateIp('1.2.3.4; whoami'), null);
+});
+
+test('allowIp refreshes existing nftables element when nft add returns File exists', async () => {
+    const execCalls = [];
+    let failFirstAdd = true;
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret: crypto.randomBytes(32).toString('hex'),
+        execFileFn: async (bin, args) => {
+            execCalls.push({ bin, args });
+            if (args[0] === 'add' && failFirstAdd) {
+                failFirstAdd = false;
+                const err = new Error('Command failed: nft add element');
+                err.stderr = 'Error: Could not process rule: File exists\n';
+                throw err;
+            }
+            return { stdout: '', stderr: '' };
+        }
+    });
+
+    const entry = await server.allowIp('198.51.100.7', 3600);
+    assert.equal(entry.ip, '198.51.100.7');
+    assert.equal(entry.ttlSec, 3600);
+    assert.equal(execCalls.length, 3);
+    assert.deepEqual(execCalls[0].args, [
+        'add',
+        'element',
+        'inet',
+        'tp5_guard',
+        'knock_allow4',
+        '{ 198.51.100.7 timeout 3600s }'
+    ]);
+    assert.deepEqual(execCalls[1].args, [
+        'delete',
+        'element',
+        'inet',
+        'tp5_guard',
+        'knock_allow4',
+        '{ 198.51.100.7 }'
+    ]);
+    assert.deepEqual(execCalls[2].args, [
+        'add',
+        'element',
+        'inet',
+        'tp5_guard',
+        'knock_allow4',
+        '{ 198.51.100.7 timeout 3600s }'
+    ]);
+
+    // Non-File-exists errors still propagate cleanly
+    const failingServer = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret: crypto.randomBytes(32).toString('hex'),
+        execFileFn: async () => {
+            const err = new Error('permission denied');
+            err.stderr = 'Error: Operation not permitted\n';
+            throw err;
+        }
+    });
+    await assert.rejects(() => failingServer.allowIp('198.51.100.8', 3600), /permission denied/);
+});
+
+test('loadOrCreateKnockConfig auto-generates 0600 config with 3 distinct high ports and 256-bit secret', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'knockd-cfg-test-'));
+    try {
+        const cfgPath = path.join(tmpDir, 'data', 'knock-config.json');
+        const first = loadOrCreateKnockConfig(cfgPath);
+        assert.equal(first.created, true);
+        assert.equal(first.config.ports.length, 3);
+        assert.equal(new Set(first.config.ports).size, 3);
+        for (const p of first.config.ports) {
+            assert.ok(p >= 30000 && p <= 60000, `port ${p} should be in 30000..60000`);
+        }
+        assert.equal(first.config.secret.length, 64);
+        assert.equal(first.config.windowMs, 5000);
+        assert.equal(first.config.allowTtlSec, 3600);
+        assert.equal(first.config.targetPort, 8443);
+        assert.equal(first.config.nftTable, 'inet tp5_guard');
+        assert.equal(first.config.nftSet4, 'knock_allow4');
+        assert.equal(first.config.nftSet6, 'knock_allow6');
+
+        const stat = fs.statSync(cfgPath);
+        assert.equal(stat.mode & 0o777, 0o600, 'knock-config.json must have 0600 permissions');
+
+        const second = loadOrCreateKnockConfig(cfgPath);
+        assert.equal(second.created, false);
+        assert.deepEqual(second.config, first.config);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

@@ -24,6 +24,12 @@ export interface Verdict {
   notes: { key: "cons.personaUnknown" | "cons.tzMismatch" | "cons.langCountry"; vars?: Record<string, string | number> }[];
   /** Bilingual anti-fraud consistency diagnostics (cross-region duplicate accounts, engine fallback). */
   customNotes?: { zh: string; en: string }[];
+  /** True when the row has hard non-geo blockers (e.g. missing persona or missing required proxy)
+   *  that cannot be bypassed by confirming a timezone/geo conversion dialog. */
+  hardBlock?: boolean;
+  /** True when the row has a pinned timezone / proxy exit geo mismatch that the operator
+   *  can choose to auto-convert (follow exit) or ignore and open as-is. */
+  geoMismatch?: boolean;
 }
 
 /** Languages a person in this country plausibly has FIRST in their list.
@@ -224,6 +230,8 @@ export function assess(
   const notes: Verdict["notes"] = [];
   const customNotes: NonNullable<Verdict["customNotes"]> = [];
   let level: Level = "ok";
+  let hardBlock = false;
+  let geoMismatch = false;
   const raise = (to: Level) => {
     if (to === "block" || (to === "warn" && level === "ok")) level = to;
   };
@@ -232,6 +240,7 @@ export function assess(
   // rename — cannot be launched; the agent would refuse. Say so here.
   if (personas && !personas.has(p.persona_id)) {
     notes.push({ key: "cons.personaUnknown", vars: { id: p.persona_id } });
+    hardBlock = true;
     raise("block");
   }
 
@@ -243,6 +252,7 @@ export function assess(
   const canonicalExitTz = canonicalizeTimezone(exitTz);
   if (canonicalProfileTz && canonicalExitTz && canonicalProfileTz !== canonicalExitTz) {
     notes.push({ key: "cons.tzMismatch", vars: { profile: p.timezone!, exit: exitTz! } });
+    geoMismatch = true;
     raise("block");
   }
 
@@ -260,6 +270,7 @@ export function assess(
       zh: "该环境已开启「禁止无代理直连」，当前未绑定有效代理，已拦截启动以防泄漏真实 IP",
       en: "Direct launch without a proxy is disabled for this profile — bind a proxy first",
     });
+    hardBlock = true;
     raise("block");
   }
 
@@ -279,6 +290,7 @@ export function assess(
         zh: `环境固定时区 (${p.timezone}) 与代理出口国家 (${country}) 地理矛盾，会导致系统时钟与 IP 归属国不一致`,
         en: `Pinned timezone (${p.timezone}) contradicts proxy country (${country})`,
       });
+      geoMismatch = true;
       raise("block");
     }
   }
@@ -319,7 +331,10 @@ export function assess(
     }
   }
 
-  return customNotes.length > 0 ? { level, notes, customNotes } : { level, notes };
+  const out: Verdict = customNotes.length > 0 ? { level, notes, customNotes } : { level, notes };
+  if (hardBlock) out.hardBlock = true;
+  if (geoMismatch) out.geoMismatch = true;
+  return out;
 }
 
 /** How many profiles share each exit. Keyed by the exit IP when the proxy has

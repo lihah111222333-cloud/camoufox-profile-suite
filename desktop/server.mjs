@@ -145,7 +145,7 @@ import {
     normalizeNetworkConfig,
     startProfileNetworkEngine
 } from './netd-bridge.mjs';
-import { startLocalProxyRelay } from './proxy-relay.mjs';
+import { classifyPrivateOrLoopbackHost, startLocalProxyRelay } from './proxy-relay.mjs';
 
 // 固定本地中继：浏览器始终连 127.0.0.1:<port>（无需认证），
 // 隧道“假活”时只需 setUpstream 换上游，不重启浏览器。
@@ -633,7 +633,8 @@ async function refreshRunningProfilePidsAsync(force = false) {
         return cachedOsProfilePids.map;
     }
     if (inFlightPidRefresh) return inFlightPidRefresh;
-    inFlightPidRefresh = execFileAsync('ps', ['-axo', 'pid=,args='], {
+    const psArgs = process.platform === 'linux' ? ['-ww', '-axo', 'pid=,args='] : ['-axo', 'pid=,args='];
+    inFlightPidRefresh = execFileAsync('ps', psArgs, {
         encoding: 'utf8',
         timeout: 2000,
         maxBuffer: 4 * 1024 * 1024
@@ -658,7 +659,8 @@ function scanRunningProfilePids(force = false) {
     let map = new Map();
     if (process.platform === 'darwin' || process.platform === 'linux') {
         try {
-            const out = execFileSync('ps', ['-axo', 'pid=,args='], {
+            const psArgs = process.platform === 'linux' ? ['-ww', '-axo', 'pid=,args='] : ['-axo', 'pid=,args='];
+            const out = execFileSync('ps', psArgs, {
                 encoding: 'utf8',
                 timeout: 2000,
                 maxBuffer: 4 * 1024 * 1024
@@ -876,7 +878,37 @@ const SAFE_BROWSER_ENV_KEYS = new Set([
     'USERPROFILE'
 ]);
 
-function toPosixUtf8Locale(rawLocale, fallbackCountry = null) {
+let cachedLinuxInstalledLocales = null;
+
+function getLinuxInstalledLocales(execLocaleFn = null) {
+    if (!execLocaleFn && cachedLinuxInstalledLocales !== null) {
+        return cachedLinuxInstalledLocales;
+    }
+    const normalized = new Set();
+    try {
+        const raw = typeof execLocaleFn === 'function'
+            ? execLocaleFn()
+            : execFileSync('locale', ['-a'], {
+                encoding: 'utf8',
+                timeout: 1500,
+                stdio: ['ignore', 'pipe', 'ignore']
+            });
+        for (const line of String(raw || '').split(/\r?\n/)) {
+            const trimmed = line.trim();
+            if (!trimmed) continue;
+            // Normalize `en_US.utf8` / `en_US.UTF-8` / `C.utf8` -> lowercase alphanumeric without dash
+            normalized.add(trimmed.toLowerCase().replace(/utf-8/g, 'utf8'));
+        }
+    } catch {
+        // Fallback if locale binary unavailable
+    }
+    if (!execLocaleFn) {
+        cachedLinuxInstalledLocales = normalized;
+    }
+    return normalized;
+}
+
+function toPosixUtf8Locale(rawLocale, fallbackCountry = null, { platform = process.platform, linuxLocales = null } = {}) {
     const cleaned = String(rawLocale || 'en-US').trim();
     const parts = cleaned.split(/[-_]/).filter(Boolean);
     const lang = (parts[0] || 'en').toLowerCase();
@@ -893,7 +925,7 @@ function toPosixUtf8Locale(rawLocale, fallbackCountry = null) {
     // On macOS, libc setlocale() rejects locales missing from /usr/share/locale/ (e.g. km_KH.UTF-8, vi_VN.UTF-8,
     // th_TH.UTF-8) and falls back to bare C. Fall back to an installed UTF-8 POSIX locale while Gecko/ICU
     // continues using the exact CAMOU_CONFIG locale.
-    if (process.platform === 'darwin') {
+    if (platform === 'darwin') {
         try {
             if (!fs.existsSync(path.join('/usr/share/locale', candidate))) {
                 if (fs.existsSync('/usr/share/locale/en_US.UTF-8')) return 'en_US.UTF-8';
@@ -901,6 +933,18 @@ function toPosixUtf8Locale(rawLocale, fallbackCountry = null) {
             }
         } catch {
             // ignore fs errors
+        }
+    } else if (platform === 'linux') {
+        const installed = linuxLocales instanceof Set
+            ? linuxLocales
+            : (Array.isArray(linuxLocales)
+                ? new Set(linuxLocales.map((l) => String(l || '').trim().toLowerCase().replace(/utf-8/g, 'utf8')).filter(Boolean))
+                : getLinuxInstalledLocales());
+        const normKey = candidate.toLowerCase().replace(/utf-8/g, 'utf8');
+        if (installed.size > 0 && !installed.has(normKey)) {
+            if (installed.has('en_us.utf8')) return 'en_US.UTF-8';
+            if (installed.has('c.utf8')) return 'C.UTF-8';
+            return 'C.UTF-8';
         }
     }
     return candidate;
@@ -1202,7 +1246,7 @@ function resolveProfileGeoAndLocale(profile, preset, proxy) {
     };
 }
 
-function buildSanitizedDesktopBrowserEnv(extraEnv = {}, { timezone, posixLocale, profileTmpDir = null } = {}) {
+function buildSanitizedDesktopBrowserEnv(extraEnv = {}, { timezone, posixLocale, profileTmpDir = null, display = null, cloudMode = CLOUD_MODE } = {}) {
     const clean = {};
     for (const key of SAFE_BROWSER_ENV_KEYS) {
         if (process.env[key] !== undefined) {
@@ -1220,6 +1264,18 @@ function buildSanitizedDesktopBrowserEnv(extraEnv = {}, { timezone, posixLocale,
         ) {
             if (v !== undefined && v !== null) clean[k] = String(v);
         }
+    }
+    const normalizedDisplay = typeof display === 'string' && /^:[0-9]+(?:\.[0-9]+)?$/.test(display.trim())
+        ? display.trim()
+        : null;
+    if (normalizedDisplay) {
+        clean.DISPLAY = normalizedDisplay;
+        delete clean.WAYLAND_DISPLAY;
+    }
+    if (normalizedDisplay || cloudMode) {
+        clean.GDK_BACKEND = 'x11';
+        clean.MOZ_ENABLE_WAYLAND = '0';
+        delete clean.WAYLAND_DISPLAY;
     }
     if (profileTmpDir) {
         try {
@@ -3873,6 +3929,57 @@ async function downgradeGoogleQrForProfile(_state, { profileId } = {}) {
     };
 }
 
+const CLOUD_BLOCKED_ABOUT_PREFIXES = Object.freeze([
+    'about:config',
+    'about:debugging',
+    'about:profiles',
+    'about:support',
+    'about:addons',
+    'about:preferences',
+    'about:networking',
+    'about:memory',
+    'about:telemetry',
+    'about:processes',
+    'about:logging',
+    'about:cache',
+    'about:studies',
+    'about:policies',
+    'about:certificate'
+]);
+
+function isCloudBlockedNavigationUrl(rawUrl, allowedFiles = new Set()) {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return false;
+    const lower = trimmed.toLowerCase();
+    for (const prefix of CLOUD_BLOCKED_ABOUT_PREFIXES) {
+        if (lower === prefix || lower.startsWith(`${prefix}?`) || lower.startsWith(`${prefix}#`) || lower.startsWith(`${prefix}/`)) {
+            return true;
+        }
+    }
+    if (lower.startsWith('file:')) {
+        if (allowedFiles.has(trimmed)) return false;
+        for (const allowed of allowedFiles) {
+            if (trimmed.startsWith(`${allowed}#`) || trimmed.startsWith(`${allowed}?`)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+function getCloudProtectedPorts({ boundPort = getBoundServerPort(), env = process.env } = {}) {
+    const cloudGatewayPort = Number.parseInt(String(env?.CLOUD_PORT || '8443'), 10);
+    const ports = [5274];
+    if (Number.isInteger(boundPort) && boundPort > 0 && boundPort <= 65535) ports.push(boundPort);
+    if (Number.isInteger(PORT) && PORT > 0 && PORT <= 65535) ports.push(PORT);
+    if (Number.isInteger(cloudGatewayPort) && cloudGatewayPort > 0 && cloudGatewayPort <= 65535) ports.push(cloudGatewayPort);
+    for (let i = 0; i < 160; i += 1) {
+        ports.push(5940 + i);
+    }
+    return [...new Set(ports)];
+}
+
 export async function attachStandardStudioContextHooks(pwContext, {
     profileId,
     geoLocale = null,
@@ -3887,35 +3994,75 @@ export async function attachStandardStudioContextHooks(pwContext, {
     qrHelperEnabled = false,
     downgradedPages = null,
     onBlockedAttempt = null,
-    enableRouteInterception = true
+    enableRouteInterception = true,
+    cloudMode = CLOUD_MODE
 } = {}) {
     const effectiveDowngradedPages = downgradedPages || new WeakSet();
+    const allowedFiles = new Set((allowedFileUrls || []).filter(Boolean));
+    const fallbackSafeUrl = Array.from(allowedFiles)[0] || 'about:blank';
+    const wireCloudNavigationLockdown = (page) => {
+        if (!cloudMode || !page || typeof page.on !== 'function') return;
+        const enforceUrl = (rawUrl) => {
+            if (!isCloudBlockedNavigationUrl(rawUrl, allowedFiles)) return;
+            onBlockedAttempt?.({
+                type: 'cloud-ui-lockdown',
+                profileId,
+                url: rawUrl,
+                reason: 'Blocked sensitive internal browser URL in cloud mode'
+            });
+            try {
+                const pages = pwContext.pages?.() || [];
+                if (pages.length > 1 && typeof page.close === 'function') {
+                    void page.close().catch(() => {});
+                } else if (typeof page.goto === 'function') {
+                    void page.goto(fallbackSafeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+                }
+            } catch {
+                // ignore page lockdown navigation error
+            }
+        };
+        try {
+            enforceUrl(page.url?.() || '');
+            page.on('framenavigated', (frame) => {
+                try {
+                    if (frame === page.mainFrame?.()) {
+                        enforceUrl(frame.url?.() || '');
+                    }
+                } catch {}
+            });
+        } catch {}
+    };
     try {
         for (const p of pwContext.pages?.() || []) {
             wireQrDowngradePageLifecycle(p, effectiveDowngradedPages);
+            wireCloudNavigationLockdown(p);
         }
-        pwContext.on?.('page', (newPage) => wireQrDowngradePageLifecycle(newPage, effectiveDowngradedPages));
+        pwContext.on?.('page', (newPage) => {
+            wireQrDowngradePageLifecycle(newPage, effectiveDowngradedPages);
+            wireCloudNavigationLockdown(newPage);
+        });
     } catch {}
 
     // Playwright Firefox's Juggler sends Browser.setCacheDisabled({ cacheDisabled: true }) whenever
     // requestInterceptors.length > 0 (even for targeted non-matching route regexes). Only register
     // pwContext.route(...) when route interception is explicitly enabled (direct no-proxy profiles,
-    // blocklists, qrHelperEnabled, or explicit opt-in).
-    if (enableRouteInterception) {
+    // blocklists, qrHelperEnabled, cloud mode, or explicit opt-in).
+    if (enableRouteInterception || cloudMode) {
         await attachNetworkOnlySecurityGuard(pwContext, {
             profileId,
             geoLocale,
             trafficRecorder,
-            allowedPorts,
+            allowedPorts: cloudMode ? [] : allowedPorts,
             protectedPorts,
             getProtectedPorts,
-            allowSameOriginLocalDev,
-            allowInteractiveLoopbackNavigation,
+            allowSameOriginLocalDev: cloudMode ? false : allowSameOriginLocalDev,
+            allowInteractiveLoopbackNavigation: cloudMode ? false : allowInteractiveLoopbackNavigation,
             allowedFileUrls,
             blocklists,
             qrHelperEnabled,
             downgradedPages: effectiveDowngradedPages,
-            onBlockedAttempt
+            onBlockedAttempt,
+            cloudMode
         });
     }
 
@@ -3923,7 +4070,7 @@ export async function attachStandardStudioContextHooks(pwContext, {
         await trafficRecorder.attachContext(pwContext);
     }
 
-    return { downgradedPages: effectiveDowngradedPages, routeInterceptionEnabled: Boolean(enableRouteInterception) };
+    return { downgradedPages: effectiveDowngradedPages, routeInterceptionEnabled: Boolean(enableRouteInterception || cloudMode) };
 }
 
 
@@ -3943,7 +4090,8 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
     blocklists = [],
     qrHelperEnabled = false,
     downgradedPages = null,
-    onBlockedAttempt = null
+    onBlockedAttempt = null,
+    cloudMode = CLOUD_MODE
 } = {}) {
     const allowedFiles = new Set((allowedFileUrls || []).filter(Boolean));
     const allowedFileList = Array.from(allowedFiles);
@@ -4010,6 +4158,21 @@ async function attachNetworkOnlySecurityGuard(pwContext, {
         recordOAuthRedirectLoopbackPorts(req, url, authorizedOAuthPorts, currentProtectedPorts, crossSitePopupPages);
         if (allowedFiles.has(url) || (allowedFileList.length > 0 && allowedFileList.some((f) => url.startsWith(`${f}#`) || url.startsWith(`${f}?`)))) {
             await route.continue();
+            return;
+        }
+        if (cloudMode && isCloudBlockedNavigationUrl(url, allowedFiles)) {
+            const blockedPayload = {
+                type: 'cloud-ui-lockdown',
+                profileId,
+                url,
+                reason: 'Blocked sensitive internal browser URL or file:// access in cloud mode'
+            };
+            if (trafficRecorder?.markSecurityBlockedRequest) {
+                try { trafficRecorder.markSecurityBlockedRequest(req, blockedPayload); } catch {}
+            } else {
+                onBlockedAttempt?.(blockedPayload);
+            }
+            await route.abort('connectionrefused');
             return;
         }
         const schemeCheck = evaluateInternalSchemeAccess(url);
@@ -4424,7 +4587,9 @@ async function buildCamoufoxLaunchBundle({
     geoLocale,
     headless = false,
     homepageUrl = null,
-    profileTmpDir = null
+    profileTmpDir = null,
+    display = null,
+    cloudMode = CLOUD_MODE
 }) {
     const major = browserMajor || '146';
     const uaByOs = {
@@ -4552,6 +4717,15 @@ async function buildCamoufoxLaunchBundle({
                 'widget.non-native-theme.scrollbar.style': 4
             }
             : {}),
+        ...(cloudMode
+            ? {
+                'devtools.policy.disabled': true,
+                'browser.aboutConfig.showWarning': false,
+                'network.proxy.allow_hijacking_localhost': true,
+                'network.proxy.no_proxies_on': '',
+                'network.proxy.failover_direct': false
+            }
+            : {}),
         ...buildProxyPrefsObject(relay || proxy, { ipv4Only: ipv4OnlyProxy })
     };
 
@@ -4594,13 +4768,14 @@ async function buildCamoufoxLaunchBundle({
     if (browserKind !== 'camoufox' || !isCamoufoxModuleResolvable()) {
         const allowedFonts = Array.isArray(OS_FONT_CATALOG[preset.os]) ? OS_FONT_CATALOG[preset.os].join(', ') : '';
         return {
-            env: buildSanitizedDesktopBrowserEnv({}, { ...geoLocale, profileTmpDir }),
+            env: buildSanitizedDesktopBrowserEnv({}, { ...geoLocale, profileTmpDir, display, cloudMode }),
             firefoxUserPrefs: {
                 ...baseFirefoxPrefs,
                 ...interactiveHistoryAndSessionPrefs,
                 'ui.systemUsesDarkTheme': useDarkTheme ? 1 : 0,
                 'layout.css.prefers-color-scheme.content-override': useDarkTheme ? 0 : 1,
                 'general.useragent.override': fallbackUa,
+                ...(cloudMode ? { 'layout.css.devPixelsPerPx': '1.0' } : {}),
                 ...(allowedFonts ? { 'font.system.whitelist': allowedFonts } : {})
             },
             effectiveWebglVendor: geoLocale.effectiveGpuVendor,
@@ -4610,13 +4785,15 @@ async function buildCamoufoxLaunchBundle({
 
     const stateDirForGpuCache = cachedCanonicalStateDir || ensureStateDirectory();
     const [, { launchOptions }, utilsMod, pycompatMod, hostRenderingMod] = await Promise.all([
-        installPersistentHostGpuCache(stateDirForGpuCache),
+        cloudMode ? Promise.resolve() : installPersistentHostGpuCache(stateDirForGpuCache),
         import('camoufox'),
         import('camoufox/dist/utils.js'),
         import('camoufox/dist/pycompat.js'),
         import('camoufox/dist/host_rendering.js')
     ]);
-    await installPersistentHostGpuCache(stateDirForGpuCache, utilsMod);
+    if (!cloudMode) {
+        await installPersistentHostGpuCache(stateDirForGpuCache, utilsMod);
+    }
     const osTaskbarReserve = preset.os === 'macos' ? 76 : preset.os === 'windows' ? 48 : 0;
     const availW = geoLocale.effectiveScreenW;
     const availH = Math.max(600, geoLocale.effectiveScreenH - osTaskbarReserve);
@@ -4624,9 +4801,9 @@ async function buildCamoufoxLaunchBundle({
     let outerH = Math.min(availH, Math.max(680, availH - 24));
     let screenX = 20;
     let screenY = 28;
-    let hostScreenMaxKey = 'headless';
+    let hostScreenMaxKey = headless ? 'headless' : (cloudMode ? 'cloud-vnc' : 'headless');
     let hostScreenCons = null;
-    if (!headless) {
+    if (!headless && !cloudMode) {
         try {
             const screenCons = utilsMod.utilsDeps?.getScreenCons?.(false);
             if (screenCons?.maxWidth && screenCons?.maxHeight) {
@@ -4670,7 +4847,7 @@ async function buildCamoufoxLaunchBundle({
         : profile?.overrides?.canvas === 'real'
             ? false
             : (process.env.CAMOUFOX_CANVAS_NOISE === 'true' ? true : undefined);
-    const baseEnvForLaunchOptions = buildSanitizedDesktopBrowserEnv({}, { ...geoLocale, profileTmpDir });
+    const baseEnvForLaunchOptions = buildSanitizedDesktopBrowserEnv({}, { ...geoLocale, profileTmpDir, display, cloudMode });
     const donorTuple = selectFpgenDonorWebglTuple(preset.os, geoLocale.effectiveGpuVendor, geoLocale.effectiveGpuRenderer);
     // Default canvasNoiseOpt to false unless explicitly opted in via profile.overrides.canvas === 'noise'
     // or CAMOUFOX_CANVAS_NOISE=true so cross-OS presets preserve deterministic canvas readbacks instead of
@@ -5093,8 +5270,18 @@ async function buildCamoufoxLaunchBundle({
         'dom.webserial.enabled': false,
         'dom.webgpu.enabled': webgpuShouldEnable,
         'gfx.blacklist.webgpu': webgpuBlacklistCode,
-        // Pin CSS resolution explicitly so Retina macOS hosts match both 1x Windows/Linux and 2x Mac DPRs
-        'layout.css.devPixelsPerPx': String(geoLocale.effectiveDpr)
+        // Pin CSS resolution explicitly so Retina macOS hosts match both 1x Windows/Linux and 2x Mac DPRs.
+        // In cloud VNC mode (96-DPI Xvnc), force 1.0 so Retina presets don't zoom/clip the 1440x900 framebuffer.
+        'layout.css.devPixelsPerPx': cloudMode ? '1.0' : String(geoLocale.effectiveDpr),
+        ...(cloudMode
+            ? {
+                'devtools.policy.disabled': true,
+                'browser.aboutConfig.showWarning': false,
+                'network.proxy.allow_hijacking_localhost': true,
+                'network.proxy.no_proxies_on': '',
+                'network.proxy.failover_direct': false
+            }
+            : {})
     };
     // Omit intl.accept_languages from Camoufox prefs/CAMOU_PREFS_* so Camoufox C++ uses CAMOU_CONFIG['locale:all']
     // without Gecko's ephemeral-context pref handler collapsing non-pack region locales (e.g. km-KH -> km).
@@ -5107,13 +5294,52 @@ async function buildCamoufoxLaunchBundle({
     };
 
     return {
-        env: buildSanitizedDesktopBrowserEnv(finalCamouEnv, { ...geoLocale, profileTmpDir }),
+        env: buildSanitizedDesktopBrowserEnv(finalCamouEnv, { ...geoLocale, profileTmpDir, display, cloudMode }),
         firefoxUserPrefs: mergedPrefs,
         effectiveWebglVendor: cachedCore.effectiveWebglVendor,
         effectiveWebglRenderer: cachedCore.effectiveWebglRenderer,
         spoofedMediaSummary: cachedCore.spoofedMediaSummary || null,
         canvasNoiseActive
     };
+}
+
+function writeCloudFirefoxPolicies(executablePath) {
+    if (!executablePath) return false;
+    try {
+        const isMacApp = executablePath.includes('/Contents/MacOS/');
+        const appResourcesDir = isMacApp
+            ? path.resolve(path.dirname(executablePath), '..', 'Resources')
+            : path.dirname(executablePath);
+        const distDir = path.join(appResourcesDir, 'distribution');
+        const policiesPath = path.join(distDir, 'policies.json');
+        // Note: Do NOT put per-profile dynamic relay port into shared `distribution/policies.json`
+        // because multiple concurrent profiles share the same Camoufox executable on Linux!
+        // Per-profile proxy settings are enforced via per-profile user.js + CAMOU_PREFS + Playwright route guard
+        // + OS nftables egress rules, while shared policies.json locks down global UI/tampering surfaces.
+        const policiesDoc = {
+            policies: {
+                BlockAboutConfig: true,
+                BlockAboutAddons: true,
+                BlockAboutProfiles: true,
+                BlockAboutSupport: true,
+                DisableDeveloperTools: true,
+                DisableFirefoxStudies: true,
+                DisableTelemetry: true
+            }
+        };
+        const serialized = JSON.stringify(policiesDoc, null, 2) + '\n';
+        if (fs.existsSync(policiesPath)) {
+            try {
+                if (fs.readFileSync(policiesPath, 'utf8') === serialized) return true;
+            } catch {}
+        }
+        fs.mkdirSync(distDir, { recursive: true });
+        writePrivateFile(policiesPath, serialized, { requireOwner: false });
+        return true;
+    } catch {
+        // Non-fatal if browser installation directory is read-only (e.g. root-owned /usr or sandboxed mount)
+        return false;
+    }
 }
 
 function writeFirefoxUserJs(browserDataDir, firefoxUserPrefs = {}, { allowUnsignedExtensions = false } = {}) {
@@ -5928,8 +6154,10 @@ function resolveRouteInterceptionEnabled({
     hasProxyRelay = false,
     trafficRecorder = null,
     envCfgValues = null,
-    options = {}
+    options = {},
+    cloudMode = CLOUD_MODE
 } = {}) {
+    if (cloudMode) return true;
     if (options?.enableRouteInterception !== undefined) {
         return Boolean(options.enableRouteInterception);
     }
@@ -6006,6 +6234,19 @@ async function launchLocalBrowserWindow(profile, preset, proxy, profilesDir, net
 }
 
 async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir, networkConfig = {}, projectName = '', options = {}) {
+    const effectiveStrictNoDirect = options?.strictNoDirectEgress !== undefined
+        ? Boolean(options.strictNoDirectEgress)
+        : STRICT_NO_DIRECT_EGRESS;
+    const effectiveCloudMode = options?.cloudMode !== undefined
+        ? Boolean(options.cloudMode)
+        : CLOUD_MODE;
+    if (effectiveStrictNoDirect && (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard')) {
+        throw new RpcError(
+            409,
+            `服务器已全局禁用直连出口（无直通模式），环境 #${profile?.serial_number || profile?.name || profile?.id} 必须绑定有效代理后才能启动。`,
+            'err.noProxy'
+        );
+    }
     const abortSignal = options?.abortSignal || null;
     const isLaunchCancelled = () => Boolean(abortSignal?.aborted);
     let browser = detectLocalBrowser();
@@ -6250,6 +6491,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
     // Run UDP STUN precheck + per-profile netd/nexus-doh engine (or pinned relay), macOS Dock .app wrapper,
     // and Camoufox fingerprint bundle generation concurrently instead of sequentially!
+    const cloudProtectedPorts = effectiveCloudMode ? getCloudProtectedPorts() : [];
     const networkTask = (async () => {
         const effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
         if (usePinnedRelayForProfile) {
@@ -6258,6 +6500,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             const existing = pinnedRelays.get(profile.id);
             if (existing && !existing.closed) {
                 existing.setUpstream(px);
+                if (cloudProtectedPorts.length > 0) {
+                    existing.updateTargetPolicy?.({ protectedPorts: cloudProtectedPorts });
+                }
                 return existing;
             }
             if (existing && existing.closed) {
@@ -6265,11 +6510,19 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             }
             const created = await startLocalProxyRelay(px, { blockUdp: shouldBlockUdp });
             if (created) {
+                if (cloudProtectedPorts.length > 0) {
+                    created.updateTargetPolicy?.({ protectedPorts: cloudProtectedPorts });
+                }
                 pinnedRelays.set(profile.id, created);
                 return created;
             }
         }
-        return startProfileNetworkEngine(profile.id, proxy, effectiveNetworkConfig);
+        return startProfileNetworkEngine(
+            profile.id,
+            proxy,
+            effectiveNetworkConfig,
+            cloudProtectedPorts.length > 0 ? { extraProtectedPorts: cloudProtectedPorts } : {}
+        );
     })();
     const dockTask = (browser.kind === 'firefox' || browser.kind === 'camoufox')
         ? ensureProfileDockExecutable(runtimeRoot, browser, profile)
@@ -6286,7 +6539,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             geoLocale,
             headless: false,
             homepageUrl: anticipatedStartPageUrl,
-            profileTmpDir
+            profileTmpDir,
+            display: options.display,
+            cloudMode: effectiveCloudMode
         }).catch(() => null)
         : Promise.resolve(null);
 
@@ -6358,7 +6613,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             geoLocale,
             headless: false,
             homepageUrl: anticipatedStartPageUrl,
-            profileTmpDir
+            profileTmpDir,
+            display: options.display,
+            cloudMode: effectiveCloudMode
         });
 
         // Generate local startup dashboard (`start.html`) with live 14-vector runtime self-audit as Tab 1
@@ -6393,6 +6650,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const targetUrls = savedSessionTabs.length > 0
             ? [startPageUrl, ...savedSessionTabs]
             : [startPageUrl, ...sanitizeSessionTabUrls(startUrls)];
+
+        if (effectiveCloudMode) {
+            writeCloudFirefoxPolicies(executable);
+        }
 
         if (browser.kind === 'firefox' || browser.kind === 'camoufox') {
             writeFirefoxUserJs(browserDataDir, launchBundle.firefoxUserPrefs, {
@@ -6462,6 +6723,19 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 try { await trafficRecorder.abandon(); } catch {}
             }
             trafficRecorder = null;
+        }
+
+        const effectiveDisplay = typeof options?.display === 'string' && /^:[0-9]+(?:\.[0-9]+)?$/.test(options.display.trim())
+            ? options.display.trim()
+            : null;
+        if (effectiveDisplay || effectiveCloudMode) {
+            nativeLogEnv = {
+                ...nativeLogEnv,
+                ...(effectiveDisplay ? { DISPLAY: effectiveDisplay } : {}),
+                GDK_BACKEND: 'x11',
+                MOZ_ENABLE_WAYLAND: '0'
+            };
+            delete nativeLogEnv.WAYLAND_DISPLAY;
         }
 
         const launchedAtMs = Date.now();
@@ -6643,7 +6917,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             isPackageEntryResolvable('playwright-core', import.meta)
         );
         const requiresProxyIsolation = Boolean(
-            (proxy && proxy.host && proxy.port) || profile.allow_no_proxy === false
+            STRICT_NO_DIRECT_EGRESS ||
+            (proxy && proxy.host && proxy.port) ||
+            profile.allow_no_proxy === false
         );
 
         if (canUsePlaywrightContext) {
@@ -6681,6 +6957,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         getBoundServerPort(),
                         PORT,
                         5274,
+                        ...cloudProtectedPorts,
                         relay?.port,
                         relay?.dnsStubPort,
                         relay?.dohPort,
@@ -6698,7 +6975,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     hasProxyRelay: hasActiveProxyRelay,
                     trafficRecorder,
                     envCfgValues: envCfg.values,
-                    options
+                    options,
+                    cloudMode: effectiveCloudMode
                 });
                 const { downgradedPages } = await attachStandardStudioContextHooks(pwContext, {
                     profileId: profile.id,
@@ -6707,12 +6985,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     allowedPorts: [],
                     protectedPorts: internalProtectedPorts,
                     getProtectedPorts: collectInternalProtectedPorts,
-                    allowSameOriginLocalDev: true,
-                    allowInteractiveLoopbackNavigation: true,
+                    allowSameOriginLocalDev: effectiveCloudMode ? false : true,
+                    allowInteractiveLoopbackNavigation: effectiveCloudMode ? false : true,
                     allowedFileUrls: [startPageUrl],
                     blocklists: profile.blocklists || [],
                     qrHelperEnabled: enabledExtIds.has('google-qr-sms-helper'),
                     enableRouteInterception: routeInterceptionEnabled,
+                    cloudMode: effectiveCloudMode,
                     onBlockedAttempt: (blockedEvent) => {
                         try {
                             trafficRecorder?.recordSecurityBlock?.(blockedEvent);
@@ -7082,6 +7361,101 @@ const STUDIO_VERSION = (() => {
     return '1.1.0';
 })();
 const HOST = process.env.CAMOUFOX_UI_HOST || '127.0.0.1';
+const CLOUD_MODE = process.env.CAMOUFOX_CLOUD_MODE === '1';
+const STRICT_NO_DIRECT_EGRESS = process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS === '1' || CLOUD_MODE;
+const STUDIO_INTERNAL_TOKEN = String(process.env.STUDIO_INTERNAL_TOKEN || '').trim();
+
+function verifyInternalTokenHeader(req, expectedToken = STUDIO_INTERNAL_TOKEN) {
+    const expected = String(expectedToken || '').trim();
+    if (!expected) return true;
+    const rawHeader = req?.headers?.['x-camoufox-internal-token'];
+    const supplied = typeof rawHeader === 'string'
+        ? rawHeader.trim()
+        : (Array.isArray(rawHeader) && rawHeader.length > 0 ? String(rawHeader[0] || '').trim() : '');
+    if (!supplied) return false;
+    const a = Buffer.from(expected, 'utf8');
+    const b = Buffer.from(supplied, 'utf8');
+    if (a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+}
+
+async function assertPublicProxyHostForCloud(rawHost, {
+    strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE,
+    dnsLookupFn = dns.lookup,
+    label = 'Proxy host',
+    allowUnresolvedDns = false
+} = {}) {
+    if (!strictMode) return null;
+    const host = String(rawHost || '').trim();
+    if (!host) {
+        throw new RpcError(400, `${label} is required.`, 'ssrf_blocked');
+    }
+    const literalCategory = classifyPrivateOrLoopbackHost(host);
+    if (literalCategory) {
+        throw new RpcError(
+            403,
+            `${label} "${host}" is blocked in strict/cloud egress mode (${literalCategory}).`,
+            'ssrf_blocked'
+        );
+    }
+    const bare = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+    if (net.isIP(bare)) {
+        return { host: bare, addresses: [bare] };
+    }
+    let resolvedEntries;
+    try {
+        const res = await dnsLookupFn(bare, { all: true });
+        resolvedEntries = Array.isArray(res) ? res : (res && res.address ? [res] : []);
+    } catch (err) {
+        if (allowUnresolvedDns) return { host: bare, addresses: [] };
+        throw new RpcError(
+            400,
+            `Could not resolve ${label.toLowerCase()} "${host}": ${err?.message || err}`,
+            'dns_failed'
+        );
+    }
+    const addresses = [];
+    for (const entry of resolvedEntries) {
+        const addr = typeof entry === 'string' ? entry : entry?.address;
+        if (!addr) continue;
+        const resolvedCat = classifyPrivateOrLoopbackHost(addr);
+        if (resolvedCat) {
+            throw new RpcError(
+                403,
+                `${label} "${host}" resolved to blocked address ${addr} (${resolvedCat}) in strict/cloud egress mode.`,
+                'ssrf_blocked'
+            );
+        }
+        addresses.push(addr);
+    }
+    return { host: bare, addresses };
+}
+
+async function assertPublicHttpUrlForCloud(rawUrl, {
+    strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE,
+    dnsLookupFn = dns.lookup,
+    label = 'URL'
+} = {}) {
+    if (!strictMode) return null;
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) return null;
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new RpcError(400, `Invalid ${label}: must be a valid http(s) URL.`, 'ssrf_blocked');
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new RpcError(403, `${label} protocol "${parsed.protocol}" is forbidden; only http(s) is allowed.`, 'ssrf_blocked');
+    }
+    await assertPublicProxyHostForCloud(parsed.hostname, {
+        strictMode,
+        dnsLookupFn,
+        label
+    });
+    return parsed;
+}
+
 const parsedEnvPort = Number.parseInt(process.env.CAMOUFOX_UI_PORT ?? '5274', 10);
 const PORT = Number.isInteger(parsedEnvPort) && parsedEnvPort >= 0 && parsedEnvPort <= 65535 ? parsedEnvPort : 5274;
 let boundServerPort = PORT > 0 ? PORT : 5274;
@@ -8133,7 +8507,7 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     return null;
 }
 
-async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup } = {}) {
+async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup, strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE } = {}) {
     const rawUrl = String(url || '').trim();
     const saved = proxyId ? state.proxies.find((p) => p.id === proxyId) : null;
     let target = null;
@@ -8154,13 +8528,44 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
         throw new RpcError(400, 'Invalid or missing proxy address.', 'invalid_proxy');
     }
 
+    if (strictMode) {
+        const literalCat = classifyPrivateOrLoopbackHost(target.host);
+        if (literalCat) {
+            throw new RpcError(
+                403,
+                `Proxy host "${target.host}" is blocked in strict/cloud egress mode (${literalCat}).`,
+                'ssrf_blocked'
+            );
+        }
+    }
+
     const steps = [];
     let resolvedIp = target.host;
     const dnsStart = Date.now();
     try {
         if (!net.isIP(target.host)) {
-            const lookup = await dnsLookupFn(target.host);
-            resolvedIp = lookup.address;
+            if (strictMode) {
+                const lookupRes = await dnsLookupFn(target.host, { all: true });
+                const entries = Array.isArray(lookupRes) ? lookupRes : (lookupRes?.address ? [lookupRes] : []);
+                if (entries.length === 0) {
+                    throw new Error(`No DNS records returned for ${target.host}`);
+                }
+                for (const entry of entries) {
+                    const addr = typeof entry === 'string' ? entry : entry?.address;
+                    const resolvedCat = classifyPrivateOrLoopbackHost(addr);
+                    if (resolvedCat) {
+                        throw new RpcError(
+                            403,
+                            `Proxy host "${target.host}" resolved to blocked address ${addr} (${resolvedCat}) in strict/cloud egress mode.`,
+                            'ssrf_blocked'
+                        );
+                    }
+                }
+                resolvedIp = typeof entries[0] === 'string' ? entries[0] : entries[0].address;
+            } else {
+                const lookup = await dnsLookupFn(target.host);
+                resolvedIp = lookup.address;
+            }
         }
         steps.push({
             step: 'dns',
@@ -8170,6 +8575,9 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
             code: null
         });
     } catch (error) {
+        if (error instanceof RpcError && error.code === 'ssrf_blocked') {
+            throw error;
+        }
         steps.push({
             step: 'dns',
             ok: false,
@@ -10557,9 +10965,11 @@ async function handleRpc(method, params = {}) {
                 persona_id: preset.presetId,
                 fp_seed: Number(incoming.fp_seed) || existing?.fp_seed || seedFromId(id),
                 proxy_id: normalizedProxyId,
-                allow_no_proxy: incoming.allow_no_proxy !== undefined
-                    ? Boolean(incoming.allow_no_proxy)
-                    : (existing?.allow_no_proxy ?? !normalizedProxyId),
+                allow_no_proxy: STRICT_NO_DIRECT_EGRESS
+                    ? false
+                    : (incoming.allow_no_proxy !== undefined
+                        ? Boolean(incoming.allow_no_proxy)
+                        : (existing?.allow_no_proxy ?? !normalizedProxyId)),
                 timezone: incoming.timezone ?? null,
                 languages: Array.isArray(incoming.languages) && incoming.languages.length ? incoming.languages : null,
                 overrides: incoming.overrides ?? existing?.overrides ?? {},
@@ -10790,6 +11200,9 @@ async function handleRpc(method, params = {}) {
             }
             const preset = findPreset(p.persona_id);
             const linkedProxy = p.proxy_id ? state.proxies.find((px) => px.id === p.proxy_id) : null;
+            if (STRICT_NO_DIRECT_EGRESS && (!linkedProxy || !linkedProxy.host || !linkedProxy.port || linkedProxy.kind === 'wireguard')) {
+                throw new RpcError(409, `服务器已全局禁用直连出口（无直通模式），环境 #${p.serial_number || p.name} 必须绑定有效代理后才能启动。`, 'err.noProxy');
+            }
             if (!linkedProxy && p.allow_no_proxy === false && !params?.force) {
                 throw new RpcError(409, `环境 #${p.serial_number || p.name} 已开启“禁止无代理直连”，请先绑定有效代理后再启动。`, 'err.noProxy');
             }
@@ -10805,7 +11218,7 @@ async function handleRpc(method, params = {}) {
                 profilesDir,
                 state.networkDefaults,
                 projectObj?.name || '',
-                { recordTraffic: params.recordTraffic }
+                { recordTraffic: params.recordTraffic, display: params.display }
             );
             p.last_opened_at = new Date().toISOString();
             appendAudit(state, 'profile.launch', p.id, {
@@ -10860,6 +11273,9 @@ async function handleRpc(method, params = {}) {
                         if (activeSet.has(p.id)) return { id: p.id, renewed: true };
                         const preset = findPreset(p.persona_id);
                         const linkedProxy = p.proxy_id ? state.proxies.find((px) => px.id === p.proxy_id) : null;
+                        if (STRICT_NO_DIRECT_EGRESS && (!linkedProxy || !linkedProxy.host || !linkedProxy.port || linkedProxy.kind === 'wireguard')) {
+                            throw new RpcError(409, `服务器已全局禁用直连出口（无直通模式），环境 #${p.serial_number || p.name} 必须绑定有效代理。`, 'err.noProxy');
+                        }
                         if (!linkedProxy && p.allow_no_proxy === false && !params?.force) {
                             throw new RpcError(409, `环境 #${p.serial_number || p.name} 已开启“禁止无代理直连”`, 'err.noProxy');
                         }
@@ -11804,6 +12220,24 @@ if res.returncode != 0:
             if (!record.host || !record.port) {
                 throw new RpcError(400, 'Proxy host and port are required.');
             }
+            if (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE) {
+                await assertPublicProxyHostForCloud(record.host, {
+                    strictMode: true,
+                    label: 'Proxy host'
+                });
+                if (record.rotate_url) {
+                    await assertPublicHttpUrlForCloud(record.rotate_url, {
+                        strictMode: true,
+                        label: 'Proxy rotate_url'
+                    });
+                }
+                if (record.checker_url) {
+                    await assertPublicHttpUrlForCloud(record.checker_url, {
+                        strictMode: true,
+                        label: 'Proxy checker_url'
+                    });
+                }
+            }
             if (existing) {
                 Object.assign(existing, record);
             } else {
@@ -11837,14 +12271,26 @@ if res.returncode != 0:
             const prefix = String(params.namePrefix || 'Proxy').trim();
             const saved = [];
             const rejected = [];
-            lines.forEach((raw, idx) => {
+            for (let idx = 0; idx < lines.length; idx += 1) {
+                const raw = lines[idx];
                 const lineNum = idx + 1;
                 const trimmed = raw.trim();
-                if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) return;
+                if (!trimmed || trimmed.startsWith('#') || trimmed.startsWith('//')) continue;
                 const parsed = parseSingleProxyLine(trimmed);
                 if (!parsed) {
                     rejected.push({ line: lineNum, error: 'Unrecognized proxy format' });
-                    return;
+                    continue;
+                }
+                if (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE) {
+                    try {
+                        await assertPublicProxyHostForCloud(parsed.host, {
+                            strictMode: true,
+                            label: 'Proxy host'
+                        });
+                    } catch (err) {
+                        rejected.push({ line: lineNum, error: err?.message || 'Proxy host blocked' });
+                        continue;
+                    }
                 }
                 const id = crypto.randomUUID();
                 state.proxies.push({
@@ -11862,7 +12308,7 @@ if res.returncode != 0:
                     checker_url: null
                 });
                 saved.push({ id, line: lineNum, host: parsed.host, port: parsed.port, shape: parsed.shape });
-            });
+            }
             if (saved.length > 0) {
                 syncProxiesTxt(state);
                 appendAudit(state, 'proxy.import', null, { count: saved.length });
@@ -11894,8 +12340,20 @@ if res.returncode != 0:
             if (!px?.rotate_url) {
                 return { ok: false, error: 'No rotation URL configured for this proxy.', error_code: 'no_rotate_url' };
             }
+            if (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE) {
+                await assertPublicHttpUrlForCloud(px.rotate_url, {
+                    strictMode: true,
+                    label: 'Proxy rotate_url'
+                });
+            }
             try {
-                const resp = await fetch(px.rotate_url, { signal: AbortSignal.timeout(8000) });
+                const resp = await fetch(px.rotate_url, {
+                    redirect: (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE) ? 'manual' : 'follow',
+                    signal: AbortSignal.timeout(8000)
+                });
+                if ((STRICT_NO_DIRECT_EGRESS || CLOUD_MODE) && resp.status >= 300 && resp.status < 400) {
+                    throw new RpcError(403, 'Redirect responses are blocked for rotate_url in strict/cloud egress mode.', 'ssrf_blocked');
+                }
                 if (resp.ok) {
                     px.last_ip = null;
                     px.last_country = null;
@@ -11906,6 +12364,7 @@ if res.returncode != 0:
                 }
                 return { ok: resp.ok, status: resp.status, error: resp.ok ? undefined : `HTTP ${resp.status}` };
             } catch (err) {
+                if (err instanceof RpcError) throw err;
                 return { ok: false, error: err.message, error_code: 'rotate_failed' };
             }
         }
@@ -12886,6 +13345,8 @@ const server = http.createServer(async (req, res) => {
             bootedAt: BRIDGE_BOOTED_AT,
             reexecGeneration: BRIDGE_REEXEC_GENERATION,
             codeUpdatePending: Boolean(pendingCodeReloadInfo),
+            strictNoDirectEgress: STRICT_NO_DIRECT_EGRESS,
+            cloudMode: CLOUD_MODE,
             hostEphemeralPortRange: portRangeStatus,
             nonce: process.env.CAMOUFOX_UI_HEALTH_NONCE || null
         });
@@ -12893,11 +13354,19 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (reqUrl.pathname.startsWith('/api/v1/')) {
+        if (STUDIO_INTERNAL_TOKEN && !verifyInternalTokenHeader(req, STUDIO_INTERNAL_TOKEN)) {
+            sendJson(res, 401, { ok: false, status: 401, error: 'Invalid or missing internal studio token.' });
+            return;
+        }
         await handleApiV1(req, res, reqUrl.pathname);
         return;
     }
 
     if (reqUrl.pathname === '/rpc' && req.method === 'POST') {
+        if (STUDIO_INTERNAL_TOKEN && !verifyInternalTokenHeader(req, STUDIO_INTERNAL_TOKEN)) {
+            sendJson(res, 401, { ok: false, status: 401, message: 'Invalid or missing internal studio token.' });
+            return;
+        }
         const ct = String(req.headers['content-type'] || '').toLowerCase();
         if (!ct.includes('application/json')) {
             sendJson(res, 415, { ok: false, status: 415, message: 'Content-Type must be application/json.' });
@@ -13190,6 +13659,10 @@ export async function resumeHotReloadAfterBoot() {
             const linkedProxy = profile.proxy_id
                 ? (state.proxies || []).find((px) => px.id === profile.proxy_id)
                 : null;
+            if (STRICT_NO_DIRECT_EGRESS && (!linkedProxy || !linkedProxy.host || !linkedProxy.port || linkedProxy.kind === 'wireguard')) {
+                results.push({ id: profileId, ok: false, reason: 'no-proxy' });
+                continue;
+            }
             if (!linkedProxy && profile.allow_no_proxy === false) {
                 results.push({ id: profileId, ok: false, reason: 'no-proxy' });
                 continue;
@@ -13287,6 +13760,7 @@ async function performSuiteHotReload({ profiles = null, reason = 'manual', resta
 function shouldDisableAutoRestartWatcher(dirPath = __dirname, env = process.env) {
     return (
         env?.CAMOUFOX_DISABLE_AUTO_RESTART === '1' ||
+        env?.CAMOUFOX_CLOUD_MODE === '1' ||
         env?.NODE_ENV === 'test' ||
         String(dirPath || '').includes('.app/Contents/Resources')
     );
@@ -13405,6 +13879,7 @@ export const __serverTestHooks = {
     findPreset,
     buildCamoufoxLaunchBundle,
     writeFirefoxUserJs,
+    writeCloudFirefoxPolicies,
     purgeLegacyAppGlobalExtensions,
     resolveRouteInterceptionEnabled,
     launchBundleCache,
@@ -13422,10 +13897,17 @@ export const __serverTestHooks = {
     proxyEndpointMatches,
     diagnoseProxyTarget,
     shouldDisableAutoRestartWatcher,
+    verifyInternalTokenHeader,
+    assertPublicProxyHostForCloud,
+    assertPublicHttpUrlForCloud,
+    isCloudBlockedNavigationUrl,
+    getCloudProtectedPorts,
+    launchLocalBrowserWindowImpl,
     handleRpc,
     loadState,
     saveState,
-    flushPendingStateSync
+    flushPendingStateSync,
+    server
 };
 
 const isDirectEntry =
@@ -13454,7 +13936,7 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
         setImmediate(() => {
             try { loadState(); } catch {}
             void refreshRunningProfilePidsAsync(true).catch(() => {});
-            if (isCamoufoxModuleResolvable()) {
+            if (!CLOUD_MODE && isCamoufoxModuleResolvable()) {
                 void installPersistentHostGpuCache(stateDir).catch(() => {});
             }
             startBackendCodeAutoRestartWatcher();

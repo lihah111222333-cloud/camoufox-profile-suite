@@ -172,19 +172,29 @@ export const DNS_DISGUISE_PRESETS = {
     }
 };
 
+const DEFAULT_ENGINE_FOR_PLATFORM = process.platform === 'darwin' ? 'xfrpc-netd' : 'node-relay';
+
 export const DEFAULT_NETWORK_CONFIG = {
-    engine: 'xfrpc-netd',            // 'xfrpc-netd' | 'node-relay'
-    udp_mode: 'socks5-udp',          // 'socks5-udp' | 'udp-over-tcp' | 'block-udp'
+    engine: DEFAULT_ENGINE_FOR_PLATFORM, // 'xfrpc-netd' | 'node-relay'
+    udp_mode: 'socks5-udp',              // 'socks5-udp' | 'udp-over-tcp' | 'block-udp'
     dns_disguise: 'xfrpc-private-dns',
-    dns_custom_servers: '',          // e.g. https://dns.private.example/dns-query or 203.0.113.53:853#dns.private.example
-    dns_custom_ca_file: '',          // optional absolute PEM path for private CA verification
+    dns_custom_servers: '',              // e.g. https://dns.private.example/dns-query or 203.0.113.53:853#dns.private.example
+    dns_custom_ca_file: '',              // optional absolute PEM path for private CA verification
     dns_split_rules: '',
-    egress: 'v4',                    // 'v4' | 'v6' | 'prefer_v4' | 'prefer_v6'
+    egress: 'v4',                        // 'v4' | 'v6' | 'prefer_v4' | 'prefer_v6'
     tcp2udp_enable: true
 };
 
-export function normalizeNetworkConfig(raw = {}) {
-    const engine = raw?.engine === 'node-relay' ? 'node-relay' : 'xfrpc-netd';
+export function normalizeNetworkConfig(raw = {}, { platform = process.platform, netdAvailable = undefined } = {}) {
+    const isDarwin = platform === 'darwin';
+    const nativeAvailable = typeof netdAvailable === 'boolean'
+        ? netdAvailable
+        : (isDarwin ? true : detectNetdAvailability({ platform }).available);
+    const engine = raw?.engine === 'node-relay'
+        ? 'node-relay'
+        : raw?.engine === 'xfrpc-netd'
+            ? (isDarwin || nativeAvailable ? 'xfrpc-netd' : 'node-relay')
+            : (isDarwin ? 'xfrpc-netd' : (nativeAvailable ? 'xfrpc-netd' : 'node-relay'));
     const udp_mode = ['socks5-udp', 'udp-over-tcp', 'block-udp'].includes(raw?.udp_mode)
         ? raw.udp_mode
         : DEFAULT_NETWORK_CONFIG.udp_mode;
@@ -207,14 +217,14 @@ export function normalizeNetworkConfig(raw = {}) {
     };
 }
 
-export function detectNetdAvailability() {
+export function detectNetdAvailability({ platform = process.platform } = {}) {
     const hasBin = fs.existsSync(NETD_BIN);
     const hasDoh = fs.existsSync(NEXUS_DOH_BIN);
     const plugins = CORE_PLUGIN_NAMES.map((name) => ({
         name,
         present: fs.existsSync(path.join(NETD_PLUGINS_DIR, name))
     }));
-    const available = process.platform === 'darwin' && hasBin && plugins.every((p) => p.present);
+    const available = platform === 'darwin' && hasBin && plugins.every((p) => p.present);
     const manifest = readLinkManifest();
     return {
         available,
@@ -2784,8 +2794,14 @@ async function startDirectTcpForwarder(targetIp, targetPort) {
  * - Automatic fallback: pure Node.js `proxy-relay.mjs` + `nexus-doh` if `netd` is unavailable or fails to boot.
  */
 export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig = {}, _internalOpts = {}) {
-    const cfg = normalizeNetworkConfig(rawNetConfig);
-    const netdInfo = detectNetdAvailability();
+    const effectivePlatform = typeof _internalOpts?.platform === 'string' && _internalOpts.platform
+        ? _internalOpts.platform
+        : process.platform;
+    const netdInfo = detectNetdAvailability({ platform: effectivePlatform });
+    const cfg = normalizeNetworkConfig(rawNetConfig, {
+        platform: effectivePlatform,
+        netdAvailable: netdInfo.available
+    });
 
     const hasProxy = Boolean(proxy && proxy.host && proxy.port && proxy.kind !== 'wireguard');
     // Never wrap direct no-proxy sessions in a loopback SOCKS5 proxy (which triggers proxy-only ICE suppression)
@@ -2795,7 +2811,9 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     const blockPrivateTargets = rawNetConfig?.block_private_targets !== false && _internalOpts?.blockPrivateTargets !== false;
     const initialProtectedPorts = collectValidLoopbackPorts(
         rawNetConfig?.protected_ports,
-        _internalOpts?.protectedPorts
+        rawNetConfig?.extraProtectedPorts,
+        _internalOpts?.protectedPorts,
+        _internalOpts?.extraProtectedPorts
     );
     const allowedLoopbackPorts = collectValidLoopbackPorts(
         rawNetConfig?.allowed_loopback_ports,
@@ -2804,6 +2822,9 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     const resolvedProxyHost = await resolveProxyBootstrapIp(proxy.host);
     const runtimeRoot = getRuntimeRootDir();
     const { bin: netdExec, dohBin: dohExec, pluginsDir: execPluginsDir } = resolveExecutableNetdPaths();
+    const hasExplicitNetdBinOverride = Boolean(
+        _internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'netdBin') && _internalOpts.netdBin
+    );
     const effectiveNetdExec = _internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'netdBin')
         ? _internalOpts.netdBin
         : netdExec;
@@ -2817,10 +2838,20 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         rawNetConfig?.dns_disguise === 'dot-private'
         || rawNetConfig?.dns_disguise === 'xfrpc-private-dns'
     );
+    // On non-darwin hosts (e.g. Linux servers where macOS Mach-O xfrpc-netd does not exist),
+    // allow default `xfrpc-private-dns` configs to run cleanly over `node-relay` (upstream SOCKS5
+    // resolves DNS remotely via socks_remote_dns=true with zero host DNS leak).
+    // Still fail-closed when the user explicitly requests `dot-private` custom DoT, or an explicit
+    // native `netdBin` override was supplied, or on darwin where native xfrpc-netd is expected.
     const failClosedEncryptedDns = Boolean(
-        explicitEncryptedDnsDisguise
-        && normalizedProxyKind === 'socks5'
-        && cfg.engine === 'xfrpc-netd'
+        normalizedProxyKind === 'socks5'
+        && (
+            (effectivePlatform === 'darwin' && explicitEncryptedDnsDisguise && cfg.engine === 'xfrpc-netd')
+            || (effectivePlatform !== 'darwin' && (
+                rawNetConfig?.dns_disguise === 'dot-private'
+                || (explicitEncryptedDnsDisguise && hasExplicitNetdBinOverride)
+            ))
+        )
     );
     // Only SOCKS5 upstreams running through native xfrpc-netd consume the local DoT/DoH
     // encrypted DNS stack (via `socks5_local_dns=1` -> `libnetd_dot`). HTTP/HTTPS proxies

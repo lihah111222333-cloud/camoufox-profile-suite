@@ -145,7 +145,8 @@
     "dotenv": "^16.3.0",
     "gologin": "^2.1.33",
     "playwright-core": "1.62.0",
-    "puppeteer-core": "^21.0.0"
+    "puppeteer-core": "^21.0.0",
+    "ws": "^8.16.0"
   },
   "devDependencies": {
     "jsqr": "^1.4.0",

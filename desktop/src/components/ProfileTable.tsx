@@ -694,15 +694,26 @@ export function ProfileTable({
               </td>
               <td className="actions">
                 <div className="rowActions">
-                {!open && !locked && canLaunch && (
-                  <button
-                    disabled={busy || starting || verdict.level === "block"}
-                    title={verdict.level === "block" ? `${t("row.fixFirst")}: ${verdictText}` : undefined}
-                    onClick={() => onLaunch(p)}
-                  >
-                    {starting ? t("row.opening") : t("row.open")}
-                  </button>
-                )}
+                {!open && !locked && canLaunch && (() => {
+                  const hardBlocked = verdict.level === "block" && (verdict.hardBlock || !verdict.geoMismatch);
+                  const geoBlocked = verdict.level === "block" && !hardBlocked && Boolean(verdict.geoMismatch);
+                  const btnTitle = hardBlocked
+                    ? `${t("row.fixFirst")}: ${verdictText}`
+                    : geoBlocked
+                      ? (isZh
+                        ? `点击选择「同意转换环境」或「不转换打开」 · ${verdictText}`
+                        : `Click to convert environment to proxy exit or open without converting · ${verdictText}`)
+                      : undefined;
+                  return (
+                    <button
+                      disabled={busy || starting || hardBlocked}
+                      title={btnTitle}
+                      onClick={() => onLaunch(p)}
+                    >
+                      {starting ? t("row.opening") : t("row.open")}
+                    </button>
+                  );
+                })()}
                 {open && (
                   <>
                     <button

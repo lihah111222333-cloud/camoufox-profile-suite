@@ -1,0 +1,865 @@
+#!/usr/bin/env node
+import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import fs from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+export const DEFAULT_CONFIG_PATH = path.join(__dirname, 'data', 'knock-config.json');
+export const DEFAULT_WINDOW_MS = 5000;
+export const DEFAULT_ALLOW_TTL_SEC = 3600;
+export const MIN_ALLOW_TTL_SEC = 5;
+export const MAX_ALLOW_TTL_SEC = 86400;
+export const DEFAULT_TARGET_PORT = 8443;
+export const DEFAULT_NFT_TABLE = 'inet tp5_guard';
+export const DEFAULT_NFT_SET4 = 'knock_allow4';
+export const DEFAULT_NFT_SET6 = 'knock_allow6';
+export const MAX_PACKET_BYTES = 256;
+export const MAX_NONCE_CACHE = 10_000;
+export const MAX_TRACKED_IPS = 5_000;
+export const DEFAULT_MAX_PACKETS_PER_WINDOW = 60;
+
+const NFT_TABLE_RE = /^(inet|ip|ip6)\s+([a-zA-Z_][a-zA-Z0-9_-]{0,63})$/;
+const NFT_SET_RE = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
+const NONCE_HEX_RE = /^[0-9a-f]{16}$/;
+const HMAC_HEX_RE = /^[0-9a-f]{64}$/;
+const STEP_RE = /^[123]$/;
+const TIMESTAMP_RE = /^\d{10,16}$/;
+const SAFE_IP_CHARS_RE = /^[0-9a-fA-F:.]+$/;
+
+function clampInt(value, fallback, min, max) {
+    const num = Number(value);
+    if (!Number.isFinite(num)) return fallback;
+    const rounded = Math.trunc(num);
+    if (rounded < min) return min;
+    if (rounded > max) return max;
+    return rounded;
+}
+
+/**
+ * Normalize and strictly validate an IPv4 or IPv6 address.
+ * Unwraps IPv4-mapped IPv6 addresses (::ffff:a.b.c.d -> a.b.c.d).
+ * Returns { ip, family: 4 | 6 } or null if invalid.
+ */
+export function normalizeAndValidateIp(rawIp) {
+    if (typeof rawIp !== 'string') return null;
+    const trimmed = rawIp.trim();
+    if (!trimmed || trimmed.length > 45) return null;
+    if (!SAFE_IP_CHARS_RE.test(trimmed)) return null;
+
+    let candidate = trimmed;
+    if (candidate.toLowerCase().startsWith('::ffff:')) {
+        const mapped = candidate.slice(7);
+        if (net.isIPv4(mapped)) {
+            candidate = mapped;
+        }
+    }
+
+    const family = net.isIP(candidate);
+    if (family !== 4 && family !== 6) return null;
+    return { ip: candidate, family };
+}
+
+export function validateNftIdentifiers({ nftTable, nftSet4, nftSet6 }) {
+    const tableMatch = typeof nftTable === 'string' ? NFT_TABLE_RE.exec(nftTable.trim()) : null;
+    if (!tableMatch) {
+        throw new Error(`Invalid nftTable identifier: ${String(nftTable)}`);
+    }
+    if (typeof nftSet4 !== 'string' || !NFT_SET_RE.test(nftSet4)) {
+        throw new Error(`Invalid nftSet4 identifier: ${String(nftSet4)}`);
+    }
+    if (typeof nftSet6 !== 'string' || !NFT_SET_RE.test(nftSet6)) {
+        throw new Error(`Invalid nftSet6 identifier: ${String(nftSet6)}`);
+    }
+    return {
+        nftFamily: tableMatch[1],
+        nftTableName: tableMatch[2],
+        nftTable: `${tableMatch[1]} ${tableMatch[2]}`,
+        nftSet4,
+        nftSet6
+    };
+}
+
+export function generateRandomPorts(count = 3, minPort = 30000, maxPort = 60000) {
+    const chosen = new Set();
+    while (chosen.size < count) {
+        chosen.add(crypto.randomInt(minPort, maxPort + 1));
+    }
+    return Array.from(chosen);
+}
+
+export function validatePorts(ports, { allowEphemeralZero = false } = {}) {
+    if (!Array.isArray(ports) || ports.length !== 3) {
+        throw new Error('Knock config requires exactly 3 UDP ports');
+    }
+    const parsed = ports.map((p) => Number(p));
+    const nonZeroSeen = new Set();
+    for (const p of parsed) {
+        if (!Number.isInteger(p)) {
+            throw new Error(`Invalid UDP port: ${String(p)}`);
+        }
+        if (p === 0) {
+            if (!allowEphemeralZero) {
+                throw new Error('UDP port 0 is only allowed when ephemeral binding is enabled');
+            }
+            continue;
+        }
+        if (p < 1 || p > 65535) {
+            throw new Error(`UDP port out of range (1..65535): ${p}`);
+        }
+        if (nonZeroSeen.has(p)) {
+            throw new Error(`Duplicate UDP knock port: ${p}`);
+        }
+        nonZeroSeen.add(p);
+    }
+    return parsed;
+}
+
+export function computeKnockHmac(secret, step, port, timestampMs, nonceHex) {
+    if (typeof secret !== 'string' || secret.length === 0) {
+        throw new Error('Knock secret must be a non-empty string');
+    }
+    const payload = `v1:${step}:${port}:${timestampMs}:${nonceHex}`;
+    return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+}
+
+export function buildKnockPacket({ step, port, secret, timestampMs = Date.now(), nonce = crypto.randomBytes(8).toString('hex') }) {
+    const stepNum = Number(step);
+    if (!Number.isInteger(stepNum) || stepNum < 1 || stepNum > 3) {
+        throw new Error(`Invalid knock step: ${String(step)}`);
+    }
+    const portNum = Number(port);
+    if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
+        throw new Error(`Invalid knock port: ${String(port)}`);
+    }
+    const tsNum = Math.trunc(Number(timestampMs));
+    if (!Number.isFinite(tsNum) || !TIMESTAMP_RE.test(String(tsNum))) {
+        throw new Error(`Invalid knock timestamp: ${String(timestampMs)}`);
+    }
+    if (typeof nonce !== 'string' || !NONCE_HEX_RE.test(nonce)) {
+        throw new Error('Knock nonce must be 16 lowercase hex characters');
+    }
+    const hmacHex = computeKnockHmac(secret, stepNum, portNum, tsNum, nonce);
+    return `v1:${stepNum}:${tsNum}:${nonce}:${hmacHex}`;
+}
+
+export function parseAndVerifyKnockPacket(rawBufferOrString, { secret, expectedPort }) {
+    const buf = Buffer.isBuffer(rawBufferOrString)
+        ? rawBufferOrString
+        : Buffer.from(String(rawBufferOrString), 'utf8');
+
+    if (buf.length === 0 || buf.length > MAX_PACKET_BYTES) {
+        return { ok: false, reason: 'size' };
+    }
+
+    const text = buf.toString('utf8').trim();
+    const parts = text.split(':');
+    if (parts.length !== 5) {
+        return { ok: false, reason: 'format' };
+    }
+
+    const [version, stepStr, tsStr, nonceHex, hmacHex] = parts;
+    if (version !== 'v1') return { ok: false, reason: 'version' };
+    if (!STEP_RE.test(stepStr)) return { ok: false, reason: 'step' };
+    if (!TIMESTAMP_RE.test(tsStr)) return { ok: false, reason: 'timestamp' };
+    if (!NONCE_HEX_RE.test(nonceHex)) return { ok: false, reason: 'nonce' };
+    if (!HMAC_HEX_RE.test(hmacHex)) return { ok: false, reason: 'hmac_format' };
+
+    const step = Number(stepStr);
+    const timestampMs = Number(tsStr);
+    if (!Number.isSafeInteger(timestampMs)) {
+        return { ok: false, reason: 'timestamp' };
+    }
+
+    const expectedHex = computeKnockHmac(secret, step, expectedPort, timestampMs, nonceHex);
+    const expectedBuf = Buffer.from(expectedHex, 'hex');
+    const actualBuf = Buffer.from(hmacHex, 'hex');
+    if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+        return { ok: false, reason: 'hmac' };
+    }
+
+    return {
+        ok: true,
+        version,
+        step,
+        timestampMs,
+        nonce: nonceHex
+    };
+}
+
+export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH, overrides = {}) {
+    const resolvedPath = path.resolve(configPath);
+    let existing = null;
+    let created = false;
+
+    if (fs.existsSync(resolvedPath)) {
+        const raw = fs.readFileSync(resolvedPath, 'utf8');
+        existing = JSON.parse(raw);
+    } else {
+        created = true;
+        existing = {
+            ports: generateRandomPorts(3, 30000, 60000),
+            secret: crypto.randomBytes(32).toString('hex'),
+            windowMs: clampInt(process.env.KNOCK_WINDOW_MS, DEFAULT_WINDOW_MS, 500, 60_000),
+            allowTtlSec: clampInt(process.env.KNOCK_ALLOW_TTL_SEC, DEFAULT_ALLOW_TTL_SEC, MIN_ALLOW_TTL_SEC, MAX_ALLOW_TTL_SEC),
+            targetPort: clampInt(process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
+            nftTable: DEFAULT_NFT_TABLE,
+            nftSet4: DEFAULT_NFT_SET4,
+            nftSet6: DEFAULT_NFT_SET6
+        };
+    }
+
+    const merged = {
+        ports: validatePorts(overrides.ports ?? existing.ports, { allowEphemeralZero: false }),
+        secret: String(overrides.secret ?? existing.secret ?? ''),
+        windowMs: clampInt(overrides.windowMs ?? existing.windowMs ?? process.env.KNOCK_WINDOW_MS, DEFAULT_WINDOW_MS, 50, 60_000),
+        allowTtlSec: clampInt(overrides.allowTtlSec ?? existing.allowTtlSec ?? process.env.KNOCK_ALLOW_TTL_SEC, DEFAULT_ALLOW_TTL_SEC, MIN_ALLOW_TTL_SEC, MAX_ALLOW_TTL_SEC),
+        targetPort: clampInt(overrides.targetPort ?? existing.targetPort ?? process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
+        nftTable: String(overrides.nftTable ?? existing.nftTable ?? DEFAULT_NFT_TABLE),
+        nftSet4: String(overrides.nftSet4 ?? existing.nftSet4 ?? DEFAULT_NFT_SET4),
+        nftSet6: String(overrides.nftSet6 ?? existing.nftSet6 ?? DEFAULT_NFT_SET6)
+    };
+
+    if (!merged.secret || merged.secret.length < 32) {
+        throw new Error('Knock secret must be at least 32 characters (64 hex chars recommended)');
+    }
+    const nft = validateNftIdentifiers(merged);
+    merged.nftTable = nft.nftTable;
+
+    if (created) {
+        const dir = path.dirname(resolvedPath);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const tmpPath = `${resolvedPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+        fs.writeFileSync(tmpPath, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 });
+        fs.chmodSync(tmpPath, 0o600);
+        fs.renameSync(tmpPath, resolvedPath);
+        fs.chmodSync(resolvedPath, 0o600);
+    }
+
+    return { config: merged, configPath: resolvedPath, created };
+}
+
+export function encodeKnockToken({ host, ports, secret, url }) {
+    if (typeof host !== 'string' || !host.trim()) {
+        throw new Error('Token host is required');
+    }
+    const validPorts = validatePorts(ports, { allowEphemeralZero: false });
+    if (typeof secret !== 'string' || secret.length < 16) {
+        throw new Error('Token secret is required');
+    }
+    const payload = {
+        host: host.trim(),
+        ports: validPorts,
+        secret
+    };
+    if (url) {
+        payload.url = String(url).trim();
+    }
+    return Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+}
+
+export function createKnockServer(options = {}) {
+    const hasInlineConfig = options.ports !== undefined || options.secret !== undefined;
+    let baseConfig;
+    let resolvedConfigPath = null;
+
+    if (hasInlineConfig && !options.configPath) {
+        baseConfig = {
+            ports: validatePorts(options.ports ?? generateRandomPorts(3, 30000, 60000), { allowEphemeralZero: true }),
+            secret: String(options.secret ?? crypto.randomBytes(32).toString('hex')),
+            windowMs: clampInt(options.windowMs, DEFAULT_WINDOW_MS, 50, 60_000),
+            allowTtlSec: clampInt(options.allowTtlSec ?? process.env.KNOCK_ALLOW_TTL_SEC, DEFAULT_ALLOW_TTL_SEC, MIN_ALLOW_TTL_SEC, MAX_ALLOW_TTL_SEC),
+            targetPort: clampInt(options.targetPort ?? process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
+            nftTable: String(options.nftTable ?? DEFAULT_NFT_TABLE),
+            nftSet4: String(options.nftSet4 ?? DEFAULT_NFT_SET4),
+            nftSet6: String(options.nftSet6 ?? DEFAULT_NFT_SET6)
+        };
+    } else {
+        const loaded = loadOrCreateKnockConfig(options.configPath || process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH, {
+            ports: options.ports,
+            secret: options.secret,
+            windowMs: options.windowMs,
+            allowTtlSec: options.allowTtlSec,
+            targetPort: options.targetPort,
+            nftTable: options.nftTable,
+            nftSet4: options.nftSet4,
+            nftSet6: options.nftSet6
+        });
+        baseConfig = loaded.config;
+        resolvedConfigPath = loaded.configPath;
+    }
+
+    if (!baseConfig.secret || baseConfig.secret.length < 16) {
+        throw new Error('Knock secret must be at least 16 characters');
+    }
+
+    const nftIds = validateNftIdentifiers(baseConfig);
+    const bindHost = String(options.bindHost || process.env.KNOCK_BIND_HOST || '0.0.0.0');
+    const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
+    const maxNonces = clampInt(options.maxNonces, MAX_NONCE_CACHE, 100, 100_000);
+    const maxTrackedIps = clampInt(options.maxTrackedIps, MAX_TRACKED_IPS, 10, 100_000);
+    const maxPacketsPerWindow = clampInt(options.maxPacketsPerWindow, DEFAULT_MAX_PACKETS_PER_WINDOW, 3, 10_000);
+    const execFileFn = typeof options.execFileFn === 'function' ? options.execFileFn : execFileAsync;
+    const onAllowIp = typeof options.onAllowIp === 'function' ? options.onAllowIp : null;
+    const onRevokeIp = typeof options.onRevokeIp === 'function' ? options.onRevokeIp : null;
+    const onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
+    const logger = options.logger ?? null;
+
+    // Per-IP in-progress knock state: Map<ip, { step, startedAt, lastAt }>
+    const ipStates = new Map();
+    // Replay protection nonce cache: Map<nonce, expiresAt>
+    const seenNonces = new Map();
+    // Per-IP packet rate cap: Map<ip, { windowStart, count }>
+    const rateBuckets = new Map();
+    // Recently allowed IPs: Map<ip, { ip, family, allowedAt, expiresAt, ttlSec }>
+    const allowedIps = new Map();
+
+    const sockets = [];
+    let boundPorts = [...baseConfig.ports];
+    let sweepTimer = null;
+    let running = false;
+
+    function emitEvent(type, details) {
+        if (onEvent) {
+            try {
+                onEvent({ type, ts: nowFn(), ...details });
+            } catch {
+                // ignore listener errors
+            }
+        }
+    }
+
+    function logInfo(msg) {
+        if (logger && typeof logger.info === 'function') {
+            logger.info(msg);
+        } else if (logger === console) {
+            console.log(msg);
+        }
+    }
+
+    function logError(msg, err) {
+        if (logger && typeof logger.error === 'function') {
+            logger.error(msg, err);
+        } else if (logger === console) {
+            console.error(msg, err);
+        }
+    }
+
+    function sweepExpired(now = nowFn()) {
+        for (const [ip, st] of ipStates) {
+            if (now - st.startedAt > baseConfig.windowMs) {
+                ipStates.delete(ip);
+            }
+        }
+        for (const [nonce, exp] of seenNonces) {
+            if (exp <= now) {
+                seenNonces.delete(nonce);
+            }
+        }
+        for (const [ip, bucket] of rateBuckets) {
+            if (now - bucket.windowStart > baseConfig.windowMs) {
+                rateBuckets.delete(ip);
+            }
+        }
+        for (const [ip, entry] of allowedIps) {
+            if (entry.expiresAt <= now) {
+                allowedIps.delete(ip);
+            }
+        }
+    }
+
+    function checkRateLimit(ip, now) {
+        let bucket = rateBuckets.get(ip);
+        if (!bucket || now - bucket.windowStart > baseConfig.windowMs) {
+            if (!bucket && rateBuckets.size >= maxTrackedIps) {
+                sweepExpired(now);
+                if (rateBuckets.size >= maxTrackedIps) {
+                    const oldestKey = rateBuckets.keys().next().value;
+                    if (oldestKey !== undefined) rateBuckets.delete(oldestKey);
+                }
+            }
+            bucket = { windowStart: now, count: 1 };
+            rateBuckets.set(ip, bucket);
+            return true;
+        }
+        bucket.count += 1;
+        return bucket.count <= maxPacketsPerWindow;
+    }
+
+    function recordNonce(nonce, now) {
+        if (seenNonces.size >= maxNonces) {
+            sweepExpired(now);
+            if (seenNonces.size >= maxNonces) {
+                const oldestNonce = seenNonces.keys().next().value;
+                if (oldestNonce !== undefined) seenNonces.delete(oldestNonce);
+            }
+        }
+        seenNonces.set(nonce, now + baseConfig.windowMs * 3);
+    }
+
+    function setIpState(ip, state, now) {
+        if (!ipStates.has(ip) && ipStates.size >= maxTrackedIps) {
+            sweepExpired(now);
+            if (ipStates.size >= maxTrackedIps) {
+                const oldestIp = ipStates.keys().next().value;
+                if (oldestIp !== undefined) ipStates.delete(oldestIp);
+            }
+        }
+        // Refresh insertion order
+        ipStates.delete(ip);
+        ipStates.set(ip, state);
+    }
+
+    async function allowIp(rawIp, ttlSec = baseConfig.allowTtlSec) {
+        const parsed = normalizeAndValidateIp(rawIp);
+        if (!parsed) {
+            throw new Error(`Invalid IP address for allowIp: ${String(rawIp)}`);
+        }
+        const validTtl = Number(ttlSec);
+        if (!Number.isInteger(validTtl) || validTtl < MIN_ALLOW_TTL_SEC || validTtl > MAX_ALLOW_TTL_SEC) {
+            throw new Error(`Invalid allowTtlSec (${MIN_ALLOW_TTL_SEC}..${MAX_ALLOW_TTL_SEC}): ${String(ttlSec)}`);
+        }
+
+        const setName = parsed.family === 4 ? nftIds.nftSet4 : nftIds.nftSet6;
+        const meta = {
+            family: parsed.family === 4 ? 'ipv4' : 'ipv6',
+            setName,
+            nftTable: nftIds.nftTable,
+            targetPort: baseConfig.targetPort
+        };
+
+        if (onAllowIp) {
+            await onAllowIp(parsed.ip, validTtl, meta);
+        } else {
+            const addArgs = [
+                'add',
+                'element',
+                nftIds.nftFamily,
+                nftIds.nftTableName,
+                setName,
+                `{ ${parsed.ip} timeout ${validTtl}s }`
+            ];
+            try {
+                await execFileFn('nft', addArgs);
+            } catch (err) {
+                const detail = `${err?.stderr || ''} ${err?.message || ''}`;
+                if (!/file exists/i.test(detail)) {
+                    throw err;
+                }
+                const delArgs = [
+                    'delete',
+                    'element',
+                    nftIds.nftFamily,
+                    nftIds.nftTableName,
+                    setName,
+                    `{ ${parsed.ip} }`
+                ];
+                try {
+                    await execFileFn('nft', delArgs);
+                } catch {
+                    // Element may have expired between add and delete; proceed to re-add.
+                }
+                await execFileFn('nft', addArgs);
+            }
+        }
+
+        const now = nowFn();
+        const entry = {
+            ip: parsed.ip,
+            family: meta.family,
+            allowedAt: now,
+            expiresAt: now + validTtl * 1000,
+            ttlSec: validTtl
+        };
+        allowedIps.set(parsed.ip, entry);
+        emitEvent('allow', { ip: parsed.ip, ttlSec: validTtl, family: meta.family });
+        logInfo(`[knockd] Allowed ${parsed.ip} (${meta.family}) on port ${baseConfig.targetPort} for ${validTtl}s`);
+        return entry;
+    }
+
+    async function revokeIp(rawIp) {
+        const parsed = normalizeAndValidateIp(rawIp);
+        if (!parsed) {
+            throw new Error(`Invalid IP address for revokeIp: ${String(rawIp)}`);
+        }
+
+        const setName = parsed.family === 4 ? nftIds.nftSet4 : nftIds.nftSet6;
+        const meta = {
+            family: parsed.family === 4 ? 'ipv4' : 'ipv6',
+            setName,
+            nftTable: nftIds.nftTable
+        };
+
+        if (onRevokeIp) {
+            await onRevokeIp(parsed.ip, meta);
+        } else {
+            const args = [
+                'delete',
+                'element',
+                nftIds.nftFamily,
+                nftIds.nftTableName,
+                setName,
+                `{ ${parsed.ip} }`
+            ];
+            await execFileFn('nft', args);
+        }
+
+        allowedIps.delete(parsed.ip);
+        emitEvent('revoke', { ip: parsed.ip, family: meta.family });
+        logInfo(`[knockd] Revoked ${parsed.ip} (${meta.family})`);
+        return { ip: parsed.ip, revoked: true };
+    }
+
+    function listAllowedIps() {
+        const now = nowFn();
+        const result = [];
+        for (const [ip, entry] of allowedIps) {
+            if (entry.expiresAt <= now) {
+                allowedIps.delete(ip);
+                continue;
+            }
+            result.push({
+                ...entry,
+                remainingSec: Math.max(0, Math.ceil((entry.expiresAt - now) / 1000))
+            });
+        }
+        return result;
+    }
+
+    function handleDatagram(socketIndex, msg, rinfo) {
+        // NEVER send any UDP response under any condition (100% stealth).
+        const now = nowFn();
+        const parsedIp = normalizeAndValidateIp(rinfo?.address);
+        if (!parsedIp) return;
+        const ip = parsedIp.ip;
+
+        if (!checkRateLimit(ip, now)) {
+            ipStates.delete(ip);
+            emitEvent('reject', { ip, reason: 'rate_limit', socketIndex });
+            return;
+        }
+
+        const expectedPort = boundPorts[socketIndex];
+        const expectedStep = socketIndex + 1;
+        const verified = parseAndVerifyKnockPacket(msg, {
+            secret: baseConfig.secret,
+            expectedPort
+        });
+
+        if (!verified.ok) {
+            ipStates.delete(ip);
+            emitEvent('reject', { ip, reason: verified.reason, socketIndex });
+            return;
+        }
+
+        // Timestamp skew check (±windowMs)
+        if (Math.abs(now - verified.timestampMs) > baseConfig.windowMs) {
+            ipStates.delete(ip);
+            emitEvent('reject', { ip, reason: 'timestamp_skew', socketIndex });
+            return;
+        }
+
+        // Replay cache check (only after HMAC verification so attackers cannot pollute cache)
+        const cachedExp = seenNonces.get(verified.nonce);
+        if (cachedExp !== undefined && cachedExp > now) {
+            ipStates.delete(ip);
+            emitEvent('reject', { ip, reason: 'replay', socketIndex });
+            return;
+        }
+        recordNonce(verified.nonce, now);
+
+        // Port/step binding check
+        if (verified.step !== expectedStep) {
+            ipStates.delete(ip);
+            emitEvent('reject', { ip, reason: 'wrong_step_for_port', socketIndex });
+            return;
+        }
+
+        let current = ipStates.get(ip);
+        if (current && now - current.startedAt > baseConfig.windowMs) {
+            ipStates.delete(ip);
+            current = undefined;
+            if (expectedStep !== 1) {
+                emitEvent('reject', { ip, reason: 'window_expired', socketIndex });
+                return;
+            }
+        }
+
+        if (expectedStep === 1) {
+            setIpState(ip, { step: 1, startedAt: now, lastAt: now }, now);
+            emitEvent('step', { ip, step: 1 });
+            return;
+        }
+
+        if (expectedStep === 2) {
+            if (!current || current.step !== 1 || now - current.startedAt > baseConfig.windowMs) {
+                ipStates.delete(ip);
+                emitEvent('reject', { ip, reason: 'out_of_order', socketIndex });
+                return;
+            }
+            setIpState(ip, { step: 2, startedAt: current.startedAt, lastAt: now }, now);
+            emitEvent('step', { ip, step: 2 });
+            return;
+        }
+
+        if (expectedStep === 3) {
+            if (!current || current.step !== 2 || now - current.startedAt > baseConfig.windowMs) {
+                ipStates.delete(ip);
+                emitEvent('reject', { ip, reason: 'out_of_order', socketIndex });
+                return;
+            }
+            // Completed 3-step sequence within strict windowMs!
+            ipStates.delete(ip);
+            emitEvent('step', { ip, step: 3 });
+            Promise.resolve()
+                .then(() => allowIp(ip, baseConfig.allowTtlSec))
+                .catch((err) => {
+                    emitEvent('allow_error', { ip, error: err?.message || String(err) });
+                    logError(`[knockd] Failed to allow IP ${ip}:`, err);
+                });
+        }
+    }
+
+    function createSocketForHost() {
+        const ipVersion = net.isIP(bindHost);
+        if (ipVersion === 6) {
+            return dgram.createSocket({ type: 'udp6', ipv6Only: bindHost !== '::' });
+        }
+        return dgram.createSocket('udp4');
+    }
+
+    async function start() {
+        if (running) return server;
+
+        const createdSockets = [];
+        try {
+            const actualPorts = [];
+            for (let i = 0; i < 3; i++) {
+                const sock = createSocketForHost();
+                createdSockets.push(sock);
+                const portToBind = baseConfig.ports[i];
+                const boundPort = await new Promise((resolve, reject) => {
+                    const onError = (err) => {
+                        sock.removeListener('listening', onListening);
+                        reject(err);
+                    };
+                    const onListening = () => {
+                        sock.removeListener('error', onError);
+                        resolve(sock.address().port);
+                    };
+                    sock.once('error', onError);
+                    sock.once('listening', onListening);
+                    sock.bind(portToBind, bindHost);
+                });
+                actualPorts.push(boundPort);
+            }
+
+            // Ensure ephemeral ports are distinct
+            if (new Set(actualPorts).size !== 3) {
+                throw new Error(`Bound UDP ports are not distinct: ${actualPorts.join(',')}`);
+            }
+
+            boundPorts = actualPorts;
+            sockets.length = 0;
+            for (let i = 0; i < createdSockets.length; i++) {
+                const sock = createdSockets[i];
+                sockets.push(sock);
+                sock.on('error', (err) => {
+                    emitEvent('socket_error', { socketIndex: i, error: err?.message || String(err) });
+                    logError(`[knockd] UDP socket ${i} error:`, err);
+                });
+                sock.on('message', (msg, rinfo) => {
+                    handleDatagram(i, msg, rinfo);
+                });
+            }
+
+            const sweepIntervalMs = Math.max(250, Math.min(baseConfig.windowMs, 15_000));
+            sweepTimer = setInterval(() => sweepExpired(), sweepIntervalMs);
+            if (typeof sweepTimer.unref === 'function') {
+                sweepTimer.unref();
+            }
+
+            running = true;
+            logInfo(
+                `[knockd] Listening on ${bindHost} UDP ports [${boundPorts.join(', ')}] ` +
+                `(window=${baseConfig.windowMs}ms, ttl=${baseConfig.allowTtlSec}s, target=${baseConfig.targetPort})`
+            );
+            return server;
+        } catch (err) {
+            await Promise.all(
+                createdSockets.map(
+                    (s) =>
+                        new Promise((resolve) => {
+                            try {
+                                s.close(() => resolve());
+                            } catch {
+                                resolve();
+                            }
+                        })
+                )
+            );
+            throw err;
+        }
+    }
+
+    async function stop() {
+        if (sweepTimer) {
+            clearInterval(sweepTimer);
+            sweepTimer = null;
+        }
+        running = false;
+        const toClose = sockets.splice(0, sockets.length);
+        await Promise.all(
+            toClose.map(
+                (sock) =>
+                    new Promise((resolve) => {
+                        try {
+                            sock.close(() => resolve());
+                        } catch {
+                            resolve();
+                        }
+                    })
+            )
+        );
+    }
+
+    const server = {
+        start,
+        stop,
+        close: stop,
+        allowIp,
+        revokeIp,
+        listAllowedIps,
+        sweepExpired,
+        get ports() {
+            return [...boundPorts];
+        },
+        get running() {
+            return running;
+        },
+        get configPath() {
+            return resolvedConfigPath;
+        },
+        getConfig() {
+            return {
+                ...baseConfig,
+                ports: [...boundPorts],
+                bindHost
+            };
+        },
+        // Exposed for diagnostics/tests
+        _getStats() {
+            return {
+                trackedIps: ipStates.size,
+                cachedNonces: seenNonces.size,
+                rateBuckets: rateBuckets.size,
+                allowedIps: allowedIps.size
+            };
+        }
+    };
+
+    return server;
+}
+
+function parseDaemonArgs(argv) {
+    const opts = {
+        configPath: process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH,
+        bindHost: process.env.KNOCK_BIND_HOST || '0.0.0.0',
+        printToken: false,
+        initOnly: false,
+        host: process.env.KNOCK_PUBLIC_HOST || '',
+        url: ''
+    };
+    for (let i = 0; i < argv.length; i++) {
+        const arg = argv[i];
+        if (arg === '--config' && argv[i + 1]) {
+            opts.configPath = argv[++i];
+        } else if (arg.startsWith('--config=')) {
+            opts.configPath = arg.slice('--config='.length);
+        } else if (arg === '--bind' && argv[i + 1]) {
+            opts.bindHost = argv[++i];
+        } else if (arg.startsWith('--bind=')) {
+            opts.bindHost = arg.slice('--bind='.length);
+        } else if (arg === '--print-token') {
+            opts.printToken = true;
+        } else if (arg === '--init-only') {
+            opts.initOnly = true;
+        } else if (arg === '--host' && argv[i + 1]) {
+            opts.host = argv[++i];
+        } else if (arg.startsWith('--host=')) {
+            opts.host = arg.slice('--host='.length);
+        } else if (arg === '--url' && argv[i + 1]) {
+            opts.url = argv[++i];
+        } else if (arg.startsWith('--url=')) {
+            opts.url = arg.slice('--url='.length);
+        }
+    }
+    return opts;
+}
+
+async function runMain() {
+    const opts = parseDaemonArgs(process.argv.slice(2));
+    const { config, configPath, created } = loadOrCreateKnockConfig(opts.configPath);
+
+    if (opts.printToken) {
+        if (!opts.host) {
+            console.error('Error: --print-token requires --host <public-ip-or-domain> (or KNOCK_PUBLIC_HOST)');
+            process.exit(1);
+        }
+        const url = opts.url || `https://${opts.host}:${config.targetPort}`;
+        const token = encodeKnockToken({
+            host: opts.host,
+            ports: config.ports,
+            secret: config.secret,
+            url
+        });
+        console.log(token);
+        return;
+    }
+
+    if (opts.initOnly) {
+        console.log(
+            `[knockd] Config ${created ? 'created' : 'loaded'} at ${configPath} ` +
+            `(ports=[${config.ports.join(', ')}], windowMs=${config.windowMs}, allowTtlSec=${config.allowTtlSec}, targetPort=${config.targetPort})`
+        );
+        return;
+    }
+
+    const server = createKnockServer({
+        configPath,
+        bindHost: opts.bindHost,
+        logger: console
+    });
+
+    await server.start();
+
+    let shuttingDown = false;
+    const shutdown = async (signal) => {
+        if (shuttingDown) return;
+        shuttingDown = true;
+        console.log(`[knockd] Received ${signal}, stopping...`);
+        try {
+            await server.stop();
+        } finally {
+            process.exit(0);
+        }
+    };
+
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
+
+const isDirectRun = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename);
+if (isDirectRun) {
+    runMain().catch((err) => {
+        console.error('[knockd] Fatal error:', err?.message || err);
+        process.exit(1);
+    });
+}
