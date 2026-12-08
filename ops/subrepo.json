@@ -1,0 +1,15 @@
+{
+  "id": "ops",
+  "role": "master",
+  "name": "运维主仓 (Ops Master)",
+  "boundMainRepo": "..",
+  "boundMainVersion": "1.0.01",
+  "owns": [
+    "ops/cloud-server/",
+    "ops/cloudflare/",
+    "ops/scripts/",
+    "VERSION",
+    "repo-manifest.json",
+    ".githooks/"
+  ]
+}

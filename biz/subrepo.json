@@ -1,0 +1,16 @@
+{
+  "id": "biz",
+  "role": "sub",
+  "name": "业务脚本子仓 (Business Scripts)",
+  "boundMainRepo": "..",
+  "boundMainVersion": "1.0.01",
+  "agentWorkspaceBoundary": "biz/",
+  "owns": [
+    "biz/farm/",
+    "biz/src/",
+    "biz/scripts/",
+    "biz/bin/",
+    "biz/config/",
+    "biz/sandbox/"
+  ]
+}

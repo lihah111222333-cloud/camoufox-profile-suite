@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "version": "1.0.01",
+  "versionFormat": "MAJOR.MINOR.PP (two-digit zero-padded patch, starting at 1.0.01)",
+  "mainRepo": {
+    "id": "ops",
+    "role": "master",
+    "path": ".",
+    "opsDir": "ops",
+    "description": "主仓（运维/发布/门禁/云端网关），拥有全部子仓写权限与统一版本号控制权"
+  },
+  "subRepos": [
+    {
+      "id": "fingerprint",
+      "role": "sub",
+      "path": "fingerprint",
+      "description": "指纹浏览器子仓（Camoufox Studio Desktop UI/Tauri、反检测引擎、网络与流量归因）",
+      "agentScope": "fingerprint/"
+    },
+    {
+      "id": "biz",
+      "role": "sub",
+      "path": "biz",
+      "description": "业务脚本子仓（自动注册 farm、Gmail 自动化、验证码/接码与批量业务脚本）",
+      "agentScope": "biz/"
+    }
+  ],
+  "versionBinding": {
+    "sourceOfTruth": "VERSION",
+    "hooksDir": ".githooks",
+    "enforceOnEveryCommit": true,
+    "autoIncrementOnCommit": true,
+    "commitPrefixTemplate": "[v{version}]"
+  }
+}

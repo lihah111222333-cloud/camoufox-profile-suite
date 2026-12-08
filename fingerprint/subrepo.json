@@ -1,0 +1,15 @@
+{
+  "id": "fingerprint",
+  "role": "sub",
+  "name": "指纹浏览器子仓 (Fingerprint)",
+  "boundMainRepo": "..",
+  "boundMainVersion": "1.0.01",
+  "agentWorkspaceBoundary": "fingerprint/",
+  "owns": [
+    "fingerprint/desktop/",
+    "fingerprint/src/camoufox/",
+    "fingerprint/src/utils/",
+    "fingerprint/shared/",
+    "fingerprint/scripts/"
+  ]
+}

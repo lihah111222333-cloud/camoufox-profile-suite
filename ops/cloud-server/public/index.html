@@ -1,0 +1,2235 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Camoufox Cloud — 多用户云端浏览器控制台</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --surface: #121722;
+      --surface2: #181f2e;
+      --border: #263146;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --accent-hover: #2563eb;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    .hidden { display: none !important; }
+    button, input, select {
+      font: inherit;
+      color: var(--text);
+    }
+    button {
+      background: var(--surface2);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 6px 12px;
+      cursor: pointer;
+      transition: background .15s, border-color .15s;
+    }
+    button:hover:not(:disabled) { background: #222c40; border-color: #3a4a68; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.4); color: #fecaca; }
+    button.danger:hover:not(:disabled) { background: rgba(239,68,68,.28); }
+    button.sm { padding: 4px 9px; font-size: 12px; }
+    input, select {
+      background: #0d121b;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      width: 100%;
+    }
+    input:focus, select:focus { outline: none; border-color: var(--accent); }
+
+    /* Login screen */
+    .login-wrap {
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+    .login-card {
+      width: 100%;
+      max-width: 400px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+      box-shadow: 0 20px 60px rgba(0,0,0,.45);
+    }
+    .login-card h1 { font-size: 20px; margin-bottom: 6px; }
+    .login-card p.sub { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+    .field { margin-bottom: 14px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 5px; }
+    .err-box {
+      background: rgba(239,68,68,.14);
+      border: 1px solid rgba(239,68,68,.4);
+      color: #fca5a5;
+      padding: 8px 10px;
+      border-radius: 7px;
+      font-size: 13px;
+      margin-bottom: 12px;
+    }
+    .info-box {
+      background: rgba(59,130,246,.12);
+      border: 1px solid rgba(59,130,246,.35);
+      color: #bfdbfe;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-bottom: 14px;
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .notice-body { flex: 1; min-width: 0; word-break: break-word; }
+    .notice-creds {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 14px;
+      margin-top: 6px;
+    }
+    .notice-creds code {
+      background: rgba(15,23,42,.65);
+      border: 1px solid rgba(59,130,246,.35);
+      border-radius: 5px;
+      padding: 2px 6px;
+      color: #fff;
+    }
+    .notice-link {
+      color: #93c5fd;
+      text-decoration: underline;
+      margin-left: 8px;
+    }
+    .notice-close {
+      background: transparent;
+      border: none;
+      color: #93c5fd;
+      padding: 0 4px;
+      font-size: 16px;
+      line-height: 1;
+      flex-shrink: 0;
+    }
+    .notice-close:hover:not(:disabled) { background: rgba(59,130,246,.2); border-color: transparent; }
+
+    /* Main layout */
+    .app-shell { display: flex; min-height: 100vh; }
+    .sidebar {
+      width: 230px;
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 18px 14px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+    .brand { font-size: 16px; font-weight: 700; padding: 4px 8px 12px; border-bottom: 1px solid var(--border); margin-bottom: 6px; }
+    .brand small { display: block; font-weight: 400; font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .nav-item {
+      text-align: left;
+      background: transparent;
+      border: 1px solid transparent;
+      padding: 8px 10px;
+      border-radius: 8px;
+      color: var(--muted);
+      width: 100%;
+    }
+    .nav-item.active { background: rgba(59,130,246,.15); border-color: rgba(59,130,246,.35); color: #fff; font-weight: 500; }
+    .sidebar-foot { margin-top: auto; padding-top: 12px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; flex-direction: column; gap: 8px; }
+    .main { flex: 1; padding: 22px 26px; overflow: auto; }
+    .header-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; flex-wrap: wrap; }
+    .header-row h2 { font-size: 19px; }
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 3px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      border: 1px solid var(--border);
+      background: var(--surface2);
+      color: var(--muted);
+    }
+    .pill.ok { border-color: rgba(34,197,94,.4); background: rgba(34,197,94,.12); color: #86efac; }
+    .pill.warn { border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.12); color: #fde68a; }
+    .pill.danger { border-color: rgba(239,68,68,.4); background: rgba(239,68,68,.12); color: #fca5a5; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 10px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: middle; }
+    th { color: var(--muted); font-weight: 500; font-size: 12px; }
+    tr:last-child td { border-bottom: none; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .muted { color: var(--muted); }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+    .perms-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 6px 10px; margin: 10px 0; }
+    .perms-grid label { display: flex; align-items: center; gap: 6px; font-size: 12px; cursor: pointer; }
+    .perms-grid input[type="checkbox"] { width: auto; }
+
+    /* Modal */
+    .modal-bg {
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,.68);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+      padding: 16px;
+    }
+    .modal {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      width: 100%;
+      max-width: 560px;
+      max-height: 90vh;
+      overflow-y: auto;
+      padding: 20px;
+    }
+    .modal h3 { margin-bottom: 14px; font-size: 16px; }
+    .modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .stat-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .stat-box {
+      background: #0d121b;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+    .stat-box .stat-label { font-size: 11px; color: var(--muted); margin-bottom: 4px; }
+    .stat-box .stat-val { font-size: 15px; font-weight: 600; word-break: break-all; }
+    .warn-box {
+      background: rgba(245,158,11,.13);
+      border: 1px solid rgba(245,158,11,.42);
+      color: #fde68a;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-bottom: 14px;
+    }
+    .code-box {
+      background: #0d121b;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #cbd5e1;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+    }
+    .check-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .check-label input[type="checkbox"] { width: auto; }
+    .commit-list {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 220px;
+      overflow-y: auto;
+    }
+    .commit-item {
+      display: flex;
+      gap: 8px;
+      font-size: 12px;
+      padding: 5px 8px;
+      border-radius: 6px;
+      background: #0d121b;
+      border: 1px solid var(--border);
+    }
+  </style>
+</head>
+<body>
+  <!-- Login View -->
+  <div id="loginView" class="login-wrap">
+    <form id="loginForm" class="login-card">
+      <h1>Camoufox Cloud</h1>
+      <p class="sub">云端浏览器集中运行 · 外部人员 0 本地数据留存 · 全程代理出口（禁用服务器直连）</p>
+      <div id="loginError" class="err-box hidden"></div>
+      <div class="field">
+        <label>账号</label>
+        <input id="loginUser" type="text" autocomplete="username" required />
+      </div>
+      <div class="field">
+        <label>密码</label>
+        <input id="loginPass" type="password" autocomplete="current-password" required />
+      </div>
+      <button id="loginBtn" type="submit" class="primary" style="width:100%;padding:9px;">登录控制台</button>
+    </form>
+  </div>
+
+  <!-- Main Console -->
+  <div id="appView" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand">
+        Camoufox Cloud
+        <small>方案 B · 零落地云端推流</small>
+      </div>
+      <button class="nav-item active" data-tab="profiles">🌐 浏览器环境</button>
+      <button class="nav-item admin-only hidden" data-tab="projects">📁 分组管理</button>
+      <button class="nav-item admin-only hidden" data-tab="proxies">🔌 代理池</button>
+      <button class="nav-item admin-only hidden" data-tab="users">👥 子用户与权限</button>
+      <button class="nav-item admin-only hidden" data-tab="audit">📜 安全审计</button>
+      <button class="nav-item admin-only hidden" data-tab="updates">🔄 版本与热更新</button>
+      <div class="sidebar-foot">
+        <div>当前用户：<strong id="meName"></strong> <span id="meRole" class="pill"></span></div>
+        <div class="pill warn" id="egressBadge">无直通模式 · 仅代理出口</div>
+        <div style="display:flex;gap:6px;">
+          <button id="btnChangePw" class="sm" style="flex:1;">改密码</button>
+          <button id="btnLogout" class="sm danger" style="flex:1;">退出</button>
+        </div>
+      </div>
+    </aside>
+
+    <main class="main">
+      <div id="globalAlert" class="err-box hidden"></div>
+      <div id="globalNotice" class="info-box hidden"></div>
+
+      <!-- Profiles Tab -->
+      <section id="tab-profiles">
+        <div class="header-row">
+          <div>
+            <h2>浏览器环境</h2>
+            <span class="muted" style="font-size:12px;">浏览器全部运行在服务器，外部电脑仅接收实时画面，收回权限即刻断流且 0 数据残余。</span>
+          </div>
+          <div class="actions">
+            <select id="filterProject" style="width:180px;"><option value="">全部分组</option></select>
+            <button id="btnRefreshProfiles">刷新</button>
+            <button id="btnNewProfile" class="primary">+ 新建环境</button>
+          </div>
+        </div>
+        <div class="card">
+          <table>
+            <thead>
+              <tr>
+                <th>名称 / 分组</th>
+                <th>设备指纹</th>
+                <th>代理出口（必填）</th>
+                <th>运行状态</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="profilesBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Projects Tab (Admin) -->
+      <section id="tab-projects" class="hidden">
+        <div class="header-row">
+          <h2>分组管理</h2>
+          <div class="actions">
+            <input id="newProjName" placeholder="输入新分组名称..." style="width:220px;" />
+            <button id="btnAddProject" class="primary">创建分组</button>
+          </div>
+        </div>
+        <div class="card">
+          <table>
+            <thead><tr><th>分组名</th><th>环境数</th><th>ID</th><th>操作</th></tr></thead>
+            <tbody id="projectsBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Proxies Tab (Admin) -->
+      <section id="tab-proxies" class="hidden">
+        <div class="header-row">
+          <h2>代理池（无直通模式，所有环境必须绑定代理）</h2>
+          <div class="actions">
+            <button id="btnBatchProxy" class="primary">📋 批量粘贴导入</button>
+            <button id="btnNewProxy">+ 添加单条代理</button>
+          </div>
+        </div>
+        <div class="card">
+          <table>
+            <thead><tr><th>名称</th><th>协议 / 地址</th><th>国家 / 出口 IP / 时区</th><th>操作</th></tr></thead>
+            <tbody id="proxiesBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Users & Permissions Tab (Admin) -->
+      <section id="tab-users" class="hidden">
+        <div class="header-row">
+          <div>
+            <h2>子用户与权限控制</h2>
+            <span class="muted" style="font-size:12px;">收回分组/环境权限或禁用账号后，服务端会立即切断对方画面并停止对应浏览器会话。</span>
+          </div>
+          <button id="btnNewUser" class="primary">+ 创建子用户</button>
+        </div>
+        <div class="card">
+          <table>
+            <thead>
+              <tr>
+                <th>账号 / 昵称</th>
+                <th>角色 / 状态</th>
+                <th>已授权分组与权限</th>
+                <th>最近登录</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="usersBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Audit Tab (Admin) -->
+      <section id="tab-audit" class="hidden">
+        <div class="header-row">
+          <h2>安全审计日志</h2>
+          <button id="btnRefreshAudit">刷新日志</button>
+        </div>
+        <div class="card">
+          <table>
+            <thead><tr><th>时间</th><th>用户</th><th>IP</th><th>动作</th><th>详情</th></tr></thead>
+            <tbody id="auditBody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Updates & Hot-Reload Tab (Admin) -->
+      <section id="tab-updates" class="hidden">
+        <div class="header-row">
+          <div>
+            <h2>版本与热更新</h2>
+            <span class="muted" style="font-size:12px;">支持静态页面零停机热更新、后端代码空闲延迟重启、Git 仓库拉取及一键回滚。</span>
+          </div>
+          <div class="actions">
+            <button type="button" id="btnRefreshUpdateStatus">刷新状态</button>
+          </div>
+        </div>
+
+        <div id="updPendingBanner" class="warn-box hidden"></div>
+        <div id="updResultBanner" class="info-box hidden"></div>
+
+        <div class="card">
+          <div class="stat-grid">
+            <div class="stat-box">
+              <div class="stat-label">当前服务版本</div>
+              <div class="stat-val mono" id="updVersion">-</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">Git Commit / Release ID</div>
+              <div class="stat-val mono" id="updCommitOrRelease">-</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">进程运行时长</div>
+              <div class="stat-val mono" id="updUptime">-</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">在线云端浏览器会话</div>
+              <div class="stat-val" id="updActiveStreams">-</div>
+            </div>
+          </div>
+          <div class="muted" style="font-size:12px;" id="updMetaLine">尚未加载更新状态</div>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3 style="font-size:15px;margin-bottom:10px;">上传发版包热更新 (.tar.gz)</h3>
+            <p class="muted" style="font-size:12px;margin-bottom:12px;">仅修改前端静态资源时即时生效无需重启；含服务端代码变更时自动预检语法并创建回滚快照。</p>
+            <div class="field">
+              <label for="updTarballInput">选择更新归档文件</label>
+              <input id="updTarballInput" type="file" accept=".tar.gz,.tgz,application/gzip" />
+            </div>
+            <div class="field">
+              <label class="check-label">
+                <input id="updDeferCheck" type="checkbox" checked />
+                <span>有在线浏览器时等空闲再重启（不踢断用户）</span>
+              </label>
+            </div>
+            <div class="actions">
+              <button type="button" class="primary" id="btnUploadUpdate">上传并热更新</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3 style="font-size:15px;margin-bottom:10px;">Git 仓库检查与拉取更新</h3>
+            <p class="muted" style="font-size:12px;margin-bottom:12px;">如果服务器部署目录是 Git 仓库，可直接检查远端提交并走同一套备份 + 语法预检流程拉取更新。</p>
+            <div class="actions" style="margin-bottom:10px;">
+              <button type="button" id="btnCheckUpstream">检查上游新版本</button>
+              <button type="button" class="primary" id="btnGitPullUpdate">拉取并热更新</button>
+            </div>
+            <div id="updGitSummary" class="muted" style="font-size:12px;">点击「检查上游新版本」获取远端差异。</div>
+            <div id="updGitCommits" class="commit-list hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="header-row" style="margin-bottom:10px;">
+            <h3 style="font-size:15px;">备份快照与一键回滚</h3>
+            <span class="muted" style="font-size:12px;">每次热更新前自动备份受管代码（保留最近 5 份，不动数据库与配置）</span>
+          </div>
+          <table>
+            <thead><tr><th>备份文件名</th><th>大小</th><th>创建时间</th><th>操作</th></tr></thead>
+            <tbody id="updBackupsBody"></tbody>
+          </table>
+        </div>
+
+        <div class="card">
+          <div class="header-row" style="margin-bottom:10px;">
+            <h3 style="font-size:15px;">CLI 一键发版命令提示</h3>
+            <button type="button" class="sm" id="btnCopyCliCmd">复制命令</button>
+          </div>
+          <p class="muted" style="font-size:12px;margin-bottom:8px;">在本地开发机执行以下命令，自动打包白名单文件、校验 SHA-256 并推送到当前服务器完成热更新：</p>
+          <pre id="updCliSnippet" class="code-box"></pre>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Dynamic Modal Container -->
+  <div id="modalRoot" class="modal-bg hidden"></div>
+
+  <script>
+    (() => {
+      'use strict';
+
+      const PERM_LABELS = {
+        view: '查看环境',
+        launch: '打开/操作浏览器',
+        edit_profile: '编辑环境资料',
+        edit_fingerprint: '修改设备指纹',
+        edit_proxy: '更换代理',
+        reveal_secrets: '查看账密/2FA',
+        export_cookies: '导出 Cookie',
+        create_profile: '新建环境',
+        delete_profile: '删除环境',
+        manage_access: '管理权限'
+      };
+
+      const PROFILE_POLL_INTERVAL_MS = 15000;
+
+      const state = {
+        me: null,
+        isAdmin: false,
+        roleTemplates: {},
+        projectGrants: [],
+        profileGrants: [],
+        projects: [],
+        proxies: [],
+        presets: [],
+        profiles: [],
+        users: [],
+        audit: [],
+        updateStatus: null,
+        gitCheck: null,
+        tab: 'profiles'
+      };
+
+      const launchingIds = new Set();
+      let alertTimer = null;
+      let profilePollTimer = null;
+      let profilesRefreshInFlight = false;
+      let lastProfilesLoadedAt = 0;
+      let updateOpInFlight = false;
+      let healthWaitCancelled = false;
+
+      function esc(s) {
+        return String(s ?? '').replace(/[&<>"']/g, (c) => ({
+          '&': '&amp;',
+          '<': '&lt;',
+          '>': '&gt;',
+          '"': '&quot;',
+          "'": '&#39;'
+        }[c]));
+      }
+
+      function canCreateProfile() {
+        if (state.isAdmin) return true;
+        return (state.projectGrants || []).some((g) => Array.isArray(g.perms) && g.perms.includes('create_profile'));
+      }
+
+      function getCreatableProjects() {
+        if (state.isAdmin) return state.projects;
+        const allowedIds = new Set(
+          (state.projectGrants || [])
+            .filter((g) => Array.isArray(g.perms) && g.perms.includes('create_profile'))
+            .map((g) => g.project_id)
+        );
+        return state.projects.filter((p) => allowedIds.has(p.id));
+      }
+
+      function canAccessProxies() {
+        if (state.isAdmin) return true;
+        const hasGrant = (list) => (list || []).some((g) =>
+          Array.isArray(g.perms) && (g.perms.includes('edit_proxy') || g.perms.includes('create_profile'))
+        );
+        return hasGrant(state.projectGrants) || hasGrant(state.profileGrants);
+      }
+
+      function showAlert(msg) {
+        const el = document.getElementById('globalAlert');
+        if (alertTimer) {
+          clearTimeout(alertTimer);
+          alertTimer = null;
+        }
+        if (!msg) {
+          el.classList.add('hidden');
+          el.textContent = '';
+          return;
+        }
+        el.textContent = String(msg);
+        el.classList.remove('hidden');
+        alertTimer = setTimeout(() => {
+          el.classList.add('hidden');
+          alertTimer = null;
+        }, 6000);
+      }
+
+      function showNotice(msg, opts = null) {
+        const el = document.getElementById('globalNotice');
+        el.replaceChildren();
+        if (!msg) {
+          el.classList.add('hidden');
+          return;
+        }
+
+        const body = document.createElement('div');
+        body.className = 'notice-body';
+
+        const textSpan = document.createElement('span');
+        textSpan.textContent = String(msg);
+        body.appendChild(textSpan);
+
+        if (opts && opts.link && typeof opts.link.href === 'string' && opts.link.href.startsWith('/')) {
+          const a = document.createElement('a');
+          a.className = 'notice-link';
+          a.href = opts.link.href;
+          a.target = '_blank';
+          a.rel = 'noopener noreferrer';
+          a.textContent = String(opts.link.label || '打开链接');
+          body.appendChild(a);
+        }
+
+        if (opts && opts.credentials && typeof opts.credentials === 'object') {
+          const creds = opts.credentials;
+          const row = document.createElement('div');
+          row.className = 'notice-creds';
+
+          const copyParts = [];
+          if (creds.username) {
+            const item = document.createElement('span');
+            item.appendChild(document.createTextNode('账号：'));
+            const code = document.createElement('code');
+            code.className = 'mono';
+            code.textContent = String(creds.username);
+            item.appendChild(code);
+            row.appendChild(item);
+            copyParts.push(`账号: ${creds.username}`);
+          }
+          if (creds.password) {
+            const item = document.createElement('span');
+            item.appendChild(document.createTextNode('密码：'));
+            const code = document.createElement('code');
+            code.className = 'mono';
+            code.textContent = String(creds.password);
+            item.appendChild(code);
+            row.appendChild(item);
+            copyParts.push(`密码: ${creds.password}`);
+          }
+
+          if (copyParts.length && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.className = 'sm';
+            copyBtn.textContent = '复制凭证';
+            copyBtn.addEventListener('click', async () => {
+              try {
+                await navigator.clipboard.writeText(copyParts.join('\n'));
+                copyBtn.textContent = '已复制';
+                setTimeout(() => { copyBtn.textContent = '复制凭证'; }, 2000);
+              } catch {
+                showAlert('复制失败，请手动选中复制');
+              }
+            });
+            row.appendChild(copyBtn);
+          }
+
+          body.appendChild(row);
+        }
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'notice-close';
+        closeBtn.setAttribute('aria-label', '关闭提示');
+        closeBtn.textContent = '×';
+        closeBtn.addEventListener('click', () => showNotice(''));
+
+        el.appendChild(body);
+        el.appendChild(closeBtn);
+        el.classList.remove('hidden');
+      }
+
+      async function api(url, opts = {}) {
+        const method = String(opts.method || 'GET').toUpperCase();
+        const hasBody = opts.body !== undefined;
+        const needsJsonBody = !hasBody && (method === 'POST' || method === 'PUT' || method === 'PATCH');
+        const res = await fetch(url, {
+          ...opts,
+          method,
+          headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+          body: hasBody ? JSON.stringify(opts.body) : (needsJsonBody ? '{}' : undefined)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          if (res.status === 401 && url !== '/api/auth/login') {
+            showLogin();
+          }
+          throw new Error(data.error || `请求失败 (${res.status})`);
+        }
+        return data;
+      }
+
+      function stopProfilePolling() {
+        if (profilePollTimer) {
+          clearInterval(profilePollTimer);
+          profilePollTimer = null;
+        }
+      }
+
+      function startProfilePolling() {
+        stopProfilePolling();
+        profilePollTimer = setInterval(() => {
+          if (!state.me) return;
+          if (document.visibilityState !== 'visible') return;
+          if (state.tab !== 'profiles') return;
+          if (profilesRefreshInFlight) return;
+          loadProfilesOnly().catch(() => {});
+        }, PROFILE_POLL_INTERVAL_MS);
+      }
+
+      function setActiveTab(tab) {
+        state.tab = tab;
+        document.querySelectorAll('.nav-item').forEach((b) => {
+          b.classList.toggle('active', b.dataset.tab === tab);
+        });
+        ['profiles', 'projects', 'proxies', 'users', 'audit', 'updates'].forEach((t) => {
+          document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
+        });
+        if (tab === 'updates' && state.isAdmin) {
+          loadUpdateStatus().catch((e) => showAlert(e.message));
+        }
+      }
+
+      function showLogin() {
+        stopProfilePolling();
+        healthWaitCancelled = true;
+        closeModal();
+        showNotice('');
+        state.me = null;
+        state.isAdmin = false;
+        state.projectGrants = [];
+        state.profileGrants = [];
+        state.updateStatus = null;
+        state.gitCheck = null;
+        launchingIds.clear();
+        document.getElementById('appView').classList.add('hidden');
+        document.getElementById('loginView').classList.remove('hidden');
+      }
+
+      function showApp() {
+        document.getElementById('loginView').classList.add('hidden');
+        document.getElementById('appView').classList.remove('hidden');
+        document.getElementById('meName').textContent = state.me.username;
+        document.getElementById('meRole').textContent = state.me.role;
+        document.querySelectorAll('.admin-only').forEach((el) => {
+          el.classList.toggle('hidden', !state.isAdmin);
+        });
+        document.getElementById('btnNewProfile').classList.toggle('hidden', !canCreateProfile());
+        if (!state.isAdmin && state.tab !== 'profiles') {
+          setActiveTab('profiles');
+        }
+        startProfilePolling();
+      }
+
+      function openModal(html) {
+        const root = document.getElementById('modalRoot');
+        root.innerHTML = `<div class="modal">${html}</div>`;
+        root.classList.remove('hidden');
+        root.onclick = (e) => { if (e.target === root) closeModal(); };
+      }
+
+      function closeModal() {
+        const root = document.getElementById('modalRoot');
+        root.classList.add('hidden');
+        root.replaceChildren();
+      }
+
+      async function loadProfilesOnly() {
+        if (!state.me || profilesRefreshInFlight) return;
+        profilesRefreshInFlight = true;
+        try {
+          const profs = await api('/api/profiles');
+          state.profiles = profs.profiles || [];
+          lastProfilesLoadedAt = Date.now();
+          renderProfiles();
+        } finally {
+          profilesRefreshInFlight = false;
+        }
+      }
+
+      async function loadAuditOnly() {
+        if (!state.me || !state.isAdmin) return;
+        const a = await api('/api/admin/audit?limit=150');
+        state.audit = a.logs || [];
+        renderAudit();
+      }
+
+      function formatDuration(sec) {
+        const total = Math.max(0, Math.floor(Number(sec) || 0));
+        const d = Math.floor(total / 86400);
+        const h = Math.floor((total % 86400) / 3600);
+        const m = Math.floor((total % 3600) / 60);
+        const s = total % 60;
+        const parts = [];
+        if (d) parts.push(`${d}天`);
+        if (h || d) parts.push(`${h}小时`);
+        if (m || h || d) parts.push(`${m}分`);
+        parts.push(`${s}秒`);
+        return parts.join(' ');
+      }
+
+      function formatBytes(bytes) {
+        const n = Number(bytes) || 0;
+        if (n < 1024) return `${n} B`;
+        if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+        return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+      }
+
+      function setUpdateResultBanner(msg, { showReload = false } = {}) {
+        const el = document.getElementById('updResultBanner');
+        el.replaceChildren();
+        if (!msg) {
+          el.classList.add('hidden');
+          return;
+        }
+        const body = document.createElement('div');
+        body.className = 'notice-body';
+        const span = document.createElement('span');
+        span.textContent = String(msg);
+        body.appendChild(span);
+
+        if (showReload) {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'primary sm';
+          btn.style.marginLeft = '10px';
+          btn.textContent = '立即刷新页面';
+          btn.addEventListener('click', () => location.reload());
+          body.appendChild(btn);
+        }
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'notice-close';
+        closeBtn.setAttribute('aria-label', '关闭状态提示');
+        closeBtn.textContent = '×';
+        closeBtn.addEventListener('click', () => setUpdateResultBanner(''));
+
+        el.appendChild(body);
+        el.appendChild(closeBtn);
+        el.classList.remove('hidden');
+      }
+
+      function renderUpdateCliSnippet() {
+        const el = document.getElementById('updCliSnippet');
+        if (!el) return;
+        const origin = location.origin || 'https://your-server:8443';
+        const user = state.me?.username || 'admin';
+        const insecureFlag = location.protocol === 'https:' ? ' --insecure' : '';
+        el.textContent = `node scripts/publish-cloud-release.mjs --server ${origin} --user ${user} --pass <your-password>${insecureFlag}`;
+      }
+
+      function renderUpdates() {
+        renderUpdateCliSnippet();
+        const st = state.updateStatus;
+        const pendingEl = document.getElementById('updPendingBanner');
+        const backupsBody = document.getElementById('updBackupsBody');
+        if (!st) {
+          document.getElementById('updVersion').textContent = '-';
+          document.getElementById('updCommitOrRelease').textContent = '-';
+          document.getElementById('updUptime').textContent = '-';
+          document.getElementById('updActiveStreams').textContent = '-';
+          document.getElementById('updMetaLine').textContent = '尚未加载更新状态';
+          pendingEl.classList.add('hidden');
+          pendingEl.textContent = '';
+          backupsBody.innerHTML = '<tr><td colspan="4" class="muted">暂无备份快照</td></tr>';
+          return;
+        }
+
+        document.getElementById('updVersion').textContent = st.version || '0.0.0';
+        const gitPart = st.git?.shortCommit
+          ? `${st.git.shortCommit}${st.git.branch ? ` (${st.git.branch})` : ''}`
+          : '';
+        const relPart = st.release?.releaseId || '';
+        document.getElementById('updCommitOrRelease').textContent =
+          [gitPart, relPart].filter(Boolean).join(' / ') || '未记录';
+        document.getElementById('updUptime').textContent = formatDuration(st.uptimeSec);
+
+        const activeCount = Number(st.activeStreams) || 0;
+        const activeEl = document.getElementById('updActiveStreams');
+        activeEl.replaceChildren();
+        const pill = document.createElement('span');
+        pill.className = `pill ${activeCount > 0 ? 'warn' : 'ok'}`;
+        pill.textContent = activeCount > 0 ? `${activeCount} 个运行中` : '0 个（空闲可立即重启）';
+        activeEl.appendChild(pill);
+
+        const metaParts = [];
+        if (st.release?.appliedAt) {
+          metaParts.push(`最近更新：${String(st.release.appliedAt).replace('T', ' ').slice(0, 19)}`);
+        }
+        if (st.release?.appliedBy) {
+          metaParts.push(`操作人：${st.release.appliedBy}`);
+        }
+        if (st.release?.mode) {
+          metaParts.push(`方式：${st.release.mode}`);
+        }
+        if (st.release?.sha256) {
+          metaParts.push(`SHA256：${String(st.release.sha256).slice(0, 16)}...`);
+        }
+        document.getElementById('updMetaLine').textContent = metaParts.length
+          ? metaParts.join(' · ')
+          : '尚无热更新发版记录。';
+
+        if (st.pendingRestart) {
+          const pr = st.pendingRestart;
+          pendingEl.textContent = `待重启更新：版本 ${pr.version || '-'} (${pr.releaseId || '-'}) 已就绪，当前有 ${activeCount} 个在线浏览器会话，所有会话结束后将自动无缝重启生效。`;
+          pendingEl.classList.remove('hidden');
+        } else if (st.restarting) {
+          pendingEl.textContent = '服务器正在重启应用新版本，请稍候...';
+          pendingEl.classList.remove('hidden');
+        } else {
+          pendingEl.classList.add('hidden');
+          pendingEl.textContent = '';
+        }
+
+        const backups = Array.isArray(st.backups) ? st.backups : [];
+        backupsBody.innerHTML = backups.length
+          ? backups.map((b) => `<tr>
+              <td class="mono">${esc(b.name)}</td>
+              <td class="mono muted">${esc(formatBytes(b.size))}</td>
+              <td class="mono muted">${esc(String(b.createdAt || '').replace('T', ' ').slice(0, 19))}</td>
+              <td><button type="button" class="danger sm" data-action="rollback-backup" data-backup="${esc(b.name)}" ${updateOpInFlight ? 'disabled' : ''}>回滚到此版本</button></td>
+            </tr>`).join('')
+          : '<tr><td colspan="4" class="muted">暂无备份快照（首次热更新时自动生成）</td></tr>';
+      }
+
+      function renderGitCheckResult() {
+        const summaryEl = document.getElementById('updGitSummary');
+        const listEl = document.getElementById('updGitCommits');
+        listEl.replaceChildren();
+        const gc = state.gitCheck;
+        if (!gc) {
+          summaryEl.textContent = '点击「检查上游新版本」获取远端差异。';
+          listEl.classList.add('hidden');
+          return;
+        }
+        if (!gc.isGitRepo) {
+          summaryEl.textContent = gc.message || '当前部署目录不是 Git 仓库，请使用发版包上传更新。';
+          listEl.classList.add('hidden');
+          return;
+        }
+        if (gc.upToDate) {
+          summaryEl.textContent = `已是最新（${gc.remote || 'origin'}/${gc.branch || 'main'} @ ${String(gc.currentCommit || '').slice(0, 12)}）。`;
+          listEl.classList.add('hidden');
+          return;
+        }
+        summaryEl.textContent = `检测到 ${gc.behindCount || 0} 个上游新提交（${gc.remote || 'origin'}/${gc.branch || 'main'} -> ${String(gc.upstreamCommit || '').slice(0, 12)}）：`;
+        const commits = Array.isArray(gc.commits) ? gc.commits : [];
+        if (commits.length) {
+          for (const c of commits) {
+            const row = document.createElement('div');
+            row.className = 'commit-item';
+            const sha = document.createElement('span');
+            sha.className = 'mono';
+            sha.style.color = '#93c5fd';
+            sha.textContent = String(c.sha || '');
+            const subj = document.createElement('span');
+            subj.textContent = String(c.subject || '');
+            row.appendChild(sha);
+            row.appendChild(subj);
+            listEl.appendChild(row);
+          }
+          listEl.classList.remove('hidden');
+        } else {
+          listEl.classList.add('hidden');
+        }
+      }
+
+      async function loadUpdateStatus() {
+        if (!state.me || !state.isAdmin) return;
+        const res = await api('/api/admin/update/status');
+        state.updateStatus = res.status || res;
+        renderUpdates();
+      }
+
+      function setUpdateButtonsBusy(busy) {
+        updateOpInFlight = busy;
+        ['btnUploadUpdate', 'btnCheckUpstream', 'btnGitPullUpdate', 'btnRefreshUpdateStatus'].forEach((id) => {
+          const el = document.getElementById(id);
+          if (el) el.disabled = busy;
+        });
+        renderUpdates();
+      }
+
+      async function waitForServerHealthyAndReload(expectedVersion) {
+        healthWaitCancelled = false;
+        setUpdateResultBanner('服务器正在重启应用新版本，等待服务恢复上线后自动刷新...');
+        const deadline = Date.now() + 90_000;
+        let sawRestartOrWait = false;
+        await new Promise((r) => setTimeout(r, 1200));
+        while (!healthWaitCancelled && Date.now() < deadline) {
+          try {
+            const res = await fetch('/api/health', { cache: 'no-store' });
+            if (res.ok) {
+              const data = await res.json().catch(() => ({}));
+              if (sawRestartOrWait || !expectedVersion || data.version === expectedVersion) {
+                setUpdateResultBanner(`服务器已恢复在线（版本 ${data.version || expectedVersion || '-'}），正在刷新页面...`);
+                setTimeout(() => location.reload(), 600);
+                return;
+              }
+            } else {
+              sawRestartOrWait = true;
+            }
+          } catch {
+            sawRestartOrWait = true;
+          }
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        if (!healthWaitCancelled) {
+          setUpdateResultBanner('等待重启恢复超时，请点击按钮手动刷新确认状态。', { showReload: true });
+        }
+      }
+
+      async function handleUpdateResponse(result, actionLabel) {
+        if (result.upToDate) {
+          setUpdateResultBanner(result.message || '当前已是最新版本，无需更新。');
+          await loadUpdateStatus().catch(() => {});
+          return;
+        }
+        if (result.hotReloaded && !result.restartRequired) {
+          setUpdateResultBanner(
+            `${actionLabel}成功（仅静态页面变更，已零停机即时生效，版本 ${result.version || '-'}，变更 ${result.changedFiles?.length ?? result.fileCount ?? 0} 个文件）。`,
+            { showReload: true }
+          );
+          await loadUpdateStatus().catch(() => {});
+          return;
+        }
+        if (result.deferred) {
+          setUpdateResultBanner(
+            `${actionLabel}已写入（版本 ${result.version || '-'}），因当前有 ${result.activeStreams || 0} 个在线云端浏览器会话，已进入延迟重启队列：所有会话关闭后将自动无缝重启。`
+          );
+          await loadUpdateStatus().catch(() => {});
+          return;
+        }
+        await waitForServerHealthyAndReload(result.version);
+      }
+
+      async function uploadTarballUpdate() {
+        if (updateOpInFlight) return;
+        const input = document.getElementById('updTarballInput');
+        const file = input?.files?.[0];
+        if (!file) {
+          showAlert('请先选择 .tar.gz 更新归档文件');
+          return;
+        }
+        const deferWhenBusy = Boolean(document.getElementById('updDeferCheck')?.checked);
+        const query = deferWhenBusy ? 'defer=1' : 'defer=0&force=1';
+        setUpdateButtonsBusy(true);
+        try {
+          setUpdateResultBanner(`正在上传 ${file.name} (${formatBytes(file.size)}) 并执行预检...`);
+          const buf = await file.arrayBuffer();
+          const headers = { 'Content-Type': 'application/gzip' };
+          if (window.crypto?.subtle?.digest) {
+            try {
+              const hashBuf = await crypto.subtle.digest('SHA-256', buf);
+              const hex = Array.from(new Uint8Array(hashBuf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+              headers['X-Release-SHA256'] = hex;
+            } catch {
+              // SubtleCrypto may be unavailable on plain HTTP non-localhost origins
+            }
+          }
+          const res = await fetch(`/api/admin/update/upload?${query}`, {
+            method: 'POST',
+            headers,
+            body: buf
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            if (res.status === 401) showLogin();
+            throw new Error(data.error || `上传热更新失败 (${res.status})`);
+          }
+          input.value = '';
+          await handleUpdateResponse(data.result || data, '发版包热更新');
+        } catch (e) {
+          setUpdateResultBanner('');
+          showAlert(e.message);
+        } finally {
+          setUpdateButtonsBusy(false);
+        }
+      }
+
+      async function checkUpstreamUpdates() {
+        if (updateOpInFlight) return;
+        setUpdateButtonsBusy(true);
+        try {
+          const res = await api('/api/admin/update/check', { method: 'POST' });
+          state.gitCheck = res.result || res;
+          renderGitCheckResult();
+        } catch (e) {
+          showAlert(e.message);
+        } finally {
+          setUpdateButtonsBusy(false);
+        }
+      }
+
+      async function applyGitPullUpdate() {
+        if (updateOpInFlight) return;
+        const deferWhenBusy = Boolean(document.getElementById('updDeferCheck')?.checked);
+        if (!confirm(`确认从上游 Git 仓库拉取并热更新？${deferWhenBusy ? '（有在线会话时将等空闲后重启）' : '（将立即重启服务）'}`)) return;
+        setUpdateButtonsBusy(true);
+        try {
+          setUpdateResultBanner('正在从 Git 上游拉取并执行语法预检...');
+          const res = await api('/api/admin/update/git-pull', {
+            method: 'POST',
+            body: { deferWhenBusy, force: !deferWhenBusy }
+          });
+          await handleUpdateResponse(res.result || res, 'Git 拉取热更新');
+        } catch (e) {
+          setUpdateResultBanner('');
+          showAlert(e.message);
+        } finally {
+          setUpdateButtonsBusy(false);
+        }
+      }
+
+      async function rollbackBackup(backupName) {
+        if (!backupName || updateOpInFlight) return;
+        const deferWhenBusy = Boolean(document.getElementById('updDeferCheck')?.checked);
+        if (!confirm(`确认回滚到备份快照 ${backupName}？${deferWhenBusy ? '（含代码变动且有在线会话时将等待空闲后重启）' : '（将立即重启服务）'}`)) return;
+        setUpdateButtonsBusy(true);
+        try {
+          setUpdateResultBanner(`正在校验并回滚备份快照 ${backupName}...`);
+          const res = await api('/api/admin/update/rollback', {
+            method: 'POST',
+            body: { backupName, deferWhenBusy, force: !deferWhenBusy }
+          });
+          await handleUpdateResponse(res.result || res, '备份回滚');
+        } catch (e) {
+          setUpdateResultBanner('');
+          showAlert(e.message);
+        } finally {
+          setUpdateButtonsBusy(false);
+        }
+      }
+
+      async function loadAll() {
+        const [projs, prox, profs, pres] = await Promise.all([
+          api('/api/projects'),
+          canAccessProxies() ? api('/api/proxies').catch(() => ({ proxies: [] })) : Promise.resolve({ proxies: [] }),
+          api('/api/profiles'),
+          api('/api/presets').catch(() => ({ presets: [] }))
+        ]);
+        state.projects = projs.projects || [];
+        state.proxies = prox.proxies || [];
+        state.profiles = profs.profiles || [];
+        state.presets = Array.isArray(pres.presets) ? pres.presets : (pres.presets?.presets || []);
+        lastProfilesLoadedAt = Date.now();
+
+        if (state.isAdmin) {
+          const [u, a, upd] = await Promise.all([
+            api('/api/admin/users'),
+            api('/api/admin/audit?limit=150'),
+            api('/api/admin/update/status').catch(() => null)
+          ]);
+          state.users = u.users || [];
+          state.audit = a.logs || [];
+          if (upd) state.updateStatus = upd.status || upd;
+        }
+        renderAll();
+      }
+
+      function renderAll() {
+        renderProjectFilter();
+        renderProfiles();
+        if (state.isAdmin) {
+          renderProjects();
+          renderProxies();
+          renderUsers();
+          renderAudit();
+          renderUpdates();
+        }
+      }
+
+      function renderProjectFilter() {
+        const sel = document.getElementById('filterProject');
+        const cur = sel.value;
+        sel.innerHTML = '<option value="">全部分组</option>' +
+          state.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)} (${esc(p.profile_count || 0)})</option>`).join('');
+        sel.value = cur;
+      }
+
+      function renderProfiles() {
+        const filter = document.getElementById('filterProject').value;
+        const rows = state.profiles.filter((p) => !filter || p.project_id === filter);
+        const tbody = document.getElementById('profilesBody');
+        if (!rows.length) {
+          tbody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">暂无可见的浏览器环境（请先在代理池添加代理，再新建环境或联系管理员授权）</td></tr>`;
+          return;
+        }
+        tbody.innerHTML = rows.map((p) => {
+          const perms = new Set(p.permissions || []);
+          const cs = p.cloud_session;
+          const isLaunching = launchingIds.has(p.id);
+          const statusHtml = cs?.active
+            ? `<span class="pill ok">运行中 · ${esc(cs.username)} (${esc(cs.viewers)}观看)</span>`
+            : `<span class="pill">已停止</span>`;
+          const proxyHtml = p.proxy
+            ? `<span class="mono">${esc(p.proxy.name || p.proxy.display)}</span><div class="muted" style="font-size:11px;">${esc(p.proxy.country || '')} ${esc(p.proxy.last_ip || '')}</div>`
+            : `<span class="pill danger">未绑定代理（禁止启动）</span>`;
+          const canLaunch = perms.has('launch') && Boolean(p.proxy_id);
+          const canStop = cs?.active && (state.isAdmin || cs.user_id === state.me?.id);
+          const launchLabel = isLaunching ? '启动中...' : (cs?.active ? '接入画面' : '打开云端浏览器');
+          return `<tr>
+            <td>
+              <strong>#${esc(p.serial_number || '')} ${esc(p.name)}</strong>
+              <div class="muted" style="font-size:11px;">分组: ${esc(p.project_name || '未分组')} ${p.account_email ? ' · ' + esc(p.account_email) : ''}</div>
+            </td>
+            <td><span class="mono">${esc(p.persona_id)}</span></td>
+            <td>${proxyHtml}</td>
+            <td>${statusHtml}</td>
+            <td class="actions">
+              ${canLaunch ? `<button type="button" class="primary sm" data-action="launch-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLaunching ? 'disabled' : ''}>${esc(launchLabel)}</button>` : ''}
+              ${canStop ? `<button type="button" class="danger sm" data-action="stop-profile" data-id="${esc(p.id)}">关闭</button>` : ''}
+              ${perms.has('edit_profile') ? `<button type="button" class="sm" data-action="edit-profile" data-id="${esc(p.id)}">编辑</button>` : ''}
+              ${perms.has('export_cookies') ? `<button type="button" class="sm" data-action="export-cookies" data-id="${esc(p.id)}">导出Cookie</button>` : ''}
+              ${perms.has('delete_profile') ? `<button type="button" class="danger sm" data-action="delete-profile" data-id="${esc(p.id)}">删除</button>` : ''}
+            </td>
+          </tr>`;
+        }).join('');
+      }
+
+      function renderProjects() {
+        const tbody = document.getElementById('projectsBody');
+        tbody.innerHTML = state.projects.length
+          ? state.projects.map((p) => `<tr>
+              <td><strong>${esc(p.name)}</strong></td>
+              <td>${esc(p.profile_count || 0)}</td>
+              <td class="mono muted">${esc(p.id)}</td>
+              <td><button type="button" class="danger sm" data-action="delete-project" data-id="${esc(p.id)}">删除</button></td>
+            </tr>`).join('')
+          : '<tr><td colspan="4" class="muted">暂无分组</td></tr>';
+      }
+
+      function renderProxies() {
+        const tbody = document.getElementById('proxiesBody');
+        tbody.innerHTML = state.proxies.length
+          ? state.proxies.map((px) => `<tr>
+              <td><strong>${esc(px.name)}</strong></td>
+              <td class="mono">${esc(px.kind || 'socks5')}://${esc(px.host)}:${esc(px.port)}</td>
+              <td class="muted">${esc(px.country || '-')} / ${esc(px.last_ip || '-')} / ${esc(px.last_timezone || '-')}</td>
+              <td class="actions">
+                <button type="button" class="sm" data-action="check-proxy" data-id="${esc(px.id)}">检测出口</button>
+                <button type="button" class="danger sm" data-action="delete-proxy" data-id="${esc(px.id)}">删除</button>
+              </td>
+            </tr>`).join('')
+          : '<tr><td colspan="4" class="muted">暂无代理，请先添加代理后才能创建或启动环境</td></tr>';
+      }
+
+      function renderUsers() {
+        const tbody = document.getElementById('usersBody');
+        const projById = Object.fromEntries(state.projects.map((p) => [p.id, p.name]));
+        tbody.innerHTML = state.users.map((u) => {
+          const grantsHtml = u.role === 'owner' || u.role === 'admin'
+            ? '<span class="pill ok">全局管理员权限</span>'
+            : ((u.project_grants || []).map((g) => {
+                const pname = projById[g.project_id] || String(g.project_id || '').slice(0, 8);
+                const plabels = (g.perms || []).map((k) => PERM_LABELS[k] || k).join('、');
+                return `<div style="margin-bottom:4px;"><span class="pill">${esc(pname)}</span> <span class="muted" style="font-size:11px;">${esc(plabels)}</span></div>`;
+              }).join('') || '<span class="muted">未授权任何分组</span>');
+          const statusPill = u.disabled ? '<span class="pill danger">已禁用</span>' : '<span class="pill ok">正常</span>';
+          const isOwner = u.role === 'owner';
+          return `<tr>
+            <td><strong class="mono">${esc(u.username)}</strong><div class="muted" style="font-size:11px;">${esc(u.display_name || '')}</div></td>
+            <td><span class="pill">${esc(u.role)}</span> ${statusPill}</td>
+            <td>${grantsHtml}</td>
+            <td class="muted" style="font-size:12px;">${u.last_login_at ? esc(String(u.last_login_at).replace('T',' ').slice(0,19)) + '<br>' + esc(u.last_login_ip || '') : '从未登录'}</td>
+            <td class="actions">
+              ${!isOwner ? `<button type="button" class="sm" data-action="open-grants" data-user-id="${esc(u.id)}">配置权限</button>` : ''}
+              ${!isOwner ? `<button type="button" class="sm" data-action="reset-user-pw" data-user-id="${esc(u.id)}" data-username="${esc(u.username)}">重置密码</button>` : ''}
+              ${!isOwner ? `<button type="button" class="sm" data-action="toggle-disable-user" data-user-id="${esc(u.id)}" data-disabled="${u.disabled ? 'false' : 'true'}">${u.disabled ? '启用' : '禁用并踢出'}</button>` : ''}
+              ${!isOwner ? `<button type="button" class="danger sm" data-action="kick-user" data-user-id="${esc(u.id)}">强踢下线</button>` : ''}
+              ${!isOwner ? `<button type="button" class="danger sm" data-action="delete-user" data-user-id="${esc(u.id)}" data-username="${esc(u.username)}">删除</button>` : ''}
+            </td>
+          </tr>`;
+        }).join('');
+      }
+
+      function renderAudit() {
+        const tbody = document.getElementById('auditBody');
+        tbody.innerHTML = state.audit.map((a) => `<tr>
+          <td class="mono muted">${esc(String(a.ts || '').replace('T', ' ').slice(0, 19))}</td>
+          <td class="mono">${esc(a.username || '-')}</td>
+          <td class="mono muted">${esc(a.ip || '-')}</td>
+          <td><span class="pill">${esc(a.action)}</span></td>
+          <td class="mono muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(a.detail ? JSON.stringify(a.detail) : (a.target || ''))}</td>
+        </tr>`).join('');
+      }
+
+      // Actions
+      async function launchProfile(id, name) {
+        if (!id || launchingIds.has(id)) return;
+        launchingIds.add(id);
+        renderProfiles();
+        try {
+          showNotice(`正在服务器上启动环境「${name || id}」，请稍候...`);
+          const res = await api(`/api/profiles/${encodeURIComponent(id)}/launch`, {
+            method: 'POST',
+            body: { width: 1440, height: 900 }
+          });
+          const viewerUrl = res?.stream?.viewerUrl || '';
+          const win = viewerUrl ? window.open(viewerUrl, '_blank', 'noopener') : null;
+          if (viewerUrl && !win) {
+            showNotice(`环境「${name || id}」已启动，但浏览器拦截了弹窗：`, {
+              link: { href: viewerUrl, label: '点击打开云端画面' }
+            });
+          } else {
+            showNotice('');
+          }
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(e.message);
+        } finally {
+          launchingIds.delete(id);
+          renderProfiles();
+        }
+      }
+
+      async function stopProfile(id) {
+        if (!id) return;
+        try {
+          await api(`/api/profiles/${encodeURIComponent(id)}/stop`, { method: 'POST' });
+          await loadProfilesOnly();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function deleteProfile(id) {
+        if (!id) return;
+        if (!confirm('确认删除该环境？')) return;
+        try {
+          await api(`/api/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          await loadProfilesOnly();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function exportCookies(id) {
+        if (!id) return;
+        try {
+          const res = await api(`/api/profiles/${encodeURIComponent(id)}/cookies`);
+          const blob = new Blob([JSON.stringify(res.cookies, null, 2)], { type: 'application/json' });
+          const blobUrl = URL.createObjectURL(blob);
+          const a = document.createElement('a');
+          a.href = blobUrl;
+          a.download = `cookies-${String(id).replace(/[^a-zA-Z0-9._-]/g, '_')}.json`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      function openProfileModal(existing = null) {
+        const isEdit = Boolean(existing);
+        if (!isEdit && !canCreateProfile()) {
+          showAlert('当前账号没有新建环境的权限。');
+          return;
+        }
+        const perms = new Set(existing?.permissions || []);
+        const canEditFingerprint = state.isAdmin || !isEdit || perms.has('edit_fingerprint');
+        const canEditProxy = state.isAdmin || !isEdit || perms.has('edit_proxy');
+        const canChangeProject = state.isAdmin || !isEdit || (perms.has('delete_profile') && canCreateProfile());
+
+        if (!isEdit && !state.proxies.length) {
+          showAlert('服务器已禁用直连出口，请先在「代理池」添加至少一个代理后再新建环境。');
+          return;
+        }
+
+        const presetsList = state.presets.length
+          ? state.presets
+          : [{ presetId: 'win-desktop-i5-12400f-rtx3060-16g', deviceModel: 'Windows Desktop RTX 3060', os: 'Windows' }];
+        const hasCurrentPreset = existing?.persona_id && presetsList.some((pr) => (pr.presetId || pr.id) === existing.persona_id);
+        const presetItems = (!hasCurrentPreset && existing?.persona_id)
+          ? [{ presetId: existing.persona_id, deviceModel: existing.persona_id, os: '' }, ...presetsList]
+          : presetsList;
+        const presetOpts = presetItems
+          .map((pr) => {
+            const val = pr.presetId || pr.id;
+            const osLabel = pr.os ? ` (${esc(pr.os)})` : '';
+            return `<option value="${esc(val)}" ${existing?.persona_id === val ? 'selected' : ''}>${esc(pr.deviceModel || val)}${osLabel}</option>`;
+          }).join('');
+
+        const projList = isEdit ? state.projects : getCreatableProjects();
+        const projOpts = (state.isAdmin || isEdit ? '<option value="">未分组</option>' : '') +
+          projList.map((p) => `<option value="${esc(p.id)}" ${existing?.project_id === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
+
+        let proxyOpts = state.proxies.map((px) =>
+          `<option value="${esc(px.id)}" ${existing?.proxy_id === px.id ? 'selected' : ''}>${esc(px.name)} (${esc(px.kind)}://${esc(px.host)}:${esc(px.port)})</option>`
+        ).join('');
+        if (isEdit && existing?.proxy_id && !state.proxies.some((px) => px.id === existing.proxy_id)) {
+          const curProxyLabel = existing.proxy?.name || existing.proxy?.display || existing.proxy_id;
+          proxyOpts = `<option value="${esc(existing.proxy_id)}" selected>${esc(curProxyLabel)}</option>` + proxyOpts;
+        }
+        if (!proxyOpts) {
+          proxyOpts = '<option value="">无可用代理</option>';
+        }
+
+        openModal(`
+          <h3>${isEdit ? '编辑浏览器环境' : '新建云端浏览器环境'}</h3>
+          <div class="field"><label>环境名称</label><input id="mProfName" value="${esc(existing?.name || '')}" placeholder="例如：运营号-01" /></div>
+          <div class="grid-2">
+            <div class="field"><label>所属分组${canChangeProject ? '' : '（无变更权限）'}</label><select id="mProfProj" ${canChangeProject ? '' : 'disabled'}>${projOpts}</select></div>
+            <div class="field"><label>绑定代理（强制必填，禁用直连${canEditProxy ? '' : '，无更换权限'}）</label><select id="mProfProxy" ${canEditProxy ? '' : 'disabled'}>${proxyOpts}</select></div>
+          </div>
+          <div class="field"><label>硬件指纹预设${canEditFingerprint ? '' : '（无修改权限）'}</label><select id="mProfPreset" ${canEditFingerprint ? '' : 'disabled'}>${presetOpts}</select></div>
+          <div class="grid-2">
+            <div class="field"><label>关联账号邮箱（可选）</label><input id="mProfEmail" value="${esc(existing?.account_email || '')}" /></div>
+            <div class="field"><label>备注（可选）</label><input id="mProfNotes" value="${esc(existing?.notes || '')}" /></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">取消</button>
+            <button type="button" class="primary" id="mSaveProfBtn">保存</button>
+          </div>
+        `);
+
+        document.getElementById('mSaveProfBtn').onclick = async () => {
+          const payload = {
+            id: existing?.id,
+            name: document.getElementById('mProfName').value.trim() || '云端环境',
+            account_email: document.getElementById('mProfEmail').value.trim(),
+            notes: document.getElementById('mProfNotes').value.trim(),
+            allow_no_proxy: false
+          };
+          if (canChangeProject) {
+            payload.project_id = document.getElementById('mProfProj').value || null;
+          }
+          if (canEditProxy) {
+            payload.proxy_id = document.getElementById('mProfProxy').value;
+          }
+          if (canEditFingerprint) {
+            payload.persona_id = document.getElementById('mProfPreset').value;
+          }
+          try {
+            await api('/api/profiles', { method: 'POST', body: payload });
+            closeModal();
+            await loadProfilesOnly();
+          } catch (e) {
+            showAlert(e.message);
+          }
+        };
+      }
+
+      function editProfile(id) {
+        const p = state.profiles.find((x) => x.id === id);
+        if (p) openProfileModal(p);
+      }
+
+      async function deleteProject(id) {
+        if (!id) return;
+        if (!confirm('确认删除此分组？分组内环境将变为未分组。')) return;
+        try {
+          await api(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function checkProxy(id) {
+        if (!id) return;
+        try {
+          showNotice('正在检测代理出口...');
+          const r = await api(`/api/proxies/${encodeURIComponent(id)}/check`, { method: 'POST' });
+          showNotice(`代理检测完成：${JSON.stringify(r.result)}`);
+          await loadAll();
+        } catch (e) {
+          showNotice('');
+          showAlert(e.message);
+        }
+      }
+
+      async function deleteProxy(id) {
+        if (!id) return;
+        if (!confirm('确认删除此代理？')) return;
+        try {
+          await api(`/api/proxies/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      function parseProxyLineSmart(rawLine, defaultKind = 'socks5') {
+        const cleaned = String(rawLine || '').trim();
+        if (!cleaned || cleaned.startsWith('#') || cleaned.startsWith('//')) return null;
+
+        let kind = defaultKind || 'socks5';
+        let rest = cleaned;
+        let explicitScheme = false;
+
+        // Strip leading scheme: socks5://, socks5h://, socks://, http://, https://
+        const schemeMatch = rest.match(/^(socks5h?|socks|https?):\/\/(.+)$/i);
+        if (schemeMatch) {
+          explicitScheme = true;
+          const s = schemeMatch[1].toLowerCase();
+          kind = (s === 'socks' || s === 'socks5h') ? 'socks5' : s;
+          rest = schemeMatch[2].trim();
+        }
+        // Strip trailing slash / path if present on URL form
+        rest = rest.replace(/\/.*$/, '').trim();
+        if (!rest) return null;
+
+        const isValidPort = (v) => /^\d{1,5}$/.test(v) && Number(v) >= 1 && Number(v) <= 65535;
+        const looksLikeHost = (v) => {
+          if (!v) return false;
+          if (/^\[[0-9a-fA-F:]+\]$/.test(v)) return true;
+          if (/^(\d{1,3}\.){3}\d{1,3}$/.test(v)) return true;
+          return /^[a-zA-Z0-9-]+(\.[a-zA-Z0-9-]+)+$/.test(v);
+        };
+
+        let host = '';
+        let port = 0;
+        let username = '';
+        let password = '';
+
+        // Format A: user:pass@host:port OR host:port@user:pass (use LAST '@' so password with '@' still parses if user:pass@host:port)
+        if (rest.includes('@')) {
+          const atIdx = rest.lastIndexOf('@');
+          const left = rest.slice(0, atIdx);
+          const right = rest.slice(atIdx + 1);
+          const splitHostPort = (hp) => {
+            const m6 = hp.match(/^(\[[0-9a-fA-F:]+\]):(\d{1,5})$/);
+            if (m6) return { h: m6[1].slice(1, -1), p: Number(m6[2]) };
+            const ci = hp.lastIndexOf(':');
+            if (ci <= 0) return null;
+            const h = hp.slice(0, ci).trim();
+            const pStr = hp.slice(ci + 1).trim();
+            if (!looksLikeHost(h) || !isValidPort(pStr)) return null;
+            return { h, p: Number(pStr) };
+          };
+          const splitAuth = (auth) => {
+            const ci = auth.indexOf(':');
+            if (ci < 0) return { u: auth, pw: '' };
+            return { u: auth.slice(0, ci), pw: auth.slice(ci + 1) };
+          };
+          const rightHp = splitHostPort(right);
+          const leftHp = splitHostPort(left);
+          if (rightHp) {
+            host = rightHp.h;
+            port = rightHp.p;
+            const a = splitAuth(left);
+            username = a.u;
+            password = a.pw;
+          } else if (leftHp) {
+            host = leftHp.h;
+            port = leftHp.p;
+            const a = splitAuth(right);
+            username = a.u;
+            password = a.pw;
+          } else {
+            return null;
+          }
+        } else {
+          // Format B: separated by ':' or whitespace/tab/comma/semicolon/pipe
+          let parts = [];
+          if (/[\t,;|]/.test(rest)) {
+            parts = rest.split(/[\t,;|]+/).map((s) => s.trim()).filter(Boolean);
+          } else if (/\s+/.test(rest)) {
+            parts = rest.split(/\s+/).map((s) => s.trim()).filter(Boolean);
+          } else {
+            // Colon-delimited: host:port or host:port:user:pass or user:pass:host:port or [ipv6]:port:user:pass
+            const ipv6Prefix = rest.match(/^(\[[0-9a-fA-F:]+\]):(.*)$/);
+            if (ipv6Prefix) {
+              const tail = ipv6Prefix[2].split(':');
+              parts = [ipv6Prefix[1].slice(1, -1), ...tail];
+            } else {
+              parts = rest.split(':');
+            }
+          }
+
+          // Optional scheme token as first part (e.g. "socks5 1.2.3.4 1080 user pass")
+          if (parts.length >= 3 && /^(socks5h?|socks|https?)$/i.test(parts[0])) {
+            const s = parts.shift().toLowerCase();
+            kind = (s === 'socks' || s === 'socks5h') ? 'socks5' : s;
+            explicitScheme = true;
+          }
+
+          if (parts.length === 2 && looksLikeHost(parts[0]) && isValidPort(parts[1])) {
+            host = parts[0];
+            port = Number(parts[1]);
+          } else if (parts.length >= 4 && looksLikeHost(parts[0]) && isValidPort(parts[1])) {
+            // host:port:user:pass (password may itself contain ':')
+            host = parts[0];
+            port = Number(parts[1]);
+            username = parts[2];
+            password = parts.slice(3).join(':');
+          } else if (parts.length === 4 && looksLikeHost(parts[2]) && isValidPort(parts[3])) {
+            // user:pass:host:port
+            username = parts[0];
+            password = parts[1];
+            host = parts[2];
+            port = Number(parts[3]);
+          } else if (parts.length === 3 && looksLikeHost(parts[0]) && isValidPort(parts[1])) {
+            host = parts[0];
+            port = Number(parts[1]);
+            username = parts[2];
+          } else {
+            return null;
+          }
+        }
+
+        if (!host || !port || port < 1 || port > 65535) return null;
+        try { username = decodeURIComponent(username); } catch {}
+        try { password = decodeURIComponent(password); } catch {}
+        return {
+          kind,
+          explicitScheme,
+          host,
+          port,
+          username,
+          password,
+          name: `${host}:${port}`,
+          raw: cleaned
+        };
+      }
+
+      function parseProxyBatchText(text, defaultKind = 'socks5') {
+        const lines = String(text || '').split(/\r?\n/);
+        const parsed = [];
+        const invalid = [];
+        const seen = new Set();
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i].trim();
+          if (!line || line.startsWith('#') || line.startsWith('//')) continue;
+          const item = parseProxyLineSmart(line, defaultKind);
+          if (!item) {
+            invalid.push({ lineNo: i + 1, raw: line });
+            continue;
+          }
+          const dedupKey = `${item.kind}|${item.host}|${item.port}|${item.username}`;
+          if (seen.has(dedupKey)) continue;
+          seen.add(dedupKey);
+          parsed.push(item);
+        }
+        return { parsed, invalid };
+      }
+
+      function openBatchProxyModal() {
+        openModal(`
+          <h3>批量粘贴导入代理（自动识别多种格式）</h3>
+          <div class="field">
+            <label>支持一行一条，可混合粘贴：<span class="mono">ip:port:user:pass</span>、<span class="mono">socks5://user:pass@ip:port</span>、<span class="mono">http://user:pass@ip:port</span>、<span class="mono">user:pass@ip:port</span>、<span class="mono">ip:port</span> 等</label>
+            <textarea id="mBatchPxText" rows="8" spellcheck="false" placeholder="61.124.16.223:7205:28tQSpJpp4Uk:NWH77kdF5KP8&#10;socks5://7x3daZIkxigR:3DFrlLZXJsUd@133.169.1.194:6973" style="width:100%;background:#0d121b;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:9px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;resize:vertical;"></textarea>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label>无协议前缀时的默认协议</label>
+              <select id="mBatchPxKind">
+                <option value="socks5">socks5（推荐）</option>
+                <option value="http">http</option>
+                <option value="https">https</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>名称前缀（可选，留空自动用 IP:端口）</label>
+              <input id="mBatchPxPrefix" placeholder="例如：JP住宅" />
+            </div>
+          </div>
+          <div id="mBatchPxPreview" class="info-box" style="margin-bottom:8px;">粘贴代理文本后将实时自动识别条数与格式…</div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">取消</button>
+            <button type="button" class="primary" id="mImportBatchPxBtn" disabled>立即批量导入</button>
+          </div>
+        `);
+
+        const textEl = document.getElementById('mBatchPxText');
+        const kindEl = document.getElementById('mBatchPxKind');
+        const prefixEl = document.getElementById('mBatchPxPrefix');
+        const previewEl = document.getElementById('mBatchPxPreview');
+        const importBtn = document.getElementById('mImportBatchPxBtn');
+
+        const refreshPreview = () => {
+          const { parsed, invalid } = parseProxyBatchText(textEl.value, kindEl.value);
+          importBtn.disabled = parsed.length === 0;
+          importBtn.textContent = parsed.length > 0 ? `立即导入 ${parsed.length} 条代理` : '立即批量导入';
+          if (!textEl.value.trim()) {
+            previewEl.textContent = '粘贴代理文本后将实时自动识别条数与格式…';
+            return;
+          }
+          const sample = parsed.slice(0, 3).map((x) => `${x.kind}://${x.username ? x.username + ':***@' : ''}${x.host}:${x.port}`).join('  |  ');
+          previewEl.textContent = `已识别 ${parsed.length} 条有效代理${invalid.length ? `，忽略 ${invalid.length} 行无法识别` : ''}${sample ? ` — 示例：${sample}` : ''}`;
+        };
+
+        textEl.addEventListener('input', refreshPreview);
+        kindEl.addEventListener('change', refreshPreview);
+
+        importBtn.onclick = async () => {
+          const { parsed } = parseProxyBatchText(textEl.value, kindEl.value);
+          if (!parsed.length) return;
+          const prefix = prefixEl.value.trim();
+          const payload = parsed.map((item, idx) => ({
+            name: prefix ? `${prefix}-${String(idx + 1).padStart(2, '0')}` : item.name,
+            kind: item.kind,
+            host: item.host,
+            port: item.port,
+            username: item.username,
+            password: item.password,
+            raw: item.raw
+          }));
+          importBtn.disabled = true;
+          importBtn.textContent = '正在导入…';
+          try {
+            const res = await api('/api/proxies/batch', { method: 'POST', body: { proxies: payload } });
+            closeModal();
+            const failedNote = res.failedCount ? `，失败 ${res.failedCount} 条（${(res.failed || []).slice(0, 2).map((f) => f.error).join('；')}）` : '';
+            showNotice(`批量导入完成：成功添加 ${res.added} 条代理${failedNote}。`);
+            await loadAll();
+          } catch (e) {
+            importBtn.disabled = false;
+            importBtn.textContent = `立即导入 ${parsed.length} 条代理`;
+            showAlert(e.message);
+          }
+        };
+      }
+
+      function openNewProxyModal() {
+        openModal(`
+          <h3>添加代理（支持粘贴整行自动填充，或多行批量导入）</h3>
+          <div class="field">
+            <label>快速粘贴区（粘贴单条自动填表，粘贴多行自动批量导入）</label>
+            <textarea id="mPxQuickPaste" rows="3" spellcheck="false" placeholder="支持：61.124.16.223:7205:user:pass  或  socks5://user:pass@133.169.1.194:6973  或一次粘贴多行" style="width:100%;background:#0d121b;color:var(--text);border:1px solid var(--border);border-radius:7px;padding:8px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;resize:vertical;"></textarea>
+            <div id="mPxQuickHint" class="muted" style="font-size:11px;margin-top:4px;">粘贴后自动识别协议、主机、端口、账号与密码</div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>代理名称</label><input id="mPxName" placeholder="例如：美西住宅-01（留空自动命名）" /></div>
+            <div class="field"><label>协议</label><select id="mPxKind"><option value="socks5">socks5</option><option value="http">http</option><option value="https">https</option></select></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>主机 IP / 域名</label><input id="mPxHost" placeholder="1.2.3.4" /></div>
+            <div class="field"><label>端口</label><input id="mPxPort" type="number" placeholder="1080" /></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>代理用户名（可选）</label><input id="mPxUser" /></div>
+            <div class="field"><label>代理密码（可选）</label><input id="mPxPass" type="password" /></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">取消</button>
+            <button type="button" class="primary" id="mSavePxBtn">保存</button>
+          </div>
+        `);
+
+        const pasteEl = document.getElementById('mPxQuickPaste');
+        const hintEl = document.getElementById('mPxQuickHint');
+        const nameEl = document.getElementById('mPxName');
+        const kindEl = document.getElementById('mPxKind');
+        const hostEl = document.getElementById('mPxHost');
+        const portEl = document.getElementById('mPxPort');
+        const userEl = document.getElementById('mPxUser');
+        const passEl = document.getElementById('mPxPass');
+        const saveBtn = document.getElementById('mSavePxBtn');
+
+        let batchItems = [];
+        const syncQuickPaste = () => {
+          const raw = pasteEl.value;
+          const { parsed, invalid } = parseProxyBatchText(raw, kindEl.value);
+          if (parsed.length > 1) {
+            batchItems = parsed;
+            hintEl.textContent = `检测到 ${parsed.length} 条代理（点击下方按钮将一次性批量导入${invalid.length ? `，忽略 ${invalid.length} 行无效文本` : ''}）`;
+            saveBtn.textContent = `批量导入 ${parsed.length} 条代理`;
+            return;
+          }
+          batchItems = [];
+          saveBtn.textContent = '保存';
+          if (parsed.length === 1) {
+            const one = parsed[0];
+            if (one.explicitScheme) kindEl.value = one.kind;
+            hostEl.value = one.host;
+            portEl.value = String(one.port);
+            userEl.value = one.username;
+            passEl.value = one.password;
+            if (!nameEl.value.trim()) nameEl.value = one.name;
+            hintEl.textContent = `已自动识别：${kindEl.value}://${one.username ? one.username + ':***@' : ''}${one.host}:${one.port}`;
+          } else if (raw.trim()) {
+            hintEl.textContent = '未识别出有效代理格式，请检查端口或分隔符';
+          } else {
+            hintEl.textContent = '粘贴后自动识别协议、主机、端口、账号与密码';
+          }
+        };
+        pasteEl.addEventListener('input', syncQuickPaste);
+        kindEl.addEventListener('change', () => {
+          if (pasteEl.value.trim()) syncQuickPaste();
+        });
+
+        saveBtn.onclick = async () => {
+          try {
+            if (batchItems.length > 1) {
+              const prefix = nameEl.value.trim();
+              const payload = batchItems.map((item, idx) => ({
+                name: prefix ? `${prefix}-${String(idx + 1).padStart(2, '0')}` : item.name,
+                kind: item.explicitScheme ? item.kind : kindEl.value,
+                host: item.host,
+                port: item.port,
+                username: item.username,
+                password: item.password,
+                raw: item.raw
+              }));
+              const res = await api('/api/proxies/batch', { method: 'POST', body: { proxies: payload } });
+              closeModal();
+              showNotice(`批量导入完成：成功添加 ${res.added} 条代理${res.failedCount ? `，失败 ${res.failedCount} 条` : ''}。`);
+              await loadAll();
+              return;
+            }
+            const host = hostEl.value.trim();
+            const port = Number(portEl.value);
+            if (!host || !port) {
+              showAlert('请填写有效的主机与端口，或在上方粘贴代理行');
+              return;
+            }
+            await api('/api/proxies', {
+              method: 'POST',
+              body: {
+                name: nameEl.value.trim() || `${host}:${port}`,
+                kind: kindEl.value,
+                host,
+                port,
+                username: userEl.value.trim(),
+                password: passEl.value
+              }
+            });
+            closeModal();
+            await loadAll();
+          } catch (e) {
+            showAlert(e.message);
+          }
+        };
+      }
+
+      async function openNewUserModal() {
+        let gen;
+        try {
+          gen = await api('/api/admin/users/generate', { method: 'POST', body: { usernameLength: 12, passwordLength: 16 } });
+        } catch (e) {
+          showAlert(e.message);
+          return;
+        }
+        openModal(`
+          <h3>创建子用户（默认随机 12 位账号 + 16 位强密码）</h3>
+          <div class="grid-2">
+            <div class="field"><label>账号</label><input id="mUserAcc" class="mono" value="${esc(gen.username)}" /></div>
+            <div class="field"><label>密码</label><input id="mUserPwd" class="mono" value="${esc(gen.password)}" /></div>
+          </div>
+          <div class="grid-2">
+            <div class="field"><label>备注/姓名</label><input id="mUserNick" placeholder="例如：外包运营-张三" /></div>
+            <div class="field"><label>角色</label><select id="mUserRole"><option value="member">普通子用户 (member)</option><option value="manager">组长 (manager)</option><option value="admin">管理员 (admin)</option></select></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" id="mRegenUser">重新随机生成</button>
+            <button type="button" data-action="close-modal">取消</button>
+            <button type="button" class="primary" id="mCreateUserBtn">创建子用户</button>
+          </div>
+        `);
+        document.getElementById('mRegenUser').onclick = async () => {
+          try {
+            const g = await api('/api/admin/users/generate', { method: 'POST', body: { usernameLength: 12, passwordLength: 16 } });
+            document.getElementById('mUserAcc').value = g.username;
+            document.getElementById('mUserPwd').value = g.password;
+          } catch (e) {
+            showAlert(e.message);
+          }
+        };
+        document.getElementById('mCreateUserBtn').onclick = async () => {
+          try {
+            const r = await api('/api/admin/users', {
+              method: 'POST',
+              body: {
+                username: document.getElementById('mUserAcc').value.trim(),
+                password: document.getElementById('mUserPwd').value,
+                display_name: document.getElementById('mUserNick').value.trim(),
+                role: document.getElementById('mUserRole').value
+              }
+            });
+            closeModal();
+            showNotice('子用户已创建！请立即保存发给同事：', {
+              credentials: {
+                username: r.credentials?.username,
+                password: r.credentials?.password
+              }
+            });
+            await loadAll();
+          } catch (e) {
+            showAlert(e.message);
+          }
+        };
+      }
+
+      function applyPermTpl(key) {
+        const perms = new Set(state.roleTemplates?.[key]?.perms || ['view', 'launch']);
+        document.querySelectorAll('.g-perm-cb').forEach((cb) => {
+          cb.checked = cb.value === 'view' || perms.has(cb.value);
+        });
+      }
+
+      function openGrantsModal(userId) {
+        const u = state.users.find((x) => x.id === userId);
+        if (!u) return;
+        const projOpts = state.projects.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join('');
+        const tplBtns = Object.entries(state.roleTemplates || {}).map(([k, v]) =>
+          `<button type="button" class="sm" data-action="apply-perm-tpl" data-tpl="${esc(k)}">${esc(v.name)}</button>`
+        ).join('');
+        const existingList = (u.project_grants || []).map((g) => {
+          const pname = state.projects.find((p) => p.id === g.project_id)?.name || g.project_id;
+          const permLabelsText = (g.perms || []).map((k) => PERM_LABELS[k] || k).join('、');
+          return `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 8px;border:1px solid var(--border);border-radius:7px;margin-bottom:6px;">
+            <div><strong>${esc(pname)}</strong><div class="muted" style="font-size:11px;">${esc(permLabelsText)}</div></div>
+            <button type="button" class="danger sm" data-action="revoke-proj-grant" data-user-id="${esc(u.id)}" data-project-id="${esc(g.project_id)}">收回权限并踢断画面</button>
+          </div>`;
+        }).join('') || '<div class="muted" style="margin-bottom:10px;">暂无已授权分组</div>';
+
+        openModal(`
+          <h3>配置子用户权限：${esc(u.username)}</h3>
+          <div style="margin-bottom:12px;">${existingList}</div>
+          <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;" />
+          <div class="field"><label>选择要授权的分组</label><select id="gProjSel">${projOpts || '<option value="">请先创建分组</option>'}</select></div>
+          <div style="margin-bottom:8px;display:flex;gap:6px;flex-wrap:wrap;">${tplBtns}</div>
+          <div class="perms-grid">
+            ${Object.entries(PERM_LABELS).map(([k, label]) => `
+              <label><input type="checkbox" class="g-perm-cb" value="${esc(k)}" ${k === 'view' || k === 'launch' ? 'checked' : ''} ${k === 'view' ? 'disabled' : ''} /> ${esc(label)}</label>
+            `).join('')}
+          </div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">关闭</button>
+            <button type="button" class="primary" id="gSaveBtn">保存分组授权</button>
+          </div>
+        `);
+
+        document.getElementById('gSaveBtn').onclick = async () => {
+          const projectId = document.getElementById('gProjSel').value;
+          if (!projectId) { showAlert('请先创建一个分组'); return; }
+          const perms = ['view'];
+          document.querySelectorAll('.g-perm-cb').forEach((cb) => { if (cb.checked && cb.value !== 'view') perms.push(cb.value); });
+          try {
+            await api(`/api/admin/users/${encodeURIComponent(u.id)}/project-grants`, {
+              method: 'PUT',
+              body: { project_id: projectId, perms }
+            });
+            await loadAll();
+            openGrantsModal(u.id);
+          } catch (e) {
+            showAlert(e.message);
+          }
+        };
+      }
+
+      async function revokeProjGrant(userId, projectId) {
+        if (!userId || !projectId) return;
+        try {
+          const r = await api(`/api/admin/users/${encodeURIComponent(userId)}/project-grants/${encodeURIComponent(projectId)}`, { method: 'DELETE' });
+          showNotice(`已收回权限${r.terminatedStreams?.length ? `，并强制切断 ${r.terminatedStreams.length} 个正在运行的云端浏览器会话` : ''}。`);
+          await loadAll();
+          openGrantsModal(userId);
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function resetUserPassword(id, username) {
+        if (!id) return;
+        let g;
+        try {
+          g = await api('/api/admin/users/generate', { method: 'POST', body: { passwordLength: 16 } });
+        } catch (e) {
+          showAlert(e.message);
+          return;
+        }
+        if (!confirm(`确认重置 ${username} 的密码并立即踢下线？`)) return;
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: { password: g.password } });
+          showNotice(`已重置 ${username} 的密码并踢出旧会话：`, {
+            credentials: { username, password: g.password }
+          });
+          await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function toggleDisableUser(id, disabled) {
+        if (!id) return;
+        try {
+          const r = await api(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: { disabled } });
+          if (disabled) {
+            showNotice(`账号已禁用${r.terminatedStreams?.length ? `，已切断 ${r.terminatedStreams.length} 个运行中会话` : ''}。`);
+          }
+          await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function kickUser(id) {
+        if (!id) return;
+        try {
+          const r = await api(`/api/admin/users/${encodeURIComponent(id)}/kick`, { method: 'POST' });
+          showNotice(`已强制踢下线并切断 ${r.terminatedStreams?.length || 0} 个运行中云端浏览器会话。`);
+          await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function deleteUser(id, username) {
+        if (!id) return;
+        if (!confirm(`确认永久删除子用户 ${username} 并切断其全部会话？`)) return;
+        try {
+          await api(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      // Delegated click handler for all dynamic buttons (zero inline onclick)
+      document.addEventListener('click', (e) => {
+        const target = e.target;
+        if (!(target instanceof Element)) return;
+        const btn = target.closest('[data-action]');
+        if (!btn) return;
+        const action = btn.dataset.action;
+        switch (action) {
+          case 'close-modal':
+            closeModal();
+            break;
+          case 'launch-profile':
+            launchProfile(btn.dataset.id, btn.dataset.name);
+            break;
+          case 'stop-profile':
+            stopProfile(btn.dataset.id);
+            break;
+          case 'edit-profile':
+            editProfile(btn.dataset.id);
+            break;
+          case 'export-cookies':
+            exportCookies(btn.dataset.id);
+            break;
+          case 'delete-profile':
+            deleteProfile(btn.dataset.id);
+            break;
+          case 'delete-project':
+            deleteProject(btn.dataset.id);
+            break;
+          case 'check-proxy':
+            checkProxy(btn.dataset.id);
+            break;
+          case 'delete-proxy':
+            deleteProxy(btn.dataset.id);
+            break;
+          case 'open-grants':
+            openGrantsModal(btn.dataset.userId);
+            break;
+          case 'reset-user-pw':
+            resetUserPassword(btn.dataset.userId, btn.dataset.username);
+            break;
+          case 'toggle-disable-user':
+            toggleDisableUser(btn.dataset.userId, btn.dataset.disabled === 'true');
+            break;
+          case 'kick-user':
+            kickUser(btn.dataset.userId);
+            break;
+          case 'delete-user':
+            deleteUser(btn.dataset.userId, btn.dataset.username);
+            break;
+          case 'apply-perm-tpl':
+            applyPermTpl(btn.dataset.tpl);
+            break;
+          case 'revoke-proj-grant':
+            revokeProjGrant(btn.dataset.userId, btn.dataset.projectId);
+            break;
+          case 'rollback-backup':
+            rollbackBackup(btn.dataset.backup);
+            break;
+          default:
+            break;
+        }
+      });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !document.getElementById('modalRoot').classList.contains('hidden')) {
+          closeModal();
+        }
+      });
+
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'visible' && state.me && state.tab === 'profiles') {
+          if (Date.now() - lastProfilesLoadedAt >= 10000) {
+            loadProfilesOnly().catch(() => {});
+          }
+        }
+      });
+
+      // Event wiring
+      document.getElementById('loginForm').onsubmit = async (e) => {
+        e.preventDefault();
+        const errEl = document.getElementById('loginError');
+        errEl.classList.add('hidden');
+        try {
+          await api('/api/auth/login', {
+            method: 'POST',
+            body: {
+              username: document.getElementById('loginUser').value.trim(),
+              password: document.getElementById('loginPass').value
+            }
+          });
+          document.getElementById('loginPass').value = '';
+          await bootSession();
+        } catch (err) {
+          errEl.textContent = err.message;
+          errEl.classList.remove('hidden');
+        }
+      };
+
+      document.getElementById('btnLogout').onclick = async () => {
+        await api('/api/auth/logout', { method: 'POST' }).catch(() => {});
+        showLogin();
+      };
+
+      document.getElementById('btnChangePw').onclick = () => {
+        openModal(`
+          <h3>修改当前账号密码</h3>
+          <div class="field"><label>原密码</label><input id="cpOld" type="password" /></div>
+          <div class="field"><label>新密码（至少 8 位）</label><input id="cpNew" type="password" /></div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">取消</button>
+            <button type="button" class="primary" id="cpSave">确认修改</button>
+          </div>
+        `);
+        document.getElementById('cpSave').onclick = async () => {
+          try {
+            await api('/api/auth/change-password', {
+              method: 'POST',
+              body: {
+                currentPassword: document.getElementById('cpOld').value,
+                newPassword: document.getElementById('cpNew').value
+              }
+            });
+            closeModal();
+            showNotice('密码修改成功，旧设备会话已失效。');
+          } catch (e) {
+            showAlert(e.message);
+          }
+        };
+      };
+
+      document.querySelectorAll('.nav-item').forEach((btn) => {
+        btn.onclick = () => {
+          setActiveTab(btn.dataset.tab);
+        };
+      });
+
+      document.getElementById('filterProject').onchange = () => renderProfiles();
+      document.getElementById('btnRefreshProfiles').onclick = () => loadProfilesOnly().catch((e) => showAlert(e.message));
+      document.getElementById('btnNewProfile').onclick = () => openProfileModal(null);
+      document.getElementById('btnNewProxy').onclick = () => openNewProxyModal();
+      document.getElementById('btnBatchProxy').onclick = () => openBatchProxyModal();
+      document.getElementById('btnNewUser').onclick = () => openNewUserModal();
+      document.getElementById('btnRefreshAudit').onclick = () => loadAuditOnly().catch((e) => showAlert(e.message));
+      document.getElementById('btnRefreshUpdateStatus').onclick = () => loadUpdateStatus().catch((e) => showAlert(e.message));
+      document.getElementById('btnUploadUpdate').onclick = () => uploadTarballUpdate();
+      document.getElementById('btnCheckUpstream').onclick = () => checkUpstreamUpdates();
+      document.getElementById('btnGitPullUpdate').onclick = () => applyGitPullUpdate();
+      document.getElementById('btnCopyCliCmd').onclick = async () => {
+        const text = document.getElementById('updCliSnippet')?.textContent || '';
+        if (!text) return;
+        try {
+          await navigator.clipboard.writeText(text);
+          showNotice('CLI 发版命令已复制到剪贴板。');
+        } catch {
+          showAlert('复制失败，请手动选中命令复制');
+        }
+      };
+      document.getElementById('btnAddProject').onclick = async () => {
+        const name = document.getElementById('newProjName').value.trim();
+        if (!name) return;
+        try {
+          await api('/api/projects', { method: 'POST', body: { name } });
+          document.getElementById('newProjName').value = '';
+          await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      };
+
+      async function bootSession() {
+        try {
+          const me = await api('/api/auth/me');
+          state.me = me.user;
+          state.isAdmin = Boolean(me.isAdmin);
+          state.roleTemplates = me.roleTemplates || {};
+          state.projectGrants = Array.isArray(me.projectGrants) ? me.projectGrants : [];
+          state.profileGrants = Array.isArray(me.profileGrants) ? me.profileGrants : [];
+          showApp();
+          await loadAll();
+        } catch {
+          showLogin();
+        }
+      }
+
+      bootSession();
+    })();
+  </script>
+</body>
+</html>
