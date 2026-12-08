@@ -7372,32 +7372,58 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 // Always keep Tab 1 (`start.html` IP + fingerprint dashboard) active in the foreground on open
                 await startTab.bringToFront().catch(() => {});
 
-                // Restore extra tabs asynchronously in the background inside Window 0 (browser.tabs.loadDivertedInBackground=true)
-                // so RPC `launch` returns immediately as soon as Tab 1 (`start.html`) is visible!
+                // Restore extra tabs asynchronously in the background INSIDE Window 0
+                // (browser.link.open_newwindow=3 + browser.tabs.loadDivertedInBackground=true).
+                // IMPORTANT: In Playwright Firefox/Camoufox, `pwContext.newPage()` ALWAYS spawns a
+                // second top-level OS window instead of a tab in Window 0! Only open extra tabs via
+                // a trusted click on our own local `start.html` while startTab is STILL on startPageUrl.
                 const extraUrls = targetUrls
-                    .filter((u) => u && u !== startPageUrl && !alreadyOpenUrls.has(u));
+                    .filter((u) => u && /^https?:\/\//i.test(u) && u !== startPageUrl && !alreadyOpenUrls.has(u));
                 if (extraUrls.length > 0) {
                     pendingRestoreUrls = [...extraUrls];
                     void (async () => {
+                        const isStillOnStartPage = () => {
+                            try {
+                                const cur = String(startTab.url() || '').trim();
+                                return cur === startPageUrl || cur.startsWith(`${startPageUrl}#`) || cur.startsWith(`${startPageUrl}?`);
+                            } catch {
+                                return false;
+                            }
+                        };
                         try {
                             for (const extraUrl of extraUrls) {
                                 if (session.closing || activeLocalProcesses.get(profile.id) !== session) break;
+                                if (!isStillOnStartPage()) break;
                                 try {
-                                    // Never inject `<a data-open-tab="1">` DOM anchors into startTab (which may have
-                                    // already navigated to a destination website); open restored tabs via pwContext.newPage().
-                                    const restoredPage = await pwContext.newPage();
-                                    await restoredPage.goto(extraUrl, { waitUntil: 'domcontentloaded', timeout: 20000 }).catch(() => {});
+                                    const popupPromise = pwContext.waitForEvent('page', { timeout: 2500 }).catch(() => null);
+                                    await startTab.evaluate((href) => {
+                                        let el = document.getElementById('cfx-restore-tab-anchor');
+                                        if (!el) {
+                                            el = document.createElement('a');
+                                            el.id = 'cfx-restore-tab-anchor';
+                                            el.target = '_blank';
+                                            el.rel = 'noopener noreferrer';
+                                            el.style.cssText = 'position:fixed;left:0;top:0;width:2px;height:2px;opacity:0;z-index:2147483647;pointer-events:auto;';
+                                            document.body?.appendChild(el);
+                                        }
+                                        el.href = href;
+                                    }, extraUrl);
+                                    if (!isStillOnStartPage()) break;
+                                    await startTab.click('#cfx-restore-tab-anchor', { force: true, noWaitAfter: true, timeout: 2500 });
+                                    await popupPromise;
                                 } catch {
-                                    // non-fatal single tab restore failure
+                                    // non-fatal single tab restore failure; never fall back to pwContext.newPage() (spawns extra window)
                                 } finally {
                                     pendingRestoreUrls = pendingRestoreUrls.filter((u) => u !== extraUrl);
                                 }
                             }
+                            if (isStillOnStartPage()) {
+                                await startTab.evaluate(() => {
+                                    document.getElementById('cfx-restore-tab-anchor')?.remove();
+                                }).catch(() => {});
+                            }
                             if (!session.closing && activeLocalProcesses.get(profile.id) === session) {
-                                const curUrl = (() => {
-                                    try { return String(startTab.url() || '').trim(); } catch { return ''; }
-                                })();
-                                if (curUrl === startPageUrl) {
+                                if (isStillOnStartPage()) {
                                     await startTab.bringToFront().catch(() => {});
                                 }
                             }
@@ -7731,7 +7757,7 @@ function getLocalCloudSyncManager() {
 
 function notifyLocalProfileSessionEnded(profileId) {
     if (CLOUD_MODE || !_localCloudSync || bridgeShutdownPromise) return;
-    void _localCloudSync.handleProfileSessionEnded(profileId).catch((err) => {
+    void _localCloudSync.handleProfileSessionEnded(profileId, { asyncUpload: true }).catch((err) => {
         console.warn(`[local-cloud-sync] Auto sync on close failed for ${profileId}: ${err?.message || err}`);
     });
 }
@@ -13719,7 +13745,8 @@ if res.returncode != 0:
                 resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: true }),
                 isProfileRunning: isProfileRunningForSync,
                 ...(params?.archiveCodec ? { archiveCodec: params.archiveCodec } : {}),
-                ...(params?.clientContentDigest ? { clientContentDigest: params.clientContentDigest } : {})
+                ...(params?.clientContentDigest ? { clientContentDigest: params.clientContentDigest } : {}),
+                ...(params?.metadataOnly ? { metadataOnly: true } : {})
             });
         }
 
@@ -13774,6 +13801,30 @@ if res.returncode != 0:
             return getLocalCloudSyncManager().setPrefs({
                 autoSyncOnClose: params?.autoSyncOnClose
             });
+        }
+
+        case 'cloud_local_pull': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持下载到本地。', 'cloud_mode_forbidden');
+            }
+            const profileId = String(params?.profileId || '').trim();
+            if (!profileId) {
+                throw new RpcError(400, '请提供有效的 profileId。', 'missing_profile_id');
+            }
+            const manager = getLocalCloudSyncManager();
+            const pullResult = await manager.pullAndPrepareProfile({
+                profileId,
+                profileName: String(params?.profileName || '').trim(),
+                acquireLease: false,
+                forceStopCloud: Boolean(params?.forceStopCloud),
+                forceDiscardLocal: Boolean(params?.forceDiscardLocal)
+            });
+            return {
+                ok: true,
+                profileId: pullResult.profileId || profileId,
+                profileName: pullResult.profileName || String(params?.profileName || '').trim() || profileId,
+                pull: pullResult
+            };
         }
 
         case 'cloud_local_launch': {
@@ -13845,7 +13896,7 @@ if res.returncode != 0:
                         } catch {}
                         throw new RpcError(
                             502,
-                            `本机无法直连环境绑定的代理 ${linkedProxy.host}:${linkedProxy.port}（${errDetail}），继续打开将导致浏览器无网络。请检查本机网络/VPN、在控制台更换可用代理，或改用「☁️ 云端打开」走服务器出口。`,
+                            `本机无法直连环境绑定的代理 ${linkedProxy.host}:${linkedProxy.port}（${errDetail}），继续打开将导致浏览器无网络。请检查本机网络/VPN 或联系管理员更换可用代理。`,
                             'proxy_unreachable_local'
                         );
                     }
@@ -13875,7 +13926,8 @@ if res.returncode != 0:
                     serverUrl: pullResult.serverUrl,
                     accountUser: pullResult.accountUser || '',
                     leaseToken: pullResult.leaseToken || '',
-                    baseArchiveSha256: pullResult.baseArchiveSha256 || ''
+                    baseArchiveSha256: pullResult.baseArchiveSha256 || '',
+                    reusedLocalPending: Boolean(pullResult.reusedLocalPending)
                 });
                 return {
                     ok: true,
@@ -13886,10 +13938,14 @@ if res.returncode != 0:
                     pull: pullResult
                 };
             } catch (launchErr) {
-                await manager.releaseCloudLease(profileId, {
-                    leaseToken: pullResult.leaseToken,
-                    serverUrl: pullResult.serverUrl
-                }).catch(() => {});
+                if (pullResult.reusedLocalPending) {
+                    manager.resumePendingSync?.(profileId);
+                } else {
+                    await manager.releaseCloudLease(profileId, {
+                        leaseToken: pullResult.leaseToken,
+                        serverUrl: pullResult.serverUrl
+                    }).catch(() => {});
+                }
                 throw launchErr;
             }
         }
@@ -13917,7 +13973,8 @@ if res.returncode != 0:
             const shouldSync = params?.sync !== false;
             const syncResult = await manager.handleProfileSessionEnded(profileId, {
                 skipAutoSync: !shouldSync,
-                forceSync: shouldSync
+                forceSync: shouldSync,
+                asyncUpload: params?.async !== false
             });
             return {
                 ok: true,

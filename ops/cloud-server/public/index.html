@@ -2461,21 +2461,26 @@
           const pendingItem = (state.localSync?.pendingQueue || []).find((q) => q && q.profileId === p.id) || null;
           const isManualSyncable = (state.localSync?.manualSyncableIds || []).includes(p.id);
           const lastPush = (state.localSync?.recentSyncs || []).find((r) => r && r.profileId === p.id && r.direction === 'push') || null;
-          const isLocalBusy = localBusyIds.has(p.id) || Boolean(inFlightOp);
-          const isProfileBusy = isLaunching || isLocalBusy;
+          const isLocalPulling = inFlightOp?.phase === 'pulling';
+          const isLocalPushing = inFlightOp?.phase === 'pushing';
+          const isLocalLaunchBlocked = localBusyIds.has(p.id) || isLocalPulling;
+          const isProfileBusy = isLaunching || localBusyIds.has(p.id) || isLocalPulling;
 
           let statusHtml = `<span class="pill">已停止</span>`;
-          if (inFlightOp?.phase === 'pulling') {
+          if (isLocalPulling) {
             statusHtml = `<span class="pill warn">⬇ Zstd 压缩拉取中…</span>`;
-          } else if (inFlightOp?.phase === 'pushing') {
-            statusHtml = `<span class="pill warn">⬆ Zstd 压缩同步中…</span>`;
+          } else if (isLocalPushing) {
+            statusHtml = `<span class="pill warn">⬆ 后台异步上传中…</span><div class="muted" style="font-size:11px;margin-top:2px;">不阻塞操作，可直接二次打开</div>`;
           } else if (isRunningLocallyHere) {
             const leaseWarn = activeLocalSession?.leaseLost
               ? `<div class="muted" style="font-size:11px;margin-top:2px;color:#fca5a5;">⚠ 云端占用已失效（${esc(activeLocalSession.leaseLostReason || '请核对登录或重新同步')}）</div>`
-              : `<div class="muted" style="font-size:11px;margin-top:2px;">${state.localSync?.autoSyncOnClose !== false ? '关闭后自动压缩同步云端' : '已关闭自动同步（关闭后可手动同步）'}</div>`;
+              : `<div class="muted" style="font-size:11px;margin-top:2px;">${state.localSync?.autoSyncOnClose !== false ? '关闭后后台异步压缩同步（不阻塞二次打开）' : '已关闭自动同步（关闭后可手动同步）'}</div>`;
             statusHtml = `<span class="pill ok">⚡ 本地运行中</span>${leaseWarn}`;
           } else if (pendingItem) {
-            statusHtml = `<span class="pill danger" title="${esc(pendingItem.lastError || '')}">⚠ 待同步云端</span><div class="muted" style="font-size:11px;margin-top:2px;">${esc((pendingItem.lastError || '上传失败，等待重试').slice(0, 36))}</div>`;
+            const isDeferred = Boolean(pendingItem.deferred || pendingItem.serverBusy);
+            const pillCls = isDeferred ? 'warn' : 'danger';
+            const pillTxt = isDeferred ? '⏳ 后台待上传' : '⚠ 待同步云端';
+            statusHtml = `<span class="pill ${pillCls}" title="${esc(pendingItem.lastError || '')}">${pillTxt}</span><div class="muted" style="font-size:11px;margin-top:2px;">${esc((pendingItem.lastError || '等待后台自动上传，可直接打开').slice(0, 40))}</div>`;
           } else if (cs?.active) {
             statusHtml = `<span class="pill ok">云端运行中 · ${esc(cs.username)} (${esc(cs.viewers)}观看)</span>`;
           } else if (ls?.active) {
@@ -2493,12 +2498,13 @@
             ? `<span class="mono">${esc(p.proxy.name || p.proxy.display)}</span><div class="muted" style="font-size:11px;">${esc(p.proxy.country || '')} ${esc(p.proxy.last_ip || '')}</div>`
             : `<span class="pill danger">未绑定代理（禁止启动）</span>`;
           const canLaunch = perms.has('launch') && Boolean(p.proxy_id);
+          const canShowCloudLaunch = Boolean(state.isAdmin);
           const canStop = cs?.active && (state.isAdmin || cs.user_id === state.me?.id);
           const canReleaseLease = ls?.active && !isRunningLocallyHere && (state.isAdmin || ls.user_id === state.me?.id);
           const launchLabel = isLaunching ? '启动中...' : (cs?.active ? '接入画面' : (localReady ? '☁️ 云端打开' : '打开云端浏览器'));
-          const localLaunchLabel = inFlightOp?.phase === 'pulling'
+          const localLaunchLabel = isLocalPulling
             ? '拉取中…'
-            : (inFlightOp?.phase === 'pushing' ? '同步中…' : (localBusyIds.has(p.id) ? '启动中…' : '⚡ 本地打开'));
+            : (localBusyIds.has(p.id) ? '启动中…' : '⚡ 本地打开');
           return `<tr>
             <td>
               <strong>#${esc(p.serial_number || '')} ${esc(p.name)}</strong>
@@ -2508,11 +2514,12 @@
             <td>${proxyHtml}</td>
             <td>${statusHtml}</td>
             <td class="actions">
-              ${localReady && canLaunch && !isRunningLocallyHere ? `<button type="button" class="primary sm" data-action="launch-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>${esc(localLaunchLabel)}</button>` : ''}
+              ${localReady && canLaunch && !isRunningLocallyHere ? `<button type="button" class="primary sm" data-action="launch-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLocalLaunchBlocked ? 'disabled' : ''}>${esc(localLaunchLabel)}</button>` : ''}
               ${localReady && isRunningLocallyHere ? `<button type="button" class="danger sm" data-action="stop-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>关闭并同步</button>` : ''}
-              ${localReady && pendingItem && !isRunningLocallyHere ? `<button type="button" class="primary sm" data-action="sync-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>⬆ 重试同步</button>` : ''}
+              ${localReady && pendingItem && !isRunningLocallyHere && !isLocalPushing ? `<button type="button" class="sm" data-action="sync-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>⬆ 立即同步</button>` : ''}
               ${localReady && !pendingItem && isManualSyncable && !isRunningLocallyHere ? `<button type="button" class="primary sm" data-action="sync-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>⬆ 同步到云端</button>` : ''}
-              ${canLaunch && !isRunningLocallyHere ? `<button type="button" class="${localReady ? 'sm' : 'primary sm'}" data-action="launch-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>${esc(launchLabel)}</button>` : ''}
+              ${canShowCloudLaunch && localReady && !isRunningLocallyHere ? `<button type="button" class="sm" data-action="pull-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLocalLaunchBlocked ? 'disabled' : ''}>⬇ 同步到本地</button>` : ''}
+              ${canShowCloudLaunch && canLaunch && !isRunningLocallyHere ? `<button type="button" class="${localReady ? 'sm' : 'primary sm'}" data-action="launch-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>${esc(launchLabel)}</button>` : ''}
               ${canStop ? `<button type="button" class="danger sm" data-action="stop-profile" data-id="${esc(p.id)}">关闭云端</button>` : ''}
               ${canReleaseLease ? `<button type="button" class="sm" data-action="release-local-lease" data-id="${esc(p.id)}" ${leaseReleaseInFlight.has(p.id) ? 'disabled' : ''}>释放占用</button>` : ''}
               ${perms.has('edit_profile') ? `<button type="button" class="sm" data-action="edit-profile" data-id="${esc(p.id)}">编辑</button>` : ''}
@@ -2650,14 +2657,17 @@
         if (inFlight.length > 0) {
           const first = inFlight[0];
           badge.className = 'pill warn';
-          badge.textContent = first.phase === 'pulling' ? '⬇ 压缩拉取中…' : '⬆ Zstd 压缩同步中…';
+          badge.textContent = first.phase === 'pulling' ? '⬇ 压缩拉取中…' : '⬆ 后台异步上传中…';
           summary.textContent = first.phase === 'pulling'
             ? `正在拉取「${first.profileName || first.profileId}」并准备本地启动…`
-            : `正在 Zstd-LDM 压缩上传「${first.profileName || first.profileId}」到云端…`;
+            : `正在后台 Zstd-LDM 异步上传「${first.profileName || first.profileId}」到云端（不影响随时二次打开）…`;
         } else if (pending.length > 0) {
-          badge.className = 'pill danger';
-          badge.textContent = `⚠ ${pending.length} 个环境待同步`;
-          summary.textContent = `有 ${pending.length} 个本地环境尚未完成云端上传（${pending[0].lastError || '可点击右侧立即同步'}）`;
+          const allDeferred = pending.every((x) => x && (x.deferred || x.serverBusy));
+          badge.className = allDeferred ? 'pill warn' : 'danger';
+          badge.textContent = allDeferred ? `⏳ ${pending.length} 个后台待上传` : `⚠ ${pending.length} 个环境待同步`;
+          summary.textContent = allDeferred
+            ? `有 ${pending.length} 个环境将在服务器空闲时自动异步上传，随时可直接二次打开（${pending[0].lastError || '自动错峰调度中'}）`
+            : `有 ${pending.length} 个本地环境尚未完成云端上传（${pending[0].lastError || '可点击右侧立即同步'}）`;
         } else if (activeCount > 0) {
           badge.className = 'pill ok';
           badge.textContent = `⚡ 本地运行中 (${activeCount})`;
@@ -2759,6 +2769,38 @@
         }
       }
 
+      async function pullLocalProfileOnly(id, name) {
+        if (!id || localBusyIds.has(id) || launchingIds.has(id)) return;
+        localBusyIds.add(id);
+        renderProfiles();
+        try {
+          showNotice(`正在将云端环境「${name || id}」Zstd 压缩下载并同步到本地…`);
+          const res = await callDesktopRpc('cloud_local_pull', {
+            profileId: id,
+            profileName: name || ''
+          });
+          const pull = res?.pull;
+          if (pull?.reusedLocalPending) {
+            showNotice(`✓ 本地已保留「${res?.profileName || name || id}」最新改动，并已刷新云端代理/配置元数据。`);
+          } else if (pull?.cacheHit) {
+            showNotice(`✅ 本地环境「${res?.profileName || name || id}」已是最新（0 字节缓存命中）。`);
+          } else if (pull) {
+            const pct = pull.savedPct > 0 ? `，省 ${pull.savedPct}%` : '';
+            showNotice(`✅ 已将云端环境「${res?.profileName || name || id}」下载同步到本地（${formatSyncBytes(pull.wireBytes || pull.compressedBytes)}${pct}）。`);
+          } else {
+            showNotice(`✅ 已同步「${name || id}」到本地。`);
+          }
+          await refreshLocalSyncStatus();
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(e.message || '下载同步到本地失败');
+        } finally {
+          localBusyIds.delete(id);
+          renderProfiles();
+        }
+      }
+
       async function launchLocalProfile(id, name) {
         if (!id || localBusyIds.has(id) || launchingIds.has(id)) return;
         localBusyIds.add(id);
@@ -2772,13 +2814,15 @@
           const pull = res?.pull;
           if (res?.alreadyRunning) {
             showNotice(`环境「${name || id}」已在本地运行中。`);
+          } else if (pull?.reusedLocalPending) {
+            showNotice(`⚡ 已直接复用本地最新数据秒开「${res?.profileName || name || id}」（无需等待上次上传），关闭后后台将继续按服务器负载自动异步上传。`);
           } else if (pull?.cacheHit) {
-            showNotice(`⚡ 已秒开本地环境「${res?.profileName || name || id}」（命中本地缓存，未下载归档），关闭浏览器后将自动压缩同步到云端。`);
+            showNotice(`⚡ 已秒开本地环境「${res?.profileName || name || id}」（命中本地缓存，未下载归档），关闭浏览器后将后台异步压缩同步到云端。`);
           } else if (pull) {
             const pct = pull.savedPct > 0 ? `，省 ${pull.savedPct}%` : '';
-            showNotice(`⚡ 本地环境「${res?.profileName || name || id}」已打开（拉取 ${formatSyncBytes(pull.wireBytes || pull.compressedBytes)}${pct}），关闭浏览器后将自动压缩同步到云端。`);
+            showNotice(`⚡ 本地环境「${res?.profileName || name || id}」已打开（拉取 ${formatSyncBytes(pull.wireBytes || pull.compressedBytes)}${pct}），关闭浏览器后将后台异步压缩同步到云端。`);
           } else {
-            showNotice(`⚡ 本地环境「${name || id}」已打开，关闭浏览器后将自动压缩同步到云端。`);
+            showNotice(`⚡ 本地环境「${name || id}」已打开，关闭浏览器后将后台异步压缩同步到云端。`);
           }
           await refreshLocalSyncStatus();
           await loadProfilesOnly();
@@ -2796,10 +2840,12 @@
         localBusyIds.add(id);
         renderProfiles();
         try {
-          showNotice(`正在关闭本地浏览器「${name || id}」并自动 Zstd 压缩同步到云端…`);
-          const res = await callDesktopRpc('cloud_local_stop', { profileId: id, sync: true });
+          showNotice(`正在关闭本地浏览器「${name || id}」…`);
+          const res = await callDesktopRpc('cloud_local_stop', { profileId: id, sync: true, async: true });
           const sync = res?.sync;
-          if (sync?.unchanged) {
+          if (sync?.queuedAsync) {
+            showNotice(`✓ 环境「${name || id}」已关闭，已交由后台按服务器网络状态异步压缩上传，随时可直接二次打开。`);
+          } else if (sync?.unchanged) {
             showNotice(`✓ 环境「${name || id}」已关闭（无变更，已释放云端占用）。`);
           } else if (sync?.ok && !sync?.skippedAutoSync) {
             const pct = sync.savedPct > 0 ? `，省 ${sync.savedPct}%` : '';
@@ -3978,6 +4024,9 @@
             break;
           case 'launch-local-profile':
             launchLocalProfile(btn.dataset.id, btn.dataset.name);
+            break;
+          case 'pull-local-profile':
+            pullLocalProfileOnly(btn.dataset.id, btn.dataset.name);
             break;
           case 'stop-local-profile':
             stopLocalProfile(btn.dataset.id, btn.dataset.name);

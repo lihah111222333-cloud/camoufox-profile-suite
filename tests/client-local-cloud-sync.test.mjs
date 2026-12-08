@@ -133,7 +133,8 @@ async function createTestCloudStack(tmpDir) {
                     resolveProfileDir: resolveServerProfileDir,
                     isProfileRunning: (id) => activeStreams.has(id),
                     archiveCodec: 'tar.zst',
-                    ...(params.clientContentDigest ? { clientContentDigest: params.clientContentDigest } : {})
+                    ...(params.clientContentDigest ? { clientContentDigest: params.clientContentDigest } : {}),
+                    ...(params.metadataOnly ? { metadataOnly: true } : {})
                 });
             }
             if (method === 'import_profile_sync_bundle') {
@@ -405,11 +406,18 @@ test('sub-account local pull -> browser edit -> auto Zstd compressed push preser
         currentCookie = op1.cookie;
         const mgrReloaded = buildManager();
         assert.equal(mgrReloaded.getStatus().pendingQueue.length, 1);
-        // Pulling while local edits are pending MUST fail with 409 pending_local_changes instead of clobbering edits!
-        await assert.rejects(
-            () => mgrReloaded.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' }),
-            (err) => err?.status === 409 && err?.code === 'pending_local_changes'
+        // Pulling while local edits are pending MUST allow immediate reopen via metadataOnly
+        // while preserving local edits untouched (never clobbering with old cloud archive)!
+        const reopenRes = await mgrReloaded.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        assert.equal(reopenRes.ok, true);
+        assert.equal(reopenRes.reusedLocalPending, true);
+        assert.equal(reopenRes.cacheHit, true);
+        assert.equal(reopenRes.compressedBytes, 0);
+        const localStillIntact = fs.readFileSync(
+            path.join(clientProfilesRoot, 'prof-reg-01', 'cookies.sqlite'),
+            'utf8'
         );
+        assert.ok(localStillIntact.startsWith('POST-EXPIRE-SESSION-COOKIE='), 'Reopening with pending local changes must preserve local files');
         const retryRes = await mgrReloaded.retryPendingQueue();
         assert.equal(retryRes.ok, true);
         assert.equal(retryRes.remaining, 0);
@@ -630,7 +638,7 @@ test('sync security hardening: CFXS frame validation, RBAC secret/proxy guards, 
 
         // Stale Unix symlink `lock` pointing to a dead PID MUST NOT block sync!
         const unixLockLink = path.join(localDir, 'lock');
-        fs.symlinkSync('127.0.1.1:+999999', unixLockLink);
+        fs.symlinkSync('127.0.1.1:+2147483000', unixLockLink);
         assert.equal(
             await hasFirefoxProfileLockAsync(localDir),
             false,
@@ -818,6 +826,166 @@ test('v1.1.16 telemetry fixes: content-digest 0-byte cache hit after push, dataO
         const storage = ensureProfileStorage('camoufox-bare-01', testProfilesDir);
         assert.ok(storage && storage.trafficDir, 'Expected ensureProfileStorage to succeed without ENOENT');
         assert.ok(fs.existsSync(path.join(bareProfileDir, 'profile.json')), 'Expected profile.json to be created');
+    } finally {
+        await stack.gw.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('v1.1.18 non-blocking reopen, server load-aware async upload, cross-device conflict guard, and admin-only cloud UI', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-v1118-'));
+    const stack = await createTestCloudStack(tmpDir);
+    try {
+        const op = await stack.createSubUser('op_async', 'OpAsync!123', ['view', 'launch']);
+        const clientStateDir = path.join(tmpDir, 'client-state');
+        const clientProfilesRoot = path.join(tmpDir, 'client-profiles');
+        let clientStudioState = { profiles: [], projects: [], proxies: [] };
+
+        // 1. Verify GET /api/sync/load returns live server load snapshot
+        const loadRes = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/sync/load',
+            method: 'GET',
+            cookie: op.cookie
+        });
+        assert.equal(loadRes.status, 200);
+        assert.equal(loadRes.json?.ok, true);
+        assert.equal(loadRes.json?.level, 'idle');
+        assert.equal(loadRes.json?.busy, false);
+
+        // 2. Simulate busy vpn1 server -> async close queues without blocking, and immediate reopen succeeds!
+        let simulatedBusy = true;
+        const mgr = createLocalCloudSyncManager({
+            stateDir: clientStateDir,
+            getCloudConfig: () => ({ serverUrl: stack.serverUrl, tlsFingerprintSha256: '', knockToken: '' }),
+            getSessionCookie: () => op.cookie,
+            loadStudioState: () => clientStudioState,
+            saveStudioState: (next) => { clientStudioState = next; },
+            resolveProfileDir: (profile) => path.join(clientProfilesRoot, profile.id),
+            isProfileRunning: () => false,
+            machineName: 'Async-Mac',
+            sleep: async () => {},
+            lockWaitMaxMs: 50,
+            sqliteSettleDelayMs: 0,
+            busyBaseDelayMs: 5000,
+            serverLoadProber: async () => (simulatedBusy
+                ? { level: 'busy', busy: true, rttMs: 2200, recommendedDelayMs: 8000 }
+                : { level: 'idle', busy: false, rttMs: 60, recommendedDelayMs: 0 })
+        });
+
+        const pull1 = await mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        assert.equal(pull1.ok, true);
+        mgr.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pull1.leaseToken,
+            baseArchiveSha256: pull1.baseArchiveSha256,
+            accountUser: pull1.accountUser
+        });
+
+        // Edit local data and close asynchronously
+        const localCookiePath = path.join(clientProfilesRoot, 'prof-reg-01', 'cookies.sqlite');
+        fs.writeFileSync(localCookiePath, 'SESSION-1-PENDING-EDIT='.repeat(150));
+
+        const closeAsync = await mgr.handleProfileSessionEnded('prof-reg-01', { asyncUpload: true });
+        assert.equal(closeAsync.ok, true);
+        assert.equal(closeAsync.queuedAsync, true);
+
+        // Drain runs while server is busy -> defers politely instead of uploading or throwing
+        await mgr.drainBackgroundUploads();
+        const stBusy = mgr.getStatus();
+        assert.equal(stBusy.pendingQueue.length, 1);
+        assert.equal(stBusy.pendingQueue[0].deferred, true);
+        assert.equal(stBusy.pendingQueue[0].serverBusy, true);
+
+        // Immediate second open MUST succeed with 0 archive bytes and preserve SESSION-1-PENDING-EDIT!
+        const reopen2 = await mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        assert.equal(reopen2.ok, true);
+        assert.equal(reopen2.reusedLocalPending, true);
+        assert.equal(reopen2.cacheHit, true);
+        assert.equal(reopen2.compressedBytes, 0);
+        assert.ok(fs.readFileSync(localCookiePath, 'utf8').startsWith('SESSION-1-PENDING-EDIT='));
+
+        mgr.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: reopen2.leaseToken,
+            baseArchiveSha256: reopen2.baseArchiveSha256,
+            accountUser: reopen2.accountUser,
+            reusedLocalPending: true
+        });
+        assert.equal(mgr.getStatus().pendingQueue.length, 0, 'Pending ownership transfers to activeSessionJournal while running');
+
+        // Make second edit and close async again
+        fs.writeFileSync(localCookiePath, 'SESSION-2-COMBINED-EDIT='.repeat(150));
+        await mgr.handleProfileSessionEnded('prof-reg-01', { asyncUpload: true });
+
+        // Server becomes idle -> background drain uploads automatically!
+        simulatedBusy = false;
+        mgr.resumePendingSync('prof-reg-01');
+        const drainDone = await mgr.drainBackgroundUploads();
+        assert.equal(drainDone.ok, true);
+        assert.equal(mgr.getStatus().pendingQueue.length, 0);
+        const srvAfterDrain = fs.readFileSync(path.join(stack.serverProfilesRoot, 'prof-reg-01', 'cookies.sqlite'), 'utf8');
+        assert.ok(srvAfterDrain.startsWith('SESSION-2-COMBINED-EDIT='));
+
+        // 3. Verify cross-device conflict guard when another device diverges cloud while local edits are pending
+        const pull3 = await mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        mgr.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pull3.leaseToken,
+            baseArchiveSha256: pull3.baseArchiveSha256,
+            accountUser: pull3.accountUser
+        });
+        fs.writeFileSync(localCookiePath, 'LOCAL-UNUPLOADED-CONFLICT='.repeat(120));
+        simulatedBusy = true;
+        await mgr.handleProfileSessionEnded('prof-reg-01', { asyncUpload: true });
+        await mgr.drainBackgroundUploads();
+
+        // Simulate another device modifying cloud profile data
+        fs.writeFileSync(
+            path.join(stack.serverProfilesRoot, 'prof-reg-01', 'cookies.sqlite'),
+            'OTHER-DEVICE-REMOTE-EDIT='.repeat(120)
+        );
+        await assert.rejects(
+            () => mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' }),
+            (err) => err?.status === 409 && err?.code === 'sync_version_conflict'
+        );
+
+        // 4. Verify admin download-to-local without acquiring lease (`acquireLease: false`)
+        const adminStateDir = path.join(tmpDir, 'admin-state');
+        const adminProfilesRoot = path.join(tmpDir, 'admin-profiles');
+        let adminStudioState = { profiles: [], projects: [], proxies: [] };
+        const adminMgr = createLocalCloudSyncManager({
+            stateDir: adminStateDir,
+            getCloudConfig: () => ({ serverUrl: stack.serverUrl, tlsFingerprintSha256: '', knockToken: '' }),
+            getSessionCookie: () => stack.adminCookie,
+            loadStudioState: () => adminStudioState,
+            saveStudioState: (next) => { adminStudioState = next; },
+            resolveProfileDir: (profile) => path.join(adminProfilesRoot, profile.id),
+            isProfileRunning: () => false,
+            machineName: 'Admin-Mac',
+            sleep: async () => {}
+        });
+        const adminDownload = await adminMgr.pullAndPrepareProfile({
+            profileId: 'prof-reg-01',
+            profileName: '注册环境01',
+            acquireLease: false,
+            forceTakeover: true
+        });
+        assert.equal(adminDownload.ok, true);
+        assert.ok(
+            fs.readFileSync(path.join(adminProfilesRoot, 'prof-reg-01', 'cookies.sqlite'), 'utf8')
+                .startsWith('OTHER-DEVICE-REMOTE-EDIT=')
+        );
+        adminMgr.dispose();
+        mgr.dispose();
+
+        // 5. Verify Cloud Console HTML gates `launch-profile` & `pull-local-profile` strictly behind `canShowCloudLaunch` (admin only)
+        const html = fs.readFileSync(path.resolve('ops/cloud-server/public/index.html'), 'utf8');
+        assert.ok(html.includes('const canShowCloudLaunch = Boolean(state.isAdmin);'));
+        assert.ok(html.includes('canShowCloudLaunch && canLaunch && !isRunningLocallyHere'));
+        assert.ok(html.includes('data-action="pull-local-profile"'));
     } finally {
         await stack.gw.close();
         fs.rmSync(tmpDir, { recursive: true, force: true });

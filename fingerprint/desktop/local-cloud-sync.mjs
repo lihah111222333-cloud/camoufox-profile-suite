@@ -39,6 +39,14 @@ const LOCK_WAIT_MAX_MS = 5_000;
 const SQLITE_SETTLE_DELAY_MS = 300;
 const MAX_RECENT_SYNCS = 40;
 const RETRY_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000];
+const DEFAULT_LOAD_PROBE_TIMEOUT_MS = 3_500;
+const DEFAULT_BUSY_PROBE_RTT_MS = 1_500;
+const DEFAULT_BUSY_BASE_DELAY_MS = 5_000;
+const DEFAULT_BUSY_MAX_DELAY_MS = 30_000;
+
+function isAbortError(err) {
+    return Boolean(err && (err.name === 'AbortError' || err.code === 'ABORT_ERR'));
+}
 
 function normalizeServerOrigin(serverUrl) {
     try {
@@ -270,6 +278,11 @@ export function createLocalCloudSyncManager({
     heartbeatIntervalMs = LEASE_HEARTBEAT_INTERVAL_MS,
     lockWaitMaxMs = LOCK_WAIT_MAX_MS,
     sqliteSettleDelayMs = SQLITE_SETTLE_DELAY_MS,
+    loadProbeTimeoutMs = DEFAULT_LOAD_PROBE_TIMEOUT_MS,
+    busyProbeRttMs = DEFAULT_BUSY_PROBE_RTT_MS,
+    busyBaseDelayMs = DEFAULT_BUSY_BASE_DELAY_MS,
+    busyMaxDelayMs = DEFAULT_BUSY_MAX_DELAY_MS,
+    serverLoadProber = null,
     onEvent = null
 } = {}) {
     const persistFile = stateDir ? path.join(stateDir, 'local-cloud-sync-state.json') : null;
@@ -283,13 +296,17 @@ export function createLocalCloudSyncManager({
         manualSyncableIds: []  // profiles closed while autoSyncOnClose=false so UI can offer manual upload
     };
 
-    const trackedSessions = new Map();     // profileId -> { profileId, profileName, serverUrl, accountUser, leaseToken, baseArchiveSha256, launchedAt, heartbeatTimer, autoSync }
+    const trackedSessions = new Map();     // profileId -> { profileId, profileName, serverUrl, accountUser, leaseToken, baseArchiveSha256, launchedAt, heartbeatTimer, autoSync, hadPendingLocalChanges }
     const inFlightOps = new Map();         // profileId -> { phase: 'pulling' | 'pushing', profileId, profileName, startedAt }
+    const activeUploadControllers = new Map(); // profileId -> AbortController (preempted when user reopens locally)
     const inFlightClosePromises = new Map(); // profileId -> Promise
     const profileMutexChains = new Map();  // profileId -> Promise tail
     const retryTimers = new Map();         // queueKey -> Timeout
     const lastCookieByOrigin = new Map();  // origin -> cookie string (dedup cookie-change trigger)
     let pendingFlushPromise = null;
+    let backgroundDrainTimer = null;
+    let backgroundDrainPromise = null;
+    let lastServerLoad = null;
     let disposed = false;
 
     function queueKeyFor(serverUrl, accountUser, profileId) {
@@ -509,6 +526,7 @@ export function createLocalCloudSyncManager({
                 ...opts
             });
         } catch (err) {
+            if (isAbortError(err)) throw err;
             if (isTransientNetworkError(err) && await maybeAutoReknock(cfg)) {
                 return await requestGatewayBinary(cfg.serverUrl, {
                     tlsFingerprintSha256: cfg.tlsFingerprintSha256,
@@ -516,6 +534,126 @@ export function createLocalCloudSyncManager({
                 });
             }
             throw err;
+        }
+    }
+
+    function abortBackgroundUploadForProfile(profileId, reason = 'reopened_locally') {
+        const id = String(profileId || '').trim();
+        if (!id) return false;
+        // Cancel any scheduled retry timer for this profile so background retries don't race reopen
+        for (const [k, timer] of retryTimers.entries()) {
+            if (k === id || k.endsWith(`::${id}`)) {
+                clearTimeout(timer);
+                retryTimers.delete(k);
+            }
+        }
+        const ctrl = activeUploadControllers.get(id);
+        if (ctrl) {
+            try { ctrl.abort(reason); } catch {}
+            return true;
+        }
+        return false;
+    }
+
+    async function probeServerSyncLoad(cfg, cookie) {
+        const startedAt = Date.now();
+        if (typeof serverLoadProber === 'function') {
+            try {
+                const custom = await Promise.resolve(serverLoadProber({ cfg, cookie }));
+                if (custom && typeof custom === 'object') {
+                    const busy = Boolean(custom.busy || custom.level === 'busy');
+                    const level = busy ? 'busy' : (custom.level === 'moderate' ? 'moderate' : 'idle');
+                    lastServerLoad = {
+                        level,
+                        busy,
+                        rttMs: Number(custom.rttMs) || (Date.now() - startedAt),
+                        recommendedDelayMs: Number(custom.recommendedDelayMs) || (busy ? busyBaseDelayMs : 0),
+                        activeUploads: Number(custom.activeUploads) || 0,
+                        activeStreams: Number(custom.activeStreams) || 0,
+                        checkedAt: new Date().toISOString()
+                    };
+                    return lastServerLoad;
+                }
+            } catch (err) {
+                lastServerLoad = {
+                    level: 'busy',
+                    busy: true,
+                    rttMs: Date.now() - startedAt,
+                    recommendedDelayMs: busyBaseDelayMs,
+                    activeUploads: 0,
+                    activeStreams: 0,
+                    checkedAt: new Date().toISOString(),
+                    error: err?.message || String(err)
+                };
+                return lastServerLoad;
+            }
+        }
+        try {
+            const res = await requestWithReknock(cfg, {
+                path: '/api/sync/load',
+                method: 'GET',
+                cookie,
+                accept: 'application/json',
+                timeoutMs: Math.max(500, Number(loadProbeTimeoutMs) || DEFAULT_LOAD_PROBE_TIMEOUT_MS)
+            });
+            const rttMs = Date.now() - startedAt;
+            if (res.status === 200 && res.json?.ok) {
+                const busy = Boolean(res.json.busy) || rttMs >= busyProbeRttMs;
+                const level = busy
+                    ? 'busy'
+                    : ((res.json.level === 'moderate' || rttMs >= Math.max(600, Math.floor(busyProbeRttMs * 0.5))) ? 'moderate' : 'idle');
+                const recommendedDelayMs = busy
+                    ? Math.max(Number(res.json.recommendedDelayMs) || 0, busyBaseDelayMs)
+                    : (level === 'moderate' ? Math.max(Number(res.json.recommendedDelayMs) || 0, 1500) : 0);
+                lastServerLoad = {
+                    level,
+                    busy,
+                    rttMs,
+                    recommendedDelayMs,
+                    activeUploads: Number(res.json.activeUploads) || 0,
+                    activeDownloads: Number(res.json.activeDownloads) || 0,
+                    activeStreams: Number(res.json.activeStreams) || 0,
+                    checkedAt: new Date().toISOString()
+                };
+                return lastServerLoad;
+            }
+            if (res.status === 404) {
+                // Backward compatibility with older gateways without /api/sync/load: fall back to RTT probe
+                const busy = rttMs >= busyProbeRttMs;
+                lastServerLoad = {
+                    level: busy ? 'busy' : 'idle',
+                    busy,
+                    rttMs,
+                    recommendedDelayMs: busy ? busyBaseDelayMs : 0,
+                    activeUploads: 0,
+                    activeStreams: 0,
+                    checkedAt: new Date().toISOString()
+                };
+                return lastServerLoad;
+            }
+            const busy = res.status === 503 || res.status === 429 || rttMs >= busyProbeRttMs;
+            lastServerLoad = {
+                level: busy ? 'busy' : 'idle',
+                busy,
+                rttMs,
+                recommendedDelayMs: busy ? busyBaseDelayMs : 0,
+                activeUploads: 0,
+                activeStreams: 0,
+                checkedAt: new Date().toISOString()
+            };
+            return lastServerLoad;
+        } catch (err) {
+            lastServerLoad = {
+                level: 'busy',
+                busy: true,
+                rttMs: Date.now() - startedAt,
+                recommendedDelayMs: busyBaseDelayMs,
+                activeUploads: 0,
+                activeStreams: 0,
+                checkedAt: new Date().toISOString(),
+                error: err?.message || String(err)
+            };
+            return lastServerLoad;
         }
     }
 
@@ -600,6 +738,7 @@ export function createLocalCloudSyncManager({
     async function pullAndPrepareProfile({
         profileId,
         profileName = '',
+        acquireLease = true,
         forceStopCloud = false,
         forceTakeover = false,
         forceDiscardLocal = false
@@ -608,23 +747,21 @@ export function createLocalCloudSyncManager({
         if (!id) {
             throw Object.assign(new Error('请提供有效的 profileId'), { status: 400, code: 'missing_profile_id' });
         }
+        // Preempt any in-flight background upload for this profile so reopening NEVER waits for a slow upload!
+        if (inFlightOps.get(id)?.phase === 'pushing') {
+            abortBackgroundUploadForProfile(id, 'reopened_locally');
+        }
         return withProfileLock(id, async () => {
             const existingOp = inFlightOps.get(id);
-            if (existingOp) {
+            if (existingOp && existingOp.phase === 'pulling') {
                 throw Object.assign(
-                    new Error(existingOp.phase === 'pulling' ? '该环境正在拉取中，请稍候…' : '该环境正在上传同步到云端，请稍候完成后再打开。'),
+                    new Error('该环境正在拉取中，请稍候…'),
                     { status: 409, code: 'sync_in_progress' }
                 );
             }
 
             const cfg = resolveCfg();
             const pending = findPendingForProfile(cfg.serverUrl, id);
-            if (pending && !forceDiscardLocal) {
-                throw Object.assign(
-                    new Error('该环境存在尚未上传到云端的本地改动，为防止覆盖丢失，请先点击「重试同步」上传后再打开。'),
-                    { status: 409, code: 'pending_local_changes' }
-                );
-            }
 
             const cookie = typeof getSessionCookie === 'function' ? getSessionCookie(cfg.serverUrl) : '';
             if (!cookie) {
@@ -638,12 +775,14 @@ export function createLocalCloudSyncManager({
             // hits 0-byte cache even immediately after a macOS -> Linux push (where tar.zst bytes differ!).
             let clientArchiveSha256 = '';
             let verifiedLocalDigest = '';
+            let hasLocalProfileDir = false;
             try {
                 const currentState = loadStudioState();
                 const existingLocal = (currentState?.profiles || []).find((p) => p && p.id === id);
                 if (existingLocal && typeof resolveProfileDir === 'function') {
                     const localDir = await Promise.resolve(resolveProfileDir(existingLocal, { forExport: true }));
                     if (localDir && fs.existsSync(localDir)) {
+                        hasLocalProfileDir = true;
                         const actualDigest = await computeProfileDirContentDigestAsync(localDir);
                         if (actualDigest) {
                             verifiedLocalDigest = actualDigest;
@@ -659,6 +798,11 @@ export function createLocalCloudSyncManager({
                 verifiedLocalDigest = '';
             }
 
+            // If this machine already has local un-uploaded changes and local data exists on disk,
+            // allow immediate reopen via lightweight metadataOnly check (0 archive bytes!) instead of blocking.
+            // Local browser-data is preserved untouched unless another device diverged the cloud revision!
+            const reuseLocalPending = Boolean(pending && !forceDiscardLocal && hasLocalProfileDir);
+
             const startedAt = Date.now();
             inFlightOps.set(id, { phase: 'pulling', profileId: id, profileName: profileName || id, startedAt });
             const syncDuplex = typeof getSyncDuplex === 'function' ? getSyncDuplex() : null;
@@ -673,10 +817,12 @@ export function createLocalCloudSyncManager({
                     headers: { 'Accept-Encoding': 'zstd, gzip' },
                     body: Buffer.from(JSON.stringify({
                         profileId: id,
-                        clientContentDigest: verifiedLocalDigest || undefined,
-                        clientArchiveSha256: clientArchiveSha256 || undefined,
+                        metadataOnly: reuseLocalPending ? true : undefined,
+                        leaseToken: reuseLocalPending && pending?.leaseToken ? pending.leaseToken : undefined,
+                        clientContentDigest: (!reuseLocalPending && verifiedLocalDigest) ? verifiedLocalDigest : undefined,
+                        clientArchiveSha256: (!reuseLocalPending && clientArchiveSha256) ? clientArchiveSha256 : undefined,
                         machineName,
-                        acquireLease: true,
+                        acquireLease: acquireLease !== false,
                         forceStopCloud: Boolean(forceStopCloud),
                         forceTakeover: Boolean(forceTakeover)
                     }), 'utf8'),
@@ -720,6 +866,34 @@ export function createLocalCloudSyncManager({
                     throw Object.assign(new Error('云端返回的环境同步包无效'), { status: 502, code: 'invalid_bundle' });
                 }
 
+                const serverRevision = String(
+                    bundle.dataContentDigest || bundle.dataArchiveSha256 || leaseInfo?.baseArchiveSha256 || ''
+                ).trim().toLowerCase();
+
+                if (reuseLocalPending) {
+                    const pendingBase = String(pending?.baseArchiveSha256 || '').trim().toLowerCase();
+                    const serverContent = String(bundle.dataContentDigest || '').trim().toLowerCase();
+                    const serverSha = String(bundle.dataArchiveSha256 || '').trim().toLowerCase();
+                    const baseMatchesServer = !pendingBase
+                        || !/^[0-9a-f]{64}$/.test(pendingBase)
+                        || (!serverContent && !serverSha)
+                        || (serverContent && serverContent === pendingBase)
+                        || (serverSha && serverSha === pendingBase);
+                    if (!baseMatchesServer) {
+                        if (leaseInfo?.leaseToken && leaseInfo.leaseToken !== pending?.leaseToken) {
+                            await releaseCloudLease(id, { leaseToken: leaseInfo.leaseToken, serverUrl: cfg.serverUrl }).catch(() => {});
+                        }
+                        throw Object.assign(
+                            new Error('另一台设备已更新该云端环境，而本机仍有未上传改动。为防止数据覆盖，请先同步处理冲突或确认后再打开。'),
+                            { status: 409, code: 'sync_version_conflict', latestArchiveSha256: serverRevision }
+                        );
+                    }
+                    // Preserve local browser-data untouched; only refresh authoritative cloud metadata (proxy/name/project)
+                    archiveUnchanged = true;
+                    archiveBuffer = null;
+                    bundle = { ...bundle, archiveUnchanged: true, dataArchiveBase64: null };
+                }
+
                 const resolvedName = bundle.profile?.name || profileName || id;
                 const imported = await importBundleFn({
                     state: loadStudioState(),
@@ -732,9 +906,9 @@ export function createLocalCloudSyncManager({
                     targetProjectId: bundle.project?.id ?? bundle.profile?.project_id ?? null
                 });
 
-                // Only recompute local digest when we actually unpacked an archive (on cacheHit, keep verifiedLocalDigest!)
+                // Only recompute & overwrite cached sync digest when NOT reusing dirty local pending changes
                 let localDigestAfterPull = verifiedLocalDigest;
-                if (!archiveUnchanged) {
+                if (!reuseLocalPending && !archiveUnchanged) {
                     try {
                         const postState = loadStudioState();
                         const importedProf = (postState?.profiles || []).find((p) => p && p.id === (imported.profileId || id));
@@ -747,7 +921,7 @@ export function createLocalCloudSyncManager({
                     }
                 }
                 const accountUser = normalizeAccountUser(leaseInfo?.username || resolveCurrentAccountUser());
-                if (bundle.dataArchiveSha256 || localDigestAfterPull) {
+                if (!reuseLocalPending && (bundle.dataArchiveSha256 || localDigestAfterPull)) {
                     setCachedSyncState(cfg.serverUrl, id, {
                         sha256: bundle.dataArchiveSha256 || '',
                         localDigest: localDigestAfterPull,
@@ -763,9 +937,11 @@ export function createLocalCloudSyncManager({
                     || Number(pullRes.headers['x-sync-raw-bytes'])
                     || 0
                 );
-                const codec = archiveUnchanged
-                    ? 'unchanged'
-                    : (imported.codec || bundle.dataArchiveCodec || String(pullRes.headers['x-sync-codec'] || '') || (compressedBytes > 0 ? 'tar.zst' : 'none'));
+                const codec = reuseLocalPending
+                    ? 'local-pending-reused'
+                    : (archiveUnchanged
+                        ? 'unchanged'
+                        : (imported.codec || bundle.dataArchiveCodec || String(pullRes.headers['x-sync-codec'] || '') || (compressedBytes > 0 ? 'tar.zst' : 'none')));
                 const savedPct = computeSavedPct(rawBytes, wireBytes);
                 const durationMs = Date.now() - startedAt;
 
@@ -780,6 +956,7 @@ export function createLocalCloudSyncManager({
                     wireBytes,
                     savedPct,
                     cacheHit: archiveUnchanged,
+                    reusedLocalPending: reuseLocalPending,
                     durationMs,
                     error: null
                 });
@@ -790,14 +967,18 @@ export function createLocalCloudSyncManager({
                     profileName: imported.profileName || resolvedName,
                     action: imported.action,
                     cacheHit: archiveUnchanged,
+                    reusedLocalPending: reuseLocalPending,
                     codec,
                     rawBytes,
                     compressedBytes,
                     wireBytes,
                     savedPct,
                     durationMs,
-                    leaseToken: leaseInfo?.leaseToken || '',
-                    baseArchiveSha256: bundle.dataContentDigest || bundle.dataArchiveSha256 || leaseInfo?.baseArchiveSha256 || '',
+                    serverUrl: cfg.serverUrl,
+                    leaseToken: leaseInfo?.leaseToken || pending?.leaseToken || '',
+                    baseArchiveSha256: reuseLocalPending
+                        ? (String(pending?.baseArchiveSha256 || '').trim().toLowerCase() || serverRevision)
+                        : serverRevision,
                     accountUser
                 };
             } catch (err) {
@@ -825,24 +1006,36 @@ export function createLocalCloudSyncManager({
     function markSessionLaunched(profileId, {
         profileName = '',
         autoSync = true,
+        serverUrl = '',
         leaseToken = '',
         baseArchiveSha256 = '',
-        accountUser = ''
+        accountUser = '',
+        reusedLocalPending = false
     } = {}) {
         const id = String(profileId || '').trim();
         if (!id) return;
         const cfg = resolveCfg();
+        const effectiveServerUrl = serverUrl || cfg.serverUrl;
         const resolvedUser = normalizeAccountUser(accountUser || resolveCurrentAccountUser());
+        const existingPending = findPendingForProfile(effectiveServerUrl, id);
+        const hadPendingLocalChanges = Boolean(reusedLocalPending || existingPending);
+        const effectiveBase = String(baseArchiveSha256 || existingPending?.baseArchiveSha256 || '').trim().toLowerCase();
         stopHeartbeat(id);
+        abortBackgroundUploadForProfile(id, 'reopened_locally');
+        // Transfer crash-safety ownership from pendingQueue to activeSessionJournal while running
+        if (existingPending) {
+            removeFromPendingQueue(id, effectiveServerUrl);
+        }
         const sess = {
             profileId: id,
             profileName: String(profileName || id),
-            serverUrl: cfg.serverUrl,
+            serverUrl: effectiveServerUrl,
             accountUser: resolvedUser,
-            leaseToken: String(leaseToken || '').trim(),
-            baseArchiveSha256: String(baseArchiveSha256 || '').trim().toLowerCase(),
+            leaseToken: String(leaseToken || existingPending?.leaseToken || '').trim(),
+            baseArchiveSha256: effectiveBase,
             launchedAt: new Date().toISOString(),
             autoSync: Boolean(autoSync),
+            hadPendingLocalChanges,
             leaseLost: false,
             leaseLostReason: null,
             heartbeatTimer: null
@@ -856,7 +1049,7 @@ export function createLocalCloudSyncManager({
             accountUser: sess.accountUser,
             leaseToken: sess.leaseToken,
             baseArchiveSha256: sess.baseArchiveSha256,
-            autoSync: sess.autoSync,
+            autoSync: sess.autoSync || hadPendingLocalChanges,
             launchedAt: sess.launchedAt
         };
         markManualSyncable(id, false);
@@ -901,6 +1094,133 @@ export function createLocalCloudSyncManager({
         return { unlocked: !stillRunning && !stillLocked, stillRunning, stillLocked };
     }
 
+    function scheduleBackgroundDrain(delayMs = 0) {
+        if (disposed) return;
+        if (backgroundDrainTimer) {
+            clearTimeout(backgroundDrainTimer);
+            backgroundDrainTimer = null;
+        }
+        const wait = Math.max(0, Number(delayMs) || 0);
+        backgroundDrainTimer = setTimeout(() => {
+            backgroundDrainTimer = null;
+            if (disposed) return;
+            void drainBackgroundUploads().catch(() => {});
+        }, wait);
+        backgroundDrainTimer.unref?.();
+    }
+
+    async function drainBackgroundUploads() {
+        if (disposed) return { ok: true, processed: 0 };
+        if (backgroundDrainPromise) return await backgroundDrainPromise;
+        backgroundDrainPromise = (async () => {
+            let processed = 0;
+            while (!disposed) {
+                const cfg = resolveCfg();
+                const currentOrigin = normalizeServerOrigin(cfg.serverUrl);
+                const currentUser = resolveCurrentAccountUser();
+                const cookie = typeof getSessionCookie === 'function' ? getSessionCookie(cfg.serverUrl) : '';
+                if (!cookie || !currentOrigin) break;
+
+                const now = Date.now();
+                let nextReady = null;
+                let earliestFutureMs = Infinity;
+
+                for (const item of persisted.pendingQueue) {
+                    if (!item?.profileId) continue;
+                    if (item.authRequired || item.permanentFailure) continue;
+                    if (trackedSessions.has(item.profileId)) continue;
+                    if (inFlightOps.has(item.profileId)) continue;
+                    if (item.serverUrl && normalizeServerOrigin(item.serverUrl) !== currentOrigin) continue;
+                    if (item.accountUser && currentUser && normalizeAccountUser(item.accountUser) !== currentUser) continue;
+                    const retryAt = item.nextRetryAt ? Date.parse(item.nextRetryAt) : 0;
+                    if (Number.isFinite(retryAt) && retryAt > now) {
+                        earliestFutureMs = Math.min(earliestFutureMs, retryAt - now);
+                        continue;
+                    }
+                    nextReady = item;
+                    break;
+                }
+
+                if (!nextReady) {
+                    if (Number.isFinite(earliestFutureMs) && earliestFutureMs < Infinity) {
+                        scheduleBackgroundDrain(Math.max(250, Math.min(busyMaxDelayMs, earliestFutureMs)));
+                    }
+                    break;
+                }
+
+                // Check server load / RTT before starting heavy archive upload
+                const load = await probeServerSyncLoad(cfg, cookie);
+                if (disposed || trackedSessions.has(nextReady.profileId)) continue;
+
+                if (load.busy) {
+                    const deferCount = (Number(nextReady.busyDeferCount) || 0) + 1;
+                    const baseDelay = Math.max(Number(load.recommendedDelayMs) || 0, busyBaseDelayMs);
+                    const scaled = Math.min(busyMaxDelayMs, Math.round(baseDelay * Math.pow(1.35, Math.min(4, deferCount - 1))));
+                    const jitter = Math.round(scaled * (0.1 + Math.random() * 0.2));
+                    const totalDelay = Math.min(busyMaxDelayMs, scaled + jitter);
+                    upsertPendingQueue({
+                        ...nextReady,
+                        deferred: true,
+                        serverBusy: true,
+                        serverLoadLevel: load.level,
+                        busyDeferCount: deferCount,
+                        nextRetryAt: new Date(Date.now() + totalDelay).toISOString(),
+                        lastError: '服务器网络繁忙，空闲后将自动异步上传（可直接二次打开）'
+                    });
+                    scheduleBackgroundDrain(totalDelay);
+                    break;
+                }
+
+                if (load.level === 'moderate' && load.recommendedDelayMs > 0) {
+                    const staggerMs = Math.min(Number(load.recommendedDelayMs) || 1500, 2500);
+                    await sleep(staggerMs);
+                    if (disposed || trackedSessions.has(nextReady.profileId)) continue;
+                }
+
+                try {
+                    await pushProfileToCloud(nextReady.profileId, {
+                        auto: true,
+                        forcePush: false,
+                        priority: 'background',
+                        profileName: nextReady.profileName || '',
+                        serverUrl: nextReady.serverUrl || cfg.serverUrl,
+                        accountUser: nextReady.accountUser || '',
+                        leaseToken: nextReady.leaseToken || '',
+                        baseArchiveSha256: nextReady.baseArchiveSha256 || ''
+                    });
+                    processed += 1;
+                } catch (err) {
+                    if (err?.code === 'server_busy' || err?.status === 503) {
+                        const delay = Math.min(busyMaxDelayMs, Math.max(Number(err?.retryAfterMs) || busyBaseDelayMs, busyBaseDelayMs));
+                        scheduleBackgroundDrain(delay);
+                        break;
+                    }
+                    // Other failures are persisted with backoff inside pushProfileToCloud; break if queue stalled
+                    break;
+                }
+            }
+            return { ok: true, processed };
+        })();
+        try {
+            return await backgroundDrainPromise;
+        } finally {
+            backgroundDrainPromise = null;
+        }
+    }
+
+    function resumePendingSync(profileId = '') {
+        if (disposed) return;
+        const id = String(profileId || '').trim();
+        if (id) {
+            const item = persisted.pendingQueue.find((x) => x && x.profileId === id);
+            if (item) {
+                item.nextRetryAt = null;
+                savePersistedState();
+            }
+        }
+        scheduleBackgroundDrain(300);
+    }
+
     function schedulePendingRetry(qKey, profileId, attempts, meta = {}) {
         if (disposed) return;
         const prev = retryTimers.get(qKey);
@@ -916,24 +1236,8 @@ export function createLocalCloudSyncManager({
             retryTimers.delete(qKey);
             if (disposed) return;
             const queued = persisted.pendingQueue.find((x) => x && x.key === qKey);
-            if (!queued || queued.authRequired) return;
-            const cfg = resolveCfg();
-            if (queued.serverUrl && normalizeServerOrigin(queued.serverUrl) !== normalizeServerOrigin(cfg.serverUrl)) {
-                return;
-            }
-            const curUser = resolveCurrentAccountUser();
-            if (queued.accountUser && curUser && normalizeAccountUser(queued.accountUser) !== curUser) {
-                return;
-            }
-            void pushProfileToCloud(profileId, {
-                auto: true,
-                forcePush: true,
-                profileName: queued.profileName || meta.profileName || '',
-                serverUrl: queued.serverUrl || cfg.serverUrl,
-                accountUser: queued.accountUser || '',
-                leaseToken: queued.leaseToken || '',
-                baseArchiveSha256: queued.baseArchiveSha256 || ''
-            }).catch(() => {});
+            if (!queued || queued.authRequired || trackedSessions.has(profileId)) return;
+            scheduleBackgroundDrain(0);
         }, delayMs);
         timer.unref?.();
         retryTimers.set(qKey, timer);
@@ -947,6 +1251,7 @@ export function createLocalCloudSyncManager({
         auto = false,
         forcePush = false,
         forceOverwrite = false,
+        priority = 'user',
         profileName = '',
         serverUrl = '',
         accountUser = '',
@@ -1021,7 +1326,9 @@ export function createLocalCloudSyncManager({
                 throw Object.assign(new Error(errMsg), { status: 401, code: 'cloud_unauthenticated' });
             }
 
-            inFlightOps.set(id, { phase: 'pushing', profileId: id, profileName: resolvedName, startedAt });
+            inFlightOps.set(id, { phase: 'pushing', profileId: id, profileName: resolvedName, startedAt, priority });
+            const uploadCtrl = new AbortController();
+            activeUploadControllers.set(id, uploadCtrl);
             const syncDuplex = typeof getSyncDuplex === 'function' ? getSyncDuplex() : null;
 
             try {
@@ -1150,15 +1457,20 @@ export function createLocalCloudSyncManager({
                 });
                 let usedWireBytes = encoded.wireBytes;
 
+                const syncPriorityHeader = priority === 'background' ? 'background' : 'user';
                 let pushRes = await requestWithReknock({ ...cfg, serverUrl: targetServerUrl }, {
                     path: '/api/sync/push-profile',
                     method: 'POST',
                     cookie,
                     contentType: SYNC_FRAME_CONTENT_TYPE,
                     accept: 'application/json',
-                    headers: { 'Accept-Encoding': 'zstd, gzip' },
+                    headers: {
+                        'Accept-Encoding': 'zstd, gzip',
+                        'X-Camoufox-Sync-Priority': syncPriorityHeader
+                    },
                     body: encoded.frame,
                     duplex: syncDuplex,
+                    signal: uploadCtrl.signal,
                     timeoutMs: 180_000
                 });
 
@@ -1185,10 +1497,26 @@ export function createLocalCloudSyncManager({
                         cookie,
                         contentType: 'application/json; charset=utf-8',
                         accept: 'application/json',
+                        headers: {
+                            'X-Camoufox-Sync-Priority': syncPriorityHeader
+                        },
                         body: legacyBody,
                         duplex: syncDuplex,
+                        signal: uploadCtrl.signal,
                         timeoutMs: 180_000
                     });
+                }
+
+                if (pushRes.status === 503 && (pushRes.json?.code === 'server_busy' || pushRes.json?.busy)) {
+                    const retryAfterMs = Number(pushRes.json?.retryAfterMs)
+                        || (Number(pushRes.headers?.['x-sync-retry-after-ms']) || busyBaseDelayMs);
+                    if (pushRes.json?.load) {
+                        lastServerLoad = { ...pushRes.json.load, checkedAt: new Date().toISOString() };
+                    }
+                    throw Object.assign(
+                        new Error(pushRes.json?.error || '服务器网络繁忙，空闲后将自动异步上传（可直接二次打开）'),
+                        { status: 503, code: 'server_busy', busy: true, retryAfterMs, retryable: true }
+                    );
                 }
 
                 if (pushRes.status === 401) {
@@ -1265,13 +1593,46 @@ export function createLocalCloudSyncManager({
                     durationMs
                 };
             } catch (err) {
+                if (isAbortError(err)) {
+                    // Preempted because user reopened the profile locally — exit silently without error spam
+                    return { ok: false, aborted: true, profileId: id, reason: err?.message || 'reopened_locally' };
+                }
+                const isBusyErr = err?.code === 'server_busy' || err?.status === 503;
                 const isAuthErr = err?.status === 401 || err?.code === 'cloud_unauthenticated';
                 const isPermanentReject =
                     (err?.status === 403 || err?.status === 404 || err?.status === 413) ||
                     (err?.status === 409 && !err?.retryable && err?.code !== 'cloud_session_active');
                 const prev = persisted.pendingQueue.find((x) => x && x.key === qKey);
-                const attempts = (prev?.attempts || 0) + 1;
+                const attempts = isBusyErr ? (prev?.attempts || 0) : ((prev?.attempts || 0) + 1);
                 const errMsg = err?.message || String(err);
+
+                if (isBusyErr) {
+                    const deferCount = (Number(prev?.busyDeferCount) || 0) + 1;
+                    const delayMs = Math.min(
+                        busyMaxDelayMs,
+                        Math.max(Number(err?.retryAfterMs) || busyBaseDelayMs, busyBaseDelayMs)
+                    );
+                    upsertPendingQueue({
+                        key: qKey,
+                        profileId: id,
+                        profileName: resolvedName,
+                        serverUrl: targetServerUrl,
+                        accountUser: targetUser,
+                        leaseToken,
+                        baseArchiveSha256,
+                        queuedAt: prev?.queuedAt || new Date().toISOString(),
+                        attempts,
+                        busyDeferCount: deferCount,
+                        deferred: true,
+                        serverBusy: true,
+                        nextRetryAt: new Date(Date.now() + delayMs).toISOString(),
+                        lastError: '服务器网络繁忙，空闲后将自动异步上传（可直接二次打开）',
+                        authRequired: false,
+                        permanentFailure: false
+                    });
+                    scheduleBackgroundDrain(delayMs);
+                    throw err;
+                }
 
                 if (isPermanentReject) {
                     // Keep visible in pendingQueue as non-auto-retrying error so user sees failure & can resolve/force-sync
@@ -1285,6 +1646,8 @@ export function createLocalCloudSyncManager({
                         baseArchiveSha256,
                         queuedAt: prev?.queuedAt || new Date().toISOString(),
                         attempts,
+                        deferred: false,
+                        serverBusy: false,
                         nextRetryAt: null,
                         lastError: errMsg,
                         authRequired: false,
@@ -1301,6 +1664,8 @@ export function createLocalCloudSyncManager({
                         baseArchiveSha256,
                         queuedAt: prev?.queuedAt || new Date().toISOString(),
                         attempts,
+                        deferred: false,
+                        serverBusy: false,
                         nextRetryAt: null,
                         lastError: errMsg,
                         authRequired: isAuthErr,
@@ -1326,6 +1691,9 @@ export function createLocalCloudSyncManager({
                 });
                 throw err;
             } finally {
+                if (activeUploadControllers.get(id) === uploadCtrl) {
+                    activeUploadControllers.delete(id);
+                }
                 inFlightOps.delete(id);
             }
         });
@@ -1334,9 +1702,10 @@ export function createLocalCloudSyncManager({
     /**
      * Triggered automatically when a local Camoufox browser window closes, OR explicitly by "关闭并同步".
      * Write-ahead persists into pendingQueue BEFORE uploading so an abrupt App exit never drops the sync job.
-     * Shares a single in-flight promise per profileId so concurrent red-X + button click both observe real outcome.
+     * When `asyncUpload: true`, returns immediately and hands upload off to the adaptive background worker
+     * (which checks server load/RTT and staggers when busy, while NEVER blocking immediate reopen!).
      */
-    async function handleProfileSessionEnded(profileId, { skipAutoSync = false, forceSync = false } = {}) {
+    async function handleProfileSessionEnded(profileId, { skipAutoSync = false, forceSync = false, asyncUpload = false } = {}) {
         const id = String(profileId || '').trim();
         if (!id) return { ok: true, ignored: true };
 
@@ -1354,7 +1723,9 @@ export function createLocalCloudSyncManager({
             trackedSessions.delete(id);
             delete persisted.activeSessionJournal[id];
 
-            const shouldUpload = forceSync || (!skipAutoSync && persisted.autoSyncOnClose && tracked.autoSync);
+            const shouldUpload = forceSync
+                || Boolean(tracked.hadPendingLocalChanges)
+                || (!skipAutoSync && persisted.autoSyncOnClose && tracked.autoSync);
             if (!shouldUpload) {
                 markManualSyncable(id, true);
                 savePersistedState();
@@ -1377,15 +1748,31 @@ export function createLocalCloudSyncManager({
                 baseArchiveSha256: tracked.baseArchiveSha256,
                 queuedAt: new Date().toISOString(),
                 attempts: 0,
+                busyDeferCount: 0,
+                deferred: Boolean(asyncUpload),
+                serverBusy: false,
                 nextRetryAt: null,
-                lastError: '浏览器已关闭，正在压缩同步到云端…',
+                lastError: asyncUpload
+                    ? '已加入后台异步上传队列，服务器空闲时自动同步（可直接二次打开）'
+                    : '浏览器已关闭，正在压缩同步到云端…',
                 authRequired: false,
                 permanentFailure: false
             });
 
+            if (asyncUpload) {
+                scheduleBackgroundDrain(0);
+                return {
+                    ok: true,
+                    queuedAsync: true,
+                    profileId: id,
+                    profileName: tracked.profileName
+                };
+            }
+
             return await pushProfileToCloud(id, {
                 auto: !forceSync,
                 forcePush: false,
+                priority: forceSync ? 'user' : 'background',
                 profileName: tracked.profileName,
                 serverUrl: tracked.serverUrl,
                 accountUser: tracked.accountUser,
@@ -1533,6 +1920,7 @@ export function createLocalCloudSyncManager({
             supported: true,
             autoSyncOnClose: persisted.autoSyncOnClose,
             machineName,
+            serverLoad: lastServerLoad,
             activeSessions: [...trackedSessions.values()].map((s) => ({
                 profileId: s.profileId,
                 profileName: s.profileName,
@@ -1557,6 +1945,14 @@ export function createLocalCloudSyncManager({
 
     function dispose() {
         disposed = true;
+        if (backgroundDrainTimer) {
+            clearTimeout(backgroundDrainTimer);
+            backgroundDrainTimer = null;
+        }
+        for (const ctrl of activeUploadControllers.values()) {
+            try { ctrl.abort('disposed'); } catch {}
+        }
+        activeUploadControllers.clear();
         for (const id of [...trackedSessions.keys()]) {
             stopHeartbeat(id);
         }
@@ -1575,6 +1971,9 @@ export function createLocalCloudSyncManager({
         handleProfileSessionEnded,
         releaseCloudLease,
         retryPendingQueue,
+        drainBackgroundUploads,
+        resumePendingSync,
+        probeServerSyncLoad,
         notifyAuthCookieUpdated,
         persistActiveSessionsForShutdown,
         flushOnShutdown,

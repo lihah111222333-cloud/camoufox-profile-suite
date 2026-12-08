@@ -265,7 +265,8 @@ export async function requestCloudGatewayBinary(
         accept = 'application/x-camoufox-sync, application/json',
         headers: extraHeaders = {},
         duplex = null,
-        timeoutMs = 180_000
+        timeoutMs = 180_000,
+        signal = null
     } = {}
 ) {
     const parsed = new URL(serverUrl);
@@ -301,6 +302,14 @@ export async function requestCloudGatewayBinary(
     }
 
     return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            const abortErr = Object.assign(new Error(String(signal.reason || '同步请求已取消')), {
+                name: 'AbortError',
+                code: 'ABORT_ERR'
+            });
+            reject(abortErr);
+            return;
+        }
         const opts = {
             protocol: parsed.protocol,
             hostname: parsed.hostname,
@@ -317,6 +326,27 @@ export async function requestCloudGatewayBinary(
             }
         }
 
+        let settled = false;
+        let onAbort = null;
+        const cleanupSignal = () => {
+            if (signal && onAbort) {
+                try { signal.removeEventListener('abort', onAbort); } catch {}
+                onAbort = null;
+            }
+        };
+        const finishResolve = (val) => {
+            if (settled) return;
+            settled = true;
+            cleanupSignal();
+            resolve(val);
+        };
+        const finishReject = (err) => {
+            if (settled) return;
+            settled = true;
+            cleanupSignal();
+            reject(err);
+        };
+
         const req = mod.request(opts, (res) => {
             const chunks = [];
             res.on('data', (c) => chunks.push(c));
@@ -326,7 +356,7 @@ export async function requestCloudGatewayBinary(
                 try {
                     decoded = decodeCloudResponseBody(rawBody, res.headers, duplex);
                 } catch (err) {
-                    reject(err);
+                    finishReject(err);
                     return;
                 }
                 const resContentType = String(res.headers['content-type'] || '').toLowerCase();
@@ -342,7 +372,7 @@ export async function requestCloudGatewayBinary(
                         json = null;
                     }
                 }
-                resolve({
+                finishResolve({
                     status: res.statusCode || 0,
                     headers: res.headers,
                     contentType: resContentType,
@@ -354,13 +384,25 @@ export async function requestCloudGatewayBinary(
                     text
                 });
             });
-            res.on('error', reject);
+            res.on('error', finishReject);
         });
 
         req.on('timeout', () => {
             req.destroy(new Error('云服务器响应超时（若尚未敲门，请先执行 5 秒敲门放行）'));
         });
-        req.on('error', reject);
+        req.on('error', finishReject);
+
+        if (signal && typeof signal.addEventListener === 'function') {
+            onAbort = () => {
+                const abortErr = Object.assign(new Error(String(signal.reason || '同步请求已取消')), {
+                    name: 'AbortError',
+                    code: 'ABORT_ERR'
+                });
+                try { req.destroy(abortErr); } catch {}
+                finishReject(abortErr);
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
 
         if (payloadBuf) {
             req.write(payloadBuf);

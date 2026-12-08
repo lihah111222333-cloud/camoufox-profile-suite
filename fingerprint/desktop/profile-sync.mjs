@@ -1008,7 +1008,8 @@ export async function exportProfileSyncBundle({
     archiveCodec = DEFAULT_SYNC_ARCHIVE_CODEC,
     includeBase64 = undefined,
     returnBinaryBuffer = false,
-    clientContentDigest = ''
+    clientContentDigest = '',
+    metadataOnly = false
 } = {}) {
     if (!isPlainObject(state) || !Array.isArray(state.profiles)) {
         throw new ProfileSyncError(404, '未找到指定的浏览器环境', 'profile_not_found');
@@ -1070,8 +1071,8 @@ export async function exportProfileSyncBundle({
             if (computedDigest) {
                 dataContentDigest = computedDigest;
             }
-            if (/^[0-9a-f]{64}$/.test(cleanClientDigest) && dataContentDigest && cleanClientDigest === dataContentDigest) {
-                // Content digest matches client's local dir byte-for-byte: skip tar + zstd completely!
+            if (metadataOnly || (/^[0-9a-f]{64}$/.test(cleanClientDigest) && dataContentDigest && cleanClientDigest === dataContentDigest)) {
+                // Metadata-only check or content digest matches client's local dir byte-for-byte: skip tar + zstd completely!
                 archiveUnchanged = true;
             } else {
                 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-sync-export-'));

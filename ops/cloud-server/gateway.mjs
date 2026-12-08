@@ -662,7 +662,66 @@ export function createCloudGateway({
     const LOCAL_LEASE_TTL_MS = 5 * 60 * 1000;
     const localLeases = new Map();
     const inFlightSyncPulls = new Set();
-    const profileSyncRevisions = new Map(); // profileId -> latest archiveSha256 observed/committed
+    const profileSyncRevisions = new Map(); // profileId -> { contentDigest, archiveSha256 }
+    const maxConcurrentSyncUploads = Math.max(
+        1,
+        Number(process.env.CAMOUFOX_MAX_CONCURRENT_SYNC_UPLOADS) || 2
+    );
+    let activeSyncUploads = 0;
+    let activeSyncDownloads = 0;
+    let ewmaUploadMs = 0;
+    let ewmaUploadBps = 0;
+
+    function recordSyncUploadMetrics(durationMs, wireBytes) {
+        const dur = Math.max(1, Number(durationMs) || 1);
+        const bytes = Math.max(0, Number(wireBytes) || 0);
+        const alpha = 0.3;
+        ewmaUploadMs = ewmaUploadMs > 0 ? (ewmaUploadMs * (1 - alpha) + dur * alpha) : dur;
+        if (bytes > 0) {
+            const bps = (bytes * 1000) / dur;
+            ewmaUploadBps = ewmaUploadBps > 0 ? (ewmaUploadBps * (1 - alpha) + bps * alpha) : bps;
+        }
+    }
+
+    function getSyncLoadSnapshot() {
+        const activeStreamsCount = typeof streams.listSessions === 'function'
+            ? (streams.listSessions() || []).length
+            : 0;
+        let level = 'idle';
+        if (
+            activeSyncUploads >= maxConcurrentSyncUploads ||
+            activeSyncDownloads >= 2 ||
+            activeStreamsCount >= 2 ||
+            (ewmaUploadMs > 12_000 && activeSyncUploads >= 1)
+        ) {
+            level = 'busy';
+        } else if (
+            activeSyncUploads >= 1 ||
+            activeSyncDownloads >= 1 ||
+            activeStreamsCount >= 1 ||
+            ewmaUploadMs > 8_000
+        ) {
+            level = 'moderate';
+        }
+        const recommendedDelayMs = level === 'busy'
+            ? Math.min(15_000, 5_000 + activeSyncUploads * 2_500 + activeStreamsCount * 1_500)
+            : (level === 'moderate'
+                ? Math.min(6_000, 1_500 + activeSyncUploads * 1_000 + activeStreamsCount * 1_000)
+                : 0);
+        return {
+            ok: true,
+            busy: level === 'busy',
+            level,
+            activeUploads: activeSyncUploads,
+            activeDownloads: activeSyncDownloads,
+            activeStreams: activeStreamsCount,
+            maxConcurrentUploads: maxConcurrentSyncUploads,
+            ewmaUploadMs: Math.round(ewmaUploadMs),
+            ewmaUploadBps: Math.round(ewmaUploadBps),
+            recommendedDelayMs,
+            timestamp: new Date().toISOString()
+        };
+    }
 
     function getActiveLocalLease(profileId) {
         const key = String(profileId || '').trim();
@@ -2269,13 +2328,16 @@ export function createCloudGateway({
             }
 
             const clientContentDigest = String(body?.clientContentDigest || '').trim().toLowerCase();
+            const metadataOnly = body?.metadataOnly === true;
             inFlightSyncPulls.add(profileId);
+            if (!metadataOnly) activeSyncDownloads += 1;
             let rawBundle;
             try {
                 const rpcResult = await callStudioRpc(
                     'export_profile_sync_bundle',
                     {
                         profileId,
+                        ...(metadataOnly ? { metadataOnly: true } : {}),
                         ...(/^[0-9a-f]{64}$/.test(clientContentDigest) ? { clientContentDigest } : {})
                     },
                     { timeoutMs: SYNC_RPC_TIMEOUT_MS }
@@ -2291,6 +2353,7 @@ export function createCloudGateway({
                     : rpcResult;
             } finally {
                 inFlightSyncPulls.delete(profileId);
+                if (!metadataOnly) activeSyncDownloads = Math.max(0, activeSyncDownloads - 1);
             }
             if (!rawBundle || typeof rawBundle !== 'object') {
                 sendJson(res, 502, { error: '导出环境同步包失败' });
@@ -2331,6 +2394,7 @@ export function createCloudGateway({
                 });
             }
             const archiveUnchanged = Boolean(
+                metadataOnly ||
                 bundle.archiveUnchanged === true ||
                 (/^[0-9a-f]{64}$/.test(clientContentDigest) && serverContentDigest && clientContentDigest === serverContentDigest) ||
                 (/^[0-9a-f]{64}$/.test(clientArchiveSha256) && serverArchiveSha256 && clientArchiveSha256 === serverArchiveSha256)
@@ -2421,7 +2485,31 @@ export function createCloudGateway({
             return;
         }
 
+        if (pathname === '/api/sync/load' && req.method === 'GET') {
+            sendJson(res, 200, getSyncLoadSnapshot());
+            return;
+        }
+
         if (pathname === '/api/sync/push-profile' && req.method === 'POST') {
+            const syncPriority = String(req.headers['x-camoufox-sync-priority'] || 'user').trim().toLowerCase();
+            if (syncPriority === 'background' && activeSyncUploads >= maxConcurrentSyncUploads) {
+                const load = getSyncLoadSnapshot();
+                res.setHeader('Retry-After', String(Math.max(3, Math.ceil((load.recommendedDelayMs || 5000) / 1000))));
+                res.setHeader('X-Sync-Load-Level', load.level);
+                res.setHeader('X-Sync-Retry-After-Ms', String(load.recommendedDelayMs || 5000));
+                sendJson(res, 503, {
+                    error: '云服务器当前同步通道繁忙，后台将稍后自动异步上传。',
+                    code: 'server_busy',
+                    busy: true,
+                    retryAfterMs: load.recommendedDelayMs || 5000,
+                    load
+                });
+                return;
+            }
+
+            const pushStartedAt = Date.now();
+            activeSyncUploads += 1;
+            try {
             let body;
             let archiveBuffer = null;
             let wireBytes = 0;
@@ -2790,6 +2878,10 @@ export function createCloudGateway({
                     wireBytes
                 }
             });
+            recordSyncUploadMetrics(Date.now() - pushStartedAt, wireBytes || dataBytes);
+            const postLoad = getSyncLoadSnapshot();
+            res.setHeader('X-Sync-Load-Level', postLoad.level);
+            res.setHeader('X-Sync-Retry-After-Ms', String(postLoad.recommendedDelayMs || 0));
             sendTelemetryJson(req, res, 200, {
                 ...(result && typeof result === 'object' ? result : {}),
                 ok: true,
@@ -2797,9 +2889,13 @@ export function createCloudGateway({
                 rawBytes,
                 dataBytes,
                 wireBytes,
-                dataArchiveSha256: sanitizedBundle?.dataArchiveSha256 || null
+                dataArchiveSha256: sanitizedBundle?.dataArchiveSha256 || null,
+                load: postLoad
             });
             return;
+            } finally {
+                activeSyncUploads = Math.max(0, activeSyncUploads - 1);
+            }
         }
 
         const leaseHeartbeatMatch = pathname.match(/^\/api\/sync\/lease\/([^/]+)\/heartbeat$/);
