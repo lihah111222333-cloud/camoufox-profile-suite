@@ -259,6 +259,39 @@ const EMAIL_GATEWAY_TOS_SIGNUP = [
     }
 ];
 
+// 「邮箱 → 验证码 → 姓名年龄」型（chatgpt 实测，2026-12-08）：
+//   首屏只有 email（input[name=username]）+ Continue，点完前端会停一会儿 "Connecting…" 再跳
+//   → auth.openai.com/email-verification：单框 input[name=code][autocomplete=one-time-code][maxLength=6]
+//   → 填码点 Continue → "How old are you?" 页：text#name + number#age
+//   全程没有密码步骤、没有可见挑战。与 outlook 像但顺序不同（outlook 是生日国家在前）。
+const EMAIL_OTP_THEN_PROFILE = [
+    { kind: 'goto', url: '$signupUrl', settleMs: 3000 },
+    { kind: 'dismissOverlays', timeout: 5000, maxClicks: 2 },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'click', to: 'continueButton', requestsEmail: true, requireSignupPost: false, settleMs: 2000 },
+    { kind: 'captcha', optional: true, handoff: false },
+    // 跳转要十几秒（前端先 "Connecting…"），等 URL 进入验证页且出现单框
+    {
+        kind: 'waitVisible',
+        ready: [{ urlPattern: 'auth_page|email-verification' }, { key: 'emailCodeInput' }],
+        dismissOnStall: true,
+        timeout: 45000
+    },
+    { kind: 'emailOtp', codeTo: 'emailCodeInput', timeout: 120000 },
+    { kind: 'click', to: 'continueButton', settleMs: 3000 },
+    // 姓名 + 年龄
+    {
+        kind: 'waitVisible',
+        ready: [{ key: 'nameInput' }, { key: 'ageInput' }, { key: 'successMarker' }],
+        dismissOnStall: true,
+        timeout: 30000
+    },
+    { kind: 'fill', to: 'nameInput', value: '$fullName', optional: true },
+    { kind: 'fill', to: 'ageInput', value: '$age', optional: true },
+    { kind: 'click', to: 'continueButton', settleMs: 5000 },
+    { kind: 'waitVisible', ready: [{ key: 'successMarker' }, { urlPattern: 'chatgpt\\.com\\/?$|/c/|onboarding' }], timeout: 45000 }
+];
+
 // 「先验邮箱、后设密码」型（微软 outlook 实测）：
 //   填邮箱 → Next → 立刻发码（POST /API/Proofs/SendOtt 200）→ "Verify your email" 六格输入
 //   → 填码 → 密码 → 姓名/生日 ……
@@ -383,15 +416,21 @@ export const TARGETS = Object.freeze({
         // 2026-12-07 子 agent 只读补采：首屏只有 email（无密码框），提交按钮是 button[type=submit] 文案 Continue。
         // 挑战在这一步「未判定」—— 页面既无 turnstile iframe 也无可见挑战，只有点 Continue 之后才可能露出。
         // 所以标 unknown 而不是写死 cloudflare-turnstile（标注未验证等于给后面埋雷）。
+        // 2026-12-08 实测：全程没有可见挑战（验证页只有 Continue / Resend email）。
+        // 但这不代表永远没有 —— 标 unknown 仍比写死一个没验证的类型更安全。
         captcha: 'unknown-pending',
         limits: { perEnvPerDay: 1, perIpPerDay: 2, minIntervalMs: 15 * 60_000 },
         selectors: {
             emailInput: ['input[name="username"][type="email"]', 'input[type="email"]'],
             continueButton: ['button[type="submit"]'],
             submitButton: ['button[type="submit"]'],
-            passwordInput: ['input[type="password"]']
+            // 验证码是单框：name=code, autocomplete=one-time-code, maxLength=6
+            emailCodeInput: ['input[name="code"][autocomplete="one-time-code"]', 'input[autocomplete="one-time-code"]'],
+            // "How old are you?" 页
+            nameInput: ['input[name="name"]', 'input[autocomplete="name"]'],
+            ageInput: ['input[name="age"]', 'input[type="number"]']
         },
-        flow: EMAIL_STAGED_SIGNUP
+        flow: EMAIL_OTP_THEN_PROFILE
     }),
     claude: def({
         id: 'claude', label: 'Anthropic / Claude', sku: SKU.AI, tier: 'premium',
