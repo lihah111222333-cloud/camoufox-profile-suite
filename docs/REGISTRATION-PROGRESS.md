@@ -1,0 +1,113 @@
+# 多平台注册进度总表
+
+> 维护规则：只写有证据的状态。`activated` 必须有「登录验证」或「账本 status=activated」二者之一；
+> 没有证据的一律标「待核」，不靠推断升级。
+> 最后更新：2026-12-08
+
+## 一、总览
+
+| 指标 | 数值 |
+|---|---|
+| 目标总数 | 25 |
+| 全自动跑通并 activated | **3**（figma / notion / digitalocean） |
+| 流程打通但卡在某一关 | 5（outlook / chatgpt / spotify / canva / proton） |
+| 挑战型硬阻塞 | 见第四节 |
+| 未开工 | 17 |
+| 已 activated 账号 | **5 个**（figma 1 + notion 3 + digitalocean 1） |
+| 待核账号 | 2（digitalocean fk003 / fk004，无 status 字段） |
+| 另一条线 | Gmail 批量 64 条（netd-gmail，多数 manual-fallback） |
+
+## 二、已 activated 账号（有证据）
+
+| 目标 | 邮箱 | 认证方式 | 证据 |
+|---|---|---|---|
+| figma | fh008@mcbql3.cc | password | 登录验证 → `/files/team/…/recents`，19 cookies |
+| notion | fig004@mcbql3.cc | email_link | 登录验证 `Welcome, fig004`，25 cookies |
+| notion | fig005@mcbql3.cc | email_link | 登录验证 `Welcome, fig005`，25 cookies |
+| notion | fg002@mcbql3.cc | email_link | 注册流程内完成激活 |
+| **digitalocean** | **v9003348@mcbql3.cc** | password+email_otp | 账本 `status=activated`，Arkose 坐标匹配 2 波全过（另一会话完成） |
+
+待核（账本有记录但无 `status` 字段，需登录验证才能升级）：
+
+| 目标 | 邮箱 | 备注 |
+|---|---|---|
+| digitalocean | fk003@mcbql3.cc | farm 跑完流程，状态未落 |
+| digitalocean | fk004@mcbql3.cc | 同上 |
+
+## 三、25 个目标逐一状态
+
+### ✅ A 档：全自动跑通 + activated（3）
+
+| 目标 | 挑战类型 | 关键能力 |
+|---|---|---|
+| figma | arkose | 分步邮箱优先 + 热交人工；首轮人工过 Arkose 后密码登录可复用 |
+| notion | recaptcha-v2 | emailLink 登录 + `landOn` 双落点 + 诱饵框过滤 |
+| digitalocean | arkose-coordinatesmatch | TOS 硬门禁拆步 + 跨 URL 等待 + Arkose 坐标匹配自动解（Qwen3-VL） |
+
+### 🟡 B 档：流程打通，卡在某一关（5）
+
+| 目标 | 已通到哪 | 卡点 | 卡点性质 |
+|---|---|---|---|
+| **outlook** | 邮箱→验证码六格（回读确认）→国家生日（pickOption）→姓名，**四段全通** | ⑤「Press and hold」行为验证；最新一次在姓名段后被 `Account creation has been blocked` | 行为型挑战 + 环境信誉 |
+| **chatgpt** | 填邮箱 → 点 Continue → 落 `/email-verification` | 验证码段未接（先验邮箱型） | 待补流程 |
+| **spotify** | 走地区站 `/vn-vi/signup`，结构选择器已就位 | 点 Next 后 `matches=2` 按钮歧义，password 不出 | 可自修（选择器歧义） |
+| **canva** | 入口确认按 IP 跳 `/vi_vn/` | Emotion 哈希 class，无 data-testid | 地区变体 + 需结构探活 |
+| **proton** | 首屏是套餐选择页（非注册表单） | 需先选 Free 计划 + 挑战 iframe | 成本高，挂起 |
+
+### 🔴 C 档：挑战型阻塞（1）
+
+| 目标 | 说明 |
+|---|---|
+| figma（后续批量） | Arkose 在自动化环境下 iframe 不渲染、0 字节代码下发；首轮人工过后续可密码登录，但**新号仍需人工过一次** |
+
+### ⚪ D 档：未开工（16）
+
+claude、gemini（复用 google delegate）、perplexity（缺提交动作）、mexc、gate、kucoin、lbank、weex、okx、bybit、binance、google（delegate gmail）、zoho、cloudflare、vultr、github、netflix
+
+> 其中 perplexity 已补采过结构（Radix 弹层、全页无 submit 元素），不是零信息。
+
+## 四、基础设施能力（与目标解耦，可复用）
+
+| 能力 | 说明 |
+|---|---|
+| 隧道组绑定 | 8 条越南隧道（VNPT×3 / FPT×2 / Viettel×3），`farm tunnel list/set/show/health`，跑前复探、DEAD 直接拒绝并推荐健康组 |
+| 邮箱池 | mcbql3.cc catch-all → CF Email Worker → KV → 本地 reader；取码走 mailbox 适配器契约 |
+| 分格验证码 | 六格逐格填 + 拼串回读 + 不符重填 |
+| 自定义下拉 | `pickOption` 原语（button 触发 listbox） |
+| 步间停顿 | `settleMs`（真人节奏是风险评分的输入之一） |
+| 点击分型 | 四级递增 + 效果门禁；`--plain-click` 可隔离变量 |
+| 语言时区 | `--locale` / `--timezone` 可覆盖，用于隔离变量 |
+| 热交人工 | 6 态状态机，TTL 可配，`bringToFront` |
+| 超时取证 | `debugSnapshot` 无条件输出 url/title/inputs/buttons/alerts/body 六项 |
+| 挑战策略 | 视觉（方向匹配 + 投票）/ 按压（holdChallenge）/ 行为型一律热交人工 |
+| 视觉模型 | Qwen3-VL 已接；Grounding DINO 对符号类不对症（实测 17 框 16 空） |
+
+## 五、已归档的排除表（避免重复试错）
+
+| 曾经的假设 | 实测结果 |
+|---|---|
+| 同 IP 频率累积导致失败 | ❌ 跨 6 条不同运营商隧道复现，一致 |
+| effectGate 点击实现有问题 | ❌ `--plain-click` 原生点击仍失败 |
+| locale/时区不自洽 | ❌ 强制 en-US + America/New_York 仍失败 |
+| 邮箱域名可投递性 | ❌ 手写流程用真实 .cc 域名也失败 |
+| VN 出口抑制邮件投递 | ❌ 单变量对照推翻 |
+| canva 可用 `?lang=en` 强切英文站 | ❌ `/en_us/signup/` 是 404 |
+| spotify「点 Next 不推进」= 站点门控 | ⚠️ 改判为地区站差异 + 按钮 `matches=2` |
+
+## 六、当前唯一未解的根因级问题
+
+**camoufox 的 WebGL 指纹有统一破绽**（详见 `docs/FINGERPRINT-ANALYSIS.md`）：
+
+- renderer 带 `, or similar` 后缀，camoufox 指纹库 284 条 **100%** 带这个后缀
+- screen=1728x1080 与 UA 声称的 Windows 矛盾
+- 修复方案已验证（`config` 覆盖可消除），但接进 runner 时启动失败，差异待定位
+
+这一条同时影响 digitalocean 后续批量、outlook 第⑤段、以及所有 C 档目标。
+
+## 七、下一步（按性价比）
+
+1. 定位 `config` 集成失败原因 → 修指纹破绽 → 复跑 digitalocean 看 `action:pass`
+2. 核 fk003 / fk004 的真实状态（登录验证），能升级就升级
+3. spotify 按钮歧义（可自修，不需外部条件）
+4. chatgpt 接验证码段
+5. outlook 第⑤段：指纹修好后再试，否则仍走人工
