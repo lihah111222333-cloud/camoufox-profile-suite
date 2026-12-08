@@ -1,0 +1,388 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Desktop Cloud Bridge: built-in 5-second cryptographic UDP port-knocking +
+// TLS-pinned reverse proxy (HTTP + WebSocket) so Camoufox Studio Desktop App
+// can directly knock, log in, manage sub-users/hot-updates, and view live
+// zero-local-data cloud browser streams inside the app without TLS cert prompts.
+
+import crypto from 'node:crypto';
+import dgram from 'node:dgram';
+import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
+import tls from 'node:tls';
+
+export const DEFAULT_CLOUD_CONFIG = Object.freeze({
+    serverUrl: 'https://156.240.236.16:8443',
+    knockToken: '',
+    tlsFingerprintSha256: 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
+    lastUsername: '',
+    lastKnockedAt: null
+});
+
+export function normalizeFingerprint(fp) {
+    return String(fp || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+}
+
+export function decodeKnockToken(rawToken) {
+    const trimmed = String(rawToken || '').trim();
+    if (!trimmed) return null;
+    try {
+        const normalized = trimmed.replace(/-/g, '+').replace(/_/g, '/');
+        const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
+        const decoded = JSON.parse(Buffer.from(normalized + pad, 'base64').toString('utf8'));
+        if (!decoded || typeof decoded !== 'object') return null;
+        const host = String(decoded.host || '').trim();
+        const secret = String(decoded.secret || '').trim();
+        const ports = Array.isArray(decoded.ports)
+            ? decoded.ports.map((p) => Number(p)).filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535)
+            : [];
+        const url = String(decoded.url || (host ? `https://${host}:8443` : '')).trim();
+        if (!host || !secret || ports.length !== 3) return null;
+        return { host, ports, secret, url };
+    } catch {
+        return null;
+    }
+}
+
+export function normalizeCloudConfig(raw = {}) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const token = String(src.knockToken ?? DEFAULT_CLOUD_CONFIG.knockToken).trim();
+    const parsedToken = decodeKnockToken(token);
+    let serverUrl = String(src.serverUrl || parsedToken?.url || DEFAULT_CLOUD_CONFIG.serverUrl).trim().replace(/\/+$/, '');
+    if (serverUrl && !/^https?:\/\//i.test(serverUrl)) {
+        serverUrl = `https://${serverUrl}`;
+    }
+    return {
+        serverUrl: serverUrl || DEFAULT_CLOUD_CONFIG.serverUrl,
+        knockToken: token,
+        tlsFingerprintSha256: String(src.tlsFingerprintSha256 ?? DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256).trim(),
+        lastUsername: String(src.lastUsername || '').trim(),
+        lastKnockedAt: src.lastKnockedAt || null
+    };
+}
+
+export function buildKnockPacket({ step, port, secret, timestampMs = Date.now(), nonce = crypto.randomBytes(8).toString('hex') }) {
+    const payloadToSign = `v1:${step}:${port}:${timestampMs}:${nonce}`;
+    const hmac = crypto.createHmac('sha256', String(secret)).update(payloadToSign).digest('hex');
+    return Buffer.from(`v1:${step}:${timestampMs}:${nonce}:${hmac}`, 'utf8');
+}
+
+export async function sendCloudKnockSequence({ host, ports, secret, delayMs = 120 }) {
+    if (!host || !secret || !Array.isArray(ports) || ports.length !== 3) {
+        throw new Error('敲门配置不完整：需要 host、3 个有序端口与 secret（或粘贴完整 Knock Token）。');
+    }
+    const startedAt = Date.now();
+    const family = net.isIP(host) === 6 ? 'udp6' : 'udp4';
+    const sock = dgram.createSocket(family);
+    try {
+        for (let i = 0; i < ports.length; i++) {
+            const port = Number(ports[i]);
+            const packet = buildKnockPacket({ step: i + 1, port, secret });
+            await new Promise((resolve, reject) => {
+                sock.send(packet, port, host, (err) => (err ? reject(err) : resolve()));
+            });
+            if (i < ports.length - 1 && delayMs > 0) {
+                await new Promise((r) => setTimeout(r, delayMs));
+            }
+        }
+    } finally {
+        try { sock.close(); } catch {}
+    }
+    return {
+        ok: true,
+        host,
+        ports,
+        elapsedMs: Date.now() - startedAt
+    };
+}
+
+export function checkCloudPeerCertificate(cert, expectedFingerprintSha256) {
+    const expected = normalizeFingerprint(expectedFingerprintSha256);
+    if (!expected) return null; // No pin configured -> allow standard or self-signed when rejectUnauthorized=false
+    const actual = normalizeFingerprint(cert?.fingerprint256 || '');
+    if (!actual || actual !== expected) {
+        return new Error(`TLS 证书指纹不匹配（期望 ${expected.slice(0, 16)}…，实际 ${actual ? actual.slice(0, 16) + '…' : '无'}）`);
+    }
+    return null;
+}
+
+export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', timeoutMs = 4500 } = {}) {
+    const parsed = new URL(serverUrl);
+    const isHttps = parsed.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
+
+    return new Promise((resolve) => {
+        const startedAt = Date.now();
+        const opts = {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port: parsed.port || (isHttps ? 443 : 80),
+            path: '/api/health',
+            method: 'GET',
+            timeout: timeoutMs,
+            headers: { Accept: 'application/json' }
+        };
+        if (isHttps) {
+            opts.rejectUnauthorized = !pinnedFp;
+            if (pinnedFp) {
+                opts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+            }
+        }
+
+        const req = mod.request(opts, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+                const raw = Buffer.concat(chunks).toString('utf8');
+                let data = null;
+                try { data = JSON.parse(raw); } catch {}
+                resolve({
+                    ok: res.statusCode === 200 && Boolean(data?.ok),
+                    reachable: true,
+                    status: res.statusCode,
+                    latencyMs: Date.now() - startedAt,
+                    health: data,
+                    error: res.statusCode === 200 ? null : `HTTP ${res.statusCode}`
+                });
+            });
+        });
+        req.on('timeout', () => {
+            req.destroy();
+            resolve({
+                ok: false,
+                reachable: false,
+                status: 0,
+                latencyMs: Date.now() - startedAt,
+                health: null,
+                error: '连接超时（端口可能处于敲门隐身锁定状态，请先点击「5 秒敲门放行」）'
+            });
+        });
+        req.on('error', (err) => {
+            resolve({
+                ok: false,
+                reachable: false,
+                status: 0,
+                latencyMs: Date.now() - startedAt,
+                health: null,
+                error: err?.message || String(err)
+            });
+        });
+        req.end();
+    });
+}
+
+function rewriteLocationHeader(location, upstreamOrigin, proxyPrefix) {
+    if (!location || typeof location !== 'string') return location;
+    if (location.startsWith(upstreamOrigin)) {
+        return proxyPrefix + location.slice(upstreamOrigin.length);
+    }
+    if (location.startsWith('/') && !location.startsWith(proxyPrefix)) {
+        return proxyPrefix + location;
+    }
+    return location;
+}
+
+function rewriteSetCookieForLocalLoopback(setCookieHeader, proxyPrefix) {
+    const list = Array.isArray(setCookieHeader) ? setCookieHeader : (setCookieHeader ? [setCookieHeader] : []);
+    return list.map((cookie) =>
+        String(cookie)
+            .replace(/;\s*Secure\b/gi, '')
+            .replace(/;\s*Path=\/([^;]*)/i, `; Path=${proxyPrefix}/$1`)
+            .replace(/;\s*Path=\/(?=;|$)/i, `; Path=${proxyPrefix}`)
+    );
+}
+
+function rewriteCloudHtmlForProxy(html, proxyPrefix) {
+    // Rewrite root-relative API, WS, noVNC, and viewer paths inside cloud-server HTML
+    // so the embedded console & noVNC viewer work seamlessly under /cloud-proxy/* on localhost.
+    return html
+        .replace(/(['"`])\/api\//g, `$1${proxyPrefix}/api/`)
+        .replace(/(['"`])\/novnc\//g, `$1${proxyPrefix}/novnc/`)
+        .replace(/(['"`])\/ws\/vnc\//g, `$1${proxyPrefix}/ws/vnc/`)
+        .replace(/(['"`])\/viewer\.html/g, `$1${proxyPrefix}/viewer.html`)
+        .replace(/location\.href\s*=\s*['"]\/['"]/g, `location.href='${proxyPrefix}/'`)
+        .replace(/`\$\{proto\}\/\/\$\{location\.host\}\/ws\/vnc\//g, '`${proto}//${location.host}' + proxyPrefix + '/ws/vnc/')
+        .replace(/res\.stream\.viewerUrl/g, `(res.stream.viewerUrl.startsWith('/') ? '${proxyPrefix}' + res.stream.viewerUrl : res.stream.viewerUrl)`);
+}
+
+export function proxyCloudHttpRequest(req, res, { serverUrl, tlsFingerprintSha256 = '', proxyPrefix = '/cloud-proxy' }) {
+    let parsedTarget;
+    try {
+        parsedTarget = new URL(serverUrl);
+    } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: '无效的云服务器地址' }));
+        return;
+    }
+
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    let upstreamPath = reqUrl.pathname.startsWith(proxyPrefix)
+        ? reqUrl.pathname.slice(proxyPrefix.length) || '/'
+        : reqUrl.pathname;
+    if (!upstreamPath.startsWith('/')) upstreamPath = '/' + upstreamPath;
+    upstreamPath += reqUrl.search;
+
+    const isHttps = parsedTarget.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
+
+    const outHeaders = { ...req.headers };
+    delete outHeaders['host'];
+    delete outHeaders['accept-encoding']; // Keep uncompressed for safe HTML path rewriting
+    outHeaders['host'] = parsedTarget.host;
+    outHeaders['origin'] = parsedTarget.origin;
+    if (outHeaders['referer']) {
+        outHeaders['referer'] = `${parsedTarget.origin}${upstreamPath}`;
+    }
+
+    const opts = {
+        protocol: parsedTarget.protocol,
+        hostname: parsedTarget.hostname,
+        port: parsedTarget.port || (isHttps ? 443 : 80),
+        path: upstreamPath,
+        method: req.method,
+        headers: outHeaders,
+        timeout: 120_000
+    };
+    if (isHttps) {
+        opts.rejectUnauthorized = !pinnedFp;
+        if (pinnedFp) {
+            opts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+        }
+    }
+
+    const upstreamReq = mod.request(opts, (upstreamRes) => {
+        const resHeaders = { ...upstreamRes.headers };
+        delete resHeaders['x-frame-options'];
+        // Allow framing inside our own same-origin desktop Studio UI while keeping strict script/connect policy
+        if (resHeaders['content-security-policy']) {
+            resHeaders['content-security-policy'] = String(resHeaders['content-security-policy'])
+                .replace(/frame-ancestors\s+[^;]+/i, "frame-ancestors 'self'");
+        }
+        if (resHeaders['location']) {
+            resHeaders['location'] = rewriteLocationHeader(resHeaders['location'], parsedTarget.origin, proxyPrefix);
+        }
+        if (resHeaders['set-cookie']) {
+            resHeaders['set-cookie'] = rewriteSetCookieForLocalLoopback(resHeaders['set-cookie'], proxyPrefix);
+        }
+
+        const contentType = String(resHeaders['content-type'] || '').toLowerCase();
+        const isHtml = contentType.includes('text/html');
+        if (isHtml) {
+            delete resHeaders['content-length'];
+            delete resHeaders['transfer-encoding'];
+            const chunks = [];
+            upstreamRes.on('data', (c) => chunks.push(c));
+            upstreamRes.on('end', () => {
+                const body = rewriteCloudHtmlForProxy(Buffer.concat(chunks).toString('utf8'), proxyPrefix);
+                resHeaders['content-length'] = String(Buffer.byteLength(body, 'utf8'));
+                res.writeHead(upstreamRes.statusCode || 502, resHeaders);
+                res.end(body);
+            });
+            return;
+        }
+
+        res.writeHead(upstreamRes.statusCode || 502, resHeaders);
+        upstreamRes.pipe(res);
+    });
+
+    upstreamReq.on('timeout', () => {
+        upstreamReq.destroy(new Error('云服务器响应超时（若尚未敲门，请先执行 5 秒敲门放行）'));
+    });
+
+    upstreamReq.on('error', (err) => {
+        if (!res.headersSent) {
+            res.writeHead(502, { 'Content-Type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({
+                error: `无法连接云服务器（${parsedTarget.origin}）：${err?.message || err}`
+            }));
+        } else {
+            try { res.end(); } catch {}
+        }
+    });
+
+    req.pipe(upstreamReq);
+}
+
+export function proxyCloudWebSocketUpgrade(req, clientSocket, head, { serverUrl, tlsFingerprintSha256 = '', proxyPrefix = '/cloud-proxy' }) {
+    let parsedTarget;
+    try {
+        parsedTarget = new URL(serverUrl);
+    } catch {
+        clientSocket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+        clientSocket.destroy();
+        return;
+    }
+
+    const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    let upstreamPath = reqUrl.pathname.startsWith(proxyPrefix)
+        ? reqUrl.pathname.slice(proxyPrefix.length) || '/'
+        : reqUrl.pathname;
+    if (!upstreamPath.startsWith('/')) upstreamPath = '/' + upstreamPath;
+    upstreamPath += reqUrl.search;
+
+    const isHttps = parsedTarget.protocol === 'https:';
+    const targetPort = Number(parsedTarget.port || (isHttps ? 443 : 80));
+    const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
+
+    const onConnected = (upstreamSocket) => {
+        upstreamSocket.setNoDelay?.(true);
+        clientSocket.setNoDelay?.(true);
+
+        const headerLines = [`${req.method || 'GET'} ${upstreamPath} HTTP/1.1`];
+        for (const [rawKey, rawVal] of Object.entries(req.headers)) {
+            if (rawVal === undefined) continue;
+            const k = rawKey.toLowerCase();
+            if (k === 'host' || k === 'origin') continue;
+            if (Array.isArray(rawVal)) {
+                for (const v of rawVal) headerLines.push(`${rawKey}: ${v}`);
+            } else {
+                headerLines.push(`${rawKey}: ${rawVal}`);
+            }
+        }
+        headerLines.push(`Host: ${parsedTarget.host}`);
+        headerLines.push(`Origin: ${parsedTarget.origin}`);
+        headerLines.push('', '');
+
+        upstreamSocket.write(headerLines.join('\r\n'));
+        if (head && head.length > 0) {
+            upstreamSocket.write(head);
+        }
+
+        clientSocket.pipe(upstreamSocket);
+        upstreamSocket.pipe(clientSocket);
+
+        const teardown = () => {
+            if (!clientSocket.destroyed) clientSocket.destroy();
+            if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+        };
+        clientSocket.on('error', teardown);
+        clientSocket.on('close', teardown);
+        upstreamSocket.on('error', teardown);
+        upstreamSocket.on('close', teardown);
+    };
+
+    if (isHttps) {
+        const tlsOpts = {
+            host: parsedTarget.hostname,
+            port: targetPort,
+            servername: net.isIP(parsedTarget.hostname) ? undefined : parsedTarget.hostname,
+            rejectUnauthorized: !pinnedFp
+        };
+        if (pinnedFp) {
+            tlsOpts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+        }
+        const upstreamSocket = tls.connect(tlsOpts, () => onConnected(upstreamSocket));
+        upstreamSocket.on('error', () => {
+            try { clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
+            clientSocket.destroy();
+        });
+    } else {
+        const upstreamSocket = net.createConnection({ host: parsedTarget.hostname, port: targetPort }, () => onConnected(upstreamSocket));
+        upstreamSocket.on('error', () => {
+            try { clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
+            clientSocket.destroy();
+        });
+    }
+}

@@ -1,0 +1,1 @@
+../ops/scripts/publish-cloud-release.mjs

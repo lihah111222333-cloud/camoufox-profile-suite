@@ -1,0 +1,943 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import WebSocket from 'ws';
+import {
+    createCloudDb,
+    generateAdminUsername,
+    generateStrongPassword,
+    hashPasswordAsync,
+    verifyPasswordAsync
+} from '../cloud-server/auth-db.mjs';
+import { createCloudGateway } from '../cloud-server/gateway.mjs';
+
+test('random admin credential generator produces exact 12-char username and 16-char strong password', () => {
+    for (let i = 0; i < 20; i++) {
+        const u = generateAdminUsername(12);
+        const p = generateStrongPassword(16);
+        assert.equal(u.length, 12);
+        assert.match(u, /^[a-z0-9]{12}$/);
+        assert.equal(p.length, 16);
+        assert.match(p, /[A-Z]/);
+        assert.match(p, /[a-z]/);
+        assert.match(p, /[0-9]/);
+        assert.match(p, /[!@#$%^&*\-_+=]/);
+    }
+});
+
+test('cloud gateway enforces RBAC, no-direct-egress, secret redaction, and instant stream kill on revoke', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-test-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const credsPath = path.join(tmpDir, 'admin.json');
+
+    const mockProjects = [{ id: 'proj-1', name: '运营组A', profile_count: 1 }];
+    const mockProxies = [
+        { id: 'px-1', name: 'US-1', kind: 'socks5', host: '1.2.3.4', port: 1080, username: 'u', password: 'secret-proxy-password' }
+    ];
+    const mockProfiles = [
+        {
+            id: 'prof-1',
+            serial_number: 1,
+            name: '账号01',
+            project_id: 'proj-1',
+            project_name: '运营组A',
+            persona_id: 'win-desktop-i5-12400f-rtx3060-16g',
+            proxy_id: 'px-1',
+            proxy: { id: 'px-1', name: 'US-1', kind: 'socks5', host: '1.2.3.4', port: 1080, display: 'socks5://u:secret-proxy-password@1.2.3.4:1080' },
+            account_email: 'acc@example.com',
+            account_password: 'super-secret-password',
+            account_totp: 'JBSWY3DPEHPK3PXP',
+            allow_no_proxy: false
+        },
+        {
+            id: 'prof-noproxy',
+            serial_number: 2,
+            name: '无代理环境',
+            project_id: 'proj-1',
+            project_name: '运营组A',
+            persona_id: 'win-desktop-i5-12400f-rtx3060-16g',
+            proxy_id: null,
+            proxy: null,
+            allow_no_proxy: true
+        }
+    ];
+
+    const fakeSessions = new Map();
+    const fakeStopped = [];
+    const fakeDisconnected = [];
+    const mockStreamManager = {
+        getSession: (pid) => fakeSessions.get(pid) || null,
+        listSessions: () => [...fakeSessions.values()],
+        registerWsClient: () => true,
+        disconnectUserSockets: (uid, pid, reason) => fakeDisconnected.push({ uid, pid, reason }),
+        startStreamSession: async ({ profileId, user, width, height }) => {
+            const s = { profileId, userId: user.id, username: user.username, display: ':40', rfbPort: 5940, width, height, wsClients: new Set(), startedAt: new Date().toISOString() };
+            fakeSessions.set(profileId, s);
+            return s;
+        },
+        stopStreamSession: async (pid, meta) => {
+            fakeSessions.delete(pid);
+            fakeStopped.push({ pid, reason: meta?.reason });
+            return { stopped: true };
+        },
+        terminateUserSessions: async (uid, { reason, allowedProfileIds } = {}) => {
+            const killed = [];
+            for (const [pid, s] of [...fakeSessions.entries()]) {
+                if (s.userId === uid && (!allowedProfileIds || !allowedProfileIds.has(pid))) {
+                    fakeSessions.delete(pid);
+                    fakeStopped.push({ pid, reason });
+                    killed.push(pid);
+                }
+            }
+            return killed;
+        },
+        shutdownAll: async () => { fakeSessions.clear(); }
+    };
+
+    const gateway = createCloudGateway({
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: mockStreamManager,
+        backendRpc: async (method, params) => {
+            if (method === 'projects') return mockProjects;
+            if (method === 'proxies') return mockProxies;
+            if (method === 'profiles') return mockProfiles;
+            if (method === 'save_profile') return { id: params.profile.id || 'prof-new', ...params.profile };
+            if (method === 'export_cookies') return [{ name: 'SID', value: 'xyz' }];
+            return { ok: true };
+        }
+    });
+
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const port = gateway.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+        // 1. Verify initial owner account created with 12-char username & 16-char password in 0600 file
+        assert.equal(gateway.boot.created, true);
+        const savedCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        assert.equal(savedCreds.username.length, 12);
+        assert.equal(savedCreds.password.length, 16);
+
+        // 2. Unauthenticated access rejected
+        const unauthRes = await fetch(`${base}/api/profiles`);
+        assert.equal(unauthRes.status, 401);
+
+        // 3. Admin login
+        const loginRes = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: savedCreds.username, password: savedCreds.password })
+        });
+        assert.equal(loginRes.status, 200);
+        const adminCookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+        // 4. Enforce no-direct-egress: creating or launching profile without proxy MUST fail
+        const noProxyCreate = await fetch(`${base}/api/profiles`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+            body: JSON.stringify({ name: 'test-direct', project_id: 'proj-1', proxy_id: null, allow_no_proxy: true })
+        });
+        assert.equal(noProxyCreate.status, 400);
+
+        const noProxyLaunch = await fetch(`${base}/api/profiles/prof-noproxy/launch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+            body: JSON.stringify({})
+        });
+        assert.equal(noProxyLaunch.status, 409);
+
+        // 5. Admin creates sub-user with operator perms (view + launch only, NO reveal_secrets / export_cookies)
+        const subCreate = await fetch(`${base}/api/admin/users`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+            body: JSON.stringify({
+                display_name: '外部人员A',
+                role: 'member',
+                project_grants: [{ project_id: 'proj-1', perms: ['view', 'launch'] }]
+            })
+        });
+        assert.equal(subCreate.status, 201);
+        const subData = await subCreate.json();
+        assert.equal(subData.credentials.username.length, 12);
+        assert.equal(subData.credentials.password.length, 16);
+
+        // 6. Sub-user logs in
+        const subLogin = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(subData.credentials)
+        });
+        assert.equal(subLogin.status, 200);
+        const subCookie = subLogin.headers.get('set-cookie').split(';')[0];
+
+        // 7. Sub-user sees redacted secrets & cannot export cookies or access admin endpoints
+        const subProfilesRes = await fetch(`${base}/api/profiles`, { headers: { Cookie: subCookie } });
+        const subProfiles = (await subProfilesRes.json()).profiles;
+        const p1 = subProfiles.find((p) => p.id === 'prof-1');
+        assert.ok(p1);
+        assert.equal(p1.account_password, '••••••••');
+        assert.equal(p1.account_totp, '••••••••');
+        assert.ok(!p1.proxy.display.includes('secret-proxy-password'));
+
+        const cookieExportRes = await fetch(`${base}/api/profiles/prof-1/cookies`, { headers: { Cookie: subCookie } });
+        assert.equal(cookieExportRes.status, 403);
+
+        const adminAttempt = await fetch(`${base}/api/admin/users`, { headers: { Cookie: subCookie } });
+        assert.equal(adminAttempt.status, 403);
+
+        // 8. Sub-user launches cloud browser stream
+        const launchRes = await fetch(`${base}/api/profiles/prof-1/launch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: subCookie },
+            body: JSON.stringify({})
+        });
+        assert.equal(launchRes.status, 200);
+        assert.ok(fakeSessions.has('prof-1'));
+
+        // 9. Admin revokes project grant -> active stream is IMMEDIATELY terminated & WS disconnected!
+        const revokeRes = await fetch(`${base}/api/admin/users/${subData.user.id}/project-grants/proj-1`, {
+            method: 'DELETE',
+            headers: { Cookie: adminCookie }
+        });
+        assert.equal(revokeRes.status, 200);
+        const revokeBody = await revokeRes.json();
+        assert.deepEqual(revokeBody.terminatedStreams, ['prof-1']);
+        assert.equal(fakeSessions.has('prof-1'), false);
+        assert.ok(fakeDisconnected.some((d) => d.uid === subData.user.id));
+
+        // 10. Sub-user now sees 0 profiles and cannot launch anymore
+        const afterProfiles = await (await fetch(`${base}/api/profiles`, { headers: { Cookie: subCookie } })).json();
+        assert.equal(afterProfiles.profiles.length, 0);
+        const relaunchRes = await fetch(`${base}/api/profiles/prof-1/launch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Cookie: subCookie },
+            body: JSON.stringify({})
+        });
+        assert.equal(relaunchRes.status, 403);
+    } finally {
+        await gateway.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('async scrypt hashing, DB cleanupExpired, and owner protection in auth-db', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-authdb-test-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const db = createCloudDb(dbPath);
+    try {
+        const hash = await hashPasswordAsync('MyStrongPass123!');
+        assert.equal(await verifyPasswordAsync('MyStrongPass123!', hash), true);
+        assert.equal(await verifyPasswordAsync('WrongPass', hash), false);
+
+        const boot = db.bootstrapAdmin({});
+        const ownerId = boot.user.id;
+        const adminUser = await db.createUser({
+            username: 'secondadmin1',
+            password: 'AdminPassword123!',
+            role: 'admin',
+            actor: boot.user
+        });
+
+        // Non-owner admin cannot modify, delete, or revoke owner
+        await assert.rejects(
+            () => db.updateUser(ownerId, { password: 'HijackedPassword1!' }, { actor: adminUser }),
+            (err) => err.status === 403
+        );
+        assert.throws(
+            () => db.deleteUser(ownerId, { actor: adminUser }),
+            (err) => err.status === 403
+        );
+        assert.throws(
+            () => db.revokeAllUserSessions(ownerId, { actor: adminUser }),
+            (err) => err.status === 403
+        );
+
+        // Insert an old expired session and verify cleanupExpired prunes it
+        const oldIso = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+        db.db.prepare(`
+            INSERT INTO sessions (id, user_id, token_hash, token_version, ip, user_agent, created_at, expires_at)
+            VALUES ('old-sess', ?, 'deadbeef', 1, '127.0.0.1', 'test', ?, ?)
+        `).run(adminUser.id, oldIso, oldIso);
+        const cleaned = db.cleanupExpired({ sessionRetentionMs: 7 * 24 * 60 * 60 * 1000, maxAuditRows: 100 });
+        assert.ok(cleaned.deletedSessions >= 1);
+    } finally {
+        db.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('cloud gateway enforces CSRF/Origin, CSWSH, owner protection, profile field whitelist, peer stop denial, proxy checks, and initial-admin.json cleanup', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-sec-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const credsPath = path.join(tmpDir, 'initial-admin.json');
+
+    const rpcCalls = [];
+    const mockProjects = [
+        { id: 'proj-1', name: '组A', profile_count: 1 },
+        { id: 'proj-2', name: '组B', profile_count: 0 }
+    ];
+    const mockProxies = [
+        { id: 'px-1', name: 'US-1', kind: 'socks5', host: '1.2.3.4', port: 1080, username: 'u', password: 'secret' },
+        { id: 'px-wg', name: 'WG-1', kind: 'wireguard', host: '5.6.7.8', port: 51820 }
+    ];
+    const mockProfiles = [
+        {
+            id: 'prof-1',
+            serial_number: 1,
+            name: '账号01',
+            project_id: 'proj-1',
+            project_name: '组A',
+            persona_id: 'win-desktop-i5-12400f-rtx3060-16g',
+            proxy_id: 'px-1',
+            proxy: { id: 'px-1', name: 'US-1', kind: 'socks5', host: '1.2.3.4', port: 1080 },
+            overrides: { ua: 'orig' },
+            timezone: 'America/New_York',
+            languages: ['en-US'],
+            start_urls: ['https://example.com'],
+            account_email: 'acc@example.com',
+            account_password: 'top-secret-password',
+            account_totp: 'JBSWY3DPEHPK3PXP',
+            allow_no_proxy: false
+        }
+    ];
+
+    // Mock local VNC TCP echo server for WebSocket upgrade + data test
+    const vncServer = net.createServer((sock) => {
+        sock.write(Buffer.from('RFB 003.008\n'));
+        sock.on('data', (d) => sock.write(d));
+    });
+    await new Promise((resolve) => vncServer.listen(0, '127.0.0.1', resolve));
+    const vncPort = vncServer.address().port;
+
+    const fakeSessions = new Map();
+    const registeredClients = [];
+    const disconnectedCalls = [];
+    const mockStreamManager = {
+        getSession: (pid) => fakeSessions.get(pid) || null,
+        listSessions: () => [...fakeSessions.values()],
+        registerWsClient: (pid, client) => {
+            registeredClients.push({ pid, client });
+            const s = fakeSessions.get(pid);
+            if (s) s.wsClients.add(client);
+            return true;
+        },
+        disconnectUserSockets: (uid, pid, reason, opts) => {
+            disconnectedCalls.push({ uid, pid, reason, opts });
+        },
+        startStreamSession: async ({ profileId, user, width, height }) => {
+            const s = {
+                profileId,
+                userId: user.id,
+                username: user.username,
+                display: ':41',
+                rfbPort: vncPort,
+                width,
+                height,
+                wsClients: new Set(),
+                startedAt: new Date().toISOString()
+            };
+            fakeSessions.set(profileId, s);
+            return s;
+        },
+        stopStreamSession: async (pid) => {
+            fakeSessions.delete(pid);
+            return { stopped: true };
+        },
+        terminateUserSessions: async (uid, { allowedProfileIds } = {}) => {
+            const killed = [];
+            for (const [pid, s] of [...fakeSessions.entries()]) {
+                if (s.userId === uid && (!allowedProfileIds || !allowedProfileIds.has(pid))) {
+                    fakeSessions.delete(pid);
+                    killed.push(pid);
+                }
+            }
+            return killed;
+        },
+        shutdownAll: async () => { fakeSessions.clear(); }
+    };
+
+    const gateway = createCloudGateway({
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: mockStreamManager,
+        backendRpc: async (method, params) => {
+            rpcCalls.push({ method, params });
+            if (method === 'projects') return mockProjects;
+            if (method === 'proxies') return mockProxies;
+            if (method === 'profiles') return mockProfiles;
+            if (method === 'check_proxy') return { ok: true, proxyId: params.proxyId };
+            if (method === 'save_profile') return { id: params.profile.id || 'prof-new', ...params.profile };
+            if (method === 'delete_proxy') return { deleted: true };
+            if (method === 'delete_project') {
+                for (const p of mockProfiles) {
+                    if (p.project_id === params.id) p.project_id = null;
+                }
+                return { deleted: true };
+            }
+            return { ok: true };
+        }
+    });
+
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const port = gateway.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const wsBase = `ws://127.0.0.1:${port}`;
+
+    try {
+        const ownerCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+
+        // 1. HTML responses include CSP & HEAD static file works
+        const htmlHead = await fetch(`${base}/`, { method: 'HEAD' });
+        assert.equal(htmlHead.status, 200);
+        assert.ok(htmlHead.headers.get('content-security-policy')?.includes("frame-ancestors 'none'"));
+        assert.ok(Number(htmlHead.headers.get('content-length')) > 0);
+
+        // 2. CSRF Origin & Content-Type enforcement
+        const crossOriginLogin = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+            body: JSON.stringify(ownerCreds)
+        });
+        assert.equal(crossOriginLogin.status, 403);
+
+        const crossSiteHeader = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'cross-site' },
+            body: JSON.stringify(ownerCreds)
+        });
+        assert.equal(crossSiteHeader.status, 403);
+
+        const wrongContentType = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain', Origin: base },
+            body: JSON.stringify(ownerCreds)
+        });
+        assert.equal(wrongContentType.status, 415);
+
+        // 3. Owner login
+        const ownerLogin = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base },
+            body: JSON.stringify(ownerCreds)
+        });
+        assert.equal(ownerLogin.status, 200);
+        const ownerCookie = ownerLogin.headers.get('set-cookie').split(';')[0];
+
+        // 4. Create secondary admin, editor (edit_profile only), and two operators (peerA, peerB)
+        const createSub = async (payload) => {
+            const r = await fetch(`${base}/api/admin/users`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Origin: base, Cookie: ownerCookie },
+                body: JSON.stringify(payload)
+            });
+            assert.equal(r.status, 201);
+            return r.json();
+        };
+        const loginUser = async (creds) => {
+            const r = await fetch(`${base}/api/auth/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Origin: base },
+                body: JSON.stringify(creds)
+            });
+            assert.equal(r.status, 200);
+            return r.headers.get('set-cookie').split(';')[0];
+        };
+
+        const admin2 = await createSub({ display_name: 'Admin2', role: 'admin' });
+        const editor = await createSub({
+            display_name: 'Editor',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-1', perms: ['view', 'launch', 'edit_profile'] }]
+        });
+        const peerB = await createSub({
+            display_name: 'PeerB',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-1', perms: ['view', 'launch'] }]
+        });
+
+        const admin2Cookie = await loginUser(admin2.credentials);
+        const editorCookie = await loginUser(editor.credentials);
+        const peerBCookie = await loginUser(peerB.credentials);
+
+        // 5. Non-owner admin cannot reset/modify/kick owner
+        const patchOwner = await fetch(`${base}/api/admin/users/${gateway.boot.user.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: admin2Cookie },
+            body: JSON.stringify({ password: 'NewPassword12345!' })
+        });
+        assert.equal(patchOwner.status, 403);
+
+        const kickOwner = await fetch(`${base}/api/admin/users/${gateway.boot.user.id}/kick`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: admin2Cookie }
+        });
+        assert.equal(kickOwner.status, 403);
+
+        // 6. GET /api/proxies restricted for low-priv member without edit_proxy/create_profile
+        const peerProxies = await fetch(`${base}/api/proxies`, { headers: { Cookie: peerBCookie } });
+        assert.equal(peerProxies.status, 403);
+
+        // 7. POST /api/proxies/:id/check passes { proxyId: id }
+        const checkPx = await fetch(`${base}/api/proxies/px-1/check`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: ownerCookie }
+        });
+        assert.equal(checkPx.status, 200);
+        const checkBody = await checkPx.json();
+        assert.equal(checkBody.result.proxyId, 'px-1');
+
+        // 8. POST /api/profiles field whitelist, wireguard rejection, project_id move denial, redacted response
+        const tamperOverrides = await fetch(`${base}/api/profiles`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: editorCookie },
+            body: JSON.stringify({ id: 'prof-1', name: 'Renamed', overrides: { ua: 'evil' } })
+        });
+        assert.equal(tamperOverrides.status, 403);
+
+        const tamperMoveProj = await fetch(`${base}/api/profiles`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: editorCookie },
+            body: JSON.stringify({ id: 'prof-1', name: 'Renamed', project_id: 'proj-2' })
+        });
+        assert.equal(tamperMoveProj.status, 403);
+
+        const allowedEdit = await fetch(`${base}/api/profiles`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: editorCookie },
+            body: JSON.stringify({
+                id: 'prof-1',
+                name: 'Renamed-OK',
+                notes: 'safe note',
+                project_name_new: 'ShouldBeStripped',
+                account_password: 'attempt-overwrite'
+            })
+        });
+        assert.equal(allowedEdit.status, 200);
+        const editedJson = await allowedEdit.json();
+        assert.equal(editedJson.profile.account_password, '••••••••');
+        assert.equal(editedJson.profile.account_totp, '••••••••');
+        const lastSaveCall = [...rpcCalls].reverse().find((c) => c.method === 'save_profile');
+        assert.equal(lastSaveCall.params.profile.project_name_new, undefined);
+        assert.equal(lastSaveCall.params.profile.account_password, 'top-secret-password');
+
+        // Wireguard / nonexistent proxy rejected on create
+        const wgCreate = await fetch(`${base}/api/profiles`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: ownerCookie },
+            body: JSON.stringify({ name: 'wg-prof', project_id: 'proj-1', proxy_id: 'px-wg' })
+        });
+        assert.equal(wgCreate.status, 400);
+
+        const missingPxCreate = await fetch(`${base}/api/profiles`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: ownerCookie },
+            body: JSON.stringify({ name: 'bad-px', project_id: 'proj-1', proxy_id: 'does-not-exist' })
+        });
+        assert.equal(missingPxCreate.status, 400);
+
+        // 9. Editor launches prof-1; PeerB CANNOT stop editor's active session; DELETE /api/proxies/px-1 returns 409
+        const launchRes = await fetch(`${base}/api/profiles/prof-1/launch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: editorCookie },
+            body: JSON.stringify({})
+        });
+        assert.equal(launchRes.status, 200);
+
+        const peerStop = await fetch(`${base}/api/profiles/prof-1/stop`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: peerBCookie }
+        });
+        assert.equal(peerStop.status, 403);
+
+        const delBusyProxy = await fetch(`${base}/api/proxies/px-1`, {
+            method: 'DELETE',
+            headers: { Origin: base, Cookie: ownerCookie }
+        });
+        assert.equal(delBusyProxy.status, 409);
+
+        // 10. CSWSH Origin check on /ws/vnc/:id + viewer registration { ws, userId, sessionId }
+        await assert.rejects(() => new Promise((resolve, reject) => {
+            const ws = new WebSocket(`${wsBase}/ws/vnc/prof-1`, {
+                headers: { Cookie: editorCookie, Origin: 'https://evil.example' }
+            });
+            ws.once('open', () => { ws.close(); resolve(); });
+            ws.once('unexpected-response', (_req, res) => reject(new Error(`status:${res.statusCode}`)));
+            ws.once('error', reject);
+        }), /status:403/);
+
+        // Same-origin WS connects cleanly and registers { ws, userId, sessionId }
+        const firstMsg = await new Promise((resolve, reject) => {
+            const ws = new WebSocket(`${wsBase}/ws/vnc/prof-1`, {
+                headers: { Cookie: editorCookie, Origin: base }
+            });
+            ws.once('message', (data) => {
+                ws.close();
+                resolve(Buffer.from(data).toString('utf8'));
+            });
+            ws.once('error', reject);
+        });
+        assert.equal(firstMsg, 'RFB 003.008\n');
+        assert.equal(registeredClients.length, 1);
+        assert.equal(registeredClients[0].client.userId, editor.user.id);
+        assert.ok(registeredClients[0].client.sessionId);
+
+        // 11. Owner change-password disconnects old sessions with excludeSessionId & unlinks initial-admin.json
+        assert.equal(fs.existsSync(credsPath), true);
+        const newOwnerPw = 'RotatedOwnerPass#2026!';
+        const chPw = await fetch(`${base}/api/auth/change-password`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: ownerCookie },
+            body: JSON.stringify({ currentPassword: ownerCreds.password, newPassword: newOwnerPw })
+        });
+        assert.equal(chPw.status, 200);
+        assert.equal(fs.existsSync(credsPath), false);
+        const ownerDisconn = disconnectedCalls.find((d) => d.uid === gateway.boot.user.id && d.opts?.excludeSessionId);
+        assert.ok(ownerDisconn);
+
+        // Old owner cookie is now invalid; new owner cookie works
+        const oldCookieCheck = await fetch(`${base}/api/auth/me`, { headers: { Cookie: ownerCookie } });
+        assert.equal(oldCookieCheck.status, 401);
+        const rotatedOwnerCookie = chPw.headers.get('set-cookie').split(';')[0];
+        const newCookieCheck = await fetch(`${base}/api/auth/me`, { headers: { Cookie: rotatedOwnerCookie } });
+        assert.equal(newCookieCheck.status, 200);
+
+        // 12. DELETE /api/projects/proj-1 terminates editor's active stream formerly in proj-1
+        assert.equal(fakeSessions.has('prof-1'), true);
+        const delProj = await fetch(`${base}/api/projects/proj-1`, {
+            method: 'DELETE',
+            headers: { Origin: base, Cookie: rotatedOwnerCookie }
+        });
+        assert.equal(delProj.status, 200);
+        assert.equal(fakeSessions.has('prof-1'), false);
+
+        // 13. Revoking grant while user only has a pending in-flight launch still invokes terminateUserSessions
+        let pendingForPeerB = true;
+        let terminateCalledForPeerB = false;
+        mockStreamManager.hasPendingStarts = (uid = null) => (uid ? (uid === peerB.user.id && pendingForPeerB) : pendingForPeerB);
+        const origTerminate = mockStreamManager.terminateUserSessions;
+        mockStreamManager.terminateUserSessions = async (uid, opts) => {
+            if (uid === peerB.user.id) {
+                terminateCalledForPeerB = true;
+                pendingForPeerB = false;
+            }
+            return origTerminate(uid, opts);
+        };
+        const revokePendingRes = await fetch(`${base}/api/admin/users/${peerB.user.id}/project-grants/proj-1`, {
+            method: 'DELETE',
+            headers: { Origin: base, Cookie: rotatedOwnerCookie }
+        });
+        assert.equal(revokePendingRes.status, 200);
+        assert.equal(terminateCalledForPeerB, true);
+    } finally {
+        await gateway.close();
+        await new Promise((resolve) => vncServer.close(resolve));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('cloud gateway forwards X-Camoufox-Internal-Token and fails loud when backend strictNoDirectEgress is false', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-handshake-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const credsPath = path.join(tmpDir, 'admin.json');
+
+    let seenHealthToken = null;
+    let seenRpcToken = null;
+    let backendStrictFlag = false;
+
+    const mockBackend = http.createServer((req, res) => {
+        if (req.url === '/api/health') {
+            seenHealthToken = req.headers['x-camoufox-internal-token'] || null;
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true, strictNoDirectEgress: backendStrictFlag }));
+            return;
+        }
+        if (req.url === '/rpc' && req.method === 'POST') {
+            seenRpcToken = req.headers['x-camoufox-internal-token'] || null;
+            let raw = '';
+            req.on('data', (c) => { raw += c; });
+            req.on('end', () => {
+                const { method } = JSON.parse(raw || '{}');
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                if (method === 'profiles') {
+                    res.end(JSON.stringify({
+                        result: [{ id: 'p1', name: 'P1', project_id: 'proj-1', proxy_id: 'px-1' }]
+                    }));
+                    return;
+                }
+                res.end(JSON.stringify({ result: [] }));
+            });
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise((resolve) => mockBackend.listen(0, '127.0.0.1', resolve));
+    const backendPort = mockBackend.address().port;
+
+    const gateway = createCloudGateway({
+        dbPath,
+        credentialsFile: credsPath,
+        backendUrl: `http://127.0.0.1:${backendPort}`,
+        internalToken: 'secret-internal-token-xyz',
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: {
+            getSession: () => null,
+            listSessions: () => [],
+            registerWsClient: () => true,
+            disconnectUserSockets: () => {},
+            startStreamSession: async ({ profileId, width, height }) => ({
+                profileId, display: ':42', rfbPort: 5942, width, height, wsClients: new Set()
+            }),
+            stopStreamSession: async () => ({ stopped: true }),
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        }
+    });
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const port = gateway.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+        // Health fails loud when backend does not confirm strictNoDirectEgress
+        const h1 = await (await fetch(`${base}/api/health`)).json();
+        assert.equal(h1.strictEgressVerified, false);
+        assert.equal(h1.ok, false);
+        assert.equal(seenHealthToken, 'secret-internal-token-xyz');
+
+        const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        const login = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base },
+            body: JSON.stringify(creds)
+        });
+        const cookie = login.headers.get('set-cookie').split(';')[0];
+
+        // Launch refused with 503 when strictNoDirectEgress mismatch
+        const launchBlocked = await fetch(`${base}/api/profiles/p1/launch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: cookie },
+            body: JSON.stringify({})
+        });
+        assert.equal(launchBlocked.status, 503);
+
+        // Once backend enables strictNoDirectEgress, health & launch pass and RPC carries token
+        backendStrictFlag = true;
+        const h2 = await (await fetch(`${base}/api/health`)).json();
+        assert.equal(h2.strictEgressVerified, true);
+        assert.equal(h2.ok, true);
+
+        const launchOk = await fetch(`${base}/api/profiles/p1/launch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: cookie },
+            body: JSON.stringify({})
+        });
+        assert.equal(launchOk.status, 200);
+        assert.equal(seenRpcToken, 'secret-internal-token-xyz');
+    } finally {
+        await gateway.close();
+        await new Promise((resolve) => mockBackend.close(resolve));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('cloud gateway mounts admin hot-update endpoints and authenticated client release endpoints', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-update-gw-'));
+    const appRoot = path.join(tmpDir, 'app');
+    const dataDir = path.join(tmpDir, 'data');
+    const dbPath = path.join(dataDir, 'cloud.sqlite');
+    const credsPath = path.join(dataDir, 'admin.json');
+
+    // Seed isolated fake appRoot for safe live hot-update testing
+    fs.mkdirSync(path.join(appRoot, 'cloud-server', 'public'), { recursive: true });
+    fs.mkdirSync(path.join(appRoot, 'desktop'), { recursive: true });
+    fs.writeFileSync(path.join(appRoot, 'desktop', 'package.json'), JSON.stringify({ name: 'desktop', version: '1.2.3' }));
+    fs.writeFileSync(path.join(appRoot, 'cloud-server', 'public', 'index.html'), '<h1>v1</h1>\n');
+
+    // Helper to create a valid tar.gz buffer containing files
+    const makeTarGz = (entries) => {
+        const srcDir = fs.mkdtempSync(path.join(tmpDir, 'tar-src-'));
+        const tarPath = path.join(srcDir, 'release.tar.gz');
+        const files = [];
+        for (const [rel, content] of Object.entries(entries)) {
+            const full = path.join(srcDir, 'root', rel);
+            fs.mkdirSync(path.dirname(full), { recursive: true });
+            fs.writeFileSync(full, content);
+            files.push(rel);
+        }
+        execFileSync('tar', ['-czf', tarPath, '-C', path.join(srcDir, 'root'), ...files], {
+            env: { ...process.env, COPYFILE_DISABLE: '1' }
+        });
+        return fs.readFileSync(tarPath);
+    };
+
+    const gateway = createCloudGateway({
+        appRoot,
+        dataDir,
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: {
+            getSession: () => null,
+            listSessions: () => [],
+            registerWsClient: () => true,
+            disconnectUserSockets: () => {},
+            startStreamSession: async () => { throw new Error('unused'); },
+            stopStreamSession: async () => ({ stopped: true }),
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        backendRpc: async () => []
+    });
+
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const port = gateway.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+
+    try {
+        // 1. /api/health reports current version & pendingRestart
+        const health = await (await fetch(`${base}/api/health`)).json();
+        assert.equal(health.version, '1.2.3');
+        assert.equal(health.pendingRestart, null);
+
+        const creds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        const adminLogin = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base },
+            body: JSON.stringify(creds)
+        });
+        const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+
+        // Create non-admin member
+        const subCreate = await (await fetch(`${base}/api/admin/users`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: adminCookie },
+            body: JSON.stringify({ display_name: 'Member', role: 'member' })
+        })).json();
+        const memberLogin = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base },
+            body: JSON.stringify(subCreate.credentials)
+        });
+        const memberCookie = memberLogin.headers.get('set-cookie').split(';')[0];
+
+        // 2. Non-admin gets 403 on all /api/admin/update/* & /api/admin/releases/publish endpoints
+        const memberStatus = await fetch(`${base}/api/admin/update/status`, { headers: { Cookie: memberCookie } });
+        assert.equal(memberStatus.status, 403);
+        const memberUpload = await fetch(`${base}/api/admin/update/upload`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/gzip', Origin: base, Cookie: memberCookie },
+            body: Buffer.from('not-allowed')
+        });
+        assert.equal(memberUpload.status, 403);
+        const memberRollback = await fetch(`${base}/api/admin/update/rollback`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: memberCookie },
+            body: JSON.stringify({})
+        });
+        assert.equal(memberRollback.status, 403);
+
+        // 3. Admin GET /api/admin/update/status returns version & backups
+        const statusRes = await fetch(`${base}/api/admin/update/status`, { headers: { Cookie: adminCookie } });
+        assert.equal(statusRes.status, 200);
+        const statusJson = await statusRes.json();
+        assert.equal(statusJson.ok, true);
+        assert.equal(statusJson.status.version, '1.2.3');
+        assert.ok(Array.isArray(statusJson.status.backups));
+
+        // 4. Admin POST /api/admin/update/upload with bad SHA-256 rejected 400
+        const staticTar = makeTarGz({
+            'cloud-server/public/index.html': '<h1>v2-hot-reloaded</h1>\n'
+        });
+        const goodSha = crypto.createHash('sha256').update(staticTar).digest('hex');
+        const badSha = '0'.repeat(64);
+
+        const badShaRes = await fetch(`${base}/api/admin/update/upload`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/gzip',
+                'X-Release-SHA256': badSha,
+                Origin: base,
+                Cookie: adminCookie
+            },
+            body: staticTar
+        });
+        assert.equal(badShaRes.status, 400);
+        assert.equal(fs.readFileSync(path.join(appRoot, 'cloud-server', 'public', 'index.html'), 'utf8'), '<h1>v1</h1>\n');
+
+        // 5. Valid static-only tarball hot-updates with 200 and restartRequired === false
+        const okUpload = await fetch(`${base}/api/admin/update/upload?defer=1`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/gzip',
+                'X-Release-SHA256': goodSha,
+                Origin: base,
+                Cookie: adminCookie
+            },
+            body: staticTar
+        });
+        assert.equal(okUpload.status, 200);
+        const okJson = await okUpload.json();
+        assert.equal(okJson.ok, true);
+        assert.equal(okJson.hotReloaded, true);
+        assert.equal(okJson.restartRequired, false);
+        assert.equal(okJson.mode, 'static-live');
+        assert.equal(
+            fs.readFileSync(path.join(appRoot, 'cloud-server', 'public', 'index.html'), 'utf8'),
+            '<h1>v2-hot-reloaded</h1>\n'
+        );
+
+        // 6. Publish client release as admin; authenticated member can read /api/releases/latest and download/HEAD it
+        const assetPayload = Buffer.from('FAKE-DESKTOP-INSTALLER-BINARY-v1.3.0');
+        const pubRes = await fetch(
+            `${base}/api/admin/releases/publish?version=1.3.0&platform=macos-arm64&filename=camoufox-1.3.0.dmg&notes=release-notes`,
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/octet-stream',
+                    Origin: base,
+                    Cookie: adminCookie
+                },
+                body: assetPayload
+            }
+        );
+        assert.equal(pubRes.status, 200);
+        const pubJson = await pubRes.json();
+        assert.equal(pubJson.release.version, '1.3.0');
+
+        const latestRes = await fetch(`${base}/api/releases/latest`, { headers: { Cookie: memberCookie } });
+        assert.equal(latestRes.status, 200);
+        const latestJson = await latestRes.json();
+        assert.equal(latestJson.release.version, '1.3.0');
+        assert.equal(latestJson.release.platforms['macos-arm64'].filename, 'camoufox-1.3.0.dmg');
+
+        const dlHead = await fetch(`${base}/api/releases/download/camoufox-1.3.0.dmg`, {
+            method: 'HEAD',
+            headers: { Cookie: memberCookie }
+        });
+        assert.equal(dlHead.status, 200);
+        assert.equal(Number(dlHead.headers.get('content-length')), assetPayload.length);
+        assert.ok(dlHead.headers.get('content-disposition')?.includes('camoufox-1.3.0.dmg'));
+
+        const dlGet = await fetch(`${base}/api/releases/download/camoufox-1.3.0.dmg`, {
+            headers: { Cookie: memberCookie }
+        });
+        assert.equal(dlGet.status, 200);
+        assert.deepEqual(Buffer.from(await dlGet.arrayBuffer()), assetPayload);
+    } finally {
+        await gateway.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

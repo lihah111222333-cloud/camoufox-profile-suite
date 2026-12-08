@@ -12,7 +12,7 @@
 //   2) /api/v1/frontend/devices      兜底：同国家带 SIM 号的设备
 // 收码走 /api/v1/sms/messages?phone=... 轮询 + extractVerificationCode。
 
-import { createEdgeClient, extractVerificationCode } from '../../../desktop/edge-client.mjs';
+import { createEdgeClient, extractVerificationCode } from '../../../fingerprint/desktop/edge-client.mjs';
 
 const COUNTRY_DIAL = {
     US: '+1', GB: '+44', VN: '+84', ID: '+62', PH: '+63', TH: '+66',

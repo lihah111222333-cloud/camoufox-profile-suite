@@ -84,11 +84,15 @@ _shared_sslkeylog.txt
 *.har
 
 
-# Local HTTP Desktop UI shell build artifacts
+# Local HTTP Desktop UI shell build artifacts (both root compat and fingerprint/ sub-repo)
 desktop/node_modules/
 desktop/dist/
 desktop/src-tauri/target/
 desktop/src-tauri/resources/
+fingerprint/desktop/node_modules/
+fingerprint/desktop/dist/
+fingerprint/desktop/src-tauri/target/
+fingerprint/desktop/src-tauri/resources/
 __pycache__/
 *.pyc
 farm/state/
@@ -97,10 +101,15 @@ farm/.cache/
 # Runtime account output (SIM numbers / proxy creds)
 accounts/
 
+# Cloud gateway runtime secrets / SQLite / TLS keys / rollback snapshots
+cloud-server/data/
+ops/cloud-server/data/
+
 # 服务器接入资料（含 SSH 私钥），只放本地，绝不入库
 服务器/
 
 sandbox/captcha-js/friendly/
+farm/sandbox/captcha-js/friendly/
 refer/
 farm/state/tunnels.json
 _*.mjs

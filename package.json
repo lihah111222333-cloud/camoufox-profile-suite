@@ -1,6 +1,7 @@
 {
   "name": "@code-root/gmail-account-creator",
-  "version": "1.0.0",
+  "version": "1.0.3",
+  "mainVersion": "1.0.03",
   "description": "Automated Gmail signup with antidetect (GPM/Dolphin), Puppeteer, OMO Captcha & SMS APIs — proxies and human-like flows to reduce ban risk.",
   "main": "src/index.js",
   "type": "module",
@@ -94,6 +95,8 @@
     "hot:reload": "node scripts/hot-reload.mjs",
     "ui:build": "npm --prefix desktop run build",
     "desktop:build": "npm --prefix desktop run app:build",
+    "desktop:build:both": "npm --prefix desktop run app:build:both",
+    "desktop:build:client": "npm --prefix desktop run app:build:client",
     "setup:camoufox": "node scripts/ensure-camoufox-baseline.js",
     "postinstall": "node scripts/ensure-camoufox-baseline.js --postinstall",
     "list-folders": "node scripts/list-dolphin-folders.js",
@@ -111,7 +114,12 @@
     "verify:auto": "node scripts/verify-auto.mjs",
     "edge:cli": "node scripts/edge-cli.mjs",
     "netd-batch-gmail": "node scripts/netd-batch-gmail.mjs",
-    "verify:full": "node scripts/verify-full.mjs"
+    "verify:full": "node scripts/verify-full.mjs",
+    "hooks:install": "git config core.hooksPath .githooks && chmod +x .githooks/pre-commit .githooks/commit-msg ops/scripts/version-guard.mjs",
+    "version:current": "node ops/scripts/version-guard.mjs current",
+    "version:next": "node ops/scripts/version-guard.mjs next",
+    "version:bump": "node ops/scripts/version-guard.mjs bump",
+    "test:version-guard": "node --test tests/version-guard.test.mjs"
   },
   "keywords": [
     "gmail",
@@ -145,7 +153,8 @@
     "dotenv": "^16.3.0",
     "gologin": "^2.1.33",
     "playwright-core": "1.62.0",
-    "puppeteer-core": "^21.0.0"
+    "puppeteer-core": "^21.0.0",
+    "ws": "^8.16.0"
   },
   "devDependencies": {
     "jsqr": "^1.4.0",

@@ -106,7 +106,7 @@ async function runJob({ job, options, ledger, log }) {
     let manager = null;
 
     try {
-        const { createAndStartProfile } = await import('../../src/camoufox/profile.js');
+        const { createAndStartProfile } = await import('../../fingerprint/src/camoufox/profile.js');
         log?.(`[${profileId}] 启动 Camoufox 环境 (${job.country})`);
         // Firefox 不认 socks5h：远端 DNS 要靠 prefs 打开，否则 figma.com 在本地解析失败，
         // 表现是 goto 60s 超时（不是站点拒绝、也不是隧道不可用）。
@@ -175,7 +175,7 @@ async function runJob({ job, options, ledger, log }) {
 
         // warmup：先访问无关页面，产生正常轨迹
         if (target.warmup?.pages > 0) {
-            const { humanScroll, simulateReading } = await import('../../src/utils/human-behavior.js');
+            const { humanScroll, simulateReading } = await import('../../fingerprint/src/utils/human-behavior.js');
             try {
                 await page.goto('https://example.com', { waitUntil: 'domcontentloaded', timeout: 30000 });
                 for (let i = 0; i < target.warmup.pages; i += 1) {
@@ -186,7 +186,7 @@ async function runJob({ job, options, ledger, log }) {
             } catch { /* warmup 失败不阻断 */ }
         }
 
-        const human = await import('../../src/utils/human-behavior.js').catch(() => null);
+        const human = await import('../../fingerprint/src/utils/human-behavior.js').catch(() => null);
 
         // 专用 handler：Google 复用仓库已有的分步流程，不在 farm 里重写
         const handlers = {

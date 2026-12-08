@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Camoufox 云端浏览器画面</title>
+  <style>
+    :root {
+      --bg: #0b0e14;
+      --panel: #141923;
+      --border: #252e3f;
+      --text: #e6edf3;
+      --muted: #8b949e;
+      --accent: #3b82f6;
+      --danger: #ef4444;
+      --ok: #22c55e;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body { width: 100%; height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+    .topbar {
+      height: 44px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 14px;
+      gap: 12px;
+      font-size: 13px;
+    }
+    .left, .right { display: flex; align-items: center; gap: 10px; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; display: inline-block; }
+    .dot.ok { background: var(--ok); }
+    .dot.err { background: var(--danger); }
+    .badge { padding: 2px 8px; border-radius: 999px; background: rgba(59,130,246,.16); color: #93c5fd; font-size: 11px; border: 1px solid rgba(59,130,246,.3); }
+    button {
+      background: #1f2937;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover:not(:disabled) { background: #2c374b; }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    button.danger { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.45); color: #fecaca; }
+    button.danger:hover:not(:disabled) { background: rgba(239,68,68,.32); }
+    #screen {
+      width: 100%;
+      height: calc(100% - 44px);
+      background: #000;
+      position: relative;
+      overflow: hidden;
+    }
+    #overlay {
+      position: absolute;
+      inset: 0;
+      background: rgba(11, 14, 20, 0.88);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-direction: column;
+      gap: 12px;
+      z-index: 20;
+      text-align: center;
+      padding: 24px;
+    }
+    #overlay.show { display: flex; }
+    #overlay h2 { font-size: 18px; }
+    #overlay p { color: var(--muted); max-width: 460px; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="topbar">
+    <div class="left">
+      <span id="dot" class="dot"></span>
+      <strong id="title">云端浏览器</strong>
+      <span id="statusText" style="color:var(--muted)">正在连接云端画面...</span>
+      <span class="badge">数据零落地 · 仅画面推流</span>
+    </div>
+    <div class="right">
+      <button id="btnScale" type="button" title="切换画面自适应缩放（scaleViewport）">自适应缩放: 开</button>
+      <button id="btnResize" type="button" title="切换跟随窗口调整云端分辨率（resizeSession）">同步分辨率: 关</button>
+      <button id="btnClip" type="button" title="通过 RFB 剪贴板发送文本到云端浏览器，发送后请在远程画面内按 Ctrl+V 粘贴">同步剪贴板 (Ctrl+V)</button>
+      <button id="btnStop" type="button" class="danger">关闭云端浏览器</button>
+    </div>
+  </div>
+  <div id="screen">
+    <div id="overlay">
+      <h2 id="ovTitle">会话已断开</h2>
+      <p id="ovDetail">浏览器已关闭或管理员已收回您的访问权限。</p>
+      <div style="display:flex;gap:10px;">
+        <button id="btnReconnect" type="button">重新连接</button>
+        <button id="btnReturn" type="button">返回控制台</button>
+      </div>
+    </div>
+  </div>
+
+  <script type="module">
+    import RFB from '/novnc/core/rfb.js';
+
+    const params = new URLSearchParams(location.search);
+    const profileId = params.get('profile') || '';
+    const profileName = params.get('name') || profileId;
+
+    const dot = document.getElementById('dot');
+    const titleEl = document.getElementById('title');
+    const statusEl = document.getElementById('statusText');
+    const screenEl = document.getElementById('screen');
+    const overlay = document.getElementById('overlay');
+    const ovTitle = document.getElementById('ovTitle');
+    const ovDetail = document.getElementById('ovDetail');
+    const btnScale = document.getElementById('btnScale');
+    const btnResize = document.getElementById('btnResize');
+    const btnClip = document.getElementById('btnClip');
+    const btnStop = document.getElementById('btnStop');
+    const btnReconnect = document.getElementById('btnReconnect');
+    const btnReturn = document.getElementById('btnReturn');
+
+    titleEl.textContent = `环境：${profileName}`;
+    document.title = `${profileName} — Camoufox 云端浏览器`;
+
+    let rfb = null;
+    let scaleOn = true;
+    let resizeSessionOn = false;
+    let stopping = false;
+
+    function showOverlay(title, detail) {
+      ovTitle.textContent = String(title || '');
+      ovDetail.textContent = String(detail || '');
+      overlay.classList.add('show');
+    }
+
+    function teardownRfb() {
+      const prev = rfb;
+      rfb = null;
+      if (prev) {
+        try { prev.disconnect(); } catch {}
+      }
+      for (const child of Array.from(screenEl.children)) {
+        if (child !== overlay) {
+          child.remove();
+        }
+      }
+    }
+
+    function connect() {
+      teardownRfb();
+      if (!profileId) {
+        showOverlay('参数缺失', '未指定浏览器环境 ID');
+        return;
+      }
+      overlay.classList.remove('show');
+      dot.className = 'dot';
+      statusEl.textContent = '正在建立加密画面通道...';
+
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const url = `${proto}//${location.host}/ws/vnc/${encodeURIComponent(profileId)}`;
+      let nextRfb;
+      try {
+        nextRfb = new RFB(screenEl, url, { shared: true });
+      } catch (err) {
+        dot.className = 'dot err';
+        showOverlay('无法连接', String(err?.message || err));
+        return;
+      }
+      rfb = nextRfb;
+
+      // Only use properties verified supported on noVNC 1.0.0
+      nextRfb.scaleViewport = scaleOn;
+      nextRfb.resizeSession = resizeSessionOn;
+      nextRfb.clipViewport = false;
+      nextRfb.background = '#0b0e14';
+
+      nextRfb.addEventListener('connect', () => {
+        if (rfb !== nextRfb) return;
+        dot.className = 'dot ok';
+        statusEl.textContent = '已连接（云端实时推流）';
+      });
+
+      nextRfb.addEventListener('disconnect', (ev) => {
+        if (rfb !== nextRfb) return;
+        dot.className = 'dot err';
+        statusEl.textContent = '连接已断开';
+        const clean = ev?.detail?.clean;
+        showOverlay(
+          clean ? '会话已结束' : '连接已中断',
+          clean
+            ? '云端浏览器已关闭，或管理员已回收访问权限。'
+            : '画面连接中断（可能是权限被管理员收回、会话被停止或网络波动）。'
+        );
+      });
+
+      nextRfb.addEventListener('clipboard', (ev) => {
+        if (rfb !== nextRfb) return;
+        const text = ev?.detail?.text;
+        if (text && navigator.clipboard?.writeText) {
+          navigator.clipboard.writeText(text).catch(() => {});
+        }
+      });
+    }
+
+    btnScale.addEventListener('click', () => {
+      scaleOn = !scaleOn;
+      if (rfb) rfb.scaleViewport = scaleOn;
+      btnScale.textContent = `自适应缩放: ${scaleOn ? '开' : '关'}`;
+    });
+
+    btnResize.addEventListener('click', () => {
+      resizeSessionOn = !resizeSessionOn;
+      if (rfb) rfb.resizeSession = resizeSessionOn;
+      btnResize.textContent = `同步分辨率: ${resizeSessionOn ? '开' : '关'}`;
+    });
+
+    btnClip.addEventListener('click', async () => {
+      if (!rfb) {
+        statusEl.textContent = '当前未连接云端画面，无法发送剪贴板';
+        return;
+      }
+      let text = '';
+      try {
+        text = await navigator.clipboard.readText();
+      } catch {
+        text = prompt('输入要通过 RFB 剪贴板发送到云端浏览器的文本（发送后请在远程浏览器画面内按 Ctrl+V 粘贴）：') || '';
+      }
+      if (text && rfb) {
+        rfb.clipboardPasteFrom(text);
+        statusEl.textContent = '已同步到云端剪贴板（请在远程画面内按 Ctrl+V 粘贴）';
+      }
+    });
+
+    btnStop.addEventListener('click', async () => {
+      if (!profileId || stopping) return;
+      if (!confirm('确认关闭此云端浏览器实例？关闭后所有 Cookie 与登录态自动保存在服务器，本机不留任何数据。')) return;
+      stopping = true;
+      btnStop.disabled = true;
+      statusEl.textContent = '正在关闭云端浏览器...';
+      try {
+        const res = await fetch(`/api/profiles/${encodeURIComponent(profileId)}/stop`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = data.error || `关闭失败 (${res.status})`;
+          statusEl.textContent = `关闭失败：${msg}`;
+          alert(`无法关闭云端浏览器：${msg}`);
+          return;
+        }
+        teardownRfb();
+        dot.className = 'dot err';
+        statusEl.textContent = '云端浏览器已关闭';
+        showOverlay('已关闭', '云端浏览器已停止，数据安全保存在服务器。');
+      } catch (err) {
+        const msg = String(err?.message || err || '网络错误');
+        statusEl.textContent = `关闭请求失败：${msg}`;
+        alert(`关闭请求失败：${msg}`);
+      } finally {
+        stopping = false;
+        btnStop.disabled = false;
+      }
+    });
+
+    btnReconnect.addEventListener('click', () => connect());
+    btnReturn.addEventListener('click', () => {
+      window.close();
+      location.href = '/';
+    });
+
+    window.addEventListener('beforeunload', () => {
+      teardownRfb();
+    });
+
+    connect();
+  </script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+#!/usr/bin/env sh
+set -eu
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+exec node "$REPO_ROOT/ops/scripts/version-guard.mjs" pre-commit

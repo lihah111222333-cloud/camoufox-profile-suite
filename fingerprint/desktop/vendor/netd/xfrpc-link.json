@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "sourceRepo": "../xfrpc-ios",
+  "commit": "07e3bb2438988eaeec187d506ff9b14e4559f0bc",
+  "platform": "darwin-arm64",
+  "linkedAt": "2026-12-08T05:27:10.744Z",
+  "artifacts": {
+    "netd": {
+      "size": 239856,
+      "sourceSha256": "a6bef0b6d870362d0c0ec5c258f52aae11985267eb6cdd5a1f58136ffbd4dd66",
+      "sha256": "2b83fbb262a246bdad7c7dcbc5e7b9cf3282640ec8e610843203d72bef729ad9"
+    },
+    "libnetd.dylib": {
+      "size": 257968,
+      "sourceSha256": "01f8ab4213c472e87ae673a2bd728b92dcfcddbdf83b4482ae0b9c58cdf23a16",
+      "sha256": "a1d6ed3e4c1dd9cbc353e5fc59ee88a7ae0633db20bda0277a7e6b58d0be1ffc"
+    },
+    "plugins/libnetd_tls.dylib": {
+      "size": 91024,
+      "sourceSha256": "28eb37c983cab1ceab1d669e3a0038008b0e923c8a56be794ade0305f679e25a",
+      "sha256": "3d2256cab34458077de5c55a5067a0653899094f5ce5f58d1a4c816c1df0ed5f"
+    },
+    "plugins/libnetd_dot.dylib": {
+      "size": 87184,
+      "sourceSha256": "c1ba0f0ede57662620cc5149fd9447005272a9ce39e56c4fddac705554f18950",
+      "sha256": "45579ec301a6b1e1906fe6d525f996d97a9740f6c37a43f36345c6d37677b8ad"
+    },
+    "plugins/libnetd_router.dylib": {
+      "size": 171344,
+      "sourceSha256": "9f9469cd706e6422e8bcb71bce725f455e86611d2f323e192c9059d8ad1a0c12",
+      "sha256": "79c84035b79dddd27b028f47806a975c59be255ab0498de15d179c224323bf6b"
+    },
+    "plugins/libnetd_fwd_local.dylib": {
+      "size": 353136,
+      "sourceSha256": "44cc812f561eb24172c90631a8e449583fd1f90a98d7df1a4e8842e45ecd08ee",
+      "sha256": "c47b7bb8cd0004749994c0a18b5b4169da96f5fdbc3a7a060141240fbdefc2a0"
+    },
+    "plugins/libnetd_revhttp.dylib": {
+      "size": 353120,
+      "sourceSha256": "acd214ec28469de99272c4a25066ed8b7d34c63155ccb596cbcef24dcdc9f769",
+      "sha256": "874a63814940d8b0dd883d258a2fd7e3f031645cd0b84018c4397735b0ba5442"
+    },
+    "nexus-doh": {
+      "size": 7237872,
+      "sourceSha256": "628cc247f6f0855d23d41b74239e706c60db2c4a88a1ceceeb1f27e862dd2d86",
+      "sha256": "fff562fb8aa15cfa16614cece1302997e6e2752c02fd7ac1951f6e808249afee"
+    }
+  }
+}

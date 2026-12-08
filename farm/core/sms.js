@@ -11,7 +11,7 @@
  */
 
 import { COUNTRY_MATRIX } from './env-matrix.js';
-import { createEdgeClient, extractVerificationCode } from '../../desktop/edge-client.mjs';
+import { createEdgeClient, extractVerificationCode } from '../../fingerprint/desktop/edge-client.mjs';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
