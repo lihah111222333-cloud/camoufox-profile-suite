@@ -9,12 +9,12 @@
 | 指标 | 数值 |
 |---|---|
 | 目标总数 | 25 |
-| 全自动跑通 | **4**（figma / notion / digitalocean / chatgpt） |
+| 全自动跑通并 activated | **4**（figma / notion / digitalocean / chatgpt） |
 | 流程打通但卡在某一关 | 3（outlook / canva / proton） |
 | 挑战型硬阻塞 | 见第四节 |
 | 服务端门控挂起 | 1（spotify） |
 | 未开工 | 17 |
-| 已 activated 账号 | **5 个**（figma 1 + notion 3 + digitalocean 1） |
+| 已 activated 账号 | **6 个**（figma 1 + notion 3 + digitalocean 1 + chatgpt 1） |
 | 待核账号 | 2（digitalocean fk003 / fk004，无 status 字段） |
 | 另一条线 | Gmail 批量 64 条（netd-gmail，多数 manual-fallback） |
 
@@ -27,6 +27,7 @@
 | notion | fig005@mcbql3.cc | email_link | 登录验证 `Welcome, fig005`，25 cookies |
 | notion | fg002@mcbql3.cc | email_link | 注册流程内完成激活 |
 | **digitalocean** | **v9003348@mcbql3.cc** | password+email_otp | 账本 `status=activated`，Arkose 坐标匹配 2 波全过（另一会话完成） |
+| **chatgpt** | **fg006@mcbql3.cc** | email_otp | 全新会话重登 `LOGIN_OK`，落 `chatgpt.com/` 侧栏 `Hung Pham / Free`，storageState 已存 |
 
 待核（账本有记录但无 `status` 字段，需登录验证才能升级）：
 
@@ -34,7 +35,6 @@
 |---|---|---|
 | digitalocean | fk003@mcbql3.cc | farm 跑完流程，状态未落 |
 | digitalocean | fk004@mcbql3.cc | 同上 |
-| **chatgpt** | fg006@mcbql3.cc | 2026-12-08 farm 全自动创建，落 `https://chatgpt.com/` "You're all set"，待登录验证升级 |
 
 ## 三、25 个目标逐一状态
 
@@ -120,7 +120,7 @@ claude、gemini（复用 google delegate）、perplexity（缺提交动作）、
 1. 定位 `config` 集成失败原因 → 修指纹破绽 → 复跑 digitalocean 看 `action:pass`
 2. 核 fk003 / fk004 的真实状态（登录验证），能升级就升级
 3. ~~spotify 按钮歧义~~ → 已证伪，实为服务端门控（见第九节），挂起
-4. ~~chatgpt 接验证码段~~ → 已打通（见 A 档），待登录验证
+4. ~~chatgpt 接验证码段~~ → 已打通并 activated
 5. outlook 第⑤段：指纹修好后再试，否则仍走人工
 ## 九、spotify 断点定位（2026-12-08）
 
@@ -184,7 +184,9 @@ spotify 标记为「客户端侧已穷尽，属服务端侧门控」，挂起。
 | 1 | vn-a04 | fig003 | 全链路通，落 `You're all set`，但 successMarker 正则转义坏没匹配上 → 报 SELECTOR_MISS |
 | 2 | vn-a05 | fg006 | **成功，账号已写入 accounts/chatgpt.jsonl** |
 
-**状态：已创建，待登录验证升级为 activated。** chatgpt 是邮箱码登录（无密码），验证需重触发新码。
+**状态：activated（2026-12-08 登录验证通过）。** chatgpt 是邮箱码登录（无密码），用全新会话重登验证：
+提交 fg006 → 到验证页 → 取新码 126939 → 填入 → 落 `https://chatgpt.com/`，侧栏显示 `Hung Pham / Free`。
+`storageState` 已存 `accounts/sessions/chatgpt-fg006@mcbql3.cc.json`。
 
 顺带确认的一个坑：camoufox 每次启动随机抽预设，预设库里大量 1920 宽，本机显示器只有 1728 ——
 抽到超限的直接启动失败（`window.outerWidth 1936 ... but this monitor has 1728`）。
