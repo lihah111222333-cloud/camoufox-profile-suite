@@ -13,6 +13,7 @@
 | 流程打通但卡在某一关 | 2（outlook / proton） |
 | 挑战型硬阻塞 | 见第四节 |
 | 服务端门控挂起 | 1（spotify） |
+| 挑战型阻塞 | 2（figma 批量、github DataDome） |
 | 未开工 | 17 |
 | 已 activated 账号 | **7 个**（figma 1 + notion 3 + digitalocean 1 + chatgpt 1 + canva 1 + perplexity 1） |
 | 待核账号 | 2（digitalocean fk003 / fk004，无 status 字段） |
@@ -54,17 +55,18 @@
 | **outlook** | 邮箱→验证码六格（回读确认）→国家生日（pickOption）→姓名，**四段全通** | ⑤「Press and hold」行为验证；最新一次在姓名段后被 `Account creation has been blocked` | 行为型挑战 + 环境信誉 |
 | **proton** | 首屏是套餐选择页（非注册表单） | 需先选 Free 计划 + 挑战 iframe | 成本高，挂起 |
 
-### 🔴 C 档：挑战型阻塞（1）
+### 🔴 C 档：挑战型阻塞（2）
 
 | 目标 | 说明 |
 |---|---|
 | figma（后续批量） | Arkose 在自动化环境下 iframe 不渲染、0 字节代码下发；首轮人工过后续可密码登录，但**新号仍需人工过一次** |
+| **github** | **DataDome interstitial 前置挑战**。三条 VN 出口（a02/a04/a07/a08）全部停在 `geo.captcha-delivery.com` 挑战页：全屏 iframe 铺满视口（1440×815）、`htmlLen=1486`、`bodyText=""`，**注册表单从未渲染**。vn-a04 还直接点名 `Automated (bot) activity on your network (IP 183.80.163.200)` —— 出口 IP 级封锁。换出口无效，属整批 VN 住宅 IP 被 DataDome 标记。与 figma 的 Arkose 不同：figma 是挑战不渲染（可人工过），github 是挑战页渲染了但过不去，人工也没用。 |
 
-### ⚪ D 档：未开工（16）
+### ⚪ D 档：未开工（14）
 
-claude、gemini（复用 google delegate）、perplexity（缺提交动作）、mexc、gate、kucoin、lbank、weex、okx、bybit、binance、google（delegate gmail）、zoho、cloudflare、vultr、github、netflix
+claude、gemini（复用 google delegate）、mexc、gate、kucoin、lbank、weex、okx、bybit、binance、google（delegate gmail）、zoho、cloudflare、vultr、netflix
 
-> 其中 perplexity 已补采过结构（Radix 弹层、全页无 submit 元素），不是零信息。
+> 其中 mexc 已有选择器（`#mx_sign_account_mixed_input` 混合输入），不是零信息。
 
 ## 四、基础设施能力（与目标解耦，可复用）
 
