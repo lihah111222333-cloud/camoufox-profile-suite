@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,7 +13,10 @@ import {
     exportProfileSyncBundle,
     importProfileSyncBundle
 } from '../fingerprint/desktop/profile-sync.mjs';
-import { createLocalCloudSyncManager } from '../fingerprint/desktop/local-cloud-sync.mjs';
+import {
+    createLocalCloudSyncManager,
+    hasFirefoxProfileLockAsync
+} from '../fingerprint/desktop/local-cloud-sync.mjs';
 import { ensureProfileStorage } from '../fingerprint/src/camoufox/client.js';
 import {
     createZstdDuplexManager,
@@ -615,17 +619,60 @@ test('sync security hardening: CFXS frame validation, RBAC secret/proxy guards, 
         const mgr2 = makeCrashMgr();
         assert.equal(mgr2.getStatus().pendingQueue.length, 1, 'Expected crash journal to recover into pendingQueue');
 
-        // Place parent.lock -> pushProfileToCloud MUST refuse to pack while locked!
-        const lockFile = path.join(localDir, 'parent.lock');
-        fs.writeFileSync(lockFile, 'locked');
+        // Stale macOS/Linux 0-byte .parentlock left after Firefox clean exit MUST NOT block sync!
+        const dotParentLock = path.join(localDir, '.parentlock');
+        fs.writeFileSync(dotParentLock, '');
+        assert.equal(
+            await hasFirefoxProfileLockAsync(localDir),
+            false,
+            'Stale unlocked .parentlock left after browser exit must not report as locked'
+        );
+
+        // Stale Unix symlink `lock` pointing to a dead PID MUST NOT block sync!
+        const unixLockLink = path.join(localDir, 'lock');
+        fs.symlinkSync('127.0.1.1:+999999', unixLockLink);
+        assert.equal(
+            await hasFirefoxProfileLockAsync(localDir),
+            false,
+            'Stale lock symlink for dead PID must not report as locked'
+        );
+        fs.unlinkSync(unixLockLink);
+
+        // Active Unix symlink `lock` pointing to a LIVE PID -> pushProfileToCloud MUST refuse while locked!
+        fs.symlinkSync(`127.0.1.1:+${process.pid}`, unixLockLink);
+        assert.equal(await hasFirefoxProfileLockAsync(localDir), true);
         await assert.rejects(
             () => mgr2.pushProfileToCloud('prof-reg-01', { forcePush: true }),
             (err) => err?.status === 409 && err?.code === 'profile_locked'
         );
         assert.equal(mgr2.getStatus().pendingQueue.length, 1, 'Pending item must stay queued when profile is locked');
 
-        // Remove parent.lock -> retryPendingQueue succeeds and uploads crash-recovered data!
-        fs.unlinkSync(lockFile);
+        // Remove live `lock` symlink (leaving stale `.parentlock` on disk!) -> retryPendingQueue MUST succeed!
+        fs.unlinkSync(unixLockLink);
+        if (process.platform === 'linux') {
+            // Also verify active POSIX flock/fcntl lock on `.parentlock` IS detected via /proc/locks
+            const holder = spawn('flock', ['-x', dotParentLock, 'sleep', '3'], { stdio: 'ignore' });
+            try {
+                let detectedLock = false;
+                for (let i = 0; i < 30; i += 1) {
+                    if (await hasFirefoxProfileLockAsync(localDir)) {
+                        detectedLock = true;
+                        break;
+                    }
+                    await new Promise((r) => setTimeout(r, 50));
+                }
+                assert.equal(detectedLock, true, 'Active POSIX lock on .parentlock must be detected via /proc/locks');
+            } finally {
+                holder.kill('SIGTERM');
+                await new Promise((r) => holder.once('exit', r));
+            }
+            assert.equal(
+                await hasFirefoxProfileLockAsync(localDir),
+                false,
+                'Released .parentlock still on disk must no longer report as locked'
+            );
+        }
+
         const recoveredRetry = await mgr2.retryPendingQueue();
         assert.equal(recoveredRetry.ok, true);
         assert.equal(recoveredRetry.remaining, 0);

@@ -5,10 +5,12 @@
 // write-ahead disk persistence, per-profile mutex, leaseToken + baseArchiveSha256 conflict protection,
 // async streaming content digest, auto-reknock, and account/server-scoped retry queue.
 
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import {
     SYNC_FRAME_CONTENT_TYPE,
     decodeSyncBinaryFrame,
@@ -29,13 +31,14 @@ import {
 
 export { computeProfileDirContentDigestAsync };
 
+const execFileAsync = promisify(execFile);
+
 const LEASE_HEARTBEAT_INTERVAL_MS = 30_000;
 const LOCK_WAIT_POLL_MS = 150;
 const LOCK_WAIT_MAX_MS = 5_000;
 const SQLITE_SETTLE_DELAY_MS = 300;
 const MAX_RECENT_SYNCS = 40;
 const RETRY_BACKOFF_MS = [5_000, 15_000, 45_000, 120_000];
-const FIREFOX_LOCK_NAMES = ['parent.lock', '.parentlock', 'lock'];
 
 function normalizeServerOrigin(serverUrl) {
     try {
@@ -65,14 +68,130 @@ function isTransientNetworkError(err) {
     );
 }
 
-function hasFirefoxProfileLock(profileDir) {
-    if (!profileDir) return false;
-    for (const name of FIREFOX_LOCK_NAMES) {
+function isPidAlive(pid) {
+    const n = Number(pid);
+    if (!Number.isInteger(n) || n <= 1) return false;
+    try {
+        process.kill(n, 0);
+        return true;
+    } catch (err) {
+        return err?.code === 'EPERM';
+    }
+}
+
+function isWinFileActivelyLocked(filePath) {
+    try {
+        const fd = fs.openSync(filePath, 'r+');
+        fs.closeSync(fd);
+        return false;
+    } catch (err) {
+        if (err?.code === 'ENOENT') return false;
+        return err?.code === 'EBUSY' || err?.code === 'EACCES' || err?.code === 'EPERM';
+    }
+}
+
+function isLinuxFileActivelyLocked(filePath, statBigInt) {
+    if (!statBigInt || typeof statBigInt.ino !== 'bigint' || typeof statBigInt.dev !== 'bigint') {
+        return false;
+    }
+    let text = '';
+    try {
+        text = fs.readFileSync('/proc/locks', 'utf8');
+    } catch {
+        return false;
+    }
+    const dev = statBigInt.dev;
+    const major = ((dev >> 8n) & 0xfffn) | ((dev >> 32n) & ~0xfffn);
+    const minor = (dev & 0xffn) | ((dev >> 12n) & ~0xffn);
+    const targetIno = statBigInt.ino;
+
+    for (const rawLine of text.split('\n')) {
+        const line = rawLine.trim();
+        if (!line) continue;
+        // Format: "1: POSIX  ADVISORY  WRITE 12345 08:01:987654 0 EOF"
+        // (blocked waiters may have "->" as token 1, so locate the <maj>:<min>:<ino> token dynamically)
+        const parts = line.split(/\s+/);
+        let devInoIdx = -1;
+        for (let i = 4; i < parts.length; i += 1) {
+            if (/^[0-9a-fA-F]+:[0-9a-fA-F]+:\d+$/.test(parts[i])) {
+                devInoIdx = i;
+                break;
+            }
+        }
+        if (devInoIdx < 1) continue;
+        const [majHex, minHex, inoStr] = parts[devInoIdx].split(':');
         try {
-            const st = fs.lstatSync(path.join(profileDir, name), { throwIfNoEntry: false });
-            if (st) return true;
+            if (BigInt(inoStr) !== targetIno) continue;
+            if (BigInt(`0x${majHex}`) !== major || BigInt(`0x${minHex}`) !== minor) continue;
         } catch {
-            // ignore
+            continue;
+        }
+        const holderPid = Number(parts[devInoIdx - 1]);
+        // OFD locks report pid -1 while held open by kernel; classic POSIX/FLOCK locks report holder PID
+        if (holderPid === -1 || isPidAlive(holderPid)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+async function isMacFileHeldOpenAsync(filePath) {
+    try {
+        const { stdout } = await execFileAsync('/usr/sbin/lsof', ['-F', 'p', '--', filePath], {
+            encoding: 'utf8',
+            timeout: 1500,
+            maxBuffer: 512 * 1024
+        });
+        return /^p\d+$/m.test(String(stdout || ''));
+    } catch (err) {
+        // lsof exits with code 1 when no process holds the file open
+        if (err?.code === 1 || err?.status === 1) return false;
+        return false;
+    }
+}
+
+/**
+ * Checks whether Firefox/Camoufox ACTIVELY holds a profile lock in `profileDir`.
+ * IMPORTANT: On macOS (and Linux), Firefox (`nsProfileLock`) leaves a 0-byte `.parentlock`
+ * file on disk permanently after clean exit and only holds an fcntl/open-fd lock while running.
+ * Checking bare file existence causes a permanent sync deadlock after the first launch.
+ */
+export async function hasFirefoxProfileLockAsync(profileDir, { platform = process.platform } = {}) {
+    if (!profileDir) return false;
+
+    // 1. Linux/Unix symlink lock (`lock` -> `<ip>:+<pid>`, removed on clean exit)
+    try {
+        const unixLockPath = path.join(profileDir, 'lock');
+        const st = fs.lstatSync(unixLockPath, { throwIfNoEntry: false });
+        if (st?.isSymbolicLink()) {
+            const target = fs.readlinkSync(unixLockPath);
+            const match = target.match(/:\+(\d+)$/);
+            if (match) {
+                if (isPidAlive(Number(match[1]))) return true;
+                // Dead PID -> stale crash symlink, not actively locked
+            } else {
+                return true;
+            }
+        }
+    } catch {
+        // ignore races if file disappeared mid-check
+    }
+
+    // 2. macOS/Linux `.parentlock` & Windows `parent.lock`: verify ACTIVE lock/holder, never bare existence
+    for (const name of ['.parentlock', 'parent.lock']) {
+        try {
+            const lockPath = path.join(profileDir, name);
+            const st = fs.lstatSync(lockPath, { throwIfNoEntry: false, bigint: true });
+            if (!st || !st.isFile()) continue;
+            if (platform === 'darwin') {
+                if (await isMacFileHeldOpenAsync(lockPath)) return true;
+            } else if (platform === 'linux') {
+                if (isLinuxFileActivelyLocked(lockPath, st)) return true;
+            } else if (platform === 'win32') {
+                if (isWinFileActivelyLocked(lockPath)) return true;
+            }
+        } catch {
+            // ignore races if file disappeared mid-check
         }
     }
     return false;
@@ -764,7 +883,7 @@ export function createLocalCloudSyncManager({
             stillRunning = typeof isProfileRunning === 'function'
                 ? Boolean(await Promise.resolve(isProfileRunning(profileId)))
                 : false;
-            stillLocked = hasFirefoxProfileLock(profileDir);
+            stillLocked = stillRunning ? false : await hasFirefoxProfileLockAsync(profileDir);
             if (!stillRunning && !stillLocked) break;
             if (Date.now() >= deadline) {
                 return { unlocked: false, stillRunning, stillLocked };
@@ -778,7 +897,7 @@ export function createLocalCloudSyncManager({
         stillRunning = typeof isProfileRunning === 'function'
             ? Boolean(await Promise.resolve(isProfileRunning(profileId)))
             : false;
-        stillLocked = hasFirefoxProfileLock(profileDir);
+        stillLocked = stillRunning ? false : await hasFirefoxProfileLockAsync(profileDir);
         return { unlocked: !stillRunning && !stillLocked, stillRunning, stillLocked };
     }
 

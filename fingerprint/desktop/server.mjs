@@ -247,15 +247,22 @@ function resolveProfileDataDir(profile, { forExport = false } = {}) {
     return runtimeBrowserData;
 }
 
-function isProfileRunningForSync(profileId) {
+async function isProfileRunningForSync(profileId) {
     const id = String(profileId || '').trim();
     if (!id) return false;
     if (activeLocalProcesses.has(id)) return true;
     try {
-        return getActiveProfileIds().includes(id);
+        if (getActiveProfileIds().includes(id)) return true;
     } catch {
-        return false;
+        // ignore
     }
+    try {
+        const liveMap = await refreshRunningProfilePidsAsync(true);
+        if (liveMap.has(id)) return true;
+    } catch {
+        // ignore
+    }
+    return false;
 }
 
 async function requestCloudSyncGatewayBinary(cfg, reqOpts = {}) {
