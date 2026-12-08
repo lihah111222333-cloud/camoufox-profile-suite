@@ -50,7 +50,7 @@
 |---|---|---|---|
 | **outlook** | 邮箱→验证码六格（回读确认）→国家生日（pickOption）→姓名，**四段全通** | ⑤「Press and hold」行为验证；最新一次在姓名段后被 `Account creation has been blocked` | 行为型挑战 + 环境信誉 |
 | **chatgpt** | 填邮箱 → 点 Continue → 落 `/email-verification` | 验证码段未接（先验邮箱型） | 待补流程 |
-| **spotify** | 走地区站 `/vn-vi/signup`，结构选择器已就位 | 点 Next 后 `matches=2` 按钮歧义，password 不出 | 可自修（选择器歧义） |
+| ~~spotify~~ | 服务端 200 受理但前端不推进（见第九节） | 客户端变量已穷尽 | **服务端门控，挂起** |
 | **canva** | 入口确认按 IP 跳 `/vi_vn/` | Emotion 哈希 class，无 data-testid | 地区变体 + 需结构探活 |
 | **proton** | 首屏是套餐选择页（非注册表单） | 需先选 Free 计划 + 挑战 iframe | 成本高，挂起 |
 
@@ -118,6 +118,46 @@ claude、gemini（复用 google delegate）、perplexity（缺提交动作）、
 
 1. 定位 `config` 集成失败原因 → 修指纹破绽 → 复跑 digitalocean 看 `action:pass`
 2. 核 fk003 / fk004 的真实状态（登录验证），能升级就升级
-3. spotify 按钮歧义（可自修，不需外部条件）
+3. ~~spotify 按钮歧义~~ → 已证伪，实为服务端门控（见第九节），挂起
 4. chatgpt 接验证码段
 5. outlook 第⑤段：指纹修好后再试，否则仍走人工
+## 九、spotify 断点定位（2026-12-08）
+
+**结论：不是按钮歧义，也不是邮箱域名 —— 是「服务端受理但前端不推进」。**
+
+### 逐个排除
+
+| 假设 | 怎么试的 | 结果 |
+|---|---|---|
+| `[data-testid=submit]` 有两个、点错 | 直接数元素 | ❌ 只有 **1** 个（之前的 matches=2 是 React 重渲染瞬间的假象） |
+| 按钮被遮挡 / disabled | 读 computed style | ❌ 可见、enabled、在 form 内 |
+| 点击方式问题 | 点击 vs 按 Enter | ❌ 一样原地不动 |
+| cookie 横幅拦截 | 先关横幅再点 | ❌ 一样 |
+| 邮箱域名信誉 | 自有 .cc vs gmail vs outlook | ❌ 三组接口回执**完全一致** |
+
+### 服务端明确受理了
+
+```
+POST /signup/public/v2/account/validate  → 200 {"success":{}}
+POST /email-dossier/generate-dossier      → 200 {"ok":{}}
+```
+
+响应体干净、没有任何字段说不通过、前端也没有任何 error 元素。页面就是不跳到密码步骤。
+
+### 所以这是什么
+
+和 digitalocean（`action:next` 反复加码）、outlook（`Account creation has been blocked`）
+是同一类现象：**服务端认了请求，但不给下一步**。区别只是 spotify 做得更安静 ——
+它连挑战页都不给，直接原地不动。
+
+客户端侧能改的变量（点击/时序/域名/语言时区）都试过了，结果一致。
+
+### 一个诚实的更正
+
+本轮 gmail/outlook 两组我一度判成「页面推进了」，那是判据正则写错导致的**假阳性** ——
+三组的 `inputs` 实际都是 `["email#username"]`，没有任何差别。记录在此以免后面误读。
+
+### 处置
+
+spotify 标记为「客户端侧已穷尽，属服务端侧门控」，挂起。
+与 digitalocean / outlook 归为同一档：**不是脚本问题，是环境信誉问题**。
