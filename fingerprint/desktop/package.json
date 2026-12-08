@@ -1,7 +1,7 @@
 {
   "name": "camoufox-studio-ui",
   "private": true,
-  "version": "1.1.4",
+  "version": "1.1.5",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
@@ -18,6 +18,8 @@
     "app:dev": "node scripts/link-xfrpc-netd.mjs && tauri dev",
     "app:build": "node scripts/bump-version.mjs && tauri build --bundles app && node scripts/sign-macos-app.mjs --dmg",
     "app:build:keep-version": "CAMOUFOX_SKIP_VERSION_BUMP=1 npm run app:build",
+    "app:build:both": "node scripts/build-editions.mjs --edition both",
+    "app:build:client": "node scripts/build-editions.mjs --edition client --keep-version",
     "app:build:raw": "tauri build"
   },
   "dependencies": {

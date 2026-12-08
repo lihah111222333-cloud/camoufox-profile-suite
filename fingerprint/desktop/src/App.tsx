@@ -392,6 +392,7 @@ export function App() {
   }, []);
 
   const local = shell?.mode === "local";
+  const isClientEdition = shell?.edition === "client";
   // Where a NEW profile is made: the open project's world, else the shell's.
   // With no project open on a connected shell the dialogs ask instead.
   const newOrigin: "local" | "team" =
@@ -401,7 +402,7 @@ export function App() {
   const importsHere = local || !active || active.origin === "local";
   // Local mode has nobody to sign in as. Team mode does, and until it happens
   // there is nothing to show.
-  const ready = shell !== null && (local || shell.signed_in);
+  const ready = shell !== null && !isClientEdition && (local || shell.signed_in);
 
   const load = useCallback(async () => {
     setError(null);
@@ -964,6 +965,18 @@ export function App() {
 
   // Read once per render rather than reached for in three places in the JSX.
   const dl = shell?.core_download ?? null;
+
+  // Sub-account Cloud-Only edition: render ONLY the knock + cloud console entry.
+  // Zero local profiles, zero local proxies/extensions/settings/API keys.
+  if (isClientEdition) {
+    return (
+      <div style={{ minHeight: "100vh", background: "var(--bg)", color: "var(--text)" }}>
+        <Suspense fallback={null}>
+          <CloudConsoleView isZh={isZh} fullScreen />
+        </Suspense>
+      </div>
+    );
+  }
 
   return (
     <div className="app">

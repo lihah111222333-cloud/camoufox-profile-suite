@@ -1,7 +1,7 @@
 {
   "name": "@code-root/gmail-account-creator",
-  "version": "1.0.1",
-  "mainVersion": "1.0.01",
+  "version": "1.0.2",
+  "mainVersion": "1.0.02",
   "description": "Automated Gmail signup with antidetect (GPM/Dolphin), Puppeteer, OMO Captcha & SMS APIs — proxies and human-like flows to reduce ban risk.",
   "main": "src/index.js",
   "type": "module",
@@ -95,6 +95,8 @@
     "hot:reload": "node scripts/hot-reload.mjs",
     "ui:build": "npm --prefix desktop run build",
     "desktop:build": "npm --prefix desktop run app:build",
+    "desktop:build:both": "npm --prefix desktop run app:build:both",
+    "desktop:build:client": "npm --prefix desktop run app:build:client",
     "setup:camoufox": "node scripts/ensure-camoufox-baseline.js",
     "postinstall": "node scripts/ensure-camoufox-baseline.js --postinstall",
     "list-folders": "node scripts/list-dolphin-folders.js",

@@ -596,6 +596,8 @@ export interface Shell {
   native: boolean;
   /** "local" needs no account at all; "team" is a server someone chose. */
   mode: "local" | "team";
+  /** "admin" (full studio) or "client" (sub-account cloud-only edition). */
+  edition?: "admin" | "client";
   agent_ready: boolean;
   /** Whether a browser is installed at all. The application and the browser are
    *  two downloads, so "the app runs" and "there is something to launch" are

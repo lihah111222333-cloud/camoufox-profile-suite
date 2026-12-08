@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CloudGatewayConfig, type CloudProbeResult } from "../../api";
 
-export function CloudConsoleView({ isZh }: { isZh: boolean }) {
+export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; fullScreen?: boolean }) {
   const [cfg, setCfg] = useState<CloudGatewayConfig | null>(null);
   const [serverUrl, setServerUrl] = useState("https://156.240.236.16:8443");
   const [knockToken, setKnockToken] = useState("");
@@ -30,6 +30,37 @@ export function CloudConsoleView({ isZh }: { isZh: boolean }) {
         serverUrl: loaded.serverUrl,
         tlsFingerprintSha256: loaded.tlsFingerprintSha256,
       });
+      if (!pr.ok && loaded.tokenValid) {
+        // Automatically perform the 5-second knock on open when a valid token is pre-configured!
+        setBusy("knocking");
+        setMessage({
+          kind: "info",
+          text: isZh ? "检测到服务器处于敲门隐身状态，正在自动执行 5 秒敲门放行…" : "Auto-knocking cloud gateway…",
+        });
+        const kr = await api.cloudKnock({
+          serverUrl: loaded.serverUrl,
+          knockToken: loaded.knockToken,
+          tlsFingerprintSha256: loaded.tlsFingerprintSha256,
+        });
+        setProbe(kr.probe);
+        if (kr.ok) {
+          setMessage({
+            kind: "ok",
+            text: isZh
+              ? `已自动敲门放行（${kr.elapsedMs}ms），请直接登录账号。`
+              : `Auto-knock succeeded (${kr.elapsedMs}ms).`,
+          });
+          setShowConfig(false);
+          setFrameKey((k) => k + 1);
+        } else {
+          setMessage({
+            kind: "err",
+            text: kr.probe.error || (isZh ? "自动敲门后仍无法连接，请检查网络或配置。" : "Gateway unreachable after knock."),
+          });
+          setShowConfig(true);
+        }
+        return;
+      }
       setProbe(pr);
       if (!pr.ok) {
         setShowConfig(true);
@@ -142,7 +173,7 @@ export function CloudConsoleView({ isZh }: { isZh: boolean }) {
   const proxyUrl = `${window.location.origin}/cloud-proxy/`;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 12, height: "calc(100vh - 96px)", minHeight: 560 }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: 12, height: fullScreen ? "100vh" : "calc(100vh - 96px)", minHeight: 560, padding: fullScreen ? 14 : 0, boxSizing: "border-box" }}>
       {/* Top Status & Knock Bar */}
       <div
         className="card"

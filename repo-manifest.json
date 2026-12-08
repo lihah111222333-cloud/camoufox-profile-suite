@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "version": "1.0.01",
+  "version": "1.0.02",
   "versionFormat": "MAJOR.MINOR.PP (two-digit zero-padded patch, starting at 1.0.01)",
   "mainRepo": {
     "id": "ops",

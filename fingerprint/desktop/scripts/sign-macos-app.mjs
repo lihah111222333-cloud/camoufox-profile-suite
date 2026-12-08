@@ -250,7 +250,6 @@ export function createMacosDmg(appPath, { dmgPath = null, quiet = false } = {}) 
     let version = '1.1.0';
     try {
         const conf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
-        if (conf?.productName) productName = conf.productName;
         if (conf?.version) version = conf.version;
     } catch {
         // ignore
