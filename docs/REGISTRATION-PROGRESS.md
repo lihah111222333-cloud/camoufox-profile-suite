@@ -94,15 +94,17 @@ claude、gemini（复用 google delegate）、perplexity（缺提交动作）、
 | canva 可用 `?lang=en` 强切英文站 | ❌ `/en_us/signup/` 是 404 |
 | spotify「点 Next 不推进」= 站点门控 | ⚠️ 改判为地区站差异 + 按钮 `matches=2` |
 
-## 六、当前唯一未解的根因级问题
+## 六、已确认的破绽，但与拦截的因果关系未证实
 
-**camoufox 的 WebGL 指纹有统一破绽**（详见 `docs/FINGERPRINT-ANALYSIS.md`）：
+**camoufox 的 WebGL renderer 带 `, or similar` 后缀**（详见 `docs/FINGERPRINT-ANALYSIS.md`）：
 
-- renderer 带 `, or similar` 后缀，camoufox 指纹库 284 条 **100%** 带这个后缀
-- screen=1728x1080 与 UA 声称的 Windows 矛盾
-- 修复方案已验证（`config` 覆盖可消除），但接进 runner 时启动失败，差异待定位
+- 指纹库 284 条 100% 带这个后缀，真实浏览器永不返回 —— 破绽本身确定
+- **但带这个破绽的 camoufox 成功注册过 5 个 activated 账号**（含 digitalocean 自己）
+- 所以它**不是**已证实的拦截原因；前一版把它写成「根因级问题」是过度归因，已纠正
+- 修复方案技术可行（`config` 覆盖），但接进 runner 时启动失败，差异待定位
+- 是否真的是原因，只能靠单变量对照实验（修 vs 不修）来证实或证伪
 
-这一条同时影响 digitalocean 后续批量、outlook 第⑤段、以及所有 C 档目标。
+拦截的真正原因目前**未判定**。
 
 ## 七、下一步（按性价比）
 
