@@ -1,1 +1,1 @@
-../biz/scripts/netd-batch-gmail.mjs
+../farm/scripts/netd-batch-gmail.mjs

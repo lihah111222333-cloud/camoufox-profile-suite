@@ -1,1 +1,1 @@
-../biz/src/config.js
+../farm/src/config.js

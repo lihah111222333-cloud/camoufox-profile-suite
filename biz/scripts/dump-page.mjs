@@ -16,7 +16,7 @@
 //   --json                  输出原始 JSON
 
 import { createAndStartProfile } from '../../fingerprint/src/camoufox/profile.js';
-import { TARGETS } from '../farm/core/registry.js';
+import { TARGETS } from '../../farm/core/registry.js';
 
 function arg(name, dflt = null) {
     const i = process.argv.indexOf('--' + name);

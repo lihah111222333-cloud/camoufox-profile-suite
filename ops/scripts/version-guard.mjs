@@ -121,8 +121,8 @@ export function syncVersionFiles(nextVersion, { repoRoot = REPO_ROOT } = {}) {
         }
     }
 
-    // Bind sub-repo manifests (ops, fingerprint, biz)
-    for (const sub of ['ops', 'fingerprint', 'biz']) {
+    // Bind sub-repo manifests (ops, fingerprint, biz, farm)
+    for (const sub of ['ops', 'fingerprint', 'biz', 'farm']) {
         const subManifest = path.join(repoRoot, sub, 'subrepo.json');
         if (fs.existsSync(subManifest)) {
             const data = JSON.parse(fs.readFileSync(subManifest, 'utf8'));
@@ -154,11 +154,12 @@ export function classifyChangedScopes(files) {
     const scopes = new Set();
     for (const f of files) {
         if (f === 'VERSION' || f === 'repo-manifest.json' || f === 'package.json' ||
-            f.startsWith('.githooks/') || /^(?:ops|fingerprint|biz)\/subrepo\.json$/.test(f)) {
+            f.startsWith('.githooks/') || /^(?:ops|fingerprint|biz|farm)\/subrepo\.json$/.test(f)) {
             continue;
         }
         if (f.startsWith('fingerprint/') || f.startsWith('desktop/')) scopes.add('fingerprint');
-        else if (f.startsWith('biz/') || f.startsWith('farm/')) scopes.add('biz');
+        else if (f.startsWith('farm/')) scopes.add('farm');
+        else if (f.startsWith('biz/')) scopes.add('biz');
         else if (f.startsWith('ops/') || f.startsWith('cloud-server/') || f.startsWith('cloudflare/')) scopes.add('ops');
         else scopes.add('main');
     }
@@ -184,7 +185,7 @@ function runPreCommit(repoRoot = REPO_ROOT) {
     if (staged.length === 0) return;
 
     // 1. Refuse nested .git directories inside sub-repos so all commits stay bound to the main repo
-    for (const sub of ['ops', 'fingerprint', 'biz']) {
+    for (const sub of ['ops', 'fingerprint', 'biz', 'farm']) {
         if (fs.existsSync(path.join(repoRoot, sub, '.git'))) {
             throw new Error(`Nested .git detected in ${sub}/. All sub-repos must stay bound to the main repo.`);
         }
@@ -203,7 +204,7 @@ function runPreCommit(repoRoot = REPO_ROOT) {
 
     const updated = syncVersionFiles(targetVer, { repoRoot });
     const toStage = new Set(updated);
-    for (const core of ['VERSION', 'repo-manifest.json', 'package.json', 'ops/subrepo.json', 'fingerprint/subrepo.json', 'biz/subrepo.json']) {
+    for (const core of ['VERSION', 'repo-manifest.json', 'package.json', 'ops/subrepo.json', 'fingerprint/subrepo.json', 'biz/subrepo.json', 'farm/subrepo.json']) {
         if (fs.existsSync(path.join(repoRoot, core))) toStage.add(core);
     }
     git(['add', '--', ...toStage], { repoRoot });

@@ -36,7 +36,7 @@ import {
     redactProxyUrl,
     verifyTrafficIntegrity
 } from '../src/camoufox/traffic-recorder.js';
-import { detectGmailPage } from '../../biz/src/gmail/page-detector.js';
+import { detectGmailPage } from '../../farm/src/gmail/page-detector.js';
 import { queryProfileTraffic } from './query-traffic-attribution.js';
 
 const __filename = fileURLToPath(import.meta.url);

@@ -457,7 +457,7 @@ async function auditLiveTarget(targetOs, auditProfileCoherence, collectBrowserFi
     };
 
     try {
-        await import('../../biz/src/config.js');
+        await import('../../farm/src/config.js');
         const { createAndStartProfile } = await import('../src/camoufox/profile.js');
         const liveTarget = livePresetByOs[targetOs] || livePresetByOs.windows;
         profilesDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'camoufox-diagnostic-profile-'));

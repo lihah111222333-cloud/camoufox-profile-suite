@@ -1,0 +1,18 @@
+{
+  "id": "farm",
+  "role": "sub",
+  "name": "注册业务子仓 (Registration Farm)",
+  "boundMainRepo": "..",
+  "boundMainVersion": "1.0.03",
+  "agentWorkspaceBoundary": "farm/",
+  "owns": [
+    "farm/bin/",
+    "farm/core/",
+    "farm/src/",
+    "farm/scripts/",
+    "farm/sandbox/",
+    "farm/docs/",
+    "farm/tools/",
+    "farm/test/"
+  ]
+}

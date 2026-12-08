@@ -1,7 +1,8 @@
 {
   "schema": 1,
-  "version": "1.0.02",
+  "version": "1.0.03",
   "versionFormat": "MAJOR.MINOR.PP (two-digit zero-padded patch, starting at 1.0.01)",
+  "topology": "1+3 (1 master ops repo + 3 isolated sub-repos: fingerprint, biz, farm)",
   "mainRepo": {
     "id": "ops",
     "role": "master",
@@ -21,8 +22,15 @@
       "id": "biz",
       "role": "sub",
       "path": "biz",
-      "description": "业务脚本子仓（自动注册 farm、Gmail 自动化、验证码/接码与批量业务脚本）",
+      "description": "通用业务脚本子仓（接码/第三方控制器适配器、页面采集、Profile 持久化、辅助校验脚本）",
       "agentScope": "biz/"
+    },
+    {
+      "id": "farm",
+      "role": "sub",
+      "path": "farm",
+      "description": "注册业务专属子仓（多平台注册引擎 farm、Gmail 批量注册、验证码求解与研究样本，独立隔离避免影响指纹/运维/脚本工作区）",
+      "agentScope": "farm/"
     }
   ],
   "versionBinding": {

@@ -39,7 +39,7 @@ import {
     saveContextState,
     saveBinding,
     listProfiles
-} from './profile-store.mjs';
+} from '../../biz/scripts/profile-store.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT = path.resolve(__dirname, '..');

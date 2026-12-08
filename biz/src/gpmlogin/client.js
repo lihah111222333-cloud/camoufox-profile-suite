@@ -4,7 +4,7 @@
  */
 
 import axios from 'axios';
-import config from '../config.js';
+import config from '../../../farm/src/config.js';
 import logger from '../../../fingerprint/src/utils/logger.js';
 import {
     controllerApiUrl,

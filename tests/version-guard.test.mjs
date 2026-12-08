@@ -23,13 +23,14 @@ test('parseMainVersion / incrementMainVersion / compareMainVersions handle 1.0.0
     assert.throws(() => parseMainVersion('1.0.1'), /Invalid main repo version/);
 });
 
-test('classifyChangedScopes maps ops, fingerprint, and biz sub-repos accurately', () => {
+test('classifyChangedScopes maps ops, fingerprint, biz, and farm sub-repos accurately', () => {
     assert.deepEqual(classifyChangedScopes(['fingerprint/desktop/server.mjs']), ['fingerprint']);
-    assert.deepEqual(classifyChangedScopes(['biz/farm/core/flow.js']), ['biz']);
+    assert.deepEqual(classifyChangedScopes(['farm/core/flow.js']), ['farm']);
+    assert.deepEqual(classifyChangedScopes(['biz/scripts/dump-page.mjs']), ['biz']);
     assert.deepEqual(classifyChangedScopes(['ops/cloud-server/gateway.mjs']), ['ops']);
     assert.deepEqual(
-        classifyChangedScopes(['fingerprint/src/camoufox/client.js', 'biz/scripts/dump-page.mjs']),
-        ['biz', 'fingerprint']
+        classifyChangedScopes(['fingerprint/src/camoufox/client.js', 'biz/scripts/dump-page.mjs', 'farm/core/runner.js']),
+        ['biz', 'farm', 'fingerprint']
     );
 });
 

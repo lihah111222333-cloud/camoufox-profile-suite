@@ -13,7 +13,7 @@
 
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { parseProxyAddress } from '../../../fingerprint/src/utils/proxy-protocol.js';
+import { parseProxyAddress } from '../../fingerprint/src/utils/proxy-protocol.js';
 
 const execFileAsync = promisify(execFile);
 

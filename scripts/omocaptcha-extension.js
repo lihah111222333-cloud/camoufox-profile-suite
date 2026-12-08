@@ -1,1 +1,1 @@
-../biz/scripts/omocaptcha-extension.js
+../farm/scripts/omocaptcha-extension.js

@@ -23,7 +23,7 @@ function folderProfileCount({ resourceCount, browserProfilesData }) {
 }
 
 async function listAllFolders() {
-    const { default: config } = await import('../src/config.js');
+    const { default: config } = await import('../../farm/src/config.js');
     console.log('🔍 جارٍ جلب قائمة المجلدات...');
     const apiKeyConfigured = config.dolphin.apiKey.trim() !== '';
     console.log(`🔑 DOLPHIN_API_KEY configured: ${apiKeyConfigured}`);

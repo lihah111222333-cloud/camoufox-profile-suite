@@ -277,7 +277,7 @@ async function createAccountWithRuntime(runtime, accountNumber, { signal, active
             });
         } else if (profileService === 'dolphin') {
             // Lazy-load Dolphin Anty profile module only when selected
-            const { createAndStartProfile: createAndStartDolphinProfile } = await import('./dolphin/profile.js');
+            const { createAndStartProfile: createAndStartDolphinProfile } = await import('../../biz/src/dolphin/profile.js');
             signal?.throwIfAborted();
             const dolphinProxy = proxy ? {
                 ip: proxy.ip,
@@ -289,7 +289,7 @@ async function createAccountWithRuntime(runtime, accountNumber, { signal, active
             profile = await createAndStartDolphinProfile(profileName, dolphinProxy, { signal });
         } else {
             // Lazy-load GPM Login profile module only when selected
-            const { createAndStartProfile: createAndStartGPMProfile } = await import('./gpmlogin/profile.js');
+            const { createAndStartProfile: createAndStartGPMProfile } = await import('../../biz/src/gpmlogin/profile.js');
             signal?.throwIfAborted();
             const gpmProxy = proxy ? {
                 ip: proxy.ip,

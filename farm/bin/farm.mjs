@@ -164,7 +164,7 @@ async function cmdContract(args) {
  * 关键三点：socks5h 改写为 socks5（Firefox 不认前者）、远端 DNS、locale/时区显式给定（不靠 geoip 推断）。
  */
 async function startProbeProfile(profileId, proxy, country, extra = {}) {
-    const { createAndStartProfile } = await import('../../../fingerprint/src/camoufox/profile.js');
+    const { createAndStartProfile } = await import('../../fingerprint/src/camoufox/profile.js');
     const { buildEnvSlice } = await import('../core/env-matrix.js');
     const env = buildEnvSlice({ country, profileId, index: 0 });
     const p = proxy ? String(proxy).replace(/^socks5h:\/\//i, 'socks5://') : null;

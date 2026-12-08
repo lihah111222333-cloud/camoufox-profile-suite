@@ -97,8 +97,6 @@ __pycache__/
 *.pyc
 farm/state/
 farm/.cache/
-biz/farm/state/
-biz/farm/.cache/
 
 # Runtime account output (SIM numbers / proxy creds)
 accounts/
@@ -111,8 +109,7 @@ ops/cloud-server/data/
 服务器/
 
 sandbox/captcha-js/friendly/
-biz/sandbox/captcha-js/friendly/
+farm/sandbox/captcha-js/friendly/
 refer/
 farm/state/tunnels.json
-biz/farm/state/tunnels.json
 _*.mjs

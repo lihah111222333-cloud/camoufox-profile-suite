@@ -22,7 +22,7 @@ import {
     humanScrollToElement,
     humanType
 } from '../src/utils/human-behavior.js';
-import { detectGmailPage, waitForElement, elementExists, waitForPageLoad } from '../../biz/src/gmail/page-detector.js';
+import { detectGmailPage, waitForElement, elementExists, waitForPageLoad } from '../../farm/src/gmail/page-detector.js';
 
 function createMockElementHandle(tagName = 'button', initialValue = '') {
     const calls = {

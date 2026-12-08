@@ -7,7 +7,7 @@ import { GologinApi } from 'gologin';
 import logger from '../../../fingerprint/src/utils/logger.js';
 import { requireControllerProfileId } from '../../../fingerprint/src/utils/controller-id.js';
 import { GoLoginClient, getGoLoginApiKey, isGoLoginWriteRejected } from './client.js';
-import config from '../config.js';
+import config from '../../../farm/src/config.js';
 
 const launchTimeout = 120000;
 const browserOperationTimeout = 10000;

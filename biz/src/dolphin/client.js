@@ -7,7 +7,7 @@ import axios from 'axios';
 import logger from '../../../fingerprint/src/utils/logger.js';
 import { generateAndroidUserAgent } from '../gpmlogin/client.js';
 import { generateAndroidFingerprint } from '../gpmlogin/client.js';
-import config from '../config.js';
+import config from '../../../farm/src/config.js';
 import {
     controllerApiUrl,
     controllerRequestOptions,
