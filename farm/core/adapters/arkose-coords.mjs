@@ -13,7 +13,7 @@
 //
 // 硬边界：本模块只做「看懂并选出题目要求的那一块」，不伪造判定、不自动解 PoW。
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -28,6 +28,19 @@ export function solveGeometry(imagePath, { python = 'python3', pairsDir = null, 
     if (pairsDir) args.push('--emit-pairs', pairsDir);
     const out = execFileSync(python, args, { encoding: 'utf8', timeout: timeoutMs }).trim().split('\n').pop();
     return JSON.parse(out);
+}
+
+/** 异步版求解（不阻塞事件循环；flow 里用这个，避免 execFileSync 卡住 Playwright 的响应回调） */
+export function solveGeometryAsync(imagePath, { python = 'python3', pairsDir = null, timeoutMs = 90000 } = {}) {
+    const args = [SOLVER, imagePath];
+    if (pairsDir) args.push('--emit-pairs', pairsDir);
+    return new Promise((resolve, reject) => {
+        execFile(python, args, { encoding: 'utf8', timeout: timeoutMs, maxBuffer: 4 * 1024 * 1024 }, (err, stdout) => {
+            if (err) return reject(err);
+            const last = String(stdout || '').trim().split('\n').pop();
+            try { resolve(JSON.parse(last)); } catch (e) { reject(new Error('求解输出不是 JSON: ' + String(last).slice(0, 160))); }
+        });
+    });
 }
 
 /** (行, 列) → 候选格号；没有画面落在该座位则返回 null */
@@ -149,4 +162,4 @@ export async function readCandidates(frame) {
     });
 }
 
-export default { solveGeometry, answerTile, geometryIsSound, readIdentity, tileFromBgPosition, selectTile, readCandidates };
+export default { solveGeometry, solveGeometryAsync, answerTile, geometryIsSound, readIdentity, tileFromBgPosition, selectTile, readCandidates };

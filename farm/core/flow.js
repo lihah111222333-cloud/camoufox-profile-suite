@@ -603,6 +603,18 @@ export class FlowRunner {
             return { via: 'hold' };
         }
 
+        // Arkose「coordinatesmatch」是几何题，不是「看图说话」：它是六选一图比对，
+        // 判定要靠「座位网格 + 行/列精确匹配」，视觉模型只负责读单字/单符号。
+        // 所以这条线独立于 deps.vision 判定，先走；失败再按原链路降级（视觉/热接管）。
+        if (/coordinates/i.test(String(this.target.captcha || '')) || step?.captchaMode === 'arkose-coordinates') {
+            const done = await this.solveArkoseCoordinates(step).catch((e) => {
+                this.log('[arkose] 求解异常: ' + String(e?.message || e).slice(0, 160));
+                return false;
+            });
+            if (done) { this.vars.submitBlocked = false; return { via: 'arkose-coordinates' }; }
+            this.log('[arkose] 未通过，按原链路降级');
+        }
+
         if (this.deps.vision && step?.vision !== false) {
             const solved = await this.trySolveWithVision(step).catch((e) => {
                 this.log('[vision] 自动解题异常: ' + String(e?.message || e).slice(0, 120));
@@ -713,7 +725,7 @@ export class FlowRunner {
      * 页面正在跳转时的典型状态，误判会把成功当失败。
      */
     async captchaHasContent() {
-        const re = new RegExp('captcha|arkose|challenge|enforcement|turnstile|recaptcha|hcaptcha|friendly|/fc/', 'i');
+        const re = new RegExp('captcha|arkose|challenge|enforcement|turnstile|recaptcha|hcaptcha|friendly|/fc/|style-manager|eb15f', 'i');
         const frames = this.page.frames().filter((f) => re.test(f.url()));
         for (const f of frames) {
             const sig = await f.evaluate(() => ({
@@ -766,7 +778,9 @@ export class FlowRunner {
 
     /** 找出承载挑战的那个 iframe（Arkose/Turnstile/reCAPTCHA 都在 iframe 里，主文档里点不到） */
     async findCaptchaFrame() {
-        const re = /arkose|funcaptcha|challenge|enforcement|recaptcha|hcaptcha|turnstile|captcha/i;
+        // style-manager / eb15f：DigitalOcean 的 Arkose 托管域名里这两个词都不含 arkose/captcha，
+        // 只按语义关键词过滤会漏掉它（实测必须补上，否则永远找不到挑战 frame）。
+        const re = /arkose|funcaptcha|challenge|enforcement|recaptcha|hcaptcha|turnstile|captcha|style-manager|eb15f/i;
         const frames = this.page.frames().filter((f) => f !== this.page.mainFrame() && re.test(f.url()));
         for (const f of frames) {
             const ok = await f.evaluate(() => Boolean(document.body && document.body.childElementCount > 0)).catch(() => false);
@@ -911,6 +925,370 @@ export class FlowRunner {
 
         this.log(`[vision] ${kind || '未知类型'} 暂无对应视觉策略，转人工`);
         return false;
+    }
+
+/**
+     * Arkose「coordinatesmatch」——六选一图比对，DigitalOcean 注册实测（waves=2）。
+     *
+     * 题目：服务端一张 1200x400，上排 6 块 200x200 同一机位、只差「人坐在哪个座位」，
+     * 左下 200x200 是「一个行字母 + 一个列图标」。问的是哪块画面里的人正好坐在
+     * 「该字母那一行」x「该图标那一列」。
+     *
+     * 分工（顺序是实测出来的，别调）：
+     *   几何 → 确定性（farm/tools/arkose_coords.py）；身份 → 窄任务读出（投票/热交接）；
+     *   落点 → 页面契约（候选图的 background-position = -200k px）。
+     *
+     * 三条硬门禁，任一不过都不提交：
+     *   ① 几何不自洽（少了座位 / 字形数不对 / 六块占位碰撞）
+     *   ② 身份未定（视觉投票未达标且没人回填）
+     *   ③ bgp 没对齐（宁可不交，也不盲点）
+     *
+     * @returns {Promise<boolean>} 挑战是否已通过
+     */
+    async solveArkoseCoordinates(step = {}) {
+        const fs = await import('node:fs');
+        const path = await import('node:path');
+        const { solveGeometryAsync, answerTile, geometryIsSound, selectTile, readCandidates } =
+            await import('./adapters/arkose-coords.mjs');
+
+        // 题目图必须靠抓 /rtig/image 的响应体拿。
+        // 为什么不用 blob：实测在 game-core 那个 frame 里 fetch(blob:) 直接
+        // NetworkError（跨 context 的 blob 取不到），而响应体是原始字节、零损耗。
+        // 监听器要在点 Verify **之前**挂上，否则图早下完了、抓不到。
+        if (!this.vars.arkoseHooked) {
+            this.vars.arkoseHooked = true;
+            this.vars.arkoseImages = { seq: 0, latest: null, used: 0 };
+            const st = this.vars.arkoseImages;
+            this.page.on('response', async (r) => {
+                if (!/\/rtig\/image/.test(String(r.url()))) return;
+                try {
+                    const b = await r.body();
+                    if (!b || b.length < 20000) return;
+                    st.seq += 1;
+                    st.latest = { seq: st.seq, buf: b, url: String(r.url()).slice(0, 80) };
+                } catch { /* 拿不到响应体就算了，后面还有回退 */ }
+            });
+            this.log('[arkose] 已挂 /rtig/image 响应监听');
+        }
+
+        // 模板里提交前后各有一个 captcha 步。提交前那一屏根本没有 Arkose，
+        // 如果也走「就绪等待」会把 150s 白等掉，所以在提交前只做一次廉价探测。
+        if (this.vars.submitBlocked !== true) {
+            const pre = await this.findArkoseFrame();
+            if (!pre) { this.log('[arkose] 提交前无 Arkose frame，跳过'); return false; }
+        }
+
+        const maxWaves = Number(step?.arkoseMaxWaves ?? this.target.arkoseWaves ?? 3);
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const dir = path.join(process.cwd(), 'farm', 'state', 'arkose', this.target.id + '-' + stamp);
+        try { fs.mkdirSync(dir, { recursive: true }); } catch { /* 落盘失败不影响求解 */ }
+        this.log('[arkose] 工作目录 ' + dir);
+
+        for (let wave = 1; wave <= maxWaves; wave += 1) {
+            // 提交之后 Arkose 不是立刻就在：实测要先等 Friendly Captcha 走完、
+            // 页面跳到 /security/registrations，Arkose frame 才带着 Verify 按钮出现（30-60s）。
+            // 所以必须有就绪等待，不能「一进去没图就判不是 Arkose」。
+            const readyWait = Number(step?.arkoseReadyWaitMs || 150000);
+            const rDeadline = Date.now() + readyWait;
+            let frame = null;
+            let armed = false;
+            let dumped = false;
+            while (Date.now() < rDeadline) {
+                frame = await this.findArkoseFrame();
+                if (frame) {
+                    this.vars.arkoseMark = this.vars.arkoseImages ? this.vars.arkoseImages.seq : 0;
+                    armed = await this.armArkoseFrame(frame, step);
+                    if (armed) break;
+                }
+                // 第一次没就绪就把现场盘点一次：「找不到 frame」和「frame 在但渲染的不是 Arkose」
+                // 是两种完全不同的病，不给现场就只能靠猜。
+                if (!armed && !dumped) {
+                    dumped = true;
+                    const inv = [];
+                    for (const f of this.page.frames()) {
+                        const info = await f.evaluate(() => ({
+                            t: (document.body?.innerText || '').replace(/s+/g, ' ').slice(0, 80),
+                            btn: [...document.querySelectorAll('button')].map((b) => (b.innerText || '').trim()).filter(Boolean).slice(0, 4),
+                            img: document.querySelectorAll('img').length,
+                        })).catch(() => null);
+                        inv.push({ url: String(f.url()).slice(0, 70), ...(info || {}) });
+                    }
+                    this.log('[arkose] frame 盘点: ' + JSON.stringify(inv).slice(0, 900));
+                    const main = await this.page.evaluate(() => (location.href + ' | ' + (document.body?.innerText || '')).replace(/s+/g, ' ').slice(0, 220)).catch(() => '?');
+                    this.log('[arkose] 主文档: ' + main);
+                }
+                await this.page.waitForTimeout(2000);
+            }
+            if (!frame) {
+                const urls = this.page.frames().map((f) => String(f.url()).slice(0, 90));
+                this.log('[arkose] 等不到 Arkose frame，现有 frame: ' + JSON.stringify(urls));
+                return false;
+            }
+            if (!armed) { this.log('[arkose] frame 在但题目始终没渲染出来'); return false; }
+            this.vars.arkoseWaveStart = Date.now();
+            await this.page.waitForTimeout(800);
+
+            const shot = await this.captureArkoseImage(frame).catch(() => null);
+            if (!shot) { this.log('[arkose] 取不到题目图（blob 与响应都没拿到）'); return false; }
+            const imgPath = path.join(dir, 'w' + wave + '.jpg');
+            try { fs.writeFileSync(imgPath, shot.buf); } catch { /* ignore */ }
+            this.log('[arkose] W' + wave + ' 题目图 ' + shot.buf.length + 'B via=' + shot.via + ' bgp=' + shot.bgp);
+
+            let geom;
+            try {
+                geom = await solveGeometryAsync(imgPath, { pairsDir: path.join(dir, 'pairs' + wave) });
+            } catch (e) {
+                this.log('[arkose] 求解失败: ' + String(e?.message || e).slice(0, 160));
+                return false;
+            }
+            const sound = geometryIsSound(geom);
+            if (!sound.ok) { this.log('[arkose] 几何不自洽(' + sound.reasons.join(',') + ')，不提交'); return false; }
+            this.log('[arkose] W' + wave + ' 几何 ok 占位=' +
+                geom.occupied.map((o) => o.tile + ':' + o.seat.join('')).join(' '));
+
+            const id = await this.readArkoseIdentity(geom, dir, step, wave);
+            if (!id?.ok) { this.log('[arkose] 身份未定（' + (id?.reason || '?') + '），不提交'); return false; }
+            const tile = answerTile(geom, id.row, id.col);
+            this.log('[arkose] W' + wave + ' 身份 row=' + id.row + ' col=' + id.col + ' via=' + id.via + ' → tile=' + tile);
+            if (tile === null) { this.log('[arkose] 没有画面落在该座位，不提交'); return false; }
+
+            const sel = await selectTile(frame, tile, { readCandidates, log: this.log });
+            this.log('[arkose] W' + wave + ' 选中 ' + JSON.stringify(sel));
+            if (!sel.ok) { this.log('[arkose] bgp 未对齐，不提交'); return false; }
+
+            const before = await this.captureArkoseImage(frame).catch(() => null);
+            const submit = await frame.$('button:has-text("Submit")').catch(() => null);
+            if (!submit) { this.log('[arkose] 找不到 Submit 按钮'); return false; }
+            await submit.click({ timeout: 8000 }).catch(() => {});
+            this.log('[arkose] W' + wave + ' 已提交，等待下一波或通过');
+
+            const deadline = Date.now() + Number(step?.arkoseWaveWaitMs || 25000);
+            let next = false;
+            while (Date.now() < deadline) {
+                await this.page.waitForTimeout(1200);
+                const f2 = await this.findCaptchaFrame();
+                if (!f2) { this.log('[arkose] W' + wave + ' 后挑战已消失'); return true; }
+                const now = await this.captureArkoseImage(f2).catch(() => null);
+                if (now && (!before || now.url !== before.url)) { next = true; break; }
+            }
+            if (!next) { this.log('[arkose] W' + wave + ' 后未见下一波、也未见挑战消失'); return false; }
+            this.log('[arkose] W' + wave + ' 已被接受，进入下一波');
+        }
+        this.log('[arkose] 波次用尽仍未通过');
+        return false;
+    }
+
+    /**
+     * 定位 Arkose 自己的 frame。
+     * 不能直接用 findCaptchaFrame()：那一屏上可能同时挂着 Friendly Captcha 的
+     * enforcement iframe，按顺序取「第一个像挑战的」会拿到 FC，于是永远找不到候选图。
+     * 优先按 Arkose 特征匹配（eb15f / style-manager / funcaptcha / arkose）。
+     */
+    async findArkoseFrame() {
+        // 实测（2026-12-08）同一屏上有三个 frame：
+        //   ① cloud.digitalocean.com/security/registrations   挑战页本身
+        //   ② eb15f.digitalocean.com/v2/4.9.0/enforcement.xxx Friendly Captcha，body 是空的
+        //   ③ eb15f.digitalocean.com/fc/assets/ec-game-core/game-core/1.41.0
+        //      ← 真正的 Arkose 载体，Verify / Audio 按钮和题目图都在这里
+        // ② 和 ③ 域名相同，按 URL 取「第一个」会拿到 ②，于是永远找不到候选图。
+        // 所以按**内容**打分：有 190px 候选图 = 2 分，有 Verify/Start/Submit 入口 = 1 分。
+        const re = /eb15f|style-manager|funcaptcha|arkose|game-core/i;
+        const frames = this.page.frames()
+            .filter((f) => f !== this.page.mainFrame() && re.test(String(f.url())));
+        let best = null;
+        let bestScore = 0;
+        for (const f of frames) {
+            const s = await f.evaluate(() => {
+                const hasImg = [...document.querySelectorAll('img')].some((e) => {
+                    const r = e.getBoundingClientRect();
+                    return r.width >= 190 && r.height >= 190;
+                });
+                const texts = [...document.querySelectorAll('button, [role="button"], a')]
+                    .map((b) => (b.innerText || '').trim());
+                const hasCta = texts.some((t) => /^(verify|start puzzle|begin|submit)$/i.test(t));
+                return { score: (hasImg ? 2 : 0) + (hasCta ? 1 : 0) };
+            }).catch(() => null);
+            if (!s) continue;
+            if (s.score > bestScore) { best = f; bestScore = s.score; }
+            if (bestScore >= 2) break;
+        }
+        return bestScore > 0 ? best : null;
+    }
+
+    /**
+     * 把题目「点出来」：Arkose 初始态只有一个 Verify / Start puzzle 的 CTA，
+     * 不点它就拿不到 1200x400 那张图（实测点了之后 2s 内下发）。
+     * 已经有候选图就直接返回，所以每一波都可以安全地调一次。
+     */
+    async armArkoseFrame(frame, step = {}) {
+        const hasImage = () => frame.evaluate(() => [...document.querySelectorAll('img')].some((e) => {
+            const r = e.getBoundingClientRect();
+            return r.width >= 190 && r.height >= 190;
+        })).catch(() => false);
+
+        if (await hasImage()) return true;
+
+        // Verify 只点一次：重复点会把刚下发的那一题重置掉。
+        if (!this.vars.arkoseVerifyClicked) {
+            for (const sel of [
+                'button:has-text("Verify")', '[role="button"]:has-text("Verify")', 'a:has-text("Verify")',
+                'button:has-text("Start puzzle")', '[role="button"]:has-text("Start puzzle")', 'button:has-text("Begin")'
+            ]) {
+                const h = await frame.$(sel).catch(() => null);
+                if (!h) continue;
+                this.log('[arkose] 点开题目：' + sel);
+                await h.click({ timeout: 6000 }).catch(() => {});
+                this.vars.arkoseVerifyClicked = true;
+                break;
+            }
+        }
+        // 既没图、也没有可点入口、而且从没点过 —— 说明这一屏还不是 Arkose
+        // （比如提交前的 Friendly Captcha 阶段），立刻返回，别把等待白等掉。
+        if (!this.vars.arkoseVerifyClicked) {
+            this.log('[arkose] 当前 frame 里既无候选图也无 Verify/Start 入口，判定本屏不是 Arkose');
+            return false;
+        }
+        const waitMs = Number(step?.arkoseArmWaitMs || 30000);
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline) {
+            await this.page.waitForTimeout(800);
+            if (await hasImage()) return true;
+        }
+        this.log('[arkose] 点了之后仍未见候选图（' + Math.round(waitMs / 1000) + 's）');
+        return false;
+    }
+
+    /**
+     * 从挑战 frame 里把那张 1200x400 取出来。
+     * 主路径：候选 <img> 的 background-image 是 blob:，在 frame 内 fetch 再转 base64 ——
+     * 这样每一波都能拿到当前那张，不依赖抓包时机。
+     * 兜底：临时挂 /rtig/image 响应监听。
+     */
+    async captureArkoseImage(frame, mark = null) {
+        const st = this.vars.arkoseImages;
+        // 抓包里已经有「本波还没用过」的图就直接用。
+        // 用 used 而不是单纯比较 seq：下一波的图可能在提交后立刻就到，
+        // 等我们回头 mark 时它已经落地，只比 seq 会白等 20s。
+        if (st && st.latest && st.latest.seq !== st.used) {
+            st.used = st.latest.seq;
+            return { buf: st.latest.buf, bgp: '', url: st.latest.url, via: 'response' };
+        }
+        if (st) {
+            const baseline = Math.max(Number(mark) || 0, 0);
+            const deadline = Date.now() + 25000;
+            while (Date.now() < deadline) {
+                if (st.latest && st.latest.seq > baseline) {
+                    st.used = st.latest.seq;
+                    return { buf: st.latest.buf, bgp: '', url: st.latest.url, via: 'response-wait' };
+                }
+                await this.page.waitForTimeout(400);
+            }
+        }
+        const inPage = await frame.evaluate(async () => {
+            const size = (e) => { const r = e.getBoundingClientRect(); return [r.width, r.height]; };
+            const els = [...document.querySelectorAll('img')];
+            const pick = els.find((e) => size(e)[0] >= 190 && size(e)[1] >= 190)
+                || els.find((e) => size(e)[0] >= 40 && size(e)[1] >= 40);
+            if (!pick) return null;
+            const cs = getComputedStyle(pick);
+            const m = /url\("?(.+?)"?\)/.exec(cs.backgroundImage || '');
+            if (!m) return { err: 'no-background-image', bgp: cs.backgroundPosition };
+            try {
+                const res = await fetch(m[1]);
+                const blob = await res.blob();
+                const buf = new Uint8Array(await blob.arrayBuffer());
+                let bin = '';
+                const CH = 0x8000;
+                for (let i = 0; i < buf.length; i += CH) {
+                    bin += String.fromCharCode.apply(null, buf.subarray(i, i + CH));
+                }
+                return { b64: btoa(bin), bgp: cs.backgroundPosition, url: m[1] };
+            } catch (e) {
+                return { err: String(e), bgp: cs.backgroundPosition, url: m[1] };
+            }
+        }).catch(() => null);
+
+        if (inPage?.b64) {
+            const buf = Buffer.from(inPage.b64, 'base64');
+            if (buf.length > 20000) return { buf, bgp: inPage.bgp, url: inPage.url, via: 'blob' };
+        }
+        const hit = { buf: null };
+        const h = async (r) => {
+            if (!/\/rtig\/image/.test(String(r.url()))) return;
+            try { const b = await r.body(); if (b && b.length > 20000 && !hit.buf) hit.buf = b; } catch { /* ignore */ }
+        };
+        this.page.on('response', h);
+        const t0 = Date.now();
+        while (Date.now() - t0 < 8000 && !hit.buf) await this.page.waitForTimeout(400);
+        this.page.off('response', h);
+        if (hit.buf) return { buf: hit.buf, bgp: '', url: 'rtig:' + hit.buf.length, via: 'response-late' };
+        if (inPage?.err) this.log('[arkose] blob 取图失败: ' + String(inPage.err).slice(0, 100));
+        return null;
+    }
+
+    /**
+     * 只有「目标字母属于哪一行、目标图标属于哪一列」这一个窄判断。
+     * ① 先让视觉模型做三选一，采样取众数（跨渲染风格，像素相似度实测不可靠）；
+     * ② 模型不可用/不稳定 → 把对比图落盘，等外部回填 answer.json（页面与出口不关）。
+     */
+    async readArkoseIdentity(geom, dir, step = {}, wave = 1) {
+        const fs = await import('node:fs');
+        const path = await import('node:path');
+        const { readIdentity } = await import('./adapters/arkose-coords.mjs');
+
+        if (this.deps.vision && geom?.pairs?.letters) {
+            const r = await readIdentity({
+                vision: this.deps.vision,
+                geom,
+                samples: Number(step?.arkoseVotes || 3),
+                minAgree: Number(step?.arkoseMinAgree || 2)
+            }).catch((e) => ({ ok: false, reason: 'vision-error:' + String(e?.message || e).slice(0, 60) }));
+            if (r?.ok) {
+                this.log('[arkose] 视觉投票通过 row=' + r.row + ' col=' + r.col + ' ' + JSON.stringify(r.detail));
+                return { ok: true, row: r.row, col: r.col, via: 'vision-vote' };
+            }
+            this.log('[arkose] 视觉投票未达标: ' + JSON.stringify(r?.detail || r?.reason || 'n/a').slice(0, 200));
+        } else {
+            this.log('[arkose] 未配置可用视觉模型，转身份回填');
+        }
+
+        // 回填文件必须按波次隔离，否则第二波会读到第一波那份、把上一题的答案再交一次
+        // （2026-12-08 实测踩到：W1 正确进下一波，W2 复用同一份答案被拒）。
+        // 规则：优先 answer-w<N>.json；通用的 answer.json 只接受「本波开始之后写的」；
+        // 读完立刻改名，保证一份答案只能用一次。
+        const waveFile = path.join(dir, 'answer-w' + wave + '.json');
+        const generic = path.join(dir, 'answer.json');
+        const waveStart = Number(this.vars.arkoseWaveStart || 0);
+
+        const pickAnswer = () => {
+            if (fs.existsSync(waveFile)) return { file: waveFile, raw: fs.readFileSync(waveFile, 'utf8') };
+            if (fs.existsSync(generic)) {
+                let mt = 0;
+                try { mt = fs.statSync(generic).mtimeMs; } catch { mt = 0; }
+                if (mt >= waveStart) return { file: generic, raw: fs.readFileSync(generic, 'utf8') };
+            }
+            return null;
+        };
+
+        const waitMs = Number(step?.arkoseAnswerWaitMs || 240000);
+        this.log('[arkose] 对比图: ' + (geom?.pairs?.letters || '-') + ' | ' + (geom?.pairs?.icons || '-'));
+        this.log('[arkose] 等待身份回填: ' + waveFile + '（或本波内新写的 answer.json，最长 ' + Math.round(waitMs / 1000) + 's）');
+        const deadline = Date.now() + waitMs;
+        while (Date.now() < deadline) {
+            const hit = pickAnswer();
+            if (hit) {
+                try {
+                    const a = JSON.parse(hit.raw);
+                    if (Number.isInteger(a.letter_index) && Number.isInteger(a.icon_index)) {
+                        try { fs.renameSync(hit.file, hit.file + '.used'); } catch { /* ignore */ }
+                        this.log('[arkose] 回填已消费: ' + path.basename(hit.file));
+                        return { ok: true, row: a.letter_index, col: a.icon_index, via: 'handoff-file' };
+                    }
+                } catch { /* 半写状态（还没写完），下一轮再读 */ }
+            }
+            await this.page.waitForTimeout(3000);
+        }
+        return { ok: false, reason: 'identity-timeout' };
     }
 
     /**

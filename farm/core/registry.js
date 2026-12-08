@@ -235,6 +235,10 @@ const EMAIL_GATEWAY_TOS_SIGNUP = [
     // TOS 是必经勾选，不能标 optional：不勾点了也不会推进，只会报错停在原地
     { kind: 'check', to: 'agreeCheckbox', timeout: 8000 },
     { kind: 'click', to: 'gatewayButton', timeout: 12000, settleMs: 3000 },
+    // 实测失败态（2026-12-08）：点「Sign Up with Email」时 TrustArc 同意弹层刚好压上来，
+    // 点击被吞，页面停在 /registrations/new。所以点完先清一次弹层，再补点一次网关按钮。
+    { kind: 'dismissOverlays', timeout: 5000, maxClicks: 2, settleMs: 500 },
+    { kind: 'click', to: 'gatewayButton', timeout: 8000, optional: true, settleMs: 2500 },
     {
         kind: 'waitVisible',
         ready: [{ urlPattern: '/registrations/email' }, { key: 'emailInput' }],
@@ -549,10 +553,24 @@ export const TARGETS = Object.freeze({
         // /welcome?onboarding_step=confirm_email_address，还要走邮箱确认；
         // 之后首次登录还会再要一次 6 位邮件验证码。
         captcha: 'arkose-coordinatesmatch',
+        // Arkose coordinatesmatch 是**多波次**题（waves=2），必须连过两题才算过；
+        // 单题通过只代表「进入下一波」。求解见 flow.solveArkoseCoordinates。
+        arkoseWaves: 2,
         // 2026-12-07 子 agent 只读补采：首屏只有 TOS checkbox + 三个 SSO 按钮，
         // 勾 TOS 并点 "Sign Up with Email" 后 URL 才切到 /registrations/email，
         // 那时才出现三个带 data-testid 的字段。
         selectors: {
+            // TrustArc 系同意弹层：实测文案是「Agree & proceed」，按钮 id 时有时无，
+            // 全局 overlayClose 里那批 Accept/Close 文案一个都命中不了 →
+            // 弹层压在「Sign Up with Email」上面，点击被吞，页面停在 /registrations/new。
+            overlayClose: [
+                '#truste-consent-button',
+                '.truste-button1',
+                'button:has-text("Agree & proceed")',
+                'button:has-text("Accept All")',
+                'button:has-text("I Accept")',
+                'button:has-text("Accept")'
+            ],
             agreeCheckbox: ['#agreeTosRegistration-agreeTosRegistration', '[data-testid="checkbox-input"]'],
             gatewayButton: ['button:has-text("Sign Up with Email")'],
             nameInput: ['[data-testid="name-input"]'],
