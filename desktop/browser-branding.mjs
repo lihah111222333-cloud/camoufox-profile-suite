@@ -142,10 +142,8 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const serial = profile?.serial_number ? String(profile.serial_number) : '—';
     const displayName = String(profile?.name || preset?.deviceModel || profile?.id || 'Profile');
     const accountEmail = String(profile?.account_email || '').trim();
-    const accountPassword = String(profile?.account_password || '');
-    const accountTotp = String(profile?.account_totp || '').trim();
-    const hasAccountPassword = Boolean(accountPassword);
-    const hasAccountTotp = Boolean(accountTotp);
+    const hasAccountPassword = Boolean(String(profile?.account_password || ''));
+    const hasAccountTotp = Boolean(String(profile?.account_totp || '').trim());
     const groupLabel = projectName || '未分组';
     const exitIp = proxy?.last_ip || proxy?.host || '本机直连 (Direct)';
     const country = proxy?.last_country || (Array.isArray(profile?.languages) && profile.languages[0]?.startsWith('ja') ? 'JP' : '');
@@ -378,7 +376,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     <div class="hero-pills">
       <span class="pill" style="${browserKind === 'camoufox' ? '' : 'background:rgba(239,68,68,0.88);border-color:#fca5a5;'}">${escapeHtml(kernelBadgeLabel)}</span>
       <span class="pill">${escapeHtml(engineLabel)}</span>
-      <span class="pill" id="live-audit-pill">⏳ 正在执行 14 项实机内核自检…</span>
+      <span class="pill" id="live-audit-pill">⏳ 正在执行 16 项实机内核自检…</span>
     </div>
   </header>
 
@@ -386,12 +384,12 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     <section class="card">
       <div class="quick-bar">
         <span>快捷打开与检测：</span>
-        <a href="https://accounts.google.com" target="_self">Google 登录</a>
-        <a href="https://mail.google.com" target="_self">Gmail</a>
-        <a href="https://chatgpt.com" target="_self">ChatGPT</a>
-        <a href="https://www.browserscan.net/" target="_blank" rel="noreferrer">BrowserScan</a>
-        <a href="https://browserleaks.com/ip" target="_blank" rel="noreferrer">BrowserLeaks</a>
-        <a href="https://www.ip2location.com/" target="_blank" rel="noreferrer">IP2Location</a>
+        <a href="https://accounts.google.com" target="_blank" rel="noopener noreferrer">Google 登录</a>
+        <a href="https://mail.google.com" target="_blank" rel="noopener noreferrer">Gmail</a>
+        <a href="https://chatgpt.com" target="_blank" rel="noopener noreferrer">ChatGPT</a>
+        <a href="https://www.browserscan.net/" target="_blank" rel="noopener noreferrer">BrowserScan</a>
+        <a href="https://browserleaks.com/ip" target="_blank" rel="noopener noreferrer">BrowserLeaks</a>
+        <a href="https://www.ip2location.com/" target="_blank" rel="noopener noreferrer">IP2Location</a>
       </div>
 
       <div class="sec-title">账号与环境信息</div>
@@ -420,13 +418,11 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
         <div class="kv">
           <span class="k">账号密码</span>
-          <span class="v mono" id="pw-val">${hasAccountPassword ? escapeHtml(accountPassword) : '未填写'}</span>
-          ${hasAccountPassword ? `<button class="mini-btn" onclick="togglePw(this)">隐藏</button><button class="mini-btn" onclick="copyText(this, __pw)">复制</button>` : ''}
+          <span class="v" id="pw-status" style="color:${hasAccountPassword ? '#0f766e' : 'var(--muted)'};">${hasAccountPassword ? '已配置（请在 Camoufox Studio 或悬浮窗查看/复制）' : '未填写'}</span>
         </div>
         <div class="kv" style="${hasAccountTotp ? 'grid-column: 1 / -1; background: linear-gradient(135deg, #f0fdfa 0%, #eff6ff 100%); border-color: #99f6e4;' : ''}">
           <span class="k">2FA 验证码</span>
-          <span class="v mono" id="totp-val" style="font-size: 18px; letter-spacing: 0.14em; color: #0f766e;">${hasAccountTotp ? '------' : '未配置'}</span>
-          ${hasAccountTotp ? `<span id="totp-rem" class="mono" style="color:#0d9488;font-weight:700;font-size:12px;margin-right:4px;">--s</span><button class="mini-btn" style="background:#0d9488;color:#fff;border-color:#0d9488;" onclick="copyTotp(this)">复制 2FA</button><button class="mini-btn" onclick="copyText(this, __totp)">复制密钥</button>` : ''}
+          <span class="v" id="totp-status" style="color:${hasAccountTotp ? '#0f766e' : 'var(--muted)'};">${hasAccountTotp ? '已配置（请在 Camoufox Studio 或悬浮窗查看/复制动态码）' : '未配置'}</span>
         </div>
         <div class="kv">
           <span class="k">代理配置</span>
@@ -466,7 +462,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
         <div class="kv">
           <span class="k">摄像头伪装</span>
-          <span class="v mono" title="${escapeHtml(`${specForAudit.webcamLabel || 'Integrated Camera'} / ${specForAudit.micLabel || 'Built-in Microphone'}`)}">${escapeHtml(`${specForAudit.webcamLabel || 'Integrated Camera'}${specForAudit.fakeMediaStreams !== false ? ' · 虚拟流隔离' : ''}`)}</span>
+          <span class="v mono" title="${escapeHtml(`${specForAudit.webcamLabel || 'Integrated Camera'} / ${specForAudit.micLabel || 'Built-in Microphone'}`)}">${escapeHtml(`${specForAudit.webcamLabel || 'Integrated Camera'}${specForAudit.fakeMediaStreams === true ? ' · ⚠️ 虚拟流开启' : ' · 权限受控'}`)}</span>
         </div>
         <div class="kv">
           <span class="k">备注</span>
@@ -486,77 +482,13 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const __ip = ${JSON.stringify(exitIp).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __name = ${JSON.stringify(displayName).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __email = ${JSON.stringify(accountEmail).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    const __pw = ${JSON.stringify(accountPassword).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    const __totp = ${JSON.stringify(accountTotp).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
     const __expected = ${JSON.stringify(specForAudit).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    let __shown = true;
-    let __currentTotp = '';
-    function togglePw(btn) {
-      __shown = !__shown;
-      document.getElementById('pw-val').textContent = __shown ? __pw : '••••••••••••';
-      btn.textContent = __shown ? '隐藏' : '显示';
-    }
     function copyText(btn, text) {
       if (!text) return;
       navigator.clipboard?.writeText(text).catch(() => {});
       const old = btn.textContent;
       btn.textContent = '已复制';
       setTimeout(() => { btn.textContent = old; }, 1200);
-    }
-    function copyTotp(btn) {
-      if (!__currentTotp) return;
-      copyText(btn, __currentTotp);
-    }
-    function base32ToBytes(input) {
-      let s = String(input || '').trim();
-      if (s.toLowerCase().startsWith('otpauth://')) {
-        try { s = new URL(s).searchParams.get('secret') || ''; } catch {}
-      }
-      const alpha = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-      const cleaned = s.toUpperCase().replace(/[^A-Z2-7]/g, '');
-      let bits = '';
-      for (const ch of cleaned) {
-        const idx = alpha.indexOf(ch);
-        if (idx >= 0) bits += idx.toString(2).padStart(5, '0');
-      }
-      const out = [];
-      for (let i = 0; i + 8 <= bits.length; i += 8) out.push(parseInt(bits.slice(i, i + 8), 2));
-      return new Uint8Array(out);
-    }
-    async function computeTotpCode(secret) {
-      const keyBytes = base32ToBytes(secret);
-      if (!keyBytes.length) return null;
-      const now = Math.floor(Date.now() / 1000);
-      const step = Math.floor(now / 30);
-      const rem = 30 - (now % 30);
-      const buf = new ArrayBuffer(8);
-      const view = new DataView(buf);
-      view.setUint32(0, Math.floor(step / 0x100000000));
-      view.setUint32(4, step >>> 0);
-      const key = await crypto.subtle.importKey('raw', keyBytes, { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
-      const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, buf));
-      const off = sig[sig.length - 1] & 0x0f;
-      const bin = ((sig[off] & 0x7f) << 24) | ((sig[off + 1] & 0xff) << 16) | ((sig[off + 2] & 0xff) << 8) | (sig[off + 3] & 0xff);
-      return { code: String(bin % 1000000).padStart(6, '0'), rem };
-    }
-    async function refreshTotp() {
-      if (!__totp) return;
-      try {
-        const res = await computeTotpCode(__totp);
-        if (!res) return;
-        __currentTotp = res.code;
-        const valEl = document.getElementById('totp-val');
-        const remEl = document.getElementById('totp-rem');
-        if (valEl) valEl.textContent = res.code.slice(0, 3) + ' ' + res.code.slice(3);
-        if (remEl) {
-          remEl.textContent = res.rem + 's';
-          remEl.style.color = res.rem <= 6 ? '#ea580c' : '#0d9488';
-        }
-      } catch {}
-    }
-    if (__totp) {
-      refreshTotp();
-      setInterval(refreshTotp, 1000);
     }
 
     async function runLiveSelfAudit() {
@@ -954,8 +886,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
               : ('sampleRate=' + (sampleRate || '—') + 'Hz · voices=' + voices.length + ' (0 跨系统/默认语音泄漏)')))
       );
 
-      // 12. OS & Host CJK Exclusive Font Leak Check
+      // 12. OS & Host CJK Exclusive Font Leak Check (with -apple-system advisory on non-macOS)
       let leakedFonts = [];
+      let appleSystemAdvisory = false;
       try {
         const fc = document.createElement('canvas').getContext('2d');
         const txt = 'mmmmmmmmmmlliWW1234567890中文日本語한글';
@@ -963,10 +896,13 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         const bw = {};
         for (const b of bases) { fc.font = '72px ' + b; bw[b] = fc.measureText(txt).width; }
         const hasFont = (f) => bases.some((b) => { fc.font = '72px "' + f + '", ' + b; return fc.measureText(txt).width !== bw[b]; });
+        const hasCssKeywordFont = (kw) => bases.some((b) => { fc.font = '72px ' + kw + ', ' + b; return Math.abs(fc.measureText(txt).width - bw[b]) > 0.5; });
         if (__expected.os === 'windows') {
           leakedFonts = ['Helvetica Neue', 'Menlo', 'Monaco', 'Lucida Grande', 'Geneva', 'PingFang SC', 'PingFang TC', 'PingFang HK', 'Heiti SC', 'Heiti TC', 'GB18030 Bitmap', 'Hiragino Sans', 'Hiragino Sans GB', 'Apple SD Gothic Neo', 'Ubuntu', 'Cantarell', 'Liberation Sans'].filter(hasFont);
+          if (hasCssKeywordFont('-apple-system')) appleSystemAdvisory = true;
         } else if (__expected.os === 'linux') {
           leakedFonts = ['Segoe UI', 'Consolas', 'Microsoft YaHei', 'SimSun', 'Malgun Gothic', 'Yu Gothic', 'Helvetica Neue', 'Menlo', 'Monaco', 'Lucida Grande', 'Geneva', 'PingFang SC', 'PingFang TC', 'PingFang HK', 'Heiti SC', 'Heiti TC', 'GB18030 Bitmap', 'Hiragino Sans', 'Hiragino Sans GB', 'Apple SD Gothic Neo'].filter(hasFont);
+          if (hasCssKeywordFont('-apple-system')) appleSystemAdvisory = true;
         } else {
           leakedFonts = ['Segoe UI', 'Consolas', 'Calibri', 'Microsoft YaHei', 'SimSun', 'Malgun Gothic', 'Yu Gothic', 'Ubuntu', 'Cantarell', 'Liberation Sans'].filter(hasFont);
         }
@@ -974,7 +910,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       pushCheck(
         '12. 跨系统与宿主机字体隔离',
         leakedFonts.length === 0,
-        leakedFonts.length ? ('检测到跨系统泄漏字体: ' + leakedFonts.join(', ')) : ('0 跨系统/异构 CJK 字体泄漏 (' + __expected.os + ')')
+        leakedFonts.length
+          ? ('检测到跨系统泄漏字体: ' + leakedFonts.join(', '))
+          : ('0 跨系统/异构 CJK 字体泄漏 (' + __expected.os + ')' + (appleSystemAdvisory ? ' · 提示: -apple-system 由宿主机 CoreText 解析' : ''))
       );
 
       // 13. Live WebRTC Local/RFC1918 IP Leak Check
@@ -1008,7 +946,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         webrtcLeakedIps.length ? ('泄漏内网/回环 IP: ' + webrtcLeakedIps.join(', ')) : ('0 内网 IP 泄漏 (ICE 候选=' + webrtcCandsCount + ')')
       );
 
-      // 14. WebIDL ReportingObserver & Geolocation Permission State Hygiene
+      // 14. WebIDL ReportingObserver & Geolocation Permission State Hygiene (strictly passive — never trigger permission doorhanger on auto-load)
       let geoPermState = 'unknown';
       const hasReportingObs = typeof window.ReportingObserver === 'function';
       try {
@@ -1023,7 +961,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         'ReportingObserver=' + (hasReportingObs ? 'native' : 'missing') + ' · geoPermission=' + geoPermState
       );
 
-      // 15. Virtual Camera & MediaDevices Spoofing Isolation
+      // 15. Virtual Camera & MediaDevices Spoofing Isolation (strictly passive — never call getUserMedia on auto-load)
       let mediaNative = false, camPermState = 'unknown', micPermState = 'unknown';
       let camDevsCount = 0, micDevsCount = 0, unpermittedMediaLabelLeak = false;
       try {
@@ -1042,45 +980,59 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           try { const s = await navigator.permissions.query({ name: 'microphone' }); micPermState = s ? s.state : 'unknown'; } catch {}
         }
       } catch {}
+      const fakeStreamsDisabledOk = __expected.fakeMediaStreams !== true;
       const cameraSpoofOk = mediaNative
         && camDevsCount >= 1
         && micDevsCount >= 1
         && !unpermittedMediaLabelLeak
         && camPermState !== 'granted'
         && micPermState !== 'granted'
-        && __expected.fakeMediaStreams !== false;
+        && fakeStreamsDisabledOk;
       pushCheck(
         '15. 摄像头与媒体设备伪装',
         cameraSpoofOk,
         unpermittedMediaLabelLeak
           ? '未授权状态下泄漏了真实媒体设备标签'
-          : ('虚拟流=' + (__expected.fakeMediaStreams !== false ? 'ON' : 'OFF') + ' · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || 'Integrated Camera') + ' · perm=' + camPermState)
+          : (__expected.fakeMediaStreams === true
+            ? '配置异常: fakeMediaStreams 不应为 true'
+            : ('fakeStreams=OFF · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || 'Integrated Camera') + ' · perm=' + camPermState))
       );
 
-      // 16. Peripheral & Privacy Hardening (Battery / Gamepad / MIDI / XR / Serial / Audio outputLatency)
-      let exposedPeripherals = [];
+      // 16. Peripheral & Privacy Hardening (Firefox 159 Stock WebIDL + Audio outputLatency State Coherence)
+      let exposedNonFirefoxPeripherals = [];
       let actualOutputLatency = null;
+      let audioState = 'unknown';
+      let suspendedLatencyLeak = false;
       try {
-        if ('getBattery' in navigator) exposedPeripherals.push('Battery');
-        if ('getGamepads' in navigator) exposedPeripherals.push('Gamepad');
-        if ('requestMIDIAccess' in navigator) exposedPeripherals.push('WebMIDI');
-        if ('xr' in navigator) exposedPeripherals.push('WebXR');
-        if ('serial' in navigator) exposedPeripherals.push('WebSerial');
+        // Firefox 159 stock desktop does NOT expose Chromium-only Battery/WebXR/WebSerial,
+        // while Gamepad & WebMIDI are part of stock Firefox 159 WebIDL and must NOT be forcibly hidden.
+        if ('getBattery' in navigator) exposedNonFirefoxPeripherals.push('Battery');
+        if ('xr' in navigator) exposedNonFirefoxPeripherals.push('WebXR');
+        if ('serial' in navigator) exposedNonFirefoxPeripherals.push('WebSerial');
         const AC = window.AudioContext || window.webkitAudioContext;
         if (AC) {
           const ac = new AC();
+          audioState = ac.state || 'unknown';
           if (typeof ac.outputLatency === 'number') actualOutputLatency = Number(ac.outputLatency.toFixed(3));
+          if (audioState === 'suspended' && typeof ac.outputLatency === 'number' && ac.outputLatency !== 0) {
+            suspendedLatencyLeak = true;
+          }
           ac.close?.().catch(() => {});
         }
       } catch {}
       const expectedLat = typeof __expected.audioOutputLatency === 'number' ? Number(__expected.audioOutputLatency.toFixed(3)) : null;
-      const latOk = expectedLat === null || actualOutputLatency === null || Math.abs(actualOutputLatency - expectedLat) <= 0.002;
+      const latOk = !suspendedLatencyLeak
+        && (audioState === 'suspended'
+          ? (actualOutputLatency === null || actualOutputLatency === 0)
+          : (expectedLat === null || actualOutputLatency === null || Math.abs(actualOutputLatency - expectedLat) <= 0.002));
       pushCheck(
-        '16. 隐私外设与追踪防护',
-        exposedPeripherals.length === 0 && latOk,
-        exposedPeripherals.length
-          ? ('暴露外设接口: ' + exposedPeripherals.join(', '))
-          : ('Battery/Gamepad/MIDI/XR/Serial 全关闭 · dFPI/防预连接 · latency=' + (actualOutputLatency !== null ? (actualOutputLatency + 's') : '—'))
+        '16. 隐私外设与音频延迟一致性',
+        exposedNonFirefoxPeripherals.length === 0 && latOk,
+        exposedNonFirefoxPeripherals.length
+          ? ('暴露非 Firefox 外设接口: ' + exposedNonFirefoxPeripherals.join(', '))
+          : (suspendedLatencyLeak
+            ? ('音频状态矛盾: AudioContext.state=suspended 时 outputLatency=' + actualOutputLatency + 's (应为 0)')
+            : ('Battery/XR/Serial 关闭 · Firefox 159 原生 WebIDL · audio=' + audioState + ' latency=' + (actualOutputLatency !== null ? (actualOutputLatency + 's') : '—')))
       );
 
       const passedCount = checks.filter((c) => c.ok).length;
@@ -1737,6 +1689,34 @@ export async function ensureDockFanStackPinned() {
 let loggedMissingHudPyObjc = false;
 
 /**
+ * Remove stale `.hud-*.json` secret payload files left behind by crashed or early-exiting
+ * `browser-hud.py` processes in `runtimeRoot`.
+ */
+export function purgeStaleHudPayloads(runtimeRoot, { maxAgeMs = 15000, nowMs = Date.now() } = {}) {
+    if (!runtimeRoot) return 0;
+    let removed = 0;
+    try {
+        for (const entry of fs.readdirSync(runtimeRoot)) {
+            if (!entry.startsWith('.hud-') || !entry.endsWith('.json')) continue;
+            const fullPath = path.join(runtimeRoot, entry);
+            try {
+                const st = fs.lstatSync(fullPath);
+                if (!st.isFile() || st.isSymbolicLink()) continue;
+                if (nowMs - st.mtimeMs >= maxAgeMs) {
+                    fs.unlinkSync(fullPath);
+                    removed += 1;
+                }
+            } catch {
+                // ignore races with browser-hud.py deleting its own payload
+            }
+        }
+    } catch {
+        // ignore unreadable/missing runtimeRoot
+    }
+    return removed;
+}
+
+/**
  * Launch the native macOS non-activating floating 2FA & One-Click Autofill HUD
  * bound to a specific browser PID. Automatically hides when another app/window is
  * frontmost and exits automatically when the browser closes.
@@ -1746,6 +1726,8 @@ export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0 
     const email = String(profile.account_email || '').trim();
     const password = String(profile.account_password || '');
     const totp = String(profile.account_totp || '').trim();
+
+    purgeStaleHudPayloads(runtimeRoot);
 
     const hudScript = path.join(__brandingDir, 'browser-hud.py');
     if (!fs.existsSync(hudScript)) return null;
@@ -1760,7 +1742,7 @@ export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0 
         return null;
     }
 
-    const payloadPath = path.join(runtimeRoot, `.hud-${pid}-${Date.now()}.json`);
+    const payloadPath = path.join(runtimeRoot, `.hud-${pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.json`);
     const payload = {
         pid: Number(pid),
         profile_id: String(profile.id || ''),
@@ -1772,25 +1754,39 @@ export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0 
     };
     writePrivateFile(payloadPath, JSON.stringify(payload), { requireOwner: true });
 
-    const child = spawn(pyBin, [hudScript, payloadPath], {
-        detached: false,
-        stdio: 'ignore'
-    });
-    child.on('error', () => {});
+    const cleanupPayload = () => {
+        try {
+            if (fs.existsSync(payloadPath)) fs.unlinkSync(payloadPath);
+        } catch {
+            // ignore
+        }
+    };
+
+    let child;
+    try {
+        child = spawn(pyBin, [hudScript, payloadPath], {
+            detached: false,
+            stdio: 'ignore'
+        });
+    } catch {
+        cleanupPayload();
+        return null;
+    }
+    child.once('error', cleanupPayload);
+    child.once('exit', cleanupPayload);
+    const fallbackCleanupTimer = setTimeout(cleanupPayload, 15000);
+    fallbackCleanupTimer.unref?.();
 
     return {
         pid: child.pid,
         close: () => {
+            clearTimeout(fallbackCleanupTimer);
             try {
                 if (!child.killed && child.exitCode === null) child.kill('SIGTERM');
             } catch {
                 // ignore
             }
-            try {
-                if (fs.existsSync(payloadPath)) fs.unlinkSync(payloadPath);
-            } catch {
-                // ignore
-            }
+            cleanupPayload();
         }
     };
 }

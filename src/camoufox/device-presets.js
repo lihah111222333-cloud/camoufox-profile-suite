@@ -1667,9 +1667,19 @@ export function createCoherentMediaDevices(profileId = 'default-profile', os = '
         }
     }
 
-    // AdsPower Module 82088 USB VID:PID camera suffix derivation for Windows
-    const vid = hashHex.slice(0, 4);
-    const pid = hashHex.slice(4, 8);
+    // Authentic OEM USB webcam VID:PID pairs (Chicony, Microdia/Sonix, Bison, Quanta, Realtek, SunplusIT)
+    const AUTHENTIC_WINDOWS_CAMERA_USB_IDS = [
+        '04f2:b725', // Chicony Electronics Co., Ltd.
+        '04f2:b6d9', // Chicony Electronics Co., Ltd.
+        '0c45:672e', // Microdia / Sonix Integrated Webcam
+        '0c45:6a06', // Microdia / Sonix Integrated Webcam HD
+        '5986:212b', // Bison Electronics Inc. Integrated Camera
+        '5986:2145', // Bison Electronics Inc. Integrated Camera
+        '0408:5365', // Quanta Computer, Inc. HD User Facing
+        '13d3:56eb', // IMC Networks / AzureWave USB2.0 HD UVC WebCam
+        '0bda:5634', // Realtek Semiconductor Corp. Integrated Webcam
+        '1bcf:28c4' // Sunplus Innovation Technology Inc. Integrated Webcam
+    ];
     let baseCam = catalog.cameras[seedInt % catalog.cameras.length];
     if (normOs === 'macos' && options.deviceModel) {
         if (/MacBook|iMac/i.test(options.deviceModel)) {
@@ -1681,9 +1691,10 @@ export function createCoherentMediaDevices(profileId = 'default-profile', os = '
             baseCam = catalog.cameras.find((c) => /Studio Display/i.test(c)) || baseCam;
         }
     }
+    const usbId = AUTHENTIC_WINDOWS_CAMERA_USB_IDS[seedInt % AUTHENTIC_WINDOWS_CAMERA_USB_IDS.length];
     const camHardwareLabel =
         normOs === 'windows' && baseCam === 'Integrated Camera'
-            ? `Integrated Camera (${vid}:${pid})`
+            ? `Integrated Camera (${usbId})`
             : baseCam;
 
     const audioGroupId = crypto.createHash('sha256').update(`${profileId}:audio-group`).digest('hex').slice(0, 32);
@@ -1914,8 +1925,8 @@ export function resolveDeterministicDeviceProfile(profileId = 'camoufox-profile-
         requestAdapterNative: true,
         adapterInfo: preset.webgl.GPUAdapterInfo,
         limits: {
-            maxBufferSize: gpuSpec.webgpuMaxBufferSize,
-            maxComputeWorkgroupSizeX: gpuSpec.webgpuMaxComputeWorkgroupSizeX
+            maxBufferSize: gpuSpec?.webgpuMaxBufferSize ?? 2147483648,
+            maxComputeWorkgroupSizeX: gpuSpec?.webgpuMaxComputeWorkgroupSizeX ?? 1024
         }
     };
 
@@ -2418,8 +2429,8 @@ export function sanitizeAdsPowerProfileToCoherentPreset(rawAdsPowerProfile = {})
         }
         const gpuSpec = lookupGpuPerformanceSpec(sku.gpuRenderer);
         healedProfile.telemetry.webgpu.limits = {
-            maxBufferSize: gpuSpec.webgpuMaxBufferSize,
-            maxComputeWorkgroupSizeX: gpuSpec.webgpuMaxComputeWorkgroupSizeX
+            maxBufferSize: gpuSpec?.webgpuMaxBufferSize ?? 2147483644,
+            maxComputeWorkgroupSizeX: gpuSpec?.webgpuMaxComputeWorkgroupSizeX ?? 1024
         };
         healedProfile.webgpu = healedProfile.telemetry.webgpu;
 

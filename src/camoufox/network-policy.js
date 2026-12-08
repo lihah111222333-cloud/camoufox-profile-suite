@@ -34,7 +34,7 @@ export function resolveConfiguredNetworkPolicyMode(...policies) {
 
 function parseProxyOrigin(value) {
     if (typeof value !== 'string') return null;
-    const match = /^(https?|socks5):\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+):(\d+)\/?$/i.exec(value);
+    const match = /^(https?|socks5h?):\/\/(\[[0-9a-f:.]+\]|[a-z0-9.-]+):(\d+)\/?$/i.exec(value);
     if (!match) return null;
     const port = Number(match[3]);
     if (port < 1 || port > 65535) return null;
@@ -48,7 +48,12 @@ function parseProxyOrigin(value) {
 
 function hasProxyPreferenceOverride(preferences) {
     return Object.keys(preferences || {}).some(
-        (key) => key.startsWith('network.proxy.') || key.startsWith('general.config.')
+        (key) =>
+            key.startsWith('network.proxy.') ||
+            key.startsWith('general.config.') ||
+            key.startsWith('network.trr.') ||
+            key.startsWith('network.dns.') ||
+            key.startsWith('media.peerconnection.ice.')
     );
 }
 

@@ -166,7 +166,8 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
     }),
     plausibleColorDepth: new Set([24, 30]),
     maxPlausibleTouchPoints: 10,
-    browserChromeHeight: 86,
+    browserChromeHeight: 85,
+    browserChromeHeightRange: Object.freeze([74, 92]),
     notAMacGpu: ['ANGLE', 'llvmpipe'],
     ephemeralPortRanges: Object.freeze({
         win: [49152, 65535],
@@ -789,7 +790,9 @@ export async function collectBrowserFingerprint(page) {
                 sampleRate: null,
                 maxChannelCount: null,
                 channelCount: null,
-                state: null
+                state: null,
+                baseLatency: null,
+                outputLatency: null
             };
             try {
                 const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
@@ -801,6 +804,8 @@ export async function collectBrowserFingerprint(page) {
                     audio.maxChannelCount = ctx.destination?.maxChannelCount ?? null;
                     audio.channelCount = ctx.destination?.channelCount ?? null;
                     audio.state = ctx.state;
+                    audio.baseLatency = typeof ctx.baseLatency === 'number' ? ctx.baseLatency : null;
+                    audio.outputLatency = typeof ctx.outputLatency === 'number' ? ctx.outputLatency : null;
                     if (typeof ctx.close === 'function') {
                         ctx.close().catch(() => {});
                     }
@@ -831,6 +836,21 @@ export async function collectBrowserFingerprint(page) {
             }
         };
 
+        let scrollbarWidth = null;
+        try {
+            if (typeof document !== 'undefined' && typeof document.createElement === 'function') {
+                const host = document.body || document.documentElement;
+                if (host) {
+                    const sbDiv = document.createElement('div');
+                    sbDiv.style.cssText =
+                        'position:absolute;top:-9999px;left:-9999px;width:100px;height:100px;overflow:scroll;visibility:hidden;';
+                    host.appendChild(sbDiv);
+                    scrollbarWidth = sbDiv.offsetWidth - sbDiv.clientWidth;
+                    sbDiv.remove();
+                }
+            }
+        } catch {}
+
         const screenInfo = {
             width: scr.width,
             height: scr.height,
@@ -843,6 +863,7 @@ export async function collectBrowserFingerprint(page) {
             outerWidth: window.outerWidth,
             outerHeight: window.outerHeight,
             devicePixelRatio: dpr,
+            scrollbarWidth,
             mediaQueries: {
                 deviceWidthMatches: mm(`(device-width: ${scr.width}px)`),
                 deviceHeightMatches: mm(`(device-height: ${scr.height}px)`),
@@ -1046,6 +1067,7 @@ export async function collectBrowserFingerprint(page) {
         const webrtcInfo = await collectWebRtcLocalSurface();
 
         let fonts = [];
+        let appleSystemFontMetrics = null;
         try {
             const probeFonts = [
                 'Segoe UI',
@@ -1110,6 +1132,16 @@ export async function collectBrowserFingerprint(page) {
                         fonts.push(fontName);
                     }
                 }
+                fontCtx.font = '72px -apple-system, monospace';
+                const appleSysMonoWidth = fontCtx.measureText(probeText).width;
+                const appleSysMatchesMonospace =
+                    Math.abs(appleSysMonoWidth - baseWidths.monospace) < 0.01;
+                appleSystemFontMetrics = {
+                    appleSystemMonospaceWidth: appleSysMonoWidth,
+                    monospaceWidth: baseWidths.monospace,
+                    sansSerifWidth: baseWidths['sans-serif'],
+                    leaked: !appleSysMatchesMonospace
+                };
             } else if (
                 typeof document !== 'undefined' &&
                 document.fonts &&
@@ -1538,6 +1570,7 @@ export async function collectBrowserFingerprint(page) {
             speechVoices,
             webrtc: webrtcInfo,
             fonts,
+            appleSystemFontMetrics,
             iframeParity,
             geckoApiSurface,
             webgpu,
@@ -2087,6 +2120,11 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         if (mq.colorBitsAtLeast8 === false) {
             issues.push('CSS matchMedia("(min-color: 8)") evaluated to false');
         }
+        if (targetOs === 'win' && Number.isFinite(scr.scrollbarWidth) && scr.scrollbarWidth === 0) {
+            issues.push(
+                'Windows identity reports 0px overlay scrollbar width (macOS overlay scrollbar leak; expected classic 15-17px Windows scrollbar)'
+            );
+        }
 
         const passed = issues.length === 0;
         checks.push({
@@ -2106,7 +2144,10 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             telemetry.webgpu?.adapterAvailable === true ||
             (telemetry.webgpu?.adapterInfo && typeof telemetry.webgpu.adapterInfo === 'object')
         );
-        const enforceDeterministicGraphics = expectDeterministicCanvas || hasHardwareWebGpuAdapter;
+        const enforceDeterministicGraphics =
+            expectDeterministicCanvas ||
+            hasHardwareWebGpuAdapter ||
+            telemetry.canvasNoiseActive === true;
         if (!webgl.available || !webgl.unmaskedRenderer || !(webgl.extensionsCount > 0)) {
             issues.push(
                 `WebGL context incomplete (available=${webgl.available}, renderer=${webgl.unmaskedRenderer}, extensions=${webgl.extensionsCount})`
@@ -2507,12 +2548,32 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             }
         }
 
+        const warnings = [];
+        const appleSysMetrics = telemetry.appleSystemFontMetrics || telemetry.fonts?.appleSystemFontMetrics || null;
+        if (targetOs && targetOs !== 'mac' && appleSysMetrics && typeof appleSysMetrics === 'object') {
+            const appleSysLeaked =
+                appleSysMetrics.leaked === true ||
+                (Number.isFinite(appleSysMetrics.appleSystemMonospaceWidth) &&
+                    Number.isFinite(appleSysMetrics.monospaceWidth) &&
+                    Math.abs(appleSysMetrics.appleSystemMonospaceWidth - appleSysMetrics.monospaceWidth) >= 0.01);
+            if (appleSysLeaked) {
+                const msg = `Non-macOS (${targetOs}) identity leaked macOS CoreText -apple-system font metrics`;
+                if (options?.strictAppleSystemFont === true) {
+                    issues.push(msg);
+                } else {
+                    warnings.push(msg);
+                }
+            }
+        }
+
         const passed = issues.length === 0;
+        const warnSuffix = warnings.length > 0 ? ` [WARN: ${warnings.join('; ')}]` : '';
         checks.push({
             name: 'storage-pdf-fonts-coherence',
             passed,
+            ...(warnings.length > 0 ? { warnings } : {}),
             details: passed
-                ? 'navigator.pdfViewerEnabled, navigator.cookieEnabled, and OS system font catalog are coherent'
+                ? `navigator.pdfViewerEnabled, navigator.cookieEnabled, and OS system font catalog are coherent${warnSuffix}`
                 : issues.join('; ')
         });
     }
@@ -2882,11 +2943,14 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         ];
         const passed = combinedIssues.length === 0;
         const skuDesc = skuValidation.matchedSku ? ` [${skuValidation.matchedSku}]` : '';
+        const gpuPerfMeasured = gpuPerfValidation.measured === true;
+        const gpuPerfSuffix = gpuPerfMeasured ? '' : ' (GPU performance scaling not measured)';
         checks.push({
             name: 'exact-hardware-sku-model-coherence',
             passed,
+            gpuPerformanceMeasured: gpuPerfMeasured,
             details: passed
-                ? `Exact hardware model parameters${skuDesc} and supplied diagnostic fields are coherent`
+                ? `Exact hardware model parameters${skuDesc} and supplied diagnostic fields are coherent${gpuPerfSuffix}`
                 : combinedIssues.join('; ')
         });
     }
@@ -2965,6 +3029,15 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             ) {
                 issues.push(
                     `AudioContext destination.channelCount (${audio.channelCount}) exceeds maxChannelCount (${audio.maxChannelCount})`
+                );
+            }
+            if (
+                audio.state === 'suspended' &&
+                Number.isFinite(audio.outputLatency) &&
+                audio.outputLatency > 0
+            ) {
+                issues.push(
+                    `AudioContext reports non-zero outputLatency=${audio.outputLatency} while state="suspended" (stock Gecko returns 0 until running)`
                 );
             }
         }
