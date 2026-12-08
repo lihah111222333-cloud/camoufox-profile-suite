@@ -534,15 +534,21 @@ export const TARGETS = Object.freeze({
     digitalocean: def({
         id: 'digitalocean', label: 'DigitalOcean', sku: SKU.CLOUD, tier: 'standard',
         signupUrl: 'https://cloud.digitalocean.com/registrations/new',
-        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        phoneStage: PHONE_STAGE.NONE,
         // 2026-12-07 实测提交后：POST /graphql/public/register 200 +
         // POST /api/v1/registrations/email 302，然后整页跳到
         //   /security/registrations  正文 "In order to keep DigitalOcean bot-free,
         //   please complete this security check"
-        // 回执里出现 eb15f.digitalocean.com/fc/gt2/public_key/… 与 /pows/split|check|started
-        // → 这是 Friendly Captcha（含 PoW 工作量证明），第三种挑战类型（前两种是 Arkose / Turnstile）。
-        // 所以「提交成功但收不到信」的根因是挑战未过、账号未激活，不是邮件投递问题。
-        captcha: 'friendly-captcha',
+        // 挑战链路（2026-12-08 端到端跑通后更正）：这一屏其实是**两层**挑战串起来，
+        // 先 Friendly Captcha（eb15f.digitalocean.com/fc/gt2/public_key/… + /pows/{split,check,started}，
+        // 判定是风险分不是 PoW，注入合法结果即可过），再叠一层 Arkose FunCaptcha
+        // （gameType=4、instruction_string=coordinatesmatch、waves=2，题目图走 /rtig/image）。
+        // 之前的 'friendly-captcha' / 'recaptcha-v2' 都只描述了前半段，真正卡住注册的是后半段。
+        // 求解见 farm/tools/arkose_coords.py + farm/core/adapters/arkose-coords.mjs。
+        // 注意：拿到 Arkose 之后并不等于账号可用 —— 注册成功只落
+        // /welcome?onboarding_step=confirm_email_address，还要走邮箱确认；
+        // 之后首次登录还会再要一次 6 位邮件验证码。
+        captcha: 'arkose-coordinatesmatch',
         // 2026-12-07 子 agent 只读补采：首屏只有 TOS checkbox + 三个 SSO 按钮，
         // 勾 TOS 并点 "Sign Up with Email" 后 URL 才切到 /registrations/email，
         // 那时才出现三个带 data-testid 的字段。
