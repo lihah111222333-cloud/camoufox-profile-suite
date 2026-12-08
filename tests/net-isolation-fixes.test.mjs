@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,10 +12,12 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
+    buildSyntheticLocalhostDnsReply,
     detectNetdAvailability,
     dialTargetThroughProxy,
     encodeSocks5Address,
     ensurePrivateDnsIdentity,
+    parseDnsQuestionKey,
     startProfileNetworkEngine
 } from '../desktop/netd-bridge.mjs';
 import {
@@ -865,4 +868,156 @@ test('Carbon MINOR 2: encodeSocks5Address strips IPv6 %zone before net.isIP() an
     const v4Mapped = encodeSocks5Address('::ffff:1.1.1.1');
     assert.equal(v4Mapped[0], 0x04);
     assert.deepEqual(v4Mapped.subarray(1), Buffer.from('00000000000000000000ffff01010101', 'hex'));
+});
+
+test('Local OAuth/app loopback callbacks: synthetic localhost DNS + direct loopback routing while keeping protected/admin/RFC1918 ports blocked', async (t) => {
+    // 1. Synthetic DNS for localhost / sub.localhost resolves locally to 127.0.0.1 / ::1
+    const buildQuery = (name, qtype) => {
+        const labels = name.split('.').map((part) => Buffer.concat([Buffer.from([part.length]), Buffer.from(part, 'ascii')]));
+        const hdr = Buffer.alloc(12);
+        hdr.writeUInt16BE(0x1234, 0);
+        hdr.writeUInt16BE(0x0100, 2);
+        hdr.writeUInt16BE(1, 4);
+        const tail = Buffer.alloc(4);
+        tail.writeUInt16BE(qtype, 0);
+        tail.writeUInt16BE(1, 2);
+        return Buffer.concat([hdr, ...labels, Buffer.from([0]), tail]);
+    };
+    const qA = buildQuery('localhost', 1);
+    const parsedA = parseDnsQuestionKey(qA);
+    const replyA = buildSyntheticLocalhostDnsReply(qA, parsedA);
+    assert.ok(replyA, 'localhost A query should produce synthetic reply');
+    assert.equal(replyA.readUInt16BE(6), 1, 'ANCOUNT=1');
+    assert.deepEqual(replyA.subarray(replyA.length - 4), Buffer.from([127, 0, 0, 1]));
+
+    const qAAAA = buildQuery('app.localhost', 28);
+    const replyAAAA = buildSyntheticLocalhostDnsReply(qAAAA, parseDnsQuestionKey(qAAAA));
+    assert.ok(replyAAAA, 'sub.localhost AAAA query should produce synthetic reply');
+    assert.equal(replyAAAA.readUInt16BE(6), 1);
+    assert.equal(replyAAAA[replyAAAA.length - 1], 1);
+
+    const qPublic = buildQuery('example.com', 1);
+    assert.equal(buildSyntheticLocalhostDnsReply(qPublic, parseDnsQuestionKey(qPublic)), null);
+
+    // 2. Policy check for allowLoopbackCallbacks
+    const protectedSet = new Set([17420, 5274]);
+    assert.deepEqual(
+        evaluateRelayTargetPolicy('localhost', 54265, { protectedPorts: protectedSet, allowLoopbackCallbacks: true }),
+        { blocked: false, reason: null, directLocalLoopback: true }
+    );
+    assert.equal(
+        evaluateRelayTargetPolicy('localhost', 17420, { protectedPorts: protectedSet, allowLoopbackCallbacks: true }).blocked,
+        true,
+        'protected Studio port must remain blocked'
+    );
+    assert.equal(
+        evaluateRelayTargetPolicy('127.0.0.1', 9222, { protectedPorts: protectedSet, allowLoopbackCallbacks: true }).blocked,
+        true,
+        'critical admin/debugger port must remain blocked'
+    );
+    assert.equal(
+        evaluateRelayTargetPolicy('192.168.1.1', 54265, { protectedPorts: protectedSet, allowLoopbackCallbacks: true }).blocked,
+        true,
+        'RFC1918 LAN target must remain blocked'
+    );
+
+    // 3. End-to-end local OAuth callback HTTP server reached directly through SOCKS5 relay (bypassing remote upstream!)
+    let callbackPath = null;
+    const localOAuthServer = http.createServer((req, res) => {
+        callbackPath = req.url;
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.end('OAUTH_OK');
+    });
+    await new Promise((r) => localOAuthServer.listen(0, '127.0.0.1', r));
+    const cbPort = localOAuthServer.address().port;
+
+    let upstreamHits = 0;
+    const mockUpstream = net.createServer((sock) => {
+        upstreamHits += 1;
+        sock.destroy();
+    });
+    await new Promise((r) => mockUpstream.listen(0, '127.0.0.1', r));
+
+    const relay = await startLocalProxyRelay(
+        { kind: 'socks5', host: '127.0.0.1', port: mockUpstream.address().port },
+        { protectedPorts: [17420], allowLoopbackCallbacks: true }
+    );
+    t.after(async () => {
+        relay.close();
+        await new Promise((r) => localOAuthServer.close(() => r()));
+        await new Promise((r) => mockUpstream.close(() => r()));
+    });
+
+    const body = await new Promise((resolve, reject) => {
+        const c = net.createConnection({ host: '127.0.0.1', port: relay.port });
+        let step = 0;
+        let rx = '';
+        c.once('connect', () => c.write(Buffer.from([0x05, 0x01, 0x00])));
+        c.on('data', (d) => {
+            if (step === 0) {
+                step = 1;
+                const hostBuf = Buffer.from('localhost', 'utf8');
+                c.write(Buffer.concat([
+                    Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
+                    hostBuf,
+                    Buffer.from([(cbPort >> 8) & 0xff, cbPort & 0xff])
+                ]));
+            } else if (step === 1) {
+                assert.equal(d[1], 0x00, 'SOCKS5 CONNECT to local OAuth callback port must succeed');
+                step = 2;
+                c.write(`GET /oauth-callback?state=test&code=123 HTTP/1.1\r\nHost: localhost:${cbPort}\r\nConnection: close\r\n\r\n`);
+            } else {
+                rx += d.toString('utf8');
+            }
+        });
+        c.once('end', () => resolve(rx));
+        c.once('error', reject);
+    });
+
+    assert.match(body, /OAUTH_OK/);
+    assert.equal(callbackPath, '/oauth-callback?state=test&code=123');
+
+    // 4. End-to-end through native netd (with libnetd_dot + socks5_local_dns=1 + innerRelay)
+    const netdAvail = detectNetdAvailability();
+    if (netdAvail.available) {
+        const netdEng = await startProfileNetworkEngine(
+            'test-local-oauth-netd',
+            { kind: 'socks5', host: '127.0.0.1', port: mockUpstream.address().port },
+            { engine: 'xfrpc-netd', dns_disguise: 'xfrpc-private-dns' },
+            { extraProtectedPorts: [17420], allowLoopbackCallbacks: true }
+        );
+        t.after(async () => {
+            await netdEng?.close?.();
+        });
+        assert.equal(netdEng.engine, 'xfrpc-netd');
+
+        callbackPath = null;
+        const netdBody = await new Promise((resolve, reject) => {
+            const c = net.createConnection({ host: '127.0.0.1', port: netdEng.port });
+            let step = 0;
+            let rx = '';
+            c.once('connect', () => c.write(Buffer.from([0x05, 0x01, 0x00])));
+            c.on('data', (d) => {
+                if (step === 0) {
+                    step = 1;
+                    const hostBuf = Buffer.from('localhost', 'utf8');
+                    c.write(Buffer.concat([
+                        Buffer.from([0x05, 0x01, 0x00, 0x03, hostBuf.length]),
+                        hostBuf,
+                        Buffer.from([(cbPort >> 8) & 0xff, cbPort & 0xff])
+                    ]));
+                } else if (step === 1) {
+                    assert.equal(d[1], 0x00, `netd SOCKS5 CONNECT to localhost:${cbPort} must succeed, got rep=${d[1]}`);
+                    step = 2;
+                    c.write(`GET /oauth-callback?state=netd&code=456 HTTP/1.1\r\nHost: localhost:${cbPort}\r\nConnection: close\r\n\r\n`);
+                } else {
+                    rx += d.toString('utf8');
+                }
+            });
+            c.once('end', () => resolve(rx));
+            c.once('error', reject);
+        });
+        assert.match(netdBody, /OAUTH_OK/);
+        assert.equal(callbackPath, '/oauth-callback?state=netd&code=456');
+    }
 });

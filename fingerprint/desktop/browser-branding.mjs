@@ -1190,40 +1190,136 @@ function hasXcodeCltInstalled() {
 }
 
 /**
- * Resolves a Python 3 binary that has PyObjC (Foundation + AppKit) installed,
+ * Collect versioned Homebrew / Framework Python 3.x binaries (newest minor first),
+ * so a Homebrew upgrade (e.g. `python3 -> python3.15` while PyObjC is installed
+ * under `python3.14`) still discovers the PyObjC-capable interpreter automatically.
+ */
+function discoverVersionedPythonCandidates() {
+    const found = [];
+    const seen = new Set();
+    const addCandidate = (p) => {
+        if (!p || seen.has(p)) return;
+        try {
+            if (fs.existsSync(p) && fs.statSync(p).isFile()) {
+                seen.add(p);
+                found.push(p);
+            }
+        } catch {
+            // ignore broken symlinks / permission errors
+        }
+    };
+
+    const binDirs = ['/opt/homebrew/bin', '/usr/local/bin'];
+    const versionedBins = [];
+    for (const dir of binDirs) {
+        try {
+            if (!fs.existsSync(dir)) continue;
+            for (const entry of fs.readdirSync(dir)) {
+                const m = /^python3\.(\d+)$/.exec(entry);
+                if (!m) continue;
+                versionedBins.push({ minor: Number(m[1]), fullPath: path.join(dir, entry) });
+            }
+        } catch {
+            // ignore
+        }
+    }
+    versionedBins.sort((a, b) => b.minor - a.minor);
+    for (const item of versionedBins) addCandidate(item.fullPath);
+
+    // Also probe /opt/homebrew/opt/python@3.x/bin/python3.x (unlinked keg-only pythons)
+    const optDirs = ['/opt/homebrew/opt', '/usr/local/opt'];
+    const kegBins = [];
+    for (const optDir of optDirs) {
+        try {
+            if (!fs.existsSync(optDir)) continue;
+            for (const entry of fs.readdirSync(optDir)) {
+                const m = /^python@3\.(\d+)$/.exec(entry);
+                if (!m) continue;
+                kegBins.push({
+                    minor: Number(m[1]),
+                    fullPath: path.join(optDir, entry, 'bin', `python3.${m[1]}`)
+                });
+            }
+        } catch {
+            // ignore
+        }
+    }
+    kegBins.sort((a, b) => b.minor - a.minor);
+    for (const item of kegBins) addCandidate(item.fullPath);
+
+    // Python.org Framework installs
+    try {
+        const fwVersionsDir = '/Library/Frameworks/Python.framework/Versions';
+        if (fs.existsSync(fwVersionsDir)) {
+            const fwBins = [];
+            for (const entry of fs.readdirSync(fwVersionsDir)) {
+                const m = /^3\.(\d+)$/.exec(entry);
+                if (!m) continue;
+                fwBins.push({
+                    minor: Number(m[1]),
+                    fullPath: path.join(fwVersionsDir, entry, 'bin', `python3.${m[1]}`)
+                });
+            }
+            fwBins.sort((a, b) => b.minor - a.minor);
+            for (const item of fwBins) addCandidate(item.fullPath);
+        }
+    } catch {
+        // ignore
+    }
+
+    return found;
+}
+
+/**
+ * Resolves a Python 3 binary that has PyObjC (Foundation + AppKit + objc) installed,
  * strictly avoiding `/usr/bin/python3` when Xcode CLT is not installed.
  * Set `CAMOUFOX_DISABLE_PYOBJC=1` to force the pure-Node fallback path (useful for testing).
  */
-export function resolvePyObjcPythonSync() {
+export function resolvePyObjcPythonSync({ bypassCache = false } = {}) {
     if (process.platform !== 'darwin') return null;
     if (process.env.CAMOUFOX_DISABLE_PYOBJC === '1') return null;
-    if (cachedPyObjcPythonBin !== undefined) return cachedPyObjcPythonBin;
+    const explicitPy = process.env.CAMOUFOX_PYOBJC_PYTHON;
+    if (!bypassCache && !explicitPy && cachedPyObjcPythonBin !== undefined) return cachedPyObjcPythonBin;
 
     const candidates = [];
-    if (process.env.CAMOUFOX_PYOBJC_PYTHON && fs.existsSync(process.env.CAMOUFOX_PYOBJC_PYTHON)) {
-        candidates.push(process.env.CAMOUFOX_PYOBJC_PYTHON);
-    }
+    const seen = new Set();
+    const pushCandidate = (p) => {
+        if (!p || seen.has(p)) return;
+        try {
+            if (fs.existsSync(p)) {
+                seen.add(p);
+                candidates.push(p);
+            }
+        } catch {
+            // ignore
+        }
+    };
+
+    if (explicitPy) pushCandidate(explicitPy);
     for (const p of ['/opt/homebrew/bin/python3', '/usr/local/bin/python3']) {
-        if (fs.existsSync(p)) candidates.push(p);
+        pushCandidate(p);
+    }
+    for (const p of discoverVersionedPythonCandidates()) {
+        pushCandidate(p);
     }
     // Only probe /usr/bin/python3 if Xcode CLT is actually installed (prevents CLT GUI popup)
-    if (hasXcodeCltInstalled() && fs.existsSync('/usr/bin/python3')) {
-        candidates.push('/usr/bin/python3');
+    if (hasXcodeCltInstalled()) {
+        pushCandidate('/usr/bin/python3');
     }
 
     for (const py of candidates) {
         try {
-            execFileSync(py, ['-c', 'import Foundation, AppKit'], {
+            execFileSync(py, ['-c', 'import Foundation, AppKit, objc'], {
                 stdio: 'ignore',
                 timeout: 3000
             });
-            cachedPyObjcPythonBin = py;
+            if (!explicitPy) cachedPyObjcPythonBin = py;
             return py;
         } catch {
             // PyObjC not available in this interpreter
         }
     }
-    cachedPyObjcPythonBin = null;
+    if (!explicitPy) cachedPyObjcPythonBin = null;
     return null;
 }
 

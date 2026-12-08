@@ -9,6 +9,7 @@ import vm from 'node:vm';
 import {
     writeProfileStartPage,
     purgeStaleHudPayloads,
+    resolvePyObjcPythonSync,
     spawnBrowserAccountHud
 } from '../desktop/browser-branding.mjs';
 import { purgeLegacyBundledAppExtensions } from '../desktop/scripts/stage-resources.mjs';
@@ -442,5 +443,26 @@ test('P2 #28: purgeStaleHudPayloads & spawnBrowserAccountHud clean up crashed/st
         }
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('resolvePyObjcPythonSync discovers versioned Homebrew python3.x even when default python3 lacks PyObjC', () => {
+    if (process.platform !== 'darwin') return;
+    const prevEnv = process.env.CAMOUFOX_PYOBJC_PYTHON;
+    const prevDisable = process.env.CAMOUFOX_DISABLE_PYOBJC;
+    delete process.env.CAMOUFOX_PYOBJC_PYTHON;
+    delete process.env.CAMOUFOX_DISABLE_PYOBJC;
+    try {
+        const py = resolvePyObjcPythonSync({ bypassCache: true });
+        // If any Homebrew python3.x on this machine has Foundation/AppKit/objc, it must be discovered.
+        if (fs.existsSync('/opt/homebrew/lib/python3.14/site-packages/Foundation')) {
+            assert.ok(py, 'must resolve a PyObjC-capable Python when python3.14 has PyObjC installed');
+            assert.match(py, /python3/);
+        }
+    } finally {
+        if (prevEnv === undefined) delete process.env.CAMOUFOX_PYOBJC_PYTHON;
+        else process.env.CAMOUFOX_PYOBJC_PYTHON = prevEnv;
+        if (prevDisable === undefined) delete process.env.CAMOUFOX_DISABLE_PYOBJC;
+        else process.env.CAMOUFOX_DISABLE_PYOBJC = prevDisable;
     }
 });

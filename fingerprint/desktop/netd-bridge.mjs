@@ -1617,6 +1617,59 @@ function buildDnsServfail(wire) {
     return sf;
 }
 
+/**
+ * Synthesizes an RFC 6761 compliant local DNS response for `localhost` / `*.localhost`
+ * so `libnetd_dot` resolves `localhost` to 127.0.0.1 / ::1 locally without hitting public DoH
+ * (which returns NXDOMAIN and turns OAuth loopback callbacks into "Server Not Found").
+ */
+export function buildSyntheticLocalhostDnsReply(wire, parsed) {
+    if (!Buffer.isBuffer(wire) || wire.length < 12 || !parsed) return null;
+    const qname = String(parsed.qname || '').toLowerCase().replace(/\.+$/, '');
+    if (qname !== 'localhost' && !qname.endsWith('.localhost')) return null;
+    if (parsed.qclass !== 1) return null; // IN
+
+    // Locate end of Question section so we can echo the exact wire question bytes
+    const qNameEnd = skipDnsName(wire, 12);
+    if (qNameEnd < 0 || qNameEnd + 4 > wire.length) return null;
+    const questionBuf = wire.subarray(12, qNameEnd + 4);
+
+    let rdata = null;
+    let answerType = parsed.qtype;
+    if (parsed.qtype === 1) { // A
+        rdata = Buffer.from([127, 0, 0, 1]);
+    } else if (parsed.qtype === 28) { // AAAA
+        rdata = Buffer.from([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    } else {
+        // NODATA (NOERROR, 0 answers) for HTTPS/SVCB/etc. on localhost
+        const hdr = Buffer.alloc(12);
+        hdr.writeUInt16BE(parsed.txid & 0xffff, 0);
+        hdr.writeUInt16BE(0x8180, 2); // QR=1, RD=1, RA=1, RCODE=0
+        hdr.writeUInt16BE(1, 4); // QDCOUNT=1
+        hdr.writeUInt16BE(0, 6); // ANCOUNT=0
+        hdr.writeUInt16BE(0, 8);
+        hdr.writeUInt16BE(0, 10);
+        return Buffer.concat([hdr, questionBuf]);
+    }
+
+    const hdr = Buffer.alloc(12);
+    hdr.writeUInt16BE(parsed.txid & 0xffff, 0);
+    hdr.writeUInt16BE(0x8180, 2); // QR=1, RD=1, RA=1, RCODE=0
+    hdr.writeUInt16BE(1, 4); // QDCOUNT=1
+    hdr.writeUInt16BE(1, 6); // ANCOUNT=1
+    hdr.writeUInt16BE(0, 8);
+    hdr.writeUInt16BE(0, 10);
+
+    const ans = Buffer.alloc(12 + rdata.length);
+    ans.writeUInt16BE(0xc00c, 0); // Name pointer to offset 12 (question name)
+    ans.writeUInt16BE(answerType, 2);
+    ans.writeUInt16BE(1, 4); // CLASS IN
+    ans.writeUInt32BE(60, 6); // TTL 60s
+    ans.writeUInt16BE(rdata.length, 10);
+    rdata.copy(ans, 12);
+
+    return Buffer.concat([hdr, questionBuf, ans]);
+}
+
 function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, customCaPem, onAuxiliaryPort = null }) {
     let closed = false;
     let h2Session = null;
@@ -2308,6 +2361,10 @@ export async function startPersistentProxyEncryptedDnsStack({
         if (!parsed) {
             return await queryUpstreamsHedged(wire);
         }
+        const localhostReply = buildSyntheticLocalhostDnsReply(wire, parsed);
+        if (localhostReply) {
+            return localhostReply;
+        }
         const now = Date.now();
         const cached = cache.get(parsed.key);
         if (cached) {
@@ -2819,6 +2876,9 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         rawNetConfig?.allowed_loopback_ports,
         _internalOpts?.allowedLoopbackPorts
     );
+    const allowLoopbackCallbacks = Boolean(
+        rawNetConfig?.allow_loopback_callbacks || _internalOpts?.allowLoopbackCallbacks
+    );
     const resolvedProxyHost = await resolveProxyBootstrapIp(proxy.host);
     const runtimeRoot = getRuntimeRootDir();
     const { bin: netdExec, dohBin: dohExec, pluginsDir: execPluginsDir } = resolveExecutableNetdPaths();
@@ -2917,7 +2977,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     blockUdp,
                     blockPrivateTargets,
                     protectedPorts: initialProtectedPorts,
-                    allowedLoopbackPorts
+                    allowedLoopbackPorts,
+                    allowLoopbackCallbacks
                 });
                 if (!innerRelay) {
                     throw new Error('Failed to start inner proxy relay for netd');
@@ -3081,6 +3142,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 tcp2udpPort: tcp2udp?.port || null,
                 protectedPorts,
                 getProtectedPorts,
+                updateTargetPolicy: (next) => innerRelay?.updateTargetPolicy?.(next),
                 upstreamMode: innerRelay ? `${proxy.kind || 'socks5'}-via-relay` : String(proxy.kind || 'socks5'),
                 pid: netdChild.pid || null,
                 dohPid: privateDns?.dohPid || null,
@@ -3114,7 +3176,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         blockUdp,
         blockPrivateTargets,
         protectedPorts: initialProtectedPorts,
-        allowedLoopbackPorts
+        allowedLoopbackPorts,
+        allowLoopbackCallbacks
     });
     if (!fallback) {
         return null;
@@ -3160,6 +3223,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         tcp2udpPort: tcp2udp?.port || null,
         protectedPorts: fallbackProtectedPorts,
         getProtectedPorts: getFallbackProtectedPorts,
+        updateTargetPolicy: (next) => fallback.updateTargetPolicy?.(next),
         upstreamMode: String(proxy.kind || 'socks5'),
         pid: null,
         dohPid: privateDns?.dohPid || null,

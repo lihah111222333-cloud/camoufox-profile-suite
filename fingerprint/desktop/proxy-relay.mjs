@@ -126,22 +126,31 @@ export function classifyPrivateOrLoopbackHost(rawHost) {
 /**
  * Evaluates whether a target host:port is blocked by the relay's fail-closed private/loopback firewall.
  * - Protected loopback ports are ALWAYS blocked.
- * - Loopback targets are blocked unless explicitly listed in `allowedLoopbackPorts` (and not protected).
+ * - Loopback targets are blocked unless explicitly listed in `allowedLoopbackPorts` (and not protected)
+ *   or `allowLoopbackCallbacks` is enabled for non-protected, non-critical local ports (>= 1024).
  * - RFC1918, link-local, ULA, and CGNAT targets are ALWAYS blocked when `blockPrivateTargets` is enabled.
  */
+const RELAY_CRITICAL_LOCAL_ADMIN_PORTS = new Set([
+    22, 23, 445, 1080, 2375, 2376, 2828, 3128, 3389, 4444, 4723, 5037,
+    5900, 5901, 5902, 5903, 5904, 5905, 5906, 5907, 5908, 5909, 5910,
+    5938, 6379, 7070, 7890, 7891, 8080, 8118, 8888, 9050, 9150, 9222, 9229, 9515,
+    10808, 10809, 11434
+]);
+
 export function evaluateRelayTargetPolicy(rawHost, rawPort, {
     blockPrivateTargets = true,
     protectedPorts = null,
-    allowedLoopbackPorts = null
+    allowedLoopbackPorts = null,
+    allowLoopbackCallbacks = false
 } = {}) {
-    if (!blockPrivateTargets) return { blocked: false, reason: null };
+    if (!blockPrivateTargets) return { blocked: false, reason: null, directLocalLoopback: false };
     const category = classifyPrivateOrLoopbackHost(rawHost);
-    if (!category) return { blocked: false, reason: null };
+    if (!category) return { blocked: false, reason: null, directLocalLoopback: false };
 
     const port = Number(rawPort);
     if (category === 'loopback') {
         if (protectedPorts && Number.isInteger(port) && protectedPorts.has(port)) {
-            return { blocked: true, reason: 'protected-loopback-port' };
+            return { blocked: true, reason: 'protected-loopback-port', directLocalLoopback: false };
         }
         if (
             allowedLoopbackPorts &&
@@ -149,11 +158,66 @@ export function evaluateRelayTargetPolicy(rawHost, rawPort, {
             allowedLoopbackPorts.has(port) &&
             !(protectedPorts && protectedPorts.has(port))
         ) {
-            return { blocked: false, reason: null };
+            return { blocked: false, reason: null, directLocalLoopback: false };
         }
-        return { blocked: true, reason: 'loopback' };
+        if (
+            allowLoopbackCallbacks &&
+            Number.isInteger(port) &&
+            port >= 1024 &&
+            port <= 65535 &&
+            !RELAY_CRITICAL_LOCAL_ADMIN_PORTS.has(port) &&
+            !(protectedPorts && protectedPorts.has(port))
+        ) {
+            return { blocked: false, reason: null, directLocalLoopback: true };
+        }
+        return { blocked: true, reason: 'loopback', directLocalLoopback: false };
     }
-    return { blocked: true, reason: category };
+    return { blocked: true, reason: category, directLocalLoopback: false };
+}
+
+function resolveDirectLoopbackConnectHost(rawHost) {
+    const clean = stripHostFormatting(rawHost);
+    if (!clean || clean === 'localhost' || clean.endsWith('.localhost') || clean === '0.0.0.0') {
+        return '127.0.0.1';
+    }
+    if (clean === '::1' || clean === '0:0:0:0:0:0:0:1' || clean === '::') {
+        return '::1';
+    }
+    if (net.isIP(clean) !== 0) {
+        return clean;
+    }
+    return '127.0.0.1';
+}
+
+function settleDroppedUpstream(upstreamPromise) {
+    return Promise.race([
+        upstreamPromise.catch(() => null),
+        new Promise((r) => setTimeout(() => r(null), 50))
+    ]).then((up) => {
+        if (up) {
+            try { up.end(); } catch { /* ignore */ }
+        } else {
+            upstreamPromise.then((lateUp) => {
+                try { lateUp?.end(); } catch { /* ignore */ }
+            }).catch(() => {});
+        }
+    });
+}
+
+function rewriteProxyRequestToOriginForm(requestLine) {
+    const parts = String(requestLine || '').trim().split(/\s+/);
+    if (parts.length < 3) return requestLine;
+    const [method, target, version] = parts;
+    if (/^https?:\/\//i.test(target)) {
+        try {
+            const u = new URL(target);
+            const pathAndQuery = `${u.pathname || '/'}${u.search || ''}`;
+            return `${method} ${pathAndQuery} ${version}`;
+        } catch {
+            return requestLine;
+        }
+    }
+    return requestLine;
 }
 
 function parseSocks5UdpTarget(msg) {
@@ -537,22 +601,67 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
             if (policyCheck.blocked) {
                 // Allow a brief grace window for any already-started upstream handshake to settle cleanly with FIN
                 // (never forwarding the blocked CONNECT) without delaying fail-closed rejection if upstream is unreachable.
-                const up = await Promise.race([
-                    upstreamPromise.catch(() => null),
-                    new Promise((r) => setTimeout(() => r(null), 50))
-                ]);
-                if (up) {
-                    try { up.end(); } catch { /* ignore */ }
-                } else {
-                    upstreamPromise.then((lateUp) => {
-                        try { lateUp?.end(); } catch { /* ignore */ }
-                    }).catch(() => {});
-                }
+                await settleDroppedUpstream(upstreamPromise);
                 try {
                     clientSocket.write(buildSocks5Reply(0x02));
                     clientSocket.end();
                 } catch { /* ignore */ }
                 cleanup();
+                return;
+            }
+            if (policyCheck.directLocalLoopback) {
+                // Local OAuth/app loopback callback: connect directly to this machine's loopback port
+                // instead of forwarding localhost to the remote upstream proxy!
+                void settleDroppedUpstream(upstreamPromise);
+                const localHost = resolveDirectLoopbackConnectHost(target.host);
+                const localSock = await new Promise((resolve, reject) => {
+                    const s = net.createConnection({
+                        host: localHost,
+                        port: Number(target.port),
+                        noDelay: true
+                    });
+                    const timer = setTimeout(() => {
+                        try { s.destroy(); } catch { /* ignore */ }
+                        reject(new Error('Local loopback callback connect timeout'));
+                    }, 5000);
+                    const done = (err) => {
+                        clearTimeout(timer);
+                        s.off('connect', onConnect);
+                        s.off('error', onErr);
+                        if (err) {
+                            try { s.destroy(); } catch { /* ignore */ }
+                            reject(err);
+                        } else {
+                            resolve(s);
+                        }
+                    };
+                    const onConnect = () => done(null);
+                    const onErr = (err) => done(err);
+                    s.once('connect', onConnect);
+                    s.once('error', onErr);
+                }).catch(() => null);
+                if (!localSock || closed || clientSocket.destroyed) {
+                    try { localSock?.destroy(); } catch { /* ignore */ }
+                    try {
+                        clientSocket.write(buildSocks5Reply(0x05));
+                        clientSocket.end();
+                    } catch { /* ignore */ }
+                    cleanup();
+                    return;
+                }
+                upstreamSocket = localSock;
+                activeSockets.add(upstreamSocket);
+                upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+                configureRelaySocket(upstreamSocket, cleanup);
+                upstreamSocket.once('error', cleanup);
+                upstreamSocket.once('close', cleanup);
+                clientSocket.write(buildSocks5Reply(0x00, '127.0.0.1', Number(target.port) || 0));
+                const leftC = drainBuffered(clientSocket);
+                const leftU = drainBuffered(upstreamSocket);
+                if (leftC) upstreamSocket.write(leftC);
+                if (leftU) clientSocket.write(leftU);
+                pipeline(clientSocket, upstreamSocket, cleanup);
+                pipeline(upstreamSocket, clientSocket, cleanup);
                 return;
             }
         }
@@ -777,7 +886,10 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
 
         const lines = rawHead.split('\r\n');
         const httpTarget = extractHttpProxyTarget(lines[0], lines);
-        if (httpTarget && evaluateRelayTargetPolicy(httpTarget.host, httpTarget.port, targetPolicy).blocked) {
+        const httpPolicyCheck = httpTarget
+            ? evaluateRelayTargetPolicy(httpTarget.host, httpTarget.port, targetPolicy)
+            : { blocked: false, reason: null, directLocalLoopback: false };
+        if (httpPolicyCheck.blocked) {
             try {
                 clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
                 clientSocket.end();
@@ -794,6 +906,47 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
             if (forceClosePlainHttp && /^(?:connection|proxy-connection):/i.test(line)) return false;
             return true;
         });
+        if (httpPolicyCheck.directLocalLoopback && httpTarget) {
+            const localHost = resolveDirectLoopbackConnectHost(httpTarget.host);
+            const directLines = filtered.map((line, idx) => (
+                idx === 0 && !isConnectTunnel ? rewriteProxyRequestToOriginForm(line) : line
+            ));
+            const directConnHeader = forceClosePlainHttp ? 'Connection: close\r\n' : '';
+            const directPayload = `${directLines.join('\r\n')}\r\n${directConnHeader}\r\n`;
+            upstreamSocket = net.createConnection({
+                host: localHost,
+                port: Number(httpTarget.port),
+                noDelay: true
+            });
+            activeSockets.add(upstreamSocket);
+            upstreamSocket.once('close', () => activeSockets.delete(upstreamSocket));
+            configureRelaySocket(upstreamSocket, cleanup);
+            upstreamSocket.once('connect', () => {
+                clearConnectTimer();
+                if (closed || clientSocket.destroyed) {
+                    cleanup();
+                    return;
+                }
+                if (isConnectTunnel) {
+                    clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+                } else {
+                    upstreamSocket.write(Buffer.from(directPayload, 'latin1'));
+                }
+                if (rest.length > 0) upstreamSocket.write(rest);
+                clientSocket.resume();
+                pipeline(clientSocket, upstreamSocket, cleanup);
+                pipeline(upstreamSocket, clientSocket, cleanup);
+            });
+            upstreamSocket.once('error', () => {
+                try {
+                    clientSocket.write('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+            });
+            upstreamSocket.once('close', cleanup);
+            return;
+        }
         const connHeaders = forceClosePlainHttp ? 'Connection: close\r\nProxy-Connection: close\r\n' : '';
         const injected = `${filtered.join('\r\n')}\r\n${authHeader}${connHeaders}\r\n`;
 
@@ -863,7 +1016,8 @@ export async function startLocalProxyRelay(proxy, {
     blockUdp = false,
     blockPrivateTargets = true,
     protectedPorts = null,
-    allowedLoopbackPorts = null
+    allowedLoopbackPorts = null,
+    allowLoopbackCallbacks = false
 } = {}) {
     if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
         return null;
@@ -882,7 +1036,8 @@ export async function startLocalProxyRelay(proxy, {
     const targetPolicy = {
         blockPrivateTargets: blockPrivateTargets !== false,
         protectedPorts: normalizePortSet(protectedPorts),
-        allowedLoopbackPorts: normalizePortSet(allowedLoopbackPorts)
+        allowedLoopbackPorts: normalizePortSet(allowedLoopbackPorts),
+        allowLoopbackCallbacks: Boolean(allowLoopbackCallbacks)
     };
     // upstream 可变：隧道/代理会"假活"（上一秒可用、下一秒 rep=1），支持热切换而不用重启浏览器。
     // 只在“新连接”上生效，已在传输中的连接保持原路径，避免把正在跑的页面打断。
@@ -943,6 +1098,9 @@ export async function startLocalProxyRelay(proxy, {
             }
             if (next.allowedLoopbackPorts !== undefined) {
                 targetPolicy.allowedLoopbackPorts = normalizePortSet(next.allowedLoopbackPorts);
+            }
+            if (next.allowLoopbackCallbacks !== undefined) {
+                targetPolicy.allowLoopbackCallbacks = Boolean(next.allowLoopbackCallbacks);
             }
         },
         /** 热切换上游代理（无需重启浏览器）；返回是否接受 */

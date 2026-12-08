@@ -2205,9 +2205,9 @@ const OAUTH_REDIRECT_PARAM_KEYS = new Set([
 const OAUTH_FORM_POST_BODY_RE =
     /(?:^|&)(?:code|id_token|access_token|state|error|SAMLResponse|SAMLRequest|RelayState|oauth_token|oauth_verifier)=/i;
 const OAUTH_CALLBACK_QUERY_OR_HASH_RE =
-    /[?&#](?:code|state|id_token|access_token|oauth_token|oauth_verifier|session_state|auth_code|samlresponse|samlrequest|relaystate|openid\.[a-z_]+)=/i;
+    /[?&#](?:code|state|id_token|access_token|oauth_token|oauth_verifier|session_state|auth_code|samlresponse|samlrequest|relaystate|error|iss|openid\.[a-z_]+)=/i;
 const OAUTH_CALLBACK_PATH_RE =
-    /\/(?:oauth|oauth2|oidc|saml|cas|callback|oauth-callback|oauth2callback|auth\/callback|sso\/callback)(?:\/|$)/i;
+    /\/(?:oauth|oauth2|oidc|saml|cas|callback|oauth-callback|oauth2callback|auth\/callback|sso\/callback|login\/callback|signin-oidc)(?:\/|$)/i;
 
 function isLoopbackHostOnly(rawHostname = '') {
     const clean = String(rawHostname || '')
@@ -6504,6 +6504,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     // Run UDP STUN precheck + per-profile netd/nexus-doh engine (or pinned relay), macOS Dock .app wrapper,
     // and Camoufox fingerprint bundle generation concurrently instead of sequentially!
     const cloudProtectedPorts = effectiveCloudMode ? getCloudProtectedPorts() : [];
+    const studioLocalProtectedPorts = [getBoundServerPort(), PORT, 5274, ...cloudProtectedPorts]
+        .filter((p) => Number.isInteger(p) && p > 0);
+    const allowLocalLoopbackCallbacks = !effectiveCloudMode;
     const networkTask = (async () => {
         const effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
         if (usePinnedRelayForProfile) {
@@ -6512,9 +6515,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             const existing = pinnedRelays.get(profile.id);
             if (existing && !existing.closed) {
                 existing.setUpstream(px);
-                if (cloudProtectedPorts.length > 0) {
-                    existing.updateTargetPolicy?.({ protectedPorts: cloudProtectedPorts });
-                }
+                existing.updateTargetPolicy?.({
+                    protectedPorts: studioLocalProtectedPorts,
+                    allowLoopbackCallbacks: allowLocalLoopbackCallbacks
+                });
                 return existing;
             }
             if (existing && existing.closed) {
@@ -6522,9 +6526,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             }
             const created = await startLocalProxyRelay(px, { blockUdp: shouldBlockUdp });
             if (created) {
-                if (cloudProtectedPorts.length > 0) {
-                    created.updateTargetPolicy?.({ protectedPorts: cloudProtectedPorts });
-                }
+                created.updateTargetPolicy?.({
+                    protectedPorts: studioLocalProtectedPorts,
+                    allowLoopbackCallbacks: allowLocalLoopbackCallbacks
+                });
                 pinnedRelays.set(profile.id, created);
                 return created;
             }
@@ -6533,7 +6538,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             profile.id,
             proxy,
             effectiveNetworkConfig,
-            cloudProtectedPorts.length > 0 ? { extraProtectedPorts: cloudProtectedPorts } : {}
+            {
+                extraProtectedPorts: studioLocalProtectedPorts,
+                allowLoopbackCallbacks: allowLocalLoopbackCallbacks
+            }
         );
     })();
     const dockTask = (browser.kind === 'firefox' || browser.kind === 'camoufox')
