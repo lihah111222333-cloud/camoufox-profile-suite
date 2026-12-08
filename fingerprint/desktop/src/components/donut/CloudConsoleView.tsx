@@ -4,7 +4,8 @@
 // multi-user cloud browser console inside Camoufox Studio Desktop.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type CloudGatewayConfig, type CloudProbeResult } from "../../api";
+import { api, type CloudGatewayConfig, type CloudProbeResult, type UpdateProgress } from "../../api";
+import { CloudSyncModal } from "./CloudSyncModal";
 
 export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; fullScreen?: boolean }) {
   const [cfg, setCfg] = useState<CloudGatewayConfig | null>(null);
@@ -15,8 +16,135 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
   const [busy, setBusy] = useState<"idle" | "probing" | "knocking" | "saving">("idle");
   const [message, setMessage] = useState<{ kind: "ok" | "err" | "info"; text: string } | null>(null);
   const [showConfig, setShowConfig] = useState(false);
+  const [showSyncModal, setShowSyncModal] = useState(false);
   const [frameKey, setFrameKey] = useState(1);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [appUpdate, setAppUpdate] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState<UpdateProgress | null>(null);
+  const updatePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isActiveUpdateStage = (stage?: string | null) =>
+    stage === "checking" || stage === "stopping" || stage === "downloading" || stage === "installing" || stage === "restarting";
+
+  const stopUpdatePolling = useCallback(() => {
+    if (updatePollRef.current) {
+      clearInterval(updatePollRef.current);
+      updatePollRef.current = null;
+    }
+  }, []);
+
+  const startUpdatePolling = useCallback(() => {
+    if (updatePollRef.current) return;
+    updatePollRef.current = setInterval(() => {
+      api.updateProgress().then((p) => {
+        if (!p) return;
+        if (isActiveUpdateStage(p.stage)) {
+          setInstallingUpdate(p);
+        } else if (p.stage === "failed") {
+          stopUpdatePolling();
+          setInstallingUpdate(null);
+          if (p.error || p.message) {
+            setMessage({ kind: "err", text: String(p.error || p.message) });
+          }
+        } else {
+          stopUpdatePolling();
+          setInstallingUpdate(null);
+        }
+      }).catch(() => {});
+    }, 300);
+  }, [stopUpdatePolling]);
+
+  const syncUpdateProgress = useCallback(() => {
+    void api.updateProgress().then((p) => {
+      if (p && isActiveUpdateStage(p.stage)) {
+        setInstallingUpdate(p);
+        startUpdatePolling();
+      }
+    }).catch(() => {});
+  }, [startUpdatePolling]);
+
+  useEffect(() => {
+    syncUpdateProgress();
+    return () => stopUpdatePolling();
+  }, [syncUpdateProgress, stopUpdatePolling]);
+
+  useEffect(() => {
+    if (appUpdate?.status === "available") {
+      syncUpdateProgress();
+    }
+  }, [appUpdate?.status, appUpdate?.latest, syncUpdateProgress]);
+
+  const runUpdateCheck = useCallback(async (silent = true) => {
+    setCheckingUpdate(true);
+    try {
+      const res = await api.checkUpdate();
+      setAppUpdate(res);
+      if (!silent) {
+        if (res.status === "available") {
+          setMessage({
+            kind: "info",
+            text: isZh
+              ? `发现客户端新版本 v${res.latest}（当前 v${res.current}），点击上方「立即在线更新」即可升级。`
+              : `New desktop version v${res.latest} available (current v${res.current}).`,
+          });
+        } else if (res.status === "current") {
+          setMessage({
+            kind: "ok",
+            text: res.message || (isZh ? `当前已是最新版本 (v${res.current})` : `Up to date (v${res.current})`),
+          });
+        } else {
+          setMessage({
+            kind: "err",
+            text: res.message || (isZh ? "暂时无法检查更新，请先敲门放行。" : "Unable to check for updates."),
+          });
+        }
+      }
+    } catch (e) {
+      if (!silent) {
+        setMessage({ kind: "err", text: String((e as Error)?.message || e) });
+      }
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }, [isZh]);
+
+  const handleInstallAppUpdate = async () => {
+    if (installingUpdate && isActiveUpdateStage(installingUpdate.stage)) {
+      startUpdatePolling();
+      return;
+    }
+    setInstallingUpdate({ stage: "checking", received: 0, total: null, error: null, message: isZh ? "正在准备在线更新…" : "Preparing update…" });
+    startUpdatePolling();
+    try {
+      const res = await api.installUpdate() as unknown as { ok?: boolean; restarting?: boolean; message?: string; version?: string } | undefined;
+      if (res && res.restarting) {
+        setMessage({
+          kind: "ok",
+          text: isZh
+            ? `已下载并校验 v${res.version || appUpdate?.latest || ""}，正在替换应用并自动重启…`
+            : `Verified v${res.version || appUpdate?.latest || ""}, restarting…`,
+        });
+      } else {
+        stopUpdatePolling();
+        setInstallingUpdate(null);
+        setMessage({
+          kind: "ok",
+          text: res?.message || (isZh ? "更新包已安装完成，请重启应用生效。" : "Update installed. Please restart the app."),
+        });
+        void runUpdateCheck(true);
+      }
+    } catch (e) {
+      const code = (e as { code?: string })?.code ?? null;
+      if (code === "update_in_progress") {
+        startUpdatePolling();
+        syncUpdateProgress();
+        return;
+      }
+      stopUpdatePolling();
+      setInstallingUpdate(null);
+      setMessage({ kind: "err", text: String((e as Error)?.message || e) });
+    }
+  };
 
   const loadConfigAndProbe = useCallback(async () => {
     try {
@@ -52,6 +180,7 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
           });
           setShowConfig(false);
           setFrameKey((k) => k + 1);
+          void runUpdateCheck(true);
         } else {
           setMessage({
             kind: "err",
@@ -62,7 +191,9 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
         return;
       }
       setProbe(pr);
-      if (!pr.ok) {
+      if (pr.ok) {
+        void runUpdateCheck(true);
+      } else {
         setShowConfig(true);
       }
     } catch (e) {
@@ -134,6 +265,7 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
         });
         setShowConfig(false);
         setFrameKey((k) => k + 1);
+        void runUpdateCheck(true);
       } else {
         setMessage({
           kind: "err",
@@ -249,6 +381,26 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
                 ? (isZh ? "敲门放行中…" : "Knocking…")
                 : (isZh ? "🔔 5 秒敲门并连接" : "🔔 5s Knock & Connect")}
             </button>
+            {!fullScreen && (
+              <button
+                type="button"
+                disabled={busy !== "idle"}
+                onClick={() => setShowSyncModal(true)}
+                style={{
+                  background: "rgba(59,130,246,0.16)",
+                  border: "1px solid rgba(59,130,246,0.45)",
+                  color: "#93c5fd",
+                  fontWeight: 600,
+                }}
+                title={
+                  isZh
+                    ? "仅管理员：在本地与云端之间双向同步浏览器环境（含 Cookie、指纹与代理）"
+                    : "Admin only: bidirectional Local ⇄ Cloud profile sync"
+                }
+              >
+                {isZh ? "⇄ 本地/云端环境同步" : "⇄ Local/Cloud Sync"}
+              </button>
+            )}
             <button type="button" disabled={busy !== "idle"} onClick={() => void handleProbeOnly()}>
               {busy === "probing" ? (isZh ? "检测中…" : "Checking…") : (isZh ? "刷新状态" : "Refresh")}
             </button>
@@ -260,11 +412,65 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
                 {isZh ? "新窗口打开" : "Open Window"}
               </button>
             )}
+            <button
+              type="button"
+              disabled={busy !== "idle" || checkingUpdate || Boolean(installingUpdate)}
+              onClick={() => void runUpdateCheck(false)}
+            >
+              {checkingUpdate ? (isZh ? "检查更新中…" : "Checking…") : (isZh ? "检查更新" : "Check Update")}
+            </button>
             <button type="button" onClick={() => setShowConfig((v) => !v)}>
               {showConfig ? (isZh ? "收起配置" : "Hide Config") : (isZh ? "敲门与服务器配置" : "Server & Knock Config")}
             </button>
           </div>
         </div>
+
+        {appUpdate && appUpdate.status === "available" && (
+          <div
+            style={{
+              padding: "8px 12px",
+              borderRadius: 8,
+              fontSize: 12,
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              flexWrap: "wrap",
+              background: "rgba(34,197,94,0.12)",
+              border: "1px solid rgba(34,197,94,0.35)",
+              color: "#bbf7d0",
+            }}
+          >
+            <div style={{ display: "flex", flexDirection: "column", gap: 2 }}>
+              <strong>
+                {isZh
+                  ? `发现新版本 v${appUpdate.latest}（当前 v${appUpdate.current}）`
+                  : `New version v${appUpdate.latest} available (current v${appUpdate.current})`}
+              </strong>
+              <span style={{ opacity: 0.9 }}>
+                {installingUpdate
+                  ? installingUpdate.stage === "downloading" && installingUpdate.message && installingUpdate.message.includes("断点续传")
+                    ? installingUpdate.message
+                    : installingUpdate.stage === "downloading" && installingUpdate.total
+                      ? (isZh
+                        ? `正在下载更新包：${Math.min(100, Math.round((installingUpdate.received / installingUpdate.total) * 100))}%（${(installingUpdate.received / 1048576).toFixed(1)} / ${(installingUpdate.total / 1048576).toFixed(1)} MB）`
+                        : `Downloading: ${Math.min(100, Math.round((installingUpdate.received / installingUpdate.total) * 100))}%`)
+                      : (installingUpdate.message || (isZh ? `正在处理 (${installingUpdate.stage})…` : `Updating (${installingUpdate.stage})…`))
+                  : (appUpdate.notes || (isZh ? "支持在线下载、SHA-256 校验与一键自动替换重启。" : "Supports online download, SHA-256 verify, and auto-restart."))}
+              </span>
+            </div>
+            <button
+              type="button"
+              className="primary"
+              disabled={Boolean(installingUpdate)}
+              onClick={() => void handleInstallAppUpdate()}
+            >
+              {installingUpdate
+                ? (isZh ? "在线更新中…" : "Updating…")
+                : (isZh ? "⬆ 立即在线更新" : "⬆ Install Update")}
+            </button>
+          </div>
+        )}
 
         {message && (
           <div
@@ -421,6 +627,14 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
           </div>
         )}
       </div>
+
+      {!fullScreen && showSyncModal && (
+        <CloudSyncModal
+          isZh={isZh}
+          onClose={() => setShowSyncModal(false)}
+          onSynced={() => setFrameKey((k) => k + 1)}
+        />
+      )}
     </div>
   );
 }

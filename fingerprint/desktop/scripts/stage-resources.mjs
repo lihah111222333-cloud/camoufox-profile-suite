@@ -243,6 +243,11 @@ fs.writeFileSync(
 // Backend bridge & built frontend
 copyFile('desktop/server.mjs');
 copyFile('desktop/cloud-bridge.mjs');
+copyFile('desktop/profile-sync.mjs');
+copyFile('desktop/app-updater.mjs');
+copyFile('desktop/telemetry.mjs');
+copyFile('desktop/log-collector.mjs');
+copyFile('shared/zstd-duplex-dict.mjs');
 copyFile('desktop/edge-client.mjs');
 copyFile('desktop/proxy-relay.mjs');
 copyFile('desktop/netd-bridge.mjs');

@@ -39,8 +39,9 @@
 | 本机仅打苹果 DMG（双版本） | `npm run desktop:build:both` | 先远端增量编译 UI 并拉回 `dist/`，再仅本机打包并签名 macOS `.app` / `.dmg` |
 | 同步热改到本机 Studio App | `node ops/scripts/sync-studio-app.mjs [--build-ui]` | 可选 `--build-ui` 先远端增量编 UI 再原子同步到本地 `.app` |
 
-## 3. 1+3 仓内分仓与主仓版本治理
+## 3. 1+3 仓内分仓、工作树回收与主仓版本治理
 
 - 本仓遵循 [docs/WORKSPACE-SPLIT.md](docs/WORKSPACE-SPLIT.md) 的 **1 主（`ops/` + 根目录）+ 3 子（`fingerprint/`、`biz/`、`farm/`）** 结构，根目录保留零破坏兼容软链。
 - 任何代码提交自动经 `.githooks/`（`ops/scripts/version-guard.mjs`）递增并绑定主仓唯一版本号 `VERSION`（`1.0.XX`），严禁在子仓内创建嵌套 `.git` 或使用 `--no-verify` 绕过门禁。
+- **工作树回收铁律**：任务提交合并到主分支（`main` / `origin/main`）后，必须立即回收已合并的临时工作树与临时本地分支：核验提交已合入主分支 → `git worktree remove <path>` → `git worktree prune` → `git branch -d <branch>` 删除已合并本地分支 → `git worktree list` 核验仅留主工作树；跨会话联合发布由最后使用者回收，严禁遗留已合并工作树。
 - 生产云端服务运行在 `tp5` `/opt/camoufox-cloud`（`camoufox-cloud-gateway.service`、`camoufox-studio-backend.service`、`camoufox-knockd.service`），更新一律走 `publish-cloud-release.mjs`（含白名单校验、自动备份、语法预检与优雅重启），严禁手工覆盖 `/opt/camoufox-cloud/cloud-server/data/` 或 `.env`。

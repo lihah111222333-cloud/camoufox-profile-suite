@@ -4,7 +4,7 @@
 // Ensures all nested Mach-O binaries, dylibs, and nested .app/.framework bundles are signed
 // before sealing the outer .app bundle, and fails loudly if `codesign --verify --deep --strict` fails.
 
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -75,9 +75,12 @@ function runCodesign(args, { quiet = false } = {}) {
     }
 }
 
-function buildSignArgs(identity, { entitlements = null, hardenedRuntime = true, deep = false } = {}) {
+function buildSignArgs(identity, { entitlements = null, hardenedRuntime = true, deep = false, identifier = null } = {}) {
     const isAdHoc = !identity || identity === '-';
     const args = ['--force', '--sign', isAdHoc ? '-' : identity];
+    if (identifier && String(identifier).trim()) {
+        args.push('--identifier', String(identifier).trim());
+    }
     if (deep) {
         args.push('--deep');
     }
@@ -93,6 +96,35 @@ function buildSignArgs(identity, { entitlements = null, hardenedRuntime = true, 
     return args;
 }
 
+export function readBundlePlistValue(appPath, key) {
+    const plistPath = path.join(path.resolve(appPath), 'Contents', 'Info.plist');
+    if (!fs.existsSync(plistPath)) return null;
+    try {
+        const out = execFileSync('/usr/libexec/PlistBuddy', ['-c', `Print :${key}`, plistPath], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+        const val = String(out || '').trim();
+        return val || null;
+    } catch {
+        return null;
+    }
+}
+
+export function readBundleIdentifier(appPath) {
+    return readBundlePlistValue(appPath, 'CFBundleIdentifier');
+}
+
+export function readSignedIdentifier(appPath) {
+    const res = spawnSync('/usr/bin/codesign', ['-dv', path.resolve(appPath)], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe']
+    });
+    const combined = `${String(res.stdout || '')}\n${String(res.stderr || '')}`;
+    const m = /^Identifier=(.+)$/m.exec(combined);
+    return m ? m[1].trim() : null;
+}
+
 export function resolveCargoTargetDir() {
     const raw = process.env.CARGO_TARGET_DIR;
     if (raw && raw.trim()) {
@@ -103,14 +135,17 @@ export function resolveCargoTargetDir() {
     return path.join(tauriDir, 'target');
 }
 
-export function discoverDefaultAppPath(targetTriple = null) {
-    const tauriConfPath = path.join(tauriDir, 'tauri.conf.json');
-    let productName = 'Camoufox Studio';
-    try {
-        const conf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
-        if (conf?.productName) productName = conf.productName;
-    } catch {
-        // fallback to default productName
+export function discoverAppPath({ productName = null, targetTriple = null } = {}) {
+    let resolvedProductName = productName && String(productName).trim() ? String(productName).trim() : null;
+    if (!resolvedProductName) {
+        const tauriConfPath = path.join(tauriDir, 'tauri.conf.json');
+        resolvedProductName = 'Camoufox Studio';
+        try {
+            const conf = JSON.parse(fs.readFileSync(tauriConfPath, 'utf8'));
+            if (conf?.productName) resolvedProductName = conf.productName;
+        } catch {
+            // fallback to default productName
+        }
     }
 
     const targetRoots = [];
@@ -127,11 +162,11 @@ export function discoverDefaultAppPath(targetTriple = null) {
     const archTriple = process.arch === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin';
     for (const root of targetRoots) {
         if (targetTriple) {
-            candidates.push(path.join(root, targetTriple, 'release', 'bundle', 'macos', `${productName}.app`));
+            candidates.push(path.join(root, targetTriple, 'release', 'bundle', 'macos', `${resolvedProductName}.app`));
         }
-        candidates.push(path.join(root, 'release', 'bundle', 'macos', `${productName}.app`));
-        candidates.push(path.join(root, archTriple, 'release', 'bundle', 'macos', `${productName}.app`));
-        candidates.push(path.join(root, 'universal-apple-darwin', 'release', 'bundle', 'macos', `${productName}.app`));
+        candidates.push(path.join(root, 'release', 'bundle', 'macos', `${resolvedProductName}.app`));
+        candidates.push(path.join(root, archTriple, 'release', 'bundle', 'macos', `${resolvedProductName}.app`));
+        candidates.push(path.join(root, 'universal-apple-darwin', 'release', 'bundle', 'macos', `${resolvedProductName}.app`));
     }
 
     // Prefer existing bundle (newest mtime if multiple exist across target roots)
@@ -140,6 +175,10 @@ export function discoverDefaultAppPath(targetTriple = null) {
         .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
     if (existing.length > 0) return existing[0];
     return candidates[0];
+}
+
+export function discoverDefaultAppPath(targetTriple = null) {
+    return discoverAppPath({ targetTriple });
 }
 
 export function signMacosApp(appPath, {
@@ -223,24 +262,39 @@ export function signMacosApp(appPath, {
     }
 
     // 3. Sign outer .app bundle (binds Info.plist, _CodeSignature/CodeResources, and Contents/MacOS/*)
-    const outerSignArgs = buildSignArgs(effectiveIdentity, { entitlements, hardenedRuntime: true, deep: false });
+    //    Explicitly bind CodeDirectory Identifier to CFBundleIdentifier so distinct editions never collide.
+    const bundleIdentifier = readBundleIdentifier(resolvedApp);
+    const outerSignArgs = buildSignArgs(effectiveIdentity, {
+        entitlements,
+        hardenedRuntime: true,
+        deep: false,
+        identifier: bundleIdentifier
+    });
     runCodesign([...outerSignArgs, resolvedApp], { quiet });
 
     // 4. Strictly verify the signed outer bundle (including all nested code & resources)
     runCodesign(['--verify', '--deep', '--strict', '--verbose=2', resolvedApp], { quiet });
 
+    const signedIdentifier = readSignedIdentifier(resolvedApp);
+    if (bundleIdentifier && signedIdentifier && signedIdentifier !== bundleIdentifier) {
+        throw new Error(
+            `[sign-macos-app] Sealed codesign identifier "${signedIdentifier}" does not match Info.plist CFBundleIdentifier "${bundleIdentifier}" for ${resolvedApp}`
+        );
+    }
+
     if (!quiet) {
-        console.log(`[sign-macos-app] Verified OK: ${resolvedApp}`);
+        console.log(`[sign-macos-app] Verified OK: ${resolvedApp} (Identifier=${signedIdentifier || bundleIdentifier || 'unknown'})`);
     }
     return {
         appPath: resolvedApp,
         identity: effectiveIdentity,
+        bundleIdentifier: signedIdentifier || bundleIdentifier || null,
         signedMachOs: looseMachOs.length,
         signedNestedBundles: nestedBundles.length
     };
 }
 
-export function createMacosDmg(appPath, { dmgPath = null, quiet = false } = {}) {
+export function createMacosDmg(appPath, { dmgPath = null, volName = null, quiet = false } = {}) {
     if (process.platform !== 'darwin') {
         return { skipped: true };
     }
@@ -286,11 +340,12 @@ export function createMacosDmg(appPath, { dmgPath = null, quiet = false } = {}) 
         if (!quiet) {
             console.log(`[sign-macos-app] Packaging signed DMG -> ${outDmg}...`);
         }
+        const effectiveVolName = volName && String(volName).trim() ? String(volName).trim() : productName;
         execFileSync(
             '/usr/bin/hdiutil',
             [
                 'create',
-                '-volname', productName,
+                '-volname', effectiveVolName,
                 '-srcfolder', stagingDir,
                 '-ov',
                 '-format', 'UDZO',

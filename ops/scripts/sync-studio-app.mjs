@@ -18,6 +18,7 @@ const APP_SUITE_ROOT = process.env.CAMOUFOX_STUDIO_APP_SUITE
 
 const SYNC_DIRS = [
     { dir: 'desktop', extRe: /\.mjs$/i },
+    { dir: 'shared', extRe: /\.mjs$/i },
     { dir: 'src/camoufox', extRe: /\.js$/i },
     { dir: 'src/utils', extRe: /\.js$/i }
 ];

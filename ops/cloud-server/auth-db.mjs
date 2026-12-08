@@ -252,6 +252,54 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
             detail_json TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_audit_ts ON audit_logs(ts DESC);
+
+        CREATE TABLE IF NOT EXISTS telemetry_events (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            client_ts TEXT,
+            level TEXT NOT NULL,
+            category TEXT NOT NULL,
+            edition TEXT,
+            app_version TEXT,
+            machine_id TEXT,
+            hostname TEXT,
+            username TEXT,
+            platform TEXT,
+            arch TEXT,
+            os_release TEXT,
+            ip TEXT,
+            message TEXT,
+            stack TEXT,
+            context_json TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_telemetry_created_at ON telemetry_events(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_level ON telemetry_events(level);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_category ON telemetry_events(category);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_edition ON telemetry_events(edition);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_hostname ON telemetry_events(hostname);
+
+        CREATE TABLE IF NOT EXISTS telemetry_logs (
+            id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            machine_id TEXT,
+            hostname TEXT,
+            username TEXT,
+            edition TEXT,
+            app_version TEXT,
+            ip TEXT,
+            source TEXT NOT NULL,
+            filename TEXT,
+            line_count INTEGER NOT NULL DEFAULT 0,
+            raw_bytes INTEGER NOT NULL DEFAULT 0,
+            compressed_bytes INTEGER NOT NULL DEFAULT 0,
+            codec TEXT NOT NULL DEFAULT 'identity',
+            dict_sha256 TEXT,
+            content TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_telemetry_logs_created_at ON telemetry_logs(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_logs_source ON telemetry_logs(source);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_logs_edition ON telemetry_logs(edition);
+        CREATE INDEX IF NOT EXISTS idx_telemetry_logs_hostname ON telemetry_logs(hostname);
     `);
 
     const nowIso = () => new Date().toISOString();
@@ -339,6 +387,499 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
 
     function safeJsonParse(text, fallback) {
         try { return JSON.parse(text); } catch { return fallback; }
+    }
+
+    function safeJsonStringify(value) {
+        try {
+            return JSON.stringify(value);
+        } catch {
+            try {
+                return JSON.stringify(String(value));
+            } catch {
+                return null;
+            }
+        }
+    }
+
+    function escapeLikePattern(str) {
+        return String(str).replace(/[\\%_]/g, '\\$&');
+    }
+
+    function insertTelemetryEvents(events, { ip = null, maxRows = 5000 } = {}) {
+        const rawList = Array.isArray(events)
+            ? events
+            : (events && typeof events === 'object' ? [events] : []);
+        const batch = rawList
+            .filter((ev) => ev && typeof ev === 'object' && !Array.isArray(ev))
+            .slice(0, 50);
+        if (batch.length === 0) {
+            return { inserted: 0 };
+        }
+
+        const stmt = db.prepare(`
+            INSERT INTO telemetry_events (
+                id, created_at, client_ts, level, category, edition, app_version,
+                machine_id, hostname, username, platform, arch, os_release, ip,
+                message, stack, context_json
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const keepMax = Math.max(1, Number(maxRows) || 5000);
+        let inserted = 0;
+
+        db.exec('BEGIN');
+        try {
+            for (const ev of batch) {
+                const id = crypto.randomUUID();
+                const createdAt = nowIso();
+                const clientTs = ev.ts !== undefined && ev.ts !== null
+                    ? String(ev.ts)
+                    : (ev.client_ts !== undefined && ev.client_ts !== null
+                        ? String(ev.client_ts)
+                        : (ev.clientTs !== undefined && ev.clientTs !== null ? String(ev.clientTs) : null));
+                const level = String(ev.level || 'error').trim().toLowerCase() || 'error';
+                const category = String(ev.category || 'uncaught').trim() || 'uncaught';
+                const edition = ev.edition !== undefined && ev.edition !== null ? String(ev.edition) : null;
+                const rawAppVersion = ev.appVersion !== undefined ? ev.appVersion : ev.app_version;
+                const appVersion = rawAppVersion !== undefined && rawAppVersion !== null ? String(rawAppVersion) : null;
+                const rawMachineId = ev.machineId !== undefined ? ev.machineId : ev.machine_id;
+                const machineId = rawMachineId !== undefined && rawMachineId !== null ? String(rawMachineId) : null;
+                const hostname = ev.hostname !== undefined && ev.hostname !== null ? String(ev.hostname) : null;
+                const username = ev.username !== undefined && ev.username !== null ? String(ev.username) : null;
+                const platform = ev.platform !== undefined && ev.platform !== null ? String(ev.platform) : null;
+                const arch = ev.arch !== undefined && ev.arch !== null ? String(ev.arch) : null;
+                const rawOsRelease = ev.osRelease !== undefined ? ev.osRelease : ev.os_release;
+                const osRelease = rawOsRelease !== undefined && rawOsRelease !== null ? String(rawOsRelease) : null;
+                const effectiveIp = ip !== undefined && ip !== null && String(ip) !== ''
+                    ? String(ip)
+                    : (ev.ip !== undefined && ev.ip !== null ? String(ev.ip) : null);
+                const message = ev.message !== undefined && ev.message !== null ? String(ev.message) : '';
+                const stack = ev.stack !== undefined && ev.stack !== null ? String(ev.stack) : null;
+                let contextJson = null;
+                if (ev.context !== undefined && ev.context !== null) {
+                    contextJson = safeJsonStringify(ev.context);
+                } else if (ev.context_json !== undefined && ev.context_json !== null) {
+                    contextJson = typeof ev.context_json === 'string'
+                        ? ev.context_json
+                        : safeJsonStringify(ev.context_json);
+                }
+
+                stmt.run(
+                    id,
+                    createdAt,
+                    clientTs,
+                    level,
+                    category,
+                    edition,
+                    appVersion,
+                    machineId,
+                    hostname,
+                    username,
+                    platform,
+                    arch,
+                    osRelease,
+                    effectiveIp,
+                    message,
+                    stack,
+                    contextJson
+                );
+                inserted += 1;
+            }
+
+            const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM telemetry_events').get();
+            if (Number(countRow?.cnt || 0) > keepMax) {
+                db.prepare(`
+                    DELETE FROM telemetry_events
+                    WHERE rowid NOT IN (
+                        SELECT rowid FROM telemetry_events
+                        ORDER BY created_at DESC, rowid DESC
+                        LIMIT ?
+                    )
+                `).run(keepMax);
+            }
+            db.exec('COMMIT');
+        } catch (err) {
+            try { db.exec('ROLLBACK'); } catch {}
+            throw err;
+        }
+
+        return { inserted };
+    }
+
+    function listTelemetryEvents({ limit = 100, level = '', category = '', edition = '', hostname = '', q = '' } = {}) {
+        const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 100));
+        const where = [];
+        const params = [];
+
+        const cleanLevel = String(level || '').trim();
+        if (cleanLevel) {
+            where.push('LOWER(level) = LOWER(?)');
+            params.push(cleanLevel);
+        }
+        const cleanCategory = String(category || '').trim();
+        if (cleanCategory) {
+            where.push('category = ?');
+            params.push(cleanCategory);
+        }
+        const cleanEdition = String(edition || '').trim();
+        if (cleanEdition) {
+            where.push('LOWER(edition) = LOWER(?)');
+            params.push(cleanEdition);
+        }
+        const cleanHostname = String(hostname || '').trim();
+        if (cleanHostname) {
+            where.push('LOWER(hostname) = LOWER(?)');
+            params.push(cleanHostname);
+        }
+        const cleanQ = String(q || '').trim();
+        if (cleanQ) {
+            const pattern = `%${escapeLikePattern(cleanQ)}%`;
+            where.push(`(
+                LOWER(COALESCE(message, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(stack, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(context_json, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(hostname, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(username, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(category, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(machine_id, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(ip, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(app_version, '')) LIKE LOWER(?) ESCAPE '\\'
+            )`);
+            for (let i = 0; i < 9; i++) params.push(pattern);
+        }
+
+        const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+        const rows = db.prepare(`
+            SELECT id, created_at, client_ts, level, category, edition, app_version,
+                   machine_id, hostname, username, platform, arch, os_release, ip,
+                   message, stack, context_json
+            FROM telemetry_events
+            ${whereSql}
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+        `).all(...params, safeLimit);
+
+        const events = rows.map((row) => ({
+            id: row.id,
+            created_at: row.created_at,
+            client_ts: row.client_ts,
+            level: row.level,
+            category: row.category,
+            edition: row.edition,
+            app_version: row.app_version,
+            machine_id: row.machine_id,
+            hostname: row.hostname,
+            username: row.username,
+            platform: row.platform,
+            arch: row.arch,
+            os_release: row.os_release,
+            ip: row.ip,
+            message: row.message,
+            stack: row.stack,
+            context: row.context_json !== null && row.context_json !== undefined
+                ? safeJsonParse(row.context_json, row.context_json)
+                : null
+        }));
+
+        const cutoff24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+        const total = Number(db.prepare('SELECT COUNT(*) AS cnt FROM telemetry_events').get()?.cnt || 0);
+        const errors24h = Number(db.prepare(`
+            SELECT COUNT(*) AS cnt FROM telemetry_events
+            WHERE created_at >= ? AND LOWER(level) IN ('error', 'fatal')
+        `).get(cutoff24h)?.cnt || 0);
+        const hostsCount = Number(db.prepare(`
+            SELECT COUNT(DISTINCT COALESCE(NULLIF(hostname, ''), NULLIF(machine_id, ''), NULLIF(ip, ''))) AS cnt
+            FROM telemetry_events
+            WHERE COALESCE(NULLIF(hostname, ''), NULLIF(machine_id, ''), NULLIF(ip, '')) IS NOT NULL
+        `).get()?.cnt || 0);
+
+        const byCategory = {};
+        for (const r of db.prepare('SELECT category, COUNT(*) AS cnt FROM telemetry_events GROUP BY category ORDER BY cnt DESC').all()) {
+            byCategory[r.category || 'unknown'] = Number(r.cnt || 0);
+        }
+
+        const byEdition = {};
+        for (const r of db.prepare("SELECT COALESCE(NULLIF(edition, ''), 'unknown') AS edition, COUNT(*) AS cnt FROM telemetry_events GROUP BY COALESCE(NULLIF(edition, ''), 'unknown') ORDER BY cnt DESC").all()) {
+            byEdition[r.edition] = Number(r.cnt || 0);
+        }
+
+        return {
+            events,
+            stats: {
+                total,
+                errors24h,
+                hostsCount,
+                byCategory,
+                byEdition
+            }
+        };
+    }
+
+    function clearTelemetryEvents({ beforeIso = '' } = {}) {
+        const cleanBefore = String(beforeIso || '').trim();
+        let res;
+        if (cleanBefore) {
+            res = db.prepare('DELETE FROM telemetry_events WHERE created_at < ?').run(cleanBefore);
+        } else {
+            res = db.prepare('DELETE FROM telemetry_events').run();
+        }
+        return { deleted: Number(res?.changes || 0) };
+    }
+
+    function insertTelemetryLogs(logs, meta = {}) {
+        const rawList = Array.isArray(logs)
+            ? logs
+            : (logs && typeof logs === 'object' ? [logs] : []);
+        const batch = rawList
+            .filter((item) => item && typeof item === 'object' && !Array.isArray(item) && typeof item.content === 'string' && item.content.length > 0)
+            .slice(0, 50);
+        if (batch.length === 0) {
+            return { inserted: 0 };
+        }
+
+        const stmt = db.prepare(`
+            INSERT INTO telemetry_logs (
+                id, created_at, machine_id, hostname, username, edition, app_version, ip,
+                source, filename, line_count, raw_bytes, compressed_bytes, codec, dict_sha256, content
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        const keepMax = Math.max(1, Number(meta.maxRows) || 2000);
+        const batchCodec = String(meta.codec || 'identity').trim() || 'identity';
+        const batchDictSha = meta.dictSha256 ? String(meta.dictSha256).trim().toLowerCase() : null;
+        const itemRawSizes = batch.map((item) => {
+            const explicit = Number(item.rawBytes ?? item.raw_bytes);
+            if (Number.isFinite(explicit) && explicit > 0) return Math.trunc(explicit);
+            return Buffer.byteLength(item.content, 'utf8');
+        });
+        const sumItemRaw = itemRawSizes.reduce((acc, n) => acc + n, 0);
+        const totalCompressed = Number.isFinite(Number(meta.compressedBytes)) && Number(meta.compressedBytes) > 0
+            ? Math.trunc(Number(meta.compressedBytes))
+            : sumItemRaw;
+        const totalBatchRaw = Number.isFinite(Number(meta.rawBytes)) && Number(meta.rawBytes) > 0
+            ? Math.trunc(Number(meta.rawBytes))
+            : sumItemRaw;
+
+        let inserted = 0;
+        let allocatedComp = 0;
+
+        db.exec('BEGIN');
+        try {
+            for (let i = 0; i < batch.length; i += 1) {
+                const item = batch[i];
+                const id = crypto.randomUUID();
+                const createdAt = nowIso();
+                const machineId = item.machineId ?? item.machine_id ?? meta.machineId ?? null;
+                const hostname = item.hostname ?? meta.hostname ?? null;
+                const username = item.username ?? meta.username ?? null;
+                const edition = item.edition ?? meta.edition ?? null;
+                const appVersion = item.appVersion ?? item.app_version ?? meta.appVersion ?? null;
+                const effectiveIp = meta.ip !== undefined && meta.ip !== null && String(meta.ip) !== ''
+                    ? String(meta.ip)
+                    : (item.ip ? String(item.ip) : null);
+                const source = String(item.source || 'console').trim() || 'console';
+                const filename = item.filename !== undefined && item.filename !== null ? String(item.filename) : null;
+                const rawLineCount = Number(item.lineCount ?? item.line_count);
+                const lineCount = Number.isInteger(rawLineCount) && rawLineCount > 0
+                    ? rawLineCount
+                    : item.content.split(/\r?\n/).filter(Boolean).length;
+                const itemRawBytes = batch.length === 1 ? Math.max(itemRawSizes[i], totalBatchRaw) : itemRawSizes[i];
+
+                let itemCompBytes;
+                const explicitComp = Number(item.compressedBytes ?? item.compressed_bytes);
+                if (Number.isFinite(explicitComp) && explicitComp > 0) {
+                    itemCompBytes = Math.trunc(explicitComp);
+                } else if (batch.length === 1) {
+                    itemCompBytes = totalCompressed;
+                } else if (i === batch.length - 1) {
+                    itemCompBytes = Math.max(1, totalCompressed - allocatedComp);
+                } else {
+                    const share = sumItemRaw > 0 ? Math.max(1, Math.round((itemRawSizes[i] / sumItemRaw) * totalCompressed)) : 1;
+                    itemCompBytes = share;
+                    allocatedComp += share;
+                }
+
+                stmt.run(
+                    id,
+                    createdAt,
+                    machineId !== null ? String(machineId) : null,
+                    hostname !== null ? String(hostname) : null,
+                    username !== null ? String(username) : null,
+                    edition !== null ? String(edition) : null,
+                    appVersion !== null ? String(appVersion) : null,
+                    effectiveIp,
+                    source,
+                    filename,
+                    lineCount,
+                    itemRawBytes,
+                    itemCompBytes,
+                    String(item.codec || batchCodec),
+                    item.dictSha256 ? String(item.dictSha256).trim().toLowerCase() : batchDictSha,
+                    item.content
+                );
+                inserted += 1;
+            }
+
+            const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM telemetry_logs').get();
+            if (Number(countRow?.cnt || 0) > keepMax) {
+                db.prepare(`
+                    DELETE FROM telemetry_logs
+                    WHERE rowid NOT IN (
+                        SELECT rowid FROM telemetry_logs
+                        ORDER BY created_at DESC, rowid DESC
+                        LIMIT ?
+                    )
+                `).run(keepMax);
+            }
+            db.exec('COMMIT');
+        } catch (err) {
+            try { db.exec('ROLLBACK'); } catch {}
+            throw err;
+        }
+
+        return { inserted };
+    }
+
+    function getTelemetryLogStats() {
+        const agg = db.prepare(`
+            SELECT
+                COUNT(*) AS total,
+                COALESCE(SUM(line_count), 0) AS total_lines,
+                COALESCE(SUM(raw_bytes), 0) AS total_raw_bytes,
+                COALESCE(SUM(compressed_bytes), 0) AS total_compressed_bytes
+            FROM telemetry_logs
+        `).get() || {};
+
+        const total = Number(agg.total || 0);
+        const totalLines = Number(agg.total_lines || 0);
+        const totalRawBytes = Number(agg.total_raw_bytes || 0);
+        const totalCompressedBytes = Number(agg.total_compressed_bytes || 0);
+        const savedBytes = Math.max(0, totalRawBytes - totalCompressedBytes);
+        const compressionRatio = totalRawBytes > 0
+            ? Number((totalCompressedBytes / totalRawBytes).toFixed(4))
+            : 1;
+
+        const hostsCount = Number(db.prepare(`
+            SELECT COUNT(DISTINCT COALESCE(NULLIF(hostname, ''), NULLIF(machine_id, ''), NULLIF(ip, ''))) AS cnt
+            FROM telemetry_logs
+            WHERE COALESCE(NULLIF(hostname, ''), NULLIF(machine_id, ''), NULLIF(ip, '')) IS NOT NULL
+        `).get()?.cnt || 0);
+
+        const bySource = {};
+        for (const r of db.prepare('SELECT source, COUNT(*) AS cnt FROM telemetry_logs GROUP BY source ORDER BY cnt DESC').all()) {
+            bySource[r.source || 'unknown'] = Number(r.cnt || 0);
+        }
+
+        const byEdition = {};
+        for (const r of db.prepare("SELECT COALESCE(NULLIF(edition, ''), 'unknown') AS edition, COUNT(*) AS cnt FROM telemetry_logs GROUP BY COALESCE(NULLIF(edition, ''), 'unknown') ORDER BY cnt DESC").all()) {
+            byEdition[r.edition] = Number(r.cnt || 0);
+        }
+
+        const byCodec = {};
+        for (const r of db.prepare("SELECT COALESCE(NULLIF(codec, ''), 'identity') AS codec, COUNT(*) AS cnt FROM telemetry_logs GROUP BY COALESCE(NULLIF(codec, ''), 'identity') ORDER BY cnt DESC").all()) {
+            byCodec[r.codec] = Number(r.cnt || 0);
+        }
+
+        return {
+            total,
+            totalLines,
+            totalRawBytes,
+            totalCompressedBytes,
+            savedBytes,
+            compressionRatio,
+            hostsCount,
+            bySource,
+            byEdition,
+            byCodec
+        };
+    }
+
+    function listTelemetryLogs({ limit = 100, source = '', edition = '', hostname = '', search = '', q = '' } = {}) {
+        const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 100));
+        const where = [];
+        const params = [];
+
+        const cleanSource = String(source || '').trim();
+        if (cleanSource) {
+            if (cleanSource.toLowerCase() === 'files') {
+                where.push("LOWER(COALESCE(source, '')) != 'console'");
+            } else {
+                where.push('LOWER(source) = LOWER(?)');
+                params.push(cleanSource);
+            }
+        }
+        const cleanEdition = String(edition || '').trim();
+        if (cleanEdition) {
+            where.push('LOWER(edition) = LOWER(?)');
+            params.push(cleanEdition);
+        }
+        const cleanHostname = String(hostname || '').trim();
+        if (cleanHostname) {
+            where.push('LOWER(hostname) = LOWER(?)');
+            params.push(cleanHostname);
+        }
+        const cleanSearch = String(search || q || '').trim();
+        if (cleanSearch) {
+            const pattern = `%${escapeLikePattern(cleanSearch)}%`;
+            where.push(`(
+                LOWER(COALESCE(content, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(filename, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(source, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(hostname, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(username, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(machine_id, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(ip, '')) LIKE LOWER(?) ESCAPE '\\'
+                OR LOWER(COALESCE(app_version, '')) LIKE LOWER(?) ESCAPE '\\'
+            )`);
+            for (let i = 0; i < 8; i += 1) params.push(pattern);
+        }
+
+        const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+        const rows = db.prepare(`
+            SELECT id, created_at, machine_id, hostname, username, edition, app_version, ip,
+                   source, filename, line_count, raw_bytes, compressed_bytes, codec, dict_sha256, content
+            FROM telemetry_logs
+            ${whereSql}
+            ORDER BY created_at DESC, rowid DESC
+            LIMIT ?
+        `).all(...params, safeLimit);
+
+        const logs = rows.map((row) => ({
+            id: row.id,
+            created_at: row.created_at,
+            machine_id: row.machine_id,
+            hostname: row.hostname,
+            username: row.username,
+            edition: row.edition,
+            app_version: row.app_version,
+            ip: row.ip,
+            source: row.source,
+            filename: row.filename,
+            line_count: Number(row.line_count || 0),
+            raw_bytes: Number(row.raw_bytes || 0),
+            compressed_bytes: Number(row.compressed_bytes || 0),
+            codec: row.codec,
+            dict_sha256: row.dict_sha256,
+            content: row.content
+        }));
+
+        return {
+            logs,
+            stats: getTelemetryLogStats()
+        };
+    }
+
+    function clearTelemetryLogs({ beforeIso = '' } = {}) {
+        const cleanBefore = String(beforeIso || '').trim();
+        let res;
+        if (cleanBefore) {
+            res = db.prepare('DELETE FROM telemetry_logs WHERE created_at < ?').run(cleanBefore);
+        } else {
+            res = db.prepare('DELETE FROM telemetry_logs').run();
+        }
+        return { deleted: Number(res?.changes || 0) };
     }
 
     function getUserById(id) {
@@ -834,6 +1375,13 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
         bootstrapAdmin,
         appendAudit,
         listAudit,
+        insertTelemetryEvents,
+        listTelemetryEvents,
+        clearTelemetryEvents,
+        insertTelemetryLogs,
+        listTelemetryLogs,
+        clearTelemetryLogs,
+        getTelemetryLogStats,
         getUserById,
         getUserWithHashByUsername,
         authenticate,

@@ -11,6 +11,7 @@ import { api, type DomainList, type LocalProxy, type MachineOverrides, type Pers
 import { Logins } from "./Logins";
 import { countryPrefix } from "../flag";
 import { ProfileExtensions } from "./ProfileExtensions";
+import { ProxyPaste } from "./ProxyPaste";
 import { Select } from "./Select";
 import { SuggestInput } from "./SuggestInput";
 import { computeLiveTotp, parseAccountLine, type LiveTotp } from "../totp";
@@ -217,6 +218,7 @@ export function ProfileDialog({
   // right described an RTX 2060 further down.
   const selectedCard = useRef<HTMLButtonElement | null>(null);
   const [proxies, setProxies] = useState<LocalProxy[]>([]);
+  const [pastingProxies, setPastingProxies] = useState(false);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -389,8 +391,10 @@ export function ProfileDialog({
 
   // That world's proxies. A borrowed profile ("shared") keeps the old
   // behaviour, the shell's own list.
+  const proxyOrigin = target === "shared" ? undefined : target;
+  const reloadProxies = () => api.proxies(proxyOrigin).then(setProxies);
   useEffect(() => {
-    void api.proxies(target === "shared" ? undefined : target).then(setProxies);
+    void reloadProxies();
   }, [target]);
 
   // Recomputed on every change rather than on a "preview" button: a value you
@@ -893,21 +897,44 @@ export function ProfileDialog({
                   <div className="field">
                     <label htmlFor="p-proxy">{t("px.saved")}</label>
                     <div>
-                      <Select
-                        id="p-proxy"
-                        value={proxyId}
-                        onChange={(e) => setProxyId(e.target.value)}
-                        searchable
-                        searchPlaceholder={t("px.searchSaved")}
-                        emptySearchText={t("cmd.nothing")}
-                      >
-                        <option value="">{t("pd.proxyNone")}</option>
-                        {proxies.map((p) => (
-                          <option key={p.id} value={p.id}>
-                            {countryPrefix(p.last_country)}{p.name} · {p.kind}://{p.host}:{p.port}
-                          </option>
-                        ))}
-                      </Select>
+                      <div className="row">
+                        <Select
+                          id="p-proxy"
+                          value={proxyId}
+                          onChange={(e) => setProxyId(e.target.value)}
+                          searchable
+                          searchPlaceholder={isZh ? "搜索名称/国家/地址，或直接粘贴代理导入…" : "Search name/country/address, or paste proxy to import…"}
+                          emptySearchText={t("cmd.nothing")}
+                          onSearchPaste={async (pasted) => {
+                            const text = pasted.trim();
+                            if (!text || !/[:@\s,;|]/.test(text)) return false;
+                            const res = await api.importProxies(text, "", proxyOrigin).catch(() => null);
+                            if (!res || res.saved.length === 0) return false;
+                            await reloadProxies();
+                            setProxyId(res.saved[0].id);
+                            return true;
+                          }}
+                        >
+                          <option value="">{t("pd.proxyNone")}</option>
+                          {proxies.map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {countryPrefix(p.last_country)}{p.name} · {p.kind}://{p.host}:{p.port}
+                            </option>
+                          ))}
+                        </Select>
+                        <button
+                          type="button"
+                          style={{ whiteSpace: "nowrap" }}
+                          onClick={() => setPastingProxies(true)}
+                        >
+                          {t("pp.paste")}
+                        </button>
+                      </div>
+                      <p className="hint">
+                        {isZh
+                          ? "支持在下拉搜索框直接粘贴代理（自动识别各种格式并导入选中），或点击右侧「粘贴列表」批量导入。"
+                          : "Paste any proxy format into the search box to auto-import and select, or click Paste a list."}
+                      </p>
                       {!proxyId && !needsProxy && noProxyChoice}
                       {!proxyId && needsProxy && <p className="hint">{t("pd.proxyRequired")}</p>}
                     </div>
@@ -936,7 +963,7 @@ export function ProfileDialog({
                           <input
                             id="px-host"
                             value={pxHost}
-                            placeholder="exit.provider.net"
+                            placeholder={isZh ? "主机地址，支持直接粘贴整条代理自动识别" : "exit.provider.net (paste full proxy line to auto-fill)"}
                             onChange={(e) => { setPxHost(e.target.value); setPxCheck(null); }}
                             onPaste={spreadPastedProxy((p) => {
                               pxKindTouched.current = false;
@@ -1604,6 +1631,17 @@ export function ProfileDialog({
           </button>
         </div>
       </div>
+      {pastingProxies && (
+        <ProxyPaste
+          origin={proxyOrigin}
+          onClose={() => setPastingProxies(false)}
+          onSaved={(firstId) => {
+            void reloadProxies().then(() => {
+              if (firstId) setProxyId(firstId);
+            });
+          }}
+        />
+      )}
     </div>
   );
 }

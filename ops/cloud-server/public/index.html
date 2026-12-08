@@ -172,6 +172,7 @@
     .pill.ok { border-color: rgba(34,197,94,.4); background: rgba(34,197,94,.12); color: #86efac; }
     .pill.warn { border-color: rgba(245,158,11,.4); background: rgba(245,158,11,.12); color: #fde68a; }
     .pill.danger { border-color: rgba(239,68,68,.4); background: rgba(239,68,68,.12); color: #fca5a5; }
+    .pill.accent { border-color: rgba(59,130,246,.45); background: rgba(59,130,246,.16); color: #93c5fd; }
 
     .card {
       background: var(--surface);
@@ -212,6 +213,120 @@
       max-height: 90vh;
       overflow-y: auto;
       padding: 20px;
+    }
+    .modal.modal-lg { max-width: 880px; }
+    /* Fullscreen in-page VNC viewer overlay */
+    .viewer-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 90;
+      background: #0b0e14;
+      display: flex;
+      flex-direction: column;
+    }
+    .viewer-overlay iframe {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      flex: 1;
+      background: #0b0e14;
+    }
+    .tel-filters {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      margin-bottom: 12px;
+    }
+    .tel-filters select { width: auto; min-width: 128px; }
+    .tel-filters input { flex: 1; min-width: 200px; }
+    .tel-msg-preview {
+      max-width: 340px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .tel-section-label {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 12px 0 6px;
+      font-weight: 500;
+    }
+    .tel-meta-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .tel-meta-item {
+      background: #0d121b;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 7px 10px;
+      font-size: 12px;
+      word-break: break-all;
+    }
+    .tel-meta-item .k { color: var(--muted); font-size: 11px; margin-bottom: 2px; }
+    .zstd-bar {
+      background: linear-gradient(135deg, rgba(18,23,34,.96), rgba(20,30,48,.94));
+      border: 1px solid rgba(59,130,246,.32);
+      border-radius: 11px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+    }
+    .zstd-bar-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .zstd-bar-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #dbeafe;
+    }
+    .zstd-bar-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(195px, 1fr));
+      gap: 8px;
+    }
+    .zstd-kv {
+      background: rgba(11,14,20,.72);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+    }
+    .zstd-kv .k { font-size: 11px; color: var(--muted); margin-bottom: 3px; }
+    .zstd-kv .v { font-size: 13px; font-weight: 600; word-break: break-all; }
+    .zstd-kv .sub { font-size: 11px; color: var(--muted); margin-top: 2px; word-break: break-all; }
+    .tel-subtabs {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 12px;
+      flex-wrap: wrap;
+    }
+    .tel-subtab {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 7px 14px;
+      font-size: 13px;
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .tel-subtab.active {
+      background: rgba(59,130,246,.16);
+      border-color: rgba(59,130,246,.45);
+      color: #fff;
+      font-weight: 600;
     }
     .modal h3 { margin-bottom: 14px; font-size: 16px; }
     .modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
@@ -305,9 +420,10 @@
       </div>
       <button class="nav-item active" data-tab="profiles">🌐 浏览器环境</button>
       <button class="nav-item admin-only hidden" data-tab="projects">📁 分组管理</button>
-      <button class="nav-item admin-only hidden" data-tab="proxies">🔌 代理池</button>
+      <button id="navProxies" class="nav-item hidden" data-tab="proxies">🔌 代理池</button>
       <button class="nav-item admin-only hidden" data-tab="users">👥 子用户与权限</button>
       <button class="nav-item admin-only hidden" data-tab="audit">📜 安全审计</button>
+      <button class="nav-item admin-only hidden" data-tab="telemetry">📡 客户端遥测</button>
       <button class="nav-item admin-only hidden" data-tab="updates">🔄 版本与热更新</button>
       <div class="sidebar-foot">
         <div>当前用户：<strong id="meName"></strong> <span id="meRole" class="pill"></span></div>
@@ -425,6 +541,189 @@
         </div>
       </section>
 
+      <!-- Telemetry Tab (Admin) -->
+      <section id="tab-telemetry" class="hidden">
+        <div class="header-row">
+          <div>
+            <h2>客户端遥测</h2>
+            <span class="muted" style="font-size:12px;">内部未脱敏桌面端崩溃 / 启动错误 / 全量运行日志遥测，支持双向 Zstd 字典训练压缩与多维检索。</span>
+          </div>
+          <div class="actions">
+            <button type="button" id="btnRefreshTelemetry">刷新</button>
+            <button type="button" id="btnClearTelemetry" class="danger">清空遥测事件</button>
+          </div>
+        </div>
+
+        <!-- Bidirectional Zstd Dictionary Compression Strip -->
+        <div id="telCompressionBar" class="zstd-bar">
+          <div class="zstd-bar-head">
+            <div class="zstd-bar-title">
+              <span>🗜️ 双向 Zstd 字典压缩统计</span>
+              <span id="zstdTrainerBadge" class="pill accent">训练器: 待训练</span>
+            </div>
+            <span id="zstdSummaryHint" class="muted mono" style="font-size:11px;">尚未加载压缩统计</span>
+          </div>
+          <div class="zstd-bar-grid">
+            <div class="zstd-kv">
+              <div class="k">服务端下行字典 (TX Dict)</div>
+              <div class="v mono" id="zstdTxDict">未训练</div>
+              <div class="sub mono" id="zstdTxDictSub">SHA-256: -</div>
+            </div>
+            <div class="zstd-kv">
+              <div class="k">客户端上行字典 (RX Dict)</div>
+              <div class="v mono" id="zstdRxDict">等待上报</div>
+              <div class="sub mono" id="zstdRxDictSub">缓存: 0 份</div>
+            </div>
+            <div class="zstd-kv">
+              <div class="k">传输压缩比 (原始 → 压缩)</div>
+              <div class="v mono" id="zstdBytesSummary">0 B → 0 B</div>
+              <div class="sub mono" id="zstdSavedPct">节省 0.0%</div>
+            </div>
+            <div class="zstd-kv">
+              <div class="k">字典命中次数 (TX / RX)</div>
+              <div class="v mono" id="zstdDictHits">0 / 0</div>
+              <div class="sub mono" id="zstdHitsSub">普通 Zstd: 0 / 0 · 原始: 0 / 0</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Telemetry Sub-View Switcher -->
+        <div class="tel-subtabs" role="tablist" aria-label="遥测子视图">
+          <button type="button" id="btnTelSubEvents" class="tel-subtab active" role="tab" aria-selected="true" data-tel-subview="events">
+            <span>异常与启动事件</span>
+            <span id="telSubEventsCount" class="pill">0</span>
+          </button>
+          <button type="button" id="btnTelSubLogs" class="tel-subtab" role="tab" aria-selected="false" data-tel-subview="logs">
+            <span>客户端运行日志</span>
+            <span id="telSubLogsCount" class="pill">0</span>
+          </button>
+        </div>
+
+        <!-- Sub-view 1: Exception & Startup Events -->
+        <div id="telViewEvents">
+          <div class="stat-grid">
+            <div class="stat-box">
+              <div class="stat-label">总上报</div>
+              <div class="stat-val mono" id="telStatTotal">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">24h 错误</div>
+              <div class="stat-val mono" id="telStatErrors24h" style="color:#fca5a5;">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">上报机器数</div>
+              <div class="stat-val mono" id="telStatHosts">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">分类统计</div>
+              <div class="stat-val" id="telStatCategories" style="font-size:12px;font-weight:500;">-</div>
+              <div class="muted" id="telStatEditions" style="font-size:11px;margin-top:4px;"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="tel-filters">
+              <select id="telFilterLevel" aria-label="级别筛选">
+                <option value="">全部级别</option>
+                <option value="fatal">fatal</option>
+                <option value="error">error</option>
+                <option value="warn">warn</option>
+                <option value="info">info</option>
+                <option value="debug">debug</option>
+              </select>
+              <select id="telFilterEdition" aria-label="版本通道筛选">
+                <option value="">全部版本</option>
+                <option value="admin">管理端 (admin)</option>
+                <option value="client">用户端 (client)</option>
+              </select>
+              <select id="telFilterCategory" aria-label="分类筛选">
+                <option value="">全部分类</option>
+              </select>
+              <input id="telFilterQuery" type="search" placeholder="搜索消息、堆栈、主机、用户、IP 或上下文关键词..." />
+              <button type="button" id="btnSearchTelemetry" class="primary">筛选</button>
+            </div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>级别</th>
+                    <th>版本</th>
+                    <th>主机 / 用户 / IP</th>
+                    <th>分类</th>
+                    <th>消息预览</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="telemetryBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-view 2: Client Runtime Logs -->
+        <div id="telViewLogs" class="hidden">
+          <div class="stat-grid">
+            <div class="stat-box">
+              <div class="stat-label">日志批次</div>
+              <div class="stat-val mono" id="telLogStatTotal">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">累计日志行数</div>
+              <div class="stat-val mono" id="telLogStatLines">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">上报机器数</div>
+              <div class="stat-val mono" id="telLogStatHosts">0</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">编码 / 来源分布</div>
+              <div class="stat-val" id="telLogStatCodecs" style="font-size:12px;font-weight:500;">-</div>
+              <div class="muted" id="telLogStatSources" style="font-size:11px;margin-top:4px;"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="tel-filters">
+              <select id="telLogFilterEdition" aria-label="日志版本通道筛选">
+                <option value="">全部版本</option>
+                <option value="admin">管理员端 (admin)</option>
+                <option value="client">用户端 (client)</option>
+              </select>
+              <select id="telLogFilterSource" aria-label="日志来源筛选">
+                <option value="">全部来源</option>
+                <option value="console">控制台 (console)</option>
+                <option value="files">全部日志文件</option>
+                <option value="app-log">应用日志 (app-log)</option>
+                <option value="netd">网络守护 (netd)</option>
+                <option value="bridge">桥接日志 (bridge)</option>
+                <option value="file">其他文件 (file)</option>
+              </select>
+              <input id="telLogFilterQuery" type="search" placeholder="搜索日志内容、文件名、主机、用户、IP 或版本号..." />
+              <button type="button" id="btnSearchTelemetryLogs" class="primary">筛选</button>
+              <button type="button" id="btnRefreshTelemetryLogs">刷新</button>
+              <button type="button" id="btnClearTelemetryLogs" class="danger">清空日志</button>
+            </div>
+            <div style="overflow-x:auto;">
+              <table>
+                <thead>
+                  <tr>
+                    <th>时间</th>
+                    <th>版本</th>
+                    <th>主机 / 用户 / IP</th>
+                    <th>来源 / 文件名</th>
+                    <th>行数</th>
+                    <th>压缩 (原始 → 压缩)</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="telemetryLogsBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
       <!-- Updates & Hot-Reload Tab (Admin) -->
       <section id="tab-updates" class="hidden">
         <div class="header-row">
@@ -495,6 +794,58 @@
 
         <div class="card">
           <div class="header-row" style="margin-bottom:10px;">
+            <h3 style="font-size:15px;">桌面 App 在线发版（管理端 / 用户端）</h3>
+            <span class="muted" style="font-size:12px;">上传新版本 .dmg 安装包或轻量 .tar.gz 补丁包后，两端桌面 App 启动即可自动检测并一键在线更新</span>
+          </div>
+          <div id="appReleasesSummary" class="stat-grid" style="margin-bottom:12px;">
+            <div class="stat-box">
+              <div class="stat-label">管理端 (Camoufox Studio)</div>
+              <div class="stat-val mono" id="relAdminVersion">未发布</div>
+              <div class="muted" style="font-size:11px;margin-top:4px;" id="relAdminMeta">-</div>
+            </div>
+            <div class="stat-box">
+              <div class="stat-label">用户端 (Camoufox Cloud)</div>
+              <div class="stat-val mono" id="relClientVersion">未发布</div>
+              <div class="muted" style="font-size:11px;margin-top:4px;" id="relClientMeta">-</div>
+            </div>
+          </div>
+          <div class="grid-2" style="gap:10px;margin-bottom:10px;">
+            <div class="field">
+              <label for="relEditionSelect">目标版本通道</label>
+              <select id="relEditionSelect">
+                <option value="client">用户端 (Camoufox Cloud)</option>
+                <option value="admin">管理端 (Camoufox Studio)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="relPlatformSelect">平台架构</label>
+              <select id="relPlatformSelect">
+                <option value="macos-arm64">macOS Apple Silicon (macos-arm64)</option>
+                <option value="macos-x64">macOS Intel (macos-x64)</option>
+                <option value="universal">通用 (universal)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="relVersionInput">新版本号（如 1.1.6）</label>
+              <input id="relVersionInput" type="text" placeholder="1.1.6" />
+            </div>
+            <div class="field">
+              <label for="relFileInput">选择安装包 (.dmg 或轻量 .tar.gz 补丁)</label>
+              <input id="relFileInput" type="file" accept=".dmg,.tar.gz,.tgz" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="relNotesInput">更新说明（展示在客户端更新横幅）</label>
+            <input id="relNotesInput" type="text" placeholder="修复已知问题，优化云端连接体验" />
+          </div>
+          <div class="actions" style="align-items:center;gap:12px;">
+            <button type="button" class="primary" id="btnPublishAppRelease">上传并发布桌面端更新</button>
+            <span id="relUploadProgress" class="muted" style="font-size:12px;"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="header-row" style="margin-bottom:10px;">
             <h3 style="font-size:15px;">备份快照与一键回滚</h3>
             <span class="muted" style="font-size:12px;">每次热更新前自动备份受管代码（保留最近 5 份，不动数据库与配置）</span>
           </div>
@@ -519,6 +870,11 @@
   <!-- Dynamic Modal Container -->
   <div id="modalRoot" class="modal-bg hidden"></div>
 
+  <!-- Fullscreen In-Page VNC Viewer Overlay (WKWebView & popup-blocker safe) -->
+  <div id="viewerOverlay" class="viewer-overlay hidden">
+    <iframe id="viewerFrame" style="width:100%;height:100%;border:0;" allow="clipboard-read; clipboard-write; fullscreen"></iframe>
+  </div>
+
   <script>
     (() => {
       'use strict';
@@ -528,7 +884,7 @@
         launch: '打开/操作浏览器',
         edit_profile: '编辑环境资料',
         edit_fingerprint: '修改设备指纹',
-        edit_proxy: '更换代理',
+        edit_proxy: '管理/更换代理',
         reveal_secrets: '查看账密/2FA',
         export_cookies: '导出 Cookie',
         create_profile: '新建环境',
@@ -550,6 +906,12 @@
         profiles: [],
         users: [],
         audit: [],
+        telemetryEvents: [],
+        telemetryStats: null,
+        telemetryLogs: [],
+        telemetryLogStats: null,
+        telemetryCompression: null,
+        telemetrySubView: 'events',
         updateStatus: null,
         gitCheck: null,
         tab: 'profiles'
@@ -588,12 +950,21 @@
         return state.projects.filter((p) => allowedIds.has(p.id));
       }
 
-      function canAccessProxies() {
+      function hasAnyPerm(perms) {
         if (state.isAdmin) return true;
+        const wanted = Array.isArray(perms) ? perms : [perms];
         const hasGrant = (list) => (list || []).some((g) =>
-          Array.isArray(g.perms) && (g.perms.includes('edit_proxy') || g.perms.includes('create_profile'))
+          Array.isArray(g.perms) && wanted.some((p) => g.perms.includes(p))
         );
         return hasGrant(state.projectGrants) || hasGrant(state.profileGrants);
+      }
+
+      function canManageProxies() {
+        return hasAnyPerm(['edit_proxy']);
+      }
+
+      function canAccessProxies() {
+        return hasAnyPerm(['edit_proxy', 'create_profile']);
       }
 
       function showAlert(msg) {
@@ -615,6 +986,93 @@
         }, 6000);
       }
 
+      async function copyTextToClipboard(text) {
+        const value = String(text ?? '');
+        if (!value) return false;
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          try {
+            await navigator.clipboard.writeText(value);
+            return true;
+          } catch {
+            // Fall through to execCommand fallback for WKWebView / iframe contexts
+          }
+        }
+        const ta = document.createElement('textarea');
+        ta.value = value;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.top = '-9999px';
+        ta.style.left = '-9999px';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        try {
+          ta.focus();
+          ta.select();
+          ta.setSelectionRange(0, value.length);
+          return document.execCommand('copy') === true;
+        } catch {
+          return false;
+        } finally {
+          ta.remove();
+        }
+      }
+
+      function resolveCloudBasePath() {
+        const p = String(location.pathname || '/');
+        if (p === '/cloud-proxy' || p.startsWith('/cloud-proxy/')) return '/cloud-proxy';
+        return '';
+      }
+
+      function normalizeViewerUrl(rawUrl) {
+        const s = String(rawUrl || '').trim();
+        if (!s) return '';
+        const base = resolveCloudBasePath();
+        if (base && s.startsWith('/') && !s.startsWith(base + '/')) return base + s;
+        return s;
+      }
+
+      let viewerOverlayOpen = false;
+
+      function openViewerOverlay(viewerUrl, profileName) {
+        const safeUrl = normalizeViewerUrl(viewerUrl);
+        if (!safeUrl) return false;
+        const overlayEl = document.getElementById('viewerOverlay');
+        const frameEl = document.getElementById('viewerFrame');
+        if (!overlayEl || !frameEl) return false;
+        closeModal();
+        frameEl.title = profileName ? `${profileName} — Camoufox 云端浏览器` : 'Camoufox 云端浏览器';
+        frameEl.src = safeUrl;
+        overlayEl.classList.remove('hidden');
+        viewerOverlayOpen = true;
+        try { frameEl.focus(); } catch {}
+        return true;
+      }
+
+      function closeViewerOverlay({ refresh = true } = {}) {
+        const overlayEl = document.getElementById('viewerOverlay');
+        const frameEl = document.getElementById('viewerFrame');
+        const wasOpen = viewerOverlayOpen || (overlayEl && !overlayEl.classList.contains('hidden'));
+        viewerOverlayOpen = false;
+        if (frameEl && frameEl.getAttribute('src') && frameEl.src !== 'about:blank') {
+          frameEl.src = 'about:blank';
+        }
+        if (overlayEl) {
+          overlayEl.classList.add('hidden');
+        }
+        if (wasOpen) {
+          if (refresh && state.me) {
+            loadProfilesOnly().catch(() => {});
+          }
+          try { window.focus(); } catch {}
+        }
+      }
+
+      window.addEventListener('message', (ev) => {
+        if (ev.origin === location.origin && ev.data?.type === 'cfx-viewer-close') {
+          closeViewerOverlay();
+        }
+      });
+
       function showNotice(msg, opts = null) {
         const el = document.getElementById('globalNotice');
         el.replaceChildren();
@@ -633,9 +1091,18 @@
         if (opts && opts.link && typeof opts.link.href === 'string' && opts.link.href.startsWith('/')) {
           const a = document.createElement('a');
           a.className = 'notice-link';
-          a.href = opts.link.href;
-          a.target = '_blank';
-          a.rel = 'noopener noreferrer';
+          const isViewerLink = opts.link.href.includes('viewer.html');
+          const resolvedHref = isViewerLink ? normalizeViewerUrl(opts.link.href) : opts.link.href;
+          a.href = resolvedHref;
+          if (isViewerLink) {
+            a.addEventListener('click', (ev) => {
+              ev.preventDefault();
+              openViewerOverlay(resolvedHref, opts.link.label || '');
+            });
+          } else {
+            a.target = '_blank';
+            a.rel = 'noopener noreferrer';
+          }
           a.textContent = String(opts.link.label || '打开链接');
           body.appendChild(a);
         }
@@ -667,17 +1134,17 @@
             copyParts.push(`密码: ${creds.password}`);
           }
 
-          if (copyParts.length && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          if (copyParts.length) {
             const copyBtn = document.createElement('button');
             copyBtn.type = 'button';
             copyBtn.className = 'sm';
             copyBtn.textContent = '复制凭证';
             copyBtn.addEventListener('click', async () => {
-              try {
-                await navigator.clipboard.writeText(copyParts.join('\n'));
+              const ok = await copyTextToClipboard(copyParts.join('\n'));
+              if (ok) {
                 copyBtn.textContent = '已复制';
                 setTimeout(() => { copyBtn.textContent = '复制凭证'; }, 2000);
-              } catch {
+              } else {
                 showAlert('复制失败，请手动选中复制');
               }
             });
@@ -742,9 +1209,15 @@
         document.querySelectorAll('.nav-item').forEach((b) => {
           b.classList.toggle('active', b.dataset.tab === tab);
         });
-        ['profiles', 'projects', 'proxies', 'users', 'audit', 'updates'].forEach((t) => {
+        ['profiles', 'projects', 'proxies', 'users', 'audit', 'telemetry', 'updates'].forEach((t) => {
           document.getElementById(`tab-${t}`).classList.toggle('hidden', t !== tab);
         });
+        if (tab === 'proxies' && canManageProxies()) {
+          renderProxies();
+        }
+        if (tab === 'telemetry' && state.isAdmin) {
+          refreshActiveTelemetryView().catch((e) => showAlert(e.message));
+        }
         if (tab === 'updates' && state.isAdmin) {
           loadUpdateStatus().catch((e) => showAlert(e.message));
         }
@@ -753,6 +1226,7 @@
       function showLogin() {
         stopProfilePolling();
         healthWaitCancelled = true;
+        closeViewerOverlay({ refresh: false });
         closeModal();
         showNotice('');
         state.me = null;
@@ -761,6 +1235,12 @@
         state.profileGrants = [];
         state.updateStatus = null;
         state.gitCheck = null;
+        state.telemetryEvents = [];
+        state.telemetryStats = null;
+        state.telemetryLogs = [];
+        state.telemetryLogStats = null;
+        state.telemetryCompression = null;
+        setTelemetrySubView('events', { load: false });
         launchingIds.clear();
         document.getElementById('appView').classList.add('hidden');
         document.getElementById('loginView').classList.remove('hidden');
@@ -774,17 +1254,30 @@
         document.querySelectorAll('.admin-only').forEach((el) => {
           el.classList.toggle('hidden', !state.isAdmin);
         });
+        const navProxies = document.getElementById('navProxies');
+        if (navProxies) {
+          navProxies.classList.toggle('hidden', !canManageProxies());
+        }
         document.getElementById('btnNewProfile').classList.toggle('hidden', !canCreateProfile());
-        if (!state.isAdmin && state.tab !== 'profiles') {
+        const canStayOnTab = state.isAdmin || state.tab === 'profiles' || (state.tab === 'proxies' && canManageProxies());
+        if (!canStayOnTab) {
           setActiveTab('profiles');
         }
         startProfilePolling();
       }
 
-      function openModal(html) {
+      let activeModalOnClose = null;
+
+      function openModal(html, { wide = false, onClose = null } = {}) {
+        if (typeof activeModalOnClose === 'function') {
+          const prevOnClose = activeModalOnClose;
+          activeModalOnClose = null;
+          try { prevOnClose(); } catch {}
+        }
         const root = document.getElementById('modalRoot');
-        root.innerHTML = `<div class="modal">${html}</div>`;
+        root.innerHTML = `<div class="modal${wide ? ' modal-lg' : ''}">${html}</div>`;
         root.classList.remove('hidden');
+        activeModalOnClose = typeof onClose === 'function' ? onClose : null;
         root.onclick = (e) => { if (e.target === root) closeModal(); };
       }
 
@@ -792,6 +1285,57 @@
         const root = document.getElementById('modalRoot');
         root.classList.add('hidden');
         root.replaceChildren();
+        if (typeof activeModalOnClose === 'function') {
+          const cb = activeModalOnClose;
+          activeModalOnClose = null;
+          try { cb(); } catch {}
+        }
+      }
+
+      function showConfirmModal({
+        title = '确认操作',
+        message = '',
+        confirmText = '确认',
+        cancelText = '取消',
+        danger = false
+      } = {}) {
+        return new Promise((resolve) => {
+          let settled = false;
+          const finish = (accepted) => {
+            if (settled) return;
+            settled = true;
+            activeModalOnClose = null;
+            closeModal();
+            resolve(Boolean(accepted));
+          };
+
+          const msgHtml = esc(message).replace(/\n/g, '<br />');
+          openModal(`
+            <h3>${esc(title)}</h3>
+            <div class="${danger ? 'err-box' : 'warn-box'}" style="margin-bottom:0;line-height:1.6;">${msgHtml}</div>
+            <div class="modal-foot">
+              <button type="button" id="mConfirmCancel">${esc(cancelText)}</button>
+              <button type="button" id="mConfirmOk" class="${danger ? 'danger' : 'primary'}">${esc(confirmText)}</button>
+            </div>
+          `, {
+            onClose: () => {
+              if (!settled) {
+                settled = true;
+                resolve(false);
+              }
+            }
+          });
+
+          const cancelBtn = document.getElementById('mConfirmCancel');
+          const okBtn = document.getElementById('mConfirmOk');
+          if (cancelBtn) cancelBtn.onclick = () => finish(false);
+          if (okBtn) okBtn.onclick = () => finish(true);
+          if (danger && cancelBtn) {
+            cancelBtn.focus();
+          } else if (okBtn) {
+            okBtn.focus();
+          }
+        });
       }
 
       async function loadProfilesOnly() {
@@ -812,6 +1356,529 @@
         const a = await api('/api/admin/audit?limit=150');
         state.audit = a.logs || [];
         renderAudit();
+      }
+
+      async function loadTelemetryCompression() {
+        if (!state.me || !state.isAdmin) return;
+        const res = await api('/api/admin/telemetry/compression');
+        state.telemetryCompression = res || null;
+        if (res?.logs) {
+          state.telemetryLogStats = res.logs;
+        }
+        renderTelemetryCompression();
+      }
+
+      async function loadTelemetry() {
+        if (!state.me || !state.isAdmin) return;
+        const qs = new URLSearchParams({ limit: '150' });
+        const level = document.getElementById('telFilterLevel')?.value || '';
+        const edition = document.getElementById('telFilterEdition')?.value || '';
+        const category = document.getElementById('telFilterCategory')?.value || '';
+        const q = (document.getElementById('telFilterQuery')?.value || '').trim();
+        if (level) qs.set('level', level);
+        if (edition) qs.set('edition', edition);
+        if (category) qs.set('category', category);
+        if (q) qs.set('q', q);
+        const [res, comp] = await Promise.all([
+          api(`/api/admin/telemetry/events?${qs.toString()}`),
+          api('/api/admin/telemetry/compression').catch(() => null)
+        ]);
+        state.telemetryEvents = Array.isArray(res.events) ? res.events : [];
+        state.telemetryStats = res.stats || null;
+        if (comp) {
+          state.telemetryCompression = comp;
+          if (comp.logs) state.telemetryLogStats = comp.logs;
+        }
+        renderTelemetryCompression();
+        renderTelemetry();
+      }
+
+      async function loadTelemetryLogs() {
+        if (!state.me || !state.isAdmin) return;
+        const qs = new URLSearchParams({ limit: '150' });
+        const edition = document.getElementById('telLogFilterEdition')?.value || '';
+        const source = document.getElementById('telLogFilterSource')?.value || '';
+        const search = (document.getElementById('telLogFilterQuery')?.value || '').trim();
+        if (edition) qs.set('edition', edition);
+        if (source) qs.set('source', source);
+        if (search) qs.set('search', search);
+        const [res, comp] = await Promise.all([
+          api(`/api/admin/telemetry/logs?${qs.toString()}`),
+          api('/api/admin/telemetry/compression').catch(() => null)
+        ]);
+        state.telemetryLogs = Array.isArray(res.logs) ? res.logs : [];
+        state.telemetryLogStats = res.stats || comp?.logs || null;
+        if (comp) {
+          state.telemetryCompression = comp;
+        } else if (res.compression) {
+          state.telemetryCompression = { ok: true, server: res.compression, logs: res.stats || null };
+        }
+        renderTelemetryCompression();
+        renderTelemetryLogs();
+      }
+
+      async function refreshActiveTelemetryView() {
+        if (state.telemetrySubView === 'logs') {
+          await loadTelemetryLogs();
+        } else {
+          await loadTelemetry();
+        }
+      }
+
+      function setTelemetrySubView(view, { load = true } = {}) {
+        const nextView = view === 'logs' ? 'logs' : 'events';
+        state.telemetrySubView = nextView;
+        const eventsBtn = document.getElementById('btnTelSubEvents');
+        const logsBtn = document.getElementById('btnTelSubLogs');
+        const eventsPanel = document.getElementById('telViewEvents');
+        const logsPanel = document.getElementById('telViewLogs');
+        const clearEventsBtn = document.getElementById('btnClearTelemetry');
+        if (eventsBtn) {
+          eventsBtn.classList.toggle('active', nextView === 'events');
+          eventsBtn.setAttribute('aria-selected', nextView === 'events' ? 'true' : 'false');
+        }
+        if (logsBtn) {
+          logsBtn.classList.toggle('active', nextView === 'logs');
+          logsBtn.setAttribute('aria-selected', nextView === 'logs' ? 'true' : 'false');
+        }
+        if (eventsPanel) eventsPanel.classList.toggle('hidden', nextView !== 'events');
+        if (logsPanel) logsPanel.classList.toggle('hidden', nextView !== 'logs');
+        if (clearEventsBtn) clearEventsBtn.classList.toggle('hidden', nextView !== 'events');
+        if (load && state.me && state.isAdmin) {
+          refreshActiveTelemetryView().catch((e) => showAlert(e.message));
+        }
+      }
+
+      async function clearTelemetry() {
+        const confirmed = await showConfirmModal({
+          title: '清空客户端遥测事件',
+          message: '确认清空全部客户端遥测事件记录？此操作不可撤销。',
+          confirmText: '确认清空',
+          danger: true
+        });
+        if (!confirmed) return;
+        try {
+          const res = await api('/api/admin/telemetry/events', { method: 'DELETE' });
+          showNotice(`已清空 ${res.deleted || 0} 条客户端遥测事件记录。`);
+          await loadTelemetry();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function clearTelemetryLogs() {
+        const confirmed = await showConfirmModal({
+          title: '清空客户端运行日志',
+          message: '确认清空全部已上传的客户端运行日志（telemetry_logs）？此操作不可撤销。',
+          confirmText: '确认清空日志',
+          danger: true
+        });
+        if (!confirmed) return;
+        try {
+          const res = await api('/api/admin/telemetry/logs', { method: 'DELETE' });
+          showNotice(`已清空 ${res.deleted || 0} 条客户端运行日志记录。`);
+          await loadTelemetryLogs();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      function calcSavedPct(rawBytes, compressedBytes) {
+        const raw = Number(rawBytes) || 0;
+        const comp = Number(compressedBytes) || 0;
+        if (raw <= 0) return 0;
+        return Math.max(0, ((raw - comp) / raw) * 100);
+      }
+
+      function telemetryCodecPill(codec) {
+        const c = String(codec || 'identity').toLowerCase();
+        if (c === 'zstd-dict') return '<span class="pill accent">zstd-dict</span>';
+        if (c === 'zstd') return '<span class="pill ok">zstd</span>';
+        return `<span class="pill">${esc(c)}</span>`;
+      }
+
+      function renderTelemetryCompression() {
+        const data = state.telemetryCompression;
+        const srv = data?.server || null;
+        const logs = data?.logs || state.telemetryLogStats || null;
+
+        const trainerBadge = document.getElementById('zstdTrainerBadge');
+        const summaryHint = document.getElementById('zstdSummaryHint');
+        const txDictEl = document.getElementById('zstdTxDict');
+        const txDictSub = document.getElementById('zstdTxDictSub');
+        const rxDictEl = document.getElementById('zstdRxDict');
+        const rxDictSub = document.getElementById('zstdRxDictSub');
+        const bytesEl = document.getElementById('zstdBytesSummary');
+        const savedEl = document.getElementById('zstdSavedPct');
+        const hitsEl = document.getElementById('zstdDictHits');
+        const hitsSub = document.getElementById('zstdHitsSub');
+        const logsCountBadge = document.getElementById('telSubLogsCount');
+        if (logsCountBadge && logs) {
+          logsCountBadge.textContent = String(logs.total ?? state.telemetryLogs.length ?? 0);
+        }
+
+        if (!srv && !logs) {
+          if (trainerBadge) trainerBadge.textContent = '训练器: 待加载';
+          if (summaryHint) summaryHint.textContent = '尚未加载压缩统计';
+          return;
+        }
+
+        const trainerMode = srv?.txTrainer || (srv?.txTrainCount > 0 ? 'xfrpc-auto-dict' : '预热中 (xfrpc-auto-dict)');
+        if (trainerBadge) {
+          trainerBadge.textContent = `训练器: ${trainerMode}`;
+        }
+
+        const txGen = Number(srv?.txDictGen || 0);
+        const txSha = srv?.txDictSha256 ? String(srv.txDictSha256).slice(0, 12) : '-';
+        const txBytes = Number(srv?.txDictBytes || 0);
+        if (txDictEl) {
+          txDictEl.textContent = txGen > 0 ? `gen #${txGen} · ${txSha}` : '未训练 (预热中)';
+        }
+        if (txDictSub) {
+          txDictSub.textContent = txGen > 0
+            ? `大小 ${formatBytes(txBytes)} · 训练 ${srv?.txTrainCount || 0} 次 · 样本 ${formatBytes(srv?.txSampleBytes || 0)}`
+            : `已采集样本 ${formatBytes(srv?.txSampleBytes || 0)} (环形缓冲 ${formatBytes(srv?.txRingBytes || 0)})`;
+        }
+
+        const rxGen = Number(srv?.rxActiveDictGen || 0);
+        const rxSha = srv?.rxActiveDictSha256 ? String(srv.rxActiveDictSha256).slice(0, 12) : '-';
+        const rxCount = Number(srv?.rxDictCount || 0);
+        if (rxDictEl) {
+          rxDictEl.textContent = srv?.rxActiveDictSha256 ? `gen #${rxGen || 1} · ${rxSha}` : (rxCount > 0 ? `已缓存 ${rxCount} 份` : '等待客户端上传');
+        }
+        if (rxDictSub) {
+          rxDictSub.textContent = `RX 缓存 ${rxCount} 份 · 未命中(428) ${srv?.rxDictMisses || 0} 次`;
+        }
+
+        const srvRaw = Number(srv?.totalRawBytes || 0);
+        const srvComp = Number(srv?.totalCompressedBytes || 0);
+        const logRaw = Number(logs?.totalRawBytes || 0);
+        const logComp = Number(logs?.totalCompressedBytes || 0);
+        const primaryRaw = srvRaw > 0 ? srvRaw : logRaw;
+        const primaryComp = srvRaw > 0 ? srvComp : logComp;
+        const primarySaved = Math.max(0, primaryRaw - primaryComp);
+        const primaryPct = calcSavedPct(primaryRaw, primaryComp).toFixed(1);
+
+        if (bytesEl) {
+          bytesEl.textContent = `${formatBytes(primaryRaw)} → ${formatBytes(primaryComp)}`;
+        }
+        if (savedEl) {
+          const extraLogPart = (srvRaw > 0 && logRaw > 0)
+            ? ` · 日志库累计省 ${calcSavedPct(logRaw, logComp).toFixed(1)}% (${formatBytes(logRaw)} → ${formatBytes(logComp)})`
+            : (srvRaw === 0 && logRaw > 0 ? ' (日志库累计)' : '');
+          savedEl.textContent = `节省 ${primaryPct}% (${formatBytes(primarySaved)})${extraLogPart}`;
+        }
+
+        const txHits = Number(srv?.txDictHits || 0);
+        const rxHits = Number(srv?.rxDictHits || 0);
+        if (hitsEl) {
+          hitsEl.textContent = `TX ${txHits} / RX ${rxHits}`;
+        }
+        if (hitsSub) {
+          hitsSub.textContent = `普通 Zstd: ${srv?.txPlainHits || 0}/${srv?.rxPlainHits || 0} · 明文: ${srv?.txIdentityHits || 0}/${srv?.rxIdentityHits || 0}`;
+        }
+        if (summaryHint) {
+          const rxOnlyPct = calcSavedPct(srv?.rxRawBytes || 0, srv?.rxCompressedBytes || 0).toFixed(1);
+          const txOnlyPct = calcSavedPct(srv?.txRawBytes || 0, srv?.txCompressedBytes || 0).toFixed(1);
+          summaryHint.textContent = `本进程 RX ${formatBytes(srv?.rxRawBytes || 0)}→${formatBytes(srv?.rxCompressedBytes || 0)} (-${rxOnlyPct}%) · TX ${formatBytes(srv?.txRawBytes || 0)}→${formatBytes(srv?.txCompressedBytes || 0)} (-${txOnlyPct}%)`;
+        }
+      }
+
+      function telemetryLevelPill(level) {
+        const lv = String(level || 'error').toLowerCase();
+        if (lv === 'fatal' || lv === 'error') return `<span class="pill danger">${esc(lv)}</span>`;
+        if (lv === 'warn' || lv === 'warning') return `<span class="pill warn">${esc(lv)}</span>`;
+        if (lv === 'info') return `<span class="pill ok">${esc(lv)}</span>`;
+        return `<span class="pill">${esc(lv)}</span>`;
+      }
+
+      function renderTelemetry() {
+        const stats = state.telemetryStats || {};
+        const evTotal = stats.total ?? state.telemetryEvents.length ?? 0;
+        document.getElementById('telStatTotal').textContent = String(evTotal);
+        const evCountBadge = document.getElementById('telSubEventsCount');
+        if (evCountBadge) evCountBadge.textContent = String(evTotal);
+        document.getElementById('telStatErrors24h').textContent = String(stats.errors24h ?? 0);
+        document.getElementById('telStatHosts').textContent = String(stats.hostsCount ?? 0);
+
+        const byCategory = stats.byCategory || {};
+        const catEntries = Object.entries(byCategory);
+        document.getElementById('telStatCategories').textContent = catEntries.length
+          ? catEntries.slice(0, 6).map(([k, v]) => `${k}: ${v}`).join(' · ')
+          : '暂无分类数据';
+
+        const byEdition = stats.byEdition || {};
+        const edEntries = Object.entries(byEdition);
+        document.getElementById('telStatEditions').textContent = edEntries.length
+          ? `版本分布：${edEntries.map(([k, v]) => `${k} (${v})`).join(' / ')}`
+          : '';
+
+        const catSel = document.getElementById('telFilterCategory');
+        if (catSel) {
+          const curCat = catSel.value;
+          const catNames = new Set(catEntries.map(([k]) => k));
+          if (curCat) catNames.add(curCat);
+          catSel.innerHTML = '<option value="">全部分类</option>' +
+            [...catNames].sort().map((c) => `<option value="${esc(c)}">${esc(c)}${byCategory[c] ? ` (${byCategory[c]})` : ''}</option>`).join('');
+          catSel.value = curCat;
+        }
+
+        const tbody = document.getElementById('telemetryBody');
+        if (!state.telemetryEvents.length) {
+          tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:22px;">暂无匹配的客户端遥测记录</td></tr>';
+          return;
+        }
+        tbody.innerHTML = state.telemetryEvents.map((ev) => {
+          const timeText = String(ev.created_at || '').replace('T', ' ').slice(0, 19);
+          const editionLabel = ev.edition || '-';
+          const verLabel = ev.app_version ? `v${String(ev.app_version).replace(/^v/i, '')}` : '';
+          const hostLine = [ev.hostname, ev.username].filter(Boolean).join(' / ') || '-';
+          const subHost = [ev.ip, ev.platform && ev.arch ? `${ev.platform}/${ev.arch}` : (ev.platform || '')].filter(Boolean).join(' · ');
+          const msgPreview = String(ev.message || '').replace(/\s+/g, ' ').trim() || '(无消息)';
+          return `<tr>
+            <td class="mono muted" style="white-space:nowrap;">${esc(timeText)}</td>
+            <td>${telemetryLevelPill(ev.level)}</td>
+            <td class="mono" style="white-space:nowrap;">
+              <span class="pill">${esc(editionLabel)}</span>
+              ${verLabel ? `<div class="muted" style="font-size:11px;margin-top:2px;">${esc(verLabel)}</div>` : ''}
+            </td>
+            <td class="mono">
+              <div>${esc(hostLine)}</div>
+              ${subHost ? `<div class="muted" style="font-size:11px;">${esc(subHost)}</div>` : ''}
+            </td>
+            <td><span class="pill">${esc(ev.category || '-')}</span></td>
+            <td><div class="mono tel-msg-preview" title="${esc(ev.message || '')}">${esc(msgPreview)}</div></td>
+            <td><button type="button" class="sm" data-action="view-telemetry" data-id="${esc(ev.id)}">查看详情</button></td>
+          </tr>`;
+        }).join('');
+      }
+
+      function openTelemetryModal(id) {
+        const ev = state.telemetryEvents.find((x) => x.id === id);
+        if (!ev) return;
+        const fullJson = JSON.stringify(ev, null, 2);
+        const contextText = ev.context !== null && ev.context !== undefined
+          ? (typeof ev.context === 'string' ? ev.context : JSON.stringify(ev.context, null, 2))
+          : 'null';
+        const sysInfo = [ev.platform, ev.arch, ev.os_release].filter(Boolean).join(' / ') || '-';
+        openModal(`
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
+            <h3 style="margin-bottom:0;">遥测事件详情（完整未脱敏）</h3>
+            <div>${telemetryLevelPill(ev.level)} <span class="pill">${esc(ev.category || '-')}</span></div>
+          </div>
+          <div class="tel-meta-grid">
+            <div class="tel-meta-item"><div class="k">事件 ID</div><div class="mono">${esc(ev.id)}</div></div>
+            <div class="tel-meta-item"><div class="k">入库时间 (UTC)</div><div class="mono">${esc(ev.created_at || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">客户端时间</div><div class="mono">${esc(ev.client_ts || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">版本通道 / 版本号</div><div class="mono">${esc(ev.edition || '-')} / ${esc(ev.app_version || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">主机名 / 用户名</div><div class="mono">${esc(ev.hostname || '-')} / ${esc(ev.username || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">Machine ID</div><div class="mono">${esc(ev.machine_id || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">来源 IP</div><div class="mono">${esc(ev.ip || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">操作系统</div><div class="mono">${esc(sysInfo)}</div></div>
+          </div>
+          <div class="tel-section-label">完整消息 (Message)</div>
+          <pre class="code-box" style="max-height:180px;overflow-y:auto;">${esc(ev.message || '(无消息)')}</pre>
+          <div class="tel-section-label">堆栈跟踪 (Stack Trace)</div>
+          <pre class="code-box" style="max-height:240px;overflow-y:auto;">${esc(ev.stack || '(无堆栈信息)')}</pre>
+          <div class="tel-section-label">完整上下文 JSON (Context)</div>
+          <pre class="code-box" style="max-height:260px;overflow-y:auto;">${esc(contextText)}</pre>
+          <div class="modal-foot">
+            <button type="button" id="btnCopyTelemetryJson" class="primary">复制完整 JSON</button>
+            <button type="button" data-action="close-modal">关闭</button>
+          </div>
+        `, { wide: true });
+
+        document.getElementById('btnCopyTelemetryJson').onclick = async () => {
+          const btn = document.getElementById('btnCopyTelemetryJson');
+          const ok = await copyTextToClipboard(fullJson);
+          if (ok) {
+            btn.textContent = '已复制完整 JSON';
+            setTimeout(() => { if (btn) btn.textContent = '复制完整 JSON'; }, 2000);
+          } else {
+            showAlert('复制失败，请手动选中复制');
+          }
+        };
+      }
+
+      function renderTelemetryLogs() {
+        const stats = state.telemetryLogStats || {};
+        const totalLogs = stats.total ?? state.telemetryLogs.length ?? 0;
+        const totalEl = document.getElementById('telLogStatTotal');
+        const linesEl = document.getElementById('telLogStatLines');
+        const hostsEl = document.getElementById('telLogStatHosts');
+        const codecsEl = document.getElementById('telLogStatCodecs');
+        const sourcesEl = document.getElementById('telLogStatSources');
+        const countBadge = document.getElementById('telSubLogsCount');
+
+        if (totalEl) totalEl.textContent = String(totalLogs);
+        if (countBadge) countBadge.textContent = String(totalLogs);
+        if (linesEl) linesEl.textContent = String(stats.totalLines ?? 0);
+        if (hostsEl) hostsEl.textContent = String(stats.hostsCount ?? 0);
+
+        const byCodec = stats.byCodec || {};
+        const codecEntries = Object.entries(byCodec);
+        if (codecsEl) {
+          codecsEl.textContent = codecEntries.length
+            ? codecEntries.map(([k, v]) => `${k}: ${v}`).join(' · ')
+            : '暂无日志数据';
+        }
+        const bySource = stats.bySource || {};
+        const srcEntries = Object.entries(bySource);
+        const byEdition = stats.byEdition || {};
+        const edEntries = Object.entries(byEdition);
+        if (sourcesEl) {
+          const parts = [];
+          if (srcEntries.length) parts.push(`来源：${srcEntries.map(([k, v]) => `${k} (${v})`).join(' / ')}`);
+          if (edEntries.length) parts.push(`版本：${edEntries.map(([k, v]) => `${k} (${v})`).join(' / ')}`);
+          sourcesEl.textContent = parts.join(' · ');
+        }
+
+        const srcSel = document.getElementById('telLogFilterSource');
+        if (srcSel) {
+          const curSrc = srcSel.value;
+          const bySourceLower = {};
+          let fileTotal = 0;
+          for (const [k, v] of srcEntries) {
+            const lk = String(k || '').toLowerCase();
+            const cnt = Number(v || 0);
+            bySourceLower[lk] = (bySourceLower[lk] || 0) + cnt;
+            if (lk !== 'console') fileTotal += cnt;
+          }
+          const baseOptions = [
+            { value: '', label: '全部来源', count: 0 },
+            { value: 'console', label: '控制台 (console)', count: bySourceLower.console || 0 },
+            { value: 'files', label: '全部日志文件', count: fileTotal },
+            { value: 'app-log', label: '应用日志 (app-log)', count: bySourceLower['app-log'] || 0 },
+            { value: 'netd', label: '网络守护 (netd)', count: bySourceLower.netd || 0 },
+            { value: 'bridge', label: '桥接日志 (bridge)', count: bySourceLower.bridge || 0 },
+            { value: 'file', label: '其他文件 (file)', count: bySourceLower.file || 0 }
+          ];
+          const seenSrc = new Set(baseOptions.map((o) => o.value.toLowerCase()));
+          const extraSources = [];
+          for (const [k] of srcEntries) {
+            const clean = String(k || '').trim();
+            if (clean && !seenSrc.has(clean.toLowerCase())) {
+              seenSrc.add(clean.toLowerCase());
+              extraSources.push(clean);
+            }
+          }
+          if (curSrc && !seenSrc.has(curSrc.toLowerCase())) {
+            seenSrc.add(curSrc.toLowerCase());
+            extraSources.push(curSrc);
+          }
+          extraSources.sort();
+          srcSel.innerHTML = [
+            ...baseOptions.map((o) => `<option value="${esc(o.value)}">${esc(o.label)}${o.count > 0 ? ` (${o.count})` : ''}</option>`),
+            ...extraSources.map((s) => {
+              const cnt = bySource[s] ?? bySourceLower[s.toLowerCase()] ?? 0;
+              return `<option value="${esc(s)}">${esc(s)}${cnt > 0 ? ` (${cnt})` : ''}</option>`;
+            })
+          ].join('');
+          srcSel.value = curSrc;
+        }
+
+        const tbody = document.getElementById('telemetryLogsBody');
+        if (!tbody) return;
+        if (!state.telemetryLogs.length) {
+          tbody.innerHTML = '<tr><td colspan="7" class="muted" style="text-align:center;padding:22px;">暂无匹配的客户端运行日志</td></tr>';
+          return;
+        }
+        tbody.innerHTML = state.telemetryLogs.map((row) => {
+          const timeText = String(row.created_at || '').replace('T', ' ').slice(0, 19);
+          const editionLabel = row.edition || '-';
+          const verLabel = row.app_version ? `v${String(row.app_version).replace(/^v/i, '')}` : '';
+          const hostLine = [row.hostname, row.username].filter(Boolean).join(' / ') || '-';
+          const ipLine = row.ip || '';
+          const srcLabel = row.source || 'console';
+          const srcPillCls = String(srcLabel).toLowerCase() !== 'console' ? 'pill warn' : 'pill';
+          const rawBytes = Number(row.raw_bytes || 0);
+          const compBytes = Number(row.compressed_bytes || 0);
+          const savedPct = calcSavedPct(rawBytes, compBytes).toFixed(1);
+          const dictShort = row.dict_sha256 ? String(row.dict_sha256).slice(0, 8) : '';
+          return `<tr>
+            <td class="mono muted" style="white-space:nowrap;">${esc(timeText)}</td>
+            <td class="mono" style="white-space:nowrap;">
+              <span class="pill">${esc(editionLabel)}</span>
+              ${verLabel ? `<div class="muted" style="font-size:11px;margin-top:2px;">${esc(verLabel)}</div>` : ''}
+            </td>
+            <td class="mono">
+              <div>${esc(hostLine)}</div>
+              ${ipLine ? `<div class="muted" style="font-size:11px;">${esc(ipLine)}</div>` : ''}
+            </td>
+            <td class="mono">
+              <span class="${srcPillCls}">${esc(srcLabel)}</span>
+              ${row.filename ? `<div class="muted" style="font-size:11px;margin-top:2px;max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${esc(row.filename)}">${esc(row.filename)}</div>` : ''}
+            </td>
+            <td class="mono" style="white-space:nowrap;">${esc(String(row.line_count || 0))}</td>
+            <td class="mono" style="white-space:nowrap;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                ${telemetryCodecPill(row.codec)}
+                <span>${esc(formatBytes(rawBytes))} → ${esc(formatBytes(compBytes))}</span>
+              </div>
+              <div class="muted" style="font-size:11px;margin-top:2px;">省 ${esc(savedPct)}%${dictShort ? ` · dict:${esc(dictShort)}` : ''}</div>
+            </td>
+            <td><button type="button" class="sm" data-action="view-telemetry-log" data-id="${esc(row.id)}">查看日志</button></td>
+          </tr>`;
+        }).join('');
+      }
+
+      function openTelemetryLogModal(id) {
+        const row = state.telemetryLogs.find((x) => x.id === id);
+        if (!row) return;
+        const rawBytes = Number(row.raw_bytes || 0);
+        const compBytes = Number(row.compressed_bytes || 0);
+        const savedPct = calcSavedPct(rawBytes, compBytes).toFixed(1);
+        const logText = String(row.content ?? '');
+        const fullJson = JSON.stringify(row, null, 2);
+
+        openModal(`
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
+            <h3 style="margin-bottom:0;">客户端运行日志（完整未脱敏）</h3>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <span class="${String(row.source || 'console').toLowerCase() !== 'console' ? 'pill warn' : 'pill'}">${esc(row.source || 'console')}</span>
+              ${telemetryCodecPill(row.codec)}
+            </div>
+          </div>
+          <div class="tel-meta-grid">
+            <div class="tel-meta-item"><div class="k">日志 ID</div><div class="mono">${esc(row.id)}</div></div>
+            <div class="tel-meta-item"><div class="k">入库时间 (UTC)</div><div class="mono">${esc(row.created_at || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">版本通道 / 版本号</div><div class="mono">${esc(row.edition || '-')} / ${esc(row.app_version || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">主机名 / 用户名</div><div class="mono">${esc(row.hostname || '-')} / ${esc(row.username || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">Machine ID</div><div class="mono">${esc(row.machine_id || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">来源 IP</div><div class="mono">${esc(row.ip || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">来源 / 文件名</div><div class="mono">${esc(row.source || '-')} / ${esc(row.filename || '-')}</div></div>
+            <div class="tel-meta-item"><div class="k">行数 / 压缩比</div><div class="mono">${esc(String(row.line_count || 0))} 行 · ${esc(formatBytes(rawBytes))} → ${esc(formatBytes(compBytes))} (省 ${esc(savedPct)}%)</div></div>
+            ${row.dict_sha256 ? `<div class="tel-meta-item" style="grid-column:1 / -1;"><div class="k">字典 SHA-256</div><div class="mono">${esc(row.dict_sha256)}</div></div>` : ''}
+          </div>
+          <div class="tel-section-label">完整日志正文 (${esc(String(row.line_count || 0))} 行 · ${esc(formatBytes(rawBytes))})</div>
+          <pre class="code-box" style="max-height:440px;overflow:auto;">${esc(logText || '(空日志)')}</pre>
+          <div class="modal-foot">
+            <button type="button" id="btnCopyTelemetryLogText" class="primary">复制日志</button>
+            <button type="button" id="btnCopyTelemetryLogJson">复制 JSON</button>
+            <button type="button" data-action="close-modal">关闭</button>
+          </div>
+        `, { wide: true });
+
+        document.getElementById('btnCopyTelemetryLogText').onclick = async () => {
+          const btn = document.getElementById('btnCopyTelemetryLogText');
+          const ok = await copyTextToClipboard(logText);
+          if (ok) {
+            btn.textContent = '已复制日志';
+            setTimeout(() => { if (btn) btn.textContent = '复制日志'; }, 2000);
+          } else {
+            showAlert('复制失败，请手动选中复制');
+          }
+        };
+        document.getElementById('btnCopyTelemetryLogJson').onclick = async () => {
+          const btn = document.getElementById('btnCopyTelemetryLogJson');
+          const ok = await copyTextToClipboard(fullJson);
+          if (ok) {
+            btn.textContent = '已复制 JSON';
+            setTimeout(() => { if (btn) btn.textContent = '复制 JSON'; }, 2000);
+          } else {
+            showAlert('复制失败，请手动选中复制');
+          }
+        };
       }
 
       function formatDuration(sec) {
@@ -951,6 +2018,81 @@
               <td><button type="button" class="danger sm" data-action="rollback-backup" data-backup="${esc(b.name)}" ${updateOpInFlight ? 'disabled' : ''}>回滚到此版本</button></td>
             </tr>`).join('')
           : '<tr><td colspan="4" class="muted">暂无备份快照（首次热更新时自动生成）</td></tr>';
+
+        renderAppReleases();
+      }
+
+      function renderAppReleases() {
+        const editions = state.appReleases?.editions || {};
+        const renderOne = (key, verId, metaId) => {
+          const elVer = document.getElementById(verId);
+          const elMeta = document.getElementById(metaId);
+          if (!elVer || !elMeta) return;
+          const rel = editions[key];
+          if (!rel || !rel.version) {
+            elVer.textContent = '尚未发布';
+            elMeta.textContent = '上传 .dmg 或 .tar.gz 后即刻向客户端推送';
+            return;
+          }
+          elVer.textContent = `v${rel.version}`;
+          const assets = Object.values(rel.platforms || {});
+          const first = assets[0];
+          elMeta.textContent = first
+            ? `${first.filename} (${formatBytes(first.size)} · ${first.kind || 'installer'})`
+            : String(rel.publishedAt || '').replace('T', ' ').slice(0, 19);
+        };
+        renderOne('admin', 'relAdminVersion', 'relAdminMeta');
+        renderOne('client', 'relClientVersion', 'relClientMeta');
+      }
+
+      async function publishAppReleaseFromUi() {
+        const edition = document.getElementById('relEditionSelect')?.value || 'client';
+        const platform = document.getElementById('relPlatformSelect')?.value || 'macos-arm64';
+        const version = (document.getElementById('relVersionInput')?.value || '').trim();
+        const notes = (document.getElementById('relNotesInput')?.value || '').trim();
+        const fileInput = document.getElementById('relFileInput');
+        const file = fileInput?.files?.[0];
+        const progEl = document.getElementById('relUploadProgress');
+        const btn = document.getElementById('btnPublishAppRelease');
+        if (!version) { showAlert('请填写新版本号（例如 1.1.6）'); return; }
+        if (!file) { showAlert('请先选择 .dmg 或 .tar.gz 桌面端更新包'); return; }
+        btn.disabled = true;
+        progEl.textContent = `正在上传 ${file.name} (${formatBytes(file.size)})…`;
+        try {
+          const qs = new URLSearchParams({ edition, version, platform, filename: file.name, notes });
+          await new Promise((resolve, reject) => {
+            const xhr = new XMLHttpRequest();
+            xhr.open('POST', `/api/admin/releases/publish?${qs.toString()}`);
+            xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+            xhr.upload.onprogress = (ev) => {
+              if (ev.lengthComputable && ev.total > 0) {
+                const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+                progEl.textContent = `上传中 ${pct}% (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})…`;
+              }
+            };
+            xhr.onload = () => {
+              let data = {};
+              try { data = JSON.parse(xhr.responseText || '{}'); } catch {}
+              if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+                resolve(data);
+              } else {
+                reject(new Error(data.error || `发布失败 (HTTP ${xhr.status})`));
+              }
+            };
+            xhr.onerror = () => reject(new Error('上传连接中断'));
+            xhr.send(file);
+          });
+          fileInput.value = '';
+          progEl.textContent = `已发布 ${edition === 'admin' ? '管理端' : '用户端'} v${version}！客户端现可在线检测更新。`;
+          const relRes = await api('/api/releases/latest').catch(() => null);
+          if (relRes) state.appReleases = relRes;
+          renderAppReleases();
+        } catch (e) {
+          progEl.textContent = '';
+          showAlert(e.message);
+        } finally {
+          btn.disabled = false;
+        }
       }
 
       function renderGitCheckResult() {
@@ -997,8 +2139,12 @@
 
       async function loadUpdateStatus() {
         if (!state.me || !state.isAdmin) return;
-        const res = await api('/api/admin/update/status');
+        const [res, rels] = await Promise.all([
+          api('/api/admin/update/status'),
+          api('/api/releases/latest').catch(() => null)
+        ]);
         state.updateStatus = res.status || res;
+        if (rels) state.appReleases = rels;
         renderUpdates();
       }
 
@@ -1125,7 +2271,13 @@
       async function applyGitPullUpdate() {
         if (updateOpInFlight) return;
         const deferWhenBusy = Boolean(document.getElementById('updDeferCheck')?.checked);
-        if (!confirm(`确认从上游 Git 仓库拉取并热更新？${deferWhenBusy ? '（有在线会话时将等空闲后重启）' : '（将立即重启服务）'}`)) return;
+        const confirmed = await showConfirmModal({
+          title: '从 Git 上游拉取并热更新',
+          message: `确认从上游 Git 仓库拉取并热更新？${deferWhenBusy ? '（有在线会话时将等空闲后重启）' : '（将立即重启服务）'}`,
+          confirmText: '确认更新',
+          danger: !deferWhenBusy
+        });
+        if (!confirmed) return;
         setUpdateButtonsBusy(true);
         try {
           setUpdateResultBanner('正在从 Git 上游拉取并执行语法预检...');
@@ -1145,7 +2297,13 @@
       async function rollbackBackup(backupName) {
         if (!backupName || updateOpInFlight) return;
         const deferWhenBusy = Boolean(document.getElementById('updDeferCheck')?.checked);
-        if (!confirm(`确认回滚到备份快照 ${backupName}？${deferWhenBusy ? '（含代码变动且有在线会话时将等待空闲后重启）' : '（将立即重启服务）'}`)) return;
+        const confirmed = await showConfirmModal({
+          title: '回滚备份快照',
+          message: `确认回滚到备份快照 ${backupName}？${deferWhenBusy ? '（含代码变动且有在线会话时将等待空闲后重启）' : '（将立即重启服务）'}`,
+          confirmText: '确认回滚',
+          danger: true
+        });
+        if (!confirmed) return;
         setUpdateButtonsBusy(true);
         try {
           setUpdateResultBanner(`正在校验并回滚备份快照 ${backupName}...`);
@@ -1176,14 +2334,33 @@
         lastProfilesLoadedAt = Date.now();
 
         if (state.isAdmin) {
-          const [u, a, upd] = await Promise.all([
+          const [u, a, tel, telLogs, telComp, upd, rels] = await Promise.all([
             api('/api/admin/users'),
             api('/api/admin/audit?limit=150'),
-            api('/api/admin/update/status').catch(() => null)
+            api('/api/admin/telemetry/events?limit=150').catch(() => null),
+            api('/api/admin/telemetry/logs?limit=150').catch(() => null),
+            api('/api/admin/telemetry/compression').catch(() => null),
+            api('/api/admin/update/status').catch(() => null),
+            api('/api/releases/latest').catch(() => null)
           ]);
           state.users = u.users || [];
           state.audit = a.logs || [];
+          if (tel) {
+            state.telemetryEvents = Array.isArray(tel.events) ? tel.events : [];
+            state.telemetryStats = tel.stats || null;
+          }
+          if (telLogs) {
+            state.telemetryLogs = Array.isArray(telLogs.logs) ? telLogs.logs : [];
+            state.telemetryLogStats = telLogs.stats || null;
+          }
+          if (telComp) {
+            state.telemetryCompression = telComp;
+            if (!state.telemetryLogStats && telComp.logs) {
+              state.telemetryLogStats = telComp.logs;
+            }
+          }
           if (upd) state.updateStatus = upd.status || upd;
+          if (rels) state.appReleases = rels;
         }
         renderAll();
       }
@@ -1191,11 +2368,16 @@
       function renderAll() {
         renderProjectFilter();
         renderProfiles();
+        if (canManageProxies()) {
+          renderProxies();
+        }
         if (state.isAdmin) {
           renderProjects();
-          renderProxies();
           renderUsers();
           renderAudit();
+          renderTelemetryCompression();
+          renderTelemetry();
+          renderTelemetryLogs();
           renderUpdates();
         }
       }
@@ -1263,15 +2445,24 @@
       function renderProxies() {
         const tbody = document.getElementById('proxiesBody');
         tbody.innerHTML = state.proxies.length
-          ? state.proxies.map((px) => `<tr>
-              <td><strong>${esc(px.name)}</strong></td>
-              <td class="mono">${esc(px.kind || 'socks5')}://${esc(px.host)}:${esc(px.port)}</td>
-              <td class="muted">${esc(px.country || '-')} / ${esc(px.last_ip || '-')} / ${esc(px.last_timezone || '-')}</td>
-              <td class="actions">
-                <button type="button" class="sm" data-action="check-proxy" data-id="${esc(px.id)}">检测出口</button>
-                <button type="button" class="danger sm" data-action="delete-proxy" data-id="${esc(px.id)}">删除</button>
-              </td>
-            </tr>`).join('')
+          ? state.proxies.map((px) => {
+              const proto = px.kind || 'socks5';
+              const addr = `${proto}://${px.host}:${px.port}`;
+              const hasCreds = Boolean(px.username || px.password);
+              const credText = hasCreds ? `${px.username || ''}${px.password ? `:${px.password}` : ''}` : '';
+              return `<tr>
+                <td><strong>${esc(px.name)}</strong></td>
+                <td class="mono">
+                  <div>${esc(addr)}</div>
+                  ${hasCreds ? `<div class="muted" style="font-size:11px;margin-top:2px;">认证：${esc(credText)}</div>` : ''}
+                </td>
+                <td class="muted">${esc(px.country || '-')} / ${esc(px.last_ip || '-')} / ${esc(px.last_timezone || '-')}</td>
+                <td class="actions">
+                  <button type="button" class="sm" data-action="check-proxy" data-id="${esc(px.id)}">检测出口</button>
+                  <button type="button" class="danger sm" data-action="delete-proxy" data-id="${esc(px.id)}">删除</button>
+                </td>
+              </tr>`;
+            }).join('')
           : '<tr><td colspan="4" class="muted">暂无代理，请先添加代理后才能创建或启动环境</td></tr>';
       }
 
@@ -1326,12 +2517,31 @@
             method: 'POST',
             body: { width: 1440, height: 900 }
           });
-          const viewerUrl = res?.stream?.viewerUrl || '';
-          const win = viewerUrl ? window.open(viewerUrl, '_blank', 'noopener') : null;
-          if (viewerUrl && !win) {
-            showNotice(`环境「${name || id}」已启动，但浏览器拦截了弹窗：`, {
-              link: { href: viewerUrl, label: '点击打开云端画面' }
-            });
+          const viewerUrl = normalizeViewerUrl(res?.stream?.viewerUrl || '');
+          const isEmbedded = (window.self !== window.top) || Boolean(resolveCloudBasePath());
+          if (viewerUrl) {
+            if (isEmbedded) {
+              if (!openViewerOverlay(viewerUrl, name || id)) {
+                showNotice(`环境「${name || id}」已启动：`, {
+                  link: { href: viewerUrl, label: '点击打开云端画面' }
+                });
+              } else {
+                showNotice('');
+              }
+            } else {
+              const win = window.open(viewerUrl, '_blank', 'noopener');
+              if (!win) {
+                if (!openViewerOverlay(viewerUrl, name || id)) {
+                  showNotice(`环境「${name || id}」已启动，但浏览器拦截了弹窗：`, {
+                    link: { href: viewerUrl, label: '点击打开云端画面' }
+                  });
+                } else {
+                  showNotice('');
+                }
+              } else {
+                showNotice('');
+              }
+            }
           } else {
             showNotice('');
           }
@@ -1357,7 +2567,15 @@
 
       async function deleteProfile(id) {
         if (!id) return;
-        if (!confirm('确认删除该环境？')) return;
+        const prof = state.profiles.find((x) => x.id === id);
+        const label = prof?.name ? `「${prof.name}」` : '该环境';
+        const confirmed = await showConfirmModal({
+          title: '删除浏览器环境',
+          message: `确认删除浏览器环境${label}？此操作不可撤销。`,
+          confirmText: '确认删除',
+          danger: true
+        });
+        if (!confirmed) return;
         try {
           await api(`/api/profiles/${encodeURIComponent(id)}`, { method: 'DELETE' });
           await loadProfilesOnly();
@@ -1384,6 +2602,42 @@
         }
       }
 
+      function normalizeProxyKind(kind) {
+        const s = String(kind || 'socks5').trim().toLowerCase();
+        return (s === 'socks' || s === 'socks5h') ? 'socks5' : (s || 'socks5');
+      }
+
+      function normalizeProxyHost(host) {
+        return String(host || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+      }
+
+      function formatProxyUrlUnmasked(p) {
+        if (!p || !p.host || !p.port) return '';
+        const kind = normalizeProxyKind(p.kind);
+        const user = String(p.username || '');
+        const pass = String(p.password || '');
+        const auth = (user || pass) ? `${user}${pass ? ':' + pass : ''}@` : '';
+        const host = String(p.host || '').trim();
+        const hostDisp = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host;
+        return `${kind}://${auth}${hostDisp}:${Number(p.port)}`;
+      }
+
+      function findExistingProxyMatch(parsed) {
+        if (!parsed) return null;
+        const pKind = normalizeProxyKind(parsed.kind);
+        const pHost = normalizeProxyHost(parsed.host);
+        const pPort = Number(parsed.port || 0);
+        const pUser = String(parsed.username || '');
+        const pPass = String(parsed.password || '');
+        return state.proxies.find((px) =>
+          normalizeProxyKind(px.kind) === pKind
+          && normalizeProxyHost(px.host) === pHost
+          && Number(px.port || 0) === pPort
+          && String(px.username || '') === pUser
+          && String(px.password || '') === pPass
+        ) || null;
+      }
+
       function openProfileModal(existing = null) {
         const isEdit = Boolean(existing);
         if (!isEdit && !canCreateProfile()) {
@@ -1394,9 +2648,10 @@
         const canEditFingerprint = state.isAdmin || !isEdit || perms.has('edit_fingerprint');
         const canEditProxy = state.isAdmin || !isEdit || perms.has('edit_proxy');
         const canChangeProject = state.isAdmin || !isEdit || (perms.has('delete_profile') && canCreateProfile());
+        const canInlinePasteProxy = canEditProxy && canManageProxies();
 
-        if (!isEdit && !state.proxies.length) {
-          showAlert('服务器已禁用直连出口，请先在「代理池」添加至少一个代理后再新建环境。');
+        if (!isEdit && !state.proxies.length && !canManageProxies()) {
+          showAlert('服务器已禁用直连出口，请联系管理员在「代理池」添加至少一个代理后再新建环境。');
           return;
         }
 
@@ -1418,6 +2673,7 @@
         const projOpts = (state.isAdmin || isEdit ? '<option value="">未分组</option>' : '') +
           projList.map((p) => `<option value="${esc(p.id)}" ${existing?.project_id === p.id ? 'selected' : ''}>${esc(p.name)}</option>`).join('');
 
+        const proxyPoolEmpty = state.proxies.length === 0;
         let proxyOpts = state.proxies.map((px) =>
           `<option value="${esc(px.id)}" ${existing?.proxy_id === px.id ? 'selected' : ''}>${esc(px.name)} (${esc(px.kind)}://${esc(px.host)}:${esc(px.port)})</option>`
         ).join('');
@@ -1426,28 +2682,123 @@
           proxyOpts = `<option value="${esc(existing.proxy_id)}" selected>${esc(curProxyLabel)}</option>` + proxyOpts;
         }
         if (!proxyOpts) {
-          proxyOpts = '<option value="">无可用代理</option>';
+          proxyOpts = canInlinePasteProxy
+            ? '<option value="">代理池暂无代理，请在下方直接粘贴</option>'
+            : '<option value="">无可用代理</option>';
         }
+
+        const pasteBoxStyle = proxyPoolEmpty
+          ? 'border:1px solid rgba(59,130,246,.6);background:rgba(59,130,246,.08);border-radius:8px;padding:10px 12px;'
+          : 'border:1px solid var(--border);background:rgba(13,18,27,.55);border-radius:8px;padding:10px 12px;';
+        const pasteDefaultHint = proxyPoolEmpty
+          ? '代理池暂无代理，请在此直接粘贴一条代理，保存时将自动入库并绑定到此环境'
+          : '粘贴代理将优先自动入库并绑定；留空则使用上方下拉所选代理';
+
+        const inlineProxyPasteHtml = canInlinePasteProxy ? `
+          <div class="field" id="mProfProxyPasteBox" style="${pasteBoxStyle}">
+            <label style="color:${proxyPoolEmpty ? '#93c5fd' : 'var(--muted)'};font-weight:${proxyPoolEmpty ? '600' : '400'};">直接粘贴代理（自动识别格式并保存绑定）</label>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <select id="mProfProxyPasteKind" style="width:106px;flex-shrink:0;">
+                <option value="socks5" selected>socks5</option>
+                <option value="http">http</option>
+                <option value="https">https</option>
+              </select>
+              <input id="mProfProxyPaste" type="text" class="mono" spellcheck="false" autocomplete="off" placeholder="直接粘贴代理，如 socks5://user:pass@1.2.3.4:1080 或 1.2.3.4:1080:user:pass" style="flex:1;min-width:0;" />
+            </div>
+            <div id="mProfProxyPastePreview" class="muted" style="font-size:11px;margin-top:6px;word-break:break-all;">${esc(pasteDefaultHint)}</div>
+          </div>
+        ` : '';
 
         openModal(`
           <h3>${isEdit ? '编辑浏览器环境' : '新建云端浏览器环境'}</h3>
           <div class="field"><label>环境名称</label><input id="mProfName" value="${esc(existing?.name || '')}" placeholder="例如：运营号-01" /></div>
           <div class="grid-2">
             <div class="field"><label>所属分组${canChangeProject ? '' : '（无变更权限）'}</label><select id="mProfProj" ${canChangeProject ? '' : 'disabled'}>${projOpts}</select></div>
-            <div class="field"><label>绑定代理（强制必填，禁用直连${canEditProxy ? '' : '，无更换权限'}）</label><select id="mProfProxy" ${canEditProxy ? '' : 'disabled'}>${proxyOpts}</select></div>
+            <div class="field"><label>绑定代理（强制必填，禁用直连${canEditProxy ? '' : '，无更换权限'}）${canInlinePasteProxy ? ' <button type="button" class="sm" id="mGoProxiesBtn" style="margin-left:6px;padding:1px 6px;font-size:11px;">管理代理池</button>' : ''}</label><select id="mProfProxy" ${canEditProxy ? '' : 'disabled'} style="${proxyPoolEmpty && !existing?.proxy_id ? 'color:var(--muted);' : ''}">${proxyOpts}</select></div>
           </div>
+          ${inlineProxyPasteHtml}
           <div class="field"><label>硬件指纹预设${canEditFingerprint ? '' : '（无修改权限）'}</label><select id="mProfPreset" ${canEditFingerprint ? '' : 'disabled'}>${presetOpts}</select></div>
           <div class="grid-2">
             <div class="field"><label>关联账号邮箱（可选）</label><input id="mProfEmail" value="${esc(existing?.account_email || '')}" /></div>
             <div class="field"><label>备注（可选）</label><input id="mProfNotes" value="${esc(existing?.notes || '')}" /></div>
           </div>
+          <div id="mProfErr" class="err-box hidden"></div>
           <div class="modal-foot">
             <button type="button" data-action="close-modal">取消</button>
             <button type="button" class="primary" id="mSaveProfBtn">保存</button>
           </div>
         `);
 
-        document.getElementById('mSaveProfBtn').onclick = async () => {
+        const goProxiesBtn = document.getElementById('mGoProxiesBtn');
+        if (goProxiesBtn) {
+          goProxiesBtn.onclick = () => {
+            closeModal();
+            setActiveTab('proxies');
+          };
+        }
+
+        const errEl = document.getElementById('mProfErr');
+        const setProfErr = (msg) => {
+          if (!errEl) {
+            if (msg) showAlert(msg);
+            return;
+          }
+          if (!msg) {
+            errEl.textContent = '';
+            errEl.classList.add('hidden');
+          } else {
+            errEl.textContent = String(msg);
+            errEl.classList.remove('hidden');
+          }
+        };
+
+        const pasteInputEl = document.getElementById('mProfProxyPaste');
+        const pasteKindEl = document.getElementById('mProfProxyPasteKind');
+        const pastePreviewEl = document.getElementById('mProfProxyPastePreview');
+
+        const refreshPastePreview = (syncKind = false) => {
+          if (!pasteInputEl || !pastePreviewEl) return;
+          const raw = pasteInputEl.value.trim();
+          if (!raw) {
+            pastePreviewEl.className = 'muted';
+            pastePreviewEl.style.color = '';
+            pastePreviewEl.textContent = pasteDefaultHint;
+            return;
+          }
+          const defaultKind = pasteKindEl ? pasteKindEl.value : 'socks5';
+          const parsed = parseProxyLineSmart(raw, defaultKind);
+          if (!parsed) {
+            pastePreviewEl.className = 'mono';
+            pastePreviewEl.style.color = '#fca5a5';
+            pastePreviewEl.textContent = '✕ 无法识别代理格式，请输入如 socks5://user:pass@host:port 或 host:port:user:pass';
+            return;
+          }
+          if (syncKind && parsed.explicitScheme && pasteKindEl && ['socks5', 'http', 'https'].includes(parsed.kind)) {
+            pasteKindEl.value = parsed.kind;
+          }
+          setProfErr('');
+          const matched = findExistingProxyMatch(parsed);
+          const displayUrl = formatProxyUrlUnmasked(parsed);
+          pastePreviewEl.className = 'mono';
+          pastePreviewEl.style.color = '#86efac';
+          pastePreviewEl.textContent = matched
+            ? `✓ 将复用已有代理：${displayUrl}${matched.name ? `（${matched.name}）` : ''}`
+            : `✓ 将自动保存并绑定：${displayUrl}`;
+        };
+
+        if (pasteInputEl) {
+          pasteInputEl.addEventListener('input', () => refreshPastePreview(true));
+        }
+        if (pasteKindEl) {
+          pasteKindEl.addEventListener('change', () => refreshPastePreview(false));
+        }
+
+        const saveBtn = document.getElementById('mSaveProfBtn');
+        let saving = false;
+        saveBtn.onclick = async () => {
+          if (saving) return;
+          setProfErr('');
+
           const payload = {
             id: existing?.id,
             name: document.getElementById('mProfName').value.trim() || '云端环境',
@@ -1458,18 +2809,77 @@
           if (canChangeProject) {
             payload.project_id = document.getElementById('mProfProj').value || null;
           }
-          if (canEditProxy) {
-            payload.proxy_id = document.getElementById('mProfProxy').value;
-          }
           if (canEditFingerprint) {
             payload.persona_id = document.getElementById('mProfPreset').value;
           }
+
+          let parsedPasteToSave = null;
+          if (canEditProxy) {
+            const rawPaste = (canInlinePasteProxy && pasteInputEl) ? pasteInputEl.value.trim() : '';
+            if (rawPaste) {
+              const pasteKind = pasteKindEl ? pasteKindEl.value : 'socks5';
+              const parsed = parseProxyLineSmart(rawPaste, pasteKind);
+              if (!parsed) {
+                setProfErr('无法识别代理格式，请输入如 socks5://user:pass@host:port 或 host:port:user:pass');
+                return;
+              }
+              const matched = findExistingProxyMatch(parsed);
+              if (matched) {
+                payload.proxy_id = matched.id;
+              } else {
+                parsedPasteToSave = parsed;
+              }
+            } else {
+              payload.proxy_id = document.getElementById('mProfProxy').value;
+              if (!payload.proxy_id) {
+                setProfErr('请先选择已有代理或直接粘贴一条代理');
+                return;
+              }
+            }
+          }
+
+          saving = true;
+          const origBtnText = saveBtn.textContent;
+          saveBtn.disabled = true;
+          saveBtn.textContent = '保存中…';
+          let addedNewProxy = false;
           try {
+            if (parsedPasteToSave) {
+              const r = await api('/api/proxies', {
+                method: 'POST',
+                body: {
+                  name: parsedPasteToSave.name || `${parsedPasteToSave.host}:${parsedPasteToSave.port}`,
+                  kind: parsedPasteToSave.kind,
+                  host: parsedPasteToSave.host,
+                  port: parsedPasteToSave.port,
+                  username: parsedPasteToSave.username || '',
+                  password: parsedPasteToSave.password || ''
+                }
+              });
+              if (!r?.proxy?.id) {
+                throw new Error('保存代理失败：服务器未返回代理 ID');
+              }
+              if (!state.proxies.some((px) => px.id === r.proxy.id)) {
+                state.proxies.unshift(r.proxy);
+              }
+              addedNewProxy = true;
+              payload.proxy_id = r.proxy.id;
+            }
             await api('/api/profiles', { method: 'POST', body: payload });
             closeModal();
             await loadProfilesOnly();
+            if (canManageProxies()) {
+              renderProxies();
+            }
           } catch (e) {
-            showAlert(e.message);
+            saving = false;
+            saveBtn.disabled = false;
+            saveBtn.textContent = origBtnText;
+            if (addedNewProxy) {
+              if (canManageProxies()) renderProxies();
+              refreshPastePreview(false);
+            }
+            setProfErr(e.message || '保存失败');
           }
         };
       }
@@ -1481,7 +2891,15 @@
 
       async function deleteProject(id) {
         if (!id) return;
-        if (!confirm('确认删除此分组？分组内环境将变为未分组。')) return;
+        const proj = state.projects.find((x) => x.id === id);
+        const label = proj?.name ? `「${proj.name}」` : '此分组';
+        const confirmed = await showConfirmModal({
+          title: '删除分组',
+          message: `确认删除分组${label}？分组内环境将变为未分组。`,
+          confirmText: '确认删除',
+          danger: true
+        });
+        if (!confirmed) return;
         try {
           await api(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' });
           await loadAll();
@@ -1505,7 +2923,15 @@
 
       async function deleteProxy(id) {
         if (!id) return;
-        if (!confirm('确认删除此代理？')) return;
+        const px = state.proxies.find((x) => x.id === id);
+        const label = px?.name ? `「${px.name}」` : '此代理';
+        const confirmed = await showConfirmModal({
+          title: '删除代理',
+          message: `确认删除代理${label}？`,
+          confirmText: '确认删除',
+          danger: true
+        });
+        if (!confirmed) return;
         try {
           await api(`/api/proxies/${encodeURIComponent(id)}`, { method: 'DELETE' });
           await loadAll();
@@ -1711,7 +3137,7 @@
             previewEl.textContent = '粘贴代理文本后将实时自动识别条数与格式…';
             return;
           }
-          const sample = parsed.slice(0, 3).map((x) => `${x.kind}://${x.username ? x.username + ':***@' : ''}${x.host}:${x.port}`).join('  |  ');
+          const sample = parsed.slice(0, 3).map((x) => `${x.kind}://${x.username || x.password ? `${x.username || ''}${x.password ? ':' + x.password : ''}@` : ''}${x.host}:${x.port}`).join('  |  ');
           previewEl.textContent = `已识别 ${parsed.length} 条有效代理${invalid.length ? `，忽略 ${invalid.length} 行无法识别` : ''}${sample ? ` — 示例：${sample}` : ''}`;
         };
 
@@ -1765,7 +3191,7 @@
           </div>
           <div class="grid-2">
             <div class="field"><label>代理用户名（可选）</label><input id="mPxUser" /></div>
-            <div class="field"><label>代理密码（可选）</label><input id="mPxPass" type="password" /></div>
+            <div class="field"><label>代理密码（可选）</label><input id="mPxPass" type="text" class="mono" /></div>
           </div>
           <div class="modal-foot">
             <button type="button" data-action="close-modal">取消</button>
@@ -1803,7 +3229,7 @@
             userEl.value = one.username;
             passEl.value = one.password;
             if (!nameEl.value.trim()) nameEl.value = one.name;
-            hintEl.textContent = `已自动识别：${kindEl.value}://${one.username ? one.username + ':***@' : ''}${one.host}:${one.port}`;
+            hintEl.textContent = `已自动识别：${kindEl.value}://${one.username || one.password ? `${one.username || ''}${one.password ? ':' + one.password : ''}@` : ''}${one.host}:${one.port}`;
           } else if (raw.trim()) {
             hintEl.textContent = '未识别出有效代理格式，请检查端口或分隔符';
           } else {
@@ -1987,25 +3413,130 @@
         }
       }
 
-      async function resetUserPassword(id, username) {
+      async function openResetPasswordModal(id, username) {
         if (!id) return;
-        let g;
+        const displayUser = username || id;
+        let initialPassword = '';
         try {
-          g = await api('/api/admin/users/generate', { method: 'POST', body: { passwordLength: 16 } });
+          const g = await api('/api/admin/users/generate', { method: 'POST', body: { passwordLength: 16 } });
+          initialPassword = g?.password || '';
         } catch (e) {
           showAlert(e.message);
-          return;
         }
-        if (!confirm(`确认重置 ${username} 的密码并立即踢下线？`)) return;
-        try {
-          await api(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: { password: g.password } });
-          showNotice(`已重置 ${username} 的密码并踢出旧会话：`, {
-            credentials: { username, password: g.password }
+
+        openModal(`
+          <h3>重置子账号密码</h3>
+          <div class="field">
+            <label>目标子账号</label>
+            <input id="mResetPwUser" class="mono" value="${esc(displayUser)}" readonly />
+          </div>
+          <div class="field">
+            <label for="mResetPwInput">新密码（至少 8 位，可使用随机强密码或自定义输入）</label>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <input id="mResetPwInput" type="text" class="mono" autocomplete="new-password" value="${esc(initialPassword)}" placeholder="请输入至少 8 位新密码" style="flex:1;" />
+              <button type="button" id="mResetPwToggle" class="sm" style="white-space:nowrap;">隐藏</button>
+              <button type="button" id="mResetPwGen" class="sm" style="white-space:nowrap;">随机生成强密码</button>
+            </div>
+            <div id="mResetPwErr" class="err-box hidden" style="margin-top:8px;margin-bottom:0;"></div>
+          </div>
+          <div class="warn-box" style="margin-bottom:0;">
+            注意：重置密码后，子账号 <strong class="mono">${esc(displayUser)}</strong> 的现有登录会话和运行中的云端浏览器会话将被立即踢下线。
+          </div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">取消</button>
+            <button type="button" class="primary" id="mResetPwSubmit">确认重置密码</button>
+          </div>
+        `);
+
+        const inputEl = document.getElementById('mResetPwInput');
+        const toggleBtn = document.getElementById('mResetPwToggle');
+        const genBtn = document.getElementById('mResetPwGen');
+        const errEl = document.getElementById('mResetPwErr');
+        const submitBtn = document.getElementById('mResetPwSubmit');
+
+        const setModalError = (msg) => {
+          if (!errEl) return;
+          if (!msg) {
+            errEl.textContent = '';
+            errEl.classList.add('hidden');
+          } else {
+            errEl.textContent = String(msg);
+            errEl.classList.remove('hidden');
+          }
+        };
+
+        if (inputEl) {
+          inputEl.focus();
+          inputEl.select();
+          inputEl.addEventListener('input', () => setModalError(''));
+          inputEl.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              submitBtn?.click();
+            }
           });
-          await loadAll();
-        } catch (e) {
-          showAlert(e.message);
         }
+
+        if (toggleBtn && inputEl) {
+          toggleBtn.onclick = () => {
+            const isHidden = inputEl.type === 'password';
+            inputEl.type = isHidden ? 'text' : 'password';
+            toggleBtn.textContent = isHidden ? '隐藏' : '显示';
+          };
+        }
+
+        if (genBtn && inputEl) {
+          genBtn.onclick = async () => {
+            genBtn.disabled = true;
+            setModalError('');
+            try {
+              const g = await api('/api/admin/users/generate', { method: 'POST', body: { passwordLength: 16 } });
+              if (g?.password) {
+                inputEl.value = g.password;
+                inputEl.type = 'text';
+                if (toggleBtn) toggleBtn.textContent = '隐藏';
+                inputEl.focus();
+                inputEl.select();
+              }
+            } catch (e) {
+              setModalError(e.message || '随机生成密码失败');
+            } finally {
+              genBtn.disabled = false;
+            }
+          };
+        }
+
+        if (submitBtn && inputEl) {
+          submitBtn.onclick = async () => {
+            const password = String(inputEl.value || '');
+            if (password.length < 8) {
+              setModalError('新密码长度不能少于 8 位');
+              inputEl.focus();
+              return;
+            }
+            submitBtn.disabled = true;
+            const prevLabel = submitBtn.textContent;
+            submitBtn.textContent = '正在重置...';
+            setModalError('');
+            try {
+              const r = await api(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: { password } });
+              closeModal();
+              showNotice(`已重置 ${displayUser} 的密码并踢出旧会话${r.terminatedStreams?.length ? `（已切断 ${r.terminatedStreams.length} 个运行中会话）` : ''}：`, {
+                credentials: { username: displayUser, password }
+              });
+              await loadAll();
+            } catch (e) {
+              setModalError(e.message || '重置密码失败');
+              showAlert(e.message);
+              submitBtn.disabled = false;
+              submitBtn.textContent = prevLabel;
+            }
+          };
+        }
+      }
+
+      async function resetUserPassword(id, username) {
+        return openResetPasswordModal(id, username);
       }
 
       async function toggleDisableUser(id, disabled) {
@@ -2034,9 +3565,17 @@
 
       async function deleteUser(id, username) {
         if (!id) return;
-        if (!confirm(`确认永久删除子用户 ${username} 并切断其全部会话？`)) return;
+        const displayUser = username || id;
+        const confirmed = await showConfirmModal({
+          title: '永久删除子用户',
+          message: `确认永久删除子用户 ${displayUser} 并切断其全部会话？此操作不可撤销。`,
+          confirmText: '确认删除',
+          danger: true
+        });
+        if (!confirmed) return;
         try {
-          await api(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          const r = await api(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE' });
+          showNotice(`已永久删除子用户 ${displayUser}${r.terminatedStreams?.length ? `，并切断 ${r.terminatedStreams.length} 个运行中会话` : ''}。`);
           await loadAll();
         } catch (e) {
           showAlert(e.message);
@@ -2082,7 +3621,7 @@
             openGrantsModal(btn.dataset.userId);
             break;
           case 'reset-user-pw':
-            resetUserPassword(btn.dataset.userId, btn.dataset.username);
+            openResetPasswordModal(btn.dataset.userId, btn.dataset.username);
             break;
           case 'toggle-disable-user':
             toggleDisableUser(btn.dataset.userId, btn.dataset.disabled === 'true');
@@ -2101,6 +3640,12 @@
             break;
           case 'rollback-backup':
             rollbackBackup(btn.dataset.backup);
+            break;
+          case 'view-telemetry':
+            openTelemetryModal(btn.dataset.id);
+            break;
+          case 'view-telemetry-log':
+            openTelemetryLogModal(btn.dataset.id);
             break;
           default:
             break;
@@ -2187,17 +3732,44 @@
       document.getElementById('btnBatchProxy').onclick = () => openBatchProxyModal();
       document.getElementById('btnNewUser').onclick = () => openNewUserModal();
       document.getElementById('btnRefreshAudit').onclick = () => loadAuditOnly().catch((e) => showAlert(e.message));
+      document.getElementById('btnRefreshTelemetry').onclick = () => refreshActiveTelemetryView().catch((e) => showAlert(e.message));
+      document.getElementById('btnSearchTelemetry').onclick = () => loadTelemetry().catch((e) => showAlert(e.message));
+      document.getElementById('btnClearTelemetry').onclick = () => clearTelemetry();
+      document.getElementById('telFilterLevel').onchange = () => loadTelemetry().catch((e) => showAlert(e.message));
+      document.getElementById('telFilterEdition').onchange = () => loadTelemetry().catch((e) => showAlert(e.message));
+      document.getElementById('telFilterCategory').onchange = () => loadTelemetry().catch((e) => showAlert(e.message));
+      document.getElementById('telFilterQuery').onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          loadTelemetry().catch((err) => showAlert(err.message));
+        }
+      };
+      document.querySelectorAll('[data-tel-subview]').forEach((btn) => {
+        btn.onclick = () => setTelemetrySubView(btn.dataset.telSubview);
+      });
+      document.getElementById('btnSearchTelemetryLogs').onclick = () => loadTelemetryLogs().catch((e) => showAlert(e.message));
+      document.getElementById('btnRefreshTelemetryLogs').onclick = () => loadTelemetryLogs().catch((e) => showAlert(e.message));
+      document.getElementById('btnClearTelemetryLogs').onclick = () => clearTelemetryLogs();
+      document.getElementById('telLogFilterEdition').onchange = () => loadTelemetryLogs().catch((e) => showAlert(e.message));
+      document.getElementById('telLogFilterSource').onchange = () => loadTelemetryLogs().catch((e) => showAlert(e.message));
+      document.getElementById('telLogFilterQuery').onkeydown = (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          loadTelemetryLogs().catch((err) => showAlert(err.message));
+        }
+      };
       document.getElementById('btnRefreshUpdateStatus').onclick = () => loadUpdateStatus().catch((e) => showAlert(e.message));
       document.getElementById('btnUploadUpdate').onclick = () => uploadTarballUpdate();
+      document.getElementById('btnPublishAppRelease').onclick = () => publishAppReleaseFromUi();
       document.getElementById('btnCheckUpstream').onclick = () => checkUpstreamUpdates();
       document.getElementById('btnGitPullUpdate').onclick = () => applyGitPullUpdate();
       document.getElementById('btnCopyCliCmd').onclick = async () => {
         const text = document.getElementById('updCliSnippet')?.textContent || '';
         if (!text) return;
-        try {
-          await navigator.clipboard.writeText(text);
+        const ok = await copyTextToClipboard(text);
+        if (ok) {
           showNotice('CLI 发版命令已复制到剪贴板。');
-        } catch {
+        } else {
           showAlert('复制失败，请手动选中命令复制');
         }
       };

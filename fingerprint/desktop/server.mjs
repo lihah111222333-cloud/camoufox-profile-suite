@@ -153,12 +153,26 @@ const pinnedRelays = new Map();
 import { createEdgeClient, extractVerificationCode, normalizeTunnelEgress } from './edge-client.mjs';
 import {
     decodeKnockToken,
+    extractCloudSessionCookieFromHeaders,
     normalizeCloudConfig,
     probeCloudHealth,
     proxyCloudHttpRequest,
     proxyCloudWebSocketUpgrade,
+    requestCloudGatewayBinary,
+    requestCloudGatewayJson,
     sendCloudKnockSequence
 } from './cloud-bridge.mjs';
+import {
+    exportProfileSyncBundle,
+    importProfileSyncBundle
+} from './profile-sync.mjs';
+import {
+    SYNC_FRAME_CONTENT_TYPE,
+    decodeSyncBinaryFrame,
+    encodeSyncBinaryFrame
+} from '../shared/zstd-duplex-dict.mjs';
+import { createDesktopAppUpdater } from './app-updater.mjs';
+import { createDesktopTelemetry } from './telemetry.mjs';
 
 // Single source of truth for the Google QR→SMS User-Agent / redirect rules.
 // The very same file is loaded first by the bundled WebExtension
@@ -188,6 +202,177 @@ import {
 
 const execFileAsync = promisify(execFile);
 const activeLocalProcesses = new Map();
+const cloudSyncSessionCookies = new Map();
+
+function normalizeCloudServerKey(serverUrl) {
+    return String(serverUrl || '').trim().replace(/\/+$/, '');
+}
+
+function getCloudSyncSessionCookie(serverUrl) {
+    const key = normalizeCloudServerKey(serverUrl);
+    if (!key) return '';
+    return cloudSyncSessionCookies.get(key) || '';
+}
+
+function setCloudSyncSessionCookie(serverUrl, cookiePair) {
+    const key = normalizeCloudServerKey(serverUrl);
+    if (!key) return;
+    const trimmed = String(cookiePair || '').trim();
+    if (!trimmed) {
+        cloudSyncSessionCookies.delete(key);
+    } else {
+        cloudSyncSessionCookies.set(key, trimmed);
+    }
+}
+
+function resolveProfileDataDir(profile, { forExport = false } = {}) {
+    const profilesDir = getDefaultProfilesDirectory();
+    const profileId = String(profile?.id || '').trim();
+    const profileRoot = resolveSafeProfilePath(profilesDir, profileId);
+    const safeId = profileId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const runtimeRoot = process.platform === 'darwin'
+        ? path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio', 'profiles', safeId)
+        : profileRoot;
+    const runtimeBrowserData = path.join(runtimeRoot, 'browser-data');
+    if (forExport && process.platform === 'darwin' && !fs.existsSync(runtimeBrowserData)) {
+        const legacyBrowserData = path.join(profileRoot, 'browser-data');
+        if (fs.existsSync(legacyBrowserData)) {
+            return legacyBrowserData;
+        }
+    }
+    return runtimeBrowserData;
+}
+
+function isProfileRunningForSync(profileId) {
+    const id = String(profileId || '').trim();
+    if (!id) return false;
+    if (activeLocalProcesses.has(id)) return true;
+    try {
+        return getActiveProfileIds().includes(id);
+    } catch {
+        return false;
+    }
+}
+
+async function requestCloudSyncGatewayBinary(cfg, reqOpts = {}) {
+    const requestOnce = () => requestCloudGatewayBinary(cfg.serverUrl, {
+        ...reqOpts,
+        tlsFingerprintSha256: cfg.tlsFingerprintSha256
+    });
+    try {
+        return await requestOnce();
+    } catch (firstErr) {
+        const parsed = decodeKnockToken(cfg.knockToken);
+        if (!parsed) throw firstErr;
+        try {
+            await sendCloudKnockSequence({
+                host: parsed.host,
+                ports: parsed.ports,
+                secret: parsed.secret,
+                delayMs: 120
+            });
+            await new Promise((r) => setTimeout(r, 180));
+        } catch {
+            throw firstErr;
+        }
+        return await requestOnce();
+    }
+}
+
+async function requestCloudSyncGatewayJson(cfg, reqOpts = {}) {
+    const requestOnce = () => requestCloudGatewayJson(cfg.serverUrl, {
+        ...reqOpts,
+        tlsFingerprintSha256: cfg.tlsFingerprintSha256
+    });
+    try {
+        return await requestOnce();
+    } catch (firstErr) {
+        const parsed = decodeKnockToken(cfg.knockToken);
+        if (!parsed) throw firstErr;
+        try {
+            await sendCloudKnockSequence({
+                host: parsed.host,
+                ports: parsed.ports,
+                secret: parsed.secret,
+                delayMs: 120
+            });
+            await new Promise((r) => setTimeout(r, 180));
+        } catch {
+            throw firstErr;
+        }
+        return await requestOnce();
+    }
+}
+
+function getSyncDuplexManager() {
+    try {
+        return getAdminTelemetry()?.getDuplexManager?.() || null;
+    } catch {
+        return null;
+    }
+}
+
+function buildSyncZstdAcceptHeaders(duplex) {
+    const headers = { 'Accept-Encoding': 'zstd-dict, zstd' };
+    try {
+        const activeRx = duplex?.getActiveRxDict?.();
+        if (activeRx?.sha256) {
+            headers['X-Zstd-Accept-Dict-Sha256'] = activeRx.sha256;
+        }
+    } catch {}
+    return headers;
+}
+
+function maybeSyncServerDictFromSyncHeaders(resHeaders, duplex) {
+    try {
+        const serverSha = String(resHeaders?.['x-zstd-server-dict-sha256'] || '').trim().toLowerCase();
+        if (!serverSha || (duplex && duplex.getDict(serverSha))) return;
+        const telemetry = getAdminTelemetry();
+        if (telemetry && typeof telemetry.syncServerDict === 'function') {
+            void telemetry.syncServerDict(serverSha).catch(() => {});
+        }
+    } catch {}
+}
+
+async function pushClientTxDictForSync(cfg, dictEntry, duplex) {
+    if (!dictEntry || !dictEntry.dict) return false;
+    let wireBody = dictEntry.dict;
+    const headers = {
+        'X-Zstd-Dict-Sha256': dictEntry.sha256,
+        'X-Zstd-Dict-Gen': String(dictEntry.gen || 1),
+        'X-Zstd-Dict-Trainer': String(dictEntry.trainer || 'xfrpc-auto-dict'),
+        ...buildSyncZstdAcceptHeaders(duplex)
+    };
+    try {
+        const compressed = zlib.zstdCompressSync(dictEntry.dict);
+        if (compressed.length < dictEntry.dict.length) {
+            wireBody = compressed;
+            headers['Content-Encoding'] = 'zstd';
+        }
+    } catch {}
+    try {
+        const res = await requestCloudSyncGatewayBinary(cfg, {
+            path: '/api/telemetry/dict',
+            method: 'POST',
+            contentType: 'application/octet-stream',
+            accept: 'application/json',
+            headers,
+            body: wireBody,
+            duplex,
+            timeoutMs: 15_000
+        });
+        return res.status >= 200 && res.status < 300;
+    } catch {
+        return false;
+    }
+}
+
+function computeSyncSavedPct(rawBytes, wireBytes) {
+    const raw = Number(rawBytes);
+    const wire = Number(wireBytes);
+    if (!Number.isFinite(raw) || raw <= 0 || !Number.isFinite(wire) || wire < 0) return 0;
+    return Math.max(0, Math.min(99, Math.round((1 - wire / raw) * 100)));
+}
 const inFlightLaunches = new Map();
 const IN_FLIGHT_LAUNCH_TIMEOUT_MS = 45_000;
 const launchBundleCache = new Map();
@@ -6507,8 +6692,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     const studioLocalProtectedPorts = [getBoundServerPort(), PORT, 5274, ...cloudProtectedPorts]
         .filter((p) => Number.isInteger(p) && p > 0);
     const allowLocalLoopbackCallbacks = !effectiveCloudMode;
+    let effectiveNetworkConfig = networkConfig || null;
     const networkTask = (async () => {
-        const effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
+        effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
         if (usePinnedRelayForProfile) {
             const normalizedNetCfg = normalizeNetworkConfig(effectiveNetworkConfig);
             const shouldBlockUdp = normalizedNetCfg.udp_mode === 'block-udp';
@@ -6571,7 +6757,35 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         warmBundleTask
     ]);
     if (relaySettled.status === 'rejected') {
-        throw relaySettled.reason;
+        const relayErr = relaySettled.reason;
+        try {
+            const errMsg = String(relayErr?.message || relayErr || '');
+            const isNetd = effectiveNetworkConfig?.engine === 'xfrpc-netd' || /netd|nexus-doh|doh/i.test(errMsg);
+            getAdminTelemetry().capture({
+                level: 'error',
+                category: isNetd ? 'netd-boot' : 'browser-launch',
+                message: errMsg || 'Profile network engine failed to start',
+                error: relayErr instanceof Error ? relayErr : null,
+                context: {
+                    profileId: profile?.id || null,
+                    profileName: profile?.name || null,
+                    serialNumber: profile?.serial_number ?? null,
+                    proxy: proxy || null,
+                    networkConfig: effectiveNetworkConfig || null,
+                    exitCode: relayErr?.exitCode ?? null,
+                    signal: relayErr?.signal ?? null,
+                    netdStderr: relayErr?.netdStderr ?? null,
+                    netdBin: relayErr?.netdBin ?? null,
+                    pluginsDir: relayErr?.pluginsDir ?? null
+                }
+            });
+            if (relayErr && typeof relayErr === 'object') {
+                try { relayErr.__telemetryCaptured = true; } catch {}
+            }
+        } catch {
+            // Telemetry capture must never mask the real launch error
+        }
+        throw relayErr;
     }
     let relay = relaySettled.value;
     const isPinnedRelayInstance = Boolean(relay && pinnedRelays.get(profile.id) === relay);
@@ -7262,6 +7476,37 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             udpProxied: Boolean(relay?.udpSupported)
         };
     } catch (err) {
+        if (!err?.__telemetryCaptured) {
+            try {
+                const errMsg = String(err?.message || err || '');
+                const isNetd = /netd|nexus-doh/i.test(errMsg);
+                getAdminTelemetry().capture({
+                    level: 'error',
+                    category: isNetd ? 'netd-boot' : 'browser-launch',
+                    message: errMsg || 'Local browser launch failed',
+                    error: err instanceof Error ? err : null,
+                    context: {
+                        profileId: profile?.id || null,
+                        profileName: profile?.name || null,
+                        serialNumber: profile?.serial_number ?? null,
+                        browser: browser?.label || browser?.kind || null,
+                        executable: browser?.executable || null,
+                        proxy: proxy || null,
+                        networkConfig: effectiveNetworkConfig || null,
+                        exitCode: err?.exitCode ?? null,
+                        signal: err?.signal ?? null,
+                        netdStderr: err?.netdStderr ?? null,
+                        netdBin: err?.netdBin ?? null,
+                        pluginsDir: err?.pluginsDir ?? null
+                    }
+                });
+                if (err && typeof err === 'object') {
+                    try { err.__telemetryCaptured = true; } catch {}
+                }
+            } catch {
+                // Telemetry capture must never mask the real launch error
+            }
+        }
         if (!sessionRegistered) {
             try { relay?.close(); } catch { /* ignore */ }
         }
@@ -7388,6 +7633,52 @@ const HOST = process.env.CAMOUFOX_UI_HOST || '127.0.0.1';
 const CLOUD_MODE = process.env.CAMOUFOX_CLOUD_MODE === '1';
 const STRICT_NO_DIRECT_EGRESS = process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS === '1' || CLOUD_MODE;
 const STUDIO_INTERNAL_TOKEN = String(process.env.STUDIO_INTERNAL_TOKEN || '').trim();
+
+let _adminAppUpdater = null;
+function getAdminAppUpdater() {
+    if (!_adminAppUpdater) {
+        _adminAppUpdater = createDesktopAppUpdater({
+            edition: 'admin',
+            currentVersion: STUDIO_VERSION,
+            getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
+            baseDir: __dirname,
+            getActiveProfilesCount: () => activeLocalProcesses.size
+        });
+    }
+    return _adminAppUpdater;
+}
+
+let _adminTelemetry = null;
+function getAdminTelemetry() {
+    if (!_adminTelemetry) {
+        const directEntry =
+            Boolean(process.argv[1]) &&
+            (path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) ||
+                process.argv[1].endsWith('desktop/server.mjs'));
+        const enabled =
+            !CLOUD_MODE &&
+            process.env.CAMOUFOX_TELEMETRY_DISABLED !== '1' &&
+            (directEntry ||
+                process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1' ||
+                process.env.CAMOUFOX_TELEMETRY_ENABLED === '1');
+        let resolvedStateDir = null;
+        try {
+            resolvedStateDir = enabled ? ensureStateDirectory() : getStateDirectory();
+        } catch {
+            resolvedStateDir = null;
+        }
+        _adminTelemetry = createDesktopTelemetry({
+            edition: 'admin',
+            appVersion: STUDIO_VERSION,
+            getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
+            baseDir: __dirname,
+            stateDir: resolvedStateDir,
+            collectLogs: enabled,
+            enabled
+        });
+    }
+    return _adminTelemetry;
+}
 
 function verifyInternalTokenHeader(req, expectedToken = STUDIO_INTERNAL_TOKEN) {
     const expected = String(expectedToken || '').trim();
@@ -8291,6 +8582,40 @@ function parseSingleProxyLine(rawLine) {
                     };
                 }
             }
+            // Reversed @: scheme://host:port@user:pass
+            const leftHp = rawAuth.match(/^(\[[^\]]+\]|[^/:?#\\]+):(\d+)$/);
+            if (leftHp) {
+                const host = leftHp[1].replace(/^\[|\]$/g, '');
+                const port = Number(leftHp[2]);
+                if (host && Number.isInteger(port) && port >= 1 && port <= 65535) {
+                    const colon = rawHostPart.indexOf(':');
+                    return {
+                        kind,
+                        host,
+                        port,
+                        username: colon >= 0 ? safeDecodeProxyCredential(rawHostPart.slice(0, colon)) : safeDecodeProxyCredential(rawHostPart),
+                        password: colon >= 0 ? safeDecodeProxyCredential(rawHostPart.slice(colon + 1)) : null,
+                        shape: 'Url'
+                    };
+                }
+            }
+        }
+
+        // scheme://host:port:user:pass
+        const compactScheme = lastAt === -1 && rest.replace(/\/+$/, '').match(/^(\[[^\]]+\]|[^/:?#\\\s]+):(\d+):([^:\s]+):(.+)$/);
+        if (compactScheme) {
+            const host = compactScheme[1].replace(/^\[|\]$/g, '');
+            const port = Number(compactScheme[2]);
+            if (host && Number.isInteger(port) && port >= 1 && port <= 65535) {
+                return {
+                    kind,
+                    host,
+                    port,
+                    username: safeDecodeProxyCredential(compactScheme[3]),
+                    password: safeDecodeProxyCredential(compactScheme[4]),
+                    shape: 'Url'
+                };
+            }
         }
 
         try {
@@ -8310,43 +8635,110 @@ function parseSingleProxyLine(rawLine) {
         }
     }
 
-    // user:pass@host:port
+    // Leading protocol token without "://": e.g. "socks5 1.2.3.4:1080:u:p" or "http,1.2.3.4,8080,u,p"
+    const protoPrefix = /^(socks5h?|socks4a?|socks|https?)(?:[\s,;|:\t]+)(.+)$/i.exec(line);
+    if (protoPrefix) {
+        const inner = parseSingleProxyLine(protoPrefix[2]);
+        if (inner) return { ...inner, kind: normalizeProxyKind(protoPrefix[1] === 'socks' ? 'socks5' : protoPrefix[1]), shape: 'Url' };
+    }
+
+    const isPort = (v) => /^\d{1,5}$/.test(v) && Number(v) >= 1 && Number(v) <= 65535;
+    const isHost = (v) => {
+        const h = String(v || '').trim().replace(/^\[|\]$/g, '');
+        return Boolean(h) && (/^(\d{1,3}\.){3}\d{1,3}$/.test(h) || (h.includes(':') && /^[0-9a-f:.]+$/i.test(h)) || /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(h));
+    };
+
+    // user:pass@host:port OR host:port@user:pass
     if (line.includes('@')) {
         const at = line.lastIndexOf('@');
         const left = line.slice(0, at);
         const right = line.slice(at + 1);
         const mRight = right.match(/^(.+):(\d+)$/);
-        if (mRight) {
-            const port = Number(mRight[2]);
-            if (port >= 1 && port <= 65535) {
-                const colon = left.indexOf(':');
-                return {
-                    kind: 'http',
-                    host: mRight[1].replace(/^\[|\]$/g, ''),
-                    port,
-                    username: colon >= 0 ? safeDecodeProxyCredential(left.slice(0, colon)) : safeDecodeProxyCredential(left),
-                    password: colon >= 0 ? safeDecodeProxyCredential(left.slice(colon + 1)) : null,
-                    shape: 'AtSign'
-                };
-            }
+        if (mRight && isPort(mRight[2]) && isHost(mRight[1])) {
+            const colon = left.indexOf(':');
+            return {
+                kind: 'http',
+                host: mRight[1].replace(/^\[|\]$/g, ''),
+                port: Number(mRight[2]),
+                username: colon >= 0 ? safeDecodeProxyCredential(left.slice(0, colon)) : safeDecodeProxyCredential(left),
+                password: colon >= 0 ? safeDecodeProxyCredential(left.slice(colon + 1)) : null,
+                shape: 'AtSign'
+            };
+        }
+        const firstAt = line.indexOf('@');
+        const mLeft = line.slice(0, firstAt).match(/^(.+):(\d+)$/);
+        const authRight = line.slice(firstAt + 1);
+        if (mLeft && isPort(mLeft[2]) && isHost(mLeft[1]) && authRight) {
+            const colon = authRight.indexOf(':');
+            return {
+                kind: 'http',
+                host: mLeft[1].replace(/^\[|\]$/g, ''),
+                port: Number(mLeft[2]),
+                username: colon >= 0 ? safeDecodeProxyCredential(authRight.slice(0, colon)) : safeDecodeProxyCredential(authRight),
+                password: colon >= 0 ? safeDecodeProxyCredential(authRight.slice(colon + 1)) : null,
+                shape: 'HostPortAtUserPass'
+            };
+        }
+    }
+
+    // Delimiter-separated (CSV/TSV/pipe/semicolon/whitespace) or reversed colon (user:pass:host:port)
+    if (/[\t,;|]/.test(line) || /\s+/.test(line)) {
+        const parts = (/[\t,;|]/.test(line) ? line.split(/[\t,;|]+/) : line.split(/\s+/)).map((s) => s.trim()).filter(Boolean);
+        let kind = 'http';
+        let hasScheme = false;
+        if (parts.length >= 3 && /^(socks5h?|socks|https?)$/i.test(parts[parts.length - 1])) {
+            const s = parts.pop().toLowerCase();
+            kind = normalizeProxyKind(s === 'socks' ? 'socks5' : s);
+            hasScheme = true;
+        }
+        if (parts.length === 2 && isHost(parts[0]) && isPort(parts[1])) {
+            return { kind, host: parts[0].replace(/^\[|\]$/g, ''), port: Number(parts[1]), username: null, password: null, shape: hasScheme ? 'Url' : 'HostPort' };
+        }
+        if (parts.length >= 4 && isHost(parts[0]) && isPort(parts[1])) {
+            return { kind, host: parts[0].replace(/^\[|\]$/g, ''), port: Number(parts[1]), username: parts[2] || null, password: parts.slice(3).join(':') || null, shape: hasScheme ? 'Url' : 'HostPortUserPass' };
+        }
+        if (parts.length === 4 && isHost(parts[2]) && isPort(parts[3])) {
+            return { kind, host: parts[2].replace(/^\[|\]$/g, ''), port: Number(parts[3]), username: parts[0] || null, password: parts[1] || null, shape: hasScheme ? 'Url' : 'UserPassHostPort' };
+        }
+        // "host:port user:pass" or "host:port user pass"
+        const hp0 = parts[0]?.match(/^(\[[^\]]+\]|[^:\s]+):(\d+)$/);
+        if (hp0 && isHost(hp0[1]) && isPort(hp0[2]) && (parts.length === 2 || parts.length === 3)) {
+            const auth = parts.length === 2 ? parts[1].split(':') : [parts[1], parts[2]];
+            return { kind, host: hp0[1].replace(/^\[|\]$/g, ''), port: Number(hp0[2]), username: auth[0] || null, password: auth.slice(1).join(':') || null, shape: hasScheme ? 'Url' : 'HostPortUserPass' };
         }
     }
 
     try {
         const parsed = parseProxyAddress(line);
         const port = Number(parsed?.port);
-        if (!parsed?.ip || !Number.isInteger(port) || port < 1 || port > 65535) return null;
-        return {
-            kind: normalizeProxyKind(parsed.type || 'http'),
-            host: parsed.ip.replace(/^\[|\]$/g, ''),
-            port,
-            username: parsed.username || null,
-            password: parsed.password || null,
-            shape: (parsed.username || parsed.password) ? 'HostPortUserPass' : 'HostPort'
-        };
+        if (parsed?.ip && Number.isInteger(port) && port >= 1 && port <= 65535) {
+            return {
+                kind: normalizeProxyKind(parsed.type || 'http'),
+                host: parsed.ip.replace(/^\[|\]$/g, ''),
+                port,
+                username: parsed.username || null,
+                password: parsed.password || null,
+                shape: (parsed.username || parsed.password) ? 'HostPortUserPass' : 'HostPort'
+            };
+        }
     } catch {
-        return null;
+        // Fall through
     }
+
+    // Reversed colon format: user:pass:host:port
+    const colonParts = line.split(':');
+    if (colonParts.length === 4 && isHost(colonParts[2]) && isPort(colonParts[3])) {
+        return {
+            kind: 'http',
+            host: colonParts[2].replace(/^\[|\]$/g, ''),
+            port: Number(colonParts[3]),
+            username: colonParts[0] || null,
+            password: colonParts[1] || null,
+            shape: 'UserPassHostPort'
+        };
+    }
+
+    return null;
 }
 
 function tcpProbe(host, port, timeoutMs = 2500) {
@@ -10831,16 +11223,100 @@ async function handleRpc(method, params = {}) {
                 awaiting_key: false
             };
 
-        case 'check_update':
-            return {
-                current: STUDIO_VERSION,
-                latest: null,
-                url: null,
-                download: null,
-                notes: null,
-                status: 'current',
-                message: 'Local Camoufox Studio HTTP build is up to date.'
-            };
+        case 'check_update': {
+            if (CLOUD_MODE) {
+                return {
+                    current: STUDIO_VERSION,
+                    latest: null,
+                    url: null,
+                    download: null,
+                    notes: null,
+                    status: 'current',
+                    message: 'Cloud backend mode uses server hot-update.'
+                };
+            }
+            try {
+                const res = await getAdminAppUpdater().checkUpdate({
+                    allowAutoKnock: params?.allowAutoKnock !== false
+                });
+                if (res?.status === 'unreachable') {
+                    getAdminTelemetry().capture({
+                        level: 'warn',
+                        category: 'updater',
+                        message: res.message || 'Update server unreachable',
+                        context: { action: 'check_update', result: res }
+                    });
+                }
+                return res;
+            } catch (err) {
+                try {
+                    getAdminTelemetry().capture({
+                        level: 'error',
+                        category: 'updater',
+                        error: err instanceof Error ? err : null,
+                        message: err?.message || String(err),
+                        context: { action: 'check_update', edition: 'admin', currentVersion: STUDIO_VERSION }
+                    });
+                    if (err && typeof err === 'object') {
+                        try { err.__telemetryCaptured = true; } catch {}
+                    }
+                } catch {}
+                throw err;
+            }
+        }
+
+        case 'install_update': {
+            if (CLOUD_MODE) {
+                throw new RpcError(400, '云端后端模式请使用网关热更新接口。', 'cloud_mode_unsupported');
+            }
+            try {
+                return await getAdminAppUpdater().installUpdate();
+            } catch (err) {
+                if (err?.code === 'update_in_progress') {
+                    if (err && typeof err === 'object') {
+                        try { err.__telemetryCaptured = true; } catch {}
+                    }
+                    throw err;
+                }
+                try {
+                    getAdminTelemetry().capture({
+                        level: 'error',
+                        category: 'updater',
+                        error: err instanceof Error ? err : null,
+                        message: err?.message || String(err),
+                        context: {
+                            action: 'install_update',
+                            edition: 'admin',
+                            currentVersion: STUDIO_VERSION,
+                            progress: getAdminAppUpdater().getProgress()
+                        }
+                    });
+                    if (err && typeof err === 'object') {
+                        try { err.__telemetryCaptured = true; } catch {}
+                    }
+                } catch {}
+                throw err;
+            }
+        }
+
+        case 'update_progress': {
+            if (CLOUD_MODE) {
+                return { stage: 'idle', received: 0, total: null, error: null };
+            }
+            return getAdminAppUpdater().getProgress();
+        }
+
+        case 'telemetry_report': {
+            const telemetry = getAdminTelemetry();
+            telemetry.capture({
+                level: params?.level || 'error',
+                category: params?.category || 'frontend',
+                message: params?.message || '',
+                stack: params?.stack || null,
+                context: params?.context || null
+            });
+            return { ok: true, queued: telemetry.getQueueSize() };
+        }
 
         case 'vault_status':
             return { available: true, unreadable: [] };
@@ -12292,7 +12768,7 @@ if res.returncode != 0:
 
         case 'import_proxies': {
             const lines = String(params.text || '').split(/\r?\n/);
-            const prefix = String(params.namePrefix || 'Proxy').trim();
+            const prefix = String(params.namePrefix || '').trim();
             const saved = [];
             const rejected = [];
             for (let idx = 0; idx < lines.length; idx += 1) {
@@ -12316,10 +12792,22 @@ if res.returncode != 0:
                         continue;
                     }
                 }
+                // Reuse existing proxy with identical endpoint + credentials to avoid duplicates on paste
+                const dup = state.proxies.find((x) =>
+                    String(x.host || '').toLowerCase() === parsed.host.toLowerCase() &&
+                    Number(x.port) === parsed.port &&
+                    (x.username || null) === (parsed.username || null) &&
+                    (x.password || null) === (parsed.password || null) &&
+                    (parsed.shape !== 'Url' || x.kind === parsed.kind)
+                );
+                if (dup) {
+                    saved.push({ id: dup.id, line: lineNum, host: dup.host, port: dup.port, shape: parsed.shape });
+                    continue;
+                }
                 const id = crypto.randomUUID();
                 state.proxies.push({
                     id,
-                    name: `${prefix} ${saved.length + 1}`,
+                    name: prefix ? `${prefix} ${saved.length + 1}` : `${parsed.host}:${parsed.port}`,
                     kind: parsed.kind,
                     host: parsed.host,
                     port: parsed.port,
@@ -13061,6 +13549,458 @@ if res.returncode != 0:
             };
         }
 
+        case 'export_profile_sync_bundle': {
+            return await exportProfileSyncBundle({
+                state,
+                profileId: params?.profileId,
+                resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: true }),
+                isProfileRunning: isProfileRunningForSync,
+                ...(params?.archiveCodec ? { archiveCodec: params.archiveCodec } : {})
+            });
+        }
+
+        case 'import_profile_sync_bundle': {
+            return await importProfileSyncBundle({
+                state,
+                saveState: (nextState) => saveState(nextState, { immediate: true }),
+                bundle: params?.bundle,
+                resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: false }),
+                isProfileRunning: isProfileRunningForSync,
+                mode: params?.mode || 'upsert',
+                targetProjectId: params?.targetProjectId ?? null
+            });
+        }
+
+        case 'cloud_sync_status': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持桌面端双向同步代理 RPC。', 'cloud_mode_forbidden');
+            }
+            const cfg = normalizeCloudConfig(state.cloudConfig || {});
+            const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+            try {
+                const res = await requestCloudSyncGatewayJson(cfg, {
+                    path: '/api/auth/me',
+                    method: 'GET',
+                    cookie,
+                    timeoutMs: 12_000
+                });
+                if (res.status === 200 && res.json?.user) {
+                    return {
+                        connected: true,
+                        loggedIn: true,
+                        isAdmin: Boolean(res.json.isAdmin),
+                        username: res.json.user?.username || null,
+                        role: res.json.user?.role || null,
+                        serverUrl: cfg.serverUrl,
+                        error: null
+                    };
+                }
+                if (res.status === 401) {
+                    if (cookie) setCloudSyncSessionCookie(cfg.serverUrl, '');
+                    return {
+                        connected: true,
+                        loggedIn: false,
+                        isAdmin: false,
+                        username: null,
+                        role: null,
+                        serverUrl: cfg.serverUrl,
+                        error: null
+                    };
+                }
+                return {
+                    connected: false,
+                    loggedIn: false,
+                    isAdmin: false,
+                    username: null,
+                    role: null,
+                    serverUrl: cfg.serverUrl,
+                    error: res.json?.error || `HTTP ${res.status}`
+                };
+            } catch (err) {
+                return {
+                    connected: false,
+                    loggedIn: false,
+                    isAdmin: false,
+                    username: null,
+                    role: null,
+                    serverUrl: cfg.serverUrl,
+                    error: err?.message || String(err)
+                };
+            }
+        }
+
+        case 'cloud_sync_login': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持桌面端双向同步代理 RPC。', 'cloud_mode_forbidden');
+            }
+            const username = String(params?.username || '').trim();
+            const password = String(params?.password || '');
+            if (!username || !password) {
+                throw new RpcError(400, '请输入管理员用户名和密码。', 'missing_credentials');
+            }
+            const cfg = normalizeCloudConfig(state.cloudConfig || {});
+            const loginRes = await requestCloudSyncGatewayJson(cfg, {
+                path: '/api/auth/login',
+                method: 'POST',
+                body: { username, password },
+                timeoutMs: 15_000
+            });
+            if (loginRes.status !== 200) {
+                throw new RpcError(
+                    loginRes.status || 401,
+                    loginRes.json?.error || `云端登录失败 (HTTP ${loginRes.status})`,
+                    'cloud_sync_login_failed'
+                );
+            }
+            const cookiePair = extractCloudSessionCookieFromHeaders(loginRes.headers);
+            if (!cookiePair) {
+                throw new RpcError(502, '云端登录响应未包含有效的会话 Cookie。', 'cloud_sync_missing_cookie');
+            }
+            setCloudSyncSessionCookie(cfg.serverUrl, cookiePair);
+            const meRes = await requestCloudSyncGatewayJson(cfg, {
+                path: '/api/auth/me',
+                method: 'GET',
+                cookie: cookiePair,
+                timeoutMs: 12_000
+            });
+            if (meRes.status !== 200 || !meRes.json?.user) {
+                setCloudSyncSessionCookie(cfg.serverUrl, '');
+                throw new RpcError(
+                    meRes.status || 401,
+                    meRes.json?.error || '无法验证云端管理员身份。',
+                    'cloud_sync_me_failed'
+                );
+            }
+            const isAdmin = Boolean(meRes.json.isAdmin);
+            const resolvedUsername = String(meRes.json.user.username || username);
+            const role = String(meRes.json.user.role || 'member');
+            if (!isAdmin) {
+                setCloudSyncSessionCookie(cfg.serverUrl, '');
+            } else {
+                cfg.lastUsername = resolvedUsername;
+                state.cloudConfig = cfg;
+                saveState(state);
+            }
+            return {
+                ok: true,
+                isAdmin,
+                username: resolvedUsername,
+                role
+            };
+        }
+
+        case 'cloud_sync_list_cloud': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持桌面端双向同步代理 RPC。', 'cloud_mode_forbidden');
+            }
+            const cfg = normalizeCloudConfig(state.cloudConfig || {});
+            const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+            if (!cookie) {
+                throw new RpcError(401, '请先登录云端管理员账号。', 'cloud_sync_unauthenticated');
+            }
+            const syncDuplex = getSyncDuplexManager();
+            const res = await requestCloudSyncGatewayJson(cfg, {
+                path: '/api/admin/sync/profiles',
+                method: 'GET',
+                cookie,
+                headers: buildSyncZstdAcceptHeaders(syncDuplex),
+                duplex: syncDuplex,
+                timeoutMs: 30_000
+            });
+            maybeSyncServerDictFromSyncHeaders(res.headers, syncDuplex);
+            if (res.status === 401) {
+                setCloudSyncSessionCookie(cfg.serverUrl, '');
+                throw new RpcError(401, res.json?.error || '云端管理员登录已过期，请重新登录。', 'cloud_sync_unauthenticated');
+            }
+            if (res.status === 403) {
+                throw new RpcError(403, res.json?.error || '仅管理员账号可执行本地与云端双向同步。', 'cloud_sync_forbidden');
+            }
+            if (res.status !== 200 || !res.json?.ok) {
+                throw new RpcError(res.status || 502, res.json?.error || `获取云端环境列表失败 (HTTP ${res.status})`);
+            }
+            return {
+                ok: true,
+                profiles: Array.isArray(res.json.profiles) ? res.json.profiles : [],
+                projects: Array.isArray(res.json.projects) ? res.json.projects : [],
+                proxies: Array.isArray(res.json.proxies) ? res.json.proxies : []
+            };
+        }
+
+        case 'cloud_sync_push': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持桌面端双向同步代理 RPC。', 'cloud_mode_forbidden');
+            }
+            const profileIds = Array.isArray(params?.profileIds)
+                ? params.profileIds.map((x) => String(x || '').trim()).filter(Boolean)
+                : [];
+            if (profileIds.length === 0) {
+                throw new RpcError(400, '请至少选择一个需要上传的本地环境。', 'missing_profile_ids');
+            }
+            const mode = params?.mode === 'clone' ? 'clone' : (params?.mode === undefined || params?.mode === 'upsert' ? 'upsert' : null);
+            if (!mode) {
+                throw new RpcError(400, `不支持的同步模式: ${String(params?.mode)}`, 'invalid_sync_mode');
+            }
+            const targetProjectId = params?.targetProjectId ?? null;
+            const cfg = normalizeCloudConfig(state.cloudConfig || {});
+            const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+            if (!cookie) {
+                throw new RpcError(401, '请先登录云端管理员账号。', 'cloud_sync_unauthenticated');
+            }
+            const syncDuplex = getSyncDuplexManager();
+            const results = [];
+            for (const profileId of profileIds) {
+                const currentState = loadState();
+                const localMeta = (currentState.profiles || []).find((p) => p && p.id === profileId);
+                const fallbackName = localMeta?.name || profileId;
+                try {
+                    const bundle = await exportProfileSyncBundle({
+                        state: currentState,
+                        profileId,
+                        resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: true }),
+                        isProfileRunning: isProfileRunningForSync,
+                        archiveCodec: 'tar.zst',
+                        returnBinaryBuffer: true
+                    });
+                    const archiveBuffer = bundle.archiveBuffer || null;
+                    let encoded = encodeSyncBinaryFrame({
+                        meta: { bundle, mode, targetProjectId },
+                        archiveBuffer,
+                        duplex: syncDuplex
+                    });
+                    let usedWireBytes = encoded.wireBytes;
+                    let pushRes = await requestCloudSyncGatewayBinary(cfg, {
+                        path: '/api/admin/sync/push-profile',
+                        method: 'POST',
+                        cookie,
+                        contentType: SYNC_FRAME_CONTENT_TYPE,
+                        accept: 'application/json',
+                        headers: buildSyncZstdAcceptHeaders(syncDuplex),
+                        body: encoded.frame,
+                        duplex: syncDuplex,
+                        timeoutMs: 180_000
+                    });
+
+                    // Handle 428 Precondition Required when server does not yet hold our client TX dictionary
+                    if (pushRes.status === 428 && encoded.metaEncoding === 'zstd-dict') {
+                        const missingSha = String(pushRes.json?.dictSha256 || encoded.metaDictSha256 || '').trim().toLowerCase();
+                        const dictEntry = syncDuplex?.getDict?.(missingSha) || syncDuplex?.getTxDict?.() || null;
+                        const pushedDict = dictEntry ? await pushClientTxDictForSync(cfg, dictEntry, syncDuplex) : false;
+                        if (pushedDict && dictEntry.sha256 !== encoded.metaDictSha256) {
+                            encoded = encodeSyncBinaryFrame({
+                                meta: { bundle, mode, targetProjectId },
+                                archiveBuffer,
+                                duplex: syncDuplex,
+                                preferredDictSha256: dictEntry.sha256,
+                                allowDict: true,
+                                feedToTrainer: false
+                            });
+                            usedWireBytes = encoded.wireBytes;
+                        } else if (!pushedDict) {
+                            encoded = encodeSyncBinaryFrame({
+                                meta: { bundle, mode, targetProjectId },
+                                archiveBuffer,
+                                duplex: syncDuplex,
+                                allowDict: false,
+                                feedToTrainer: false
+                            });
+                            usedWireBytes = encoded.wireBytes;
+                        }
+                        pushRes = await requestCloudSyncGatewayBinary(cfg, {
+                            path: '/api/admin/sync/push-profile',
+                            method: 'POST',
+                            cookie,
+                            contentType: SYNC_FRAME_CONTENT_TYPE,
+                            accept: 'application/json',
+                            headers: buildSyncZstdAcceptHeaders(syncDuplex),
+                            body: encoded.frame,
+                            duplex: syncDuplex,
+                            timeoutMs: 180_000
+                        });
+                    }
+
+                    // Automatic fallback to legacy application/json if talking to an older gateway (415)
+                    if (pushRes.status === 415) {
+                        const legacyBundle = {
+                            ...bundle,
+                            dataArchiveBase64: archiveBuffer ? archiveBuffer.toString('base64') : null
+                        };
+                        const legacyBody = Buffer.from(JSON.stringify({ bundle: legacyBundle, mode, targetProjectId }), 'utf8');
+                        usedWireBytes = legacyBody.length;
+                        pushRes = await requestCloudSyncGatewayBinary(cfg, {
+                            path: '/api/admin/sync/push-profile',
+                            method: 'POST',
+                            cookie,
+                            contentType: 'application/json; charset=utf-8',
+                            accept: 'application/json',
+                            body: legacyBody,
+                            duplex: syncDuplex,
+                            timeoutMs: 180_000
+                        });
+                    }
+
+                    maybeSyncServerDictFromSyncHeaders(pushRes.headers, syncDuplex);
+                    if (pushRes.status === 401) {
+                        setCloudSyncSessionCookie(cfg.serverUrl, '');
+                    }
+                    if (pushRes.status !== 200 || !pushRes.json?.ok) {
+                        results.push({
+                            profileId,
+                            profileName: bundle.profile?.name || fallbackName,
+                            ok: false,
+                            error: pushRes.json?.error || `上传失败 (HTTP ${pushRes.status})`
+                        });
+                        continue;
+                    }
+                    const compressedBytes = Number(pushRes.json.dataBytes ?? bundle.dataArchiveBytes ?? 0);
+                    const rawBytes = Number(pushRes.json.rawBytes ?? bundle.dataArchiveRawBytes ?? 0);
+                    const wireBytes = Number(pushRes.json.wireBytes ?? usedWireBytes ?? compressedBytes);
+                    const codec = pushRes.json.codec || bundle.dataArchiveCodec || (compressedBytes > 0 ? 'tar.zst' : 'none');
+                    results.push({
+                        profileId: pushRes.json.profileId || profileId,
+                        profileName: pushRes.json.profileName || bundle.profile?.name || fallbackName,
+                        ok: true,
+                        action: pushRes.json.action || 'updated',
+                        dataBytes: compressedBytes,
+                        codec,
+                        rawBytes,
+                        compressedBytes,
+                        wireBytes,
+                        savedPct: computeSyncSavedPct(rawBytes, wireBytes)
+                    });
+                } catch (err) {
+                    results.push({
+                        profileId,
+                        profileName: fallbackName,
+                        ok: false,
+                        error: err?.message || String(err)
+                    });
+                }
+            }
+            return { ok: true, results };
+        }
+
+        case 'cloud_sync_pull': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持桌面端双向同步代理 RPC。', 'cloud_mode_forbidden');
+            }
+            const profileIds = Array.isArray(params?.profileIds)
+                ? params.profileIds.map((x) => String(x || '').trim()).filter(Boolean)
+                : [];
+            if (profileIds.length === 0) {
+                throw new RpcError(400, '请至少选择一个需要拉取的云端环境。', 'missing_profile_ids');
+            }
+            const mode = params?.mode === 'clone' ? 'clone' : (params?.mode === undefined || params?.mode === 'upsert' ? 'upsert' : null);
+            if (!mode) {
+                throw new RpcError(400, `不支持的同步模式: ${String(params?.mode)}`, 'invalid_sync_mode');
+            }
+            const targetProjectId = params?.targetProjectId ?? null;
+            const cfg = normalizeCloudConfig(state.cloudConfig || {});
+            const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+            if (!cookie) {
+                throw new RpcError(401, '请先登录云端管理员账号。', 'cloud_sync_unauthenticated');
+            }
+            const syncDuplex = getSyncDuplexManager();
+            const results = [];
+            for (const profileId of profileIds) {
+                let profileName = profileId;
+                try {
+                    const pullRes = await requestCloudSyncGatewayBinary(cfg, {
+                        path: '/api/admin/sync/pull-profile',
+                        method: 'POST',
+                        cookie,
+                        contentType: 'application/json; charset=utf-8',
+                        accept: `${SYNC_FRAME_CONTENT_TYPE}, application/json`,
+                        headers: buildSyncZstdAcceptHeaders(syncDuplex),
+                        body: Buffer.from(JSON.stringify({ profileId }), 'utf8'),
+                        duplex: syncDuplex,
+                        timeoutMs: 180_000
+                    });
+                    maybeSyncServerDictFromSyncHeaders(pullRes.headers, syncDuplex);
+                    if (pullRes.status === 401) {
+                        setCloudSyncSessionCookie(cfg.serverUrl, '');
+                    }
+
+                    let bundle = null;
+                    let archiveBuffer = null;
+                    let wireBytes = pullRes.wireBytes || 0;
+
+                    if (pullRes.status === 200 && pullRes.contentType.includes(SYNC_FRAME_CONTENT_TYPE)) {
+                        const decoded = decodeSyncBinaryFrame(pullRes.rawBody, { duplex: syncDuplex });
+                        bundle = decoded.meta?.bundle || null;
+                        archiveBuffer = decoded.archiveBuffer;
+                        wireBytes = decoded.wireBytes;
+                        try {
+                            if (decoded.metaRawBuf && decoded.metaRawBuf.length > 0) {
+                                syncDuplex?.feedSample?.(decoded.metaRawBuf);
+                            }
+                        } catch {}
+                    } else if (pullRes.status === 200 && pullRes.json?.ok && pullRes.json?.bundle) {
+                        bundle = pullRes.json.bundle;
+                    } else {
+                        results.push({
+                            profileId,
+                            profileName,
+                            ok: false,
+                            error: pullRes.json?.error || `拉取失败 (HTTP ${pullRes.status})`
+                        });
+                        continue;
+                    }
+
+                    if (!bundle || typeof bundle !== 'object') {
+                        results.push({
+                            profileId,
+                            profileName,
+                            ok: false,
+                            error: '拉取响应缺少有效的环境数据包'
+                        });
+                        continue;
+                    }
+
+                    profileName = bundle.profile?.name || profileId;
+                    const imported = await importProfileSyncBundle({
+                        state: loadState(),
+                        saveState: (nextState) => saveState(nextState, { immediate: true }),
+                        bundle,
+                        archiveBuffer,
+                        resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: false }),
+                        isProfileRunning: isProfileRunningForSync,
+                        mode,
+                        targetProjectId
+                    });
+                    const compressedBytes = Number(imported.dataBytes ?? bundle.dataArchiveBytes ?? 0);
+                    const rawBytes = Number(
+                        imported.rawBytes
+                        || bundle.dataArchiveRawBytes
+                        || Number(pullRes.headers['x-sync-raw-bytes'])
+                        || 0
+                    );
+                    const codec = imported.codec
+                        || bundle.dataArchiveCodec
+                        || (String(pullRes.headers['x-sync-codec'] || '').trim() || (compressedBytes > 0 ? 'tar.zst' : 'none'));
+                    results.push({
+                        profileId: imported.profileId || profileId,
+                        profileName: imported.profileName || profileName,
+                        ok: true,
+                        action: imported.action,
+                        dataBytes: compressedBytes,
+                        codec,
+                        rawBytes,
+                        compressedBytes,
+                        wireBytes,
+                        savedPct: computeSyncSavedPct(rawBytes, wireBytes)
+                    });
+                } catch (err) {
+                    results.push({
+                        profileId,
+                        profileName,
+                        ok: false,
+                        error: err?.message || String(err)
+                    });
+                }
+            }
+            return { ok: true, results };
+        }
+
         case 'suite_restart_bridge': {
             const force = Boolean(params?.force);
             if (!force && activeLocalProcesses.size > 0) {
@@ -13360,28 +14300,66 @@ function isAllowedLoopbackRequest(req) {
     }
 }
 
-function readJsonBody(req, maxBytes = 4 * 1024 * 1024) {
+const LARGE_RPC_MAX_BODY_BYTES = 192 * 1024 * 1024;
+const LARGE_RPC_METHODS = new Set(['import_profile_sync_bundle']);
+
+function readJsonBody(req, maxBytes = 4 * 1024 * 1024, { allowLargeRpcMethods = null } = {}) {
     return new Promise((resolve, reject) => {
         const chunks = [];
         let size = 0;
+        let settled = false;
+        let effectiveMaxBytes = maxBytes;
+        let prefixChecked = !allowLargeRpcMethods;
+        let prefixText = '';
+
+        const finishReject = (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        };
+        const finishResolve = (val) => {
+            if (settled) return;
+            settled = true;
+            resolve(val);
+        };
+
         req.on('data', (chunk) => {
+            if (settled) return;
+            if (!prefixChecked) {
+                prefixText += chunk.toString('utf8', 0, Math.min(chunk.length, 512));
+                const methodMatch = prefixText.match(/^\s*\{\s*"method"\s*:\s*"([^"]+)"/);
+                if (methodMatch) {
+                    if (allowLargeRpcMethods.has(methodMatch[1])) {
+                        effectiveMaxBytes = LARGE_RPC_MAX_BODY_BYTES;
+                    }
+                    prefixChecked = true;
+                } else if (prefixText.length >= 512) {
+                    prefixChecked = true;
+                }
+            }
             size += chunk.length;
-            if (size > maxBytes) {
-                reject(new RpcError(413, 'Request body too large'));
+            if (size > effectiveMaxBytes) {
+                finishReject(new RpcError(413, 'Request body too large'));
                 req.destroy();
                 return;
             }
             chunks.push(chunk);
         });
         req.on('end', () => {
+            if (settled) return;
             try {
                 const text = Buffer.concat(chunks).toString('utf8');
-                resolve(text ? JSON.parse(text) : {});
+                const parsed = text ? JSON.parse(text) : {};
+                if (size > maxBytes && (!allowLargeRpcMethods || !allowLargeRpcMethods.has(parsed?.method))) {
+                    finishReject(new RpcError(413, 'Request body too large'));
+                    return;
+                }
+                finishResolve(parsed);
             } catch {
-                reject(new RpcError(400, 'Invalid JSON payload'));
+                finishReject(new RpcError(400, 'Invalid JSON payload'));
             }
         });
-        req.on('error', reject);
+        req.on('error', finishReject);
     });
 }
 
@@ -13479,7 +14457,8 @@ const server = http.createServer(async (req, res) => {
         proxyCloudHttpRequest(req, res, {
             serverUrl: cloudCfg.serverUrl,
             tlsFingerprintSha256: cloudCfg.tlsFingerprintSha256,
-            proxyPrefix: '/cloud-proxy'
+            proxyPrefix: '/cloud-proxy',
+            onCloudSessionCookie: (cookiePair) => setCloudSyncSessionCookie(cloudCfg.serverUrl, cookiePair)
         });
         return;
     }
@@ -13503,15 +14482,48 @@ const server = http.createServer(async (req, res) => {
             sendJson(res, 415, { ok: false, status: 415, message: 'Content-Type must be application/json.' });
             return;
         }
+        let rpcMethod = null;
+        let rpcParams = null;
         try {
-            const { method, params } = await readJsonBody(req);
+            const { method, params } = await readJsonBody(req, 4 * 1024 * 1024, {
+                allowLargeRpcMethods: LARGE_RPC_METHODS
+            });
+            rpcMethod = method;
+            rpcParams = params || {};
             if (!method || typeof method !== 'string') {
                 throw new RpcError(400, 'Missing RPC method name.');
             }
-            const result = await handleRpc(method, params || {});
+            const result = await handleRpc(method, rpcParams);
             sendJson(res, 200, { ok: true, result });
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
+            if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && err?.code !== 'update_in_progress') {
+                try {
+                    const telemetryParams = rpcMethod === 'cloud_sync_login'
+                        ? { username: rpcParams?.username || null, password: '[redacted]' }
+                        : rpcMethod === 'import_profile_sync_bundle'
+                            ? {
+                                mode: rpcParams?.mode || 'upsert',
+                                targetProjectId: rpcParams?.targetProjectId ?? null,
+                                profileId: rpcParams?.bundle?.profile?.id || null,
+                                dataArchiveBytes: rpcParams?.bundle?.dataArchiveBytes ?? null
+                            }
+                            : rpcParams;
+                    getAdminTelemetry().capture({
+                        level: status >= 500 ? 'error' : 'warn',
+                        category: 'rpc-error',
+                        message: err?.message || 'Internal bridge error',
+                        error: err instanceof Error ? err : null,
+                        context: {
+                            method: rpcMethod,
+                            params: telemetryParams,
+                            status,
+                            code: err?.code || null,
+                            body: err?.body || null
+                        }
+                    });
+                } catch {}
+            }
             sendJson(res, status, {
                 ok: false,
                 status,
@@ -13702,6 +14714,15 @@ const closeAllBridgeResources = async () => {
         })
     );
     try { flushPendingStateSync(); } catch {}
+    if (_adminTelemetry && _adminTelemetry.isEnabled()) {
+        try {
+            await Promise.race([
+                Promise.allSettled([_adminTelemetry.flush(), _adminTelemetry.flushLogs()]),
+                new Promise((r) => setTimeout(r, 800))
+            ]);
+        } catch {}
+        try { _adminTelemetry.dispose(); } catch {}
+    }
 };
 
 const gracefulBridgeShutdown = () => {
@@ -14073,6 +15094,9 @@ const isDirectEntry =
         process.argv[1].endsWith('desktop/server.mjs'));
 
 if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
+    if (!CLOUD_MODE) {
+        getAdminTelemetry().installGlobalHooks();
+    }
     server.listen(PORT, HOST, () => {
         const addr = server.address();
         if (addr && typeof addr === 'object' && Number.isInteger(addr.port) && addr.port > 0) {
@@ -14093,6 +15117,19 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
                 void ensureCamoufoxEngineInstalledBackground().catch(() => {});
             }
             try { loadState(); } catch {}
+            if (!CLOUD_MODE) {
+                getAdminTelemetry().capture({
+                    level: 'info',
+                    category: 'app-boot',
+                    message: `Camoufox Studio v${STUDIO_VERSION} booted`,
+                    context: {
+                        port: getBoundServerPort(),
+                        pid: process.pid,
+                        reexecGeneration: BRIDGE_REEXEC_GENERATION,
+                        stateDir
+                    }
+                });
+            }
             void refreshRunningProfilePidsAsync(true).catch(() => {});
             if (!CLOUD_MODE && isCamoufoxModuleResolvable()) {
                 void installPersistentHostGpuCache(stateDir).catch(() => {});

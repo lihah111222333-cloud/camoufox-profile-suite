@@ -10,11 +10,40 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import tls from 'node:tls';
+import zlib from 'node:zlib';
+
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __bridgeFilename = fileURLToPath(import.meta.url);
+const __bridgeDirname = path.dirname(__bridgeFilename);
+
+function loadBundledCloudDefaults() {
+    for (const candidate of [
+        path.join(__bridgeDirname, 'cloud-defaults.json'),
+        path.resolve(__bridgeDirname, '..', 'desktop', 'cloud-defaults.json')
+    ]) {
+        try {
+            if (!fs.existsSync(candidate)) continue;
+            const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8'));
+            if (parsed && typeof parsed === 'object') return parsed;
+        } catch {
+            // ignore unreadable defaults
+        }
+    }
+    return {};
+}
+
+const BUNDLED_CLOUD_DEFAULTS = loadBundledCloudDefaults();
 
 export const DEFAULT_CLOUD_CONFIG = Object.freeze({
-    serverUrl: 'https://156.240.236.16:8443',
-    knockToken: '',
-    tlsFingerprintSha256: 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
+    serverUrl: String(BUNDLED_CLOUD_DEFAULTS.serverUrl || 'https://156.240.236.16:8443').trim(),
+    knockToken: String(BUNDLED_CLOUD_DEFAULTS.knockToken || '').trim(),
+    tlsFingerprintSha256: String(
+        BUNDLED_CLOUD_DEFAULTS.tlsFingerprintSha256
+        || 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57'
+    ).trim(),
     lastUsername: '',
     lastKnockedAt: null
 });
@@ -172,6 +201,218 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
     });
 }
 
+export function extractCloudSessionCookieFromHeaders(headers, cookieName = 'cfx_cloud_token') {
+    if (!headers || typeof headers !== 'object') return undefined;
+    const rawSetCookie = headers['set-cookie'];
+    if (!rawSetCookie) return undefined;
+    const list = Array.isArray(rawSetCookie) ? rawSetCookie : [rawSetCookie];
+    const prefix = `${cookieName}=`;
+    let found = undefined;
+    for (const rawItem of list) {
+        const str = String(rawItem || '').trim();
+        if (!str.startsWith(prefix)) continue;
+        const firstPart = str.split(';')[0].trim();
+        const val = firstPart.slice(prefix.length).trim();
+        const isCleared = !val
+            || /;\s*Max-Age\s*=\s*0(?:\s*;|\s*$)/i.test(str)
+            || /;\s*Expires\s*=\s*Thu,\s*01\s+Jan\s+1970/i.test(str);
+        found = isCleared ? '' : `${cookieName}=${val}`;
+    }
+    return found;
+}
+
+function extractCookiePairFromCookieHeader(cookieHeader, cookieName = 'cfx_cloud_token') {
+    if (!cookieHeader || typeof cookieHeader !== 'string') return '';
+    const prefix = `${cookieName}=`;
+    for (const part of cookieHeader.split(';')) {
+        const trimmed = part.trim();
+        if (trimmed.startsWith(prefix)) {
+            const val = trimmed.slice(prefix.length).trim();
+            return val ? `${cookieName}=${val}` : '';
+        }
+    }
+    return '';
+}
+
+function decodeCloudResponseBody(rawBuf, headers = {}, duplex = null) {
+    const enc = String(headers?.['content-encoding'] || 'identity').trim().toLowerCase() || 'identity';
+    if (enc === 'identity' || rawBuf.length === 0) {
+        return { body: rawBuf, encoding: 'identity' };
+    }
+    if ((enc === 'zstd' || enc === 'zstd-dict') && duplex && typeof duplex.decompressPayload === 'function') {
+        const dictSha256 = String(headers?.['x-zstd-dict-sha256'] || '').trim().toLowerCase() || null;
+        const dec = duplex.decompressPayload(rawBuf, { encoding: enc, dictSha256 });
+        return { body: dec.body, encoding: dec.encoding };
+    }
+    if (enc === 'zstd') {
+        return { body: zlib.zstdDecompressSync(rawBuf), encoding: 'zstd' };
+    }
+    if (enc === 'gzip') {
+        return { body: zlib.gunzipSync(rawBuf), encoding: 'gzip' };
+    }
+    return { body: rawBuf, encoding: enc };
+}
+
+export async function requestCloudGatewayBinary(
+    serverUrl,
+    {
+        path: reqPath = '/',
+        method = 'POST',
+        tlsFingerprintSha256 = '',
+        cookie = '',
+        body = null,
+        contentType = 'application/octet-stream',
+        accept = 'application/x-camoufox-sync, application/json',
+        headers: extraHeaders = {},
+        duplex = null,
+        timeoutMs = 180_000
+    } = {}
+) {
+    const parsed = new URL(serverUrl);
+    const isHttps = parsed.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
+
+    const normalizedPath = String(reqPath || '/').startsWith('/')
+        ? String(reqPath || '/')
+        : `/${String(reqPath || '')}`;
+
+    const headers = {
+        Accept: accept,
+        Host: parsed.host,
+        Origin: parsed.origin,
+        ...extraHeaders
+    };
+    if (cookie) {
+        headers.Cookie = String(cookie);
+    }
+
+    let payloadBuf = null;
+    if (body !== null && body !== undefined) {
+        payloadBuf = Buffer.isBuffer(body)
+            ? body
+            : (body instanceof Uint8Array
+                ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+                : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8'));
+        if (!headers['Content-Type'] && !headers['content-type']) {
+            headers['Content-Type'] = contentType;
+        }
+        headers['Content-Length'] = String(payloadBuf.length);
+    }
+
+    return new Promise((resolve, reject) => {
+        const opts = {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port: parsed.port || (isHttps ? 443 : 80),
+            path: normalizedPath,
+            method: String(method || 'POST').toUpperCase(),
+            headers,
+            timeout: Number(timeoutMs) > 0 ? Number(timeoutMs) : 180_000
+        };
+        if (isHttps) {
+            opts.rejectUnauthorized = !pinnedFp;
+            if (pinnedFp) {
+                opts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+            }
+        }
+
+        const req = mod.request(opts, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+                const rawBody = Buffer.concat(chunks);
+                let decoded;
+                try {
+                    decoded = decodeCloudResponseBody(rawBody, res.headers, duplex);
+                } catch (err) {
+                    reject(err);
+                    return;
+                }
+                const resContentType = String(res.headers['content-type'] || '').toLowerCase();
+                const isBinaryFrame = resContentType.includes('application/x-camoufox-sync')
+                    || resContentType.includes('application/octet-stream');
+                let text = null;
+                let json = null;
+                if (!isBinaryFrame) {
+                    text = decoded.body.toString('utf8');
+                    try {
+                        json = text ? JSON.parse(text) : null;
+                    } catch {
+                        json = null;
+                    }
+                }
+                resolve({
+                    status: res.statusCode || 0,
+                    headers: res.headers,
+                    contentType: resContentType,
+                    encoding: decoded.encoding,
+                    rawBody,
+                    body: decoded.body,
+                    wireBytes: rawBody.length,
+                    json,
+                    text
+                });
+            });
+            res.on('error', reject);
+        });
+
+        req.on('timeout', () => {
+            req.destroy(new Error('云服务器响应超时（若尚未敲门，请先执行 5 秒敲门放行）'));
+        });
+        req.on('error', reject);
+
+        if (payloadBuf) {
+            req.write(payloadBuf);
+        }
+        req.end();
+    });
+}
+
+export async function requestCloudGatewayJson(
+    serverUrl,
+    {
+        path: reqPath = '/',
+        method = 'GET',
+        tlsFingerprintSha256 = '',
+        cookie = '',
+        body = null,
+        contentType = 'application/json; charset=utf-8',
+        accept = 'application/json',
+        headers: extraHeaders = {},
+        rawResponse = false,
+        duplex = null,
+        timeoutMs = 120_000
+    } = {}
+) {
+    const res = await requestCloudGatewayBinary(serverUrl, {
+        path: reqPath,
+        method,
+        tlsFingerprintSha256,
+        cookie,
+        body,
+        contentType,
+        accept,
+        headers: extraHeaders,
+        duplex,
+        timeoutMs
+    });
+    const out = {
+        status: res.status,
+        headers: res.headers,
+        json: res.json,
+        text: res.text ?? ''
+    };
+    if (rawResponse) {
+        out.contentType = res.contentType;
+        out.encoding = res.encoding;
+        out.rawBody = res.rawBody;
+        out.body = res.body;
+        out.wireBytes = res.wireBytes;
+    }
+    return out;
+}
+
 function rewriteLocationHeader(location, upstreamOrigin, proxyPrefix) {
     if (!location || typeof location !== 'string') return location;
     if (location.startsWith(upstreamOrigin)) {
@@ -203,10 +444,17 @@ function rewriteCloudHtmlForProxy(html, proxyPrefix) {
         .replace(/(['"`])\/viewer\.html/g, `$1${proxyPrefix}/viewer.html`)
         .replace(/location\.href\s*=\s*['"]\/['"]/g, `location.href='${proxyPrefix}/'`)
         .replace(/`\$\{proto\}\/\/\$\{location\.host\}\/ws\/vnc\//g, '`${proto}//${location.host}' + proxyPrefix + '/ws/vnc/')
-        .replace(/res\.stream\.viewerUrl/g, `(res.stream.viewerUrl.startsWith('/') ? '${proxyPrefix}' + res.stream.viewerUrl : res.stream.viewerUrl)`);
+        .replace(
+            /res(\?)?\.stream(\?)?\.viewerUrl/g,
+            `(typeof res?.stream?.viewerUrl === 'string' && res.stream.viewerUrl.startsWith('/') && !res.stream.viewerUrl.startsWith('${proxyPrefix}/') ? '${proxyPrefix}' + res.stream.viewerUrl : res?.stream?.viewerUrl)`
+        );
 }
 
-export function proxyCloudHttpRequest(req, res, { serverUrl, tlsFingerprintSha256 = '', proxyPrefix = '/cloud-proxy' }) {
+export function proxyCloudHttpRequest(
+    req,
+    res,
+    { serverUrl, tlsFingerprintSha256 = '', proxyPrefix = '/cloud-proxy', onCloudSessionCookie = null }
+) {
     let parsedTarget;
     try {
         parsedTarget = new URL(serverUrl);
@@ -262,6 +510,17 @@ export function proxyCloudHttpRequest(req, res, { serverUrl, tlsFingerprintSha25
         }
         if (resHeaders['location']) {
             resHeaders['location'] = rewriteLocationHeader(resHeaders['location'], parsedTarget.origin, proxyPrefix);
+        }
+        if (typeof onCloudSessionCookie === 'function') {
+            const setCookieCaptured = extractCloudSessionCookieFromHeaders(upstreamRes.headers);
+            if (setCookieCaptured !== undefined) {
+                try { onCloudSessionCookie(setCookieCaptured); } catch {}
+            } else if ((upstreamRes.statusCode || 0) >= 200 && (upstreamRes.statusCode || 0) < 400) {
+                const reqCookiePair = extractCookiePairFromCookieHeader(req.headers?.cookie);
+                if (reqCookiePair) {
+                    try { onCloudSessionCookie(reqCookiePair); } catch {}
+                }
+            }
         }
         if (resHeaders['set-cookie']) {
             resHeaders['set-cookie'] = rewriteSetCookieForLocalLoopback(resHeaders['set-cookie'], proxyPrefix);

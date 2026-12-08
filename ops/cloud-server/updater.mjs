@@ -13,7 +13,7 @@ const __dirname = path.dirname(__filename);
 const DEFAULT_APP_ROOT = path.resolve(__dirname, '..');
 
 export const DEFAULT_MAX_ARCHIVE_BYTES = 150 * 1024 * 1024;
-export const DEFAULT_MAX_CLIENT_ASSET_BYTES = 512 * 1024 * 1024;
+export const DEFAULT_MAX_CLIENT_ASSET_BYTES = Math.floor(2.5 * 1024 * 1024 * 1024);
 export const DEFAULT_MAX_BACKUPS = 5;
 export const DEFAULT_RESTART_DELAY_MS = 400;
 
@@ -1107,25 +1107,63 @@ export function createCloudUpdater(options = {}) {
         }
     }
 
-    function getLatestClientRelease() {
+    function normalizeEdition(rawEdition, filename = '') {
+        const clean = String(rawEdition || '').trim().toLowerCase();
+        if (clean === 'admin' || clean === 'studio') return 'admin';
+        if (clean === 'client' || clean === 'cloud' || clean === 'subaccount') return 'client';
+        if (!clean && filename) {
+            const lower = String(filename).toLowerCase();
+            if (lower.includes('studio') || lower.includes('admin')) return 'admin';
+            if (lower.includes('cloud') || lower.includes('client')) return 'client';
+        }
+        return '';
+    }
+
+    function inferAssetKind(filename, rawKind = '') {
+        const cleanKind = String(rawKind || '').trim().toLowerCase();
+        if (cleanKind === 'app-patch' || cleanKind === 'dmg' || cleanKind === 'installer') return cleanKind;
+        const lower = String(filename || '').toLowerCase();
+        if (lower.endsWith('.tar.gz') || lower.endsWith('.tgz')) return 'app-patch';
+        if (lower.endsWith('.dmg')) return 'dmg';
+        return 'installer';
+    }
+
+    function getLatestClientRelease({ edition = '' } = {}) {
         const latestPath = path.join(releasesDir, 'latest.json');
+        let parsed = null;
         try {
             if (!fs.existsSync(latestPath)) return null;
-            const parsed = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
-            return parsed && typeof parsed === 'object' ? parsed : null;
+            parsed = JSON.parse(fs.readFileSync(latestPath, 'utf8'));
+            if (!parsed || typeof parsed !== 'object') return null;
         } catch {
             return null;
         }
+        const ed = normalizeEdition(edition);
+        if (ed) {
+            if (parsed.editions && typeof parsed.editions === 'object' && parsed.editions[ed]) {
+                return parsed.editions[ed];
+            }
+            // Legacy manifest without editions map: fall back only if not explicitly tagged for another edition
+            if (!parsed.edition || normalizeEdition(parsed.edition) === ed) {
+                return parsed;
+            }
+            return null;
+        }
+        return parsed;
     }
 
-    function publishClientRelease({
+    function commitClientReleaseAsset({
         version,
+        edition = '',
         platform = 'universal',
         filename,
-        buffer,
+        kind = '',
+        tmpPath,
+        size,
+        digest,
         notes = '',
         actor = 'admin'
-    } = {}) {
+    }) {
         const cleanVersion = String(version || '').trim();
         if (!cleanVersion || !/^[A-Za-z0-9._-]{1,64}$/.test(cleanVersion)) {
             throw createHttpError('无效的客户端版本号', 400, 'INVALID_VERSION');
@@ -1138,7 +1176,107 @@ export function createCloudUpdater(options = {}) {
         if (!SAFE_ASSET_NAME_RE.test(cleanFilename) || cleanFilename === 'latest.json' || cleanFilename.includes('..')) {
             throw createHttpError('无效的发布文件名', 400, 'INVALID_FILENAME');
         }
+        if (!Number.isFinite(size) || size <= 0) {
+            throw createHttpError('客户端发布文件为空', 400, 'EMPTY_ASSET');
+        }
+        if (size > maxClientAssetBytes) {
+            throw createHttpError('客户端发布文件超过最大限制', 413, 'ASSET_TOO_LARGE');
+        }
 
+        fs.mkdirSync(releasesDir, { recursive: true });
+        const destPath = path.resolve(releasesDir, cleanFilename);
+        if (!destPath.startsWith(releasesDir + path.sep)) {
+            throw createHttpError('非法发布文件路径', 400, 'INVALID_FILENAME');
+        }
+
+        fs.renameSync(tmpPath, destPath);
+
+        const cleanEdition = normalizeEdition(edition, cleanFilename);
+        const assetKind = inferAssetKind(cleanFilename, kind);
+        const now = new Date().toISOString();
+        const existing = getLatestClientRelease();
+        const topPlatforms = {
+            ...(existing && existing.version === cleanVersion && existing.platforms && typeof existing.platforms === 'object'
+                ? existing.platforms
+                : {})
+        };
+
+        const assetRecord = {
+            filename: cleanFilename,
+            edition: cleanEdition || null,
+            platform: cleanPlatform,
+            kind: assetKind,
+            size,
+            sha256: digest,
+            uploadedAt: now,
+            uploadedBy: String(actor || 'admin'),
+            downloadPath: `/api/releases/download/${encodeURIComponent(cleanFilename)}`
+        };
+        topPlatforms[cleanPlatform] = assetRecord;
+
+        const existingEditions = (existing && existing.editions && typeof existing.editions === 'object')
+            ? { ...existing.editions }
+            : {};
+
+        if (cleanEdition) {
+            const prevEd = existingEditions[cleanEdition];
+            const edPlatforms = {
+                ...(prevEd && prevEd.version === cleanVersion && prevEd.platforms && typeof prevEd.platforms === 'object'
+                    ? prevEd.platforms
+                    : {})
+            };
+            edPlatforms[cleanPlatform] = assetRecord;
+            existingEditions[cleanEdition] = {
+                edition: cleanEdition,
+                version: cleanVersion,
+                notes: String(notes || '').slice(0, 8000),
+                publishedAt: now,
+                publishedBy: String(actor || 'admin'),
+                platforms: edPlatforms
+            };
+        }
+
+        const manifest = {
+            version: cleanVersion,
+            notes: String(notes || '').slice(0, 8000),
+            publishedAt: now,
+            publishedBy: String(actor || 'admin'),
+            platforms: topPlatforms,
+            editions: existingEditions
+        };
+        writeJsonAtomic(path.join(releasesDir, 'latest.json'), manifest);
+        emitAudit('updater.client_release_published', {
+            version: cleanVersion,
+            edition: cleanEdition || null,
+            platform: cleanPlatform,
+            kind: assetKind,
+            filename: cleanFilename,
+            size,
+            sha256: digest
+        });
+
+        return {
+            ok: true,
+            release: manifest,
+            editionRelease: cleanEdition ? existingEditions[cleanEdition] : null,
+            asset: assetRecord
+        };
+    }
+
+    function publishClientRelease({
+        version,
+        edition = '',
+        platform = 'universal',
+        filename,
+        kind = '',
+        buffer,
+        notes = '',
+        actor = 'admin'
+    } = {}) {
+        const cleanFilename = String(filename || '').trim();
+        if (!SAFE_ASSET_NAME_RE.test(cleanFilename) || cleanFilename === 'latest.json' || cleanFilename.includes('..')) {
+            throw createHttpError('无效的发布文件名', 400, 'INVALID_FILENAME');
+        }
         const dataBuf = Buffer.isBuffer(buffer) ? buffer : Buffer.from(buffer || '');
         if (dataBuf.length === 0) {
             throw createHttpError('客户端发布文件为空', 400, 'EMPTY_ASSET');
@@ -1155,49 +1293,105 @@ export function createCloudUpdater(options = {}) {
 
         const tmpPath = `${destPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
         fs.writeFileSync(tmpPath, dataBuf);
-        fs.renameSync(tmpPath, destPath);
+        try {
+            return commitClientReleaseAsset({
+                version,
+                edition,
+                platform,
+                filename: cleanFilename,
+                kind,
+                tmpPath,
+                size: dataBuf.length,
+                digest: sha256Hex(dataBuf),
+                notes,
+                actor
+            });
+        } catch (err) {
+            try { fs.rmSync(tmpPath, { force: true }); } catch {}
+            throw err;
+        }
+    }
 
-        const digest = sha256Hex(dataBuf);
-        const now = new Date().toISOString();
-        const existing = getLatestClientRelease();
-        const platforms = {
-            ...(existing && existing.version === cleanVersion && existing.platforms && typeof existing.platforms === 'object'
-                ? existing.platforms
-                : {})
-        };
+    function publishClientReleaseFromFile({
+        version,
+        edition = '',
+        platform = 'universal',
+        filename,
+        kind = '',
+        filePath,
+        size,
+        sha256,
+        notes = '',
+        actor = 'admin'
+    } = {}) {
+        const cleanFilename = String(filename || '').trim();
+        if (!SAFE_ASSET_NAME_RE.test(cleanFilename) || cleanFilename === 'latest.json' || cleanFilename.includes('..')) {
+            throw createHttpError('无效的发布文件名', 400, 'INVALID_FILENAME');
+        }
+        if (!filePath || !fs.existsSync(filePath)) {
+            throw createHttpError('上传临时文件不存在', 400, 'EMPTY_ASSET');
+        }
+        fs.mkdirSync(releasesDir, { recursive: true });
+        const destPath = path.resolve(releasesDir, cleanFilename);
+        if (!destPath.startsWith(releasesDir + path.sep)) {
+            throw createHttpError('非法发布文件路径', 400, 'INVALID_FILENAME');
+        }
+        // Ensure temp file is on the same filesystem before atomic rename
+        let stagedTmp = filePath;
+        const localTmp = `${destPath}.tmp.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}`;
+        try {
+            fs.renameSync(filePath, localTmp);
+            stagedTmp = localTmp;
+        } catch {
+            fs.copyFileSync(filePath, localTmp);
+            try { fs.rmSync(filePath, { force: true }); } catch {}
+            stagedTmp = localTmp;
+        }
+        try {
+            return commitClientReleaseAsset({
+                version,
+                edition,
+                platform,
+                filename: cleanFilename,
+                kind,
+                tmpPath: stagedTmp,
+                size,
+                digest: sha256,
+                notes,
+                actor
+            });
+        } catch (err) {
+            try { fs.rmSync(stagedTmp, { force: true }); } catch {}
+            throw err;
+        }
+    }
 
-        const assetRecord = {
-            filename: cleanFilename,
-            platform: cleanPlatform,
-            size: dataBuf.length,
-            sha256: digest,
-            uploadedAt: now,
-            uploadedBy: String(actor || 'admin'),
-            downloadPath: `/api/releases/download/${encodeURIComponent(cleanFilename)}`
-        };
-        platforms[cleanPlatform] = assetRecord;
-
-        const manifest = {
-            version: cleanVersion,
-            notes: String(notes || '').slice(0, 8000),
-            publishedAt: now,
-            publishedBy: String(actor || 'admin'),
-            platforms
-        };
-        writeJsonAtomic(path.join(releasesDir, 'latest.json'), manifest);
-        emitAudit('updater.client_release_published', {
-            version: cleanVersion,
-            platform: cleanPlatform,
-            filename: cleanFilename,
-            size: dataBuf.length,
-            sha256: digest
-        });
-
-        return {
-            ok: true,
-            release: manifest,
-            asset: assetRecord
-        };
+    function findAssetSha256InManifest(filename, size) {
+        const manifest = getLatestClientRelease();
+        if (!manifest || typeof manifest !== 'object') return '';
+        const candidates = [];
+        if (manifest.platforms && typeof manifest.platforms === 'object') {
+            candidates.push(...Object.values(manifest.platforms));
+        }
+        if (manifest.editions && typeof manifest.editions === 'object') {
+            for (const ed of Object.values(manifest.editions)) {
+                if (ed && ed.platforms && typeof ed.platforms === 'object') {
+                    candidates.push(...Object.values(ed.platforms));
+                }
+            }
+        }
+        for (const item of candidates) {
+            if (
+                item
+                && item.filename === filename
+                && typeof item.sha256 === 'string'
+                && /^[a-f0-9]{64}$/i.test(item.sha256.trim())
+                && (!Number.isFinite(Number(item.size)) || Number(item.size) === size)
+            ) {
+                return item.sha256.trim().toLowerCase();
+            }
+        }
+        return '';
     }
 
     function resolveReleaseAsset(filename) {
@@ -1212,11 +1406,16 @@ export function createCloudUpdater(options = {}) {
         try {
             const st = fs.lstatSync(resolved);
             if (!st.isFile() || st.isSymbolicLink()) return null;
+            const manifestSha = findAssetSha256InManifest(raw, st.size);
+            const etag = manifestSha
+                ? `"${manifestSha}"`
+                : `"${st.size}-${Math.trunc(st.mtimeMs)}"`;
             return {
                 filename: raw,
                 filePath: resolved,
                 size: st.size,
-                mtime: st.mtime
+                mtime: st.mtime,
+                etag
             };
         } catch {
             return null;
@@ -1245,6 +1444,7 @@ export function createCloudUpdater(options = {}) {
         cancelPendingRestart,
         getLatestClientRelease,
         publishClientRelease,
+        publishClientReleaseFromFile,
         resolveReleaseAsset,
         listBackups,
         isAllowedRelativePath

@@ -12,11 +12,13 @@
       --text: #e6edf3;
       --muted: #8b949e;
       --accent: #3b82f6;
+      --accent-hover: #2563eb;
       --danger: #ef4444;
       --ok: #22c55e;
     }
     * { box-sizing: border-box; margin: 0; padding: 0; }
-    html, body { width: 100%; height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; overflow: hidden; }
+    html, body { width: 100%; height: 100%; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif; overflow: hidden; }
+    .hidden { display: none !important; }
     .topbar {
       height: 44px;
       background: var(--panel);
@@ -28,11 +30,13 @@
       gap: 12px;
       font-size: 13px;
     }
-    .left, .right { display: flex; align-items: center; gap: 10px; }
-    .dot { width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; display: inline-block; }
+    .left, .right { display: flex; align-items: center; gap: 10px; min-width: 0; }
+    .left { overflow: hidden; }
+    #title, #statusText { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .dot { width: 9px; height: 9px; border-radius: 50%; background: #f59e0b; display: inline-block; flex-shrink: 0; }
     .dot.ok { background: var(--ok); }
     .dot.err { background: var(--danger); }
-    .badge { padding: 2px 8px; border-radius: 999px; background: rgba(59,130,246,.16); color: #93c5fd; font-size: 11px; border: 1px solid rgba(59,130,246,.3); }
+    .badge { padding: 2px 8px; border-radius: 999px; background: rgba(59,130,246,.16); color: #93c5fd; font-size: 11px; border: 1px solid rgba(59,130,246,.3); white-space: nowrap; flex-shrink: 0; }
     button {
       background: #1f2937;
       color: var(--text);
@@ -41,9 +45,15 @@
       padding: 5px 10px;
       font-size: 12px;
       cursor: pointer;
+      white-space: nowrap;
+      transition: background .15s, border-color .15s;
     }
     button:hover:not(:disabled) { background: #2c374b; }
     button:disabled { opacity: .5; cursor: not-allowed; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 500; }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+    button.back-btn { background: rgba(59,130,246,.16); border-color: rgba(59,130,246,.42); color: #dbeafe; font-weight: 500; }
+    button.back-btn:hover:not(:disabled) { background: rgba(59,130,246,.28); }
     button.danger { background: rgba(239,68,68,.18); border-color: rgba(239,68,68,.45); color: #fecaca; }
     button.danger:hover:not(:disabled) { background: rgba(239,68,68,.32); }
     #screen {
@@ -69,11 +79,85 @@
     #overlay.show { display: flex; }
     #overlay h2 { font-size: 18px; }
     #overlay p { color: var(--muted); max-width: 460px; font-size: 13px; }
+    /* In-DOM modal (WKWebView safe replacement for native prompt/confirm/alert) */
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(0, 0, 0, 0.68);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      z-index: 60;
+      padding: 16px;
+    }
+    .modal-card {
+      width: 100%;
+      max-width: 460px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.55);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal-card h3 { font-size: 15px; font-weight: 600; color: var(--text); }
+    .modal-desc { font-size: 13px; color: var(--muted); line-height: 1.55; }
+    .modal-warn {
+      background: rgba(239,68,68,.14);
+      border: 1px solid rgba(239,68,68,.4);
+      color: #fecaca;
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 13px;
+      line-height: 1.55;
+    }
+    .modal-card textarea {
+      width: 100%;
+      min-height: 110px;
+      resize: vertical;
+      background: #0b0e14;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    .modal-card textarea:focus { outline: none; border-color: var(--accent); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+    /* In-DOM toast */
+    .toast {
+      position: fixed;
+      top: 56px;
+      right: 16px;
+      max-width: 420px;
+      z-index: 70;
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      line-height: 1.45;
+      background: rgba(20, 25, 35, 0.96);
+      border: 1px solid var(--border);
+      color: var(--text);
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    }
+    .toast.error {
+      background: rgba(69, 18, 22, 0.96);
+      border-color: rgba(239, 68, 68, 0.55);
+      color: #fecaca;
+    }
+    .toast.ok {
+      background: rgba(15, 42, 28, 0.96);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #bbf7d0;
+    }
   </style>
 </head>
 <body>
   <div class="topbar">
     <div class="left">
+      <button id="btnBackToConsole" type="button" class="back-btn hidden" title="返回环境列表（云端浏览器将继续在后台运行）">← 返回列表</button>
       <span id="dot" class="dot"></span>
       <strong id="title">云端浏览器</strong>
       <span id="statusText" style="color:var(--muted)">正在连接云端画面...</span>
@@ -97,12 +181,42 @@
     </div>
   </div>
 
+  <!-- In-DOM Clipboard Modal -->
+  <div id="clipModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="clipModalTitle">
+    <div class="modal-card">
+      <h3 id="clipModalTitle">同步文本到云端剪贴板</h3>
+      <p class="modal-desc">输入要通过 RFB 剪贴板发送到云端浏览器的文本，发送后请在远程浏览器画面内按 Ctrl+V 粘贴。</p>
+      <textarea id="clipInput" placeholder="在此粘贴或输入需要发送到云端浏览器的文本..."></textarea>
+      <div class="modal-actions">
+        <button id="btnClipCancel" type="button">取消</button>
+        <button id="btnClipSend" type="button" class="primary">发送到云端</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-DOM Stop Confirmation Modal -->
+  <div id="stopModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="stopModalTitle">
+    <div class="modal-card">
+      <h3 id="stopModalTitle">确认关闭此云端浏览器实例？</h3>
+      <div class="modal-warn">关闭后所有 Cookie 与登录态自动保存在服务器，本机不留任何数据。</div>
+      <div class="modal-actions">
+        <button id="btnStopCancel" type="button">取消</button>
+        <button id="btnStopConfirm" type="button" class="danger">确认关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-DOM Toast Notification -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
   <script type="module">
     import RFB from '/novnc/core/rfb.js';
 
     const params = new URLSearchParams(location.search);
     const profileId = params.get('profile') || '';
     const profileName = params.get('name') || profileId;
+    const basePrefix = location.pathname.replace(/\/viewer\.html(?:\/.*)?$/i, '').replace(/\/+$/, '');
+    const isFramed = window.self !== window.top;
 
     const dot = document.getElementById('dot');
     const titleEl = document.getElementById('title');
@@ -111,12 +225,25 @@
     const overlay = document.getElementById('overlay');
     const ovTitle = document.getElementById('ovTitle');
     const ovDetail = document.getElementById('ovDetail');
+    const btnBackToConsole = document.getElementById('btnBackToConsole');
     const btnScale = document.getElementById('btnScale');
     const btnResize = document.getElementById('btnResize');
     const btnClip = document.getElementById('btnClip');
     const btnStop = document.getElementById('btnStop');
     const btnReconnect = document.getElementById('btnReconnect');
     const btnReturn = document.getElementById('btnReturn');
+    const clipModal = document.getElementById('clipModal');
+    const clipInput = document.getElementById('clipInput');
+    const btnClipCancel = document.getElementById('btnClipCancel');
+    const btnClipSend = document.getElementById('btnClipSend');
+    const stopModal = document.getElementById('stopModal');
+    const btnStopCancel = document.getElementById('btnStopCancel');
+    const btnStopConfirm = document.getElementById('btnStopConfirm');
+    const toastEl = document.getElementById('toast');
+
+    if (isFramed && btnBackToConsole) {
+      btnBackToConsole.classList.remove('hidden');
+    }
 
     titleEl.textContent = `环境：${profileName}`;
     document.title = `${profileName} — Camoufox 云端浏览器`;
@@ -125,6 +252,55 @@
     let scaleOn = true;
     let resizeSessionOn = false;
     let stopping = false;
+    let toastTimer = null;
+
+    function showToast(message, kind = 'info', durationMs = 4500) {
+      if (toastTimer) {
+        clearTimeout(toastTimer);
+        toastTimer = null;
+      }
+      if (!message) {
+        toastEl.classList.add('hidden');
+        toastEl.textContent = '';
+        return;
+      }
+      toastEl.textContent = String(message);
+      toastEl.className = `toast${kind === 'error' ? ' error' : (kind === 'ok' ? ' ok' : '')}`;
+      toastTimer = setTimeout(() => {
+        toastEl.classList.add('hidden');
+        toastTimer = null;
+      }, durationMs);
+    }
+
+    function requestCloseViewer() {
+      if (isFramed) {
+        try {
+          window.parent.postMessage({ type: 'cfx-viewer-close' }, location.origin);
+          return;
+        } catch {}
+      }
+      window.close();
+      location.href = `${basePrefix || ''}/`;
+    }
+
+    function openClipModal() {
+      clipInput.value = '';
+      clipModal.classList.remove('hidden');
+      setTimeout(() => clipInput.focus(), 0);
+    }
+
+    function closeClipModal() {
+      clipModal.classList.add('hidden');
+    }
+
+    function openStopModal() {
+      stopModal.classList.remove('hidden');
+      setTimeout(() => btnStopCancel.focus(), 0);
+    }
+
+    function closeStopModal() {
+      stopModal.classList.add('hidden');
+    }
 
     function showOverlay(title, detail) {
       ovTitle.textContent = String(title || '');
@@ -145,6 +321,13 @@
       }
     }
 
+    function sendClipboardToRemote(text) {
+      if (!text || !rfb) return;
+      rfb.clipboardPasteFrom(text);
+      statusEl.textContent = '已同步到云端剪贴板（请在远程画面内按 Ctrl+V 粘贴）';
+      showToast('已同步到云端剪贴板，请在远程画面内按 Ctrl+V 粘贴', 'ok', 3000);
+    }
+
     function connect() {
       teardownRfb();
       if (!profileId) {
@@ -156,7 +339,8 @@
       statusEl.textContent = '正在建立加密画面通道...';
 
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${location.host}/ws/vnc/${encodeURIComponent(profileId)}`;
+      const wsPath = `${basePrefix}/ws/vnc/${encodeURIComponent(profileId)}`.replace(/^(\/cloud-proxy)\1\//, '$1/');
+      const url = `${proto}//${location.host}${wsPath}`;
       let nextRfb;
       try {
         nextRfb = new RFB(screenEl, url, { shared: true });
@@ -201,6 +385,42 @@
       });
     }
 
+    async function performStopProfile() {
+      if (!profileId || stopping) return;
+      closeStopModal();
+      stopping = true;
+      btnStop.disabled = true;
+      statusEl.textContent = '正在关闭云端浏览器...';
+      const apiStopUrl = `${basePrefix}/api/profiles/${encodeURIComponent(profileId)}/stop`.replace(/^(\/cloud-proxy)\1\//, '$1/');
+      try {
+        const res = await fetch(apiStopUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: '{}'
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const msg = data.error || `关闭失败 (${res.status})`;
+          statusEl.textContent = `关闭失败：${msg}`;
+          showToast(`无法关闭云端浏览器：${msg}`, 'error', 6000);
+          return;
+        }
+        teardownRfb();
+        dot.className = 'dot err';
+        statusEl.textContent = '云端浏览器已关闭';
+        showOverlay('已关闭', '云端浏览器已停止，数据安全保存在服务器。');
+      } catch (err) {
+        const msg = String(err?.message || err || '网络错误');
+        statusEl.textContent = `关闭请求失败：${msg}`;
+        showToast(`关闭请求失败：${msg}`, 'error', 6000);
+      } finally {
+        stopping = false;
+        btnStop.disabled = false;
+      }
+    }
+
+    btnBackToConsole.addEventListener('click', () => requestCloseViewer());
+
     btnScale.addEventListener('click', () => {
       scaleOn = !scaleOn;
       if (rfb) rfb.scaleViewport = scaleOn;
@@ -216,58 +436,68 @@
     btnClip.addEventListener('click', async () => {
       if (!rfb) {
         statusEl.textContent = '当前未连接云端画面，无法发送剪贴板';
+        showToast('当前未连接云端画面，无法发送剪贴板', 'error', 3500);
         return;
       }
       let text = '';
       try {
-        text = await navigator.clipboard.readText();
+        if (navigator.clipboard && typeof navigator.clipboard.readText === 'function') {
+          text = await navigator.clipboard.readText();
+        }
       } catch {
-        text = prompt('输入要通过 RFB 剪贴板发送到云端浏览器的文本（发送后请在远程浏览器画面内按 Ctrl+V 粘贴）：') || '';
+        text = '';
       }
-      if (text && rfb) {
-        rfb.clipboardPasteFrom(text);
-        statusEl.textContent = '已同步到云端剪贴板（请在远程画面内按 Ctrl+V 粘贴）';
+      if (text) {
+        sendClipboardToRemote(text);
+      } else {
+        openClipModal();
       }
     });
 
-    btnStop.addEventListener('click', async () => {
+    btnClipCancel.addEventListener('click', () => closeClipModal());
+    btnClipSend.addEventListener('click', () => {
+      const text = clipInput.value || '';
+      closeClipModal();
+      if (text && rfb) {
+        sendClipboardToRemote(text);
+      }
+    });
+    clipModal.addEventListener('click', (ev) => {
+      if (ev.target === clipModal) closeClipModal();
+    });
+    clipInput.addEventListener('keydown', (ev) => {
+      if ((ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+        ev.preventDefault();
+        btnClipSend.click();
+      }
+    });
+
+    btnStop.addEventListener('click', () => {
       if (!profileId || stopping) return;
-      if (!confirm('确认关闭此云端浏览器实例？关闭后所有 Cookie 与登录态自动保存在服务器，本机不留任何数据。')) return;
-      stopping = true;
-      btnStop.disabled = true;
-      statusEl.textContent = '正在关闭云端浏览器...';
-      try {
-        const res = await fetch(`/api/profiles/${encodeURIComponent(profileId)}/stop`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: '{}'
-        });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok) {
-          const msg = data.error || `关闭失败 (${res.status})`;
-          statusEl.textContent = `关闭失败：${msg}`;
-          alert(`无法关闭云端浏览器：${msg}`);
-          return;
+      openStopModal();
+    });
+    btnStopCancel.addEventListener('click', () => closeStopModal());
+    btnStopConfirm.addEventListener('click', () => {
+      performStopProfile();
+    });
+    stopModal.addEventListener('click', (ev) => {
+      if (ev.target === stopModal) closeStopModal();
+    });
+
+    document.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Escape') {
+        if (!clipModal.classList.contains('hidden')) {
+          ev.preventDefault();
+          closeClipModal();
+        } else if (!stopModal.classList.contains('hidden')) {
+          ev.preventDefault();
+          closeStopModal();
         }
-        teardownRfb();
-        dot.className = 'dot err';
-        statusEl.textContent = '云端浏览器已关闭';
-        showOverlay('已关闭', '云端浏览器已停止，数据安全保存在服务器。');
-      } catch (err) {
-        const msg = String(err?.message || err || '网络错误');
-        statusEl.textContent = `关闭请求失败：${msg}`;
-        alert(`关闭请求失败：${msg}`);
-      } finally {
-        stopping = false;
-        btnStop.disabled = false;
       }
     });
 
     btnReconnect.addEventListener('click', () => connect());
-    btnReturn.addEventListener('click', () => {
-      window.close();
-      location.href = '/';
-    });
+    btnReturn.addEventListener('click', () => requestCloseViewer());
 
     window.addEventListener('beforeunload', () => {
       teardownRfb();

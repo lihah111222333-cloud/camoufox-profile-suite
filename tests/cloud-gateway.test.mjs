@@ -941,3 +941,237 @@ test('cloud gateway mounts admin hot-update endpoints and authenticated client r
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('sub-account with edit_proxy can manage proxies unredacted (GET/POST/batch/check/DELETE + 409 guard), while view-only sub-account gets 403', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-subproxy-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const credsPath = path.join(tmpDir, 'admin.json');
+
+    let nextPxId = 2;
+    const mockProxies = [
+        {
+            id: 'px-1',
+            name: 'US-Res-1',
+            kind: 'socks5',
+            host: '203.0.113.10',
+            port: 1080,
+            username: 'raw-user',
+            password: 'raw-secret-password'
+        }
+    ];
+    const mockProfiles = [
+        {
+            id: 'prof-1',
+            serial_number: 1,
+            name: '运营环境01',
+            project_id: 'proj-1',
+            project_name: '组A',
+            persona_id: 'win-desktop-i5-12400f-rtx3060-16g',
+            proxy_id: 'px-1',
+            proxy: {
+                id: 'px-1',
+                name: 'US-Res-1',
+                kind: 'socks5',
+                host: '203.0.113.10',
+                port: 1080,
+                username: 'raw-user',
+                password: 'raw-secret-password',
+                display: 'socks5://raw-user:raw-secret-password@203.0.113.10:1080'
+            },
+            account_email: 'op@example.com',
+            account_password: 'acc-secret-password',
+            account_totp: 'JBSWY3DPEHPK3PXP',
+            allow_no_proxy: false
+        }
+    ];
+    const fakeSessions = new Map();
+    fakeSessions.set('prof-1', {
+        profileId: 'prof-1',
+        userId: 'someone',
+        username: 'someone',
+        display: ':45',
+        rfbPort: 5945,
+        width: 1440,
+        height: 900,
+        wsClients: new Set(),
+        startedAt: new Date().toISOString()
+    });
+
+    const gateway = createCloudGateway({
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: {
+            getSession: (pid) => fakeSessions.get(pid) || null,
+            listSessions: () => [...fakeSessions.values()],
+            registerWsClient: () => true,
+            disconnectUserSockets: () => {},
+            startStreamSession: async () => { throw new Error('unused'); },
+            stopStreamSession: async () => ({ stopped: true }),
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        backendRpc: async (method, params) => {
+            if (method === 'projects') return [{ id: 'proj-1', name: '组A', profile_count: 1 }];
+            if (method === 'proxies') return mockProxies;
+            if (method === 'profiles') return mockProfiles;
+            if (method === 'save_proxy') {
+                const saved = { id: params.proxy.id || `px-${nextPxId++}`, ...params.proxy };
+                mockProxies.push(saved);
+                return saved;
+            }
+            if (method === 'check_proxy') return { ok: true, proxyId: params.proxyId, ip: '203.0.113.10' };
+            if (method === 'delete_proxy') {
+                const idx = mockProxies.findIndex((p) => p.id === params.id);
+                if (idx >= 0) mockProxies.splice(idx, 1);
+                return { deleted: true };
+            }
+            return { ok: true };
+        }
+    });
+
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.server.address().port}`;
+
+    try {
+        const ownerCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        const login = async (creds) => {
+            const r = await fetch(`${base}/api/auth/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Origin: base },
+                body: JSON.stringify(creds)
+            });
+            assert.equal(r.status, 200);
+            return r.headers.get('set-cookie').split(';')[0];
+        };
+        const ownerCookie = await login(ownerCreds);
+
+        const createUser = async (payload) => {
+            const r = await fetch(`${base}/api/admin/users`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Origin: base, Cookie: ownerCookie },
+                body: JSON.stringify(payload)
+            });
+            assert.equal(r.status, 201);
+            return r.json();
+        };
+
+        const proxyMgr = await createUser({
+            display_name: 'ProxyMgr',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-1', perms: ['view', 'launch', 'edit_proxy'] }]
+        });
+        const viewOnly = await createUser({
+            display_name: 'ViewOnly',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-1', perms: ['view', 'launch'] }]
+        });
+        const creatorOnly = await createUser({
+            display_name: 'CreatorOnly',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-1', perms: ['view', 'create_profile'] }]
+        });
+
+        const proxyMgrCookie = await login(proxyMgr.credentials);
+        const viewOnlyCookie = await login(viewOnly.credentials);
+        const creatorCookie = await login(creatorOnly.credentials);
+
+        // 1. Sub-account with edit_proxy: GET /api/proxies returns UNREDACTED username/password/host/port
+        const getPxRes = await fetch(`${base}/api/proxies`, { headers: { Cookie: proxyMgrCookie } });
+        assert.equal(getPxRes.status, 200);
+        const getPxJson = await getPxRes.json();
+        assert.equal(getPxJson.proxies.length, 1);
+        assert.equal(getPxJson.proxies[0].username, 'raw-user');
+        assert.equal(getPxJson.proxies[0].password, 'raw-secret-password');
+        assert.equal(getPxJson.proxies[0].host, '203.0.113.10');
+        assert.equal(getPxJson.proxies[0].port, 1080);
+
+        // 2. Sub-account with edit_proxy: /api/profiles keeps proxy unredacted while still redacting account_password/totp
+        const profsRes = await fetch(`${base}/api/profiles`, { headers: { Cookie: proxyMgrCookie } });
+        assert.equal(profsRes.status, 200);
+        const prof1 = (await profsRes.json()).profiles[0];
+        assert.equal(prof1.proxy.display, 'socks5://raw-user:raw-secret-password@203.0.113.10:1080');
+        assert.equal(prof1.proxy.password, 'raw-secret-password');
+        assert.equal(prof1.account_password, '••••••••');
+        assert.equal(prof1.account_totp, '••••••••');
+
+        // 3. Sub-account with edit_proxy: POST /api/proxies (add), POST /api/proxies/batch, POST /api/proxies/:id/check
+        const addPx = await fetch(`${base}/api/proxies`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: proxyMgrCookie },
+            body: JSON.stringify({ name: 'JP-1', kind: 'socks5', host: '198.51.100.2', port: 7001, username: 'jp', password: 'jp-raw-password' })
+        });
+        assert.equal(addPx.status, 200);
+        const addedPx = (await addPx.json()).proxy;
+        assert.equal(addedPx.password, 'jp-raw-password');
+
+        const batchPx = await fetch(`${base}/api/proxies/batch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: proxyMgrCookie },
+            body: JSON.stringify({
+                proxies: [
+                    { name: 'SG-1', kind: 'socks5', host: '198.51.100.3', port: 7002, username: 'sg1', password: 'pw1' },
+                    { name: 'SG-2', kind: 'http', host: '198.51.100.4', port: 7003, username: 'sg2', password: 'pw2' }
+                ]
+            })
+        });
+        assert.equal(batchPx.status, 200);
+        const batchJson = await batchPx.json();
+        assert.equal(batchJson.added, 2);
+
+        const checkPx = await fetch(`${base}/api/proxies/px-1/check`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: proxyMgrCookie }
+        });
+        assert.equal(checkPx.status, 200);
+        assert.equal((await checkPx.json()).result.proxyId, 'px-1');
+
+        // 4. DELETE /api/proxies/:id enforces 409 on active stream, succeeds on unused proxy
+        const delBusy = await fetch(`${base}/api/proxies/px-1`, {
+            method: 'DELETE',
+            headers: { Origin: base, Cookie: proxyMgrCookie }
+        });
+        assert.equal(delBusy.status, 409);
+
+        const delFree = await fetch(`${base}/api/proxies/${encodeURIComponent(addedPx.id)}`, {
+            method: 'DELETE',
+            headers: { Origin: base, Cookie: proxyMgrCookie }
+        });
+        assert.equal(delFree.status, 200);
+
+        // 5. View-only sub-account gets 403 on ALL proxy endpoints
+        assert.equal((await fetch(`${base}/api/proxies`, { headers: { Cookie: viewOnlyCookie } })).status, 403);
+        assert.equal((await fetch(`${base}/api/proxies`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: viewOnlyCookie },
+            body: JSON.stringify({ name: 'X', kind: 'socks5', host: '1.1.1.1', port: 1080 })
+        })).status, 403);
+        assert.equal((await fetch(`${base}/api/proxies/batch`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: viewOnlyCookie },
+            body: JSON.stringify({ proxies: [{ name: 'X', kind: 'socks5', host: '1.1.1.1', port: 1080 }] })
+        })).status, 403);
+        assert.equal((await fetch(`${base}/api/proxies/px-1/check`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: viewOnlyCookie }
+        })).status, 403);
+        assert.equal((await fetch(`${base}/api/proxies/px-1`, {
+            method: 'DELETE',
+            headers: { Origin: base, Cookie: viewOnlyCookie }
+        })).status, 403);
+
+        // 6. create_profile-only sub-account can read unredacted proxy list, but gets 403 on mutations
+        const creatorGet = await fetch(`${base}/api/proxies`, { headers: { Cookie: creatorCookie } });
+        assert.equal(creatorGet.status, 200);
+        assert.equal((await creatorGet.json()).proxies[0].password, 'raw-secret-password');
+        assert.equal((await fetch(`${base}/api/proxies`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: creatorCookie },
+            body: JSON.stringify({ name: 'NoPerm', kind: 'socks5', host: '1.1.1.2', port: 1080 })
+        })).status, 403);
+    } finally {
+        await gateway.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

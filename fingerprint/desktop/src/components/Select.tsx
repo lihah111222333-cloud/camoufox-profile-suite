@@ -90,6 +90,7 @@ export function Select({
   searchable = false,
   searchPlaceholder,
   emptySearchText,
+  onSearchPaste,
   "aria-label": ariaLabel,
 }: {
   value?: string | number;
@@ -106,6 +107,7 @@ export function Select({
   searchable?: boolean;
   searchPlaceholder?: string;
   emptySearchText?: string;
+  onSearchPaste?: (text: string) => Promise<boolean> | boolean;
   "aria-label"?: string;
 }) {
   const options = collect(children);
@@ -357,6 +359,22 @@ export function Select({
                 aria-expanded="true"
                 aria-activedescendant={active >= 0 ? `${listId}-${active}` : undefined}
                 onChange={(e) => setSearch(e.target.value)}
+                onPaste={onSearchPaste ? (e) => {
+                  const text = e.clipboardData.getData("text");
+                  if (!text.trim()) return;
+                  const res = onSearchPaste(text);
+                  if (res === true) {
+                    e.preventDefault();
+                    setOpen(false);
+                    setSearch("");
+                  } else if (res && typeof (res as Promise<boolean>).then === "function") {
+                    e.preventDefault();
+                    void (res as Promise<boolean>).then((ok) => {
+                      if (ok) { setOpen(false); setSearch(""); }
+                      else setSearch((prev) => prev + text.trim());
+                    });
+                  }
+                } : undefined}
                 onKeyDown={onKey}
                 onBlur={() => {
                   requestAnimationFrame(() => {

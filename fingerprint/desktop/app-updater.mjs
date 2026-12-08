@@ -1,0 +1,1284 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Unified Online Self-Updater for BOTH macOS Editions:
+//   - Admin Edition:  Camoufox Studio.app (edition = 'admin')
+//   - Client Edition: Camoufox Cloud.app  (edition = 'client')
+//
+// Supports:
+//   1. TLS-pinned release check against /api/releases/latest?edition=<admin|client>
+//      with automatic 5-second UDP port-knock fallback when knockToken is configured.
+//   2. Streaming download with live byte progress + strict SHA-256 verification.
+//   3. Two package formats:
+//      - Lightweight `.tar.gz` App Hot-Patch (~1-3 MB): updates desktop/dist, desktop/*.mjs,
+//        src/, shared/ inside the .app bundle (preserving cloud-defaults.json), preflight
+//        syntax checks every .mjs file, then relaunches the app.
+//      - Full signed `.dmg` installer: silently mounts, verifies `codesign --verify --deep`,
+//        atomically swaps the running .app bundle, detaches DMG, and relaunches the app.
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+    checkCloudPeerCertificate,
+    decodeKnockToken,
+    normalizeCloudConfig,
+    normalizeFingerprint,
+    sendCloudKnockSequence
+} from './cloud-bridge.mjs';
+
+const execFileAsync = promisify(execFile);
+
+const ALLOWED_PATCH_PREFIXES = ['desktop/', 'src/', 'shared/'];
+const PROTECTED_PATCH_PATHS = new Set([
+    'desktop/cloud-defaults.json',
+    '.env'
+]);
+
+export function compareSemver(a, b) {
+    const parse = (v) => {
+        const clean = String(v || '').trim().replace(/^v/i, '');
+        const [core, pre = ''] = clean.split('-', 2);
+        const nums = core.split('.').map((part) => {
+            const n = Number.parseInt(part, 10);
+            return Number.isFinite(n) ? n : 0;
+        });
+        while (nums.length < 3) nums.push(0);
+        return { nums, pre };
+    };
+    const pa = parse(a);
+    const pb = parse(b);
+    const len = Math.max(pa.nums.length, pb.nums.length);
+    for (let i = 0; i < len; i += 1) {
+        const diff = (pa.nums[i] || 0) - (pb.nums[i] || 0);
+        if (diff !== 0) return diff > 0 ? 1 : -1;
+    }
+    if (!pa.pre && pb.pre) return 1;
+    if (pa.pre && !pb.pre) return -1;
+    if (pa.pre !== pb.pre) return pa.pre > pb.pre ? 1 : -1;
+    return 0;
+}
+
+export function detectPlatformKey() {
+    const plat = process.platform === 'darwin'
+        ? 'macos'
+        : process.platform === 'win32'
+            ? 'win'
+            : process.platform;
+    const arch = process.arch === 'arm64'
+        ? 'arm64'
+        : process.arch === 'x64'
+            ? 'x64'
+            : process.arch;
+    return `${plat}-${arch}`;
+}
+
+export function locateEnclosingAppBundle(startDir) {
+    if (process.platform !== 'darwin' || !startDir) return null;
+    let cur = path.resolve(startDir);
+    for (let depth = 0; depth < 12; depth += 1) {
+        if (cur.endsWith('.app') && fs.existsSync(path.join(cur, 'Contents', 'Info.plist'))) {
+            const suiteDir = path.join(cur, 'Contents', 'Resources', 'resources', 'suite');
+            return {
+                appBundlePath: cur,
+                suiteDir: fs.existsSync(suiteDir) ? suiteDir : null
+            };
+        }
+        const parent = path.dirname(cur);
+        if (parent === cur) break;
+        cur = parent;
+    }
+    return null;
+}
+
+function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method = 'GET', timeoutMs = 15_000, headers = {} } = {}) {
+    const isHttps = parsedUrl.protocol === 'https:';
+    const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
+    const opts = {
+        protocol: parsedUrl.protocol,
+        hostname: parsedUrl.hostname,
+        port: parsedUrl.port || (isHttps ? 443 : 80),
+        path: `${parsedUrl.pathname}${parsedUrl.search}`,
+        method,
+        timeout: timeoutMs,
+        headers: {
+            Accept: 'application/json',
+            ...headers
+        }
+    };
+    if (isHttps) {
+        opts.rejectUnauthorized = !pinnedFp;
+        if (pinnedFp) {
+            opts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+        }
+    }
+    return { opts, transport: isHttps ? https : http };
+}
+
+function fetchCloudJson(urlString, { tlsFingerprintSha256 = '', timeoutMs = 8_000 } = {}) {
+    return new Promise((resolve, reject) => {
+        let parsed;
+        try {
+            parsed = new URL(urlString);
+        } catch (err) {
+            reject(err);
+            return;
+        }
+        const { opts, transport } = buildTlsRequestOptions(parsed, { tlsFingerprintSha256, method: 'GET', timeoutMs });
+        const req = transport.request(opts, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8');
+                let json = null;
+                try { json = JSON.parse(text); } catch {}
+                resolve({ status: res.statusCode || 0, json, text });
+            });
+        });
+        req.on('timeout', () => {
+            req.destroy(Object.assign(new Error('连接云端更新服务器超时'), { code: 'ETIMEDOUT' }));
+        });
+        req.on('error', reject);
+        req.end();
+    });
+}
+
+function computeFileSha256(filePath) {
+    return new Promise((resolve, reject) => {
+        const hash = crypto.createHash('sha256');
+        const stream = fs.createReadStream(filePath);
+        stream.on('data', (chunk) => hash.update(chunk));
+        stream.on('end', () => resolve(hash.digest('hex')));
+        stream.on('error', reject);
+    });
+}
+
+function parseContentRange(header) {
+    const raw = String(header || '').trim();
+    if (!raw) return null;
+    const rangeMatch = raw.match(/^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i);
+    if (rangeMatch) {
+        return {
+            unsatisfied: false,
+            start: Number.parseInt(rangeMatch[1], 10),
+            end: Number.parseInt(rangeMatch[2], 10),
+            total: rangeMatch[3] === '*' ? null : Number.parseInt(rangeMatch[3], 10)
+        };
+    }
+    const starMatch = raw.match(/^bytes\s+\*\/(\d+)$/i);
+    if (starMatch) {
+        return {
+            unsatisfied: true,
+            start: null,
+            end: null,
+            total: Number.parseInt(starMatch[1], 10)
+        };
+    }
+    return null;
+}
+
+function isRetriableDownloadError(err) {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    if (
+        code === 'ESTALL'
+        || code === 'ETIMEDOUT'
+        || code === 'ECONNRESET'
+        || code === 'EPIPE'
+        || code === 'ECONNREFUSED'
+        || code === 'ECONNABORTED'
+        || code === 'EAI_AGAIN'
+        || code === 'ENETUNREACH'
+        || code === 'EHOSTUNREACH'
+        || code === 'ERR_STREAM_PREMATURE_CLOSE'
+        || code === 'ERANGE_MISMATCH'
+        || code === 'ERANGE_416'
+        || code === 'EHTTP_5XX'
+    ) {
+        return true;
+    }
+    const msg = String(err.message || '').toLowerCase();
+    return (
+        msg.includes('socket hang up')
+        || msg.includes('premature close')
+        || msg.includes('aborted')
+        || msg.includes('econnreset')
+        || msg.includes('etimedout')
+    );
+}
+
+function isConnectFailureError(err) {
+    if (!err) return false;
+    const code = String(err.code || '').toUpperCase();
+    return code === 'ETIMEDOUT' || code === 'ECONNREFUSED' || code === 'EHOSTUNREACH' || code === 'ENETUNREACH';
+}
+
+function closeWriteStreamCleanly(out) {
+    return new Promise((resolve) => {
+        if (!out || out.closed) {
+            resolve();
+            return;
+        }
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(guard);
+            resolve();
+        };
+        const guard = setTimeout(() => {
+            try { out.destroy(); } catch {}
+            finish();
+        }, 1000);
+        guard.unref?.();
+        out.once('close', finish);
+        out.once('finish', finish);
+        out.once('error', finish);
+        try {
+            if (!out.writableEnded) {
+                out.end();
+            }
+        } catch {
+            finish();
+        }
+    });
+}
+
+function downloadSingleAttempt(urlString, partPath, {
+    tlsFingerprintSha256 = '',
+    existingSize = 0,
+    expectedSize = 0,
+    etag = '',
+    connectTimeoutMs = 12_000,
+    stallTimeoutMs = 15_000,
+    onProgress = null,
+    registerAbort = null
+} = {}) {
+    return new Promise((resolve, reject) => {
+        let parsed;
+        try {
+            parsed = new URL(urlString);
+        } catch (err) {
+            reject(err);
+            return;
+        }
+
+        const headers = { Accept: 'application/octet-stream' };
+        if (existingSize > 0) {
+            headers.Range = `bytes=${existingSize}-`;
+            if (etag) {
+                headers['If-Range'] = etag;
+            }
+        }
+
+        const { opts, transport } = buildTlsRequestOptions(parsed, {
+            tlsFingerprintSha256,
+            method: 'GET',
+            timeoutMs: 0,
+            headers
+        });
+        delete opts.timeout;
+
+        let settled = false;
+        let out = null;
+        let activeRes = null;
+        let connectTimer = null;
+        let stallTimer = null;
+
+        const clearTimers = () => {
+            if (connectTimer) {
+                clearTimeout(connectTimer);
+                connectTimer = null;
+            }
+            if (stallTimer) {
+                clearTimeout(stallTimer);
+                stallTimer = null;
+            }
+        };
+
+        const cleanupHook = () => {
+            if (typeof registerAbort === 'function') {
+                registerAbort(null);
+            }
+        };
+
+        const fail = (err, { unlinkPart = false } = {}) => {
+            if (settled) return;
+            settled = true;
+            clearTimers();
+            cleanupHook();
+            try { activeRes?.destroy(); } catch {}
+            try { req.destroy(); } catch {}
+            const streamToClose = out;
+            out = null;
+            void closeWriteStreamCleanly(streamToClose).then(() => {
+                if (unlinkPart) {
+                    try { fs.rmSync(partPath, { force: true }); } catch {}
+                }
+                reject(err);
+            });
+        };
+
+        const resetStallTimer = () => {
+            if (stallTimer) clearTimeout(stallTimer);
+            if (stallTimeoutMs > 0) {
+                stallTimer = setTimeout(() => {
+                    fail(Object.assign(new Error('下载断流超时，将自动断点续传'), { code: 'ESTALL', reason: 'watchdog' }));
+                }, stallTimeoutMs);
+                stallTimer.unref?.();
+            }
+        };
+
+        const req = transport.request(opts, (res) => {
+            activeRes = res;
+            if (connectTimer) {
+                clearTimeout(connectTimer);
+                connectTimer = null;
+            }
+            if (settled) {
+                try { res.destroy(); } catch {}
+                return;
+            }
+
+            const status = res.statusCode || 0;
+            const respEtag = typeof res.headers.etag === 'string' ? res.headers.etag.trim() : '';
+
+            if (status === 416) {
+                const parsedCr = parseContentRange(res.headers['content-range']);
+                res.resume();
+                clearTimers();
+                cleanupHook();
+                if (parsedCr && parsedCr.total && existingSize === parsedCr.total) {
+                    settled = true;
+                    resolve({
+                        completed: true,
+                        size: existingSize,
+                        total: parsedCr.total,
+                        etag: respEtag || etag,
+                        resumed: true
+                    });
+                    return;
+                }
+                fail(Object.assign(new Error('服务器返回 416 Range Not Satisfiable，将重新下载'), {
+                    code: 'ERANGE_416',
+                    resetPart: true
+                }), { unlinkPart: true });
+                return;
+            }
+
+            if (status !== 200 && status !== 206) {
+                const chunks = [];
+                res.on('data', (c) => {
+                    if (chunks.length < 16) chunks.push(c);
+                });
+                res.on('end', () => {
+                    const body = Buffer.concat(chunks).toString('utf8').slice(0, 300);
+                    const err = new Error(`下载更新包失败 (HTTP ${status}): ${body || 'Server Error'}`);
+                    if (status >= 500 && status <= 599) {
+                        err.code = 'EHTTP_5XX';
+                    }
+                    fail(err);
+                });
+                res.on('error', (err) => fail(err));
+                return;
+            }
+
+            let baseOffset = 0;
+            let total = expectedSize > 0 ? expectedSize : null;
+            let expectedBodyLen = null;
+            let flags = 'w';
+
+            if (status === 206) {
+                const cr = parseContentRange(res.headers['content-range']);
+                if (
+                    !cr
+                    || cr.unsatisfied
+                    || cr.start !== existingSize
+                    || (expectedSize > 0 && cr.total !== null && cr.total !== expectedSize)
+                ) {
+                    fail(Object.assign(new Error('服务器返回的 Content-Range 与本地断点不匹配，将重新下载'), {
+                        code: 'ERANGE_MISMATCH',
+                        resetPart: true
+                    }), { unlinkPart: true });
+                    return;
+                }
+                baseOffset = existingSize;
+                flags = 'a';
+                if (cr.total !== null && cr.total > 0) {
+                    total = cr.total;
+                }
+                expectedBodyLen = cr.end - cr.start + 1;
+            } else {
+                const contentLen = Number(res.headers['content-length'] || 0);
+                if (Number.isFinite(contentLen) && contentLen > 0) {
+                    total = contentLen;
+                    expectedBodyLen = contentLen;
+                }
+                baseOffset = 0;
+                flags = 'w';
+            }
+
+            let received = baseOffset;
+            let appendedBytes = 0;
+            out = fs.createWriteStream(partPath, { flags, mode: 0o600 });
+            out.on('error', (err) => fail(err));
+            res.on('error', (err) => fail(err));
+            res.on('aborted', () => {
+                fail(Object.assign(new Error('下载连接被远端中止'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }));
+            });
+            res.on('close', () => {
+                if (!settled && !res.complete) {
+                    fail(Object.assign(new Error('下载连接提前关闭'), { code: 'ERR_STREAM_PREMATURE_CLOSE' }));
+                }
+            });
+
+            if (onProgress && baseOffset > 0) {
+                onProgress({ received, total });
+            }
+            resetStallTimer();
+
+            res.on('data', (chunk) => {
+                if (settled) return;
+                resetStallTimer();
+                received += chunk.length;
+                appendedBytes += chunk.length;
+                if (onProgress) onProgress({ received, total });
+                if (!out.write(chunk)) {
+                    res.pause();
+                    out.once('drain', () => {
+                        if (!settled) res.resume();
+                    });
+                }
+            });
+
+            res.on('end', () => {
+                if (settled) return;
+                clearTimers();
+                cleanupHook();
+                const streamToClose = out;
+                out = null;
+                void closeWriteStreamCleanly(streamToClose).then(() => {
+                    if (settled) return;
+                    const incompleteByFlag = res.complete === false;
+                    const incompleteByBody = expectedBodyLen !== null && appendedBytes < expectedBodyLen;
+                    const incompleteByTotal = total !== null && received < total;
+                    if (incompleteByFlag || incompleteByBody || incompleteByTotal) {
+                        settled = true;
+                        reject(Object.assign(new Error(`下载提前结束（已收到 ${received}/${total ?? '?'} 字节）`), {
+                            code: 'ERR_STREAM_PREMATURE_CLOSE'
+                        }));
+                        return;
+                    }
+                    settled = true;
+                    resolve({
+                        completed: true,
+                        size: received,
+                        total: total || received,
+                        etag: respEtag || etag,
+                        resumed: status === 206
+                    });
+                });
+            });
+        });
+
+        if (typeof registerAbort === 'function') {
+            registerAbort((reason = 'manual-abort') => {
+                fail(Object.assign(new Error(`下载连接已重置 (${reason})`), { code: 'ESTALL', reason }));
+            });
+        }
+
+        if (connectTimeoutMs > 0) {
+            connectTimer = setTimeout(() => {
+                fail(Object.assign(new Error('连接更新服务器超时'), { code: 'ETIMEDOUT' }));
+            }, connectTimeoutMs);
+            connectTimer.unref?.();
+        }
+
+        req.on('error', (err) => fail(err));
+        req.end();
+    });
+}
+
+async function downloadCloudFileResumable(urlString, partPath, {
+    tlsFingerprintSha256 = '',
+    expectedSize = 0,
+    expectedSha256 = '',
+    knockToken = '',
+    connectTimeoutMs = 12_000,
+    stallTimeoutMs = 15_000,
+    maxResumeAttempts = 8,
+    resumeRetryDelayMs = 600,
+    onProgress = null,
+    registerAbort = null
+} = {}) {
+    let capturedEtag = '';
+    let shaRetryDone = false;
+    let knownTotal = expectedSize > 0 ? expectedSize : null;
+
+    while (true) {
+        let resumeCount = 0;
+        let usedResume = false;
+
+        while (true) {
+            let existingSize = 0;
+            try {
+                if (fs.existsSync(partPath)) {
+                    const st = fs.statSync(partPath);
+                    existingSize = st.isFile() ? st.size : 0;
+                }
+            } catch {
+                existingSize = 0;
+            }
+
+            if (expectedSize > 0 && existingSize > expectedSize) {
+                try { fs.rmSync(partPath, { force: true }); } catch {}
+                existingSize = 0;
+                capturedEtag = '';
+            }
+
+            if (expectedSize > 0 && existingSize === expectedSize) {
+                usedResume = true;
+                if (onProgress) onProgress({ received: existingSize, total: expectedSize });
+                break;
+            }
+
+            if (existingSize > 0) {
+                usedResume = true;
+            }
+
+            try {
+                const attemptRes = await downloadSingleAttempt(urlString, partPath, {
+                    tlsFingerprintSha256,
+                    existingSize,
+                    expectedSize,
+                    etag: capturedEtag,
+                    connectTimeoutMs,
+                    stallTimeoutMs,
+                    onProgress,
+                    registerAbort
+                });
+                if (attemptRes.etag) capturedEtag = attemptRes.etag;
+                if (attemptRes.total) knownTotal = attemptRes.total;
+                if (attemptRes.resumed) usedResume = true;
+                break;
+            } catch (err) {
+                if (err?.resetPart) {
+                    capturedEtag = '';
+                }
+                if (!isRetriableDownloadError(err)) {
+                    throw err;
+                }
+
+                resumeCount += 1;
+                if (resumeCount > maxResumeAttempts) {
+                    throw new Error(`下载中断且已超过最大断点续传次数 (${maxResumeAttempts} 次)：${err?.message || err}`);
+                }
+
+                let diskSize = 0;
+                try {
+                    if (fs.existsSync(partPath)) {
+                        const st = fs.statSync(partPath);
+                        diskSize = st.isFile() ? st.size : 0;
+                    }
+                } catch {
+                    diskSize = 0;
+                }
+
+                const totalForPct = knownTotal || (expectedSize > 0 ? expectedSize : null);
+                const pct = totalForPct && totalForPct > 0
+                    ? Math.min(99, Math.floor((diskSize / totalForPct) * 100))
+                    : 0;
+                if (onProgress) {
+                    onProgress({
+                        received: diskSize,
+                        total: totalForPct,
+                        message: `下载中断，正在断点续传（已下 ${pct}%，第 ${resumeCount}/${maxResumeAttempts} 次）…`
+                    });
+                }
+
+                if (knockToken && isConnectFailureError(err)) {
+                    const parsedToken = decodeKnockToken(knockToken);
+                    if (parsedToken) {
+                        try {
+                            await sendCloudKnockSequence({
+                                host: parsedToken.host,
+                                ports: parsedToken.ports,
+                                secret: parsedToken.secret,
+                                delayMs: 100
+                            });
+                            await new Promise((r) => setTimeout(r, 200));
+                        } catch {
+                            // Best-effort re-knock before resuming
+                        }
+                    }
+                }
+
+                const isManualNudge = err?.code === 'ESTALL' && err?.reason === 'manual-nudge-stall';
+                const delayMs = isManualNudge
+                    ? Math.min(100, resumeRetryDelayMs)
+                    : Math.min(4000, resumeRetryDelayMs * resumeCount);
+                if (delayMs > 0) {
+                    await new Promise((r) => setTimeout(r, delayMs));
+                }
+            }
+        }
+
+        const actualSize = fs.statSync(partPath).size;
+        const actualSha256 = await computeFileSha256(partPath);
+        const cleanExpectedSha = String(expectedSha256 || '').trim().toLowerCase();
+
+        if (cleanExpectedSha && actualSha256.toLowerCase() !== cleanExpectedSha) {
+            try { fs.rmSync(partPath, { force: true }); } catch {}
+            capturedEtag = '';
+            if (usedResume && !shaRetryDone) {
+                shaRetryDone = true;
+                if (onProgress) {
+                    onProgress({
+                        received: 0,
+                        total: expectedSize || knownTotal || null,
+                        message: '续传文件校验不一致，正在重新完整下载…'
+                    });
+                }
+                continue;
+            }
+            throw new Error(`安装包 SHA-256 校验失败（期望 ${cleanExpectedSha.slice(0, 12)}…，实际 ${actualSha256.slice(0, 12)}…）`);
+        }
+
+        return {
+            filePath: partPath,
+            size: actualSize,
+            sha256: actualSha256
+        };
+    }
+}
+
+function selectAssetFromRelease(release, platformKey) {
+    if (!release || typeof release !== 'object') return null;
+    const platforms = release.platforms && typeof release.platforms === 'object' ? release.platforms : null;
+    if (!platforms) return null;
+    const direct = platforms[platformKey] || platforms.universal || platforms['macos-universal'];
+    if (direct && direct.downloadPath) return direct;
+    // Fallback: match platform prefix (e.g. macos-*)
+    const prefix = platformKey.split('-')[0];
+    for (const [key, val] of Object.entries(platforms)) {
+        if (val && val.downloadPath && key.startsWith(prefix)) return val;
+    }
+    const first = Object.values(platforms).find((val) => val && val.downloadPath);
+    return first || null;
+}
+
+function isWritableDirectory(dirPath) {
+    try {
+        fs.accessSync(dirPath, fs.constants.W_OK);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+function normalizePatchEntry(rawPath) {
+    let p = String(rawPath || '').replace(/\r$/, '').trim();
+    const isDir = p.endsWith('/');
+    while (p.startsWith('./')) p = p.slice(2);
+    p = p.replace(/\/+$/, '');
+    return { p, isDir };
+}
+
+function validateAndApplyAppPatch(tarGzPath, suiteDir) {
+    const listing = execFileSync('tar', ['-tzvf', tarGzPath], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
+    const lines = listing.split('\n').filter(Boolean);
+    if (lines.length === 0) {
+        throw new Error('热更新补丁包为空');
+    }
+
+    const expectedFiles = [];
+    for (const line of lines) {
+        const typeChar = line[0];
+        if (typeChar === 'l' || typeChar === 'h') {
+            throw new Error(`安全拒绝：补丁包不允许包含软链/硬链 (${line.slice(0, 120)})`);
+        }
+        // Parse tar -tzvf path (after 5th/8th whitespace token — safer: re-list with -tzf)
+    }
+
+    const names = execFileSync('tar', ['-tzf', tarGzPath], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+
+    for (const raw of names) {
+        if (raw.includes('\0') || raw.includes('\\') || raw.startsWith('/')) {
+            throw new Error(`安全拒绝：非法补丁路径 ${raw}`);
+        }
+        const { p, isDir } = normalizePatchEntry(raw);
+        if (!p || p === '.') continue;
+        const segments = p.split('/');
+        if (segments.some((seg) => seg === '..')) {
+            throw new Error(`安全拒绝：路径穿越 ${raw}`);
+        }
+        if (PROTECTED_PATCH_PATHS.has(p) || path.posix.basename(p).startsWith('.env')) {
+            continue;
+        }
+        const allowed = ALLOWED_PATCH_PREFIXES.some((prefix) => p === prefix.slice(0, -1) || p.startsWith(prefix));
+        if (!allowed) {
+            throw new Error(`安全拒绝：补丁包含非白名单路径 ${p}`);
+        }
+        if (!isDir) expectedFiles.push(p);
+    }
+
+    const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-app-patch-'));
+    try {
+        execFileSync('tar', ['-xzf', tarGzPath, '-C', stageDir], { stdio: 'pipe' });
+
+        // Preflight syntax check every staged .mjs file before mutating live bundle
+        for (const rel of expectedFiles) {
+            if (!rel.endsWith('.mjs')) continue;
+            const stagedAbs = path.join(stageDir, rel);
+            if (!fs.existsSync(stagedAbs)) continue;
+            execFileSync(process.execPath, ['--check', stagedAbs], { stdio: 'pipe' });
+        }
+
+        // Apply files atomically into suiteDir, never overwriting desktop/cloud-defaults.json
+        for (const rel of expectedFiles) {
+            if (PROTECTED_PATCH_PATHS.has(rel)) continue;
+            const srcAbs = path.join(stageDir, rel);
+            const dstAbs = path.resolve(suiteDir, rel);
+            if (!dstAbs.startsWith(suiteDir + path.sep)) {
+                throw new Error(`越界目标路径: ${rel}`);
+            }
+            if (!fs.existsSync(srcAbs) || !fs.lstatSync(srcAbs).isFile()) continue;
+            fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+            const tmpDst = `${dstAbs}.upd.${process.pid}.${Date.now()}`;
+            fs.copyFileSync(srcAbs, tmpDst);
+            fs.renameSync(tmpDst, dstAbs);
+        }
+
+        // If staged patch includes desktop/dist/index.html, remove stale hashed assets not in staged dist/assets
+        const stagedAssetsDir = path.join(stageDir, 'desktop', 'dist', 'assets');
+        const liveAssetsDir = path.join(suiteDir, 'desktop', 'dist', 'assets');
+        if (fs.existsSync(stagedAssetsDir) && fs.existsSync(liveAssetsDir)) {
+            const keep = new Set(fs.readdirSync(stagedAssetsDir));
+            for (const f of fs.readdirSync(liveAssetsDir)) {
+                if (!keep.has(f)) {
+                    try { fs.rmSync(path.join(liveAssetsDir, f), { force: true }); } catch {}
+                }
+            }
+        }
+    } finally {
+        fs.rmSync(stageDir, { recursive: true, force: true });
+    }
+    return { appliedFiles: expectedFiles.length };
+}
+
+function parseHdiutilMountPoint(plistXml) {
+    const matches = [...String(plistXml || '').matchAll(/<key>mount-point<\/key>\s*<string>([^<]+)<\/string>/g)];
+    for (const m of matches) {
+        if (m[1] && fs.existsSync(m[1])) return m[1];
+    }
+    return null;
+}
+
+function spawnDetachedAppRelauncher({ appBundlePath, stagedNewAppPath = '', parentPid = 0, resignAdhoc = false }) {
+    const scriptPath = path.join(os.tmpdir(), `cfx-relaunch-${process.pid}-${Date.now()}.sh`);
+    const lines = [
+        '#!/bin/sh',
+        'set -e',
+        `TARGET_APP=${JSON.stringify(appBundlePath)}`,
+        `STAGED_APP=${JSON.stringify(stagedNewAppPath)}`,
+        `PARENT_PID=${Number.isInteger(parentPid) && parentPid > 1 ? parentPid : 0}`,
+        `RESIGN_ADHOC=${resignAdhoc ? 1 : 0}`,
+        'if [ "$PARENT_PID" -gt 1 ]; then',
+        '  kill -TERM "$PARENT_PID" 2>/dev/null || true',
+        '  for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do',
+        '    kill -0 "$PARENT_PID" 2>/dev/null || break',
+        '    sleep 0.3',
+        '  done',
+        'fi',
+        'sleep 0.4',
+        'if [ -n "$STAGED_APP" ] && [ -d "$STAGED_APP" ]; then',
+        '  BACKUP_APP="${TARGET_APP}.old.$$"',
+        '  rm -rf "$BACKUP_APP" 2>/dev/null || true',
+        '  mv "$TARGET_APP" "$BACKUP_APP"',
+        '  if ! mv "$STAGED_APP" "$TARGET_APP"; then',
+        '    mv "$BACKUP_APP" "$TARGET_APP" || true',
+        '    exit 1',
+        '  fi',
+        '  rm -rf "$BACKUP_APP" 2>/dev/null || true',
+        'fi',
+        'if [ "$RESIGN_ADHOC" = "1" ]; then',
+        '  /usr/bin/codesign --force --sign - "$TARGET_APP" 2>/dev/null || true',
+        'fi',
+        '/usr/bin/xattr -dr com.apple.quarantine "$TARGET_APP" 2>/dev/null || true',
+        '/usr/bin/open -n "$TARGET_APP"',
+        `rm -f ${JSON.stringify(scriptPath)}`
+    ];
+    fs.writeFileSync(scriptPath, lines.join('\n') + '\n', { mode: 0o700 });
+    const helper = spawn('/bin/sh', [scriptPath], {
+        detached: true,
+        stdio: 'ignore'
+    });
+    helper.unref();
+}
+
+export function createDesktopAppUpdater({
+    edition = 'admin',
+    currentVersion = '1.1.5',
+    getCloudConfig,
+    baseDir,
+    getActiveProfilesCount = () => 0,
+    parentPid = Number.parseInt(String(process.env.CAMOUFOX_UI_PARENT_PID || ''), 10) || 0,
+    stallTimeoutMs = 15_000,
+    autoStallWatchdogMs = null,
+    connectTimeoutMs = 12_000,
+    maxResumeAttempts = 8,
+    resumeRetryDelayMs = 600,
+    cacheDir = ''
+} = {}) {
+    const cleanEdition = edition === 'client' ? 'client' : 'admin';
+    const platformKey = detectPlatformKey();
+    const resolvedStallTimeoutMs = Number.isFinite(Number(stallTimeoutMs)) && Number(stallTimeoutMs) > 0
+        ? Number(stallTimeoutMs)
+        : 15_000;
+    const resolvedWatchdogMs = Number.isFinite(Number(autoStallWatchdogMs)) && Number(autoStallWatchdogMs) > 0
+        ? Number(autoStallWatchdogMs)
+        : resolvedStallTimeoutMs;
+    const resolvedConnectTimeoutMs = Number.isFinite(Number(connectTimeoutMs)) && Number(connectTimeoutMs) > 0
+        ? Number(connectTimeoutMs)
+        : 12_000;
+    const resolvedMaxResumeAttempts = Number.isFinite(Number(maxResumeAttempts)) && Number(maxResumeAttempts) >= 0
+        ? Math.floor(Number(maxResumeAttempts))
+        : 8;
+    const resolvedResumeRetryDelayMs = Number.isFinite(Number(resumeRetryDelayMs)) && Number(resumeRetryDelayMs) >= 0
+        ? Number(resumeRetryDelayMs)
+        : 600;
+    const resolvedCacheDir = cacheDir
+        ? path.resolve(cacheDir)
+        : path.join(os.tmpdir(), `cfx-upd-cache-${typeof process.getuid === 'function' ? process.getuid() : 'u'}`);
+
+    let cachedCheck = null;
+    let inFlightPromise = null;
+    let lastProgressAt = 0;
+    let abortActiveTransfer = null;
+    let progress = {
+        stage: 'idle',
+        received: 0,
+        total: null,
+        error: null,
+        version: null,
+        filename: null,
+        edition: cleanEdition,
+        message: null
+    };
+
+    function setProgress(patch) {
+        progress = { ...progress, ...patch };
+        lastProgressAt = Date.now();
+    }
+
+    function getProgress() {
+        return { ...progress };
+    }
+
+    async function checkUpdate({ allowAutoKnock = true } = {}) {
+        const cfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
+        const serverUrl = cfg.serverUrl;
+        if (!serverUrl) {
+            return {
+                current: currentVersion,
+                latest: null,
+                url: null,
+                download: null,
+                notes: null,
+                status: 'unpublished',
+                message: '未配置云端更新服务器地址。',
+                edition: cleanEdition,
+                asset: null
+            };
+        }
+
+        const latestUrl = `${serverUrl}/api/releases/latest?edition=${encodeURIComponent(cleanEdition)}`;
+        let resp = null;
+        try {
+            resp = await fetchCloudJson(latestUrl, {
+                tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                timeoutMs: 6_000
+            });
+        } catch (err) {
+            // If stealth-locked and we have a knock token, knock once automatically and retry
+            const parsedToken = allowAutoKnock ? decodeKnockToken(cfg.knockToken) : null;
+            if (parsedToken) {
+                try {
+                    await sendCloudKnockSequence({
+                        host: parsedToken.host,
+                        ports: parsedToken.ports,
+                        secret: parsedToken.secret,
+                        delayMs: 100
+                    });
+                    await new Promise((r) => setTimeout(r, 200));
+                    resp = await fetchCloudJson(latestUrl, {
+                        tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                        timeoutMs: 6_000
+                    });
+                } catch (retryErr) {
+                    return {
+                        current: currentVersion,
+                        latest: null,
+                        url: null,
+                        download: null,
+                        notes: null,
+                        status: 'unreachable',
+                        message: `无法连接更新服务器：${retryErr?.message || err?.message || '网络不可达'}`,
+                        edition: cleanEdition,
+                        asset: null
+                    };
+                }
+            } else {
+                return {
+                    current: currentVersion,
+                    latest: null,
+                    url: null,
+                    download: null,
+                    notes: null,
+                    status: 'unreachable',
+                    message: `无法连接更新服务器（可能尚未敲门放行）：${err?.message || '超时'}`,
+                    edition: cleanEdition,
+                    asset: null
+                };
+            }
+        }
+
+        if (!resp || resp.status !== 200 || !resp.json?.ok) {
+            return {
+                current: currentVersion,
+                latest: null,
+                url: null,
+                download: null,
+                notes: null,
+                status: 'unreachable',
+                message: `更新服务器返回异常状态 (HTTP ${resp?.status || 0})`,
+                edition: cleanEdition,
+                asset: null
+            };
+        }
+
+        const release = resp.json.release || resp.json.editions?.[cleanEdition] || null;
+        if (!release || !release.version) {
+            cachedCheck = null;
+            return {
+                current: currentVersion,
+                latest: null,
+                url: null,
+                download: null,
+                notes: null,
+                status: 'current',
+                message: '当前已是最新版本（云端尚未发布新桌面版本）。',
+                edition: cleanEdition,
+                asset: null
+            };
+        }
+
+        const asset = selectAssetFromRelease(release, platformKey);
+        const newer = compareSemver(release.version, currentVersion) > 0;
+        const downloadUrl = asset?.downloadPath ? `${serverUrl}${asset.downloadPath}` : null;
+        const result = {
+            current: currentVersion,
+            latest: release.version,
+            url: downloadUrl,
+            download: downloadUrl,
+            notes: release.notes || null,
+            status: newer && asset ? 'available' : 'current',
+            message: newer && asset
+                ? `发现新版本 v${release.version}（当前 v${currentVersion}）`
+                : `当前已是最新版本 (v${currentVersion})`,
+            edition: cleanEdition,
+            asset: asset || null,
+            publishedAt: release.publishedAt || null
+        };
+        cachedCheck = {
+            ...result,
+            serverUrl,
+            tlsFingerprintSha256: cfg.tlsFingerprintSha256
+        };
+        return result;
+    }
+
+    async function runInstallUpdate() {
+        setProgress({
+            stage: 'checking',
+            received: 0,
+            total: null,
+            error: null,
+            version: null,
+            filename: null,
+            message: '正在检查最新版本…'
+        });
+
+        let partPath = '';
+        let mountedPoint = '';
+        try {
+            const check = await checkUpdate({ allowAutoKnock: true });
+            if (check.status !== 'available' || !check.asset || !check.download) {
+                setProgress({ stage: 'idle', message: check.message || '当前已是最新版本' });
+                return { ok: true, upToDate: true, message: check.message || '当前已是最新版本' };
+            }
+
+            const asset = check.asset;
+            const cfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
+            const safeBaseName = path.basename(asset.filename || 'camoufox-update.bin').replace(/[^A-Za-z0-9._-]/g, '_');
+            const sha12 = String(asset.sha256 || '').trim().toLowerCase().slice(0, 12)
+                || crypto.createHash('sha256').update(`${check.latest || ''}:${safeBaseName}:${asset.size || 0}`).digest('hex').slice(0, 12);
+
+            fs.mkdirSync(resolvedCacheDir, { recursive: true, mode: 0o700 });
+            try { fs.chmodSync(resolvedCacheDir, 0o700); } catch {}
+            partPath = path.join(resolvedCacheDir, `${sha12}-${safeBaseName}.part`);
+
+            let initialReceived = 0;
+            try {
+                if (fs.existsSync(partPath)) {
+                    const st = fs.statSync(partPath);
+                    if (st.isFile() && (!asset.size || st.size <= asset.size)) {
+                        initialReceived = st.size;
+                    }
+                }
+            } catch {}
+
+            setProgress({
+                stage: 'downloading',
+                received: initialReceived,
+                total: asset.size || null,
+                version: check.latest,
+                filename: asset.filename,
+                message: initialReceived > 0
+                    ? `正在断点续传 v${check.latest} (${asset.filename})…`
+                    : `正在下载 v${check.latest} (${asset.filename})…`
+            });
+
+            const dl = await downloadCloudFileResumable(check.download, partPath, {
+                tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                expectedSize: Number(asset.size) > 0 ? Number(asset.size) : 0,
+                expectedSha256: asset.sha256 || '',
+                knockToken: cfg.knockToken || '',
+                connectTimeoutMs: resolvedConnectTimeoutMs,
+                stallTimeoutMs: resolvedWatchdogMs,
+                maxResumeAttempts: resolvedMaxResumeAttempts,
+                resumeRetryDelayMs: resolvedResumeRetryDelayMs,
+                onProgress: ({ received, total, message }) => {
+                    const patch = {
+                        stage: 'downloading',
+                        received,
+                        total: total || asset.size || null
+                    };
+                    if (message) {
+                        patch.message = message;
+                    } else {
+                        patch.message = `正在下载 v${check.latest} (${asset.filename})…`;
+                    }
+                    setProgress(patch);
+                },
+                registerAbort: (fn) => {
+                    abortActiveTransfer = fn;
+                }
+            });
+
+            setProgress({
+                stage: 'installing',
+                received: dl.size,
+                total: dl.size,
+                message: '正在安装新版本…'
+            });
+
+            const bundleInfo = locateEnclosingAppBundle(baseDir);
+            const lowerName = String(asset.filename || '').toLowerCase();
+            const isTarPatch = asset.kind === 'app-patch' || lowerName.endsWith('.tar.gz') || lowerName.endsWith('.tgz');
+            const isDmg = asset.kind === 'dmg' || lowerName.endsWith('.dmg');
+
+            if (isTarPatch) {
+                const targetSuiteDir = bundleInfo?.suiteDir || path.resolve(baseDir, '..');
+                if (!isWritableDirectory(targetSuiteDir)) {
+                    throw new Error(`应用目录无写权限：${targetSuiteDir}（请先将 App 拖入可写目录如 /Applications）`);
+                }
+                const applied = validateAndApplyAppPatch(partPath, targetSuiteDir);
+                try { fs.rmSync(partPath, { force: true }); } catch {}
+                partPath = '';
+
+                if (bundleInfo?.appBundlePath && parentPid > 1) {
+                    setProgress({
+                        stage: 'restarting',
+                        message: `已更新 ${applied.appliedFiles} 个文件，正在重启应用…`
+                    });
+                    spawnDetachedAppRelauncher({
+                        appBundlePath: bundleInfo.appBundlePath,
+                        parentPid,
+                        resignAdhoc: true
+                    });
+                    return {
+                        ok: true,
+                        mode: 'app-patch',
+                        version: check.latest,
+                        restarting: true,
+                        appliedFiles: applied.appliedFiles
+                    };
+                }
+
+                setProgress({
+                    stage: 'idle',
+                    message: `已热更新至 v${check.latest}（更新 ${applied.appliedFiles} 个文件），请重启应用生效。`
+                });
+                return {
+                    ok: true,
+                    mode: 'app-patch',
+                    version: check.latest,
+                    restarting: false,
+                    appliedFiles: applied.appliedFiles
+                };
+            }
+
+            if (isDmg && process.platform === 'darwin') {
+                const canSwapInPlace = Boolean(
+                    bundleInfo?.appBundlePath
+                    && isWritableDirectory(path.dirname(bundleInfo.appBundlePath))
+                    && isWritableDirectory(bundleInfo.appBundlePath)
+                );
+
+                if (canSwapInPlace) {
+                    const { stdout: plistOut } = await execFileAsync('/usr/bin/hdiutil', [
+                        'attach', '-nobrowse', '-readonly', '-plist', partPath
+                    ]);
+                    mountedPoint = parseHdiutilMountPoint(plistOut);
+                    if (!mountedPoint) {
+                        throw new Error('无法挂载更新 DMG 镜像');
+                    }
+                    const appEntry = fs.readdirSync(mountedPoint).find((f) => f.endsWith('.app'));
+                    if (!appEntry) {
+                        throw new Error('更新 DMG 中未找到 .app 应用包');
+                    }
+                    const mountedApp = path.join(mountedPoint, appEntry);
+                    // Verify code signature of the mounted app before swapping
+                    await execFileAsync('/usr/bin/codesign', ['--verify', '--deep', '--strict', mountedApp]);
+
+                    const stagedNewApp = `${bundleInfo.appBundlePath}.new.${process.pid}`;
+                    fs.rmSync(stagedNewApp, { recursive: true, force: true });
+                    await execFileAsync('/usr/bin/ditto', [mountedApp, stagedNewApp]);
+
+                    // Preserve existing cloud-defaults.json if the incoming DMG doesn't embed one
+                    const curDefaults = path.join(bundleInfo.appBundlePath, 'Contents', 'Resources', 'resources', 'suite', 'desktop', 'cloud-defaults.json');
+                    const newDefaults = path.join(stagedNewApp, 'Contents', 'Resources', 'resources', 'suite', 'desktop', 'cloud-defaults.json');
+                    if (fs.existsSync(curDefaults) && !fs.existsSync(newDefaults)) {
+                        fs.mkdirSync(path.dirname(newDefaults), { recursive: true });
+                        fs.copyFileSync(curDefaults, newDefaults);
+                    }
+
+                    try { await execFileAsync('/usr/bin/hdiutil', ['detach', mountedPoint, '-force']); } catch {}
+                    mountedPoint = '';
+                    try { fs.rmSync(partPath, { force: true }); } catch {}
+                    partPath = '';
+
+                    setProgress({
+                        stage: 'restarting',
+                        message: `已校验并就绪 v${check.latest}，正在替换应用并自动重启…`
+                    });
+                    spawnDetachedAppRelauncher({
+                        appBundlePath: bundleInfo.appBundlePath,
+                        stagedNewAppPath: stagedNewApp,
+                        parentPid,
+                        resignAdhoc: false
+                    });
+                    return {
+                        ok: true,
+                        mode: 'dmg-swap',
+                        version: check.latest,
+                        restarting: true
+                    };
+                }
+
+                // Fallback when running from dev repo or read-only volume: move verified DMG to ~/Downloads & open
+                const downloadsDir = path.join(os.homedir(), 'Downloads');
+                fs.mkdirSync(downloadsDir, { recursive: true });
+                const finalDmg = path.join(downloadsDir, safeBaseName);
+                try {
+                    fs.renameSync(partPath, finalDmg);
+                } catch {
+                    fs.copyFileSync(partPath, finalDmg);
+                    fs.rmSync(partPath, { force: true });
+                }
+                partPath = '';
+                spawn('/usr/bin/open', [finalDmg], { detached: true, stdio: 'ignore' }).unref();
+                setProgress({
+                    stage: 'idle',
+                    message: `已校验并下载到 ${finalDmg}，已为你打开安装包。`
+                });
+                return {
+                    ok: true,
+                    mode: 'dmg-open',
+                    version: check.latest,
+                    restarting: false,
+                    downloadPath: finalDmg
+                };
+            }
+
+            // Generic fallback
+            const downloadsDir = path.join(os.homedir(), 'Downloads');
+            fs.mkdirSync(downloadsDir, { recursive: true });
+            const finalPath = path.join(downloadsDir, safeBaseName);
+            try {
+                fs.renameSync(partPath, finalPath);
+            } catch {
+                fs.copyFileSync(partPath, finalPath);
+                fs.rmSync(partPath, { force: true });
+            }
+            partPath = '';
+            setProgress({
+                stage: 'idle',
+                message: `更新包已校验并保存到 ${finalPath}`
+            });
+            return { ok: true, mode: 'download', version: check.latest, restarting: false, downloadPath: finalPath };
+        } catch (err) {
+            if (mountedPoint) {
+                try { await execFileAsync('/usr/bin/hdiutil', ['detach', mountedPoint, '-force']); } catch {}
+            }
+            // Keep .part file on disk for transient failures so a subsequent click resumes cleanly.
+            // Confirmed SHA-256 mismatches are already unlinked inside downloadCloudFileResumable.
+            const msg = err?.message || String(err);
+            setProgress({ stage: 'failed', error: msg, message: msg });
+            throw err;
+        }
+    }
+
+    async function installUpdate() {
+        if (inFlightPromise) {
+            if (
+                progress.stage === 'downloading'
+                && lastProgressAt > 0
+                && (Date.now() - lastProgressAt) >= resolvedStallTimeoutMs
+                && typeof abortActiveTransfer === 'function'
+            ) {
+                abortActiveTransfer('manual-nudge-stall');
+            }
+            return await inFlightPromise;
+        }
+        const openProfiles = Number(getActiveProfilesCount ? getActiveProfilesCount() : 0);
+        if (openProfiles > 0) {
+            throw Object.assign(
+                new Error(`当前有 ${openProfiles} 个本地浏览器正在运行，请先关闭后再更新`),
+                { status: 409, code: 'profiles_open' }
+            );
+        }
+
+        const promise = runInstallUpdate().finally(() => {
+            if (inFlightPromise === promise) {
+                inFlightPromise = null;
+            }
+            abortActiveTransfer = null;
+        });
+        inFlightPromise = promise;
+        return await promise;
+    }
+
+    return {
+        checkUpdate,
+        installUpdate,
+        getProgress
+    };
+}
