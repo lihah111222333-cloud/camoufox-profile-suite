@@ -137,6 +137,20 @@ async function runJob({ job, options, ledger, log }) {
             const m = /^(\d{3,4})\s*[x×*]\s*(\d{3,4})$/i.exec(String(process.env.FARM_WINDOW || '').trim());
             return m ? [Number(m[1]), Number(m[2])] : null;
         })();
+        // FARM_IME_FIX=1：关掉 camoufox 的 windows-keyboard.patch。
+        //
+        // 根因（2026-12-08 单变量对照确认）：camoufox 在「声称 Windows 但宿主是 Mac」时，
+        // 会启用编译进 Firefox 的 windows-keyboard.patch（utils.js:1489
+        // setInto(config, "input:windowsKeyboard", true)），把键盘/文本绑定换成 Windows 的。
+        // 这个替换在 macOS 上会吞掉 IME 上屏的 insertText: —— 表现为中文打不进去、英文正常。
+        // setInto 是「没设过才设」，所以抢先传 false 即可覆盖，不用改 camoufox、UA 仍是 Windows。
+        //
+        // 默认不开：自动注册走 Playwright fill() 不经 IME，不受影响；
+        // 而关掉 patch 会让 AltGr keyCode / 快捷键表变回 Mac 的，对指纹自洽有轻微影响。
+        // 只有「人在窗口里手动打中文」的场景才需要（如 farm run --handoff 后人工接管）。
+        const imeFixRaw = String(process.env.FARM_IME_FIX || '').trim();
+        const imeFix = /^(1|true|yes)$/i.test(imeFixRaw);
+
         manager = await createAndStartProfile(profileId, proxy, {
             os: env.os,
             geoip: false,
