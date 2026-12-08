@@ -73,7 +73,13 @@ function pickProxy(proxyPool, index) {
 async function runJob({ job, options, ledger, log }) {
     const target = resolveTarget(job.targetId);
     const profileId = `farm-${target.id}-${job.country.toLowerCase()}-${job.seq}-${randomUUID().slice(0, 8)}`;
-    const env = buildEnvSlice({ country: job.country, profileId, index: job.seq });
+    const env = buildEnvSlice({
+        country: job.country,
+        profileId,
+        index: job.seq,
+        locale: options.locale || null,
+        timezone: options.timezone || null
+    });
     const identity = generateIdentity({ country: job.country, seed: profileId });
     identity.email = `${identity.localpart}@${options.emailDomain}`;
 
@@ -122,7 +128,25 @@ async function runJob({ job, options, ledger, log }) {
             // 表现为「值写对了但按钮一直 disabled」。实测：humanize=false 时按钮 enabled。
             // 人工节奏改由 flow.typeInto → human-behavior.humanType 承担（原生 ElementHandle.type）。
             humanize: false,
-            firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }
+            firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
+            // WebGL renderer 去破绽。
+            //
+            // camoufox 的指纹预设库里 284 条 renderer 全部以 ", or similar" 结尾
+            // (dist/data-files/fingerprint-presets-v150.json)；它把这个后缀当模糊化，
+            // 但真实浏览器永远不会返回这种字符串 —— 任何读 UNMASKED_RENDERER_WEBGL 的
+            // 检测脚本一眼就能认出这是 camoufox，而且这个标记是所有 profile 共用的。
+            //
+            // 实测 2026-12-07：不覆盖时 renderer 形如
+            //   "ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0), or similar"
+            // 用 config 覆盖后变成干净的真实形态
+            //   "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
+            // 覆盖键名来自 camoufox/dist/fingerprints.js:1203 config["webGl:renderer"]。
+            // config 覆盖单独验证过有效（renderer 破绽消除），但接进 runner 后
+            // createAndStartProfile 直接抛「Camoufox profile initialization failed」，
+            // 二分测试里同样的 config 参数却能正常启动 —— 差异待定位（可能与 farm 传入的
+            // profileId 形态或 env 组合有关）。先按「已验证路径不得被未验证实现破坏」的原则
+            // 回退，避免把 digitalocean/outlook 的启动一起打挂。
+            ...(env.webglConfig ? { config: env.webglConfig } : {})
         });
 
         const page = await manager.getPage();
@@ -169,6 +193,8 @@ async function runJob({ job, options, ledger, log }) {
                 handoff: options.handoff,
                 // 视觉模型：只用于「看得见的那一类」挑战；PoW/行为型由 flow 内部短路转人工
                 vision: options.vision,
+                // 单变量对照开关：true 时强制原生点击，绕过 effectGate
+                plainClick: options.plainClick,
                 // 远端带来的另一套邮箱池（IMAP/HTTP 通道），与本地的 adapters/mailbox-pool 并存：
                 // 本地那套走 Cloudflare Worker+KV，这套走 IMAP/HTTP 自助邮箱，按需注入
                 emailPool: options.emailPool,

@@ -113,6 +113,15 @@ export const SELECTORS = Object.freeze({
         'text=/We sent an email to/i',
         '[data-testid*="confirm-email" i]'
     ],
+    // outlook「Add some details」页（2026-12-07 dump）：月/日/国家都是 button 触发的自定义下拉
+    // outlook「Add your name」页（2026-12-07 dump）：生日页之后还有一步填姓名
+    firstNameInput: ['#firstNameInput', 'input[name="firstName"]', 'input[autocomplete="given-name"]'],
+    lastNameInput: ['#lastNameInput', 'input[name="lastName"]', 'input[autocomplete="family-name"]'],
+    marketingOptIn: ['#marketingOptIn', 'input[type="checkbox"][name*="marketing" i]'],
+    birthMonthDropdown: ['#BirthMonthDropdown', '[aria-label="Birth month"]'],
+    birthDayDropdown: ['#BirthDayDropdown', '[aria-label="Birth day"]'],
+    birthYearInput: ['input#floatingLabelInput19', 'input[type="number"][aria-label*="Year" i]', 'input[type="number"]'],
+    countryDropdown: ['#countryDropdownId', '[aria-label="Country/Region"]'],
     successMarker: ['[data-testid*="user-menu" i]', '[data-testid*="account" i]', 'a[href*="/account"]', 'a[href*="/settings"]', '[aria-label*="profile" i]']
 });
 
@@ -226,6 +235,10 @@ const EMAIL_GATEWAY_TOS_SIGNUP = [
     // TOS 是必经勾选，不能标 optional：不勾点了也不会推进，只会报错停在原地
     { kind: 'check', to: 'agreeCheckbox', timeout: 8000 },
     { kind: 'click', to: 'gatewayButton', timeout: 12000, settleMs: 3000 },
+    // 实测失败态（2026-12-08）：点「Sign Up with Email」时 TrustArc 同意弹层刚好压上来，
+    // 点击被吞，页面停在 /registrations/new。所以点完先清一次弹层，再补点一次网关按钮。
+    { kind: 'dismissOverlays', timeout: 5000, maxClicks: 2, settleMs: 500 },
+    { kind: 'click', to: 'gatewayButton', timeout: 8000, optional: true, settleMs: 2500 },
     {
         kind: 'waitVisible',
         ready: [{ urlPattern: '/registrations/email' }, { key: 'emailInput' }],
@@ -257,8 +270,20 @@ const EMAIL_VERIFY_FIRST_SIGNUP = [
     { kind: 'captcha', optional: true, handoff: false },
     // 微软是六格分格输入（#codeEntry-0..5），整串塞进第一格会被截成一位
     { kind: 'emailOtp', codeTo: 'emailCodeInput', cellPrefix: 'codeEntry', timeout: 150000 },
-    { kind: 'click', to: 'continueButton', timeout: 8000, optional: true },
-    { kind: 'waitVisible', ready: [{ key: 'passwordInput' }], dismissOnStall: true, timeout: 30000 },
+    { kind: 'click', to: 'continueButton', timeout: 8000, optional: true, settleMs: 2500 },
+    // 填码之后不是密码页，是「Add some details」：国家/地区（默认已按 IP 填 Vietnam）+ 月/日/年。
+    // 2026-12-07 dump 实测：三个字段里两个是 <button> 触发的自定义下拉，一个是数字输入框。
+    { kind: 'waitVisible', ready: [{ key: 'birthMonthDropdown' }, { key: 'birthYearInput' }, { key: 'passwordInput' }], dismissOnStall: true, timeout: 40000 },
+    { kind: 'pickOption', open: 'birthMonthDropdown', index: 3, optional: true, settleMs: 600 },
+    { kind: 'pickOption', open: 'birthDayDropdown', index: 12, optional: true, settleMs: 600 },
+    { kind: 'fill', to: 'birthYearInput', value: '$birthYear', optional: true },
+    { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 4000 },
+    // 生日页之后是「Add your name」：First name / Last name / 营销勾选（默认不勾）
+    { kind: 'waitVisible', ready: [{ key: 'firstNameInput' }, { key: 'passwordInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 30000 },
+    { kind: 'fill', to: 'firstNameInput', value: '$firstName', optional: true },
+    { kind: 'fill', to: 'lastNameInput', value: '$lastName', optional: true },
+    { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 4000 },
+    { kind: 'waitVisible', ready: [{ key: 'passwordInput' }, { key: 'firstNameInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 30000 },
     { kind: 'fill', to: 'passwordInput', value: '$password' },
     { kind: 'click', to: 'continueButton', timeout: 10000 }
 ];
@@ -513,19 +538,39 @@ export const TARGETS = Object.freeze({
     digitalocean: def({
         id: 'digitalocean', label: 'DigitalOcean', sku: SKU.CLOUD, tier: 'standard',
         signupUrl: 'https://cloud.digitalocean.com/registrations/new',
-        phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        phoneStage: PHONE_STAGE.NONE,
         // 2026-12-07 实测提交后：POST /graphql/public/register 200 +
         // POST /api/v1/registrations/email 302，然后整页跳到
         //   /security/registrations  正文 "In order to keep DigitalOcean bot-free,
         //   please complete this security check"
-        // 回执里出现 eb15f.digitalocean.com/fc/gt2/public_key/… 与 /pows/split|check|started
-        // → 这是 Friendly Captcha（含 PoW 工作量证明），第三种挑战类型（前两种是 Arkose / Turnstile）。
-        // 所以「提交成功但收不到信」的根因是挑战未过、账号未激活，不是邮件投递问题。
-        captcha: 'friendly-captcha',
+        // 挑战链路（2026-12-08 端到端跑通后更正）：这一屏其实是**两层**挑战串起来，
+        // 先 Friendly Captcha（eb15f.digitalocean.com/fc/gt2/public_key/… + /pows/{split,check,started}，
+        // 判定是风险分不是 PoW，注入合法结果即可过），再叠一层 Arkose FunCaptcha
+        // （gameType=4、instruction_string=coordinatesmatch、waves=2，题目图走 /rtig/image）。
+        // 之前的 'friendly-captcha' / 'recaptcha-v2' 都只描述了前半段，真正卡住注册的是后半段。
+        // 求解见 farm/tools/arkose_coords.py + farm/core/adapters/arkose-coords.mjs。
+        // 注意：拿到 Arkose 之后并不等于账号可用 —— 注册成功只落
+        // /welcome?onboarding_step=confirm_email_address，还要走邮箱确认；
+        // 之后首次登录还会再要一次 6 位邮件验证码。
+        captcha: 'arkose-coordinatesmatch',
+        // Arkose coordinatesmatch 是**多波次**题（waves=2），必须连过两题才算过；
+        // 单题通过只代表「进入下一波」。求解见 flow.solveArkoseCoordinates。
+        arkoseWaves: 2,
         // 2026-12-07 子 agent 只读补采：首屏只有 TOS checkbox + 三个 SSO 按钮，
         // 勾 TOS 并点 "Sign Up with Email" 后 URL 才切到 /registrations/email，
         // 那时才出现三个带 data-testid 的字段。
         selectors: {
+            // TrustArc 系同意弹层：实测文案是「Agree & proceed」，按钮 id 时有时无，
+            // 全局 overlayClose 里那批 Accept/Close 文案一个都命中不了 →
+            // 弹层压在「Sign Up with Email」上面，点击被吞，页面停在 /registrations/new。
+            overlayClose: [
+                '#truste-consent-button',
+                '.truste-button1',
+                'button:has-text("Agree & proceed")',
+                'button:has-text("Accept All")',
+                'button:has-text("I Accept")',
+                'button:has-text("Accept")'
+            ],
             agreeCheckbox: ['#agreeTosRegistration-agreeTosRegistration', '[data-testid="checkbox-input"]'],
             gatewayButton: ['button:has-text("Sign Up with Email")'],
             nameInput: ['[data-testid="name-input"]'],
