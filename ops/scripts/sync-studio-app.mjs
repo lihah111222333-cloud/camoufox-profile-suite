@@ -113,6 +113,12 @@ if (!fs.existsSync(APP_SUITE_ROOT)) {
     process.exit(1);
 }
 
+// Optional: trigger remote incremental UI build on TP5 and pull desktop/dist/ before syncing
+if (process.argv.includes('--build-ui')) {
+    const remoteOps = path.join(REPO_ROOT, 'ops', 'scripts', 'remote-ops.mjs');
+    execFileSync(process.execPath, [remoteOps, 'build:ui'], { cwd: REPO_ROOT, stdio: 'inherit' });
+}
+
 // 0. Automatically link & compile fresh xfrpc-ios native artifacts & package extensions before syncing
 linkXfrpcNetd({ repoRoot: REPO_ROOT });
 packageGoogleQrSmsHelper({ repoRoot: REPO_ROOT });

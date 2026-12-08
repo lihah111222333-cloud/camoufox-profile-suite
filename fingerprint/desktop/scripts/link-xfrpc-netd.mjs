@@ -342,6 +342,10 @@ export function linkXfrpcNetd({
     strict = false,
     quiet = false
 } = {}) {
+    if (process.env.CAMOUFOX_SKIP_XFRPC_LINK === '1') {
+        if (!quiet) console.log('[xfrpc-link] Skipped (CAMOUFOX_SKIP_XFRPC_LINK=1).');
+        return { linked: false, reason: 'skipped-by-env', vendorDir };
+    }
     const xfrpcDir = resolveXfrpcIosDir(repoRoot);
     if (!xfrpcDir) {
         const msg = '[xfrpc-link] Sibling xfrpc-ios project not found (set XFRPC_IOS_DIR to override).';

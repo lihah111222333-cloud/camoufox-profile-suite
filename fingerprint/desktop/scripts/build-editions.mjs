@@ -5,7 +5,7 @@
 //   2. Sub-Account Edition: Camoufox Cloud_<ver>_aarch64.dmg        (lightweight ~35MB, cloud-only login + 5s knock, ZERO local profiles/browser)
 //
 // Usage:
-//   node desktop/scripts/build-editions.mjs [--edition admin|client|both] [--knock-token <token>] [--server-url <url>] [--tls-pin <sha256>] [--keep-version] [--copy-desktop]
+//   node desktop/scripts/build-editions.mjs [--edition admin|client|both] [--knock-token <token>] [--server-url <url>] [--tls-pin <sha256>] [--keep-version] [--no-copy-desktop] [--local-ui]
 
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -18,6 +18,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const desktopDir = path.resolve(__dirname, '..');
 const tauriDir = path.join(desktopDir, 'src-tauri');
+const _parentOfDesktop = path.resolve(desktopDir, '..');
+const _grandParentOfDesktop = path.resolve(desktopDir, '..', '..');
+const repoRoot = (!fs.existsSync(path.join(_parentOfDesktop, 'package.json')) && fs.existsSync(path.join(_grandParentOfDesktop, 'package.json')))
+    ? _grandParentOfDesktop
+    : _parentOfDesktop;
 
 function parseArgs(argv) {
     const opts = {
@@ -26,7 +31,8 @@ function parseArgs(argv) {
         serverUrl: process.env.CAMOUFOX_CLOUD_SERVER_URL || 'https://156.240.236.16:8443',
         tlsPin: process.env.CAMOUFOX_CLOUD_TLS_PIN || 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
         keepVersion: process.env.CAMOUFOX_SKIP_VERSION_BUMP === '1',
-        copyDesktop: true
+        copyDesktop: true,
+        localUi: process.env.CAMOUFOX_ALLOW_LOCAL_UI === '1'
     };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
@@ -36,6 +42,7 @@ function parseArgs(argv) {
         else if (a === '--tls-pin' && argv[i + 1]) opts.tlsPin = argv[++i];
         else if (a === '--keep-version') opts.keepVersion = true;
         else if (a === '--no-copy-desktop') opts.copyDesktop = false;
+        else if (a === '--local-ui') opts.localUi = true;
     }
     return opts;
 }
@@ -49,9 +56,23 @@ function run(cmd, args, opts = {}) {
     execFileSync(cmd, args, { stdio: 'inherit', ...opts });
 }
 
+function ensureUiDistBuilt({ localUi }) {
+    if (localUi) {
+        console.log('\n========== [0/2] Building Frontend UI locally (--local-ui) ==========');
+        run('npm', ['run', 'build:local'], { cwd: desktopDir });
+        return;
+    }
+    const remoteOps = path.join(repoRoot, 'ops', 'scripts', 'remote-ops.mjs');
+    console.log('\n========== [0/2] Incremental Remote UI Build on TP5 -> Pull desktop/dist ==========');
+    run(process.execPath, [remoteOps, 'build:ui'], { cwd: repoRoot });
+}
+
 function buildAdminEdition({ keepVersion }) {
-    console.log('\n========== [1/2] Building Admin Edition (Camoufox Studio) ==========');
-    run('npm', ['run', keepVersion ? 'app:build:keep-version' : 'app:build'], { cwd: desktopDir });
+    console.log('\n========== [1/2] Building Admin Edition (Camoufox Studio — macOS DMG local) ==========');
+    run('npm', ['run', keepVersion ? 'app:build:keep-version' : 'app:build'], {
+        cwd: desktopDir,
+        env: { ...process.env, CAMOUFOX_SKIP_UI_BUILD: '1' }
+    });
     const appPath = discoverDefaultAppPath();
     const version = readDesktopVersion();
     const archLabel = process.arch === 'arm64' ? 'aarch64' : process.arch;
@@ -165,13 +186,15 @@ function main() {
     let adminAppPath = null;
     let version = readDesktopVersion();
 
+    // Always build UI dist incrementally on TP5 once before local macOS .app / .dmg packaging
+    ensureUiDistBuilt({ localUi: opts.localUi });
+
     if (opts.edition === 'admin' || opts.edition === 'both') {
         results.admin = buildAdminEdition({ keepVersion: opts.keepVersion });
         adminAppPath = results.admin.appPath;
         version = results.admin.version;
     } else {
-        // client-only build: ensure frontend dist is built and reuse existing admin .app Tauri shell
-        run('npm', ['run', 'build'], { cwd: desktopDir });
+        // client-only build: reuse pre-built UI dist + existing admin .app Tauri shell
         adminAppPath = discoverDefaultAppPath();
         if (!fs.existsSync(adminAppPath)) {
             throw new Error(`Admin .app shell not found at ${adminAppPath}; run with --edition both once first.`);

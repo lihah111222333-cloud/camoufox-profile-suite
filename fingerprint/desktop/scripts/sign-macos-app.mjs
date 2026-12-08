@@ -271,6 +271,18 @@ export function createMacosDmg(appPath, { dmgPath = null, quiet = false } = {}) 
         fs.symlinkSync('/Applications', path.join(stagingDir, 'Applications'));
 
         try { fs.rmSync(outDmg, { force: true }); } catch { /* ignore */ }
+        // Prune older versioned DMGs for the same product inside Cargo's bundle/dmg dir so builds don't accumulate bloat
+        const sameProductPrefix = `${productName}_`;
+        try {
+            for (const entry of fs.readdirSync(dmgDir)) {
+                if (entry.endsWith('.dmg') && entry.startsWith(sameProductPrefix)) {
+                    const candidate = path.join(dmgDir, entry);
+                    if (path.resolve(candidate) !== outDmg) {
+                        fs.rmSync(candidate, { force: true });
+                    }
+                }
+            }
+        } catch { /* best-effort cleanup */ }
         if (!quiet) {
             console.log(`[sign-macos-app] Packaging signed DMG -> ${outDmg}...`);
         }
