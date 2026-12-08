@@ -114,33 +114,40 @@ async function runJob({ job, options, ledger, log }) {
         const proxy = rawProxy ? String(rawProxy).replace(/^socks5h:\/\//i, 'socks5://') : null;
         if (proxy) log?.(`[${profileId}] 出口: ${String(proxy).replace(/:[^:@/]+@/, ':***@')}`);
 
-        // WebGL 指纹：选一份 renderer 不带 ', or similar' 的预设。
+        // WebGL/Canvas 指纹：当前不改，原因见 docs/FINGERPRINT-ANALYSIS.md 第八节。
         //
-        // 背景：预设库里 windows 的 renderer 100% 带这个后缀（400 次抽样 0 条干净），
-        // 真实浏览器永不返回，是所有 camoufox profile 共用的可识别标记。
+        // 两条实测结论（2026-12-08）：
+        //  ① fingerprint_preset 走不通：src/camoufox/client.js 里这个键出现 0 次，
+        //     它有键白名单（copyOptionValues），该参数被静默丢弃 —— 传了等于没传。
+        //  ② 本机显示器只有 1728 宽，camoufox 要求预设 screen 必须塞得进真实显示器，
+        //     预设库里大量 1920x1080/1920x1200/2432x1368 全部超限，启动直接失败。
+        // 之前几次「带 preset 启动成功」的读数，实际是 camoufox 自己随机抽的，不是传入值。
         //
-        // 关键约束：camoufox 内部有真实采集库，启动时校验 vendor+renderer 是否在库里。
-        // 剥后缀后的串不一定在库里，哪些能过外部无法预测 —— 所以带重试，
-        // 且只在报 'No recorded WebGL data' 时才换一份（其它错误换 preset 没用）。
-        // 传法：fingerprint_preset 必须在 createAndStartProfile 的【顶层】，
-        // 放 launchOptions 里会失败（A/B/C 三组实测）。
-        const baseOpts = {
+        // 所以这里保持原样启动，不传 preset，避免把 farm 整体启动打挂。
+        // 显示器宽度约束（2026-12-08 实测）：camoufox 要求预设 screen 必须塞得进真实显示器，
+        // 本机内置屏逻辑宽度只有 1728，而预设库大量是 1920x1080 —— 抽中就启动失败：
+        //   "window.outerWidth 1920 at display scale 1 needs 1920 pixels, but this monitor has 1728"
+        // 它是**随机抽**的，所以表现为时好时坏（do11/12/13 成功、do14 失败），不是代码回归。
+        // FARM_SCREEN=宽x高 显式钉住一个放得下的 screen，把这条随机性去掉。
+        const screenOpt = (() => {
+            const m = /^(\d{3,4})\s*[x×*]\s*(\d{3,4})$/i.exec(String(process.env.FARM_SCREEN || '').trim());
+            return m ? { width: Number(m[1]), height: Number(m[2]) } : null;
+        })();
+        manager = await createAndStartProfile(profileId, proxy, {
             os: env.os,
             geoip: false,
             locale: env.locale,
             timezoneId: env.timezone,
             humanize: false,
             firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
-        };
+            ...(screenOpt ? { screen: screenOpt } : {}),
+        });
         {
-            const { startWithCleanFingerprint } = await import('./webgl-fp.js');
-            const r = await startWithCleanFingerprint(
-                (id, p, o) => createAndStartProfile(id, p, o),
-                (m) => m.stop?.(),
-                profileId, proxy, baseOpts,
-                { log: (m) => log?.(m) }
-            );
-            manager = r.manager;
+            // 只做验收读数，让每次跑都能看到真实暴露的指纹（便于日后对照）
+            const { readWebgl, OR_SIMILAR_SUFFIX } = await import('./webgl-fp.js');
+            const fp = await readWebgl(await manager.getPage()).catch(() => ({}));
+            const broken = String(fp.renderer || '').includes(OR_SIMILAR_SUFFIX);
+            log?.('[' + profileId + '] 指纹读数: vendor=' + fp.vendor + ' screen=' + fp.screen + ' ua=' + String(fp.ua || '').slice(-22) + ' renderer=' + String(fp.renderer || '').slice(0, 52) + (broken ? ' [带 or similar]' : ' [干净]'));
         }
 
         const page = await manager.getPage();

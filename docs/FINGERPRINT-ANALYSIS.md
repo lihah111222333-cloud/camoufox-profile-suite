@@ -150,3 +150,77 @@ digitalocean  v9003348  2026-12-07T16:51  activated   ← 另一会话，同一�
 3. 两项都修好后跑 digitalocean —— 如果 `action:pass`，则破绽假设得到实证
 4. 把 `coherence-auditor.js` 里把 `or similar` 当合法值的白名单一并清掉，
    否则这类破绽以后还会被自家审计放过
+## 八、2026-12-08 续：试图修复时挖出的两条更硬的事实
+
+### 事实 A：`fingerprint_preset` 走不通 —— 我们的封装层不透传
+
+```
+$ grep -c "fingerprint_preset" src/camoufox/client.js
+0
+```
+
+`client.js` 有键白名单（`copyOptionValues(launchOptions, [...])`），该参数不在名单里，
+**传了等于没传，被静默丢弃**。
+
+这意味着之前几次「带 preset 启动成功、读到干净 renderer」**全是假象** ——
+读出来的是 camoufox 自己随机抽的，不是我传入的那份。对照证据：
+
+```
+传入: vendor=Intel  screen=1184x666  renderer=Intel HD Graphics
+实出: vendor=AMD    screen=3840x2160 renderer=AMD Radeon R9 200 [带 or similar]
+```
+
+### 事实 B：本机显示器只有 1728 宽，preset 库大部分超限
+
+```
+window.outerWidth 1936 at display scale 1 needs 1936 pixels,
+but this monitor has 1728. Pass a smaller screen and window, or run headless.
+```
+
+camoufox 要求预设的 screen 必须塞得进**真实显示器**。预设库里大量 1920x1080 /
+1920x1200 / 2432x1368，在本机上全部启动失败。这是之前所有「带 preset 启动失败」的主因，
+**比 WebGL 采集库那条更早触发**。
+
+### 事实 C（最重要）：Canvas/WebGL 读回是随机数据
+
+camoufox 自己打出的警告原文：
+
+> Canvas and WebGL readback return random data, as `privacy.resistFingerprinting` does in
+> LibreWolf, Tor Browser and Mullvad Browser. **Stock Firefox does not do this, so the browser
+> reads as a privacy-hardened Firefox.** It is on because the identity claims another OS or
+> GPU than this machine's.
+
+翻译成检测语言：
+
+- camoufox 为了掩盖「声称 Windows 实际是 Mac」这个矛盾，把 Canvas/WebGL 读回变成**随机数据**
+- 这是 Tor / LibreWolf / Mullvad 的行为，**普通 Firefox 绝不会这样**
+- 任何「同一张 canvas 读两次、比对是否一致」的脚本，一次就能判出来
+- 而且这是**所有** camoufox profile 共有的，与 preset 无关
+
+**这比 `or similar` 严重一个量级**：`or similar` 只是一个可疑字符串，
+而「canvas 读回随机」是一个可以主动探测的行为特征。
+
+### 所以当前的判断
+
+| 项 | 状态 |
+|---|---|
+| `or similar` 破绽 | 确定存在，但**不是已证实的拦截原因**（带它成功过 5 个 activated） |
+| canvas/webgl 随机读回 | **确定存在，且是更可疑的特征**；是否导致拦截同样未证实 |
+| 通过 preset 修复 | **走不通**：封装层不透传 + 显示器尺寸限制 |
+| 拦截的真正原因 | **未判定** |
+
+要真正解决，需要动的是 `src/camoufox/client.js`（把 `fingerprint_preset` 加进透传白名单）
+以及跑 headless 或换一台显示器更大的机器 —— 这两件都超出了「改几行 runner」的范围，
+属于需要单独决策的改动，所以 runner 已回滚到不传 preset 的稳定状态。
+
+### 对照实验的结论
+
+原本要用「修 vs 不修」来证实 `or similar` 是否为拦截原因。**实验没能做成** ——
+因为「修」这一侧根本没生效（参数被丢弃）。所以：
+
+- ❌ 不能说「`or similar` 是原因」
+- ❌ 也不能说「`or similar` 不是原因」
+- ✅ 只能说：**这条因果链目前未判定，且比它更可疑的 canvas 随机读回刚被发现**
+
+下一步真正该做的对照，是把 `canvas_noise` 关掉（camoufox 警告里提到的那个开关）
+看 stock canvas 行为下注册结果是否变化 —— 这是比 `or similar` 更值得先验的变量。
