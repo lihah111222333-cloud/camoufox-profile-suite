@@ -117,15 +117,19 @@ function buildAppHotPatch(edition, version) {
     pkg.version = version;
     fs.writeFileSync(path.join(stage, 'desktop', 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
 
+    for (const f of ['profile-sync.mjs', 'local-cloud-sync.mjs', 'edge-client.mjs', 'proxy-relay.mjs', 'netd-bridge.mjs', 'browser-branding.mjs']) {
+        const p = path.join(desktopDir, f);
+        if (fs.existsSync(p)) fs.copyFileSync(p, path.join(stage, 'desktop', f));
+    }
+    copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'src'), path.join(stage, 'src'));
+    copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'shared'), path.join(stage, 'shared'));
+
     if (edition === 'client') {
-        fs.copyFileSync(path.join(desktopDir, 'cloud-client-server.mjs'), path.join(stage, 'desktop', 'server.mjs'));
+        fs.copyFileSync(path.join(desktopDir, 'client-entry.mjs'), path.join(stage, 'desktop', 'server.mjs'));
+        fs.copyFileSync(path.join(desktopDir, 'server.mjs'), path.join(stage, 'desktop', 'local-server.mjs'));
+        fs.copyFileSync(path.join(desktopDir, 'cloud-client-server.mjs'), path.join(stage, 'desktop', 'cloud-client-server.mjs'));
     } else {
-        for (const f of ['server.mjs', 'profile-sync.mjs', 'edge-client.mjs', 'proxy-relay.mjs', 'netd-bridge.mjs', 'browser-branding.mjs']) {
-            const p = path.join(desktopDir, f);
-            if (fs.existsSync(p)) fs.copyFileSync(p, path.join(stage, 'desktop', f));
-        }
-        copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'src'), path.join(stage, 'src'));
-        copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'shared'), path.join(stage, 'shared'));
+        fs.copyFileSync(path.join(desktopDir, 'server.mjs'), path.join(stage, 'desktop', 'server.mjs'));
     }
 
     execFileSync('tar', ['-czf', outPath, '-C', stage, '.'], {

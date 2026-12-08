@@ -199,6 +199,7 @@ import {
     writeFirefoxUserChrome,
     writeProfileStartPage
 } from './browser-branding.mjs';
+import { createLocalCloudSyncManager } from './local-cloud-sync.mjs';
 
 const execFileAsync = promisify(execFile);
 const activeLocalProcesses = new Map();
@@ -230,8 +231,11 @@ function resolveProfileDataDir(profile, { forExport = false } = {}) {
     const profileId = String(profile?.id || '').trim();
     const profileRoot = resolveSafeProfilePath(profilesDir, profileId);
     const safeId = profileId.replace(/[^a-zA-Z0-9._-]/g, '_');
+    const cacheNamespace = String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client'
+        ? 'CamoufoxCloudClient'
+        : 'CamoufoxStudio';
     const runtimeRoot = process.platform === 'darwin'
-        ? path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio', 'profiles', safeId)
+        ? path.join(os.homedir(), 'Library', 'Caches', cacheNamespace, 'profiles', safeId)
         : profileRoot;
     const runtimeBrowserData = path.join(runtimeRoot, 'browser-data');
     if (forExport && process.platform === 'darwin' && !fs.existsSync(runtimeBrowserData)) {
@@ -7100,6 +7104,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             removeActiveDockStackItem(profile.id);
             try { session.hud?.close(); } catch { /* ignore */ }
             session.hud = null;
+            if (!session.__localCloudEndedNotified) {
+                session.__localCloudEndedNotified = true;
+                notifyLocalProfileSessionEnded(profile.id);
+            }
             void finalizeTrafficRecorder().finally(() => {
                 if (pendingCodeReloadInfo && activeLocalProcesses.size === 0 && !bridgeShutdownPromise) {
                     void gracefulBridgeRestart('deferred-code-update', pendingCodeReloadInfo);
@@ -7631,14 +7639,62 @@ const STUDIO_VERSION = (() => {
 })();
 const HOST = process.env.CAMOUFOX_UI_HOST || '127.0.0.1';
 const CLOUD_MODE = process.env.CAMOUFOX_CLOUD_MODE === '1';
+const IS_CLIENT_EDITION = !CLOUD_MODE && String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client';
+const EFFECTIVE_EDITION = IS_CLIENT_EDITION ? 'client' : 'admin';
 const STRICT_NO_DIRECT_EGRESS = process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS === '1' || CLOUD_MODE;
 const STUDIO_INTERNAL_TOKEN = String(process.env.STUDIO_INTERNAL_TOKEN || '').trim();
+
+let _localCloudSync = null;
+function getLocalCloudSyncManager() {
+    if (!_localCloudSync) {
+        let resolvedStateDir = null;
+        try {
+            resolvedStateDir = ensureStateDirectory();
+        } catch {
+            try { resolvedStateDir = getStateDirectory(); } catch {}
+        }
+        _localCloudSync = createLocalCloudSyncManager({
+            stateDir: resolvedStateDir,
+            getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
+            getSessionCookie: (serverUrl) => getCloudSyncSessionCookie(serverUrl),
+            setSessionCookie: (serverUrl, cookiePair) => setCloudSyncSessionCookie(serverUrl, cookiePair),
+            loadStudioState: () => loadState(),
+            saveStudioState: (nextState, opts) => saveState(nextState, opts),
+            resolveProfileDir: (profile, opts) => resolveProfileDataDir(profile, opts),
+            isProfileRunning: isProfileRunningForSync,
+            getSyncDuplex: () => getSyncDuplexManager(),
+            buildZstdAcceptHeaders: (duplex) => buildSyncZstdAcceptHeaders(duplex),
+            syncServerDictFromHeaders: (headers, duplex) => maybeSyncServerDictFromSyncHeaders(headers, duplex),
+            pushClientTxDict: (cfg, dictEntry, duplex) => pushClientTxDictForSync(cfg, dictEntry, duplex),
+            onEvent: (ev) => {
+                if (ev?.status === 'error') {
+                    try {
+                        getAdminTelemetry().capture({
+                            level: 'warn',
+                            category: 'local-cloud-sync',
+                            message: `Local-cloud ${ev.direction} sync failed for ${ev.profileName || ev.profileId}: ${ev.error}`,
+                            context: ev
+                        });
+                    } catch {}
+                }
+            }
+        });
+    }
+    return _localCloudSync;
+}
+
+function notifyLocalProfileSessionEnded(profileId) {
+    if (CLOUD_MODE || !_localCloudSync || bridgeShutdownPromise) return;
+    void _localCloudSync.handleProfileSessionEnded(profileId).catch((err) => {
+        console.warn(`[local-cloud-sync] Auto sync on close failed for ${profileId}: ${err?.message || err}`);
+    });
+}
 
 let _adminAppUpdater = null;
 function getAdminAppUpdater() {
     if (!_adminAppUpdater) {
         _adminAppUpdater = createDesktopAppUpdater({
-            edition: 'admin',
+            edition: EFFECTIVE_EDITION,
             currentVersion: STUDIO_VERSION,
             getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
             baseDir: __dirname,
@@ -7654,7 +7710,8 @@ function getAdminTelemetry() {
         const directEntry =
             Boolean(process.argv[1]) &&
             (path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) ||
-                process.argv[1].endsWith('desktop/server.mjs'));
+                process.argv[1].endsWith('desktop/server.mjs') ||
+                process.argv[1].endsWith('desktop/local-server.mjs'));
         const enabled =
             !CLOUD_MODE &&
             process.env.CAMOUFOX_TELEMETRY_DISABLED !== '1' &&
@@ -7668,7 +7725,7 @@ function getAdminTelemetry() {
             resolvedStateDir = null;
         }
         _adminTelemetry = createDesktopTelemetry({
-            edition: 'admin',
+            edition: EFFECTIVE_EDITION,
             appVersion: STUDIO_VERSION,
             getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
             baseDir: __dirname,
@@ -8094,6 +8151,22 @@ function loadState() {
     } catch (error) {
         if (error?.code === 'ENOENT') {
             const fresh = defaultState();
+            if (IS_CLIENT_EDITION) {
+                try {
+                    const legacyClientStateFile = path.join(path.dirname(file), 'cloud-client-state.json');
+                    if (fs.existsSync(legacyClientStateFile)) {
+                        const legacy = JSON.parse(fs.readFileSync(legacyClientStateFile, 'utf8'));
+                        if (legacy?.cloudConfig && typeof legacy.cloudConfig === 'object') {
+                            fresh.cloudConfig = normalizeCloudConfig(legacy.cloudConfig);
+                        }
+                        if (legacy?.uiPrefs && typeof legacy.uiPrefs === 'object') {
+                            fresh.uiPrefs = { ...legacy.uiPrefs };
+                        }
+                    }
+                } catch {
+                    // ignore unreadable legacy client state
+                }
+            }
             hydrateFromDisk(fresh);
             ensureProfileSerialNumbers(fresh);
             cachedStateSingleton = fresh;
@@ -11203,11 +11276,13 @@ async function handleRpc(method, params = {}) {
         // ---- Shell & status ------------------------------------------------
         case 'shell_state':
             return {
-                server_url: null,
+                server_url: IS_CLIENT_EDITION ? (normalizeCloudConfig(state.cloudConfig || {}).serverUrl || null) : null,
                 machine_name: os.hostname(),
                 signed_in: false,
                 native: true,
                 mode: 'local',
+                edition: EFFECTIVE_EDITION,
+                local_runner_ready: !CLOUD_MODE,
                 agent_ready: true,
                 core_ready: true,
                 core_problem: null,
@@ -11216,10 +11291,10 @@ async function handleRpc(method, params = {}) {
                 log_file: path.join(stateDir, 'logs'),
                 core_download: null,
                 remember_org_key: false,
-                version: `${STUDIO_VERSION} (Camoufox Studio HTTP)`,
+                version: IS_CLIENT_EDITION ? `${STUDIO_VERSION} (Camoufox Cloud Client)` : `${STUDIO_VERSION} (Camoufox Studio HTTP)`,
                 org_key_ready: false,
                 last_email: null,
-                last_server: null,
+                last_server: IS_CLIENT_EDITION ? (normalizeCloudConfig(state.cloudConfig || {}).serverUrl || null) : null,
                 awaiting_key: false
             };
 
@@ -13571,6 +13646,181 @@ if res.returncode != 0:
             });
         }
 
+        case 'cloud_local_status': {
+            if (CLOUD_MODE) {
+                return {
+                    supported: false,
+                    localRunnerReady: false,
+                    edition: EFFECTIVE_EDITION,
+                    reason: 'cloud_backend_mode',
+                    autoSyncOnClose: false,
+                    activeSessions: [],
+                    inFlight: [],
+                    pendingQueue: [],
+                    recentSyncs: []
+                };
+            }
+            const status = getLocalCloudSyncManager().getStatus();
+            return {
+                ...status,
+                localRunnerReady: true,
+                edition: EFFECTIVE_EDITION,
+                runningLocalIds: [...activeLocalProcesses.keys()]
+            };
+        }
+
+        case 'cloud_local_set_prefs': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地同步配置。', 'cloud_mode_forbidden');
+            }
+            return getLocalCloudSyncManager().setPrefs({
+                autoSyncOnClose: params?.autoSyncOnClose
+            });
+        }
+
+        case 'cloud_local_launch': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地启动。', 'cloud_mode_forbidden');
+            }
+            const profileId = String(params?.profileId || '').trim();
+            if (!profileId) {
+                throw new RpcError(400, '请提供有效的 profileId。', 'missing_profile_id');
+            }
+            const manager = getLocalCloudSyncManager();
+            if (activeLocalProcesses.has(profileId)) {
+                const running = activeLocalProcesses.get(profileId);
+                return {
+                    ok: true,
+                    profileId,
+                    launched: true,
+                    alreadyRunning: true,
+                    pid: running?.pid || null
+                };
+            }
+            const pullResult = await manager.pullAndPrepareProfile({
+                profileId,
+                profileName: String(params?.profileName || '').trim(),
+                forceStopCloud: Boolean(params?.forceStopCloud),
+                forceTakeover: Boolean(params?.forceTakeover)
+            });
+
+            // Reload state after pull imported latest profile + proxy metadata
+            const refreshedState = loadState();
+            const p = (refreshedState.profiles || []).find((x) => x && x.id === profileId);
+            if (!p) {
+                await manager.releaseCloudLease(profileId).catch(() => {});
+                throw new RpcError(404, '环境拉取后未在本地找到，请重试。', 'profile_not_found');
+            }
+            const preset = findPreset(p.persona_id);
+            const linkedProxy = p.proxy_id ? refreshedState.proxies.find((px) => px.id === p.proxy_id) : null;
+            if (!linkedProxy && p.allow_no_proxy === false && !params?.force) {
+                await manager.releaseCloudLease(profileId).catch(() => {});
+                throw new RpcError(409, `环境「${p.name || p.id}」未绑定有效代理，拒绝直连启动。`, 'err.noProxy');
+            }
+            try {
+                if (linkedProxy) {
+                    await ensureProxyExitGeoBeforeLaunch(linkedProxy, refreshedState);
+                }
+                const projectObj = p.project_id ? refreshedState.projects.find((x) => x.id === p.project_id) : null;
+                const launched = await launchLocalBrowserWindow(
+                    p,
+                    preset,
+                    linkedProxy,
+                    profilesDir,
+                    refreshedState.networkDefaults,
+                    projectObj?.name || '',
+                    { recordTraffic: params?.recordTraffic }
+                );
+                p.last_opened_at = new Date().toISOString();
+                appendAudit(refreshedState, 'profile.cloud_local_launch', p.id, {
+                    name: p.name,
+                    pid: launched.pid,
+                    cacheHit: pullResult.cacheHit,
+                    wireBytes: pullResult.wireBytes
+                });
+                saveState(refreshedState);
+                manager.markSessionLaunched(p.id, {
+                    profileName: p.name || pullResult.profileName || p.id,
+                    autoSync: params?.autoSync !== false
+                });
+                return {
+                    ok: true,
+                    profileId: p.id,
+                    profileName: p.name || pullResult.profileName || p.id,
+                    launched: true,
+                    pid: launched.pid,
+                    pull: pullResult
+                };
+            } catch (launchErr) {
+                await manager.releaseCloudLease(profileId).catch(() => {});
+                throw launchErr;
+            }
+        }
+
+        case 'cloud_local_stop': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地关闭。', 'cloud_mode_forbidden');
+            }
+            const profileId = String(params?.profileId || '').trim();
+            if (!profileId) {
+                throw new RpcError(400, '请提供有效的 profileId。', 'missing_profile_id');
+            }
+            const manager = getLocalCloudSyncManager();
+            const entry = activeLocalProcesses.get(profileId);
+            // Suppress duplicate background auto-sync from cleanupSession so we can cleanly await & return sync stats here
+            if (entry) {
+                entry.__localCloudEndedNotified = true;
+            }
+            const liveMap = await refreshRunningProfilePidsAsync(true);
+            if (activeLocalProcesses.has(profileId) || liveMap.has(profileId)) {
+                await stopLocalBrowserWindow(profileId);
+            } else if (getActiveProfileIds().includes(profileId)) {
+                await stopCamoufoxProfile(profileId, { profilesDir });
+            }
+            const shouldSync = params?.sync !== false;
+            const syncResult = await manager.handleProfileSessionEnded(profileId, {
+                skipAutoSync: !shouldSync
+            });
+            return {
+                ok: true,
+                profileId,
+                stopped: true,
+                sync: syncResult
+            };
+        }
+
+        case 'cloud_local_sync_now': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地同步。', 'cloud_mode_forbidden');
+            }
+            const manager = getLocalCloudSyncManager();
+            const profileId = String(params?.profileId || '').trim();
+            if (profileId) {
+                const res = await manager.pushProfileToCloud(profileId, {
+                    auto: false,
+                    forcePush: params?.force !== false
+                });
+                return { ok: true, result: res };
+            }
+            return await manager.retryPendingQueue();
+        }
+
+        case 'cloud_local_retry_pending': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地同步。', 'cloud_mode_forbidden');
+            }
+            return await getLocalCloudSyncManager().retryPendingQueue();
+        }
+
+        case 'cloud_local_release_lease': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地占用释放。', 'cloud_mode_forbidden');
+            }
+            const profileId = String(params?.profileId || '').trim();
+            if (!profileId) throw new RpcError(400, '请提供有效的 profileId。', 'missing_profile_id');
+            return await getLocalCloudSyncManager().releaseCloudLease(profileId);
+        }
+
         case 'cloud_sync_status': {
             if (CLOUD_MODE) {
                 throw new RpcError(403, '云端后端模式不支持桌面端双向同步代理 RPC。', 'cloud_mode_forbidden');
@@ -14437,6 +14687,8 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 200, {
             ok: true,
             service: 'camoufox-studio-ui',
+            edition: EFFECTIVE_EDITION,
+            localRunnerReady: !CLOUD_MODE,
             version: STUDIO_VERSION,
             port: activePort,
             pid: process.pid,
@@ -14458,7 +14710,12 @@ const server = http.createServer(async (req, res) => {
             serverUrl: cloudCfg.serverUrl,
             tlsFingerprintSha256: cloudCfg.tlsFingerprintSha256,
             proxyPrefix: '/cloud-proxy',
-            onCloudSessionCookie: (cookiePair) => setCloudSyncSessionCookie(cloudCfg.serverUrl, cookiePair)
+            onCloudSessionCookie: (cookiePair) => {
+                setCloudSyncSessionCookie(cloudCfg.serverUrl, cookiePair);
+                if (cookiePair && _localCloudSync) {
+                    _localCloudSync.notifyAuthCookieUpdated(cloudCfg.serverUrl);
+                }
+            }
         });
         return;
     }
@@ -14714,6 +14971,12 @@ const closeAllBridgeResources = async () => {
         })
     );
     try { flushPendingStateSync(); } catch {}
+    if (_localCloudSync) {
+        try {
+            await _localCloudSync.flushOnShutdown({ timeoutMs: 4500 });
+        } catch {}
+        try { _localCloudSync.dispose(); } catch {}
+    }
     if (_adminTelemetry && _adminTelemetry.isEnabled()) {
         try {
             await Promise.race([

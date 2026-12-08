@@ -27,7 +27,13 @@ const userStateBase = [process.env.XDG_STATE_HOME, process.platform === 'win32' 
 
 // Resolve the launch values before reading .env. Keep the published names
 // available for valid configurations and report errors when the paths are used.
-const state = configuredDirectory('GMAIL_CREATOR_STATE_DIR', path.join(userStateBase, 'gmail-account-creator'));
+const isClientEdition = String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client';
+const defaultStateDir = isClientEdition
+    ? (process.env.CAMOUFOX_CLOUD_CLIENT_STATE_DIR && path.isAbsolute(process.env.CAMOUFOX_CLOUD_CLIENT_STATE_DIR)
+        ? path.resolve(process.env.CAMOUFOX_CLOUD_CLIENT_STATE_DIR)
+        : path.join(userStateBase, 'camoufox-cloud-client'))
+    : path.join(userStateBase, 'gmail-account-creator');
+const state = configuredDirectory('GMAIL_CREATOR_STATE_DIR', defaultStateDir);
 const checkoutDirectory = fs.existsSync(path.join(PACKAGE_ROOT, '.git')) ? PACKAGE_ROOT : undefined;
 const legacy = configuredDirectory('GMAIL_CREATOR_LEGACY_DIR', checkoutDirectory);
 const DEDICATED_DIRECTORY_REQUIRED = 'GMAIL_CREATOR_STATE_DIR must name a dedicated directory';

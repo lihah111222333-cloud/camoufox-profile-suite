@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Build BOTH signed macOS arm64 editions in one command:
 //   1. Admin Edition:       Camoufox Studio_<ver>_aarch64.dmg       (full studio + local Camoufox + cloud knock/console)
-//   2. Sub-Account Edition: Camoufox Cloud_<ver>_aarch64.dmg        (lightweight ~35MB, cloud-only login + 5s knock, ZERO local profiles/browser)
+//   2. Sub-Account Edition: Camoufox Cloud_<ver>_aarch64.dmg        (sub-account client + local Camoufox + auto Zstd cloud sync; pass --cloud-only for legacy lightweight bundle)
 //
 // Usage:
-//   node desktop/scripts/build-editions.mjs [--tag tp5|vpn1] [--edition admin|client|both] [--knock-token <token>] [--server-url <url>] [--tls-pin <sha256>] [--keep-version] [--no-copy-desktop] [--dry-run]
+//   node desktop/scripts/build-editions.mjs [--tag tp5|vpn1] [--edition admin|client|both] [--cloud-only] [--knock-token <token>] [--server-url <url>] [--tls-pin <sha256>] [--keep-version] [--no-copy-desktop] [--dry-run]
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -78,6 +78,7 @@ function parseArgs(argv) {
         keepVersion: process.env.CAMOUFOX_SKIP_VERSION_BUMP === '1',
         copyDesktop: true,
         localUi: process.env.CAMOUFOX_ALLOW_LOCAL_UI === '1',
+        cloudOnly: process.env.CAMOUFOX_CLIENT_CLOUD_ONLY === '1',
         autoKnockToken: process.env.CAMOUFOX_AUTO_KNOCK_TOKEN !== '0',
         dryRun: false
     };
@@ -93,6 +94,7 @@ function parseArgs(argv) {
         else if (a === '--no-copy-desktop') opts.copyDesktop = false;
         else if (a === '--no-auto-knock') opts.autoKnockToken = false;
         else if (a === '--local-ui') opts.localUi = true;
+        else if (a === '--cloud-only') opts.cloudOnly = true;
         else if (a === '--dry-run') opts.dryRun = true;
     }
 
@@ -231,8 +233,8 @@ function resolveClientBundledNodeSource(adminAppPath) {
     return fs.realpathSync(process.execPath);
 }
 
-function buildClientEdition({ adminAppPath = null, keepVersion = true, serverUrl, knockToken, tlsPin, version, profileTag }) {
-    console.log('\n========== [2/2] Building Sub-Account Edition (Camoufox Cloud — Dedicated Tauri Build) ==========');
+function buildClientEdition({ adminAppPath = null, keepVersion = true, cloudOnly = false, adminJustBuilt = false, serverUrl, knockToken, tlsPin, version, profileTag }) {
+    console.log(`\n========== [2/2] Building Sub-Account Edition (Camoufox Cloud — ${cloudOnly ? 'Legacy Cloud-Only' : 'Local Engine + Auto Compressed Cloud Sync'}) ==========`);
     const clientConfigAbs = path.join(desktopDir, CLIENT_BUNDLE_SPEC.tauriConfigRel);
     if (!fs.existsSync(clientConfigAbs)) {
         throw new Error(`[build-editions] Missing Client Tauri config override: ${clientConfigAbs}`);
@@ -246,7 +248,7 @@ function buildClientEdition({ adminAppPath = null, keepVersion = true, serverUrl
     //    - compiled-in Tauri identifier is `dev.camoufox.cloud-client` (distinct single-instance socket & window-state/data dir)
     //    - mainBinaryName / CFBundleExecutable is `camoufox-cloud`
     //    - productName / CFBundleName / CFBundleDisplayName is `Camoufox Cloud`
-    //    - bundle.resources is `[]` (no 1.5GB Admin runtime copied)
+    //    - bundle.resources is `[]` (staged explicitly below)
     const clientEnv = { ...process.env, CAMOUFOX_SKIP_UI_BUILD: '1' };
     delete clientEnv.TAURI_CONFIG;
     run('npm', ['run', 'tauri', '--', 'build', '--config', CLIENT_BUNDLE_SPEC.tauriConfigRel, '--bundles', 'app'], {
@@ -270,61 +272,101 @@ function buildClientEdition({ adminAppPath = null, keepVersion = true, serverUrl
     }
     assertBundleIdentity(clientAppPath, CLIENT_BUNDLE_SPEC);
 
-    // 2. Stage ONLY minimal cloud-only runtime (NO Camoufox browser binary, NO fpgen, NO geoip, NO netd, NO local profile server!)
     const suiteDir = path.join(clientAppPath, 'Contents', 'Resources', 'resources', 'suite');
     fs.rmSync(suiteDir, { recursive: true, force: true });
-    fs.mkdirSync(path.join(suiteDir, 'desktop'), { recursive: true });
-    fs.mkdirSync(path.join(suiteDir, 'runtime', 'node', 'bin'), { recursive: true });
 
-    fs.writeFileSync(
-        path.join(suiteDir, 'package.json'),
-        JSON.stringify({ name: 'camoufox-cloud-client', version, private: true, type: 'module' }, null, 2) + '\n',
-        { mode: 0o644 }
-    );
-    // Tauri spawns `desktop/server.mjs` -> place `cloud-client-server.mjs` as `desktop/server.mjs`!
-    fs.copyFileSync(
-        path.join(desktopDir, 'cloud-client-server.mjs'),
-        path.join(suiteDir, 'desktop', 'server.mjs')
-    );
-    fs.copyFileSync(
-        path.join(desktopDir, 'cloud-bridge.mjs'),
-        path.join(suiteDir, 'desktop', 'cloud-bridge.mjs')
-    );
-    fs.copyFileSync(
-        path.join(desktopDir, 'app-updater.mjs'),
-        path.join(suiteDir, 'desktop', 'app-updater.mjs')
-    );
-    fs.copyFileSync(
-        path.join(desktopDir, 'telemetry.mjs'),
-        path.join(suiteDir, 'desktop', 'telemetry.mjs')
-    );
-    fs.copyFileSync(
-        path.join(desktopDir, 'log-collector.mjs'),
-        path.join(suiteDir, 'desktop', 'log-collector.mjs')
-    );
-    fs.mkdirSync(path.join(suiteDir, 'shared'), { recursive: true });
-    fs.copyFileSync(
-        path.join(repoRoot, 'shared', 'zstd-duplex-dict.mjs'),
-        path.join(suiteDir, 'shared', 'zstd-duplex-dict.mjs')
-    );
-    fs.copyFileSync(
-        path.join(desktopDir, 'package.json'),
-        path.join(suiteDir, 'desktop', 'package.json')
-    );
-    // Copy built frontend dist
-    execFileSync('/usr/bin/ditto', [
-        path.join(desktopDir, 'dist'),
-        path.join(suiteDir, 'desktop', 'dist')
-    ], { stdio: 'pipe' });
+    if (cloudOnly) {
+        // Legacy lightweight cloud-only runtime (NO Camoufox browser binary, NO fpgen, NO geoip, NO netd)
+        fs.mkdirSync(path.join(suiteDir, 'desktop'), { recursive: true });
+        fs.mkdirSync(path.join(suiteDir, 'runtime', 'node', 'bin'), { recursive: true });
+
+        fs.writeFileSync(
+            path.join(suiteDir, 'package.json'),
+            JSON.stringify({ name: 'camoufox-cloud-client', version, private: true, type: 'module' }, null, 2) + '\n',
+            { mode: 0o644 }
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'cloud-client-server.mjs'),
+            path.join(suiteDir, 'desktop', 'server.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'cloud-bridge.mjs'),
+            path.join(suiteDir, 'desktop', 'cloud-bridge.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'app-updater.mjs'),
+            path.join(suiteDir, 'desktop', 'app-updater.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'telemetry.mjs'),
+            path.join(suiteDir, 'desktop', 'telemetry.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'log-collector.mjs'),
+            path.join(suiteDir, 'desktop', 'log-collector.mjs')
+        );
+        fs.mkdirSync(path.join(suiteDir, 'shared'), { recursive: true });
+        fs.copyFileSync(
+            path.join(repoRoot, 'shared', 'zstd-duplex-dict.mjs'),
+            path.join(suiteDir, 'shared', 'zstd-duplex-dict.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'package.json'),
+            path.join(suiteDir, 'desktop', 'package.json')
+        );
+        execFileSync('/usr/bin/ditto', [
+            path.join(desktopDir, 'dist'),
+            path.join(suiteDir, 'desktop', 'dist')
+        ], { stdio: 'pipe' });
+
+        const nodeSrc = resolveClientBundledNodeSource(adminAppPath);
+        const nodeDst = path.join(suiteDir, 'runtime', 'node', 'bin', 'node');
+        fs.copyFileSync(nodeSrc, nodeDst);
+        fs.chmodSync(nodeDst, 0o755);
+    } else {
+        // 2. Full local-capable Client Edition: bundles Camoufox.app, fpgen, geoip, netd, playwright-core,
+        //    local-cloud-sync.mjs (auto Zstd-LDM compressed cloud sync), and adaptive client-entry.mjs!
+        const stageRoot = path.join(tauriDir, 'resources', 'suite');
+        if (!adminJustBuilt) {
+            console.log('[build-editions] Staging standalone local Camoufox runtime for Client Edition...');
+            run(process.execPath, [path.join(__dirname, 'stage-resources.mjs')], { cwd: desktopDir });
+        }
+        if (!fs.existsSync(path.join(stageRoot, 'desktop', 'server.mjs'))) {
+            throw new Error(`[build-editions] Staged runtime missing at ${stageRoot}`);
+        }
+        fs.mkdirSync(path.dirname(suiteDir), { recursive: true });
+        execFileSync('/bin/cp', ['-R', stageRoot, suiteDir], { stdio: 'inherit' });
+
+        // Install adaptive client entrypoint at desktop/server.mjs -> loads desktop/local-server.mjs
+        fs.copyFileSync(
+            path.join(desktopDir, 'server.mjs'),
+            path.join(suiteDir, 'desktop', 'local-server.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'cloud-client-server.mjs'),
+            path.join(suiteDir, 'desktop', 'cloud-client-server.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'client-entry.mjs'),
+            path.join(suiteDir, 'desktop', 'server.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'local-cloud-sync.mjs'),
+            path.join(suiteDir, 'desktop', 'local-cloud-sync.mjs')
+        );
+        fs.copyFileSync(
+            path.join(desktopDir, 'package.json'),
+            path.join(suiteDir, 'desktop', 'package.json')
+        );
+        fs.writeFileSync(
+            path.join(suiteDir, 'package.json'),
+            JSON.stringify({ name: 'camoufox-cloud-client', version, private: true, type: 'module' }, null, 2) + '\n',
+            { mode: 0o644 }
+        );
+    }
 
     // Write pre-configured cloud defaults (serverUrl + TLS pin + optional knockToken)
     writeCloudDefaultsJson(suiteDir, { serverUrl, knockToken, tlsPin });
-
-    // Bundle self-contained Node.js binary so sub-account Macs need ZERO dependencies
-    const nodeSrc = resolveClientBundledNodeSource(adminAppPath);
-    const nodeDst = path.join(suiteDir, 'runtime', 'node', 'bin', 'node');
-    fs.copyFileSync(nodeSrc, nodeDst);
-    fs.chmodSync(nodeDst, 0o755);
 
     // 3. Sign inside-out + strict verify + package signed DMG with distinct volume name
     signMacosApp(clientAppPath);
@@ -389,6 +431,8 @@ function main() {
         results.client = buildClientEdition({
             adminAppPath,
             keepVersion: opts.edition === 'both' ? true : opts.keepVersion,
+            cloudOnly: opts.cloudOnly,
+            adminJustBuilt: Boolean(results.admin),
             serverUrl: opts.serverUrl,
             knockToken: opts.knockToken,
             tlsPin: opts.tlsPin,

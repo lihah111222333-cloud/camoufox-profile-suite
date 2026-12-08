@@ -4,7 +4,7 @@
 // multi-user cloud browser console inside Camoufox Studio Desktop.
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type CloudGatewayConfig, type CloudProbeResult, type UpdateProgress } from "../../api";
+import { api, type CloudGatewayConfig, type CloudLocalStatus, type CloudProbeResult, type UpdateProgress } from "../../api";
 import { CloudSyncModal } from "./CloudSyncModal";
 
 export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; fullScreen?: boolean }) {
@@ -22,6 +22,8 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
   const [appUpdate, setAppUpdate] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState<UpdateProgress | null>(null);
+  const [localStatus, setLocalStatus] = useState<CloudLocalStatus | null>(null);
+  const [syncingPending, setSyncingPending] = useState(false);
   const updatePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const isActiveUpdateStage = (stage?: string | null) =>
     stage === "checking" || stage === "stopping" || stage === "downloading" || stage === "installing" || stage === "restarting";
@@ -203,6 +205,40 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
     }
   }, []);
 
+  const refreshLocalStatus = useCallback(async () => {
+    try {
+      const st = await api.cloudLocalStatus();
+      setLocalStatus(st);
+    } catch {
+      // ignore if backend does not support cloud_local_status
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshLocalStatus();
+    const timer = setInterval(() => {
+      void refreshLocalStatus();
+    }, 3500);
+    return () => clearInterval(timer);
+  }, [refreshLocalStatus]);
+
+  const handleSyncPendingNow = async () => {
+    if (syncingPending) return;
+    setSyncingPending(true);
+    try {
+      await api.cloudLocalSyncNow();
+      await refreshLocalStatus();
+      setMessage({
+        kind: "ok",
+        text: isZh ? "已触发待同步环境的 Zstd 压缩上传。" : "Triggered compressed cloud sync for pending profiles.",
+      });
+    } catch (e) {
+      setMessage({ kind: "err", text: String((e as Error)?.message || e) });
+    } finally {
+      setSyncingPending(false);
+    }
+  };
+
   useEffect(() => {
     void loadConfigAndProbe();
   }, [loadConfigAndProbe]);
@@ -348,7 +384,59 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
             <span className="muted" style={{ fontSize: 12, fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace" }}>
               {serverUrl}
             </span>
-            {probe?.health?.directEgressDisabled && (
+            {localStatus?.localRunnerReady && (
+              <span
+                style={{
+                  fontSize: 11,
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  background: (localStatus.pendingQueue?.length || 0) > 0
+                    ? "rgba(239,68,68,0.14)"
+                    : (localStatus.inFlight?.length || 0) > 0
+                      ? "rgba(245,158,11,0.14)"
+                      : "rgba(16,185,129,0.14)",
+                  color: (localStatus.pendingQueue?.length || 0) > 0
+                    ? "#f87171"
+                    : (localStatus.inFlight?.length || 0) > 0
+                      ? "#fbbf24"
+                      : "#34d399",
+                  border: `1px solid ${
+                    (localStatus.pendingQueue?.length || 0) > 0
+                      ? "rgba(239,68,68,0.35)"
+                      : (localStatus.inFlight?.length || 0) > 0
+                        ? "rgba(245,158,11,0.35)"
+                        : "rgba(16,185,129,0.35)"
+                  }`,
+                }}
+              >
+                {(localStatus.inFlight?.length || 0) > 0
+                  ? (localStatus.inFlight[0].phase === "pulling"
+                    ? (isZh ? "⬇ 正在压缩拉取环境…" : "⬇ Pulling profile…")
+                    : (isZh ? "⬆ 正在 Zstd 压缩同步云端…" : "⬆ Syncing to cloud…"))
+                  : (localStatus.pendingQueue?.length || 0) > 0
+                    ? (isZh ? `⚠ ${localStatus.pendingQueue.length} 个待同步云端` : `⚠ ${localStatus.pendingQueue.length} pending sync`)
+                    : (localStatus.activeSessions?.length || 0) > 0
+                      ? (isZh ? `⚡ 本地运行 ${localStatus.activeSessions.length} 个 · 关闭自动压缩同步` : `⚡ ${localStatus.activeSessions.length} local · auto-sync`)
+                      : (isZh ? "⚡ 本地内核就绪 · 用完自动压缩同步" : "⚡ Local Engine Ready · Auto-Sync")}
+              </span>
+            )}
+            {localStatus?.localRunnerReady && (localStatus.pendingQueue?.length || 0) > 0 && (
+              <button
+                type="button"
+                disabled={syncingPending}
+                onClick={() => void handleSyncPendingNow()}
+                style={{
+                  fontSize: 11,
+                  padding: "2px 8px",
+                  background: "rgba(245,158,11,0.16)",
+                  border: "1px solid rgba(245,158,11,0.45)",
+                  color: "#fcd34d",
+                }}
+              >
+                {syncingPending ? (isZh ? "同步中…" : "Syncing…") : (isZh ? "⬆ 立即重试同步" : "⬆ Retry Sync")}
+              </button>
+            )}
+            {probe?.health?.directEgressDisabled && !localStatus?.localRunnerReady && (
               <span
                 style={{
                   fontSize: 11,

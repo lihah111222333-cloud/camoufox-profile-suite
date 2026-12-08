@@ -596,8 +596,10 @@ export interface Shell {
   native: boolean;
   /** "local" needs no account at all; "team" is a server someone chose. */
   mode: "local" | "team";
-  /** "admin" (full studio) or "client" (sub-account cloud-only edition). */
+  /** "admin" (full studio) or "client" (sub-account edition). */
   edition?: "admin" | "client";
+  /** True when the local Camoufox engine is bundled and ready for zero-latency local runs. */
+  local_runner_ready?: boolean;
   agent_ready: boolean;
   /** Whether a browser is installed at all. The application and the browser are
    *  two downloads, so "the app runs" and "there is something to launch" are
@@ -1573,6 +1575,12 @@ export const api = {
     cmd<CloudKnockResult>("cloud_knock", params || {}),
   cloudSyncStatus: (): Promise<CloudSyncStatus> =>
     cmd<CloudSyncStatus>("cloud_sync_status"),
+  cloudLocalStatus: (): Promise<CloudLocalStatus> =>
+    cmd<CloudLocalStatus>("cloud_local_status"),
+  cloudLocalSetPrefs: (prefs: { autoSyncOnClose?: boolean }): Promise<{ autoSyncOnClose: boolean }> =>
+    cmd<{ autoSyncOnClose: boolean }>("cloud_local_set_prefs", prefs),
+  cloudLocalSyncNow: (profileId?: string): Promise<{ ok: boolean; remaining?: number }> =>
+    cmd<{ ok: boolean; remaining?: number }>("cloud_local_sync_now", profileId ? { profileId, force: true } : {}),
   cloudSyncLogin: (username: string, password: string): Promise<CloudSyncLoginResult> =>
     cmd<CloudSyncLoginResult>("cloud_sync_login", { username, password }),
   cloudSyncListCloud: (): Promise<CloudSyncListResult> =>
@@ -2233,6 +2241,40 @@ export interface CloudSyncItemResult {
 export interface CloudSyncBatchResult {
   ok: boolean;
   results: CloudSyncItemResult[];
+}
+
+export interface CloudLocalStatus {
+  supported: boolean;
+  localRunnerReady: boolean;
+  edition?: "admin" | "client";
+  reason?: string;
+  autoSyncOnClose: boolean;
+  machineName?: string;
+  activeSessions: { profileId: string; profileName: string; launchedAt: string; autoSync: boolean }[];
+  runningLocalIds?: string[];
+  inFlight: { phase: "pulling" | "pushing"; profileId: string; profileName: string; startedAt: number }[];
+  pendingQueue: {
+    profileId: string;
+    profileName: string;
+    queuedAt: string;
+    attempts: number;
+    lastError?: string | null;
+    authRequired?: boolean;
+  }[];
+  recentSyncs: {
+    profileId: string;
+    profileName: string;
+    direction: "pull" | "push";
+    status: string;
+    codec?: string | null;
+    rawBytes?: number;
+    compressedBytes?: number;
+    wireBytes?: number;
+    savedPct?: number;
+    cacheHit?: boolean;
+    at?: string;
+    error?: string | null;
+  }[];
 }
 
 export interface SuiteNetworkStatus {

@@ -23,7 +23,7 @@
   "bundle": {
     "resources": [],
     "copyright": "Camoufox Cloud (AGPL-3.0-or-later)",
-    "shortDescription": "Camoufox Cloud remote browser workspace client",
-    "longDescription": "Lightweight cloud-only Camoufox workspace client with cryptographic UDP port-knocking and TLS SHA-256 fingerprint pinning."
+    "shortDescription": "Camoufox Cloud client with zero-latency local browser and auto Zstd cloud sync",
+    "longDescription": "Camoufox Cloud sub-account workspace client supporting local Camoufox execution, automatic Zstd-LDM compressed cloud synchronization, cryptographic UDP port-knocking, and TLS SHA-256 fingerprint pinning."
   }
 }

@@ -30,8 +30,12 @@ const execFileAsync = promisify(execFile);
 export function getInternalProfileRuntimeRoot(profileId, fallbackProfileRoot) {
     const safeId = String(profileId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
     if (process.platform === 'darwin') {
-        const base = path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio', 'profiles');
-        ensurePrivateDirectory(path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio'), { requireOwner: true });
+        const cacheNamespace = String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client'
+            ? 'CamoufoxCloudClient'
+            : 'CamoufoxStudio';
+        const rootBase = path.join(os.homedir(), 'Library', 'Caches', cacheNamespace);
+        const base = path.join(rootBase, 'profiles');
+        ensurePrivateDirectory(rootBase, { requireOwner: true });
         ensurePrivateDirectory(base, { requireOwner: true });
         const dir = path.join(base, safeId);
         ensurePrivateDirectory(dir, { requireOwner: true });

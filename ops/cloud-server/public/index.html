@@ -444,12 +444,25 @@
         <div class="header-row">
           <div>
             <h2>浏览器环境</h2>
-            <span class="muted" style="font-size:12px;">浏览器全部运行在服务器，外部电脑仅接收实时画面，收回权限即刻断流且 0 数据残余。</span>
+            <span class="muted" id="profilesSubtitle" style="font-size:12px;">浏览器支持零延迟本地运行（关闭自动 Zstd 压缩同步到云端）及云端实时画面模式。</span>
           </div>
           <div class="actions">
             <select id="filterProject" style="width:180px;"><option value="">全部分组</option></select>
             <button id="btnRefreshProfiles">刷新</button>
             <button id="btnNewProfile" class="primary">+ 新建环境</button>
+          </div>
+        </div>
+        <div id="localSyncBar" class="card hidden" style="padding:10px 14px;margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;border-color:rgba(59,130,246,0.35);background:rgba(30,41,59,0.55);">
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <span class="pill ok" id="localSyncBadge">⚡ 本地引擎已就绪</span>
+            <span class="muted" id="localSyncSummary" style="font-size:12px;">点击「⚡ 本地打开」零延迟运行，关闭浏览器后自动 Zstd 压缩同步到云端</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <label class="check-label" style="font-size:12px;">
+              <input type="checkbox" id="chkAutoSyncOnClose" checked />
+              <span>关闭后自动压缩同步</span>
+            </label>
+            <button type="button" id="btnRetryAllPendingSync" class="primary sm hidden">⬆ 立即同步待上传</button>
           </div>
         </div>
         <div class="card">
@@ -914,10 +927,23 @@
         telemetrySubView: 'events',
         updateStatus: null,
         gitCheck: null,
+        localSync: {
+          supported: false,
+          localRunnerReady: false,
+          autoSyncOnClose: true,
+          activeSessions: [],
+          runningLocalIds: [],
+          inFlight: [],
+          pendingQueue: [],
+          recentSyncs: []
+        },
         tab: 'profiles'
       };
 
       const launchingIds = new Set();
+      const localBusyIds = new Set();
+      let localSyncPollTimer = null;
+      let lastSeenSyncAt = '';
       let alertTimer = null;
       let profilePollTimer = null;
       let profilesRefreshInFlight = false;
@@ -1242,6 +1268,11 @@
         state.telemetryCompression = null;
         setTelemetrySubView('events', { load: false });
         launchingIds.clear();
+        localBusyIds.clear();
+        if (localSyncPollTimer) {
+          clearTimeout(localSyncPollTimer);
+          localSyncPollTimer = null;
+        }
         document.getElementById('appView').classList.add('hidden');
         document.getElementById('loginView').classList.remove('hidden');
       }
@@ -2401,16 +2432,48 @@
         tbody.innerHTML = rows.map((p) => {
           const perms = new Set(p.permissions || []);
           const cs = p.cloud_session;
+          const ls = p.local_session;
           const isLaunching = launchingIds.has(p.id);
-          const statusHtml = cs?.active
-            ? `<span class="pill ok">运行中 · ${esc(cs.username)} (${esc(cs.viewers)}观看)</span>`
-            : `<span class="pill">已停止</span>`;
+          const localReady = Boolean(state.localSync?.localRunnerReady);
+          const inFlightOp = (state.localSync?.inFlight || []).find((op) => op && op.profileId === p.id) || null;
+          const isRunningLocallyHere = Boolean(
+            (state.localSync?.activeSessions || []).some((s) => s && s.profileId === p.id) ||
+            (state.localSync?.runningLocalIds || []).includes(p.id)
+          );
+          const pendingItem = (state.localSync?.pendingQueue || []).find((q) => q && q.profileId === p.id) || null;
+          const lastPush = (state.localSync?.recentSyncs || []).find((r) => r && r.profileId === p.id && r.direction === 'push') || null;
+          const isLocalBusy = localBusyIds.has(p.id) || Boolean(inFlightOp);
+
+          let statusHtml = `<span class="pill">已停止</span>`;
+          if (inFlightOp?.phase === 'pulling') {
+            statusHtml = `<span class="pill warn">⬇ Zstd 压缩拉取中…</span>`;
+          } else if (inFlightOp?.phase === 'pushing') {
+            statusHtml = `<span class="pill warn">⬆ Zstd 压缩同步中…</span>`;
+          } else if (isRunningLocallyHere) {
+            statusHtml = `<span class="pill ok">⚡ 本地运行中</span><div class="muted" style="font-size:11px;margin-top:2px;">${state.localSync?.autoSyncOnClose !== false ? '关闭后自动压缩同步云端' : '已关闭自动同步'}</div>`;
+          } else if (pendingItem) {
+            statusHtml = `<span class="pill danger" title="${esc(pendingItem.lastError || '')}">⚠ 待同步云端</span><div class="muted" style="font-size:11px;margin-top:2px;">${esc((pendingItem.lastError || '上传失败，等待重试').slice(0, 36))}</div>`;
+          } else if (cs?.active) {
+            statusHtml = `<span class="pill ok">云端运行中 · ${esc(cs.username)} (${esc(cs.viewers)}观看)</span>`;
+          } else if (ls?.active) {
+            statusHtml = `<span class="pill warn">⚡ 本地占用 · ${esc(ls.username)}${ls.machine_name ? ` (${esc(ls.machine_name)})` : ''}</span>`;
+          } else if (lastPush?.status === 'ok') {
+            const pct = lastPush.savedPct > 0 ? ` · 省 ${lastPush.savedPct}%` : '';
+            statusHtml = `<span class="pill">已停止</span><div class="muted" style="font-size:11px;margin-top:2px;color:#86efac;">✓ 已压缩同步 (${esc(formatSyncBytes(lastPush.wireBytes || lastPush.compressedBytes))}${pct})</div>`;
+          } else if (lastPush?.status === 'unchanged') {
+            statusHtml = `<span class="pill">已停止</span><div class="muted" style="font-size:11px;margin-top:2px;">✓ 本地无变更</div>`;
+          }
+
           const proxyHtml = p.proxy
             ? `<span class="mono">${esc(p.proxy.name || p.proxy.display)}</span><div class="muted" style="font-size:11px;">${esc(p.proxy.country || '')} ${esc(p.proxy.last_ip || '')}</div>`
             : `<span class="pill danger">未绑定代理（禁止启动）</span>`;
           const canLaunch = perms.has('launch') && Boolean(p.proxy_id);
           const canStop = cs?.active && (state.isAdmin || cs.user_id === state.me?.id);
-          const launchLabel = isLaunching ? '启动中...' : (cs?.active ? '接入画面' : '打开云端浏览器');
+          const canReleaseLease = ls?.active && !isRunningLocallyHere && (state.isAdmin || ls.user_id === state.me?.id);
+          const launchLabel = isLaunching ? '启动中...' : (cs?.active ? '接入画面' : (localReady ? '☁️ 云端打开' : '打开云端浏览器'));
+          const localLaunchLabel = inFlightOp?.phase === 'pulling'
+            ? '拉取中…'
+            : (inFlightOp?.phase === 'pushing' ? '同步中…' : (localBusyIds.has(p.id) ? '启动中…' : '⚡ 本地打开'));
           return `<tr>
             <td>
               <strong>#${esc(p.serial_number || '')} ${esc(p.name)}</strong>
@@ -2420,8 +2483,12 @@
             <td>${proxyHtml}</td>
             <td>${statusHtml}</td>
             <td class="actions">
-              ${canLaunch ? `<button type="button" class="primary sm" data-action="launch-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLaunching ? 'disabled' : ''}>${esc(launchLabel)}</button>` : ''}
-              ${canStop ? `<button type="button" class="danger sm" data-action="stop-profile" data-id="${esc(p.id)}">关闭</button>` : ''}
+              ${localReady && canLaunch && !isRunningLocallyHere ? `<button type="button" class="primary sm" data-action="launch-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLocalBusy ? 'disabled' : ''}>${esc(localLaunchLabel)}</button>` : ''}
+              ${localReady && isRunningLocallyHere ? `<button type="button" class="danger sm" data-action="stop-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLocalBusy ? 'disabled' : ''}>关闭并同步</button>` : ''}
+              ${localReady && pendingItem && !isRunningLocallyHere ? `<button type="button" class="primary sm" data-action="sync-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLocalBusy ? 'disabled' : ''}>⬆ 重试同步</button>` : ''}
+              ${canLaunch && !isRunningLocallyHere ? `<button type="button" class="${localReady ? 'sm' : 'primary sm'}" data-action="launch-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLaunching ? 'disabled' : ''}>${esc(launchLabel)}</button>` : ''}
+              ${canStop ? `<button type="button" class="danger sm" data-action="stop-profile" data-id="${esc(p.id)}">关闭云端</button>` : ''}
+              ${canReleaseLease ? `<button type="button" class="sm" data-action="release-local-lease" data-id="${esc(p.id)}">释放占用</button>` : ''}
               ${perms.has('edit_profile') ? `<button type="button" class="sm" data-action="edit-profile" data-id="${esc(p.id)}">编辑</button>` : ''}
               ${perms.has('export_cookies') ? `<button type="button" class="sm" data-action="export-cookies" data-id="${esc(p.id)}">导出Cookie</button>` : ''}
               ${perms.has('delete_profile') ? `<button type="button" class="danger sm" data-action="delete-profile" data-id="${esc(p.id)}">删除</button>` : ''}
@@ -2504,6 +2571,249 @@
           <td><span class="pill">${esc(a.action)}</span></td>
           <td class="mono muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;">${esc(a.detail ? JSON.stringify(a.detail) : (a.target || ''))}</td>
         </tr>`).join('');
+      }
+
+      function formatSyncBytes(bytes) {
+        const n = Number(bytes) || 0;
+        if (n <= 0) return '0 B';
+        if (n < 1024) return `${n} B`;
+        if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+        return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+      }
+
+      async function callDesktopRpc(method, params = {}) {
+        const res = await fetch('/rpc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ method, params })
+        });
+        const data = await res.json().catch(() => null);
+        if (!res.ok || !data?.ok) {
+          const err = new Error(data?.message || data?.error || `本地桥接请求失败 (HTTP ${res.status})`);
+          err.status = res.status;
+          err.code = data?.code || null;
+          throw err;
+        }
+        return data.result;
+      }
+
+      function renderLocalSyncBar() {
+        const bar = document.getElementById('localSyncBar');
+        const badge = document.getElementById('localSyncBadge');
+        const summary = document.getElementById('localSyncSummary');
+        const chk = document.getElementById('chkAutoSyncOnClose');
+        const retryBtn = document.getElementById('btnRetryAllPendingSync');
+        const sub = document.getElementById('profilesSubtitle');
+        if (!bar) return;
+
+        const ls = state.localSync;
+        if (!ls?.localRunnerReady) {
+          bar.classList.add('hidden');
+          if (sub) sub.textContent = '浏览器运行在服务器（如需零延迟本地运行 + 用完自动压缩同步，请使用本地版用户端 App）。';
+          return;
+        }
+        bar.classList.remove('hidden');
+        if (sub) sub.textContent = '推荐点击「⚡ 本地打开」在本地零延迟运行，关闭浏览器后自动 Zstd 压缩同步到云端。';
+        if (chk) chk.checked = ls.autoSyncOnClose !== false;
+
+        const activeCount = (ls.activeSessions || []).length;
+        const inFlight = ls.inFlight || [];
+        const pending = ls.pendingQueue || [];
+        const latestPush = (ls.recentSyncs || []).find((r) => r && r.direction === 'push');
+
+        if (inFlight.length > 0) {
+          const first = inFlight[0];
+          badge.className = 'pill warn';
+          badge.textContent = first.phase === 'pulling' ? '⬇ 压缩拉取中…' : '⬆ Zstd 压缩同步中…';
+          summary.textContent = first.phase === 'pulling'
+            ? `正在拉取「${first.profileName || first.profileId}」并准备本地启动…`
+            : `正在 Zstd-LDM 压缩上传「${first.profileName || first.profileId}」到云端…`;
+        } else if (pending.length > 0) {
+          badge.className = 'pill danger';
+          badge.textContent = `⚠ ${pending.length} 个环境待同步`;
+          summary.textContent = `有 ${pending.length} 个本地环境尚未完成云端上传（${pending[0].lastError || '可点击右侧立即同步'}）`;
+        } else if (activeCount > 0) {
+          badge.className = 'pill ok';
+          badge.textContent = `⚡ 本地运行中 (${activeCount})`;
+          summary.textContent = ls.autoSyncOnClose !== false
+            ? '本地浏览器零延迟运行中，关闭窗口后将自动 Zstd 压缩同步回云端。'
+            : '本地浏览器运行中（当前未开启自动同步，关闭后可手动同步）。';
+        } else {
+          badge.className = 'pill ok';
+          badge.textContent = '⚡ 本地引擎已就绪';
+          if (latestPush?.status === 'ok') {
+            const pct = latestPush.savedPct > 0 ? `，节省 ${latestPush.savedPct}% 流量` : '';
+            summary.textContent = `最近自动同步：「${latestPush.profileName || latestPush.profileId}」(${formatSyncBytes(latestPush.rawBytes)} → ${formatSyncBytes(latestPush.wireBytes || latestPush.compressedBytes)}${pct})`;
+          } else {
+            summary.textContent = '点击「⚡ 本地打开」零延迟运行，关闭浏览器后自动 Zstd 压缩同步到云端。';
+          }
+        }
+
+        if (retryBtn) {
+          retryBtn.classList.toggle('hidden', pending.length === 0);
+          retryBtn.textContent = `⬆ 立即同步 (${pending.length})`;
+        }
+      }
+
+      function scheduleLocalSyncPoll() {
+        if (localSyncPollTimer) {
+          clearTimeout(localSyncPollTimer);
+          localSyncPollTimer = null;
+        }
+        if (!state.localSync?.localRunnerReady) return;
+        const busy = (state.localSync.activeSessions || []).length > 0
+          || (state.localSync.inFlight || []).length > 0
+          || (state.localSync.pendingQueue || []).length > 0;
+        const interval = busy ? 2000 : 10000;
+        localSyncPollTimer = setTimeout(() => {
+          void refreshLocalSyncStatus({ triggerProfilesRefresh: true });
+        }, interval);
+      }
+
+      async function refreshLocalSyncStatus({ triggerProfilesRefresh = false } = {}) {
+        // Only probe desktop /rpc when embedded under /cloud-proxy/ on loopback
+        if (!resolveCloudBasePath()) return;
+        try {
+          const prevInFlightPush = (state.localSync?.inFlight || []).some((x) => x && x.phase === 'pushing');
+          const res = await callDesktopRpc('cloud_local_status', {});
+          state.localSync = {
+            supported: Boolean(res?.supported),
+            localRunnerReady: Boolean(res?.localRunnerReady),
+            autoSyncOnClose: res?.autoSyncOnClose !== false,
+            activeSessions: Array.isArray(res?.activeSessions) ? res.activeSessions : [],
+            runningLocalIds: Array.isArray(res?.runningLocalIds) ? res.runningLocalIds : [],
+            inFlight: Array.isArray(res?.inFlight) ? res.inFlight : [],
+            pendingQueue: Array.isArray(res?.pendingQueue) ? res.pendingQueue : [],
+            recentSyncs: Array.isArray(res?.recentSyncs) ? res.recentSyncs : []
+          };
+          renderLocalSyncBar();
+          renderProfiles();
+
+          const newest = state.localSync.recentSyncs[0];
+          const isNewPushDone = Boolean(
+            newest &&
+            newest.direction === 'push' &&
+            newest.at &&
+            newest.at !== lastSeenSyncAt
+          );
+          if (isNewPushDone) {
+            lastSeenSyncAt = newest.at;
+            if (newest.status === 'ok') {
+              const pct = newest.savedPct > 0 ? `，省 ${newest.savedPct}%` : '';
+              showNotice(`✅ 环境「${newest.profileName || newest.profileId}」已自动 Zstd 压缩同步到云端（${formatSyncBytes(newest.rawBytes)} → ${formatSyncBytes(newest.wireBytes || newest.compressedBytes)}${pct}）`);
+            } else if (newest.status === 'unchanged') {
+              showNotice(`✓ 环境「${newest.profileName || newest.profileId}」本地无改动，已释放云端占用。`);
+            } else if (newest.status === 'error' || newest.status === 'auth_required') {
+              showAlert(`环境「${newest.profileName || newest.profileId}」自动同步暂未成功：${newest.error || '请点击重试同步'}`);
+            }
+          }
+          const curInFlightPush = state.localSync.inFlight.some((x) => x && x.phase === 'pushing');
+          if (triggerProfilesRefresh && (isNewPushDone || (prevInFlightPush && !curInFlightPush))) {
+            void loadProfilesOnly();
+          }
+          scheduleLocalSyncPoll();
+        } catch {
+          // Not running inside a local-capable desktop bridge
+        }
+      }
+
+      async function launchLocalProfile(id, name) {
+        if (!id || localBusyIds.has(id)) return;
+        localBusyIds.add(id);
+        renderProfiles();
+        try {
+          showNotice(`正在 Zstd 压缩拉取并在本地启动「${name || id}」…`);
+          const res = await callDesktopRpc('cloud_local_launch', {
+            profileId: id,
+            profileName: name || ''
+          });
+          const pull = res?.pull;
+          if (res?.alreadyRunning) {
+            showNotice(`环境「${name || id}」已在本地运行中。`);
+          } else if (pull?.cacheHit) {
+            showNotice(`⚡ 已秒开本地环境「${res?.profileName || name || id}」（命中本地缓存，0 流量下载），关闭浏览器后将自动压缩同步到云端。`);
+          } else if (pull) {
+            const pct = pull.savedPct > 0 ? `，省 ${pull.savedPct}%` : '';
+            showNotice(`⚡ 本地环境「${res?.profileName || name || id}」已打开（拉取 ${formatSyncBytes(pull.wireBytes || pull.compressedBytes)}${pct}），关闭浏览器后将自动压缩同步到云端。`);
+          } else {
+            showNotice(`⚡ 本地环境「${name || id}」已打开，关闭浏览器后将自动压缩同步到云端。`);
+          }
+          await refreshLocalSyncStatus();
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(e.message || '本地启动失败');
+        } finally {
+          localBusyIds.delete(id);
+          renderProfiles();
+        }
+      }
+
+      async function stopLocalProfile(id, name) {
+        if (!id || localBusyIds.has(id)) return;
+        localBusyIds.add(id);
+        renderProfiles();
+        try {
+          showNotice(`正在关闭本地浏览器「${name || id}」并自动 Zstd 压缩同步到云端…`);
+          const res = await callDesktopRpc('cloud_local_stop', { profileId: id, sync: true });
+          const sync = res?.sync;
+          if (sync?.unchanged) {
+            showNotice(`✓ 环境「${name || id}」已关闭（无变更，已释放云端占用）。`);
+          } else if (sync?.ok && !sync?.skippedAutoSync) {
+            const pct = sync.savedPct > 0 ? `，省 ${sync.savedPct}%` : '';
+            showNotice(`✅ 环境「${name || id}」已关闭并压缩同步到云端（${formatSyncBytes(sync.rawBytes)} → ${formatSyncBytes(sync.wireBytes || sync.compressedBytes)}${pct}）。`);
+          } else {
+            showNotice(`环境「${name || id}」已关闭。`);
+          }
+          await refreshLocalSyncStatus();
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(e.message || '关闭或同步失败，数据已保留在本地待同步队列');
+          await refreshLocalSyncStatus();
+        } finally {
+          localBusyIds.delete(id);
+          renderProfiles();
+        }
+      }
+
+      async function syncLocalProfileNow(id, name) {
+        if (id && localBusyIds.has(id)) return;
+        if (id) localBusyIds.add(id);
+        renderProfiles();
+        try {
+          showNotice(id ? `正在 Zstd 压缩同步「${name || id}」到云端…` : '正在重试所有待同步环境…');
+          const res = await callDesktopRpc('cloud_local_sync_now', id ? { profileId: id, force: true } : {});
+          if (id && res?.result?.ok) {
+            const r = res.result;
+            const pct = r.savedPct > 0 ? `，省 ${r.savedPct}%` : '';
+            showNotice(`✅ 环境「${r.profileName || name || id}」已压缩同步到云端（${formatSyncBytes(r.rawBytes)} → ${formatSyncBytes(r.wireBytes || r.compressedBytes)}${pct}）。`);
+          } else if (!id && Array.isArray(res?.results)) {
+            const okCnt = res.results.filter((x) => x.ok).length;
+            const failCnt = res.results.length - okCnt;
+            showNotice(`同步队列处理完成：成功 ${okCnt} 个${failCnt > 0 ? `，失败 ${failCnt} 个` : ''}。`);
+          }
+          await refreshLocalSyncStatus();
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(e.message || '同步失败');
+          await refreshLocalSyncStatus();
+        } finally {
+          if (id) localBusyIds.delete(id);
+          renderProfiles();
+        }
+      }
+
+      async function releaseLocalLeaseRemote(id) {
+        if (!id) return;
+        try {
+          await api(`/api/sync/lease/${encodeURIComponent(id)}/release`, { method: 'POST', body: {} });
+          showNotice('已释放该环境的本地运行占用。');
+          await loadProfilesOnly();
+        } catch (e) {
+          showAlert(e.message || '释放占用失败');
+        }
       }
 
       // Actions
@@ -2725,7 +3035,8 @@
           <div id="mProfErr" class="err-box hidden"></div>
           <div class="modal-foot">
             <button type="button" data-action="close-modal">取消</button>
-            <button type="button" class="primary" id="mSaveProfBtn">保存</button>
+            <button type="button" class="${!existing && state.localSync?.localRunnerReady ? '' : 'primary'}" id="mSaveProfBtn">保存</button>
+            ${!existing && state.localSync?.localRunnerReady ? '<button type="button" class="primary" id="mSaveAndLaunchLocalBtn">⚡ 创建并本地打开</button>' : ''}
           </div>
         `);
 
@@ -2794,8 +3105,9 @@
         }
 
         const saveBtn = document.getElementById('mSaveProfBtn');
+        const saveAndLocalBtn = document.getElementById('mSaveAndLaunchLocalBtn');
         let saving = false;
-        saveBtn.onclick = async () => {
+        const doSaveProfile = async (launchLocalAfter = false) => {
           if (saving) return;
           setProfErr('');
 
@@ -2839,9 +3151,11 @@
           }
 
           saving = true;
-          const origBtnText = saveBtn.textContent;
+          const activeBtn = launchLocalAfter && saveAndLocalBtn ? saveAndLocalBtn : saveBtn;
+          const origBtnText = activeBtn.textContent;
           saveBtn.disabled = true;
-          saveBtn.textContent = '保存中…';
+          if (saveAndLocalBtn) saveAndLocalBtn.disabled = true;
+          activeBtn.textContent = launchLocalAfter ? '创建中…' : '保存中…';
           let addedNewProxy = false;
           try {
             if (parsedPasteToSave) {
@@ -2865,16 +3179,20 @@
               addedNewProxy = true;
               payload.proxy_id = r.proxy.id;
             }
-            await api('/api/profiles', { method: 'POST', body: payload });
+            const savedRes = await api('/api/profiles', { method: 'POST', body: payload });
             closeModal();
             await loadProfilesOnly();
             if (canManageProxies()) {
               renderProxies();
             }
+            if (launchLocalAfter && savedRes?.profile?.id) {
+              void launchLocalProfile(savedRes.profile.id, savedRes.profile.name || payload.name);
+            }
           } catch (e) {
             saving = false;
             saveBtn.disabled = false;
-            saveBtn.textContent = origBtnText;
+            if (saveAndLocalBtn) saveAndLocalBtn.disabled = false;
+            activeBtn.textContent = origBtnText;
             if (addedNewProxy) {
               if (canManageProxies()) renderProxies();
               refreshPastePreview(false);
@@ -2882,6 +3200,10 @@
             setProfErr(e.message || '保存失败');
           }
         };
+        saveBtn.onclick = () => void doSaveProfile(false);
+        if (saveAndLocalBtn) {
+          saveAndLocalBtn.onclick = () => void doSaveProfile(true);
+        }
       }
 
       function editProfile(id) {
@@ -3593,6 +3915,18 @@
           case 'close-modal':
             closeModal();
             break;
+          case 'launch-local-profile':
+            launchLocalProfile(btn.dataset.id, btn.dataset.name);
+            break;
+          case 'stop-local-profile':
+            stopLocalProfile(btn.dataset.id, btn.dataset.name);
+            break;
+          case 'sync-local-profile':
+            syncLocalProfileNow(btn.dataset.id, btn.dataset.name);
+            break;
+          case 'release-local-lease':
+            releaseLocalLeaseRemote(btn.dataset.id);
+            break;
           case 'launch-profile':
             launchProfile(btn.dataset.id, btn.dataset.name);
             break;
@@ -3726,8 +4060,30 @@
       });
 
       document.getElementById('filterProject').onchange = () => renderProfiles();
-      document.getElementById('btnRefreshProfiles').onclick = () => loadProfilesOnly().catch((e) => showAlert(e.message));
+      document.getElementById('btnRefreshProfiles').onclick = () => {
+        void loadProfilesOnly().catch((e) => showAlert(e.message));
+        void refreshLocalSyncStatus();
+      };
       document.getElementById('btnNewProfile').onclick = () => openProfileModal(null);
+      const chkAutoSyncEl = document.getElementById('chkAutoSyncOnClose');
+      if (chkAutoSyncEl) {
+        chkAutoSyncEl.onchange = async () => {
+          try {
+            const res = await callDesktopRpc('cloud_local_set_prefs', {
+              autoSyncOnClose: Boolean(chkAutoSyncEl.checked)
+            });
+            state.localSync.autoSyncOnClose = res?.autoSyncOnClose !== false;
+            renderLocalSyncBar();
+            renderProfiles();
+          } catch (e) {
+            showAlert(e.message || '保存自动同步设置失败');
+          }
+        };
+      }
+      const btnRetryPendingEl = document.getElementById('btnRetryAllPendingSync');
+      if (btnRetryPendingEl) {
+        btnRetryPendingEl.onclick = () => void syncLocalProfileNow(null, '');
+      }
       document.getElementById('btnNewProxy').onclick = () => openNewProxyModal();
       document.getElementById('btnBatchProxy').onclick = () => openBatchProxyModal();
       document.getElementById('btnNewUser').onclick = () => openNewUserModal();
@@ -3794,7 +4150,7 @@
           state.projectGrants = Array.isArray(me.projectGrants) ? me.projectGrants : [];
           state.profileGrants = Array.isArray(me.profileGrants) ? me.profileGrants : [];
           showApp();
-          await loadAll();
+          await Promise.all([loadAll(), refreshLocalSyncStatus()]);
         } catch {
           showLogin();
         }

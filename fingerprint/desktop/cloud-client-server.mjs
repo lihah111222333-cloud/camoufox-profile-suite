@@ -285,6 +285,7 @@ async function handleClientRpc(method, params = {}) {
                 native: true,
                 mode: 'local',
                 edition: 'client',
+                local_runner_ready: false,
                 agent_ready: true,
                 core_ready: true,
                 core_problem: null,
@@ -508,6 +509,19 @@ async function handleClientRpc(method, params = {}) {
                 probe
             };
         }
+
+        case 'cloud_local_status':
+            return {
+                supported: false,
+                localRunnerReady: false,
+                edition: 'client',
+                reason: 'cloud_only_runtime',
+                autoSyncOnClose: false,
+                activeSessions: [],
+                inFlight: [],
+                pendingQueue: [],
+                recentSyncs: []
+            };
 
         default:
             throw Object.assign(
