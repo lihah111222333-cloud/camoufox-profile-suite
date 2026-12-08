@@ -238,6 +238,32 @@ const EMAIL_GATEWAY_SIGNUP = [
     { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 60000 }
 ];
 
+// 「网关分流 → 邮箱 → 姓名 → 验证码」型（canva 实测，2026-12-08）：
+//   /signup/ 首屏只有三个 SSO 分流按钮，没有输入框；
+//   点 "Continue with email"（button[aria-label]）才出 input[name="username"]（注意是 type=text）；
+//   提交后同 URL 切到姓名页（input[autocomplete="name"]）；
+//   再提交切到验证码页（input[autocomplete="one-time-code"] maxLength=6，单框不是分格）。
+//   全程没有密码步骤，和 chatgpt 一样是邮箱码登录型。
+//   三步都在同一 URL，所以步间就绪只能靠 autocomplete 锚点，不能靠 urlPattern。
+//   坑：邮箱框 name="username"、姓名框 autocomplete="name" —— 用 [name=...] 会匹配串，
+//   实测姓名框里被带进了邮箱前缀。一律用 autocomplete 定位。
+const EMAIL_GATEWAY_OTP_SIGNUP = [
+    { kind: 'goto', url: '$signupUrl', settleMs: 3000 },
+    { kind: 'click', to: 'gatewayButton', timeout: 12000, settleMs: 2000 },
+    { kind: 'waitVisible', ready: [{ key: 'emailInput' }], dismissOnStall: true, timeout: 25000 },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 2500 },
+    // 姓名页：和邮箱页同 URL，只能靠 autocomplete=name 判就绪
+    { kind: 'waitVisible', ready: [{ key: 'nameInput' }, { key: 'emailCodeInput' }], dismissOnStall: true, timeout: 25000 },
+    { kind: 'fill', to: 'nameInput', value: '$fullName', optional: true },
+    { kind: 'click', to: 'continueButton', timeout: 10000, requestsEmail: true, requireSignupPost: false, settleMs: 2500 },
+    { kind: 'captcha', optional: true, handoff: false },
+    { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }], dismissOnStall: true, timeout: 40000 },
+    { kind: 'emailOtp', codeTo: 'emailCodeInput', timeout: 120000 },
+    { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 5000 },
+    { kind: 'waitVisible', ready: [{ key: 'successMarker' }, { urlPattern: 'canva\\.com/(projects|folder|design|templates|\\?)' }], dismissOnStall: true, timeout: 45000 }
+];
+
 // 「网关分流 + 跨 URL 表单」型（digitalocean 实测）：
 //   /registrations/new 首屏只有一个 TOS checkbox + 三个 SSO 按钮，没有邮箱字段；
 //   必须 ① 关 OneTrust ② 勾 TOS（不勾会报 "Agreeing to the terms is required" 且 URL 不变）
@@ -726,24 +752,31 @@ export const TARGETS = Object.freeze({
     }),
     canva: def({
         id: 'canva', label: 'Canva', sku: SKU.SAAS, tier: 'standard',
-        // 2026-12-07 实测：canva 按出口 IP 做地区重定向，/signup 会跳到 /vi_vn/signup/（越南语站），
-        // 英文选择器全部失配。强制指到 en_us 版本绕过地区重定向。
-        // /en_us/signup/ 实测是 404（"That link doesn't work"）；只能用 /signup/，
-        // 它会按 IP 重定向到地区站（VN → /vi_vn/signup/）。等补采地区变体选择器后再进桶。
+        // 2026-12-08 完整走通三步（vn-a08 Viettel 出口，页面为英文，未跳越南站）：
+        //   ① 首屏只有三个 SSO 按钮，点 button[aria-label="Continue with email"] 才出邮箱框
+        //   ② 邮箱 input[name="username"]（type=text，autocomplete="username webauthn"）→ Continue
+        //      回执 POST /_ajax/authnflow/user-authentication-methods 200 判定新账号
+        //   ③ 同 URL 切到姓名页 input[autocomplete="name"] → Continue
+        //   ④ 同 URL 切到验证码页 input[autocomplete="one-time-code"] maxLength=6（单框）
+        //   全程没有密码步骤。
+        // 2026-12-07 曾记录 /signup 会 302 到 /vi_vn/signup/；这次同一出口没跳。可能是 canva 改了
+        // 策略或 IP 地理库不同 —— 不写死「一定跳越南站」，跑时看 finalUrl 为准。
         signupUrl: 'https://www.canva.com/signup/',
         phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
-        // 2026-12-07 实测：首屏 inputs=[]，只有 "Continue with Google/Facebook/email" 三个分流按钮。
-        // 点 "Continue with email" 才出现 input[name="username"]（不是 type=email）+ "Continue"。
-        // 整站按钮会被 form 覆盖 / 监听挂在指针事件上 → 走效果门禁
+        // 整站用 Emotion 哈希 class，没有 data-testid；按钮监听挂在指针事件上 → 走效果门禁
         effectGateClick: true,
         selectors: {
-            gatewayButton: ['button:has-text("Continue with email")'],
-            emailInput: ['input[name="username"]', 'input[type="email"]'],
+            gatewayButton: ['button[aria-label="Continue with email"]', 'button:has-text("Continue with email")'],
+            // 一律用 autocomplete / name 精确锚定：邮箱框 name=username、姓名框 autocomplete=name，
+            // 用宽泛 [name*=name] 会匹配串（实测姓名框里被带进了邮箱前缀）
+            emailInput: ['input[name="username"][autocomplete*="username"]', 'input[name="username"]'],
             continueButton: ['button:has-text("Continue")'],
+            nameInput: ['input[autocomplete="name"]'],
+            emailCodeInput: ['input[autocomplete="one-time-code"]'],
             passwordInput: ['input[type="password"]'],
-            submitButton: ['button:has-text("Sign up")', 'button:has-text("Continue")', 'button[type="submit"]']
+            submitButton: ['button:has-text("Continue")']
         },
-        flow: EMAIL_GATEWAY_SIGNUP
+        flow: EMAIL_GATEWAY_OTP_SIGNUP
     }),
     github: def({
         id: 'github', label: 'GitHub', sku: SKU.SAAS, tier: 'standard',

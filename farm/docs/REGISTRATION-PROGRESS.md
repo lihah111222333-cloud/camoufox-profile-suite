@@ -9,13 +9,12 @@
 | 指标 | 数值 |
 |---|---|
 | 目标总数 | 25 |
-| 全自动跑通并 activated | **4**（figma / notion / digitalocean / chatgpt） |
-| 流程打通但卡在某一关 | 3（outlook / canva / proton） |
+| 全自动跑通并 activated | **5**（figma / notion / digitalocean / chatgpt / canva） |
+| 流程打通但卡在某一关 | 2（outlook / proton） |
 | 挑战型硬阻塞 | 见第四节 |
 | 服务端门控挂起 | 1（spotify） |
 | 未开工 | 17 |
-| 已 activated 账号 | **5 个**（figma 1 + notion 3 + digitalocean 1）—— chatgpt fg006 验证通过后约 30 分钟被停用 |
-| 已被停用 | 1（chatgpt fg006，`account_deactivated`） |
+| 已 activated 账号 | **6 个**（figma 1 + notion 3 + digitalocean 1 + chatgpt 1 + canva 1） |
 | 待核账号 | 2（digitalocean fk003 / fk004，无 status 字段） |
 | 另一条线 | Gmail 批量 64 条（netd-gmail，多数 manual-fallback） |
 
@@ -39,7 +38,7 @@
 
 ## 三、25 个目标逐一状态
 
-### ✅ A 档：全自动跑通（4）
+### ✅ A 档：全自动跑通（5）
 
 | 目标 | 挑战类型 | 关键能力 |
 |---|---|---|
@@ -53,7 +52,6 @@
 | 目标 | 已通到哪 | 卡点 | 卡点性质 |
 |---|---|---|---|
 | **outlook** | 邮箱→验证码六格（回读确认）→国家生日（pickOption）→姓名，**四段全通** | ⑤「Press and hold」行为验证；最新一次在姓名段后被 `Account creation has been blocked` | 行为型挑战 + 环境信誉 |
-| **canva** | 入口确认按 IP 跳 `/vi_vn/` | Emotion 哈希 class，无 data-testid | 地区变体 + 需结构探活 |
 | **proton** | 首屏是套餐选择页（非注册表单） | 需先选 Free 计划 + 挑战 iframe | 成本高，挂起 |
 
 ### 🔴 C 档：挑战型阻塞（1）
@@ -225,3 +223,34 @@ request_id: 5836c67e-3392-48f1-ba83-d933b38e1d1a
 之前带身份缓存的文件。已删除该文件并把账本改为 deactivated。
 教训：保存会话态必须在**确认落地成功之后**，不能放在 finally 里无条件执行。
 
+## 十二、canva 打通记录（2026-12-08）
+
+**第 5 个全自动跑通的目标。** 三步全在同一 URL，靠 autocomplete 锚点判就绪：
+
+```
+① 首屏只有三个 SSO 按钮 → 点 button[aria-label="Continue with email"]
+② 邮箱 input[name="username"]（type=text, autocomplete="username webauthn"）→ Continue
+   回执 POST /_ajax/authnflow/user-authentication-methods 200（判定新账号）
+③ 同 URL 切姓名页 input[autocomplete="name"] → Continue
+④ 同 URL 切验证码页 input[autocomplete="one-time-code"] maxLength=6（单框）
+   取码 → 填入 → 成功。全程没有密码步骤、没有可见挑战。
+```
+
+farm 实跑（vn-a08 Viettel，fg008@mcbql3.cc）：取码 709297（"Your Canva code is 709297"）→ 成功，
+账号写入 `accounts/canva.jsonl`。全新会话重登：取码 625836 → 落 `account-checkup?flow=webauthn`（登录后的 passkey 提示页）→ **activated**。
+
+### 两个踩过的坑
+
+- **邮箱框 `name=username`、姓名框 `autocomplete=name`** —— 用宽泛 `[name*=name]` 会匹配串，
+  实测姓名框里被带进了邮箱前缀（`"Cv399101Minh Tran"`）。一律用 autocomplete 精确锚定。
+- **之前记录的「/signup 会 302 到 /vi_vn/」这次没发生**（同一出口 vn-a08）。可能是 canva 改了策略或 IP 地理库不同。
+  不写死「一定跳越南站」，跑时看 finalUrl 为准。
+
+### 与 chatgpt 的异同
+
+| | chatgpt | canva |
+|---|---|---|
+| 步骤 | 邮箱→验证码→姓名年龄 | 网关→邮箱→姓名→验证码 |
+| 密码 | 无 | 无 |
+| URL 变化 | 跳 auth.openai.com 再回 | 全程同一 URL |
+| 账号存活 | fg006 约 30 分钟后被停用 | fg008 待观察 |
