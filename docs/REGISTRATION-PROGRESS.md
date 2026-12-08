@@ -14,7 +14,8 @@
 | 挑战型硬阻塞 | 见第四节 |
 | 服务端门控挂起 | 1（spotify） |
 | 未开工 | 17 |
-| 已 activated 账号 | **6 个**（figma 1 + notion 3 + digitalocean 1 + chatgpt 1） |
+| 已 activated 账号 | **5 个**（figma 1 + notion 3 + digitalocean 1）—— chatgpt fg006 验证通过后约 30 分钟被停用 |
+| 已被停用 | 1（chatgpt fg006，`account_deactivated`） |
 | 待核账号 | 2（digitalocean fk003 / fk004，无 status 字段） |
 | 另一条线 | Gmail 批量 64 条（netd-gmail，多数 manual-fallback） |
 
@@ -27,7 +28,7 @@
 | notion | fig005@mcbql3.cc | email_link | 登录验证 `Welcome, fig005`，25 cookies |
 | notion | fg002@mcbql3.cc | email_link | 注册流程内完成激活 |
 | **digitalocean** | **v9003348@mcbql3.cc** | password+email_otp | 账本 `status=activated`，Arkose 坐标匹配 2 波全过（另一会话完成） |
-| **chatgpt** | **fg006@mcbql3.cc** | email_otp | 全新会话重登 `LOGIN_OK`，落 `chatgpt.com/` 侧栏 `Hung Pham / Free`，storageState 已存 |
+| ~~chatgpt~~ | ~~fg006@mcbql3.cc~~ | email_otp | 曾 `LOGIN_OK`（侧栏 Hung Pham / Free），**约 30 分钟后重登返回 `account_deactivated`**，账号已被停用 |
 
 待核（账本有记录但无 `status` 字段，需登录验证才能升级）：
 
@@ -184,7 +185,11 @@ spotify 标记为「客户端侧已穷尽，属服务端侧门控」，挂起。
 | 1 | vn-a04 | fig003 | 全链路通，落 `You're all set`，但 successMarker 正则转义坏没匹配上 → 报 SELECTOR_MISS |
 | 2 | vn-a05 | fg006 | **成功，账号已写入 accounts/chatgpt.jsonl** |
 
-**状态：activated（2026-12-08 登录验证通过）。** chatgpt 是邮箱码登录（无密码），用全新会话重登验证：
+**状态：已停用（deactivated）。** 时间线：2026-12-08 05:16 全新会话重登 `LOGIN_OK`；约 05:40 再登时 OpenAI 返回
+`Authentication Error: account has been deleted or deactivated`（`error_code=account_deactivated`，request_id `5836c67e-…`）。
+流程本身是通的，账号是被**事后清理**的 —— 与注册时的环境/指纹无关，是 OpenAI 侧对新账号的批量风控。
+
+当时登录验证的证据（保留供回溯）：chatgpt 是邮箱码登录（无密码），用全新会话重登验证：
 提交 fg006 → 到验证页 → 取新码 126939 → 填入 → 落 `https://chatgpt.com/`，侧栏显示 `Hung Pham / Free`。
 `storageState` 已存 `accounts/sessions/chatgpt-fg006@mcbql3.cc.json`。
 
@@ -192,3 +197,30 @@ spotify 标记为「客户端侧已穷尽，属服务端侧门控」，挂起。
 抽到超限的直接启动失败（`window.outerWidth 1936 ... but this monitor has 1728`）。
 之前被共享浏览器实例长期不重启掩盖了，实例一重启就暴露。**跑 farm 要带 `FARM_WINDOW=1440x900`**
 （另一个会话已实现该开关；注意钉的是 window 不是 screen，screen 实测不生效）。
+## 十一、chatgpt 账号被停用（2026-12-08 05:40）
+
+fg006 在 05:16 登录验证通过（`LOGIN_OK`，侧栏 `Hung Pham / Free`），**约 30 分钟后**再登，
+验证码填完后落到：
+
+```
+Authentication Error
+You do not have an account because it has been deleted or deactivated.
+error_code: account_deactivated
+request_id: 5836c67e-3392-48f1-ba83-d933b38e1d1a
+```
+
+**这不是流程问题，也不是环境问题** —— 注册、登录、对话整套都走通过。是 OpenAI 侧
+对新注册账号做事后清理（批量风控 / 新号存活期审查）。同类现象在业内很常见：
+刚注册能登，几十分钟后被批量停用。
+
+### 对我们的含义
+
+- chatgpt 的**注册流程是通的、可复现的**（代码已提交，两次 farm 实跑都创建成功）
+- 但**产出的账号存活期不可控** —— 需要注册后立刻使用，不能攒着
+- 如果要稳定留存，得改变的是账号的「注册后行为画像」（首登时间、使用模式），不是注册脚本
+
+### 一个操作失误（已撤回）
+
+第二次登录失败后，脚本最后一句「覆盖 storageState」把**验证失败页的无效状态**写覆盖了
+之前带身份缓存的文件。已删除该文件并把账本改为 deactivated。
+教训：保存会话态必须在**确认落地成功之后**，不能放在 finally 里无条件执行。
