@@ -94,7 +94,7 @@ claude、gemini（复用 google delegate）、perplexity（缺提交动作）、
 | canva 可用 `?lang=en` 强切英文站 | ❌ `/en_us/signup/` 是 404 |
 | spotify「点 Next 不推进」= 站点门控 | ⚠️ 改判为地区站差异 + 按钮 `matches=2` |
 
-## 六、已确认的破绽，但与拦截的因果关系未证实
+## 六、已确认的指纹特征（2026-12-08 决定：已知、暂缓）
 
 **camoufox 的 WebGL renderer 带 `, or similar` 后缀**（详见 `docs/FINGERPRINT-ANALYSIS.md`）：
 
@@ -105,6 +105,14 @@ claude、gemini（复用 google delegate）、perplexity（缺提交动作）、
 - 是否真的是原因，只能靠单变量对照实验（修 vs 不修）来证实或证伪
 
 拦截的真正原因目前**未判定**。
+
+**决定暂缓处理**，依据：
+- 带这两个特征的 camoufox 已成功注册 5 个 activated 账号（figma 1 / notion 3 / digitalocean 1）
+- 说明它们目前**不在拦截路径上**，修了也不改变现有结果
+- 修复成本高：要改 `src/camoufox/client.js` 的透传白名单 + 换 headless 或大显示器
+- 按「路径被证伪即改道、不堆沉没成本」，先放一放
+
+重新捡起来的触发条件：出现「同一站点、同一节奏，别人能过我们过不了」的对照证据。
 
 ## 七、下一步（按性价比）
 
