@@ -138,6 +138,9 @@ export class FlowRunner {
                 if (usable) return { el, sel };
             } catch { /* 试下一个 */ }
         }
+        // 全部候选都没命中时留一份页面快照：SELECTOR_MISS 最常见的误判是「页面根本没渲染出东西」
+        // （客户端渲染没跑完 / 被降级成空壳 / 地区变体），只报「找不到元素」会把人引去改选择器。
+        this.log(`[find] ${key} 未命中（候选 ${candidates.length} 个）${await this.debugSnapshot()}`);
         return null;
     }
 
@@ -177,6 +180,21 @@ export class FlowRunner {
                 // 单页应用在 domcontentloaded 之后才挂载框架；此时把值写进 DOM 不会同步到受控组件，
                 // 表现为「值写对了但按钮一直 disabled」。这里等一次网络空闲作为挂载信号，超时不阻断。
                 await this.page.waitForLoadState('networkidle', { timeout: step.networkIdleTimeout || 15000 }).catch(() => {});
+                // 等 DOM 真正稳定：有些 SPA 在 networkidle 之后还会再跳一次（perplexity 实测），
+                // 此时读 DOM 会拿到 total=0 或 Execution context destroyed。轮询 body 文本长度，
+                // 连续 stableN 次不变才算稳。默认 12s 上限，step.stableWaitMs 可调，传 0 关闭。
+                const stableWait = step.stableWaitMs === undefined ? 12000 : Number(step.stableWaitMs);
+                if (stableWait > 0) {
+                    let last = -1, stable = 0;
+                    const t0 = Date.now();
+                    while (Date.now() - t0 < stableWait) {
+                        await this.page.waitForTimeout(800);
+                        const len = await this.page.evaluate(() => (document.body?.innerText || '').length).catch(() => -1);
+                        if (len > 0 && len === last) { stable += 1; if (stable >= 3) break; }
+                        else stable = 0;
+                        last = len;
+                    }
+                }
                 return;
             }
             case 'fill': {
@@ -218,6 +236,15 @@ export class FlowRunner {
                         };
                     }).catch((e) => ({ err: String(e?.message || e).slice(0, 120) }));
                     this.log('[debugFill] ' + JSON.stringify(info));
+                }
+                // press: 填完后按一个键（perplexity 这类「无 submit 按钮、回车提交」的站）
+                // requestsEmail 配合 press 时，发码动作就在这一下，所以打点必须在按键之前
+                if (step.press) {
+                    if (step.requestsEmail) await this.markEmailRequested();
+                    await found.el.press(step.press, { timeout: step.timeout ?? 8000 }).catch((e) => {
+                        throw new FarmError(FAILURE.UNKNOWN, `press ${step.press} 失败: ${String(e?.message || e).slice(0, 80)}`);
+                    });
+                    this.log(`[fill] ${step.to} 已按 ${step.press}`);
                 }
                 return;
             }
@@ -1680,6 +1707,9 @@ export class FlowRunner {
         // 区分「一直没出现」与「出现但 disabled」：混在一起会把「按钮被站点移走」
         // 误报成「按钮不可点」，排查方向直接跑偏（2026-12-07 实测踩过）。
         if (!sawAny) {
+            // 失败时带页面快照：「等不到元素」最常见的原因是页面压根没渲染出东西
+            // （客户端渲染没跑完 / 被降级成空壳 / 地区变体），只报「找不到」会把人引去改选择器。
+            this.log(`[waitClickable] ${keys.join(',')} 未命中${await this.debugSnapshot()}`);
             throw new FarmError(FAILURE.SELECTOR_MISS,
                 `等待出现超时: ${keys.join(',')}（${budgetMs}ms 内未找到可见元素）`, { lastDisabled });
         }
@@ -1824,8 +1854,38 @@ export class FlowRunner {
     }
 
     /** 找分格验证码输入框组：id 形如 <prefix>-0 … <prefix>-N，必须凑齐 count 个可见框 */
+    /** 发码动作之前打点：记录时刻 + 快照邮箱里已有邮件的 id，供 readCode 过滤旧信 */
+    async markEmailRequested() {
+        this.vars.emailRequestedAt = Date.now();
+        this.vars.emailSeenIds = [];
+        if (this.deps.mailbox?.snapshot) {
+            try {
+                this.vars.emailSeenIds = await this.deps.mailbox.snapshot({ address: this.vars.email });
+            } catch { /* 快照失败不阻断，只是少一层去重 */ }
+        }
+        this.log(`[requestsEmail] ${this.vars.email} at=${this.vars.emailRequestedAt} seen=${this.vars.emailSeenIds.length}`);
+    }
+
+    /**
+     * 找分格验证码的 input。
+     * prefix 模式：按 `#<prefix>-0 …` 逐个找（微软 outlook 实测 #codeEntry-0…5）。
+     * prefix 为空（perplexity 实测）：格子没有 id/name/autocomplete，只能按「可见 + maxLength===1」兜底，
+     *   取前 count 个；不足 count 个视为没渲染出来。
+     */
     async findCodeCells(prefix, count) {
         const out = [];
+        if (!prefix) {
+            const all = await this.page.$$('input').catch(() => []);
+            for (const h of all) {
+                const ok = await h.evaluate((n) => {
+                    const r = n.getBoundingClientRect();
+                    return r.width > 2 && r.height > 2 && n.maxLength === 1 && n.disabled !== true && n.getAttribute('aria-hidden') !== 'true';
+                }).catch(() => false);
+                if (ok) out.push(h);
+                if (out.length === count) break;
+            }
+            return out.length === count ? out : null;
+        }
         for (let i = 0; i < count; i += 1) {
             const sel = `input[id="${prefix}-${i}"]`;
             const handle = await this.page.waitForSelector(sel, { state: 'visible', timeout: i === 0 ? 12000 : 2000 }).catch(() => null);
@@ -1835,6 +1895,23 @@ export class FlowRunner {
             out.push(handle);
         }
         return out.length === count ? out : null;
+    }
+
+    /**
+     * 自动跳焦模式填码（perplexity 实测）：focus 第一格后用 page.keyboard.type 整串，
+     * 站点自己把字符分到各格并自动提交。逐格 click+type 在它上面会稳定丢第一位（三次复现），
+     * 且 Confirm 按钮始终 disabled（受控组件 state 未更新），但六格满后站点已自动校验跳转。
+     * 所以这个模式的成功判据不是「Confirm 可点」而是「弹层消失 / URL 变化」。
+     */
+    async fillCodeAutoAdvance(cells, code) {
+        await this.page.waitForTimeout(1500); // 等弹层动画结束，否则第一个字符被吃掉
+        await cells[0].focus();
+        await this.page.waitForTimeout(300);
+        await this.page.keyboard.type(String(code), { delay: 90 });
+        await this.page.waitForTimeout(300);
+        const readback = [];
+        for (const c of cells) readback.push(String(await c.inputValue().catch(() => '')).trim());
+        return readback.join('');
     }
 
     /** 逐格填码：分格输入对 React 受控组件要求逐框派发 input 事件，整串塞进去会被截断 */
@@ -1965,8 +2042,23 @@ export class FlowRunner {
             await this.typeInto(single.el, code);
             return code;
         }
-        const cells = await this.findCodeCells(step.cellPrefix || 'codeEntry', code.length);
+        // cellPrefix: null/'' → 无前缀模式（perplexity 这类格子没 id 的站）
+        // cellMode: 'auto-advance' → focus 第一格后整串 type，靠站点自动跳焦
+        const prefix = step.cellPrefix === undefined ? 'codeEntry' : step.cellPrefix;
+        const cells = await this.findCodeCells(prefix, code.length);
         if (cells) {
+            if (step.cellMode === 'auto-advance') {
+                const got = await this.fillCodeAutoAdvance(cells, code);
+                if (got !== String(code).slice(0, cells.length)) {
+                    this.log(`[emailOtp] 自动跳焦回读不符：期望 ${code} 实际 "${got}"，重试一次`);
+                    for (const c of cells) await c.fill('').catch(() => {});
+                    const got2 = await this.fillCodeAutoAdvance(cells, code);
+                    if (got2 !== String(code).slice(0, cells.length)) {
+                        throw new FarmError(FAILURE.SELECTOR_MISS, `分格填码回读不符：期望 ${code} 实际 "${got2}"`);
+                    }
+                }
+                return code;
+            }
             await this.fillCodeCells(cells, code);
             return code;
         }

@@ -9,12 +9,12 @@
 | 指标 | 数值 |
 |---|---|
 | 目标总数 | 25 |
-| 全自动跑通并 activated | **5**（figma / notion / digitalocean / chatgpt / canva） |
+| 全自动跑通并 activated | **6**（figma / notion / digitalocean / chatgpt / canva / perplexity） |
 | 流程打通但卡在某一关 | 2（outlook / proton） |
 | 挑战型硬阻塞 | 见第四节 |
 | 服务端门控挂起 | 1（spotify） |
 | 未开工 | 17 |
-| 已 activated 账号 | **6 个**（figma 1 + notion 3 + digitalocean 1 + chatgpt 1 + canva 1） |
+| 已 activated 账号 | **7 个**（figma 1 + notion 3 + digitalocean 1 + chatgpt 1 + canva 1 + perplexity 1） |
 | 待核账号 | 2（digitalocean fk003 / fk004，无 status 字段） |
 | 另一条线 | Gmail 批量 64 条（netd-gmail，多数 manual-fallback） |
 
@@ -38,7 +38,7 @@
 
 ## 三、25 个目标逐一状态
 
-### ✅ A 档：全自动跑通（5）
+### ✅ A 档：全自动跑通（6）
 
 | 目标 | 挑战类型 | 关键能力 |
 |---|---|---|
@@ -254,3 +254,61 @@ farm 实跑（vn-a08 Viettel，fg008@mcbql3.cc）：取码 709297（"Your Canva 
 | 密码 | 无 | 无 |
 | URL 变化 | 跳 auth.openai.com 再回 | 全程同一 URL |
 | 账号存活 | fg006 约 30 分钟后被停用 | fg008 待观察 |
+## 十三、perplexity 打通记录（2026-12-08）
+
+**第 6 个全自动跑通的目标。** 登录与注册合并，新邮箱直接走注册：
+
+```
+① 根路径是登录后的 app shell，首屏 inputs=[] → 点 button "Sign In"（侧栏底部）
+② Radix 弹层 → input[name="email"] → 回车提交（全页没有 submit 按钮）
+   回执 POST /api/auth/signin/email?return-otp=true → 200
+③ URL 切到 /auth/verify-request，弹层变成 6 个 maxLength=1 的格子（无 id/name/autocomplete）
+④ 填满后站点自动校验 → /onboarding（新用户）或 /?login-new=false（老用户）
+```
+
+farm 实跑（vn-a02 VNPT，fk002@mcbql3.cc）：取码 479962 → 成功。
+全新会话重登：取码 813699 → 落 `/?login-new=false` → **activated**。
+
+### 四个坑（每个都实测定位过）
+
+**① `--handoff` 会让 Sign In 点不到。** handoff 模式下页面被改成人工接管状态，
+按钮重绘成别的形态。去掉 handoff 一次过。perplexity 全程无挑战，本来也不需要 handoff。
+
+**② `--countries VN` 把 locale 设成 `vi-VN`，整站渲染成越南语。**
+locale 同时改 `Accept-Language` 和 `navigator.language`，站点据此渲染 UI。
+越南语下 Sign In 叫 "Đăng nhập"，英文选择器 100% SELECTOR_MISS。
+修法：新增 target 级 `forceLocale`，perplexity 声明 `forceLocale: 'en-US'`。
+**这就是「探针能点到、farm 点不到」的唯一差异** —— 探针一直写死 en-US。
+
+**③ 页面在 `networkidle` 之后还会再跳一次。** 固定等 3.5 秒去读 DOM 会拿到
+`total=0` 或 `Execution context was destroyed`。修法：`goto` 步加 DOM 稳定轮询
+（body 文本长度连续 3 次不变），默认 12s 上限。
+
+**④ 分格码逐格 `click + type` 会稳定丢第一位（三次复现）。** 修法：新增
+`cellMode: 'auto-advance'` —— focus 第一格后用 `page.keyboard.type` 整串，
+站点自己跳焦分字。且必须先等 1.5s 让弹层动画结束，否则第一个字符被吃掉。
+
+### 两个可复用能力（不只给 perplexity）
+
+| 能力 | 位置 | 用途 |
+|---|---|---|
+| `forceLocale` | runner.js `buildEnvSlice` | 站点声明 UI 语言必须固定 |
+| `goto` 的 DOM 稳定轮询 | flow.js `case 'goto'` | SPA 在 networkidle 后还会跳 |
+| `cellMode: 'auto-advance'` | flow.js `fillCodeAutoAdvance` | 分格码靠站点自动跳焦 |
+| `fill` 的 `press` | flow.js `case 'fill'` | 无 submit 按钮、回车提交 |
+| `find`/`waitClickable` 失败快照 | flow.js | SELECTOR_MISS 时带页面现场 |
+
+### 登录成功判据
+
+perplexity 用 URL 参数明确区分新老用户：**新用户走 `/onboarding`，老用户走 `/?login-new=false`**。
+比 URL 形态可靠。注册时判 `/onboarding`，登录验证时两个都认。
+
+### 与其他站的对比
+
+| | chatgpt | canva | perplexity |
+|---|---|---|---|
+| 入口 | 独立登录页 | 独立 /signup | 根路径弹层 |
+| 提交 | 按钮 | 按钮 | **回车** |
+| 验证码 | 单框 | 单框 | **6 格分格** |
+| 密码 | 无 | 无 | 无 |
+| 成功标志 | 落首页 | account-checkup | /onboarding 或 login-new=false |

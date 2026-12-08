@@ -77,7 +77,12 @@ async function runJob({ job, options, ledger, log }) {
         country: job.country,
         profileId,
         index: job.seq,
-        locale: options.locale || null,
+        // 优先级：命令行 --locale > target.forceLocale > 国家矩阵默认。
+        // forceLocale 用于「UI 语言必须固定」的站：locale 会同时改 Accept-Language 和 navigator.language，
+        // 站点据此渲染不同语言的界面，而选择器是按某一种语言写的。
+        // perplexity 实测：--countries VN 给 locale=vi-VN，整站渲染成越南语（Sign In → "Đăng nhập"），
+        // 英文选择器 100% SELECTOR_MISS，而它其实有英文版。
+        locale: options.locale || target.forceLocale || null,
         timezone: options.timezone || null
     });
     const identity = generateIdentity({ country: job.country, seed: profileId });

@@ -264,6 +264,29 @@ const EMAIL_GATEWAY_OTP_SIGNUP = [
     { kind: 'waitVisible', ready: [{ key: 'successMarker' }, { urlPattern: 'canva\\.com/(projects|folder|design|templates|\\?)' }], dismissOnStall: true, timeout: 45000 }
 ];
 
+// 「登录弹层 + 回车提交 + 分格码」型（perplexity 实测，2026-12-08）：
+//   根路径是登录后的 app shell，首屏 inputs=[]，必须先点 "Sign In" 开 Radix 弹层；
+//   弹层里只有 input[name="email"]，全页没有 submit 按钮 —— 提交靠回车。
+//   回车后 POST /api/auth/signin/email?return-otp=true → 200，URL 切到 /auth/verify-request，
+//   弹层变成 6 个 maxLength=1 的格子（没有 id/name/autocomplete），填满后站点自动校验跳转。
+//   成功判据是落到 /onboarding（登录后才有），到此为止 —— 后面是套餐页（Personal/Education/Business），
+//   那是营销漏斗不是注册流程，不碰（误触会进付费流程）。
+//   时序坑：弹层渲染中就 focus+type 会稳定丢第一位（三次复现），所以 auto-advance 模式内部先等 1.5s。
+const SIGNIN_MODAL_OTP = [
+    { kind: 'goto', url: '$signupUrl', settleMs: 3500 },
+    // 不加 dismissOverlays：cookie 横幅不挡 Sign In，而通用遮罩关闭会把侧栏元素当遮罩点掉（实测直接导致 gatewayButton 消失）
+    // 开弹层：点不到就重试，等 input[name=email] 真出现（同出口高频后弹层会偶发不开）
+    { kind: 'click', to: 'gatewayButton', timeout: 12000, settleMs: 1000 },
+    { kind: 'waitVisible', ready: [{ key: 'emailInput' }], dismissOnStall: true, timeout: 20000 },
+    { kind: 'fill', to: 'emailInput', value: '$email', press: 'Enter', requestsEmail: true },
+    // 分格码：格子无 id，靠 maxLength=1 兜底；auto-advance 模式 focus 首格后整串 type
+    { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }, { urlPattern: 'verify-request' }], dismissOnStall: true, timeout: 30000 },
+    { kind: 'emailOtp', codeTo: 'emailCodeInput', cellPrefix: '', cellMode: 'auto-advance', timeout: 120000 },
+    // 六格满后站点自动校验。Confirm 按钮始终 disabled 是受控组件 state 没刷新，不代表失败。
+    { kind: 'clickIfPresent', to: 'continueButton', optional: true, timeout: 4000 },
+    { kind: 'waitVisible', ready: [{ urlPattern: '/onboarding' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 45000 }
+];
+
 // 「网关分流 + 跨 URL 表单」型（digitalocean 实测）：
 //   /registrations/new 首屏只有一个 TOS checkbox + 三个 SSO 按钮，没有邮箱字段；
 //   必须 ① 关 OneTrust ② 勾 TOS（不勾会报 "Agreeing to the terms is required" 且 URL 不变）
@@ -274,6 +297,13 @@ const EMAIL_GATEWAY_OTP_SIGNUP = [
 // 不声明这些停顿的版本在同一站点会被判定为脚本，直接进 /security/registrations。
 const EMAIL_GATEWAY_TOS_SIGNUP = [
     { kind: 'goto', url: '$signupUrl', settleMs: 2000 },
+    // 首屏必须等表单真的渲染出来再动手。2026-12-08 实测渲染曲线（vn-a02 出口、真实浏览器）：
+    //   1s:0 字符 2s:31 3s:31 4s:31 5s:31 6s:297(TOS 出现) 7s:688(表单完整)
+    // 也就是说 2s 时页面上既没有 TOS 勾选框、也没有 TrustArc 弹层 —— 原来在这里跑的
+    // dismissOverlays 是空转；等 6-7s 弹层「Agree & proceed」压上来时已经没人清它了，
+    // 于是紧接着的 check 点到的是弹层遮罩，TOS 没勾上，提交被 DO 拒（"Agreeing to the
+    // terms is required"），URL 停在 /registrations/new、等不到 Arkose —— 正是 do16 的空白页症状。
+    { kind: 'waitVisible', ready: [{ key: 'agreeCheckbox' }], timeout: 20000 },
     { kind: 'dismissOverlays', timeout: 6000, maxClicks: 2, settleMs: 600 },
     // TOS 是必经勾选，不能标 optional：不勾点了也不会推进，只会报错停在原地
     { kind: 'check', to: 'agreeCheckbox', timeout: 8000 },
@@ -497,9 +527,39 @@ export const TARGETS = Object.freeze({
     }),
     perplexity: def({
         id: 'perplexity', label: 'Perplexity', sku: SKU.AI, tier: 'standard',
+        // 2026-12-08 全链路实测打通（vn-a02 VNPT）：登录/注册合并，新邮箱直接走注册。
+        //   根路径 → 点 Sign In → Radix 弹层 → input[name=email] → 回车 → 6 格验证码 → /onboarding
+        //   POST /api/auth/signin/email?return-otp=true 200；取码 4 次全部成功（"Sign in to Perplexity"）
+        //   到 /onboarding 即为登录态（"WELCOME TO PERPLEXITY"），之后是套餐页，不碰。
+        // 没有独立 signup 页；redirectUrl 里 login-source=floatingSignup 说明它把注册并进了登录。
         signupUrl: 'https://www.perplexity.ai/',
         captcha: 'recaptcha-v2',
-        flow: EMAIL_SIGNUP
+        // UI 语言必须固定英文：locale 会同时改 Accept-Language 和 navigator.language，
+        // 站点据此渲染界面。--countries VN 默认给 vi-VN → 整站越南语（"Đăng nhập"）→ 英文选择器全失配。
+        // 2026-12-08 实测：就是这个差异让探针（写死 en-US）能点到、farm 点不到。
+        forceLocale: 'en-US',
+        selectors: {
+            // Sign In 在侧栏底部。页面上含 "Sign In" 文本的元素不止一个（隐藏弹层里也有），
+            // waitForSelector 只取第一个匹配，不加 :visible 会等不到 —— 所以每个候选都带 :visible，
+            // 再用 Playwright 的文本精确匹配语法（引号裹、无空格）避免子串命中。
+            // Sign In 是 <button>（没有 href），在侧栏底部，稳定后是第 13 个可点元素。
+            // 页面语言随出口走：有时被切成越南语（"Đăng nhập"），所以中英越都留候选。
+            // 关键不是选择器而是时序 —— goto 后必须等 DOM 稳定（perplexity 在 networkidle 后还会再跳一次）。
+            gatewayButton: [
+                'button:visible:text-is("Sign In")',
+                'button:visible:text-is("Đăng nhập")',
+                'button:visible:text-is("登录")',
+                'button:visible:has-text("Sign In")',
+                'button:visible:has-text("Đăng nhập")',
+                'a:visible:has-text("Sign In")',
+            ],
+            emailInput: ['input[name="email"][autocomplete="email"]', 'input[name="email"]'],
+            // 分格码格子无 id/name/autocomplete、maxLength=1，emailOtp 用 cellPrefix:'' 兜底定位
+            emailCodeInput: ['input[maxlength="1"]'],
+            continueButton: ['button:has-text("Confirm")'],
+            successMarker: ['text="WELCOME TO PERPLEXITY"', 'text=/welcome to perplexity/i']
+        },
+        flow: SIGNIN_MODAL_OTP
     }),
 
     // ───────────── 交易所（纯网页、邮箱注册） ─────────────
