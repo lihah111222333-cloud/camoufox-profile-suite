@@ -453,7 +453,13 @@ function rewriteCloudHtmlForProxy(html, proxyPrefix) {
 export function proxyCloudHttpRequest(
     req,
     res,
-    { serverUrl, tlsFingerprintSha256 = '', proxyPrefix = '/cloud-proxy', onCloudSessionCookie = null }
+    {
+        serverUrl,
+        tlsFingerprintSha256 = '',
+        proxyPrefix = '/cloud-proxy',
+        onCloudSessionCookie = null,
+        blockedCookiePairs = null
+    }
 ) {
     let parsedTarget;
     try {
@@ -482,6 +488,23 @@ export function proxyCloudHttpRequest(
     outHeaders['origin'] = parsedTarget.origin;
     if (outHeaders['referer']) {
         outHeaders['referer'] = `${parsedTarget.origin}${upstreamPath}`;
+    }
+    let strippedStaleCookie = false;
+    if (blockedCookiePairs && typeof blockedCookiePairs.has === 'function' && outHeaders['cookie']) {
+        const incomingPair = extractCookiePairFromCookieHeader(String(outHeaders['cookie']));
+        if (incomingPair && blockedCookiePairs.has(incomingPair)) {
+            strippedStaleCookie = true;
+            const remainingCookies = String(outHeaders['cookie'])
+                .split(';')
+                .map((part) => part.trim())
+                .filter((part) => part && !part.startsWith('cfx_cloud_token='))
+                .join('; ');
+            if (remainingCookies) {
+                outHeaders['cookie'] = remainingCookies;
+            } else {
+                delete outHeaders['cookie'];
+            }
+        }
     }
 
     const opts = {
@@ -515,8 +538,8 @@ export function proxyCloudHttpRequest(
             const setCookieCaptured = extractCloudSessionCookieFromHeaders(upstreamRes.headers);
             if (setCookieCaptured !== undefined) {
                 try { onCloudSessionCookie(setCookieCaptured); } catch {}
-            } else if ((upstreamRes.statusCode || 0) >= 200 && (upstreamRes.statusCode || 0) < 400) {
-                const reqCookiePair = extractCookiePairFromCookieHeader(req.headers?.cookie);
+            } else if (!strippedStaleCookie && (upstreamRes.statusCode || 0) >= 200 && (upstreamRes.statusCode || 0) < 400) {
+                const reqCookiePair = extractCookiePairFromCookieHeader(outHeaders['cookie']);
                 if (reqCookiePair) {
                     try { onCloudSessionCookie(reqCookiePair); } catch {}
                 }
@@ -524,6 +547,8 @@ export function proxyCloudHttpRequest(
         }
         if (resHeaders['set-cookie']) {
             resHeaders['set-cookie'] = rewriteSetCookieForLocalLoopback(resHeaders['set-cookie'], proxyPrefix);
+        } else if (strippedStaleCookie) {
+            resHeaders['set-cookie'] = [`cfx_cloud_token=; Path=${proxyPrefix}; HttpOnly; SameSite=Lax; Max-Age=0`];
         }
 
         const contentType = String(resHeaders['content-type'] || '').toLowerCase();

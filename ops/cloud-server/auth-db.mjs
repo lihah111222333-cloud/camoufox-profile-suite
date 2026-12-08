@@ -1240,6 +1240,23 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
         return { revoked: true };
     }
 
+    function removeAllGrantsForProject(projectId, { actor = null, ip = null } = {}) {
+        const cleanProj = String(projectId || '').trim();
+        if (!cleanProj) return { removed: 0 };
+        const res = db.prepare('DELETE FROM project_grants WHERE project_id = ?').run(cleanProj);
+        if ((res?.changes || 0) > 0) {
+            appendAudit({
+                userId: actor?.id,
+                username: actor?.username,
+                ip,
+                action: 'grant.project_purge_deleted',
+                target: cleanProj,
+                detail: { projectId: cleanProj, removedGrants: res.changes }
+            });
+        }
+        return { removed: res?.changes || 0 };
+    }
+
     function setProfileGrant(userId, profileId, perms, { actor = null, ip = null } = {}) {
         const user = getUserById(userId);
         if (!user) throw Object.assign(new Error('用户不存在'), { status: 404 });
@@ -1395,6 +1412,7 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
         deleteUser,
         setProjectGrant,
         removeProjectGrant,
+        removeAllGrantsForProject,
         setProfileGrant,
         removeProfileGrant,
         getUserGrants,

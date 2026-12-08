@@ -2246,11 +2246,20 @@ export interface CloudSyncBatchResult {
 export interface CloudLocalStatus {
   supported: boolean;
   localRunnerReady: boolean;
+  browserDetected?: boolean;
+  browserLabel?: string | null;
   edition?: "admin" | "client";
-  reason?: string;
+  reason?: string | null;
   autoSyncOnClose: boolean;
   machineName?: string;
-  activeSessions: { profileId: string; profileName: string; launchedAt: string; autoSync: boolean }[];
+  activeSessions: {
+    profileId: string;
+    profileName: string;
+    launchedAt: string;
+    autoSync: boolean;
+    leaseLost?: boolean;
+    leaseLostReason?: string | null;
+  }[];
   runningLocalIds?: string[];
   inFlight: { phase: "pulling" | "pushing"; profileId: string; profileName: string; startedAt: number }[];
   pendingQueue: {
@@ -2260,7 +2269,9 @@ export interface CloudLocalStatus {
     attempts: number;
     lastError?: string | null;
     authRequired?: boolean;
+    permanentFailure?: boolean;
   }[];
+  manualSyncableIds?: string[];
   recentSyncs: {
     profileId: string;
     profileName: string;

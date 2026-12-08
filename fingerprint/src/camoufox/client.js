@@ -385,7 +385,25 @@ export function ensureProfileStorage(profileId, profilesDir = getConfiguredProfi
     const location = locateProfile(profileId, profilesDir, true);
     const lease = leaseForStorageUpdate(location);
     try {
-        if (readProfileMetadata(location)) return ensureProfileStorageAt(location);
+        let existingMetadata = null;
+        let missingMetadataFile = false;
+        try {
+            existingMetadata = readProfileMetadata(location);
+        } catch (err) {
+            if (err?.code === 'ENOENT') {
+                missingMetadataFile = true;
+            } else {
+                throw err;
+            }
+        }
+        if (existingMetadata) return ensureProfileStorageAt(location);
+        if (missingMetadataFile) {
+            writeProfileMetadata(
+                getProfileMetadataPath(location.id, location.profilesDir),
+                { ...defaultProfileMetadata(location), _storageGeneration: randomUUID() }
+            );
+            return ensureProfileStorageAt(location);
+        }
         return initializeProfileStorageAt(location, defaultProfileMetadata(location)).storage;
     } finally {
         if (lease) releaseProfileLease(lease);

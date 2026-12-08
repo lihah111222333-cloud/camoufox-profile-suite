@@ -1444,6 +1444,13 @@ export function decodeSyncBinaryFrame(
     const isMetaZstd = Boolean(flags & SYNC_FRAME_FLAG_META_ZSTD);
     const hasArchiveFlag = Boolean(flags & SYNC_FRAME_FLAG_HAS_ARCHIVE);
 
+    if (isMetaZstdDict && !isMetaZstd) {
+        throw Object.assign(
+            new Error('Invalid CFXS sync frame flags: dictionary bit requires Zstd metadata bit'),
+            { code: 'ERR_SYNC_FRAME_FLAGS', status: 400 }
+        );
+    }
+
     let offset = 5;
     let dictSha256 = null;
     if (isMetaZstdDict) {
@@ -1482,7 +1489,7 @@ export function decodeSyncBinaryFrame(
             { code: 'ERR_SYNC_ARCHIVE_TOO_LARGE', status: 413 }
         );
     }
-    if (!hasArchiveFlag && archiveLen !== 0) {
+    if ((!hasArchiveFlag && archiveLen !== 0) || (hasArchiveFlag && archiveLen === 0)) {
         throw Object.assign(
             new Error('CFXS frame archive flag mismatch'),
             { code: 'ERR_SYNC_FRAME_CORRUPT', status: 400 }

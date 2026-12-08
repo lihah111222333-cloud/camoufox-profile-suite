@@ -830,12 +830,13 @@ function decodeAndVerifyArchiveBuffer(bundle, suppliedArchiveBuffer = null) {
     return verifyArchiveBufferIntegrity(archiveBuffer, bundle);
 }
 
-function resolveOrCreateProject(state, bundle, targetProjectId) {
+function resolveOrCreateProject(state, bundle, targetProjectId, { allowCreateProject = true } = {}) {
     if (!Array.isArray(state.projects)) state.projects = [];
 
     if (typeof targetProjectId === 'string' && targetProjectId.trim()) {
         const direct = state.projects.find((p) => p && p.id === targetProjectId.trim());
         if (direct) return direct.id;
+        if (!allowCreateProject) return null;
     }
 
     const incoming = isPlainObject(bundle.project) ? bundle.project : null;
@@ -853,6 +854,7 @@ function resolveOrCreateProject(state, bundle, targetProjectId) {
             const ci = state.projects.find((p) => p && String(p.name || '').trim().toLowerCase() === incomingName.toLowerCase());
             if (ci) return ci.id;
 
+            if (!allowCreateProject) return null;
             const newId = incomingId && !state.projects.some((p) => p && p.id === incomingId)
                 ? incomingId
                 : crypto.randomUUID();
@@ -871,7 +873,7 @@ function resolveOrCreateProject(state, bundle, targetProjectId) {
     return null;
 }
 
-function resolveOrCreateProxy(state, bundleProxy) {
+function resolveOrCreateProxy(state, bundleProxy, { allowCreateProxy = true } = {}) {
     if (!Array.isArray(state.proxies)) state.proxies = [];
     if (!isPlainObject(bundleProxy)) return null;
 
@@ -880,6 +882,7 @@ function resolveOrCreateProxy(state, bundleProxy) {
     const byId = incomingId ? state.proxies.find((px) => px && px.id === incomingId) : null;
 
     if (byId) {
+        if (!allowCreateProxy) return byId.id;
         if (!hasEndpoint || proxyEndpointMatches(byId, bundleProxy)) {
             return byId.id;
         }
@@ -889,6 +892,10 @@ function resolveOrCreateProxy(state, bundleProxy) {
     if (hasEndpoint) {
         const byEndpoint = state.proxies.find((px) => px && proxyEndpointMatches(px, bundleProxy));
         if (byEndpoint) return byEndpoint.id;
+    }
+
+    if (!allowCreateProxy) {
+        throw new ProfileSyncError(400, '同步包引用的代理不存在于服务器代理池中', 'proxy_not_found');
     }
 
     const newId = incomingId && !byId ? incomingId : crypto.randomUUID();
@@ -920,6 +927,79 @@ function resolveOrCreateProxy(state, bundleProxy) {
  * Export a single Camoufox profile (metadata + resolved project/proxy + filtered .tar.zst/.tar.gz data dir)
  * into a portable `camoufox-profile-sync-v1` bundle.
  */
+const EXCLUDED_DIGEST_EXACT_NAMES = new Set(SYNC_EXCLUDED_PATTERNS.filter((p) => !p.includes('/') && !p.includes('*')));
+const EXCLUDED_DIGEST_REL_PREFIXES = SYNC_EXCLUDED_PATTERNS.filter((p) => p.includes('/') && !p.includes('*'));
+
+function isExcludedDigestEntry(relPosix, entryName) {
+    if (EXCLUDED_DIGEST_EXACT_NAMES.has(entryName)) return true;
+    if (entryName.endsWith('.tmp')) return true;
+    for (const pref of EXCLUDED_DIGEST_REL_PREFIXES) {
+        if (relPosix === pref || relPosix.startsWith(`${pref}/`)) return true;
+    }
+    return false;
+}
+
+function hashFileStreamInto(filePath, hash) {
+    return new Promise((resolve, reject) => {
+        const stream = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 });
+        stream.on('data', (chunk) => hash.update(chunk));
+        stream.on('end', resolve);
+        stream.on('error', reject);
+    });
+}
+
+/**
+ * Compute a cross-platform (macOS <-> Linux) deterministic SHA-256 content digest
+ * of all non-excluded files in a profile directory, ignoring tar headers, mtimes, uids/gids, and locks.
+ * Returns '' if the directory is missing, empty, or any file fails to read.
+ */
+export async function computeProfileDirContentDigestAsync(profileDir) {
+    if (!profileDir || !fs.existsSync(profileDir)) return '';
+    const files = [];
+    const walk = async (absDir, relPrefix) => {
+        let entries;
+        try {
+            entries = await fs.promises.readdir(absDir, { withFileTypes: true });
+        } catch {
+            throw new Error('readdir_failed');
+        }
+        entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+        for (const ent of entries) {
+            const relPosix = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+            if (isExcludedDigestEntry(relPosix, ent.name)) continue;
+            const full = path.join(absDir, ent.name);
+            let st;
+            try {
+                st = await fs.promises.lstat(full);
+            } catch {
+                throw new Error('lstat_failed');
+            }
+            if (st.isSymbolicLink()) continue;
+            if (st.isDirectory()) {
+                await walk(full, relPosix);
+            } else if (st.isFile()) {
+                files.push({ relPosix, full, size: st.size });
+            }
+        }
+    };
+    try {
+        await walk(profileDir, '');
+        if (files.length === 0) return '';
+        const h = crypto.createHash('sha256');
+        for (const f of files) {
+            h.update(f.relPosix);
+            h.update('\0');
+            h.update(String(f.size));
+            h.update('\0');
+            await hashFileStreamInto(f.full, h);
+            h.update('\0');
+        }
+        return h.digest('hex');
+    } catch {
+        return '';
+    }
+}
+
 export async function exportProfileSyncBundle({
     state,
     profileId,
@@ -927,7 +1007,8 @@ export async function exportProfileSyncBundle({
     isProfileRunning,
     archiveCodec = DEFAULT_SYNC_ARCHIVE_CODEC,
     includeBase64 = undefined,
-    returnBinaryBuffer = false
+    returnBinaryBuffer = false,
+    clientContentDigest = ''
 } = {}) {
     if (!isPlainObject(state) || !Array.isArray(state.profiles)) {
         throw new ProfileSyncError(404, '未找到指定的浏览器环境', 'profile_not_found');
@@ -969,8 +1050,11 @@ export async function exportProfileSyncBundle({
     let dataArchiveBase64 = null;
     let dataArchiveSha256 = null;
     let dataArchiveBytes = 0;
+    let dataContentDigest = null;
+    let archiveUnchanged = false;
     let archiveBuffer = null;
 
+    const cleanClientDigest = String(clientContentDigest || '').trim().toLowerCase();
     const rawProfileDir = typeof resolveProfileDir === 'function'
         ? await Promise.resolve(resolveProfileDir(profile))
         : null;
@@ -982,32 +1066,41 @@ export async function exportProfileSyncBundle({
             if (st.isSymbolicLink() || !st.isDirectory()) {
                 throw new ProfileSyncError(400, '环境数据目录不是有效的独立目录', 'invalid_profile_dir');
             }
-            const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-sync-export-'));
-            try {
-                try { fs.chmodSync(tmpDir, 0o700); } catch {}
-                const tarExt = normalizedCodec === SYNC_ARCHIVE_CODEC_ZSTD ? 'tar.zst' : 'tar.gz';
-                const tarPath = path.join(tmpDir, `profile-data.${tarExt}`);
-                const packed = await packProfileDirToArchive(profileDir, tarPath, normalizedCodec);
+            const computedDigest = await computeProfileDirContentDigestAsync(profileDir);
+            if (computedDigest) {
+                dataContentDigest = computedDigest;
+            }
+            if (/^[0-9a-f]{64}$/.test(cleanClientDigest) && dataContentDigest && cleanClientDigest === dataContentDigest) {
+                // Content digest matches client's local dir byte-for-byte: skip tar + zstd completely!
+                archiveUnchanged = true;
+            } else {
+                const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-sync-export-'));
+                try {
+                    try { fs.chmodSync(tmpDir, 0o700); } catch {}
+                    const tarExt = normalizedCodec === SYNC_ARCHIVE_CODEC_ZSTD ? 'tar.zst' : 'tar.gz';
+                    const tarPath = path.join(tmpDir, `profile-data.${tarExt}`);
+                    const packed = await packProfileDirToArchive(profileDir, tarPath, normalizedCodec);
 
-                const tarStat = fs.statSync(tarPath);
-                if (tarStat.size > MAX_SYNC_BUNDLE_BYTES) {
-                    throw new ProfileSyncError(
-                        413,
-                        `环境数据包超过 ${Math.round(MAX_SYNC_BUNDLE_BYTES / (1024 * 1024))} MB 上限`,
-                        'bundle_too_large'
-                    );
-                }
+                    const tarStat = fs.statSync(tarPath);
+                    if (tarStat.size > MAX_SYNC_BUNDLE_BYTES) {
+                        throw new ProfileSyncError(
+                            413,
+                            `环境数据包超过 ${Math.round(MAX_SYNC_BUNDLE_BYTES / (1024 * 1024))} MB 上限`,
+                            'bundle_too_large'
+                        );
+                    }
 
-                archiveBuffer = fs.readFileSync(tarPath);
-                dataArchiveCodec = normalizedCodec;
-                dataArchiveRawBytes = packed.rawTarBytes;
-                dataArchiveBytes = archiveBuffer.length;
-                dataArchiveSha256 = crypto.createHash('sha256').update(archiveBuffer).digest('hex');
-                if (shouldIncludeBase64) {
-                    dataArchiveBase64 = archiveBuffer.toString('base64');
+                    archiveBuffer = fs.readFileSync(tarPath);
+                    dataArchiveCodec = normalizedCodec;
+                    dataArchiveRawBytes = packed.rawTarBytes;
+                    dataArchiveBytes = archiveBuffer.length;
+                    dataArchiveSha256 = crypto.createHash('sha256').update(archiveBuffer).digest('hex');
+                    if (shouldIncludeBase64) {
+                        dataArchiveBase64 = archiveBuffer.toString('base64');
+                    }
+                } finally {
+                    fs.rmSync(tmpDir, { recursive: true, force: true });
                 }
-            } finally {
-                fs.rmSync(tmpDir, { recursive: true, force: true });
             }
         }
     }
@@ -1018,6 +1111,8 @@ export async function exportProfileSyncBundle({
         profile: portableProfile,
         project: resolvedProject,
         proxy: resolvedProxy,
+        dataContentDigest,
+        archiveUnchanged,
         dataArchiveCodec,
         dataArchiveRawBytes,
         dataArchiveBase64,
@@ -1050,7 +1145,10 @@ export async function importProfileSyncBundle({
     resolveProfileDir,
     isProfileRunning,
     mode = 'upsert',
-    targetProjectId = null
+    targetProjectId = null,
+    allowCreateProject = true,
+    allowCreateProxy = true,
+    dataOnly = false
 } = {}) {
     if (!isPlainObject(state)) {
         throw new ProfileSyncError(400, '无效的状态对象', 'invalid_state');
@@ -1059,7 +1157,7 @@ export async function importProfileSyncBundle({
     if (!Array.isArray(state.projects)) state.projects = [];
     if (!Array.isArray(state.proxies)) state.proxies = [];
 
-    if (mode !== 'upsert' && mode !== 'clone') {
+    if (mode !== 'upsert' && mode !== 'clone' && mode !== 'create' && mode !== 'update') {
         throw new ProfileSyncError(400, `不支持的导入模式: ${String(mode)}`, 'invalid_sync_mode');
     }
     if (!isPlainObject(bundle) || bundle.format !== PROFILE_SYNC_FORMAT) {
@@ -1094,9 +1192,15 @@ export async function importProfileSyncBundle({
         }
     }
 
-    const existingProfile = mode === 'upsert'
-        ? (state.profiles.find((p) => p && p.id === targetId) || null)
-        : null;
+    const existingProfile = mode === 'clone'
+        ? null
+        : (state.profiles.find((p) => p && p.id === targetId) || null);
+    if (mode === 'update' && !existingProfile) {
+        throw new ProfileSyncError(404, '目标环境已不存在，拒绝重建已删除环境', 'profile_not_found');
+    }
+    if (mode === 'create' && existingProfile) {
+        throw new ProfileSyncError(409, '目标环境 ID 已存在，拒绝覆盖', 'profile_already_exists');
+    }
 
     const nowIso = new Date().toISOString();
     const rawName = String(bundle.profile.name ?? '').trim();
@@ -1204,13 +1308,26 @@ export async function importProfileSyncBundle({
         const prevExistingSnapshot = existingProfile ? structuredClone(existingProfile) : null;
 
         try {
-            const resolvedProjectId = resolveOrCreateProject(state, bundle, targetProjectId);
-            const resolvedProxyId = resolveOrCreateProxy(state, bundle.proxy);
+            // Re-verify live target existence right before commit to prevent TOCTOU across async tar extraction
+            const liveExisting = mode === 'clone'
+                ? null
+                : (state.profiles.find((p) => p && p.id === targetId) || null);
+            if (mode === 'update' && !liveExisting) {
+                throw new ProfileSyncError(404, '目标环境在同步期间已被删除，拒绝重新插入', 'profile_not_found');
+            }
+            if (mode === 'create' && liveExisting) {
+                throw new ProfileSyncError(409, '目标环境 ID 在同步期间已被占用，拒绝覆盖', 'profile_already_exists');
+            }
+            const preserveLiveMetadata = Boolean(dataOnly && liveExisting && mode !== 'clone');
+            if (!preserveLiveMetadata) {
+                const resolvedProjectId = resolveOrCreateProject(state, bundle, targetProjectId, { allowCreateProject });
+                const resolvedProxyId = resolveOrCreateProxy(state, bundle.proxy, { allowCreateProxy });
 
-            provisionalProfile.project_id = resolvedProjectId;
-            provisionalProfile.proxy_id = resolvedProxyId;
-            if (bundle.profile.allow_no_proxy === undefined) {
-                provisionalProfile.allow_no_proxy = existingProfile?.allow_no_proxy ?? !resolvedProxyId;
+                provisionalProfile.project_id = resolvedProjectId;
+                provisionalProfile.proxy_id = resolvedProxyId;
+                if (bundle.profile.allow_no_proxy === undefined) {
+                    provisionalProfile.allow_no_proxy = existingProfile?.allow_no_proxy ?? !resolvedProxyId;
+                }
             }
 
             // Perform atomic directory swap with backup/rollback
@@ -1231,11 +1348,18 @@ export async function importProfileSyncBundle({
             }
 
             let action;
+            let committedProfile = provisionalProfile;
             if (mode === 'clone') {
                 state.profiles.unshift(provisionalProfile);
                 action = 'cloned';
-            } else if (existingProfile) {
-                Object.assign(existingProfile, provisionalProfile);
+            } else if (preserveLiveMetadata) {
+                // Local browser session close: keep server-authoritative proxy/project/name/fingerprint untouched!
+                liveExisting.updated_at = nowIso;
+                committedProfile = liveExisting;
+                action = 'updated';
+            } else if (liveExisting) {
+                Object.assign(liveExisting, provisionalProfile);
+                committedProfile = liveExisting;
                 action = 'updated';
             } else {
                 state.profiles.unshift(provisionalProfile);
@@ -1259,10 +1383,10 @@ export async function importProfileSyncBundle({
             return {
                 ok: true,
                 action,
-                profileId: provisionalProfile.id,
-                profileName: provisionalProfile.name,
-                proxyId: provisionalProfile.proxy_id,
-                projectId: provisionalProfile.project_id,
+                profileId: committedProfile.id,
+                profileName: committedProfile.name,
+                proxyId: committedProfile.proxy_id,
+                projectId: committedProfile.project_id,
                 codec: detectedCodec,
                 rawBytes,
                 dataBytes

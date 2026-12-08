@@ -1503,7 +1503,11 @@ export function getInternalAppWrapperRoot(profileId, fallbackDir) {
             : (typeof process.getuid === 'function' ? process.getuid() : 'user');
         // Place per-UID directory directly under sticky /Users/Shared (1777) so no other local UID
         // can pre-create, rename, or symlink-swap the parent directory.
-        const userAppsDir = `/Users/Shared/CamoufoxStudio-${uid}`;
+        // Namespace by edition so Admin Studio and Cloud Client can run side-by-side without clobbering wrappers.
+        const cacheNamespace = String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client'
+            ? 'CamoufoxCloudClient'
+            : 'CamoufoxStudio';
+        const userAppsDir = `/Users/Shared/${cacheNamespace}-${uid}`;
         try {
             ensurePrivateDirectory(userAppsDir, { requireOwner: true });
             const st = fs.lstatSync(userAppsDir, { throwIfNoEntry: false });
@@ -1542,7 +1546,10 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile)
     const acct = String(profile?.account_email || profile?.name || profile?.id || '').trim();
     const displayLabel = rawSerial ? `#${serial} ${acct}` : acct;
     const safeId = String(profile?.id || 'profile').replace(/[^a-zA-Z0-9.-]/g, '-').slice(0, 48);
-    const bundleId = `com.camoufox.studio.profile.${safeId}`;
+    const isClientEdition = String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client';
+    const bundleId = isClientEdition
+        ? `com.camoufox.cloud-client.profile.${safeId}`
+        : `com.camoufox.studio.profile.${safeId}`;
 
     // Clean up any legacy Browser-*.app inside runtimeRoot (`~/Library/Caches/...`)
     try {

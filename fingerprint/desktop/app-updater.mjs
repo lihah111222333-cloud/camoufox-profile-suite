@@ -1155,6 +1155,27 @@ export function createDesktopAppUpdater({
                         throw new Error('更新 DMG 中未找到 .app 应用包');
                     }
                     const mountedApp = path.join(mountedPoint, appEntry);
+                    // Verify CFBundleIdentifier matches the current edition so a mis-published DMG can never cross-replace Admin/Client
+                    const expectedBundleId = cleanEdition === 'client' ? 'dev.camoufox.cloud-client' : 'dev.camoufox.studio';
+                    const mountedInfoPlist = path.join(mountedApp, 'Contents', 'Info.plist');
+                    if (fs.existsSync(mountedInfoPlist)) {
+                        let actualBundleId = '';
+                        try {
+                            const { stdout: plistIdOut } = await execFileAsync('/usr/bin/plutil', [
+                                '-extract', 'CFBundleIdentifier', 'raw', '-o', '-', mountedInfoPlist
+                            ]);
+                            actualBundleId = String(plistIdOut || '').trim();
+                        } catch {
+                            try {
+                                const rawPlist = fs.readFileSync(mountedInfoPlist, 'utf8');
+                                const m = rawPlist.match(/<key>CFBundleIdentifier<\/key>\s*<string>([^<]+)<\/string>/);
+                                actualBundleId = m ? String(m[1]).trim() : '';
+                            } catch {}
+                        }
+                        if (actualBundleId && actualBundleId !== expectedBundleId) {
+                            throw new Error(`更新包版本通道不匹配（期望 ${expectedBundleId}，实际 ${actualBundleId}），已中止安装。`);
+                        }
+                    }
                     // Verify code signature of the mounted app before swapping
                     await execFileAsync('/usr/bin/codesign', ['--verify', '--deep', '--strict', mountedApp]);
 

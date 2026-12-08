@@ -801,6 +801,19 @@ function parsePsOutputToProfileMap(out) {
             customDataDirs.set(entry.browserDataDir, id);
         }
     }
+    const cacheNamespace = String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client'
+        ? 'CamoufoxCloudClient'
+        : 'CamoufoxStudio';
+    const expectedProfilesDir = (() => {
+        try {
+            return path.resolve(getDefaultProfilesDirectory());
+        } catch {
+            return '';
+        }
+    })();
+    const expectedCacheProfilesPrefix = process.platform === 'darwin'
+        ? path.join(os.homedir(), 'Library', 'Caches', cacheNamespace, 'profiles') + '/'
+        : '';
     for (const line of String(out || '').split(/\r?\n/)) {
         const m = line.match(/^\s*(\d+)\s+(.*)$/);
         if (!m) continue;
@@ -809,10 +822,18 @@ function parsePsOutputToProfileMap(out) {
         if (/plugin-container|gpu-helper|crashhelper|media-plugin-helper|--type=/i.test(args)) {
             continue;
         }
-        const pm = args.match(/(?:--?profile\s+|--user-data-dir=)[^\s"']*\/profiles\/([^/\s"']+)\/browser-data/);
-        if (pm && pm[1]) {
-            map.set(pm[1], pid);
-            continue;
+        const pm = args.match(/(?:--?profile\s+|--user-data-dir=)([^\s"']+\/profiles\/([^/\s"']+)\/browser-data)/);
+        if (pm && pm[1] && pm[2]) {
+            const matchedDir = pm[1];
+            const belongsToThisEdition = process.platform === 'darwin'
+                ? (matchedDir.includes('/Library/Caches/')
+                    ? (matchedDir.startsWith(expectedCacheProfilesPrefix) || matchedDir.includes(`/${cacheNamespace}/profiles/`))
+                    : (!expectedProfilesDir || matchedDir.startsWith(`${expectedProfilesDir}/`)))
+                : (!expectedProfilesDir || matchedDir.startsWith(`${expectedProfilesDir}/`));
+            if (belongsToThisEdition) {
+                map.set(pm[2], pid);
+                continue;
+            }
         }
         for (const [dataDir, profId] of customDataDirs.entries()) {
             if (args.includes(dataDir)) {
@@ -7263,6 +7284,24 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     });
                     p.on('close', () => {
                         scheduleLiveSessionTabSave(true);
+                        // On macOS, clicking the red window-close button closes all pages while leaving
+                        // the Firefox process alive windowless in the Dock. For tracked cloud-local sessions,
+                        // cleanly exit the context once all pages are closed so auto-sync triggers reliably.
+                        if (
+                            process.platform === 'darwin' &&
+                            !session.closing &&
+                            _localCloudSync?.isTrackedSession?.(profile.id)
+                        ) {
+                            setTimeout(() => {
+                                try {
+                                    if (session.closing || !session.pwContext) return;
+                                    const remainingPages = session.pwContext.pages();
+                                    if (Array.isArray(remainingPages) && remainingPages.length === 0) {
+                                        void session.closeAsync();
+                                    }
+                                } catch {}
+                            }, 450).unref?.();
+                        }
                     });
                 };
                 pwContext.on('page', (newTab) => {
@@ -8584,6 +8623,7 @@ function serializeProfile(state, p, activeSet) {
         fp_seed: Number(p.fp_seed) || seedFromId(p.id),
         proxy: proxySummaryOf(proxy),
         proxy_id: proxy ? proxy.id : null,
+        network: p.network ?? null,
         allow_no_proxy: p.allow_no_proxy ?? true,
         timezone: p.timezone ?? null,
         languages: p.languages ?? null,
@@ -8920,6 +8960,11 @@ function proxyEndpointMatches(a, b) {
 
 async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     if (!parsedProxy || !parsedProxy.host || !parsedProxy.port || parsedProxy.kind === 'wireguard') {
+        return null;
+    }
+    const tcpTimeoutMs = Math.min(3500, Math.max(1500, Math.floor(Number(timeoutSec || 8) * 500)));
+    const tcpCheck = await tcpProbe(parsedProxy.host, Number(parsedProxy.port), tcpTimeoutMs);
+    if (!tcpCheck.ok) {
         return null;
     }
     const endpoints = [
@@ -11261,7 +11306,35 @@ const ALLOWED_UI_PREF_KEYS = new Set([
     'server_update_dismissed'
 ]);
 
+const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
+    'shell_state',
+    'check_update',
+    'install_update',
+    'update_progress',
+    'telemetry_report',
+    'get_ui_prefs',
+    'set_ui_prefs',
+    'cloud_get_config',
+    'cloud_save_config',
+    'cloud_probe',
+    'cloud_knock',
+    'cloud_local_status',
+    'cloud_local_set_prefs',
+    'cloud_local_launch',
+    'cloud_local_stop',
+    'cloud_local_sync_now',
+    'cloud_local_retry_pending',
+    'cloud_local_release_lease',
+    'translate_profile_page',
+    'profile.verifyAccount'
+]);
+
+const staleCloudProxyCookies = new Set();
+
 async function handleRpc(method, params = {}) {
+    if (IS_CLIENT_EDITION && !CLIENT_EDITION_ALLOWED_RPC_METHODS.has(method)) {
+        throw new RpcError(403, `客户端版本不支持管理员本地 RPC: ${method}`, 'client_edition_rpc_forbidden');
+    }
     const state = loadState();
     if (!cachedCanonicalStateDir) cachedCanonicalStateDir = ensureStateDirectory();
     if (!cachedCanonicalProfilesDir) cachedCanonicalProfilesDir = getDefaultProfilesDirectory();
@@ -11699,13 +11772,14 @@ async function handleRpc(method, params = {}) {
             const safePurgedId = String(purged.id || '').trim();
             if (safePurgedId && safePurgedId !== '.' && !safePurgedId.includes('/') && !safePurgedId.includes('\\') && !safePurgedId.includes('..')) {
                 const cleanupDirs = [];
+                const cacheNamespace = IS_CLIENT_EDITION ? 'CamoufoxCloudClient' : 'CamoufoxStudio';
                 if (process.platform === 'darwin') {
-                    cleanupDirs.push(path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio', 'profiles', safePurgedId));
-                    cleanupDirs.push(path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio', 'netd-runtime', safePurgedId));
+                    cleanupDirs.push(path.join(os.homedir(), 'Library', 'Caches', cacheNamespace, 'profiles', safePurgedId));
+                    cleanupDirs.push(path.join(os.homedir(), 'Library', 'Caches', cacheNamespace, 'netd-runtime', safePurgedId));
                     try {
                         const uid = typeof process.getuid === 'function' ? process.getuid() : null;
                         if (uid !== null) {
-                            cleanupDirs.push(path.join(`/Users/Shared/CamoufoxStudio-${uid}`, safePurgedId));
+                            cleanupDirs.push(path.join(`/Users/Shared/${cacheNamespace}-${uid}`, safePurgedId));
                         }
                     } catch {}
                 } else {
@@ -13558,6 +13632,13 @@ if res.returncode != 0:
                 ...prev,
                 ...(params?.config && typeof params.config === 'object' ? params.config : params)
             });
+            if (prev.serverUrl && next.serverUrl && prev.serverUrl !== next.serverUrl) {
+                const prevCookie = getCloudSyncSessionCookie(prev.serverUrl);
+                if (prevCookie) {
+                    staleCloudProxyCookies.add(prevCookie);
+                    setCloudSyncSessionCookie(prev.serverUrl, '');
+                }
+            }
             state.cloudConfig = next;
             saveState(state);
             const parsed = decodeKnockToken(next.knockToken);
@@ -13630,7 +13711,8 @@ if res.returncode != 0:
                 profileId: params?.profileId,
                 resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: true }),
                 isProfileRunning: isProfileRunningForSync,
-                ...(params?.archiveCodec ? { archiveCodec: params.archiveCodec } : {})
+                ...(params?.archiveCodec ? { archiveCodec: params.archiveCodec } : {}),
+                ...(params?.clientContentDigest ? { clientContentDigest: params.clientContentDigest } : {})
             });
         }
 
@@ -13642,7 +13724,10 @@ if res.returncode != 0:
                 resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: false }),
                 isProfileRunning: isProfileRunningForSync,
                 mode: params?.mode || 'upsert',
-                targetProjectId: params?.targetProjectId ?? null
+                targetProjectId: params?.targetProjectId ?? null,
+                allowCreateProject: params?.allowCreateProject !== false,
+                allowCreateProxy: params?.allowCreateProxy !== false,
+                dataOnly: Boolean(params?.dataOnly)
             });
         }
 
@@ -13657,13 +13742,19 @@ if res.returncode != 0:
                     activeSessions: [],
                     inFlight: [],
                     pendingQueue: [],
+                    manualSyncableIds: [],
                     recentSyncs: []
                 };
             }
             const status = getLocalCloudSyncManager().getStatus();
+            const detectedLocalBrowser = detectLocalBrowser({ allowStockFallback: false });
+            const localRunnerReady = Boolean(detectedLocalBrowser);
             return {
                 ...status,
-                localRunnerReady: true,
+                localRunnerReady,
+                browserDetected: localRunnerReady,
+                browserLabel: detectedLocalBrowser?.label || null,
+                reason: localRunnerReady ? null : 'browser_not_installed',
                 edition: EFFECTIVE_EDITION,
                 runningLocalIds: [...activeLocalProcesses.keys()]
             };
@@ -13708,17 +13799,49 @@ if res.returncode != 0:
             const refreshedState = loadState();
             const p = (refreshedState.profiles || []).find((x) => x && x.id === profileId);
             if (!p) {
-                await manager.releaseCloudLease(profileId).catch(() => {});
+                await manager.releaseCloudLease(profileId, {
+                    leaseToken: pullResult.leaseToken,
+                    serverUrl: pullResult.serverUrl
+                }).catch(() => {});
                 throw new RpcError(404, '环境拉取后未在本地找到，请重试。', 'profile_not_found');
             }
             const preset = findPreset(p.persona_id);
             const linkedProxy = p.proxy_id ? refreshedState.proxies.find((px) => px.id === p.proxy_id) : null;
             if (!linkedProxy && p.allow_no_proxy === false && !params?.force) {
-                await manager.releaseCloudLease(profileId).catch(() => {});
+                await manager.releaseCloudLease(profileId, {
+                    leaseToken: pullResult.leaseToken,
+                    serverUrl: pullResult.serverUrl
+                }).catch(() => {});
                 throw new RpcError(409, `环境「${p.name || p.id}」未绑定有效代理，拒绝直连启动。`, 'err.noProxy');
             }
             try {
-                if (linkedProxy) {
+                if (linkedProxy && linkedProxy.kind !== 'wireguard' && linkedProxy.host && linkedProxy.port) {
+                    const localTcpCheck = await tcpProbe(linkedProxy.host, Number(linkedProxy.port), 3500);
+                    if (!localTcpCheck.ok) {
+                        const proxyEndpoint = `${linkedProxy.kind || 'socks5'}://${linkedProxy.host}:${linkedProxy.port}`;
+                        const errDetail = localTcpCheck.error || localTcpCheck.code || '连接超时';
+                        try {
+                            getAdminTelemetry().capture({
+                                level: 'warn',
+                                category: 'proxy-unreachable',
+                                message: `Local client cannot reach bound proxy ${proxyEndpoint} (${errDetail}, ${localTcpCheck.ms}ms)`,
+                                context: {
+                                    profileId: p.id,
+                                    profileName: p.name || p.id,
+                                    proxyId: linkedProxy.id,
+                                    proxyEndpoint,
+                                    error: errDetail,
+                                    code: localTcpCheck.code || null,
+                                    ms: localTcpCheck.ms
+                                }
+                            });
+                        } catch {}
+                        throw new RpcError(
+                            502,
+                            `本机无法直连环境绑定的代理 ${linkedProxy.host}:${linkedProxy.port}（${errDetail}），继续打开将导致浏览器无网络。请检查本机网络/VPN、在控制台更换可用代理，或改用「☁️ 云端打开」走服务器出口。`,
+                            'proxy_unreachable_local'
+                        );
+                    }
                     await ensureProxyExitGeoBeforeLaunch(linkedProxy, refreshedState);
                 }
                 const projectObj = p.project_id ? refreshedState.projects.find((x) => x.id === p.project_id) : null;
@@ -13741,7 +13864,11 @@ if res.returncode != 0:
                 saveState(refreshedState);
                 manager.markSessionLaunched(p.id, {
                     profileName: p.name || pullResult.profileName || p.id,
-                    autoSync: params?.autoSync !== false
+                    autoSync: params?.autoSync !== false,
+                    serverUrl: pullResult.serverUrl,
+                    accountUser: pullResult.accountUser || '',
+                    leaseToken: pullResult.leaseToken || '',
+                    baseArchiveSha256: pullResult.baseArchiveSha256 || ''
                 });
                 return {
                     ok: true,
@@ -13752,7 +13879,10 @@ if res.returncode != 0:
                     pull: pullResult
                 };
             } catch (launchErr) {
-                await manager.releaseCloudLease(profileId).catch(() => {});
+                await manager.releaseCloudLease(profileId, {
+                    leaseToken: pullResult.leaseToken,
+                    serverUrl: pullResult.serverUrl
+                }).catch(() => {});
                 throw launchErr;
             }
         }
@@ -13779,7 +13909,8 @@ if res.returncode != 0:
             }
             const shouldSync = params?.sync !== false;
             const syncResult = await manager.handleProfileSessionEnded(profileId, {
-                skipAutoSync: !shouldSync
+                skipAutoSync: !shouldSync,
+                forceSync: shouldSync
             });
             return {
                 ok: true,
@@ -13798,7 +13929,8 @@ if res.returncode != 0:
             if (profileId) {
                 const res = await manager.pushProfileToCloud(profileId, {
                     auto: false,
-                    forcePush: params?.force !== false
+                    forcePush: params?.force !== false,
+                    forceOverwrite: Boolean(params?.forceOverwrite)
                 });
                 return { ok: true, result: res };
             }
@@ -14710,10 +14842,14 @@ const server = http.createServer(async (req, res) => {
             serverUrl: cloudCfg.serverUrl,
             tlsFingerprintSha256: cloudCfg.tlsFingerprintSha256,
             proxyPrefix: '/cloud-proxy',
+            blockedCookiePairs: staleCloudProxyCookies,
             onCloudSessionCookie: (cookiePair) => {
+                if (cookiePair) {
+                    staleCloudProxyCookies.delete(cookiePair);
+                }
                 setCloudSyncSessionCookie(cloudCfg.serverUrl, cookiePair);
-                if (cookiePair && _localCloudSync) {
-                    _localCloudSync.notifyAuthCookieUpdated(cloudCfg.serverUrl);
+                if (_localCloudSync) {
+                    _localCloudSync.notifyAuthCookieUpdated(cloudCfg.serverUrl, cookiePair);
                 }
             }
         });
@@ -14721,6 +14857,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (reqUrl.pathname.startsWith('/api/v1/')) {
+        if (IS_CLIENT_EDITION) {
+            sendJson(res, 403, { ok: false, status: 403, error: 'Client edition does not expose local admin REST API.' });
+            return;
+        }
         if (STUDIO_INTERNAL_TOKEN && !verifyInternalTokenHeader(req, STUDIO_INTERNAL_TOKEN)) {
             sendJson(res, 401, { ok: false, status: 401, error: 'Invalid or missing internal studio token.' });
             return;
@@ -14933,16 +15073,32 @@ const closeAllBridgeResources = async () => {
     }
     try { server.close(); } catch {}
     try { server.closeAllConnections?.(); } catch {}
+    if (_localCloudSync) {
+        // Persist write-ahead pending entries BEFORE killing browsers so SIGKILL/crash never drops local edits
+        try { _localCloudSync.persistActiveSessionsForShutdown(); } catch {}
+    }
     try { flushPendingStateSync(); } catch {}
     const entries = [...activeLocalProcesses.values()];
     await Promise.allSettled(
         entries.map(async (entry) => {
             try { entry?.flushLiveSessionTabsNow?.(); } catch {}
+            const waitForChildExit = async (child) => {
+                if (!child || child.exitCode !== null || child.signalCode !== null) return;
+                await new Promise((resolve) => {
+                    const timer = setTimeout(resolve, 1500);
+                    timer.unref?.();
+                    child.once('exit', () => {
+                        clearTimeout(timer);
+                        resolve();
+                    });
+                });
+            };
             if (typeof entry?.closeAsync === 'function') {
                 if (entry?.child && !entry.child.killed) {
                     try { entry.child.kill('SIGTERM'); } catch {}
                 }
                 try { await entry.closeAsync(); } catch {}
+                await waitForChildExit(entry?.child);
                 return;
             }
             try { entry?.hud?.close?.(); } catch {}
@@ -14952,6 +15108,7 @@ const closeAllBridgeResources = async () => {
             if (entry?.child && !entry.child.killed) {
                 try { entry.child.kill('SIGTERM'); } catch {}
             }
+            await waitForChildExit(entry?.child);
             if (entry?.trafficRecorder) {
                 try {
                     await entry.trafficRecorder.stop({ nativeLogsClosed: false });

@@ -230,6 +230,10 @@ async function main() {
         console.error('Must specify either --pack-patch or --file <path>');
         process.exit(1);
     }
+    if (opts.file && opts.edition === 'both') {
+        console.error('Refusing to upload a single --file to both admin and client editions. Specify --edition admin or --edition client explicitly.');
+        process.exit(1);
+    }
 
     const origin = new URL(opts.server).origin;
     const loginRes = await requestJson(`${opts.server}/api/auth/login`, {
@@ -250,7 +254,7 @@ async function main() {
         let tmpRoot = '';
         try {
             let filePath = opts.file;
-            let filename = filePath ? path.basename(filePath) : '';
+            let filename = filePath ? path.basename(filePath).replace(/\s+/g, '-') : '';
             let sha256 = '';
             let kind = '';
             if (opts.packPatch) {

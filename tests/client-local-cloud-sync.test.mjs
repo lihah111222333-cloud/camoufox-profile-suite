@@ -13,7 +13,14 @@ import {
     importProfileSyncBundle
 } from '../fingerprint/desktop/profile-sync.mjs';
 import { createLocalCloudSyncManager } from '../fingerprint/desktop/local-cloud-sync.mjs';
-import { createZstdDuplexManager } from '../fingerprint/shared/zstd-duplex-dict.mjs';
+import { ensureProfileStorage } from '../fingerprint/src/camoufox/client.js';
+import {
+    createZstdDuplexManager,
+    decodeSyncBinaryFrame,
+    encodeSyncBinaryFrame,
+    SYNC_FRAME_CONTENT_TYPE,
+    SYNC_FRAME_MAGIC
+} from '../fingerprint/shared/zstd-duplex-dict.mjs';
 
 function makeMockStreamManager(activeSessions = new Map()) {
     return {
@@ -81,7 +88,7 @@ async function createTestCloudStack(tmpDir) {
                 overrides: {},
                 start_urls: ['https://accounts.google.com'],
                 blocklists: [],
-                network: null,
+                network: { engine: 'xfrpc-netd', dnsMode: 'doh' },
                 created_at: '2026-12-08T10:00:00.000Z',
                 updated_at: '2026-12-08T10:00:00.000Z'
             }
@@ -121,7 +128,8 @@ async function createTestCloudStack(tmpDir) {
                     profileId: params.profileId,
                     resolveProfileDir: resolveServerProfileDir,
                     isProfileRunning: (id) => activeStreams.has(id),
-                    archiveCodec: 'tar.zst'
+                    archiveCodec: 'tar.zst',
+                    ...(params.clientContentDigest ? { clientContentDigest: params.clientContentDigest } : {})
                 });
             }
             if (method === 'import_profile_sync_bundle') {
@@ -132,8 +140,18 @@ async function createTestCloudStack(tmpDir) {
                     resolveProfileDir: resolveServerProfileDir,
                     isProfileRunning: (id) => activeStreams.has(id),
                     mode: params.mode || 'upsert',
-                    targetProjectId: params.targetProjectId ?? null
+                    targetProjectId: params.targetProjectId ?? null,
+                    allowCreateProject: params.allowCreateProject !== false,
+                    allowCreateProxy: params.allowCreateProxy !== false,
+                    dataOnly: Boolean(params.dataOnly)
                 });
+            }
+            if (method === 'delete_project') {
+                serverState.projects = serverState.projects.filter((pr) => pr.id !== params.id);
+                for (const p of serverState.profiles) {
+                    if (p.project_id === params.id) p.project_id = null;
+                }
+                return { ok: true };
             }
             throw new Error(`Unhandled mock RPC: ${method}`);
         }
@@ -292,7 +310,13 @@ test('sub-account local pull -> browser edit -> auto Zstd compressed push preser
         assert.equal(conflictCloudLaunch.status, 409);
 
         // 4. Simulate local browser launch, zero changes, and close -> should skip upload & release lease!
-        mgr.markSessionLaunched('prof-reg-01', { profileName: '注册环境01', autoSync: true });
+        mgr.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pull1.leaseToken,
+            baseArchiveSha256: pull1.baseArchiveSha256,
+            accountUser: pull1.accountUser
+        });
         const closeUnchanged = await mgr.handleProfileSessionEnded('prof-reg-01');
         assert.equal(closeUnchanged.ok, true);
         assert.equal(closeUnchanged.unchanged, true);
@@ -311,7 +335,13 @@ test('sub-account local pull -> browser edit -> auto Zstd compressed push preser
         assert.equal(pull2.compressedBytes, 0);
 
         // 6. Simulate local Gmail registration writing new cookies + localStorage + attempting metadata tamper
-        mgr.markSessionLaunched('prof-reg-01', { profileName: '注册环境01', autoSync: true });
+        mgr.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pull2.leaseToken,
+            baseArchiveSha256: pull2.baseArchiveSha256,
+            accountUser: pull2.accountUser
+        });
         fs.writeFileSync(localCookiePath, 'REGISTERED-GMAIL-SESSION-SID=XYZ987654321;'.repeat(300));
         fs.writeFileSync(
             path.join(clientProfilesRoot, 'prof-reg-01', 'storage', 'gmail-account.json'),
@@ -338,17 +368,24 @@ test('sub-account local pull -> browser edit -> auto Zstd compressed push preser
         assert.ok(serverCookieText.startsWith('REGISTERED-GMAIL-SESSION-SID=XYZ987654321;'));
         assert.ok(fs.existsSync(path.join(stack.serverProfilesRoot, 'prof-reg-01', 'storage', 'gmail-account.json')));
 
-        // Verify server protected metadata & secrets were NOT wiped or overwritten by non-admin!
+        // Verify server protected metadata, network config & secrets were NOT wiped or overwritten by non-admin!
         const serverProf = stack.serverState.profiles.find((p) => p.id === 'prof-reg-01');
         assert.equal(serverProf.name, '注册环境01');
         assert.equal(serverProf.fp_seed, 1234567);
         assert.equal(serverProf.account_password, 'ServerSecretPassword!99');
         assert.equal(serverProf.account_totp, 'JBSWY3DPEHPK3PXP');
         assert.equal(serverProf.proxy_id, 'px-us-1');
+        assert.deepEqual(serverProf.network, { engine: 'xfrpc-netd', dnsMode: 'doh' });
 
         // 7. Verify auth expiration queues pending sync on disk and auto-flushes after re-login
-        await mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
-        mgr.markSessionLaunched('prof-reg-01', { profileName: '注册环境01', autoSync: true });
+        const pull3 = await mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        mgr.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pull3.leaseToken,
+            baseArchiveSha256: pull3.baseArchiveSha256,
+            accountUser: pull3.accountUser
+        });
         fs.writeFileSync(localCookiePath, 'POST-EXPIRE-SESSION-COOKIE='.repeat(250));
         currentCookie = ''; // simulate expired session
 
@@ -364,6 +401,11 @@ test('sub-account local pull -> browser edit -> auto Zstd compressed push preser
         currentCookie = op1.cookie;
         const mgrReloaded = buildManager();
         assert.equal(mgrReloaded.getStatus().pendingQueue.length, 1);
+        // Pulling while local edits are pending MUST fail with 409 pending_local_changes instead of clobbering edits!
+        await assert.rejects(
+            () => mgrReloaded.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' }),
+            (err) => err?.status === 409 && err?.code === 'pending_local_changes'
+        );
         const retryRes = await mgrReloaded.retryPendingQueue();
         assert.equal(retryRes.ok, true);
         assert.equal(retryRes.remaining, 0);
@@ -375,6 +417,360 @@ test('sub-account local pull -> browser edit -> auto Zstd compressed push preser
         );
         assert.ok(serverCookieAfterRetry.startsWith('POST-EXPIRE-SESSION-COOKIE='));
         mgrReloaded.dispose();
+    } finally {
+        await stack.gw.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('sync security hardening: CFXS frame validation, RBAC secret/proxy guards, lease fencing, crash journal, lock refusal & project/kick cleanup', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-client-sync-hardening-'));
+    const stack = await createTestCloudStack(tmpDir);
+
+    try {
+        // 1. Reject invalid CFXS binary frame flag combinations
+        const badDictFlagsBuf = Buffer.alloc(15);
+        SYNC_FRAME_MAGIC.copy(badDictFlagsBuf, 0);
+        badDictFlagsBuf.writeUInt8(0x02, 4); // META_ZSTD_DICT without META_ZSTD
+        badDictFlagsBuf.writeUInt32LE(2, 5);
+        Buffer.from('{}').copy(badDictFlagsBuf, 9);
+        badDictFlagsBuf.writeUInt32LE(0, 11);
+        assert.throws(
+            () => decodeSyncBinaryFrame(badDictFlagsBuf),
+            /dictionary bit requires Zstd metadata bit/i
+        );
+
+        const badArchiveLenBuf = Buffer.alloc(15);
+        SYNC_FRAME_MAGIC.copy(badArchiveLenBuf, 0);
+        badArchiveLenBuf.writeUInt8(0x04, 4); // HAS_ARCHIVE with archiveLen=0
+        badArchiveLenBuf.writeUInt32LE(2, 5);
+        Buffer.from('{}').copy(badArchiveLenBuf, 9);
+        badArchiveLenBuf.writeUInt32LE(0, 11);
+        assert.throws(
+            () => decodeSyncBinaryFrame(badArchiveLenBuf),
+            /archive flag mismatch/i
+        );
+
+        // 2. Non-admin with reveal_secrets + launch (NO edit_profile) cannot overwrite secrets,
+        //    and non-admin with create_profile cannot inject arbitrary private proxy via sync push
+        const opReveal = await stack.createSubUser('op_reveal', 'OpReveal!123', ['view', 'launch', 'reveal_secrets', 'create_profile']);
+
+        const pullRes = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/sync/pull-profile',
+            method: 'POST',
+            cookie: opReveal.cookie,
+            body: { profileId: 'prof-reg-01', machineName: 'Device-A' }
+        });
+        assert.equal(pullRes.status, 200);
+        const leaseTokenA = pullRes.json.lease?.leaseToken;
+        const baseSha = pullRes.json.bundle?.dataArchiveSha256;
+        assert.ok(leaseTokenA, 'Expected leaseToken on pull');
+
+        // Same user on a DIFFERENT device (Device-B) is blocked by cross-device lease conflict!
+        const crossDevPull = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/sync/pull-profile',
+            method: 'POST',
+            cookie: opReveal.cookie,
+            body: { profileId: 'prof-reg-01', machineName: 'Device-B' }
+        });
+        assert.equal(crossDevPull.status, 409);
+        assert.equal(crossDevPull.json.code, 'local_lease_conflict');
+
+        // Pushing with wrong leaseToken is rejected (409 local_lease_mismatch)
+        const badLeasePush = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/sync/push-profile',
+            method: 'POST',
+            cookie: opReveal.cookie,
+            body: {
+                bundle: pullRes.json.bundle,
+                leaseToken: 'wrong-lease-token',
+                baseArchiveSha256: baseSha
+            }
+        });
+        assert.equal(badLeasePush.status, 409);
+        assert.equal(badLeasePush.json.code, 'local_lease_mismatch');
+
+        // Pushing with dual archive (both binary archive + bundle.dataArchiveBase64) is rejected (400)
+        const dualFrame = encodeSyncBinaryFrame({
+            meta: {
+                leaseToken: leaseTokenA,
+                baseArchiveSha256: baseSha,
+                bundle: { ...pullRes.json.bundle, dataArchiveBase64: Buffer.from('dup').toString('base64') }
+            },
+            archiveBuffer: Buffer.from('fake-bin'),
+            useZstdMeta: false
+        }).frame;
+        const dualRes = await fetch(`${stack.serverUrl}/api/sync/push-profile`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': SYNC_FRAME_CONTENT_TYPE,
+                Cookie: opReveal.cookie,
+                Origin: stack.serverUrl
+            },
+            body: dualFrame
+        });
+        assert.equal(dualRes.status, 400);
+
+        // Attempting to overwrite secrets without edit_profile leaves server secrets intact!
+        const tamperedBundle = structuredClone(pullRes.json.bundle);
+        tamperedBundle.profile.account_password = 'HIJACKED-PASSWORD';
+        tamperedBundle.profile.account_totp = 'HIJACKED-TOTP';
+        const pushRes = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/sync/push-profile',
+            method: 'POST',
+            cookie: opReveal.cookie,
+            body: {
+                bundle: tamperedBundle,
+                leaseToken: leaseTokenA,
+                baseArchiveSha256: baseSha,
+                releaseLease: true
+            }
+        });
+        assert.equal(pushRes.status, 200, pushRes.text);
+        const srvProf = stack.serverState.profiles.find((p) => p.id === 'prof-reg-01');
+        assert.equal(srvProf.account_password, 'ServerSecretPassword!99');
+        assert.equal(srvProf.account_totp, 'JBSWY3DPEHPK3PXP');
+
+        // Non-admin create_profile with arbitrary private proxy object is rejected (cannot bypass save_proxy SSRF)
+        const fakeCreateBundle = structuredClone(pullRes.json.bundle);
+        fakeCreateBundle.profile.id = 'prof-new-smuggle';
+        fakeCreateBundle.profile.name = 'SmuggleProxy';
+        fakeCreateBundle.profile.proxy_id = 'px-evil-127';
+        fakeCreateBundle.proxy = {
+            id: 'px-evil-127',
+            name: 'EvilLoopback',
+            kind: 'socks5',
+            host: '127.0.0.1',
+            port: 9999
+        };
+        const smuggleRes = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/sync/push-profile',
+            method: 'POST',
+            cookie: opReveal.cookie,
+            body: {
+                bundle: fakeCreateBundle,
+                targetProjectId: 'proj-ops'
+            }
+        });
+        assert.equal(smuggleRes.status, 400, `Expected 400 rejecting unknown proxy_id on create, got ${smuggleRes.status}: ${smuggleRes.text}`);
+
+        // 3. Kick clears active local leases immediately; DELETE /api/projects/:id purges project grants & leases
+        const pullBeforeKick = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/sync/pull-profile',
+            method: 'POST',
+            cookie: opReveal.cookie,
+            body: { profileId: 'prof-reg-01', machineName: 'Device-Kick' }
+        });
+        assert.equal(pullBeforeKick.status, 200);
+        const kickRes = await requestCloudGatewayJson(stack.serverUrl, {
+            path: `/api/admin/users/${encodeURIComponent(opReveal.userId)}/kick`,
+            method: 'POST',
+            cookie: stack.adminCookie,
+            body: {}
+        });
+        assert.equal(kickRes.status, 200);
+        const afterKickList = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/profiles',
+            method: 'GET',
+            cookie: stack.adminCookie
+        });
+        assert.equal(afterKickList.json.profiles[0].local_session, null, 'Expected kick to clear local lease');
+
+        // 4. Write-ahead crash journal + parent.lock refusal + manual sync mode
+        const opCrash = await stack.createSubUser('op_crash', 'OpCrash!123', ['view', 'launch']);
+        const clientStateDir = path.join(tmpDir, 'crash-client');
+        const clientProfilesRoot = path.join(clientStateDir, 'profiles');
+        fs.mkdirSync(clientProfilesRoot, { recursive: true });
+        let clientStudioState = { projects: [], proxies: [], profiles: [] };
+
+        const makeCrashMgr = () => createLocalCloudSyncManager({
+            stateDir: clientStateDir,
+            getCloudConfig: () => ({ serverUrl: stack.serverUrl, tlsFingerprintSha256: '', knockToken: '' }),
+            getSessionCookie: () => opCrash.cookie,
+            loadStudioState: () => clientStudioState,
+            saveStudioState: (next) => { clientStudioState = next; },
+            resolveProfileDir: (profile) => path.join(clientProfilesRoot, profile.id),
+            isProfileRunning: () => false,
+            machineName: 'Crash-Mac',
+            sleep: async () => {},
+            lockWaitMaxMs: 20,
+            sqliteSettleDelayMs: 0
+        });
+
+        const mgr1 = makeCrashMgr();
+        const pulled = await mgr1.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        mgr1.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pulled.leaseToken,
+            baseArchiveSha256: pulled.baseArchiveSha256,
+            accountUser: pulled.accountUser
+        });
+        const localDir = path.join(clientProfilesRoot, 'prof-reg-01');
+        fs.writeFileSync(path.join(localDir, 'cookies.sqlite'), 'CRASH-SURVIVED-COOKIE='.repeat(200));
+        // Simulate SIGKILL (dispose without handleProfileSessionEnded!)
+        mgr1.dispose();
+
+        // Reload manager: activeSessionJournal MUST auto-recover into pendingQueue!
+        const mgr2 = makeCrashMgr();
+        assert.equal(mgr2.getStatus().pendingQueue.length, 1, 'Expected crash journal to recover into pendingQueue');
+
+        // Place parent.lock -> pushProfileToCloud MUST refuse to pack while locked!
+        const lockFile = path.join(localDir, 'parent.lock');
+        fs.writeFileSync(lockFile, 'locked');
+        await assert.rejects(
+            () => mgr2.pushProfileToCloud('prof-reg-01', { forcePush: true }),
+            (err) => err?.status === 409 && err?.code === 'profile_locked'
+        );
+        assert.equal(mgr2.getStatus().pendingQueue.length, 1, 'Pending item must stay queued when profile is locked');
+
+        // Remove parent.lock -> retryPendingQueue succeeds and uploads crash-recovered data!
+        fs.unlinkSync(lockFile);
+        const recoveredRetry = await mgr2.retryPendingQueue();
+        assert.equal(recoveredRetry.ok, true);
+        assert.equal(recoveredRetry.remaining, 0);
+        const srvAfterCrash = fs.readFileSync(path.join(stack.serverProfilesRoot, 'prof-reg-01', 'cookies.sqlite'), 'utf8');
+        assert.ok(srvAfterCrash.startsWith('CRASH-SURVIVED-COOKIE='));
+
+        // Verify autoSyncOnClose=false marks manualSyncableIds on normal close, while forceSync=true still pushes!
+        mgr2.setPrefs({ autoSyncOnClose: false });
+        const pulledManual = await mgr2.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        mgr2.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pulledManual.leaseToken,
+            baseArchiveSha256: pulledManual.baseArchiveSha256,
+            accountUser: pulledManual.accountUser
+        });
+        fs.writeFileSync(path.join(localDir, 'cookies.sqlite'), 'MANUAL-MODE-COOKIE='.repeat(200));
+        const closedNoAuto = await mgr2.handleProfileSessionEnded('prof-reg-01');
+        assert.equal(closedNoAuto.skippedAutoSync, true);
+        assert.ok(mgr2.getStatus().manualSyncableIds.includes('prof-reg-01'));
+
+        // Explicit forceSync ("关闭并同步") overrides autoSyncOnClose=false!
+        const pulledForce = await mgr2.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        mgr2.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pulledForce.leaseToken,
+            baseArchiveSha256: pulledForce.baseArchiveSha256,
+            accountUser: pulledForce.accountUser
+        });
+        fs.writeFileSync(path.join(localDir, 'cookies.sqlite'), 'FORCE-SYNC-COOKIE='.repeat(200));
+        const closedForced = await mgr2.handleProfileSessionEnded('prof-reg-01', { forceSync: true });
+        assert.equal(closedForced.ok, true);
+        assert.equal(closedForced.skippedAutoSync, undefined);
+        const srvAfterForce = fs.readFileSync(path.join(stack.serverProfilesRoot, 'prof-reg-01', 'cookies.sqlite'), 'utf8');
+        assert.ok(srvAfterForce.startsWith('FORCE-SYNC-COOKIE='));
+
+        // Verify DELETE /api/projects/:id purges project grants for sub-user
+        const delProjRes = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/projects/proj-ops',
+            method: 'DELETE',
+            cookie: stack.adminCookie
+        });
+        assert.equal(delProjRes.status, 200);
+        const usersAfterDel = await requestCloudGatewayJson(stack.serverUrl, {
+            path: '/api/admin/users',
+            method: 'GET',
+            cookie: stack.adminCookie
+        });
+        const opCrashRec = usersAfterDel.json.users.find((u) => u.id === opCrash.userId);
+        assert.equal((opCrashRec?.project_grants || []).length, 0, 'Expected DELETE project to purge project_grants');
+
+        mgr2.dispose();
+    } finally {
+        await stack.gw.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('v1.1.16 telemetry fixes: content-digest 0-byte cache hit after push, dataOnly preserves server proxy edits, and ensureProfileStorage handles missing profile.json', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-v1116-fixes-'));
+    const stack = await createTestCloudStack(tmpDir);
+
+    try {
+        // Add a second proxy on server so we can simulate user editing proxy in Cloud Console while local browser is open
+        stack.serverState.proxies.push({
+            id: 'px-jp-2',
+            name: 'JP-New-Proxy',
+            kind: 'socks5',
+            host: '198.51.100.88',
+            port: 35333,
+            username: 'jp-user',
+            password: 'jp-secret'
+        });
+
+        // Sub-user WITH edit_proxy + edit_profile permissions
+        const opEditor = await stack.createSubUser('op_proxy_editor', 'OpEditor!123', ['view', 'launch', 'edit_profile', 'edit_proxy']);
+
+        const clientStateDir = path.join(tmpDir, 'client-v1116');
+        const clientProfilesRoot = path.join(clientStateDir, 'profiles');
+        fs.mkdirSync(clientProfilesRoot, { recursive: true });
+        let clientStudioState = { projects: [], proxies: [], profiles: [] };
+
+        const mgr = createLocalCloudSyncManager({
+            stateDir: clientStateDir,
+            getCloudConfig: () => ({ serverUrl: stack.serverUrl, tlsFingerprintSha256: '', knockToken: '' }),
+            getSessionCookie: () => opEditor.cookie,
+            loadStudioState: () => clientStudioState,
+            saveStudioState: (next) => { clientStudioState = next; },
+            resolveProfileDir: (profile) => path.join(clientProfilesRoot, profile.id),
+            isProfileRunning: () => false,
+            machineName: 'MacBook-v1116',
+            sleep: async () => {},
+            lockWaitMaxMs: 20,
+            sqliteSettleDelayMs: 0
+        });
+
+        // 1. Pull while server is bound to px-us-1
+        const pull1 = await mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '注册环境01' });
+        assert.equal(pull1.ok, true);
+        assert.equal(clientStudioState.profiles[0].proxy_id, 'px-us-1');
+
+        mgr.markSessionLaunched('prof-reg-01', {
+            profileName: '注册环境01',
+            autoSync: true,
+            leaseToken: pull1.leaseToken,
+            baseArchiveSha256: pull1.baseArchiveSha256,
+            accountUser: pull1.accountUser
+        });
+
+        // 2. While local browser is running, user switches server profile to px-jp-2 & renames it in Cloud Console!
+        const serverProf = stack.serverState.profiles.find((p) => p.id === 'prof-reg-01');
+        serverProf.proxy_id = 'px-jp-2';
+        serverProf.name = '云端已换日本代理';
+
+        // Local browser writes new cookies and closes -> auto-sync pushes with dataOnly: true
+        const localCookiePath = path.join(clientProfilesRoot, 'prof-reg-01', 'cookies.sqlite');
+        fs.writeFileSync(localCookiePath, 'NEW-SESSION-AFTER-PROXY-SWITCH='.repeat(200));
+
+        const pushRes = await mgr.handleProfileSessionEnded('prof-reg-01');
+        assert.equal(pushRes.ok, true);
+
+        // Server MUST have new cookies AND MUST KEEP px-jp-2 & new name (NOT reverted to px-us-1!)
+        assert.equal(serverProf.proxy_id, 'px-jp-2', 'dataOnly push must NOT revert server proxy_id');
+        assert.equal(serverProf.name, '云端已换日本代理', 'dataOnly push must NOT revert server profile name');
+        const srvCookies = fs.readFileSync(path.join(stack.serverProfilesRoot, 'prof-reg-01', 'cookies.sqlite'), 'utf8');
+        assert.ok(srvCookies.startsWith('NEW-SESSION-AFTER-PROXY-SWITCH='));
+
+        // 3. Re-opening immediately after push MUST hit 0-byte content-digest cache even across tar.zst differences
+        //    AND pick up the updated server proxy px-jp-2 locally!
+        const pull2 = await mgr.pullAndPrepareProfile({ profileId: 'prof-reg-01', profileName: '云端已换日本代理' });
+        assert.equal(pull2.ok, true);
+        assert.equal(pull2.cacheHit, true, 'Expected deterministic dataContentDigest 0-byte cache hit right after push');
+        assert.equal(pull2.compressedBytes, 0);
+        assert.equal(pull2.codec, 'unchanged');
+        assert.equal(clientStudioState.profiles.find((p) => p.id === 'prof-reg-01')?.proxy_id, 'px-jp-2');
+        mgr.dispose();
+
+        // 4. ensureProfileStorage on an existing empty profile dir without profile.json must initialize cleanly (no ENOENT!)
+        const testProfilesDir = path.join(tmpDir, 'storage-init-profiles');
+        const bareProfileDir = path.join(testProfilesDir, 'camoufox-bare-01');
+        fs.mkdirSync(bareProfileDir, { recursive: true });
+        const storage = ensureProfileStorage('camoufox-bare-01', testProfilesDir);
+        assert.ok(storage && storage.trafficDir, 'Expected ensureProfileStorage to succeed without ENOENT');
+        assert.ok(fs.existsSync(path.join(bareProfileDir, 'profile.json')), 'Expected profile.json to be created');
     } finally {
         await stack.gw.close();
         fs.rmSync(tmpDir, { recursive: true, force: true });

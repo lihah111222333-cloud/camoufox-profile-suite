@@ -226,12 +226,33 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
     if (syncingPending) return;
     setSyncingPending(true);
     try {
-      await api.cloudLocalSyncNow();
+      const res = await api.cloudLocalSyncNow() as {
+        ok?: boolean;
+        results?: { ok?: boolean; skipped?: boolean; error?: string }[];
+        remaining?: number;
+      };
       await refreshLocalStatus();
-      setMessage({
-        kind: "ok",
-        text: isZh ? "已触发待同步环境的 Zstd 压缩上传。" : "Triggered compressed cloud sync for pending profiles.",
-      });
+      const results = Array.isArray(res?.results) ? res.results : [];
+      const okCount = results.filter((x) => x?.ok).length;
+      const failCount = results.filter((x) => !x?.ok && !x?.skipped).length;
+      const skippedCount = results.filter((x) => x?.skipped).length;
+      const remaining = typeof res?.remaining === "number" ? res.remaining : failCount;
+      if (failCount > 0 || remaining > 0) {
+        const firstErr = results.find((x) => x?.error)?.error || "";
+        setMessage({
+          kind: "err",
+          text: isZh
+            ? `待同步队列处理结束：成功 ${okCount} 个，失败 ${failCount} 个${skippedCount > 0 ? `，跳过 ${skippedCount} 个` : ""}，剩余 ${remaining} 个${firstErr ? `（${firstErr}）` : ""}。`
+            : `Pending sync finished: ${okCount} ok, ${failCount} failed, ${remaining} remaining.`,
+        });
+      } else {
+        setMessage({
+          kind: "ok",
+          text: isZh
+            ? `已完成待同步环境的 Zstd 压缩上传（成功 ${okCount} 个）。`
+            : `Compressed cloud sync completed (${okCount} synced).`,
+        });
+      }
     } catch (e) {
       setMessage({ kind: "err", text: String((e as Error)?.message || e) });
     } finally {

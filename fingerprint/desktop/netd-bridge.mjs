@@ -2501,6 +2501,21 @@ export async function startPersistentProxyEncryptedDnsStack({
         return rewriteDnsTxid(reply, parsed.txid);
     };
 
+    let lastDnsWarnAt = 0;
+    let suppressedDnsWarnCount = 0;
+    const logDnsUpstreamFailure = (protocolLabel, err) => {
+        const now = Date.now();
+        if (now - lastDnsWarnAt < 10_000) {
+            suppressedDnsWarnCount += 1;
+            return;
+        }
+        const extra = suppressedDnsWarnCount > 0 ? ` (+${suppressedDnsWarnCount} suppressed)` : '';
+        suppressedDnsWarnCount = 0;
+        lastDnsWarnAt = now;
+        const proxyLabel = proxy?.host && proxy?.port ? `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}` : 'unknown-proxy';
+        console.warn(`[netd-bridge] ${protocolLabel} DNS resolution over ${proxyLabel} failed${extra}: ${err?.message || err}`);
+    };
+
     // 1. Local RFC 7858 DoT listener for `libnetd_dot` (strictly 127.0.0.1, verified private CA)
     const activeDotSockets = new Set();
     const dotServer = tls.createServer({
@@ -2542,7 +2557,8 @@ export async function startPersistentProxyEncryptedDnsStack({
                         hdr.writeUInt16BE(reply.length, 0);
                         sock.write(Buffer.concat([hdr, reply]));
                     })
-                    .catch(() => {
+                    .catch((err) => {
+                        logDnsUpstreamFailure('DoT', err);
                         if (sockClosed || sock.destroyed) return;
                         const sf = buildDnsServfail(wire);
                         const hdr = Buffer.allocUnsafe(2);
@@ -2590,7 +2606,8 @@ export async function startPersistentProxyEncryptedDnsStack({
                     });
                     res.end(reply);
                 })
-                .catch(() => {
+                .catch((err) => {
+                    logDnsUpstreamFailure('DoH', err);
                     if (res.writableEnded) return;
                     res.writeHead(502);
                     res.end();
@@ -3202,11 +3219,27 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
 
                 let netdStderr = '';
                 let netdStdout = '';
+                const netdLogPath = path.join(profRunDir, 'netd.log');
+                let netdLogBytes = 0;
+                const appendNetdLog = (streamLabel, chunk) => {
+                    try {
+                        if (netdLogBytes >= 256 * 1024) return;
+                        const text = String(chunk || '').trimEnd();
+                        if (!text) return;
+                        const line = `[${new Date().toISOString()}] [${streamLabel}] ${text}\n`;
+                        netdLogBytes += Buffer.byteLength(line, 'utf8');
+                        fs.appendFileSync(netdLogPath, line, { mode: 0o600 });
+                    } catch {}
+                };
                 child.stderr.on('data', (d) => {
-                    netdStderr = (netdStderr + d.toString('utf8')).slice(-4096);
+                    const s = d.toString('utf8');
+                    netdStderr = (netdStderr + s).slice(-4096);
+                    appendNetdLog('stderr', s);
                 });
                 child.stdout.on('data', (d) => {
-                    netdStdout = (netdStdout + d.toString('utf8')).slice(-2048);
+                    const s = d.toString('utf8');
+                    netdStdout = (netdStdout + s).slice(-2048);
+                    appendNetdLog('stdout', s);
                 });
 
                 let exitedEarly = false;

@@ -77,6 +77,7 @@ const LOGIN_MAX_MAP_KEYS = 5000;
 const PROFILE_CACHE_TTL_MS = 10_000;
 const HEALTH_CACHE_TTL_MS = 5_000;
 const SYNC_MAX_BODY_BYTES = 192 * 1024 * 1024;
+const SYNC_MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
 const SYNC_RPC_TIMEOUT_MS = 120_000;
 
 const EDIT_PROFILE_FIELDS = ['name', 'notes', 'status', 'tags', 'account_email'];
@@ -660,6 +661,8 @@ export function createCloudGateway({
 
     const LOCAL_LEASE_TTL_MS = 5 * 60 * 1000;
     const localLeases = new Map();
+    const inFlightSyncPulls = new Set();
+    const profileSyncRevisions = new Map(); // profileId -> latest archiveSha256 observed/committed
 
     function getActiveLocalLease(profileId) {
         const key = String(profileId || '').trim();
@@ -673,17 +676,21 @@ export function createCloudGateway({
         return lease;
     }
 
-    function acquireLocalLease(profileId, leaseUser, machineName = '') {
+    function acquireLocalLease(profileId, leaseUser, { machineName = '', leaseToken = '', baseArchiveSha256 = '' } = {}) {
         const key = String(profileId || '').trim();
         const now = Date.now();
         const nowIso = new Date(now).toISOString();
         const existing = getActiveLocalLease(key);
+        const cleanToken = String(leaseToken || '').trim();
+        const reuseExisting = Boolean(existing && existing.userId === leaseUser.id && cleanToken && existing.leaseToken === cleanToken);
         const record = {
             profileId: key,
+            leaseToken: reuseExisting ? existing.leaseToken : (cleanToken || crypto.randomBytes(16).toString('hex')),
             userId: leaseUser.id,
             username: leaseUser.username,
-            machineName: String(machineName || '').trim().slice(0, 128) || (existing?.userId === leaseUser.id ? existing.machineName : ''),
-            acquiredAt: existing?.userId === leaseUser.id ? existing.acquiredAt : nowIso,
+            machineName: String(machineName || '').trim().slice(0, 128) || (reuseExisting ? existing.machineName : ''),
+            baseArchiveSha256: String(baseArchiveSha256 || '').trim().toLowerCase() || (reuseExisting ? existing.baseArchiveSha256 : ''),
+            acquiredAt: reuseExisting ? existing.acquiredAt : nowIso,
             lastHeartbeatAt: nowIso,
             expiresAt: now + LOCAL_LEASE_TTL_MS
         };
@@ -691,10 +698,34 @@ export function createCloudGateway({
         return record;
     }
 
-    function releaseLocalLease(profileId) {
+    function releaseLocalLease(profileId, { leaseToken = '' } = {}) {
         const key = String(profileId || '').trim();
         if (!key) return false;
+        const cleanToken = String(leaseToken || '').trim();
+        if (cleanToken) {
+            const cur = localLeases.get(key);
+            if (!cur || cur.leaseToken !== cleanToken) return false;
+        }
         return localLeases.delete(key);
+    }
+
+    function clearLocalLeasesForUser(userId) {
+        for (const [pid, lease] of localLeases.entries()) {
+            if (lease.userId === userId) localLeases.delete(pid);
+        }
+    }
+
+    function publicLeaseView(lease, { includeToken = false } = {}) {
+        if (!lease) return null;
+        return {
+            profileId: lease.profileId,
+            userId: lease.userId,
+            username: lease.username,
+            machineName: lease.machineName || null,
+            acquiredAt: lease.acquiredAt,
+            lastHeartbeatAt: lease.lastHeartbeatAt,
+            ...(includeToken ? { leaseToken: lease.leaseToken, baseArchiveSha256: lease.baseArchiveSha256 || null } : {})
+        };
     }
 
     // Short-TTL cache for profileId -> { id, project_id, proxy_id } to avoid hammering backend RPC every 5s per viewer
@@ -1402,10 +1433,15 @@ export function createCloudGateway({
                     .map((p) => p.id)
             );
             await callStudioRpc('delete_project', { id });
+            cloudDb.removeAllGrantsForProject?.(id, { actor: user, ip });
             invalidateProfileCache();
-            // Re-enforce revocation for any non-admin user with active streams/viewers on profiles formerly in this project
+            // Re-enforce revocation for any non-admin user with active streams/viewers/local leases on profiles formerly in this project
             if (affectedProfileIds.size > 0) {
                 const affectedUserIds = new Set();
+                for (const pid of affectedProfileIds) {
+                    const lease = getActiveLocalLease(pid);
+                    if (lease?.userId) affectedUserIds.add(lease.userId);
+                }
                 for (const sess of streams.listSessions()) {
                     if (!affectedProfileIds.has(sess.profileId)) continue;
                     if (sess.userId) affectedUserIds.add(sess.userId);
@@ -1767,14 +1803,23 @@ export function createCloudGateway({
                 sendJson(res, 409, { error: '服务器已禁用直连出口（无直通模式），请先为该环境绑定有效代理后再启动。' });
                 return;
             }
+            if (inFlightSyncPulls.has(profileId)) {
+                sendJson(res, 409, {
+                    error: '该环境正在被本地客户端拉取中，请稍候再试。',
+                    code: 'local_pull_in_flight'
+                });
+                return;
+            }
             const activeLocal = getActiveLocalLease(profileId);
-            if (activeLocal && activeLocal.userId !== user.id) {
-                if (isAdminUser && body.forceTakeover === true) {
+            if (activeLocal) {
+                const canForce = Boolean(body.forceTakeover === true && (isAdminUser || activeLocal.userId === user.id));
+                if (canForce) {
                     releaseLocalLease(profileId);
                 } else {
                     sendJson(res, 409, {
-                        error: `该环境正在被 ${activeLocal.username}${activeLocal.machineName ? ` (${activeLocal.machineName})` : ''} 本地运行中，请等待对方关闭同步后再在云端打开。`,
-                        localSession: activeLocal
+                        error: `该环境正在被 ${activeLocal.username}${activeLocal.machineName ? ` (${activeLocal.machineName})` : ''} 本地运行中，请先关闭并同步后再在云端打开。`,
+                        code: 'local_lease_conflict',
+                        localSession: publicLeaseView(activeLocal)
                     });
                     return;
                 }
@@ -1948,6 +1993,7 @@ export function createCloudGateway({
             }
             // Revoke and delete user in DB FIRST so no concurrent launch/WS upgrade can slip in while stopping streams
             const deleted = cloudDb.deleteUser(targetId, { actor: user, ip });
+            clearLocalLeasesForUser(targetId);
             streams.disconnectUserSockets(targetId, null, '账号已被管理员删除');
             const terminated = await streams.terminateUserSessions(targetId, { reason: 'user_deleted', actor: user });
             sendJson(res, 200, { ok: true, deleted, terminatedStreams: terminated });
@@ -1971,6 +2017,7 @@ export function createCloudGateway({
                 return;
             }
             cloudDb.revokeAllUserSessions(targetId, { actor: user });
+            clearLocalLeasesForUser(targetId);
             streams.disconnectUserSockets(targetId, null, '已被管理员强制下线');
             const terminated = await streams.terminateUserSessions(targetId, { reason: 'admin_kicked', actor: user });
             cloudDb.appendAudit({ userId: user.id, username: user.username, ip, action: 'user.kick', target: targetId, detail: { terminated } });
@@ -2177,7 +2224,15 @@ export function createCloudGateway({
                 sendJson(res, 409, { error: '服务器已禁用直连出口，请先为该环境绑定有效代理后再本地打开。' });
                 return;
             }
+            if (inFlightSyncPulls.has(profileId)) {
+                sendJson(res, 409, {
+                    error: '该环境正在被其他请求拉取中，请稍候再试。',
+                    code: 'local_pull_in_flight'
+                });
+                return;
+            }
             const activeCloud = streams.getSession(profileId);
+            const hasPendingCloudStart = typeof streams.hasPendingStarts === 'function' && streams.hasPendingStarts();
             if (activeCloud) {
                 if (body?.forceStopCloud === true && (isAdminUser || activeCloud.userId === user.id)) {
                     await streams.stopStreamSession(profileId, { reason: 'switched_to_local', actor: user });
@@ -2188,41 +2243,72 @@ export function createCloudGateway({
                     });
                     return;
                 }
+            } else if (hasPendingCloudStart) {
+                sendJson(res, 409, {
+                    error: '云端正在启动浏览器会话，请稍候数秒后再试。',
+                    code: 'cloud_session_starting'
+                });
+                return;
             }
             const existingLease = getActiveLocalLease(profileId);
-            if (existingLease && existingLease.userId !== user.id) {
-                if (isAdminUser && body?.forceTakeover === true) {
-                    releaseLocalLease(profileId);
-                } else {
+            const suppliedLeaseToken = String(body?.leaseToken || '').trim();
+            if (existingLease) {
+                const sameToken = Boolean(suppliedLeaseToken && existingLease.leaseToken === suppliedLeaseToken && existingLease.userId === user.id);
+                const canForceTakeover = Boolean(body?.forceTakeover === true && (isAdminUser || existingLease.userId === user.id));
+                if (!sameToken && !canForceTakeover) {
                     sendJson(res, 409, {
-                        error: `该环境正在被 ${existingLease.username}${existingLease.machineName ? ` (${existingLease.machineName})` : ''} 本地运行中，请稍候再试。`,
+                        error: `该环境正在被 ${existingLease.username}${existingLease.machineName ? ` (${existingLease.machineName})` : ''} 本地运行中，请先关闭并同步后再打开。`,
                         code: 'local_lease_conflict',
-                        localSession: existingLease
+                        localSession: publicLeaseView(existingLease)
                     });
                     return;
                 }
+                if (canForceTakeover) {
+                    releaseLocalLease(profileId);
+                }
             }
 
-            const rpcResult = await callStudioRpc(
-                'export_profile_sync_bundle',
-                { profileId },
-                { timeoutMs: SYNC_RPC_TIMEOUT_MS }
-            );
-            const rawBundle = (
-                rpcResult &&
-                typeof rpcResult === 'object' &&
-                rpcResult.bundle &&
-                typeof rpcResult.bundle === 'object' &&
-                !rpcResult.format
-            )
-                ? rpcResult.bundle
-                : rpcResult;
+            const clientContentDigest = String(body?.clientContentDigest || '').trim().toLowerCase();
+            inFlightSyncPulls.add(profileId);
+            let rawBundle;
+            try {
+                const rpcResult = await callStudioRpc(
+                    'export_profile_sync_bundle',
+                    {
+                        profileId,
+                        ...(/^[0-9a-f]{64}$/.test(clientContentDigest) ? { clientContentDigest } : {})
+                    },
+                    { timeoutMs: SYNC_RPC_TIMEOUT_MS }
+                );
+                rawBundle = (
+                    rpcResult &&
+                    typeof rpcResult === 'object' &&
+                    rpcResult.bundle &&
+                    typeof rpcResult.bundle === 'object' &&
+                    !rpcResult.format
+                )
+                    ? rpcResult.bundle
+                    : rpcResult;
+            } finally {
+                inFlightSyncPulls.delete(profileId);
+            }
             if (!rawBundle || typeof rawBundle !== 'object') {
                 sendJson(res, 502, { error: '导出环境同步包失败' });
                 return;
             }
 
-            const canRevealSecrets = isAdminUser || cloudDb.hasProfilePerm(user, target, 'reveal_secrets');
+            // Post-export TOCTOU re-check: verify session, permission, and no cloud session started while exporting
+            const postSession = cloudDb.verifySessionToken(token);
+            if (!postSession || !cloudDb.hasProfilePerm(postSession.user, target, 'launch')) {
+                sendJson(res, 403, { error: '拉取期间会话失效或权限已被收回' });
+                return;
+            }
+            if (streams.getSession(profileId)) {
+                sendJson(res, 409, { error: '拉取期间该环境已在云端启动，请先关闭云端会话。', code: 'cloud_session_active' });
+                return;
+            }
+
+            const canRevealSecrets = isAdminUser || cloudDb.hasProfilePerm(postSession.user, target, 'reveal_secrets');
             const bundle = {
                 ...rawBundle,
                 profile: rawBundle.profile && typeof rawBundle.profile === 'object'
@@ -2236,10 +2322,18 @@ export function createCloudGateway({
 
             const clientArchiveSha256 = String(body?.clientArchiveSha256 || '').trim().toLowerCase();
             const serverArchiveSha256 = String(bundle.dataArchiveSha256 || '').trim().toLowerCase();
+            const serverContentDigest = String(bundle.dataContentDigest || '').trim().toLowerCase();
+            const effectiveRevision = serverContentDigest || serverArchiveSha256;
+            if (serverContentDigest || serverArchiveSha256) {
+                profileSyncRevisions.set(profileId, {
+                    contentDigest: serverContentDigest,
+                    archiveSha256: serverArchiveSha256
+                });
+            }
             const archiveUnchanged = Boolean(
-                /^[0-9a-f]{64}$/.test(clientArchiveSha256) &&
-                serverArchiveSha256 &&
-                clientArchiveSha256 === serverArchiveSha256
+                bundle.archiveUnchanged === true ||
+                (/^[0-9a-f]{64}$/.test(clientContentDigest) && serverContentDigest && clientContentDigest === serverContentDigest) ||
+                (/^[0-9a-f]{64}$/.test(clientArchiveSha256) && serverArchiveSha256 && clientArchiveSha256 === serverArchiveSha256)
             );
 
             let archiveBuffer = null;
@@ -2252,8 +2346,13 @@ export function createCloudGateway({
 
             const acquireLeaseFlag = body?.acquireLease !== false;
             const lease = acquireLeaseFlag
-                ? acquireLocalLease(profileId, user, body?.machineName || '')
+                ? acquireLocalLease(profileId, postSession.user, {
+                    machineName: body?.machineName || '',
+                    leaseToken: suppliedLeaseToken,
+                    baseArchiveSha256: effectiveRevision
+                })
                 : getActiveLocalLease(profileId);
+            const leasePayload = publicLeaseView(lease, { includeToken: true });
 
             const resolvedProfileId = bundle?.profile?.id || profileId;
             const profileName = bundle?.profile?.name || target.name || null;
@@ -2281,18 +2380,12 @@ export function createCloudGateway({
 
             if (acceptsSyncBinary) {
                 const metaBundle = { ...bundle, dataArchiveBase64: null };
-                try {
-                    telemetryDuplex.feedSample(Buffer.from(JSON.stringify(metaBundle), 'utf8'));
-                } catch {}
-
-                const acceptDictSha = String(req.headers['x-zstd-accept-dict-sha256'] || '').trim().toLowerCase();
-                const canUseServerDict = Boolean(acceptDictSha && telemetryDuplex.getDict(acceptDictSha));
+                // Never feed credential-bearing sync metadata into shared dictionary trainer; use plain Zstd!
                 const encoded = encodeSyncBinaryFrame({
-                    meta: { ok: true, bundle: metaBundle, lease, archiveUnchanged },
+                    meta: { ok: true, bundle: metaBundle, lease: leasePayload, archiveUnchanged },
                     archiveBuffer,
-                    duplex: telemetryDuplex,
-                    preferredDictSha256: canUseServerDict ? acceptDictSha : null,
-                    allowDict: canUseServerDict,
+                    duplex: null,
+                    allowDict: false,
                     feedToTrainer: false
                 });
 
@@ -2316,11 +2409,6 @@ export function createCloudGateway({
                     'X-Sync-Meta-Encoding': encoded.metaEncoding,
                     'X-Sync-Archive-Unchanged': archiveUnchanged ? '1' : '0'
                 };
-                const serverTxDict = telemetryDuplex.getTxDict();
-                if (serverTxDict) {
-                    headers['X-Zstd-Server-Dict-Sha256'] = serverTxDict.sha256;
-                    headers['X-Zstd-Server-Dict-Gen'] = String(serverTxDict.gen);
-                }
                 for (const [k, v] of Object.entries(headers)) {
                     res.setHeader(k, v);
                 }
@@ -2329,7 +2417,7 @@ export function createCloudGateway({
                 return;
             }
 
-            sendTelemetryJson(req, res, 200, { ok: true, bundle, lease, archiveUnchanged });
+            sendTelemetryJson(req, res, 200, { ok: true, bundle, lease: leasePayload, archiveUnchanged });
             return;
         }
 
@@ -2345,7 +2433,7 @@ export function createCloudGateway({
                 try {
                     decoded = decodeSyncBinaryFrame(wireBuf, {
                         duplex: telemetryDuplex,
-                        maxArchiveBytes: SYNC_MAX_BODY_BYTES
+                        maxArchiveBytes: SYNC_MAX_ARCHIVE_BYTES
                     });
                 } catch (err) {
                     if (err?.code === 'ERR_ZSTD_DICT_MISSING') {
@@ -2360,11 +2448,11 @@ export function createCloudGateway({
                 }
                 body = decoded.meta;
                 archiveBuffer = decoded.archiveBuffer;
-                try {
-                    if (decoded.metaRawBuf && decoded.metaRawBuf.length > 0) {
-                        telemetryDuplex.feedSample(decoded.metaRawBuf);
-                    }
-                } catch {}
+                // Reject ambiguous dual-archive payload (binary frame + inline base64)
+                if (archiveBuffer && body?.bundle?.dataArchiveBase64) {
+                    sendJson(res, 400, { error: '二进制同步帧不允许同时携带 dataArchiveBase64' });
+                    return;
+                }
             } else {
                 let parsed;
                 try {
@@ -2388,6 +2476,10 @@ export function createCloudGateway({
                 sendJson(res, 400, { error: '无效的环境同步包格式（需要 camoufox-profile-sync-v1）' });
                 return;
             }
+            if (archiveBuffer && archiveBuffer.length > SYNC_MAX_ARCHIVE_BYTES) {
+                sendJson(res, 413, { error: `环境同步归档超过 ${Math.round(SYNC_MAX_ARCHIVE_BYTES / (1024 * 1024))} MB 上限` });
+                return;
+            }
             const incomingProfile = incomingBundle.profile;
             const profileId = String(incomingProfile?.id || '').trim();
             const profileName = String(incomingProfile?.name || '').trim();
@@ -2409,6 +2501,10 @@ export function createCloudGateway({
             const existing = profileList.find((p) => p && p.id === profileId) || null;
             let sanitizedBundle = incomingBundle;
             let targetProjectId = body?.targetProjectId ?? null;
+            let importMode = existing ? 'update' : 'create';
+            const suppliedLeaseToken = String(body?.leaseToken || '').trim();
+            const baseArchiveSha256 = String(body?.baseArchiveSha256 || '').trim().toLowerCase();
+            const forceOverwrite = Boolean(body?.forceOverwrite === true);
 
             if (existing) {
                 const perms = cloudDb.resolveProfilePerms(user, existing);
@@ -2425,14 +2521,52 @@ export function createCloudGateway({
                     return;
                 }
                 const activeLocal = getActiveLocalLease(existing.id);
-                if (activeLocal && activeLocal.userId !== user.id && !isAdminUser) {
+                if (activeLocal) {
+                    const isSameUser = activeLocal.userId === user.id;
+                    const tokenMatches = Boolean(suppliedLeaseToken && activeLocal.leaseToken === suppliedLeaseToken);
+                    if (!isSameUser && !isAdminUser) {
+                        sendJson(res, 409, {
+                            error: `该环境当前正由 ${activeLocal.username} 本地占用，拒绝冲突覆盖。`,
+                            code: 'local_lease_conflict'
+                        });
+                        return;
+                    }
+                    if (suppliedLeaseToken && !tokenMatches && !(isAdminUser && forceOverwrite)) {
+                        sendJson(res, 409, {
+                            error: '该环境的本地占用令牌已变更或被另一台设备接管，拒绝旧会话覆盖最新数据。',
+                            code: 'local_lease_mismatch'
+                        });
+                        return;
+                    }
+                }
+                const latestServerRev = profileSyncRevisions.get(existing.id) || null;
+                const latestMatchesBase = !latestServerRev
+                    ? true
+                    : (typeof latestServerRev === 'string'
+                        ? latestServerRev === baseArchiveSha256
+                        : Boolean(
+                            (latestServerRev.contentDigest && latestServerRev.contentDigest === baseArchiveSha256) ||
+                            (latestServerRev.archiveSha256 && latestServerRev.archiveSha256 === baseArchiveSha256)
+                        ));
+                const latestDisplaySha = typeof latestServerRev === 'string'
+                    ? latestServerRev
+                    : (latestServerRev?.contentDigest || latestServerRev?.archiveSha256 || '');
+                if (
+                    baseArchiveSha256 &&
+                    /^[0-9a-f]{64}$/.test(baseArchiveSha256) &&
+                    latestDisplaySha &&
+                    !latestMatchesBase &&
+                    !forceOverwrite
+                ) {
                     sendJson(res, 409, {
-                        error: `该环境当前正由 ${activeLocal.username} 本地占用，拒绝冲突覆盖。`,
-                        code: 'local_lease_conflict'
+                        error: '云端环境在你拉取之后已被更新，为防止旧快照覆盖新数据，已拒绝覆盖（请先刷新/拉取或确认强制覆盖）。',
+                        code: 'sync_version_conflict',
+                        latestArchiveSha256: latestDisplaySha
                     });
                     return;
                 }
 
+                const isDataOnlySync = body?.dataOnly === true;
                 targetProjectId = existing.project_id ?? null;
                 const existingProj = existing.project_id
                     ? projectList.find((proj) => proj && proj.id === existing.project_id) || null
@@ -2441,13 +2575,31 @@ export function createCloudGateway({
                     ? proxyList.find((px) => px && px.id === existing.proxy_id) || null
                     : null;
 
-                if (!isAdminUser) {
-                    // Preserve protected server-side metadata & secrets unless sub-account explicitly holds edit perms.
-                    // The compressed browser data directory (cookies, sessions, localStorage, IndexedDB) is always synced!
+                if (isDataOnlySync) {
+                    // Local browser close auto-sync: preserve ALL server-authoritative profile/proxy/project metadata
+                    // so editing a proxy or name in Cloud Console while a local browser is open can NEVER be reverted!
+                    sanitizedBundle = {
+                        ...incomingBundle,
+                        profile: {
+                            ...existing,
+                            allow_no_proxy: false
+                        },
+                        project: existingProj ? { id: existingProj.id, name: existingProj.name } : null,
+                        proxy: existingProxy
+                    };
+                } else if (!isAdminUser) {
                     const canEditProfile = perms.includes('edit_profile');
                     const canEditFp = perms.includes('edit_fingerprint');
                     const canEditProxy = perms.includes('edit_proxy');
-                    const canReveal = perms.includes('reveal_secrets');
+                    const canRevealAndEdit = canEditProfile && perms.includes('reveal_secrets');
+
+                    let resolvedProxy = existingProxy;
+                    if (canEditProxy && incomingBundle.proxy?.id) {
+                        const matchedProxy = proxyList.find((px) => px && px.id === incomingBundle.proxy.id) || null;
+                        if (matchedProxy && (!disableDirectEgress || String(matchedProxy.kind || '').toLowerCase() !== 'wireguard')) {
+                            resolvedProxy = matchedProxy;
+                        }
+                    }
 
                     const mergedProfile = {
                         ...incomingProfile,
@@ -2462,10 +2614,10 @@ export function createCloudGateway({
                         account_email: canEditProfile && incomingProfile.account_email !== undefined
                             ? incomingProfile.account_email
                             : (existing.account_email ?? ''),
-                        account_password: canReveal && incomingProfile.account_password !== undefined
+                        account_password: canRevealAndEdit && incomingProfile.account_password
                             ? incomingProfile.account_password
                             : (existing.account_password ?? ''),
-                        account_totp: canReveal && incomingProfile.account_totp !== undefined
+                        account_totp: canRevealAndEdit && incomingProfile.account_totp
                             ? incomingProfile.account_totp
                             : (existing.account_totp ?? ''),
                         persona_id: canEditFp && incomingProfile.persona_id !== undefined
@@ -2497,7 +2649,7 @@ export function createCloudGateway({
                         ...incomingBundle,
                         profile: mergedProfile,
                         project: existingProj ? { id: existingProj.id, name: existingProj.name } : null,
-                        proxy: canEditProxy && incomingBundle.proxy ? incomingBundle.proxy : existingProxy
+                        proxy: resolvedProxy
                     };
                 } else {
                     sanitizedBundle = {
@@ -2514,42 +2666,101 @@ export function createCloudGateway({
                     sendJson(res, 403, { error: '无权在该分组下同步创建新环境（需要「新建环境」权限）' });
                     return;
                 }
-                if (disableDirectEgress && !incomingBundle.proxy) {
-                    sendJson(res, 400, { error: '服务器已禁用直连出口，新环境必须绑定有效代理后才能同步到云端。' });
-                    return;
-                }
-                if (disableDirectEgress && String(incomingBundle.proxy?.kind || '').toLowerCase() === 'wireguard') {
-                    sendJson(res, 400, { error: '无直通模式下不允许同步 wireguard 代理类型。' });
-                    return;
-                }
-                targetProjectId = projId;
                 const matchedProj = projId ? projectList.find((proj) => proj && proj.id === projId) || null : null;
+                if (!isAdminUser && projId && !matchedProj) {
+                    sendJson(res, 404, { error: '目标分组不存在或已被删除' });
+                    return;
+                }
+
+                let resolvedCreateProxy = incomingBundle.proxy || null;
+                if (!isAdminUser) {
+                    const reqProxyId = String(incomingBundle.proxy?.id || incomingProfile.proxy_id || '').trim();
+                    const matchedProxy = reqProxyId ? proxyList.find((px) => px && px.id === reqProxyId) || null : null;
+                    if (disableDirectEgress && !matchedProxy) {
+                        sendJson(res, 400, { error: '请先在云端代理池添加并选择已有有效代理后再同步创建环境。' });
+                        return;
+                    }
+                    if (disableDirectEgress && matchedProxy && String(matchedProxy.kind || '').toLowerCase() === 'wireguard') {
+                        sendJson(res, 400, { error: '无直通模式下不允许同步 wireguard 代理类型。' });
+                        return;
+                    }
+                    resolvedCreateProxy = matchedProxy;
+                } else {
+                    if (disableDirectEgress && !incomingBundle.proxy) {
+                        sendJson(res, 400, { error: '服务器已禁用直连出口，新环境必须绑定有效代理后才能同步到云端。' });
+                        return;
+                    }
+                    if (disableDirectEgress && String(incomingBundle.proxy?.kind || '').toLowerCase() === 'wireguard') {
+                        sendJson(res, 400, { error: '无直通模式下不允许同步 wireguard 代理类型。' });
+                        return;
+                    }
+                }
+
+                const canRevealOnCreate = isAdminUser || cloudDb.hasProjectPerm(user, projId, 'reveal_secrets');
+                targetProjectId = projId;
                 sanitizedBundle = {
                     ...incomingBundle,
                     profile: {
                         ...incomingProfile,
                         project_id: projId,
-                        allow_no_proxy: false
+                        allow_no_proxy: false,
+                        ...(canRevealOnCreate ? {} : { account_password: '', account_totp: '' })
                     },
-                    project: matchedProj ? { id: matchedProj.id, name: matchedProj.name } : incomingBundle.project
+                    project: matchedProj ? { id: matchedProj.id, name: matchedProj.name } : (isAdminUser ? incomingBundle.project : null),
+                    proxy: resolvedCreateProxy
                 };
+            }
+
+            const preCommitSession = cloudDb.verifySessionToken(token);
+            if (!preCommitSession) {
+                sendJson(res, 401, { error: '同步提交前登录会话已失效，请重新登录。' });
+                return;
+            }
+            if (!isAdminUser) {
+                const stillAllowed = existing
+                    ? cloudDb.hasProfilePerm(preCommitSession.user, existing, 'launch')
+                    : cloudDb.hasProjectPerm(preCommitSession.user, targetProjectId, 'create_profile');
+                if (!stillAllowed) {
+                    sendJson(res, 403, { error: '同步提交前权限已被收回' });
+                    return;
+                }
             }
 
             const bundleForRpc = archiveBuffer && !sanitizedBundle.dataArchiveBase64
                 ? { ...sanitizedBundle, dataArchiveBase64: archiveBuffer.toString('base64') }
                 : sanitizedBundle;
 
+            const isDataOnlySync = Boolean(existing && body?.dataOnly === true);
             const result = await callStudioRpc(
                 'import_profile_sync_bundle',
-                { bundle: bundleForRpc, mode: 'upsert', targetProjectId },
+                {
+                    bundle: bundleForRpc,
+                    mode: importMode,
+                    targetProjectId,
+                    allowCreateProject: isAdminUser && !isDataOnlySync,
+                    allowCreateProxy: isAdminUser && !isDataOnlySync,
+                    dataOnly: isDataOnlySync
+                },
                 { timeoutMs: SYNC_RPC_TIMEOUT_MS }
             );
             invalidateProfileCache();
+            const resolvedProfileId = result?.profileId || profileId;
+            const nextContentDigest = String(sanitizedBundle?.dataContentDigest || '').trim().toLowerCase();
+            const nextArchiveSha = String(sanitizedBundle?.dataArchiveSha256 || '').trim().toLowerCase();
+            if (nextContentDigest || nextArchiveSha) {
+                profileSyncRevisions.set(resolvedProfileId, {
+                    contentDigest: nextContentDigest,
+                    archiveSha256: nextArchiveSha
+                });
+            }
             if (body?.releaseLease !== false) {
-                releaseLocalLease(result?.profileId || profileId);
+                if (isAdminUser && !suppliedLeaseToken) {
+                    releaseLocalLease(resolvedProfileId);
+                } else {
+                    releaseLocalLease(resolvedProfileId, { leaseToken: suppliedLeaseToken });
+                }
             }
 
-            const resolvedProfileId = result?.profileId || profileId;
             const resolvedProfileName = result?.profileName || sanitizedBundle.profile?.name || profileName;
             const dataBytes = Number.isFinite(Number(result?.dataBytes))
                 ? Number(result.dataBytes)
@@ -2594,10 +2805,11 @@ export function createCloudGateway({
         const leaseHeartbeatMatch = pathname.match(/^\/api\/sync\/lease\/([^/]+)\/heartbeat$/);
         if (leaseHeartbeatMatch && req.method === 'POST') {
             const profileId = decodeURIComponent(leaseHeartbeatMatch[1]);
-            const body = await readJsonBody(req).catch(() => ({}));
-            const current = getActiveLocalLease(profileId);
-            if (current && current.userId !== user.id && !isAdminUser) {
-                sendJson(res, 409, { error: '当前本地占用属于其他用户', localSession: current });
+            let body;
+            try {
+                body = await readJsonBody(req);
+            } catch (err) {
+                sendJson(res, err?.status || 400, { error: err?.message || '无效的 JSON 请求体' });
                 return;
             }
             const allProfiles = await callStudioRpc('profiles', {});
@@ -2610,20 +2822,48 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '无权续期此环境的本地占用' });
                 return;
             }
-            const lease = acquireLocalLease(profileId, user, body?.machineName || current?.machineName || '');
-            sendJson(res, 200, { ok: true, lease });
+            if (streams.getSession(profileId)) {
+                sendJson(res, 409, { error: '该环境已在云端运行中，本地占用已失效', code: 'cloud_session_active' });
+                return;
+            }
+            const current = getActiveLocalLease(profileId);
+            const suppliedToken = String(body?.leaseToken || '').trim();
+            if (!current) {
+                sendJson(res, 409, { error: '本地占用已过期或已释放，请重新同步', code: 'lease_expired' });
+                return;
+            }
+            if (current.userId !== user.id && !isAdminUser) {
+                sendJson(res, 409, { error: '当前本地占用属于其他用户', code: 'local_lease_conflict' });
+                return;
+            }
+            if (suppliedToken && current.leaseToken !== suppliedToken && !isAdminUser) {
+                sendJson(res, 409, { error: '本地占用已被另一台设备接管', code: 'local_lease_mismatch' });
+                return;
+            }
+            const lease = acquireLocalLease(profileId, user, {
+                machineName: body?.machineName || current.machineName || '',
+                leaseToken: current.leaseToken,
+                baseArchiveSha256: current.baseArchiveSha256
+            });
+            sendJson(res, 200, { ok: true, lease: publicLeaseView(lease, { includeToken: true }) });
             return;
         }
 
         const leaseReleaseMatch = pathname.match(/^\/api\/sync\/lease\/([^/]+)\/release$/);
         if (leaseReleaseMatch && req.method === 'POST') {
             const profileId = decodeURIComponent(leaseReleaseMatch[1]);
+            const body = await readJsonBody(req).catch(() => ({}));
             const current = getActiveLocalLease(profileId);
+            const suppliedToken = String(body?.leaseToken || '').trim();
             if (current && current.userId !== user.id && !isAdminUser) {
                 sendJson(res, 403, { error: '仅管理员或当前占用者可释放本地运行占用' });
                 return;
             }
-            const released = releaseLocalLease(profileId);
+            if (current && suppliedToken && current.leaseToken !== suppliedToken && !isAdminUser) {
+                sendJson(res, 409, { error: '本地占用令牌不匹配，拒绝释放他人设备占用', code: 'local_lease_mismatch' });
+                return;
+            }
+            const released = releaseLocalLease(profileId, { leaseToken: isAdminUser ? '' : suppliedToken });
             if (released) {
                 cloudDb.appendAudit({
                     userId: user.id,
@@ -2719,7 +2959,7 @@ export function createCloudGateway({
                 try {
                     decoded = decodeSyncBinaryFrame(wireBuf, {
                         duplex: telemetryDuplex,
-                        maxArchiveBytes: SYNC_MAX_BODY_BYTES
+                        maxArchiveBytes: SYNC_MAX_ARCHIVE_BYTES
                     });
                 } catch (err) {
                     if (err?.code === 'ERR_ZSTD_DICT_MISSING') {
@@ -2734,11 +2974,10 @@ export function createCloudGateway({
                 }
                 body = decoded.meta;
                 archiveBuffer = decoded.archiveBuffer;
-                try {
-                    if (decoded.metaRawBuf && decoded.metaRawBuf.length > 0) {
-                        telemetryDuplex.feedSample(decoded.metaRawBuf);
-                    }
-                } catch {}
+                if (archiveBuffer && body?.bundle?.dataArchiveBase64) {
+                    sendJson(res, 400, { error: '二进制同步帧不允许同时携带 dataArchiveBase64' });
+                    return;
+                }
             } else {
                 let parsed;
                 try {
@@ -2755,16 +2994,6 @@ export function createCloudGateway({
                 }
                 body = parsed.json;
                 wireBytes = parsed.compressedBytes;
-                try {
-                    if (body?.bundle && typeof body.bundle === 'object') {
-                        const metaOnly = {
-                            mode: body.mode || 'upsert',
-                            targetProjectId: body.targetProjectId ?? null,
-                            bundle: { ...body.bundle, dataArchiveBase64: null }
-                        };
-                        telemetryDuplex.feedSample(Buffer.from(JSON.stringify(metaOnly), 'utf8'));
-                    }
-                } catch {}
             }
 
             const bundle = body?.bundle;
@@ -2900,10 +3129,6 @@ export function createCloudGateway({
                 const metaBundle = bundle && typeof bundle === 'object'
                     ? { ...bundle, dataArchiveBase64: null }
                     : bundle;
-
-                try {
-                    telemetryDuplex.feedSample(Buffer.from(JSON.stringify(metaBundle), 'utf8'));
-                } catch {}
 
                 const acceptDictSha = String(req.headers['x-zstd-accept-dict-sha256'] || '').trim().toLowerCase();
                 const canUseServerDict = Boolean(acceptDictSha && telemetryDuplex.getDict(acceptDictSha));
