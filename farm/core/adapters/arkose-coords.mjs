@@ -100,7 +100,27 @@ const P_ICONS = [
  * @param {number} [p.minAgree=2]
  * @returns {Promise<{ok:boolean, row:number|null, col:number|null, detail:object}>}
  */
-export async function readIdentity({ vision, geom, samples = 3, minAgree = 2 }) {
+export async function readIdentity({
+    vision,
+    visionSecondary = null,
+    visionFallback = null,
+    geom,
+    samples = 3,
+    minAgree = 2,
+    vetoReads = null,
+}) {
+    // 双模型互校优先。语义：
+    //   · 只有一个模型 → 用 reads 否决当保险（vetoReads 默认 true）
+    //   · 给了第二模型 → 两路各出结论，一致才采信、不一致弃权；
+    //     这时 reads 否决自动关掉 —— 实测它对 DeepSeek 会误杀正确答案（3/16），
+    //     而「跨模型一致」本身就是一个更强的独立信号，不需要再叠一个按单模型口味调的文本规则。
+    const useCross = Boolean(visionSecondary);
+    // 否决规则必须按模型标定，不能全局一刀切：
+    //   · Qwen3-VL-8B 会把加粗目标读成集合外字符，这一票能救「自信地错」→ 开
+    //   · DeepSeek-V4.1-Flash 把 TGT 系统性读成 I/l，而正确结论往往就在同一个响应里
+    //     → 开了会误杀正确答案（实测 3/16，直接 9/9 掉到 6/9）→ 由适配器自己声明关掉
+    // 适配器可用 preferNoVeto: true 表达「我的 reads 不可用于否决」。
+    const vetoFor = (v) => (vetoReads === null ? !(useCross || v?.preferNoVeto === true) : Boolean(vetoReads));
     // 把「模型回答的标签」解析成索引，并且**只认集合内**的标签。
     // 数字答案在这里一律不采信：实测出现过把第三个答成 3（1 基）以及
     // 3 次投票全一致却选错的情况，数字通道既不可验证也不可审计。
@@ -131,27 +151,28 @@ export async function readIdentity({ vision, geom, samples = 3, minAgree = 2 }) 
 // 并发限制 + 超时：实测这台 8B 在并发图片请求下会显著变慢（单张 6-14s → 60s+），
     // 并发太高时部分请求会直接抛错，于是「全部样本失败 → no-valid-votes」。
     // 宁可慢一点，也不要让采样因为自己把服务打满而失败。
-    const askOne = async (b64, prompt, maxTokens) => {
+    const askOne = async (b64, prompt, maxTokens, v = vision) => {
         const timeout = new Promise((resolve) => setTimeout(() => resolve({ ok: false, reason: 'timeout' }), 120000));
         return Promise.race([
-            vision.askJson({ imageBase64: b64, prompt, maxTokens }).catch(() => ({ ok: false, reason: 'throw' })),
+            v.askJson({ imageBase64: b64, prompt, maxTokens }).catch(() => ({ ok: false, reason: 'throw' })),
             timeout,
         ]);
     };
-    const askBatch = async (b64, prompt, maxTokens, n, concurrency = 2) => {
+    const askBatch = async (b64, prompt, maxTokens, n, concurrency = 2, v = vision) => {
         const out = [];
         for (let i = 0; i < n; i += concurrency) {
             const chunk = [];
-            for (let k = i; k < Math.min(i + concurrency, n); k += 1) chunk.push(askOne(b64, prompt, maxTokens));
+            for (let k = i; k < Math.min(i + concurrency, n); k += 1) chunk.push(askOne(b64, prompt, maxTokens, v));
             out.push(...await Promise.all(chunk));
         }
         return out;
     };
 
-    const vote = async (file, prompt, prefix, n) => {
+    const vote = async (file, prompt, prefix, n, v = vision, veto = null) => {
+        const useVeto = veto === null ? vetoFor(v) : Boolean(veto);
         if (!file || !fs.existsSync(file)) return { ok: false, reason: 'no-sheet', votes: [] };
         const b64 = fs.readFileSync(file).toString('base64');
-        const raw = await askBatch(b64, prompt, 400, samples, 2);
+        const raw = await askBatch(b64, prompt, 400, samples, 2, v);
 
         const votes = [];
         const descs = [];
@@ -179,7 +200,7 @@ export async function readIdentity({ vision, geom, samples = 3, minAgree = 2 }) 
             votes.push(idx);
             descs.push({ match: prefix + idx, desc: r.data.desc || null, reads: r.data.reads || null, selfConsistent: cc.agree });
         }
-        if (outs.length) return { ok: false, reason: 'reads-out-of-set(' + outs.join('/') + ')', match: null, agree: 0, samples: votes.length, votes, descs };
+        if (outs.length && useVeto) return { ok: false, reason: 'reads-out-of-set(' + outs.join('/') + ')', match: null, agree: 0, samples: votes.length, votes, descs, readsOutOfSet: outs };
         if (!votes.length) return { ok: false, reason: 'no-valid-votes', votes: [], descs };
 
         const tally = new Map();
@@ -208,22 +229,67 @@ export async function readIdentity({ vision, geom, samples = 3, minAgree = 2 }) 
     // 否决信号由 vote() 内部从同一次生成的 reads 里取，不再单独发一轮请求。
     // 曾经做过「独立转写通道」，功能有效（farmW1 被抓出来了），但这台 8B 在并发图片请求下
     // 单张会从 6-14s 恶化到 60s+，并出现样本整体失败；折进同一次生成后零额外成本。
-    const judge = async (file, pMatch, prefix) => {
-        const m = await vote(file, pMatch, prefix, 3);
+    const judge = async (file, pMatch, prefix, v = vision) => {
+        const m = await vote(file, pMatch, prefix, 3, v);
         if (!m.ok) return { ok: false, reason: m.reason || 'match-vote-failed', match: null, matchDetail: m };
         return { ok: true, match: m.match, agree: m.agree, samples: m.samples, votes: m.votes, descs: m.descs };
     };
 
-    const [L, I] = await Promise.all([
-        judge(geom?.pairs?.letters, P_LETTERS, 'L'),
-        judge(geom?.pairs?.icons, P_ICONS, 'I'),
+    const runOne = async (v) => {
+        const [L, I] = await Promise.all([
+            judge(geom?.pairs?.letters, P_LETTERS, 'L', v),
+            judge(geom?.pairs?.icons, P_ICONS, 'I', v),
+        ]);
+        return { L, I, row: L.ok ? L.match : null, col: I.ok ? I.match : null, ok: L.ok && I.ok };
+    };
+
+    // 两路并行：主模型与（可选的）第二模型互不依赖，各自采样
+    const [A, B] = await Promise.all([
+        runOne(vision),
+        visionSecondary ? runOne(visionSecondary) : Promise.resolve(null),
     ]);
+
+    const reasonOf = (x) => [x.L.ok ? null : 'letters:' + x.L.reason, x.I.ok ? null : 'icons:' + x.I.reason]
+        .filter(Boolean).join('; ') || null;
+
+    // 单模型路径。若配了备份模型且主模型没给出结论，用备份重试一次 ——
+    // 注意这是**串行补救**，不是并行互校：实测互校会把主模型的正确结论和备模型的
+    // 错误结论摆成同等权重（DeepSeek+Qwen 只有 8/9，而 DeepSeek 单独 9/9）。
+    if (!B) {
+        if (A.ok || !visionFallback) {
+            return {
+                ok: A.ok,
+                row: A.row,
+                col: A.col,
+                verdict: A.ok ? 'single-model' : null,
+                reason: reasonOf(A),
+                detail: { letters: A.L, icons: A.I },
+            };
+        }
+        const F = await runOne(visionFallback);
+        return {
+            ok: F.ok,
+            row: F.row,
+            col: F.col,
+            verdict: F.ok ? 'fallback-model' : null,
+            reason: F.ok ? null : 'primary-failed(' + (reasonOf(A) || '?') + '); fallback-failed(' + (reasonOf(F) || '?') + ')',
+            detail: { letters: F.L, icons: F.I, primaryReason: reasonOf(A) },
+        };
+    }
+
+    // 互校：两路都得出结论且完全一致才采信；任何一路没结论、或结论不同，一律弃权。
+    const agree = A.ok && B.ok && A.row === B.row && A.col === B.col;
+    const reason = agree ? null
+        : (!A.ok || !B.ok)
+            ? 'model-abstain(' + [reasonOf(A), reasonOf(B)].filter(Boolean).join(' | ') + ')'
+            : 'models-disagree(primary=' + A.row + ',' + A.col + ' secondary=' + B.row + ',' + B.col + ')';
     return {
-        ok: L.ok && I.ok,
-        row: L.ok ? L.match : null,
-        col: I.ok ? I.match : null,
-        reason: [L.ok ? null : 'letters:' + L.reason, I.ok ? null : 'icons:' + I.reason].filter(Boolean).join('; ') || null,
-        detail: { letters: L, icons: I },
+        ok: agree,
+        row: agree ? A.row : null,
+        col: agree ? A.col : null,
+        verdict: agree ? 'cross-model-agree' : null,
+        reason,
+        detail: { letters: A.L, icons: A.I, secondaryLetters: B.L, secondaryIcons: B.I },
     };
 }
 

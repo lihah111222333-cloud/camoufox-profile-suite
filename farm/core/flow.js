@@ -1237,8 +1237,11 @@ export class FlowRunner {
         const { readIdentity } = await import('./adapters/arkose-coords.mjs');
 
         if (this.deps.vision && geom?.pairs?.letters) {
+            // 主模型读不出/不确定时，用备份模型串行补一次（不是并行互校：
+            // 互校会把主模型的正确结论和备模型的错误结论摆成同等权重，实测更差）。
             const r = await readIdentity({
                 vision: this.deps.vision,
+                visionFallback: this.deps.visionFallback || null,
                 geom,
                 samples: Number(step?.arkoseVotes || 3),
                 minAgree: Number(step?.arkoseMinAgree || 2)

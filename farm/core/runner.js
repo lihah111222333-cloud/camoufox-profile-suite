@@ -114,40 +114,43 @@ async function runJob({ job, options, ledger, log }) {
         const proxy = rawProxy ? String(rawProxy).replace(/^socks5h:\/\//i, 'socks5://') : null;
         if (proxy) log?.(`[${profileId}] 出口: ${String(proxy).replace(/:[^:@/]+@/, ':***@')}`);
 
-        manager = await createAndStartProfile(profileId, proxy, {
+        // WebGL renderer 去破绽：分两步做，因为 vendor 不能直接覆盖。
+        //
+        // 约束（2026-12-08 二分实测）：
+        //   只传 webGl:renderer            -> 启动正常、破绽消除
+        //   传 webGl:vendor（哪怕配套）    -> camoufox 启动直接失败
+        // 所以 vendor 只能由 camoufox 自己抽，renderer 必须与「本次抽到的 vendor」配套，
+        // 否则会制造新矛盾（实测出现过 vendor=NVIDIA 配 renderer=AMD）。
+        // 做法：先正常启动 -> 读真实 vendor -> 若 renderer 带 ', or similar' 就带配套值重启一次。
+        // 代价一次额外启动（约 3s），换来 renderer 从「所有 profile 共用的可识别标记」
+        // 变成「与 vendor 配套的真实形态」。
+        const baseOpts = {
             os: env.os,
-            // 关掉 geoip 推断：本机出口经代理常常不在目标国（实测 US 单实际出口日本），
-            // Camoufox 会据此把语言设成日文，页面返回「メールアドレスで続行」，
-            // 英文选择器全部失配，最终报成「按钮不可点」。语言/时区一律由目标国别显式给定。
             geoip: false,
             locale: env.locale,
             timezoneId: env.timezone,
-            // camoufox 自带的 humanize 层不走原生 Playwright 事件链：它把 page/element 包成
-            // Actions，click 在 measure→here 处抛 "(intermediate value) is not iterable"，
-            // 异常被上游 catch 吞掉后降级成"直接写值"，受控组件（React）收不到 onChange，
-            // 表现为「值写对了但按钮一直 disabled」。实测：humanize=false 时按钮 enabled。
-            // 人工节奏改由 flow.typeInto → human-behavior.humanType 承担（原生 ElementHandle.type）。
             humanize: false,
             firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
-            // WebGL renderer 去破绽。
-            //
-            // camoufox 的指纹预设库里 284 条 renderer 全部以 ", or similar" 结尾
-            // (dist/data-files/fingerprint-presets-v150.json)；它把这个后缀当模糊化，
-            // 但真实浏览器永远不会返回这种字符串 —— 任何读 UNMASKED_RENDERER_WEBGL 的
-            // 检测脚本一眼就能认出这是 camoufox，而且这个标记是所有 profile 共用的。
-            //
-            // 实测 2026-12-07：不覆盖时 renderer 形如
-            //   "ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0), or similar"
-            // 用 config 覆盖后变成干净的真实形态
-            //   "ANGLE (NVIDIA, NVIDIA GeForce RTX 3060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
-            // 覆盖键名来自 camoufox/dist/fingerprints.js:1203 config["webGl:renderer"]。
-            // config 覆盖单独验证过有效（renderer 破绽消除），但接进 runner 后
-            // createAndStartProfile 直接抛「Camoufox profile initialization failed」，
-            // 二分测试里同样的 config 参数却能正常启动 —— 差异待定位（可能与 farm 传入的
-            // profileId 形态或 env 组合有关）。先按「已验证路径不得被未验证实现破坏」的原则
-            // 回退，避免把 digitalocean/outlook 的启动一起打挂。
-            ...(env.webglConfig ? { config: env.webglConfig } : {})
-        });
+        };
+        manager = await createAndStartProfile(profileId, proxy, baseOpts);
+        {
+            const { readWebgl, pickRendererFor, OR_SIMILAR_SUFFIX } = await import('./webgl-fp.js');
+            let fp = await readWebgl(await manager.getPage()).catch(() => ({ vendor: null, renderer: null }));
+            if (fp.renderer && String(fp.renderer).endsWith(OR_SIMILAR_SUFFIX)) {
+                const fixed = pickRendererFor(fp.vendor);
+                if (fixed) {
+                    log?.('[' + profileId + '] WebGL 破绽修复: vendor=' + fp.vendor + ' renderer=' + String(fp.renderer).slice(0, 48) + '... -> 配套值');
+                    try { await manager.stop?.(); } catch { /* 已关 */ }
+                    manager = await createAndStartProfile(profileId + '-fp', proxy, { ...baseOpts, config: { 'webGl:renderer': fixed } });
+                    fp = await readWebgl(await manager.getPage()).catch(() => ({ vendor: null, renderer: null }));
+                    log?.('[' + profileId + '] 修复后 renderer=' + String(fp.renderer).slice(0, 64));
+                } else {
+                    log?.('[' + profileId + '] 预设库无匹配 vendor=' + fp.vendor + '，保留原样');
+                }
+            } else {
+                log?.('[' + profileId + '] WebGL renderer 无破绽，无需修复');
+            }
+        }
 
         const page = await manager.getPage();
         // 站点按 Accept-Language 本地化时，英文选择器会在越南/日本出口下全部失配。
@@ -193,6 +196,8 @@ async function runJob({ job, options, ledger, log }) {
                 handoff: options.handoff,
                 // 视觉模型：只用于「看得见的那一类」挑战；PoW/行为型由 flow 内部短路转人工
                 vision: options.vision,
+                // 备份视觉通道：主模型没给出结论时串行重试一次（不是并行互校）
+                visionFallback: options.visionFallback,
                 // 单变量对照开关：true 时强制原生点击，绕过 effectGate
                 plainClick: options.plainClick,
                 // 远端带来的另一套邮箱池（IMAP/HTTP 通道），与本地的 adapters/mailbox-pool 并存：

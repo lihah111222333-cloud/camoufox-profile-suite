@@ -310,18 +310,45 @@ async function cmdLogin(args) {
     }
 }
 
-/** 视觉挑战识别：有 key 就启用（领导部署的 tp4 模型），否则不注入让 flow 直接走人工 */
+/**
+ * 视觉通道装配（2026-12-08 调优后的顺序）：
+ *   主 = DeepSeek-V4.1-Flash（有 DEEPSEEK_API_KEY 时）   —— 9/9、约 26s/题
+ *   备 = 自部署 Qwen3-VL-8B（有 TP4 key 时）              —— 主模型没结论时串行补一次
+ * 都缺 → 不注入，flow 会走「落盘对比图 + 等人工回填」的降级路径。
+ *
+ * 注意：这两个是**主/备**关系，不是并行互校。实测互校会把主模型的正确结论
+ * 和备模型的错误结论摆成同等权重（DeepSeek+Qwen 互校只有 8/9，而 DeepSeek 单独 9/9）。
+ */
 async function buildVision(args) {
-    const visionKey = args['vision-key'] || process.env.TP4_VISION_KEY;
-    const qwenKey = args['qwen-key'] || process.env.TP4_QWEN_KEY;
-    if (!visionKey || !qwenKey) return undefined;
-    const { createVisionCaptcha } = await import('../core/adapters/vision-captcha.mjs');
-    return createVisionCaptcha({
-        visionUrl: args['vision-url'] || process.env.TP4_VISION_URL,
-        qwenUrl: args['qwen-url'] || process.env.TP4_QWEN_URL,
-        visionKey, qwenKey,
-        log: (m) => console.log(m),
-    });
+    const qwenVisible = args['no-qwen'] ? false : Boolean(
+        (args['vision-key'] || process.env.TP4_VISION_KEY) && (args['qwen-key'] || process.env.TP4_QWEN_KEY));
+    const deepseekVisible = args['no-deepseek'] ? false : Boolean(
+        args['deepseek-key'] || process.env.DEEPSEEK_API_KEY);
+
+    let qwen = null;
+    if (qwenVisible) {
+        const { createVisionCaptcha } = await import('../core/adapters/vision-captcha.mjs');
+        qwen = createVisionCaptcha({
+            visionUrl: args['vision-url'] || process.env.TP4_VISION_URL,
+            qwenUrl: args['qwen-url'] || process.env.TP4_QWEN_URL,
+            visionKey: args['vision-key'] || process.env.TP4_VISION_KEY,
+            qwenKey: args['qwen-key'] || process.env.TP4_QWEN_KEY,
+            log: (m) => console.log(m),
+        });
+    }
+    if (deepseekVisible) {
+        const { createDeepseekVision } = await import('../core/adapters/deepseek-vision.mjs');
+        const deepseek = createDeepseekVision({
+            apiKey: args['deepseek-key'] || process.env.DEEPSEEK_API_KEY,
+            baseUrl: args['deepseek-url'] || process.env.DEEPSEEK_BASE_URL,
+            model: args['deepseek-model'] || process.env.DEEPSEEK_MODEL,
+            log: (m) => console.log(m),
+        });
+        // DeepSeek 主、Qwen 备（备可为空）
+        return { primary: deepseek, fallback: qwen || undefined };
+    }
+    if (qwen) return { primary: qwen, fallback: undefined };
+    return undefined;
 }
 
 /** 热接管控制器：只在显式 --handoff 时启用（默认关，避免无人值守时白等 5 分钟） */
@@ -427,7 +454,10 @@ async function cmdRun(args) {
             : undefined,
         mailbox: await buildMailboxPool(args, (m) => console.log(m)),
         handoff: await buildHandoff(args),
-        vision: await buildVision(args),
+        ...await (async () => {
+            const v = await buildVision(args);
+            return v ? { vision: v.primary, visionFallback: v.fallback } : {};
+        })(),
         // --plain-click：强制原生点击，用于对照 effectGate 的影响（排查用）
         plainClick: Boolean(args['plain-click']),
         // --locale / --timezone：隔离「语言时区」这一个变量（排查用）
