@@ -287,6 +287,30 @@ const SIGNIN_MODAL_OTP = [
     { kind: 'waitVisible', ready: [{ urlPattern: '/onboarding' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 45000 }
 ];
 
+// 「语言横幅 + 邮箱 + reCAPTCHA v2 复选框 + 邮箱码」型（mexc 实测，2026-12-08）：
+//   页面按 IP 渲染语言（VN 出口是越南语），并弹 Ant Design Modal 语言横幅，
+//   关闭键 innerText 为空、只有 aria-label="Close" —— 用 :has-text 匹配不到（实测 Close 数=0）。
+//   横幅不关，Continue 被盖住，点击静默点空（pre_check 都不发）。
+//   关掉后：填邮箱 → Continue → POST /ucenter/api/mix_reg_login/pre_check 200 {"success":true,"data":true}
+//   → 弹 "Security Verification" + reCAPTCHA v2 "I'm not a robot" 复选框（可见型，不是 invisible）
+//   → 人工点一次 → 发码。
+//   reCAPTCHA v2 的题图是 canvas 现画、在 cross-origin iframe 里，外层读不到 —— 机器解不了，
+//   只能 handoff 人工点。这是硬边界，不是实现问题。
+const BANNER_EMAIL_RECAPTCHA_OTP = [
+    { kind: 'goto', url: '$signupUrl', settleMs: 2500 },
+    // 关语言横幅：必须在填邮箱之前，否则 Continue 被盖住
+    { kind: 'dismissOverlays', timeout: 6000, maxClicks: 2 },
+    { kind: 'fill', to: 'emailInput', value: '$email' },
+    { kind: 'check', to: 'agreeCheckbox', optional: true },
+    // 这一步会弹 reCAPTCHA；handoff 模式下交给人点
+    { kind: 'click', to: 'submitButton', requestsEmail: true, receiptWaitMs: 4000 },
+    { kind: 'captcha', timeout: 180000, handoff: true, handoffRetrySubmit: 'submitButton' },
+    { kind: 'waitVisible', ready: [{ key: 'emailCodeInput' }], dismissOnStall: true, timeout: 40000 },
+    { kind: 'emailOtp', codeTo: 'emailCodeInput', timeout: 120000 },
+    { kind: 'click', to: 'continueButton', optional: true, timeout: 8000 },
+    { kind: 'waitAny', to: ['successMarker', 'emailCodeInput'], timeout: 45000 }
+];
+
 // 「网关分流 + 跨 URL 表单」型（digitalocean 实测）：
 //   /registrations/new 首屏只有一个 TOS checkbox + 三个 SSO 按钮，没有邮箱字段；
 //   必须 ① 关 OneTrust ② 勾 TOS（不勾会报 "Agreeing to the terms is required" 且 URL 不变）
@@ -568,13 +592,25 @@ export const TARGETS = Object.freeze({
         signupUrl: 'https://www.mexc.com/register',
         phoneStage: PHONE_STAGE.WITHDRAWAL, captcha: 'recaptcha-v2',
         limits: { perEnvPerDay: 2, perIpPerDay: 3, minIntervalMs: 8 * 60_000 },
+        // UI 语言固定英文：--countries VN 会给 vi-VN，站点据此渲染越南语界面
+        forceLocale: 'en-US',
         // 远端 TP5 实测：邮箱框是 input#mx_sign_account_mixed_input（混合输入，不是 type=email）
+        // 2026-12-08 实测：页面会弹「选择语言」横幅（越南语 "Chọn ngôn ngữ..."），
+        // 通用 overlayClose 一个都不命中，横幅盖住 Continue 导致点击静默点空。加专属候选。
         selectors: {
             emailInput: ['input#mx_sign_account_mixed_input', 'input[aria-label*="email" i]', 'input[type="email"]'],
             continueButton: ['button[type="submit"]', 'button:has-text("Continue")'],
-            submitButton: ['button[type="submit"]', 'button:has-text("Continue")']
+            submitButton: ['button[type="submit"]', 'button:has-text("Continue")'],
+            // 语言横幅是 Ant Design Modal：关闭键是 button.ant-modal-close[aria-label="Close"]，
+            // innerText 为空 —— 用 :has-text("Close") 匹配不到（实测 Close 数=0），必须按 aria-label 选。
+            // 2026-12-08 实测：不关横幅时 Continue 被盖住，点击静默点空，pre_check 都不发。
+            overlayClose: [
+                'button.ant-modal-close[aria-label="Close"]',
+                'button[aria-label="Close"]',
+                'button[aria-label*="close" i]',
+            ],
         },
-        flow: EMAIL_FIRST_THEN_OTP
+        flow: BANNER_EMAIL_RECAPTCHA_OTP
     }),
     gate: def({
         id: 'gate', label: 'Gate.io', sku: SKU.EXCHANGE, tier: 'tier2',
