@@ -91,6 +91,8 @@ export class FlowRunner {
             // identity 里已经有 dob / country（identity.js:128-140），但之前没暴露成模板变量，
             // 导致生日页、国家选择这类步骤无法用 $birthYear 之类的占位符，只能硬编码。
             firstName: identity.firstName || '',
+            // chatgpt 的 "How old are you?" 页要数字年龄；按 dob 算，与身份一致，下限 18
+            age: identity.dob ? Math.max(18, new Date().getFullYear() - identity.dob.year - (new Date().getMonth() + 1 < identity.dob.month ? 1 : 0)) : 30,
             lastName: identity.lastName || '',
             birthYear: identity.dob?.year ?? '',
             birthMonth: identity.dob?.month ?? '',
@@ -993,7 +995,17 @@ export class FlowRunner {
             let frame = null;
             let armed = false;
             let dumped = false;
+            // URL 轨迹：失败时最需要的证据是「页面到底有没有去过挑战页」。
+            // do16 失败时主文档停在 /registrations/new 且 body 为空，
+            // 但单看那一刻的快照分不清「没跳过去」还是「跳过去又弹回来了」——
+            // 所以每变一次 URL 都记一行，事后能还原轨迹。
+            let lastUrl = null;
             while (Date.now() < rDeadline) {
+                const curUrl = (() => { try { return this.page.url(); } catch { return null; } })();
+                if (curUrl && curUrl !== lastUrl) {
+                    this.log('[arkose] URL 变化 → ' + String(curUrl).slice(0, 110));
+                    lastUrl = curUrl;
+                }
                 frame = await this.findArkoseFrame();
                 if (frame) {
                     this.vars.arkoseMark = this.vars.arkoseImages ? this.vars.arkoseImages.seq : 0;

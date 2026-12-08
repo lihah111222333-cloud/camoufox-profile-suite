@@ -152,6 +152,20 @@ async function runJob({ job, options, ledger, log }) {
             const fp = await readWebgl(await manager.getPage()).catch(() => ({}));
             const broken = String(fp.renderer || '').includes(OR_SIMILAR_SUFFIX);
             log?.('[' + profileId + '] 指纹读数: vendor=' + fp.vendor + ' screen=' + fp.screen + ' ua=' + String(fp.ua || '').slice(-22) + ' renderer=' + String(fp.renderer || '').slice(0, 52) + (broken ? ' [带 or similar]' : ' [干净]'));
+
+            // 几何自洽断言：窗口不能比屏幕还大（真机上不可能出现的外观）。
+            // camoufox 每次启动随机抽预设，预设的 screen 与 window 各自独立决定，
+            // 实测出现过 outerWidth=1936 > screen.width=1440 这种组合；
+            // 这类破绽不会报错、也不会挂，只会静默地跟着账号走 —— 所以必须读回来看。
+            const geo = await manager.getPage().then((p) => p.evaluate(() => ({
+                ow: outerWidth, oh: outerHeight, sw: screen.width, sh: screen.height, dpr: devicePixelRatio,
+            }))).catch(() => null);
+            if (geo) {
+                const incoherent = geo.ow > geo.sw || geo.oh > geo.sh;
+                log?.('[' + profileId + '] 几何读数: outer=' + geo.ow + 'x' + geo.oh +
+                    ' screen=' + geo.sw + 'x' + geo.sh + ' dpr=' + geo.dpr +
+                    (incoherent ? ' [不自洽:窗口大于屏幕]' : ' [自洽]'));
+            }
         }
 
         const page = await manager.getPage();
