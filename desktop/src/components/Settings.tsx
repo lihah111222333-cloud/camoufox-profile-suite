@@ -543,12 +543,14 @@ function About({ shell, support }: { shell: Shell; support: boolean }) {
             style={{ width: 14, height: 14, accentColor: "var(--accent)" }}
             checked={autoCheck}
             onChange={(e) => {
+              const val = e.target.checked ? "on" : "off";
               setAutoCheck(e.target.checked);
               try {
-                localStorage.setItem("fury.update.auto", e.target.checked ? "on" : "off");
+                localStorage.setItem("fury.update.auto", val);
               } catch {
                 /* a private window: the choice lasts this session */
               }
+              void api.setUiPrefs({ update_auto: val }).catch(() => {});
             }}
           />
           {t("about.autoCheck")}

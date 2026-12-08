@@ -316,10 +316,10 @@ export const LOCALE_FALLBACK_CHAINS = Object.freeze([
     Object.freeze(['de-AT', 'de-DE', 'de', 'en-US', 'en']),
     Object.freeze(['de-CH', 'de-DE', 'de', 'en-US', 'en']),
     Object.freeze(['el-GR', 'el']),
+    Object.freeze(['en-US', 'en']),
     Object.freeze(['en-GB', 'en-US', 'en']),
     Object.freeze(['en-AU', 'en-GB', 'en-US', 'en']),
     Object.freeze(['en-CA', 'en-US', 'en']),
-    Object.freeze(['en-US', 'en']),
     Object.freeze(['es-ES', 'es']),
     Object.freeze(['es-MX', 'es-419', 'es', 'en-US', 'en']),
     Object.freeze(['es-AR', 'es-419', 'es']),
@@ -327,7 +327,7 @@ export const LOCALE_FALLBACK_CHAINS = Object.freeze([
     Object.freeze(['et-EE', 'et', 'en-US', 'en']),
     Object.freeze(['fa', 'en-US', 'en']),
     Object.freeze(['fi-FI', 'fi', 'en-US', 'en']),
-    Object.freeze(['fil', 'fil-PH', 'tl', 'en-US', 'en']),
+    Object.freeze(['fil-PH', 'fil', 'tl', 'en-US', 'en']),
     Object.freeze(['fr-FR', 'fr', 'en-US', 'en']),
     Object.freeze(['fr-CA', 'fr', 'en-CA', 'en-US', 'en']),
     Object.freeze(['gu-IN', 'gu', 'hi-IN', 'hi', 'en-US', 'en']),
@@ -339,13 +339,16 @@ export const LOCALE_FALLBACK_CHAINS = Object.freeze([
     Object.freeze(['it-IT', 'it', 'en-US', 'en']),
     Object.freeze(['ja-JP', 'ja', 'en-US', 'en']),
     Object.freeze(['ja', 'en-US', 'en']),
+    Object.freeze(['km-KH', 'km', 'en-US', 'en']),
     Object.freeze(['kn-IN', 'kn', 'en-US', 'en']),
     Object.freeze(['ko-KR', 'ko', 'en-US', 'en']),
+    Object.freeze(['lo-LA', 'lo', 'en-US', 'en']),
     Object.freeze(['lt', 'en-US', 'en', 'ru', 'pl']),
     Object.freeze(['lv-LV', 'lv', 'en-US', 'en']),
     Object.freeze(['ml-IN', 'ml', 'en-US', 'en']),
     Object.freeze(['mr-IN', 'mr', 'hi-IN', 'hi', 'en-US', 'en']),
     Object.freeze(['ms-MY', 'ms', 'en-US', 'en']),
+    Object.freeze(['my-MM', 'my', 'en-US', 'en']),
     Object.freeze(['nb-NO', 'nb', 'no', 'nn', 'en-US', 'en']),
     Object.freeze(['nl-NL', 'nl', 'en-US', 'en']),
     Object.freeze(['pl-PL', 'pl', 'en-US', 'en']),
@@ -404,15 +407,34 @@ export const COUNTRY_GEO_PROFILE_CATALOG = Object.freeze({
     MY: Object.freeze({ country: 'MY', primaryLang: 'ms-MY', timeZone: 'Asia/Kuala_Lumpur', allTimeZones: Object.freeze(['Asia/Kuala_Lumpur']) }),
     TH: Object.freeze({ country: 'TH', primaryLang: 'th-TH', timeZone: 'Asia/Bangkok', allTimeZones: Object.freeze(['Asia/Bangkok']) }),
     VN: Object.freeze({ country: 'VN', primaryLang: 'vi-VN', timeZone: 'Asia/Ho_Chi_Minh', allTimeZones: Object.freeze(['Asia/Ho_Chi_Minh']) }),
+    KH: Object.freeze({ country: 'KH', primaryLang: 'km-KH', timeZone: 'Asia/Phnom_Penh', allTimeZones: Object.freeze(['Asia/Phnom_Penh']) }),
+    LA: Object.freeze({ country: 'LA', primaryLang: 'lo-LA', timeZone: 'Asia/Vientiane', allTimeZones: Object.freeze(['Asia/Vientiane']) }),
+    MM: Object.freeze({ country: 'MM', primaryLang: 'my-MM', timeZone: 'Asia/Yangon', allTimeZones: Object.freeze(['Asia/Yangon']) }),
     ID: Object.freeze({ country: 'ID', primaryLang: 'id-ID', timeZone: 'Asia/Jakarta', allTimeZones: Object.freeze(['Asia/Jakarta']) }),
     PH: Object.freeze({ country: 'PH', primaryLang: 'fil-PH', timeZone: 'Asia/Manila', allTimeZones: Object.freeze(['Asia/Manila']) }),
     IN: Object.freeze({ country: 'IN', primaryLang: 'hi-IN', timeZone: 'Asia/Kolkata', allTimeZones: Object.freeze(['Asia/Kolkata']) }),
+    PK: Object.freeze({ country: 'PK', primaryLang: 'en-US', timeZone: 'Asia/Karachi', allTimeZones: Object.freeze(['Asia/Karachi']) }),
+    BD: Object.freeze({ country: 'BD', primaryLang: 'bn-BD', timeZone: 'Asia/Dhaka', allTimeZones: Object.freeze(['Asia/Dhaka']) }),
     AE: Object.freeze({ country: 'AE', primaryLang: 'ar-AE', timeZone: 'Asia/Dubai', allTimeZones: Object.freeze(['Asia/Dubai']) }),
     SA: Object.freeze({ country: 'SA', primaryLang: 'ar-SA', timeZone: 'Asia/Riyadh', allTimeZones: Object.freeze(['Asia/Riyadh']) }),
+    EG: Object.freeze({ country: 'EG', primaryLang: 'ar-EG', timeZone: 'Africa/Cairo', allTimeZones: Object.freeze(['Africa/Cairo']) }),
+    ZA: Object.freeze({ country: 'ZA', primaryLang: 'en-ZA', timeZone: 'Africa/Johannesburg', allTimeZones: Object.freeze(['Africa/Johannesburg']) }),
+    NG: Object.freeze({ country: 'NG', primaryLang: 'en-NG', timeZone: 'Africa/Lagos', allTimeZones: Object.freeze(['Africa/Lagos']) }),
     IL: Object.freeze({ country: 'IL', primaryLang: 'he-IL', timeZone: 'Asia/Jerusalem', allTimeZones: Object.freeze(['Asia/Jerusalem']) }),
+    NZ: Object.freeze({ country: 'NZ', primaryLang: 'en-NZ', timeZone: 'Pacific/Auckland', allTimeZones: Object.freeze(['Pacific/Auckland']) }),
+    IE: Object.freeze({ country: 'IE', primaryLang: 'en-IE', timeZone: 'Europe/Dublin', allTimeZones: Object.freeze(['Europe/Dublin']) }),
+    BE: Object.freeze({ country: 'BE', primaryLang: 'nl-BE', timeZone: 'Europe/Brussels', allTimeZones: Object.freeze(['Europe/Brussels']) }),
+    BG: Object.freeze({ country: 'BG', primaryLang: 'bg-BG', timeZone: 'Europe/Sofia', allTimeZones: Object.freeze(['Europe/Sofia']) }),
+    SK: Object.freeze({ country: 'SK', primaryLang: 'sk-SK', timeZone: 'Europe/Bratislava', allTimeZones: Object.freeze(['Europe/Bratislava']) }),
+    HR: Object.freeze({ country: 'HR', primaryLang: 'hr-HR', timeZone: 'Europe/Zagreb', allTimeZones: Object.freeze(['Europe/Zagreb']) }),
+    RS: Object.freeze({ country: 'RS', primaryLang: 'sr-RS', timeZone: 'Europe/Belgrade', allTimeZones: Object.freeze(['Europe/Belgrade']) }),
+    KZ: Object.freeze({ country: 'KZ', primaryLang: 'ru-RU', timeZone: 'Asia/Almaty', allTimeZones: Object.freeze(['Asia/Almaty']) }),
     BR: Object.freeze({ country: 'BR', primaryLang: 'pt-BR', timeZone: 'America/Sao_Paulo', allTimeZones: Object.freeze(['America/Sao_Paulo']) }),
     MX: Object.freeze({ country: 'MX', primaryLang: 'es-MX', timeZone: 'America/Mexico_City', allTimeZones: Object.freeze(['America/Mexico_City']) }),
-    AR: Object.freeze({ country: 'AR', primaryLang: 'es-AR', timeZone: 'America/Argentina/Buenos_Aires', allTimeZones: Object.freeze(['America/Argentina/Buenos_Aires']) })
+    AR: Object.freeze({ country: 'AR', primaryLang: 'es-AR', timeZone: 'America/Argentina/Buenos_Aires', allTimeZones: Object.freeze(['America/Argentina/Buenos_Aires']) }),
+    CO: Object.freeze({ country: 'CO', primaryLang: 'es-CO', timeZone: 'America/Bogota', allTimeZones: Object.freeze(['America/Bogota']) }),
+    CL: Object.freeze({ country: 'CL', primaryLang: 'es-CL', timeZone: 'America/Santiago', allTimeZones: Object.freeze(['America/Santiago']) }),
+    PE: Object.freeze({ country: 'PE', primaryLang: 'es-PE', timeZone: 'America/Lima', allTimeZones: Object.freeze(['America/Lima']) })
 });
 
 /**
@@ -477,7 +499,18 @@ export const OS_SPEECH_VOICES_CATALOG = Object.freeze({
         Object.freeze({ name: 'Mariska', lang: 'hu-HU', voiceURI: 'com.apple.voice.compact.hu-HU.Mariska' }),
         Object.freeze({ name: 'Melina', lang: 'el-GR', voiceURI: 'com.apple.voice.compact.el-GR.Melina' }),
         Object.freeze({ name: 'Carmit', lang: 'he-IL', voiceURI: 'com.apple.voice.compact.he-IL.Carmit' }),
-        Object.freeze({ name: 'Maged', lang: 'ar-SA', voiceURI: 'com.apple.voice.compact.ar-001.Maged' })
+        Object.freeze({ name: 'Maged', lang: 'ar-SA', voiceURI: 'com.apple.voice.compact.ar-001.Maged' }),
+        Object.freeze({ name: 'Amira', lang: 'ms-MY', voiceURI: 'com.apple.voice.compact.ms-MY.Amira' }),
+        Object.freeze({ name: 'Linh', lang: 'vi-VN', voiceURI: 'com.apple.voice.compact.vi-VN.Linh' }),
+        Object.freeze({ name: 'Lekha', lang: 'hi-IN', voiceURI: 'com.apple.voice.compact.hi-IN.Lekha' }),
+        Object.freeze({ name: 'Piya', lang: 'bn-IN', voiceURI: 'com.apple.voice.compact.bn-IN.Paya' }),
+        Object.freeze({ name: 'Daria', lang: 'bg-BG', voiceURI: 'com.apple.voice.compact.bg-BG.Daria' }),
+        Object.freeze({ name: 'Ellen', lang: 'nl-BE', voiceURI: 'com.apple.voice.compact.nl-BE.Ellen' }),
+        Object.freeze({ name: 'Ioana', lang: 'ro-RO', voiceURI: 'com.apple.voice.compact.ro-RO.Ioana' }),
+        Object.freeze({ name: 'Joana', lang: 'pt-PT', voiceURI: 'com.apple.voice.compact.pt-PT.Joana' }),
+        Object.freeze({ name: 'Lana', lang: 'hr-HR', voiceURI: 'com.apple.voice.compact.hr-HR.Lana' }),
+        Object.freeze({ name: 'Laura', lang: 'sk-SK', voiceURI: 'com.apple.voice.compact.sk-SK.Laura' }),
+        Object.freeze({ name: 'Lesya', lang: 'uk-UA', voiceURI: 'com.apple.voice.compact.uk-UA.Lesya' })
     ]),
     linux: Object.freeze([
         Object.freeze({ name: 'English (America)', lang: 'en-US', voiceURI: 'urn:moz-tts:speechd:English%20(America)?en' }),
@@ -489,7 +522,20 @@ export const OS_SPEECH_VOICES_CATALOG = Object.freeze({
         Object.freeze({ name: 'Portuguese (Brazil)', lang: 'pt-BR', voiceURI: 'urn:moz-tts:speechd:Portuguese%20(Brazil)?pt-br' }),
         Object.freeze({ name: 'Russian', lang: 'ru-RU', voiceURI: 'urn:moz-tts:speechd:Russian?ru' }),
         Object.freeze({ name: 'Mandarin', lang: 'zh-CN', voiceURI: 'urn:moz-tts:speechd:Mandarin?zh' }),
-        Object.freeze({ name: 'Japanese', lang: 'ja-JP', voiceURI: 'urn:moz-tts:speechd:Japanese?ja' })
+        Object.freeze({ name: 'Japanese', lang: 'ja-JP', voiceURI: 'urn:moz-tts:speechd:Japanese?ja' }),
+        Object.freeze({ name: 'Vietnamese (Northern)', lang: 'vi-VN', voiceURI: 'urn:moz-tts:speechd:Vietnamese%20(Northern)?vi' }),
+        Object.freeze({ name: 'Thai', lang: 'th-TH', voiceURI: 'urn:moz-tts:speechd:Thai?th' }),
+        Object.freeze({ name: 'Indonesian', lang: 'id-ID', voiceURI: 'urn:moz-tts:speechd:Indonesian?id' }),
+        Object.freeze({ name: 'Malay', lang: 'ms-MY', voiceURI: 'urn:moz-tts:speechd:Malay?ms' }),
+        Object.freeze({ name: 'Bengali', lang: 'bn-BD', voiceURI: 'urn:moz-tts:speechd:Bengali?bn' }),
+        Object.freeze({ name: 'Myanmar (Burmese)', lang: 'my-MM', voiceURI: 'urn:moz-tts:speechd:Myanmar%20(Burmese)?my' }),
+        Object.freeze({ name: 'Hindi', lang: 'hi-IN', voiceURI: 'urn:moz-tts:speechd:Hindi?hi' }),
+        Object.freeze({ name: 'Bulgarian', lang: 'bg-BG', voiceURI: 'urn:moz-tts:speechd:Bulgarian?bg' }),
+        Object.freeze({ name: 'Croatian', lang: 'hr-HR', voiceURI: 'urn:moz-tts:speechd:Croatian?hr' }),
+        Object.freeze({ name: 'Romanian', lang: 'ro-RO', voiceURI: 'urn:moz-tts:speechd:Romanian?ro' }),
+        Object.freeze({ name: 'Slovak', lang: 'sk-SK', voiceURI: 'urn:moz-tts:speechd:Slovak?sk' }),
+        Object.freeze({ name: 'Serbian', lang: 'sr-RS', voiceURI: 'urn:moz-tts:speechd:Serbian?sr' }),
+        Object.freeze({ name: 'Ukrainian', lang: 'uk-UA', voiceURI: 'urn:moz-tts:speechd:Ukrainian?uk' })
     ])
 });
 
@@ -1418,12 +1464,22 @@ export function expandCompatibleLanguages(primaryLangOrList) {
     if (input.length === 1) {
         const target = input[0];
         const lower = target.toLowerCase();
-        // Search exact match at index 0 first, then case-insensitive match
+        // 1. Exact match on chain primary (index 0)
         for (const chain of LOCALE_FALLBACK_CHAINS) {
             if (chain[0].toLowerCase() === lower) {
                 return [...chain];
             }
         }
+        // 2. Primary language prefix match for bare tags (e.g. 'en' -> 'en-US', 'ru' -> 'ru-RU', 'hi' -> 'hi-IN')
+        if (!lower.includes('-') && !lower.includes('_')) {
+            const prefix = `${lower}-`;
+            for (const chain of LOCALE_FALLBACK_CHAINS) {
+                if (chain[0].toLowerCase().startsWith(prefix)) {
+                    return [...chain];
+                }
+            }
+        }
+        // 3. Fallback to secondary member match only when no primary chain matches
         for (const chain of LOCALE_FALLBACK_CHAINS) {
             if (chain.some((item) => item.toLowerCase() === lower)) {
                 return [...chain];
@@ -1500,7 +1556,19 @@ export function buildAcceptLanguageHeader(languages) {
  */
 export function resolveCountryGeoProfile(countryCode = 'US', preferredTimeZone = null) {
     const code = String(countryCode || 'US').trim().toUpperCase();
-    const entry = COUNTRY_GEO_PROFILE_CATALOG[code] || COUNTRY_GEO_PROFILE_CATALOG.US;
+    const entry = COUNTRY_GEO_PROFILE_CATALOG[code] || null;
+    if (!entry) {
+        // Unknown ISO-2 country: preserve the real country code & preferredTimeZone
+        // instead of silently overwriting the country with US / America/New_York.
+        const languages = expandCompatibleLanguages('en-US');
+        return {
+            country: /^[A-Z]{2}$/.test(code) ? code : 'US',
+            primaryLang: languages[0],
+            languages,
+            acceptLanguage: buildAcceptLanguageHeader(languages),
+            timeZone: preferredTimeZone || 'UTC'
+        };
+    }
     const languages = expandCompatibleLanguages(entry.primaryLang);
     const acceptLanguage = buildAcceptLanguageHeader(languages);
     const timeZone =

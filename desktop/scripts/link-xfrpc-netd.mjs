@@ -16,6 +16,7 @@ const REPO_ROOT = path.resolve(DESKTOP_DIR, '..');
 export const VENDOR_NETD_DIR = path.join(DESKTOP_DIR, 'vendor', 'netd');
 
 const PLUGIN_EXT = process.platform === 'darwin' ? 'dylib' : 'so';
+export const MACOS_MIN_DEPLOYMENT_TARGET = process.env.MACOSX_DEPLOYMENT_TARGET || '13.5';
 export const REQUIRED_PLUGINS = [
     `libnetd_tls.${PLUGIN_EXT}`,
     `libnetd_dot.${PLUGIN_EXT}`,
@@ -163,6 +164,69 @@ function getGitHeadCommit(repoDir) {
     }
 }
 
+function parseVersionTuple(ver) {
+    return String(ver || '')
+        .trim()
+        .split('.')
+        .map((n) => Number.parseInt(n, 10))
+        .filter((n) => Number.isFinite(n));
+}
+
+function compareVersionTuples(a, b) {
+    const len = Math.max(a.length, b.length);
+    for (let i = 0; i < len; i += 1) {
+        const av = a[i] || 0;
+        const bv = b[i] || 0;
+        if (av !== bv) return av - bv;
+    }
+    return 0;
+}
+
+export function readMachOMinos(filePath) {
+    if (process.platform !== 'darwin' || !fs.existsSync('/usr/bin/otool')) return null;
+    try {
+        const out = execFileSync('/usr/bin/otool', ['-l', filePath], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'pipe']
+        });
+        let inBuildVersion = false;
+        for (const line of out.split('\n')) {
+            const trimmed = line.trim();
+            if (trimmed.startsWith('cmd LC_BUILD_VERSION')) {
+                inBuildVersion = true;
+                continue;
+            }
+            if (inBuildVersion && trimmed.startsWith('cmd ')) {
+                inBuildVersion = false;
+            }
+            if (inBuildVersion) {
+                const m = trimmed.match(/^minos\s+(\d+(?:\.\d+)*)$/);
+                if (m) return m[1];
+            }
+            const legacy = trimmed.match(/^version\s+(\d+(?:\.\d+)*)$/);
+            if (legacy && out.includes('LC_VERSION_MIN_MACOSX')) {
+                return legacy[1];
+            }
+        }
+    } catch {
+        // ignore non-Mach-O or otool probe failure
+    }
+    return null;
+}
+
+function anyMachOExceedsMinos(paths, maxMinos = MACOS_MIN_DEPLOYMENT_TARGET) {
+    if (process.platform !== 'darwin') return false;
+    const maxTuple = parseVersionTuple(maxMinos);
+    for (const p of paths) {
+        if (!fs.existsSync(p)) return true;
+        const minos = readMachOMinos(p);
+        if (minos && compareVersionTuples(parseVersionTuple(minos), maxTuple) > 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 function buildCoreHostIfNeeded(xfrpcDir, { rebuild = false, quiet = false } = {}) {
     const distHost = path.join(xfrpcDir, 'dist-host');
     const outputs = [
@@ -182,16 +246,31 @@ function buildCoreHostIfNeeded(xfrpcDir, { rebuild = false, quiet = false } = {}
         newestMtimeMs(path.join(xfrpcDir, 'src', 'plugins', 'revhttp'))
     );
 
-    if (!rebuild && oldestOut > 0 && oldestOut >= newestSrc) {
+    const minosTooHigh = anyMachOExceedsMinos(outputs, MACOS_MIN_DEPLOYMENT_TARGET);
+    if (!rebuild && !minosTooHigh && oldestOut > 0 && oldestOut >= newestSrc) {
         return false;
     }
 
     if (!quiet) {
-        console.log(`[xfrpc-link] Building xfrpc-ios host core & plugins from ${xfrpcDir}...`);
+        console.log(
+            `[xfrpc-link] Building xfrpc-ios host core & plugins from ${xfrpcDir}`
+            + (process.platform === 'darwin' ? ` (MACOSX_DEPLOYMENT_TARGET=${MACOS_MIN_DEPLOYMENT_TARGET})` : '')
+            + '...'
+        );
+    }
+    const buildEnv = {
+        ...process.env,
+        OUT_DIR: distHost
+    };
+    if (process.platform === 'darwin') {
+        buildEnv.MACOSX_DEPLOYMENT_TARGET = MACOS_MIN_DEPLOYMENT_TARGET;
+        const minFlag = `-mmacosx-version-min=${MACOS_MIN_DEPLOYMENT_TARGET}`;
+        buildEnv.CFLAGS = buildEnv.CFLAGS ? `${buildEnv.CFLAGS} ${minFlag}` : minFlag;
+        buildEnv.LDFLAGS = buildEnv.LDFLAGS ? `${buildEnv.LDFLAGS} ${minFlag}` : minFlag;
     }
     execFileSync('bash', [path.join(xfrpcDir, 'build_host_demo.sh')], {
         cwd: xfrpcDir,
-        env: { ...process.env, OUT_DIR: distHost },
+        env: buildEnv,
         stdio: quiet ? 'pipe' : 'inherit'
     });
     return true;
@@ -206,8 +285,9 @@ function buildNexusDohIfNeeded(xfrpcDir, { rebuild = false, quiet = false } = {}
     const outputPath = path.join(distHost, process.platform === 'win32' ? 'nexus-doh.exe' : 'nexus-doh');
     const oldestOut = oldestOutputMtimeMs([outputPath]);
     const newestSrc = newestMtimeMs(engineDir);
+    const minosTooHigh = anyMachOExceedsMinos([outputPath], MACOS_MIN_DEPLOYMENT_TARGET);
 
-    if (!rebuild && oldestOut > 0 && oldestOut >= newestSrc) {
+    if (!rebuild && !minosTooHigh && oldestOut > 0 && oldestOut >= newestSrc) {
         return { built: false, present: true, outputPath };
     }
 
@@ -227,6 +307,12 @@ function buildNexusDohIfNeeded(xfrpcDir, { rebuild = false, quiet = false } = {}
         ...process.env,
         CGO_ENABLED: '0'
     };
+    if (process.platform === 'darwin') {
+        goEnv.MACOSX_DEPLOYMENT_TARGET = MACOS_MIN_DEPLOYMENT_TARGET;
+        const minFlag = `-mmacosx-version-min=${MACOS_MIN_DEPLOYMENT_TARGET}`;
+        goEnv.CGO_CFLAGS = goEnv.CGO_CFLAGS ? `${goEnv.CGO_CFLAGS} ${minFlag}` : minFlag;
+        goEnv.CGO_LDFLAGS = goEnv.CGO_LDFLAGS ? `${goEnv.CGO_LDFLAGS} ${minFlag}` : minFlag;
+    }
     try {
         execFileSync(
             goBin,
@@ -337,24 +423,45 @@ export function linkXfrpcNetd({
     }
 
     // Preserve valid ad-hoc Mach-O code signatures on macOS so dlopen & launch never fail
-    if (process.platform === 'darwin' && updatedFiles.length > 0 && fs.existsSync('/usr/bin/codesign')) {
+    if (process.platform === 'darwin' && updatedFiles.length > 0) {
+        if (!fs.existsSync('/usr/bin/codesign')) {
+            throw new Error('[xfrpc-link] /usr/bin/codesign not found on macOS; cannot sign linked Mach-O artifacts.');
+        }
         try {
             execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', ...updatedFiles], {
                 stdio: quiet ? 'pipe' : 'inherit'
             });
-            // Recompute hashes after ad-hoc codesign so manifest matches on-disk bytes
-            for (const item of filesToLink) {
-                const st = fs.statSync(item.dst);
-                artifacts[item.rel] = {
-                    size: st.size,
-                    sourceSha256: artifacts[item.rel].sourceSha256,
-                    sha256: sha256File(item.dst)
-                };
-            }
+            execFileSync('/usr/bin/codesign', ['--verify', '--strict', ...updatedFiles], {
+                stdio: quiet ? 'pipe' : 'inherit'
+            });
         } catch (err) {
-            if (!quiet) {
-                console.warn(`[xfrpc-link] Warning: codesign failed: ${err?.message || err}`);
+            throw new Error(`[xfrpc-link] codesign failed for linked Mach-O artifacts: ${err?.message || err}`);
+        }
+        // Recompute hashes after ad-hoc codesign so manifest matches on-disk bytes
+        for (const item of filesToLink) {
+            const st = fs.statSync(item.dst);
+            artifacts[item.rel] = {
+                size: st.size,
+                sourceSha256: artifacts[item.rel].sourceSha256,
+                sha256: sha256File(item.dst)
+            };
+        }
+    }
+
+    // Verify all linked macOS Mach-O binaries respect MACOS_MIN_DEPLOYMENT_TARGET
+    if (process.platform === 'darwin') {
+        const maxTuple = parseVersionTuple(MACOS_MIN_DEPLOYMENT_TARGET);
+        const violations = [];
+        for (const item of filesToLink) {
+            const minos = readMachOMinos(item.dst);
+            if (minos && compareVersionTuples(parseVersionTuple(minos), maxTuple) > 0) {
+                violations.push(`${item.rel} (minos ${minos} > ${MACOS_MIN_DEPLOYMENT_TARGET})`);
             }
+        }
+        if (violations.length > 0) {
+            const msg = `[xfrpc-link] Linked Mach-O deployment target violation: ${violations.join(', ')}`;
+            if (strict) throw new Error(msg);
+            if (!quiet) console.warn(msg);
         }
     }
 

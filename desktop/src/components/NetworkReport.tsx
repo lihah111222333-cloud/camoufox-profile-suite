@@ -21,6 +21,7 @@ export function NetworkReport({
   proxy,
   checkerUrl,
   onClose,
+  onCompleted,
 }: {
   /** The proxy URL when the interface has one (local mode, or the form). */
   url?: string;
@@ -29,6 +30,7 @@ export function NetworkReport({
   proxy?: ProxySummary | null;
   checkerUrl?: string | null;
   onClose: () => void;
+  onCompleted?: (report: Diagnosis) => void;
 }) {
   const { t, say } = useI18n();
   const [report, setReport] = useState<Diagnosis | null>(null);
@@ -40,7 +42,11 @@ export function NetworkReport({
     setError(null);
     api
       .diagnoseProxy(url ?? "", checkerUrl ?? null, proxy?.id ?? null)
-      .then((r) => !cancelled && setReport(r))
+      .then((r) => {
+        if (cancelled) return;
+        setReport(r);
+        onCompleted?.(r);
+      })
       .catch((e) => !cancelled && setError(say(e)));
     return () => {
       cancelled = true;
@@ -48,7 +54,11 @@ export function NetworkReport({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, proxy?.id, checkerUrl]);
 
-  const stepName = (s: string) => t(`net.step.${s}` as never);
+  const stepName = (s: string) => {
+    const key = `net.step.${s}`;
+    const translated = t(key as never);
+    return translated === key ? s : translated;
+  };
   const code = (c: string | null | undefined, fallback: string) => {
     if (!c) return fallback;
     const key = `net.code.${c}`;

@@ -87,6 +87,11 @@ const LANGUAGE_SETS = [
   "ja-JP, ja, en-US, en",
   "ko-KR, ko, en-US, en",
   "zh-CN, zh, en-US, en",
+  "km-KH, km, en-US, en",
+  "th-TH, th, en-US, en",
+  "vi-VN, vi, en-US, en",
+  "id-ID, id, en-US, en",
+  "ms-MY, ms, en-US, en",
 ];
 
 /** "ANGLE (NVIDIA, NVIDIA GeForce RTX 4060 Direct3D11 vs_5_0 ps_5_0, D3D11)"
@@ -187,9 +192,9 @@ export function ProfileDialog({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const { t, say } = useI18n();
+  const { t, say, resolved } = useI18n();
   // The interface language, for naming languages in it.
-  const lang = document.documentElement.lang || "en";
+  const lang = resolved || "en";
   const [tab, setTab] = useState<Tab>(initialTab ?? "General");
   const [where, setWhere] = useState<"local" | "team">(origin);
   // The world this profile lives in, or will: an existing one keeps its own.
@@ -297,6 +302,7 @@ export function ProfileDialog({
       void api.parseProxyLine(parsed.proxyLine).then((px) => {
         if (!px) return;
         setProxyMode("configure");
+        setPxCheck(null);
         if (px.kind) setPxKind(px.kind);
         setPxHost(px.host);
         setPxPort(String(px.port));
@@ -392,6 +398,18 @@ export function ProfileDialog({
   useEffect(() => {
     if (!personaId) return;
     let cancelled = false;
+    const selectedProxy = proxyMode === "saved" ? proxies.find((x) => x.id === proxyId) : null;
+    const sameSavedEditingProxy = proxyMode === "saved" && Boolean(proxyId) && proxyId === editing?.proxy?.id;
+    const inferredCountry =
+      proxyMode === "configure"
+        ? (pxCheck?.ok ? (pxCheck.country ?? null) : null)
+        : (selectedProxy?.last_country ?? (sameSavedEditingProxy ? (editing?.proxy?.country ?? null) : null));
+    const inferredTz =
+      timezone.trim() ||
+      (proxyMode === "configure"
+        ? (pxCheck?.ok ? (pxCheck.timezone ?? null) : null)
+        : (selectedProxy?.last_timezone ?? (sameSavedEditingProxy ? (editing?.proxy?.last_timezone ?? null) : null))) ||
+      null;
     void api
       .preview({
         persona_id: personaId,
@@ -399,8 +417,9 @@ export function ProfileDialog({
         is_new: !editing,
         // An empty field follows the exit, and the preview has to say what the
         // launch will claim rather than what the field contains. When the proxy
-        // has been checked, that is its zone.
-        timezone: timezone.trim() || pxCheck?.timezone || null,
+        // has been checked, that is its zone & country.
+        timezone: inferredTz,
+        country: inferredCountry,
         languages: languages.trim() ? splitList(languages) : null,
         overrides,
       })
@@ -409,7 +428,7 @@ export function ProfileDialog({
     return () => {
       cancelled = true;
     };
-  }, [personaId, timezone, languages, overrides, pxCheck?.timezone, editing?.fp_seed]);
+  }, [personaId, timezone, languages, overrides, pxCheck?.ok, pxCheck?.timezone, pxCheck?.country, proxyMode, proxyId, proxies, editing?.fp_seed, editing?.proxy?.id, editing?.proxy?.country, editing?.proxy?.last_timezone]);
 
   useEffect(() => {
     // `nearest` rather than `center`: it scrolls the list only when the card is
@@ -425,7 +444,7 @@ export function ProfileDialog({
     setError(null);
     try {
       // A proxy typed inline is saved first, so the profile can point at it.
-      let useProxyId = proxyId;
+      let useProxyId = proxyMode === "saved" ? proxyId : "";
       if (proxyMode === "configure" && pxComplete) {
         const saved = await api.saveProxy({
           id: "",
@@ -435,8 +454,9 @@ export function ProfileDialog({
           port: Number(pxPort),
           username: pxWg ? null : (pxUser || null),
           password: pxWg ? pxConf : (pxPass || null),
-          last_country: pxCheck?.country ?? null,
-          last_ip: pxCheck?.ip ?? null,
+          last_country: pxCheck?.ok ? (pxCheck.country ?? null) : null,
+          last_ip: pxCheck?.ok ? (pxCheck.ip ?? null) : null,
+          last_timezone: pxCheck?.ok ? (pxCheck.timezone ?? null) : null,
           rotate_url: pxWg ? null : (pxRotate.trim() || null),
           checker_url: pxChecker.trim() || null,
         }, target === "shared" ? undefined : target);
@@ -856,13 +876,13 @@ export function ProfileDialog({
                   <div className="segmented">
                     <button
                       aria-pressed={proxyMode === "configure"}
-                      onClick={() => setProxyMode("configure")}
+                      onClick={() => { setProxyMode("configure"); setPxCheck(null); }}
                     >
                       {t("px.configure")}
                     </button>
                     <button
                       aria-pressed={proxyMode === "saved"}
-                      onClick={() => setProxyMode("saved")}
+                      onClick={() => { setProxyMode("saved"); setPxCheck(null); }}
                     >
                       {t("px.saved")}
                     </button>
@@ -899,7 +919,7 @@ export function ProfileDialog({
                       <div className="segmented">
                         {["socks5", "http", "https", "wireguard"].map((k) => (
                           <button key={k} aria-pressed={pxKind === k}
-                            onClick={() => { setPxKind(k); pxKindTouched.current = true; setPxSniffed(null); }}>
+                            onClick={() => { setPxKind(k); pxKindTouched.current = true; setPxSniffed(null); setPxCheck(null); }}>
                             {k}
                           </button>
                         ))}
@@ -910,17 +930,18 @@ export function ProfileDialog({
                     <div className="field">
                       <label htmlFor={pxWg ? "px-conf" : "px-host"}>{pxWg ? t("px.wgConf") : t("px.address")}</label>
                       <div>
-                        {pxWg && <WireGuardConf id="px-conf" value={pxConf} onChange={setPxConf} />}
+                        {pxWg && <WireGuardConf id="px-conf" value={pxConf} onChange={(v) => { setPxConf(v); setPxCheck(null); }} />}
                         <div className="row" style={pxWg ? { marginTop: "var(--s-2)" } : undefined}>
                           {!pxWg && <>
                           <input
                             id="px-host"
                             value={pxHost}
                             placeholder="exit.provider.net"
-                            onChange={(e) => setPxHost(e.target.value)}
+                            onChange={(e) => { setPxHost(e.target.value); setPxCheck(null); }}
                             onPaste={spreadPastedProxy((p) => {
                               pxKindTouched.current = false;
                               setPxSniffed(null);
+                              setPxCheck(null);
                               setPxHost(p.host);
                               if (p.port) setPxPort(p.port);
                               if (p.kind) setPxKind(p.kind);
@@ -930,6 +951,7 @@ export function ProfileDialog({
                               if (pxKindTouched.current) return;
                               setPxKind(k);
                               setPxSniffed(k);
+                              setPxCheck(null);
                             })}
                           />
                           <input
@@ -937,7 +959,7 @@ export function ProfileDialog({
                             value={pxPort}
                             placeholder="1080"
                             inputMode="numeric"
-                            onChange={(e) => setPxPort(e.target.value.replace(/\D/g, ""))}
+                            onChange={(e) => { setPxPort(e.target.value.replace(/\D/g, "")); setPxCheck(null); }}
                           />
                           </>}
                           <button
@@ -1000,14 +1022,14 @@ export function ProfileDialog({
                           value={pxUser}
                           placeholder={t("px.user")}
                           autoComplete="off"
-                          onChange={(e) => setPxUser(e.target.value)}
+                          onChange={(e) => { setPxUser(e.target.value); setPxCheck(null); }}
                         />
                         <input
                           value={pxPass}
                           placeholder={t("px.password")}
                           type="password"
                           autoComplete="off"
-                          onChange={(e) => setPxPass(e.target.value)}
+                          onChange={(e) => { setPxPass(e.target.value); setPxCheck(null); }}
                         />
                       </div>
                     </div>}
@@ -1501,9 +1523,10 @@ export function ProfileDialog({
                     {timezone.trim()
                       ? preview.timezone
                       : t("pd.ovFollowsExit", {
-                          tz: pxCheck?.timezone
-                            ?? proxies.find((x) => x.id === proxyId)?.last_timezone
-                            ?? editing?.proxy?.last_timezone
+                          tz: (proxyMode === "configure"
+                            ? (pxCheck?.ok ? pxCheck.timezone : null)
+                            : (proxies.find((x) => x.id === proxyId)?.last_timezone
+                              ?? (proxyId && proxyId === editing?.proxy?.id ? editing?.proxy?.last_timezone : null)))
                             ?? "?",
                         })}
                   </dd>

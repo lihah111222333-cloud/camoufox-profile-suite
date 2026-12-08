@@ -111,8 +111,9 @@ export function BulkProfiles({
     if (tp.status || tp.start_urls.length || tp.languages.length || tp.timezone || tp.notes) setMore(true);
   };
 
+  const maxCount = cloning ? 50 : 100;
   const n = Number(count);
-  const inRange = Number.isInteger(n) && n >= 1 && n <= 500;
+  const inRange = Number.isInteger(n) && n >= 1 && n <= maxCount;
   // On a team server the project is what carries access and the proxy is what
   // the browser goes through; the create endpoint requires both.
   const missing = cloning || where === "local"
@@ -206,7 +207,11 @@ export function BulkProfiles({
                     style={{ width: 92 }}
                     onChange={(e) => setCount(e.target.value)}
                   />
-                  {!inRange && count !== "" && <p className="error">{t("bp.countRange")}</p>}
+                  {!inRange && count !== "" && (
+                    <p className="error">
+                      {t("bp.countRange").replace(/500/g, String(maxCount))}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -420,9 +425,8 @@ export function BulkProfiles({
                           // common each machine is" — see the agent.
                           persona_id: "",
                           fp_seed: 0,
-                          proxy: proxyId
-                            ? (proxies.find((p) => p.id === proxyId) ?? null)
-                            : null,
+                          proxy_id: proxyId || null,
+                          allow_no_proxy: !proxyId,
                           // Absent means the profile follows its exit, which is
                           // the better default and the one the rest of the app
                           // now uses.

@@ -2,6 +2,7 @@
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
 import { useEffect, useState } from "react";
+import { api } from "./api";
 
 /** Interface language.
  *
@@ -867,6 +868,8 @@ const en = {
   "px.rotating": "Rotating…",
   "px.rotated": "The provider accepted it. Check again to see the new exit.",
   "px.rotateFailed": "The rotation link could not be reached through this proxy.",
+  "px.rotate_failed": "The rotation link could not be reached through this proxy.",
+  "px.no_rotate_url": "No rotation link is configured for this proxy.",
   "px.rotateRefused": "The provider refused the rotation (HTTP {status}).",
   "px.searchSaved": "Name, country, protocol or address…",
   "px.checker": "IP checker",
@@ -1261,6 +1264,9 @@ const en = {
   "pxc.wgSilent": "The WireGuard server did not answer. A wrong key, an expired config or a blocked UDP port all look like this: WireGuard stays silent to a handshake it does not accept. Download a fresh config from your provider.",
   "pxc.wgTunnel": "The tunnel came up but could not reach the IP checker. Check the DNS line in the config: names are resolved through the tunnel, by those servers.",
   "pxc.noIp": "The proxy carried the request, but the IP checker answered without an IP address ({why}), so the exit is unknown. Often a rate limit: wait a minute and check again, or set another checker for this proxy.",
+  "pxc.dns_failed": "Could not resolve the proxy host name. Check the address spelling or DNS.",
+  "pxc.connect_failed": "Could not connect to the proxy host and port. Check that the address, port and proxy service are reachable.",
+  "pxc.exit_probe_failed": "Connected to the proxy, but could not verify the exit IP through the tunnel. Check proxy credentials and protocol.",
   "pp.shape.Url": "scheme://user:pass@host:port",
   "pp.shape.HostPort": "host:port",
   "pp.shape.HostPortUserPass": "host:port:user:pass",
@@ -1345,11 +1351,16 @@ const en = {
   "net.diagnose": "Diagnose",
   "net.current": "Current network",
   "net.step.parse": "Address",
+  "net.step.dns": "Resolve host name",
+  "net.step.connect": "Connect to proxy",
   "net.step.reach": "Reach the proxy",
   "net.step.tunnel": "Open a connection through it",
   "net.step.exit": "What the world sees",
   "net.code.not_a_proxy": "This is not a proxy address. Expected scheme://host:port, e.g. socks5://user:pass@host:1080.",
   "net.code.wg_config": "This WireGuard config cannot be used as it is. The detail below names the line.",
+  "net.code.dns_failed": "The proxy host name did not resolve. Check the spelling or DNS settings.",
+  "net.code.connect_failed": "Could not connect to the proxy host and port. Check the address, port, or firewall.",
+  "net.code.exit_probe_failed": "Could not verify the exit IP through the proxy tunnel. Check credentials, protocol, or upstream availability.",
   "net.code.refused": "The host is up but nothing listens on that port — wrong port, or the proxy service is down.",
   "net.code.timeout": "Nothing answered — a firewall in the way, or the wrong address.",
   "net.code.no_such_host": "The host name does not resolve. Check the spelling.",
@@ -2239,6 +2250,8 @@ const zh: Record<Key, string> = {
   "px.rotating": "轮换中…",
   "px.rotated": "服务商已接受。重新检测以查看新出口。",
   "px.rotateFailed": "无法通过此代理打开轮换链接。",
+  "px.rotate_failed": "无法通过此代理打开轮换链接。",
+  "px.no_rotate_url": "此代理未配置 IP 轮换链接。",
   "px.rotateRefused": "服务商拒绝了轮换（HTTP {status}）。",
   "px.searchSaved": "名称、国家、协议或地址…",
   "px.checker": "IP 检测地址",
@@ -2595,6 +2608,9 @@ const zh: Record<Key, string> = {
   "pxc.wgSilent": "WireGuard 服务器无响应。密钥错误、配置过期或 UDP 端口被封都会表现为这样：WireGuard 对不接受的握手不做任何回应。请从供应商处下载新的配置。",
   "pxc.wgTunnel": "隧道已建立，但无法访问 IP 检测地址。请检查配置中的 DNS 行：域名会通过隧道由这些服务器解析。",
   "pxc.noIp": "代理已转发请求，但 IP 检测服务的回复中没有 IP 地址（{why}），因此无法得知出口。通常是请求频率限制：请等一分钟再检测，或为此代理设置其他检测服务。",
+  "pxc.dns_failed": "无法解析代理主机名。请检查地址拼写或 DNS 设置。",
+  "pxc.connect_failed": "无法连接到代理主机和端口。请检查地址、端口或代理服务是否可用。",
+  "pxc.exit_probe_failed": "已连上代理端口，但无法通过代理隧道探测出口 IP。请检查认证凭据、协议或上游节点状态。",
   "pp.shape.Url": "scheme://user:pass@host:port",
   "pp.shape.HostPort": "host:port",
   "pp.shape.HostPortUserPass": "host:port:user:pass",
@@ -2673,11 +2689,16 @@ const zh: Record<Key, string> = {
   "net.diagnose": "诊断",
   "net.current": "当前网络",
   "net.step.parse": "地址",
+  "net.step.dns": "解析主机名",
+  "net.step.connect": "连接代理端口",
   "net.step.reach": "连接代理",
   "net.step.tunnel": "通过代理建立连接",
   "net.step.exit": "外部看到的信息",
   "net.code.not_a_proxy": "这不是代理地址。应为 scheme://host:port，例如 socks5://user:pass@host:1080。",
   "net.code.wg_config": "此 WireGuard 配置无法直接使用。下方详情指出了出错的行。",
+  "net.code.dns_failed": "代理主机名无法解析。请检查拼写或 DNS 设置。",
+  "net.code.connect_failed": "无法连接到代理主机和端口。请检查地址、端口或防火墙。",
+  "net.code.exit_probe_failed": "无法通过代理隧道验证出口 IP。请检查用户名密码、协议或上游代理是否可用。",
   "net.code.refused": "主机在线，但该端口无服务监听——端口错误，或代理服务已停止。",
   "net.code.timeout": "无响应——可能被防火墙拦截，或地址错误。",
   "net.code.no_such_host": "主机名无法解析。请检查拼写。",
@@ -2786,9 +2807,9 @@ const zh: Record<Key, string> = {
 const KEY = "fury.language";
 
 type SecondaryLocale = Exclude<Resolved, "en" | "zh">;
-const loadedDictionaries: Partial<Record<Resolved, Record<Key, string>>> = { en, zh };
+const loadedDictionaries: Partial<Record<Resolved, Partial<Record<Key, string>>>> = { en, zh };
 const inflightLocales = new Map<SecondaryLocale, Promise<void>>();
-const localeLoaders: Record<SecondaryLocale, () => Promise<Record<Key, string>>> = {
+const localeLoaders: Record<SecondaryLocale, () => Promise<Partial<Record<Key, string>>>> = {
   ru: () => import("./locales/ru").then((m) => m.ru),
   es: () => import("./locales/es").then((m) => m.es),
   pt: () => import("./locales/pt").then((m) => m.pt),
@@ -2829,8 +2850,24 @@ function resolve(choice: Language): Resolved {
 }
 
 export function storedLanguage(): Language {
-  const stored = localStorage.getItem(KEY) as Language | null;
-  return stored && (languages as readonly string[]).includes(stored) ? stored : "system";
+  try {
+    const stored = localStorage.getItem(KEY) as Language | null;
+    return stored && (languages as readonly string[]).includes(stored) ? stored : "system";
+  } catch {
+    return "system";
+  }
+}
+
+export function hydrateLanguage(raw: string | null | undefined): void {
+  if (!raw || !(languages as readonly string[]).includes(raw)) return;
+  const next = raw as Language;
+  try {
+    localStorage.setItem(KEY, next);
+  } catch {
+    // ignore
+  }
+  ensureLocaleLoaded(resolve(next));
+  listeners.forEach((fn) => fn());
 }
 
 /** Interpolates {name} placeholders. Deliberately minimal: no plural rules,
@@ -2888,8 +2925,10 @@ export function useI18n(): {
   ensureLocaleLoaded(resolved);
   const dict = loadedDictionaries[resolved] ?? en;
 
-  const t = (key: Key, vars?: Record<string, string | number>) =>
-    format(dict[key] ?? en[key], vars);
+  const t = (key: Key, vars?: Record<string, string | number>) => {
+    const template = dict[key] ?? en[key];
+    return typeof template === "string" ? format(template, vars) : String(key);
+  };
 
   return {
     t,
@@ -2897,22 +2936,27 @@ export function useI18n(): {
       const code = (e as { code?: unknown } | null)?.code;
       // `vars` fills a code's sentence with what only the agent knows, such
       // as the checker's own words for pxc.noIp (issue 39).
-      if (typeof code === "string" && code in dict) return t(code as Key, (e as { vars?: Record<string, string | number> }).vars);
+      if (typeof code === "string" && (code in dict || code in en)) return t(code as Key, (e as { vars?: Record<string, string | number> }).vars);
       // A missing right is named by its key; the operator knows it by the
       // words on the checkbox their admin ticks.
       const body = (e as { body?: { error?: unknown; missing_permission?: unknown } } | null)?.body;
       if (body?.error === "denied" && typeof body.missing_permission === "string") {
         const label = `perm.${body.missing_permission}`;
-        if (label in dict) return t("err.denied", { perm: t(label as Key) });
+        if (label in dict || label in en) return t("err.denied", { perm: t(label as Key) });
       }
       return (e as Error)?.message ?? String(e);
     },
     language,
     resolved: resolve(language),
     setLanguage: (l) => {
-      localStorage.setItem(KEY, l);
+      try {
+        localStorage.setItem(KEY, l);
+      } catch {
+        // ignore
+      }
       ensureLocaleLoaded(resolve(l));
       listeners.forEach((fn) => fn());
+      void api.setUiPrefs({ language: l }).catch(() => {});
     },
   };
 }

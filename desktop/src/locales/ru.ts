@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import type { Key } from "../i18n";
 
-export const ru: Record<Key, string> = {
+export const ru: Partial<Record<Key, string>> = {
   "app.projects": "Проекты",
   "app.newProject": "Новый проект",
   "app.newProjectHere": "Новая папка на этой машине",

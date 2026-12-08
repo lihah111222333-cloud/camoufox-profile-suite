@@ -31,18 +31,181 @@ export interface Verdict {
  *  never flagged. What is flagged is Russian-first on a US exit, or German-first
  *  on a Brazilian one — the mismatch anti-fraud sees at a glance. Conservative
  *  on purpose: a country not in this table is never flagged. */
+const TZ_ALIAS_MAP: Record<string, string> = {
+  "Asia/Saigon": "Asia/Ho_Chi_Minh",
+  "Asia/Calcutta": "Asia/Kolkata",
+  "Asia/Katmandu": "Asia/Kathmandu",
+  "Asia/Rangoon": "Asia/Yangon",
+  "Asia/Chongqing": "Asia/Shanghai",
+  "Asia/Chungking": "Asia/Shanghai",
+  "Asia/Harbin": "Asia/Shanghai",
+  "Asia/Macao": "Asia/Macau",
+  "Asia/Ujung_Pandang": "Asia/Makassar",
+  "Asia/Dacca": "Asia/Dhaka",
+  "Asia/Thimbu": "Asia/Thimphu",
+  "Asia/Ashkhabad": "Asia/Ashgabat",
+  "Asia/Tel_Aviv": "Asia/Jerusalem",
+  "Europe/Kiev": "Europe/Kyiv",
+  "Europe/Uzhgorod": "Europe/Kyiv",
+  "Europe/Zaporozhye": "Europe/Kyiv",
+  "America/Buenos_Aires": "America/Argentina/Buenos_Aires",
+  "America/Catamarca": "America/Argentina/Catamarca",
+  "America/Cordoba": "America/Argentina/Cordoba",
+  "America/Jujuy": "America/Argentina/Jujuy",
+  "America/Mendoza": "America/Argentina/Mendoza",
+  "America/Montreal": "America/Toronto",
+  "America/Indianapolis": "America/Indiana/Indianapolis",
+  "America/Louisville": "America/Kentucky/Louisville",
+  "Pacific/Ponape": "Pacific/Pohnpei",
+  "Pacific/Truk": "Pacific/Chuuk",
+  "Australia/ACT": "Australia/Sydney",
+  "Australia/NSW": "Australia/Sydney",
+  "Australia/Victoria": "Australia/Melbourne",
+  "Australia/Queensland": "Australia/Brisbane",
+  "Australia/South": "Australia/Adelaide",
+  "Australia/West": "Australia/Perth",
+  "Australia/Tasmania": "Australia/Hobart",
+  "US/Eastern": "America/New_York",
+  "US/Central": "America/Chicago",
+  "US/Mountain": "America/Denver",
+  "US/Pacific": "America/Los_Angeles",
+  "US/Alaska": "America/Anchorage",
+  "US/Hawaii": "Pacific/Honolulu",
+  "Canada/Eastern": "America/Toronto",
+  "Canada/Central": "America/Winnipeg",
+  "Canada/Mountain": "America/Edmonton",
+  "Canada/Pacific": "America/Vancouver",
+  "Canada/Atlantic": "America/Halifax",
+  "Canada/Newfoundland": "America/St_Johns",
+  "GB": "Europe/London",
+  "Eire": "Europe/Dublin",
+  "Japan": "Asia/Tokyo",
+  "ROK": "Asia/Seoul",
+  "PRC": "Asia/Shanghai",
+  "ROC": "Asia/Taipei",
+  "Hongkong": "Asia/Hong_Kong",
+  "Singapore": "Asia/Singapore",
+  "Turkey": "Europe/Istanbul",
+  "Israel": "Asia/Jerusalem",
+  "Egypt": "Africa/Cairo",
+  "NZ": "Pacific/Auckland",
+  "Poland": "Europe/Warsaw",
+  "Portugal": "Europe/Lisbon",
+};
+
+export function canonicalizeTimezone(tz: string | null | undefined): string | null {
+  if (!tz) return null;
+  const trimmed = tz.trim();
+  if (!trimmed) return null;
+  return TZ_ALIAS_MAP[trimmed] ?? trimmed;
+}
+
+const COUNTRY_TZ_PREFIXES: Record<string, string[]> = {
+  US: [
+    "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
+    "America/Phoenix", "America/Anchorage", "America/Detroit", "America/Indiana/",
+    "America/Kentucky/", "America/Boise", "America/Juneau", "America/Adak",
+    "America/Nome", "America/Sitka", "America/Yakutat", "America/Metlakatla",
+    "America/Menominee", "America/North_Dakota/", "Pacific/Honolulu",
+  ],
+  CA: [
+    "America/Toronto", "America/Vancouver", "America/Edmonton", "America/Winnipeg",
+    "America/Halifax", "America/St_Johns", "America/Regina", "America/Moncton",
+    "America/Whitehorse", "America/Yellowknife", "America/Dawson", "America/Glace_Bay",
+    "America/Goose_Bay", "America/Iqaluit", "America/Rankin_Inlet", "America/Thunder_Bay",
+  ],
+  GB: ["Europe/London"],
+  IE: ["Europe/Dublin"],
+  DE: ["Europe/Berlin", "Europe/Busingen"],
+  AT: ["Europe/Vienna"],
+  CH: ["Europe/Zurich"],
+  FR: ["Europe/Paris"],
+  BE: ["Europe/Brussels"],
+  NL: ["Europe/Amsterdam"],
+  LU: ["Europe/Luxembourg"],
+  ES: ["Europe/Madrid", "Atlantic/Canary", "Africa/Ceuta"],
+  IT: ["Europe/Rome"],
+  PT: ["Europe/Lisbon", "Atlantic/Madeira", "Atlantic/Azores"],
+  PL: ["Europe/Warsaw"],
+  CZ: ["Europe/Prague"],
+  SK: ["Europe/Bratislava"],
+  HU: ["Europe/Budapest"],
+  RO: ["Europe/Bucharest"],
+  BG: ["Europe/Sofia"],
+  GR: ["Europe/Athens"],
+  HR: ["Europe/Zagreb"],
+  RS: ["Europe/Belgrade"],
+  SE: ["Europe/Stockholm"],
+  NO: ["Europe/Oslo"],
+  FI: ["Europe/Helsinki"],
+  DK: ["Europe/Copenhagen"],
+  TR: ["Europe/Istanbul"],
+  UA: ["Europe/Kyiv", "Europe/Simferopol"],
+  RU: [
+    "Europe/Moscow", "Europe/Kaliningrad", "Europe/Samara", "Europe/Volgograd",
+    "Europe/Saratov", "Europe/Astrakhan", "Europe/Ulyanovsk", "Europe/Kirov",
+    "Asia/Yekaterinburg", "Asia/Omsk", "Asia/Novosibirsk", "Asia/Barnaul",
+    "Asia/Tomsk", "Asia/Novokuznetsk", "Asia/Krasnoyarsk", "Asia/Irkutsk",
+    "Asia/Chita", "Asia/Yakutsk", "Asia/Khandyga", "Asia/Vladivostok",
+    "Asia/Ust-Nera", "Asia/Magadan", "Asia/Sakhalin", "Asia/Srednekolymsk",
+    "Asia/Kamchatka", "Asia/Anadyr",
+  ],
+  KZ: ["Asia/Almaty", "Asia/Qyzylorda", "Asia/Qostanay", "Asia/Aqtobe", "Asia/Aqtau", "Asia/Atyrau", "Asia/Oral"],
+  JP: ["Asia/Tokyo"],
+  KR: ["Asia/Seoul"],
+  CN: ["Asia/Shanghai", "Asia/Urumqi"],
+  TW: ["Asia/Taipei"],
+  HK: ["Asia/Hong_Kong"],
+  MO: ["Asia/Macau"],
+  SG: ["Asia/Singapore"],
+  MY: ["Asia/Kuala_Lumpur", "Asia/Kuching"],
+  TH: ["Asia/Bangkok"],
+  VN: ["Asia/Ho_Chi_Minh"],
+  KH: ["Asia/Phnom_Penh"],
+  LA: ["Asia/Vientiane"],
+  MM: ["Asia/Yangon"],
+  ID: ["Asia/Jakarta", "Asia/Pontianak", "Asia/Makassar", "Asia/Jayapura"],
+  PH: ["Asia/Manila"],
+  IN: ["Asia/Kolkata"],
+  PK: ["Asia/Karachi"],
+  BD: ["Asia/Dhaka"],
+  AE: ["Asia/Dubai"],
+  SA: ["Asia/Riyadh"],
+  IL: ["Asia/Jerusalem"],
+  EG: ["Africa/Cairo"],
+  ZA: ["Africa/Johannesburg"],
+  NG: ["Africa/Lagos"],
+  AU: ["Australia/"],
+  NZ: ["Pacific/Auckland", "Pacific/Chatham"],
+  BR: [
+    "America/Sao_Paulo", "America/Noronha", "America/Belem", "America/Fortaleza",
+    "America/Recife", "America/Araguaina", "America/Maceio", "America/Bahia",
+    "America/Campo_Grande", "America/Cuiaba", "America/Santarem", "America/Porto_Velho",
+    "America/Boa_Vista", "America/Manaus", "America/Eirunepe", "America/Rio_Branco",
+  ],
+  MX: [
+    "America/Mexico_City", "America/Cancun", "America/Merida", "America/Monterrey",
+    "America/Matamoros", "America/Chihuahua", "America/Ciudad_Juarez", "America/Ojinaga",
+    "America/Mazatlan", "America/Bahia_Banderas", "America/Hermosillo", "America/Tijuana",
+  ],
+  AR: ["America/Argentina/"],
+  CO: ["America/Bogota"],
+  CL: ["America/Santiago", "America/Punta_Arenas", "Pacific/Easter"],
+  PE: ["America/Lima"],
+};
+
 const FIRST_LANGUAGES: Record<string, string[]> = {
   US: [], GB: [], CA: ["fr"], AU: [], NZ: [], IE: [],
   DE: ["de"], AT: ["de"], CH: ["de", "fr", "it"],
   FR: ["fr"], BE: ["fr", "nl"], NL: ["nl"], LU: ["fr", "de"],
   ES: ["es", "ca"], MX: ["es"], AR: ["es"], CO: ["es"], CL: ["es"], PE: ["es"],
   IT: ["it"], PT: ["pt"], BR: ["pt"],
-  PL: ["pl"], CZ: ["cs"], SK: ["sk"], HU: ["hu"], RO: ["ro"], BG: ["bg"], GR: ["el"],
+  PL: ["pl"], CZ: ["cs"], SK: ["sk"], HU: ["hu"], RO: ["ro"], BG: ["bg"], GR: ["el"], HR: ["hr"], RS: ["sr"],
   RU: ["ru"], BY: ["ru", "be"], KZ: ["ru", "kk"], UA: ["uk", "ru"], MD: ["ro", "ru"], GE: ["ka", "ru"], AM: ["hy", "ru"], UZ: ["uz", "ru"],
   TR: ["tr"], IL: ["he", "ru"], AE: ["ar"], SA: ["ar"], EG: ["ar"],
   SE: ["sv"], NO: ["nb", "no"], DK: ["da"], FI: ["fi", "sv"],
   JP: ["ja"], KR: ["ko"], CN: ["zh"], TW: ["zh"], HK: ["zh"],
-  ID: ["id"], VN: ["vi"], TH: ["th"], IN: ["hi"], PH: ["fil", "tl"],
+  ID: ["id"], VN: ["vi"], TH: ["th"], KH: ["km"], LA: ["lo"], MM: ["my"], MY: ["ms"], IN: ["hi"], PH: ["fil", "tl"], BD: ["bn"], PK: ["ur"],
 };
 
 /** Judge one row. `personas` is the catalogue's ids, or null while unknown.
@@ -76,8 +239,10 @@ export function assess(
   // Only when the profile pins a zone AND the proxy has been checked; a
   // profile that follows the exit cannot disagree with it.
   const exitTz = p.proxy?.last_timezone ?? null;
-  if (p.timezone && exitTz && p.timezone !== exitTz) {
-    notes.push({ key: "cons.tzMismatch", vars: { profile: p.timezone, exit: exitTz } });
+  const canonicalProfileTz = canonicalizeTimezone(p.timezone);
+  const canonicalExitTz = canonicalizeTimezone(exitTz);
+  if (canonicalProfileTz && canonicalExitTz && canonicalProfileTz !== canonicalExitTz) {
+    notes.push({ key: "cons.tzMismatch", vars: { profile: p.timezone!, exit: exitTz! } });
     raise("block");
   }
 
@@ -99,38 +264,16 @@ export function assess(
   }
 
   // Country vs pinned IANA timezone continent/zone sanity check (even before live proxy check completes)
-  const COUNTRY_TZ_PREFIXES: Record<string, string[]> = {
-    US: [
-      "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles",
-      "America/Phoenix", "America/Anchorage", "America/Detroit", "America/Indiana/",
-      "America/Kentucky/", "America/Boise", "America/Juneau", "America/Adak",
-      "Pacific/Honolulu",
-    ],
-    CA: [
-      "America/Toronto", "America/Vancouver", "America/Edmonton", "America/Winnipeg",
-      "America/Halifax", "America/St_Johns", "America/Regina", "America/Moncton",
-    ],
-    GB: ["Europe/London"],
-    DE: ["Europe/Berlin", "Europe/Busingen"],
-    FR: ["Europe/Paris"],
-    NL: ["Europe/Amsterdam"],
-    JP: ["Asia/Tokyo"],
-    KR: ["Asia/Seoul"],
-    SG: ["Asia/Singapore"],
-    HK: ["Asia/Hong_Kong"],
-    TW: ["Asia/Taipei"],
-    EG: ["Africa/Cairo"],
-    AU: ["Australia/"],
-  };
   const inferCountryFromTz = (tz: string | null | undefined): string | null => {
-    if (!tz) return null;
+    const canon = canonicalizeTimezone(tz);
+    if (!canon) return null;
     for (const [iso, prefs] of Object.entries(COUNTRY_TZ_PREFIXES)) {
-      if (prefs.some((pref) => tz.startsWith(pref) || tz === pref)) return iso;
+      if (prefs.some((pref) => canon.startsWith(pref) || canon === pref)) return iso;
     }
     return null;
   };
-  if (country && p.timezone && COUNTRY_TZ_PREFIXES[country]) {
-    const okPrefix = COUNTRY_TZ_PREFIXES[country].some((pref) => p.timezone!.startsWith(pref) || p.timezone === pref);
+  if (country && canonicalProfileTz && COUNTRY_TZ_PREFIXES[country]) {
+    const okPrefix = COUNTRY_TZ_PREFIXES[country].some((pref) => canonicalProfileTz.startsWith(pref) || canonicalProfileTz === pref);
     if (!okPrefix) {
       customNotes.push({
         zh: `环境固定时区 (${p.timezone}) 与代理出口国家 (${country}) 地理矛盾，会导致系统时钟与 IP 归属国不一致`,
@@ -152,13 +295,13 @@ export function assess(
   // triggers Google Family Group country mismatch & BotGuard session challenges.
   const acct = (p.account_email ?? "").trim().toLowerCase();
   if (acct && Array.isArray(allProfiles) && allProfiles.length > 1) {
-    const myTz = p.timezone ?? exitTz ?? null;
+    const myTz = canonicalizeTimezone(p.timezone ?? exitTz);
     const myCountryNorm = country || inferCountryFromTz(myTz);
     const conflicts = allProfiles.filter((other) => {
       if (other.id === p.id) return false;
       const otherAcct = (other.account_email ?? "").trim().toLowerCase();
       if (otherAcct !== acct) return false;
-      const otherTz = other.timezone ?? other.proxy?.last_timezone ?? null;
+      const otherTz = canonicalizeTimezone(other.timezone ?? other.proxy?.last_timezone);
       const otherCountryNorm = other.proxy?.country?.toUpperCase() || inferCountryFromTz(otherTz);
       if (myCountryNorm && otherCountryNorm) return myCountryNorm !== otherCountryNorm;
       return Boolean(myTz && otherTz && myTz !== otherTz);

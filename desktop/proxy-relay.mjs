@@ -222,7 +222,7 @@ async function connectUpstreamSocks5(upstream, { hostResolver, activeSockets, is
             throw new Error('Client cancelled during upstream connect');
         }
 
-        const hasAuth = Boolean(upstream.username);
+        const hasAuth = Boolean(upstream.username || upstream.password);
         const methods = hasAuth ? [0x00, 0x02] : [0x00];
         socket.write(Buffer.from([SOCKS_VER, methods.length, ...methods]));
 
@@ -469,8 +469,8 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
 
-    const authHeader = upstream.username
-        ? `Proxy-Authorization: Basic ${Buffer.from(`${upstream.username}:${upstream.password || ''}`).toString('base64')}\r\n`
+    const authHeader = (upstream.username || upstream.password)
+        ? `Proxy-Authorization: Basic ${Buffer.from(`${upstream.username || ''}:${upstream.password || ''}`).toString('base64')}\r\n`
         : '';
 
     let buffered = Buffer.alloc(0);

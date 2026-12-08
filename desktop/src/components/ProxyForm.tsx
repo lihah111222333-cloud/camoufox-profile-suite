@@ -84,6 +84,17 @@ export function ProxyForm({
   const [error, setError] = useState<string | null>(null);
 
   const complete = host.trim() !== "" && Number(port) > 0;
+  /** Whether any endpoint/protocol/credential field differs from the saved proxy being edited.
+   *  When true, we must never reuse stale `editing.last_*` geo fields or pass `editing.id`
+   *  to check/diagnose (which would otherwise probe the OLD saved endpoint). */
+  const endpointDirty = !editing || (
+    kind !== editing.kind ||
+    host.trim() !== (editing.host ?? "").trim() ||
+    Number(port) !== Number(editing.port) ||
+    (wg
+      ? conf !== (editing.kind === "wireguard" ? (editing.password ?? "") : "")
+      : (user !== (editing.username ?? "") || pass !== (editing.password ?? "")))
+  );
   /** The address as typed. `k` is passed explicitly when a check follows a
    *  change of protocol in the same click: setKind lands on the next render and
    *  the request would otherwise go out under the kind that just failed. */
@@ -93,7 +104,8 @@ export function ProxyForm({
     setBusy(true);
     setCheck(null);
     try {
-      setCheck(await api.checkProxy(url(k), checker, editing?.id ?? null));
+      const targetProxyId = !endpointDirty && k === editing?.kind ? (editing?.id ?? null) : null;
+      setCheck(await api.checkProxy(url(k), checker, targetProxyId));
     } finally {
       setBusy(false);
     }
@@ -124,7 +136,7 @@ export function ProxyForm({
             <div className="segmented">
               {KINDS.map((k) => (
                 <button key={k} aria-pressed={kind === k} disabled={locked !== null && kind !== k}
-                  onClick={() => { setKind(k); kindTouched.current = true; setSniffed(null); }}>
+                  onClick={() => { setKind(k); kindTouched.current = true; setSniffed(null); setCheck(null); }}>
                   {k}
                 </button>
               ))}
@@ -135,14 +147,15 @@ export function ProxyForm({
           <div className="field">
             <label htmlFor={wg ? "f-conf" : "f-host"}>{wg ? t("px.wgConf") : t("px.address")}</label>
             <div>
-              {wg && <WireGuardConf id="f-conf" value={conf} onChange={setConf} readOnly={locked !== null} />}
+              {wg && <WireGuardConf id="f-conf" value={conf} onChange={(v) => { setConf(v); setCheck(null); }} readOnly={locked !== null} />}
               <div className="row" style={wg ? { marginTop: "var(--s-2)" } : undefined}>
                 {!wg && <>
                 <input id="f-host" value={host} autoFocus={!locked} readOnly={locked !== null} placeholder="exit.provider.net"
-                  onChange={(e) => setHost(e.target.value)}
+                  onChange={(e) => { setHost(e.target.value); setCheck(null); }}
                   onPaste={spreadPastedProxy((p) => {
                     kindTouched.current = false;
                     setSniffed(null);
+                    setCheck(null);
                     setHost(p.host);
                     if (p.port) setPort(p.port);
                     if (p.kind) setKind(p.kind as (typeof KINDS)[number]);
@@ -152,9 +165,10 @@ export function ProxyForm({
                     if (kindTouched.current) return;
                     setKind(k);
                     setSniffed(k);
+                    setCheck(null);
                   })} />
                 <input style={{ width: 92 }} value={port} readOnly={locked !== null} placeholder="1080" inputMode="numeric"
-                  onChange={(e) => setPort(e.target.value.replace(/\D/g, ""))} />
+                  onChange={(e) => { setPort(e.target.value.replace(/\D/g, "")); setCheck(null); }} />
                 </>}
                 <button style={{ whiteSpace: "nowrap" }} disabled={busy || !complete}
                   onClick={() => runCheck()}>
@@ -168,7 +182,7 @@ export function ProxyForm({
               {diagnosing && (
                 <NetworkReport
                   url={url()}
-                  proxy={editing ? { id: editing.id, name: editing.name, kind: editing.kind, display: `${editing.host}:${editing.port}`, country: editing.last_country } : null}
+                  proxy={editing && !endpointDirty ? { id: editing.id, name: editing.name, kind: editing.kind, display: `${editing.host}:${editing.port}`, country: editing.last_country } : null}
                   checkerUrl={checker}
                   onClose={() => setDiagnosing(false)}
                 />
@@ -214,9 +228,9 @@ export function ProxyForm({
             <div>
               <div className="row">
                 <input id="f-user" value={user} readOnly={locked !== null} placeholder={editing?.sealed ? t("px.savedUser") : t("px.user")} autoComplete="off"
-                  onChange={(e) => setUser(e.target.value)} />
+                  onChange={(e) => { setUser(e.target.value); setCheck(null); }} />
                 <input value={pass} readOnly={locked !== null} placeholder={editing?.sealed ? t("px.savedPassword") : t("px.password")} type="password" autoComplete="off"
-                  onChange={(e) => setPass(e.target.value)} />
+                  onChange={(e) => { setPass(e.target.value); setCheck(null); }} />
               </div>
               {/* A team proxy's login and password never reach this form, and
                   two empty fields read as "the update lost them". */}
@@ -271,8 +285,9 @@ export function ProxyForm({
                   kind, host: host.trim(), port: Number(port),
                   username: wg ? null : (user || null),
                   password: wg ? (conf || null) : (pass || null),
-                  last_country: check?.country ?? editing?.last_country ?? null,
-                  last_ip: check?.ip ?? editing?.last_ip ?? null,
+                  last_country: check?.ok ? (check.country ?? null) : (endpointDirty ? null : (editing?.last_country ?? null)),
+                  last_ip: check?.ok ? (check.ip ?? null) : (endpointDirty ? null : (editing?.last_ip ?? null)),
+                  last_timezone: check?.ok ? (check.timezone ?? null) : (endpointDirty ? null : (editing?.last_timezone ?? null)),
                   rotate_url: wg ? null : (rotate.trim() || null),
                   checker_url: checker.trim() || null,
                 });

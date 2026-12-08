@@ -2,6 +2,7 @@
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
 import { useEffect, useState } from "react";
+import { api } from "./api";
 import { languageNames, type Resolved } from "./i18n";
 
 /** How a list says when something last happened: "4 hours ago", or the date.
@@ -28,6 +29,16 @@ function stored(): WhenStyle {
 // Chosen in the settings dialog while the table is on screen behind it.
 const listeners = new Set<(s: WhenStyle) => void>();
 
+export function hydrateWhenStyle(raw: string | null | undefined): void {
+  if (raw !== "ago" && raw !== "date") return;
+  try {
+    localStorage.setItem(KEY, raw);
+  } catch {
+    // ignore
+  }
+  listeners.forEach((fn) => fn(raw));
+}
+
 export function useWhenStyle(): [WhenStyle, (s: WhenStyle) => void] {
   const [style, setStyle] = useState<WhenStyle>(stored);
   useEffect(() => {
@@ -45,6 +56,7 @@ export function useWhenStyle(): [WhenStyle, (s: WhenStyle) => void] {
         // Remembered for this window only.
       }
       listeners.forEach((fn) => fn(s));
+      void api.setUiPrefs({ when: s }).catch(() => {});
     },
   ];
 }

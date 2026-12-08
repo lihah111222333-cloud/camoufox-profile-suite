@@ -2,7 +2,7 @@
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
-import { useI18n, type Key } from "./i18n";
+import { hydrateLanguage, useI18n, type Key } from "./i18n";
 import { api, ApiError, type LocalProxy, type Me, type MirrorStatus, type Profile, type Project, type Shell, type SuiteOverview, type SuitePreset, type UpdateProgress, type WarmProgress, type Farm } from "./api";
 import { SuiteSummaryBar } from "./components/donut/SuiteSummaryBar";
 import type { LabTab } from "./components/donut/SuiteLabView";
@@ -12,7 +12,9 @@ import type { Command } from "./components/CommandPalette";
 import { ProfileTable, isOpenHere } from "./components/ProfileTable";
 import { Sidebar, type View } from "./components/Sidebar";
 import { IconButton } from "./components/Icon";
-import { useTheme } from "./theme";
+import { hydrateTheme, useTheme } from "./theme";
+import { hydrateWhenStyle } from "./when";
+import { hydrateSortPrefs } from "./sort";
 import { exitSharing } from "./consistency";
 import { countryPrefix } from "./flag";
 import { isSuggested, setStage as saveStage } from "./status";
@@ -147,6 +149,45 @@ export function App() {
       clearInterval(poll);
     }
   };
+  useEffect(() => {
+    // Hydrate UI preferences from local server state on boot so settings survive
+    // ephemeral loopback port changes across restarts.
+    let cancelled = false;
+    void api.getUiPrefs().then((prefs) => {
+      if (cancelled || !prefs || typeof prefs !== "object") return;
+      if (prefs.language) hydrateLanguage(prefs.language);
+      if (prefs.theme) hydrateTheme(prefs.theme);
+      if (prefs.when) hydrateWhenStyle(prefs.when);
+      if (prefs.sort) hydrateSortPrefs(prefs.sort);
+      if (prefs.update_auto === "on" || prefs.update_auto === "off") {
+        try {
+          localStorage.setItem("fury.update.auto", prefs.update_auto);
+        } catch {
+          // ignore
+        }
+      }
+      if (prefs.update_dismissed) {
+        try {
+          localStorage.setItem("fury.update.dismissed", prefs.update_dismissed);
+        } catch {
+          // ignore
+        }
+        setDismissedUpdate(prefs.update_dismissed);
+      }
+      if (prefs.server_update_dismissed) {
+        try {
+          localStorage.setItem("fury.serverUpdate.dismissed", prefs.server_update_dismissed);
+        } catch {
+          // ignore
+        }
+        setDismissedServer(prefs.server_update_dismissed);
+      }
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     let off = false;
     try {
@@ -689,6 +730,7 @@ export function App() {
           errorCode: result.ok ? null : result.error_code,
         }));
       }
+      void refreshProfiles();
       return result.ok;
     } catch (e) {
       if (scope === proxyScopeRef.current) {
@@ -1281,6 +1323,7 @@ export function App() {
                 } catch {
                   /* a private window: dismissed for this session only */
                 }
+                void api.setUiPrefs({ update_dismissed: update.latest ?? null }).catch(() => {});
                 setDismissedUpdate(update.latest);
               }}
             >
@@ -1344,6 +1387,7 @@ export function App() {
                   } catch {
                     /* a private window: dismissed for this session only */
                   }
+                  void api.setUiPrefs({ server_update_dismissed: latest }).catch(() => {});
                   setDismissedServer(latest);
                 }}
               >
@@ -1724,7 +1768,9 @@ export function App() {
                         // object; the server path reads `proxy.id`. Each side
                         // gets the shape it reads.
                         await api.saveProfile(
-                          local ? { ...p, proxy_id: id ?? "", proxy: null } : { ...p, proxy: id ? { id } : null },
+                          local
+                            ? { ...p, proxy_id: id ?? null, proxy: null, allow_no_proxy: id ? false : p.allow_no_proxy }
+                            : { ...p, proxy: id ? { id } : null },
                           p.origin,
                         );
                       } catch {
@@ -1960,6 +2006,7 @@ export function App() {
           <div className="tableWrap">
             <ProfileTable
               profiles={shown}
+              allProfiles={profiles}
               showProject={active === null}
               selected={selected}
               onToggle={toggle}
@@ -2136,7 +2183,11 @@ export function App() {
           />
         )}
         {netFor && netFor.proxy && (
-          <NetworkReport proxy={netFor.proxy} onClose={() => setNetFor(null)} />
+          <NetworkReport
+            proxy={netFor.proxy}
+            onCompleted={() => void refreshProfiles()}
+            onClose={() => setNetFor(null)}
+          />
         )}
         {extFor && (
           <Extensions

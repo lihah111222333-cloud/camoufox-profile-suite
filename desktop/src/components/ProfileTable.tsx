@@ -106,6 +106,7 @@ function formatSize(bytes: number): string {
 
 export function ProfileTable({
   profiles: given,
+  allProfiles,
   me,
   thisMachine,
   local,
@@ -131,6 +132,8 @@ export function ProfileTable({
   showProject,
 }: {
   profiles: Profile[];
+  /** Full unfiltered profiles list for cross-profile consistency checks (e.g. same-account country conflict). */
+  allProfiles?: Profile[];
   me: Me | null;
   thisMachine: string;
   local: boolean;
@@ -386,7 +389,7 @@ export function ProfileTable({
           // Open with the reason: the contradiction is the ban, not the
           // fingerprint, and a warning that scrolls past is not a guard.
           const shared = sharing?.get(p.id) ?? 0;
-          const verdict = assess(p, personas ?? null, given);
+          const verdict = assess(p, personas ?? null, allProfiles ?? given);
           const verdictText = [
             ...verdict.notes.map((n) => t(n.key, n.vars)),
             ...(verdict.customNotes?.map((cn) => (isZh ? cn.zh : cn.en)) ?? []),
@@ -709,7 +712,7 @@ export function ProfileTable({
                       title={isZh ? "谷歌翻译当前活动标签页为简体中文（再次点击还原原文）" : "Translate active tab to Simplified Chinese via Google Translate (click again to restore)"}
                       onClick={() => void triggerTranslate(p.id)}
                     >
-                      {translateBadge[p.id] || (isZh ? "🌐 译中文" : "🌐 译中文")}
+                      {translateBadge[p.id] || (isZh ? "🌐 译中文" : "🌐 Translate")}
                     </button>
                     <button className="ghost" disabled={busy} onClick={() => onStop(p)}>
                       {t("row.close")}

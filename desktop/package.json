@@ -13,8 +13,12 @@
     "stage": "node scripts/stage-resources.mjs",
     "postinstall": "node ../scripts/ensure-camoufox-baseline.js --postinstall",
     "tauri": "tauri",
+    "version:bump": "node scripts/bump-version.mjs",
+    "sign:app": "node scripts/sign-macos-app.mjs",
     "app:dev": "node scripts/link-xfrpc-netd.mjs && tauri dev",
-    "app:build": "tauri build"
+    "app:build": "node scripts/bump-version.mjs && tauri build --bundles app && node scripts/sign-macos-app.mjs --dmg",
+    "app:build:keep-version": "CAMOUFOX_SKIP_VERSION_BUMP=1 npm run app:build",
+    "app:build:raw": "tauri build"
   },
   "dependencies": {
     "camoufox": "0.5.10-beta.2",
