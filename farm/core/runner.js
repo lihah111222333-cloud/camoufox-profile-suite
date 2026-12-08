@@ -129,9 +129,13 @@ async function runJob({ job, options, ledger, log }) {
         //   "window.outerWidth 1920 at display scale 1 needs 1920 pixels, but this monitor has 1728"
         // 它是**随机抽**的，所以表现为时好时坏（do11/12/13 成功、do14 失败），不是代码回归。
         // FARM_SCREEN=宽x高 显式钉住一个放得下的 screen，把这条随机性去掉。
-        const screenOpt = (() => {
-            const m = /^(\d{3,4})\s*[x×*]\s*(\d{3,4})$/i.exec(String(process.env.FARM_SCREEN || '').trim());
-            return m ? { width: Number(m[1]), height: Number(m[2]) } : null;
+        // 注意：真正能压住这条检查的是 window，不是 screen。
+        // camoufox 的 launchOptions 拿 config["window.outerWidth"]*scale 跟真实显示器比，
+        // 而 screen 参数实测**不生效**（传 1600x1000，实测 screen.width 仍是随机 2560/1504/1440，
+        // 因为预设的 screen 会写进 prefs 覆盖它）。window 则能把它钉死。
+        const windowOpt = (() => {
+            const m = /^(\d{3,4})\s*[x×*]\s*(\d{3,4})$/i.exec(String(process.env.FARM_WINDOW || '').trim());
+            return m ? [Number(m[1]), Number(m[2])] : null;
         })();
         manager = await createAndStartProfile(profileId, proxy, {
             os: env.os,
@@ -140,7 +144,7 @@ async function runJob({ job, options, ledger, log }) {
             timezoneId: env.timezone,
             humanize: false,
             firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
-            ...(screenOpt ? { screen: screenOpt } : {}),
+            ...(windowOpt ? { window: windowOpt } : {}),
         });
         {
             // 只做验收读数，让每次跑都能看到真实暴露的指纹（便于日后对照）
