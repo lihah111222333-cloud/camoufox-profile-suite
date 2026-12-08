@@ -11812,6 +11812,7 @@ async function handleRpc(method, params = {}) {
                     try {
                         const uid = typeof process.getuid === 'function' ? process.getuid() : null;
                         if (uid !== null) {
+                            cleanupDirs.push(path.join(`/Users/Shared/.${cacheNamespace}-${uid}.noindex`, safePurgedId));
                             cleanupDirs.push(path.join(`/Users/Shared/${cacheNamespace}-${uid}`, safePurgedId));
                         }
                     } catch {}

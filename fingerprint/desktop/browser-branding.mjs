@@ -1501,18 +1501,23 @@ export function getInternalAppWrapperRoot(profileId, fallbackDir) {
         const uid = typeof process.geteuid === 'function'
             ? process.geteuid()
             : (typeof process.getuid === 'function' ? process.getuid() : 'user');
-        // Place per-UID directory directly under sticky /Users/Shared (1777) so no other local UID
-        // can pre-create, rename, or symlink-swap the parent directory.
-        // Namespace by edition so Admin Studio and Cloud Client can run side-by-side without clobbering wrappers.
+        // Place per-UID directory under sticky /Users/Shared (1777) with BOTH leading dot AND `.noindex`
+        // (+ `.metadata_never_index`) so macOS Spotlight & Launchpad NEVER index per-profile `Browser-*.app`
+        // bundles into Launchpad (启动台), while remaining on the internal APFS volume outside $HOME
+        // (required by Firefox Seatbelt ContentSandboxLevel=3).
         const cacheNamespace = String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client'
             ? 'CamoufoxCloudClient'
             : 'CamoufoxStudio';
-        const userAppsDir = `/Users/Shared/${cacheNamespace}-${uid}`;
+        const userAppsDir = `/Users/Shared/.${cacheNamespace}-${uid}.noindex`;
         try {
             ensurePrivateDirectory(userAppsDir, { requireOwner: true });
             const st = fs.lstatSync(userAppsDir, { throwIfNoEntry: false });
             if (!st || !st.isDirectory() || st.isSymbolicLink() || (typeof uid === 'number' && st.uid !== uid) || (st.mode & 0o077) !== 0) {
                 return fallbackDir;
+            }
+            const noIndexSentinel = path.join(userAppsDir, '.metadata_never_index');
+            if (!fs.existsSync(noIndexSentinel)) {
+                try { fs.writeFileSync(noIndexSentinel, '', { mode: 0o600 }); } catch {}
             }
             const dir = path.join(userAppsDir, safeId);
             ensurePrivateDirectory(dir, { requireOwner: true });
@@ -1573,7 +1578,7 @@ export async function ensureProfileDockExecutable(runtimeRoot, browser, profile)
 
     const labelHash = crypto.createHash('sha256').update(displayLabel).digest('hex').slice(0, 16);
     const desiredMeta = {
-        brandVersion: 12,
+        brandVersion: 13,
         srcApp,
         serial,
         labelHash,
@@ -1654,6 +1659,54 @@ export function getActiveDockStackDir() {
     return dir;
 }
 
+const MACOS_LSREGISTER = '/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister';
+
+function unregisterAndRemoveLegacyWrapperDir(rootDir, activeCmdlineText = '') {
+    try {
+        const st = fs.lstatSync(rootDir, { throwIfNoEntry: false });
+        if (!st || !st.isDirectory() || st.isSymbolicLink()) return;
+        const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+        if (myUid !== null && st.uid !== myUid) return;
+
+        // If any live browser process is still running from this legacy dir, skip deleting its active subpath
+        const hasLiveProcessInDir = Boolean(activeCmdlineText && activeCmdlineText.includes(rootDir));
+        const appPaths = [];
+        const walkApps = (dir, depth = 0) => {
+            if (depth > 3) return;
+            let entries = [];
+            try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+            for (const ent of entries) {
+                const full = path.join(dir, ent.name);
+                if (ent.name.endsWith('.app')) {
+                    appPaths.push(full);
+                } else if (ent.isDirectory() && !ent.isSymbolicLink()) {
+                    walkApps(full, depth + 1);
+                }
+            }
+        };
+        walkApps(rootDir, 0);
+
+        const canLsRegister = fs.existsSync(MACOS_LSREGISTER);
+        for (const appPath of appPaths) {
+            if (hasLiveProcessInDir && activeCmdlineText.includes(appPath)) continue;
+            if (canLsRegister) {
+                try {
+                    execFileSync(MACOS_LSREGISTER, ['-u', appPath], { stdio: 'ignore', timeout: 3000 });
+                } catch {
+                    // ignore lsregister unregister errors
+                }
+            }
+            try { fs.rmSync(appPath, { recursive: true, force: true }); } catch {}
+        }
+
+        if (!hasLiveProcessInDir) {
+            fs.rmSync(rootDir, { recursive: true, force: true });
+        }
+    } catch {
+        // ignore
+    }
+}
+
 export function cleanActiveDockStack() {
     if (process.platform !== 'darwin') return;
     try {
@@ -1666,14 +1719,23 @@ export function cleanActiveDockStack() {
     } catch {
         // ignore
     }
+
+    // Purge legacy Spotlight-indexed `/Users/Shared/CamoufoxStudio*` & `CamoufoxCloudClient*` wrapper dirs
+    // and unregister their `.app` bundles from LaunchServices so stale `Browser-N` icons vanish from Launchpad!
+    let activeCmdlineText = '';
     try {
-        const legacyRootDir = '/Users/Shared/CamoufoxStudio';
-        const st = fs.lstatSync(legacyRootDir, { throwIfNoEntry: false });
-        if (st && st.isDirectory() && !st.isSymbolicLink() && typeof process.getuid === 'function' && st.uid === process.getuid()) {
-            fs.rmSync(legacyRootDir, { recursive: true, force: true });
-        }
+        activeCmdlineText = execFileSync('/bin/ps', ['-axo', 'args='], { encoding: 'utf8', timeout: 2000, maxBuffer: 4 * 1024 * 1024 });
     } catch {
-        // ignore
+        activeCmdlineText = '';
+    }
+    const uid = typeof process.getuid === 'function' ? process.getuid() : null;
+    const legacyDirs = ['/Users/Shared/CamoufoxStudio'];
+    if (uid !== null) {
+        legacyDirs.push(`/Users/Shared/CamoufoxStudio-${uid}`);
+        legacyDirs.push(`/Users/Shared/CamoufoxCloudClient-${uid}`);
+    }
+    for (const legacyDir of legacyDirs) {
+        unregisterAndRemoveLegacyWrapperDir(legacyDir, activeCmdlineText);
     }
 }
 
