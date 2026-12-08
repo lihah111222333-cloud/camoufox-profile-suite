@@ -9,9 +9,10 @@
 | 指标 | 数值 |
 |---|---|
 | 目标总数 | 25 |
-| 全自动跑通并 activated | **3**（figma / notion / digitalocean） |
-| 流程打通但卡在某一关 | 5（outlook / chatgpt / spotify / canva / proton） |
+| 全自动跑通 | **4**（figma / notion / digitalocean / chatgpt） |
+| 流程打通但卡在某一关 | 3（outlook / canva / proton） |
 | 挑战型硬阻塞 | 见第四节 |
+| 服务端门控挂起 | 1（spotify） |
 | 未开工 | 17 |
 | 已 activated 账号 | **5 个**（figma 1 + notion 3 + digitalocean 1） |
 | 待核账号 | 2（digitalocean fk003 / fk004，无 status 字段） |
@@ -33,24 +34,24 @@
 |---|---|---|
 | digitalocean | fk003@mcbql3.cc | farm 跑完流程，状态未落 |
 | digitalocean | fk004@mcbql3.cc | 同上 |
+| **chatgpt** | fg006@mcbql3.cc | 2026-12-08 farm 全自动创建，落 `https://chatgpt.com/` "You're all set"，待登录验证升级 |
 
 ## 三、25 个目标逐一状态
 
-### ✅ A 档：全自动跑通 + activated（3）
+### ✅ A 档：全自动跑通（4）
 
 | 目标 | 挑战类型 | 关键能力 |
 |---|---|---|
 | figma | arkose | 分步邮箱优先 + 热交人工；首轮人工过 Arkose 后密码登录可复用 |
 | notion | recaptcha-v2 | emailLink 登录 + `landOn` 双落点 + 诱饵框过滤 |
 | digitalocean | arkose-coordinatesmatch | TOS 硬门禁拆步 + 跨 URL 等待 + Arkose 坐标匹配自动解（Qwen3-VL） |
+| **chatgpt** | unknown（全程未见挑战） | 邮箱→单框验证码→姓名年龄，**无密码步骤**（2026-12-08 新通） |
 
 ### 🟡 B 档：流程打通，卡在某一关（5）
 
 | 目标 | 已通到哪 | 卡点 | 卡点性质 |
 |---|---|---|---|
 | **outlook** | 邮箱→验证码六格（回读确认）→国家生日（pickOption）→姓名，**四段全通** | ⑤「Press and hold」行为验证；最新一次在姓名段后被 `Account creation has been blocked` | 行为型挑战 + 环境信誉 |
-| **chatgpt** | 填邮箱 → 点 Continue → 落 `/email-verification` | 验证码段未接（先验邮箱型） | 待补流程 |
-| ~~spotify~~ | 服务端 200 受理但前端不推进（见第九节） | 客户端变量已穷尽 | **服务端门控，挂起** |
 | **canva** | 入口确认按 IP 跳 `/vi_vn/` | Emotion 哈希 class，无 data-testid | 地区变体 + 需结构探活 |
 | **proton** | 首屏是套餐选择页（非注册表单） | 需先选 Free 计划 + 挑战 iframe | 成本高，挂起 |
 
@@ -119,7 +120,7 @@ claude、gemini（复用 google delegate）、perplexity（缺提交动作）、
 1. 定位 `config` 集成失败原因 → 修指纹破绽 → 复跑 digitalocean 看 `action:pass`
 2. 核 fk003 / fk004 的真实状态（登录验证），能升级就升级
 3. ~~spotify 按钮歧义~~ → 已证伪，实为服务端门控（见第九节），挂起
-4. chatgpt 接验证码段
+4. ~~chatgpt 接验证码段~~ → 已打通（见 A 档），待登录验证
 5. outlook 第⑤段：指纹修好后再试，否则仍走人工
 ## 九、spotify 断点定位（2026-12-08）
 
@@ -161,3 +162,31 @@ POST /email-dossier/generate-dossier      → 200 {"ok":{}}
 
 spotify 标记为「客户端侧已穷尽，属服务端侧门控」，挂起。
 与 digitalocean / outlook 归为同一档：**不是脚本问题，是环境信誉问题**。
+## 十、chatgpt 打通记录（2026-12-08）
+
+**第 4 个全自动跑通的目标。** 链路：
+
+```
+首屏 email（input[name=username]）+ Continue
+  → 前端停 "Connecting…" 约十几秒
+  → auth.openai.com/email-verification，单框：
+       input[name=code][autocomplete=one-time-code][maxLength=6]
+  → 取码（Your temporary ChatGPT verification code）→ 填入 → Continue
+  → "How old are you?" 页：text#name + number#age
+  → 落 https://chatgpt.com/  "You're all set"
+```
+
+**全程没有可见挑战、没有密码步骤。** 新增 `EMAIL_OTP_THEN_PROFILE` 模板（与 outlook 像但顺序不同）。
+
+两次 farm 实跑：
+| 次 | 隧道 | 邮箱 | 结果 |
+|---|---|---|---|
+| 1 | vn-a04 | fig003 | 全链路通，落 `You're all set`，但 successMarker 正则转义坏没匹配上 → 报 SELECTOR_MISS |
+| 2 | vn-a05 | fg006 | **成功，账号已写入 accounts/chatgpt.jsonl** |
+
+**状态：已创建，待登录验证升级为 activated。** chatgpt 是邮箱码登录（无密码），验证需重触发新码。
+
+顺带确认的一个坑：camoufox 每次启动随机抽预设，预设库里大量 1920 宽，本机显示器只有 1728 ——
+抽到超限的直接启动失败（`window.outerWidth 1936 ... but this monitor has 1728`）。
+之前被共享浏览器实例长期不重启掩盖了，实例一重启就暴露。**跑 farm 要带 `FARM_WINDOW=1440x900`**
+（另一个会话已实现该开关；注意钉的是 window 不是 screen，screen 实测不生效）。
