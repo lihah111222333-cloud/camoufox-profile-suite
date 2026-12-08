@@ -159,6 +159,23 @@ async function runJob({ job, options, ledger, log }) {
             humanize: false,
             firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
             ...(windowOpt ? { window: windowOpt } : {}),
+            // 中文字体 —— 默认常开，不是开关。
+            //
+            // 根因（2026-12-08 截图对照确认）：camoufox 在 os:'windows' 下只装 Windows 字体集，
+            // 里面没有 CJK 字形。中文字符会被渲染成 hex box（4F 50 / 59 70 这种码位框），
+            // 在 google.cn 联想词里就是一片空白。这不是「打不进去」，是「进去了但看不见」。
+            // 实测 os:windows 下中文字符宽度 14.1px（= hex box 宽度），os:macos 下 32px（正常）。
+            //
+            // 三种补法实测只有 fonts 参数有效：
+            //   fonts: ['PingFang SC', ...]              → 宽度 32，渲染正常
+            //   config: { 'font.name.zh-CN': ... }       → 无效
+            //   两者都加                                 → 靠 fonts 生效
+            //
+            // 为什么默认开而不是开关：没中文字形本身就是缺陷，而且会影响选择器 ——
+            // 任何 :has-text("中文") 的选择器在缺字形时永远匹配不上，报 SELECTOR_MISS 完全指错方向。
+            // 只在 os:windows 时加（os:macos 用宿主真实字体，已经有）。
+            ...(env.os === 'windows' ? { fonts: ['PingFang SC', 'Hiragino Sans GB', 'STHeiti', 'Songti SC'] } : {}),
+            ...(imeFix ? { config: { 'input:windowsKeyboard': false } } : {}),
         });
         {
             // 只做验收读数，让每次跑都能看到真实暴露的指纹（便于日后对照）
