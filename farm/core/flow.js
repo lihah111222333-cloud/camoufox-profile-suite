@@ -833,8 +833,14 @@ export class FlowRunner {
             return false;
         }
         // 截图：只截挑战区域，整页截图会让模型把小字/导航当目标
+        // el 可能是 ElementHandle，也可能是调用方兜底传入的 this.page（Page 没有 boundingBox）。
+        // 且 el.boundingBox() 不存在时抛的是**同步 TypeError**，.catch() 只接 Promise 拒绝，拦不住 ——
+        // 2026-12-09 notion 就因此整条视觉链路崩在 'el.boundingBox is not a function'。
         const shot = async (el) => {
-            const box = await el.boundingBox().catch(() => null);
+            let box = null;
+            if (el && typeof el.boundingBox === 'function') {
+                try { box = await el.boundingBox(); } catch { box = null; }
+            }
             const buf = box
                 ? await this.page.screenshot({ clip: box }).catch(() => null)
                 : await this.page.screenshot().catch(() => null);
