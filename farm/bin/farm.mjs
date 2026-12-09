@@ -285,19 +285,38 @@ async function cmdLogin(args) {
             if (last) { email = email || last.email; password = password || last.password; }
         } catch { /* 没有账号文件 */ }
     }
-    if (!email || !password) { console.error('缺账号：--email/--password，或先让注册成功写入 accounts/' + targetId + '.jsonl'); return 1; }
+    // 纯 OTP 登录的站（canva/perplexity）没有可用密码，只要邮箱就够
+    if (!email) { console.error('缺账号：--email/--password，或先让注册成功写入 accounts/' + targetId + '.jsonl'); return 1; }
 
     const proxy = String(args.proxy || '').split(',')[0] || null;
     const country = String(args.countries || 'VN').split(',')[0];
-    const mgr = await startProbeProfile(`login-${targetId}-${Date.now()}`, proxy, country);
+    // 必须给足窗口尺寸：过小会触发站点的响应式布局，导航按钮被收进汉堡菜单，
+    // 于是 button:has-text("Sign In") 匹配数为 0（perplexity 实测：同一选择器在
+    // 1360x768 下命中、在默认小窗口下 0 匹配）。
+    const mgr = await startProbeProfile(`login-${targetId}-${Date.now()}`, proxy, country, { window: [1360, 768] });
     try {
         const page = await mgr.getPage();
         const loginUrl = args.url || target.loginUrl;
         if (!loginUrl) { console.error('该目标未声明 loginUrl，请用 --url 指定'); return 1; }
+        // 取码通道：邮箱二次验证是这些站的常态（digitalocean 首次登录、canva/perplexity 纯 OTP），
+        // 不注入 readMailbox 就只能停在验证步、拿不到可用会话。
+        let readMailbox = null;
+        if (process.env.MAILBOX_WORKER_URL && process.env.MAILBOX_INGEST_SECRET) {
+            const { createWorkerMailboxReader } = await import('../core/adapters/mailbox-reader.mjs');
+            const reader = createWorkerMailboxReader({
+                baseUrl: process.env.MAILBOX_WORKER_URL,
+                secret: process.env.MAILBOX_INGEST_SECRET,
+                log: (m) => console.log(m),
+            });
+            readMailbox = (opts) => reader.readMailbox(opts);
+        } else {
+            console.log('[session] 未配置 MAILBOX_WORKER_URL/INGEST_SECRET，无法自动填码');
+        }
         const r = await loginAndSaveSession({
             page, loginUrl, email, password,
             selectors: target.loginSelectors || {},
             successUrlPatterns: target.successUrlPatterns || ['/files', '/dashboard', '/home'],
+            readMailbox,
             log: (m) => console.log(m),
         });
         if (!r.ok) { console.error('登录未确认成功，不落盘会话'); return 1; }

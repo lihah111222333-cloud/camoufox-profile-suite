@@ -588,7 +588,19 @@ export const TARGETS = Object.freeze({
             continueButton: ['button:has-text("Confirm")'],
             successMarker: ['text="WELCOME TO PERPLEXITY"', 'text=/welcome to perplexity/i']
         },
-        flow: SIGNIN_MODAL_OTP
+        flow: SIGNIN_MODAL_OTP,
+        // 登录（2026-12-09 实测通过）：与注册同一条路 —— 根路径点 Sign In → Radix 弹层 →
+        // 填邮箱后**没有 submit 按钮，按 Enter 提交** → 6 个 maxLength=1 的分格验证码 → 回首页即登录态。
+        loginUrl: 'https://www.perplexity.ai/',
+        loginSelectors: {
+            // 简化候选优先：:visible:text-is() 组合在 firstUsable 的 evaluate 里判不稳（实测未命中），
+            // 探针用纯 :has-text() 就能点到。复杂的放后面兜底。
+            gatewayButton: ['button:has-text("Sign In")', 'button:has-text("Log in")', 'button:visible:text-is("Sign In")'],
+            emailInput: ['input[name="email"][autocomplete="email"]', 'input[name="email"]'],
+            submitButton: [],
+            otpInput: ['input[maxlength="1"]']
+        },
+        successUrlPatterns: [/login-new=false/, /\/session\//, /\/onboarding/]
     }),
 
     // ───────────── 交易所（纯网页、邮箱注册） ─────────────
@@ -764,7 +776,19 @@ export const TARGETS = Object.freeze({
             submitButton: ['button:has-text("Sign Up")', 'button[type="submit"]']
         },
         effectGateClick: true,
-        flow: EMAIL_GATEWAY_TOS_SIGNUP
+        flow: EMAIL_GATEWAY_TOS_SIGNUP,
+        // 登录（2026-12-09 实测通过）：/login 是标准 email+password 表单，无 SSO 墙。
+        // 首次登录在密码通过后还要一次 6 位邮件验证码（单框），必须先关 TrustArc cookie 横幅，
+        // 否则 Verify Code 点不动。
+        loginUrl: 'https://cloud.digitalocean.com/login',
+        loginSelectors: {
+            emailInput: ['input#email', 'input[type="email"]'],
+            passwordInput: ['input#password', 'input[type="password"]'],
+            submitButton: ['button[type="submit"]', 'button:has-text("Log In")'],
+            otpInput: ['input[autocomplete="one-time-code"]', 'input#code', 'input[placeholder*="6-digit" i]'],
+            dismissOverlays: ['button:has-text("Agree & proceed")', 'button:has-text("Accept All")']
+        },
+        successUrlPatterns: [/cloud\.digitalocean\.com\/(?!login)/]
     }),
     vultr: def({
         id: 'vultr', label: 'Vultr', sku: SKU.CLOUD, tier: 'standard',
@@ -877,7 +901,17 @@ export const TARGETS = Object.freeze({
             passwordInput: ['input[type="password"]'],
             submitButton: ['button:has-text("Continue")']
         },
-        flow: EMAIL_GATEWAY_OTP_SIGNUP
+        flow: EMAIL_GATEWAY_OTP_SIGNUP,
+        // 登录（2026-12-09 实测通过）：首屏同样是 SSO 按钮墙，必须先点 Continue with email；
+        // 之后是**纯邮箱码登录**，没有密码步骤，所以 loginSelectors 不声明 passwordInput。
+        loginUrl: 'https://www.canva.com/login/',
+        loginSelectors: {
+            gatewayButton: ['button[aria-label="Continue with email"]', 'button:has-text("Continue with email")'],
+            emailInput: ['input[name="username"][autocomplete*="username"]', 'input[name="username"]'],
+            submitButton: ['button:has-text("Continue")', 'button[type="submit"]'],
+            otpInput: ['input[autocomplete="one-time-code"]', 'input[name="code"]']
+        },
+        successUrlPatterns: [/canva\.com\/(?!login|signup)/]
     }),
     github: def({
         id: 'github', label: 'GitHub', sku: SKU.SAAS, tier: 'standard',
