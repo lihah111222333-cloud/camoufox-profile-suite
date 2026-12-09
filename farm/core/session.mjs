@@ -48,6 +48,7 @@ export async function loginAndSaveSession({
     page, loginUrl, email, password,
     selectors = {}, successUrlPatterns = [], timeoutMs = 60000, log = () => {},
     readMailbox = null, otpTimeoutMs = 120000,
+    readLink = null, linkMatch = null,
 } = {}) {
     const sel = {
         emailInput: selectors.emailInput || ['input[type="email"]', 'input[name="email"]', '#email'],
@@ -117,13 +118,15 @@ export async function loginAndSaveSession({
 
     /** 找 OTP 输入：优先单框；否则识别分格（>=4 个 maxLength=1） */
     const findOtp = async () => {
-        const single = await firstUsable(sel.otpInput);
-        if (single) return { el: single, cells: 0 };
+        // 必须先数分格再判单框：perplexity 的分格选择器本身就是 input[maxlength="1"]，
+        // 先走单框分支会命中第一个格子、fill 整串只剩第一位（实测回读=9 而非 999858）。
         const cells = await page.evaluate(() => [...document.querySelectorAll('input')].filter((e) => {
             const r = e.getBoundingClientRect();
             return r.width > 2 && r.height > 2 && e.maxLength === 1 && !e.disabled;
         }).length).catch(() => 0);
         if (cells >= 4) return { el: page.locator('input[maxlength="1"]').first(), cells };
+        const single = await firstUsable(sel.otpInput);
+        if (single) return { el: single, cells: 0 };
         return null;
     };
 
@@ -227,7 +230,11 @@ export async function loginAndSaveSession({
     }
 
     // 邮箱二次验证：出现 OTP 框就取码填完；readMailbox 未注入时只能判别「已到验证步」
-    let otp = await waitOtp(20000);
+    // 邮件链接模式优先：notion 登录页上也有 maxLength=1 的输入框（别处用途），
+    // 但它发的是登录链接、不是 6 位码，若先走 OTP 会白等到取码超时。
+    const emailLinkMode = Boolean(readLink && linkMatch);
+    if (emailLinkMode) log('[session] 该站为邮件链接登录，跳过 OTP 分支');
+    let otp = emailLinkMode ? null : await waitOtp(20000);
     if (otp) {
         log('[session] ★ 出现验证码框 → 邮箱/密码已通过站点校验（账号有效）');
         if (!readMailbox) {
@@ -256,6 +263,29 @@ export async function loginAndSaveSession({
             } else {
                 log('[session] 等码超时，未完成 OTP');
             }
+        }
+    }
+
+    // 邮件链接登录（notion）：站点不发验证码，只发一封含登录链接的信。
+    // 没有 OTP 框、但声明了 linkMatch 且有 readLink 时，取链接并直接打开 —— 打开即登录态。
+    if (!otp && readLink && linkMatch) {
+        log('[session] 走邮件链接登录（无 OTP 框）');
+        const sinceTs = Date.now() - 5 * 60 * 1000;
+        let link = null;
+        for (let i = 0; i < 24 && !link; i += 1) {
+            try {
+                const r = await readLink({ address: email, sinceTs, linkMatch, timeoutMs: Math.min(otpTimeoutMs, 20000) });
+                if (r && r.link) link = r.link;
+                else if (r && r.reason) log('[session] 取链接未命中: ' + r.reason);
+            } catch (e) { log('[session] 取链接重试: ' + String(e?.message || e).slice(0, 80)); }
+            if (!link) await page.waitForTimeout(4000);
+        }
+        if (link) {
+            log('[session] 命中登录链接，打开中');
+            await page.goto(link, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+            await page.waitForTimeout(6000);
+        } else {
+            log('[session] 等登录链接超时');
         }
     }
 

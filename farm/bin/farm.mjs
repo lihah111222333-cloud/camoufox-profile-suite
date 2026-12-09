@@ -293,7 +293,14 @@ async function cmdLogin(args) {
     // 必须给足窗口尺寸：过小会触发站点的响应式布局，导航按钮被收进汉堡菜单，
     // 于是 button:has-text("Sign In") 匹配数为 0（perplexity 实测：同一选择器在
     // 1360x768 下命中、在默认小窗口下 0 匹配）。
-    const mgr = await startProbeProfile(`login-${targetId}-${Date.now()}`, proxy, country, { window: [1360, 768] });
+    // 窗口给足 + 尊重 target.forceLocale：
+    //  · 窗口过小会触发响应式布局，导航按钮被收进汉堡菜单（button:has-text("Sign In") 0 匹配）；
+    //  · locale 会同时改 Accept-Language 与 navigator.language，站点据此渲染界面语言，
+    //    越南出口默认给 vi-VN → 越南语界面 → 英文选择器全失配。
+    //    run 流程早已用 options.locale || target.forceLocale，cmdLogin 之前漏了这层。
+    const loginExtra = { window: [1360, 768] };
+    if (target.forceLocale) loginExtra.locale = target.forceLocale;
+    const mgr = await startProbeProfile(`login-${targetId}-${Date.now()}`, proxy, country, loginExtra);
     try {
         const page = await mgr.getPage();
         const loginUrl = args.url || target.loginUrl;
@@ -301,6 +308,7 @@ async function cmdLogin(args) {
         // 取码通道：邮箱二次验证是这些站的常态（digitalocean 首次登录、canva/perplexity 纯 OTP），
         // 不注入 readMailbox 就只能停在验证步、拿不到可用会话。
         let readMailbox = null;
+        let readLink = null;
         if (process.env.MAILBOX_WORKER_URL && process.env.MAILBOX_INGEST_SECRET) {
             const { createWorkerMailboxReader } = await import('../core/adapters/mailbox-reader.mjs');
             const reader = createWorkerMailboxReader({
@@ -309,6 +317,8 @@ async function cmdLogin(args) {
                 log: (m) => console.log(m),
             });
             readMailbox = (opts) => reader.readMailbox(opts);
+            // 邮件链接登录（notion）：站点不发码只发链接，需要 readLink
+            readLink = (opts) => reader.readLink(opts);
         } else {
             console.log('[session] 未配置 MAILBOX_WORKER_URL/INGEST_SECRET，无法自动填码');
         }
@@ -317,6 +327,8 @@ async function cmdLogin(args) {
             selectors: target.loginSelectors || {},
             successUrlPatterns: target.successUrlPatterns || ['/files', '/dashboard', '/home'],
             readMailbox,
+            readLink,
+            linkMatch: target.linkMatch || target.loginLinkMatch || null,
             log: (m) => console.log(m),
         });
         if (!r.ok) { console.error('登录未确认成功，不落盘会话'); return 1; }
