@@ -432,7 +432,12 @@ const EMAIL_CODE_SIGNUP_ACTIVATE = [
     { kind: 'check', to: 'agreeCheckbox', optional: true },
     { kind: 'captcha', optional: true, handoff: false },
     { kind: 'click', to: 'submitButton', requestsEmail: true, receiptWaitMs: 5000, requireSignupPost: true },
-    { kind: 'captcha', timeout: 20000, handoffRetrySubmit: 'submitButton' },
+    // 提交后的挑战必须是可选的：2026-12-09 实测 notion 有时**不弹挑战直接发码**
+    // （页面上出现 "Resend verification code" 即已发信），但 submitButton 的 requireSignupPost
+    // 没匹配到 notion 实际用的端点，于是 submitBlocked=true 被送进本步；本步原无 optional，
+    // 找挑战找不到就直接 CAPTCHA_BLOCKED，把「已经成功的发信」判成失败。
+    // 标 optional 后：无挑战则继续走 emailLink；真有挑战时 emailLink 会超时失败，不会静默误判成功。
+    { kind: 'captcha', timeout: 20000, optional: true, handoffRetrySubmit: 'submitButton' },
     // linkMatch / landOn 由 target 级声明提供（RegExp 无法从模板字符串渲染）
     { kind: 'emailLink', timeout: 150000, gotoTimeout: 60000, landTimeout: 45000 }
 ];
