@@ -1429,7 +1429,10 @@ export class FlowRunner {
             // ② ready 分支竞速
             for (const b of branches) {
                 if (b.kind === 'url') {
-                    const re = b.pattern instanceof RegExp ? b.pattern : new RegExp(String(b.pattern).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+                    // registry 里 urlPattern 写的是正则意图（如 'canva\\.com/(projects|templates)'）。
+                    // 早期这里做了全量元字符转义，把 | ( ) ? 都当字面量，正则退化成子串匹配 →
+                    // 永远命中不了。2026-12-09 canva 连续 5 次 SELECTOR_MISS 即此因，去掉转义后通过。
+                    const re = b.pattern instanceof RegExp ? b.pattern : new RegExp(String(b.pattern));
                     if (re.test(this.page.url())) {
                         return { matched: 'ready', branch: 'url', url: this.page.url(), elapsedMs: Date.now() - startedAt };
                     }
