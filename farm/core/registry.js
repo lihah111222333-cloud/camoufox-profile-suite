@@ -533,7 +533,17 @@ export const TARGETS = Object.freeze({
             nameInput: ['input[name="name"]', 'input[autocomplete="name"]'],
             ageInput: ['input[name="age"]', 'input[type="number"]']
         },
-        flow: EMAIL_OTP_THEN_PROFILE
+        flow: EMAIL_OTP_THEN_PROFILE,
+        // 登录（2026-12-08 曾验证通过，2026-12-09 复验用）：
+        // chatgpt 的注册与登录是**同一个 URL**（/auth/login），纯邮箱 OTP、无密码。
+        // 落在 chatgpt.com/ 且侧栏出现用户名即算登录态。
+        loginUrl: 'https://chatgpt.com/auth/login',
+        loginSelectors: {
+            emailInput: ['input[name="username"][type="email"]', 'input[type="email"]'],
+            submitButton: ['button[type="submit"]'],
+            otpInput: ['input[name="code"][autocomplete="one-time-code"]', 'input[autocomplete="one-time-code"]']
+        },
+        successUrlPatterns: [/chatgpt\.com\/(?!auth)/, /\/c\//]
     }),
     claude: def({
         id: 'claude', label: 'Anthropic / Claude', sku: SKU.AI, tier: 'premium',

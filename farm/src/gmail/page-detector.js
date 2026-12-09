@@ -645,7 +645,8 @@ export async function elementExists(page, selector) {
  */
 export async function waitForPageLoad(page, timeout = 30000) {
     try {
-        await page.waitForNavigation({ waitUntil: 'networkidle2', timeout });
+        // 同上：networkidle2 是 Puppeteer 取值，Playwright 会直接报错
+        await page.waitForNavigation({ waitUntil: 'networkidle', timeout });
         await page.waitForTimeout(2000); // Additional wait for rendering
         logger.debug('Page loaded and settled');
     } catch (error) {

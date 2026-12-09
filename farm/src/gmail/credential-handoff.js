@@ -2,10 +2,15 @@ export const GOOGLE_ACCOUNTS_ORIGIN = 'https://accounts.google.com';
 const GOOGLE_ACCOUNT_HOME_ORIGIN = 'https://myaccount.google.com';
 export const FINAL_SIGNUP_STEPS = Object.freeze(['confirmation', 'termsofservice', 'confirmidentifier']);
 
+// 2026-12-08 实测：Google 现在的注册地址是
+//   /lifecycle/steps/signup/name?dsh=…&flowEntry=SignUp…
+// 旧正则只允许 /steps/signup/name，匹配不上 → getSignupStage 返回 unknown →
+// creator 里所有 step 全被 continue 跳过 → 最后抛 untrusted-page。补上 lifecycle 前缀。
 const FORM_PATHS = {
-    'sign-in': /^\/(?:v3\/)?signin\/identifier\/?$|^\/ServiceLogin\/?$/,
-    name: /^\/(?:steps\/)?signup\/name\/?$/,
-    username: /^\/(?:steps\/)?signup\/username\/?$/
+    'sign-in': /^(?:\/lifecycle)?\/(?:v3\/)?signin\/identifier\/?$|^\/ServiceLogin\/?$/,
+    name: /^(?:\/lifecycle)?\/(?:steps\/)?signup\/name\/?$/,
+    username: /^(?:\/lifecycle)?\/(?:steps\/)?signup\/username\/?$/,
+    birthday: /^(?:\/lifecycle)?\/(?:steps\/)?signup\/birthdaygender\/?$/
 };
 
 const OPTIONAL_STEPS = {
