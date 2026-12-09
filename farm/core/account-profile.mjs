@@ -17,6 +17,79 @@ const require = createRequire(import.meta.url);
 const ROOT_IMPORT = '../../fingerprint/src/camoufox/profile.js';
 
 /**
+ * 出口探活（三态：ALIVE / DEAD / PROBE_ERROR）
+ *
+ * 口径：只有明确的 I/O 边界失败才算 DEAD ——
+ *   curl 退出码 6(DNS) / 7(连不上) / 28(超时) / 52(空响应) / 56(收包失败)，
+ *   且间隔约 3 秒二次复核仍然失败。
+ * 代码装配错误、输出解析失败、未知异常一律 PROBE_ERROR，与 DEAD 不等价，不据此换出口。
+ */
+export function probeExitOnce(proxyUrl, { timeoutSec = 12 } = {}) {
+    const { execFileSync } = require('node:child_process');
+    const DEAD_CODES = new Set([6, 7, 28, 52, 56]);
+    // ★ 探活必须用 socks5h://（DNS 走远端）。用 socks5:// 会让 curl 本地解析，
+    // 撞上本机 Clash 的 fake-IP，表现为「所有出口全死」的假象（2026-12-09 踩过两次）。
+    const curlProxy = String(proxyUrl).replace(/^socks5:\/\//, 'socks5h://');
+    try {
+        const out = execFileSync('curl', [
+            '-s', '--max-time', String(timeoutSec),
+            '-x', curlProxy,
+            'https://ipinfo.io/ip',
+        ], { encoding: 'utf8', timeout: (timeoutSec + 3) * 1000 }).trim();
+        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(out) || /^[0-9a-f:]{6,}$/i.test(out)) return { state: 'ALIVE', ip: out };
+        return { state: 'PROBE_ERROR', detail: '非 IP 输出: ' + out.slice(0, 40) };
+    } catch (err) {
+        const code = err && err.status;
+        if (DEAD_CODES.has(code)) return { state: 'DEAD', detail: 'curl exit ' + code };
+        return { state: 'PROBE_ERROR', detail: 'curl exit ' + code + ' ' + String(err && err.message || '').slice(0, 60) };
+    }
+}
+
+/** 带二次复核：两次都 DEAD 才判 DEAD */
+export async function probeExit(proxyUrl, { log = () => {}, gapMs = 3000 } = {}) {
+    const first = probeExitOnce(proxyUrl);
+    if (first.state === 'ALIVE') return first;
+    if (first.state === 'PROBE_ERROR') return first;
+    log('出口第一次探测 DEAD（' + first.detail + '），3 秒后复核');
+    await new Promise((r) => setTimeout(r, gapMs));
+    const second = probeExitOnce(proxyUrl);
+    if (second.state === 'ALIVE') return second;
+    return { state: second.state === 'DEAD' ? 'DEAD' : 'PROBE_ERROR', detail: second.detail };
+}
+
+/** 由出口分组名从 tunnels.json 取 proxy 串 */
+export function proxyByExitGroup(group) {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const fp = path.resolve(path.dirname(require('node:url').fileURLToPath(import.meta.url)), '..', 'state', 'tunnels.json');
+    try {
+        const j = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        const g = (j.groups || {})[group];
+        // 原样返回 socks5h://：探活内部保持 socks5h（DNS 走远端），给 camoufox 用时要换 socks5://
+        return g && g.proxy ? String(g.proxy) : null;
+    } catch { return null; }
+}
+
+/** 从账号账本里找该邮箱记录过的出口分组 */
+export function exitGroupFromLedger(email) {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const base = path.resolve(path.dirname(require('node:url').fileURLToPath(import.meta.url)), '..', 'state');
+    for (const f of ['accounts-confirmed.jsonl', 'accounts-2fa.jsonl']) {
+        const fp = path.join(base, f);
+        if (!fs.existsSync(fp)) continue;
+        const rows = fs.readFileSync(fp, 'utf8').trim().split('\n').filter(Boolean);
+        for (let i = rows.length - 1; i >= 0; i -= 1) {
+            try {
+                const r = JSON.parse(rows[i]);
+                if (String(r.email || '').toLowerCase() === String(email || '').toLowerCase() && r.exit) return r.exit;
+            } catch { /* 跳过坏行 */ }
+        }
+    }
+    return null;
+}
+
+/**
  * 清掉死进程留下的 profile 租约（租约目录里标记文件名以 PID 开头）。
  * 只在 PID 确实不存在时删，避免误删正在跑的实例。
  */
@@ -59,11 +132,34 @@ export function profileIdForAccount(key) {
  *   options  —— 透传给 camoufox 的启动选项
  * 返回 { session, profileId, reused }
  */
-export async function openAccountProfile({ key, proxy = null, options = {}, log = () => {} } = {}) {
+export async function openAccountProfile({ key, proxy = null, options = {}, log = () => {}, skipProbe = false } = {}) {
     const mod = await import(ROOT_IMPORT);
     const { createAndStartProfile, CamoufoxProfile } = mod;
     const profileId = options.profileId || profileIdForAccount(key);
     const safeName = 'acct_' + String(key || '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 36);
+
+    // —— 出口先探活，别等浏览器起来了才发现连不上 ——
+    // 优先级：显式传入的 proxy > 账本里该账号记录的 exit 分组 > profile 持久绑定
+    if (!proxy && !options.proxy) {
+        const ledgerExit = exitGroupFromLedger(key);
+        if (ledgerExit) {
+            const resolved = proxyByExitGroup(ledgerExit);
+            if (resolved) { log('未指定出口，沿用账本里记录的 ' + ledgerExit); proxy = resolved; }
+            else log('账本记录出口 ' + ledgerExit + ' 在 tunnels.json 里找不到，交给 profile 持久绑定');
+        }
+    }
+
+    if (proxy && !skipProbe) {
+        const pr = await probeExit(proxy, { log });
+        if (pr.state === 'DEAD') {
+            const ledgerExit = exitGroupFromLedger(key);
+            throw Object.assign(
+                new Error(`出口已死（${pr.detail}）。${ledgerExit ? '账本里该账号记录的是 ' + ledgerExit + '，' : ''}请换一个可用出口后重试`),
+                { code: 'EXIT_DEAD', exitProbe: pr, ledgerExit },
+            );
+        }
+        if (pr.state === 'ALIVE') log('出口探活 ALIVE ' + (pr.ip || ''));
+    }
 
     try {
         const session = await createAndStartProfile(safeName, proxy, { ...options, profileId });

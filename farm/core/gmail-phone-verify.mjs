@@ -18,8 +18,12 @@ let PNG = null; let jsQR = null;
 try { ({ PNG } = require('pngjs')); ({ default: jsQR } = require('jsqr')); } catch { /* 由调用方注入 */ }
 
 export const TERMS_SETTLE_MS = 150000;   // 条款页点击后等服务端落地
-export const CARD_WAIT_MS = 90000;       // 单张卡最多等多久
-export const SEND_BUDGET_MS = 300000;    // 一轮发送总预算
+// 2026-12-09 实测：今日 20 条发送任务只有 5 条 delivered（25%）。
+// 单轮试 3 台时整轮成功率约 1-(0.75)^3 ≈ 58%，试 6 台约 82%。
+// 所以单卡等待压到 60 秒、一轮多发几台、预算放宽到 8 分钟。
+export const CARD_WAIT_MS = Number(process.env.SMS_CARD_WAIT_MS || 60000);
+export const SEND_BUDGET_MS = Number(process.env.SMS_SEND_BUDGET_MS || 480000);
+export const MAX_CARDS_PER_ROUND = Number(process.env.SMS_MAX_CARDS || 6);
 export const ADVANCE_WAIT_MS = 240000;   // 等桌面从 crossflow 推进
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -208,7 +212,7 @@ export async function verifyWithCloudPhone(page, { signal, log = () => {} } = {}
         const devRes = await peer.request('/api/v1/sms/sendable-devices?limit=300');
         const devices = (devRes.devices || devRes.items || [])
             .filter((d) => !(d.imessage_account_type === 'email' && !String(d.imessage_account || '').startsWith('+')))
-            .slice(0, 4);
+            .slice(0, MAX_CARDS_PER_ROUND);
 
         const sent = await sendSmsSingleCard({ peer, number: pick.number, body: pick.body, devices, log });
         delivered = sent.ok;
@@ -281,7 +285,7 @@ export async function passUplevelingGate(page, { signal, log = () => {} } = {}) 
     const devRes = await peer.request('/api/v1/sms/sendable-devices?limit=300');
     const devices = (devRes.devices || devRes.items || [])
         .filter((d) => !(d.imessage_account_type === 'email' && !String(d.imessage_account || '').startsWith('+')))
-        .slice(0, 4);
+        .slice(0, MAX_CARDS_PER_ROUND);
     const sent = await sendSmsSingleCard({ peer, number: pick.number, body: pick.body, devices, log });
     log('upleveling: 发送 ' + (sent.ok ? 'delivered' : '未 delivered（页面推进也算成功）'));
 
