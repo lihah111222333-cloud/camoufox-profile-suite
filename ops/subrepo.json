@@ -3,7 +3,7 @@
   "role": "master",
   "name": "运维主仓 (Ops Master)",
   "boundMainRepo": "..",
-  "boundMainVersion": "1.0.12",
+  "boundMainVersion": "1.0.13",
   "owns": [
     "ops/cloud-server/",
     "ops/cloudflare/",
