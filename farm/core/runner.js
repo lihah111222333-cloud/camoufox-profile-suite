@@ -334,7 +334,10 @@ async function runJob({ job, options, ledger, log }) {
                 // 会话与环境的索引：没有这两项，账本记的 profileId 无法直接定位到
                 // 磁盘上的 profile-<uuid> 目录（今天已堆了 47 个，全靠 grep 反查）
                 sessionPath: sessionPath ? path.relative(process.cwd(), sessionPath) : null,
-                profileDir: profileDir || null,
+                // profileDir 记**相对** profiles 根的路径：绝对路径跨机器必失效
+                // （Mac 是 /Users/<u>/.local/...，TP5 是 /root/.local/...，账本一拷就断）。
+                // 解析方式：$HOME/.local/state/gmail-account-creator/<profileDir>
+                profileDir: profileUuid ? `profiles/${profileUuid}` : null,
                 profileUuid: profileUuid || null,
                 // 登录验证状态：注册成功 ≠ 能登录，这个字段由 farm login / farm verify 回写
                 loginVerified: false,
