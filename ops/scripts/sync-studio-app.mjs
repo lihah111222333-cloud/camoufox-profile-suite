@@ -18,6 +18,7 @@ const APP_SUITE_ROOT = process.env.CAMOUFOX_STUDIO_APP_SUITE
 
 const SYNC_DIRS = [
     { dir: 'desktop', extRe: /\.mjs$/i },
+    { dir: 'shared', extRe: /\.mjs$/i },
     { dir: 'src/camoufox', extRe: /\.js$/i },
     { dir: 'src/utils', extRe: /\.js$/i }
 ];
@@ -111,6 +112,12 @@ function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false } = {})
 if (!fs.existsSync(APP_SUITE_ROOT)) {
     console.error(`Target Camoufox Studio suite directory not found: ${APP_SUITE_ROOT}`);
     process.exit(1);
+}
+
+// Optional: trigger remote incremental UI build on TP5 and pull desktop/dist/ before syncing
+if (process.argv.includes('--build-ui')) {
+    const remoteOps = path.join(REPO_ROOT, 'ops', 'scripts', 'remote-ops.mjs');
+    execFileSync(process.execPath, [remoteOps, 'build:ui'], { cwd: REPO_ROOT, stdio: 'inherit' });
 }
 
 // 0. Automatically link & compile fresh xfrpc-ios native artifacts & package extensions before syncing

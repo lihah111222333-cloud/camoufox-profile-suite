@@ -20,6 +20,8 @@ import {
     proxyCloudWebSocketUpgrade,
     sendCloudKnockSequence
 } from './cloud-bridge.mjs';
+import { createDesktopAppUpdater } from './app-updater.mjs';
+import { createDesktopTelemetry } from './telemetry.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,6 +48,41 @@ function resolveAppVersion() {
 
 const APP_VERSION = resolveAppVersion();
 
+const clientAppUpdater = createDesktopAppUpdater({
+    edition: 'client',
+    currentVersion: APP_VERSION,
+    getCloudConfig: () => loadClientState().cloudConfig,
+    baseDir: __dirname,
+    getActiveProfilesCount: () => 0
+});
+
+const isDirectEntry =
+    Boolean(process.argv[1]) &&
+    (path.resolve(process.argv[1]) === __filename ||
+        process.argv[1].endsWith('desktop/server.mjs') ||
+        process.argv[1].endsWith('desktop/cloud-client-server.mjs'));
+
+function getClientStateDir() {
+    return process.env.CAMOUFOX_CLOUD_CLIENT_STATE_DIR
+        || path.join(os.homedir(), '.local', 'state', 'camoufox-cloud-client');
+}
+
+const clientTelemetryEnabled =
+    process.env.CAMOUFOX_TELEMETRY_DISABLED !== '1' &&
+    (isDirectEntry ||
+        process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1' ||
+        process.env.CAMOUFOX_TELEMETRY_ENABLED === '1');
+
+export const clientTelemetry = createDesktopTelemetry({
+    edition: 'client',
+    appVersion: APP_VERSION,
+    getCloudConfig: () => loadClientState().cloudConfig,
+    baseDir: __dirname,
+    stateDir: getClientStateDir(),
+    collectLogs: clientTelemetryEnabled,
+    enabled: clientTelemetryEnabled
+});
+
 function loadBundledCloudDefaults() {
     const candidates = [
         path.join(__dirname, 'cloud-defaults.json'),
@@ -66,8 +103,7 @@ function loadBundledCloudDefaults() {
 const BUNDLED_DEFAULTS = loadBundledCloudDefaults();
 
 function getStateFilePath() {
-    const baseDir = process.env.CAMOUFOX_CLOUD_CLIENT_STATE_DIR
-        || path.join(os.homedir(), '.local', 'state', 'camoufox-cloud-client');
+    const baseDir = getClientStateDir();
     fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
     return path.join(baseDir, 'cloud-client-state.json');
 }
@@ -249,6 +285,7 @@ async function handleClientRpc(method, params = {}) {
                 native: true,
                 mode: 'local',
                 edition: 'client',
+                local_runner_ready: false,
                 agent_ready: true,
                 core_ready: true,
                 core_problem: null,
@@ -264,16 +301,77 @@ async function handleClientRpc(method, params = {}) {
                 awaiting_key: false
             };
 
-        case 'check_update':
-            return {
-                current: APP_VERSION,
-                latest: null,
-                url: null,
-                download: null,
-                notes: null,
-                status: 'current',
-                message: 'Camoufox Cloud Client is up to date.'
-            };
+        case 'check_update': {
+            try {
+                const res = await clientAppUpdater.checkUpdate({
+                    allowAutoKnock: params?.allowAutoKnock !== false
+                });
+                if (res?.status === 'unreachable') {
+                    clientTelemetry.capture({
+                        level: 'warn',
+                        category: 'updater',
+                        message: res.message || 'Update server unreachable',
+                        context: { action: 'check_update', result: res }
+                    });
+                }
+                return res;
+            } catch (err) {
+                clientTelemetry.capture({
+                    level: 'error',
+                    category: 'updater',
+                    error: err instanceof Error ? err : null,
+                    message: err?.message || String(err),
+                    context: { action: 'check_update', edition: 'client', currentVersion: APP_VERSION }
+                });
+                if (err && typeof err === 'object') {
+                    try { err.__telemetryCaptured = true; } catch {}
+                }
+                throw err;
+            }
+        }
+
+        case 'install_update': {
+            try {
+                return await clientAppUpdater.installUpdate();
+            } catch (err) {
+                if (err?.code === 'update_in_progress') {
+                    if (err && typeof err === 'object') {
+                        try { err.__telemetryCaptured = true; } catch {}
+                    }
+                    throw err;
+                }
+                clientTelemetry.capture({
+                    level: 'error',
+                    category: 'updater',
+                    error: err instanceof Error ? err : null,
+                    message: err?.message || String(err),
+                    context: {
+                        action: 'install_update',
+                        edition: 'client',
+                        currentVersion: APP_VERSION,
+                        progress: clientAppUpdater.getProgress()
+                    }
+                });
+                if (err && typeof err === 'object') {
+                    try { err.__telemetryCaptured = true; } catch {}
+                }
+                throw err;
+            }
+        }
+
+        case 'update_progress':
+            return clientAppUpdater.getProgress();
+
+        case 'telemetry_report': {
+            clientTelemetry.capture({
+                level: params?.level || 'error',
+                category: params?.category || 'frontend',
+                message: params?.message || '',
+                stack: params?.stack || null,
+                context: params?.context || null
+            });
+            return { ok: true, queued: clientTelemetry.getQueueSize() };
+        }
 
         case 'get_ui_prefs':
             return state.uiPrefs || {};
@@ -329,6 +427,14 @@ async function handleClientRpc(method, params = {}) {
             const health = await probeCloudHealth(cfg.serverUrl, {
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256
             });
+            if (!health.ok) {
+                clientTelemetry.capture({
+                    level: 'warn',
+                    category: 'cloud-probe',
+                    message: health.error || `Cloud probe failed (HTTP ${health.status})`,
+                    context: { serverUrl: cfg.serverUrl, health }
+                });
+            }
             return { ...health, serverUrl: cfg.serverUrl };
         }
 
@@ -349,12 +455,27 @@ async function handleClientRpc(method, params = {}) {
                     { status: 400, code: 'cloud_knock_config_missing' }
                 );
             }
-            const knockResult = await sendCloudKnockSequence({
-                host,
-                ports,
-                secret,
-                delayMs: Number(params?.delayMs) || 120
-            });
+            let knockResult;
+            try {
+                knockResult = await sendCloudKnockSequence({
+                    host,
+                    ports,
+                    secret,
+                    delayMs: Number(params?.delayMs) || 120
+                });
+            } catch (err) {
+                clientTelemetry.capture({
+                    level: 'error',
+                    category: 'cloud-knock',
+                    error: err instanceof Error ? err : null,
+                    message: err?.message || String(err),
+                    context: { host, ports, serverUrl: cfg.serverUrl }
+                });
+                if (err && typeof err === 'object') {
+                    try { err.__telemetryCaptured = true; } catch {}
+                }
+                throw err;
+            }
             cfg.lastKnockedAt = new Date().toISOString();
             if (!cfg.serverUrl && parsed?.url) cfg.serverUrl = parsed.url;
             state.cloudConfig = cfg;
@@ -364,6 +485,20 @@ async function handleClientRpc(method, params = {}) {
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256,
                 timeoutMs: 5000
             });
+            if (!probe.ok) {
+                clientTelemetry.capture({
+                    level: 'error',
+                    category: 'cloud-knock',
+                    message: probe.error || `Post-knock cloud health probe failed (HTTP ${probe.status})`,
+                    context: {
+                        host,
+                        ports,
+                        serverUrl: cfg.serverUrl,
+                        elapsedMs: knockResult.elapsedMs,
+                        probe
+                    }
+                });
+            }
             return {
                 ok: probe.ok,
                 knocked: true,
@@ -374,6 +509,19 @@ async function handleClientRpc(method, params = {}) {
                 probe
             };
         }
+
+        case 'cloud_local_status':
+            return {
+                supported: false,
+                localRunnerReady: false,
+                edition: 'client',
+                reason: 'cloud_only_runtime',
+                autoSyncOnClose: false,
+                activeSessions: [],
+                inFlight: [],
+                pendingQueue: [],
+                recentSyncs: []
+            };
 
         default:
             throw Object.assign(
@@ -421,15 +569,33 @@ export const server = http.createServer(async (req, res) => {
             sendJson(res, 415, { ok: false, status: 415, message: 'Content-Type must be application/json.' });
             return;
         }
+        let rpcMethod = null;
+        let rpcParams = null;
         try {
             const { method, params } = await readJsonBody(req);
+            rpcMethod = method;
+            rpcParams = params || {};
             if (!method || typeof method !== 'string') {
                 throw Object.assign(new Error('Missing RPC method name.'), { status: 400 });
             }
-            const result = await handleClientRpc(method, params || {});
+            const result = await handleClientRpc(method, rpcParams);
             sendJson(res, 200, { ok: true, result });
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
+            if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && err?.code !== 'update_in_progress') {
+                clientTelemetry.capture({
+                    level: status >= 500 ? 'error' : 'warn',
+                    category: 'rpc-error',
+                    message: err?.message || 'Internal cloud client error',
+                    error: err instanceof Error ? err : null,
+                    context: {
+                        method: rpcMethod,
+                        params: rpcParams,
+                        status,
+                        code: err?.code || null
+                    }
+                });
+            }
             sendJson(res, status, {
                 ok: false,
                 status,
@@ -482,25 +648,47 @@ if (Number.isInteger(parentDesktopPid) && parentDesktopPid > 1) {
         } catch (err) {
             if (err && err.code === 'ESRCH') {
                 clearInterval(parentWatchdog);
-                process.exit(0);
+                Promise.race([
+                    Promise.allSettled([clientTelemetry.flush(), clientTelemetry.flushLogs()]),
+                    new Promise((r) => setTimeout(r, 800))
+                ]).finally(() => {
+                    try { clientTelemetry.dispose(); } catch {}
+                    process.exit(0);
+                });
             }
         }
     }, 3000);
     parentWatchdog.unref();
 }
 
-const isDirectEntry =
-    Boolean(process.argv[1]) &&
-    (path.resolve(process.argv[1]) === __filename ||
-        process.argv[1].endsWith('desktop/server.mjs') ||
-        process.argv[1].endsWith('desktop/cloud-client-server.mjs'));
+for (const sig of ['SIGINT', 'SIGTERM']) {
+    process.once(sig, () => {
+        Promise.race([
+            Promise.allSettled([clientTelemetry.flush(), clientTelemetry.flushLogs()]),
+            new Promise((r) => setTimeout(r, 800))
+        ]).finally(() => {
+            try { clientTelemetry.dispose(); } catch {}
+            process.exit(0);
+        });
+    });
+}
 
 if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
+    clientTelemetry.installGlobalHooks();
     server.listen(PORT, HOST, () => {
         const addr = server.address();
         if (addr && typeof addr === 'object' && Number.isInteger(addr.port) && addr.port > 0) {
             boundServerPort = addr.port;
         }
+        clientTelemetry.capture({
+            level: 'info',
+            category: 'app-boot',
+            message: `Camoufox Cloud Client v${APP_VERSION} booted`,
+            context: {
+                port: boundServerPort,
+                pid: process.pid
+            }
+        });
         console.log(`[Camoufox Cloud Client] Listening on http://${HOST}:${boundServerPort} (edition=client, v${APP_VERSION})`);
     });
 }

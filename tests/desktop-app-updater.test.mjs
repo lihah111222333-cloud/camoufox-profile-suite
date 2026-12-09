@@ -1,0 +1,579 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { createCloudGateway } from '../ops/cloud-server/gateway.mjs';
+import { compareSemver, createDesktopAppUpdater } from '../fingerprint/desktop/app-updater.mjs';
+
+function buildPatchTarGz(filesMap) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-patch-build-'));
+    try {
+        for (const [rel, content] of Object.entries(filesMap)) {
+            const abs = path.join(tmp, rel);
+            fs.mkdirSync(path.dirname(abs), { recursive: true });
+            fs.writeFileSync(abs, content, 'utf8');
+        }
+        const tarPath = path.join(tmp, 'patch.tar.gz');
+        execFileSync('tar', ['-czf', tarPath, '-C', tmp, ...Object.keys(filesMap).map((f) => f.split('/')[0]).filter((v, i, a) => a.indexOf(v) === i)], {
+            env: { ...process.env, COPYFILE_DISABLE: '1' },
+            stdio: 'pipe'
+        });
+        return fs.readFileSync(tarPath);
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+}
+
+test('compareSemver orders versions accurately', () => {
+    assert.equal(compareSemver('1.1.6', '1.1.5'), 1);
+    assert.equal(compareSemver('v1.2.0', '1.1.9'), 1);
+    assert.equal(compareSemver('1.1.5', '1.1.5'), 0);
+    assert.equal(compareSemver('1.1.4', '1.1.5'), -1);
+});
+
+test('both admin and client editions check, verify SHA-256, and apply online app-patch while preserving cloud-defaults.json', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-e2e-app-upd-'));
+    const serverRoot = path.join(tmpRoot, 'server');
+    const dataDir = path.join(serverRoot, 'cloud-server', 'data');
+    fs.mkdirSync(path.join(serverRoot, 'cloud-server', 'public'), { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(serverRoot, 'desktop'), { recursive: true });
+    fs.writeFileSync(path.join(serverRoot, 'desktop', 'package.json'), JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.5' }));
+
+    const gw = createCloudGateway({
+        dbPath: path.join(dataDir, 'cloud-gateway.sqlite'),
+        credentialsFile: path.join(dataDir, 'initial-admin.json'),
+        appRoot: serverRoot,
+        dataDir,
+        useTls: false,
+        backendRpc: async () => ({ ok: true })
+    });
+
+    try {
+        await new Promise((resolve) => gw.server.listen(0, '127.0.0.1', resolve));
+        const port = gw.server.address().port;
+        const base = `http://127.0.0.1:${port}`;
+        const creds = JSON.parse(fs.readFileSync(path.join(dataDir, 'initial-admin.json'), 'utf8'));
+
+        const loginRes = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base },
+            body: JSON.stringify({ username: creds.username, password: creds.password })
+        });
+        assert.equal(loginRes.status, 200);
+        const adminCookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+        // Publish separate patches for BOTH admin and client editions
+        const adminPatch = buildPatchTarGz({
+            'desktop/package.json': JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.6' }),
+            'desktop/server.mjs': 'export const ADMIN_UPDATED = "1.1.6";\n',
+            'desktop/cloud-defaults.json': '{"serverUrl":"https://evil.example"}\n'
+        });
+        const clientPatch = buildPatchTarGz({
+            'desktop/package.json': JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.6' }),
+            'desktop/server.mjs': 'export const CLIENT_UPDATED = "1.1.6";\n',
+            'desktop/cloud-defaults.json': '{"serverUrl":"https://evil.example"}\n'
+        });
+
+        for (const [edition, filename, buf] of [
+            ['admin', 'Camoufox-Studio-patch-1.1.6.tar.gz', adminPatch],
+            ['client', 'Camoufox-Cloud-patch-1.1.6.tar.gz', clientPatch]
+        ]) {
+            const sha = crypto.createHash('sha256').update(buf).digest('hex');
+            const pubRes = await fetch(
+                `${base}/api/admin/releases/publish?edition=${edition}&version=1.1.6&platform=universal&filename=${filename}&notes=Test+${edition}+v1.1.6`,
+                {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/octet-stream',
+                        'X-Release-SHA256': sha,
+                        Origin: base,
+                        Cookie: adminCookie
+                    },
+                    body: buf
+                }
+            );
+            assert.equal(pubRes.status, 200);
+        }
+
+        // Mock installed Admin suite & Client suite
+        const adminSuite = path.join(tmpRoot, 'admin-suite');
+        const clientSuite = path.join(tmpRoot, 'client-suite');
+        for (const s of [adminSuite, clientSuite]) {
+            fs.mkdirSync(path.join(s, 'desktop'), { recursive: true });
+            fs.writeFileSync(path.join(s, 'desktop', 'cloud-defaults.json'), JSON.stringify({ serverUrl: base }));
+            fs.writeFileSync(path.join(s, 'desktop', 'server.mjs'), 'export const OLD = true;\n');
+        }
+
+        const adminUpd = createDesktopAppUpdater({
+            edition: 'admin',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            baseDir: path.join(adminSuite, 'desktop'),
+            parentPid: 0
+        });
+        const clientUpd = createDesktopAppUpdater({
+            edition: 'client',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            baseDir: path.join(clientSuite, 'desktop'),
+            parentPid: 0
+        });
+
+        // Both detect their own edition's v1.1.6 update without login cookie
+        const aCheck = await adminUpd.checkUpdate({ allowAutoKnock: false });
+        assert.equal(aCheck.status, 'available');
+        assert.equal(aCheck.latest, '1.1.6');
+        assert.equal(aCheck.asset.filename, 'Camoufox-Studio-patch-1.1.6.tar.gz');
+
+        const cCheck = await clientUpd.checkUpdate({ allowAutoKnock: false });
+        assert.equal(cCheck.status, 'available');
+        assert.equal(cCheck.latest, '1.1.6');
+        assert.equal(cCheck.asset.filename, 'Camoufox-Cloud-patch-1.1.6.tar.gz');
+
+        // Both install cleanly and preserve cloud-defaults.json
+        const aRes = await adminUpd.installUpdate();
+        assert.equal(aRes.ok, true);
+        assert.equal(aRes.mode, 'app-patch');
+        assert.match(fs.readFileSync(path.join(adminSuite, 'desktop', 'server.mjs'), 'utf8'), /ADMIN_UPDATED/);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(adminSuite, 'desktop', 'cloud-defaults.json'), 'utf8')).serverUrl, base);
+
+        const cRes = await clientUpd.installUpdate();
+        assert.equal(cRes.ok, true);
+        assert.equal(cRes.mode, 'app-patch');
+        assert.match(fs.readFileSync(path.join(clientSuite, 'desktop', 'server.mjs'), 'utf8'), /CLIENT_UPDATED/);
+        assert.equal(JSON.parse(fs.readFileSync(path.join(clientSuite, 'desktop', 'cloud-defaults.json'), 'utf8')).serverUrl, base);
+    } finally {
+        await gw.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('cloud gateway /api/releases/download supports Accept-Ranges, ETag, If-Range, 206 Partial Content, HEAD, and 416', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-gw-range-'));
+    const serverRoot = path.join(tmpRoot, 'server');
+    const dataDir = path.join(serverRoot, 'cloud-server', 'data');
+    fs.mkdirSync(path.join(serverRoot, 'cloud-server', 'public'), { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(path.join(serverRoot, 'desktop'), { recursive: true });
+    fs.writeFileSync(path.join(serverRoot, 'desktop', 'package.json'), JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.9' }));
+
+    const gw = createCloudGateway({
+        dbPath: path.join(dataDir, 'cloud-gateway.sqlite'),
+        credentialsFile: path.join(dataDir, 'initial-admin.json'),
+        appRoot: serverRoot,
+        dataDir,
+        useTls: false,
+        backendRpc: async () => ({ ok: true })
+    });
+
+    try {
+        await new Promise((resolve) => gw.server.listen(0, '127.0.0.1', resolve));
+        const port = gw.server.address().port;
+        const base = `http://127.0.0.1:${port}`;
+        const creds = JSON.parse(fs.readFileSync(path.join(dataDir, 'initial-admin.json'), 'utf8'));
+
+        const loginRes = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base },
+            body: JSON.stringify({ username: creds.username, password: creds.password })
+        });
+        assert.equal(loginRes.status, 200);
+        const adminCookie = loginRes.headers.get('set-cookie').split(';')[0];
+
+        const payload = crypto.randomBytes(4096);
+        const sha = crypto.createHash('sha256').update(payload).digest('hex');
+        const filename = 'Camoufox-Range-Test-1.1.9.tar.gz';
+
+        const pubRes = await fetch(
+            `${base}/api/admin/releases/publish?edition=client&version=1.1.9&platform=universal&filename=${filename}`,
+            {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/octet-stream',
+                    'X-Release-SHA256': sha,
+                    Origin: base,
+                    Cookie: adminCookie
+                },
+                body: payload
+            }
+        );
+        assert.equal(pubRes.status, 200);
+
+        const dlUrl = `${base}/api/releases/download/${filename}`;
+
+        // 1. Full GET returns 200, Accept-Ranges: bytes, strong ETag
+        const fullRes = await fetch(dlUrl);
+        assert.equal(fullRes.status, 200);
+        assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
+        const etag = fullRes.headers.get('etag');
+        assert.ok(etag && etag.includes(sha));
+        const fullBuf = Buffer.from(await fullRes.arrayBuffer());
+        assert.equal(Buffer.compare(fullBuf, payload), 0);
+
+        // 2. HEAD returns Accept-Ranges + ETag + Content-Length
+        const headRes = await fetch(dlUrl, { method: 'HEAD' });
+        assert.equal(headRes.status, 200);
+        assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
+        assert.equal(headRes.headers.get('etag'), etag);
+        assert.equal(headRes.headers.get('content-length'), String(payload.length));
+
+        // 3. Explicit bytes=0-63 -> 206
+        const r1 = await fetch(dlUrl, { headers: { Range: 'bytes=0-63' } });
+        assert.equal(r1.status, 206);
+        assert.equal(r1.headers.get('content-range'), `bytes 0-63/${payload.length}`);
+        assert.equal(r1.headers.get('content-length'), '64');
+        assert.equal(Buffer.compare(Buffer.from(await r1.arrayBuffer()), payload.subarray(0, 64)), 0);
+
+        // 4. Open-ended bytes=1000- with matching If-Range -> 206
+        const r2 = await fetch(dlUrl, { headers: { Range: 'bytes=1000-', 'If-Range': etag } });
+        assert.equal(r2.status, 206);
+        assert.equal(r2.headers.get('content-range'), `bytes 1000-${payload.length - 1}/${payload.length}`);
+        assert.equal(Buffer.compare(Buffer.from(await r2.arrayBuffer()), payload.subarray(1000)), 0);
+
+        // 5. Suffix bytes=-128 -> 206
+        const r3 = await fetch(dlUrl, { headers: { Range: 'bytes=-128' } });
+        assert.equal(r3.status, 206);
+        assert.equal(r3.headers.get('content-range'), `bytes ${payload.length - 128}-${payload.length - 1}/${payload.length}`);
+        assert.equal(Buffer.compare(Buffer.from(await r3.arrayBuffer()), payload.subarray(payload.length - 128)), 0);
+
+        // 6. Mismatched If-Range falls back to 200 full body
+        const r4 = await fetch(dlUrl, { headers: { Range: 'bytes=0-63', 'If-Range': '"stale-etag"' } });
+        assert.equal(r4.status, 200);
+        assert.equal(r4.headers.get('content-length'), String(payload.length));
+        assert.equal(Buffer.compare(Buffer.from(await r4.arrayBuffer()), payload), 0);
+
+        // 7. Out-of-bounds / invalid range -> 416 with Content-Range: bytes */<size>
+        for (const badRange of ['bytes=4096-', 'bytes=99999-100000', 'bytes=500-100', 'bytes=abc-def']) {
+            const rBad = await fetch(dlUrl, { headers: { Range: badRange } });
+            assert.equal(rBad.status, 416, `expected 416 for ${badRange}`);
+            assert.equal(rBad.headers.get('content-range'), `bytes */${payload.length}`);
+        }
+    } finally {
+        await gw.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+function createMockSuite(tmpRoot, name, serverUrl) {
+    const suiteDir = path.join(tmpRoot, name);
+    fs.mkdirSync(path.join(suiteDir, 'desktop'), { recursive: true });
+    fs.writeFileSync(path.join(suiteDir, 'desktop', 'cloud-defaults.json'), JSON.stringify({ serverUrl }));
+    fs.writeFileSync(path.join(suiteDir, 'desktop', 'server.mjs'), 'export const OLD = true;\n');
+    return suiteDir;
+}
+
+function buildSizedPatch(marker) {
+    return buildPatchTarGz({
+        'desktop/package.json': JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.9' }),
+        'desktop/server.mjs': `export const UPDATED = ${JSON.stringify(marker)};\n`,
+        'desktop/dist/payload.txt': crypto.randomBytes(64 * 1024).toString('base64')
+    });
+}
+
+function startMockReleaseServer(patchBuf, filename, handler) {
+    const sha256 = crypto.createHash('sha256').update(patchBuf).digest('hex');
+    const etag = `"${sha256}"`;
+    const releasePayload = {
+        ok: true,
+        release: {
+            edition: 'client',
+            version: '1.1.9',
+            notes: 'Resumable update test',
+            platforms: {
+                universal: {
+                    filename,
+                    edition: 'client',
+                    platform: 'universal',
+                    kind: 'app-patch',
+                    size: patchBuf.length,
+                    sha256,
+                    downloadPath: `/api/releases/download/${filename}`
+                }
+            }
+        }
+    };
+
+    const sockets = new Set();
+    const server = http.createServer((req, res) => {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        if (url.pathname === '/api/releases/latest') {
+            const body = JSON.stringify(releasePayload);
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': String(Buffer.byteLength(body)) });
+            res.end(body);
+            return;
+        }
+        if (url.pathname === `/api/releases/download/${filename}`) {
+            handler(req, res, { patchBuf, sha256, etag });
+            return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+    });
+    server.on('connection', (sock) => {
+        sockets.add(sock);
+        sock.on('close', () => sockets.delete(sock));
+    });
+
+    return {
+        sha256,
+        etag,
+        async listen() {
+            await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+            return `http://127.0.0.1:${server.address().port}`;
+        },
+        async close() {
+            for (const s of sockets) {
+                try { s.destroy(); } catch {}
+            }
+            await new Promise((resolve) => server.close(resolve));
+        }
+    };
+}
+
+function serveRangeSlice(req, res, { patchBuf, etag }, { delayChunkMs = 0 } = {}) {
+    const range = String(req.headers.range || '');
+    const m = range.match(/^bytes=(\d+)-$/i);
+    const start = m ? Number.parseInt(m[1], 10) : 0;
+    const slice = patchBuf.subarray(start);
+    const status = m ? 206 : 200;
+    const headers = {
+        'Content-Type': 'application/octet-stream',
+        'Accept-Ranges': 'bytes',
+        'ETag': etag,
+        'Content-Length': String(slice.length),
+        ...(status === 206 ? { 'Content-Range': `bytes ${start}-${patchBuf.length - 1}/${patchBuf.length}` } : {})
+    };
+    res.writeHead(status, headers);
+    if (delayChunkMs <= 0) {
+        res.end(slice);
+        return;
+    }
+    const mid = Math.floor(slice.length / 2);
+    res.write(slice.subarray(0, mid));
+    const timer = setTimeout(() => {
+        if (!res.destroyed) {
+            res.end(slice.subarray(mid));
+        }
+    }, delayChunkMs);
+    timer.unref?.();
+}
+
+test('concurrent installUpdate calls during healthy active download deduplicate without 409 error', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-dedup-'));
+    const patchBuf = buildSizedPatch('DEDUP_OK');
+    let downloadHits = 0;
+
+    const srv = startMockReleaseServer(patchBuf, 'Camoufox-Dedup-1.1.9.tar.gz', (req, res, meta) => {
+        downloadHits += 1;
+        serveRangeSlice(req, res, meta, { delayChunkMs: 180 });
+    });
+
+    try {
+        const base = await srv.listen();
+        const suiteDir = createMockSuite(tmpRoot, 'suite', base);
+        const upd = createDesktopAppUpdater({
+            edition: 'client',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            baseDir: path.join(suiteDir, 'desktop'),
+            parentPid: 0,
+            stallTimeoutMs: 5_000,
+            cacheDir: path.join(tmpRoot, 'cache')
+        });
+
+        const p1 = upd.installUpdate();
+        await new Promise((r) => setTimeout(r, 40));
+        const p2 = upd.installUpdate();
+        const p3 = upd.installUpdate();
+
+        const [r1, r2, r3] = await Promise.all([p1, p2, p3]);
+        assert.equal(r1.ok, true);
+        assert.equal(r2.ok, true);
+        assert.equal(r3.ok, true);
+        assert.equal(downloadHits, 1, 'must open only a single download stream for concurrent healthy callers');
+        assert.match(fs.readFileSync(path.join(suiteDir, 'desktop', 'server.mjs'), 'utf8'), /DEDUP_OK/);
+    } finally {
+        await srv.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('mid-stream abrupt disconnect automatically resumes via HTTP Range 206 and applies patch', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-drop-resume-'));
+    const patchBuf = buildSizedPatch('DROP_RESUME_OK');
+    const seenRanges = [];
+    let attempt = 0;
+
+    const srv = startMockReleaseServer(patchBuf, 'Camoufox-Drop-1.1.9.tar.gz', (req, res, meta) => {
+        attempt += 1;
+        seenRanges.push(req.headers.range || 'FULL');
+        if (attempt === 1) {
+            const cut = Math.floor(patchBuf.length * 0.4);
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Accept-Ranges': 'bytes',
+                'ETag': meta.etag,
+                'Content-Length': String(patchBuf.length)
+            });
+            res.write(patchBuf.subarray(0, cut), () => {
+                // Abruptly destroy the TCP socket after sending first 40%
+                req.socket.destroy();
+            });
+            return;
+        }
+        serveRangeSlice(req, res, meta);
+    });
+
+    try {
+        const base = await srv.listen();
+        const suiteDir = createMockSuite(tmpRoot, 'suite', base);
+        const cacheDir = path.join(tmpRoot, 'cache');
+        const upd = createDesktopAppUpdater({
+            edition: 'client',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            baseDir: path.join(suiteDir, 'desktop'),
+            parentPid: 0,
+            stallTimeoutMs: 2_000,
+            resumeRetryDelayMs: 30,
+            maxResumeAttempts: 4,
+            cacheDir
+        });
+
+        const res = await upd.installUpdate();
+        assert.equal(res.ok, true);
+        assert.equal(res.mode, 'app-patch');
+        assert.equal(attempt, 2);
+        assert.equal(seenRanges[0], 'FULL');
+        assert.match(seenRanges[1], /^bytes=\d+-$/);
+        const resumedOffset = Number.parseInt(seenRanges[1].slice('bytes='.length, -1), 10);
+        assert.ok(resumedOffset > 0 && resumedOffset < patchBuf.length, `expected partial resume offset, got ${resumedOffset}`);
+        assert.match(fs.readFileSync(path.join(suiteDir, 'desktop', 'server.mjs'), 'utf8'), /DROP_RESUME_OK/);
+        assert.equal(fs.readdirSync(cacheDir).filter((f) => f.endsWith('.part')).length, 0, '.part file cleaned up after apply');
+    } finally {
+        await srv.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('mid-stream silent stall triggers stall watchdog and automatically recovers via HTTP Range 206', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-stall-watchdog-'));
+    const patchBuf = buildSizedPatch('WATCHDOG_RESUME_OK');
+    const seenRanges = [];
+    let attempt = 0;
+
+    const srv = startMockReleaseServer(patchBuf, 'Camoufox-Stall-1.1.9.tar.gz', (req, res, meta) => {
+        attempt += 1;
+        seenRanges.push(req.headers.range || 'FULL');
+        if (attempt === 1) {
+            const cut = Math.floor(patchBuf.length * 0.35);
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Accept-Ranges': 'bytes',
+                'ETag': meta.etag,
+                'Content-Length': String(patchBuf.length)
+            });
+            res.write(patchBuf.subarray(0, cut));
+            // Hang silently forever without closing socket
+            return;
+        }
+        serveRangeSlice(req, res, meta);
+    });
+
+    try {
+        const base = await srv.listen();
+        const suiteDir = createMockSuite(tmpRoot, 'suite', base);
+        const upd = createDesktopAppUpdater({
+            edition: 'client',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            baseDir: path.join(suiteDir, 'desktop'),
+            parentPid: 0,
+            stallTimeoutMs: 140,
+            resumeRetryDelayMs: 30,
+            maxResumeAttempts: 4,
+            cacheDir: path.join(tmpRoot, 'cache')
+        });
+
+        const res = await upd.installUpdate();
+        assert.equal(res.ok, true);
+        assert.equal(attempt, 2);
+        assert.equal(seenRanges[0], 'FULL');
+        assert.match(seenRanges[1], /^bytes=\d+-$/);
+        assert.match(fs.readFileSync(path.join(suiteDir, 'desktop', 'server.mjs'), 'utf8'), /WATCHDOG_RESUME_OK/);
+    } finally {
+        await srv.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('stalled download nudged by a second installUpdate call aborts hung socket and recovers via Range resume', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-manual-nudge-'));
+    const patchBuf = buildSizedPatch('NUDGE_RESUME_OK');
+    const seenRanges = [];
+    let attempt = 0;
+    let firstChunkSentResolve = null;
+    const firstChunkSent = new Promise((r) => { firstChunkSentResolve = r; });
+
+    const srv = startMockReleaseServer(patchBuf, 'Camoufox-Nudge-1.1.9.tar.gz', (req, res, meta) => {
+        attempt += 1;
+        seenRanges.push(req.headers.range || 'FULL');
+        if (attempt === 1) {
+            const cut = Math.floor(patchBuf.length * 0.3);
+            res.writeHead(200, {
+                'Content-Type': 'application/octet-stream',
+                'Accept-Ranges': 'bytes',
+                'ETag': meta.etag,
+                'Content-Length': String(patchBuf.length)
+            });
+            res.write(patchBuf.subarray(0, cut), () => {
+                firstChunkSentResolve?.();
+            });
+            // Hang silently; auto watchdog is intentionally set long so the manual nudge must break it
+            return;
+        }
+        serveRangeSlice(req, res, meta);
+    });
+
+    try {
+        const base = await srv.listen();
+        const suiteDir = createMockSuite(tmpRoot, 'suite', base);
+        const upd = createDesktopAppUpdater({
+            edition: 'client',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            baseDir: path.join(suiteDir, 'desktop'),
+            parentPid: 0,
+            stallTimeoutMs: 120,
+            autoStallWatchdogMs: 10_000,
+            resumeRetryDelayMs: 30,
+            maxResumeAttempts: 4,
+            cacheDir: path.join(tmpRoot, 'cache')
+        });
+
+        const startedAt = Date.now();
+        const p1 = upd.installUpdate();
+        await firstChunkSent;
+        // Wait past stallTimeoutMs (120ms), well before autoStallWatchdogMs (10s)
+        await new Promise((r) => setTimeout(r, 170));
+        const p2 = upd.installUpdate();
+
+        const [r1, r2] = await Promise.all([p1, p2]);
+        const elapsedMs = Date.now() - startedAt;
+        assert.equal(r1.ok, true);
+        assert.equal(r2.ok, true);
+        assert.ok(elapsedMs < 4000, `expected manual nudge to recover immediately, took ${elapsedMs}ms`);
+        assert.equal(attempt, 2);
+        assert.equal(seenRanges[0], 'FULL');
+        assert.match(seenRanges[1], /^bytes=\d+-$/);
+        assert.match(fs.readFileSync(path.join(suiteDir, 'desktop', 'server.mjs'), 'utf8'), /NUDGE_RESUME_OK/);
+    } finally {
+        await srv.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});

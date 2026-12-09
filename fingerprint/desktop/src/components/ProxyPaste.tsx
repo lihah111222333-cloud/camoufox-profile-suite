@@ -20,11 +20,13 @@ type Result = Awaited<ReturnType<typeof api.importProxies>>;
  *  shows its number and what was wrong with it. A silent drop is how someone
  *  later finds profiles pointing at nothing. */
 export function ProxyPaste({
+  origin,
   onClose,
   onSaved,
 }: {
+  origin?: "local" | "team";
   onClose: () => void;
-  onSaved: () => void;
+  onSaved: (firstSavedId?: string) => void;
 }) {
   const { t, say } = useI18n();
   const dict = dictionary();
@@ -141,7 +143,7 @@ export function ProxyPaste({
             <button
               className="primary"
               onClick={() => {
-                onSaved();
+                onSaved(result.saved[0]?.id);
                 onClose();
               }}
             >
@@ -157,7 +159,7 @@ export function ProxyPaste({
                   setBusy(true);
                   setError(null);
                   try {
-                    setResult(await api.importProxies(text, prefix.trim()));
+                    setResult(await api.importProxies(text, prefix.trim(), origin));
                   } catch (e) {
                     setError(say(e));
                   } finally {

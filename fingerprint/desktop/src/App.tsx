@@ -134,17 +134,86 @@ export function App() {
   // An in-app install under way (src-tauri/update.rs), and why one stopped.
   const [installing, setInstalling] = useState<UpdateProgress | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
+  const updatePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const isActiveUpdateStage = (stage?: string | null) =>
+    stage === "checking" || stage === "stopping" || stage === "downloading" || stage === "installing" || stage === "restarting";
+
+  const stopUpdatePolling = useCallback(() => {
+    if (updatePollRef.current) {
+      clearInterval(updatePollRef.current);
+      updatePollRef.current = null;
+    }
+  }, []);
+
+  const startUpdatePolling = useCallback(() => {
+    if (updatePollRef.current) return;
+    updatePollRef.current = setInterval(() => {
+      api.updateProgress().then((p) => {
+        if (!p) return;
+        if (isActiveUpdateStage(p.stage)) {
+          setInstalling(p);
+          setInstallError(null);
+        } else if (p.stage === "failed") {
+          stopUpdatePolling();
+          setInstalling(null);
+          if (p.error || p.message) {
+            setInstallError(p.error ?? p.message ?? "");
+          }
+        } else {
+          stopUpdatePolling();
+          setInstalling(null);
+        }
+      }, () => {});
+    }, 300);
+  }, [stopUpdatePolling]);
+
+  const syncUpdateProgress = useCallback(() => {
+    void api.updateProgress().then((p) => {
+      if (p && isActiveUpdateStage(p.stage)) {
+        setInstalling(p);
+        setInstallError(null);
+        startUpdatePolling();
+      }
+    }, () => {});
+  }, [startUpdatePolling]);
+
+  useEffect(() => {
+    syncUpdateProgress();
+    return () => stopUpdatePolling();
+  }, [syncUpdateProgress, stopUpdatePolling]);
+
+  useEffect(() => {
+    if (update?.status === "available") {
+      syncUpdateProgress();
+    }
+  }, [update?.status, update?.latest, syncUpdateProgress]);
+
   const installUpdate = async () => {
     if (!update) return;
+    if (installing && isActiveUpdateStage(installing.stage)) {
+      startUpdatePolling();
+      return;
+    }
     setInstallError(null);
     setInstalling({ stage: "checking", received: 0, total: null, error: null });
-    const poll = setInterval(() => {
-      api.updateProgress().then(setInstalling, () => {});
-    }, 300);
+    startUpdatePolling();
     try {
-      await api.installUpdate();
+      const res = await api.installUpdate() as unknown as { restarting?: boolean } | undefined;
+      if (!res?.restarting) {
+        const latestProg = await api.updateProgress().catch(() => null);
+        if (!latestProg || !isActiveUpdateStage(latestProg.stage)) {
+          stopUpdatePolling();
+          setInstalling(null);
+        }
+      }
     } catch (e: any) {
-      const code = e instanceof ApiError ? e.code : null;
+      const code = e instanceof ApiError ? e.code : (e?.code ?? null);
+      if (code === "update_in_progress") {
+        startUpdatePolling();
+        syncUpdateProgress();
+        return;
+      }
+      stopUpdatePolling();
       if (code === "no_signed_update") {
         // A release without a signed build: the link, as before 0.3.0.
         void api.openUrl(update.download ?? update.url ?? "");
@@ -154,8 +223,6 @@ export function App() {
         setInstallError(t("app.updateFailed", { message: e?.message ?? String(e) }));
       }
       setInstalling(null);
-    } finally {
-      clearInterval(poll);
     }
   };
   useEffect(() => {
@@ -1451,11 +1518,13 @@ export function App() {
               <strong>{t("app.updateAvailable", { version: (update.latest ?? "").replace(/^v/, ""), current: update.current })}</strong>
               <div className="muted" style={{ marginTop: "var(--s-1)" }}>
                 {installing
-                  ? installing.stage === "downloading" && installing.total
-                    ? t("app.updateStage.downloading", {
-                        percent: Math.min(100, Math.round((installing.received / installing.total) * 100)),
-                      })
-                    : t(`app.updateStage.${installing.stage === "downloading" ? "downloadingNoSize" : installing.stage}`)
+                  ? installing.stage === "downloading" && installing.message && installing.message.includes("断点续传")
+                    ? installing.message
+                    : installing.stage === "downloading" && installing.total
+                      ? t("app.updateStage.downloading", {
+                          percent: Math.min(100, Math.round((installing.received / installing.total) * 100)),
+                        })
+                      : installing.message || t(`app.updateStage.${installing.stage === "downloading" ? "downloadingNoSize" : installing.stage}`)
                   : installError ?? t("app.updateHow")}
               </div>
             </div>

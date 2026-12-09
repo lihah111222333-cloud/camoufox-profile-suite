@@ -596,8 +596,10 @@ export interface Shell {
   native: boolean;
   /** "local" needs no account at all; "team" is a server someone chose. */
   mode: "local" | "team";
-  /** "admin" (full studio) or "client" (sub-account cloud-only edition). */
+  /** "admin" (full studio) or "client" (sub-account edition). */
   edition?: "admin" | "client";
+  /** True when the local Camoufox engine is bundled and ready for zero-latency local runs. */
+  local_runner_ready?: boolean;
   agent_ready: boolean;
   /** Whether a browser is installed at all. The application and the browser are
    *  two downloads, so "the app runs" and "there is something to launch" are
@@ -750,7 +752,18 @@ export type UpdateProgress = {
   received: number;
   total: number | null;
   error: string | null;
+  message?: string | null;
+  version?: string | null;
+  filename?: string | null;
 };
+
+export interface TelemetryPayload {
+  level?: "debug" | "info" | "warn" | "error" | "fatal";
+  category?: string;
+  message: string;
+  stack?: string | null;
+  context?: Record<string, unknown> | null;
+}
 
 async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
   if (name === "open_url" && typeof args.url === "string" && args.url) {
@@ -759,6 +772,9 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
   }
   let res: Response;
   const controller = new AbortController();
+  const syncTransfer =
+    name === "cloud_sync_push" ||
+    name === "cloud_sync_pull";
   const longRunning =
     name === "launch" ||
     name === "launch_many" ||
@@ -772,7 +788,7 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
     name === "suite_traffic_export_har" ||
     name === "suite_heal_adspower" ||
     name === "suite_run_cli";
-  const timeoutMs = longRunning ? 120000 : 25000;
+  const timeoutMs = syncTransfer ? 300000 : longRunning ? 120000 : 25000;
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
     res = await fetch("/rpc", {
@@ -1224,6 +1240,19 @@ export const api = {
    *  restarts and the promise never settles. */
   installUpdate: (): Promise<void> => cmd<void>("install_update"),
   updateProgress: (): Promise<UpdateProgress> => cmd<UpdateProgress>("update_progress"),
+  reportTelemetry: async (payload: TelemetryPayload): Promise<void> => {
+    try {
+      await cmd<unknown>("telemetry_report", {
+        level: payload.level ?? "error",
+        category: payload.category ?? "frontend",
+        message: payload.message,
+        stack: payload.stack ?? null,
+        context: payload.context ?? null,
+      });
+    } catch {
+      // Best-effort telemetry: never throw or trigger recursive error loops
+    }
+  },
 
   totpCode: (profileId: string, id: string): Promise<TotpCode> =>
     cmd<TotpCode>("totp_code", { profileId, id }),
@@ -1544,6 +1573,38 @@ export const api = {
     cmd<CloudProbeResult>("cloud_probe", params || {}),
   cloudKnock: (params?: { serverUrl?: string; knockToken?: string; tlsFingerprintSha256?: string; delayMs?: number }): Promise<CloudKnockResult> =>
     cmd<CloudKnockResult>("cloud_knock", params || {}),
+  cloudSyncStatus: (): Promise<CloudSyncStatus> =>
+    cmd<CloudSyncStatus>("cloud_sync_status"),
+  cloudLocalStatus: (): Promise<CloudLocalStatus> =>
+    cmd<CloudLocalStatus>("cloud_local_status"),
+  cloudLocalSetPrefs: (prefs: { autoSyncOnClose?: boolean }): Promise<{ autoSyncOnClose: boolean }> =>
+    cmd<{ autoSyncOnClose: boolean }>("cloud_local_set_prefs", prefs),
+  cloudLocalSyncNow: (profileId?: string): Promise<{ ok: boolean; remaining?: number }> =>
+    cmd<{ ok: boolean; remaining?: number }>("cloud_local_sync_now", profileId ? { profileId, force: true } : {}),
+  cloudSyncLogin: (username: string, password: string): Promise<CloudSyncLoginResult> =>
+    cmd<CloudSyncLoginResult>("cloud_sync_login", { username, password }),
+  cloudSyncListCloud: (): Promise<CloudSyncListResult> =>
+    cmd<CloudSyncListResult>("cloud_sync_list_cloud"),
+  cloudSyncPush: (
+    profileIds: string[],
+    mode: CloudSyncMode,
+    targetProjectId?: string | null,
+  ): Promise<CloudSyncBatchResult> =>
+    cmd<CloudSyncBatchResult>("cloud_sync_push", {
+      profileIds,
+      mode,
+      targetProjectId: targetProjectId ?? null,
+    }),
+  cloudSyncPull: (
+    profileIds: string[],
+    mode: CloudSyncMode,
+    targetProjectId?: string | null,
+  ): Promise<CloudSyncBatchResult> =>
+    cmd<CloudSyncBatchResult>("cloud_sync_pull", {
+      profileIds,
+      mode,
+      targetProjectId: targetProjectId ?? null,
+    }),
   launchMany: (ids: string[]): Promise<{ launched: string[]; failed: { id: string; error: string }[] }> =>
     cmd("launch_many", { ids }),
   stopMany: (ids: string[]): Promise<{ ok: boolean; stopped: number; total: number }> =>
@@ -2120,6 +2181,111 @@ export interface CloudKnockResult {
   serverUrl: string;
   proxyBase: string;
   probe: CloudProbeResult;
+}
+
+export type CloudSyncMode = "upsert" | "clone";
+
+export interface CloudSyncStatus {
+  connected: boolean;
+  loggedIn: boolean;
+  isAdmin: boolean;
+  username: string | null;
+  role: string | null;
+  serverUrl: string;
+  error?: string | null;
+}
+
+export interface CloudSyncLoginResult {
+  ok: boolean;
+  isAdmin: boolean;
+  username: string;
+  role: string;
+}
+
+export interface CloudSyncProfile {
+  id: string;
+  name: string;
+  project_id: string | null;
+  project_name: string | null;
+  proxy_id: string | null;
+  proxy_label: string | null;
+  status: string | null;
+  tags: string[];
+  notes: string | null;
+  updated_at: string | null;
+  running: boolean;
+  account_email: string | null;
+}
+
+export interface CloudSyncListResult {
+  ok: boolean;
+  profiles: CloudSyncProfile[];
+  projects: { id: string; name: string }[];
+  proxies: { id: string; label: string }[];
+}
+
+export interface CloudSyncItemResult {
+  profileId: string;
+  profileName?: string;
+  ok: boolean;
+  action?: string;
+  error?: string;
+  dataBytes?: number;
+  codec?: string;
+  rawBytes?: number;
+  compressedBytes?: number;
+  wireBytes?: number;
+  savedPct?: number;
+}
+
+export interface CloudSyncBatchResult {
+  ok: boolean;
+  results: CloudSyncItemResult[];
+}
+
+export interface CloudLocalStatus {
+  supported: boolean;
+  localRunnerReady: boolean;
+  browserDetected?: boolean;
+  browserLabel?: string | null;
+  edition?: "admin" | "client";
+  reason?: string | null;
+  autoSyncOnClose: boolean;
+  machineName?: string;
+  activeSessions: {
+    profileId: string;
+    profileName: string;
+    launchedAt: string;
+    autoSync: boolean;
+    leaseLost?: boolean;
+    leaseLostReason?: string | null;
+  }[];
+  runningLocalIds?: string[];
+  inFlight: { phase: "pulling" | "pushing"; profileId: string; profileName: string; startedAt: number }[];
+  pendingQueue: {
+    profileId: string;
+    profileName: string;
+    queuedAt: string;
+    attempts: number;
+    lastError?: string | null;
+    authRequired?: boolean;
+    permanentFailure?: boolean;
+  }[];
+  manualSyncableIds?: string[];
+  recentSyncs: {
+    profileId: string;
+    profileName: string;
+    direction: "pull" | "push";
+    status: string;
+    codec?: string | null;
+    rawBytes?: number;
+    compressedBytes?: number;
+    wireBytes?: number;
+    savedPct?: number;
+    cacheHit?: boolean;
+    at?: string;
+    error?: string | null;
+  }[];
 }
 
 export interface SuiteNetworkStatus {

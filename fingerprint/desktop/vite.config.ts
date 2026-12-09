@@ -5,11 +5,14 @@ import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 
 const bridgeTarget = process.env.CAMOUFOX_UI_BRIDGE ?? "http://127.0.0.1:5274";
+const customCacheDir = process.env.CAMOUFOX_VITE_CACHE_DIR?.trim() || undefined;
 
 export default defineConfig({
+  ...(customCacheDir ? { cacheDir: customCacheDir } : {}),
   plugins: [react()],
   build: {
     target: "es2022",
+    emptyOutDir: true,
     rollupOptions: {
       output: {
         manualChunks(id) {

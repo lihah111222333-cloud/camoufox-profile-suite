@@ -28,6 +28,7 @@ Options:
   --force             Force immediate restart even if active cloud streams exist
   --no-defer          Disable deferred restart when streams are busy (alias for --force)
   --bump [kind]       Bump desktop/package.json version before packaging (patch|minor|major|X.Y.Z)
+  --remote-build      Run incremental remote UI build on TP5 before packaging
   --dry-run           Build tarball & print manifest/SHA-256 without uploading
   --out <path>        Save generated tarball to path (useful with --dry-run)
   --health-timeout <ms>  Max wait time for /api/health recovery (default: 60000)
@@ -44,6 +45,7 @@ export function parseArgs(argv = process.argv.slice(2)) {
         force: false,
         deferWhenBusy: true,
         bump: null,
+        remoteBuild: false,
         dryRun: false,
         out: '',
         healthTimeoutMs: 60_000,
@@ -73,6 +75,8 @@ export function parseArgs(argv = process.argv.slice(2)) {
             opts.deferWhenBusy = false;
         } else if (arg === '--no-defer') {
             opts.deferWhenBusy = false;
+        } else if (arg === '--remote-build' || arg === '--build-ui') {
+            opts.remoteBuild = true;
         } else if (arg === '--dry-run') {
             opts.dryRun = true;
         } else if (arg === '--out' && argv[i + 1]) {
@@ -108,16 +112,30 @@ const EXCLUDED_DIR_NAMES = new Set([
     '.DS_Store'
 ]);
 
-function walkAllowlistedFiles(repoRoot, relDir, { excludeSubdirs = new Set() } = {}) {
+function resolveSafeIntraRepoTarget(realRepoRoot, absPath) {
+    let realTarget;
+    try {
+        realTarget = fs.realpathSync(absPath);
+    } catch {
+        return null;
+    }
+    if (realTarget !== realRepoRoot && !realTarget.startsWith(realRepoRoot + path.sep)) {
+        return null;
+    }
+    return realTarget;
+}
+
+function walkAllowlistedFiles(repoRoot, relDir, { excludeSubdirs = new Set(), allowDist = false, _realRepoRoot = null } = {}) {
     const out = [];
+    const realRepoRoot = _realRepoRoot || fs.realpathSync(repoRoot);
     const absDir = path.join(repoRoot, relDir);
     if (!fs.existsSync(absDir)) return out;
+    if (!resolveSafeIntraRepoTarget(realRepoRoot, absDir)) return out;
 
     const entries = fs.readdirSync(absDir, { withFileTypes: true });
     for (const ent of entries) {
         if (ent.name === '.DS_Store' || ent.name.startsWith('._')) continue;
         if (ent.name === '.env' || (ent.name.startsWith('.env.') && ent.name !== '.env.example')) continue;
-        if (EXCLUDED_DIR_NAMES.has(ent.name) && ent.isDirectory()) continue;
         const childRel = `${relDir}/${ent.name}`;
         if (excludeSubdirs.has(childRel)) continue;
         const absChild = path.join(absDir, ent.name);
@@ -127,10 +145,20 @@ function walkAllowlistedFiles(repoRoot, relDir, { excludeSubdirs = new Set() } =
         } catch {
             continue;
         }
-        if (lstat.isSymbolicLink()) continue;
-        if (lstat.isDirectory()) {
-            out.push(...walkAllowlistedFiles(repoRoot, childRel, { excludeSubdirs }));
-        } else if (lstat.isFile()) {
+        let targetStat = lstat;
+        if (lstat.isSymbolicLink()) {
+            const safeReal = resolveSafeIntraRepoTarget(realRepoRoot, absChild);
+            if (!safeReal) continue;
+            try {
+                targetStat = fs.statSync(safeReal);
+            } catch {
+                continue;
+            }
+        }
+        if (targetStat.isDirectory()) {
+            if (EXCLUDED_DIR_NAMES.has(ent.name) && !(allowDist && ent.name === 'dist')) continue;
+            out.push(...walkAllowlistedFiles(repoRoot, childRel, { excludeSubdirs, allowDist, _realRepoRoot: realRepoRoot }));
+        } else if (targetStat.isFile()) {
             out.push(childRel);
         }
     }
@@ -139,30 +167,38 @@ function walkAllowlistedFiles(repoRoot, relDir, { excludeSubdirs = new Set() } =
 
 export function collectReleaseFiles(repoRoot = DEFAULT_REPO_ROOT) {
     const files = new Set();
+    const realRepoRoot = fs.realpathSync(repoRoot);
 
     // 1. cloud-server/ excluding cloud-server/data/
     for (const rel of walkAllowlistedFiles(repoRoot, 'cloud-server', {
-        excludeSubdirs: new Set(['cloud-server/data'])
+        excludeSubdirs: new Set(['cloud-server/data']),
+        _realRepoRoot: realRepoRoot
     })) {
         files.add(rel);
     }
 
-    // 2. desktop/*.mjs and desktop/package.json (top-level backend modules)
+    // 2. desktop/*.mjs, desktop/package.json (top-level backend modules), and desktop/dist/ (if present)
     const desktopDir = path.join(repoRoot, 'desktop');
-    if (fs.existsSync(desktopDir)) {
+    if (fs.existsSync(desktopDir) && resolveSafeIntraRepoTarget(realRepoRoot, desktopDir)) {
         for (const ent of fs.readdirSync(desktopDir, { withFileTypes: true })) {
             if (!ent.isFile()) continue;
             if (ent.name.endsWith('.mjs') || ent.name === 'package.json') {
                 files.add(`desktop/${ent.name}`);
             }
         }
+        for (const rel of walkAllowlistedFiles(repoRoot, 'desktop/dist', {
+            allowDist: true,
+            _realRepoRoot: realRepoRoot
+        })) {
+            files.add(rel);
+        }
     }
 
-    // 3. src/ and shared/
-    for (const rel of walkAllowlistedFiles(repoRoot, 'src')) {
+    // 3. src/ and shared/ (safely dereferences 1+3 intra-repo symlinks like src/camoufox -> ../fingerprint/src/camoufox)
+    for (const rel of walkAllowlistedFiles(repoRoot, 'src', { _realRepoRoot: realRepoRoot })) {
         files.add(rel);
     }
-    for (const rel of walkAllowlistedFiles(repoRoot, 'shared')) {
+    for (const rel of walkAllowlistedFiles(repoRoot, 'shared', { _realRepoRoot: realRepoRoot })) {
         files.add(rel);
     }
 
@@ -199,15 +235,25 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
     }
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-publish-release-'));
+    const stageDir = path.join(tmpDir, 'stage');
     const listPath = path.join(tmpDir, 'files.txt');
     const tarPath = outPath ? path.resolve(outPath) : path.join(tmpDir, 'cloud-release.tar.gz');
 
     try {
+        // Materialize allowlisted files as regular files (zero symlinks) so 1+3 intra-repo symlinks
+        // pack cleanly and satisfy updater.mjs strict SYMLINK_FORBIDDEN verification.
+        fs.mkdirSync(stageDir, { recursive: true });
+        for (const rel of files) {
+            const srcAbs = fs.realpathSync(path.join(repoRoot, rel));
+            const dstAbs = path.join(stageDir, rel);
+            fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+            fs.copyFileSync(srcAbs, dstAbs);
+        }
         fs.mkdirSync(path.dirname(tarPath), { recursive: true });
         fs.writeFileSync(listPath, `${files.join('\n')}\n`, 'utf8');
         execFileSync(
             'tar',
-            ['-czf', tarPath, '-C', repoRoot, '-T', listPath],
+            ['-czf', tarPath, '-C', stageDir, '-T', listPath],
             {
                 env: { ...process.env, COPYFILE_DISABLE: '1' },
                 stdio: ['ignore', 'pipe', 'pipe']
@@ -333,6 +379,15 @@ async function pollHealth(serverUrl, { expectedVersion, insecure, timeoutMs = 60
 }
 
 export async function publishRelease(opts, repoRoot = DEFAULT_REPO_ROOT) {
+    if (opts.remoteBuild) {
+        const remoteOps = path.join(repoRoot, 'ops', 'scripts', 'remote-ops.mjs');
+        console.log('[publish-release] Running incremental remote UI build on TP5...');
+        execFileSync(process.execPath, [remoteOps, 'build:ui'], {
+            cwd: repoRoot,
+            stdio: 'inherit'
+        });
+    }
+
     if (opts.bump) {
         const bumpScript = path.join(repoRoot, 'desktop', 'scripts', 'bump-version.mjs');
         if (!fs.existsSync(bumpScript)) {

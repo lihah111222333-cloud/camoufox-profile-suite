@@ -1,0 +1,29 @@
+{
+  "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
+  "productName": "Camoufox Cloud",
+  "mainBinaryName": "camoufox-cloud",
+  "identifier": "dev.camoufox.cloud-client",
+  "build": {
+    "beforeBuildCommand": null
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Camoufox Cloud",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 960,
+        "minHeight": 600,
+        "resizable": true,
+        "visible": false
+      }
+    ]
+  },
+  "bundle": {
+    "resources": [],
+    "copyright": "Camoufox Cloud (AGPL-3.0-or-later)",
+    "shortDescription": "Camoufox Cloud client with zero-latency local browser and auto Zstd cloud sync",
+    "longDescription": "Camoufox Cloud sub-account workspace client supporting local Camoufox execution, automatic Zstd-LDM compressed cloud synchronization, cryptographic UDP port-knocking, and TLS SHA-256 fingerprint pinning."
+  }
+}

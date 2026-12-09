@@ -4,8 +4,9 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
-import { pipeline } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { Transform, pipeline } from 'node:stream';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 import { WebSocketServer } from 'ws';
 import {
     ALL_PERMS,
@@ -23,6 +24,28 @@ import {
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+async function loadZstdDuplexModule() {
+    const candidates = [
+        path.resolve(__dirname, '..', 'shared', 'zstd-duplex-dict.mjs'),
+        path.resolve(__dirname, '..', '..', 'shared', 'zstd-duplex-dict.mjs'),
+        path.resolve(__dirname, '..', '..', 'fingerprint', 'shared', 'zstd-duplex-dict.mjs')
+    ];
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            return import(pathToFileURL(candidate).href);
+        }
+    }
+    throw new Error(`Unable to locate shared/zstd-duplex-dict.mjs from ${__dirname}`);
+}
+
+const {
+    AUTO_DICT_MAX_BYTES,
+    SYNC_FRAME_CONTENT_TYPE,
+    createZstdDuplexManager,
+    decodeSyncBinaryFrame,
+    encodeSyncBinaryFrame
+} = await loadZstdDuplexModule();
 
 const LISTEN_HOST = process.env.CLOUD_HOST || '0.0.0.0';
 const LISTEN_PORT = Number(process.env.CLOUD_PORT || 8443);
@@ -44,6 +67,7 @@ const ALLOWED_ORIGINS = new Set(
         .filter(Boolean)
 );
 const HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; frame-ancestors 'none'";
+const VIEWER_HTML_CSP = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; frame-ancestors 'self'";
 
 const WS_HIGH_WATERMARK = 512 * 1024;
 const WS_LOW_WATERMARK = 128 * 1024;
@@ -52,6 +76,9 @@ const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const LOGIN_MAX_MAP_KEYS = 5000;
 const PROFILE_CACHE_TTL_MS = 10_000;
 const HEALTH_CACHE_TTL_MS = 5_000;
+const SYNC_MAX_BODY_BYTES = 192 * 1024 * 1024;
+const SYNC_MAX_ARCHIVE_BYTES = 128 * 1024 * 1024;
+const SYNC_RPC_TIMEOUT_MS = 120_000;
 
 const EDIT_PROFILE_FIELDS = ['name', 'notes', 'status', 'tags', 'account_email'];
 const REVEAL_SECRET_FIELDS = ['account_password', 'account_totp'];
@@ -137,31 +164,410 @@ function hasBinaryUploadContentType(req) {
         || hasJsonContentType(req);
 }
 
-function readRawBody(req, maxBytes = DEFAULT_MAX_ARCHIVE_BYTES) {
+function hasSyncBinaryContentType(req) {
+    const ct = String(req.headers['content-type'] || '').trim().toLowerCase();
+    return ct === SYNC_FRAME_CONTENT_TYPE
+        || ct.startsWith(`${SYNC_FRAME_CONTENT_TYPE};`)
+        || ct === 'application/octet-stream'
+        || ct.startsWith('application/octet-stream;');
+}
+
+function detectSyncArchiveCodecMagic(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 2) return null;
+    if (buf.length >= 4 && buf[0] === 0x28 && buf[1] === 0xb5 && buf[2] === 0x2f && buf[3] === 0xfd) {
+        return 'tar.zst';
+    }
+    if (buf[0] === 0x1f && buf[1] === 0x8b) {
+        return 'tar.gz';
+    }
+    return null;
+}
+
+const DEFAULT_BANDWIDTH_UP_MBPS = Math.max(1, Number(process.env.CAMOUFOX_BANDWIDTH_UP_MBPS) || 12);
+const DEFAULT_BANDWIDTH_DOWN_MBPS = Math.max(1, Number(process.env.CAMOUFOX_BANDWIDTH_DOWN_MBPS) || 12);
+const WATERMARK_WINDOW_MS = 3_000;
+const NIC_SAMPLE_MIN_INTERVAL_MS = 500;
+const VIRTUAL_NIC_PREFIXES = ['lo', 'docker', 'veth', 'br-', 'virbr', 'tailscale', 'wg', 'tun', 'tap', 'cni', 'flannel', 'kube'];
+
+/**
+ * Pure watermark rate allocator for constrained VPS links (e.g. 12 Mbps up/down).
+ * Always reserves >=20% headroom for control-plane API, auth, heartbeats, SSH and metadataOnly pulls.
+ */
+export function computeBandwidthWatermarkPolicy({
+    upMbps = 12,
+    downMbps = 12,
+    txBps = 0,
+    rxBps = 0,
+    activeUploads = 0,
+    activeDownloads = 0,
+    activeStreams = 0,
+    maxConcurrentUploads = 2,
+    ewmaUploadMs = 0
+} = {}) {
+    const safeUpMbps = Math.max(1, Number(upMbps) || 12);
+    const safeDownMbps = Math.max(1, Number(downMbps) || 12);
+    const upCapBps = Math.round((safeUpMbps * 1_000_000) / 8);
+    const downCapBps = Math.round((safeDownMbps * 1_000_000) / 8);
+    const curTx = Math.max(0, Number(txBps) || 0);
+    const curRx = Math.max(0, Number(rxBps) || 0);
+    const rxWatermark = downCapBps > 0 ? (curRx / downCapBps) : 0;
+    const txWatermark = upCapBps > 0 ? (curTx / upCapBps) : 0;
+    const watermark = Math.max(rxWatermark, txWatermark);
+
+    const uploads = Math.max(0, Number(activeUploads) || 0);
+    const downloads = Math.max(0, Number(activeDownloads) || 0);
+    const streams = Math.max(0, Number(activeStreams) || 0);
+    const maxUploads = Math.max(1, Number(maxConcurrentUploads) || 2);
+    const avgMs = Math.max(0, Number(ewmaUploadMs) || 0);
+
+    let level = 'idle';
+    if (watermark >= 0.85 || uploads >= maxUploads + 1) {
+        level = 'critical';
+    } else if (
+        watermark >= 0.65 ||
+        uploads >= maxUploads ||
+        downloads >= 3 ||
+        streams >= 2 ||
+        (avgMs > 12_000 && uploads >= 1)
+    ) {
+        level = 'high';
+    } else if (
+        watermark >= 0.35 ||
+        uploads >= 1 ||
+        downloads >= 1 ||
+        streams >= 1 ||
+        avgMs > 8_000
+    ) {
+        level = 'moderate';
+    }
+
+    // Per-direction dynamic ratios so a heavy upload doesn't starve downloads and vice versa,
+    // while still respecting combined congestion when overall level is high/critical.
+    const upRatio = level === 'critical'
+        ? 0.12
+        : (rxWatermark >= 0.65 || level === 'high'
+            ? 0.22
+            : (rxWatermark >= 0.35 || level === 'moderate' ? 0.42 : 0.65));
+    const downRatio = level === 'critical'
+        ? 0.20
+        : (txWatermark >= 0.65 || level === 'high'
+            ? 0.35
+            : (txWatermark >= 0.35 || level === 'moderate' ? 0.55 : 0.75));
+
+    const minUploadFloor = Math.min(Math.round(downCapBps * 0.10), 96 * 1024);
+    const minDownloadFloor = Math.min(Math.round(upCapBps * 0.12), 128 * 1024);
+    const recommendedUploadBps = Math.max(
+        Math.max(32 * 1024, minUploadFloor),
+        Math.round((downCapBps * upRatio) / Math.max(1, uploads))
+    );
+    const recommendedDownloadBps = Math.max(
+        Math.max(48 * 1024, minDownloadFloor),
+        Math.round((upCapBps * downRatio) / Math.max(1, downloads))
+    );
+
+    const busy = level === 'high' || level === 'critical';
+    const recommendedDelayMs = level === 'critical'
+        ? Math.min(15_000, 8_000 + uploads * 2_000 + streams * 1_500)
+        : (level === 'high'
+            ? Math.min(10_000, 4_500 + uploads * 1_500 + streams * 1_000)
+            : (level === 'moderate'
+                ? Math.min(4_000, 1_200 + uploads * 800 + streams * 600)
+                : 0));
+
+    return {
+        level,
+        busy,
+        upMbps: safeUpMbps,
+        downMbps: safeDownMbps,
+        upCapBps,
+        downCapBps,
+        txBps: Math.round(curTx),
+        rxBps: Math.round(curRx),
+        txWatermarkPct: Math.round(txWatermark * 1000) / 10,
+        rxWatermarkPct: Math.round(rxWatermark * 1000) / 10,
+        watermarkPct: Math.round(watermark * 1000) / 10,
+        recommendedUploadBps,
+        recommendedDownloadBps,
+        recommendedDelayMs
+    };
+}
+
+function readLinuxHostNicTotals() {
+    if (process.platform !== 'linux') return null;
+    try {
+        const text = fs.readFileSync('/proc/net/dev', 'utf8');
+        let rxTotal = 0;
+        let txTotal = 0;
+        let matched = 0;
+        for (const rawLine of text.split('\n')) {
+            const colonIdx = rawLine.indexOf(':');
+            if (colonIdx <= 0) continue;
+            const iface = rawLine.slice(0, colonIdx).trim();
+            if (!iface) continue;
+            if (VIRTUAL_NIC_PREFIXES.some((p) => iface === p || iface.startsWith(p))) continue;
+            const fields = rawLine.slice(colonIdx + 1).trim().split(/\s+/);
+            if (fields.length < 9) continue;
+            const rx = Number(fields[0]);
+            const tx = Number(fields[8]);
+            if (Number.isFinite(rx) && Number.isFinite(tx)) {
+                rxTotal += rx;
+                txTotal += tx;
+                matched += 1;
+            }
+        }
+        return matched > 0 ? { rxTotal, txTotal, at: Date.now() } : null;
+    } catch {
+        return null;
+    }
+}
+
+function createAdaptiveRateThrottleTransform({ getRateBps, onBytes, chunkSize = 32 * 1024 } = {}) {
+    let windowStartMs = Date.now();
+    let windowBytes = 0;
+    let delayTimer = null;
+
+    const tr = new Transform({
+        transform(chunk, _encoding, callback) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (buf.length === 0) {
+                callback();
+                return;
+            }
+            let offset = 0;
+            const pump = () => {
+                if (tr.destroyed) {
+                    callback();
+                    return;
+                }
+                const slice = buf.length - offset <= chunkSize
+                    ? buf.subarray(offset)
+                    : buf.subarray(offset, offset + chunkSize);
+                offset += slice.length;
+                if (typeof onBytes === 'function') {
+                    try { onBytes(slice.length); } catch {}
+                }
+                tr.push(slice);
+
+                const rateBps = typeof getRateBps === 'function' ? Number(getRateBps()) : 0;
+                const now = Date.now();
+                if (now - windowStartMs > 2000) {
+                    windowStartMs = now;
+                    windowBytes = 0;
+                }
+                windowBytes += slice.length;
+                let waitMs = 0;
+                if (Number.isFinite(rateBps) && rateBps > 0) {
+                    const expectedMs = (windowBytes * 1000) / rateBps;
+                    const elapsedMs = now - windowStartMs;
+                    waitMs = Math.min(1000, Math.max(0, Math.round(expectedMs - elapsedMs)));
+                }
+
+                const next = () => {
+                    if (offset < buf.length) pump();
+                    else callback();
+                };
+                if (waitMs >= 10) {
+                    delayTimer = setTimeout(() => {
+                        delayTimer = null;
+                        next();
+                    }, waitMs);
+                    delayTimer.unref?.();
+                } else {
+                    next();
+                }
+            };
+            pump();
+        },
+        destroy(err, callback) {
+            if (delayTimer) {
+                clearTimeout(delayTimer);
+                delayTimer = null;
+            }
+            callback(err);
+        }
+    });
+    return tr;
+}
+
+async function sendPacedBuffer(res, buf, { getRateBps, onBytes, chunkSize = 32 * 1024 } = {}) {
+    if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        res.end();
+        return;
+    }
+    const initialRate = typeof getRateBps === 'function' ? Number(getRateBps()) : 0;
+    if (buf.length <= chunkSize || !Number.isFinite(initialRate) || initialRate <= 0) {
+        if (typeof onBytes === 'function') {
+            try { onBytes(buf.length); } catch {}
+        }
+        res.end(buf);
+        return;
+    }
+    let windowStartMs = Date.now();
+    let windowBytes = 0;
+    for (let offset = 0; offset < buf.length; offset += chunkSize) {
+        if (res.destroyed || res.writableEnded) return;
+        const slice = buf.subarray(offset, Math.min(buf.length, offset + chunkSize));
+        if (typeof onBytes === 'function') {
+            try { onBytes(slice.length); } catch {}
+        }
+        const ok = res.write(slice);
+        if (!ok && !res.destroyed) {
+            await new Promise((resolve) => {
+                const done = () => {
+                    res.removeListener('drain', done);
+                    res.removeListener('close', done);
+                    res.removeListener('error', done);
+                    resolve();
+                };
+                res.once('drain', done);
+                res.once('close', done);
+                res.once('error', done);
+            });
+        }
+        if (res.destroyed || res.writableEnded) return;
+        const rateBps = typeof getRateBps === 'function' ? Number(getRateBps()) : initialRate;
+        const now = Date.now();
+        if (now - windowStartMs > 2000) {
+            windowStartMs = now;
+            windowBytes = 0;
+        }
+        windowBytes += slice.length;
+        if (Number.isFinite(rateBps) && rateBps > 0 && offset + slice.length < buf.length) {
+            const expectedMs = (windowBytes * 1000) / rateBps;
+            const elapsedMs = now - windowStartMs;
+            const waitMs = Math.min(1000, Math.max(0, Math.round(expectedMs - elapsedMs)));
+            if (waitMs >= 10) {
+                await new Promise((r) => setTimeout(r, waitMs));
+            }
+        }
+    }
+    if (!res.destroyed && !res.writableEnded) {
+        res.end();
+    }
+}
+
+function readRawBody(req, maxBytes = DEFAULT_MAX_ARCHIVE_BYTES, { getRateBps = null, onBytes = null } = {}) {
     return new Promise((resolve, reject) => {
         const chunks = [];
         let total = 0;
         let settled = false;
+        let windowStartMs = Date.now();
+        let windowBytes = 0;
+        let resumeTimer = null;
+
+        const clearResume = () => {
+            if (resumeTimer) {
+                clearTimeout(resumeTimer);
+                resumeTimer = null;
+            }
+        };
+
         req.on('data', (chunk) => {
             if (settled) return;
             total += chunk.length;
+            if (typeof onBytes === 'function') {
+                try { onBytes(chunk.length); } catch {}
+            }
             if (total > maxBytes) {
                 settled = true;
+                clearResume();
                 reject(Object.assign(new Error(`上传内容超过最大限制 (${Math.round(maxBytes / (1024 * 1024))} MB)`), { status: 413 }));
                 req.destroy();
                 return;
             }
             chunks.push(chunk);
+
+            if (typeof getRateBps === 'function' && total > 32 * 1024) {
+                const rateBps = Number(getRateBps());
+                const now = Date.now();
+                if (now - windowStartMs > 2000) {
+                    windowStartMs = now;
+                    windowBytes = 0;
+                }
+                windowBytes += chunk.length;
+                if (Number.isFinite(rateBps) && rateBps > 0) {
+                    const expectedMs = (windowBytes * 1000) / rateBps;
+                    const elapsedMs = now - windowStartMs;
+                    const waitMs = Math.min(1000, Math.max(0, Math.round(expectedMs - elapsedMs)));
+                    if (waitMs >= 15 && !resumeTimer) {
+                        req.pause();
+                        resumeTimer = setTimeout(() => {
+                            resumeTimer = null;
+                            if (!settled && !req.destroyed) req.resume();
+                        }, waitMs);
+                        resumeTimer.unref?.();
+                    }
+                }
+            }
         });
         req.on('end', () => {
             if (settled) return;
             settled = true;
+            clearResume();
             resolve(Buffer.concat(chunks));
+        });
+        req.on('close', () => {
+            clearResume();
         });
         req.on('error', (err) => {
             if (settled) return;
             settled = true;
+            clearResume();
             reject(err);
+        });
+    });
+}
+
+function streamRequestToTempFile(req, maxBytes, destDir) {
+    return new Promise((resolve, reject) => {
+        fs.mkdirSync(destDir, { recursive: true });
+        const tmpPath = path.join(destDir, `.upload-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.tmp`);
+        const out = fs.createWriteStream(tmpPath, { mode: 0o600 });
+        const hash = crypto.createHash('sha256');
+        let total = 0;
+        let settled = false;
+
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            try { out.destroy(); } catch {}
+            try { fs.rmSync(tmpPath, { force: true }); } catch {}
+            reject(err);
+        };
+
+        out.on('error', fail);
+        req.on('error', fail);
+        req.on('aborted', () => fail(Object.assign(new Error('上传连接中断'), { status: 499 })));
+
+        req.on('data', (chunk) => {
+            if (settled) return;
+            total += chunk.length;
+            if (total > maxBytes) {
+                req.pause();
+                fail(Object.assign(new Error('上传文件超过最大限制'), { status: 413, code: 'PAYLOAD_TOO_LARGE' }));
+                req.destroy();
+                return;
+            }
+            hash.update(chunk);
+            if (!out.write(chunk)) {
+                req.pause();
+                out.once('drain', () => {
+                    if (!settled) req.resume();
+                });
+            }
+        });
+
+        req.on('end', () => {
+            if (settled) return;
+            out.end(() => {
+                if (settled) return;
+                settled = true;
+                resolve({
+                    filePath: tmpPath,
+                    size: total,
+                    sha256: hash.digest('hex')
+                });
+            });
         });
     });
 }
@@ -203,9 +609,12 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
     return new Promise((resolve, reject) => {
         const chunks = [];
         let total = 0;
+        let settled = false;
         req.on('data', (chunk) => {
+            if (settled) return;
             total += chunk.length;
             if (total > maxBytes) {
+                settled = true;
                 reject(Object.assign(new Error('请求体过大'), { status: 413 }));
                 req.destroy();
                 return;
@@ -213,6 +622,8 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
             chunks.push(chunk);
         });
         req.on('end', () => {
+            if (settled) return;
+            settled = true;
             try {
                 const raw = Buffer.concat(chunks).toString('utf8');
                 resolve(raw ? JSON.parse(raw) : {});
@@ -220,7 +631,11 @@ function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
                 reject(Object.assign(new Error('无效的 JSON 请求体'), { status: 400 }));
             }
         });
-        req.on('error', reject);
+        req.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        });
     });
 }
 
@@ -271,7 +686,7 @@ function serveStaticFile(req, res, baseDir, relPath) {
         'Referrer-Policy': 'no-referrer'
     };
     if (ext === '.html') {
-        headers['Content-Security-Policy'] = HTML_CSP;
+        headers['Content-Security-Policy'] = path.basename(resolved) === 'viewer.html' ? VIEWER_HTML_CSP : HTML_CSP;
     }
     res.writeHead(200, headers);
     if (req.method === 'HEAD') {
@@ -337,7 +752,7 @@ function clearLoginFailure(key) {
     loginAttempts.delete(key);
 }
 
-function redactProfileForUser(profile, perms, activeSession) {
+function redactProfileForUser(profile, perms, activeSession, { redactProxy = true, localLease = null } = {}) {
     const canReveal = perms.includes('reveal_secrets');
     const copy = {
         ...profile,
@@ -351,12 +766,22 @@ function redactProfileForUser(profile, perms, activeSession) {
                 started_at: activeSession.startedAt,
                 viewers: activeSession.wsClients.size
             }
+            : null,
+        local_session: localLease
+            ? {
+                active: true,
+                user_id: localLease.userId,
+                username: localLease.username,
+                machine_name: localLease.machineName || null,
+                acquired_at: localLease.acquiredAt,
+                last_heartbeat_at: localLease.lastHeartbeatAt
+            }
             : null
     };
     if (!canReveal) {
         copy.account_password = copy.account_password ? '••••••••' : '';
         copy.account_totp = copy.account_totp ? '••••••••' : '';
-        if (copy.proxy && typeof copy.proxy === 'object') {
+        if (redactProxy && copy.proxy && typeof copy.proxy === 'object') {
             copy.proxy = {
                 ...copy.proxy,
                 display: copy.proxy.host && copy.proxy.port
@@ -368,20 +793,15 @@ function redactProfileForUser(profile, perms, activeSession) {
     return copy;
 }
 
-function redactProxyForUser(proxy, isAdminUser) {
-    if (isAdminUser) return proxy;
-    return {
-        id: proxy.id,
-        name: proxy.name,
-        kind: proxy.kind,
-        host: proxy.host,
-        port: proxy.port,
-        display: `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}`,
-        country: proxy.country || null,
-        last_ip: proxy.last_ip || null,
-        last_timezone: proxy.last_timezone || null,
-        has_auth: Boolean(proxy.username || proxy.password)
-    };
+function formatSyncProxyLabel(px) {
+    if (!px || typeof px !== 'object') return null;
+    const host = String(px.host || '').trim();
+    const port = px.port;
+    if (host && port !== undefined && port !== null && port !== '') {
+        const kind = String(px.kind || 'socks5').trim() || 'socks5';
+        return `${kind}://${host}:${port}`;
+    }
+    return px.name ? String(px.name) : null;
 }
 
 export function createCloudGateway({
@@ -400,11 +820,21 @@ export function createCloudGateway({
     disableDirectEgress = DISABLE_DIRECT_EGRESS,
     trustProxy = TRUST_PROXY,
     internalToken = STUDIO_INTERNAL_TOKEN,
-    allowedOrigins = ALLOWED_ORIGINS
+    allowedOrigins = ALLOWED_ORIGINS,
+    telemetryDuplexOptions = null,
+    bandwidthUpMbps = DEFAULT_BANDWIDTH_UP_MBPS,
+    bandwidthDownMbps = DEFAULT_BANDWIDTH_DOWN_MBPS,
+    enableHostNicMeter = true
 } = {}) {
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
     const boot = cloudDb.bootstrapAdmin({ credentialsFile });
+    const telemetryDuplex = createZstdDuplexManager({
+        role: 'server',
+        persistDir: path.join(effectiveDataDir, 'telemetry-dicts'),
+        maxRxDicts: 256,
+        ...(telemetryDuplexOptions && typeof telemetryDuplexOptions === 'object' ? telemetryDuplexOptions : {})
+    });
     const normalizedAllowedOrigins = allowedOrigins instanceof Set
         ? allowedOrigins
         : new Set(
@@ -420,6 +850,323 @@ export function createCloudGateway({
             headers['X-Camoufox-Internal-Token'] = effectiveInternalToken;
         }
         return headers;
+    }
+
+    async function readTelemetryRequestBody(req, maxBytes = 2 * 1024 * 1024) {
+        const wireBuf = await readRawBody(req, maxBytes);
+        const rawEnc = String(req.headers['content-encoding'] || 'identity').trim().toLowerCase() || 'identity';
+        const dictSha256 = String(req.headers['x-zstd-dict-sha256'] || '').trim().toLowerCase() || null;
+
+        let decompressed;
+        try {
+            decompressed = telemetryDuplex.decompressPayload(wireBuf, {
+                encoding: rawEnc,
+                dictSha256,
+                maxOutputBytes: maxBytes
+            });
+        } catch (err) {
+            if (err?.code === 'ERR_ZSTD_DICT_MISSING') {
+                throw Object.assign(new Error('dict_missing'), {
+                    status: 428,
+                    code: 'dict_missing',
+                    dictSha256: err.dictSha256 || dictSha256 || null
+                });
+            }
+            if (err?.code === 'ERR_ZSTD_OUTPUT_LIMIT') {
+                throw Object.assign(new Error('请求体超过大小限制'), { status: 413, code: 'PAYLOAD_TOO_LARGE' });
+            }
+            if (err?.code === 'ERR_UNSUPPORTED_ENCODING') {
+                throw Object.assign(new Error(err.message), { status: 415, code: 'UNSUPPORTED_ENCODING' });
+            }
+            throw Object.assign(new Error('无效的压缩请求体'), { status: 400, code: 'INVALID_COMPRESSED_BODY' });
+        }
+
+        let json;
+        try {
+            const text = decompressed.body.toString('utf8');
+            json = text ? JSON.parse(text) : {};
+        } catch {
+            throw Object.assign(new Error('无效的 JSON 请求体'), { status: 400 });
+        }
+
+        return {
+            json,
+            rawBuf: decompressed.body,
+            rawBytes: decompressed.rawBytes,
+            compressedBytes: decompressed.compressedBytes,
+            codec: decompressed.encoding,
+            dictSha256: decompressed.dictSha256
+        };
+    }
+
+    function sendTelemetryJson(req, res, statusCode, payload, extraHeaders = {}) {
+        const rawBuf = Buffer.from(JSON.stringify(payload), 'utf8');
+        const headers = {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+            'X-Content-Type-Options': 'nosniff',
+            'X-Frame-Options': 'SAMEORIGIN',
+            'Referrer-Policy': 'no-referrer',
+            ...extraHeaders
+        };
+
+        const serverTxDict = telemetryDuplex.getTxDict();
+        if (serverTxDict) {
+            headers['X-Zstd-Server-Dict-Sha256'] = serverTxDict.sha256;
+            headers['X-Zstd-Server-Dict-Gen'] = String(serverTxDict.gen);
+        }
+
+        const acceptTokens = String(req.headers['accept-encoding'] || '')
+            .toLowerCase()
+            .split(',')
+            .map((t) => t.split(';')[0].trim())
+            .filter(Boolean);
+        const acceptsZstdDict = acceptTokens.includes('zstd-dict');
+        const acceptsZstd = acceptTokens.includes('zstd');
+        const acceptDictSha = String(req.headers['x-zstd-accept-dict-sha256'] || '').trim().toLowerCase();
+
+        let outBuf = rawBuf;
+        if (acceptsZstdDict && acceptDictSha && telemetryDuplex.getDict(acceptDictSha)) {
+            try {
+                const comp = telemetryDuplex.compressPayload(rawBuf, {
+                    preferredDictSha256: acceptDictSha,
+                    feedToTrainer: false,
+                    allowDict: true,
+                    forceDict: true
+                });
+                if (comp.encoding === 'zstd-dict') {
+                    outBuf = comp.body;
+                    headers['Content-Encoding'] = 'zstd-dict';
+                    headers['X-Zstd-Dict-Sha256'] = comp.dictSha256;
+                    headers['X-Zstd-Dict-Gen'] = String(comp.dictGen);
+                    headers['X-Zstd-Raw-Bytes'] = String(comp.rawBytes);
+                }
+            } catch {
+                outBuf = rawBuf;
+            }
+        } else if (acceptsZstd && rawBuf.length >= 64) {
+            try {
+                const comp = telemetryDuplex.compressPayload(rawBuf, {
+                    feedToTrainer: false,
+                    allowDict: false
+                });
+                if (comp.encoding === 'zstd') {
+                    outBuf = comp.body;
+                    headers['Content-Encoding'] = 'zstd';
+                    headers['X-Zstd-Raw-Bytes'] = String(comp.rawBytes);
+                }
+            } catch {
+                outBuf = rawBuf;
+            }
+        }
+
+        headers['Content-Length'] = String(outBuf.length);
+        for (const [k, v] of Object.entries(headers)) {
+            res.setHeader(k, v);
+        }
+        res.writeHead(statusCode);
+        res.end(outBuf);
+    }
+
+    const LOCAL_LEASE_TTL_MS = 5 * 60 * 1000;
+    const localLeases = new Map();
+    const inFlightSyncPulls = new Set();
+    const profileSyncRevisions = new Map(); // profileId -> { contentDigest, archiveSha256 }
+    const maxConcurrentSyncUploads = Math.max(
+        1,
+        Number(process.env.CAMOUFOX_MAX_CONCURRENT_SYNC_UPLOADS) || 2
+    );
+    const configuredUpMbps = Math.max(1, Number(bandwidthUpMbps) || DEFAULT_BANDWIDTH_UP_MBPS);
+    const configuredDownMbps = Math.max(1, Number(bandwidthDownMbps) || DEFAULT_BANDWIDTH_DOWN_MBPS);
+    let activeSyncUploads = 0;
+    let activeSyncDownloads = 0;
+    let activeReleaseDownloads = 0;
+    let ewmaUploadMs = 0;
+    let ewmaUploadBps = 0;
+
+    // 3-second sliding window gateway byte counters + Linux /proc/net/dev NIC sampler
+    const rxSamples = [];
+    const txSamples = [];
+    let prevNicSample = enableHostNicMeter ? readLinuxHostNicTotals() : null;
+    let cachedNicRates = { at: 0, rxBps: 0, txBps: 0 };
+
+    function pruneAndSumWindow(arr, now) {
+        const cutoff = now - WATERMARK_WINDOW_MS;
+        let i = 0;
+        while (i < arr.length && arr[i].t < cutoff) i += 1;
+        if (i > 0) arr.splice(0, i);
+        let sum = 0;
+        for (let j = 0; j < arr.length; j += 1) sum += arr[j].b;
+        const spanMs = arr.length > 0 ? Math.max(1000, now - arr[0].t) : WATERMARK_WINDOW_MS;
+        return (sum * 1000) / spanMs;
+    }
+
+    function recordGatewayRxBytes(n) {
+        const b = Number(n) || 0;
+        if (b <= 0) return;
+        const now = Date.now();
+        rxSamples.push({ t: now, b });
+        if (rxSamples.length > 256) pruneAndSumWindow(rxSamples, now);
+    }
+
+    function recordGatewayTxBytes(n) {
+        const b = Number(n) || 0;
+        if (b <= 0) return;
+        const now = Date.now();
+        txSamples.push({ t: now, b });
+        if (txSamples.length > 256) pruneAndSumWindow(txSamples, now);
+    }
+
+    function sampleHostNicRates(now) {
+        if (!enableHostNicMeter || process.platform !== 'linux') {
+            return { rxBps: 0, txBps: 0, active: false };
+        }
+        if (now - cachedNicRates.at < NIC_SAMPLE_MIN_INTERVAL_MS) {
+            return { rxBps: cachedNicRates.rxBps, txBps: cachedNicRates.txBps, active: true };
+        }
+        const cur = readLinuxHostNicTotals();
+        if (!cur) return { rxBps: 0, txBps: 0, active: false };
+        if (prevNicSample && cur.at > prevNicSample.at) {
+            const dtSec = (cur.at - prevNicSample.at) / 1000;
+            const dRx = Math.max(0, cur.rxTotal - prevNicSample.rxTotal);
+            const dTx = Math.max(0, cur.txTotal - prevNicSample.txTotal);
+            cachedNicRates = {
+                at: cur.at,
+                rxBps: dtSec > 0 ? dRx / dtSec : 0,
+                txBps: dtSec > 0 ? dTx / dtSec : 0
+            };
+        } else {
+            cachedNicRates.at = cur.at;
+        }
+        prevNicSample = cur;
+        return { rxBps: cachedNicRates.rxBps, txBps: cachedNicRates.txBps, active: true };
+    }
+
+    function recordSyncUploadMetrics(durationMs, wireBytes) {
+        const dur = Math.max(1, Number(durationMs) || 1);
+        const bytes = Math.max(0, Number(wireBytes) || 0);
+        const alpha = 0.3;
+        ewmaUploadMs = ewmaUploadMs > 0 ? (ewmaUploadMs * (1 - alpha) + dur * alpha) : dur;
+        if (bytes > 0) {
+            const bps = (bytes * 1000) / dur;
+            ewmaUploadBps = ewmaUploadBps > 0 ? (ewmaUploadBps * (1 - alpha) + bps * alpha) : bps;
+        }
+    }
+
+    function getSyncLoadSnapshot() {
+        const now = Date.now();
+        const gwRxBps = pruneAndSumWindow(rxSamples, now);
+        const gwTxBps = pruneAndSumWindow(txSamples, now);
+        const nic = sampleHostNicRates(now);
+        const rxBps = Math.max(gwRxBps, nic.rxBps);
+        const txBps = Math.max(gwTxBps, nic.txBps);
+        const activeStreamsCount = typeof streams.listSessions === 'function'
+            ? (streams.listSessions() || []).length
+            : 0;
+        const totalDownloads = activeSyncDownloads + activeReleaseDownloads;
+        const policy = computeBandwidthWatermarkPolicy({
+            upMbps: configuredUpMbps,
+            downMbps: configuredDownMbps,
+            txBps,
+            rxBps,
+            activeUploads: activeSyncUploads,
+            activeDownloads: totalDownloads,
+            activeStreams: activeStreamsCount,
+            maxConcurrentUploads: maxConcurrentSyncUploads,
+            ewmaUploadMs
+        });
+        return {
+            ok: true,
+            busy: policy.busy,
+            level: policy.level,
+            activeUploads: activeSyncUploads,
+            activeDownloads: totalDownloads,
+            activeReleaseDownloads,
+            activeStreams: activeStreamsCount,
+            maxConcurrentUploads: maxConcurrentSyncUploads,
+            ewmaUploadMs: Math.round(ewmaUploadMs),
+            ewmaUploadBps: Math.round(ewmaUploadBps),
+            recommendedUploadBps: policy.recommendedUploadBps,
+            recommendedDownloadBps: policy.recommendedDownloadBps,
+            recommendedDelayMs: policy.recommendedDelayMs,
+            bandwidth: {
+                upMbps: policy.upMbps,
+                downMbps: policy.downMbps,
+                upCapBps: policy.upCapBps,
+                downCapBps: policy.downCapBps,
+                txBps: policy.txBps,
+                rxBps: policy.rxBps,
+                txWatermarkPct: policy.txWatermarkPct,
+                rxWatermarkPct: policy.rxWatermarkPct,
+                watermarkPct: policy.watermarkPct,
+                source: nic.active ? 'nic+gateway' : 'gateway'
+            },
+            timestamp: new Date(now).toISOString()
+        };
+    }
+
+    function getActiveLocalLease(profileId) {
+        const key = String(profileId || '').trim();
+        if (!key) return null;
+        const lease = localLeases.get(key);
+        if (!lease) return null;
+        if (lease.expiresAt <= Date.now()) {
+            localLeases.delete(key);
+            return null;
+        }
+        return lease;
+    }
+
+    function acquireLocalLease(profileId, leaseUser, { machineName = '', leaseToken = '', baseArchiveSha256 = '' } = {}) {
+        const key = String(profileId || '').trim();
+        const now = Date.now();
+        const nowIso = new Date(now).toISOString();
+        const existing = getActiveLocalLease(key);
+        const cleanToken = String(leaseToken || '').trim();
+        const reuseExisting = Boolean(existing && existing.userId === leaseUser.id && cleanToken && existing.leaseToken === cleanToken);
+        const record = {
+            profileId: key,
+            leaseToken: reuseExisting ? existing.leaseToken : (cleanToken || crypto.randomBytes(16).toString('hex')),
+            userId: leaseUser.id,
+            username: leaseUser.username,
+            machineName: String(machineName || '').trim().slice(0, 128) || (reuseExisting ? existing.machineName : ''),
+            baseArchiveSha256: String(baseArchiveSha256 || '').trim().toLowerCase() || (reuseExisting ? existing.baseArchiveSha256 : ''),
+            acquiredAt: reuseExisting ? existing.acquiredAt : nowIso,
+            lastHeartbeatAt: nowIso,
+            expiresAt: now + LOCAL_LEASE_TTL_MS
+        };
+        localLeases.set(key, record);
+        return record;
+    }
+
+    function releaseLocalLease(profileId, { leaseToken = '' } = {}) {
+        const key = String(profileId || '').trim();
+        if (!key) return false;
+        const cleanToken = String(leaseToken || '').trim();
+        if (cleanToken) {
+            const cur = localLeases.get(key);
+            if (!cur || cur.leaseToken !== cleanToken) return false;
+        }
+        return localLeases.delete(key);
+    }
+
+    function clearLocalLeasesForUser(userId) {
+        for (const [pid, lease] of localLeases.entries()) {
+            if (lease.userId === userId) localLeases.delete(pid);
+        }
+    }
+
+    function publicLeaseView(lease, { includeToken = false } = {}) {
+        if (!lease) return null;
+        return {
+            profileId: lease.profileId,
+            userId: lease.userId,
+            username: lease.username,
+            machineName: lease.machineName || null,
+            acquiredAt: lease.acquiredAt,
+            lastHeartbeatAt: lease.lastHeartbeatAt,
+            ...(includeToken ? { leaseToken: lease.leaseToken, baseArchiveSha256: lease.baseArchiveSha256 || null } : {})
+        };
     }
 
     // Short-TTL cache for profileId -> { id, project_id, proxy_id } to avoid hammering backend RPC every 5s per viewer
@@ -493,11 +1240,17 @@ export function createCloudGateway({
         return result;
     }
 
-    async function callStudioRpc(method, params = {}) {
+    async function callStudioRpc(method, params = {}, options = {}) {
+        const rawTimeout = options?.timeoutMs;
+        const hasCustomTimeout = Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0;
+        const timeoutMs = hasCustomTimeout
+            ? Number(rawTimeout)
+            : (method === 'launch' ? 60_000 : 15_000);
         if (typeof backendRpc === 'function') {
-            return backendRpc(method, params);
+            return hasCustomTimeout
+                ? backendRpc(method, params, { timeoutMs })
+                : backendRpc(method, params);
         }
-        const timeoutMs = method === 'launch' ? 60_000 : 15_000;
         const res = await fetch(`${backendUrl}/rpc`, {
             method: 'POST',
             headers: buildBackendHeaders({ 'Content-Type': 'application/json' }),
@@ -575,13 +1328,22 @@ export function createCloudGateway({
     async function enforceRevocationForUser(userId, actor, reason) {
         const target = cloudDb.getUserById(userId);
         if (!target || target.disabled) {
+            for (const [pid, lease] of localLeases.entries()) {
+                if (lease.userId === userId) localLeases.delete(pid);
+            }
             streams.disconnectUserSockets(userId, null, reason);
             return streams.terminateUserSessions(userId, { reason, actor });
         }
-        if (!userHasActiveStreamOrViewer(userId)) {
+        const hasLocalLease = [...localLeases.values()].some((l) => l.userId === userId);
+        if (!userHasActiveStreamOrViewer(userId) && !hasLocalLease) {
             return [];
         }
         const allowedIds = await getAllowedProfileIdsForUser(target);
+        for (const [pid, lease] of localLeases.entries()) {
+            if (lease.userId === userId && !allowedIds.has(pid)) {
+                localLeases.delete(pid);
+            }
+        }
         // Disconnect any WS viewing a disallowed profile and stop browser sessions started by this user
         for (const sess of streams.listSessions()) {
             if (!allowedIds.has(sess.profileId)) {
@@ -595,9 +1357,15 @@ export function createCloudGateway({
         });
     }
 
-    // Periodic cleanup of expired SQLite sessions, old audit logs, and login rate-limit map
+    // Periodic cleanup of expired SQLite sessions, old audit logs, local leases, and login rate-limit map
     const maintenanceTimer = setInterval(() => {
         try { pruneLoginAttempts(); } catch {}
+        try {
+            const now = Date.now();
+            for (const [pid, lease] of localLeases.entries()) {
+                if (lease.expiresAt <= now) localLeases.delete(pid);
+            }
+        } catch {}
         try { cloudDb.cleanupExpired(); } catch {}
     }, 15 * 60 * 1000);
     maintenanceTimer.unref?.();
@@ -616,14 +1384,24 @@ export function createCloudGateway({
                 const contentLength = Number(req.headers['content-length'] || 0);
                 const hasTransferEncoding = Boolean(req.headers['transfer-encoding']);
                 const hasBody = contentLength > 0 || hasTransferEncoding;
-                const isBinaryUploadPath = pathname === '/api/admin/update/upload' || pathname === '/api/admin/releases/publish';
+                const isBinaryUploadPath = pathname === '/api/admin/update/upload'
+                    || pathname === '/api/admin/releases/publish'
+                    || pathname === '/api/telemetry/dict';
+                const isSyncBinaryPath = pathname === '/api/admin/sync/push-profile'
+                    || pathname === '/api/sync/push-profile';
                 if (hasBody) {
-                    const ctOk = isBinaryUploadPath ? hasBinaryUploadContentType(req) : hasJsonContentType(req);
+                    const ctOk = isBinaryUploadPath
+                        ? hasBinaryUploadContentType(req)
+                        : isSyncBinaryPath
+                            ? (hasSyncBinaryContentType(req) || hasJsonContentType(req))
+                            : hasJsonContentType(req);
                     if (!ctOk) {
                         sendJson(res, 415, {
                             error: isBinaryUploadPath
                                 ? '上传接口必须使用 application/gzip、application/octet-stream 或 application/json'
-                                : '请求必须使用 Content-Type: application/json'
+                                : isSyncBinaryPath
+                                    ? `同步推送接口必须使用 ${SYNC_FRAME_CONTENT_TYPE}、application/octet-stream 或 application/json`
+                                    : '请求必须使用 Content-Type: application/json'
                         });
                         return;
                     }
@@ -650,6 +1428,306 @@ export function createCloudGateway({
                 strictEgressVerified: health.strictEgressVerified,
                 activeStreams: streams.listSessions().length
             });
+            return;
+        }
+
+        // ---- Desktop Client Release Check & Download (accessible post-knock for pre-login auto-update & authenticated users) ----
+        if (pathname === '/api/releases/latest' && req.method === 'GET') {
+            const edition = String(reqUrl.searchParams.get('edition') || '').trim();
+            const fullManifest = updater.getLatestClientRelease();
+            const editionRelease = edition ? updater.getLatestClientRelease({ edition }) : fullManifest;
+            sendJson(res, 200, {
+                ok: true,
+                release: editionRelease,
+                editions: fullManifest?.editions || {}
+            });
+            return;
+        }
+
+        const publicReleaseDlMatch = pathname.match(/^\/api\/releases\/download\/([^/]+)$/);
+        if (publicReleaseDlMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+            const filename = decodeURIComponent(publicReleaseDlMatch[1]);
+            const asset = updater.resolveReleaseAsset(filename);
+            if (!asset) {
+                sendJson(res, 404, { error: '未找到指定的发布文件' });
+                return;
+            }
+            const etag = asset.etag || `"${asset.size}-${Math.trunc(asset.mtime?.getTime?.() || 0)}"`;
+            const baseHeaders = {
+                'Content-Type': 'application/octet-stream',
+                'Accept-Ranges': 'bytes',
+                'ETag': etag,
+                'Content-Disposition': `attachment; filename="${asset.filename.replace(/["\\]/g, '_')}"`,
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'Referrer-Policy': 'no-referrer'
+            };
+
+            const rawRange = typeof req.headers.range === 'string' ? req.headers.range.trim() : '';
+            const rawIfRange = typeof req.headers['if-range'] === 'string' ? req.headers['if-range'].trim() : '';
+            const ifRangeMatches = !rawIfRange || rawIfRange === etag;
+
+            if (rawRange && ifRangeMatches) {
+                let start = -1;
+                let end = -1;
+                let valid = false;
+                const m = rawRange.match(/^bytes=(\d*)-(\d*)$/i);
+                if (m && asset.size > 0) {
+                    const startStr = m[1];
+                    const endStr = m[2];
+                    if (startStr === '' && endStr !== '') {
+                        const suffix = Number.parseInt(endStr, 10);
+                        if (Number.isSafeInteger(suffix) && suffix > 0) {
+                            start = Math.max(0, asset.size - suffix);
+                            end = asset.size - 1;
+                            valid = true;
+                        }
+                    } else if (startStr !== '' && endStr === '') {
+                        const parsedStart = Number.parseInt(startStr, 10);
+                        if (Number.isSafeInteger(parsedStart) && parsedStart >= 0 && parsedStart < asset.size) {
+                            start = parsedStart;
+                            end = asset.size - 1;
+                            valid = true;
+                        }
+                    } else if (startStr !== '' && endStr !== '') {
+                        const parsedStart = Number.parseInt(startStr, 10);
+                        const parsedEnd = Number.parseInt(endStr, 10);
+                        if (
+                            Number.isSafeInteger(parsedStart)
+                            && Number.isSafeInteger(parsedEnd)
+                            && parsedStart >= 0
+                            && parsedStart < asset.size
+                            && parsedEnd >= parsedStart
+                        ) {
+                            start = parsedStart;
+                            end = Math.min(parsedEnd, asset.size - 1);
+                            valid = true;
+                        }
+                    }
+                }
+
+                if (!valid) {
+                    res.writeHead(416, {
+                        'Accept-Ranges': 'bytes',
+                        'ETag': etag,
+                        'Content-Range': `bytes */${asset.size}`,
+                        'Cache-Control': 'no-store',
+                        'X-Content-Type-Options': 'nosniff',
+                        'Referrer-Policy': 'no-referrer'
+                    });
+                    res.end();
+                    return;
+                }
+
+                const chunkLen = end - start + 1;
+                res.writeHead(206, {
+                    ...baseHeaders,
+                    'Content-Range': `bytes ${start}-${end}/${asset.size}`,
+                    'Content-Length': String(chunkLen)
+                });
+                if (req.method === 'HEAD') {
+                    res.end();
+                    return;
+                }
+                const stream = fs.createReadStream(asset.filePath, { start, end });
+                activeReleaseDownloads += 1;
+                let released = false;
+                const finishDl = () => {
+                    if (released) return;
+                    released = true;
+                    activeReleaseDownloads = Math.max(0, activeReleaseDownloads - 1);
+                };
+                const throttle = createAdaptiveRateThrottleTransform({
+                    getRateBps: () => getSyncLoadSnapshot().recommendedDownloadBps,
+                    onBytes: recordGatewayTxBytes
+                });
+                pipeline(stream, throttle, res, (err) => {
+                    finishDl();
+                    if (err && !res.destroyed) {
+                        try { res.destroy(); } catch {}
+                    }
+                });
+                return;
+            }
+
+            res.writeHead(200, {
+                ...baseHeaders,
+                'Content-Length': String(asset.size)
+            });
+            if (req.method === 'HEAD') {
+                res.end();
+                return;
+            }
+            const stream = fs.createReadStream(asset.filePath);
+            activeReleaseDownloads += 1;
+            let released = false;
+            const finishDl = () => {
+                if (released) return;
+                released = true;
+                activeReleaseDownloads = Math.max(0, activeReleaseDownloads - 1);
+            };
+            const throttle = createAdaptiveRateThrottleTransform({
+                getRateBps: () => getSyncLoadSnapshot().recommendedDownloadBps,
+                onBytes: recordGatewayTxBytes
+            });
+            pipeline(stream, throttle, res, (err) => {
+                finishDl();
+                if (err && !res.destroyed) {
+                    try { res.destroy(); } catch {}
+                }
+            });
+            return;
+        }
+
+        // ---- Internal Client Telemetry Dictionary Sync & Bidirectional Zstd Ingest (post-knock + TLS pin) ----
+        if (pathname === '/api/telemetry/dict' && req.method === 'POST') {
+            const wireBuf = await readRawBody(req, 256 * 1024);
+            const rawEnc = String(req.headers['content-encoding'] || 'identity').trim().toLowerCase() || 'identity';
+            let dictBuf = wireBuf;
+            if (rawEnc === 'zstd') {
+                try {
+                    dictBuf = zlib.zstdDecompressSync(wireBuf, { maxOutputLength: AUTO_DICT_MAX_BYTES });
+                } catch (err) {
+                    const status = err?.code === 'ERR_BUFFER_TOO_LARGE' ? 413 : 400;
+                    sendJson(res, status, { ok: false, error: '无效的 Zstd 字典压缩体' });
+                    return;
+                }
+            } else if (rawEnc !== 'identity') {
+                sendJson(res, 415, { ok: false, error: `不支持的字典编码: ${rawEnc}` });
+                return;
+            }
+            if (!dictBuf || dictBuf.length === 0 || dictBuf.length > AUTO_DICT_MAX_BYTES) {
+                sendJson(res, 400, { ok: false, error: `字典大小必须在 1..${AUTO_DICT_MAX_BYTES} 字节之间` });
+                return;
+            }
+            const expectedSha = String(req.headers['x-zstd-dict-sha256'] || '').trim().toLowerCase();
+            if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
+                sendJson(res, 400, { ok: false, error: '缺少有效的 X-Zstd-Dict-Sha256 请求头' });
+                return;
+            }
+            const gen = Number(req.headers['x-zstd-dict-gen'] || 1) || 1;
+            const trainer = String(req.headers['x-zstd-dict-trainer'] || 'client').trim().slice(0, 64) || 'client';
+            const registered = telemetryDuplex.registerRxDict(dictBuf, {
+                sha256: expectedSha,
+                gen,
+                trainer
+            });
+            sendTelemetryJson(req, res, 200, {
+                ok: true,
+                ...registered
+            });
+            return;
+        }
+
+        const telemetryDictGetMatch = pathname.match(/^\/api\/telemetry\/dict\/(latest|[0-9a-fA-F]{64})$/);
+        if (telemetryDictGetMatch && req.method === 'GET') {
+            const key = telemetryDictGetMatch[1].toLowerCase();
+            const entry = key === 'latest'
+                ? telemetryDuplex.getTxDict()
+                : telemetryDuplex.getDict(key);
+            if (!entry || !entry.dict) {
+                sendJson(res, 404, { ok: false, error: 'dict_not_found' });
+                return;
+            }
+            const acceptTokens = String(req.headers['accept-encoding'] || '')
+                .toLowerCase()
+                .split(',')
+                .map((t) => t.split(';')[0].trim())
+                .filter(Boolean);
+            let outBuf = entry.dict;
+            const headers = {
+                'Content-Type': 'application/octet-stream',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'X-Zstd-Dict-Sha256': entry.sha256,
+                'X-Zstd-Dict-Gen': String(entry.gen),
+                'X-Zstd-Dict-Size': String(entry.size),
+                'X-Zstd-Dict-Trainer': String(entry.trainer || 'xfrpc-auto-dict')
+            };
+            if (acceptTokens.includes('zstd')) {
+                try {
+                    const comp = zlib.zstdCompressSync(entry.dict);
+                    if (comp.length < entry.dict.length) {
+                        outBuf = comp;
+                        headers['Content-Encoding'] = 'zstd';
+                    }
+                } catch {
+                    outBuf = entry.dict;
+                }
+            }
+            headers['Content-Length'] = String(outBuf.length);
+            res.writeHead(200, headers);
+            res.end(outBuf);
+            return;
+        }
+
+        if (pathname === '/api/telemetry/logs' && req.method === 'POST') {
+            const parsed = await readTelemetryRequestBody(req, 2 * 1024 * 1024);
+            const body = parsed.json;
+            let list = [];
+            if (Array.isArray(body?.logs)) {
+                list = body.logs;
+            } else if (body?.log && typeof body.log === 'object' && !Array.isArray(body.log)) {
+                list = [body.log];
+            }
+            const validLogs = list.filter((item) => item && typeof item === 'object' && !Array.isArray(item) && typeof item.content === 'string' && item.content.length > 0);
+            if (validLogs.length === 0) {
+                sendTelemetryJson(req, res, 400, { ok: false, error: '请提供有效的 log 对象或非空 logs 数组' });
+                return;
+            }
+            // Feed incoming decompressed log corpus into server TX trainer so server builds a shared downlink dictionary
+            telemetryDuplex.feedSample(parsed.rawBuf);
+            for (const item of validLogs) {
+                if (item.content.length >= 12) {
+                    telemetryDuplex.feedSample(item.content);
+                }
+            }
+            const result = cloudDb.insertTelemetryLogs(validLogs.slice(0, 50), {
+                ip,
+                machineId: body.machineId ?? body.machine_id ?? null,
+                hostname: body.hostname ?? null,
+                username: body.username ?? null,
+                edition: body.edition ?? null,
+                appVersion: body.appVersion ?? body.app_version ?? null,
+                codec: parsed.codec,
+                dictSha256: parsed.dictSha256,
+                rawBytes: parsed.rawBytes,
+                compressedBytes: parsed.compressedBytes
+            });
+            const serverTxDict = telemetryDuplex.getTxDict();
+            sendTelemetryJson(req, res, 200, {
+                ok: true,
+                inserted: result.inserted,
+                codec: parsed.codec,
+                rawBytes: parsed.rawBytes,
+                compressedBytes: parsed.compressedBytes,
+                serverDict: serverTxDict ? {
+                    sha256: serverTxDict.sha256,
+                    gen: serverTxDict.gen,
+                    size: serverTxDict.size,
+                    trainer: serverTxDict.trainer
+                } : null
+            });
+            return;
+        }
+
+        if (pathname === '/api/telemetry/events' && req.method === 'POST') {
+            const parsed = await readTelemetryRequestBody(req, 512 * 1024);
+            const body = parsed.json;
+            let list = [];
+            if (Array.isArray(body?.events)) {
+                list = body.events;
+            } else if (body?.event && typeof body.event === 'object' && !Array.isArray(body.event)) {
+                list = [body.event];
+            }
+            const validEvents = list.filter((ev) => ev && typeof ev === 'object' && !Array.isArray(ev));
+            if (validEvents.length === 0) {
+                sendTelemetryJson(req, res, 400, { error: '请提供有效的 event 对象或非空 events 数组' });
+                return;
+            }
+            telemetryDuplex.feedSample(parsed.rawBuf);
+            const result = cloudDb.insertTelemetryEvents(validEvents.slice(0, 50), { ip });
+            sendTelemetryJson(req, res, 200, { ok: true, inserted: result.inserted });
             return;
         }
 
@@ -727,6 +1805,8 @@ export function createCloudGateway({
         }
         const user = session.user;
         const isAdminUser = cloudDb.isAdmin(user);
+        const canManageProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy']);
+        const canReadProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy', 'create_profile']);
 
         if (pathname === '/api/auth/me' && req.method === 'GET') {
             const { projectMap, profileMap } = cloudDb.getUserGrants(user.id);
@@ -818,10 +1898,15 @@ export function createCloudGateway({
                     .map((p) => p.id)
             );
             await callStudioRpc('delete_project', { id });
+            cloudDb.removeAllGrantsForProject?.(id, { actor: user, ip });
             invalidateProfileCache();
-            // Re-enforce revocation for any non-admin user with active streams/viewers on profiles formerly in this project
+            // Re-enforce revocation for any non-admin user with active streams/viewers/local leases on profiles formerly in this project
             if (affectedProfileIds.size > 0) {
                 const affectedUserIds = new Set();
+                for (const pid of affectedProfileIds) {
+                    const lease = getActiveLocalLease(pid);
+                    if (lease?.userId) affectedUserIds.add(lease.userId);
+                }
                 for (const sess of streams.listSessions()) {
                     if (!affectedProfileIds.has(sess.profileId)) continue;
                     if (sess.userId) affectedUserIds.add(sess.userId);
@@ -862,7 +1947,7 @@ export function createCloudGateway({
 
         // ---- Proxies ----
         if (pathname === '/api/proxies' && req.method === 'GET') {
-            if (!isAdminUser && !cloudDb.hasAnyPerm(user, ['edit_proxy', 'create_profile'])) {
+            if (!canReadProxies) {
                 sendJson(res, 403, { error: '无权查看代理池列表' });
                 return;
             }
@@ -870,14 +1955,14 @@ export function createCloudGateway({
             const list = Array.isArray(allProxies) ? allProxies : [];
             sendJson(res, 200, {
                 ok: true,
-                proxies: list.map((px) => redactProxyForUser(px, isAdminUser))
+                proxies: list
             });
             return;
         }
 
         if (pathname === '/api/proxies' && req.method === 'POST') {
-            if (!isAdminUser) {
-                sendJson(res, 403, { error: '仅管理员可新增/修改代理池' });
+            if (!canManageProxies) {
+                sendJson(res, 403, { error: '无权新增/修改代理池（需要「更换代理」权限）' });
                 return;
             }
             const body = await readJsonBody(req);
@@ -888,8 +1973,8 @@ export function createCloudGateway({
         }
 
         if (pathname === '/api/proxies/batch' && req.method === 'POST') {
-            if (!isAdminUser) {
-                sendJson(res, 403, { error: '仅管理员可批量导入代理池' });
+            if (!canManageProxies) {
+                sendJson(res, 403, { error: '无权批量导入代理池（需要「更换代理」权限）' });
                 return;
             }
             const body = await readJsonBody(req);
@@ -930,8 +2015,8 @@ export function createCloudGateway({
 
         const proxyIdMatch = pathname.match(/^\/api\/proxies\/([^/]+)$/);
         if (proxyIdMatch && req.method === 'DELETE') {
-            if (!isAdminUser) {
-                sendJson(res, 403, { error: '仅管理员可删除代理' });
+            if (!canManageProxies) {
+                sendJson(res, 403, { error: '无权删除代理（需要「更换代理」权限）' });
                 return;
             }
             const id = decodeURIComponent(proxyIdMatch[1]);
@@ -958,8 +2043,8 @@ export function createCloudGateway({
 
         const proxyCheckMatch = pathname.match(/^\/api\/proxies\/([^/]+)\/check$/);
         if (proxyCheckMatch && req.method === 'POST') {
-            if (!isAdminUser) {
-                sendJson(res, 403, { error: '仅管理员可检测代理' });
+            if (!canManageProxies) {
+                sendJson(res, 403, { error: '无权检测代理（需要「更换代理」权限）' });
                 return;
             }
             const id = decodeURIComponent(proxyCheckMatch[1]);
@@ -977,7 +2062,11 @@ export function createCloudGateway({
             for (const p of list) {
                 const perms = cloudDb.resolveProfilePerms(user, p);
                 if (perms.length === 0) continue;
-                visible.push(redactProfileForUser(p, perms, streams.getSession(p.id)));
+                const unredactedProxy = isAdminUser || canReadProxies || perms.includes('edit_proxy');
+                visible.push(redactProfileForUser(p, perms, streams.getSession(p.id), {
+                    redactProxy: !unredactedProxy,
+                    localLease: getActiveLocalLease(p.id)
+                }));
             }
             sendJson(res, 200, { ok: true, profiles: visible, directEgressDisabled: disableDirectEgress });
             return;
@@ -1109,7 +2198,13 @@ export function createCloudGateway({
             const saved = await callStudioRpc('save_profile', { profile: sanitizedPayload });
             invalidateProfileCache();
             const returnedPerms = effectivePerms || cloudDb.resolveProfilePerms(user, saved || sanitizedPayload);
-            const redactedSaved = saved ? redactProfileForUser(saved, returnedPerms, streams.getSession(saved.id)) : saved;
+            const unredactedProxy = isAdminUser || canReadProxies || returnedPerms.includes('edit_proxy');
+            const redactedSaved = saved
+                ? redactProfileForUser(saved, returnedPerms, streams.getSession(saved.id), {
+                    redactProxy: !unredactedProxy,
+                    localLease: getActiveLocalLease(saved.id)
+                })
+                : saved;
 
             cloudDb.appendAudit({
                 userId: user.id,
@@ -1138,6 +2233,7 @@ export function createCloudGateway({
                 return;
             }
             await streams.stopStreamSession(id, { reason: 'profile_deleted', actor: user });
+            releaseLocalLease(id);
             await callStudioRpc('delete_profile', { id });
             invalidateProfileCache();
             cloudDb.appendAudit({ userId: user.id, username: user.username, ip, action: 'profile.delete', target: id });
@@ -1171,6 +2267,27 @@ export function createCloudGateway({
             if (disableDirectEgress && !target.proxy_id) {
                 sendJson(res, 409, { error: '服务器已禁用直连出口（无直通模式），请先为该环境绑定有效代理后再启动。' });
                 return;
+            }
+            if (inFlightSyncPulls.has(profileId)) {
+                sendJson(res, 409, {
+                    error: '该环境正在被本地客户端拉取中，请稍候再试。',
+                    code: 'local_pull_in_flight'
+                });
+                return;
+            }
+            const activeLocal = getActiveLocalLease(profileId);
+            if (activeLocal) {
+                const canForce = Boolean(body.forceTakeover === true && (isAdminUser || activeLocal.userId === user.id));
+                if (canForce) {
+                    releaseLocalLease(profileId);
+                } else {
+                    sendJson(res, 409, {
+                        error: `该环境正在被 ${activeLocal.username}${activeLocal.machineName ? ` (${activeLocal.machineName})` : ''} 本地运行中，请先关闭并同步后再在云端打开。`,
+                        code: 'local_lease_conflict',
+                        localSession: publicLeaseView(activeLocal)
+                    });
+                    return;
+                }
             }
             const sess = await streams.startStreamSession({
                 profileId,
@@ -1341,6 +2458,7 @@ export function createCloudGateway({
             }
             // Revoke and delete user in DB FIRST so no concurrent launch/WS upgrade can slip in while stopping streams
             const deleted = cloudDb.deleteUser(targetId, { actor: user, ip });
+            clearLocalLeasesForUser(targetId);
             streams.disconnectUserSockets(targetId, null, '账号已被管理员删除');
             const terminated = await streams.terminateUserSessions(targetId, { reason: 'user_deleted', actor: user });
             sendJson(res, 200, { ok: true, deleted, terminatedStreams: terminated });
@@ -1364,6 +2482,7 @@ export function createCloudGateway({
                 return;
             }
             cloudDb.revokeAllUserSessions(targetId, { actor: user });
+            clearLocalLeasesForUser(targetId);
             streams.disconnectUserSockets(targetId, null, '已被管理员强制下线');
             const terminated = await streams.terminateUserSessions(targetId, { reason: 'admin_kicked', actor: user });
             cloudDb.appendAudit({ userId: user.id, username: user.username, ip, action: 'user.kick', target: targetId, detail: { terminated } });
@@ -1443,6 +2562,1149 @@ export function createCloudGateway({
             }
             const limit = Number(reqUrl.searchParams.get('limit') || 200);
             sendJson(res, 200, { ok: true, logs: cloudDb.listAudit({ limit }) });
+            return;
+        }
+
+        // ---- Admin: Internal Client Telemetry ----
+        if (pathname === '/api/admin/telemetry/events' && req.method === 'GET') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可查看客户端遥测数据' });
+                return;
+            }
+            const limit = Number(reqUrl.searchParams.get('limit') || 100);
+            const level = String(reqUrl.searchParams.get('level') || '').trim();
+            const category = String(reqUrl.searchParams.get('category') || '').trim();
+            const edition = String(reqUrl.searchParams.get('edition') || '').trim();
+            const hostname = String(reqUrl.searchParams.get('hostname') || '').trim();
+            const q = String(reqUrl.searchParams.get('q') || '').trim();
+            const { events, stats } = cloudDb.listTelemetryEvents({ limit, level, category, edition, hostname, q });
+            sendJson(res, 200, { ok: true, events, stats });
+            return;
+        }
+
+        if (pathname === '/api/admin/telemetry/events' && req.method === 'DELETE') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可清理客户端遥测数据' });
+                return;
+            }
+            const beforeIso = String(reqUrl.searchParams.get('beforeIso') || '').trim();
+            const result = cloudDb.clearTelemetryEvents({ beforeIso });
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'telemetry.clear',
+                target: beforeIso || 'all',
+                detail: { beforeIso: beforeIso || null, deleted: result.deleted }
+            });
+            sendJson(res, 200, { ok: true, deleted: result.deleted });
+            return;
+        }
+
+        if (pathname === '/api/admin/telemetry/logs' && req.method === 'GET') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可查看客户端遥测日志' });
+                return;
+            }
+            const limit = Number(reqUrl.searchParams.get('limit') || 100);
+            const source = String(reqUrl.searchParams.get('source') || '').trim();
+            const edition = String(reqUrl.searchParams.get('edition') || '').trim();
+            const hostname = String(reqUrl.searchParams.get('hostname') || '').trim();
+            const search = String(reqUrl.searchParams.get('search') || reqUrl.searchParams.get('q') || '').trim();
+            const { logs, stats } = cloudDb.listTelemetryLogs({ limit, source, edition, hostname, search });
+            sendJson(res, 200, {
+                ok: true,
+                logs,
+                stats,
+                compression: telemetryDuplex.getStats()
+            });
+            return;
+        }
+
+        if (pathname === '/api/admin/telemetry/logs' && req.method === 'DELETE') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可清理客户端遥测日志' });
+                return;
+            }
+            const beforeIso = String(reqUrl.searchParams.get('beforeIso') || '').trim();
+            const result = cloudDb.clearTelemetryLogs({ beforeIso });
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'telemetry_logs.clear',
+                target: beforeIso || 'all',
+                detail: { beforeIso: beforeIso || null, deleted: result.deleted }
+            });
+            sendJson(res, 200, { ok: true, deleted: result.deleted });
+            return;
+        }
+
+        if (pathname === '/api/admin/telemetry/compression' && req.method === 'GET') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可查看遥测字典压缩统计' });
+                return;
+            }
+            sendJson(res, 200, {
+                ok: true,
+                server: telemetryDuplex.getStats(),
+                logs: cloudDb.getTelemetryLogStats()
+            });
+            return;
+        }
+
+        // ---- User-Scoped Local Execution & Auto Compressed Profile Sync (Sub-Accounts + Admins) ----
+        if (pathname === '/api/sync/pull-profile' && req.method === 'POST') {
+            let body;
+            try {
+                const parsed = await readTelemetryRequestBody(req);
+                body = parsed.json;
+            } catch (err) {
+                if (err?.status === 428 || err?.code === 'dict_missing') {
+                    sendTelemetryJson(req, res, 428, {
+                        error: 'dict_missing',
+                        dictSha256: err.dictSha256 || null
+                    });
+                    return;
+                }
+                throw err;
+            }
+            const profileId = String(body?.profileId || '').trim();
+            if (!profileId) {
+                sendJson(res, 400, { error: '请提供有效的 profileId' });
+                return;
+            }
+            const allProfiles = await callStudioRpc('profiles', {});
+            updateProfileCacheFromList(allProfiles);
+            const target = (Array.isArray(allProfiles) ? allProfiles : []).find((p) => p && p.id === profileId);
+            if (!target) {
+                sendJson(res, 404, { error: '环境不存在' });
+                return;
+            }
+            if (!cloudDb.hasProfilePerm(user, target, 'launch')) {
+                sendJson(res, 403, { error: '无权拉取并本地运行此环境（需要「打开/操作浏览器」权限）' });
+                return;
+            }
+            if (disableDirectEgress && !target.proxy_id) {
+                sendJson(res, 409, { error: '服务器已禁用直连出口，请先为该环境绑定有效代理后再本地打开。' });
+                return;
+            }
+            if (inFlightSyncPulls.has(profileId)) {
+                sendJson(res, 409, {
+                    error: '该环境正在被其他请求拉取中，请稍候再试。',
+                    code: 'local_pull_in_flight'
+                });
+                return;
+            }
+            const activeCloud = streams.getSession(profileId);
+            const hasPendingCloudStart = typeof streams.hasPendingStarts === 'function' && streams.hasPendingStarts();
+            if (activeCloud) {
+                if (body?.forceStopCloud === true && (isAdminUser || activeCloud.userId === user.id)) {
+                    await streams.stopStreamSession(profileId, { reason: 'switched_to_local', actor: user });
+                } else {
+                    sendJson(res, 409, {
+                        error: `该环境正在云端浏览器运行中（${activeCloud.username}），请先关闭云端会话后再本地打开。`,
+                        code: 'cloud_session_active'
+                    });
+                    return;
+                }
+            } else if (hasPendingCloudStart) {
+                sendJson(res, 409, {
+                    error: '云端正在启动浏览器会话，请稍候数秒后再试。',
+                    code: 'cloud_session_starting'
+                });
+                return;
+            }
+            const existingLease = getActiveLocalLease(profileId);
+            const suppliedLeaseToken = String(body?.leaseToken || '').trim();
+            if (existingLease) {
+                const sameToken = Boolean(suppliedLeaseToken && existingLease.leaseToken === suppliedLeaseToken && existingLease.userId === user.id);
+                const canForceTakeover = Boolean(body?.forceTakeover === true && (isAdminUser || existingLease.userId === user.id));
+                if (!sameToken && !canForceTakeover) {
+                    sendJson(res, 409, {
+                        error: `该环境正在被 ${existingLease.username}${existingLease.machineName ? ` (${existingLease.machineName})` : ''} 本地运行中，请先关闭并同步后再打开。`,
+                        code: 'local_lease_conflict',
+                        localSession: publicLeaseView(existingLease)
+                    });
+                    return;
+                }
+                if (canForceTakeover) {
+                    releaseLocalLease(profileId);
+                }
+            }
+
+            const clientContentDigest = String(body?.clientContentDigest || '').trim().toLowerCase();
+            const metadataOnly = body?.metadataOnly === true;
+            inFlightSyncPulls.add(profileId);
+            if (!metadataOnly) activeSyncDownloads += 1;
+            let rawBundle;
+            try {
+                const rpcResult = await callStudioRpc(
+                    'export_profile_sync_bundle',
+                    {
+                        profileId,
+                        ...(metadataOnly ? { metadataOnly: true } : {}),
+                        ...(/^[0-9a-f]{64}$/.test(clientContentDigest) ? { clientContentDigest } : {})
+                    },
+                    { timeoutMs: SYNC_RPC_TIMEOUT_MS }
+                );
+                rawBundle = (
+                    rpcResult &&
+                    typeof rpcResult === 'object' &&
+                    rpcResult.bundle &&
+                    typeof rpcResult.bundle === 'object' &&
+                    !rpcResult.format
+                )
+                    ? rpcResult.bundle
+                    : rpcResult;
+            } finally {
+                inFlightSyncPulls.delete(profileId);
+                if (!metadataOnly) activeSyncDownloads = Math.max(0, activeSyncDownloads - 1);
+            }
+            if (!rawBundle || typeof rawBundle !== 'object') {
+                sendJson(res, 502, { error: '导出环境同步包失败' });
+                return;
+            }
+
+            // Post-export TOCTOU re-check: verify session, permission, and no cloud session started while exporting
+            const postSession = cloudDb.verifySessionToken(token);
+            if (!postSession || !cloudDb.hasProfilePerm(postSession.user, target, 'launch')) {
+                sendJson(res, 403, { error: '拉取期间会话失效或权限已被收回' });
+                return;
+            }
+            if (streams.getSession(profileId)) {
+                sendJson(res, 409, { error: '拉取期间该环境已在云端启动，请先关闭云端会话。', code: 'cloud_session_active' });
+                return;
+            }
+
+            const canRevealSecrets = isAdminUser || cloudDb.hasProfilePerm(postSession.user, target, 'reveal_secrets');
+            const bundle = {
+                ...rawBundle,
+                profile: rawBundle.profile && typeof rawBundle.profile === 'object'
+                    ? {
+                        ...rawBundle.profile,
+                        allow_no_proxy: false,
+                        ...(canRevealSecrets ? {} : { account_password: '', account_totp: '' })
+                    }
+                    : rawBundle.profile
+            };
+
+            const clientArchiveSha256 = String(body?.clientArchiveSha256 || '').trim().toLowerCase();
+            const serverArchiveSha256 = String(bundle.dataArchiveSha256 || '').trim().toLowerCase();
+            const serverContentDigest = String(bundle.dataContentDigest || '').trim().toLowerCase();
+            const effectiveRevision = serverContentDigest || serverArchiveSha256;
+            if (serverContentDigest || serverArchiveSha256) {
+                profileSyncRevisions.set(profileId, {
+                    contentDigest: serverContentDigest,
+                    archiveSha256: serverArchiveSha256
+                });
+            }
+            const archiveUnchanged = Boolean(
+                metadataOnly ||
+                bundle.archiveUnchanged === true ||
+                (/^[0-9a-f]{64}$/.test(clientContentDigest) && serverContentDigest && clientContentDigest === serverContentDigest) ||
+                (/^[0-9a-f]{64}$/.test(clientArchiveSha256) && serverArchiveSha256 && clientArchiveSha256 === serverArchiveSha256)
+            );
+
+            let archiveBuffer = null;
+            if (archiveUnchanged) {
+                bundle.archiveUnchanged = true;
+                bundle.dataArchiveBase64 = null;
+            } else if (typeof bundle.dataArchiveBase64 === 'string' && bundle.dataArchiveBase64.length > 0) {
+                archiveBuffer = Buffer.from(bundle.dataArchiveBase64, 'base64');
+            }
+
+            const acquireLeaseFlag = body?.acquireLease !== false;
+            const lease = acquireLeaseFlag
+                ? acquireLocalLease(profileId, postSession.user, {
+                    machineName: body?.machineName || '',
+                    leaseToken: suppliedLeaseToken,
+                    baseArchiveSha256: effectiveRevision
+                })
+                : getActiveLocalLease(profileId);
+            const leasePayload = publicLeaseView(lease, { includeToken: true });
+
+            const resolvedProfileId = bundle?.profile?.id || profileId;
+            const profileName = bundle?.profile?.name || target.name || null;
+            const dataBytes = archiveUnchanged ? 0 : (Number(bundle?.dataArchiveBytes) || (archiveBuffer ? archiveBuffer.length : 0));
+
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'sync.user_pull_profile',
+                target: resolvedProfileId,
+                detail: {
+                    profileId: resolvedProfileId,
+                    profileName,
+                    dataBytes,
+                    archiveUnchanged,
+                    machineName: lease?.machineName || null
+                }
+            });
+
+            const acceptHeader = String(req.headers.accept || '').toLowerCase();
+            const acceptsSyncBinary = acceptHeader
+                .split(',')
+                .some((part) => part.split(';')[0].trim() === SYNC_FRAME_CONTENT_TYPE);
+
+            if (acceptsSyncBinary) {
+                const metaBundle = { ...bundle, dataArchiveBase64: null };
+                // Never feed credential-bearing sync metadata into shared dictionary trainer; use plain Zstd!
+                const encoded = encodeSyncBinaryFrame({
+                    meta: { ok: true, bundle: metaBundle, lease: leasePayload, archiveUnchanged },
+                    archiveBuffer,
+                    duplex: null,
+                    allowDict: false,
+                    feedToTrainer: false
+                });
+
+                const codecHeader = archiveUnchanged
+                    ? 'unchanged'
+                    : String(metaBundle?.dataArchiveCodec || (archiveBuffer ? (detectSyncArchiveCodecMagic(archiveBuffer) || 'unknown') : 'none'));
+                const rawBytesHeader = Number.isFinite(Number(metaBundle?.dataArchiveRawBytes))
+                    ? Number(metaBundle.dataArchiveRawBytes)
+                    : 0;
+                const pullLoad = getSyncLoadSnapshot();
+                const headers = {
+                    'Content-Type': SYNC_FRAME_CONTENT_TYPE,
+                    'Content-Length': String(encoded.frame.length),
+                    'Cache-Control': 'no-store',
+                    'X-Content-Type-Options': 'nosniff',
+                    'X-Frame-Options': 'SAMEORIGIN',
+                    'Referrer-Policy': 'no-referrer',
+                    'X-Sync-Codec': codecHeader,
+                    'X-Sync-Wire-Bytes': String(encoded.frame.length),
+                    'X-Sync-Raw-Bytes': String(rawBytesHeader),
+                    'X-Sync-Archive-Bytes': String(encoded.archiveBytes),
+                    'X-Sync-Meta-Encoding': encoded.metaEncoding,
+                    'X-Sync-Archive-Unchanged': archiveUnchanged ? '1' : '0',
+                    'X-Sync-Load-Level': pullLoad.level,
+                    'X-Sync-Watermark-Pct': String(pullLoad.bandwidth.watermarkPct),
+                    'X-Sync-Recommended-Upload-Bps': String(pullLoad.recommendedUploadBps)
+                };
+                for (const [k, v] of Object.entries(headers)) {
+                    res.setHeader(k, v);
+                }
+                res.writeHead(200);
+                if (!archiveUnchanged && encoded.frame.length > 32 * 1024) {
+                    activeSyncDownloads += 1;
+                    try {
+                        await sendPacedBuffer(res, encoded.frame, {
+                            getRateBps: () => getSyncLoadSnapshot().recommendedDownloadBps,
+                            onBytes: recordGatewayTxBytes
+                        });
+                    } finally {
+                        activeSyncDownloads = Math.max(0, activeSyncDownloads - 1);
+                    }
+                } else {
+                    recordGatewayTxBytes(encoded.frame.length);
+                    res.end(encoded.frame);
+                }
+                return;
+            }
+
+            sendTelemetryJson(req, res, 200, { ok: true, bundle, lease: leasePayload, archiveUnchanged });
+            return;
+        }
+
+        if (pathname === '/api/sync/load' && req.method === 'GET') {
+            sendJson(res, 200, getSyncLoadSnapshot());
+            return;
+        }
+
+        if (pathname === '/api/sync/push-profile' && req.method === 'POST') {
+            const syncPriority = String(req.headers['x-camoufox-sync-priority'] || 'user').trim().toLowerCase();
+            const preLoad = getSyncLoadSnapshot();
+            if (
+                syncPriority === 'background' &&
+                (activeSyncUploads >= maxConcurrentSyncUploads || preLoad.level === 'critical' || preLoad.bandwidth.rxWatermarkPct >= 80)
+            ) {
+                const retryMs = preLoad.recommendedDelayMs || 5000;
+                res.setHeader('Retry-After', String(Math.max(3, Math.ceil(retryMs / 1000))));
+                res.setHeader('X-Sync-Load-Level', preLoad.level);
+                res.setHeader('X-Sync-Watermark-Pct', String(preLoad.bandwidth.watermarkPct));
+                res.setHeader('X-Sync-Recommended-Upload-Bps', String(preLoad.recommendedUploadBps));
+                res.setHeader('X-Sync-Retry-After-Ms', String(retryMs));
+                sendJson(res, 503, {
+                    error: `云服务器带宽水位较高（${preLoad.bandwidth.watermarkPct}%），后台将稍后自动异步上传。`,
+                    code: 'server_busy',
+                    busy: true,
+                    retryAfterMs: retryMs,
+                    load: preLoad
+                });
+                return;
+            }
+
+            const pushStartedAt = Date.now();
+            activeSyncUploads += 1;
+            try {
+            let body;
+            let archiveBuffer = null;
+            let wireBytes = 0;
+
+            if (hasSyncBinaryContentType(req)) {
+                const wireBuf = await readRawBody(req, SYNC_MAX_BODY_BYTES, {
+                    getRateBps: () => getSyncLoadSnapshot().recommendedUploadBps,
+                    onBytes: recordGatewayRxBytes
+                });
+                wireBytes = wireBuf.length;
+                let decoded;
+                try {
+                    decoded = decodeSyncBinaryFrame(wireBuf, {
+                        duplex: telemetryDuplex,
+                        maxArchiveBytes: SYNC_MAX_ARCHIVE_BYTES
+                    });
+                } catch (err) {
+                    if (err?.code === 'ERR_ZSTD_DICT_MISSING') {
+                        sendTelemetryJson(req, res, 428, {
+                            error: 'dict_missing',
+                            dictSha256: err.dictSha256 || null
+                        });
+                        return;
+                    }
+                    sendJson(res, err?.status || 400, { error: err?.message || '无效的二进制同步帧' });
+                    return;
+                }
+                body = decoded.meta;
+                archiveBuffer = decoded.archiveBuffer;
+                // Reject ambiguous dual-archive payload (binary frame + inline base64)
+                if (archiveBuffer && body?.bundle?.dataArchiveBase64) {
+                    sendJson(res, 400, { error: '二进制同步帧不允许同时携带 dataArchiveBase64' });
+                    return;
+                }
+            } else {
+                let parsed;
+                try {
+                    parsed = await readTelemetryRequestBody(req, SYNC_MAX_BODY_BYTES);
+                } catch (err) {
+                    if (err?.status === 428 || err?.code === 'dict_missing') {
+                        sendTelemetryJson(req, res, 428, {
+                            error: 'dict_missing',
+                            dictSha256: err.dictSha256 || null
+                        });
+                        return;
+                    }
+                    throw err;
+                }
+                body = parsed.json;
+                wireBytes = parsed.compressedBytes;
+            }
+
+            const incomingBundle = body?.bundle;
+            if (!incomingBundle || typeof incomingBundle !== 'object' || incomingBundle.format !== 'camoufox-profile-sync-v1') {
+                sendJson(res, 400, { error: '无效的环境同步包格式（需要 camoufox-profile-sync-v1）' });
+                return;
+            }
+            if (archiveBuffer && archiveBuffer.length > SYNC_MAX_ARCHIVE_BYTES) {
+                sendJson(res, 413, { error: `环境同步归档超过 ${Math.round(SYNC_MAX_ARCHIVE_BYTES / (1024 * 1024))} MB 上限` });
+                return;
+            }
+            const incomingProfile = incomingBundle.profile;
+            const profileId = String(incomingProfile?.id || '').trim();
+            const profileName = String(incomingProfile?.name || '').trim();
+            if (!profileId || !profileName) {
+                sendJson(res, 400, { error: '环境同步包缺少有效的 profile.id 或 profile.name' });
+                return;
+            }
+
+            const [allProfiles, allProjects, allProxies] = await Promise.all([
+                callStudioRpc('profiles', {}),
+                callStudioRpc('projects', {}),
+                callStudioRpc('proxies', {})
+            ]);
+            const profileList = Array.isArray(allProfiles) ? allProfiles : [];
+            const projectList = Array.isArray(allProjects) ? allProjects : [];
+            const proxyList = Array.isArray(allProxies) ? allProxies : [];
+            updateProfileCacheFromList(profileList);
+
+            const existing = profileList.find((p) => p && p.id === profileId) || null;
+            let sanitizedBundle = incomingBundle;
+            let targetProjectId = body?.targetProjectId ?? null;
+            let importMode = existing ? 'update' : 'create';
+            const suppliedLeaseToken = String(body?.leaseToken || '').trim();
+            const baseArchiveSha256 = String(body?.baseArchiveSha256 || '').trim().toLowerCase();
+            const forceOverwrite = Boolean(body?.forceOverwrite === true);
+
+            if (existing) {
+                const perms = cloudDb.resolveProfilePerms(user, existing);
+                if (!isAdminUser && !perms.includes('launch')) {
+                    sendJson(res, 403, { error: '无权同步更新此环境（需要「打开/操作浏览器」权限）' });
+                    return;
+                }
+                const activeCloud = streams.getSession(existing.id);
+                if (activeCloud) {
+                    sendJson(res, 409, {
+                        error: `该环境正在云端运行中（${activeCloud.username}），无法覆盖同步，请先关闭云端会话。`,
+                        code: 'cloud_session_active'
+                    });
+                    return;
+                }
+                const activeLocal = getActiveLocalLease(existing.id);
+                if (activeLocal) {
+                    const isSameUser = activeLocal.userId === user.id;
+                    const tokenMatches = Boolean(suppliedLeaseToken && activeLocal.leaseToken === suppliedLeaseToken);
+                    if (!isSameUser && !isAdminUser) {
+                        sendJson(res, 409, {
+                            error: `该环境当前正由 ${activeLocal.username} 本地占用，拒绝冲突覆盖。`,
+                            code: 'local_lease_conflict'
+                        });
+                        return;
+                    }
+                    if (suppliedLeaseToken && !tokenMatches && !(isAdminUser && forceOverwrite)) {
+                        sendJson(res, 409, {
+                            error: '该环境的本地占用令牌已变更或被另一台设备接管，拒绝旧会话覆盖最新数据。',
+                            code: 'local_lease_mismatch'
+                        });
+                        return;
+                    }
+                }
+                const latestServerRev = profileSyncRevisions.get(existing.id) || null;
+                const latestMatchesBase = !latestServerRev
+                    ? true
+                    : (typeof latestServerRev === 'string'
+                        ? latestServerRev === baseArchiveSha256
+                        : Boolean(
+                            (latestServerRev.contentDigest && latestServerRev.contentDigest === baseArchiveSha256) ||
+                            (latestServerRev.archiveSha256 && latestServerRev.archiveSha256 === baseArchiveSha256)
+                        ));
+                const latestDisplaySha = typeof latestServerRev === 'string'
+                    ? latestServerRev
+                    : (latestServerRev?.contentDigest || latestServerRev?.archiveSha256 || '');
+                if (
+                    baseArchiveSha256 &&
+                    /^[0-9a-f]{64}$/.test(baseArchiveSha256) &&
+                    latestDisplaySha &&
+                    !latestMatchesBase &&
+                    !forceOverwrite
+                ) {
+                    sendJson(res, 409, {
+                        error: '云端环境在你拉取之后已被更新，为防止旧快照覆盖新数据，已拒绝覆盖（请先刷新/拉取或确认强制覆盖）。',
+                        code: 'sync_version_conflict',
+                        latestArchiveSha256: latestDisplaySha
+                    });
+                    return;
+                }
+
+                const isDataOnlySync = body?.dataOnly === true;
+                targetProjectId = existing.project_id ?? null;
+                const existingProj = existing.project_id
+                    ? projectList.find((proj) => proj && proj.id === existing.project_id) || null
+                    : null;
+                const existingProxy = existing.proxy_id
+                    ? proxyList.find((px) => px && px.id === existing.proxy_id) || null
+                    : null;
+
+                if (isDataOnlySync) {
+                    // Local browser close auto-sync: preserve ALL server-authoritative profile/proxy/project metadata
+                    // so editing a proxy or name in Cloud Console while a local browser is open can NEVER be reverted!
+                    sanitizedBundle = {
+                        ...incomingBundle,
+                        profile: {
+                            ...existing,
+                            allow_no_proxy: false
+                        },
+                        project: existingProj ? { id: existingProj.id, name: existingProj.name } : null,
+                        proxy: existingProxy
+                    };
+                } else if (!isAdminUser) {
+                    const canEditProfile = perms.includes('edit_profile');
+                    const canEditFp = perms.includes('edit_fingerprint');
+                    const canEditProxy = perms.includes('edit_proxy');
+                    const canRevealAndEdit = canEditProfile && perms.includes('reveal_secrets');
+
+                    let resolvedProxy = existingProxy;
+                    if (canEditProxy && incomingBundle.proxy?.id) {
+                        const matchedProxy = proxyList.find((px) => px && px.id === incomingBundle.proxy.id) || null;
+                        if (matchedProxy && (!disableDirectEgress || String(matchedProxy.kind || '').toLowerCase() !== 'wireguard')) {
+                            resolvedProxy = matchedProxy;
+                        }
+                    }
+
+                    const mergedProfile = {
+                        ...incomingProfile,
+                        id: existing.id,
+                        project_id: existing.project_id ?? null,
+                        serial_number: existing.serial_number ?? incomingProfile.serial_number ?? null,
+                        allow_no_proxy: false,
+                        name: canEditProfile && incomingProfile.name ? incomingProfile.name : existing.name,
+                        notes: canEditProfile && incomingProfile.notes !== undefined ? incomingProfile.notes : (existing.notes ?? ''),
+                        status: canEditProfile && incomingProfile.status !== undefined ? incomingProfile.status : (existing.status ?? ''),
+                        tags: canEditProfile && Array.isArray(incomingProfile.tags) ? incomingProfile.tags : (existing.tags ?? []),
+                        account_email: canEditProfile && incomingProfile.account_email !== undefined
+                            ? incomingProfile.account_email
+                            : (existing.account_email ?? ''),
+                        account_password: canRevealAndEdit && incomingProfile.account_password
+                            ? incomingProfile.account_password
+                            : (existing.account_password ?? ''),
+                        account_totp: canRevealAndEdit && incomingProfile.account_totp
+                            ? incomingProfile.account_totp
+                            : (existing.account_totp ?? ''),
+                        persona_id: canEditFp && incomingProfile.persona_id !== undefined
+                            ? incomingProfile.persona_id
+                            : (existing.persona_id ?? null),
+                        overrides: canEditFp && incomingProfile.overrides !== undefined
+                            ? incomingProfile.overrides
+                            : (existing.overrides ?? {}),
+                        fp_seed: canEditFp && incomingProfile.fp_seed !== undefined
+                            ? incomingProfile.fp_seed
+                            : existing.fp_seed,
+                        timezone: canEditFp && incomingProfile.timezone !== undefined
+                            ? incomingProfile.timezone
+                            : (existing.timezone ?? null),
+                        languages: canEditFp && incomingProfile.languages !== undefined
+                            ? incomingProfile.languages
+                            : (existing.languages ?? null),
+                        start_urls: canEditFp && Array.isArray(incomingProfile.start_urls)
+                            ? incomingProfile.start_urls
+                            : (existing.start_urls ?? []),
+                        blocklists: canEditFp && Array.isArray(incomingProfile.blocklists)
+                            ? incomingProfile.blocklists
+                            : (existing.blocklists ?? []),
+                        network: canEditFp && incomingProfile.network !== undefined
+                            ? incomingProfile.network
+                            : (existing.network ?? null)
+                    };
+                    sanitizedBundle = {
+                        ...incomingBundle,
+                        profile: mergedProfile,
+                        project: existingProj ? { id: existingProj.id, name: existingProj.name } : null,
+                        proxy: resolvedProxy
+                    };
+                } else {
+                    sanitizedBundle = {
+                        ...incomingBundle,
+                        profile: {
+                            ...incomingProfile,
+                            allow_no_proxy: false
+                        }
+                    };
+                }
+            } else {
+                const projId = targetProjectId || incomingProfile.project_id || null;
+                if (!isAdminUser && !cloudDb.hasProjectPerm(user, projId, 'create_profile')) {
+                    sendJson(res, 403, { error: '无权在该分组下同步创建新环境（需要「新建环境」权限）' });
+                    return;
+                }
+                const matchedProj = projId ? projectList.find((proj) => proj && proj.id === projId) || null : null;
+                if (!isAdminUser && projId && !matchedProj) {
+                    sendJson(res, 404, { error: '目标分组不存在或已被删除' });
+                    return;
+                }
+
+                let resolvedCreateProxy = incomingBundle.proxy || null;
+                if (!isAdminUser) {
+                    const reqProxyId = String(incomingBundle.proxy?.id || incomingProfile.proxy_id || '').trim();
+                    const matchedProxy = reqProxyId ? proxyList.find((px) => px && px.id === reqProxyId) || null : null;
+                    if (disableDirectEgress && !matchedProxy) {
+                        sendJson(res, 400, { error: '请先在云端代理池添加并选择已有有效代理后再同步创建环境。' });
+                        return;
+                    }
+                    if (disableDirectEgress && matchedProxy && String(matchedProxy.kind || '').toLowerCase() === 'wireguard') {
+                        sendJson(res, 400, { error: '无直通模式下不允许同步 wireguard 代理类型。' });
+                        return;
+                    }
+                    resolvedCreateProxy = matchedProxy;
+                } else {
+                    if (disableDirectEgress && !incomingBundle.proxy) {
+                        sendJson(res, 400, { error: '服务器已禁用直连出口，新环境必须绑定有效代理后才能同步到云端。' });
+                        return;
+                    }
+                    if (disableDirectEgress && String(incomingBundle.proxy?.kind || '').toLowerCase() === 'wireguard') {
+                        sendJson(res, 400, { error: '无直通模式下不允许同步 wireguard 代理类型。' });
+                        return;
+                    }
+                }
+
+                const canRevealOnCreate = isAdminUser || cloudDb.hasProjectPerm(user, projId, 'reveal_secrets');
+                targetProjectId = projId;
+                sanitizedBundle = {
+                    ...incomingBundle,
+                    profile: {
+                        ...incomingProfile,
+                        project_id: projId,
+                        allow_no_proxy: false,
+                        ...(canRevealOnCreate ? {} : { account_password: '', account_totp: '' })
+                    },
+                    project: matchedProj ? { id: matchedProj.id, name: matchedProj.name } : (isAdminUser ? incomingBundle.project : null),
+                    proxy: resolvedCreateProxy
+                };
+            }
+
+            const preCommitSession = cloudDb.verifySessionToken(token);
+            if (!preCommitSession) {
+                sendJson(res, 401, { error: '同步提交前登录会话已失效，请重新登录。' });
+                return;
+            }
+            if (!isAdminUser) {
+                const stillAllowed = existing
+                    ? cloudDb.hasProfilePerm(preCommitSession.user, existing, 'launch')
+                    : cloudDb.hasProjectPerm(preCommitSession.user, targetProjectId, 'create_profile');
+                if (!stillAllowed) {
+                    sendJson(res, 403, { error: '同步提交前权限已被收回' });
+                    return;
+                }
+            }
+
+            const bundleForRpc = archiveBuffer && !sanitizedBundle.dataArchiveBase64
+                ? { ...sanitizedBundle, dataArchiveBase64: archiveBuffer.toString('base64') }
+                : sanitizedBundle;
+
+            const isDataOnlySync = Boolean(existing && body?.dataOnly === true);
+            const result = await callStudioRpc(
+                'import_profile_sync_bundle',
+                {
+                    bundle: bundleForRpc,
+                    mode: importMode,
+                    targetProjectId,
+                    allowCreateProject: isAdminUser && !isDataOnlySync,
+                    allowCreateProxy: isAdminUser && !isDataOnlySync,
+                    dataOnly: isDataOnlySync
+                },
+                { timeoutMs: SYNC_RPC_TIMEOUT_MS }
+            );
+            invalidateProfileCache();
+            const resolvedProfileId = result?.profileId || profileId;
+            const nextContentDigest = String(sanitizedBundle?.dataContentDigest || '').trim().toLowerCase();
+            const nextArchiveSha = String(sanitizedBundle?.dataArchiveSha256 || '').trim().toLowerCase();
+            if (nextContentDigest || nextArchiveSha) {
+                profileSyncRevisions.set(resolvedProfileId, {
+                    contentDigest: nextContentDigest,
+                    archiveSha256: nextArchiveSha
+                });
+            }
+            if (body?.releaseLease !== false) {
+                if (isAdminUser && !suppliedLeaseToken) {
+                    releaseLocalLease(resolvedProfileId);
+                } else {
+                    releaseLocalLease(resolvedProfileId, { leaseToken: suppliedLeaseToken });
+                }
+            }
+
+            const resolvedProfileName = result?.profileName || sanitizedBundle.profile?.name || profileName;
+            const dataBytes = Number.isFinite(Number(result?.dataBytes))
+                ? Number(result.dataBytes)
+                : (Number.isFinite(Number(sanitizedBundle?.dataArchiveBytes))
+                    ? Number(sanitizedBundle.dataArchiveBytes)
+                    : (archiveBuffer ? archiveBuffer.length : 0));
+            const rawBytes = Number.isFinite(Number(result?.rawBytes)) && Number(result.rawBytes) > 0
+                ? Number(result.rawBytes)
+                : (Number.isFinite(Number(sanitizedBundle?.dataArchiveRawBytes)) ? Number(sanitizedBundle.dataArchiveRawBytes) : 0);
+            const codec = result?.codec
+                || sanitizedBundle?.dataArchiveCodec
+                || (archiveBuffer ? detectSyncArchiveCodecMagic(archiveBuffer) : null);
+
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'sync.user_push_profile',
+                target: resolvedProfileId,
+                detail: {
+                    profileId: resolvedProfileId,
+                    profileName: resolvedProfileName,
+                    action: result?.action || 'updated',
+                    codec,
+                    rawBytes,
+                    dataBytes,
+                    wireBytes
+                }
+            });
+            recordSyncUploadMetrics(Date.now() - pushStartedAt, wireBytes || dataBytes);
+            const postLoad = getSyncLoadSnapshot();
+            res.setHeader('X-Sync-Load-Level', postLoad.level);
+            res.setHeader('X-Sync-Watermark-Pct', String(postLoad.bandwidth.watermarkPct));
+            res.setHeader('X-Sync-Recommended-Upload-Bps', String(postLoad.recommendedUploadBps));
+            res.setHeader('X-Sync-Retry-After-Ms', String(postLoad.recommendedDelayMs || 0));
+            sendTelemetryJson(req, res, 200, {
+                ...(result && typeof result === 'object' ? result : {}),
+                ok: true,
+                codec,
+                rawBytes,
+                dataBytes,
+                wireBytes,
+                dataArchiveSha256: sanitizedBundle?.dataArchiveSha256 || null,
+                load: postLoad
+            });
+            return;
+            } finally {
+                activeSyncUploads = Math.max(0, activeSyncUploads - 1);
+            }
+        }
+
+        const leaseHeartbeatMatch = pathname.match(/^\/api\/sync\/lease\/([^/]+)\/heartbeat$/);
+        if (leaseHeartbeatMatch && req.method === 'POST') {
+            const profileId = decodeURIComponent(leaseHeartbeatMatch[1]);
+            let body;
+            try {
+                body = await readJsonBody(req);
+            } catch (err) {
+                sendJson(res, err?.status || 400, { error: err?.message || '无效的 JSON 请求体' });
+                return;
+            }
+            const allProfiles = await callStudioRpc('profiles', {});
+            const target = (Array.isArray(allProfiles) ? allProfiles : []).find((p) => p && p.id === profileId);
+            if (!target) {
+                sendJson(res, 404, { error: '环境不存在' });
+                return;
+            }
+            if (!isAdminUser && !cloudDb.hasProfilePerm(user, target, 'launch')) {
+                sendJson(res, 403, { error: '无权续期此环境的本地占用' });
+                return;
+            }
+            if (streams.getSession(profileId)) {
+                sendJson(res, 409, { error: '该环境已在云端运行中，本地占用已失效', code: 'cloud_session_active' });
+                return;
+            }
+            const current = getActiveLocalLease(profileId);
+            const suppliedToken = String(body?.leaseToken || '').trim();
+            if (!current) {
+                sendJson(res, 409, { error: '本地占用已过期或已释放，请重新同步', code: 'lease_expired' });
+                return;
+            }
+            if (current.userId !== user.id && !isAdminUser) {
+                sendJson(res, 409, { error: '当前本地占用属于其他用户', code: 'local_lease_conflict' });
+                return;
+            }
+            if (suppliedToken && current.leaseToken !== suppliedToken && !isAdminUser) {
+                sendJson(res, 409, { error: '本地占用已被另一台设备接管', code: 'local_lease_mismatch' });
+                return;
+            }
+            const lease = acquireLocalLease(profileId, user, {
+                machineName: body?.machineName || current.machineName || '',
+                leaseToken: current.leaseToken,
+                baseArchiveSha256: current.baseArchiveSha256
+            });
+            sendJson(res, 200, { ok: true, lease: publicLeaseView(lease, { includeToken: true }) });
+            return;
+        }
+
+        const leaseReleaseMatch = pathname.match(/^\/api\/sync\/lease\/([^/]+)\/release$/);
+        if (leaseReleaseMatch && req.method === 'POST') {
+            const profileId = decodeURIComponent(leaseReleaseMatch[1]);
+            const body = await readJsonBody(req).catch(() => ({}));
+            const current = getActiveLocalLease(profileId);
+            const suppliedToken = String(body?.leaseToken || '').trim();
+            if (current && current.userId !== user.id && !isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员或当前占用者可释放本地运行占用' });
+                return;
+            }
+            if (current && suppliedToken && current.leaseToken !== suppliedToken && !isAdminUser) {
+                sendJson(res, 409, { error: '本地占用令牌不匹配，拒绝释放他人设备占用', code: 'local_lease_mismatch' });
+                return;
+            }
+            const released = releaseLocalLease(profileId, { leaseToken: isAdminUser ? '' : suppliedToken });
+            if (released) {
+                cloudDb.appendAudit({
+                    userId: user.id,
+                    username: user.username,
+                    ip,
+                    action: 'sync.lease_release',
+                    target: profileId,
+                    detail: { previousUser: current?.username || null }
+                });
+            }
+            sendJson(res, 200, { ok: true, released });
+            return;
+        }
+
+        // ---- Admin: Bidirectional Profile Sync (Local <-> Cloud) ----
+        if (pathname === '/api/admin/sync/profiles' && req.method === 'GET') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可访问环境同步列表' });
+                return;
+            }
+            const [allProfiles, allProjects, allProxies] = await Promise.all([
+                callStudioRpc('profiles', {}),
+                callStudioRpc('projects', {}),
+                callStudioRpc('proxies', {})
+            ]);
+            const profileList = Array.isArray(allProfiles) ? allProfiles : [];
+            const projectList = Array.isArray(allProjects) ? allProjects : [];
+            const proxyList = Array.isArray(allProxies) ? allProxies : [];
+            updateProfileCacheFromList(profileList);
+
+            const projectById = new Map();
+            for (const proj of projectList) {
+                if (proj && proj.id) projectById.set(proj.id, proj);
+            }
+            const proxyById = new Map();
+            for (const px of proxyList) {
+                if (px && px.id) proxyById.set(px.id, px);
+            }
+
+            const profiles = profileList.map((p) => {
+                const proj = p?.project_id ? projectById.get(p.project_id) : null;
+                const px = (p?.proxy_id ? proxyById.get(p.proxy_id) : null)
+                    || (p?.proxy && typeof p.proxy === 'object' ? p.proxy : null);
+                return {
+                    id: p.id,
+                    name: p.name ?? '',
+                    project_id: p.project_id ?? null,
+                    project_name: p.project_name ?? proj?.name ?? null,
+                    proxy_id: p.proxy_id ?? null,
+                    proxy_label: formatSyncProxyLabel(px),
+                    status: p.status ? String(p.status) : null,
+                    tags: Array.isArray(p.tags) ? p.tags : [],
+                    notes: p.notes ? String(p.notes) : null,
+                    updated_at: p.updated_at ?? p.last_opened_at ?? null,
+                    running: Boolean(p.running || streams.getSession(p.id)),
+                    account_email: p.account_email ? String(p.account_email) : null
+                };
+            });
+
+            const projects = projectList.map((proj) => ({
+                id: proj.id,
+                name: proj.name ?? '',
+                ...(typeof proj.profile_count === 'number' ? { profile_count: proj.profile_count } : {})
+            }));
+
+            const proxies = proxyList.map((px) => ({
+                id: px.id,
+                name: px.name ?? null,
+                kind: px.kind ?? null,
+                host: px.host ?? null,
+                port: px.port ?? null,
+                label: formatSyncProxyLabel(px) || px.name || px.id
+            }));
+
+            sendTelemetryJson(req, res, 200, { ok: true, profiles, projects, proxies });
+            return;
+        }
+
+        if (pathname === '/api/admin/sync/push-profile' && req.method === 'POST') {
+            if (!isAdminUser) {
+                req.resume();
+                sendJson(res, 403, { error: '仅管理员可执行环境推送同步' });
+                return;
+            }
+            let body;
+            let archiveBuffer = null;
+            let wireBytes = 0;
+
+            if (hasSyncBinaryContentType(req)) {
+                const wireBuf = await readRawBody(req, SYNC_MAX_BODY_BYTES);
+                wireBytes = wireBuf.length;
+                let decoded;
+                try {
+                    decoded = decodeSyncBinaryFrame(wireBuf, {
+                        duplex: telemetryDuplex,
+                        maxArchiveBytes: SYNC_MAX_ARCHIVE_BYTES
+                    });
+                } catch (err) {
+                    if (err?.code === 'ERR_ZSTD_DICT_MISSING') {
+                        sendTelemetryJson(req, res, 428, {
+                            error: 'dict_missing',
+                            dictSha256: err.dictSha256 || null
+                        });
+                        return;
+                    }
+                    sendJson(res, err?.status || 400, { error: err?.message || '无效的二进制同步帧' });
+                    return;
+                }
+                body = decoded.meta;
+                archiveBuffer = decoded.archiveBuffer;
+                if (archiveBuffer && body?.bundle?.dataArchiveBase64) {
+                    sendJson(res, 400, { error: '二进制同步帧不允许同时携带 dataArchiveBase64' });
+                    return;
+                }
+            } else {
+                let parsed;
+                try {
+                    parsed = await readTelemetryRequestBody(req, SYNC_MAX_BODY_BYTES);
+                } catch (err) {
+                    if (err?.status === 428 || err?.code === 'dict_missing') {
+                        sendTelemetryJson(req, res, 428, {
+                            error: 'dict_missing',
+                            dictSha256: err.dictSha256 || null
+                        });
+                        return;
+                    }
+                    throw err;
+                }
+                body = parsed.json;
+                wireBytes = parsed.compressedBytes;
+            }
+
+            const bundle = body?.bundle;
+            if (!bundle || typeof bundle !== 'object' || bundle.format !== 'camoufox-profile-sync-v1') {
+                sendJson(res, 400, { error: '无效的环境同步包格式（需要 camoufox-profile-sync-v1）' });
+                return;
+            }
+            const profileName = String(bundle?.profile?.name || '').trim();
+            if (!profileName) {
+                sendJson(res, 400, { error: '环境同步包缺少有效的 profile.name' });
+                return;
+            }
+            const mode = body?.mode ? String(body.mode).trim() : 'upsert';
+            if (mode !== 'upsert' && mode !== 'clone') {
+                sendJson(res, 400, { error: '无效的同步模式（仅支持 upsert 或 clone）' });
+                return;
+            }
+            const targetProjectId = body?.targetProjectId ?? null;
+            const bundleForRpc = archiveBuffer && !bundle.dataArchiveBase64
+                ? { ...bundle, dataArchiveBase64: archiveBuffer.toString('base64') }
+                : bundle;
+
+            const result = await callStudioRpc(
+                'import_profile_sync_bundle',
+                { bundle: bundleForRpc, mode, targetProjectId },
+                { timeoutMs: SYNC_RPC_TIMEOUT_MS }
+            );
+            invalidateProfileCache();
+            const resolvedProfileId = result?.profileId || bundle?.profile?.id || null;
+            const resolvedProfileName = result?.profileName || profileName;
+            const dataBytes = Number.isFinite(Number(result?.dataBytes))
+                ? Number(result.dataBytes)
+                : (Number.isFinite(Number(bundle?.dataArchiveBytes))
+                    ? Number(bundle.dataArchiveBytes)
+                    : (archiveBuffer ? archiveBuffer.length : 0));
+            const rawBytes = Number.isFinite(Number(result?.rawBytes)) && Number(result.rawBytes) > 0
+                ? Number(result.rawBytes)
+                : (Number.isFinite(Number(bundle?.dataArchiveRawBytes)) ? Number(bundle.dataArchiveRawBytes) : 0);
+            const codec = result?.codec
+                || bundle?.dataArchiveCodec
+                || (archiveBuffer ? detectSyncArchiveCodecMagic(archiveBuffer) : null);
+
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'sync.push_profile',
+                target: resolvedProfileId,
+                detail: {
+                    profileId: resolvedProfileId,
+                    profileName: resolvedProfileName,
+                    mode,
+                    dataBytes
+                }
+            });
+            sendTelemetryJson(req, res, 200, {
+                ...(result && typeof result === 'object' ? result : {}),
+                ok: true,
+                codec,
+                rawBytes,
+                dataBytes,
+                wireBytes
+            });
+            return;
+        }
+
+        if (pathname === '/api/admin/sync/pull-profile' && req.method === 'POST') {
+            if (!isAdminUser) {
+                req.resume();
+                sendJson(res, 403, { error: '仅管理员可执行环境拉取同步' });
+                return;
+            }
+            let body;
+            try {
+                const parsed = await readTelemetryRequestBody(req);
+                body = parsed.json;
+            } catch (err) {
+                if (err?.status === 428 || err?.code === 'dict_missing') {
+                    sendTelemetryJson(req, res, 428, {
+                        error: 'dict_missing',
+                        dictSha256: err.dictSha256 || null
+                    });
+                    return;
+                }
+                throw err;
+            }
+            const profileId = String(body?.profileId || '').trim();
+            if (!profileId) {
+                sendJson(res, 400, { error: '请提供有效的 profileId' });
+                return;
+            }
+            const rpcResult = await callStudioRpc(
+                'export_profile_sync_bundle',
+                { profileId },
+                { timeoutMs: SYNC_RPC_TIMEOUT_MS }
+            );
+            const bundle = (
+                rpcResult &&
+                typeof rpcResult === 'object' &&
+                rpcResult.bundle &&
+                typeof rpcResult.bundle === 'object' &&
+                !rpcResult.format
+            )
+                ? rpcResult.bundle
+                : rpcResult;
+            const resolvedProfileId = bundle?.profile?.id || profileId;
+            const profileName = bundle?.profile?.name || null;
+            const dataBytes = Number.isFinite(Number(bundle?.dataArchiveBytes))
+                ? Number(bundle.dataArchiveBytes)
+                : 0;
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'sync.pull_profile',
+                target: resolvedProfileId,
+                detail: {
+                    profileId: resolvedProfileId,
+                    profileName,
+                    dataBytes
+                }
+            });
+
+            const acceptHeader = String(req.headers.accept || '').toLowerCase();
+            const acceptsSyncBinary = acceptHeader
+                .split(',')
+                .some((part) => part.split(';')[0].trim() === SYNC_FRAME_CONTENT_TYPE);
+
+            if (acceptsSyncBinary) {
+                const archiveBuffer = (typeof bundle?.dataArchiveBase64 === 'string' && bundle.dataArchiveBase64.length > 0)
+                    ? Buffer.from(bundle.dataArchiveBase64, 'base64')
+                    : null;
+                const metaBundle = bundle && typeof bundle === 'object'
+                    ? { ...bundle, dataArchiveBase64: null }
+                    : bundle;
+
+                const acceptDictSha = String(req.headers['x-zstd-accept-dict-sha256'] || '').trim().toLowerCase();
+                const canUseServerDict = Boolean(acceptDictSha && telemetryDuplex.getDict(acceptDictSha));
+                const encoded = encodeSyncBinaryFrame({
+                    meta: { ok: true, bundle: metaBundle },
+                    archiveBuffer,
+                    duplex: telemetryDuplex,
+                    preferredDictSha256: canUseServerDict ? acceptDictSha : null,
+                    allowDict: canUseServerDict,
+                    feedToTrainer: false
+                });
+
+                const codecHeader = String(
+                    metaBundle?.dataArchiveCodec
+                    || (archiveBuffer ? (detectSyncArchiveCodecMagic(archiveBuffer) || 'unknown') : 'none')
+                );
+                const rawBytesHeader = Number.isFinite(Number(metaBundle?.dataArchiveRawBytes))
+                    ? Number(metaBundle.dataArchiveRawBytes)
+                    : 0;
+                const headers = {
+                    'Content-Type': SYNC_FRAME_CONTENT_TYPE,
+                    'Content-Length': String(encoded.frame.length),
+                    'Cache-Control': 'no-store',
+                    'X-Content-Type-Options': 'nosniff',
+                    'X-Frame-Options': 'SAMEORIGIN',
+                    'Referrer-Policy': 'no-referrer',
+                    'X-Sync-Codec': codecHeader,
+                    'X-Sync-Wire-Bytes': String(encoded.frame.length),
+                    'X-Sync-Raw-Bytes': String(rawBytesHeader),
+                    'X-Sync-Archive-Bytes': String(encoded.archiveBytes),
+                    'X-Sync-Meta-Encoding': encoded.metaEncoding
+                };
+                const serverTxDict = telemetryDuplex.getTxDict();
+                if (serverTxDict) {
+                    headers['X-Zstd-Server-Dict-Sha256'] = serverTxDict.sha256;
+                    headers['X-Zstd-Server-Dict-Gen'] = String(serverTxDict.gen);
+                }
+                for (const [k, v] of Object.entries(headers)) {
+                    res.setHeader(k, v);
+                }
+                res.writeHead(200);
+                res.end(encoded.frame);
+                return;
+            }
+
+            sendTelemetryJson(req, res, 200, { ok: true, bundle });
             return;
         }
 
@@ -1578,12 +3840,16 @@ export function createCloudGateway({
 
         if (pathname === '/api/admin/releases/publish' && req.method === 'POST') {
             if (!isAdminUser) {
+                req.resume();
                 sendJson(res, 403, { error: '仅管理员可发布客户端安装包' });
                 return;
             }
             const version = String(reqUrl.searchParams.get('version') || req.headers['x-release-version'] || '').trim();
+            const edition = String(reqUrl.searchParams.get('edition') || req.headers['x-release-edition'] || '').trim();
             const platform = String(reqUrl.searchParams.get('platform') || req.headers['x-release-platform'] || 'universal').trim();
             const filename = String(reqUrl.searchParams.get('filename') || req.headers['x-release-filename'] || '').trim();
+            const kind = String(reqUrl.searchParams.get('kind') || req.headers['x-release-kind'] || '').trim();
+            const expectedSha256 = String(reqUrl.searchParams.get('sha256') || req.headers['x-release-sha256'] || '').trim().toLowerCase();
             let notes = String(reqUrl.searchParams.get('notes') || '').trim();
             if (!notes && req.headers['x-release-notes']) {
                 try {
@@ -1592,12 +3858,22 @@ export function createCloudGateway({
                     notes = String(req.headers['x-release-notes']);
                 }
             }
-            const buffer = await readRawBody(req, DEFAULT_MAX_CLIENT_ASSET_BYTES);
-            const result = updater.publishClientRelease({
+            const releasesUploadDir = path.join(effectiveDataDir, 'releases');
+            const streamed = await streamRequestToTempFile(req, DEFAULT_MAX_CLIENT_ASSET_BYTES, releasesUploadDir);
+            if (expectedSha256 && expectedSha256 !== streamed.sha256) {
+                try { fs.rmSync(streamed.filePath, { force: true }); } catch {}
+                sendJson(res, 400, { error: '发布包 SHA-256 校验失败' });
+                return;
+            }
+            const result = updater.publishClientReleaseFromFile({
                 version,
+                edition,
                 platform,
                 filename,
-                buffer,
+                kind,
+                filePath: streamed.filePath,
+                size: streamed.size,
+                sha256: streamed.sha256,
                 notes,
                 actor: user.username || user.id
             });
@@ -1606,48 +3882,10 @@ export function createCloudGateway({
                 username: user.username,
                 ip,
                 action: 'releases.publish',
-                target: `${version}:${platform}:${filename}`,
-                detail: { size: buffer.length, sha256: result.asset?.sha256 }
+                target: `${edition || 'default'}:${version}:${platform}:${filename}`,
+                detail: { size: streamed.size, sha256: result.asset?.sha256, kind: result.asset?.kind }
             });
             sendJson(res, 200, result);
-            return;
-        }
-
-        // ---- Authenticated Client Release Check & Download ----
-        if (pathname === '/api/releases/latest' && req.method === 'GET') {
-            sendJson(res, 200, {
-                ok: true,
-                release: updater.getLatestClientRelease()
-            });
-            return;
-        }
-
-        const releaseDlMatch = pathname.match(/^\/api\/releases\/download\/([^/]+)$/);
-        if (releaseDlMatch && (req.method === 'GET' || req.method === 'HEAD')) {
-            const filename = decodeURIComponent(releaseDlMatch[1]);
-            const asset = updater.resolveReleaseAsset(filename);
-            if (!asset) {
-                sendJson(res, 404, { error: '未找到指定的发布文件' });
-                return;
-            }
-            res.writeHead(200, {
-                'Content-Type': 'application/octet-stream',
-                'Content-Length': String(asset.size),
-                'Content-Disposition': `attachment; filename="${asset.filename.replace(/["\\]/g, '_')}"`,
-                'Cache-Control': 'no-store',
-                'X-Content-Type-Options': 'nosniff',
-                'Referrer-Policy': 'no-referrer'
-            });
-            if (req.method === 'HEAD') {
-                res.end();
-                return;
-            }
-            const stream = fs.createReadStream(asset.filePath);
-            pipeline(stream, res, (err) => {
-                if (err && !res.destroyed) {
-                    try { res.destroy(); } catch {}
-                }
-            });
             return;
         }
 
@@ -1675,6 +3913,15 @@ export function createCloudGateway({
             serveStaticFile(req, res, PUBLIC_DIR, targetFile);
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
+            if (status === 428 && err?.code === 'dict_missing') {
+                sendJson(res, 428, {
+                    ok: false,
+                    error: 'dict_missing',
+                    code: 'dict_missing',
+                    dictSha256: err.dictSha256 || null
+                });
+                return;
+            }
             sendJson(res, status, { error: err?.message || 'Internal Server Error', code: err?.code || null });
         }
     };
@@ -1863,6 +4110,7 @@ export function createCloudGateway({
         cloudDb,
         streams,
         updater,
+        telemetryDuplex,
         boot,
         close
     };

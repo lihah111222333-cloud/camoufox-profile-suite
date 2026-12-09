@@ -15,7 +15,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 import {
@@ -51,12 +51,93 @@ function readLinkManifest() {
     }
 }
 
+function collectDarwinBinaryDiagnostics(execBinPath, pluginsDirPath = null, extraPaths = []) {
+    if (process.platform !== 'darwin') return '';
+    const lines = [];
+    const runQuick = (cmd, args) => {
+        try {
+            const res = spawnSync(cmd, args, {
+                stdio: ['ignore', 'pipe', 'pipe'],
+                encoding: 'utf8',
+                timeout: 1500
+            });
+            const out = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+            return { status: res.status, out };
+        } catch (err) {
+            return { status: -1, out: err?.message || String(err) };
+        }
+    };
+
+    try {
+        const inspectPaths = Array.from(new Set(
+            [
+                execBinPath,
+                execBinPath ? path.dirname(execBinPath) : null,
+                execBinPath ? path.dirname(path.dirname(execBinPath)) : null,
+                pluginsDirPath,
+                ...extraPaths
+            ].filter((p) => typeof p === 'string' && p.length > 0 && fs.existsSync(p))
+        ));
+        if (inspectPaths.length > 0) {
+            const lsRes = runQuick('/bin/ls', ['-ldO@', ...inspectPaths]);
+            if (lsRes.out) lines.push(`[ls -ldO@]\n${lsRes.out.slice(0, 800)}`);
+        }
+        if (execBinPath && fs.existsSync(execBinPath)) {
+            const xattrRes = runQuick('/usr/bin/xattr', ['-l', execBinPath]);
+            if (xattrRes.out) lines.push(`[xattr -l]\n${xattrRes.out.slice(0, 400)}`);
+            const csRes = runQuick('/usr/bin/codesign', ['-dv', '--verbose=2', execBinPath]);
+            if (csRes.out) lines.push(`[codesign status=${csRes.status}]\n${csRes.out.slice(0, 600)}`);
+        }
+        if (pluginsDirPath && fs.existsSync(pluginsDirPath)) {
+            const plugRes = runQuick('/bin/ls', ['-la', pluginsDirPath]);
+            if (plugRes.out) lines.push(`[plugins]\n${plugRes.out.slice(0, 500)}`);
+        }
+    } catch {
+        // diagnostics are strictly best-effort
+    }
+    return lines.length > 0 ? `[darwin-diag]\n${lines.join('\n')}`.slice(0, 2048) : '';
+}
+
+function stripDarwinQuarantineAndAcl(targetPath) {
+    if (process.platform !== 'darwin' || !targetPath) return;
+    try {
+        execFileSync('/usr/bin/xattr', ['-d', 'com.apple.quarantine', targetPath], { stdio: 'ignore' });
+    } catch {
+        // not quarantined or xattr unavailable
+    }
+    try {
+        execFileSync('/bin/chmod', ['-N', targetPath], { stdio: 'ignore' });
+    } catch {
+        // no extended ACL
+    }
+}
+
+function resolveDarwinTrustedBaseDir() {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 'user';
+    const candidates = [
+        path.join('/private/tmp', `camoufox-netd-${uid}`),
+        path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio')
+    ];
+    for (const candidate of candidates) {
+        try {
+            ensurePrivateDirectory(candidate, { requireOwner: true });
+            stripDarwinQuarantineAndAcl(candidate);
+            return candidate;
+        } catch (err) {
+            console.warn(`[netd-bridge] resolveDarwinTrustedBaseDir candidate ${candidate} failed: ${err?.message || err}`);
+        }
+    }
+    return path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio');
+}
+
 /**
- * Mirror vendored `netd` + `nexus-doh` + plugins into a private user-owned 0700 directory on the internal disk
- * (`~/Library/Caches/CamoufoxStudio/netd/`) so netd's strict ancestor-permission check passes
- * even when Camoufox Studio is launched from `/Applications/Camoufox Studio.app` (where `/Applications` is group-writable).
+ * Mirror vendored `netd` + `nexus-doh` + plugins into a private user-owned 0700 directory under
+ * `/private/tmp/camoufox-netd-<uid>/netd/` (fallback `~/Library/Caches/CamoufoxStudio/netd/`)
+ * so netd's strict `trusted_path.h` ancestor-permission & macOS extended-ACL checks ALWAYS pass —
+ * even when Camoufox Studio is launched from `/Applications/Camoufox Studio.app` (group-writable `/Applications`
+ * + space in path) or on Macs whose `~` / `~/Library/Caches` carries MDM/Finder ACLs or quarantine xattrs.
  */
-function resolveExecutableNetdPaths() {
+function resolveExecutableNetdPaths({ forceRefresh = false, resignAdhoc = false } = {}) {
     if (process.platform !== 'darwin' || !fs.existsSync(NETD_BIN)) {
         return {
             bin: NETD_BIN,
@@ -65,34 +146,49 @@ function resolveExecutableNetdPaths() {
         };
     }
     try {
-        const base = path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio');
+        const base = resolveDarwinTrustedBaseDir();
         const dstRoot = path.join(base, 'netd');
         const dstPlugins = path.join(dstRoot, 'plugins');
-        ensurePrivateDirectory(base, { requireOwner: true });
         ensurePrivateDirectory(dstRoot, { requireOwner: true });
         ensurePrivateDirectory(dstPlugins, { requireOwner: true });
+        stripDarwinQuarantineAndAcl(dstRoot);
+        stripDarwinQuarantineAndAcl(dstPlugins);
 
         const copyIfChanged = (src, dst, mode) => {
             const sst = fs.statSync(src);
-            let need = true;
-            try {
-                const dstStat = fs.statSync(dst);
-                if (dstStat.size === sst.size && Math.abs(dstStat.mtimeMs - sst.mtimeMs) < 1000) {
-                    need = false;
+            let need = Boolean(forceRefresh);
+            if (!need) {
+                try {
+                    const dstStat = fs.statSync(dst);
+                    if (dstStat.size !== sst.size || Math.abs(dstStat.mtimeMs - sst.mtimeMs) >= 1000 || (dstStat.mode & 0o022) !== 0) {
+                        need = true;
+                    }
+                } catch {
+                    need = true;
                 }
-            } catch {
-                // missing
             }
             if (need) {
                 const tmp = `${dst}.mirror-${process.pid}-${Date.now()}.tmp`;
                 fs.copyFileSync(src, tmp);
                 fs.chmodSync(tmp, mode);
-                fs.renameSync(tmp, dst);
-                try {
-                    fs.utimesSync(dst, sst.atime, sst.mtime);
-                } catch {
-                    // ignore
+                stripDarwinQuarantineAndAcl(tmp);
+                if (resignAdhoc) {
+                    try {
+                        execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', tmp], { stdio: 'ignore' });
+                    } catch {
+                        // best effort
+                    }
                 }
+                fs.renameSync(tmp, dst);
+                if (!resignAdhoc) {
+                    try {
+                        fs.utimesSync(dst, sst.atime, sst.mtime);
+                    } catch {
+                        // ignore
+                    }
+                }
+            } else {
+                stripDarwinQuarantineAndAcl(dst);
             }
         };
 
@@ -110,12 +206,15 @@ function resolveExecutableNetdPaths() {
             const s = path.join(NETD_PLUGINS_DIR, name);
             if (fs.existsSync(s)) copyIfChanged(s, path.join(dstPlugins, name), 0o755);
         }
-        return { bin: dstBin, dohBin: dstDohBin, pluginsDir: dstPlugins };
-    } catch {
+        return { bin: dstBin, dohBin: dstDohBin, pluginsDir: dstPlugins, mirrorError: null };
+    } catch (err) {
+        const mirrorError = err?.message || String(err);
+        console.warn(`[netd-bridge] resolveExecutableNetdPaths mirror failed (${mirrorError}); falling back to vendored path ${NETD_BIN}`);
         return {
             bin: NETD_BIN,
             dohBin: fs.existsSync(NEXUS_DOH_BIN) ? NEXUS_DOH_BIN : null,
-            pluginsDir: NETD_PLUGINS_DIR
+            pluginsDir: NETD_PLUGINS_DIR,
+            mirrorError
         };
     }
 }
@@ -264,11 +363,14 @@ function reserveLoopbackPort(attempt = 0) {
 
 function getRuntimeRootDir() {
     const runtimeBase = process.platform === 'darwin'
-        ? path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxStudio')
+        ? resolveDarwinTrustedBaseDir()
         : ensureStateDirectory();
     const runtimeRoot = path.join(runtimeBase, 'netd-runtime');
     ensurePrivateDirectory(runtimeBase, { requireOwner: true });
     ensurePrivateDirectory(runtimeRoot, { requireOwner: true });
+    if (process.platform === 'darwin') {
+        stripDarwinQuarantineAndAcl(runtimeRoot);
+    }
     return runtimeRoot;
 }
 
@@ -963,7 +1065,7 @@ async function startNexusDohEngine({ dohBin, identityPath, caPath, upstreams, cu
 
     let stderrTail = '';
     child.stderr.on('data', (d) => {
-        stderrTail = (stderrTail + d.toString('utf8')).slice(-512);
+        stderrTail = (stderrTail + d.toString('utf8')).slice(-2048);
     });
 
     const payload = JSON.stringify({
@@ -975,6 +1077,19 @@ async function startNexusDohEngine({ dohBin, identityPath, caPath, upstreams, cu
     const boundPort = await new Promise((resolve, reject) => {
         let out = '';
         let settled = false;
+        const enrichDohErr = (err, { exitCode = null, signal = null } = {}) => {
+            if (!err || typeof err !== 'object') return err;
+            const diagParts = [
+                stderrTail.trim(),
+                process.platform === 'darwin' ? collectDarwinBinaryDiagnostics(dohBin, null, [identityPath]) : ''
+            ].filter(Boolean);
+            return Object.assign(err, {
+                exitCode: exitCode ?? child.exitCode ?? null,
+                signal: signal ?? child.signalCode ?? null,
+                netdStderr: diagParts.join('\n').slice(-4096) || null,
+                netdBin: dohBin
+            });
+        };
         const finish = (err, val) => {
             if (settled) return;
             settled = true;
@@ -986,7 +1101,7 @@ async function startNexusDohEngine({ dohBin, identityPath, caPath, upstreams, cu
             else resolve(val);
         };
         const timer = setTimeout(() => {
-            finish(new Error(`nexus-doh startup timeout${stderrTail ? `: ${stderrTail.trim()}` : ''}`));
+            finish(enrichDohErr(new Error(`nexus-doh startup timeout${stderrTail ? `: ${stderrTail.trim()}` : ''}`)));
         }, 6000);
         const onData = (chunk) => {
             out += chunk.toString('utf8');
@@ -998,17 +1113,21 @@ async function startNexusDohEngine({ dohBin, identityPath, caPath, upstreams, cu
                     if (Number.isInteger(parsed?.port) && parsed.port > 0) {
                         finish(null, parsed.port);
                     } else {
-                        finish(new Error(`nexus-doh returned invalid port payload: ${line}`));
+                        finish(enrichDohErr(new Error(`nexus-doh returned invalid port payload: ${line}`)));
                     }
                 } catch (err) {
-                    finish(new Error(`nexus-doh returned unreadable handshake: ${line}`));
+                    finish(enrichDohErr(new Error(`nexus-doh returned unreadable handshake: ${line}`)));
                 }
             }
         };
-        const onExit = (code) => {
-            finish(new Error(`nexus-doh exited (${code})${stderrTail ? `: ${stderrTail.trim()}` : ''}`));
+        const onExit = (code, sig) => {
+            const exitLabel = code !== null && code !== undefined ? String(code) : (sig || 'unknown');
+            finish(enrichDohErr(
+                new Error(`nexus-doh exited (${exitLabel})${stderrTail ? `: ${stderrTail.trim()}` : ''}`),
+                { exitCode: code ?? null, signal: sig ?? null }
+            ));
         };
-        const onErr = (err) => finish(err);
+        const onErr = (err) => finish(enrichDohErr(err));
         child.stdout.on('data', onData);
         child.once('exit', onExit);
         child.once('error', onErr);
@@ -2382,6 +2501,21 @@ export async function startPersistentProxyEncryptedDnsStack({
         return rewriteDnsTxid(reply, parsed.txid);
     };
 
+    let lastDnsWarnAt = 0;
+    let suppressedDnsWarnCount = 0;
+    const logDnsUpstreamFailure = (protocolLabel, err) => {
+        const now = Date.now();
+        if (now - lastDnsWarnAt < 10_000) {
+            suppressedDnsWarnCount += 1;
+            return;
+        }
+        const extra = suppressedDnsWarnCount > 0 ? ` (+${suppressedDnsWarnCount} suppressed)` : '';
+        suppressedDnsWarnCount = 0;
+        lastDnsWarnAt = now;
+        const proxyLabel = proxy?.host && proxy?.port ? `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}` : 'unknown-proxy';
+        console.warn(`[netd-bridge] ${protocolLabel} DNS resolution over ${proxyLabel} failed${extra}: ${err?.message || err}`);
+    };
+
     // 1. Local RFC 7858 DoT listener for `libnetd_dot` (strictly 127.0.0.1, verified private CA)
     const activeDotSockets = new Set();
     const dotServer = tls.createServer({
@@ -2423,7 +2557,8 @@ export async function startPersistentProxyEncryptedDnsStack({
                         hdr.writeUInt16BE(reply.length, 0);
                         sock.write(Buffer.concat([hdr, reply]));
                     })
-                    .catch(() => {
+                    .catch((err) => {
+                        logDnsUpstreamFailure('DoT', err);
                         if (sockClosed || sock.destroyed) return;
                         const sf = buildDnsServfail(wire);
                         const hdr = Buffer.allocUnsafe(2);
@@ -2471,7 +2606,8 @@ export async function startPersistentProxyEncryptedDnsStack({
                     });
                     res.end(reply);
                 })
-                .catch(() => {
+                .catch((err) => {
+                    logDnsUpstreamFailure('DoH', err);
                     if (res.writableEnded) return;
                     res.writeHead(502);
                     res.end();
@@ -2881,7 +3017,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     );
     const resolvedProxyHost = await resolveProxyBootstrapIp(proxy.host);
     const runtimeRoot = getRuntimeRootDir();
-    const { bin: netdExec, dohBin: dohExec, pluginsDir: execPluginsDir } = resolveExecutableNetdPaths();
+    const { bin: netdExec, dohBin: dohExec, pluginsDir: execPluginsDir, mirrorError: netdMirrorError } = resolveExecutableNetdPaths();
     const hasExplicitNetdBinOverride = Boolean(
         _internalOpts && Object.prototype.hasOwnProperty.call(_internalOpts, 'netdBin') && _internalOpts.netdBin
     );
@@ -2940,9 +3076,18 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 useNexusDoh: Boolean(_internalOpts?.useNexusDoh)
             });
         } catch (err) {
-            throw new Error(
+            const wrapped = new Error(
                 `[netd-bridge] Fail-closed: encrypted DNS tunnel over proxy failed (${err?.message || err}); refusing to fall back to direct public DoT or unencrypted DNS.`
             );
+            Object.assign(wrapped, {
+                exitCode: err?.exitCode ?? null,
+                signal: err?.signal ?? null,
+                netdStderr: err?.netdStderr ?? null,
+                netdBin: err?.netdBin ?? effectiveDohExec ?? null,
+                pluginsDir: err?.pluginsDir ?? execPluginsDir ?? null,
+                ...(err instanceof Error ? { cause: err } : {})
+            });
+            throw wrapped;
         }
         if (!privateDns || !privateDns.tunnelledViaProxy) {
             try { privateDns?.close(); } catch { /* ignore */ }
@@ -2956,12 +3101,13 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         let netdChild = null;
         let tcp2udp = null;
         try {
-            const proxyPort = await reserveLoopbackPort();
-            const dnsPort = privateDns ? await reserveLoopbackPort() : null;
+            let proxyPort = await reserveLoopbackPort();
+            let dnsPort = privateDns ? await reserveLoopbackPort() : null;
 
             const safeId = String(profileId || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
             const profRunDir = path.join(runtimeRoot, safeId);
             ensurePrivateDirectory(profRunDir, { requireOwner: true });
+            if (process.platform === 'darwin') stripDarwinQuarantineAndAcl(profRunDir);
 
             // Determine upstream router target for libnetd_router
             let upstreamUri;
@@ -2989,13 +3135,16 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
 
             // Configure libnetd_tls (+ libnetd_dot ONLY when proxy-tunnelled privateDns is active).
             // Never load libnetd_dot with public WAN IPs (1.1.1.1:853 / 8.8.8.8:853) on a proxied profile!
-            const tlsCfgParts = ['backend=auto'];
+            // On macOS, force backend=apple (native Security.framework) so libnetd_tls never falls through
+            // ossl_load() to dlopen("libcrypto.dylib"), which macOS kills with SIGABRT on clean Macs without Homebrew OpenSSL.
+            const tlsCfgParts = [effectivePlatform === 'darwin' ? 'backend=apple' : 'backend=auto'];
             let dotServers = null;
             let dotTlsProfile = '';
             if (privateDns) {
                 dotServers = privateDns.directDotServers || `127.0.0.1:${privateDns.dotBridgePort}#localhost`;
                 assertLoopbackOnlyDotServers(dotServers);
                 if (privateDns.caPath) {
+                    if (process.platform === 'darwin') stripDarwinQuarantineAndAcl(privateDns.caPath);
                     tlsCfgParts.push(`private_dns.ca=${privateDns.caPath}`, 'private_dns.verify=1');
                     dotTlsProfile = ';tls_profile=private_dns';
                 }
@@ -3012,32 +3161,6 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 && effectiveKind === 'socks5'
             );
 
-            const pluginLines = [
-                `plugin = tls|${path.join(execPluginsDir, 'libnetd_tls.dylib')}||${tlsCfgParts.join(';')}`
-            ];
-            if (privateDns && dnsPort) {
-                pluginLines.push(
-                    `plugin = dot|${path.join(execPluginsDir, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${dnsPort};timeout_ms=10000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
-                );
-            }
-            pluginLines.push(
-                `plugin = router|${path.join(execPluginsDir, 'libnetd_router.dylib')}||default=proxy;upstream=${upstreamUri}`,
-                `plugin = fwd_local|${path.join(execPluginsDir, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${proxyPort};mode=mixed;workers=4;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
-            );
-
-            const iniPath = path.join(profRunDir, 'netd.ini');
-            const iniContent = [
-                '[common]',
-                'server_addr = none',
-                'log_level = warn',
-                '',
-                '[plugins]',
-                'async_load = false',
-                ...pluginLines,
-                ''
-            ].join('\n');
-            writePrivateFile(iniPath, iniContent);
-
             // Firefox profiles enforce network.dns.disableIPv6=true; avoid wasted serial AAAA lookups
             // in libnetd_dot when running over an IPv4 proxy with legacy 'prefer_v4' defaults.
             const effectiveNetdEgress = (
@@ -3046,42 +3169,170 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 && !rawNetConfig?.forceDualStackDns
             ) ? 'v4' : cfg.egress;
 
-            const netdEnv = {
-                ...process.env,
-                NETD_EGRESS: effectiveNetdEgress
-            };
-            if (privateDns && dnsPort) {
-                netdEnv.NETD_DNS = `127.0.0.1:${dnsPort}`;
-            } else {
-                delete netdEnv.NETD_DNS;
-            }
-            netdChild = spawn(effectiveNetdExec, ['-f', '-c', iniPath], {
-                cwd: path.dirname(effectiveNetdExec || netdExec),
-                env: netdEnv,
-                stdio: ['ignore', 'pipe', 'pipe']
-            });
-
-            let netdStderr = '';
-            netdChild.stderr.on('data', (d) => {
-                netdStderr = (netdStderr + d.toString('utf8')).slice(-512);
-            });
-            netdChild.stdout.on('data', () => {});
-
-            let exitedEarly = false;
-            let spawnErr = null;
-            netdChild.once('error', (err) => {
-                spawnErr = err;
-                exitedEarly = true;
-            });
-            netdChild.once('exit', () => { exitedEarly = true; });
-
+            const iniPath = path.join(profRunDir, 'netd.ini');
             const bootTimeoutMs = Number.isFinite(Number(_internalOpts?.netdBootTimeoutMs)) && Number(_internalOpts.netdBootTimeoutMs) > 0
                 ? Number(_internalOpts.netdBootTimeoutMs)
                 : 4500;
-            await waitForTcpReady('127.0.0.1', proxyPort, bootTimeoutMs, () => !exitedEarly && netdChild.exitCode === null);
-            if (exitedEarly || netdChild.exitCode !== null) {
-                const detail = spawnErr?.message || netdStderr.trim();
-                throw new Error(`netd exited early${detail ? `: ${detail}` : ''}`);
+
+            const spawnAndWaitNetd = async (execBinPath, pluginsDirPath, attemptProxyPort, attemptDnsPort) => {
+                const pluginLines = [
+                    `plugin = tls|${path.join(pluginsDirPath, 'libnetd_tls.dylib')}||${tlsCfgParts.join(';')}`
+                ];
+                if (privateDns && attemptDnsPort) {
+                    pluginLines.push(
+                        `plugin = dot|${path.join(pluginsDirPath, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${attemptDnsPort};timeout_ms=10000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
+                    );
+                }
+                pluginLines.push(
+                    `plugin = router|${path.join(pluginsDirPath, 'libnetd_router.dylib')}||default=proxy;upstream=${upstreamUri}`,
+                    `plugin = fwd_local|${path.join(pluginsDirPath, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${attemptProxyPort};mode=mixed;workers=4;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
+                );
+
+                const iniContent = [
+                    '[common]',
+                    'server_addr = none',
+                    'log_level = warn',
+                    '',
+                    '[plugins]',
+                    'async_load = false',
+                    ...pluginLines,
+                    ''
+                ].join('\n');
+                writePrivateFile(iniPath, iniContent);
+                if (process.platform === 'darwin') stripDarwinQuarantineAndAcl(iniPath);
+
+                const netdEnv = {
+                    ...process.env,
+                    NETD_EGRESS: effectiveNetdEgress
+                };
+                if (privateDns && attemptDnsPort) {
+                    netdEnv.NETD_DNS = `127.0.0.1:${attemptDnsPort}`;
+                } else {
+                    delete netdEnv.NETD_DNS;
+                }
+
+                const child = spawn(execBinPath, ['-f', '-c', iniPath], {
+                    cwd: path.dirname(execBinPath || netdExec),
+                    env: netdEnv,
+                    stdio: ['ignore', 'pipe', 'pipe']
+                });
+
+                let netdStderr = '';
+                let netdStdout = '';
+                const netdLogPath = path.join(profRunDir, 'netd.log');
+                let netdLogBytes = 0;
+                const appendNetdLog = (streamLabel, chunk) => {
+                    try {
+                        if (netdLogBytes >= 256 * 1024) return;
+                        const text = String(chunk || '').trimEnd();
+                        if (!text) return;
+                        const line = `[${new Date().toISOString()}] [${streamLabel}] ${text}\n`;
+                        netdLogBytes += Buffer.byteLength(line, 'utf8');
+                        fs.appendFileSync(netdLogPath, line, { mode: 0o600 });
+                    } catch {}
+                };
+                child.stderr.on('data', (d) => {
+                    const s = d.toString('utf8');
+                    netdStderr = (netdStderr + s).slice(-4096);
+                    appendNetdLog('stderr', s);
+                });
+                child.stdout.on('data', (d) => {
+                    const s = d.toString('utf8');
+                    netdStdout = (netdStdout + s).slice(-2048);
+                    appendNetdLog('stdout', s);
+                });
+
+                let exitedEarly = false;
+                let exitCode = null;
+                let exitSignal = null;
+                let spawnErr = null;
+                child.once('error', (err) => {
+                    spawnErr = err;
+                    exitedEarly = true;
+                });
+                child.once('exit', (code, sig) => {
+                    exitCode = code;
+                    exitSignal = sig;
+                    exitedEarly = true;
+                });
+
+                const buildNetdDiagStderr = () => {
+                    const parts = [
+                        netdStderr.trim(),
+                        netdStdout.trim() ? `[stdout] ${netdStdout.trim()}` : '',
+                        netdMirrorError ? `[mirrorError] ${netdMirrorError}` : '',
+                        process.platform === 'darwin'
+                            ? collectDarwinBinaryDiagnostics(execBinPath, pluginsDirPath, [iniPath])
+                            : ''
+                    ].filter(Boolean);
+                    return parts.join('\n').slice(-4096);
+                };
+
+                const attachNetdDiagnostics = (targetErr, finalExitCode, finalSignal) => {
+                    if (!targetErr || typeof targetErr !== 'object') return targetErr;
+                    const diagStderr = buildNetdDiagStderr();
+                    return Object.assign(targetErr, {
+                        exitCode: finalExitCode ?? null,
+                        signal: finalSignal ?? null,
+                        netdStderr: diagStderr || null,
+                        netdBin: execBinPath,
+                        pluginsDir: pluginsDirPath
+                    });
+                };
+
+                try {
+                    await waitForTcpReady('127.0.0.1', attemptProxyPort, bootTimeoutMs, () => !exitedEarly && child.exitCode === null);
+                } catch (waitErr) {
+                    if (exitedEarly || child.exitCode !== null || child.signalCode !== null) {
+                        await new Promise((r) => setTimeout(r, 40));
+                        const finalExitCode = exitCode !== null ? exitCode : child.exitCode;
+                        const finalSignal = exitSignal || child.signalCode || null;
+                        const codePart = finalExitCode !== null ? `code=${finalExitCode}` : (finalSignal ? `signal=${finalSignal}` : '');
+                        const detail = [codePart, spawnErr?.message, netdStderr.trim()].filter(Boolean).join(' | ');
+                        try { await terminateChildProcess(child, { graceMs: 200 }); } catch {}
+                        const err = new Error(`netd exited before listening${detail ? ` (${detail})` : ''}`);
+                        throw attachNetdDiagnostics(err, finalExitCode, finalSignal);
+                    }
+                    const finalExitCode = exitCode !== null ? exitCode : child.exitCode;
+                    const finalSignal = exitSignal || child.signalCode || null;
+                    try { await terminateChildProcess(child, { graceMs: 200 }); } catch {}
+                    throw attachNetdDiagnostics(waitErr, finalExitCode, finalSignal);
+                }
+                if (exitedEarly || child.exitCode !== null || child.signalCode !== null) {
+                    const finalExitCode = exitCode !== null ? exitCode : child.exitCode;
+                    const finalSignal = exitSignal || child.signalCode || null;
+                    const codePart = finalExitCode !== null ? `code=${finalExitCode}` : (finalSignal ? `signal=${finalSignal}` : '');
+                    const detail = [codePart, spawnErr?.message, netdStderr.trim()].filter(Boolean).join(' | ');
+                    try { await terminateChildProcess(child, { graceMs: 200 }); } catch {}
+                    const err = new Error(`netd exited early${detail ? ` (${detail})` : ''}`);
+                    throw attachNetdDiagnostics(err, finalExitCode, finalSignal);
+                }
+                return child;
+            };
+
+            try {
+                netdChild = await spawnAndWaitNetd(effectiveNetdExec, execPluginsDir, proxyPort, dnsPort);
+            } catch (firstErr) {
+                // On macOS without an explicit test netdBin override, self-heal once by force-refreshing
+                // mirrored binaries with quarantine strip + ad-hoc re-sign and fresh loopback ports.
+                if (process.platform === 'darwin' && !hasExplicitNetdBinOverride) {
+                    const refreshed = resolveExecutableNetdPaths({ forceRefresh: true, resignAdhoc: true });
+                    proxyPort = await reserveLoopbackPort();
+                    dnsPort = privateDns ? await reserveLoopbackPort() : null;
+                    try {
+                        netdChild = await spawnAndWaitNetd(refreshed.bin, refreshed.pluginsDir, proxyPort, dnsPort);
+                    } catch (secondErr) {
+                        if (secondErr && typeof secondErr === 'object' && firstErr?.message) {
+                            secondErr.firstAttemptError = firstErr.message;
+                            if (firstErr.netdStderr && !secondErr.netdStderr) {
+                                secondErr.netdStderr = firstErr.netdStderr;
+                            }
+                        }
+                        throw secondErr;
+                    }
+                } else {
+                    throw firstErr;
+                }
             }
 
             if (cfg.tcp2udp_enable && !blockUdp && effectiveKind === 'socks5') {
@@ -3159,9 +3410,19 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 throw err;
             }
             if (failClosedEncryptedDns) {
-                throw new Error(
+                const wrapped = new Error(
                     `[netd-bridge] Fail-closed: native netd boot failed (${err?.message || err}) under explicit encrypted DNS disguise "${cfg.dns_disguise}"; refusing to fall back to unencrypted node-relay.`
                 );
+                Object.assign(wrapped, {
+                    exitCode: err?.exitCode ?? null,
+                    signal: err?.signal ?? null,
+                    netdStderr: err?.netdStderr ?? null,
+                    netdBin: err?.netdBin ?? effectiveNetdExec ?? null,
+                    pluginsDir: err?.pluginsDir ?? execPluginsDir ?? null,
+                    ...(err?.firstAttemptError ? { firstAttemptError: err.firstAttemptError } : {}),
+                    ...(err instanceof Error ? { cause: err } : {})
+                });
+                throw wrapped;
             }
             console.warn(`[netd-bridge] Native netd boot failed (${err?.message || err}); falling back to node-relay.`);
         }

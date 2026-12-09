@@ -1,13 +1,14 @@
 {
   "name": "camoufox-studio-ui",
   "private": true,
-  "version": "1.1.5",
+  "version": "1.1.20",
   "license": "AGPL-3.0-or-later",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "link:xfrpc": "node scripts/link-xfrpc-netd.mjs",
-    "build": "node scripts/link-xfrpc-netd.mjs && tsc --noEmit && vite build",
+    "build": "node scripts/build-ui.mjs",
+    "build:local": "CAMOUFOX_ALLOW_LOCAL_UI=1 node scripts/build-ui.mjs",
     "preview": "vite preview",
     "start": "node server.mjs",
     "stage": "node scripts/stage-resources.mjs",

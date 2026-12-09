@@ -463,6 +463,16 @@ test('P1 #15: parseSingleProxyLine normalizes socks5h and handles raw @/#/?/% in
     // Comment lines return null
     assert.equal(H.parseSingleProxyLine('// comment line'), null);
     assert.equal(H.parseSingleProxyLine('# comment line'), null);
+
+    // Extended formats: reversed @, scheme://host:port:u:p, proto prefix, CSV/TSV/pipe/space, user:pass:host:port
+    assert.deepEqual(H.parseSingleProxyLine('socks5://1.2.3.4:1080:u:p'), { kind: 'socks5', host: '1.2.3.4', port: 1080, username: 'u', password: 'p', shape: 'Url' });
+    assert.deepEqual(H.parseSingleProxyLine('http://1.2.3.4:8080@u:p'), { kind: 'http', host: '1.2.3.4', port: 8080, username: 'u', password: 'p', shape: 'Url' });
+    assert.deepEqual(H.parseSingleProxyLine('socks5 1.2.3.4:1080:u:p'), { kind: 'socks5', host: '1.2.3.4', port: 1080, username: 'u', password: 'p', shape: 'Url' });
+    assert.deepEqual(H.parseSingleProxyLine('1.2.3.4:8080@u:p'), { kind: 'http', host: '1.2.3.4', port: 8080, username: 'u', password: 'p', shape: 'HostPortAtUserPass' });
+    assert.deepEqual(H.parseSingleProxyLine('u:p:1.2.3.4:8080'), { kind: 'http', host: '1.2.3.4', port: 8080, username: 'u', password: 'p', shape: 'UserPassHostPort' });
+    assert.deepEqual(H.parseSingleProxyLine('1.2.3.4,8080,u,p'), { kind: 'http', host: '1.2.3.4', port: 8080, username: 'u', password: 'p', shape: 'HostPortUserPass' });
+    assert.deepEqual(H.parseSingleProxyLine('1.2.3.4:8080 u:p'), { kind: 'http', host: '1.2.3.4', port: 8080, username: 'u', password: 'p', shape: 'HostPortUserPass' });
+    assert.equal(H.parseSingleProxyLine('JP AdsPower'), null);
 });
 
 test('P1 #15: proxy-relay.mjs sends password-only auth for both HTTP and SOCKS5 upstreams', async () => {

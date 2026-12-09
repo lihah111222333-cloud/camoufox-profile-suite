@@ -38,11 +38,21 @@ fn generate_health_nonce() -> String {
     format!("{hi:016x}{lo:016x}")
 }
 
-fn pick_free_port() -> Result<u16, String> {
-    // Prefer a deterministic loopback port range so WKWebView reuses the exact same
-    // origin (http://127.0.0.1:<port>) across restarts and preserves localStorage
-    // (language, theme, sort, dismissed banners) instead of wiping it every launch.
-    for port in 17420..=17435u16 {
+fn is_cloud_client_edition(identifier: &str) -> bool {
+    identifier.contains("cloud-client") || identifier.ends_with(".cloud")
+}
+
+fn pick_free_port(is_client: bool) -> Result<u16, String> {
+    // Prefer a distinct deterministic loopback port range per edition so Admin
+    // (17420..=17435) and Client (17440..=17455) each preserve their own
+    // WKWebView origin/localStorage across restarts without colliding when
+    // installed and launched side-by-side.
+    let range = if is_client {
+        17440..=17455u16
+    } else {
+        17420..=17435u16
+    };
+    for port in range {
         if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
             drop(listener);
             return Ok(port);
@@ -159,12 +169,34 @@ fn resolve_node_binary(suite_root: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-fn resolve_suite_root(app: &tauri::App) -> Result<PathBuf, String> {
+fn resolve_suite_root(app: &tauri::App, product_name: &str) -> Result<PathBuf, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
 
     if let Ok(res_dir) = app.path().resource_dir() {
         candidates.push(res_dir.join("resources").join("suite"));
         candidates.push(res_dir.join("suite"));
+    }
+
+    // Fallback via std::env::current_exe() (both raw and canonicalized) so launching from
+    // symlinked paths (e.g. /tmp -> /private/tmp, symlinked install folders, or macOS App
+    // Translocation) still locates Contents/Resources reliably even when Tauri's
+    // `resource_dir()` rejects symlinked ancestors on macOS.
+    if let Ok(exe_path) = std::env::current_exe() {
+        let mut exe_variants = vec![exe_path.clone()];
+        if let Ok(canon_exe) = std::fs::canonicalize(&exe_path) {
+            if canon_exe != exe_path {
+                exe_variants.push(canon_exe);
+            }
+        }
+        for exe in exe_variants {
+            if let Some(exe_dir) = exe.parent() {
+                let macos_res = exe_dir.join("..").join("Resources");
+                candidates.push(macos_res.join("resources").join("suite"));
+                candidates.push(macos_res.join("suite"));
+                candidates.push(exe_dir.join("resources").join("suite"));
+                candidates.push(exe_dir.join("suite"));
+            }
+        }
     }
 
     #[cfg(debug_assertions)]
@@ -181,13 +213,17 @@ fn resolve_suite_root(app: &tauri::App) -> Result<PathBuf, String> {
         candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..").join(".."));
     }
 
+    let mut seen = std::collections::HashSet::new();
     for root in candidates {
+        if !seen.insert(root.clone()) {
+            continue;
+        }
         if root.join("desktop").join("server.mjs").is_file() {
             return std::fs::canonicalize(&root).or(Ok(root));
         }
     }
 
-    Err("Could not locate Camoufox Studio runtime (desktop/server.mjs).".to_string())
+    Err(format!("Could not locate {product_name} runtime (desktop/server.mjs)."))
 }
 
 fn terminate_child_gracefully(mut child: Child) {
@@ -283,16 +319,28 @@ fn wait_for_health(
     ))
 }
 
-fn spawn_bridge_stderr_log() -> (Stdio, Option<PathBuf>) {
-    let base = std::env::var("GMAIL_CREATOR_STATE_DIR")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".local/state/gmail-account-creator"))
-        });
+fn spawn_bridge_stderr_log(is_client: bool) -> (Stdio, Option<PathBuf>) {
+    let base = if is_client {
+        std::env::var("CAMOUFOX_CLOUD_CLIENT_STATE_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".local/state/camoufox-cloud-client"))
+            })
+    } else {
+        std::env::var("GMAIL_CREATOR_STATE_DIR")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var("HOME")
+                    .ok()
+                    .map(|h| PathBuf::from(h).join(".local/state/gmail-account-creator"))
+            })
+    };
     if let Some(state_dir) = base {
         let log_dir = state_dir.join("logs");
         if std::fs::create_dir_all(&log_dir).is_ok() {
@@ -327,9 +375,11 @@ fn spawn_bridge(
     suite_root: &Path,
     port: u16,
     nonce: &str,
+    is_client: bool,
+    bundle_identifier: &str,
 ) -> Result<(Child, Option<PathBuf>), String> {
     let script = suite_root.join("desktop").join("server.mjs");
-    let (stderr_io, log_path) = spawn_bridge_stderr_log();
+    let (stderr_io, log_path) = spawn_bridge_stderr_log(is_client);
     let mut cmd = Command::new(node_bin);
     cmd.arg(&script)
         .current_dir(suite_root)
@@ -339,6 +389,8 @@ fn spawn_bridge(
         .env("CAMOUFOX_UI_PARENT_PID", std::process::id().to_string())
         .env("CAMOUFOX_UI_HEALTH_NONCE", nonce)
         .env("CAMOUFOX_SUPERVISED_RESTART", "1")
+        .env("CAMOUFOX_BUNDLE_IDENTIFIER", bundle_identifier)
+        .env("CAMOUFOX_EDITION", if is_client { "client" } else { "admin" })
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_io);
@@ -366,14 +418,19 @@ fn percent_encode_uri_component(input: &str) -> String {
     out
 }
 
-fn show_fatal_startup_html(handle: &tauri::AppHandle, message: &str) {
+fn html_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn show_fatal_startup_html(handle: &tauri::AppHandle, product_name: &str, message: &str) {
     if let Some(win) = handle.get_webview_window("main") {
-        let escaped = message
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;");
+        let escaped_title = html_escape(product_name);
+        let escaped = html_escape(message);
         let doc = format!(
-            "<!doctype html><meta charset=\"utf-8\"><body style=\"font-family:-apple-system,sans-serif;background:#111827;color:#f9fafb;padding:32px\"><h2 style=\"color:#f87171\">Camoufox Studio Startup Error</h2><pre style=\"white-space:pre-wrap;background:#1f2937;padding:16px;border-radius:8px\">{escaped}</pre></body>"
+            "<!doctype html><meta charset=\"utf-8\"><body style=\"font-family:-apple-system,sans-serif;background:#111827;color:#f9fafb;padding:32px\"><h2 style=\"color:#f87171\">{escaped_title} Startup Error</h2><pre style=\"white-space:pre-wrap;background:#1f2937;padding:16px;border-radius:8px\">{escaped}</pre></body>"
         );
         let data_url = format!("data:text/html;charset=utf-8,{}", percent_encode_uri_component(&doc));
         if let Ok(url) = data_url.parse::<tauri::Url>() {
@@ -421,12 +478,34 @@ fn main() {
             });
 
             let handle = app.handle().clone();
-            let suite_root_res = resolve_suite_root(app);
+            let bundle_identifier = app.config().identifier.clone();
+            let is_client = is_cloud_client_edition(&bundle_identifier);
+            let product_name = app
+                .config()
+                .product_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| {
+                    if is_client {
+                        "Camoufox Cloud".to_string()
+                    } else {
+                        "Camoufox Studio".to_string()
+                    }
+                });
+            let suite_root_res = resolve_suite_root(app, &product_name);
 
             // Show native window immediately with a sleek dark boot splash so cold launches feel instantaneous
             if let Some(win) = app.get_webview_window("main") {
-                let splash = "<!doctype html><meta charset=\"utf-8\"><style>html,body{margin:0;height:100%;background:#0c0d10;color:#e5e7eb;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;user-select:none}.box{display:flex;flex-direction:column;align-items:center;gap:14px}.spin{width:28px;height:28px;border:2.5px solid rgba(13,148,136,.25);border-top-color:#14b8a6;border-radius:50%;animation:s .7s linear infinite}@keyframes s{to{transform:rotate(360deg)}}.t{font-size:14px;font-weight:600;letter-spacing:.02em;color:#f3f4f6}.s{font-size:12px;color:#6b7280}</style><div class=\"box\"><div class=\"spin\"></div><div class=\"t\">Camoufox Studio</div><div class=\"s\">Starting local anti-detect agent…</div></div>";
-                let splash_url = format!("data:text/html;charset=utf-8,{}", percent_encode_uri_component(splash));
+                let splash_subtitle = if is_client {
+                    "Starting cloud workspace bridge…"
+                } else {
+                    "Starting local anti-detect agent…"
+                };
+                let splash_title = html_escape(&product_name);
+                let splash = format!(
+                    "<!doctype html><meta charset=\"utf-8\"><style>html,body{{margin:0;height:100%;background:#0c0d10;color:#e5e7eb;font-family:-apple-system,BlinkMacSystemFont,sans-serif;display:flex;align-items:center;justify-content:center;user-select:none}}.box{{display:flex;flex-direction:column;align-items:center;gap:14px}}.spin{{width:28px;height:28px;border:2.5px solid rgba(13,148,136,.25);border-top-color:#14b8a6;border-radius:50%;animation:s .7s linear infinite}}@keyframes s{{to{{transform:rotate(360deg)}}}}.t{{font-size:14px;font-weight:600;letter-spacing:.02em;color:#f3f4f6}}.s{{font-size:12px;color:#6b7280}}</style><div class=\"box\"><div class=\"spin\"></div><div class=\"t\">{splash_title}</div><div class=\"s\">{splash_subtitle}</div></div>"
+                );
+                let splash_url = format!("data:text/html;charset=utf-8,{}", percent_encode_uri_component(&splash));
                 if let Ok(url) = splash_url.parse::<tauri::Url>() {
                     let _ = win.navigate(url);
                 }
@@ -438,7 +517,7 @@ fn main() {
                 let suite_root = match suite_root_res {
                     Ok(r) => r,
                     Err(e) => {
-                        show_fatal_startup_html(&handle, &e);
+                        show_fatal_startup_html(&handle, &product_name, &e);
                         ready.store(true, Ordering::Release);
                         return;
                     }
@@ -446,7 +525,11 @@ fn main() {
                 let node_bin = match resolve_node_binary(Some(&suite_root)) {
                     Some(b) => b,
                     None => {
-                        show_fatal_startup_html(&handle, "Node.js (>=20) was not found on this machine.");
+                        show_fatal_startup_html(
+                            &handle,
+                            &product_name,
+                            "Node.js (>=20) was not found on this machine.",
+                        );
                         ready.store(true, Ordering::Release);
                         return;
                     }
@@ -462,7 +545,7 @@ fn main() {
                     if shutting_down.load(Ordering::Acquire) {
                         return;
                     }
-                    let port = match pick_free_port() {
+                    let port = match pick_free_port(is_client) {
                         Ok(p) => p,
                         Err(e) => {
                             last_err = e;
@@ -470,7 +553,14 @@ fn main() {
                         }
                     };
                     let nonce = generate_health_nonce();
-                    let (child, stderr_log) = match spawn_bridge(&node_bin, &suite_root, port, &nonce) {
+                    let (child, stderr_log) = match spawn_bridge(
+                        &node_bin,
+                        &suite_root,
+                        port,
+                        &nonce,
+                        is_client,
+                        &bundle_identifier,
+                    ) {
                         Ok(pair) => pair,
                         Err(e) => {
                             last_err = e;
@@ -525,7 +615,7 @@ fn main() {
                     Some(p) => (p, boot_nonce),
                     None => {
                         if !shutting_down.load(Ordering::Acquire) {
-                            show_fatal_startup_html(&handle, &last_err);
+                            show_fatal_startup_html(&handle, &product_name, &last_err);
                             ready.store(true, Ordering::Release);
                         }
                         return;
@@ -572,7 +662,14 @@ fn main() {
                         }
                     };
                     if exit_code == Some(RESTART_EXIT_CODE) && !shutting_down.load(Ordering::Acquire) {
-                        match spawn_bridge(&node_bin, &suite_root, port, &nonce) {
+                        match spawn_bridge(
+                            &node_bin,
+                            &suite_root,
+                            port,
+                            &nonce,
+                            is_client,
+                            &bundle_identifier,
+                        ) {
                             Ok((next_child, _)) => {
                                 if let Ok(mut guard) = bridge_slot.lock() {
                                     if shutting_down.load(Ordering::Acquire) {

@@ -77,7 +77,7 @@ test('proxyCloudHttpRequest rewrites HTML paths, Set-Cookie, and strips frame-an
                 'Content-Security-Policy': "default-src 'self'; frame-ancestors 'none'",
                 'Set-Cookie': 'cfx_cloud_token=abc123; Path=/; HttpOnly; SameSite=Strict; Secure'
             });
-            res.end(`<script>fetch('/api/auth/me'); import RFB from '/novnc/core/rfb.js'; const u = \`\${proto}//\${location.host}/ws/vnc/p1\`;</script>`);
+            res.end(`<script>fetch('/api/auth/me'); import RFB from '/novnc/core/rfb.js'; const u = \`\${proto}//\${location.host}/ws/vnc/p1\`; const v1 = res.stream.viewerUrl; const v2 = res?.stream?.viewerUrl;</script>`);
             return;
         }
         res.writeHead(404);
@@ -108,6 +108,9 @@ test('proxyCloudHttpRequest rewrites HTML paths, Set-Cookie, and strips frame-an
         assert.ok(html.includes("'/cloud-proxy/api/auth/me'"));
         assert.ok(html.includes("'/cloud-proxy/novnc/core/rfb.js'"));
         assert.ok(html.includes('/cloud-proxy/ws/vnc/p1'));
+        assert.ok(!html.includes('const v1 = res.stream.viewerUrl;'));
+        assert.ok(!html.includes('const v2 = res?.stream?.viewerUrl;'));
+        assert.ok(html.includes("'/cloud-proxy' + res.stream.viewerUrl"));
     } finally {
         await new Promise((r) => proxySrv.close(r));
         await new Promise((r) => upstream.close(r));

@@ -104,6 +104,9 @@ accounts/
 # Cloud gateway runtime secrets / SQLite / TLS keys / rollback snapshots
 cloud-server/data/
 ops/cloud-server/data/
+initial-admin.json
+cloud-defaults.json
+docs/CLAUDE-OPS-VPN1.md
 
 # 服务器接入资料（含 SSH 私钥），只放本地，绝不入库
 服务器/
