@@ -5923,16 +5923,19 @@ function persistSessionTabs(profileRoot, urls) {
     }
 }
 
-function openHttpsSocketViaLocalRelay(relayPort, targetHost, targetPort = 443, timeoutMs = 10_000) {
+function openTunnelViaHttpConnectRelay(relayPort, targetHost, targetPort = 443, timeoutMs = 10_000) {
     return new Promise((resolve, reject) => {
         let settled = false;
         const rawSocket = net.connect({ host: '127.0.0.1', port: Number(relayPort), noDelay: true });
+        const finishError = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { rawSocket.destroy(); } catch {}
+            reject(err);
+        };
         const timer = setTimeout(() => {
-            if (!settled) {
-                settled = true;
-                rawSocket.destroy();
-                reject(new Error('Proxy relay CONNECT timed out'));
-            }
+            finishError(new Error('Proxy relay CONNECT timed out'));
         }, timeoutMs);
         timer.unref?.();
 
@@ -5942,44 +5945,21 @@ function openHttpsSocketViaLocalRelay(relayPort, targetHost, targetPort = 443, t
             const endIdx = headerBuf.indexOf('\r\n\r\n');
             if (endIdx === -1) {
                 if (headerBuf.length > 16384) {
-                    settled = true;
-                    clearTimeout(timer);
-                    rawSocket.destroy();
-                    reject(new Error('Oversized proxy CONNECT response'));
+                    finishError(new Error('Oversized proxy CONNECT response'));
                 }
                 return;
             }
             rawSocket.removeListener('data', onData);
             const statusLine = headerBuf.subarray(0, endIdx).toString('latin1').split('\r\n')[0] || '';
             if (!/^HTTP\/1\.[01]\s+200\b/i.test(statusLine)) {
-                settled = true;
-                clearTimeout(timer);
-                rawSocket.destroy();
-                reject(new Error(`Proxy relay CONNECT failed: ${statusLine}`));
+                finishError(new Error(`Proxy relay CONNECT failed: ${statusLine || 'empty response'}`));
                 return;
             }
             const extra = headerBuf.subarray(endIdx + 4);
             if (extra.length > 0) rawSocket.unshift(extra);
-            const tlsSocket = tls.connect({
-                socket: rawSocket,
-                servername: targetHost
-            });
-            tlsSocket.once('secureConnect', () => {
-                if (settled) {
-                    tlsSocket.destroy();
-                    return;
-                }
-                settled = true;
-                clearTimeout(timer);
-                resolve(tlsSocket);
-            });
-            tlsSocket.once('error', (err) => {
-                if (!settled) {
-                    settled = true;
-                    clearTimeout(timer);
-                    reject(err);
-                }
-            });
+            settled = true;
+            clearTimeout(timer);
+            resolve(rawSocket);
         };
 
         rawSocket.once('connect', () => {
@@ -5988,58 +5968,242 @@ function openHttpsSocketViaLocalRelay(relayPort, targetHost, targetPort = 443, t
                 `CONNECT ${targetHost}:${targetPort} HTTP/1.1\r\nHost: ${targetHost}:${targetPort}\r\nProxy-Connection: close\r\n\r\n`
             );
         });
-        rawSocket.once('error', (err) => {
-            if (!settled) {
-                settled = true;
-                clearTimeout(timer);
-                reject(err);
-            }
-        });
+        rawSocket.once('end', () => finishError(new Error('Proxy relay closed connection during HTTP CONNECT')));
+        rawSocket.once('close', () => finishError(new Error('Proxy relay closed connection during HTTP CONNECT')));
+        rawSocket.once('error', (err) => finishError(err));
     });
 }
 
-async function googleTranslateBatch(texts, { targetLang = 'zh-CN', relayPort = null } = {}) {
-    if (!Array.isArray(texts) || texts.length === 0) return [];
+function openTunnelViaSocks5Relay(relayPort, targetHost, targetPort = 443, timeoutMs = 10_000) {
+    return new Promise((resolve, reject) => {
+        const hostBuf = Buffer.from(String(targetHost || ''), 'utf8');
+        if (hostBuf.length === 0 || hostBuf.length > 255) {
+            reject(new Error('Invalid target host for SOCKS5 relay'));
+            return;
+        }
+        let settled = false;
+        let stage = 'greeting';
+        let buf = Buffer.alloc(0);
+        const rawSocket = net.connect({ host: '127.0.0.1', port: Number(relayPort), noDelay: true });
+        const finishError = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { rawSocket.destroy(); } catch {}
+            reject(err);
+        };
+        const timer = setTimeout(() => {
+            finishError(new Error('Proxy relay SOCKS5 CONNECT timed out'));
+        }, timeoutMs);
+        timer.unref?.();
+
+        const onData = (chunk) => {
+            buf = Buffer.concat([buf, chunk]);
+            if (stage === 'greeting') {
+                if (buf.length < 2) return;
+                const ver = buf[0];
+                const method = buf[1];
+                buf = buf.subarray(2);
+                if (ver !== 0x05 || method !== 0x00) {
+                    finishError(new Error(`Proxy relay SOCKS5 greeting rejected (ver=${ver}, method=${method})`));
+                    return;
+                }
+                stage = 'connect';
+                const reqBuf = Buffer.alloc(7 + hostBuf.length);
+                reqBuf[0] = 0x05;
+                reqBuf[1] = 0x01; // CONNECT
+                reqBuf[2] = 0x00;
+                reqBuf[3] = 0x03; // DOMAINNAME
+                reqBuf[4] = hostBuf.length;
+                hostBuf.copy(reqBuf, 5);
+                reqBuf.writeUInt16BE(Number(targetPort), 5 + hostBuf.length);
+                rawSocket.write(reqBuf);
+            }
+            if (stage === 'connect') {
+                if (buf.length < 4) return;
+                if (buf[0] !== 0x05) {
+                    finishError(new Error(`Proxy relay SOCKS5 invalid reply version (${buf[0]})`));
+                    return;
+                }
+                if (buf[1] !== 0x00) {
+                    finishError(new Error(`Proxy relay SOCKS5 CONNECT failed (rep=${buf[1]})`));
+                    return;
+                }
+                const atyp = buf[3];
+                let need = 4;
+                if (atyp === 0x01) {
+                    need = 4 + 4 + 2;
+                } else if (atyp === 0x04) {
+                    need = 4 + 16 + 2;
+                } else if (atyp === 0x03) {
+                    if (buf.length < 5) return;
+                    need = 4 + 1 + buf[4] + 2;
+                } else {
+                    finishError(new Error(`Proxy relay SOCKS5 unsupported ATYP (${atyp})`));
+                    return;
+                }
+                if (buf.length < need) return;
+                rawSocket.removeListener('data', onData);
+                const extra = buf.subarray(need);
+                if (extra.length > 0) rawSocket.unshift(extra);
+                settled = true;
+                clearTimeout(timer);
+                resolve(rawSocket);
+            }
+        };
+
+        rawSocket.once('connect', () => {
+            rawSocket.on('data', onData);
+            rawSocket.write(Buffer.from([0x05, 0x01, 0x00]));
+        });
+        rawSocket.once('end', () => finishError(new Error('Proxy relay closed connection during SOCKS5 handshake')));
+        rawSocket.once('close', () => finishError(new Error('Proxy relay closed connection during SOCKS5 handshake')));
+        rawSocket.once('error', (err) => finishError(err));
+    });
+}
+
+function upgradeRawSocketToTls(rawSocket, targetHost, timeoutMs = 10_000) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const tlsSocket = tls.connect({
+            socket: rawSocket,
+            servername: targetHost
+        });
+        const finishError = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { tlsSocket.destroy(); } catch {}
+            try { rawSocket.destroy(); } catch {}
+            reject(err);
+        };
+        const timer = setTimeout(() => {
+            finishError(new Error('TLS handshake via proxy relay timed out'));
+        }, timeoutMs);
+        timer.unref?.();
+
+        tlsSocket.once('secureConnect', () => {
+            if (settled) {
+                try { tlsSocket.destroy(); } catch {}
+                return;
+            }
+            settled = true;
+            clearTimeout(timer);
+            resolve(tlsSocket);
+        });
+        tlsSocket.once('error', (err) => finishError(err));
+        tlsSocket.once('close', () => finishError(new Error('TLS socket closed before secureConnect')));
+    });
+}
+
+async function openHttpsSocketViaLocalRelay(
+    relayPort,
+    targetHost,
+    targetPort = 443,
+    timeoutMs = 10_000,
+    { relayKind = null, relayEngine = null } = {}
+) {
+    const kind = String(relayKind || '').trim().toLowerCase();
+    const isSocks5 = kind === 'socks5' || kind === 'socks5h';
+    const isMixed = relayEngine === 'xfrpc-netd';
+    const protocols = isSocks5
+        ? (isMixed ? ['socks5', 'http'] : ['socks5'])
+        : (isMixed ? ['http', 'socks5'] : ['http']);
+
+    let lastErr = null;
+    for (const proto of protocols) {
+        const startedAt = Date.now();
+        try {
+            const rawSocket = proto === 'socks5'
+                ? await openTunnelViaSocks5Relay(relayPort, targetHost, targetPort, timeoutMs)
+                : await openTunnelViaHttpConnectRelay(relayPort, targetHost, targetPort, timeoutMs);
+            const elapsed = Date.now() - startedAt;
+            const remainingMs = Math.max(2500, timeoutMs - elapsed);
+            return await upgradeRawSocketToTls(rawSocket, targetHost, remainingMs);
+        } catch (err) {
+            lastErr = err;
+        }
+    }
+    throw lastErr || new Error('Proxy relay tunnel failed');
+}
+
+const GOOGLE_TRANSLATE_ENDPOINTS = [
+    {
+        host: 'translate.googleapis.com',
+        buildPath: (targetLang) => `/translate_a/t?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}`
+    },
+    {
+        host: 'clients5.google.com',
+        buildPath: (targetLang) => `/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}`
+    }
+];
+
+async function requestGoogleTranslateEndpoint(
+    texts,
+    { targetLang = 'zh-CN', relayPort = null, relayKind = null, relayEngine = null, endpoint = GOOGLE_TRANSLATE_ENDPOINTS[0] } = {}
+) {
     const formBody = texts.map((t) => `q=${encodeURIComponent(t)}`).join('&');
     const bodyBuf = Buffer.from(formBody, 'utf8');
-    const targetHost = 'translate.googleapis.com';
-    const targetPath = `/translate_a/t?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}`;
-    const preopenedTls = relayPort ? await openHttpsSocketViaLocalRelay(relayPort, targetHost, 443, 10_000) : null;
+    const targetHost = endpoint.host;
+    const targetPath = endpoint.buildPath(targetLang);
+    const preopenedTls = relayPort
+        ? await openHttpsSocketViaLocalRelay(relayPort, targetHost, 443, 12_000, { relayKind, relayEngine })
+        : null;
 
-    const rawJson = await new Promise((resolve, reject) => {
-        const req = https.request(
-            {
-                hostname: targetHost,
-                port: 443,
-                path: targetPath,
-                method: 'POST',
-                timeout: 12_000,
-                ...(preopenedTls ? { createConnection: () => preopenedTls, agent: false } : {}),
-                headers: {
-                    'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
-                    'Content-Length': bodyBuf.length,
-                    'Accept': 'application/json,text/plain,*/*',
-                    'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0',
-                    'Connection': 'close'
-                }
-            },
-            (res) => {
-                const chunks = [];
-                res.on('data', (c) => chunks.push(c));
-                res.on('end', () => {
-                    const txt = Buffer.concat(chunks).toString('utf8');
-                    if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
-                        resolve(txt);
-                    } else {
-                        reject(new Error(`Google Translate HTTP ${res.statusCode || 0}`));
+    let rawJson;
+    try {
+        rawJson = await new Promise((resolve, reject) => {
+            let settled = false;
+            const done = (fn, val) => {
+                if (settled) return;
+                settled = true;
+                fn(val);
+            };
+            const req = https.request(
+                {
+                    hostname: targetHost,
+                    port: 443,
+                    path: targetPath,
+                    method: 'POST',
+                    timeout: 14_000,
+                    ...(preopenedTls ? { createConnection: () => preopenedTls, agent: false } : {}),
+                    headers: {
+                        'Content-Type': 'application/x-www-form-urlencoded;charset=UTF-8',
+                        'Content-Length': bodyBuf.length,
+                        'Accept': 'application/json,text/plain,*/*',
+                        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:146.0) Gecko/20100101 Firefox/146.0',
+                        'Connection': 'close'
                     }
-                });
-            }
-        );
-        req.on('timeout', () => req.destroy(new Error('Google Translate request timed out')));
-        req.on('error', reject);
-        req.end(bodyBuf);
-    });
+                },
+                (res) => {
+                    const chunks = [];
+                    res.on('data', (c) => chunks.push(c));
+                    res.on('end', () => {
+                        const txt = Buffer.concat(chunks).toString('utf8');
+                        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 300) {
+                            done(resolve, txt);
+                        } else {
+                            const err = new Error(`Google Translate HTTP ${res.statusCode || 0}`);
+                            err.httpStatus = res.statusCode || 0;
+                            done(reject, err);
+                        }
+                    });
+                    res.on('error', (err) => done(reject, err));
+                }
+            );
+            req.on('timeout', () => {
+                const err = new Error('Google Translate request timed out');
+                err.code = 'translate_timeout';
+                req.destroy(err);
+            });
+            req.on('error', (err) => done(reject, err));
+            req.end(bodyBuf);
+        });
+    } finally {
+        if (preopenedTls && !preopenedTls.destroyed) {
+            try { preopenedTls.destroy(); } catch {}
+        }
+    }
 
     const parsed = JSON.parse(rawJson);
     if (!Array.isArray(parsed)) return texts;
@@ -6051,21 +6215,81 @@ async function googleTranslateBatch(texts, { targetLang = 'zh-CN', relayPort = n
     });
 }
 
+async function googleTranslateBatch(texts, { targetLang = 'zh-CN', relayPort = null, relayKind = null, relayEngine = null } = {}) {
+    if (!Array.isArray(texts) || texts.length === 0) return [];
+    let lastErr = null;
+    for (let attempt = 0; attempt < GOOGLE_TRANSLATE_ENDPOINTS.length; attempt += 1) {
+        const endpoint = GOOGLE_TRANSLATE_ENDPOINTS[attempt];
+        try {
+            return await requestGoogleTranslateEndpoint(texts, {
+                targetLang,
+                relayPort,
+                relayKind,
+                relayEngine,
+                endpoint
+            });
+        } catch (err) {
+            lastErr = err;
+            if (attempt + 1 < GOOGLE_TRANSLATE_ENDPOINTS.length) {
+                await new Promise((r) => setTimeout(r, 250));
+            }
+        }
+    }
+    throw lastErr || new Error('Google Translate failed');
+}
+
+function withTranslateStepTimeout(promise, ms, label = 'evaluate') {
+    let timer = null;
+    return Promise.race([
+        promise,
+        new Promise((_, reject) => {
+            timer = setTimeout(() => {
+                const err = new Error(`页面响应超时（${label} > ${ms}ms）`);
+                err.code = 'translate_page_timeout';
+                reject(err);
+            }, ms);
+            timer.unref?.();
+        })
+    ]).finally(() => {
+        if (timer) clearTimeout(timer);
+    });
+}
+
+function classifyTranslateError(err) {
+    const msg = String(err?.message || err || '');
+    const httpStatus = Number(err?.httpStatus || 0);
+    if (httpStatus === 429 || /HTTP 429/i.test(msg)) {
+        return { code: 'translate_rate_limited', message: '谷歌翻译接口限流（HTTP 429），请稍后重试或切换代理出口' };
+    }
+    if (httpStatus === 403 || /HTTP 403/i.test(msg)) {
+        return { code: 'translate_forbidden', message: '当前代理出口访问谷歌翻译被拒（HTTP 403）' };
+    }
+    if (err?.code === 'translate_timeout' || /timed out|timeout/i.test(msg)) {
+        return { code: 'translate_timeout', message: '谷歌翻译请求超时（代理链路较慢或目标不可达）' };
+    }
+    if (/SOCKS5|Proxy relay|ECONNREFUSED|ECONNRESET|TLS socket closed/i.test(msg)) {
+        return { code: 'translate_proxy_error', message: `代理中继连接谷歌翻译失败：${msg}` };
+    }
+    return { code: 'translate_upstream_failed', message: `谷歌翻译失败：${msg || '未知错误'}` };
+}
+
 async function translateProfileActivePage(state, { profileId, targetLang = 'zh-CN' } = {}) {
     const id = String(profileId || '').trim();
     if (!id) throw new RpcError(400, '缺少环境 ID');
     const session = activeLocalProcesses.get(id);
     if (!session || session.closing) {
-        throw new RpcError(409, '请先手动打开该环境的浏览器窗口后再点击翻译');
+        throw new RpcError(409, '请先手动打开该环境的浏览器窗口后再点击翻译', 'window_not_open');
     }
     const profile = state.profiles.find((p) => p.id === id) || null;
     const linkedProxy = profile?.proxy_id ? state.proxies.find((px) => px.id === profile.proxy_id) : null;
     const relayPort = session.relay?.port || null;
+    const relayKind = session.relay?.kind || linkedProxy?.kind || null;
+    const relayEngine = session.relay?.engine || null;
     if (linkedProxy?.host && linkedProxy?.port && !relayPort) {
-        throw new RpcError(502, '该环境已绑定代理但本地代理中继未就绪，已拒绝直连谷歌翻译以防泄漏本机 IP');
+        throw new RpcError(502, '该环境已绑定代理但本地代理中继未就绪，已拒绝直连谷歌翻译以防泄漏本机 IP', 'proxy_not_ready');
     }
     if (!session.pwContext) {
-        throw new RpcError(409, '当前窗口处于降级直启模式，不支持页内无痕翻译');
+        throw new RpcError(409, '当前窗口处于降级直启模式，不支持页内无痕翻译', 'direct_launch_unsupported');
     }
 
     const pages = session.pwContext.pages().filter((p) => {
@@ -6080,30 +6304,77 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         return { ok: true, mode: 'empty', translatedCount: 0 };
     }
 
-    let targetPage = pages[pages.length - 1];
-    for (let i = pages.length - 1; i >= 0; i -= 1) {
-        const candidate = pages[i];
+    const webPages = pages.filter((p) => {
         try {
-            const stateInfo = await candidate.evaluate(() => ({
-                visible: document.visibilityState === 'visible',
-                focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false
-            }));
+            const u = p.url() || '';
+            return !u.startsWith('file:');
+        } catch {
+            return true;
+        }
+    });
+    const probeOrder = webPages.length > 0 ? [...webPages, ...pages.filter((p) => !webPages.includes(p))] : pages;
+    let targetPage = webPages.length > 0 ? webPages[webPages.length - 1] : pages[pages.length - 1];
+    let firstVisibleWebPage = null;
+    let firstVisibleAnyPage = null;
+    for (let i = probeOrder.length - 1; i >= 0; i -= 1) {
+        const candidate = probeOrder[i];
+        try {
+            const stateInfo = await withTranslateStepTimeout(
+                candidate.evaluate(() => ({
+                    visible: document.visibilityState === 'visible',
+                    focused: typeof document.hasFocus === 'function' ? document.hasFocus() : false
+                })),
+                1500,
+                'probe-visibility'
+            );
+            const isWeb = !(candidate.url() || '').startsWith('file:');
             if (stateInfo?.visible && stateInfo?.focused) {
                 targetPage = candidate;
+                firstVisibleWebPage = isWeb ? candidate : firstVisibleWebPage;
+                firstVisibleAnyPage = candidate;
                 break;
             }
             if (stateInfo?.visible) {
-                targetPage = candidate;
+                if (isWeb && !firstVisibleWebPage) firstVisibleWebPage = candidate;
+                if (!firstVisibleAnyPage) firstVisibleAnyPage = candidate;
             }
-        } catch {}
+        } catch {
+            // Skip stalled or navigating tabs instead of hanging the entire translation
+        }
+    }
+    if (firstVisibleWebPage) {
+        targetPage = firstVisibleWebPage;
+    } else if (firstVisibleAnyPage) {
+        targetPage = firstVisibleAnyPage;
     }
 
     session.translatedPages ??= new WeakMap();
     const currentUrl = targetPage.url() || '';
     const prevState = session.translatedPages.get(targetPage) || null;
+    const activeReversePairs = prevState?.active && prevState.url === currentUrl ? prevState.reversePairs : [];
 
-    // Collect current visible non-Chinese source strings (and check whether previous translation is still active)
-    const domScan = await targetPage.evaluate((existingReversePairs) => {
+    // Include the main frame plus live child frames (e.g. embedded Google Account / OAuth / payment iframes)
+    const candidateFrames = (() => {
+        try {
+            const all = typeof targetPage.frames === 'function' ? targetPage.frames() : [targetPage.mainFrame()];
+            return all
+                .filter((f) => {
+                    try {
+                        if (!f || (typeof f.isDetached === 'function' && f.isDetached())) return false;
+                        const u = f.url() || '';
+                        return !u.startsWith('about:') && !u.startsWith('moz-extension:');
+                    } catch {
+                        return false;
+                    }
+                })
+                .slice(0, 12);
+        } catch {
+            return [targetPage];
+        }
+    })();
+    const liveFrames = candidateFrames.length > 0 ? candidateFrames : [targetPage];
+
+    const domScanEval = (existingReversePairs) => {
         const reverseLookup = new Map(Array.isArray(existingReversePairs) ? existingReversePairs : []);
         const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'MATH', 'OPTION']);
         const uniqueForeign = [];
@@ -6124,63 +6395,114 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         const isElementVisible = (el) => {
             if (!el || el.nodeType !== 1) return false;
             if (el.closest?.('[contenteditable="true"], [translate="no"], .notranslate')) return false;
-            if (typeof el.checkVisibility === 'function') {
-                try { return el.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }); } catch {}
+            let cur = el;
+            while (cur && cur.nodeType === 1) {
+                const style = window.getComputedStyle?.(cur);
+                if (style) {
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') {
+                        return false;
+                    }
+                    if (style.display === 'contents') {
+                        cur = cur.parentElement;
+                        continue;
+                    }
+                }
+                if (typeof cur.checkVisibility === 'function') {
+                    try {
+                        return cur.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true });
+                    } catch {}
+                }
+                return cur.getClientRects?.().length > 0;
             }
-            return el.getClientRects?.().length > 0;
+            return true;
+        };
+
+        const recordString = (core) => {
+            if (!core) return;
+            if (reverseLookup.has(core)) {
+                alreadyTranslatedHits += 1;
+                return;
+            }
+            if (isMostlyCjkOrNonTranslatable(core)) return;
+            if (!seen.has(core) && uniqueForeign.length < 320) {
+                seen.add(core);
+                uniqueForeign.push(core);
+            }
+        };
+
+        const walkRoot = (root) => {
+            if (!root) return;
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+            let node;
+            while ((node = walker.nextNode())) {
+                if (node.nodeType === 1) {
+                    if (node.shadowRoot) {
+                        walkRoot(node.shadowRoot);
+                    }
+                    continue;
+                }
+                const parent = node.parentElement;
+                if (!parent || SKIP_TAGS.has(parent.tagName) || !isElementVisible(parent)) continue;
+                recordString((node.nodeValue || '').trim());
+            }
+            if (typeof root.querySelectorAll === 'function') {
+                for (const el of root.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
+                    if (!isElementVisible(el)) continue;
+                    const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
+                    recordString((el.getAttribute(attrName) || '').trim());
+                }
+            }
         };
 
         if (document.body) {
-            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-            let node;
-            while ((node = walker.nextNode())) {
-                const parent = node.parentElement;
-                if (!parent || SKIP_TAGS.has(parent.tagName) || !isElementVisible(parent)) continue;
-                const core = (node.nodeValue || '').trim();
-                if (!core) continue;
-                if (reverseLookup.has(core)) {
-                    alreadyTranslatedHits += 1;
-                    continue;
-                }
-                if (isMostlyCjkOrNonTranslatable(core)) continue;
-                if (!seen.has(core) && uniqueForeign.length < 320) {
-                    seen.add(core);
-                    uniqueForeign.push(core);
-                }
-            }
-            for (const el of document.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
-                if (!isElementVisible(el)) continue;
-                const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
-                const core = (el.getAttribute(attrName) || '').trim();
-                if (!core) continue;
-                if (reverseLookup.has(core)) {
-                    alreadyTranslatedHits += 1;
-                    continue;
-                }
-                if (isMostlyCjkOrNonTranslatable(core)) continue;
-                if (!seen.has(core) && uniqueForeign.length < 320) {
-                    seen.add(core);
-                    uniqueForeign.push(core);
-                }
-            }
+            walkRoot(document.body);
         }
         return { uniqueForeign, alreadyTranslatedHits };
-    }, prevState?.active && prevState.url === currentUrl ? prevState.reversePairs : []);
+    };
+
+    const mergedUniqueForeign = [];
+    const mergedSeen = new Set();
+    let totalAlreadyTranslatedHits = 0;
+    const activeFrames = [];
+    for (const frame of liveFrames) {
+        try {
+            const scan = await withTranslateStepTimeout(
+                frame.evaluate(domScanEval, activeReversePairs),
+                3500,
+                'dom-scan'
+            );
+            activeFrames.push(frame);
+            totalAlreadyTranslatedHits += Number(scan?.alreadyTranslatedHits || 0);
+            for (const s of scan?.uniqueForeign || []) {
+                if (!mergedSeen.has(s) && mergedUniqueForeign.length < 320) {
+                    mergedSeen.add(s);
+                    mergedUniqueForeign.push(s);
+                }
+            }
+        } catch {
+            // Skip cross-origin / stalled / detached frame
+        }
+    }
 
     // Smart Toggle: if already translated on this URL and no meaningful new foreign blocks appeared, restore original text!
     if (
         prevState?.active &&
         prevState.url === currentUrl &&
-        domScan.alreadyTranslatedHits > 0 &&
-        domScan.uniqueForeign.length <= 2
+        totalAlreadyTranslatedHits > 0 &&
+        mergedUniqueForeign.length <= 2
     ) {
-        const restoredCount = await targetPage.evaluate((reversePairs) => {
+        const restoreEval = (reversePairs) => {
             const rev = new Map(reversePairs);
             let count = 0;
-            if (document.body) {
-                const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+            const walkRestore = (root) => {
+                if (!root) return;
+                const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
                 let node;
                 while ((node = walker.nextNode())) {
+                    if (node.nodeType === 1) {
+                        if (node.shadowRoot) walkRestore(node.shadowRoot);
+                        continue;
+                    }
                     const raw = node.nodeValue || '';
                     const core = raw.trim();
                     if (core && rev.has(core)) {
@@ -6190,22 +6512,34 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
                         count += 1;
                     }
                 }
-                for (const el of document.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
-                    const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
-                    const core = (el.getAttribute(attrName) || '').trim();
-                    if (core && rev.has(core)) {
-                        el.setAttribute(attrName, rev.get(core));
-                        count += 1;
+                if (typeof root.querySelectorAll === 'function') {
+                    for (const el of root.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
+                        const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
+                        const core = (el.getAttribute(attrName) || '').trim();
+                        if (core && rev.has(core)) {
+                            el.setAttribute(attrName, rev.get(core));
+                            count += 1;
+                        }
                     }
                 }
-            }
+            };
+            if (document.body) walkRestore(document.body);
             return count;
-        }, prevState.reversePairs);
+        };
+
+        let restoredCount = 0;
+        for (const frame of activeFrames) {
+            try {
+                restoredCount += Number(
+                    await withTranslateStepTimeout(frame.evaluate(restoreEval, prevState.reversePairs), 3500, 'dom-restore')
+                ) || 0;
+            } catch {}
+        }
         prevState.active = false;
         return { ok: true, mode: 'restored', translatedCount: restoredCount, url: currentUrl };
     }
 
-    const sourceList = domScan.uniqueForeign;
+    const sourceList = mergedUniqueForeign;
     if (sourceList.length === 0) {
         return { ok: true, mode: 'already_zh', translatedCount: 0, url: currentUrl };
     }
@@ -6225,16 +6559,33 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     if (curChunk.length > 0) chunks.push(curChunk);
 
     const translatedChunks = new Array(chunks.length);
+    const chunkErrors = [];
     const concurrency = Math.min(3, chunks.length);
     let cursor = 0;
     await Promise.all(
         Array.from({ length: concurrency }, async () => {
             while (cursor < chunks.length) {
                 const idx = cursor++;
-                translatedChunks[idx] = await googleTranslateBatch(chunks[idx], { targetLang, relayPort });
+                try {
+                    translatedChunks[idx] = await googleTranslateBatch(chunks[idx], {
+                        targetLang,
+                        relayPort,
+                        relayKind,
+                        relayEngine
+                    });
+                } catch (err) {
+                    chunkErrors.push(err);
+                    translatedChunks[idx] = null;
+                }
             }
         })
     );
+
+    const succeededCount = translatedChunks.filter(Array.isArray).length;
+    if (succeededCount === 0 && chunkErrors.length > 0) {
+        const classified = classifyTranslateError(chunkErrors[0]);
+        throw new RpcError(502, classified.message, classified.code);
+    }
 
     const forwardPairs = [];
     const reverseMap = new Map(prevState?.url === currentUrl ? prevState.reversePairs : []);
@@ -6249,14 +6600,19 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         });
     });
 
-    const replacedNodes = await targetPage.evaluate((pairs) => {
+    const applyEval = (pairs) => {
         const fwd = new Map(pairs);
         const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'SVG', 'MATH', 'OPTION']);
         let count = 0;
-        if (document.body && fwd.size > 0) {
-            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const walkApply = (root) => {
+            if (!root || fwd.size === 0) return;
+            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
             let node;
             while ((node = walker.nextNode())) {
+                if (node.nodeType === 1) {
+                    if (node.shadowRoot) walkApply(node.shadowRoot);
+                    continue;
+                }
                 const parent = node.parentElement;
                 if (!parent || SKIP_TAGS.has(parent.tagName)) continue;
                 if (parent.closest?.('[contenteditable="true"], [translate="no"], .notranslate')) continue;
@@ -6269,17 +6625,29 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
                     count += 1;
                 }
             }
-            for (const el of document.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
-                const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
-                const core = (el.getAttribute(attrName) || '').trim();
-                if (core && fwd.has(core)) {
-                    el.setAttribute(attrName, fwd.get(core));
-                    count += 1;
+            if (typeof root.querySelectorAll === 'function') {
+                for (const el of root.querySelectorAll('input[placeholder], textarea[placeholder], input[type="submit"][value], input[type="button"][value]')) {
+                    const attrName = el.hasAttribute('placeholder') ? 'placeholder' : 'value';
+                    const core = (el.getAttribute(attrName) || '').trim();
+                    if (core && fwd.has(core)) {
+                        el.setAttribute(attrName, fwd.get(core));
+                        count += 1;
+                    }
                 }
             }
-        }
+        };
+        if (document.body && fwd.size > 0) walkApply(document.body);
         return count;
-    }, forwardPairs);
+    };
+
+    let replacedNodes = 0;
+    for (const frame of activeFrames) {
+        try {
+            replacedNodes += Number(
+                await withTranslateStepTimeout(frame.evaluate(applyEval, forwardPairs), 3500, 'dom-apply')
+            ) || 0;
+        } catch {}
+    }
 
     session.translatedPages.set(targetPage, {
         url: currentUrl,
@@ -6291,7 +6659,8 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
         ok: true,
         mode: 'translated',
         translatedCount: replacedNodes || forwardPairs.length,
-        url: currentUrl
+        url: currentUrl,
+        partial: chunkErrors.length > 0
     };
 }
 
@@ -7458,7 +7827,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                     profile,
                                     pid: live,
                                     runtimeRoot,
-                                    rpcPort: getBoundServerPort()
+                                    rpcPort: getBoundServerPort(),
+                                    rpcToken: STUDIO_INTERNAL_TOKEN
                                 });
                             }
                             break;
@@ -7537,7 +7907,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 profile,
                 pid: browserPid,
                 runtimeRoot,
-                rpcPort: getBoundServerPort()
+                rpcPort: getBoundServerPort(),
+                rpcToken: STUDIO_INTERNAL_TOKEN
             });
         }
         child.once('exit', cleanupSession);
@@ -15566,6 +15937,9 @@ export const __serverTestHooks = {
     isCloudBlockedNavigationUrl,
     getCloudProtectedPorts,
     launchLocalBrowserWindowImpl,
+    openHttpsSocketViaLocalRelay,
+    googleTranslateBatch,
+    translateProfileActivePage,
     handleRpc,
     loadState,
     saveState,
