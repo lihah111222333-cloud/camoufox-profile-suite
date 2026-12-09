@@ -901,7 +901,15 @@ export class FlowRunner {
 
         // 方向匹配型：投票 → 点箭头 → 提交
         if (/arkose|direction/i.test(kind) || step?.visionMode === 'direction') {
-            const r = await vision.matchDirectionVoted({ imageBase64: base64 });
+            // 方向匹配（Arkose FunCaptcha）是 Qwen adapter（createVisionCaptcha）独有的能力，
+            // DeepSeek adapter 只实现了 askJson。而 CLI 的 buildVision 让 DeepSeek 当 primary，
+            // 于是 vision.matchDirectionVoted 必然 undefined —— 2026-12-09 figma 就崩在这里，
+            // 表现为 CAPTCHA_BLOCKED「提交被挑战拦截」，真实原因却是 TypeError。
+            // 这里按能力探测选通道：primary 有就用，否则退到 visionFallback，都没有就转人工。
+            const dirVision = [vision, this.deps.visionFallback]
+                .find((v) => v && typeof v.matchDirectionVoted === 'function');
+            if (!dirVision) { this.log('[vision] 当前视觉通道无方向匹配能力（Arkose 需要 Qwen 通道），转人工'); return false; }
+            const r = await dirVision.matchDirectionVoted({ imageBase64: base64 });
             if (!r?.reliable) { this.log(`[vision] 方向判定不可靠（${r?.reason}），转人工`); return false; }
             this.log(`[vision] 方向匹配可信：dir=${r.click_direction} count=${r.click_count}（${r.agree}/${r.samples}, conf=${r.avgConfidence}）`);
             const arrowSel = r.click_direction === 'left'
