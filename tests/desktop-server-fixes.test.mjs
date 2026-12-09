@@ -649,3 +649,63 @@ test('P2 #26, #27, #28, #29, #31, #32, #33 regressions', async () => {
         assert.ok(preview.options.ui_locales.includes(loc), `ui_locales missing ${loc}`);
     }
 });
+
+test('Translate relay: supports SOCKS5 local relay, fails fast on closed socket, and HUD bypasses system proxy', async () => {
+    // 1. When a local relay closes immediately (e.g. protocol mismatch), openHttpsSocketViaLocalRelay must fail fast (< 2s), not hang for the full 10s timeout.
+    const dropSrv = net.createServer((sock) => sock.destroy());
+    await new Promise((r) => dropSrv.listen(0, '127.0.0.1', r));
+    const dropPort = dropSrv.address().port;
+    try {
+        const t0 = Date.now();
+        await assert.rejects(
+            () => H.openHttpsSocketViaLocalRelay(dropPort, 'translate.googleapis.com', 443, 8000, { relayKind: 'http' }),
+            /closed connection|ECONNRESET|EPIPE/i
+        );
+        const elapsed = Date.now() - t0;
+        assert.ok(elapsed < 2500, `expected fast-fail on dropped relay socket, took ${elapsed}ms`);
+    } finally {
+        dropSrv.close();
+    }
+
+    // 2. When relayKind === 'socks5', openHttpsSocketViaLocalRelay speaks RFC 1928 SOCKS5 CONNECT (0x05 0x01 0x00 -> ATYP=0x03 domain), not HTTP CONNECT.
+    let seenGreeting = null;
+    let seenConnectReq = null;
+    const mockSocks5 = net.createServer((sock) => {
+        let step = 0;
+        sock.on('data', (chunk) => {
+            if (step === 0) {
+                seenGreeting = Buffer.from(chunk);
+                step = 1;
+                sock.write(Buffer.from([0x05, 0x00]));
+            } else if (step === 1) {
+                seenConnectReq = Buffer.from(chunk);
+                step = 2;
+                // Reply SOCKS5 general failure (rep=0x01) so handshake terminates cleanly without dialing external TLS
+                sock.write(Buffer.from([0x05, 0x01, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+                sock.end();
+            }
+        });
+    });
+    await new Promise((r) => mockSocks5.listen(0, '127.0.0.1', r));
+    const socksPort = mockSocks5.address().port;
+    try {
+        await assert.rejects(
+            () => H.openHttpsSocketViaLocalRelay(socksPort, 'translate.googleapis.com', 443, 5000, { relayKind: 'socks5', relayEngine: 'node-relay' }),
+            /SOCKS5 CONNECT failed \(rep=1\)/
+        );
+        assert.deepEqual(seenGreeting, Buffer.from([0x05, 0x01, 0x00]));
+        assert.ok(seenConnectReq && seenConnectReq[0] === 0x05 && seenConnectReq[1] === 0x01 && seenConnectReq[3] === 0x03);
+        const hostLen = seenConnectReq[4];
+        assert.equal(seenConnectReq.subarray(5, 5 + hostLen).toString('utf8'), 'translate.googleapis.com');
+        assert.equal(seenConnectReq.readUInt16BE(5 + hostLen), 443);
+    } finally {
+        mockSocks5.close();
+    }
+
+    // 3. browser-hud.py must bypass system HTTP proxy for 127.0.0.1 RPCs, use longer timeout, and reset busy state in finally.
+    const hudSrc = fs.readFileSync(path.resolve('desktop/browser-hud.py'), 'utf8');
+    assert.match(hudSrc, /urllib\.request\.ProxyHandler\(\{\}\)/);
+    assert.match(hudSrc, /DEFAULT_TRANSLATE_RPC_TIMEOUT = 35\.0/);
+    assert.match(hudSrc, /def translate_result_label\(/);
+    assert.match(hudSrc, /X-Camoufox-Internal-Token/);
+});

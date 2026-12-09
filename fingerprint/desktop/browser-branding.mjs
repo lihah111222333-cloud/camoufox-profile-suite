@@ -1890,7 +1890,7 @@ export function purgeStaleHudPayloads(runtimeRoot, { maxAgeMs = 15000, nowMs = D
  * bound to a specific browser PID. Automatically hides when another app/window is
  * frontmost and exits automatically when the browser closes.
  */
-export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0 }) {
+export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0, rpcToken = '' }) {
     if (process.platform !== 'darwin' || !pid || !profile) return null;
     const email = String(profile.account_email || '').trim();
     const password = String(profile.account_password || '');
@@ -1916,6 +1916,7 @@ export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0 
         pid: Number(pid),
         profile_id: String(profile.id || ''),
         rpc_port: Number(rpcPort || 0),
+        rpc_token: String(rpcToken || '').trim(),
         serial: profile.serial_number != null ? String(profile.serial_number) : '•',
         email,
         password,

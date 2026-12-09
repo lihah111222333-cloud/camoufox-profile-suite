@@ -117,7 +117,7 @@ function buildAppHotPatch(edition, version) {
     pkg.version = version;
     fs.writeFileSync(path.join(stage, 'desktop', 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
 
-    for (const f of ['profile-sync.mjs', 'local-cloud-sync.mjs', 'edge-client.mjs', 'proxy-relay.mjs', 'netd-bridge.mjs', 'browser-branding.mjs']) {
+    for (const f of ['profile-sync.mjs', 'local-cloud-sync.mjs', 'edge-client.mjs', 'proxy-relay.mjs', 'netd-bridge.mjs', 'browser-branding.mjs', 'browser-hud.py']) {
         const p = path.join(desktopDir, f);
         if (fs.existsSync(p)) fs.copyFileSync(p, path.join(stage, 'desktop', f));
     }

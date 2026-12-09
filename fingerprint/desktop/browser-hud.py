@@ -32,6 +32,8 @@ import objc
 # 22s used to abort legitimate slow exits and collapse every failure into "转换失败".
 DEFAULT_QR_RPC_TIMEOUT = 45.0
 QR_TIMEOUT_ENV = "CAMOUFOX_QR_RPC_TIMEOUT"
+DEFAULT_TRANSLATE_RPC_TIMEOUT = 35.0
+TRANSLATE_TIMEOUT_ENV = "CAMOUFOX_TRANSLATE_RPC_TIMEOUT"
 
 
 def compute_totp(secret_or_uri: str, step_offset: int = 0):
@@ -154,6 +156,55 @@ def resolve_qr_rpc_timeout(payload: dict) -> float:
     return value
 
 
+def resolve_translate_rpc_timeout(payload: dict) -> float:
+    raw = payload.get("translate_rpc_timeout") or os.environ.get(TRANSLATE_TIMEOUT_ENV) or ""
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_TRANSLATE_RPC_TIMEOUT
+    if value <= 0 or value > 600:
+        return DEFAULT_TRANSLATE_RPC_TIMEOUT
+    return value
+
+
+def translate_result_label(res_json: dict) -> str:
+    """Map a translate_profile_page RPC response (success or error) to a concise button label."""
+    if not isinstance(res_json, dict):
+        return "⚠ 翻译失败"
+    if res_json.get("ok") is False:
+        code = str(res_json.get("code") or "")
+        detail = str(res_json.get("message") or res_json.get("error") or "")
+        by_code = {
+            "window_not_open": "⚠ 窗口未开",
+            "proxy_not_ready": "⚠ 代理未就绪",
+            "direct_launch_unsupported": "⚠ 不支持直启",
+            "translate_rate_limited": "⚠ 翻译限流",
+            "translate_forbidden": "⚠ 出口被拒",
+            "translate_timeout": "⚠ 翻译超时",
+            "translate_proxy_error": "⚠ 代理异常",
+            "translate_page_timeout": "⚠ 页面无响应",
+        }
+        if code in by_code:
+            return by_code[code]
+        if detail:
+            return f"⚠ {shorten_label(detail, 10)}"
+        return "⚠ 翻译失败"
+
+    result = res_json.get("result")
+    result = result if isinstance(result, dict) else {}
+    mode = str(result.get("mode") or "")
+    count = int(result.get("translatedCount") or 0)
+    if mode == "restored":
+        return "↩ 已还原"
+    if mode == "opened_tab":
+        return "✓ 谷歌翻译"
+    if mode == "empty":
+        return "⚠ 无网页"
+    if mode == "already_zh" or count == 0:
+        return "✓ 已是中文"
+    return "✓ 已译中文"
+
+
 def shorten_label(text: str, limit: int = 16) -> str:
     cleaned = " ".join(str(text or "").split())
     if not cleaned:
@@ -215,6 +266,7 @@ class HudController(Foundation.NSObject):
         self.target_pid = int(payload.get("pid") or 0)
         self.profile_id = str(payload.get("profile_id") or "").strip()
         self.rpc_port = int(payload.get("rpc_port") or 0)
+        self.rpc_token = str(payload.get("rpc_token") or "").strip()
         self.serial = str(payload.get("serial") or "•")
         self.email = str(payload.get("email") or "").strip()
         self.password = str(payload.get("password") or "")
@@ -224,12 +276,17 @@ class HudController(Foundation.NSObject):
         self.flash_until = 0.0
         self.flash_text = ""
         self.translate_busy = False
+        self.translate_started_at = 0.0
         self.translate_flash_until = 0.0
         self.translate_flash_text = ""
+        self.translate_rpc_timeout = resolve_translate_rpc_timeout(payload)
         self.qr_busy = False
+        self.qr_started_at = 0.0
         self.qr_flash_until = 0.0
         self.qr_flash_text = ""
         self.qr_rpc_timeout = resolve_qr_rpc_timeout(payload)
+        # Never detour loopback 127.0.0.1 RPCs through macOS system HTTP/VPN proxies (e.g. 127.0.0.1:1082).
+        self._loopback_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.panel = None
         self.translate_btn = None
         self.qr_btn = None
@@ -387,7 +444,9 @@ class HudController(Foundation.NSObject):
             self._set_btn_text(self.translate_btn, "⏳ 翻译中", (0.96, 0.92, 0.55, 1.0), 11.2, False)
             return
         if time.time() < self.translate_flash_until and self.translate_flash_text:
-            self._set_btn_text(self.translate_btn, self.translate_flash_text, (0.68, 0.99, 0.85, 1.0), 11.2, False)
+            is_err = self.translate_flash_text.startswith(("⚠", "⛔"))
+            fg = (1.0, 0.78, 0.52, 1.0) if is_err else (0.68, 0.99, 0.85, 1.0)
+            self._set_btn_text(self.translate_btn, self.translate_flash_text, fg, 11.2, False)
             return
         self._set_btn_text(self.translate_btn, "🌐 译中文", (1.0, 1.0, 1.0, 0.96), 11.5, False)
 
@@ -418,53 +477,113 @@ class HudController(Foundation.NSObject):
             fg = (1.0, 0.72, 0.35, 1.0) if rem <= 6 else (0.56, 0.98, 0.88, 1.0)
             self._set_btn_text(self.totp_btn, formatted, fg, 12.0, True)
 
-    def onFinishTranslate_(self, label):
+    @objc.python_method
+    def _build_rpc_request(self, port: int, method: str, params: dict):
+        url = f"http://127.0.0.1:{port}/rpc"
+        body = json.dumps({"method": method, "params": params}).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Origin": f"http://127.0.0.1:{port}",
+        }
+        if self.rpc_token:
+            headers["X-Camoufox-Internal-Token"] = self.rpc_token
+        return urllib.request.Request(url, data=body, headers=headers, method="POST")
+
+    def onFinishTranslate_(self, payload):
+        label = "✓ 已译中文"
+        detail = ""
+        try:
+            if hasattr(payload, "objectForKey_"):
+                label = str(payload.objectForKey_("label") or label)
+                detail = str(payload.objectForKey_("detail") or "")
+            else:
+                label = str(payload or label)
+        except Exception:
+            label = str(payload or label)
         self.translate_busy = False
-        self.translate_flash_text = str(label or "✓ 已译中文")
-        self.translate_flash_until = time.time() + 1.6
+        self.translate_started_at = 0.0
+        self.translate_flash_text = label
+        is_err = label.startswith(("⚠", "⛔"))
+        self.translate_flash_until = time.time() + (2.4 if is_err else 1.6)
+        if self.translate_btn is not None:
+            try:
+                self.translate_btn.setToolTip_(detail or label)
+            except Exception:
+                pass
         self._refresh_translate_btn()
 
     def onTranslateZh_(self, _sender):
         if self.translate_busy or self.rpc_port <= 0 or not self.profile_id:
             return
         self.translate_busy = True
+        self.translate_started_at = time.time()
         self._refresh_translate_btn()
         port = self.rpc_port
         prof_id = self.profile_id
+        t_timeout = self.translate_rpc_timeout
+        opener = self._loopback_opener
 
         def worker():
-            label = "✓ 已译中文"
+            label = "⚠ 翻译失败"
+            detail = ""
             try:
-                url = f"http://127.0.0.1:{port}/rpc"
-                body = json.dumps({
-                    "method": "translate_profile_page",
-                    "params": {"profileId": prof_id, "targetLang": "zh-CN"},
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    url,
-                    data=body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Origin": f"http://127.0.0.1:{port}",
-                    },
-                    method="POST",
+                req = self._build_rpc_request(
+                    port,
+                    "translate_profile_page",
+                    {"profileId": prof_id, "targetLang": "zh-CN"},
                 )
-                with urllib.request.urlopen(req, timeout=14) as resp:
+                with opener.open(req, timeout=t_timeout) as resp:
                     res_json = json.loads(resp.read().decode("utf-8"))
-                    result = res_json.get("result") or {}
-                    mode = result.get("mode")
-                    count = int(result.get("translatedCount") or 0)
-                    if mode == "restored":
-                        label = "↩ 已还原"
-                    elif mode == "opened_tab":
-                        label = "✓ 谷歌翻译"
-                    elif count == 0:
-                        label = "✓ 已是中文"
-                    else:
-                        label = "✓ 已译中文"
-            except Exception:
-                label = "⚠ 翻译失败"
-            self.performSelectorOnMainThread_withObject_waitUntilDone_("onFinishTranslate:", label, False)
+                label = translate_result_label(res_json)
+                result_obj = res_json.get("result") if isinstance(res_json, dict) else None
+                result_obj = result_obj if isinstance(result_obj, dict) else {}
+                if res_json.get("ok") is False:
+                    detail = str(res_json.get("message") or res_json.get("error") or label)
+                elif result_obj.get("partial"):
+                    detail = f"已翻译 {int(result_obj.get('translatedCount') or 0)} 处（部分片段请求失败）"
+                else:
+                    detail = label
+            except urllib.error.HTTPError as err:
+                payload = {}
+                try:
+                    payload = json.loads(err.read().decode("utf-8", "replace"))
+                except Exception:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                payload.setdefault("ok", False)
+                label = translate_result_label(payload)
+                detail = str(payload.get("message") or err.reason or f"HTTP {err.code}")
+                print(
+                    f"[browser-hud] Translate HTTP {err.code}: {detail}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except (socket.timeout, TimeoutError):
+                label = "⚠ 翻译超时"
+                detail = f"RPC 超时（{t_timeout:.0f}s）"
+                print(
+                    f"[browser-hud] Translate timed out after {t_timeout:.0f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except urllib.error.URLError as err:
+                if isinstance(getattr(err, "reason", None), (socket.timeout, TimeoutError)):
+                    label = "⚠ 翻译超时"
+                else:
+                    label = "⚠ 服务未响应"
+                detail = str(getattr(err, "reason", None) or err)
+                print(f"[browser-hud] Translate transport error: {err}", file=sys.stderr, flush=True)
+            except Exception as err:  # noqa: BLE001 - never let the HUD thread die silently
+                label = f"⚠ {shorten_label(err, 10)}" if str(err) else "⚠ 翻译失败"
+                detail = str(err)
+                print(f"[browser-hud] Translate failed: {err}", file=sys.stderr, flush=True)
+            finally:
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "onFinishTranslate:",
+                    {"label": label, "detail": detail},
+                    False,
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -480,6 +599,7 @@ class HudController(Foundation.NSObject):
         except Exception:
             label = str(payload or label)
         self.qr_busy = False
+        self.qr_started_at = 0.0
         self.qr_flash_text = label
         self.qr_flash_until = time.time() + 2.2
         # The bridge error text is longer than the 76px button: keep it discoverable as a tooltip.
@@ -494,30 +614,23 @@ class HudController(Foundation.NSObject):
         if self.qr_busy or self.rpc_port <= 0 or not self.profile_id:
             return
         self.qr_busy = True
+        self.qr_started_at = time.time()
         self._refresh_qr_btn()
         port = self.rpc_port
         prof_id = self.profile_id
         q_timeout = self.qr_rpc_timeout
+        opener = self._loopback_opener
 
         def worker():
             label = "⚠ 转换失败"
             qr_detail = ""
             try:
-                url = f"http://127.0.0.1:{port}/rpc"
-                body = json.dumps({
-                    "method": "profile.verifyAccount",
-                    "params": {"profileId": prof_id},
-                }).encode("utf-8")
-                req = urllib.request.Request(
-                    url,
-                    data=body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Origin": f"http://127.0.0.1:{port}",
-                    },
-                    method="POST",
+                req = self._build_rpc_request(
+                    port,
+                    "profile.verifyAccount",
+                    {"profileId": prof_id},
                 )
-                with urllib.request.urlopen(req, timeout=q_timeout) as resp:
+                with opener.open(req, timeout=q_timeout) as resp:
                     res_json = json.loads(resp.read().decode("utf-8"))
                 label = qr_failure_label(res_json)
                 result_obj = res_json.get("result") or {}
@@ -559,11 +672,12 @@ class HudController(Foundation.NSObject):
                 label = f"⚠ {shorten_label(err, 12)}" or "⚠ 转换失败"
                 qr_detail = str(err)
                 print(f"[browser-hud] QR downgrade failed: {err}", file=sys.stderr, flush=True)
-            self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                "onFinishQrToSms:",
-                {"label": label, "detail": qr_detail},
-                False,
-            )
+            finally:
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "onFinishQrToSms:",
+                    {"label": label, "detail": qr_detail},
+                    False,
+                )
 
         threading.Thread(target=worker, daemon=True).start()
 
@@ -611,6 +725,17 @@ class HudController(Foundation.NSObject):
         if self.dismissed or not is_pid_alive(self.target_pid):
             AppKit.NSApplication.sharedApplication().terminate_(None)
             return
+        now = time.time()
+        if self.translate_busy and self.translate_started_at > 0 and (now - self.translate_started_at) > (self.translate_rpc_timeout + 10.0):
+            self.translate_busy = False
+            self.translate_started_at = 0.0
+            self.translate_flash_text = "⚠ 翻译超时"
+            self.translate_flash_until = now + 2.4
+        if self.qr_busy and self.qr_started_at > 0 and (now - self.qr_started_at) > (self.qr_rpc_timeout + 10.0):
+            self.qr_busy = False
+            self.qr_started_at = 0.0
+            self.qr_flash_text = "⚠ 请求超时"
+            self.qr_flash_until = now + 2.2
         self._refresh_totp()
         front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
         front_pid = front.processIdentifier() if front else -1
