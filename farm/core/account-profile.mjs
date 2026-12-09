@@ -132,30 +132,47 @@ export function profileIdForAccount(key) {
  *   options  —— 透传给 camoufox 的启动选项
  * 返回 { session, profileId, reused }
  */
-export async function openAccountProfile({ key, proxy = null, options = {}, log = () => {}, skipProbe = false } = {}) {
+export async function openAccountProfile({ key = null, identityId = null, proxy = null, options = {}, log = () => {}, skipProbe = false } = {}) {
     const mod = await import(ROOT_IMPORT);
     const { createAndStartProfile, CamoufoxProfile } = mod;
-    const profileId = options.profileId || profileIdForAccount(key);
-    const safeName = 'acct_' + String(key || '').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 36);
+
+    // —— profileId 的归属（2026-12-09 模型改动）——
+    // 首选 identityId：一个身份根 = 一台设备 = 一个指纹，底下可挂多个账号；
+    // 兼容旧的 key（邮箱）：一个账号一个指纹，仅用于历史数据。
+    let identity = null;
+    if (identityId) {
+        const store = await import('./identity-store.mjs');
+        identity = store.getIdentity(identityId);
+        if (!identity) throw Object.assign(new Error('identity 不存在: ' + identityId), { code: 'ENOENT' });
+    }
+    const stableKey = identityId || key;
+    const profileId = options.profileId
+        || (identity ? identity.profileId : (await import('./identity-store.mjs')).profileIdForIdentity(stableKey));
+    const safeName = 'acct_' + String(identity ? identity.identityId : (key || '')).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 36);
 
     // —— 出口先探活，别等浏览器起来了才发现连不上 ——
-    // 优先级：显式传入的 proxy > 账本里该账号记录的 exit 分组 > profile 持久绑定
+    // 优先级：显式传入的 proxy > 身份的 exit > 旧账本里该账号的 exit > profile 持久绑定
     if (!proxy && !options.proxy) {
-        const ledgerExit = exitGroupFromLedger(key);
-        if (ledgerExit) {
-            const resolved = proxyByExitGroup(ledgerExit);
-            if (resolved) { log('未指定出口，沿用账本里记录的 ' + ledgerExit); proxy = resolved; }
-            else log('账本记录出口 ' + ledgerExit + ' 在 tunnels.json 里找不到，交给 profile 持久绑定');
+        let group = identity && identity.exit ? identity.exit : null;
+        if (group) log('未指定出口，沿用身份 ' + identity.identityId + ' 记录的 ' + group);
+        if (!group && key) {
+            group = exitGroupFromLedger(key);
+            if (group) log('未指定出口，沿用旧账本里该账号记录的 ' + group);
+        }
+        if (group) {
+            const resolved = proxyByExitGroup(group);
+            if (resolved) proxy = resolved;
+            else log('出口 ' + group + ' 在 tunnels.json 里找不到，交给 profile 持久绑定');
         }
     }
 
     if (proxy && !skipProbe) {
         const pr = await probeExit(proxy, { log });
         if (pr.state === 'DEAD') {
-            const ledgerExit = exitGroupFromLedger(key);
+            const ownerExit = (identity && identity.exit) || (key ? exitGroupFromLedger(key) : null);
             throw Object.assign(
-                new Error(`出口已死（${pr.detail}）。${ledgerExit ? '账本里该账号记录的是 ' + ledgerExit + '，' : ''}请换一个可用出口后重试`),
-                { code: 'EXIT_DEAD', exitProbe: pr, ledgerExit },
+                new Error(`出口已死（${pr.detail}）。${ownerExit ? (identity ? '身份 ' + identity.identityId + ' 记录的是 ' + ownerExit + '，' : '账本里该账号记录的是 ' + ownerExit + '，') : ''}请换一个可用出口后重试`),
+                { code: 'EXIT_DEAD', exitProbe: pr, ownerExit },
             );
         }
         if (pr.state === 'ALIVE') log('出口探活 ALIVE ' + (pr.ip || ''));
@@ -164,7 +181,7 @@ export async function openAccountProfile({ key, proxy = null, options = {}, log 
     try {
         const session = await createAndStartProfile(safeName, proxy, { ...options, profileId });
         log('新 profile ' + profileId);
-        return { session, profileId, reused: false };
+        return { session, profileId, identityId: identity ? identity.identityId : null, reused: false };
     } catch (err) {
         const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
         if (!isExist) throw err;
@@ -192,8 +209,8 @@ export async function openAccountProfile({ key, proxy = null, options = {}, log 
             if (!clearStaleLease(profileId, log)) throw startErr;
             const retry = new CamoufoxProfile(profileId, profilesDir ? { ...options, profilesDir } : { ...options });
             await retry.start();
-            return { session: retry, profileId, reused: true, recovered: true };
+            return { session: retry, profileId, identityId: identity ? identity.identityId : null, reused: true, recovered: true };
         }
-        return { session: mgr, profileId, reused: true };
+        return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: true };
     }
 }
