@@ -331,7 +331,36 @@ async function cmdLogin(args) {
             linkMatch: target.linkMatch || target.loginLinkMatch || null,
             log: (m) => console.log(m),
         });
-        if (!r.ok) { console.error('登录未确认成功，不落盘会话'); return 1; }
+        // 验证结果回写账本：注册成功 ≠ 能登录，口径要求只认「能登录」。
+        // 账本是 append-only 的 jsonl，这里读全量→改匹配行→原子写回。
+        const markVerified = async (verified) => {
+            try {
+                const fs = await import('node:fs');
+                const p = await import('node:path');
+                const f = p.join(process.cwd(), 'accounts', `${targetId}.jsonl`);
+                if (!fs.existsSync(f)) return;
+                const rows = fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+                let hit = null;
+                for (let i = rows.length - 1; i >= 0; i -= 1) {
+                    if (rows[i].email === email) { hit = rows[i]; break; }
+                }
+                if (!hit) return;
+                hit.loginVerified = verified;
+                hit.loginVerifiedAt = new Date().toISOString();
+                hit.loginLandingUrl = r.url || null;
+                if (verified) hit.status = 'activated';
+                fs.writeFileSync(f, rows.map((x) => JSON.stringify(x)).join('\n') + '\n');
+                console.log(`账本已回写: loginVerified=${verified}${verified ? ' status=activated' : ''}`);
+            } catch (e) {
+                console.log('账本回写失败: ' + String(e?.message || e).slice(0, 120));
+            }
+        };
+        if (!r.ok) {
+            await markVerified(false);
+            console.error('登录未确认成功，不落盘会话');
+            return 1;
+        }
+        await markVerified(true);
         const file = sessionPathFor({ target: targetId, email });
         const saved = await saveSessionState({ page, file, log: (m) => console.log(m) });
         console.log('会话已保存: ' + saved.file + `（cookies=${saved.cookies}）`);

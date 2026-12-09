@@ -234,7 +234,11 @@ async function runJob({ job, options, ledger, log }) {
                     lastName: id.lastName,
                     username: id.localpart,
                     password: id.password,
-                    email: id.email
+                    email: id.email,
+                    // 生日段要用：Google 的 birthdaygender 页必填 Day/Year + Month/Gender 两个自定义下拉。
+                    // 性别由 dob 稳定派生（同一身份每次跑都一致），避免同一账号生日/性别飘。
+                    dob: id.dob,
+                    gender: id.dob && (id.dob.month % 2 === 0) ? 'Female' : 'Male'
                 }, { profile: manager });
             }
         };
@@ -272,6 +276,43 @@ async function runJob({ job, options, ledger, log }) {
         await runner.run();
         record.status = 'success';
         log?.(`[${profileId}] 成功`);
+
+        // 注册成功后立刻把浏览器会话落盘：此时 page 处于登录态，是唯一能拿到
+        // 注册态 cookie 的时刻（关闭后 profile 目录虽在，但没有一份独立快照可比对）。
+        // 同时记下 profile 的实际目录 uuid —— 账本里的 profileId 是 farm 的逻辑名
+        // （= profile.json 的 title），实际目录是 profile-<uuid>，不记就只能全目录 grep。
+        let sessionPath = null;
+        let profileDir = null;
+        let profileUuid = null;
+        try {
+            const page = await manager.getPage();
+            profileDir = typeof manager.getProfileDir === 'function' ? manager.getProfileDir() : (manager.profileDir || null);
+            if (!profileDir) {
+                const cand = path.join(process.env.HOME || '', '.local', 'state', 'gmail-account-creator', 'profiles');
+                const { readdirSync, existsSync, readFileSync } = await import('node:fs');
+                if (existsSync(cand)) {
+                    for (const d of readdirSync(cand)) {
+                        try {
+                            const pj = JSON.parse(readFileSync(path.join(cand, d, 'profile.json'), 'utf8'));
+                            if (pj.title === profileId) { profileDir = path.join(cand, d); profileUuid = d; break; }
+                        } catch { /* 跳过坏文件 */ }
+                    }
+                }
+            } else {
+                profileUuid = path.basename(profileDir);
+            }
+            const sdir = path.join(process.cwd(), 'accounts', 'sessions');
+            mkdirSync(sdir, { recursive: true });
+            const safe = String(identity.email).replace(/[^a-zA-Z0-9._@-]/g, '_');
+            sessionPath = path.join(sdir, `${target.id}-${safe}.json`);
+            await page.context().storageState({ path: sessionPath });
+            const st = JSON.parse(await (await import('node:fs/promises')).readFile(sessionPath, 'utf8'));
+            log?.(`[${profileId}] 会话已保存 cookies=${(st.cookies || []).length} → ${path.relative(process.cwd(), sessionPath)}`);
+            if (profileUuid) log?.(`[${profileId}] profile 目录 ${profileUuid}`);
+        } catch (e) {
+            log?.(`[${profileId}] 会话保存失败: ${e?.message || e}`);
+        }
+
         // 账号必须落盘：密码是 generateIdentity 按 profileId 派生出来的，
         // 只留在账本里等于"能复现但没人记得"，规则一改账号就废。
         try {
@@ -290,6 +331,13 @@ async function runJob({ job, options, ledger, log }) {
                 authMethod: target.loginMode === 'emailLink' ? 'email_link' : (target.loginMode === 'emailOtp' ? 'email_otp' : 'password'),
                 twoFactor: null,          // farm 目前没有 2FA 步骤，字段留位便于后续对齐"
                 exitProxy: proxy ? String(proxy).replace(/:[^:@/]+@/, ':***@') : '(直连)',
+                // 会话与环境的索引：没有这两项，账本记的 profileId 无法直接定位到
+                // 磁盘上的 profile-<uuid> 目录（今天已堆了 47 个，全靠 grep 反查）
+                sessionPath: sessionPath ? path.relative(process.cwd(), sessionPath) : null,
+                profileDir: profileDir || null,
+                profileUuid: profileUuid || null,
+                // 登录验证状态：注册成功 ≠ 能登录，这个字段由 farm login / farm verify 回写
+                loginVerified: false,
             };
             appendFileSync(path.join(dir, `${target.id}.jsonl`), JSON.stringify(account) + '\n');
             log?.(`[${profileId}] 账号已写入 accounts/${target.id}.jsonl`);
