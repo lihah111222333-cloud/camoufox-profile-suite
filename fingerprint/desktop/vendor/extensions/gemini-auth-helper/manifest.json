@@ -1,0 +1,105 @@
+{
+  "manifest_version": 2,
+  "name": "gemini 授权助手",
+  "version": "1.0.0",
+  "description": "核对 Google 邮箱，连接 Gemini 客户页面并完成 Google 授权（Camoufox 兼容移植版）。",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "gemini-auth-helper@camoufox.local",
+      "strict_min_version": "115.0"
+    }
+  },
+  "background": {
+    "page": "background.html",
+    "persistent": true
+  },
+  "permissions": [
+    "cookies",
+    "tabs",
+    "scripting",
+    "webRequest",
+    "webRequestBlocking",
+    "webNavigation",
+    "storage",
+    "http://*.google.com/*",
+    "https://*.google.com/*",
+    "https://aiaiaiaiaiai.lol/*",
+    "https://*.aiaiaiaiaiai.lol/*",
+    "https://919112.xyz/*",
+    "https://*.919112.xyz/*"
+  ],
+  "browser_action": {
+    "default_title": "gemini 授权助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "sidebar_action": {
+    "default_title": "gemini 授权助手",
+    "default_panel": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    },
+    "open_at_install": false
+  },
+  "incognito": "not_allowed",
+  "content_security_policy": "script-src 'self'; object-src 'none'; connect-src https://myaccount.google.com",
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "content_scripts": [
+    {
+      "js": [
+        "auth-callback.js"
+      ],
+      "matches": [
+        "https://accounts.google.com/CheckCookie*",
+        "https://accounts.google.com/SafariVCRedirect*"
+      ],
+      "all_frames": false,
+      "run_at": "document_start"
+    },
+    {
+      "js": [
+        "safarivc-spoof.js"
+      ],
+      "matches": [
+        "https://accounts.google.com/*"
+      ],
+      "all_frames": false,
+      "run_at": "document_start"
+    },
+    {
+      "matches": [
+        "https://accounts.google.com/*"
+      ],
+      "js": [
+        "google-auth.js"
+      ],
+      "run_at": "document_idle",
+      "all_frames": false
+    },
+    {
+      "all_frames": false,
+      "run_at": "document_start",
+      "js": [
+        "discovery.js"
+      ],
+      "matches": [
+        "https://aiaiaiaiaiai.lol/*",
+        "https://*.aiaiaiaiaiai.lol/*",
+        "https://919112.xyz/*",
+        "https://*.919112.xyz/*"
+      ]
+    }
+  ]
+}

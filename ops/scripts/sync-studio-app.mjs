@@ -4,7 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { linkXfrpcNetd } from '../../fingerprint/desktop/scripts/link-xfrpc-netd.mjs';
-import { packageGoogleQrSmsHelper } from '../../fingerprint/desktop/scripts/package-extensions.mjs';
+import { packageAllExtensions } from '../../fingerprint/desktop/scripts/package-extensions.mjs';
 import { ensureStateDirectory } from '../../fingerprint/src/utils/state-paths.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -121,8 +121,11 @@ if (process.argv.includes('--build-ui')) {
 }
 
 // 0. Automatically link & compile fresh xfrpc-ios native artifacts & package extensions before syncing
-linkXfrpcNetd({ repoRoot: REPO_ROOT });
-packageGoogleQrSmsHelper({ repoRoot: REPO_ROOT });
+const skipPrebuild = process.argv.includes('--skip-prebuild') || process.env.CAMOUFOX_SYNC_SKIP_PREBUILD === '1';
+if (!skipPrebuild) {
+    linkXfrpcNetd({ repoRoot: REPO_ROOT });
+}
+const packagedExtensions = skipPrebuild ? [] : packageAllExtensions({ repoRoot: REPO_ROOT });
 
 const syncFiles = collectSyncRelPaths();
 
@@ -137,49 +140,61 @@ for (const rel of syncFiles) {
 }
 
 // 2. Sync native xfrpc-ios vendor artifacts, extensions & built frontend dist first (before triggering JS watcher)
-let assetCopiedCount = 0;
-assetCopiedCount += syncTreeRecursive(
+const netdCopiedCount = syncTreeRecursive(
     path.join(REPO_ROOT, 'desktop', 'vendor', 'netd'),
     path.join(APP_SUITE_ROOT, 'desktop', 'vendor', 'netd'),
     'desktop/vendor/netd',
     { execMode: true }
 );
-assetCopiedCount += syncTreeRecursive(
+const extCopiedCount = syncTreeRecursive(
     path.join(REPO_ROOT, 'desktop', 'vendor', 'extensions'),
     path.join(APP_SUITE_ROOT, 'desktop', 'vendor', 'extensions'),
     'desktop/vendor/extensions'
 );
-assetCopiedCount += syncTreeRecursive(
+const distCopiedCount = syncTreeRecursive(
     path.join(REPO_ROOT, 'desktop', 'dist'),
     path.join(APP_SUITE_ROOT, 'desktop', 'dist'),
     'desktop/dist'
 );
+const runtimeAssetCopiedCount = netdCopiedCount + extCopiedCount;
+const assetCopiedCount = runtimeAssetCopiedCount + distCopiedCount;
 
-// 3. Sync extension directly into existing browser profile caches ONLY where enabled in desktop-state.json
+// 3. Sync extensions directly into existing browser profile caches ONLY where enabled in desktop-state.json
 function syncProfileExtensions() {
     if (process.env.CAMOUFOX_SKIP_PROFILE_EXT_SYNC === '1') return 0;
-    const xpiSrc = path.join(REPO_ROOT, 'desktop', 'vendor', 'extensions', 'google-qr-sms-helper.xpi');
-    if (!fs.existsSync(xpiSrc)) return 0;
 
-    let manifestVersion = '1.3.0';
-    try {
-        const manifestRaw = fs.readFileSync(
-            path.join(REPO_ROOT, 'desktop', 'vendor', 'extensions', 'google-qr-sms-helper', 'manifest.json'),
-            'utf8'
-        );
-        manifestVersion = JSON.parse(manifestRaw).version || manifestVersion;
-    } catch {}
+    const extEntries = [];
+    for (const pkg of packagedExtensions) {
+        if (!pkg?.xpi || !fs.existsSync(pkg.xpi)) continue;
+        let geckoId = `${pkg.id}@camoufox.local`;
+        let manifestVersion = '1.0.0';
+        try {
+            const manifestRaw = fs.readFileSync(
+                path.join(REPO_ROOT, 'desktop', 'vendor', 'extensions', pkg.id, 'manifest.json'),
+                'utf8'
+            );
+            const manifest = JSON.parse(manifestRaw);
+            geckoId = manifest.browser_specific_settings?.gecko?.id || manifest.applications?.gecko?.id || geckoId;
+            manifestVersion = manifest.version || manifestVersion;
+        } catch {}
+        extEntries.push({ id: pkg.id, geckoId, manifestVersion, xpiSrc: pkg.xpi });
+    }
+    if (extEntries.length === 0) return 0;
 
-    let enabledProfileSet = null;
+    let enabledByExtId = null;
     try {
         const statePath = path.join(ensureStateDirectory(), 'desktop-state.json');
         if (fs.existsSync(statePath)) {
             const parsedState = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-            enabledProfileSet = new Set();
-            for (const [profId, extList] of Object.entries(parsedState?.extensions || {})) {
-                if (Array.isArray(extList) && extList.some((x) => x?.id === 'google-qr-sms-helper')) {
-                    enabledProfileSet.add(profId);
+            enabledByExtId = new Map();
+            for (const entry of extEntries) {
+                const set = new Set();
+                for (const [profId, extList] of Object.entries(parsedState?.extensions || {})) {
+                    if (Array.isArray(extList) && extList.some((x) => x?.id === entry.id)) {
+                        set.add(profId);
+                    }
                 }
+                enabledByExtId.set(entry.id, set);
             }
         }
     } catch {}
@@ -196,16 +211,29 @@ function syncProfileExtensions() {
     let updated = 0;
     for (const dirName of fs.readdirSync(profilesDir)) {
         const browserDataDir = path.join(profilesDir, dirName, 'browser-data');
+        if (!fs.existsSync(browserDataDir)) continue;
         const extDir = path.join(browserDataDir, 'extensions');
-        const targetXpi = path.join(extDir, 'google-qr-sms-helper@camoufox.local.xpi');
-        const shouldEnable = enabledProfileSet ? enabledProfileSet.has(dirName) : fs.existsSync(targetXpi);
+        const extJsonPath = path.join(browserDataDir, 'extensions.json');
 
-        if (shouldEnable && (fs.existsSync(targetXpi) || fs.existsSync(browserDataDir))) {
-            fs.mkdirSync(extDir, { recursive: true });
-            if (syncFileAtomic(xpiSrc, targetXpi)) {
-                updated += 1;
-                console.log(`Synced extension to profile: ${dirName}`);
+        let profileChanged = false;
+        const enabledEntriesHere = [];
+
+        for (const entry of extEntries) {
+            const targetXpi = path.join(extDir, `${entry.geckoId}.xpi`);
+            const enabledSet = enabledByExtId?.get(entry.id) || null;
+            const shouldEnable = enabledSet ? enabledSet.has(dirName) : fs.existsSync(targetXpi);
+            if (shouldEnable) {
+                enabledEntriesHere.push(entry);
+                fs.mkdirSync(extDir, { recursive: true });
+                if (syncFileAtomic(entry.xpiSrc, targetXpi)) {
+                    updated += 1;
+                    profileChanged = true;
+                    console.log(`Synced extension ${entry.id} to profile: ${dirName}`);
+                }
             }
+        }
+
+        if (enabledEntriesHere.length > 0 && profileChanged) {
             for (const stale of [
                 path.join(browserDataDir, 'addonStartup.json.lz4'),
                 path.join(browserDataDir, 'startupCache', 'addonStartup.json.lz4'),
@@ -214,27 +242,28 @@ function syncProfileExtensions() {
                 try { if (fs.existsSync(stale)) fs.rmSync(stale, { force: true }); } catch {}
             }
 
-            const extJsonPath = path.join(browserDataDir, 'extensions.json');
             if (fs.existsSync(extJsonPath)) {
                 try {
                     const extData = JSON.parse(fs.readFileSync(extJsonPath, 'utf8'));
                     let modified = false;
                     if (Array.isArray(extData.addons)) {
-                        const beforeLen = extData.addons.length;
-                        extData.addons = extData.addons.filter(
-                            (addon) => !(addon.id === 'google-qr-sms-helper@camoufox.local' && addon.location && addon.location !== 'app-profile')
-                        );
-                        if (extData.addons.length !== beforeLen) modified = true;
-                        for (const addon of extData.addons) {
-                            if (addon.id === 'google-qr-sms-helper@camoufox.local') {
-                                addon.active = true;
-                                addon.visible = true;
-                                addon.userDisabled = false;
-                                addon.appDisabled = false;
-                                addon.embedderDisabled = false;
-                                addon.softDisabled = false;
-                                addon.version = manifestVersion;
-                                modified = true;
+                        for (const entry of enabledEntriesHere) {
+                            const beforeLen = extData.addons.length;
+                            extData.addons = extData.addons.filter(
+                                (addon) => !(addon.id === entry.geckoId && addon.location && addon.location !== 'app-profile')
+                            );
+                            if (extData.addons.length !== beforeLen) modified = true;
+                            for (const addon of extData.addons) {
+                                if (addon.id === entry.geckoId) {
+                                    addon.active = true;
+                                    addon.visible = true;
+                                    addon.userDisabled = false;
+                                    addon.appDisabled = false;
+                                    addon.embedderDisabled = false;
+                                    addon.softDisabled = false;
+                                    addon.version = entry.manifestVersion;
+                                    modified = true;
+                                }
                             }
                         }
                     }
@@ -264,3 +293,213 @@ for (const rel of syncFiles) {
 console.log(
     `Sync complete (${copiedCount}/${syncFiles.length} backend file(s), ${assetCopiedCount} native/dist asset(s), ${profileExtCount} profile(s) updated in ${APP_SUITE_ROOT}).`
 );
+
+// 5. Notify/restart the running local Studio backend belonging to APP_SUITE_ROOT so updated code
+//    takes effect automatically (the packaged .app disables the 2s filesystem watcher by design).
+function getLatestSyncedBackendMtimeMs(appSuiteRoot, relPaths) {
+    let latestMs = 0;
+    for (const rel of relPaths) {
+        try {
+            const st = fs.statSync(path.join(appSuiteRoot, rel));
+            if (st.mtimeMs > latestMs) latestMs = st.mtimeMs;
+        } catch {
+            // ignore missing optional file
+        }
+    }
+    return latestMs;
+}
+
+function doesPidMatchSuiteRoot(pid, appSuiteRoot) {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    if (process.platform === 'win32') return true;
+    try {
+        const cmd = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
+            encoding: 'utf8',
+            stdio: ['ignore', 'pipe', 'ignore']
+        }).trim();
+        if (!cmd) return false;
+        const normalizedRoot = path.resolve(appSuiteRoot);
+        let realRoot = normalizedRoot;
+        try {
+            realRoot = fs.realpathSync(appSuiteRoot);
+        } catch {
+            // keep resolved path
+        }
+        return cmd.includes(normalizedRoot) || cmd.includes(realRoot) || cmd.includes(appSuiteRoot);
+    } catch {
+        return false;
+    }
+}
+
+function getCandidateStudioPorts() {
+    const ports = [];
+    const envPort = Number.parseInt(String(process.env.CAMOUFOX_UI_PORT || '').trim(), 10);
+    if (Number.isInteger(envPort) && envPort > 0 && envPort <= 65535) {
+        ports.push(envPort);
+    }
+    // Admin edition (17420..=17435) and Client edition (17440..=17455), matching src-tauri/src/main.rs
+    for (let p = 17420; p <= 17435; p += 1) ports.push(p);
+    for (let p = 17440; p <= 17455; p += 1) ports.push(p);
+    return [...new Set(ports)];
+}
+
+async function fetchBridgeHealth(port, timeoutMs = 400) {
+    try {
+        const res = await fetch(`http://127.0.0.1:${port}/api/health`, {
+            method: 'GET',
+            signal: AbortSignal.timeout(timeoutMs)
+        });
+        if (!res.ok) return null;
+        const data = await res.json();
+        if (!data || data.ok !== true || data.service !== 'camoufox-studio-ui') return null;
+        return data;
+    } catch {
+        return null;
+    }
+}
+
+async function discoverRunningStudioBridges(appSuiteRoot) {
+    const ports = getCandidateStudioPorts();
+    const probes = await Promise.all(
+        ports.map(async (port) => {
+            const health = await fetchBridgeHealth(port, 400);
+            if (!health) return null;
+            const pid = Number(health.pid);
+            if (!doesPidMatchSuiteRoot(pid, appSuiteRoot)) return null;
+            return { port, pid, health };
+        })
+    );
+    const seenPids = new Set();
+    const found = [];
+    for (const item of probes) {
+        if (!item || seenPids.has(item.pid)) continue;
+        seenPids.add(item.pid);
+        found.push(item);
+    }
+    return found;
+}
+
+async function callStudioRpc(port, method, params = {}, timeoutMs = 20_000) {
+    const headers = { 'Content-Type': 'application/json' };
+    const internalToken = String(process.env.STUDIO_INTERNAL_TOKEN || '').trim();
+    if (internalToken) {
+        headers['x-camoufox-internal-token'] = internalToken;
+    }
+    const res = await fetch(`http://127.0.0.1:${port}/rpc`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ method, params }),
+        signal: AbortSignal.timeout(timeoutMs)
+    });
+    const text = await res.text();
+    let payload = null;
+    try {
+        payload = JSON.parse(text);
+    } catch {
+        throw new Error(`HTTP ${res.status}: ${text.slice(0, 160)}`);
+    }
+    if (!res.ok || !payload?.ok) {
+        const err = new Error(payload?.message || `RPC ${method} failed (HTTP ${res.status})`);
+        err.status = res.status;
+        err.code = payload?.code || null;
+        throw err;
+    }
+    return payload.result || {};
+}
+
+async function waitForBridgeRestart(port, oldPid, timeoutMs = 15_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 250));
+        const health = await fetchBridgeHealth(port, 500);
+        if (health && Number(health.pid) > 0 && Number(health.pid) !== oldPid) {
+            return { ok: true, pid: Number(health.pid), bootedAt: health.bootedAt || null };
+        }
+    }
+    return { ok: false };
+}
+
+async function triggerRunningBridgeReload() {
+    const skipRestart = process.argv.includes('--no-restart') || process.env.CAMOUFOX_SYNC_NO_RESTART === '1';
+    if (skipRestart) return;
+
+    const wantHotReload = process.argv.includes('--hot-reload');
+    const wantForceRestart = process.argv.includes('--force-restart');
+    const wantExplicitRestart = process.argv.includes('--restart') || wantHotReload || wantForceRestart;
+    const runtimeChanged = copiedCount > 0 || runtimeAssetCopiedCount > 0;
+
+    const bridges = await discoverRunningStudioBridges(APP_SUITE_ROOT);
+    if (bridges.length === 0) {
+        if (runtimeChanged || wantExplicitRestart) {
+            console.log(`No running Studio backend found for ${APP_SUITE_ROOT}; next app launch will use synced files.`);
+        }
+        return;
+    }
+
+    const latestBackendMtimeMs = getLatestSyncedBackendMtimeMs(APP_SUITE_ROOT, syncFiles);
+
+    for (const { port, pid, health } of bridges) {
+        const bootedAtMs = Date.parse(String(health.bootedAt || ''));
+        const isStale = Number.isFinite(bootedAtMs) && latestBackendMtimeMs > bootedAtMs + 500;
+        const shouldReload = runtimeChanged || isStale || wantExplicitRestart;
+
+        if (!shouldReload) {
+            if (distCopiedCount > 0) {
+                console.log(
+                    `Studio backend on http://127.0.0.1:${port} (PID ${pid}) is already up to date; reload the Studio window to pick up updated UI assets.`
+                );
+            } else {
+                console.log(`Studio backend on http://127.0.0.1:${port} (PID ${pid}) is already running the latest synced backend code.`);
+            }
+            continue;
+        }
+
+        const reasonTag = runtimeChanged
+            ? 'synced backend updates'
+            : (isStale ? 'running backend booted before latest synced files' : 'explicit restart flag');
+
+        try {
+            if (wantHotReload) {
+                const res = await callStudioRpc(port, 'suite_hot_reload', { reason: 'sync-studio-app' }, 30_000);
+                const restarted = await waitForBridgeRestart(port, pid, 15_000);
+                if (restarted.ok) {
+                    console.log(
+                        `Hot-reloaded Studio backend on http://127.0.0.1:${port} (PID ${pid} -> ${restarted.pid}; relaunching ${Array.isArray(res.profiles) ? res.profiles.length : 0} browser(s), reason: ${reasonTag}).`
+                    );
+                } else {
+                    console.warn(
+                        `Hot-reload requested on http://127.0.0.1:${port} (PID ${pid}), but new backend PID did not appear within 15s.`
+                    );
+                }
+                continue;
+            }
+
+            const res = await callStudioRpc(port, 'suite_restart_bridge', { force: wantForceRestart });
+            if (res.deferred) {
+                console.log(
+                    `Studio backend restart queued on http://127.0.0.1:${port} (PID ${pid}, ${res.activeSessions || 1} active browser(s); reason: ${reasonTag}). ` +
+                    'It will auto-restart as soon as open browsers close (or re-run with --hot-reload to close & reopen browsers now).'
+                );
+                continue;
+            }
+            if (res.restarting) {
+                const restarted = await waitForBridgeRestart(port, pid, 15_000);
+                if (restarted.ok) {
+                    console.log(
+                        `Studio backend restarted on http://127.0.0.1:${port} (PID ${pid} -> ${restarted.pid}; reason: ${reasonTag}).`
+                    );
+                } else {
+                    console.warn(
+                        `Studio backend restart triggered on http://127.0.0.1:${port} (PID ${pid}), but replacement PID did not respond within 15s.`
+                    );
+                }
+            }
+        } catch (err) {
+            console.warn(
+                `Warning: synced files to ${APP_SUITE_ROOT}, but could not auto-restart Studio backend on http://127.0.0.1:${port} (PID ${pid}): ${err?.message || err}. Please restart Camoufox Studio once manually.`
+            );
+        }
+    }
+}
+
+await triggerRunningBridgeReload();

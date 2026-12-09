@@ -12,5 +12,19 @@
     "licence": "MIT",
     "added_by": "havenicec",
     "added_on": "2026-11-29"
+  },
+  {
+    "id": "gemini-auth-helper",
+    "name": "gemini 授权助手",
+    "summary": {
+      "en": "Verifies the active Google account, connects to Gemini customer pages, and relays native Google OAuth callbacks (Camoufox XPI port).",
+      "ru": "Проверяет активный аккаунт Google, подключается к клиентским страницам Gemini и передает callback авторизации Google (порт XPI для Camoufox).",
+      "zh": "核对 Google 邮箱，连接 Gemini 客户页面并完成 Google 授权（Camoufox 兼容 XPI 移植版）。"
+    },
+    "category": "Authentication",
+    "homepage": "https://aiaiaiaiaiai.lol",
+    "licence": "Proprietary",
+    "added_by": "local",
+    "added_on": "2026-12-09"
   }
 ]
