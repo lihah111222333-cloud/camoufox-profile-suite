@@ -13,6 +13,7 @@ import {
     auditProfileCoherence, evaluateWireToDomCoherence, readCoherenceCaptureEvents, summarizeCoherenceChecks
 } from './coherence-auditor.js';
 import { recordedControlKey } from './traffic-redaction.js';
+import { getInstalledCamoufoxMajorVersion } from './launch-profile-builder.js';
 
 const WAIT_UNTIL_MAP = {
     networkidle0: 'networkidle',
@@ -802,13 +803,15 @@ function profileUserAgent(profile) {
         return metaUa;
     }
     const os = String(profile?.metadata?.os || profile?.options?.os || 'windows').toLowerCase();
+    const major = getInstalledCamoufoxMajorVersion();
+    const ffVer = `${major}.0`;
     if (os === 'macos' || os === 'mac' || os === 'darwin') {
-        return 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:135.0) Gecko/20100101 Firefox/135.0';
+        return `Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:${ffVer}) Gecko/20100101 Firefox/${ffVer}`;
     }
     if (os === 'linux') {
-        return 'Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0';
+        return `Mozilla/5.0 (X11; Linux x86_64; rv:${ffVer}) Gecko/20100101 Firefox/${ffVer}`;
     }
-    return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0';
+    return `Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:${ffVer}) Gecko/20100101 Firefox/${ffVer}`;
 }
 
 /**

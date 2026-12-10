@@ -159,31 +159,48 @@ async function cmdContract(args) {
     return r.blockers.length ? 1 : 0;
 }
 
+function resolveCliHeadless(args) {
+    if (!args) return undefined;
+    if (args.headless === true || args.headless === 'true' || args.headless === '1') return true;
+    if (args.headful === true || args.headed === true || args.headless === 'false' || args.headless === '0') return false;
+    return undefined;
+}
+
 /**
  * 统一的浏览器启动参数：trace/probe/run 必须完全一致，否则同一目标在不同命令下结论不同。
- * 关键三点：socks5h 改写为 socks5（Firefox 不认前者）、远端 DNS、locale/时区显式给定（不靠 geoip 推断）。
+ * 关键三点：socks5h 改写为 socks5（Firefox 不认前者）、远端 DNS + 防直连泄漏、完整 locale 数组显式给定（由 Camoufox C++ 同步生成 Wire/DOM/Intl）。
  */
 async function startProbeProfile(profileId, proxy, country, extra = {}) {
     const { createAndStartProfile } = await import('../../fingerprint/src/camoufox/profile.js');
-    const { buildEnvSlice } = await import('../core/env-matrix.js');
-    const env = buildEnvSlice({ country, profileId, index: 0 });
+    const { buildEnvSlice, normalizeLocaleList, resolveDefaultHeadless } = await import('../core/env-matrix.js');
+    const {
+        os: extraOs,
+        headless: extraHeadless,
+        locale: extraLocale,
+        firefox_user_prefs: extraFirefoxPrefs,
+        ...restExtra
+    } = extra || {};
+    const targetOs = extraOs || process.env.FARM_OS || null;
+    const env = buildEnvSlice({ country, profileId, index: 0, locale: extraLocale || null, os: targetOs });
+    const localeList = extraLocale ? normalizeLocaleList(extraLocale) : env.languages;
+    const headless = resolveDefaultHeadless(extraHeadless);
     const p = proxy ? String(proxy).replace(/^socks5h:\/\//i, 'socks5://') : null;
+    const mergedFirefoxPrefs = {
+        ...(extraFirefoxPrefs || {}),
+        'network.proxy.socks_remote_dns': true,
+        'network.proxy.failover_direct': false,
+        'network.trr.mode': 5,
+    };
     const mgr = await createAndStartProfile(profileId, p, {
-        os: 'windows',
+        os: env.os,
+        headless,
         geoip: false,
-        locale: env.locale,
+        locale: localeList.length ? localeList : env.languages,
         timezoneId: env.timezone,
         humanize: false,
-        firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
-        ...extra,
+        ...restExtra,
+        firefox_user_prefs: mergedFirefoxPrefs,
     });
-    // locale 只改 navigator.language，不改 HTTP 头。实测 notion 按 Accept-Language 本地化，
-    // 越南出口下返回越南语页（title "Notion - Đăng ký"），英文选择器全部失配。
-    // 显式钉住请求头，让页面语言与选择器语言一致。
-    try {
-        const page = await mgr.getPage();
-        await page.context().setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' });
-    } catch { /* 不支持就跳过 */ }
     return mgr;
 }
 
@@ -196,7 +213,10 @@ async function cmdTrace(args) {
     const proxy = String(args.proxy || '').split(',')[0] || '';
     const country = String(args.countries || 'US').split(',')[0];
     console.log(`trace 开始  targets=${targets.join(',')}  country=${country}  出口=${proxy ? proxy.replace(/:[^:@/]+@/, ':***@') : '(直连)'}`);
-    const mgr = await startProbeProfile(`trace-${Date.now()}`, proxy, country);
+    const mgr = await startProbeProfile(`trace-${Date.now()}`, proxy, country, {
+        ...(args.os ? { os: args.os } : {}),
+        ...(resolveCliHeadless(args) !== undefined ? { headless: resolveCliHeadless(args) } : {}),
+    });
     const results = [];
     try {
         for (const [i, id] of targets.entries()) {
@@ -225,7 +245,10 @@ async function cmdProbe(args) {
     const targets = list(args.targets);
     const proxy = String(args.proxy || '').split(',')[0] || '';
     console.log(`探活开始  proxy=${proxy ? proxy.replace(/:[^:@/]+@/, ':***@') : '(直连)'}  targets=${targets ? targets.length : 'all'}`);
-    const mgr = await startProbeProfile(`probe-${Date.now()}`, proxy, String(args.countries || 'US').split(',')[0]);
+    const mgr = await startProbeProfile(`probe-${Date.now()}`, proxy, String(args.countries || 'US').split(',')[0], {
+        ...(args.os ? { os: args.os } : {}),
+        ...(resolveCliHeadless(args) !== undefined ? { headless: resolveCliHeadless(args) } : {}),
+    });
     try {
         const page = await mgr.getPage();
         // 出口国别先校验：请求国家与实际出口不一致时，站点侧地域结论一律不可信
@@ -298,7 +321,11 @@ async function cmdLogin(args) {
     //  · locale 会同时改 Accept-Language 与 navigator.language，站点据此渲染界面语言，
     //    越南出口默认给 vi-VN → 越南语界面 → 英文选择器全失配。
     //    run 流程早已用 options.locale || target.forceLocale，cmdLogin 之前漏了这层。
-    const loginExtra = { window: [1360, 768] };
+    const loginExtra = {
+        window: [1360, 768],
+        ...(args.os ? { os: args.os } : {}),
+        ...(resolveCliHeadless(args) !== undefined ? { headless: resolveCliHeadless(args) } : {}),
+    };
     if (target.forceLocale) loginExtra.locale = target.forceLocale;
     const mgr = await startProbeProfile(`login-${targetId}-${Date.now()}`, proxy, country, loginExtra);
     try {
@@ -520,9 +547,11 @@ async function cmdRun(args) {
         })(),
         // --plain-click：强制原生点击，用于对照 effectGate 的影响（排查用）
         plainClick: Boolean(args['plain-click']),
-        // --locale / --timezone：隔离「语言时区」这一个变量（排查用）
+        // --locale / --timezone / --os / --headless：支持跨 OS 与 tp5 Linux 无头执行
         locale: args.locale || null,
         timezone: args.timezone || null,
+        os: args.os || process.env.FARM_OS || null,
+        headless: resolveCliHeadless(args),
         dryRun: Boolean(args['dry-run']),
         resume: Boolean(args.resume),
         ledgerPath: args.ledger,

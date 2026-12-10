@@ -5,9 +5,36 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
-const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-server-fp-fixes-'));
-process.env.CAMOUFOX_STUDIO_STATE_DIR = tmpStateDir;
-process.env.CAMOUFOX_STUDIO_DISABLE_AUTORELOAD = '1';
+const tmpStateDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-server-fp-fixes-')));
+const isolatedStateDir = path.join(tmpStateDir, 'state');
+const isolatedStorageDir = path.join(tmpStateDir, 'storage');
+const isolatedProfilesDir = path.join(tmpStateDir, 'profiles');
+fs.mkdirSync(isolatedStateDir, { recursive: true, mode: 0o700 });
+fs.mkdirSync(isolatedStorageDir, { recursive: true, mode: 0o700 });
+fs.mkdirSync(isolatedProfilesDir, { recursive: true, mode: 0o700 });
+
+process.env.NODE_ENV = 'test';
+process.env.CAMOUFOX_DISABLE_AUTO_RESTART = '1';
+process.env.GMAIL_CREATOR_STATE_DIR = isolatedStateDir;
+process.env.CAMOUFOX_STORAGE_DIR = isolatedStorageDir;
+process.env.CAMOUFOX_PROFILES_DIR = isolatedProfilesDir;
+
+const { getStateDirectory, getDefaultProfilesDirectory } = await import('../src/utils/state-paths.js');
+const resolvedStateDir = fs.realpathSync(getStateDirectory());
+const resolvedStorageDir = fs.realpathSync(getDefaultProfilesDirectory());
+const resolvedProfilesDir = fs.realpathSync(
+    getDefaultProfilesDirectory({ ...process.env, CAMOUFOX_STORAGE_DIR: '' })
+);
+const assertInsideTmpRoot = (label, targetPath) => {
+    const rel = path.relative(tmpStateDir, targetPath);
+    assert.ok(
+        rel && !rel.startsWith('..') && !path.isAbsolute(rel),
+        `${label} (${targetPath}) must stay strictly inside isolated tmpStateDir (${tmpStateDir})`
+    );
+};
+assertInsideTmpRoot('resolvedStateDir', resolvedStateDir);
+assertInsideTmpRoot('resolvedStorageDir', resolvedStorageDir);
+assertInsideTmpRoot('resolvedProfilesDir', resolvedProfilesDir);
 
 const serverMod = await import('../desktop/server.mjs');
 const {
@@ -91,11 +118,12 @@ test('P0 #2 & #3 & #9 & #17 & #18: Firefox user prefs omit fake streams, non-sto
     // P1 #17: speculative loading prefs must not be forced off
     assert.equal('network.prefetch-next' in prefs, false);
     assert.equal('network.http.speculative-parallel-limit' in prefs, false);
-    // P1 #18: Windows preset on macOS host disables overlay scrollbars
-    if (process.platform === 'darwin') {
-        assert.equal(prefs['ui.useOverlayScrollbars'], 0);
-        assert.equal(prefs['widget.non-native-theme.scrollbar.style'], 4);
-    }
+    // P1 #18 / P1-9: Win11 presets must NOT force Win10 classic scrollbars on macOS
+    // (Camoufox matches Win11 overlay scrollbars to Win11 marker fonts consistently across hosts)
+    assert.notEqual(prefs['ui.useOverlayScrollbars'], 0);
+    assert.notEqual(prefs['widget.non-native-theme.scrollbar.style'], 4);
+    assert.equal('dom.push.enabled' in prefs, false, 'Must not strip window.PushManager via dom.push.enabled=false');
+    assert.notEqual(prefs['network.http.referer.XOriginTrimmingPolicy'], 2, 'Must preserve stock Firefox XOriginTrimmingPolicy');
 
     // P0 #2: Playwright context launch guards geolocation behind permissions.default.geo !== 0
     assert.ok(serverSource.includes('const shouldPassPlaywrightGeo = geoPermissionPref !== 0;'));
@@ -103,10 +131,10 @@ test('P0 #2 & #3 & #9 & #17 & #18: Firefox user prefs omit fake streams, non-sto
     assert.ok(serverSource.includes('const shouldPassProbeGeo = probeGeoPermPref !== 0;'));
 });
 
-test('P0 #4: cross-OS canvasNoiseOpt defaults to false unless explicitly opted in', () => {
+test('P0 #4 / P0-NEW-4: Option A canvas_noise defaults to true for cross-OS/headless/cloudMode and false only for headed same-OS compatible GPU', () => {
     assert.ok(
-        serverSource.includes("const canvasNoiseOpt = explicitCanvasNoiseOpt !== undefined ? explicitCanvasNoiseOpt : false;"),
-        'canvasNoiseOpt must default to false when not explicitly opted in'
+        serverSource.includes('resolveStudioCanvasNoise('),
+        'server.mjs must compute canvas_noise via resolveStudioCanvasNoise (Option A)'
     );
     assert.ok(
         serverSource.includes("process.env.CAMOUFOX_CANVAS_NOISE === 'true'"),
@@ -114,14 +142,17 @@ test('P0 #4: cross-OS canvasNoiseOpt defaults to false unless explicitly opted i
     );
 });
 
-test('P0 #5: extraUrls tab restore uses pwContext.newPage() and never injects <a data-open-tab="1"> DOM anchors', () => {
-    assert.equal(serverSource.includes("setAttribute('data-open-tab'"), false, 'Must not inject data-open-tab DOM anchors into startTab');
-    assert.equal(serverSource.includes('a[data-open-tab="1"]'), false, 'Must not query/click data-open-tab anchors in startTab');
+test('P0 #5: extraUrls tab restore keeps single window via local start.html anchor without legacy data-open-tab DOM anchors', () => {
+    assert.equal(serverSource.includes("setAttribute('data-open-tab'"), false, 'Must not inject legacy data-open-tab DOM anchors into startTab');
+    assert.equal(serverSource.includes('a[data-open-tab="1"]'), false, 'Must not query/click legacy data-open-tab anchors in startTab');
     const launchFn = serverSource.slice(
         serverSource.indexOf('async function launchLocalBrowserWindowImpl'),
         serverSource.indexOf('async function stopLocalBrowserWindow')
     );
-    assert.ok(launchFn.includes('const restoredPage = await pwContext.newPage();'));
+    assert.ok(
+        launchFn.includes('const restoredPage = await pwContext.newPage();') ||
+        launchFn.includes("document.getElementById('cfx-restore-tab-anchor')")
+    );
 });
 
 test('P0 #6: SMS_CAPTURE_INIT_SCRIPT preserves non-sms navigation and helper RPCs reset setExtraHTTPHeaders in finally', () => {
@@ -370,27 +401,33 @@ test('P1 #14: launchLocalBrowserWindow wires AbortController cancellation, bound
     assert.ok(catchBlock.includes('await session.closeAsync();'), 'Cancelled Playwright catch path must close session before rethrowing');
 });
 
-test('P1 #15 & #16: STUDIO_WIN_ARM_REMAPPED_PRESET_ID maps to Windows Lunar Lake, Qualcomm manufacturer detected, and Apple Silicon allows 9 and 18 cores', () => {
+test('P1 #15 & #16 / P0-1: STUDIO_WIN_ARM_REMAPPED_PRESET_ID maps to Windows Lunar Lake, Qualcomm fails closed, and Apple Silicon aligns strictly with SDK cores (no 9 or 18)', () => {
     assert.equal(hooks.STUDIO_WIN_ARM_REMAPPED_PRESET_ID, 'win-lunar-lake-ultra7-258v-32g');
     const remapped = hooks.findPreset('win-snapdragon-x-elite-12c-32g');
     assert.equal(remapped.presetId, 'win-lunar-lake-ultra7-258v-32g');
     assert.equal(remapped.os, 'windows');
-    assert.ok(serverSource.includes("/Qualcomm|Snapdragon/i.test(String(preset.cpuModel || ''))"));
-    assert.ok(serverSource.includes("? 'qualcomm'"));
+    assert.ok(
+        serverSource.includes("'unsupported_windows_arm_gpu'"),
+        'server.mjs must fail closed on unsupported Qualcomm/Adreno Windows ARM GPU overrides'
+    );
 
-    assert.ok(hooks.APPLE_SILICON_VALID_CORES.includes(9));
-    assert.ok(hooks.APPLE_SILICON_VALID_CORES.includes(18));
-    assert.equal(hooks.clampAppleSiliconCores(9), 9);
-    assert.equal(hooks.clampAppleSiliconCores(18), 18);
+    assert.equal(hooks.APPLE_SILICON_VALID_CORES.includes(9), false, '9 cores is invalid in Camoufox launcher-constants.json');
+    assert.equal(hooks.APPLE_SILICON_VALID_CORES.includes(18), false, '18 cores is invalid in Camoufox launcher-constants.json');
+    assert.deepEqual(
+        [...hooks.APPLE_SILICON_VALID_CORES],
+        [8, 10, 11, 12, 14, 16, 20, 24, 28, 32]
+    );
+    assert.ok(hooks.APPLE_SILICON_VALID_CORES.includes(hooks.clampAppleSiliconCores(9)));
+    assert.ok(hooks.APPLE_SILICON_VALID_CORES.includes(hooks.clampAppleSiliconCores(18)));
 
     const m5Preset = hooks.findPreset('mac-mbp16-m5-pro-18c-64g');
     if (m5Preset && m5Preset.presetId === 'mac-mbp16-m5-pro-18c-64g') {
         const geo = hooks.resolveProfileGeoAndLocale({ id: 'm5-test', persona_id: m5Preset.presetId }, m5Preset, null);
-        assert.equal(geo.effectiveCores, 18);
+        assert.equal(geo.effectiveCores, 16);
     }
 });
 
-test('P1 #19: speechSynthesis voice selection sets single default on Windows/Linux, normalizes diacritics, and avoids novelty Albert fallback', () => {
+test('P1 #19 / P1-NEW-7: speechSynthesis preserves macOS Samantha fallback, normalizes diacritics, and keeps 0 default voices on Windows/Linux', () => {
     // macOS km-KH fallback picks Samantha rather than index 0 ("Albert")
     const macVoices = [
         { name: 'Albert', lang: 'en-US', voiceUri: 'com.apple.speech.synthesis.voice.Albert', isDefault: false },
@@ -413,16 +450,16 @@ test('P1 #19: speechSynthesis voice selection sets single default on Windows/Lin
     const arSaResult = hooks.sanitizeMacOsSpeechVoices(macVoices, { primaryLang: 'ar-SA' });
     assert.equal(arSaResult.find((v) => v.isDefault)?.name, 'Maged');
 
-    // Windows/Linux voice lists always get exactly one primary-locale default
+    // Stock Windows/Linux Firefox has 0 default voices (isDefault: false on all voices)
     const winVoices = [
-        { name: 'Microsoft David', lang: 'en-US', voiceUri: 'urn:moz-tts:sapi:Microsoft David', isDefault: false },
+        { name: 'Microsoft David', lang: 'en-US', voiceUri: 'urn:moz-tts:sapi:Microsoft David', isDefault: true },
         { name: 'Microsoft Zira', lang: 'en-US', voiceUri: 'urn:moz-tts:sapi:Microsoft Zira', isDefault: false }
     ];
     const winResult = hooks.ensureSingleDefaultSpeechVoice(winVoices, { primaryLang: 'en-US' });
-    assert.equal(winResult.filter((v) => v.isDefault).length, 1);
-    assert.equal(winResult[0].isDefault, true);
+    assert.equal(winResult.filter((v) => v.isDefault).length, 0);
+    assert.equal(winResult[0].isDefault, false);
 
-    assert.ok(serverSource.includes("preset.os === 'windows' ? 'sapi' : 'speechd'"));
+    assert.ok(serverSource.includes("preset.os === 'windows'"));
 });
 
 test('P1 #20 & #21: window clamping avoids host maxWidth, WebGPU checks host Apple Silicon generation, and POSIX locale falls back on macOS', () => {

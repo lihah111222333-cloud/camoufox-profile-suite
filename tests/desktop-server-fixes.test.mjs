@@ -317,7 +317,7 @@ test('P1 #11: rotate_proxy clears cached geo, new countries covered in metro/tz/
     assert.equal(changingProxy.last_lat, null);
     assert.equal(changingProxy.last_lon, null);
 
-    // 4. ensureProxyExitGeoBeforeLaunch must NOT persist ingress proxy.host geo when live probe fails
+    // 4. ensureProxyExitGeoBeforeLaunch must fail closed (PROXY_GEO_UNAVAILABLE), NOT lookup ingress proxy.host, and NOT persist stale geo when live probe fails
     const failedProbeProxy = {
         id: 'px-ingress',
         kind: 'socks5',
@@ -328,13 +328,16 @@ test('P1 #11: rotate_proxy clears cached geo, new countries covered in metro/tz/
         last_timezone: null
     };
     let mmdbCalledWith = null;
-    await H.ensureProxyExitGeoBeforeLaunch(failedProbeProxy, null, {
-        probeFn: async () => null,
-        mmdbFn: async (ip) => {
-            mmdbCalledWith = ip;
-            return { ip, country: 'US', timezone: 'America/New_York', latitude: 40.71, longitude: -74.0 };
-        }
-    });
+    await assert.rejects(
+        H.ensureProxyExitGeoBeforeLaunch(failedProbeProxy, null, {
+            probeFn: async () => null,
+            mmdbFn: async (ip) => {
+                mmdbCalledWith = ip;
+                return { ip, country: 'US', timezone: 'America/New_York', latitude: 40.71, longitude: -74.0 };
+            }
+        }),
+        (err) => err?.code === 'PROXY_GEO_UNAVAILABLE'
+    );
     assert.equal(mmdbCalledWith, null, 'must not lookup ingress proxy.host when probe fails');
     assert.equal(failedProbeProxy.last_country, null);
     assert.equal(failedProbeProxy.last_timezone, null);

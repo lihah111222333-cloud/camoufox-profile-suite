@@ -4,13 +4,26 @@ import { createAndStartProfile } from '../../fingerprint/src/camoufox/profile.js
 import { createMailboxPool } from '../core/adapters/mailbox-pool.mjs';
 import { createWorkerMailboxReader } from '../core/adapters/mailbox-reader.mjs';
 import { createDeepseekVision } from '../core/adapters/deepseek-vision.mjs';
+import { resolveDefaultHeadless } from '../core/env-matrix.js';
 const T0 = Date.now(); const el = () => ((Date.now()-T0)/1000).toFixed(0)+'s';
 const vision = createDeepseekVision({});
 const reader = createWorkerMailboxReader({ baseUrl: process.env.MAILBOX_WORKER_URL, secret: process.env.MAILBOX_INGEST_SECRET });
 const pool = createMailboxPool({ dbPath: '/tmp/mx-auto2.sqlite', reader, readMailbox: (o) => reader.readMailbox(o) });
-const m = await createAndStartProfile('mx-auto2-' + Date.now(), process.env.MX_PROXY, {
-  os:'windows', geoip:false, locale:'en-US', timezoneId:'America/New_York', humanize:true,
-  firefox_user_prefs:{'network.proxy.socks_remote_dns':true}, window:[1440,900], fonts: ['PingFang SC','Hiragino Sans GB','STHeiti','Songti SC'] });
+const mxProxy = process.env.MX_PROXY ? String(process.env.MX_PROXY).replace(/^socks5h:\/\//i, 'socks5://') : null;
+const m = await createAndStartProfile('mx-auto2-' + Date.now(), mxProxy, {
+  os: process.env.FARM_OS || 'windows',
+  headless: resolveDefaultHeadless(undefined),
+  geoip: false,
+  locale: ['en-US', 'en'],
+  timezoneId: 'America/New_York',
+  humanize: true,
+  firefox_user_prefs: {
+    'network.proxy.socks_remote_dns': true,
+    'network.proxy.failover_direct': false,
+    'network.trr.mode': 5,
+  },
+  window: [1440, 900],
+});
 const p = await m.getPage();
 const posts = [];
 p.on('response', async (r) => { try { const u=String(r.url()); if (/mexc\.com\/(ucenter|api)/.test(u) && r.request().method()!=='GET') { let b=''; try{b=(await r.text()).slice(0,400);}catch{} const k=u.split('/').pop().split('?')[0]; if (!/collect|all_biz_config|validation/.test(k)) posts.push(k+' -> '+b.replace(/\s+/g,' ')); } } catch {} });

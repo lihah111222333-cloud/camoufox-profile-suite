@@ -30,7 +30,14 @@
  *      - Windows ANGLE Vendor/Renderer lockstep, Direct3D Shader Model lockstep, and WebGL hardware parameter limits.
  */
 
+import { SDK_LAUNCHER_CONSTANTS } from './launch-profile-builder.js';
+
 const BYTES_PER_GB_BINARY = 1024 ** 3; // 1 GiB = 1,073,741,824 bytes
+const APPLE_SILICON_FAMILY_CORES = Object.freeze(
+    Array.isArray(SDK_LAUNCHER_CONSTANTS?.appleSiliconCores) && SDK_LAUNCHER_CONSTANTS.appleSiliconCores.length > 0
+        ? [...SDK_LAUNCHER_CONSTANTS.appleSiliconCores]
+        : [8, 10, 11, 12, 14, 16, 20, 24, 28, 32]
+);
 
 export const APPLE_LAPTOP_PANELS = Object.freeze({
     // Non-notched 13.3" Retina (M1 MacBook Air 2020, M1/M2 13.3" MacBook Pro Touch Bar, Intel 13" MacBook Air/Pro)
@@ -357,12 +364,11 @@ export const APPLE_SILICON_SKU_CATALOG = Object.freeze({
         cpuArch: 'arm',
         cpuVendor: 'apple',
         gpuRenderer: 'Apple M4',
-        allowedCores: Object.freeze([8, 9, 10]),
+        allowedCores: Object.freeze([8, 10]),
         allowedRamGb: Object.freeze([16, 24, 32]),
         allowedStorageGb: Object.freeze([256, 512, 1024, 2048]),
         allowedCoreRamPairs: Object.freeze([
             { cores: 8, ramGb: Object.freeze([16, 24]) },
-            { cores: 9, ramGb: Object.freeze([16, 24]) },
             { cores: 10, ramGb: Object.freeze([16, 24, 32]) }
         ]),
         formFactors: Object.freeze(['laptop-air-notch', 'laptop-pro-14-notch', 'desktop']),
@@ -453,12 +459,11 @@ export const APPLE_SILICON_SKU_CATALOG = Object.freeze({
         cpuArch: 'arm',
         cpuVendor: 'apple',
         gpuRenderer: 'Apple M5',
-        allowedCores: Object.freeze([8, 9, 10]),
+        allowedCores: Object.freeze([8, 10]),
         allowedRamGb: Object.freeze([16, 24, 32]),
         allowedStorageGb: Object.freeze([256, 512, 1024, 2048]),
         allowedCoreRamPairs: Object.freeze([
             { cores: 8, ramGb: Object.freeze([16, 24]) },
-            { cores: 9, ramGb: Object.freeze([16, 24]) },
             { cores: 10, ramGb: Object.freeze([16, 24, 32]) }
         ]),
         formFactors: Object.freeze(['laptop-air-notch', 'laptop-pro-14-notch', 'desktop']),
@@ -480,13 +485,13 @@ export const APPLE_SILICON_SKU_CATALOG = Object.freeze({
         cpuArch: 'arm',
         cpuVendor: 'apple',
         gpuRenderer: 'Apple M5 Pro',
-        allowedCores: Object.freeze([12, 14, 18]),
+        allowedCores: Object.freeze([12, 14, 16]),
         allowedRamGb: Object.freeze([24, 36, 48, 64]),
         allowedStorageGb: Object.freeze([512, 1024, 2048, 4096]),
         allowedCoreRamPairs: Object.freeze([
             { cores: 12, ramGb: Object.freeze([24, 36, 48]) },
             { cores: 14, ramGb: Object.freeze([24, 36, 48, 64]) },
-            { cores: 18, ramGb: Object.freeze([24, 36, 48, 64]) }
+            { cores: 16, ramGb: Object.freeze([24, 36, 48, 64]) }
         ]),
         formFactors: Object.freeze(['laptop-pro-notch', 'desktop']),
         allowedPanels: Object.freeze([
@@ -775,6 +780,7 @@ export const OEM_DEVICE_MODEL_CATALOG = Object.freeze({
         allowedRamGb: Object.freeze([8, 16, 32]),
         allowedStorageGb: Object.freeze([256, 512, 1024]),
         aspectRatio3by2: true,
+        requiresTouchScreen: true,
         allowedOs: Object.freeze(['win'])
     }),
     'Surface Laptop 7th Edition (Snapdragon X Elite)': Object.freeze({
@@ -1777,7 +1783,7 @@ export const PC_CPU_SKU_CATALOG = Object.freeze({
         formFactor: 'mobile-h',
         physicalCores: 10,
         threads: 20,
-        allowedThreads: Object.freeze([10, 20]),
+        allowedThreads: Object.freeze([20]),
         allowedRamGb: Object.freeze([16, 24, 32, 64]),
         maxRamGb: 64,
         hasIntegratedGpu: true,
@@ -2675,26 +2681,35 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
 
     const cpuAppleSkuName = parseAppleSiliconSkuName(cpuModel);
     const explicitGpuAppleSkuName = parseAppleSiliconSkuName(gpuModel);
+    const isSanitizedAppleSiliconBucket =
+        isGeckoSanitizedRenderer && /^Apple\s+M\d/i.test(renderer);
+    const isGenericAppleSiliconFamily =
+        isSanitizedAppleSiliconBucket && !cpuAppleSkuName && !explicitGpuAppleSkuName;
     const gpuAppleSkuName = isGeckoSanitizedRenderer
-        ? (/^Apple\s+M\d/i.test(renderer) ? (cpuAppleSkuName || explicitGpuAppleSkuName || 'Apple M1') : null)
+        ? (isSanitizedAppleSiliconBucket ? (cpuAppleSkuName || explicitGpuAppleSkuName || null) : null)
         : parseAppleSiliconSkuName(renderer);
 
-    let matchedSku = gpuAppleSkuName || cpuAppleSkuName || explicitGpuAppleSkuName || null;
+    let matchedSku =
+        gpuAppleSkuName ||
+        cpuAppleSkuName ||
+        explicitGpuAppleSkuName ||
+        (isGenericAppleSiliconFamily ? 'Apple Silicon (sanitized)' : null);
 
     // =========================================================================
     // Rule A: SoC CPU-to-GPU Lockstep (Apple Silicon Unified Die & Explicit GPU Model)
     // =========================================================================
+    const isAppleSiliconRenderer = Boolean(gpuAppleSkuName || isGenericAppleSiliconFamily);
     if (cpuAppleSkuName && gpuAppleSkuName && cpuAppleSkuName !== gpuAppleSkuName) {
         issues.push(
             `Apple Silicon SoC CPU/GPU model mismatch: CPU is "${cpuAppleSkuName}" but WebGL GPU renderer is "${gpuAppleSkuName}" (Unified SoC die cannot mix different Apple M chips)`
         );
-    } else if (cpuAppleSkuName && renderer && !gpuAppleSkuName) {
+    } else if (cpuAppleSkuName && renderer && !isAppleSiliconRenderer) {
         issues.push(
             `Apple Silicon CPU "${cpuAppleSkuName}" paired with non-Apple-Silicon WebGL GPU renderer "${renderer}"`
         );
-    } else if (gpuAppleSkuName && cpuModel && !cpuAppleSkuName) {
+    } else if (isAppleSiliconRenderer && cpuModel && !cpuAppleSkuName) {
         issues.push(
-            `Apple Silicon WebGL GPU "${gpuAppleSkuName}" paired with non-Apple-Silicon CPU model "${cpuModel}"`
+            `Apple Silicon WebGL GPU "${gpuAppleSkuName || renderer}" paired with non-Apple-Silicon CPU model "${cpuModel}"`
         );
     }
 
@@ -2702,11 +2717,11 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
         issues.push(
             `Hardware profile gpuModel "${gpuModel}" contradicts WebGL unmaskedRenderer "${renderer}"`
         );
-    } else if (explicitGpuAppleSkuName && renderer && !gpuAppleSkuName) {
+    } else if (explicitGpuAppleSkuName && renderer && !isAppleSiliconRenderer) {
         issues.push(
             `Apple Silicon hardwareProfile.gpuModel "${gpuModel}" contradicts non-Apple-Silicon WebGL renderer "${renderer}"`
         );
-    } else if (!explicitGpuAppleSkuName && gpuModel && gpuAppleSkuName) {
+    } else if (!explicitGpuAppleSkuName && gpuModel && isAppleSiliconRenderer) {
         issues.push(
             `Non-Apple-Silicon hardwareProfile.gpuModel "${gpuModel}" contradicts Apple Silicon WebGL renderer "${renderer}"`
         );
@@ -2796,6 +2811,15 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
                 }
             }
         }
+    } else if (isGenericAppleSiliconFamily) {
+        // Real Firefox sanitizes every Apple Silicon M1–M5 chip to "Apple M1, or similar".
+        // Without explicit hardwareProfile.cpuModel/gpuModel metadata, validate against the
+        // Apple Silicon family rules (launcher-constants.json appleSiliconCores + all Apple Silicon panels).
+        if (!Number.isInteger(cores) || !APPLE_SILICON_FAMILY_CORES.includes(cores)) {
+            issues.push(
+                `Apple Silicon core count violation: navigator.hardwareConcurrency=${cores} is invalid for "${renderer}" (allowed Apple Silicon cores: [${APPLE_SILICON_FAMILY_CORES.join(', ')}])`
+            );
+        }
     }
 
     // =========================================================================
@@ -2812,9 +2836,9 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
         )
     ).join(' ');
     const cpuArchClaim = String(hw.architecture || telemetry.userAgentMetadata?.architecture || '').trim().toLowerCase();
-    if (activeAppleSkuName && cpuArchClaim === 'x86') {
+    if ((activeAppleSkuName || isGenericAppleSiliconFamily) && cpuArchClaim === 'x86') {
         issues.push(
-            `Apple Silicon SoC "${activeAppleSkuName}" architecture violation: architecture="x86" is impossible on ARM64 Apple Silicon`
+            `Apple Silicon SoC "${activeAppleSkuName || renderer}" architecture violation: architecture="x86" is impossible on ARM64 Apple Silicon`
         );
     }
     if (macProductLabel) {
@@ -2909,12 +2933,14 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
 
     // =========================================================================
     // Rule O: WebGPU GPUAdapterInfo (vendor / architecture) vs WebGL Renderer Lockstep
+    // Prioritize LIVE telemetry.webgpu.adapterInfo over static hardwareProfile metadata
+    // so live host WebGPU leaks can never be masked by static fixture fields.
     // =========================================================================
     const webgpuAdapter =
-        hw.webgpuAdapterInfo ||
+        telemetry.webgpu?.adapterInfo ||
         webgl.gpuAdapterInfo ||
         webgl.GPUAdapterInfo ||
-        telemetry.webgpu?.adapterInfo ||
+        hw.webgpuAdapterInfo ||
         null;
     if (webgpuAdapter && typeof webgpuAdapter === 'object' && renderer) {
         const wVendor = String(webgpuAdapter.vendor || '').trim().toLowerCase();
@@ -2942,7 +2968,7 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
                     `WebGPU GPUAdapterInfo.architecture="${wArch}" contradicts NVIDIA WebGL renderer "${renderer}"`
                 );
             }
-        } else if (activeAppleSkuName) {
+        } else if (activeAppleSkuName || isGenericAppleSiliconFamily) {
             if (wVendor && wVendor !== 'apple') {
                 issues.push(
                     `WebGPU GPUAdapterInfo.vendor="${wVendor}" contradicts Apple Silicon WebGL renderer "${renderer}"`
@@ -3064,7 +3090,7 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
     // Rule I: Intel-based Apple Mac Device & GPU SKU Coherence (2017–2020 Intel Macs)
     // =========================================================================
     const intelMacSku =
-        !activeAppleSkuName && targetOs === 'mac'
+        !activeAppleSkuName && !isGenericAppleSiliconFamily && targetOs === 'mac'
             ? lookupIntelMacSku(deviceModel, renderer)
             : lookupIntelMacSku(deviceModel, null);
 
@@ -3519,37 +3545,85 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
 
     // =========================================================================
     // Rule H: GPU Model WebGL Parameter Limits Coherence
+    // Account for real fpgen Firefox driver recordings:
+    // - Linux Mesa Intel HD Graphics / Radeon HD 3200: tex=4096, vp=[8192, 8192]
+    // - macOS Apple M1, or similar (CGL/Metal): cube=4096, vp=[16384, 8192] or [16384, 16384], tex=8192/16384
     // =========================================================================
+    const isSanitizedLinuxIgpu =
+        targetOs === 'lin' &&
+        isGeckoSanitizedRenderer &&
+        /(?:Intel\(R\)\s+HD\s+Graphics|Radeon\s+HD\s+3200)/i.test(renderer);
+    const isAppleSiliconWebgl = Boolean(activeAppleSkuName || isGenericAppleSiliconFamily);
+
     if (Array.isArray(webgl.maxViewportDims) && webgl.maxViewportDims.length === 2) {
         const [vpW, vpH] = webgl.maxViewportDims.map(Number);
-        if (!Number.isFinite(vpW) || !Number.isFinite(vpH) || vpW < 16384 || vpH < 16384 || vpW !== vpH) {
+        const isValidAppleFpgenVp =
+            isAppleSiliconWebgl &&
+            ((vpW === 16384 && vpH === 16384) ||
+                (isGeckoSanitizedRenderer && vpW === 16384 && vpH === 8192));
+        const isValidLinuxFpgenVp =
+            isSanitizedLinuxIgpu &&
+            Number.isFinite(vpW) &&
+            Number.isFinite(vpH) &&
+            vpW >= 8192 &&
+            vpH >= 8192 &&
+            vpW === vpH;
+
+        if (!Number.isFinite(vpW) || !Number.isFinite(vpH)) {
             issues.push(
                 `WebGL MAX_VIEWPORT_DIMS=[${vpW}, ${vpH}] is invalid for desktop GPU hardware (expected square >= [16384, 16384])`
             );
-        } else if (activeAppleSkuName && (vpW !== 16384 || vpH !== 16384)) {
+        } else if (isAppleSiliconWebgl) {
+            if (!isValidAppleFpgenVp) {
+                issues.push(
+                    `WebGL MAX_VIEWPORT_DIMS=[${vpW}, ${vpH}] contradicts Apple Silicon Metal limit [16384, 16384] for "${activeAppleSkuName || renderer}"`
+                );
+            }
+        } else if (!isValidLinuxFpgenVp && (vpW < 16384 || vpH < 16384 || vpW !== vpH)) {
             issues.push(
-                `WebGL MAX_VIEWPORT_DIMS=[${vpW}, ${vpH}] contradicts Apple Silicon Metal limit [16384, 16384] for "${activeAppleSkuName}"`
+                `WebGL MAX_VIEWPORT_DIMS=[${vpW}, ${vpH}] is invalid for desktop GPU hardware (expected square >= [16384, 16384])`
             );
         }
     }
     if (webgl.maxTextureSize !== undefined && webgl.maxTextureSize !== null) {
         const maxTex = Number(webgl.maxTextureSize);
-        const validSkuTex = isGeckoSanitizedRenderer ? (maxTex === 8192 || maxTex === 16384) : maxTex === 16384;
-        if ((activeAppleSkuName || pcGpuSku) && !validSkuTex) {
-            const skuLabel = activeAppleSkuName || pcGpuSku.id;
+        const isMacCgl =
+            targetOs === 'mac' ||
+            /MacIntel|Macintosh|Mac OS X/i.test(`${nav.platform || ''} ${nav.userAgent || ''}`) ||
+            Boolean(intelMacSku);
+        const validAppleTex = isAppleSiliconWebgl && (maxTex === 8192 || maxTex === 16384);
+        const validSkuTex = isGeckoSanitizedRenderer
+            ? isSanitizedLinuxIgpu
+                ? (maxTex === 4096 || maxTex === 8192 || maxTex === 16384)
+                : (maxTex === 8192 || maxTex === 16384)
+            : isMacCgl
+              ? (maxTex === 8192 || maxTex === 16384)
+              : maxTex === 16384;
+        if (isAppleSiliconWebgl && !validAppleTex) {
+            const skuLabel = activeAppleSkuName || renderer;
             issues.push(
-                `WebGL MAX_TEXTURE_SIZE=${maxTex} contradicts GPU SKU "${skuLabel}" hardware specification (expected 16384)`
+                `WebGL MAX_TEXTURE_SIZE=${maxTex} contradicts GPU SKU "${skuLabel}" hardware specification (expected 8192 or 16384)`
             );
-        } else if (maxTex < 8192) {
-            issues.push(`WebGL MAX_TEXTURE_SIZE=${maxTex} is abnormally low for desktop hardware (< 8192)`);
+        } else if (!isAppleSiliconWebgl && pcGpuSku && !validSkuTex) {
+            issues.push(
+                `WebGL MAX_TEXTURE_SIZE=${maxTex} contradicts GPU SKU "${pcGpuSku.id}" hardware specification (expected ${isMacCgl ? '8192 or 16384' : '16384'})`
+            );
+        } else if (maxTex < (isSanitizedLinuxIgpu ? 4096 : 8192)) {
+            issues.push(
+                `WebGL MAX_TEXTURE_SIZE=${maxTex} is abnormally low for desktop hardware (< ${isSanitizedLinuxIgpu ? 4096 : 8192})`
+            );
         }
     }
 
     if (webgl.maxCubeMapTextureSize !== undefined && webgl.maxCubeMapTextureSize !== null) {
         const maxCube = Number(webgl.maxCubeMapTextureSize);
-        const validSkuCube = isGeckoSanitizedRenderer ? (maxCube === 8192 || maxCube === 16384) : maxCube === 16384;
-        if ((activeAppleSkuName || pcGpuSku) && !validSkuCube) {
-            const skuLabel = activeAppleSkuName || pcGpuSku.id;
+        const validSkuCube = isGeckoSanitizedRenderer
+            ? isAppleSiliconWebgl || isSanitizedLinuxIgpu
+                ? (maxCube === 4096 || maxCube === 8192 || maxCube === 16384)
+                : (maxCube === 8192 || maxCube === 16384)
+            : maxCube === 16384;
+        if ((isAppleSiliconWebgl || pcGpuSku) && !validSkuCube) {
+            const skuLabel = activeAppleSkuName || pcGpuSku?.id || renderer;
             issues.push(
                 `WebGL MAX_CUBE_MAP_TEXTURE_SIZE=${maxCube} contradicts GPU SKU "${skuLabel}" hardware specification (expected 16384)`
             );
@@ -3558,9 +3632,9 @@ export function validateHardwareModelSpec(telemetry, targetOs = null) {
 
     if (webgl.maxRenderbufferSize !== undefined && webgl.maxRenderbufferSize !== null) {
         const maxRb = Number(webgl.maxRenderbufferSize);
-        const minExpectedRb = isGeckoSanitizedRenderer ? 8192 : 16384;
-        if ((activeAppleSkuName || pcGpuSku) && maxRb < minExpectedRb) {
-            const skuLabel = activeAppleSkuName || pcGpuSku.id;
+        const minExpectedRb = isSanitizedLinuxIgpu ? 4096 : isGeckoSanitizedRenderer ? 8192 : 16384;
+        if ((isAppleSiliconWebgl || pcGpuSku) && maxRb < minExpectedRb) {
+            const skuLabel = activeAppleSkuName || pcGpuSku?.id || renderer;
             issues.push(
                 `WebGL MAX_RENDERBUFFER_SIZE=${maxRb} contradicts GPU SKU "${skuLabel}" hardware specification (expected >= ${minExpectedRb})`
             );

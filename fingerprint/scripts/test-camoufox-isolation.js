@@ -707,22 +707,35 @@ async function runTests() {
                     })
                 ]);
 
-                // All 3 concurrent profiles in shared-browser mode must share ONE browser process
-                assert.equal(mockEngine.launchedBrowsers.length - browserCountBefore, 1);
-                const nativeBrowser = mockEngine.launchedBrowsers[browserCountBefore];
+                // P0-NEW-2: Distinct target OSes MUST NOT share one browser process (prevents cross-OS
+                // process-level pref/WebGL/FONTCONFIG contamination); 3 distinct OSes launch 3 isolated browsers.
+                assert.equal(mockEngine.launchedBrowsers.length - browserCountBefore, 3);
+                const launchedSlice = mockEngine.launchedBrowsers.slice(browserCountBefore);
                 const sessions = [sharedWin, sharedMac, sharedLin];
                 assert.deepEqual(
-                    new Set(nativeBrowser.contexts()),
+                    new Set(launchedSlice.flatMap((b) => b.contexts())),
                     new Set(sessions.map(({ context }) => context))
                 );
                 assert.equal(new Set(sessions.map(({ browser }) => browser)).size, 3);
                 for (const { browser, context, page, ownsBrowser } of sessions) {
                     assert.equal(ownsBrowser, false);
-                    assert.notEqual(browser, nativeBrowser);
+                    assert.equal(launchedSlice.includes(browser), false);
                     assert.equal(context.browser(), browser);
                     assert.equal(page.browser(), browser);
                     assert.deepEqual(await browser.pages(), [page]);
                 }
+
+                // Same-OS concurrent profiles in shared-browser mode MUST still reuse ONE browser process
+                const beforeSameOs = mockEngine.launchedBrowsers.length;
+                const sharedWin2 = await startProfile('shared-win-2', {
+                    os: 'windows',
+                    useSharedBrowser: true,
+                    profilesDir: tempProfilesDir,
+                    proxy: 'http://10.20.1.2:8080'
+                });
+                assert.equal(mockEngine.launchedBrowsers.length, beforeSameOs);
+                assert.notEqual(sharedWin2.context, sharedWin.context);
+                await deleteProfile('shared-win-2', { profilesDir: tempProfilesDir });
 
                 // While having strictly distinct BrowserContexts with per-context OS and proxy
                 assert.notEqual(sharedWin.context, sharedMac.context);
@@ -749,7 +762,7 @@ async function runTests() {
                 // Stopping one shared profile must close only its context, keeping the shared browser alive
                 await stopProfile('shared-win', { profilesDir: tempProfilesDir });
                 assert.equal(sharedWin.context.isClosed(), true);
-                assert.equal(nativeBrowser.isConnected(), true);
+                assert.equal(launchedSlice.every((b) => b.isConnected()), true);
                 assert.deepEqual(await sharedWin.browser.pages(), []);
                 await assert.rejects(sharedWin.browser.newPage(), /No active Playwright context/);
                 assert.equal(sharedMac.browser.isConnected(), true);

@@ -75,8 +75,9 @@ test('P0 #2 (client.js): omits Playwright context geolocation unless explicitly 
         firefox_user_prefs: { 'permissions.default.geo': 0 }
     });
     assert.equal(Object.hasOwn(contexts[0], 'geolocation'), false);
-    assert.ok(Number.isFinite(launches[0].config['geolocation:latitude']));
-    assert.ok(Number.isFinite(launches[0].config['geolocation:longitude']));
+    // P0-NEW-3: geoip=false must NOT unconditionally inject geolocation:* coordinates (prevents silent permissions.default.geo = 1)
+    assert.equal(Object.hasOwn(launches[0].config, 'geolocation:latitude'), false);
+    assert.equal(Object.hasOwn(launches[0].config, 'geolocation:longitude'), false);
     await client.stopProfile(pPrompt.id, { profilesDir: tmpDir });
 
     const pDefault = await client.createProfile('geo-default', null, {
@@ -151,7 +152,7 @@ test('P1 #13 (client.js): getOrCreateSharedBrowser configKey separates canvas_no
     assert.equal(launches[1].canvas_noise, false);
 });
 
-test('P1 #23 (client.js): startProfile wires stored hardwareProfile/presetId (cores & screen, not unrecorded WebGL) into dedicated launchOpts.config and injects Windows classic scrollbar prefs on darwin', async (t) => {
+test('P1 #23 (client.js): startProfile wires complete SDK-validated hardware preset (cores, webgl_config, cpu, BFP screen/window) and keeps Win11 overlay scrollbars', async (t) => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'core-fp-hw-'));
     const { launches } = createMockCamoufoxHarness();
     t.after(async () => {
@@ -176,12 +177,17 @@ test('P1 #23 (client.js): startProfile wires stored hardwareProfile/presetId (co
     assert.equal(cfg['navigator.hardwareConcurrency'], 32);
     assert.equal(Object.hasOwn(cfg, 'webGl:vendor'), false);
     assert.equal(Object.hasOwn(cfg, 'webGl:renderer'), false);
+    assert.ok(Array.isArray(launches[0].webgl_config) && launches[0].webgl_config.length === 2);
+    assert.equal(launches[0].cpu?.arch, 'x86');
+    assert.equal(launches[0].cpu?.manufacturer, 'intel');
     assert.ok(Number.isFinite(cfg['screen.width']));
     assert.ok(Number.isFinite(cfg['screen.height']));
-    if (process.platform === 'darwin') {
-        assert.equal(launches[0].firefox_user_prefs['ui.useOverlayScrollbars'], 0);
-        assert.equal(launches[0].firefox_user_prefs['widget.non-native-theme.scrollbar.style'], 4);
-    }
+    assert.equal(cfg['screen.availHeight'], cfg['screen.height'] - 48);
+    assert.ok(cfg['window.outerWidth'] <= cfg['screen.availWidth']);
+    assert.ok(cfg['window.outerHeight'] <= cfg['screen.availHeight']);
+    assert.ok(cfg['window.outerHeight'] - cfg['window.innerHeight'] >= 86);
+    assert.notEqual(launches[0].firefox_user_prefs['ui.useOverlayScrollbars'], 0);
+    assert.notEqual(launches[0].firefox_user_prefs['widget.non-native-theme.scrollbar.style'], 4);
     await client.stopProfile(profile.id, { profilesDir: tmpDir });
 
     // Explicit caller config takes precedence over preset hardware defaults
@@ -250,8 +256,8 @@ test('BLOCKER 1 regression: real camoufox launchOptions() succeeds with 0 ValueE
     }
 });
 
-test('P0 #4, P0 #8, P1 #11, P1 #18, P2 #29 (coherence-auditor.js): flags canvasNoiseActive non-determinism, -apple-system leak, suspended audio outputLatency, 0px Windows scrollbar, browserChromeHeight=85, and Check 16 unmeasured GPU scaling', () => {
-    assert.equal(CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeight, 85);
+test('P0 #4, P0 #8, P1 #11, P1 #18, P2 #29 (coherence-auditor.js): enforces deterministic canvas policy, -apple-system leak, suspended audio outputLatency, Win11 vs Win10 scrollbars, browserChromeHeight=86, and Check 16 unmeasured GPU scaling', () => {
+    assert.equal(CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeight, 86);
     assert.deepEqual(CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeightRange, [74, 92]);
 
     const winProfile = resolveDeterministicDeviceProfile('audit-win-core-fp', {
@@ -266,30 +272,36 @@ test('P0 #4, P0 #8, P1 #11, P1 #18, P2 #29 (coherence-auditor.js): flags canvasN
     assert.equal(chk16Clean.gpuPerformanceMeasured, false);
     assert.match(chk16Clean.details, /GPU performance scaling not measured/);
 
-    // P0 #4: canvasNoiseActive: true MUST NOT silently waive non-deterministic canvas readbacks
-    const noisyCanvasTel = structuredClone(winProfile.telemetry);
-    noisyCanvasTel.canvasNoiseActive = true;
-    noisyCanvasTel.webgpu = { available: true, requestAdapterNative: true, adapterAvailable: false };
-    noisyCanvasTel.canvas2d.deterministicReadback = false;
-    noisyCanvasTel.webgl.readPixelsDeterministic = false;
-    const noisyRes = evaluatePlatformCoherence(noisyCanvasTel, 'windows');
-    assert.equal(noisyRes.passed, false);
-    const gfxChk = noisyRes.checks.find((c) => c.name === 'graphics-audio-math-integrity');
+    // P1-NEW-12: deterministic graphics enforcement is explicit (NOT silently waived just because WebGPU is blocked).
+    // When canvasNoise is explicitly false (or omitted), randomized Canvas readback MUST fail even if WebGPU is absent/blocked.
+    const unexpectedNoiseTel = structuredClone(winProfile.telemetry);
+    unexpectedNoiseTel.webgpu = { available: false, requestAdapterNative: true, adapterAvailable: false };
+    unexpectedNoiseTel.canvas2d.deterministicReadback = false;
+    unexpectedNoiseTel.webgl.readPixelsDeterministic = false;
+    const unexpectedNoiseRes = evaluatePlatformCoherence(unexpectedNoiseTel, 'windows');
+    assert.equal(unexpectedNoiseRes.passed, false);
+    const gfxChk = unexpectedNoiseRes.checks.find((c) => c.name === 'graphics-audio-math-integrity');
     assert.equal(gfxChk.passed, false);
     assert.match(gfxChk.details, /Canvas 2D toDataURL\(\) returned randomized/);
 
-    // BLOCKER 2a: when navigator.gpu is absent (adapterAvailable === undefined) and neither
-    // expectDeterministicCanvas nor canvasNoiseActive is set, Check 6 must NOT invert and false-fail
-    const noWebGpuCrossOsTel = structuredClone(winProfile.telemetry);
-    noWebGpuCrossOsTel.webgpu = { available: false, requestAdapterNative: true };
-    noWebGpuCrossOsTel.canvas2d.deterministicReadback = false;
-    noWebGpuCrossOsTel.webgl.readPixelsDeterministic = false;
-    const noWebGpuRes = evaluatePlatformCoherence(noWebGpuCrossOsTel, 'windows');
-    assert.equal(noWebGpuRes.passed, true);
+    // When canvasNoise is explicitly enabled (Option A cross-OS/headless FPP placeholder), randomized readback is expected and passes
+    const explicitNoiseTel = structuredClone(winProfile.telemetry);
+    explicitNoiseTel.canvasNoiseActive = true;
+    explicitNoiseTel.webgpu = { available: false, requestAdapterNative: true };
+    explicitNoiseTel.canvas2d.deterministicReadback = false;
+    explicitNoiseTel.webgl.readPixelsDeterministic = false;
+    const explicitNoiseRes = evaluatePlatformCoherence(explicitNoiseTel, 'windows', { canvasNoise: true });
+    assert.equal(explicitNoiseRes.passed, true);
     assert.equal(
-        noWebGpuRes.checks.find((c) => c.name === 'graphics-audio-math-integrity').passed,
+        explicitNoiseRes.checks.find((c) => c.name === 'graphics-audio-math-integrity').passed,
         true
     );
+
+    // Explicit enforceDeterministicGraphics: true overrides canvasNoiseActive and still fails
+    const strictDeterministicRes = evaluatePlatformCoherence(explicitNoiseTel, 'windows', {
+        enforceDeterministicGraphics: true
+    });
+    assert.equal(strictDeterministicRes.passed, false);
 
     // P0 #8: -apple-system font metric leak on non-macOS preset surfaces advisory WARN by default
     // (without failing Check 12 iframe parity!), and hard-fails when strictAppleSystemFont: true
@@ -344,10 +356,16 @@ test('P0 #4, P0 #8, P1 #11, P1 #18, P2 #29 (coherence-auditor.js): flags canvasN
     assert.equal(audioChk.passed, false);
     assert.match(audioChk.details, /outputLatency=0\.022 while state="suspended"/);
 
-    // P1 #18: Windows 0px overlay scrollbar width fails Check 5
-    const badScrollbarTel = structuredClone(winProfile.telemetry);
-    badScrollbarTel.screen.scrollbarWidth = 0;
-    const badScrollbarRes = evaluatePlatformCoherence(badScrollbarTel, 'windows');
+    // P1 #18 / P1-9: Win11 (with Win11 marker fonts) allows 0px overlay scrollbar; Win10 (without Win11 marker fonts) flags 0px
+    const win11OverlayTel = structuredClone(winProfile.telemetry);
+    win11OverlayTel.screen.scrollbarWidth = 0;
+    assert.equal(evaluatePlatformCoherence(win11OverlayTel, 'windows').passed, true);
+
+    const win10MarkerSet = new Set(CAMOUFOX_COHERENCE_CONSTANTS.windows11MarkerFonts || []);
+    const win10BadScrollbarTel = structuredClone(winProfile.telemetry);
+    win10BadScrollbarTel.fonts = (win10BadScrollbarTel.fonts || []).filter((f) => !win10MarkerSet.has(f));
+    win10BadScrollbarTel.screen.scrollbarWidth = 0;
+    const badScrollbarRes = evaluatePlatformCoherence(win10BadScrollbarTel, 'windows');
     assert.equal(badScrollbarRes.passed, false);
     const scrChk = badScrollbarRes.checks.find((c) => c.name === 'screen-media-query-parity');
     assert.equal(scrChk.passed, false);

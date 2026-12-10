@@ -8,13 +8,14 @@
  *   captcha { solve({page,kind}) }
  */
 
+import os from 'node:os';
 import path from 'node:path';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { Ledger } from './ledger.js';
 import { FlowRunner, FarmError, FAILURE, classifyError } from './flow.js';
 import { resolveTarget, listTargets, SELECTORS } from './registry.js';
-import { buildEnvSlice, parseCountryList } from './env-matrix.js';
+import { buildEnvSlice, parseCountryList, resolveDefaultHeadless } from './env-matrix.js';
 import { generateIdentity } from './identity.js';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -83,7 +84,8 @@ async function runJob({ job, options, ledger, log }) {
         // perplexity 实测：--countries VN 给 locale=vi-VN，整站渲染成越南语（Sign In → "Đăng nhập"），
         // 英文选择器 100% SELECTOR_MISS，而它其实有英文版。
         locale: options.locale || target.forceLocale || null,
-        timezone: options.timezone || null
+        timezone: options.timezone || null,
+        os: options.os || process.env.FARM_OS || null
     });
     const identity = generateIdentity({ country: job.country, seed: profileId });
     identity.email = `${identity.localpart}@${options.emailDomain}`;
@@ -111,7 +113,9 @@ async function runJob({ job, options, ledger, log }) {
     let manager = null;
 
     try {
-        const { createAndStartProfile } = await import('../../fingerprint/src/camoufox/profile.js');
+        const startProfileFn = typeof options.startProfile === 'function'
+            ? options.startProfile
+            : (await import('../../fingerprint/src/camoufox/profile.js')).createAndStartProfile;
         log?.(`[${profileId}] 启动 Camoufox 环境 (${job.country})`);
         // Firefox 不认 socks5h：远端 DNS 要靠 prefs 打开，否则 figma.com 在本地解析失败，
         // 表现是 goto 60s 超时（不是站点拒绝、也不是隧道不可用）。
@@ -156,38 +160,30 @@ async function runJob({ job, options, ledger, log }) {
         const imeFixRaw = String(process.env.FARM_IME_FIX || '').trim();
         const imeFix = /^(1|true|yes)$/i.test(imeFixRaw);
 
-        manager = await createAndStartProfile(profileId, proxy, {
+        const headless = resolveDefaultHeadless(options.headless);
+        manager = await startProfileFn(profileId, proxy, {
             os: env.os,
+            headless,
             geoip: false,
-            locale: env.locale,
+            locale: env.languages,
             timezoneId: env.timezone,
             humanize: false,
-            firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
+            firefox_user_prefs: {
+                'network.proxy.socks_remote_dns': true,
+                'network.proxy.failover_direct': false,
+                'network.trr.mode': 5,
+            },
             ...(windowOpt ? { window: windowOpt } : {}),
-            // 中文字体 —— 默认常开，不是开关。
-            //
-            // 根因（2026-12-08 截图对照确认）：camoufox 在 os:'windows' 下只装 Windows 字体集，
-            // 里面没有 CJK 字形。中文字符会被渲染成 hex box（4F 50 / 59 70 这种码位框），
-            // 在 google.cn 联想词里就是一片空白。这不是「打不进去」，是「进去了但看不见」。
-            // 实测 os:windows 下中文字符宽度 14.1px（= hex box 宽度），os:macos 下 32px（正常）。
-            //
-            // 三种补法实测只有 fonts 参数有效：
-            //   fonts: ['PingFang SC', ...]              → 宽度 32，渲染正常
-            //   config: { 'font.name.zh-CN': ... }       → 无效
-            //   两者都加                                 → 靠 fonts 生效
-            //
-            // 为什么默认开而不是开关：没中文字形本身就是缺陷，而且会影响选择器 ——
-            // 任何 :has-text("中文") 的选择器在缺字形时永远匹配不上，报 SELECTOR_MISS 完全指错方向。
-            // 只在 os:windows 时加（os:macos 用宿主真实字体，已经有）。
-            ...(env.os === 'windows' ? { fonts: ['PingFang SC', 'Hiragino Sans GB', 'STHeiti', 'Songti SC'] } : {}),
+            // 不覆盖 fonts：Camoufox 的 Windows 11 原生字体集（125 种）已自带 Microsoft YaHei / SimSun，
+            // 传入自定义 fonts 数组会跳过 generateRandomFontSubset 并清空原生 Windows 字体列表。
             ...(imeFix ? { config: { 'input:windowsKeyboard': false } } : {}),
         });
         {
             // 只做验收读数，让每次跑都能看到真实暴露的指纹（便于日后对照）
-            const { readWebgl, OR_SIMILAR_SUFFIX } = await import('./webgl-fp.js');
+            const { readWebgl } = await import('./webgl-fp.js');
             const fp = await readWebgl(await manager.getPage()).catch(() => ({}));
-            const broken = String(fp.renderer || '').includes(OR_SIMILAR_SUFFIX);
-            log?.('[' + profileId + '] 指纹读数: vendor=' + fp.vendor + ' screen=' + fp.screen + ' ua=' + String(fp.ua || '').slice(-22) + ' renderer=' + String(fp.renderer || '').slice(0, 52) + (broken ? ' [带 or similar]' : ' [干净]'));
+            const isSoftwareRenderer = /Basic Render Driver|SwiftShader|llvmpipe|Software Rasterizer|Mesa OffScreen/i.test(String(fp.renderer || ''));
+            log?.('[' + profileId + '] 指纹读数: vendor=' + fp.vendor + ' screen=' + fp.screen + ' ua=' + String(fp.ua || '').slice(-22) + ' renderer=' + String(fp.renderer || '').slice(0, 52) + (isSoftwareRenderer ? ' [软件光栅器]' : ' [原生WebGL]'));
 
             // 几何自洽断言：窗口不能比屏幕还大（真机上不可能出现的外观）。
             // camoufox 每次启动随机抽预设，预设的 screen 与 window 各自独立决定，
@@ -205,12 +201,9 @@ async function runJob({ job, options, ledger, log }) {
         }
 
         const page = await manager.getPage();
-        // 站点按 Accept-Language 本地化时，英文选择器会在越南/日本出口下全部失配。
-        // locale 只影响 navigator.language，请求头必须单独钉。
-        try { await page.context().setExtraHTTPHeaders({ 'Accept-Language': 'en-US,en;q=0.9' }); } catch { /* 忽略 */ }
 
         // warmup：先访问无关页面，产生正常轨迹
-        if (target.warmup?.pages > 0) {
+        if (!options.skipWarmup && target.warmup?.pages > 0) {
             const { humanScroll, simulateReading } = await import('../../fingerprint/src/utils/human-behavior.js');
             try {
                 await page.goto('https://example.com', { waitUntil: 'domcontentloaded', timeout: 30000 });
@@ -288,7 +281,9 @@ async function runJob({ job, options, ledger, log }) {
             const page = await manager.getPage();
             profileDir = typeof manager.getProfileDir === 'function' ? manager.getProfileDir() : (manager.profileDir || null);
             if (!profileDir) {
-                const cand = path.join(process.env.HOME || '', '.local', 'state', 'gmail-account-creator', 'profiles');
+                const cand = process.env.CAMOUFOX_PROFILES_DIR
+                    || (process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles') : null)
+                    || path.join(process.env.HOME || os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles');
                 const { readdirSync, existsSync, readFileSync } = await import('node:fs');
                 if (existsSync(cand)) {
                     for (const d of readdirSync(cand)) {
@@ -449,7 +444,7 @@ export async function runFarm(options = {}) {
                 const res = await runJob({ job, options: { ...options, emailDomain, proxyPool }, ledger, log });
                 results.push(res);
                 // 节流：按 target 的最小间隔
-                const gap = target.limits.minIntervalMs;
+                const gap = options.noThrottle ? 0 : target.limits.minIntervalMs;
                 if (gap > 0 && queue.length > 0) {
                     log?.(`  节流 ${Math.round(gap / 1000)}s（${target.id}）`);
                     await sleep(gap);
