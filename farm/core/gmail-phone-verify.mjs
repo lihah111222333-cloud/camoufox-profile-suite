@@ -277,6 +277,9 @@ export async function passUplevelingGate(page, { signal, log = () => {}, mode = 
         const url = await QR.waitForQr(page, { log });
         if (url) {
             log('upleveling: 二维码 ' + url.slice(0, 90));
+            // ★ 立刻投喂分发服务：token 有寿命，实测出码到取用超过约 3 分钟就会退化成
+            // "try again / couldn't verify"。所以不再等人工或下一轮脚本，出码即发布。
+            await publishToDispatch(url, { log });
         }
         const landing = await QR.waitForPhoneScan(page, {
             log, signal,
@@ -315,3 +318,32 @@ export async function passUplevelingGate(page, { signal, log = () => {}, mode = 
 }
 
 export { createCloudphone };
+
+/**
+ * publishToDispatch —— 把一次性验证 URL 立刻挂到本地分发服务，供 iOS 快捷指令取用。
+ *
+ * 背景：该 URL 的 token 有寿命。2026-12-10 实测同一套配置下
+ *   出码→取用 约 40 秒：免短信通过
+ *   出码→取用 3 分 05 秒：退化为要补短信
+ *   出码→取用 3 分 53 秒 / 7 分 47 秒：try again / couldn't verify
+ * 所以出码后要立刻发布，不能靠人工或下一轮脚本去挂。
+ * 未设置 QR_DISPATCH_URL 时静默跳过（不改变原有行为）。
+ */
+export async function publishToDispatch(url, { log = () => {} } = {}) {
+    const base = process.env.QR_DISPATCH_URL;
+    if (!base || !url) return { skipped: true };
+    try {
+        const res = await fetch(base.replace(/\/+$/, '') + '/publish', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ url })
+        });
+        const body = await res.json().catch(() => ({}));
+        log('已投喂分发服务: ' + (body.state || res.status));
+        return body;
+    } catch (e) {
+        log('投喂分发服务失败: ' + String(e && e.message || e).slice(0, 80));
+        return { error: true };
+    }
+}
+

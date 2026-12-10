@@ -534,6 +534,9 @@ async function cmdRun(args) {
         concurrency: Number(args.concurrency || 1),
         countries: list(args.countries) || ['US'],
         emailDomain: args['email-domain'] || process.env.FARM_EMAIL_DOMAIN,
+        // --identity id-xxxx：把这次产出挂到已存在的身份树上（一个设备多个账号时用）；
+        // 不传则由 runner 按 target+email 自动找或新建身份根。
+        identityId: args.identity || process.env.FARM_IDENTITY || null,
         proxyPool: egress.proxyList,
         // --sms netd：把 netd-edge（deb CLI 同一套 HTTP 接口）接成 farm 的号码池
         sms: (args.sms === 'netd' || process.env.FARM_SMS === 'netd')

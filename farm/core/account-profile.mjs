@@ -90,16 +90,23 @@ export async function probeExit(proxyUrl, { log = () => {}, gapMs = 3000 } = {})
     return { state: second.state === 'DEAD' ? 'DEAD' : 'PROBE_ERROR', detail: second.detail };
 }
 
-function readTunnelsGroups() {
+/** 兜底：直接删掉该 profile 的租约目录（含 ~native-exit-unconfirmed 标记）。 */
+export function forceClearLeaseDir(profileId, log = () => {}) {
     const fs = require('node:fs');
     const path = require('node:path');
-    const fp = path.resolve(path.dirname(require('node:url').fileURLToPath(import.meta.url)), '..', 'state', 'tunnels.json');
-    try {
-        const j = JSON.parse(fs.readFileSync(fp, 'utf8'));
-        return j && typeof j.groups === 'object' && j.groups ? j.groups : {};
-    } catch {
-        return {};
+    const os = require('node:os');
+    const dirs = [
+        path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~', profileId),
+        path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~', profileId),
+    ];
+    let any = false;
+    for (const d of dirs) {
+        if (!fs.existsSync(d)) continue;
+        fs.rmSync(d, { recursive: true, force: true });
+        log('已强制清理租约目录: ' + d);
+        any = true;
     }
+    return any;
 }
 
 /** 由出口分组名从 tunnels.json 取 proxy 串 */
@@ -394,11 +401,17 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         try {
             await mgr.start();
         } catch (startErr) {
-            // 进程被 kill 时租约不会释放，复用会撞 "in use by an active owner"。
-            // 自救：标记文件名以 PID 开头，PID 已死就删租约再试一次。
-            if (!/in use by an active owner/i.test(String(startErr && startErr.message || ''))) throw startErr;
-            if (!clearStaleLease(profileId, log)) throw startErr;
-            const retry = new CamoufoxProfile(profileId, startOpts);
+            // 复用时撞到的两种"上次没干净退出"的残留：
+            //  ① in use by an active owner —— 租约没释放（进程被 kill）
+            //  ② ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED —— 上次启动中途崩了，留下 ~native-exit-unconfirmed 标记
+            // 两种都走"PID 已死才清"的自救，然后重试一次。
+            const msg = String(startErr && startErr.message || '');
+            const recoverable = /in use by an active owner/i.test(msg)
+                || startErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+                || /native browser exit is unconfirmed/i.test(msg);
+            if (!recoverable) throw startErr;
+            if (!clearStaleLease(profileId, log) && !forceClearLeaseDir(profileId, log)) throw startErr;
+            const retry = new CamoufoxProfile(profileId, profilesDir ? { ...options, profilesDir } : { ...options });
             await retry.start();
             return { session: retry, profileId, identityId: identity ? identity.identityId : null, reused: true, recovered: true };
         }
