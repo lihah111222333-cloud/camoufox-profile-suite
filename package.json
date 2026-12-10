@@ -1,7 +1,7 @@
 {
   "name": "@code-root/gmail-account-creator",
-  "version": "1.0.44",
-  "mainVersion": "1.0.44",
+  "version": "1.0.46",
+  "mainVersion": "1.0.46",
   "description": "Automated Gmail signup with antidetect (GPM/Dolphin), Puppeteer, OMO Captcha & SMS APIs — proxies and human-like flows to reduce ban risk.",
   "main": "farm/src/index.js",
   "type": "module",

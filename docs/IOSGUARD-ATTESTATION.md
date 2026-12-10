@@ -387,3 +387,130 @@ App Attest 的 rpIdHash 取的是「发起进程的 App 身份」，在 YouTube 
     · iosguardChallengeExpirationSecondsOverride 说明 challenge 有服务端可调的有效期；
       我们实测到的「出码到取用超过 1~2 分钟就失败」，很可能就是这条在起作用
       —— 它是注册流程里我们唯一能靠「抢时间」改善的参数
+## 13. 第六轮：C2PARA 的字段是 SwiftProtobuf，静态挖不出、运行时一条 description 就能打全
+
+### 13.1 为什么静态挖不到
+
+C2PARA 那批消息在二进制里只以**类名**形式连续出现：
+
+    C2PARAEnrollIosRequest / C2PARACertificateGroup / C2PARAEnrollIosResponse
+    C2PARAChallengeInfo / C2PARACertificateProfile / C2PARACertificateProfile_Subject
+    C2PARAGetChallengeResponse / C2PARAGetIosChallengeRequest
+    C2PARAGetIosFleetKeyRequest / C2PARAGetIosFleetKeyResponse
+
+而字段名**不在**任何连续的 snake_case 串里（用游程扫描验证过：534 个 snake_case 游程，
+按 public_key/signature/key_id/nonce/certificate 组合筛选命中 0）。
+
+原因：这套是 Swift 实现（符号里有
+  googlemac_iPhone_Shared_Provenance_C2PA_RPC_RegistrationAuthorityRPCService_...）
+用的是 SwiftProtobuf，字段名编在 _protobuf_nameMap 的字节码里，不是明文表。
+
+对照：ObjC 的 GPB 消息（YTIAttestation* 等）才有可反射的 GPBDescriptor。
+这两套的取字段号办法不同，不能混用。
+
+### 13.2 运行时取 C2PARA 字段：用 SwiftProtobuf 的 text format
+
+SwiftProtobuf 的消息都实现 CustomStringConvertible，description 就是 text-format proto，
+带字段名和值。所以在拦截 EnrollIos / GetIosChallenge 的地方打印即可：
+
+    ```objc
+    // 在 C2PARARegistrationAuthorityRPCServiceInterceptor 里，或 hook 到 RPC 发出前
+    NSLog(@"[c2pa] REQ %@", request);          // SwiftProtobuf text format，含字段名
+    NSLog(@"[c2pa] RESP %@", response);
+    ```
+
+如果只想看原始字节（用于核对 varint 字段号）：
+
+    ```objc
+    NSData *d = [request data];         // SwiftProtobuf 生成的序列化方法，类名不同则用
+                                        // [request serializedDataAndReturnError:nil]
+    NSLog(@"[c2pa] hex %@", d);
+    ```
+
+### 13.3 两套消息的取字段办法对照表
+
+    ObjC + GPB：            [cls descriptor].fields → f.fieldNumber / f.name
+    Swift + SwiftProtobuf：  NSLog(@"%@", message) → text format 直接可读
+
+### 13.4 对注入方案的影响
+
+    · 不用再等我静态挖字段号了 —— 你注入后打一行 description 就全有
+    · 建议第一个 hook 就打在 Interceptor 上：它同时能看到请求与响应，
+      而且比 hook 具体业务方法更抗版本变化
+    · 拿到 text format 样本后，字段名与层级一目了然，然后再谈自己拼报文
+## 14. 关键结论：「免短信只有 iOS 26」不成立 —— 门槛是 YouTube 版本，不是系统版本
+
+### 14.1 实测对比（两份解密包，逐二进制搜符号）
+
+    YouTube 18.13.4   MinimumOSVersion = 14.0   主二进制 17.5 MB，共 10 个 Mach-O
+    YouTube 21.49.5   MinimumOSVersion = 17.0   主二进制 231 MB
+
+    18.13.4 里 iosguard 相关符号集中在：
+      Payload/YouTube.app/Frameworks/Module_Framework.framework/Module_Framework
+      （127 处命中；NotificationServiceExtension 另有 14 处）
+
+    21.49.5 里 iosguard 在：
+      主二进制 YouTube（196 处命中）+ Frameworks/YTLite.dylib（4 处）
+
+### 14.2 18.13.4 的 iosguard::device 完整 API（文字实录）
+
+    N8iosguard6device15DeviceChallengeE
+    N8iosguard6device20DeviceChallengeSetupE
+    N8iosguard6device21DeviceChallengeTimingE
+    N8iosguard6device22DeviceChallengeRequestE
+    N8iosguard6device23DeviceChallengeResponseE
+    N8iosguard6device26DeviceChallengeCertificateE
+    N8iosguard6device18AttestationOrErrorE
+    N8iosguard6device21StoredAttestationInfoE
+    N8iosguard6device19StoredIntegrityInfoE
+    N8iosguard6device11AttestErrorE
+    N8iosguard6device17SerializedMessageE
+    N8iosguard6device24IOSGuassoSceneDescriptorE
+    N8iosguard6device32IOSGuassoVariableSceneDescriptorE
+
+    ★ 注意最后两条：IOSGuassoSceneDescriptor / IOSGuassoVariableSceneDescriptor —— 
+      连 GPU 场景描述符都在。也就是说挑战-快照-证书这条链，
+      在一个「最低 iOS 14」的包里就是完整的。
+
+    另外还有 google::internal::iosantiabuse::v1::
+      FrontendCreationRequest / FrontendCreationResponse
+      DCAppAttestService / SSOIOSGuardManager / YTIOSGuardSnapshotController
+      IosguardData / IosguardChallengeRequestData
+      iosguard::device::SerializedMessage
+
+### 14.3 所以真正的门槛是三件事，跟 iOS 26 无关
+
+    ① YouTube 版本要带 IOSGuard —— 18.13.4 已有（最低 iOS 14）
+    ② 系统要支持 App Attest —— iOS 14+，且设备要有可用 SEP
+       （DeviceCheck.framework 在两个版本里都是 weak link，
+         拿不到就自动降级到 IGDNoAppAttestIntegrityTokenManager，那就是必然要 SMS）
+    ③ 入口能把 URL 交给 YouTube —— 快捷指令即可，不需要 iOS 26 相机
+
+### 14.4 之前那个「iOS 26 才行」的印象从哪来
+
+    是相机药丸的行为差异：旧版 iOS 扫 g.co/verify/xxx 药丸显示 google.com 并打开 Safari；
+    iOS 26 才沿跳转链解析出 YouTube。
+    但那只是**相机入口**的差异 —— 用快捷指令「获取 URL 内容 → 打开 URL」即可绕开。
+
+    实测佐证（同一天、同一台 iPhone）：
+      10:27 相机扫码 → 免短信
+      10:38 快捷指令 → 免短信
+    两种入口都能免短信，说明决定因素是 App 内那条链，不是入口。
+
+### 14.5 对「只能注入低版本设备」的直接结论
+
+    只要那台设备是 iOS 14 及以上，就可以：
+      装 YouTube 18.13.4（或任何带 IOSGuard 的版本，最低 iOS 14 即可）
+      → 用快捷指令把验证 URL 交给 YouTube
+      → App 内跑完整 IOSGuard（App Attest + GPU 场景 + 证书）
+      → 具备免短信的技术前提
+
+    唯一要先确认的一条（一行代码就能验）：
+      [DCAppAttestService sharedService].isSupported   // YES/NO
+      为 NO 就只会走降级分支，那台机器只能出 SMS 页。
+
+### 14.6 未验证项
+
+    · 18.13.4 的服务端是否仍接受它上报的 iosguard 版本（版本过老可能被要求升级）
+    · 哪些 YouTube 版本区间带 IOSGuard（目前只确认 18.13.4 与 21.49.5 两端都有）
+    · App Attest 在 A9~A11 设备上 isSupported 的真实取值（需逐机型实测）
