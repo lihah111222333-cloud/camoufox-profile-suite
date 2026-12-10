@@ -299,11 +299,11 @@ export async function installCameraInjection(context, options) {
     return true;
 }
 
-/** Firefox 侧 prefs：注入开启时自动授权，避免权限弹窗打断自动化。 */
-export function cameraFirefoxPrefs(options) {
-    if (!options) return {};
-    return {
-        'media.navigator.permission.disabled': true,
-        'permissions.default.camera': 1
-    };
+/**
+ * Firefox 侧 prefs：不得全局开启 media.navigator.permission.disabled / permissions.default.camera=1，
+ * 否则 Firefox 会自动关闭 WebRTC mDNS 隐藏并泄漏宿主机局域网/TUN IP，且导致媒体权限自检异常。
+ * 本模块通过 getUserMedia -> canvas.captureStream() 在 JS 层直接返回流，无需放开全局摄像头权限。
+ */
+export function cameraFirefoxPrefs() {
+    return {};
 }
