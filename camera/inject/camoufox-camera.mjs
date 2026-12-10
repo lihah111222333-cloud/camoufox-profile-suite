@@ -189,6 +189,10 @@ export function buildInitSource(cfg) {
   const canvas = document.createElement('canvas');
   canvas.width = CFG.width;
   canvas.height = CFG.height;
+  // 关键：Firefox 里游离 canvas 的 captureStream 不推进帧，必须挂进文档（隐藏、1px、不可见）
+  canvas.setAttribute('aria-hidden', 'true');
+  canvas.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+  (document.documentElement || document.body).appendChild(canvas);
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
   ctx.fillStyle = '#000';
   ctx.fillRect(0, 0, canvas.width, canvas.height);

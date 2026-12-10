@@ -73,17 +73,10 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     const [localImage, setLocalImage] = useState<string | null>(null);
     const [previewUrl, setPreviewUrl] = useState<string | null>(null);
     const [live, setLive] = useState(false);
-
-    // 手势状态（与注入脚本同一套平滑逼近）
-    const gesture = useRef({ yaw: 0, pitch: 0, mouth: 0 });
-    const gestureTarget = useRef({ yaw: 0, pitch: 0, mouth: 0 });
-    const gestureUntil = useRef({ yaw: 0, pitch: 0, mouth: 0 });
     const [gestureNote, setGestureNote] = useState<string | null>(null);
-    const [faceBox, setFaceBox] = useState<{ cx: number; cy: number; w: number; h: number } | null>(null);
+    const [previewError, setPreviewError] = useState<string | null>(null);
 
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
-    const frameRef = useRef<HTMLIFrameElement | null>(null);
-    const rafRef = useRef<number | null>(null);
     const fileRef = useRef<HTMLInputElement | null>(null);
 
     // ---- 配置读取 ----
@@ -107,11 +100,27 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
         ? (state.profiles[profile] ?? (profileId ? state.profiles[profileId] : undefined) ?? state.default ?? null)
         : null;
     const own = Boolean(state && (state.profiles[profile] || (profileId && state.profiles[profileId])));
-    useEffect(() => {
-        const f = (lookup as any)?.face;
-        setFaceBox(f ? { cx: f.cx, cy: f.cy, w: f.w, h: f.h } : { cx: 0.5, cy: 0.42, w: 0.34, h: 0.44 });
-    }, [lookup]);
     const mode: Mode = (lookup?.mode as Mode) ?? "off";
+
+    // 解析与站点一致的画布分辨率（如 "1280x720"），缺省 1280×720
+    const [canvasW, canvasH] = (() => {
+        const m = /^(\d+)\s*[x×]\s*(\d+)$/i.exec(String(lookup?.size || ""));
+        if (m) {
+            const w = Number(m[1]);
+            const h = Number(m[2]);
+            if (w > 0 && h > 0) return [w, h] as const;
+        }
+        return [MAX_W, MAX_H] as const;
+    })();
+
+    // 切换环境或切离图片模式时清掉本地临时上传图
+    useEffect(() => {
+        setLocalImage(null);
+    }, [profile]);
+
+    useEffect(() => {
+        if (mode !== "image") setLocalImage(null);
+    }, [mode]);
 
     // ---- 已存图片的缩略图 ----
     useEffect(() => {
@@ -142,213 +151,18 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
         };
     }, [mode, profile, saved]);
 
-    // ---- 实时预览：与注入后摄像头同一套动作 ----
-    // 帧源模式下自动开启实时预览：用户不需要再点一次「实时预览效果」
+    // ---- 实时预览 ----
+    // 帧源模式下自动开启实时预览；关闭摄像头时自动停止预览
     useEffect(() => {
         if (mode === "frames") setLive(true);
-    }, [mode]);
+        else if (mode === "off" && !localImage) setLive(false);
+    }, [mode, localImage]);
 
     const previewSource = localImage || previewUrl;
-    const previewMode: Mode = localImage ? "image" : mode;
-
-    useEffect(() => {
-        if (!live) return undefined;
-        const canvas = canvasRef.current;
-        const ctx = canvas?.getContext("2d", { alpha: false });
-        if (!canvas || !ctx) return undefined;
-
-        let disposed = false;
-        let still: HTMLImageElement | null = null;
-        let frame: HTMLImageElement | null = null;
-        let lastPull = 0;
-        let lastDraw = 0;
-        const startedAt = performance.now();
-        const fps = lookup?.fps ?? 30;
-        const isFrames = previewMode === "frames" && (lookup?.url || framesUrl);
-
-        if (!isFrames && previewSource) {
-            still = new Image();
-            still.src = previewSource;
-        }
-
-        const pull = () => {
-            if (!isFrames) return;
-            const now = performance.now();
-            if (now - lastPull < 1000 / fps) return;
-            lastPull = now;
-            const target = lookup?.url || framesUrl;
-            const next = new Image();
-            next.crossOrigin = "anonymous";
-            next.onload = () => {
-                frame = next;
-            };
-            next.src = `${target}${target.includes("?") ? "&" : "?"}t=${Date.now()}`;
-        };
-
-        const draw = () => {
-            if (disposed) return;
-            const now = performance.now();
-            if (now - lastDraw < 45) {   // 预览限到 ~22fps，别跟主线程抢
-                rafRef.current = requestAnimationFrame(draw);
-                return;
-            }
-            lastDraw = now;
-            const t = (now - startedAt) / 1000;
-            const w = canvas.width;
-            const h = canvas.height;
-            ctx.fillStyle = "#000";
-            ctx.fillRect(0, 0, w, h);
-
-            const picture = isFrames ? frame : still;
-            if (picture && picture.complete && picture.naturalWidth) {
-                const breath = 1 + 0.0035 * Math.sin((2 * Math.PI * t) / 4.2);
-                const dx = 2.6 * Math.sin((2 * Math.PI * t) / 7.3);
-                const dy = 1.8 * Math.sin((2 * Math.PI * t) / 9.1);
-                const rot = (0.3 * Math.sin((2 * Math.PI * t) / 11.7) * Math.PI) / 180;
-                const expo = 1 + 0.012 * Math.sin((2 * Math.PI * t) / 5.9);
-
-                // 手势平滑逼近 + 到期归零
-                const g = gesture.current;
-                const gt = gestureTarget.current;
-                const gu = gestureUntil.current;
-                for (const key of ["yaw", "pitch", "mouth"] as const) {
-                    if (gu[key] && now > gu[key]) {
-                        gu[key] = 0;
-                        gt[key] = 0;
-                    }
-                    g[key] += (gt[key] - g[key]) * 0.22;
-                }
-
-                const yaw = g.yaw;
-                const pitch = g.pitch;
-                ctx.save();
-                ctx.translate(w / 2 + dx * 0.35, h / 2 + dy * 0.35);
-                ctx.rotate(rot * 0.35);
-                ctx.scale(breath, breath);
-                const scale = Math.max(w / picture.naturalWidth, h / picture.naturalHeight);
-                const pw = picture.naturalWidth * scale;
-                const ph = picture.naturalHeight * scale;
-                ctx.globalAlpha = Math.min(1, expo);
-                ctx.drawImage(picture, -pw / 2, -ph / 2, pw, ph);
-                ctx.restore();
-                ctx.globalAlpha = 1;
-
-                // 人脸局部形变（与注入脚本同一套：羽化椭圆内做 yaw/pitch 压缩+位移）
-                const F = faceBox;
-                if (F && (Math.abs(yaw) > 0.01 || Math.abs(pitch) > 0.01)) {
-                    const fw = F.w * w;
-                    const fh = F.h * h;
-                    const pad = 1.3;
-                    const sw = Math.min(w, fw * pad);
-                    const sh = Math.min(h, fh * pad);
-                    const fx = Math.max(0, Math.min(w - sw, F.cx * w - sw / 2));
-                    const fy = Math.max(0, Math.min(h - sh, F.cy * h - sh / 2));
-                    if (sw > 8 && sh > 8) {
-                        const patch = document.createElement("canvas");
-                        patch.width = Math.round(sw);
-                        patch.height = Math.round(sh);
-                        patch.getContext("2d")?.drawImage(canvas, fx, fy, sw, sh);
-
-                        const weight = document.createElement("canvas");
-                        weight.width = patch.width;
-                        weight.height = patch.height;
-                        const wctx = weight.getContext("2d");
-                        if (wctx) {
-                            wctx.filter = "blur(14px)";
-                            wctx.fillStyle = "#fff";
-                            wctx.beginPath();
-                            wctx.ellipse(patch.width / 2, patch.height / 2, patch.width * 0.44, patch.height * 0.44, 0, 0, Math.PI * 2);
-                            wctx.fill();
-                        }
-
-                        const warped = document.createElement("canvas");
-                        warped.width = patch.width;
-                        warped.height = patch.height;
-                        const wp = warped.getContext("2d");
-                        if (wp) {
-                            const gx = 1 - Math.abs(yaw) * 0.42;
-                            const gy = 1 - Math.abs(pitch) * 0.3;
-                            wp.translate(patch.width / 2 - yaw * fw * 0.16, patch.height / 2 + pitch * fh * 0.14);
-                            wp.rotate(yaw * 0.1);
-                            wp.scale(gx, gy);
-                            wp.drawImage(patch, -patch.width / 2, -patch.height / 2, patch.width, patch.height);
-                            wp.setTransform(1, 0, 0, 1, 0, 0);
-                            wp.globalCompositeOperation = "destination-in";
-                            wp.drawImage(weight, 0, 0);
-                        }
-                        ctx.drawImage(warped, fx, fy, sw, sh);
-                    }
-                }
-
-                if (g.mouth > 0.02) {
-                    const mw = w * 0.34;
-                    const mh = h * 0.22;
-                    const mx = w / 2 - mw / 2;
-                    const my = h * 0.58;
-                    const open = 1 + g.mouth * 0.16;
-                    const patch = document.createElement("canvas");
-                    patch.width = Math.round(mw);
-                    patch.height = Math.round(mh);
-                    const pctx = patch.getContext("2d");
-                    if (pctx) {
-                        pctx.drawImage(canvas, mx, my, mw, mh, 0, 0, mw, mh);
-                        ctx.save();
-                        ctx.beginPath();
-                        ctx.ellipse(mx + mw / 2, my + mh / 2, mw / 2, (mh * open) / 2, 0, 0, Math.PI * 2);
-                        ctx.clip();
-                        ctx.drawImage(patch, 0, 0, patch.width, patch.height, mx, my + (mh - mh * open) / 2, mw, mh * open);
-                        ctx.restore();
-                    }
-                }
-
-                // 不加合成噪声：要接近真实摄像头画面
-            } else {
-                ctx.fillStyle = "#161616";
-                ctx.fillRect(0, 0, w, h);
-                ctx.fillStyle = "#666";
-                ctx.font = "12px -apple-system, sans-serif";
-                ctx.fillText(isFrames ? "等待帧源…" : "等待图片…", 12, 22);
-            }
-
-            pull();
-            rafRef.current = requestAnimationFrame(draw);
-        };
-
-        rafRef.current = requestAnimationFrame(draw);
-        return () => {
-            disposed = true;
-            if (rafRef.current) cancelAnimationFrame(rafRef.current);
-            rafRef.current = null;
-        };
-    }, [live, previewSource, previewMode, lookup?.url, lookup?.fps, framesUrl]);
 
     // ---- 手势 ----
-    function localGesture(action: string) {
-        const hold = 900;
-        const t = gestureTarget.current;
-        const u = gestureUntil.current;
-        const now = performance.now();
-        const set = (key: "yaw" | "pitch" | "mouth", value: number) => {
-            t[key] = value;
-            u[key] = now + hold;
-        };
-        switch (action) {
-            case "left": set("yaw", 0.35); break;
-            case "right": set("yaw", -0.35); break;
-            case "shake": set("yaw", 0.35); break;
-            case "turn": set("yaw", 0.75); break;
-            case "up": set("pitch", -0.3); break;
-            case "down": set("pitch", 0.3); break;
-            case "nod": set("pitch", 0.3); break;
-            case "mouth": set("mouth", 1); break;
-            case "reset": t.yaw = t.pitch = t.mouth = 0; break;
-            default: return;
-        }
-    }
-
     async function fireGesture(action: string) {
         setLive(true);
-        localGesture(action);
         try {
             const res = await fetch("/api/camera/gesture", {
                 method: "POST",
@@ -363,67 +177,181 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
         }
     }
 
-    // ---- 所见即所得预览：iframe + 后端生成的同一段注入脚本 ----
-    // 只为每个 profile 初始化一次；退出/切换时停掉轨道，避免 setInterval 叠加把面板拖死
-    const previewInitRef = useRef<string | null>(null);
-
+    // ---- 预览：不用 getUserMedia（Tauri 的 WKWebView 里 navigator.mediaDevices 不存在），
+    //      直接取帧绘制：帧源模式拉的就是站点收到的同一个 URL（串行拉帧 + bmp.close 防堆积）；
+    //      图片模式绘制静帧并在 UI 明确标注「静帧预览（站点侧会有微动）」 ----
     useEffect(() => {
-        const iframe = frameRef.current;
-
-        const teardown = () => {
-            try {
-                const doc = iframe?.contentDocument;
-                const video = doc?.querySelector("video") as HTMLVideoElement | null;
-                const stream = video?.srcObject as MediaStream | null;
-                stream?.getTracks().forEach((track) => track.stop());
-                if (video) video.srcObject = null;
-            } catch {
-                /* iframe 可能已销毁 */
-            }
-            previewInitRef.current = null;
-        };
-
-        if (!live || !iframe) {
-            teardown();
+        if (!live) {
+            setPreviewError(null);
             return undefined;
         }
-        if (previewInitRef.current === profile) return undefined;   // 已经初始化过
-        previewInitRef.current = profile;
+        const canvas = canvasRef.current;
+        const ctx = canvas?.getContext("2d", { alpha: false });
+        if (!canvas || !ctx) return undefined;
 
-        let cancelled = false;
-        (async () => {
-            try {
-                const res = await fetch(`/api/camera/init-script?profile=${encodeURIComponent(profile)}`,
-                    { cache: "no-store" });
-                if (!res.ok || cancelled) return;
-                const script = await res.text();
-                const win = iframe.contentWindow as any;
-                const doc = iframe.contentDocument;
-                if (!win || !doc || cancelled) return;
-                doc.open();
-                doc.write('<!doctype html><meta charset="utf-8">'
-                    + '<style>html,body{margin:0;background:#000;overflow:hidden}'
-                    + 'video{width:100%;height:100%;object-fit:cover}</style>');
-                doc.close();
-                win.eval(script);
-                const stream = await win.navigator.mediaDevices.getUserMedia({ video: true });
-                if (cancelled) {
-                    stream.getTracks().forEach((t: MediaStreamTrack) => t.stop());
-                    return;
+        let disposed = false;
+        let nextTimer: number | null = null;
+        let watchdogTimer: number | null = null;
+        let activeController: AbortController | null = null;
+        let lastSuccessAt = performance.now();
+        let lastReason: string | null = null;
+        let hasDrawnFrame = false;
+
+        setPreviewError(null);
+        ctx.fillStyle = "#000";
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        const paintExact = (bmp: ImageBitmap) => {
+            if (disposed) return;
+            // 帧源模式：与 camoufox-camera.mjs 逐像素一致（ctx.drawImage(bmp, 0, 0, w, h)）
+            ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+        };
+
+        const paintCover = (img: ImageBitmap | HTMLImageElement) => {
+            if (disposed) return;
+            ctx.fillStyle = "#000";
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            const sw = ("naturalWidth" in img ? img.naturalWidth : img.width) || canvas.width;
+            const sh = ("naturalHeight" in img ? img.naturalHeight : img.height) || canvas.height;
+            const scale = Math.max(canvas.width / sw, canvas.height / sh);
+            const dw = sw * scale;
+            const dh = sh * scale;
+            ctx.drawImage(img, (canvas.width - dw) / 2, (canvas.height - dh) / 2, dw, dh);
+        };
+
+        const formatFetchError = (err: unknown): string => {
+            const msg = err instanceof Error ? err.message : String(err || "");
+            if (/abort/i.test(msg)) return "单帧请求超时（>4s）";
+            if (/load failed|failed to fetch|networkerror/i.test(msg)) return "网络不可达或 CORS 被拦截";
+            return msg || "取帧失败";
+        };
+
+        const feedUrl = mode === "frames" ? (lookup?.url || null) : null;
+
+        if (feedUrl) {
+            const fps = Math.max(1, Math.min(30, lookup?.fps || 30));
+            const targetIntervalMs = Math.max(33, Math.round(1000 / fps));
+
+            // 连续 3 秒未成功取帧时给出可诊断红字
+            watchdogTimer = window.setInterval(() => {
+                if (disposed) return;
+                const staleMs = performance.now() - lastSuccessAt;
+                if (staleMs >= 3000) {
+                    const reason = lastReason || "帧源无响应";
+                    setPreviewError(
+                        hasDrawnFrame
+                            ? `帧流中断超 3 秒：${reason}`
+                            : `连续 3 秒未取到画面：${reason}`
+                    );
                 }
-                const video = doc.createElement("video");
-                video.autoplay = true;
-                video.muted = true;
-                (video as any).playsInline = true;
-                video.srcObject = stream;
-                doc.body.appendChild(video);
-            } catch {
-                previewInitRef.current = null;   // 失败允许下次重试
-            }
-        })();
+            }, 1000);
 
-        return () => { cancelled = true; teardown(); };
-    }, [live, profile]);
+            // 串行自调度拉帧：同一时刻最多 1 个在途请求，避免慢帧源下 setInterval 堆积拖死主线程
+            const pullLoop = async () => {
+                if (disposed) return;
+                const t0 = performance.now();
+                const controller = new AbortController();
+                activeController = controller;
+                const reqTimeout = window.setTimeout(() => controller.abort(), 4000);
+                try {
+                    const res = await fetch(feedUrl, {
+                        cache: "no-store",
+                        mode: "cors",
+                        signal: controller.signal
+                    });
+                    if (disposed) return;
+                    if (!res.ok) {
+                        lastReason = `HTTP ${res.status}`;
+                    } else {
+                        const blob = await res.blob();
+                        if (disposed) return;
+                        const bmp = await createImageBitmap(blob);
+                        try {
+                            paintExact(bmp);
+                        } finally {
+                            bmp.close();
+                        }
+                        hasDrawnFrame = true;
+                        lastSuccessAt = performance.now();
+                        lastReason = null;
+                        setPreviewError(null);
+                    }
+                } catch (e: unknown) {
+                    if (!disposed) {
+                        lastReason = formatFetchError(e);
+                    }
+                } finally {
+                    window.clearTimeout(reqTimeout);
+                    if (activeController === controller) activeController = null;
+                }
+
+                if (!disposed) {
+                    const elapsed = performance.now() - t0;
+                    const delay = Math.max(0, targetIntervalMs - elapsed);
+                    nextTimer = window.setTimeout(() => {
+                        void pullLoop();
+                    }, delay);
+                }
+            };
+
+            void pullLoop();
+        } else if (mode === "image" || localImage) {
+            void (async () => {
+                const controller = new AbortController();
+                activeController = controller;
+                const reqTimeout = window.setTimeout(() => controller.abort(), 5000);
+                try {
+                    if (localImage) {
+                        const img = new Image();
+                        await new Promise<void>((resolve, reject) => {
+                            img.onload = () => resolve();
+                            img.onerror = () => reject(new Error("本地图片解码失败"));
+                            img.src = localImage;
+                        });
+                        if (disposed) return;
+                        paintCover(img);
+                        setPreviewError(null);
+                        return;
+                    }
+                    const res = await fetch(
+                        `/api/camera/source?preview=1&profile=${encodeURIComponent(profile)}`,
+                        { cache: "no-store", signal: controller.signal }
+                    );
+                    if (disposed) return;
+                    if (!res.ok) {
+                        setPreviewError(`静帧加载失败：HTTP ${res.status}`);
+                        return;
+                    }
+                    const blob = await res.blob();
+                    if (disposed) return;
+                    const bmp = await createImageBitmap(blob);
+                    try {
+                        paintCover(bmp);
+                    } finally {
+                        bmp.close();
+                    }
+                    setPreviewError(null);
+                } catch (e: unknown) {
+                    if (!disposed) {
+                        setPreviewError(`静帧加载失败：${formatFetchError(e)}`);
+                    }
+                } finally {
+                    window.clearTimeout(reqTimeout);
+                    if (activeController === controller) activeController = null;
+                }
+            })();
+        } else {
+            setPreviewError("未配置可用的摄像头源");
+        }
+
+        return () => {
+            disposed = true;
+            if (nextTimer !== null) window.clearTimeout(nextTimer);
+            if (watchdogTimer !== null) window.clearInterval(watchdogTimer);
+            if (activeController) activeController.abort();
+        };
+    }, [live, profile, mode, lookup?.url, lookup?.fps, lookup?.imageBytes, localImage, saved, canvasW, canvasH]);
+
 
 
     // ---- 写入 ----
@@ -475,7 +403,7 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
             : mode === "image"
               ? `图片 ${lookup?.size ?? ""} · ${lookup?.fps ?? 30}fps · ${Math.round((lookup?.imageBytes ?? 0) / 1024)} KB`
               : `帧源 ${lookup?.url ?? ""}`;
-    const canPreview = Boolean(previewSource) || mode === "frames" || Boolean(framesUrl);
+    const canPreview = Boolean(previewSource) || (mode === "frames" && Boolean(lookup?.url));
 
     return (
         <div className="field" style={{ alignItems: "start" }}>
@@ -504,9 +432,10 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
 
                 <div style={{ display: "flex", gap: 14, marginTop: 10, alignItems: "flex-start", flexWrap: "wrap" }}>
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                        <iframe
-                            ref={frameRef}
-                            title="摄像头预览（与站点同源同脚本）"
+                        <canvas
+                            ref={canvasRef}
+                            width={canvasW}
+                            height={canvasH}
                             style={{
                                 width: 176,
                                 height: 99,
@@ -519,7 +448,7 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                         {!live && previewUrl && (
                             <img
                                 src={previewUrl}
-                                alt="摄像头预览"
+                                alt="摄像头静帧预览"
                                 style={{ width: 176, borderRadius: 6, border: "1px solid var(--line)", display: "block" }}
                                 onError={() => setPreviewUrl(null)}
                             />
@@ -531,11 +460,18 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                             disabled={!canPreview}
                             onClick={() => setLive((v) => !v)}
                         >
-                            {live ? "■ 停止预览" : "▶ 实时预览效果"}
+                            {live ? "■ 停止预览" : mode === "image" ? "▶ 查看静帧预览" : "▶ 实时预览帧源"}
                         </button>
                         {live && (
-                            <span style={{ fontSize: 11, color: "var(--text-faint)" }}>
-                                1280×720 · 与站点收到的画面一致
+                            <span style={{ fontSize: 11, color: "var(--text-faint)", width: 176, lineHeight: 1.35 }}>
+                                {mode === "frames"
+                                    ? `${canvasW}×${canvasH} · 帧源实时预览（与站点同源同尺寸）`
+                                    : `${canvasW}×${canvasH} · 静帧预览（站点侧会有微动）`}
+                            </span>
+                        )}
+                        {live && previewError && (
+                            <span style={{ fontSize: 11, color: "rgb(240, 120, 120)", width: 176, lineHeight: 1.35 }}>
+                                ✕ {previewError}
                             </span>
                         )}
 
