@@ -1455,8 +1455,25 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     : null;
             const hardwareProfileConfig = {};
             if (hardwareProfilePreset) {
+                // ★ 2026-12-10 实测：不要无条件把预设核数塞进 config。
+                //
+                // 我们只注入 navigator.hardwareConcurrency 与 screen.*，而 CPU/GPU 字符串由
+                // Camoufox fpgen 自行生成，两边不联动。于是会出现
+                // 「GPU 报 Apple M1（最多 8 核）＋ hardwareConcurrency=18」这种自相矛盾的组合，
+                // Camoufox 自己都会打 LeakWarning：LEAK: config sets
+                // navigator.hardwareConcurrency, which no real machine presents together
+                // with the rest of this identity.
+                //
+                // 后果是实打实的：带这种不一致出码，实测连续多轮全部被 Google 要求补短信；
+                // 换成自洽配置后，同一台 iPhone、同一扫码方式连续两轮免短信通过。
+                //
+                // 因此 macOS 不注入核数，交给 fpgen 抽一个与它产出的机型自洽的值
+                // （Camoufox 告警原文的建议就是 "Leave navigator.hardwareConcurrency out of
+                // config to have a coherent value drawn"）。Windows/Linux 消费机型核数区间宽，
+                // 保持注入以维持可复现性。
                 const hwCores = hardwareProfilePreset.navigator?.hardwareConcurrency;
-                if (Number.isInteger(hwCores) && hwCores > 0) {
+                const skipCoresForCoherence = targetOs === 'macos';
+                if (!skipCoresForCoherence && Number.isInteger(hwCores) && hwCores > 0) {
                     hardwareProfileConfig['navigator.hardwareConcurrency'] = hwCores;
                 }
                 // Do NOT inject unrecorded SKU webGl:vendor / webGl:renderer strings raw into
