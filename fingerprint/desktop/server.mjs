@@ -15,70 +15,61 @@ import http from 'node:http';
 const cameraPackCache = new Map();   // profile -> { at, pack }
 const cameraLaunchState = new Map();   // profileId -> { injected, mode, at, error }
 const sharp = (() => { try { return require('sharp'); } catch { return null; } })();
-const loadCameraPack = async (profileName) => {
+const loadCameraPack = async (profileName, profileId = null) => {
     const cached = cameraPackCache.get(profileName);
-    if (cached && Date.now() - cached.at < 120000) return cached.pack;
-    const base = process.env.CAMERA_FEED_BASE || 'http://192.168.3.10:29291';
-    try {
-        const r = await fetch(`${base}/pack?w=384&q=70&n=16`, { signal: AbortSignal.timeout(20000) });
-        const pack = await r.json();
-        cameraPackCache.set(profileName, { at: Date.now(), pack });
-        return pack;
-    } catch {
-        return {};
+    if (cached && Array.isArray(cached.pack?.idle) && cached.pack.idle.length > 0 && Date.now() - cached.at < 120000) {
+        return cached.pack;
     }
-};
-const FACECAM_ROOT = '/tmp/facecam';
-const getFacecamDir = (profileId) => {
-    const safe = String(profileId || 'default').trim().replace(/[^a-zA-Z0-9._@-]/g, '_') || 'default';
-    return path.join(FACECAM_ROOT, safe);
-};
-const writeFileAtomicSync = (filePath, content) => {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true });
-    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, content, 'utf8');
-    fs.renameSync(tmp, filePath);
-};
-const writeFacecamDiskPack = (profileId, cameraOptions, pack) => {
-    const dir = getFacecamDir(profileId);
-    const width = Number(cameraOptions?.width) > 0 ? Math.round(Number(cameraOptions.width)) : 399;
-    const height = Number(cameraOptions?.height) > 0 ? Math.round(Number(cameraOptions.height)) : 720;
-    const fps = Number(cameraOptions?.fps) > 0 ? Math.min(60, Math.round(Number(cameraOptions.fps))) : 30;
-    const label = String(cameraOptions?.label || 'FaceTime HD Camera');
-    const deviceId = String(cameraOptions?.deviceId || 'default');
-
-    let idle = [];
-    const actions = {};
-    if (pack && typeof pack === 'object' && Array.isArray(pack.idle) && pack.idle.length > 0) {
-        idle = pack.idle.filter((x) => typeof x === 'string' && x.length > 0);
-        for (const [k, v] of Object.entries(pack)) {
-            if (k === 'idle' || !Array.isArray(v)) continue;
-            const clean = v.filter((x) => typeof x === 'string' && x.length > 0);
-            if (clean.length > 0) actions[k] = clean;
+    const base = process.env.CAMERA_FEED_BASE || 'http://192.168.3.10:29291';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        try {
+            const r = await fetch(`${base}/pack?w=640&q=78&n=32`, { signal: AbortSignal.timeout(20000) });
+            if (r.ok) {
+                const pack = await r.json();
+                if (Array.isArray(pack?.idle) && pack.idle.length > 0) {
+                    cameraPackCache.set(profileName, { at: Date.now(), pack });
+                    return pack;
+                }
+            }
+        } catch {
+            // retry once before falling back to disk pack
+        }
+        if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+    // Fallback to previously persisted disk pack so a transient feed glitch never disables camera injection
+    for (const key of [profileId, profileName].filter(Boolean)) {
+        try {
+            const dir = getFacecamDir(key);
+            const idlePath = path.join(dir, 'idle.json');
+            if (fs.existsSync(idlePath)) {
+                const idle = JSON.parse(fs.readFileSync(idlePath, 'utf8'));
+                if (Array.isArray(idle) && idle.length > 0) {
+                    const actionsPath = path.join(dir, 'actions.json');
+                    let actions = {};
+                    if (fs.existsSync(actionsPath)) {
+                        try {
+                            const parsed = JSON.parse(fs.readFileSync(actionsPath, 'utf8'));
+                            if (parsed && typeof parsed === 'object') actions = parsed;
+                        } catch { /* ignore */ }
+                    }
+                    return { idle, actions };
+                }
+            }
+        } catch {
+            // ignore disk fallback errors
         }
     }
-    if (idle.length === 0 && typeof cameraOptions?.image === 'string') {
-        const stripped = cameraOptions.image.replace(/^data:image\/[^;]+;base64,/i, '').trim();
-        if (stripped) idle = [stripped];
-    }
-    if (idle.length === 0) {
-        return { ok: false, dir, idleCount: 0, actionNames: [], width, height, fps };
-    }
-    fs.mkdirSync(dir, { recursive: true });
-    writeFileAtomicSync(path.join(dir, 'config.json'), JSON.stringify({ width, height, fps, label, deviceId }));
-    writeFileAtomicSync(path.join(dir, 'idle.json'), JSON.stringify(idle));
-    writeFileAtomicSync(path.join(dir, 'actions.json'), JSON.stringify(actions));
-    writeFileAtomicSync(path.join(dir, 'action'), '');
-    return { ok: true, dir, idleCount: idle.length, actionNames: Object.keys(actions), width, height, fps };
+    return {};
 };
-const writeFacecamAction = (profileId, action, ms = 1500) => {
-    const dir = getFacecamDir(profileId);
-    const actionPath = path.join(dir, 'action');
-    if (!fs.existsSync(dir)) return { ok: false, path: actionPath };
-    const payload = action === 'reset' ? '' : JSON.stringify({ action: String(action), ms: Number(ms) > 0 ? Number(ms) : 1500, ts: Date.now() });
-    writeFileAtomicSync(actionPath, payload);
-    return { ok: true, path: actionPath };
-};
+import {
+    FACECAM_ROOT,
+    getFacecamDir,
+    writeFileAtomicSync,
+    deriveCameraIds,
+    resolveCameraModelForPreset,
+    writeFacecamDiskPack,
+    writeFacecamAction
+} from './camera-fingerprint.mjs';
 const cameraInject = await (async () => {
     for (const spec of [
         '../shared/camera-inject/camoufox-camera.mjs',
@@ -8504,7 +8495,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         };
 
         session.flushLiveSessionTabsNow = flushLiveSessionTabsNow;
-        session.cleanupSession = cleanupSession;
+        session.cleanupSession = () => {
+            if (session.selfCheckTimer) {
+                clearInterval(session.selfCheckTimer);
+                session.selfCheckTimer = null;
+            }
+            cleanupSession();
+        };
         session.closeAsync = async (opts = {}) => {
             flushLiveSessionTabsNow(opts);
             session.closing = true;
@@ -8563,9 +8560,18 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     : null;
                 let kernelCameraFeed = null;
                 if (cameraOptions) {
-                    const pack = await loadCameraPack(profile?.name || profile?.id);
+                    const pack = await loadCameraPack(profile?.name || profile?.id, profile?.id);
                     try {
-                        kernelCameraFeed = writeFacecamDiskPack(profile?.id || profile?.name || 'default', cameraOptions, pack);
+                        kernelCameraFeed = writeFacecamDiskPack(
+                            profile?.id || profile?.name || 'default',
+                            cameraOptions,
+                            pack,
+                            {
+                                preset,
+                                os: preset?.os || profile?.os || null,
+                                kycExternalWebcam: process.env.CAMERA_KYC_EXTERNAL_WEBCAM !== '0'
+                            }
+                        );
                     } catch (error) {
                         console.error('[camera.kernel.disk.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
                     }
@@ -8585,8 +8591,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             'camoufox.camera.width': kernelCameraFeed.width,
                             'camoufox.camera.height': kernelCameraFeed.height,
                             'camoufox.camera.fps': kernelCameraFeed.fps,
-                            'camoufox.camera.label': String(cameraOptions?.label || 'FaceTime HD Camera'),
-                            'camoufox.camera.deviceId': String(cameraOptions?.deviceId || 'default')
+                            'camoufox.camera.label': String(kernelCameraFeed.label || cameraOptions?.label || 'FaceTime HD Camera'),
+                            'camoufox.camera.deviceId': String(kernelCameraFeed.deviceId || cameraOptions?.deviceId || 'default'),
+                            'camoufox.camera.groupId': String(kernelCameraFeed.groupId || kernelCameraFeed.deviceId || ''),
+                            'camoufox.camera.maxWidth': kernelCameraFeed.maxWidth || 1280,
+                            'camoufox.camera.maxHeight': kernelCameraFeed.maxHeight || 720,
+                            'camoufox.camera.maxFps': kernelCameraFeed.maxFps || 30,
+                            'camoufox.camera.videoInputCount': Number.isInteger(kernelCameraFeed.videoInputCount) ? kernelCameraFeed.videoInputCount : 1,
+                            'camoufox.camera.realProbe': process.env.CAMERA_REAL_PROBE !== '0'
                         }
                         : { 'camoufox.camera.enabled': false })
                 };
@@ -8614,22 +8626,6 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     ...(shouldPassPlaywrightGeo ? { geolocation: geoLocale.geolocation } : {})
                 });
                 session.pwContext = pwContext;
-                // 自检页：定时器在这里就先排好，后面任何一段抛错都不影响它执行
-                if (process.env.CAMERA_SELFTEST !== '0') {
-                    const selfTestUrl = process.env.CAMERA_SELFTEST_URL || 'http://127.0.0.1:18080/';
-                    const logPath = '/tmp/facecam/selftest.log';
-                    setTimeout(async () => {
-                        try {
-                            fs.mkdirSync('/tmp/facecam', { recursive: true });
-                            fs.appendFileSync(logPath, `${new Date().toISOString()} opening ${selfTestUrl}\n`);
-                            const pg = await pwContext.newPage();
-                            await pg.goto(selfTestUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
-                            fs.appendFileSync(logPath, `${new Date().toISOString()} opened ok pages=${pwContext.pages().length}\n`);
-                        } catch (error) {
-                            try { fs.appendFileSync(logPath, `${new Date().toISOString()} failed: ${error?.message}\n`); } catch (_) {}
-                        }
-                    }, 4000);
-                }
                 if (cameraOptions) {
                     // Playwright addInitScript 注入已降级为仅日志，避免与内核层 JSWindowActor 覆盖互相打架
                     const armed = Boolean(kernelCameraFeed?.ok);
@@ -8640,6 +8636,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         dir: kernelCameraFeed?.dir || null,
                         idleCount: kernelCameraFeed?.idleCount || 0,
                         actions: kernelCameraFeed?.actionNames || [],
+                        cameraModel: kernelCameraFeed?.cameraModel || null,
+                        startup: null,
                         at: new Date().toISOString(),
                         options: {
                             w: kernelCameraFeed?.width || cameraOptions.width,
@@ -8656,15 +8654,6 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         idleCount: kernelCameraFeed?.idleCount || 0,
                         actions: kernelCameraFeed?.actionNames || []
                     }));
-                    // 自检页自动打开（默认开；CAMERA_SELFTEST=0 关闭）：不用找任何按钮，启动即可看到画面
-                    if (process.env.CAMERA_SELFTEST !== '0') {
-                        const selfTestUrl = process.env.CAMERA_SELFTEST_URL || 'http://127.0.0.1:18080/';
-                        setTimeout(() => {
-                            pwContext.newPage()
-                                .then((pg) => pg.goto(selfTestUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }))
-                                .catch((error) => console.error('[camera.selftest.failed]', error?.message));
-                        }, 2500);
-                    }
                 }
                 if (isLaunchCancelled()) {
                     await session.closeAsync();
@@ -8823,6 +8812,368 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
                 // Always keep Tab 1 (`start.html` IP + fingerprint dashboard) active in the foreground on open
                 await startTab.bringToFront().catch(() => {});
+
+                // 已装配内核摄像头时自动打开自检页（默认开启；CAMERA_SELFTEST=0 可关闭）：
+                // 放在 attachStandardStudioContextHooks 与 startTab.bringToFront() 之后执行，
+                // 避免被 start.html 抢回焦点或因重复定时器开出多页；详细日志落盘 /tmp/facecam/selftest.log。
+                if (kernelCameraFeed?.ok && process.env.CAMERA_SELFTEST !== '0') {
+                    const selfTestUrl = String(process.env.CAMERA_SELFTEST_URL || 'http://127.0.0.1:18080/').trim() || 'http://127.0.0.1:18080/';
+                    const selfTestPrefix = selfTestUrl.replace(/\/+$/, '');
+                    const logPath = '/tmp/facecam/selftest.log';
+                    const appendSelftestLog = (msg) => {
+                        try {
+                            fs.mkdirSync('/tmp/facecam', { recursive: true });
+                            fs.appendFileSync(logPath, `${new Date().toISOString()} [${profile.id}] ${msg}\n`);
+                        } catch { /* ignore */ }
+                    };
+                    setTimeout(async () => {
+                        if (session.closing || activeLocalProcesses.get(profile.id) !== session || !session.pwContext) {
+                            appendSelftestLog('skipped: session closed or replaced');
+                            return;
+                        }
+                        try {
+                            const ctx = session.pwContext;
+                            const beforePages = ctx.pages().filter((p) => !p.isClosed?.());
+                            const existing = beforePages.find((p) => {
+                                try { return String(p.url() || '').replace(/\/+$/, '') === selfTestPrefix; } catch { return false; }
+                            });
+                            let existingOk = false;
+                            if (existing) {
+                                existingOk = await existing.evaluate(() => Boolean(window.__CAMERA_KERNEL__?.ok)).catch(() => false);
+                            }
+                            let probePage = null;
+                            if (existing && existingOk) {
+                                appendSelftestLog(`reusing live ${selfTestUrl} pagesBefore=${beforePages.length} kernelOk=true`);
+                                await existing.bringToFront().catch(() => {});
+                                probePage = existing;
+                            } else {
+                                appendSelftestLog(`opening fresh ${selfTestUrl} pagesBefore=${beforePages.length} staleExisting=${Boolean(existing)}`);
+                                const pg = await ctx.newPage();
+                                await pg.goto(selfTestUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+                                await pg.bringToFront().catch(() => {});
+                                if (existing && !existing.isClosed?.()) {
+                                    await existing.close().catch(() => {});
+                                }
+                                probePage = pg;
+                            }
+                            const afterPages = ctx.pages().filter((p) => !p.isClosed?.());
+                            const urls = afterPages.map((p) => { try { return p.url(); } catch { return ''; } });
+                            appendSelftestLog(`opened ok pagesAfter=${afterPages.length} urls=${JSON.stringify(urls)}`);
+
+                            // ---- 全环境指纹 + 摄像头定时自检（启动立即跑一次，此后每 CAMERA_SELFCHECK_INTERVAL_MS=30s 复用同一检查函数；保留最近 10 次历史） ----
+                            if (probePage && !probePage.isClosed?.()) {
+                                const startupCheckPath = path.join(kernelCameraFeed.dir, 'startup-check.json');
+                                const selfcheckHistory = [];
+                                const appResDir = executable.includes('/Contents/MacOS/')
+                                    ? path.resolve(path.dirname(executable), '..', 'Resources')
+                                    : path.dirname(executable);
+                                const actorInjectDir = path.join(appResDir, 'camera-inject');
+                                const baseOfficialRoot = path.join(path.dirname(__dirname), 'runtime', 'camoufox', 'browsers', 'official');
+                                const checkActorFilesPresent = () => {
+                                    const localOk = fs.existsSync(path.join(actorInjectDir, 'child.sys.mjs'))
+                                        && fs.existsSync(path.join(actorInjectDir, 'bootstrap.sys.mjs'));
+                                    if (!localOk) return false;
+                                    try {
+                                        if (fs.existsSync(baseOfficialRoot)) {
+                                            for (const ver of fs.readdirSync(baseOfficialRoot)) {
+                                                const baseInject = path.join(baseOfficialRoot, ver, 'Camoufox.app', 'Contents', 'Resources', 'camera-inject');
+                                                if (fs.existsSync(baseInject)) {
+                                                    if (!fs.existsSync(path.join(baseInject, 'child.sys.mjs')) || !fs.existsSync(path.join(baseInject, 'bootstrap.sys.mjs'))) {
+                                                        return false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } catch { /* ignore */ }
+                                    return true;
+                                };
+
+                                const runEnvironmentSelfCheck = async (trigger = 'startup') => {
+                                    if (session.closing || activeLocalProcesses.get(profile.id) !== session || !session.pwContext) return;
+                                    const checkStartedAt = Date.now();
+                                    const deadline = checkStartedAt + 5800;
+                                    const isProbeUrl = (p) => {
+                                        try {
+                                            return !p.isClosed?.() && String(p.url() || '').replace(/\/+$/, '') === selfTestPrefix;
+                                        } catch {
+                                            return false;
+                                        }
+                                    };
+                                    const activeProbePage = (probePage && isProbeUrl(probePage) ? probePage : null)
+                                        || session.pwContext.pages().find(isProbeUrl)
+                                        || null;
+                                    const fallbackEnvPage = activeProbePage
+                                        || session.pwContext.pages().find((p) => {
+                                            try {
+                                                return !p.isClosed?.() && /^https?:\/\//i.test(String(p.url() || ''));
+                                            } catch {
+                                                return false;
+                                            }
+                                        })
+                                        || null;
+
+                                    const readMainWorldState = async () => {
+                                        if (!activeProbePage || activeProbePage.isClosed?.()) return null;
+                                        return activeProbePage.evaluate(() => {
+                                            const el = document.getElementById('cfx-probe-state');
+                                            if (el && el.textContent && el.textContent.trim().startsWith('{')) {
+                                                try {
+                                                    const parsed = JSON.parse(el.textContent);
+                                                    if (parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0) {
+                                                        return parsed;
+                                                    }
+                                                } catch {}
+                                            }
+                                            return null;
+                                        }).catch((e) => ({ evalError: String(e?.message || e) }));
+                                    };
+
+                                    let t0 = null;
+                                    while (Date.now() < deadline - 1600) {
+                                        if (session.closing || !activeProbePage || activeProbePage.isClosed?.()) break;
+                                        t0 = await readMainWorldState();
+                                        if (t0?.gumErr) break;
+                                        if (t0?.kernel?.streamIssued && t0?.kernel?.framesDrawn > 0 && t0?.settings && Array.isArray(t0?.enumDevs) && t0.enumDevs.length > 0) {
+                                            break;
+                                        }
+                                        await new Promise((r) => setTimeout(r, 250));
+                                    }
+                                    await new Promise((r) => setTimeout(r, 1500));
+                                    const s1 = await readMainWorldState();
+                                    const t1 = s1?.kernel
+                                        ? {
+                                            framesDrawn: Number(s1.kernel.framesDrawn || 0),
+                                            ok: Boolean(s1.kernel.ok),
+                                            realProbe: s1.kernel.realProbe || null,
+                                            lastRealProbe: s1.kernel.lastRealProbe || null,
+                                            realStreamIsolated: s1.kernel.realStreamIsolated ?? null,
+                                            shadowCameraActive: s1.kernel.shadowCameraActive ?? null
+                                        }
+                                        : null;
+
+                                    let fallbackEnv = null;
+                                    if (!activeProbePage && fallbackEnvPage && !fallbackEnvPage.isClosed?.()) {
+                                        fallbackEnv = await fallbackEnvPage.evaluate(() => ({
+                                            platform: navigator.platform || '',
+                                            userAgent: navigator.userAgent || '',
+                                            webdriver: navigator.webdriver,
+                                            hardwareConcurrency: navigator.hardwareConcurrency || 0,
+                                            screenW: window.screen?.width || 0,
+                                            screenH: window.screen?.height || 0,
+                                            dpr: window.devicePixelRatio || 1
+                                        })).catch(() => null);
+                                    }
+
+                                    const k0 = t0?.kernel || null;
+                                    const frames0 = Number(k0?.framesDrawn || 0);
+                                    const frames1 = Number(t1?.framesDrawn || 0);
+                                    const videoDevs = (t0?.enumDevs || []).filter((d) => d.kind === 'videoinput');
+                                    const v0 = videoDevs[0] || null;
+                                    const st = t0?.settings || null;
+                                    const cp = t0?.caps || null;
+                                    const cm = kernelCameraFeed?.cameraModel || {};
+                                    const expectedVideoCount = Number.isInteger(cm.videoInputCount) ? cm.videoInputCount : 1;
+                                    const realProbeVal = t1?.realProbe || k0?.realProbe || null;
+                                    const lastRealProbeVal = t1?.lastRealProbe || k0?.lastRealProbe || (realProbeVal && realProbeVal !== 'skipped' ? realProbeVal : null);
+                                    const env = s1?.env || t0?.env || fallbackEnv || {};
+                                    const targetOs = String(preset?.os || cm.os || '').toLowerCase();
+                                    const actorFilesOk = checkActorFilesPresent();
+
+                                    const platformMatchesOs = !env.platform || !targetOs
+                                        ? false
+                                        : targetOs.includes('mac') ? env.platform.includes('Mac')
+                                            : targetOs.includes('win') ? env.platform.includes('Win')
+                                                : targetOs.includes('lin') ? env.platform.includes('Linux') : true;
+                                    const uaMatchesOs = !env.userAgent || !targetOs
+                                        ? false
+                                        : targetOs.includes('mac') ? env.userAgent.includes('Macintosh')
+                                            : targetOs.includes('win') ? env.userAgent.includes('Windows')
+                                                : targetOs.includes('lin') ? env.userAgent.includes('Linux') : true;
+
+                                    const probeClosedReuseCamera = !activeProbePage && trigger === 'periodic' && Boolean(session.lastVerifiedCameraChecks);
+                                    const cameraChecks = probeClosedReuseCamera
+                                        ? session.lastVerifiedCameraChecks
+                                        : {
+                                            kernelOk: Boolean(k0?.ok === true),
+                                            framesGrowing: frames0 > 0 && frames1 > frames0,
+                                            gumLengthOk: t0?.gumLength === 1,
+                                            ownPropOnInstanceFalse: t0?.ownPropOnInstance === false,
+                                            ownPropOnEnumerateFalse: t0?.ownPropOnEnumerate === false,
+                                            enumLengthOk: t0?.enumLength === 0,
+                                            enumNoError: !t0?.enumErr,
+                                            deviceSettingsMatch: expectedVideoCount === 0
+                                                ? videoDevs.length === 0
+                                                : Boolean(
+                                                    videoDevs.length === 1 &&
+                                                    v0 && st &&
+                                                    v0.deviceId === st.deviceId &&
+                                                    v0.groupId === st.groupId &&
+                                                    v0.label === t0.trackLabel &&
+                                                    v0.deviceId === kernelCameraFeed.deviceId
+                                                ),
+                                            capabilitiesMatchModel: expectedVideoCount === 0
+                                                ? true
+                                                : Boolean(
+                                                    cp &&
+                                                    cp.width?.max === (cm.maxWidth || kernelCameraFeed.maxWidth) &&
+                                                    cp.height?.max === (cm.maxHeight || kernelCameraFeed.maxHeight) &&
+                                                    cp.frameRate?.max === (cm.maxFps || kernelCameraFeed.maxFps)
+                                                ),
+                                            realProbeValid: Boolean(
+                                                realProbeVal === 'ok' ||
+                                                (realProbeVal === 'skipped' && Boolean(lastRealProbeVal) && lastRealProbeVal !== 'denied' && lastRealProbeVal !== 'notfound')
+                                            ),
+                                            shadowCameraActive: process.env.CAMERA_REAL_PROBE === '0' || expectedVideoCount === 0
+                                                ? true
+                                                : Boolean((t1?.shadowCameraActive ?? k0?.shadowCameraActive) === true),
+                                            realStreamIsolated: Boolean((t1?.realStreamIsolated ?? k0?.realStreamIsolated) === true)
+                                        };
+                                    if (activeProbePage && Object.values(cameraChecks).every(Boolean)) {
+                                        session.lastVerifiedCameraChecks = { ...cameraChecks };
+                                    }
+
+                                    const checks = {
+                                        actorFilesPresent: actorFilesOk,
+                                        ...cameraChecks,
+                                        webdriverFalse: env.webdriver === false,
+                                        platformMatchesOs,
+                                        uaMatchesOs,
+                                        cameraOsMatchesPreset: !preset?.os || !cm.os || String(cm.os).toLowerCase() === String(preset.os).toLowerCase(),
+                                        coresAndScreenValid: Number(env.hardwareConcurrency) > 0 && Number(env.screenW) > 0 && Number(env.screenH) > 0
+                                    };
+                                    const failures = Object.entries(checks).filter(([, ok]) => !ok).map(([name]) => name);
+                                    const checkedAt = new Date().toISOString();
+                                    const historyItem = {
+                                        checkedAt,
+                                        trigger,
+                                        ok: failures.length === 0,
+                                        failures,
+                                        framesDrawn: { t0: frames0, t1: frames1, delta: frames1 - frames0 },
+                                        realProbe: realProbeVal,
+                                        lastRealProbe: lastRealProbeVal
+                                    };
+                                    selfcheckHistory.push(historyItem);
+                                    if (selfcheckHistory.length > 10) selfcheckHistory.shift();
+
+                                    const report = {
+                                        ok: failures.length === 0,
+                                        checkedAt,
+                                        trigger,
+                                        durationMs: Date.now() - checkStartedAt,
+                                        profileId: profile.id,
+                                        profileName: profile.name || '',
+                                        cameraModel: cm,
+                                        environment: env,
+                                        permissions: s1?.cameraPermission ?? t0?.cameraPermission ?? null,
+                                        gumErr: s1?.gumErr ?? t0?.gumErr ?? null,
+                                        framesDrawn: { t0: frames0, t1: frames1, delta: frames1 - frames0 },
+                                        realProbe: realProbeVal,
+                                        lastRealProbe: lastRealProbeVal,
+                                        shadowCameraActive: t1?.shadowCameraActive ?? k0?.shadowCameraActive ?? null,
+                                        realStreamIsolated: t1?.realStreamIsolated ?? k0?.realStreamIsolated ?? null,
+                                        fingerprint: {
+                                            gumToString: t0?.gumToString || '',
+                                            gumLength: t0?.gumLength ?? -1,
+                                            ownPropOnInstance: t0?.ownPropOnInstance ?? null,
+                                            ownPropOnEnumerate: t0?.ownPropOnEnumerate ?? null,
+                                            enumLength: t0?.enumLength ?? -1,
+                                            enumErr: t0?.enumErr || null
+                                        },
+                                        videoInput: v0,
+                                        trackLabel: t0?.trackLabel || '',
+                                        trackSettings: st,
+                                        trackCapabilities: cp,
+                                        checks,
+                                        failures,
+                                        history: selfcheckHistory.slice(-10)
+                                    };
+                                    try {
+                                        writeFileAtomicSync(startupCheckPath, JSON.stringify(report, null, 2));
+                                    } catch { /* ignore */ }
+                                    const summary = {
+                                        ok: report.ok,
+                                        checkedAt: report.checkedAt,
+                                        trigger,
+                                        durationMs: report.durationMs,
+                                        framesDrawn: report.framesDrawn,
+                                        realProbe: report.realProbe,
+                                        lastRealProbe: report.lastRealProbe,
+                                        permissions: report.permissions,
+                                        gumErr: report.gumErr,
+                                        failures: report.failures,
+                                        detail: {
+                                            checks: report.checks,
+                                            environment: report.environment,
+                                            cameraModel: report.cameraModel
+                                        },
+                                        historyCount: selfcheckHistory.length,
+                                        path: startupCheckPath
+                                    };
+                                    const prevState = cameraLaunchState.get(profile.id) || {};
+                                    cameraLaunchState.set(profile.id, {
+                                        ...prevState,
+                                        startup: summary,
+                                        selfcheck: summary
+                                    });
+                                    if (!report.ok) {
+                                        console.error('[camera.selfcheck.failed]', JSON.stringify({
+                                            profileId: profile.id,
+                                            trigger,
+                                            failures: report.failures,
+                                            framesDrawn: report.framesDrawn,
+                                            realProbe: report.realProbe,
+                                            lastRealProbe: report.lastRealProbe,
+                                            gumErr: report.gumErr,
+                                            fingerprint: report.fingerprint
+                                        }));
+                                        appendSelftestLog(`selfcheck(${trigger}) FAILED failures=${JSON.stringify(report.failures)}`);
+                                    } else {
+                                        appendSelftestLog(`selfcheck(${trigger}) PASS frames=${frames0}->${frames1} realProbe=${report.realProbe} lastRealProbe=${report.lastRealProbe}`);
+                                    }
+                                };
+
+                                const runWithTimeout = (trigger) => Promise.race([
+                                    runEnvironmentSelfCheck(trigger),
+                                    new Promise((resolve) => setTimeout(() => {
+                                        const cur = cameraLaunchState.get(profile.id);
+                                        if (trigger === 'startup' && !cur?.selfcheck) {
+                                            const timeoutReport = {
+                                                ok: false,
+                                                checkedAt: new Date().toISOString(),
+                                                trigger,
+                                                profileId: profile.id,
+                                                failures: ['selfcheck_timeout']
+                                            };
+                                            try { writeFileAtomicSync(startupCheckPath, JSON.stringify(timeoutReport, null, 2)); } catch {}
+                                            cameraLaunchState.set(profile.id, { ...(cur || {}), startup: timeoutReport, selfcheck: timeoutReport });
+                                            console.error('[camera.selfcheck.failed]', JSON.stringify(timeoutReport));
+                                        }
+                                        resolve();
+                                    }, 6000))
+                                ]).catch(() => {});
+
+                                await runWithTimeout('startup');
+
+                                const intervalMs = Math.max(
+                                    3000,
+                                    Number(process.env.CAMERA_SELFCHECK_INTERVAL_MS || 30_000) || 30_000
+                                );
+                                if (!session.closing && activeLocalProcesses.get(profile.id) === session) {
+                                    let tickInFlight = false;
+                                    session.selfCheckTimer = setInterval(() => {
+                                        if (session.closing || activeLocalProcesses.get(profile.id) !== session || tickInFlight) return;
+                                        tickInFlight = true;
+                                        void runWithTimeout('periodic').finally(() => { tickInFlight = false; });
+                                    }, intervalMs);
+                                    session.selfCheckTimer.unref?.();
+                                }
+                            }
+                        } catch (error) {
+                            appendSelftestLog(`failed: ${error?.message || String(error)}`);
+                            console.error('[camera.selftest.failed]', error?.message || error);
+                        }
+                    }, 1200).unref?.();
+                }
 
                 // Non-blocking background capture of the 18-vector `start.html` live self-audit -> cloud telemetry
                 if (!effectiveCloudMode) {
@@ -17390,7 +17741,7 @@ const server = http.createServer(async (req, res) => {
         if (!cached || Date.now() - cached.at > 120000) {
             const base = process.env.CAMERA_FEED_BASE || 'http://192.168.3.10:29291';
             try {
-                const r = await fetch(`${base}/pack?w=384&q=70&n=16`, { signal: AbortSignal.timeout(20000) });
+                const r = await fetch(`${base}/pack?w=640&q=78&n=32`, { signal: AbortSignal.timeout(20000) });
                 const pack = await r.json();
                 cameraPackCache.set(wanted, { at: Date.now(), pack });
             } catch (error) {
@@ -17494,7 +17845,8 @@ const server = http.createServer(async (req, res) => {
             }
             const pg = await session.pwContext.newPage();
             await pg.goto(target, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
-            sendJson(res, 200, { ok: true, url: target });
+            await pg.bringToFront().catch(() => {});
+            sendJson(res, 200, { ok: true, url: target, pagesCount: session.pwContext.pages().length });
         } catch (error) {
             sendJson(res, 500, { ok: false, message: error?.message });
         }
@@ -17507,9 +17859,39 @@ const server = http.createServer(async (req, res) => {
         const state = cameraLaunchState.get(pid) || null;
         const store = cameraStore?.loadStore?.() || { profiles: {} };
         const wanted = reqUrl.searchParams.get('profile') || '';
+        let selfcheck = state?.selfcheck || state?.startup || null;
+        if (!selfcheck && pid) {
+            try {
+                const checkPath = path.join(getFacecamDir(pid), 'startup-check.json');
+                if (fs.existsSync(checkPath)) {
+                    const doc = JSON.parse(fs.readFileSync(checkPath, 'utf8'));
+                    selfcheck = {
+                        ok: Boolean(doc.ok),
+                        checkedAt: doc.checkedAt || null,
+                        trigger: doc.trigger || 'startup',
+                        durationMs: doc.durationMs ?? null,
+                        framesDrawn: doc.framesDrawn || null,
+                        realProbe: doc.realProbe || null,
+                        lastRealProbe: doc.lastRealProbe || null,
+                        permissions: doc.permissions ?? null,
+                        gumErr: doc.gumErr ?? null,
+                        failures: Array.isArray(doc.failures) ? doc.failures : [],
+                        detail: {
+                            checks: doc.checks || null,
+                            environment: doc.environment || null,
+                            cameraModel: doc.cameraModel || null
+                        },
+                        historyCount: Array.isArray(doc.history) ? doc.history.length : 1,
+                        path: checkPath
+                    };
+                }
+            } catch { /* ignore */ }
+        }
         sendJson(res, 200, {
             ok: true,
             launch: state,
+            startup: selfcheck,
+            selfcheck,
             moduleLoaded: Boolean(cameraInject),
             storeHasProfile: Boolean(store.profiles[wanted]),
             profiles: Object.keys(store.profiles)
@@ -17557,7 +17939,7 @@ const server = http.createServer(async (req, res) => {
                 sendJson(res, 400, { ok: false, message: 'action required' });
                 return;
             }
-            const allowed = new Set(['left', 'right', 'turn', 'up', 'down', 'nod', 'shake', 'mouth', 'reset']);
+            const allowed = new Set(['left', 'right', 'turn', 'up', 'down', 'nod', 'shake', 'mouth', 'blink', 'reset']);
             if (!allowed.has(action)) {
                 sendJson(res, 400, { ok: false, message: `unsupported action: ${action}` });
                 return;

@@ -182,6 +182,7 @@ export function ProfileTable({
   const [copiedCell, setCopiedCell] = useState<string | null>(null);
   const [autofillingKey, setAutofillingKey] = useState<string | null>(null);
   const [translateBadge, setTranslateBadge] = useState<Record<string, string>>({});
+  const [cameraTestBadge, setCameraTestBadge] = useState<Record<string, string>>({});
   const copyCell = (key: string, value: string) => {
     void navigator.clipboard?.writeText(value).catch(() => {});
     setCopiedCell(key);
@@ -223,6 +224,36 @@ export function ProfileTable({
           return next;
         });
       }, 1600);
+    }
+  };
+  const triggerCameraTest = async (p: Profile) => {
+    const k = `${p.id}:camtest`;
+    if (autofillingKey === k) return;
+    setAutofillingKey(k);
+    setCameraTestBadge((prev) => ({ ...prev, [p.id]: isZh ? "⏳ 打开中" : "⏳ Opening" }));
+    try {
+      const res = await fetch("/api/camera/test-page", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ profileId: p.id, profile: p.name })
+      });
+      const body = await res.json().catch(() => ({}));
+      const text = res.ok && body?.ok !== false
+        ? (isZh ? "✓ 测试页已开" : "✓ Opened")
+        : (body?.message || (isZh ? "⚠ 失败" : "⚠ Failed"));
+      setCameraTestBadge((prev) => ({ ...prev, [p.id]: text }));
+    } catch {
+      setCameraTestBadge((prev) => ({ ...prev, [p.id]: isZh ? "⚠ 失败" : "⚠ Failed" }));
+    } finally {
+      setAutofillingKey((cur) => (cur === k ? null : cur));
+      window.setTimeout(() => {
+        setCameraTestBadge((prev) => {
+          if (!prev[p.id]) return prev;
+          const next = { ...prev };
+          delete next[p.id];
+          return next;
+        });
+      }, 2200);
     }
   };
   const togglePass = (id: string) => {
@@ -463,6 +494,27 @@ export function ProfileTable({
                 </div>
                 {p.tags.length > 0 && (
                   <div className="tags">{p.tags.map((t) => <span key={t}>{t}</span>)}</div>
+                )}
+                {open && (
+                  <div style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      disabled={autofillingKey === `${p.id}:camtest`}
+                      style={{
+                        background: "#e8720c",
+                        color: "#fff",
+                        border: "none",
+                        fontWeight: 600,
+                        padding: "3px 10px",
+                        fontSize: 12,
+                        borderRadius: 6
+                      }}
+                      title={isZh ? "在运行中的环境打开摄像头自检页（http://127.0.0.1:18080/）" : "Open camera self-test page in this running browser"}
+                      onClick={() => void triggerCameraTest(p)}
+                    >
+                      {cameraTestBadge[p.id] || (isZh ? "📷 摄像头自检" : "📷 Camera Test")}
+                    </button>
+                  </div>
                 )}
               </td>
               <td>
@@ -716,6 +768,15 @@ export function ProfileTable({
                 })()}
                 {open && (
                   <>
+                    <button
+                      type="button"
+                      disabled={autofillingKey === `${p.id}:camtest`}
+                      style={{ background: "#e8720c", color: "#fff", border: "none", fontWeight: 600 }}
+                      title={isZh ? "在运行中的环境新开摄像头自检页（http://127.0.0.1:18080/）" : "Open camera self-test page in this running browser"}
+                      onClick={() => void triggerCameraTest(p)}
+                    >
+                      {cameraTestBadge[p.id] || (isZh ? "📷 摄像头自检" : "📷 Camera Test")}
+                    </button>
                     <button
                       type="button"
                       className="ghost"

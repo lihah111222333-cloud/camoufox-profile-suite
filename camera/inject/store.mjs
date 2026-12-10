@@ -14,7 +14,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const STORE_PATH = path.join(HERE, 'sources.json');
 
 const DEFAULTS = { fps: 30, width: 1280, height: 720, label: 'FaceTime HD Camera', deviceId: 'default', noise: 2.0 };
-const MODES = new Set(['image', 'frames']);
+const MODES = new Set(['image', 'frames', 'pack']);
 
 export function loadStore() {
     try {
@@ -28,7 +28,7 @@ export function loadStore() {
 function normalize(source, { requirePayload = true } = {}) {
     if (!source || typeof source !== 'object') throw Object.assign(new Error('source 必须是对象'), { code: 'EBADSOURCE' });
     const mode = String(source.mode || '').toLowerCase();
-    if (!MODES.has(mode)) throw Object.assign(new Error("mode 只能是 'image' 或 'frames'"), { code: 'EBADMODE' });
+    if (!MODES.has(mode)) throw Object.assign(new Error("mode 只能是 'image' / 'frames' / 'pack'"), { code: 'EBADMODE' });
     const num = (v, f) => {
         const n = Number(v);
         return Number.isFinite(n) && n > 0 ? Math.round(n) : f;

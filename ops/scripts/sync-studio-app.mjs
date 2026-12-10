@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { linkXfrpcNetd } from '../../fingerprint/desktop/scripts/link-xfrpc-netd.mjs';
 import { packageAllExtensions } from '../../fingerprint/desktop/scripts/package-extensions.mjs';
 import { ensureStateDirectory } from '../../fingerprint/src/utils/state-paths.js';
+import { installKernelCamera } from '../../camera/kernel/install.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const _oneUp = path.resolve(__dirname, '..');
@@ -185,6 +186,15 @@ try {
 }
 const runtimeAssetCopiedCount = netdCopiedCount + extCopiedCount + cameraInjectCopiedCount;
 const assetCopiedCount = runtimeAssetCopiedCount + distCopiedCount;
+
+// Sync kernel-level virtual camera files (autoconfig.js, camoufox.cfg snippet, bootstrap/child.sys.mjs)
+// into Camoufox.app and all /Users/Shared/.CamoufoxStudio-*.noindex runtime copies idempotently.
+try {
+    const kernelRes = installKernelCamera({ suiteRoot: APP_SUITE_ROOT });
+    console.log(`[sync-studio-app] camera/kernel installed across ${kernelRes.targetsCount} app(s) (updated=${kernelRes.changedCount})`);
+} catch (err) {
+    console.warn(`[sync-studio-app] camera/kernel install skipped: ${err?.message || err}`);
+}
 
 // 3. Sync extensions directly into existing browser profile caches ONLY where enabled in desktop-state.json
 function syncProfileExtensions() {

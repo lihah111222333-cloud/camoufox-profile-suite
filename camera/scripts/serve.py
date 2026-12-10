@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import base64 as _b64
 import io
 import json
 import os
@@ -250,6 +251,36 @@ class Handler(BaseHTTPRequestHandler):
                         t0 = now - i * interval
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            return
+
+        if url.path == "/pack":
+            q = parse_qs(url.query)
+            w = int((q.get("w") or ["256"])[0])
+            qual = int((q.get("q") or ["62"])[0])
+            per = int((q.get("n") or ["8"])[0])
+            out = {}
+            def enc(img):
+                if img is None:
+                    return None
+                h = int(round(img.shape[0] * w / float(img.shape[1])))
+                small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+                ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), qual])
+                return _b64.encodebytes(buf.tobytes()).decode().replace("\n", "") if ok else None
+            g = STATE.get("gestures") or {}
+            idle_files = list((g.get("idle", {}).get("files") or []))[:per]
+            out["idle"] = [x for x in (enc(cv2.imread(f)) for f in idle_files) if x]
+            for name, entry in g.items():
+                if name == "idle":
+                    continue
+                files = list((entry.get("files") or []))[:per]
+                out[name] = [x for x in (enc(cv2.imread(f)) for f in files) if x]
+            body = json.dumps(out).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
             return
 
         if url.path == "/gesture":

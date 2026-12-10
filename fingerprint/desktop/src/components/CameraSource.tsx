@@ -75,6 +75,9 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     const [live, setLive] = useState(false);
     const [gestureNote, setGestureNote] = useState<string | null>(null);
     const [previewError, setPreviewError] = useState<string | null>(null);
+    const [selfcheck, setSelfcheck] = useState<{ ok: boolean; checkedAt?: string | null; failures?: string[]; realProbe?: string | null; lastRealProbe?: string | null } | null>(null);
+    const [selfcheckToast, setSelfcheckToast] = useState<string | null>(null);
+    const prevSelfcheckOkRef = useRef<boolean | null>(null);
 
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
     const fileRef = useRef<HTMLInputElement | null>(null);
@@ -95,6 +98,43 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     useEffect(() => {
         void load();
     }, [load]);
+
+    useEffect(() => {
+        if (!profileId && !profile) return;
+        let disposed = false;
+        const poll = async () => {
+            try {
+                const q = new URLSearchParams();
+                if (profileId) q.set("profileId", profileId);
+                if (profile) q.set("profile", profile);
+                const r = await fetch(`/api/camera/status?${q.toString()}`, { cache: "no-store" });
+                const j = await r.json().catch(() => null);
+                const sc = j?.selfcheck || j?.startup || null;
+                if (!disposed && sc) {
+                    setSelfcheck(sc);
+                    if (sc.ok === false) {
+                        if (prevSelfcheckOkRef.current !== false) {
+                            const reason = Array.isArray(sc.failures) && sc.failures.length > 0
+                                ? sc.failures.join(", ")
+                                : "环境指纹自检异常";
+                            setSelfcheckToast(`环境自检告警：${reason}`);
+                        }
+                    } else if (sc.ok === true) {
+                        setSelfcheckToast(null);
+                    }
+                    prevSelfcheckOkRef.current = Boolean(sc.ok);
+                }
+            } catch {
+                // ignore
+            }
+        };
+        void poll();
+        const timer = window.setInterval(poll, 10_000);
+        return () => {
+            disposed = true;
+            window.clearInterval(timer);
+        };
+    }, [profile, profileId]);
 
     const lookup: Summary | null = state
         ? (state.profiles[profile] ?? (profileId ? state.profiles[profileId] : undefined) ?? state.default ?? null)
@@ -445,7 +485,54 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                         {lookup && !own ? "（继承默认）" : ""}
                     </span>
                     <span style={{ fontSize: 12, color: "var(--text-faint)" }}>{statusText}</span>
+                    {selfcheck && selfcheck.ok === false && (
+                        <span
+                            data-testid="camera-selfcheck-error"
+                            style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                fontSize: 11.5,
+                                padding: "2px 8px",
+                                borderRadius: 999,
+                                background: "rgba(239, 68, 68, 0.16)",
+                                border: "1px solid rgba(239, 68, 68, 0.5)",
+                                color: "#f87171",
+                                fontWeight: 600
+                            }}
+                        >
+                            ⚠ 自检异常：{(selfcheck.failures || []).join(", ") || "异常"}
+                        </span>
+                    )}
                 </div>
+                {selfcheckToast && (
+                    <div
+                        role="alert"
+                        style={{
+                            marginTop: 8,
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "rgba(239, 68, 68, 0.14)",
+                            border: "1px solid rgba(239, 68, 68, 0.55)",
+                            color: "#fca5a5",
+                            fontSize: 12,
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 8
+                        }}
+                    >
+                        <span>⚠ {selfcheckToast}</span>
+                        <button
+                            type="button"
+                            className="ghost"
+                            style={{ padding: "2px 6px", fontSize: 11 }}
+                            onClick={() => setSelfcheckToast(null)}
+                        >
+                            知道了
+                        </button>
+                    </div>
+                )}
 
                 <div style={{ display: "flex", gap: 14, marginTop: 10, alignItems: "flex-start", flexWrap: "wrap" }}>
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
@@ -501,7 +588,8 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                                 ["shake", "摇头"],
                                 ["nod", "点头"],
                                 ["turn", "转头"],
-                                ["mouth", "张嘴"]
+                                ["mouth", "张嘴"],
+                                ["blink", "眨眼"]
                             ] as const).map(([action, label]) => (
                                 <button
                                     key={action}

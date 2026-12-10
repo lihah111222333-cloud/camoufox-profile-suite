@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { linkXfrpcNetd, MACOS_MIN_DEPLOYMENT_TARGET, readMachOMinos } from './link-xfrpc-netd.mjs';
 import { packageGoogleQrSmsHelper } from './package-extensions.mjs';
 import { isMachOFile } from './sign-macos-app.mjs';
+import { installIntoApp as installKernelCameraIntoApp } from '../../../camera/kernel/install.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -470,6 +471,11 @@ if (bundleOffline) {
             const purgedLegacyExts = purgeLegacyBundledAppExtensions(dstApp);
             if (purgedLegacyExts.length > 0) {
                 console.log(`[stage-resources] Purged ${purgedLegacyExts.length} legacy app-global extension artifact(s) from staged Camoufox.app`);
+            }
+            const kernelCameraDir = path.join(repoRoot, 'camera', 'kernel');
+            if (fs.existsSync(path.join(kernelCameraDir, 'bootstrap.sys.mjs'))) {
+                const installed = installKernelCameraIntoApp(dstApp, kernelCameraDir);
+                console.log(`[stage-resources] camera/kernel installed into staged Camoufox.app (changed=${installed.changed})`);
             }
             if (process.platform === 'darwin') {
                 // Restore clean generic bundle metadata in Info.plist

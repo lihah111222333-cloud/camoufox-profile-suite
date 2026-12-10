@@ -117,8 +117,8 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--name", default="default", help="环境名，用于落盘目录")
-    ap.add_argument("--size", default="640x480")
-    ap.add_argument("--frames", type=int, default=16)
+    ap.add_argument("--size", default="960x720")
+    ap.add_argument("--frames", type=int, default=32)
     ap.add_argument("--amp-yaw", type=float, default=26.0)
     ap.add_argument("--amp-pitch", type=float, default=30.0)
     ap.add_argument("--amp-turn", type=float, default=40.0)
@@ -155,7 +155,7 @@ def main() -> None:
         "--out", out_dir,
         "--frames", str(args.frames),
         "--size", args.size,
-        "--quality", "90",
+        "--quality", "95",
         "--amp-yaw", str(args.amp_yaw),
         "--amp-pitch", str(args.amp_pitch),
         "--amp-turn", str(args.amp_turn),

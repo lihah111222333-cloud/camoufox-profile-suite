@@ -36,7 +36,7 @@ import cv2
 import numpy as np
 import torch
 
-ACTIONS = ("left", "right", "up", "down", "nod", "turn", "mouth")
+ACTIONS = ("left", "right", "up", "down", "nod", "turn", "mouth", "blink")
 
 
 # ------------------------------------------------------------------ 基础工具
@@ -123,28 +123,34 @@ class Rig:
         self.pitch_sign = args.pitch_sign
         self.lip_src = args.lip_neutral
         self.lip_open = args.lip_open
+        self.eye_open = args.eye_open
+        self.eye_close = args.eye_close
 
     def pose(self, action: str, t: float):
-        """返回 (dpitch, dyaw, droll, lip_ratio_target or None, dshift)，都是「相对源姿态」的增量。"""
+        """返回 (dpitch, dyaw, droll, lip_ratio_target or None, dshift, eye_ratio_target or None)，都是「相对源姿态」的增量。"""
         p = decay(t)
         sh = self.args.amp_shift
         if action == "left":
-            return 0.0, self.yaw_sign * self.amp_yaw * p, 0.0, None, 0.0
+            return 0.0, self.yaw_sign * self.amp_yaw * p, 0.0, None, 0.0, None
         if action == "right":
-            return 0.0, -self.yaw_sign * self.amp_yaw * p, 0.0, None, 0.0
+            return 0.0, -self.yaw_sign * self.amp_yaw * p, 0.0, None, 0.0, None
         if action == "turn":
-            return 0.0, self.yaw_sign * self.amp_turn * p, -self.amp_roll * p, None, 0.0
+            return 0.0, self.yaw_sign * self.amp_turn * p, -self.amp_roll * p, None, 0.0, None
         if action == "up":
-            return self.pitch_sign * self.amp_pitch * p, 0.0, 0.0, None, -sh * p
+            return self.pitch_sign * self.amp_pitch * p, 0.0, 0.0, None, -sh * p, None
         if action == "down":
-            return -self.pitch_sign * self.amp_pitch * p, 0.0, 0.0, None, sh * p
+            return -self.pitch_sign * self.amp_pitch * p, 0.0, 0.0, None, sh * p, None
         if action == "nod":
             # 从抬头峰值起振，2 个来回后收回中性
-            return self.pitch_sign * self.amp_pitch * 1.15 * osc(t, 2.0), 0.0, 0.0, None, 0.0
+            return self.pitch_sign * self.amp_pitch * 1.15 * osc(t, 2.0), 0.0, 0.0, None, 0.0, None
         if action == "mouth":
             # 从张嘴峰值起振：开→合→开→合，尾部收回
             k = max(0.0, osc(t, 1.5))
-            return 0.0, 0.0, 0.0, self.lip_src + (self.lip_open - self.lip_src) * k, 0.0
+            return 0.0, 0.0, 0.0, self.lip_src + (self.lip_open - self.lip_src) * k, 0.0, None
+        if action == "blink":
+            # 从闭眼峰值起振：闭→睁→闭→睁，尾部收回睁眼
+            k = max(0.0, osc(t, 1.5))
+            return 0.0, 0.0, 0.0, None, 0.0, self.eye_open + (self.eye_close - self.eye_open) * k
         raise SystemExit(f"[err] 未知动作 {action}")
 
 
@@ -196,7 +202,11 @@ def make_renderer(args):
         t = torch.tensor([[rig.lip_src, ratio_target]], dtype=torch.float32, device=wrapper.device)
         return wrapper.retarget_lip(x_s, t)
 
-    def render(dpitch: float, dyaw: float, droll: float, lip_target=None, dshift: float = 0.0) -> np.ndarray:
+    def eye_delta(ratio_target: float) -> torch.Tensor:
+        t = torch.tensor([[rig.eye_open, rig.eye_open, ratio_target]], dtype=torch.float32, device=wrapper.device)
+        return wrapper.retarget_eye(x_s, t)
+
+    def render(dpitch: float, dyaw: float, droll: float, lip_target=None, dshift: float = 0.0, eye_target=None) -> np.ndarray:
         info = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in kp_info.items()}
         if dpitch:
             info["pitch"] = info["pitch"] + float(dpitch)
@@ -210,6 +220,8 @@ def make_renderer(args):
         kp_d = wrapper.transform_keypoint(info)
         if lip_target is not None:
             kp_d = kp_d + lip_delta(float(lip_target))
+        if eye_target is not None:
+            kp_d = kp_d + eye_delta(float(eye_target))
         out = wrapper.warp_decode(f_s, x_s, kp_d)
         face_crop = wrapper.parse_output(out["out"])[0]          # RGB 512x512
         face_full = _transform_img(face_crop, M_c2o, dsize=(W, H))
@@ -250,6 +262,8 @@ def main() -> None:
     ap.add_argument("--pitch-sign", type=float, default=1.0)
     ap.add_argument("--lip-neutral", type=float, default=0.02, help="源的唇闭合比（小=闭嘴）")
     ap.add_argument("--lip-open", type=float, default=0.45, help="张到最大时的唇闭合比")
+    ap.add_argument("--eye-open", type=float, default=0.42, help="源的眼部睁开比（约 0.4=正常睁眼）")
+    ap.add_argument("--eye-close", type=float, default=0.0, help="闭眼目标比（0.0=完全闭眼）")
     ap.add_argument("--mask-grow", type=float, default=1.25, help="贴回遮罩相对人脸框的放大系数")
     ap.add_argument("--probe", default=None, help="只渲染标定帧到该目录，不写 gestures")
     ap.add_argument("--probe-poses", default=None,
@@ -317,8 +331,8 @@ def main() -> None:
         t_start = time.time()
         for i in range(args.frames):
             t = i / max(1, args.frames - 1)
-            dp, dy, dr, lip, ds = rig.pose(action, t)
-            frame = render(dp, dy, dr, lip, ds)
+            dp, dy, dr, lip, ds, eye = rig.pose(action, t)
+            frame = render(dp, dy, dr, lip, ds, eye)
             bgr = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
             cv2.imwrite(os.path.join(frames_dir, f"frame_{i:05d}.jpg"),
                         bgr, [int(cv2.IMWRITE_JPEG_QUALITY), args.quality])

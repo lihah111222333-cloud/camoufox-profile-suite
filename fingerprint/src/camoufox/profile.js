@@ -187,19 +187,37 @@ function bindContext(context, profile) {
         context.once?.('close', () => {
             binding.closed = true;
         });
-        // 摄像头注入（默认关闭）：只在设置 CAMERA_INJECT_URL 时挂载，
-        // 用 context 级 addInitScript 覆盖 getUserMedia，喂我们自己的帧源。
-        const cameraProfileId = profile?.profileName || profile?.name || profile?.id
-            || profile?.profileData?.name || profile?.config?.name || null;
-        loadCameraModule().then((cameraModule) => {
-            if (!cameraModule) return null;
-            const cameraOptions = cameraModule.resolveCameraOptions(undefined, cameraProfileId);
-            if (!cameraOptions) return null;
+        // 摄像头注入（默认关闭）：只在有配置源或设置 CAMERA_INJECT_URL 时挂载，
+        // 用 context 级 addInitScript 覆盖 MediaDevices.prototype.getUserMedia，喂我们自己的帧源。
+    }
+    const cameraCandidates = [
+        profile?.profileName,
+        profile?.name,
+        profile?.profileData?.name,
+        profile?.config?.name,
+        profile?.id
+    ].filter((v, idx, arr) => typeof v === 'string' && v.trim() && arr.indexOf(v) === idx);
+    if (!binding.cameraInitPromise && (cameraCandidates.length > 0 || process.env.CAMERA_INJECT_URL)) {
+        binding.cameraInitPromise = loadCameraModule().then((cameraModule) => {
+            if (!cameraModule) return false;
+            let cameraOptions = null;
+            for (const key of cameraCandidates) {
+                cameraOptions = cameraModule.resolveCameraOptions(undefined, key);
+                if (cameraOptions) break;
+            }
+            if (!cameraOptions) {
+                cameraOptions = cameraModule.resolveCameraOptions(undefined, null);
+            }
+            if (!cameraOptions) return false;
             return cameraModule.installCameraInjection(context, cameraOptions)
                 .then((armed) => {
                     if (armed) logger.info('Camera injection armed', { mode: cameraOptions.mode, fps: cameraOptions.fps });
+                    return Boolean(armed);
                 });
-        }).catch((error) => logger.warn('Camera injection failed to arm', { error: error?.message }));
+        }).catch((error) => {
+            logger.warn('Camera injection failed to arm', { error: error?.message });
+            return false;
+        });
     }
     if (profile?.context === context) {
         binding.profile ??= profile;
@@ -890,6 +908,9 @@ function bindBrowserView(browser, context, profile) {
     const newPage = async (...args) => {
         if (!isContextUsable(context) || !createPage) {
             throw new Error('No active Playwright context available to create a new page');
+        }
+        if (binding?.cameraInitPromise) {
+            await binding.cameraInitPromise.catch(() => {});
         }
         const page = await createPage(...args);
         await resolveContextRecorder(context)?.attachPage?.(page);
