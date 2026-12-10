@@ -258,3 +258,61 @@ App Attest 的 rpIdHash 取的是「发起进程的 App 身份」，在 YouTube 
     EnrollIos 期望的是「首次登记」，同一设备重复登记的行为未验证；
     若要反复用于注册流程，需要先确认服务端对重复 enroll 的响应（覆盖还是报错）。
     这个只能靠实跑得出，静态看不出来。
+## 11. 第四轮：IOSGuard 场景是否逐次随机（决定能否复用）
+
+### 11.1 场景是由「描述符」驱动的，不是写死的
+
+    -[<IGDManager> getSceneClassFromSceneDescriptor:]
+    -[<IGDManager> processSceneDescriptor:]
+    iosguard.device.IOSGuassoSceneDescriptor          固定场景描述符
+    iosguard.device.IOSGuassoVariableSceneDescriptor  可变场景描述符  ← ★ 关键
+
+    场景类：IGDBlending3DCubeScene / IGDBlendingTrianglesScene /
+            IGDColorBlendingScene / IGDFragmentShaderScene(Hard) /
+            IGDVariableTrianglesScene
+
+### 11.2 描述符里的字段（实锤从 strings 捞到）
+
+    sceneName / setup / params / shaders / shader
+    vertexCount / iterationCount / frameCount / sampleCount
+    blendMode / pixelFormat / renderTarget
+
+    也就是说：**用哪些着色器、画多少顶点、叠多少帧、多少个采样点、
+    混合模式与像素格式，全部由描述符给**，不是客户端写死的常量。
+
+### 11.3 有没有随机种子？—— 没有找到
+
+    二进制里 seed 只出现 3 次，上下文全与 IOSGuard 无关：
+      517141 附近：seeAiActivity / seeAll / seedExternalVideoId / seedRectNormalized（信息流）
+      724567 附近：TextToImageParams / TextToSoundtrackParams（生成式）
+      1058133 附近：_tempsByHct / _inputRelativeTemperature（主题配色）
+
+    IOSGuard 路径上没有 seed/salt 这类每次变化的输入。
+
+### 11.4 所以结论是：**确定性 + 服务端指定场景**
+
+    ① 同一台设备 + 同一份描述符 → 渲染输出稳定（像素级可复现，只有
+       热漂移/浮点误差级别的抖动）。GPU 指纹本质是「这台机器的签名」。
+
+    ② 但 IOSGuasso**Variable**SceneDescriptor 的存在说明场景参数由
+       服务端随 challenge 下发 —— 这正是防重放的设计：
+       · 服务端说「这次用 3 号着色器画 5000 个三角形叠 8 帧」
+       · 设备照做并回传像素/摘要
+       · 服务端拿「该 GPU 机型应有的输出」比对
+       → 预先录一份快照重放没用，因为描述符每次可能不同
+
+    ③ 跨设备复用更不可能：不同 GPU 的混合结果不一致。
+
+### 11.5 对方案的实际影响
+
+    · 想「录一次快照反复用」：不可行（描述符由服务端给）
+    · 想「把快照搬到另一台设备」：不可行（GPU 输出不同）
+    · 想「在 YouTube 进程内真实触发」：可行，而且这是唯一可行解 ——
+      因为所有输入（描述符、challenge）与执行环境（Metal、SEP、Keychain）
+      都在那个进程里齐备
+
+### 11.6 顺带确认的一处细节
+
+    JS 桥有白/黑名单：webviewIosGuardJSBridgeAllowlistedURLPatterns /
+    DenylistedURLPatterns —— 说明 IOSGuard 的 JS 只在受限 URL 上运行，
+    注入时要注意别打断这套白名单机制，否则场景跑不完就是 null 快照。
