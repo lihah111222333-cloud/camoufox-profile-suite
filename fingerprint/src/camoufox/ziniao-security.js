@@ -95,12 +95,26 @@ export function isLocalOrPrivateTarget(rawHost) {
         host = `http://${host.replace(/^(?:stuns?|turns?):(?:\/\/)?/i, '')}`;
     }
 
+    // Strip RFC 6874 IPv6 zone identifiers inside bracketed literals BEFORE WHATWG URL parsing
+    // (Node's WHATWG URL throws TypeError on `[::1%25lo0]` / `[fe80::1%en0]`, which would fail open).
+    host = host.replace(/(\[[0-9a-f:.]+)%(?:25)?[^\]/?#]+(\])/gi, '$1$2');
+
     // If a full URL, protocol-relative URL, userinfo@host, [ipv6]:port, or host:port was passed directly, extract the hostname
     if (host.includes('://') || host.startsWith('//')) {
         try {
             host = new URL(host.startsWith('//') ? `http:${host}` : host).hostname.toLowerCase();
         } catch {
-            // Fall through to manual stripping
+            // Fall through to manual stripping (strip scheme first so `[::1]` / userinfo@host are extracted)
+            host = host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^\/\//, '');
+            host = host.split(/[/?#]/)[0];
+            if (host.includes('@')) {
+                host = host.slice(host.lastIndexOf('@') + 1);
+            }
+            if (host.startsWith('[') && host.includes(']')) {
+                host = host.slice(1, host.indexOf(']'));
+            } else if (host.indexOf(':') !== -1 && host.indexOf(':') === host.lastIndexOf(':')) {
+                host = host.slice(0, host.indexOf(':'));
+            }
         }
     } else {
         host = host.split(/[/?#]/)[0];

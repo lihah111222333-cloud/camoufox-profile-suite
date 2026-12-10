@@ -20,7 +20,12 @@ export class Ledger {
         for (const line of raw.split('\n')) {
             const t = line.trim();
             if (!t) continue;
-            try { out.push(JSON.parse(t)); } catch { /* 跳过损坏行，不中断恢复 */ }
+            try {
+                const parsed = JSON.parse(t);
+                if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                    out.push(parsed);
+                }
+            } catch { /* 跳过损坏行，不中断恢复 */ }
         }
         return out;
     }

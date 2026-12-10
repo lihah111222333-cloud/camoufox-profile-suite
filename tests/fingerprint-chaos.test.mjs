@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -87,7 +88,8 @@ const {
 const {
     PROXY_HARDENING_PREFS,
     normalizeCamoufoxProxy,
-    mergeProxyHardeningPrefs
+    mergeProxyHardeningPrefs,
+    clearStaleLease
 } = await import('../farm/core/account-profile.mjs');
 
 const {
@@ -2003,6 +2005,394 @@ test(
                 [...observedZones].sort(),
                 ['America/New_York', 'Asia/Tokyo', 'Europe/Berlin'],
                 `3-way concurrent live launches must isolate timezones/locales, got ${JSON.stringify(concurrentResults)}`
+            );
+        } finally {
+            await new Promise((resolve) => server.close(resolve));
+        }
+    }
+);
+
+// ---------------------------------------------------------------------------
+// Chaos Suite 4C: Live Multi-Cycle Persistent Soak & Abrupt SIGKILL Recovery
+//                 (gated by CAMOUFOX_CHAOS_LIVE=1)
+// ---------------------------------------------------------------------------
+function listDescendantProcesses(rootPid = process.pid) {
+    let raw = '';
+    try {
+        raw = execFileSync('ps', ['-eo', 'pid=,ppid=,args='], {
+            encoding: 'utf8',
+            timeout: 5000,
+            stdio: ['ignore', 'pipe', 'ignore']
+        });
+    } catch {
+        return [];
+    }
+    const childrenByPpid = new Map();
+    const procByPid = new Map();
+    for (const line of raw.split(/\r?\n/)) {
+        const trimmed = line.trim();
+        if (!trimmed) continue;
+        const m = trimmed.match(/^(\d+)\s+(\d+)\s+(.+)$/);
+        if (!m) continue;
+        const pid = Number.parseInt(m[1], 10);
+        const ppid = Number.parseInt(m[2], 10);
+        const args = m[3].trim();
+        const argv0 = args.split(/\s+/)[0] || '';
+        if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
+        procByPid.set(pid, { pid, ppid, argv0, args });
+        if (!childrenByPpid.has(ppid)) childrenByPpid.set(ppid, []);
+        childrenByPpid.get(ppid).push(pid);
+    }
+
+    // BFS strictly within our own process.pid tree so unrelated host processes are never touched
+    const descendants = [];
+    const visited = new Set([rootPid]);
+    const queue = [{ pid: rootPid, depth: 0 }];
+    while (queue.length > 0) {
+        const { pid, depth } = queue.shift();
+        const kids = childrenByPpid.get(pid) || [];
+        for (const kidPid of kids) {
+            if (visited.has(kidPid)) continue;
+            visited.add(kidPid);
+            const info = procByPid.get(kidPid);
+            if (info) {
+                descendants.push({ ...info, depth: depth + 1 });
+                queue.push({ pid: kidPid, depth: depth + 1 });
+            }
+        }
+    }
+    return descendants;
+}
+
+function listDescendantBrowserOrXvfb(rootPid = process.pid) {
+    return listDescendantProcesses(rootPid).filter((p) => {
+        const argv0Base = path.basename(p.argv0 || '').toLowerCase();
+        if (
+            argv0Base === 'node' ||
+            argv0Base === 'npm' ||
+            argv0Base === 'sh' ||
+            argv0Base === 'bash' ||
+            argv0Base === 'zsh'
+        ) {
+            return false;
+        }
+        return (
+            argv0Base.startsWith('camoufox') ||
+            argv0Base.startsWith('firefox') ||
+            argv0Base === 'xvfb'
+        );
+    });
+}
+
+async function waitForZeroDescendantBrowserOrXvfb(timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        const remaining = listDescendantBrowserOrXvfb(process.pid);
+        if (remaining.length === 0) return [];
+        await new Promise((r) => setTimeout(r, 200));
+    }
+    return listDescendantBrowserOrXvfb(process.pid);
+}
+
+async function waitForPidDead(pid, timeoutMs = 5_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        try {
+            process.kill(pid, 0);
+        } catch (err) {
+            if (err?.code === 'ESRCH') return true;
+        }
+        await new Promise((r) => setTimeout(r, 100));
+    }
+    return false;
+}
+
+test(
+    `Chaos Suite 4C (Live Multi-Cycle Persistent Soak & Abrupt SIGKILL Crash-Recovery on tp5, seed=${CHAOS_SEED})`,
+    {
+        skip:
+            process.env.CAMOUFOX_CHAOS_LIVE !== '1'
+                ? 'Set CAMOUFOX_CHAOS_LIVE=1 on tp5 to execute live soak & SIGKILL crash-recovery chaos'
+                : false,
+        timeout: 300_000
+    },
+    async () => {
+        const { Camoufox } = await import('camoufox');
+        const minRuntimeChrome = CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeightRange[0];
+
+        const server = http.createServer((_req, res) => {
+            res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+            res.end(
+                '<!doctype html><html><head><meta charset="utf-8"><title>Camoufox Soak & Crash</title></head><body><h1>soak</h1></body></html>'
+            );
+        });
+        await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+        const { port } = server.address();
+        const soakUrl = `http://127.0.0.1:${port}/`;
+
+        const soakRoot = path.join(tmpRoot, 'live-soak-profiles');
+        fs.mkdirSync(soakRoot, { recursive: true, mode: 0o700 });
+
+        const winPreset = USABLE_DEVICE_PRESET_CATALOG.find((p) => p.presetId === 'win-desktop-i9-14900k-rtx4090-64g');
+        const macPreset = USABLE_DEVICE_PRESET_CATALOG.find((p) => p.presetId === 'mac-mbp14-m4-pro-14c-48g');
+        const linPreset = USABLE_DEVICE_PRESET_CATALOG.find((p) => p.presetId === 'lin-workstation-r9-7950x-rx7800xt-64g');
+        assert.ok(winPreset && macPreset && linPreset);
+
+        async function runPersistentCycle(label, preset, userDataDir, { writeStorageKey = null, expectStorageKey = null } = {}) {
+            fs.mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
+            const spec = buildCoherentLaunchSpec({
+                preset,
+                hostPlatform: process.platform,
+                headless: true,
+                cloudMode: false,
+                locale: ['en-US', 'en'],
+                timezone: 'America/New_York'
+            });
+
+            let context = null;
+            let page = null;
+            try {
+                const { result: launched, error: launchErr, warnings } = await recordWarnings(async () =>
+                    Camoufox({
+                        os: spec.os,
+                        webgl_config: spec.webgl_config,
+                        cpu: spec.cpu,
+                        locale: spec.locale,
+                        config: spec.config,
+                        firefox_user_prefs: spec.firefox_user_prefs,
+                        canvas_noise: spec.canvas_noise,
+                        user_data_dir: userDataDir,
+                        persistent_context: true,
+                        headless: process.platform === 'linux' ? 'virtual' : true,
+                        exclude_addons: ['UBO'],
+                        i_know_what_im_doing: true
+                    })
+                );
+                assert.equal(launchErr, undefined, `[${label}] Persistent Camoufox launch failed: ${launchErr?.message}`);
+                assert.equal(getLeakWarnings(warnings).length, 0, `[${label}] Unexpected LeakWarnings: ${JSON.stringify(warnings)}`);
+                context = launched;
+
+                const existingPages = typeof context.pages === 'function' ? context.pages() : [];
+                page = existingPages[0] || (await context.newPage());
+                await page.goto(soakUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+
+                if (writeStorageKey) {
+                    await page.evaluate(
+                        async ([k, v]) => {
+                            // IndexedDB commits transactionally to storage/default/<origin>/idb/*.sqlite
+                            // before tx.oncomplete resolves (avoiding Firefox's async LSNG/cookie flush races).
+                            await new Promise((resolve, reject) => {
+                                const req = indexedDB.open('chaos_soak_db', 1);
+                                req.onupgradeneeded = () => {
+                                    if (!req.result.objectStoreNames.contains('markers')) {
+                                        req.result.createObjectStore('markers');
+                                    }
+                                };
+                                req.onerror = () => reject(req.error || new Error('IDB open failed'));
+                                req.onsuccess = () => {
+                                    const db = req.result;
+                                    const tx = db.transaction('markers', 'readwrite');
+                                    tx.objectStore('markers').put(v, k);
+                                    tx.oncomplete = () => {
+                                        db.close();
+                                        resolve();
+                                    };
+                                    tx.onerror = () => {
+                                        db.close();
+                                        reject(tx.error || new Error('IDB write failed'));
+                                    };
+                                };
+                            });
+                        },
+                        writeStorageKey
+                    );
+                }
+                if (expectStorageKey) {
+                    const actualIdb = await page.evaluate(async (k) => {
+                        return await new Promise((resolve, reject) => {
+                            const req = indexedDB.open('chaos_soak_db', 1);
+                            req.onupgradeneeded = () => {
+                                if (!req.result.objectStoreNames.contains('markers')) {
+                                    req.result.createObjectStore('markers');
+                                }
+                            };
+                            req.onerror = () => reject(req.error || new Error('IDB open failed'));
+                            req.onsuccess = () => {
+                                const db = req.result;
+                                const tx = db.transaction('markers', 'readonly');
+                                const getReq = tx.objectStore('markers').get(k);
+                                getReq.onsuccess = () => {
+                                    const val = getReq.result ?? null;
+                                    db.close();
+                                    resolve(val);
+                                };
+                                getReq.onerror = () => {
+                                    db.close();
+                                    reject(getReq.error || new Error('IDB read failed'));
+                                };
+                            };
+                        });
+                    }, expectStorageKey[0]);
+                    assert.equal(
+                        actualIdb,
+                        expectStorageKey[1],
+                        `[${label}] Persistent profile reuse lost IndexedDB[${expectStorageKey[0]}] (got ${JSON.stringify(actualIdb)})`
+                    );
+                }
+
+                const telemetry = await collectBrowserFingerprint(page);
+                const skuRes = validateHardwareModelSpec(telemetry, spec.shortOs);
+                assert.equal(skuRes.passed, true, `[${label}] validateHardwareModelSpec failed: ${JSON.stringify(skuRes.issues)}`);
+                const audit = evaluatePlatformCoherence(telemetry, spec.shortOs, {
+                    canvasNoise: spec.canvas_noise
+                });
+                const failures = audit.checks.filter((c) => c.status !== 'not-tested' && !c.passed);
+                assert.equal(failures.length, 0, `[${label}] coherence audit failed: ${JSON.stringify(failures)}`);
+                assert.ok(
+                    telemetry.screen.outerHeight - telemetry.screen.innerHeight >= minRuntimeChrome,
+                    `[${label}] chrome height < ${minRuntimeChrome}px`
+                );
+            } finally {
+                try { if (context) await context.close(); } catch {}
+            }
+
+            const leftover = await waitForZeroDescendantBrowserOrXvfb(10_000);
+            assert.equal(
+                leftover.length,
+                0,
+                `[${label}] Leftover descendant camoufox/Xvfb processes after close: ${JSON.stringify(leftover)}`
+            );
+        }
+
+        try {
+            // 1. 3 back-to-back persistent-profile cycles (windows -> macos -> linux) + clean persistent reuse cycle
+            const winDir = path.join(soakRoot, 'win-persistent');
+            const macDir = path.join(soakRoot, 'mac-persistent');
+            const linDir = path.join(soakRoot, 'lin-persistent');
+
+            await runPersistentCycle('soak-1-windows', winPreset, winDir, {
+                writeStorageKey: ['chaos_soak_marker', `win-${CHAOS_SEED}`]
+            });
+            await runPersistentCycle('soak-2-macos', macPreset, macDir);
+            await runPersistentCycle('soak-3-linux', linPreset, linDir);
+            await runPersistentCycle('soak-4-windows-reuse', winPreset, winDir, {
+                expectStorageKey: ['chaos_soak_marker', `win-${CHAOS_SEED}`]
+            });
+
+            // 2. Abrupt SIGKILL crash-recovery + stale PID lease clearance + immediate healthy relaunch
+            const crashProfileId = `chaos-sigkill-${CHAOS_SEED}`;
+            const crashUserDataDir = path.join(isolatedProfilesDir, crashProfileId, 'browser-data');
+            fs.mkdirSync(crashUserDataDir, { recursive: true, mode: 0o700 });
+
+            const crashSpec = buildCoherentLaunchSpec({
+                preset: winPreset,
+                hostPlatform: process.platform,
+                headless: true,
+                cloudMode: false,
+                locale: ['en-US', 'en'],
+                timezone: 'America/New_York'
+            });
+
+            let victimContext = null;
+            const leaseDir = path.join(isolatedProfilesDir, '.camoufox-leases~', crashProfileId);
+            try {
+                const { result: launched, error: launchErr, warnings } = await recordWarnings(async () =>
+                    Camoufox({
+                        os: crashSpec.os,
+                        webgl_config: crashSpec.webgl_config,
+                        cpu: crashSpec.cpu,
+                        locale: crashSpec.locale,
+                        config: crashSpec.config,
+                        firefox_user_prefs: crashSpec.firefox_user_prefs,
+                        canvas_noise: crashSpec.canvas_noise,
+                        user_data_dir: crashUserDataDir,
+                        persistent_context: true,
+                        headless: process.platform === 'linux' ? 'virtual' : true,
+                        exclude_addons: ['UBO'],
+                        i_know_what_im_doing: true
+                    })
+                );
+                assert.equal(launchErr, undefined, `[sigkill-launch] Failed: ${launchErr?.message}`);
+                assert.equal(getLeakWarnings(warnings).length, 0);
+                victimContext = launched;
+
+                const pages = typeof victimContext.pages === 'function' ? victimContext.pages() : [];
+                const page = pages[0] || (await victimContext.newPage());
+                await page.goto(soakUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
+                assert.equal(await page.title(), 'Camoufox Soak & Crash');
+
+                // Discover exact Camoufox/Firefox child process inside our own PID tree
+                const liveBrowsers = listDescendantBrowserOrXvfb(process.pid).filter(
+                    (p) => path.basename(p.argv0 || '').toLowerCase() !== 'xvfb'
+                );
+                assert.ok(
+                    liveBrowsers.length >= 1,
+                    `Expected >=1 live camoufox/firefox child process in test PID tree (${process.pid})`
+                );
+                // Shallowest depth is the main browser process
+                liveBrowsers.sort((a, b) => a.depth - b.depth);
+                const victimPid = liveBrowsers[0].pid;
+
+                // Simulate active PID-tagged profile lease owned by the live browser process
+                fs.mkdirSync(leaseDir, { recursive: true, mode: 0o700 });
+                fs.writeFileSync(path.join(leaseDir, `${victimPid}-chaos-sigkill`), String(victimPid), 'utf8');
+                assert.equal(
+                    clearStaleLease(crashProfileId),
+                    false,
+                    'clearStaleLease MUST NOT delete a lease held by a live browser PID'
+                );
+                assert.equal(fs.existsSync(leaseDir), true);
+
+                // Abruptly SIGKILL the browser mid-flight (simulating OOM kill / hard crash)
+                let disconnected = false;
+                const disconnectPromise = new Promise((resolve) => {
+                    victimContext.once?.('close', () => {
+                        disconnected = true;
+                        resolve(true);
+                    });
+                });
+
+                process.kill(victimPid, 'SIGKILL');
+
+                const dead = await waitForPidDead(victimPid, 5_000);
+                assert.equal(dead, true, `SIGKILLed browser PID ${victimPid} did not terminate within 5s`);
+
+                // Assert handle/close settles within bounded 10s (never hangs forever!) and cleans up Xvfb
+                const closeSettled = await Promise.race([
+                    Promise.all([
+                        disconnectPromise.catch(() => {}),
+                        victimContext.close().catch(() => {})
+                    ]).then(() => true),
+                    new Promise((resolve) => setTimeout(() => resolve(false), 10_000))
+                ]);
+                assert.equal(
+                    closeSettled,
+                    true,
+                    `Camoufox context handle hung >10s after abrupt SIGKILL (disconnected=${disconnected})`
+                );
+                victimContext = null;
+
+                // Stale lease left behind by the killed PID MUST now be cleanly cleared
+                assert.equal(
+                    clearStaleLease(crashProfileId),
+                    true,
+                    'clearStaleLease must reclaim stale lease immediately after SIGKILL crash'
+                );
+                assert.equal(fs.existsSync(leaseDir), false, 'Stale lease directory must be removed');
+            } finally {
+                try { if (victimContext) await victimContext.close(); } catch {}
+                try { fs.rmSync(leaseDir, { recursive: true, force: true }); } catch {}
+            }
+
+            // Immediately relaunch the SAME persistent profile dir after abrupt SIGKILL & verify 0 LeakWarnings + 0 coherence violations
+            await runPersistentCycle('sigkill-recovery-relaunch', winPreset, crashUserDataDir);
+
+            // 3. Final zero-orphan check across our entire test PID tree
+            const finalOrphans = await waitForZeroDescendantBrowserOrXvfb(10_000);
+            assert.equal(
+                finalOrphans.length,
+                0,
+                `Orphan camoufox/Xvfb processes remained in test PID tree on teardown: ${JSON.stringify(finalOrphans)}`
             );
         } finally {
             await new Promise((resolve) => server.close(resolve));

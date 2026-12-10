@@ -362,6 +362,13 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
         'Cantarell',
         'Noto Color Emoji'
     ]),
+    // Stock Linux Fontconfig `30-metric-aliases.conf` (and Camoufox 159 Linux Crosextra
+    // Carlito/Caladea) legitimately maps Calibri -> Carlito and Cambria -> Caladea, so
+    // canvas.measureText detects those family names on authentic Linux profiles (never on macOS).
+    linuxFontconfigMetricAliasFonts: Object.freeze([
+        'Calibri',
+        'Cambria'
+    ]),
     forbiddenChromiumApisOnGecko: Object.freeze([
         'deviceMemory',
         'getBattery',
@@ -2791,6 +2798,9 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             const linFontSet = new Set(
                 CAMOUFOX_COHERENCE_CONSTANTS.linuxExclusiveFonts.map((f) => f.toLowerCase())
             );
+            const linMetricAliasSet = new Set(
+                (CAMOUFOX_COHERENCE_CONSTANTS.linuxFontconfigMetricAliasFonts || []).map((f) => f.toLowerCase())
+            );
 
             for (const rawFont of rawFonts) {
                 const fontName = String(rawFont || '').trim();
@@ -2810,7 +2820,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
                         issues.push(`macOS identity leaked Linux-exclusive font "${fontName}"`);
                     }
                 } else if (targetOs === 'lin') {
-                    if (winFontSet.has(lowerFont)) {
+                    if (winFontSet.has(lowerFont) && !linMetricAliasSet.has(lowerFont)) {
                         issues.push(`Linux identity leaked Windows-exclusive font "${fontName}"`);
                     } else if (macFontSet.has(lowerFont)) {
                         issues.push(`Linux identity leaked macOS-exclusive font "${fontName}"`);

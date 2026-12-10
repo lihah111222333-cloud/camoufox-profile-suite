@@ -411,7 +411,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
         <div class="kv">
           <span class="k">环境编号 / ID</span>
-          <span class="v mono">#${escapeHtml(serial)} / ${escapeHtml(profile.id)}</span>
+          <span class="v mono">#${escapeHtml(serial)} / ${escapeHtml(profile?.id || '')}</span>
         </div>
         <div class="kv">
           <span class="k">所属项目</span>

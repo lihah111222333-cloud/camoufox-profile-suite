@@ -128,7 +128,7 @@ export function findIdentityByAccount(target, email) {
     const t = String(target || '').toLowerCase();
     const e = String(email || '').toLowerCase();
     for (const id of loadIdentities().values()) {
-        if (id.accounts.some((a) => a.target === t && String(a.email).toLowerCase() === e)) return id;
+        if (id.accounts.some((a) => String(a.target || '').toLowerCase() === t && String(a.email || '').toLowerCase() === e)) return id;
     }
     return null;
 }

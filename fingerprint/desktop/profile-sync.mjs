@@ -1351,6 +1351,9 @@ export async function importProfileSyncBundle({
             let action;
             let committedProfile = provisionalProfile;
             if (mode === 'clone') {
+                // Re-allocate serial_number synchronously against live state at commit time so
+                // concurrent clones never receive duplicate serial numbers across async tar extraction.
+                provisionalProfile.serial_number = allocateSerialNumber(state, null, null);
                 state.profiles.unshift(provisionalProfile);
                 action = 'cloned';
             } else if (preserveLiveMetadata) {
@@ -1363,6 +1366,7 @@ export async function importProfileSyncBundle({
                 committedProfile = liveExisting;
                 action = 'updated';
             } else {
+                provisionalProfile.serial_number = allocateSerialNumber(state, bundle.profile.serial_number, null);
                 state.profiles.unshift(provisionalProfile);
                 action = 'created';
             }

@@ -130,9 +130,54 @@ export function checkCloudPeerCertificate(cert, expectedFingerprintSha256) {
     if (!expected) return null; // No pin configured -> allow standard or self-signed when rejectUnauthorized=false
     const actual = normalizeFingerprint(cert?.fingerprint256 || '');
     if (!actual || actual !== expected) {
-        return new Error(`TLS 证书指纹不匹配（期望 ${expected.slice(0, 16)}…，实际 ${actual ? actual.slice(0, 16) + '…' : '无'}）`);
+        const err = new Error(`TLS 证书指纹不匹配（期望 ${expected.slice(0, 16)}…，实际 ${actual ? actual.slice(0, 16) + '…' : '无'}）`);
+        err.code = 'ERR_TLS_PIN_MISMATCH';
+        return err;
     }
     return null;
+}
+
+export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256) {
+    const pinnedFp = normalizeFingerprint(expectedFingerprintSha256);
+    const agent = new https.Agent({ keepAlive: false });
+    agent.createConnection = (connOpts = {}, oncreate) => {
+        const targetHost = connOpts.host || connOpts.hostname || hostname;
+        const targetPort = Number(connOpts.port || port || 443);
+        let settled = false;
+        const sock = tls.connect({
+            host: targetHost,
+            port: targetPort,
+            servername: net.isIP(targetHost) ? undefined : targetHost,
+            rejectUnauthorized: false
+        });
+        const onPreConnectError = (err) => {
+            if (settled) return;
+            settled = true;
+            if (!sock.destroyed) sock.destroy();
+            if (typeof oncreate === 'function') {
+                oncreate(err);
+            }
+        };
+        sock.once('error', onPreConnectError);
+        sock.once('secureConnect', () => {
+            if (settled) return;
+            const pinErr = checkCloudPeerCertificate(sock.getPeerCertificate(false), pinnedFp);
+            if (pinErr) {
+                onPreConnectError(pinErr);
+                return;
+            }
+            settled = true;
+            sock.off('error', onPreConnectError);
+            if (typeof oncreate === 'function') {
+                oncreate(null, sock);
+            }
+        });
+        // Return undefined so Node's Agent waits for async oncreate(err, sock) AFTER
+        // secureConnect + SHA-256 certificate pin verification succeeds (zero HTTP bytes
+        // are ever sent to an unpinned/mismatched server).
+        return typeof oncreate === 'function' ? undefined : sock;
+    };
+    return agent;
 }
 
 export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', timeoutMs = 4500 } = {}) {
@@ -143,6 +188,12 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
 
     return new Promise((resolve) => {
         const startedAt = Date.now();
+        let settled = false;
+        const finish = (payload) => {
+            if (settled) return;
+            settled = true;
+            resolve(payload);
+        };
         const opts = {
             protocol: parsed.protocol,
             hostname: parsed.hostname,
@@ -155,18 +206,34 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
         if (isHttps) {
             opts.rejectUnauthorized = !pinnedFp;
             if (pinnedFp) {
-                opts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+                opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp);
             }
         }
 
         const req = mod.request(opts, (res) => {
+            if (isHttps && pinnedFp) {
+                const pinErr = checkCloudPeerCertificate(res.socket?.getPeerCertificate?.(false), pinnedFp);
+                if (pinErr) {
+                    res.resume();
+                    req.destroy(pinErr);
+                    finish({
+                        ok: false,
+                        reachable: false,
+                        status: 0,
+                        latencyMs: Date.now() - startedAt,
+                        health: null,
+                        error: pinErr.message
+                    });
+                    return;
+                }
+            }
             const chunks = [];
             res.on('data', (c) => chunks.push(c));
             res.on('end', () => {
                 const raw = Buffer.concat(chunks).toString('utf8');
                 let data = null;
                 try { data = JSON.parse(raw); } catch {}
-                resolve({
+                finish({
                     ok: res.statusCode === 200 && Boolean(data?.ok),
                     reachable: true,
                     status: res.statusCode,
@@ -178,7 +245,7 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
         });
         req.on('timeout', () => {
             req.destroy();
-            resolve({
+            finish({
                 ok: false,
                 reachable: false,
                 status: 0,
@@ -188,7 +255,7 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
             });
         });
         req.on('error', (err) => {
-            resolve({
+            finish({
                 ok: false,
                 reachable: false,
                 status: 0,
@@ -323,7 +390,7 @@ export async function requestCloudGatewayBinary(
         if (isHttps) {
             opts.rejectUnauthorized = !pinnedFp;
             if (pinnedFp) {
-                opts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+                opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp);
             }
         }
 
@@ -349,6 +416,15 @@ export async function requestCloudGatewayBinary(
         };
 
         const req = mod.request(opts, (res) => {
+            if (isHttps && pinnedFp) {
+                const pinErr = checkCloudPeerCertificate(res.socket?.getPeerCertificate?.(false), pinnedFp);
+                if (pinErr) {
+                    res.resume();
+                    req.destroy(pinErr);
+                    finishReject(pinErr);
+                    return;
+                }
+            }
             const chunks = [];
             res.on('data', (c) => chunks.push(c));
             res.on('end', () => {
@@ -629,11 +705,19 @@ export function proxyCloudHttpRequest(
     if (isHttps) {
         opts.rejectUnauthorized = !pinnedFp;
         if (pinnedFp) {
-            opts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+            opts.agent = createPinnedHttpsAgent(parsedTarget.hostname, opts.port, pinnedFp);
         }
     }
 
     const upstreamReq = mod.request(opts, (upstreamRes) => {
+        if (isHttps && pinnedFp) {
+            const pinErr = checkCloudPeerCertificate(upstreamRes.socket?.getPeerCertificate?.(false), pinnedFp);
+            if (pinErr) {
+                upstreamRes.resume();
+                upstreamReq.destroy(pinErr);
+                return;
+            }
+        }
         const resHeaders = { ...upstreamRes.headers };
         delete resHeaders['x-frame-options'];
         // Allow framing inside our own same-origin desktop Studio UI while keeping strict script/connect policy
@@ -764,10 +848,16 @@ export function proxyCloudWebSocketUpgrade(req, clientSocket, head, { serverUrl,
             servername: net.isIP(parsedTarget.hostname) ? undefined : parsedTarget.hostname,
             rejectUnauthorized: !pinnedFp
         };
-        if (pinnedFp) {
-            tlsOpts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
-        }
-        const upstreamSocket = tls.connect(tlsOpts, () => onConnected(upstreamSocket));
+        const upstreamSocket = tls.connect(tlsOpts, () => {
+            if (pinnedFp) {
+                const pinErr = checkCloudPeerCertificate(upstreamSocket.getPeerCertificate(false), pinnedFp);
+                if (pinErr) {
+                    upstreamSocket.destroy(pinErr);
+                    return;
+                }
+            }
+            onConnected(upstreamSocket);
+        });
         upstreamSocket.on('error', () => {
             try { clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
             clientSocket.destroy();

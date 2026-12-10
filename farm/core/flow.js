@@ -919,11 +919,9 @@ export class FlowRunner {
             const r = await dirVision.matchDirectionVoted({ imageBase64: base64 });
             if (!r?.reliable) { this.log(`[vision] 方向判定不可靠（${r?.reason}），转人工`); return false; }
             this.log(`[vision] 方向匹配可信：dir=${r.click_direction} count=${r.click_count}（${r.agree}/${r.samples}, conf=${r.avgConfidence}）`);
-            const arrowSel = r.click_direction === 'left'
-                ? ['button[aria-label*="left" i]', '[class*="left" i][role="button"]', 'button:has-text("←")']
-                : ['button[aria-label*="right" i]', '[class*="right" i][role="button"]', 'button:has-text("→")'];
+            const arrowKey = r.click_direction === 'left' ? 'captchaArrowLeft' : 'captchaArrowRight';
             for (let i = 0; i < Math.max(1, Math.min(6, r.click_count || 1)); i += 1) {
-                const arrow = await this.find(arrowSel, { timeout: 3000 }).catch(() => null);
+                const arrow = await this.find(arrowKey, { timeout: 3000 }).catch(() => null);
                 if (!arrow) { this.log('[vision] 找不到箭头按钮，转人工'); return false; }
                 await this.clickEl(arrow.el).catch(() => {});
                 await this.page.waitForTimeout(500);
