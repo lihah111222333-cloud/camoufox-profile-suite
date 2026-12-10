@@ -648,6 +648,25 @@ export interface Shell {
    *  fixes one of those and cannot fix the other. False against a server too
    *  old to answer the question. */
   awaiting_key: boolean;
+  /** Desktop Admin Edition startup RBAC lock gate state. */
+  admin_gate_required?: boolean;
+  admin_gate_unlocked?: boolean;
+  admin_gate_user?: { username: string; role: string; expires_at: number } | null;
+  admin_gate_server_url?: string | null;
+  admin_gate_last_username?: string | null;
+}
+
+export interface AdminGateStatus {
+  required: boolean;
+  unlocked: boolean;
+  username: string | null;
+  role: string | null;
+  serverUrl: string | null;
+  lastUsername: string | null;
+  unlockedAt: number | null;
+  expiresAt: number | null;
+  hasKnockToken: boolean;
+  lockoutRemainingMs: number;
 }
 
 /** Note what is absent: the lock token. It authorises overwriting a bundle,
@@ -811,9 +830,17 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
   if (!res.ok || payload?.ok === false) {
     const status = typeof payload?.status === "number" ? payload.status : res.status;
     const body = payload?.body ?? null;
+    const code = typeof payload?.code === "string" ? payload.code : null;
+    if (code === "admin_gate_locked" && typeof window !== "undefined") {
+      try {
+        window.dispatchEvent(new CustomEvent("camoufox:admin-gate-locked"));
+      } catch {
+        // ignore
+      }
+    }
     const message =
       typeof payload?.message === "string" ? payload.message : describe(status, body);
-    throw new ApiError(status, message, body, typeof payload?.code === "string" ? payload.code : null);
+    throw new ApiError(status, message, body, code);
   }
   return payload.result as T;
 }
@@ -885,6 +912,30 @@ export const api = {
       signed_in: storedToken() !== null,
       native: false,
     });
+  },
+
+  adminGateStatus(verifyOnline = false): Promise<AdminGateStatus> {
+    return cmd<AdminGateStatus>("admin_gate_status", { verifyOnline });
+  },
+
+  adminGateLogin(username: string, password: string): Promise<{
+    ok: boolean;
+    unlocked: boolean;
+    username: string;
+    role: string;
+    serverUrl: string;
+    unlockedAt: number;
+    expiresAt: number;
+  }> {
+    return cmd("admin_gate_login", { username, password });
+  },
+
+  adminGateLock(): Promise<{ ok: boolean; unlocked: boolean }> {
+    return cmd("admin_gate_lock");
+  },
+
+  adminGateLogout(): Promise<{ ok: boolean; unlocked: boolean }> {
+    return cmd("admin_gate_logout");
   },
 
   setServer(url: string): Promise<Shell> {

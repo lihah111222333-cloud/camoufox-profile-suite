@@ -7,6 +7,7 @@ import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
+import * as cameraStore from '../../camera/inject/store.mjs';
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
@@ -13071,11 +13072,225 @@ const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
 
 const staleCloudProxyCookies = new Set();
 
+// ---- Admin Edition Startup Login Gate (Cloud RBAC, 24h HMAC-bound session) ----
+const ADMIN_GATE_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+const ADMIN_GATE_REVERIFY_INTERVAL_MS = 5 * 60 * 1000;
+const ADMIN_GATE_MAX_FAILURES = 5;
+const ADMIN_GATE_LOCKOUT_MS = 30_000;
+
+const ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS = new Set([
+    'shell_state',
+    'get_ui_prefs',
+    'admin_gate_status',
+    'admin_gate_login',
+    'admin_gate_lock',
+    'admin_gate_logout',
+    'cloud_knock',
+    'check_update',
+    'update_progress',
+    'telemetry_report'
+]);
+
+const adminGateRuntime = {
+    failedAttempts: 0,
+    lockoutUntil: 0,
+    lastReverifiedAt: 0,
+    reverifyInFlight: null
+};
+
+function isAdminGateEnabled() {
+    if (CLOUD_MODE || IS_CLIENT_EDITION) return false;
+    if (process.env.CAMOUFOX_ADMIN_GATE_ENFORCE === '1') return true;
+    if (process.env.NODE_ENV === 'test') return false;
+    return true;
+}
+
+function isAdminRole(role) {
+    const r = String(role || '').trim().toLowerCase();
+    return r === 'admin' || r === 'owner';
+}
+
+function resolveTrustedAdminGateCloudConfig(state) {
+    return normalizeCloudConfig(state?.cloudConfig || {});
+}
+
+function computeAdminGateSessionMac(apiKey, session) {
+    const secret = String(apiKey || '').trim();
+    if (!secret || !session || typeof session !== 'object') return '';
+    const cookieDigest = crypto
+        .createHash('sha256')
+        .update(String(session.cookie || ''))
+        .digest('hex');
+    const payload = [
+        'admin-gate:v1',
+        String(session.username || ''),
+        String(session.role || ''),
+        String(session.serverUrl || ''),
+        String(session.unlockedAt || 0),
+        String(session.expiresAt || 0),
+        cookieDigest
+    ].join('|');
+    return crypto.createHmac('sha256', secret).update(payload).digest('hex');
+}
+
+function timingSafeHexEqual(a, b) {
+    const sa = String(a || '').trim();
+    const sb = String(b || '').trim();
+    if (!sa || !sb || sa.length !== sb.length) return false;
+    try {
+        return crypto.timingSafeEqual(Buffer.from(sa, 'utf8'), Buffer.from(sb, 'utf8'));
+    } catch {
+        return false;
+    }
+}
+
+function clearAdminGateSession(state, { persist = true } = {}) {
+    const prev = state?.adminGateSession || null;
+    if (prev?.cookie && prev?.serverUrl) {
+        staleCloudProxyCookies.add(prev.cookie);
+        if (getCloudSyncSessionCookie(prev.serverUrl) === prev.cookie) {
+            setCloudSyncSessionCookie(prev.serverUrl, '');
+        }
+    }
+    if (state && 'adminGateSession' in state) {
+        state.adminGateSession = null;
+        if (persist) {
+            try { saveState(state); } catch {}
+        }
+    }
+    adminGateRuntime.lastReverifiedAt = 0;
+}
+
+function getValidAdminGateSession(state, { now = Date.now(), hydrateCookie = true } = {}) {
+    if (!state || typeof state !== 'object') return null;
+    const session = state.adminGateSession;
+    if (!session || typeof session !== 'object') return null;
+    const trustedCfg = resolveTrustedAdminGateCloudConfig(state);
+    const username = String(session.username || '').trim();
+    const role = String(session.role || '').trim().toLowerCase();
+    const serverUrl = String(session.serverUrl || '').trim().replace(/\/+$/, '');
+    const cookie = String(session.cookie || '').trim();
+    const unlockedAt = Number(session.unlockedAt);
+    const expiresAt = Number(session.expiresAt);
+    if (
+        !username ||
+        !isAdminRole(role) ||
+        !cookie ||
+        !serverUrl ||
+        (trustedCfg.serverUrl && serverUrl !== trustedCfg.serverUrl) ||
+        !Number.isFinite(unlockedAt) ||
+        !Number.isFinite(expiresAt) ||
+        now >= expiresAt ||
+        staleCloudProxyCookies.has(cookie)
+    ) {
+        clearAdminGateSession(state, { persist: true });
+        return null;
+    }
+    const expectedMac = computeAdminGateSessionMac(state.apiKey, session);
+    if (!timingSafeHexEqual(session.mac, expectedMac)) {
+        clearAdminGateSession(state, { persist: true });
+        return null;
+    }
+    if (hydrateCookie && !getCloudSyncSessionCookie(serverUrl)) {
+        setCloudSyncSessionCookie(serverUrl, cookie);
+    }
+    return {
+        username,
+        role,
+        serverUrl,
+        cookie,
+        unlockedAt,
+        expiresAt
+    };
+}
+
+function getAdminGateStatusSnapshot(state, { now = Date.now() } = {}) {
+    const required = isAdminGateEnabled();
+    const trustedCfg = resolveTrustedAdminGateCloudConfig(state);
+    const parsedKnock = decodeKnockToken(trustedCfg.knockToken);
+    const session = required ? getValidAdminGateSession(state, { now }) : null;
+    const lockoutRemainingMs = adminGateRuntime.lockoutUntil > now
+        ? Math.max(0, adminGateRuntime.lockoutUntil - now)
+        : 0;
+    return {
+        required,
+        unlocked: required ? Boolean(session) : true,
+        username: session?.username || null,
+        role: session?.role || null,
+        serverUrl: trustedCfg.serverUrl || null,
+        lastUsername: trustedCfg.lastUsername || session?.username || null,
+        unlockedAt: session?.unlockedAt || null,
+        expiresAt: session?.expiresAt || null,
+        hasKnockToken: Boolean(parsedKnock),
+        lockoutRemainingMs
+    };
+}
+
+async function reverifyAdminGateSessionOnline(state, { force = false } = {}) {
+    if (!isAdminGateEnabled()) return { checked: false, valid: true };
+    const session = getValidAdminGateSession(state);
+    if (!session) return { checked: false, valid: false };
+    const now = Date.now();
+    if (!force && now - adminGateRuntime.lastReverifiedAt < ADMIN_GATE_REVERIFY_INTERVAL_MS) {
+        return { checked: false, valid: true };
+    }
+    if (adminGateRuntime.reverifyInFlight) {
+        return adminGateRuntime.reverifyInFlight;
+    }
+    const trustedCfg = resolveTrustedAdminGateCloudConfig(state);
+    adminGateRuntime.reverifyInFlight = (async () => {
+        try {
+            const meRes = await requestCloudSyncGatewayJson(trustedCfg, {
+                path: '/api/auth/me',
+                method: 'GET',
+                cookie: session.cookie,
+                timeoutMs: 6_000
+            });
+            adminGateRuntime.lastReverifiedAt = Date.now();
+            if (meRes.status === 401 || meRes.status === 403) {
+                clearAdminGateSession(state, { persist: true });
+                return { checked: true, valid: false, revoked: true };
+            }
+            if (meRes.status === 200) {
+                const isAdminNow = Boolean(meRes.json?.isAdmin) && isAdminRole(meRes.json?.user?.role);
+                if (!isAdminNow) {
+                    clearAdminGateSession(state, { persist: true });
+                    return { checked: true, valid: false, revoked: true };
+                }
+                return { checked: true, valid: true };
+            }
+            return { checked: true, valid: true, status: meRes.status };
+        } catch {
+            // Transient offline/network error within valid 24h HMAC-signed window: keep unlocked
+            adminGateRuntime.lastReverifiedAt = Date.now();
+            return { checked: true, valid: true, offline: true };
+        } finally {
+            adminGateRuntime.reverifyInFlight = null;
+        }
+    })();
+    return adminGateRuntime.reverifyInFlight;
+}
+
+function resetAdminGateRateLimitForTests() {
+    adminGateRuntime.failedAttempts = 0;
+    adminGateRuntime.lockoutUntil = 0;
+    adminGateRuntime.lastReverifiedAt = 0;
+    adminGateRuntime.reverifyInFlight = null;
+}
+
 async function handleRpc(method, params = {}) {
     if (IS_CLIENT_EDITION && !CLIENT_EDITION_ALLOWED_RPC_METHODS.has(method)) {
         throw new RpcError(403, `客户端版本不支持管理员本地 RPC: ${method}`, 'client_edition_rpc_forbidden');
     }
     const state = loadState();
+    const adminGateRequired = isAdminGateEnabled();
+    const adminGateSession = adminGateRequired ? getValidAdminGateSession(state) : null;
+    if (adminGateRequired && !adminGateSession && !ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS.has(method)) {
+        throw new RpcError(401, '请先使用管理员账号登录解锁管理端。', 'admin_gate_locked');
+    }
+    if (adminGateRequired && adminGateSession && method === 'shell_state') {
+        void reverifyAdminGateSessionOnline(state).catch(() => {});
+    }
     if (!cachedCanonicalStateDir) cachedCanonicalStateDir = ensureStateDirectory();
     if (!cachedCanonicalProfilesDir) cachedCanonicalProfilesDir = getDefaultProfilesDirectory();
     const stateDir = cachedCanonicalStateDir;
@@ -13087,7 +13302,8 @@ async function handleRpc(method, params = {}) {
 
     switch (method) {
         // ---- Shell & status ------------------------------------------------
-        case 'shell_state':
+        case 'shell_state': {
+            const gateSnap = getAdminGateStatusSnapshot(state);
             return {
                 server_url: IS_CLIENT_EDITION ? (normalizeCloudConfig(state.cloudConfig || {}).serverUrl || null) : null,
                 machine_name: os.hostname(),
@@ -13108,8 +13324,197 @@ async function handleRpc(method, params = {}) {
                 org_key_ready: false,
                 last_email: null,
                 last_server: IS_CLIENT_EDITION ? (normalizeCloudConfig(state.cloudConfig || {}).serverUrl || null) : null,
-                awaiting_key: false
+                awaiting_key: false,
+                admin_gate_required: gateSnap.required,
+                admin_gate_unlocked: gateSnap.unlocked,
+                admin_gate_user: gateSnap.unlocked && gateSnap.username
+                    ? { username: gateSnap.username, role: gateSnap.role, expires_at: gateSnap.expiresAt }
+                    : null,
+                admin_gate_server_url: gateSnap.serverUrl,
+                admin_gate_last_username: gateSnap.lastUsername
             };
+        }
+
+        case 'admin_gate_status': {
+            if (params?.verifyOnline === true) {
+                await reverifyAdminGateSessionOnline(state, { force: true });
+            }
+            return getAdminGateStatusSnapshot(state);
+        }
+
+        case 'admin_gate_login': {
+            if (CLOUD_MODE || IS_CLIENT_EDITION) {
+                throw new RpcError(403, '仅桌面管理端支持管理员解锁登录。', 'admin_gate_unsupported');
+            }
+            const now = Date.now();
+            if (adminGateRuntime.lockoutUntil > now) {
+                const waitSec = Math.max(1, Math.ceil((adminGateRuntime.lockoutUntil - now) / 1000));
+                throw new RpcError(429, `密码错误次数过多，请 ${waitSec} 秒后重试。`, 'admin_gate_rate_limited');
+            }
+            const username = String(params?.username || '').trim();
+            const password = String(params?.password || '');
+            if (!username || !password) {
+                throw new RpcError(400, '请输入管理员账号和密码。', 'missing_credentials');
+            }
+            // Security: ALWAYS authenticate against the trusted pre-configured Cloud Gateway
+            // (bundled cloud-defaults.json or previously saved admin config), never an untrusted
+            // serverUrl supplied by an unauthenticated caller.
+            const cfg = resolveTrustedAdminGateCloudConfig(state);
+            if (!cfg.serverUrl) {
+                throw new RpcError(503, '未配置云端认证服务器地址，无法验证管理员身份。', 'admin_gate_server_unconfigured');
+            }
+            const parsedKnock = decodeKnockToken(cfg.knockToken);
+            const tryKnock = async () => {
+                if (!parsedKnock) return false;
+                try {
+                    await sendCloudKnockSequence({
+                        host: parsedKnock.host,
+                        ports: parsedKnock.ports,
+                        secret: parsedKnock.secret,
+                        delayMs: 90
+                    });
+                    cfg.lastKnockedAt = new Date().toISOString();
+                    await new Promise((r) => setTimeout(r, 180));
+                    return true;
+                } catch {
+                    return false;
+                }
+            };
+            // Proactively knock if a knock token exists and we haven't knocked in the last 3 minutes
+            const lastKnockTs = cfg.lastKnockedAt ? Date.parse(cfg.lastKnockedAt) : 0;
+            if (parsedKnock && (!Number.isFinite(lastKnockTs) || now - lastKnockTs > 180_000)) {
+                await tryKnock();
+            }
+            const doLoginRequest = () => requestCloudSyncGatewayJson(cfg, {
+                path: '/api/auth/login',
+                method: 'POST',
+                body: { username, password },
+                timeoutMs: 12_000
+            });
+            let loginRes;
+            try {
+                loginRes = await doLoginRequest();
+            } catch (firstErr) {
+                if (parsedKnock && await tryKnock()) {
+                    try {
+                        loginRes = await doLoginRequest();
+                    } catch (retryErr) {
+                        throw new RpcError(
+                            502,
+                            `无法连接云端认证服务器（${cfg.serverUrl}）：${retryErr?.message || retryErr}`,
+                            'admin_gate_network_error'
+                        );
+                    }
+                } else {
+                    throw new RpcError(
+                        502,
+                        `无法连接云端认证服务器（${cfg.serverUrl}）：${firstErr?.message || firstErr}`,
+                        'admin_gate_network_error'
+                    );
+                }
+            }
+            if (loginRes.status !== 200) {
+                adminGateRuntime.failedAttempts += 1;
+                if (adminGateRuntime.failedAttempts >= ADMIN_GATE_MAX_FAILURES) {
+                    adminGateRuntime.lockoutUntil = Date.now() + ADMIN_GATE_LOCKOUT_MS;
+                    adminGateRuntime.failedAttempts = 0;
+                }
+                const errMsg = loginRes.status === 401
+                    ? '管理员账号或密码错误。'
+                    : (loginRes.json?.error || `云端管理员登录失败 (HTTP ${loginRes.status})`);
+                throw new RpcError(loginRes.status || 401, errMsg, 'admin_gate_login_failed');
+            }
+            const cookiePair = extractCloudSessionCookieFromHeaders(loginRes.headers);
+            if (!cookiePair) {
+                throw new RpcError(502, '云端认证响应缺少有效会话 Cookie。', 'admin_gate_missing_cookie');
+            }
+            const meRes = await requestCloudSyncGatewayJson(cfg, {
+                path: '/api/auth/me',
+                method: 'GET',
+                cookie: cookiePair,
+                timeoutMs: 10_000
+            });
+            if (meRes.status !== 200 || !meRes.json?.user) {
+                throw new RpcError(
+                    meRes.status || 401,
+                    meRes.json?.error || '无法验证云端管理员角色。',
+                    'admin_gate_me_failed'
+                );
+            }
+            const resolvedRole = String(meRes.json.user.role || 'member').trim().toLowerCase();
+            const isAdmin = Boolean(meRes.json.isAdmin) && isAdminRole(resolvedRole);
+            if (!isAdmin) {
+                // Immediately revoke non-admin session on gateway & count as failed admin attempt
+                void requestCloudSyncGatewayJson(cfg, {
+                    path: '/api/auth/logout',
+                    method: 'POST',
+                    cookie: cookiePair,
+                    timeoutMs: 4_000
+                }).catch(() => {});
+                adminGateRuntime.failedAttempts += 1;
+                if (adminGateRuntime.failedAttempts >= ADMIN_GATE_MAX_FAILURES) {
+                    adminGateRuntime.lockoutUntil = Date.now() + ADMIN_GATE_LOCKOUT_MS;
+                    adminGateRuntime.failedAttempts = 0;
+                }
+                throw new RpcError(
+                    403,
+                    `该账号不是管理员（当前角色：${resolvedRole}），仅管理员可打开管理端。`,
+                    'admin_role_required'
+                );
+            }
+            const resolvedUsername = String(meRes.json.user.username || username).trim();
+            const unlockedAt = Date.now();
+            const expiresAt = unlockedAt + ADMIN_GATE_SESSION_TTL_MS;
+            const sessionRecord = {
+                username: resolvedUsername,
+                role: resolvedRole,
+                serverUrl: cfg.serverUrl,
+                cookie: cookiePair,
+                unlockedAt,
+                expiresAt
+            };
+            sessionRecord.mac = computeAdminGateSessionMac(state.apiKey, sessionRecord);
+            state.adminGateSession = sessionRecord;
+            cfg.lastUsername = resolvedUsername;
+            state.cloudConfig = cfg;
+            staleCloudProxyCookies.delete(cookiePair);
+            setCloudSyncSessionCookie(cfg.serverUrl, cookiePair);
+            if (_localCloudSync) {
+                try { _localCloudSync.notifyAuthCookieUpdated(cfg.serverUrl, cookiePair); } catch {}
+            }
+            saveState(state);
+            adminGateRuntime.failedAttempts = 0;
+            adminGateRuntime.lockoutUntil = 0;
+            adminGateRuntime.lastReverifiedAt = unlockedAt;
+            return {
+                ok: true,
+                unlocked: true,
+                username: resolvedUsername,
+                role: resolvedRole,
+                serverUrl: cfg.serverUrl,
+                unlockedAt,
+                expiresAt
+            };
+        }
+
+        case 'admin_gate_lock':
+        case 'admin_gate_logout': {
+            const existing = state.adminGateSession || null;
+            if (existing?.cookie && existing?.serverUrl) {
+                const cfg = resolveTrustedAdminGateCloudConfig(state);
+                void requestCloudSyncGatewayJson(cfg, {
+                    path: '/api/auth/logout',
+                    method: 'POST',
+                    cookie: existing.cookie,
+                    timeoutMs: 4_000
+                }).catch(() => {});
+            }
+            clearAdminGateSession(state, { persist: true });
+            return {
+                ok: true,
+                unlocked: false
+            };
+        }
 
         case 'check_update': {
             if (CLOUD_MODE) {
@@ -15452,16 +15857,19 @@ if res.returncode != 0:
         }
 
         case 'cloud_knock': {
-            const cfg = normalizeCloudConfig({
-                ...(state.cloudConfig || {}),
-                ...(params?.serverUrl ? { serverUrl: params.serverUrl } : {}),
-                ...(params?.knockToken !== undefined ? { knockToken: params.knockToken } : {}),
-                ...(params?.tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256: params.tlsFingerprintSha256 } : {})
-            });
+            const lockedByAdminGate = isAdminGateEnabled() && !getValidAdminGateSession(state);
+            const cfg = lockedByAdminGate
+                ? resolveTrustedAdminGateCloudConfig(state)
+                : normalizeCloudConfig({
+                    ...(state.cloudConfig || {}),
+                    ...(params?.serverUrl ? { serverUrl: params.serverUrl } : {}),
+                    ...(params?.knockToken !== undefined ? { knockToken: params.knockToken } : {}),
+                    ...(params?.tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256: params.tlsFingerprintSha256 } : {})
+                });
             const parsed = decodeKnockToken(cfg.knockToken);
-            const host = parsed?.host || String(params?.host || '').trim();
-            const ports = parsed?.ports || (Array.isArray(params?.ports) ? params.ports.map(Number) : []);
-            const secret = parsed?.secret || String(params?.secret || '').trim();
+            const host = parsed?.host || (!lockedByAdminGate ? String(params?.host || '').trim() : '');
+            const ports = parsed?.ports || (!lockedByAdminGate && Array.isArray(params?.ports) ? params.ports.map(Number) : []);
+            const secret = parsed?.secret || (!lockedByAdminGate ? String(params?.secret || '').trim() : '');
             if (!host || !secret || ports.length !== 3) {
                 throw new RpcError(400, '请先粘贴有效的敲门 Token（包含服务器地址、3 个敲门端口与密钥）。', 'cloud_knock_config_missing');
             }
@@ -16598,6 +17006,43 @@ const server = http.createServer(async (req, res) => {
     }
     const activePort = getBoundServerPort();
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
+    // ---- 摄像头接入：上传图片 / 远端帧源，按环境生效（loopback 已在上面校验） ----
+    if (reqUrl.pathname === '/api/camera/source') {
+        try {
+            const { loadStore, setProfileSource, clearProfileSource, setDefaultSource, summarize } = cameraStore;
+            if (req.method === 'GET') {
+                sendJson(res, 200, { ok: true, ...summarize(loadStore()) });
+                return;
+            }
+            if (req.method === 'POST') {
+                const body = await readJsonBody(req, 32 * 1024 * 1024);
+                const scope = body.scope === 'default' ? 'default' : 'profile';
+                if (scope === 'default') {
+                    const saved = setDefaultSource(body.off ? null : body.source);
+                    sendJson(res, 200, { ok: true, scope, source: saved ? { mode: saved.mode, size: `${saved.width}x${saved.height}` } : null });
+                    return;
+                }
+                if (body.off) {
+                    const existed = clearProfileSource(body.profile);
+                    sendJson(res, 200, { ok: true, profile: body.profile, removed: existed });
+                    return;
+                }
+                const saved = setProfileSource(body.profile, body.source);
+                sendJson(res, 200, {
+                    ok: true,
+                    profile: body.profile,
+                    source: { mode: saved.mode, size: `${saved.width}x${saved.height}`, fps: saved.fps, label: saved.label }
+                });
+                return;
+            }
+            sendJson(res, 405, { ok: false, message: 'GET / POST only' });
+            return;
+        } catch (error) {
+            sendJson(res, 400, { ok: false, message: error?.message || 'camera source failed', code: error?.code });
+            return;
+        }
+    }
+
 
     if (reqUrl.pathname === '/api/health' && req.method === 'GET') {
         // Avoid spawning a synchronous `sysctl` child process on the critical health-probe path
@@ -16634,6 +17079,15 @@ const server = http.createServer(async (req, res) => {
 
     if (!CLOUD_MODE && (reqUrl.pathname === '/cloud-proxy' || reqUrl.pathname.startsWith('/cloud-proxy/'))) {
         const state = loadState();
+        if (isAdminGateEnabled() && !getValidAdminGateSession(state)) {
+            sendJson(res, 401, {
+                ok: false,
+                status: 401,
+                code: 'admin_gate_locked',
+                error: '请先使用管理员账号登录解锁管理端。'
+            });
+            return;
+        }
         const cloudCfg = normalizeCloudConfig(state.cloudConfig || {});
         proxyCloudHttpRequest(req, res, {
             serverUrl: cloudCfg.serverUrl,
@@ -16660,6 +17114,15 @@ const server = http.createServer(async (req, res) => {
         }
         if (STUDIO_INTERNAL_TOKEN && !verifyInternalTokenHeader(req, STUDIO_INTERNAL_TOKEN)) {
             sendJson(res, 401, { ok: false, status: 401, error: 'Invalid or missing internal studio token.' });
+            return;
+        }
+        if (isAdminGateEnabled() && !getValidAdminGateSession(loadState())) {
+            sendJson(res, 401, {
+                ok: false,
+                status: 401,
+                code: 'admin_gate_locked',
+                error: '请先使用管理员账号登录解锁管理端。'
+            });
             return;
         }
         await handleApiV1(req, res, reqUrl.pathname);
@@ -16693,7 +17156,7 @@ const server = http.createServer(async (req, res) => {
             const status = typeof err?.status === 'number' ? err.status : 500;
             if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && err?.code !== 'update_in_progress') {
                 try {
-                    const telemetryParams = rpcMethod === 'cloud_sync_login'
+                    const telemetryParams = (rpcMethod === 'cloud_sync_login' || rpcMethod === 'admin_gate_login')
                         ? { username: rpcParams?.username || null, password: '[redacted]' }
                         : rpcMethod === 'import_profile_sync_bundle'
                             ? {
@@ -16749,6 +17212,11 @@ server.on('upgrade', (req, socket, head) => {
         const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
         if (reqUrl.pathname.startsWith('/cloud-proxy/')) {
             const state = loadState();
+            if (isAdminGateEnabled() && !getValidAdminGateSession(state)) {
+                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                socket.destroy();
+                return;
+            }
             const cloudCfg = normalizeCloudConfig(state.cloudConfig || {});
             proxyCloudWebSocketUpgrade(req, socket, head, {
                 serverUrl: cloudCfg.serverUrl,
@@ -17314,6 +17782,13 @@ export const __serverTestHooks = {
     googleTranslateBatch,
     translateProfileActivePage,
     handleRpc,
+    isAdminGateEnabled,
+    getValidAdminGateSession,
+    getAdminGateStatusSnapshot,
+    reverifyAdminGateSessionOnline,
+    clearAdminGateSession,
+    resetAdminGateRateLimitForTests,
+    ADMIN_GATE_SESSION_TTL_MS,
     loadState,
     saveState,
     flushPendingStateSync,

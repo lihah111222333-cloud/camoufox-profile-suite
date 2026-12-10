@@ -25,6 +25,7 @@ import { proxyActionKey, type ProxyAction } from "./proxyAction";
 const SuiteLabView = lazy(() => import("./components/donut/SuiteLabView").then((m) => ({ default: m.SuiteLabView })));
 const ApiCliView = lazy(() => import("./components/donut/ApiCliView").then((m) => ({ default: m.ApiCliView })));
 const CloudConsoleView = lazy(() => import("./components/donut/CloudConsoleView").then((m) => ({ default: m.CloudConsoleView })));
+const AdminGateLogin = lazy(() => import("./components/AdminGateLogin").then((m) => ({ default: m.AdminGateLogin })));
 const Login = lazy(() => import("./components/Login").then((m) => ({ default: m.Login })));
 const ProfileDialog = lazy(() => import("./components/ProfileDialog").then((m) => ({ default: m.ProfileDialog })));
 const BulkProfiles = lazy(() => import("./components/BulkProfiles").then((m) => ({ default: m.BulkProfiles })));
@@ -487,6 +488,7 @@ export function App() {
 
   const local = shell?.mode === "local";
   const isClientEdition = shell?.edition === "client";
+  const adminGateLocked = Boolean(shell?.admin_gate_required && !shell?.admin_gate_unlocked);
   const inUserWorkspace = isClientEdition || workspaceMode === "user";
   // Where a NEW profile is made: the open project's world, else the shell's.
   // With no project open on a connected shell the dialogs ask instead.
@@ -497,7 +499,36 @@ export function App() {
   const importsHere = local || !active || active.origin === "local";
   // Local mode has nobody to sign in as. Team mode does, and until it happens
   // there is nothing to show.
-  const ready = shell !== null && !inUserWorkspace && (local || shell.signed_in);
+  const ready = shell !== null && !adminGateLocked && !inUserWorkspace && (local || shell.signed_in);
+
+  useEffect(() => {
+    const onLocked = () => {
+      setProfiles([]);
+      setProjects([]);
+      setProxyList([]);
+      setActive(null);
+      setPaletteOpen(false);
+      setSettingsOpen(false);
+      void api.shell().then(setShell, () => {});
+    };
+    window.addEventListener("camoufox:admin-gate-locked", onLocked);
+    return () => window.removeEventListener("camoufox:admin-gate-locked", onLocked);
+  }, []);
+
+  const lockAdminGate = useCallback(async () => {
+    try {
+      await api.adminGateLogout();
+    } catch {
+      // ignore network logout failure; local session is still cleared
+    }
+    setProfiles([]);
+    setProjects([]);
+    setProxyList([]);
+    setActive(null);
+    setPaletteOpen(false);
+    setSettingsOpen(false);
+    void api.shell().then(setShell, () => {});
+  }, []);
 
   const load = useCallback(async () => {
     setError(null);
@@ -626,6 +657,22 @@ export function App() {
   }
 
   if (!shell) return <div className="splash">Fury</div>;
+
+  if (adminGateLocked) {
+    return (
+      <Suspense fallback={<div className="splash">Camoufox Studio</div>}>
+        <AdminGateLogin
+          version={shell.version}
+          serverUrl={shell.admin_gate_server_url}
+          lastUsername={shell.admin_gate_last_username}
+          onUnlocked={async () => {
+            const nextShell = await api.shell();
+            setShell(nextShell);
+          }}
+        />
+      </Suspense>
+    );
+  }
 
   if (signingUp) {
     return (
@@ -1158,6 +1205,7 @@ export function App() {
         onNewProfile={() => setEditing(null)}
         onSettings={() => { setSettingsTab("general"); setSettingsOpen(true); }}
         onSupport={() => { setSettingsTab("about"); setSettingsOpen(true); }}
+        onAdminLock={shell.admin_gate_required ? (() => void lockAdminGate()) : undefined}
         onRenameProject={async (p) => {
           const name = await ask({
             title: t("proj.rename"),

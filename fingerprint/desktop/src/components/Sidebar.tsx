@@ -116,6 +116,7 @@ export function Sidebar({
   view,
   onView,
   onSettings,
+  onAdminLock,
 }: {
   projects: Project[];
   active: Project | null;
@@ -132,6 +133,7 @@ export function Sidebar({
   onNewProfile: () => void;
   onSettings: () => void;
   onSupport: () => void;
+  onAdminLock?: () => void;
 }) {
   const { t, resolved } = useI18n();
   const [theme, setTheme] = useTheme();
@@ -296,6 +298,12 @@ export function Sidebar({
 
       <div className="foot studio-foot">
         {me && <div className="who ellipsis">{me.email}</div>}
+        {shell.admin_gate_required && shell.admin_gate_unlocked && shell.admin_gate_user && (
+          <div className="who ellipsis" title={`${shell.admin_gate_user.role}: ${shell.admin_gate_user.username}`}>
+            {isZh ? "管理员：" : "Admin: "}
+            {shell.admin_gate_user.username}
+          </div>
+        )}
         <div className="studio-status-line" title={shell.server_url ?? "http://127.0.0.1:5274"}>
           <span className="studio-live-dot" aria-hidden="true" />
           <span className="muted small ellipsis">
@@ -306,6 +314,19 @@ export function Sidebar({
           <div className="muted small ellipsis mono" title={shell.machine_name}>
             {shell.machine_name}
           </div>
+          {onAdminLock && shell.admin_gate_unlocked && (
+            <button
+              className="iconBtn"
+              onClick={onAdminLock}
+              title={isZh ? "锁定并退出管理员会话" : "Lock & sign out admin"}
+              aria-label={isZh ? "锁定并退出管理员会话" : "Lock & sign out admin"}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="4" y="11" width="16" height="10" rx="2" />
+                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+              </svg>
+            </button>
+          )}
           <button
             className="iconBtn"
             onClick={toggleTheme}
