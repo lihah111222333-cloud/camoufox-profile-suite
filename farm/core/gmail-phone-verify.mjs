@@ -253,7 +253,13 @@ export async function waitUntilPathLeaves(page, pattern, { timeoutMs = 300000, s
  *  - 所以这里固定走扫码路。
  *  - 判定成功不靠短信 delivered，只看页面是否离开 upleveling（实测 sent 也能推进）。
  */
-export async function passUplevelingGate(page, { signal, log = () => {} } = {}) {
+export async function passUplevelingGate(page, { signal, log = () => {}, mode = null } = {}) {
+    // mode='qr'：把二维码亮出来等手机扫（2026-12-09 实测 iOS 26 + YouTube 可免短信过闸）
+    // mode='sms'：老路，驱动云手机取号发短信
+    // 默认读 VERIFY_MODE / QR_VERIFY_MODE 环境变量，没设则走 sms（保持旧行为不变）
+    const envMode = String(process.env.QR_VERIFY_MODE || process.env.VERIFY_MODE || '').toLowerCase();
+    const useQr = (mode || envMode) === 'qr';
+
     const QR_SELECTOR = 'div[role=button], button, li, a';
     const qrOpt = page.locator(QR_SELECTOR).filter({ hasText: /Scan QR code/i }).first();
     if (!(await qrOpt.count().catch(() => 0))) throw new Error('upleveling: 找不到 Scan QR code 选项');
@@ -265,6 +271,21 @@ export async function passUplevelingGate(page, { signal, log = () => {} } = {}) 
     log('upleveling: 当前 ' + before);
 
     signal?.throwIfAborted();
+
+    if (useQr) {
+        const QR = await import('./qr-verify.mjs');
+        const url = await QR.waitForQr(page, { log });
+        if (url) {
+            log('upleveling: 二维码 ' + url.slice(0, 90));
+        }
+        const landing = await QR.waitForPhoneScan(page, {
+            log, signal,
+            blockedRe: /uplevelingstep|challenge\/iap|termsofservice/,
+            shotPath: '/tmp/uplevel_qr.png',
+        });
+        return { ok: Boolean(landing), mode: 'qr', qr: url, landing };
+    }
+
     const url = await decodeCrossflowUrl(page, { log });
     if (!url) throw new Error('upleveling: 解不出二维码');
 
