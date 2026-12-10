@@ -202,12 +202,37 @@ export function App() {
     setInstalling({ stage: "checking", received: 0, total: null, error: null });
     startUpdatePolling();
     try {
-      const res = await api.installUpdate() as unknown as { restarting?: boolean } | undefined;
+      const res = await api.installUpdate() as unknown as {
+        ok?: boolean;
+        restarting?: boolean;
+        upToDate?: boolean;
+        version?: string;
+        message?: string;
+      } | undefined;
       if (!res?.restarting) {
         const latestProg = await api.updateProgress().catch(() => null);
         if (!latestProg || !isActiveUpdateStage(latestProg.stage)) {
           stopUpdatePolling();
           setInstalling(null);
+          if (res?.upToDate) {
+            setNotice({
+              text: res.message || (isZh ? `当前已是最新版本` : "Already up to date."),
+              forProfile: null,
+            });
+            void api.checkUpdate().then(setUpdate, () => {});
+            void api.shell().then(setShell, () => {});
+          } else if (res?.ok) {
+            setNotice({
+              text:
+                res.message ||
+                (isZh
+                  ? `更新包 v${res.version || update.latest || ""} 已安装完成，请重启应用生效。`
+                  : `Update v${res.version || update.latest || ""} installed. Please restart the app.`),
+              forProfile: null,
+            });
+            void api.checkUpdate().then(setUpdate, () => {});
+            void api.shell().then(setShell, () => {});
+          }
         }
       }
     } catch (e: any) {
@@ -222,9 +247,9 @@ export function App() {
         // A release without a signed build: the link, as before 0.3.0.
         void api.openUrl(update.download ?? update.url ?? "");
       } else if (code === "profiles_open") {
-        setInstallError(t("app.updateCloseProfiles"));
+        setInstallError(e?.message || t("app.updateCloseProfiles"));
       } else {
-        setInstallError(t("app.updateFailed", { message: e?.message ?? String(e) }));
+        setInstallError(e?.message || t("app.updateFailed", { message: String(e) }));
       }
       setInstalling(null);
     }
@@ -1748,17 +1773,23 @@ export function App() {
           <div className="notice" role="status">
             <div style={{ flex: 1 }}>
               <strong>{t("app.updateAvailable", { version: (update.latest ?? "").replace(/^v/, ""), current: update.current })}</strong>
-              <div className="muted" style={{ marginTop: "var(--s-1)" }}>
-                {installing
-                  ? installing.stage === "downloading" && installing.message && installing.message.includes("断点续传")
-                    ? installing.message
-                    : installing.stage === "downloading" && installing.total
-                      ? t("app.updateStage.downloading", {
-                          percent: Math.min(100, Math.round((installing.received / installing.total) * 100)),
-                        })
-                      : installing.message || t(`app.updateStage.${installing.stage === "downloading" ? "downloadingNoSize" : installing.stage}`)
-                  : installError ?? t("app.updateHow")}
-              </div>
+              {installError ? (
+                <div className="error" role="alert" style={{ marginTop: "var(--s-1)", fontSize: 12.5 }}>
+                  {installError}
+                </div>
+              ) : (
+                <div className="muted" style={{ marginTop: "var(--s-1)" }}>
+                  {installing
+                    ? installing.stage === "downloading" && installing.message && installing.message.includes("断点续传")
+                      ? installing.message
+                      : installing.stage === "downloading" && installing.total
+                        ? t("app.updateStage.downloading", {
+                            percent: Math.min(100, Math.round((installing.received / installing.total) * 100)),
+                          })
+                        : installing.message || t(`app.updateStage.${installing.stage === "downloading" ? "downloadingNoSize" : installing.stage}`)
+                    : update.notes || t("app.updateHow")}
+                </div>
+              )}
             </div>
             {update.url && (
               <button className="ghost" onClick={() => void api.openUrl(update.url!)}>
@@ -1771,7 +1802,15 @@ export function App() {
               </button>
             )}
             <button className="primary" disabled={!!installing} onClick={() => void installUpdate()}>
-              {t("app.updateInstall")}
+              {installing
+                ? installing.stage === "downloading" && installing.total
+                  ? `${Math.min(100, Math.round((installing.received / installing.total) * 100))}%`
+                  : installing.stage === "installing"
+                    ? (isZh ? "安装中…" : "Installing…")
+                    : installing.stage === "restarting"
+                      ? (isZh ? "重启中…" : "Restarting…")
+                      : (isZh ? "更新中…" : "Updating…")
+                : t("app.updateInstall")}
             </button>
             <button
               className="ghost"

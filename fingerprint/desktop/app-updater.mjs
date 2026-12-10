@@ -33,7 +33,7 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const ALLOWED_PATCH_PREFIXES = ['desktop/', 'src/', 'shared/'];
+const ALLOWED_PATCH_PREFIXES = ['desktop/', 'src/', 'shared/', 'camera/inject/'];
 const PROTECTED_PATCH_PATHS = new Set([
     'desktop/cloud-defaults.json',
     '.env'
@@ -117,10 +117,11 @@ function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method =
         }
     };
     if (isHttps) {
-        opts.rejectUnauthorized = !pinnedFp;
-        if (pinnedFp) {
-            opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp);
-        }
+        opts.rejectUnauthorized = false;
+        // Always route HTTPS through createPinnedHttpsAgent: when pinnedFp is set it enforces
+        // strict SHA-256 certificate pinning; when empty (e.g. custom self-signed gateway such as
+        // vpn1 without an explicit pin) it still allows self-signed cloud gateway certs cleanly.
+        opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp);
     }
     return { opts, transport: isHttps ? https : http };
 }
@@ -728,7 +729,9 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
         if (PROTECTED_PATCH_PATHS.has(p) || path.posix.basename(p).startsWith('.env')) {
             continue;
         }
-        const allowed = ALLOWED_PATCH_PREFIXES.some((prefix) => p === prefix.slice(0, -1) || p.startsWith(prefix));
+        const allowed = ALLOWED_PATCH_PREFIXES.some(
+            (prefix) => p === prefix.slice(0, -1) || p.startsWith(prefix) || (isDir && prefix.startsWith(`${p}/`))
+        );
         if (!allowed) {
             throw new Error(`安全拒绝：补丁包含非白名单路径 ${p}`);
         }
