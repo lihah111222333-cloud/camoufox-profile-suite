@@ -7,7 +7,18 @@ import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
-import * as cameraStore from '../../camera/inject/store.mjs';
+// 摄像头模块在三种布局下位置不同：仓库 <root>/camera、云端 /opt/camera、App 包 Resources/resources/camera。
+// 逐个候选尝试，全部失败时降级为 null（路由返回 503，不影响服务启动）。
+const cameraStore = await (async () => {
+    for (const spec of ['../../camera/inject/store.mjs', '../camera/inject/store.mjs', './camera/inject/store.mjs']) {
+        try {
+            return await import(new URL(spec, import.meta.url).href);
+        } catch {
+            /* 尝试下一个候选路径 */
+        }
+    }
+    return null;
+})();
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
@@ -13081,14 +13092,27 @@ const ADMIN_GATE_LOCKOUT_MS = 30_000;
 const ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS = new Set([
     'shell_state',
     'get_ui_prefs',
+    'set_ui_prefs',
     'admin_gate_status',
     'admin_gate_login',
     'admin_gate_lock',
     'admin_gate_logout',
+    'cloud_get_config',
+    'cloud_probe',
     'cloud_knock',
+    'cloud_local_status',
+    'cloud_local_set_prefs',
+    'cloud_local_launch',
+    'cloud_local_stop',
+    'cloud_local_sync_now',
+    'cloud_local_retry_pending',
+    'cloud_local_release_lease',
     'check_update',
+    'install_update',
     'update_progress',
-    'telemetry_report'
+    'telemetry_report',
+    'translate_profile_page',
+    'profile.verifyAccount'
 ]);
 
 const adminGateRuntime = {
@@ -13443,7 +13467,37 @@ async function handleRpc(method, params = {}) {
             }
             const resolvedRole = String(meRes.json.user.role || 'member').trim().toLowerCase();
             const isAdmin = Boolean(meRes.json.isAdmin) && isAdminRole(resolvedRole);
+            const allowUserMode = params?.allowUserMode === true;
+            const resolvedUsername = String(meRes.json.user.username || username).trim();
             if (!isAdmin) {
+                if (allowUserMode) {
+                    // Valid non-admin cloud account: keep Admin Gate strictly locked,
+                    // store cloud session cookie for User Mode (Cloud Console + local sync),
+                    // and instruct the UI to open User Workspace directly.
+                    clearAdminGateSession(state, { persist: false });
+                    cfg.lastUsername = resolvedUsername;
+                    state.cloudConfig = cfg;
+                    staleCloudProxyCookies.delete(cookiePair);
+                    setCloudSyncSessionCookie(cfg.serverUrl, cookiePair);
+                    if (_localCloudSync) {
+                        try { _localCloudSync.notifyAuthCookieUpdated(cfg.serverUrl, cookiePair); } catch {}
+                    }
+                    saveState(state);
+                    adminGateRuntime.failedAttempts = 0;
+                    adminGateRuntime.lockoutUntil = 0;
+                    return {
+                        ok: true,
+                        unlocked: false,
+                        userSessionActive: true,
+                        workspaceMode: 'user',
+                        username: resolvedUsername,
+                        role: resolvedRole,
+                        serverUrl: cfg.serverUrl,
+                        unlockedAt: null,
+                        expiresAt: null,
+                        _setCloudCookie: cookiePair
+                    };
+                }
                 // Immediately revoke non-admin session on gateway & count as failed admin attempt
                 void requestCloudSyncGatewayJson(cfg, {
                     path: '/api/auth/logout',
@@ -13462,7 +13516,6 @@ async function handleRpc(method, params = {}) {
                     'admin_role_required'
                 );
             }
-            const resolvedUsername = String(meRes.json.user.username || username).trim();
             const unlockedAt = Date.now();
             const expiresAt = unlockedAt + ADMIN_GATE_SESSION_TTL_MS;
             const sessionRecord = {
@@ -13489,11 +13542,14 @@ async function handleRpc(method, params = {}) {
             return {
                 ok: true,
                 unlocked: true,
+                userSessionActive: true,
+                workspaceMode: 'admin',
                 username: resolvedUsername,
                 role: resolvedRole,
                 serverUrl: cfg.serverUrl,
                 unlockedAt,
-                expiresAt
+                expiresAt,
+                _setCloudCookie: cookiePair
             };
         }
 
@@ -13512,7 +13568,8 @@ async function handleRpc(method, params = {}) {
             clearAdminGateSession(state, { persist: true });
             return {
                 ok: true,
-                unlocked: false
+                unlocked: false,
+                _clearCloudCookie: true
             };
         }
 
@@ -17008,6 +17065,10 @@ const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
     // ---- 摄像头接入：上传图片 / 远端帧源，按环境生效（loopback 已在上面校验） ----
     if (reqUrl.pathname === '/api/camera/source') {
+        if (!cameraStore) {
+            sendJson(res, 503, { ok: false, message: 'camera module unavailable in this deployment' });
+            return;
+        }
         try {
             const { loadStore, setProfileSource, clearProfileSource, setDefaultSource, summarize } = cameraStore;
             if (req.method === 'GET') {
@@ -17078,16 +17139,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (!CLOUD_MODE && (reqUrl.pathname === '/cloud-proxy' || reqUrl.pathname.startsWith('/cloud-proxy/'))) {
+        // /cloud-proxy/* only proxies to the trusted configured Cloud Gateway with pinned TLS SHA-256,
+        // and the Cloud Gateway itself enforces full user/admin RBAC on every request — so both
+        // User Mode (non-admin accounts) and Admin Mode can authenticate through it.
         const state = loadState();
-        if (isAdminGateEnabled() && !getValidAdminGateSession(state)) {
-            sendJson(res, 401, {
-                ok: false,
-                status: 401,
-                code: 'admin_gate_locked',
-                error: '请先使用管理员账号登录解锁管理端。'
-            });
-            return;
-        }
         const cloudCfg = normalizeCloudConfig(state.cloudConfig || {});
         proxyCloudHttpRequest(req, res, {
             serverUrl: cloudCfg.serverUrl,
@@ -17151,7 +17206,30 @@ const server = http.createServer(async (req, res) => {
                 throw new RpcError(400, 'Missing RPC method name.');
             }
             const result = await handleRpc(method, rpcParams);
-            sendJson(res, 200, { ok: true, result });
+            const extraHeaders = {};
+            let cleanResult = result;
+            if (result && typeof result === 'object' && ('_setCloudCookie' in result || '_clearCloudCookie' in result)) {
+                const { _setCloudCookie, _clearCloudCookie, ...rest } = result;
+                cleanResult = rest;
+                if (typeof _setCloudCookie === 'string' && _setCloudCookie.includes('=')) {
+                    const sanitizedCookie = _setCloudCookie.split(';')[0].trim();
+                    if (sanitizedCookie) {
+                        extraHeaders['Set-Cookie'] = `${sanitizedCookie}; Path=/; HttpOnly; SameSite=Lax`;
+                    }
+                } else if (_clearCloudCookie) {
+                    extraHeaders['Set-Cookie'] = 'cfx_cloud_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
+                }
+            }
+            if (Object.keys(extraHeaders).length > 0) {
+                res.writeHead(200, {
+                    'Content-Type': 'application/json; charset=utf-8',
+                    'Cache-Control': 'no-store',
+                    ...extraHeaders
+                });
+                res.end(JSON.stringify({ ok: true, result: cleanResult }));
+            } else {
+                sendJson(res, 200, { ok: true, result: cleanResult });
+            }
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
             if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && err?.code !== 'update_in_progress') {

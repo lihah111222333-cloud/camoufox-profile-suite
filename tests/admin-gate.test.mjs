@@ -280,3 +280,34 @@ test('Admin Gate: online re-verification immediately locks if role is downgraded
         (err) => err?.status === 401 && err?.code === 'admin_gate_locked'
     );
 });
+
+test('Admin Gate: dual-role login (allowUserMode=true) routes non-admin member to User Mode while keeping Admin RPCs locked', async () => {
+    H.resetAdminGateRateLimitForTests();
+    const res = await H.handleRpc('admin_gate_login', {
+        username: 'subuser',
+        password: 'MemberSecret#2026',
+        allowUserMode: true
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.unlocked, false);
+    assert.equal(res.userSessionActive, true);
+    assert.equal(res.workspaceMode, 'user');
+    assert.equal(res.username, 'subuser');
+    assert.equal(res.role, 'member');
+    assert.ok(typeof res._setCloudCookie === 'string' && res._setCloudCookie.startsWith('cfx_cloud_token='));
+
+    // Admin Gate MUST remain strictly locked for local Admin RPCs
+    const status = await H.handleRpc('admin_gate_status', {});
+    assert.equal(status.unlocked, false);
+    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config']) {
+        await assert.rejects(
+            () => H.handleRpc(method, {}),
+            (err) => err?.status === 401 && err?.code === 'admin_gate_locked',
+            `Expected ${method} to remain blocked after non-admin user login`
+        );
+    }
+
+    // User-mode Cloud Console read RPCs work while Admin Gate is locked
+    const cloudCfg = await H.handleRpc('cloud_get_config', {});
+    assert.equal(cloudCfg.serverUrl, gwUrl);
+});

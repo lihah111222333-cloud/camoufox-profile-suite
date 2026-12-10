@@ -139,6 +139,7 @@ export function Sidebar({
   const [theme, setTheme] = useTheme();
   const isZh = resolved === "zh";
   const local = shell.mode === "local";
+  const shortVersion = shell.version ? `v${shell.version.split(" ")[0].replace(/^v/i, "")}` : "HTTP";
   const [menu, setMenu] = useState<string | null>(null);
 
   const labelFor = (v: View) =>
@@ -167,7 +168,9 @@ export function Sidebar({
             <span className="studio-brand-sub">Studio</span>
           </div>
         </div>
-        <span className="donut-brand-tag">HTTP</span>
+        <span className="donut-brand-tag mono" title={shell.version || shortVersion}>
+          {shortVersion}
+        </span>
       </div>
 
       <button className="primary newProfile" onClick={onNewProfile}>
@@ -304,10 +307,12 @@ export function Sidebar({
             {shell.admin_gate_user.username}
           </div>
         )}
-        <div className="studio-status-line" title={shell.server_url ?? "http://127.0.0.1:5274"}>
+        <div className="studio-status-line" title={shell.version || shell.server_url || "http://127.0.0.1:5274"}>
           <span className="studio-live-dot" aria-hidden="true" />
           <span className="muted small ellipsis">
-            {local ? (isZh ? "本地回环服务在线" : "Local HTTP Online") : shell.server_url}
+            {local
+              ? (isZh ? `本地服务在线 · ${shortVersion}` : `Local Online · ${shortVersion}`)
+              : `${shell.server_url} · ${shortVersion}`}
           </span>
         </div>
         <div className="footRow">

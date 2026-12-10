@@ -2507,15 +2507,22 @@ button.partnerBuy svg {
   margin-bottom: var(--s-4);
 }
 
-@media (max-width: 1040px) {
+@media (max-width: 1220px) {
   .donut-kpi-strip {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .donut-kpi-strip {
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
 .donut-kpi-card {
   display: flex;
   flex-direction: column;
+  justify-content: space-between;
   gap: 6px;
   padding: 11px 14px;
   border-radius: 10px;
@@ -2524,6 +2531,8 @@ button.partnerBuy svg {
   text-align: left;
   cursor: pointer;
   min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
   transition: background 140ms ease, border-color 140ms ease;
 }
 
@@ -2536,6 +2545,10 @@ button.partnerBuy svg {
   font-size: 11px;
   color: var(--text-dim);
   font-weight: 500;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .donut-kpi-value {
@@ -2546,35 +2559,58 @@ button.partnerBuy svg {
   font-weight: 650;
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.donut-kpi-num {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .donut-kpi-sub {
   font-size: 11.5px;
   color: var(--text-faint);
+  display: block;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .donut-kpi-spark-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  overflow: hidden;
 }
 
 .donut-kpi-spark-box {
-  width: 96px;
+  width: 76px;
+  max-width: 45%;
   flex-shrink: 0;
+  overflow: hidden;
 }
 
 .donut-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 2px 8px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 550;
   line-height: 1.4;
   white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .donut-dot {
@@ -3092,6 +3128,8 @@ button.primary.newProfile {
 
 .head {
   align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
   margin-bottom: 18px;
 }
 
@@ -3099,6 +3137,81 @@ button.primary.newProfile {
   font-size: 21px;
   font-weight: 680;
   letter-spacing: -0.02em;
+}
+
+.studio-head-actions {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.studio-version-pill {
+  display: inline-flex;
+  align-items: center;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 4px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--line-strong);
+  background: var(--raised);
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.studio-update-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 550;
+  padding: 4px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line-strong);
+  background: var(--raised);
+  color: var(--text);
+  white-space: nowrap;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
+}
+
+.studio-update-btn:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--accent);
+}
+
+.studio-update-btn.has-update {
+  border-color: rgba(34, 197, 94, 0.45);
+  background: rgba(34, 197, 94, 0.14);
+  color: #4ade80;
+}
+
+.studio-update-feedback {
+  font-size: 11.5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.studio-update-feedback.ok {
+  background: rgba(34, 197, 94, 0.14);
+  color: #4ade80;
+  border: 1px solid rgba(34, 197, 94, 0.3);
+}
+
+.studio-update-feedback.info {
+  background: rgba(59, 130, 246, 0.14);
+  color: #93c5fd;
+  border: 1px solid rgba(59, 130, 246, 0.32);
+}
+
+.studio-update-feedback.err {
+  background: rgba(239, 68, 68, 0.14);
+  color: #f87171;
+  border: 1px solid rgba(239, 68, 68, 0.32);
 }
 
 /* Polished KPI Cards */

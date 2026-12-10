@@ -918,16 +918,26 @@ export const api = {
     return cmd<AdminGateStatus>("admin_gate_status", { verifyOnline });
   },
 
-  adminGateLogin(username: string, password: string): Promise<{
+  adminGateLogin(
+    username: string,
+    password: string,
+    opts?: { allowUserMode?: boolean },
+  ): Promise<{
     ok: boolean;
     unlocked: boolean;
+    userSessionActive?: boolean;
+    workspaceMode?: "admin" | "user";
     username: string;
     role: string;
     serverUrl: string;
-    unlockedAt: number;
-    expiresAt: number;
+    unlockedAt: number | null;
+    expiresAt: number | null;
   }> {
-    return cmd("admin_gate_login", { username, password });
+    return cmd("admin_gate_login", {
+      username,
+      password,
+      ...(opts?.allowUserMode ? { allowUserMode: true } : {}),
+    });
   },
 
   adminGateLock(): Promise<{ ok: boolean; unlocked: boolean }> {

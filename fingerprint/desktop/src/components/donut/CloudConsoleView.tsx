@@ -10,14 +10,17 @@ import { CloudSyncModal } from "./CloudSyncModal";
 export function CloudConsoleView({
   isZh,
   fullScreen = false,
+  version,
   workspaceMode,
   onSwitchWorkspaceMode,
 }: {
   isZh: boolean;
   fullScreen?: boolean;
+  version?: string;
   workspaceMode?: "admin" | "user";
   onSwitchWorkspaceMode?: (mode: "admin" | "user") => void;
 }) {
+  const shortVersion = version ? `v${version.split(" ")[0].replace(/^v/i, "")}` : "";
   const [cfg, setCfg] = useState<CloudGatewayConfig | null>(null);
   const [serverUrl, setServerUrl] = useState("https://156.240.236.16:8443");
   const [knockToken, setKnockToken] = useState("");
@@ -386,6 +389,23 @@ export function CloudConsoleView({
       >
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+            {shortVersion && (
+              <span
+                className="mono"
+                title={version}
+                style={{
+                  fontSize: 11,
+                  fontWeight: 600,
+                  padding: "3px 8px",
+                  borderRadius: 999,
+                  background: "var(--raised)",
+                  border: "1px solid var(--line-strong)",
+                  color: "var(--text-dim)",
+                }}
+              >
+                Studio {shortVersion}
+              </span>
+            )}
             <span
               style={{
                 display: "inline-flex",

@@ -23,6 +23,7 @@ const SYNC_DIRS = [
     { dir: 'src/utils', extRe: /\.js$/i }
 ];
 const SYNC_EXTRA_FILES = [
+    'desktop/package.json',
     'desktop/browser-hud.py',
     'desktop/scripts/package-extensions.mjs',
     'scripts/query-traffic-attribution.js'
@@ -156,7 +157,12 @@ const distCopiedCount = syncTreeRecursive(
     path.join(APP_SUITE_ROOT, 'desktop', 'dist'),
     'desktop/dist'
 );
-const runtimeAssetCopiedCount = netdCopiedCount + extCopiedCount;
+const cameraInjectCopiedCount = syncTreeRecursive(
+    path.join(REPO_ROOT, 'camera', 'inject'),
+    path.join(APP_SUITE_ROOT, '..', 'camera', 'inject'),
+    'camera/inject'
+);
+const runtimeAssetCopiedCount = netdCopiedCount + extCopiedCount + cameraInjectCopiedCount;
 const assetCopiedCount = runtimeAssetCopiedCount + distCopiedCount;
 
 // 3. Sync extensions directly into existing browser profile caches ONLY where enabled in desktop-state.json

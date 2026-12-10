@@ -135,6 +135,9 @@ export function App() {
   // An in-app install under way (src-tauri/update.rs), and why one stopped.
   const [installing, setInstalling] = useState<UpdateProgress | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
+  const [manualCheckingUpdate, setManualCheckingUpdate] = useState(false);
+  const [updateCheckFeedback, setUpdateCheckFeedback] = useState<{ kind: "ok" | "info" | "err"; text: string } | null>(null);
+  const updateFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const updatePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const isActiveUpdateStage = (stage?: string | null) =>
     stage === "checking" || stage === "stopping" || stage === "downloading" || stage === "installing" || stage === "restarting";
@@ -286,6 +289,14 @@ export function App() {
     const every = setInterval(check, 6 * 60 * 60 * 1000);
     return () => clearInterval(every);
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (updateFeedbackTimerRef.current) {
+        clearTimeout(updateFeedbackTimerRef.current);
+      }
+    };
+  }, []);
   const [editing, setEditing] = useState<Profile | null | undefined>(undefined);
   // The tab the profile dialog opens on; set only by the no-proxy refusal.
   const [editTab, setEditTab] = useState<"Proxy" | undefined>(undefined);
@@ -434,6 +445,54 @@ export function App() {
   const { t, say, resolved } = useI18n();
   const isZh = resolved === "zh";
   const { ask, dialog: askDialog } = useAsk();
+
+  const handleManualCheckUpdate = useCallback(async () => {
+    if (manualCheckingUpdate) return;
+    setManualCheckingUpdate(true);
+    setUpdateCheckFeedback(null);
+    if (updateFeedbackTimerRef.current) {
+      clearTimeout(updateFeedbackTimerRef.current);
+      updateFeedbackTimerRef.current = null;
+    }
+    try {
+      const res = await api.checkUpdate();
+      setUpdate(res);
+      if (res.status === "available" && res.latest) {
+        try {
+          localStorage.removeItem("fury.update.dismissed");
+        } catch {
+          // ignore
+        }
+        setDismissedUpdate(null);
+        void api.setUiPrefs({ update_dismissed: null }).catch(() => {});
+        const latestClean = res.latest.replace(/^v/i, "");
+        setUpdateCheckFeedback({
+          kind: "info",
+          text: isZh ? `发现新版本 v${latestClean}` : `Update v${latestClean} available`,
+        });
+      } else if (res.status === "current") {
+        setUpdateCheckFeedback({
+          kind: "ok",
+          text: isZh ? `已是最新 v${res.current}` : `Up to date v${res.current}`,
+        });
+        updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 5000);
+      } else {
+        setUpdateCheckFeedback({
+          kind: "err",
+          text: res.message || (isZh ? "检测更新失败" : "Update check failed"),
+        });
+        updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 6000);
+      }
+    } catch (e: unknown) {
+      setUpdateCheckFeedback({
+        kind: "err",
+        text: String((e as { message?: string } | null)?.message || e),
+      });
+      updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 6000);
+    } finally {
+      setManualCheckingUpdate(false);
+    }
+  }, [manualCheckingUpdate, isZh]);
 
   const [fatal, setFatal] = useState<string | null>(null);
 
@@ -658,6 +717,25 @@ export function App() {
 
   if (!shell) return <div className="splash">Fury</div>;
 
+  // User / Sub-account mode: render clean full-screen knock + cloud console with local engine & async sync.
+  // Allowed even when Admin Gate is locked so standard cloud users can log in and use User Mode
+  // while Admin Studio & local admin RPCs remain strictly locked.
+  if (inUserWorkspace) {
+    return (
+      <div style={{ minHeight: "100vh", background: "var(--bg)", color: "var(--text)" }}>
+        <Suspense fallback={null}>
+          <CloudConsoleView
+            isZh={isZh}
+            fullScreen
+            version={shell.version}
+            workspaceMode="user"
+            onSwitchWorkspaceMode={isClientEdition ? undefined : switchWorkspaceMode}
+          />
+        </Suspense>
+      </div>
+    );
+  }
+
   if (adminGateLocked) {
     return (
       <Suspense fallback={<div className="splash">Camoufox Studio</div>}>
@@ -665,10 +743,12 @@ export function App() {
           version={shell.version}
           serverUrl={shell.admin_gate_server_url}
           lastUsername={shell.admin_gate_last_username}
-          onUnlocked={async () => {
+          onUnlocked={async (res) => {
             const nextShell = await api.shell();
             setShell(nextShell);
+            switchWorkspaceMode(res.workspaceMode);
           }}
+          onEnterUserMode={() => switchWorkspaceMode("user")}
         />
       </Suspense>
     );
@@ -1107,23 +1187,8 @@ export function App() {
 
   // Read once per render rather than reached for in three places in the JSX.
   const dl = shell?.core_download ?? null;
-
-  // User / Sub-account mode: render clean full-screen knock + cloud console with local engine & async sync.
-  // In the unified installer (!isClientEdition), users/admins can freely toggle back to Admin Studio.
-  if (inUserWorkspace) {
-    return (
-      <div style={{ minHeight: "100vh", background: "var(--bg)", color: "var(--text)" }}>
-        <Suspense fallback={null}>
-          <CloudConsoleView
-            isZh={isZh}
-            fullScreen
-            workspaceMode="user"
-            onSwitchWorkspaceMode={isClientEdition ? undefined : switchWorkspaceMode}
-          />
-        </Suspense>
-      </div>
-    );
-  }
+  const shortStudioVersion = shell?.version ? `v${shell.version.split(" ")[0].replace(/^v/i, "")}` : "";
+  const hasAvailableUpdate = Boolean(update && update.status === "available" && update.latest);
 
   return (
     <div className="app">
@@ -1358,50 +1423,91 @@ export function App() {
           {view === "sharedWithMe" && (
             <span className="muted">{t("app.profileCount", { n: shared.length })}</span>
           )}
-          <div
-            role="group"
-            aria-label={isZh ? "切换管理端与用户端" : "Switch Admin / User Mode"}
-            style={{
-              marginLeft: "auto",
-              display: "inline-flex",
-              alignItems: "center",
-              padding: 2,
-              borderRadius: 8,
-              background: "rgba(255,255,255,0.06)",
-              border: "1px solid var(--line)",
-              gap: 2,
-            }}
-          >
+          <div className="studio-head-actions">
+            {shortStudioVersion && (
+              <span
+                className="studio-version-pill mono"
+                title={shell.version || shortStudioVersion}
+              >
+                {shortStudioVersion}
+              </span>
+            )}
             <button
               type="button"
-              onClick={() => switchWorkspaceMode("admin")}
+              className={`studio-update-btn${hasAvailableUpdate ? " has-update" : ""}`}
+              disabled={manualCheckingUpdate || Boolean(installing)}
+              onClick={() => void handleManualCheckUpdate()}
+              title={
+                hasAvailableUpdate
+                  ? (isZh ? `发现新版本 v${(update?.latest || "").replace(/^v/i, "")}，点击查看更新` : `Update v${(update?.latest || "").replace(/^v/i, "")} available`)
+                  : (isZh ? "检测客户端是否有新版本" : "Check for Studio updates")
+              }
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+              <span>
+                {manualCheckingUpdate
+                  ? (isZh ? "检测中…" : "Checking…")
+                  : hasAvailableUpdate
+                    ? (isZh ? `新版本 v${(update?.latest || "").replace(/^v/i, "")}` : `Update v${(update?.latest || "").replace(/^v/i, "")}`)
+                    : (isZh ? "检测更新" : "Check Update")}
+              </span>
+            </button>
+            {updateCheckFeedback && (
+              <span
+                className={`studio-update-feedback ${updateCheckFeedback.kind}`}
+                role="status"
+                title={updateCheckFeedback.text}
+              >
+                {updateCheckFeedback.text}
+              </span>
+            )}
+            <div
+              role="group"
+              aria-label={isZh ? "切换管理端与用户端" : "Switch Admin / User Mode"}
               style={{
-                fontSize: 12,
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "none",
-                background: "rgba(59,130,246,0.28)",
-                color: "#93c5fd",
-                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                padding: 2,
+                borderRadius: 8,
+                background: "rgba(255,255,255,0.06)",
+                border: "1px solid var(--line)",
+                gap: 2,
               }}
             >
-              {isZh ? "🛠 管理端" : "Admin"}
-            </button>
-            <button
-              type="button"
-              onClick={() => switchWorkspaceMode("user")}
-              style={{
-                fontSize: 12,
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "none",
-                background: "transparent",
-                color: "var(--muted)",
-                fontWeight: 400,
-              }}
-            >
-              {isZh ? "👤 用户端" : "User"}
-            </button>
+              <button
+                type="button"
+                onClick={() => switchWorkspaceMode("admin")}
+                style={{
+                  fontSize: 12,
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "none",
+                  background: "rgba(59,130,246,0.28)",
+                  color: "#93c5fd",
+                  fontWeight: 600,
+                }}
+              >
+                {isZh ? "🛠 管理端" : "Admin"}
+              </button>
+              <button
+                type="button"
+                onClick={() => switchWorkspaceMode("user")}
+                style={{
+                  fontSize: 12,
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--muted)",
+                  fontWeight: 400,
+                }}
+              >
+                {isZh ? "👤 用户端" : "User"}
+              </button>
+            </div>
           </div>
         </header>
 
