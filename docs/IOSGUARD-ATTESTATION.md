@@ -316,3 +316,74 @@ App Attest 的 rpIdHash 取的是「发起进程的 App 身份」，在 YouTube 
     JS 桥有白/黑名单：webviewIosGuardJSBridgeAllowlistedURLPatterns /
     DenylistedURLPatterns —— 说明 IOSGuard 的 JS 只在受限 URL 上运行，
     注入时要注意别打断这套白名单机制，否则场景跑不完就是 null 快照。
+## 12. 第五轮：`app_attest_challenge_enabled` 到底由谁决定
+
+### 12.1 先纠正我上一轮的归属
+
+它不在 IOSGuard 的 protobuf 里。看 strings 上下文：
+
+    code_verifier
+    client_state
+    error_uri
+    iosguard_challenge
+    device_challenge_setup
+    device_challenge
+    app_attest_challenge_enabled
+    https://%@/accounts/OAuthLogin?source=%@
+    &service=%@ / &issueuberauth=1 / &upgrade=1 / &require_custom_session_lifetime=1
+
+这一整块是 **Google 账号登录（SSO / OAuthLogin）的 URL 参数表**，
+和 code_verifier / client_state 并列，所以它是 accounts.google.com 那条链路上的参数，
+不是 youtubei 的 protobuf 字段。
+
+### 12.2 客户端对应的属性
+
+    TB,N,V_iOSGuardAppAttestChallengeEnabled     可写
+    TB,R,N,V_iOSGuardAppAttestChallengeEnabled   只读
+
+它是一个**客户端布尔开关**，由注入的配置服务喂值，构造器里能看到来源：
+
+    initWithAccountID:accountsBridge:appBarBridge:appConfigService:
+      clientInfoBridge:clientInformationService:configFlagsProvider:
+      consistencyBridge:eventLogger:internalBridge:iOSGuardBridge:
+      localAuthenticationBridge:phenotypeFlagService:SSOService:
+      UIBridge:webViewDataStoreManager:webViewURLChecker:...
+
+注意其中的 phenotypeFlagService —— **Google 的服务端实验平台（Phenotype）**。
+也就是说这个开关注入链是：Phenotype 下发 → configFlagsProvider → 客户端布尔。
+
+### 12.3 和它同族、能看出「档位」的一组配置
+
+    iosPreloadAttestationChallenge
+    iosAttestationPreloadingDelay
+    iosDeferredAttestationMaxRetryCount
+    iosResumeDeferredAttestationWorkflow
+    iosSendAttestationPingsBeforeBeingDeallocated
+    iosguardChallengeExpirationSecondsOverride          ← challenge 有效期可被服务端覆盖
+    iosPlayerClientSharedConfigShouldReuseIosguardChallengeForAttestation
+    iosClientGlobalConfigIosGuardPipDeactivationOnStopForInactiveVideo
+
+对照安卓侧同一批开关命名（androidAttestation* / androidEnableUploadAttestation），
+可以确认：**这些都是服务端实验开关，不是客户端写死的常量。**
+
+还有一条日志文案能佐证「客户端可能被配置成不预取」：
+
+    Attestation challenge refresh failed because challenge preload disabled on client
+
+### 12.4 结论：档位由服务端定，客户端只能照做
+
+    ① 要不要挑战、提前多久预取、challenge 有效期多长、失败重试几次、
+       能不能复用同一个 challenge —— 全部由服务端实验配置下发
+    ② 客户端只有一个布尔 iOSGuardAppAttestChallengeEnabled 可用，
+       而且它本身也是被下发出来的
+    ③ 所以「为什么有时免短信、有时要 SMS」这件事，决定权不在客户端，
+       在大盘风控 + 实验分流；我们改客户端只能保证「该做的都做了」
+
+### 12.5 可操作的两点
+
+    · 注入时可以把 iOSGuardAppAttestChallengeEnabled 强制为 YES，
+      并用 iosPreloadAttestationChallenge 观察预取是否发生 —— 
+      这只是确保「不吃亏」，并不能让服务端放行
+    · iosguardChallengeExpirationSecondsOverride 说明 challenge 有服务端可调的有效期；
+      我们实测到的「出码到取用超过 1~2 分钟就失败」，很可能就是这条在起作用
+      —— 它是注册流程里我们唯一能靠「抢时间」改善的参数
