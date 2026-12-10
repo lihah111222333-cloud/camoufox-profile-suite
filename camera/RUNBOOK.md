@@ -118,21 +118,33 @@ netd 的 `zstd-ad` 双向微字典开关是 `duplex_dir` + `duplex_refresh_sec` 
 ## 多路并发：netd 负载均衡（2026-12-11 实测）
 
 四台 GB10 各跑一份帧服务（`systemd --user lbsvc`，`--node <hostname>`），
-由 `spark-f2a2` 上的 `netd-lb.service` 用 router 池做 leastconn 分发：
+由 `spark-f2a2` 上的 `netd-lb.service` 用 router 池分发（配置见 [configs/netd/lb.ini](configs/netd/lb.ini)）：
 
 ```
-pool.web.servers=192.168.3.10:8089,192.168.3.11:8089,192.168.3.12:8089,192.168.3.13:8089
-pool.web.balance=leastconn
-rules=lport:29290->pool:web      # 入口 http://192.168.3.10:29290
+rules=lport:29290->pool:camera
+pool.camera.servers=192.168.3.10:8089#name=spark-f2a2,...(四台)
+pool.camera.balance=leastconn
+pool.camera.check=http; check_uri=/health; check_expect=200; inter_ms=2000; fall=2; rise=2
 ```
 
-配置见 [configs/netd/lb.ini](configs/netd/lb.ini)。语法来自 xfrpc 源码
-`plugin_router.c`（`pool.<name>.<field>` + `->pool:<name>`）。
+入口 `http://192.168.3.10:29290`。
 
 | 场景 | 合计 | 单路 |
 |---|---|---|
 | 4 路并发 → 单节点 f9b3 | 54.2 fps / 46.7 Mbps | 13.5 fps |
 | **4 路并发 → 4 节点 LB** | **115.8 fps / 45.8 Mbps** | **29.0 fps** |
-| 8 路并发 → 4 节点 LB | 133.5 fps / 46.8 Mbps | 16.7 fps（瓶颈转到客户端 Wi-Fi ≈47 Mbps） |
+| 8 路并发 → 4 节点 LB | 133.5 fps / 46.8 Mbps | 16.7 fps（瓶颈在客户端 Wi-Fi ≈47 Mbps） |
 
-结论：4 路以内近线性扩展；超过 4 路后瓶颈是客户端出口，不是集群。
+**故障转移实测**：`systemctl --user stop lbsvc` 停掉 f0e0 后约 4 秒，池状态变为
+`READY DOWN`，后续 8 次请求全部落到其余三台；恢复服务后自动回到 `UP` 并重新参与分发。
+
+**三条语义坑（都实测过）**：
+1. `stick=1` 在 L4 监听器上是空操作（affinity key 只有 HTTP 请求解析后才有）——要按客户端 IP 固定请用 `balance=source`；
+2. `#` 前不能有空白，否则 INI 把「空白 + #」当行内注释，整行后半截被截断；
+3. `->pool.web` 会被 reject，必须 `->pool:web`。
+
+**取统计**（需 root + monitor 插件）：
+```bash
+printf 'show pools\n' | nc -U /run/netd-lb.sock
+printf 'plugin ctl router pool_stats_json camera\n' | nc -U /run/netd-lb.sock
+```
