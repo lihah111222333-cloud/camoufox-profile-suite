@@ -190,3 +190,71 @@ App Attest 的 rpIdHash 取的是「发起进程的 App 身份」，在 YouTube 
     app_attest_challenge_enabled 是服务端下发的开关，
     说明挑战是否要求、要求到哪一档由 Google 按账号/设备状态决定。
     这印证了实测：attestation 齐备时仍可能被要求补 SMS（配额/风控后置判定）。
+## 10. 第三轮：gRPC 方法与运行时取字段号的办法
+
+### 10.1 RA 服务是标准 gRPC，方法路径已确认
+
+    google.internal.c2pa.registration.v0alpha.RegistrationAuthorityService.EnrollIos
+    google.internal.c2pa.registration.v0alpha.RegistrationAuthorityService.GetIosChallenge
+
+    请求消息：google.internal.c2pa.registration.v0alpha.EnrollIosRequest
+    客户端桩：C2PARARegistrationAuthorityRPCService（Swift 实现，方法名 enrollIosRPC / getIosChallengeRPC）
+    代理/拦截器：C2PARARegistrationAuthorityRPCServiceInterceptor
+
+    另有 core.timestamping.v0alpha.TimestampingService（对应 /v0alpha/getTimestamp）。
+
+### 10.2 字段号静态拿不到，运行时一条命令就能拿
+
+    字段号不是明文字符串，而是编进 GPB descriptor 的变长整数，
+    strings 抓不出来。但 YouTube 用的是 ObjC GPB，descriptor 可反射——
+    在 YouTube 进程里执行下面这段，就能把字段名+字段号+类型全部打出来：
+
+    ```objc
+    static void DumpGPB(NSString *name) {
+        Class cls = NSClassFromString(name);
+        if (!cls) { NSLog(@"[dump] no class %@", name); return; }
+        GPBDescriptor *d = [cls descriptor];
+        NSLog(@"[dump] %@ fields=%lu", name, (unsigned long)d.fields.count);
+        for (GPBFieldDescriptor *f in d.fields) {
+            NSLog(@"[dump]   #%d %-28s type=%d optional=%d oneof=%@",
+                  f.fieldNumber, f.name.UTF8String, (int)f.dataType,
+                  (int)f.optional, f.containingOneof.name);
+        }
+    }
+
+    // 注册/验证链路上要看的消息
+    DumpGPB(@"C2PARAEnrollIosRequest");
+    DumpGPB(@"C2PARAEnrollIosResponse");
+    DumpGPB(@"C2PARAGetIosChallengeRequest");
+    DumpGPB(@"C2PARAChallengeInfo");
+    DumpGPB(@"C2PARACertificateProfile");
+    DumpGPB(@"YTIAttestationChallengeRequest");
+    DumpGPB(@"YTIAttestationChallengeResponse");
+    DumpGPB(@"YTIAttestationResponseData");
+    DumpGPB(@"YTIIosguardData");
+    DumpGPB(@"YTIIosguardChallengeRequestData");
+    ```
+
+    这一步比继续静态挖更快也更准，而且顺带验证了这些类在当前版本里是否存在。
+
+### 10.3 静态扫描到的候选字段名（binary 里确实存在，但归属需用 10.2 确认）
+
+    os_version / system_version / device_model / bundle_id / public_key
+    signature / signature_algorithms / attestation / challenge / snapshot
+    payload / nonce(6 处) / key_id / cert / certificate_chain / device_id
+    iosguard_challenge / device_challenge / device_challenge_setup
+    device_challenge_request / atr_challenge / app_attest_challenge_enabled
+
+### 10.4 建议的下一步（按可执行性排序）
+
+    1. 先跑 10.2 的 dump —— 拿到字段号，且能立刻暴露版本差异
+    2. hook C2PARARegistrationAuthorityRPCServiceInterceptor
+       它拦的就是 EnrollIos / GetIosChallenge 两条 RPC，
+       在这里打出请求体 hex 与响应 hex，比 MITM 更稳（不受 pinning 影响）
+    3. 有了请求/响应样本，再回头核对字段号，就能自己拼报文
+
+### 10.5 一个仍然存在的现实约束
+
+    EnrollIos 期望的是「首次登记」，同一设备重复登记的行为未验证；
+    若要反复用于注册流程，需要先确认服务端对重复 enroll 的响应（覆盖还是报错）。
+    这个只能靠实跑得出，静态看不出来。
