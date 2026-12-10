@@ -22,7 +22,7 @@ export function CloudConsoleView({
 }) {
   const shortVersion = version ? `v${version.split(" ")[0].replace(/^v/i, "")}` : "";
   const [cfg, setCfg] = useState<CloudGatewayConfig | null>(null);
-  const [serverUrl, setServerUrl] = useState("https://156.240.236.16:8443");
+  const [serverUrl, setServerUrl] = useState("");
   const [knockToken, setKnockToken] = useState("");
   const [tlsPin, setTlsPin] = useState("");
   const [probe, setProbe] = useState<CloudProbeResult | null>(null);
@@ -721,7 +721,7 @@ export function CloudConsoleView({
                 type="text"
                 value={serverUrl}
                 onChange={(e) => setServerUrl(e.target.value)}
-                placeholder="https://156.240.236.16:8443"
+                placeholder="https://host:port"
                 spellCheck={false}
                 style={{ width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }}
               />

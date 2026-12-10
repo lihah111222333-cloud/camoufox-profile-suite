@@ -13138,6 +13138,79 @@ function resolveTrustedAdminGateCloudConfig(state) {
     return normalizeCloudConfig(state?.cloudConfig || {});
 }
 
+function normalizeUserServerInput(rawInput) {
+    const trimmed = String(rawInput || '').trim();
+    if (!trimmed) return { serverUrl: '', knockToken: '' };
+    const decoded = decodeKnockToken(trimmed);
+    if (decoded?.url) {
+        return { serverUrl: decoded.url.replace(/\/+$/, ''), knockToken: trimmed };
+    }
+    let candidate = trimmed.replace(/\/+$/, '');
+    if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+        candidate = `https://${candidate}`;
+    }
+    let parsed;
+    try {
+        parsed = new URL(candidate);
+    } catch {
+        throw new RpcError(400, '服务器地址格式无效，请输入有效的 https://host:port 或敲门 Token。', 'invalid_server_url');
+    }
+    if ((parsed.protocol !== 'https:' && parsed.protocol !== 'http:') || !parsed.hostname) {
+        throw new RpcError(400, '服务器地址仅支持 http:// 或 https:// 协议。', 'invalid_server_url');
+    }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+        throw new RpcError(400, '服务器地址不应包含凭据或查询参数。', 'invalid_server_url');
+    }
+    const cleanPath = parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, '');
+    return { serverUrl: `${parsed.origin}${cleanPath}`, knockToken: '' };
+}
+
+function resolveAdminGateLoginCloudConfig(state, params = {}) {
+    const existing = resolveTrustedAdminGateCloudConfig(state);
+    const rawServerInput = typeof params?.serverUrl === 'string' ? params.serverUrl.trim() : '';
+    const rawKnockInput = typeof params?.knockToken === 'string' ? params.knockToken.trim() : '';
+
+    if (!rawServerInput && !rawKnockInput) {
+        return { cfg: existing, userSpecified: false };
+    }
+
+    const fromServer = rawServerInput ? normalizeUserServerInput(rawServerInput) : { serverUrl: '', knockToken: '' };
+    const decodedKnock = rawKnockInput ? decodeKnockToken(rawKnockInput) : null;
+    if (rawKnockInput && !decodedKnock) {
+        throw new RpcError(400, '敲门 Token 格式无效，请核对后重试。', 'invalid_knock_token');
+    }
+
+    const effectiveServerUrl = fromServer.serverUrl || (decodedKnock?.url ? decodedKnock.url.replace(/\/+$/, '') : existing.serverUrl);
+    if (!effectiveServerUrl) {
+        throw new RpcError(400, '请输入云端服务器地址。', 'invalid_server_url');
+    }
+    const effectiveKnockToken = rawKnockInput || fromServer.knockToken || '';
+    const sameAsExisting = existing.serverUrl && existing.serverUrl.toLowerCase() === effectiveServerUrl.toLowerCase();
+
+    const mergedRaw = {
+        ...existing,
+        serverUrl: effectiveServerUrl,
+        serverUrlUserSet: true
+    };
+    if (effectiveKnockToken) {
+        mergedRaw.knockToken = effectiveKnockToken;
+    } else if (!sameAsExisting) {
+        // Switching to a different server without providing a knock token:
+        // let normalizeCloudConfig use default only if it matches bundled default, else empty.
+        delete mergedRaw.knockToken;
+    }
+    if (!sameAsExisting) {
+        // Switching to a different server: clear previous host's TLS pin so self-signed gateways
+        // (e.g. vpn1) do not fail with tp5's pinned fingerprint.
+        delete mergedRaw.tlsFingerprintSha256;
+    }
+
+    return {
+        cfg: normalizeCloudConfig(mergedRaw),
+        userSpecified: true
+    };
+}
+
 function computeAdminGateSessionMac(apiKey, session) {
     const secret = String(apiKey || '').trim();
     if (!secret || !session || typeof session !== 'object') return '';
@@ -13231,6 +13304,7 @@ function getValidAdminGateSession(state, { now = Date.now(), hydrateCookie = tru
 function getAdminGateStatusSnapshot(state, { now = Date.now() } = {}) {
     const required = isAdminGateEnabled();
     const trustedCfg = resolveTrustedAdminGateCloudConfig(state);
+    const userConfigured = Boolean(state?.cloudConfig?.serverUrlUserSet);
     const parsedKnock = decodeKnockToken(trustedCfg.knockToken);
     const session = required ? getValidAdminGateSession(state, { now }) : null;
     const lockoutRemainingMs = adminGateRuntime.lockoutUntil > now
@@ -13241,11 +13315,11 @@ function getAdminGateStatusSnapshot(state, { now = Date.now() } = {}) {
         unlocked: required ? Boolean(session) : true,
         username: session?.username || null,
         role: session?.role || null,
-        serverUrl: trustedCfg.serverUrl || null,
+        serverUrl: userConfigured ? (trustedCfg.serverUrl || null) : null,
         lastUsername: trustedCfg.lastUsername || session?.username || null,
         unlockedAt: session?.unlockedAt || null,
         expiresAt: session?.expiresAt || null,
-        hasKnockToken: Boolean(parsedKnock),
+        hasKnockToken: userConfigured ? Boolean(parsedKnock) : false,
         lockoutRemainingMs
     };
 }
@@ -13380,12 +13454,14 @@ async function handleRpc(method, params = {}) {
             if (!username || !password) {
                 throw new RpcError(400, '请输入管理员账号和密码。', 'missing_credentials');
             }
-            // Security: ALWAYS authenticate against the trusted pre-configured Cloud Gateway
-            // (bundled cloud-defaults.json or previously saved admin config), never an untrusted
-            // serverUrl supplied by an unauthenticated caller.
-            const cfg = resolveTrustedAdminGateCloudConfig(state);
+            const { cfg, userSpecified } = resolveAdminGateLoginCloudConfig(state, params);
             if (!cfg.serverUrl) {
-                throw new RpcError(503, '未配置云端认证服务器地址，无法验证管理员身份。', 'admin_gate_server_unconfigured');
+                throw new RpcError(503, '未配置云端认证服务器地址，请先输入服务器地址。', 'admin_gate_server_unconfigured');
+            }
+            if (userSpecified) {
+                // Remember the user's entered server address immediately so switching nodes (e.g. tp5 / vpn1) persists
+                state.cloudConfig = cfg;
+                saveState(state);
             }
             const parsedKnock = decodeKnockToken(cfg.knockToken);
             const tryKnock = async () => {
@@ -15880,7 +15956,8 @@ if res.returncode != 0:
             const prev = normalizeCloudConfig(state.cloudConfig || {});
             const next = normalizeCloudConfig({
                 ...prev,
-                ...(params?.config && typeof params.config === 'object' ? params.config : params)
+                ...(params?.config && typeof params.config === 'object' ? params.config : params),
+                serverUrlUserSet: true
             });
             if (prev.serverUrl && next.serverUrl && prev.serverUrl !== next.serverUrl) {
                 const prevCookie = getCloudSyncSessionCookie(prev.serverUrl);
@@ -15915,14 +15992,31 @@ if res.returncode != 0:
 
         case 'cloud_knock': {
             const lockedByAdminGate = isAdminGateEnabled() && !getValidAdminGateSession(state);
-            const cfg = lockedByAdminGate
-                ? resolveTrustedAdminGateCloudConfig(state)
-                : normalizeCloudConfig({
+            let cfg;
+            if (lockedByAdminGate) {
+                cfg = resolveAdminGateLoginCloudConfig(state, params).cfg;
+            } else {
+                const rawOverride = {};
+                if (params?.serverUrl) {
+                    const parsedInput = normalizeUserServerInput(params.serverUrl);
+                    rawOverride.serverUrl = parsedInput.serverUrl;
+                    rawOverride.serverUrlUserSet = true;
+                    if (parsedInput.knockToken && params?.knockToken === undefined) {
+                        rawOverride.knockToken = parsedInput.knockToken;
+                    }
+                }
+                if (params?.knockToken !== undefined) {
+                    rawOverride.knockToken = params.knockToken;
+                    rawOverride.serverUrlUserSet = true;
+                }
+                if (params?.tlsFingerprintSha256 !== undefined) {
+                    rawOverride.tlsFingerprintSha256 = params.tlsFingerprintSha256;
+                }
+                cfg = normalizeCloudConfig({
                     ...(state.cloudConfig || {}),
-                    ...(params?.serverUrl ? { serverUrl: params.serverUrl } : {}),
-                    ...(params?.knockToken !== undefined ? { knockToken: params.knockToken } : {}),
-                    ...(params?.tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256: params.tlsFingerprintSha256 } : {})
+                    ...rawOverride
                 });
+            }
             const parsed = decodeKnockToken(cfg.knockToken);
             const host = parsed?.host || (!lockedByAdminGate ? String(params?.host || '').trim() : '');
             const ports = parsed?.ports || (!lockedByAdminGate && Array.isArray(params?.ports) ? params.ports.map(Number) : []);

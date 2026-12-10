@@ -921,7 +921,7 @@ export const api = {
   adminGateLogin(
     username: string,
     password: string,
-    opts?: { allowUserMode?: boolean },
+    opts?: { allowUserMode?: boolean; serverUrl?: string; knockToken?: string },
   ): Promise<{
     ok: boolean;
     unlocked: boolean;
@@ -937,6 +937,8 @@ export const api = {
       username,
       password,
       ...(opts?.allowUserMode ? { allowUserMode: true } : {}),
+      ...(opts?.serverUrl ? { serverUrl: opts.serverUrl } : {}),
+      ...(opts?.knockToken ? { knockToken: opts.knockToken } : {}),
     });
   },
 

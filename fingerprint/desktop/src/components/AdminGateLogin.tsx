@@ -1,10 +1,36 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Full-screen unified startup login gate: supports both Cloud Admin (unlocks Admin Studio)
 // and standard Cloud User accounts (enters User Cloud Console while keeping Admin Studio locked).
+// Server address is hidden by default until entered by the user, then remembered persistently.
 
 import { useState, type FormEvent } from "react";
 import { api, ApiError } from "../api";
 import { useI18n } from "../i18n";
+
+const SAVED_SERVER_KEY = "camoufox.login.serverUrl";
+
+function loadSavedServerUrl(fromShell?: string | null): string {
+  const backendVal = String(fromShell || "").trim();
+  if (backendVal) return backendVal;
+  try {
+    return (localStorage.getItem(SAVED_SERVER_KEY) || "").trim();
+  } catch {
+    return "";
+  }
+}
+
+function persistSavedServerUrl(val: string) {
+  try {
+    const trimmed = val.trim();
+    if (trimmed) {
+      localStorage.setItem(SAVED_SERVER_KEY, trimmed);
+    } else {
+      localStorage.removeItem(SAVED_SERVER_KEY);
+    }
+  } catch {
+    // ignore storage failures
+  }
+}
 
 export function AdminGateLogin({
   version,
@@ -22,6 +48,9 @@ export function AdminGateLogin({
   const { resolved } = useI18n();
   const isZh = resolved === "zh";
   const [loginTarget, setLoginTarget] = useState<"auto" | "user">("auto");
+  const [serverInput, setServerInput] = useState(() => loadSavedServerUrl(serverUrl));
+  const [knockTokenInput, setKnockTokenInput] = useState("");
+  const [showKnockField, setShowKnockField] = useState(false);
   const [username, setUsername] = useState(lastUsername ?? "");
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -36,7 +65,13 @@ export function AdminGateLogin({
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    const s = serverInput.trim();
+    const kt = knockTokenInput.trim();
     const u = username.trim();
+    if (!s && !kt) {
+      setError(isZh ? "请先填写服务器地址（或粘贴敲门 Token）。" : "Please enter the server address (or paste a Knock Token).");
+      return;
+    }
     if (!u || !password) {
       setError(isZh ? "请输入账号和密码。" : "Please enter username and password.");
       return;
@@ -49,7 +84,17 @@ export function AdminGateLogin({
         : (isZh ? "正在验证云端账号与角色权限…" : "Verifying cloud account & role…")
     );
     try {
-      const res = await api.adminGateLogin(u, password, { allowUserMode: true });
+      const res = await api.adminGateLogin(u, password, {
+        allowUserMode: true,
+        serverUrl: s || undefined,
+        knockToken: kt || undefined,
+      });
+      if (res.serverUrl) {
+        setServerInput(res.serverUrl);
+        persistSavedServerUrl(res.serverUrl);
+      } else if (s) {
+        persistSavedServerUrl(s);
+      }
       setPassword("");
       setStatusNote(null);
       const targetMode: "admin" | "user" =
@@ -63,12 +108,15 @@ export function AdminGateLogin({
         role: res.role,
       });
     } catch (err: unknown) {
+      if (s && !(err instanceof ApiError && err.code === "invalid_server_url")) {
+        persistSavedServerUrl(s);
+      }
       setStatusNote(null);
       if (err instanceof ApiError) {
-        if (err.code === "admin_gate_rate_limited") {
+        if (err.code === "admin_gate_rate_limited" || err.code === "invalid_server_url" || err.code === "invalid_knock_token") {
           setError(err.message);
         } else if (err.status === 401) {
-          setError(isZh ? "账号或密码错误，请核对后重试。" : "Invalid username or password.");
+          setError(isZh ? "账号或密码错误，请核对服务器地址与凭据后重试。" : "Invalid username or password for this server.");
         } else {
           setError(err.message || (isZh ? "登录验证失败，请重试。" : "Login failed."));
         }
@@ -81,18 +129,33 @@ export function AdminGateLogin({
   };
 
   const handleManualKnock = async () => {
+    const s = serverInput.trim();
+    const kt = knockTokenInput.trim();
+    if (!s && !kt) {
+      setError(isZh ? "请先填写服务器地址或粘贴敲门 Token。" : "Enter server address or paste a Knock Token first.");
+      return;
+    }
     setKnockBusy(true);
     setError(null);
     setStatusNote(isZh ? "正在发送隐身敲门包…" : "Sending knock sequence…");
     try {
-      const res = await api.cloudKnock();
+      const res = await api.cloudKnock({
+        serverUrl: s || undefined,
+        knockToken: kt || undefined,
+      });
+      if (res.serverUrl) {
+        setServerInput(res.serverUrl);
+        persistSavedServerUrl(res.serverUrl);
+      } else if (s) {
+        persistSavedServerUrl(s);
+      }
       setStatusNote(
         res.ok
           ? isZh
-            ? `敲门成功（${res.elapsedMs ?? 0}ms），云端网关已连通，请输入账号登录。`
+            ? `敲门成功（${res.elapsedMs ?? 0}ms），节点已连通，请输入账号登录。`
             : `Knock succeeded (${res.elapsedMs ?? 0}ms). Gateway reachable.`
           : isZh
-            ? "已发送敲门包，但网关探活未通过，请检查网络后重试。"
+            ? "已发送敲门包，但网关探活未通过，请核对地址或敲门 Token 后重试。"
             : "Knock sent, but gateway health check did not pass."
       );
     } catch (err: unknown) {
@@ -145,7 +208,7 @@ export function AdminGateLogin({
       <div
         style={{
           width: "100%",
-          maxWidth: "440px",
+          maxWidth: "450px",
           background: "var(--surface)",
           border: "1px solid var(--line)",
           borderRadius: "14px",
@@ -270,38 +333,62 @@ export function AdminGateLogin({
           </button>
         </div>
 
-        {serverUrl && (
-          <div
-            style={{
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: "8px",
-              padding: "8px 10px",
-              marginBottom: "14px",
-              borderRadius: "8px",
-              border: "1px solid var(--line)",
-              background: "var(--bg)",
-              fontSize: "12px",
-            }}
-          >
-            <div className="muted ellipsis mono" title={serverUrl}>
-              {isZh ? "认证节点：" : "Auth Server: "}
-              {serverUrl}
-            </div>
-            <button
-              type="button"
-              className="ghost"
-              disabled={busy || knockBusy}
-              onClick={() => void handleManualKnock()}
-              style={{ padding: "3px 8px", fontSize: "12px", flexShrink: 0 }}
-            >
-              {knockBusy ? (isZh ? "敲门中…" : "Knocking…") : isZh ? "重新敲门" : "Knock"}
-            </button>
-          </div>
-        )}
-
         <form onSubmit={(e) => void handleSubmit(e)} style={{ display: "grid", gap: "13px" }}>
+          <div style={{ display: "grid", gap: "6px" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "8px" }}>
+              <label htmlFor="studio-login-server" className="small" style={{ fontWeight: 600 }}>
+                {isZh ? "服务器地址" : "Server Address"}
+              </label>
+              <button
+                type="button"
+                className="linky"
+                onClick={() => setShowKnockField((v) => !v)}
+                style={{ fontSize: "11.5px" }}
+              >
+                {showKnockField
+                  ? (isZh ? "收起敲门 Token" : "Hide Knock Token")
+                  : (isZh ? "+ 敲门 Token（可选）" : "+ Knock Token (optional)")}
+              </button>
+            </div>
+            <div style={{ display: "flex", gap: "6px" }}>
+              <input
+                id="studio-login-server"
+                type="text"
+                autoComplete="url"
+                spellCheck={false}
+                autoFocus={!serverInput}
+                disabled={busy}
+                value={serverInput}
+                onChange={(e) => setServerInput(e.target.value)}
+                placeholder={isZh ? "请输入 https://host:port 或粘贴敲门 Token" : "Enter https://host:port or Knock Token"}
+                className="mono"
+                style={{ flex: 1, fontSize: "12.5px" }}
+              />
+              <button
+                type="button"
+                className="ghost"
+                disabled={busy || knockBusy || (!serverInput.trim() && !knockTokenInput.trim())}
+                onClick={() => void handleManualKnock()}
+                style={{ padding: "0 10px", fontSize: "12px", flexShrink: 0 }}
+                title={isZh ? "向目标节点发送 5 秒隐身敲门包" : "Send 5s UDP knock sequence"}
+              >
+                {knockBusy ? (isZh ? "敲门中…" : "Knocking…") : isZh ? "敲门" : "Knock"}
+              </button>
+            </div>
+            {showKnockField && (
+              <input
+                type="password"
+                spellCheck={false}
+                disabled={busy}
+                value={knockTokenInput}
+                onChange={(e) => setKnockTokenInput(e.target.value)}
+                placeholder={isZh ? "粘贴一键敲门 Token（可选，填写后自动记住）" : "Paste Knock Token (optional, remembered)"}
+                className="mono"
+                style={{ fontSize: "12px" }}
+              />
+            )}
+          </div>
+
           <label style={{ display: "grid", gap: "6px" }}>
             <span className="small" style={{ fontWeight: 600 }}>
               {isZh ? "账号（管理员 / 普通用户）" : "Username (Admin or User)"}
@@ -309,7 +396,7 @@ export function AdminGateLogin({
             <input
               type="text"
               autoComplete="username"
-              autoFocus={!username}
+              autoFocus={Boolean(serverInput) && !username}
               disabled={busy}
               value={username}
               onChange={(e) => setUsername(e.target.value)}
@@ -325,7 +412,7 @@ export function AdminGateLogin({
               <input
                 type={showPassword ? "text" : "password"}
                 autoComplete="current-password"
-                autoFocus={Boolean(username)}
+                autoFocus={Boolean(serverInput) && Boolean(username)}
                 disabled={busy}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
@@ -370,7 +457,7 @@ export function AdminGateLogin({
           <button
             type="submit"
             className="primary"
-            disabled={busy || !username.trim() || !password}
+            disabled={busy || (!serverInput.trim() && !knockTokenInput.trim()) || !username.trim() || !password}
             style={{ width: "100%", padding: "10px 14px", fontWeight: 600 }}
           >
             {busy
@@ -426,8 +513,8 @@ export function AdminGateLogin({
         >
           <span>
             {isZh
-              ? "管理员进管理端（24h 有效），普通用户自动进用户端"
-              : "Admins unlock Studio (24h); users open Cloud Console"}
+              ? "填写后自动记住节点；管理员进管理端，普通用户进用户端"
+              : "Server address is remembered once entered"}
           </span>
           <button
             type="button"

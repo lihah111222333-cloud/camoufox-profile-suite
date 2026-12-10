@@ -75,16 +75,29 @@ export function decodeKnockToken(rawToken) {
 
 export function normalizeCloudConfig(raw = {}) {
     const src = raw && typeof raw === 'object' ? raw : {};
-    const token = String(src.knockToken ?? DEFAULT_CLOUD_CONFIG.knockToken).trim();
-    const parsedToken = decodeKnockToken(token);
-    let serverUrl = String(src.serverUrl || parsedToken?.url || DEFAULT_CLOUD_CONFIG.serverUrl).trim().replace(/\/+$/, '');
+    const explicitServerUrlRaw = typeof src.serverUrl === 'string' ? src.serverUrl.trim() : '';
+    const hasExplicitToken = src.knockToken !== undefined;
+    let token = String(hasExplicitToken ? src.knockToken : DEFAULT_CLOUD_CONFIG.knockToken).trim();
+    let parsedToken = decodeKnockToken(token);
+    let serverUrl = String(explicitServerUrlRaw || parsedToken?.url || DEFAULT_CLOUD_CONFIG.serverUrl).trim().replace(/\/+$/, '');
     if (serverUrl && !/^https?:\/\//i.test(serverUrl)) {
         serverUrl = `https://${serverUrl}`;
     }
+    const finalServerUrl = serverUrl || DEFAULT_CLOUD_CONFIG.serverUrl;
+    const isSameAsDefault = finalServerUrl.toLowerCase() === DEFAULT_CLOUD_CONFIG.serverUrl.toLowerCase();
+    // Never silently bind tp5's bundled knock token or TLS pin onto a different custom host (e.g. vpn1)
+    if (!isSameAsDefault && !hasExplicitToken) {
+        token = '';
+        parsedToken = null;
+    }
+    const tlsFingerprintSha256 = src.tlsFingerprintSha256 !== undefined
+        ? String(src.tlsFingerprintSha256).trim()
+        : (isSameAsDefault ? DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256 : '');
     return {
-        serverUrl: serverUrl || DEFAULT_CLOUD_CONFIG.serverUrl,
+        serverUrl: finalServerUrl,
+        serverUrlUserSet: Boolean(src.serverUrlUserSet),
         knockToken: token,
-        tlsFingerprintSha256: String(src.tlsFingerprintSha256 ?? DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256).trim(),
+        tlsFingerprintSha256,
         lastUsername: String(src.lastUsername || '').trim(),
         lastKnockedAt: src.lastKnockedAt || null
     };

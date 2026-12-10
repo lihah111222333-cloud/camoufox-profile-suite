@@ -153,19 +153,19 @@ test.after(async () => {
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
 });
 
-test('Admin Gate: locked by default, blocks protected RPCs, allows shell_state & admin_gate_status', async () => {
+test('Admin Gate: locked by default, hides default server URL until user sets it, blocks protected RPCs', async () => {
     assert.equal(H.isAdminGateEnabled(), true);
 
     const shell = await H.handleRpc('shell_state', {});
     assert.equal(shell.admin_gate_required, true);
     assert.equal(shell.admin_gate_unlocked, false);
     assert.equal(shell.admin_gate_user, null);
-    assert.equal(shell.admin_gate_server_url, gwUrl);
+    assert.equal(shell.admin_gate_server_url, null);
 
     const status = await H.handleRpc('admin_gate_status', {});
     assert.equal(status.required, true);
     assert.equal(status.unlocked, false);
-    assert.equal(status.serverUrl, gwUrl);
+    assert.equal(status.serverUrl, null);
 
     // Protected RPCs must fail closed with 401 admin_gate_locked
     for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config']) {
@@ -206,13 +206,23 @@ test('Admin Gate: wrong password rejected and 5 consecutive failures trigger 429
     H.resetAdminGateRateLimitForTests();
 });
 
-test('Admin Gate: ignores untrusted serverUrl override from unauthenticated login caller', async () => {
+test('Admin Gate: validates custom serverUrl, remembers it persistently, and unlocks admin session', async () => {
     H.resetAdminGateRateLimitForTests();
-    // Attempt to supply an attacker URL while locked — server MUST still authenticate against trusted gwUrl
+    // Malformed / non-http(s) URLs must be rejected
+    await assert.rejects(
+        () => H.handleRpc('admin_gate_login', {
+            username: 'opsadmin',
+            password: 'OpsSecret#2026',
+            serverUrl: 'javascript:alert(1)'
+        }),
+        (err) => err?.status === 400 && err?.code === 'invalid_server_url'
+    );
+
+    // Valid user-provided serverUrl authenticates and gets remembered (serverUrlUserSet=true)
     const res = await H.handleRpc('admin_gate_login', {
         username: 'opsadmin',
         password: 'OpsSecret#2026',
-        serverUrl: 'http://127.0.0.1:1'
+        serverUrl: gwUrl
     });
     assert.equal(res.ok, true);
     assert.equal(res.unlocked, true);
@@ -225,11 +235,12 @@ test('Admin Gate: ignores untrusted serverUrl override from unauthenticated logi
     const projects = await H.handleRpc('projects', {});
     assert.ok(Array.isArray(projects));
 
-    // Shell reflects unlocked admin state
+    // Shell reflects unlocked admin state AND remembered server URL
     const shell = await H.handleRpc('shell_state', {});
     assert.equal(shell.admin_gate_unlocked, true);
     assert.equal(shell.admin_gate_user?.username, 'opsadmin');
     assert.equal(shell.admin_gate_user?.role, 'admin');
+    assert.equal(shell.admin_gate_server_url, gwUrl);
 });
 
 test('Admin Gate: rejects tampered HMAC or expired 24h session in persisted state', async () => {
