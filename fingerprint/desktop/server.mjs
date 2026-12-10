@@ -1007,11 +1007,12 @@ async function refreshRunningProfilePidsAsync(force = false) {
     }
     if (inFlightPidRefresh) return inFlightPidRefresh;
     const psArgs = process.platform === 'linux' ? ['-ww', '-axo', 'pid=,args='] : ['-axo', 'pid=,args='];
-    inFlightPidRefresh = execFileAsync('ps', psArgs, {
-        encoding: 'utf8',
-        timeout: 2000,
-        maxBuffer: 4 * 1024 * 1024
-    })
+    inFlightPidRefresh = Promise.resolve()
+        .then(() => execFileAsync('ps', psArgs, {
+            encoding: 'utf8',
+            timeout: 2000,
+            maxBuffer: 4 * 1024 * 1024
+        }))
         .then(({ stdout }) => {
             const map = parsePsOutputToProfileMap(stdout);
             cachedOsProfilePids = { at: Date.now(), map };
@@ -17166,6 +17167,21 @@ const server = http.createServer(async (req, res) => {
         try {
             const { loadStore, setProfileSource, clearProfileSource, setDefaultSource, summarize } = cameraStore;
             if (req.method === 'GET') {
+                // ?preview=1&profile=X 直接回图片字节，供 UI 显示缩略图
+                if (reqUrl.searchParams.get('preview') === '1') {
+                    const shot = cameraStore.getProfileImage?.(reqUrl.searchParams.get('profile') || '');
+                    if (!shot) {
+                        sendJson(res, 404, { ok: false, message: 'no image for this profile' });
+                        return;
+                    }
+                    res.writeHead(200, {
+                        'Content-Type': shot.mime,
+                        'Content-Length': shot.buffer.length,
+                        'Cache-Control': 'no-store'
+                    });
+                    res.end(shot.buffer);
+                    return;
+                }
                 sendJson(res, 200, { ok: true, ...summarize(loadStore()) });
                 return;
             }

@@ -3426,10 +3426,10 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     `plugin = fwd_local|${path.join(pluginsDirPath, 'libnetd_fwd_local.dylib')}||listen=127.0.0.1:${attemptProxyPort};mode=mixed;workers=4;socks5_local_dns=${useSocks5LocalDns ? 1 : 0}`
                 );
 
+                // Strict xfrpc-ios INI parser rejects unknown [common] keys such as log_level.
                 const iniContent = [
                     '[common]',
                     'server_addr = none',
-                    'log_level = warn',
                     '',
                     '[plugins]',
                     'async_load = false',
