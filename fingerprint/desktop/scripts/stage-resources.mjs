@@ -288,15 +288,24 @@ if (fs.existsSync(vendorExtensions)) {
 // Pure Node.js Camoufox engine, device presets, hardware SKU models, utils & diagnostics
 copyDir(path.join(repoRoot, 'src', 'camoufox'), path.join(stageRoot, 'src', 'camoufox'));
 copyDir(path.join(repoRoot, 'src', 'utils'), path.join(stageRoot, 'src', 'utils'));
-// 摄像头接入模块：落入 suite/shared/camera-inject（兼容全版本白名单热更新）
-const cameraInjectSrc = path.join(repoRoot, 'camera', 'inject');
-if (fs.existsSync(cameraInjectSrc)) {
-    const cameraInjectDst = path.join(stageRoot, 'shared', 'camera-inject');
-    fs.mkdirSync(cameraInjectDst, { recursive: true });
-    for (const entry of fs.readdirSync(cameraInjectSrc, { withFileTypes: true })) {
+// 摄像头接入模块：唯一口径是 suite/shared/camera-inject/*.mjs。
+// 和客户端热更新补丁（publish-app-release → shared/camera-inject）、云端 tarball
+// （publish-cloud-release → shared/camera-inject）保持同一路径，模块只会有一份真实副本；
+// sources.json 是用户真实人像数据，打包时永不带上（由 app-updater 的安装布局归一负责生成别名）。
+const CAMERA_INJECT_SOURCE_DIR = path.join(repoRoot, 'camera', 'inject');
+const CAMERA_INJECT_CANONICAL_DIR = path.join(stageRoot, 'shared', 'camera-inject');
+if (fs.existsSync(CAMERA_INJECT_SOURCE_DIR)) {
+    fs.mkdirSync(CAMERA_INJECT_CANONICAL_DIR, { recursive: true });
+    const stagedCameraModules = [];
+    for (const entry of fs.readdirSync(CAMERA_INJECT_SOURCE_DIR, { withFileTypes: true })) {
         if (!entry.isFile() || entry.name === 'sources.json' || !/\.mjs$/i.test(entry.name)) continue;
-        fs.copyFileSync(path.join(cameraInjectSrc, entry.name), path.join(cameraInjectDst, entry.name));
+        fs.copyFileSync(path.join(CAMERA_INJECT_SOURCE_DIR, entry.name), path.join(CAMERA_INJECT_CANONICAL_DIR, entry.name));
+        stagedCameraModules.push(entry.name);
     }
+    if (stagedCameraModules.length === 0) {
+        throw new Error(`camera/inject has no .mjs modules to stage into ${CAMERA_INJECT_CANONICAL_DIR}`);
+    }
+    console.log(`[stage-resources] camera-inject: ${stagedCameraModules.length} module(s) -> suite/shared/camera-inject`);
 }
 copyFile('src/config.js');
 copyFile('scripts/audit-adspower-profiles.js');

@@ -114,3 +114,25 @@ netd 的 `zstd-ad` 双向微字典开关是 `duplex_dir` + `duplex_refresh_sec` 
 ## 本仓库结构（2026-12-10 归档）
 
 - `scripts/` 可执行脚本；`configs/` 线上配置留档；`browser_camera/` 浏览器注入；`assets/` 大素材（不进版本库）。
+
+## 多路并发：netd 负载均衡（2026-12-11 实测）
+
+四台 GB10 各跑一份帧服务（`systemd --user lbsvc`，`--node <hostname>`），
+由 `spark-f2a2` 上的 `netd-lb.service` 用 router 池做 leastconn 分发：
+
+```
+pool.web.servers=192.168.3.10:8089,192.168.3.11:8089,192.168.3.12:8089,192.168.3.13:8089
+pool.web.balance=leastconn
+rules=lport:29290->pool:web      # 入口 http://192.168.3.10:29290
+```
+
+配置见 [configs/netd/lb.ini](configs/netd/lb.ini)。语法来自 xfrpc 源码
+`plugin_router.c`（`pool.<name>.<field>` + `->pool:<name>`）。
+
+| 场景 | 合计 | 单路 |
+|---|---|---|
+| 4 路并发 → 单节点 f9b3 | 54.2 fps / 46.7 Mbps | 13.5 fps |
+| **4 路并发 → 4 节点 LB** | **115.8 fps / 45.8 Mbps** | **29.0 fps** |
+| 8 路并发 → 4 节点 LB | 133.5 fps / 46.8 Mbps | 16.7 fps（瓶颈转到客户端 Wi-Fi ≈47 Mbps） |
+
+结论：4 路以内近线性扩展；超过 4 路后瓶颈是客户端出口，不是集群。

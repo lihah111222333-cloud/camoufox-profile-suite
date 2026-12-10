@@ -98,6 +98,24 @@ node camera/inject/set-source.mjs --list
 环境下次启动时由 `fingerprint/src/camoufox/profile.js` 的 `bindContext` 钩子自动注入，
 按 `profileName / name / id` 匹配，无需重启服务。
 
+### 打包与部署布局（唯一口径）
+
+源码只写在仓库的 `camera/inject/`，但**所有产出物里模块一律叫 `shared/camera-inject/*.mjs`**：
+
+| 产出物 | 脚本 | 落地路径 |
+|---|---|---|
+| 客户端热更新补丁 | `ops/scripts/publish-app-release.mjs --pack-patch` | tarball 内 `shared/camera-inject/` → 安装到 `<app>/Contents/Resources/resources/suite/shared/camera-inject/` |
+| 云端热更 tarball | `ops/scripts/publish-cloud-release.mjs` | `/opt/camoufox-cloud/shared/camera-inject/` |
+| macOS App 包 | `fingerprint/desktop/scripts/stage-resources.mjs` | `Resources/resources/suite/shared/camera-inject/` |
+
+- `sources.json` 是运行态用户数据（真实人像），**永不进任何发布物**，也永远不会被补丁覆盖。
+- 安装时 `app-updater.mjs` 负责布局归一：canonical 只留一份真实副本，
+  `<suite>/camera/inject` 与 `Resources/resources/camera/inject` 建成指向它的软链别名（软链不可用时退化为复制），
+  于是 `server.mjs` / `profile.js` 的新老候选路径都解析到同一份模块、同一份 `sources.json`。
+- 运行时候选顺序固定为 canonical 优先（`../shared/camera-inject` / `../../shared/camera-inject`），
+  旧 `camera/inject` 只是兜底，不要在新的打包脚本里再写回该前缀。
+
+
 ### Studio UI 的接口（已挂载）
 
 `desktop/server.mjs` 新增 `GET/POST /api/camera/source`（仅 loopback）：

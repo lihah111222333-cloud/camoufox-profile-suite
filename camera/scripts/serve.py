@@ -275,6 +275,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ok": True,
                 "frames": store.n, "width": store.w, "height": store.h, "fps": store.fps,
                 "kind": store.kind, "uptime_s": round(time.time() - STATE["started"], 1),
+                "node": ARGS.node,
                 "clients": STATE["clients"],
             })
 
@@ -392,6 +393,7 @@ def main() -> None:
     ap.add_argument("--workdir", default=os.path.expanduser("~/facecam/jobs"))
     ap.add_argument("--python", default=os.path.join(os.path.expanduser("~"), "facecam/.venv/bin/python"))
     ap.add_argument("--gestures", default=os.path.expanduser("~/facecam/gestures"))
+    ap.add_argument("--node", default=os.uname().nodename, help="实例标识，/health 里回显，便于验证负载均衡")
     global ARGS
     ARGS = ap.parse_args()
 

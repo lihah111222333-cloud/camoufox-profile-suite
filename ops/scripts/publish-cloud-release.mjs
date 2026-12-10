@@ -166,7 +166,29 @@ function walkAllowlistedFiles(repoRoot, relDir, { excludeSubdirs = new Set(), al
 }
 
 export function collectReleaseFiles(repoRoot = DEFAULT_REPO_ROOT) {
-    const files = new Set();
+    return collectReleaseEntries(repoRoot).map((entry) => entry.dst).sort();
+}
+
+// ---- 摄像头注入模块：唯一口径 ----
+// 源码仍写在 camera/inject/（开发/CLI 口径），但发布物里一律映射到 shared/camera-inject/：
+//   1. 云端 updater 的白名单只有 cloud-server/ desktop/ src/ shared/ scripts/，
+//      任何 camera/** 条目都会在 apply 时被 PATH_NOT_ALLOWLISTED 拒掉；
+//   2. shared/ 是所有客户端补丁白名单（desktop/ src/ shared/）的交集，唯一能跨版本无痛热更。
+// sources.json 是运行态用户数据（真实人像），永不进发布物。
+export const CAMERA_INJECT_SOURCE_DIR = 'camera/inject';
+export const CAMERA_INJECT_CANONICAL_DIR = 'shared/camera-inject';
+export const CAMERA_INJECT_MODULE_RE = /\.mjs$/i;
+export const CAMERA_INJECT_STORE_FILE = 'sources.json';
+
+/**
+ * 收集发布清单：每条 { src, dst }，src 是仓库内真实可读路径，dst 是 tarball 内路径。
+ * 绝大多数文件 src === dst；摄像头注入模块是唯一的重映射（camera/inject → shared/camera-inject）。
+ */
+export function collectReleaseEntries(repoRoot = DEFAULT_REPO_ROOT) {
+    const entries = new Map();
+    const add = (src, dst = src) => {
+        if (!entries.has(dst)) entries.set(dst, { src, dst });
+    };
     const realRepoRoot = fs.realpathSync(repoRoot);
 
     // 1. cloud-server/ excluding cloud-server/data/
@@ -174,7 +196,7 @@ export function collectReleaseFiles(repoRoot = DEFAULT_REPO_ROOT) {
         excludeSubdirs: new Set(['cloud-server/data']),
         _realRepoRoot: realRepoRoot
     })) {
-        files.add(rel);
+        add(rel);
     }
 
     // 2. desktop/*.mjs, desktop/package.json (top-level backend modules), and desktop/dist/ (if present)
@@ -183,30 +205,34 @@ export function collectReleaseFiles(repoRoot = DEFAULT_REPO_ROOT) {
         for (const ent of fs.readdirSync(desktopDir, { withFileTypes: true })) {
             if (!ent.isFile()) continue;
             if (ent.name.endsWith('.mjs') || ent.name === 'package.json') {
-                files.add(`desktop/${ent.name}`);
+                add(`desktop/${ent.name}`);
             }
         }
         for (const rel of walkAllowlistedFiles(repoRoot, 'desktop/dist', {
             allowDist: true,
             _realRepoRoot: realRepoRoot
         })) {
-            files.add(rel);
+            add(rel);
         }
     }
 
     // 3. src/ and shared/ (safely dereferences 1+3 intra-repo symlinks like src/camoufox -> ../fingerprint/src/camoufox)
     for (const rel of walkAllowlistedFiles(repoRoot, 'src', { _realRepoRoot: realRepoRoot })) {
-        files.add(rel);
+        add(rel);
     }
     for (const rel of walkAllowlistedFiles(repoRoot, 'shared', { _realRepoRoot: realRepoRoot })) {
-        files.add(rel);
+        add(rel);
     }
 
-    // 3.5 camera/inject —— 摄像头接入模块（server.mjs 与 src/camoufox/profile.js 会加载）
-    const cameraDir = path.join(repoRoot, 'camera', 'inject');
+    // 3.5 摄像头注入模块：camera/inject/*.mjs → shared/camera-inject/*.mjs（只搬 .mjs，绝不带 sources.json）
+    const cameraDir = path.join(repoRoot, CAMERA_INJECT_SOURCE_DIR);
     if (fs.existsSync(cameraDir)) {
-        for (const rel of walkAllowlistedFiles(repoRoot, 'camera/inject', { _realRepoRoot: realRepoRoot })) {
-            files.add(rel);
+        for (const rel of walkAllowlistedFiles(repoRoot, CAMERA_INJECT_SOURCE_DIR, { _realRepoRoot: realRepoRoot })) {
+            const base = rel.slice(CAMERA_INJECT_SOURCE_DIR.length + 1);
+            if (!base || base.includes('/')) continue;
+            if (!CAMERA_INJECT_MODULE_RE.test(base)) continue;
+            if (base === CAMERA_INJECT_STORE_FILE) continue;
+            add(rel, `${CAMERA_INJECT_CANONICAL_DIR}/${base}`);
         }
     }
 
@@ -214,11 +240,11 @@ export function collectReleaseFiles(repoRoot = DEFAULT_REPO_ROOT) {
     for (const rootFile of ['package.json', 'package-lock.json']) {
         const abs = path.join(repoRoot, rootFile);
         if (fs.existsSync(abs) && fs.lstatSync(abs).isFile()) {
-            files.add(rootFile);
+            add(rootFile);
         }
     }
 
-    return [...files].sort();
+    return [...entries.values()].sort((a, b) => (a.dst < b.dst ? -1 : a.dst > b.dst ? 1 : 0));
 }
 
 export function readReleaseVersion(repoRoot = DEFAULT_REPO_ROOT) {
@@ -236,11 +262,30 @@ export function readReleaseVersion(repoRoot = DEFAULT_REPO_ROOT) {
     return '0.0.0';
 }
 
+// 云端 updater 的真实白名单（ops/cloud-server/updater.mjs ALLOWED_PREFIXES / ALLOWED_EXACT_FILES）。
+// 在打包阶段先自检一遍：任何越界条目在这里就抛，而不是等上传后被 apply 拒掉。
+const CLOUD_PATCH_PREFIXES = ['cloud-server/', 'desktop/', 'src/', 'shared/', 'scripts/'];
+const CLOUD_PATCH_EXACT_FILES = new Set(['package.json', 'package-lock.json']);
+
+export function isCloudPatchPath(rel) {
+    const clean = String(rel || '').replace(/\/+$/, '');
+    if (!clean || clean === '.') return false;
+    if (clean === '.env' || clean.startsWith('cloud-server/data/') || clean === 'cloud-server/data') return false;
+    if (CLOUD_PATCH_EXACT_FILES.has(clean)) return true;
+    return CLOUD_PATCH_PREFIXES.some((prefix) => clean === prefix.slice(0, -1) || clean.startsWith(prefix));
+}
+
 export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = '' } = {}) {
-    const files = collectReleaseFiles(repoRoot);
-    if (files.length === 0) {
+    const entries = collectReleaseEntries(repoRoot);
+    if (entries.length === 0) {
         throw new Error('No allowlisted release files found to package');
     }
+    for (const entry of entries) {
+        if (!isCloudPatchPath(entry.dst)) {
+            throw new Error(`Release entry outside cloud updater allowlist: ${entry.dst} (source: ${entry.src})`);
+        }
+    }
+    const files = entries.map((entry) => entry.dst);
 
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-publish-release-'));
     const stageDir = path.join(tmpDir, 'stage');
@@ -251,9 +296,9 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
         // Materialize allowlisted files as regular files (zero symlinks) so 1+3 intra-repo symlinks
         // pack cleanly and satisfy updater.mjs strict SYMLINK_FORBIDDEN verification.
         fs.mkdirSync(stageDir, { recursive: true });
-        for (const rel of files) {
-            const srcAbs = fs.realpathSync(path.join(repoRoot, rel));
-            const dstAbs = path.join(stageDir, rel);
+        for (const entry of entries) {
+            const srcAbs = fs.realpathSync(path.join(repoRoot, entry.src));
+            const dstAbs = path.join(stageDir, entry.dst);
             fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
             fs.copyFileSync(srcAbs, dstAbs);
         }

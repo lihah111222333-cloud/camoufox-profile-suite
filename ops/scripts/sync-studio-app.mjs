@@ -157,15 +157,32 @@ const distCopiedCount = syncTreeRecursive(
     path.join(APP_SUITE_ROOT, 'desktop', 'dist'),
     'desktop/dist'
 );
+// 摄像头注入模块：唯一口径是 suite/shared/camera-inject（与热更新补丁、云端 tarball、app 包一致）。
+// 老版本候选路径 Resources/resources/camera/inject 只用软链指过去，避免出现两份互不可见的 sources.json。
 const cameraInjectCopiedCount = syncTreeRecursive(
     path.join(REPO_ROOT, 'camera', 'inject'),
     path.join(APP_SUITE_ROOT, 'shared', 'camera-inject'),
     'shared/camera-inject'
-) + syncTreeRecursive(
-    path.join(REPO_ROOT, 'camera', 'inject'),
-    path.join(APP_SUITE_ROOT, '..', 'camera', 'inject'),
-    'camera/inject'
 );
+const cameraLegacyAlias = path.join(APP_SUITE_ROOT, '..', 'camera', 'inject');
+try {
+    fs.mkdirSync(path.dirname(cameraLegacyAlias), { recursive: true });
+    const existing = fs.lstatSync(cameraLegacyAlias, { throwIfNoEntry: false });
+    if (existing && existing.isSymbolicLink()) {
+        fs.unlinkSync(cameraLegacyAlias);
+    } else if (existing && existing.isDirectory()) {
+        // 旧布局遗留的真实目录：仅当里面没有用户 sources.json 时才清掉换成软链
+        const legacyStore = path.join(cameraLegacyAlias, 'sources.json');
+        if (!fs.existsSync(legacyStore)) fs.rmSync(cameraLegacyAlias, { recursive: true, force: true });
+        else console.warn(`[sync-studio-app] keeping legacy real dir ${cameraLegacyAlias} (has user sources.json)`);
+    }
+    if (!fs.existsSync(cameraLegacyAlias)) {
+        fs.symlinkSync(path.join('..', 'suite', 'shared', 'camera-inject'), cameraLegacyAlias, 'dir');
+        console.log(`[sync-studio-app] camera/inject -> ../suite/shared/camera-inject (alias)`);
+    }
+} catch (err) {
+    console.warn(`[sync-studio-app] camera legacy alias skipped: ${err?.message || err}`);
+}
 const runtimeAssetCopiedCount = netdCopiedCount + extCopiedCount + cameraInjectCopiedCount;
 const assetCopiedCount = runtimeAssetCopiedCount + distCopiedCount;
 

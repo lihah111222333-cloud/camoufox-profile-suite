@@ -7,14 +7,29 @@ import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
-// 摄像头模块按候选路径自适配加载：开发仓库 ../../camera/inject、全版本白名单热更新 ../shared/camera-inject、
-// 以及旧版打包布局 ../camera/inject 与 ./camera/inject；全部失败时降级为 null，不影响服务启动。
+// 摄像头模块唯一口径是 <部署根>/shared/camera-inject/（热更新补丁、云端 tarball、App 包都只打包到那里），
+// 因此候选顺序把它排第一；后面的 camera/inject 变体只用于兼容老版本安装布局（开发仓库 / 旧 tarball /
+// dev-synced App 的 legacy 目录）。全部失败时降级为 null，不影响服务启动。
+// 注意：store.mjs 的 sources.json 读的是「被加载模块所在目录」，所以顺序必须稳定，
+// 否则同一台机器上会出现两份互不可见的 sources.json。
+const cameraInject = await (async () => {
+    for (const spec of ['../../camera/inject/camoufox-camera.mjs', '../camera/inject/camoufox-camera.mjs',
+                        '../shared/camera-inject/camoufox-camera.mjs', './camera/inject/camoufox-camera.mjs']) {
+        try {
+            return await import(new URL(spec, import.meta.url).href);
+        } catch {
+            /* 尝试下一个候选路径 */
+        }
+    }
+    return null;
+})();
+
 const cameraStore = await (async () => {
     for (const spec of [
-        '../../camera/inject/store.mjs',
         '../shared/camera-inject/store.mjs',
         '../camera/inject/store.mjs',
-        './camera/inject/store.mjs'
+        './camera/inject/store.mjs',
+        '../../camera/inject/store.mjs'
     ]) {
         try {
             return await import(new URL(spec, import.meta.url).href);
@@ -8429,13 +8444,20 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 const { firefox } = await import('playwright-core');
                 const geoPermissionPref = launchBundle.firefoxUserPrefs?.['permissions.default.geo'];
                 const shouldPassPlaywrightGeo = geoPermissionPref !== 0;
+                // 摄像头注入：桌面启动这条路以前完全没挂注入器，导致页面里 gUM 仍是原生（e2e 实测）
+                const cameraOptions = cameraInject
+                    ? cameraInject.resolveCameraOptions(undefined, profile?.name || profile?.id)
+                    : null;
+                const mergedPrefs = cameraOptions && cameraInject
+                    ? { ...launchBundle.firefoxUserPrefs, ...cameraInject.cameraFirefoxPrefs(cameraOptions) }
+                    : launchBundle.firefoxUserPrefs;
                 const pwContext = await firefox.launchPersistentContext(browserDataDir, {
                     executablePath: executable,
                     headless: false,
                     timeout: 40_000,
                     args: ['--no-remote'],
                     env: nativeLogEnv,
-                    firefoxUserPrefs: launchBundle.firefoxUserPrefs,
+                    firefoxUserPrefs: mergedPrefs,
                     viewport: null,
                     colorScheme: null,
                     reducedMotion: null,
@@ -8446,6 +8468,16 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     ...(shouldPassPlaywrightGeo ? { geolocation: geoLocale.geolocation } : {})
                 });
                 session.pwContext = pwContext;
+                if (cameraOptions && cameraInject) {
+                    try {
+                        const armed = await cameraInject.installCameraInjection(pwContext, cameraOptions);
+                        session.cameraInjected = Boolean(armed);
+                        console.log('[camera.inject]', JSON.stringify({ profile: profile?.name, armed, mode: cameraOptions.mode }));
+                    } catch (error) {
+                        session.cameraInjected = false;
+                        console.error('[camera.inject.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
+                    }
+                }
                 if (isLaunchCancelled()) {
                     await session.closeAsync();
                     throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');

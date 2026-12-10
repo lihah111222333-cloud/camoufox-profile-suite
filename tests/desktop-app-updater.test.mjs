@@ -6,8 +6,11 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { createCloudGateway } from '../ops/cloud-server/gateway.mjs';
 import { compareSemver, createDesktopAppUpdater } from '../fingerprint/desktop/app-updater.mjs';
+import { buildAppHotPatch, stageCameraInjectModules } from '../ops/scripts/publish-app-release.mjs';
+import { buildReleaseTarball, collectReleaseEntries, isCloudPatchPath } from '../ops/scripts/publish-cloud-release.mjs';
 
 function buildPatchTarGz(filesMap) {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-patch-build-'));
@@ -586,6 +589,7 @@ test('hot-patch applies shared/camera-inject modules seamlessly while preserving
     fs.writeFileSync(path.join(stage, 'desktop', 'package.json'), JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.35' }));
     fs.writeFileSync(path.join(stage, 'desktop', 'server.mjs'), 'export const CAMERA_PATCH_OK = true;\n');
     fs.writeFileSync(path.join(stage, 'shared', 'camera-inject', 'store.mjs'), 'export const STORE_V = 2;\n');
+    fs.writeFileSync(path.join(stage, 'shared', 'camera-inject', 'camoufox-camera.mjs'), 'export const CAM_V = 2;\n');
     fs.writeFileSync(path.join(stage, 'shared', 'camera-inject', 'sources.json'), '{"profiles":{"attacker":"wipe"}}');
     const tarPath = path.join(tmpRoot, 'patch.tar.gz');
     execFileSync('tar', ['-czf', tarPath, '-C', stage, '.'], { stdio: 'pipe' });
@@ -618,8 +622,164 @@ test('hot-patch applies shared/camera-inject modules seamlessly while preserving
             '{"profiles":{"my-acct":{"mode":"image"}}}',
             'hot-patch must never overwrite user sources.json'
         );
+
+        // 唯一口径：canonical 是唯一真实副本，其余候选路径必须是解析到同一份模块的别名
+        const canonicalDir = fs.realpathSync(path.join(suiteDir, 'shared', 'camera-inject'));
+        const resolvable = [
+            path.join(suiteDir, 'camera', 'inject'), // server.mjs ../camera/inject、profile.js ../../camera/inject
+            path.join(tmpRoot, 'camera', 'inject')   // server.mjs ../../camera/inject、profile.js ../../../camera/inject
+        ];
+        for (const dir of resolvable) {
+            for (const name of ['store.mjs', 'camoufox-camera.mjs']) {
+                const abs = path.join(dir, name);
+                assert.ok(fs.existsSync(abs), `camera module must stay resolvable at ${abs}`);
+                assert.equal(
+                    fs.readFileSync(abs, 'utf8'),
+                    fs.readFileSync(path.join(canonicalDir, name), 'utf8'),
+                    `${abs} must serve the canonical module bytes`
+                );
+            }
+            // 同一份 sources.json 只能有一个：软链别名必须落到 canonical，真实目录则不得自带 store
+            if (fs.lstatSync(dir).isSymbolicLink()) {
+                assert.equal(fs.realpathSync(dir), canonicalDir, `${dir} must be an alias of the canonical camera dir`);
+                assert.ok(
+                    fs.realpathSync(path.join(dir, 'sources.json')) === path.join(canonicalDir, 'sources.json'),
+                    `${dir}/sources.json must be the canonical store`
+                );
+            } else {
+                assert.ok(!fs.existsSync(path.join(dir, 'sources.json')), `${dir} must not hold a second camera store`);
+            }
+        }
+        assert.equal(res.cameraInject.canonical.length, 2);
     } finally {
         await srv.close();
         fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('legacy camera/inject patch still installs and is normalized into shared/camera-inject', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cam-legacy-'));
+    const stage = path.join(tmpRoot, 'stage');
+    fs.mkdirSync(path.join(stage, 'desktop'), { recursive: true });
+    fs.mkdirSync(path.join(stage, 'camera', 'inject'), { recursive: true });
+    fs.writeFileSync(path.join(stage, 'desktop', 'package.json'), JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.36' }));
+    fs.writeFileSync(path.join(stage, 'desktop', 'server.mjs'), 'export const LEGACY_CAMERA_PATCH = true;\n');
+    fs.writeFileSync(path.join(stage, 'camera', 'inject', 'store.mjs'), 'export const LEGACY_STORE_V = 3;\n');
+    fs.writeFileSync(path.join(stage, 'camera', 'inject', 'sources.json'), '{"profiles":{"attacker":"wipe"}}');
+    const tarPath = path.join(tmpRoot, 'legacy-patch.tar.gz');
+    execFileSync('tar', ['-czf', tarPath, '-C', stage, '.'], { stdio: 'pipe' });
+    const patchBuf = fs.readFileSync(tarPath);
+
+    const srv = startMockReleaseServer(patchBuf, 'Camoufox-Cloud-patch-1.1.36.tar.gz', (req, res, meta) => {
+        serveRangeSlice(req, res, meta);
+    });
+    try {
+        const base = await srv.listen();
+        const suiteDir = createMockSuite(tmpRoot, 'suite', base);
+        // 老版本装出来的 App 只有 legacy 目录，里面已有用户配置
+        const legacyStore = path.join(suiteDir, 'shared', 'camera-inject', 'sources.json');
+        fs.mkdirSync(path.dirname(legacyStore), { recursive: true });
+        fs.writeFileSync(legacyStore, '{"profiles":{"my-acct":{"mode":"frames"}}}');
+
+        const upd = createDesktopAppUpdater({
+            edition: 'client',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            baseDir: path.join(suiteDir, 'desktop'),
+            parentPid: 0,
+            cacheDir: path.join(tmpRoot, 'cache')
+        });
+
+        const res = await upd.installUpdate();
+        assert.equal(res.ok, true, 'legacy camera/inject patch prefix must stay installable');
+        // 旧格式仍然先就地落地
+        assert.match(fs.readFileSync(path.join(suiteDir, 'camera', 'inject', 'store.mjs'), 'utf8'), /LEGACY_STORE_V = 3/);
+        // 但必须归一到唯一口径，否则新 loader 读不到这次更新
+        assert.match(fs.readFileSync(path.join(suiteDir, 'shared', 'camera-inject', 'store.mjs'), 'utf8'), /LEGACY_STORE_V = 3/);
+        assert.equal(
+            fs.readFileSync(legacyStore, 'utf8'),
+            '{"profiles":{"my-acct":{"mode":"frames"}}}',
+            'legacy patch must never overwrite user sources.json'
+        );
+        assert.ok(!fs.existsSync(path.join(suiteDir, 'camera', 'inject', 'sources.json')), 'alias dir must not gain a second store');
+    } finally {
+        await srv.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('release packaging keeps a single camera-inject layout across cloud tarball and app hot-patch', () => {
+    const fixture = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cam-layout-'));
+    try {
+        fs.mkdirSync(path.join(fixture, 'cloud-server'), { recursive: true });
+        fs.mkdirSync(path.join(fixture, 'desktop'), { recursive: true });
+        fs.mkdirSync(path.join(fixture, 'camera', 'inject'), { recursive: true });
+        fs.writeFileSync(path.join(fixture, 'package.json'), JSON.stringify({ name: 'fixture', version: '1.0.0' }));
+        fs.writeFileSync(path.join(fixture, 'cloud-server', 'gateway.mjs'), 'export const ok = true;\n');
+        fs.writeFileSync(path.join(fixture, 'desktop', 'package.json'), JSON.stringify({ version: '1.1.36' }));
+        fs.writeFileSync(path.join(fixture, 'desktop', 'server.mjs'), 'export const s = 1;\n');
+        fs.writeFileSync(path.join(fixture, 'camera', 'inject', 'store.mjs'), 'export const STORE_V = 9;\n');
+        fs.writeFileSync(path.join(fixture, 'camera', 'inject', 'camoufox-camera.mjs'), 'export const CAM_V = 9;\n');
+        fs.writeFileSync(path.join(fixture, 'camera', 'inject', 'set-source.mjs'), 'export const CLI = 9;\n');
+        fs.writeFileSync(path.join(fixture, 'camera', 'inject', 'sources.json'), '{"profiles":{"real-person":"data:image/jpeg;base64,AAA"}}');
+
+        const entries = collectReleaseEntries(fixture);
+        const dsts = entries.map((entry) => entry.dst);
+        assert.ok(dsts.includes('shared/camera-inject/store.mjs'), 'cloud tarball must carry camera modules under shared/camera-inject');
+        assert.ok(dsts.includes('shared/camera-inject/camoufox-camera.mjs'));
+        assert.ok(dsts.includes('shared/camera-inject/set-source.mjs'));
+        assert.ok(!dsts.some((rel) => rel.startsWith('camera/')), 'cloud tarball must not contain the non-allowlisted camera/ prefix');
+        assert.ok(!dsts.some((rel) => rel.endsWith('sources.json')), 'sources.json is runtime user data and must never ship');
+        for (const rel of dsts) {
+            assert.ok(isCloudPatchPath(rel), `cloud updater would reject ${rel}`);
+        }
+        // 同一份源文件被映射到 canonical 路径
+        const storeEntry = entries.find((entry) => entry.dst === 'shared/camera-inject/store.mjs');
+        assert.equal(storeEntry.src, 'camera/inject/store.mjs');
+
+        const pkg = buildReleaseTarball(fixture);
+        const tarPath = path.join(fixture, 'cloud.tar.gz');
+        fs.writeFileSync(tarPath, pkg.buffer);
+        const tarEntries = execFileSync('tar', ['-tzf', tarPath], { encoding: 'utf8' })
+            .split('\n')
+            .map((line) => line.trim().replace(/^\.\//, ''))
+            .filter(Boolean);
+        assert.ok(tarEntries.includes('shared/camera-inject/store.mjs'));
+        assert.ok(!tarEntries.some((rel) => rel.startsWith('camera/')));
+        assert.ok(!tarEntries.some((rel) => rel.includes('sources.json')));
+
+        // 客户端打包同一口径：只搬 .mjs 到 shared/camera-inject
+        const dst = path.join(fixture, 'stage-shared-camera');
+        const staged = stageCameraInjectModules(path.join(fixture, 'camera', 'inject'), dst);
+        assert.deepEqual(staged, ['camoufox-camera.mjs', 'set-source.mjs', 'store.mjs']);
+        assert.ok(!fs.existsSync(path.join(dst, 'sources.json')));
+    } finally {
+        fs.rmSync(fixture, { recursive: true, force: true });
+    }
+});
+
+test('real app hot-patch build lands camera modules only under shared/camera-inject', () => {
+    const repoCameraDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'camera', 'inject');
+    if (!fs.existsSync(repoCameraDir)) return; // 子仓未检出时跳过（远端工作区应始终带有 camera/）
+    const moduleNames = fs.readdirSync(repoCameraDir).filter((name) => /\.mjs$/i.test(name));
+    if (moduleNames.length === 0) return;
+
+    const built = buildAppHotPatch('client', '9.9.9');
+    try {
+        const entries = execFileSync('tar', ['-tzf', built.filePath], { encoding: 'utf8' })
+            .split('\n')
+            .map((line) => line.trim().replace(/^\.\//, ''))
+            .filter(Boolean);
+        for (const name of moduleNames) {
+            assert.ok(
+                entries.includes(`shared/camera-inject/${name}`),
+                `app hot-patch must carry camera module at shared/camera-inject/${name}`
+            );
+        }
+        assert.ok(!entries.some((rel) => rel.startsWith('camera/')), 'app hot-patch must not carry the legacy camera/ prefix');
+        assert.ok(!entries.some((rel) => rel.endsWith('sources.json')), 'app hot-patch must never carry sources.json');
+        assert.deepEqual(built.cameraModules, [...moduleNames].sort());
+    } finally {
+        fs.rmSync(built.tmpRoot, { recursive: true, force: true });
     }
 });
