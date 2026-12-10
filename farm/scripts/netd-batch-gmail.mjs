@@ -109,6 +109,7 @@ function parseArgs(argv, env = process.env) {
         dryRun: false,
         relayTunnel: false,
         browser: 'camoufox',
+        os: String((env && env.FARM_OS) || '').trim().toLowerCase() || 'windows',
         locale: defaultLocale,
         perTunnel: Number((env && env.BATCH_PER_TUNNEL) || '') || 4, // 单条隧道承载几个浏览器（1 = 每账号独占一条）
         reapOrphans: false,
@@ -131,6 +132,7 @@ function parseArgs(argv, env = process.env) {
         else if (k === '--relay-tunnel') a.relayTunnel = true;
         else if (k === '--relay-host') { const v = valueOf(i); if (v !== undefined) { a.relayHost = String(v); i++; } }
         else if (k === '--browser') { const v = valueOf(i); if (v !== undefined) { a.browser = String(v).toLowerCase(); i++; } }
+        else if (k === '--os') { const v = valueOf(i); if (v !== undefined) { a.os = String(v).toLowerCase(); i++; } }
         else if (k === '--locale') { const v = valueOf(i); if (v !== undefined) { a.locale = String(v).trim(); i++; } }
         else if (k === '--per-tunnel') { const v = valueOf(i); if (v !== undefined) { a.perTunnel = Math.max(1, Number(v) || 1); i++; } }
         else if (k === '--profile-prefix') { const v = valueOf(i); if (v !== undefined) { a.profilePrefix = String(v); i++; } }
@@ -604,12 +606,16 @@ function resolveLocale(localeOpt, countryOrLocale) {
     return raw.replace(/_/g, '-');
 }
 
+function normalizeProxyServer(server) {
+    return String(server).replace(/^socks5h:\/\//i, 'socks5://');
+}
+
 function normalizeProxyOption(proxy) {
     if (!proxy) return undefined;
-    if (typeof proxy === 'string') return { server: proxy };
+    if (typeof proxy === 'string') return { server: normalizeProxyServer(proxy) };
     if (proxy.server) {
         return {
-            server: proxy.server,
+            server: normalizeProxyServer(proxy.server),
             ...(proxy.username ? { username: proxy.username } : {}),
             ...(proxy.password ? { password: proxy.password } : {})
         };
@@ -629,10 +635,11 @@ function normalizeProxyOption(proxy) {
  * - locale 传 [primaryLocale, primaryLang]（如 ['en-US', 'en']），确保 CAMOU_CONFIG 的 locale:language/region/all 一致；
  *   原先给 Camoufox() 传 vi-VN 后再在 newContext({ locale: 'en-US' }) 覆写会被 C++ MaskConfig 盖掉；
  * - timezone 写入 config.timezone（Camoufox 不识别顶层 timezone_id）；
- * - firefox_user_prefs 同步写 intl.accept_languages 与 intl.locale.requested；
+ * - firefox_user_prefs 同步写 intl.accept_languages 与 intl.locale.requested；存在 proxy 时强制开启远端 DNS、禁直连回退与禁 TRR；
  * - geoip 保持 false，避免经代理探测出口 IP 抖动导致启动失败。
  */
 function buildCamoufoxLaunchOptions({
+    os: targetOs = 'windows',
     proxy,
     locale = 'en-US',
     countryLocale,
@@ -656,15 +663,22 @@ function buildCamoufoxLaunchOptions({
     }
 
     const proxyOpt = normalizeProxyOption(proxy);
+    const firefoxUserPrefs = {
+        'intl.accept_languages': acceptLanguages,
+        'intl.locale.requested': primaryLocale
+    };
+    if (proxyOpt) {
+        firefoxUserPrefs['network.proxy.socks_remote_dns'] = true;
+        firefoxUserPrefs['network.proxy.failover_direct'] = false;
+        firefoxUserPrefs['network.trr.mode'] = 5;
+    }
     const opts = {
+        os: targetOs || 'windows',
         headless: Boolean(headless),
         i_know_what_im_doing: true,
         geoip: false,
         locale: localeList,
-        firefox_user_prefs: {
-            'intl.accept_languages': acceptLanguages,
-            'intl.locale.requested': primaryLocale
-        },
+        firefox_user_prefs: firefoxUserPrefs,
         config
     };
     if (proxyOpt) {
@@ -687,45 +701,15 @@ function buildSignupUrl(locale = 'en-US') {
 }
 
 /**
- * 把 Google 账号流程的界面语言钉在英语上——在**网络层**做。
- * 2026-12-06 实测：camoufox 指纹层会按设备语种重写每个请求的 Accept-Language，
- * 同一轮里 hl 从 vi→az→bs→ca→cy→cs→es-ES 乱跳，每次切语言整页重渲染，
- * 把刚填好的生日/性别抹掉，表现成「birthday/username 卡住」的连环误报。
- * 启动层 prefs 是第一道；这里对 document 请求再改写 hl 与 accept-language，语言只由本函数决定。
+ * 界面语言已由 buildCamoufoxLaunchOptions（locale + firefox_user_prefs）与 buildSignupUrl 的 hl= 参数统一驱动。
+ * 不再通过 page.route 拦截重写 accept-language（仅改 document 会造成同页 XHR/fetch 语言撕裂、引入 Chromium q=0.9 步长并禁用 HTTP 缓存）。
+ * 保留函数签名以兼容现有调用方。
  */
-async function pinUiLanguage(page) {
-    try {
-        await page.route('**/*', async (route) => {
-            const req = route.request();
-            if (req.resourceType() !== 'document') return route.continue();
-            let u;
-            try {
-                u = new URL(req.url());
-            } catch {
-                return route.continue();
-            }
-            const host = u.hostname;
-            const isGoogleDoc = host === 'accounts.google.com'
-                || host === 'www.google.com'
-                || host === 'g.co'
-                || host === 'accounts.youtube.com';
-            if (!isGoogleDoc) return route.continue();
-            u.searchParams.set('hl', 'en');
-            const headers = { ...req.headers(), 'accept-language': 'en-US,en;q=0.9' };
-            try {
-                return await route.continue({ url: u.toString(), headers });
-            } catch {
-                return route.continue();
-            }
-        });
-        return true;
-    } catch (err) {
-        warn('语言钉住失败（路由不可用），界面语言可能不稳定', { message: String(err?.message || err).split('\n')[0] });
-        return false;
-    }
+async function pinUiLanguage(_page) {
+    return true;
 }
 
-async function launchBrowser({ proxy, locale = 'en-US', countryLocale, timezone, headless = true, browser = 'camoufox', chromePath, storageState }) {
+async function launchBrowser({ os: targetOs = 'windows', proxy, locale = 'en-US', countryLocale, timezone, headless = true, browser = 'camoufox', chromePath, storageState }) {
     const effectiveLocale = resolveLocale(locale, countryLocale);
     const proxyOpt = normalizeProxyOption(proxy) || null;
 
@@ -773,6 +757,7 @@ async function launchBrowser({ proxy, locale = 'en-US', countryLocale, timezone,
     // 时区通过 config.timezone + context.timezoneId 双保险对齐出口国家，context 不传 locale 避免与 MaskConfig 冲突。
     const { Camoufox } = await import('camoufox');
     const launchOpts = buildCamoufoxLaunchOptions({
+        os: targetOs || 'windows',
         proxy: proxyOpt,
         locale: effectiveLocale,
         timezone,
@@ -2187,7 +2172,7 @@ async function dumpFailureEvidence(page, { index, profileId, step, profilesRoot 
 // ---------------------------------------------------------------------------
 // 单账号注册（出口代理设备 + 同国家短信 SIM + 注册 + 绑 2FA）
 // ---------------------------------------------------------------------------
-async function createOne({ client, pool, index, country, usedSims, headless, manual, chromePath, browser: browserKind, locale = 'en-US', output, profilePrefix, profilesRoot }) {
+async function createOne({ client, pool, index, country, usedSims, headless, manual, chromePath, browser: browserKind, os: targetOs = 'windows', locale = 'en-US', output, profilePrefix, profilesRoot }) {
     const profileId = profileIdFor(profilePrefix, index);
     const profile = loadProfile(profileId, profilesRoot);
     const stickySn = profile.binding?.proxySn || null;
@@ -2255,6 +2240,7 @@ async function createOne({ client, pool, index, country, usedSims, headless, man
     try {
         const effectiveLocale = resolveLocale(locale, meta.locale);
         const launched = await launchBrowser({
+            os: targetOs,
             proxy: proxyDev.proxy,
             locale: effectiveLocale,
             countryLocale: meta.locale,
@@ -2594,6 +2580,7 @@ async function main() {
                     manual: args.manual,
                     chromePath: args.chromePath,
                     browser: args.browser,
+                    os: args.os,
                     locale: args.locale,
                     output,
                     profilePrefix: args.profilePrefix,
@@ -2644,8 +2631,10 @@ export {
     normalizePhone,
     parseArgs,
     resolveLocale,
+    normalizeProxyOption,
     buildCamoufoxLaunchOptions,
     buildSignupUrl,
+    pinUiLanguage,
     ManualIntervention,
     MONTH_NAMES,
     MONTH_LABEL_PATTERNS,

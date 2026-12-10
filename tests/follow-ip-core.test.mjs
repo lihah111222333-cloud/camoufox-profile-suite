@@ -253,9 +253,10 @@ test('P1 #19: ensureGeoipMmdbReady skips downloadMmdb when local mmdb is fresh a
 });
 
 test('P2 #24: selectCoherentSpeechVoices returns coherent OS-authentic voices for SEA and newly added locales', () => {
-    // macOS authentic Apple voices from voice-uris.json / voice-manifests.json
+    // macOS authentic Apple voices from voice-uris.json / voice-manifests.json (urn:moz-tts:osx:com.apple.*)
+    const isMacVoiceUri = (uri) => /^(?:urn:moz-tts:osx:)?com\.apple\./.test(String(uri || ''));
     const macVi = selectCoherentSpeechVoices('macos', 'vi-VN');
-    assert.ok(macVi.every((v) => v.voiceURI.startsWith('com.apple.')));
+    assert.ok(macVi.every((v) => isMacVoiceUri(v.voiceURI)));
     assert.equal(macVi[0].default, true);
     assert.equal(macVi[0].lang, 'vi-VN');
 
@@ -275,12 +276,12 @@ test('P2 #24: selectCoherentSpeechVoices returns coherent OS-authentic voices fo
     for (const lang of ['km-KH', 'lo-LA', 'my-MM', 'fil-PH']) {
         const voices = selectCoherentSpeechVoices('macos', lang);
         assert.ok(voices.length > 0);
-        assert.ok(voices.every((v) => v.voiceURI.startsWith('com.apple.')));
+        assert.ok(voices.every((v) => isMacVoiceUri(v.voiceURI)));
         assert.equal(voices.filter((v) => v.default).length, 1);
         assert.equal(voices[0].default, true);
     }
 
-    // Linux speechd authentic voices for SEA locales (vi, ms, th, id, bn, my)
+    // Linux speechd authentic voices for SEA locales (vi, ms, th, id, bn, my): stock Linux Firefox has 0 default voices, ordered matched-first
     for (const [lang, expectedPrefix] of [
         ['vi-VN', 'vi'],
         ['ms-MY', 'ms'],
@@ -291,15 +292,15 @@ test('P2 #24: selectCoherentSpeechVoices returns coherent OS-authentic voices fo
     ]) {
         const voices = selectCoherentSpeechVoices('linux', lang);
         assert.ok(voices.every((v) => v.voiceURI.startsWith('urn:moz-tts:speechd:')));
-        assert.equal(voices[0].default, true);
+        assert.equal(voices.every((v) => v.default === false && v.isDefault === false), true);
         assert.ok(
             voices[0].lang.toLowerCase().startsWith(expectedPrefix),
-            `Expected linux default voice for ${lang} to match ${expectedPrefix}, got ${voices[0].lang}`
+            `Expected linux primary voice for ${lang} to match ${expectedPrefix}, got ${voices[0].lang}`
         );
     }
 
     // Ensure strict OS URI partitioning remains intact across entire catalog
     assert.ok(OS_SPEECH_VOICES_CATALOG.windows.every((v) => v.name.includes('Microsoft') && v.voiceURI.startsWith('urn:moz-tts:sapi:')));
-    assert.ok(OS_SPEECH_VOICES_CATALOG.macos.every((v) => v.voiceURI.startsWith('com.apple.')));
+    assert.ok(OS_SPEECH_VOICES_CATALOG.macos.every((v) => isMacVoiceUri(v.voiceURI)));
     assert.ok(OS_SPEECH_VOICES_CATALOG.linux.every((v) => v.voiceURI.startsWith('urn:moz-tts:speechd:')));
 });

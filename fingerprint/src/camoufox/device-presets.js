@@ -55,6 +55,10 @@ import {
     scaleGpuExecutionDurationMs,
     validateGpuPerformanceScalingCoherence
 } from './gpu-performance-scaler.js';
+import {
+    getInstalledCamoufoxMajorVersion,
+    selectHostAffinityPresetPool
+} from './launch-profile-builder.js';
 
 export {
     SENSITIVE_LOCAL_PORT_CATALOG,
@@ -140,6 +144,7 @@ export const OS_FONT_CATALOG = Object.freeze({
         'Nirmala UI',
         'PMingLiU-ExtB',
         'Palatino Linotype',
+        'Sans Serif Collection',
         'Segoe Fluent Icons',
         'Segoe MDL2 Assets',
         'Segoe Print',
@@ -152,6 +157,7 @@ export const OS_FONT_CATALOG = Object.freeze({
         'Segoe UI Semibold',
         'Segoe UI Semilight',
         'Segoe UI Symbol',
+        'Segoe UI Variable',
         'Segoe UI Variable Display',
         'Segoe UI Variable Small',
         'Segoe UI Variable Text',
@@ -465,53 +471,53 @@ export const OS_SPEECH_VOICES_CATALOG = Object.freeze({
         Object.freeze({ name: 'Microsoft Paulina Desktop - Polish', lang: 'pl-PL', voiceURI: 'urn:moz-tts:sapi:Microsoft Paulina Desktop - Polish?pl-PL' })
     ]),
     macos: Object.freeze([
-        Object.freeze({ name: 'Samantha', lang: 'en-US', voiceURI: 'com.apple.speech.synthesis.voice.samantha' }),
-        Object.freeze({ name: 'Alex', lang: 'en-US', voiceURI: 'com.apple.speech.synthesis.voice.Alex' }),
-        Object.freeze({ name: 'Victoria', lang: 'en-US', voiceURI: 'com.apple.speech.synthesis.voice.Victoria' }),
-        Object.freeze({ name: 'Fred', lang: 'en-US', voiceURI: 'com.apple.speech.synthesis.voice.Fred' }),
-        Object.freeze({ name: 'Daniel', lang: 'en-GB', voiceURI: 'com.apple.voice.compact.en-GB.Daniel' }),
-        Object.freeze({ name: 'Karen', lang: 'en-AU', voiceURI: 'com.apple.voice.compact.en-AU.Karen' }),
-        Object.freeze({ name: 'Moira', lang: 'en-IE', voiceURI: 'com.apple.voice.compact.en-IE.Moira' }),
-        Object.freeze({ name: 'Rishi', lang: 'en-IN', voiceURI: 'com.apple.voice.compact.en-IN.Rishi' }),
-        Object.freeze({ name: 'Tessa', lang: 'en-ZA', voiceURI: 'com.apple.voice.compact.en-ZA.Tessa' }),
-        Object.freeze({ name: 'Anna', lang: 'de-DE', voiceURI: 'com.apple.voice.compact.de-DE.Anna' }),
-        Object.freeze({ name: 'Thomas', lang: 'fr-FR', voiceURI: 'com.apple.voice.compact.fr-FR.Thomas' }),
-        Object.freeze({ name: 'Amelie', lang: 'fr-CA', voiceURI: 'com.apple.voice.compact.fr-CA.Amelie' }),
-        Object.freeze({ name: 'Monica', lang: 'es-ES', voiceURI: 'com.apple.voice.compact.es-ES.Monica' }),
-        Object.freeze({ name: 'Paulina', lang: 'es-MX', voiceURI: 'com.apple.voice.compact.es-MX.Paulina' }),
-        Object.freeze({ name: 'Alice', lang: 'it-IT', voiceURI: 'com.apple.voice.compact.it-IT.Alice' }),
-        Object.freeze({ name: 'Kyoko', lang: 'ja-JP', voiceURI: 'com.apple.voice.compact.ja-JP.Kyoko' }),
-        Object.freeze({ name: 'Yuna', lang: 'ko-KR', voiceURI: 'com.apple.voice.compact.ko-KR.Yuna' }),
-        Object.freeze({ name: 'Ting-Ting', lang: 'zh-CN', voiceURI: 'com.apple.voice.compact.zh-CN.Tingting' }),
-        Object.freeze({ name: 'Mei-Jia', lang: 'zh-TW', voiceURI: 'com.apple.voice.compact.zh-TW.Meijia' }),
-        Object.freeze({ name: 'Sin-ji', lang: 'zh-HK', voiceURI: 'com.apple.voice.compact.zh-HK.Sinji' }),
-        Object.freeze({ name: 'Luciana', lang: 'pt-BR', voiceURI: 'com.apple.voice.compact.pt-BR.Luciana' }),
-        Object.freeze({ name: 'Milena', lang: 'ru-RU', voiceURI: 'com.apple.voice.compact.ru-RU.Milena' }),
-        Object.freeze({ name: 'Xander', lang: 'nl-NL', voiceURI: 'com.apple.voice.compact.nl-NL.Xander' }),
-        Object.freeze({ name: 'Zosia', lang: 'pl-PL', voiceURI: 'com.apple.voice.compact.pl-PL.Zosia' }),
-        Object.freeze({ name: 'Yelda', lang: 'tr-TR', voiceURI: 'com.apple.voice.compact.tr-TR.Yelda' }),
-        Object.freeze({ name: 'Damayanti', lang: 'id-ID', voiceURI: 'com.apple.voice.compact.id-ID.Damayanti' }),
-        Object.freeze({ name: 'Kanya', lang: 'th-TH', voiceURI: 'com.apple.voice.compact.th-TH.Kanya' }),
-        Object.freeze({ name: 'Alva', lang: 'sv-SE', voiceURI: 'com.apple.voice.compact.sv-SE.Alva' }),
-        Object.freeze({ name: 'Nora', lang: 'nb-NO', voiceURI: 'com.apple.voice.compact.nb-NO.Nora' }),
-        Object.freeze({ name: 'Sara', lang: 'da-DK', voiceURI: 'com.apple.voice.compact.da-DK.Sara' }),
-        Object.freeze({ name: 'Satu', lang: 'fi-FI', voiceURI: 'com.apple.voice.compact.fi-FI.Satu' }),
-        Object.freeze({ name: 'Zuzana', lang: 'cs-CZ', voiceURI: 'com.apple.voice.compact.cs-CZ.Zuzana' }),
-        Object.freeze({ name: 'Mariska', lang: 'hu-HU', voiceURI: 'com.apple.voice.compact.hu-HU.Mariska' }),
-        Object.freeze({ name: 'Melina', lang: 'el-GR', voiceURI: 'com.apple.voice.compact.el-GR.Melina' }),
-        Object.freeze({ name: 'Carmit', lang: 'he-IL', voiceURI: 'com.apple.voice.compact.he-IL.Carmit' }),
-        Object.freeze({ name: 'Maged', lang: 'ar-SA', voiceURI: 'com.apple.voice.compact.ar-001.Maged' }),
-        Object.freeze({ name: 'Amira', lang: 'ms-MY', voiceURI: 'com.apple.voice.compact.ms-MY.Amira' }),
-        Object.freeze({ name: 'Linh', lang: 'vi-VN', voiceURI: 'com.apple.voice.compact.vi-VN.Linh' }),
-        Object.freeze({ name: 'Lekha', lang: 'hi-IN', voiceURI: 'com.apple.voice.compact.hi-IN.Lekha' }),
-        Object.freeze({ name: 'Piya', lang: 'bn-IN', voiceURI: 'com.apple.voice.compact.bn-IN.Paya' }),
-        Object.freeze({ name: 'Daria', lang: 'bg-BG', voiceURI: 'com.apple.voice.compact.bg-BG.Daria' }),
-        Object.freeze({ name: 'Ellen', lang: 'nl-BE', voiceURI: 'com.apple.voice.compact.nl-BE.Ellen' }),
-        Object.freeze({ name: 'Ioana', lang: 'ro-RO', voiceURI: 'com.apple.voice.compact.ro-RO.Ioana' }),
-        Object.freeze({ name: 'Joana', lang: 'pt-PT', voiceURI: 'com.apple.voice.compact.pt-PT.Joana' }),
-        Object.freeze({ name: 'Lana', lang: 'hr-HR', voiceURI: 'com.apple.voice.compact.hr-HR.Lana' }),
-        Object.freeze({ name: 'Laura', lang: 'sk-SK', voiceURI: 'com.apple.voice.compact.sk-SK.Laura' }),
-        Object.freeze({ name: 'Lesya', lang: 'uk-UA', voiceURI: 'com.apple.voice.compact.uk-UA.Lesya' })
+        Object.freeze({ name: 'Samantha', lang: 'en-US', voiceURI: 'urn:moz-tts:osx:com.apple.speech.synthesis.voice.samantha' }),
+        Object.freeze({ name: 'Alex', lang: 'en-US', voiceURI: 'urn:moz-tts:osx:com.apple.speech.synthesis.voice.Alex' }),
+        Object.freeze({ name: 'Victoria', lang: 'en-US', voiceURI: 'urn:moz-tts:osx:com.apple.speech.synthesis.voice.Victoria' }),
+        Object.freeze({ name: 'Fred', lang: 'en-US', voiceURI: 'urn:moz-tts:osx:com.apple.speech.synthesis.voice.Fred' }),
+        Object.freeze({ name: 'Daniel', lang: 'en-GB', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.en-GB.Daniel' }),
+        Object.freeze({ name: 'Karen', lang: 'en-AU', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.en-AU.Karen' }),
+        Object.freeze({ name: 'Moira', lang: 'en-IE', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.en-IE.Moira' }),
+        Object.freeze({ name: 'Rishi', lang: 'en-IN', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.en-IN.Rishi' }),
+        Object.freeze({ name: 'Tessa', lang: 'en-ZA', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.en-ZA.Tessa' }),
+        Object.freeze({ name: 'Anna', lang: 'de-DE', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.de-DE.Anna' }),
+        Object.freeze({ name: 'Thomas', lang: 'fr-FR', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.fr-FR.Thomas' }),
+        Object.freeze({ name: 'Amelie', lang: 'fr-CA', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.fr-CA.Amelie' }),
+        Object.freeze({ name: 'Monica', lang: 'es-ES', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.es-ES.Monica' }),
+        Object.freeze({ name: 'Paulina', lang: 'es-MX', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.es-MX.Paulina' }),
+        Object.freeze({ name: 'Alice', lang: 'it-IT', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.it-IT.Alice' }),
+        Object.freeze({ name: 'Kyoko', lang: 'ja-JP', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.ja-JP.Kyoko' }),
+        Object.freeze({ name: 'Yuna', lang: 'ko-KR', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.ko-KR.Yuna' }),
+        Object.freeze({ name: 'Ting-Ting', lang: 'zh-CN', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.zh-CN.Tingting' }),
+        Object.freeze({ name: 'Mei-Jia', lang: 'zh-TW', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.zh-TW.Meijia' }),
+        Object.freeze({ name: 'Sin-ji', lang: 'zh-HK', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.zh-HK.Sinji' }),
+        Object.freeze({ name: 'Luciana', lang: 'pt-BR', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.pt-BR.Luciana' }),
+        Object.freeze({ name: 'Milena', lang: 'ru-RU', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.ru-RU.Milena' }),
+        Object.freeze({ name: 'Xander', lang: 'nl-NL', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.nl-NL.Xander' }),
+        Object.freeze({ name: 'Zosia', lang: 'pl-PL', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.pl-PL.Zosia' }),
+        Object.freeze({ name: 'Yelda', lang: 'tr-TR', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.tr-TR.Yelda' }),
+        Object.freeze({ name: 'Damayanti', lang: 'id-ID', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.id-ID.Damayanti' }),
+        Object.freeze({ name: 'Kanya', lang: 'th-TH', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.th-TH.Kanya' }),
+        Object.freeze({ name: 'Alva', lang: 'sv-SE', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.sv-SE.Alva' }),
+        Object.freeze({ name: 'Nora', lang: 'nb-NO', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.nb-NO.Nora' }),
+        Object.freeze({ name: 'Sara', lang: 'da-DK', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.da-DK.Sara' }),
+        Object.freeze({ name: 'Satu', lang: 'fi-FI', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.fi-FI.Satu' }),
+        Object.freeze({ name: 'Zuzana', lang: 'cs-CZ', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.cs-CZ.Zuzana' }),
+        Object.freeze({ name: 'Mariska', lang: 'hu-HU', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.hu-HU.Mariska' }),
+        Object.freeze({ name: 'Melina', lang: 'el-GR', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.el-GR.Melina' }),
+        Object.freeze({ name: 'Carmit', lang: 'he-IL', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.he-IL.Carmit' }),
+        Object.freeze({ name: 'Maged', lang: 'ar-SA', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.ar-001.Maged' }),
+        Object.freeze({ name: 'Amira', lang: 'ms-MY', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.ms-MY.Amira' }),
+        Object.freeze({ name: 'Linh', lang: 'vi-VN', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.vi-VN.Linh' }),
+        Object.freeze({ name: 'Lekha', lang: 'hi-IN', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.hi-IN.Lekha' }),
+        Object.freeze({ name: 'Piya', lang: 'bn-IN', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.bn-IN.Piya' }),
+        Object.freeze({ name: 'Daria', lang: 'bg-BG', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.bg-BG.Daria' }),
+        Object.freeze({ name: 'Ellen', lang: 'nl-BE', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.nl-BE.Ellen' }),
+        Object.freeze({ name: 'Ioana', lang: 'ro-RO', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.ro-RO.Ioana' }),
+        Object.freeze({ name: 'Joana', lang: 'pt-PT', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.pt-PT.Joana' }),
+        Object.freeze({ name: 'Lana', lang: 'hr-HR', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.hr-HR.Lana' }),
+        Object.freeze({ name: 'Laura', lang: 'sk-SK', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.sk-SK.Laura' }),
+        Object.freeze({ name: 'Lesya', lang: 'uk-UA', voiceURI: 'urn:moz-tts:osx:com.apple.voice.compact.uk-UA.Lesya' })
     ]),
     linux: Object.freeze([
         Object.freeze({ name: 'English (America)', lang: 'en-US', voiceURI: 'urn:moz-tts:speechd:English%20(America)?en' }),
@@ -599,6 +605,33 @@ export const OS_MEDIA_DEVICES_CATALOG = Object.freeze({
     })
 });
 
+export const EXPERIMENTAL_UNSUPPORTED_PRESETS = Object.freeze([
+    Object.freeze({
+        presetId: 'win-snapdragon-x-elite-12c-32g',
+        os: 'windows',
+        category: 'windows-copilot-arm64',
+        supportedByCamoufox: false,
+        excludeFromRandomPool: true,
+        deviceModel: 'Surface Laptop 7th Edition (Snapdragon X Elite)',
+        deviceNamePrefix: 'LAPTOP-',
+        macOuiPrefixes: Object.freeze(['28:18:78', '8C:8D:28']),
+        cpuModel: 'Snapdragon X Elite X1E-84-100',
+        gpuModel: 'Qualcomm(R) Adreno(TM) X1-85 GPU',
+        hardwareConcurrency: 12,
+        maxTouchPoints: 5,
+        ramGb: 32,
+        storageGb: 1024,
+        architecture: 'arm',
+        osVersion: '10.0.26100',
+        screen: Object.freeze({ width: 1504, height: 1003, availWidth: 1504, availHeight: 955, colorDepth: 24, devicePixelRatio: 1.5 }),
+        webgl: Object.freeze({
+            unmaskedVendor: 'Google Inc. (Qualcomm)',
+            unmaskedRenderer: 'ANGLE (Qualcomm, Qualcomm(R) Adreno(TM) X1-85 GPU Direct3D11 vs_5_0 ps_5_0, D3D11)',
+            GPUAdapterInfo: Object.freeze({ vendor: 'qualcomm', architecture: 'adreno-x1' })
+        })
+    })
+]);
+
 /**
  * 6. Ready-to-Use 100% SKU-Verified Device Preset Catalog (`USABLE_DEVICE_PRESET_CATALOG`)
  *
@@ -623,7 +656,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 512,
         architecture: 'arm',
         osVersion: '14.6.1',
-        screen: Object.freeze({ width: 1440, height: 900, availWidth: 1440, availHeight: 862, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1440, height: 900, availWidth: 1440, availHeight: 824, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M1',
@@ -644,7 +677,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 512,
         architecture: 'arm',
         osVersion: '15.2.0',
-        screen: Object.freeze({ width: 1470, height: 956, availWidth: 1470, availHeight: 918, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1470, height: 956, availWidth: 1470, availHeight: 880, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M2',
@@ -665,7 +698,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 1024,
         architecture: 'arm',
         osVersion: '15.3.1',
-        screen: Object.freeze({ width: 1710, height: 1107, availWidth: 1710, availHeight: 1069, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1710, height: 1107, availWidth: 1710, availHeight: 1031, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M3',
@@ -686,7 +719,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 1024,
         architecture: 'arm',
         osVersion: '14.7.0',
-        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 944, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 906, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M1 Pro',
@@ -707,7 +740,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 512,
         architecture: 'arm',
         osVersion: '15.2.0',
-        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 944, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 906, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M2 Pro',
@@ -728,7 +761,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 2048,
         architecture: 'arm',
         osVersion: '15.3.0',
-        screen: Object.freeze({ width: 1728, height: 1117, availWidth: 1728, availHeight: 1079, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1728, height: 1117, availWidth: 1728, availHeight: 1041, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M2 Max',
@@ -749,7 +782,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 512,
         architecture: 'arm',
         osVersion: '15.3.2',
-        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 944, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 906, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M3 Pro',
@@ -770,7 +803,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 2048,
         architecture: 'arm',
         osVersion: '15.4.0',
-        screen: Object.freeze({ width: 1728, height: 1117, availWidth: 1728, availHeight: 1079, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1728, height: 1117, availWidth: 1728, availHeight: 1041, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M3 Max',
@@ -791,7 +824,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 1024,
         architecture: 'arm',
         osVersion: '15.4.1',
-        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 944, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 906, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M4 Pro',
@@ -812,7 +845,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 4096,
         architecture: 'arm',
         osVersion: '15.5.0',
-        screen: Object.freeze({ width: 1728, height: 1117, availWidth: 1728, availHeight: 1079, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1728, height: 1117, availWidth: 1728, availHeight: 1041, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M4 Max',
@@ -833,7 +866,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 1024,
         architecture: 'arm',
         osVersion: '26.1.0',
-        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 944, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1512, height: 982, availWidth: 1512, availHeight: 906, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M5',
@@ -849,12 +882,12 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         macOuiPrefixes: Object.freeze(['14:98:77', 'A8:5C:2C']),
         cpuModel: 'Apple M5 Pro',
         gpuModel: 'Apple M5 Pro',
-        hardwareConcurrency: 18,
+        hardwareConcurrency: 16,
         ramGb: 64,
         storageGb: 2048,
         architecture: 'arm',
         osVersion: '26.1.0',
-        screen: Object.freeze({ width: 1728, height: 1117, availWidth: 1728, availHeight: 1079, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1728, height: 1117, availWidth: 1728, availHeight: 1041, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M5 Pro',
@@ -875,7 +908,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 512,
         architecture: 'arm',
         osVersion: '15.3.0',
-        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1402, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1364, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M4',
@@ -896,7 +929,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 512,
         architecture: 'arm',
         osVersion: '15.2.0',
-        screen: Object.freeze({ width: 2240, height: 1260, availWidth: 2240, availHeight: 1222, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 2240, height: 1260, availWidth: 2240, availHeight: 1184, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M3',
@@ -907,6 +940,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         presetId: 'mac-studio-m2-ultra-24c-128g',
         os: 'macos',
         category: 'apple-silicon-desktop',
+        excludeFromRandomPool: true,
         deviceModel: 'Mac Studio (M2 Ultra, 2023)',
         deviceNameSuffix: 'Mac Studio',
         macOuiPrefixes: Object.freeze(['14:98:77', '3C:22:FB']),
@@ -917,7 +951,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 2048,
         architecture: 'arm',
         osVersion: '15.3.0',
-        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1402, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1364, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Apple',
             unmaskedRenderer: 'Apple M2 Ultra',
@@ -939,7 +973,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         architecture: 'x86',
         osVersion: '14.7.1',
         webgpuAvailable: false,
-        screen: Object.freeze({ width: 1440, height: 900, availWidth: 1440, availHeight: 862, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1440, height: 900, availWidth: 1440, availHeight: 824, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Intel Inc.',
             unmaskedRenderer: 'Intel(R) Iris(TM) Plus Graphics 655',
@@ -961,7 +995,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         architecture: 'x86',
         osVersion: '14.7.1',
         webgpuAvailable: false,
-        screen: Object.freeze({ width: 1792, height: 1120, availWidth: 1792, availHeight: 1082, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 1792, height: 1120, availWidth: 1792, availHeight: 1044, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'ATI Technologies Inc.',
             unmaskedRenderer: 'AMD Radeon Pro 5500M OpenGL Engine',
@@ -983,7 +1017,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         architecture: 'x86',
         osVersion: '14.7.1',
         webgpuAvailable: false,
-        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1402, colorDepth: 30, devicePixelRatio: 2 }),
+        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1364, colorDepth: 30, devicePixelRatio: 2 }),
         webgl: Object.freeze({
             unmaskedVendor: 'ATI Technologies Inc.',
             unmaskedRenderer: 'AMD Radeon Pro 5700 XT OpenGL Engine',
@@ -1089,6 +1123,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         cpuModel: 'Intel Core i7-1255U',
         gpuModel: 'Intel(R) Iris(R) Xe Graphics',
         hardwareConcurrency: 12,
+        maxTouchPoints: 5,
         ramGb: 16,
         storageGb: 512,
         architecture: 'x86',
@@ -1110,7 +1145,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         cpuModel: 'Intel Core i7-1255U',
         gpuModel: 'Intel(R) Iris(R) Xe Graphics',
         hardwareConcurrency: 12,
-        maxTouchPoints: 10,
+        maxTouchPoints: 5,
         ramGb: 16,
         storageGb: 512,
         architecture: 'x86',
@@ -1185,27 +1220,6 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
             unmaskedVendor: 'Google Inc. (Intel)',
             unmaskedRenderer: 'ANGLE (Intel, Intel(R) Arc(TM) 140V Graphics Direct3D11 vs_5_0 ps_5_0, D3D11)',
             GPUAdapterInfo: Object.freeze({ vendor: 'intel', architecture: 'xe2-lpg' })
-        })
-    }),
-    Object.freeze({
-        presetId: 'win-snapdragon-x-elite-12c-32g',
-        os: 'windows',
-        category: 'windows-copilot-arm64',
-        deviceModel: 'Surface Laptop 7th Edition (Snapdragon X Elite)',
-        deviceNamePrefix: 'LAPTOP-',
-        macOuiPrefixes: Object.freeze(['28:18:78', '8C:8D:28']),
-        cpuModel: 'Snapdragon X Elite X1E-84-100',
-        gpuModel: 'Qualcomm(R) Adreno(TM) X1-85 GPU',
-        hardwareConcurrency: 12,
-        ramGb: 32,
-        storageGb: 1024,
-        architecture: 'arm',
-        osVersion: '10.0.26100',
-        screen: Object.freeze({ width: 1504, height: 1003, availWidth: 1504, availHeight: 955, colorDepth: 24, devicePixelRatio: 1.5 }),
-        webgl: Object.freeze({
-            unmaskedVendor: 'Google Inc. (Qualcomm)',
-            unmaskedRenderer: 'ANGLE (Qualcomm, Qualcomm(R) Adreno(TM) X1-85 GPU Direct3D11 vs_5_0 ps_5_0, D3D11)',
-            GPUAdapterInfo: Object.freeze({ vendor: 'qualcomm', architecture: 'adreno-x1' })
         })
     }),
     Object.freeze({
@@ -1289,7 +1303,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         storageGb: 4096,
         architecture: 'x86',
         osVersion: '10.0.26100',
-        screen: Object.freeze({ width: 3840, height: 2160, availWidth: 3840, availHeight: 2112, colorDepth: 24, devicePixelRatio: 1.5 }),
+        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1392, colorDepth: 24, devicePixelRatio: 1 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Google Inc. (NVIDIA)',
             unmaskedRenderer: 'ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 (0x00002684) Direct3D11 vs_5_0 ps_5_0, D3D11)',
@@ -1315,7 +1329,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         architecture: 'x86',
         osVersion: '6.8.0',
         webgpuAvailable: false,
-        screen: Object.freeze({ width: 1920, height: 1200, availWidth: 1920, availHeight: 1172, colorDepth: 24, devicePixelRatio: 1 }),
+        screen: Object.freeze({ width: 1504, height: 1003, availWidth: 1504, availHeight: 1003, colorDepth: 24, devicePixelRatio: 1.5 }),
         webgl: Object.freeze({
             unmaskedVendor: 'AMD',
             unmaskedRenderer: 'AMD Radeon 780M (radeonsi, phoenix, LLVM 17.0.6, DRM 3.57, 6.8.0-45-generic)',
@@ -1337,7 +1351,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         architecture: 'x86',
         osVersion: '6.8.0',
         webgpuAvailable: false,
-        screen: Object.freeze({ width: 1920, height: 1080, availWidth: 1920, availHeight: 1052, colorDepth: 24, devicePixelRatio: 1 }),
+        screen: Object.freeze({ width: 1920, height: 1080, availWidth: 1920, availHeight: 1080, colorDepth: 24, devicePixelRatio: 1 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Intel',
             unmaskedRenderer: 'Mesa Intel(R) Iris(R) Xe Graphics (RPL-U)',
@@ -1359,7 +1373,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         architecture: 'x86',
         osVersion: '6.8.0',
         webgpuAvailable: false,
-        screen: Object.freeze({ width: 1920, height: 1200, availWidth: 1920, availHeight: 1172, colorDepth: 24, devicePixelRatio: 1 }),
+        screen: Object.freeze({ width: 1920, height: 1200, availWidth: 1920, availHeight: 1200, colorDepth: 24, devicePixelRatio: 1 }),
         webgl: Object.freeze({
             unmaskedVendor: 'AMD',
             unmaskedRenderer: 'AMD Radeon 780M (radeonsi, phoenix, LLVM 17.0.6)',
@@ -1382,7 +1396,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         architecture: 'x86',
         osVersion: '6.8.0',
         webgpuAvailable: false,
-        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1412, colorDepth: 24, devicePixelRatio: 1 }),
+        screen: Object.freeze({ width: 2560, height: 1440, availWidth: 2560, availHeight: 1440, colorDepth: 24, devicePixelRatio: 1 }),
         webgl: Object.freeze({
             unmaskedVendor: 'AMD',
             unmaskedRenderer: 'AMD Radeon RX 7800 XT (radeonsi, navi32, LLVM 17.0.6)',
@@ -1404,7 +1418,7 @@ export const USABLE_DEVICE_PRESET_CATALOG = Object.freeze([
         architecture: 'x86',
         osVersion: '6.5.0',
         webgpuAvailable: false,
-        screen: Object.freeze({ width: 1920, height: 1080, availWidth: 1920, availHeight: 1052, colorDepth: 24, devicePixelRatio: 1 }),
+        screen: Object.freeze({ width: 1920, height: 1080, availWidth: 1920, availHeight: 1080, colorDepth: 24, devicePixelRatio: 1 }),
         webgl: Object.freeze({
             unmaskedVendor: 'Intel',
             unmaskedRenderer: 'Mesa Intel(R) UHD Graphics 620 (KBL GT2)',
@@ -1428,12 +1442,17 @@ export function normalizePresetOs(os) {
 
 /**
  * List usable device presets filtered by OS and/or category.
+ * Always skips `supportedByCamoufox === false`; pass `forRandomPool: true`
+ * to also exclude `excludeFromRandomPool === true` presets (e.g. 24-core Mac Studio Ultra).
  *
- * @param {{ os?: string, category?: string }} [filter]
+ * @param {{ os?: string, category?: string, forRandomPool?: boolean, includeExcludedFromRandomPool?: boolean }} [filter]
  * @returns {Array<object>}
  */
 export function listUsableDevicePresets(filter = {}) {
-    let list = [...USABLE_DEVICE_PRESET_CATALOG];
+    let list = USABLE_DEVICE_PRESET_CATALOG.filter((p) => p.supportedByCamoufox !== false);
+    if (filter.forRandomPool === true || filter.includeExcludedFromRandomPool === false) {
+        list = list.filter((p) => p.excludeFromRandomPool !== true);
+    }
     if (filter.os) {
         const targetOs = normalizePresetOs(filter.os);
         list = list.filter((p) => p.os === targetOs);
@@ -1588,11 +1607,14 @@ export function resolveCountryGeoProfile(countryCode = 'US', preferredTimeZone =
 
 /**
  * Absorbed AdsPower `setSpeechVoices` (`Module 82088`) with strict OS Voice URI partitioning.
- * Marks the voice matching `primaryLang` as `{ default: true, localService: true }`.
+ * Aligns keys with Camoufox `MaskConfig::MVoices()` (`voiceUri`, `isDefault`, `isLocalService`)
+ * while retaining Web Speech API aliases (`voiceURI`, `default`, `localService`).
+ * Matches stock Firefox semantics: Windows SapiService and Linux SpeechDispatcherService expose
+ * zero `isDefault: true` voices; macOS marks the default voice (Samantha/matched) as `isDefault: true`.
  *
  * @param {string} os `'windows' | 'macos' | 'linux'`
  * @param {string} [primaryLang='en-US']
- * @returns {Array<{ name: string, lang: string, voiceURI: string, default: boolean, localService: boolean }>}
+ * @returns {Array<{ name: string, lang: string, voiceUri: string, voiceURI: string, isDefault: boolean, default: boolean, isLocalService: boolean, localService: boolean }>}
  */
 export function selectCoherentSpeechVoices(os = 'windows', primaryLang = 'en-US') {
     const normOs = normalizePresetOs(os);
@@ -1602,8 +1624,11 @@ export function selectCoherentSpeechVoices(os = 'windows', primaryLang = 'en-US'
     const voices = catalog.map((v) => ({
         name: v.name,
         lang: v.lang,
+        voiceUri: v.voiceURI,
         voiceURI: v.voiceURI,
+        isDefault: false,
         default: false,
+        isLocalService: true,
         localService: true
     }));
 
@@ -1611,11 +1636,23 @@ export function selectCoherentSpeechVoices(os = 'windows', primaryLang = 'en-US'
     if (!matched) {
         matched = voices.find((v) => v.lang.toLowerCase().startsWith(langPrefix));
     }
-    if (!matched && voices.length > 0) {
-        matched = voices[0];
-    }
-    if (matched) {
-        matched.default = true;
+
+    if (normOs === 'macos') {
+        const defaultVoice =
+            matched ||
+            voices.find((v) => v.name === 'Samantha') ||
+            (voices.length > 0 ? voices[0] : null);
+        if (defaultVoice) {
+            defaultVoice.isDefault = true;
+            defaultVoice.default = true;
+            const idx = voices.indexOf(defaultVoice);
+            if (idx > 0) {
+                voices.splice(idx, 1);
+                voices.unshift(defaultVoice);
+            }
+        }
+    } else if (matched) {
+        // Windows & Linux stock Firefox expose 0 default: true voices; still order matched language first.
         const idx = voices.indexOf(matched);
         if (idx > 0) {
             voices.splice(idx, 1);
@@ -1656,15 +1693,29 @@ export function createCoherentMediaDevices(profileId = 'default-profile', os = '
 
     // Match Mac product line audio card when on macOS
     let card = catalog.audioCards[seedInt % catalog.audioCards.length];
-    if (normOs === 'macos' && options.deviceModel) {
-        if (/MacBook\s+Air/i.test(options.deviceModel)) {
+    const modelStr = String(options.deviceModel || '');
+    const isDesktopTower =
+        /\b(?:Desktop|Workstation|Tower)\b/i.test(modelStr) &&
+        !/\b(?:Laptop|Notebook|Ultrabook|MacBook|Surface|ThinkPad|XPS|ROG|Razer|Framework|Lemur|Zenbook)\b/i.test(modelStr);
+    const isHeadlessMacDesktop = /\bMac\s+(?:Studio|mini|Pro)\b/i.test(modelStr);
+
+    if (normOs === 'macos' && modelStr) {
+        if (/MacBook\s+Air/i.test(modelStr)) {
             card = catalog.audioCards.find((c) => c.input.includes('MacBook Air')) || card;
-        } else if (/MacBook\s+Pro/i.test(options.deviceModel)) {
+        } else if (/MacBook\s+Pro/i.test(modelStr)) {
             card = catalog.audioCards.find((c) => c.input.includes('MacBook Pro')) || card;
-        } else if (/iMac/i.test(options.deviceModel)) {
+        } else if (/iMac/i.test(modelStr)) {
             card = catalog.audioCards.find((c) => c.input.includes('iMac')) || card;
-        } else if (/Mac\s+(?:Studio|mini|Pro)/i.test(options.deviceModel)) {
-            card = catalog.audioCards.find((c) => c.input.includes('Studio Display') || c.input.includes('Built-in')) || card;
+        } else if (isHeadlessMacDesktop) {
+            card = catalog.audioCards.find((c) => c.input.includes('Built-in')) || card;
+        }
+    } else if (normOs === 'windows' && isDesktopTower) {
+        // Desktop towers must not expose laptop-only "Microphone Array" or "Intel Smart Sound" capture devices
+        const desktopCards = catalog.audioCards.filter(
+            (c) => !/Microphone Array|Smart Sound|Conexant|Synaptics/i.test(c.input)
+        );
+        if (desktopCards.length > 0) {
+            card = desktopCards[seedInt % desktopCards.length];
         }
     }
 
@@ -1682,48 +1733,56 @@ export function createCoherentMediaDevices(profileId = 'default-profile', os = '
         '1bcf:28c4' // Sunplus Innovation Technology Inc. Integrated Webcam
     ];
     let baseCam = catalog.cameras[seedInt % catalog.cameras.length];
-    if (normOs === 'macos' && options.deviceModel) {
-        if (/MacBook|iMac/i.test(options.deviceModel)) {
+    if (normOs === 'macos' && modelStr) {
+        if (/MacBook|iMac/i.test(modelStr)) {
             const builtInCams = catalog.cameras.filter((c) => /FaceTime/i.test(c));
             if (builtInCams.length > 0) {
                 baseCam = builtInCams[seedInt % builtInCams.length];
             }
-        } else if (/Mac\s+(?:Studio|mini|Pro)/i.test(options.deviceModel)) {
-            baseCam = catalog.cameras.find((c) => /Studio Display/i.test(c)) || baseCam;
+        } else if (isHeadlessMacDesktop) {
+            // Mac mini / Mac Studio / Mac Pro do not have a built-in webcam by default
+            baseCam = null;
         }
+    } else if ((normOs === 'windows' || normOs === 'linux') && isDesktopTower) {
+        // Desktop towers / workstations should not expose laptop integrated webcams
+        baseCam = catalog.cameras.find((c) => /C920|USB/i.test(c)) || null;
     }
     const usbId = AUTHENTIC_WINDOWS_CAMERA_USB_IDS[seedInt % AUTHENTIC_WINDOWS_CAMERA_USB_IDS.length];
-    const camHardwareLabel =
-        normOs === 'windows' && baseCam === 'Integrated Camera'
+    const camHardwareLabel = baseCam
+        ? normOs === 'windows' && baseCam === 'Integrated Camera'
             ? `Integrated Camera (${usbId})`
-            : baseCam;
+            : baseCam
+        : null;
 
     const audioGroupId = crypto.createHash('sha256').update(`${profileId}:audio-group`).digest('hex').slice(0, 32);
     const videoGroupId = crypto.createHash('sha256').update(`${profileId}:video-group`).digest('hex').slice(0, 32);
 
-    return [
+    const devices = [
         {
             kind: 'audioinput',
             label: permissionGranted ? card.input : '',
             hardwareLabel: card.input,
             deviceId: crypto.createHash('sha256').update(`${profileId}:audioinput:0`).digest('hex').slice(0, 32),
             groupId: audioGroupId
-        },
-        {
+        }
+    ];
+    if (camHardwareLabel) {
+        devices.push({
             kind: 'videoinput',
             label: permissionGranted ? camHardwareLabel : '',
             hardwareLabel: camHardwareLabel,
             deviceId: crypto.createHash('sha256').update(`${profileId}:videoinput:0`).digest('hex').slice(0, 32),
             groupId: videoGroupId
-        },
-        {
-            kind: 'audiooutput',
-            label: permissionGranted ? card.output : '',
-            hardwareLabel: card.output,
-            deviceId: crypto.createHash('sha256').update(`${profileId}:audiooutput:0`).digest('hex').slice(0, 32),
-            groupId: audioGroupId
-        }
-    ];
+        });
+    }
+    devices.push({
+        kind: 'audiooutput',
+        label: permissionGranted ? card.output : '',
+        hardwareLabel: card.output,
+        deviceId: crypto.createHash('sha256').update(`${profileId}:audiooutput:0`).digest('hex').slice(0, 32),
+        groupId: audioGroupId
+    });
+    return devices;
 }
 
 /**
@@ -1760,12 +1819,25 @@ export function resolveDeterministicDeviceProfile(profileId = 'camoufox-profile-
     }
     if (!preset) {
         const targetOs = normalizePresetOs(options.os || 'windows');
-        const candidates = listUsableDevicePresets({ os: targetOs });
-        preset = candidates[seedInt % candidates.length] || USABLE_DEVICE_PRESET_CATALOG[0];
+        const baseCandidates = listUsableDevicePresets({ os: targetOs, forRandomPool: true });
+        const candidates = options.preferHostAffinity
+            ? selectHostAffinityPresetPool(baseCandidates, {
+                  targetOs,
+                  hostPlatform: options.hostPlatform,
+                  hostArch: options.hostArch,
+                  hostCpuModel: options.hostCpuModel,
+                  cloudMode: Boolean(options.cloudMode),
+                  headless: Boolean(options.headless)
+              })
+            : baseCandidates;
+        preset =
+            candidates[seedInt % candidates.length] ||
+            baseCandidates[seedInt % baseCandidates.length] ||
+            USABLE_DEVICE_PRESET_CATALOG[0];
     }
 
     const normOs = preset.os;
-    const ffVer = options.firefoxVersion || '135.0';
+    const ffVer = options.firefoxVersion || `${getInstalledCamoufoxMajorVersion()}.0`;
 
     // AdsPower Module 82088 deterministic noise seeds
     let charSum = 0;
@@ -1839,8 +1911,8 @@ export function resolveDeterministicDeviceProfile(profileId = 'camoufox-profile-
         deviceModel: preset.deviceModel
     });
 
-    // StorageManager quota scaled to physical SSD storageGb (never exceeding physical disk!)
-    const quotaBytes = Math.min(20, Math.floor(preset.storageGb * 0.1)) * 1024 ** 3;
+    // StorageManager quota scaled to physical SSD storageGb, capped at Firefox's 10 GiB group limit
+    const quotaBytes = Math.min(10, Math.floor(preset.storageGb * 0.1)) * 1024 ** 3;
     const usageBytes = ((seedInt % 512) + 4) * 1024;
 
     const sin1e6 = Math.sin(1e6);
@@ -1909,12 +1981,14 @@ export function resolveDeterministicDeviceProfile(profileId = 'camoufox-profile-
         unmaskedVendor: preset.webgl.unmaskedVendor,
         unmaskedRenderer: preset.webgl.unmaskedRenderer,
         extensionsCount: 28,
-        maxTextureSize: 16384,
+        maxTextureSize: normOs === 'macos' ? 8192 : 16384,
         maxCubeMapTextureSize: 16384,
         maxRenderbufferSize: 16384,
         maxViewportDims:
-            normOs === 'windows' && preset.webgl.unmaskedVendor.includes('NVIDIA')
-                ? [32768, 32768]
+            normOs === 'windows'
+                ? preset.webgl.unmaskedVendor.includes('NVIDIA')
+                    ? [32768, 32768]
+                    : [32767, 32767]
                 : [16384, 16384],
         maxVertexAttribs: 16,
         aliasedLineWidthRange: [1, 1],
@@ -2374,10 +2448,24 @@ export function sanitizeAdsPowerProfileToCoherentPreset(rawAdsPowerProfile = {})
         }
 
         const healedArch = sku.generation >= 3 ? 'metal-3' : 'common-3';
+        const isHealedMacDesktop = /\b(?:Mac\s+Studio|Mac\s+mini|Mac\s+Pro|iMac)\b/i.test(healedDeviceName);
         const width =
-            sku.tier === 'ultra' ? 2560 : sku.chip === 'Apple M1' ? 1440 : sku.tier === 'base' ? 1470 : 1512;
+            sku.tier === 'ultra' || isHealedMacDesktop
+                ? 2560
+                : sku.chip === 'Apple M1'
+                  ? 1440
+                  : sku.tier === 'base'
+                    ? 1470
+                    : 1512;
         const height =
-            sku.tier === 'ultra' ? 1440 : sku.chip === 'Apple M1' ? 900 : sku.tier === 'base' ? 956 : 982;
+            sku.tier === 'ultra' || isHealedMacDesktop
+                ? 1440
+                : sku.chip === 'Apple M1'
+                  ? 900
+                  : sku.tier === 'base'
+                    ? 956
+                    : 982;
+        const healedAvailHeight = height - 76;
 
         healedProfile.deviceName = healedDeviceName;
         healedProfile.productType = healedDeviceName;
@@ -2391,11 +2479,11 @@ export function sanitizeAdsPowerProfileToCoherentPreset(rawAdsPowerProfile = {})
         healedProfile.telemetry.screen.width = width;
         healedProfile.telemetry.screen.height = height;
         healedProfile.telemetry.screen.availWidth = width;
-        healedProfile.telemetry.screen.availHeight = height - 38;
+        healedProfile.telemetry.screen.availHeight = healedAvailHeight;
         healedProfile.telemetry.screen.innerWidth = width;
-        healedProfile.telemetry.screen.innerHeight = Math.max(400, height - 122);
+        healedProfile.telemetry.screen.innerHeight = Math.max(400, healedAvailHeight - 86);
         healedProfile.telemetry.screen.outerWidth = width;
-        healedProfile.telemetry.screen.outerHeight = height - 38;
+        healedProfile.telemetry.screen.outerHeight = healedAvailHeight;
         healedProfile.telemetry.iframeParity.width = width;
         healedProfile.telemetry.iframeParity.height = height;
         healedProfile.hardwareProfile = {
@@ -2403,9 +2491,13 @@ export function sanitizeAdsPowerProfileToCoherentPreset(rawAdsPowerProfile = {})
             deviceModel:
                 sku.tier === 'ultra'
                     ? `Mac Studio (${sku.chip})`
-                    : sku.tier === 'base'
-                      ? `MacBook Air (${sku.chip})`
-                      : `MacBook Pro (${sku.chip})`,
+                    : /\bMac\s+mini\b/i.test(healedDeviceName)
+                      ? `Mac mini (${sku.chip})`
+                      : /\biMac\b/i.test(healedDeviceName)
+                        ? `iMac (${sku.chip})`
+                        : sku.tier === 'base'
+                          ? `MacBook Air (${sku.chip})`
+                          : `MacBook Pro (${sku.chip})`,
             deviceName: healedDeviceName,
             productType: healedDeviceName,
             cpuModel: sku.chip,
@@ -2425,8 +2517,13 @@ export function sanitizeAdsPowerProfileToCoherentPreset(rawAdsPowerProfile = {})
         if (healedProfile.telemetry.media) {
             healedProfile.telemetry.media.devices = refreshedMediaDevices;
         }
+        // Preserve stackAndMediaHygiene.mediaDevices as a metadata object (do NOT overwrite with Array)
         if (healedProfile.telemetry.stackAndMediaHygiene) {
-            healedProfile.telemetry.stackAndMediaHygiene.mediaDevices = refreshedMediaDevices;
+            healedProfile.telemetry.stackAndMediaHygiene.mediaDevices = {
+                available: true,
+                enumerateDevicesNative: true,
+                unpermittedLabelsLeaked: false
+            };
         }
         const gpuSpec = lookupGpuPerformanceSpec(sku.gpuRenderer);
         healedProfile.telemetry.webgpu.limits = {
@@ -2635,6 +2732,7 @@ export default {
     COUNTRY_GEO_PROFILE_CATALOG,
     OS_SPEECH_VOICES_CATALOG,
     OS_MEDIA_DEVICES_CATALOG,
+    EXPERIMENTAL_UNSUPPORTED_PRESETS,
     USABLE_DEVICE_PRESET_CATALOG,
     normalizePresetOs,
     listUsableDevicePresets,

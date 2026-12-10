@@ -7,6 +7,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
 import { readCaptureFile } from './capture-io.js';
 import { captureEventTraceId } from './capture-export-policy.js';
@@ -126,15 +127,83 @@ export {
     validateGpuPerformanceScalingCoherence
 };
 
+const requireFromAuditor = createRequire(import.meta.url);
+
+const FALLBACK_SDK_LAUNCHER_CONSTANTS = Object.freeze({
+    windows11MarkerFonts: [
+        'Sans Serif Collection',
+        'Segoe Fluent Icons',
+        'Segoe UI Variable',
+        'Segoe UI Variable Display',
+        'Segoe UI Variable Small',
+        'Segoe UI Variable Text'
+    ],
+    appleSiliconCores: [8, 10, 11, 12, 14, 16, 20, 24, 28, 32],
+    appleSiliconPanels: {
+        'MacBook Air 13.6"': [[1024, 665], [1280, 832], [1470, 956], [1710, 1112]],
+        'MacBook Air 15.3"': [[1280, 828], [1440, 932], [1710, 1107]],
+        'MacBook Pro 14"': [[1147, 745], [1352, 878], [1512, 982], [1800, 1169]],
+        'MacBook Pro 16"': [[1312, 848], [1496, 967], [1728, 1117], [2056, 1329]],
+        'iMac 24"': [[2240, 1260]]
+    },
+    intelMacIgpCores: [2, 4, 6, 8, 12, 16],
+    intelMacDgpuExtraCores: [10, 14, 18, 20, 24, 28, 32, 36, 48, 56],
+    plausibleDpr: {
+        win: [1, 1.25, 1.5, 1.75, 2, 2.5, 3],
+        mac: [1, 2],
+        lin: [1, 1.25, 1.5, 1.75, 2]
+    },
+    intelOnlyCoreCounts: [10, 14, 18, 22, 28]
+});
+
+function loadSdkLauncherConstants() {
+    const candidates = [
+        'camoufox/dist/data-files/launcher-constants.json',
+        '../../desktop/node_modules/camoufox/dist/data-files/launcher-constants.json'
+    ];
+    for (const specifier of candidates) {
+        try {
+            const loaded = requireFromAuditor(specifier);
+            if (loaded && typeof loaded === 'object' && Array.isArray(loaded.appleSiliconCores)) {
+                return loaded;
+            }
+        } catch {
+            // Try next candidate
+        }
+    }
+    return FALLBACK_SDK_LAUNCHER_CONSTANTS;
+}
+
+const SDK_LAUNCHER_CONSTANTS = loadSdkLauncherConstants();
+
 /**
  * Hardware & OS coherence constants synchronized with Camoufox `launcher-constants.json`
  * and `coherence.ts`.
  */
 export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
-    appleSiliconCores: new Set([8, 10, 11, 12, 14, 16, 18, 20, 24, 28, 32]),
-    intelMacIgpCores: new Set([2, 4, 6, 8, 12, 16]),
-    intelMacDgpuCores: new Set([2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 56]),
-    intelOnlyCoreCounts: new Set([10, 14, 18, 22, 28]),
+    appleSiliconCores: new Set(
+        Array.isArray(SDK_LAUNCHER_CONSTANTS.appleSiliconCores)
+            ? SDK_LAUNCHER_CONSTANTS.appleSiliconCores
+            : FALLBACK_SDK_LAUNCHER_CONSTANTS.appleSiliconCores
+    ),
+    intelMacIgpCores: new Set(
+        Array.isArray(SDK_LAUNCHER_CONSTANTS.intelMacIgpCores)
+            ? SDK_LAUNCHER_CONSTANTS.intelMacIgpCores
+            : FALLBACK_SDK_LAUNCHER_CONSTANTS.intelMacIgpCores
+    ),
+    intelMacDgpuCores: new Set([
+        ...(Array.isArray(SDK_LAUNCHER_CONSTANTS.intelMacIgpCores)
+            ? SDK_LAUNCHER_CONSTANTS.intelMacIgpCores
+            : FALLBACK_SDK_LAUNCHER_CONSTANTS.intelMacIgpCores),
+        ...(Array.isArray(SDK_LAUNCHER_CONSTANTS.intelMacDgpuExtraCores)
+            ? SDK_LAUNCHER_CONSTANTS.intelMacDgpuExtraCores
+            : FALLBACK_SDK_LAUNCHER_CONSTANTS.intelMacDgpuExtraCores)
+    ]),
+    intelOnlyCoreCounts: new Set(
+        Array.isArray(SDK_LAUNCHER_CONSTANTS.intelOnlyCoreCounts)
+            ? SDK_LAUNCHER_CONSTANTS.intelOnlyCoreCounts
+            : FALLBACK_SDK_LAUNCHER_CONSTANTS.intelOnlyCoreCounts
+    ),
     intelIgpus: Object.freeze([
         'Intel(R) HD Graphics, or similar',
         'Intel(R) HD Graphics 400, or similar',
@@ -152,22 +221,70 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
         'Radeon 890M',
         'AMD APU'
     ]),
-    appleSiliconPanels: new Set([
-        '1024x665', '1280x832', '1470x956', '1710x1112',
-        '1280x828', '1440x932', '1710x1107',
-        '1147x745', '1352x878', '1512x982', '1800x1169',
-        '1312x848', '1496x967', '1728x1117', '2056x1329',
-        '2240x1260'
-    ]),
+    appleSiliconPanels: new Set(
+        Object.values(
+            SDK_LAUNCHER_CONSTANTS.appleSiliconPanels || FALLBACK_SDK_LAUNCHER_CONSTANTS.appleSiliconPanels
+        ).flatMap((panels) => panels.map(([w, h]) => `${w}x${h}`))
+    ),
     plausibleDpr: Object.freeze({
-        win: [1, 1.25, 1.5, 1.75, 2, 2.5, 3],
-        mac: [1, 2],
-        lin: [1, 1.25, 1.5, 1.75, 2]
+        win: Object.freeze([
+            ...(SDK_LAUNCHER_CONSTANTS.plausibleDpr?.win || FALLBACK_SDK_LAUNCHER_CONSTANTS.plausibleDpr.win)
+        ]),
+        mac: Object.freeze([
+            ...(SDK_LAUNCHER_CONSTANTS.plausibleDpr?.mac || FALLBACK_SDK_LAUNCHER_CONSTANTS.plausibleDpr.mac)
+        ]),
+        lin: Object.freeze([
+            ...(SDK_LAUNCHER_CONSTANTS.plausibleDpr?.lin || FALLBACK_SDK_LAUNCHER_CONSTANTS.plausibleDpr.lin)
+        ])
     }),
     plausibleColorDepth: new Set([24, 30]),
     maxPlausibleTouchPoints: 10,
-    browserChromeHeight: 85,
+    browserChromeHeight: 86,
     browserChromeHeightRange: Object.freeze([74, 92]),
+    windows11MarkerFonts: Object.freeze([
+        ...(Array.isArray(SDK_LAUNCHER_CONSTANTS.windows11MarkerFonts)
+            ? SDK_LAUNCHER_CONSTANTS.windows11MarkerFonts
+            : FALLBACK_SDK_LAUNCHER_CONSTANTS.windows11MarkerFonts)
+    ]),
+    mathPrecisionSignatures: Object.freeze({
+        // IEEE-754 float64 hex signatures for SpiderMonkey Math probes:
+        // Windows Firefox uses UCRT (`javascript.options.use_ucrt_math=true` on non-Windows hosts),
+        // while macOS (libSystem) and Linux (glibc) use POSIX libm / fdlibm.
+        sin1e6: Object.freeze({
+            win: Object.freeze(['0xbfd6664b2568d867']),
+            mac: Object.freeze(['0xbfd6664b2568d867']),
+            lin: Object.freeze(['0xbfd6664b2568d867'])
+        }),
+        cos1e6: Object.freeze({
+            win: Object.freeze(['0x3fedf9df9906d32c', '0x3fedf9df9906d32d']),
+            mac: Object.freeze(['0x3fedf9df9906d32c']),
+            lin: Object.freeze(['0x3fedf9df9906d32c'])
+        }),
+        tan1e6: Object.freeze({
+            win: Object.freeze(['0xbfd7e9768ab734c0', '0xbfd7e9768ab734bf', '0xbfd7e9768ab734c1']),
+            mac: Object.freeze(['0xbfd7e9768ab734c0']),
+            lin: Object.freeze(['0xbfd7e9768ab734c0'])
+        }),
+        powPi: Object.freeze({
+            win: Object.freeze(['0x3f2ec88982ef125f', '0x3f2ec88982ef1260']),
+            mac: Object.freeze(['0x3f2ec88982ef125f']),
+            lin: Object.freeze(['0x3f2ec88982ef125f'])
+        }),
+        powPiNeg100: Object.freeze({
+            // SpiderMonkey 159 uses bundled fdlibm for Math.pow(Math.PI, -100) and outputs
+            // 0x359cd9065a12ae75 on win/mac/lin (verified live on Camoufox 159.0-beta.43), while
+            // native Windows UCRT / legacy MSVC can also produce 0x359cd9065a12ae74 / 0x359cd9065a12ae6c
+            // (which remain strictly invalid on macOS/Linux).
+            win: Object.freeze(['0x359cd9065a12ae75', '0x359cd9065a12ae74', '0x359cd9065a12ae6c']),
+            mac: Object.freeze(['0x359cd9065a12ae75']),
+            lin: Object.freeze(['0x359cd9065a12ae75'])
+        }),
+        tanNeg1e300: Object.freeze({
+            win: Object.freeze(['0xbff6be411f37ac76', '0xbff6be411f37ac77', '0xc013f2e1717a265c']),
+            mac: Object.freeze(['0xbff6be411f37ac76', '0xbff6be411f37ac77']),
+            lin: Object.freeze(['0xbff6be411f37ac77'])
+        })
+    }),
     notAMacGpu: ['ANGLE', 'llvmpipe'],
     ephemeralPortRanges: Object.freeze({
         win: [49152, 65535],
@@ -243,7 +360,6 @@ export const CAMOUFOX_COHERENCE_CONSTANTS = Object.freeze({
         'Ubuntu',
         'Ubuntu Mono',
         'Cantarell',
-        'Liberation Sans',
         'Noto Color Emoji'
     ]),
     forbiddenChromiumApisOnGecko: Object.freeze([
@@ -539,7 +655,9 @@ export async function collectBrowserFingerprint(page) {
                                         sin1e6: Math.sin(1e6),
                                         cos1e6: Math.cos(1e6),
                                         tan1e6: Math.tan(1e6),
-                                        powPi: Math.pow(3.141592653589793, -7.3)
+                                        powPi: Math.pow(3.141592653589793, -7.3),
+                                        powPiNeg100: Math.pow(Math.PI, -100),
+                                        tanNeg1e300: Math.tan(-1e300)
                                     }
                                 });
                             } catch (e) {
@@ -770,17 +888,23 @@ export async function collectBrowserFingerprint(page) {
         const cos1e6 = Math.cos(1e6);
         const tan1e6 = Math.tan(1e6);
         const powPi = Math.pow(3.141592653589793, -7.3);
+        const powPiNeg100 = Math.pow(Math.PI, -100);
+        const tanNeg1e300 = Math.tan(-1e300);
 
         const mathPrecision = {
             sin1e6,
             cos1e6,
             tan1e6,
             powPi,
+            powPiNeg100,
+            tanNeg1e300,
             hex: {
                 sin1e6: float64ToHex(sin1e6),
                 cos1e6: float64ToHex(cos1e6),
                 tan1e6: float64ToHex(tan1e6),
-                powPi: float64ToHex(powPi)
+                powPi: float64ToHex(powPi),
+                powPiNeg100: float64ToHex(powPiNeg100),
+                tanNeg1e300: float64ToHex(tanNeg1e300)
             }
         };
 
@@ -851,6 +975,13 @@ export async function collectBrowserFingerprint(page) {
             }
         } catch {}
 
+        const isFractionalDpr = Number.isFinite(dpr) && Math.abs(dpr - Math.round(dpr)) > 1e-6;
+        const mmDim = (prop, value) =>
+            mm(`(${prop}: ${value}px)`) ||
+            (isFractionalDpr &&
+                Number.isFinite(value) &&
+                mm(`(min-${prop}: ${Math.max(0, value - 1)}px) and (max-${prop}: ${value + 1}px)`));
+
         const screenInfo = {
             width: scr.width,
             height: scr.height,
@@ -865,10 +996,10 @@ export async function collectBrowserFingerprint(page) {
             devicePixelRatio: dpr,
             scrollbarWidth,
             mediaQueries: {
-                deviceWidthMatches: mm(`(device-width: ${scr.width}px)`),
-                deviceHeightMatches: mm(`(device-height: ${scr.height}px)`),
-                innerWidthMatches: mm(`(width: ${window.innerWidth}px)`),
-                innerHeightMatches: mm(`(height: ${window.innerHeight}px)`),
+                deviceWidthMatches: mmDim('device-width', scr.width),
+                deviceHeightMatches: mmDim('device-height', scr.height),
+                innerWidthMatches: mmDim('width', window.innerWidth),
+                innerHeightMatches: mmDim('height', window.innerHeight),
                 dprResolutionMatches:
                     mm(`(resolution: ${dpr}dppx)`) ||
                     mm(`(min-resolution: ${Math.max(0.5, dpr - 0.01)}dppx) and (max-resolution: ${dpr + 0.01}dppx)`),
@@ -1071,6 +1202,12 @@ export async function collectBrowserFingerprint(page) {
         try {
             const probeFonts = [
                 'Segoe UI',
+                'Segoe UI Variable',
+                'Segoe UI Variable Display',
+                'Segoe UI Variable Small',
+                'Segoe UI Variable Text',
+                'Segoe Fluent Icons',
+                'Sans Serif Collection',
                 'Consolas',
                 'Calibri',
                 'Cambria',
@@ -1827,6 +1964,7 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
                 mismatches.push(`timeZone mismatch (main=${intl.timeZone} vs worker=${worker.timeZone})`);
             }
             const mathKeys = ['sin1e6', 'cos1e6', 'tan1e6', 'powPi'];
+            const optionalMathKeys = ['powPiNeg100', 'tanNeg1e300'];
             if (!worker.math || typeof worker.math !== 'object') {
                 mismatches.push('IEEE-754 Math results missing from Dedicated Worker telemetry');
             } else {
@@ -1836,6 +1974,17 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
                         !Number.isFinite(worker.math[k]) ||
                         !Object.is(worker.math[k], math[k])
                 );
+                for (const k of optionalMathKeys) {
+                    if (worker.math[k] !== undefined && math[k] !== undefined) {
+                        if (
+                            typeof worker.math[k] !== 'number' ||
+                            !Number.isFinite(worker.math[k]) ||
+                            !Object.is(worker.math[k], math[k])
+                        ) {
+                            divergentKeys.push(k);
+                        }
+                    }
+                }
                 if (divergentKeys.length > 0) {
                     mismatches.push(
                         `IEEE-754 Math results differ between main thread and Web Worker (${divergentKeys.join(', ')})`
@@ -2017,16 +2166,19 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             issues.push(`macOS identity reports maxTouchPoints=${touch}; no Mac has a touchscreen`);
         }
 
-        // Gecko navigator.appVersion contract ("5.0 (Macintosh)" | "5.0 (Windows)" | "5.0 (X11)")
+        // Gecko navigator.appVersion contract ("5.0 (Macintosh)" | "5.0 (Windows)" | "5.0 (X11)" | "5.0 (X11; Ubuntu)")
         if (typeof nav.appVersion === 'string' && nav.appVersion.length > 0 && targetOs) {
-            const expectedAppVer = targetOs === 'mac'
-                ? '5.0 (Macintosh)'
-                : targetOs === 'win'
-                  ? '5.0 (Windows)'
-                  : '5.0 (X11)';
-            if (nav.appVersion !== expectedAppVer) {
+            const allowedAppVersions =
+                targetOs === 'mac'
+                    ? ['5.0 (Macintosh)']
+                    : targetOs === 'win'
+                      ? ['5.0 (Windows)']
+                      : ua.includes('Ubuntu')
+                        ? ['5.0 (X11)', '5.0 (X11; Ubuntu)']
+                        : ['5.0 (X11)'];
+            if (!allowedAppVersions.includes(nav.appVersion)) {
                 issues.push(
-                    `navigator.appVersion="${nav.appVersion}" violates Gecko contract (expected "${expectedAppVer}")`
+                    `navigator.appVersion="${nav.appVersion}" violates Gecko contract (expected ${allowedAppVersions.map((v) => `"${v}"`).join(' or ')})`
                 );
             }
         }
@@ -2070,15 +2222,36 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             Number.isFinite(scr.outerHeight) &&
             Number.isFinite(scr.innerHeight) &&
             scr.outerHeight > 0 &&
-            scr.innerHeight > scr.outerHeight
+            scr.innerHeight > 0
         ) {
-            issues.push(`window.innerHeight (${scr.innerHeight}) exceeds window.outerHeight (${scr.outerHeight})`);
+            if (scr.innerHeight > scr.outerHeight) {
+                issues.push(`window.innerHeight (${scr.innerHeight}) exceeds window.outerHeight (${scr.outerHeight})`);
+            } else {
+                const chromeHeight = scr.outerHeight - scr.innerHeight;
+                // SDK config enforces BROWSER_CHROME_HEIGHT (86px), while live Firefox/GTK
+                // builds (e.g., Linux GTK Firefox 159 under Xvfb = 85px) legitimately span
+                // browserChromeHeightRange[0]..browserChromeHeightRange[1] (74..92px).
+                const minChromeHeight =
+                    Array.isArray(CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeightRange) &&
+                    Number.isFinite(CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeightRange[0])
+                        ? CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeightRange[0]
+                        : CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeight;
+                if (chromeHeight < minChromeHeight) {
+                    issues.push(
+                        `window.outerHeight (${scr.outerHeight}) - window.innerHeight (${scr.innerHeight}) = ${chromeHeight}px is less than minimum Firefox browser chrome height (${minChromeHeight}px)`
+                    );
+                }
+            }
         }
         if (Number.isFinite(scr.outerWidth) && scr.outerWidth > width) {
             issues.push(`window.outerWidth (${scr.outerWidth}) exceeds screen.width (${width})`);
+        } else if (Number.isFinite(scr.outerWidth) && availW > 0 && scr.outerWidth > availW) {
+            issues.push(`window.outerWidth (${scr.outerWidth}) exceeds screen.availWidth (${availW})`);
         }
         if (Number.isFinite(scr.outerHeight) && scr.outerHeight > height) {
             issues.push(`window.outerHeight (${scr.outerHeight}) exceeds screen.height (${height})`);
+        } else if (Number.isFinite(scr.outerHeight) && availH > 0 && scr.outerHeight > availH) {
+            issues.push(`window.outerHeight (${scr.outerHeight}) exceeds screen.availHeight (${availH})`);
         }
         if (Number.isFinite(scr.innerWidth) && scr.innerWidth > width) {
             issues.push(`window.innerWidth (${scr.innerWidth}) exceeds screen.width (${width})`);
@@ -2121,9 +2294,22 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             issues.push('CSS matchMedia("(min-color: 8)") evaluated to false');
         }
         if (targetOs === 'win' && Number.isFinite(scr.scrollbarWidth) && scr.scrollbarWidth === 0) {
-            issues.push(
-                'Windows identity reports 0px overlay scrollbar width (macOS overlay scrollbar leak; expected classic 15-17px Windows scrollbar)'
+            const observedFonts = Array.isArray(telemetry.fonts)
+                ? telemetry.fonts
+                : Array.isArray(telemetry.fonts?.available)
+                  ? telemetry.fonts.available
+                  : [];
+            const win11MarkerSet = new Set(
+                CAMOUFOX_COHERENCE_CONSTANTS.windows11MarkerFonts.map((f) => f.toLowerCase())
             );
+            const hasWin11MarkerFonts = observedFonts.some((f) =>
+                win11MarkerSet.has(String(f || '').trim().toLowerCase())
+            );
+            if (!hasWin11MarkerFonts) {
+                issues.push(
+                    'Windows identity reports 0px overlay scrollbar width without Windows 11 marker fonts (macOS overlay scrollbar leak; expected classic 15-17px Windows 10 scrollbar)'
+                );
+            }
         }
 
         const passed = issues.length === 0;
@@ -2139,15 +2325,30 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
     // Check 6: WebGL, Canvas 2D, AudioContext & CPU Math Precision Integrity
     {
         const issues = [];
-        const expectDeterministicCanvas = options?.expectDeterministicCanvas === true;
-        const hasHardwareWebGpuAdapter = Boolean(
-            telemetry.webgpu?.adapterAvailable === true ||
-            (telemetry.webgpu?.adapterInfo && typeof telemetry.webgpu.adapterInfo === 'object')
-        );
+        const explicitEnforce =
+            typeof options?.enforceDeterministicGraphics === 'boolean'
+                ? options.enforceDeterministicGraphics
+                : typeof options?.expectDeterministicCanvas === 'boolean'
+                  ? options.expectDeterministicCanvas
+                  : null;
+        const explicitCanvasNoise =
+            typeof options?.canvasNoise === 'boolean'
+                ? options.canvasNoise
+                : typeof options?.canvasNoiseActive === 'boolean'
+                  ? options.canvasNoiseActive
+                  : typeof telemetry.canvasNoise === 'boolean'
+                    ? telemetry.canvasNoise
+                    : typeof telemetry.canvasNoiseActive === 'boolean'
+                      ? telemetry.canvasNoiseActive
+                      : null;
+        // Never silently disable deterministic Canvas/WebGL enforcement solely because WebGPU
+        // is blocked; only waive when canvasNoise/FPP placeholder mode or explicit policy allows it.
         const enforceDeterministicGraphics =
-            expectDeterministicCanvas ||
-            hasHardwareWebGpuAdapter ||
-            telemetry.canvasNoiseActive === true;
+            explicitEnforce !== null
+                ? explicitEnforce
+                : explicitCanvasNoise !== null
+                  ? !explicitCanvasNoise
+                  : true;
         if (!webgl.available || !webgl.unmaskedRenderer || !(webgl.extensionsCount > 0)) {
             issues.push(
                 `WebGL context incomplete (available=${webgl.available}, renderer=${webgl.unmaskedRenderer}, extensions=${webgl.extensionsCount})`
@@ -2177,6 +2378,63 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         const mathFinite = mathValues.every((v) => typeof v === 'number' && Number.isFinite(v));
         if (!mathFinite) {
             issues.push('CPU IEEE-754 floating-point math probe produced non-finite values');
+        } else if (targetOs && CAMOUFOX_COHERENCE_CONSTANTS.mathPrecisionSignatures) {
+            const encodeFloat64Hex = (val) => {
+                const buf = new ArrayBuffer(8);
+                const view = new DataView(buf);
+                view.setFloat64(0, val, false);
+                const hi = view.getUint32(0, false).toString(16).padStart(8, '0');
+                const lo = view.getUint32(4, false).toString(16).padStart(8, '0');
+                return `0x${hi}${lo}`;
+            };
+            const hexMap = math.hex && typeof math.hex === 'object' ? math.hex : null;
+            for (const [probeKey, osSigs] of Object.entries(CAMOUFOX_COHERENCE_CONSTANTS.mathPrecisionSignatures)) {
+                const expectedHexes = osSigs?.[targetOs];
+                if (!Array.isArray(expectedHexes) || expectedHexes.length === 0) continue;
+                const rawHex = hexMap && typeof hexMap[probeKey] === 'string' ? hexMap[probeKey].trim() : '';
+                const hasNumeric = typeof math[probeKey] === 'number' && Number.isFinite(math[probeKey]);
+                if (!rawHex && !hasNumeric) continue;
+
+                let normalizedHex = null;
+                if (rawHex) {
+                    if (!/^0x[0-9a-f]{16}$/i.test(rawHex)) {
+                        issues.push(
+                            `CPU math probe mathPrecision.hex.${probeKey}="${rawHex}" is not a valid 64-bit IEEE-754 hex signature`
+                        );
+                        continue;
+                    }
+                    normalizedHex = rawHex.toLowerCase();
+                    if (hasNumeric) {
+                        const encodedNum = encodeFloat64Hex(math[probeKey]);
+                        if (encodedNum !== normalizedHex) {
+                            issues.push(
+                                `CPU math probe mathPrecision.hex.${probeKey}=${normalizedHex} disagrees with numeric value ${math[probeKey]} (${encodedNum})`
+                            );
+                            continue;
+                        }
+                    }
+                } else if (hasNumeric) {
+                    normalizedHex = encodeFloat64Hex(math[probeKey]);
+                }
+
+                if (normalizedHex && !expectedHexes.includes(normalizedHex)) {
+                    const winSigs = osSigs.win || [];
+                    const posixSigs = [...new Set([...(osSigs.mac || []), ...(osSigs.lin || [])])];
+                    if (targetOs === 'win' && posixSigs.includes(normalizedHex)) {
+                        issues.push(
+                            `CPU math probe mathPrecision.hex.${probeKey}=${normalizedHex} matches POSIX/libm instead of Windows UCRT (expected [${expectedHexes.join(', ')}]; javascript.options.use_ucrt_math mismatch)`
+                        );
+                    } else if ((targetOs === 'mac' || targetOs === 'lin') && winSigs.includes(normalizedHex)) {
+                        issues.push(
+                            `CPU math probe mathPrecision.hex.${probeKey}=${normalizedHex} matches Windows UCRT instead of ${targetOs} POSIX/libm (expected [${expectedHexes.join(', ')}])`
+                        );
+                    } else {
+                        issues.push(
+                            `CPU math probe mathPrecision.hex.${probeKey}=${normalizedHex} does not match expected ${targetOs} IEEE-754 signature ([${expectedHexes.join(', ')}])`
+                        );
+                    }
+                }
+            }
         }
 
         const passed = issues.length === 0;
@@ -2432,12 +2690,18 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             const defaultVoices = [];
             for (const v of voices) {
                 const name = typeof v === 'string' ? v : String(v?.name || '');
-                const uri = typeof v === 'string' ? v : String(v?.voiceURI || '');
+                const uri = typeof v === 'string' ? v : String(v?.voiceURI || v?.voiceUri || '');
                 const combined = `${name} ${uri}`;
                 if (!combined.trim()) continue;
                 observed = true;
                 const label = name || uri;
-                if (v && typeof v === 'object' && v.default === true) {
+                const isDefaultVoice =
+                    v && typeof v === 'object'
+                        ? v.default !== undefined
+                            ? v.default === true
+                            : v.isDefault === true
+                        : false;
+                if (isDefaultVoice) {
                     defaultVoices.push({ name: label, lang: String(v.lang || '').trim(), uri });
                 }
 
@@ -2475,7 +2739,14 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             if (navPrimaryLangFamily && defaultVoices.length > 0) {
                 for (const dv of defaultVoices) {
                     const dvFamily = dv.lang.replace(/_/g, '-').split('-')[0].toLowerCase();
-                    if (dvFamily && dvFamily !== navPrimaryLangFamily) {
+                    // Stock macOS Camoufox `voice-manifests.json` always marks `Samantha (en-US)`
+                    // as `isDefault: true` regardless of navigator.language; Windows/Linux stock
+                    // backends have 0 default voices so an unrelated en-US default still fails there.
+                    const isMacSystemDefaultSamantha =
+                        targetOs === 'mac' &&
+                        /^samantha$/i.test(String(dv.name || '').trim()) &&
+                        dvFamily === 'en';
+                    if (dvFamily && dvFamily !== navPrimaryLangFamily && !isMacSystemDefaultSamantha) {
                         issues.push(
                             `SpeechSynthesis default voice "${dv.name}" (${dv.lang}) conflicts with navigator.language "${nav.language}"`
                         );
@@ -2790,7 +3061,9 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             if (geckoApiSurface.hasUsb) {
                 issues.push('Chromium navigator.usb leaked on Gecko');
             }
-            if (geckoApiSurface.hasSerial) {
+            const ffMajorMatch = /Firefox\/(\d+)/.exec(String(nav.userAgent || ''));
+            const ffMajor = ffMajorMatch ? Number.parseInt(ffMajorMatch[1], 10) : null;
+            if (geckoApiSurface.hasSerial && (ffMajor === null || ffMajor < 159)) {
                 issues.push('Chromium navigator.serial leaked on Gecko');
             }
             if (geckoApiSurface.hasHid) {
@@ -3406,7 +3679,7 @@ export async function auditProfileCoherence(page, expectedOs, options = {}) {
         telemetry.gpuPerformance = { ...opts.gpuPerformance };
     }
 
-    const evaluation = evaluatePlatformCoherence(telemetry, normalizedOs || rawExpectedOs);
+    const evaluation = evaluatePlatformCoherence(telemetry, normalizedOs || rawExpectedOs, opts);
     return {
         ...evaluation,
         expectedOs: normalizedOs || null,

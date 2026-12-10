@@ -12,9 +12,42 @@
  */
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { COUNTRY_MATRIX, normalizeLocaleList, resolveDefaultHeadless } from './env-matrix.js';
 const require = createRequire(import.meta.url);
 
 const ROOT_IMPORT = '../../fingerprint/src/camoufox/profile.js';
+
+export const PROXY_HARDENING_PREFS = Object.freeze({
+    'network.proxy.socks_remote_dns': true,
+    'network.proxy.failover_direct': false,
+    'network.trr.mode': 5,
+});
+
+/** 将 socks5h:// 归一为 Camoufox socks5Auth 认可的 socks5://（不修改原对象） */
+export function normalizeCamoufoxProxy(proxy) {
+    if (!proxy) return proxy;
+    if (typeof proxy === 'string') {
+        return proxy.replace(/^socks5h:\/\//i, 'socks5://');
+    }
+    if (typeof proxy === 'object' && typeof proxy.server === 'string') {
+        return {
+            ...proxy,
+            server: proxy.server.replace(/^socks5h:\/\//i, 'socks5://'),
+        };
+    }
+    return proxy;
+}
+
+/** 存在代理时强制合并防直连/防 DNS 泄漏 prefs，保留调用方其余 firefox_user_prefs */
+export function mergeProxyHardeningPrefs(options = {}, hasProxy = false) {
+    const base = options && typeof options === 'object' ? { ...options } : {};
+    if (!hasProxy) return base;
+    base.firefox_user_prefs = {
+        ...(base.firefox_user_prefs || {}),
+        ...PROXY_HARDENING_PREFS,
+    };
+    return base;
+}
 
 /**
  * 出口探活（三态：ALIVE / DEAD / PROBE_ERROR）
@@ -78,15 +111,114 @@ export function forceClearLeaseDir(profileId, log = () => {}) {
 
 /** 由出口分组名从 tunnels.json 取 proxy 串 */
 export function proxyByExitGroup(group) {
+    const g = readTunnelsGroups()[group];
+    // 原样返回 socks5h://：探活内部保持 socks5h（DNS 走远端），给 camoufox 用时要换 socks5://
+    return g && g.proxy ? String(g.proxy) : null;
+}
+
+function exitCountryFromTunnels({ group = null, proxy = null } = {}) {
+    const groups = readTunnelsGroups();
+    if (group && groups[group]) {
+        const c = groups[group].country || groups[group].lastProbe?.country || null;
+        if (c) return String(c).trim().toUpperCase();
+    }
+    if (proxy) {
+        const target = typeof proxy === 'string'
+            ? normalizeCamoufoxProxy(proxy)
+            : (proxy && typeof proxy.server === 'string' ? normalizeCamoufoxProxy(proxy.server) : null);
+        if (target) {
+            for (const g of Object.values(groups)) {
+                if (!g || !g.proxy) continue;
+                if (normalizeCamoufoxProxy(String(g.proxy)) === target) {
+                    const c = g.country || g.lastProbe?.country || null;
+                    if (c) return String(c).trim().toUpperCase();
+                }
+            }
+        }
+    }
+    return null;
+}
+
+/**
+ * 复用已有 profile 时同步更新持久化 profile.json 的时区 / 语言 / 国家元数据，
+ * 避免换出口或显式传入 timezoneId/locale 后继续沿用旧出口的 geo/locale。
+ */
+export async function syncReusedProfileGeoMetadata(
+    profileId,
+    { profilesDir = undefined, timezoneId = null, locale = null, country = null, exitGroup = null, proxy = null } = {},
+    clientMod = null,
+) {
     const fs = require('node:fs');
-    const path = require('node:path');
-    const fp = path.resolve(path.dirname(require('node:url').fileURLToPath(import.meta.url)), '..', 'state', 'tunnels.json');
+    const client = clientMod || await import('../../fingerprint/src/camoufox/client.js');
+    if (typeof client.getProfileMetadataPath !== 'function') return { updated: false, hasPersistedProxy: false };
+
+    const metaPath = profilesDir
+        ? client.getProfileMetadataPath(profileId, profilesDir)
+        : client.getProfileMetadataPath(profileId);
+    if (!metaPath || !fs.existsSync(metaPath)) return { updated: false, hasPersistedProxy: false };
+
+    let existing;
     try {
-        const j = JSON.parse(fs.readFileSync(fp, 'utf8'));
-        const g = (j.groups || {})[group];
-        // 原样返回 socks5h://：探活内部保持 socks5h（DNS 走远端），给 camoufox 用时要换 socks5://
-        return g && g.proxy ? String(g.proxy) : null;
-    } catch { return null; }
+        existing = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    } catch {
+        return { updated: false, hasPersistedProxy: false };
+    }
+    if (!existing || typeof existing !== 'object') return { updated: false, hasPersistedProxy: false };
+
+    const hasPersistedProxy = Boolean(existing.proxy);
+    const explicitCountry = country ? String(country).trim().toUpperCase() : null;
+    const inferredCountry = explicitCountry || exitCountryFromTunnels({ group: exitGroup, proxy });
+    const matrix = inferredCountry ? (COUNTRY_MATRIX[inferredCountry] || null) : null;
+
+    const existingCountry = existing.country ? String(existing.country).trim().toUpperCase() : null;
+    const countryChanged = Boolean(inferredCountry && inferredCountry !== existingCountry);
+
+    const nextTimezone = timezoneId || (countryChanged && matrix ? matrix.timezone : null);
+    const forcedLocales = normalizeLocaleList(locale);
+    const nextLocales = forcedLocales.length
+        ? forcedLocales
+        : (countryChanged && matrix ? [...matrix.languages] : []);
+
+    if (!nextTimezone && !nextLocales.length && !countryChanged) {
+        return { updated: false, hasPersistedProxy };
+    }
+
+    const updated = { ...existing };
+    let changed = false;
+
+    if (nextTimezone && (updated.timezoneId !== nextTimezone || updated.resolvedTimezoneId !== nextTimezone)) {
+        updated.timezoneId = nextTimezone;
+        updated.resolvedTimezoneId = nextTimezone;
+        changed = true;
+    }
+    if (nextLocales.length) {
+        const localeValue = nextLocales.length > 1 ? nextLocales : nextLocales[0];
+        const acceptLang = nextLocales.join(',');
+        if (
+            JSON.stringify(updated.locale) !== JSON.stringify(localeValue)
+            || updated.resolvedLocale !== nextLocales[0]
+            || JSON.stringify(updated.resolvedLanguages) !== JSON.stringify(nextLocales)
+            || updated.acceptLanguage !== acceptLang
+        ) {
+            updated.locale = localeValue;
+            updated.resolvedLocale = nextLocales[0];
+            updated.resolvedLanguages = nextLocales;
+            updated.acceptLanguage = acceptLang;
+            changed = true;
+        }
+    }
+    if (inferredCountry && updated.country !== inferredCountry) {
+        updated.country = inferredCountry;
+        changed = true;
+    }
+
+    if (!changed) return { updated: false, hasPersistedProxy };
+
+    updated.updatedAt = new Date().toISOString();
+    const tmpPath = `${metaPath}.tmp-${process.pid}-${Date.now()}`;
+    fs.writeFileSync(tmpPath, JSON.stringify(updated, null, 2) + '\n', { mode: 0o600 });
+    fs.renameSync(tmpPath, metaPath);
+    return { updated: true, hasPersistedProxy, timezoneId: updated.timezoneId, locale: updated.locale, country: updated.country || null };
 }
 
 /** 从账号账本里找该邮箱记录过的出口分组 */
@@ -118,9 +250,11 @@ export function clearStaleLease(profileId, log = () => {}) {
         const path = require('node:path');
         const os = require('node:os');
         const candidates = [
+            process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~', profileId) : null,
+            process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~', profileId) : null,
             path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~', profileId),
             path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~', profileId),
-        ];
+        ].filter(Boolean);
         for (const dir of candidates) {
             if (!fs.existsSync(dir)) continue;
             const markers = fs.readdirSync(dir).filter((f) => /^\d+-/.test(f));
@@ -171,6 +305,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
 
     // —— 出口先探活，别等浏览器起来了才发现连不上 ——
     // 优先级：显式传入的 proxy > 身份的 exit > 旧账本里该账号的 exit > profile 持久绑定
+    let resolvedExitGroup = null;
     if (!proxy && !options.proxy) {
         let group = identity && identity.exit ? identity.exit : null;
         if (group) log('未指定出口，沿用身份 ' + identity.identityId + ' 记录的 ' + group);
@@ -179,6 +314,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
             if (group) log('未指定出口，沿用旧账本里该账号记录的 ' + group);
         }
         if (group) {
+            resolvedExitGroup = group;
             const resolved = proxyByExitGroup(group);
             if (resolved) proxy = resolved;
             else log('出口 ' + group + ' 在 tunnels.json 里找不到，交给 profile 持久绑定');
@@ -186,6 +322,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
     }
 
     if (proxy && !skipProbe) {
+        // 探活保持 socks5h://（probeExitOnce 内部强制远端 DNS）
         const pr = await probeExit(proxy, { log });
         if (pr.state === 'DEAD') {
             const ownerExit = (identity && identity.exit) || (key ? exitGroupFromLedger(key) : null);
@@ -197,8 +334,23 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         if (pr.state === 'ALIVE') log('出口探活 ALIVE ' + (pr.ip || ''));
     }
 
+    // Camoufox socks5Auth 仅认 socks5://；代理存在时强制合并防直连/防 DNS 泄漏 prefs
+    const camoufoxProxy = normalizeCamoufoxProxy(proxy);
+    const normalizedOptionProxy = options.proxy ? normalizeCamoufoxProxy(options.proxy) : undefined;
+    const effectiveProxy = camoufoxProxy || normalizedOptionProxy || null;
+    const normalizedLocale = options.locale ? normalizeLocaleList(options.locale) : [];
+    const effectiveHeadless = resolveDefaultHeadless(options.headless);
+    const effectiveOs = options.os || process.env.FARM_OS || undefined;
+    const baseLaunchOptions = mergeProxyHardeningPrefs({
+        ...options,
+        headless: effectiveHeadless,
+        ...(effectiveOs !== undefined ? { os: effectiveOs } : {}),
+        ...(normalizedOptionProxy !== undefined ? { proxy: normalizedOptionProxy } : {}),
+        ...(normalizedLocale.length ? { locale: normalizedLocale } : {}),
+    }, Boolean(effectiveProxy));
+
     try {
-        const session = await createAndStartProfile(safeName, proxy, { ...options, profileId });
+        const session = await createAndStartProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
         log('新 profile ' + profileId);
         return { session, profileId, identityId: identity ? identity.identityId : null, reused: false };
     } catch (err) {
@@ -206,19 +358,46 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         if (!isExist) throw err;
         log('profile ' + profileId + ' 已存在，复用（指纹与登录态都保留）');
 
-        // 复用前把出口更新到该 profile（换出口不该换指纹）
-        if (proxy) {
+        let client = null;
+        try {
+            client = await import('../../fingerprint/src/camoufox/client.js');
+        } catch {
+            client = null;
+        }
+
+        // 复用前把出口更新到该 profile（换出口不该换指纹），且传规范化后的 socks5://
+        if (effectiveProxy && client && typeof client.updateProfileProxy === 'function') {
             try {
-                const client = await import('../../fingerprint/src/camoufox/client.js');
-                if (typeof client.updateProfileProxy === 'function') {
-                    await client.updateProfileProxy([profileId], proxy, options);
-                    log('已把出口更新到该 profile');
-                }
+                await client.updateProfileProxy([profileId], effectiveProxy, baseLaunchOptions);
+                log('已把出口更新到该 profile');
             } catch (e) { log('更新出口失败（继续用旧出口）: ' + String(e.message).slice(0, 80)); }
         }
 
-        const profilesDir = options.profilesDir || undefined;
-        const mgr = new CamoufoxProfile(profileId, profilesDir ? { ...options, profilesDir } : { ...options });
+        // 若换了出口国家或调用方显式传了 timezoneId/locale，同步刷新持久化 profile.json 的时区/语言元数据
+        let geoSync = { updated: false, hasPersistedProxy: false };
+        try {
+            geoSync = await syncReusedProfileGeoMetadata(profileId, {
+                profilesDir: baseLaunchOptions.profilesDir,
+                timezoneId: options.timezoneId || null,
+                locale: options.locale || null,
+                country: options.country || null,
+                exitGroup: resolvedExitGroup || (identity && identity.exit) || null,
+                proxy: effectiveProxy,
+            }, client);
+            if (geoSync.updated) {
+                log('已同步复用 profile 的时区/语言元数据: tz=' + (geoSync.timezoneId || '-') + ' locale=' + JSON.stringify(geoSync.locale || null));
+            }
+        } catch (e) {
+            log('同步复用 profile 时区/语言元数据失败: ' + String(e.message).slice(0, 80));
+        }
+
+        const profilesDir = baseLaunchOptions.profilesDir || undefined;
+        const reuseOptions = mergeProxyHardeningPrefs(
+            baseLaunchOptions,
+            Boolean(effectiveProxy || geoSync.hasPersistedProxy),
+        );
+        const startOpts = profilesDir ? { ...reuseOptions, profilesDir } : { ...reuseOptions };
+        const mgr = new CamoufoxProfile(profileId, startOpts);
         try {
             await mgr.start();
         } catch (startErr) {

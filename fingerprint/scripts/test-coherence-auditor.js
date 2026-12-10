@@ -1534,7 +1534,7 @@ const tests = [
             assert.equal(check.passed, false);
             assert.match(
                 check.details,
-                /WebGL MAX_TEXTURE_SIZE=4096 contradicts GPU SKU "Apple M2 Pro" hardware specification \(expected 16384\)/
+                /WebGL MAX_TEXTURE_SIZE=4096 contradicts GPU SKU "Apple M2 Pro" hardware specification \(expected (?:8192 or )?16384\)/
             );
             assert.match(
                 check.details,
@@ -2345,14 +2345,14 @@ const tests = [
             assert.equal(linFonts.has('Segoe UI'), false);
             assert.equal(linFonts.has('Helvetica Neue'), false);
 
-            // 3. SpeechVoices OS & language lockstep
+            // 3. SpeechVoices OS & language lockstep (stock Windows has 0 default voices; macOS uses urn:moz-tts:osx: URIs)
             const winZhVoices = selectCoherentSpeechVoices('windows', 'zh-CN');
             assert.ok(winZhVoices.every((v) => v.name.includes('Microsoft')));
-            assert.equal(winZhVoices[0].default, true);
+            assert.equal(winZhVoices.every((v) => v.default === false && v.isDefault === false), true);
             assert.ok(winZhVoices[0].lang.toLowerCase().startsWith('zh'));
 
             const macJaVoices = selectCoherentSpeechVoices('macos', 'ja-JP');
-            assert.ok(macJaVoices.every((v) => v.voiceURI.startsWith('com.apple.')));
+            assert.ok(macJaVoices.every((v) => /^(?:urn:moz-tts:osx:)?com\.apple\./.test(v.voiceURI)));
             assert.equal(macJaVoices[0].default, true);
             assert.equal(macJaVoices[0].lang, 'ja-JP');
 
@@ -2365,7 +2365,7 @@ const tests = [
             const videoDev = labeledDevices.find((d) => d.kind === 'videoinput');
             assert.ok(videoDev.label.includes('Camera') || videoDev.label.includes('Webcam') || videoDev.label.includes('HD'));
 
-            // macOS SKU-coherent camera matching (MacBook/iMac use built-in FaceTime HD Camera, Mac Studio uses Studio Display Camera)
+            // macOS SKU-coherent camera matching (MacBook/iMac use built-in FaceTime HD Camera; headless Mac Studio has no forced Studio Display cam/mic)
             const mbaDevices = createCoherentMediaDevices('camoufox-2bdcefa4-32e', 'macos', {
                 deviceModel: 'MacBook Air 15.3" (M3, 2024)',
                 includeLabels: true
@@ -2378,7 +2378,8 @@ const tests = [
                 deviceModel: 'Mac Studio (M2 Ultra, 2023)',
                 includeLabels: true
             });
-            assert.equal(studioDevices.find((d) => d.kind === 'videoinput').hardwareLabel, 'Studio Display Camera');
+            const studioCam = studioDevices.find((d) => d.kind === 'videoinput');
+            assert.equal(Boolean(studioCam && /Studio Display/i.test(studioCam.hardwareLabel)), false);
         }
     },
     {
@@ -3932,13 +3933,16 @@ const tests = [
             assert.equal(alphaRes.passed, false);
             assert.match(findCheck(alphaRes, 'graphics-audio-math-integrity').details, /clearColor/);
 
-            // 3. Cross-OS intentional placeholder noise with WebGPU hardware adapter blocked must NOT false-fail
+            // 3. Cross-OS intentional placeholder noise with explicit canvasNoise: true must NOT false-fail,
+            //    while omitting canvasNoise (default deterministic expectation) MUST fail even if WebGPU is blocked
             const crossOsNoiseTel = buildCoherentTelemetry('windows');
             crossOsNoiseTel.webgpu = { available: true, requestAdapterNative: true, adapterAvailable: false };
             crossOsNoiseTel.canvas2d.deterministicReadback = false;
             crossOsNoiseTel.webgl.readPixelsDeterministic = false;
-            const crossOsRes = evaluatePlatformCoherence(crossOsNoiseTel, 'windows');
-            assert.equal(crossOsRes.passed, true, `Expected cross-OS blocked-WebGPU placeholder noise not to false-fail, got: ${JSON.stringify(crossOsRes.checks.filter((c) => !c.passed))}`);
+            const crossOsUnexpected = evaluatePlatformCoherence(crossOsNoiseTel, 'windows');
+            assert.equal(crossOsUnexpected.passed, false, 'Expected randomized canvas without explicit canvasNoise policy to fail even when WebGPU is blocked');
+            const crossOsRes = evaluatePlatformCoherence(crossOsNoiseTel, 'windows', { canvasNoise: true });
+            assert.equal(crossOsRes.passed, true, `Expected cross-OS intentional placeholder noise with canvasNoise=true not to false-fail, got: ${JSON.stringify(crossOsRes.checks.filter((c) => !c.passed))}`);
 
             // 4. Clean deterministic Apple Silicon macOS with hardware WebGPU passes
             const cleanMacTel = buildCoherentTelemetry('macos');

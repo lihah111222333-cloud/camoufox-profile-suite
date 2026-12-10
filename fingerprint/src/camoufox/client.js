@@ -81,8 +81,15 @@ import {
     lookupGpuPerformanceSpec,
     computeGpuPerformanceScalingWeights,
     scaleGpuExecutionDurationMs,
-    validateGpuPerformanceScalingCoherence
+    validateGpuPerformanceScalingCoherence,
+    expandCompatibleLanguages
 } from './device-presets.js';
+import {
+    buildCoherentLaunchSpec,
+    resolveDefaultCanvasNoise,
+    normalizeShortOs,
+    assertCoherentCamouConfig
+} from './launch-profile-builder.js';
 
 export {
     USABLE_DEVICE_PRESET_CATALOG,
@@ -510,13 +517,21 @@ async function getOrCreateSharedBrowser(options) {
     assertFirefoxCoherence(options);
     const targetOs = normalizeTargetOs(options.os);
     const headless = options.headless ?? (process.env.CAMOUFOX_HEADLESS === 'true');
+    const cloudMode = Boolean(options.cloudMode);
     const humanize = options.humanize !== undefined ? options.humanize : true;
-    const canvasNoise = options.canvas_noise ?? true;
+    const canvasNoise = resolveDefaultCanvasNoise({
+        targetOs,
+        headless,
+        cloudMode,
+        explicitCanvasMode: options.canvas_noise
+    });
     const profilesDir = resolveProfilesRoot(options.profilesDir || getDefaultProfilesDirectory());
     const env = buildNativeLogEnvironment(options.env);
     const configKey = JSON.stringify({
+        os: targetOs,
         profilesDir,
         headless,
+        cloudMode,
         humanize,
         canvas_noise: canvasNoise,
         env
@@ -533,7 +548,8 @@ async function getOrCreateSharedBrowser(options) {
         logger.info('Launching shared Camoufox browser instance', {
             os: targetOs,
             headless,
-            humanize: Boolean(humanize)
+            humanize: Boolean(humanize),
+            canvas_noise: canvasNoise
         });
 
         const browser = await launchFn({
@@ -541,6 +557,9 @@ async function getOrCreateSharedBrowser(options) {
             headless,
             humanize,
             canvas_noise: canvasNoise,
+            ...(options.webgl_config ? { webgl_config: options.webgl_config } : {}),
+            ...(options.cpu ? { cpu: options.cpu } : {}),
+            ...(options.firefox_user_prefs ? { firefox_user_prefs: options.firefox_user_prefs } : {}),
             env
         });
 
@@ -660,9 +679,17 @@ function createProfileAt(location, cleanName, requestedProxy, options, managedPr
 
     const { profileDir, profilesDir } = location;
     const storageStatePath = getStorageStatePath(profileId, profilesDir);
+    const cloudMode = Boolean(options.cloudMode);
+    const explicitPresetId =
+        options.presetId ||
+        options.devicePreset ||
+        (typeof options.preset === 'string' ? options.preset : undefined);
     const deviceProfile = resolveDeterministicDeviceProfile(profileId, {
         os: targetOs,
-        presetId: options.presetId || options.preset || undefined,
+        presetId: explicitPresetId || undefined,
+        preferHostAffinity: !explicitPresetId && !headless && !cloudMode,
+        headless,
+        cloudMode,
         country: options.country || undefined,
         language: options.locale || undefined,
         timeZone: options.timezoneId || undefined,
@@ -693,6 +720,7 @@ function createProfileAt(location, cleanName, requestedProxy, options, managedPr
         storageStatePath,
         locale: options.locale || null,
         timezoneId: options.timezoneId || null,
+        country: options.country || null,
         webrtc_ip: options.webrtc_ip || null,
         geolocation: options.geolocation || null,
         ff_version: options.ff_version || null,
@@ -1392,7 +1420,8 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
             const launchFn = camoufoxMod.AsyncCamoufox || camoufoxMod.Camoufox;
             const newContextFn = camoufoxMod.AsyncNewContext || camoufoxMod.NewContext;
 
-            // Resolve deterministic metropolitan geolocation coordinates (with street-level micro-jitter)
+            // Resolve geolocation ONLY when explicitly requested/permitted — NEVER silently
+            // inject default NYC coordinates + trigger Camoufox's permissions.default.geo = 1 when geoip=false.
             const rawGeoSource =
                 mergedOptions.geolocation &&
                 Number.isFinite(Number(mergedOptions.geolocation.latitude)) &&
@@ -1405,12 +1434,10 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                         )
                       : mergedOptions.resolvedGeolocation || null;
             const hasExplicitGeolocation = Boolean(
-                options.geolocation ||
-                    options.country ||
-                    (!geoip &&
-                        rawGeoSource &&
-                        Number.isFinite(Number(rawGeoSource.latitude)) &&
-                        Number.isFinite(Number(rawGeoSource.longitude)))
+                (options.geolocation || mergedOptions.geolocation) &&
+                    rawGeoSource &&
+                    Number.isFinite(Number(rawGeoSource.latitude)) &&
+                    Number.isFinite(Number(rawGeoSource.longitude))
             );
             const playwrightGeolocation =
                 rawGeoSource &&
@@ -1424,8 +1451,19 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                               : {})
                       }
                     : null;
-            const effectiveLocale =
-                mergedOptions.locale || (!geoip ? mergedOptions.resolvedLocale : null) || null;
+            const effectiveLocaleRaw =
+                mergedOptions.locale ||
+                (!geoip && Array.isArray(mergedOptions.resolvedLanguages) && mergedOptions.resolvedLanguages.length > 0
+                    ? mergedOptions.resolvedLanguages
+                    : !geoip
+                      ? mergedOptions.resolvedLocale
+                      : null) ||
+                null;
+            const effectiveLocale = Array.isArray(effectiveLocaleRaw)
+                ? effectiveLocaleRaw.filter(Boolean)
+                : typeof effectiveLocaleRaw === 'string' && effectiveLocaleRaw.trim()
+                  ? expandCompatibleLanguages(effectiveLocaleRaw)
+                  : null;
             const effectiveTimezoneId =
                 mergedOptions.timezoneId || (!geoip ? mergedOptions.resolvedTimezoneId : null) || null;
             const effectiveFirefoxUserPrefs = {
@@ -1439,98 +1477,154 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 : [];
             const geolocationExplicitlyGranted =
                 explicitPermissions.includes('geolocation') || geoPermissionPref === 1;
-            const shouldPassPlaywrightGeolocation = Boolean(
-                hasExplicitGeolocation &&
-                    playwrightGeolocation &&
-                    geolocationExplicitlyGranted &&
-                    geoPermissionPref !== 0
+            const shouldInjectConfigGeolocation = Boolean(
+                playwrightGeolocation &&
+                    geoPermissionPref !== 0 &&
+                    (hasExplicitGeolocation || geolocationExplicitlyGranted)
             );
+            const shouldPassPlaywrightGeolocation = Boolean(
+                shouldInjectConfigGeolocation && geolocationExplicitlyGranted
+            );
+            const cloudMode = Boolean(mergedOptions.cloudMode);
+            const resolvedPresetId =
+                mergedOptions.presetId ||
+                mergedOptions.devicePreset ||
+                (typeof mergedOptions.preset === 'string' ? mergedOptions.preset : null);
+            const catalogPreset = resolvedPresetId
+                ? USABLE_DEVICE_PRESET_CATALOG.find(
+                      (p) => p.presetId === resolvedPresetId && p.os === targetOs
+                  ) || null
+                : null;
             const hardwareProfilePreset =
                 !useSharedBrowser &&
-                (mergedOptions.presetId || mergedOptions.hardwareProfile)
-                    ? resolveDeterministicDeviceProfile(profileId, {
-                          os: targetOs,
-                          presetId: mergedOptions.presetId || mergedOptions.preset || undefined
-                      })
+                (catalogPreset || mergedOptions.presetId || mergedOptions.devicePreset || mergedOptions.hardwareProfile)
+                    ? catalogPreset ||
+                      (() => {
+                          const resolved = resolveDeterministicDeviceProfile(profileId, {
+                              os: targetOs,
+                              presetId: resolvedPresetId || undefined,
+                              preferHostAffinity: !resolvedPresetId && !headless && !cloudMode,
+                              headless,
+                              cloudMode
+                          });
+                          return (
+                              USABLE_DEVICE_PRESET_CATALOG.find((p) => p.presetId === resolved.presetId) ||
+                              resolved
+                          );
+                      })()
                     : null;
-            const hardwareProfileConfig = {};
-            if (hardwareProfilePreset) {
-                // ★ 2026-12-10 实测：不要无条件把预设核数塞进 config。
-                //
-                // 我们只注入 navigator.hardwareConcurrency 与 screen.*，而 CPU/GPU 字符串由
-                // Camoufox fpgen 自行生成，两边不联动。于是会出现
-                // 「GPU 报 Apple M1（最多 8 核）＋ hardwareConcurrency=18」这种自相矛盾的组合，
-                // Camoufox 自己都会打 LeakWarning：LEAK: config sets
-                // navigator.hardwareConcurrency, which no real machine presents together
-                // with the rest of this identity.
-                //
-                // 后果是实打实的：带这种不一致出码，实测连续多轮全部被 Google 要求补短信；
-                // 换成自洽配置后，同一台 iPhone、同一扫码方式连续两轮免短信通过。
-                //
-                // 因此 macOS 不注入核数，交给 fpgen 抽一个与它产出的机型自洽的值
-                // （Camoufox 告警原文的建议就是 "Leave navigator.hardwareConcurrency out of
-                // config to have a coherent value drawn"）。Windows/Linux 消费机型核数区间宽，
-                // 保持注入以维持可复现性。
-                const hwCores = hardwareProfilePreset.navigator?.hardwareConcurrency;
-                const skipCoresForCoherence = targetOs === 'macos';
-                if (!skipCoresForCoherence && Number.isInteger(hwCores) && hwCores > 0) {
-                    hardwareProfileConfig['navigator.hardwareConcurrency'] = hwCores;
+
+            const callerFingerprintPreset =
+                mergedOptions.fingerprint_preset ??
+                (mergedOptions.preset && typeof mergedOptions.preset === 'object' ? mergedOptions.preset : undefined);
+
+            const resolvedDisplayBounds = (() => {
+                if (headless && !cloudMode) return {};
+                if (cloudMode) {
+                    const envW = Number(process.env.CAMOUFOX_CLOUD_WIDTH || 1440);
+                    const envH = Number(process.env.CAMOUFOX_CLOUD_HEIGHT || 900);
+                    return {
+                        maxDisplayWidth: Number.isFinite(envW) && envW >= 1024 ? envW : 1440,
+                        maxDisplayHeight: Number.isFinite(envH) && envH >= 600 ? envH : 900
+                    };
                 }
-                // Do NOT inject unrecorded SKU webGl:vendor / webGl:renderer strings raw into
-                // AsyncCamoufox({ config }), because Camoufox's fpgen database throws ValueError
-                // for any renderer outside its recorded donor set unless a matching webgl_config
-                // donor tuple is explicitly supplied by the caller.
-                const hwScreen = hardwareProfilePreset.screen;
-                if (hwScreen && Number.isFinite(hwScreen.width) && Number.isFinite(hwScreen.height)) {
-                    hardwareProfileConfig['screen.width'] = hwScreen.width;
-                    hardwareProfileConfig['screen.height'] = hwScreen.height;
-                    if (Number.isFinite(hwScreen.availWidth)) {
-                        hardwareProfileConfig['screen.availWidth'] = hwScreen.availWidth;
-                    }
-                    if (Number.isFinite(hwScreen.availHeight)) {
-                        hardwareProfileConfig['screen.availHeight'] = hwScreen.availHeight;
-                    }
-                    if (Number.isFinite(hwScreen.colorDepth)) {
-                        hardwareProfileConfig['screen.colorDepth'] = hwScreen.colorDepth;
-                        hardwareProfileConfig['screen.pixelDepth'] = hwScreen.colorDepth;
-                    }
-                }
+                return {};
+            })();
+
+            let launchSpec = null;
+            if (!useSharedBrowser && hardwareProfilePreset) {
+                launchSpec = buildCoherentLaunchSpec({
+                    preset: hardwareProfilePreset,
+                    overrides: {
+                        ...(mergedOptions.overrides || {}),
+                        ...(mergedOptions.webgl_config ? { gpu: mergedOptions.webgl_config } : {}),
+                        ...(mergedOptions.screen ? { screen: mergedOptions.screen } : {}),
+                        ...(mergedOptions.window ? { window: mergedOptions.window } : {})
+                    },
+                    targetOs,
+                    headless,
+                    cloudMode,
+                    ...resolvedDisplayBounds,
+                    window: mergedOptions.window,
+                    locale: effectiveLocale,
+                    timezoneId: effectiveTimezoneId,
+                    geolocation: shouldInjectConfigGeolocation ? playwrightGeolocation : null,
+                    canvas_noise: mergedOptions.canvas_noise,
+                    config: mergedOptions.config || {},
+                    firefox_user_prefs: mergedOptions.firefox_user_prefs || {}
+                });
             }
-            const defaultOsFirefoxPrefs =
-                targetOs === 'windows' && process.platform === 'darwin'
-                    ? {
-                          'ui.useOverlayScrollbars': 0,
-                          'widget.non-native-theme.scrollbar.style': 4
-                      }
-                    : null;
-            const mergedFirefoxUserPrefs =
-                defaultOsFirefoxPrefs || mergedOptions.firefox_user_prefs
-                    ? {
-                          ...(defaultOsFirefoxPrefs || {}),
-                          ...(mergedOptions.firefox_user_prefs || {})
-                      }
-                    : null;
-            const mergedLaunchConfig = {
-                ...hardwareProfileConfig,
-                ...(hasExplicitGeolocation && playwrightGeolocation
-                    ? {
-                          'geolocation:latitude': playwrightGeolocation.latitude,
-                          'geolocation:longitude': playwrightGeolocation.longitude,
-                          'geolocation:accuracy': playwrightGeolocation.accuracy ?? 35
-                      }
-                    : {}),
-                ...(mergedOptions.config || {})
-            };
+
+            const mergedFirefoxUserPrefs = launchSpec
+                ? {
+                      ...launchSpec.firefox_user_prefs,
+                      ...(mergedOptions.firefox_user_prefs || {})
+                  }
+                : mergedOptions.firefox_user_prefs
+                  ? { ...mergedOptions.firefox_user_prefs }
+                  : null;
+            const mergedLaunchConfig = launchSpec
+                ? { ...launchSpec.config }
+                : {
+                      ...(effectiveTimezoneId ? { timezone: effectiveTimezoneId } : {}),
+                      ...(shouldInjectConfigGeolocation && playwrightGeolocation
+                          ? {
+                                'geolocation:latitude': playwrightGeolocation.latitude,
+                                'geolocation:longitude': playwrightGeolocation.longitude,
+                                'geolocation:accuracy': playwrightGeolocation.accuracy ?? 35
+                            }
+                          : {}),
+                      ...(mergedOptions.config || {})
+                  };
             const effectiveLaunchConfig =
                 Object.keys(mergedLaunchConfig).length > 0 ? mergedLaunchConfig : null;
+            const resolvedCanvasNoise = launchSpec
+                ? launchSpec.canvas_noise
+                : resolveDefaultCanvasNoise({
+                      targetOs,
+                      headless,
+                      cloudMode,
+                      webglDonor: mergedOptions.webgl_config || null,
+                      explicitCanvasMode: mergedOptions.canvas_noise
+                  });
+            const resolvedWebglConfig = mergedOptions.webgl_config || launchSpec?.webgl_config || undefined;
+            const resolvedCpu = mergedOptions.cpu || launchSpec?.cpu || undefined;
+
+            // Fail-closed validation when manual config / launchSpec is assembled
+            if (effectiveLaunchConfig && (launchSpec || resolvedWebglConfig || resolvedCpu)) {
+                const validationSnapshot = {
+                    ...effectiveLaunchConfig,
+                    ...(Array.isArray(resolvedWebglConfig) && resolvedWebglConfig.length >= 2
+                        ? {
+                              'webGl:vendor': resolvedWebglConfig[0],
+                              'webGl:renderer': resolvedWebglConfig[1]
+                          }
+                        : {}),
+                    ...(resolvedCpu?.arch ? { 'cpu:arch': resolvedCpu.arch } : {}),
+                    ...(resolvedCpu?.manufacturer ? { 'cpu:manufacturer': resolvedCpu.manufacturer } : {})
+                };
+                assertCoherentCamouConfig(validationSnapshot, normalizeShortOs(targetOs), {
+                    firefoxUserPrefs: mergedFirefoxUserPrefs || {}
+                });
+            }
 
             if (useSharedBrowser) {
+                const sharedWebgl = resolvedWebglConfig;
+                const sharedCpu = resolvedCpu;
+                const sharedPrefs =
+                    headless || cloudMode || normalizeShortOs(targetOs) !== normalizeShortOs(process.platform)
+                        ? { 'gfx.blacklist.webgpu': 4 }
+                        : undefined;
                 browser = await getOrCreateSharedBrowser({
                     os: targetOs,
                     headless,
+                    cloudMode,
                     humanize,
                     profilesDir,
-                    canvas_noise: mergedOptions.canvas_noise ?? true,
+                    canvas_noise: resolvedCanvasNoise,
+                    ...(sharedWebgl ? { webgl_config: sharedWebgl } : {}),
+                    ...(sharedCpu ? { cpu: sharedCpu } : {}),
+                    ...(sharedPrefs ? { firefox_user_prefs: sharedPrefs } : {}),
                     env
                 });
                 ownsBrowser = false;
@@ -1543,10 +1637,10 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     ...(shouldPassPlaywrightGeolocation
                         ? { geolocation: playwrightGeolocation }
                         : {}),
-                    ...(effectiveLocale ? { locale: effectiveLocale } : {}),
+                    ...(effectiveLocale ? { locale: Array.isArray(effectiveLocale) ? effectiveLocale[0] : effectiveLocale } : {}),
                     ...(effectiveTimezoneId ? { timezoneId: effectiveTimezoneId } : {}),
                     ...(mergedOptions.ff_version ? { ff_version: mergedOptions.ff_version } : {}),
-                    ...(mergedOptions.preset ? { preset: mergedOptions.preset } : {}),
+                    ...(callerFingerprintPreset ? { preset: callerFingerprintPreset } : {}),
                     ...contextOptions,
                     storageState
                 };
@@ -1560,14 +1654,18 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     headless,
                     humanize,
                     geoip,
+                    canvas_noise: resolvedCanvasNoise,
+                    ...(resolvedWebglConfig ? { webgl_config: resolvedWebglConfig } : {}),
+                    ...(resolvedCpu ? { cpu: resolvedCpu } : {}),
+                    ...(callerFingerprintPreset !== undefined ? { fingerprint_preset: callerFingerprintPreset } : {}),
+                    ...(mergedOptions.pin_cpu_cores !== undefined ? { pin_cpu_cores: mergedOptions.pin_cpu_cores } : {}),
                     ...(normalizedProxy ? { proxy: normalizedProxy } : {}),
                     ...(effectiveLocale ? { locale: effectiveLocale } : {}),
                     ...(mergedOptions.ff_version ? { ff_version: mergedOptions.ff_version } : {}),
-                    ...(mergedOptions.preset ? { preset: mergedOptions.preset } : {}),
                     ...(mergedOptions.addons ? { addons: mergedOptions.addons } : {}),
                     ...(mergedOptions.fonts ? { fonts: mergedOptions.fonts } : {}),
-                    ...(mergedOptions.screen ? { screen: mergedOptions.screen } : {}),
-                    ...(mergedOptions.window ? { window: mergedOptions.window } : {}),
+                    ...(mergedOptions.screen && !launchSpec ? { screen: mergedOptions.screen } : {}),
+                    ...(mergedOptions.window && !launchSpec ? { window: mergedOptions.window } : {}),
                     ...(effectiveLaunchConfig ? { config: effectiveLaunchConfig } : {}),
                     ...(mergedFirefoxUserPrefs
                         ? { firefox_user_prefs: mergedFirefoxUserPrefs }
@@ -2256,10 +2354,48 @@ export async function updateProfileProxy(profileIds, proxy, options = {}) {
         normalizedProxy = boundProxy ?? normalizeProxy(proxy);
 
         for (const { location, existing } of profiles) {
+            const nextLocale =
+                options.locale !== undefined ? options.locale : existing?.locale;
+            const nextLanguages =
+                options.locale !== undefined
+                    ? Array.isArray(options.locale)
+                        ? options.locale.filter(Boolean)
+                        : typeof options.locale === 'string' && options.locale.trim()
+                          ? expandCompatibleLanguages(options.locale)
+                          : null
+                    : existing?.resolvedLanguages;
+            const nextTimezoneId =
+                options.timezoneId !== undefined ? options.timezoneId : existing?.timezoneId;
+            const nextCountry =
+                options.country !== undefined ? options.country : existing?.country;
+
             const updated = {
                 ...(existing || defaultProfileMetadata(location)),
                 proxy: normalizedProxy,
-                geoip: existing?.geoip === false ? false : Boolean(normalizedProxy || existing?.geoip),
+                geoip:
+                    options.geoip !== undefined
+                        ? Boolean(options.geoip)
+                        : existing?.geoip === false
+                          ? false
+                          : Boolean(normalizedProxy || existing?.geoip),
+                ...(options.locale !== undefined
+                    ? {
+                          locale: nextLocale,
+                          resolvedLocale: Array.isArray(nextLanguages) && nextLanguages.length > 0
+                              ? nextLanguages[0]
+                              : typeof nextLocale === 'string'
+                                ? nextLocale
+                                : null,
+                          resolvedLanguages: nextLanguages
+                      }
+                    : {}),
+                ...(options.timezoneId !== undefined
+                    ? {
+                          timezoneId: nextTimezoneId,
+                          resolvedTimezoneId: nextTimezoneId
+                      }
+                    : {}),
+                ...(options.country !== undefined ? { country: nextCountry } : {}),
                 updatedAt: new Date().toISOString()
             };
             try {
