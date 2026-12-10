@@ -5990,7 +5990,14 @@ function rotateProfileTrafficIfNeeded(storageInfo, { force = false, maxArchives 
 const NON_RESTORABLE_EPHEMERAL_TAB_URL_RE =
     /(?:^https?:\/\/accounts\.google\.com(?:\/[^?#]*)?\/(?:(?:v3\/)?signin\/(?:challenge|continue|info\/sessionexpired|rejected|recovery)|uplevelingstep|restart)(?:\/|\?|$)|\/cdn-cgi\/challenge-platform\/|\/sorry\/index\b|^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/[^?#]*(?:oauth|callback))/i;
 
-function isRestorableSessionTabUrl(rawUrl) {
+const SESSION_TABS_FILENAME = 'session-tabs.json';
+const SESSION_TABS_SCHEMA_VERSION = 2;
+const MAX_RESTORABLE_SESSION_TABS = 20;
+const MAX_MOZLZ4_UNCOMPRESSED_BYTES = 32 * 1024 * 1024;
+const TAB_SAVE_DEBOUNCE_MS = 200;
+const TAB_CLOSE_CONFIRM_MS = 700;
+
+export function isRestorableSessionTabUrl(rawUrl) {
     if (typeof rawUrl !== 'string') return false;
     const trimmed = rawUrl.trim();
     if (!trimmed || trimmed.length > 4096) return false;
@@ -5999,7 +6006,7 @@ function isRestorableSessionTabUrl(rawUrl) {
     return true;
 }
 
-function sanitizeSessionTabUrls(urls, maxCount = 12) {
+export function sanitizeSessionTabUrls(urls, maxCount = MAX_RESTORABLE_SESSION_TABS) {
     const deduped = [];
     const seen = new Set();
     for (const raw of Array.isArray(urls) ? urls : []) {
@@ -6013,30 +6020,392 @@ function sanitizeSessionTabUrls(urls, maxCount = 12) {
     return deduped;
 }
 
-function readSavedSessionTabs(profileRoot) {
-    try {
-        const sessionTabsPath = path.join(profileRoot, 'session-tabs.json');
-        if (!fs.existsSync(sessionTabsPath)) return [];
-        const parsed = JSON.parse(readPrivateFile(sessionTabsPath, 'utf8'));
-        if (!Array.isArray(parsed?.urls)) return [];
-        return sanitizeSessionTabUrls(parsed.urls);
-    } catch {
-        return [];
+/**
+ * Decode Firefox MozLz4 (`mozLz40\0` + uint32le uncompressed length + raw LZ4 block).
+ * Returns null on invalid magic, bounds violation, or malformed stream.
+ */
+export function decompressMozLz4Buffer(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+    if (
+        buf[0] !== 0x6d || buf[1] !== 0x6f || buf[2] !== 0x7a || buf[3] !== 0x4c ||
+        buf[4] !== 0x7a || buf[5] !== 0x34 || buf[6] !== 0x30 || buf[7] !== 0x00
+    ) {
+        return null;
     }
+    const uncompressedLen = buf.readUInt32LE(8);
+    if (!Number.isFinite(uncompressedLen) || uncompressedLen <= 0 || uncompressedLen > MAX_MOZLZ4_UNCOMPRESSED_BYTES) {
+        return null;
+    }
+    const out = Buffer.allocUnsafe(uncompressedLen);
+    let srcPos = 12;
+    const srcLen = buf.length;
+    let outPos = 0;
+
+    while (srcPos < srcLen) {
+        const token = buf[srcPos++];
+        let literalLen = token >>> 4;
+        if (literalLen === 15) {
+            while (true) {
+                if (srcPos >= srcLen) return null;
+                const extra = buf[srcPos++];
+                literalLen += extra;
+                if (extra !== 255) break;
+            }
+        }
+        if (srcPos + literalLen > srcLen || outPos + literalLen > uncompressedLen) {
+            return null;
+        }
+        if (literalLen > 0) {
+            buf.copy(out, outPos, srcPos, srcPos + literalLen);
+            srcPos += literalLen;
+            outPos += literalLen;
+        }
+        if (srcPos >= srcLen) break;
+        if (srcPos + 2 > srcLen) return null;
+        const offset = buf[srcPos] | (buf[srcPos + 1] << 8);
+        srcPos += 2;
+        if (offset <= 0 || offset > outPos) return null;
+
+        let matchLen = (token & 0x0f) + 4;
+        if ((token & 0x0f) === 15) {
+            while (true) {
+                if (srcPos >= srcLen) return null;
+                const extra = buf[srcPos++];
+                matchLen += extra;
+                if (extra !== 255) break;
+            }
+        }
+        if (outPos + matchLen > uncompressedLen) return null;
+        for (let k = 0; k < matchLen; k++) {
+            out[outPos] = out[outPos - offset];
+            outPos++;
+        }
+    }
+    return outPos === uncompressedLen ? out : null;
 }
 
-function persistSessionTabs(profileRoot, urls) {
+export function extractSessionStoreTabUrls(sessionObj, maxCount = MAX_RESTORABLE_SESSION_TABS) {
+    if (!sessionObj || typeof sessionObj !== 'object') return [];
+    const collectFromWindow = (win) => {
+        const urls = [];
+        const tabs = Array.isArray(win?.tabs) ? win.tabs : [];
+        for (const tab of tabs) {
+            const entries = Array.isArray(tab?.entries) ? tab.entries : [];
+            if (entries.length === 0) continue;
+            const rawIdx = Number(tab?.index);
+            const idx = Number.isInteger(rawIdx) && rawIdx >= 1
+                ? Math.min(rawIdx - 1, entries.length - 1)
+                : entries.length - 1;
+            const url = entries[idx]?.url;
+            if (typeof url === 'string' && url.trim()) {
+                urls.push(url.trim());
+            }
+        }
+        return urls;
+    };
+
+    const openWindows = Array.isArray(sessionObj.windows) ? sessionObj.windows : [];
+    if (openWindows.length > 0) {
+        const urls = [];
+        for (const w of openWindows) {
+            urls.push(...collectFromWindow(w));
+        }
+        return sanitizeSessionTabUrls(urls, maxCount);
+    }
+
+    // On macOS, clicking the red window-close button moves Window 0 into `_closedWindows[0]`
+    // while leaving `windows: []` before the Firefox process exits.
+    const closedWindows = Array.isArray(sessionObj._closedWindows) ? sessionObj._closedWindows : [];
+    if (closedWindows.length > 0) {
+        return sanitizeSessionTabUrls(collectFromWindow(closedWindows[0]), maxCount);
+    }
+    return [];
+}
+
+export function readFirefoxSessionStoreTabs(browserDataDir, maxCount = MAX_RESTORABLE_SESSION_TABS) {
+    if (!browserDataDir) return [];
+    const candidates = [
+        { file: path.join(browserDataDir, 'sessionstore.jsonlz4'), compressed: true },
+        { file: path.join(browserDataDir, 'sessionstore.json'), compressed: false },
+        { file: path.join(browserDataDir, 'sessionstore-backups', 'recovery.jsonlz4'), compressed: true }
+    ];
+    for (const candidate of candidates) {
+        try {
+            if (!fs.existsSync(candidate.file)) continue;
+            let jsonText = '';
+            if (candidate.compressed) {
+                const rawBuf = fs.readFileSync(candidate.file);
+                const decoded = decompressMozLz4Buffer(rawBuf);
+                if (!decoded) continue;
+                jsonText = decoded.toString('utf8');
+            } else {
+                jsonText = fs.readFileSync(candidate.file, 'utf8');
+            }
+            const parsed = JSON.parse(jsonText);
+            const urls = extractSessionStoreTabUrls(parsed, maxCount);
+            if (urls.length > 0) return urls;
+        } catch {
+            // try next candidate
+        }
+    }
+    return [];
+}
+
+export function readSavedSessionTabs(browserDataDir, legacyProfileRoot = null) {
+    // 1. Authoritative synced location inside `browser-data/session-tabs.json`
+    //    (travels inside cloud sync `.tar.zst` bundles across client/admin devices).
+    if (browserDataDir) {
+        try {
+            const syncedPath = path.join(browserDataDir, SESSION_TABS_FILENAME);
+            if (fs.existsSync(syncedPath)) {
+                const parsed = JSON.parse(readPrivateFile(syncedPath, 'utf8'));
+                if (Array.isArray(parsed?.urls)) {
+                    return sanitizeSessionTabUrls(parsed.urls);
+                }
+            }
+        } catch {
+            // fall through to synced sessionstore / legacy recovery
+        }
+    }
+
+    // 2. Synced Firefox `browser-data/sessionstore.jsonlz4` (including macOS red-X `_closedWindows[0]`).
+    //    Checked BEFORE local-only `<profileRoot>/session-tabs.json` so profiles pulled from cloud
+    //    (pushed by older clients before v2 `browser-data/session-tabs.json`) always follow the
+    //    remote snapshot rather than stale local-only legacy files.
+    const sessionStoreTabs = readFirefoxSessionStoreTabs(browserDataDir);
+    if (sessionStoreTabs.length > 0) {
+        return sessionStoreTabs;
+    }
+
+    // 3. Legacy pre-v2 local-only fallback in `<profileRoot>/session-tabs.json`.
+    if (legacyProfileRoot && path.resolve(legacyProfileRoot) !== path.resolve(browserDataDir || '')) {
+        try {
+            const legacyPath = path.join(legacyProfileRoot, SESSION_TABS_FILENAME);
+            if (fs.existsSync(legacyPath)) {
+                const parsed = JSON.parse(readPrivateFile(legacyPath, 'utf8'));
+                if (Array.isArray(parsed?.urls)) {
+                    return sanitizeSessionTabUrls(parsed.urls);
+                }
+            }
+        } catch {
+            // non-fatal legacy read failure
+        }
+    }
+
+    return [];
+}
+
+export function persistSessionTabs(browserDataDir, urls, legacyProfileRoot = null) {
     try {
         const clean = sanitizeSessionTabUrls(urls);
-        const sessionTabsPath = path.join(profileRoot, 'session-tabs.json');
-        writePrivateFile(
-            sessionTabsPath,
-            `${JSON.stringify({ updatedAt: new Date().toISOString(), urls: clean }, null, 2)}\n`,
-            { requireOwner: true }
-        );
+        const payload = `${JSON.stringify({
+            version: SESSION_TABS_SCHEMA_VERSION,
+            updatedAt: new Date().toISOString(),
+            urls: clean
+        }, null, 2)}\n`;
+        if (browserDataDir) {
+            writePrivateFile(
+                path.join(browserDataDir, SESSION_TABS_FILENAME),
+                payload,
+                { requireOwner: true }
+            );
+        }
+        if (legacyProfileRoot && path.resolve(legacyProfileRoot) !== path.resolve(browserDataDir || '')) {
+            writePrivateFile(
+                path.join(legacyProfileRoot, SESSION_TABS_FILENAME),
+                payload,
+                { requireOwner: true }
+            );
+        }
     } catch {
         // non-fatal session tab persistence
     }
+}
+
+export function createSessionTabTracker({
+    browserDataDir,
+    profileRoot = null,
+    initialSavedTabs = [],
+    hasAuthoritativeSyncedFile = false,
+    getPages,
+    isClosing = () => false,
+    persistFn = persistSessionTabs,
+    nowFn = () => Date.now(),
+    saveDebounceMs = TAB_SAVE_DEBOUNCE_MS,
+    closeConfirmMs = TAB_CLOSE_CONFIRM_MS
+} = {}) {
+    let tabPersistTimer = null;
+    let pendingRestoreUrls = [];
+    const restoredTabFallbackUrls = new Map();
+    let lastPageClosedAtMs = 0;
+    let lastKnownOpenTabUrls = sanitizeSessionTabUrls(initialSavedTabs);
+    let lastPersistedTabKey = hasAuthoritativeSyncedFile || lastKnownOpenTabUrls.length === 0
+        ? JSON.stringify(lastKnownOpenTabUrls)
+        : null;
+
+    const persistIfChanged = (urls, { force = false } = {}) => {
+        const clean = sanitizeSessionTabUrls(urls);
+        const key = JSON.stringify(clean);
+        if (!force && key === lastPersistedTabKey) return false;
+        persistFn(browserDataDir, clean, profileRoot);
+        lastPersistedTabKey = key;
+        lastKnownOpenTabUrls = clean;
+        return true;
+    };
+
+    const collectPersistedTabUrls = (livePages) => {
+        const collected = [];
+        for (const p of Array.isArray(livePages) ? livePages : []) {
+            let cur = '';
+            try {
+                cur = String(p?.url?.() || '').trim();
+            } catch {
+                cur = '';
+            }
+            if (isRestorableSessionTabUrl(cur)) {
+                collected.push(cur);
+            } else if (restoredTabFallbackUrls.has(p)) {
+                collected.push(restoredTabFallbackUrls.get(p));
+            }
+        }
+        if (pendingRestoreUrls.length > 0) {
+            collected.push(...pendingRestoreUrls);
+        }
+        return sanitizeSessionTabUrls(collected);
+    };
+
+    const clearTimer = () => {
+        if (tabPersistTimer) {
+            clearTimeout(tabPersistTimer);
+            tabPersistTimer = null;
+        }
+    };
+
+    const isShrinkRelativeToKnown = (urls) => {
+        if (urls.length < lastKnownOpenTabUrls.length) return true;
+        for (const prev of lastKnownOpenTabUrls) {
+            if (!urls.includes(prev)) return true;
+        }
+        return false;
+    };
+
+    const runScheduledSave = () => {
+        tabPersistTimer = null;
+        if (isClosing()) return;
+        let livePages = null;
+        try {
+            livePages = getPages?.();
+        } catch {
+            return;
+        }
+        // When all pages are gone (e.g. macOS red-X window close or Cmd+Q teardown),
+        // NEVER overwrite saved tabs with an empty list.
+        if (!Array.isArray(livePages) || livePages.length === 0) return;
+
+        const urls = collectPersistedTabUrls(livePages);
+        const shrinking = isShrinkRelativeToKnown(urls);
+        if (shrinking) {
+            const elapsedSinceClose = nowFn() - lastPageClosedAtMs;
+            if (lastPageClosedAtMs > 0 && elapsedSinceClose < closeConfirmMs - 50) {
+                const remainingWait = Math.max(50, closeConfirmMs - elapsedSinceClose);
+                tabPersistTimer = setTimeout(runScheduledSave, remainingWait);
+                tabPersistTimer.unref?.();
+                return;
+            }
+            // Window remained alive with >=1 page for the full close-confirm window:
+            // user explicitly clicked × on a tab (not the whole browser window).
+            persistIfChanged(urls);
+            return;
+        }
+
+        if (urls.length > 0) {
+            persistIfChanged(urls);
+        }
+    };
+
+    const scheduleSave = ({ reason = 'navigate' } = {}) => {
+        if (isClosing()) return;
+        clearTimer();
+        const isClose = reason === 'close';
+        const delayMs = isClose ? closeConfirmMs : saveDebounceMs;
+        tabPersistTimer = setTimeout(runScheduledSave, delayMs);
+        tabPersistTimer.unref?.();
+    };
+
+    const onPageNavigated = (page, navUrl) => {
+        if (isRestorableSessionTabUrl(navUrl)) {
+            restoredTabFallbackUrls.delete(page);
+        }
+        scheduleSave({ reason: 'navigate' });
+    };
+
+    const onPageOpened = () => {
+        scheduleSave({ reason: 'open' });
+    };
+
+    const onPageClosed = (page) => {
+        lastPageClosedAtMs = nowFn();
+        restoredTabFallbackUrls.delete(page);
+        scheduleSave({ reason: 'close' });
+    };
+
+    const setPendingRestoreUrls = (urls) => {
+        pendingRestoreUrls = sanitizeSessionTabUrls(urls);
+    };
+
+    const markRestoreTabOpened = (url, page) => {
+        pendingRestoreUrls = pendingRestoreUrls.filter((u) => u !== url);
+        if (page) {
+            let cur = '';
+            try { cur = String(page.url?.() || '').trim(); } catch { cur = ''; }
+            if (!isRestorableSessionTabUrl(cur)) {
+                restoredTabFallbackUrls.set(page, url);
+            }
+        }
+    };
+
+    const flushNow = ({ explicitStop = false, fromCloseEvent = false } = {}) => {
+        clearTimer();
+        // When triggered by browser/window close events (`pwContext.on('close')` or macOS
+        // red-X `remainingPages === 0`), pages are already tearing down. Live navigations
+        // were already persisted while open, so never overwrite with partial teardown state.
+        if (fromCloseEvent) return false;
+        let livePages = null;
+        try {
+            livePages = getPages?.();
+        } catch {
+            return false;
+        }
+        if (!Array.isArray(livePages) || livePages.length === 0) return false;
+        const urls = collectPersistedTabUrls(livePages);
+        if (explicitStop) {
+            return persistIfChanged(urls);
+        }
+        if (urls.length > 0 && !isShrinkRelativeToKnown(urls)) {
+            return persistIfChanged(urls);
+        }
+        return false;
+    };
+
+    const dispose = () => {
+        clearTimer();
+        restoredTabFallbackUrls.clear();
+    };
+
+    return {
+        persistIfChanged,
+        collectPersistedTabUrls,
+        scheduleSave,
+        onPageNavigated,
+        onPageOpened,
+        onPageClosed,
+        setPendingRestoreUrls,
+        markRestoreTabOpened,
+        flushNow,
+        dispose,
+        getPendingRestoreUrls: () => [...pendingRestoreUrls],
+        getLastKnownOpenTabUrls: () => [...lastKnownOpenTabUrls]
+    };
 }
 
 function openTunnelViaHttpConnectRelay(relayPort, targetHost, targetPort = 443, timeoutMs = 10_000) {
@@ -7180,7 +7549,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         // non-fatal profile extensions sync
     }
 
-    const savedSessionTabs = readSavedSessionTabs(profileRoot);
+    const hasSyncedSessionTabsFile = fs.existsSync(path.join(browserDataDir, SESSION_TABS_FILENAME));
+    const savedSessionTabs = readSavedSessionTabs(browserDataDir, profileRoot);
+    // Migrate legacy/sessionstore-recovered tabs into synced `browser-data/session-tabs.json`
+    // immediately so even a short session or cross-device sync preserves them.
+    if (!hasSyncedSessionTabsFile && savedSessionTabs.length > 0) {
+        persistSessionTabs(browserDataDir, savedSessionTabs, profileRoot);
+    }
     const startUrls = Array.isArray(profile.start_urls)
         ? profile.start_urls.map((u) => String(u || '').trim()).filter(Boolean)
         : [];
@@ -7573,52 +7948,25 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             }
         };
 
-        let tabPersistTimer = null;
-        let pendingRestoreUrls = [];
-        const collectPersistedTabUrls = (livePages) => {
-            const liveUrls = livePages
-                .map((p) => { try { return p.url() || ''; } catch { return ''; } })
-                .filter(isRestorableSessionTabUrl);
-            if (pendingRestoreUrls.length === 0) return liveUrls;
-            return [...new Set([...liveUrls, ...pendingRestoreUrls.filter(isRestorableSessionTabUrl)])];
-        };
-        const flushLiveSessionTabsNow = () => {
-            if (tabPersistTimer) {
-                clearTimeout(tabPersistTimer);
-                tabPersistTimer = null;
-            }
-            if (!session.pwContext) return;
-            try {
-                const livePages = session.pwContext.pages();
-                if (!livePages || livePages.length === 0) return;
-                const urls = collectPersistedTabUrls(livePages);
-                // When livePages is non-empty (e.g. only start.html remains), also allow clearing stale saved tabs
-                persistSessionTabs(profileRoot, urls);
-            } catch {}
-        };
-        const scheduleLiveSessionTabSave = (allowEmptyOverwrite = false) => {
-            if (session.closing || !session.pwContext) return;
-            if (tabPersistTimer) clearTimeout(tabPersistTimer);
-            tabPersistTimer = setTimeout(() => {
-                tabPersistTimer = null;
-                if (session.closing || !session.pwContext) return;
-                try {
-                    const livePages = session.pwContext.pages();
-                    if (!livePages || livePages.length === 0) return;
-                    const urls = collectPersistedTabUrls(livePages);
-                    if (urls.length > 0 || allowEmptyOverwrite) {
-                        persistSessionTabs(profileRoot, urls);
-                    }
-                } catch {}
-            }, 300);
-            tabPersistTimer.unref?.();
+        const tabTracker = createSessionTabTracker({
+            browserDataDir,
+            profileRoot,
+            initialSavedTabs: savedSessionTabs,
+            hasAuthoritativeSyncedFile: hasSyncedSessionTabsFile || savedSessionTabs.length > 0,
+            getPages: () => (session.pwContext ? session.pwContext.pages() : []),
+            isClosing: () => Boolean(session.closing || !session.pwContext)
+        });
+        let tabSyncPollTimer = null;
+        const flushLiveSessionTabsNow = (opts = {}) => {
+            tabTracker.flushNow(opts);
         };
 
         const cleanupSession = () => {
             session.closing = true;
-            if (tabPersistTimer) {
-                clearTimeout(tabPersistTimer);
-                tabPersistTimer = null;
+            tabTracker.dispose();
+            if (tabSyncPollTimer) {
+                clearInterval(tabSyncPollTimer);
+                tabSyncPollTimer = null;
             }
             if (pollTimer) {
                 clearInterval(pollTimer);
@@ -7652,8 +8000,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
         session.flushLiveSessionTabsNow = flushLiveSessionTabsNow;
         session.cleanupSession = cleanupSession;
-        session.closeAsync = async () => {
-            flushLiveSessionTabsNow();
+        session.closeAsync = async (opts = {}) => {
+            flushLiveSessionTabsNow(opts);
             session.closing = true;
             if (closingPromise) return closingPromise;
             closingPromise = (async () => {
@@ -7783,7 +8131,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         try {
                             if (frame !== p.mainFrame()) return;
                             const navUrl = frame.url() || '';
-                            scheduleLiveSessionTabSave(false);
+                            tabTracker.onPageNavigated(p, navUrl);
                             if (!navUrl || navUrl.startsWith('about:') || navUrl.startsWith('file:')) return;
                             const u = new URL(navUrl);
                             trafficRecorder?.setStep?.(`browse:${u.hostname}`);
@@ -7793,7 +8141,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         }
                     });
                     p.on('close', () => {
-                        scheduleLiveSessionTabSave(true);
+                        tabTracker.onPageClosed(p);
                         // On macOS, clicking the red window-close button closes all pages while leaving
                         // the Firefox process alive windowless in the Dock. For tracked cloud-local sessions,
                         // cleanly exit the context once all pages are closed so auto-sync triggers reliably.
@@ -7807,7 +8155,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                     if (session.closing || !session.pwContext) return;
                                     const remainingPages = session.pwContext.pages();
                                     if (Array.isArray(remainingPages) && remainingPages.length === 0) {
-                                        void session.closeAsync();
+                                        void session.closeAsync({ fromCloseEvent: true });
                                     }
                                 } catch {}
                             }, 450).unref?.();
@@ -7821,7 +8169,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         if (trafficRecorder) {
                             void trafficRecorder.attachPage(newTab).catch(() => {});
                         }
-                        scheduleLiveSessionTabSave(false);
+                        tabTracker.onPageOpened();
                     } catch {}
                 });
 
@@ -7945,11 +8293,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 // (browser.link.open_newwindow=3 + browser.tabs.loadDivertedInBackground=true).
                 // IMPORTANT: In Playwright Firefox/Camoufox, `pwContext.newPage()` ALWAYS spawns a
                 // second top-level OS window instead of a tab in Window 0! Only open extra tabs via
-                // a trusted click on our own local `start.html` while startTab is STILL on startPageUrl.
+                // a trusted click (or Juggler-permitted window.open fallback) on our local `start.html`.
                 const extraUrls = targetUrls
                     .filter((u) => u && /^https?:\/\//i.test(u) && u !== startPageUrl && !alreadyOpenUrls.has(u));
                 if (extraUrls.length > 0) {
-                    pendingRestoreUrls = [...extraUrls];
+                    tabTracker.setPendingRestoreUrls(extraUrls);
                     void (async () => {
                         const isStillOnStartPage = () => {
                             try {
@@ -7963,8 +8311,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             for (const extraUrl of extraUrls) {
                                 if (session.closing || activeLocalProcesses.get(profile.id) !== session) break;
                                 if (!isStillOnStartPage()) break;
+                                let openedPage = null;
                                 try {
-                                    const popupPromise = pwContext.waitForEvent('page', { timeout: 2500 }).catch(() => null);
+                                    const popupPromise = pwContext.waitForEvent('page', { timeout: 3000 }).catch(() => null);
                                     await startTab.evaluate((href) => {
                                         let el = document.getElementById('cfx-restore-tab-anchor');
                                         if (!el) {
@@ -7978,12 +8327,22 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                         el.href = href;
                                     }, extraUrl);
                                     if (!isStillOnStartPage()) break;
-                                    await startTab.click('#cfx-restore-tab-anchor', { force: true, noWaitAfter: true, timeout: 2500 });
-                                    await popupPromise;
-                                } catch {
-                                    // non-fatal single tab restore failure; never fall back to pwContext.newPage() (spawns extra window)
-                                } finally {
-                                    pendingRestoreUrls = pendingRestoreUrls.filter((u) => u !== extraUrl);
+                                    await startTab.click('#cfx-restore-tab-anchor', { force: true, noWaitAfter: true, timeout: 3000 });
+                                    openedPage = await popupPromise;
+                                    if (!openedPage && !session.closing && isStillOnStartPage()) {
+                                        const retryPopupPromise = pwContext.waitForEvent('page', { timeout: 3500 }).catch(() => null);
+                                        await startTab.evaluate((href) => {
+                                            window.open(href, '_blank', 'noopener,noreferrer');
+                                        }, extraUrl).catch(() => {});
+                                        openedPage = await retryPopupPromise;
+                                    }
+                                    if (openedPage) {
+                                        tabTracker.markRestoreTabOpened(extraUrl, openedPage);
+                                    } else {
+                                        console.warn(`[Camoufox Studio] Session tab restore did not open page for ${extraUrl}`);
+                                    }
+                                } catch (restoreErr) {
+                                    console.warn(`[Camoufox Studio] Session tab restore failed for ${extraUrl}: ${restoreErr?.message || restoreErr}`);
                                 }
                             }
                             if (isStillOnStartPage()) {
@@ -7997,18 +8356,26 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                 }
                             }
                         } finally {
-                            pendingRestoreUrls = [];
                             if (!session.closing) {
-                                scheduleLiveSessionTabSave(false);
+                                tabTracker.scheduleSave({ reason: 'restore-done' });
                             }
                         }
                     })();
                 } else {
-                    scheduleLiveSessionTabSave(false);
+                    tabTracker.scheduleSave({ reason: 'launch' });
                 }
 
+                // Periodic lightweight sync catches any SPA URL transitions or UI-opened tabs
+                // without rewriting disk unless the normalized URL list actually changed.
+                tabSyncPollTimer = setInterval(() => {
+                    if (!session.closing && session.pwContext) {
+                        tabTracker.scheduleSave({ reason: 'poll' });
+                    }
+                }, 10_000);
+                tabSyncPollTimer.unref?.();
+
                 pwContext.on('close', () => {
-                    void session.closeAsync();
+                    void session.closeAsync({ fromCloseEvent: true });
                 });
 
                 // Bind OS PID asynchronously (non-blocking ps) for macOS Dock stack & floating 2FA + Google Translate HUD
@@ -8223,9 +8590,9 @@ async function stopManyLocalBrowserWindows(profileIds) {
         }
         const entry = activeLocalProcesses.get(id);
         const targetPid = entry?.child?.pid || entry?.pid || liveMap.get(id) || null;
-        try { entry?.flushLiveSessionTabsNow?.(); } catch {}
+        try { entry?.flushLiveSessionTabsNow?.({ explicitStop: true }); } catch {}
         if (entry?.closeAsync) {
-            await entry.closeAsync();
+            await entry.closeAsync({ explicitStop: true });
         } else if (entry?.cleanupSession) {
             entry.cleanupSession();
         } else {
@@ -15993,7 +16360,7 @@ const closeAllBridgeResources = async () => {
     const entries = [...activeLocalProcesses.values()];
     await Promise.allSettled(
         entries.map(async (entry) => {
-            try { entry?.flushLiveSessionTabsNow?.(); } catch {}
+            try { entry?.flushLiveSessionTabsNow?.({ explicitStop: true }); } catch {}
             const waitForChildExit = async (child) => {
                 if (!child || child.exitCode !== null || child.signalCode !== null) return;
                 await new Promise((resolve) => {
@@ -16009,7 +16376,7 @@ const closeAllBridgeResources = async () => {
                 if (entry?.child && !entry.child.killed) {
                     try { entry.child.kill('SIGTERM'); } catch {}
                 }
-                try { await entry.closeAsync(); } catch {}
+                try { await entry.closeAsync({ explicitStop: true }); } catch {}
                 await waitForChildExit(entry?.child);
                 return;
             }
