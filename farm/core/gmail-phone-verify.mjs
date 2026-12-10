@@ -279,7 +279,7 @@ export async function passUplevelingGate(page, { signal, log = () => {}, mode = 
             log('upleveling: 二维码 ' + url.slice(0, 90));
             // ★ 立刻投喂分发服务：token 有寿命，实测出码到取用超过约 3 分钟就会退化成
             // "try again / couldn't verify"。所以不再等人工或下一轮脚本，出码即发布。
-            await publishToDispatch(url, { log });
+            await publishToDispatch(url, { log, label: 'upleveling' });
         }
         const landing = await QR.waitForPhoneScan(page, {
             log, signal,
@@ -329,21 +329,36 @@ export { createCloudphone };
  * 所以出码后要立刻发布，不能靠人工或下一轮脚本去挂。
  * 未设置 QR_DISPATCH_URL 时静默跳过（不改变原有行为）。
  */
-export async function publishToDispatch(url, { log = () => {} } = {}) {
+export async function publishToDispatch(url, { log = () => {}, label = 'verify' } = {}) {
     const base = process.env.QR_DISPATCH_URL;
     if (!base || !url) return { skipped: true };
+    let published = null;
     try {
         const res = await fetch(base.replace(/\/+$/, '') + '/publish', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ url })
         });
-        const body = await res.json().catch(() => ({}));
-        log('已投喂分发服务: ' + (body.state || res.status));
-        return body;
+        published = await res.json().catch(() => ({}));
+        log('已投喂分发服务: ' + (published.state || res.status));
     } catch (e) {
         log('投喂分发服务失败: ' + String(e && e.message || e).slice(0, 80));
-        return { error: true };
     }
+
+    // ★ 出码即主动提醒：弹二维码窗口 + 系统通知。
+    // 原因：token 实际安全窗口只有 1~2 分钟，而一次注册要扫两次码
+    // （crossflow 一次、upleveling 一次）。今天有两轮就是因为「码出来了但没注意」
+    // 而超时废掉的。这里把「出码」变成可见、可听的信号，不再靠人盯屏幕。
+    // 设置 QR_ANNOUNCE=0 可关闭（无人值守批量跑时用）。
+    if (process.env.QR_ANNOUNCE !== '0') {
+        try {
+            const { announceQr } = await import('../../ops/scripts/announce-qr.mjs');
+            const r = await announceQr(url, { label });
+            log('已提醒（' + label + '）: ' + (r.outPath || 'no-image') + (r.notified ? ' + 通知' : ''));
+        } catch (e) {
+            log('提醒失败（不影响主流程）: ' + String(e && e.message || e).slice(0, 60));
+        }
+    }
+    return published || { error: true };
 }
 
