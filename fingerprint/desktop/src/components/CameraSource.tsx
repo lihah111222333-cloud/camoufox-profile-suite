@@ -31,6 +31,7 @@ interface Props {
     readOnly?: boolean;
 }
 
+const LIVE_FEED_URL = 'http://192.168.3.10:29291/frame.jpg';
 const MAX_W = 1280;
 const MAX_H = 720;
 
@@ -81,6 +82,7 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     const [faceBox, setFaceBox] = useState<{ cx: number; cy: number; w: number; h: number } | null>(null);
 
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
+    const frameRef = useRef<HTMLIFrameElement | null>(null);
     const rafRef = useRef<number | null>(null);
     const fileRef = useRef<HTMLInputElement | null>(null);
 
@@ -141,6 +143,11 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     }, [mode, profile, saved]);
 
     // ---- 实时预览：与注入后摄像头同一套动作 ----
+    // 帧源模式下自动开启实时预览：用户不需要再点一次「实时预览效果」
+    useEffect(() => {
+        if (mode === "frames") setLive(true);
+    }, [mode]);
+
     const previewSource = localImage || previewUrl;
     const previewMode: Mode = localImage ? "image" : mode;
 
@@ -349,12 +356,45 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                 body: JSON.stringify({ profileId, profile, action, ms: 900 })
             });
             const body = await res.json().catch(() => null);
-            if (res.ok) setGestureNote("已发送到运行中的环境");
+            if (res.ok) setGestureNote(body?.clip ? `已播放 ${body.clip} 帧 3D 动作` : "已发送到运行中的环境");
             else setGestureNote(body?.message || `未送达（${res.status}）`);
         } catch (e: any) {
             setGestureNote(e?.message || "发送失败");
         }
     }
+
+    // ---- 所见即所得预览：iframe + 后端生成的同一段注入脚本 ----
+    useEffect(() => {
+        const iframe = frameRef.current;
+        if (!live || !iframe) return undefined;
+        let cancelled = false;
+        (async () => {
+            try {
+                const res = await fetch(`/api/camera/init-script?profile=${encodeURIComponent(profile)}`,
+                    { cache: "no-store" });
+                if (!res.ok) return;
+                const script = await res.text();
+                if (cancelled) return;
+                const win = iframe.contentWindow as any;
+                const doc = iframe.contentDocument;
+                if (!win || !doc) return;
+                doc.open();
+                doc.write('<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:#000}video{width:100%;height:100%;object-fit:cover}</style>');
+                doc.close();
+                win.eval(script);
+                const stream = await win.navigator.mediaDevices.getUserMedia({ video: true });
+                const video = doc.createElement("video");
+                video.autoplay = true;
+                video.muted = true;
+                video.playsInline = true;
+                video.srcObject = stream;
+                doc.body.appendChild(video);
+            } catch {
+                /* 预览失败不影响保存 */
+            }
+        })();
+        return () => { cancelled = true; };
+    }, [live, profile, saved]);
 
     // ---- 写入 ----
     async function post(payload: unknown, okText: string) {
@@ -434,10 +474,9 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
 
                 <div style={{ display: "flex", gap: 14, marginTop: 10, alignItems: "flex-start", flexWrap: "wrap" }}>
                     <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                        <canvas
-                            ref={canvasRef}
-                            width={1280}
-                            height={720}
+                        <iframe
+                            ref={frameRef}
+                            title="摄像头预览（与站点同源同脚本）"
                             style={{
                                 width: 176,
                                 height: 99,
@@ -518,6 +557,21 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                                         onClick={() => fileRef.current?.click()}
                                     >
                                         {busy ? "处理中…" : "选择图片并应用"}
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="ghost"
+                                        style={btnStyle}
+                                        disabled={busy || mode === "frames"}
+                                        title="切到 GB10 的实时帧流，动作按钮会播放 3D 几何片段"
+                                        onClick={() =>
+                                            void post(
+                                                { profile, source: { mode: "frames", url: LIVE_FEED_URL, fps: 30 } },
+                                                "已切到实时帧源，重启该环境后摄像头就是 3D 帧流"
+                                            )
+                                        }
+                                    >
+                                        切到实时帧源
                                     </button>
                                     {mode !== "off" && (
                                         <button

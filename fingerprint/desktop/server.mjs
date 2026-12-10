@@ -12,6 +12,7 @@ import http from 'node:http';
 // dev-synced App 的 legacy 目录）。全部失败时降级为 null，不影响服务启动。
 // 注意：store.mjs 的 sources.json 读的是「被加载模块所在目录」，所以顺序必须稳定，
 // 否则同一台机器上会出现两份互不可见的 sources.json。
+const cameraLaunchState = new Map();   // profileId -> { injected, mode, at, error }
 const cameraInject = await (async () => {
     for (const spec of ['../../camera/inject/camoufox-camera.mjs', '../camera/inject/camoufox-camera.mjs',
                         '../shared/camera-inject/camoufox-camera.mjs', './camera/inject/camoufox-camera.mjs']) {
@@ -8154,7 +8155,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             );
         }
 
-        // Generate local startup dashboard (`start.html`) with live 14-vector runtime self-audit as Tab 1
+        // Generate local startup dashboard (`start.html`) with live 18-vector runtime & hardware coherence self-audit as Tab 1
+        const effectiveHardwarePresetForAudit = geoLocale.effectiveGpuPreset || preset;
         const startPagePath = writeProfileStartPage(runtimeRoot, {
             profile,
             preset,
@@ -8167,6 +8169,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 browserKind: browser.kind,
                 uaMajor: browser.majorVersion || null,
                 os: preset.os,
+                country: geoLocale.country || null,
+                expectedPublicIp: isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null,
                 cores: geoLocale.effectiveCores,
                 gpuVendor: launchBundle.effectiveWebglVendor || geoLocale.effectiveGpuVendor,
                 gpuRenderer: launchBundle.effectiveWebglRenderer || geoLocale.effectiveGpuRenderer,
@@ -8180,7 +8184,19 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 webcamLabel: launchBundle.spoofedMediaSummary?.webcamLabel || null,
                 micLabel: launchBundle.spoofedMediaSummary?.micLabel || null,
                 fakeMediaStreams: Boolean(launchBundle.spoofedMediaSummary?.fakeMediaStreams),
-                audioOutputLatency: launchBundle.spoofedMediaSummary?.audioOutputLatency ?? null
+                audioOutputLatency: launchBundle.spoofedMediaSummary?.audioOutputLatency ?? null,
+                deviceModel: preset.deviceModel || null,
+                cpuModel: geoLocale.effectiveCpuModel || effectiveHardwarePresetForAudit.cpuModel || preset.cpuModel || null,
+                cpuManufacturer: geoLocale.effectiveCpuManufacturer || null,
+                gpuModel: effectiveHardwarePresetForAudit.gpuModel || preset.gpuModel || null,
+                ramGb: profile?.overrides?.memory_gb ?? preset.ramGb ?? null,
+                storageGb: preset.storageGb ?? null,
+                architecture: geoLocale.effectiveArchitecture || effectiveHardwarePresetForAudit.architecture || preset.architecture || null,
+                osVersion: preset.osVersion || null,
+                maxTouchPoints: typeof geoLocale.resolvedHardware?.maxTouchPoints === 'number'
+                    ? geoLocale.resolvedHardware.maxTouchPoints
+                    : (typeof preset.maxTouchPoints === 'number' ? preset.maxTouchPoints : null),
+                webgpuAdapterInfo: effectiveHardwarePresetForAudit.webgl?.GPUAdapterInfo || preset.webgl?.GPUAdapterInfo || null
             }
         });
         const startPageUrl = pathToFileURL(startPagePath).href;
@@ -8440,6 +8456,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             profile.allow_no_proxy === false
         );
 
+        if (!canUsePlaywrightContext) {
+            cameraLaunchState.set(profile?.id, { injected: false, at: new Date().toISOString(), error: 'playwright-context-unavailable' });
+        }
         if (canUsePlaywrightContext) {
             try {
                 const { firefox } = await import('playwright-core');
@@ -8474,9 +8493,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     try {
                         const armed = await cameraInject.installCameraInjection(pwContext, cameraOptions);
                         session.cameraInjected = Boolean(armed);
+                        cameraLaunchState.set(profile?.id, { injected: Boolean(armed), mode: cameraOptions.mode, at: new Date().toISOString(), options: { w: cameraOptions.width, h: cameraOptions.height } });
                         console.log('[camera.inject]', JSON.stringify({ profile: profile?.name, armed, mode: cameraOptions.mode }));
                     } catch (error) {
                         session.cameraInjected = false;
+                        cameraLaunchState.set(profile?.id, { injected: false, at: new Date().toISOString(), error: error?.message });
                         console.error('[camera.inject.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
                     }
                 }
@@ -8638,7 +8659,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 // Always keep Tab 1 (`start.html` IP + fingerprint dashboard) active in the foreground on open
                 await startTab.bringToFront().catch(() => {});
 
-                // Non-blocking background capture of the 16-vector `start.html` live self-audit -> cloud telemetry
+                // Non-blocking background capture of the 18-vector `start.html` live self-audit -> cloud telemetry
                 if (!effectiveCloudMode) {
                     void (async () => {
                         const deadline = Date.now() + 12_000;
@@ -17197,6 +17218,44 @@ const server = http.createServer(async (req, res) => {
     }
     const activePort = getBoundServerPort();
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
+    // ---- 摄像头：返回与页面注入完全相同的那段脚本（面板 iframe 执行它 → 所见即所得） ----
+    if (reqUrl.pathname === '/api/camera/init-script') {
+        if (!cameraInject) {
+            sendJson(res, 503, { ok: false, message: 'camera module unavailable' });
+            return;
+        }
+        const wanted = reqUrl.searchParams.get('profile') || '';
+        const cfg = cameraInject.resolveCameraOptions(undefined, wanted);
+        if (!cfg) {
+            sendJson(res, 404, { ok: false, message: '该环境还没配摄像头' });
+            return;
+        }
+        const source = cameraInject.buildInitSource(cfg);
+        res.writeHead(200, {
+            'Content-Type': 'text/javascript; charset=utf-8',
+            'Content-Length': Buffer.byteLength(source),
+            'Cache-Control': 'no-store'
+        });
+        res.end(source);
+        return;
+    }
+
+    // ---- 摄像头注入诊断：这次启动到底有没有挂上注入器 ----
+    if (reqUrl.pathname === '/api/camera/status') {
+        const pid = reqUrl.searchParams.get('profileId') || '';
+        const state = cameraLaunchState.get(pid) || null;
+        const store = cameraStore?.loadStore?.() || { profiles: {} };
+        const wanted = reqUrl.searchParams.get('profile') || '';
+        sendJson(res, 200, {
+            ok: true,
+            launch: state,
+            moduleLoaded: Boolean(cameraInject),
+            storeHasProfile: Boolean(store.profiles[wanted]),
+            profiles: Object.keys(store.profiles)
+        });
+        return;
+    }
+
     // ---- 摄像头人脸框：拖拽框选后只更新 face 字段 ----
     if (reqUrl.pathname === '/api/camera/face') {
         if (req.method !== 'POST') {
@@ -17258,14 +17317,51 @@ const server = http.createServer(async (req, res) => {
                 sendJson(res, 409, { ok: false, message: '该环境未在运行，先启动环境再触发动作' });
                 return;
             }
+            // 帧源模式下，动作片段由相机服务播放（3D 几何帧），这里把动作转发过去
+            let served = null;
+            try {
+                const store = cameraStore?.loadStore?.() || { profiles: {} };
+                const keys = [wanted, body.profile, body.profileName, body.name].filter(Boolean);
+                let entry = keys.map((k) => store.profiles[k]).find(Boolean) || null;
+                if (!entry) {
+                    // 兜底：按 id → name 反查（profileId 与 store 键不同名时）
+                    for (const [k, v] of Object.entries(store.profiles)) {
+                        if (k && (k === wanted || k === body.profile)) { entry = v; break; }
+                    }
+                }
+                if (entry?.mode === 'frames' && typeof entry.url === 'string') {
+                    const base = entry.url.replace(/\/frame\.jpg.*$/, '').replace(/\/$/, '');
+                    // 帧流经 LB 落到某台节点，手势请求可能落到另一台 —— 广播到全部节点，谁在出流谁播
+                    const nodes = String(process.env.CAMERA_FEED_NODES || '')
+                        .split(',').map((x) => x.trim()).filter(Boolean);
+                    if (!nodes.length && /^(\d+\.){3}\d+/.test(base)) {
+                        const m = base.match(/^(https?:\/\/)((\d+\.){3})\d+(:\d+)?/);
+                        if (m) nodes.push(...['10', '11', '12', '13'].map((n) => `${m[1]}${m[2]}${n}${m[4] || ''}`));
+                    }
+                    if (/^https?:\/\//.test(base)) nodes.push(base);
+                    const results = await Promise.all(nodes.map(async (n) => {
+                        try {
+                            const r = await fetch(`${n}/gesture?action=${encodeURIComponent(action)}`, {
+                                method: 'GET', signal: AbortSignal.timeout(3000)
+                            });
+                            return await r.json().catch(() => null);
+                        } catch { return null; }
+                    }));
+                    served = results.find((x) => x && x.ok) || null;
+                }
+            } catch (error) {
+                served = { ok: false, message: error?.message };
+            }
+
             const applied = await page.evaluate(
                 ({ a, ms }) => (typeof window.__CAMERA_GESTURE__ === 'function'
                     ? window.__CAMERA_GESTURE__(a, ms)
                     : false),
                 { a: action, ms: holdMs }
             );
-            sendJson(res, applied ? 200 : 409, applied
-                ? { ok: true, action, ms: holdMs }
+            const ok = Boolean(applied) || Boolean(served?.ok);
+            sendJson(res, ok ? 200 : 409, ok
+                ? { ok: true, action, ms: holdMs, page: Boolean(applied), clip: served?.ok ? served.frames : null }
                 : { ok: false, message: '页面里没有摄像头注入（先给该环境配摄像头并重启）' });
             return;
         } catch (error) {
