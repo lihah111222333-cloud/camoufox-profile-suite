@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>gemini 授权助手</title><link rel="stylesheet" href="popup.css"><script type="module" src="popup.mjs"></script></head>
+<body>
+  <header><img class="mark" src="icons/icon48.png" alt="Gemini"><div><h1>gemini 授权助手 <small id="version"></small></h1><p>核对账号 → 连接 Gemini</p></div><span class="local">Gemini</span></header>
+  <main>
+    <section class="account" aria-labelledby="account-title"><div class="label-row"><span id="account-title">当前 Google 邮箱</span><span id="badge" class="badge">读取中</span></div><p id="email">正在识别账号…</p><div class="meta"><span id="cookie-count">— 条 Cookie</span><button id="refresh" type="button">重新读取</button></div></section>
+    <p id="message" role="status" aria-live="polite">正在读取当前浏览器的 Google 会话。</p>
+    <button id="grant" class="secondary" type="button" hidden>授权完整读取</button>
+    <p class="flow-caption">先核对 Google 账号，再连接充值页面</p>
+    <button id="account-page" class="primary flow-step" type="button"><span>① 打开 Google 账号页</span><span aria-hidden="true">↗</span></button>
+    <button id="connect" class="primary flow-step" type="button" disabled><span>② 连接 Gemini</span><span aria-hidden="true">↗</span></button>
+    <p class="hint">打开 Google 账号页后，此侧边栏会保留。等待读取成功，核对邮箱，再点击“连接 Gemini”；网站确认收到后才会提示连接成功。</p>
+  </main>
+  <footer>点击连接后将本次登录态交给当前 Gemini 客户页；核对邮箱与套餐并确认后才会提交充值。</footer>
+</body></html>

@@ -850,6 +850,219 @@ function normalizeProxyKindForNetd(rawKind) {
     return k === 'socks5h' ? 'socks5' : k;
 }
 
+export function classifyProxyError(err, proxy = null) {
+    const raw = String(err?.message || err || '').trim();
+    const code = String(err?.code || '').trim();
+    const kind = normalizeProxyKindForNetd(proxy?.kind || 'socks5');
+    const endpoint = proxy?.host && proxy?.port ? `${kind}://${proxy.host}:${proxy.port}` : '当前代理';
+    const lower = raw.toLowerCase();
+
+    if (
+        lower.includes('auth failed') ||
+        lower.includes('auth method rejected') ||
+        lower.includes('407') ||
+        code === 'proxy_auth_failed'
+    ) {
+        return {
+            reason: 'auth_failed',
+            code: 'proxy_auth_failed',
+            shortLabel: '代理账密认证失败',
+            humanMessage: `代理账密认证失败（${endpoint}）：上游服务器拒绝了当前账号密码。请到「代理池」核对账密是否填错、套餐是否过期或是否需要 IP 白名单，修复后再重试。`,
+            rawError: raw || 'Upstream proxy auth failed'
+        };
+    }
+    if (lower.includes('auth required') || code === 'proxy_auth_required') {
+        return {
+            reason: 'auth_required',
+            code: 'proxy_auth_required',
+            shortLabel: '代理缺少账密',
+            humanMessage: `代理要求账密认证（${endpoint}），但当前未配置用户名/密码。请到「代理池」补全账密后再打开。`,
+            rawError: raw || 'Upstream proxy requires authentication'
+        };
+    }
+    if (
+        lower.includes('connect failed') ||
+        lower.includes('http 403') ||
+        lower.includes('403 forbidden') ||
+        lower.includes('502') ||
+        lower.includes('503')
+    ) {
+        return {
+            reason: 'upstream_rejected',
+            code: 'proxy_upstream_rejected',
+            shortLabel: '代理拒绝转发',
+            humanMessage: `上游代理拒绝建立连接（${endpoint}：${raw}），可能是节点离线、超并发或触发 IP 白名单限制。`,
+            rawError: raw
+        };
+    }
+    if (lower.includes('timeout') || lower.includes('timed out') || code === 'ETIMEDOUT') {
+        return {
+            reason: 'timeout',
+            code: 'proxy_timeout',
+            shortLabel: '代理连接超时',
+            humanMessage: `连接代理超时（${endpoint}：${raw || 'timeout'}），继续打开会导致网页无法加载。请检查本机网络/VPN 或更换可用代理。`,
+            rawError: raw || 'timeout'
+        };
+    }
+    return {
+        reason: 'unreachable',
+        code: code || 'proxy_unreachable',
+        shortLabel: '代理无法连接',
+        humanMessage: `无法连接到代理（${endpoint}：${raw || code || '连接失败'}），继续打开会导致浏览器无法上网。请检查代理 IP/端口是否在线、本机网络/VPN 或更换代理。`,
+        rawError: raw || code || 'unreachable'
+    };
+}
+
+/**
+ * Fast upstream proxy handshake & auth preflight (TCP + SOCKS5 RFC1928/1929 auth or HTTP CONNECT status).
+ * Runs in ~50-300ms on healthy proxies and catches wrong/expired proxy credentials before opening a dead browser.
+ */
+export async function preflightProxyHandshake(proxy, timeoutMs = 4000) {
+    const startedAt = Date.now();
+    if (!proxy || !proxy.host || !proxy.port) {
+        return { ok: true, skipped: true, ms: 0 };
+    }
+    const kind = normalizeProxyKindForNetd(proxy.kind);
+    if (kind === 'wireguard') {
+        return { ok: true, skipped: true, ms: 0 };
+    }
+    const host = String(proxy.host).trim();
+    const port = Number(proxy.port);
+    const ms = () => Date.now() - startedAt;
+
+    if (kind === 'socks5') {
+        let sock = null;
+        try {
+            sock = net.createConnection({ host, port, noDelay: true });
+            await new Promise((resolve, reject) => {
+                const t = setTimeout(() => {
+                    sock.destroy();
+                    reject(Object.assign(new Error('SOCKS5 upstream dial timeout'), { code: 'ETIMEDOUT' }));
+                }, timeoutMs);
+                sock.once('connect', () => { clearTimeout(t); resolve(); });
+                sock.once('error', (err) => { clearTimeout(t); reject(err); });
+            });
+            const hasAuth = Boolean(proxy.username || proxy.password);
+            sock.write(hasAuth ? Buffer.from([0x05, 0x02, 0x00, 0x02]) : Buffer.from([0x05, 0x01, 0x00]));
+            const greet = await readExact(sock, 2, timeoutMs);
+            if (greet[0] !== 0x05) {
+                throw new Error(`Invalid SOCKS5 greeting version (${greet[0]})`);
+            }
+            if (greet[1] === 0xff) {
+                throw new Error(hasAuth ? 'Upstream SOCKS5 auth method rejected' : 'Upstream SOCKS5 auth required');
+            }
+            if (greet[1] === 0x02) {
+                if (!hasAuth) {
+                    throw new Error('Upstream SOCKS5 auth required');
+                }
+                const uBuf = Buffer.from(String(proxy.username || ''), 'utf8');
+                const pBuf = Buffer.from(String(proxy.password || ''), 'utf8');
+                if (uBuf.length > 255 || pBuf.length > 255) {
+                    throw new Error('SOCKS5 credentials too long');
+                }
+                sock.write(Buffer.concat([
+                    Buffer.from([0x01, uBuf.length]),
+                    uBuf,
+                    Buffer.from([pBuf.length]),
+                    pBuf
+                ]));
+                const authRep = await readExact(sock, 2, timeoutMs);
+                if (authRep[1] !== 0x00) {
+                    throw new Error(`Upstream SOCKS5 auth failed (status=0x${authRep[1].toString(16)})`);
+                }
+            }
+            return { ok: true, kind: 'socks5', ms: ms() };
+        } catch (err) {
+            return { ok: false, ms: ms(), ...classifyProxyError(err, proxy) };
+        } finally {
+            try { sock?.destroy(); } catch {}
+        }
+    }
+
+    if (kind === 'http' || kind === 'https') {
+        let sock = null;
+        try {
+            const isTlsProxy = kind === 'https';
+            sock = isTlsProxy
+                ? tls.connect({ host, port, servername: net.isIP(host) ? undefined : host, rejectUnauthorized: true })
+                : net.createConnection({ host, port, noDelay: true });
+            await new Promise((resolve, reject) => {
+                const t = setTimeout(() => {
+                    sock.destroy();
+                    reject(Object.assign(new Error('HTTP CONNECT upstream dial timeout'), { code: 'ETIMEDOUT' }));
+                }, timeoutMs);
+                sock.once(isTlsProxy ? 'secureConnect' : 'connect', () => { clearTimeout(t); resolve(); });
+                sock.once('error', (err) => { clearTimeout(t); reject(err); });
+            });
+            const lines = [
+                'CONNECT 1.1.1.1:443 HTTP/1.1',
+                'Host: 1.1.1.1:443',
+                'Proxy-Connection: close'
+            ];
+            if (proxy.username || proxy.password) {
+                const b64 = Buffer.from(`${proxy.username || ''}:${proxy.password || ''}`, 'utf8').toString('base64');
+                lines.push(`Proxy-Authorization: Basic ${b64}`);
+            }
+            sock.write(`${lines.join('\r\n')}\r\n\r\n`);
+            const headerRaw = await new Promise((resolve, reject) => {
+                let buf = '';
+                const t = setTimeout(() => {
+                    cleanup();
+                    reject(Object.assign(new Error('HTTP CONNECT handshake timeout'), { code: 'ETIMEDOUT' }));
+                }, timeoutMs);
+                const onData = (chunk) => {
+                    buf += chunk.toString('latin1');
+                    const idx = buf.indexOf('\r\n\r\n');
+                    if (idx !== -1) {
+                        cleanup();
+                        resolve(buf.slice(0, idx));
+                    } else if (buf.length > 8192) {
+                        cleanup();
+                        reject(new Error('HTTP proxy header too large'));
+                    }
+                };
+                const onEnd = () => {
+                    cleanup();
+                    if (buf) resolve(buf);
+                    else reject(new Error('HTTP proxy closed connection during handshake'));
+                };
+                const onErr = (err) => { cleanup(); reject(err); };
+                const cleanup = () => {
+                    clearTimeout(t);
+                    sock.off('data', onData);
+                    sock.off('end', onEnd);
+                    sock.off('error', onErr);
+                };
+                sock.on('data', onData);
+                sock.once('end', onEnd);
+                sock.once('error', onErr);
+            });
+            const firstLine = String(headerRaw || '').split('\r\n')[0] || '';
+            const statusMatch = firstLine.match(/^HTTP\/\d\.\d\s+(\d{3})/i);
+            const statusCode = statusMatch ? Number(statusMatch[1]) : 0;
+            if (statusCode === 407) {
+                throw new Error('Upstream HTTP proxy auth failed (HTTP 407)');
+            }
+            if (statusCode === 403 || statusCode === 502 || statusCode === 503) {
+                throw new Error(`Upstream HTTP proxy rejected CONNECT (HTTP ${statusCode})`);
+            }
+            if (statusCode >= 200 && statusCode < 300) {
+                return { ok: true, kind, statusCode, ms: ms() };
+            }
+            if (statusCode > 0) {
+                throw new Error(`Upstream HTTP proxy CONNECT failed (HTTP ${statusCode})`);
+            }
+            throw new Error(`Invalid HTTP proxy response: ${firstLine.slice(0, 80)}`);
+        } catch (err) {
+            return { ok: false, ms: ms(), ...classifyProxyError(err, proxy) };
+        } finally {
+            try { sock?.destroy(); } catch {}
+        }
+    }
+
+    return { ok: true, skipped: true, ms: ms() };
+}
+
 /**
  * Dial a remote host:port through an upstream SOCKS5 or HTTP/HTTPS proxy (used to tunnel
  * nexus-doh encrypted DNS queries through the profile's own proxy exit with zero ISP DNS leak).
@@ -2303,7 +2516,9 @@ export async function startPersistentProxyEncryptedDnsStack({
     resolvedProxyHost,
     requireUpfrontProbe = false,
     queryTimeoutMs = PERSISTENT_DOH_QUERY_TIMEOUT_MS,
-    hedgeDelayMs = PERSISTENT_DOH_HEDGE_DELAY_MS
+    hedgeDelayMs = PERSISTENT_DOH_HEDGE_DELAY_MS,
+    onUpstreamFailure = null,
+    onUpstreamRecovered = null
 }) {
     if (!proxy) {
         throw new Error('Fail-closed: persistent proxy encrypted DNS stack requires an active upstream proxy');
@@ -2503,7 +2718,14 @@ export async function startPersistentProxyEncryptedDnsStack({
 
     let lastDnsWarnAt = 0;
     let suppressedDnsWarnCount = 0;
+    let hadDnsUpstreamFailure = false;
+    const notifyDnsUpstreamRecovered = () => {
+        if (!hadDnsUpstreamFailure) return;
+        hadDnsUpstreamFailure = false;
+        try { onUpstreamRecovered?.(); } catch {}
+    };
     const logDnsUpstreamFailure = (protocolLabel, err) => {
+        hadDnsUpstreamFailure = true;
         const now = Date.now();
         if (now - lastDnsWarnAt < 10_000) {
             suppressedDnsWarnCount += 1;
@@ -2514,6 +2736,14 @@ export async function startPersistentProxyEncryptedDnsStack({
         lastDnsWarnAt = now;
         const proxyLabel = proxy?.host && proxy?.port ? `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}` : 'unknown-proxy';
         console.warn(`[netd-bridge] ${protocolLabel} DNS resolution over ${proxyLabel} failed${extra}: ${err?.message || err}`);
+        try {
+            onUpstreamFailure?.({
+                protocol: protocolLabel,
+                proxyEndpoint: proxyLabel,
+                at: new Date(now).toISOString(),
+                ...classifyProxyError(err, proxy)
+            });
+        } catch {}
     };
 
     // 1. Local RFC 7858 DoT listener for `libnetd_dot` (strictly 127.0.0.1, verified private CA)
@@ -2552,6 +2782,7 @@ export async function startPersistentProxyEncryptedDnsStack({
                 buf = buf.subarray(2 + msgLen);
                 resolveWire(wire)
                     .then((reply) => {
+                        notifyDnsUpstreamRecovered();
                         if (sockClosed || sock.destroyed) return;
                         const hdr = Buffer.allocUnsafe(2);
                         hdr.writeUInt16BE(reply.length, 0);
@@ -2598,6 +2829,7 @@ export async function startPersistentProxyEncryptedDnsStack({
             }
             resolveWire(wire)
                 .then((reply) => {
+                    notifyDnsUpstreamRecovered();
                     if (res.writableEnded) return;
                     res.writeHead(200, {
                         'Content-Type': 'application/dns-message',
@@ -2790,7 +3022,9 @@ async function startPrivateEncryptedDnsStack({
     resolvedProxyHost,
     cfg,
     disableNodeDnsFallback = false,
-    useNexusDoh = false
+    useNexusDoh = false,
+    onUpstreamFailure = null,
+    onUpstreamRecovered = null
 }) {
     const preset = DNS_DISGUISE_PRESETS[cfg.dns_disguise] || DNS_DISGUISE_PRESETS['xfrpc-private-dns'];
     const customSpec = cfg.dns_custom_servers;
@@ -2831,7 +3065,9 @@ async function startPrivateEncryptedDnsStack({
             endpoints,
             proxy,
             resolvedProxyHost,
-            requireUpfrontProbe: !hasDohBin
+            requireUpfrontProbe: !hasDohBin,
+            onUpstreamFailure,
+            onUpstreamRecovered
         });
     }
 
@@ -3073,7 +3309,9 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 resolvedProxyHost,
                 cfg,
                 disableNodeDnsFallback: Boolean(_internalOpts?.disableNodeDnsFallback),
-                useNexusDoh: Boolean(_internalOpts?.useNexusDoh)
+                useNexusDoh: Boolean(_internalOpts?.useNexusDoh),
+                onUpstreamFailure: typeof _internalOpts?.onProxyRuntimeError === 'function' ? _internalOpts.onProxyRuntimeError : null,
+                onUpstreamRecovered: typeof _internalOpts?.onProxyRuntimeRecovered === 'function' ? _internalOpts.onProxyRuntimeRecovered : null
             });
         } catch (err) {
             const wrapped = new Error(

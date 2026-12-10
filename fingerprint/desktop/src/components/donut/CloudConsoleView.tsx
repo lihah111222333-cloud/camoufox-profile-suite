@@ -7,7 +7,17 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CloudGatewayConfig, type CloudLocalStatus, type CloudProbeResult, type UpdateProgress } from "../../api";
 import { CloudSyncModal } from "./CloudSyncModal";
 
-export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; fullScreen?: boolean }) {
+export function CloudConsoleView({
+  isZh,
+  fullScreen = false,
+  workspaceMode,
+  onSwitchWorkspaceMode,
+}: {
+  isZh: boolean;
+  fullScreen?: boolean;
+  workspaceMode?: "admin" | "user";
+  onSwitchWorkspaceMode?: (mode: "admin" | "user") => void;
+}) {
   const [cfg, setCfg] = useState<CloudGatewayConfig | null>(null);
   const [serverUrl, setServerUrl] = useState("https://156.240.236.16:8443");
   const [knockToken, setKnockToken] = useState("");
@@ -531,6 +541,52 @@ export function CloudConsoleView({ isZh, fullScreen = false }: { isZh: boolean; 
             <button type="button" onClick={() => setShowConfig((v) => !v)}>
               {showConfig ? (isZh ? "收起配置" : "Hide Config") : (isZh ? "敲门与服务器配置" : "Server & Knock Config")}
             </button>
+            {onSwitchWorkspaceMode && (
+              <div
+                role="group"
+                aria-label={isZh ? "切换管理端与用户端" : "Switch Admin / User Mode"}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  padding: 2,
+                  borderRadius: 8,
+                  background: "rgba(255,255,255,0.06)",
+                  border: "1px solid var(--line)",
+                  gap: 2,
+                }}
+              >
+                <button
+                  type="button"
+                  onClick={() => onSwitchWorkspaceMode("user")}
+                  style={{
+                    fontSize: 12,
+                    padding: "4px 10px",
+                    borderRadius: 6,
+                    border: "none",
+                    background: (workspaceMode ?? "user") === "user" ? "rgba(59,130,246,0.28)" : "transparent",
+                    color: (workspaceMode ?? "user") === "user" ? "#93c5fd" : "var(--muted)",
+                    fontWeight: (workspaceMode ?? "user") === "user" ? 600 : 400,
+                  }}
+                >
+                  {isZh ? "👤 用户端" : "User"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onSwitchWorkspaceMode("admin")}
+                  style={{
+                    fontSize: 12,
+                    padding: "4px 10px",
+                    borderRadius: 6,
+                    border: "none",
+                    background: workspaceMode === "admin" ? "rgba(59,130,246,0.28)" : "transparent",
+                    color: workspaceMode === "admin" ? "#93c5fd" : "var(--muted)",
+                    fontWeight: workspaceMode === "admin" ? 600 : 400,
+                  }}
+                >
+                  {isZh ? "🛠 管理端" : "Admin"}
+                </button>
+              </div>
+            )}
           </div>
         </div>
 

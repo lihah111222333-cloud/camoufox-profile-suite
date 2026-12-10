@@ -143,6 +143,7 @@ import {
     DNS_DISGUISE_PRESETS,
     detectNetdAvailability,
     normalizeNetworkConfig,
+    preflightProxyHandshake,
     startProfileNetworkEngine
 } from './netd-bridge.mjs';
 import { classifyPrivateOrLoopbackHost, startLocalProxyRelay } from './proxy-relay.mjs';
@@ -192,9 +193,11 @@ import {
     addActiveDockStackItem,
     cleanActiveDockStack,
     ensureDockFanStackPinned,
+    ensureHudPyObjcInstalledBackground,
     ensureProfileDockExecutable,
     getInternalProfileRuntimeRoot,
     removeActiveDockStackItem,
+    resolvePyObjcPythonSync,
     spawnBrowserAccountHud,
     writeFirefoxUserChrome,
     writeProfileStartPage
@@ -203,7 +206,97 @@ import { createLocalCloudSyncManager } from './local-cloud-sync.mjs';
 
 const execFileAsync = promisify(execFile);
 const activeLocalProcesses = new Map();
+const profileRuntimeProxyAlerts = new Map();
 const cloudSyncSessionCookies = new Map();
+
+function recordProfileRuntimeProxyAlert(profile, errInfo) {
+    const profileId = String(profile?.id || '').trim();
+    if (!profileId || !errInfo) return;
+    const prev = profileRuntimeProxyAlerts.get(profileId);
+    const alert = {
+        profileId,
+        profileName: String(profile?.name || profileId),
+        at: errInfo.at || new Date().toISOString(),
+        protocol: errInfo.protocol || null,
+        proxyEndpoint: errInfo.proxyEndpoint || null,
+        reason: errInfo.reason || 'unreachable',
+        code: errInfo.code || 'proxy_error',
+        shortLabel: errInfo.shortLabel || '代理异常',
+        humanMessage: errInfo.humanMessage || errInfo.rawError || '代理连接异常',
+        rawError: errInfo.rawError || ''
+    };
+    profileRuntimeProxyAlerts.set(profileId, alert);
+    const nowMs = Date.now();
+    const prevAtMs = prev?._telemetryAtMs || 0;
+    if (!CLOUD_MODE && (prev?.reason !== alert.reason || nowMs - prevAtMs >= 60_000)) {
+        alert._telemetryAtMs = nowMs;
+        try {
+            const tel = getAdminTelemetry();
+            tel.capture({
+                level: 'warn',
+                category: 'proxy-runtime-error',
+                message: `[${alert.profileName}] ${alert.shortLabel}: ${alert.rawError || alert.humanMessage}`,
+                context: {
+                    profileId: alert.profileId,
+                    profileName: alert.profileName,
+                    protocol: alert.protocol,
+                    proxyEndpoint: alert.proxyEndpoint,
+                    reason: alert.reason,
+                    code: alert.code,
+                    rawError: alert.rawError
+                }
+            });
+            void tel.flush?.().catch(() => {});
+        } catch {}
+    } else if (prev?._telemetryAtMs) {
+        alert._telemetryAtMs = prev._telemetryAtMs;
+    }
+}
+
+function getPublicProxyAlertsSnapshot() {
+    const out = {};
+    for (const [profileId, alert] of profileRuntimeProxyAlerts.entries()) {
+        if (!activeLocalProcesses.has(profileId)) {
+            profileRuntimeProxyAlerts.delete(profileId);
+            continue;
+        }
+        const { _telemetryAtMs, ...pub } = alert;
+        out[profileId] = pub;
+    }
+    return out;
+}
+
+async function verifyBoundProxyBeforeLaunch(profile, proxy, { timeoutMs = 4000 } = {}) {
+    if (!proxy || proxy.kind === 'wireguard' || !proxy.host || !proxy.port) {
+        return { ok: true, skipped: true };
+    }
+    const check = await preflightProxyHandshake(proxy, timeoutMs);
+    if (check.ok) return check;
+    const proxyEndpoint = `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}`;
+    if (!CLOUD_MODE) {
+        try {
+            const tel = getAdminTelemetry();
+            tel.capture({
+                level: 'warn',
+                category: 'proxy-preflight',
+                message: `${check.shortLabel} ${proxyEndpoint} (${check.rawError || check.code}, ${check.ms}ms)`,
+                context: {
+                    profileId: profile?.id || null,
+                    profileName: profile?.name || profile?.id || null,
+                    proxyId: proxy.id || null,
+                    proxyEndpoint,
+                    reason: check.reason || null,
+                    code: check.code || null,
+                    rawError: check.rawError || null,
+                    ms: check.ms
+                }
+            });
+            void tel.flush?.().catch(() => {});
+        } catch {}
+    }
+    const httpStatus = (check.reason === 'auth_failed' || check.reason === 'auth_required') ? 409 : 502;
+    throw new RpcError(httpStatus, `❌ ${check.humanMessage}`, check.code || 'proxy_unreachable_local');
+}
 
 function normalizeCloudServerKey(serverUrl) {
     return String(serverUrl || '').trim().replace(/\/+$/, '');
@@ -759,6 +852,18 @@ function ensureCamoufoxEngineInstalledBackground() {
     baselineInstallState.status = 'installing';
     baselineInstallState.error = null;
     baselineInstallState.startedAt = new Date().toISOString();
+    const emitDepTelemetry = (level, message, context = {}) => {
+        if (CLOUD_MODE) return;
+        try {
+            getAdminTelemetry().capture({
+                level,
+                category: 'bootstrap-deps',
+                message,
+                context: { dependency: 'camoufox-engine', ...context }
+            });
+        } catch {}
+    };
+    emitDepTelemetry('info', 'Auto-downloading missing Camoufox browser engine & baseline assets');
     const baselineModPath = [
         '../scripts/ensure-camoufox-baseline.js',
         '../../ops/scripts/ensure-camoufox-baseline.js'
@@ -772,6 +877,10 @@ function ensureCamoufoxEngineInstalledBackground() {
                 baselineInstallState.status = 'ready';
                 baselineInstallState.executablePath = detected.executable;
                 baselineInstallState.completedAt = new Date().toISOString();
+                emitDepTelemetry('info', `Camoufox browser engine ready (${detected.version || 'unknown'})`, {
+                    version: detected.version || null,
+                    executable: detected.executable
+                });
                 return detected;
             }
             throw new Error(res?.skipped ? 'Camoufox 自动安装被环境变量跳过' : 'Camoufox 内核解压后未找到可执行程序');
@@ -779,6 +888,9 @@ function ensureCamoufoxEngineInstalledBackground() {
         .catch((err) => {
             baselineInstallState.status = 'failed';
             baselineInstallState.error = err?.message || String(err);
+            emitDepTelemetry('error', `Camoufox browser engine auto-install failed: ${baselineInstallState.error}`, {
+                error: baselineInstallState.error
+            });
             throw err;
         })
         .finally(() => {
@@ -5211,6 +5323,10 @@ async function buildCamoufoxLaunchBundle({
         const parsedCfg = pycompatMod.parsePyJson(rawBlob);
         // Single-path extension loading: persistent profiles load exclusively from browser-data/extensions/*.xpi;
         // ephemeral headless probes load enabled addons via CAMOU_CONFIG.addons.
+        if (hasEnabledExtensions) {
+            // Camoufox disable-extension-newtab.patch rejects browser.tabs.create() unless allowAddonNewtab is true.
+            parsedCfg.allowAddonNewtab = true;
+        }
         if (headless && hasEnabledExtensions) {
             parsedCfg.addons = profileAddons;
         } else {
@@ -6958,71 +7074,82 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         fs.mkdirSync(extProfileDir, { recursive: true });
         let addonCacheInvalidated = false;
 
-        // Deploy enabled extension directly to profile extensions directory
-        if (enabledExtIds.has('google-qr-sms-helper')) {
-            const xpiSrc = resolveExtensionXpi('google-qr-sms-helper');
-            if (xpiSrc && fs.existsSync(xpiSrc)) {
-                const target = path.join(extProfileDir, 'google-qr-sms-helper@camoufox.local.xpi');
-                const srcStat = fs.statSync(xpiSrc);
-                let needCopy = true;
-                if (fs.existsSync(target)) {
-                    const dstStat = fs.statSync(target);
-                    if (srcStat.size === dstStat.size && Math.abs(srcStat.mtimeMs - dstStat.mtimeMs) < 1000) {
-                        needCopy = false;
+        const catalogueExtIds = readExtensionCatalogue()
+            .map((entry) => String(entry?.id || '').trim())
+            .filter(Boolean);
+        const managedExtIds = [...new Set([...catalogueExtIds, ...enabledExtIds])];
+        const managedGeckoEntries = managedExtIds.map((extId) => ({
+            extId,
+            geckoId: getExtensionGeckoId(extId),
+            enabled: enabledExtIds.has(extId)
+        }));
+
+        // Deploy enabled extensions directly to profile extensions directory; remove disabled managed XPIs
+        for (const { extId, geckoId, enabled } of managedGeckoEntries) {
+            const target = path.join(extProfileDir, `${geckoId}.xpi`);
+            if (enabled) {
+                const xpiSrc = resolveExtensionXpi(extId);
+                if (xpiSrc && fs.existsSync(xpiSrc)) {
+                    const srcStat = fs.statSync(xpiSrc);
+                    let needCopy = true;
+                    if (fs.existsSync(target)) {
+                        const dstStat = fs.statSync(target);
+                        if (srcStat.size === dstStat.size && Math.abs(srcStat.mtimeMs - dstStat.mtimeMs) < 1000) {
+                            needCopy = false;
+                        }
+                    }
+                    if (needCopy) {
+                        fs.copyFileSync(xpiSrc, target);
+                        try {
+                            fs.utimesSync(target, srcStat.atime, srcStat.mtime);
+                        } catch {}
+                        addonCacheInvalidated = true;
                     }
                 }
-                if (needCopy) {
-                    fs.copyFileSync(xpiSrc, target);
-                    try {
-                        fs.utimesSync(target, srcStat.atime, srcStat.mtime);
-                    } catch {}
-                    addonCacheInvalidated = true;
-                }
-            }
-        } else {
-            const staleProfileXpi = path.join(extProfileDir, 'google-qr-sms-helper@camoufox.local.xpi');
-            if (fs.existsSync(staleProfileXpi)) {
-                fs.rmSync(staleProfileXpi, { force: true });
+            } else if (fs.existsSync(target)) {
+                fs.rmSync(target, { force: true });
                 addonCacheInvalidated = true;
             }
         }
 
-        // Ensure extension entry in extensions.json is active and not disabled
+        // Ensure enabled extension entries in extensions.json are active and disabled ones are pruned
         const extJsonPath = path.join(browserDataDir, 'extensions.json');
         if (fs.existsSync(extJsonPath)) {
             try {
                 const extData = JSON.parse(fs.readFileSync(extJsonPath, 'utf8'));
                 let modified = false;
                 if (Array.isArray(extData.addons)) {
-                    if (enabledExtIds.has('google-qr-sms-helper')) {
-                        // Purge shadowed app-global entries so only app-profile remains active
-                        const beforeLen = extData.addons.length;
-                        extData.addons = extData.addons.filter(
-                            (addon) => !(addon.id === 'google-qr-sms-helper@camoufox.local' && addon.location && addon.location !== 'app-profile')
-                        );
-                        if (extData.addons.length !== beforeLen) modified = true;
-                        let foundProfileAddon = false;
-                        for (const addon of extData.addons) {
-                            if (addon.id === 'google-qr-sms-helper@camoufox.local') {
-                                foundProfileAddon = true;
-                                if (!addon.active || !addon.visible || addon.userDisabled || addon.appDisabled || addon.embedderDisabled || addon.softDisabled) {
-                                    addon.active = true;
-                                    addon.visible = true;
-                                    addon.userDisabled = false;
-                                    addon.appDisabled = false;
-                                    addon.embedderDisabled = false;
-                                    addon.softDisabled = false;
-                                    modified = true;
+                    for (const { geckoId, enabled } of managedGeckoEntries) {
+                        if (enabled) {
+                            // Purge shadowed app-global entries so only app-profile remains active
+                            const beforeLen = extData.addons.length;
+                            extData.addons = extData.addons.filter(
+                                (addon) => !(addon.id === geckoId && addon.location && addon.location !== 'app-profile')
+                            );
+                            if (extData.addons.length !== beforeLen) modified = true;
+                            let foundProfileAddon = false;
+                            for (const addon of extData.addons) {
+                                if (addon.id === geckoId) {
+                                    foundProfileAddon = true;
+                                    if (!addon.active || !addon.visible || addon.userDisabled || addon.appDisabled || addon.embedderDisabled || addon.softDisabled) {
+                                        addon.active = true;
+                                        addon.visible = true;
+                                        addon.userDisabled = false;
+                                        addon.appDisabled = false;
+                                        addon.embedderDisabled = false;
+                                        addon.softDisabled = false;
+                                        modified = true;
+                                    }
                                 }
                             }
+                            if (!foundProfileAddon) {
+                                addonCacheInvalidated = true;
+                            }
+                        } else {
+                            const beforeLen = extData.addons.length;
+                            extData.addons = extData.addons.filter((addon) => addon.id !== geckoId);
+                            if (extData.addons.length !== beforeLen) modified = true;
                         }
-                        if (!foundProfileAddon) {
-                            addonCacheInvalidated = true;
-                        }
-                    } else {
-                        const beforeLen = extData.addons.length;
-                        extData.addons = extData.addons.filter((addon) => addon.id !== 'google-qr-sms-helper@camoufox.local');
-                        if (extData.addons.length !== beforeLen) modified = true;
                     }
                 }
                 if (modified) {
@@ -7093,6 +7220,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     const studioLocalProtectedPorts = [getBoundServerPort(), PORT, 5274, ...cloudProtectedPorts]
         .filter((p) => Number.isInteger(p) && p > 0);
     const allowLocalLoopbackCallbacks = !effectiveCloudMode;
+    profileRuntimeProxyAlerts.delete(profile.id);
     let effectiveNetworkConfig = networkConfig || null;
     const networkTask = (async () => {
         effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
@@ -7127,7 +7255,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             effectiveNetworkConfig,
             {
                 extraProtectedPorts: studioLocalProtectedPorts,
-                allowLoopbackCallbacks: allowLocalLoopbackCallbacks
+                allowLoopbackCallbacks: allowLocalLoopbackCallbacks,
+                onProxyRuntimeError: (errInfo) => recordProfileRuntimeProxyAlert(profile, errInfo),
+                onProxyRuntimeRecovered: () => {
+                    profileRuntimeProxyAlerts.delete(profile.id);
+                }
             }
         );
     })();
@@ -7274,6 +7406,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 dpr: geoLocale.effectiveDpr,
                 timezone: geoLocale.timezone,
                 primaryLang: geoLocale.primaryLang,
+                languages: geoLocale.languages,
                 canvasNoiseActive: Boolean(launchBundle.canvasNoiseActive),
                 webcamLabel: launchBundle.spoofedMediaSummary?.webcamLabel || 'Integrated Camera',
                 micLabel: launchBundle.spoofedMediaSummary?.micLabel || 'Built-in Microphone',
@@ -7498,6 +7631,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             if (activeLocalProcesses.get(profile.id) === session) {
                 activeLocalProcesses.delete(profile.id);
             }
+            profileRuntimeProxyAlerts.delete(profile.id);
             removeActiveDockStackItem(profile.id);
             try { session.hud?.close(); } catch { /* ignore */ }
             session.hud = null;
@@ -7741,6 +7875,72 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 // Always keep Tab 1 (`start.html` IP + fingerprint dashboard) active in the foreground on open
                 await startTab.bringToFront().catch(() => {});
 
+                // Non-blocking background capture of the 16-vector `start.html` live self-audit -> cloud telemetry
+                if (!effectiveCloudMode) {
+                    void (async () => {
+                        const deadline = Date.now() + 12_000;
+                        let auditPayload = null;
+                        while (Date.now() < deadline) {
+                            if (session.closing || activeLocalProcesses.get(profile.id) !== session) return;
+                            try {
+                                const cur = String(startTab.url() || '').trim();
+                                if (!cur || (!cur.startsWith(startPageUrl))) return;
+                                const rawJson = await startTab.evaluate(() => {
+                                    const g = document.getElementById('audit-checks-grid');
+                                    return g && g.dataset && g.dataset.auditDone === '1' ? (g.dataset.auditJson || '') : '';
+                                });
+                                if (rawJson) {
+                                    auditPayload = JSON.parse(rawJson);
+                                    break;
+                                }
+                            } catch {
+                                return;
+                            }
+                            await new Promise((r) => setTimeout(r, 350));
+                        }
+                        if (!auditPayload || typeof auditPayload !== 'object') return;
+                        const passed = Number(auditPayload.passedCount ?? 0);
+                        const total = Number(auditPayload.totalCount ?? 0);
+                        const failedChecks = Array.isArray(auditPayload.failedChecks) ? auditPayload.failedChecks : [];
+                        const summaryMsg = failedChecks.length === 0
+                            ? `Self-audit ${passed}/${total} PASS (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang})`
+                            : `Self-audit ${passed}/${total} FAIL (${failedChecks.length}异常): ${failedChecks.map((f) => `${f.name}: ${f.detail}`).join(' | ')}`;
+                        if (failedChecks.length > 0) {
+                            console.warn(`[self-audit] [${profile.id}] ${summaryMsg}`);
+                        } else {
+                            console.log(`[self-audit] [${profile.id}] ${summaryMsg}`);
+                        }
+                        try {
+                            const tel = getAdminTelemetry();
+                            tel.capture({
+                                level: failedChecks.length > 0 ? 'warn' : 'info',
+                                category: 'self-audit',
+                                message: summaryMsg,
+                                context: {
+                                    profileId: profile.id,
+                                    profileName: profile.name || '',
+                                    presetId: preset.presetId,
+                                    os: preset.os,
+                                    country: geoLocale.country || null,
+                                    timezone: geoLocale.timezone || null,
+                                    primaryLang: geoLocale.primaryLang || null,
+                                    languages: geoLocale.languages || [],
+                                    browserKind: browser.kind,
+                                    browserVersion: browser.version || null,
+                                    netdEngine: relay?.engine || null,
+                                    passedCount: passed,
+                                    totalCount: total,
+                                    allPassed: Boolean(auditPayload.allPassed),
+                                    failedChecks
+                                }
+                            });
+                            if (failedChecks.length > 0) {
+                                void tel.flush?.().catch(() => {});
+                            }
+                        } catch {}
+                    })();
+                }
+
                 // Restore extra tabs asynchronously in the background INSIDE Window 0
                 // (browser.link.open_newwindow=3 + browser.tabs.loadDivertedInBackground=true).
                 // IMPORTANT: In Playwright Firefox/Camoufox, `pwContext.newPage()` ALWAYS spawns a
@@ -7823,13 +8023,33 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             addActiveDockStackItem({ profile, pid: live, icnsPath: dockIcnsPath });
                             void ensureDockFanStackPinned();
                             if (!session.hud && !session.closing) {
+                                const hudOnTelemetry = CLOUD_MODE
+                                    ? null
+                                    : (ev) => {
+                                        try { getAdminTelemetry().capture(ev); } catch {}
+                                    };
                                 session.hud = spawnBrowserAccountHud({
                                     profile,
                                     pid: live,
                                     runtimeRoot,
                                     rpcPort: getBoundServerPort(),
-                                    rpcToken: STUDIO_INTERNAL_TOKEN
+                                    rpcToken: STUDIO_INTERNAL_TOKEN,
+                                    onTelemetry: hudOnTelemetry
                                 });
+                                if (!session.hud && process.platform === 'darwin') {
+                                    void ensureHudPyObjcInstalledBackground({ onTelemetry: hudOnTelemetry }).then((res) => {
+                                        if (res?.ok && !session.hud && !session.closing && activeLocalProcesses.get(profile.id) === session) {
+                                            session.hud = spawnBrowserAccountHud({
+                                                profile,
+                                                pid: live,
+                                                runtimeRoot,
+                                                rpcPort: getBoundServerPort(),
+                                                rpcToken: STUDIO_INTERNAL_TOKEN,
+                                                onTelemetry: hudOnTelemetry
+                                            });
+                                        }
+                                    }).catch(() => {});
+                                }
                             }
                             break;
                         }
@@ -7908,7 +8128,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 pid: browserPid,
                 runtimeRoot,
                 rpcPort: getBoundServerPort(),
-                rpcToken: STUDIO_INTERNAL_TOKEN
+                rpcToken: STUDIO_INTERNAL_TOKEN,
+                onTelemetry: CLOUD_MODE ? null : (ev) => { try { getAdminTelemetry().capture(ev); } catch {} }
             });
         }
         child.once('exit', cleanupSession);
@@ -8397,17 +8618,36 @@ function readExtensionCatalogue() {
             licence: 'MIT',
             added_by: 'havenicec',
             added_on: '2026-11-29'
+        },
+        {
+            id: 'gemini-auth-helper',
+            name: 'gemini 授权助手',
+            summary: {
+                en: 'Verifies the active Google account, connects to Gemini customer pages, and relays native Google OAuth callbacks (Camoufox XPI port).',
+                ru: 'Проверяет активный аккаунт Google, подключается к клиентским страницам Gemini и передает callback авторизации Google (порт XPI для Camoufox).',
+                zh: '核对 Google 邮箱，连接 Gemini 客户页面并完成 Google 授权（Camoufox 兼容 XPI 移植版）。'
+            },
+            category: 'Authentication',
+            homepage: 'https://aiaiaiaiaiai.lol',
+            licence: 'Proprietary',
+            added_by: 'local',
+            added_on: '2026-12-09'
         }
     ];
 }
 
+function getCustomExtensionsRoot() {
+    return path.join(ensureStateDirectory(), 'extensions');
+}
+
 function resolveExtensionDir(extId) {
     const safeId = String(extId || '').trim();
-    if (!safeId) return null;
+    if (!safeId || safeId.includes('/') || safeId.includes('\\') || safeId.includes('..')) return null;
     const candidates = [
         path.join(__dirname, 'vendor', 'extensions', safeId),
         path.join(REPO_ROOT, 'desktop', 'vendor', 'extensions', safeId),
-        path.join(__dirname, '..', 'desktop', 'vendor', 'extensions', safeId)
+        path.join(__dirname, '..', 'desktop', 'vendor', 'extensions', safeId),
+        path.join(getCustomExtensionsRoot(), safeId)
     ];
     for (const c of candidates) {
         if (fs.existsSync(path.join(c, 'manifest.json'))) {
@@ -8419,11 +8659,12 @@ function resolveExtensionDir(extId) {
 
 function resolveExtensionXpi(extId) {
     const safeId = String(extId || '').trim();
-    if (!safeId) return null;
+    if (!safeId || safeId.includes('/') || safeId.includes('\\') || safeId.includes('..')) return null;
     const candidates = [
         path.join(__dirname, 'vendor', 'extensions', `${safeId}.xpi`),
         path.join(REPO_ROOT, 'desktop', 'vendor', 'extensions', `${safeId}.xpi`),
         path.join(__dirname, '..', 'desktop', 'vendor', 'extensions', `${safeId}.xpi`),
+        path.join(getCustomExtensionsRoot(), `${safeId}.xpi`),
         (() => {
             const dir = resolveExtensionDir(safeId);
             return dir ? path.join(path.dirname(dir), `${safeId}.xpi`) : null;
@@ -8448,6 +8689,254 @@ function getExtensionGeckoId(extId) {
     }
     if (extId === 'google-qr-sms-helper') return 'google-qr-sms-helper@camoufox.local';
     return `${extId}@camoufox.local`;
+}
+
+function findBundledExtensionIdByGeckoId(geckoId) {
+    const normalized = String(geckoId || '').trim().toLowerCase();
+    if (!normalized) return null;
+    for (const entry of readExtensionCatalogue()) {
+        const id = String(entry?.id || '').trim();
+        if (!id) continue;
+        if (getExtensionGeckoId(id).toLowerCase() === normalized) {
+            return id;
+        }
+    }
+    return null;
+}
+
+function sanitizeExtensionSlug(raw) {
+    const cleaned = String(raw || '')
+        .trim()
+        .toLowerCase()
+        .replace(/@camoufox\.local$/i, '')
+        .replace(/[^a-z0-9._-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 64);
+    return cleaned || 'custom-extension';
+}
+
+function normalizeRelativeUploadPath(rawPath) {
+    const normalized = String(rawPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    if (!normalized || normalized.includes('\0')) return null;
+    const parts = normalized.split('/').filter(Boolean);
+    if (parts.length === 0 || parts.some((p) => p === '.' || p === '..')) return null;
+    return parts.join('/');
+}
+
+function importUploadedExtensionEntries(fileEntries) {
+    if (!Array.isArray(fileEntries) || fileEntries.length === 0) {
+        throw new RpcError(400, 'no_manifest');
+    }
+
+    const normalizedEntries = [];
+    let totalBytes = 0;
+    const MAX_BYTES = 100 * 1024 * 1024;
+
+    for (const entry of fileEntries) {
+        const rel = normalizeRelativeUploadPath(entry?.path);
+        if (!rel) continue;
+        const buf = Buffer.isBuffer(entry.buf)
+            ? entry.buf
+            : Buffer.from(String(entry?.b64 || ''), 'base64');
+        totalBytes += buf.length;
+        if (totalBytes > MAX_BYTES) {
+            throw new RpcError(413, 'too_big');
+        }
+        normalizedEntries.push({ rel, buf });
+    }
+
+    if (normalizedEntries.length === 0) {
+        throw new RpcError(400, 'no_manifest');
+    }
+
+    // Strip a single common top-level wrapper folder (standard webkitRelativePath / zipped folder layout)
+    const firstSegments = new Set(normalizedEntries.map((e) => e.rel.split('/')[0]));
+    const hasTopManifest = normalizedEntries.some((e) => e.rel === 'manifest.json');
+    let strippedEntries = normalizedEntries;
+    if (!hasTopManifest && firstSegments.size === 1) {
+        const prefix = `${[...firstSegments][0]}/`;
+        if (normalizedEntries.every((e) => e.rel.startsWith(prefix))) {
+            strippedEntries = normalizedEntries.map((e) => ({
+                rel: e.rel.slice(prefix.length),
+                buf: e.buf
+            }));
+        }
+    }
+
+    const manifestMatches = strippedEntries.filter(
+        (e) => e.rel === 'manifest.json' || e.rel.endsWith('/manifest.json')
+    );
+    const rootManifestEntry = strippedEntries.find((e) => e.rel === 'manifest.json');
+    if (manifestMatches.length === 0 || !rootManifestEntry) {
+        throw new RpcError(400, 'no_manifest');
+    }
+    if (manifestMatches.length > 1) {
+        throw new RpcError(400, 'several_manifests');
+    }
+
+    let manifest;
+    try {
+        manifest = JSON.parse(rootManifestEntry.buf.toString('utf8'));
+    } catch {
+        throw new RpcError(400, 'not_a_package');
+    }
+    if (!manifest || typeof manifest !== 'object') {
+        throw new RpcError(400, 'not_a_package');
+    }
+
+    const rawGeckoId = manifest.browser_specific_settings?.gecko?.id || manifest.applications?.gecko?.id || '';
+    if (!rawGeckoId && (manifest.minimum_chrome_version || manifest.background?.service_worker)) {
+        throw new RpcError(
+            400,
+            '该插件是 Chrome/Chromium MV3 扩展，Camoufox（Firefox/Gecko）无法直接加载；请选择已移植的 Firefox/Camoufox 扩展目录或 .xpi/.zip 包。'
+        );
+    }
+
+    const bundledMatch = findBundledExtensionIdByGeckoId(rawGeckoId);
+    if (bundledMatch) {
+        const bundledDir = resolveExtensionDir(bundledMatch);
+        if (bundledDir) {
+            return {
+                id: bundledMatch,
+                name: manifest.name || bundledMatch,
+                version: manifest.version || '1.0.0',
+                path: bundledDir,
+                key_source: 'saved'
+            };
+        }
+    }
+
+    const hash = crypto.createHash('sha256').update(rootManifestEntry.buf).digest('hex').slice(0, 8);
+    const baseSlug = sanitizeExtensionSlug(rawGeckoId || manifest.name || `ext-${hash}`);
+    const extId = rawGeckoId ? baseSlug : `${baseSlug}-${hash}`;
+    const effectiveGeckoId = rawGeckoId || `${extId}@camoufox.local`;
+
+    if (!rawGeckoId) {
+        manifest.browser_specific_settings = {
+            ...(manifest.browser_specific_settings || {}),
+            gecko: {
+                ...(manifest.browser_specific_settings?.gecko || {}),
+                id: effectiveGeckoId
+            }
+        };
+    }
+
+    const customRoot = getCustomExtensionsRoot();
+    fs.mkdirSync(customRoot, { recursive: true });
+    const stageDir = path.join(customRoot, `.stage-${extId}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`);
+    const finalDir = path.join(customRoot, extId);
+    const outXpi = path.join(customRoot, `${extId}.xpi`);
+
+    try {
+        fs.mkdirSync(stageDir, { recursive: true });
+        for (const item of strippedEntries) {
+            const dest = path.resolve(stageDir, item.rel);
+            if (!dest.startsWith(stageDir + path.sep)) continue;
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            if (item.rel === 'manifest.json' && !rawGeckoId) {
+                fs.writeFileSync(dest, JSON.stringify(manifest, null, 2) + '\n');
+            } else {
+                fs.writeFileSync(dest, item.buf);
+            }
+        }
+        const tmpXpi = `${outXpi}.tmp-${Date.now()}`;
+        execFileSync('/usr/bin/zip', ['-q', '-r', '-9', tmpXpi, '.'], { cwd: stageDir, stdio: 'pipe' });
+        if (fs.existsSync(finalDir)) {
+            fs.rmSync(finalDir, { recursive: true, force: true });
+        }
+        fs.renameSync(stageDir, finalDir);
+        fs.renameSync(tmpXpi, outXpi);
+    } catch (err) {
+        try { fs.rmSync(stageDir, { recursive: true, force: true }); } catch {}
+        throw new RpcError(400, `not_a_package: ${err?.message || err}`);
+    }
+
+    return {
+        id: extId,
+        name: manifest.name || extId,
+        version: manifest.version || '1.0.0',
+        path: finalDir,
+        key_source: rawGeckoId ? 'saved' : 'generated'
+    };
+}
+
+function extractZipToEntries(zipBuf) {
+    if (!Buffer.isBuffer(zipBuf) || zipBuf.length < 4) {
+        throw new RpcError(400, 'not_a_package');
+    }
+    // Reject Chrome CRX2/CRX3 binaries explicitly
+    if (zipBuf.subarray(0, 4).toString('ascii') === 'Cr24') {
+        throw new RpcError(
+            400,
+            '检测到 Chrome .crx 扩展包，Camoufox（Firefox/Gecko）仅支持 Firefox .xpi / .zip 或解压后的扩展目录。'
+        );
+    }
+    if (zipBuf[0] !== 0x50 || zipBuf[1] !== 0x4b) {
+        throw new RpcError(400, 'not_a_package');
+    }
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-ext-pkg-'));
+    const zipPath = path.join(tmpRoot, 'pkg.zip');
+    const unpackDir = path.join(tmpRoot, 'unpacked');
+    try {
+        fs.writeFileSync(zipPath, zipBuf);
+        fs.mkdirSync(unpackDir, { recursive: true });
+        execFileSync('/usr/bin/unzip', ['-q', '-o', zipPath, '-d', unpackDir], { stdio: 'pipe' });
+        const entries = [];
+        const walk = (dir, prefix = '') => {
+            for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+                if (entry.name === '__MACOSX' || entry.name.startsWith('.')) continue;
+                const full = path.join(dir, entry.name);
+                const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+                if (entry.isDirectory()) {
+                    walk(full, rel);
+                } else if (entry.isFile()) {
+                    entries.push({ path: rel, buf: fs.readFileSync(full) });
+                }
+            }
+        };
+        walk(unpackDir);
+        return entries;
+    } catch (err) {
+        if (err instanceof RpcError) throw err;
+        throw new RpcError(400, 'not_a_package');
+    } finally {
+        try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
+    }
+}
+
+function resolveManualExtensionPackage(params) {
+    if (Array.isArray(params?.files) && params.files.length > 0) {
+        return importUploadedExtensionEntries(params.files);
+    }
+    if (typeof params?.packageB64 === 'string' && params.packageB64.trim().length > 0) {
+        const zipBuf = Buffer.from(params.packageB64, 'base64');
+        const entries = extractZipToEntries(zipBuf);
+        return importUploadedExtensionEntries(entries);
+    }
+    const extId = String(params?.extId || '').trim();
+    if (!extId) {
+        throw new RpcError(400, 'Extension id or package is required.');
+    }
+    const extDir = resolveExtensionDir(extId);
+    if (!extDir) {
+        throw new RpcError(404, `Extension "${extId}" not found.`);
+    }
+    const catalogue = readExtensionCatalogue();
+    const catEntry = catalogue.find((c) => c.id === extId);
+    const extMeta = {
+        id: extId,
+        name: catEntry?.name || extId,
+        version: '1.0.0',
+        path: extDir,
+        key_source: 'saved'
+    };
+    try {
+        const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
+        extMeta.name = manifest.name || extMeta.name;
+        extMeta.version = manifest.version || extMeta.version;
+    } catch {}
+    return extMeta;
 }
 
 function defaultState() {
@@ -11707,7 +12196,8 @@ const ALLOWED_UI_PREF_KEYS = new Set([
     'sort',
     'update_auto',
     'update_dismissed',
-    'server_update_dismissed'
+    'server_update_dismissed',
+    'workspace_mode'
 ]);
 
 const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
@@ -12260,8 +12750,11 @@ async function handleRpc(method, params = {}) {
             if (!linkedProxy && p.allow_no_proxy === false && !params?.force) {
                 throw new RpcError(409, `环境 #${p.serial_number || p.name} 已开启“禁止无代理直连”，请先绑定有效代理后再启动。`, 'err.noProxy');
             }
-            // Resolve live exit IP / country / timezone / coords when following proxy exit
-            if (linkedProxy) {
+            // Preflight TCP + SOCKS5/HTTP auth & resolve live exit IP / country / timezone / coords
+            if (linkedProxy && linkedProxy.kind !== 'wireguard' && linkedProxy.host && linkedProxy.port) {
+                if (!params?.force) {
+                    await verifyBoundProxyBeforeLaunch(p, linkedProxy);
+                }
                 await ensureProxyExitGeoBeforeLaunch(linkedProxy, state);
             }
             const projectObj = p.project_id ? state.projects.find((x) => x.id === p.project_id) : null;
@@ -13632,32 +14125,20 @@ if res.returncode != 0:
             const pid = String(params.profileId || '').trim();
             const prof = state.profiles.find((p) => p.id === pid);
             if (!prof) throw new RpcError(404, 'Profile not found.');
-            const extDir = resolveExtensionDir(params.extId || 'google-qr-sms-helper');
-            if (!extDir) throw new RpcError(404, 'Extension not found.');
-            let extMeta = { id: params.extId || 'google-qr-sms-helper', name: 'Google QR 短信验证助手', version: '1.2.0', path: extDir };
-            try {
-                const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
-                extMeta.name = manifest.name || extMeta.name;
-                extMeta.version = manifest.version || extMeta.version;
-            } catch {}
+            const resolved = resolveManualExtensionPackage(params);
+            const extMeta = { id: resolved.id, name: resolved.name, version: resolved.version, path: resolved.path };
             if (!state.extensions[pid]) state.extensions[pid] = [];
             state.extensions[pid] = state.extensions[pid].filter((x) => x.id !== extMeta.id);
             state.extensions[pid].push(extMeta);
             appendAudit(state, 'extension.install', extMeta.id, { profileId: pid, name: extMeta.name });
             saveState(state);
-            return { ...extMeta, key_source: 'saved' };
+            return { ...extMeta, key_source: resolved.key_source || 'saved' };
         }
 
         case 'install_extension_many': {
             const targetIds = Array.isArray(params.profileIds) ? params.profileIds : [];
-            const extDir = resolveExtensionDir(params.extId || 'google-qr-sms-helper');
-            if (!extDir) throw new RpcError(404, 'Extension not found.');
-            let extMeta = { id: params.extId || 'google-qr-sms-helper', name: 'Google QR 短信验证助手', version: '1.2.0', path: extDir };
-            try {
-                const manifest = JSON.parse(fs.readFileSync(path.join(extDir, 'manifest.json'), 'utf8'));
-                extMeta.name = manifest.name || extMeta.name;
-                extMeta.version = manifest.version || extMeta.version;
-            } catch {}
+            const resolved = resolveManualExtensionPackage(params);
+            const extMeta = { id: resolved.id, name: resolved.name, version: resolved.version, path: resolved.path };
             const installed = [];
             const skipped = [];
             for (const pid of targetIds) {
@@ -13676,7 +14157,7 @@ if res.returncode != 0:
                 extension: extMeta,
                 installed,
                 skipped,
-                key_source: 'saved'
+                key_source: resolved.key_source || 'saved'
             };
         }
 
@@ -13685,6 +14166,23 @@ if res.returncode != 0:
             const extId = String(params.id || '').trim();
             if (state.extensions[pid]) {
                 state.extensions[pid] = state.extensions[pid].filter((x) => x.id !== extId);
+            }
+            if (!activeSet.has(pid) && pid && extId) {
+                try {
+                    const geckoId = getExtensionGeckoId(extId);
+                    const browserDataDir = path.join(getDefaultProfilesDirectory(), pid, 'browser-data');
+                    const targetXpi = path.join(browserDataDir, 'extensions', `${geckoId}.xpi`);
+                    if (fs.existsSync(targetXpi)) {
+                        fs.rmSync(targetXpi, { force: true });
+                        for (const staleFile of [
+                            path.join(browserDataDir, 'addonStartup.json.lz4'),
+                            path.join(browserDataDir, 'startupCache', 'addonStartup.json.lz4'),
+                            path.join(browserDataDir, 'startupCache', 'webext.sc.lz4')
+                        ]) {
+                            try { if (fs.existsSync(staleFile)) fs.rmSync(staleFile, { force: true }); } catch {}
+                        }
+                    }
+                } catch {}
             }
             appendAudit(state, 'extension.remove', extId, { profileId: pid });
             saveState(state);
@@ -14162,7 +14660,8 @@ if res.returncode != 0:
                 browserLabel: detectedLocalBrowser?.label || null,
                 reason: localRunnerReady ? null : 'browser_not_installed',
                 edition: EFFECTIVE_EDITION,
-                runningLocalIds: [...activeLocalProcesses.keys()]
+                runningLocalIds: [...activeLocalProcesses.keys()],
+                proxyAlerts: getPublicProxyAlertsSnapshot()
             };
         }
 
@@ -14246,31 +14745,8 @@ if res.returncode != 0:
             }
             try {
                 if (linkedProxy && linkedProxy.kind !== 'wireguard' && linkedProxy.host && linkedProxy.port) {
-                    const localTcpCheck = await tcpProbe(linkedProxy.host, Number(linkedProxy.port), 3500);
-                    if (!localTcpCheck.ok) {
-                        const proxyEndpoint = `${linkedProxy.kind || 'socks5'}://${linkedProxy.host}:${linkedProxy.port}`;
-                        const errDetail = localTcpCheck.error || localTcpCheck.code || '连接超时';
-                        try {
-                            getAdminTelemetry().capture({
-                                level: 'warn',
-                                category: 'proxy-unreachable',
-                                message: `Local client cannot reach bound proxy ${proxyEndpoint} (${errDetail}, ${localTcpCheck.ms}ms)`,
-                                context: {
-                                    profileId: p.id,
-                                    profileName: p.name || p.id,
-                                    proxyId: linkedProxy.id,
-                                    proxyEndpoint,
-                                    error: errDetail,
-                                    code: localTcpCheck.code || null,
-                                    ms: localTcpCheck.ms
-                                }
-                            });
-                        } catch {}
-                        throw new RpcError(
-                            502,
-                            `本机无法直连环境绑定的代理 ${linkedProxy.host}:${linkedProxy.port}（${errDetail}），继续打开将导致浏览器无网络。请检查本机网络/VPN 或联系管理员更换可用代理。`,
-                            'proxy_unreachable_local'
-                        );
+                    if (!params?.force) {
+                        await verifyBoundProxyBeforeLaunch(p, linkedProxy);
                     }
                     await ensureProxyExitGeoBeforeLaunch(linkedProxy, refreshedState);
                 }
@@ -15975,6 +16451,16 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
             if (!detected && isCamoufoxModuleResolvable()) {
                 void ensureCamoufoxEngineInstalledBackground().catch(() => {});
             }
+            const pyobjcBinAtBoot = (!CLOUD_MODE && process.platform === 'darwin')
+                ? resolvePyObjcPythonSync()
+                : null;
+            if (!CLOUD_MODE && process.platform === 'darwin' && !pyobjcBinAtBoot) {
+                void ensureHudPyObjcInstalledBackground({
+                    onTelemetry: (ev) => {
+                        try { getAdminTelemetry().capture(ev); } catch {}
+                    }
+                }).catch(() => {});
+            }
             try { loadState(); } catch {}
             if (!CLOUD_MODE) {
                 getAdminTelemetry().capture({
@@ -15985,7 +16471,10 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
                         port: getBoundServerPort(),
                         pid: process.pid,
                         reexecGeneration: BRIDGE_REEXEC_GENERATION,
-                        stateDir
+                        stateDir,
+                        camoufoxReady: Boolean(detected),
+                        camoufoxVersion: detected?.version || null,
+                        pyobjcHudReady: Boolean(pyobjcBinAtBoot)
                     }
                 });
             }

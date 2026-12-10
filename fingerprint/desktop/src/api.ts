@@ -1643,6 +1643,7 @@ export interface UiPrefs {
   update_auto?: string;
   update_dismissed?: string;
   server_update_dismissed?: string;
+  workspace_mode?: string;
   [key: string]: string | undefined;
 }
 

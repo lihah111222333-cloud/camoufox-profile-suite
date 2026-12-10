@@ -45,15 +45,16 @@ test('P1 #8: expandCompatibleLanguages matches primary language chains before se
     assert.equal(expandCompatibleLanguages('lt')[0], 'lt');
 });
 
-test('P1 #8: PH geo profile uses region-qualified fil-PH as primaryLang', () => {
+test('P1 #8: PH geo profile uses region-qualified en-PH as primaryLang (Intl + macOS voice coherent) while fil keeps fil-PH chain', () => {
     const ph = resolveCountryGeoProfile('PH');
     assert.equal(ph.country, 'PH');
-    assert.equal(ph.primaryLang, 'fil-PH');
-    assert.equal(ph.languages[0], 'fil-PH');
-    assert.ok(ph.languages.includes('fil'));
-    assert.ok(ph.acceptLanguage.startsWith('fil-PH,'));
+    assert.equal(ph.primaryLang, 'en-PH');
+    assert.equal(ph.languages[0], 'en-PH');
+    assert.ok(ph.languages.includes('fil-PH'));
+    assert.equal(ph.timeZone, 'Asia/Manila');
+    assert.ok(ph.acceptLanguage.startsWith('en-PH,'));
 
-    // Bare 'fil' should also resolve to fil-PH primary chain
+    // Bare 'fil' / explicit 'fil-PH' should still resolve to fil-PH primary chain
     assert.equal(expandCompatibleLanguages('fil')[0], 'fil-PH');
     assert.equal(expandCompatibleLanguages('fil-PH')[0], 'fil-PH');
 });

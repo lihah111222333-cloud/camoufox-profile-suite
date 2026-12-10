@@ -185,6 +185,22 @@ function detectSyncArchiveCodecMagic(buf) {
 
 const DEFAULT_BANDWIDTH_UP_MBPS = Math.max(1, Number(process.env.CAMOUFOX_BANDWIDTH_UP_MBPS) || 12);
 const DEFAULT_BANDWIDTH_DOWN_MBPS = Math.max(1, Number(process.env.CAMOUFOX_BANDWIDTH_DOWN_MBPS) || 12);
+const DEFAULT_BANDWIDTH_HIGH_WATERMARK = (() => {
+    const raw = Number(process.env.CAMOUFOX_BANDWIDTH_HIGH_WATERMARK);
+    if (Number.isFinite(raw) && raw > 0) {
+        const frac = raw > 1 ? raw / 100 : raw;
+        return Math.min(0.95, Math.max(0.4, frac));
+    }
+    return 0.80;
+})();
+const DEFAULT_BANDWIDTH_CRITICAL_WATERMARK = (() => {
+    const raw = Number(process.env.CAMOUFOX_BANDWIDTH_CRITICAL_WATERMARK);
+    if (Number.isFinite(raw) && raw > 0) {
+        const frac = raw > 1 ? raw / 100 : raw;
+        return Math.min(0.99, Math.max(DEFAULT_BANDWIDTH_HIGH_WATERMARK + 0.05, frac));
+    }
+    return Math.min(0.98, Math.max(0.92, DEFAULT_BANDWIDTH_HIGH_WATERMARK + 0.12));
+})();
 const WATERMARK_WINDOW_MS = 3_000;
 const NIC_SAMPLE_MIN_INTERVAL_MS = 500;
 const VIRTUAL_NIC_PREFIXES = ['lo', 'docker', 'veth', 'br-', 'virbr', 'tailscale', 'wg', 'tun', 'tap', 'cni', 'flannel', 'kube'];
@@ -202,10 +218,20 @@ export function computeBandwidthWatermarkPolicy({
     activeDownloads = 0,
     activeStreams = 0,
     maxConcurrentUploads = 2,
-    ewmaUploadMs = 0
+    ewmaUploadMs = 0,
+    highWatermark = DEFAULT_BANDWIDTH_HIGH_WATERMARK,
+    criticalWatermark = DEFAULT_BANDWIDTH_CRITICAL_WATERMARK
 } = {}) {
     const safeUpMbps = Math.max(1, Number(upMbps) || 12);
     const safeDownMbps = Math.max(1, Number(downMbps) || 12);
+    const rawHigh = Number(highWatermark);
+    const highWm = Number.isFinite(rawHigh) && rawHigh > 0
+        ? Math.min(0.95, Math.max(0.4, rawHigh > 1 ? rawHigh / 100 : rawHigh))
+        : 0.80;
+    const rawCrit = Number(criticalWatermark);
+    const critWm = Number.isFinite(rawCrit) && rawCrit > 0
+        ? Math.min(0.99, Math.max(highWm + 0.05, rawCrit > 1 ? rawCrit / 100 : rawCrit))
+        : Math.min(0.98, Math.max(0.92, highWm + 0.12));
     const upCapBps = Math.round((safeUpMbps * 1_000_000) / 8);
     const downCapBps = Math.round((safeDownMbps * 1_000_000) / 8);
     const curTx = Math.max(0, Number(txBps) || 0);
@@ -221,10 +247,10 @@ export function computeBandwidthWatermarkPolicy({
     const avgMs = Math.max(0, Number(ewmaUploadMs) || 0);
 
     let level = 'idle';
-    if (watermark >= 0.85 || uploads >= maxUploads + 1) {
+    if (watermark >= critWm || uploads >= maxUploads + 1) {
         level = 'critical';
     } else if (
-        watermark >= 0.65 ||
+        watermark >= highWm ||
         uploads >= maxUploads ||
         downloads >= 3 ||
         streams >= 2 ||
@@ -245,12 +271,12 @@ export function computeBandwidthWatermarkPolicy({
     // while still respecting combined congestion when overall level is high/critical.
     const upRatio = level === 'critical'
         ? 0.12
-        : (rxWatermark >= 0.65 || level === 'high'
+        : (rxWatermark >= highWm || level === 'high'
             ? 0.22
             : (rxWatermark >= 0.35 || level === 'moderate' ? 0.42 : 0.65));
     const downRatio = level === 'critical'
         ? 0.20
-        : (txWatermark >= 0.65 || level === 'high'
+        : (txWatermark >= highWm || level === 'high'
             ? 0.35
             : (txWatermark >= 0.35 || level === 'moderate' ? 0.55 : 0.75));
 
@@ -286,6 +312,8 @@ export function computeBandwidthWatermarkPolicy({
         txWatermarkPct: Math.round(txWatermark * 1000) / 10,
         rxWatermarkPct: Math.round(rxWatermark * 1000) / 10,
         watermarkPct: Math.round(watermark * 1000) / 10,
+        highWatermarkPct: Math.round(highWm * 1000) / 10,
+        criticalWatermarkPct: Math.round(critWm * 1000) / 10,
         recommendedUploadBps,
         recommendedDownloadBps,
         recommendedDelayMs
@@ -824,6 +852,8 @@ export function createCloudGateway({
     telemetryDuplexOptions = null,
     bandwidthUpMbps = DEFAULT_BANDWIDTH_UP_MBPS,
     bandwidthDownMbps = DEFAULT_BANDWIDTH_DOWN_MBPS,
+    bandwidthHighWatermark = DEFAULT_BANDWIDTH_HIGH_WATERMARK,
+    bandwidthCriticalWatermark = DEFAULT_BANDWIDTH_CRITICAL_WATERMARK,
     enableHostNicMeter = true
 } = {}) {
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
@@ -1073,7 +1103,9 @@ export function createCloudGateway({
             activeDownloads: totalDownloads,
             activeStreams: activeStreamsCount,
             maxConcurrentUploads: maxConcurrentSyncUploads,
-            ewmaUploadMs
+            ewmaUploadMs,
+            highWatermark: bandwidthHighWatermark,
+            criticalWatermark: bandwidthCriticalWatermark
         });
         return {
             ok: true,
@@ -1099,6 +1131,8 @@ export function createCloudGateway({
                 txWatermarkPct: policy.txWatermarkPct,
                 rxWatermarkPct: policy.rxWatermarkPct,
                 watermarkPct: policy.watermarkPct,
+                highWatermarkPct: policy.highWatermarkPct,
+                criticalWatermarkPct: policy.criticalWatermarkPct,
                 source: nic.active ? 'nic+gateway' : 'gateway'
             },
             timestamp: new Date(now).toISOString()
@@ -2918,7 +2952,7 @@ export function createCloudGateway({
             const preLoad = getSyncLoadSnapshot();
             if (
                 syncPriority === 'background' &&
-                (activeSyncUploads >= maxConcurrentSyncUploads || preLoad.level === 'critical' || preLoad.bandwidth.rxWatermarkPct >= 80)
+                (activeSyncUploads >= maxConcurrentSyncUploads || preLoad.level === 'critical' || preLoad.bandwidth.rxWatermarkPct >= preLoad.bandwidth.highWatermarkPct)
             ) {
                 const retryMs = preLoad.recommendedDelayMs || 5000;
                 res.setHeader('Retry-After', String(Math.max(3, Math.ceil(retryMs / 1000))));

@@ -258,6 +258,14 @@ export function App() {
         }
         setDismissedServer(prefs.server_update_dismissed);
       }
+      if (prefs.workspace_mode === "user" || prefs.workspace_mode === "admin") {
+        try {
+          localStorage.setItem("camoufox.workspaceMode", prefs.workspace_mode);
+        } catch {
+          // ignore
+        }
+        setWorkspaceMode(prefs.workspace_mode);
+      }
     }).catch(() => {});
     return () => {
       cancelled = true;
@@ -458,8 +466,28 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
+  const [workspaceMode, setWorkspaceMode] = useState<"admin" | "user">(() => {
+    try {
+      const saved = localStorage.getItem("camoufox.workspaceMode");
+      if (saved === "user" || saved === "admin") return saved;
+    } catch {
+      // ignore
+    }
+    return "admin";
+  });
+  const switchWorkspaceMode = useCallback((next: "admin" | "user") => {
+    setWorkspaceMode(next);
+    try {
+      localStorage.setItem("camoufox.workspaceMode", next);
+    } catch {
+      // ignore
+    }
+    void api.setUiPrefs({ workspace_mode: next }).catch(() => {});
+  }, []);
+
   const local = shell?.mode === "local";
   const isClientEdition = shell?.edition === "client";
+  const inUserWorkspace = isClientEdition || workspaceMode === "user";
   // Where a NEW profile is made: the open project's world, else the shell's.
   // With no project open on a connected shell the dialogs ask instead.
   const newOrigin: "local" | "team" =
@@ -469,7 +497,7 @@ export function App() {
   const importsHere = local || !active || active.origin === "local";
   // Local mode has nobody to sign in as. Team mode does, and until it happens
   // there is nothing to show.
-  const ready = shell !== null && !isClientEdition && (local || shell.signed_in);
+  const ready = shell !== null && !inUserWorkspace && (local || shell.signed_in);
 
   const load = useCallback(async () => {
     setError(null);
@@ -1033,13 +1061,18 @@ export function App() {
   // Read once per render rather than reached for in three places in the JSX.
   const dl = shell?.core_download ?? null;
 
-  // Sub-account Cloud-Only edition: render ONLY the knock + cloud console entry.
-  // Zero local profiles, zero local proxies/extensions/settings/API keys.
-  if (isClientEdition) {
+  // User / Sub-account mode: render clean full-screen knock + cloud console with local engine & async sync.
+  // In the unified installer (!isClientEdition), users/admins can freely toggle back to Admin Studio.
+  if (inUserWorkspace) {
     return (
       <div style={{ minHeight: "100vh", background: "var(--bg)", color: "var(--text)" }}>
         <Suspense fallback={null}>
-          <CloudConsoleView isZh={isZh} fullScreen />
+          <CloudConsoleView
+            isZh={isZh}
+            fullScreen
+            workspaceMode="user"
+            onSwitchWorkspaceMode={isClientEdition ? undefined : switchWorkspaceMode}
+          />
         </Suspense>
       </div>
     );
@@ -1277,6 +1310,51 @@ export function App() {
           {view === "sharedWithMe" && (
             <span className="muted">{t("app.profileCount", { n: shared.length })}</span>
           )}
+          <div
+            role="group"
+            aria-label={isZh ? "切换管理端与用户端" : "Switch Admin / User Mode"}
+            style={{
+              marginLeft: "auto",
+              display: "inline-flex",
+              alignItems: "center",
+              padding: 2,
+              borderRadius: 8,
+              background: "rgba(255,255,255,0.06)",
+              border: "1px solid var(--line)",
+              gap: 2,
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => switchWorkspaceMode("admin")}
+              style={{
+                fontSize: 12,
+                padding: "4px 10px",
+                borderRadius: 6,
+                border: "none",
+                background: "rgba(59,130,246,0.28)",
+                color: "#93c5fd",
+                fontWeight: 600,
+              }}
+            >
+              {isZh ? "🛠 管理端" : "Admin"}
+            </button>
+            <button
+              type="button"
+              onClick={() => switchWorkspaceMode("user")}
+              style={{
+                fontSize: 12,
+                padding: "4px 10px",
+                borderRadius: 6,
+                border: "none",
+                background: "transparent",
+                color: "var(--muted)",
+                fontWeight: 400,
+              }}
+            >
+              {isZh ? "👤 用户端" : "User"}
+            </button>
+          </div>
         </header>
 
         {view === "profiles" && (

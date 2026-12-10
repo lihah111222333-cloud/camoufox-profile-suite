@@ -985,9 +985,17 @@ test('v1.1.18 non-blocking reopen, server load-aware async upload, cross-device 
         adminMgr.dispose();
         mgr.dispose();
 
-        // 5. Verify Cloud Console HTML gates `launch-profile` & `pull-local-profile` strictly behind `canShowCloudLaunch` (admin only)
+        // 5. Verify Cloud Console HTML gates `pull-local-profile` strictly to admins,
+        //    and hides `launch-profile` from non-admins ONLY when local runner is ready
+        //    (non-admins on cloud-only clients or web browsers must still get the cloud launch button).
         const html = fs.readFileSync(path.resolve('ops/cloud-server/public/index.html'), 'utf8');
-        assert.ok(html.includes('const canShowCloudLaunch = Boolean(state.isAdmin);'));
+        assert.ok(html.includes('const canShowAdminLocalPull = Boolean(state.isAdmin);'));
+        assert.ok(
+            html.includes(
+                'const canShowCloudLaunch = Boolean(state.isAdmin) || !localReady || Boolean(cs?.active && cs.user_id === state.me?.id);'
+            )
+        );
+        assert.ok(html.includes('canShowAdminLocalPull && localReady && !isRunningLocallyHere'));
         assert.ok(html.includes('canShowCloudLaunch && canLaunch && !isRunningLocallyHere'));
         assert.ok(html.includes('data-action="pull-local-profile"'));
     } finally {
@@ -1008,14 +1016,22 @@ test('v1.1.19 12Mbps watermark bandwidth policy & real byte-level pacing on serv
     assert.equal(pMod.level, 'moderate');
     assert.equal(pMod.busy, false);
     assert.equal(pMod.recommendedUploadBps, 630_000);
+    assert.equal(pMod.highWatermarkPct, 80);
 
-    const pHigh = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 1_080_000, txBps: 100_000 });
+    // 72% watermark stays moderate (non-busy) under the 80% high watermark threshold
+    const pUnderHigh = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 1_080_000, txBps: 100_000 });
+    assert.equal(pUnderHigh.level, 'moderate');
+    assert.equal(pUnderHigh.busy, false);
+
+    // 82% watermark triggers high (busy)
+    const pHigh = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 1_230_000, txBps: 100_000 });
     assert.equal(pHigh.level, 'high');
     assert.equal(pHigh.busy, true);
     assert.equal(pHigh.recommendedUploadBps, 330_000);
     assert.ok(pHigh.recommendedDelayMs >= 4500);
 
-    const pCrit = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 1_350_000, txBps: 1_350_000, activeUploads: 2 });
+    // 94% watermark triggers critical (busy)
+    const pCrit = computeBandwidthWatermarkPolicy({ upMbps: 12, downMbps: 12, rxBps: 1_410_000, txBps: 1_410_000, activeUploads: 2 });
     assert.equal(pCrit.level, 'critical');
     assert.equal(pCrit.busy, true);
     assert.ok(pCrit.recommendedUploadBps <= 180_000);
@@ -1033,6 +1049,7 @@ test('v1.1.19 12Mbps watermark bandwidth policy & real byte-level pacing on serv
         assert.equal(loadRes.status, 200);
         assert.equal(loadRes.json?.bandwidth?.upMbps, 12);
         assert.equal(loadRes.json?.bandwidth?.downMbps, 12);
+        assert.equal(loadRes.json?.bandwidth?.highWatermarkPct, 80);
         assert.ok(loadRes.json?.recommendedUploadBps > 0);
         assert.ok(loadRes.json?.recommendedDownloadBps > 0);
 

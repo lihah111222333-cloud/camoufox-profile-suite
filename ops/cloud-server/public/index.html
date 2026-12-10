@@ -936,7 +936,8 @@
           inFlight: [],
           pendingQueue: [],
           manualSyncableIds: [],
-          recentSyncs: []
+          recentSyncs: [],
+          proxyAlerts: {}
         },
         tab: 'profiles'
       };
@@ -950,6 +951,7 @@
       let localSyncGen = 0;
       let retryAllPendingInFlight = false;
       let lastSeenSyncAt = '';
+      const lastSeenProxyAlertAt = new Map();
       let alertTimer = null;
       let profilePollTimer = null;
       let profilesRefreshInFlight = false;
@@ -999,7 +1001,7 @@
         return hasAnyPerm(['edit_proxy', 'create_profile']);
       }
 
-      function showAlert(msg) {
+      function showAlert(msg, opts = {}) {
         const el = document.getElementById('globalAlert');
         if (alertTimer) {
           clearTimeout(alertTimer);
@@ -1010,12 +1012,16 @@
           el.textContent = '';
           return;
         }
-        el.textContent = String(msg);
+        const text = String(msg);
+        el.textContent = text;
         el.classList.remove('hidden');
+        const duration = Number(opts?.durationMs) > 0
+          ? Number(opts.durationMs)
+          : (text.length > 36 ? 15000 : 7000);
         alertTimer = setTimeout(() => {
           el.classList.add('hidden');
           alertTimer = null;
-        }, 6000);
+        }, duration);
       }
 
       async function copyTextToClipboard(text) {
@@ -2458,6 +2464,7 @@
             activeLocalSession ||
             (state.localSync?.runningLocalIds || []).includes(p.id)
           );
+          const proxyAlert = (state.localSync?.proxyAlerts && state.localSync.proxyAlerts[p.id]) || null;
           const pendingItem = (state.localSync?.pendingQueue || []).find((q) => q && q.profileId === p.id) || null;
           const isManualSyncable = (state.localSync?.manualSyncableIds || []).includes(p.id);
           const lastPush = (state.localSync?.recentSyncs || []).find((r) => r && r.profileId === p.id && r.direction === 'push') || null;
@@ -2472,10 +2479,14 @@
           } else if (isLocalPushing) {
             statusHtml = `<span class="pill warn">⬆ 后台异步上传中…</span><div class="muted" style="font-size:11px;margin-top:2px;">不阻塞操作，可直接二次打开</div>`;
           } else if (isRunningLocallyHere) {
-            const leaseWarn = activeLocalSession?.leaseLost
-              ? `<div class="muted" style="font-size:11px;margin-top:2px;color:#fca5a5;">⚠ 云端占用已失效（${esc(activeLocalSession.leaseLostReason || '请核对登录或重新同步')}）</div>`
-              : `<div class="muted" style="font-size:11px;margin-top:2px;">${state.localSync?.autoSyncOnClose !== false ? '关闭后后台异步压缩同步（不阻塞二次打开）' : '已关闭自动同步（关闭后可手动同步）'}</div>`;
-            statusHtml = `<span class="pill ok">⚡ 本地运行中</span>${leaseWarn}`;
+            if (proxyAlert) {
+              statusHtml = `<span class="pill danger" title="${esc(proxyAlert.rawError || proxyAlert.humanMessage || '')}">⚠ ${esc(proxyAlert.shortLabel || '代理异常')}</span><div class="muted" style="font-size:11px;margin-top:2px;color:#fca5a5;">${esc(proxyAlert.humanMessage || '代理连接异常，网页无法访问')}</div>`;
+            } else {
+              const leaseWarn = activeLocalSession?.leaseLost
+                ? `<div class="muted" style="font-size:11px;margin-top:2px;color:#fca5a5;">⚠ 云端占用已失效（${esc(activeLocalSession.leaseLostReason || '请核对登录或重新同步')}）</div>`
+                : `<div class="muted" style="font-size:11px;margin-top:2px;">${state.localSync?.autoSyncOnClose !== false ? '关闭后后台异步压缩同步（不阻塞二次打开）' : '已关闭自动同步（关闭后可手动同步）'}</div>`;
+              statusHtml = `<span class="pill ok">⚡ 本地运行中</span>${leaseWarn}`;
+            }
           } else if (pendingItem) {
             const isDeferred = Boolean(pendingItem.deferred || pendingItem.serverBusy);
             const pillCls = isDeferred ? 'warn' : 'danger';
@@ -2498,7 +2509,8 @@
             ? `<span class="mono">${esc(p.proxy.name || p.proxy.display)}</span><div class="muted" style="font-size:11px;">${esc(p.proxy.country || '')} ${esc(p.proxy.last_ip || '')}</div>`
             : `<span class="pill danger">未绑定代理（禁止启动）</span>`;
           const canLaunch = perms.has('launch') && Boolean(p.proxy_id);
-          const canShowCloudLaunch = Boolean(state.isAdmin);
+          const canShowAdminLocalPull = Boolean(state.isAdmin);
+          const canShowCloudLaunch = Boolean(state.isAdmin) || !localReady || Boolean(cs?.active && cs.user_id === state.me?.id);
           const canStop = cs?.active && (state.isAdmin || cs.user_id === state.me?.id);
           const canReleaseLease = ls?.active && !isRunningLocallyHere && (state.isAdmin || ls.user_id === state.me?.id);
           const launchLabel = isLaunching ? '启动中...' : (cs?.active ? '接入画面' : (localReady ? '☁️ 云端打开' : '打开云端浏览器'));
@@ -2518,7 +2530,7 @@
               ${localReady && isRunningLocallyHere ? `<button type="button" class="danger sm" data-action="stop-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>关闭并同步</button>` : ''}
               ${localReady && pendingItem && !isRunningLocallyHere && !isLocalPushing ? `<button type="button" class="sm" data-action="sync-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>⬆ 立即同步</button>` : ''}
               ${localReady && !pendingItem && isManualSyncable && !isRunningLocallyHere ? `<button type="button" class="primary sm" data-action="sync-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>⬆ 同步到云端</button>` : ''}
-              ${canShowCloudLaunch && localReady && !isRunningLocallyHere ? `<button type="button" class="sm" data-action="pull-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLocalLaunchBlocked ? 'disabled' : ''}>⬇ 同步到本地</button>` : ''}
+              ${canShowAdminLocalPull && localReady && !isRunningLocallyHere ? `<button type="button" class="sm" data-action="pull-local-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isLocalLaunchBlocked ? 'disabled' : ''}>⬇ 同步到本地</button>` : ''}
               ${canShowCloudLaunch && canLaunch && !isRunningLocallyHere ? `<button type="button" class="${localReady ? 'sm' : 'primary sm'}" data-action="launch-profile" data-id="${esc(p.id)}" data-name="${esc(p.name)}" ${isProfileBusy ? 'disabled' : ''}>${esc(launchLabel)}</button>` : ''}
               ${canStop ? `<button type="button" class="danger sm" data-action="stop-profile" data-id="${esc(p.id)}">关闭云端</button>` : ''}
               ${canReleaseLease ? `<button type="button" class="sm" data-action="release-local-lease" data-id="${esc(p.id)}" ${leaseReleaseInFlight.has(p.id) ? 'disabled' : ''}>释放占用</button>` : ''}
@@ -2642,7 +2654,11 @@
         const ls = state.localSync;
         if (!ls?.localRunnerReady) {
           bar.classList.add('hidden');
-          if (sub) sub.textContent = '浏览器运行在服务器（如需零延迟本地运行 + 用完自动压缩同步，请使用本地版用户端 App）。';
+          if (sub) {
+            sub.textContent = ls?.reason === 'cloud_only_runtime'
+              ? '当前客户端为旧版纯云端内核（不支持「⚡ 本地打开」），请点击顶部「检查更新」升级至完整本地客户端，或重装最新版 DMG 后即可零延迟本地打开并后台异步同步。'
+              : '浏览器运行在服务器（如需零延迟本地运行 + 用完自动压缩同步，请使用本地版用户端 App）。';
+          }
           return;
         }
         bar.classList.remove('hidden');
@@ -2652,9 +2668,15 @@
         const activeCount = (ls.activeSessions || []).length;
         const inFlight = ls.inFlight || [];
         const pending = ls.pendingQueue || [];
+        const activeProxyAlerts = Object.values(ls.proxyAlerts || {});
         const latestPush = (ls.recentSyncs || []).find((r) => r && r.direction === 'push');
 
-        if (inFlight.length > 0) {
+        if (activeProxyAlerts.length > 0) {
+          const firstAlert = activeProxyAlerts[0];
+          badge.className = 'pill danger';
+          badge.textContent = `⚠ ${firstAlert.shortLabel || '代理异常'}`;
+          summary.textContent = `「${firstAlert.profileName || firstAlert.profileId}」${firstAlert.humanMessage || '代理连接异常，请核对代理账密或更换代理。'}`;
+        } else if (inFlight.length > 0) {
           const first = inFlight[0];
           const limitKb = first.maxUploadBps > 0 ? ` · 水位限速 ${Math.round(first.maxUploadBps / 1024)} KB/s` : '';
           badge.className = 'pill warn';
@@ -2725,6 +2747,7 @@
           state.localSync = {
             supported: Boolean(res?.supported),
             localRunnerReady: Boolean(res?.localRunnerReady),
+            reason: res?.reason || null,
             autoSyncOnClose: res?.autoSyncOnClose !== false,
             serverLoad: res?.serverLoad || null,
             activeSessions: Array.isArray(res?.activeSessions) ? res.activeSessions : [],
@@ -2732,10 +2755,21 @@
             inFlight: Array.isArray(res?.inFlight) ? res.inFlight : [],
             pendingQueue: Array.isArray(res?.pendingQueue) ? res.pendingQueue : [],
             manualSyncableIds: Array.isArray(res?.manualSyncableIds) ? res.manualSyncableIds : [],
-            recentSyncs: Array.isArray(res?.recentSyncs) ? res.recentSyncs : []
+            recentSyncs: Array.isArray(res?.recentSyncs) ? res.recentSyncs : [],
+            proxyAlerts: (res?.proxyAlerts && typeof res.proxyAlerts === 'object') ? res.proxyAlerts : {}
           };
           renderLocalSyncBar();
           renderProfiles();
+
+          for (const [pid, pa] of Object.entries(state.localSync.proxyAlerts)) {
+            if (pa && pa.at && lastSeenProxyAlertAt.get(pid) !== pa.at) {
+              lastSeenProxyAlertAt.set(pid, pa.at);
+              showAlert(`⚠ 环境「${pa.profileName || pid}」${pa.humanMessage || pa.shortLabel || '代理异常'}`);
+            }
+          }
+          for (const pid of [...lastSeenProxyAlertAt.keys()]) {
+            if (!state.localSync.proxyAlerts[pid]) lastSeenProxyAlertAt.delete(pid);
+          }
 
           const newest = state.localSync.recentSyncs[0];
           const isNewPushDone = Boolean(
