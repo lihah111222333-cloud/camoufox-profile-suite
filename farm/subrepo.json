@@ -3,7 +3,7 @@
   "role": "sub",
   "name": "注册业务子仓 (Registration Farm)",
   "boundMainRepo": "..",
-  "boundMainVersion": "1.0.60",
+  "boundMainVersion": "1.0.61",
   "agentWorkspaceBoundary": "farm/",
   "owns": [
     "farm/bin/",
