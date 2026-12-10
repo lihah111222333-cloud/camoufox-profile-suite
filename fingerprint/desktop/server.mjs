@@ -8157,6 +8157,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
         // Generate local startup dashboard (`start.html`) with live 18-vector runtime & hardware coherence self-audit as Tab 1
         const effectiveHardwarePresetForAudit = geoLocale.effectiveGpuPreset || preset;
+        const willInjectVirtualCamera = Boolean(
+            browser.kind === 'camoufox'
+            && options.preferNativeOpen !== true
+            && cameraInject
+            && isPackageEntryResolvable('playwright-core', import.meta)
+            && cameraInject.resolveCameraOptions(undefined, profile?.name || profile?.id)
+        );
         const startPagePath = writeProfileStartPage(runtimeRoot, {
             profile,
             preset,
@@ -8169,8 +8176,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 browserKind: browser.kind,
                 uaMajor: browser.majorVersion || null,
                 os: preset.os,
+                cloudMode: Boolean(effectiveCloudMode),
                 country: geoLocale.country || null,
                 expectedPublicIp: isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null,
+                ipv4OnlyProxy: launchBundle.firefoxUserPrefs?.['network.dns.disableIPv6'] === true,
+                forbidWebSerial: launchBundle.firefoxUserPrefs?.['dom.webserial.enabled'] === false,
                 cores: geoLocale.effectiveCores,
                 gpuVendor: launchBundle.effectiveWebglVendor || geoLocale.effectiveGpuVendor,
                 gpuRenderer: launchBundle.effectiveWebglRenderer || geoLocale.effectiveGpuRenderer,
@@ -8183,6 +8193,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 canvasNoiseActive: Boolean(launchBundle.canvasNoiseActive),
                 webcamLabel: launchBundle.spoofedMediaSummary?.webcamLabel || null,
                 micLabel: launchBundle.spoofedMediaSummary?.micLabel || null,
+                ...(launchBundle.spoofedMediaSummary
+                    ? {
+                        expectWebcam: Boolean(launchBundle.spoofedMediaSummary.webcamLabel),
+                        expectMic: Boolean(launchBundle.spoofedMediaSummary.micLabel)
+                    }
+                    : {}),
+                cameraInjected: willInjectVirtualCamera,
                 fakeMediaStreams: Boolean(launchBundle.spoofedMediaSummary?.fakeMediaStreams),
                 audioOutputLatency: launchBundle.spoofedMediaSummary?.audioOutputLatency ?? null,
                 deviceModel: preset.deviceModel || null,
