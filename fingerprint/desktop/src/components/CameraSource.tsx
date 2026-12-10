@@ -364,37 +364,67 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     }
 
     // ---- 所见即所得预览：iframe + 后端生成的同一段注入脚本 ----
+    // 只为每个 profile 初始化一次；退出/切换时停掉轨道，避免 setInterval 叠加把面板拖死
+    const previewInitRef = useRef<string | null>(null);
+
     useEffect(() => {
         const iframe = frameRef.current;
-        if (!live || !iframe) return undefined;
+
+        const teardown = () => {
+            try {
+                const doc = iframe?.contentDocument;
+                const video = doc?.querySelector("video") as HTMLVideoElement | null;
+                const stream = video?.srcObject as MediaStream | null;
+                stream?.getTracks().forEach((track) => track.stop());
+                if (video) video.srcObject = null;
+            } catch {
+                /* iframe 可能已销毁 */
+            }
+            previewInitRef.current = null;
+        };
+
+        if (!live || !iframe) {
+            teardown();
+            return undefined;
+        }
+        if (previewInitRef.current === profile) return undefined;   // 已经初始化过
+        previewInitRef.current = profile;
+
         let cancelled = false;
         (async () => {
             try {
                 const res = await fetch(`/api/camera/init-script?profile=${encodeURIComponent(profile)}`,
                     { cache: "no-store" });
-                if (!res.ok) return;
+                if (!res.ok || cancelled) return;
                 const script = await res.text();
-                if (cancelled) return;
                 const win = iframe.contentWindow as any;
                 const doc = iframe.contentDocument;
-                if (!win || !doc) return;
+                if (!win || !doc || cancelled) return;
                 doc.open();
-                doc.write('<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:#000}video{width:100%;height:100%;object-fit:cover}</style>');
+                doc.write('<!doctype html><meta charset="utf-8">'
+                    + '<style>html,body{margin:0;background:#000;overflow:hidden}'
+                    + 'video{width:100%;height:100%;object-fit:cover}</style>');
                 doc.close();
                 win.eval(script);
                 const stream = await win.navigator.mediaDevices.getUserMedia({ video: true });
+                if (cancelled) {
+                    stream.getTracks().forEach((t: MediaStreamTrack) => t.stop());
+                    return;
+                }
                 const video = doc.createElement("video");
                 video.autoplay = true;
                 video.muted = true;
-                video.playsInline = true;
+                (video as any).playsInline = true;
                 video.srcObject = stream;
                 doc.body.appendChild(video);
             } catch {
-                /* 预览失败不影响保存 */
+                previewInitRef.current = null;   // 失败允许下次重试
             }
         })();
-        return () => { cancelled = true; };
-    }, [live, profile, saved]);
+
+        return () => { cancelled = true; teardown(); };
+    }, [live, profile]);
+
 
     // ---- 写入 ----
     async function post(payload: unknown, okText: string) {

@@ -17225,11 +17225,17 @@ const server = http.createServer(async (req, res) => {
             return;
         }
         const wanted = reqUrl.searchParams.get('profile') || '';
-        const cfg = cameraInject.resolveCameraOptions(undefined, wanted);
+        let cfg = cameraInject.resolveCameraOptions(undefined, wanted);
         if (!cfg) {
             sendJson(res, 404, { ok: false, message: '该环境还没配摄像头' });
             return;
         }
+        // 预览用降载参数：面板里 30fps/720p 拉流会把 UI 主线程拖死
+        const fpsOverride = Number(reqUrl.searchParams.get('fps') || 0);
+        const wOverride = Number(reqUrl.searchParams.get('w') || 0);
+        const hOverride = Number(reqUrl.searchParams.get('h') || 0);
+        if (fpsOverride > 0) cfg = { ...cfg, fps: Math.min(30, fpsOverride) };
+        if (wOverride > 0 && hOverride > 0) cfg = { ...cfg, width: wOverride, height: hOverride };
         const source = cameraInject.buildInitSource(cfg);
         res.writeHead(200, {
             'Content-Type': 'text/javascript; charset=utf-8',
