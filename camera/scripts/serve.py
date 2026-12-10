@@ -400,12 +400,18 @@ def main() -> None:
     os.makedirs(ARGS.workdir, exist_ok=True)
 
     gdir = ARGS.gestures
+    if gdir and not os.path.isdir(gdir):
+        alt = os.path.join(os.path.dirname(gdir), "gestures_3d")
+        if os.path.isdir(alt):
+            gdir = alt
+            print(f"[i] 回退到 {alt}", flush=True)
     if gdir and os.path.isdir(gdir):
         for name in sorted(os.listdir(gdir)):
             d = os.path.join(gdir, name)
             if not os.path.isdir(d):
                 continue
-            files = sorted(os.path.join(d, f) for f in os.listdir(d) if f.endswith(".jpg"))
+            files = sorted(os.path.join(d, f) for f in os.listdir(d)
+                           if f.lower().endswith((".jpg", ".jpeg", ".png")))
             if files:
                 STATE["gestures"][name] = {"files": files}
         if STATE["gestures"]:

@@ -148,3 +148,34 @@ pool.camera.check=http; check_uri=/health; check_expect=200; inter_ms=2000; fall
 printf 'show pools\n' | nc -U /run/netd-lb.sock
 printf 'plugin ctl router pool_stats_json camera\n' | nc -U /run/netd-lb.sock
 ```
+
+## 动作片段：3D 几何版（2026-12-11）
+
+`/gesture?action=left|right|up|down|nod|turn|mouth` 播放的是**几何正确**的帧序列，
+由 `camera/scripts/face3d/` 生成（68 点 3D 关键点 + Delaunay 三角网 + 画家算法，无 pytorch）：
+
+```bash
+# 在节点上（05e6 产出，同步到 f9b3）
+python render_3d.py --source face.jpg --out ~/facecam/gestures_3d --actions left,right,up,down,turn
+python verify_parallax.py --dir ~/facecam/gestures_3d     # 相位相关实测角落位移 + 眼球质心
+```
+
+**为什么不用 LivePortrait 那条**：LivePortrait 负责"像在动"（表情/口型/微动），但对单图是平面 warp，
+**没有显式深度、没有遮挡次序**，转角大了会糊。3D 这条路给出真实的旋转 + 透视 + 深度排序，
+背景只做 0.05× 反向位移，所以视差是几何直接推出来的。
+
+实测（1280×720，头宽 376 px，D=2256，f=D）：
+
+| 动作 | 帧 | 峰值角度 | 鼻尖位移 | 角落位移 | 视差比 | 鼻梁遮盖 |
+|---|---|---|---|---|---|---|
+| left | 32 | yaw −16.96° | −47.90, +4.39 | 9.51 | 5.06 | 2162 px |
+| right | 32 | yaw +16.96° | +48.13, +4.21 | 9.51 | 5.08 | 2187 px |
+| turn | 36 | yaw +25.95° | +71.98, +5.57 | 14.58 | 4.95 | 2619 px |
+| up | 28 | pitch −12.96° | +8.40, −37.02 | 7.26 | 5.23 | 2335 px |
+| down | 28 | pitch +12.96° | +8.39, +36.98 | 7.26 | 5.22 | 2222 px |
+
+服务侧复核（中途抓帧，对比 idle）：脸区差分 31.15 / 角落差分 0.88 → **比值 35 倍**；
+left 与 up 两段互相差 6.0，确认不是同一段。
+
+已知残留：26° 的 `turn` 在右太阳穴有约 5 px 台阶（外眉 z=48 与下颌 z=225 跨度大，
+Delaunay 出跨区细长三角），17° 的 left/right 没有。
