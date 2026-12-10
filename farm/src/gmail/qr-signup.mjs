@@ -165,64 +165,44 @@ export async function fillSignupForm(page, { log = () => {}, firstName = 'John',
  * 这里按优先级：先点 Google 给的建议 → 没有建议就自己换一个新名 → 最多 3 轮。
  */
 export async function resolveUsernameIfTaken(page, { log = () => {} } = {}) {
+    // 2026-12-10 实测坑：用 JS setter 改 value 后 Google 的 React 受控输入会把它清空，
+    // 页面显示 "Enter a Gmail address"，点 Next 永远不前进。必须用 Playwright 的 fill()，
+    // 并在点击前回读 value 确认真的进了输入框。
+    const read = async () => await page.evaluate(() => {
+        const el = document.querySelector('input[name="username"], input[type="text"]');
+        return el ? String(el.value || '') : null;
+    }).catch(() => null);
+    const bodyText = async () => String(await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => ''));
+
     for (let round = 0; round < 3; round += 1) {
-        const text = String(await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => ''));
-        const taken = /username is taken|已被占用/i.test(text);
-        if (!taken) return { resolved: true, rounds: round };
-
-        // 1) 优先采用 Google 给的建议（页面上是可点击的 "Available:xxx"）
-        const suggestion = /Available:\s*([A-Za-z0-9._-]{5,30})/.exec(text);
-        if (suggestion) {
-            const name = suggestion[1];
-            const clicked = await page.evaluate((n) => {
-                const nodes = Array.from(document.querySelectorAll('div,span,a,button'));
-                const hit = nodes.find((el) => (el.textContent || '').trim() === n);
-                if (hit) { hit.click(); return true; }
-                return false;
-            }, name).catch(() => false);
-            if (clicked) {
-                log('用户名被占用，采用 Google 建议: ' + name);
-                await page.waitForTimeout(800);
-                continue;
-            }
+        const text = await bodyText();
+        if (!/username is taken|already taken|已被占用/i.test(text)) {
+            // 也顺手兜住「输入框被清空」这种情况
+            const v = await read();
+            if (v && v.length >= 5) return { resolved: true, rounds: round, reason: 'no-collision' };
         }
-
-        // 2) 没有建议，自己换一个
         const fresh = 'u' + Math.random().toString(36).slice(2, 8) + Math.floor(Math.random() * 900 + 100);
-        const filled = await page.evaluate((n) => {
-            const inputs = Array.from(document.querySelectorAll('input'));
-            const el = inputs.find((i) => (i.name || '').toLowerCase().includes('user')) || inputs[0];
-            if (!el) return false;
-            el.focus();
-            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
-            setter.call(el, n);
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-            return true;
-        }, fresh).catch(() => false);
-        if (!filled) return { resolved: false, rounds: round, reason: 'no-input' };
-        log('用户名被占用，换成新名: ' + fresh);
-        await page.waitForTimeout(500);
+        const input = page.locator('input[name="username"], input[type="text"]').first();
+        if (!(await input.count().catch(() => 0))) return { resolved: false, rounds: round, reason: 'no-input' };
+        await input.click().catch(() => {});
+        await input.fill('').catch(() => {});
+        await input.type(fresh, { delay: 40 }).catch(async () => { await input.fill(fresh).catch(() => {}); });
+        const got = await read();
+        if (!got) { log('用户名输入没生效，重试'); await page.waitForTimeout(800); continue; }
+        log('用户名被占用，改为 ' + got);
+        await page.waitForTimeout(400);
         const next = page.locator('button:has-text("Next")').first();
         if (await next.count().catch(() => 0)) await next.click().catch(() => {});
-        await page.waitForTimeout(2500);
+        await page.waitForTimeout(3000);
+        const after = await bodyText();
+        if (!/username is taken|already taken|已被占用/i.test(after)) {
+            const v = await read();
+            if (v && v.length >= 5) return { resolved: true, rounds: round + 1, username: v };
+        }
     }
     return { resolved: false, rounds: 3 };
 }
 
-
-
-/**
- * assertFingerprintCoherent —— 出码前的指纹自洽硬闸。
- *
- * 背景（2026-12-10 实测）：camoufox 以 os=macos 启动时，device-presets 会给出
- * hardwareConcurrency=24/18/14，但 CPU/GPU 字符串是 Apple M1（最多 8 核），
- * 组合自相矛盾，camoufox 自己会打 LeakWarning。带这种不一致出码，
- * 连续多轮全部被 Google 要求补短信；改为 windows（自洽）后同一设备、
- * 同一扫码方式两轮都直接免短信通过。
- *
- * 所以：出码前先自检，不自洽就抛错，不要白白消耗一次性 token 与设备配额。
- */
 export async function assertFingerprintCoherent(page, { log = () => {} } = {}) {
     const probe = await page.evaluate(() => ({
         ua: navigator.userAgent || '',
