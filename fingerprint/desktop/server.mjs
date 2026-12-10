@@ -13544,7 +13544,12 @@ async function handleRpc(method, params = {}) {
                 for (const cacheKey of [...launchBundleCache.keys()]) {
                     try {
                         const parsedKey = JSON.parse(cacheKey);
-                        if (Array.isArray(parsedKey) && parsedKey[1] === safePurgedId) {
+                        const matchesPurgedProfile = Array.isArray(parsedKey) && (
+                            parsedKey[0] === 'v14'
+                                ? parsedKey[2] === safePurgedId
+                                : (parsedKey[1] === safePurgedId || parsedKey[2] === safePurgedId)
+                        );
+                        if (matchesPurgedProfile) {
                             launchBundleCache.delete(cacheKey);
                         }
                     } catch {

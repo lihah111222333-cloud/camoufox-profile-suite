@@ -96,9 +96,11 @@ export function forceClearLeaseDir(profileId, log = () => {}) {
     const path = require('node:path');
     const os = require('node:os');
     const dirs = [
+        process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~', profileId) : null,
+        process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~', profileId) : null,
         path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~', profileId),
         path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~', profileId),
-    ];
+    ].filter(Boolean);
     let any = false;
     for (const d of dirs) {
         if (!fs.existsSync(d)) continue;
@@ -107,6 +109,18 @@ export function forceClearLeaseDir(profileId, log = () => {}) {
         any = true;
     }
     return any;
+}
+
+function readTunnelsGroups() {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const fp = path.resolve(path.dirname(require('node:url').fileURLToPath(import.meta.url)), '..', 'state', 'tunnels.json');
+    try {
+        const j = JSON.parse(fs.readFileSync(fp, 'utf8'));
+        return j && typeof j.groups === 'object' && j.groups ? j.groups : {};
+    } catch {
+        return {};
+    }
 }
 
 /** 由出口分组名从 tunnels.json 取 proxy 串 */
@@ -411,7 +425,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
                 || /native browser exit is unconfirmed/i.test(msg);
             if (!recoverable) throw startErr;
             if (!clearStaleLease(profileId, log) && !forceClearLeaseDir(profileId, log)) throw startErr;
-            const retry = new CamoufoxProfile(profileId, profilesDir ? { ...options, profilesDir } : { ...options });
+            const retry = new CamoufoxProfile(profileId, startOpts);
             await retry.start();
             return { session: retry, profileId, identityId: identity ? identity.identityId : null, reused: true, recovered: true };
         }

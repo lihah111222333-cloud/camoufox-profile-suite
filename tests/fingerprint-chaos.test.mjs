@@ -73,7 +73,8 @@ const { validateHardwareModelSpec } = await import('../src/camoufox/hardware-mod
 const {
     CAMOUFOX_COHERENCE_CONSTANTS,
     collectBrowserFingerprint,
-    evaluatePlatformCoherence
+    evaluatePlatformCoherence,
+    evaluateWireToDomCoherence
 } = await import('../src/camoufox/coherence-auditor.js');
 
 const {
@@ -233,7 +234,7 @@ async function detectInstalledCamoufoxExecutable() {
 // ---------------------------------------------------------------------------
 // Chaos Suite 1: Cross-OS × Cross-Device × Cross-Host × Headless/Cloud Fuzzing
 // ---------------------------------------------------------------------------
-test(`Chaos Suite 1A (seed=${CHAOS_SEED}): 240-trial Cross-OS × Cross-Device × Cross-Host × Headless/Cloud matrix fuzzing`, async () => {
+test(`Chaos Suite 1A (seed=${CHAOS_SEED}): 540-trial Cross-OS × Cross-Device × Cross-Host × Headless/Cloud compound matrix fuzzing`, async () => {
     const rng = createRng(CHAOS_SEED ^ 0x11a5c301);
 
     const allPresets = [
@@ -262,6 +263,7 @@ test(`Chaos Suite 1A (seed=${CHAOS_SEED}): 240-trial Cross-OS × Cross-Device ×
     const screenMutations = [
         undefined,
         { width: 3840, height: 2160, devicePixelRatio: 2 },
+        { width: 2560, height: 1440, devicePixelRatio: 1.5 },
         { width: 1366, height: 768, devicePixelRatio: 1 },
         { width: 320, height: 240, devicePixelRatio: 1 },
         { width: 7680, height: 4320, devicePixelRatio: 5 },
@@ -279,9 +281,10 @@ test(`Chaos Suite 1A (seed=${CHAOS_SEED}): 240-trial Cross-OS × Cross-Device ×
         )
     );
 
-    const TOTAL_TRIALS = 240;
+    const TOTAL_TRIALS = 540;
     let passedTrials = 0;
     let failedClosedTrials = 0;
+    let compoundTrials = 0;
     const launchOptionsSample = [];
 
     for (let trial = 0; trial < TOTAL_TRIALS; trial++) {
@@ -290,45 +293,59 @@ test(`Chaos Suite 1A (seed=${CHAOS_SEED}): 240-trial Cross-OS × Cross-Device ×
         const host = hosts[trial % hosts.length];
         const headless = rng.bool(0.5);
         const cloudMode = rng.bool(0.35);
+        const country = SUPPORTED_COUNTRIES[trial % SUPPORTED_COUNTRIES.length];
+        const envSlice = buildEnvSlice({ country, profileId: `chaos-1a-${trial}` });
 
         const overrides = { presetCatalog: USABLE_DEVICE_PRESET_CATALOG };
 
+        // Force ~40% of trials after initial preset sweep to apply compound simultaneous overrides
+        const forceCompound = trial >= allPresets.length && trial % 5 < 2;
+
         // Randomly inject GPU overrides (same-OS valid, cross-OS, Snapdragon, Intel<->Apple Mac swap)
         const gpuRoll = rng.next();
-        if (gpuRoll < 0.14) {
-            const sameOsPool = USABLE_DEVICE_PRESET_CATALOG.filter(
-                (p) => p.os === preset.os && p.architecture === preset.architecture
-            );
-            if (sameOsPool.length > 0) overrides.gpu = rng.pick(sameOsPool);
-        } else if (gpuRoll < 0.22) {
-            // Adversarial cross-OS or unsupported GPU override
-            const crossPool = allPresets.filter((p) => p.os !== preset.os || p.supportedByCamoufox === false);
-            overrides.gpu = rng.pick(crossPool);
-        } else if (gpuRoll < 0.28 && preset.os === 'macos') {
-            // Adversarial Intel Mac <-> Apple Silicon swap
-            const oppositeArchPool = USABLE_DEVICE_PRESET_CATALOG.filter(
-                (p) => p.os === 'macos' && p.architecture !== preset.architecture
-            );
-            if (oppositeArchPool.length > 0) overrides.gpu = rng.pick(oppositeArchPool);
-        } else if (gpuRoll < 0.31) {
-            overrides.gpu = rng.pick([
-                'Qualcomm(R) Adreno(TM) X1-85 GPU',
-                'llvmpipe (LLVM 17.0.6, 256 bits)',
-                'ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11 vs_5_0 ps_5_0, D3D11)'
-            ]);
+        if (forceCompound || gpuRoll < 0.34) {
+            const subRoll = forceCompound ? rng.next() : gpuRoll / 0.34;
+            if (subRoll < 0.55) {
+                const sameOsPool = USABLE_DEVICE_PRESET_CATALOG.filter(
+                    (p) => p.os === preset.os && p.architecture === preset.architecture
+                );
+                if (sameOsPool.length > 0) overrides.gpu = rng.pick(sameOsPool);
+            } else if (subRoll < 0.76) {
+                const crossPool = allPresets.filter((p) => p.os !== preset.os || p.supportedByCamoufox === false);
+                overrides.gpu = rng.pick(crossPool);
+            } else if (subRoll < 0.90 && preset.os === 'macos') {
+                const oppositeArchPool = USABLE_DEVICE_PRESET_CATALOG.filter(
+                    (p) => p.os === 'macos' && p.architecture !== preset.architecture
+                );
+                if (oppositeArchPool.length > 0) overrides.gpu = rng.pick(oppositeArchPool);
+            } else {
+                overrides.gpu = rng.pick([
+                    'Qualcomm(R) Adreno(TM) X1-85 GPU',
+                    'llvmpipe (LLVM 17.0.6, 256 bits)',
+                    'ANGLE (NVIDIA, NVIDIA GeForce RTX 4090 Direct3D11 vs_5_0 ps_5_0, D3D11)'
+                ]);
+            }
         }
 
-        if (rng.bool(0.45)) {
-            overrides.cores = rng.pick(coreMutations);
+        if (forceCompound || rng.bool(0.45)) {
+            overrides.cores = rng.pick(forceCompound ? coreMutations.filter((c) => c !== undefined) : coreMutations);
         }
-        if (rng.bool(0.4)) {
-            overrides.screen = rng.pick(screenMutations);
+        if (forceCompound || rng.bool(0.4)) {
+            overrides.screen = rng.pick(forceCompound ? screenMutations.filter((s) => s !== undefined) : screenMutations);
         }
-        if (rng.bool(0.4)) {
+        if (forceCompound || rng.bool(0.4)) {
             overrides.canvas = rng.pick(canvasMutations);
         }
 
-        const tag = `[seed=${CHAOS_SEED} trial=${trial} preset=${preset.presetId} host=${host.hostPlatform}/${host.hostArch} headless=${headless} cloud=${cloudMode}]`;
+        const activeOverrideCount = [
+            overrides.gpu !== undefined,
+            overrides.cores !== undefined,
+            overrides.screen !== undefined,
+            overrides.canvas !== undefined
+        ].filter(Boolean).length;
+        if (activeOverrideCount >= 3) compoundTrials += 1;
+
+        const tag = `[seed=${CHAOS_SEED} trial=${trial} preset=${preset.presetId} host=${host.hostPlatform}/${host.hostArch} headless=${headless} cloud=${cloudMode} country=${country}]`;
 
         // Determine provably-impossible hardware combos that MUST fail closed
         const baseUnsupported = preset.supportedByCamoufox === false;
@@ -388,8 +405,8 @@ test(`Chaos Suite 1A (seed=${CHAOS_SEED}): 240-trial Cross-OS × Cross-Device ×
                 headless,
                 cloudMode,
                 ...(cloudMode ? { maxDisplayWidth: 1440, maxDisplayHeight: 900 } : {}),
-                locale: ['en-US', 'en'],
-                timezone: 'America/New_York'
+                locale: envSlice.languages,
+                timezone: envSlice.timezone
             })
         );
 
@@ -522,13 +539,14 @@ test(`Chaos Suite 1A (seed=${CHAOS_SEED}): 240-trial Cross-OS × Cross-Device ×
             );
         }
 
-        if (launchOptionsSample.length < 18 && trial % 11 === 0) {
-            launchOptionsSample.push({ spec, tag });
+        if (launchOptionsSample.length < 24 && trial % 17 === 0) {
+            launchOptionsSample.push({ spec, tag, country });
         }
     }
 
-    assert.ok(passedTrials >= 100, `Expected >=100 valid chaos trials, got ${passedTrials}`);
-    assert.ok(failedClosedTrials >= 25, `Expected >=25 fail-closed adversarial trials, got ${failedClosedTrials}`);
+    assert.ok(passedTrials >= 200, `Expected >=200 valid chaos trials out of ${TOTAL_TRIALS}, got ${passedTrials}`);
+    assert.ok(failedClosedTrials >= 60, `Expected >=60 fail-closed adversarial trials out of ${TOTAL_TRIALS}, got ${failedClosedTrials}`);
+    assert.ok(compoundTrials >= 150, `Expected >=150 compound (>=3 simultaneous overrides) trials, got ${compoundTrials}`);
 
     // End-to-end sample through real camoufox/dist/utils.js launchOptions()
     for (const { spec, tag } of launchOptionsSample) {
@@ -557,6 +575,8 @@ test(`Chaos Suite 1A (seed=${CHAOS_SEED}): 240-trial Cross-OS × Cross-Device ×
         const rawBlob = camouUtils.camouConfigBlob(built);
         assert.ok(rawBlob && typeof rawBlob === 'string', `${tag} Missing CAMOU_CONFIG blob`);
         const finalCfg = parsePyJson(rawBlob);
+        assert.ok(finalCfg['locale:language'], `${tag} Missing locale:language after launchOptions`);
+        assert.ok(finalCfg['locale:region'], `${tag} Missing locale:region after launchOptions`);
         const validation = validateFinalCamouConfig(finalCfg, spec.shortOs, {
             firefoxUserPrefs: built.firefoxUserPrefs || built.firefox_user_prefs || spec.firefox_user_prefs
         });
@@ -1429,128 +1449,561 @@ test(`Chaos Suite 3B (seed=${CHAOS_SEED}): Clean cross-OS edge fixtures produce 
     }
 });
 
+test(`Chaos Suite 3C (seed=${CHAOS_SEED}): Multi-fault (2-3 simultaneous) & 1px/subtle boundary auditor torture + Main-vs-Worker drift`, () => {
+    const rng = createRng(CHAOS_SEED ^ 0x6a9b2c1d);
+    const minRuntimeChrome = CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeightRange[0]; // 74px
+
+    // 1. Exact valid boundary fixtures MUST pass with 0 false positives
+    for (const [targetOs, presetId] of [
+        ['mac', 'mac-mbp14-m4-pro-14c-48g'],
+        ['win', 'win-surface-pro9-i7-16g-touch'],
+        ['lin', 'lin-framework13-r7-7840u-32g']
+    ]) {
+        const fx = makeCleanTelemetryFixture(targetOs, presetId, `valid-boundary-${targetOs}`);
+        fx.screen.outerWidth = fx.screen.availWidth;
+        fx.screen.outerHeight = fx.screen.availHeight;
+        fx.screen.innerWidth = fx.screen.outerWidth;
+        fx.screen.innerHeight = fx.screen.outerHeight - minRuntimeChrome; // exact 74px lower bound
+        const res = evaluatePlatformCoherence(fx, targetOs, { canvasNoise: false });
+        const failed = res.checks.filter((c) => !c.passed);
+        assert.equal(
+            failed.length,
+            0,
+            `Valid boundary fixture (${targetOs}, chrome=${minRuntimeChrome}px, outer===avail) produced false positive: ${JSON.stringify(failed)}`
+        );
+    }
+
+    // 2. Uncollapsed maxTouchPoints=10 must collapse to BFP baseline 5 on Windows touch & 0 on macOS
+    const surfaceProPreset = USABLE_DEVICE_PRESET_CATALOG.find((p) => p.presetId === 'win-surface-pro9-i7-16g-touch');
+    const macM4Preset = USABLE_DEVICE_PRESET_CATALOG.find((p) => p.presetId === 'mac-mbp14-m4-pro-14c-48g');
+    const collapsedWinSpec = buildCoherentLaunchSpec({
+        preset: surfaceProPreset,
+        overrides: { maxTouchPoints: 10 },
+        headless: true
+    });
+    assert.equal(collapsedWinSpec.config['navigator.maxTouchPoints'], 5, 'Uncollapsed maxTouchPoints=10 on Win touch must collapse to 5');
+    const collapsedMacSpec = buildCoherentLaunchSpec({
+        preset: macM4Preset,
+        overrides: { maxTouchPoints: 10 },
+        headless: true
+    });
+    assert.equal(collapsedMacSpec.config['navigator.maxTouchPoints'], 0, 'Touch points on macOS must always collapse to 0');
+
+    // 3. Individual subtle 1px / boundary / hardware / Main-vs-Worker fault assertions (0 false negatives)
+    // 3a. 1px outerWidth = availWidth + 1
+    for (const [targetOs, presetId] of [
+        ['mac', 'mac-mbp14-m4-pro-14c-48g'],
+        ['win', 'win-dell-xps16-9640-rtx4070-32g'],
+        ['lin', 'lin-framework13-r7-7840u-32g']
+    ]) {
+        const fx = makeCleanTelemetryFixture(targetOs, presetId, `sub-1px-w-${targetOs}`);
+        fx.screen.outerWidth = fx.screen.availWidth + 1;
+        const check = evaluatePlatformCoherence(fx, targetOs).checks.find((c) => c.name === 'screen-media-query-parity');
+        assert.equal(check?.passed, false, `1px outerWidth=availWidth+1 missed on ${targetOs}`);
+    }
+
+    // 3b. 1px chrome boundary: outerHeight - innerHeight = 73 (vs valid 74)
+    for (const [targetOs, presetId] of [
+        ['mac', 'mac-mbp14-m4-pro-14c-48g'],
+        ['win', 'win-dell-xps16-9640-rtx4070-32g'],
+        ['lin', 'lin-framework13-r7-7840u-32g']
+    ]) {
+        const fx = makeCleanTelemetryFixture(targetOs, presetId, `sub-chrome-73-${targetOs}`);
+        fx.screen.innerHeight = fx.screen.outerHeight - (minRuntimeChrome - 1); // 73px
+        const check = evaluatePlatformCoherence(fx, targetOs).checks.find((c) => c.name === 'screen-media-query-parity');
+        assert.equal(check?.passed, false, `chrome=${minRuntimeChrome - 1}px boundary missed on ${targetOs}`);
+    }
+
+    // 3c. Fractional DPR mismatch (1.5 vs 1.25 CSS matchMedia mismatch on Win/Lin, and 1.5/1.25 implausible on macOS)
+    for (const [targetOs, presetId] of [
+        ['win', 'win-rog-zephyrus-g14-2024-rtx4070'],
+        ['lin', 'lin-framework13-r7-7840u-32g']
+    ]) {
+        const fx = makeCleanTelemetryFixture(targetOs, presetId, `sub-dpr-mismatch-${targetOs}`);
+        fx.screen.devicePixelRatio = 1.5;
+        fx.screen.mediaQueries.dprResolutionMatches = false; // CSS resolved 1.25dppx != 1.5
+        const check = evaluatePlatformCoherence(fx, targetOs).checks.find((c) => c.name === 'screen-media-query-parity');
+        assert.equal(check?.passed, false, `Fractional DPR 1.5 vs 1.25 mismatch missed on ${targetOs}`);
+    }
+    for (const badMacDpr of [1.25, 1.5]) {
+        const fx = makeCleanTelemetryFixture('mac', 'mac-mbp14-m4-pro-14c-48g', `sub-mac-dpr-${badMacDpr}`);
+        fx.screen.devicePixelRatio = badMacDpr;
+        const check = evaluatePlatformCoherence(fx, 'mac').checks.find((c) => c.name === 'screen-media-query-parity');
+        assert.equal(check?.passed, false, `Implausible macOS DPR=${badMacDpr} missed`);
+    }
+
+    // 3d. Touch points boundary torture (11 > limit 10, macOS touch > 0, Surface touch === 0, main-vs-iframe 10 vs 5)
+    {
+        const fxOver = makeCleanTelemetryFixture('win', 'win-surface-pro9-i7-16g-touch', 'sub-touch-11');
+        fxOver.navigator.maxTouchPoints = 11;
+        fxOver.iframeParity.maxTouchPoints = 11;
+        const cOver = evaluatePlatformCoherence(fxOver, 'win').checks.find((c) => c.name === 'os-platform-gpu-coherence');
+        assert.equal(cOver?.passed, false, 'maxTouchPoints=11 (>10 digitiser limit) missed');
+
+        const fxMacTouch = makeCleanTelemetryFixture('mac', 'mac-mbp14-m4-pro-14c-48g', 'sub-touch-mac');
+        fxMacTouch.navigator.maxTouchPoints = 5;
+        fxMacTouch.iframeParity.maxTouchPoints = 5;
+        const cMac = evaluatePlatformCoherence(fxMacTouch, 'mac').checks.find((c) => c.name === 'os-platform-gpu-coherence');
+        assert.equal(cMac?.passed, false, 'macOS maxTouchPoints=5 missed');
+
+        const fxSurfaceZero = makeCleanTelemetryFixture('win', 'win-surface-pro9-i7-16g-touch', 'sub-touch-surf0');
+        fxSurfaceZero.navigator.maxTouchPoints = 0;
+        fxSurfaceZero.iframeParity.maxTouchPoints = 0;
+        const cSurf = evaluatePlatformCoherence(fxSurfaceZero, 'win').checks.find((c) => c.name === 'exact-hardware-sku-model-coherence');
+        assert.equal(cSurf?.passed, false, 'Surface Pro 9 with maxTouchPoints=0 missed');
+
+        const fxIframeDrift = makeCleanTelemetryFixture('win', 'win-surface-pro9-i7-16g-touch', 'sub-touch-iframe');
+        fxIframeDrift.navigator.maxTouchPoints = 10;
+        fxIframeDrift.iframeParity.maxTouchPoints = 5;
+        const cIfr = evaluatePlatformCoherence(fxIframeDrift, 'win').checks.find((c) => c.name === 'iframe-contentwindow-parity');
+        assert.equal(cIfr?.passed, false, 'Main vs iframe maxTouchPoints (10 vs 5) asymmetry missed');
+    }
+
+    // 3e. Apple Silicon invalid core counts (9 and 18) — both with metadata & metadata-less "Apple M1, or similar"
+    for (const invalidCore of [9, 18]) {
+        const fx = makeCleanTelemetryFixture('mac', 'mac-mbp14-m4-pro-14c-48g', `sub-as-core-${invalidCore}`);
+        fx.navigator.hardwareConcurrency = invalidCore;
+        fx.worker.hardwareConcurrency = invalidCore;
+        fx.iframeParity.hardwareConcurrency = invalidCore;
+        const audit = evaluatePlatformCoherence(fx, 'mac');
+        assert.equal(audit.checks.find((c) => c.name === 'os-platform-gpu-coherence')?.passed, false, `Apple Silicon ${invalidCore}c missed by Check 4`);
+        assert.equal(audit.checks.find((c) => c.name === 'exact-hardware-sku-model-coherence')?.passed, false, `Apple Silicon ${invalidCore}c missed by Check 16`);
+
+        delete fx.hardwareProfile;
+        fx.webgl.unmaskedRenderer = 'Apple M1, or similar';
+        delete fx.webgl.GPUAdapterInfo;
+        fx.webgpu = { available: false, requestAdapterNative: true, adapterInfo: null };
+        assert.equal(validateHardwareModelSpec(fx, 'mac').passed, false, `Metadata-less Apple Silicon ${invalidCore}c missed`);
+    }
+
+    // 3f. Intel-only core count 14 on AMD (Linux APU & Windows AMD)
+    {
+        const fxLinAmd = makeCleanTelemetryFixture('lin', 'lin-thinkpad-t14-gen4-amd-32g', 'sub-amd-14-lin');
+        fxLinAmd.navigator.hardwareConcurrency = 14;
+        fxLinAmd.worker.hardwareConcurrency = 14;
+        fxLinAmd.iframeParity.hardwareConcurrency = 14;
+        const auditLin = evaluatePlatformCoherence(fxLinAmd, 'lin');
+        assert.equal(auditLin.checks.find((c) => c.name === 'os-platform-gpu-coherence')?.passed, false, 'Intel-only 14c on Linux AMD APU missed');
+
+        const fxWinAmd = makeCleanTelemetryFixture('win', 'win-desktop-r7-7800x3d-rtx4080-32g', 'sub-amd-14-win');
+        fxWinAmd.cpu = { manufacturer: 'amd' };
+        fxWinAmd.navigator.hardwareConcurrency = 14;
+        fxWinAmd.worker.hardwareConcurrency = 14;
+        fxWinAmd.iframeParity.hardwareConcurrency = 14;
+        const auditWin = evaluatePlatformCoherence(fxWinAmd, 'win');
+        assert.equal(auditWin.checks.find((c) => c.name === 'os-platform-gpu-coherence')?.passed, false, 'Intel-only 14c on Windows AMD missed');
+    }
+
+    // 3g. Duplicate SpeechSynthesis default voices across all 3 OSes
+    for (const [targetOs, presetId] of [
+        ['mac', 'mac-mbp14-m4-pro-14c-48g'],
+        ['win', 'win-dell-xps16-9640-rtx4070-32g'],
+        ['lin', 'lin-thinkpad-t14-gen4-amd-32g']
+    ]) {
+        const fx = makeCleanTelemetryFixture(targetOs, presetId, `sub-dup-voice-${targetOs}`);
+        assert.ok(fx.speechVoices.length >= 2);
+        fx.speechVoices[0] = { ...fx.speechVoices[0], default: true, isDefault: true };
+        fx.speechVoices[1] = { ...fx.speechVoices[1], default: true, isDefault: true };
+        const check = evaluatePlatformCoherence(fx, targetOs).checks.find((c) => c.name === 'speech-voices-coherence');
+        assert.equal(check?.passed, false, `Duplicate SpeechSynthesis default voices missed on ${targetOs}`);
+    }
+
+    // 3h. Main-thread vs Dedicated WebWorker drift across ALL 5 vectors
+    const workerDriftVectors = [
+        { label: 'hardwareConcurrency', mutate: (fx) => { fx.worker.hardwareConcurrency = fx.navigator.hardwareConcurrency + 2; } },
+        { label: 'userAgent', mutate: (fx) => { fx.worker.userAgent = fx.navigator.userAgent.replace(/Firefox\/\d+\.0/, 'Firefox/128.0'); } },
+        { label: 'language', mutate: (fx) => { fx.worker.language = 'fr-FR'; fx.worker.languages = ['fr-FR', 'fr']; } },
+        { label: 'timeZone', mutate: (fx) => { fx.worker.timeZone = 'Asia/Tokyo'; } },
+        { label: 'mathPrecision', mutate: (fx) => { fx.worker.math.sin1e6 = fx.mathPrecision.sin1e6 + 1e-12; } }
+    ];
+    for (const [targetOs, presetId] of [
+        ['mac', 'mac-mbp14-m4-pro-14c-48g'],
+        ['win', 'win-dell-xps16-9640-rtx4070-32g'],
+        ['lin', 'lin-framework13-r7-7840u-32g']
+    ]) {
+        for (const vec of workerDriftVectors) {
+            const fx = makeCleanTelemetryFixture(targetOs, presetId, `sub-worker-${vec.label}-${targetOs}`);
+            vec.mutate(fx);
+            const check = evaluatePlatformCoherence(fx, targetOs).checks.find((c) => c.name === 'dedicated-worker-parity');
+            assert.equal(check?.passed, false, `Main-vs-Worker ${vec.label} drift missed on ${targetOs}`);
+        }
+    }
+
+    // 4. Multi-fault simultaneous injection torture (30 randomized rounds, 2-3 independent faults each)
+    const osTargets = [
+        { targetOs: 'mac', presetId: 'mac-mbp14-m4-pro-14c-48g' },
+        { targetOs: 'win', presetId: 'win-desktop-r7-7800x3d-rtx4080-32g' },
+        { targetOs: 'lin', presetId: 'lin-thinkpad-t14-gen4-amd-32g' }
+    ];
+    for (let round = 0; round < 30; round++) {
+        const { targetOs, presetId } = osTargets[round % osTargets.length];
+        const fx = makeCleanTelemetryFixture(targetOs, presetId, `multi-fault-${targetOs}-${round}`);
+
+        const faultPool = [
+            {
+                id: 'screen-1px-or-chrome',
+                expectedCheck: 'screen-media-query-parity',
+                apply: (t) => {
+                    if (rng.bool()) t.screen.outerWidth = t.screen.availWidth + 1;
+                    else t.screen.innerHeight = t.screen.outerHeight - (minRuntimeChrome - 1);
+                }
+            },
+            {
+                id: 'worker-drift',
+                expectedCheck: 'dedicated-worker-parity',
+                apply: (t) => { rng.pick(workerDriftVectors).mutate(t); }
+            },
+            {
+                id: 'duplicate-voice',
+                expectedCheck: 'speech-voices-coherence',
+                apply: (t) => {
+                    t.speechVoices[0] = { ...t.speechVoices[0], default: true, isDefault: true };
+                    t.speechVoices[1] = { ...t.speechVoices[1], default: true, isDefault: true };
+                }
+            },
+            {
+                id: 'canvas-nondet',
+                expectedCheck: 'graphics-audio-math-integrity',
+                apply: (t) => {
+                    t.webgpu.available = false;
+                    t.canvas2d.deterministicReadback = false;
+                }
+            },
+            {
+                id: 'os-core-or-gpu',
+                expectedCheck: 'os-platform-gpu-coherence',
+                apply: (t) => {
+                    if (targetOs === 'mac') {
+                        const badCore = rng.pick([9, 18]);
+                        t.navigator.hardwareConcurrency = badCore;
+                        t.worker.hardwareConcurrency = badCore;
+                        t.iframeParity.hardwareConcurrency = badCore;
+                    } else {
+                        t.cpu = { manufacturer: 'amd' };
+                        t.navigator.hardwareConcurrency = 14;
+                        t.worker.hardwareConcurrency = 14;
+                        t.iframeParity.hardwareConcurrency = 14;
+                    }
+                }
+            },
+            {
+                id: 'live-webgpu-leak',
+                expectedCheck: 'exact-hardware-sku-model-coherence',
+                apply: (t) => {
+                    t.webgpu.adapterInfo =
+                        targetOs === 'mac'
+                            ? { vendor: 'nvidia', architecture: 'ada-lovelace' }
+                            : targetOs === 'win'
+                              ? { vendor: 'apple', architecture: 'metal-3' }
+                              : { vendor: 'intel', architecture: 'gen-12lp' };
+                }
+            }
+        ];
+
+        const faultCount = rng.bool() ? 2 : 3;
+        const chosen = rng.shuffle(faultPool).slice(0, faultCount);
+        // Apply os-core-or-gpu before worker-drift so worker-drift isn't overwritten by core sync
+        chosen.sort((a, b) => (a.id === 'worker-drift' ? 1 : b.id === 'worker-drift' ? -1 : 0));
+        for (const f of chosen) {
+            f.apply(fx);
+        }
+
+        const audit = evaluatePlatformCoherence(fx, targetOs, { canvasNoise: false });
+        for (const f of chosen) {
+            const check = audit.checks.find((c) => c.name === f.expectedCheck);
+            assert.equal(
+                check?.passed,
+                false,
+                `[seed=${CHAOS_SEED} round=${round} os=${targetOs}] Multi-fault [${chosen.map((x) => x.id).join('+')}] masked check "${f.expectedCheck}"!`
+            );
+        }
+    }
+});
+
 // ---------------------------------------------------------------------------
-// Chaos Suite 4: Live Headless Multi-OS Smoke on tp5 (gated by CAMOUFOX_CHAOS_LIVE=1)
+// Chaos Suite 4: Live Headless Multi-OS + 3-Way Concurrent Smoke on tp5
+//                (gated by CAMOUFOX_CHAOS_LIVE=1)
 // ---------------------------------------------------------------------------
 test(
-    `Chaos Suite 4 (Live Headless Multi-OS Smoke on tp5, seed=${CHAOS_SEED}): real headless Camoufox across windows, macos, and linux`,
+    `Chaos Suite 4 (Live Headless 6-Preset + 3-Way Concurrent Chaos on tp5, seed=${CHAOS_SEED})`,
     {
         skip:
             process.env.CAMOUFOX_CHAOS_LIVE !== '1'
-                ? 'Set CAMOUFOX_CHAOS_LIVE=1 on tp5 to execute live headless multi-OS Camoufox chaos smoke'
+                ? 'Set CAMOUFOX_CHAOS_LIVE=1 on tp5 to execute live headless multi-OS & concurrent Camoufox chaos smoke'
                 : false,
-        timeout: 180_000
+        timeout: 300_000
     },
     async () => {
-        const rng = createRng(CHAOS_SEED ^ 0x770e1507);
         const { Camoufox } = await import('camoufox');
+        const minRuntimeChrome = CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeightRange[0];
 
-        // Local loopback HTTP fixture so Blob Workers, WebGL, Canvas, matchMedia & Storage work offline
-        const server = http.createServer((_req, res) => {
+        // Loopback HTTP server with header capture on "/" and JSON echo on "/headers"
+        const capturedNavHeaders = new Map();
+        const server = http.createServer((req, res) => {
+            const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+            if (parsedUrl.pathname === '/headers') {
+                res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ headers: req.headers }));
+                return;
+            }
+            const runId = parsedUrl.searchParams.get('run') || 'default';
+            capturedNavHeaders.set(runId, { ...req.headers });
             res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-            res.end('<!doctype html><html><head><meta charset="utf-8"><title>Camoufox Chaos Smoke</title></head><body><h1>ok</h1></body></html>');
+            res.end(
+                '<!doctype html><html><head><meta charset="utf-8"><title>Camoufox Chaos Smoke</title></head><body><h1>ok</h1></body></html>'
+            );
         });
         await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
         const { port } = server.address();
-        const smokeUrl = `http://127.0.0.1:${port}/`;
+        const baseUrl = `http://127.0.0.1:${port}`;
 
-        const targetOses = ['windows', 'macos', 'linux'];
-        try {
-            for (const targetOs of targetOses) {
-                const pool = listUsableDevicePresets({ os: targetOs, forRandomPool: true });
-                assert.ok(pool.length > 0, `No eligible presets for live smoke OS=${targetOs}`);
-                const preset = rng.pick(pool);
-                const spec = buildCoherentLaunchSpec({
-                    preset,
-                    hostPlatform: process.platform,
-                    headless: true,
-                    cloudMode: false,
-                    locale: ['en-US', 'en'],
-                    timezone: 'America/New_York'
+        async function launchAndAuditPreset(runId, preset, { locale = ['en-US', 'en'], timezone = 'America/New_York' } = {}) {
+            const spec = buildCoherentLaunchSpec({
+                preset,
+                hostPlatform: process.platform,
+                headless: true,
+                cloudMode: false,
+                locale,
+                timezone
+            });
+
+            let browser = null;
+            let context = null;
+            let page = null;
+            try {
+                const { result: launched, error: launchErr, warnings } = await recordWarnings(async () =>
+                    Camoufox({
+                        os: spec.os,
+                        webgl_config: spec.webgl_config,
+                        cpu: spec.cpu,
+                        locale: spec.locale,
+                        config: spec.config,
+                        firefox_user_prefs: spec.firefox_user_prefs,
+                        canvas_noise: spec.canvas_noise,
+                        headless: process.platform === 'linux' ? 'virtual' : true,
+                        exclude_addons: ['UBO'],
+                        i_know_what_im_doing: true
+                    })
+                );
+                assert.equal(
+                    launchErr,
+                    undefined,
+                    `[${runId}] Live Camoufox launch failed for ${preset.presetId}: ${launchErr?.message}`
+                );
+                const leakWarnings = getLeakWarnings(warnings);
+                assert.equal(
+                    leakWarnings.length,
+                    0,
+                    `[${runId}] Live Camoufox emitted LeakWarnings for ${preset.presetId}: ${JSON.stringify(leakWarnings)}`
+                );
+                browser = launched;
+
+                if (typeof browser.newContext === 'function') {
+                    context = await browser.newContext();
+                    page = await context.newPage();
+                } else {
+                    page = await browser.newPage();
+                }
+                await page.goto(`${baseUrl}/?run=${encodeURIComponent(runId)}`, {
+                    waitUntil: 'domcontentloaded',
+                    timeout: 30_000
                 });
 
-                let browser = null;
-                let context = null;
-                let page = null;
-                try {
-                    const { result: launched, error: launchErr, warnings } = await recordWarnings(async () =>
-                        Camoufox({
-                            os: spec.os,
-                            webgl_config: spec.webgl_config,
-                            cpu: spec.cpu,
-                            locale: spec.locale,
-                            config: spec.config,
-                            firefox_user_prefs: spec.firefox_user_prefs,
-                            canvas_noise: spec.canvas_noise,
-                            headless: process.platform === 'linux' ? 'virtual' : true,
-                            exclude_addons: ['UBO'],
-                            i_know_what_im_doing: true
-                        })
-                    );
-                    assert.equal(
-                        launchErr,
-                        undefined,
-                        `Live Camoufox launch failed for ${preset.presetId}: ${launchErr?.message}`
-                    );
-                    const leakWarnings = getLeakWarnings(warnings);
-                    assert.equal(
-                        leakWarnings.length,
-                        0,
-                        `Live Camoufox emitted LeakWarnings for ${preset.presetId}: ${JSON.stringify(leakWarnings)}`
-                    );
-                    browser = launched;
+                const [telemetry, fetchEcho, liveWebgpuAdapter] = await Promise.all([
+                    collectBrowserFingerprint(page),
+                    page.evaluate(() => fetch('/headers').then((r) => r.json())),
+                    page.evaluate(async () => {
+                        if (!navigator.gpu || typeof navigator.gpu.requestAdapter !== 'function') {
+                            return null;
+                        }
+                        const adapter = await navigator.gpu.requestAdapter().catch(() => null);
+                        if (!adapter) return null;
+                        return { vendor: adapter.info?.vendor ?? 'unknown' };
+                    })
+                ]);
 
-                    if (typeof browser.newContext === 'function') {
-                        context = await browser.newContext();
-                        page = await context.newPage();
-                    } else {
-                        page = await browser.newPage();
+                // 1. Stealth, WebGPU isolation & AudioContext hardware invariants
+                assert.equal(
+                    telemetry.navigator.webdriver,
+                    false,
+                    `[${runId}] navigator.webdriver must be false`
+                );
+                assert.equal(
+                    liveWebgpuAdapter,
+                    null,
+                    `[${runId}] WebGPU requestAdapter() must be blocked (null) on tp5 headless, got ${JSON.stringify(liveWebgpuAdapter)}`
+                );
+                assert.equal(telemetry.audio.available, true, `[${runId}] AudioContext must be available`);
+                assert.equal(telemetry.audio.sampleRate, 48000, `[${runId}] AudioContext sampleRate must be 48000Hz`);
+                assert.equal(telemetry.audio.maxChannelCount, 2, `[${runId}] AudioContext maxChannelCount must be 2`);
+
+                // 2. Wire Accept-Language & HTTP header parity (nav === fetch, Wire-to-DOM match, zero Sec-CH-UA)
+                // Note: stock Firefox 132+ / Camoufox 159 natively emits q=0.9, 0.8, ... stepping (Bug 1916832).
+                const navHeaders = capturedNavHeaders.get(runId);
+                const fetchHeaders = fetchEcho?.headers || {};
+                assert.ok(navHeaders, `[${runId}] Missing captured navigation HTTP headers`);
+
+                const navAcceptLang = String(navHeaders['accept-language'] || '').trim();
+                const fetchAcceptLang = String(fetchHeaders['accept-language'] || '').trim();
+                assert.ok(navAcceptLang.length > 0, `[${runId}] Missing navigation Accept-Language header`);
+                assert.equal(
+                    navAcceptLang,
+                    fetchAcceptLang,
+                    `[${runId}] Navigation Accept-Language ("${navAcceptLang}") diverged from XHR/fetch ("${fetchAcceptLang}")`
+                );
+
+                for (const [hdrKind, hdrs] of [
+                    ['navigation', navHeaders],
+                    ['fetch', fetchHeaders]
+                ]) {
+                    const acceptLang = String(hdrs['accept-language'] || '').trim();
+                    const wireTags = acceptLang
+                        .split(',')
+                        .map((part) => part.split(';')[0].trim().toLowerCase())
+                        .filter(Boolean);
+                    assert.equal(
+                        wireTags[0],
+                        locale[0].toLowerCase(),
+                        `[${runId}] ${hdrKind} Accept-Language "${acceptLang}" must start with "${locale[0]}"`
+                    );
+                    for (const expectedTag of locale) {
+                        assert.ok(
+                            wireTags.includes(expectedTag.toLowerCase()),
+                            `[${runId}] ${hdrKind} Accept-Language "${acceptLang}" missing expected locale tag "${expectedTag}"`
+                        );
                     }
-                    await page.goto(smokeUrl, { waitUntil: 'domcontentloaded', timeout: 30_000 });
-
-                    const telemetry = await collectBrowserFingerprint(page);
-                    const skuRes = validateHardwareModelSpec(telemetry, spec.shortOs);
                     assert.equal(
-                        skuRes.passed,
-                        true,
-                        `Live ${preset.presetId} (${targetOs}) validateHardwareModelSpec failed: ${JSON.stringify(skuRes.issues)}`
+                        Object.keys(hdrs).some((k) => k.toLowerCase().startsWith('sec-ch-ua')),
+                        false,
+                        `[${runId}] ${hdrKind} headers leaked Chromium Sec-CH-UA`
                     );
-
-                    const audit = evaluatePlatformCoherence(telemetry, spec.shortOs, {
-                        canvasNoise: spec.canvas_noise
-                    });
-                    const criticalFailures = audit.checks.filter((c) => c.status !== 'not-tested' && !c.passed);
-                    assert.equal(
-                        criticalFailures.length,
-                        0,
-                        `Live ${preset.presetId} (${targetOs}) coherence audit failed: ${JSON.stringify(criticalFailures)}`
-                    );
-
-                    // Direct live geometry & DPR parity assertions
-                    assert.equal(
-                        telemetry.screen.mediaQueries.dprResolutionMatches,
-                        true,
-                        `Live ${preset.presetId}: window.devicePixelRatio (${telemetry.screen.devicePixelRatio}) !== matchMedia(resolution)`
-                    );
-                    assert.ok(
-                        telemetry.screen.outerWidth <= telemetry.screen.availWidth,
-                        `Live ${preset.presetId}: outerWidth ${telemetry.screen.outerWidth} > availWidth ${telemetry.screen.availWidth}`
-                    );
-                    assert.ok(
-                        telemetry.screen.outerHeight <= telemetry.screen.availHeight,
-                        `Live ${preset.presetId}: outerHeight ${telemetry.screen.outerHeight} > availHeight ${telemetry.screen.availHeight}`
-                    );
-                    const minRuntimeChrome = CAMOUFOX_COHERENCE_CONSTANTS.browserChromeHeightRange[0];
-                    assert.ok(
-                        telemetry.screen.outerHeight - telemetry.screen.innerHeight >= minRuntimeChrome,
-                        `Live ${preset.presetId}: outerHeight-innerHeight (${telemetry.screen.outerHeight - telemetry.screen.innerHeight}) < ${minRuntimeChrome}px`
-                    );
-                } finally {
-                    try { if (page) await page.close(); } catch {}
-                    try { if (context) await context.close(); } catch {}
-                    try { if (browser) await browser.close(); } catch {}
                 }
+
+                // Confirm DOM navigator.language & Intl timezone match requested locale/timezone (never stuck on en-US/NYC)
+                assert.equal(
+                    String(telemetry.navigator.language || '').toLowerCase(),
+                    locale[0].toLowerCase(),
+                    `[${runId}] DOM navigator.language "${telemetry.navigator.language}" !== "${locale[0]}"`
+                );
+                assert.equal(
+                    telemetry.intl.timeZone,
+                    timezone,
+                    `[${runId}] DOM Intl timeZone "${telemetry.intl.timeZone}" !== "${timezone}"`
+                );
+
+                const wireAudit = evaluateWireToDomCoherence(
+                    telemetry,
+                    [{ headers: navHeaders }, { headers: fetchHeaders }],
+                    spec.shortOs
+                );
+                const wireFailures = wireAudit.checks.filter((c) => c.status !== 'not-tested' && !c.passed);
+                assert.equal(
+                    wireFailures.length,
+                    0,
+                    `[${runId}] Wire-to-DOM coherence failed: ${JSON.stringify(wireFailures)}`
+                );
+
+                // 3. Hardware SKU & full platform coherence audit
+                const skuRes = validateHardwareModelSpec(telemetry, spec.shortOs);
+                assert.equal(
+                    skuRes.passed,
+                    true,
+                    `[${runId}] Live ${preset.presetId} validateHardwareModelSpec failed: ${JSON.stringify(skuRes.issues)}`
+                );
+                const audit = evaluatePlatformCoherence(telemetry, spec.shortOs, {
+                    canvasNoise: spec.canvas_noise
+                });
+                const criticalFailures = audit.checks.filter((c) => c.status !== 'not-tested' && !c.passed);
+                assert.equal(
+                    criticalFailures.length,
+                    0,
+                    `[${runId}] Live ${preset.presetId} coherence audit failed: ${JSON.stringify(criticalFailures)}`
+                );
+
+                // 4. Direct live geometry & DPR parity assertions
+                assert.equal(
+                    telemetry.screen.mediaQueries.dprResolutionMatches,
+                    true,
+                    `[${runId}] Live ${preset.presetId}: window.devicePixelRatio (${telemetry.screen.devicePixelRatio}) !== matchMedia(resolution)`
+                );
+                assert.ok(
+                    telemetry.screen.outerWidth <= telemetry.screen.availWidth,
+                    `[${runId}] Live ${preset.presetId}: outerWidth ${telemetry.screen.outerWidth} > availWidth ${telemetry.screen.availWidth}`
+                );
+                assert.ok(
+                    telemetry.screen.outerHeight <= telemetry.screen.availHeight,
+                    `[${runId}] Live ${preset.presetId}: outerHeight ${telemetry.screen.outerHeight} > availHeight ${telemetry.screen.availHeight}`
+                );
+                assert.ok(
+                    telemetry.screen.outerHeight - telemetry.screen.innerHeight >= minRuntimeChrome,
+                    `[${runId}] Live ${preset.presetId}: outerHeight-innerHeight (${telemetry.screen.outerHeight - telemetry.screen.innerHeight}) < ${minRuntimeChrome}px`
+                );
+
+                return {
+                    runId,
+                    presetId: preset.presetId,
+                    os: spec.os,
+                    platform: telemetry.navigator.platform,
+                    renderer: telemetry.webgl.unmaskedRenderer,
+                    acceptLanguage: navAcceptLang,
+                    timeZone: telemetry.intl.timeZone
+                };
+            } finally {
+                try { if (page) await page.close(); } catch {}
+                try { if (context) await context.close(); } catch {}
+                try { if (browser) await browser.close(); } catch {}
             }
+        }
+
+        const sixLiveSpecs = [
+            { id: 'win-desktop-i9-14900k-rtx4090-64g', locale: ['en-US', 'en'], timezone: 'America/New_York' },
+            { id: 'win-surface-pro9-i7-16g-touch', locale: ['de-DE', 'de', 'en'], timezone: 'Europe/Berlin' },
+            { id: 'mac-mbp14-m4-pro-14c-48g', locale: ['ja-JP', 'ja', 'en'], timezone: 'Asia/Tokyo' },
+            { id: 'mac-mbp13-intel-i5-iris655', locale: ['en-US', 'en'], timezone: 'America/Los_Angeles' },
+            { id: 'lin-framework13-r7-7840u-32g', locale: ['en-GB', 'en'], timezone: 'Europe/London' },
+            { id: 'lin-workstation-r9-7950x-rx7800xt-64g', locale: ['de-DE', 'de', 'en'], timezone: 'Europe/Berlin' }
+        ].map((entry) => {
+            const preset = USABLE_DEVICE_PRESET_CATALOG.find((p) => p.presetId === entry.id);
+            assert.ok(preset, `Missing required live smoke preset "${entry.id}"`);
+            return { ...entry, preset };
+        });
+
+        try {
+            // Part A: 6 diverse presets sequentially across Windows, macOS (Apple Silicon + Intel), and Linux (incl. ja-JP / de-DE / en-GB)
+            for (const item of sixLiveSpecs) {
+                await launchAndAuditPreset(`seq-${item.preset.presetId}`, item.preset, {
+                    locale: item.locale,
+                    timezone: item.timezone
+                });
+            }
+
+            // Part B: 3-way concurrent live headless launch (windows en-US + macos ja-JP + linux de-DE simultaneously on tp5)
+            const concurrentItems = [
+                sixLiveSpecs[0], // Windows en-US
+                sixLiveSpecs[2], // macOS Apple Silicon ja-JP
+                sixLiveSpecs[5]  // Linux Workstation de-DE
+            ];
+            const concurrentResults = await Promise.all(
+                concurrentItems.map((item) =>
+                    launchAndAuditPreset(`conc-${item.preset.os}-${item.preset.presetId}`, item.preset, {
+                        locale: item.locale,
+                        timezone: item.timezone
+                    })
+                )
+            );
+            assert.equal(concurrentResults.length, 3);
+            const observedPlatforms = new Set(concurrentResults.map((r) => r.platform));
+            assert.deepEqual(
+                [...observedPlatforms].sort(),
+                ['Linux x86_64', 'MacIntel', 'Win32'],
+                `3-way concurrent live launches must stay strictly OS-isolated, got ${JSON.stringify(concurrentResults)}`
+            );
+            const observedZones = new Set(concurrentResults.map((r) => r.timeZone));
+            assert.deepEqual(
+                [...observedZones].sort(),
+                ['America/New_York', 'Asia/Tokyo', 'Europe/Berlin'],
+                `3-way concurrent live launches must isolate timezones/locales, got ${JSON.stringify(concurrentResults)}`
+            );
         } finally {
             await new Promise((resolve) => server.close(resolve));
         }
