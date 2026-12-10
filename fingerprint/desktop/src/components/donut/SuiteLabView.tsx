@@ -653,9 +653,9 @@ export function SuiteLabView({
                         : `Cross-Profile SKU Isolation: ${isoProof.passed ? "PASS" : "FAIL"}`}
                     </span>
                     <span className="muted small mono">
-                      A[{isoProof.profileA.presetId}: {isoProof.profileA.cores}T · {isoProof.profileA.gpu} · Canvas={isoProof.profileA.canvasHash} · {isoProof.profileA.timeZone}]
+                      A[{isoProof.profileA.presetId}: {isoProof.profileA.cores} {isZh ? "核" : "Cores"} · {isoProof.profileA.gpu} · Canvas={isoProof.profileA.canvasHash} · {isoProof.profileA.timeZone}]
                       {" ≠ "}
-                      B[{isoProof.profileB.presetId}: {isoProof.profileB.cores}T · {isoProof.profileB.gpu} · Canvas={isoProof.profileB.canvasHash} · {isoProof.profileB.timeZone}]
+                      B[{isoProof.profileB.presetId}: {isoProof.profileB.cores} {isZh ? "核" : "Cores"} · {isoProof.profileB.gpu} · Canvas={isoProof.profileB.canvasHash} · {isoProof.profileB.timeZone}]
                     </span>
                   </div>
                 )}
@@ -852,9 +852,9 @@ export function SuiteLabView({
                   </div>
                   <div className="muted small mono ellipsis" title={p.presetId}>{p.presetId}</div>
                   <div className="donut-spec-chips">
-                    <span className="donut-chip">{p.hardwareConcurrency}T</span>
-                    <span className="donut-chip">{p.ramGb} GB</span>
-                    <span className="donut-chip">{p.storageGb} GB</span>
+                    <span className="donut-chip">{isZh ? `${p.hardwareConcurrency} 核` : `${p.hardwareConcurrency} Cores`}</span>
+                    <span className="donut-chip">{isZh ? `${p.ramGb} GB 内存` : `${p.ramGb} GB RAM`}</span>
+                    <span className="donut-chip">{isZh ? `${p.storageGb} GB 存储` : `${p.storageGb} GB Storage`}</span>
                     <span className="donut-chip">{p.screen.width}×{p.screen.height}@{p.screen.devicePixelRatio}x</span>
                   </div>
                   <div className="donut-preset-specs">
@@ -1421,7 +1421,7 @@ export function SuiteLabView({
                           <tr key={item.profileDirName}>
                             <td className="mono small">{item.fbccId}</td>
                             <td className="small">{item.platform || "—"} · {item.deviceName || "—"}</td>
-                            <td className="mono small">{item.cores ?? "?"}T / {item.deviceMemoryGb ?? "?"}GB</td>
+                            <td className="mono small">{isZh ? `${item.cores ?? "?"} 核 / ${item.deviceMemoryGb ?? "?"} GB` : `${item.cores ?? "?"} Cores / ${item.deviceMemoryGb ?? "?"} GB`}</td>
                             <td className="small muted">{item.renderer || "—"}</td>
                             <td>
                               <span className={`donut-pill ${item.passed ? "donut-pill-success" : "donut-pill-failed"}`}>

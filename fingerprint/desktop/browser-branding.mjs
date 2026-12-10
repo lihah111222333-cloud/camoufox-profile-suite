@@ -678,7 +678,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
         <div class="kv">
           <span class="k">CPU / 内存</span>
-          <span class="v">${escapeHtml(`${preset?.cpuModel || '—'} · ${preset?.hardwareConcurrency || '?'}T · ${preset?.ramGb || '?'}GB`)}</span>
+          <span class="v">${escapeHtml(`${preset?.cpuModel || '—'} · ${specForAudit.cores ?? preset?.hardwareConcurrency ?? '?'} 核 · ${specForAudit.ramGb ?? preset?.ramGb ?? '?'} GB 内存`)}</span>
         </div>
         <div class="kv">
           <span class="k">屏幕分辨率</span>
