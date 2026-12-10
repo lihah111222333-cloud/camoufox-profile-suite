@@ -182,10 +182,13 @@ export async function openAccountPage(context = null, windowId) {
     if (Number.isInteger(windowId)) await ext.windows.update(windowId, { focused: true }).catch(() => {});
     return target;
   }
-  return ext.tabs.create({
-    windowId,
-    url: 'https://myaccount.google.com/?authuser=' + encodeURIComponent(context?.email || accountHint(current?.url))
-  });
+  const targetUrl = 'https://myaccount.google.com/?authuser=' + encodeURIComponent(context?.email || accountHint(current?.url));
+  try {
+    return await ext.tabs.create({ windowId, url: targetUrl });
+  } catch {
+    const win = await ext.windows.create({ focused: true, type: 'normal', url: targetUrl });
+    return win?.tabs?.[0] || null;
+  }
 }
 
 export async function readAccountEmail(tab) {

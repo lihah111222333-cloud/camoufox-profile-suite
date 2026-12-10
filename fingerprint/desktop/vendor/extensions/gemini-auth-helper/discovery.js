@@ -126,8 +126,16 @@
 
       if (callback) {
         promise.then(
-          (res) => invokeCallback(callback, res, null),
-          (err) => invokeCallback(callback, undefined, err?.message || 'message_failed')
+          (res) => {
+            if (res && res.ok === false) {
+              console.warn('[gemini-auth-helper] bridge response error:', payload?.type, res.error);
+            }
+            invokeCallback(callback, res, null);
+          },
+          (err) => {
+            console.warn('[gemini-auth-helper] bridge reject:', payload?.type, err?.message || err);
+            invokeCallback(callback, undefined, err?.message || 'message_failed');
+          }
         );
         return undefined;
       }

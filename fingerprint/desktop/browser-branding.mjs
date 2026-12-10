@@ -169,8 +169,14 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         ? `Camoufox C++ 内核${browserVersion ? ` v${browserVersion}` : ''}`
         : `⚠️ 降级 ${browserKind === 'firefox' ? '原版 Firefox' : browserKind}${browserVersion ? ` v${browserVersion}` : ''}（无 C++ 硬件隔离）`;
     const launchedAt = new Date().toLocaleString('zh-CN', { hour12: false });
-    const langs = Array.isArray(profile?.languages) && profile.languages.length ? profile.languages.join(', ') : 'en-US, en';
-    const primaryLang = Array.isArray(profile?.languages) && profile.languages.length ? String(profile.languages[0]).trim() : 'en-US';
+    const langs = Array.isArray(expectedSpec?.languages) && expectedSpec.languages.length
+        ? expectedSpec.languages.join(', ')
+        : (expectedSpec?.primaryLang
+            ? String(expectedSpec.primaryLang).trim()
+            : (Array.isArray(profile?.languages) && profile.languages.length ? profile.languages.join(', ') : 'en-US, en'));
+    const primaryLang = expectedSpec?.primaryLang
+        ? String(expectedSpec.primaryLang).trim()
+        : (Array.isArray(profile?.languages) && profile.languages.length ? String(profile.languages[0]).trim() : 'en-US');
     const tags = Array.isArray(profile?.tags) && profile.tags.length ? profile.tags.join(' · ') : '—';
     const notes = String(profile?.notes || '').split('\n')[0] || '—';
     const specForAudit = expectedSpec || {
@@ -870,7 +876,11 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           } else if (!leakedVoice && defaultVoices.length === 1) {
             const expectedLangFam = String(__expected.primaryLang || 'en-US').replace(/_/g, '-').split('-')[0].toLowerCase();
             const actualLangFam = String(defaultVoices[0].lang || '').replace(/_/g, '-').split('-')[0].toLowerCase();
-            if (expectedLangFam && actualLangFam && actualLangFam !== expectedLangFam) {
+            const hasNativeVoiceForExpectedLang = voices.some((v) =>
+              String(v?.lang || '').replace(/_/g, '-').split('-')[0].toLowerCase() === expectedLangFam
+            );
+            const isValidEnglishFallback = !hasNativeVoiceForExpectedLang && actualLangFam === 'en';
+            if (expectedLangFam && actualLangFam && actualLangFam !== expectedLangFam && !isValidEnglishFallback) {
               defaultVoiceLeak = '默认语音区域泄漏: ' + (defaultVoices[0].name || '?') + ' (' + defaultVoices[0].lang + ') ≠ ' + __expected.primaryLang;
             }
           }
@@ -1066,6 +1076,16 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           + '<span class="v mono" title="' + c.detail.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') + '">' + c.detail.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</span>'
           + '</div>'
         )).join('');
+        try {
+          grid.dataset.auditDone = '1';
+          grid.dataset.auditJson = JSON.stringify({
+            passedCount,
+            totalCount: checks.length,
+            allPassed,
+            failedChecks: checks.filter((c) => !c.ok).map((c) => ({ name: c.name, detail: c.detail })),
+            checks: checks.map((c) => ({ name: c.name, ok: c.ok, detail: c.detail }))
+          });
+        } catch {}
       }
     }
 
@@ -1279,6 +1299,53 @@ function discoverVersionedPythonCandidates() {
  * strictly avoiding `/usr/bin/python3` when Xcode CLT is not installed.
  * Set `CAMOUFOX_DISABLE_PYOBJC=1` to force the pure-Node fallback path (useful for testing).
  */
+const MANAGED_HUD_PYOBJC_ROOT = process.platform === 'darwin'
+    ? path.join(os.homedir(), 'Library', 'Caches', 'CamoufoxRuntime', 'hud-pyobjc')
+    : '';
+const STANDALONE_PYTHON_RELEASE = Object.freeze({
+    tag: '20261208',
+    version: '3.12.16',
+    urls: Object.freeze({
+        arm64: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-aarch64-apple-darwin-install_only_stripped.tar.gz',
+        x64: 'https://github.com/astral-sh/python-build-standalone/releases/download/20261208/cpython-3.12.16%2B20261208-x86_64-apple-darwin-install_only_stripped.tar.gz'
+    })
+});
+
+export function getManagedHudPyObjcPythonPath() {
+    if (!MANAGED_HUD_PYOBJC_ROOT) return '';
+    return path.join(MANAGED_HUD_PYOBJC_ROOT, 'venv', 'bin', 'python3');
+}
+
+function discoverBasePython3CandidatesSync() {
+    const candidates = [];
+    const seen = new Set();
+    const pushCandidate = (p) => {
+        if (!p || seen.has(p)) return;
+        try {
+            if (fs.existsSync(p)) {
+                seen.add(p);
+                candidates.push(p);
+            }
+        } catch {
+            // ignore
+        }
+    };
+    const managedPy = MANAGED_HUD_PYOBJC_ROOT
+        ? path.join(MANAGED_HUD_PYOBJC_ROOT, 'python', 'bin', 'python3')
+        : '';
+    if (managedPy) pushCandidate(managedPy);
+    for (const p of ['/opt/homebrew/bin/python3', '/usr/local/bin/python3']) {
+        pushCandidate(p);
+    }
+    for (const p of discoverVersionedPythonCandidates()) {
+        pushCandidate(p);
+    }
+    if (hasXcodeCltInstalled()) {
+        pushCandidate('/usr/bin/python3');
+    }
+    return candidates;
+}
+
 export function resolvePyObjcPythonSync({ bypassCache = false } = {}) {
     if (process.platform !== 'darwin') return null;
     if (process.env.CAMOUFOX_DISABLE_PYOBJC === '1') return null;
@@ -1300,15 +1367,10 @@ export function resolvePyObjcPythonSync({ bypassCache = false } = {}) {
     };
 
     if (explicitPy) pushCandidate(explicitPy);
-    for (const p of ['/opt/homebrew/bin/python3', '/usr/local/bin/python3']) {
+    const managedVenvPy = getManagedHudPyObjcPythonPath();
+    if (managedVenvPy) pushCandidate(managedVenvPy);
+    for (const p of discoverBasePython3CandidatesSync()) {
         pushCandidate(p);
-    }
-    for (const p of discoverVersionedPythonCandidates()) {
-        pushCandidate(p);
-    }
-    // Only probe /usr/bin/python3 if Xcode CLT is actually installed (prevents CLT GUI popup)
-    if (hasXcodeCltInstalled()) {
-        pushCandidate('/usr/bin/python3');
     }
 
     for (const py of candidates) {
@@ -1325,6 +1387,186 @@ export function resolvePyObjcPythonSync({ bypassCache = false } = {}) {
     }
     if (!explicitPy) cachedPyObjcPythonBin = null;
     return null;
+}
+
+const hudPyObjcInstallState = {
+    status: 'idle',
+    error: null,
+    startedAt: null,
+    completedAt: null,
+    lastFailedAt: 0,
+    pythonBin: null
+};
+let pendingHudPyObjcInstall = null;
+
+export function getHudPyObjcInstallStatus() {
+    return { ...hudPyObjcInstallState };
+}
+
+export function ensureHudPyObjcInstalledBackground({ onTelemetry = null, force = false } = {}) {
+    if (process.platform !== 'darwin' || process.env.CAMOUFOX_DISABLE_PYOBJC === '1') {
+        return Promise.resolve({ ok: false, skipped: true, reason: 'unsupported_or_disabled' });
+    }
+    const existing = resolvePyObjcPythonSync({ bypassCache: true });
+    if (existing) {
+        hudPyObjcInstallState.status = 'ready';
+        hudPyObjcInstallState.error = null;
+        hudPyObjcInstallState.pythonBin = existing;
+        return Promise.resolve({ ok: true, status: 'ready', pythonBin: existing });
+    }
+    if (pendingHudPyObjcInstall) return pendingHudPyObjcInstall;
+    const now = Date.now();
+    if (!force && hudPyObjcInstallState.lastFailedAt > 0 && now - hudPyObjcInstallState.lastFailedAt < 10 * 60 * 1000) {
+        return Promise.resolve({ ok: false, status: 'cooldown', error: hudPyObjcInstallState.error });
+    }
+
+    const emit = (level, message, context = {}) => {
+        try {
+            onTelemetry?.({
+                level,
+                category: 'bootstrap-deps',
+                message,
+                context: { dependency: 'hud-pyobjc', ...context }
+            });
+        } catch {
+            // ignore telemetry callback errors
+        }
+    };
+
+    hudPyObjcInstallState.status = 'installing';
+    hudPyObjcInstallState.error = null;
+    hudPyObjcInstallState.startedAt = new Date().toISOString();
+
+    pendingHudPyObjcInstall = (async () => {
+        const startedMs = Date.now();
+        emit('info', 'Auto-bootstrapping missing macOS PyObjC HUD runtime', {
+            arch: process.arch,
+            targetRoot: MANAGED_HUD_PYOBJC_ROOT
+        });
+        ensurePrivateDirectory(path.dirname(MANAGED_HUD_PYOBJC_ROOT), { requireOwner: true });
+        ensurePrivateDirectory(MANAGED_HUD_PYOBJC_ROOT, { requireOwner: true });
+
+        // 1. Find a real usable python3 (3.10+) or download standalone relocatable CPython 3.12 (~21 MB)
+        let basePy = null;
+        for (const cand of discoverBasePython3CandidatesSync()) {
+            try {
+                const { stdout } = await execFileAsync(cand, [
+                    '-c',
+                    'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")'
+                ], { timeout: 4000 });
+                const [maj, min] = String(stdout || '').trim().split('.').map(Number);
+                if (maj === 3 && Number.isInteger(min) && min >= 10) {
+                    basePy = cand;
+                    break;
+                }
+            } catch {
+                // continue
+            }
+        }
+
+        let downloadedStandalonePython = false;
+        if (!basePy) {
+            const url = STANDALONE_PYTHON_RELEASE.urls[process.arch] || STANDALONE_PYTHON_RELEASE.urls.arm64;
+            const tarPath = path.join(MANAGED_HUD_PYOBJC_ROOT, `cpython-${process.arch}.tar.gz.tmp.${process.pid}`);
+            const extractTmp = path.join(MANAGED_HUD_PYOBJC_ROOT, `python.extract.${process.pid}`);
+            const finalPyDir = path.join(MANAGED_HUD_PYOBJC_ROOT, 'python');
+            emit('info', `Downloading standalone Python ${STANDALONE_PYTHON_RELEASE.version} for HUD`, {
+                url,
+                arch: process.arch
+            });
+            try {
+                fs.rmSync(tarPath, { force: true });
+                fs.rmSync(extractTmp, { recursive: true, force: true });
+                await execFileAsync('/usr/bin/curl', [
+                    '-fSL',
+                    '--retry', '2',
+                    '--connect-timeout', '20',
+                    '--max-time', '240',
+                    '-o', tarPath,
+                    url
+                ], { timeout: 260_000 });
+                fs.mkdirSync(extractTmp, { recursive: true });
+                await execFileAsync('/usr/bin/tar', ['-xzf', tarPath, '-C', extractTmp], { timeout: 90_000 });
+                const extractedPythonDir = path.join(extractTmp, 'python');
+                if (!fs.existsSync(path.join(extractedPythonDir, 'bin', 'python3'))) {
+                    throw new Error('Standalone Python archive missing python/bin/python3');
+                }
+                fs.rmSync(finalPyDir, { recursive: true, force: true });
+                fs.renameSync(extractedPythonDir, finalPyDir);
+                basePy = path.join(finalPyDir, 'bin', 'python3');
+                downloadedStandalonePython = true;
+            } finally {
+                try { fs.rmSync(tarPath, { force: true }); } catch {}
+                try { fs.rmSync(extractTmp, { recursive: true, force: true }); } catch {}
+            }
+        }
+
+        // 2. Create isolated venv & install prebuilt PyObjC wheels (no Xcode / C compiler needed)
+        const venvDir = path.join(MANAGED_HUD_PYOBJC_ROOT, 'venv');
+        const venvPy = path.join(venvDir, 'bin', 'python3');
+        if (!fs.existsSync(venvPy)) {
+            await execFileAsync(basePy, ['-m', 'venv', venvDir], { timeout: 60_000 });
+        }
+        const indexUrls = [
+            'https://pypi.tuna.tsinghua.edu.cn/simple',
+            'https://pypi.org/simple'
+        ];
+        let pipErr = null;
+        let usedIndex = null;
+        for (const idxUrl of indexUrls) {
+            try {
+                await execFileAsync(venvPy, [
+                    '-m', 'pip', 'install',
+                    '--disable-pip-version-check',
+                    '--no-input',
+                    '--only-binary=:all:',
+                    '--index-url', idxUrl,
+                    'pyobjc-core',
+                    'pyobjc-framework-Cocoa'
+                ], { timeout: 240_000 });
+                pipErr = null;
+                usedIndex = idxUrl;
+                break;
+            } catch (err) {
+                pipErr = err;
+            }
+        }
+        if (pipErr) {
+            throw new Error(`pip install pyobjc-framework-Cocoa failed: ${pipErr?.stderr || pipErr?.message || pipErr}`);
+        }
+
+        // 3. Verify import Foundation, AppKit, objc
+        await execFileAsync(venvPy, ['-c', 'import Foundation, AppKit, objc'], { timeout: 10_000 });
+        cachedPyObjcPythonBin = venvPy;
+        loggedMissingHudPyObjc = false;
+        hudPyObjcInstallState.status = 'ready';
+        hudPyObjcInstallState.error = null;
+        hudPyObjcInstallState.pythonBin = venvPy;
+        hudPyObjcInstallState.completedAt = new Date().toISOString();
+        const elapsedMs = Date.now() - startedMs;
+        console.log(`[browser-branding] Auto-installed macOS PyObjC HUD runtime -> ${venvPy} (${elapsedMs}ms)`);
+        emit('info', `Auto-installed macOS PyObjC HUD runtime in ${elapsedMs}ms`, {
+            pythonBin: venvPy,
+            downloadedStandalonePython,
+            usedIndex,
+            elapsedMs
+        });
+        return { ok: true, status: 'ready', pythonBin: venvPy, elapsedMs };
+    })().catch((err) => {
+        const msg = err?.message || String(err);
+        hudPyObjcInstallState.status = 'failed';
+        hudPyObjcInstallState.error = msg;
+        hudPyObjcInstallState.lastFailedAt = Date.now();
+        console.warn(`[browser-branding] Failed to auto-install PyObjC HUD runtime: ${msg}`);
+        emit('warn', `Auto-install macOS PyObjC HUD runtime failed: ${msg}`, {
+            error: msg
+        });
+        return { ok: false, status: 'failed', error: msg };
+    }).finally(() => {
+        pendingHudPyObjcInstall = null;
+    });
+
+    return pendingHudPyObjcInstall;
 }
 
 async function copyAppBundleCow(src, dst) {
@@ -1890,7 +2132,7 @@ export function purgeStaleHudPayloads(runtimeRoot, { maxAgeMs = 15000, nowMs = D
  * bound to a specific browser PID. Automatically hides when another app/window is
  * frontmost and exits automatically when the browser closes.
  */
-export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0, rpcToken = '' }) {
+export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0, rpcToken = '', onTelemetry = null }) {
     if (process.platform !== 'darwin' || !pid || !profile) return null;
     const email = String(profile.account_email || '').trim();
     const password = String(profile.account_password || '');
@@ -1906,8 +2148,9 @@ export function spawnBrowserAccountHud({ profile, pid, runtimeRoot, rpcPort = 0,
     if (!pyBin) {
         if (!loggedMissingHudPyObjc) {
             loggedMissingHudPyObjc = true;
-            console.warn('[browser-branding] Skipping floating Account HUD: Python with PyObjC (Foundation/AppKit) is not installed on this Mac.');
+            console.warn('[browser-branding] PyObjC HUD runtime not ready yet; starting automatic background download/install.');
         }
+        void ensureHudPyObjcInstalledBackground({ onTelemetry }).catch(() => {});
         return null;
     }
 

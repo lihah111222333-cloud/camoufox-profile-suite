@@ -20,7 +20,15 @@ export class NormalLogin {
     const item={id,source:sender.tab.id,origin:new URL(sender.url).origin,window:sender.tab.windowId,target:null,email:value.email,password:value.password,twoFactor,automatic:!!value.password,state:'login_required',emailSubmitted:false,passwordSubmitted:false,secondFactorSubmitted:false,closed:false,navigated:false,expires:this.now()+600000,reading:false};
     this.items.set(id,item);
     try{
-      const tab=await this.api.tabs.create({windowId:item.window,active:true});item.target=tab.id;
+      let tab;
+      try {
+        tab = await this.api.tabs.create({ windowId: item.window, active: true });
+      } catch (err) {
+        const win = await this.api.windows.create({ focused: true, type: 'normal' });
+        tab = win?.tabs?.[0] || (await this.api.tabs.query({ windowId: win.id }))[0];
+        if (!tab) throw err;
+      }
+      item.target = tab.id;
       if(!this.items.has(id)){await this.api.tabs.remove(tab.id).catch(()=>{});throw Error('canceled');}
       return item;
     }catch(error){this.clear(item);this.items.delete(id);throw error;}

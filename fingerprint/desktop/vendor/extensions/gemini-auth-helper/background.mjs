@@ -96,10 +96,39 @@ relay.onExpire = (item) => {
   closeAuthTarget(item, true).catch(() => {});
 };
 
+const diagLog = [];
+function recordDiag(entry) {
+  try {
+    diagLog.push({ ts: new Date().toISOString(), ...entry });
+    if (diagLog.length > 30) diagLog.shift();
+    ext.storage?.local?.set?.({ __gemini_diag__: diagLog }).catch?.(() => {});
+  } catch {}
+}
+
+async function createBlankTab(windowId) {
+  try {
+    return await ext.tabs.create({ active: true, windowId });
+  } catch (err) {
+    // Camoufox disable-extension-newtab.patch blocks tabs.create when allowAddonNewtab is false;
+    // fall back to windows.create so temporary/manual loads still open an auth tab cleanly.
+    recordDiag({ stage: 'tabs.create.fallback_window', err: String(err?.message || err), windowId });
+    const win = await ext.windows.create({ focused: true, type: 'normal' });
+    const tab = win?.tabs?.[0] || (await ext.tabs.query({ windowId: win.id }))[0];
+    if (!tab) throw err;
+    return tab;
+  }
+}
+
 async function openAuthTarget(item, sourceWindow) {
   // Firefox rejects explicit url: 'about:blank' in tabs.create ("Illegal URL: about:blank");
   // omitting url opens a blank tab cleanly before attaching webRequest listeners and navigating.
-  const tab = await ext.tabs.create({ active: true, windowId: sourceWindow });
+  let tab;
+  try {
+    tab = await createBlankTab(sourceWindow);
+  } catch (err) {
+    recordDiag({ stage: 'tabs.create', err: String(err?.message || err), sourceWindow });
+    throw err;
+  }
   item.window = tab.windowId;
   item.target = tab.id;
   item.closed = false;
@@ -110,7 +139,9 @@ async function openAuthTarget(item, sourceWindow) {
     await transport.attach(item);
     if (relay.tasks.get(item.binding.taskId) !== item) throw Error('canceled');
     await ext.tabs.update(tab.id, { url: item.binding.url });
+    recordDiag({ stage: 'openAuthTarget.ok', tabId: tab.id, windowId: tab.windowId });
   } catch (err) {
+    recordDiag({ stage: 'openAuthTarget.catch', err: String(err?.message || err), tabId: tab.id });
     console.error('[gemini-auth-helper] openAuthTarget failed:', err);
     await closeAuthTarget(item);
     item.target = null;
@@ -315,6 +346,27 @@ async function handleExternalMessage(message, sender) {
     }
   }
   if (message?.type === 'GEMINI_AUTH_OPEN') {
+    let authSummary = {};
+    try {
+      const au = typeof message.authorization_url === 'string' ? new URL(message.authorization_url) : null;
+      const ru = typeof message.redirect_uri === 'string' ? new URL(message.redirect_uri) : null;
+      authSummary = {
+        taskIdLen: typeof message.task_id === 'string' ? message.task_id.length : -1,
+        authOrigin: au?.origin || null,
+        authPath: au?.pathname || null,
+        clientId: au?.searchParams?.get('client_id') || null,
+        delegated: au?.searchParams?.get('delegated_client_id') || null,
+        hasSysVer: !!au?.searchParams?.get('system_version'),
+        redirectScheme: ru?.protocol || null,
+        redirectPath: ru?.pathname || null,
+        expiresAt: message.expires_at ?? null,
+        nowIso: new Date().toISOString(),
+        windowId: sender?.tab?.windowId ?? null
+      };
+    } catch (e) {
+      authSummary = { parseErr: String(e?.message || e) };
+    }
+    recordDiag({ stage: 'GEMINI_AUTH_OPEN.recv', ...authSummary });
     try {
       const item = relay.stage(sender, { ...message, password: '', two_factor: null });
       item.password = '';
@@ -338,8 +390,10 @@ async function handleExternalMessage(message, sender) {
         });
       }
       await item.opening;
+      recordDiag({ stage: 'GEMINI_AUTH_OPEN.ok', target: item.target });
       return { ok: true, state: 'opened' };
     } catch (error) {
+      recordDiag({ stage: 'GEMINI_AUTH_OPEN.err', err: String(error?.message || error), stack: String(error?.stack || '').slice(0, 300) });
       return {
         ok: false,
         error: [
