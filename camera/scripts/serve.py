@@ -399,14 +399,15 @@ def main() -> None:
 
     os.makedirs(ARGS.workdir, exist_ok=True)
 
-    gdir = ARGS.gestures
-    if gdir and not os.path.isdir(gdir):
-        alt = os.path.join(os.path.dirname(gdir), "gestures_3d")
-        if os.path.isdir(alt):
-            gdir = alt
-            print(f"[i] 回退到 {alt}", flush=True)
-    if gdir and os.path.isdir(gdir):
+    # 支持多个片段目录（冒号分隔），先出现的优先：3D 几何版出 left/right/up/down/turn，
+    # LivePortrait 版补 nod/mouth（前者视差正确，后者表情更自然）
+    for gdir in [p for p in str(ARGS.gestures or "").split(":") if p]:
+        if not os.path.isdir(gdir):
+            continue
+        loaded = []
         for name in sorted(os.listdir(gdir)):
+            if name in STATE["gestures"]:
+                continue
             d = os.path.join(gdir, name)
             if not os.path.isdir(d):
                 continue
@@ -414,8 +415,11 @@ def main() -> None:
                            if f.lower().endswith((".jpg", ".jpeg", ".png")))
             if files:
                 STATE["gestures"][name] = {"files": files}
-        if STATE["gestures"]:
-            print(f"[i] 动作片段: {', '.join(sorted(STATE['gestures']))}", flush=True)
+                loaded.append(name)
+        if loaded:
+            print(f"[i] 动作片段 {gdir}: {', '.join(loaded)}", flush=True)
+    if STATE["gestures"]:
+        print(f"[i] 合计可用动作: {', '.join(sorted(STATE['gestures']))}", flush=True)
 
     if ARGS.npy:
         store = FrameStore(ARGS.npy)
