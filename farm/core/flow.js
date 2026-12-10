@@ -849,38 +849,45 @@ export class FlowRunner {
 
         // ① 先把题目渲染出来：Arkose 需要先点 Start puzzle，否则截到的是空壳。
         //
-        // 2026-12-07 实测踩坑 + 看图确认：Start puzzle 按钮在 **iframe 内部**，
-        // 主页面 find('captchaStart') 永远找不到（日志里从没打印过「命中」），
-        // 于是每次都截到那张「Verification / Please solve this puzzle / [Start puzzle]」的空壳，
-        // 模型当然说不出方向 —— agree=0/5 而 conf 高，正是「图里没题目」的典型特征。
-        // 修复：到 Arkose frame 内部去找并点击，再用 frame 内的 DOM 变化作渲染判据。
+        // 2026-12-09 关键修正（人工实操 + 截图实证）：figma 这一版 Arkose **直接渲染在主文档**，
+        // 不在 iframe 里 —— 截图可见 Start puzzle 就长在 www.figma.com/signup 页面上。
+        // 旧代码只在 arkoseFrame 里 $(...) 找，所以永远打印「未在 frame 内找到 Start puzzle」，
+        // 而截到的是空壳，模型自然给不出方向（agree=0/5, conf=0.00 的真相）。
+        // 现改为：主文档优先，iframe 兜底（DigitalOcean 那种仍在 iframe 的照样能用）。
+        const startSel = ['button:has-text("Start puzzle")', '[role="button"]:has-text("Start puzzle")', 'text=Start puzzle'];
         const arkoseFrame = await this.findCaptchaFrame();
+        const scopes = [{ name: '主文档', obj: this.page }];
+        if (arkoseFrame) scopes.push({ name: 'iframe', obj: arkoseFrame });
         let tapped = false;
-        if (arkoseFrame) {
-            const startSel = ['button:has-text("Start puzzle")', '[role="button"]:has-text("Start puzzle")', 'text=Start puzzle'];
+        let tappedIn = null;
+        for (const sc of scopes) {
             for (const sel of startSel) {
-                const h = await arkoseFrame.$(sel).catch(() => null);
-                if (!h) continue;
-                this.log(`[vision] 在 Arkose frame 内命中 Start puzzle（${sel}），点开题目`);
-                await h.click({ timeout: 5000 }).catch(() => {});
+                const loc = sc.obj.locator(sel).first();
+                if (!(await loc.count().catch(() => 0))) continue;
+                if (!(await loc.isVisible().catch(() => false))) continue;
+                this.log(`[vision] 在${sc.name}命中 Start puzzle（${sel}），点开题目`);
+                await loc.click({ timeout: 5000 }).catch(() => {});
                 tapped = true;
+                tappedIn = sc.obj;
                 break;
             }
-            if (tapped) {
-                // 渲染判据：frame 内出现尺寸>80 的 canvas/img/svg，或 body 文本不再是空壳文案
-                await arkoseFrame.waitForFunction(() => {
-                    const big = [...document.querySelectorAll('canvas, img, svg')].some((el) => {
-                        const r = el.getBoundingClientRect();
-                        return r.width > 80 && r.height > 80;
-                    });
-                    const txt = (document.body?.innerText || '').replace(/\s+/g, ' ');
-                    const stillShell = /Please solve this puzzle|Start puzzle/i.test(txt) && !big;
-                    return big || !stillShell;
-                }, { timeout: 20000 }).catch(() => {});
-                await this.page.waitForTimeout(600);
-            }
+            if (tapped) break;
         }
-        if (!tapped) this.log('[vision] 未在 frame 内找到 Start puzzle（可能题目已直接渲染）');
+        if (tapped) {
+            // 渲染判据：出现尺寸>80 的 canvas/img/svg，或正文不再是空壳文案
+            await tappedIn.waitForFunction(() => {
+                const big = [...document.querySelectorAll('canvas, img, svg')].some((el) => {
+                    const r = el.getBoundingClientRect();
+                    return r.width > 80 && r.height > 80;
+                });
+                const txt = (document.body?.innerText || '').replace(/\s+/g, ' ');
+                const stillShell = /Please solve this puzzle/i.test(txt) && !big;
+                return big || !stillShell;
+            }, { timeout: 20000 }).catch(() => {});
+            await this.page.waitForTimeout(800);
+        } else {
+            this.log('[vision] 主文档与 iframe 都未找到 Start puzzle（可能题目已直接渲染）');
+        }
 
         const container = await this.find('captchaFrames', { timeout: 2000 }).catch(() => null);
         const base64 = await shot(container?.el || this.page);

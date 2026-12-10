@@ -452,7 +452,14 @@ const EMAIL_MAGIC_LINK_SIGNUP = [
     // POST /api/arkose/on_for_user 200，没有任何 signup 请求 —— 注册被挑战拦住。
     // 这里必须再查一次，否则会变成「空等 180 秒收信」，把挑战拦截误记成站点不发信。
     // 挑战交给人工：热接管期间页面与出口不关；人工过完后自动重试一次提交并只认业务回执
-    { kind: 'captcha', timeout: 20000, handoffRetrySubmit: 'submitButton' },
+    // ★ 必须 optional：2026-12-09 实测 figma **常常根本不弹挑战**——提交后直接落
+    //   /verify?fuid=... 「Check your inbox」，信也发了。但 submitButton 的 requireSignupPost
+    //   只认 signup 请求，figma 实际只发 /api/arkose/on_for_user，于是 submitBlocked=true
+    //   把流程送进本步；本步原无 optional，找不到挑战就抛 CAPTCHA_BLOCKED，
+    //   把「注册已成功、信已发出」误判成「被挑战拦截」（与 notion 同一个坑）。
+    // 加了 optional 之后：无挑战→继续走 emailLink 取链接；真有挑战→emailLink 会等信超时，
+    // 仍是显式失败，不会静默误判成功。
+    { kind: 'captcha', timeout: 20000, optional: true, handoffRetrySubmit: 'submitButton' },
     // 必须精确匹配验证链接：figma 的验证信里 links 依次是
     //   https://www.figma.com?utm_source=...            ← logo，命中就会打开首页
     //   https://www.figma.com/email/link_redirect?link_uuid=figlink_...  ← 真正的验证链接
@@ -698,8 +705,14 @@ export const TARGETS = Object.freeze({
         id: 'google', label: 'Google / Gmail', sku: SKU.GOOGLE, tier: 'premium',
         signupUrl: 'https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp',
         emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        // 账号邮箱域就是 gmail.com —— 不写这条会落到 options.emailDomain（默认 example.com），
+        // 账本与身份树就会记成一个不存在的地址。
+        emailDomain: 'gmail.com',
         limits: { perEnvPerDay: 1, perIpPerDay: 2, minIntervalMs: 20 * 60_000 },
         warmup: { pages: 4, dwellMs: [8000, 20000] },
+        // 指纹目录由「身份根」推导，不再一次一随机：一个身份树下的账号共用一台设备，
+        // 复用同一 profile 时能带上登录态，避免 Google 把每次运行当成新设备（2026-12-09）。
+        identityBound: true,
         flow: [{ kind: 'delegate', handler: 'gmail' }]
     }),
     outlook: def({
