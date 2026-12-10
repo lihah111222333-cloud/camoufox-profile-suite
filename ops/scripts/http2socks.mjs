@@ -30,10 +30,16 @@ function arg(name, dflt = null) {
 
 const group = arg('group', process.env.EXIT_GROUP || 'vn-a07');
 const port = Number(arg('port', process.env.PROXY_PORT || 8888));
+// --upstream 直接给一条 socks5 串（edge 隧道 scanner_entry），跳过 tunnels.json 查表。
+// 用途：临时用 edge 新建的隧道做单变量出口测试，不必先写进注册表。
+const upstreamOverride = arg('upstream', process.env.H2S_UPSTREAM || '');
 
-const tunnels = JSON.parse(fs.readFileSync(path.join(ROOT, 'farm', 'state', 'tunnels.json'), 'utf8'));
-const raw = tunnels.groups?.[group]?.proxy;
-if (!raw) { console.error('tunnels.json 里没有分组 ' + group); process.exit(1); }
+let raw = upstreamOverride;
+if (!raw) {
+    const tunnels = JSON.parse(fs.readFileSync(path.join(ROOT, 'farm', 'state', 'tunnels.json'), 'utf8'));
+    raw = tunnels.groups?.[group]?.proxy;
+    if (!raw) { console.error('tunnels.json 里没有分组 ' + group + '（也可以直接用 --upstream 传一条 socks5 串）'); process.exit(1); }
+}
 
 // socks5h://scanner+SN:PASS@host:port  →  结构化
 const m = /^socks5h?:\/\/([^:]+):([^@]+)@([^:]+):(\d+)$/.exec(raw);

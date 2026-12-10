@@ -156,3 +156,99 @@ export async function fillSignupForm(page, { log = () => {}, firstName = 'John',
     log('① 表单完成 ' + email + ' | 密码已落盘并回读校验 OK');
     return { email, password };
 }
+
+/**
+ * resolveUsernameIfTaken —— Google 的「用户名已被占用」处理。
+ *
+ * Google 在 /signup/username 步会提示 "That username is taken. Try another."，
+ * 同时给出 "Available:xxx" 建议。之前只点 Next 会死循环（Next 没有提交新值）。
+ * 这里按优先级：先点 Google 给的建议 → 没有建议就自己换一个新名 → 最多 3 轮。
+ */
+export async function resolveUsernameIfTaken(page, { log = () => {} } = {}) {
+    for (let round = 0; round < 3; round += 1) {
+        const text = String(await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => ''));
+        const taken = /username is taken|已被占用/i.test(text);
+        if (!taken) return { resolved: true, rounds: round };
+
+        // 1) 优先采用 Google 给的建议（页面上是可点击的 "Available:xxx"）
+        const suggestion = /Available:\s*([A-Za-z0-9._-]{5,30})/.exec(text);
+        if (suggestion) {
+            const name = suggestion[1];
+            const clicked = await page.evaluate((n) => {
+                const nodes = Array.from(document.querySelectorAll('div,span,a,button'));
+                const hit = nodes.find((el) => (el.textContent || '').trim() === n);
+                if (hit) { hit.click(); return true; }
+                return false;
+            }, name).catch(() => false);
+            if (clicked) {
+                log('用户名被占用，采用 Google 建议: ' + name);
+                await page.waitForTimeout(800);
+                continue;
+            }
+        }
+
+        // 2) 没有建议，自己换一个
+        const fresh = 'u' + Math.random().toString(36).slice(2, 8) + Math.floor(Math.random() * 900 + 100);
+        const filled = await page.evaluate((n) => {
+            const inputs = Array.from(document.querySelectorAll('input'));
+            const el = inputs.find((i) => (i.name || '').toLowerCase().includes('user')) || inputs[0];
+            if (!el) return false;
+            el.focus();
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+            setter.call(el, n);
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return true;
+        }, fresh).catch(() => false);
+        if (!filled) return { resolved: false, rounds: round, reason: 'no-input' };
+        log('用户名被占用，换成新名: ' + fresh);
+        await page.waitForTimeout(500);
+        const next = page.locator('button:has-text("Next")').first();
+        if (await next.count().catch(() => 0)) await next.click().catch(() => {});
+        await page.waitForTimeout(2500);
+    }
+    return { resolved: false, rounds: 3 };
+}
+
+
+
+/**
+ * assertFingerprintCoherent —— 出码前的指纹自洽硬闸。
+ *
+ * 背景（2026-12-10 实测）：camoufox 以 os=macos 启动时，device-presets 会给出
+ * hardwareConcurrency=24/18/14，但 CPU/GPU 字符串是 Apple M1（最多 8 核），
+ * 组合自相矛盾，camoufox 自己会打 LeakWarning。带这种不一致出码，
+ * 连续多轮全部被 Google 要求补短信；改为 windows（自洽）后同一设备、
+ * 同一扫码方式两轮都直接免短信通过。
+ *
+ * 所以：出码前先自检，不自洽就抛错，不要白白消耗一次性 token 与设备配额。
+ */
+export async function assertFingerprintCoherent(page, { log = () => {} } = {}) {
+    const probe = await page.evaluate(() => ({
+        ua: navigator.userAgent || '',
+        platform: navigator.platform || '',
+        cores: navigator.hardwareConcurrency || 0,
+    })).catch(() => null);
+    if (!probe) { log('⚠ 指纹自检读不到，跳过'); return { ok: true, skipped: true }; }
+
+    const isMacUa = /Macintosh|Mac OS X/i.test(probe.ua) || /Mac/i.test(probe.platform);
+    const problems = [];
+    // Apple Silicon 最多 8~16 核（M3 Ultra 才 32，但那不是 UA 里会出现的消费机型组合）
+    if (isMacUa && probe.cores > 16) {
+        problems.push('macOS UA 但 hardwareConcurrency=' + probe.cores + '（Apple Silicon 不可能）');
+    }
+    // Windows 消费机型上限放宽到 32（HEDT/工作站存在）
+    if (!isMacUa && probe.cores > 32) {
+        problems.push('hardwareConcurrency=' + probe.cores + ' 超出常见消费机型');
+    }
+    if (problems.length) {
+        const msg = '指纹不自洽：' + problems.join('；') + '（ua=' + probe.ua.slice(0, 60) + '）';
+        log('✗ ' + msg);
+        const err = new Error(msg);
+        err.code = 'FINGERPRINT_INCOHERENT';
+        throw err;
+    }
+    log('指纹自检通过：cores=' + probe.cores + ' platform=' + probe.platform);
+    return { ok: true, cores: probe.cores, platform: probe.platform };
+}
+

@@ -10,7 +10,8 @@
  * 本模块只做「把二维码呈现出来 + 等人扫 + 轮询是否推进」，不驱动云手机、不占号、不发短信。
  */
 import { createRequire } from 'node:module';
-const require = createRequire('/tmp/qrtool/');
+// 从仓库自身解析依赖（node_modules 里有 pngjs/jsqr），不要硬编码 /tmp 路径
+const require = createRequire(import.meta.url);
 let jsQR = null;
 let PNG = null;
 try { jsQR = require('jsqr'); PNG = require('pngjs').PNG; } catch (e) { /* 由调用方降级 */ }
