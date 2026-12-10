@@ -387,3 +387,54 @@ App Attest 的 rpIdHash 取的是「发起进程的 App 身份」，在 YouTube 
     · iosguardChallengeExpirationSecondsOverride 说明 challenge 有服务端可调的有效期；
       我们实测到的「出码到取用超过 1~2 分钟就失败」，很可能就是这条在起作用
       —— 它是注册流程里我们唯一能靠「抢时间」改善的参数
+## 13. 第六轮：C2PARA 的字段是 SwiftProtobuf，静态挖不出、运行时一条 description 就能打全
+
+### 13.1 为什么静态挖不到
+
+C2PARA 那批消息在二进制里只以**类名**形式连续出现：
+
+    C2PARAEnrollIosRequest / C2PARACertificateGroup / C2PARAEnrollIosResponse
+    C2PARAChallengeInfo / C2PARACertificateProfile / C2PARACertificateProfile_Subject
+    C2PARAGetChallengeResponse / C2PARAGetIosChallengeRequest
+    C2PARAGetIosFleetKeyRequest / C2PARAGetIosFleetKeyResponse
+
+而字段名**不在**任何连续的 snake_case 串里（用游程扫描验证过：534 个 snake_case 游程，
+按 public_key/signature/key_id/nonce/certificate 组合筛选命中 0）。
+
+原因：这套是 Swift 实现（符号里有
+  googlemac_iPhone_Shared_Provenance_C2PA_RPC_RegistrationAuthorityRPCService_...）
+用的是 SwiftProtobuf，字段名编在 _protobuf_nameMap 的字节码里，不是明文表。
+
+对照：ObjC 的 GPB 消息（YTIAttestation* 等）才有可反射的 GPBDescriptor。
+这两套的取字段号办法不同，不能混用。
+
+### 13.2 运行时取 C2PARA 字段：用 SwiftProtobuf 的 text format
+
+SwiftProtobuf 的消息都实现 CustomStringConvertible，description 就是 text-format proto，
+带字段名和值。所以在拦截 EnrollIos / GetIosChallenge 的地方打印即可：
+
+    ```objc
+    // 在 C2PARARegistrationAuthorityRPCServiceInterceptor 里，或 hook 到 RPC 发出前
+    NSLog(@"[c2pa] REQ %@", request);          // SwiftProtobuf text format，含字段名
+    NSLog(@"[c2pa] RESP %@", response);
+    ```
+
+如果只想看原始字节（用于核对 varint 字段号）：
+
+    ```objc
+    NSData *d = [request data];         // SwiftProtobuf 生成的序列化方法，类名不同则用
+                                        // [request serializedDataAndReturnError:nil]
+    NSLog(@"[c2pa] hex %@", d);
+    ```
+
+### 13.3 两套消息的取字段办法对照表
+
+    ObjC + GPB：            [cls descriptor].fields → f.fieldNumber / f.name
+    Swift + SwiftProtobuf：  NSLog(@"%@", message) → text format 直接可读
+
+### 13.4 对注入方案的影响
+
+    · 不用再等我静态挖字段号了 —— 你注入后打一行 description 就全有
+    · 建议第一个 hook 就打在 Interceptor 上：它同时能看到请求与响应，
+      而且比 hook 具体业务方法更抗版本变化
+    · 拿到 text format 样本后，字段名与层级一目了然，然后再谈自己拼报文
