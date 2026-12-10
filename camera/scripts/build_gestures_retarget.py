@@ -151,73 +151,81 @@ class Rig:
 # ------------------------------------------------------------------ 生成主体
 def make_renderer(args):
     """加载模型并返回 (render, rig, meta)。render(dpitch, dyaw, droll, lip_target, dshift) -> BGR 帧。"""
-repo = os.path.expanduser(args.repo)
-if not os.path.isdir(repo):
-    raise SystemExit(f"[err] 找不到 LivePortrait 仓库 {repo}")
-sys.path.insert(0, repo)
-from src.config.inference_config import InferenceConfig          # noqa: E402
-from src.live_portrait_wrapper import LivePortraitWrapper       # noqa: E402
-from src.utils.crop import crop_image_by_bbox, _transform_img    # noqa: E402
+    repo = os.path.expanduser(args.repo)
+    if not os.path.isdir(repo):
+        raise SystemExit(f"[err] 找不到 LivePortrait 仓库 {repo}")
+    sys.path.insert(0, repo)
+    from src.config.inference_config import InferenceConfig          # noqa: E402
+    from src.live_portrait_wrapper import LivePortraitWrapper       # noqa: E402
+    from src.utils.crop import crop_image_by_bbox, _transform_img    # noqa: E402
 
-cfg = InferenceConfig(device_id=args.device,
-                      flag_use_half_precision=not args.no_half,
-                      flag_force_cpu=False,
-                      flag_do_crop=False,
-                      flag_pasteback=False,
-                      flag_stitching=False,
-                      flag_relative_motion=True)
-rig = Rig(args)
-t0 = time.time()
-wrapper = LivePortraitWrapper(inference_cfg=cfg)
-print(f"[i] 模型就绪 {time.time()-t0:.1f}s device={wrapper.device}", flush=True)
+    cfg = InferenceConfig(device_id=args.device,
+                          flag_use_half_precision=not args.no_half,
+                          flag_force_cpu=False,
+                          flag_do_crop=False,
+                          flag_pasteback=False,
+                          flag_stitching=False,
+                          flag_relative_motion=True)
+    rig = Rig(args)
+    t0 = time.time()
+    wrapper = LivePortraitWrapper(inference_cfg=cfg)
+    print(f"[i] 模型就绪 {time.time()-t0:.1f}s device={wrapper.device}", flush=True)
 
-rgb = load_source(args.source, args.source_index)
-bbox = face_bbox(rgb)
-crop = make_crop(rgb, bbox, args.crop_scale, args.dsize, crop_image_by_bbox)
-img_crop = crop["img_crop"]
-M_c2o = crop["M_c2o"]
-img_crop_256 = cv2.resize(img_crop, (256, 256), interpolation=cv2.INTER_AREA)
-mask = build_mask(rgb.shape, bbox, grow=args.mask_grow)
+    rgb = load_source(args.source, args.source_index)
+    bbox = face_bbox(rgb)
+    crop = make_crop(rgb, bbox, args.crop_scale, args.dsize, crop_image_by_bbox)
+    img_crop = crop["img_crop"]
+    M_c2o = crop["M_c2o"]
+    img_crop_256 = cv2.resize(img_crop, (256, 256), interpolation=cv2.INTER_AREA)
+    mask = build_mask(rgb.shape, bbox, grow=args.mask_grow)
 
-I_s = wrapper.prepare_source(img_crop_256)
-kp_info = wrapper.get_kp_info(I_s)
-f_s = wrapper.extract_feature_3d(I_s)
-x_s = wrapper.transform_keypoint(kp_info)
-pose0 = tuple(float(v) for v in kp_info["pitch"].flatten()) + \
-    tuple(float(v) for v in kp_info["yaw"].flatten()) + \
-    tuple(float(v) for v in kp_info["roll"].flatten())
-print(f"[i] 源图 {rgb.shape[1]}x{rgb.shape[0]} 人脸框 {bbox} 裁剪 {args.crop_scale}x "
-      f"模型估出 pose(pitch,yaw,roll)={pose0}", flush=True)
+    I_s = wrapper.prepare_source(img_crop_256)
+    kp_info = wrapper.get_kp_info(I_s)
+    f_s = wrapper.extract_feature_3d(I_s)
+    x_s = wrapper.transform_keypoint(kp_info)
+    pose0 = tuple(float(v) for v in kp_info["pitch"].flatten()) + \
+        tuple(float(v) for v in kp_info["yaw"].flatten()) + \
+        tuple(float(v) for v in kp_info["roll"].flatten())
+    print(f"[i] 源图 {rgb.shape[1]}x{rgb.shape[0]} 人脸框 {bbox} 裁剪 {args.crop_scale}x "
+          f"模型估出 pose(pitch,yaw,roll)={pose0}", flush=True)
 
-H, W = rgb.shape[:2]
-out_w, out_h = (int(v) for v in args.size.lower().split("x"))
+    H, W = rgb.shape[:2]
+    out_w, out_h = (int(v) for v in args.size.lower().split("x"))
 
-def lip_delta(ratio_target: float) -> torch.Tensor:
-    t = torch.tensor([[rig.lip_src, ratio_target]], dtype=torch.float32, device=wrapper.device)
-    return wrapper.retarget_lip(x_s, t)
+    def lip_delta(ratio_target: float) -> torch.Tensor:
+        t = torch.tensor([[rig.lip_src, ratio_target]], dtype=torch.float32, device=wrapper.device)
+        return wrapper.retarget_lip(x_s, t)
 
-def render(dpitch: float, dyaw: float, droll: float, lip_target=None, dshift: float = 0.0) -> np.ndarray:
-    info = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in kp_info.items()}
-    if dpitch:
-        info["pitch"] = info["pitch"] + float(dpitch)
-    if dyaw:
-        info["yaw"] = info["yaw"] + float(dyaw)
-    if droll:
-        info["roll"] = info["roll"] + float(droll)
-    if dshift:
-        info["t"] = info["t"].clone()
-        info["t"][:, 1] += float(dshift)
-    kp_d = wrapper.transform_keypoint(info)
-    if lip_target is not None:
-        kp_d = kp_d + lip_delta(float(lip_target))
-    out = wrapper.warp_decode(f_s, x_s, kp_d)
-    face_crop = wrapper.parse_output(out["out"])[0]          # RGB 512x512
-    face_full = _transform_img(face_crop, M_c2o, dsize=(W, H))
-    frame = (mask * face_full + (1.0 - mask) * rgb).astype(np.uint8)
-    if (out_w, out_h) != (W, H):
-        frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
-    return frame
-    return render, rig, {"pose0": pose0, "size": (out_w, out_h), "bbox": bbox, "src_size": (W, H)}
+    def render(dpitch: float, dyaw: float, droll: float, lip_target=None, dshift: float = 0.0) -> np.ndarray:
+        info = {k: (v.clone() if torch.is_tensor(v) else v) for k, v in kp_info.items()}
+        if dpitch:
+            info["pitch"] = info["pitch"] + float(dpitch)
+        if dyaw:
+            info["yaw"] = info["yaw"] + float(dyaw)
+        if droll:
+            info["roll"] = info["roll"] + float(droll)
+        if dshift:
+            info["t"] = info["t"].clone()
+            info["t"][:, 1] += float(dshift)
+        kp_d = wrapper.transform_keypoint(info)
+        if lip_target is not None:
+            kp_d = kp_d + lip_delta(float(lip_target))
+        out = wrapper.warp_decode(f_s, x_s, kp_d)
+        face_crop = wrapper.parse_output(out["out"])[0]          # RGB 512x512
+        face_full = _transform_img(face_crop, M_c2o, dsize=(W, H))
+        frame = (mask * face_full + (1.0 - mask) * rgb).astype(np.uint8)
+        if (out_w, out_h) != (W, H):
+            frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
+        return frame
+
+    return render, rig, {
+        "pose0": pose0,
+        "size": (out_w, out_h),
+        "bbox": bbox,
+        "src_size": (W, H),
+        "img_crop": img_crop,
+        "mask": mask,
+    }
 
 
 def main() -> None:
@@ -251,6 +259,9 @@ def main() -> None:
     args = ap.parse_args()
 
     render, rig, _meta = make_renderer(args)
+    out_w, out_h = _meta["size"]
+    img_crop = _meta["img_crop"]
+    mask = _meta["mask"]
 
     # ---- 标定模式：只出关键帧，方便肉眼核对方向/幅度/清晰度
     if args.probe:

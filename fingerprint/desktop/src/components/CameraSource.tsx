@@ -354,6 +354,23 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
 
 
 
+    const openTestPage = async () => {
+        setBusy(true);
+        try {
+            const res = await fetch("/api/camera/test-page", {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: JSON.stringify({ profile, profileId })
+            });
+            const body = await res.json().catch(() => ({}));
+            setGestureNote(body.ok ? `测试页已打开：${body.url}` : (body.message || "打开失败"));
+        } catch (error) {
+            setGestureNote(`打开失败：${String(error)}`);
+        } finally {
+            setBusy(false);
+        }
+    };
+
     // ---- 写入 ----
     async function post(payload: unknown, okText: string) {
         setBusy(true);
@@ -508,6 +525,24 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                     <div style={{ flex: 1, minWidth: 260 }}>
                         {!readOnly && (
                             <>
+                                {/* 自检入口：独立一行，primary 样式，避免夹在一排 ghost 按钮里看不见 */}
+                                <div style={{
+                                    display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap",
+                                    marginTop: 10, padding: "8px 10px", borderRadius: 8,
+                                    background: "rgba(255,140,0,0.08)", border: "1px solid rgba(255,140,0,0.35)"
+                                }}>
+                                    <button
+                                        type="button"
+                                        style={{ ...btnStyle, background: "#e8720c", color: "#fff", border: "none", fontWeight: 600 }}
+                                        disabled={busy}
+                                        onClick={() => void openTestPage()}
+                                    >
+                                        在环境里打开测试页
+                                    </button>
+                                    <span style={{ fontSize: 12, color: "var(--muted, #999)" }}>
+                                        会在运行中的环境新开一页，显示站点实际拿到的画面
+                                    </span>
+                                </div>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
                                     <input
                                         ref={fileRef}

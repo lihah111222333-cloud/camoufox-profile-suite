@@ -12,10 +12,80 @@ import http from 'node:http';
 // dev-synced App 的 legacy 目录）。全部失败时降级为 null，不影响服务启动。
 // 注意：store.mjs 的 sources.json 读的是「被加载模块所在目录」，所以顺序必须稳定，
 // 否则同一台机器上会出现两份互不可见的 sources.json。
+const cameraPackCache = new Map();   // profile -> { at, pack }
 const cameraLaunchState = new Map();   // profileId -> { injected, mode, at, error }
+const sharp = (() => { try { return require('sharp'); } catch { return null; } })();
+const loadCameraPack = async (profileName) => {
+    const cached = cameraPackCache.get(profileName);
+    if (cached && Date.now() - cached.at < 120000) return cached.pack;
+    const base = process.env.CAMERA_FEED_BASE || 'http://192.168.3.10:29291';
+    try {
+        const r = await fetch(`${base}/pack?w=384&q=70&n=16`, { signal: AbortSignal.timeout(20000) });
+        const pack = await r.json();
+        cameraPackCache.set(profileName, { at: Date.now(), pack });
+        return pack;
+    } catch {
+        return {};
+    }
+};
+const FACECAM_ROOT = '/tmp/facecam';
+const getFacecamDir = (profileId) => {
+    const safe = String(profileId || 'default').trim().replace(/[^a-zA-Z0-9._@-]/g, '_') || 'default';
+    return path.join(FACECAM_ROOT, safe);
+};
+const writeFileAtomicSync = (filePath, content) => {
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    const tmp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, content, 'utf8');
+    fs.renameSync(tmp, filePath);
+};
+const writeFacecamDiskPack = (profileId, cameraOptions, pack) => {
+    const dir = getFacecamDir(profileId);
+    const width = Number(cameraOptions?.width) > 0 ? Math.round(Number(cameraOptions.width)) : 399;
+    const height = Number(cameraOptions?.height) > 0 ? Math.round(Number(cameraOptions.height)) : 720;
+    const fps = Number(cameraOptions?.fps) > 0 ? Math.min(60, Math.round(Number(cameraOptions.fps))) : 30;
+    const label = String(cameraOptions?.label || 'FaceTime HD Camera');
+    const deviceId = String(cameraOptions?.deviceId || 'default');
+
+    let idle = [];
+    const actions = {};
+    if (pack && typeof pack === 'object' && Array.isArray(pack.idle) && pack.idle.length > 0) {
+        idle = pack.idle.filter((x) => typeof x === 'string' && x.length > 0);
+        for (const [k, v] of Object.entries(pack)) {
+            if (k === 'idle' || !Array.isArray(v)) continue;
+            const clean = v.filter((x) => typeof x === 'string' && x.length > 0);
+            if (clean.length > 0) actions[k] = clean;
+        }
+    }
+    if (idle.length === 0 && typeof cameraOptions?.image === 'string') {
+        const stripped = cameraOptions.image.replace(/^data:image\/[^;]+;base64,/i, '').trim();
+        if (stripped) idle = [stripped];
+    }
+    if (idle.length === 0) {
+        return { ok: false, dir, idleCount: 0, actionNames: [], width, height, fps };
+    }
+    fs.mkdirSync(dir, { recursive: true });
+    writeFileAtomicSync(path.join(dir, 'config.json'), JSON.stringify({ width, height, fps, label, deviceId }));
+    writeFileAtomicSync(path.join(dir, 'idle.json'), JSON.stringify(idle));
+    writeFileAtomicSync(path.join(dir, 'actions.json'), JSON.stringify(actions));
+    writeFileAtomicSync(path.join(dir, 'action'), '');
+    return { ok: true, dir, idleCount: idle.length, actionNames: Object.keys(actions), width, height, fps };
+};
+const writeFacecamAction = (profileId, action, ms = 1500) => {
+    const dir = getFacecamDir(profileId);
+    const actionPath = path.join(dir, 'action');
+    if (!fs.existsSync(dir)) return { ok: false, path: actionPath };
+    const payload = action === 'reset' ? '' : JSON.stringify({ action: String(action), ms: Number(ms) > 0 ? Number(ms) : 1500, ts: Date.now() });
+    writeFileAtomicSync(actionPath, payload);
+    return { ok: true, path: actionPath };
+};
 const cameraInject = await (async () => {
-    for (const spec of ['../../camera/inject/camoufox-camera.mjs', '../camera/inject/camoufox-camera.mjs',
-                        '../shared/camera-inject/camoufox-camera.mjs', './camera/inject/camoufox-camera.mjs']) {
+    for (const spec of [
+        '../shared/camera-inject/camoufox-camera.mjs',
+        '../../camera/inject/camoufox-camera.mjs',
+        '../camera/inject/camoufox-camera.mjs',
+        './camera/inject/camoufox-camera.mjs'
+    ]) {
         try {
             return await import(new URL(spec, import.meta.url).href);
         } catch {
@@ -8162,7 +8232,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             && options.preferNativeOpen !== true
             && cameraInject
             && isPackageEntryResolvable('playwright-core', import.meta)
-            && cameraInject.resolveCameraOptions(undefined, profile?.name || profile?.id)
+            && (cameraInject.resolveCameraOptions(undefined, profile?.name)
+                || (profile?.id ? cameraInject.resolveCameraOptions(undefined, profile.id) : null))
         );
         const startPagePath = writeProfileStartPage(runtimeRoot, {
             profile,
@@ -8316,6 +8387,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         let flushTimer = null;
         let closingPromise = null;
         const session = {
+            profileId: profile.id,
+            profileName: profile.name || '',
+            name: profile.name || '',
+            profile: { id: profile.id, name: profile.name || '' },
             child: null,
             pid: null,
             hud: null,
@@ -8481,20 +8556,53 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 const { firefox } = await import('playwright-core');
                 const geoPermissionPref = launchBundle.firefoxUserPrefs?.['permissions.default.geo'];
                 const shouldPassPlaywrightGeo = geoPermissionPref !== 0;
-                // 摄像头注入：桌面启动这条路以前完全没挂注入器，导致页面里 gUM 仍是原生（e2e 实测）
-                const cameraOptions = cameraInject
-                    ? cameraInject.resolveCameraOptions(undefined, profile?.name || profile?.id)
+                // 内核级摄像头注入：拉取帧包并落盘到 /tmp/facecam/<profileId>/，由 Camoufox 父进程 actor 读盘推送给子进程
+                let cameraOptions = cameraInject
+                    ? (cameraInject.resolveCameraOptions(undefined, profile?.name)
+                        || (profile?.id ? cameraInject.resolveCameraOptions(undefined, profile.id) : null))
                     : null;
-                // 摄像头注入通过 canvas.captureStream() 拦截 getUserMedia，禁止写入全局
+                let kernelCameraFeed = null;
+                if (cameraOptions) {
+                    const pack = await loadCameraPack(profile?.name || profile?.id);
+                    try {
+                        kernelCameraFeed = writeFacecamDiskPack(profile?.id || profile?.name || 'default', cameraOptions, pack);
+                    } catch (error) {
+                        console.error('[camera.kernel.disk.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
+                    }
+                }
+                // 摄像头注入通过内核层 JSWindowActor + 页面 realm canvas.captureStream() 拦截 getUserMedia，禁止写入全局
                 // media.navigator.permission.disabled=true / permissions.default.camera=1
                 // （否则会破坏 WebRTC mDNS 隐藏导致宿主机内网/TUN IPv6 泄漏并触发未授权权限异常）。
-                const mergedPrefs = launchBundle.firefoxUserPrefs;
+                const mergedPrefs = {
+                    ...launchBundle.firefoxUserPrefs,
+                    // Camoufox 加固默认关闭 canvas.captureStream —— 虚拟摄像头靠它采集画布，必须打开
+                    'canvas.capturestream.enabled': true,
+                    ...(kernelCameraFeed?.ok
+                        ? {
+                            'camoufox.camera.enabled': true,
+                            'camoufox.camera.dir': kernelCameraFeed.dir,
+                            'camoufox.camera.profile': String(profile?.id || profile?.name || 'default'),
+                            'camoufox.camera.width': kernelCameraFeed.width,
+                            'camoufox.camera.height': kernelCameraFeed.height,
+                            'camoufox.camera.fps': kernelCameraFeed.fps,
+                            'camoufox.camera.label': String(cameraOptions?.label || 'FaceTime HD Camera'),
+                            'camoufox.camera.deviceId': String(cameraOptions?.deviceId || 'default')
+                        }
+                        : { 'camoufox.camera.enabled': false })
+                };
+                const launchEnv = kernelCameraFeed?.ok
+                    ? {
+                        ...nativeLogEnv,
+                        CAMOUFOX_FACECAM_DIR: kernelCameraFeed.dir,
+                        CAMOUFOX_FACECAM_PROFILE: String(profile?.id || profile?.name || 'default')
+                    }
+                    : nativeLogEnv;
                 const pwContext = await firefox.launchPersistentContext(browserDataDir, {
                     executablePath: executable,
                     headless: false,
                     timeout: 40_000,
                     args: ['--no-remote'],
-                    env: nativeLogEnv,
+                    env: launchEnv,
                     firefoxUserPrefs: mergedPrefs,
                     viewport: null,
                     colorScheme: null,
@@ -8506,16 +8614,56 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     ...(shouldPassPlaywrightGeo ? { geolocation: geoLocale.geolocation } : {})
                 });
                 session.pwContext = pwContext;
-                if (cameraOptions && cameraInject) {
-                    try {
-                        const armed = await cameraInject.installCameraInjection(pwContext, cameraOptions);
-                        session.cameraInjected = Boolean(armed);
-                        cameraLaunchState.set(profile?.id, { injected: Boolean(armed), mode: cameraOptions.mode, at: new Date().toISOString(), options: { w: cameraOptions.width, h: cameraOptions.height } });
-                        console.log('[camera.inject]', JSON.stringify({ profile: profile?.name, armed, mode: cameraOptions.mode }));
-                    } catch (error) {
-                        session.cameraInjected = false;
-                        cameraLaunchState.set(profile?.id, { injected: false, at: new Date().toISOString(), error: error?.message });
-                        console.error('[camera.inject.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
+                // 自检页：定时器在这里就先排好，后面任何一段抛错都不影响它执行
+                if (process.env.CAMERA_SELFTEST !== '0') {
+                    const selfTestUrl = process.env.CAMERA_SELFTEST_URL || 'http://127.0.0.1:18080/';
+                    const logPath = '/tmp/facecam/selftest.log';
+                    setTimeout(async () => {
+                        try {
+                            fs.mkdirSync('/tmp/facecam', { recursive: true });
+                            fs.appendFileSync(logPath, `${new Date().toISOString()} opening ${selfTestUrl}\n`);
+                            const pg = await pwContext.newPage();
+                            await pg.goto(selfTestUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+                            fs.appendFileSync(logPath, `${new Date().toISOString()} opened ok pages=${pwContext.pages().length}\n`);
+                        } catch (error) {
+                            try { fs.appendFileSync(logPath, `${new Date().toISOString()} failed: ${error?.message}\n`); } catch (_) {}
+                        }
+                    }, 4000);
+                }
+                if (cameraOptions) {
+                    // Playwright addInitScript 注入已降级为仅日志，避免与内核层 JSWindowActor 覆盖互相打架
+                    const armed = Boolean(kernelCameraFeed?.ok);
+                    session.cameraInjected = armed;
+                    cameraLaunchState.set(profile?.id, {
+                        injected: armed,
+                        mode: 'kernel',
+                        dir: kernelCameraFeed?.dir || null,
+                        idleCount: kernelCameraFeed?.idleCount || 0,
+                        actions: kernelCameraFeed?.actionNames || [],
+                        at: new Date().toISOString(),
+                        options: {
+                            w: kernelCameraFeed?.width || cameraOptions.width,
+                            h: kernelCameraFeed?.height || cameraOptions.height,
+                            fps: kernelCameraFeed?.fps || cameraOptions.fps
+                        }
+                    });
+                    console.log('[camera.inject]', JSON.stringify({
+                        profile: profile?.name,
+                        profileId: profile?.id,
+                        armed,
+                        mode: 'kernel',
+                        dir: kernelCameraFeed?.dir || null,
+                        idleCount: kernelCameraFeed?.idleCount || 0,
+                        actions: kernelCameraFeed?.actionNames || []
+                    }));
+                    // 自检页自动打开（默认开；CAMERA_SELFTEST=0 关闭）：不用找任何按钮，启动即可看到画面
+                    if (process.env.CAMERA_SELFTEST !== '0') {
+                        const selfTestUrl = process.env.CAMERA_SELFTEST_URL || 'http://127.0.0.1:18080/';
+                        setTimeout(() => {
+                            pwContext.newPage()
+                                .then((pg) => pg.goto(selfTestUrl, { waitUntil: 'domcontentloaded', timeout: 15000 }))
+                                .catch((error) => console.error('[camera.selftest.failed]', error?.message));
+                        }, 2500);
                     }
                 }
                 if (isLaunchCancelled()) {
@@ -17235,6 +17383,44 @@ const server = http.createServer(async (req, res) => {
     }
     const activePort = getBoundServerPort();
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
+    // ---- 摄像头帧包：向节点取缩略帧（cv2 侧缩小），内联给页面，零网络播放 ----
+    if (reqUrl.pathname === '/api/camera/pack') {
+        const wanted = reqUrl.searchParams.get('profile') || '';
+        const cached = cameraPackCache.get(wanted);
+        if (!cached || Date.now() - cached.at > 120000) {
+            const base = process.env.CAMERA_FEED_BASE || 'http://192.168.3.10:29291';
+            try {
+                const r = await fetch(`${base}/pack?w=384&q=70&n=16`, { signal: AbortSignal.timeout(20000) });
+                const pack = await r.json();
+                cameraPackCache.set(wanted, { at: Date.now(), pack });
+            } catch (error) {
+                sendJson(res, 504, { ok: false, message: `pack upstream failed: ${error?.message}` });
+                return;
+            }
+        }
+        sendJson(res, 200, { ok: true, pack: cameraPackCache.get(wanted).pack });
+        return;
+    }
+
+    // ---- 摄像头帧：同源代理（指纹环境里 LAN 直连被代理隔离，页面只能走本机回环） ----
+    if (reqUrl.pathname === '/camera/frame.jpg') {
+        const target = process.env.CAMERA_FEED_URL || 'http://192.168.3.10:29291/frame.jpg';
+        try {
+            const upstream = await fetch(target, { cache: 'no-store', signal: AbortSignal.timeout(3000) });
+            const buf = Buffer.from(await upstream.arrayBuffer());
+            res.writeHead(upstream.ok ? 200 : 502, {
+                'Content-Type': upstream.headers.get('content-type') || 'image/jpeg',
+                'Content-Length': buf.length,
+                'Cache-Control': 'no-store',
+                'Access-Control-Allow-Origin': '*'
+            });
+            res.end(buf);
+        } catch (error) {
+            sendJson(res, 504, { ok: false, message: `frame upstream failed: ${error?.message}` });
+        }
+        return;
+    }
+
     // ---- 摄像头：返回与页面注入完全相同的那段脚本（面板 iframe 执行它 → 所见即所得） ----
     if (reqUrl.pathname === '/api/camera/init-script') {
         if (!cameraInject) {
@@ -17253,6 +17439,10 @@ const server = http.createServer(async (req, res) => {
         const hOverride = Number(reqUrl.searchParams.get('h') || 0);
         if (fpsOverride > 0) cfg = { ...cfg, fps: Math.min(30, fpsOverride) };
         if (wOverride > 0 && hOverride > 0) cfg = { ...cfg, width: wOverride, height: hOverride };
+        // pack 模式：把缩略帧包内联进脚本，页面零网络即可播放
+        if (cfg.mode === 'pack') {
+            cfg = { ...cfg, pack: await loadCameraPack(wanted) };
+        }
         const source = cameraInject.buildInitSource(cfg);
         res.writeHead(200, {
             'Content-Type': 'text/javascript; charset=utf-8',
@@ -17260,6 +17450,54 @@ const server = http.createServer(async (req, res) => {
             'Cache-Control': 'no-store'
         });
         res.end(source);
+        return;
+    }
+
+    // ---- 摄像头测试页：在已运行的环境里新开一页自检（内核注入的可视验证） ----
+    if (reqUrl.pathname === '/api/camera/test-page') {
+        const body = req.method === 'POST'
+            ? await readJsonBody(req, 64 * 1024).catch(() => ({}))
+            : {};
+        const candidates = [
+            body.profileId, reqUrl.searchParams.get('profileId'),
+            body.profile, reqUrl.searchParams.get('profile'),
+            body.profileName
+        ].filter((x) => typeof x === 'string' && x.length > 0);
+        const target = body.url || reqUrl.searchParams.get('url') || 'http://127.0.0.1:18080/';
+
+        const pick = () => {
+            for (const key of candidates) {
+                const direct = activeLocalProcesses.get(key);
+                if (direct?.pwContext) return direct;
+                for (const [id, proc] of activeLocalProcesses.entries()) {
+                    if (id === key || proc?.profileId === key || proc?.profile?.id === key
+                        || proc?.profileName === key || proc?.profile?.name === key || proc?.name === key) {
+                        if (proc?.pwContext) return proc;
+                    }
+                }
+            }
+            // 只有一个环境在跑时直接用它，避免键不匹配导致误报
+            const running = [...activeLocalProcesses.values()].filter((x) => x?.pwContext);
+            return running.length === 1 ? running[0] : null;
+        };
+
+        try {
+            const session = pick();
+            if (!session?.pwContext) {
+                sendJson(res, 409, {
+                    ok: false,
+                    message: '该环境未运行，先启动环境',
+                    running: [...activeLocalProcesses.keys()],
+                    candidates
+                });
+                return;
+            }
+            const pg = await session.pwContext.newPage();
+            await pg.goto(target, { waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+            sendJson(res, 200, { ok: true, url: target });
+        } catch (error) {
+            sendJson(res, 500, { ok: false, message: error?.message });
+        }
         return;
     }
 
@@ -17326,17 +17564,28 @@ const server = http.createServer(async (req, res) => {
             }
             // 找到该环境的运行会话（activeLocalProcesses 以 profileId 为键）
             let session = activeLocalProcesses.get(wanted) || null;
+            let resolvedProfileId = session ? wanted : '';
             if (!session) {
                 for (const [id, proc] of activeLocalProcesses.entries()) {
                     if (id === wanted || proc?.profileName === wanted || proc?.name === wanted) {
                         session = proc;
+                        resolvedProfileId = id;
                         break;
                     }
                 }
             }
+            const kernelTargetId = resolvedProfileId || wanted;
+            let kernelAction = { ok: false, path: null };
+            try {
+                if (kernelTargetId) {
+                    kernelAction = writeFacecamAction(kernelTargetId, action, holdMs);
+                }
+            } catch (error) {
+                console.error('[camera.gesture.disk.failed]', JSON.stringify({ profile: kernelTargetId, action, error: error?.message }));
+            }
             const pages = session?.pwContext?.pages?.() || [];
             const page = pages.find((p) => !p.isClosed?.()) || null;
-            if (!page) {
+            if (!page && !kernelAction.ok) {
                 sendJson(res, 409, { ok: false, message: '该环境未在运行，先启动环境再触发动作' });
                 return;
             }
@@ -17376,15 +17625,22 @@ const server = http.createServer(async (req, res) => {
                 served = { ok: false, message: error?.message };
             }
 
-            const applied = await page.evaluate(
-                ({ a, ms }) => (typeof window.__CAMERA_GESTURE__ === 'function'
-                    ? window.__CAMERA_GESTURE__(a, ms)
-                    : false),
-                { a: action, ms: holdMs }
-            );
-            const ok = Boolean(applied) || Boolean(served?.ok);
+            let applied = false;
+            if (page) {
+                try {
+                    applied = await page.evaluate(
+                        ({ a, ms }) => (typeof window.__CAMERA_GESTURE__ === 'function'
+                            ? window.__CAMERA_GESTURE__(a, ms)
+                            : false),
+                        { a: action, ms: holdMs }
+                    );
+                } catch {
+                    applied = false;
+                }
+            }
+            const ok = Boolean(kernelAction.ok) || Boolean(applied) || Boolean(served?.ok);
             sendJson(res, ok ? 200 : 409, ok
-                ? { ok: true, action, ms: holdMs, page: Boolean(applied), clip: served?.ok ? served.frames : null }
+                ? { ok: true, action, ms: holdMs, kernelFile: kernelAction.ok ? kernelAction.path : null, page: Boolean(applied), clip: served?.ok ? served.frames : null }
                 : { ok: false, message: '页面里没有摄像头注入（先给该环境配摄像头并重启）' });
             return;
         } catch (error) {
