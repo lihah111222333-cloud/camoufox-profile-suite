@@ -1437,7 +1437,15 @@ export function buildCoherentLaunchSpec(opts = {}) {
         ...(extraConfig || {})
     };
 
+    // 摄像头注入启用时放开摄像头权限，避免权限弹窗打断；未设置时不改变任何行为
+    const cameraPrefs = (typeof process !== 'undefined' && process.env?.CAMERA_INJECT_URL)
+        ? {
+            'media.navigator.permission.disabled': true,
+            'permissions.default.camera': 1
+        }
+        : {};
     const firefoxUserPrefs = {
+        ...cameraPrefs,
         ...geometry.firefox_user_prefs,
         ...(resolvedHardware.cpuIdentityPref
             ? { 'general.cpu_identity': resolvedHardware.cpuIdentityPref }

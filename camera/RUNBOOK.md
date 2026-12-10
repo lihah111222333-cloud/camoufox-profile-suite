@@ -1,0 +1,116 @@
+# camera 运行手册（2026-12-10 定版）
+
+> 仓库内路径以 `camera/` 为根；节点上的部署目录仍是 `~/facecam`，两者不同，见 [configs/README.md](configs/README.md)。
+
+## 拓扑
+
+```
+                   ┌── 直连 LAN ────────────── 192.168.3.11:8089 ──┐
+Mac (192.168.3.198)┤                                              ├─ f9b3 (GB10) serve.py  :8089
+                   ├── 本机 netd zstd-ad ──── 127.0.0.1:29190 ─────┤   （systemd --user 自愈）
+                   └── 公网 tp5 ────────────── 156.240.236.16:29190┘
+                                              └ vpn1:19090 ← f9b3 反向隧道
+```
+
+三条路都指向 f9b3 上同一个服务，随便选；实测吞吐差 4 倍，所以：
+
+| 路径 | 帧率 | 带宽 | 适用 |
+|---|---|---|---|
+| **直连 LAN + H.264** | **26.1 fps** | **1.84 Mbps** | 首选：整帧视频、实时换脸 |
+| 直连 LAN + MJPEG | 12–24 fps | 10–20 Mbps | 旧路径，仅兼容用 |
+| 本机 netd（zstd 双向字典） | 5.3 fps | 4.5 Mbps | 只能走 `/swap` 小块、控制面 |
+| 公网 tp5 回退 | 同 netd | — | 不在局域网时用 |
+
+netd 那条 4.5 Mbps 是 tp4 pipe 的硬上限（4 条并发合计反而更低，确认不是 SSH 窗口）。
+`auto_dict=1` 字典已在 `~/.tp4-netd/dict/tx.dict` 训练中，对 JPEG 收益很小，对小块/JSON 有效。
+
+## 端点
+
+| 端点 | 用途 |
+|---|---|
+| `GET /health` | 状态（帧数/分辨率/fps/uptime） |
+| `GET /stream.mjpg` | MJPEG 整帧流 |
+| `GET /frame.jpg` | 单帧，站点"拍照"环节直接喂 |
+| `POST /swap` | 人脸小块推理，请求体 JPEG，回包 JPEG + `X-Mode` 头 |
+| `GET /stream.h264` | **H.264 Annex-B，4 字节大端长度 + AU 分帧；720p30 实测 26.1 fps / 1.84 Mbps** |
+
+`serve.py` 的 `/swap` 现在是 `X-Mode: passthrough`（原样回传）；inswapper 权重落到
+`~/facecam/models/inswapper_128.onnx` 后自动切 `onnx`，接口契约不变。
+
+## 启停
+
+```bash
+# f9b3（GB10，局域网最优节点，load 0.88）
+ssh -o ControlMaster=no -o ControlPath=none spark-f9b3
+systemctl --user status|restart|stop facecam      # Restart=always + Linger=yes，掉线自动拉起
+journalctl --user -u facecam -n 50 --no-pager
+
+# tp5（公网回退跳点）
+ssh tp5
+systemctl status|restart facecam-hop              # 0.0.0.0:29190 → vpn1:19090
+
+# 本机 netd 映射（zstd-ad 通道）
+#   ~/.tp4-netd/etc/netd-mac.ini 的 tcp_map 里加了 127.0.0.1:29190->192.168.3.11:8089
+launchctl kickstart -k gui/$(id -u)/com.tp4.netd-v4-pipe
+```
+
+## 指纹浏览器摄像头注入（不用 OBS）
+
+Chromium 原生开关，通过 AdsPower 本地 API 的 `launch_args` 传进去：
+
+```bash
+cd /Volumes/hello/wj/gmail-account-creator/camera/browser_camera
+export ADS_KEY='AdsPower 设置/API 面板里的 key'
+export ADS_USER='环境 user_id'
+bash inject.sh
+python3 probe.py --port 18080     # 浏览器开 http://127.0.0.1:18080/ 自检回传
+```
+
+素材：[fake_cam.mjpeg](fake_cam.mjpeg)（640×480/30fps/20s/5.4 MB，首选）、
+[fake_cam.y4m](fake_cam.y4m)（未压缩备选）。Chromium 只认 `.y4m` / `.mjpeg`。
+
+## 踩过的坑（省得再查一遍）
+
+1. **`pkill -f` 会杀掉自己**：ssh 远端命令里带 `run.sh` / `serve.py` 字样时，
+   `pkill -f "[r]un\.sh"` 仍会匹配自己的 bash 命令行 → 会话当场断。改成按 PID 杀。
+2. **沙箱挡住 `~/.ssh` 控制套接字**：报 `unix_listener: cannot bind to path ...`，
+   所有 ssh/rsync 加 `-o ControlMaster=no -o ControlPath=none`。
+3. **`setsid -f` 在这台机器上撑不住**：会话结束后子进程被清。用 `systemd --user`
+   （该机 `Linger=yes`，重启也在）。
+4. **`netd -c /tmp/x.ini` 报 `untrusted configuration path`**：配置必须放 `/etc` 下。
+5. **`tcp_map` 里塞新服务不走 lane**：`tp4-ssh-rankN.internal` 在 spark 侧被固定成 22 端口，
+   lane 名字由 spark 上 root 配置认领，无 sudo 加不了新 lane → 只能走 `192.168.3.x:port` 直连。
+6. **本机 LAN 与集群同为 192.168.3.0/24**：netd 用 `/32` 主机路由区分；
+   那些 `/32` 走 utun29，一旦 carrier 挂了就全断（表现为 ACL/ARP 正常但 TCP 不通）。
+7. **载波（TP4 Link）依赖 IPv6**：`~/.tp4-netd/logs/netd-v4-pipe.err` 里
+   `no_ipv6` / `no route to host` 就是链路挂了，等 v6 恢复或重开 TP4 Link。
+
+## 数据
+
+| 位置 | 内容 |
+|---|---|
+| f9b3:`~/facecam/still.npy` | 600 帧帧库（1.6 GB，memmap 随机访问） |
+| f9b3:`~/facecam/serve.py` | 服务本体 |
+| 本机 [frames_jpeg/](assets/frames_jpeg) | 同一帧库的 JPEG 版（50 MB，便于拷来拷去） |
+| 本机 [loop.mp4](assets/loop.mp4) | 720p30 无缝成片（接缝跳变 3.11 vs 内部 3.13） |
+| 本机 `configs/netd/` | 本机 netd 配置改动前的备份 |
+
+
+## 压缩分层实测（2026-12-10）
+
+| 载荷 | 原始 | 再叠一层熵编码 | 结论 |
+|---|---|---|---|
+| H.264 视频流 | 1353 KB | gzip 1293 KB（省 4.4%） | 已压到位，再压是浪费 CPU |
+| JPEG 帧 | 1649 KB | 1596 KB（省 3.2%） | 同上 |
+| 未压缩 raw 小块 256×256 | 196,608 B | 40,311 B（省 79%） | **只有未压数据值得上字典** |
+
+所以：整帧走 H.264（省 11 倍），字典压缩留给 raw / JSON / 无损场景。
+netd 的 `zstd-ad` 双向微字典开关是 `duplex_dir` + `duplex_refresh_sec` + `duplex_store_raw`
+（当前本机只启了 `auto_dict`，所以 `dict/` 里只有单向的 `tx.dict`）。
+自建 fwd_local 实例在 f9b3 / vpn1 上均报 `bootstrap: configured plugin unavailable`，
+生产实例可起 → 缺一项内部依赖，需要对照现网配置或 spark 上的 root 才能补齐。
+
+
+## 本仓库结构（2026-12-10 归档）
+
+- `scripts/` 可执行脚本；`configs/` 线上配置留档；`browser_camera/` 浏览器注入；`assets/` 大素材（不进版本库）。

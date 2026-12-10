@@ -1,0 +1,14 @@
+[Unit]
+Description=facecam frame server (still.npy -> :8089)
+After=network.target
+
+[Service]
+WorkingDirectory=%h/facecam
+ExecStart=%h/facecam/.venv/bin/python serve.py --npy still.npy --port 8089 --bind 0.0.0.0
+Restart=always
+RestartSec=2
+StandardOutput=append:%h/facecam/serve.log
+StandardError=append:%h/facecam/serve.log
+
+[Install]
+WantedBy=default.target

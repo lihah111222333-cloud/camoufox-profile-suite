@@ -14,6 +14,29 @@ import {
 } from './coherence-auditor.js';
 import { recordedControlKey } from './traffic-redaction.js';
 import { getInstalledCamoufoxMajorVersion } from './launch-profile-builder.js';
+// 摄像头注入模块按候选路径惰性加载：仓库/云端/App 包三种布局的相对深度不同，
+// 静态导入会在打包后直接 ERR_MODULE_NOT_FOUND 把启动打挂。
+let cameraModulePromise = null;
+function loadCameraModule() {
+    if (!cameraModulePromise) {
+        cameraModulePromise = (async () => {
+            for (const spec of [
+                '../../../camera/inject/camoufox-camera.mjs',
+                '../../shared/camera-inject/camoufox-camera.mjs',
+                '../../camera/inject/camoufox-camera.mjs',
+                '../camera/inject/camoufox-camera.mjs'
+            ]) {
+                try {
+                    return await import(new URL(spec, import.meta.url).href);
+                } catch {
+                    /* 尝试下一个候选路径 */
+                }
+            }
+            return null;
+        })();
+    }
+    return cameraModulePromise;
+}
 
 const WAIT_UNTIL_MAP = {
     networkidle0: 'networkidle',
@@ -161,6 +184,19 @@ function bindContext(context, profile) {
         context.once?.('close', () => {
             binding.closed = true;
         });
+        // 摄像头注入（默认关闭）：只在设置 CAMERA_INJECT_URL 时挂载，
+        // 用 context 级 addInitScript 覆盖 getUserMedia，喂我们自己的帧源。
+        const cameraProfileId = profile?.profileName || profile?.name || profile?.id
+            || profile?.profileData?.name || profile?.config?.name || null;
+        loadCameraModule().then((cameraModule) => {
+            if (!cameraModule) return null;
+            const cameraOptions = cameraModule.resolveCameraOptions(undefined, cameraProfileId);
+            if (!cameraOptions) return null;
+            return cameraModule.installCameraInjection(context, cameraOptions)
+                .then((armed) => {
+                    if (armed) logger.info('Camera injection armed', { mode: cameraOptions.mode, fps: cameraOptions.fps });
+                });
+        }).catch((error) => logger.warn('Camera injection failed to arm', { error: error?.message }));
     }
     if (profile?.context === context) {
         binding.profile ??= profile;

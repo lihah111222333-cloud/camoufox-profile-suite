@@ -1,0 +1,21 @@
+# 虚拟环境
+.venv/
+.venv312/
+
+# 大素材（帧库/成片/伪摄像头文件，不进版本库，用 scripts 重新生成或从节点同步）
+assets/
+*.npy
+*.y4m
+*.mjpeg
+*.mp4
+
+# 运行期产物
+__pycache__/
+*.pyc
+*.log
+browser_camera/out/
+
+# 运行态：sources.json 里存的是用户上传的真实人像，绝不能进版本库
+camera/inject/sources.json
+sources.json
+gestures/

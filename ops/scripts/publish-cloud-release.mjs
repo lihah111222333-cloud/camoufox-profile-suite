@@ -202,6 +202,14 @@ export function collectReleaseFiles(repoRoot = DEFAULT_REPO_ROOT) {
         files.add(rel);
     }
 
+    // 3.5 camera/inject —— 摄像头接入模块（server.mjs 与 src/camoufox/profile.js 会加载）
+    const cameraDir = path.join(repoRoot, 'camera', 'inject');
+    if (fs.existsSync(cameraDir)) {
+        for (const rel of walkAllowlistedFiles(repoRoot, 'camera/inject', { _realRepoRoot: realRepoRoot })) {
+            files.add(rel);
+        }
+    }
+
     // 4. Root package.json and package-lock.json
     for (const rootFile of ['package.json', 'package-lock.json']) {
         const abs = path.join(repoRoot, rootFile);

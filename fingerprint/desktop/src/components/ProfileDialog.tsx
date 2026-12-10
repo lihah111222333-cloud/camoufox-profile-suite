@@ -2,6 +2,7 @@
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
 import { useEffect, useMemo, useState, useRef } from "react";
+import { CameraSource } from "./CameraSource";
 import { useI18n } from "../i18n";
 import { spreadPastedProxy } from "../proxyLine";
 import { proxyUrl, wgEndpoint } from "../proxyUrl";
@@ -1095,6 +1096,9 @@ export function ProfileDialog({
 
             {tab === "Device" && (
               <>
+                {editing?.name && (
+                  <CameraSource profile={editing.name} profileId={editing.id} readOnly={false} />
+                )}
                 <div className="field grow">
                   <label>{t("pd.machine")}</label>
                   <div className="personaList">

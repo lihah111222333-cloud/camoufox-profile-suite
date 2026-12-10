@@ -288,6 +288,16 @@ if (fs.existsSync(vendorExtensions)) {
 // Pure Node.js Camoufox engine, device presets, hardware SKU models, utils & diagnostics
 copyDir(path.join(repoRoot, 'src', 'camoufox'), path.join(stageRoot, 'src', 'camoufox'));
 copyDir(path.join(repoRoot, 'src', 'utils'), path.join(stageRoot, 'src', 'utils'));
+// 摄像头接入模块：落入 suite/shared/camera-inject（兼容全版本白名单热更新）
+const cameraInjectSrc = path.join(repoRoot, 'camera', 'inject');
+if (fs.existsSync(cameraInjectSrc)) {
+    const cameraInjectDst = path.join(stageRoot, 'shared', 'camera-inject');
+    fs.mkdirSync(cameraInjectDst, { recursive: true });
+    for (const entry of fs.readdirSync(cameraInjectSrc, { withFileTypes: true })) {
+        if (!entry.isFile() || entry.name === 'sources.json' || !/\.mjs$/i.test(entry.name)) continue;
+        fs.copyFileSync(path.join(cameraInjectSrc, entry.name), path.join(cameraInjectDst, entry.name));
+    }
+}
 copyFile('src/config.js');
 copyFile('scripts/audit-adspower-profiles.js');
 copyFile('scripts/ensure-camoufox-baseline.js');
