@@ -114,3 +114,79 @@ App Attest 的 rpIdHash 取的是「发起进程的 App 身份」，在 YouTube 
     11:17 要短信  同上（真 App，attestation 有发出）
 
     => attestation 不是唯一变量，配额/风控在它之后还要判一次
+## 9. protobuf / 报文层还原（第二轮静态分析）
+
+### 9.1 enrollIos 用的是 C2PARA 这套 RPC
+
+    C2PARARegistrationAuthorityRPCService(+Impl/Dependencies/Interceptor)
+    C2PARAEnrollIosRequest / C2PARAEnrollIosResponse
+    C2PARAGetIosChallengeRequest / C2PARAGetChallengeResponse
+    C2PARAGetIosFleetKeyRequest / C2PARAGetIosFleetKeyResponse
+    C2PARAChallengeInfo
+    C2PARACertificateGroup / C2PARACertificateProfile(+_Subject)
+
+名字含义：这是 Registration Authority（RA）—— 证书签发/登记服务。
+因此 enrollIos 不是「上报一个 token」，而是「登记设备公钥，换取设备证书/密钥」。
+
+### 9.2 iosguard 是 C++ 实现，内部结构如下（符号原文）
+
+    iosguard::ChallengeEnv               challenge 环境
+    iosguard::JavaScriptExecutor         执行 JS
+    iosguard::JSFunctionProxy            JS 与原生互调
+    iosguard::KeychainBroker             Keychain 访问抽象
+    iosguard::DefaultKeychainBroker      默认实现
+    iosguard::KeychainAccessPrimitives   底层 Keychain 原语
+    iosguard::AppAttestStorage           存 App Attest keyId
+    iosguard::LocalIvGenerator           本地生成 IV（说明载荷加密）
+    iosguard::SignatureVerifier          验签
+    iosguard::MintingState               PoToken 铸造状态机
+    iosguard::PoTokenEncoderWrapper      PoToken 编码
+    iosguard::PendingAsyncCallbacksHandler / ErrorLogger / MemoryUsage
+
+    po_token::ios::PoTokenEncoder / PlainPoTokenEncoder / RegularPoTokenEncoder
+
+要点：LocalIvGenerator + KeychainAccessPrimitives 说明 iosguardData 是
+用 Keychain 里的密钥加密、带本地 IV 的密文；SignatureVerifier 说明另有签名校验。
+这解释了为什么必须先 enroll：服务端要先拿到能验这些载荷的公钥/证书。
+
+### 9.3 可见字段名（从字段表里捞到的）
+
+    iosguard_challenge
+    device_challenge / device_challenge_setup / device_challenge_request
+    atr_challenge
+    app_attest_challenge_enabled      服务端开关：是否要求 App Attest 挑战
+    key_id / nonce / public_key / signature / signature_algorithms / device_id
+
+### 9.4 修正后的完整链路
+
+    ① enrollIos (C2PARAEnrollIosRequest)
+       登记 App Attest 公钥 + 设备信息 → 换回证书/密钥 (C2PARACertificateProfile)
+
+    ② getIOSChallenge (C2PARAGetIosChallengeRequest → C2PARAChallengeInfo)
+       取一次性 challenge
+
+    ③ runAndSnapshotWithChallenge:setup:completion:
+       跑 GPU 混合场景采集 + 设备信号
+       → LocalIvGenerator 生成 IV → Keychain 密钥加密 → 签名 → 产出 iosguardData
+
+    ④ 把 challenge + iosguardData + attestation 挂到 InnerTube 请求
+
+    ⑤ 服务端用①登记的公钥验签 → 解出快照 → 结合风控评分决定要不要 SMS
+
+### 9.5 对「在 YouTube 进程内自己调」的结论
+
+    可行，且必须按 ①→②→③→④ 顺序，不能跳：
+    · 没有 ① enroll，就拿不到能验签的公钥，③ 的载荷服务端解不开
+    · 没有 ② challenge，③ 产出的快照没有新鲜度，会被拒
+    · ③ 的加密密钥在 Keychain，由 iosguard::KeychainAccessPrimitives 管理
+      在 YouTube 进程内调用天然具备访问权限
+    · GPU 场景由本机 Metal 真实渲染，无法伪造
+
+    所以只要在 YouTube 进程里按这套顺序触发，产出的就是
+    「和真机完全一致」的完整性证明，不需要伪造任何字段。
+
+### 9.6 服务端仍有最后一层
+
+    app_attest_challenge_enabled 是服务端下发的开关，
+    说明挑战是否要求、要求到哪一档由 Google 按账号/设备状态决定。
+    这印证了实测：attestation 齐备时仍可能被要求补 SMS（配额/风控后置判定）。
