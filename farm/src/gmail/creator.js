@@ -508,8 +508,12 @@ export async function createGmailAccount(page, accountData, options = {}) {
                         username: !!document.querySelector('input[name="Username"]'),
                         password: !!document.querySelector('input[type="password"]'),
                         signin: !!document.querySelector('input[type="email"]'),
-                        birthday: !!document.querySelector('input#day') && !!document.querySelector('input#year')
+                        birthday: !!document.querySelector('input#day') && !!document.querySelector('input#year'),
+                        // 2026-12-09 Google A/B：username 之前可能先出「Create an email address」单选页
+                        emailChooser: /Create an email address/i.test(document.body?.innerText || '')
+                            && !!document.querySelector('div[role="radio"], input[type="radio"]')
                     }));
+                    if (f.emailChooser) return 'email-chooser';
                     if (f.birthday) return 'birthday';
                     if (f.name) return 'name';
                     if (f.username) return 'username';
@@ -554,6 +558,56 @@ export async function createGmailAccount(page, accountData, options = {}) {
             // 把结论交给下面的最终判定（而不是这里武断地报 completion）。
             let usernameTries = 0;
             for (let guard = 0; guard < 8; guard += 1) {
+                // 2026-12-09 实测遇到 Google 新增的「Create an email address」页：
+                //   页面上是三个单选：两个系统建议的 xxx@gmail.com，加一个「Create your own Gmail address」。
+                //   这一步在 username 页之前，DOM 里没有 input[name="Username"]，所以 stageByDom 返回 null，
+                //   原逻辑直接 break 出去报「Manual signup is required」。
+                //   处理：选「Create your own Gmail address」→ Next → 后面才会出现 username 输入框。
+                const chooserHandled = await (async () => {
+                    try {
+                        const info = await page.evaluate(() => {
+                            const txt = (document.body?.innerText || '');
+                            if (!/Create an email address/i.test(txt)) return null;
+                            const labels = [...document.querySelectorAll('div[role="radio"], input[type="radio"]')];
+                            if (!labels.length) return null;
+                            const idx = labels.findIndex((el) => {
+                                const box = el.closest('label') || el.parentElement;
+                                return /Create your own Gmail address/i.test((box?.innerText || ''));
+                            });
+                            return { count: labels.length, idx };
+                        });
+                        if (!info) return false;
+                        logger.info('gmail 命中邮箱地址选择页', info);
+                        // 优先选「Create your own Gmail address」；找不到就选最后一个
+                        const pick = info.idx >= 0 ? info.idx : info.count - 1;
+                        const radio = page.locator('div[role="radio"], input[type="radio"]').nth(pick);
+                        await radio.click({ timeout: 8000 }).catch(() => {});
+                        await page.waitForTimeout(1200);
+
+                        // ★ 选完「Create your own Gmail address」后会在下方展开一个输入框，
+                        // 必须先填名字再点 Next —— 不填就点，Google 直接报 "Enter a Gmail address"，
+                        // 页面停在这一步，原逻辑就当失败退出了（2026-12-09 实测）。
+                        let candidate = String(accountData.username || '').replace(/[^a-z0-9.]/gi, '');
+                        if (candidate.length < 6) candidate = (candidate || 'user') + (100000 + Math.floor(Math.random() * 900000));
+                        candidate = candidate.slice(0, 30);
+                        accountData.username = candidate;
+                        const nameInput = page.locator('input[type="text"]:visible, input:not([type]):visible').last();
+                        if (await nameInput.count()) {
+                            await nameInput.click({ timeout: 6000 }).catch(() => {});
+                            await nameInput.fill(candidate, { timeout: 8000 }).catch(() => {});
+                            logger.info('gmail 自建邮箱名', { candidate });
+                        }
+                        await page.waitForTimeout(600);
+                        await page.locator('button').filter({ hasText: /^Next$/ }).first().click({ timeout: 8000 });
+                        await page.waitForTimeout(4000);
+                        return true;
+                    } catch (e) {
+                        logger.warn('gmail 邮箱地址选择页处理失败', { reason: String(e?.message || e).slice(0, 120) });
+                        return false;
+                    }
+                })();
+                if (chooserHandled) continue;
+
                 const s = await stageByDom();
                 logger.info('gmail 阶段推进', { stage: s, url: String(page.url()).slice(0, 120) });
                 if (s === 'username') {
@@ -620,6 +674,7 @@ export async function createGmailAccount(page, accountData, options = {}) {
 
                 // 账号建成后顺手绑 TOTP 2FA（2026-12-09 在 vzf524371 上跑通并登录复验）。
                 // 失败不影响建号结论 —— 2FA 属于增强项，记 warn 继续。
+                let twoFactor = null;
                 try {
                     const { bindTotp2fa, otpauthUri } = await import('../../core/gmail-2fa.mjs');
                     const email = accountData?.email || accountData?.username || '';
@@ -642,10 +697,26 @@ export async function createGmailAccount(page, accountData, options = {}) {
                         }) + '\n';
                         // farm/src/gmail/ → ../../state = farm/state
                         fs.appendFileSync(new URL('../../state/accounts-2fa.jsonl', import.meta.url), line, { mode: 0o600 });
+                        twoFactor = {
+                            totpSecret: fa.totpSecret,
+                            otpauthUri: fa.otpauthUri || otpauthUri(fa.totpSecret, email),
+                        };
                     }
                 } catch (faErr) {
                     logger.warn('gmail 2FA 绑定失败（不影响建号）', { reason: String(faErr && faErr.message || faErr).slice(0, 160) });
                 }
+
+                // ★ 到这里账号已经真的建成了（手机验证推进 + 2FA 落定）。
+                // 原实现会继续走到下面「最终判定」并抛 ManualSignupRequiredError('completion')，
+                // 等于永远报"需要人工"——那样 farm run 无法把 Google 判成成功。
+                // 现在显式返回成功，把 2FA secret 交给调用方（runner 要写进身份树）。
+                return {
+                    ok: true,
+                    email: accountData?.email || accountData?.username || '',
+                    stage: 'created',
+                    phoneVerified: { number: v.number, delivered: v.delivered, advanced: v.advanced },
+                    twoFactor,
+                };
             } catch (err) {
                 if (err instanceof ManualSignupRequiredError) throw err;
                 logger.warn('gmail 手机验证不可用，降级为人工', { reason: String(err && err.message || err).slice(0, 160) });

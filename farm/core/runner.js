@@ -12,6 +12,7 @@ import path from 'node:path';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { Ledger } from './ledger.js';
+import { openAccountProfile } from './account-profile.mjs';
 import { FlowRunner, FarmError, FAILURE, classifyError } from './flow.js';
 import { resolveTarget, listTargets, SELECTORS } from './registry.js';
 import { buildEnvSlice, parseCountryList } from './env-matrix.js';
@@ -72,7 +73,18 @@ function pickProxy(proxyPool, index) {
  */
 async function runJob({ job, options, ledger, log }) {
     const target = resolveTarget(job.targetId);
-    const profileId = `farm-${target.id}-${job.country.toLowerCase()}-${job.seq}-${randomUUID().slice(0, 8)}`;
+    // profileId 有两个语义，2026-12-09 拆开：
+    //  - runLabel：本次运行的日志/账本标签，一次一随机，永远不重复；
+    //  - profileId：浏览器指纹目录。默认 = runLabel（一次一指纹）；
+    //    当目标声明 identityBound（目前只有 google）时改由「身份根」推导，
+    //    这样一个身份树下的所有账号共用同一台设备，且后续复用能带上登录态。
+    const runLabel = `farm-${target.id}-${job.country.toLowerCase()}-${job.seq}-${randomUUID().slice(0, 8)}`;
+    const identityBound = Boolean(target.identityBound);
+    // profileId 保持"本次运行的逻辑标签"语义（日志前缀、账本、handoff 定位都用它），
+    // 浏览器指纹目录另用 browserProfileId：identityBound 时由身份根推导，否则与 profileId 相同。
+    const profileId = runLabel;
+    let browserProfileId = runLabel;
+    let boundIdentityId = job.identityId || options.identityId || null;
     const env = buildEnvSlice({
         country: job.country,
         profileId,
@@ -85,12 +97,15 @@ async function runJob({ job, options, ledger, log }) {
         locale: options.locale || target.forceLocale || null,
         timezone: options.timezone || null
     });
-    const identity = generateIdentity({ country: job.country, seed: profileId });
-    identity.email = `${identity.localpart}@${options.emailDomain}`;
+    const identity = generateIdentity({ country: job.country, seed: runLabel });
+    // 目标自带邮箱域时优先（google → gmail.com）；否则用全局 --email-domain。
+    identity.email = `${identity.localpart}@${target.emailDomain || options.emailDomain}`;
 
-    // 邮箱池优先：有池就租一个真 catch-all 地址，池空/未注入则退回随机地址（不阻断本单）
+    // 邮箱池优先：有池就租一个真 catch-all 地址，池空/未注入则退回随机地址（不阻断本单）。
+    // 例外：emailMode === 'self' 的目标（google/outlook 等）账号本身就是邮箱，
+    // 从池里租地址会把账本记成 fn008@mcbql3.cc，而真实账号是 fn008@gmail.com，必须跳过。
     let mailboxLease = null;
-    if (options.mailbox?.acquire) {
+    if (target.emailMode !== 'self' && options.mailbox?.acquire) {
         try {
             mailboxLease = options.mailbox.acquire({ target: target.id });
             identity.email = mailboxLease.address;
@@ -156,6 +171,38 @@ async function runJob({ job, options, ledger, log }) {
         const imeFixRaw = String(process.env.FARM_IME_FIX || '').trim();
         const imeFix = /^(1|true|yes)$/i.test(imeFixRaw);
 
+        // identityBound 的目标（目前只有 google）走身份根：指纹目录由 identityId 推导，
+        // 并在启动前做出口探活；其他目标保持「一次一指纹」的旧行为。
+        let startProfile = null;
+        if (identityBound) {
+            const store = await import('./identity-store.mjs');
+            if (!boundIdentityId) {
+                // 没指定就用已有的：同 target+email 有历史 → 复用；否则新建一个身份根
+                const existing = store.findIdentityByAccount(target.id, identity.email);
+                boundIdentityId = existing ? existing.identityId : store.createIdentity({
+                    exit: process.env.FARM_EXIT_GROUP || null,
+                    note: `${target.id} 自动建号 ${identity.email}`,
+                    log: (m) => log?.('[' + profileId + '] ' + m),
+                }).identityId;
+            }
+            const opened = await openAccountProfile({
+                identityId: boundIdentityId,
+                proxy,
+                log: (m) => log?.('[' + profileId + '] ' + m),
+                options: {
+                    os: env.os, geoip: false, locale: env.locale, timezoneId: env.timezone,
+                    humanize: false, firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
+                    fonts: ['PingFang SC', 'Noto Sans CJK SC'],
+                    // 必须把 window 一起传下去：不传时 camoufox 会随机抽 1920 预设，
+                    // 而本机逻辑宽度只有 1728，抽中就报
+                    // "window.outerWidth 1936 ... but this monitor has 1728" 直接起不来。
+                    ...(windowOpt ? { window: windowOpt } : {}),
+                },
+            });
+            manager = opened.session;
+            browserProfileId = opened.profileId;
+            startProfile = opened;
+        } else {
         manager = await createAndStartProfile(profileId, proxy, {
             os: env.os,
             geoip: false,
@@ -182,6 +229,7 @@ async function runJob({ job, options, ledger, log }) {
             ...(env.os === 'windows' ? { fonts: ['PingFang SC', 'Hiragino Sans GB', 'STHeiti', 'Songti SC'] } : {}),
             ...(imeFix ? { config: { 'input:windowsKeyboard': false } } : {}),
         });
+        }
         {
             // 只做验收读数，让每次跑都能看到真实暴露的指纹（便于日后对照）
             const { readWebgl, OR_SIMILAR_SUFFIX } = await import('./webgl-fp.js');
@@ -229,7 +277,7 @@ async function runJob({ job, options, ledger, log }) {
             gmail: async ({ page: p2, identity: id }) => {
                 // 走真实路径：gmail 已随重组落到 farm/src/，不再依赖仓库根的兼容软链
                 const { createGmailAccount } = await import('../../farm/src/gmail/creator.js');
-                return createGmailAccount(p2, {
+                const created = await createGmailAccount(p2, {
                     firstName: id.firstName,
                     lastName: id.lastName,
                     username: id.localpart,
@@ -240,6 +288,31 @@ async function runJob({ job, options, ledger, log }) {
                     dob: id.dob,
                     gender: id.dob && (id.dob.month % 2 === 0) ? 'Female' : 'Male'
                 }, { profile: manager });
+
+                // ★ 建号+2FA 完成后，在**同一个页面**里立刻过 upleveling。
+                // 不能重启浏览器：重启会丢 cookie，Google 会当成新设备，直接弹 reCAPTCHA
+                // 或「确认手机号」（2026-12-09 sax659005 就是这么废掉的）。
+                if (created && created.ok && !/^(1|true|yes)$/i.test(String(process.env.FARM_SKIP_UPLEVELING || ''))) {
+                    try {
+                        await p2.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 60000 });
+                        await p2.waitForTimeout(12000);
+                        const cur = String(await p2.evaluate(() => location.pathname).catch(() => ''));
+                        log?.('[' + profileId + '] Gmail 落地: ' + cur);
+                        if (/uplevelingstep/.test(cur)) {
+                            const { passUplevelingGate } = await import('./gmail-phone-verify.mjs');
+                            const uv = await passUplevelingGate(p2, { log: (m) => log?.('[' + profileId + '] ' + m) });
+                            log?.('[' + profileId + '] upleveling: ' + JSON.stringify(uv));
+                            created.gmailReady = Boolean(uv.ok);
+                        } else {
+                            created.gmailReady = /mail\/u\//.test(cur);
+                        }
+                    } catch (e) {
+                        log?.('[' + profileId + '] upleveling 失败（不影响建号）: ' + String(e?.message || e).slice(0, 120));
+                    }
+                }
+                // 传给外层：runner.vars 是 handler 与成功收尾之间唯一的共享点
+                if (runner) runner.vars.delegateResult = created;
+                return created;
             }
         };
         // 这行原本是 try 内的 const，catch 引用它会抛 ReferenceError，
@@ -276,6 +349,29 @@ async function runJob({ job, options, ledger, log }) {
         await runner.run();
         record.status = 'success';
         log?.(`[${profileId}] 成功`);
+
+        // identityBound 目标：把这次产出的账号挂到身份树上（含 2FA secret）。
+        // handler 的返回值挂在 runner.vars 里（gmail delegate 会带 twoFactor / gmailReady）。
+        if (identityBound && boundIdentityId) {
+            try {
+                const store = await import('./identity-store.mjs');
+                const delegate = runner.vars.delegateResult || {};
+                store.attachAccount(boundIdentityId, {
+                    target: target.id,
+                    email: identity.email,
+                    password: identity.password,
+                    totpSecret: delegate?.twoFactor?.totpSecret || null,
+                    authMethod: delegate?.twoFactor ? 'password+totp' : (target.loginMode === 'emailLink' ? 'email_link' : 'password'),
+                    emailSource: mailboxLease ? 'pool' : 'self',
+                }, { log: (m) => log?.('[' + profileId + '] ' + m) });
+                record.identityId = boundIdentityId;
+                record.gmailReady = Boolean(delegate?.gmailReady);
+                record.totpBound = Boolean(delegate?.twoFactor?.totpSecret);
+                log?.(`[${profileId}] 身份 ${boundIdentityId} | Gmail可用=${record.gmailReady} | 2FA=${record.totpBound}`);
+            } catch (e) {
+                log?.(`[${profileId}] 写身份树失败（不影响本单）: ${e?.message || e}`);
+            }
+        }
 
         // 注册成功后立刻把浏览器会话落盘：此时 page 处于登录态，是唯一能拿到
         // 注册态 cookie 的时刻（关闭后 profile 目录虽在，但没有一份独立快照可比对）。
@@ -404,6 +500,9 @@ export async function runFarm(options = {}) {
         emailPoolPath = process.env.FARM_EMAIL_POOL_PATH || null,
         dryRun = false,
         resume = false,
+        // 指定身份根：把本次产出挂到既有身份树上（一个设备多个账号）。
+        // 不指定时，identityBound 目标会按 target+email 找历史身份，找不到再新建。
+        identityId = process.env.FARM_IDENTITY || null,
         signal
     } = options;
 
