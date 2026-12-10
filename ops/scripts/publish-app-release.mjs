@@ -123,6 +123,17 @@ function buildAppHotPatch(edition, version) {
     }
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'src'), path.join(stage, 'src'));
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'shared'), path.join(stage, 'shared'));
+    // 摄像头接入模块落到 shared/camera-inject/（兼容所有旧版客户端白名单 desktop/ src/ shared/，实现无痛热更新）；
+    // 跳过本地 sources.json，避免把开发者测试图打入补丁或覆盖用户已配置的摄像头来源。
+    const cameraSrc = path.join(REPO_ROOT, 'camera', 'inject');
+    if (fs.existsSync(cameraSrc)) {
+        const cameraDst = path.join(stage, 'shared', 'camera-inject');
+        fs.mkdirSync(cameraDst, { recursive: true });
+        for (const entry of fs.readdirSync(cameraSrc, { withFileTypes: true })) {
+            if (!entry.isFile() || entry.name === 'sources.json' || !/\.mjs$/i.test(entry.name)) continue;
+            fs.copyFileSync(path.join(cameraSrc, entry.name), path.join(cameraDst, entry.name));
+        }
+    }
 
     if (edition === 'client') {
         fs.copyFileSync(path.join(desktopDir, 'client-entry.mjs'), path.join(stage, 'desktop', 'server.mjs'));
@@ -136,6 +147,19 @@ function buildAppHotPatch(edition, version) {
         env: { ...process.env, COPYFILE_DISABLE: '1' },
         stdio: 'pipe'
     });
+    // Auto-verify universal legacy patch allowlist (desktop/ src/ shared/) so old installed
+    // Admin & Client apps can always hot-update seamlessly without reinstalling a full DMG.
+    const universalPrefixes = ['desktop/', 'src/', 'shared/'];
+    const entries = execFileSync('tar', ['-tzf', outPath], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+        .split('\n')
+        .map((s) => s.trim().replace(/^\.\//, '').replace(/\/+$/, ''))
+        .filter((s) => s && s !== '.');
+    for (const rel of entries) {
+        const ok = universalPrefixes.some((p) => rel === p.slice(0, -1) || rel.startsWith(p));
+        if (!ok) {
+            throw new Error(`Hot-patch contains non-universal path "${rel}" (must stay under desktop/, src/, or shared/)`);
+        }
+    }
     const sha256 = crypto.createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
     const size = fs.statSync(outPath).size;
     return {

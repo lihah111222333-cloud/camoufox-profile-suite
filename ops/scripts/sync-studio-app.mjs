@@ -159,6 +159,10 @@ const distCopiedCount = syncTreeRecursive(
 );
 const cameraInjectCopiedCount = syncTreeRecursive(
     path.join(REPO_ROOT, 'camera', 'inject'),
+    path.join(APP_SUITE_ROOT, 'shared', 'camera-inject'),
+    'shared/camera-inject'
+) + syncTreeRecursive(
+    path.join(REPO_ROOT, 'camera', 'inject'),
     path.join(APP_SUITE_ROOT, '..', 'camera', 'inject'),
     'camera/inject'
 );

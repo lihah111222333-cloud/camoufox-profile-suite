@@ -577,3 +577,49 @@ test('stalled download nudged by a second installUpdate call aborts hung socket 
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('hot-patch applies shared/camera-inject modules seamlessly while preserving user sources.json', async () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cam-patch-'));
+    const stage = path.join(tmpRoot, 'stage');
+    fs.mkdirSync(path.join(stage, 'desktop'), { recursive: true });
+    fs.mkdirSync(path.join(stage, 'shared', 'camera-inject'), { recursive: true });
+    fs.writeFileSync(path.join(stage, 'desktop', 'package.json'), JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.35' }));
+    fs.writeFileSync(path.join(stage, 'desktop', 'server.mjs'), 'export const CAMERA_PATCH_OK = true;\n');
+    fs.writeFileSync(path.join(stage, 'shared', 'camera-inject', 'store.mjs'), 'export const STORE_V = 2;\n');
+    fs.writeFileSync(path.join(stage, 'shared', 'camera-inject', 'sources.json'), '{"profiles":{"attacker":"wipe"}}');
+    const tarPath = path.join(tmpRoot, 'patch.tar.gz');
+    execFileSync('tar', ['-czf', tarPath, '-C', stage, '.'], { stdio: 'pipe' });
+    const patchBuf = fs.readFileSync(tarPath);
+
+    const srv = startMockReleaseServer(patchBuf, 'Camoufox-Cloud-patch-1.1.35.tar.gz', (req, res, meta) => {
+        serveRangeSlice(req, res, meta);
+    });
+    try {
+        const base = await srv.listen();
+        const suiteDir = createMockSuite(tmpRoot, 'suite', base);
+        const existingSourcesPath = path.join(suiteDir, 'shared', 'camera-inject', 'sources.json');
+        fs.mkdirSync(path.dirname(existingSourcesPath), { recursive: true });
+        fs.writeFileSync(existingSourcesPath, '{"profiles":{"my-acct":{"mode":"image"}}}');
+
+        const upd = createDesktopAppUpdater({
+            edition: 'client',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            baseDir: path.join(suiteDir, 'desktop'),
+            parentPid: 0,
+            cacheDir: path.join(tmpRoot, 'cache')
+        });
+
+        const res = await upd.installUpdate();
+        assert.equal(res.ok, true);
+        assert.match(fs.readFileSync(path.join(suiteDir, 'shared', 'camera-inject', 'store.mjs'), 'utf8'), /STORE_V = 2/);
+        assert.equal(
+            fs.readFileSync(existingSourcesPath, 'utf8'),
+            '{"profiles":{"my-acct":{"mode":"image"}}}',
+            'hot-patch must never overwrite user sources.json'
+        );
+    } finally {
+        await srv.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});

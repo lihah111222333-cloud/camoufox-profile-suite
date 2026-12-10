@@ -7,10 +7,15 @@ import dgram from 'node:dgram';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
-// 摄像头模块在三种布局下位置不同：仓库 <root>/camera、云端 /opt/camera、App 包 Resources/resources/camera。
-// 逐个候选尝试，全部失败时降级为 null（路由返回 503，不影响服务启动）。
+// 摄像头模块按候选路径自适配加载：开发仓库 ../../camera/inject、全版本白名单热更新 ../shared/camera-inject、
+// 以及旧版打包布局 ../camera/inject 与 ./camera/inject；全部失败时降级为 null，不影响服务启动。
 const cameraStore = await (async () => {
-    for (const spec of ['../../camera/inject/store.mjs', '../camera/inject/store.mjs', './camera/inject/store.mjs']) {
+    for (const spec of [
+        '../../camera/inject/store.mjs',
+        '../shared/camera-inject/store.mjs',
+        '../camera/inject/store.mjs',
+        './camera/inject/store.mjs'
+    ]) {
         try {
             return await import(new URL(spec, import.meta.url).href);
         } catch {
@@ -17158,6 +17163,83 @@ const server = http.createServer(async (req, res) => {
     }
     const activePort = getBoundServerPort();
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
+    // ---- 摄像头人脸框：拖拽框选后只更新 face 字段 ----
+    if (reqUrl.pathname === '/api/camera/face') {
+        if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, message: 'POST only' });
+            return;
+        }
+        if (!cameraStore) {
+            sendJson(res, 503, { ok: false, message: 'camera module unavailable in this deployment' });
+            return;
+        }
+        try {
+            const body = await readJsonBody(req, 64 * 1024);
+            const face = cameraStore.setProfileFace(body.profile, body.face || {});
+            sendJson(res, 200, { ok: true, face });
+            return;
+        } catch (error) {
+            sendJson(res, error?.code === 'ENOENTRY' ? 404 : 400, {
+                ok: false,
+                message: error?.message || 'face update failed',
+                code: error?.code
+            });
+            return;
+        }
+    }
+
+    // ---- 摄像头动作：把 左/右/上/下/摇头/转头/张嘴 打到正在运行的环境页面 ----
+    if (reqUrl.pathname === '/api/camera/gesture') {
+        if (req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, message: 'POST only' });
+            return;
+        }
+        try {
+            const body = await readJsonBody(req, 64 * 1024);
+            const action = String(body.action || '');
+            const holdMs = Number(body.ms) > 0 ? Number(body.ms) : 900;
+            const wanted = String(body.profileId || body.profile || '');
+            if (!action) {
+                sendJson(res, 400, { ok: false, message: 'action required' });
+                return;
+            }
+            const allowed = new Set(['left', 'right', 'turn', 'up', 'down', 'nod', 'shake', 'mouth', 'reset']);
+            if (!allowed.has(action)) {
+                sendJson(res, 400, { ok: false, message: `unsupported action: ${action}` });
+                return;
+            }
+            // 找到该环境的运行会话（activeLocalProcesses 以 profileId 为键）
+            let session = activeLocalProcesses.get(wanted) || null;
+            if (!session) {
+                for (const [id, proc] of activeLocalProcesses.entries()) {
+                    if (id === wanted || proc?.profileName === wanted || proc?.name === wanted) {
+                        session = proc;
+                        break;
+                    }
+                }
+            }
+            const pages = session?.pwContext?.pages?.() || [];
+            const page = pages.find((p) => !p.isClosed?.()) || null;
+            if (!page) {
+                sendJson(res, 409, { ok: false, message: '该环境未在运行，先启动环境再触发动作' });
+                return;
+            }
+            const applied = await page.evaluate(
+                ({ a, ms }) => (typeof window.__CAMERA_GESTURE__ === 'function'
+                    ? window.__CAMERA_GESTURE__(a, ms)
+                    : false),
+                { a: action, ms: holdMs }
+            );
+            sendJson(res, applied ? 200 : 409, applied
+                ? { ok: true, action, ms: holdMs }
+                : { ok: false, message: '页面里没有摄像头注入（先给该环境配摄像头并重启）' });
+            return;
+        } catch (error) {
+            sendJson(res, 500, { ok: false, message: error?.message || 'gesture failed' });
+            return;
+        }
+    }
+
     // ---- 摄像头接入：上传图片 / 远端帧源，按环境生效（loopback 已在上面校验） ----
     if (reqUrl.pathname === '/api/camera/source') {
         if (!cameraStore) {

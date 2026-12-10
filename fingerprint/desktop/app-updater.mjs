@@ -36,6 +36,8 @@ const execFileAsync = promisify(execFile);
 const ALLOWED_PATCH_PREFIXES = ['desktop/', 'src/', 'shared/', 'camera/inject/'];
 const PROTECTED_PATCH_PATHS = new Set([
     'desktop/cloud-defaults.json',
+    'shared/camera-inject/sources.json',
+    'camera/inject/sources.json',
     '.env'
 ]);
 
