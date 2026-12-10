@@ -119,3 +119,69 @@ API 是 root 级：可读写客户机任意文件、装 App、跑脚本。只应
 | 可重复性 | 人工一次 3 分钟 | 可无限循环 |
 | 走到确认页 | 未出现 | 已出现 |
 | 桌面推进 | 成功 5 次 | 未成功 |
+
+## 9. 2026-12-10 最终结论：虚拟机路线关闭（硬件 attestation 不可绕过）
+
+### 9.1 事实链（全部有实测证据）
+
+    07:05  注册出二维码，桌面出口 116.105.247.25（vn-a06）
+    07:07  apps.open_url(验证链接) → 前台立刻变成 com.google.ios.youtube
+    07:08  YouTube 内出现 Google 设备信任页
+             Device: Windows / Location: Phu Xuan, Hue, Vietnam / Time: Just Now
+             [No, don't allow]  [Yes, continue]
+    07:08  点 Yes, continue → 按钮变灰、顶部进度条出现
+    07:09  代理日志：accounts.google.com:443 建立成功（唯一一次）
+    之后   进度条停在一半，桌面端始终不推进（10 分钟超时）
+
+### 9.2 关键证据：attestation 请求一次都没有发出
+
+    整个会话 iosantiabuse-pa.googleapis.com 的 CONNECT 次数 = 0
+
+对比真机成功那次：accounts.google.com 之后紧跟 iosantiabuse-pa，然后桌面推进。
+
+结论：iOS 在本地等待 App Attest / DeviceCheck 的硬件签名结果，拿不到，
+      于是那个确认请求根本没有发出去。不是网络问题，不是在等响应。
+
+（已排除网络：为 http2socks 加了失败重试 + 退避后，
+ 本轮代理日志中失败 0 次、重试 0 次，此前 17 次 Socks5 rejected 不再出现。）
+
+### 9.3 为什么 root 也无法伪造
+
+- App Attest 的签名由 Secure Enclave（SEP，独立协处理器）完成，
+  设备私钥出厂烧入、永不出 SEP，iOS 内核也读不到。
+- root 拿的是 AP（应用处理器）上的权限，进不去 SEP 的域。
+- 伪造签名需要 Apple 根私钥或某台真机的设备私钥，两者都不可得。
+- 重放真机 attestation 也不行：每次请求 Google 下发新的 nonce，
+  签名必须覆盖该 nonce。
+- 安卓侧存在「keybox 泄漏」这类做法可骗 DEVICE_INTEGRITY，
+  iOS App Attest 没有对应的泄漏密钥材料在流通。
+
+### 9.4 netd（xfrpc）在虚拟机里的实测结论
+
+- iOS arm64 构建（dist-socks5）已在 VM 内跑通：
+  launchctl 不可用，改用 proc.run 后台常驻；
+  fwd_local 监听 0.0.0.0:1080，router 规则指向越南中继。
+- 从主机 curl 验证：HTTP 代理与 SOCKS5 两种方式均返回 200，
+  出口 116.105.247.25，与桌面一致。
+- 但把它设为 iOS 系统代理后，Safari 报
+  「can't open the page because the address is invalid」，
+  而同一台机器上用 node 版 http2socks 作系统代理则正常。
+  => netd 的 HTTP CONNECT 响应格式不被 CFNetwork 接受（curl 宽容、CFNetwork 严格）。
+  这不影响 netd 在安卓上的价值，但 iOS 系统代理这条路走不通。
+
+### 9.5 路线判定
+
+    虚拟机方案  ❌ 关闭：卡在硬件 attestation，非配置/网络/版本问题
+    真机方案    ✅ 唯一可行：2026-12-09 实测 5 次通过，产出 2 个可用账号
+
+真机的实际约束（同日实测）：
+
+    1) 每台验证机每天有尝试上限（当天 3 次成功后，后续全部失败）
+    2) 出口 IP 必须稳定，15 分钟内换 3 个 IP 会让所有尝试失败
+    3) 连续 2 次 couldn't verify 应立即停止，避免设备被标记
+
+### 9.6 虚拟机仍然有价值的用途
+
+- 可编程的 iOS 26 设备：装 IPA、UI 自动化、截图、跑 root 脚本
+- 验证 Google 页面在不同入口下的表现（本次就是靠它看到设备信任页）
+- 但不能作为账号验证设备

@@ -125,7 +125,20 @@ server.on('connect', (req, clientSocket, head) => {
         socket.on('error', () => { try { clientSocket.end('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch { /* ignore */ } });
         return;
     }
-    SocksClient.createConnection({ proxy: upstream, command: 'connect', destination: dest, timeout: 20000 })
+    // ★ 中继在并发高时会拒绝新建 SOCKS5（Socks5 proxy rejected connection）。
+    // 关键域名（accounts.google 等）被拒一次就会让整条验证流程卡死，所以加失败重试 + 退避。
+    const RETRY = Number(process.env.H2S_RETRY || 3);
+    function dial(attempt) {
+      return SocksClient.createConnection({ proxy: upstream, command: 'connect', destination: dest, timeout: 20000 })
+        .catch((e) => {
+          if (attempt >= RETRY) throw e;
+          const wait = attempt === 1 ? 400 : attempt === 2 ? 1200 : 2500;
+          log('CONNECT 重试', dest.host + ':' + dest.port, '第' + (attempt + 1) + '次', String(e.message || e).slice(0, 60));
+          return new Promise((r) => setTimeout(r, wait)).then(() => dial(attempt + 1));
+        });
+    }
+
+    dial(1)
         .then(({ socket }) => {
             clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
             if (head && head.length) socket.write(head);
