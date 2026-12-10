@@ -24,6 +24,7 @@ import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
     checkCloudPeerCertificate,
+    createPinnedHttpsAgent,
     decodeKnockToken,
     normalizeCloudConfig,
     normalizeFingerprint,
@@ -41,13 +42,19 @@ const PROTECTED_PATCH_PATHS = new Set([
 export function compareSemver(a, b) {
     const parse = (v) => {
         const clean = String(v || '').trim().replace(/^v/i, '');
-        const [core, pre = ''] = clean.split('-', 2);
+        if (!clean) return { nums: [0, 0, 0], pre: '' };
+        const dashIdx = clean.indexOf('-');
+        const core = dashIdx >= 0 ? clean.slice(0, dashIdx) : clean;
+        const rawPre = dashIdx >= 0 ? clean.slice(dashIdx + 1) : '';
+        if (!/^\d+(?:\.\d+)*$/.test(core)) {
+            return { nums: [0, 0, 0], pre: '' };
+        }
         const nums = core.split('.').map((part) => {
             const n = Number.parseInt(part, 10);
             return Number.isFinite(n) ? n : 0;
         });
         while (nums.length < 3) nums.push(0);
-        return { nums, pre };
+        return { nums, pre: rawPre };
     };
     const pa = parse(a);
     const pb = parse(b);
@@ -112,7 +119,7 @@ function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method =
     if (isHttps) {
         opts.rejectUnauthorized = !pinnedFp;
         if (pinnedFp) {
-            opts.checkServerIdentity = (_host, cert) => checkCloudPeerCertificate(cert, pinnedFp) || undefined;
+            opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp);
         }
     }
     return { opts, transport: isHttps ? https : http };
@@ -729,8 +736,31 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
     }
 
     const stageDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-app-patch-'));
+    const backupDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-app-patch-bak-'));
     try {
         execFileSync('tar', ['-xzf', tarGzPath, '-C', stageDir], { stdio: 'pipe' });
+
+        // Validate required desktop/package.json manifest exists and parses as valid JSON with valid semver
+        if (!expectedFiles.includes('desktop/package.json')) {
+            throw new Error('安全拒绝：热更新补丁缺少必需的 desktop/package.json 清单');
+        }
+        const stagedPkgPath = path.join(stageDir, 'desktop', 'package.json');
+        if (!fs.existsSync(stagedPkgPath) || !fs.lstatSync(stagedPkgPath).isFile()) {
+            throw new Error('安全拒绝：热更新补丁缺少有效的 desktop/package.json 文件');
+        }
+        let parsedPkg;
+        try {
+            parsedPkg = JSON.parse(fs.readFileSync(stagedPkgPath, 'utf8'));
+        } catch (err) {
+            throw new Error(`安全拒绝：补丁内 desktop/package.json JSON 格式无效 (${err?.message || err})`);
+        }
+        if (!parsedPkg || typeof parsedPkg !== 'object' || Array.isArray(parsedPkg)) {
+            throw new Error('安全拒绝：补丁内 desktop/package.json 必须为 JSON 对象');
+        }
+        const pkgVer = String(parsedPkg.version || '').trim().replace(/^v/i, '');
+        if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(pkgVer)) {
+            throw new Error(`安全拒绝：补丁内 desktop/package.json 版本号非法 (${String(parsedPkg.version || '')})`);
+        }
 
         // Preflight syntax check every staged .mjs file before mutating live bundle
         for (const rel of expectedFiles) {
@@ -740,19 +770,61 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
             execFileSync(process.execPath, ['--check', stagedAbs], { stdio: 'pipe' });
         }
 
-        // Apply files atomically into suiteDir, never overwriting desktop/cloud-defaults.json
-        for (const rel of expectedFiles) {
-            if (PROTECTED_PATCH_PATHS.has(rel)) continue;
-            const srcAbs = path.join(stageDir, rel);
-            const dstAbs = path.resolve(suiteDir, rel);
-            if (!dstAbs.startsWith(suiteDir + path.sep)) {
-                throw new Error(`越界目标路径: ${rel}`);
+        // Apply files atomically into suiteDir with full backup & rollback on mid-apply fault,
+        // never overwriting desktop/cloud-defaults.json or .env*
+        const appliedRecords = [];
+        let pendingTmpDst = null;
+        try {
+            for (let idx = 0; idx < expectedFiles.length; idx += 1) {
+                const rel = expectedFiles[idx];
+                if (PROTECTED_PATCH_PATHS.has(rel)) continue;
+                const srcAbs = path.join(stageDir, rel);
+                const dstAbs = path.resolve(suiteDir, rel);
+                if (!dstAbs.startsWith(suiteDir + path.sep)) {
+                    throw new Error(`越界目标路径: ${rel}`);
+                }
+                if (!fs.existsSync(srcAbs) || !fs.lstatSync(srcAbs).isFile()) continue;
+                const dstStat = fs.lstatSync(dstAbs, { throwIfNoEntry: false });
+                if (dstStat && dstStat.isDirectory()) {
+                    throw new Error(`目标路径与现有目录冲突: ${rel}`);
+                }
+                let backupPath = null;
+                if (dstStat && dstStat.isFile()) {
+                    backupPath = path.join(backupDir, `bak-${idx}`);
+                    fs.copyFileSync(dstAbs, backupPath);
+                }
+                fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+                const tmpDst = `${dstAbs}.upd.${process.pid}.${Date.now()}.${idx}`;
+                pendingTmpDst = tmpDst;
+                fs.copyFileSync(srcAbs, tmpDst);
+                fs.renameSync(tmpDst, dstAbs);
+                pendingTmpDst = null;
+                appliedRecords.push({
+                    dstAbs,
+                    existed: Boolean(dstStat),
+                    backupPath
+                });
             }
-            if (!fs.existsSync(srcAbs) || !fs.lstatSync(srcAbs).isFile()) continue;
-            fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
-            const tmpDst = `${dstAbs}.upd.${process.pid}.${Date.now()}`;
-            fs.copyFileSync(srcAbs, tmpDst);
-            fs.renameSync(tmpDst, dstAbs);
+        } catch (applyErr) {
+            if (pendingTmpDst) {
+                try { fs.rmSync(pendingTmpDst, { force: true }); } catch {}
+                pendingTmpDst = null;
+            }
+            for (let i = appliedRecords.length - 1; i >= 0; i -= 1) {
+                const rec = appliedRecords[i];
+                try {
+                    if (rec.existed && rec.backupPath && fs.existsSync(rec.backupPath)) {
+                        const rollbackTmp = `${rec.dstAbs}.rb.${process.pid}.${i}`;
+                        fs.copyFileSync(rec.backupPath, rollbackTmp);
+                        fs.renameSync(rollbackTmp, rec.dstAbs);
+                    } else if (!rec.existed) {
+                        fs.rmSync(rec.dstAbs, { force: true });
+                    }
+                } catch {
+                    // best-effort rollback for remaining records
+                }
+            }
+            throw applyErr;
         }
 
         // If staged patch includes desktop/dist/index.html, remove stale hashed assets not in staged dist/assets
@@ -768,6 +840,7 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
         }
     } finally {
         fs.rmSync(stageDir, { recursive: true, force: true });
+        fs.rmSync(backupDir, { recursive: true, force: true });
     }
     return { appliedFiles: expectedFiles.length };
 }

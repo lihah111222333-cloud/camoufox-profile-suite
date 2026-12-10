@@ -85,7 +85,11 @@ export function loadObservations(file = null) {
         return {};
     }
     const out = {};
-    for (const [id, cls] of Object.entries(raw.classes || {})) out[id] = { probeClass: cls };
+    const classes = raw && typeof raw === 'object' && !Array.isArray(raw)
+        && raw.classes && typeof raw.classes === 'object' && !Array.isArray(raw.classes)
+        ? raw.classes
+        : {};
+    for (const [id, cls] of Object.entries(classes)) out[id] = { probeClass: cls };
     return out;
 }
 
@@ -107,10 +111,11 @@ export function rankTargets({ observations = {}, ids = null } = {}) {
             challengeTriggerRate: obs.challengeTriggerRate ?? null,
         };
     });
+    const rateOf = (r) => (typeof r.challengeTriggerRate === 'number' && Number.isFinite(r.challengeTriggerRate) ? r.challengeTriggerRate : 9);
     rows.sort((a, b) =>
         a.bucket - b.bucket
         || b.valueTier - a.valueTier
-        || (a.challengeTriggerRate ?? 9) - (b.challengeTriggerRate ?? 9)
+        || rateOf(a) - rateOf(b)
         || EMAIL_RANK[a.emailVerification] - EMAIL_RANK[b.emailVerification]
         || a.id.localeCompare(b.id)
     );

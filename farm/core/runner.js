@@ -177,6 +177,27 @@ async function runJob({ job, options, ledger, log }) {
 
         // identityBound 的目标（目前只有 google）走身份根：指纹目录由 identityId 推导，
         // 并在启动前做出口探活；其他目标保持「一次一指纹」的旧行为。
+        const headless = resolveDefaultHeadless(options.headless);
+        const launchBaseOpts = {
+            os: env.os,
+            headless,
+            geoip: false,
+            locale: env.languages,
+            timezoneId: env.timezone,
+            humanize: false,
+            firefox_user_prefs: {
+                'network.proxy.socks_remote_dns': true,
+                'network.proxy.failover_direct': false,
+                'network.trr.mode': 5,
+            },
+            // 必须把 window 一起传下去：不传时 camoufox 会随机抽 1920 预设，
+            // 而本机逻辑宽度只有 1728，抽中就报
+            // "window.outerWidth 1936 ... but this monitor has 1728" 直接起不来。
+            ...(windowOpt ? { window: windowOpt } : {}),
+            // 不覆盖 fonts：Camoufox 的 Windows 11 原生字体集（125 种）已自带 Microsoft YaHei / SimSun，
+            // 传入自定义 fonts 数组会跳过 generateRandomFontSubset 并清空原生 Windows 字体列表。
+            ...(imeFix ? { config: { 'input:windowsKeyboard': false } } : {}),
+        };
         let startProfile = null;
         if (identityBound) {
             const store = await import('./identity-store.mjs');
@@ -193,37 +214,13 @@ async function runJob({ job, options, ledger, log }) {
                 identityId: boundIdentityId,
                 proxy,
                 log: (m) => log?.('[' + profileId + '] ' + m),
-                options: {
-                    os: env.os, geoip: false, locale: env.locale, timezoneId: env.timezone,
-                    humanize: false, firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
-                    fonts: ['PingFang SC', 'Noto Sans CJK SC'],
-                    // 必须把 window 一起传下去：不传时 camoufox 会随机抽 1920 预设，
-                    // 而本机逻辑宽度只有 1728，抽中就报
-                    // "window.outerWidth 1936 ... but this monitor has 1728" 直接起不来。
-                    ...(windowOpt ? { window: windowOpt } : {}),
-                },
+                options: launchBaseOpts,
             });
             manager = opened.session;
             browserProfileId = opened.profileId;
             startProfile = opened;
         } else {
-        manager = await createAndStartProfile(profileId, proxy, {
-            os: env.os,
-            headless,
-            geoip: false,
-            locale: env.languages,
-            timezoneId: env.timezone,
-            humanize: false,
-            firefox_user_prefs: {
-                'network.proxy.socks_remote_dns': true,
-                'network.proxy.failover_direct': false,
-                'network.trr.mode': 5,
-            },
-            ...(windowOpt ? { window: windowOpt } : {}),
-            // 不覆盖 fonts：Camoufox 的 Windows 11 原生字体集（125 种）已自带 Microsoft YaHei / SimSun，
-            // 传入自定义 fonts 数组会跳过 generateRandomFontSubset 并清空原生 Windows 字体列表。
-            ...(imeFix ? { config: { 'input:windowsKeyboard': false } } : {}),
-        });
+            manager = await startProfileFn(profileId, proxy, launchBaseOpts);
         }
         {
             // 只做验收读数，让每次跑都能看到真实暴露的指纹（便于日后对照）

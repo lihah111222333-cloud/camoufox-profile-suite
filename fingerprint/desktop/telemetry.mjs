@@ -48,10 +48,24 @@ function computeMachineId({ hostname, username, platform, arch }) {
         .slice(0, 32);
 }
 
+const MAX_TELEMETRY_STRING_CHARS = 16 * 1024;
+const MAX_TELEMETRY_MESSAGE_CHARS = 8 * 1024;
+const MAX_TELEMETRY_STACK_CHARS = 32 * 1024;
+const MAX_SINGLE_EVENT_JSON_BYTES = 128 * 1024;
+
+function truncateTelemetryString(value, maxChars = MAX_TELEMETRY_STRING_CHARS) {
+    const str = String(value ?? '');
+    if (str.length <= maxChars) return str;
+    const suffix = `...[truncated ${str.length} chars]`;
+    const keep = Math.max(0, maxChars - suffix.length);
+    return `${str.slice(0, keep)}${suffix}`;
+}
+
 function serializeUnredactedValue(value, depth = 0, seen = new WeakSet()) {
     if (value === null || value === undefined) return value ?? null;
     const t = typeof value;
-    if (t === 'string' || t === 'number' || t === 'boolean') return value;
+    if (t === 'string') return truncateTelemetryString(value, MAX_TELEMETRY_STRING_CHARS);
+    if (t === 'number' || t === 'boolean') return value;
     if (t === 'bigint') return value.toString();
     if (t === 'symbol') return value.toString();
     if (t === 'function') return `[Function ${value.name || 'anonymous'}]`;
@@ -67,9 +81,9 @@ function serializeUnredactedValue(value, depth = 0, seen = new WeakSet()) {
         if (seen.has(value)) return '[Circular Error]';
         seen.add(value);
         const out = {
-            name: value.name || 'Error',
-            message: value.message || String(value),
-            stack: value.stack || null
+            name: truncateTelemetryString(value.name || 'Error', 256),
+            message: truncateTelemetryString(value.message || String(value), MAX_TELEMETRY_MESSAGE_CHARS),
+            stack: value.stack ? truncateTelemetryString(value.stack, MAX_TELEMETRY_STACK_CHARS) : null
         };
         for (const key of Object.keys(value)) {
             if (key === '__telemetryCaptured') continue;
@@ -805,10 +819,11 @@ export function createDesktopTelemetry({
                 : (error && typeof error === 'object' && typeof error.message === 'string'
                     ? error.message
                     : (error !== null && error !== undefined ? String(error) : ''));
-            const finalMessage = String(message || errMsg || normCategory);
-            const finalStack = stack
+            const finalMessage = truncateTelemetryString(message || errMsg || normCategory, MAX_TELEMETRY_MESSAGE_CHARS);
+            const rawStack = stack
                 ? String(stack)
                 : (error && typeof error === 'object' && typeof error.stack === 'string' ? error.stack : null);
+            const finalStack = rawStack ? truncateTelemetryString(rawStack, MAX_TELEMETRY_STACK_CHARS) : null;
 
             const mergedContext = {
                 nodeVersion: metadata.nodeVersion,
@@ -844,6 +859,21 @@ export function createDesktopTelemetry({
                 stack: finalStack,
                 context: mergedContext
             };
+
+            // Enforce hard per-event serialized JSON cap well below gateway's 512 KB /api/telemetry/events limit
+            if (Buffer.byteLength(JSON.stringify(event), 'utf8') > MAX_SINGLE_EVENT_JSON_BYTES) {
+                if (event.stack) {
+                    event.stack = truncateTelemetryString(event.stack, 8 * 1024);
+                }
+                if (Buffer.byteLength(JSON.stringify(event), 'utf8') > MAX_SINGLE_EVENT_JSON_BYTES) {
+                    event.context = {
+                        nodeVersion: metadata.nodeVersion,
+                        baseDir: metadata.baseDir,
+                        pid: process.pid,
+                        _contextTruncated: true
+                    };
+                }
+            }
 
             enqueueEvent(event);
 

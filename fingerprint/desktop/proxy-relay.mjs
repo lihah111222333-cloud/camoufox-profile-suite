@@ -1040,29 +1040,40 @@ export async function startLocalProxyRelay(proxy, {
         allowLoopbackCallbacks: Boolean(allowLoopbackCallbacks)
     };
     // upstream 可变：隧道/代理会"假活"（上一秒可用、下一秒 rep=1），支持热切换而不用重启浏览器。
-    // 只在“新连接”上生效，已在传输中的连接保持原路径，避免把正在跑的页面打断。
-    let hostResolver = createCachedHostResolver(proxy.host);
-    const tlsSessionBox = { session: null };
+    // 每条连接在 accept 时拍下不可变快照（connUpstream / connHostResolver / connTlsSessionBox），
+    // 只在“新连接”上生效，杜绝并发热切时在途连接向旧上游错发新上游凭据或串用 TLS session ticket。
+    let currentUpstream = Object.freeze({
+        host: String(proxy.host),
+        port: Number(proxy.port),
+        kind: proxy.kind || (isSocks5 ? 'socks5' : 'http'),
+        username: proxy.username ?? null,
+        password: proxy.password ?? null
+    });
+    let currentHostResolver = createCachedHostResolver(currentUpstream.host);
+    let currentTlsSessionBox = { session: null };
 
     // Pre-warm DNS resolution of upstream gateway asynchronously on relay creation
-    void hostResolver.resolve();
+    void currentHostResolver.resolve();
 
     const server = net.createServer((socket) => {
         socket.on('error', () => {});
+        const connUpstream = currentUpstream;
+        const connHostResolver = currentHostResolver;
+        const connTlsSessionBox = currentTlsSessionBox;
         if (isSocks5) {
-            void handleSocks5Client(socket, proxy, {
+            void handleSocks5Client(socket, connUpstream, {
                 activeSockets,
                 activeClosers,
-                hostResolver,
+                hostResolver: connHostResolver,
                 blockUdp,
                 targetPolicy
             });
         } else {
-            handleHttpProxyClient(socket, proxy, {
+            handleHttpProxyClient(socket, connUpstream, {
                 activeSockets,
                 activeClosers,
-                hostResolver,
-                tlsSessionBox,
+                hostResolver: connHostResolver,
+                tlsSessionBox: connTlsSessionBox,
                 targetPolicy
             });
         }
@@ -1106,21 +1117,24 @@ export async function startLocalProxyRelay(proxy, {
         /** 热切换上游代理（无需重启浏览器）；返回是否接受 */
         setUpstream: (next) => {
             if (!next || !next.host || !next.port) return false;
+            const nextPort = Number(next.port);
+            if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > 65535) return false;
             const nextKind = String(next.kind || 'http').toLowerCase();
             const nextIsSocks = nextKind === 'socks5' || nextKind === 'socks5h';
-            if (nextIsSocks !== isSocks5) return false; // 协议必须一致，否则要重建监听
-            Object.assign(proxy, {
-                host: next.host,
-                port: Number(next.port),
-                kind: next.kind,
+            const nextIsHttp = nextKind === 'http' || nextKind === 'https';
+            if (isSocks5 ? !nextIsSocks : !nextIsHttp) return false; // 协议必须一致，否则要重建监听
+            currentUpstream = Object.freeze({
+                host: String(next.host),
+                port: nextPort,
+                kind: next.kind || (isSocks5 ? 'socks5' : 'http'),
                 username: next.username ?? null,
                 password: next.password ?? null
             });
-            // Reset cached TLS session ticket when switching upstreams so the new server never receives a stale ticket.
-            tlsSessionBox.session = null;
-            // 连接处理器每条新连接都会读取这两个变量，所以重新绑定即可生效
-            hostResolver = createCachedHostResolver(proxy.host);
-            void hostResolver.resolve();
+            // Isolate TLS session box per upstream generation so in-flight connections to the old upstream
+            // can never overwrite the new upstream's session ticket.
+            currentTlsSessionBox = { session: null };
+            currentHostResolver = createCachedHostResolver(currentUpstream.host);
+            void currentHostResolver.resolve();
             return true;
         },
         close: () => {

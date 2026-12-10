@@ -20,8 +20,14 @@ import path from 'node:path';
 const DEFAULT_FILE = 'farm/state/tunnels.json';
 
 function readJson(file) {
-    try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) {
-        if (e.code === 'ENOENT') return { groups: {} };
+    try {
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return { groups: {} };
+        }
+        return parsed;
+    } catch (e) {
+        if (e && (e.code === 'ENOENT' || e instanceof SyntaxError)) return { groups: {} };
         throw e;
     }
 }
@@ -36,7 +42,9 @@ export function createTunnelRegistry({ file = DEFAULT_FILE, log = () => {} } = {
 
     const load = () => {
         const data = readJson(abs);
-        if (!data.groups || typeof data.groups !== 'object') data.groups = {};
+        if (!data.groups || typeof data.groups !== 'object' || Array.isArray(data.groups)) {
+            data.groups = {};
+        }
         return data;
     };
 
@@ -46,7 +54,9 @@ export function createTunnelRegistry({ file = DEFAULT_FILE, log = () => {} } = {
         /** 列出所有组（不含凭据明文） */
         list() {
             const { groups } = load();
-            return Object.entries(groups).map(([name, g]) => ({
+            return Object.entries(groups)
+                .filter(([, g]) => g && typeof g === 'object' && !Array.isArray(g))
+                .map(([name, g]) => ({
                 name,
                 country: g.country || null,
                 hasProxy: Boolean(g.proxy),

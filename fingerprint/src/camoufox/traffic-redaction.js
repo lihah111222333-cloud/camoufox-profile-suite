@@ -37,6 +37,11 @@ const URL_HEADER_REGEX =
     /^(?::path|referer|referrer|origin|sec-websocket-origin|location|content-location|destination|(?:x-)?sourcemap|.+[-_]ur[il])$/i;
 const URL_METADATA_KEY_REGEX = /(?:url|uri|href|referrer|referer|location|origin|destination)$/i;
 const AUTHORIZATION_HEADER_REGEX = new RegExp('^' + AUTHORIZATION_HEADER + '$', 'i');
+const SENSITIVE_ASSIGNMENT_REGEX = new RegExp(
+    '(\\b(?:password|passwd|pwd|secret|token|api[-_]?key|access[-_]?key|private[-_]?key|client[-_]?secret|authorization|cookie|value)\\b\\s*=\\s*)(?:"[^"\\r\\n]*"|\'[^\'\\r\\n]*\'|[^\\s&;,\\r\\n"\'\\])}>]+)',
+    'gi'
+);
+const DIAGNOSTIC_BEARER_TOKEN_REGEX = /(\bBearer\s+)(?!\[REDACTED\])[^\s"'<>()[\]{},;]+/gi;
 const INLINE_AUTHORIZATION_REGEX = new RegExp(
     '([ \\t([{,;])(' + AUTHORIZATION_HEADER + '):[ \\t]*(' +
     String.raw`(?:\[REDACTED\]|"(?:\\[^\r\n]|[^"\\\r\n])*(?:"|(?=\r?\n|$))|'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|(?=\r?\n|$))|[^\r\n)\]}"'])*)`,
@@ -381,6 +386,8 @@ export function redactDiagnosticText(rawText) {
             })
         .replace(INLINE_AUTHORIZATION_REGEX,
             (_, prefix, name, value) => prefix + name + ': ' + redactCredentialHeader(name, value))
+        .replace(DIAGNOSTIC_BEARER_TOKEN_REGEX, (_, prefix) => prefix + MASK)
+        .replace(SENSITIVE_ASSIGNMENT_REGEX, (_, prefix) => prefix + MASK)
         .replace(DIAGNOSTIC_FILE_DESTINATION_REGEX, redactFileArgument)
         .replace(DIAGNOSTIC_FILE_PATH_REGEX, redactFileArgument)
         .replace(QUOTED_PRIVATE_URL_REGEX, (_, quote, url) => quote + redactUrlSecrets(url) + quote)

@@ -3808,10 +3808,25 @@ export class CamoufoxTrafficRecorder {
         const rawUrl = String(blockEvent.targetUrl || blockEvent.url || '');
         const redactedUrl = redactUrlSecrets(rawUrl);
         const parsedUrl = parseUrlComponents(redactedUrl);
-        const blockType = String(blockEvent.type || 'security-probe').replace(/^(?:security-block:)+/i, '') || 'security-probe';
+        const blockType = String(blockEvent.type || blockEvent.blockType || 'security-probe').replace(/^(?:security-block:)+/i, '') || 'security-probe';
         const method = String(blockEvent.method || 'GET');
         const rawReason = String(blockEvent.reason || `Blocked ${blockType} to ${redactedUrl}`);
-        const reason = redactDiagnosticText(rawUrl ? rawReason.replaceAll(rawUrl, redactedUrl) : rawReason);
+        // Also strip any sensitive URL parameter values (e.g. token/secret/code/password) that may appear
+        // verbatim in the free-text reason string alongside the blocked URL.
+        let sanitizedReason = rawUrl ? rawReason.replaceAll(rawUrl, redactedUrl) : rawReason;
+        if (rawUrl) {
+            try {
+                const parsedRaw = new URL(rawUrl);
+                for (const [paramName, paramVal] of parsedRaw.searchParams.entries()) {
+                    if (paramVal && paramVal.length >= 6 && SENSITIVE_URL_PARAM_REGEX.test(paramName)) {
+                        sanitizedReason = sanitizedReason.replaceAll(paramVal, '[REDACTED]');
+                    }
+                }
+            } catch {
+                // Ignore unparseable rawUrl; redactDiagnosticText still runs below.
+            }
+        }
+        const reason = redactDiagnosticText(sanitizedReason);
         const severity = String(blockEvent.severity || 'critical');
         const attributionSnapshot = this.getAttributionSnapshot();
 

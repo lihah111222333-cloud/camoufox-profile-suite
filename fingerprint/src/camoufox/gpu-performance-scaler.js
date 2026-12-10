@@ -944,12 +944,15 @@ export const GPU_PERFORMANCE_SPEC_CATALOG = Object.freeze({
  * @returns {object | null}
  */
 export function lookupGpuPerformanceSpec(rendererOrModel) {
-    const raw = String(rendererOrModel || '').trim();
+    if (typeof rendererOrModel !== 'string') {
+        return null;
+    }
+    const raw = rendererOrModel.trim();
     if (!raw) {
         return null;
     }
 
-    if (GPU_PERFORMANCE_SPEC_CATALOG[raw]) {
+    if (Object.hasOwn(GPU_PERFORMANCE_SPEC_CATALOG, raw)) {
         return GPU_PERFORMANCE_SPEC_CATALOG[raw];
     }
 
@@ -1106,9 +1109,14 @@ export function computeGpuPerformanceScalingWeights(targetGpuOrProfile, options 
 
 /** Calculate a weighted duration for an offline sample. */
 export function scaleGpuExecutionDurationMs(hostElapsedMs, scalingWeights, options = {}) {
-    const rawMs = Math.max(0.001, Number(hostElapsedMs) || 0.001);
+    const parsedMs = Number(hostElapsedMs);
+    const rawMs =
+        Number.isFinite(parsedMs) && parsedMs > 0
+            ? Math.max(0.001, Math.min(parsedMs, 1e9))
+            : 0.001;
     const opType = options.operationType || 'shader';
-    const sampleIdx = Number(options.sampleIndex || 0);
+    const parsedSampleIdx = Number(options.sampleIndex);
+    const sampleIdx = Number.isFinite(parsedSampleIdx) ? Math.trunc(parsedSampleIdx) : 0;
 
     let baseMultiplier = scalingWeights.compositeShaderBenchmarkMultiplier;
     if (opType === 'compute') {
@@ -1118,18 +1126,30 @@ export function scaleGpuExecutionDurationMs(hostElapsedMs, scalingWeights, optio
     } else if (opType === 'fill') {
         baseMultiplier = scalingWeights.pixelFillMultiplier;
     }
+    if (!Number.isFinite(baseMultiplier) || baseMultiplier <= 0) {
+        baseMultiplier = 1;
+    }
+
+    const baseJitterSeed = Number.isFinite(Number(scalingWeights.jitterSeed))
+        ? Number(scalingWeights.jitterSeed)
+        : 1337;
+    const varianceFactor =
+        Number.isFinite(Number(scalingWeights.profileVarianceFactor)) &&
+        Number(scalingWeights.profileVarianceFactor) > 0
+            ? Number(scalingWeights.profileVarianceFactor)
+            : 1;
 
     // Apply the deterministic variation of the diagnostic fixture.
-    const seed = (scalingWeights.jitterSeed || 1337) + sampleIdx * 7919;
+    const seed = baseJitterSeed + (sampleIdx % 1_000_000) * 7919;
     const jitterWave = Math.sin(seed * 12.9898) * 43758.5453;
-    const frac = jitterWave - Math.floor(jitterWave); // 0..1
+    const frac = Number.isFinite(jitterWave) ? jitterWave - Math.floor(jitterWave) : 0.5; // 0..1
     const thermalJitter = 1 + (frac * 2 - 1) * 0.018;
 
     const appliedMultiplier = Number(
-        (baseMultiplier * (scalingWeights.profileVarianceFactor || 1) * thermalJitter).toFixed(6)
+        Math.max(1e-6, baseMultiplier * varianceFactor * thermalJitter).toFixed(6)
     );
     const weightedTargetElapsedMs = Number(Math.max(0.0001, rawMs * appliedMultiplier).toFixed(4));
-    const weightedTargetElapsedNs = Math.round(weightedTargetElapsedMs * 1e6);
+    const weightedTargetElapsedNs = Math.max(1, Math.round(weightedTargetElapsedMs * 1e6));
 
     return {
         rawHostElapsedMs: rawMs,
