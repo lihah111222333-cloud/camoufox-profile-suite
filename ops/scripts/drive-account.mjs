@@ -4,7 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-const ROOT = '/Users/rich/Desktop/develop/work/camoufox-profile-suite';
+const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const EMAIL = process.env.V_EMAIL;
 const PASS = process.env.V_PASS || '';

@@ -23,7 +23,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-const ROOT = '/Users/rich/Desktop/develop/work/camoufox-profile-suite';
+const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
 const LEDGER = ROOT + '/farm/state/accounts-qr.jsonl';
 const LOG = ROOT + '/farm/state/keepalive.log';
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';

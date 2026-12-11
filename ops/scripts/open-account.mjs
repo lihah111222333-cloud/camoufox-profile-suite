@@ -10,7 +10,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-const ROOT = '/Users/rich/Desktop/develop/work/camoufox-profile-suite';
+const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const EMAIL = process.env.V_EMAIL;
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
@@ -96,9 +96,17 @@ if (!resolved && !resolvedSn) {
   log('若确实要用别的出口（会换 IP，风险自负），加 V_ALLOW_IP_CHANGE=1 再跑。');
   if (process.env.V_ALLOW_IP_CHANGE !== '1') process.exit(2);
 }
+// TUNNEL_RETRY：边缘偶发 502/空返回，取隧道要重试几次，别一失败就判"没有可用出口"
 let entry = '';
+let rawTunnels = '';
+for (let i = 1; i <= 5; i += 1) {
+  rawTunnels = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
+  if (rawTunnels && rawTunnels.includes('"items"')) break;
+  log('取隧道第 ' + i + ' 次失败，3 秒后重试');
+  await new Promise((r) => setTimeout(r, 3000));
+}
 if (process.env.V_SN) {
-  const raw = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
+  const raw = rawTunnels;
   try { const it = JSON.parse(raw).items || []; const t = it.find((x) => x.sn === process.env.V_SN); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
 }
 // 用之前先探活：确认这条隧道当前出口就是建号时的 IP
@@ -107,7 +115,7 @@ if (process.env.V_SN) {
   if (entry) log('隧道当前出口: ' + (chk || 'FAIL'));
 }
 if (!entry) {
-  const raw2 = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=40']);
+  const raw2 = rawTunnels;
   try { const it = JSON.parse(raw2).items || []; const t = it.find((x) => x.status === 'running' && x.device_online === true && x.scanner_entry); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
   if (entry) log('原隧道不可用，改用其他在线出口');
 }
