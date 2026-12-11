@@ -10,6 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { linkXfrpcNetd, MACOS_MIN_DEPLOYMENT_TARGET, readMachOMinos } from './link-xfrpc-netd.mjs';
 import { packageGoogleQrSmsHelper } from './package-extensions.mjs';
 import { isMachOFile } from './sign-macos-app.mjs';
+import { installIntoApp as installKernelCameraIntoApp } from '../../../camera/kernel/install.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -240,22 +241,16 @@ fs.writeFileSync(
     JSON.stringify({ name: 'camoufox-studio-runtime', version: studioVersion, private: true, type: 'module' }, null, 2) + '\n'
 );
 
-// Backend bridge & built frontend
-copyFile('desktop/server.mjs');
-copyFile('desktop/client-entry.mjs');
-copyFile('desktop/cloud-client-server.mjs');
-copyFile('desktop/cloud-bridge.mjs');
-copyFile('desktop/profile-sync.mjs');
-copyFile('desktop/local-cloud-sync.mjs');
-copyFile('desktop/app-updater.mjs');
+// Backend bridge & built frontend (explicit core modules + auto-copy all top-level *.mjs / *.py)
 copyFile('desktop/telemetry.mjs');
 copyFile('desktop/log-collector.mjs');
 copyFile('shared/zstd-duplex-dict.mjs');
-copyFile('desktop/edge-client.mjs');
-copyFile('desktop/proxy-relay.mjs');
-copyFile('desktop/netd-bridge.mjs');
-copyFile('desktop/browser-branding.mjs');
-copyFile('desktop/browser-hud.py');
+for (const entry of fs.readdirSync(desktopDir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
+    if (!/\.(mjs|py)$/i.test(entry.name)) continue;
+    copyFile(`desktop/${entry.name}`);
+}
 copyDir(path.join(desktopDir, 'dist'), path.join(stageRoot, 'desktop', 'dist'));
 
 // Vendored xfrpc-ios (NexusEdge netd) native engine, nexus-doh & core plugins
@@ -288,6 +283,25 @@ if (fs.existsSync(vendorExtensions)) {
 // Pure Node.js Camoufox engine, device presets, hardware SKU models, utils & diagnostics
 copyDir(path.join(repoRoot, 'src', 'camoufox'), path.join(stageRoot, 'src', 'camoufox'));
 copyDir(path.join(repoRoot, 'src', 'utils'), path.join(stageRoot, 'src', 'utils'));
+// 摄像头接入模块：唯一口径是 suite/shared/camera-inject/*.mjs。
+// 和客户端热更新补丁（publish-app-release → shared/camera-inject）、云端 tarball
+// （publish-cloud-release → shared/camera-inject）保持同一路径，模块只会有一份真实副本；
+// sources.json 是用户真实人像数据，打包时永不带上（由 app-updater 的安装布局归一负责生成别名）。
+const CAMERA_INJECT_SOURCE_DIR = path.join(repoRoot, 'camera', 'inject');
+const CAMERA_INJECT_CANONICAL_DIR = path.join(stageRoot, 'shared', 'camera-inject');
+if (fs.existsSync(CAMERA_INJECT_SOURCE_DIR)) {
+    fs.mkdirSync(CAMERA_INJECT_CANONICAL_DIR, { recursive: true });
+    const stagedCameraModules = [];
+    for (const entry of fs.readdirSync(CAMERA_INJECT_SOURCE_DIR, { withFileTypes: true })) {
+        if (!entry.isFile() || entry.name === 'sources.json' || !/\.mjs$/i.test(entry.name)) continue;
+        fs.copyFileSync(path.join(CAMERA_INJECT_SOURCE_DIR, entry.name), path.join(CAMERA_INJECT_CANONICAL_DIR, entry.name));
+        stagedCameraModules.push(entry.name);
+    }
+    if (stagedCameraModules.length === 0) {
+        throw new Error(`camera/inject has no .mjs modules to stage into ${CAMERA_INJECT_CANONICAL_DIR}`);
+    }
+    console.log(`[stage-resources] camera-inject: ${stagedCameraModules.length} module(s) -> suite/shared/camera-inject`);
+}
 copyFile('src/config.js');
 copyFile('scripts/audit-adspower-profiles.js');
 copyFile('scripts/ensure-camoufox-baseline.js');
@@ -451,6 +465,11 @@ if (bundleOffline) {
             const purgedLegacyExts = purgeLegacyBundledAppExtensions(dstApp);
             if (purgedLegacyExts.length > 0) {
                 console.log(`[stage-resources] Purged ${purgedLegacyExts.length} legacy app-global extension artifact(s) from staged Camoufox.app`);
+            }
+            const kernelCameraDir = path.join(repoRoot, 'camera', 'kernel');
+            if (fs.existsSync(path.join(kernelCameraDir, 'bootstrap.sys.mjs'))) {
+                const installed = installKernelCameraIntoApp(dstApp, kernelCameraDir);
+                console.log(`[stage-resources] camera/kernel installed into staged Camoufox.app (changed=${installed.changed})`);
             }
             if (process.platform === 'darwin') {
                 // Restore clean generic bundle metadata in Info.plist

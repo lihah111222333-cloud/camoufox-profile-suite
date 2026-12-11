@@ -1,0 +1,7 @@
+# tp5 /etc/nftables.conf 内 tp5_guard 表 input 链追加的一条规则
+# 只放行指定来源 IP 访问 facecam hop 端口；出口 IP 变了要同步改
+table inet tp5_guard {
+    chain input {
+        tcp dport 29190 ip saddr 133.169.5.56 ct state new accept
+    }
+}

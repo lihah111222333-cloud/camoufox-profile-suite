@@ -1437,6 +1437,8 @@ export function buildCoherentLaunchSpec(opts = {}) {
         ...(extraConfig || {})
     };
 
+    // 禁止全局开启 media.navigator.permission.disabled / permissions.default.camera=1，
+    // 否则会破坏 WebRTC mDNS 隐藏（泄漏宿主机局域网/TUN IPv6）并触发未授权媒体权限异常。
     const firefoxUserPrefs = {
         ...geometry.firefox_user_prefs,
         ...(resolvedHardware.cpuIdentityPref

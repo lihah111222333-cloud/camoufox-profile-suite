@@ -93,7 +93,31 @@ function copyCleanDir(src, dst) {
     }
 }
 
-function buildAppHotPatch(edition, version) {
+// ---- 摄像头注入模块：唯一口径 ----
+// 补丁里一律是 shared/camera-inject/*.mjs：它是所有已发布客户端白名单（desktop/ src/ shared/）的交集，
+// 新老版本都能无痛热更；运行时（server.mjs / src/camoufox/profile.js）也把它排在候选路径第一位。
+// sources.json 是用户真实人像数据，绝不进补丁（既不泄露也不覆盖用户已配置的来源）。
+export const CAMERA_INJECT_SOURCE_DIR = 'camera/inject';
+export const CAMERA_INJECT_CANONICAL_DIR = 'shared/camera-inject';
+export const CAMERA_INJECT_MODULE_RE = /\.mjs$/i;
+export const CAMERA_INJECT_STORE_FILE = 'sources.json';
+
+/** 只搬 .mjs 模块到 shared/camera-inject/，跳过 sources.json；返回搬过去的文件名列表。 */
+export function stageCameraInjectModules(cameraSrc, cameraDst) {
+    const staged = [];
+    if (!fs.existsSync(cameraSrc)) return staged;
+    fs.mkdirSync(cameraDst, { recursive: true });
+    for (const entry of fs.readdirSync(cameraSrc, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (entry.name === CAMERA_INJECT_STORE_FILE) continue;
+        if (!CAMERA_INJECT_MODULE_RE.test(entry.name)) continue;
+        fs.copyFileSync(path.join(cameraSrc, entry.name), path.join(cameraDst, entry.name));
+        staged.push(entry.name);
+    }
+    return staged.sort();
+}
+
+export function buildAppHotPatch(edition, version) {
     const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), `cfx-patch-${edition}-`));
     const stage = path.join(tmpRoot, 'stage');
     const desktopDir = path.join(REPO_ROOT, 'fingerprint', 'desktop');
@@ -123,6 +147,12 @@ function buildAppHotPatch(edition, version) {
     }
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'src'), path.join(stage, 'src'));
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'shared'), path.join(stage, 'shared'));
+    // 摄像头接入模块落到 shared/camera-inject/（唯一口径，兼容所有旧版客户端白名单 desktop/ src/ shared/），
+    // 跳过本地 sources.json，避免把开发者测试图打入补丁或覆盖用户已配置的摄像头来源。
+    const stagedCameraModules = stageCameraInjectModules(
+        path.join(REPO_ROOT, CAMERA_INJECT_SOURCE_DIR),
+        path.join(stage, CAMERA_INJECT_CANONICAL_DIR)
+    );
 
     if (edition === 'client') {
         fs.copyFileSync(path.join(desktopDir, 'client-entry.mjs'), path.join(stage, 'desktop', 'server.mjs'));
@@ -136,6 +166,35 @@ function buildAppHotPatch(edition, version) {
         env: { ...process.env, COPYFILE_DISABLE: '1' },
         stdio: 'pipe'
     });
+    // Auto-verify universal legacy patch allowlist (desktop/ src/ shared/) so old installed
+    // Admin & Client apps can always hot-update seamlessly without reinstalling a full DMG.
+    const universalPrefixes = ['desktop/', 'src/', 'shared/'];
+    const entries = execFileSync('tar', ['-tzf', outPath], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 })
+        .split('\n')
+        .map((s) => s.trim().replace(/^\.\//, '').replace(/\/+$/, ''))
+        .filter((s) => s && s !== '.');
+    for (const rel of entries) {
+        const ok = universalPrefixes.some((p) => rel === p.slice(0, -1) || rel.startsWith(p));
+        if (!ok) {
+            throw new Error(`Hot-patch contains non-universal path "${rel}" (must stay under desktop/, src/, or shared/)`);
+        }
+    }
+    // 唯一口径自检：摄像头模块只允许出现在 shared/camera-inject/，且绝不能带 sources.json
+    for (const rel of entries) {
+        if (!CAMERA_INJECT_MODULE_RE.test(rel) && !rel.endsWith(CAMERA_INJECT_STORE_FILE)) continue;
+        if (/^(\.\/)?camera\//.test(rel)) {
+            throw new Error(`Hot-patch must not carry legacy camera path "${rel}" (canonical is ${CAMERA_INJECT_CANONICAL_DIR}/)`);
+        }
+        if (rel.endsWith(`/${CAMERA_INJECT_STORE_FILE}`)) {
+            throw new Error(`Hot-patch must never contain ${CAMERA_INJECT_STORE_FILE} (user camera data): "${rel}"`);
+        }
+    }
+    if (stagedCameraModules.length > 0) {
+        const missing = stagedCameraModules.filter((name) => !entries.includes(`${CAMERA_INJECT_CANONICAL_DIR}/${name}`));
+        if (missing.length > 0) {
+            throw new Error(`Hot-patch is missing canonical camera modules: ${missing.join(', ')}`);
+        }
+    }
     const sha256 = crypto.createHash('sha256').update(fs.readFileSync(outPath)).digest('hex');
     const size = fs.statSync(outPath).size;
     return {
@@ -144,7 +203,8 @@ function buildAppHotPatch(edition, version) {
         filename: outName,
         sha256,
         size,
-        kind: 'app-patch'
+        kind: 'app-patch',
+        cameraModules: stagedCameraModules
     };
 }
 
@@ -294,7 +354,16 @@ async function main() {
     }
 }
 
-main().catch((err) => {
-    console.error('[publish-app-release] ERROR:', err?.message || err);
-    process.exit(1);
-});
+const isMain = Boolean(process.argv[1]) && (() => {
+    try {
+        return fs.realpathSync(path.resolve(process.argv[1])) === fs.realpathSync(__filename);
+    } catch {
+        return path.resolve(process.argv[1]) === __filename;
+    }
+})();
+if (isMain) {
+    main().catch((err) => {
+        console.error('[publish-app-release] ERROR:', err?.message || err);
+        process.exit(1);
+    });
+}

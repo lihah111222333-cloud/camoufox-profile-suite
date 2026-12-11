@@ -25,6 +25,7 @@ import { proxyActionKey, type ProxyAction } from "./proxyAction";
 const SuiteLabView = lazy(() => import("./components/donut/SuiteLabView").then((m) => ({ default: m.SuiteLabView })));
 const ApiCliView = lazy(() => import("./components/donut/ApiCliView").then((m) => ({ default: m.ApiCliView })));
 const CloudConsoleView = lazy(() => import("./components/donut/CloudConsoleView").then((m) => ({ default: m.CloudConsoleView })));
+const AdminGateLogin = lazy(() => import("./components/AdminGateLogin").then((m) => ({ default: m.AdminGateLogin })));
 const Login = lazy(() => import("./components/Login").then((m) => ({ default: m.Login })));
 const ProfileDialog = lazy(() => import("./components/ProfileDialog").then((m) => ({ default: m.ProfileDialog })));
 const BulkProfiles = lazy(() => import("./components/BulkProfiles").then((m) => ({ default: m.BulkProfiles })));
@@ -134,6 +135,9 @@ export function App() {
   // An in-app install under way (src-tauri/update.rs), and why one stopped.
   const [installing, setInstalling] = useState<UpdateProgress | null>(null);
   const [installError, setInstallError] = useState<string | null>(null);
+  const [manualCheckingUpdate, setManualCheckingUpdate] = useState(false);
+  const [updateCheckFeedback, setUpdateCheckFeedback] = useState<{ kind: "ok" | "info" | "err"; text: string } | null>(null);
+  const updateFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const updatePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const isActiveUpdateStage = (stage?: string | null) =>
     stage === "checking" || stage === "stopping" || stage === "downloading" || stage === "installing" || stage === "restarting";
@@ -198,12 +202,37 @@ export function App() {
     setInstalling({ stage: "checking", received: 0, total: null, error: null });
     startUpdatePolling();
     try {
-      const res = await api.installUpdate() as unknown as { restarting?: boolean } | undefined;
+      const res = await api.installUpdate() as unknown as {
+        ok?: boolean;
+        restarting?: boolean;
+        upToDate?: boolean;
+        version?: string;
+        message?: string;
+      } | undefined;
       if (!res?.restarting) {
         const latestProg = await api.updateProgress().catch(() => null);
         if (!latestProg || !isActiveUpdateStage(latestProg.stage)) {
           stopUpdatePolling();
           setInstalling(null);
+          if (res?.upToDate) {
+            setNotice({
+              text: res.message || (isZh ? `当前已是最新版本` : "Already up to date."),
+              forProfile: null,
+            });
+            void api.checkUpdate().then(setUpdate, () => {});
+            void api.shell().then(setShell, () => {});
+          } else if (res?.ok) {
+            setNotice({
+              text:
+                res.message ||
+                (isZh
+                  ? `更新包 v${res.version || update.latest || ""} 已安装完成，请重启应用生效。`
+                  : `Update v${res.version || update.latest || ""} installed. Please restart the app.`),
+              forProfile: null,
+            });
+            void api.checkUpdate().then(setUpdate, () => {});
+            void api.shell().then(setShell, () => {});
+          }
         }
       }
     } catch (e: any) {
@@ -218,9 +247,9 @@ export function App() {
         // A release without a signed build: the link, as before 0.3.0.
         void api.openUrl(update.download ?? update.url ?? "");
       } else if (code === "profiles_open") {
-        setInstallError(t("app.updateCloseProfiles"));
+        setInstallError(e?.message || t("app.updateCloseProfiles"));
       } else {
-        setInstallError(t("app.updateFailed", { message: e?.message ?? String(e) }));
+        setInstallError(e?.message || t("app.updateFailed", { message: String(e) }));
       }
       setInstalling(null);
     }
@@ -284,6 +313,14 @@ export function App() {
     void check();
     const every = setInterval(check, 6 * 60 * 60 * 1000);
     return () => clearInterval(every);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (updateFeedbackTimerRef.current) {
+        clearTimeout(updateFeedbackTimerRef.current);
+      }
+    };
   }, []);
   const [editing, setEditing] = useState<Profile | null | undefined>(undefined);
   // The tab the profile dialog opens on; set only by the no-proxy refusal.
@@ -434,6 +471,54 @@ export function App() {
   const isZh = resolved === "zh";
   const { ask, dialog: askDialog } = useAsk();
 
+  const handleManualCheckUpdate = useCallback(async () => {
+    if (manualCheckingUpdate) return;
+    setManualCheckingUpdate(true);
+    setUpdateCheckFeedback(null);
+    if (updateFeedbackTimerRef.current) {
+      clearTimeout(updateFeedbackTimerRef.current);
+      updateFeedbackTimerRef.current = null;
+    }
+    try {
+      const res = await api.checkUpdate();
+      setUpdate(res);
+      if (res.status === "available" && res.latest) {
+        try {
+          localStorage.removeItem("fury.update.dismissed");
+        } catch {
+          // ignore
+        }
+        setDismissedUpdate(null);
+        void api.setUiPrefs({ update_dismissed: null }).catch(() => {});
+        const latestClean = res.latest.replace(/^v/i, "");
+        setUpdateCheckFeedback({
+          kind: "info",
+          text: isZh ? `发现新版本 v${latestClean}` : `Update v${latestClean} available`,
+        });
+      } else if (res.status === "current") {
+        setUpdateCheckFeedback({
+          kind: "ok",
+          text: isZh ? `已是最新 v${res.current}` : `Up to date v${res.current}`,
+        });
+        updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 5000);
+      } else {
+        setUpdateCheckFeedback({
+          kind: "err",
+          text: res.message || (isZh ? "检测更新失败" : "Update check failed"),
+        });
+        updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 6000);
+      }
+    } catch (e: unknown) {
+      setUpdateCheckFeedback({
+        kind: "err",
+        text: String((e as { message?: string } | null)?.message || e),
+      });
+      updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 6000);
+    } finally {
+      setManualCheckingUpdate(false);
+    }
+  }, [manualCheckingUpdate, isZh]);
+
   const [fatal, setFatal] = useState<string | null>(null);
 
   // A team check cannot be stored on the server yet, so keep its observation
@@ -487,6 +572,7 @@ export function App() {
 
   const local = shell?.mode === "local";
   const isClientEdition = shell?.edition === "client";
+  const adminGateLocked = Boolean(shell?.admin_gate_required && !shell?.admin_gate_unlocked);
   const inUserWorkspace = isClientEdition || workspaceMode === "user";
   // Where a NEW profile is made: the open project's world, else the shell's.
   // With no project open on a connected shell the dialogs ask instead.
@@ -497,7 +583,36 @@ export function App() {
   const importsHere = local || !active || active.origin === "local";
   // Local mode has nobody to sign in as. Team mode does, and until it happens
   // there is nothing to show.
-  const ready = shell !== null && !inUserWorkspace && (local || shell.signed_in);
+  const ready = shell !== null && !adminGateLocked && !inUserWorkspace && (local || shell.signed_in);
+
+  useEffect(() => {
+    const onLocked = () => {
+      setProfiles([]);
+      setProjects([]);
+      setProxyList([]);
+      setActive(null);
+      setPaletteOpen(false);
+      setSettingsOpen(false);
+      void api.shell().then(setShell, () => {});
+    };
+    window.addEventListener("camoufox:admin-gate-locked", onLocked);
+    return () => window.removeEventListener("camoufox:admin-gate-locked", onLocked);
+  }, []);
+
+  const lockAdminGate = useCallback(async () => {
+    try {
+      await api.adminGateLogout();
+    } catch {
+      // ignore network logout failure; local session is still cleared
+    }
+    setProfiles([]);
+    setProjects([]);
+    setProxyList([]);
+    setActive(null);
+    setPaletteOpen(false);
+    setSettingsOpen(false);
+    void api.shell().then(setShell, () => {});
+  }, []);
 
   const load = useCallback(async () => {
     setError(null);
@@ -626,6 +741,43 @@ export function App() {
   }
 
   if (!shell) return <div className="splash">Fury</div>;
+
+  // User / Sub-account mode: render clean full-screen knock + cloud console with local engine & async sync.
+  // Allowed even when Admin Gate is locked so standard cloud users can log in and use User Mode
+  // while Admin Studio & local admin RPCs remain strictly locked.
+  if (inUserWorkspace) {
+    return (
+      <div style={{ minHeight: "100vh", background: "var(--bg)", color: "var(--text)" }}>
+        <Suspense fallback={null}>
+          <CloudConsoleView
+            isZh={isZh}
+            fullScreen
+            version={shell.version}
+            workspaceMode="user"
+            onSwitchWorkspaceMode={isClientEdition ? undefined : switchWorkspaceMode}
+          />
+        </Suspense>
+      </div>
+    );
+  }
+
+  if (adminGateLocked) {
+    return (
+      <Suspense fallback={<div className="splash">Camoufox Studio</div>}>
+        <AdminGateLogin
+          version={shell.version}
+          serverUrl={shell.admin_gate_server_url}
+          lastUsername={shell.admin_gate_last_username}
+          onUnlocked={async (res) => {
+            const nextShell = await api.shell();
+            setShell(nextShell);
+            switchWorkspaceMode(res.workspaceMode);
+          }}
+          onEnterUserMode={() => switchWorkspaceMode("user")}
+        />
+      </Suspense>
+    );
+  }
 
   if (signingUp) {
     return (
@@ -1060,23 +1212,8 @@ export function App() {
 
   // Read once per render rather than reached for in three places in the JSX.
   const dl = shell?.core_download ?? null;
-
-  // User / Sub-account mode: render clean full-screen knock + cloud console with local engine & async sync.
-  // In the unified installer (!isClientEdition), users/admins can freely toggle back to Admin Studio.
-  if (inUserWorkspace) {
-    return (
-      <div style={{ minHeight: "100vh", background: "var(--bg)", color: "var(--text)" }}>
-        <Suspense fallback={null}>
-          <CloudConsoleView
-            isZh={isZh}
-            fullScreen
-            workspaceMode="user"
-            onSwitchWorkspaceMode={isClientEdition ? undefined : switchWorkspaceMode}
-          />
-        </Suspense>
-      </div>
-    );
-  }
+  const shortStudioVersion = shell?.version ? `v${shell.version.split(" ")[0].replace(/^v/i, "")}` : "";
+  const hasAvailableUpdate = Boolean(update && update.status === "available" && update.latest);
 
   return (
     <div className="app">
@@ -1158,6 +1295,7 @@ export function App() {
         onNewProfile={() => setEditing(null)}
         onSettings={() => { setSettingsTab("general"); setSettingsOpen(true); }}
         onSupport={() => { setSettingsTab("about"); setSettingsOpen(true); }}
+        onAdminLock={shell.admin_gate_required ? (() => void lockAdminGate()) : undefined}
         onRenameProject={async (p) => {
           const name = await ask({
             title: t("proj.rename"),
@@ -1310,50 +1448,91 @@ export function App() {
           {view === "sharedWithMe" && (
             <span className="muted">{t("app.profileCount", { n: shared.length })}</span>
           )}
-          <div
-            role="group"
-            aria-label={isZh ? "切换管理端与用户端" : "Switch Admin / User Mode"}
-            style={{
-              marginLeft: "auto",
-              display: "inline-flex",
-              alignItems: "center",
-              padding: 2,
-              borderRadius: 8,
-              background: "rgba(255,255,255,0.06)",
-              border: "1px solid var(--line)",
-              gap: 2,
-            }}
-          >
+          <div className="studio-head-actions">
+            {shortStudioVersion && (
+              <span
+                className="studio-version-pill mono"
+                title={shell.version || shortStudioVersion}
+              >
+                {shortStudioVersion}
+              </span>
+            )}
             <button
               type="button"
-              onClick={() => switchWorkspaceMode("admin")}
+              className={`studio-update-btn${hasAvailableUpdate ? " has-update" : ""}`}
+              disabled={manualCheckingUpdate || Boolean(installing)}
+              onClick={() => void handleManualCheckUpdate()}
+              title={
+                hasAvailableUpdate
+                  ? (isZh ? `发现新版本 v${(update?.latest || "").replace(/^v/i, "")}，点击查看更新` : `Update v${(update?.latest || "").replace(/^v/i, "")} available`)
+                  : (isZh ? "检测客户端是否有新版本" : "Check for Studio updates")
+              }
+            >
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                <polyline points="21 3 21 9 15 9" />
+              </svg>
+              <span>
+                {manualCheckingUpdate
+                  ? (isZh ? "检测中…" : "Checking…")
+                  : hasAvailableUpdate
+                    ? (isZh ? `新版本 v${(update?.latest || "").replace(/^v/i, "")}` : `Update v${(update?.latest || "").replace(/^v/i, "")}`)
+                    : (isZh ? "检测更新" : "Check Update")}
+              </span>
+            </button>
+            {updateCheckFeedback && (
+              <span
+                className={`studio-update-feedback ${updateCheckFeedback.kind}`}
+                role="status"
+                title={updateCheckFeedback.text}
+              >
+                {updateCheckFeedback.text}
+              </span>
+            )}
+            <div
+              role="group"
+              aria-label={isZh ? "切换管理端与用户端" : "Switch Admin / User Mode"}
               style={{
-                fontSize: 12,
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "none",
-                background: "rgba(59,130,246,0.28)",
-                color: "#93c5fd",
-                fontWeight: 600,
+                display: "inline-flex",
+                alignItems: "center",
+                padding: 2,
+                borderRadius: 8,
+                background: "rgba(255,255,255,0.06)",
+                border: "1px solid var(--line)",
+                gap: 2,
               }}
             >
-              {isZh ? "🛠 管理端" : "Admin"}
-            </button>
-            <button
-              type="button"
-              onClick={() => switchWorkspaceMode("user")}
-              style={{
-                fontSize: 12,
-                padding: "4px 10px",
-                borderRadius: 6,
-                border: "none",
-                background: "transparent",
-                color: "var(--muted)",
-                fontWeight: 400,
-              }}
-            >
-              {isZh ? "👤 用户端" : "User"}
-            </button>
+              <button
+                type="button"
+                onClick={() => switchWorkspaceMode("admin")}
+                style={{
+                  fontSize: 12,
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "none",
+                  background: "rgba(59,130,246,0.28)",
+                  color: "#93c5fd",
+                  fontWeight: 600,
+                }}
+              >
+                {isZh ? "🛠 管理端" : "Admin"}
+              </button>
+              <button
+                type="button"
+                onClick={() => switchWorkspaceMode("user")}
+                style={{
+                  fontSize: 12,
+                  padding: "4px 10px",
+                  borderRadius: 6,
+                  border: "none",
+                  background: "transparent",
+                  color: "var(--muted)",
+                  fontWeight: 400,
+                }}
+              >
+                {isZh ? "👤 用户端" : "User"}
+              </button>
+            </div>
           </div>
         </header>
 
@@ -1594,17 +1773,23 @@ export function App() {
           <div className="notice" role="status">
             <div style={{ flex: 1 }}>
               <strong>{t("app.updateAvailable", { version: (update.latest ?? "").replace(/^v/, ""), current: update.current })}</strong>
-              <div className="muted" style={{ marginTop: "var(--s-1)" }}>
-                {installing
-                  ? installing.stage === "downloading" && installing.message && installing.message.includes("断点续传")
-                    ? installing.message
-                    : installing.stage === "downloading" && installing.total
-                      ? t("app.updateStage.downloading", {
-                          percent: Math.min(100, Math.round((installing.received / installing.total) * 100)),
-                        })
-                      : installing.message || t(`app.updateStage.${installing.stage === "downloading" ? "downloadingNoSize" : installing.stage}`)
-                  : installError ?? t("app.updateHow")}
-              </div>
+              {installError ? (
+                <div className="error" role="alert" style={{ marginTop: "var(--s-1)", fontSize: 12.5 }}>
+                  {installError}
+                </div>
+              ) : (
+                <div className="muted" style={{ marginTop: "var(--s-1)" }}>
+                  {installing
+                    ? installing.stage === "downloading" && installing.message && installing.message.includes("断点续传")
+                      ? installing.message
+                      : installing.stage === "downloading" && installing.total
+                        ? t("app.updateStage.downloading", {
+                            percent: Math.min(100, Math.round((installing.received / installing.total) * 100)),
+                          })
+                        : installing.message || t(`app.updateStage.${installing.stage === "downloading" ? "downloadingNoSize" : installing.stage}`)
+                    : update.notes || t("app.updateHow")}
+                </div>
+              )}
             </div>
             {update.url && (
               <button className="ghost" onClick={() => void api.openUrl(update.url!)}>
@@ -1617,7 +1802,15 @@ export function App() {
               </button>
             )}
             <button className="primary" disabled={!!installing} onClick={() => void installUpdate()}>
-              {t("app.updateInstall")}
+              {installing
+                ? installing.stage === "downloading" && installing.total
+                  ? `${Math.min(100, Math.round((installing.received / installing.total) * 100))}%`
+                  : installing.stage === "installing"
+                    ? (isZh ? "安装中…" : "Installing…")
+                    : installing.stage === "restarting"
+                      ? (isZh ? "重启中…" : "Restarting…")
+                      : (isZh ? "更新中…" : "Updating…")
+                : t("app.updateInstall")}
             </button>
             <button
               className="ghost"

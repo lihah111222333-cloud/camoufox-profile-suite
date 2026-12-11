@@ -6,6 +6,7 @@
 // and automatic 5s UDP knock retry.
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
@@ -363,6 +364,9 @@ export function createDesktopTelemetry({
     const dictPersistDir = cleanStateDir
         ? path.join(cleanStateDir, 'telemetry-dicts', cleanEdition)
         : null;
+    const spoolFilePath = cleanStateDir
+        ? path.join(cleanStateDir, `telemetry-spool-${cleanEdition}.json`)
+        : null;
 
     const duplex = createZstdDuplexManager({
         role: 'client',
@@ -378,6 +382,7 @@ export function createDesktopTelemetry({
     const queue = [];
     const logQueue = [];
     let flushTimer = null;
+    let immediateTimer = null;
     let logFlushTimer = null;
     let eventRetryAttempt = 0;
     let logRetryAttempt = 0;
@@ -410,6 +415,11 @@ export function createDesktopTelemetry({
         if (flushTimer) {
             clearTimeout(flushTimer);
             flushTimer = null;
+        }
+        if (immediateTimer) {
+            clearTimeout(immediateTimer);
+            immediateTimer = null;
+            immediateScheduled = false;
         }
     }
 
@@ -465,11 +475,62 @@ export function createDesktopTelemetry({
     function scheduleImmediateFlush() {
         if (!enabled || disposed || immediateScheduled) return;
         immediateScheduled = true;
-        const timer = setTimeout(() => {
+        immediateTimer = setTimeout(() => {
+            immediateTimer = null;
             immediateScheduled = false;
             void flush();
         }, 0);
-        timer.unref?.();
+        immediateTimer.unref?.();
+    }
+
+    function persistSpool() {
+        if (!spoolFilePath) return;
+        try {
+            if (queue.length === 0) {
+                if (fs.existsSync(spoolFilePath)) {
+                    fs.unlinkSync(spoolFilePath);
+                }
+                return;
+            }
+            fs.mkdirSync(path.dirname(spoolFilePath), { recursive: true, mode: 0o700 });
+            const tmpPath = `${spoolFilePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+            const payload = JSON.stringify({
+                version: 1,
+                edition: cleanEdition,
+                updatedAt: new Date().toISOString(),
+                events: queue.slice(-cap)
+            });
+            fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
+            fs.renameSync(tmpPath, spoolFilePath);
+        } catch {
+            // Never disrupt app execution if spool disk write fails
+        }
+    }
+
+    function loadSpoolFromDisk() {
+        if (!spoolFilePath || !enabled) return 0;
+        try {
+            if (!fs.existsSync(spoolFilePath)) return 0;
+            const raw = fs.readFileSync(spoolFilePath, 'utf8');
+            const parsed = JSON.parse(raw);
+            const items = Array.isArray(parsed?.events) ? parsed.events : [];
+            let loaded = 0;
+            for (const item of items) {
+                if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+                if (typeof item.message !== 'string' || typeof item.category !== 'string') continue;
+                if (queue.length >= cap) {
+                    queue.splice(0, queue.length - cap + 1);
+                }
+                queue.push(item);
+                loaded += 1;
+            }
+            if (loaded > 0) {
+                armPeriodicFlush();
+            }
+            return loaded;
+        } catch {
+            return 0;
+        }
     }
 
     function enqueueEvent(event) {
@@ -477,6 +538,7 @@ export function createDesktopTelemetry({
             queue.splice(0, queue.length - cap + 1);
         }
         queue.push(event);
+        persistSpool();
     }
 
     function requeueBatch(batch) {
@@ -487,6 +549,7 @@ export function createDesktopTelemetry({
         for (let i = start; i < combined.length; i += 1) {
             queue.push(combined[i]);
         }
+        persistSpool();
     }
 
     function requeueLogBatch(batch) {
@@ -975,6 +1038,7 @@ export function createDesktopTelemetry({
                 lastStatus = resObj.resp.status;
                 lastRequestEncoding = resObj.comp.encoding;
                 lastResponseEncoding = resObj.resp.encoding;
+                persistSpool();
                 continue;
             }
 
@@ -1193,6 +1257,8 @@ export function createDesktopTelemetry({
         return true;
     }
 
+    loadSpoolFromDisk();
+
     if (enabled && collectLogs) {
         logCollector = createDesktopLogCollector({
             stateDir: cleanStateDir,
@@ -1207,6 +1273,7 @@ export function createDesktopTelemetry({
     }
 
     function dispose() {
+        persistSpool();
         disposed = true;
         clearFlushTimer();
         clearLogFlushTimer();

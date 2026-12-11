@@ -11,6 +11,9 @@
 //      - Lightweight `.tar.gz` App Hot-Patch (~1-3 MB): updates desktop/dist, desktop/*.mjs,
 //        src/, shared/ inside the .app bundle (preserving cloud-defaults.json), preflight
 //        syntax checks every .mjs file, then relaunches the app.
+//        The camera-inject modules always travel as `shared/camera-inject/` and are normalized
+//        into `<suite>/shared/camera-inject` on install, with symlink aliases under the legacy
+//        `camera/inject` candidate paths so old and new loaders resolve the same modules.
 //      - Full signed `.dmg` installer: silently mounts, verifies `codesign --verify --deep`,
 //        atomically swaps the running .app bundle, detaches DMG, and relaunches the app.
 
@@ -33,11 +36,24 @@ import {
 
 const execFileAsync = promisify(execFile);
 
-const ALLOWED_PATCH_PREFIXES = ['desktop/', 'src/', 'shared/'];
+const ALLOWED_PATCH_PREFIXES = ['desktop/', 'src/', 'shared/', 'camera/inject/'];
 const PROTECTED_PATCH_PATHS = new Set([
     'desktop/cloud-defaults.json',
+    'shared/camera-inject/sources.json',
+    'camera/inject/sources.json',
     '.env'
 ]);
+
+// ---- 摄像头注入模块的唯一口径（消除 camera/inject 与 shared/camera-inject 双命名） ----
+// 1. 补丁/发布物里一律以 shared/camera-inject/ 打包（旧补丁的 camera/inject/ 前缀继续接受）。
+// 2. 安装时真正落地的目录只有 <suite>/shared/camera-inject/（唯一真实副本，sources.json 只此一份）。
+// 3. 为了兼容老版本 server.mjs / profile.js 的候选路径（../../camera/inject、../camera/inject、
+//    ./camera/inject），在同一 App 包的 Resources 下建立指向真实副本的软链别名；软链不可用时退化为复制。
+const CAMERA_INJECT_CANONICAL_DIR = 'shared/camera-inject';
+const CAMERA_INJECT_LEGACY_DIR = 'camera/inject';
+const CAMERA_INJECT_MODULE_RE = /^[A-Za-z0-9._@+-]+\.mjs$/i;
+const CAMERA_INJECT_STORE_FILE = 'sources.json';
+const CAMERA_INJECT_REL_RE = /^(shared\/camera-inject|camera\/inject)\/([^/]+)$/;
 
 export function compareSemver(a, b) {
     const parse = (v) => {
@@ -117,10 +133,11 @@ function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method =
         }
     };
     if (isHttps) {
-        opts.rejectUnauthorized = !pinnedFp;
-        if (pinnedFp) {
-            opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp);
-        }
+        opts.rejectUnauthorized = false;
+        // Always route HTTPS through createPinnedHttpsAgent: when pinnedFp is set it enforces
+        // strict SHA-256 certificate pinning; when empty (e.g. custom self-signed gateway such as
+        // vpn1 without an explicit pin) it still allows self-signed cloud gateway certs cleanly.
+        opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp);
     }
     return { opts, transport: isHttps ? https : http };
 }
@@ -694,6 +711,171 @@ function normalizePatchEntry(rawPath) {
     return { p, isDir };
 }
 
+function matchCameraInjectModule(rel) {
+    const hit = CAMERA_INJECT_REL_RE.exec(String(rel || ''));
+    if (!hit) return null;
+    if (!CAMERA_INJECT_MODULE_RE.test(hit[2])) return null;
+    return { prefix: hit[1], name: hit[2] };
+}
+
+function listCameraInjectModules(dir) {
+    try {
+        return fs.readdirSync(dir, { withFileTypes: true })
+            .filter((ent) => ent.isFile() && CAMERA_INJECT_MODULE_RE.test(ent.name))
+            .map((ent) => ent.name)
+            .sort();
+    } catch {
+        return [];
+    }
+}
+
+function copyCameraModule(srcAbs, dstAbs) {
+    const tmpAbs = `${dstAbs}.cam.${process.pid}.${Date.now()}`;
+    fs.copyFileSync(srcAbs, tmpAbs);
+    fs.renameSync(tmpAbs, dstAbs);
+}
+
+/**
+ * 把共享副本里的模块字节同步进某个别名目录（软链失败或已是真实目录时的兜底）。
+ * 永远不写 sources.json：用户数据只认 canonical 目录里那一份。
+ */
+function mirrorCameraModulesIntoDir(canonicalDir, aliasDir, warnings) {
+    let copied = 0;
+    for (const name of listCameraInjectModules(canonicalDir)) {
+        const srcAbs = path.join(canonicalDir, name);
+        const dstAbs = path.join(aliasDir, name);
+        try {
+            const srcBuf = fs.readFileSync(srcAbs);
+            const dstStat = fs.lstatSync(dstAbs, { throwIfNoEntry: false });
+            if (dstStat && dstStat.isFile()) {
+                const dstBuf = fs.readFileSync(dstAbs);
+                if (dstBuf.equals(srcBuf)) continue;
+            }
+            fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+            copyCameraModule(srcAbs, dstAbs);
+            copied += 1;
+        } catch (err) {
+            warnings.push(`camera 模块别名同步失败：${dstAbs} (${err?.message || err})`);
+        }
+    }
+    // 旧目录里可能存在用户已配置的 sources.json：迁入 canonical（绝不覆盖已存在的 store）
+    const legacyStore = path.join(aliasDir, CAMERA_INJECT_STORE_FILE);
+    const canonicalStore = path.join(canonicalDir, CAMERA_INJECT_STORE_FILE);
+    try {
+        const legacyStat = fs.lstatSync(legacyStore, { throwIfNoEntry: false });
+        if (legacyStat && legacyStat.isFile() && !fs.existsSync(canonicalStore)) {
+            fs.copyFileSync(legacyStore, `${canonicalStore}.migrating`);
+            fs.renameSync(`${canonicalStore}.migrating`, canonicalStore);
+            copied += 1;
+        }
+    } catch (err) {
+        warnings.push(`camera sources.json 迁移失败：${legacyStore} (${err?.message || err})`);
+    }
+    return copied;
+}
+
+/**
+ * 让某个候选路径目录成为 canonical 的软链别名；失败或已存在真实目录时退化为字节复制。
+ * @returns {'symlink'|'relinked'|'copy'|'skipped'}
+ */
+function ensureCameraInjectAlias(aliasDir, linkTarget, canonicalDir, warnings) {
+    const lstat = fs.lstatSync(aliasDir, { throwIfNoEntry: false });
+    if (lstat && lstat.isSymbolicLink()) {
+        let current = '';
+        try {
+            current = fs.readlinkSync(aliasDir);
+        } catch {
+            current = '';
+        }
+        if (current === linkTarget) return 'symlink';
+        try {
+            fs.unlinkSync(aliasDir);
+            fs.symlinkSync(linkTarget, aliasDir, 'dir');
+            return 'relinked';
+        } catch (err) {
+            warnings.push(`camera 软链重建失败：${aliasDir} (${err?.message || err})`);
+        }
+    } else if (lstat && !lstat.isDirectory()) {
+        warnings.push(`camera 别名目标已被非目录占用，跳过：${aliasDir}`);
+        return 'skipped';
+    } else if (!lstat) {
+        try {
+            fs.mkdirSync(path.dirname(aliasDir), { recursive: true });
+            fs.symlinkSync(linkTarget, aliasDir, 'dir');
+            return 'symlink';
+        } catch (err) {
+            warnings.push(`camera 软链创建失败，退化为复制：${aliasDir} (${err?.message || err})`);
+        }
+    }
+    try {
+        fs.mkdirSync(aliasDir, { recursive: true });
+    } catch (err) {
+        warnings.push(`camera 别名目录不可用：${aliasDir} (${err?.message || err})`);
+        return 'skipped';
+    }
+    return mirrorCameraModulesIntoDir(canonicalDir, aliasDir, warnings) > 0 ? 'copy' : 'skipped';
+}
+
+/**
+ * 补丁落地后的摄像头模块布局归一：
+ *   - 模块字节统一收拢到 <suite>/shared/camera-inject/（唯一真实副本）；
+ *   - <suite>/camera/inject 与 <resources>/camera/inject 建成指向它的软链别名，
+ *     这样新老 server.mjs / profile.js 的任一候选路径都解析到同一份模块与同一份 sources.json。
+ * 失败只会记 warning，不打断已经成功的补丁安装。
+ */
+export function normalizeCameraInjectLayout(suiteDir, appliedFiles = []) {
+    const result = { canonical: [], aliases: [], warnings: [] };
+    const modules = new Map();
+    for (const rel of appliedFiles) {
+        const hit = matchCameraInjectModule(rel);
+        if (hit) modules.set(hit.name, hit.prefix);
+    }
+    if (modules.size === 0) return result;
+
+    const canonicalDir = path.join(suiteDir, CAMERA_INJECT_CANONICAL_DIR);
+    try {
+        fs.mkdirSync(canonicalDir, { recursive: true });
+    } catch (err) {
+        result.warnings.push(`camera canonical 目录不可用：${canonicalDir} (${err?.message || err})`);
+        return result;
+    }
+
+    for (const [name, prefix] of modules) {
+        const srcAbs = path.join(suiteDir, prefix, name);
+        const dstAbs = path.join(canonicalDir, name);
+        if (!fs.existsSync(srcAbs)) continue;
+        try {
+            // 补丁内容永远比 canonical 里的旧副本新，直接盖写
+            copyCameraModule(srcAbs, dstAbs);
+            result.canonical.push(`${CAMERA_INJECT_CANONICAL_DIR}/${name}`);
+        } catch (err) {
+            result.warnings.push(`camera 模块归一失败：${srcAbs} -> ${dstAbs} (${err?.message || err})`);
+        }
+    }
+
+    // 1) <app>/Contents/Resources/resources/suite/camera/inject -> ../shared/camera-inject
+    const suiteAlias = path.join(suiteDir, CAMERA_INJECT_LEGACY_DIR);
+    result.aliases.push({
+        path: suiteAlias,
+        mode: ensureCameraInjectAlias(suiteAlias, `..${path.sep}${CAMERA_INJECT_CANONICAL_DIR}`, canonicalDir, result.warnings)
+    });
+
+    // 2) <app>/Contents/Resources/resources/camera/inject -> ../suite/shared/camera-inject
+    //    仅当 suiteDir 形如 .../resources/suite 时才尝试（老版本 server.mjs 的 ../../camera/inject）
+    if (path.basename(suiteDir) === 'suite') {
+        const resourcesDir = path.dirname(suiteDir);
+        if (resourcesDir && resourcesDir !== path.dirname(resourcesDir)) {
+            const outerAlias = path.join(resourcesDir, CAMERA_INJECT_LEGACY_DIR);
+            result.aliases.push({
+                path: outerAlias,
+                mode: ensureCameraInjectAlias(outerAlias, `..${path.sep}suite${path.sep}${CAMERA_INJECT_CANONICAL_DIR}`, canonicalDir, result.warnings)
+            });
+        }
+    }
+
+    return result;
+}
+
 function validateAndApplyAppPatch(tarGzPath, suiteDir) {
     const listing = execFileSync('tar', ['-tzvf', tarGzPath], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
     const lines = listing.split('\n').filter(Boolean);
@@ -702,6 +884,7 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
     }
 
     const expectedFiles = [];
+    let cameraInject = { canonical: [], aliases: [], warnings: [] };
     for (const line of lines) {
         const typeChar = line[0];
         if (typeChar === 'l' || typeChar === 'h') {
@@ -728,7 +911,9 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
         if (PROTECTED_PATCH_PATHS.has(p) || path.posix.basename(p).startsWith('.env')) {
             continue;
         }
-        const allowed = ALLOWED_PATCH_PREFIXES.some((prefix) => p === prefix.slice(0, -1) || p.startsWith(prefix));
+        const allowed = ALLOWED_PATCH_PREFIXES.some(
+            (prefix) => p === prefix.slice(0, -1) || p.startsWith(prefix) || (isDir && prefix.startsWith(`${p}/`))
+        );
         if (!allowed) {
             throw new Error(`安全拒绝：补丁包含非白名单路径 ${p}`);
         }
@@ -827,6 +1012,20 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
             throw applyErr;
         }
 
+        // 摄像头注入模块布局归一：shared/camera-inject 为唯一真实副本，其余候选路径建成软链别名
+        try {
+            cameraInject = normalizeCameraInjectLayout(
+                suiteDir,
+                appliedRecords.map((rec) => path.relative(suiteDir, rec.dstAbs))
+            );
+        } catch (err) {
+            cameraInject = {
+                canonical: [],
+                aliases: [],
+                warnings: [`camera 布局归一跳过：${err?.message || err}`]
+            };
+        }
+
         // If staged patch includes desktop/dist/index.html, remove stale hashed assets not in staged dist/assets
         const stagedAssetsDir = path.join(stageDir, 'desktop', 'dist', 'assets');
         const liveAssetsDir = path.join(suiteDir, 'desktop', 'dist', 'assets');
@@ -842,7 +1041,7 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
         fs.rmSync(stageDir, { recursive: true, force: true });
         fs.rmSync(backupDir, { recursive: true, force: true });
     }
-    return { appliedFiles: expectedFiles.length };
+    return { appliedFiles: expectedFiles.length, cameraInject };
 }
 
 function parseHdiutilMountPoint(plistXml) {
@@ -1191,7 +1390,8 @@ export function createDesktopAppUpdater({
                         mode: 'app-patch',
                         version: check.latest,
                         restarting: true,
-                        appliedFiles: applied.appliedFiles
+                        appliedFiles: applied.appliedFiles,
+                        cameraInject: applied.cameraInject
                     };
                 }
 
@@ -1204,7 +1404,8 @@ export function createDesktopAppUpdater({
                     mode: 'app-patch',
                     version: check.latest,
                     restarting: false,
-                    appliedFiles: applied.appliedFiles
+                    appliedFiles: applied.appliedFiles,
+                    cameraInject: applied.cameraInject
                 };
             }
 

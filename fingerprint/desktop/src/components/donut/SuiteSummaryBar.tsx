@@ -48,6 +48,20 @@ export function SuiteSummaryBar({
     coherencePillLabel = "FAIL";
   }
 
+  const engineSubText = isZh
+    ? `${overview.browserLauncher?.label || (isInstalling ? "正在后台拉取 Camoufox 基线包" : overview.profileService)} · 运行 ${overview.runningCount}/${overview.profileCount}`
+    : `${overview.browserLauncher?.label || overview.profileService} · Active ${overview.runningCount}/${overview.profileCount}`;
+
+  const auditSubText = isZh
+    ? "17 维 DOM/Worker/WebGL/字体 + 4 维 Pre-TLS"
+    : "17 DOM/Worker/WebGL/Fonts + 4 Pre-TLS Wire";
+
+  const trafficSubText = `${formatBytes(overview.traffic.totalBytes)} · ${overview.traffic.profileCaptures} ${isZh ? "个捕获库" : "captures"}${overview.recordingCount ? (isZh ? ` · 录制中 ${overview.recordingCount}` : ` · Rec ${overview.recordingCount}`) : ""}`;
+
+  const proxySubText = isZh
+    ? `代理 · ${overview.recentResultsCount} 条历史`
+    : `proxies · ${overview.recentResultsCount} runs`;
+
   return (
     <section className="donut-kpi-strip" aria-label={isZh ? "运行概览" : "Suite Overview"}>
       <button
@@ -56,7 +70,9 @@ export function SuiteSummaryBar({
         onClick={() => onOpenLab("coherence")}
       >
         <div className="donut-kpi-head">
-          <span className="donut-kpi-label">{isZh ? "Camoufox 内核 & SKU 库" : "Camoufox Engine & SKUs"}</span>
+          <span className="donut-kpi-label" title={isZh ? "Camoufox 内核 & SKU 库" : "Camoufox Engine & SKUs"}>
+            {isZh ? "Camoufox 内核 & SKU 库" : "Camoufox Engine & SKUs"}
+          </span>
           <span className="donut-kpi-icon donut-icon-coral" aria-hidden="true">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <rect x="4" y="4" width="16" height="16" rx="2" />
@@ -66,7 +82,7 @@ export function SuiteSummaryBar({
           </span>
         </div>
         <div className="donut-kpi-value">
-          <span>{overview.presetCount}</span>
+          <span className="donut-kpi-num">{overview.presetCount}</span>
           <span
             className={`donut-pill ${
               isRealCamoufox
@@ -77,19 +93,19 @@ export function SuiteSummaryBar({
             }`}
           >
             <span className="donut-dot" />
-            {isRealCamoufox
-              ? isZh ? "Camoufox C++ 就绪" : "Camoufox C++ Ready"
-              : isInstalling
-                ? isZh ? "内核安装中…" : "Installing…"
-                : overview.browserLauncher
-                  ? isZh ? "降级模式 (无隔离)" : "Degraded Fallback"
-                  : isZh ? "未检出内核" : "Missing Core"}
+            <span className="ellipsis">
+              {isRealCamoufox
+                ? isZh ? "Camoufox C++ 就绪" : "Camoufox C++ Ready"
+                : isInstalling
+                  ? isZh ? "内核安装中…" : "Installing…"
+                  : overview.browserLauncher
+                    ? isZh ? "降级模式 (无隔离)" : "Degraded Fallback"
+                    : isZh ? "未检出内核" : "Missing Core"}
+            </span>
           </span>
         </div>
-        <div className="donut-kpi-sub">
-          {isZh
-            ? `${overview.browserLauncher?.label || (isInstalling ? "正在后台拉取 Camoufox 基线包" : overview.profileService)} · 运行 ${overview.runningCount}/${overview.profileCount}`
-            : `${overview.browserLauncher?.label || overview.profileService} · Active ${overview.runningCount}/${overview.profileCount}`}
+        <div className="donut-kpi-sub" title={engineSubText}>
+          {engineSubText}
         </div>
       </button>
 
@@ -99,7 +115,9 @@ export function SuiteSummaryBar({
         onClick={() => onOpenLab("coherence")}
       >
         <div className="donut-kpi-head">
-          <span className="donut-kpi-label">{isZh ? "21 项实机指纹 + Wire 审计" : "21-Check Live + Wire Audit"}</span>
+          <span className="donut-kpi-label" title={isZh ? "21 项实机指纹 + Wire 审计" : "21-Check Live + Wire Audit"}>
+            {isZh ? "21 项实机指纹 + Wire 审计" : "21-Check Live + Wire Audit"}
+          </span>
           <span className="donut-kpi-icon donut-icon-emerald" aria-hidden="true">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
               <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z" />
@@ -108,16 +126,16 @@ export function SuiteSummaryBar({
           </span>
         </div>
         <div className="donut-kpi-value">
-          <span className={isLiveAudit && coherencePassed === true ? "donut-text-ok" : ""}>{coherenceText}</span>
+          <span className={`donut-kpi-num ${isLiveAudit && coherencePassed === true ? "donut-text-ok" : ""}`}>
+            {coherenceText}
+          </span>
           <span className={`donut-pill ${coherencePillClass}`}>
             <span className="donut-dot" />
-            {coherencePillLabel}
+            <span className="ellipsis">{coherencePillLabel}</span>
           </span>
         </div>
-        <div className="donut-kpi-sub">
-          {isZh
-            ? "17 维 DOM/Worker/WebGL/字体 + 4 维 Pre-TLS"
-            : "17 DOM/Worker/WebGL/Fonts + 4 Pre-TLS Wire"}
+        <div className="donut-kpi-sub" title={auditSubText}>
+          {auditSubText}
         </div>
       </button>
 
@@ -127,7 +145,9 @@ export function SuiteSummaryBar({
         onClick={() => onOpenLab("traffic")}
       >
         <div className="donut-kpi-head">
-          <span className="donut-kpi-label">{isZh ? "Pre-TLS 录制与回放审计" : "Pre-TLS Recording & Replay"}</span>
+          <span className="donut-kpi-label" title={isZh ? "Pre-TLS 录制与回放审计" : "Pre-TLS Recording & Replay"}>
+            {isZh ? "Pre-TLS 录制与回放审计" : "Pre-TLS Recording & Replay"}
+          </span>
           <span className="donut-kpi-icon donut-icon-cyan" aria-hidden="true">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
@@ -135,17 +155,15 @@ export function SuiteSummaryBar({
           </span>
         </div>
         <div className="donut-kpi-spark-row">
-          <div>
-            <div className="donut-kpi-value">{overview.traffic.totalEvents}</div>
-            <div className="donut-kpi-sub">
-              {formatBytes(overview.traffic.totalBytes)} · {overview.traffic.profileCaptures}{" "}
-              {isZh ? "个捕获库" : "captures"}
-              {overview.recordingCount ? (isZh ? ` · 录制中 ${overview.recordingCount}` : ` · Rec ${overview.recordingCount}`) : ""}
-            </div>
+          <div className="donut-kpi-value">
+            <span className="donut-kpi-num">{overview.traffic.totalEvents}</span>
           </div>
           <div className="donut-kpi-spark-box">
-            <BandwidthSparkline data={overview.traffic.buckets} gradientId="summary-spark" height={34} />
+            <BandwidthSparkline data={overview.traffic.buckets} gradientId="summary-spark" height={28} />
           </div>
+        </div>
+        <div className="donut-kpi-sub" title={trafficSubText}>
+          {trafficSubText}
         </div>
       </button>
 
@@ -155,7 +173,9 @@ export function SuiteSummaryBar({
         onClick={() => onOpenLab("config")}
       >
         <div className="donut-kpi-head">
-          <span className="donut-kpi-label">{isZh ? "代理池与任务记录" : "Proxies & Handoffs"}</span>
+          <span className="donut-kpi-label" title={isZh ? "代理池与任务记录" : "Proxies & Handoffs"}>
+            {isZh ? "代理池与任务记录" : "Proxies & Handoffs"}
+          </span>
           <span className="donut-kpi-icon donut-icon-violet" aria-hidden="true">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
               <circle cx="12" cy="12" r="9" />
@@ -164,12 +184,12 @@ export function SuiteSummaryBar({
           </span>
         </div>
         <div className="donut-kpi-value">
-          <span>{overview.proxyCount}</span>
-          <span className="muted small" style={{ fontWeight: 450 }}>
-            {isZh ? `代理 · ${overview.recentResultsCount} 条历史` : `proxies · ${overview.recentResultsCount} runs`}
+          <span className="donut-kpi-num">{overview.proxyCount}</span>
+          <span className="muted small ellipsis" style={{ fontWeight: 450 }} title={proxySubText}>
+            {proxySubText}
           </span>
         </div>
-        <div className="donut-kpi-sub mono ellipsis" title={overview.stateDir}>
+        <div className="donut-kpi-sub mono" title={overview.stateDir}>
           {overview.stateDir}
         </div>
       </button>

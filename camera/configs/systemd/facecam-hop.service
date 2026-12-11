@@ -1,0 +1,12 @@
+[Unit]
+Description=facecam tp5 hop -> vpn1:19090 (f9b3 frame service)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -i /root/.ssh/id_ed25519_vcamv1 -p 81 -L 0.0.0.0:29190:127.0.0.1:19090 root@156.238.245.223
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

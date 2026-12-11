@@ -19,6 +19,16 @@ import {
     writePrivateFile
 } from '../src/utils/private-storage.js';
 import { ensureStateDirectory } from '../src/utils/state-paths.js';
+import {
+    APPLE_SILICON_SKU_CATALOG,
+    parseAppleSiliconSkuName,
+    lookupIntelMacSku,
+    lookupSnapdragonSku,
+    lookupOemDeviceSku,
+    lookupPcCpuSku,
+    validateHardwareModelSpec
+} from '../src/camoufox/hardware-models.js';
+import { validateOsAndBrowserVersionMatch } from '../src/camoufox/device-presets.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -51,7 +61,9 @@ function escapeHtml(value) {
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
-        .replace(/'/g, '&#39;');
+        .replace(/'/g, '&#39;')
+        .replace(/\u2028/g, '&#8232;')
+        .replace(/\u2029/g, '&#8233;');
 }
 
 function escapeCssContent(value) {
@@ -138,6 +150,198 @@ export function writeFirefoxUserChrome(browserDataDir, { profile, projectName })
     writePrivateFile(path.join(chromeDir, 'userContent.css'), userContentCss, { requireOwner: true });
 }
 
+function normalizeAuditShortOs(osInput) {
+    const raw = String(osInput || '').trim().toLowerCase();
+    if (raw.startsWith('mac') || raw === 'darwin' || raw === 'osx') return 'mac';
+    if (raw.startsWith('win')) return 'win';
+    if (raw.startsWith('lin') || raw === 'ubuntu' || raw === 'debian' || raw.startsWith('x11')) return 'lin';
+    return null;
+}
+
+function normalizeAuditCanonicalOs(osInput) {
+    const shortOs = normalizeAuditShortOs(osInput);
+    if (shortOs === 'win') return 'windows';
+    if (shortOs === 'lin') return 'linux';
+    return 'macos';
+}
+
+function serializeInlineScriptJson(value) {
+    return JSON.stringify(value ?? null)
+        .replace(/</g, '\\u003c')
+        .replace(/>/g, '\\u003e')
+        .replace(/&/g, '\\u0026')
+        .replace(/\u2028/g, '\\u2028')
+        .replace(/\u2029/g, '\\u2029');
+}
+
+/**
+ * Derive authoritative hardware SKU coherence constraints & static SKU spec audit
+ * (Rules A–P in `hardware-models.js`) for embedding into `start.html`'s live audit.
+ */
+export function buildHardwareCoherenceAuditMeta({ profile = null, preset = null, expectedSpec = null } = {}) {
+    const os = expectedSpec?.os ?? preset?.os ?? 'macos';
+    const shortOs = normalizeAuditShortOs(os);
+    const cores = expectedSpec?.cores ?? profile?.overrides?.cores ?? preset?.hardwareConcurrency ?? null;
+    const gpuVendor = expectedSpec?.gpuVendor ?? preset?.webgl?.unmaskedVendor ?? null;
+    const gpuRenderer = expectedSpec?.gpuRenderer ?? preset?.webgl?.unmaskedRenderer ?? null;
+    const screenW = expectedSpec?.screenW ?? profile?.overrides?.screen?.width ?? preset?.screen?.width ?? null;
+    const screenH = expectedSpec?.screenH ?? profile?.overrides?.screen?.height ?? preset?.screen?.height ?? null;
+    const dpr = expectedSpec?.dpr ?? profile?.overrides?.screen?.device_pixel_ratio ?? preset?.screen?.devicePixelRatio ?? null;
+    const deviceModel = expectedSpec?.deviceModel ?? preset?.deviceModel ?? null;
+    const cpuModel = expectedSpec?.cpuModel ?? preset?.cpuModel ?? null;
+    const cpuManufacturer = expectedSpec?.cpuManufacturer ?? null;
+    const gpuModel = expectedSpec?.gpuModel ?? preset?.gpuModel ?? null;
+    const ramGb = expectedSpec?.ramGb ?? profile?.overrides?.memory_gb ?? preset?.ramGb ?? null;
+    const storageGb = expectedSpec?.storageGb ?? preset?.storageGb ?? null;
+    const architecture = expectedSpec?.architecture ?? preset?.architecture ?? null;
+    const osVersion = expectedSpec?.osVersion ?? preset?.osVersion ?? null;
+    const maxTouchPoints = typeof expectedSpec?.maxTouchPoints === 'number'
+        ? expectedSpec.maxTouchPoints
+        : (typeof preset?.maxTouchPoints === 'number' ? preset.maxTouchPoints : null);
+    const webgpuAdapterInfo = expectedSpec?.webgpuAdapterInfo ?? preset?.webgl?.GPUAdapterInfo ?? null;
+    const pciVendorId = expectedSpec?.pciVendorId ?? preset?.pciVendorId ?? null;
+    const pciDeviceId = expectedSpec?.pciDeviceId ?? preset?.pciDeviceId ?? null;
+    const vramGb = expectedSpec?.vramGb ?? preset?.vramGb ?? null;
+
+    // Never treat Gecko's sanitized "Apple M1, or similar" bucket as an exact M1-only lock
+    const isSanitizedRenderer = /,\s*or\s+similar$/i.test(String(gpuRenderer || ''));
+    const appleSkuName = parseAppleSiliconSkuName(cpuModel)
+        || parseAppleSiliconSkuName(gpuModel)
+        || (!isSanitizedRenderer ? parseAppleSiliconSkuName(gpuRenderer) : null);
+    const appleSku = appleSkuName ? APPLE_SILICON_SKU_CATALOG[appleSkuName] : null;
+    const intelMacSku = !appleSku && shortOs === 'mac'
+        ? lookupIntelMacSku(deviceModel, gpuRenderer)
+        : lookupIntelMacSku(deviceModel, null);
+    const snapdragonSku = lookupSnapdragonSku(cpuModel);
+    const oemDeviceSku = lookupOemDeviceSku(deviceModel);
+    const pcCpuSku = lookupPcCpuSku(cpuModel);
+
+    const coreSets = [];
+    if (appleSku?.allowedCores?.length) coreSets.push(appleSku.allowedCores);
+    if (intelMacSku?.allowedCores?.length) coreSets.push(intelMacSku.allowedCores);
+    if (snapdragonSku?.allowedCores?.length) coreSets.push(snapdragonSku.allowedCores);
+    if (oemDeviceSku?.allowedCores?.length) coreSets.push(oemDeviceSku.allowedCores);
+    if (pcCpuSku?.allowedThreads?.length) coreSets.push(pcCpuSku.allowedThreads);
+    let skuAllowedCores = null;
+    if (coreSets.length > 0) {
+        let allowed = [...coreSets[0]];
+        for (let i = 1; i < coreSets.length; i += 1) {
+            const set = new Set(coreSets[i]);
+            const intersected = allowed.filter((c) => set.has(c));
+            if (intersected.length > 0) allowed = intersected;
+        }
+        skuAllowedCores = allowed;
+    }
+
+    const forbiddenPanelSet = new Set();
+    for (const p of (appleSku?.forbiddenPanels || [])) forbiddenPanelSet.add(p);
+    for (const p of (intelMacSku?.forbiddenPanels || [])) forbiddenPanelSet.add(p);
+
+    // Detect 96-DPI Xvnc cloudMode display clamp (e.g. Retina 1512x982@2x clamped to 1440x900@1x)
+    // so static SKU panel rules validate the preset's native panel rather than false-positiving on 1440x900.
+    const isCloudDisplayClamp = !profile?.overrides?.screen && (
+        Boolean(expectedSpec?.cloudMode) || Boolean(
+            Number(dpr) === 1
+            && Number(preset?.screen?.devicePixelRatio) > 1
+            && Number(screenW) === 1440
+            && Number(screenH) === 900
+            && (Number(preset?.screen?.width) !== 1440 || Number(preset?.screen?.height) !== 900)
+        )
+    );
+    const skuAuditScreenW = isCloudDisplayClamp ? (preset?.screen?.width ?? screenW ?? null) : screenW;
+    const skuAuditScreenH = isCloudDisplayClamp ? (preset?.screen?.height ?? screenH ?? null) : screenH;
+    const skuAuditDpr = isCloudDisplayClamp ? (preset?.screen?.devicePixelRatio ?? dpr ?? null) : dpr;
+
+    const hasConcreteHardwareSpec = Number.isInteger(cores) && Boolean(cpuModel || gpuModel || gpuRenderer);
+    let skuConfigAudit = { checked: false, passed: true, matchedSku: null, issues: [] };
+    if (hasConcreteHardwareSpec) {
+        const platformStr = shortOs === 'mac' ? 'MacIntel' : (shortOs === 'win' ? 'Win32' : 'Linux x86_64');
+        const telemetry = {
+            navigator: {
+                platform: platformStr,
+                hardwareConcurrency: cores,
+                ...(typeof maxTouchPoints === 'number' ? { maxTouchPoints } : {})
+            },
+            webgl: {
+                ...(gpuVendor ? { unmaskedVendor: gpuVendor } : {}),
+                ...(gpuRenderer ? { unmaskedRenderer: gpuRenderer } : {}),
+                ...(webgpuAdapterInfo ? { GPUAdapterInfo: webgpuAdapterInfo } : {})
+            },
+            screen: {
+                ...(Number.isFinite(Number(skuAuditScreenW)) && Number(skuAuditScreenW) > 0 ? { width: Number(skuAuditScreenW) } : {}),
+                ...(Number.isFinite(Number(skuAuditScreenH)) && Number(skuAuditScreenH) > 0 ? { height: Number(skuAuditScreenH) } : {}),
+                ...(Number.isFinite(Number(skuAuditDpr)) && Number(skuAuditDpr) > 0 ? { devicePixelRatio: Number(skuAuditDpr) } : {})
+            },
+            hardwareProfile: {
+                ...(deviceModel ? { deviceModel } : {}),
+                ...(cpuModel ? { cpuModel } : {}),
+                ...(gpuModel ? { gpuModel } : {}),
+                ...(ramGb !== null && ramGb !== undefined ? { ramGb } : {}),
+                ...(storageGb !== null && storageGb !== undefined ? { storageGb } : {}),
+                ...(vramGb !== null && vramGb !== undefined ? { vramGb } : {}),
+                ...(pciVendorId ? { pciVendorId } : {}),
+                ...(pciDeviceId ? { pciDeviceId } : {}),
+                ...(architecture ? { architecture } : {}),
+                ...(osVersion ? { osVersion } : {}),
+                ...(webgpuAdapterInfo ? { webgpuAdapterInfo } : {})
+            }
+        };
+        const res = validateHardwareModelSpec(telemetry, shortOs);
+        const versionFloor = (osVersion || cpuModel)
+            ? validateOsAndBrowserVersionMatch({
+                os: shortOs || os || 'windows',
+                osVersion,
+                browserVersion: expectedSpec?.uaMajor ? `Firefox/${expectedSpec.uaMajor}.0` : null,
+                cpuModel
+            })
+            : { passed: true, minRequiredBrowserMajor: null, issues: [] };
+        const combinedSkuIssues = [
+            ...(Array.isArray(res.issues) ? res.issues : []),
+            ...(Array.isArray(versionFloor.issues) ? versionFloor.issues : [])
+        ];
+        skuConfigAudit = {
+            checked: true,
+            passed: combinedSkuIssues.length === 0,
+            matchedSku: res.matchedSku || null,
+            minRequiredBrowserMajor: versionFloor.minRequiredBrowserMajor ?? null,
+            issues: combinedSkuIssues.slice(0, 6)
+        };
+    }
+
+    const matchedSku = skuConfigAudit.matchedSku
+        || oemDeviceSku?.model
+        || appleSku?.chip
+        || intelMacSku?.id
+        || snapdragonSku?.chip
+        || pcCpuSku?.model
+        || deviceModel
+        || null;
+
+    return {
+        deviceModel,
+        cpuModel,
+        cpuManufacturer,
+        gpuModel,
+        ramGb,
+        storageGb,
+        pciVendorId,
+        pciDeviceId,
+        architecture,
+        osVersion,
+        maxTouchPoints,
+        cloudDisplayClamp: isCloudDisplayClamp,
+        skuMatched: matchedSku,
+        skuAppleTier: appleSku?.tier || null,
+        skuAllowedCores,
+        skuForbiddenPanels: [...forbiddenPanelSet],
+        skuRequiresTouch: Boolean(oemDeviceSku?.requiresTouchScreen),
+        skuAspectRatio3by2: Boolean(oemDeviceSku?.aspectRatio3by2),
+        minRequiredBrowserMajor: skuConfigAudit.minRequiredBrowserMajor ?? null,
+        skuConfigChecked: skuConfigAudit.checked,
+        skuConfigIssues: skuConfigAudit.issues
+    };
+}
+
 /**
  * Write local startup dashboard `start.html` (AdsPower-style) inside `<profileRoot>/start.html`.
  * Loaded via `file://` so it opens instantaneously with zero proxy/network dependency.
@@ -179,10 +383,12 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         : (Array.isArray(profile?.languages) && profile.languages.length ? String(profile.languages[0]).trim() : 'en-US');
     const tags = Array.isArray(profile?.tags) && profile.tags.length ? profile.tags.join(' · ') : '—';
     const notes = String(profile?.notes || '').split('\n')[0] || '—';
-    const specForAudit = expectedSpec || {
+    const hwAuditMeta = buildHardwareCoherenceAuditMeta({ profile, preset, expectedSpec });
+    const canonicalAuditOs = normalizeAuditCanonicalOs(expectedSpec?.os ?? preset?.os ?? 'macos');
+    const baseSpecForAudit = expectedSpec ? { ...expectedSpec, os: canonicalAuditOs } : {
         browserKind,
         uaMajor: browserVersion ? String(browserVersion).split('.')[0] : null,
-        os: preset?.os || 'macos',
+        os: canonicalAuditOs,
         cores: profile?.overrides?.cores ?? preset?.hardwareConcurrency ?? null,
         gpuVendor: preset?.webgl?.unmaskedVendor || null,
         gpuRenderer: preset?.webgl?.unmaskedRenderer || null,
@@ -192,6 +398,18 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         timezone: tz,
         primaryLang
     };
+    for (const secretKey of ['account_password', 'account_totp', 'password', 'totp', 'secret', 'rpcToken', 'knockToken']) {
+        delete baseSpecForAudit[secretKey];
+    }
+    const specForAudit = {
+        ...baseSpecForAudit,
+        ...hwAuditMeta,
+        os: canonicalAuditOs
+    };
+    const isDesktopWithoutWebcam = specForAudit.expectWebcam === false
+        || (!specForAudit.webcamLabel && /\bMac\s+(?:mini|Studio|Pro)\b/i.test(String(specForAudit.deviceModel || '')));
+    const cameraCardLabel = specForAudit.webcamLabel || (isDesktopWithoutWebcam ? '无内置摄像头 (台式机)' : 'Integrated Camera');
+    const micCardLabel = specForAudit.micLabel || (specForAudit.expectMic === false ? '无内置麦克风 (台式机)' : 'Built-in Microphone');
 
     const html = `<!doctype html>
 <html lang="zh-CN">
@@ -386,7 +604,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     <div class="hero-pills">
       <span class="pill" style="${browserKind === 'camoufox' ? '' : 'background:rgba(239,68,68,0.88);border-color:#fca5a5;'}">${escapeHtml(kernelBadgeLabel)}</span>
       <span class="pill">${escapeHtml(engineLabel)}</span>
-      <span class="pill" id="live-audit-pill">⏳ 正在执行 16 项实机内核自检…</span>
+      <span class="pill" id="live-audit-pill">⏳ 正在执行 18 项实机内核与硬件自洽自检…</span>
     </div>
   </header>
 
@@ -460,7 +678,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
         <div class="kv">
           <span class="k">CPU / 内存</span>
-          <span class="v">${escapeHtml(`${preset?.cpuModel || '—'} · ${preset?.hardwareConcurrency || '?'}T · ${preset?.ramGb || '?'}GB`)}</span>
+          <span class="v">${escapeHtml(`${preset?.cpuModel || '—'} · ${specForAudit.cores ?? preset?.hardwareConcurrency ?? '?'} 核 · ${specForAudit.ramGb ?? preset?.ramGb ?? '?'} GB 内存`)}</span>
         </div>
         <div class="kv">
           <span class="k">屏幕分辨率</span>
@@ -472,7 +690,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
         <div class="kv">
           <span class="k">摄像头伪装</span>
-          <span class="v mono" title="${escapeHtml(`${specForAudit.webcamLabel || 'Integrated Camera'} / ${specForAudit.micLabel || 'Built-in Microphone'}`)}">${escapeHtml(`${specForAudit.webcamLabel || 'Integrated Camera'}${specForAudit.fakeMediaStreams === true ? ' · ⚠️ 虚拟流开启' : ' · 权限受控'}`)}</span>
+          <span class="v mono" title="${escapeHtml(`${cameraCardLabel} / ${micCardLabel}`)}">${escapeHtml(`${cameraCardLabel}${specForAudit.fakeMediaStreams === true ? ' · ⚠️ 虚拟流开启' : ' · 权限受控'}`)}</span>
         </div>
         <div class="kv">
           <span class="k">备注</span>
@@ -480,7 +698,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         </div>
       </div>
 
-      <div class="sec-title">实机运行时指纹实时自检（16 维 DOM / Worker / iframe / WebGL / Canvas / 字体 / 音频 / 摄像头 / 隐私外设）</div>
+      <div class="sec-title">实机运行时指纹实时自检（18 维 DOM / 硬件自洽 / 引擎面 / Worker / iframe / WebGL / Canvas / 字体 / 音频 / 摄像头 / 隐私外设）</div>
       <div id="audit-summary-bar" style="padding:10px 14px;border-radius:10px;background:#f8fafc;border:1px solid #e2e8f0;font-size:13px;font-weight:600;margin-bottom:10px;">
         正在采集当前窗口运行时指纹向量…
       </div>
@@ -489,10 +707,10 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
   </main>
 
   <script>
-    const __ip = ${JSON.stringify(exitIp).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    const __name = ${JSON.stringify(displayName).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    const __email = ${JSON.stringify(accountEmail).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
-    const __expected = ${JSON.stringify(specForAudit).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/&/g, '\\u0026')};
+    const __ip = ${serializeInlineScriptJson(exitIp)};
+    const __name = ${serializeInlineScriptJson(displayName)};
+    const __email = ${serializeInlineScriptJson(accountEmail)};
+    const __expected = ${serializeInlineScriptJson(specForAudit)};
     function copyText(btn, text) {
       if (!text) return;
       navigator.clipboard?.writeText(text).catch(() => {});
@@ -506,68 +724,100 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       const pushCheck = (name, ok, detail) => checks.push({ name, ok: Boolean(ok), detail: String(detail ?? '') });
       const fnToString = Function.prototype.toString;
       const nativeRe = /^function\\s+(?:get\\s+|set\\s+)?[\\w$]*\\(\\)\\s*\\{\\s*\\[native code\\]\\s*\\}$/s;
+      const canonLangFam = (tag) => {
+        const f = String(tag || '').trim().replace(/_/g, '-').split('-')[0].toLowerCase();
+        if (f === 'no' || f === 'nn') return 'nb';
+        if (f === 'tl') return 'fil';
+        if (f === 'iw') return 'he';
+        if (f === 'in') return 'id';
+        if (f === 'ji') return 'yi';
+        return f;
+      };
       const float64Hex = (val) => {
         const b = new ArrayBuffer(8), v = new DataView(b);
         v.setFloat64(0, val, false);
         return '0x' + v.getUint32(0, false).toString(16).padStart(8, '0') + v.getUint32(4, false).toString(16).padStart(8, '0');
       };
 
-      // 1. Engine, UA, Platform, oscpu, maxTouchPoints & buildID Coherence
+      // 1. Engine, UA, Platform, oscpu, vendor, maxTouchPoints, buildID & Version Floor Coherence
       const ua = navigator.userAgent || '';
       const uaVerMatch = ua.match(/Firefox\\/(\\d+)/);
+      const uaFullVerMatch = ua.match(/Firefox\\/(\\d+\\.\\d+)/);
+      const rvFullVerMatch = ua.match(/\\brv:(\\d+\\.\\d+)\\b/);
       const uaMajor = uaVerMatch ? uaVerMatch[1] : null;
+      const uaMajorNum = uaMajor ? Number(uaMajor) : null;
       const osTokens = { macos: 'Macintosh; Intel Mac OS X', windows: 'Windows NT', linux: 'Linux' };
       const expectedPlatform = __expected.os === 'macos' ? 'MacIntel' : (__expected.os === 'windows' ? 'Win32' : 'Linux x86_64');
-      const expectedAppVer = __expected.os === 'macos' ? '5.0 (Macintosh)' : (__expected.os === 'windows' ? '5.0 (Windows)' : '5.0 (X11)');
+      const allowedAppVers = __expected.os === 'macos'
+        ? ['5.0 (Macintosh)']
+        : (__expected.os === 'windows'
+          ? ['5.0 (Windows)']
+          : (ua.includes('Ubuntu') ? ['5.0 (X11)', '5.0 (X11; Ubuntu)'] : ['5.0 (X11)']));
       const expectedOscpuSub = __expected.os === 'macos' ? 'Intel Mac OS X' : (__expected.os === 'windows' ? 'Windows NT' : 'Linux');
       const expectedOsToken = osTokens[__expected.os] || 'Macintosh';
       const actualPlatform = navigator.platform || '';
       const actualAppVer = navigator.appVersion || '';
       const actualOscpu = navigator.oscpu || '';
+      const actualVendor = String(navigator.vendor || '');
       const maxTouch = Number(navigator.maxTouchPoints || 0);
       const expectedTouch = typeof __expected.maxTouchPoints === 'number' ? __expected.maxTouchPoints : null;
       const touchOk = __expected.os === 'macos'
         ? maxTouch === 0
-        : (expectedTouch !== null ? maxTouch === expectedTouch : (maxTouch >= 0 && maxTouch <= 10));
+        : (expectedTouch !== null ? maxTouch === expectedTouch : (Number.isInteger(maxTouch) && maxTouch >= 0 && maxTouch <= 10));
       const buildIdOk = !('buildID' in navigator) || navigator.buildID === '20181001000000';
+      const rvMatchesFirefox = !uaFullVerMatch || !rvFullVerMatch || uaFullVerMatch[1] === rvFullVerMatch[1];
+      const pureGeckoUa = ua.includes('Gecko/20100101')
+        && rvMatchesFirefox
+        && !ua.includes('Chrome/')
+        && !ua.includes('Safari/')
+        && !ua.includes('AppleWebKit/')
+        && !/Headless|PhantomJS|Electron\\/|Edg\\/|OPR\\/|Cypress\\/|Playwright|Selenium/i.test(ua);
+      const minUaFloorOk = !__expected.minRequiredBrowserMajor || (uaMajorNum !== null && uaMajorNum >= Number(__expected.minRequiredBrowserMajor));
+      const forbidSerial = __expected.forbidWebSerial === true || uaMajorNum === null || uaMajorNum < 159;
+      const serialLeak = ('serial' in navigator) && forbidSerial;
+      const platformMatchesOs = __expected.os === 'linux' ? actualPlatform.startsWith('Linux') : actualPlatform === expectedPlatform;
       const engineOk = __expected.browserKind === 'camoufox'
-        && ua.includes('Gecko/')
+        && pureGeckoUa
         && ua.includes(expectedOsToken)
-        && actualPlatform === expectedPlatform
-        && actualAppVer === expectedAppVer
+        && platformMatchesOs
+        && allowedAppVers.includes(actualAppVer)
         && actualOscpu.includes(expectedOscpuSub)
+        && actualVendor === ''
         && touchOk
         && buildIdOk
+        && minUaFloorOk
         && (!__expected.uaMajor || uaMajor === String(__expected.uaMajor))
         && navigator.webdriver === false
+        && navigator.pdfViewerEnabled !== false
+        && navigator.cookieEnabled !== false
         && !('userAgentData' in navigator)
-        && !('serial' in navigator)
+        && !serialLeak
         && typeof window.chrome === 'undefined';
       pushCheck(
         '1. 内核·UA·appVersion 隔离',
         engineOk,
-        (__expected.browserKind === 'camoufox' ? 'Camoufox C++' : '降级 Firefox') + ' · Firefox/' + (uaMajor || '?') + ' · appVer=' + actualAppVer + ' · plat=' + actualPlatform
+        (__expected.browserKind === 'camoufox' ? 'Camoufox C++' : '降级 Firefox')
+          + ' · Firefox/' + (uaMajor || '?')
+          + ' · appVer=' + actualAppVer
+          + ' · plat=' + actualPlatform
+          + (actualVendor ? (' · vendor泄漏=' + actualVendor) : '')
+          + (!rvMatchesFirefox ? ' · rv/Firefox版本分裂' : '')
+          + (!minUaFloorOk ? (' · 版本低于硬件下限>=' + __expected.minRequiredBrowserMajor) : '')
       );
 
-      // 2. WebIDL Prototype, Window Globals & Cross-Realm [native code] Integrity
+      // 2. WebIDL Prototype, Window/Document Globals & Cross-Realm [native code] Integrity
       const navProto = Object.getPrototypeOf(navigator);
       const ownOverrides = (typeof Navigator === 'function' && navigator instanceof Navigator)
         ? Object.getOwnPropertyNames(navigator)
-        : ['userAgent', 'appVersion', 'platform', 'vendor', 'oscpu', 'hardwareConcurrency', 'maxTouchPoints', 'languages', 'language', 'webdriver']
+        : ['userAgent', 'appVersion', 'platform', 'vendor', 'oscpu', 'hardwareConcurrency', 'maxTouchPoints', 'languages', 'language', 'webdriver', 'pdfViewerEnabled', 'cookieEnabled']
           .filter((k) => Object.prototype.hasOwnProperty.call(navigator, k));
-      const leakedWinGlobals = Object.getOwnPropertyNames(window).filter((k) => (
-        k.startsWith('__playwright')
-        || k.startsWith('__camoufox')
-        || k.startsWith('__googleQr')
-        || k === '__pw_manual'
-        || k === '__puppeteer_evaluation_script__'
-        || k === '_selenium'
-        || k === 'callPhantom'
-        || k === '_phantom'
-        || k === 'domAutomation'
-        || k === 'domAutomationController'
-        || k === '_WEBDRIVER_ELEM_CACHE'
-      ));
+      const autoGlobalRe = /^(\\$?cdc_|\\$chrome_asyncScriptInfo|__webdriver|__selenium|__fxdriver|__driver_|__playwright|__camoufox|__googleQr|__pw_|__puppeteer|__nightmare|_selenium|_Selenium_IDE_Recorder|callPhantom|_phantom|domAutomation|_WEBDRIVER_ELEM_CACHE)/i;
+      const leakedWinGlobals = Object.getOwnPropertyNames(window).filter((k) => autoGlobalRe.test(k));
+      let leakedDocGlobals = [];
+      try {
+        leakedDocGlobals = Object.getOwnPropertyNames(document).filter((k) => autoGlobalRe.test(k));
+      } catch {}
+      const allLeakedGlobals = [...new Set([...leakedWinGlobals, ...leakedDocGlobals])];
       const getterNative = (proto, prop) => {
         try {
           const d = Object.getOwnPropertyDescriptor(proto, prop);
@@ -584,6 +834,55 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           );
         } catch { return false; }
       };
+      const ownNavSymbols = (typeof Navigator === 'function' && navigator instanceof Navigator && typeof Object.getOwnPropertySymbols === 'function')
+        ? Object.getOwnPropertySymbols(navigator)
+        : [];
+      const methodNative = (proto, prop, expectedLen) => {
+        try {
+          if (!proto || typeof proto[prop] !== 'function') return true;
+          const fn = proto[prop];
+          return Boolean(
+            nativeRe.test(fnToString.call(fn))
+            && fn.name === prop
+            && !('prototype' in fn)
+            && (expectedLen === undefined || fn.length === expectedLen)
+          );
+        } catch { return false; }
+      };
+      const extraNavGettersOk = ['oscpu', 'language', 'languages', 'pdfViewerEnabled', 'cookieEnabled']
+        .every((prop) => !Object.prototype.hasOwnProperty.call(navProto, prop) || getterNative(navProto, prop));
+      const tamperedMethods = [];
+      if (typeof WebGLRenderingContext === 'function') {
+        if (!methodNative(WebGLRenderingContext.prototype, 'getParameter', 1)) tamperedMethods.push('WebGL.getParameter');
+        if (!methodNative(WebGLRenderingContext.prototype, 'readPixels')) tamperedMethods.push('WebGL.readPixels');
+        if (!methodNative(WebGLRenderingContext.prototype, 'drawArrays', 3)) tamperedMethods.push('WebGL.drawArrays');
+      }
+      if (typeof WebGL2RenderingContext === 'function') {
+        if (!methodNative(WebGL2RenderingContext.prototype, 'getParameter', 1)) tamperedMethods.push('WebGL2.getParameter');
+      }
+      if (typeof Performance === 'function' && !methodNative(Performance.prototype, 'now', 0)) {
+        tamperedMethods.push('Performance.now');
+      }
+      if (typeof HTMLCanvasElement === 'function' && !methodNative(HTMLCanvasElement.prototype, 'toDataURL')) {
+        tamperedMethods.push('Canvas.toDataURL');
+      }
+      if (typeof CanvasRenderingContext2D === 'function' && !methodNative(CanvasRenderingContext2D.prototype, 'getImageData', 4)) {
+        tamperedMethods.push('Ctx2D.getImageData');
+      }
+      if (typeof AudioBuffer === 'function' && !methodNative(AudioBuffer.prototype, 'getChannelData', 1)) {
+        tamperedMethods.push('AudioBuffer.getChannelData');
+      }
+      if (typeof AnalyserNode === 'function' && !methodNative(AnalyserNode.prototype, 'getFloatFrequencyData', 1)) {
+        tamperedMethods.push('AnalyserNode.getFloatFrequencyData');
+      }
+      if (typeof Element === 'function' && !methodNative(Element.prototype, 'getBoundingClientRect', 0)) {
+        tamperedMethods.push('Element.getBoundingClientRect');
+      }
+      if (navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
+        try {
+          if (!nativeRe.test(fnToString.call(navigator.gpu.requestAdapter))) tamperedMethods.push('gpu.requestAdapter');
+        } catch { tamperedMethods.push('gpu.requestAdapter'); }
+      }
       let objRealmNative = true;
       try {
         const probeIfr = document.createElement('iframe');
@@ -611,7 +910,10 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         document.body.removeChild(obj);
       } catch {}
       const protoOk = ownOverrides.length === 0
-        && leakedWinGlobals.length === 0
+        && ownNavSymbols.length === 0
+        && allLeakedGlobals.length === 0
+        && tamperedMethods.length === 0
+        && extraNavGettersOk
         && objRealmNative
         && nativeRe.test(fnToString.call(fnToString))
         && getterNative(navProto, 'userAgent')
@@ -624,11 +926,13 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       pushCheck(
         '2. WebIDL 原型链完整性',
         protoOk,
-        leakedWinGlobals.length
-          ? ('发现全局属性泄漏: ' + leakedWinGlobals.join(','))
-          : (ownOverrides.length
-            ? ('发现 JS 注入痕迹: ' + ownOverrides.join(','))
-            : (!objRealmNative ? '检测到跨 Realm toString 包装泄漏' : '0 全局泄漏 · 全部 Getter 均为 enumerable [native code]'))
+        allLeakedGlobals.length
+          ? ('发现全局属性泄漏: ' + allLeakedGlobals.join(','))
+          : ((ownOverrides.length || ownNavSymbols.length)
+            ? ('发现 JS 注入痕迹: ' + [...ownOverrides, ...ownNavSymbols.map((s) => String(s))].join(','))
+            : (tamperedMethods.length
+              ? ('核心原型方法非原生: ' + tamperedMethods.join(','))
+              : (!objRealmNative ? '检测到跨 Realm toString 包装泄漏' : '0 全局泄漏 · Navigator/WebGL/Canvas/Perf 均为原生 [native code]')))
       );
 
       // 3. CPU Cores
@@ -640,8 +944,10 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         '实测 ' + actualCores + ' 核' + (__expected.cores ? (' (期望 ' + __expected.cores + ' 核)') : '')
       );
 
-      // 4. WebGL Vendor & Renderer + WebGPU Adapter Leak Guard
+      // 4. WebGL Vendor & Renderer + WebGPU Adapter Leak Guard (also captures live GPU limits/extensions/shader precision for Checks 10 & 17)
       let glVendor = 'unavailable', glRenderer = 'unavailable', canvasHash = 'unavailable';
+      let glMaxTex = null, glMaxCube = null, glMaxRb = null, glMaxVp = null, glAliasedLine = null;
+      let glMaxVertAttribs = null, glMaxCombTex = null, glMaxVarying = null, glHighFloatPrec = null, glExtensionsCount = null;
       try {
         const glc = document.createElement('canvas');
         const gl = glc.getContext('webgl2') || glc.getContext('webgl');
@@ -649,26 +955,85 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           const dbg = gl.getExtension('WEBGL_debug_renderer_info');
           glVendor = dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
           glRenderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+          try {
+            const exts = typeof gl.getSupportedExtensions === 'function' ? gl.getSupportedExtensions() : null;
+            if (Array.isArray(exts)) glExtensionsCount = exts.length;
+          } catch {}
+          try {
+            const mt = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+            if (typeof mt === 'number' && Number.isFinite(mt)) glMaxTex = mt;
+          } catch {}
+          try {
+            const mc = gl.getParameter(gl.MAX_CUBE_MAP_TEXTURE_SIZE);
+            if (typeof mc === 'number' && Number.isFinite(mc)) glMaxCube = mc;
+          } catch {}
+          try {
+            const mr = gl.getParameter(gl.MAX_RENDERBUFFER_SIZE);
+            if (typeof mr === 'number' && Number.isFinite(mr)) glMaxRb = mr;
+          } catch {}
+          try {
+            const vp = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+            if (vp && vp.length === 2) glMaxVp = [Number(vp[0]), Number(vp[1])];
+          } catch {}
+          try {
+            const al = gl.getParameter(gl.ALIASED_LINE_WIDTH_RANGE);
+            if (al && al.length === 2) glAliasedLine = [Number(al[0]), Number(al[1])];
+          } catch {}
+          try {
+            const va = gl.getParameter(gl.MAX_VERTEX_ATTRIBS);
+            if (typeof va === 'number' && Number.isFinite(va)) glMaxVertAttribs = va;
+          } catch {}
+          try {
+            const ct = gl.getParameter(gl.MAX_COMBINED_TEXTURE_IMAGE_UNITS);
+            if (typeof ct === 'number' && Number.isFinite(ct)) glMaxCombTex = ct;
+          } catch {}
+          try {
+            const vv = gl.getParameter(gl.MAX_VARYING_VECTORS);
+            if (typeof vv === 'number' && Number.isFinite(vv)) glMaxVarying = vv;
+          } catch {}
+          try {
+            if (typeof gl.getShaderPrecisionFormat === 'function' && gl.FRAGMENT_SHADER && gl.HIGH_FLOAT) {
+              const sp = gl.getShaderPrecisionFormat(gl.FRAGMENT_SHADER, gl.HIGH_FLOAT);
+              if (sp && typeof sp.precision === 'number' && Number.isFinite(sp.precision)) glHighFloatPrec = sp.precision;
+            }
+          } catch {}
         }
       } catch {}
       let webgpuLeak = null;
+      let liveWebgpuInfo = null;
+      let liveWebgpuLimits = null;
       try {
         const isNonAppleSiliconMac = __expected.os === 'macos' && !/^Apple\\s+M\\d/i.test(String(glRenderer || ''));
         if (__expected.os === 'linux' && 'gpu' in navigator && navigator.gpu) {
           webgpuLeak = 'Linux 暴露了 navigator.gpu';
-        } else if (isNonAppleSiliconMac && 'gpu' in navigator && navigator.gpu) {
-          const adp = await Promise.race([
-            navigator.gpu.requestAdapter(),
-            new Promise((r) => setTimeout(() => r(null), 600))
-          ]);
-          if (adp) webgpuLeak = 'Intel/AMD Mac 暴露了 Apple Silicon WebGPU 适配器';
         } else if (navigator.gpu && typeof navigator.gpu.requestAdapter === 'function') {
           const adp = await Promise.race([
             navigator.gpu.requestAdapter(),
             new Promise((r) => setTimeout(() => r(null), 600))
           ]);
-          if (adp && __expected.os === 'windows' && adp.info && String(adp.info.vendor || '').toLowerCase() === 'apple') {
-            webgpuLeak = 'WebGPU 泄漏宿主机 Apple Metal 适配器';
+          if (adp) {
+            const wgpuVenLow = adp.info ? String(adp.info.vendor || '').toLowerCase() : '';
+            const wgpuArchLow = adp.info ? String(adp.info.architecture || '').toLowerCase() : '';
+            if (isNonAppleSiliconMac) {
+              webgpuLeak = 'Intel/AMD Mac 暴露了 Apple Silicon WebGPU 适配器';
+            } else if (__expected.os === 'windows' && (wgpuVenLow === 'apple' || wgpuVenLow === 'mesa' || wgpuArchLow.includes('metal'))) {
+              webgpuLeak = 'WebGPU 泄漏宿主机非 Windows 适配器';
+            }
+            if (adp.info && typeof adp.info === 'object') {
+              liveWebgpuInfo = {
+                vendor: String(adp.info.vendor || ''),
+                architecture: String(adp.info.architecture || ''),
+                device: String(adp.info.device || ''),
+                description: String(adp.info.description || '')
+              };
+            }
+            if (adp.limits && typeof adp.limits === 'object') {
+              liveWebgpuLimits = {
+                maxBufferSize: typeof adp.limits.maxBufferSize === 'number' ? Number(adp.limits.maxBufferSize) : null,
+                maxTextureDimension2D: typeof adp.limits.maxTextureDimension2D === 'number' ? Number(adp.limits.maxTextureDimension2D) : null,
+                maxComputeWorkgroupSizeX: typeof adp.limits.maxComputeWorkgroupSizeX === 'number' ? Number(adp.limits.maxComputeWorkgroupSizeX) : null
+              };
+            }
           }
         }
       } catch {}
@@ -678,42 +1043,76 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           ? !String(glRenderer).includes('ANGLE') && !String(glRenderer).includes('llvmpipe')
           : !String(glRenderer).includes('ANGLE') && !String(glRenderer).includes('Apple M');
       const gpuVendorOk = !__expected.gpuVendor || glVendor === __expected.gpuVendor;
-      const gpuMatchesExpected = !__expected.gpuRenderer || glRenderer === __expected.gpuRenderer;
+      const isExpectedAppleSanitizedMatch = __expected.os === 'macos'
+        && /^Apple\\s+M\\d/i.test(String(__expected.gpuRenderer || ''))
+        && glRenderer === 'Apple M1, or similar';
+      const gpuMatchesExpected = !__expected.gpuRenderer || glRenderer === __expected.gpuRenderer || isExpectedAppleSanitizedMatch;
       pushCheck(
         '4. WebGL & WebGPU 硬件隔离',
         __expected.browserKind === 'camoufox' && glRenderer !== 'unavailable' && gpuFitsTargetOs && gpuVendorOk && gpuMatchesExpected && !webgpuLeak,
         webgpuLeak ? (webgpuLeak + ' · ' + glRenderer) : (glVendor + ' · ' + glRenderer)
       );
 
-      // 5. Strict Screen, DPR & CSS matchMedia Parity
+      // 5. Strict Screen, Window Chrome, DPR & CSS matchMedia Parity
       const dpr = window.devicePixelRatio;
-      const dprMatches = !__expected.dpr || Math.abs(Number(dpr) - Number(__expected.dpr)) < 0.01;
+      const dprNum = Number(dpr);
+      const dprMatches = !__expected.dpr || Math.abs(dprNum - Number(__expected.dpr)) < 0.01;
+      const hasInnerDims = Number.isFinite(window.innerWidth) && window.innerWidth > 0 && Number.isFinite(window.innerHeight) && window.innerHeight > 0;
+      const mmDprMin = Math.max(0.5, Number((dprNum - 0.02).toFixed(3)));
+      const mmDprMax = Number((dprNum + 0.02).toFixed(3));
+      const mmDprOk = Number.isFinite(dprNum) && dprNum > 0 && (
+        window.matchMedia('(resolution: ' + dpr + 'dppx)').matches
+        || window.matchMedia('(min-resolution: ' + mmDprMin + 'dppx) and (max-resolution: ' + mmDprMax + 'dppx)').matches
+      );
+      const mmInnerWidthOk = !hasInnerDims
+        || window.matchMedia('(width: ' + window.innerWidth + 'px)').matches
+        || window.matchMedia('(min-width: ' + Math.max(0, window.innerWidth - 1) + 'px) and (max-width: ' + (window.innerWidth + 1) + 'px)').matches;
+      const mmInnerHeightOk = !hasInnerDims
+        || window.matchMedia('(height: ' + window.innerHeight + 'px)').matches
+        || window.matchMedia('(min-height: ' + Math.max(0, window.innerHeight - 1) + 'px) and (max-height: ' + (window.innerHeight + 1) + 'px)').matches;
+      const mmCanDiscriminate = window.matchMedia('(color-gamut: rec2020)').matches === false;
       const mmOk = window.matchMedia('(device-width: ' + screen.width + 'px)').matches
         && window.matchMedia('(device-height: ' + screen.height + 'px)').matches
-        && (window.matchMedia('(resolution: ' + dpr + 'dppx)').matches || window.matchMedia('(min-resolution: ' + Math.max(0.5, dpr - 0.02) + 'dppx)').matches)
-        && window.matchMedia('(pointer: fine)').matches;
+        && mmDprOk
+        && window.matchMedia('(pointer: fine)').matches
+        && window.matchMedia('(orientation: landscape)').matches
+        && (!mmCanDiscriminate || !window.matchMedia('(orientation: portrait)').matches)
+        && window.matchMedia('(min-color: 8)').matches
+        && mmInnerWidthOk
+        && mmInnerHeightOk;
       const expectedDepth = __expected.os === 'macos' ? 30 : 24;
       const depthOk = screen.colorDepth === expectedDepth && screen.pixelDepth === screen.colorDepth;
+      const screenShapeOk = screen.width >= 1024 && screen.height > 0 && screen.width >= screen.height
+        && screen.availWidth > 0 && screen.availHeight > 0
+        && screen.availWidth <= screen.width && screen.availHeight <= screen.height;
       const outerFitsAvail = window.outerWidth <= screen.availWidth && window.outerHeight <= screen.availHeight;
+      const innerFitsOuter = !hasInnerDims || (window.innerWidth <= window.outerWidth && window.innerHeight <= window.outerHeight);
+      const chromeHeight = hasInnerDims ? (window.outerHeight - window.innerHeight) : null;
+      const isFullscreenWindow = window.outerWidth === screen.width && window.outerHeight === screen.height;
+      const chromeHeightOk = chromeHeight === null || isFullscreenWindow || chromeHeight >= 70;
       const screenMatches = (!__expected.screenW || screen.width === __expected.screenW)
         && (!__expected.screenH || screen.height === __expected.screenH)
         && dprMatches
         && depthOk
+        && screenShapeOk
         && outerFitsAvail
+        && innerFitsOuter
+        && chromeHeightOk
         && mmOk;
       pushCheck(
         '5. 屏幕几何·DPR·媒体查询',
         screenMatches,
-        screen.width + '×' + screen.height + ' @' + dpr + 'x · ' + screen.colorDepth + 'b · outer=' + window.outerWidth + '×' + window.outerHeight + '/avail=' + screen.availWidth + '×' + screen.availHeight + ' · mm=' + (mmOk ? 'PASS' : 'FAIL')
+        screen.width + '×' + screen.height + ' @' + dpr + 'x · ' + screen.colorDepth + 'b · outer=' + window.outerWidth + '×' + window.outerHeight + '/avail=' + screen.availWidth + '×' + screen.availHeight + (chromeHeight !== null ? (' · chrome=' + chromeHeight + 'px') : '') + ' · mm=' + (mmOk ? 'PASS' : 'FAIL')
       );
 
       // 6. Timezone & Date.getTimezoneOffset Parity
+      const nowDate = new Date();
       const intlResolved = Intl.DateTimeFormat().resolvedOptions();
-      const actualTz = intlResolved.timeZone || '';
-      const actualOffMin = new Date().getTimezoneOffset();
+      const actualTz = String(intlResolved.timeZone || '').trim();
+      const actualOffMin = nowDate.getTimezoneOffset();
       let expectedOffMin = actualOffMin;
       try {
-        const parts = new Intl.DateTimeFormat('en-US', { timeZone: actualTz, timeZoneName: 'shortOffset' }).formatToParts(new Date());
+        const parts = new Intl.DateTimeFormat('en-US', { timeZone: actualTz, timeZoneName: 'shortOffset' }).formatToParts(nowDate);
         const offVal = (parts.find((p) => p.type === 'timeZoneName') || {}).value || '';
         if (offVal === 'GMT' || offVal === 'UTC') expectedOffMin = 0;
         else {
@@ -721,35 +1120,47 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           if (m) expectedOffMin = (m[1] === '+' ? -1 : 1) * (Number(m[2]) * 60 + Number(m[3] || 0));
         }
       } catch {}
-      const tzOk = (!__expected.timezone || actualTz === __expected.timezone) && actualOffMin === expectedOffMin;
+      const tzOk = actualTz.length >= 2 && (!__expected.timezone || actualTz === __expected.timezone) && actualOffMin === expectedOffMin;
       pushCheck(
         '6. Intl 时区与系统时钟对齐',
         tzOk,
-        '实测 ' + actualTz + ' (offset ' + actualOffMin + 'm)' + (!tzOk ? (' ≠ 期望 ' + __expected.timezone + '/' + expectedOffMin + 'm') : '')
+        '实测 ' + (actualTz || '—') + ' (offset ' + actualOffMin + 'm)' + (!tzOk ? (' ≠ 期望 ' + (__expected.timezone || actualTz || 'valid-IANA') + '/' + expectedOffMin + 'm') : '')
       );
 
       // 7. Exact Locale & Languages Chain
       const actualLang = navigator.language || '';
       const actualLangs = Array.isArray(navigator.languages) ? navigator.languages : [];
-      const expectedPrimary = String(__expected.primaryLang || 'en-US').toLowerCase();
-      const expectedPrimaryPrefix = expectedPrimary.split('-')[0];
-      const intlLocalePrefix = String(intlResolved.locale || '').split('-')[0].toLowerCase();
-      const actualLangLower = actualLang.toLowerCase();
-      const langOk = (actualLangLower === expectedPrimary || actualLangLower === expectedPrimaryPrefix)
-        && actualLangs.length >= 1
+      const expectedPrimary = String(__expected.primaryLang || 'en-US').replace(/_/g, '-').toLowerCase();
+      const expectedPrimaryFam = canonLangFam(expectedPrimary);
+      const intlLocaleFam = canonLangFam(intlResolved.locale);
+      const actualLangNorm = actualLang.replace(/_/g, '-').toLowerCase();
+      const actualLangFam = canonLangFam(actualLang);
+      const langsWellFormed = actualLangs.length >= 1
         && actualLangs[0] === actualLang
-        && (!intlLocalePrefix || intlLocalePrefix === expectedPrimaryPrefix);
+        && actualLangs.every((l) => typeof l === 'string' && /^[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]{2,8})*$/.test(l))
+        && (new Set(actualLangs.map((l) => l.toLowerCase()))).size === actualLangs.length;
+      const langOk = (actualLangNorm === expectedPrimary || actualLangFam === expectedPrimaryFam)
+        && langsWellFormed
+        && (!intlLocaleFam || intlLocaleFam === expectedPrimaryFam);
       pushCheck(
         '7. 语言区域链与 Intl 对齐',
         langOk,
         actualLang + ' [' + actualLangs.join(', ') + '] · Intl=' + (intlResolved.locale || '—')
       );
 
-      // 8. Dedicated Worker Thread Parity
+      // 8. Dedicated Worker Thread Full Parity (Navigator, Languages, WebDriver, Intl, 6-probe IEEE-754 Math & Chromium Leak Guard)
+      const mainMathVals = {
+        sin1e6: Math.sin(1e6),
+        cos1e6: Math.cos(1e6),
+        tan1e6: Math.tan(1e6),
+        powPi: Math.pow(3.141592653589793, -7.3),
+        powPiNeg100: Math.pow(Math.PI, -100),
+        tanNeg1e300: Math.tan(-1e300)
+      };
       const workerRes = await new Promise((resolve) => {
         try {
           const blob = new Blob([
-            'self.onmessage=()=>self.postMessage({ua:navigator.userAgent,plat:navigator.platform,cores:navigator.hardwareConcurrency,lang:navigator.language,tz:Intl.DateTimeFormat().resolvedOptions().timeZone,sin:Math.sin(1e6)});'
+            'self.onmessage=()=>{const r=Intl.DateTimeFormat().resolvedOptions();self.postMessage({ua:navigator.userAgent,plat:navigator.platform,cores:navigator.hardwareConcurrency,lang:navigator.language,langs:Array.from(navigator.languages||[]),wd:Boolean(navigator.webdriver),hasDm:("deviceMemory" in navigator),hasUad:("userAgentData" in navigator),hasBt:("bluetooth" in navigator),hasUsb:("usb" in navigator),hasHid:("hid" in navigator),hasSer:("serial" in navigator),hasChr:(typeof self.chrome!=="undefined"),tz:r.timeZone,loc:r.locale,sin:Math.sin(1e6),cos:Math.cos(1e6),tan:Math.tan(1e6),pow:Math.pow(3.141592653589793,-7.3),pow100:Math.pow(Math.PI,-100),tan300:Math.tan(-1e300)});};'
           ], { type: 'application/javascript' });
           const u = URL.createObjectURL(blob);
           const w = new Worker(u);
@@ -759,41 +1170,112 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           w.postMessage(1);
         } catch { resolve(null); }
       });
-      const workerOk = Boolean(workerRes)
-        && workerRes.ua === ua
-        && workerRes.plat === expectedPlatform
-        && workerRes.cores === actualCores
-        && workerRes.lang === actualLang
-        && workerRes.tz === actualTz
-        && Object.is(workerRes.sin, Math.sin(1e6));
+      const workerDiffs = [];
+      if (!workerRes) {
+        workerDiffs.push('Worker 探针未返回');
+      } else {
+        if (workerRes.ua !== ua) workerDiffs.push('UA不一致');
+        if (workerRes.plat !== actualPlatform || !platformMatchesOs) workerDiffs.push('platform不一致');
+        if (workerRes.cores !== actualCores) workerDiffs.push('cores不一致');
+        if (workerRes.lang !== actualLang) workerDiffs.push('language不一致');
+        if (Array.isArray(workerRes.langs) && JSON.stringify(workerRes.langs) !== JSON.stringify(actualLangs)) workerDiffs.push('languages链不一致');
+        if (typeof workerRes.wd === 'boolean' && workerRes.wd !== Boolean(navigator.webdriver)) workerDiffs.push('webdriver不一致');
+        if (workerRes.hasDm === true) workerDiffs.push('Worker暴露deviceMemory');
+        if (workerRes.hasUad === true) workerDiffs.push('Worker暴露userAgentData');
+        if (workerRes.hasChr === true) workerDiffs.push('Worker暴露self.chrome');
+        if (workerRes.hasBt === true || workerRes.hasUsb === true || workerRes.hasHid === true || (workerRes.hasSer === true && forbidSerial)) {
+          workerDiffs.push('Worker暴露非Firefox外设API');
+        }
+        if (workerRes.tz !== actualTz) workerDiffs.push('tz不一致');
+        if (workerRes.loc && intlResolved.locale && workerRes.loc !== intlResolved.locale) workerDiffs.push('Intl.locale不一致');
+        if (!Object.is(workerRes.sin, mainMathVals.sin1e6)
+          || (workerRes.cos !== undefined && !Object.is(workerRes.cos, mainMathVals.cos1e6))
+          || (workerRes.tan !== undefined && !Object.is(workerRes.tan, mainMathVals.tan1e6))
+          || (workerRes.pow !== undefined && !Object.is(workerRes.pow, mainMathVals.powPi))
+          || (workerRes.pow100 !== undefined && !Object.is(workerRes.pow100, mainMathVals.powPiNeg100))
+          || (workerRes.tan300 !== undefined && !Object.is(workerRes.tan300, mainMathVals.tanNeg1e300))) {
+          workerDiffs.push('IEEE-754浮点不一致');
+        }
+      }
+      const workerOk = workerDiffs.length === 0;
       pushCheck(
         '8. Worker 跨线程一致性',
         workerOk,
-        workerRes ? ('cores=' + workerRes.cores + ' · tz=' + workerRes.tz + ' · plat=' + workerRes.plat) : 'Worker 探针未返回'
+        workerOk
+          ? ('cores=' + workerRes.cores + ' · tz=' + workerRes.tz + ' · plat=' + workerRes.plat + ' · 6维Math/Langs 100%一致')
+          : workerDiffs.join(' / ')
       );
 
-      // 9. Dynamic iframe Parity
-      let iframeOk = false, iframeDetail = 'unavailable';
+      // 9. Dynamic iframe Full Sandbox Parity (Navigator, Screen, Descriptor Symmetry, Clock Drift & WebGL Renderer)
+      let iframeOk = false, iframeDetail = 'unavailable', iframeGlRenderer = null;
       try {
         const ifr = document.createElement('iframe');
         ifr.style.display = 'none';
         document.body.appendChild(ifr);
         const iw = ifr.contentWindow;
         if (iw && iw.navigator) {
-          iframeOk = iw.navigator.userAgent === ua
-            && iw.navigator.platform === expectedPlatform
-            && iw.navigator.hardwareConcurrency === actualCores
-            && iw.navigator.webdriver === false
-            && iw.screen.width === screen.width
-            && iw.screen.height === screen.height;
-          iframeDetail = iframeOk ? 'UA/Platform/Cores/Screen 与顶层及期望 100% 一致' : 'iframe 属性与主窗口或期望不一致';
+          const iframeDiffs = [];
+          if (iw.navigator.userAgent !== ua) iframeDiffs.push('UA');
+          if (iw.navigator.platform !== actualPlatform || !platformMatchesOs) iframeDiffs.push('platform');
+          if (iw.navigator.appVersion !== undefined && iw.navigator.appVersion !== actualAppVer) iframeDiffs.push('appVersion');
+          if (iw.navigator.vendor !== undefined && String(iw.navigator.vendor || '') !== actualVendor) iframeDiffs.push('vendor');
+          if (iw.navigator.oscpu !== undefined && actualOscpu && iw.navigator.oscpu !== actualOscpu) iframeDiffs.push('oscpu');
+          if (iw.navigator.hardwareConcurrency !== actualCores) iframeDiffs.push('cores');
+          if (iw.navigator.maxTouchPoints !== undefined && Number(iw.navigator.maxTouchPoints) !== maxTouch) iframeDiffs.push('touchPoints');
+          if (iw.navigator.webdriver !== false) iframeDiffs.push('webdriver');
+          if ('userAgentData' in iw.navigator) iframeDiffs.push('userAgentData');
+          if ('deviceMemory' in iw.navigator) iframeDiffs.push('deviceMemory');
+          if (typeof iw.chrome !== 'undefined') iframeDiffs.push('window.chrome');
+          if (iw.navigator.language !== undefined && iw.navigator.language !== actualLang) iframeDiffs.push('language');
+          if (Array.isArray(iw.navigator.languages) && JSON.stringify(iw.navigator.languages) !== JSON.stringify(actualLangs)) iframeDiffs.push('languages');
+          if (iw.screen.width !== screen.width || iw.screen.height !== screen.height) iframeDiffs.push('screen');
+          if (iw.screen.colorDepth !== undefined && iw.screen.colorDepth !== screen.colorDepth) iframeDiffs.push('colorDepth');
+          if (iw.screen.pixelDepth !== undefined && iw.screen.pixelDepth !== screen.pixelDepth) iframeDiffs.push('pixelDepth');
+          if (typeof iw.devicePixelRatio === 'number' && Math.abs(iw.devicePixelRatio - dpr) >= 0.01) iframeDiffs.push('dpr');
+          if (typeof iw.Navigator === 'function' && iw.navigator instanceof iw.Navigator) {
+            const ifrOwn = Object.getOwnPropertyNames(iw.navigator);
+            if (ifrOwn.length > 0) iframeDiffs.push('ownOverrides(' + ifrOwn.join(',') + ')');
+            const ifrProto = Object.getPrototypeOf(iw.navigator);
+            for (const p of ['userAgent', 'platform', 'webdriver', 'hardwareConcurrency']) {
+              const td = Object.getOwnPropertyDescriptor(navProto, p);
+              const id = Object.getOwnPropertyDescriptor(ifrProto, p);
+              if (td && id && (td.enumerable !== id.enumerable || td.configurable !== id.configurable || td.get?.name !== id.get?.name)) {
+                iframeDiffs.push('descriptor:' + p);
+              }
+            }
+          }
+          if (iw.Performance && iw.Performance.prototype && typeof iw.Performance.prototype.now === 'function') {
+            try {
+              if (!nativeRe.test(iw.Function.prototype.toString.call(iw.Performance.prototype.now))) {
+                iframeDiffs.push('perf.now非原生');
+              }
+            } catch {}
+          }
+          if (iw.performance && typeof iw.performance.timeOrigin === 'number' && typeof iw.performance.now === 'function'
+            && typeof performance !== 'undefined' && typeof performance.timeOrigin === 'number' && typeof performance.now === 'function') {
+            const driftMs = Math.abs((iw.performance.timeOrigin + iw.performance.now()) - (performance.timeOrigin + performance.now()));
+            if (!Number.isFinite(driftMs) || driftMs > 50) iframeDiffs.push('时钟漂移' + driftMs.toFixed(1) + 'ms');
+          }
+          try {
+            const ic = iw.document && iw.document.createElement ? iw.document.createElement('canvas') : null;
+            const igl = ic ? (ic.getContext('webgl2') || ic.getContext('webgl')) : null;
+            if (igl) {
+              const idbg = igl.getExtension('WEBGL_debug_renderer_info');
+              iframeGlRenderer = idbg ? igl.getParameter(idbg.UNMASKED_RENDERER_WEBGL) : igl.getParameter(igl.RENDERER);
+            }
+          } catch {}
+          iframeOk = iframeDiffs.length === 0;
+          iframeDetail = iframeOk
+            ? 'UA/Platform/Cores/Screen/Descriptor/Clock 与顶层及期望 100% 一致'
+            : ('iframe 不一致项: ' + iframeDiffs.join(', '));
         }
         document.body.removeChild(ifr);
       } catch (e) { iframeDetail = String(e); }
       pushCheck('9. 动态 iframe 沙箱一致性', iframeOk, iframeDetail);
 
-      // 10. Canvas 2D, WebGL readPixels Determinism & IEEE-754 Math Precision
+      // 10. Canvas 2D, WebGL readPixels Determinism & 6-Probe OS IEEE-754 Math Precision
       let canvasDeterministic = true;
+      let canvasNonBlank = true;
       let glReadPixelsOk = true;
       try {
         const c = document.createElement('canvas');
@@ -806,11 +1288,13 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         const u2 = c.toDataURL('image/png');
         canvasDeterministic = u1 === u2;
         const data = ctx.getImageData(0, 0, 240, 60).data;
-        let hi = 0x811c9dc5, lo = 0xcbf29ce4;
+        let hi = 0x811c9dc5, lo = 0xcbf29ce4, pxSum = 0;
         for (let i = 0; i < data.length; i++) {
+          pxSum += data[i];
           hi = Math.imul(hi ^ data[i], 0x01000193) >>> 0;
           if (i & 1) lo = Math.imul(lo ^ data[i], 0x01000193) >>> 0;
         }
+        canvasNonBlank = pxSum > 0;
         canvasHash = hi.toString(16).padStart(8, '0') + lo.toString(16).padStart(8, '0');
       } catch {}
       try {
@@ -832,15 +1316,47 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           }
         }
       } catch {}
-      const sinHex = float64Hex(Math.sin(1e6));
+      const sinHex = float64Hex(mainMathVals.sin1e6);
+      const mathHex = {
+        sin1e6: sinHex,
+        cos1e6: float64Hex(mainMathVals.cos1e6),
+        tan1e6: float64Hex(mainMathVals.tan1e6),
+        powPi: float64Hex(mainMathVals.powPi),
+        powPiNeg100: float64Hex(mainMathVals.powPiNeg100),
+        tanNeg1e300: float64Hex(mainMathVals.tanNeg1e300)
+      };
+      const mathOsKey = __expected.os === 'windows' ? 'win' : (__expected.os === 'linux' ? 'lin' : 'mac');
+      const mathSigTable = {
+        sin1e6: { win: ['0xbfd6664b2568d867'], mac: ['0xbfd6664b2568d867'], lin: ['0xbfd6664b2568d867'] },
+        cos1e6: { win: ['0x3fedf9df9906d32c', '0x3fedf9df9906d32d'], mac: ['0x3fedf9df9906d32c'], lin: ['0x3fedf9df9906d32c'] },
+        tan1e6: { win: ['0xbfd7e9768ab734c0', '0xbfd7e9768ab734bf', '0xbfd7e9768ab734c1'], mac: ['0xbfd7e9768ab734c0'], lin: ['0xbfd7e9768ab734c0'] },
+        powPi: { win: ['0x3f2ec88982ef125f', '0x3f2ec88982ef1260'], mac: ['0x3f2ec88982ef125f'], lin: ['0x3f2ec88982ef125f'] },
+        powPiNeg100: { win: ['0x359cd9065a12ae75', '0x359cd9065a12ae74', '0x359cd9065a12ae6c'], mac: ['0x359cd9065a12ae75'], lin: ['0x359cd9065a12ae75'] },
+        tanNeg1e300: { win: ['0xbff6be411f37ac76', '0xbff6be411f37ac77', '0xc013f2e1717a265c'], mac: ['0xbff6be411f37ac76', '0xbff6be411f37ac77'], lin: ['0xbff6be411f37ac77'] }
+      };
+      const mathMismatches = [];
+      for (const mk of Object.keys(mathSigTable)) {
+        if (!Number.isFinite(mainMathVals[mk])) {
+          mathMismatches.push(mk + '=NaN');
+        } else if (!mathSigTable[mk][mathOsKey].includes(mathHex[mk])) {
+          mathMismatches.push(mk + '=' + mathHex[mk]);
+        }
+      }
+      const glExtOk = glExtensionsCount === null || glExtensionsCount > 0;
       const expectDeterministic = __expected.canvasNoiseActive !== true;
       const graphicsDetOk = !expectDeterministic || (canvasDeterministic && glReadPixelsOk);
       pushCheck(
         '10. Canvas 2D · WebGL 像素与浮点指纹',
-        canvasHash !== 'unavailable' && __expected.browserKind === 'camoufox' && graphicsDetOk,
-        graphicsDetOk
-          ? ('Canvas=' + canvasHash + (expectDeterministic ? ' · 2D/WebGL 读回一致' : ' · 跨平台占位噪点') + ' · sin(1e6)=' + sinHex)
-          : ('检测到随机 Canvas/WebGL 噪点污染 (2D确定=' + canvasDeterministic + ', WebGL像素一致=' + glReadPixelsOk + ')')
+        canvasHash !== 'unavailable' && canvasNonBlank && glExtOk && __expected.browserKind === 'camoufox' && graphicsDetOk && mathMismatches.length === 0,
+        !canvasNonBlank
+          ? 'Canvas 2D 返回全零空白缓冲区'
+          : (!glExtOk
+            ? 'WebGL 支持扩展列表为空 (0 extensions)'
+            : (mathMismatches.length > 0
+              ? ('OS IEEE-754 浮点签名偏差 (' + mathOsKey + '): ' + mathMismatches.join(', '))
+              : (graphicsDetOk
+                ? ('Canvas=' + canvasHash + (expectDeterministic ? ' · 2D/WebGL 读回一致' : ' · 跨平台占位噪点') + ' · 6维Math对齐 (' + sinHex + ')')
+                : ('检测到随机 Canvas/WebGL 噪点污染 (2D确定=' + canvasDeterministic + ', WebGL像素一致=' + glReadPixelsOk + ')'))))
       );
 
       // 11. AudioContext & SpeechVoices OS Coherence
@@ -861,33 +1377,43 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           for (const v of voices) {
             if (v && v.default === true) defaultVoices.push(v);
             const s = (v.name || '') + ' ' + (v.voiceURI || '');
-            if (__expected.os === 'windows' && /com\\.apple|urn:moz-tts:osx:|urn:moz-tts:speechd:|\\bSamantha\\b|\\bTingting\\b/i.test(s)) {
+            if (__expected.os === 'windows' && /com\\.apple|urn:moz-tts:osx:|urn:moz-tts:speechd:|\\b(?:Samantha|Victoria|Alex|Tingting|Kyoko|eSpeak)\\b|Google\\s+US\\s+English/i.test(s)) {
               leakedVoice = v.name || v.voiceURI; break;
             }
-            if (__expected.os === 'macos' && /urn:moz-tts:sapi:|urn:moz-tts:speechd:|Microsoft\\s+(David|Zira|Mark)/i.test(s)) {
+            if (__expected.os === 'macos' && /urn:moz-tts:sapi:|urn:moz-tts:speechd:|Microsoft\\s+(?:David|Zira|Mark|Hazel|Huihui|Kangkang|Haruka)|\\beSpeak\\b|Google\\s+US\\s+English/i.test(s)) {
               leakedVoice = v.name || v.voiceURI; break;
             }
-            if (__expected.os === 'linux' && /com\\.apple|urn:moz-tts:osx:|urn:moz-tts:sapi:|Microsoft\\s+(David|Zira)/i.test(s)) {
+            if (__expected.os === 'linux' && (
+              /com\\.apple|urn:moz-tts:osx:|urn:moz-tts:sapi:|Microsoft\\s+(?:David|Zira|Mark|Hazel|Huihui|Kangkang|Haruka)|\\b(?:Tingting|Kyoko)\\b|Google\\s+US\\s+English/i.test(s)
+              || (!String(v.voiceURI || '').startsWith('urn:moz-tts:speechd:') && /^(?:Samantha|Victoria|Alex)$/i.test(String(v.name || '').trim()))
+            )) {
               leakedVoice = v.name || v.voiceURI; break;
             }
           }
           if (!leakedVoice && defaultVoices.length > 1) {
             defaultVoiceLeak = '检测到多个默认语音 (' + defaultVoices.map((d) => (d.name || '?') + '/' + (d.lang || '?')).join(', ') + ')';
           } else if (!leakedVoice && defaultVoices.length === 1) {
-            const expectedLangFam = String(__expected.primaryLang || 'en-US').replace(/_/g, '-').split('-')[0].toLowerCase();
-            const actualLangFam = String(defaultVoices[0].lang || '').replace(/_/g, '-').split('-')[0].toLowerCase();
+            const expectedLangFam = canonLangFam(__expected.primaryLang || 'en-US');
+            const actualVoiceLangFam = canonLangFam(defaultVoices[0].lang || '');
             const hasNativeVoiceForExpectedLang = voices.some((v) =>
-              String(v?.lang || '').replace(/_/g, '-').split('-')[0].toLowerCase() === expectedLangFam
+              canonLangFam(v?.lang || '') === expectedLangFam
             );
-            const isValidEnglishFallback = !hasNativeVoiceForExpectedLang && actualLangFam === 'en';
-            if (expectedLangFam && actualLangFam && actualLangFam !== expectedLangFam && !isValidEnglishFallback) {
+            const isValidEnglishFallback = !hasNativeVoiceForExpectedLang && actualVoiceLangFam === 'en';
+            const isMacSystemDefaultSamantha = __expected.os === 'macos'
+              && /^samantha$/i.test(String(defaultVoices[0].name || '').trim())
+              && actualVoiceLangFam === 'en';
+            if (expectedLangFam && actualVoiceLangFam && actualVoiceLangFam !== expectedLangFam && !isValidEnglishFallback && !isMacSystemDefaultSamantha) {
               defaultVoiceLeak = '默认语音区域泄漏: ' + (defaultVoices[0].name || '?') + ' (' + defaultVoices[0].lang + ') ≠ ' + __expected.primaryLang;
             }
           }
         }
       } catch {}
-      const expectedSampleRate = __expected.os === 'macos' ? 48000 : 44100;
-      const sampleRateOk = sampleRate === expectedSampleRate;
+      const expectedExactSampleRate = typeof __expected.audioSampleRate === 'number' && Number.isFinite(__expected.audioSampleRate)
+        ? __expected.audioSampleRate
+        : null;
+      const sampleRateOk = expectedExactSampleRate !== null
+        ? sampleRate === expectedExactSampleRate
+        : (__expected.os === 'macos' ? sampleRate === 48000 : (sampleRate === 44100 || sampleRate === 48000));
       pushCheck(
         '11. AudioContext 与语音库隔离',
         voices.length > 0 && sampleRateOk && !leakedVoice && !defaultVoiceLeak,
@@ -897,12 +1423,15 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             ? defaultVoiceLeak
             : (voices.length === 0
               ? 'SpeechSynthesis 语音列表为空 (0 voices)'
-              : ('sampleRate=' + (sampleRate || '—') + 'Hz · voices=' + voices.length + ' (0 跨系统/默认语音泄漏)')))
+              : (!sampleRateOk
+                ? ('AudioContext 采样率异常: sampleRate=' + (sampleRate || '—') + 'Hz')
+                : ('sampleRate=' + (sampleRate || '—') + 'Hz · voices=' + voices.length + ' (0 跨系统/默认语音泄漏)'))))
       );
 
       // 12. OS & Host CJK Exclusive Font Leak Check (with -apple-system advisory on non-macOS)
       let leakedFonts = [];
       let appleSystemAdvisory = false;
+      let hasWin11MarkerFonts = false;
       try {
         const fc = document.createElement('canvas').getContext('2d');
         const txt = 'mmmmmmmmmmlliWW1234567890中文日本語한글';
@@ -912,13 +1441,14 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         const hasFont = (f) => bases.some((b) => { fc.font = '72px "' + f + '", ' + b; return fc.measureText(txt).width !== bw[b]; });
         const hasCssKeywordFont = (kw) => bases.some((b) => { fc.font = '72px ' + kw + ', ' + b; return Math.abs(fc.measureText(txt).width - bw[b]) > 0.5; });
         if (__expected.os === 'windows') {
-          leakedFonts = ['Helvetica Neue', 'Menlo', 'Monaco', 'Lucida Grande', 'Geneva', 'PingFang SC', 'PingFang TC', 'PingFang HK', 'Heiti SC', 'Heiti TC', 'GB18030 Bitmap', 'Hiragino Sans', 'Hiragino Sans GB', 'Apple SD Gothic Neo', 'Ubuntu', 'Cantarell', 'Liberation Sans'].filter(hasFont);
+          leakedFonts = ['SF Pro', 'SF Pro Text', 'SF Pro Display', 'Helvetica Neue', 'Menlo', 'Monaco', 'Lucida Grande', 'Geneva', 'Apple Color Emoji', 'PingFang SC', 'PingFang TC', 'PingFang HK', 'Heiti SC', 'Heiti TC', 'GB18030 Bitmap', 'Hiragino Sans', 'Hiragino Sans GB', 'Apple SD Gothic Neo', 'Ubuntu', 'Ubuntu Mono', 'Cantarell', 'Noto Color Emoji'].filter(hasFont);
           if (hasCssKeywordFont('-apple-system')) appleSystemAdvisory = true;
+          hasWin11MarkerFonts = ['Segoe UI Variable', 'Segoe Fluent Icons', 'Sans Serif Collection'].some(hasFont);
         } else if (__expected.os === 'linux') {
-          leakedFonts = ['Segoe UI', 'Consolas', 'Microsoft YaHei', 'SimSun', 'Malgun Gothic', 'Yu Gothic', 'Helvetica Neue', 'Menlo', 'Monaco', 'Lucida Grande', 'Geneva', 'PingFang SC', 'PingFang TC', 'PingFang HK', 'Heiti SC', 'Heiti TC', 'GB18030 Bitmap', 'Hiragino Sans', 'Hiragino Sans GB', 'Apple SD Gothic Neo'].filter(hasFont);
+          leakedFonts = ['Segoe UI', 'Consolas', 'Candara', 'Gabriola', 'Ebrima', 'Microsoft YaHei', 'SimSun', 'Malgun Gothic', 'Yu Gothic', 'SF Pro', 'SF Pro Text', 'SF Pro Display', 'Helvetica Neue', 'Menlo', 'Monaco', 'Lucida Grande', 'Geneva', 'Apple Color Emoji', 'PingFang SC', 'PingFang TC', 'PingFang HK', 'Heiti SC', 'Heiti TC', 'GB18030 Bitmap', 'Hiragino Sans', 'Hiragino Sans GB', 'Apple SD Gothic Neo'].filter(hasFont);
           if (hasCssKeywordFont('-apple-system')) appleSystemAdvisory = true;
         } else {
-          leakedFonts = ['Segoe UI', 'Consolas', 'Calibri', 'Microsoft YaHei', 'SimSun', 'Malgun Gothic', 'Yu Gothic', 'Ubuntu', 'Cantarell', 'Liberation Sans'].filter(hasFont);
+          leakedFonts = ['Segoe UI', 'Consolas', 'Calibri', 'Cambria', 'Candara', 'Gabriola', 'Ebrima', 'Microsoft YaHei', 'SimSun', 'Malgun Gothic', 'Yu Gothic', 'Ubuntu', 'Ubuntu Mono', 'Cantarell', 'Noto Color Emoji'].filter(hasFont);
         }
       } catch {}
       pushCheck(
@@ -929,8 +1459,8 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           : ('0 跨系统/异构 CJK 字体泄漏 (' + __expected.os + ')' + (appleSystemAdvisory ? ' · 提示: -apple-system 由宿主机 CoreText 解析' : ''))
       );
 
-      // 13. Live WebRTC Local/RFC1918 IP Leak Check
-      let webrtcLeakedIps = [], webrtcCandsCount = 0;
+      // 13. Live WebRTC Local/Public IP Leak & OS Ephemeral UDP Port Range Coherence
+      let webrtcLeakedIps = [], webrtcPublicBypassIps = [], webrtcBadPorts = [], webrtcMacPortAdvisory = null, webrtcCandsCount = 0;
       try {
         if (typeof RTCPeerConnection !== 'undefined') {
           const cands = await new Promise((resolve) => {
@@ -945,19 +1475,46 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             pc.createOffer().then((o) => pc.setLocalDescription(o)).catch(() => { clearTimeout(timer); resolve(list); });
           });
           webrtcCandsCount = cands.length;
+          const ephMin = __expected.os === 'linux' ? 32768 : 49152;
+          const ephMax = __expected.os === 'linux' ? 60999 : 65535;
+          const expPubIp = __expected.expectedPublicIp ? String(__expected.expectedPublicIp).trim() : '';
+          const expPubIsIpv4 = Boolean(expPubIp && /^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(expPubIp));
+          const forbidPublicIpv6 = __expected.ipv4OnlyProxy === true || expPubIsIpv4;
           for (const line of cands) {
             const parts = line.trim().split(/\\s+/);
-            const addr = parts[4] || '';
-            if (/^(?:10\\.|127\\.|192\\.168\\.|169\\.254\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|fe80:|fd[0-9a-f]{2}:|fc[0-9a-f]{2}:|::1$|::ffff:(?:10\\.|127\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.))/i.test(addr)) {
+            const proto = String(parts[2] || '').toUpperCase();
+            const addr = String(parts[4] || '').trim().replace(/^\\[|\\]$/g, '');
+            const port = Number(parts[5]);
+            const isMdns = /\\.local$/i.test(addr);
+            const isPrivateIp = /^(?:0\\.|10\\.|127\\.|192\\.168\\.|169\\.254\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.|192\\.0\\.0\\.|198\\.1[89]\\.|::$|::1$|fe[89ab][0-9a-f]:|f[cd][0-9a-f]{2}:|::ffff:(?:0\\.|10\\.|127\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)|::ffff:(?:0{1,4}:0{0,4}$|7f[0-9a-f]{2}:|0?a[0-9a-f]{2}:|a9fe:|ac1[0-9a-f]:|c0a8:|64[4-7][0-9a-f]:)|64:ff9b::(?:0\\.|10\\.|127\\.|192\\.168\\.|172\\.(?:1[6-9]|2\\d|3[01])\\.|169\\.254\\.))/i.test(addr);
+            if (isPrivateIp) {
               webrtcLeakedIps.push(addr);
+            } else if (!isMdns && expPubIp && /^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(addr) && addr !== expPubIp) {
+              webrtcPublicBypassIps.push(addr);
+            } else if (!isMdns && forbidPublicIpv6 && /^[23][0-9a-f]{0,3}:/i.test(addr)) {
+              webrtcPublicBypassIps.push(addr);
+            }
+            if (proto === 'UDP' && Number.isInteger(port) && port > 0 && (port < ephMin || port > ephMax)) {
+              if (__expected.os === 'macos' && isMdns) {
+                webrtcMacPortAdvisory = 'mDNS端口 ' + port + ' 低于默认49152 (宿主机sysctl)';
+              } else {
+                webrtcBadPorts.push(port);
+              }
             }
           }
         }
       } catch {}
+      const webrtcOk = webrtcLeakedIps.length === 0 && webrtcPublicBypassIps.length === 0 && webrtcBadPorts.length === 0;
       pushCheck(
         '13. WebRTC 局域网 IP 防泄漏',
-        webrtcLeakedIps.length === 0,
-        webrtcLeakedIps.length ? ('泄漏内网/回环 IP: ' + webrtcLeakedIps.join(', ')) : ('0 内网 IP 泄漏 (ICE 候选=' + webrtcCandsCount + ')')
+        webrtcOk,
+        webrtcLeakedIps.length
+          ? ('泄漏内网/回环 IP: ' + webrtcLeakedIps.join(', '))
+          : (webrtcPublicBypassIps.length
+            ? ('代理旁路公网 IP 泄漏: ' + webrtcPublicBypassIps.join(', ') + ' ≠ ' + __expected.expectedPublicIp)
+            : (webrtcBadPorts.length
+              ? ('UDP 临时端口越界 (' + __expected.os + '): ' + webrtcBadPorts.join(', '))
+              : ('0 内网/旁路 IP 泄漏 · 端口合规 (ICE 候选=' + webrtcCandsCount + ')' + (webrtcMacPortAdvisory ? (' · ' + webrtcMacPortAdvisory) : ''))))
       );
 
       // 14. WebIDL ReportingObserver & Geolocation Permission State Hygiene (strictly passive — never trigger permission doorhanger on auto-load)
@@ -981,7 +1538,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       try {
         const md = navigator.mediaDevices;
         if (md && typeof md.enumerateDevices === 'function' && typeof md.getUserMedia === 'function') {
-          mediaNative = nativeRe.test(fnToString.call(md.enumerateDevices)) && nativeRe.test(fnToString.call(md.getUserMedia));
+          const enumNative = nativeRe.test(fnToString.call(md.enumerateDevices));
+          const gumNative = nativeRe.test(fnToString.call(md.getUserMedia));
+          mediaNative = enumNative && (gumNative || __expected.cameraInjected === true);
           const list = await md.enumerateDevices();
           for (const d of (list || [])) {
             if (d.kind === 'videoinput') camDevsCount++;
@@ -994,10 +1553,17 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           try { const s = await navigator.permissions.query({ name: 'microphone' }); micPermState = s ? s.state : 'unknown'; } catch {}
         }
       } catch {}
+      const isHeadlessMacDesktop = __expected.os === 'macos' && /\\bMac\\s+(?:mini|Studio|Pro)\\b/i.test(String(__expected.deviceModel || ''));
+      const camCountOk = __expected.expectWebcam === false
+        ? camDevsCount === 0
+        : (__expected.expectWebcam === true ? camDevsCount >= 1 : (isHeadlessMacDesktop ? camDevsCount >= 0 : camDevsCount >= 1));
+      const micCountOk = __expected.expectMic === false
+        ? micDevsCount === 0
+        : (__expected.expectMic === true ? micDevsCount >= 1 : (isHeadlessMacDesktop ? micDevsCount >= 0 : micDevsCount >= 1));
       const fakeStreamsDisabledOk = __expected.fakeMediaStreams !== true;
       const cameraSpoofOk = mediaNative
-        && camDevsCount >= 1
-        && micDevsCount >= 1
+        && camCountOk
+        && micCountOk
         && !unpermittedMediaLabelLeak
         && camPermState !== 'granted'
         && micPermState !== 'granted'
@@ -1009,7 +1575,9 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           ? '未授权状态下泄漏了真实媒体设备标签'
           : (__expected.fakeMediaStreams === true
             ? '配置异常: fakeMediaStreams 不应为 true'
-            : ('fakeStreams=OFF · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || 'Integrated Camera') + ' · perm=' + camPermState))
+            : (!mediaNative
+              ? 'MediaDevices 原型方法被非预期 JS 包装篡改'
+              : ('fakeStreams=OFF · cam=' + camDevsCount + ' mic=' + micDevsCount + ' · ' + (__expected.webcamLabel || (camDevsCount === 0 ? '无内置摄像头' : 'Integrated Camera')) + (__expected.cameraInjected ? ' (虚拟源已挂载)' : '') + ' · perm=' + camPermState)))
       );
 
       // 16. Peripheral & Privacy Hardening (Firefox 159 Stock WebIDL + Audio outputLatency State Coherence)
@@ -1017,12 +1585,17 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       let actualOutputLatency = null;
       let audioState = 'unknown';
       let suspendedLatencyLeak = false;
+      let audioMaxChannels = null;
+      let audioChannelCount = null;
       try {
-        // Firefox 159 stock desktop does NOT expose Chromium-only Battery/WebXR/WebSerial,
+        // Firefox 159 stock desktop does NOT expose Chromium-only Battery/WebXR/USB/Bluetooth/HID,
         // while Gamepad & WebMIDI are part of stock Firefox 159 WebIDL and must NOT be forcibly hidden.
         if ('getBattery' in navigator) exposedNonFirefoxPeripherals.push('Battery');
         if ('xr' in navigator) exposedNonFirefoxPeripherals.push('WebXR');
-        if ('serial' in navigator) exposedNonFirefoxPeripherals.push('WebSerial');
+        if ('usb' in navigator) exposedNonFirefoxPeripherals.push('WebUSB');
+        if ('bluetooth' in navigator) exposedNonFirefoxPeripherals.push('WebBluetooth');
+        if ('hid' in navigator) exposedNonFirefoxPeripherals.push('WebHID');
+        if (('serial' in navigator) && forbidSerial) exposedNonFirefoxPeripherals.push('WebSerial');
         const AC = window.AudioContext || window.webkitAudioContext;
         if (AC) {
           const ac = new AC();
@@ -1030,6 +1603,14 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           if (typeof ac.outputLatency === 'number') actualOutputLatency = Number(ac.outputLatency.toFixed(3));
           if (audioState === 'suspended' && typeof ac.outputLatency === 'number' && ac.outputLatency !== 0) {
             suspendedLatencyLeak = true;
+          }
+          if (ac.destination && typeof ac.destination === 'object') {
+            if (typeof ac.destination.maxChannelCount === 'number' && Number.isFinite(ac.destination.maxChannelCount)) {
+              audioMaxChannels = Number(ac.destination.maxChannelCount);
+            }
+            if (typeof ac.destination.channelCount === 'number' && Number.isFinite(ac.destination.channelCount)) {
+              audioChannelCount = Number(ac.destination.channelCount);
+            }
           }
           ac.close?.().catch(() => {});
         }
@@ -1049,6 +1630,385 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
             : ('Battery/XR/Serial 关闭 · Firefox 159 原生 WebIDL · audio=' + audioState + ' latency=' + (actualOutputLatency !== null ? (actualOutputLatency + 's') : '—')))
       );
 
+      // 17. Hardware SKU & Cross-Dimensional Hardware Coherence (CPU/GPU/OS/WebGL Limits/WebGPU/Display/Audio/Storage)
+      const hwIssues = [];
+      if (Array.isArray(__expected.skuConfigIssues) && __expected.skuConfigIssues.length > 0) {
+        for (const msg of __expected.skuConfigIssues) hwIssues.push(String(msg));
+      }
+      const hwOs = __expected.os || 'macos';
+      const liveRenderer = String(glRenderer || '');
+      const liveVendor = String(glVendor || '');
+      const hasLiveGl = liveRenderer !== '' && liveRenderer !== 'unavailable';
+      const isGeckoSanitizedGl = /,\\s*or\\s+similar$/i.test(liveRenderer);
+      const isLiveAppleM = hasLiveGl && (/^Apple\\s+M\\d/i.test(liveRenderer) || liveRenderer.includes('Apple M'));
+      const appleSiliconCores = [8, 10, 11, 12, 14, 16, 20, 24, 28, 32];
+      const intelMacIgpCores = [2, 4, 6, 8, 12, 16];
+      const intelMacDgpuCores = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 24, 28, 32, 36, 48, 56];
+      const intelOnlyCores = [10, 14, 18, 22, 28];
+      const appleNotchPanels = ['1024x665', '1280x832', '1470x956', '1710x1112', '1280x828', '1440x932', '1710x1107', '1147x745', '1352x878', '1512x982', '1800x1169', '1312x848', '1496x967', '1728x1117', '2056x1329', '2240x1260'];
+      const livePanelKey = screen.width + 'x' + screen.height;
+
+      // 17A. Live CPU Cores × GPU × OS × Architecture × SKU Lockstep
+      if (!Number.isInteger(actualCores) || actualCores < 1) {
+        hwIssues.push('CPU 核心数异常: hardwareConcurrency=' + actualCores);
+      } else {
+        if (Array.isArray(__expected.skuAllowedCores) && __expected.skuAllowedCores.length > 0 && !__expected.skuAllowedCores.includes(actualCores)) {
+          hwIssues.push('SKU 核心数不自洽: 实测 ' + actualCores + ' 核不在 ' + (__expected.skuMatched || 'SKU') + ' 合法档位 [' + __expected.skuAllowedCores.join(', ') + ']');
+        }
+        if (isLiveAppleM) {
+          if (hwOs !== 'macos') {
+            hwIssues.push('跨系统 GPU 矛盾: ' + hwOs + ' 不可能搭载 ' + liveRenderer);
+          }
+          if (!appleSiliconCores.includes(actualCores)) {
+            hwIssues.push('Apple Silicon 核心数不自洽: ' + liveRenderer + ' 实测 ' + actualCores + ' 核');
+          }
+        } else if (hwOs === 'macos' && hasLiveGl) {
+          const allowedMacCores = liveRenderer.includes('Intel') ? intelMacIgpCores : intelMacDgpuCores;
+          if (!allowedMacCores.includes(actualCores)) {
+            hwIssues.push('Intel Mac 核心数不自洽: ' + liveRenderer + ' 实测 ' + actualCores + ' 核');
+          }
+          if (appleNotchPanels.includes(livePanelKey)) {
+            hwIssues.push('Intel Mac 面板矛盾: ' + liveRenderer + ' 不能匹配 Apple Silicon 刘海屏 ' + livePanelKey);
+          }
+        } else if ((hwOs === 'windows' || hwOs === 'linux') && hasLiveGl) {
+          const isAmdApu = /Radeon HD 3200 Graphics|AMD Radeon\\(TM\\) Graphics|Radeon\\(TM\\) Graphics|Radeon(?:\\(TM\\))? Vega|Radeon (?:680M|780M|890M)|AMD APU/i.test(liveRenderer);
+          const isIntelIgpu = /Intel\\(R\\)\\s+(?:HD|UHD)\\s+Graphics|Intel\\(R\\)\\s+Iris/i.test(liveRenderer);
+          const cpuMaker = String(__expected.cpuManufacturer || '').toLowerCase()
+            || (/\\b(?:amd|ryzen|threadripper)\\b/i.test(String(__expected.cpuModel || '')) ? 'amd'
+              : (/\\bintel\\b/i.test(String(__expected.cpuModel || '')) ? 'intel' : ''));
+          if (intelOnlyCores.includes(actualCores) && (isAmdApu || cpuMaker === 'amd')) {
+            hwIssues.push('x86 核心数与 AMD 平台矛盾: Intel 专属混合核心数 ' + actualCores + ' 核不能搭配 AMD 核显/CPU');
+          }
+          if (cpuMaker === 'amd' && isIntelIgpu) {
+            hwIssues.push('CPU/核显品牌冲突: AMD CPU 不能搭配 Intel 核显 ' + liveRenderer);
+          }
+          if (cpuMaker === 'intel' && isAmdApu) {
+            hwIssues.push('CPU/核显品牌冲突: Intel CPU 不能搭配 AMD 核显 ' + liveRenderer);
+          }
+        }
+      }
+      if (ua.includes('x86_64') && (/armv|aarch64/i.test(actualPlatform) || /armv|aarch64/i.test(actualOscpu))) {
+        hwIssues.push('架构矛盾: UA 声明 x86_64 但 platform/oscpu 为 ARM');
+      }
+
+      // 17B. Live WebGL Driver / ANGLE / Shader Model & Hardware Parameter Limits (Rules G & H)
+      if (hasLiveGl) {
+        if (hwOs === 'windows') {
+          const angleRen = liveRenderer.match(/^ANGLE\\s*\\(\\s*([^,]+)\\s*,\\s*([^,]+)(?:,\\s*([^)]+))?\\)/i);
+          const angleVen = liveVendor.match(/^Google Inc\\.\\s*\\(\\s*([^)]+)\\s*\\)$/i);
+          if (angleRen && angleVen && angleRen[1].trim().toLowerCase() !== angleVen[1].trim().toLowerCase()) {
+            hwIssues.push('ANGLE 厂商不自洽: vendor=' + angleVen[1].trim() + ' ≠ renderer=' + angleRen[1].trim());
+          }
+          if (angleRen) {
+            const iv = angleRen[1].trim().toLowerCase();
+            const gd = angleRen[2].trim();
+            if ((iv === 'intel' && /(?:NVIDIA|GeForce|Radeon|AMD)/i.test(gd))
+              || (iv === 'nvidia' && /(?:Intel\\(R\\)|Radeon|AMD)/i.test(gd))
+              || (iv === 'amd' && /(?:NVIDIA|GeForce|Intel\\(R\\))/i.test(gd))) {
+              hwIssues.push('ANGLE 内部厂商与 GPU 描述冲突: ' + iv + ' vs ' + gd);
+            }
+          }
+          if (/Direct3D11/i.test(liveRenderer) && /vs_3_0|ps_3_0/i.test(liveRenderer)) {
+            hwIssues.push('D3D11 渲染器携带旧版 D3D9 着色器模型 (vs_3_0/ps_3_0)');
+          }
+          if (/Direct3D9/i.test(liveRenderer) && /vs_5_0|ps_5_0/i.test(liveRenderer)) {
+            hwIssues.push('D3D9 渲染器携带 D3D11 着色器模型 (vs_5_0/ps_5_0)');
+          }
+          if (/\\b(?:Mesa|radeonsi|llvmpipe|softpipe)\\b/i.test(liveRenderer)) {
+            hwIssues.push('Windows 环境出现 Linux Mesa/软渲染器: ' + liveRenderer);
+          }
+        } else {
+          if (/Direct3D(?:11|9)|D3D11|D3D9|vs_5_0|ps_5_0/i.test(liveRenderer)) {
+            hwIssues.push('非 Windows 环境出现 Direct3D ANGLE 渲染器: ' + liveRenderer);
+          }
+          if (hwOs === 'macos' && /\\b(?:Mesa|radeonsi|llvmpipe|softpipe)\\b/i.test(liveRenderer)) {
+            hwIssues.push('macOS 环境出现 Linux Mesa/软渲染器: ' + liveRenderer);
+          }
+        }
+
+        const isSanitizedLinuxIgpu = hwOs === 'linux' && isGeckoSanitizedGl && /(?:Intel\\(R\\)\\s+HD\\s+Graphics|Radeon\\s+HD\\s+3200)/i.test(liveRenderer);
+        if (Array.isArray(glMaxVp) && glMaxVp.length === 2) {
+          const [vpW, vpH] = glMaxVp;
+          const validAppleVp = isLiveAppleM && ((vpW === 16384 && vpH === 16384) || (isGeckoSanitizedGl && vpW === 16384 && vpH === 8192));
+          const validLinVp = isSanitizedLinuxIgpu && Number.isFinite(vpW) && Number.isFinite(vpH) && vpW >= 8192 && vpH >= 8192 && vpW === vpH;
+          if (!Number.isFinite(vpW) || !Number.isFinite(vpH)
+            || (isLiveAppleM && !validAppleVp)
+            || (!isLiveAppleM && !validLinVp && (vpW < 16384 || vpH < 16384 || vpW !== vpH))) {
+            hwIssues.push('WebGL MAX_VIEWPORT_DIMS=[' + vpW + ',' + vpH + '] 与桌面 GPU 硬件规格不符');
+          }
+        }
+        if (glMaxTex !== null) {
+          const minTex = isSanitizedLinuxIgpu ? 4096 : 8192;
+          if (isLiveAppleM ? (glMaxTex !== 8192 && glMaxTex !== 16384) : glMaxTex < minTex) {
+            hwIssues.push('WebGL MAX_TEXTURE_SIZE=' + glMaxTex + ' 低于硬件规格');
+          }
+        }
+        if (glMaxCube !== null) {
+          const minCube = (isGeckoSanitizedGl && (isLiveAppleM || isSanitizedLinuxIgpu)) ? 4096 : 8192;
+          if (glMaxCube < minCube) {
+            hwIssues.push('WebGL MAX_CUBE_MAP_TEXTURE_SIZE=' + glMaxCube + ' 低于硬件规格');
+          }
+        }
+        if (glMaxRb !== null) {
+          const minRb = isSanitizedLinuxIgpu ? 4096 : ((isGeckoSanitizedGl || hwOs === 'macos') ? 8192 : 16384);
+          if (glMaxRb < minRb) {
+            hwIssues.push('WebGL MAX_RENDERBUFFER_SIZE=' + glMaxRb + ' 低于硬件规格');
+          }
+        }
+        if (Array.isArray(glAliasedLine) && glAliasedLine.length === 2 && (hwOs === 'windows' || hwOs === 'macos')) {
+          if (glAliasedLine[0] !== 1 || glAliasedLine[1] !== 1) {
+            hwIssues.push('WebGL ALIASED_LINE_WIDTH_RANGE=[' + glAliasedLine[0] + ',' + glAliasedLine[1] + '] 违反 ' + (hwOs === 'windows' ? 'ANGLE D3D11' : 'Metal') + ' 规范 [1,1]');
+          }
+        }
+        if (/SwiftShader|llvmpipe|softpipe|Microsoft Basic Render Driver|Mesa OffScreen/i.test(liveRenderer)) {
+          hwIssues.push('检测到软件光栅渲染器: ' + liveRenderer);
+        }
+        if (glMaxVertAttribs !== null && glMaxVertAttribs < 16) {
+          hwIssues.push('WebGL MAX_VERTEX_ATTRIBS=' + glMaxVertAttribs + ' 低于桌面 GPU 规格 (>=16)');
+        }
+        if (glMaxCombTex !== null && glMaxCombTex < 16) {
+          hwIssues.push('WebGL MAX_COMBINED_TEXTURE_IMAGE_UNITS=' + glMaxCombTex + ' 低于桌面 GPU 规格 (>=16)');
+        }
+        if (glMaxVarying !== null && glMaxVarying < 15) {
+          hwIssues.push('WebGL MAX_VARYING_VECTORS=' + glMaxVarying + ' 低于桌面 GPU 规格 (>=15)');
+        }
+        if (glHighFloatPrec !== null && glHighFloatPrec < 23) {
+          hwIssues.push('WebGL FRAGMENT HIGH_FLOAT 精度=' + glHighFloatPrec + 'bit (桌面 GPU 应为 23bit)');
+        }
+        if (iframeGlRenderer && iframeGlRenderer !== liveRenderer) {
+          hwIssues.push('iframe WebGL 渲染器 (' + iframeGlRenderer + ') 与主窗口 (' + liveRenderer + ') 不一致');
+        }
+        if (__expected.pciDeviceId) {
+          const livePciM = liveRenderer.match(/\\(\\s*0x0*([0-9a-fA-F]{4})\\s*\\)/);
+          const expPci = String(__expected.pciDeviceId).replace(/^0x0+([0-9a-f]{4})$/i, '0x$1').toLowerCase();
+          if (livePciM && ('0x' + livePciM[1].toLowerCase()) !== expPci) {
+            hwIssues.push('实时 WebGL PCI Device ID (0x' + livePciM[1].toLowerCase() + ') 与配置 ' + expPci + ' 不一致');
+          }
+        }
+      }
+
+      // 17C. Live WebGPU AdapterInfo & GPUSupportedLimits Lockstep (Rule O & Rule H)
+      if (liveWebgpuInfo && hasLiveGl) {
+        const wVendor = String(liveWebgpuInfo.vendor || '').trim().toLowerCase();
+        const wArch = String(liveWebgpuInfo.architecture || '').trim().toLowerCase();
+        if (/AMD|Radeon/i.test(liveRenderer)) {
+          if (wVendor && wVendor !== 'amd') hwIssues.push('WebGPU vendor=' + wVendor + ' 与 AMD WebGL 渲染器冲突');
+          if (/^gen-\\d|^xe2?-|^common-\\d|^metal-\\d|ada-lovelace|ampere|turing|adreno/i.test(wArch)) hwIssues.push('WebGPU arch=' + wArch + ' 与 AMD GPU 冲突');
+        } else if (/NVIDIA|GeForce|Quadro|RTX|GTX/i.test(liveRenderer)) {
+          if (wVendor && wVendor !== 'nvidia') hwIssues.push('WebGPU vendor=' + wVendor + ' 与 NVIDIA WebGL 渲染器冲突');
+          if (/^gen-\\d|^xe2?-|^common-\\d|^metal-\\d|rdna|gcn|adreno/i.test(wArch)) hwIssues.push('WebGPU arch=' + wArch + ' 与 NVIDIA GPU 冲突');
+        } else if (isLiveAppleM) {
+          if (wVendor && wVendor !== 'apple') hwIssues.push('WebGPU vendor=' + wVendor + ' 与 Apple Silicon WebGL 渲染器冲突');
+          if (/^gen-\\d|^xe2?-|rdna|gcn|ada-lovelace|ampere|turing|adreno/i.test(wArch)) hwIssues.push('WebGPU arch=' + wArch + ' 与 Apple Silicon 冲突');
+        } else if (/Qualcomm|Adreno/i.test(liveRenderer)) {
+          if (wVendor && wVendor !== 'qualcomm') hwIssues.push('WebGPU vendor=' + wVendor + ' 与 Qualcomm Adreno 冲突');
+        } else if (/Intel/i.test(liveRenderer)) {
+          if (wVendor && wVendor !== 'intel') hwIssues.push('WebGPU vendor=' + wVendor + ' 与 Intel WebGL 渲染器冲突');
+          if (/^common-\\d|^metal-\\d|rdna|gcn|ada-lovelace|ampere|turing|adreno/i.test(wArch)) hwIssues.push('WebGPU arch=' + wArch + ' 与 Intel GPU 冲突');
+          if (!isGeckoSanitizedGl && /Iris(?:\\(TM\\))?\\s+(?:Pro|Graphics\\s+(?:540|550|6100)|Plus\\s+Graphics(?:\\s+6[45]\\d)?)|(?:HD|UHD)\\s+Graphics\\s+(?:5\\d\\d|6\\d\\d)|Iris\\s+OpenGL\\s+Engine/i.test(liveRenderer) && wArch === 'gen-12lp') {
+            hwIssues.push('WebGPU arch=gen-12lp 与旧款 Gen8/Gen9 Intel GPU 冲突');
+          }
+        }
+      }
+      if (liveWebgpuLimits && hasLiveGl) {
+        let expWg = null;
+        if (isLiveAppleM) {
+          expWg = __expected.skuAppleTier === 'base'
+            ? { bufs: [2147483644, 2147483648], tex2d: [16384, 32767], wgX: 1024 }
+            : { bufs: [2147483644, 2147483648, 4294967296], tex2d: [16384, 32767], wgX: 1024 };
+        } else if (/(?:HD|UHD)\\s+Graphics(?:\\s+(?:4\\d\\d|5\\d\\d|6\\d\\d|7[37]0))?\\b|Iris(?:\\(TM\\))?\\s+(?:Pro|Plus|Graphics\\s+(?:540|550|6100)|OpenGL)/i.test(liveRenderer)) {
+          expWg = { bufs: [1073741824], wgX: 512 };
+        } else if (/RTX\\s*(?:4090|4080|3500\\s*Ada|4000\\s*Ada|5000\\s*Ada)|RTX\\s*(?:4070|3090|3080)(?!.*\\b(?:Laptop|Mobile|Max-Q)\\b)|RTX\\s*4060\\s*Ti(?!.*\\b(?:Laptop|Mobile|Max-Q)\\b)|Radeon\\s+RX\\s+(?:7900|7800|7700|7600|6950|6900|6800|6750|6700)(?!\\s*[MS]\\b)(?!.*\\b(?:Laptop|Mobile)\\b)|Arc\\(TM\\)\\s+A[57]\\d0/i.test(liveRenderer)) {
+          expWg = { bufs: [4294967296], wgX: 1024 };
+        }
+        if (expWg) {
+          if (liveWebgpuLimits.maxBufferSize !== null && !expWg.bufs.includes(liveWebgpuLimits.maxBufferSize)) {
+            hwIssues.push('WebGPU maxBufferSize=' + liveWebgpuLimits.maxBufferSize + ' 与 GPU 规格不符');
+          }
+          if (expWg.tex2d && liveWebgpuLimits.maxTextureDimension2D !== null && !expWg.tex2d.includes(liveWebgpuLimits.maxTextureDimension2D)) {
+            hwIssues.push('WebGPU maxTextureDimension2D=' + liveWebgpuLimits.maxTextureDimension2D + ' 与 GPU 规格不符');
+          }
+          if (liveWebgpuLimits.maxComputeWorkgroupSizeX !== null && liveWebgpuLimits.maxComputeWorkgroupSizeX !== expWg.wgX) {
+            hwIssues.push('WebGPU maxComputeWorkgroupSizeX=' + liveWebgpuLimits.maxComputeWorkgroupSizeX + ' 与 GPU 规格不符 (期望 ' + expWg.wgX + ')');
+          }
+        }
+      }
+
+      // 17D. Live Panel / DPR / Display Gamut / Pointer & Touch / Audio Channels / DeviceMemory / Storage Quota
+      if (screen.width === 1024 && screen.height === 1366) {
+        hwIssues.push('桌面端出现异常竖屏平板分辨率 1024x1366');
+      }
+      if (!__expected.cloudDisplayClamp && Array.isArray(__expected.skuForbiddenPanels) && __expected.skuForbiddenPanels.includes(livePanelKey)) {
+        hwIssues.push('屏幕面板与机型不自洽: ' + (__expected.skuMatched || 'SKU') + ' 不存在 ' + livePanelKey + ' 面板');
+      }
+      if (!__expected.cloudDisplayClamp && __expected.skuAspectRatio3by2 && screen.height > 0 && Math.abs((screen.width / screen.height) - 1.5) > 0.03) {
+        hwIssues.push('3:2 屏幕比例不自洽: 实测 ' + livePanelKey);
+      }
+      if (__expected.skuRequiresTouch && maxTouch <= 0) {
+        hwIssues.push('触控硬件不自洽: ' + (__expected.skuMatched || '2-in-1') + ' 需要 maxTouchPoints > 0');
+      }
+      const plausibleDprs = hwOs === 'macos' ? [1, 2] : (hwOs === 'windows' ? [1, 1.25, 1.5, 1.75, 2, 2.5, 3] : [1, 1.25, 1.5, 1.75, 2]);
+      if (!plausibleDprs.some((d) => Math.abs(Number(dpr) - d) < 0.01)) {
+        hwIssues.push('DPR=' + dpr + ' 不在 ' + hwOs + ' 合法缩放档位 [' + plausibleDprs.join(', ') + ']');
+      }
+      try {
+        const srgbOk = window.matchMedia('(color-gamut: srgb)').matches;
+        if (srgbOk === false) hwIssues.push('桌面显示器 (color-gamut: srgb) 返回 false');
+        const mmDiscriminates = window.matchMedia('(color-gamut: rec2020)').matches === false;
+        if (hwOs === 'macos' && mmDiscriminates) {
+          if (window.matchMedia('(color-gamut: p3)').matches === true) {
+            hwIssues.push('macOS Gecko (color-gamut: p3) 返回 true (原版 Firefox 应为 false)');
+          }
+          if (window.matchMedia('(dynamic-range: high)').matches === true) {
+            hwIssues.push('macOS Gecko (dynamic-range: high) 返回 true (原版 Firefox 应为 false)');
+          }
+        }
+        if (maxTouch === 0) {
+          if (window.matchMedia('(hover: hover)').matches === false) {
+            hwIssues.push('桌面无触控设备 (hover: hover) 返回 false');
+          }
+          if (window.matchMedia('(pointer: coarse)').matches === true && window.matchMedia('(pointer: fine)').matches === false) {
+            hwIssues.push('maxTouchPoints=0 但仅匹配 (pointer: coarse)');
+          }
+        }
+      } catch {}
+      if (audioMaxChannels !== null) {
+        if (audioMaxChannels < 2 || audioMaxChannels > 64) {
+          hwIssues.push('音频通道数异常: maxChannelCount=' + audioMaxChannels + ' (应为 2..64)');
+        } else if (audioChannelCount !== null && audioChannelCount > audioMaxChannels) {
+          hwIssues.push('音频通道矛盾: channelCount=' + audioChannelCount + ' > maxChannelCount=' + audioMaxChannels);
+        }
+      }
+      if ('deviceMemory' in navigator) {
+        const dm = Number(navigator.deviceMemory);
+        if (!('userAgentData' in navigator)) {
+          hwIssues.push('Gecko 环境暴露 Chromium 专属 navigator.deviceMemory=' + dm);
+        } else if (![0.25, 0.5, 1, 2, 4, 8].includes(dm)) {
+          hwIssues.push('navigator.deviceMemory=' + dm + 'GB 违反 W3C 2的幂规范');
+        }
+      }
+      try {
+        if (navigator.storage && typeof navigator.storage.estimate === 'function') {
+          const est = await Promise.race([
+            navigator.storage.estimate().catch(() => null),
+            new Promise((r) => setTimeout(() => r(null), 400))
+          ]);
+          if (est && typeof est === 'object' && typeof est.quota === 'number' && Number.isFinite(est.quota)) {
+            if (est.quota <= 0) {
+              hwIssues.push('StorageManager quota 异常: ' + est.quota);
+            } else if (typeof est.usage === 'number' && Number.isFinite(est.usage) && est.usage > est.quota) {
+              hwIssues.push('StorageManager usage 超过 quota');
+            } else if (typeof __expected.storageGb === 'number' && __expected.storageGb > 0 && est.quota > (__expected.storageGb * 1073741824)) {
+              hwIssues.push('StorageManager quota (' + (est.quota / 1073741824).toFixed(1) + 'GiB) 超过物理磁盘 ' + __expected.storageGb + 'GB');
+            }
+          }
+        }
+      } catch {}
+
+      const hwSkuLabel = __expected.skuMatched || __expected.deviceModel || (hwOs + ' SKU');
+      const hwGlSummary = glMaxTex !== null
+        ? ('tex=' + glMaxTex + (glMaxVp ? (' vp=' + glMaxVp[0] + '×' + glMaxVp[1]) : ''))
+        : (hasLiveGl ? 'GL=ok' : 'GL=—');
+      const hwWgpuSummary = liveWebgpuInfo
+        ? ((liveWebgpuInfo.vendor || 'ok') + (liveWebgpuInfo.architecture ? ('/' + liveWebgpuInfo.architecture) : ''))
+        : 'off';
+      pushCheck(
+        '17. 硬件 SKU 与跨维硬件自洽',
+        hwIssues.length === 0,
+        hwIssues.length === 0
+          ? (hwSkuLabel + ' · ' + actualCores + '核 · ' + livePanelKey + '@' + dpr + 'x · ' + hwGlSummary + ' · WebGPU=' + hwWgpuSummary + ' · 全维自洽')
+          : hwIssues.slice(0, 3).join('；')
+      );
+
+      // 18. Gecko API Surface, High-Precision Timer, Stack Hygiene, 4-Way Intl/Date & OS Scrollbar Coherence
+      const envIssues = [];
+      const chromiumLeakApis = [];
+      for (const api of ['deviceMemory', 'getBattery', 'bluetooth', 'usb', 'hid', 'userAgentData', 'webkitTemporaryStorage', 'webkitPersistentStorage', 'xr', 'managed']) {
+        if (api in navigator) chromiumLeakApis.push('navigator.' + api);
+      }
+      if (('serial' in navigator) && forbidSerial) chromiumLeakApis.push('navigator.serial');
+      if ('openDatabase' in window) chromiumLeakApis.push('window.openDatabase');
+      if ('webkitRequestFileSystem' in window) chromiumLeakApis.push('window.webkitRequestFileSystem');
+      if (typeof window.chrome !== 'undefined') chromiumLeakApis.push('window.chrome');
+      if (chromiumLeakApis.length > 0) {
+        envIssues.push('Gecko 暴露 Chromium 专属 API: ' + chromiumLeakApis.join(', '));
+      }
+      if ('screenX' in window && typeof window.mozInnerScreenX !== 'number') {
+        envIssues.push('缺失 Firefox 原生 window.mozInnerScreenX');
+      }
+      if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
+        let prevT = performance.now();
+        let monoOk = Number.isFinite(prevT) && prevT >= 0;
+        for (let i = 0; i < 4 && monoOk; i++) {
+          const curT = performance.now();
+          if (!Number.isFinite(curT) || curT < prevT) monoOk = false;
+          prevT = curT;
+        }
+        if (!monoOk) envIssues.push('performance.now() 高精度时钟非单调或无效');
+      }
+      try {
+        const errStack = String((new Error('probe')).stack || '');
+        const isNodeVmStack = errStack.includes('evalmachine.<anonymous>') || errStack.includes('node:vm');
+        if (errStack && !isNodeVmStack && (!errStack.includes('@') || /^\\s+at\\s+/m.test(errStack))) {
+          envIssues.push('Error.stack 非 SpiderMonkey @ 格式 (疑似 V8 特征)');
+        }
+        const stackLower = errStack.toLowerCase();
+        const badMarkers = ['__puppeteer_evaluation_script__', '__playwright', 'utilityscript', 'pptr:', 'evaluateonnewdocument', 'juggler://', 'webdriver']
+          .filter((m) => stackLower.includes(m));
+        if (badMarkers.length > 0) {
+          envIssues.push('Error.stack 泄漏自动化标记: ' + badMarkers.join(', '));
+        }
+      } catch {}
+      try {
+        const intlDateFam = canonLangFam(intlResolved.locale);
+        const intlNumFam = canonLangFam((new Intl.NumberFormat()).resolvedOptions().locale);
+        const intlColFam = canonLangFam((new Intl.Collator()).resolvedOptions().locale);
+        const intlPluFam = typeof Intl.PluralRules === 'function' ? canonLangFam((new Intl.PluralRules()).resolvedOptions().locale) : '';
+        const navFam = canonLangFam(actualLang);
+        if (intlDateFam && intlNumFam && intlDateFam !== intlNumFam) {
+          envIssues.push('Intl DateTime/NumberFormat 区域分裂 (' + intlDateFam + ' vs ' + intlNumFam + ')');
+        }
+        if (intlDateFam && intlColFam && intlDateFam !== intlColFam) {
+          envIssues.push('Intl DateTime/Collator 区域分裂 (' + intlDateFam + ' vs ' + intlColFam + ')');
+        }
+        if (intlDateFam && intlPluFam && intlDateFam !== intlPluFam) {
+          envIssues.push('Intl DateTime/PluralRules 区域分裂 (' + intlDateFam + ' vs ' + intlPluFam + ')');
+        }
+        if (navFam && intlNumFam && navFam !== intlNumFam) {
+          envIssues.push('Intl.NumberFormat (' + intlNumFam + ') 与 navigator.language (' + actualLang + ') 不一致');
+        }
+        const dateStr = String(nowDate.toString() || '');
+        const gmtM = dateStr.match(/GMT([+-])(\\d{2})(\\d{2})/);
+        if (gmtM) {
+          const strOffMin = (gmtM[1] === '+' ? -1 : 1) * (Number(gmtM[2]) * 60 + Number(gmtM[3]));
+          if (strOffMin !== actualOffMin) {
+            envIssues.push('Date.toString() 偏移 (' + strOffMin + 'm) ≠ getTimezoneOffset() (' + actualOffMin + 'm)');
+          }
+        }
+      } catch {}
+      if (hwOs === 'windows' && !hasWin11MarkerFonts) {
+        try {
+          const sb = document.createElement('div');
+          sb.style.cssText = 'position:fixed;top:-9999px;left:-9999px;width:100px;height:100px;overflow:scroll;visibility:hidden;';
+          document.body.appendChild(sb);
+          const ow = sb.offsetWidth, cw = sb.clientWidth;
+          document.body.removeChild(sb);
+          if (typeof ow === 'number' && ow === 100 && typeof cw === 'number' && (ow - cw) === 0) {
+            envIssues.push('Windows 检测到 0px 悬浮滚动条 (宿主机 macOS Overlay Scrollbar 泄漏)');
+          }
+        } catch {}
+      }
+      if (navigator.pdfViewerEnabled === false || navigator.cookieEnabled === false) {
+        envIssues.push('桌面 Firefox 基础能力异常 (pdf=' + navigator.pdfViewerEnabled + ', cookie=' + navigator.cookieEnabled + ')');
+      }
+      pushCheck(
+        '18. Gecko 引擎面·时钟栈与环境自洽',
+        envIssues.length === 0,
+        envIssues.length === 0
+          ? '0 Chromium API 泄漏 · SpiderMonkey 栈/单调时钟 · 4维 Intl/Date/滚动条自洽'
+          : envIssues.slice(0, 3).join('；')
+      );
+
       const passedCount = checks.filter((c) => c.ok).length;
       const allPassed = passedCount === checks.length;
       const pill = document.getElementById('live-audit-pill');
@@ -1062,7 +2022,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       const bar = document.getElementById('audit-summary-bar');
       if (bar) {
         bar.textContent = allPassed
-          ? ('✅ 全部 ' + checks.length + ' 项浏览器运行时指纹校验通过（无原型链篡改、无跨线程/iframe 不一致、无跨系统字体泄漏）')
+          ? ('✅ 全部 ' + checks.length + ' 项浏览器运行时指纹与硬件自洽校验通过（无原型链篡改、无跨维硬件冲突、无跨线程/iframe 不一致、无跨系统字体泄漏）')
           : ('⚠️ 检测到 ' + (checks.length - passedCount) + ' 项运行时指纹风险，请检查下方标红项（切勿在降级原版 Firefox 中操作高风控账号）');
         bar.style.background = allPassed ? '#ecfdf5' : '#fef2f2';
         bar.style.borderColor = allPassed ? '#6ee7b7' : '#fca5a5';
@@ -1070,10 +2030,10 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       }
       const grid = document.getElementById('audit-checks-grid');
       if (grid) {
-        grid.innerHTML = checks.map((c) => (
-          '<div class="kv" style="border-color:' + (c.ok ? '#bbf7d0' : '#fecaca') + ';background:' + (c.ok ? '#f0fdf4' : '#fef2f2') + ';">'
+        grid.innerHTML = checks.map((c, idx) => (
+          '<div class="kv" style="' + (checks.length % 2 === 1 && idx === checks.length - 1 ? 'grid-column:1 / -1;' : '') + 'border-color:' + (c.ok ? '#bbf7d0' : '#fecaca') + ';background:' + (c.ok ? '#f0fdf4' : '#fef2f2') + ';">'
           + '<span class="k" style="width:165px;color:' + (c.ok ? '#166534' : '#991b1b') + ';font-weight:700;">' + (c.ok ? '✓ ' : '✗ ') + c.name + '</span>'
-          + '<span class="v mono" title="' + c.detail.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;') + '">' + c.detail.replace(/&/g, '&amp;').replace(/</g, '&lt;') + '</span>'
+          + '<span class="v mono" title="' + c.detail.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '">' + c.detail.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</span>'
           + '</div>'
         )).join('');
         try {
@@ -1089,7 +2049,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       }
     }
 
-    // Defer heavy 16-vector DOM/Worker/WebGL/Canvas/WebRTC probes until after first paint
+    // Defer heavy 18-vector DOM/Hardware/Engine/Worker/WebGL/Canvas/WebRTC probes until after first paint
     // so the startup dashboard renders instantaneously and never contends with tab restoration.
     const __scheduleSelfAudit = () => {
       const trigger = () => {

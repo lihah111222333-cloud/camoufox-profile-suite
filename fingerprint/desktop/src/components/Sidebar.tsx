@@ -116,6 +116,7 @@ export function Sidebar({
   view,
   onView,
   onSettings,
+  onAdminLock,
 }: {
   projects: Project[];
   active: Project | null;
@@ -132,11 +133,13 @@ export function Sidebar({
   onNewProfile: () => void;
   onSettings: () => void;
   onSupport: () => void;
+  onAdminLock?: () => void;
 }) {
   const { t, resolved } = useI18n();
   const [theme, setTheme] = useTheme();
   const isZh = resolved === "zh";
   const local = shell.mode === "local";
+  const shortVersion = shell.version ? `v${shell.version.split(" ")[0].replace(/^v/i, "")}` : "HTTP";
   const [menu, setMenu] = useState<string | null>(null);
 
   const labelFor = (v: View) =>
@@ -165,7 +168,9 @@ export function Sidebar({
             <span className="studio-brand-sub">Studio</span>
           </div>
         </div>
-        <span className="donut-brand-tag">HTTP</span>
+        <span className="donut-brand-tag mono" title={shell.version || shortVersion}>
+          {shortVersion}
+        </span>
       </div>
 
       <button className="primary newProfile" onClick={onNewProfile}>
@@ -296,16 +301,37 @@ export function Sidebar({
 
       <div className="foot studio-foot">
         {me && <div className="who ellipsis">{me.email}</div>}
-        <div className="studio-status-line" title={shell.server_url ?? "http://127.0.0.1:5274"}>
+        {shell.admin_gate_required && shell.admin_gate_unlocked && shell.admin_gate_user && (
+          <div className="who ellipsis" title={`${shell.admin_gate_user.role}: ${shell.admin_gate_user.username}`}>
+            {isZh ? "管理员：" : "Admin: "}
+            {shell.admin_gate_user.username}
+          </div>
+        )}
+        <div className="studio-status-line" title={shell.version || shell.server_url || "http://127.0.0.1:5274"}>
           <span className="studio-live-dot" aria-hidden="true" />
           <span className="muted small ellipsis">
-            {local ? (isZh ? "本地回环服务在线" : "Local HTTP Online") : shell.server_url}
+            {local
+              ? (isZh ? `本地服务在线 · ${shortVersion}` : `Local Online · ${shortVersion}`)
+              : `${shell.server_url} · ${shortVersion}`}
           </span>
         </div>
         <div className="footRow">
           <div className="muted small ellipsis mono" title={shell.machine_name}>
             {shell.machine_name}
           </div>
+          {onAdminLock && shell.admin_gate_unlocked && (
+            <button
+              className="iconBtn"
+              onClick={onAdminLock}
+              title={isZh ? "锁定并退出管理员会话" : "Lock & sign out admin"}
+              aria-label={isZh ? "锁定并退出管理员会话" : "Lock & sign out admin"}
+            >
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <rect x="4" y="11" width="16" height="10" rx="2" />
+                <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+              </svg>
+            </button>
+          )}
           <button
             className="iconBtn"
             onClick={toggleTheme}

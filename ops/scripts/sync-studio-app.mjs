@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { linkXfrpcNetd } from '../../fingerprint/desktop/scripts/link-xfrpc-netd.mjs';
 import { packageAllExtensions } from '../../fingerprint/desktop/scripts/package-extensions.mjs';
 import { ensureStateDirectory } from '../../fingerprint/src/utils/state-paths.js';
+import { installKernelCamera } from '../../camera/kernel/install.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const _oneUp = path.resolve(__dirname, '..');
@@ -23,6 +24,7 @@ const SYNC_DIRS = [
     { dir: 'src/utils', extRe: /\.js$/i }
 ];
 const SYNC_EXTRA_FILES = [
+    'desktop/package.json',
     'desktop/browser-hud.py',
     'desktop/scripts/package-extensions.mjs',
     'scripts/query-traffic-attribution.js'
@@ -156,8 +158,43 @@ const distCopiedCount = syncTreeRecursive(
     path.join(APP_SUITE_ROOT, 'desktop', 'dist'),
     'desktop/dist'
 );
-const runtimeAssetCopiedCount = netdCopiedCount + extCopiedCount;
+// 摄像头注入模块：唯一口径是 suite/shared/camera-inject（与热更新补丁、云端 tarball、app 包一致）。
+// 老版本候选路径 Resources/resources/camera/inject 只用软链指过去，避免出现两份互不可见的 sources.json。
+const cameraInjectCopiedCount = syncTreeRecursive(
+    path.join(REPO_ROOT, 'camera', 'inject'),
+    path.join(APP_SUITE_ROOT, 'shared', 'camera-inject'),
+    'shared/camera-inject'
+);
+const cameraLegacyAlias = path.join(APP_SUITE_ROOT, '..', 'camera', 'inject');
+try {
+    fs.mkdirSync(path.dirname(cameraLegacyAlias), { recursive: true });
+    const existing = fs.lstatSync(cameraLegacyAlias, { throwIfNoEntry: false });
+    if (existing && existing.isSymbolicLink()) {
+        fs.unlinkSync(cameraLegacyAlias);
+    } else if (existing && existing.isDirectory()) {
+        // 旧布局遗留的真实目录：仅当里面没有用户 sources.json 时才清掉换成软链
+        const legacyStore = path.join(cameraLegacyAlias, 'sources.json');
+        if (!fs.existsSync(legacyStore)) fs.rmSync(cameraLegacyAlias, { recursive: true, force: true });
+        else console.warn(`[sync-studio-app] keeping legacy real dir ${cameraLegacyAlias} (has user sources.json)`);
+    }
+    if (!fs.existsSync(cameraLegacyAlias)) {
+        fs.symlinkSync(path.join('..', 'suite', 'shared', 'camera-inject'), cameraLegacyAlias, 'dir');
+        console.log(`[sync-studio-app] camera/inject -> ../suite/shared/camera-inject (alias)`);
+    }
+} catch (err) {
+    console.warn(`[sync-studio-app] camera legacy alias skipped: ${err?.message || err}`);
+}
+const runtimeAssetCopiedCount = netdCopiedCount + extCopiedCount + cameraInjectCopiedCount;
 const assetCopiedCount = runtimeAssetCopiedCount + distCopiedCount;
+
+// Sync kernel-level virtual camera files (autoconfig.js, camoufox.cfg snippet, bootstrap/child.sys.mjs)
+// into Camoufox.app and all /Users/Shared/.CamoufoxStudio-*.noindex runtime copies idempotently.
+try {
+    const kernelRes = installKernelCamera({ suiteRoot: APP_SUITE_ROOT });
+    console.log(`[sync-studio-app] camera/kernel installed across ${kernelRes.targetsCount} app(s) (updated=${kernelRes.changedCount})`);
+} catch (err) {
+    console.warn(`[sync-studio-app] camera/kernel install skipped: ${err?.message || err}`);
+}
 
 // 3. Sync extensions directly into existing browser profile caches ONLY where enabled in desktop-state.json
 function syncProfileExtensions() {

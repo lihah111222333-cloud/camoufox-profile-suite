@@ -1,7 +1,7 @@
 {
   "name": "@code-root/gmail-account-creator",
-  "version": "1.0.55",
-  "mainVersion": "1.0.55",
+  "version": "1.0.72",
+  "mainVersion": "1.0.72",
   "description": "Automated Gmail signup with antidetect (GPM/Dolphin), Puppeteer, OMO Captcha & SMS APIs — proxies and human-like flows to reduce ban risk.",
   "main": "farm/src/index.js",
   "type": "module",
@@ -122,6 +122,7 @@
     "test:pool": "node ops/scripts/remote-ops.mjs test pool",
     "test:farm": "node ops/scripts/remote-ops.mjs test farm",
     "test:cloud": "node ops/scripts/remote-ops.mjs test cloud",
+    "test:camera": "node ops/scripts/remote-ops.mjs test camera",
     "test:remote-ops": "node ops/scripts/remote-ops.mjs test remote-ops",
     "test": "node ops/scripts/remote-ops.mjs test all",
     "prepack": "node scripts/check-distribution.mjs pack && node --check src/index.js && node --check bin/gmail-account-creator.js",
