@@ -25,12 +25,23 @@ export async function decodeQrFromPage(page) {
         const im = Array.from(document.querySelectorAll('img')).find((x) => (x.src || '').startsWith('data:image/png'));
         return im ? im.src.split(',')[1] : null;
     }).catch(() => null);
-    if (!b64) return '';
+    // 主路径：页面里以 data:image/png 内联的二维码
+    if (b64) {
+        try {
+            const png = PNG.sync.read(Buffer.from(b64, 'base64'));
+            const q = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
+            if (q && q.data) return q.data;
+        } catch (e) { /* 落到截图兜底 */ }
+    }
+    // SCREENSHOT_FALLBACK：新版页面二维码不一定再是 data:image/png（可能是 canvas/blob），
+    // 这时直接对整页截图再解码。实测整页截图（1360x812）能稳定解出。
     try {
-        const png = PNG.sync.read(Buffer.from(b64, 'base64'));
-        const q = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
-        return q && q.data ? q.data : '';
-    } catch (e) { return ''; }
+        const shot = await page.screenshot({ type: 'png' });
+        const png2 = PNG.sync.read(shot);
+        const q2 = jsQR(new Uint8ClampedArray(png2.data), png2.width, png2.height);
+        if (q2 && q2.data) return q2.data;
+    } catch (e) { /* 忽略 */ }
+    return '';
 }
 
 /** 反复尝试解二维码，直到拿到或超时 */
