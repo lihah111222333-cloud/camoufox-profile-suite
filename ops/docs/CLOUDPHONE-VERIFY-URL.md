@@ -51,3 +51,22 @@ grep -o '<node[^>]*>' /sdcard/g1.xml | grep -F 'Send SMS'
 - `ops/scripts/cloudphone-gate.mjs`：`openAndReadTarget(url)` —— 打开 URL、轮询 dump、点按钮、读 Messaging、解析号码与正文。
 - `ops/scripts/cloudphone-proxy.mjs`：给云手机配同出口代理（选隧道→验出口→下发 netd→设系统代理）。
 - `ops/docs/CLOUDPHONE-NETD-PROXY.md`：代理那五个坑。
+
+## 十一、关键发现：送达延迟 vs token 寿命（2026-12-11 06:49）
+
+**现象**：任务表里明明有 `delivered`，但桌面页面始终没推进，最终判失败。
+
+**归因**：
+- Google 的验证 token 实际安全窗口只有 1~2 分钟；
+- phone-edge 的 `delivered` 常常在 180~300 秒后才回执；
+- 也就是说 **短信到达时 Google 那侧的会话已经失效**，页面自然不推进。
+
+**结论**：这条链路真正的要求不是「送达」，而是「**2 分钟内送达**」。
+现有卡池里大部分设备满足不了，所以表现为「delivered 但页面不动」。
+
+**下一步该做的**：
+1. 记录每台卡的「建单 → delivered」耗时分布，筛出 <90 秒的快卡；
+2. 只用快卡，不做全池轮转；
+3. 判定仍以「页面推进」为唯一成功信号；
+4. 若某时段没有任何快卡，换时段重跑，而不是继续烧单。
+
