@@ -79,3 +79,54 @@ service_kickstart, logs, network_capture
 - **真实鼠标点击可用**：Quartz `CGEventCreateMouseEvent` + `CGEventPost`（System Events 的 click at 对 Metal 渲染表面无效）
 - **键盘输入不可用**：AppleScript `keystroke` 与 CGEvent Unicode 输入打进客机都会变成 `aaaa…`
   → 需要走 API 的 `url` 能力或剪贴板路径
+
+## 八、实测新增：两个关键端点（2026-12-11 最后一轮）
+
+### 1. 用 Safari 打开任意 URL（不需要键盘输入）
+
+```bash
+curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+  -d '{"bundle_id":"com.apple.mobilesafari","url":"https://example.com"}' \
+  http://127.0.0.1:8765/v1/apps/launch
+# -> {"result":{"frontmost_verified":false,"pid":1134}}
+```
+
+**实测截图确认：Safari 真的打开了 example.com。**
+（`frontmost_verified:false` 不代表失败，只表示当前已在前台无需再置前。）
+
+**这条解决了「键盘打不进客机」的问题 —— 验证链接可以直接推给客机。**
+
+### 2. 真实触控
+
+```bash
+curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+  -d '{"phase":"down","x":196,"y":700}' http://127.0.0.1:8765/v1/input/touch
+curl -X POST -H "Authorization: Bearer $T" -H 'content-type: application/json' \
+  -d '{"phase":"up","x":196,"y":700}'   http://127.0.0.1:8765/v1/input/touch
+```
+
+坐标是设备坐标系（`GET /v1/device/screen` 给的 393x852），不是窗口坐标。
+
+## 九、已封装的脚本
+
+`ops/scripts/vphone-gate.mjs`：
+
+```js
+import { token, health, screenInfo, openUrl, capture, tapDevice, toWindowPoint } from './vphone-gate.mjs';
+await openUrl('https://…');        // Safari 打开链接
+capture('/tmp/vphone.png');        // 截 vphone 窗口
+await tapDevice(196, 700);         // 设备坐标真实点击
+```
+
+- `token()` 自动从 vphone 进程环境变量里取，不需要手工传
+- `windowGeometry()` / `toWindowPoint()` 处理窗口位置与标题栏偏移
+
+## 十、下一步（vphone 出码闸）
+
+1. 桌面注册拿到 crossflow URL
+2. `openUrl(url)` 推到客机 Safari
+3. `capture()` + OCR 找到 "Send SMS" 按钮的设备坐标
+4. `tapDevice(x, y)` 点击
+5. 再次 `capture()` + OCR 读 `+<号码>` 与 `Send this message without editing. (xxxx)`
+6. 卡池发短信 → 桌面页面推进
+
