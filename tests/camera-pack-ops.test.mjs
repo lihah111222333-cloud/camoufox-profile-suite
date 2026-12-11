@@ -229,3 +229,99 @@ finally:
     assert.ok(out.badEdgeShift > 2.0, `expected badEdgeShift > 2.0, got ${out.badEdgeShift}`);
     assert.ok(out.badReasons.length >= 2, `expected >= 2 gate failure reasons, got ${JSON.stringify(out.badReasons)}`);
 });
+
+test('inter-frame background flicker gate rejects shimmering wall (bgMax>2 / bgMean>0.3) and accepts static bg + 64-frame actions', () => {
+    const out = runPythonJson(`${HELPER_IMG_WRITER}
+from camera.live import diffusion_metrics
+
+tmp = tempfile.mkdtemp(prefix="pack-ops-interframe-")
+try:
+    # 1. Shimmering wall pack (adjacent frames differ by 14 in background)
+    shimmer_dir = os.path.join(tmp, "shimmer")
+    populate_pack(shimmer_dir, idle_n=16, action_n=32, drift=False)
+    for i in range(16):
+        f = make_frame(bg_val=140 + (14 if i % 2 == 1 else 0))
+        save_jpg(os.path.join(shimmer_dir, "idle", f"frame_{i:05d}.jpg"), f)
+    g_shimmer = pack_ops.evaluate_generation_gates(shimmer_dir)
+
+    # 2. Clean 64-frame interpolated pack with locked static background
+    clean64_dir = os.path.join(tmp, "clean64")
+    populate_pack(clean64_dir, idle_n=16, action_n=64, drift=False)
+    ok64, val64 = pack_ops.validate_gestures_dir(clean64_dir, min_action=64)
+    g_clean64 = pack_ops.evaluate_generation_gates(clean64_dir)
+
+    # 3. Direct compute_interframe_metrics check on synthetic frames
+    f_static = [make_frame(bg_val=160) for _ in range(6)]
+    f_flicker = [make_frame(bg_val=160 + (12 if i % 2 == 1 else 0)) for i in range(6)]
+    m_static = diffusion_metrics.compute_interframe_metrics(f_static)
+    m_flicker = diffusion_metrics.compute_interframe_metrics(f_flicker)
+
+    print(json.dumps({
+        "shimmerPassed": g_shimmer["passed"],
+        "shimmerIfBgMax": g_shimmer["interFrameBgMax"],
+        "shimmerIfBgMean": g_shimmer["interFrameBgMean"],
+        "ok64": ok64,
+        "turnCount64": val64["counts"]["turn"],
+        "clean64Passed": g_clean64["passed"],
+        "clean64IfBgMax": g_clean64["interFrameBgMax"],
+        "clean64IfBgMean": g_clean64["interFrameBgMean"],
+        "staticPassed": m_static["passed"],
+        "staticBgMax": m_static["interFrameBgMax"],
+        "flickerPassed": m_flicker["passed"],
+        "flickerBgMax": m_flicker["interFrameBgMax"]
+    }))
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+`);
+    assert.equal(out.shimmerPassed, false, 'shimmering wall must fail evaluate_generation_gates');
+    assert.ok(out.shimmerIfBgMax > 2.0, `expected shimmerIfBgMax > 2.0, got ${out.shimmerIfBgMax}`);
+    assert.ok(out.shimmerIfBgMean > 0.3, `expected shimmerIfBgMean > 0.3, got ${out.shimmerIfBgMean}`);
+    assert.equal(out.ok64, true, 'validate_gestures_dir must accept 64-frame actions');
+    assert.equal(out.turnCount64, 64);
+    assert.equal(out.clean64Passed, true, 'locked static background 64-frame pack must pass');
+    assert.ok(out.clean64IfBgMax <= 2.0, `expected clean64IfBgMax <= 2.0, got ${out.clean64IfBgMax}`);
+    assert.ok(out.clean64IfBgMean <= 0.3, `expected clean64IfBgMean <= 0.3, got ${out.clean64IfBgMean}`);
+    assert.equal(out.staticPassed, true);
+    assert.equal(out.staticBgMax, 0);
+    assert.equal(out.flickerPassed, false);
+    assert.ok(out.flickerBgMax >= 10);
+});
+
+test('record_actions quality gate detects low-cosine pair and idle jump, passes smooth segment', () => {
+    const out = runPythonJson(`${HELPER_IMG_WRITER}
+from camera.live import diffusion_metrics
+
+# Build synthetic deterministic normalized embeddings to test cosine continuity without requiring GPU
+e_base = np.zeros(512, dtype=np.float32); e_base[0] = 1.0
+e_close = np.zeros(512, dtype=np.float32); e_close[0] = 0.99; e_close[1] = np.sqrt(1.0 - 0.99**2)
+e_jump = np.zeros(512, dtype=np.float32); e_jump[0] = 0.85; e_jump[1] = np.sqrt(1.0 - 0.85**2)
+
+frames_dummy = [make_frame(bg_val=150) for _ in range(5)]
+seq_bad = [e_base, e_close, e_base, e_jump, e_jump]  # jump at pair 2->3 (cos=0.85 < 0.95)
+idx_bad = iter(seq_bad)
+res_bad = diffusion_metrics.compute_segment_embedding_continuity(
+    frames_dummy, min_adj_cos=0.95, embedder=lambda _f: next(idx_bad)
+)
+
+seq_good = [e_base, e_close, e_base, e_close, e_base]  # all >= 0.99
+idx_good = iter(seq_good)
+res_good = diffusion_metrics.compute_segment_embedding_continuity(
+    frames_dummy, min_adj_cos=0.95, embedder=lambda _f: next(idx_good)
+)
+
+print(json.dumps({
+    "badPassed": res_bad["passed"],
+    "badMinCos": res_bad["minAdjCos"],
+    "badWorstPair": res_bad["worstPair"],
+    "badFailingPairs": res_bad["failingPairs"],
+    "goodPassed": res_good["passed"],
+    "goodMinCos": res_good["minAdjCos"]
+}))
+`);
+    assert.equal(out.badPassed, false, 'segment with cos=0.85 jump must fail quality gate');
+    assert.deepEqual(out.badWorstPair, [2, 3], 'must pinpoint exact failing pair [2, 3]');
+    assert.ok(out.badMinCos < 0.90, `expected badMinCos < 0.90, got ${out.badMinCos}`);
+    assert.equal(out.badFailingPairs.length, 1);
+    assert.equal(out.goodPassed, true, 'smooth segment with cos>=0.99 must pass quality gate');
+    assert.ok(out.goodMinCos >= 0.95);
+});

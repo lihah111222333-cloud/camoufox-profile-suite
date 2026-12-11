@@ -41,6 +41,13 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from camera.live.diffusion_metrics import (
+    ACTION_MIN_ADJ_COS,
+    IDLE_MAX_FRAME_DIFF,
+    IDLE_MIN_ADJ_COS,
+    compute_interframe_metrics,
+    compute_segment_embedding_continuity,
+)
 from camera.live.transport import JpegEncoder
 
 DEFAULT_BRIDGE_URL = "tcp://127.0.0.1:18766"
@@ -307,6 +314,84 @@ def verify_batch(batch_dir: Path, expected_w: int, expected_h: int) -> dict:
     }
 
 
+def evaluate_recording_quality_gate(
+    batch_dir: Path,
+    segments: list[str],
+    *,
+    idle_min_cos: float = IDLE_MIN_ADJ_COS,
+    idle_max_frame_diff: float = IDLE_MAX_FRAME_DIFF,
+    action_min_cos: float = ACTION_MIN_ADJ_COS,
+    embedder=None,
+    models_dir: Optional[str] = None,
+) -> dict:
+    """Evaluate adjacent-frame face embedding cosine & frame diff per segment.
+
+    - idle   : min_adj_cos >= idle_min_cos (0.95) AND max_frame_diff <= idle_max_frame_diff (1.5)
+    - action : min_adj_cos >= action_min_cos (0.97)
+    Returns per-segment details including exact failing frame pairs and redo recommendations.
+    """
+    per_seg: dict[str, dict] = {}
+    failed_segments: list[str] = []
+    for seg in segments:
+        seg_dir = batch_dir / seg
+        jpgs = sorted(seg_dir.glob("*.jpg"))
+        frames = [cv2.imread(str(fp), cv2.IMREAD_COLOR) for fp in jpgs]
+        frames = [im for im in frames if im is not None]
+        if len(frames) < 2:
+            per_seg[seg] = {"passed": False, "reason": f"insufficient frames ({len(frames)})", "failingPairs": []}
+            failed_segments.append(seg)
+            continue
+        is_idle = seg == "idle"
+        thr_cos = idle_min_cos if is_idle else action_min_cos
+        emb_res = compute_segment_embedding_continuity(
+            frames,
+            min_adj_cos=thr_cos,
+            embedder=embedder,
+            models_dir=models_dir,
+        )
+        if_res = compute_interframe_metrics(frames)
+        reasons: list[str] = []
+        if not emb_res["passed"]:
+            for fp_item in emb_res["failingPairs"]:
+                p0, p1 = fp_item["pair"]
+                reasons.append(f"frame {p0:04d}->{p1:04d}: cos={fp_item['cos']} < {thr_cos}")
+        if is_idle and if_res["interFrameFullMax"] > idle_max_frame_diff:
+            wp = if_res.get("worstFullPair")
+            reasons.append(
+                f"frame {wp[0]:04d}->{wp[1]:04d}: frameDiff={if_res['interFrameFullMax']:.2f} > {idle_max_frame_diff}"
+                if wp
+                else f"maxFrameDiff={if_res['interFrameFullMax']:.2f} > {idle_max_frame_diff}"
+            )
+        seg_pass = len(reasons) == 0
+        if not seg_pass:
+            failed_segments.append(seg)
+        per_seg[seg] = {
+            "passed": seg_pass,
+            "frames": len(frames),
+            "thresholdCos": thr_cos,
+            "thresholdMaxFrameDiff": idle_max_frame_diff if is_idle else None,
+            "minAdjCos": emb_res["minAdjCos"],
+            "p50AdjCos": emb_res["p50AdjCos"],
+            "meanAdjCos": emb_res["meanAdjCos"],
+            "worstCosPair": emb_res["worstPair"],
+            "failingCosPairs": emb_res["failingPairs"],
+            "interFrameFullMean": if_res["interFrameFullMean"],
+            "interFrameFullMax": if_res["interFrameFullMax"],
+            "worstDiffPair": if_res["worstFullPair"],
+            "reasons": reasons,
+        }
+    return {
+        "ok": len(failed_segments) == 0,
+        "thresholds": {
+            "idleMinAdjCos": idle_min_cos,
+            "idleMaxFrameDiff": idle_max_frame_diff,
+            "actionMinAdjCos": action_min_cos,
+        },
+        "failedSegments": failed_segments,
+        "segments": per_seg,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Record 9-segment guided actions from CamCapture.app TCP stream.")
     ap.add_argument("--frames-from", default=DEFAULT_BRIDGE_URL, help="CamCapture TCP endpoint (default tcp://127.0.0.1:18766)")
@@ -322,9 +407,23 @@ def main() -> int:
     ap.add_argument("--wait-enter", action="store_true", help="Wait for Enter before each segment (interactive mode)")
     ap.add_argument("--voice", action="store_true", help="Use macOS `say` to announce each segment and countdown")
     ap.add_argument("--segments", default=",".join(ALL_SEGMENTS), help="Comma-separated segments to record")
+    ap.add_argument("--redo", default=None, help="Re-record only specified segment(s) in an existing --batch (e.g. --redo idle)")
+    ap.add_argument("--check-only", action="store_true", help="Run quality gate on an existing --batch without recording")
+    ap.add_argument("--skip-quality-gate", action="store_true", help="Skip post-recording ArcFace cosine / frame-diff quality gate")
+    ap.add_argument("--idle-min-cos", type=float, default=IDLE_MIN_ADJ_COS)
+    ap.add_argument("--idle-max-diff", type=float, default=IDLE_MAX_FRAME_DIFF)
+    ap.add_argument("--action-min-cos", type=float, default=ACTION_MIN_ADJ_COS)
+    ap.add_argument("--models-dir", default="~/faceswap/models", help="Local ONNX models dir for ArcFace quality gate")
+    ap.add_argument("--auto-diffusion", action="store_true", help="After --redo passes quality gate, incrementally regenerate only those segments on GB10 and atomically swap into --pack-dir")
+    ap.add_argument("--source-face", default=None, help="Target identity image for --auto-diffusion")
+    ap.add_argument("--pack-dir", default=None, help="Live diffusion pack dir (e.g. /tmp/facecam/<profile>/packs/diffusion) for --auto-diffusion")
+    ap.add_argument("--profile", default="default", help="Profile ID for --auto-diffusion")
     args = ap.parse_args()
 
-    segments = [s.strip() for s in args.segments.split(",") if s.strip()]
+    if args.redo:
+        segments = [s.strip() for s in args.redo.split(",") if s.strip()]
+    else:
+        segments = [s.strip() for s in args.segments.split(",") if s.strip()]
     for seg in segments:
         if seg not in ALL_SEGMENTS:
             print(f"[ERROR] Unknown segment: {seg}. Allowed: {ALL_SEGMENTS}", file=sys.stderr)
@@ -333,6 +432,29 @@ def main() -> int:
     batch_name = args.batch or datetime.now().strftime("%Y%m%d-%H%M%S")
     batch_dir = Path(os.path.expanduser(args.out_root)) / batch_name
     raw_dir = batch_dir / "raw"
+    meta_path = batch_dir / "meta.json"
+    existing_meta = {}
+    if meta_path.is_file():
+        try:
+            existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            existing_meta = {}
+
+    if args.check_only:
+        gate = evaluate_recording_quality_gate(
+            batch_dir,
+            segments,
+            idle_min_cos=args.idle_min_cos,
+            idle_max_frame_diff=args.idle_max_diff,
+            action_min_cos=args.action_min_cos,
+            models_dir=args.models_dir,
+        )
+        print(json.dumps(gate, ensure_ascii=False, indent=2), flush=True)
+        for seg, info in gate["segments"].items():
+            if not info.get("passed"):
+                print(f"[QUALITY FAIL] {seg}: {'; '.join(info.get('reasons', []))} -> 请重录: --batch {batch_name} --redo {seg}", file=sys.stderr)
+        return 0 if gate["ok"] else 1
+
     batch_dir.mkdir(parents=True, exist_ok=True)
     raw_dir.mkdir(parents=True, exist_ok=True)
 
@@ -343,7 +465,7 @@ def main() -> int:
 
     session_t0_mono = time.monotonic()
     session_started_at = utc_iso()
-    meta_segments: dict[str, dict] = {}
+    meta_segments: dict[str, dict] = dict(existing_meta.get("segments") or {}) if args.redo else {}
 
     try:
         latest = stream.latest_frame()
@@ -442,11 +564,25 @@ def main() -> int:
 
     total_elapsed = round(time.monotonic() - session_t0_mono, 3)
     verification = verify_batch(batch_dir, args.width, args.height)
+    quality_gate = None
+    if not args.skip_quality_gate:
+        try:
+            quality_gate = evaluate_recording_quality_gate(
+                batch_dir,
+                segments,
+                idle_min_cos=args.idle_min_cos,
+                idle_max_frame_diff=args.idle_max_diff,
+                action_min_cos=args.action_min_cos,
+                models_dir=args.models_dir,
+            )
+        except Exception as exc:
+            quality_gate = {"ok": False, "error": str(exc), "failedSegments": segments, "segments": {}}
+
     meta = {
         "batch": batch_name,
         "batchDir": str(batch_dir),
         "bridgeUrl": args.frames_from,
-        "startedAt": session_started_at,
+        "startedAt": existing_meta.get("startedAt") if args.redo else session_started_at,
         "finishedAt": utc_iso(),
         "totalElapsedSec": total_elapsed,
         "spec": {
@@ -459,15 +595,50 @@ def main() -> int:
         },
         "segments": meta_segments,
         "verification": verification,
+        "qualityGate": quality_gate,
     }
-    meta_path = batch_dir / "meta.json"
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
     print(f"\n[record] 全部完成！总耗时 {total_elapsed:.2f}s | 校验 ok={verification['ok']} | 总帧数={verification['totalFrames']}")
     print(f"[record] meta.json: {meta_path}", flush=True)
+    if quality_gate is not None:
+        print(f"[record] 质量门禁 ok={quality_gate.get('ok')} failed={quality_gate.get('failedSegments', [])}", flush=True)
+        for seg, info in (quality_gate.get("segments") or {}).items():
+            status_tag = "PASS" if info.get("passed") else "FAIL"
+            print(
+                f"  [{status_tag}] {seg:>6}: minAdjCos={info.get('minAdjCos')} (thr={info.get('thresholdCos')}) "
+                f"maxFrameDiff={info.get('interFrameFullMax')} worstCosPair={info.get('worstCosPair')}",
+                flush=True,
+            )
+            if not info.get("passed"):
+                print(
+                    f"         ⚠ 不达标详情: {'; '.join(info.get('reasons', []))} -> 请重录: "
+                    f"python camera/live/record_actions.py --batch {batch_name} --redo {seg}",
+                    flush=True,
+                )
+
     if not verification["ok"]:
         print(f"[record] 校验失败: {verification['errors']}", file=sys.stderr)
         return 1
+    if quality_gate is not None and not quality_gate.get("ok"):
+        return 3
+
+    if args.auto_diffusion:
+        if not args.source_face or not args.pack_dir:
+            print("[ERROR] --auto-diffusion requires --source-face and --pack-dir", file=sys.stderr)
+            return 2
+        from camera.live.diffusion_swap import regenerate_segments_and_swap
+
+        print(f"[record] 触发增量 diffusion 重生成并原子替换段落: {segments}", flush=True)
+        swap_res = regenerate_segments_and_swap(
+            batch_dir,
+            args.source_face,
+            args.pack_dir,
+            segments,
+            profile=args.profile,
+            size_str=f"{args.width}x{args.height}",
+        )
+        print(json.dumps(swap_res, ensure_ascii=False, indent=2), flush=True)
     return 0
 
 

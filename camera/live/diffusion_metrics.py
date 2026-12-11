@@ -11,11 +11,28 @@ Matches the exact formulas of camera/live/eval_quality.py:
 from __future__ import annotations
 
 import math
-from typing import Any, Optional
+import os
+from pathlib import Path
+from typing import Any, Callable, Optional
 
-import cv2
+try:
+    import cv2  # type: ignore
+except ImportError:  # pragma: no cover - fallback on minimal CI hosts
+    cv2 = None  # type: ignore
+
 import numpy as np
-from scipy import stats as sp_stats
+
+try:
+    from scipy import stats as sp_stats
+except ImportError:  # pragma: no cover - fallback on minimal CI hosts
+    sp_stats = None  # type: ignore
+
+INTERFRAME_BG_MAX_LIMIT = 2.0
+INTERFRAME_BG_MEAN_LIMIT = 0.3
+SEAM_BAND_MAX_LIMIT = 3.0
+IDLE_MIN_ADJ_COS = 0.95
+IDLE_MAX_FRAME_DIFF = 1.5
+ACTION_MIN_ADJ_COS = 0.97
 
 
 def compute_face_gradient_p95(bgr: np.ndarray) -> float:
@@ -158,3 +175,246 @@ def summarize_temporal_stability(embeddings: list[Optional[np.ndarray]], target_
 def safe_mean(vals: list[Optional[float]]) -> Optional[float]:
     clean = [float(v) for v in vals if v is not None and math.isfinite(float(v))]
     return round(float(np.mean(clean)), 4) if clean else None
+
+
+def build_outer_bg_mask(h: int, w: int) -> np.ndarray:
+    """Default outer background mask: top 20% U left 15% U right 15%."""
+    mask = np.zeros((h, w), dtype=bool)
+    mask[: max(1, int(round(h * 0.20))), :] = True
+    mask[:, : max(1, int(round(w * 0.15)))] = True
+    mask[:, max(0, w - int(round(w * 0.15))) :] = True
+    return mask
+
+
+def build_face_roi_mask(h: int, w: int) -> np.ndarray:
+    """Central face ROI matching compute_face_gradient_p95 (x: 30%..70%, y: 20%..80%)."""
+    mask = np.zeros((h, w), dtype=bool)
+    y0, y1 = int(h * 0.20), min(h, int(h * 0.80))
+    x0, x1 = int(w * 0.30), min(w, int(w * 0.70))
+    mask[y0:y1, x0:x1] = True
+    return mask
+
+
+def compute_interframe_metrics(
+    frames_bgr: list[np.ndarray],
+    *,
+    bg_mask: Optional[np.ndarray] = None,
+    seam_mask: Optional[np.ndarray] = None,
+    bg_max_limit: float = INTERFRAME_BG_MAX_LIMIT,
+    bg_mean_limit: float = INTERFRAME_BG_MEAN_LIMIT,
+) -> dict[str, Any]:
+    """Measure adjacent-frame temporal flicker (background max/mean, face mean/max, full mean/max, seam).
+
+    Unlike orig-vs-generated `bg_mae`, this directly detects frame-to-frame flicker
+    (e.g. shimmering flat wall behind head/shoulders or posture jump in idle).
+    """
+    if len(frames_bgr) < 2:
+        return {
+            "frames": len(frames_bgr),
+            "pairs": 0,
+            "interFrameBgMax": 0.0,
+            "interFrameBgMean": 0.0,
+            "interFrameFaceMean": 0.0,
+            "interFrameFaceMax": 0.0,
+            "interFrameFullMean": 0.0,
+            "interFrameFullMax": 0.0,
+            "interFrameSeamMax": 0.0 if seam_mask is not None else None,
+            "interFrameSeamMean": 0.0 if seam_mask is not None else None,
+            "loopSeamFullMean": 0.0,
+            "loopSeamBgMax": 0.0,
+            "loopSeamLeqMean": True,
+            "worstFullPair": None,
+            "worstBgPair": None,
+            "passed": True,
+            "reasons": [],
+            "perPair": [],
+        }
+
+    h, w = frames_bgr[0].shape[:2]
+    bm = bg_mask.astype(bool) if bg_mask is not None else build_outer_bg_mask(h, w)
+    fm = build_face_roi_mask(h, w)
+    sm = seam_mask.astype(bool) if seam_mask is not None and np.any(seam_mask) else None
+
+    per_pair: list[dict[str, Any]] = []
+    bg_maxes: list[float] = []
+    bg_means: list[float] = []
+    face_means: list[float] = []
+    face_maxes: list[float] = []
+    full_means: list[float] = []
+    full_maxes: list[float] = []
+    seam_maxes: list[float] = []
+    seam_means: list[float] = []
+
+    worst_bg_val = -1.0
+    worst_bg_pair: list[int] | None = None
+    worst_full_val = -1.0
+    worst_full_pair: list[int] | None = None
+
+    for i in range(len(frames_bgr) - 1):
+        diff = np.abs(frames_bgr[i].astype(np.float32) - frames_bgr[i + 1].astype(np.float32))
+        b_slice = diff[bm]
+        f_slice = diff[fm]
+        b_max = float(b_slice.max()) if b_slice.size else 0.0
+        b_mean = float(b_slice.mean()) if b_slice.size else 0.0
+        f_mean = float(f_slice.mean()) if f_slice.size else 0.0
+        f_max = float(f_slice.max()) if f_slice.size else 0.0
+        full_mean = float(diff.mean())
+        full_max = float(diff.max())
+
+        bg_maxes.append(b_max)
+        bg_means.append(b_mean)
+        face_means.append(f_mean)
+        face_maxes.append(f_max)
+        full_means.append(full_mean)
+        full_maxes.append(full_max)
+
+        row: dict[str, Any] = {
+            "pair": [i, i + 1],
+            "bgMax": round(b_max, 3),
+            "bgMean": round(b_mean, 4),
+            "faceMean": round(f_mean, 3),
+            "faceMax": round(f_max, 3),
+            "fullMean": round(full_mean, 4),
+        }
+        if sm is not None:
+            s_slice = diff[sm]
+            s_max = float(s_slice.max()) if s_slice.size else 0.0
+            s_mean = float(s_slice.mean()) if s_slice.size else 0.0
+            seam_maxes.append(s_max)
+            seam_means.append(s_mean)
+            row["seamMax"] = round(s_max, 3)
+            row["seamMean"] = round(s_mean, 4)
+
+        per_pair.append(row)
+        if b_max > worst_bg_val:
+            worst_bg_val = b_max
+            worst_bg_pair = [i, i + 1]
+        if full_mean > worst_full_val:
+            worst_full_val = full_mean
+            worst_full_pair = [i, i + 1]
+
+    # Loop seam diff: last frame -> first frame
+    seam_diff = np.abs(frames_bgr[-1].astype(np.float32) - frames_bgr[0].astype(np.float32))
+    loop_seam_full_mean = float(seam_diff.mean())
+    loop_seam_bg_max = float(seam_diff[bm].max()) if np.any(bm) else 0.0
+
+    inter_bg_max = float(max(bg_maxes))
+    inter_bg_mean = float(np.mean(bg_means))
+    inter_full_mean = float(np.mean(full_means))
+    inter_full_max = float(max(full_means))
+    reasons: list[str] = []
+    if inter_bg_max > bg_max_limit:
+        reasons.append(f"interFrameBgMax={inter_bg_max:.2f} > {bg_max_limit} (pair {worst_bg_pair})")
+    if inter_bg_mean > bg_mean_limit:
+        reasons.append(f"interFrameBgMean={inter_bg_mean:.4f} > {bg_mean_limit}")
+
+    return {
+        "frames": len(frames_bgr),
+        "pairs": len(per_pair),
+        "interFrameBgMax": round(inter_bg_max, 3),
+        "interFrameBgMean": round(inter_bg_mean, 4),
+        "interFrameFaceMean": round(float(np.mean(face_means)), 3),
+        "interFrameFaceMax": round(float(max(face_maxes)), 3),
+        "interFrameFullMean": round(inter_full_mean, 4),
+        "interFrameFullMax": round(inter_full_max, 4),
+        "interFramePixelMax": round(float(max(full_maxes)), 3),
+        "interFrameSeamMax": round(float(max(seam_maxes)), 3) if seam_maxes else None,
+        "interFrameSeamMean": round(float(np.mean(seam_means)), 4) if seam_means else None,
+        "loopSeamFullMean": round(loop_seam_full_mean, 4),
+        "loopSeamBgMax": round(loop_seam_bg_max, 3),
+        "loopSeamLeqMean": bool(loop_seam_full_mean <= inter_full_mean + 1e-6),
+        "worstFullPair": worst_full_pair,
+        "worstBgPair": worst_bg_pair,
+        "passed": len(reasons) == 0,
+        "reasons": reasons,
+        "perPair": per_pair,
+    }
+
+
+def build_local_arcface_embedder(models_dir: Optional[str | Path] = None) -> Callable[[np.ndarray], Optional[np.ndarray]]:
+    """Build a local SCRFD (det_10g) + ArcFace (w600k_r50) normalized 512-D embedder."""
+    from camera.live.models import ArcFaceEncoder, SCRFDDetector
+
+    mdir = Path(os.path.expanduser(str(models_dir or "~/faceswap/models")))
+    det_path = mdir / "det_10g.onnx"
+    rec_path = mdir / "w600k_r50.onnx"
+    if not det_path.is_file() or not rec_path.is_file():
+        raise FileNotFoundError(f"ArcFace models missing under {mdir} (need det_10g.onnx & w600k_r50.onnx)")
+    detector = SCRFDDetector(str(det_path), provider="cpu", input_size=(640, 640))
+    arcface = ArcFaceEncoder(str(rec_path), provider="cpu")
+
+    def _embed(bgr: np.ndarray) -> Optional[np.ndarray]:
+        face = detector.detect_largest(bgr)
+        if face is None:
+            return None
+        emb = arcface.embed(bgr, face.kps)
+        if emb is None:
+            return None
+        vec = np.asarray(emb, dtype=np.float32).ravel()
+        norm = float(np.linalg.norm(vec))
+        return (vec / norm) if norm > 1e-8 else None
+
+    return _embed
+
+
+def compute_segment_embedding_continuity(
+    frames_bgr: list[np.ndarray],
+    *,
+    min_adj_cos: float = IDLE_MIN_ADJ_COS,
+    embedder: Optional[Callable[[np.ndarray], Optional[np.ndarray]]] = None,
+    models_dir: Optional[str | Path] = None,
+) -> dict[str, Any]:
+    """Compute adjacent-frame face embedding cosine continuity and pinpoint failing frame pairs."""
+    if embedder is None:
+        embedder = build_local_arcface_embedder(models_dir=models_dir)
+
+    embs: list[Optional[np.ndarray]] = [embedder(f) for f in frames_bgr]
+    missing_frames = [i for i, e in enumerate(embs) if e is None]
+    adj_cos: list[float] = []
+    failing_pairs: list[dict[str, Any]] = []
+    worst_cos = 2.0
+    worst_pair: list[int] | None = None
+
+    for i in range(len(embs) - 1):
+        a, b = embs[i], embs[i + 1]
+        if a is None or b is None:
+            failing_pairs.append({"pair": [i, i + 1], "cos": None, "reason": "no_face_detected"})
+            continue
+        c = float(np.dot(a, b))
+        adj_cos.append(c)
+        if c < worst_cos:
+            worst_cos = c
+            worst_pair = [i, i + 1]
+        if c < min_adj_cos:
+            failing_pairs.append({"pair": [i, i + 1], "cos": round(c, 5), "reason": f"cos<{min_adj_cos}"})
+
+    if not adj_cos:
+        return {
+            "frames": len(frames_bgr),
+            "validEmbeddings": len(frames_bgr) - len(missing_frames),
+            "missingFrames": missing_frames,
+            "minAdjCos": None,
+            "p50AdjCos": None,
+            "meanAdjCos": None,
+            "stdAdjCos": None,
+            "worstPair": worst_pair,
+            "threshold": min_adj_cos,
+            "failingPairs": failing_pairs,
+            "passed": False,
+        }
+
+    arr = np.asarray(adj_cos, dtype=np.float64)
+    min_val = float(arr.min())
+    return {
+        "frames": len(frames_bgr),
+        "validEmbeddings": len(frames_bgr) - len(missing_frames),
+        "missingFrames": missing_frames,
+        "minAdjCos": round(min_val, 5),
+        "p50AdjCos": round(float(np.median(arr)), 5),
+        "meanAdjCos": round(float(arr.mean()), 5),
+        "stdAdjCos": round(float(arr.std()), 5),
+        "worstPair": worst_pair,
+        "threshold": min_adj_cos,
+        "failingPairs": failing_pairs,
+        "passed": len(failing_pairs) == 0 and min_val >= min_adj_cos,
+    }

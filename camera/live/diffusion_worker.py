@@ -184,9 +184,11 @@ def compute_head_crop_and_masks(
 
     # Smooth feathered composite alpha in native crop resolution (side x side)
     comp_mask_native = cv2.resize(inpaint_mask_u8, (side, side), interpolation=cv2.INTER_LINEAR).astype(np.float32) / 255.0
-    # Smooth inward feather
-    blur_sigma = max(6.0, side * 0.025)
+    # Tight portrait silhouette feathering (<= 3px) so inpaint never bleeds into wall background
+    blur_sigma = 1.0
     comp_mask_native = cv2.GaussianBlur(comp_mask_native, (0, 0), sigmaX=blur_sigma)
+    hard_outer = cv2.dilate((comp_mask_native > 0.05).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    comp_mask_native *= hard_outer.astype(np.float32)
     # Zero strictly inside the background-check strips so bg_mae == 0.0 (before JPEG quantization)
     top_g_nat = max(0, top_guard_full - cy0)
     left_g_nat = max(0, left_guard_full - cx0)
@@ -1288,12 +1290,554 @@ def run_full_pack(
     }
 
 
+class PortraitSilhouetteSegmenter:
+    """High-precision portrait silhouette segmenter backed by facexlib ParseNet (CelebAMask-HQ 19 classes).
+
+    Class mapping for facexlib parsenet:
+      0 = background
+      1..17 = skin, nose, glasses, eyes, brows, ears, mouth, lips, hair, hat, earring, necklace, neck
+      18 = cloth (shirt / shoulders)
+    """
+
+    def __init__(self, weights_dir: Path, device: str = "cuda") -> None:
+        from facexlib.parsing import init_parsing_model
+
+        self.device = device
+        self.net = init_parsing_model(
+            model_name="parsenet",
+            half=False,
+            device=device,
+            model_rootpath=str(weights_dir / "facexlib"),
+        )
+        self.net.eval()
+
+    def _infer_classes(self, bgr: np.ndarray) -> np.ndarray:
+        h, w = bgr.shape[:2]
+        rgb = cv2.cvtColor(cv2.resize(bgr, (512, 512), interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2RGB)
+        x = torch.from_numpy((rgb.astype(np.float32) / 255.0 - 0.5) / 0.5).permute(2, 0, 1).unsqueeze(0).to(self.device)
+        with torch.no_grad():
+            logits = self.net(x)[0]
+        seg_512 = logits.argmax(1)[0].detach().cpu().numpy().astype(np.uint8)
+        return cv2.resize(seg_512, (w, h), interpolation=cv2.INTER_NEAREST)
+
+    @staticmethod
+    def _fill_holes(mask_u8: np.ndarray) -> np.ndarray:
+        out = (mask_u8 > 0).astype(np.uint8) * 255
+        if not np.any(out):
+            return out
+        # Keep only largest connected component + fill enclosed holes
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(out, connectivity=8)
+        if num_labels > 1:
+            areas = stats[1:, cv2.CC_STAT_AREA]
+            keep = int(np.argmax(areas)) + 1
+            out = np.where(labels == keep, 255, 0).astype(np.uint8)
+        inv = cv2.bitwise_not(out)
+        h, w = inv.shape
+        flood = inv.copy()
+        ff_mask = np.zeros((h + 2, w + 2), dtype=np.uint8)
+        for seed in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+            if flood[seed[1], seed[0]] == 255:
+                cv2.floodFill(flood, ff_mask, seed, 128)
+        holes = (flood == 255).astype(np.uint8) * 255
+        return cv2.bitwise_or(out, holes)
+
+    def segment_person_and_head(
+        self,
+        orig_bgr: np.ndarray,
+        diff_bgr: np.ndarray,
+        face_bbox: Optional[np.ndarray] = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return (person_mask_u8, head_mask_u8) in full frame coordinates.
+
+        - `person_mask_u8`: full foreground silhouette (head + hair + beard + neck + shirt/shoulders)
+        - `head_mask_u8`: tight head/face/hair/ears/beard/neck silhouette strictly inside person_mask_u8
+        """
+        h, w = orig_bgr.shape[:2]
+        seg_orig = self._infer_classes(orig_bgr)
+        person_orig = (seg_orig > 0).astype(np.uint8) * 255
+
+        # High-resolution head crop parsing on the diffusion frame to capture exact beard & hairline
+        head_full = np.zeros((h, w), dtype=np.uint8)
+        if face_bbox is not None and len(face_bbox) == 4:
+            x1, y1, x2, y2 = [float(v) for v in face_bbox]
+            fw = max(32.0, x2 - x1)
+            fh = max(32.0, y2 - y1)
+            side = int(round(max(fw, fh) * 2.3 / 32.0) * 32)
+            side = max(384, min(side, min(h, w)))
+            cx = 0.5 * (x1 + x2)
+            cy = 0.5 * (y1 + y2)
+            cx0 = max(0, min(w - side, int(round(cx - 0.5 * side))))
+            cy0 = max(0, min(h - side, int(round(cy - 0.45 * side))))
+            cx1, cy1 = cx0 + side, cy0 + side
+            seg_diff_crop = self._infer_classes(diff_bgr[cy0:cy1, cx0:cx1])
+            head_crop = ((seg_diff_crop >= 1) & (seg_diff_crop <= 17)).astype(np.uint8) * 255
+            head_full[cy0:cy1, cx0:cx1] = head_crop
+        else:
+            seg_diff = self._infer_classes(diff_bgr)
+            head_full = ((seg_diff >= 1) & (seg_diff <= 17)).astype(np.uint8) * 255
+
+        # Clean morphological close (3x3) + hole fill.
+        # Do NOT dilate head_clean outward into the wall (that grabs bright white diffusion background
+        # around dark hair and creates a hairline white halo!). Instead erode 2px wherever head touches
+        # background so head_core stays strictly inside the dark hair/head silhouette.
+        k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        k5 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+        head_clean = self._fill_holes(cv2.morphologyEx(head_full, cv2.MORPH_CLOSE, k3))
+        # Erode only along outer background boundary (keep full interior + neck-to-shirt contact)
+        bg_outside = (person_orig == 0).astype(np.uint8)
+        bg_near = cv2.dilate(bg_outside, k5) > 0
+        head_eroded = cv2.erode(head_clean, k5)
+        head_clean = np.where(bg_near, head_eroded, head_clean).astype(np.uint8)
+
+        person_union = cv2.bitwise_or(person_orig, head_clean)
+        person_clean = self._fill_holes(cv2.morphologyEx(person_union, cv2.MORPH_CLOSE, k5))
+
+        # Strictly guard outer background strips (top 20% U left 15% U right 15%) aligned to 16px JPEG MCU blocks
+        # Keep a 10px inner margin so 8px edge-band feathering never touches MCU blocks in the outer background region.
+        top_g = max(1, int(round(h * 0.20)))
+        left_g = max(1, int(round(w * 0.15)))
+        right_g = max(0, w - int(round(w * 0.15)))
+        person_clean[: min(h, top_g + 10), :] = 0
+        person_clean[:, : min(w, left_g + 10)] = 0
+        person_clean[:, max(0, right_g - 10) :] = 0
+        head_clean = cv2.bitwise_and(head_clean, person_clean)
+        return person_clean, head_clean
+
+
+def build_core_and_edge_band_alpha(
+    mask_u8: np.ndarray,
+    *,
+    edge_px: int = 8,
+    sigma: float = 2.5,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Split a binary silhouette mask into:
+      - `core_mask` (bool): interior of the silhouette (weight = 1.0)
+      - `edge_band` (bool): `dilate(silhouette, edge_px) - silhouette`
+      - `alpha` (float32 in [0, 1]): 1.0 inside core, smoothly decaying via Gaussian(sigma=2.5) across edge_band to 0.0 outside.
+    """
+    h, w = mask_u8.shape[:2]
+    bin_m = (mask_u8 > 127).astype(np.uint8)
+    k_edge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * edge_px + 1, 2 * edge_px + 1))
+    outer_dil = cv2.dilate(bin_m, k_edge)
+    edge_band = (outer_dil > 0) & (bin_m == 0)
+    core_mask = bin_m > 0
+
+    # Distance-guided smooth ramp inside edge_band (1.0 at inner boundary -> 0.0 at outer edge_px) + sigma=2.5 feather
+    dist_out = cv2.distanceTransform((1 - bin_m).astype(np.uint8), cv2.DIST_L2, 5)
+    ramp = np.clip(1.0 - dist_out / float(max(1, edge_px)), 0.0, 1.0).astype(np.float32)
+    alpha = np.where(core_mask, 1.0, ramp).astype(np.float32)
+    ksize = max(5, int(round(sigma * 6)) | 1)
+    alpha = cv2.GaussianBlur(alpha, (ksize, ksize), sigmaX=sigma, sigmaY=sigma)
+    # Re-pin core interior (eroded 1px) to 1.0 and outside outer_dil to exact 0.0
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    inner_core = cv2.erode(bin_m, k3) > 0
+    alpha[inner_core] = 1.0
+    alpha[outer_dil == 0] = 0.0
+
+    # Strictly clamp outside top 20% U left 15% U right 15% to 0.0 (16px MCU alignment)
+    top_g = max(1, int(round(h * 0.20)))
+    left_g = max(1, int(round(w * 0.15)))
+    right_g = max(0, w - int(round(w * 0.15)))
+    alpha[:top_g, :] = 0.0
+    alpha[:, :left_g] = 0.0
+    alpha[:, right_g:] = 0.0
+    return core_mask, edge_band, np.clip(alpha, 0.0, 1.0)
+
+
+def feather_mask_max_3px(mask_u8: np.ndarray) -> np.ndarray:
+    """Feather a binary uint8 mask strictly within a <= 3px boundary band (sigma=1.0, hard clamped)."""
+    bin_m = (mask_u8 > 127).astype(np.uint8)
+    # 3px max radial feather: GaussianBlur(sigma=1.0) clamped to 2px dilation (kernel 5x5)
+    soft = cv2.GaussianBlur(bin_m.astype(np.float32), (5, 5), sigmaX=1.0)
+    k_outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    outer_limit = cv2.dilate(bin_m, k_outer).astype(np.float32)
+    soft *= outer_limit
+    # Keep interior solid (>= 1px inside) so face/beard stays 100% opaque
+    k_inner = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    inner = cv2.erode(bin_m, k_inner) > 0
+    soft[inner] = 1.0
+    return np.clip(soft, 0.0, 1.0)
+
+
+def build_static_background_plate(
+    raw_frames: list[np.ndarray],
+    person_masks: list[np.ndarray],
+) -> np.ndarray:
+    """Build a single noise-free static room background plate via temporal median of non-person pixels."""
+    assert len(raw_frames) > 0
+    h, w = raw_frames[0].shape[:2]
+    # Sample up to 36 evenly spaced frames across the batch for fast, clean median
+    n = len(raw_frames)
+    idxs = sorted({int(round(i * (n - 1) / max(1, min(35, n - 1)))) for i in range(min(36, n))})
+    stack = np.stack([raw_frames[i] for i in idxs], axis=0).astype(np.float32)  # (K, H, W, 3)
+    k_dil = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17))
+    fg_stack = np.stack(
+        [cv2.dilate((person_masks[i] > 127).astype(np.uint8), k_dil) > 0 for i in idxs],
+        axis=0,
+    )  # (K, H, W)
+    bg_valid = ~fg_stack
+    bg_count = bg_valid.sum(axis=0)
+
+    # Masked median for pixels exposed as background in >= 1 sampled frame
+    masked = np.where(bg_valid[:, :, :, None], stack, np.nan)
+    with np.errstate(all="ignore"):
+        plate = np.nanmedian(masked, axis=0)
+
+    # Fallback for permanently occluded torso pixels (never seen as background): use raw temporal median
+    fallback = np.median(stack, axis=0)
+    plate = np.where(bg_count[:, :, None] > 0, plate, fallback)
+    return np.clip(np.rint(plate), 0, 255).astype(np.uint8)
+
+
+def apply_seam_temporal_smoothing(
+    frames_bgr: list[np.ndarray],
+    person_masks: list[np.ndarray],
+    *,
+    seam_px: int = 8,
+    cyclic: bool = False,
+) -> list[np.ndarray]:
+    """Apply 3-frame temporal median inside the `seam_px` band outside each frame's person silhouette."""
+    n = len(frames_bgr)
+    if n < 3:
+        return [f.copy() for f in frames_bgr]
+    h, w = frames_bgr[0].shape[:2]
+    top_g = max(1, int(round(h * 0.20)))
+    left_g = max(1, int(round(w * 0.15)))
+    right_g = max(0, w - int(round(w * 0.15)))
+    k_seam = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * seam_px + 1, 2 * seam_px + 1))
+    out: list[np.ndarray] = []
+    for i in range(n):
+        prev_i = (i - 1) % n if cyclic else max(0, i - 1)
+        next_i = (i + 1) % n if cyclic else min(n - 1, i + 1)
+        m = (person_masks[i] > 127).astype(np.uint8)
+        dil = cv2.dilate(m, k_seam)
+        # 8px band outside the silhouette mask, strictly inside the inner MCU safe zone
+        k_in = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+        band = (dil > 0) & (cv2.erode(m, k_in) == 0)
+        band[:top_g, :] = False
+        band[:, :left_g] = False
+        band[:, right_g:] = False
+        cur = frames_bgr[i].copy()
+        if np.any(band):
+            med = np.median(
+                np.stack([frames_bgr[prev_i], frames_bgr[i], frames_bgr[next_i]], axis=0),
+                axis=0,
+            ).astype(np.uint8)
+            cur[band] = med[band]
+        out.append(cur)
+    return out
+
+
+def synthesize_micro_motion_idle_frames(
+    base_bgr: np.ndarray,
+    person_mask_u8: np.ndarray,
+    bg_plate: np.ndarray,
+    *,
+    num_frames: int = 16,
+    scale_amp: float = 0.0015,
+    dy_amp: float = 0.70,
+    dx_amp: float = 0.35,
+    noise_sigma: float = 0.0,
+) -> list[np.ndarray]:
+    """Synthesize a seamless periodic micro-motion idle loop from a single high-quality base frame.
+
+    - Outside the person silhouette: exact `bg_plate` (0 inter-frame background flicker).
+    - Inside the person silhouette: periodic breathing scale (+/-0.15%) + gentle micro-sway
+      on exact phase 2*pi*k/N so the loop seam (N-1 -> 0) has diff <= sequence mean.
+    """
+    h, w = base_bgr.shape[:2]
+    ys, xs = np.where(person_mask_u8 > 127)
+    if ys.size > 0:
+        pivot_x = float(np.mean(xs))
+        pivot_y = float(np.percentile(ys, 85))  # anchor near lower chest/shoulders for natural breathing
+    else:
+        pivot_x, pivot_y = w * 0.5, h * 0.80
+
+    # Soft person mask with <= 3px feather
+    base_alpha = feather_mask_max_3px(person_mask_u8)
+    # Hard outer guard on top 20% U left 15% U right 15%
+    top_g = max(1, int(round(h * 0.20)))
+    left_g = max(1, int(round(w * 0.15)))
+    right_g = max(0, w - int(round(w * 0.15)))
+    base_alpha[:top_g, :] = 0.0
+    base_alpha[:, :left_g] = 0.0
+    base_alpha[:, right_g:] = 0.0
+
+    # Prepare clean person foreground image and static background
+    bg_f = bg_plate.astype(np.float32)
+    base_f = base_bgr.astype(np.float32)
+    frames: list[np.ndarray] = []
+
+    for k in range(num_frames):
+        theta = 2.0 * math.pi * float(k) / float(num_frames)
+        s = 1.0 + scale_amp * math.sin(theta)
+        dx = dx_amp * math.cos(theta)
+        dy = -dy_amp * math.sin(theta)
+        M = np.array(
+            [
+                [s, 0.0, (1.0 - s) * pivot_x + dx],
+                [0.0, s, (1.0 - s) * pivot_y + dy],
+            ],
+            dtype=np.float32,
+        )
+        warped_fg = cv2.warpAffine(
+            base_f,
+            M,
+            (w, h),
+            flags=cv2.INTER_CUBIC,
+            borderMode=cv2.BORDER_REFLECT_101,
+        )
+        warped_alpha = cv2.warpAffine(
+            base_alpha,
+            M,
+            (w, h),
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_CONSTANT,
+            borderValue=0.0,
+        )
+        warped_alpha[:top_g, :] = 0.0
+        warped_alpha[:, :left_g] = 0.0
+        warped_alpha[:, right_g:] = 0.0
+        warped_alpha = np.clip(warped_alpha, 0.0, 1.0)
+
+        if noise_sigma > 0.0:
+            rng = np.random.default_rng(4200 + k)
+            n_map = rng.normal(0.0, noise_sigma, size=(h, w, 1)).astype(np.float32)
+            warped_fg = warped_fg + n_map * (warped_alpha[:, :, None] > 0.5)
+
+        comp = warped_alpha[:, :, None] * warped_fg + (1.0 - warped_alpha[:, :, None]) * bg_f
+        # Guarantee exact bg_plate pixels wherever alpha == 0
+        out_u8 = np.clip(np.rint(comp), 0, 255).astype(np.uint8)
+        zero_bg = warped_alpha <= 1e-4
+        out_u8[zero_bg] = bg_plate[zero_bg]
+        frames.append(out_u8)
+
+    return frames
+
+
+def run_tighten_pack(
+    evaluator: FaceEvaluator,
+    segmenter: PortraitSilhouetteSegmenter,
+    rec_dir: Path,
+    src_pack_dir: Path,
+    out_dir: Path,
+    *,
+    only_segments: Optional[list[str]] = None,
+    synthesize_idle: bool = True,
+    seam_px: int = 8,
+) -> dict[str, Any]:
+    """Post-tighten an existing diffusion pack using portrait silhouette masking (<=3px feather),
+    static room background plate lock (0 outer bg flicker), 8px seam temporal median smoothing,
+    and optional 1B single-frame micro-motion idle synthesis. Zero diffusion re-inference required.
+    """
+    from diffusion_metrics import compute_interframe_metrics
+
+    t0 = time.monotonic()
+    segs = only_segments if only_segments else ["idle", "blink", "down", "left", "mouth", "nod", "right", "turn", "up"]
+    print(f"[tighten-pack] Starting silhouette tighten + seam smooth on segments={segs} (synthesize_idle={synthesize_idle})", flush=True)
+
+    # Pass 1: Load raw + diffusion frames and extract portrait silhouette masks for all segments
+    raw_by_seg: dict[str, list[np.ndarray]] = {}
+    diff_by_seg: dict[str, list[np.ndarray]] = {}
+    person_masks_by_seg: dict[str, list[np.ndarray]] = {}
+    head_masks_by_seg: dict[str, list[np.ndarray]] = {}
+    all_raw_for_plate: list[np.ndarray] = []
+    all_masks_for_plate: list[np.ndarray] = []
+
+    for seg in segs:
+        diff_paths = [p for p in sorted((src_pack_dir / seg).glob("*.jpg")) if not p.name.startswith(".")]
+        raw_paths = [p for p in sorted((rec_dir / seg).glob("*.jpg")) if not p.name.startswith(".")]
+        if not diff_paths or not raw_paths:
+            raise RuntimeError(f"Missing frames for segment {seg}: diff={len(diff_paths)} raw={len(raw_paths)}")
+        n_seg = min(len(diff_paths), len(raw_paths))
+        r_list: list[np.ndarray] = []
+        d_list: list[np.ndarray] = []
+        pm_list: list[np.ndarray] = []
+        hm_list: list[np.ndarray] = []
+        for i in range(n_seg):
+            r_im = cv2.imread(str(raw_paths[i]), cv2.IMREAD_COLOR)
+            d_im = cv2.imread(str(diff_paths[i]), cv2.IMREAD_COLOR)
+            if r_im is None or d_im is None:
+                raise RuntimeError(f"Unreadable frame in {seg}[{i}]")
+            if d_im.shape != r_im.shape:
+                d_im = cv2.resize(d_im, (r_im.shape[1], r_im.shape[0]), interpolation=cv2.INTER_AREA)
+            face = evaluator.detect_largest(d_im) or evaluator.detect_largest(r_im)
+            bbox = face.bbox if face is not None else None
+            pm, hm = segmenter.segment_person_and_head(r_im, d_im, face_bbox=bbox)
+            r_list.append(r_im)
+            d_list.append(d_im)
+            pm_list.append(pm)
+            hm_list.append(hm)
+            all_raw_for_plate.append(r_im)
+            all_masks_for_plate.append(pm)
+        raw_by_seg[seg] = r_list
+        diff_by_seg[seg] = d_list
+        person_masks_by_seg[seg] = pm_list
+        head_masks_by_seg[seg] = hm_list
+        print(f"[tighten-pack] Segmented {seg}: {n_seg} frames", flush=True)
+
+    # Pass 2: Build one clean static room background plate across the batch
+    bg_plate = build_static_background_plate(all_raw_for_plate, all_masks_for_plate)
+    cv2.imwrite(str(out_dir / "bg_plate.jpg"), bg_plate, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+    print("[tighten-pack] Built static room background plate", flush=True)
+
+    # Pass 3: Composite each segment tightly onto static background plate + 8px seam smoothing
+    seg_reports: dict[str, Any] = {}
+    for seg in segs:
+        r_list = raw_by_seg[seg]
+        d_list = diff_by_seg[seg]
+        pm_list = person_masks_by_seg[seg]
+        hm_list = head_masks_by_seg[seg]
+
+        before_if = compute_interframe_metrics(d_list)
+
+        comp_list: list[np.ndarray] = []
+        for r_im, d_im, pm, hm in zip(r_list, d_list, pm_list, hm_list):
+            # Core + 8px feathered edge band (sigma=2.5) to eliminate bright hairline white fringe:
+            # - Inside head_core: 100% diffusion face/beard/hair
+            # - Inside head edge_band (dilate(hm, 8px) - hm): smooth weighted blend (1.0 -> 0.0) of diffusion + orig frame,
+            #   suppressing any bright diffusion-wall halo brighter than the real frame/background
+            _hc, head_edge_band, alpha_head_2d = build_core_and_edge_band_alpha(hm, edge_px=seam_px, sigma=2.5)
+            _pc, _person_edge_band, alpha_person_2d = build_core_and_edge_band_alpha(pm, edge_px=seam_px, sigma=2.5)
+
+            d_clean = d_im.astype(np.float32)
+            r_f = r_im.astype(np.float32)
+            bg_f = bg_plate.astype(np.float32)
+            if np.any(head_edge_band):
+                # In the 8px hairline edge band, prevent bright white diffusion halo by capping edge band pixels
+                # above the natural orig/wall ceiling while keeping natural dark hair/beard shading
+                ceil_rgb = np.maximum(r_f, bg_f)
+                d_clean[head_edge_band] = np.minimum(d_clean[head_edge_band], ceil_rgb[head_edge_band])
+
+            alpha_head = alpha_head_2d[:, :, None]
+            alpha_person = alpha_person_2d[:, :, None]
+            person_fg = alpha_head * d_clean + (1.0 - alpha_head) * r_f
+            comp_f = alpha_person * person_fg + (1.0 - alpha_person) * bg_f
+            comp_u8 = np.clip(np.rint(comp_f), 0, 255).astype(np.uint8)
+            zero_bg = alpha_person_2d <= 1e-4
+            comp_u8[zero_bg] = bg_plate[zero_bg]
+            comp_list.append(comp_u8)
+
+        if seg == "idle" and synthesize_idle:
+            # 1B: Pick sharpest/highest-identity middle frame as clean single-frame base for micro-motion idle
+            mid_candidates = list(range(max(0, len(comp_list) // 4), min(len(comp_list), (3 * len(comp_list)) // 4 + 1)))
+            best_idx = len(comp_list) // 2
+            best_score = -1.0
+            for idx_c in mid_candidates:
+                ev, _emb = evaluator.evaluate_frame(f"idle_{idx_c}", comp_list[idx_c], r_list[idx_c])
+                sc = float(ev.get("identity_cos") or 0.0) * 100.0 + float(ev.get("faceGradientP95") or 0.0) * 0.1
+                if sc > best_score:
+                    best_score = sc
+                    best_idx = idx_c
+            final_list = synthesize_micro_motion_idle_frames(
+                comp_list[best_idx],
+                pm_list[best_idx],
+                bg_plate,
+                num_frames=len(comp_list),
+                scale_amp=0.0015,
+                dy_amp=0.85,
+                dx_amp=0.45,
+                noise_sigma=0.0,
+            )
+            used_masks = [pm_list[best_idx]] * len(final_list)
+        else:
+            final_list = apply_seam_temporal_smoothing(comp_list, pm_list, seam_px=seam_px, cyclic=(seg == "idle"))
+            used_masks = pm_list
+
+        # Save as Q95 JPEG and re-read from disk so reported metrics reflect EXACT delivered JPEG bytes!
+        seg_out = out_dir / seg
+        seg_out.mkdir(parents=True, exist_ok=True)
+        for old in seg_out.glob("*.jpg"):
+            old.unlink()
+        disk_frames: list[np.ndarray] = []
+        for idx_o, im in enumerate(final_list):
+            fp = seg_out / f"frame_{idx_o:04d}.jpg"
+            cv2.imwrite(str(fp), im, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            disk_frames.append(cv2.imread(str(fp), cv2.IMREAD_COLOR))
+
+        # Compute union 8px seam band mask for seam measurement
+        k_seam = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * seam_px + 1, 2 * seam_px + 1))
+        union_person = np.zeros(bg_plate.shape[:2], dtype=np.uint8)
+        for pm in used_masks:
+            union_person = cv2.bitwise_or(union_person, (pm > 127).astype(np.uint8))
+        seam_band = (cv2.dilate(union_person, k_seam) > 0) & (union_person == 0)
+
+        after_if = compute_interframe_metrics(disk_frames, seam_mask=seam_band)
+
+        # Verify face identity cosine + sharpness did not degrade
+        embs = []
+        tgt_cos_list: list[float] = []
+        grad_list: list[float] = []
+        for idx_e, df in enumerate(disk_frames):
+            ev, emb = evaluator.evaluate_frame(f"{seg}_{idx_e}", df, r_list[min(idx_e, len(r_list) - 1)])
+            if ev.get("identity_cos") is not None:
+                tgt_cos_list.append(float(ev["identity_cos"]))
+            if ev.get("faceGradientP95") is not None:
+                grad_list.append(float(ev["faceGradientP95"]))
+            embs.append(emb)
+        adj_cos = [
+            float(np.dot(embs[i], embs[i + 1]))
+            for i in range(len(embs) - 1)
+            if embs[i] is not None and embs[i + 1] is not None
+        ]
+        seg_reports[seg] = {
+            "frames": len(disk_frames),
+            "before": {
+                "interFrameBgMax": before_if["interFrameBgMax"],
+                "interFrameBgMean": before_if["interFrameBgMean"],
+                "interFrameFaceMean": before_if["interFrameFaceMean"],
+                "interFrameFullMean": before_if["interFrameFullMean"],
+                "interFrameFullMax": before_if["interFrameFullMax"],
+            },
+            "after": {
+                "interFrameBgMax": after_if["interFrameBgMax"],
+                "interFrameBgMean": after_if["interFrameBgMean"],
+                "interFrameFaceMean": after_if["interFrameFaceMean"],
+                "interFrameSeamMax": after_if["interFrameSeamMax"],
+                "interFrameSeamMean": after_if["interFrameSeamMean"],
+                "interFrameFullMean": after_if["interFrameFullMean"],
+                "interFrameFullMax": after_if["interFrameFullMax"],
+                "loopSeamFullMean": after_if["loopSeamFullMean"],
+                "loopSeamLeqMean": after_if["loopSeamLeqMean"],
+                "passed": after_if["passed"],
+            },
+            "faceMetrics": {
+                "targetCosMean": round(float(np.mean(tgt_cos_list)), 5) if tgt_cos_list else None,
+                "faceGradientP95Mean": round(float(np.mean(grad_list)), 2) if grad_list else None,
+                "adjCosMean": round(float(np.mean(adj_cos)), 5) if adj_cos else None,
+                "adjCosMin": round(float(np.min(adj_cos)), 5) if adj_cos else None,
+            },
+        }
+        print(
+            f"[tighten-pack] {seg:>6}: bgMax {before_if['interFrameBgMax']:.2f}->{after_if['interFrameBgMax']:.2f} | "
+            f"bgMean {before_if['interFrameBgMean']:.3f}->{after_if['interFrameBgMean']:.4f} | "
+            f"seamMax={after_if['interFrameSeamMax']} | fullMean={after_if['interFrameFullMean']:.3f} | "
+            f"tgtCos={seg_reports[seg]['faceMetrics']['targetCosMean']} | "
+            f"gradP95={seg_reports[seg]['faceMetrics']['faceGradientP95Mean']} | "
+            f"adjCosMin={seg_reports[seg]['faceMetrics']['adjCosMin']}",
+            flush=True,
+        )
+
+    all_pass = all(r["after"]["passed"] for r in seg_reports.values())
+    return {
+        "ok": all_pass,
+        "mode": "tighten-pack",
+        "synthesizeIdle": bool(synthesize_idle),
+        "seamPx": int(seam_px),
+        "elapsedSec": round(time.monotonic() - t0, 2),
+        "segments": seg_reports,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", choices=("stage-b", "full-pack", "shard"), required=True)
+    ap.add_argument("--mode", choices=("stage-b", "full-pack", "shard", "tighten-pack"), required=True)
     ap.add_argument("--tier", choices=("fast", "hq", "both"), default="both")
     ap.add_argument("--recording-dir", required=True)
     ap.add_argument("--source-face", required=True)
+    ap.add_argument("--src-pack-dir", default=None, help="Existing diffusion pack dir for --mode tighten-pack")
+    ap.add_argument("--synthesize-idle", action="store_true", help="Use 1B single-frame micro-motion idle synthesis in --mode tighten-pack")
+    ap.add_argument("--seam-px", type=int, default=8, help="Seam temporal median band width in pixels")
     ap.add_argument("--out-dir", required=True)
     ap.add_argument("--weights-dir", required=True)
     ap.add_argument("--third-party-dir", required=True)
@@ -1321,6 +1865,25 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     evaluator = FaceEvaluator(weights_dir / "insightface", src_face)
+    if args.mode == "tighten-pack":
+        if not args.src_pack_dir:
+            raise ValueError("--src-pack-dir is required when --mode tighten-pack")
+        segmenter = PortraitSilhouetteSegmenter(weights_dir, device="cuda")
+        only_segs = [s.strip() for s in args.only_segments.split(",") if s.strip()] if args.only_segments else None
+        res = run_tighten_pack(
+            evaluator=evaluator,
+            segmenter=segmenter,
+            rec_dir=rec_dir,
+            src_pack_dir=Path(args.src_pack_dir),
+            out_dir=out_dir,
+            only_segments=only_segs,
+            synthesize_idle=bool(args.synthesize_idle),
+            seam_px=int(args.seam_px),
+        )
+        (out_dir / "summary.json").write_text(json.dumps(res, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(json.dumps(res, ensure_ascii=False, indent=2), flush=True)
+        return 0 if res.get("ok") else 1
+
     depth_est = DepthEstimator(weights_dir / "depth-anything-v2-small", device="cuda")
     id_lock = None
     if args.id_refine:

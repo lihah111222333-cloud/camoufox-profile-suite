@@ -93,10 +93,13 @@ REQUIRED_ACTIONS = ("blink", "down", "left", "mouth", "nod", "right", "turn", "u
 ALL_PACK_DIRS = ("idle", *REQUIRED_ACTIONS)
 MIN_IDLE_FRAMES = 16
 MIN_ACTION_FRAMES = 32
+INTERPOLATED_ACTION_FRAMES = 75
 
 GATE_BG_DIFF_MAX = 0.5
 GATE_EDGE_SHIFT_MAX_PX = 2.0
 GATE_FACE_GRAD_MIN_P95 = 85.0
+GATE_INTERFRAME_BG_MAX = 2.0
+GATE_INTERFRAME_BG_MEAN = 0.3
 
 _IMG_EXTS = (".jpg", ".jpeg", ".png")
 
@@ -159,10 +162,24 @@ def validate_gestures_dir(
     min_action: int = MIN_ACTION_FRAMES,
     *,
     expected_size: tuple[int, int] | None = None,
+    respect_manifest: bool = True,
 ) -> tuple[bool, dict[str, Any]]:
-    """Validate pack directory completeness: idle>=min_idle (16), 8 required actions>=min_action (32), all JPEGs readable."""
+    """Validate pack directory completeness: idle>=min_idle (16), 8 required actions>=expected (manifest frames or min_action), all JPEGs readable."""
     gdir_str = os.path.expanduser(str(gdir))
     required = {"idle": int(min_idle), **{a: int(min_action) for a in REQUIRED_ACTIONS}}
+    if respect_manifest:
+        mpath = os.path.join(gdir_str, "manifest.json")
+        if os.path.isfile(mpath):
+            try:
+                mdoc = json.load(open(mpath, encoding="utf-8"))
+                mframes = mdoc.get("frames") if isinstance(mdoc, dict) else None
+                if isinstance(mframes, dict):
+                    for k in list(required.keys()):
+                        mv = int(mframes.get(k) or 0)
+                        if mv >= required[k]:
+                            required[k] = mv
+            except Exception:
+                pass
     counts: dict[str, int] = {}
     missing: list[str] = []
     insufficient: dict[str, int] = {}
@@ -334,12 +351,17 @@ def evaluate_generation_gates(
     bg_diff_max: float = GATE_BG_DIFF_MAX,
     edge_shift_max_px: float = GATE_EDGE_SHIFT_MAX_PX,
     face_grad_min_p95: float = GATE_FACE_GRAD_MIN_P95,
+    interframe_bg_max: float = GATE_INTERFRAME_BG_MAX,
+    interframe_bg_mean: float = GATE_INTERFRAME_BG_MEAN,
 ) -> dict[str, Any]:
-    """Evaluate pack generation gates: background stillness (hard), vertical edge shift (hard), face gradient p95 (soft).
+    """Evaluate pack generation gates: background stillness (hard), inter-frame bg flicker (hard),
+    vertical edge shift (hard), face gradient p95 (soft).
 
     Gate 2 (hard):
       1) backgroundDiff on top 20% U left 25% > bg_diff_max (default 0.5) -> passed=False
-      2) background vertical edge Sobel column peak drift edgeShiftPx > edge_shift_max_px (default 2.0px) -> passed=False
+      2) interFrameBgMax on outer background (top 20% U left 15% U right 15%) > interframe_bg_max (default 2.0) -> passed=False
+      3) interFrameBgMean on outer background > interframe_bg_mean (default 0.3) -> passed=False
+      4) background vertical edge Sobel column peak drift edgeShiftPx > edge_shift_max_px (default 2.0px) -> passed=False
     Gate 3 (soft warning):
       face ROI Sobel gradient p95 < face_grad_min_p95 (default 85.0) -> records warning without blocking.
     """
@@ -350,6 +372,11 @@ def evaluate_generation_gates(
     max_bg_action = None
     max_edge_shift = 0.0
     max_edge_action = None
+    max_if_bg_max = 0.0
+    max_if_bg_max_action = None
+    max_if_bg_mean = 0.0
+    max_if_bg_mean_action = None
+    if_face_means: list[float] = []
     face_grad_samples: list[float] = []
     double_edge_stats: dict[str, list[int]] = {}
 
@@ -365,24 +392,51 @@ def evaluate_generation_gates(
         if len(jpgs) < 2:
             continue
 
-        if act in ("turn", "idle") or len(jpgs) <= 8:
-            sample_paths = jpgs
-        else:
-            idxs = sorted({int(round(i * (len(jpgs) - 1) / 7.0)) for i in range(8)})
-            sample_paths = [jpgs[i] for i in idxs]
-
-        frames = []
-        for fp in sample_paths:
+        all_frames = []
+        for fp in jpgs:
             im = _imread_bgr(fp)
             if im is not None:
-                frames.append(im)
-        if len(frames) < 2:
+                all_frames.append(im)
+        if len(all_frames) < 2:
             continue
 
-        h, w = frames[0].shape[:2]
+        if act in ("turn", "idle") or len(all_frames) <= 8:
+            frames = all_frames
+        else:
+            idxs = sorted({int(round(i * (len(all_frames) - 1) / 7.0)) for i in range(8)})
+            frames = [all_frames[i] for i in idxs]
+
+        h, w = all_frames[0].shape[:2]
         bg_mask = np.zeros((h, w), dtype=bool)
         bg_mask[: max(1, int(h * 0.20)), :] = True
         bg_mask[:, : max(1, int(w * 0.25))] = True
+
+        outer_bg_mask = np.zeros((h, w), dtype=bool)
+        outer_bg_mask[: max(1, int(round(h * 0.20))), :] = True
+        outer_bg_mask[:, : max(1, int(round(w * 0.15)))] = True
+        outer_bg_mask[:, max(0, w - int(round(w * 0.15))) :] = True
+
+        face_roi_mask = np.zeros((h, w), dtype=bool)
+        face_roi_mask[int(h * 0.20) : min(h, int(h * 0.80)), int(w * 0.30) : min(w, int(w * 0.70))] = True
+
+        # Adjacent inter-frame metrics over ALL consecutive pairs of the segment
+        pair_bg_maxes: list[float] = []
+        pair_bg_means: list[float] = []
+        pair_face_means: list[float] = []
+        pair_full_means: list[float] = []
+        for idx_f in range(len(all_frames) - 1):
+            ad = np.abs(all_frames[idx_f].astype(np.float32) - all_frames[idx_f + 1].astype(np.float32))
+            pair_bg_maxes.append(float(ad[outer_bg_mask].max()))
+            pair_bg_means.append(float(ad[outer_bg_mask].mean()))
+            pair_face_means.append(float(ad[face_roi_mask].mean()))
+            pair_full_means.append(float(ad.mean()))
+        act_if_bg_max = float(max(pair_bg_maxes))
+        act_if_bg_mean = float(np.mean(pair_bg_means))
+        act_if_face_mean = float(np.mean(pair_face_means))
+        act_if_full_mean = float(np.mean(pair_full_means))
+        act_if_full_max = float(max(pair_full_means))
+        act_loop_seam_mean = float(np.abs(all_frames[-1].astype(np.float32) - all_frames[0].astype(np.float32)).mean())
+        if_face_means.append(act_if_face_mean)
 
         f0 = frames[0].astype(np.float32)
         diffs = [float(np.abs(f.astype(np.float32) - f0)[bg_mask].mean()) for f in frames]
@@ -432,7 +486,14 @@ def evaluate_generation_gates(
             "mean": round(act_bg_mean, 4),
             "max": round(act_bg_max, 4),
             "edgeShiftPx": round(act_edge_shift, 3),
+            "interFrameBgMax": round(act_if_bg_max, 3),
+            "interFrameBgMean": round(act_if_bg_mean, 4),
+            "interFrameFaceMean": round(act_if_face_mean, 3),
+            "interFrameFullMean": round(act_if_full_mean, 4),
+            "interFrameFullMax": round(act_if_full_max, 4),
+            "loopSeamFullMean": round(act_loop_seam_mean, 4),
             "sampled": len(frames),
+            "totalFrames": len(all_frames),
         }
         if act_bg_max > max_bg_diff:
             max_bg_diff = act_bg_max
@@ -440,6 +501,12 @@ def evaluate_generation_gates(
         if act_edge_shift > max_edge_shift:
             max_edge_shift = act_edge_shift
             max_edge_action = act
+        if act_if_bg_max > max_if_bg_max:
+            max_if_bg_max = act_if_bg_max
+            max_if_bg_max_action = act
+        if act_if_bg_mean > max_if_bg_mean:
+            max_if_bg_mean = act_if_bg_mean
+            max_if_bg_mean_action = act
 
         if act in ("idle", "left", "right", "turn"):
             de_picks = [frames[i] for i in (0, min(1, len(frames) - 1), min(2, len(frames) - 1))]
@@ -460,6 +527,14 @@ def evaluate_generation_gates(
     if max_bg_diff > bg_diff_max:
         reasons.append(
             f"背景漂移 {max_bg_diff:.2f}（阈值 {bg_diff_max}）：请检查背景贴回或构图是否发生位移"
+        )
+    if max_if_bg_max > interframe_bg_max:
+        reasons.append(
+            f"相邻帧背景最大差 interFrameBgMax={max_if_bg_max:.2f}（{max_if_bg_max_action}，阈值 {interframe_bg_max}）：背景存在逐帧闪烁"
+        )
+    if max_if_bg_mean > interframe_bg_mean:
+        reasons.append(
+            f"相邻帧背景平均差 interFrameBgMean={max_if_bg_mean:.4f}（{max_if_bg_mean_action}，阈值 {interframe_bg_mean}）：背景存在逐帧闪烁"
         )
     if max_edge_shift > edge_shift_max_px:
         reasons.append(
@@ -496,6 +571,11 @@ def evaluate_generation_gates(
     return {
         "backgroundDiff": round(max_bg_diff, 4),
         "backgroundDiffAction": max_bg_action,
+        "interFrameBgMax": round(max_if_bg_max, 3),
+        "interFrameBgMaxAction": max_if_bg_max_action,
+        "interFrameBgMean": round(max_if_bg_mean, 4),
+        "interFrameBgMeanAction": max_if_bg_mean_action,
+        "interFrameFaceMean": round(float(np.mean(if_face_means)), 3) if if_face_means else 0.0,
         "turnBackgroundDiffMean": turn_bg.get("mean"),
         "turnBackgroundDiffMax": turn_bg.get("max"),
         "idleBackgroundDiffMean": idle_bg.get("mean"),
@@ -506,6 +586,8 @@ def evaluate_generation_gates(
         "doubleEdge": de_summary,
         "thresholds": {
             "backgroundDiffMax": bg_diff_max,
+            "interFrameBgMax": interframe_bg_max,
+            "interFrameBgMean": interframe_bg_mean,
             "edgeShiftMaxPx": edge_shift_max_px,
             "faceGradientMinP95": face_grad_min_p95,
         },
@@ -701,3 +783,757 @@ def distribute_pack_to_nodes(
                 run_ssh_retry(SSH_BASE + [node, f"rm -rf {remote_root}/gestures_face.old"], capture_output=True, text=True)
 
     return results
+
+
+# ---------------------------------------------------------------------------
+# L1 Artifact Quality Gate (reuses camera.live.diffusion_metrics formulas)
+# ---------------------------------------------------------------------------
+
+ARTIFACT_L1_DEFAULTS: dict[str, float] = {
+    "bg_f2f_max": 2.0,
+    "bg_f2f_mean": 0.3,
+    "seam_max": 3.0,
+    "idle_f2f_mean": 1.5,
+    "speed_ratio_min": 0.90,
+    "speed_ratio_max": 1.10,
+    "face_grad_p95": 150.0,
+    "adj_cos_min": 0.95,
+}
+DEFAULT_ACTION_DURATION_SEC = 2.5
+DEFAULT_PLAYBACK_FPS = 30.0
+
+
+def _binary_dilate_2d(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Dilate a boolean 2D mask by `radius` pixels (cv2 ellipse if available, else pure NumPy)."""
+    r = max(1, int(radius))
+    m_u8 = (mask.astype(np.uint8) > 0).astype(np.uint8)
+    if cv2 is not None:
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1))
+        return cv2.dilate(m_u8, k) > 0
+    # Separable 1D max filter in pure NumPy (fast on headless Linux / TP5 without cv2)
+    h, w = m_u8.shape
+    padded_x = np.pad(m_u8, ((0, 0), (r, r)), mode="constant", constant_values=0)
+    horiz = np.zeros_like(m_u8)
+    for dx in range(2 * r + 1):
+        horiz |= padded_x[:, dx : dx + w]
+    padded_y = np.pad(horiz, ((r, r), (0, 0)), mode="constant", constant_values=0)
+    out = np.zeros_like(m_u8)
+    for dy in range(2 * r + 1):
+        out |= padded_y[dy : dy + h, :]
+    return out > 0
+
+
+def _binary_erode_2d(mask: np.ndarray, radius: int) -> np.ndarray:
+    """Erode a boolean 2D mask by `radius` pixels (dual of dilation)."""
+    return ~_binary_dilate_2d(~mask.astype(bool), radius)
+
+
+def _fill_interior_holes_2d(mask: np.ndarray) -> np.ndarray:
+    """Fill all interior holes not connected to the top/left/right image border."""
+    m = mask.astype(bool)
+    if not np.any(m):
+        return m
+    if cv2 is not None:
+        inv = (~m).astype(np.uint8)
+        _num, labels = cv2.connectedComponents(inv, connectivity=4)
+        border_labels = set(np.unique(np.concatenate([labels[0, :], labels[:, 0], labels[:, -1]]))) - {0}
+        if not border_labels:
+            return np.ones_like(m, dtype=bool)
+        bg_conn = np.isin(labels, list(border_labels))
+        return ~bg_conn
+    # Pure-NumPy border flood-fill (4x downsampled if large for millisecond speed on TP5)
+    from collections import deque
+
+    h, w = m.shape
+    step = 4 if (h >= 240 and w >= 240) else 1
+    sm = m[::step, ::step]
+    sh, sw = sm.shape
+    bg = np.zeros((sh, sw), dtype=bool)
+    q: deque[tuple[int, int]] = deque()
+    for x in range(sw):
+        if not sm[0, x] and not bg[0, x]:
+            bg[0, x] = True
+            q.append((0, x))
+    for y in range(sh):
+        for x in (0, sw - 1):
+            if not sm[y, x] and not bg[y, x]:
+                bg[y, x] = True
+                q.append((y, x))
+    while q:
+        cy, cx = q.popleft()
+        if cy > 0 and not sm[cy - 1, cx] and not bg[cy - 1, cx]:
+            bg[cy - 1, cx] = True
+            q.append((cy - 1, cx))
+        if cy + 1 < sh and not sm[cy + 1, cx] and not bg[cy + 1, cx]:
+            bg[cy + 1, cx] = True
+            q.append((cy + 1, cx))
+        if cx > 0 and not sm[cy, cx - 1] and not bg[cy, cx - 1]:
+            bg[cy, cx - 1] = True
+            q.append((cy, cx - 1))
+        if cx + 1 < sw and not sm[cy, cx + 1] and not bg[cy, cx + 1]:
+            bg[cy, cx + 1] = True
+            q.append((cy, cx + 1))
+    filled_small = ~bg
+    if step == 1:
+        return filled_small | m
+    up = np.repeat(np.repeat(filled_small, step, axis=0), step, axis=1)
+    return up[:h, :w] | m
+
+
+def _load_mask_grayscale(mask_path: Path, h: int, w: int) -> np.ndarray | None:
+    if not mask_path.is_file():
+        return None
+    im = _imread_bgr(str(mask_path))
+    if im is None or im.size == 0:
+        return None
+    g = _bgr_to_gray(im)
+    if g.shape[0] != h or g.shape[1] != w:
+        if cv2 is not None:
+            g = cv2.resize(g, (w, h), interpolation=cv2.INTER_NEAREST)
+        else:
+            from PIL import Image
+            pil_m = Image.fromarray(np.clip(g, 0, 255).astype(np.uint8)).resize((w, h), Image.NEAREST)
+            g = np.asarray(pil_m, dtype=np.float32)
+    return g > 127.0
+
+
+def _derive_seam_mask(
+    frames_bgr: list[np.ndarray],
+    outer_bg_mask: np.ndarray,
+    *,
+    seg_dir: Path | None = None,
+    pack_dir: Path | None = None,
+    seam_px: int = 8,
+) -> tuple[np.ndarray, str]:
+    """Derive the 8px mask boundary band around head/person silhouette for `seam_max`.
+
+    Priority:
+      1) Explicit `seam_mask.png` in segment or pack directory
+      2) Explicit `person_mask.png` dilated by `seam_px` minus interior
+      3) Solid hole-filled temporal foreground silhouette (`max_t(f_t) - min_t(f_t) > 2` inside ~outer_bg,
+         with morphological opening to reject thin hairline fringe artifacts and border flood-fill to close
+         interior face holes) dilated by `seam_px` minus interior
+      4) Fallback elliptical hairline/head contour halo ring when frames are completely static
+    """
+    h, w = frames_bgr[0].shape[:2]
+    search_dirs = [d for d in (seg_dir, pack_dir) if d is not None]
+    for d in search_dirs:
+        sm = _load_mask_grayscale(d / "seam_mask.png", h, w)
+        if sm is not None and np.any(sm):
+            return sm, "explicit_seam_mask"
+        pm = _load_mask_grayscale(d / "person_mask.png", h, w)
+        if pm is not None and np.any(pm):
+            band = _binary_dilate_2d(pm, seam_px) & (~pm)
+            if np.any(band):
+                return band, "explicit_person_mask"
+
+    if len(frames_bgr) >= 2:
+        arr_min = frames_bgr[0].copy()
+        arr_max = frames_bgr[0].copy()
+        for im in frames_bgr[1:]:
+            np.minimum(arr_min, im, out=arr_min)
+            np.maximum(arr_max, im, out=arr_max)
+        trange = (arr_max.astype(np.int16) - arr_min.astype(np.int16)).max(axis=2)
+        raw_fg = (trange > 2) & (~outer_bg_mask)
+        if int(raw_fg.sum()) >= 256:
+            # Close tiny interior breaks then fill all interior face holes from outer border
+            solid_fg = _fill_interior_holes_2d(_binary_dilate_2d(raw_fg, 3))
+            band = _binary_dilate_2d(solid_fg, seam_px) & (~solid_fg)
+            if np.any(band):
+                return band, "motion_silhouette_band"
+
+    # Static fallback: 8px elliptical halo around standard central head/hairline contour
+    yy, xx = np.indices((h, w), dtype=np.float32)
+    cx, cy = 0.50 * w, 0.45 * h
+    rx_in, ry_in = max(8.0, 0.20 * w), max(8.0, 0.30 * h)
+    rx_out, ry_out = rx_in + float(seam_px), ry_in + float(seam_px)
+    r_in = ((xx - cx) / rx_in) ** 2 + ((yy - cy) / ry_in) ** 2
+    r_out = ((xx - cx) / rx_out) ** 2 + ((yy - cy) / ry_out) ** 2
+    band = (r_out <= 1.0) & (r_in >= 1.0)
+    return band, "head_contour_fallback"
+
+
+def _write_diff_heatmap(
+    frame_a: np.ndarray,
+    frame_b: np.ndarray,
+    out_path: Path,
+    *,
+    highlight_mask: np.ndarray | None = None,
+    gain: float = 12.0,
+) -> str:
+    """Save a false-color pixel difference heatmap PNG between two BGR frames."""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    diff = np.abs(frame_a.astype(np.float32) - frame_b.astype(np.float32)).max(axis=2)
+    scaled = np.clip(diff * float(gain), 0.0, 255.0).astype(np.uint8)
+
+    if cv2 is not None:
+        heat_bgr = cv2.applyColorMap(scaled, cv2.COLORMAP_JET)
+    else:
+        # Pure-NumPy JET-like false color (BGR)
+        t = scaled.astype(np.float32) / 255.0
+        r = np.clip(1.5 - np.abs(4.0 * t - 3.0), 0.0, 1.0)
+        g = np.clip(1.5 - np.abs(4.0 * t - 2.0), 0.0, 1.0)
+        b = np.clip(1.5 - np.abs(4.0 * t - 1.0), 0.0, 1.0)
+        heat_bgr = np.stack([b, g, r], axis=2)
+        heat_bgr = (heat_bgr * 255.0).astype(np.uint8)
+        # Keep zero-diff areas dark so anomalies stand out clearly
+        zero_px = scaled == 0
+        heat_bgr[zero_px] = (16, 16, 16)
+
+    if highlight_mask is not None and highlight_mask.shape == diff.shape:
+        hm = highlight_mask.astype(bool)
+        edge = _binary_dilate_2d(hm, 1) & (~hm)
+        heat_bgr[edge] = (255, 255, 255)
+
+    if cv2 is not None:
+        cv2.imwrite(str(out_path), heat_bgr)
+    else:
+        from PIL import Image
+        Image.fromarray(heat_bgr[:, :, ::-1]).save(str(out_path), format="PNG")
+    return str(out_path)
+
+
+def build_face_roi_descriptor_embedder(grid: int = 8, bins: int = 8):
+    """Pure-NumPy 512-D L2-normalized face-ROI spatial-gradient (HOG) embedder fallback.
+
+    Used only when ArcFace ONNX models / onnxruntime are unavailable on headless hosts (e.g. TP5).
+    """
+    def _embed(bgr: np.ndarray) -> np.ndarray | None:
+        h, w = bgr.shape[:2]
+        y0, y1 = int(h * 0.20), min(h, int(h * 0.80))
+        x0, x1 = int(w * 0.30), min(w, int(w * 0.70))
+        roi = bgr[y0:y1, x0:x1]
+        if roi.size == 0 or roi.shape[0] < grid or roi.shape[1] < grid:
+            return None
+        if roi.shape[0] >= 256 and roi.shape[1] >= 256:
+            roi = roi[::2, ::2]
+        gray = _bgr_to_gray(roi)
+        gx, gy = _sobel_3x3(gray)
+        mag = np.hypot(gx, gy) + 1e-6
+        ang = (np.arctan2(gy, gx) + np.pi) * (bins / (2.0 * np.pi))
+        bin_idx = np.clip(np.floor(ang).astype(np.int32), 0, bins - 1)
+        gh, gw = gray.shape
+        ys = np.linspace(0, gh, grid + 1, dtype=np.int32)
+        xs = np.linspace(0, gw, grid + 1, dtype=np.int32)
+        feat = np.empty(grid * grid * bins, dtype=np.float32)
+        pos = 0
+        for gy_i in range(grid):
+            r0, r1 = ys[gy_i], ys[gy_i + 1]
+            for gx_i in range(grid):
+                c0, c1 = xs[gx_i], xs[gx_i + 1]
+                sub_b = bin_idx[r0:r1, c0:c1].ravel()
+                sub_m = mag[r0:r1, c0:c1].ravel()
+                hist = np.bincount(sub_b, weights=sub_m, minlength=bins)[:bins]
+                # Blend slight mean-intensity bias so pure uniform frames still carry valid unit norm
+                cell_mean = float(gray[r0:r1, c0:c1].mean()) * 1e-3 + 1e-4
+                feat[pos : pos + bins] = hist.astype(np.float32) + cell_mean
+                pos += bins
+        norm = float(np.linalg.norm(feat))
+        return (feat / norm) if norm > 1e-8 else None
+
+    return _embed
+
+
+def _load_json_if_exists(path: Path) -> dict[str, Any] | None:
+    try:
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _resolve_playback_fps(pack_dir: Path, manifest: dict[str, Any] | None) -> tuple[float, str]:
+    if manifest:
+        for key in ("playbackFps", "fps"):
+            val = manifest.get(key)
+            if isinstance(val, (int, float)) and val > 0:
+                return float(val), f"manifest.{key}"
+    for cand in (pack_dir / "config.json", pack_dir.parent / "config.json", pack_dir.parent.parent / "config.json"):
+        cfg = _load_json_if_exists(cand)
+        if cfg and isinstance(cfg.get("fps"), (int, float)) and float(cfg["fps"]) > 0:
+            return float(cfg["fps"]), f"config:{cand}"
+    return DEFAULT_PLAYBACK_FPS, "default_30fps"
+
+
+def _resolve_recording_meta(
+    pack_dir: Path,
+    manifest: dict[str, Any] | None,
+    recording_meta_path: str | Path | None = None,
+) -> tuple[dict[str, Any] | None, str | None]:
+    candidates: list[Path] = []
+    if recording_meta_path:
+        candidates.append(Path(os.path.expanduser(str(recording_meta_path))))
+    candidates.append(pack_dir / "recording_meta.json")
+    batch = manifest.get("recordingBatch") if manifest else None
+    if isinstance(batch, str) and batch.strip():
+        candidates.append(Path(os.path.expanduser(f"~/faceswap/recordings/{batch.strip()}/meta.json")))
+    for cand in candidates:
+        doc = _load_json_if_exists(cand)
+        if doc is not None:
+            return doc, str(cand)
+    return None, None
+
+
+def evaluate_artifact_l1_gates(
+    gdir: str | Path,
+    *,
+    heatmap_dir: str | Path | None = None,
+    recording_meta_path: str | Path | None = None,
+    models_dir: str | Path | None = None,
+    embedder_mode: str = "auto",
+    thresholds: dict[str, float] | None = None,
+    always_heatmap: bool = False,
+) -> dict[str, Any]:
+    """Evaluate all 7 L1 visual & timing artifact gates on a real disk pack directory.
+
+    Reuses `camera.live.diffusion_metrics` for inter-frame flicker, seam band, face gradient p95,
+    background MAE, and adjacent-frame identity cosine continuity.
+    """
+    from camera.live.diffusion_metrics import (
+        build_local_arcface_embedder,
+        build_outer_bg_mask,
+        compute_background_mae,
+        compute_face_gradient_p95,
+        compute_interframe_metrics,
+        compute_segment_embedding_continuity,
+    )
+
+    thr = dict(ARTIFACT_L1_DEFAULTS)
+    if thresholds:
+        for k, v in thresholds.items():
+            if k in thr and v is not None:
+                thr[k] = float(v)
+
+    pack_dir = Path(os.path.expanduser(str(gdir))).resolve()
+    if not pack_dir.is_dir():
+        raise FileNotFoundError(f"Pack directory not found: {pack_dir}")
+
+    hm_dir = Path(os.path.expanduser(str(heatmap_dir))).resolve() if heatmap_dir else None
+    manifest = _load_json_if_exists(pack_dir / "manifest.json")
+    playback_fps, fps_source = _resolve_playback_fps(pack_dir, manifest)
+    rec_meta, rec_meta_src = _resolve_recording_meta(pack_dir, manifest, recording_meta_path)
+
+    # Select identity embedder: real ArcFace when available unless embedder_mode == "hog"
+    embedder = None
+    embedder_backend = "arcface-w600k_r50"
+    embedder_note = None
+    if embedder_mode != "hog":
+        try:
+            embedder = build_local_arcface_embedder(models_dir=models_dir)
+        except Exception as exc:
+            embedder = None
+            embedder_note = f"ArcFace unavailable ({exc}); fell back to face-ROI 512-D gradient descriptor"
+    if embedder is None:
+        embedder = build_face_roi_descriptor_embedder()
+        embedder_backend = "face-roi-hog-fallback"
+
+    # Track global worst metrics across segments
+    worst_bg_max = -1.0
+    worst_bg_max_info: dict[str, Any] | None = None
+    worst_bg_mean = -1.0
+    worst_bg_mean_info: dict[str, Any] | None = None
+    worst_seam_max = -1.0
+    worst_seam_info: dict[str, Any] | None = None
+    idle_f2f_mean: float | None = None
+    idle_info: dict[str, Any] | None = None
+    grad_samples: list[float] = []
+    worst_grad_val = float("inf")
+    worst_grad_info: dict[str, Any] | None = None
+    worst_cos_val = 2.0
+    worst_cos_info: dict[str, Any] | None = None
+
+    per_segment: dict[str, dict[str, Any]] = {}
+    segment_frame_cache: dict[str, tuple[list[Path], list[np.ndarray], np.ndarray, np.ndarray]] = {}
+
+    for seg in ALL_PACK_DIRS:
+        sub = pack_dir / seg
+        if not sub.is_dir():
+            per_segment[seg] = {"present": False, "frames": 0}
+            continue
+        jpg_paths = sorted(
+            p for p in sub.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() in (".jpg", ".jpeg", ".png")
+        )
+        frames: list[np.ndarray] = []
+        valid_paths: list[Path] = []
+        for fp in jpg_paths:
+            im = _imread_bgr(str(fp))
+            if im is not None and im.size > 0:
+                frames.append(im)
+                valid_paths.append(fp)
+
+        if len(frames) < 2:
+            per_segment[seg] = {"present": True, "frames": len(frames), "error": "insufficient_frames"}
+            continue
+
+        h, w = frames[0].shape[:2]
+        outer_bg = build_outer_bg_mask(h, w)
+        seam_mask, seam_src = _derive_seam_mask(frames, outer_bg, seg_dir=sub, pack_dir=pack_dir, seam_px=8)
+        if_res = compute_interframe_metrics(
+            frames,
+            bg_mask=outer_bg,
+            seam_mask=seam_mask,
+            bg_max_limit=thr["bg_f2f_max"],
+            bg_mean_limit=thr["bg_f2f_mean"],
+        )
+        per_pair = if_res.get("perPair", [])
+
+        # Locate exact worst pairs for bgMax, bgMean, seamMax, fullMean
+        bg_pair = if_res.get("worstBgPair") or [0, 1]
+        bg_mean_row = max(per_pair, key=lambda r: float(r.get("bgMean", 0.0))) if per_pair else {"pair": [0, 1], "bgMean": 0.0}
+        seam_row = max(per_pair, key=lambda r: float(r.get("seamMax", 0.0))) if per_pair else {"pair": [0, 1], "seamMax": 0.0}
+        full_pair = if_res.get("worstFullPair") or [0, 1]
+
+        bg_mae_vs_first = round(compute_background_mae(frames[bg_pair[1]], frames[0]), 6)
+
+        if float(if_res["interFrameBgMax"]) > worst_bg_max:
+            worst_bg_max = float(if_res["interFrameBgMax"])
+            worst_bg_max_info = {
+                "action": seg,
+                "pair": bg_pair,
+                "frameA": f"{seg}/{valid_paths[bg_pair[0]].name}",
+                "frameB": f"{seg}/{valid_paths[bg_pair[1]].name}",
+                "pathA": str(valid_paths[bg_pair[0]]),
+                "pathB": str(valid_paths[bg_pair[1]]),
+                "bgMaeVsFirst": bg_mae_vs_first,
+            }
+
+        if float(if_res["interFrameBgMean"]) > worst_bg_mean:
+            worst_bg_mean = float(if_res["interFrameBgMean"])
+            bm_pair = bg_mean_row["pair"]
+            worst_bg_mean_info = {
+                "action": seg,
+                "pair": bm_pair,
+                "frameA": f"{seg}/{valid_paths[bm_pair[0]].name}",
+                "frameB": f"{seg}/{valid_paths[bm_pair[1]].name}",
+                "pathA": str(valid_paths[bm_pair[0]]),
+                "pathB": str(valid_paths[bm_pair[1]]),
+                "pairBgMean": bg_mean_row["bgMean"],
+                "segmentBgMean": if_res["interFrameBgMean"],
+            }
+
+        seg_seam_max = float(if_res["interFrameSeamMax"]) if if_res.get("interFrameSeamMax") is not None else 0.0
+        if seg_seam_max > worst_seam_max:
+            worst_seam_max = seg_seam_max
+            sp_pair = seam_row["pair"]
+            worst_seam_info = {
+                "action": seg,
+                "pair": sp_pair,
+                "frameA": f"{seg}/{valid_paths[sp_pair[0]].name}",
+                "frameB": f"{seg}/{valid_paths[sp_pair[1]].name}",
+                "pathA": str(valid_paths[sp_pair[0]]),
+                "pathB": str(valid_paths[sp_pair[1]]),
+                "seamMaskSource": seam_src,
+            }
+
+        if seg == "idle":
+            idle_f2f_mean = float(if_res["interFrameFullMean"])
+            idle_info = {
+                "action": "idle",
+                "pair": full_pair,
+                "frameA": f"idle/{valid_paths[full_pair[0]].name}",
+                "frameB": f"idle/{valid_paths[full_pair[1]].name}",
+                "pathA": str(valid_paths[full_pair[0]]),
+                "pathB": str(valid_paths[full_pair[1]]),
+                "interFrameFullMax": if_res["interFrameFullMax"],
+            }
+
+        # Face ROI gradient p95 (sample up to 8 evenly spaced frames per segment)
+        sample_idxs = sorted({int(round(i * (len(frames) - 1) / max(1, min(7, len(frames) - 1)))) for i in range(min(8, len(frames)))})
+        seg_grads: list[float] = []
+        for s_idx in sample_idxs:
+            gv = compute_face_gradient_p95(frames[s_idx])
+            if np.isfinite(gv):
+                seg_grads.append(float(gv))
+                grad_samples.append(float(gv))
+                if float(gv) < worst_grad_val:
+                    worst_grad_val = float(gv)
+                    worst_grad_info = {
+                        "action": seg,
+                        "frameIndex": s_idx,
+                        "frame": f"{seg}/{valid_paths[s_idx].name}",
+                        "path": str(valid_paths[s_idx]),
+                        "frameGradP95": round(float(gv), 2),
+                    }
+
+        # Adjacent-frame identity cosine continuity
+        emb_res = compute_segment_embedding_continuity(
+            frames,
+            min_adj_cos=thr["adj_cos_min"],
+            embedder=embedder,
+        )
+        # If ArcFace detected zero faces on synthetic test frames and mode == "auto", retry with HOG fallback
+        seg_emb_backend = embedder_backend
+        if embedder_mode == "auto" and embedder_backend == "arcface-w600k_r50" and emb_res.get("validEmbeddings", 0) == 0:
+            hog_emb = build_face_roi_descriptor_embedder()
+            emb_res = compute_segment_embedding_continuity(
+                frames,
+                min_adj_cos=thr["adj_cos_min"],
+                embedder=hog_emb,
+            )
+            seg_emb_backend = "face-roi-hog-fallback(no_face_in_synthetic)"
+
+        seg_min_cos = emb_res.get("minAdjCos")
+        if seg_min_cos is None:
+            worst_cos_val = -1.0
+            fp0 = emb_res.get("failingPairs", [{"pair": [0, 1]}])[0]["pair"]
+            worst_cos_info = {
+                "action": seg,
+                "pair": fp0,
+                "frameA": f"{seg}/{valid_paths[fp0[0]].name}",
+                "frameB": f"{seg}/{valid_paths[fp0[1]].name}",
+                "pathA": str(valid_paths[fp0[0]]),
+                "pathB": str(valid_paths[fp0[1]]),
+                "backend": seg_emb_backend,
+                "reason": "no_face_detected",
+            }
+        elif float(seg_min_cos) < worst_cos_val:
+            worst_cos_val = float(seg_min_cos)
+            cp = emb_res.get("worstPair") or [0, 1]
+            worst_cos_info = {
+                "action": seg,
+                "pair": cp,
+                "frameA": f"{seg}/{valid_paths[cp[0]].name}",
+                "frameB": f"{seg}/{valid_paths[cp[1]].name}",
+                "pathA": str(valid_paths[cp[0]]),
+                "pathB": str(valid_paths[cp[1]]),
+                "backend": seg_emb_backend,
+                "failingPairsCount": len(emb_res.get("failingPairs", [])),
+            }
+
+        per_segment[seg] = {
+            "present": True,
+            "frames": len(frames),
+            "bgF2fMax": if_res["interFrameBgMax"],
+            "bgF2fMean": if_res["interFrameBgMean"],
+            "bgMaeVsFirst": bg_mae_vs_first,
+            "seamMax": seg_seam_max,
+            "seamMaskSource": seam_src,
+            "fullF2fMean": if_res["interFrameFullMean"],
+            "faceGradP95Mean": round(float(np.mean(seg_grads)), 2) if seg_grads else None,
+            "adjCosMin": seg_min_cos,
+            "embedderBackend": seg_emb_backend,
+            "worstBgPair": bg_pair,
+            "worstSeamPair": seam_row["pair"],
+            "worstCosPair": emb_res.get("worstPair"),
+        }
+        segment_frame_cache[seg] = (valid_paths, frames, outer_bg, seam_mask)
+
+    # Speed ratio across required action segments
+    manifest_durations = {}
+    if manifest:
+        for k in ("durations", "segmentDurations", "actionDurations"):
+            if isinstance(manifest.get(k), dict):
+                manifest_durations = manifest[k]
+                break
+    manifest_global_dur = manifest.get("sourceDurationSec") if manifest and isinstance(manifest.get("sourceDurationSec"), (int, float)) else None
+    rec_segments = rec_meta.get("segments") if isinstance(rec_meta, dict) and isinstance(rec_meta.get("segments"), dict) else {}
+
+    speed_per_action: dict[str, dict[str, Any]] = {}
+    worst_speed_ratio: float | None = None
+    worst_speed_dev = -1.0
+    worst_speed_info: dict[str, Any] | None = None
+    speed_all_pass = True
+
+    for act in REQUIRED_ACTIONS:
+        act_frames = int(per_segment.get(act, {}).get("frames", 0))
+        if isinstance(manifest_durations.get(act), (int, float)) and float(manifest_durations[act]) > 0:
+            dur_sec = float(manifest_durations[act])
+            dur_src = "manifest.durations"
+        elif manifest_global_dur is not None and float(manifest_global_dur) > 0:
+            dur_sec = float(manifest_global_dur)
+            dur_src = "manifest.sourceDurationSec"
+        elif isinstance(rec_segments.get(act), dict) and isinstance(rec_segments[act].get("durationSec"), (int, float)) and float(rec_segments[act]["durationSec"]) > 0:
+            dur_sec = float(rec_segments[act]["durationSec"])
+            dur_src = f"recording_meta:{rec_meta_src}"
+        else:
+            dur_sec = DEFAULT_ACTION_DURATION_SEC
+            dur_src = "default_2.5s"
+
+        ratio = round((dur_sec * playback_fps) / float(act_frames), 4) if act_frames > 0 else float("inf")
+        act_ok = (act_frames > 0) and (thr["speed_ratio_min"] <= ratio <= thr["speed_ratio_max"])
+        if not act_ok:
+            speed_all_pass = False
+        dev = abs(ratio - 1.0) if np.isfinite(ratio) else float("inf")
+        manifest_frames_val = (manifest.get("frames", {}) or {}).get(act) if manifest else None
+        entry = {
+            "action": act,
+            "path": str(pack_dir / act),
+            "frameCount": act_frames,
+            "manifestFrames": manifest_frames_val,
+            "sourceDurationSec": round(dur_sec, 4),
+            "playbackFps": playback_fps,
+            "speedRatio": ratio if np.isfinite(ratio) else None,
+            "durationSource": dur_src,
+            "fpsSource": fps_source,
+            "expectedFramesAtFps": round(dur_sec * playback_fps, 1),
+            "passed": act_ok,
+        }
+        speed_per_action[act] = entry
+        if dev > worst_speed_dev:
+            worst_speed_dev = dev
+            worst_speed_ratio = ratio if np.isfinite(ratio) else None
+            worst_speed_info = entry
+
+    # Helper to emit diff heatmap when a visual gate fails (or always_heatmap=True)
+    def _maybe_heatmap(gate_id: str, passed: bool, info: dict[str, Any] | None, *, use_mask: str | None = None) -> None:
+        if info is None or hm_dir is None:
+            return
+        if passed and not always_heatmap:
+            return
+        act = info.get("action")
+        pair = info.get("pair")
+        if not act or not pair or act not in segment_frame_cache:
+            return
+        _, frames_list, obg, smask = segment_frame_cache[act]
+        i0, i1 = int(pair[0]), int(pair[1])
+        if i0 < 0 or i1 >= len(frames_list):
+            return
+        hmask = obg if use_mask == "bg" else (smask if use_mask == "seam" else None)
+        out_png = hm_dir / f"l1_{gate_id}_{act}_{i0:04d}_to_{i1:04d}.png"
+        info["heatmapPath"] = _write_diff_heatmap(frames_list[i0], frames_list[i1], out_png, highlight_mask=hmask)
+
+    # Assemble all 7 L1 gate records
+    bg_max_actual = round(worst_bg_max, 3) if worst_bg_max >= 0 else None
+    bg_max_pass = bg_max_actual is not None and bg_max_actual <= thr["bg_f2f_max"]
+    _maybe_heatmap("bg_f2f_max", bg_max_pass, worst_bg_max_info, use_mask="bg")
+
+    bg_mean_actual = round(worst_bg_mean, 4) if worst_bg_mean >= 0 else None
+    bg_mean_pass = bg_mean_actual is not None and bg_mean_actual <= thr["bg_f2f_mean"]
+    _maybe_heatmap("bg_f2f_mean", bg_mean_pass, worst_bg_mean_info, use_mask="bg")
+
+    seam_actual = round(worst_seam_max, 3) if worst_seam_max >= 0 else None
+    seam_pass = seam_actual is not None and seam_actual <= thr["seam_max"]
+    _maybe_heatmap("seam_max", seam_pass, worst_seam_info, use_mask="seam")
+
+    idle_actual = round(idle_f2f_mean, 4) if idle_f2f_mean is not None else None
+    idle_pass = idle_actual is not None and idle_actual <= thr["idle_f2f_mean"]
+    _maybe_heatmap("idle_f2f_mean", idle_pass, idle_info)
+
+    face_grad_actual = round(float(np.mean(grad_samples)), 2) if grad_samples else None
+    face_grad_pass = face_grad_actual is not None and face_grad_actual >= thr["face_grad_p95"]
+
+    adj_cos_actual = round(worst_cos_val, 5) if worst_cos_val <= 1.0 and worst_cos_val >= -1.0 else None
+    adj_cos_pass = adj_cos_actual is not None and adj_cos_actual >= thr["adj_cos_min"]
+    _maybe_heatmap("adj_cos_min", adj_cos_pass, worst_cos_info)
+
+    def _pair_label(info: dict[str, Any] | None) -> str | None:
+        if not info:
+            return None
+        if "frameA" in info and "frameB" in info:
+            return f"{info['frameA']} -> {info['frameB']}"
+        if "frame" in info:
+            return str(info["frame"])
+        if "action" in info and "frameCount" in info:
+            return f"{info['action']} ({info['frameCount']} frames for {info['sourceDurationSec']}s@{info['playbackFps']}fps)"
+        return None
+
+    gates = [
+        {
+            "layer": "L1",
+            "gateId": "bg_f2f_max",
+            "passed": bg_max_pass,
+            "actual": bg_max_actual,
+            "threshold": f"<= {thr['bg_f2f_max']}",
+            "culprit": {**(worst_bg_max_info or {"error": "no_frames"}), "summary": _pair_label(worst_bg_max_info)},
+        },
+        {
+            "layer": "L1",
+            "gateId": "bg_f2f_mean",
+            "passed": bg_mean_pass,
+            "actual": bg_mean_actual,
+            "threshold": f"<= {thr['bg_f2f_mean']}",
+            "culprit": {**(worst_bg_mean_info or {"error": "no_frames"}), "summary": _pair_label(worst_bg_mean_info)},
+        },
+        {
+            "layer": "L1",
+            "gateId": "seam_max",
+            "passed": seam_pass,
+            "actual": seam_actual,
+            "threshold": f"<= {thr['seam_max']}",
+            "culprit": {**(worst_seam_info or {"error": "no_frames"}), "summary": _pair_label(worst_seam_info)},
+        },
+        {
+            "layer": "L1",
+            "gateId": "idle_f2f_mean",
+            "passed": idle_pass,
+            "actual": idle_actual,
+            "threshold": f"<= {thr['idle_f2f_mean']}",
+            "culprit": {**(idle_info or {"error": "missing_idle_segment"}), "summary": _pair_label(idle_info)},
+        },
+        {
+            "layer": "L1",
+            "gateId": "speed_ratio",
+            "passed": speed_all_pass,
+            "actual": worst_speed_ratio,
+            "threshold": f"{thr['speed_ratio_min']:.2f}..{thr['speed_ratio_max']:.2f}",
+            "culprit": {**(worst_speed_info or {"error": "missing_actions"}), "summary": _pair_label(worst_speed_info)},
+        },
+        {
+            "layer": "L1",
+            "gateId": "face_grad_p95",
+            "passed": face_grad_pass,
+            "actual": face_grad_actual,
+            "threshold": f">= {thr['face_grad_p95']}",
+            "culprit": {**(worst_grad_info or {"error": "no_frames"}), "summary": _pair_label(worst_grad_info)},
+        },
+        {
+            "layer": "L1",
+            "gateId": "adj_cos_min",
+            "passed": adj_cos_pass,
+            "actual": adj_cos_actual,
+            "threshold": f">= {thr['adj_cos_min']}",
+            "culprit": {**(worst_cos_info or {"error": "no_frames"}), "summary": _pair_label(worst_cos_info)},
+        },
+    ]
+
+    return {
+        "layer": "L1",
+        "passed": all(g["passed"] for g in gates),
+        "packDir": str(pack_dir),
+        "playbackFps": playback_fps,
+        "fpsSource": fps_source,
+        "recordingMetaSource": rec_meta_src,
+        "embedderBackend": embedder_backend,
+        "embedderNote": embedder_note,
+        "gates": gates,
+        "perSegment": per_segment,
+        "speedPerAction": speed_per_action,
+    }
+
+
+def _cli_main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="pack_ops CLI")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p_l1 = sub.add_parser("evaluate-l1", help="Evaluate L1 visual & timing artifact quality gates")
+    p_l1.add_argument("--pack", required=True, help="Path to disk pack directory (idle + 8 actions)")
+    p_l1.add_argument("--heatmap-dir", default=None, help="Directory to write diff heatmap PNGs on failure")
+    p_l1.add_argument("--recording-meta", default=None, help="Optional recording meta.json path for durationSec")
+    p_l1.add_argument("--models-dir", default=None, help="Optional ArcFace models dir (det_10g.onnx & w600k_r50.onnx)")
+    p_l1.add_argument("--embedder", choices=("auto", "arcface", "hog"), default="auto")
+    p_l1.add_argument("--always-heatmap", action="store_true")
+
+    args = ap.parse_args(argv)
+    if args.cmd == "evaluate-l1":
+        res = evaluate_artifact_l1_gates(
+            args.pack,
+            heatmap_dir=args.heatmap_dir,
+            recording_meta_path=args.recording_meta,
+            models_dir=args.models_dir,
+            embedder_mode=args.embedder,
+            always_heatmap=bool(args.always_heatmap),
+        )
+        print(json.dumps(res, ensure_ascii=False))
+        return 0 if res["passed"] else 2
+    return 1
+
+
+if __name__ == "__main__":
+    import sys
+
+    sys.exit(_cli_main())

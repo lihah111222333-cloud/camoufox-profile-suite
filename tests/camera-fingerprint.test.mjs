@@ -16,6 +16,7 @@ import {
     writeFacecamDiskPack
 } from '../fingerprint/desktop/camera-fingerprint.mjs';
 import { installKernelCamera } from '../camera/kernel/install.mjs';
+import { mergeCameraSourcesDoc, syncCameraSourcesFile } from '../ops/scripts/sync-studio-app.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1557,6 +1558,48 @@ test('local verified packs/diffusion refuses remote pack overwrite, logs pack_so
         assert.ok(diffIdx > 0 && remoteIdx > diffIdx, 'loadCameraPack must check local diffusion pack before remote nodes');
         assert.ok(!fnBody.includes("cfgDoc?.packSource === 'diffusion'"), 'loadCameraPack must not gate local diffusion pack on config.json.packSource');
         assert.ok(fnBody.includes("packSource: 'local-diffusion'"), 'loadCameraPack must log pack_source=local-diffusion');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('sync-studio-app preserves runtime sources.json profile bindings unless --reset-sources is passed', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-sync-sources-'));
+    try {
+        const srcPath = path.join(tmpRoot, 'repo-sources.json');
+        const dstPath = path.join(tmpRoot, 'app-sources.json');
+        const repoDoc = {
+            default: null,
+            profiles: {
+                acc001: { mode: 'image', fps: 25, width: 1280, height: 720 }
+            }
+        };
+        const runtimeDoc = {
+            default: null,
+            profiles: {
+                acc001: { mode: 'image', fps: 25, width: 1280, height: 720 },
+                'jlzefspaft815@gmail.com': { mode: 'pack', packSource: 'diffusion', width: 1280, height: 720, fps: 30 }
+            }
+        };
+        fs.writeFileSync(srcPath, JSON.stringify(repoDoc, null, 2));
+        fs.writeFileSync(dstPath, JSON.stringify(runtimeDoc, null, 2));
+
+        // 1. Default sync MUST preserve runtime-added & modified bindings
+        const merged = mergeCameraSourcesDoc(repoDoc, runtimeDoc, { resetSources: false });
+        assert.ok('jlzefspaft815@gmail.com' in merged.profiles, 'runtime profile must survive merge');
+        assert.equal(merged.profiles['jlzefspaft815@gmail.com'].packSource, 'diffusion');
+
+        const resPreserve = syncCameraSourcesFile(srcPath, dstPath, { resetSources: false });
+        assert.equal(resPreserve.preserved, true);
+        assert.deepEqual(resPreserve.lostProfiles, []);
+        assert.deepEqual(resPreserve.mutatedProfiles, []);
+        assert.deepEqual(resPreserve.beforeProfiles, ['acc001', 'jlzefspaft815@gmail.com']);
+        assert.deepEqual(resPreserve.afterProfiles, ['acc001', 'jlzefspaft815@gmail.com']);
+
+        // 2. Explicit --reset-sources overwrites with repo template
+        const resReset = syncCameraSourcesFile(srcPath, dstPath, { resetSources: true });
+        assert.equal(resReset.resetSources, true);
+        assert.deepEqual(resReset.afterProfiles, ['acc001']);
     } finally {
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }

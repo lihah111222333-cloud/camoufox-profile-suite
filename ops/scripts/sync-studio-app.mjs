@@ -70,7 +70,7 @@ function syncFileAtomic(src, dst, mode = null) {
     return true;
 }
 
-function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false } = {}) {
+function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false, skipRelPaths = null } = {}) {
     if (!fs.existsSync(srcDir)) return 0;
     let updated = 0;
     fs.mkdirSync(dstDir, { recursive: true });
@@ -81,8 +81,9 @@ function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false } = {})
         const s = path.join(srcDir, entry.name);
         const d = path.join(dstDir, entry.name);
         const rel = `${relPrefix}/${entry.name}`;
+        if (skipRelPaths && skipRelPaths.has(rel)) continue;
         if (entry.isDirectory()) {
-            updated += syncTreeRecursive(s, d, rel, { execMode });
+            updated += syncTreeRecursive(s, d, rel, { execMode, skipRelPaths });
         } else if (entry.isFile()) {
             const isBin = execMode && (
                 entry.name === 'netd'
@@ -110,6 +111,107 @@ function syncTreeRecursive(srcDir, dstDir, relPrefix, { execMode = false } = {})
     }
     return updated;
 }
+
+export function mergeCameraSourcesDoc(repoDoc, runtimeDoc, { resetSources = false } = {}) {
+    const safeRepo = repoDoc && typeof repoDoc === 'object' && !Array.isArray(repoDoc) ? repoDoc : {};
+    const repoProfiles = safeRepo.profiles && typeof safeRepo.profiles === 'object' && !Array.isArray(safeRepo.profiles)
+        ? safeRepo.profiles
+        : {};
+    if (resetSources) {
+        return {
+            ...safeRepo,
+            default: safeRepo.default ?? null,
+            profiles: structuredClone(repoProfiles)
+        };
+    }
+    const safeRuntime = runtimeDoc && typeof runtimeDoc === 'object' && !Array.isArray(runtimeDoc) ? runtimeDoc : {};
+    const runtimeProfiles = safeRuntime.profiles && typeof safeRuntime.profiles === 'object' && !Array.isArray(safeRuntime.profiles)
+        ? safeRuntime.profiles
+        : {};
+    const mergedProfiles = {
+        ...structuredClone(repoProfiles),
+        ...structuredClone(runtimeProfiles)
+    };
+    const mergedDefault = safeRuntime.default !== undefined && safeRuntime.default !== null
+        ? structuredClone(safeRuntime.default)
+        : (safeRepo.default !== undefined ? structuredClone(safeRepo.default) : null);
+    return {
+        ...structuredClone(safeRepo),
+        ...structuredClone(safeRuntime),
+        default: mergedDefault,
+        profiles: mergedProfiles
+    };
+}
+
+function readJsonFileSafe(filePath) {
+    try {
+        if (!fs.existsSync(filePath)) return null;
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+export function syncCameraSourcesFile(srcPath, dstPath, { resetSources = false } = {}) {
+    const repoDoc = readJsonFileSafe(srcPath) || { default: null, profiles: {} };
+    const runtimeDoc = readJsonFileSafe(dstPath);
+    const beforeProfilesMap = runtimeDoc?.profiles && typeof runtimeDoc.profiles === 'object' && !Array.isArray(runtimeDoc.profiles)
+        ? runtimeDoc.profiles
+        : {};
+    const beforeProfiles = Object.keys(beforeProfilesMap).sort();
+
+    const merged = mergeCameraSourcesDoc(repoDoc, runtimeDoc, { resetSources });
+    const nextBuf = Buffer.from(JSON.stringify(merged, null, 2) + '\n', 'utf8');
+
+    let updated = false;
+    const dstExists = fs.existsSync(dstPath);
+    let same = false;
+    if (dstExists) {
+        try {
+            same = fs.readFileSync(dstPath).equals(nextBuf);
+        } catch {
+            same = false;
+        }
+    }
+    if (!same) {
+        fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+        const tmp = `${dstPath}.sync-${process.pid}-${Date.now()}.tmp`;
+        fs.writeFileSync(tmp, nextBuf);
+        fs.renameSync(tmp, dstPath);
+        updated = true;
+    }
+
+    const afterDoc = readJsonFileSafe(dstPath) || { default: null, profiles: {} };
+    const afterProfilesMap = afterDoc.profiles && typeof afterDoc.profiles === 'object' && !Array.isArray(afterDoc.profiles)
+        ? afterDoc.profiles
+        : {};
+    const afterProfiles = Object.keys(afterProfilesMap).sort();
+    const lostProfiles = [];
+    const mutatedProfiles = [];
+    if (!resetSources) {
+        for (const key of beforeProfiles) {
+            if (!(key in afterProfilesMap)) {
+                lostProfiles.push(key);
+            } else if (JSON.stringify(afterProfilesMap[key]) !== JSON.stringify(beforeProfilesMap[key])) {
+                mutatedProfiles.push(key);
+            }
+        }
+    }
+    const preserved = resetSources ? true : (lostProfiles.length === 0 && mutatedProfiles.length === 0);
+    return {
+        updated,
+        resetSources,
+        beforeProfiles,
+        afterProfiles,
+        lostProfiles,
+        mutatedProfiles,
+        preserved
+    };
+}
+
+async function main() {
+const resetSources = process.argv.includes('--reset-sources');
 
 if (!fs.existsSync(APP_SUITE_ROOT)) {
     console.error(`Target Camoufox Studio suite directory not found: ${APP_SUITE_ROOT}`);
@@ -160,11 +262,32 @@ const distCopiedCount = syncTreeRecursive(
 );
 // 摄像头注入模块：唯一口径是 suite/shared/camera-inject（与热更新补丁、云端 tarball、app 包一致）。
 // 老版本候选路径 Resources/resources/camera/inject 只用软链指过去，避免出现两份互不可见的 sources.json。
-const cameraInjectCopiedCount = syncTreeRecursive(
+// sources.json 默认按运行中 App 绑定做 merge 保留，仅在显式 --reset-sources 时才允许覆盖。
+const cameraInjectCodeCopied = syncTreeRecursive(
     path.join(REPO_ROOT, 'camera', 'inject'),
     path.join(APP_SUITE_ROOT, 'shared', 'camera-inject'),
-    'shared/camera-inject'
+    'shared/camera-inject',
+    { skipRelPaths: new Set(['shared/camera-inject/sources.json']) }
 );
+const sourcesSrcPath = path.join(REPO_ROOT, 'camera', 'inject', 'sources.json');
+const sourcesDstPath = path.join(APP_SUITE_ROOT, 'shared', 'camera-inject', 'sources.json');
+const sourcesSyncRes = fs.existsSync(sourcesSrcPath)
+    ? syncCameraSourcesFile(sourcesSrcPath, sourcesDstPath, { resetSources })
+    : {
+        updated: false,
+        resetSources,
+        beforeProfiles: [],
+        afterProfiles: [],
+        lostProfiles: [],
+        mutatedProfiles: [],
+        preserved: true
+    };
+if (sourcesSyncRes.updated) {
+    console.log(
+        `Synced: shared/camera-inject/sources.json (${resetSources ? 'reset from repo via --reset-sources' : 'merged preserving runtime profile bindings'})`
+    );
+}
+const cameraInjectCopiedCount = cameraInjectCodeCopied + (sourcesSyncRes.updated ? 1 : 0);
 const cameraLegacyAlias = path.join(APP_SUITE_ROOT, '..', 'camera', 'inject');
 try {
     fs.mkdirSync(path.dirname(cameraLegacyAlias), { recursive: true });
@@ -539,4 +662,21 @@ async function triggerRunningBridgeReload() {
     }
 }
 
+console.log(
+    `[sync-studio-app] sources.json binding self-check: ${sourcesSyncRes.preserved ? 'OK (unchanged/preserved)' : 'FAILED'} ` +
+    `(resetSources=${Boolean(sourcesSyncRes.resetSources)}, before=[${sourcesSyncRes.beforeProfiles.join(', ')}], ` +
+    `after=[${sourcesSyncRes.afterProfiles.join(', ')}], lost=[${sourcesSyncRes.lostProfiles.join(', ')}], ` +
+    `mutated=[${sourcesSyncRes.mutatedProfiles.join(', ')}])`
+);
+if (!sourcesSyncRes.preserved) {
+    console.error('[sync-studio-app] ERROR: runtime camera profile bindings in sources.json were not preserved!');
+    process.exit(1);
+}
+
 await triggerRunningBridgeReload();
+}
+
+const isDirectEntry = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isDirectEntry) {
+    await main();
+}
