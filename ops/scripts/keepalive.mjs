@@ -64,7 +64,10 @@ async function keepOne(acct, items) {
   const t = items.find((x) => x.sn === wantSn);
   if (!t || !t.scanner_entry) { log(email + ' | SKIP | 建号隧道不可用（' + (wantSn || '未记录') + '）'); return 'skip'; }
   const ip = (await curl(['-s', '--max-time', '12', '-x', t.scanner_entry, 'https://api.ipify.org'])).trim();
-  if (wantIp && ip && ip !== wantIp) { log(email + ' | SKIP | 出口 IP 变了：建号 ' + wantIp + ' → 现在 ' + ip); return 'skip'; }
+  // PROBE_REQUIRED：探活拿不到出口 IP = 这条隧道此刻不通（设备离线/租约失效），
+  // 绝不能当成"与建号一致"就往下开浏览器 —— 那会变成用别的出口登录，等于把号废掉。
+  if (!ip) { log(email + ' | SKIP | 隧道探活失败（' + wantSn + ' 此刻不通，设备可能离线），不打开浏览器'); return 'skip'; }
+  if (wantIp && ip !== wantIp) { log(email + ' | SKIP | 出口 IP 变了：建号 ' + wantIp + ' → 现在 ' + ip); return 'skip'; }
   log(email + ' | 出口 ' + wantSn + ' → ' + ip + '（与建号一致）');
   if (DRY) { log(email + ' | DRY-RUN 到此为止'); return 'dry'; }
 
