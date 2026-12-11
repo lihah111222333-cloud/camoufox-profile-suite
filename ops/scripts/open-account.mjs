@@ -49,10 +49,62 @@ function exportCookies() {
 }
 
 log('profile ' + profileId + ' | 登录态文件 ' + (fs.existsSync(statePath) ? '有' : '无'));
+
+// AUTO_RESOLVE_SN：从 profile 元数据里反查「建号时用的那条隧道」。
+// 之前靠人工传 V_SN，结果两次传错/没传，导致同一个号换了 IP —— 这是人为失误，不是系统行为。
+// 现在改成自动解析：扫描 profiles/*/profile.json，找 title == profileId 的记录，
+// 取 created 最早的那条（= 建号那次），从 proxy.username 里取出 scanner+<SN>。
+function resolveSignupSn(profileId) {
+  const dir = path.join(process.env.HOME, '.local/state/gmail-account-creator/profiles');
+  let best = null;
+  try {
+    for (const d of fs.readdirSync(dir)) {
+      const f = path.join(dir, d, 'profile.json');
+      if (!fs.existsSync(f)) continue;
+      let j;
+      try { j = JSON.parse(fs.readFileSync(f, 'utf8')); } catch { continue; }
+      const title = String(j.title || j.name || '');
+      if (!title.includes(profileId)) continue;
+      const user = String((j.proxy && j.proxy.username) || '');
+      const mm = /scanner\+([A-Z0-9]+)/i.exec(user);
+      if (!mm) continue;
+      const created = String(j.createdAt || '');
+      if (!best || created < best.created) best = { sn: mm[1], created };
+    }
+  } catch { /* ignore */ }
+  return best;
+}
+
+const resolved = resolveSignupSn(profileId);
+if (resolved) {
+  log('自动解析建号隧道: ' + resolved.sn + '（记录于 ' + resolved.created + '）');
+  if (process.env.V_SN && process.env.V_SN !== resolved.sn) {
+    log('⚠ 你传的 V_SN=' + process.env.V_SN + ' 与建号隧道不一致，已改用建号隧道');
+  }
+  process.env.V_SN = resolved.sn;
+} else if (!process.env.V_SN) {
+  log('⚠ 没有找到建号隧道记录，且未指定 V_SN');
+}
+
+// HARD_IP_GUARD：没有建号隧道 == 不允许换 IP 打开。
+// 2026-12-11 的教训：同一个号先后用了三条不同隧道（换 IP、换 ASN），
+// Google 从"要求恢复邮箱"升级到"要手机验证码"，账号直接废掉。
+// 所以默认行为改成：打不开建号隧道就报错退出，绝不静默换 IP。
+const resolvedSn = process.env.V_SN || '';
+if (!resolved && !resolvedSn) {
+  log('拒绝打开：找不到建号隧道记录，且未指定 V_SN。');
+  log('若确实要用别的出口（会换 IP，风险自负），加 V_ALLOW_IP_CHANGE=1 再跑。');
+  if (process.env.V_ALLOW_IP_CHANGE !== '1') process.exit(2);
+}
 let entry = '';
 if (process.env.V_SN) {
   const raw = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
   try { const it = JSON.parse(raw).items || []; const t = it.find((x) => x.sn === process.env.V_SN); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
+}
+// 用之前先探活：确认这条隧道当前出口就是建号时的 IP
+if (process.env.V_SN) {
+  const chk = (await curl(['-s', '--max-time', '12', '-x', entry || '', 'https://api.ipify.org'])).trim();
+  if (entry) log('隧道当前出口: ' + (chk || 'FAIL'));
 }
 if (!entry) {
   const raw2 = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=40']);
