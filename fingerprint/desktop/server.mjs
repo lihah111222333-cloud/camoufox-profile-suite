@@ -47,7 +47,7 @@ const CAMERA_PACK_TIMEOUT_MS = Math.max(1000, Number(process.env.CAMERA_PACK_TIM
 const appendCameraPackLog = (entry) => {
     try {
         fs.mkdirSync('/tmp/facecam', { recursive: true });
-        const line = `${new Date().toISOString()} profile=${entry.profile || '-'} node=${entry.node || '-'} status=${entry.status ?? '-'} bytes=${entry.bytes ?? 0} ms=${entry.ms ?? 0} idle=${entry.idle ?? 0} actions=${entry.actions ?? 0} ok=${Boolean(entry.ok)}${entry.error ? ` err=${String(entry.error).replace(/\s+/g, ' ').slice(0, 160)}` : ''}\n`;
+        const line = `${new Date().toISOString()} profile=${entry.profile || '-'} node=${entry.node || '-'}${entry.packSource ? ` pack_source=${entry.packSource}` : ''} status=${entry.status ?? '-'} bytes=${entry.bytes ?? 0} ms=${entry.ms ?? 0} idle=${entry.idle ?? 0} actions=${entry.actions ?? 0} ok=${Boolean(entry.ok)}${entry.error ? ` err=${String(entry.error).replace(/\s+/g, ' ').slice(0, 160)}` : ''}\n`;
         fs.appendFileSync('/tmp/facecam/pack.log', line);
     } catch { /* ignore */ }
 };
@@ -360,57 +360,67 @@ const resolveCameraPackNodes = () => {
     return DEFAULT_CAMERA_PACK_NODES;
 };
 const readLocalDiffusionPackDir = (dir) => {
-    try {
-        const diffDir = path.join(dir, 'packs', 'diffusion');
-        const manifestPath = path.join(diffDir, 'manifest.json');
-        if (!fs.existsSync(manifestPath)) return null;
-        const loadDirJpgs = (subDir, expectedCount) => {
-            if (!fs.existsSync(subDir)) return null;
-            const files = fs.readdirSync(subDir)
-                .filter((f) => /\.(?:jpe?g)$/i.test(f))
-                .sort();
-            if (files.length < expectedCount) return null;
-            const out = [];
-            for (const fname of files.slice(0, expectedCount)) {
-                const buf = fs.readFileSync(path.join(subDir, fname));
-                if (!buf || buf.length < 32) return null;
-                out.push(buf.toString('base64'));
-            }
-            return out;
-        };
-        const idle = loadDirJpgs(path.join(diffDir, 'idle'), CAMERA_PACK_EXPECTED_IDLE);
-        if (!idle || idle.length !== CAMERA_PACK_EXPECTED_IDLE) return null;
-        const flat = { idle };
-        for (const act of CAMERA_PACK_REQUIRED_ACTIONS) {
-            const frames = loadDirJpgs(path.join(diffDir, act), CAMERA_PACK_EXPECTED_ACTION_FRAMES);
-            if (!frames || frames.length !== CAMERA_PACK_EXPECTED_ACTION_FRAMES) return null;
-            flat[act] = frames;
-        }
-        return flat;
-    } catch {
-        return null;
-    }
+    const res = readVerifiedLocalDiffusionPack(dir, { loadFrames: true });
+    return res ? res.flat : null;
 };
 const loadCameraPack = async (profileName, profileId = null) => {
-    const cached = cameraPackCache.get(profileName);
-    if (cached && Array.isArray(cached.pack?.idle) && cached.pack.idle.length > 0 && cached.actionCount > 0 && Date.now() - cached.at < 120000) {
-        return cached.pack;
-    }
-    // Prefer local verified diffusion pack when profile explicitly selects packSource='diffusion'
+    // Always prioritize a verified local packs/diffusion/ pack regardless of config.json.packSource.
     for (const key of [profileId, profileName].filter(Boolean)) {
         try {
             const dir = getFacecamDir(key);
-            const cfgPath = path.join(dir, 'config.json');
-            const cfgDoc = fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf8')) : null;
-            if (cfgDoc?.packSource === 'diffusion') {
-                const localDiff = readLocalDiffusionPackDir(dir);
-                if (localDiff) {
-                    Object.defineProperty(localDiff, '_fromDiskDir', { value: dir, enumerable: false });
-                    Object.defineProperty(localDiff, '_packSource', { value: 'diffusion', enumerable: false });
-                    return localDiff;
+            const meta = readVerifiedLocalDiffusionPack(dir, { loadFrames: false });
+            if (meta) {
+                const cacheHit = [profileId, profileName]
+                    .filter(Boolean)
+                    .map((k) => cameraPackCache.get(k))
+                    .find((c) => c && c.packSource === 'diffusion' && c.diffDir === meta.diffDir && Array.isArray(c.pack?.idle) && c.pack.idle.length > 0 && c.actionCount > 0 && Date.now() - c.at < 120000);
+                if (cacheHit) {
+                    appendCameraPackLog({
+                        profile: profileName || profileId,
+                        node: `local-diffusion:${meta.diffDir}`,
+                        packSource: 'local-diffusion',
+                        status: 200,
+                        bytes: meta.bytes,
+                        ms: 0,
+                        idle: meta.idleCount,
+                        actions: meta.actionNames.length,
+                        ok: true
+                    });
+                    return cacheHit.pack;
+                }
+                const t0 = Date.now();
+                const loaded = readVerifiedLocalDiffusionPack(dir, { loadFrames: true });
+                if (loaded?.flat) {
+                    const ms = Date.now() - t0;
+                    appendCameraPackLog({
+                        profile: profileName || profileId,
+                        node: `local-diffusion:${loaded.diffDir}`,
+                        packSource: 'local-diffusion',
+                        status: 200,
+                        bytes: loaded.bytes,
+                        ms,
+                        idle: loaded.idleCount,
+                        actions: loaded.actionNames.length,
+                        ok: true
+                    });
+                    emitCameraTelemetry('camera_pack_fetch', { bytes: loaded.bytes, ms, ok: true, err_code: null }, profileId || profileName);
+                    const entry = {
+                        at: Date.now(),
+                        pack: loaded.flat,
+                        actionCount: loaded.actionNames.length,
+                        packSource: 'diffusion',
+                        diffDir: loaded.diffDir
+                    };
+                    if (profileName) cameraPackCache.set(profileName, entry);
+                    if (profileId) cameraPackCache.set(profileId, entry);
+                    return loaded.flat;
                 }
             }
         } catch { /* fallback to remote/disk */ }
+    }
+    const cached = cameraPackCache.get(profileName);
+    if (cached && Array.isArray(cached.pack?.idle) && cached.pack.idle.length > 0 && cached.actionCount > 0 && Date.now() - cached.at < 120000) {
+        return cached.pack;
     }
     const nodes = resolveCameraPackNodes();
     const attempts = [];
@@ -498,6 +508,7 @@ import {
     writeFileAtomicSync,
     deriveCameraIds,
     resolveCameraModelForPreset,
+    readVerifiedLocalDiffusionPack,
     prepareFacecamDiskConfig,
     writeFacecamDiskPack,
     writeFacecamAction
@@ -9520,7 +9531,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                         preset,
                                         os: preset?.os || profile?.os || null,
                                         kycExternalWebcam: process.env.CAMERA_KYC_EXTERNAL_WEBCAM !== '0',
-                                        preserveAction: true
+                                        preserveAction: true,
+                                        ...(pack?._packSource ? { packSource: pack._packSource } : {})
                                     }
                                 );
                                 wroteFreshDiskPack = Boolean(kernelCameraFeed?.ok);
@@ -20548,7 +20560,7 @@ const server = http.createServer(async (req, res) => {
                         if (saved.mode === 'pack' && saved.packSource === 'diffusion') {
                             const localDiff = readLocalDiffusionPackDir(getFacecamDir(facecamKey));
                             if (localDiff) {
-                                writeFacecamDiskPack(facecamKey, saved, localDiff, { preserveAction: true });
+                                writeFacecamDiskPack(facecamKey, saved, localDiff, { preserveAction: true, packSource: 'diffusion' });
                                 cameraPackCache.delete(body.profile);
                                 cameraPackCache.delete(facecamKey);
                             } else {

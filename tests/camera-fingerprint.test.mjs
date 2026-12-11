@@ -6,8 +6,12 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+    DIFFUSION_PACK_EXPECTED_ACTION_FRAMES,
+    DIFFUSION_PACK_EXPECTED_IDLE,
+    DIFFUSION_PACK_REQUIRED_ACTIONS,
     deriveCameraIds,
     prepareFacecamDiskConfig,
+    readVerifiedLocalDiffusionPack,
     resolveCameraModelForPreset,
     writeFacecamDiskPack
 } from '../fingerprint/desktop/camera-fingerprint.mjs';
@@ -1405,4 +1409,155 @@ test('camera pack sync & self-check run strictly post-launch without blocking br
     // 5. child.sys.mjs must hot-install on CamInj:PackUpdated when pack arrives after launch
     const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
     assert.ok(childSrc.includes('this._maybeInstall(true)'), 'CamInj:PackUpdated must hot-install when pack arrives post-launch');
+});
+
+const seedSyntheticLocalDiffusionPack = (profileDir, { recordingBatch = 'user-real-01', tag = 'DIFF' } = {}) => {
+    const diffDir = path.join(profileDir, 'packs', 'diffusion');
+    fs.mkdirSync(path.join(diffDir, 'idle'), { recursive: true });
+    const makeFakeJpeg = (label) => {
+        const body = Buffer.from(`${tag}:${label}`.padEnd(40, 'X'), 'utf8');
+        return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), body, Buffer.from([0xff, 0xd9])]);
+    };
+    const frames = { idle: DIFFUSION_PACK_EXPECTED_IDLE };
+    for (let i = 0; i < DIFFUSION_PACK_EXPECTED_IDLE; i += 1) {
+        fs.writeFileSync(path.join(diffDir, 'idle', `frame_${String(i).padStart(4, '0')}.jpg`), makeFakeJpeg(`idle_${i}`));
+    }
+    for (const act of DIFFUSION_PACK_REQUIRED_ACTIONS) {
+        frames[act] = DIFFUSION_PACK_EXPECTED_ACTION_FRAMES;
+        const actDir = path.join(diffDir, act);
+        fs.mkdirSync(actDir, { recursive: true });
+        for (let i = 0; i < DIFFUSION_PACK_EXPECTED_ACTION_FRAMES; i += 1) {
+            fs.writeFileSync(path.join(actDir, `frame_${String(i).padStart(4, '0')}.jpg`), makeFakeJpeg(`${act}_${i}`));
+        }
+    }
+    const manifest = {
+        generatedAt: new Date().toISOString(),
+        size: '1280x720',
+        packSource: 'diffusion',
+        recordingBatch,
+        frames,
+        gates: { passed: true }
+    };
+    fs.writeFileSync(path.join(diffDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+    return {
+        diffDir,
+        expectedIdle0B64: makeFakeJpeg('idle_0').toString('base64'),
+        expectedTurn0B64: makeFakeJpeg('turn_0').toString('base64')
+    };
+};
+
+test('config.json writes preserve packSource, recordingBatch, and custom fields even when opts.preset is passed', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-cfg-preserve-'));
+    try {
+        const profileId = 'camoufox-preserve-test';
+        const profileDir = path.join(tmpRoot, profileId);
+        fs.mkdirSync(profileDir, { recursive: true });
+        fs.writeFileSync(path.join(profileDir, 'config.json'), JSON.stringify({
+            mode: 'pack',
+            packSource: 'diffusion',
+            recordingBatch: 'user-real-01',
+            customKeepField: 'keep-me-42'
+        }, null, 2));
+
+        const preset = {
+            presetId: 'mac-mbp16-m4-max-16c-128g',
+            deviceModel: 'MacBook Pro 16" (M4 Max, 2024)',
+            os: 'macos'
+        };
+        const seeded = prepareFacecamDiskConfig(
+            profileId,
+            { width: 1280, height: 720, fps: 30 },
+            { facecamRoot: tmpRoot, preset, os: 'macos' }
+        );
+        assert.equal(seeded.packSource, 'diffusion');
+        assert.equal(seeded.recordingBatch, 'user-real-01');
+        const cfgAfterSeed = JSON.parse(fs.readFileSync(path.join(profileDir, 'config.json'), 'utf8'));
+        assert.equal(cfgAfterSeed.packSource, 'diffusion', 'prepareFacecamDiskConfig must preserve packSource with opts.preset');
+        assert.equal(cfgAfterSeed.recordingBatch, 'user-real-01', 'prepareFacecamDiskConfig must preserve recordingBatch');
+        assert.equal(cfgAfterSeed.customKeepField, 'keep-me-42', 'prepareFacecamDiskConfig must preserve custom fields');
+        assert.equal(cfgAfterSeed.cameraModel.presetId, 'mac-mbp16-m4-max-16c-128g');
+
+        const written = writeFacecamDiskPack(
+            profileId,
+            { width: 1280, height: 720, fps: 30 },
+            { idle: ['AAAA'], turn: ['BBBB'] },
+            { facecamRoot: tmpRoot, preset, os: 'macos', preserveAction: true }
+        );
+        assert.equal(written.ok, true);
+        const cfgAfterWrite = JSON.parse(fs.readFileSync(path.join(profileDir, 'config.json'), 'utf8'));
+        assert.equal(cfgAfterWrite.packSource, 'diffusion', 'writeFacecamDiskPack must preserve packSource with opts.preset');
+        assert.equal(cfgAfterWrite.recordingBatch, 'user-real-01', 'writeFacecamDiskPack must preserve recordingBatch');
+        assert.equal(cfgAfterWrite.customKeepField, 'keep-me-42', 'writeFacecamDiskPack must preserve custom fields');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('local verified packs/diffusion refuses remote pack overwrite, logs pack_source=local-diffusion, and prioritizes local pack in server.mjs', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-diff-protect-'));
+    try {
+        const profileId = 'camoufox-diff-protect';
+        const profileDir = path.join(tmpRoot, profileId);
+        const packLogPath = path.join(tmpRoot, 'pack.log');
+        const { expectedIdle0B64, expectedTurn0B64 } = seedSyntheticLocalDiffusionPack(profileDir, {
+            recordingBatch: 'user-real-01',
+            tag: 'DIFF272'
+        });
+
+        // Even with NO config.json at all, readVerifiedLocalDiffusionPack validates and loads the local pack
+        const verified = readVerifiedLocalDiffusionPack(profileDir, { loadFrames: true });
+        assert.ok(verified, 'verified local diffusion pack must load without config.json');
+        assert.equal(verified.idleCount, DIFFUSION_PACK_EXPECTED_IDLE);
+        assert.equal(verified.actionNames.length, DIFFUSION_PACK_REQUIRED_ACTIONS.length);
+        assert.equal(verified.flat.idle[0], expectedIdle0B64);
+
+        // Simulate stale legacy 29.6MB pack sitting on disk + missing packSource in config.json
+        fs.writeFileSync(path.join(profileDir, 'config.json'), JSON.stringify({ mode: 'pack' }, null, 2));
+        fs.writeFileSync(path.join(profileDir, 'idle.json'), JSON.stringify(['LEGACY_OLD_IDLE']));
+        fs.writeFileSync(path.join(profileDir, 'actions.json'), JSON.stringify({ turn: ['LEGACY_OLD_TURN'] }));
+
+        const preset = {
+            presetId: 'mac-mbp16-m4-max-16c-128g',
+            deviceModel: 'MacBook Pro 16" (M4 Max, 2024)',
+            os: 'macos'
+        };
+        // Attempting to write a remote/legacy pack MUST be refused and replaced by verified local diffusion pack
+        const res = writeFacecamDiskPack(
+            profileId,
+            { width: 1280, height: 720, fps: 30 },
+            { idle: ['REMOTE_LEGACY_FRAME'], turn: ['REMOTE_LEGACY_TURN'] },
+            { facecamRoot: tmpRoot, preset, os: 'macos', preserveAction: true, packLogPath }
+        );
+        assert.equal(res.ok, true);
+        assert.equal(res.rejectedRemoteOverwrite, true, 'must reject overwriting local verified diffusion pack');
+        assert.equal(res.packSource, 'diffusion');
+        assert.equal(res.idleCount, DIFFUSION_PACK_EXPECTED_IDLE);
+        assert.equal(res.actionNames.length, DIFFUSION_PACK_REQUIRED_ACTIONS.length);
+
+        const cfg = JSON.parse(fs.readFileSync(path.join(profileDir, 'config.json'), 'utf8'));
+        assert.equal(cfg.packSource, 'diffusion', 'config.json must recover packSource=diffusion from local pack');
+        assert.equal(cfg.recordingBatch, 'user-real-01');
+
+        const idleDisk = JSON.parse(fs.readFileSync(path.join(profileDir, 'idle.json'), 'utf8'));
+        const actionsDisk = JSON.parse(fs.readFileSync(path.join(profileDir, 'actions.json'), 'utf8'));
+        assert.equal(idleDisk.length, DIFFUSION_PACK_EXPECTED_IDLE);
+        assert.equal(idleDisk[0], expectedIdle0B64, 'idle.json must hold local diffusion frame, not remote legacy frame');
+        assert.equal(actionsDisk.turn[0], expectedTurn0B64, 'actions.json must hold local diffusion frame, not remote legacy frame');
+
+        const logText = fs.readFileSync(packLogPath, 'utf8');
+        assert.ok(logText.includes('pack_source=local-diffusion'), `pack.log must record pack_source=local-diffusion, got: ${logText}`);
+
+        // Verify server.mjs loadCameraPack prioritizes local packs/diffusion without gating on config.json.packSource
+        const serverSrc = fs.readFileSync(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'server.mjs'), 'utf8');
+        const fnStart = serverSrc.indexOf('const loadCameraPack = async');
+        const fnEnd = serverSrc.indexOf('import {\n    FACECAM_ROOT', fnStart);
+        const fnBody = serverSrc.slice(fnStart, fnEnd > fnStart ? fnEnd : fnStart + 4200);
+        const diffIdx = fnBody.indexOf('readVerifiedLocalDiffusionPack');
+        const remoteIdx = fnBody.indexOf('resolveCameraPackNodes()');
+        assert.ok(diffIdx > 0 && remoteIdx > diffIdx, 'loadCameraPack must check local diffusion pack before remote nodes');
+        assert.ok(!fnBody.includes("cfgDoc?.packSource === 'diffusion'"), 'loadCameraPack must not gate local diffusion pack on config.json.packSource');
+        assert.ok(fnBody.includes("packSource: 'local-diffusion'"), 'loadCameraPack must log pack_source=local-diffusion');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
 });

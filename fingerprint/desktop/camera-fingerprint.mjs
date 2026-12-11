@@ -447,6 +447,96 @@ export const resolveCameraModelForPreset = (preset, opts = {}) => {
     }
 };
 
+export const DIFFUSION_PACK_REQUIRED_ACTIONS = ['blink', 'down', 'left', 'mouth', 'nod', 'right', 'turn', 'up'];
+export const DIFFUSION_PACK_EXPECTED_IDLE = 16;
+export const DIFFUSION_PACK_EXPECTED_ACTION_FRAMES = 32;
+
+const appendLocalDiffusionPackLog = (profileId, dir, reason, opts = {}) => {
+    const facecamRoot = opts.facecamRoot || FACECAM_ROOT;
+    const line = `${new Date().toISOString()} profile=${profileId || '-'} pack_source=local-diffusion reason=${reason} dir=${dir} idle=${opts.idle ?? 0} actions=${opts.actions ?? 0} ok=true`;
+    try {
+        console.log('[camera.pack]', line);
+    } catch { /* ignore */ }
+    const logPath = opts.packLogPath
+        || (path.resolve(facecamRoot) === path.resolve(FACECAM_ROOT) ? path.join(FACECAM_ROOT, 'pack.log') : null);
+    if (logPath) {
+        try {
+            fs.mkdirSync(path.dirname(logPath), { recursive: true });
+            fs.appendFileSync(logPath, `${line}\n`);
+        } catch { /* ignore */ }
+    }
+};
+
+export const readVerifiedLocalDiffusionPack = (dir, { loadFrames = true } = {}) => {
+    try {
+        if (!dir) return null;
+        const diffDir = path.join(dir, 'packs', 'diffusion');
+        const manifestPath = path.join(diffDir, 'manifest.json');
+        if (!fs.existsSync(manifestPath)) return null;
+        const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+        if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return null;
+        if (manifest.gates && typeof manifest.gates === 'object' && manifest.gates.passed === false) {
+            return null;
+        }
+        if (manifest.frames && typeof manifest.frames === 'object') {
+            if (Number(manifest.frames.idle) < DIFFUSION_PACK_EXPECTED_IDLE) return null;
+            for (const act of DIFFUSION_PACK_REQUIRED_ACTIONS) {
+                if (Number(manifest.frames[act]) < DIFFUSION_PACK_EXPECTED_ACTION_FRAMES) return null;
+            }
+        }
+        let totalBytes = 0;
+        const loadDirJpgs = (subDir, expectedCount) => {
+            if (!fs.existsSync(subDir)) return null;
+            const files = fs.readdirSync(subDir)
+                .filter((f) => /\.(?:jpe?g)$/i.test(f))
+                .sort();
+            if (files.length < expectedCount) return null;
+            const out = loadFrames ? [] : null;
+            for (const fname of files.slice(0, expectedCount)) {
+                const fpath = path.join(subDir, fname);
+                if (loadFrames) {
+                    const buf = fs.readFileSync(fpath);
+                    if (!buf || buf.length < 32 || buf[0] !== 0xff || buf[1] !== 0xd8) return null;
+                    totalBytes += buf.length;
+                    out.push(buf.toString('base64'));
+                } else {
+                    const st = fs.statSync(fpath);
+                    if (!st.isFile() || st.size < 32) return null;
+                    totalBytes += st.size;
+                }
+            }
+            return loadFrames ? out : expectedCount;
+        };
+        const idleRes = loadDirJpgs(path.join(diffDir, 'idle'), DIFFUSION_PACK_EXPECTED_IDLE);
+        if (!idleRes) return null;
+        const flat = loadFrames ? { idle: idleRes } : null;
+        for (const act of DIFFUSION_PACK_REQUIRED_ACTIONS) {
+            const actRes = loadDirJpgs(path.join(diffDir, act), DIFFUSION_PACK_EXPECTED_ACTION_FRAMES);
+            if (!actRes) return null;
+            if (loadFrames) flat[act] = actRes;
+        }
+        if (loadFrames && flat) {
+            Object.defineProperty(flat, '_packSource', { value: 'diffusion', enumerable: false });
+            Object.defineProperty(flat, '_fromDiffusionDir', { value: diffDir, enumerable: false });
+        }
+        const recordingBatch = typeof manifest.recordingBatch === 'string' && manifest.recordingBatch.trim()
+            ? manifest.recordingBatch.trim()
+            : null;
+        return {
+            diffDir,
+            manifestPath,
+            manifest,
+            recordingBatch,
+            idleCount: DIFFUSION_PACK_EXPECTED_IDLE,
+            actionNames: [...DIFFUSION_PACK_REQUIRED_ACTIONS],
+            bytes: totalBytes,
+            flat
+        };
+    } catch {
+        return null;
+    }
+};
+
 const readExistingFacecamConfig = (dir) => {
     try {
         const cfgPath = path.join(dir, 'config.json');
@@ -466,9 +556,13 @@ const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
     const height = Number(cameraOptions?.height) > 0 ? Math.round(Number(cameraOptions.height)) : 480;
     const fps = Number(cameraOptions?.fps) > 0 ? Math.min(60, Math.round(Number(cameraOptions.fps))) : 30;
 
+    // Always read existing config.json so packSource, recordingBatch, and custom fields are
+    // preserved across every write even when opts.preset is passed on browser launch.
+    const diskCfg = readExistingFacecamConfig(dir);
     // When opts.preset is omitted (e.g. background pack refresh), preserve the saved
     // cameraModel/preset from existing config.json instead of clobbering it with "USB Camera".
-    const existingCfg = opts.preset ? null : readExistingFacecamConfig(dir);
+    const existingCfg = opts.preset ? null : diskCfg;
+    const localDiffMeta = readVerifiedLocalDiffusionPack(dir, { loadFrames: false });
     const existingModel = existingCfg?.cameraModel && typeof existingCfg.cameraModel === 'object'
         ? existingCfg.cameraModel
         : null;
@@ -531,28 +625,47 @@ const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
     const cameraModelExpectedLabels = cameraModelValidation.expectedLabels;
     const cameraModelError = cameraModel.validationError || cameraModelValidation.reason || null;
     const ids = deriveCameraIds(profileKey);
-    const rawMode = String(cameraOptions?.mode || existingCfg?.mode || 'pack').trim().toLowerCase();
+    const rawMode = String(cameraOptions?.mode || diskCfg?.mode || 'pack').trim().toLowerCase();
     const mode = rawMode === 'live' ? 'live' : 'pack';
-    const rawCap = String(cameraOptions?.liveCapture || existingCfg?.liveCapture || 'daemon').trim().toLowerCase();
+    const rawCap = String(cameraOptions?.liveCapture || diskCfg?.liveCapture || 'daemon').trim().toLowerCase();
     const liveCapture = rawCap === 'browser' ? 'browser' : 'daemon';
-    const rawLiveUrl = String(cameraOptions?.liveUrl || existingCfg?.liveUrl || 'http://127.0.0.1:18765/stream.bin').trim();
+    const rawLiveUrl = String(cameraOptions?.liveUrl || diskCfg?.liveUrl || 'http://127.0.0.1:18765/stream.bin').trim();
     const liveUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawLiveUrl)
         ? rawLiveUrl
         : 'http://127.0.0.1:18765/stream.bin';
     const rawSwapUrl = String(
-        cameraOptions?.swapUrl || existingCfg?.swapUrl || liveUrl.replace(/\/stream\.bin(?:\?.*)?$/i, '/swap')
+        cameraOptions?.swapUrl || diskCfg?.swapUrl || liveUrl.replace(/\/stream\.bin(?:\?.*)?$/i, '/swap')
     ).trim();
     const swapUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawSwapUrl)
         ? rawSwapUrl
         : 'http://127.0.0.1:18765/swap';
-    const rawPackSource = String(cameraOptions?.packSource || existingCfg?.packSource || '').trim().toLowerCase();
-    const packSource = rawPackSource === 'diffusion' || rawPackSource === 'legacy' ? rawPackSource : null;
+    const rawPackSource = String(
+        opts?.packSource || cameraOptions?.packSource || diskCfg?.packSource || ''
+    ).trim().toLowerCase();
+    const packSource = rawPackSource === 'diffusion' || rawPackSource === 'legacy'
+        ? rawPackSource
+        : (localDiffMeta ? 'diffusion' : null);
+    const recordingBatch = String(
+        opts?.recordingBatch || cameraOptions?.recordingBatch || diskCfg?.recordingBatch || localDiffMeta?.recordingBatch || ''
+    ).trim() || null;
+
+    const preservedCustom = {};
+    if (diskCfg && typeof diskCfg === 'object' && !Array.isArray(diskCfg)) {
+        for (const [k, v] of Object.entries(diskCfg)) {
+            if (v !== undefined) preservedCustom[k] = v;
+        }
+    }
+    if (!packSource) delete preservedCustom.packSource;
+    if (!recordingBatch) delete preservedCustom.recordingBatch;
+
     const configDoc = {
+        ...preservedCustom,
         mode,
         liveCapture,
         liveUrl,
         swapUrl,
         ...(packSource ? { packSource } : {}),
+        ...(recordingBatch ? { recordingBatch } : {}),
         width,
         height,
         fps,
@@ -576,6 +689,8 @@ const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
         liveUrl,
         swapUrl,
         packSource,
+        recordingBatch,
+        hasLocalDiffusionPack: Boolean(localDiffMeta),
         width,
         height,
         fps,
@@ -609,13 +724,38 @@ export const prepareFacecamDiskConfig = (profileId, cameraOptions, opts = {}) =>
     } catch {
         hasDiskPack = false;
     }
+    const effectiveHasPack = hasDiskPack || resolved.hasLocalDiffusionPack;
 
     const { configDoc: _unusedConfigDoc, ...publicMeta } = resolved;
     return {
-        ok: resolved.mode === 'live' ? true : hasDiskPack,
+        ok: resolved.mode === 'live' ? true : effectiveHasPack,
         hasDiskPack,
         ...publicMeta
     };
+};
+
+const diskPackMatchesLocalDiffusion = (dir, localDiffFlat) => {
+    try {
+        const idlePath = path.join(dir, 'idle.json');
+        const actionsPath = path.join(dir, 'actions.json');
+        if (!fs.existsSync(idlePath) || !fs.existsSync(actionsPath)) return false;
+        const idle = JSON.parse(fs.readFileSync(idlePath, 'utf8'));
+        if (!Array.isArray(idle) || idle.length !== localDiffFlat.idle.length) return false;
+        if (idle[0] !== localDiffFlat.idle[0] || idle[idle.length - 1] !== localDiffFlat.idle[localDiffFlat.idle.length - 1]) {
+            return false;
+        }
+        const actions = JSON.parse(fs.readFileSync(actionsPath, 'utf8'));
+        if (!actions || typeof actions !== 'object') return false;
+        for (const act of DIFFUSION_PACK_REQUIRED_ACTIONS) {
+            const arr = actions[act];
+            const expected = localDiffFlat[act];
+            if (!Array.isArray(arr) || arr.length !== expected.length) return false;
+            if (arr[0] !== expected[0]) return false;
+        }
+        return true;
+    } catch {
+        return false;
+    }
 };
 
 export const writeFacecamDiskPack = (profileId, cameraOptions, pack, opts = {}) => {
@@ -639,6 +779,63 @@ export const writeFacecamDiskPack = (profileId, cameraOptions, pack, opts = {}) 
         cameraModelValidation,
         configDoc
     } = resolved;
+
+    const localDiff = readVerifiedLocalDiffusionPack(dir, { loadFrames: true });
+    const isLocalDiffusionInput = Boolean(
+        pack?._packSource === 'diffusion'
+        || opts?.packSource === 'diffusion'
+        || (pack?._fromDiffusionDir && localDiff && path.resolve(pack._fromDiffusionDir) === path.resolve(localDiff.diffDir))
+    );
+
+    if (localDiff && !isLocalDiffusionInput) {
+        // Refuse to overwrite a verified local diffusion pack with a remote/legacy pack.
+        fs.mkdirSync(dir, { recursive: true });
+        const protectedConfigDoc = {
+            ...configDoc,
+            packSource: 'diffusion',
+            ...(localDiff.recordingBatch && !configDoc.recordingBatch ? { recordingBatch: localDiff.recordingBatch } : {})
+        };
+        writeFileAtomicSync(path.join(dir, 'config.json'), JSON.stringify(protectedConfigDoc, null, 2));
+        if (!diskPackMatchesLocalDiffusion(dir, localDiff.flat)) {
+            const diffActions = {};
+            for (const act of localDiff.actionNames) diffActions[act] = localDiff.flat[act];
+            writeFileAtomicSync(path.join(dir, 'idle.json'), JSON.stringify(localDiff.flat.idle));
+            writeFileAtomicSync(path.join(dir, 'actions.json'), JSON.stringify(diffActions));
+        }
+        const actionPath = path.join(dir, 'action');
+        if (!opts.preserveAction || !fs.existsSync(actionPath)) {
+            writeFileAtomicSync(actionPath, '');
+        }
+        appendLocalDiffusionPackLog(profileId, dir, 'refuse_remote_overwrite', {
+            facecamRoot: opts.facecamRoot,
+            packLogPath: opts.packLogPath,
+            idle: localDiff.idleCount,
+            actions: localDiff.actionNames.length
+        });
+        return {
+            ok: true,
+            dir,
+            packSource: 'diffusion',
+            rejectedRemoteOverwrite: true,
+            idleCount: localDiff.idleCount,
+            actionNames: [...localDiff.actionNames],
+            width,
+            height,
+            fps,
+            label,
+            deviceId,
+            groupId,
+            maxWidth,
+            maxHeight,
+            maxFps,
+            videoInputCount,
+            cameraModel,
+            cameraModelError,
+            cameraModelLabelMismatch,
+            cameraModelExpectedLabels,
+            cameraModelValidation
+        };
+    }
 
     let idle = [];
     const actions = {};
@@ -675,17 +872,34 @@ export const writeFacecamDiskPack = (profileId, cameraOptions, pack, opts = {}) 
             cameraModelValidation
         };
     }
+    const finalConfigDoc = localDiff && isLocalDiffusionInput
+        ? {
+            ...configDoc,
+            packSource: 'diffusion',
+            ...(localDiff.recordingBatch && !configDoc.recordingBatch ? { recordingBatch: localDiff.recordingBatch } : {})
+        }
+        : configDoc;
     fs.mkdirSync(dir, { recursive: true });
-    writeFileAtomicSync(path.join(dir, 'config.json'), JSON.stringify(configDoc, null, 2));
+    writeFileAtomicSync(path.join(dir, 'config.json'), JSON.stringify(finalConfigDoc, null, 2));
     writeFileAtomicSync(path.join(dir, 'idle.json'), JSON.stringify(idle));
     writeFileAtomicSync(path.join(dir, 'actions.json'), JSON.stringify(actions));
     const actionPath = path.join(dir, 'action');
     if (!opts.preserveAction || !fs.existsSync(actionPath)) {
         writeFileAtomicSync(actionPath, '');
     }
+    if (localDiff && isLocalDiffusionInput) {
+        appendLocalDiffusionPackLog(profileId, dir, 'write_local_diffusion', {
+            facecamRoot: opts.facecamRoot,
+            packLogPath: opts.packLogPath,
+            idle: idle.length,
+            actions: Object.keys(actions).length
+        });
+    }
     return {
         ok: true,
         dir,
+        packSource: finalConfigDoc.packSource || null,
+        rejectedRemoteOverwrite: false,
         idleCount: idle.length,
         actionNames: Object.keys(actions),
         width,
