@@ -13,8 +13,16 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const STORE_PATH = path.join(HERE, 'sources.json');
 
-const DEFAULTS = { fps: 30, width: 1280, height: 720, label: 'FaceTime HD Camera', deviceId: 'default', noise: 2.0 };
-const MODES = new Set(['image', 'frames', 'pack']);
+const DEFAULTS = {
+    fps: 30,
+    width: 1280,
+    height: 720,
+    label: 'FaceTime HD Camera',
+    deviceId: 'default',
+    noise: 2.0,
+    liveUrl: 'http://127.0.0.1:18765/stream.bin'
+};
+const MODES = new Set(['image', 'frames', 'pack', 'live']);
 
 export function loadStore() {
     try {
@@ -28,7 +36,7 @@ export function loadStore() {
 function normalize(source, { requirePayload = true } = {}) {
     if (!source || typeof source !== 'object') throw Object.assign(new Error('source 必须是对象'), { code: 'EBADSOURCE' });
     const mode = String(source.mode || '').toLowerCase();
-    if (!MODES.has(mode)) throw Object.assign(new Error("mode 只能是 'image' / 'frames' / 'pack'"), { code: 'EBADMODE' });
+    if (!MODES.has(mode)) throw Object.assign(new Error("mode 只能是 'image' / 'frames' / 'pack' / 'live'"), { code: 'EBADMODE' });
     const num = (v, f) => {
         const n = Number(v);
         return Number.isFinite(n) && n > 0 ? Math.round(n) : f;
@@ -62,6 +70,19 @@ function normalize(source, { requirePayload = true } = {}) {
             throw Object.assign(new Error('image 需要 data:image/jpeg|png|webp;base64,... 形式'), { code: 'EBADIMAGE' });
         }
         if (image) out.image = image;
+    } else if (mode === 'live') {
+        const rawLive = String(source.liveUrl || source.url || DEFAULTS.liveUrl).trim();
+        if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawLive)) {
+            throw Object.assign(new Error('liveUrl 必须是本机 loopback http://127.0.0.1:... 地址'), { code: 'EBADURL' });
+        }
+        const rawCap = String(source.liveCapture || 'daemon').trim().toLowerCase();
+        out.liveCapture = rawCap === 'browser' ? 'browser' : 'daemon';
+        out.liveUrl = rawLive;
+        out.swapUrl = String(source.swapUrl || rawLive.replace(/\/stream\.bin(?:\?.*)?$/i, '/swap')).trim();
+        out.url = rawLive;
+        if (typeof source.sourceFace === 'string' && source.sourceFace.trim()) {
+            out.sourceFace = source.sourceFace.trim();
+        }
     } else {
         const url = String(source.url || '');
         if (requirePayload && !/^https?:\/\/|^\/\//.test(url)) {
@@ -111,6 +132,10 @@ export function summarize(store = loadStore()) {
         size: `${cfg.width}x${cfg.height}`,
         label: cfg.label,
         url: cfg.url,
+        liveUrl: cfg.liveUrl,
+        swapUrl: cfg.swapUrl,
+        liveCapture: cfg.liveCapture || 'daemon',
+        sourceFace: cfg.sourceFace,
         imageBytes: cfg.image ? Math.round((cfg.image.length * 3) / 4) : undefined,
         face: cfg.face || null
     } : null);

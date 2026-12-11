@@ -13,6 +13,7 @@ const EXPECTED_ACTION_NAMES = Object.freeze(["blink", "down", "left", "mouth", "
 const PAINT_STALL_MS = 400;
 const WATCHDOG_INTERVAL_MS = 250;
 const RAF_RECOVER_CONSECUTIVE = 3;
+const LIVE_FALLBACK_TIMEOUT_MS = 3000;
 
 function getBoolPrefSafe(key, fallback = false) {
   try {
@@ -43,7 +44,13 @@ function readSyncConfigFromPrefs() {
   const rawCount = getIntPrefSafe("camoufox.camera.videoInputCount", 1);
   const videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : 1;
   const deviceId = getStringPrefSafe("camoufox.camera.deviceId", "default") || "default";
+  const mode = getStringPrefSafe("camoufox.camera.mode", "pack") === "live" ? "live" : "pack";
+  const liveCapture = getStringPrefSafe("camoufox.camera.liveCapture", "daemon") === "browser" ? "browser" : "daemon";
+  const swapUrl = getStringPrefSafe("camoufox.camera.swapUrl", "http://127.0.0.1:18765/swap") || "http://127.0.0.1:18765/swap";
   return {
+    mode,
+    liveCapture,
+    swapUrl,
     width: num(getIntPrefSafe("camoufox.camera.width", 640), 640),
     height: num(getIntPrefSafe("camoufox.camera.height", 480), 480),
     fps: Math.min(60, num(getIntPrefSafe("camoufox.camera.fps", 30), 30)),
@@ -172,6 +179,38 @@ export class CamInjChild extends JSWindowActorChild {
     this._actionDecoding = new Map();
     this._decodeEvictions = 0;
 
+    // Live faceswap stream state (drop-oldest single-slot decode queue + graceful pack fallback)
+    this._configuredMode = this._cfg.mode === "live" ? "live" : "pack";
+    this._mode = this._configuredMode;
+    this._effectiveMode = this._configuredMode;
+    this._liveCapture = this._cfg.liveCapture === "browser" ? "browser" : "daemon";
+    this._liveModeEnteredAt = this._configuredMode === "live" ? Date.now() : 0;
+    this._liveLastFrameAt = 0;
+    this._liveLastError = null;
+    this._liveFallbackReason = null;
+    this._lastReportedEffectiveMode = null;
+    this._lastReportedFallbackReason = null;
+
+    this._liveBitmap = null;
+    this._liveBitmapSeq = 0;
+    this._livePendingFrame = null;
+    this._liveDecoding = false;
+    this._liveFramesReceived = 0;
+    this._liveFramesDecoded = 0;
+    this._liveFramesDropped = 0;
+    this._liveLastSeq = 0;
+    this._liveLastDrawnSeq = 0;
+    this._livePresentTimes = [];
+
+    // Plan B: browser-side isolated native camera capture -> POST /swap
+    this._browserCapRunning = false;
+    this._browserCapVideo = null;
+    this._browserCapCanvas = null;
+    this._browserCapCtx = null;
+    this._browserCapSeq = 0;
+    this._browserCapRtts = [];
+    this._browserCapSwapped = 0;
+
     this._curAction = null;
     this._actionStartedAt = 0;
     this._actionUntil = 0;
@@ -189,6 +228,17 @@ export class CamInjChild extends JSWindowActorChild {
       ok: false,
       protoOk: false,
       instOk: false,
+      mode: this._effectiveMode,
+      configuredMode: this._configuredMode,
+      liveCapture: this._liveCapture,
+      liveFallbackReason: null,
+      liveLastFrameAgeMs: null,
+      presentedFps: 0,
+      liveFramesReceived: 0,
+      liveFramesDecoded: 0,
+      liveFramesDropped: 0,
+      liveLastSeq: 0,
+      browserCaptureStats: null,
       w: this._cfg.width,
       h: this._cfg.height,
       fps: this._cfg.fps,
@@ -268,7 +318,27 @@ export class CamInjChild extends JSWindowActorChild {
 
   receiveMessage(msg) {
     if (this._destroyed) return;
-    if (msg.name === "CamInj:PackUpdated") {
+    if (msg.name === "CamInj:LiveFrame") {
+      this._configuredMode = "live";
+      this._mode = "live";
+      if (!this._liveModeEnteredAt) this._liveModeEnteredAt = Date.now();
+      this._liveLastError = null;
+      if (!this._installed) {
+        this._maybeInstall(true);
+      }
+      if (msg.data && msg.data.bytes) {
+        this._enqueueLiveFrame(msg.data);
+      }
+    } else if (msg.name === "CamInj:LiveStatus") {
+      const st = msg.data || {};
+      if (st.connected) {
+        this._liveLastError = null;
+      } else if (st.error) {
+        this._liveLastError = String(st.error);
+      }
+      this._evaluateLiveState(Date.now());
+      this._publishKernelDiag();
+    } else if (msg.name === "CamInj:PackUpdated") {
       if (!this._installed && msg.data?.enabled) {
         this._maybeInstall(true);
       }
@@ -340,8 +410,14 @@ export class CamInjChild extends JSWindowActorChild {
       installedInnerWindowIds.delete(this._innerWindowId);
       this._innerWindowId = null;
     }
+    this._stopBrowserCapture();
     this._stopAllShadowRealStreams();
     this._stopDrawLoop();
+    this._livePendingFrame = null;
+    if (this._liveBitmap && typeof this._liveBitmap.close === "function") {
+      try { this._liveBitmap.close(); } catch {}
+    }
+    this._liveBitmap = null;
     this._tnoiseCanvases = null;
     this._fpnCanvas = null;
     this._fpnW = 0;
@@ -477,10 +553,318 @@ export class CamInjChild extends JSWindowActorChild {
     }
   }
 
+  _computePresentedFps(now = Date.now()) {
+    const arr = this._livePresentTimes;
+    if (!arr || arr.length < 2) return 0;
+    // Prune timestamps older than 2s window
+    const cutoff = now - 2000;
+    while (arr.length > 2 && arr[0] < cutoff) {
+      arr.shift();
+    }
+    if (arr.length < 2) return 0;
+    const dt = arr[arr.length - 1] - arr[0];
+    if (dt <= 0) return 0;
+    return Number((((arr.length - 1) * 1000) / dt).toFixed(2));
+  }
+
+  _evaluateLiveState(now = Date.now()) {
+    if (this._configuredMode !== "live") {
+      this._effectiveMode = "pack";
+      this._mode = "pack";
+      this._liveFallbackReason = null;
+      return null;
+    }
+    if (!this._liveModeEnteredAt) {
+      this._liveModeEnteredAt = now;
+    }
+    const refTs = this._liveLastFrameAt > 0 ? this._liveLastFrameAt : this._liveModeEnteredAt;
+    const ageMs = Math.max(0, now - refTs);
+
+    if (this._liveLastFrameAt > 0 && ageMs < LIVE_FALLBACK_TIMEOUT_MS) {
+      this._effectiveMode = "live";
+      this._mode = "live";
+      this._liveFallbackReason = null;
+    } else if (
+      ageMs >= LIVE_FALLBACK_TIMEOUT_MS ||
+      (this._liveLastFrameAt === 0 && this._liveLastError && ageMs >= 1000)
+    ) {
+      this._effectiveMode = "live-fallback";
+      this._mode = "live-fallback";
+      this._liveFallbackReason = this._liveLastError
+        ? `daemon_unreachable: ${this._liveLastError}`
+        : `live_frame_timeout_${LIVE_FALLBACK_TIMEOUT_MS}ms`;
+    } else {
+      this._effectiveMode = "live";
+      this._mode = "live";
+      this._liveFallbackReason = null;
+    }
+
+    if (
+      this._effectiveMode !== this._lastReportedEffectiveMode ||
+      this._liveFallbackReason !== this._lastReportedFallbackReason
+    ) {
+      this._lastReportedEffectiveMode = this._effectiveMode;
+      this._lastReportedFallbackReason = this._liveFallbackReason;
+      try {
+        this.sendAsyncMessage("CamInj:Status", {
+          mode: this._effectiveMode,
+          configuredMode: this._configuredMode,
+          liveCapture: this._liveCapture,
+          liveFallbackReason: this._liveFallbackReason,
+          liveLastFrameAgeMs: ageMs,
+          presentedFps: this._computePresentedFps(now),
+        });
+      } catch {
+        // ignore if actor torn down
+      }
+    }
+    return ageMs;
+  }
+
+  _stopBrowserCapture() {
+    this._browserCapRunning = false;
+    if (this._browserCapVideo) {
+      try {
+        this._browserCapVideo.pause();
+        this._browserCapVideo.srcObject = null;
+      } catch {}
+      this._browserCapVideo = null;
+    }
+    this._browserCapCanvas = null;
+    this._browserCapCtx = null;
+  }
+
+  async _startBrowserCapture(pageStream, existingRealStream = null) {
+    if (this._destroyed || this._browserCapRunning) return;
+    const xrayWin = this._xrayWin;
+    if (!xrayWin || !xrayWin.document) return;
+
+    const capW = Math.min(1280, Math.max(320, this._outWidth || this._cfg.width || 640));
+    const capH = Math.min(720, Math.max(240, this._outHeight || this._cfg.height || 480));
+    let realStream = existingRealStream || null;
+
+    if (!realStream) {
+      const xrayMd = xrayWin.navigator ? xrayWin.navigator.mediaDevices : null;
+      const xrayNativeGum =
+        xrayWin.MediaDevices && xrayWin.MediaDevices.prototype
+          ? xrayWin.MediaDevices.prototype.getUserMedia
+          : null;
+      if (!xrayMd || typeof xrayNativeGum !== "function") {
+        this._liveLastError = "browser_native_gum_unavailable";
+        this._evaluateLiveState(Date.now());
+        this._publishKernelDiag();
+        return;
+      }
+      try {
+        const c = Cu.cloneInto(
+          { video: { width: { ideal: capW }, height: { ideal: capH }, frameRate: { ideal: 30 } }, audio: false },
+          xrayWin
+        );
+        realStream = await xrayNativeGum.call(xrayMd, c);
+      } catch (e) {
+        this._liveLastError = `browser_camera_denied: ${String(e?.name || e?.message || e)}`;
+        this._evaluateLiveState(Date.now());
+        this._publishKernelDiag();
+        return;
+      }
+      if (this._destroyed) {
+        this._stopStreamTracks(realStream);
+        return;
+      }
+      this._shadowRealStreams.add(realStream);
+      this._bindShadowStreamLifecycle(pageStream, realStream);
+    }
+
+    // Also stop capture loop when pageStream's video track stops
+    try {
+      const vTracks = pageStream && typeof pageStream.getVideoTracks === "function" ? pageStream.getVideoTracks() : [];
+      for (const tr of vTracks) {
+        if (tr && typeof tr.addEventListener === "function") {
+          tr.addEventListener("ended", Cu.exportFunction(() => this._stopBrowserCapture(), this._pageWin), { once: true });
+        }
+      }
+    } catch {}
+
+    const video = xrayWin.document.createElement("video");
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = realStream;
+    const capCanvas = xrayWin.document.createElement("canvas");
+    capCanvas.width = capW;
+    capCanvas.height = capH;
+    const capCtx = capCanvas.getContext("2d", { alpha: false });
+    if (!capCtx) {
+      this._liveLastError = "browser_capture_canvas_unavailable";
+      return;
+    }
+
+    this._browserCapVideo = video;
+    this._browserCapCanvas = capCanvas;
+    this._browserCapCtx = capCtx;
+    this._browserCapRunning = true;
+
+    try {
+      await video.play();
+    } catch (e) {
+      this._liveLastError = `browser_video_play_failed: ${String(e?.message || e)}`;
+      this._stopBrowserCapture();
+      return;
+    }
+
+    const targetIntervalMs = Math.max(20, Math.floor(1000 / Math.max(1, this._outFps || 30)));
+    const swapUrl = this._cfg.swapUrl || "http://127.0.0.1:18765/swap";
+
+    const loop = async () => {
+      while (this._browserCapRunning && !this._destroyed) {
+        const t0 = Date.now();
+        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+          await new Promise((r) => xrayWin.setTimeout(r, 20));
+          continue;
+        }
+        try {
+          capCtx.drawImage(video, 0, 0, capW, capH);
+          const blob = await new Promise((res) => {
+            try {
+              capCanvas.toBlob((b) => res(b), "image/jpeg", 0.80);
+            } catch {
+              res(null);
+            }
+          });
+          if (!blob || !this._browserCapRunning || this._destroyed) {
+            await new Promise((r) => xrayWin.setTimeout(r, 20));
+            continue;
+          }
+          const ab = await blob.arrayBuffer();
+          const bytes = new Uint8Array(ab);
+          this._browserCapSeq += 1;
+          const seq = this._browserCapSeq;
+          const reply = await this.sendQuery("CamInj:SwapFrame", { seq, bytes, swapUrl });
+          if (!this._browserCapRunning || this._destroyed) break;
+
+          if (reply && reply.ok && reply.bytes) {
+            const rtt = Date.now() - t0;
+            this._liveLastError = null;
+            this._browserCapSwapped += 1;
+            this._browserCapRtts.push(rtt);
+            if (this._browserCapRtts.length > 90) this._browserCapRtts.shift();
+            const sorted = this._browserCapRtts.slice().sort((a, b) => a - b);
+            const p50 = sorted[Math.floor(sorted.length * 0.5)] || 0;
+            const p95 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.95))] || 0;
+            this._kernelDiag.browserCaptureStats = {
+              framesSwapped: this._browserCapSwapped,
+              rttP50Ms: p50,
+              rttP95Ms: p95,
+              lastSwapMs: reply.swapMs || 0,
+              captureSize: `${capW}x${capH}`,
+            };
+            this._enqueueLiveFrame({ seq: reply.seq || seq, bytes: reply.bytes });
+            const sleepMs = Math.max(0, targetIntervalMs - rtt);
+            if (sleepMs > 0) {
+              await new Promise((r) => xrayWin.setTimeout(r, sleepMs));
+            }
+          } else {
+            this._liveLastError = String(reply?.error || "swap_failed");
+            this._evaluateLiveState(Date.now());
+            this._publishKernelDiag();
+            await new Promise((r) => xrayWin.setTimeout(r, 400));
+          }
+        } catch (e) {
+          this._liveLastError = String(e?.message || e);
+          this._evaluateLiveState(Date.now());
+          this._publishKernelDiag();
+          await new Promise((r) => xrayWin.setTimeout(r, 400));
+        }
+      }
+    };
+    void loop();
+  }
+
+  _enqueueLiveFrame(frame) {
+    if (this._destroyed || !frame || !frame.bytes) return;
+    this._liveFramesReceived += 1;
+    const seq = Number(frame.seq || 0);
+    if (seq > 0 && seq <= this._liveLastSeq) {
+      return;
+    }
+    if (this._livePendingFrame) {
+      this._liveFramesDropped += 1;
+    }
+    this._livePendingFrame = frame;
+    if (!this._liveDecoding) {
+      this._drainLiveDecode();
+    }
+  }
+
+  async _drainLiveDecode() {
+    if (this._liveDecoding || this._destroyed) return;
+    this._liveDecoding = true;
+    try {
+      while (!this._destroyed && this._livePendingFrame) {
+        const frame = this._livePendingFrame;
+        this._livePendingFrame = null;
+        const xrayWin = this._xrayWin;
+        const pageWin = this._pageWin;
+        if (!xrayWin || !pageWin) {
+          break;
+        }
+        const rawBytes = frame.bytes;
+        const localU8 = rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes);
+        let bmp = null;
+        try {
+          const u8 = typeof Cu !== "undefined" && typeof Cu.cloneInto === "function"
+            ? Cu.cloneInto(localU8, xrayWin)
+            : new pageWin.Uint8Array(localU8);
+          const blob = new xrayWin.Blob([u8], { type: "image/jpeg" });
+          bmp = await xrayWin.createImageBitmap(blob);
+        } catch {
+          bmp = null;
+        }
+        if (this._destroyed) {
+          if (bmp && typeof bmp.close === "function") {
+            try { bmp.close(); } catch {}
+          }
+          break;
+        }
+        if (bmp) {
+          const prev = this._liveBitmap;
+          this._liveBitmap = bmp;
+          this._liveBitmapSeq = Number(frame.seq || (this._liveBitmapSeq + 1));
+          this._liveLastSeq = this._liveBitmapSeq;
+          this._liveLastFrameAt = Date.now();
+          this._liveLastError = null;
+          this._liveFramesDecoded += 1;
+          this._kernelDiag.framesReady = true;
+          this._evaluateLiveState(this._liveLastFrameAt);
+          if (prev && prev !== bmp && prev !== this._lastDrawable && typeof prev.close === "function") {
+            try { prev.close(); } catch {}
+          }
+          if (this._canvas && this._framesDrawn === 0) {
+            this._paintCurrentFrame(false);
+          }
+          this._markReady();
+        }
+      }
+    } finally {
+      this._liveDecoding = false;
+    }
+  }
+
   _publishKernelDiag() {
     const pageWin = this._pageWin;
     if (!pageWin || this._destroyed) return;
     try {
+      const now = Date.now();
+      const ageMs = this._evaluateLiveState(now);
+      this._kernelDiag.mode = this._effectiveMode || "pack";
+      this._kernelDiag.configuredMode = this._configuredMode || "pack";
+      this._kernelDiag.liveCapture = this._liveCapture || "daemon";
+      this._kernelDiag.liveFallbackReason = this._liveFallbackReason || null;
+      this._kernelDiag.liveLastFrameAgeMs = ageMs;
+      this._kernelDiag.presentedFps = this._computePresentedFps(now);
+      this._kernelDiag.liveFramesReceived = this._liveFramesReceived;
+      this._kernelDiag.liveFramesDecoded = this._liveFramesDecoded;
+      this._kernelDiag.liveFramesDropped = this._liveFramesDropped;
+      this._kernelDiag.liveLastSeq = this._liveLastSeq;
       this._kernelDiag.w = this._outWidth || this._cfg.width;
       this._kernelDiag.h = this._outHeight || this._cfg.height;
       this._kernelDiag.fps = this._outFps || this._cfg.fps;
@@ -714,9 +1098,22 @@ export class CamInjChild extends JSWindowActorChild {
   async _applyPackPayload(data) {
     if (!data || this._destroyed) return;
     if (data.config) {
+      const nextMode = (data.config.mode === "live" || data.mode === "live") ? "live" : "pack";
+      const nextCap = (data.config.liveCapture === "browser" || data.liveCapture === "browser") ? "browser" : "daemon";
+      this._configuredMode = nextMode;
+      this._liveCapture = nextCap;
+      if (nextMode === "live" && !this._liveModeEnteredAt) {
+        this._liveModeEnteredAt = Date.now();
+      }
+      if (data.liveError) {
+        this._liveLastError = String(data.liveError);
+      }
+      this._evaluateLiveState(Date.now());
       const merged = {
         ...this._cfg,
         ...data.config,
+        mode: nextMode,
+        liveCapture: nextCap,
       };
       // Defensive clamp against out-of-range config.json dimensions (e.g. width=100000)
       const capW = Math.max(160, Math.min(4096, Number(merged.maxWidth) > 0 ? Math.round(merged.maxWidth) : 1920));
@@ -753,6 +1150,16 @@ export class CamInjChild extends JSWindowActorChild {
         }
       }
     }
+    if (this._configuredMode === "live") {
+      if (data.liveFrame && data.liveFrame.bytes) {
+        this._enqueueLiveFrame(data.liveFrame);
+      }
+      if (this._liveBitmap || data.liveFrame) {
+        this._kernelDiag.framesReady = true;
+      }
+      // Continue decoding idle pack frames below so fallback to pack is 0ms instantaneous (zero blank/green frame)
+    }
+
     if (Array.isArray(data.idle)) {
       this._idleRaw = data.idle;
       this._kernelDiag.idleCount = data.idle.length;
@@ -1149,53 +1556,59 @@ export class CamInjChild extends JSWindowActorChild {
     this._inPaint = true;
     try {
       const now = Date.now();
+      this._evaluateLiveState(now);
+      const isLive = this._effectiveMode === "live" && this._isDrawableUsable(this._liveBitmap);
       let drawable = holdFrame && this._isDrawableUsable(this._lastDrawable) ? this._lastDrawable : null;
 
-      if (!drawable && this._curAction) {
-        if (now >= this._actionUntil) {
-          const expiredAct = this._curAction;
-          const prevStartedAt = this._actionStartedAt;
-          const prevUntil = this._actionUntil;
-          this._curAction = null;
-          this._actionUntil = 0;
-          this._debugAction("paint_action_expired", {
-            curActionBefore: expiredAct,
-            curActionAfter: this._curAction,
-            actionStartedAt: prevStartedAt,
-            actionUntil: prevUntil,
-            now,
-            framesDrawn: this._framesDrawn,
-            reason: "now_gte_actionUntil",
-          });
-        } else {
-          const list = this._actionBitmaps.get(this._curAction);
-          if (list && list.length > 0) {
-            // Wall-clock ping-pong playback: action duration never drifts with targetFps,
-            // and short clips smoothly cycle/ping-pong to fill the full hold window at targetFps.
-            const elapsed = Math.max(0, now - this._actionStartedAt);
-            const cand = this._pickPingPongFrame(list, elapsed, 1000 / 30);
-            if (this._isDrawableUsable(cand)) drawable = cand;
+      if (isLive) {
+        drawable = this._liveBitmap;
+      } else {
+        if (!drawable && this._curAction) {
+          if (now >= this._actionUntil) {
+            const expiredAct = this._curAction;
+            const prevStartedAt = this._actionStartedAt;
+            const prevUntil = this._actionUntil;
+            this._curAction = null;
+            this._actionUntil = 0;
+            this._debugAction("paint_action_expired", {
+              curActionBefore: expiredAct,
+              curActionAfter: this._curAction,
+              actionStartedAt: prevStartedAt,
+              actionUntil: prevUntil,
+              now,
+              framesDrawn: this._framesDrawn,
+              reason: "now_gte_actionUntil",
+            });
           } else {
-            if (!this._actionDecoding.has(this._curAction)) {
-              this._ensureActionDecoded(this._curAction);
-            }
-            if (this._isDrawableUsable(this._lastDrawable)) {
-              drawable = this._lastDrawable;
+            const list = this._actionBitmaps.get(this._curAction);
+            if (list && list.length > 0) {
+              // Wall-clock ping-pong playback: action duration never drifts with targetFps,
+              // and short clips smoothly cycle/ping-pong to fill the full hold window at targetFps.
+              const elapsed = Math.max(0, now - this._actionStartedAt);
+              const cand = this._pickPingPongFrame(list, elapsed, 1000 / 30);
+              if (this._isDrawableUsable(cand)) drawable = cand;
+            } else {
+              if (!this._actionDecoding.has(this._curAction)) {
+                this._ensureActionDecoded(this._curAction);
+              }
+              if (this._isDrawableUsable(this._lastDrawable)) {
+                drawable = this._lastDrawable;
+              }
             }
           }
         }
-      }
 
-      if (!drawable && this._idleBitmaps.length > 0) {
-        const elapsed = Math.max(0, now - this._idleStartedAt);
-        const cand = this._pickPingPongFrame(this._idleBitmaps, elapsed, 100);
-        if (this._isDrawableUsable(cand)) drawable = cand;
-      }
-      if (!drawable && this._isDrawableUsable(this._lastDrawable)) {
-        drawable = this._lastDrawable;
-      }
-      if (!drawable) {
-        drawable = this._firstUsableIdle();
+        if (!drawable && this._idleBitmaps.length > 0) {
+          const elapsed = Math.max(0, now - this._idleStartedAt);
+          const cand = this._pickPingPongFrame(this._idleBitmaps, elapsed, 100);
+          if (this._isDrawableUsable(cand)) drawable = cand;
+        }
+        if (!drawable && this._isDrawableUsable(this._lastDrawable)) {
+          drawable = this._lastDrawable;
+        }
+        if (!drawable) {
+          drawable = this._firstUsableIdle();
+        }
       }
 
       const ctx = this._ctx;
@@ -1206,7 +1619,8 @@ export class CamInjChild extends JSWindowActorChild {
       let realismMs = 0;
 
       if (drawable) {
-        const realism = getBoolPrefSafe("camoufox.camera.realism", true);
+        // Live frames already carry authentic webcam AE/FPN/noise/motion blur; skip synthetic realism overlays
+        const realism = !isLive && getBoolPrefSafe("camoufox.camera.realism", true);
         const focusScale = realism ? this._nextFocusBreathingScale(now) : 1.0;
         let activeDrawable = drawable;
         let drewBase = false;
@@ -1218,7 +1632,7 @@ export class CamInjChild extends JSWindowActorChild {
             drewBase = true;
             break;
           } catch {
-            if (attempt === 0) {
+            if (attempt === 0 && !isLive) {
               const fb = this._firstUsableIdle();
               if (fb && fb !== activeDrawable) {
                 activeDrawable = fb;
@@ -1230,7 +1644,18 @@ export class CamInjChild extends JSWindowActorChild {
         }
 
         if (drewBase) {
+          const prevLast = this._lastDrawable;
           this._lastDrawable = activeDrawable;
+          if (isLive && prevLast && prevLast !== activeDrawable && prevLast !== this._liveBitmap && typeof prevLast.close === "function") {
+            try { prevLast.close(); } catch {}
+          }
+          if (!isLive || this._liveBitmapSeq !== this._liveLastDrawnSeq) {
+            this._liveLastDrawnSeq = this._liveBitmapSeq;
+            this._livePresentTimes.push(now);
+            if (this._livePresentTimes.length > 90) {
+              this._livePresentTimes.shift();
+            }
+          }
           try {
             if (realism && typeof ctx.globalCompositeOperation === "string") {
               const tRealismStart = perf && typeof perf.now === "function" ? perf.now() : Date.now();
@@ -4132,6 +4557,9 @@ export class CamInjChild extends JSWindowActorChild {
               }
               if (probeOutcome && probeOutcome.realStream) {
                 this._bindShadowStreamLifecycle(pageStream, probeOutcome.realStream);
+              }
+              if (this._configuredMode === "live" && this._liveCapture === "browser" && wantsVideo) {
+                void this._startBrowserCapture(pageStream, probeOutcome?.realStream || null);
               }
               // Assert the returned track is strictly our synthetic stream (never the real hardware stream)
               let isolated = false;

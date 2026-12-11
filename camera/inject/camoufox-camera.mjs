@@ -535,6 +535,10 @@ export function resolveCameraOptions(env = typeof process !== 'undefined' ? proc
     const pick = (src) => src && ({
         mode: src.mode || DEFAULTS.mode,
         url: src.url,
+        liveUrl: src.liveUrl,
+        swapUrl: src.swapUrl,
+        liveCapture: src.liveCapture,
+        sourceFace: src.sourceFace,
         image: src.image,
         noise: src.noise,
         fps: num(src.fps, DEFAULTS.fps),
