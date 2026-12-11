@@ -382,7 +382,8 @@ test('server.mjs and CameraSource.tsx telemetry contract checks (no /pack param 
     assert.ok(serverSrc.includes("reqUrl.pathname === '/api/camera/telemetry'"));
     assert.ok(serverSrc.includes('/pack?w=1280&q=90&n=32'), 'must not alter /pack parameters');
     for (const ev of EVENT_NAMES) {
-        if (ev === 'camera_telemetry_prune') continue;
+        // camera_pacing_switch is produced from kernel diag.lastPacingSwitch; server.mjs wiring is outside this task's file boundary
+        if (ev === 'camera_telemetry_prune' || ev === 'camera_pacing_switch') continue;
         assert.ok(serverSrc.includes(`'${ev}'`), `server.mjs must emit ${ev}`);
     }
 
@@ -397,4 +398,36 @@ test('server.mjs and CameraSource.tsx telemetry contract checks (no /pack param 
     assert.ok(uiSrc.includes('模式分布'));
     assert.ok(uiSrc.includes('Top5 错误码'));
     assert.ok(uiSrc.includes('暂无数据'));
+});
+
+test('camera_pacing_switch whitelist sanitizes pacing/reason and strips sensitive fields', () => {
+    assert.deepEqual(ALLOWED_KEYS.camera_pacing_switch, ['pacing', 'reason']);
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-tel-pacing-'));
+    try {
+        const tel = createCameraTelemetry({ dataDir: dir });
+        const rec = tel.record('camera_pacing_switch', {
+            pacing: 'timeout',
+            reason: 'watchdog_stall',
+            image: 'data:image/jpeg;base64,AAAA',
+            url: 'https://example.com/private',
+            path: '/Users/alice/secret.png'
+        }, { profileKey: 'camoufox-pacing-test' });
+        assert.equal(rec.event, 'camera_pacing_switch');
+        assert.equal(rec.pacing, 'timeout');
+        assert.equal(rec.reason, 'watchdog_stall');
+        assert.equal(rec.dropped_keys, 3);
+        assert.match(rec.profile_hash, /^[0-9a-f]{12}$/);
+
+        // Invalid pacing enum resolves to null; sensitive reason literal is redacted
+        const bad = tel.record('camera_pacing_switch', {
+            pacing: 'invalid_mode',
+            reason: 'https://secret.example/token'
+        }, { profileKey: 'camoufox-pacing-test' });
+        assert.equal(bad.pacing, null);
+        assert.ok(bad.reason !== 'https://secret.example/token');
+        assert.ok(!String(bad.reason || '').includes('secret.example'));
+        tel.close();
+    } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
 });

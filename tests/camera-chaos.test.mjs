@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 12-scenario repeatable camera chaos test suite.
+ * 13-scenario repeatable camera chaos test suite.
  *
  * Usage (live against local Camoufox Studio + running profile):
  *   node tests/camera-chaos.test.mjs [--profile camoufox-684fc687-64b] [--studio http://127.0.0.1:17420] [--only 1,8,11] [--json-out report.json]
@@ -25,7 +25,7 @@ const DEFAULT_STUDIO = process.env.CAMOUFOX_STUDIO_URL || 'http://127.0.0.1:1742
 const DEFAULT_PROFILE = process.env.CAMOUFOX_CHAOS_PROFILE || 'camoufox-684fc687-64b';
 const DEFAULT_PROBE_URL = process.env.CAMERA_SELFTEST_URL || 'http://127.0.0.1:18080/';
 const TEMP_SERVER_PORT = 17499;
-const TOTAL_SCENARIOS = 12;
+const TOTAL_SCENARIOS = 13;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -1318,6 +1318,88 @@ export async function runLiveChaosSuite({
                 '12. 长稳节拍与 AE 约束核验 (3s 采样窗口)',
                 'timing.pacing 有效、presentedFps>=28、drops/samples<=1%、vsyncMs∈[4,40]、ae.gain∈[0.978,1.022]',
                 `3s Δframes=${deltaFrames}, pacing=${timing?.pacing}, fps=${timing?.presentedFps}, drops=${timing?.drops}/${timing?.samples}(${dropRate !== null ? (dropRate * 100).toFixed(2) : 'n/a'}%), vsyncMs=${timing?.vsyncMs}, ae.gain=[${minGain},${maxGain}] (n=${aeGains.length})`,
+                pass
+            );
+        }
+
+        // ---- 13. 模拟窗口失焦 (window.blur -> timeout 看门狗 -> window.focus 恢复 rAF) ----
+        if (shouldRun(13)) {
+            const probeIdx = await findProbePageIndex(studio, profileId);
+            assert.ok(probeIdx >= 0, 'probe page not found for scenario 13');
+
+            const readStateAndGreen = async () => evalInMainWorld(studio, profileId, probeIdx, `
+                const k = window.__CAMERA_KERNEL__;
+                const t = k?.timing || {};
+                const v = document.querySelector('video');
+                let greenRatioPct = null;
+                let rgbMean = null;
+                if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+                    const c = document.createElement('canvas');
+                    c.width = v.videoWidth;
+                    c.height = v.videoHeight;
+                    const ctx = c.getContext('2d');
+                    ctx.drawImage(v, 0, 0);
+                    const d = ctx.getImageData(0, 0, c.width, c.height).data;
+                    let r = 0, g = 0, b = 0, green = 0;
+                    const total = c.width * c.height;
+                    for (let i = 0; i < d.length; i += 4) {
+                        r += d[i]; g += d[i + 1]; b += d[i + 2];
+                        if (d[i + 1] > 120 && d[i] < 80 && d[i + 2] < 80) green += 1;
+                    }
+                    greenRatioPct = Number(((green * 100) / total).toFixed(4));
+                    rgbMean = [Number((r / total).toFixed(2)), Number((g / total).toFixed(2)), Number((b / total).toFixed(2))];
+                }
+                return {
+                    ok: k?.ok,
+                    framesDrawn: k?.framesDrawn || 0,
+                    pacing: t.pacing || k?.pacing || null,
+                    pacingSwitches: typeof k?.pacingSwitches === 'number' ? k.pacingSwitches : (t.pacingSwitches || 0),
+                    lastPacingSwitch: k?.lastPacingSwitch || t.lastPacingSwitch || null,
+                    presentedFps: t.presentedFps || 0,
+                    paintSkips: k?.paintSkips || 0,
+                    greenRatioPct,
+                    rgbMean
+                };
+            `, 10000);
+
+            const before = await readStateAndGreen();
+            let duringBlur = null;
+            let afterFocus = null;
+            try {
+                await evalInMainWorld(studio, profileId, probeIdx, `
+                    window.dispatchEvent(new Event('blur'));
+                    return true;
+                `, 5000);
+                await sleep(2400);
+                duringBlur = await readStateAndGreen();
+            } finally {
+                await evalInMainWorld(studio, profileId, probeIdx, `
+                    window.dispatchEvent(new Event('focus'));
+                    return true;
+                `, 5000).catch(() => {});
+            }
+            await sleep(1600);
+            afterFocus = await readStateAndGreen();
+
+            const blurDeltaFrames = (duringBlur?.framesDrawn || 0) - (before?.framesDrawn || 0);
+            const focusDeltaFrames = (afterFocus?.framesDrawn || 0) - (duringBlur?.framesDrawn || 0);
+            const switchDelta = (afterFocus?.pacingSwitches || 0) - (before?.pacingSwitches || 0);
+            const pass = Boolean(
+                before && duringBlur && afterFocus &&
+                !before.__threw && !duringBlur.__threw && !afterFocus.__threw &&
+                duringBlur.pacing === 'timeout' &&
+                blurDeltaFrames >= 45 &&
+                duringBlur.greenRatioPct !== null && duringBlur.greenRatioPct < 1 &&
+                afterFocus.pacing === 'raf' &&
+                afterFocus.presentedFps >= 28 &&
+                focusDeltaFrames >= 25 &&
+                switchDelta >= 2
+            );
+            record(
+                13,
+                '13. 模拟窗口失焦看门狗 (window.blur >=2s -> focus 恢复)',
+                'blur 后 pacing=timeout、framesDrawn 持续增长、绿屏<1%；focus 后恢复 pacing=raf、presentedFps>=28 且 pacingSwitches+2',
+                `frames ${before?.framesDrawn}->${duringBlur?.framesDrawn}(+${blurDeltaFrames})->${afterFocus?.framesDrawn}(+${focusDeltaFrames}), pacing ${before?.pacing}->${duringBlur?.pacing}(${duringBlur?.lastPacingSwitch?.reason})->${afterFocus?.pacing}(${afterFocus?.lastPacingSwitch?.reason}), switches ${before?.pacingSwitches}->${afterFocus?.pacingSwitches}(+${switchDelta}), green=${duringBlur?.greenRatioPct}%, fps=${afterFocus?.presentedFps}`,
                 pass
             );
         }

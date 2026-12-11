@@ -180,6 +180,45 @@ def _subpixel_peak(profile: np.ndarray, idx: int) -> float:
     return float(idx)
 
 
+def _count_double_edges(bgr: np.ndarray, face_bbox: list[int] | None = None) -> int:
+    """灰度图人脸两侧轮廓带水平扫描线：梯度 > mean+2.2σ 的强边，统计间隔 4–30px 的双峰对数量。"""
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    h, w = gray.shape
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    thr = float(gx.mean() + 2.2 * gx.std())
+    if face_bbox and len(face_bbox) == 4:
+        fx0, fy0, fx1, fy1 = [int(v) for v in face_bbox]
+        fw = max(1, fx1 - fx0)
+        lb = (max(0, int(fx0 - 0.21 * fw)), min(w, int(fx0 + 0.13 * fw)))
+        rb = (max(0, int(fx1 - 0.13 * fw)), min(w, int(fx1 + 0.27 * fw)))
+        y0 = max(0, int(fy0 - 0.12 * max(1, fy1 - fy0)))
+        y1 = min(h, int(fy1 - 0.06 * max(1, fy1 - fy0)))
+    else:
+        lb = (int(w * 0.34), int(w * 0.42))
+        rb = (int(w * 0.58), int(w * 0.67))
+        y0, y1 = int(h * 0.25), int(h * 0.86)
+    cnt = 0
+    for y in range(y0, y1, 8):
+        for bx0, bx1 in (lb, rb):
+            row = gx[y, bx0:bx1]
+            if row.size < 8:
+                continue
+            strong = np.where((row > thr) & (row >= np.roll(row, 1)) & (row >= np.roll(row, -1)))[0]
+            if len(strong) < 2:
+                continue
+            peaks = [int(strong[0])]
+            for p in strong[1:]:
+                if p - peaks[-1] <= 3:
+                    if row[p] > row[peaks[-1]]:
+                        peaks[-1] = int(p)
+                else:
+                    peaks.append(int(p))
+            for a, b in zip(peaks, peaks[1:]):
+                if 4 <= (b - a) <= 30:
+                    cnt += 1
+    return int(cnt)
+
+
 def evaluate_generation_gates(
     gdir: str,
     face_bbox: list[int] | None = None,
@@ -201,6 +240,7 @@ def evaluate_generation_gates(
     max_edge_shift = 0.0
     max_edge_action = None
     face_grad_samples: list[float] = []
+    double_edge_stats: dict[str, list[int]] = {}
 
     for act in all_actions:
         sub = os.path.join(gdir, act)
@@ -235,19 +275,19 @@ def evaluate_generation_gates(
         act_bg_mean = float(np.mean(diffs))
         act_bg_max = float(np.max(diffs))
 
-        # 确定左右背景竖边搜索带（避开画面边缘 16px 与人脸区域，覆盖门框等垂直结构线）
+        # 确定左右纯背景竖边搜索带（严格避开画面边缘 16px 与头部转头活动包络，覆盖门框等垂直结构线）
         y_lo, y_hi = int(h * 0.15), int(h * 0.85)
         edge_pad = 16
         if face_bbox and len(face_bbox) == 4:
             fx0, fy0, fx1, fy1 = [int(v) for v in face_bbox]
-            left_end = max(int(w * 0.25), min(int(w * 0.48), fx0 - 20))
-            right_start = min(int(w * 0.75), max(int(w * 0.52), fx1 + 20))
+            left_end = max(int(w * 0.25), min(int(w * 0.45), fx0 - 65))
+            right_start = min(int(w * 0.75), max(int(w * 0.55), fx1 + 65))
         else:
             fx0, fy0, fx1, fy1 = int(w * 0.35), int(h * 0.20), int(w * 0.65), int(h * 0.80)
             left_end = int(w * 0.28)
             right_start = int(w * 0.72)
 
-        # 用尾帧（中性姿态）找最显著的背景竖边，避免峰值帧已偏移出搜索带
+        # 用尾帧（中性姿态）找最显著的纯背景竖边，并在局部 ±16px 内跟踪其位移，避免跳到相邻门框另一侧或头发
         g_ref = cv2.cvtColor(frames[-1], cv2.COLOR_BGR2GRAY).astype(np.float32)
         gx_ref = np.abs(cv2.Sobel(g_ref, cv2.CV_32F, 1, 0, ksize=3))
         strips: list[tuple[int, int, int]] = []
@@ -258,8 +298,8 @@ def evaluate_generation_gates(
             pk_rel = int(np.argmax(prof_ref))
             if float(prof_ref[pk_rel]) > 5.0:
                 pk_x = s_lo + pk_rel
-                w_lo = max(s_lo, pk_x - 60)
-                w_hi = min(s_hi, pk_x + 61)
+                w_lo = max(s_lo, pk_x - 16)
+                w_hi = min(s_hi, pk_x + 17)
                 strips.append((w_lo, w_hi, pk_x))
 
         act_edge_shift = 0.0
@@ -287,7 +327,10 @@ def evaluate_generation_gates(
             max_edge_shift = act_edge_shift
             max_edge_action = act
 
-        # 门禁 3：在 turn 与 idle 上抽样计算人脸区梯度 p95
+        # 门禁 3：在 turn 与 idle 上抽样计算人脸区梯度 p95；同时统计双边缘残影计数
+        if act in ("idle", "left", "right", "turn"):
+            de_picks = [frames[i] for i in (0, min(1, len(frames) - 1), min(2, len(frames) - 1))]
+            double_edge_stats[act] = [_count_double_edges(pf, face_bbox=face_bbox) for pf in de_picks]
         if act in ("turn", "idle"):
             rx0, ry0 = max(0, fx0), max(0, fy0)
             rx1, ry1 = min(w, fx1), min(h, fy1)
@@ -322,6 +365,21 @@ def evaluate_generation_gates(
 
     turn_bg = per_action_bg.get("turn", {})
     idle_bg = per_action_bg.get("idle", {})
+    de_summary = {}
+    if double_edge_stats:
+        means = {k: round(float(np.mean(v)), 1) for k, v in double_edge_stats.items() if v}
+        l_m = means.get("left")
+        r_m = means.get("right")
+        asym_pct = (
+            round(abs(l_m - r_m) / max(1.0, max(l_m, r_m)) * 100.0, 2)
+            if (l_m is not None and r_m is not None)
+            else None
+        )
+        de_summary = {
+            "samples": double_edge_stats,
+            "means": means,
+            "leftRightAsymPct": asym_pct,
+        }
     return {
         "backgroundDiff": round(max_bg_diff, 4),
         "backgroundDiffAction": max_bg_action,
@@ -332,6 +390,7 @@ def evaluate_generation_gates(
         "edgeShiftPx": round(max_edge_shift, 3),
         "edgeShiftAction": max_edge_action,
         "faceGradientP95": face_grad_p95,
+        "doubleEdge": de_summary,
         "thresholds": {
             "backgroundDiffMax": GATE_BG_DIFF_MAX,
             "edgeShiftMaxPx": GATE_EDGE_SHIFT_MAX_PX,
@@ -851,11 +910,11 @@ def main() -> None:
     ap.add_argument("--size", default="1280x720")
     ap.add_argument("--frames", type=int, default=32)
     ap.add_argument("--restore", choices=["none", "gfpgan", "codeformer"], default="gfpgan",
-                    help="人脸画质修复方式（默认 gfpgan：开启 stitching 后实测人脸梯度 p95 95.7->98.2，失败自动回退 none）")
-    ap.add_argument("--restore-mode", choices=["input", "output", "both"], default="output",
-                    help="修复阶段：input=仅修复输入脸；output=仅增强 LivePortrait 输出帧（默认）；both=输入与输出均增强")
-    ap.add_argument("--output-enhance", choices=["none", "usm", "gfpgan"], default="gfpgan",
-                    help="LivePortrait 输出帧增强方式（默认 gfpgan；可选 none / usm）")
+                    help="人脸画质修复方式（默认 gfpgan：输入端单次修复，避免输出端方形贴回框破坏门框与头发轮廓）")
+    ap.add_argument("--restore-mode", choices=["input", "output", "both"], default="input",
+                    help="修复阶段：input=仅修复输入脸（默认，配合掩膜内 USM 兼顾清晰度与零残影）；output=仅增强输出帧；both=输入与输出均增强")
+    ap.add_argument("--output-enhance", choices=["none", "usm", "gfpgan"], default="none",
+                    help="LivePortrait 输出帧后处理增强方式（默认 none；可选 usm / gfpgan）")
     ap.add_argument("--pasteback", choices=["mask", "none"], default="mask",
                     help="贴回模式：mask=人脸+颈部羽化遮罩贴回静态原背景（默认）；none=旧版整图裁剪贴回")
     ap.add_argument("--allow-no-stitch", action="store_true",

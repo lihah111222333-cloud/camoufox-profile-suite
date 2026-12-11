@@ -11,6 +11,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFileSync } from 'node:child_process';
 import { createDesktopTelemetry } from '../fingerprint/desktop/telemetry.mjs';
+import { createDesktopLogCollector } from '../fingerprint/desktop/log-collector.mjs';
 
 function generateSelfSignedCert() {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-telemetry-tls-'));
@@ -513,4 +514,117 @@ test('packaging and hot-patch scripts include telemetry.mjs (and netd-bridge.mjs
     assert.ok(publishSrc.includes("'log-collector.mjs'"));
     assert.ok(publishSrc.includes("'zstd-duplex-dict.mjs'"));
     assert.ok(publishSrc.includes("'netd-bridge.mjs'"));
+});
+
+test('offline telemetry spool persists events across app restarts and flushes once server recovers', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-telemetry-spool-'));
+    const received = [];
+    let srv = null;
+    try {
+        // Phase 1: server unreachable -> capture error, attempt flush, dispose (simulating app restart)
+        const t1 = createDesktopTelemetry({
+            edition: 'client',
+            appVersion: '1.1.50',
+            stateDir: tmpDir,
+            getCloudConfig: () => ({ serverUrl: 'http://127.0.0.1:1', knockToken: '', tlsFingerprintSha256: '' }),
+            flushIntervalMs: 60_000,
+            retryBaseDelayMs: 60_000,
+            requestTimeoutMs: 400
+        });
+        t1.capture({
+            level: 'error',
+            category: 'cloud-knock',
+            message: 'Post-knock timeout while offline',
+            context: { protocol: 'tcp', host: '156.238.245.223' }
+        });
+        const failRes = await t1.flush();
+        assert.equal(failRes.ok, false);
+        assert.equal(t1.getQueueSize(), 1);
+        t1.dispose();
+
+        const spoolFile = path.join(tmpDir, 'telemetry-spool-client.json');
+        assert.equal(fs.existsSync(spoolFile), true, 'offline event must be persisted to spool file');
+
+        // Phase 2: server comes online, new process starts with same stateDir -> reloads spool & delivers!
+        srv = http.createServer((req, res) => {
+            const chunks = [];
+            req.on('data', (c) => chunks.push(c));
+            req.on('end', () => {
+                const raw = Buffer.concat(chunks);
+                const ce = String(req.headers['content-encoding'] || '').toLowerCase();
+                const body = ce === 'zstd' ? zlib.zstdDecompressSync(raw) : raw;
+                const json = JSON.parse(body.toString('utf8'));
+                if (Array.isArray(json.events)) received.push(...json.events);
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ ok: true, inserted: json.events?.length || 0 }));
+            });
+        });
+        await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+        const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+        const t2 = createDesktopTelemetry({
+            edition: 'client',
+            appVersion: '1.1.50',
+            stateDir: tmpDir,
+            getCloudConfig: () => ({ serverUrl: srvUrl, knockToken: '', tlsFingerprintSha256: '' }),
+            flushIntervalMs: 60_000
+        });
+        assert.equal(t2.getQueueSize(), 1, 'new telemetry instance must reload persisted offline event');
+        const okRes = await t2.flush();
+        assert.equal(okRes.ok, true);
+        assert.equal(okRes.sent, 1);
+        assert.equal(received.length, 1);
+        assert.equal(received[0].category, 'cloud-knock');
+        assert.equal(received[0].message, 'Post-knock timeout while offline');
+        assert.equal(received[0].context.protocol, 'tcp');
+        assert.equal(fs.existsSync(spoolFile), false, 'spool file must be cleaned up after full delivery');
+        t2.dispose();
+    } finally {
+        if (srv) await new Promise((r) => srv.close(r));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('log collector persists file cursors across restarts so rotated historical logs are not re-uploaded', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-log-cursor-'));
+    const logsDir = path.join(tmpDir, 'logs');
+    fs.mkdirSync(logsDir, { recursive: true });
+    const oldLog = path.join(logsDir, 'app-2026-11-27.log');
+    fs.writeFileSync(oldLog, 'old-line-1\nold-line-2\n', 'utf8');
+
+    try {
+        const c1 = createDesktopLogCollector({
+            stateDir: tmpDir,
+            edition: 'admin',
+            watchDirs: [logsDir],
+            includeDefaultPaths: false,
+            captureConsole: false,
+            flushIntervalMs: 0
+        });
+        const firstBatches = c1.pollLogFiles({ drainRemainders: true });
+        assert.equal(firstBatches.length, 1);
+        assert.match(firstBatches[0].content, /old-line-1/);
+        c1.dispose();
+
+        // Restart collector with same stateDir: unchanged historical log must produce 0 duplicate batches
+        const c2 = createDesktopLogCollector({
+            stateDir: tmpDir,
+            edition: 'admin',
+            watchDirs: [logsDir],
+            includeDefaultPaths: false,
+            captureConsole: false,
+            flushIntervalMs: 0
+        });
+        const dupBatches = c2.pollLogFiles({ drainRemainders: true });
+        assert.equal(dupBatches.length, 0, 'unchanged historical log must not be re-uploaded on restart');
+
+        // Appending a new line must deliver ONLY the newly appended line
+        fs.appendFileSync(oldLog, 'new-line-3\n', 'utf8');
+        const incBatches = c2.pollLogFiles({ drainRemainders: true });
+        assert.equal(incBatches.length, 1);
+        assert.equal(incBatches[0].content, 'new-line-3');
+        c2.dispose();
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });

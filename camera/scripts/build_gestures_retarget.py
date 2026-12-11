@@ -26,6 +26,7 @@ serve.py 的 /gesture?action=left|right|up|down|nod|turn|mouth 会直接播放�
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -233,18 +234,478 @@ def make_crop(rgb: np.ndarray, bbox, crop_scale: float, dsize: int, crop_image_b
     return crop_image_by_bbox(rgb, sq, dsize=dsize)
 
 
+class PortraitSegmenter:
+    """优先使用 ParseNet（parsing_parsenet.pth）提取完整人像头部+头发+耳朵+颈部剪影。
+
+    CelebAMask-HQ 19 类语义：0=bg, 1..17=皮肤/五官/双耳/头发(13)/帽子/颈部(17), 18=衣物。
+    只取 1..17 并保留与中心人脸连通的主体，避免暗门框/家具被衣物类误吸。
+    """
+
+    def __init__(self, weights_path: str, device, use_half: bool = True):
+        self.weights_path = os.path.expanduser(weights_path)
+        self.device = device
+        self.use_half = bool(use_half and str(device).startswith("cuda"))
+        self.net = None
+        if not os.path.isfile(self.weights_path):
+            return
+        try:
+            for sp in sorted(
+                glob.glob(os.path.expanduser("~/facecam-build/restore-venv/lib/python*/site-packages"))
+            ):
+                if sp not in sys.path:
+                    sys.path.append(sp)
+            from facexlib.parsing.parsenet import ParseNet
+
+            net = ParseNet(in_size=512, out_size=512, parsing_ch=19)
+            ckpt = torch.load(self.weights_path, map_location=self.device, weights_only=True)
+            net.load_state_dict(ckpt)
+            net.to(self.device).eval()
+            self.net = net
+        except Exception as exc:
+            print(f"[warn] ParseNet 人像分割加载失败，将回退 1.35x+k15 轮廓遮罩：{exc}", flush=True)
+            self.net = None
+
+    @property
+    def available(self) -> bool:
+        return self.net is not None
+
+    def _predict_classes_512(self, crop_rgb: np.ndarray) -> np.ndarray | None:
+        if not self.available:
+            return None
+        if crop_rgb.shape[:2] != (512, 512):
+            img_in = cv2.resize(crop_rgb, (512, 512), interpolation=cv2.INTER_AREA)
+        else:
+            img_in = crop_rgb
+        inp = (
+            torch.from_numpy(img_in)
+            .float()
+            .permute(2, 0, 1)
+            .unsqueeze(0)
+            .to(self.device)
+            / 127.5
+            - 1.0
+        )
+        with torch.no_grad():
+            if self.use_half:
+                with torch.amp.autocast("cuda", dtype=torch.float16):
+                    out, _ = self.net(inp)
+            else:
+                out, _ = self.net(inp)
+        return out.argmax(dim=1)[0].detach().cpu().numpy()
+
+    def segment_512(self, crop_rgb: np.ndarray) -> np.ndarray | None:
+        if not self.available:
+            return None
+        try:
+            pred = self._predict_classes_512(crop_rgb)
+            if pred is None:
+                return None
+            fg = ((pred >= 1) & (pred <= 17)).astype(np.uint8)
+            num, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+            if num <= 1:
+                return None
+            # 仅保留触及人脸中心区的单个最大连通域，彻底丢弃与头部断开的暗色碎块
+            center_labels = set(np.unique(labels[128:384, 128:384]).tolist()) - {0}
+            if center_labels:
+                largest = max(center_labels, key=lambda l: int(stats[l, cv2.CC_STAT_AREA]))
+            else:
+                largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            clean = (labels == largest).astype(np.uint8)
+            k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+            clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
+            return clean
+        except Exception as exc:
+            print(f"[warn] ParseNet 单帧分割失败：{exc}", flush=True)
+            return None
+
+    def segment_head_and_cloth_512(self, crop_rgb: np.ndarray) -> tuple[np.ndarray | None, np.ndarray | None]:
+        if not self.available:
+            return None, None
+        try:
+            pred = self._predict_classes_512(crop_rgb)
+            if pred is None:
+                return None, None
+            fg = ((pred >= 1) & (pred <= 17)).astype(np.uint8)
+            cloth = (pred == 18).astype(np.uint8)
+            num, labels, stats, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
+            if num <= 1:
+                return None, cloth
+            center_labels = set(np.unique(labels[128:384, 128:384]).tolist()) - {0}
+            if center_labels:
+                largest = max(center_labels, key=lambda l: int(stats[l, cv2.CC_STAT_AREA]))
+            else:
+                largest = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+            clean = (labels == largest).astype(np.uint8)
+            k_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+            clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, k_close)
+            return clean, cloth
+        except Exception as exc:
+            print(f"[warn] ParseNet 头/衣分割失败：{exc}", flush=True)
+            return None, None
+
+
+def verify_hair_coverage(rgb: np.ndarray, bbox: tuple[int, int, int, int], mask_bin: np.ndarray) -> float:
+    """用原图头部周围的暗部+强边像素校验遮罩对头发区域的覆盖率（避开远处背景门框）。"""
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = [int(v) for v in bbox]
+    bw, bh = max(1, x1 - x0), max(1, y1 - y0)
+    rx0 = max(0, int(x0 - 0.18 * bw))
+    rx1 = min(w, int(x1 + 0.18 * bw))
+    ry0 = max(0, int(y0 - 0.40 * bh))
+    ry1 = min(h, int(y0 + 0.45 * bh))
+    if rx1 <= rx0 + 8 or ry1 <= ry0 + 8:
+        return 1.0
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    bg_samples = np.concatenate([
+        gray[:max(1, int(h * 0.15)), :].ravel(),
+        gray[:, :max(1, int(w * 0.10))].ravel(),
+        gray[:, min(w - 1, int(w * 0.90)):].ravel(),
+    ])
+    bg_luma = float(np.median(bg_samples))
+    roi = gray[ry0:ry1, rx0:rx1]
+    gx = np.abs(cv2.Sobel(roi, cv2.CV_32F, 1, 0, ksize=3))
+    gy = np.abs(cv2.Sobel(roi, cv2.CV_32F, 0, 1, ksize=3))
+    grad = np.hypot(gx, gy)
+    dark_or_edge = (roi < max(25.0, bg_luma - 42.0)) & ((roi < bg_luma - 55.0) | (grad > 14.0))
+    num, labels = cv2.connectedComponents(dark_or_edge.astype(np.uint8))
+    if num <= 1:
+        return 1.0
+    m_roi = (mask_bin[ry0:ry1, rx0:rx1] > 0)
+    seed_labels = set(np.unique(labels[m_roi]).tolist()) - {0}
+    if not seed_labels:
+        return float(m_roi[dark_or_edge].mean()) if dark_or_edge.any() else 1.0
+    hair_cand = np.isin(labels, list(seed_labels))
+    if not hair_cand.any():
+        return 1.0
+    return round(float(m_roi[hair_cand].mean()), 4)
+
+
+def build_head_bounds_mask(shape, bbox: tuple[int, int, int, int]) -> np.ndarray:
+    """解剖学头部+头发+颈部安全包络：防止分割模型把邻近暗门框/家具误吸进头发类。"""
+    h, w = shape[:2]
+    fx0, fy0, fx1, fy1 = [float(v) for v in bbox]
+    bw, bh = max(1.0, fx1 - fx0), max(1.0, fy1 - fy0)
+    cx = (fx0 + fx1) / 2.0
+    bounds = np.zeros((h, w), dtype=np.uint8)
+    ey_top = max(0, int(fy0 - 0.42 * bh))
+    ey_bot = min(h, int(fy1 + 0.15 * bh))
+    ecy = (ey_top + ey_bot) // 2
+    ery = max(10, (ey_bot - ey_top) // 2)
+    erx = max(10, int(0.67 * bw))
+    cv2.ellipse(bounds, (int(round(cx)), ecy), (erx, ery), 0, 0, 360, 1, -1)
+    nx0 = max(0, int(cx - 0.48 * bw))
+    nx1 = min(w, int(cx + 0.48 * bw))
+    cv2.rectangle(bounds, (nx0, int(fy1 - 0.10 * bh)), (nx1, h), 1, -1)
+    return bounds
+
+
+def build_lp_uniform_wall_input(
+    rgb: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    src_seg_full: np.ndarray,
+    static_bg: np.ndarray,
+) -> np.ndarray:
+    """仅用于 LivePortrait 输入的纯色墙面底图：避免大角度转头时把暗门框/背景家具拽进头发区域。"""
+    _, fy0, _, fy1 = [int(v) for v in bbox]
+    head_area = (src_seg_full > 0)
+    head_area[min(rgb.shape[0], fy1):, :] = False
+    if head_area.any():
+        wall_color = np.percentile(static_bg[head_area], 50, axis=0).astype(np.float32)
+    else:
+        wall_color = np.array([168.0, 165.0, 160.0], dtype=np.float32)
+    # 贴近暗中性墙面亮度（~136–144），既保证与黑发（~25）对比充足供 ParseNet 稳定分割，又杜绝向发际注入白色亮晕
+    mean_w = float(wall_color.mean())
+    if mean_w < 134.0:
+        wall_color = np.clip(wall_color * (140.0 / max(1.0, mean_w)), 0.0, 150.0)
+    elif mean_w > 146.0:
+        wall_color = np.clip(wall_color * (140.0 / mean_w), 0.0, 150.0)
+    k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    m_in = cv2.GaussianBlur(
+        cv2.dilate((src_seg_full > 0).astype(np.uint8), k3).astype(np.float32),
+        (0, 0),
+        sigmaX=2.0,
+        borderType=cv2.BORDER_REPLICATE,
+    )[..., None]
+    lp_rgb = m_in * rgb.astype(np.float32) + (1.0 - m_in) * wall_color[None, None, :]
+    return np.clip(np.rint(lp_rgb), 0, 255).astype(np.uint8)
+
+
+def detect_background_vertical_lines(
+    rgb: np.ndarray,
+    src_mask_u8: np.ndarray,
+    bbox: tuple[int, int, int, int] | None = None,
+) -> tuple[np.ndarray, int]:
+    """检测背景中的长竖直直线结构（仅限人脸框外侧的真实门框/墙角线），返回 (vline_cols_bool[W], door_x)。"""
+    h, w = rgb.shape[:2]
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+    gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
+    clean_bg = (src_mask_u8 == 0)
+
+    vline_cols = np.zeros(w, dtype=bool)
+    fx0 = int(bbox[0]) if bbox is not None else int(w * 0.38)
+    fx1 = int(bbox[2]) if bbox is not None else int(w * 0.62)
+
+    def _is_outer_bg_col(x: int) -> bool:
+        # 仅保护人脸外侧真实门框/墙角竖线，避免把头顶正上方的弱阴影硬挤出成竖条纹
+        return x < max(0, fx0 - 6) or x > min(w - 1, fx1 + 6)
+
+    # 1. HoughLinesP 检测背景长竖直线段
+    gx_thr = max(24.0, float(np.percentile(gx[clean_bg], 93)) if clean_bg.any() else 30.0)
+    edge_u8 = ((gx > gx_thr) & clean_bg).astype(np.uint8) * 255
+    lines = cv2.HoughLinesP(
+        edge_u8,
+        rho=1.0,
+        theta=np.pi / 180.0,
+        threshold=max(32, int(h * 0.08)),
+        minLineLength=max(72, int(h * 0.14)),
+        maxLineGap=16,
+    )
+    if lines is not None:
+        for seg in lines.reshape(-1, 4):
+            x1, y1, x2, y2 = [int(v) for v in seg]
+            if abs(x2 - x1) <= 2 and abs(y2 - y1) >= max(72, int(h * 0.14)):
+                xm = int(round(0.5 * (x1 + x2)))
+                if _is_outer_bg_col(xm):
+                    vline_cols[max(0, xm - 5) : min(w, xm + 6)] = True
+
+    # 2. 顶部干净区列梯度能量补充检出（仅在人脸外侧保护强门框边）
+    top_y0, top_y1 = int(h * 0.04), int(h * 0.28)
+    top_gx = gx[top_y0:top_y1, :]
+    top_clean = clean_bg[top_y0:top_y1, :]
+    col_counts = top_clean.sum(axis=0)
+    col_energy = np.where(col_counts >= 16, (top_gx * top_clean).sum(axis=0) / np.maximum(1, col_counts), 0.0)
+    med_e = float(np.median(col_energy[col_energy > 0])) if (col_energy > 0).any() else 5.0
+    strong_cols = np.nonzero(col_energy > max(32.0, med_e * 4.0))[0]
+    for x in strong_cols:
+        xi = int(x)
+        if _is_outer_bg_col(xi):
+            vline_cols[max(0, xi - 5) : min(w, xi + 6)] = True
+
+    # 定位左侧主门框外沿 x（用于后续背景暗块检测避开左侧暗木门）
+    sx0, sx1 = int(w * 0.30), int(w * 0.38)
+    sub_e = col_energy[sx0:sx1]
+    door_x = int(sx0 + int(np.argmax(sub_e))) if sub_e.size and float(sub_e.max()) > 12.0 else int(w * 0.34)
+    return vline_cols, door_x
+
+
+def expand_dark_hair_for_bg(
+    rgb: np.ndarray,
+    bbox: tuple[int, int, int, int],
+    src_seg_unclipped: np.ndarray,
+    cloth_mask_u8: np.ndarray | None,
+    door_x: int,
+) -> np.ndarray:
+    """用源图暗发种子生长补全 ParseNet 漏检的侧边/耳下长黑发（避免背景板残留漂浮黑发块）。
+
+    仅在发际到下颌 y in [fy0, fy1 + 0.06*bh]、门框右侧 x >= door_x + 4 且严格在头发包络内生长：
+    - 左侧亮墙区（x <= fx0 + 40）按 gray < 80 吸收漏检黑发与发缘，不越过左侧暗木门；
+    - 右侧区（x <= fx1 + 0.20*bw）仅按 gray < 50 吸收纯黑发，绝不误抹右侧固有暗背景结构。
+    """
+    h, w = rgb.shape[:2]
+    fx0, fy0, fx1, fy1 = [int(v) for v in bbox]
+    bw, bh = max(1, fx1 - fx0), max(1, fy1 - fy0)
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32)
+
+    rx0 = max(0, int(door_x) + 4)
+    rx_mid = min(w, max(rx0, int(fx0 + 40)))
+    rx1 = min(w, int(fx1 + 0.20 * bw))
+    ry0 = max(0, int(fy0))
+    ry1 = min(h, int(fy1 + 0.06 * bh))
+
+    dark_cand = np.zeros((h, w), dtype=np.uint8)
+    if ry1 > ry0:
+        if rx_mid > rx0:
+            dark_cand[ry0:ry1, rx0:rx_mid] = (gray[ry0:ry1, rx0:rx_mid] < 80.0).astype(np.uint8)
+        if rx1 > rx_mid:
+            dark_cand[ry0:ry1, rx_mid:rx1] = (gray[ry0:ry1, rx_mid:rx1] < 50.0).astype(np.uint8)
+
+    if cloth_mask_u8 is not None:
+        cloth_low = np.zeros((h, w), dtype=np.uint8)
+        y_cl = min(h, int(fy1 - 0.04 * bh))
+        cloth_low[y_cl:, :] = (cloth_mask_u8[y_cl:, :] > 0).astype(np.uint8)
+        dark_cand = np.where(cloth_low > 0, 0, dark_cand).astype(np.uint8)
+
+    seed = cv2.dilate((src_seg_unclipped > 0).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+    num, labels, _, _ = cv2.connectedComponentsWithStats(dark_cand, connectivity=8)
+    grown = (src_seg_unclipped > 0).astype(np.uint8).copy()
+    for k in range(1, num):
+        comp = (labels == k)
+        if (comp & (seed > 0)).any():
+            grown[comp] = 1
+    return grown
+
+
+def build_clean_background(
+    rgb: np.ndarray,
+    src_mask_u8: np.ndarray,
+    cloth_mask_u8: np.ndarray | None = None,
+    bbox: tuple[int, int, int, int] | None = None,
+) -> tuple[np.ndarray, dict]:
+    """构建无旧人像残留且保护门框竖线的静止背景板：
+    - 先检测背景长竖直线（门框/墙角线），直线区域仅做沿竖线方向的 1D 填充且零横向模糊，保护门框连续性；
+    - 非直线背景区沿垂直列从头顶上方干净墙像素向下延续并与水平中值温和融合；
+    - 静态衣物/肩部区域默认保留原图不擦除，避免肩部撕裂。
+    """
+    h, w = rgb.shape[:2]
+    src_bin = (src_mask_u8 > 0).astype(np.uint8)
+    cloth_bin = (
+        cv2.dilate((cloth_mask_u8 > 0).astype(np.uint8), cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+        if cloth_mask_u8 is not None
+        else np.zeros((h, w), dtype=np.uint8)
+    )
+    vline_cols, door_x = detect_background_vertical_lines(rgb, src_bin, bbox=bbox)
+
+    # 非直线墙面区适度外扩 8px 彻底清除发丝/阴影；竖直线保护区仅外扩 2px 防止啃蚀干净门框
+    hole_wall = cv2.dilate(src_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 17)))
+    hole_line = cv2.dilate(src_bin, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
+    hole = np.where(vline_cols[None, :], hole_line, hole_wall).astype(np.uint8)
+    # 仅在颈部下方保护静态衣物，避免侧边被误判成衣物的黑发阻止洞修补
+    if cloth_mask_u8 is not None:
+        ys_h = np.nonzero(src_bin)[0]
+        y_cut = int(np.percentile(ys_h, 88)) if len(ys_h) else int(h * 0.80)
+        cloth_prot_low = np.zeros_like(cloth_bin)
+        cloth_prot_low[y_cut:, :] = cloth_bin[y_cut:, :]
+        hole = np.where(cloth_prot_low > 0, 0, hole).astype(np.uint8)
+        cloth_bin = cloth_prot_low
+
+    # 水平基准（仅用于非直线区底色参照，跳过衣物像素）
+    bg_h = rgb.astype(np.float32).copy()
+    hole_or_cloth = ((hole > 0) | (cloth_bin > 0)).astype(np.uint8)
+    for y in range(h):
+        xs = np.nonzero(hole[y])[0]
+        if len(xs) == 0:
+            continue
+        x_l, x_r = int(xs[0]), int(xs[-1])
+        # 在洞左/右找干净非衣物背景样本
+        l_cands = np.nonzero(hole_or_cloth[y, max(0, x_l - 24) : x_l] == 0)[0]
+        r_cands = np.nonzero(hole_or_cloth[y, x_r + 1 : min(w, x_r + 25)] == 0)[0]
+        c_l = np.median(rgb[y, max(0, x_l - 24) + l_cands[-10:]], axis=0) if len(l_cands) else None
+        c_r = np.median(rgb[y, x_r + 1 + r_cands[:10]], axis=0) if len(r_cands) else None
+        if c_l is None and c_r is None:
+            continue
+        if c_l is None:
+            c_l = c_r
+        if c_r is None:
+            c_r = c_l
+        alpha = np.linspace(0.0, 1.0, x_r - x_l + 1, dtype=np.float32)[:, None]
+        bg_h[y, x_l : x_r + 1] = c_l * (1.0 - alpha) + c_r * alpha
+
+    # 逐列填充：直线区严格 1D 沿竖线方向填充（零横向混合）；非直线区垂直延续 + 温和水平底色
+    bg_filled = bg_h.copy()
+    bg_line_1d = rgb.astype(np.float32).copy()
+    for x in range(w):
+        ys = np.nonzero(hole[:, x])[0]
+        if len(ys) == 0:
+            continue
+        y_top = int(ys[0])
+        y_bot = int(ys[-1])
+        clean_above = np.nonzero(hole_or_cloth[:y_top, x] == 0)[0]
+        clean_below = np.nonzero(hole_or_cloth[y_bot + 1 :, x] == 0)[0] + (y_bot + 1)
+        col_top = np.median(rgb[clean_above[-24:], x].astype(np.float32), axis=0) if len(clean_above) >= 8 else None
+        col_bot = np.median(rgb[clean_below[:24], x].astype(np.float32), axis=0) if len(clean_below) >= 8 else None
+
+        if vline_cols[x]:
+            # 沿竖直直线方向严格 1D 填充，绝不混入邻列颜色
+            if col_top is not None and col_bot is not None:
+                t_y = ((ys.astype(np.float32) - y_top) / max(1.0, float(y_bot - y_top)))[:, None]
+                bg_line_1d[ys, x] = col_top[None, :] * (1.0 - t_y) + col_bot[None, :] * t_y
+            elif col_top is not None:
+                bg_line_1d[ys, x] = col_top[None, :]
+            elif col_bot is not None:
+                bg_line_1d[ys, x] = col_bot[None, :]
+            bg_filled[ys, x] = bg_line_1d[ys, x]
+        else:
+            if col_top is not None:
+                t_y = np.clip((ys.astype(np.float32) - y_top) / max(1.0, float(h - y_top)), 0.0, 1.0)
+                w_v = (0.85 - 0.30 * t_y)[:, None]
+                bg_filled[ys, x] = w_v * col_top[None, :] + (1.0 - w_v) * bg_h[ys, x]
+
+    # 直线列只做 1D 竖直平滑（sigmaX=0 零横模糊），非直线墙面做温和 2D 平滑
+    bg_wall_blur = cv2.GaussianBlur(bg_filled, (0, 0), sigmaX=2.5, sigmaY=6.0)
+    bg_line_blur = cv2.GaussianBlur(bg_line_1d, (1, 15), sigmaX=0.0, sigmaY=2.5)
+    bg_comb = np.where(vline_cols[None, :, None], bg_line_blur, bg_wall_blur)
+
+    # 直线列硬切保护防横羽化模糊门框，非直线洞边轻微 2px 过渡，洞外 100% 保持原图静止像素
+    m_soft_wall = cv2.GaussianBlur(hole.astype(np.float32), (0, 0), sigmaX=2.0)
+    m_soft_line = cv2.GaussianBlur(hole.astype(np.float32), (1, 9), sigmaX=0.0, sigmaY=1.5)
+    m_soft = np.where(vline_cols[None, :], m_soft_line, m_soft_wall)[..., None]
+    out = bg_comb * m_soft + rgb.astype(np.float32) * (1.0 - m_soft)
+    info = {
+        "door_x": int(door_x),
+        "vline_col_count": int(vline_cols.sum()),
+    }
+    return np.clip(out, 0.0, 255.0).astype(np.float32), info
+
+
+def correct_feather_halo(
+    frame_f: np.ndarray,
+    face_full: np.ndarray,
+    static_bg: np.ndarray,
+    alpha_hw: np.ndarray,
+    seg_bin_hw: np.ndarray,
+) -> np.ndarray:
+    """羽化带亮度连续性校正：对暗发际外沿的亮晕过冲按带外静态背景亮度严格限幅（跳变 <2%），不引入额外暗边。"""
+    k9 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
+    inner_f = cv2.erode(seg_bin_hw, k9)
+    rim = (alpha_hw > 0.01) & (inner_f == 0)
+
+    y_fg = 0.299 * face_full[..., 0] + 0.587 * face_full[..., 1] + 0.114 * face_full[..., 2]
+    y_bg = 0.299 * static_bg[..., 0] + 0.587 * static_bg[..., 1] + 0.114 * static_bg[..., 2]
+    y_cur = 0.299 * frame_f[..., 0] + 0.587 * frame_f[..., 1] + 0.114 * frame_f[..., 2]
+
+    inner_fl = inner_f.astype(np.float32)
+    num_in = cv2.GaussianBlur(y_fg * inner_fl, (0, 0), sigmaX=6.0, borderType=cv2.BORDER_REPLICATE)
+    den_in = cv2.GaussianBlur(inner_fl, (0, 0), sigmaX=6.0, borderType=cv2.BORDER_REPLICATE)
+    y_in = np.where(den_in > 1e-3, num_in / np.maximum(den_in, 1e-3), y_fg)
+
+    # 当内侧为暗发（y_in < y_bg - 15）时，线性混合亮度绝不应超过静态背景亮度 y_bg
+    need_fix = rim & (y_in < y_bg - 15.0) & (y_cur > y_bg)
+    if not np.any(need_fix):
+        return frame_f
+
+    scale = np.ones_like(y_cur, dtype=np.float32)
+    scale[need_fix] = np.clip(y_bg[need_fix] / np.maximum(y_cur[need_fix], 1.0), 0.20, 1.0)
+    return np.clip(frame_f * scale[..., None], 0.0, 255.0)
+
+
+def suppress_isolated_dark_blobs(
+    frame_f: np.ndarray,
+    static_bg: np.ndarray,
+    head_mask_hw: np.ndarray,
+    sweep_valid_mask: np.ndarray,
+    min_area: int = 180,
+) -> np.ndarray:
+    """反向检查：在掩膜外背景区检测面积 >180px² 且与头部不相连的孤立纯黑发残留，强制用背景板覆盖。"""
+    head_excl = cv2.dilate(head_mask_hw, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)))
+    y_cur = 0.299 * frame_f[..., 0] + 0.587 * frame_f[..., 1] + 0.114 * frame_f[..., 2]
+    cand = ((y_cur < 52.0) & sweep_valid_mask & (head_excl == 0)).astype(np.uint8)
+    num, labels, stats, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+    if num <= 1:
+        return frame_f
+    remove_mask = np.zeros_like(cand, dtype=np.uint8)
+    found = False
+    for k in range(1, num):
+        if int(stats[k, cv2.CC_STAT_AREA]) > min_area:
+            remove_mask[labels == k] = 1
+            found = True
+    if not found:
+        return frame_f
+    remove_mask = cv2.dilate(remove_mask, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    w_rm = cv2.GaussianBlur(remove_mask.astype(np.float32), (0, 0), sigmaX=2.0)[..., None]
+    return np.clip(frame_f * (1.0 - w_rm) + static_bg * w_rm, 0.0, 255.0)
+
+
 def build_face_neck_mask(
     shape,
     bbox: tuple[int, int, int, int],
     pts106: np.ndarray | None = None,
-    expand: float = 0.08,
-    sigma_ratio: float = 0.008,
-) -> tuple[np.ndarray, dict]:
-    """构建原图坐标系下的人脸+颈部羽化遮罩（只把生成的人脸/颈部贴回静态原背景）。
+    expand: float = 0.35,
+    sigma_ratio: float = 0.012,
+    dilate_kernel: int = 15,
+) -> tuple[np.ndarray, np.ndarray, dict]:
+    """退路遮罩（当 ParseNet 不可用时）：106点面部轮廓 1.35x 外扩 + 形态学膨胀 k=15 + 高斯羽化 σ=0.012W。
 
-    优先使用 106 点人脸地标轮廓（外扩 ~8% 覆盖发际线与下颌线，并向下平滑延伸覆盖颈部）；
-    地标检测失败时回退为羽化椭圆+颈部遮罩并明确告警。
-    羽化统一使用高斯模糊 sigma = frame_width * sigma_ratio（默认 0.008）。
+    返回 (feathered_mask_hw1, binary_silhouette_hw_u8, info)。
     """
     h, w = shape[:2]
     x0, y0, x1, y1 = [float(v) for v in bbox]
@@ -254,32 +715,30 @@ def build_face_neck_mask(
     mask = np.zeros((h, w), dtype=np.float32)
 
     if pts106 is not None and len(pts106) >= 68:
-        source = "landmark106"
+        source = "landmark106_1.35x_fallback"
         lx0, ly0 = float(pts106[:, 0].min()), float(pts106[:, 1].min())
         lx1, ly1 = float(pts106[:, 0].max()), float(pts106[:, 1].max())
         lw = max(1.0, lx1 - lx0)
         lh = max(1.0, ly1 - ly0)
         lcx = (lx0 + lx1) / 2.0
 
-        # 106点顶部止于眉毛，补一段平滑额头+发冠拱顶（覆盖发际线与头发顶部，避免抬头/转头出现双发际线）
-        forehead_top = max(0.0, min(y0 - 0.22 * bh, ly0 - 0.52 * lh))
+        forehead_top = max(0.0, min(y0 - 0.24 * bh, ly0 - 0.55 * lh))
         brow_base_y = ly0 + 0.08 * lh
         angles = np.linspace(math.pi, 0.0, 15, dtype=np.float32)
-        arch_rx = lw * 0.54
+        arch_rx = lw * 0.56
         arch_ry = max(12.0, brow_base_y - forehead_top)
         forehead_pts = np.stack(
             [lcx + arch_rx * np.cos(angles), brow_base_y - arch_ry * np.sin(angles)],
             axis=1,
         )
-        # 补左右耳缘参考点（106点止于太阳穴/颧骨，略含双耳以防大角度转头时静态背景耳朵露边）
-        ear_y_top = ly0 + 0.14 * lh
-        ear_y_bot = ly0 + 0.56 * lh
+        ear_y_top = ly0 + 0.12 * lh
+        ear_y_bot = ly0 + 0.58 * lh
         ear_pts = np.array(
             [
-                [lx0 - 0.06 * lw, ear_y_top],
-                [lx0 - 0.05 * lw, ear_y_bot],
-                [lx1 + 0.06 * lw, ear_y_top],
-                [lx1 + 0.05 * lw, ear_y_bot],
+                [lx0 - 0.08 * lw, ear_y_top],
+                [lx0 - 0.07 * lw, ear_y_bot],
+                [lx1 + 0.08 * lw, ear_y_top],
+                [lx1 + 0.07 * lw, ear_y_bot],
             ],
             dtype=np.float32,
         )
@@ -292,15 +751,14 @@ def build_face_neck_mask(
         hull_exp[:, 1] = np.clip(hull_exp[:, 1], 0.0, float(h - 1))
         cv2.fillConvexPoly(mask, np.round(hull_exp).astype(np.int32), 1.0, lineType=cv2.LINE_AA)
 
-        # 颈部平滑多边形：从下颌下方承接并向下自然覆盖颈部，宽度收于双耳内侧，不触碰左右背景门框
         chin_idx = int(np.argmax(pts106[:, 1]))
         chin_x = 0.5 * float(pts106[chin_idx, 0]) + 0.5 * lcx
         chin_y = ly1
         neck_top_y = max(0.0, chin_y - 0.16 * lh)
         neck_mid_y = min(float(h), chin_y + 0.16 * bh)
         neck_bot_y = min(float(h), chin_y + 0.52 * bh)
-        neck_hw_top = lw * 0.34 * (1.0 + 0.5 * float(expand))
-        neck_hw_bot = lw * 0.40 * (1.0 + 0.5 * float(expand))
+        neck_hw_top = lw * 0.36 * (1.0 + 0.5 * float(expand))
+        neck_hw_bot = lw * 0.42 * (1.0 + 0.5 * float(expand))
         neck_poly = np.array(
             [
                 [chin_x - neck_hw_top, neck_top_y],
@@ -318,7 +776,7 @@ def build_face_neck_mask(
     else:
         source = "ellipse_fallback"
         print(
-            "[warn] 106点人脸地标检测失败或模型缺失，已回退为羽化椭圆+颈部遮罩（--pasteback mask）",
+            "[warn] 106点人脸地标检测失败或模型缺失，已回退为 1.35x 羽化椭圆+颈部遮罩（--pasteback mask）",
             flush=True,
         )
         cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
@@ -327,7 +785,7 @@ def build_face_neck_mask(
         cv2.ellipse(mask, (int(round(cx)), int(round(cy))), (ax, ay), 0, 0, 360, 1.0, -1, lineType=cv2.LINE_AA)
         neck_top_y = y1 - 0.15 * bh
         neck_bot_y = min(float(h), y1 + 0.48 * bh)
-        neck_hw = bw * 0.38 * (1.0 + 0.5 * float(expand))
+        neck_hw = bw * 0.40 * (1.0 + 0.5 * float(expand))
         neck_poly = np.array(
             [
                 [cx - neck_hw * 0.9, neck_top_y],
@@ -339,7 +797,12 @@ def build_face_neck_mask(
         )
         cv2.fillConvexPoly(mask, np.round(neck_poly).astype(np.int32), 1.0, lineType=cv2.LINE_AA)
 
-    # BORDER_REPLICATE 避免颈部抵达画面底边时底部出现向 0 衰减的黑/静边
+    if dilate_kernel and int(dilate_kernel) >= 3:
+        k_sz = int(dilate_kernel) | 1
+        k_el = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_sz, k_sz))
+        mask = cv2.dilate(mask, k_el)
+
+    bin_u8 = (mask > 0.5).astype(np.uint8)
     mask = cv2.GaussianBlur(mask, (0, 0), sigmaX=sigma, sigmaY=sigma, borderType=cv2.BORDER_REPLICATE)
     mask = np.clip(mask, 0.0, 1.0)
     ys, xs = np.nonzero(mask > 0.05)
@@ -351,11 +814,12 @@ def build_face_neck_mask(
     info = {
         "source": source,
         "expand": float(expand),
+        "dilate_kernel": int(dilate_kernel),
         "sigma": round(sigma, 3),
         "coverage_ratio": round(float((mask > 0.5).mean()), 4),
         "mask_bbox": mask_bbox,
     }
-    return mask[..., None], info
+    return mask[..., None], bin_u8, info
 
 
 def build_legacy_mask(shape, bbox, grow: float = 1.25):
@@ -466,21 +930,113 @@ def make_renderer(args):
     M_c2o = crop["M_c2o"]
     img_crop_256 = cv2.resize(img_crop, (256, 256), interpolation=cv2.INTER_AREA)
 
-    lmk_detector = Landmark106Detector(repo) if pasteback_mode == "mask" else None
-    pts106 = lmk_detector.detect(rgb, bbox) if (lmk_detector and lmk_detector.available) else None
+    H, W = rgb.shape[:2]
+    out_w, out_h = (int(v) for v in args.size.lower().split("x"))
+
+    segmenter = None
+    dynamic_parsenet = False
+    head_bounds = build_head_bounds_mask(rgb.shape, bbox) if pasteback_mode == "mask" else None
+    # 收窄羽化带 σ <= 3.5px（远低于 ≤6px 上限），兼顾柔和发际过渡与零白晕
+    seg_feather_sigma = min(3.5, max(2.2, float(W) * 0.002735))
+    seg_k3 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    usm_erode_k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    in_mask_usm = float(getattr(args, "in_mask_usm", 1.0))
+    sweep_valid_mask = None
 
     if pasteback_mode == "mask":
-        mask, mask_info = build_face_neck_mask(
-            rgb.shape,
-            bbox,
-            pts106=pts106,
-            expand=args.mask_expand,
-            sigma_ratio=args.mask_sigma_ratio,
+        segmenter = PortraitSegmenter(
+            getattr(args, "parsing_weights", "~/facecam-build/restore-weights/gfpgan/weights/parsing_parsenet.pth"),
+            device=wrapper.device,
+            use_half=not args.no_half,
         )
+        src_seg_512, src_cloth_512 = (
+            segmenter.segment_head_and_cloth_512(img_crop) if segmenter.available else (None, None)
+        )
+        if src_seg_512 is not None:
+            dynamic_parsenet = True
+            # 背景修补必须使用未裁切 + 暗发种子生长补全的完整源图头/发掩膜，杜绝漂浮旧黑发残留！
+            src_seg_unclipped = (_transform_img(src_seg_512 * 255, M_c2o, dsize=(W, H)) > 127).astype(np.uint8)
+            src_cloth_full = (
+                (_transform_img(src_cloth_512 * 255, M_c2o, dsize=(W, H)) > 127).astype(np.uint8)
+                if src_cloth_512 is not None
+                else None
+            )
+            _, pre_door_x = detect_background_vertical_lines(rgb, src_seg_unclipped, bbox=bbox)
+            src_seg_bg = expand_dark_hair_for_bg(rgb, bbox, src_seg_unclipped, src_cloth_full, pre_door_x)
+            static_bg, bg_info = build_clean_background(rgb, src_seg_bg, cloth_mask_u8=src_cloth_full, bbox=bbox)
+
+            # 构建掩膜外孤立暗块兜底清理域（头部扫掠区内、门框右侧、排除静态衣物）
+            sweep = cv2.dilate(src_seg_bg, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (51, 51)))
+            cloth_excl = (
+                cv2.dilate(src_cloth_full, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (15, 15)))
+                if src_cloth_full is not None
+                else np.zeros((H, W), dtype=np.uint8)
+            )
+            sweep_valid_mask = (sweep > 0) & (cloth_excl == 0)
+            sweep_valid_mask[:, : max(0, bg_info["door_x"] + 4)] = False
+            sweep_valid_mask[:, min(W, int(bbox[2] + 0.24 * max(1, bbox[2] - bbox[0]))):] = False
+            sweep_valid_mask[: max(0, int(bbox[1])), :] = False
+            sweep_valid_mask[min(H, int(bbox[3] - 0.04 * (bbox[3] - bbox[1]))) :, :] = False
+
+            src_seg_full = src_seg_unclipped & head_bounds
+            # 给 LivePortrait 喂纯色高对比墙面底图，避免转头时把暗门框/家具拽入头发干扰分割
+            lp_rgb = build_lp_uniform_wall_input(rgb, bbox, src_seg_full, static_bg)
+            crop_lp = make_crop(lp_rgb, bbox, crop_scale, args.dsize, crop_image_by_bbox, vy_ratio=vy_ratio)
+            img_crop = crop_lp["img_crop"]
+            M_c2o = crop_lp["M_c2o"]
+            img_crop_256 = cv2.resize(img_crop, (256, 256), interpolation=cv2.INTER_AREA)
+
+            m_src_f = ((_transform_img(
+                src_seg_512 * 255, M_c2o, dsize=(W, H)
+            ) > 127).astype(np.uint8) & head_bounds).astype(np.float32)
+            m_src_f = np.clip(
+                cv2.GaussianBlur(
+                    m_src_f,
+                    (0, 0),
+                    sigmaX=seg_feather_sigma,
+                    sigmaY=seg_feather_sigma,
+                    borderType=cv2.BORDER_REPLICATE,
+                ),
+                0.0,
+                1.0,
+            )
+            mask = m_src_f[..., None]
+            ys, xs = np.nonzero(src_seg_full > 0)
+            mask_info = {
+                "source": "parsenet_dynamic",
+                "bg_inpaint": "vertical_line_1d_inpaint",
+                "lp_input_bg": "uniform_wall",
+                "in_mask_usm": in_mask_usm,
+                "sigma": round(seg_feather_sigma, 3),
+                "door_x": bg_info["door_x"],
+                "vline_cols": bg_info["vline_col_count"],
+                "coverage_ratio": round(float(src_seg_full.mean()), 4),
+                "hair_coverage": verify_hair_coverage(rgb, bbox, src_seg_unclipped),
+                "mask_bbox": [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())] if len(xs) else [0, 0, 0, 0],
+            }
+        else:
+            print(
+                "[warn] ParseNet 人像分割不可用，已回退 1.35x+k15+σ=0.012W 头部轮廓遮罩 + 竖线保护背景补全",
+                flush=True,
+            )
+            lmk_detector = Landmark106Detector(repo)
+            pts106 = lmk_detector.detect(rgb, bbox) if lmk_detector.available else None
+            mask, bin_u8, mask_info = build_face_neck_mask(
+                rgb.shape,
+                bbox,
+                pts106=pts106,
+                expand=args.mask_expand,
+                sigma_ratio=args.mask_sigma_ratio,
+                dilate_kernel=15,
+            )
+            static_bg, bg_info = build_clean_background(rgb, bin_u8, bbox=bbox)
+            mask_info["bg_inpaint"] = "vertical_line_1d_inpaint"
+            mask_info["hair_coverage"] = verify_hair_coverage(rgb, bbox, bin_u8)
     else:
         mask = build_legacy_mask(rgb.shape, bbox, grow=args.mask_grow)
         mask_info = {
             "source": "legacy_none",
+            "bg_inpaint": "none",
             "expand": float(args.mask_grow),
             "sigma": None,
             "coverage_ratio": round(float((mask > 0.5).mean()), 4),
@@ -494,11 +1050,9 @@ def make_renderer(args):
         tuple(float(v) for v in kp_info["yaw"].flatten()) + \
         tuple(float(v) for v in kp_info["roll"].flatten())
     print(f"[i] 源图 {rgb.shape[1]}x{rgb.shape[0]} 人脸框 {bbox} ({bbox_source}) 裁剪 {crop_scale:.2f}x "
-          f"pasteback={pasteback_mode} mask={mask_info['source']} sigma={mask_info.get('sigma')} "
+          f"pasteback={pasteback_mode} mask={mask_info['source']} hair_cov={mask_info.get('hair_coverage')} "
+          f"bg_inpaint={mask_info.get('bg_inpaint')} sigma={mask_info.get('sigma')} "
           f"模型估出 pose(pitch,yaw,roll)={pose0}", flush=True)
-
-    H, W = rgb.shape[:2]
-    out_w, out_h = (int(v) for v in args.size.lower().split("x"))
 
     def lip_delta(ratio_target: float) -> torch.Tensor:
         t = torch.tensor([[rig.lip_src, ratio_target]], dtype=torch.float32, device=wrapper.device)
@@ -526,10 +1080,76 @@ def make_renderer(args):
             kp_d = kp_d + eye_delta(float(eye_target))
         out = wrapper.warp_decode(f_s, x_s, kp_d)
         face_crop = wrapper.parse_output(out["out"])[0]          # RGB 512x512
-        face_full = _transform_img(face_crop, M_c2o, dsize=(W, H)).astype(np.float32)
 
-        # 始终贴回静态原背景 static_bg：背景像素权重为 1-mask，所有帧共用同一未形变背景
-        frame_f = mask * face_full + (1.0 - mask) * static_bg
+        # 按转头/俯仰幅度自适应 USM：静止/小角度帧保持原图自然锐度不过度锐化，大角度转头帧按比例补偿清晰度
+        pose_mag = math.hypot(float(dpitch), float(dyaw))
+        eff_usm = in_mask_usm * min(1.0, max(0.0, (pose_mag - 6.0) / 30.0)) if in_mask_usm > 0.0 else 0.0
+
+        # 先在未锐化裁剪域做 ParseNet 最大连通域分割，再仅对内脸做无亮晕 USM
+        frame_mask = mask
+        seg_full_bin = None
+        if dynamic_parsenet and segmenter is not None:
+            seg_512 = segmenter.segment_512(face_crop)
+            if seg_512 is not None:
+                if pasteback_mode == "mask" and eff_usm > 0.0:
+                    inner_512 = cv2.GaussianBlur(
+                        cv2.erode(seg_512, usm_erode_k).astype(np.float32),
+                        (0, 0),
+                        sigmaX=1.5,
+                    )[..., None]
+                    blur_c = cv2.GaussianBlur(face_crop, (0, 0), sigmaX=1.0)
+                    fc_sharp = np.clip(
+                        cv2.addWeighted(face_crop, 1.0 + eff_usm, blur_c, -eff_usm, 0), 0, 255
+                    ).astype(np.float32)
+                    # 外缘发际只保留暗化锐化、彻底禁止正过冲提亮（零 USM 白晕，同时保持内脸与发缘清晰度）
+                    fc_rim = np.minimum(fc_sharp, face_crop.astype(np.float32))
+                    face_crop = np.clip(
+                        np.rint(inner_512 * fc_sharp + (1.0 - inner_512) * fc_rim), 0, 255
+                    ).astype(np.uint8)
+                # 0px 膨胀（不向外膨胀进合成白墙，也不向内缩边）+ 窄羽化 σ<=3.5px
+                seg_full = ((_transform_img(
+                    seg_512 * 255, M_c2o, dsize=(W, H)
+                ) > 127).astype(np.uint8)) & head_bounds
+                # 经 head_bounds 截断后再取单个最大连通域，防止产生脱离主体的碎片
+                n_cc, lbl_cc, st_cc, _ = cv2.connectedComponentsWithStats(seg_full, connectivity=8)
+                if n_cc > 1:
+                    lg_cc = 1 + int(np.argmax(st_cc[1:, cv2.CC_STAT_AREA]))
+                    seg_full = (lbl_cc == lg_cc).astype(np.uint8)
+                seg_full_bin = seg_full
+                m_f = cv2.GaussianBlur(
+                    seg_full.astype(np.float32),
+                    (0, 0),
+                    sigmaX=seg_feather_sigma,
+                    sigmaY=seg_feather_sigma,
+                    borderType=cv2.BORDER_REPLICATE,
+                )
+                frame_mask = np.clip(m_f, 0.0, 1.0)[..., None]
+        elif pasteback_mode == "mask" and eff_usm > 0.0:
+            blur_c = cv2.GaussianBlur(face_crop, (0, 0), sigmaX=1.0)
+            face_crop = np.clip(
+                cv2.addWeighted(face_crop, 1.0 + eff_usm, blur_c, -eff_usm, 0), 0, 255
+            ).astype(np.uint8)
+
+        face_full = _transform_img(face_crop, M_c2o, dsize=(W, H)).astype(np.float32)
+        frame_f = frame_mask * face_full + (1.0 - frame_mask) * static_bg
+
+        # 羽化带亮度连续性校正（消除发际白晕弧，跨带过冲 <2%）+ 对合成后画面做反向孤立暗块检测并强制用背景板覆盖
+        if pasteback_mode == "mask" and seg_full_bin is not None:
+            frame_f = correct_feather_halo(frame_f, face_full, static_bg, frame_mask[..., 0], seg_full_bin)
+            if sweep_valid_mask is not None:
+                check_head = seg_full_bin
+                if dynamic_parsenet and segmenter is not None:
+                    comp_u8 = np.clip(np.rint(frame_f), 0, 255).astype(np.uint8)
+                    comp_crop = make_crop(comp_u8, bbox, crop_scale, args.dsize, crop_image_by_bbox, vy_ratio=vy_ratio)["img_crop"]
+                    s_comp = segmenter.segment_512(comp_crop)
+                    if s_comp is not None:
+                        s_comp_full = (_transform_img(s_comp * 255, M_c2o, dsize=(W, H)) > 127).astype(np.uint8)
+                        nc_c, lb_c, st_c, _ = cv2.connectedComponentsWithStats(s_comp_full, connectivity=8)
+                        if nc_c > 1:
+                            lg_c = 1 + int(np.argmax(st_c[1:, cv2.CC_STAT_AREA]))
+                            check_head = (lb_c == lg_c).astype(np.uint8)
+                frame_f = suppress_isolated_dark_blobs(frame_f, static_bg, check_head, sweep_valid_mask, min_area=180)
+
         frame = np.clip(np.rint(frame_f), 0, 255).astype(np.uint8)
         if (out_w, out_h) != (W, H):
             frame = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_AREA)
@@ -563,11 +1183,15 @@ def main() -> None:
     ap.add_argument("--dsize", type=int, default=512, help="裁剪域尺寸（模型输出 512）")
     ap.add_argument("--crop-scale", type=float, default=0.0, help="裁剪边长 / 人脸最长边（0=自动：SCRFD 2.15x，色差兜底 1.35x）")
     ap.add_argument("--pasteback", choices=["mask", "none"], default="mask",
-                    help="贴回模式：mask=106点人脸+颈部羽化遮罩贴回静态原背景（默认）；none=保留旧版贴回行为")
+                    help="贴回模式：mask=ParseNet全头剪影+水平inpaint背景板（默认，无分割时退回1.35x+k15）；none=旧版行为")
+    ap.add_argument("--parsing-weights",
+                    default=os.path.expanduser("~/facecam-build/restore-weights/gfpgan/weights/parsing_parsenet.pth"),
+                    help="ParseNet 19类人像分割权重路径")
     ap.add_argument("--allow-no-stitch", action="store_true",
                     help="显式逃生开关：允许关闭 flag_stitching（默认关闭，开启将输出 WARNING）")
-    ap.add_argument("--mask-expand", type=float, default=0.08, help="106点人脸轮廓外扩比例（默认 0.08 = 8%%）")
-    ap.add_argument("--mask-sigma-ratio", type=float, default=0.008, help="羽化高斯模糊 sigma / 帧宽（默认 0.008）")
+    ap.add_argument("--mask-expand", type=float, default=0.35, help="退路106点轮廓外扩比例（默认 0.35 = 1.35x）")
+    ap.add_argument("--mask-sigma-ratio", type=float, default=0.012, help="退路羽化高斯模糊 sigma / 帧宽（默认 0.012）")
+    ap.add_argument("--in-mask-usm", type=float, default=1.0, help="大角度转头内脸自适应 USM 锐化上限（0=关闭，外缘禁止亮晕过冲，不影响静止背景）")
     ap.add_argument("--quality", type=int, default=92)
     ap.add_argument("--amp-yaw", type=float, default=15.0)
     ap.add_argument("--amp-pitch", type=float, default=18.0)
@@ -668,6 +1292,9 @@ def main() -> None:
                     "size": [out_w, out_h], "crop_scale": _meta["crop_scale"],
                     "flag_stitching": _meta["flag_stitching"],
                     "pasteback": _meta["pasteback"], "mask_info": _meta["mask_info"],
+                    "amp_yaw": float(args.amp_yaw), "amp_pitch": float(args.amp_pitch),
+                    "amp_turn": float(args.amp_turn), "amp_roll": float(args.amp_roll),
+                    "amp_shift": float(args.amp_shift),
                     "source": os.path.basename(os.path.expanduser(args.source)),
                     "source_index": args.source_index, "gen_seconds": round(cost, 2),
                     "engine": "liveportrait-retarget"}

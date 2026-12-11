@@ -10,6 +10,9 @@ const MAX_DECODED_FRAMES_TOTAL = 80;
 const MAX_DECODED_BYTES = 350 * 1024 * 1024;
 const DECODE_CONCURRENCY = 8;
 const EXPECTED_ACTION_NAMES = Object.freeze(["blink", "down", "left", "mouth", "nod", "right", "turn", "up"]);
+const PAINT_STALL_MS = 400;
+const WATCHDOG_INTERVAL_MS = 250;
+const RAF_RECOVER_CONSECUTIVE = 3;
 
 function getBoolPrefSafe(key, fallback = false) {
   try {
@@ -107,7 +110,14 @@ export class CamInjChild extends JSWindowActorChild {
     this._drawTimer = null;
     this._drawTimerKind = null;
     this._drawRafId = null;
+    this._watchdogTimer = null;
+    this._watchdogTimerKind = null;
+    this._rafProbeId = null;
     this._visChangeHandler = null;
+    this._blurHandler = null;
+    this._focusHandler = null;
+    this._windowBlurred = false;
+    this._lastPacingSwitch = null;
     this._lastDrawable = null;
     this._framesDrawn = 0;
     this._canvasResizes = 0;
@@ -196,6 +206,9 @@ export class CamInjChild extends JSWindowActorChild {
       lastPaintAt: 0,
       canvasResizes: 0,
       paintSkips: 0,
+      pacing: "raf",
+      pacingSwitches: 0,
+      lastPacingSwitch: null,
       streamIssued: false,
       captureFallback: false,
       error: null,
@@ -256,7 +269,12 @@ export class CamInjChild extends JSWindowActorChild {
   receiveMessage(msg) {
     if (this._destroyed) return;
     if (msg.name === "CamInj:PackUpdated") {
-      this._applyPackPayload(msg.data);
+      if (!this._installed && msg.data?.enabled) {
+        this._maybeInstall(true);
+      }
+      if (this._installed) {
+        this._applyPackPayload(msg.data);
+      }
     } else if (msg.name === "CamInj:Action") {
       const payload = msg.data || {};
       const prevSeq = this._lastActionSeq;
@@ -470,6 +488,9 @@ export class CamInjChild extends JSWindowActorChild {
       this._kernelDiag.lastPaintAt = this._lastPaintAt;
       this._kernelDiag.canvasResizes = this._canvasResizes;
       this._kernelDiag.paintSkips = this._paintSkips;
+      this._kernelDiag.pacing = this._timing?.pacing || this._kernelDiag.pacing || "raf";
+      this._kernelDiag.pacingSwitches = this._timing?.pacingSwitches || 0;
+      this._kernelDiag.lastPacingSwitch = this._lastPacingSwitch;
       this._kernelDiag.currentAction = this._curAction;
       pageWin.__CAMERA_KERNEL__ = Cu.cloneInto(this._kernelDiag, pageWin);
     } catch {
@@ -477,9 +498,9 @@ export class CamInjChild extends JSWindowActorChild {
     }
   }
 
-  _maybeInstall() {
+  _maybeInstall(forceEnabled = false) {
     if (this._installed || this._destroyed) return;
-    if (!getBoolPrefSafe("camoufox.camera.enabled", false)) return;
+    if (!forceEnabled && !getBoolPrefSafe("camoufox.camera.enabled", false)) return;
 
     const xrayWin = this.contentWindow;
     if (!xrayWin) return;
@@ -792,10 +813,15 @@ export class CamInjChild extends JSWindowActorChild {
       this._updateAssetsDiag();
       this._updateDecodeCacheDiag(false);
       this._publishKernelDiag();
+      if (Array.isArray(prevIdle) && prevIdle.includes(this._lastDrawable)) {
+        this._lastDrawable = null;
+      }
       if (this._canvas) {
-        this._paintCurrentFrame();
+        this._paintCurrentFrame(true);
       }
       this._closeDrawableList(prevIdle);
+    } else if (this._canvas && this._framesDrawn === 0) {
+      this._paintCurrentFrame(true);
     }
     this._markReady();
   }
@@ -1946,7 +1972,7 @@ export class CamInjChild extends JSWindowActorChild {
       }
     };
     const hasRaf = typeof this._xrayWin.requestAnimationFrame === "function";
-    const initialPacing = !hasRaf || isDocumentHidden() ? "timeout" : "raf";
+    const initialPacing = !hasRaf || isDocumentHidden() || this._windowBlurred ? "timeout" : "raf";
 
     if (!this._timing) {
       this._timing = {
@@ -1961,13 +1987,51 @@ export class CamInjChild extends JSWindowActorChild {
         recentPaintTs: [],
         pacing: initialPacing,
         hiddenSwitches: 0,
+        pacingSwitches: 0,
       };
     } else {
       this._timing.pacing = initialPacing;
       if (typeof this._timing.hiddenSwitches !== "number") this._timing.hiddenSwitches = 0;
+      if (typeof this._timing.pacingSwitches !== "number") this._timing.pacingSwitches = 0;
     }
     this._timingActive = true;
+    this._lastPaintAt = Date.now();
+    if (this._canvas) {
+      this._paintCurrentFrame(true);
+    }
     const perfNow = () => (this._xrayWin?.performance?.now ? this._xrayWin.performance.now() : Date.now());
+    let rafStalled = false;
+    let consecutiveRaf = 0;
+    let lastProbeTs = null;
+
+    const cancelRafProbe = () => {
+      if (this._rafProbeId !== null) {
+        try {
+          this._xrayWin?.cancelAnimationFrame(this._rafProbeId);
+        } catch {
+          // ignore
+        }
+        this._rafProbeId = null;
+      }
+      consecutiveRaf = 0;
+      lastProbeTs = null;
+    };
+
+    const cancelWatchdog = () => {
+      if (this._watchdogTimer !== null) {
+        try {
+          if (this._watchdogTimerKind === "nsITimer" && typeof this._watchdogTimer.cancel === "function") {
+            this._watchdogTimer.cancel();
+          } else {
+            this._xrayWin?.clearTimeout(this._watchdogTimer);
+          }
+        } catch {
+          // ignore
+        }
+        this._watchdogTimer = null;
+        this._watchdogTimerKind = null;
+      }
+    };
 
     const cancelScheduledTick = () => {
       if (this._drawRafId !== null) {
@@ -1991,6 +2055,41 @@ export class CamInjChild extends JSWindowActorChild {
         this._drawTimer = null;
         this._drawTimerKind = null;
       }
+    };
+
+    const scheduleWatchdog = () => {
+      if (this._destroyed || !this._timingActive || !this._xrayWin) return;
+      cancelWatchdog();
+      try {
+        if (typeof Cc !== "undefined" && typeof Ci !== "undefined" && Cc["@mozilla.org/timer;1"]) {
+          const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+          this._watchdogTimer = timer;
+          this._watchdogTimerKind = "nsITimer";
+          timer.initWithCallback(
+            {
+              notify: () => {
+                if (this._watchdogTimer === timer) {
+                  this._watchdogTimer = null;
+                  this._watchdogTimerKind = null;
+                }
+                onWatchdogTick();
+              },
+            },
+            WATCHDOG_INTERVAL_MS,
+            Ci.nsITimer.TYPE_ONE_SHOT
+          );
+          return;
+        }
+      } catch {
+        // fall back to window.setTimeout
+      }
+      if (!this._xrayWin || this._destroyed) return;
+      this._watchdogTimerKind = "winTimeout";
+      this._watchdogTimer = this._xrayWin.setTimeout(() => {
+        this._watchdogTimer = null;
+        this._watchdogTimerKind = null;
+        onWatchdogTick();
+      }, WATCHDOG_INTERVAL_MS);
     };
 
     const scheduleOneShot = (delayMs, cb) => {
@@ -2029,6 +2128,7 @@ export class CamInjChild extends JSWindowActorChild {
     };
 
     const recordPaintedFrame = (paintTs) => {
+      this._lastPaintAt = Date.now();
       if (this._lastPaintTs !== undefined && this._lastPaintTs !== null) {
         const gap = Number((paintTs - this._lastPaintTs).toFixed(2));
         if (gap >= 0 && gap < 5000) {
@@ -2059,9 +2159,8 @@ export class CamInjChild extends JSWindowActorChild {
 
     const onTimeoutTick = () => {
       if (this._destroyed || !this._timingActive || !this._xrayWin) return;
-      if (hasRaf && !isDocumentHidden()) {
-        switchPacing("raf");
-        return;
+      if (hasRaf && !isDocumentHidden() && !this._windowBlurred && this._rafProbeId === null) {
+        startRafProbe();
       }
 
       const targetFps = Math.max(1, Number(this._outFps) || Number(this._cfg.fps) || 30);
@@ -2099,7 +2198,7 @@ export class CamInjChild extends JSWindowActorChild {
       this._drawRafId = null;
       if (this._destroyed || !this._timingActive || !this._xrayWin) return;
       if (isDocumentHidden()) {
-        switchPacing("timeout");
+        switchPacing("timeout", "hidden");
         return;
       }
       this._drawRafId = this._xrayWin.requestAnimationFrame(onVsync);
@@ -2168,6 +2267,7 @@ export class CamInjChild extends JSWindowActorChild {
       this._vsyncCount = 0;
       this._nextPaintDueMs = null;
       this._lastRafTs = null;
+      this._lastPaintAt = Date.now();
       this._drawRafId = this._xrayWin.requestAnimationFrame(onVsync);
     };
 
@@ -2176,6 +2276,38 @@ export class CamInjChild extends JSWindowActorChild {
       const targetPeriodMs = 1000 / targetFps;
       nextTimeoutDeadline = perfNow() + targetPeriodMs;
       scheduleOneShot(targetPeriodMs, onTimeoutTick);
+    };
+
+    const onRafProbe = (rafTs) => {
+      this._rafProbeId = null;
+      if (this._destroyed || !this._timingActive || !this._xrayWin) return;
+      if (this._timing.pacing !== "timeout" || isDocumentHidden() || this._windowBlurred) {
+        consecutiveRaf = 0;
+        lastProbeTs = null;
+        return;
+      }
+      const nowMs = (typeof rafTs === "number" && Number.isFinite(rafTs)) ? rafTs : perfNow();
+      if (lastProbeTs !== null && (nowMs - lastProbeTs) >= 0 && (nowMs - lastProbeTs) < 100) {
+        consecutiveRaf += 1;
+      } else {
+        consecutiveRaf = 1;
+      }
+      lastProbeTs = nowMs;
+      if (consecutiveRaf >= RAF_RECOVER_CONSECUTIVE) {
+        rafStalled = false;
+        consecutiveRaf = 0;
+        lastProbeTs = null;
+        switchPacing("raf", "raf_recovered");
+        return;
+      }
+      this._rafProbeId = this._xrayWin.requestAnimationFrame(onRafProbe);
+    };
+
+    const startRafProbe = () => {
+      if (!hasRaf || this._destroyed || !this._timingActive || !this._xrayWin) return;
+      if (this._timing.pacing !== "timeout" || isDocumentHidden() || this._windowBlurred) return;
+      if (this._rafProbeId !== null) return;
+      this._rafProbeId = this._xrayWin.requestAnimationFrame(onRafProbe);
     };
 
     this._resetPacingCb = () => {
@@ -2193,36 +2325,78 @@ export class CamInjChild extends JSWindowActorChild {
       }
     };
 
-    const switchPacing = (nextMode) => {
+    const switchPacing = (nextMode, reason = "unknown") => {
       if (this._destroyed || !this._timingActive) return;
-      const resolvedMode = nextMode === "raf" && hasRaf && !isDocumentHidden() ? "raf" : "timeout";
+      const resolvedMode =
+        nextMode === "raf" && hasRaf && !isDocumentHidden() && !this._windowBlurred
+          ? "raf"
+          : "timeout";
       const changed = this._timing.pacing !== resolvedMode;
       if (!changed && (this._drawRafId !== null || this._drawTimer !== null)) {
+        if (resolvedMode === "timeout" && hasRaf && !isDocumentHidden() && !this._windowBlurred) {
+          startRafProbe();
+        }
         return;
       }
       cancelScheduledTick();
+      cancelRafProbe();
       if (changed) {
         this._timing.pacing = resolvedMode;
         this._timing.hiddenSwitches = (this._timing.hiddenSwitches || 0) + 1;
+        this._timing.pacingSwitches = (this._timing.pacingSwitches || 0) + 1;
+        this._lastPacingSwitch = {
+          pacing: resolvedMode,
+          reason: String(reason || "unknown"),
+          ts_ms: Date.now(),
+        };
         this._publishTimingStats();
       }
       if (resolvedMode === "raf") {
+        rafStalled = false;
         startRafPacing();
       } else {
+        if (reason === "watchdog_stall") {
+          const paintTs = perfNow();
+          this._paintCurrentFrame(true);
+          recordPaintedFrame(paintTs);
+        }
         startTimeoutPacing();
+        if (hasRaf && !isDocumentHidden() && !this._windowBlurred) {
+          startRafProbe();
+        }
       }
     };
 
-    // 监听 document.hidden / visibilitychange：切后台立即改用 33.33ms 定时器，回前台切回 rAF
+    const onWatchdogTick = () => {
+      if (this._destroyed || !this._timingActive || !this._xrayWin) return;
+      if (this._timing.pacing === "raf") {
+        const stallMs = Date.now() - (this._lastPaintAt || 0);
+        if (stallMs > PAINT_STALL_MS) {
+          rafStalled = true;
+          switchPacing("timeout", "watchdog_stall");
+        }
+      } else if (this._timing.pacing === "timeout" && hasRaf && !isDocumentHidden() && !this._windowBlurred) {
+        startRafProbe();
+      }
+      scheduleWatchdog();
+    };
+
+    // 监听 document.hidden / visibilitychange 与 window blur/focus：
+    // 不仅依赖 document.hidden，窗口失焦或 rAF 停摆（> PAINT_STALL_MS）均自动切到 33.33ms timeout 节拍，
+    // 回到前台且连续 3 次 rAF 正常后平滑恢复 rAF
     try {
       const doc = this._xrayWin.document;
       if (doc && typeof doc.addEventListener === "function") {
         const onVisChange = () => {
           if (this._destroyed || !this._timingActive) return;
           if (doc.hidden) {
-            switchPacing("timeout");
-          } else if (hasRaf) {
-            switchPacing("raf");
+            switchPacing("timeout", "hidden");
+          } else if (hasRaf && !this._windowBlurred) {
+            if (rafStalled) {
+              startRafProbe();
+            } else {
+              switchPacing("raf", "visible");
+            }
           }
         };
         this._visChangeHandler = onVisChange;
@@ -2232,11 +2406,42 @@ export class CamInjChild extends JSWindowActorChild {
       // ignore if visibilitychange unavailable
     }
 
+    try {
+      if (typeof this._xrayWin.addEventListener === "function") {
+        const onBlur = () => {
+          if (this._destroyed || !this._timingActive) return;
+          this._windowBlurred = true;
+          cancelRafProbe();
+          switchPacing("timeout", "blur");
+        };
+        const onFocus = () => {
+          if (this._destroyed || !this._timingActive) return;
+          this._windowBlurred = false;
+          if (this._timing.pacing === "timeout" && hasRaf && !isDocumentHidden()) {
+            cancelRafProbe();
+            startRafProbe();
+          }
+        };
+        this._blurHandler = onBlur;
+        this._focusHandler = onFocus;
+        // 4th arg wantsUntrusted=true in Gecko so both real OS blur/focus and page-dispatched tests fire
+        this._xrayWin.addEventListener("blur", onBlur, false, true);
+        this._xrayWin.addEventListener("focus", onFocus, false, true);
+      }
+    } catch {
+      // ignore if window blur/focus unavailable
+    }
+
+    this._publishTimingStats();
     if (initialPacing === "raf") {
       startRafPacing();
     } else {
       startTimeoutPacing();
+      if (hasRaf && !isDocumentHidden() && !this._windowBlurred) {
+        startRafProbe();
+      }
     }
+    scheduleWatchdog();
   }
 
   _publishTimingStats() {
@@ -2256,6 +2461,8 @@ export class CamInjChild extends JSWindowActorChild {
         vsyncMs,
         pacing: this._timing.pacing || "raf",
         hiddenSwitches: this._timing.hiddenSwitches || 0,
+        pacingSwitches: this._timing.pacingSwitches || 0,
+        lastPacingSwitch: this._lastPacingSwitch,
       };
       this._publishKernelDiag();
     } catch {
@@ -2278,6 +2485,7 @@ export class CamInjChild extends JSWindowActorChild {
     this._timingActive = false;
     this._resetPacingCb = null;
     this._nextPaintDueMs = null;
+    this._windowBlurred = false;
     if (this._visChangeHandler) {
       try {
         this._xrayWin?.document?.removeEventListener("visibilitychange", this._visChangeHandler);
@@ -2285,6 +2493,43 @@ export class CamInjChild extends JSWindowActorChild {
         // ignore
       }
       this._visChangeHandler = null;
+    }
+    if (this._blurHandler) {
+      try {
+        this._xrayWin?.removeEventListener("blur", this._blurHandler, false);
+      } catch {
+        // ignore
+      }
+      this._blurHandler = null;
+    }
+    if (this._focusHandler) {
+      try {
+        this._xrayWin?.removeEventListener("focus", this._focusHandler, false);
+      } catch {
+        // ignore
+      }
+      this._focusHandler = null;
+    }
+    if (this._rafProbeId !== null) {
+      try {
+        this._xrayWin?.cancelAnimationFrame(this._rafProbeId);
+      } catch {
+        // ignore
+      }
+      this._rafProbeId = null;
+    }
+    if (this._watchdogTimer !== null) {
+      try {
+        if (this._watchdogTimerKind === "nsITimer" && typeof this._watchdogTimer.cancel === "function") {
+          this._watchdogTimer.cancel();
+        } else {
+          this._xrayWin?.clearTimeout(this._watchdogTimer);
+        }
+      } catch {
+        // ignore
+      }
+      this._watchdogTimer = null;
+      this._watchdogTimerKind = null;
     }
     if (this._drawRafId !== null) {
       try {
@@ -3865,7 +4110,7 @@ export class CamInjChild extends JSWindowActorChild {
             }
 
             this._ensureCanvasMounted();
-            this._paintCurrentFrame();
+            this._paintCurrentFrame(true);
             this._startDrawLoop();
 
             const pageCanvas = this._canvas?.wrappedJSObject || this._canvas;

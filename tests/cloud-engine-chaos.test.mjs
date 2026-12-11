@@ -873,20 +873,21 @@ test(`Suite 2 [seed=${CHAOS_SEED}]: knockd.mjs + knock-client.mjs cryptographic 
             adversarialCount += 1;
         }
 
-        // 2d. Expired / future clock-skew timestamps (±60s, ±1h, ±(windowMs+1), random skews) (12 attacks)
+        // 2d. Expired / future clock-skew timestamps beyond ±clockSkewMs (60s) (12 attacks)
+        const clockSkewMs = server.getConfig().clockSkewMs;
         const skewOffsets = [
-            -60_000,
-            60_000,
+            -(clockSkewMs + 1),
+            clockSkewMs + 1,
+            -(clockSkewMs + 5_000),
+            clockSkewMs + 5_000,
             -3_600_000,
             3_600_000,
-            -(windowMs + 1),
-            windowMs + 1,
-            -rng.int(6_000, 120_000),
-            rng.int(6_000, 120_000),
+            -rng.int(clockSkewMs + 1_000, 180_000),
+            rng.int(clockSkewMs + 1_000, 180_000),
             -86_400_000,
             86_400_000,
-            -10_000,
-            10_000
+            -(clockSkewMs + 60_000),
+            clockSkewMs + 60_000
         ];
         for (let i = 0; i < skewOffsets.length; i += 1) {
             const step = (i % 3) + 1;
@@ -1060,8 +1061,8 @@ test(`Suite 2 [seed=${CHAOS_SEED}]: knockd.mjs + knock-client.mjs cryptographic 
                 assert.ok(stats.trackedIps <= 10);
                 assert.ok(stats.rateBuckets <= 10);
             }
-            // Advance past nonce TTL (3 * windowMs) and sweep -> tables drain completely to 0
-            capNow += 10_000;
+            // Advance past nonce TTL (2 * clockSkewMs + windowMs) and sweep -> tables drain completely to 0
+            capNow += 130_000;
             capServer.sweepExpired();
             const afterSweep = capServer._getStats();
             assert.equal(afterSweep.cachedNonces, 0);

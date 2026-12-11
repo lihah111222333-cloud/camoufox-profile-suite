@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 
 import {
     deriveCameraIds,
+    prepareFacecamDiskConfig,
     resolveCameraModelForPreset,
     writeFacecamDiskPack
 } from '../fingerprint/desktop/camera-fingerprint.mjs';
@@ -1157,4 +1158,253 @@ test('runtime geometry gate (flag_stitching=True, backgroundDiff/backgroundEdgeS
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+test('rAF-stall watchdog (PAINT_STALL_MS=400, blur/focus, 3-rAF recovery, sync paint, camera_pacing_switch) prevents unfocused freeze', async () => {
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+    // Strip JS comments so commenting out the watchdog block breaks anti-regression checks
+    const uncommentedSrc = childSrc
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+
+    // 1. Source-level invariants (active, non-commented code)
+    assert.ok(uncommentedSrc.includes('PAINT_STALL_MS = 400'), 'child.sys.mjs must define PAINT_STALL_MS = 400');
+    assert.ok(uncommentedSrc.includes('WATCHDOG_INTERVAL_MS = 250'), 'child.sys.mjs must define WATCHDOG_INTERVAL_MS = 250');
+    assert.ok(uncommentedSrc.includes('RAF_RECOVER_CONSECUTIVE = 3'), 'child.sys.mjs must define RAF_RECOVER_CONSECUTIVE = 3');
+    assert.ok(uncommentedSrc.includes('lastPaintAt'), 'child.sys.mjs must expose lastPaintAt');
+    assert.ok(uncommentedSrc.includes('pacingSwitches'), 'child.sys.mjs must expose pacingSwitches');
+    assert.ok(uncommentedSrc.includes('lastPacingSwitch'), 'child.sys.mjs must expose lastPacingSwitch');
+    assert.ok(uncommentedSrc.includes('addEventListener("blur"'), 'child.sys.mjs must listen for window blur');
+    assert.ok(uncommentedSrc.includes('addEventListener("focus"'), 'child.sys.mjs must listen for window focus');
+    assert.ok(uncommentedSrc.includes('addEventListener("visibilitychange"'), 'child.sys.mjs must listen for visibilitychange');
+
+    // Immediate synchronous _paintCurrentFrame(true) inside _applyPackPayload
+    const applyMatch = uncommentedSrc.match(/async _applyPackPayload\(data\)[\s\S]*?_markReady\(\);/);
+    assert.ok(applyMatch && applyMatch[0].includes('this._paintCurrentFrame(true)'), '_applyPackPayload must synchronously call this._paintCurrentFrame(true)');
+
+    // Negative assertion: pacing MUST NOT rely solely on document.hidden — active watchdog + blur MUST co-drive timeout transitions
+    assert.ok(
+        /stallMs\s*>\s*PAINT_STALL_MS[\s\S]{0,160}switchPacing\("timeout",\s*"watchdog_stall"\)/.test(uncommentedSrc),
+        'active watchdog must switch pacing to timeout ("watchdog_stall") when stallMs > PAINT_STALL_MS (must not rely solely on document.hidden)'
+    );
+    assert.ok(
+        uncommentedSrc.includes('scheduleWatchdog()'),
+        'draw loop must actively schedule the 250ms watchdog timer'
+    );
+    assert.ok(
+        /switchPacing\("timeout",\s*"blur"\)/.test(uncommentedSrc),
+        'window blur listener must actively switch pacing to timeout ("blur")'
+    );
+
+    // 2. Telemetry whitelist check for camera_pacing_switch
+    const { ALLOWED_KEYS, createCameraTelemetry } = await import('../fingerprint/desktop/camera-telemetry.mjs');
+    assert.deepEqual([...ALLOWED_KEYS.camera_pacing_switch], ['pacing', 'reason']);
+    const tmpTelDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-pacing-tel-'));
+    try {
+        const tel = createCameraTelemetry({ dataDir: tmpTelDir });
+        const rec = tel.record('camera_pacing_switch', {
+            pacing: 'timeout',
+            reason: 'watchdog_stall',
+            secretPath: '/Users/me/secret.jpg'
+        }, { profileKey: 'camoufox-test-pacing' });
+        assert.equal(rec.event, 'camera_pacing_switch');
+        assert.equal(rec.pacing, 'timeout');
+        assert.equal(rec.reason, 'watchdog_stall');
+        assert.equal(rec.dropped_keys, 1);
+        tel.close();
+    } finally {
+        fs.rmSync(tmpTelDir, { recursive: true, force: true });
+    }
+
+    // 3. Behavioral test: document.hidden === false, freeze rAF > 450ms -> watchdog switches to timeout (>=28 fps),
+    //    resume 3 consecutive rAFs -> recovers to raf; plus blur -> immediate timeout -> focus + 3 rAFs -> raf
+    const prevActor = globalThis.JSWindowActorChild;
+    const prevServices = globalThis.Services;
+    globalThis.JSWindowActorChild = class {};
+    globalThis.Services = {
+        prefs: {
+            getBoolPref: (_k, d) => d,
+            getIntPref: (_k, d) => d,
+            getStringPref: (_k, d) => d
+        }
+    };
+    try {
+        const { CamInjChild } = await import(`../camera/kernel/child.sys.mjs?watchdog=${Date.now()}`);
+        const child = new CamInjChild();
+        const docListeners = new Map();
+        const winListeners = new Map();
+        const rafTimers = new Map();
+        const frozenRafQueue = [];
+        let rafFrozen = false;
+        let nextRafId = 1;
+
+        const doc = {
+            hidden: false,
+            addEventListener(ev, fn) { docListeners.set(ev, fn); },
+            removeEventListener(ev) { docListeners.delete(ev); }
+        };
+        const xrayWin = {
+            document: doc,
+            addEventListener(ev, fn) { winListeners.set(ev, fn); },
+            removeEventListener(ev) { winListeners.delete(ev); },
+            performance: { now: () => performance.now() },
+            setTimeout: (fn, ms) => setTimeout(fn, ms),
+            clearTimeout: (id) => clearTimeout(id),
+            requestAnimationFrame: (cb) => {
+                const id = nextRafId++;
+                if (rafFrozen) {
+                    frozenRafQueue.push({ id, cb });
+                    return id;
+                }
+                const t = setTimeout(() => {
+                    rafTimers.delete(id);
+                    cb(performance.now());
+                }, 16);
+                rafTimers.set(id, t);
+                return id;
+            },
+            cancelAnimationFrame: (id) => {
+                const t = rafTimers.get(id);
+                if (t) clearTimeout(t);
+                rafTimers.delete(id);
+                const qi = frozenRafQueue.findIndex((item) => item.id === id);
+                if (qi >= 0) frozenRafQueue.splice(qi, 1);
+            }
+        };
+
+        child._xrayWin = xrayWin;
+        child._pageWin = {};
+        child._cfg.fps = 30;
+        child._outFps = 30;
+        let painted = 0;
+        child._paintCurrentFrame = () => { painted += 1; return true; };
+        child._publishKernelDiag = () => {};
+
+        try {
+            child._startDrawLoop();
+            await new Promise((r) => setTimeout(r, 150));
+            assert.equal(child._timing.pacing, 'raf');
+            assert.equal(child._timing.pacingSwitches, 0);
+            assert.equal(winListeners.has('blur'), true, 'blur listener must be registered');
+            assert.equal(winListeners.has('focus'), true, 'focus listener must be registered');
+
+            // Freeze rAF WITHOUT setting document.hidden=true and WITHOUT dispatching blur
+            rafFrozen = true;
+            for (const t of rafTimers.values()) clearTimeout(t);
+            rafTimers.clear();
+
+            // Wait > 450ms (PAINT_STALL_MS=400 + WATCHDOG_INTERVAL_MS=250)
+            await new Promise((r) => setTimeout(r, 750));
+            assert.equal(doc.hidden, false, 'document.hidden must remain false throughout watchdog stall test');
+            assert.equal(child._timing.pacing, 'timeout', 'watchdog must switch stalled raf to timeout when document.hidden===false');
+            assert.equal(child._timing.pacingSwitches, 1, 'pacingSwitches must increment to 1 on watchdog stall');
+            assert.equal(child._lastPacingSwitch?.reason, 'watchdog_stall');
+
+            // Sustain >= 28 fps while rAF remains frozen and document.hidden === false
+            const p0 = painted;
+            const t0 = performance.now();
+            await new Promise((r) => setTimeout(r, 650));
+            const timeoutFps = (painted - p0) / ((performance.now() - t0) / 1000);
+            assert.equal(child._timing.pacing, 'timeout', 'must stay in timeout while rAF is frozen');
+            assert.ok(timeoutFps >= 28, `watchdog timeout pacing must sustain >= 28 fps, got ${timeoutFps.toFixed(2)}`);
+
+            // Resume rAF manually step-by-step: 1st and 2nd callbacks stay in timeout, 3rd recovers to raf
+            assert.ok(frozenRafQueue.length >= 1, 'lightweight rAF recovery probe must be queued while in timeout');
+            const flushOneProbe = (ts) => {
+                const next = frozenRafQueue.shift();
+                assert.ok(next, 'expected queued rAF probe');
+                next.cb(ts);
+            };
+            const baseTs = performance.now();
+            flushOneProbe(baseTs);
+            assert.equal(child._timing.pacing, 'timeout', '1st rAF must not prematurely recover');
+            flushOneProbe(baseTs + 16);
+            assert.equal(child._timing.pacing, 'timeout', '2nd rAF must not prematurely recover');
+            flushOneProbe(baseTs + 32);
+            assert.equal(child._timing.pacing, 'raf', '3rd consecutive rAF must recover back to raf');
+            assert.equal(child._timing.pacingSwitches, 2, 'pacingSwitches must increment to 2 on recovery');
+            assert.equal(child._lastPacingSwitch?.reason, 'raf_recovered');
+
+            // Unfreeze rAF and verify blur -> immediate timeout -> focus -> raf recovery
+            rafFrozen = false;
+            winListeners.get('blur')?.();
+            assert.equal(child._timing.pacing, 'timeout', 'window blur must immediately switch to timeout');
+            assert.equal(child._timing.pacingSwitches, 3);
+            assert.equal(child._lastPacingSwitch?.reason, 'blur');
+
+            winListeners.get('focus')?.();
+            await new Promise((r) => setTimeout(r, 150));
+            assert.equal(child._timing.pacing, 'raf', 'window focus + 3 consecutive rAFs must recover to raf');
+            assert.equal(child._timing.pacingSwitches, 4);
+            assert.equal(child._lastPacingSwitch?.reason, 'raf_recovered');
+        } finally {
+            child._stopDrawLoop();
+            for (const t of rafTimers.values()) clearTimeout(t);
+            rafTimers.clear();
+        }
+        assert.equal(docListeners.has('visibilitychange'), false, 'visibilitychange listener must be cleaned up');
+        assert.equal(winListeners.has('blur'), false, 'blur listener must be cleaned up');
+        assert.equal(winListeners.has('focus'), false, 'focus listener must be cleaned up');
+    } finally {
+        globalThis.JSWindowActorChild = prevActor;
+        globalThis.Services = prevServices;
+    }
+});
+
+test('camera pack sync & self-check run strictly post-launch without blocking browser startup', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-post-launch-'));
+    try {
+        const preset = { presetId: 'mac-mba13-m1', os: 'macos', deviceModel: 'MacBook Air (M1, 2020)' };
+        const opts = { width: 960, height: 720, fps: 30 };
+
+        // 1. Cold dir: prepareFacecamDiskConfig writes config.json + empty action, reports hasDiskPack=false
+        const cold = prepareFacecamDiskConfig('prof-cold', opts, { facecamRoot: tmpRoot, preset });
+        assert.equal(cold.hasDiskPack, false);
+        assert.equal(cold.ok, false);
+        assert.equal(cold.label, 'FaceTime HD Camera');
+        assert.equal(fs.existsSync(path.join(cold.dir, 'config.json')), true);
+        assert.equal(fs.readFileSync(path.join(cold.dir, 'action'), 'utf8'), '');
+
+        // 2. Write a pack with preserveAction=true: must not wipe an already-triggered action file
+        fs.writeFileSync(path.join(cold.dir, 'action'), '{"action":"blink","ms":900}');
+        const written = writeFacecamDiskPack(
+            'prof-cold',
+            opts,
+            { idle: ['AAAA'], blink: ['BBBB'] },
+            { facecamRoot: tmpRoot, preset, preserveAction: true }
+        );
+        assert.equal(written.ok, true);
+        assert.equal(fs.readFileSync(path.join(cold.dir, 'action'), 'utf8'), '{"action":"blink","ms":900}');
+
+        // 3. Warm dir: prepareFacecamDiskConfig detects existing idle.json + actions.json and clears stale action
+        const warm = prepareFacecamDiskConfig('prof-cold', opts, { facecamRoot: tmpRoot, preset });
+        assert.equal(warm.hasDiskPack, true);
+        assert.equal(warm.ok, true);
+        assert.equal(fs.readFileSync(path.join(warm.dir, 'action'), 'utf8'), '');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+
+    // 4. server.mjs launchLocalBrowserWindowImpl must NOT await loadCameraPack before firefox.launchPersistentContext
+    const serverSrc = fs.readFileSync(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'server.mjs'), 'utf8');
+    const fnStart = serverSrc.indexOf('async function launchLocalBrowserWindowImpl');
+    const launchCtxIdx = serverSrc.indexOf('firefox.launchPersistentContext(', fnStart);
+    assert.ok(fnStart > 0 && launchCtxIdx > fnStart, 'launchLocalBrowserWindowImpl and launchPersistentContext must exist');
+    const preLaunchSegment = serverSrc.slice(fnStart, launchCtxIdx);
+    assert.ok(preLaunchSegment.includes('prepareFacecamDiskConfig('), 'pre-launch must use fast prepareFacecamDiskConfig');
+    assert.ok(!preLaunchSegment.includes('loadCameraPack('), 'pre-launch must NOT call loadCameraPack before launchPersistentContext');
+    assert.ok(!preLaunchSegment.includes('writeFacecamDiskPack('), 'pre-launch must NOT call writeFacecamDiskPack before launchPersistentContext');
+
+    // Post-launch timer runs loadCameraPack + runEnvironmentSelfCheck after launchPersistentContext and is cleaned up
+    const postLaunchStart = serverSrc.indexOf('postLaunchCameraTimer = setTimeout', launchCtxIdx);
+    const postLaunchEnd = serverSrc.indexOf('session.postLaunchCameraTimer = postLaunchCameraTimer;', postLaunchStart);
+    assert.ok(postLaunchStart > launchCtxIdx && postLaunchEnd > postLaunchStart, 'postLaunchCameraTimer must be scheduled after launchPersistentContext');
+    const postLaunchWindow = serverSrc.slice(postLaunchStart, postLaunchEnd);
+    assert.ok(postLaunchWindow.includes('await loadCameraPack('), 'post-launch task must perform loadCameraPack asynchronously');
+    assert.ok(postLaunchWindow.includes('runEnvironmentSelfCheck'), 'post-launch task must run environment self-check');
+    assert.ok(serverSrc.includes('clearTimeout(session.postLaunchCameraTimer)'), 'cleanupSession must clear postLaunchCameraTimer');
+
+    // 5. child.sys.mjs must hot-install on CamInj:PackUpdated when pack arrives after launch
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+    assert.ok(childSrc.includes('this._maybeInstall(true)'), 'CamInj:PackUpdated must hot-install when pack arrives post-launch');
 });
