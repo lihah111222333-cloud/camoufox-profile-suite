@@ -621,7 +621,71 @@ async function cmdTunnel(args) {
             cooldownMs: reg.cooldownMs(group) }, null, 2));
         return 0;
     }
-    console.error('可用: farm tunnel list | set | show');
+    if (sub === 'sync') {
+        // 从 phone-edge（中继本地接口）拉全量隧道并逐条实测入库。
+        // 动机：本地 tunnels.json 会随时间失效（ttl_sec 只有 600~3600），而中继上常年有上千条 running。
+        // 「出口枯竭」往往是本地清单停滞，不是真的没隧道
+        // （2026-12-09 实测：本地 11 条只剩 1 条活，中继 1081 条 running）。
+        const base = args['phone-edge'] || process.env.PHONE_EDGE_URL || 'http://127.0.0.1:18081';
+        const limit = Number(args.limit || 40);
+        const concurrency = Number(args.concurrency || 8);
+        const prefix = args.prefix || 'vx';
+        console.log('从 ' + base + ' 拉取隧道列表…');
+        // ★ 必须用 curl 拉，不能用 node fetch：
+        // 边缘按请求头判定来源，node fetch 的默认 UA 会命中「未知路径伪装页」分支，返回 http 200
+        // + gzip 伪装 HTML。实测同一 URL：fetch 得 502/伪装页，curl --compressed 得 753KB 真数据。
+        const { execFile } = await import('node:child_process');
+        const fetchViaCurl = () => new Promise((resolve) => {
+            execFile('curl', ['-s', '-m', '25', base + '/api/v1/frontend/tunnels'],
+                { timeout: 30000, maxBuffer: 32 * 1024 * 1024 }, (err, stdout) => {
+                    if (err || !stdout) return resolve(null);
+                    try { resolve(JSON.parse(stdout)); } catch { resolve(null); }
+                });
+        });
+        const body = await fetchViaCurl();
+        if (!body) {
+            console.error('拉取失败（curl 未取到合法 JSON）');
+            console.error('提示：phone-edge 只监听 127.0.0.1，须在跑它的机器上执行；异地用 --phone-edge 指向可达地址。');
+            return 1;
+        }
+        let items = Array.isArray(body.items) ? body.items : [];
+        const cand = items.filter((t) => t.status === 'running' && t.relay_ok && t.device_online && t.scanner_entry);
+        console.log('中继总数 ' + items.length + '，running+relay_ok+device_online ' + cand.length);
+        const known = new Set(reg.list().map((r) => String(r.proxy || '')));
+        const fresh = cand.filter((t) => !known.has(t.scanner_entry)).slice(0, limit);
+        console.log('待测 ' + fresh.length + ' 条（已入库的跳过）');
+        if (!fresh.length) { console.log('没有新隧道需要同步'); return 0; }
+
+        // execFile 已在上面的拉取段导入，直接复用（重复声明会 SyntaxError）
+        const probeOne = (t) => new Promise((resolve) => {
+            const socks = String(t.scanner_entry).replace(/^socks5h:\/\//i, '');
+            execFile('curl', ['-s', '-m', '12', '--socks5-hostname', socks, 'https://ipinfo.io/ip'], { timeout: 15000 }, (err, stdout) => {
+                const ip = String(stdout || '').trim();
+                resolve(err || !ip ? { t, ip: null } : { t, ip });
+            });
+        });
+        const alive = [];
+        for (let i = 0; i < fresh.length; i += concurrency) {
+            const batch = fresh.slice(i, i + concurrency);
+            const out = await Promise.all(batch.map(probeOne));
+            for (const r of out) if (r.ip) alive.push(r);
+            process.stdout.write('  已测 ' + Math.min(i + concurrency, fresh.length) + '/' + fresh.length + '，通过 ' + alive.length + '\r');
+        }
+        console.log('');
+        let n = 0;
+        for (const a of alive) {
+            n += 1;
+            const group = prefix + String(n).padStart(3, '0');
+            reg.upsert(group, {
+                proxy: a.t.scanner_entry,
+                country: String(a.t.country || 'VN'),
+                note: 'phone-edge sync ' + a.t.sn + ' ip=' + a.ip,
+            });
+        }
+        console.log('已写入 ' + alive.length + ' 条（前缀 ' + prefix + '），实测失败 ' + (fresh.length - alive.length) + ' 条');
+        return alive.length ? 0 : 1;
+    }
+    console.error('可用: farm tunnel list | health | set | show | sync');
     return 2;
 }
 
