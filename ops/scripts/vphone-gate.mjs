@@ -80,13 +80,99 @@ export function toWindowPoint(devX, devY) {
 
 /** 设备坐标点击（走 /v1/input/touch 真实触控） */
 export async function tapDevice(devX, devY, { log = () => {} } = {}) {
-  const body = { phase: 'down', x: devX, y: devY };
+  // ★ API 的 /v1/input/touch 收的是归一化坐标（0..1），不是设备像素；
+  //   传像素会返回 {code:failed, message:'normalized coordinates ...'}。
+  const nx = +(devX / 393).toFixed(4);
+  const ny = +(devY / 852).toFixed(4);
+  const body = { phase: 'down', x: nx, y: ny };
   const a = await api('POST', '/v1/input/touch', body);
   await sleep(80);
-  const b = await api('POST', '/v1/input/touch', { phase: 'up', x: devX, y: devY });
+  const b = await api('POST', '/v1/input/touch', { phase: 'up', x: nx, y: ny });
   const ok = a.status === 200 && b.status === 200;
   log('vphone: tap (' + devX + ',' + devY + ') -> ' + (ok ? 'ok' : a.text.slice(0, 60) + ' / ' + b.text.slice(0, 60)));
   return ok;
 }
 
 export { api };
+
+/** 用视觉模型读截图 */
+async function visionAsk(pngPath, prompt) {
+  const { createDeepseekVision } = await import('../../farm/core/adapters/deepseek-vision.mjs');
+  const fs = await import('node:fs');
+  const vision = createDeepseekVision({});
+  const imageBase64 = fs.readFileSync(pngPath).toString('base64');
+  return await vision.askJson({ imageBase64, prompt, maxTokens: 2000, effort: 'low' });
+}
+
+/** vphone 版出码闸：推 URL -> OCR 找 Send SMS -> 真实触控 -> OCR 读号码与正文 */
+export async function openAndReadViaVphone(url, { log = () => {} } = {}) {
+  const fs = await import('node:fs');
+  await openUrl(url, { log });
+  await sleep(6000);
+  // 轮询到「Send SMS 按钮真的出现」为止：只看非空白不够（Google 的 logo 会先渲染出来）
+  const PROMPT_FIND = [
+    'This is an iPhone Safari screenshot. Decide whether a button labelled Send SMS is visible. ',
+    'Output JSON only: {"found":true/false,"x":<0..1>,"y":<0..1>} with coordinates of the button centre.',
+  ].join('');
+  let tapped = false;
+  for (let i = 1; i <= 8; i += 1) {
+    const shot = capture('/tmp/vphone_gate1.png');
+    if (await isMostlyBlank(shot)) { log('vphone: 第 ' + i + ' 次仍空白'); await sleep(3000); continue; }
+    const b = await visionAsk(shot, PROMPT_FIND);
+    const hit = (b && b.data) || {};
+    log('vphone: 第 ' + i + ' 次检测 -> ' + JSON.stringify(hit).slice(0, 90));
+    if (hit.found && typeof hit.x === 'number' && typeof hit.y === 'number') {
+      await tapDevice(Math.round(hit.x * 393), Math.round(hit.y * 852), { log });
+      tapped = true;
+      await sleep(7000);
+      break;
+    }
+    await sleep(3000);
+  }
+  if (!tapped) log('vphone: 8 次都没等到 Send SMS 按钮');
+  // 短信编辑器打开后，To: 字段可能滞后解析：分两个时间点各读一次
+  const PROMPT_READ = [
+    'This is the iOS Messages composer opened by a Google verification link. ',
+    'Read the recipient in the To: field (a phone number like +32xxxxxxxxx) and the message body. ',
+    'Output JSON only: {"to":"...","number":"...","body":"..."}. Use empty string when not visible.'
+  ].join('');
+  let data = {};
+  for (const [i, waitMs] of [[1, 2000], [2, 5000], [3, 8000]]) {
+    await sleep(waitMs);
+    const shot = capture('/tmp/vphone_gate2.png');
+    const t = await visionAsk(shot, PROMPT_READ);
+    data = (t && t.data) || data || {};
+    log('vphone: 第 ' + i + ' 次读编辑器 -> ' + JSON.stringify(data).slice(0, 140));
+    const guess = String(data.number || data.to || '').replace(/[^+0-9]/g, '');
+    if (guess.length >= 8) break;
+  }
+  const number = String(data.number || data.to || '').replace(/[^+0-9]/g, '');
+  const body = String(data.body || '').trim();
+  if (!number) { fs.writeFileSync('/tmp/vphone_gate_dump.txt', JSON.stringify({ data }, null, 2)); log('vphone: number not found'); return null; }
+  fs.writeFileSync('/tmp/vphone_gate.json', JSON.stringify({ number, body, at: new Date().toISOString() }, null, 2));
+  return { number, body };
+}
+
+/** 判断截图是否接近纯色（页面还没渲染出来） */
+export async function isMostlyBlank(pngPath) {
+  const fs = await import('node:fs');
+  const { createRequire } = await import('node:module');
+  const require2 = createRequire(import.meta.url);
+  const { PNG } = require2('../../node_modules/pngjs');
+  const png = PNG.sync.read(fs.readFileSync(pngPath));
+  const step = Math.max(1, Math.floor(png.width / 40));
+  let min = 255, max = 0;
+  // 只看内容区：跳过顶部 12%（窗口标题栏 + 状态栏）与底部 10%（Safari 工具栏），
+  // 否则空白页也会因为标题栏的颜色被判成「有内容」。
+  const y0 = Math.floor(png.height * 0.12);
+  const y1 = Math.floor(png.height * 0.90);
+  for (let y = y0; y < y1; y += step) {
+    for (let x = 0; x < png.width; x += step) {
+      const i = (png.width * y + x) << 2;
+      const v = (png.data[i] + png.data[i + 1] + png.data[i + 2]) / 3;
+      if (v < min) min = v;
+      if (v > max) max = v;
+    }
+  }
+  return (max - min) < 40;
+}
