@@ -105,10 +105,12 @@ async function waitStage(page, prev, ms) {
  * 走完注册表单（姓名 → 生日性别 → 用户名 → 密码），返回 { email, password }
  * 注意：这里不碰手机验证，调用方拿到二维码后自己决定用扫码还是别的方式。
  */
-export async function fillSignupForm(page, { log = () => {}, firstName = 'John', lastName = 'Smith' } = {}) {
+export async function fillSignupForm(page, { log = () => {}, firstName = 'John', lastName = 'Smith', username: presetUsername = null, password: presetPassword = null } = {}) {
     const b3 = Array.from({ length: 3 }, () => ALPHA[rnd(ALPHA.length)]).join('');
-    let username = b3 + (100000 + rnd(900000));
-    const password = 'Str0ng!Pass' + (1000 + rnd(9000));
+    // 允许调用方预先指定用户名/密码：这样能在启动浏览器前算出账号，
+    // 从而用「按账号推导的 profileId」启动同一设备（同账号 = 同指纹 + 同 cookie）
+    let username = presetUsername || (b3 + (100000 + rnd(900000)));
+    const password = presetPassword || ('Str0ng!Pass' + (1000 + rnd(9000)));
 
     await page.waitForSelector('input[name="firstName"]', { timeout: 30000 });
     await page.locator('input[name="firstName"]').fill(firstName);
@@ -131,7 +133,7 @@ export async function fillSignupForm(page, { log = () => {}, firstName = 'John',
 
     let st = await domStage(page);
     for (let i = 0; i < 6 && st === 'username'; i += 1) {
-        if (i > 0) username = b3 + (100000 + rnd(900000));
+        if (i > 0) username = presetUsername || (b3 + (100000 + rnd(900000)));
         await page.locator('input[name="Username"]').fill(username);
         await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
         st = (await waitStage(page, 'username', 9000)) || (await domStage(page));

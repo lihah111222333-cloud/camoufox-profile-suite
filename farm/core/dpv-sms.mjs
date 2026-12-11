@@ -55,9 +55,16 @@ export async function captureSmsTarget(page, url, opts = {}) {
     page.on('response', onResponse);
     try {
         await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
-        await page.waitForTimeout(4000);
-        const btn = page.locator('button, a, [role=button]').filter({ hasText: /send sms/i }).first();
-        if (!(await btn.count().catch(() => 0))) { log('dpv: 没找到 Send SMS 按钮'); return null; }
+        await page.waitForTimeout(3000);
+        // POLL_FOR_BUTTON: consent 页正文比地址栏晚渲染，只等一次常常拿不到按钮。
+        // 轮询最多 20 次 × 1.5 秒（30 秒），拿到就点。
+        let btn = page.locator('button, a, [role=button]').filter({ hasText: /send sms/i }).first();
+        let found = false;
+        for (let i = 1; i <= 20; i += 1) {
+            if (await btn.count().catch(() => 0)) { found = true; break; }
+            await page.waitForTimeout(1500);
+        }
+        if (!found) { log('dpv: 30 秒内没等到 Send SMS 按钮'); return null; }
         await btn.click({ noWaitAfter: true }).catch(() => {});
         const deadline = Date.now() + timeoutMs;
         while (Date.now() < deadline && !hit) await page.waitForTimeout(500);
