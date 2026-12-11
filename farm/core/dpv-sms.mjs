@@ -69,14 +69,28 @@ export async function captureSmsTarget(page, url, opts = {}) {
 }
 
 /** 用 phone-edge 建一条 SMS 任务；service_center 必须写 SMS，否则会走 iMessage */
-export async function sendSmsViaEdge(edgeBase, { sn, number, body, force = false }) {
+export async function sendSmsViaEdge(edgeBase, { sn, number, body, force = false, attempts = 3 }) {
     const payload = { sys_device_uid: sn, to_number: number, message_text: body, service_center: 'SMS' };
     if (force) payload.force = true;
-    const res = await fetch(String(edgeBase).replace(/\/+$/, '') + '/api/v1/sms/tasks', {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
-    });
-    const json = await res.json().catch(() => ({}));
-    return { ok: res.status === 201 || res.status === 200, status: res.status, data: json };
+    const url = String(edgeBase).replace(/\/+$/, '') + '/api/v1/sms/tasks';
+    let last = { ok: false, status: 0, data: {} };
+    // 边缘偶发 502（本地转发/中继边缘抖动）：重试 3 次、每次 10 秒，不把抖动当失败
+    for (let i = 1; i <= attempts; i += 1) {
+        try {
+            const res = await fetch(url, {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
+            });
+            const json = await res.json().catch(() => ({}));
+            const ok = res.status === 201 || res.status === 200;
+            last = { ok, status: res.status, data: json };
+            if (ok) return last;
+            if (res.status !== 502 && res.status !== 503) return last;
+        } catch (e) {
+            last = { ok: false, status: 0, data: { error: String(e && e.message || e).slice(0, 80) } };
+        }
+        if (i < attempts) await new Promise((r) => setTimeout(r, 10000));
+    }
+    return last;
 }
 
 /** 轮询任务状态直到 delivered / failed / 超时 */
