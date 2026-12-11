@@ -116,6 +116,8 @@ export async function fillSignupForm(page, { log = () => {}, firstName = 'John',
     await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
     await waitStage(page, 'name', 15000);
 
+    // 生日页可能因代理/渲染延迟晚出现：先等它就绪再填，避免 locator 30s 超时直接判失败
+    await page.waitForSelector('input#day', { timeout: 45000 });
     await page.locator('input#day').fill('12');
     await page.locator('input#year').fill('1990');
     await page.locator('div[role="combobox"]').nth(0).click();

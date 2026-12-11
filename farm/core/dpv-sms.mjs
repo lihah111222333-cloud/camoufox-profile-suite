@@ -1,0 +1,96 @@
+// dpv-sms.mjs —— 不依赖手机/云手机：从浏览器 RPC 响应里取「目标号码 + 短信正文」
+//
+// 实测依据（2026-12-10）：
+//   打开一次性验证 URL → /devicephoneverification/consent → 点 Send SMS
+//   → accounts.google.com 的 batchexecute 响应里出现：
+//     ["wrb.fr","MTflnb","[\"+27639092022\",\"Send this message without editing. (v0fKwNRfusyt)\"]",...]
+//   即 [目标号码, 短信正文] 二元组。
+//
+// 这条路替代了原先「云手机打开 URL + uiautomator dump 读屏」的做法：
+//   · 不消耗真机扫码配额、不需要云手机 API 凭据、可并行、且拿到的是结构化数据
+
+const DPV_HOST = /accounts\.google\.com/;
+
+function unescapeProto(inner) {
+    return inner.replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+}
+
+/** 从 batchexecute 响应体里抠出 [号码, 正文] */
+export function parseSmsTargetFromBody(body) {
+    if (!body || typeof body !== 'string') return null;
+    const m = /wrb\.fr","MTflnb","(.+?)",null/.exec(body);
+    if (!m) return null;
+    try {
+        const arr = JSON.parse(unescapeProto(m[1]));
+        if (Array.isArray(arr) && /^\+\d{6,16}$/.test(String(arr[0] || ''))) {
+            return { number: String(arr[0]), body: String(arr[1] || '') };
+        }
+    } catch { /* 落到下面兜底 */ }
+    const loose = /\"(\+\d{6,16})\"\s*,\s*\"([^\"]+)\"/.exec(m[1]);
+    if (loose) return { number: loose[1], body: loose[2] };
+    return null;
+}
+
+/**
+ * 打开验证 URL 并点 Send SMS，抓取目标号码与正文。
+ * @param {import('playwright').Page} page 一个空白的页面（会做导航）
+ * @param {string} url 一次性验证 URL
+ * @param {{log?:Function, timeoutMs?:number}} [opts]
+ * @returns {Promise<{number:string, body:string}|null>}
+ */
+export async function captureSmsTarget(page, url, opts = {}) {
+    const log = opts.log || (() => {});
+    const timeoutMs = opts.timeoutMs || 45000;
+    let hit = null;
+    const onResponse = async (res) => {
+        try {
+            if (!DPV_HOST.test(res.url())) return;
+            if (hit) return;
+            let text = '';
+            try { text = await res.text(); } catch { return; }
+            const parsed = parseSmsTargetFromBody(text);
+            if (parsed) { hit = parsed; log('dpv: 抓到号码 ' + parsed.number); }
+        } catch { /* 忽略单条响应失败 */ }
+    };
+    page.on('response', onResponse);
+    try {
+        await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+        await page.waitForTimeout(4000);
+        const btn = page.locator('button, a, [role=button]').filter({ hasText: /send sms/i }).first();
+        if (!(await btn.count().catch(() => 0))) { log('dpv: 没找到 Send SMS 按钮'); return null; }
+        await btn.click({ noWaitAfter: true }).catch(() => {});
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline && !hit) await page.waitForTimeout(500);
+        if (!hit) log('dpv: 超时没抓到号码/正文');
+        return hit;
+    } finally {
+        try { page.off('response', onResponse); } catch { /* 忽略 */ }
+    }
+}
+
+/** 用 phone-edge 建一条 SMS 任务；service_center 必须写 SMS，否则会走 iMessage */
+export async function sendSmsViaEdge(edgeBase, { sn, number, body, force = false }) {
+    const payload = { sys_device_uid: sn, to_number: number, message_text: body, service_center: 'SMS' };
+    if (force) payload.force = true;
+    const res = await fetch(String(edgeBase).replace(/\/+$/, '') + '/api/v1/sms/tasks', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    const json = await res.json().catch(() => ({}));
+    return { ok: res.status === 201 || res.status === 200, status: res.status, data: json };
+}
+
+/** 轮询任务状态直到 delivered / failed / 超时 */
+export async function waitSmsResult(edgeBase, taskId, { timeoutMs = 90000, stepMs = 5000 } = {}) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        try {
+            const res = await fetch(String(edgeBase).replace(/\/+$/, '') + '/api/v1/sms/tasks?limit=20');
+            const j = await res.json().catch(() => ({}));
+            const items = j.items || j.devices || j.tasks || [];
+            const t = items.find((x) => x.task_id === taskId || x.id === taskId);
+            if (t && /delivered|failed|sent/i.test(String(t.status))) return t;
+        } catch { /* 忽略单次失败 */ }
+        await new Promise((r) => setTimeout(r, stepMs));
+    }
+    return null;
+}
