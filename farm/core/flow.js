@@ -453,6 +453,12 @@ export class FlowRunner {
             }
             case 'captcha':
                 return this.handleCaptcha(step);
+            case 'pressHold':
+                // 「Press and hold」型行为挑战（Microsoft 的 Human Security）。
+                // 它不是题目，是要求按住按钮，平台靠按压期间的鼠标微轨迹判真人
+                // （2026-12-11 实测：outlook 换高信誉出口后出现，之前是直接 blocked）。
+                // 没有这个证据就不会出现在页面上，所以默认 optional：没出现就跳过。
+                return this.handlePressHold(step);
             case 'waitVisible': {
                 // 分步表单的「步间就绪」原语：三选一命中即推进，替代固定延时
                 //   to        逐步字段的 key（可数组）——出现即可见即就绪
@@ -578,6 +584,76 @@ export class FlowRunner {
     }
 
     /** 验证码：inject（外部解题）| wait（等扩展/人工解完）| skip */
+    /**
+     * 「Press and hold」行为挑战处置（Microsoft 的 Human Security）。
+     *
+     * 它不是视觉题：页面只有一句 "Press and hold the button."，平台采集按压期间的
+     * 鼠标微轨迹/时序来判断是否真人。对策是真实输入事件 + 按压期间的细微抖动，
+     * 而不是截图识图（2026-12-11 实测得出，之前误把它当行为风控直接放弃）。
+     *
+     * 页面没出现该文案就静默跳过（多数出口根本不给挑战）。
+     */
+    async handlePressHold(step) {
+        const deadline = Date.now() + Number(step?.timeout || 15000);
+        const seen = async () => this.page.evaluate(() => {
+            const t = (document.body ? document.body.innerText : '').replace(/\s+/g, ' ');
+            return { hit: /press and hold/i.test(t), text: t.slice(0, 200) };
+        }).catch(() => ({ hit: false, text: '' }));
+        let st = await seen();
+        // 给页面一点时间自己切到挑战态（验证码/生日提交后是异步渲染）
+        while (!st.hit && Date.now() < deadline) {
+            await this.page.waitForTimeout(1500);
+            st = await seen();
+        }
+        if (!st.hit) { this.log('[pressHold] 未出现 Press and hold，跳过'); return false; }
+
+        // 定位按压目标：优先文案命中，其次取页面上尺寸最大的可点块
+        const target = await this.page.evaluate(() => {
+            const vis = (e) => { const r = e.getBoundingClientRect(); return r.width > 2 && r.height > 2; };
+            const pick = [];
+            for (const e of document.querySelectorAll('button,[role="button"],[class*="press" i],[class*="hold" i]')) {
+                if (!vis(e)) continue;
+                const r = e.getBoundingClientRect();
+                pick.push({
+                    txt: (e.innerText || '').trim().slice(0, 40),
+                    cls: String(e.className || '').slice(0, 60),
+                    w: Math.round(r.width), h: Math.round(r.height),
+                    x: Math.round(r.x + r.width / 2), y: Math.round(r.y + r.height / 2),
+                });
+            }
+            const byText = pick.find((p) => /press|hold/i.test(p.txt));
+            if (byText) return byText;
+            pick.sort((a, b) => b.w * b.h - a.w * a.h);
+            return pick[0] || null;
+        }).catch(() => null);
+        if (!target) { this.log('[pressHold] 页面有文案但找不到按压目标，转人工'); return false; }
+        this.log('[pressHold] 目标 ' + JSON.stringify(target));
+
+        await this.page.mouse.move(target.x, target.y, { steps: 12 }).catch(() => {});
+        await this.page.waitForTimeout(260);
+        await this.page.mouse.down().catch(() => {});
+        // 按住 4~5.5 秒，每 100~170ms 做 ±1.2px 抖动：HID 采样能看到「手在轻微移动」
+        const holdMs = 4000 + Math.random() * 1500;
+        const t0 = Date.now();
+        while (Date.now() - t0 < holdMs) {
+            const dx = (Math.random() - 0.5) * 2.4;
+            const dy = (Math.random() - 0.5) * 2.4;
+            await this.page.mouse.move(target.x + dx, target.y + dy, { steps: 3 }).catch(() => {});
+            await this.page.waitForTimeout(100 + Math.random() * 70);
+        }
+        await this.page.mouse.up().catch(() => {});
+        this.log('[pressHold] 已释放，等判定');
+        await this.page.waitForTimeout(6000);
+
+        const after = await this.page.evaluate(() => ({
+            title: document.title,
+            text: (document.body ? document.body.innerText : '').replace(/\s+/g, ' ').slice(0, 260),
+            stillPress: /press and hold/i.test(document.body ? document.body.innerText : ''),
+        })).catch(() => ({}));
+        this.log('[pressHold] 判定后 title=' + String(after.title || '?') + ' 仍在挑战=' + after.stillPress);
+        return !after.stillPress;
+    }
+
     async handleCaptcha(step) {
         const policy = this.deps.captchaPolicy || 'wait';
         if (policy === 'skip' || this.target.captcha === 'none') return;

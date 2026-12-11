@@ -402,6 +402,10 @@ const EMAIL_VERIFY_FIRST_SIGNUP = [
     // 微软是六格分格输入（#codeEntry-0..5），整串塞进第一格会被截成一位
     { kind: 'emailOtp', codeTo: 'emailCodeInput', cellPrefix: 'codeEntry', timeout: 150000 },
     { kind: 'click', to: 'continueButton', timeout: 8000, optional: true, settleMs: 2500 },
+    // 验证码之后可能插入「Press and hold the button」（Human Security 行为挑战）。
+    // 2026-12-11 实测：同脚本换高信誉出口时出现该挑战，低信誉出口则是直接 blocked；
+    // 它无题可答，只能真实按住按钮 + 按压期微抖动。没出现会静默跳过。
+    { kind: 'pressHold', timeout: 12000, optional: true },
     // 填码之后不是密码页，是「Add some details」：国家/地区（默认已按 IP 填 Vietnam）+ 月/日/年。
     // 2026-12-07 dump 实测：三个字段里两个是 <button> 触发的自定义下拉，一个是数字输入框。
     { kind: 'waitVisible', ready: [{ key: 'birthMonthDropdown' }, { key: 'birthYearInput' }, { key: 'passwordInput' }], dismissOnStall: true, timeout: 40000 },
@@ -411,6 +415,8 @@ const EMAIL_VERIFY_FIRST_SIGNUP = [
     { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 4000 },
     // 生日页之后是「Add your name」：First name / Last name / 营销勾选（默认不勾）
     { kind: 'waitVisible', ready: [{ key: 'firstNameInput' }, { key: 'passwordInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 30000 },
+    // 姓名段之前也可能再插一次（挑战出现时机不固定）
+    { kind: 'pressHold', timeout: 8000, optional: true },
     { kind: 'fill', to: 'firstNameInput', value: '$firstName', optional: true },
     { kind: 'fill', to: 'lastNameInput', value: '$lastName', optional: true },
     { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 4000 },
@@ -718,17 +724,26 @@ export const TARGETS = Object.freeze({
     outlook: def({
         id: 'outlook', label: 'Outlook / Microsoft', sku: SKU.WEBMAIL, tier: 'standard',
         signupUrl: 'https://signup.live.com/signup',
-        emailMode: 'self', phoneStage: PHONE_STAGE.NONE, captcha: 'recaptcha-v2',
+        emailMode: 'self', phoneStage: PHONE_STAGE.NONE,
+        // ★ 不是 recaptcha-v2（2026-12-09 probe 实测纠正）：outlook 挂的是两个风控组件
+        //   fpt.live.com      Microsoft Fraud Prevention Token（设备指纹采集）
+        //   iframe.hsprotect.net  Human Security（前身 PerimeterX，纯行为生物识别，无题目可解）
+        // 原标注 recaptcha-v2 会让 vision 策略按「看图说话」处理，方向完全错。
+        captcha: 'human-security',
         limits: { perEnvPerDay: 2, perIpPerDay: 3, minIntervalMs: 10 * 60_000 },
-        // 2026-12-07 dump 实测：首屏只有 input[type=email] + <button type=submit>Next，
-        // 密码框在点 Next 之后才渲染；且后续还有姓名/生日段（微软多段注册）。
-        // 先用分步模板跑到密码段，再加后续段。
+        // 2026-12-09 probe 实测（vn-a06 越南出口，页面正常加载）：
+        //   title = "Create your Microsoft account"
+        //   文案  = "Enter your email address." 按钮 [Next] [Help and feedback]
+        //   输入  = input#floatingLabelInput4[name="email"][aria-label="Email"]（页面只有一个 input）
+        // 密码框在点 Next 之后才渲染，后续还有姓名/生日段（微软多段注册）。
         selectors: {
-            // 远端 TP5 实测：MEXC 的邮箱框是 input#mx_sign_account_mixed_input（混合输入，不是 type=email）
-            emailInput: ['input#mx_sign_account_mixed_input', 'input[aria-label*="email" i]', 'input[type="email"]', 'input[name="email"]'],
-            passwordInput: ['input[type="password"]', 'input[name="passwd"]'],
-            continueButton: ['button[type="submit"]'],
-            submitButton: ['button[type="submit"]']
+            // 删掉从 mexc 抄错的 input#mx_sign_account_mixed_input —— 微软页面上不存在，
+            // 放在首位会让每次查找都先空等一个不存在的选择器。
+            emailInput: ['input#floatingLabelInput4[name="email"]', 'input[name="email"][aria-label*="mail" i]', 'input[type="email"]', 'input[name="email"]'],
+            passwordInput: ['input[type="password"]', 'input[name="passwd"]', 'input#i0118'],
+            // 推进按钮文案是 Next（不是 submit 文案的 continue）
+            continueButton: ['button:has-text("Next")', 'button[type="submit"]', 'input[type="submit"]'],
+            submitButton: ['button:has-text("Next")', 'button[type="submit"]', 'input[type="submit"]']
         },
         flow: EMAIL_VERIFY_FIRST_SIGNUP
     }),
