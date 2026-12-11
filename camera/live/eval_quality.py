@@ -167,7 +167,6 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--source-face", default="/Users/mima0000/Downloads/face.jpg")
     ap.add_argument("--orig-frame", required=True)
-    ap.add_argument("--liveportrait-frame", default=None)
     ap.add_argument("--models-dir", default=os.path.expanduser("~/faceswap/models"))
     ap.add_argument("--out-dir", default="/tmp/faceswap_quality")
     ap.add_argument("--hf-weights", default="0.0,0.35,0.65,0.85,1.0")
@@ -220,12 +219,6 @@ def main() -> None:
         tag = f"swap_hf{hw:.2f}_us{args.unsharp:.2f}"
         cv2.imwrite(str(out_dir / f"{tag}.png"), blended)
         rows.append(eval_image(tag, blended, detector, arcface, target_emb))
-
-    if args.liveportrait_frame and os.path.isfile(args.liveportrait_frame):
-        lp = cv2.imread(args.liveportrait_frame)
-        if lp is not None:
-            cv2.imwrite(str(out_dir / "liveportrait_ref.png"), lp)
-            rows.append(eval_image("liveportrait_ref", lp, detector, arcface, target_emb))
 
     print(json.dumps(rows, indent=2, ensure_ascii=False))
     (out_dir / "quality_report.json").write_text(json.dumps(rows, indent=2, ensure_ascii=False), encoding="utf-8")

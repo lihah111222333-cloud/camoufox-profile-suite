@@ -385,7 +385,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(404, {
                     "ok": False,
                     "err": f"没有 {action} 的动作片段",
-                    "hint": "先跑 camera/scripts/build_gestures.py 生成 gestures/<action>/",
+                    "hint": "请先通过 camera/live/diffusion_swap.py --mode full-pack 生成 gestures/<action>/",
                     "available": sorted(STATE["gestures"].keys())
                 })
             frames = [cv2.imread(f, cv2.IMREAD_COLOR) for f in clip["files"]]
@@ -524,8 +524,7 @@ def main() -> None:
 
     os.makedirs(ARGS.workdir, exist_ok=True)
 
-    # 支持多个片段目录（冒号分隔），先出现的优先：3D 几何版出 left/right/up/down/turn，
-    # LivePortrait 版补 nod/mouth（前者视差正确，后者表情更自然）
+    # 支持多个片段目录（冒号分隔），先出现的优先（如 diffusion 录播素材包优先于回退素材）
     for gdir in [p for p in str(ARGS.gestures or "").split(":") if p]:
         if not os.path.isdir(gdir):
             continue

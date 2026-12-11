@@ -1585,6 +1585,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
       let actualOutputLatency = null;
       let audioState = 'unknown';
       let suspendedLatencyLeak = false;
+      let audioResumedToRunning = false;
       let audioMaxChannels = null;
       let audioChannelCount = null;
       try {
@@ -1601,6 +1602,39 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           const ac = new AC();
           audioState = ac.state || 'unknown';
           if (typeof ac.outputLatency === 'number') actualOutputLatency = Number(ac.outputLatency.toFixed(3));
+          // Gecko (Firefox 159 / Camoufox 159 AudioContext::OutputLatency -> MediaTrackGraphImpl::AudioOutputLatency)
+          // does not gate outputLatency on AudioContext.state === "suspended": a freshly constructed AudioContext
+          // starts synchronously in "suspended" and transitions to "running" asynchronously, while the shared
+          // MediaTrackGraphImpl::mAudioOutputLatency can already report non-zero hardware/cached latency (e.g. CoreAudio after Check 11).
+          // Attempt a bounded resume() (plus statechange fast-path, 600ms budget for macOS CoreAudio wake):
+          // if state becomes "running", evaluate under the running rule; only flag suspendedLatencyLeak
+          // when state remains "suspended" with latency !== 0.
+          if (audioState === 'suspended' && typeof ac.outputLatency === 'number' && ac.outputLatency !== 0 && typeof ac.resume === 'function') {
+            let resumeTimer = null;
+            let onStateChange = null;
+            try {
+              const resumePromise = Promise.resolve().then(() => ac.resume()).catch(() => {});
+              const waiters = [
+                resumePromise,
+                new Promise((resolve) => { resumeTimer = setTimeout(resolve, 600); })
+              ];
+              if (typeof ac.addEventListener === 'function') {
+                waiters.push(new Promise((resolve) => {
+                  onStateChange = () => { if (ac.state === 'running') resolve(); };
+                  ac.addEventListener('statechange', onStateChange);
+                }));
+              }
+              await Promise.race(waiters);
+              audioState = ac.state || audioState;
+              if (typeof ac.outputLatency === 'number') actualOutputLatency = Number(ac.outputLatency.toFixed(3));
+              if (audioState === 'running') audioResumedToRunning = true;
+            } catch {} finally {
+              if (resumeTimer !== null) clearTimeout(resumeTimer);
+              if (onStateChange && typeof ac.removeEventListener === 'function') {
+                try { ac.removeEventListener('statechange', onStateChange); } catch {}
+              }
+            }
+          }
           if (audioState === 'suspended' && typeof ac.outputLatency === 'number' && ac.outputLatency !== 0) {
             suspendedLatencyLeak = true;
           }
@@ -1627,7 +1661,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           ? ('暴露非 Firefox 外设接口: ' + exposedNonFirefoxPeripherals.join(', '))
           : (suspendedLatencyLeak
             ? ('音频状态矛盾: AudioContext.state=suspended 时 outputLatency=' + actualOutputLatency + 's (应为 0)')
-            : ('Battery/XR/Serial 关闭 · Firefox 159 原生 WebIDL · audio=' + audioState + ' latency=' + (actualOutputLatency !== null ? (actualOutputLatency + 's') : '—')))
+            : ('Battery/XR/Serial 关闭 · Firefox 159 原生 WebIDL · audio=' + audioState + (audioResumedToRunning ? ' (resumed)' : '') + ' latency=' + (actualOutputLatency !== null ? (actualOutputLatency + 's') : '—')))
       );
 
       // 17. Hardware SKU & Cross-Dimensional Hardware Coherence (CPU/GPU/OS/WebGL Limits/WebGPU/Display/Audio/Storage)

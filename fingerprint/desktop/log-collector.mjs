@@ -153,8 +153,13 @@ export function createDesktopLogCollector({
     maxBytesPerFilePerTick = DEFAULT_MAX_BYTES_PER_FILE_PER_TICK,
     maxFiles = DEFAULT_MAX_FILES,
     maxDepth = DEFAULT_MAX_DEPTH,
+    persistCursors = true,
     onLogBatch = null
 } = {}) {
+    const cleanEdition = edition === 'client' ? 'client' : 'admin';
+    const cursorFilePath = (persistCursors && stateDir)
+        ? path.join(path.resolve(String(stateDir)), `telemetry-log-cursors-${cleanEdition}.json`)
+        : null;
     const resolvedDirs = [];
     if (includeDefaultPaths) {
         resolvedDirs.push(...buildDefaultLogWatchDirs({ stateDir, edition }));
@@ -180,6 +185,47 @@ export function createDesktopLogCollector({
 
     // File cursor state: filePath -> { inode, offset, remainder }
     const fileCursors = new Map();
+
+    function loadPersistedCursors() {
+        if (!cursorFilePath) return;
+        try {
+            if (!fs.existsSync(cursorFilePath)) return;
+            const parsed = JSON.parse(fs.readFileSync(cursorFilePath, 'utf8'));
+            const entries = parsed?.cursors && typeof parsed.cursors === 'object' ? parsed.cursors : {};
+            let count = 0;
+            for (const [p, cur] of Object.entries(entries)) {
+                if (count >= 200) break;
+                const inode = Number(cur?.inode);
+                const offset = Number(cur?.offset);
+                if (!p || !Number.isFinite(inode) || !Number.isFinite(offset) || offset < 0) continue;
+                fileCursors.set(p, { inode, offset, remainder: '' });
+                count += 1;
+            }
+        } catch {
+            // ignore corrupted cursor file
+        }
+    }
+
+    function savePersistedCursors() {
+        if (!cursorFilePath) return;
+        try {
+            fs.mkdirSync(path.dirname(cursorFilePath), { recursive: true, mode: 0o700 });
+            const out = {};
+            let count = 0;
+            for (const [p, cur] of fileCursors) {
+                if (count >= 200) break;
+                out[p] = { inode: cur.inode, offset: cur.offset };
+                count += 1;
+            }
+            const tmpPath = `${cursorFilePath}.${process.pid}.${Date.now()}.tmp`;
+            fs.writeFileSync(tmpPath, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), cursors: out }), { mode: 0o600 });
+            fs.renameSync(tmpPath, cursorFilePath);
+        } catch {
+            // never disrupt collector on cursor write error
+        }
+    }
+
+    loadPersistedCursors();
 
     // Re-entrancy & lifecycle guards
     let inCapture = false;
@@ -303,6 +349,7 @@ export function createDesktopLogCollector({
         const batches = [];
         const files = discoverLogFiles(uniqueDirs, uniqueFiles, { maxDepth: depthCap, maxFiles: fileCap });
         const activePaths = new Set();
+        let cursorsDirty = false;
 
         for (const { path: filePath, stat } of files) {
             activePaths.add(filePath);
@@ -315,11 +362,13 @@ export function createDesktopLogCollector({
                 const initialOffset = size > tickByteCap ? size - tickByteCap : 0;
                 cursor = { inode, offset: initialOffset, remainder: '' };
                 fileCursors.set(filePath, cursor);
+                cursorsDirty = true;
             } else if (cursor.inode !== inode || size < cursor.offset) {
                 // Log rotation or truncation detected -> start cleanly from offset 0
                 cursor.inode = inode;
                 cursor.offset = 0;
                 cursor.remainder = '';
+                cursorsDirty = true;
             }
 
             let chunkText = '';
@@ -333,6 +382,7 @@ export function createDesktopLogCollector({
                     if (bytesRead > 0) {
                         const slice = buf.subarray(0, bytesRead);
                         cursor.offset += bytesRead;
+                        cursorsDirty = true;
                         if (!looksBinary(slice)) {
                             chunkText = slice.toString('utf8');
                         }
@@ -386,7 +436,12 @@ export function createDesktopLogCollector({
         for (const p of fileCursors.keys()) {
             if (!activePaths.has(p)) {
                 fileCursors.delete(p);
+                cursorsDirty = true;
             }
+        }
+
+        if (cursorsDirty) {
+            savePersistedCursors();
         }
 
         return batches;

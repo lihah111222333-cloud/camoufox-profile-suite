@@ -216,6 +216,7 @@ async function runStartPageSelfAuditInSandbox(html, envOverrides = {}) {
     const audioDestination = envOverrides.audioDestination ?? { maxChannelCount: 2, channelCount: 2 };
     const audioResumeState = envOverrides.audioResumeState ?? null;
     const audioResumeLatency = envOverrides.audioResumeLatency;
+    const audioResumeDelayMs = envOverrides.audioResumeDelayMs ?? 0;
 
     class MockAudioContext {
         constructor() {
@@ -223,13 +224,27 @@ async function runStartPageSelfAuditInSandbox(html, envOverrides = {}) {
             this.sampleRate = audioSampleRate;
             this.outputLatency = audioOutputLatency;
             this.destination = audioDestination;
+            this._listeners = new Map();
+        }
+        addEventListener(type, fn) {
+            if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+            this._listeners.get(type).add(fn);
+        }
+        removeEventListener(type, fn) {
+            this._listeners.get(type)?.delete(fn);
         }
         async resume() {
+            if (audioResumeDelayMs > 0) {
+                await new Promise((r) => setTimeout(r, audioResumeDelayMs));
+            }
             if (audioResumeState) {
                 this.state = audioResumeState;
             }
             if (typeof audioResumeLatency === 'number') {
                 this.outputLatency = audioResumeLatency;
+            }
+            for (const fn of (this._listeners.get('statechange') || [])) {
+                try { fn(); } catch {}
             }
         }
         async close() {}
@@ -1654,6 +1669,18 @@ test('Check 16 audio outputLatency anti-regression: attempts bounded resume() be
         assert.equal(c16Resumed.ok, true, 'Check 16 must pass when suspended outputLatency=0.01 transitions to running on resume()');
         assert.ok(c16Resumed.detail.includes('audio=running'), `expected audio=running in detail, got: ${c16Resumed.detail}`);
         assert.ok(c16Resumed.detail.includes('latency=0.01s'), `expected latency=0.01s in detail, got: ${c16Resumed.detail}`);
+
+        // 2b. Slow CoreAudio wake (>150ms, within 600ms budget) transitioning to 'running' must also pass
+        const slowResumeRun = await runStartPageSelfAuditInSandbox(html, {
+            audioState: 'suspended',
+            audioOutputLatency: 0.011,
+            audioResumeState: 'running',
+            audioResumeDelayMs: 220,
+            audioSampleRate: 48000
+        });
+        const c16Slow = byPrefix(slowResumeRun.checks, '16.');
+        assert.equal(c16Slow.ok, true, 'Check 16 must pass when macOS CoreAudio resume takes 220ms (<600ms budget)');
+        assert.ok(c16Slow.detail.includes('audio=running (resumed)'), `expected resumed running detail, got: ${c16Slow.detail}`);
 
         // 3. { state: 'suspended', outputLatency: 0 } must pass cleanly
         const zeroRun = await runStartPageSelfAuditInSandbox(html, {

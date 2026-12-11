@@ -63,12 +63,15 @@ fn link_xfrpc_ios_if_present(node_bin: &str) {
 
 fn main() {
     let profile = std::env::var("PROFILE").unwrap_or_default();
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if let Some(node_bin) = detect_build_node() {
         // Never leak build-host absolute Node path into release binaries (P2 #29).
         if profile == "debug" {
             println!("cargo:rustc-env=BUILD_NODE_BIN={}", node_bin);
         }
-        link_xfrpc_ios_if_present(&node_bin);
+        if target_os != "windows" {
+            link_xfrpc_ios_if_present(&node_bin);
+        }
     }
     tauri_build::build();
 }

@@ -137,66 +137,54 @@ def compute_background_diff(bgr: np.ndarray, ref_bgr: np.ndarray | None) -> floa
 
 
 class _HeadMaskExtractor:
-    """优先使用 ParseNet 提取头部主体掩膜；无权重时回退到基于人脸中心连通的暗部+肤色轮廓。"""
+    """使用 camera.live.models.SCRFDDetector（如可用）定位人脸框并生成椭圆头部掩膜，不依赖已退役的旧管线。"""
 
-    def __init__(self, repo: str, parsing_weights: str):
-        self.repo = os.path.expanduser(repo)
-        self.parsing_weights = os.path.expanduser(parsing_weights)
-        self.segmenter = None
-        self.crop_fn = None
-        self.transform_fn = None
-        self.face_bbox_fn = None
-        self.make_crop_fn = None
-        self.bgr_mod = None
+    def __init__(self, models_dir: str | None = None):
+        self.models_dir = os.path.expanduser(models_dir) if models_dir else None
+        self.detector = None
         self._init_models()
 
     def _init_models(self) -> None:
         try:
-            scripts_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-            if scripts_dir not in sys.path:
-                sys.path.insert(0, scripts_dir)
-            if os.path.isdir(self.repo) and self.repo not in sys.path:
-                sys.path.insert(0, self.repo)
-            import torch
-            import build_gestures_retarget as bgr
-            from src.utils.crop import crop_image_by_bbox, _transform_img
+            repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+            if repo_root not in sys.path:
+                sys.path.insert(0, repo_root)
+            candidates = []
+            if self.models_dir:
+                candidates.append(os.path.join(self.models_dir, "det_10g.onnx"))
+            candidates.extend([
+                os.path.expanduser("~/faceswap/models/det_10g.onnx"),
+                os.path.expanduser("~/faceswap-diffusion/weights/det_10g.onnx"),
+            ])
+            model_path = next((p for p in candidates if os.path.isfile(p)), None)
+            if model_path:
+                from camera.live.models import SCRFDDetector
 
-            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-            seg = bgr.PortraitSegmenter(self.parsing_weights, device=device, use_half=torch.cuda.is_available())
-            if seg.available:
-                self.segmenter = seg
-                self.crop_fn = crop_image_by_bbox
-                self.transform_fn = _transform_img
-                self.face_bbox_fn = bgr.face_bbox
-                self.make_crop_fn = bgr.make_crop
-                self.bgr_mod = bgr
+                self.detector = SCRFDDetector(model_path, provider="cpu", input_size=(640, 640))
         except Exception:
-            self.segmenter = None
+            self.detector = None
 
     def prepare_ref(self, ref_bgr: np.ndarray) -> dict:
         h, w = ref_bgr.shape[:2]
-        rgb = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2RGB)
         bbox = (int(w * 0.36), int(h * 0.25), int(w * 0.64), int(h * 0.86))
-        M_c2o = None
-        if self.segmenter is not None and self.face_bbox_fn is not None:
+        if self.detector is not None:
             try:
-                bbox, _ = self.face_bbox_fn(rgb, repo=self.repo)
-                crop = self.make_crop_fn(rgb, bbox, 2.15, 512, self.crop_fn, vy_ratio=-0.05)
-                M_c2o = crop["M_c2o"]
+                face = self.detector.detect_largest(ref_bgr)
+                if face is not None:
+                    x0, y0, x1, y1 = [int(round(float(v))) for v in face.bbox[:4]]
+                    bbox = (max(0, x0), max(0, y0), min(w, x1), min(h, y1))
             except Exception:
-                M_c2o = None
+                pass
         # 自动定位顶部干净区左侧门框竖线（优先在 [0.31w, 0.38w] 找最显著的门框边）
         gray = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
         gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
         top_y0, top_y1 = int(h * 0.05), int(h * 0.25)
         sx0, sx1 = int(w * 0.31), int(w * 0.38)
         prof = gx[top_y0:top_y1, sx0:sx1].mean(axis=0)
-        # 取白门框外沿与内沿中最靠近人脸一侧的显著竖线（即最易被头发/inpaint 啃断的门框内边）
         door_x = int(sx0 + int(np.argmax(prof))) if prof.size else int(w * 0.35)
         door_inner_x = door_x
         if prof.size >= 16:
             p_max = float(prof.max())
-            # 搜索主峰右侧 10..24px 内的显著次峰（白门框右沿，例如 x=438 旁边的 x=453）
             rel_pk = int(np.argmax(prof))
             sub_lo = min(prof.size - 1, rel_pk + 10)
             sub_hi = min(prof.size, rel_pk + 26)
@@ -204,65 +192,23 @@ class _HeadMaskExtractor:
                 sub_pk = sub_lo + int(np.argmax(prof[sub_lo:sub_hi]))
                 if float(prof[sub_pk]) >= p_max * 0.55:
                     door_inner_x = int(sx0 + sub_pk)
-        # 干净墙面亮度（取头部右侧干净墙面区域 y=0.25h..0.65h 的 75 分位，避开顶部暗框与头发）
         wx0 = min(w - 16, max(int(bbox[2] + 60), int(w * 0.68)))
         wx1 = min(w, max(wx0 + 16, int(w * 0.82)))
         wall_roi = gray[int(h * 0.25) : int(h * 0.65), wx0:wx1]
         wall_luma = float(np.percentile(wall_roi, 70)) if wall_roi.size else float(np.percentile(gray, 75))
-        # 源图完整未裁切头部+衣物掩膜及干净静态背景板（供孤立暗块检测与零坡度偏置白晕测量复用）
-        src_head_full = None
-        src_cloth_full = None
-        static_bg_gray = None
-        if self.segmenter is not None and M_c2o is not None:
-            try:
-                import torch
-                c_src = self.make_crop_fn(rgb, bbox, 2.15, 512, self.crop_fn, vy_ratio=-0.05)["img_crop"]
-                inp = torch.from_numpy(c_src).float().permute(2, 0, 1).unsqueeze(0).to(self.segmenter.device) / 127.5 - 1.0
-                with torch.no_grad():
-                    out, _ = self.segmenter.net(inp)
-                pred = out.argmax(dim=1)[0].detach().cpu().numpy()
-                fg = ((pred >= 1) & (pred <= 17)).astype(np.uint8)
-                cl = (pred == 18).astype(np.uint8)
-                n_cc, lbl_cc, st_cc, _ = cv2.connectedComponentsWithStats(fg, connectivity=8)
-                if n_cc > 1:
-                    lg = 1 + int(np.argmax(st_cc[1:, cv2.CC_STAT_AREA]))
-                    fg = (lbl_cc == lg).astype(np.uint8)
-                src_head_full = (self.transform_fn(fg * 255, M_c2o, dsize=(w, h)) > 127).astype(np.uint8)
-                src_cloth_full = (self.transform_fn(cl * 255, M_c2o, dsize=(w, h)) > 127).astype(np.uint8)
-                if self.bgr_mod is not None:
-                    _, pre_door_x = self.bgr_mod.detect_background_vertical_lines(rgb, src_head_full, bbox=bbox)
-                    src_seg_bg = self.bgr_mod.expand_dark_hair_for_bg(rgb, bbox, src_head_full, src_cloth_full, pre_door_x)
-                    sbg, _ = self.bgr_mod.build_clean_background(rgb, src_seg_bg, cloth_mask_u8=src_cloth_full, bbox=bbox)
-                    static_bg_gray = cv2.cvtColor(np.clip(np.rint(sbg), 0, 255).astype(np.uint8), cv2.COLOR_RGB2GRAY).astype(np.float32)
-            except Exception:
-                src_head_full = None
-                src_cloth_full = None
-                static_bg_gray = None
         return {
             "bbox": bbox,
-            "M_c2o": M_c2o,
+            "M_c2o": None,
             "door_x": door_x,
             "door_inner_x": door_inner_x,
             "wall_luma": wall_luma,
-            "src_head_full": src_head_full,
-            "src_cloth_full": src_cloth_full,
-            "static_bg_gray": static_bg_gray,
+            "src_head_full": None,
+            "src_cloth_full": None,
+            "static_bg_gray": None,
         }
 
     def head_mask(self, bgr: np.ndarray, ctx: dict) -> np.ndarray:
         h, w = bgr.shape[:2]
-        if self.segmenter is not None and ctx.get("M_c2o") is not None:
-            rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            crop = self.make_crop_fn(rgb, ctx["bbox"], 2.15, 512, self.crop_fn, vy_ratio=-0.05)["img_crop"]
-            s512 = self.segmenter.segment_512(crop)
-            if s512 is not None:
-                sfull = (self.transform_fn(s512 * 255, ctx["M_c2o"], dsize=(w, h)) > 127).astype(np.uint8)
-                num, lbl, st, _ = cv2.connectedComponentsWithStats(sfull, connectivity=8)
-                if num > 1:
-                    largest = 1 + int(np.argmax(st[1:, cv2.CC_STAT_AREA]))
-                    return (lbl == largest).astype(np.uint8)
-                return sfull
-        # 纯 OpenCV 退路：以人脸框为中心连通的暗部+人脸椭圆
         fx0, fy0, fx1, fy1 = ctx["bbox"]
         mask = np.zeros((h, w), dtype=np.uint8)
         cx, cy = int(round((fx0 + fx1) * 0.5)), int(round((fy0 + fy1) * 0.5))
@@ -562,8 +508,7 @@ def main() -> None:
     ap.add_argument("--ref", default=None, help="Optional reference first frame path for --image.")
     ap.add_argument("--dir", default=None, help="Gestures directory containing per-action subdirectories.")
     ap.add_argument("--source", default=os.path.expanduser("~/facecam/identity_face.jpg"), help="Reference source image for door-line & wall-luma detection.")
-    ap.add_argument("--repo", default=os.path.expanduser("~/facecam-build/LivePortrait"))
-    ap.add_argument("--parsing-weights", default=os.path.expanduser("~/facecam-build/restore-weights/gfpgan/weights/parsing_parsenet.pth"))
+    ap.add_argument("--models-dir", default=os.path.expanduser("~/faceswap/models"), help="Directory containing det_10g.onnx")
     ap.add_argument("--actions", default=",".join(DEFAULT_ACTIONS), help="Comma-separated actions for --dir mode.")
     ap.add_argument("--json", action="store_true", help="Output JSON instead of formatted table.")
     args = ap.parse_args()
@@ -571,7 +516,7 @@ def main() -> None:
     if not args.image and not args.dir:
         ap.error("Must specify either --image or --dir.")
 
-    extractor = _HeadMaskExtractor(args.repo, args.parsing_weights)
+    extractor = _HeadMaskExtractor(args.models_dir)
 
     if args.image:
         img = cv2.imread(os.path.expanduser(args.image), cv2.IMREAD_COLOR)

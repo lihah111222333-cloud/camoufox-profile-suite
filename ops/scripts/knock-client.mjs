@@ -294,10 +294,95 @@ function sendUdpDatagram(socket, packet, port, host) {
     });
 }
 
+function sendTcpPacket(packet, port, host, timeoutMs = 3500) {
+    return new Promise((resolve, reject) => {
+        const ipVersion = net.isIP(host);
+        const connOpts = { host, port };
+        if (ipVersion === 4 || ipVersion === 6) {
+            connOpts.family = ipVersion;
+        }
+        const sock = net.createConnection(connOpts);
+        sock.setNoDelay(true);
+        let connected = false;
+        let written = false;
+        let settled = false;
+        let lastErr = null;
+
+        const finishOk = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { sock.destroy(); } catch {}
+            resolve();
+        };
+
+        const finishErr = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { sock.destroy(); } catch {}
+            reject(err);
+        };
+
+        const timer = setTimeout(() => {
+            if (connected && written) {
+                finishOk();
+                return;
+            }
+            finishErr(new Error(`TCP knock timeout (${host}:${port})`));
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+
+        sock.once('connect', () => {
+            connected = true;
+            sock.write(Buffer.from(`${packet}\n`, 'utf8'), (writeErr) => {
+                if (writeErr) {
+                    lastErr = writeErr;
+                    finishErr(writeErr);
+                    return;
+                }
+                written = true;
+                // Wait for knockd's zero-byte FIN after '\n' so TUN/VPN proxies never abort on early half-close.
+            });
+        });
+
+        sock.on('end', () => {
+            if (connected && written) {
+                finishOk();
+            }
+        });
+
+        sock.on('error', (err) => {
+            if (connected && written) {
+                finishOk();
+                return;
+            }
+            lastErr = err;
+            finishErr(err);
+        });
+
+        sock.on('close', () => {
+            if (connected && written) {
+                finishOk();
+            } else if (!settled) {
+                finishErr(lastErr || new Error(`TCP knock closed before delivery (${host}:${port})`));
+            }
+        });
+    });
+}
+
 /**
- * Send the 3-step HMAC-authenticated UDP knock sequence within the strict 5-second window.
+ * Send the 3-step HMAC-authenticated knock sequence (TCP primary with automatic UDP fallback).
  */
-export async function sendKnockSequence({ host, ports, secret, delayMs = DEFAULT_DELAY_MS, now = () => Date.now() }) {
+export async function sendKnockSequence({
+    host,
+    ports,
+    secret,
+    delayMs = DEFAULT_DELAY_MS,
+    now = () => Date.now(),
+    protocol = 'auto',
+    tcpTimeoutMs = 3500
+}) {
     if (typeof host !== 'string' || !host.trim()) {
         throw new Error('Knock host is required');
     }
@@ -307,10 +392,42 @@ export async function sendKnockSequence({ host, ports, secret, delayMs = DEFAULT
         throw new Error('Knock secret is required');
     }
     const spacingMs = Number.isFinite(Number(delayMs)) ? Math.max(0, Math.trunc(Number(delayMs))) : DEFAULT_DELAY_MS;
+    const mode = String(protocol || 'auto').trim().toLowerCase();
+    const startedAt = Date.now();
+
+    if (mode === 'tcp' || mode === 'auto') {
+        const tcpSpacingMs = Math.min(spacingMs, 60);
+        const tcpSent = [];
+        try {
+            for (let i = 0; i < 3; i++) {
+                const step = i + 1;
+                const port = validPorts[i];
+                const timestampMs = now();
+                const nonce = crypto.randomBytes(8).toString('hex');
+                const packet = buildKnockPacket({ step, port, secret, timestampMs, nonce });
+                await sendTcpPacket(packet, port, cleanHost, tcpTimeoutMs);
+                tcpSent.push({ step, port, timestampMs, nonce });
+                if (i < 2 && tcpSpacingMs > 0) {
+                    await sleep(tcpSpacingMs);
+                }
+            }
+            return {
+                ok: true,
+                host: cleanHost,
+                ports: validPorts,
+                protocol: 'tcp',
+                sent: tcpSent,
+                elapsedMs: Date.now() - startedAt
+            };
+        } catch (tcpErr) {
+            if (mode === 'tcp') {
+                throw tcpErr;
+            }
+        }
+    }
 
     const socketType = net.isIPv6(cleanHost) ? 'udp6' : 'udp4';
     const socket = dgram.createSocket(socketType);
-    const startedAt = Date.now();
     const sent = [];
 
     try {
@@ -340,6 +457,7 @@ export async function sendKnockSequence({ host, ports, secret, delayMs = DEFAULT
         ok: true,
         host: cleanHost,
         ports: validPorts,
+        protocol: 'udp',
         sent,
         elapsedMs: Date.now() - startedAt
     };

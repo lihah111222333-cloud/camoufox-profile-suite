@@ -405,7 +405,7 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
         return String(str).replace(/[\\%_]/g, '\\$&');
     }
 
-    function insertTelemetryEvents(events, { ip = null, maxRows = 5000 } = {}) {
+    function insertTelemetryEvents(events, { ip = null, maxRows = 5000, maxPerMachine = 1500 } = {}) {
         const rawList = Array.isArray(events)
             ? events
             : (events && typeof events === 'object' ? [events] : []);
@@ -426,6 +426,8 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
         `);
 
         const keepMax = Math.max(1, Number(maxRows) || 5000);
+        const perMachineCap = Math.max(1, Math.min(keepMax, Number(maxPerMachine) || 1500));
+        const touchedMachines = new Set();
         let inserted = 0;
 
         db.exec('BEGIN');
@@ -484,7 +486,36 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
                     stack,
                     contextJson
                 );
+                const mKey = machineId || hostname || effectiveIp || 'unknown';
+                touchedMachines.add(mKey);
                 inserted += 1;
+            }
+
+            // Fair per-machine cap when multiple hosts share the table so one noisy dev host
+            // cannot evict remote client error events.
+            const distinctHosts = Number(db.prepare(`
+                SELECT COUNT(DISTINCT COALESCE(NULLIF(machine_id, ''), NULLIF(hostname, ''), NULLIF(ip, ''), 'unknown')) AS cnt
+                FROM telemetry_events
+            `).get()?.cnt || 0);
+            if (distinctHosts >= 2 && perMachineCap < keepMax) {
+                for (const mKey of touchedMachines) {
+                    const mCnt = Number(db.prepare(`
+                        SELECT COUNT(*) AS cnt FROM telemetry_events
+                        WHERE COALESCE(NULLIF(machine_id, ''), NULLIF(hostname, ''), NULLIF(ip, ''), 'unknown') = ?
+                    `).get(mKey)?.cnt || 0);
+                    if (mCnt > perMachineCap) {
+                        db.prepare(`
+                            DELETE FROM telemetry_events
+                            WHERE COALESCE(NULLIF(machine_id, ''), NULLIF(hostname, ''), NULLIF(ip, ''), 'unknown') = ?
+                              AND rowid NOT IN (
+                                SELECT rowid FROM telemetry_events
+                                WHERE COALESCE(NULLIF(machine_id, ''), NULLIF(hostname, ''), NULLIF(ip, ''), 'unknown') = ?
+                                ORDER BY created_at DESC, rowid DESC
+                                LIMIT ?
+                            )
+                        `).run(mKey, mKey, perMachineCap);
+                    }
+                }
             }
 
             const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM telemetry_events').get();
@@ -646,7 +677,9 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `);
 
-        const keepMax = Math.max(1, Number(meta.maxRows) || 2000);
+        const keepMax = Math.max(1, Number(meta.maxRows) || 4000);
+        const perMachineCap = Math.max(1, Math.min(keepMax, Number(meta.maxPerMachine) || 400));
+        const touchedLogMachines = new Set();
         const batchCodec = String(meta.codec || 'identity').trim() || 'identity';
         const batchDictSha = meta.dictSha256 ? String(meta.dictSha256).trim().toLowerCase() : null;
         const itemRawSizes = batch.map((item) => {
@@ -719,7 +752,36 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
                     item.dictSha256 ? String(item.dictSha256).trim().toLowerCase() : batchDictSha,
                     item.content
                 );
+                const logMachineKey = (machineId !== null && String(machineId)) || (hostname !== null && String(hostname)) || effectiveIp || 'unknown';
+                touchedLogMachines.add(logMachineKey);
                 inserted += 1;
+            }
+
+            // Per-machine fairness cap when multiple hosts report logs so one machine's log rotation
+            // can never starve remote clients down to 0 retained logs.
+            const distinctLogHosts = Number(db.prepare(`
+                SELECT COUNT(DISTINCT COALESCE(NULLIF(machine_id, ''), NULLIF(hostname, ''), NULLIF(ip, ''), 'unknown')) AS cnt
+                FROM telemetry_logs
+            `).get()?.cnt || 0);
+            if (distinctLogHosts >= 2 && perMachineCap < keepMax) {
+                for (const mKey of touchedLogMachines) {
+                    const mCnt = Number(db.prepare(`
+                        SELECT COUNT(*) AS cnt FROM telemetry_logs
+                        WHERE COALESCE(NULLIF(machine_id, ''), NULLIF(hostname, ''), NULLIF(ip, ''), 'unknown') = ?
+                    `).get(mKey)?.cnt || 0);
+                    if (mCnt > perMachineCap) {
+                        db.prepare(`
+                            DELETE FROM telemetry_logs
+                            WHERE COALESCE(NULLIF(machine_id, ''), NULLIF(hostname, ''), NULLIF(ip, ''), 'unknown') = ?
+                              AND rowid NOT IN (
+                                SELECT rowid FROM telemetry_logs
+                                WHERE COALESCE(NULLIF(machine_id, ''), NULLIF(hostname, ''), NULLIF(ip, ''), 'unknown') = ?
+                                ORDER BY created_at DESC, rowid DESC
+                                LIMIT ?
+                            )
+                        `).run(mKey, mKey, perMachineCap);
+                    }
+                }
             }
 
             const countRow = db.prepare('SELECT COUNT(*) AS cnt FROM telemetry_logs').get();

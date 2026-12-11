@@ -68,18 +68,43 @@ fn pick_free_port(is_client: bool) -> Result<u16, String> {
     Ok(port)
 }
 
+#[cfg(windows)]
+fn hide_console_window(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_console_window(_cmd: &mut Command) {}
+
+fn normalize_resolved_path(root: PathBuf) -> PathBuf {
+    let resolved = std::fs::canonicalize(&root).unwrap_or(root);
+    #[cfg(windows)]
+    {
+        let raw = resolved.to_string_lossy();
+        if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+            return PathBuf::from(stripped);
+        }
+    }
+    resolved
+}
+
 fn check_node_version(bin: &Path, require_zstd: bool) -> bool {
     if !bin.is_file() {
         return false;
     }
     // `node --version` prints e.g. "v22.15.0\n" from C++ without booting a V8 isolate (~2ms vs ~45ms for `-e`)
-    let output = match Command::new(bin)
-        .arg("--version")
+    let mut cmd = Command::new(bin);
+    cmd.arg("--version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-    {
+        .stderr(Stdio::null());
+    hide_console_window(&mut cmd);
+    let output = match cmd.output() {
         Ok(o) if o.status.success() => o,
         _ => return false,
     };
@@ -109,39 +134,76 @@ fn resolve_node_binary(suite_root: Option<&Path>) -> Option<PathBuf> {
             candidates.push(PathBuf::from(env_node.trim()));
         }
     }
-    // Prefer bundled Node.js runtime inside the .app bundle so the package works
-    // out-of-the-box on any macOS machine without requiring a preinstalled Node.js.
+    // Prefer bundled Node.js runtime inside the package so it works
+    // out-of-the-box without requiring a preinstalled Node.js.
     if let Some(root) = suite_root {
-        candidates.push(root.join("runtime").join("node").join("bin").join("node"));
-    }
-    candidates.push(PathBuf::from("/opt/homebrew/bin/node"));
-    candidates.push(PathBuf::from("/usr/local/bin/node"));
-    candidates.push(PathBuf::from("/opt/local/bin/node"));
-
-    if let Ok(home) = std::env::var("HOME") {
-        let home_pb = PathBuf::from(&home);
-        candidates.push(home_pb.join(".local/bin/node"));
-        candidates.push(home_pb.join("Library/Application Support/fnm/aliases/default/bin/node"));
-        candidates.push(home_pb.join(".local/share/fnm/aliases/default/bin/node"));
-        if let Ok(entries) = std::fs::read_dir(home_pb.join(".nvm/versions/node")) {
-            let mut nvm_bins: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path().join("bin/node"))
-                .filter(|p| p.is_file())
-                .collect();
-            nvm_bins.sort();
-            nvm_bins.reverse();
-            candidates.extend(nvm_bins);
+        #[cfg(windows)]
+        {
+            candidates.push(root.join("runtime").join("node").join("node.exe"));
+            candidates.push(root.join("runtime").join("node").join("bin").join("node.exe"));
         }
-        candidates.push(home_pb.join(".volta/bin/node"));
-        candidates.push(home_pb.join(".local/share/mise/shims/node"));
-        candidates.push(home_pb.join(".asdf/shims/node"));
+        #[cfg(not(windows))]
+        {
+            candidates.push(root.join("runtime").join("node").join("bin").join("node"));
+        }
     }
-    candidates.push(PathBuf::from("/usr/bin/node"));
 
-    if let Ok(path_var) = std::env::var("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            candidates.push(dir.join("node"));
+    #[cfg(windows)]
+    {
+        if let Ok(pf) = std::env::var("ProgramFiles") {
+            candidates.push(PathBuf::from(&pf).join("nodejs").join("node.exe"));
+        }
+        if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+            candidates.push(PathBuf::from(&pf86).join("nodejs").join("node.exe"));
+        }
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            let la = PathBuf::from(&local_app);
+            candidates.push(la.join("Programs").join("nodejs").join("node.exe"));
+            candidates.push(la.join("fnm_multishells").join("node.exe"));
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            let up = PathBuf::from(&profile);
+            candidates.push(up.join(".volta").join("bin").join("node.exe"));
+            candidates.push(up.join("scoop").join("shims").join("node.exe"));
+        }
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                candidates.push(dir.join("node.exe"));
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        candidates.push(PathBuf::from("/opt/homebrew/bin/node"));
+        candidates.push(PathBuf::from("/usr/local/bin/node"));
+        candidates.push(PathBuf::from("/opt/local/bin/node"));
+
+        if let Ok(home) = std::env::var("HOME") {
+            let home_pb = PathBuf::from(&home);
+            candidates.push(home_pb.join(".local/bin/node"));
+            candidates.push(home_pb.join("Library/Application Support/fnm/aliases/default/bin/node"));
+            candidates.push(home_pb.join(".local/share/fnm/aliases/default/bin/node"));
+            if let Ok(entries) = std::fs::read_dir(home_pb.join(".nvm/versions/node")) {
+                let mut nvm_bins: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path().join("bin/node"))
+                    .filter(|p| p.is_file())
+                    .collect();
+                nvm_bins.sort();
+                nvm_bins.reverse();
+                candidates.extend(nvm_bins);
+            }
+            candidates.push(home_pb.join(".volta/bin/node"));
+            candidates.push(home_pb.join(".local/share/mise/shims/node"));
+            candidates.push(home_pb.join(".asdf/shims/node"));
+        }
+        candidates.push(PathBuf::from("/usr/bin/node"));
+
+        if let Ok(path_var) = std::env::var("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                candidates.push(dir.join("node"));
+            }
         }
     }
 
@@ -219,7 +281,7 @@ fn resolve_suite_root(app: &tauri::App, product_name: &str) -> Result<PathBuf, S
             continue;
         }
         if root.join("desktop").join("server.mjs").is_file() {
-            return std::fs::canonicalize(&root).or(Ok(root));
+            return Ok(normalize_resolved_path(root));
         }
     }
 
@@ -319,27 +381,44 @@ fn wait_for_health(
     ))
 }
 
+fn default_user_state_base() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_STATE_HOME") {
+        if !xdg.trim().is_empty() {
+            return Some(PathBuf::from(xdg.trim()));
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+            if !local_app.trim().is_empty() {
+                return Some(PathBuf::from(local_app.trim()));
+            }
+        }
+        if let Ok(profile) = std::env::var("USERPROFILE") {
+            if !profile.trim().is_empty() {
+                return Some(PathBuf::from(profile.trim()).join(".local").join("state"));
+            }
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(|h| PathBuf::from(h).join(".local").join("state"))
+}
+
 fn spawn_bridge_stderr_log(is_client: bool) -> (Stdio, Option<PathBuf>) {
     let base = if is_client {
         std::env::var("CAMOUFOX_CLOUD_CLIENT_STATE_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".local/state/camoufox-cloud-client"))
-            })
+            .or_else(|| default_user_state_base().map(|b| b.join("camoufox-cloud-client")))
     } else {
         std::env::var("GMAIL_CREATOR_STATE_DIR")
             .ok()
             .filter(|v| !v.trim().is_empty())
             .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".local/state/gmail-account-creator"))
-            })
+            .or_else(|| default_user_state_base().map(|b| b.join("gmail-account-creator")))
     };
     if let Some(state_dir) = base {
         let log_dir = state_dir.join("logs");
@@ -394,12 +473,13 @@ fn spawn_bridge(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(stderr_io);
-    // In release builds running from a packaged .app bundle, disable the 2s synchronous
+    // In release builds running from a packaged app bundle, disable the 2s synchronous
     // source-file auto-restart watcher (P2 #28).
     #[cfg(not(debug_assertions))]
     {
         cmd.env("CAMOUFOX_DISABLE_AUTO_RESTART", "1");
     }
+    hide_console_window(&mut cmd);
     let child = cmd
         .spawn()
         .map_err(|e| format!("Failed to start Node.js bridge ({}): {e}", node_bin.display()))?;

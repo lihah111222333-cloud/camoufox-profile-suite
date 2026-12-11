@@ -22,6 +22,7 @@ Endpoints (loopback only, default 127.0.0.1:18765):
 from __future__ import annotations
 
 import argparse
+from collections import deque
 import ctypes
 import http.server
 import json
@@ -56,6 +57,19 @@ DEFAULT_BRIDGE_URL = "tcp://127.0.0.1:18766"
 CAMCAPTURE_APP_PATH = os.path.expanduser("~/Library/Application Support/Camoufox/capture/CamCapture.app")
 _APP_RE = re.compile(r"/([^/]+)\.app(?:/|$)")
 _HELPER_APPS = {"Python", "python", "python3"}
+QOS_CLASS_USER_INTERACTIVE = 0x21
+
+
+def set_macos_qos_user_interactive() -> bool:
+    """Promote current thread to QOS_CLASS_USER_INTERACTIVE so macOS keeps it on P-cores."""
+    try:
+        lib = ctypes.cdll.LoadLibrary("/usr/lib/libSystem.B.dylib")
+        fn = lib.pthread_set_qos_class_self_np
+        fn.argtypes = [ctypes.c_uint, ctypes.c_int]
+        fn.restype = ctypes.c_int
+        return fn(QOS_CLASS_USER_INTERACTIVE, 0) == 0
+    except Exception:
+        return False
 
 
 def parse_tcp_endpoint(url: str) -> tuple[str, int]:
@@ -270,15 +284,23 @@ def probe_direct_camera_permission(device: int = 0, host_override: Optional[str]
 
 
 class TcpBridgeReceiver:
-    """Background receiver reading [4B BE len][JPEG] from CamCapture.app (drop-oldest)."""
+    """Background receiver reading [4B BE len][JPEG] from CamCapture.app and decoding off-path (drop-oldest)."""
 
-    def __init__(self, bridge_url: str) -> None:
+    def __init__(
+        self,
+        bridge_url: str,
+        encoder: Optional[JpegEncoder] = None,
+        target_size: Optional[tuple[int, int]] = None,
+    ) -> None:
         self.bridge_url = bridge_url
         self.host, self.port = parse_tcp_endpoint(bridge_url)
+        self._encoder = encoder or JpegEncoder(85)
+        self._target_size = target_size
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
-        self._latest_jpeg: Optional[bytes] = None
+        self._latest_bgr: Optional[np.ndarray] = None
         self._rx_ts_ns: int = 0
+        self._decode_ms: float = 0.0
         self._seq: int = 0
         self._connected: bool = False
         self._last_error: Optional[str] = None
@@ -298,6 +320,7 @@ class TcpBridgeReceiver:
             return self._last_error
 
     def _loop(self) -> None:
+        set_macos_qos_user_interactive()
         while not self._stop:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             sock.settimeout(3.0)
@@ -321,9 +344,18 @@ class TcpBridgeReceiver:
                     if not payload:
                         raise ConnectionError("CamCapture truncated frame")
                     ts = time.perf_counter_ns()
+                    bgr = self._encoder.decode(payload)
+                    if bgr is None:
+                        continue
+                    if self._target_size is not None:
+                        tw, th = self._target_size
+                        if bgr.shape[1] != tw or bgr.shape[0] != th:
+                            bgr = cv2.resize(bgr, (tw, th), interpolation=cv2.INTER_AREA)
+                    dec_ms = (time.perf_counter_ns() - ts) / 1e6
                     with self._cond:
-                        self._latest_jpeg = payload
+                        self._latest_bgr = bgr
                         self._rx_ts_ns = ts
+                        self._decode_ms = dec_ms
                         self._seq += 1
                         self._cond.notify_all()
             except Exception as e:
@@ -342,10 +374,10 @@ class TcpBridgeReceiver:
                 except Exception:
                     pass
 
-    def wait_next(self, last_seq: int, timeout: float = 1.0) -> tuple[Optional[bytes], int, int]:
+    def wait_next(self, last_seq: int, timeout: float = 1.0) -> tuple[Optional[np.ndarray], int, float, int]:
         with self._cond:
             self._cond.wait_for(lambda: self._seq > last_seq or self._stop, timeout=timeout)
-            return self._latest_jpeg, self._rx_ts_ns, self._seq
+            return self._latest_bgr, self._rx_ts_ns, self._decode_ms, self._seq
 
     def close(self) -> None:
         self._stop = True
@@ -392,6 +424,7 @@ class LiveFrameHub:
         self._clients: int = 0
         self._latencies: list[float] = []
         self._frame_times: list[float] = []
+        self._face_hits: deque[int] = deque(maxlen=300)
         self._stage_samples: dict[str, list[float]] = {
             "bridge": [],
             "detect_align": [],
@@ -414,6 +447,7 @@ class LiveFrameHub:
             self._jpeg = jpeg
             self._ts_ms = int(time.time() * 1000)
             self._face_detected = face_detected
+            self._face_hits.append(1 if face_detected else 0)
             if e2e_ms > 0:
                 self._latencies.append(e2e_ms)
                 if len(self._latencies) > 120:
@@ -479,6 +513,8 @@ class LiveFrameHub:
                 "seq": self._seq,
                 "jpegBytes": len(self._jpeg),
                 "faceDetected": self._face_detected,
+                "faceDetectRate": round(sum(self._face_hits) / len(self._face_hits), 4) if self._face_hits else 0.0,
+                "faceDetectWindow": len(self._face_hits),
                 "clients": self._clients,
                 "sourceFace": self.source_face,
                 "tsMs": self._ts_ms,
@@ -500,8 +536,9 @@ class SwapEngine:
         encoder: JpegEncoder,
         hf_weight: float,
         hf_sigma: float,
+        det_interval: int = 3,
     ) -> None:
-        self.tracker = AsyncFaceTracker(detector)
+        self.tracker = AsyncFaceTracker(detector, det_interval=det_interval)
         self.swapper = swapper
         self.latent = latent
         self.encoder = encoder
@@ -509,36 +546,105 @@ class SwapEngine:
         self.hf_sigma = hf_sigma
         self._lock = threading.Lock()
 
-    def swap_bgr_timed(self, bgr: np.ndarray) -> tuple[np.ndarray, bool, dict[str, float]]:
+    def infer_swap_only(self, bgr: np.ndarray) -> tuple[Optional[np.ndarray], Optional[np.ndarray], bool, float, float]:
+        """Run detect/track + CoreML GPU swap only (allows blend+encode to overlap on CPU thread)."""
         with self._lock:
             ns0 = time.perf_counter_ns()
             face = self.tracker.update(bgr)
             if face is None:
                 ns1 = time.perf_counter_ns()
-                return bgr, False, {
-                    "detect_align": (ns1 - ns0) / 1e6,
-                    "swap": 0.0,
-                    "blend": 0.0,
-                }
+                return None, None, False, (ns1 - ns0) / 1e6, 0.0
             M = estimate_norm(face.kps, 128)
             al = cv2.warpAffine(bgr, M, (128, 128), borderValue=0.0)
             ns1 = time.perf_counter_ns()
             sw = self.swapper.swap_aligned(al, self.latent)
             ns2 = time.perf_counter_ns()
-            out = blend_swapped_face(
-                bgr,
-                sw,
-                M,
-                hf_weight=self.hf_weight,
-                hf_sigma=self.hf_sigma,
-                in_place=False,
-            )
-            ns3 = time.perf_counter_ns()
-            return out, True, {
-                "detect_align": (ns1 - ns0) / 1e6,
-                "swap": (ns2 - ns1) / 1e6,
-                "blend": (ns3 - ns2) / 1e6,
-            }
+            return sw, M, True, (ns1 - ns0) / 1e6, (ns2 - ns1) / 1e6
+
+    def swap_bgr_timed(self, bgr: np.ndarray) -> tuple[np.ndarray, bool, dict[str, float]]:
+        sw, M, hit, det_ms, swap_ms = self.infer_swap_only(bgr)
+        if not hit or sw is None or M is None:
+            return bgr, False, {"detect_align": det_ms, "swap": 0.0, "blend": 0.0}
+        ns0 = time.perf_counter_ns()
+        out = blend_swapped_face(
+            bgr,
+            sw,
+            M,
+            hf_weight=self.hf_weight,
+            hf_sigma=self.hf_sigma,
+            in_place=True,
+        )
+        blend_ms = (time.perf_counter_ns() - ns0) / 1e6
+        return out, True, {"detect_align": det_ms, "swap": swap_ms, "blend": blend_ms}
+
+
+class PostProcessWorker:
+    """Single-slot background CPU worker overlapping blend + JPEG encode with next frame's GPU swap."""
+
+    def __init__(self, hub: LiveFrameHub, encoder: JpegEncoder, hf_weight: float, hf_sigma: float) -> None:
+        self.hub = hub
+        self.encoder = encoder
+        self.hf_weight = hf_weight
+        self.hf_sigma = hf_sigma
+        self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
+        self._item = None
+        self._stop = False
+        self._thread = threading.Thread(target=self._loop, name="post-blend-enc", daemon=True)
+        self._thread.start()
+
+    def submit(self, item: tuple) -> None:
+        with self._cond:
+            self._item = item
+            self._cond.notify()
+
+    def _loop(self) -> None:
+        set_macos_qos_user_interactive()
+        while True:
+            with self._cond:
+                while not self._stop and self._item is None:
+                    self._cond.wait(timeout=0.1)
+                if self._stop:
+                    return
+                item = self._item
+                self._item = None
+            bgr, sw, M, hit, rx_ts_ns, bridge_ms, det_ms, swap_ms = item
+            try:
+                ns0 = time.perf_counter_ns()
+                if hit and sw is not None and M is not None:
+                    out = blend_swapped_face(
+                        bgr,
+                        sw,
+                        M,
+                        hf_weight=self.hf_weight,
+                        hf_sigma=self.hf_sigma,
+                        in_place=True,
+                    )
+                else:
+                    out = bgr
+                ns1 = time.perf_counter_ns()
+                out_jpg = self.encoder.encode(out)
+                ns2 = time.perf_counter_ns()
+                e2e_ms = (ns2 - rx_ts_ns) / 1e6
+                st = {
+                    "bridge": bridge_ms,
+                    "detect_align": det_ms,
+                    "swap": swap_ms,
+                    "blend": (ns1 - ns0) / 1e6 if hit else 0.0,
+                    "encode": (ns2 - ns1) / 1e6,
+                    "transport": 0.0,
+                }
+                t_pub0 = time.perf_counter_ns()
+                self.hub.publish(out_jpg, hit, e2e_ms, st)
+                st["transport"] = (time.perf_counter_ns() - t_pub0) / 1e6
+            except Exception as e:
+                print(f"[live-daemon] post-process error: {e}", flush=True)
+
+    def close(self) -> None:
+        with self._cond:
+            self._stop = True
+            self._cond.notify_all()
+        self._thread.join(timeout=1.5)
 
     def swap_jpeg_timed(
         self, jpeg_bytes: bytes, target_size: Optional[tuple[int, int]] = None
@@ -740,9 +846,12 @@ def main() -> None:
     ap.add_argument("--hf-weight", type=float, default=0.60)
     ap.add_argument("--hf-sigma", type=float, default=2.0)
     ap.add_argument("--det-size", type=int, default=320)
-    ap.add_argument("--cpu-threads", type=int, default=4)
+    ap.add_argument("--det-interval", type=int, default=3)
+    ap.add_argument("--cpu-threads", type=int, default=2)
     ap.add_argument("--pid-file", default=None)
     args = ap.parse_args()
+
+    qos_ok = set_macos_qos_user_interactive()
 
     if args.probe_direct:
         code, payload = probe_direct_camera_permission(
@@ -785,7 +894,8 @@ def main() -> None:
 
     print(
         f"[live-daemon] init captureMode={capture_mode} {args.width}x{args.height}@{args.fps} "
-        f"port={args.port} source={args.source_face} hf={args.hf_weight}",
+        f"port={args.port} source={args.source_face} hf={args.hf_weight} "
+        f"det_interval={args.det_interval} cpu_threads={args.cpu_threads} qos_ui={qos_ok}",
         flush=True,
     )
     detector = SCRFDDetector(
@@ -829,7 +939,15 @@ def main() -> None:
         bridge_url=args.frames_from if use_bridge else None,
     )
     encoder = JpegEncoder(quality=args.jpeg_quality)
-    engine = SwapEngine(detector, swapper, latent, encoder, args.hf_weight, args.hf_sigma)
+    engine = SwapEngine(
+        detector,
+        swapper,
+        latent,
+        encoder,
+        args.hf_weight,
+        args.hf_sigma,
+        det_interval=args.det_interval,
+    )
     rx_ref: list[Optional[TcpBridgeReceiver]] = [None]
 
     server = ThreadedHTTPServer((args.host, args.port), make_handler(hub, engine, rx_ref))
@@ -855,52 +973,48 @@ def main() -> None:
 
     cam: Optional[LatestFrameCamera] = None
     rx: Optional[TcpBridgeReceiver] = None
+    post_worker: Optional[PostProcessWorker] = None
     try:
         if args.no_camera:
             print("[live-daemon] swap-only ready (POST /swap)", flush=True)
             while not stop_event.is_set():
                 stop_event.wait(timeout=0.5)
         elif use_bridge:
-            rx = TcpBridgeReceiver(args.frames_from)
+            rx = TcpBridgeReceiver(
+                args.frames_from,
+                encoder=encoder,
+                target_size=(args.width, args.height),
+            )
             rx_ref[0] = rx
+            post_worker = PostProcessWorker(hub, encoder, args.hf_weight, args.hf_sigma)
             last_seq = 0
-            print(f"[live-daemon] consuming CamCapture stream from {args.frames_from}", flush=True)
+            print(f"[live-daemon] consuming CamCapture stream from {args.frames_from} (3-stage pipelined)", flush=True)
             while not stop_event.is_set():
-                jpg_in, rx_ts_ns, seq = rx.wait_next(last_seq, timeout=1.0)
-                if seq == last_seq or jpg_in is None:
+                bgr, rx_ts_ns, bridge_ms, seq = rx.wait_next(last_seq, timeout=1.0)
+                if seq == last_seq or bgr is None:
                     continue
                 last_seq = seq
                 try:
-                    out_jpg, hit, _proc_ms, st = engine.swap_jpeg_timed(
-                        jpg_in, target_size=(args.width, args.height)
-                    )
-                    t_pub0 = time.perf_counter_ns()
-                    e2e_ms = (time.perf_counter_ns() - rx_ts_ns) / 1e6
-                    st["transport"] = (time.perf_counter_ns() - t_pub0) / 1e6
-                    hub.publish(out_jpg, hit, e2e_ms, st)
+                    sw, M, hit, det_ms, swap_ms = engine.infer_swap_only(bgr)
+                    post_worker.submit((bgr, sw, M, hit, rx_ts_ns, bridge_ms, det_ms, swap_ms))
                 except Exception as e:
                     print(f"[live-daemon] frame swap error: {e}", flush=True)
         else:
             cam = LatestFrameCamera(args.device, args.width, args.height, fps=args.fps)
+            post_worker = PostProcessWorker(hub, encoder, args.hf_weight, args.hf_sigma)
             last_seq = 0
             while not stop_event.is_set():
                 raw, cap_ts_ns, seq = cam.read_next(last_seq, timeout=1.0)
                 if seq == last_seq:
                     continue
                 last_seq = seq
-                out_bgr, hit, st = engine.swap_bgr_timed(raw)
-                t_enc0 = time.perf_counter_ns()
-                out_jpg = encoder.encode(out_bgr)
-                t_enc1 = time.perf_counter_ns()
-                st["bridge"] = 0.0
-                st["encode"] = (t_enc1 - t_enc0) / 1e6
-                e2e_ms = (t_enc1 - cap_ts_ns) / 1e6
-                t_pub0 = time.perf_counter_ns()
-                hub.publish(out_jpg, hit, e2e_ms, st)
-                st["transport"] = (time.perf_counter_ns() - t_pub0) / 1e6
+                sw, M, hit, det_ms, swap_ms = engine.infer_swap_only(raw)
+                post_worker.submit((raw.copy(), sw, M, hit, cap_ts_ns, 0.0, det_ms, swap_ms))
     finally:
         print("[live-daemon] shutting down...", flush=True)
         hub.stop()
+        if post_worker is not None:
+            post_worker.close()
         engine.close()
         if rx is not None:
             rx.close()

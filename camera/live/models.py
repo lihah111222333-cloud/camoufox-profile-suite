@@ -330,8 +330,9 @@ class AsyncFaceTracker:
     re-anchoring keypoints ~60-90 times/sec to prevent drift.
     """
 
-    def __init__(self, detector: SCRFDDetector) -> None:
+    def __init__(self, detector: SCRFDDetector, det_interval: int = 3) -> None:
         self.detector = detector
+        self.det_interval = max(1, int(det_interval))
         self._lock = threading.Lock()
         self._cond = threading.Condition(self._lock)
         self._pending_frame: Optional[np.ndarray] = None
@@ -393,14 +394,16 @@ class AsyncFaceTracker:
         cur_seq = self._seq
         gray, lk_scale = self._to_lk_gray(img_bgr)
 
-        # Submit latest frame to background detector (drops any stale unstarted frame)
+        # Submit frame to background detector only every det_interval frames (or if face was lost)
+        should_submit = (self._prev_face is None) or (cur_seq % self.det_interval == 1)
         with self._cond:
-            self._pending_frame = img_bgr
-            self._pending_seq = cur_seq
+            if should_submit:
+                self._pending_frame = img_bgr
+                self._pending_seq = cur_seq
+                self._cond.notify()
             det_face = self._latest_det_face
             det_seq = self._latest_det_seq
             det_gray = self._latest_det_gray
-            self._cond.notify()
 
         # Bootstrap synchronously on first frame if no detection has ever arrived
         if det_seq == 0 and self._prev_face is None:

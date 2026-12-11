@@ -6,7 +6,7 @@
     - 上行：256x256 JPEG q80 ≈ 12KB/帧，12fps ≈ 1.2 Mbps
     - 下行：同上 ≈ 1.2 Mbps
     - 合计 2.4 Mbps，留在 tp5↔vpn1 的 3 Mbps 余量内
-  远端只做 inswapper/LivePortrait 推理，不做编码、不做合成。
+  远端只做 inswapper 推理，不做编码、不做合成。
 
 两种运行模式:
   --source loop.mp4 --synthetic    从预生成帧库造"摄像头"，验证整条链路

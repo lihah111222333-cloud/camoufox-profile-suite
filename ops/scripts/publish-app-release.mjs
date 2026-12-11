@@ -141,9 +141,30 @@ export function buildAppHotPatch(edition, version) {
     pkg.version = version;
     fs.writeFileSync(path.join(stage, 'desktop', 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
 
-    for (const f of ['profile-sync.mjs', 'local-cloud-sync.mjs', 'edge-client.mjs', 'proxy-relay.mjs', 'netd-bridge.mjs', 'browser-branding.mjs', 'browser-hud.py']) {
-        const p = path.join(desktopDir, f);
-        if (fs.existsSync(p)) fs.copyFileSync(p, path.join(stage, 'desktop', f));
+    // Auto-stage every top-level runtime module (*.mjs / *.py) in fingerprint/desktop/
+    // so newly added desktop modules (e.g. camera-fingerprint.mjs) are never silently omitted.
+    const requiredCoreModules = ['cloud-bridge.mjs', 'app-updater.mjs', 'telemetry.mjs', 'log-collector.mjs', 'netd-bridge.mjs', 'camera-fingerprint.mjs'];
+    for (const reqFile of requiredCoreModules) {
+        const abs = path.join(desktopDir, reqFile);
+        if (!fs.existsSync(abs)) {
+            throw new Error(`Missing required desktop runtime module: desktop/${reqFile}`);
+        }
+    }
+    const editionEntryFiles = new Set(['server.mjs', 'client-entry.mjs', 'cloud-client-server.mjs']);
+    for (const entry of fs.readdirSync(desktopDir, { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
+        if (!/\.(mjs|py)$/i.test(entry.name)) continue;
+        if (editionEntryFiles.has(entry.name)) continue;
+        fs.copyFileSync(path.join(desktopDir, entry.name), path.join(stage, 'desktop', entry.name));
+    }
+    // Include qr-ua-rules.js imported statically by desktop/server.mjs so hot-patches are 100% self-contained
+    const qrUaRulesRel = path.join('vendor', 'extensions', 'google-qr-sms-helper', 'qr-ua-rules.js');
+    const qrUaRulesSrc = path.join(desktopDir, qrUaRulesRel);
+    if (fs.existsSync(qrUaRulesSrc)) {
+        const qrUaRulesDst = path.join(stage, 'desktop', qrUaRulesRel);
+        fs.mkdirSync(path.dirname(qrUaRulesDst), { recursive: true });
+        fs.copyFileSync(qrUaRulesSrc, qrUaRulesDst);
     }
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'src'), path.join(stage, 'src'));
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'shared'), path.join(stage, 'shared'));
@@ -160,6 +181,30 @@ export function buildAppHotPatch(edition, version) {
         fs.copyFileSync(path.join(desktopDir, 'cloud-client-server.mjs'), path.join(stage, 'desktop', 'cloud-client-server.mjs'));
     } else {
         fs.copyFileSync(path.join(desktopDir, 'server.mjs'), path.join(stage, 'desktop', 'server.mjs'));
+    }
+
+    // Static relative-import completeness preflight: prevent shipping ERR_MODULE_NOT_FOUND patches
+    const staticImportRe = /(?:^|\n)\s*import\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+    const missingImports = [];
+    for (const entry of fs.readdirSync(path.join(stage, 'desktop'), { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.mjs')) continue;
+        const fileAbs = path.join(stage, 'desktop', entry.name);
+        const srcText = fs.readFileSync(fileAbs, 'utf8');
+        let m;
+        while ((m = staticImportRe.exec(srcText)) !== null) {
+            const spec = m[1];
+            const resolved = path.resolve(path.dirname(fileAbs), spec);
+            const relFromStage = path.relative(stage, resolved).replace(/\\/g, '/');
+            // Only enforce imports that live inside the patch tree (desktop/, src/, shared/)
+            if (relFromStage.startsWith('desktop/') || relFromStage.startsWith('src/') || relFromStage.startsWith('shared/')) {
+                if (!fs.existsSync(resolved)) {
+                    missingImports.push(`desktop/${entry.name} -> ${spec} (missing ${relFromStage})`);
+                }
+            }
+        }
+    }
+    if (missingImports.length > 0) {
+        throw new Error(`Hot-patch failed static import completeness check:\n  - ${missingImports.join('\n  - ')}`);
     }
 
     execFileSync('tar', ['-czf', outPath, '-C', stage, '.'], {

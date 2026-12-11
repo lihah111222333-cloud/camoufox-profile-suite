@@ -545,11 +545,14 @@ const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
     const swapUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawSwapUrl)
         ? rawSwapUrl
         : 'http://127.0.0.1:18765/swap';
+    const rawPackSource = String(cameraOptions?.packSource || existingCfg?.packSource || '').trim().toLowerCase();
+    const packSource = rawPackSource === 'diffusion' || rawPackSource === 'legacy' ? rawPackSource : null;
     const configDoc = {
         mode,
         liveCapture,
         liveUrl,
         swapUrl,
+        ...(packSource ? { packSource } : {}),
         width,
         height,
         fps,
@@ -572,6 +575,7 @@ const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
         liveCapture,
         liveUrl,
         swapUrl,
+        packSource,
         width,
         height,
         fps,

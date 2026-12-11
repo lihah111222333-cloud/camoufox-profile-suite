@@ -199,3 +199,34 @@ test('daemon.py --probe-permission exits 3 with actionable JSON when CamCapture 
     assert.equal(parsed.code, 'CAMCAPTURE_UNAVAILABLE');
     assert.match(parsed.message, /CamCapture/);
 });
+
+test('probe.py and collect_metrics.py differentiate liveGate (5 metrics) vs pack geometryGate (3 metrics)', () => {
+    const probeSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera/browser_camera/probe.py'), 'utf8');
+    const collectSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera/browser_camera/collect_metrics.py'), 'utf8');
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera/kernel/child.sys.mjs'), 'utf8');
+    const bootstrapSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera/kernel/bootstrap.sys.mjs'), 'utf8');
+
+    // Mode-aware live gate UI & metrics in probe.py
+    assert.match(probeSrc, /id=liveGateGrid/);
+    assert.match(probeSrc, /liveFps \(≥ 20\)/);
+    assert.match(probeSrc, /liveE2eP95Ms \(≤ 120ms\)/);
+    assert.match(probeSrc, /faceDetectRate \(≥ 0\.90\)/);
+    assert.match(probeSrc, /swapSeqAdvance/);
+    assert.match(probeSrc, /fallbackCount \(== 0\)/);
+    assert.match(probeSrc, /诊断 · 实时换脸门禁 \(live\)/);
+    // Original pack geometry gate preserved
+    assert.match(probeSrc, /backgroundDiff \(≤ 1\.0\)/);
+    assert.match(probeSrc, /backgroundEdgeShiftPx \(≤ 2\.0 px\)/);
+    assert.match(probeSrc, /faceGradientP95 \(≥ 85\)/);
+    assert.match(probeSrc, /\/api\/camera\/live\/health/);
+
+    // collect_metrics.py mode-aware evaluation
+    assert.match(collectSrc, /is_live_mode/);
+    assert.match(collectSrc, /liveGate/);
+    assert.match(collectSrc, /live_gate_ok/);
+
+    // Kernel liveHealth + fallbackCount plumbing
+    assert.match(bootstrapSrc, /CamInj:LiveHealth/);
+    assert.match(childSrc, /fallbackCount/);
+    assert.match(childSrc, /liveHealth/);
+});

@@ -188,6 +188,8 @@ export class CamInjChild extends JSWindowActorChild {
     this._liveLastFrameAt = 0;
     this._liveLastError = null;
     this._liveFallbackReason = null;
+    this._fallbackCount = 0;
+    this._liveHealth = null;
     this._lastReportedEffectiveMode = null;
     this._lastReportedFallbackReason = null;
 
@@ -233,6 +235,8 @@ export class CamInjChild extends JSWindowActorChild {
       liveCapture: this._liveCapture,
       liveFallbackReason: null,
       liveLastFrameAgeMs: null,
+      fallbackCount: 0,
+      liveHealth: null,
       presentedFps: 0,
       liveFramesReceived: 0,
       liveFramesDecoded: 0,
@@ -338,6 +342,11 @@ export class CamInjChild extends JSWindowActorChild {
       }
       this._evaluateLiveState(Date.now());
       this._publishKernelDiag();
+    } else if (msg.name === "CamInj:LiveHealth") {
+      if (msg.data && typeof msg.data === "object") {
+        this._liveHealth = msg.data;
+        this._publishKernelDiag();
+      }
     } else if (msg.name === "CamInj:PackUpdated") {
       if (!this._installed && msg.data?.enabled) {
         this._maybeInstall(true);
@@ -580,6 +589,7 @@ export class CamInjChild extends JSWindowActorChild {
     const refTs = this._liveLastFrameAt > 0 ? this._liveLastFrameAt : this._liveModeEnteredAt;
     const ageMs = Math.max(0, now - refTs);
 
+    const prevEffective = this._effectiveMode;
     if (this._liveLastFrameAt > 0 && ageMs < LIVE_FALLBACK_TIMEOUT_MS) {
       this._effectiveMode = "live";
       this._mode = "live";
@@ -593,6 +603,9 @@ export class CamInjChild extends JSWindowActorChild {
       this._liveFallbackReason = this._liveLastError
         ? `daemon_unreachable: ${this._liveLastError}`
         : `live_frame_timeout_${LIVE_FALLBACK_TIMEOUT_MS}ms`;
+      if (prevEffective !== "live-fallback") {
+        this._fallbackCount += 1;
+      }
     } else {
       this._effectiveMode = "live";
       this._mode = "live";
@@ -860,6 +873,8 @@ export class CamInjChild extends JSWindowActorChild {
       this._kernelDiag.liveCapture = this._liveCapture || "daemon";
       this._kernelDiag.liveFallbackReason = this._liveFallbackReason || null;
       this._kernelDiag.liveLastFrameAgeMs = ageMs;
+      this._kernelDiag.fallbackCount = this._fallbackCount || 0;
+      this._kernelDiag.liveHealth = this._liveHealth || null;
       this._kernelDiag.presentedFps = this._computePresentedFps(now);
       this._kernelDiag.liveFramesReceived = this._liveFramesReceived;
       this._kernelDiag.liveFramesDecoded = this._liveFramesDecoded;
@@ -1107,6 +1122,9 @@ export class CamInjChild extends JSWindowActorChild {
       }
       if (data.liveError) {
         this._liveLastError = String(data.liveError);
+      }
+      if (data.liveHealth && typeof data.liveHealth === "object") {
+        this._liveHealth = data.liveHealth;
       }
       this._evaluateLiveState(Date.now());
       const merged = {

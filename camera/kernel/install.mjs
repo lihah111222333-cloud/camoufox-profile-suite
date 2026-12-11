@@ -139,10 +139,25 @@ export function discoverTargetApps(opts = {}) {
     return [...found];
 }
 
+export function resolveBrowserResourcesDir(appPath) {
+    if (!appPath) return null;
+    const macRes = path.join(appPath, 'Contents', 'Resources');
+    if (fs.existsSync(macRes) && fs.statSync(macRes).isDirectory()) {
+        return macRes;
+    }
+    if (fs.existsSync(appPath) && fs.statSync(appPath).isDirectory()) {
+        const flatMarkers = ['camoufox.exe', 'camoufox-bin', 'omni.ja', 'application.ini'];
+        if (flatMarkers.some((m) => fs.existsSync(path.join(appPath, m)))) {
+            return appPath;
+        }
+    }
+    return null;
+}
+
 export function installIntoApp(appPath, kernelDir = __dirname) {
-    const resDir = path.join(appPath, 'Contents', 'Resources');
-    if (!fs.existsSync(resDir)) {
-        throw new Error(`Camoufox Resources directory not found: ${resDir}`);
+    const resDir = resolveBrowserResourcesDir(appPath);
+    if (!resDir) {
+        throw new Error(`Camoufox Resources directory not found under: ${appPath}`);
     }
     const autoconfigSrc = path.join(kernelDir, 'autoconfig.js');
     const snippetSrc = path.join(kernelDir, 'camoufox-cfg-snippet.js');

@@ -7,22 +7,53 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-type Mode = "off" | "image" | "frames" | "pack";
-type SegmentKey = "image" | "frames" | "pack" | "guide";
+type Mode = "off" | "image" | "frames" | "pack" | "live";
+type SegmentKey = "live" | "pack" | "guide";
+type PackSource = "diffusion" | "legacy";
 
 interface Summary {
-    mode: "image" | "frames" | "pack";
+    mode: "image" | "frames" | "pack" | "live";
     fps?: number;
     size?: string;
     label?: string;
     url?: string;
+    liveUrl?: string;
+    swapUrl?: string;
+    liveCapture?: "daemon" | "browser";
+    packSource?: PackSource;
+    recordingBatch?: string;
+    legacyMode?: boolean;
     imageBytes?: number;
+}
+
+interface LiveDaemonInfo {
+    online: boolean;
+    captureMode?: "camera" | "swap-only";
+    measuredFps?: number | null;
+    e2eP50Ms?: number | null;
+    e2eP95Ms?: number | null;
+    faceDetected?: boolean;
+    width?: number;
+    height?: number;
+    sourceFace?: string | null;
+}
+
+interface LiveRuntimeInfo {
+    mode: "live" | "pack" | "live-fallback";
+    configuredMode?: "live" | "pack";
+    liveCapture?: "daemon" | "browser";
+    liveFallbackReason?: string | null;
+    liveLastFrameAgeMs?: number | null;
+    presentedFps?: number | null;
+    updatedAt?: string;
 }
 
 interface PackStatusInfo {
     hasPack: boolean;
     actionCount: number;
     idleCount: number;
+    packSource?: PackSource | null;
+    recordingBatch?: string | null;
 }
 
 interface State {
@@ -30,6 +61,11 @@ interface State {
     profiles: Record<string, Summary>;
     packStatus?: Record<string, PackStatusInfo>;
     hasPack?: boolean;
+    packSource?: PackSource | null;
+    recordingBatch?: string | null;
+    liveDaemon?: LiveDaemonInfo;
+    liveRuntime?: Record<string, LiveRuntimeInfo>;
+    effectiveRuntime?: LiveRuntimeInfo | null;
 }
 
 type IdentityKind = "portrait" | "document";
@@ -94,6 +130,8 @@ interface IdentityStatus {
     actions?: Record<string, number> | null;
     logTail?: string[];
     hasPack?: boolean;
+    packSource?: PackSource | null;
+    recordingBatch?: string | null;
     byKind?: {
         portrait?: IdentityStatus;
         document?: IdentityStatus;
@@ -129,41 +167,13 @@ const MAX_W = 1280;
 const MAX_H = 720;
 
 const guideStyle: React.CSSProperties = { paddingTop: 7, color: "var(--text-dim)" };
-const inputStyle: React.CSSProperties = {
-    flex: "1 1 240px",
-    minWidth: 200,
-    padding: "7px 9px",
-    borderRadius: 6,
-    border: "1px solid var(--line)",
-    background: "var(--bg)",
-    color: "var(--text)",
-    fontSize: 12
-};
 const btnStyle: React.CSSProperties = { padding: "6px 12px", fontSize: 12, whiteSpace: "nowrap" };
-
-/** 上传前缩到 1280×720 内再转 JPEG，避免把原图整块塞进配置。 */
-async function shrinkToDataUrl(file: File): Promise<{ dataUrl: string; width: number; height: number }> {
-    const bitmap = await createImageBitmap(file);
-    const scale = Math.min(1, MAX_W / bitmap.width, MAX_H / bitmap.height);
-    const w = Math.max(1, Math.round(bitmap.width * scale));
-    const h = Math.max(1, Math.round(bitmap.height * scale));
-    const canvas = document.createElement("canvas");
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) throw new Error("canvas 不可用");
-    ctx.drawImage(bitmap, 0, 0, w, h);
-    if (bitmap.close) bitmap.close();
-    return { dataUrl: canvas.toDataURL("image/jpeg", 0.9), width: w, height: h };
-}
 
 export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     const [state, setState] = useState<State | null>(null);
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState<string | null>(null);
     const [saved, setSaved] = useState<string | null>(null);
-    const [framesUrl, setFramesUrl] = useState("");
-    const [localImage, setLocalImage] = useState<string | null>(null);
     const [previewUrl, setPreviewUrl] = useState<string | null>(null);
     const [live, setLive] = useState(false);
     const [gestureNote, setGestureNote] = useState<string | null>(null);
@@ -183,7 +193,6 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     const guideResetTimerRef = useRef<number | null>(null);
 
     const canvasRef = useRef<HTMLCanvasElement | null>(null);
-    const fileRef = useRef<HTMLInputElement | null>(null);
     const portraitFileRef = useRef<HTMLInputElement | null>(null);
     const documentFileRef = useRef<HTMLInputElement | null>(null);
 
@@ -201,7 +210,12 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                 default: body.default ?? null,
                 profiles: body.profiles ?? {},
                 packStatus: body.packStatus ?? {},
-                hasPack: typeof body.hasPack === "boolean" ? body.hasPack : undefined
+                hasPack: typeof body.hasPack === "boolean" ? body.hasPack : undefined,
+                packSource: body.packSource ?? null,
+                recordingBatch: body.recordingBatch ?? null,
+                liveDaemon: body.liveDaemon ?? { online: false },
+                liveRuntime: body.liveRuntime ?? {},
+                effectiveRuntime: body.effectiveRuntime ?? null
             });
             setError(null);
         } catch (e: any) {
@@ -340,6 +354,18 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
         || identityStatus?.hasPack
         || identityStatus?.state === "done"
     );
+    const packSource: PackSource | null =
+        packInfo?.packSource
+        ?? state?.packSource
+        ?? identityStatus?.packSource
+        ?? lookup?.packSource
+        ?? (hasPack ? "legacy" : null);
+    const recordingBatch: string | null =
+        packInfo?.recordingBatch
+        ?? state?.recordingBatch
+        ?? identityStatus?.recordingBatch
+        ?? lookup?.recordingBatch
+        ?? null;
 
     // 解析与站点一致的画布分辨率（如 "1280x720"），缺省 1280×720
     const [canvasW, canvasH] = (() => {
@@ -352,16 +378,7 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
         return [MAX_W, MAX_H] as const;
     })();
 
-    // 切换环境或切离图片模式时清掉本地临时上传图
-    useEffect(() => {
-        setLocalImage(null);
-    }, [profile]);
-
-    useEffect(() => {
-        if (mode !== "image") setLocalImage(null);
-    }, [mode]);
-
-    // ---- 已存图片的缩略图 ----
+    // ---- 已存图片的缩略图（兼容旧 image 模式） ----
     useEffect(() => {
         if (mode !== "image") {
             setPreviewUrl(null);
@@ -391,13 +408,13 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
     }, [mode, profile, saved]);
 
     // ---- 实时预览 ----
-    // 帧源/动作素材模式下自动开启实时预览；关闭摄像头时自动停止预览
+    // 录播素材包/兼容帧源模式下自动开启实时预览；关闭摄像头时自动停止预览
     useEffect(() => {
         if (mode === "frames" || (mode === "pack" && hasPack)) setLive(true);
-        else if (mode === "off" && !localImage) setLive(false);
-    }, [mode, localImage, hasPack]);
+        else if (mode === "off") setLive(false);
+    }, [mode, hasPack]);
 
-    const previewSource = localImage || previewUrl;
+    const previewSource = previewUrl;
 
     // ---- 手势 ----
     async function fireGesture(action: string) {
@@ -534,24 +551,12 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
             };
 
             void pullLoop();
-        } else if (mode === "image" || localImage) {
+        } else if (mode === "image") {
             void (async () => {
                 const controller = new AbortController();
                 activeController = controller;
                 const reqTimeout = window.setTimeout(() => controller.abort(), 5000);
                 try {
-                    if (localImage) {
-                        const img = new Image();
-                        await new Promise<void>((resolve, reject) => {
-                            img.onload = () => resolve();
-                            img.onerror = () => reject(new Error("本地图片解码失败"));
-                            img.src = localImage;
-                        });
-                        if (disposed) return;
-                        paintCover(img);
-                        setPreviewError(null);
-                        return;
-                    }
                     const res = await fetch(
                         `/api/camera/source?preview=1&profile=${encodeURIComponent(profile)}`,
                         { cache: "no-store", signal: controller.signal }
@@ -589,7 +594,7 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
             if (watchdogTimer !== null) window.clearInterval(watchdogTimer);
             if (activeController) activeController.abort();
         };
-    }, [live, profile, mode, lookup?.url, lookup?.fps, lookup?.imageBytes, localImage, saved, canvasW, canvasH]);
+    }, [live, profile, mode, lookup?.url, lookup?.fps, lookup?.imageBytes, saved, canvasW, canvasH]);
 
 
 
@@ -655,34 +660,68 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
             return;
         }
         setGuideActive(false);
-        if (target === "image") {
-            const res = await post(
-                { profile, source: { mode: "image", fps: 30 } },
-                "已切换到图片模式，重启环境后生效"
-            );
-            if (res?.code === "ENOIMAGE") {
-                fileRef.current?.click();
-            }
-            return;
-        }
-        if (target === "frames") {
-            await post(
-                { profile, source: { mode: "frames", url: framesUrl || lookup?.url || LIVE_FEED_URL, fps: 30 } },
-                "已切换到帧源模式，重启环境后生效"
-            );
-            return;
-        }
         if (target === "pack") {
             const res = await post(
-                { profile, source: { mode: "pack", url: lookup?.url || LIVE_FEED_URL, fps: 30 } },
+                {
+                    profile,
+                    profileId,
+                    source: {
+                        mode: "pack",
+                        url: lookup?.url || LIVE_FEED_URL,
+                        packSource: packSource || "diffusion",
+                        fps: 30
+                    }
+                },
                 hasPack
-                    ? "已切换到动作素材模式，重启环境后生效"
-                    : "已切换到动作素材模式（尚无素材，请点击下方「用这张图生成视频素材」），重启环境后生效"
+                    ? "已切换到录播素材包模式（pack · 8 动作），请重启环境生效"
+                    : "已切换到录播素材包模式（pack · 尚无素材），请上传人像/证件生成 diffusion 素材包"
             );
             if (res?.ok !== false) {
                 void loadIdentityStatus();
             }
+            return;
         }
+        if (target === "live") {
+            const captureMode = lookup?.liveCapture === "browser" ? "browser" : "daemon";
+            await post(
+                {
+                    profile,
+                    profileId,
+                    source: {
+                        mode: "live",
+                        liveCapture: captureMode,
+                        liveUrl: lookup?.liveUrl || "http://127.0.0.1:18765/stream.bin",
+                        width: 1280,
+                        height: 720,
+                        fps: 30
+                    }
+                },
+                captureMode === "browser"
+                    ? "已切换到实时换脸模式（live · 浏览器侧采集），请重启环境生效"
+                    : "已切换到实时换脸模式（live · 跟随真人，无需动作按钮），请重启环境生效"
+            );
+        }
+    }
+
+    async function switchLiveCapture(nextCapture: "daemon" | "browser") {
+        if (readOnly || busy) return;
+        await post(
+            {
+                profile,
+                profileId,
+                source: {
+                    mode: "live",
+                    liveCapture: nextCapture,
+                    liveUrl: lookup?.liveUrl || "http://127.0.0.1:18765/stream.bin",
+                    width: 1280,
+                    height: 720,
+                    fps: 30
+                }
+            },
+            nextCapture === "browser"
+                ? "已切换到 B 计划（浏览器侧采集 → localhost 换脸，免 Python 权限），请重启环境生效"
+                : "已切换到本机 daemon 直采模式，请重启环境生效"
+        );
     }
 
     async function submitIdentityFile(file: File, kind: IdentityKind) {
@@ -733,8 +772,8 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
         setError(null);
         setSaved(null);
         try {
-            let dataUrl = localImage;
-            if (!dataUrl && previewUrl) {
+            let dataUrl: string | null = null;
+            if (previewUrl) {
                 const r = await fetch(`/api/camera/source?preview=1&profile=${encodeURIComponent(profile)}`, { cache: "no-store" });
                 if (r.ok) {
                     const blob = await r.blob();
@@ -761,7 +800,7 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                 throw new Error(body?.message || `HTTP ${res.status}`);
             }
             setIdentityStatus(body);
-            setSaved("已用当前图片开始生成视频素材…");
+            setSaved("已用当前图片开始 diffusion 录播重绘…");
         } catch (e: any) {
             setError(e?.message || "提交素材生成失败");
         } finally {
@@ -769,62 +808,82 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
         }
     }
 
-    async function onPick(event: React.ChangeEvent<HTMLInputElement>) {
-        const file = event.target.files?.[0];
-        event.target.value = "";
-        if (!file) return;
-        try {
-            const shot = await shrinkToDataUrl(file);
-            setLocalImage(shot.dataUrl);
-            setLive(true); // 选完立刻能看效果
-            await post(
-                {
-                    profile,
-                    source: { mode: "image", image: shot.dataUrl, fps: 30, width: shot.width, height: shot.height }
-                },
-                "图片已接入，重启该环境后生效"
-            );
-        } catch (e: any) {
-            setError(e?.message || "图片处理失败");
-        }
-    }
-
     const activeSegment: SegmentKey | null = guideActive
         ? "guide"
-        : mode === "image" || mode === "frames" || mode === "pack"
+        : mode === "pack" || mode === "live"
           ? mode
           : null;
+    const liveDaemon = state?.liveDaemon;
+    const runtimeInfo: LiveRuntimeInfo | null =
+        state?.effectiveRuntime
+        ?? (profileId ? state?.liveRuntime?.[profileId] : undefined)
+        ?? state?.liveRuntime?.[profile]
+        ?? null;
+    // 面板优先展示当前实际生效的模式（runtimeInfo.mode），而非仅配置里的模式
+    const effectiveMode: "off" | "image" | "frames" | "pack" | "live" | "live-fallback" =
+        mode === "live"
+            ? (runtimeInfo?.mode === "live-fallback"
+                ? "live-fallback"
+                : runtimeInfo?.mode === "live"
+                  ? "live"
+                  : liveDaemon?.online
+                    ? "live"
+                    : "live-fallback")
+            : mode === "pack" && runtimeInfo?.mode === "live-fallback" && runtimeInfo?.liveFallbackReason
+              ? "live-fallback"
+              : mode;
+    const liveFallbackReason =
+        effectiveMode === "live-fallback"
+            ? (runtimeInfo?.liveFallbackReason
+                || (!liveDaemon?.online ? "本机换脸服务未连接（127.0.0.1:18765），已自动回退到预生成帧（pack）" : "超过 3s 未收到新换脸帧，已自动回退到预生成帧（pack）"))
+            : null;
     const badgeText = guideActive
         ? "引导拍摄"
-        : mode === "image"
-          ? "图片已接入"
-          : mode === "frames"
-            ? "帧源已接入"
-            : mode === "pack"
-              ? "素材已接入"
-              : "未接入";
+        : effectiveMode === "live-fallback"
+          ? "实际生效：录播素材包（live 已回退）"
+          : effectiveMode === "live"
+            ? `实际生效：实时换脸 (live${lookup?.liveCapture === "browser" ? " · 浏览器采集" : ""})`
+            : mode === "image"
+              ? "兼容模式：历史图片（建议切到 live 或 pack）"
+              : mode === "frames"
+                ? "兼容模式：历史帧源（建议切到 live 或 pack）"
+                : mode === "pack"
+                  ? `实际生效：录播素材包 (pack${packSource ? ` · ${packSource}` : ""})`
+                  : "未接入";
     const badgeColor = guideActive
         ? "#f59e0b"
-        : mode === "off"
-          ? "var(--text-faint)"
-          : "rgb(90, 200, 150)";
+        : effectiveMode === "live-fallback"
+          ? "#f59e0b"
+          : effectiveMode === "live"
+            ? "#22c55e"
+            : mode === "off"
+              ? "var(--text-faint)"
+              : "rgb(90, 200, 150)";
     const statusText =
         mode === "off"
             ? "未接入（站点会看到本机真实摄像头）"
-            : mode === "image"
-              ? `图片 ${lookup?.size ?? ""} · ${lookup?.fps ?? 30}fps · ${Math.round((lookup?.imageBytes ?? 0) / 1024)} KB`
-              : mode === "pack"
-                ? (hasPack ? `动作素材 · 8 动作帧包（${lookup?.size ?? "960x720"}）` : "动作素材 · 尚无素材")
-                : `帧源 ${lookup?.url ?? ""}`;
+            : effectiveMode === "live-fallback"
+              ? `配置为 live，但当前实际生效 pack（录播素材包）· 回退原因：${liveFallbackReason}`
+              : effectiveMode === "live"
+                ? (liveDaemon?.online
+                    ? `实时换脸（inswapper · 跟随真人）· 本机流在线 ${liveDaemon.measuredFps ?? "--"} fps / p95 ${liveDaemon.e2eP95Ms ?? "--"}ms · 切换后需重启环境生效`
+                    : "实时换脸（inswapper · 跟随真人）· 切换后需重启环境生效")
+                : mode === "image"
+                  ? `历史兼容图片 ${lookup?.size ?? ""} · ${lookup?.fps ?? 30}fps`
+                  : mode === "pack"
+                    ? (hasPack
+                        ? `录播素材包（8 动作 · ${packSource === "diffusion" ? "diffusion 重绘" : "legacy 历史包"}${recordingBatch ? ` · 批次 ${recordingBatch}` : ""} · ${lookup?.size ?? "1280x720"}）· 切换后需重启环境生效`
+                        : "录播素材包 · 尚无素材（请上传人像/证件触发 diffusion 重绘）")
+                    : `历史兼容帧源 ${lookup?.url ?? ""}`;
     const canPreview = Boolean(previewSource) || ((mode === "frames" || (mode === "pack" && hasPack)) && Boolean(lookup?.url || LIVE_FEED_URL));
-    const gestureDisabled = mode === "pack" && !hasPack;
+    const gestureDisabled = effectiveMode === "live" || ((mode === "pack" || effectiveMode === "live-fallback") && !hasPack);
 
     return (
         <div className="field" style={{ alignItems: "start" }}>
             <label style={guideStyle}>摄像头</label>
 
             <div style={{ minWidth: 0 }}>
-                {/* 顶部四模式分段切换控件 */}
+                {/* 顶部双路线分段切换控件（实时换脸 / 录播素材包 + 拍摄引导） */}
                 {!readOnly && (
                     <div
                         role="group"
@@ -842,9 +901,8 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                         }}
                     >
                         {([
-                            ["image", "图片模式"],
-                            ["frames", "帧源模式"],
-                            ["pack", "动作素材"],
+                            ["live", "实时换脸 (live)"],
+                            ["pack", "录播素材包 (pack)"],
                             ["guide", "拍摄引导"]
                         ] as const).map(([segKey, label]) => {
                             const selected = activeSegment === segKey;
@@ -898,6 +956,26 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                         {!guideActive && lookup && !own ? "（继承默认）" : ""}
                     </span>
                     <span style={{ fontSize: 12, color: "var(--text-faint)" }}>{statusText}</span>
+                    {packSource && (
+                        <span
+                            data-testid="camera-pack-source-badge"
+                            style={{
+                                display: "inline-flex",
+                                alignItems: "center",
+                                gap: 4,
+                                fontSize: 11.5,
+                                padding: "2px 8px",
+                                borderRadius: 999,
+                                background: packSource === "diffusion" ? "rgba(59, 130, 246, 0.16)" : "rgba(245, 158, 11, 0.16)",
+                                border: packSource === "diffusion" ? "1px solid rgba(59, 130, 246, 0.45)" : "1px solid rgba(245, 158, 11, 0.45)",
+                                color: packSource === "diffusion" ? "#93c5fd" : "#fcd34d",
+                                fontWeight: 600
+                            }}
+                        >
+                            packSource: {packSource}
+                            {recordingBatch ? ` (${recordingBatch})` : ""}
+                        </span>
+                    )}
                     {selfcheck && selfcheck.ok === false && (
                         <span
                             data-testid="camera-selfcheck-error"
@@ -918,6 +996,41 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                         </span>
                     )}
                 </div>
+                {liveFallbackReason && (
+                    <div
+                        data-testid="camera-live-fallback-banner"
+                        role="status"
+                        style={{
+                            marginTop: 8,
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "rgba(245, 158, 11, 0.12)",
+                            border: "1px solid rgba(245, 158, 11, 0.45)",
+                            color: "#fcd34d",
+                            fontSize: 12,
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            flexWrap: "wrap"
+                        }}
+                    >
+                        <span>
+                            ⚠ 实时换脸已自动回退到预生成帧（pack）· 原因：{liveFallbackReason}
+                        </span>
+                        {!readOnly && (
+                            <button
+                                type="button"
+                                className="ghost"
+                                disabled={busy}
+                                style={{ padding: "3px 8px", fontSize: 11.5 }}
+                                onClick={() => void switchLiveCapture("browser")}
+                            >
+                                改用浏览器侧采集 (B计划 · 免Python权限)
+                            </button>
+                        )}
+                    </div>
+                )}
                 {selfcheckToast && (
                     <div
                         role="alert"
@@ -992,37 +1105,73 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                             </span>
                         )}
 
-                        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 4, marginTop: 6, width: 176 }}>
-                            {([
-                                ["left", "◀ 左"],
-                                ["right", "右 ▶"],
-                                ["up", "▲ 上"],
-                                ["down", "▼ 下"],
-                                ["shake", "摇头"],
-                                ["nod", "点头"],
-                                ["turn", "转头"],
-                                ["mouth", "张嘴"],
-                                ["blink", "眨眼"]
-                            ] as const).map(([action, label]) => (
-                                <button
-                                    key={action}
-                                    type="button"
-                                    className="ghost"
-                                    disabled={gestureDisabled}
-                                    style={{
-                                        padding: "4px 2px",
-                                        fontSize: 11,
-                                        lineHeight: 1.2,
-                                        opacity: gestureDisabled ? 0.45 : 1,
-                                        cursor: gestureDisabled ? "not-allowed" : "pointer"
-                                    }}
-                                    onClick={() => void fireGesture(action)}
-                                    title={gestureDisabled ? "尚无素材，请先生成视频素材" : "同时作用于预览和已运行环境"}
-                                >
-                                    {label}
-                                </button>
-                            ))}
-                        </div>
+                        {effectiveMode === "live" ? (
+                            <div
+                                data-testid="camera-live-mode-note"
+                                style={{
+                                    marginTop: 6,
+                                    width: 176,
+                                    padding: "6px 8px",
+                                    borderRadius: 6,
+                                    border: "1px solid rgba(34, 197, 94, 0.35)",
+                                    background: "rgba(34, 197, 94, 0.08)",
+                                    fontSize: 11,
+                                    lineHeight: 1.4,
+                                    color: "var(--text-dim)"
+                                }}
+                            >
+                                实时换脸（跟随真人动作，无需动作按钮）；切换路线后需重启环境生效。
+                                {!readOnly && (
+                                    <div style={{ marginTop: 6 }}>
+                                        <button
+                                            type="button"
+                                            className="ghost"
+                                            disabled={busy}
+                                            style={{ padding: "3px 6px", fontSize: 10.5, width: "100%" }}
+                                            onClick={() =>
+                                                void switchLiveCapture(lookup?.liveCapture === "browser" ? "daemon" : "browser")
+                                            }
+                                        >
+                                            {lookup?.liveCapture === "browser"
+                                                ? "采集：浏览器侧 (B计划) ⇄ 切回直采"
+                                                : "采集：本机直采 ⇄ 切浏览器侧 (免TCC)"}
+                                        </button>
+                                    </div>
+                                )}
+                            </div>
+                        ) : (
+                            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 4, marginTop: 6, width: 176 }}>
+                                {([
+                                    ["left", "◀ 左"],
+                                    ["right", "右 ▶"],
+                                    ["up", "▲ 上"],
+                                    ["down", "▼ 下"],
+                                    ["shake", "摇头"],
+                                    ["nod", "点头"],
+                                    ["turn", "转头"],
+                                    ["mouth", "张嘴"],
+                                    ["blink", "眨眼"]
+                                ] as const).map(([action, label]) => (
+                                    <button
+                                        key={action}
+                                        type="button"
+                                        className="ghost"
+                                        disabled={gestureDisabled}
+                                        style={{
+                                            padding: "4px 2px",
+                                            fontSize: 11,
+                                            lineHeight: 1.2,
+                                            opacity: gestureDisabled ? 0.45 : 1,
+                                            cursor: gestureDisabled ? "not-allowed" : "pointer"
+                                        }}
+                                        onClick={() => void fireGesture(action)}
+                                        title={gestureDisabled ? "尚无素材，请先生成视频素材" : "同时作用于预览和已运行环境"}
+                                    >
+                                        {label}
+                                    </button>
+                                ))}
+                            </div>
+                        )}
                         {gestureNote && (
                             <span style={{ fontSize: 10.5, color: "var(--text-faint)", marginTop: 2 }}>
                                 {gestureNote}
@@ -1225,36 +1374,6 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                                     </span>
                                 </div>
                                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                                    <input
-                                        ref={fileRef}
-                                        type="file"
-                                        accept="image/png,image/jpeg,image/webp"
-                                        style={{ display: "none" }}
-                                        onChange={onPick}
-                                    />
-                                    <button
-                                        type="button"
-                                        style={btnStyle}
-                                        disabled={busy}
-                                        onClick={() => fileRef.current?.click()}
-                                    >
-                                        {busy ? "处理中…" : "选择图片并应用"}
-                                    </button>
-                                    <button
-                                        type="button"
-                                        className="ghost"
-                                        style={btnStyle}
-                                        disabled={busy || mode === "frames"}
-                                        title="切到 GB10 的实时帧流，动作按钮会播放 3D 几何片段"
-                                        onClick={() =>
-                                            void post(
-                                                { profile, source: { mode: "frames", url: LIVE_FEED_URL, fps: 30 } },
-                                                "已切到实时帧源，重启该环境后摄像头就是 3D 帧流"
-                                            )
-                                        }
-                                    >
-                                        切到实时帧源
-                                    </button>
                                     {mode !== "off" && (
                                         <button
                                             type="button"
@@ -1263,37 +1382,13 @@ export function CameraSource({ profile, profileId, readOnly = false }: Props) {
                                             disabled={busy}
                                             onClick={() => void post({ profile, off: true }, "已关闭摄像头接入")}
                                         >
-                                            关闭
+                                            关闭摄像头接入
                                         </button>
                                     )}
                                 </div>
 
-                                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginTop: 8 }}>
-                                    <input
-                                        type="text"
-                                        placeholder="http://192.168.3.11:8089/frame.jpg"
-                                        value={framesUrl}
-                                        onChange={(e) => setFramesUrl(e.target.value)}
-                                        style={inputStyle}
-                                    />
-                                    <button
-                                        type="button"
-                                        style={btnStyle}
-                                        disabled={busy || !/^https?:\/\//.test(framesUrl)}
-                                        onClick={() =>
-                                            void post(
-                                                { profile, source: { mode: "frames", url: framesUrl, fps: 30 } },
-                                                "帧源已接入，重启该环境后生效"
-                                            )
-                                        }
-                                    >
-                                        使用帧源
-                                    </button>
-                                </div>
-
                                 <p className="hint" style={{ marginTop: 8 }}>
-                                    只覆盖 getUserMedia，设备枚举仍由 Camoufox 原生伪造，一致性审计不受影响。图片自动缩到
-                                    1280×720 内并以 JPEG 内联；改完需重启该环境。
+                                    两条主路线：① 实时换脸（inswapper，跟随真人 28fps+，离线自动回退 pack）；② 录播素材包（真实录播动作 + diffusion 重绘 272 帧 pack）。只覆盖 getUserMedia，设备枚举由 Camoufox 原生伪造。
                                 </p>
                             </>
                         )}

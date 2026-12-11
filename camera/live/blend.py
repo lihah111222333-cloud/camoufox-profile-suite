@@ -32,6 +32,7 @@ def _build_base_mask_128() -> np.ndarray:
 
 
 _BASE_MASK_128 = _build_base_mask_128()
+_CORE_MASK_128_U8 = (_BASE_MASK_128 > 0.55).astype(np.uint8)
 _CORNERS_128 = np.array(
     [[0.0, 0.0, 1.0], [128.0, 0.0, 1.0], [128.0, 128.0, 1.0], [0.0, 128.0, 1.0]],
     dtype=np.float32,
@@ -51,18 +52,16 @@ def blend_swapped_face(
 ) -> np.ndarray:
     """Paste 128x128 swapped face back onto frame_bgr strictly inside the warped ROI.
 
-    Preserves 100% of original background pixels, lighting, motion blur, and camera noise.
-    Inside the face mask:
-      1. Matches per-channel mean & clamped std to the real face lighting.
-      2. Transfers high-frequency residual from the real camera ROI so sensor grain
-         and real motion blur remain present (keeping radial FFT spectral slope beta
-         close to the real camera).
+    Optimized for minimal memory traffic under browser CPU contention:
+      1. Color/lighting transfer runs on the 128x128 face BEFORE inverse affine warp
+         (16k pixels vs ~250k ROI pixels).
+      2. High-frequency residual from real camera ROI uses uint8 NEON GaussianBlur and
+         in-place float32 accumulation to avoid multi-pass full-ROI temporaries.
     """
     out = frame_bgr if in_place else frame_bgr.copy()
     H, W = out.shape[:2]
 
     IM = cv2.invertAffineTransform(M.astype(np.float32))
-    # Map 128x128 corners into frame coordinates to crop a tight ROI
     pts = _CORNERS_128 @ IM.T
     pad = 4
     x0 = max(0, int(np.floor(pts[:, 0].min())) - pad)
@@ -74,24 +73,12 @@ def blend_swapped_face(
     if rw < 8 or rh < 8:
         return out
 
-    # Shift inverse affine matrix into ROI-local coordinates
     IM_roi = IM.copy()
     IM_roi[0, 2] -= float(x0)
     IM_roi[1, 2] -= float(y0)
 
-    # Optional mild unsharp on 128x128 swapped face before warp to counteract 128->ROI upscaling softness
-    src_face = swapped_128
-    if unsharp_amount > 0.0:
-        blur_s = cv2.GaussianBlur(src_face, (0, 0), 1.0)
-        src_face = cv2.addWeighted(src_face, 1.0 + unsharp_amount, blur_s, -unsharp_amount, 0.0)
+    orig_roi = out[y0:y1, x0:x1]
 
-    warped_face = cv2.warpAffine(
-        src_face,
-        IM_roi,
-        (rw, rh),
-        flags=cv2.INTER_LINEAR,
-        borderMode=cv2.BORDER_REFLECT_101,
-    )
     warped_mask = cv2.warpAffine(
         _BASE_MASK_128,
         IM_roi,
@@ -101,30 +88,44 @@ def blend_swapped_face(
         borderValue=0.0,
     )
 
-    orig_roi = out[y0:y1, x0:x1]
-    orig_f = orig_roi.astype(np.float32)
-    swap_f = warped_face.astype(np.float32)
+    src_face = swapped_128
+    if unsharp_amount > 0.0:
+        blur_s = cv2.GaussianBlur(src_face, (0, 0), 1.0)
+        src_face = cv2.addWeighted(src_face, 1.0 + unsharp_amount, blur_s, -unsharp_amount, 0.0)
 
     if color_match:
-        # cv2.meanStdDev with uint8 mask is ~90x faster than float32 boolean fancy indexing
+        # Match skin lighting on 128x128 BEFORE warpAffine (~16x fewer pixels than full ROI)
         core_u8 = (warped_mask > 0.55).astype(np.uint8)
         if cv2.countNonZero(core_u8) >= 32:
             o_m, o_s = cv2.meanStdDev(orig_roi, mask=core_u8)
-            s_m, s_s = cv2.meanStdDev(warped_face, mask=core_u8)
+            s_m, s_s = cv2.meanStdDev(src_face, mask=_CORE_MASK_128_U8)
             o_mean = o_m.reshape(1, 1, 3).astype(np.float32)
             s_mean = s_m.reshape(1, 1, 3).astype(np.float32)
             o_std = o_s.reshape(1, 1, 3).astype(np.float32) + 1e-4
             s_std = s_s.reshape(1, 1, 3).astype(np.float32) + 1e-4
             scale = np.clip(o_std / s_std, 0.65, 1.45)
-            swap_f = (swap_f - s_mean) * scale + o_mean
+            matched_128 = (src_face.astype(np.float32) - s_mean) * scale + o_mean
+            src_face = np.clip(matched_128, 0.0, 255.0).astype(np.uint8)
 
+    warped_face = cv2.warpAffine(
+        src_face,
+        IM_roi,
+        (rw, rh),
+        flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_REFLECT_101,
+    )
+
+    # Pure C++ NEON path (releases Python GIL; ~6x faster than numpy float32 temporaries):
+    # hf_shifted = clamp(hf_weight * (orig - low) + 128, 0, 255) -> fits losslessly in uint8
+    # wf_hf      = clamp(warped_face + (hf_shifted - 128), 0, 255)
+    # comp       = blendLinear(wf_hf, orig_roi, warped_mask, 1 - warped_mask)
     if hf_weight > 0.0:
-        # uint8 GaussianBlur is ~2.7x faster than float32 on arm64 NEON
-        low_orig = cv2.GaussianBlur(orig_roi, (0, 0), hf_sigma).astype(np.float32)
-        hf_orig = orig_f - low_orig
-        swap_f = swap_f + (hf_weight * hf_orig)
+        low_orig = cv2.GaussianBlur(orig_roi, (0, 0), hf_sigma)
+        hf_shifted = cv2.addWeighted(orig_roi, float(hf_weight), low_orig, -float(hf_weight), 128.0)
+        wf_hf = cv2.addWeighted(warped_face, 1.0, hf_shifted, 1.0, -128.0)
+    else:
+        wf_hf = warped_face
 
-    alpha = warped_mask[:, :, None]
-    comp = swap_f * alpha + orig_f * (1.0 - alpha)
-    out[y0:y1, x0:x1] = np.clip(comp, 0.0, 255.0).astype(np.uint8)
+    inv_mask = cv2.subtract(1.0, warped_mask)
+    out[y0:y1, x0:x1] = cv2.blendLinear(wf_hf, orig_roi, warped_mask, inv_mask)
     return out

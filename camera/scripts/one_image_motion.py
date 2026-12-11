@@ -3,7 +3,7 @@
 
 定位：档位 1。不生成表情、不换头，只把单图做成 2D 微动视频。
 够用于「站点只要求摄像头能出画面 / 能拍照 / 能识别出人脸」的场景；
-要过眨眼、口语、动作指令类活体，走 render_driving.sh + LivePortrait（档位 2）。
+要过眨眼、口语、动作指令类活体，走 camera/live/diffusion_swap.py --mode full-pack（录播素材包）或 camera/live/daemon.py（实时换脸）。
 
 用法:
   python one_image_motion.py --img SOURCE_FACE.jpg --out still.npy --sec 20 --fps 30

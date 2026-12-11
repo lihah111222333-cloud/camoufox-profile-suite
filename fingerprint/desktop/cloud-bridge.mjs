@@ -109,11 +109,92 @@ export function buildKnockPacket({ step, port, secret, timestampMs = Date.now(),
     return Buffer.from(`v1:${step}:${timestampMs}:${nonce}:${hmac}`, 'utf8');
 }
 
-export async function sendCloudKnockSequence({ host, ports, secret, delayMs = 120 }) {
-    if (!host || !secret || !Array.isArray(ports) || ports.length !== 3) {
-        throw new Error('敲门配置不完整：需要 host、3 个有序端口与 secret（或粘贴完整 Knock Token）。');
-    }
-    const startedAt = Date.now();
+function sendTcpKnockPacket(host, port, packetBuf, timeoutMs = 3500) {
+    return new Promise((resolve, reject) => {
+        const ipVersion = net.isIP(host);
+        const connOpts = { host, port };
+        if (ipVersion === 4 || ipVersion === 6) {
+            connOpts.family = ipVersion;
+        }
+        const sock = net.createConnection(connOpts);
+        sock.setNoDelay(true);
+        let connected = false;
+        let written = false;
+        let settled = false;
+        let lastErr = null;
+
+        const finishOk = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { sock.destroy(); } catch {}
+            resolve();
+        };
+
+        const finishErr = (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            try { sock.destroy(); } catch {}
+            reject(err);
+        };
+
+        const timer = setTimeout(() => {
+            // If payload was already written over a slow TUN/proxy that didn't relay FIN promptly,
+            // don't abort prematurely on step delivery unless it never even connected/wrote.
+            if (connected && written) {
+                finishOk();
+                return;
+            }
+            finishErr(new Error(`TCP knock timeout (${host}:${port})`));
+        }, timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+
+        sock.once('connect', () => {
+            connected = true;
+            const payload = Buffer.concat([
+                Buffer.isBuffer(packetBuf) ? packetBuf : Buffer.from(String(packetBuf), 'utf8'),
+                Buffer.from('\n', 'utf8')
+            ]);
+            sock.write(payload, (writeErr) => {
+                if (writeErr) {
+                    lastErr = writeErr;
+                    finishErr(writeErr);
+                    return;
+                }
+                written = true;
+                // Keep write side open and wait for knockd's zero-byte FIN after reading '\n':
+                // calling sock.end() immediately causes TUN proxies (fake-SYN) to tear down before dialing upstream.
+            });
+        });
+
+        sock.on('end', () => {
+            if (connected && written) {
+                finishOk();
+            }
+        });
+
+        sock.on('error', (err) => {
+            // Immediate RST after payload delivery is expected from stealth knockd
+            if (connected && written) {
+                finishOk();
+                return;
+            }
+            lastErr = err;
+            finishErr(err);
+        });
+
+        sock.on('close', () => {
+            if (connected && written) {
+                finishOk();
+            } else if (!settled) {
+                finishErr(lastErr || new Error(`TCP knock closed before delivery (${host}:${port})`));
+            }
+        });
+    });
+}
+
+async function sendUdpKnockSequenceInternal({ host, ports, secret, delayMs }) {
     const family = net.isIP(host) === 6 ? 'udp6' : 'udp4';
     const sock = dgram.createSocket(family);
     try {
@@ -130,10 +211,63 @@ export async function sendCloudKnockSequence({ host, ports, secret, delayMs = 12
     } finally {
         try { sock.close(); } catch {}
     }
+}
+
+export async function sendCloudKnockSequence({
+    host,
+    ports,
+    secret,
+    delayMs = 120,
+    protocol = 'auto',
+    tcpTimeoutMs = 3500
+}) {
+    if (!host || !secret || !Array.isArray(ports) || ports.length !== 3) {
+        throw new Error('敲门配置不完整：需要 host、3 个有序端口与 secret（或粘贴完整 Knock Token）。');
+    }
+    const startedAt = Date.now();
+    const mode = String(protocol || 'auto').trim().toLowerCase();
+
+    if (mode === 'tcp' || mode === 'auto') {
+        const tcpSpacingMs = Math.min(Math.max(0, Number(delayMs) || 0), 60);
+        try {
+            for (let i = 0; i < ports.length; i++) {
+                const port = Number(ports[i]);
+                const packet = buildKnockPacket({ step: i + 1, port, secret });
+                await sendTcpKnockPacket(host, port, packet, tcpTimeoutMs);
+                if (i < ports.length - 1 && tcpSpacingMs > 0) {
+                    await new Promise((r) => setTimeout(r, tcpSpacingMs));
+                }
+            }
+            return {
+                ok: true,
+                host,
+                ports,
+                protocol: 'tcp',
+                elapsedMs: Date.now() - startedAt
+            };
+        } catch (tcpErr) {
+            if (mode === 'tcp') {
+                throw tcpErr;
+            }
+            // Fallback to UDP for legacy UDP-only servers/tests
+            await sendUdpKnockSequenceInternal({ host, ports, secret, delayMs });
+            return {
+                ok: true,
+                host,
+                ports,
+                protocol: 'udp',
+                tcpFallbackError: tcpErr?.message || String(tcpErr),
+                elapsedMs: Date.now() - startedAt
+            };
+        }
+    }
+
+    await sendUdpKnockSequenceInternal({ host, ports, secret, delayMs });
     return {
         ok: true,
         host,
         ports,
+        protocol: 'udp',
         elapsedMs: Date.now() - startedAt
     };
 }

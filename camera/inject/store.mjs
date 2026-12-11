@@ -3,8 +3,8 @@
  *
  * 数据结构：
  *   { "profiles": { "<环境名>": <source> }, "default": <source> | null }
- * <source> = { mode: 'image' | 'frames', image?: dataURL, url?: string,
- *              fps?, width?, height?, label?, deviceId?, noise? }
+ * 主推两条路线：mode = 'live'（实时换脸） | 'pack'（diffusion 录播素材包）
+ * 兼容旧 sources.json 中的 'image' | 'frames' 读取与保留。
  */
 import { readFileSync, writeFileSync, existsSync, renameSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -22,7 +22,9 @@ const DEFAULTS = {
     noise: 2.0,
     liveUrl: 'http://127.0.0.1:18765/stream.bin'
 };
-const MODES = new Set(['image', 'frames', 'pack', 'live']);
+export const PRIMARY_MODES = new Set(['live', 'pack']);
+export const LEGACY_MODES = new Set(['image', 'frames']);
+const MODES = new Set(['live', 'pack', 'image', 'frames']);
 
 export function loadStore() {
     try {
@@ -36,7 +38,7 @@ export function loadStore() {
 function normalize(source, { requirePayload = true } = {}) {
     if (!source || typeof source !== 'object') throw Object.assign(new Error('source 必须是对象'), { code: 'EBADSOURCE' });
     const mode = String(source.mode || '').toLowerCase();
-    if (!MODES.has(mode)) throw Object.assign(new Error("mode 只能是 'image' / 'frames' / 'pack' / 'live'"), { code: 'EBADMODE' });
+    if (!MODES.has(mode)) throw Object.assign(new Error("mode 仅支持主路线 'live' / 'pack'（兼容 'image' / 'frames'）"), { code: 'EBADMODE' });
     const num = (v, f) => {
         const n = Number(v);
         return Number.isFinite(n) && n > 0 ? Math.round(n) : f;
@@ -82,6 +84,19 @@ function normalize(source, { requirePayload = true } = {}) {
         out.url = rawLive;
         if (typeof source.sourceFace === 'string' && source.sourceFace.trim()) {
             out.sourceFace = source.sourceFace.trim();
+        }
+    } else if (mode === 'pack') {
+        const url = String(source.url || '');
+        if (requirePayload && url && !/^https?:\/\/|^\/\//.test(url)) {
+            throw Object.assign(new Error('url 需要 http(s)://'), { code: 'EBADURL' });
+        }
+        if (url) out.url = url;
+        const rawPackSrc = String(source.packSource || '').trim().toLowerCase();
+        if (rawPackSrc === 'diffusion' || rawPackSrc === 'legacy') {
+            out.packSource = rawPackSrc;
+        }
+        if (typeof source.recordingBatch === 'string' && source.recordingBatch.trim()) {
+            out.recordingBatch = source.recordingBatch.trim();
         }
     } else {
         const url = String(source.url || '');
@@ -136,6 +151,9 @@ export function summarize(store = loadStore()) {
         swapUrl: cfg.swapUrl,
         liveCapture: cfg.liveCapture || 'daemon',
         sourceFace: cfg.sourceFace,
+        packSource: cfg.packSource || undefined,
+        recordingBatch: cfg.recordingBatch || undefined,
+        legacyMode: LEGACY_MODES.has(String(cfg.mode || '').toLowerCase()) || undefined,
         imageBytes: cfg.image ? Math.round((cfg.image.length * 3) / 4) : undefined,
         face: cfg.face || null
     } : null);

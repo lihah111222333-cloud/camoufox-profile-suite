@@ -955,6 +955,34 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
             execFileSync(process.execPath, ['--check', stagedAbs], { stdio: 'pipe' });
         }
 
+        // Preflight static relative-import completeness check (staged + existing suiteDir)
+        // so a patch missing a newly imported module (e.g. desktop/camera-fingerprint.mjs)
+        // is rejected cleanly before mutating the live app bundle.
+        const staticImportRe = /(?:^|\n)\s*import\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+        const missingImports = [];
+        for (const rel of expectedFiles) {
+            if (!rel.startsWith('desktop/') || !rel.endsWith('.mjs')) continue;
+            const stagedAbs = path.join(stageDir, rel);
+            if (!fs.existsSync(stagedAbs)) continue;
+            const srcText = fs.readFileSync(stagedAbs, 'utf8');
+            let m;
+            while ((m = staticImportRe.exec(srcText)) !== null) {
+                const spec = m[1];
+                const resolvedInStage = path.resolve(path.dirname(stagedAbs), spec);
+                const relFromStage = path.relative(stageDir, resolvedInStage).replace(/\\/g, '/');
+                if (!relFromStage.startsWith('desktop/') && !relFromStage.startsWith('src/') && !relFromStage.startsWith('shared/')) {
+                    continue;
+                }
+                const resolvedInLive = path.resolve(suiteDir, relFromStage);
+                if (!fs.existsSync(resolvedInStage) && !fs.existsSync(resolvedInLive)) {
+                    missingImports.push(`${rel} -> ${spec} (missing ${relFromStage})`);
+                }
+            }
+        }
+        if (missingImports.length > 0) {
+            throw new Error(`安全拒绝：补丁存在缺失的静态依赖模块（${missingImports.slice(0, 3).join('; ')}）`);
+        }
+
         // Apply files atomically into suiteDir with full backup & rollback on mid-apply fault,
         // never overwriting desktop/cloud-defaults.json or .env*
         const appliedRecords = [];

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""从证件照里定位人像并抠出、高质量放大，供 LivePortrait / prepare_identity.py 消费。
+"""从证件照里定位人像并抠出、高质量放大，供 diffusion pack 管线消费。
 
-人脸尺寸判定与 prepare_identity.py 保持一致：
+人脸尺寸判定：
   - <110px：默认拒绝并输出可执行中文原因（可通过 --allow-small 强制继续以便诊断）
   - 110–159px：继续处理并在 warnings 中给出风险提示
   - >=160px：正常处理
@@ -14,47 +14,57 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from pathlib import Path
 import sys
 
 import cv2
 import numpy as np
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 MIN_FACE_REJECT_PX = 110
 MIN_FACE_WARN_PX = 160
 
 
-def _detect_with_scrfd(img: np.ndarray, repo: str):
-    import importlib.util
+def _resolve_scrfd_model(models_dir: str | None = None) -> str | None:
+    candidates: list[str] = []
+    if models_dir:
+        expanded = os.path.expanduser(models_dir)
+        if os.path.isfile(expanded):
+            candidates.append(expanded)
+        else:
+            candidates.append(os.path.join(expanded, "det_10g.onnx"))
+    candidates.extend([
+        os.path.expanduser("~/faceswap/models/det_10g.onnx"),
+        os.path.expanduser("~/faceswap-diffusion/weights/det_10g.onnx"),
+        os.path.expanduser("~/faceswap-diffusion/weights/buffalo_l/det_10g.onnx"),
+        os.path.expanduser("~/facecam-build/detectors/weights/det_10g.onnx"),
+    ])
+    for cand in candidates:
+        if cand and os.path.isfile(cand):
+            return cand
+    return None
 
-    import onnxruntime
 
-    rf = os.path.join(repo, "src/utils/dependencies/insightface/model_zoo/retinaface.py")
-    model = os.path.join(repo, "pretrained_weights/insightface/models/buffalo_l/det_10g.onnx")
-    if not (os.path.isfile(rf) and os.path.isfile(model)):
+def _detect_with_scrfd(img: np.ndarray, models_dir: str | None = None):
+    model_path = _resolve_scrfd_model(models_dir)
+    if not model_path:
         return None, []
 
-    spec = importlib.util.spec_from_file_location("lp_retinaface", rf)
-    mod = importlib.util.module_from_spec(spec)
-    assert spec and spec.loader
-    spec.loader.exec_module(mod)
+    from camera.live.models import SCRFDDetector
 
-    sess = onnxruntime.InferenceSession(model, providers=["CPUExecutionProvider"])
-    det = mod.RetinaFace(model_file=model, session=sess)
+    def _run(thresh: float) -> list[dict]:
+        det = SCRFDDetector(model_path, provider="cpu", input_size=(640, 640), det_thresh=thresh)
+        face = det.detect_largest(img)
+        if face is None:
+            return []
+        x1, y1, x2, y2 = [int(round(float(v))) for v in face.bbox[:4]]
+        fw, fh = max(0, x2 - x1), max(0, y2 - y1)
+        return [{"bbox": [x1, y1, x2, y2], "w": fw, "h": fh, "score": float(face.score)}]
 
-    def _run(thresh: float | None = None):
-        if thresh is not None and hasattr(det, "det_thresh"):
-            det.det_thresh = thresh
-        boxes, _ = det.detect(img, input_size=(640, 640), max_num=0)
-        out = []
-        for b in boxes:
-            x1, y1, x2, y2, sc = [float(v) for v in b[:5]]
-            ix1, iy1, ix2, iy2 = int(round(x1)), int(round(y1)), int(round(x2)), int(round(y2))
-            fw, fh = max(0, ix2 - ix1), max(0, iy2 - iy1)
-            out.append({"bbox": [ix1, iy1, ix2, iy2], "w": fw, "h": fh, "score": sc})
-        out.sort(key=lambda f: f["w"] * f["h"], reverse=True)
-        return out
-
-    primary = _run()
+    primary = _run(0.5)
     weak = [] if primary else _run(0.2)
     return primary, weak
 
@@ -74,9 +84,9 @@ def _detect_with_haar(img: np.ndarray):
     return out
 
 
-def detect_portrait_faces(img: np.ndarray, repo: str):
+def detect_portrait_faces(img: np.ndarray, models_dir: str | None = None):
     try:
-        primary, weak = _detect_with_scrfd(img, repo)
+        primary, weak = _detect_with_scrfd(img, models_dir)
         if primary is not None:
             return primary, weak, "scrfd"
     except Exception:
@@ -132,7 +142,7 @@ def main() -> None:
     ap.add_argument("--image", required=True, help="输入证件照路径")
     ap.add_argument("--out", required=True, help="输出人像路径")
     ap.add_argument("--size", default="960x720", help="输出尺寸 WxH，默认 960x720")
-    ap.add_argument("--liveportrait", default=os.path.expanduser("~/facecam-build/LivePortrait"))
+    ap.add_argument("--models-dir", default=os.path.expanduser("~/faceswap/models"), help="含 det_10g.onnx 的模型目录")
     ap.add_argument("--allow-small", action="store_true", help="允许 <110px 人脸仍强行抠图放大（仅调试用）")
     args = ap.parse_args()
 
@@ -152,7 +162,7 @@ def main() -> None:
         print(json.dumps({"ok": False, "error": err_msg}, ensure_ascii=False))
         raise SystemExit(2)
 
-    faces, weak, backend = detect_portrait_faces(img, args.liveportrait)
+    faces, weak, backend = detect_portrait_faces(img, args.models_dir)
     if not faces:
         if weak:
             mw, mh = weak[0]["w"], weak[0]["h"]

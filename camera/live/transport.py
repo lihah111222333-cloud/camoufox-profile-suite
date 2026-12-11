@@ -11,7 +11,7 @@ import cv2
 import numpy as np
 
 try:
-    from turbojpeg import TJPF_BGR, TurboJPEG
+    from turbojpeg import TJFLAG_FASTDCT, TJFLAG_FASTUPSAMPLE, TJPF_BGR, TJSAMP_420, TurboJPEG
 
     _LIB_CANDIDATES = (
         "/opt/homebrew/lib/libturbojpeg.dylib",
@@ -23,6 +23,9 @@ try:
 except Exception:
     _TJ = None
     TJPF_BGR = None
+    TJSAMP_420 = None
+    TJFLAG_FASTDCT = 0
+    TJFLAG_FASTUPSAMPLE = 0
 
 
 class JpegEncoder:
@@ -34,7 +37,13 @@ class JpegEncoder:
 
     def encode(self, bgr: np.ndarray) -> bytes:
         if _TJ is not None:
-            return _TJ.encode(bgr, quality=self.quality, pixel_format=TJPF_BGR)
+            return _TJ.encode(
+                bgr,
+                quality=self.quality,
+                pixel_format=TJPF_BGR,
+                jpeg_subsample=TJSAMP_420,
+                flags=TJFLAG_FASTDCT,
+            )
         ok, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
         if not ok:
             raise RuntimeError("cv2.imencode failed")
@@ -45,7 +54,11 @@ class JpegEncoder:
             return None
         if _TJ is not None:
             try:
-                return _TJ.decode(payload, pixel_format=TJPF_BGR)
+                return _TJ.decode(
+                    payload,
+                    pixel_format=TJPF_BGR,
+                    flags=TJFLAG_FASTDCT | TJFLAG_FASTUPSAMPLE,
+                )
             except Exception:
                 pass
         arr = np.frombuffer(payload, dtype=np.uint8)

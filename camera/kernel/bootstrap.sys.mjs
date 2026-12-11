@@ -35,6 +35,8 @@ const liveState = {
   url: "",
   abortController: null,
   reconnectTimer: null,
+  healthTimer: null,
+  lastHealth: null,
   lastSeq: 0,
   lastFrame: null,
   framesForwarded: 0,
@@ -664,9 +666,67 @@ function stopLiveStream() {
     try { liveState.reconnectTimer.cancel(); } catch {}
     liveState.reconnectTimer = null;
   }
+  if (liveState.healthTimer) {
+    try { liveState.healthTimer.cancel(); } catch {}
+    liveState.healthTimer = null;
+  }
   if (liveState.abortController) {
     try { liveState.abortController.abort(); } catch {}
     liveState.abortController = null;
+  }
+}
+
+async function pollLiveHealthOnce(expectedGen, streamUrl) {
+  if (!liveState.running || liveState.gen !== expectedGen || typeof fetch !== "function") return;
+  const healthUrl = String(streamUrl || DEFAULT_CONFIG.liveUrl).replace(/\/stream\.bin(?:\?.*)?$/i, "/health");
+  try {
+    const resp = await fetch(healthUrl, { cache: "no-store" });
+    if (!resp.ok) return;
+    const h = await resp.json();
+    if (!liveState.running || liveState.gen !== expectedGen) return;
+    liveState.lastHealth = {
+      liveFps: Number(h?.measuredFps ?? 0),
+      liveE2eP50Ms: Number(h?.e2eP50Ms ?? 0),
+      liveE2eP95Ms: Number(h?.e2eP95Ms ?? 0),
+      faceDetectRate: typeof h?.faceDetectRate === "number" ? h.faceDetectRate : (h?.faceDetected ? 1 : 0),
+      faceDetectWindow: Number(h?.faceDetectWindow ?? 0),
+      seq: Number(h?.seq ?? 0),
+      stageMs: h?.stageMs || null,
+      bridgeConnected: h?.bridgeConnected ?? null,
+      updatedAt: Date.now(),
+    };
+    if (activeActors.size > 0) {
+      broadcast("CamInj:LiveHealth", liveState.lastHealth);
+    }
+  } catch {
+    // ignore transient health poll errors
+  }
+}
+
+function ensureLiveHealthPolling(expectedGen, streamUrl) {
+  if (liveState.healthTimer) {
+    try { liveState.healthTimer.cancel(); } catch {}
+    liveState.healthTimer = null;
+  }
+  void pollLiveHealthOnce(expectedGen, streamUrl);
+  try {
+    const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    liveState.healthTimer = timer;
+    timer.initWithCallback(
+      {
+        notify() {
+          if (!liveState.running || liveState.gen !== expectedGen) {
+            try { timer.cancel(); } catch {}
+            return;
+          }
+          void pollLiveHealthOnce(expectedGen, streamUrl);
+        },
+      },
+      1000,
+      Ci.nsITimer.TYPE_REPEATING_SLACK
+    );
+  } catch {
+    // ignore
   }
 }
 
@@ -824,6 +884,7 @@ function syncLiveStreamLifecycle() {
   liveState.running = true;
   liveState.url = targetUrl;
   const gen = liveState.gen;
+  ensureLiveHealthPolling(gen, targetUrl);
   runLiveStreamLoop(gen, targetUrl);
 }
 
@@ -969,6 +1030,7 @@ export class CamInjParent extends JSWindowActorParent {
         lastAction: state.lastActionPayload,
         liveConnected: liveState.connected,
         liveError: liveState.lastError,
+        liveHealth: liveState.lastHealth,
         liveFrame: state.config.mode === "live" && state.config.liveCapture !== "browser" ? liveState.lastFrame : null,
         layer: getStringPrefSafe("camoufox.kernel.layer", "JSWindowActor"),
         realProbe: getBoolPrefSafe("camoufox.camera.realProbe", true),

@@ -1098,19 +1098,17 @@ test('sensor realism upgrades (1/f pink noise, Y/Cb/Cr chroma, deviceId PRNU, Po
     }
 });
 
-test('runtime geometry gate (flag_stitching=True, backgroundDiff/backgroundEdgeShiftPx/faceGradientP95, camera_geometry_gate telemetry) invariants hold', async () => {
-    // 1. Regression guard: build_gestures_retarget.py must default flag_stitching=True (never hardcoded False in InferenceConfig)
-    const retargetSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'scripts', 'build_gestures_retarget.py'), 'utf8');
-    assert.ok(
-        !/InferenceConfig\([\s\S]{0,300}flag_stitching\s*=\s*False/.test(retargetSrc),
-        'build_gestures_retarget.py must NOT hardcode flag_stitching=False in InferenceConfig'
+test('runtime geometry gate (pack_ops gates, backgroundDiff/backgroundEdgeShiftPx/faceGradientP95, camera_geometry_gate telemetry) invariants hold', async () => {
+    // 1. Regression guard: retired LivePortrait build_gestures_retarget.py is gone and pack_ops.py owns generation gates
+    assert.equal(
+        fs.existsSync(path.join(REPO_ROOT, 'camera', 'scripts', 'build_gestures_retarget.py')),
+        false,
+        'retired build_gestures_retarget.py must stay deleted'
     );
-    assert.ok(
-        retargetSrc.includes('flag_stitching=True')
-        || (retargetSrc.includes('flag_stitching = not bool(getattr(args, "allow_no_stitch", False))')
-            && retargetSrc.includes('flag_stitching=flag_stitching')),
-        'build_gestures_retarget.py must enable flag_stitching=True by default'
-    );
+    const packOpsSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'live', 'pack_ops.py'), 'utf8');
+    for (const sym of ['evaluate_generation_gates', 'GATE_BG_DIFF_MAX', 'GATE_EDGE_SHIFT_MAX_PX', 'GATE_FACE_GRAD_MIN_P95']) {
+        assert.ok(packOpsSrc.includes(sym), `pack_ops.py missing geometry gate symbol ${sym}`);
+    }
 
     // 2. collect_metrics.py must declare all three geometry gate metrics and thresholds and fail on violation
     const collectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'browser_camera', 'collect_metrics.py'), 'utf8');
