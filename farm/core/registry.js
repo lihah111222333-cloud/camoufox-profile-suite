@@ -414,6 +414,8 @@ const EMAIL_VERIFY_FIRST_SIGNUP = [
     { kind: 'fill', to: 'birthYearInput', value: '$birthYear', optional: true },
     { kind: 'click', to: 'continueButton', timeout: 10000, settleMs: 4000 },
     // 生日页之后是「Add your name」：First name / Last name / 营销勾选（默认不勾）
+    // 姓名段提交后才是挑战高发点（2026-12-11 实测 vn-x12：姓名填完点 Next -> Press and hold）
+    { kind: 'pressHold', timeout: 15000, optional: true },
     { kind: 'waitVisible', ready: [{ key: 'firstNameInput' }, { key: 'passwordInput' }, { key: 'successMarker' }], dismissOnStall: true, timeout: 30000 },
     // 姓名段之前也可能再插一次（挑战出现时机不固定）
     { kind: 'pressHold', timeout: 8000, optional: true },
