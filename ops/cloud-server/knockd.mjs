@@ -14,6 +14,9 @@ const __dirname = path.dirname(__filename);
 
 export const DEFAULT_CONFIG_PATH = path.join(__dirname, 'data', 'knock-config.json');
 export const DEFAULT_WINDOW_MS = 5000;
+export const DEFAULT_CLOCK_SKEW_MS = 60_000;
+export const MIN_CLOCK_SKEW_MS = 500;
+export const MAX_CLOCK_SKEW_MS = 300_000;
 export const DEFAULT_ALLOW_TTL_SEC = 3600;
 export const MIN_ALLOW_TTL_SEC = 5;
 export const MAX_ALLOW_TTL_SEC = 86400;
@@ -25,6 +28,7 @@ export const MAX_PACKET_BYTES = 256;
 export const MAX_NONCE_CACHE = 10_000;
 export const MAX_TRACKED_IPS = 5_000;
 export const DEFAULT_MAX_PACKETS_PER_WINDOW = 60;
+const REJECT_LOG_COOLDOWN_MS = 5_000;
 
 const NFT_TABLE_RE = /^(inet|ip|ip6)\s+([a-zA-Z_][a-zA-Z0-9_-]{0,63})$/;
 const NFT_SET_RE = /^[a-zA-Z_][a-zA-Z0-9_-]{0,63}$/;
@@ -208,6 +212,7 @@ export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CON
             ports: generateRandomPorts(3, 30000, 60000),
             secret: crypto.randomBytes(32).toString('hex'),
             windowMs: clampInt(process.env.KNOCK_WINDOW_MS, DEFAULT_WINDOW_MS, 500, 60_000),
+            clockSkewMs: clampInt(process.env.KNOCK_CLOCK_SKEW_MS, DEFAULT_CLOCK_SKEW_MS, MIN_CLOCK_SKEW_MS, MAX_CLOCK_SKEW_MS),
             allowTtlSec: clampInt(process.env.KNOCK_ALLOW_TTL_SEC, DEFAULT_ALLOW_TTL_SEC, MIN_ALLOW_TTL_SEC, MAX_ALLOW_TTL_SEC),
             targetPort: clampInt(process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
             nftTable: DEFAULT_NFT_TABLE,
@@ -220,6 +225,12 @@ export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CON
         ports: validatePorts(overrides.ports ?? existing.ports, { allowEphemeralZero: false }),
         secret: String(overrides.secret ?? existing.secret ?? ''),
         windowMs: clampInt(overrides.windowMs ?? existing.windowMs ?? process.env.KNOCK_WINDOW_MS, DEFAULT_WINDOW_MS, 50, 60_000),
+        clockSkewMs: clampInt(
+            overrides.clockSkewMs ?? existing.clockSkewMs ?? process.env.KNOCK_CLOCK_SKEW_MS,
+            DEFAULT_CLOCK_SKEW_MS,
+            MIN_CLOCK_SKEW_MS,
+            MAX_CLOCK_SKEW_MS
+        ),
         allowTtlSec: clampInt(overrides.allowTtlSec ?? existing.allowTtlSec ?? process.env.KNOCK_ALLOW_TTL_SEC, DEFAULT_ALLOW_TTL_SEC, MIN_ALLOW_TTL_SEC, MAX_ALLOW_TTL_SEC),
         targetPort: clampInt(overrides.targetPort ?? existing.targetPort ?? process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
         nftTable: String(overrides.nftTable ?? existing.nftTable ?? DEFAULT_NFT_TABLE),
@@ -275,6 +286,12 @@ export function createKnockServer(options = {}) {
             ports: validatePorts(options.ports ?? generateRandomPorts(3, 30000, 60000), { allowEphemeralZero: true }),
             secret: String(options.secret ?? crypto.randomBytes(32).toString('hex')),
             windowMs: clampInt(options.windowMs, DEFAULT_WINDOW_MS, 50, 60_000),
+            clockSkewMs: clampInt(
+                options.clockSkewMs ?? process.env.KNOCK_CLOCK_SKEW_MS,
+                DEFAULT_CLOCK_SKEW_MS,
+                MIN_CLOCK_SKEW_MS,
+                MAX_CLOCK_SKEW_MS
+            ),
             allowTtlSec: clampInt(options.allowTtlSec ?? process.env.KNOCK_ALLOW_TTL_SEC, DEFAULT_ALLOW_TTL_SEC, MIN_ALLOW_TTL_SEC, MAX_ALLOW_TTL_SEC),
             targetPort: clampInt(options.targetPort ?? process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
             nftTable: String(options.nftTable ?? DEFAULT_NFT_TABLE),
@@ -286,6 +303,7 @@ export function createKnockServer(options = {}) {
             ports: options.ports,
             secret: options.secret,
             windowMs: options.windowMs,
+            clockSkewMs: options.clockSkewMs,
             allowTtlSec: options.allowTtlSec,
             targetPort: options.targetPort,
             nftTable: options.nftTable,
@@ -296,12 +314,22 @@ export function createKnockServer(options = {}) {
         resolvedConfigPath = loaded.configPath;
     }
 
+    const effectiveClockSkewMs = Math.max(baseConfig.windowMs, baseConfig.clockSkewMs);
+    // Keep nonces across the full timestamp validity window so skewed packets cannot be replayed.
+    const nonceTtlMs = Math.max(baseConfig.windowMs * 3, effectiveClockSkewMs * 2 + baseConfig.windowMs);
+
     if (!baseConfig.secret || baseConfig.secret.length < 16) {
         throw new Error('Knock secret must be at least 16 characters');
     }
 
     const nftIds = validateNftIdentifiers(baseConfig);
     const bindHost = String(options.bindHost || process.env.KNOCK_BIND_HOST || '0.0.0.0');
+    const rawProtocol = String(options.protocol || process.env.KNOCK_PROTOCOL || 'both').trim().toLowerCase();
+    const protocol = (rawProtocol === 'tcp' || rawProtocol === 'udp' || rawProtocol === 'both') ? rawProtocol : 'both';
+    const enableTcp = protocol === 'tcp' || protocol === 'both';
+    const enableUdp = protocol === 'udp' || protocol === 'both';
+    const tcpIdleTimeoutMs = clampInt(options.tcpIdleTimeoutMs, 2500, 200, 15_000);
+    const maxActiveTcp = clampInt(options.maxActiveTcp, 256, 8, 4096);
     const nowFn = typeof options.now === 'function' ? options.now : () => Date.now();
     const maxNonces = clampInt(options.maxNonces, MAX_NONCE_CACHE, 100, 100_000);
     const maxTrackedIps = clampInt(options.maxTrackedIps, MAX_TRACKED_IPS, 10, 100_000);
@@ -320,8 +348,12 @@ export function createKnockServer(options = {}) {
     const rateBuckets = new Map();
     // Recently allowed IPs: Map<ip, { ip, family, allowedAt, expiresAt, ttlSec }>
     const allowedIps = new Map();
+    // Rate-limit local diagnostic reject logs per IP (wire behavior remains 100% silent)
+    const rejectLogLastAt = new Map();
 
     const sockets = [];
+    const tcpServers = [];
+    const activeTcpSockets = new Set();
     let boundPorts = [...baseConfig.ports];
     let sweepTimer = null;
     let running = false;
@@ -352,6 +384,23 @@ export function createKnockServer(options = {}) {
         }
     }
 
+    function logReject(ip, socketIndex, reason, detail = '') {
+        if (!logger) return;
+        const now = nowFn();
+        const lastAt = rejectLogLastAt.get(ip);
+        if (lastAt !== undefined && now - lastAt < REJECT_LOG_COOLDOWN_MS) {
+            return;
+        }
+        if (!rejectLogLastAt.has(ip) && rejectLogLastAt.size >= maxTrackedIps) {
+            const oldestKey = rejectLogLastAt.keys().next().value;
+            if (oldestKey !== undefined) rejectLogLastAt.delete(oldestKey);
+        }
+        rejectLogLastAt.delete(ip);
+        rejectLogLastAt.set(ip, now);
+        const suffix = detail ? ` (${detail})` : '';
+        logInfo(`[knockd] Rejected ${ip} step=${socketIndex + 1} reason=${reason}${suffix}`);
+    }
+
     function sweepExpired(now = nowFn()) {
         for (const [ip, st] of ipStates) {
             if (now - st.startedAt > baseConfig.windowMs) {
@@ -371,6 +420,11 @@ export function createKnockServer(options = {}) {
         for (const [ip, entry] of allowedIps) {
             if (entry.expiresAt <= now) {
                 allowedIps.delete(ip);
+            }
+        }
+        for (const [ip, lastAt] of rejectLogLastAt) {
+            if (now - lastAt >= REJECT_LOG_COOLDOWN_MS) {
+                rejectLogLastAt.delete(ip);
             }
         }
     }
@@ -401,7 +455,7 @@ export function createKnockServer(options = {}) {
                 if (oldestNonce !== undefined) seenNonces.delete(oldestNonce);
             }
         }
-        seenNonces.set(nonce, now + baseConfig.windowMs * 3);
+        seenNonces.set(nonce, now + nonceTtlMs);
     }
 
     function setIpState(ip, state, now) {
@@ -417,7 +471,7 @@ export function createKnockServer(options = {}) {
         ipStates.set(ip, state);
     }
 
-    async function allowIp(rawIp, ttlSec = baseConfig.allowTtlSec) {
+    async function allowIp(rawIp, ttlSec = baseConfig.allowTtlSec, extra = {}) {
         const parsed = normalizeAndValidateIp(rawIp);
         if (!parsed) {
             throw new Error(`Invalid IP address for allowIp: ${String(rawIp)}`);
@@ -428,11 +482,13 @@ export function createKnockServer(options = {}) {
         }
 
         const setName = parsed.family === 4 ? nftIds.nftSet4 : nftIds.nftSet6;
+        const transport = extra?.transport === 'tcp' ? 'tcp' : (extra?.transport === 'udp' ? 'udp' : 'manual');
         const meta = {
             family: parsed.family === 4 ? 'ipv4' : 'ipv6',
             setName,
             nftTable: nftIds.nftTable,
-            targetPort: baseConfig.targetPort
+            targetPort: baseConfig.targetPort,
+            transport
         };
 
         if (onAllowIp) {
@@ -479,8 +535,8 @@ export function createKnockServer(options = {}) {
             ttlSec: validTtl
         };
         allowedIps.set(parsed.ip, entry);
-        emitEvent('allow', { ip: parsed.ip, ttlSec: validTtl, family: meta.family });
-        logInfo(`[knockd] Allowed ${parsed.ip} (${meta.family}) on port ${baseConfig.targetPort} for ${validTtl}s`);
+        emitEvent('allow', { ip: parsed.ip, ttlSec: validTtl, family: meta.family, transport });
+        logInfo(`[knockd] Allowed ${parsed.ip} (${meta.family}, ${transport}) on port ${baseConfig.targetPort} for ${validTtl}s`);
         return entry;
     }
 
@@ -534,15 +590,17 @@ export function createKnockServer(options = {}) {
     }
 
     function handleDatagram(socketIndex, msg, rinfo) {
-        // NEVER send any UDP response under any condition (100% stealth).
+        // NEVER send any response bytes under any condition (100% stealth).
         const now = nowFn();
+        const transport = rinfo?.transport === 'tcp' ? 'tcp' : 'udp';
         const parsedIp = normalizeAndValidateIp(rinfo?.address);
         if (!parsedIp) return;
         const ip = parsedIp.ip;
 
         if (!checkRateLimit(ip, now)) {
             ipStates.delete(ip);
-            emitEvent('reject', { ip, reason: 'rate_limit', socketIndex });
+            emitEvent('reject', { ip, reason: 'rate_limit', socketIndex, transport });
+            logReject(ip, socketIndex, 'rate_limit', transport);
             return;
         }
 
@@ -555,14 +613,17 @@ export function createKnockServer(options = {}) {
 
         if (!verified.ok) {
             ipStates.delete(ip);
-            emitEvent('reject', { ip, reason: verified.reason, socketIndex });
+            emitEvent('reject', { ip, reason: verified.reason, socketIndex, transport });
+            logReject(ip, socketIndex, verified.reason, transport);
             return;
         }
 
-        // Timestamp skew check (±windowMs)
-        if (Math.abs(now - verified.timestampMs) > baseConfig.windowMs) {
+        // Timestamp skew check (±clockSkewMs, decoupled from 5s sequence windowMs)
+        const skewMs = now - verified.timestampMs;
+        if (Math.abs(skewMs) > effectiveClockSkewMs) {
             ipStates.delete(ip);
-            emitEvent('reject', { ip, reason: 'timestamp_skew', socketIndex });
+            emitEvent('reject', { ip, reason: 'timestamp_skew', socketIndex, skewMs, transport });
+            logReject(ip, socketIndex, 'timestamp_skew', `${transport} skew=${skewMs}ms limit=±${effectiveClockSkewMs}ms`);
             return;
         }
 
@@ -570,7 +631,8 @@ export function createKnockServer(options = {}) {
         const cachedExp = seenNonces.get(verified.nonce);
         if (cachedExp !== undefined && cachedExp > now) {
             ipStates.delete(ip);
-            emitEvent('reject', { ip, reason: 'replay', socketIndex });
+            emitEvent('reject', { ip, reason: 'replay', socketIndex, transport });
+            logReject(ip, socketIndex, 'replay', transport);
             return;
         }
         recordNonce(verified.nonce, now);
@@ -578,7 +640,8 @@ export function createKnockServer(options = {}) {
         // Port/step binding check
         if (verified.step !== expectedStep) {
             ipStates.delete(ip);
-            emitEvent('reject', { ip, reason: 'wrong_step_for_port', socketIndex });
+            emitEvent('reject', { ip, reason: 'wrong_step_for_port', socketIndex, transport });
+            logReject(ip, socketIndex, 'wrong_step_for_port', `${transport} got=${verified.step} expected=${expectedStep}`);
             return;
         }
 
@@ -587,41 +650,44 @@ export function createKnockServer(options = {}) {
             ipStates.delete(ip);
             current = undefined;
             if (expectedStep !== 1) {
-                emitEvent('reject', { ip, reason: 'window_expired', socketIndex });
+                emitEvent('reject', { ip, reason: 'window_expired', socketIndex, transport });
+                logReject(ip, socketIndex, 'window_expired', transport);
                 return;
             }
         }
 
         if (expectedStep === 1) {
             setIpState(ip, { step: 1, startedAt: now, lastAt: now }, now);
-            emitEvent('step', { ip, step: 1 });
+            emitEvent('step', { ip, step: 1, transport });
             return;
         }
 
         if (expectedStep === 2) {
             if (!current || current.step !== 1 || now - current.startedAt > baseConfig.windowMs) {
                 ipStates.delete(ip);
-                emitEvent('reject', { ip, reason: 'out_of_order', socketIndex });
+                emitEvent('reject', { ip, reason: 'out_of_order', socketIndex, transport });
+                logReject(ip, socketIndex, 'out_of_order', transport);
                 return;
             }
             setIpState(ip, { step: 2, startedAt: current.startedAt, lastAt: now }, now);
-            emitEvent('step', { ip, step: 2 });
+            emitEvent('step', { ip, step: 2, transport });
             return;
         }
 
         if (expectedStep === 3) {
             if (!current || current.step !== 2 || now - current.startedAt > baseConfig.windowMs) {
                 ipStates.delete(ip);
-                emitEvent('reject', { ip, reason: 'out_of_order', socketIndex });
+                emitEvent('reject', { ip, reason: 'out_of_order', socketIndex, transport });
+                logReject(ip, socketIndex, 'out_of_order', transport);
                 return;
             }
             // Completed 3-step sequence within strict windowMs!
             ipStates.delete(ip);
-            emitEvent('step', { ip, step: 3 });
+            emitEvent('step', { ip, step: 3, transport });
             Promise.resolve()
-                .then(() => allowIp(ip, baseConfig.allowTtlSec))
+                .then(() => allowIp(ip, baseConfig.allowTtlSec, { transport }))
                 .catch((err) => {
-                    emitEvent('allow_error', { ip, error: err?.message || String(err) });
+                    emitEvent('allow_error', { ip, error: err?.message || String(err), transport });
                     logError(`[knockd] Failed to allow IP ${ip}:`, err);
                 });
         }
@@ -635,66 +701,136 @@ export function createKnockServer(options = {}) {
         return dgram.createSocket('udp4');
     }
 
+    function bindUdpPort(portToBind) {
+        const sock = createSocketForHost();
+        return new Promise((resolve, reject) => {
+            const onError = (err) => {
+                sock.removeListener('listening', onListening);
+                try { sock.close(); } catch {}
+                reject(err);
+            };
+            const onListening = () => {
+                sock.removeListener('error', onError);
+                resolve({ sock, port: sock.address().port });
+            };
+            sock.once('error', onError);
+            sock.once('listening', onListening);
+            sock.bind(portToBind, bindHost);
+        });
+    }
+
+    function bindTcpPort(portToBind) {
+        const srv = net.createServer({ allowHalfOpen: true });
+        return new Promise((resolve, reject) => {
+            const onError = (err) => {
+                srv.removeListener('listening', onListening);
+                try { srv.close(); } catch {}
+                reject(err);
+            };
+            const onListening = () => {
+                srv.removeListener('error', onError);
+                resolve({ srv, port: srv.address().port });
+            };
+            srv.once('error', onError);
+            srv.once('listening', onListening);
+            const listenOpts = { port: portToBind, host: bindHost };
+            if (net.isIP(bindHost) === 6 && bindHost !== '::') {
+                listenOpts.ipv6Only = true;
+            }
+            srv.listen(listenOpts);
+        });
+    }
+
+    function attachTcpHandler(srv, socketIndex) {
+        srv.on('error', (err) => {
+            emitEvent('socket_error', { socketIndex, transport: 'tcp', error: err?.message || String(err) });
+            logError(`[knockd] TCP socket ${socketIndex} error:`, err);
+        });
+        srv.on('connection', (conn) => {
+            if (activeTcpSockets.size >= maxActiveTcp) {
+                conn.destroy();
+                return;
+            }
+            activeTcpSockets.add(conn);
+            const remoteAddress = conn.remoteAddress;
+            const chunks = [];
+            let totalBytes = 0;
+            let handled = false;
+
+            const finalize = (rawBuf) => {
+                if (handled) return;
+                handled = true;
+                // Graceful zero-byte FIN so TCP proxies/TUNs flush the knock cleanly back to the client
+                try { conn.end(); } catch {}
+                const forceClose = setTimeout(() => {
+                    try { conn.destroy(); } catch {}
+                }, 200);
+                if (typeof forceClose.unref === 'function') forceClose.unref();
+                handleDatagram(socketIndex, rawBuf, { address: remoteAddress, transport: 'tcp' });
+            };
+
+            conn.setTimeout(tcpIdleTimeoutMs, () => {
+                if (!handled) {
+                    handled = true;
+                    conn.destroy();
+                }
+            });
+
+            conn.on('data', (chunk) => {
+                if (handled) return;
+                chunks.push(chunk);
+                totalBytes += chunk.length;
+                if (totalBytes > MAX_PACKET_BYTES + 2) {
+                    finalize(Buffer.concat(chunks, totalBytes));
+                    return;
+                }
+                const nlIdx = chunk.indexOf(0x0a);
+                if (nlIdx !== -1) {
+                    const combined = Buffer.concat(chunks, totalBytes);
+                    const fullNl = combined.indexOf(0x0a);
+                    const line = fullNl >= 0 ? combined.subarray(0, fullNl) : combined;
+                    const trimmed = (line.length > 0 && line[line.length - 1] === 0x0d)
+                        ? line.subarray(0, line.length - 1)
+                        : line;
+                    finalize(trimmed);
+                }
+            });
+
+            conn.on('end', () => {
+                if (handled) return;
+                const combined = totalBytes > 0 ? Buffer.concat(chunks, totalBytes) : Buffer.alloc(0);
+                finalize(combined);
+            });
+
+            conn.on('error', () => {
+                handled = true;
+                conn.destroy();
+            });
+
+            conn.on('close', () => {
+                activeTcpSockets.delete(conn);
+            });
+        });
+    }
+
     async function start() {
         if (running) return server;
 
-        const createdSockets = [];
-        try {
-            const actualPorts = [];
-            for (let i = 0; i < 3; i++) {
-                const sock = createSocketForHost();
-                createdSockets.push(sock);
-                const portToBind = baseConfig.ports[i];
-                const boundPort = await new Promise((resolve, reject) => {
-                    const onError = (err) => {
-                        sock.removeListener('listening', onListening);
-                        reject(err);
-                    };
-                    const onListening = () => {
-                        sock.removeListener('error', onError);
-                        resolve(sock.address().port);
-                    };
-                    sock.once('error', onError);
-                    sock.once('listening', onListening);
-                    sock.bind(portToBind, bindHost);
-                });
-                actualPorts.push(boundPort);
-            }
-
-            // Ensure ephemeral ports are distinct
-            if (new Set(actualPorts).size !== 3) {
-                throw new Error(`Bound UDP ports are not distinct: ${actualPorts.join(',')}`);
-            }
-
-            boundPorts = actualPorts;
-            sockets.length = 0;
-            for (let i = 0; i < createdSockets.length; i++) {
-                const sock = createdSockets[i];
-                sockets.push(sock);
-                sock.on('error', (err) => {
-                    emitEvent('socket_error', { socketIndex: i, error: err?.message || String(err) });
-                    logError(`[knockd] UDP socket ${i} error:`, err);
-                });
-                sock.on('message', (msg, rinfo) => {
-                    handleDatagram(i, msg, rinfo);
-                });
-            }
-
-            const sweepIntervalMs = Math.max(250, Math.min(baseConfig.windowMs, 15_000));
-            sweepTimer = setInterval(() => sweepExpired(), sweepIntervalMs);
-            if (typeof sweepTimer.unref === 'function') {
-                sweepTimer.unref();
-            }
-
-            running = true;
-            logInfo(
-                `[knockd] Listening on ${bindHost} UDP ports [${boundPorts.join(', ')}] ` +
-                `(window=${baseConfig.windowMs}ms, ttl=${baseConfig.allowTtlSec}s, target=${baseConfig.targetPort})`
-            );
-            return server;
-        } catch (err) {
-            await Promise.all(
-                createdSockets.map(
+        const createdUdp = [];
+        const createdTcp = [];
+        const closeAllCreated = async () => {
+            await Promise.all([
+                ...createdUdp.map(
+                    (s) =>
+                        new Promise((resolve) => {
+                            try {
+                                s.close(() => resolve());
+                            } catch {
+                                resolve();
+                            }
+                        })
+                ),
+                ...createdTcp.map(
                     (s) =>
                         new Promise((resolve) => {
                             try {
@@ -704,7 +840,92 @@ export function createKnockServer(options = {}) {
                             }
                         })
                 )
+            ]);
+        };
+
+        try {
+            const actualPorts = [];
+            for (let i = 0; i < 3; i++) {
+                const portToBind = baseConfig.ports[i];
+                if (enableTcp && enableUdp) {
+                    const maxAttempts = portToBind === 0 ? 10 : 1;
+                    let bound = null;
+                    let lastErr = null;
+                    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                        let tcpRes = null;
+                        try {
+                            tcpRes = await bindTcpPort(portToBind);
+                            const udpRes = await bindUdpPort(tcpRes.port);
+                            bound = { port: tcpRes.port, tcp: tcpRes.srv, udp: udpRes.sock };
+                            break;
+                        } catch (err) {
+                            lastErr = err;
+                            if (tcpRes?.srv) {
+                                await new Promise((r) => {
+                                    try { tcpRes.srv.close(() => r()); } catch { r(); }
+                                });
+                            }
+                            if (portToBind !== 0 || err?.code !== 'EADDRINUSE') {
+                                throw err;
+                            }
+                        }
+                    }
+                    if (!bound) throw lastErr || new Error('Failed to bind matched TCP+UDP knock port');
+                    createdTcp.push(bound.tcp);
+                    createdUdp.push(bound.udp);
+                    actualPorts.push(bound.port);
+                } else if (enableTcp) {
+                    const tcpRes = await bindTcpPort(portToBind);
+                    createdTcp.push(tcpRes.srv);
+                    actualPorts.push(tcpRes.port);
+                } else {
+                    const udpRes = await bindUdpPort(portToBind);
+                    createdUdp.push(udpRes.sock);
+                    actualPorts.push(udpRes.port);
+                }
+            }
+
+            // Ensure ephemeral ports are distinct
+            if (new Set(actualPorts).size !== 3) {
+                throw new Error(`Bound knock ports are not distinct: ${actualPorts.join(',')}`);
+            }
+
+            boundPorts = actualPorts;
+            sockets.length = 0;
+            for (let i = 0; i < createdUdp.length; i++) {
+                const sock = createdUdp[i];
+                sockets.push(sock);
+                sock.on('error', (err) => {
+                    emitEvent('socket_error', { socketIndex: i, transport: 'udp', error: err?.message || String(err) });
+                    logError(`[knockd] UDP socket ${i} error:`, err);
+                });
+                sock.on('message', (msg, rinfo) => {
+                    handleDatagram(i, msg, { address: rinfo?.address, transport: 'udp' });
+                });
+            }
+
+            tcpServers.length = 0;
+            for (let i = 0; i < createdTcp.length; i++) {
+                const srv = createdTcp[i];
+                tcpServers.push(srv);
+                attachTcpHandler(srv, i);
+            }
+
+            const sweepIntervalMs = Math.max(250, Math.min(baseConfig.windowMs, 15_000));
+            sweepTimer = setInterval(() => sweepExpired(), sweepIntervalMs);
+            if (typeof sweepTimer.unref === 'function') {
+                sweepTimer.unref();
+            }
+
+            running = true;
+            const protoLabel = enableTcp && enableUdp ? 'TCP+UDP' : (enableTcp ? 'TCP' : 'UDP');
+            logInfo(
+                `[knockd] Listening on ${bindHost} ${protoLabel} ports [${boundPorts.join(', ')}] ` +
+                `(window=${baseConfig.windowMs}ms, skew=±${effectiveClockSkewMs}ms, ttl=${baseConfig.allowTtlSec}s, target=${baseConfig.targetPort})`
             );
+            return server;
+        } catch (err) {
+            await closeAllCreated();
             throw err;
         }
     }
@@ -715,9 +936,14 @@ export function createKnockServer(options = {}) {
             sweepTimer = null;
         }
         running = false;
-        const toClose = sockets.splice(0, sockets.length);
-        await Promise.all(
-            toClose.map(
+        for (const conn of activeTcpSockets) {
+            try { conn.destroy(); } catch {}
+        }
+        activeTcpSockets.clear();
+        const toCloseUdp = sockets.splice(0, sockets.length);
+        const toCloseTcp = tcpServers.splice(0, tcpServers.length);
+        await Promise.all([
+            ...toCloseUdp.map(
                 (sock) =>
                     new Promise((resolve) => {
                         try {
@@ -726,8 +952,18 @@ export function createKnockServer(options = {}) {
                             resolve();
                         }
                     })
+            ),
+            ...toCloseTcp.map(
+                (srv) =>
+                    new Promise((resolve) => {
+                        try {
+                            srv.close(() => resolve());
+                        } catch {
+                            resolve();
+                        }
+                    })
             )
-        );
+        ]);
     }
 
     const server = {
@@ -751,7 +987,8 @@ export function createKnockServer(options = {}) {
             return {
                 ...baseConfig,
                 ports: [...boundPorts],
-                bindHost
+                bindHost,
+                protocol
             };
         },
         // Exposed for diagnostics/tests
@@ -827,7 +1064,7 @@ async function runMain() {
     if (opts.initOnly) {
         console.log(
             `[knockd] Config ${created ? 'created' : 'loaded'} at ${configPath} ` +
-            `(ports=[${config.ports.join(', ')}], windowMs=${config.windowMs}, allowTtlSec=${config.allowTtlSec}, targetPort=${config.targetPort})`
+            `(ports=[${config.ports.join(', ')}], windowMs=${config.windowMs}, clockSkewMs=${config.clockSkewMs}, allowTtlSec=${config.allowTtlSec}, targetPort=${config.targetPort})`
         );
         return;
     }

@@ -5,7 +5,7 @@
 
 ```
 源图 ──▶ 帧库生成 ──▶ H.264 推流 ──▶ 本机解码 ──▶ 指纹浏览器的摄像头
-                    └─ 或 LivePortrait 驱动素材（带眨眼/口型/头姿）
+                    └─ 或 diffusion 录播素材包（camera/live/diffusion_swap.py，真实动作+重绘身份）
 ```
 
 ## 目录
@@ -26,7 +26,7 @@
 | `scripts/edge_client.py` | 本机边缘端：采集→裁脸→上行→收块→羽化贴回→虚拟摄像头 |
 | `scripts/make_loop.py` | 成片 → 无缝循环帧库（首尾交叉淡化 + 逐帧噪声/抖动） |
 | `scripts/one_image_motion.py` | 单图 → 呼吸/微晃/曝气的 2D 微动帧库（档位 1） |
-| `scripts/render_driving.sh` | 单图 + 驱动视频 → LivePortrait 重演（档位 2，带真表情） |
+| `live/diffusion_swap.py` | 录制真实动作 + diffusion 重绘身份 → 272 帧 pack（含 `pack_ops` 校验/manifest/原子切换） |
 | `scripts/feed_vcam.py` | 本机把帧库推进虚拟摄像头（含反重复周期） |
 | `scripts/pull_vcam.py` | 从远端拉 MJPEG 推进本机虚拟摄像头 |
 | `scripts/deploy_node.sh` | 任意 GB10 节点幂等部署（含 cuDNN shim） |

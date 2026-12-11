@@ -215,7 +215,16 @@ test('SSH retry policy, anti-disconnect options, nohup polling, and serve.py pac
     assert.ok(serveSrc.includes('X-Pack-SHA256'), 'serve.py must emit X-Pack-SHA256');
     assert.ok(serveSrc.includes('X-Pack-Frames'), 'serve.py must emit X-Pack-Frames');
 
-    const prepSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'scripts', 'prepare_identity.py'), 'utf8');
-    assert.ok(prepSrc.includes('manifest.json'), 'prepare_identity.py must write manifest.json');
-    assert.ok(prepSrc.includes('gen-status.json'), 'prepare_identity.py must write gen-status.json');
+    const packOpsSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'live', 'pack_ops.py'), 'utf8');
+    assert.ok(packOpsSrc.includes('manifest.json'), 'pack_ops.py must write manifest.json');
+    assert.ok(packOpsSrc.includes('gen-status.json'), 'pack_ops.py must write gen-status.json');
+    assert.ok(packOpsSrc.includes('def validate_gestures_dir('), 'pack_ops.py must expose validate_gestures_dir');
+    assert.ok(packOpsSrc.includes('def atomic_swap('), 'pack_ops.py must expose atomic_swap');
+
+    const diffSwapSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'live', 'diffusion_swap.py'), 'utf8');
+    assert.ok(diffSwapSrc.includes('from camera.live.pack_ops import'), 'diffusion_swap.py must import from camera.live.pack_ops');
+    assert.ok(diffSwapSrc.includes('write_gestures_manifest'), 'diffusion_swap.py must write manifest.json via pack_ops');
+    assert.ok(diffSwapSrc.includes('write_gen_status'), 'diffusion_swap.py must write gen-status.json via pack_ops');
+    assert.ok(diffSwapSrc.includes('atomic_swap'), 'diffusion_swap.py must perform atomic_swap via pack_ops');
+    assert.ok(serverSrc.includes('diffusion_swap.py'), 'server.mjs must invoke diffusion_swap.py for identity generation');
 });

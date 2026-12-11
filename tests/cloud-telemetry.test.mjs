@@ -351,3 +351,74 @@ test('cloudDb.insertTelemetryEvents auto-prunes oldest rows when count exceeds 5
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('cloudDb per-machine fairness prevents one noisy host from evicting remote clients logs and events', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-telemetry-fair-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const cloudDb = createCloudDb(dbPath);
+
+    try {
+        // Remote client uploads 4 logs first
+        cloudDb.insertTelemetryLogs(
+            Array.from({ length: 4 }, (_, i) => ({
+                machineId: 'remote-macbook-1',
+                hostname: 'macbook-remote',
+                edition: 'client',
+                source: 'netd',
+                filename: `remote-${i}.log`,
+                content: `remote log line ${i}`
+            })),
+            { ip: '203.144.76.180', maxRows: 12, maxPerMachine: 8 }
+        );
+
+        // Noisy local dev host floods 20 logs
+        cloudDb.insertTelemetryLogs(
+            Array.from({ length: 20 }, (_, i) => ({
+                machineId: 'noisy-dev-m5',
+                hostname: 'M5--64G-2.local',
+                edition: 'admin',
+                source: 'file',
+                filename: `dev-${i}.log`,
+                content: `noisy dev log line ${i}`
+            })),
+            { ip: '223.73.119.248', maxRows: 12, maxPerMachine: 8 }
+        );
+
+        const remoteLogs = cloudDb.db.prepare("SELECT COUNT(*) AS c FROM telemetry_logs WHERE machine_id = 'remote-macbook-1'").get();
+        const devLogs = cloudDb.db.prepare("SELECT COUNT(*) AS c FROM telemetry_logs WHERE machine_id = 'noisy-dev-m5'").get();
+        assert.equal(remoteLogs.c, 4, 'remote client logs must not be evicted by noisy dev host');
+        assert.equal(devLogs.c, 8, 'noisy host must be capped at maxPerMachine=8');
+
+        // Same per-machine fairness for telemetry_events
+        cloudDb.insertTelemetryEvents(
+            Array.from({ length: 4 }, (_, i) => ({
+                machineId: 'remote-macbook-1',
+                hostname: 'macbook-remote',
+                edition: 'client',
+                level: 'error',
+                category: 'cloud-knock',
+                message: `remote-err-${i}`
+            })),
+            { ip: '203.144.76.180', maxRows: 12, maxPerMachine: 8 }
+        );
+        cloudDb.insertTelemetryEvents(
+            Array.from({ length: 20 }, (_, i) => ({
+                machineId: 'noisy-dev-m5',
+                hostname: 'M5--64G-2.local',
+                edition: 'admin',
+                level: 'info',
+                category: 'self-audit',
+                message: `dev-info-${i}`
+            })),
+            { ip: '223.73.119.248', maxRows: 12, maxPerMachine: 8 }
+        );
+
+        const remoteEvents = cloudDb.db.prepare("SELECT COUNT(*) AS c FROM telemetry_events WHERE machine_id = 'remote-macbook-1'").get();
+        const devEvents = cloudDb.db.prepare("SELECT COUNT(*) AS c FROM telemetry_events WHERE machine_id = 'noisy-dev-m5'").get();
+        assert.equal(remoteEvents.c, 4, 'remote client error events must survive noisy host flood');
+        assert.equal(devEvents.c, 8, 'noisy host events must be capped at maxPerMachine=8');
+    } finally {
+        cloudDb.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

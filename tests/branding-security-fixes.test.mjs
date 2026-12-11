@@ -214,6 +214,9 @@ async function runStartPageSelfAuditInSandbox(html, envOverrides = {}) {
     const audioOutputLatency = envOverrides.audioOutputLatency ?? 0;
     const audioSampleRate = envOverrides.audioSampleRate ?? 44100;
     const audioDestination = envOverrides.audioDestination ?? { maxChannelCount: 2, channelCount: 2 };
+    const audioResumeState = envOverrides.audioResumeState ?? null;
+    const audioResumeLatency = envOverrides.audioResumeLatency;
+    const audioResumeDelayMs = envOverrides.audioResumeDelayMs ?? 0;
 
     class MockAudioContext {
         constructor() {
@@ -221,6 +224,28 @@ async function runStartPageSelfAuditInSandbox(html, envOverrides = {}) {
             this.sampleRate = audioSampleRate;
             this.outputLatency = audioOutputLatency;
             this.destination = audioDestination;
+            this._listeners = new Map();
+        }
+        addEventListener(type, fn) {
+            if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+            this._listeners.get(type).add(fn);
+        }
+        removeEventListener(type, fn) {
+            this._listeners.get(type)?.delete(fn);
+        }
+        async resume() {
+            if (audioResumeDelayMs > 0) {
+                await new Promise((r) => setTimeout(r, audioResumeDelayMs));
+            }
+            if (audioResumeState) {
+                this.state = audioResumeState;
+            }
+            if (typeof audioResumeLatency === 'number') {
+                this.outputLatency = audioResumeLatency;
+            }
+            for (const fn of (this._listeners.get('statechange') || [])) {
+                try { fn(); } catch {}
+            }
         }
         async close() {}
     }
@@ -1596,6 +1621,87 @@ test('Adversarial blind-spot hardening: WebIDL toString-spoofed prototype wrappe
         });
         assert.equal(byPrefix(splitRun.checks, '7.').ok, false, 'Check 7 must reject underscore non-BCP47 entry in navigator.languages');
         assert.equal(byPrefix(splitRun.checks, '18.').ok, false, 'Check 18 must catch 4-way Intl locale split and Date.toString() GMT offset mismatch');
+    } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('Check 16 audio outputLatency anti-regression: attempts bounded resume() before flagging suspended contradiction', async () => {
+    // 1. Source-level guard: Check 16 in browser-branding.mjs must retain bounded ac.resume() -> running evaluation
+    const brandingSrc = fs.readFileSync(
+        path.resolve(process.cwd(), 'fingerprint', 'desktop', 'browser-branding.mjs'),
+        'utf8'
+    );
+    const c16Start = brandingSrc.indexOf('// 16. Peripheral & Privacy Hardening');
+    const c16End = brandingSrc.indexOf('// 17. Hardware SKU', c16Start);
+    assert.ok(c16Start > 0 && c16End > c16Start, 'Check 16 section must exist in browser-branding.mjs');
+    const c16Src = brandingSrc.slice(c16Start, c16End);
+    assert.ok(c16Src.includes('ac.resume()'), 'Check 16 must attempt ac.resume() before raising suspendedLatencyLeak');
+    assert.ok(c16Src.includes('audioResumedToRunning'), 'Check 16 must track resume() transition to running');
+    assert.ok(
+        c16Src.indexOf('ac.resume()') < c16Src.indexOf('suspendedLatencyLeak = true'),
+        'Check 16 must evaluate ac.resume() before setting suspendedLatencyLeak = true'
+    );
+
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'branding-c16-audio-'));
+    try {
+        const startPath = writeProfileStartPage(tmp, {
+            profile: { id: 'prof-c16-1', serial_number: 16, name: 'Check16 Audio Test' },
+            preset: { os: 'macos', deviceModel: 'MacBook Air (M1, 2020)' },
+            expectedSpec: {
+                browserKind: 'camoufox',
+                os: 'macos',
+                fakeMediaStreams: false,
+                audioOutputLatency: null
+            }
+        });
+        const html = fs.readFileSync(startPath, 'utf8');
+        const byPrefix = (list, prefix) => list.find((c) => c.name.startsWith(prefix));
+
+        // 2. Initial { state: 'suspended', outputLatency: 0.01 } that transitions to 'running' on resume() must NOT alarm
+        const resumedRun = await runStartPageSelfAuditInSandbox(html, {
+            audioState: 'suspended',
+            audioOutputLatency: 0.01,
+            audioResumeState: 'running',
+            audioSampleRate: 48000
+        });
+        const c16Resumed = byPrefix(resumedRun.checks, '16.');
+        assert.equal(c16Resumed.ok, true, 'Check 16 must pass when suspended outputLatency=0.01 transitions to running on resume()');
+        assert.ok(c16Resumed.detail.includes('audio=running'), `expected audio=running in detail, got: ${c16Resumed.detail}`);
+        assert.ok(c16Resumed.detail.includes('latency=0.01s'), `expected latency=0.01s in detail, got: ${c16Resumed.detail}`);
+
+        // 2b. Slow CoreAudio wake (>150ms, within 600ms budget) transitioning to 'running' must also pass
+        const slowResumeRun = await runStartPageSelfAuditInSandbox(html, {
+            audioState: 'suspended',
+            audioOutputLatency: 0.011,
+            audioResumeState: 'running',
+            audioResumeDelayMs: 220,
+            audioSampleRate: 48000
+        });
+        const c16Slow = byPrefix(slowResumeRun.checks, '16.');
+        assert.equal(c16Slow.ok, true, 'Check 16 must pass when macOS CoreAudio resume takes 220ms (<600ms budget)');
+        assert.ok(c16Slow.detail.includes('audio=running (resumed)'), `expected resumed running detail, got: ${c16Slow.detail}`);
+
+        // 3. { state: 'suspended', outputLatency: 0 } must pass cleanly
+        const zeroRun = await runStartPageSelfAuditInSandbox(html, {
+            audioState: 'suspended',
+            audioOutputLatency: 0,
+            audioSampleRate: 48000
+        });
+        const c16Zero = byPrefix(zeroRun.checks, '16.');
+        assert.equal(c16Zero.ok, true, 'Check 16 must pass when state=suspended and outputLatency=0');
+        assert.ok(c16Zero.detail.includes('audio=suspended') && c16Zero.detail.includes('latency=0s'));
+
+        // 4. Stuck suspended (resume() does NOT transition to running) with non-zero outputLatency must STILL fail
+        const stuckRun = await runStartPageSelfAuditInSandbox(html, {
+            audioState: 'suspended',
+            audioOutputLatency: 0.01,
+            audioResumeState: 'suspended',
+            audioSampleRate: 48000
+        });
+        const c16Stuck = byPrefix(stuckRun.checks, '16.');
+        assert.equal(c16Stuck.ok, false, 'Check 16 must still fail when state remains suspended after resume() with non-zero outputLatency');
+        assert.ok(c16Stuck.detail.includes('音频状态矛盾'));
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }

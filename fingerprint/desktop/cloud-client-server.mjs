@@ -476,6 +476,21 @@ async function handleClientRpc(method, params = {}) {
                 }
                 throw err;
             }
+            if (knockResult.protocol === 'udp' && knockResult.tcpFallbackError) {
+                clientTelemetry.capture({
+                    level: 'warn',
+                    category: 'cloud-knock',
+                    message: `TCP knock fell back to UDP (${knockResult.tcpFallbackError})`,
+                    context: {
+                        host,
+                        ports,
+                        serverUrl: cfg.serverUrl,
+                        protocol: knockResult.protocol,
+                        tcpFallbackError: knockResult.tcpFallbackError,
+                        elapsedMs: knockResult.elapsedMs
+                    }
+                });
+            }
             cfg.lastKnockedAt = new Date().toISOString();
             if (!cfg.serverUrl && parsed?.url) cfg.serverUrl = parsed.url;
             state.cloudConfig = cfg;
@@ -494,6 +509,8 @@ async function handleClientRpc(method, params = {}) {
                         host,
                         ports,
                         serverUrl: cfg.serverUrl,
+                        protocol: knockResult.protocol || 'unknown',
+                        tcpFallbackError: knockResult.tcpFallbackError || null,
                         elapsedMs: knockResult.elapsedMs,
                         probe
                     }
@@ -502,6 +519,7 @@ async function handleClientRpc(method, params = {}) {
             return {
                 ok: probe.ok,
                 knocked: true,
+                protocol: knockResult.protocol || 'tcp',
                 elapsedMs: knockResult.elapsedMs,
                 lastKnockedAt: cfg.lastKnockedAt,
                 serverUrl: cfg.serverUrl,

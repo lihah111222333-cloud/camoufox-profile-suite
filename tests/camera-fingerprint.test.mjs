@@ -6,11 +6,17 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+    DIFFUSION_PACK_EXPECTED_ACTION_FRAMES,
+    DIFFUSION_PACK_EXPECTED_IDLE,
+    DIFFUSION_PACK_REQUIRED_ACTIONS,
     deriveCameraIds,
+    prepareFacecamDiskConfig,
+    readVerifiedLocalDiffusionPack,
     resolveCameraModelForPreset,
     writeFacecamDiskPack
 } from '../fingerprint/desktop/camera-fingerprint.mjs';
 import { installKernelCamera } from '../camera/kernel/install.mjs';
+import { mergeCameraSourcesDoc, syncCameraSourcesFile } from '../ops/scripts/sync-studio-app.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -1097,19 +1103,17 @@ test('sensor realism upgrades (1/f pink noise, Y/Cb/Cr chroma, deviceId PRNU, Po
     }
 });
 
-test('runtime geometry gate (flag_stitching=True, backgroundDiff/backgroundEdgeShiftPx/faceGradientP95, camera_geometry_gate telemetry) invariants hold', async () => {
-    // 1. Regression guard: build_gestures_retarget.py must default flag_stitching=True (never hardcoded False in InferenceConfig)
-    const retargetSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'scripts', 'build_gestures_retarget.py'), 'utf8');
-    assert.ok(
-        !/InferenceConfig\([\s\S]{0,300}flag_stitching\s*=\s*False/.test(retargetSrc),
-        'build_gestures_retarget.py must NOT hardcode flag_stitching=False in InferenceConfig'
+test('runtime geometry gate (pack_ops gates, backgroundDiff/backgroundEdgeShiftPx/faceGradientP95, camera_geometry_gate telemetry) invariants hold', async () => {
+    // 1. Regression guard: retired LivePortrait build_gestures_retarget.py is gone and pack_ops.py owns generation gates
+    assert.equal(
+        fs.existsSync(path.join(REPO_ROOT, 'camera', 'scripts', 'build_gestures_retarget.py')),
+        false,
+        'retired build_gestures_retarget.py must stay deleted'
     );
-    assert.ok(
-        retargetSrc.includes('flag_stitching=True')
-        || (retargetSrc.includes('flag_stitching = not bool(getattr(args, "allow_no_stitch", False))')
-            && retargetSrc.includes('flag_stitching=flag_stitching')),
-        'build_gestures_retarget.py must enable flag_stitching=True by default'
-    );
+    const packOpsSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'live', 'pack_ops.py'), 'utf8');
+    for (const sym of ['evaluate_generation_gates', 'GATE_BG_DIFF_MAX', 'GATE_EDGE_SHIFT_MAX_PX', 'GATE_FACE_GRAD_MIN_P95']) {
+        assert.ok(packOpsSrc.includes(sym), `pack_ops.py missing geometry gate symbol ${sym}`);
+    }
 
     // 2. collect_metrics.py must declare all three geometry gate metrics and thresholds and fail on violation
     const collectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'browser_camera', 'collect_metrics.py'), 'utf8');
@@ -1156,5 +1160,447 @@ test('runtime geometry gate (flag_stitching=True, backgroundDiff/backgroundEdgeS
         tel.close();
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('rAF-stall watchdog (PAINT_STALL_MS=400, blur/focus, 3-rAF recovery, sync paint, camera_pacing_switch) prevents unfocused freeze', async () => {
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+    // Strip JS comments so commenting out the watchdog block breaks anti-regression checks
+    const uncommentedSrc = childSrc
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+
+    // 1. Source-level invariants (active, non-commented code)
+    assert.ok(uncommentedSrc.includes('PAINT_STALL_MS = 400'), 'child.sys.mjs must define PAINT_STALL_MS = 400');
+    assert.ok(uncommentedSrc.includes('WATCHDOG_INTERVAL_MS = 250'), 'child.sys.mjs must define WATCHDOG_INTERVAL_MS = 250');
+    assert.ok(uncommentedSrc.includes('RAF_RECOVER_CONSECUTIVE = 3'), 'child.sys.mjs must define RAF_RECOVER_CONSECUTIVE = 3');
+    assert.ok(uncommentedSrc.includes('lastPaintAt'), 'child.sys.mjs must expose lastPaintAt');
+    assert.ok(uncommentedSrc.includes('pacingSwitches'), 'child.sys.mjs must expose pacingSwitches');
+    assert.ok(uncommentedSrc.includes('lastPacingSwitch'), 'child.sys.mjs must expose lastPacingSwitch');
+    assert.ok(uncommentedSrc.includes('addEventListener("blur"'), 'child.sys.mjs must listen for window blur');
+    assert.ok(uncommentedSrc.includes('addEventListener("focus"'), 'child.sys.mjs must listen for window focus');
+    assert.ok(uncommentedSrc.includes('addEventListener("visibilitychange"'), 'child.sys.mjs must listen for visibilitychange');
+
+    // Immediate synchronous _paintCurrentFrame(true) inside _applyPackPayload
+    const applyMatch = uncommentedSrc.match(/async _applyPackPayload\(data\)[\s\S]*?_markReady\(\);/);
+    assert.ok(applyMatch && applyMatch[0].includes('this._paintCurrentFrame(true)'), '_applyPackPayload must synchronously call this._paintCurrentFrame(true)');
+
+    // Negative assertion: pacing MUST NOT rely solely on document.hidden — active watchdog + blur MUST co-drive timeout transitions
+    assert.ok(
+        /stallMs\s*>\s*PAINT_STALL_MS[\s\S]{0,160}switchPacing\("timeout",\s*"watchdog_stall"\)/.test(uncommentedSrc),
+        'active watchdog must switch pacing to timeout ("watchdog_stall") when stallMs > PAINT_STALL_MS (must not rely solely on document.hidden)'
+    );
+    assert.ok(
+        uncommentedSrc.includes('scheduleWatchdog()'),
+        'draw loop must actively schedule the 250ms watchdog timer'
+    );
+    assert.ok(
+        /switchPacing\("timeout",\s*"blur"\)/.test(uncommentedSrc),
+        'window blur listener must actively switch pacing to timeout ("blur")'
+    );
+
+    // 2. Telemetry whitelist check for camera_pacing_switch
+    const { ALLOWED_KEYS, createCameraTelemetry } = await import('../fingerprint/desktop/camera-telemetry.mjs');
+    assert.deepEqual([...ALLOWED_KEYS.camera_pacing_switch], ['pacing', 'reason']);
+    const tmpTelDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-pacing-tel-'));
+    try {
+        const tel = createCameraTelemetry({ dataDir: tmpTelDir });
+        const rec = tel.record('camera_pacing_switch', {
+            pacing: 'timeout',
+            reason: 'watchdog_stall',
+            secretPath: '/Users/me/secret.jpg'
+        }, { profileKey: 'camoufox-test-pacing' });
+        assert.equal(rec.event, 'camera_pacing_switch');
+        assert.equal(rec.pacing, 'timeout');
+        assert.equal(rec.reason, 'watchdog_stall');
+        assert.equal(rec.dropped_keys, 1);
+        tel.close();
+    } finally {
+        fs.rmSync(tmpTelDir, { recursive: true, force: true });
+    }
+
+    // 3. Behavioral test: document.hidden === false, freeze rAF > 450ms -> watchdog switches to timeout (>=28 fps),
+    //    resume 3 consecutive rAFs -> recovers to raf; plus blur -> immediate timeout -> focus + 3 rAFs -> raf
+    const prevActor = globalThis.JSWindowActorChild;
+    const prevServices = globalThis.Services;
+    globalThis.JSWindowActorChild = class {};
+    globalThis.Services = {
+        prefs: {
+            getBoolPref: (_k, d) => d,
+            getIntPref: (_k, d) => d,
+            getStringPref: (_k, d) => d
+        }
+    };
+    try {
+        const { CamInjChild } = await import(`../camera/kernel/child.sys.mjs?watchdog=${Date.now()}`);
+        const child = new CamInjChild();
+        const docListeners = new Map();
+        const winListeners = new Map();
+        const rafTimers = new Map();
+        const frozenRafQueue = [];
+        let rafFrozen = false;
+        let nextRafId = 1;
+
+        const doc = {
+            hidden: false,
+            addEventListener(ev, fn) { docListeners.set(ev, fn); },
+            removeEventListener(ev) { docListeners.delete(ev); }
+        };
+        const xrayWin = {
+            document: doc,
+            addEventListener(ev, fn) { winListeners.set(ev, fn); },
+            removeEventListener(ev) { winListeners.delete(ev); },
+            performance: { now: () => performance.now() },
+            setTimeout: (fn, ms) => setTimeout(fn, ms),
+            clearTimeout: (id) => clearTimeout(id),
+            requestAnimationFrame: (cb) => {
+                const id = nextRafId++;
+                if (rafFrozen) {
+                    frozenRafQueue.push({ id, cb });
+                    return id;
+                }
+                const t = setTimeout(() => {
+                    rafTimers.delete(id);
+                    cb(performance.now());
+                }, 16);
+                rafTimers.set(id, t);
+                return id;
+            },
+            cancelAnimationFrame: (id) => {
+                const t = rafTimers.get(id);
+                if (t) clearTimeout(t);
+                rafTimers.delete(id);
+                const qi = frozenRafQueue.findIndex((item) => item.id === id);
+                if (qi >= 0) frozenRafQueue.splice(qi, 1);
+            }
+        };
+
+        child._xrayWin = xrayWin;
+        child._pageWin = {};
+        child._cfg.fps = 30;
+        child._outFps = 30;
+        let painted = 0;
+        child._paintCurrentFrame = () => { painted += 1; return true; };
+        child._publishKernelDiag = () => {};
+
+        try {
+            child._startDrawLoop();
+            await new Promise((r) => setTimeout(r, 150));
+            assert.equal(child._timing.pacing, 'raf');
+            assert.equal(child._timing.pacingSwitches, 0);
+            assert.equal(winListeners.has('blur'), true, 'blur listener must be registered');
+            assert.equal(winListeners.has('focus'), true, 'focus listener must be registered');
+
+            // Freeze rAF WITHOUT setting document.hidden=true and WITHOUT dispatching blur
+            rafFrozen = true;
+            for (const t of rafTimers.values()) clearTimeout(t);
+            rafTimers.clear();
+
+            // Wait > 450ms (PAINT_STALL_MS=400 + WATCHDOG_INTERVAL_MS=250)
+            await new Promise((r) => setTimeout(r, 750));
+            assert.equal(doc.hidden, false, 'document.hidden must remain false throughout watchdog stall test');
+            assert.equal(child._timing.pacing, 'timeout', 'watchdog must switch stalled raf to timeout when document.hidden===false');
+            assert.equal(child._timing.pacingSwitches, 1, 'pacingSwitches must increment to 1 on watchdog stall');
+            assert.equal(child._lastPacingSwitch?.reason, 'watchdog_stall');
+
+            // Sustain >= 28 fps while rAF remains frozen and document.hidden === false
+            const p0 = painted;
+            const t0 = performance.now();
+            await new Promise((r) => setTimeout(r, 650));
+            const timeoutFps = (painted - p0) / ((performance.now() - t0) / 1000);
+            assert.equal(child._timing.pacing, 'timeout', 'must stay in timeout while rAF is frozen');
+            assert.ok(timeoutFps >= 28, `watchdog timeout pacing must sustain >= 28 fps, got ${timeoutFps.toFixed(2)}`);
+
+            // Resume rAF manually step-by-step: 1st and 2nd callbacks stay in timeout, 3rd recovers to raf
+            assert.ok(frozenRafQueue.length >= 1, 'lightweight rAF recovery probe must be queued while in timeout');
+            const flushOneProbe = (ts) => {
+                const next = frozenRafQueue.shift();
+                assert.ok(next, 'expected queued rAF probe');
+                next.cb(ts);
+            };
+            const baseTs = performance.now();
+            flushOneProbe(baseTs);
+            assert.equal(child._timing.pacing, 'timeout', '1st rAF must not prematurely recover');
+            flushOneProbe(baseTs + 16);
+            assert.equal(child._timing.pacing, 'timeout', '2nd rAF must not prematurely recover');
+            flushOneProbe(baseTs + 32);
+            assert.equal(child._timing.pacing, 'raf', '3rd consecutive rAF must recover back to raf');
+            assert.equal(child._timing.pacingSwitches, 2, 'pacingSwitches must increment to 2 on recovery');
+            assert.equal(child._lastPacingSwitch?.reason, 'raf_recovered');
+
+            // Unfreeze rAF and verify blur -> immediate timeout -> focus -> raf recovery
+            rafFrozen = false;
+            winListeners.get('blur')?.();
+            assert.equal(child._timing.pacing, 'timeout', 'window blur must immediately switch to timeout');
+            assert.equal(child._timing.pacingSwitches, 3);
+            assert.equal(child._lastPacingSwitch?.reason, 'blur');
+
+            winListeners.get('focus')?.();
+            await new Promise((r) => setTimeout(r, 150));
+            assert.equal(child._timing.pacing, 'raf', 'window focus + 3 consecutive rAFs must recover to raf');
+            assert.equal(child._timing.pacingSwitches, 4);
+            assert.equal(child._lastPacingSwitch?.reason, 'raf_recovered');
+        } finally {
+            child._stopDrawLoop();
+            for (const t of rafTimers.values()) clearTimeout(t);
+            rafTimers.clear();
+        }
+        assert.equal(docListeners.has('visibilitychange'), false, 'visibilitychange listener must be cleaned up');
+        assert.equal(winListeners.has('blur'), false, 'blur listener must be cleaned up');
+        assert.equal(winListeners.has('focus'), false, 'focus listener must be cleaned up');
+    } finally {
+        globalThis.JSWindowActorChild = prevActor;
+        globalThis.Services = prevServices;
+    }
+});
+
+test('camera pack sync & self-check run strictly post-launch without blocking browser startup', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-post-launch-'));
+    try {
+        const preset = { presetId: 'mac-mba13-m1', os: 'macos', deviceModel: 'MacBook Air (M1, 2020)' };
+        const opts = { width: 960, height: 720, fps: 30 };
+
+        // 1. Cold dir: prepareFacecamDiskConfig writes config.json + empty action, reports hasDiskPack=false
+        const cold = prepareFacecamDiskConfig('prof-cold', opts, { facecamRoot: tmpRoot, preset });
+        assert.equal(cold.hasDiskPack, false);
+        assert.equal(cold.ok, false);
+        assert.equal(cold.label, 'FaceTime HD Camera');
+        assert.equal(fs.existsSync(path.join(cold.dir, 'config.json')), true);
+        assert.equal(fs.readFileSync(path.join(cold.dir, 'action'), 'utf8'), '');
+
+        // 2. Write a pack with preserveAction=true: must not wipe an already-triggered action file
+        fs.writeFileSync(path.join(cold.dir, 'action'), '{"action":"blink","ms":900}');
+        const written = writeFacecamDiskPack(
+            'prof-cold',
+            opts,
+            { idle: ['AAAA'], blink: ['BBBB'] },
+            { facecamRoot: tmpRoot, preset, preserveAction: true }
+        );
+        assert.equal(written.ok, true);
+        assert.equal(fs.readFileSync(path.join(cold.dir, 'action'), 'utf8'), '{"action":"blink","ms":900}');
+
+        // 3. Warm dir: prepareFacecamDiskConfig detects existing idle.json + actions.json and clears stale action
+        const warm = prepareFacecamDiskConfig('prof-cold', opts, { facecamRoot: tmpRoot, preset });
+        assert.equal(warm.hasDiskPack, true);
+        assert.equal(warm.ok, true);
+        assert.equal(fs.readFileSync(path.join(warm.dir, 'action'), 'utf8'), '');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+
+    // 4. server.mjs launchLocalBrowserWindowImpl must NOT await loadCameraPack before firefox.launchPersistentContext
+    const serverSrc = fs.readFileSync(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'server.mjs'), 'utf8');
+    const fnStart = serverSrc.indexOf('async function launchLocalBrowserWindowImpl');
+    const launchCtxIdx = serverSrc.indexOf('firefox.launchPersistentContext(', fnStart);
+    assert.ok(fnStart > 0 && launchCtxIdx > fnStart, 'launchLocalBrowserWindowImpl and launchPersistentContext must exist');
+    const preLaunchSegment = serverSrc.slice(fnStart, launchCtxIdx);
+    assert.ok(preLaunchSegment.includes('prepareFacecamDiskConfig('), 'pre-launch must use fast prepareFacecamDiskConfig');
+    assert.ok(!preLaunchSegment.includes('loadCameraPack('), 'pre-launch must NOT call loadCameraPack before launchPersistentContext');
+    assert.ok(!preLaunchSegment.includes('writeFacecamDiskPack('), 'pre-launch must NOT call writeFacecamDiskPack before launchPersistentContext');
+
+    // Post-launch timer runs loadCameraPack + runEnvironmentSelfCheck after launchPersistentContext and is cleaned up
+    const postLaunchStart = serverSrc.indexOf('postLaunchCameraTimer = setTimeout', launchCtxIdx);
+    const postLaunchEnd = serverSrc.indexOf('session.postLaunchCameraTimer = postLaunchCameraTimer;', postLaunchStart);
+    assert.ok(postLaunchStart > launchCtxIdx && postLaunchEnd > postLaunchStart, 'postLaunchCameraTimer must be scheduled after launchPersistentContext');
+    const postLaunchWindow = serverSrc.slice(postLaunchStart, postLaunchEnd);
+    assert.ok(postLaunchWindow.includes('await loadCameraPack('), 'post-launch task must perform loadCameraPack asynchronously');
+    assert.ok(postLaunchWindow.includes('runEnvironmentSelfCheck'), 'post-launch task must run environment self-check');
+    assert.ok(serverSrc.includes('clearTimeout(session.postLaunchCameraTimer)'), 'cleanupSession must clear postLaunchCameraTimer');
+
+    // 5. child.sys.mjs must hot-install on CamInj:PackUpdated when pack arrives after launch
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+    assert.ok(childSrc.includes('this._maybeInstall(true)'), 'CamInj:PackUpdated must hot-install when pack arrives post-launch');
+});
+
+const seedSyntheticLocalDiffusionPack = (profileDir, { recordingBatch = 'user-real-01', tag = 'DIFF' } = {}) => {
+    const diffDir = path.join(profileDir, 'packs', 'diffusion');
+    fs.mkdirSync(path.join(diffDir, 'idle'), { recursive: true });
+    const makeFakeJpeg = (label) => {
+        const body = Buffer.from(`${tag}:${label}`.padEnd(40, 'X'), 'utf8');
+        return Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), body, Buffer.from([0xff, 0xd9])]);
+    };
+    const frames = { idle: DIFFUSION_PACK_EXPECTED_IDLE };
+    for (let i = 0; i < DIFFUSION_PACK_EXPECTED_IDLE; i += 1) {
+        fs.writeFileSync(path.join(diffDir, 'idle', `frame_${String(i).padStart(4, '0')}.jpg`), makeFakeJpeg(`idle_${i}`));
+    }
+    for (const act of DIFFUSION_PACK_REQUIRED_ACTIONS) {
+        frames[act] = DIFFUSION_PACK_EXPECTED_ACTION_FRAMES;
+        const actDir = path.join(diffDir, act);
+        fs.mkdirSync(actDir, { recursive: true });
+        for (let i = 0; i < DIFFUSION_PACK_EXPECTED_ACTION_FRAMES; i += 1) {
+            fs.writeFileSync(path.join(actDir, `frame_${String(i).padStart(4, '0')}.jpg`), makeFakeJpeg(`${act}_${i}`));
+        }
+    }
+    const manifest = {
+        generatedAt: new Date().toISOString(),
+        size: '1280x720',
+        packSource: 'diffusion',
+        recordingBatch,
+        frames,
+        gates: { passed: true }
+    };
+    fs.writeFileSync(path.join(diffDir, 'manifest.json'), JSON.stringify(manifest, null, 2));
+    return {
+        diffDir,
+        expectedIdle0B64: makeFakeJpeg('idle_0').toString('base64'),
+        expectedTurn0B64: makeFakeJpeg('turn_0').toString('base64')
+    };
+};
+
+test('config.json writes preserve packSource, recordingBatch, and custom fields even when opts.preset is passed', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-cfg-preserve-'));
+    try {
+        const profileId = 'camoufox-preserve-test';
+        const profileDir = path.join(tmpRoot, profileId);
+        fs.mkdirSync(profileDir, { recursive: true });
+        fs.writeFileSync(path.join(profileDir, 'config.json'), JSON.stringify({
+            mode: 'pack',
+            packSource: 'diffusion',
+            recordingBatch: 'user-real-01',
+            customKeepField: 'keep-me-42'
+        }, null, 2));
+
+        const preset = {
+            presetId: 'mac-mbp16-m4-max-16c-128g',
+            deviceModel: 'MacBook Pro 16" (M4 Max, 2024)',
+            os: 'macos'
+        };
+        const seeded = prepareFacecamDiskConfig(
+            profileId,
+            { width: 1280, height: 720, fps: 30 },
+            { facecamRoot: tmpRoot, preset, os: 'macos' }
+        );
+        assert.equal(seeded.packSource, 'diffusion');
+        assert.equal(seeded.recordingBatch, 'user-real-01');
+        const cfgAfterSeed = JSON.parse(fs.readFileSync(path.join(profileDir, 'config.json'), 'utf8'));
+        assert.equal(cfgAfterSeed.packSource, 'diffusion', 'prepareFacecamDiskConfig must preserve packSource with opts.preset');
+        assert.equal(cfgAfterSeed.recordingBatch, 'user-real-01', 'prepareFacecamDiskConfig must preserve recordingBatch');
+        assert.equal(cfgAfterSeed.customKeepField, 'keep-me-42', 'prepareFacecamDiskConfig must preserve custom fields');
+        assert.equal(cfgAfterSeed.cameraModel.presetId, 'mac-mbp16-m4-max-16c-128g');
+
+        const written = writeFacecamDiskPack(
+            profileId,
+            { width: 1280, height: 720, fps: 30 },
+            { idle: ['AAAA'], turn: ['BBBB'] },
+            { facecamRoot: tmpRoot, preset, os: 'macos', preserveAction: true }
+        );
+        assert.equal(written.ok, true);
+        const cfgAfterWrite = JSON.parse(fs.readFileSync(path.join(profileDir, 'config.json'), 'utf8'));
+        assert.equal(cfgAfterWrite.packSource, 'diffusion', 'writeFacecamDiskPack must preserve packSource with opts.preset');
+        assert.equal(cfgAfterWrite.recordingBatch, 'user-real-01', 'writeFacecamDiskPack must preserve recordingBatch');
+        assert.equal(cfgAfterWrite.customKeepField, 'keep-me-42', 'writeFacecamDiskPack must preserve custom fields');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('local verified packs/diffusion refuses remote pack overwrite, logs pack_source=local-diffusion, and prioritizes local pack in server.mjs', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-diff-protect-'));
+    try {
+        const profileId = 'camoufox-diff-protect';
+        const profileDir = path.join(tmpRoot, profileId);
+        const packLogPath = path.join(tmpRoot, 'pack.log');
+        const { expectedIdle0B64, expectedTurn0B64 } = seedSyntheticLocalDiffusionPack(profileDir, {
+            recordingBatch: 'user-real-01',
+            tag: 'DIFF272'
+        });
+
+        // Even with NO config.json at all, readVerifiedLocalDiffusionPack validates and loads the local pack
+        const verified = readVerifiedLocalDiffusionPack(profileDir, { loadFrames: true });
+        assert.ok(verified, 'verified local diffusion pack must load without config.json');
+        assert.equal(verified.idleCount, DIFFUSION_PACK_EXPECTED_IDLE);
+        assert.equal(verified.actionNames.length, DIFFUSION_PACK_REQUIRED_ACTIONS.length);
+        assert.equal(verified.flat.idle[0], expectedIdle0B64);
+
+        // Simulate stale legacy 29.6MB pack sitting on disk + missing packSource in config.json
+        fs.writeFileSync(path.join(profileDir, 'config.json'), JSON.stringify({ mode: 'pack' }, null, 2));
+        fs.writeFileSync(path.join(profileDir, 'idle.json'), JSON.stringify(['LEGACY_OLD_IDLE']));
+        fs.writeFileSync(path.join(profileDir, 'actions.json'), JSON.stringify({ turn: ['LEGACY_OLD_TURN'] }));
+
+        const preset = {
+            presetId: 'mac-mbp16-m4-max-16c-128g',
+            deviceModel: 'MacBook Pro 16" (M4 Max, 2024)',
+            os: 'macos'
+        };
+        // Attempting to write a remote/legacy pack MUST be refused and replaced by verified local diffusion pack
+        const res = writeFacecamDiskPack(
+            profileId,
+            { width: 1280, height: 720, fps: 30 },
+            { idle: ['REMOTE_LEGACY_FRAME'], turn: ['REMOTE_LEGACY_TURN'] },
+            { facecamRoot: tmpRoot, preset, os: 'macos', preserveAction: true, packLogPath }
+        );
+        assert.equal(res.ok, true);
+        assert.equal(res.rejectedRemoteOverwrite, true, 'must reject overwriting local verified diffusion pack');
+        assert.equal(res.packSource, 'diffusion');
+        assert.equal(res.idleCount, DIFFUSION_PACK_EXPECTED_IDLE);
+        assert.equal(res.actionNames.length, DIFFUSION_PACK_REQUIRED_ACTIONS.length);
+
+        const cfg = JSON.parse(fs.readFileSync(path.join(profileDir, 'config.json'), 'utf8'));
+        assert.equal(cfg.packSource, 'diffusion', 'config.json must recover packSource=diffusion from local pack');
+        assert.equal(cfg.recordingBatch, 'user-real-01');
+
+        const idleDisk = JSON.parse(fs.readFileSync(path.join(profileDir, 'idle.json'), 'utf8'));
+        const actionsDisk = JSON.parse(fs.readFileSync(path.join(profileDir, 'actions.json'), 'utf8'));
+        assert.equal(idleDisk.length, DIFFUSION_PACK_EXPECTED_IDLE);
+        assert.equal(idleDisk[0], expectedIdle0B64, 'idle.json must hold local diffusion frame, not remote legacy frame');
+        assert.equal(actionsDisk.turn[0], expectedTurn0B64, 'actions.json must hold local diffusion frame, not remote legacy frame');
+
+        const logText = fs.readFileSync(packLogPath, 'utf8');
+        assert.ok(logText.includes('pack_source=local-diffusion'), `pack.log must record pack_source=local-diffusion, got: ${logText}`);
+
+        // Verify server.mjs loadCameraPack prioritizes local packs/diffusion without gating on config.json.packSource
+        const serverSrc = fs.readFileSync(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'server.mjs'), 'utf8');
+        const fnStart = serverSrc.indexOf('const loadCameraPack = async');
+        const fnEnd = serverSrc.indexOf('import {\n    FACECAM_ROOT', fnStart);
+        const fnBody = serverSrc.slice(fnStart, fnEnd > fnStart ? fnEnd : fnStart + 4200);
+        const diffIdx = fnBody.indexOf('readVerifiedLocalDiffusionPack');
+        const remoteIdx = fnBody.indexOf('resolveCameraPackNodes()');
+        assert.ok(diffIdx > 0 && remoteIdx > diffIdx, 'loadCameraPack must check local diffusion pack before remote nodes');
+        assert.ok(!fnBody.includes("cfgDoc?.packSource === 'diffusion'"), 'loadCameraPack must not gate local diffusion pack on config.json.packSource');
+        assert.ok(fnBody.includes("packSource: 'local-diffusion'"), 'loadCameraPack must log pack_source=local-diffusion');
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+});
+
+test('sync-studio-app preserves runtime sources.json profile bindings unless --reset-sources is passed', () => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-sync-sources-'));
+    try {
+        const srcPath = path.join(tmpRoot, 'repo-sources.json');
+        const dstPath = path.join(tmpRoot, 'app-sources.json');
+        const repoDoc = {
+            default: null,
+            profiles: {
+                acc001: { mode: 'image', fps: 25, width: 1280, height: 720 }
+            }
+        };
+        const runtimeDoc = {
+            default: null,
+            profiles: {
+                acc001: { mode: 'image', fps: 25, width: 1280, height: 720 },
+                'jlzefspaft815@gmail.com': { mode: 'pack', packSource: 'diffusion', width: 1280, height: 720, fps: 30 }
+            }
+        };
+        fs.writeFileSync(srcPath, JSON.stringify(repoDoc, null, 2));
+        fs.writeFileSync(dstPath, JSON.stringify(runtimeDoc, null, 2));
+
+        // 1. Default sync MUST preserve runtime-added & modified bindings
+        const merged = mergeCameraSourcesDoc(repoDoc, runtimeDoc, { resetSources: false });
+        assert.ok('jlzefspaft815@gmail.com' in merged.profiles, 'runtime profile must survive merge');
+        assert.equal(merged.profiles['jlzefspaft815@gmail.com'].packSource, 'diffusion');
+
+        const resPreserve = syncCameraSourcesFile(srcPath, dstPath, { resetSources: false });
+        assert.equal(resPreserve.preserved, true);
+        assert.deepEqual(resPreserve.lostProfiles, []);
+        assert.deepEqual(resPreserve.mutatedProfiles, []);
+        assert.deepEqual(resPreserve.beforeProfiles, ['acc001', 'jlzefspaft815@gmail.com']);
+        assert.deepEqual(resPreserve.afterProfiles, ['acc001', 'jlzefspaft815@gmail.com']);
+
+        // 2. Explicit --reset-sources overwrites with repo template
+        const resReset = syncCameraSourcesFile(srcPath, dstPath, { resetSources: true });
+        assert.equal(resReset.resetSources, true);
+        assert.deepEqual(resReset.afterProfiles, ['acc001']);
+    } finally {
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });

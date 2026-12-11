@@ -180,15 +180,34 @@ def evaluate_and_render(metrics: dict) -> tuple[bool, list[str], str]:
     fm_has = isinstance(fm_exc, (int, float))
     fm_ok = bool(fmtf.get("pass")) if fm_has else True
 
+    camera_mode = metrics.get("cameraMode") or kdiag.get("mode") or "pack"
+    is_live_mode = camera_mode == "live"
+    live_gate = metrics.get("liveGate") if isinstance(metrics.get("liveGate"), dict) else None
+
     geom = metrics.get("geometryGate") or {}
     geom_bg_diff = geom.get("backgroundDiff")
     geom_edge_shift = geom.get("backgroundEdgeShiftPx")
     geom_face_p95 = geom.get("faceGradientP95")
-    geom_has = any(isinstance(v, (int, float)) for v in (geom_bg_diff, geom_edge_shift, geom_face_p95))
+    geom_has = (not is_live_mode) and any(
+        isinstance(v, (int, float)) for v in (geom_bg_diff, geom_edge_shift, geom_face_p95)
+    )
     geom_bg_ok = isinstance(geom_bg_diff, (int, float)) and geom_bg_diff <= 1.0
     geom_edge_ok = isinstance(geom_edge_shift, (int, float)) and geom_edge_shift <= 2.0
     geom_face_ok = isinstance(geom_face_p95, (int, float)) and geom_face_p95 >= 85.0
     geom_ok = (geom_bg_ok and geom_edge_ok and geom_face_ok) if geom_has else True
+
+    live_gate_ok = True
+    if is_live_mode and live_gate:
+        lg_fps = live_gate.get("liveFps")
+        lg_p95 = live_gate.get("liveE2eP95Ms")
+        lg_fdr = live_gate.get("faceDetectRate")
+        lg_seq = bool(live_gate.get("swapSeqAdvance"))
+        lg_fb = live_gate.get("fallbackCount")
+        lg_fps_ok = isinstance(lg_fps, (int, float)) and lg_fps >= 20.0
+        lg_p95_ok = isinstance(lg_p95, (int, float)) and lg_p95 <= 120.0
+        lg_fdr_ok = isinstance(lg_fdr, (int, float)) and lg_fdr >= 0.9
+        lg_fb_ok = isinstance(lg_fb, (int, float)) and lg_fb == 0
+        live_gate_ok = bool(lg_fps_ok and lg_p95_ok and lg_fdr_ok and lg_seq and lg_fb_ok)
 
     def red_fail(label: str = "FAIL") -> str:
         return f"\x1b[31m🔴 {label}\x1b[0m" if sys.stdout.isatty() else f"🔴 {label}"
@@ -316,7 +335,47 @@ def evaluate_and_render(metrics: dict) -> tuple[bool, list[str], str]:
                 "PASS" if fm_ok else "FAIL",
             )
         )
-    if geom_has:
+    if is_live_mode and live_gate:
+        lg_fps = live_gate.get("liveFps")
+        lg_p95 = live_gate.get("liveE2eP95Ms")
+        lg_fdr = live_gate.get("faceDetectRate")
+        lg_seq_ok = bool(live_gate.get("swapSeqAdvance"))
+        lg_fb = live_gate.get("fallbackCount")
+        rows.extend(
+            [
+                (
+                    "实时帧率 (liveFps)",
+                    f"{fmt_num(lg_fps, '{:.2f}')} fps",
+                    ">= 20 fps",
+                    "PASS" if (isinstance(lg_fps, (int, float)) and lg_fps >= 20.0) else red_fail("FAIL"),
+                ),
+                (
+                    "实时端到端延迟 (liveE2eP95Ms)",
+                    f"{fmt_num(lg_p95, '{:.1f}')} ms",
+                    "<= 120 ms",
+                    "PASS" if (isinstance(lg_p95, (int, float)) and lg_p95 <= 120.0) else red_fail("FAIL"),
+                ),
+                (
+                    "人脸检出率 (faceDetectRate)",
+                    f"{fmt_num(lg_fdr * 100 if isinstance(lg_fdr, (int, float)) else None, '{:.1f}')}%",
+                    ">= 90.0%",
+                    "PASS" if (isinstance(lg_fdr, (int, float)) and lg_fdr >= 0.9) else red_fail("FAIL"),
+                ),
+                (
+                    "帧序号递增 (swapSeqAdvance)",
+                    f"+{live_gate.get('swapSeqDelta', 0)} (end={live_gate.get('swapSeqEnd', 0)})",
+                    "持续增长",
+                    "PASS" if lg_seq_ok else red_fail("FAIL"),
+                ),
+                (
+                    "自动回退次数 (fallbackCount)",
+                    str(lg_fb if lg_fb is not None else "N/A"),
+                    "== 0",
+                    "PASS" if (isinstance(lg_fb, (int, float)) and lg_fb == 0) else red_fail("FAIL"),
+                ),
+            ]
+        )
+    elif geom_has:
         rows.append(
             (
                 "背景静止性 (backgroundDiff)",
@@ -351,7 +410,10 @@ def evaluate_and_render(metrics: dict) -> tuple[bool, list[str], str]:
             )
         )
 
-    all_ok = bool(size_ok and fps_ok and fpn_ok and bg_ok and expo_rstd_ok and expo_mdev_ok and ae_std_ok and ae_dev_ok and geom_ok)
+    if is_live_mode and live_gate:
+        all_ok = bool(size_ok and live_gate_ok)
+    else:
+        all_ok = bool(size_ok and fps_ok and fpn_ok and bg_ok and expo_rstd_ok and expo_mdev_ok and ae_std_ok and ae_dev_ok and geom_ok)
     return all_ok, warnings, format_table(rows)
 
 

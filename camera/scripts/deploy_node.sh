@@ -25,7 +25,7 @@ done
 
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$WS"
-cp -f "$SRC_DIR"/*.py "$SRC_DIR"/render_driving.sh "$WS"/ 2>/dev/null || true
+cp -f "$SRC_DIR"/*.py "$WS"/ 2>/dev/null || true
 
 cd "$WS"
 

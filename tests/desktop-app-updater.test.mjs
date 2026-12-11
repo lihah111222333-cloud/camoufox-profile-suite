@@ -783,3 +783,127 @@ test('real app hot-patch build lands camera modules only under shared/camera-inj
         fs.rmSync(built.tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('regression: admin & client hot-patches include every desktop/*.mjs runtime module (incl. camera-fingerprint.mjs) and pass static import resolution', () => {
+    const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+    const desktopDir = path.join(repoRoot, 'fingerprint', 'desktop');
+    const editionEntryFiles = new Set(['server.mjs', 'client-entry.mjs', 'cloud-client-server.mjs']);
+    const expectedDesktopRuntimeFiles = fs.readdirSync(desktopDir, { withFileTypes: true })
+        .filter((e) => e.isFile() && !e.name.startsWith('.') && !e.name.includes('.sync-') && /\.(mjs|py)$/i.test(e.name) && !editionEntryFiles.has(e.name))
+        .map((e) => e.name)
+        .sort();
+    assert.ok(expectedDesktopRuntimeFiles.includes('camera-fingerprint.mjs'), 'sanity: camera-fingerprint.mjs exists in fingerprint/desktop/');
+    assert.ok(expectedDesktopRuntimeFiles.includes('cloud-bridge.mjs'), 'sanity: cloud-bridge.mjs exists in fingerprint/desktop/');
+
+    const staticImportRe = /(?:^|\n)\s*import\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+    for (const edition of ['admin', 'client']) {
+        const built = buildAppHotPatch(edition, '9.9.9');
+        const extractDir = fs.mkdtempSync(path.join(os.tmpdir(), `cfx-patch-verify-${edition}-`));
+        try {
+            execFileSync('tar', ['-xzf', built.filePath, '-C', extractDir], { stdio: 'pipe' });
+            for (const fname of expectedDesktopRuntimeFiles) {
+                assert.ok(
+                    fs.existsSync(path.join(extractDir, 'desktop', fname)),
+                    `${edition} hot-patch missing desktop/${fname}`
+                );
+            }
+            assert.ok(fs.existsSync(path.join(extractDir, 'desktop', 'server.mjs')), `${edition} hot-patch missing desktop/server.mjs`);
+            if (edition === 'client') {
+                assert.ok(fs.existsSync(path.join(extractDir, 'desktop', 'local-server.mjs')), 'client hot-patch missing desktop/local-server.mjs');
+                assert.ok(fs.existsSync(path.join(extractDir, 'desktop', 'cloud-client-server.mjs')), 'client hot-patch missing desktop/cloud-client-server.mjs');
+            }
+
+            // Every static relative import inside desktop/*.mjs targeting desktop/, src/, or shared/ must resolve cleanly
+            for (const ent of fs.readdirSync(path.join(extractDir, 'desktop'), { withFileTypes: true })) {
+                if (!ent.isFile() || !ent.name.endsWith('.mjs')) continue;
+                const fileAbs = path.join(extractDir, 'desktop', ent.name);
+                const srcText = fs.readFileSync(fileAbs, 'utf8');
+                let m;
+                while ((m = staticImportRe.exec(srcText)) !== null) {
+                    const spec = m[1];
+                    const resolved = path.resolve(path.dirname(fileAbs), spec);
+                    const rel = path.relative(extractDir, resolved).replace(/\\/g, '/');
+                    if (rel.startsWith('desktop/') || rel.startsWith('src/') || rel.startsWith('shared/')) {
+                        assert.ok(
+                            fs.existsSync(resolved),
+                            `${edition} hot-patch broken static import: desktop/${ent.name} -> ${spec} (missing ${rel})`
+                        );
+                    }
+                }
+            }
+        } finally {
+            fs.rmSync(extractDir, { recursive: true, force: true });
+            fs.rmSync(built.tmpRoot, { recursive: true, force: true });
+        }
+    }
+});
+
+test('regression: client applyAppHotPatch rejects patch with missing static relative import before mutating live bundle', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-upd-import-preflight-'));
+    const suiteDir = path.join(tmp, 'suite');
+    const desktopDir = path.join(suiteDir, 'desktop');
+    fs.mkdirSync(desktopDir, { recursive: true });
+    fs.writeFileSync(path.join(desktopDir, 'package.json'), JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.49' }), 'utf8');
+    fs.writeFileSync(path.join(desktopDir, 'server.mjs'), 'export const ok = true;\n', 'utf8');
+
+    const badPatchBytes = buildPatchTarGz({
+        'desktop/package.json': JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.50' }),
+        'desktop/server.mjs': "import { missingFn } from './missing-runtime-module.mjs';\nexport const x = missingFn;\n"
+    });
+    const badSha = crypto.createHash('sha256').update(badPatchBytes).digest('hex');
+
+    const srv = http.createServer((req, res) => {
+        if (req.url?.startsWith('/api/releases/latest')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                ok: true,
+                release: {
+                    edition: 'admin',
+                    version: '1.1.50',
+                    notes: 'broken test patch',
+                    platforms: {
+                        universal: {
+                            filename: 'Camoufox-Studio-patch-1.1.50.tar.gz',
+                            kind: 'app-patch',
+                            size: badPatchBytes.length,
+                            sha256: badSha,
+                            downloadPath: '/api/releases/download/Camoufox-Studio-patch-1.1.50.tar.gz'
+                        }
+                    }
+                }
+            }));
+            return;
+        }
+        if (req.url === '/api/releases/download/Camoufox-Studio-patch-1.1.50.tar.gz') {
+            res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(badPatchBytes.length) });
+            res.end(badPatchBytes);
+            return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+    });
+
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const srvUrl = `http://127.0.0.1:${srv.address().port}`;
+
+    try {
+        const updater = createDesktopAppUpdater({
+            edition: 'admin',
+            currentVersion: '1.1.49',
+            baseDir: desktopDir,
+            parentPid: 0,
+            cacheDir: path.join(tmp, 'cache'),
+            getCloudConfig: () => ({ serverUrl: srvUrl, knockToken: '', tlsFingerprintSha256: '' })
+        });
+        await assert.rejects(
+            () => updater.installUpdate(),
+            /缺失的静态依赖模块/
+        );
+        // Live server.mjs and package.json must remain completely untouched
+        assert.equal(fs.readFileSync(path.join(desktopDir, 'server.mjs'), 'utf8'), 'export const ok = true;\n');
+        assert.equal(JSON.parse(fs.readFileSync(path.join(desktopDir, 'package.json'), 'utf8')).version, '1.1.49');
+    } finally {
+        await new Promise((r) => srv.close(r));
+        fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});

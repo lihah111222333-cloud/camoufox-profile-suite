@@ -46,6 +46,7 @@ export const ALLOWED_KEYS = Object.freeze({
     camera_pack_fetch: Object.freeze(['bytes', 'ms', 'ok', 'err_code']),
     camera_gum_error: Object.freeze(['err_name', 'phase']),
     camera_geometry_gate: Object.freeze(['backgroundDiff', 'edgeShiftPx', 'faceP95', 'ok']),
+    camera_pacing_switch: Object.freeze(['pacing', 'reason']),
     camera_telemetry_prune: Object.freeze(['removed'])
 });
 
@@ -80,6 +81,8 @@ const PHASE_ENUM = new Set(['extracting', 'generating', 'done', 'failed', 'start
 const CHANNEL_ENUM = new Set(['kernel', 'frames', 'page', 'none']);
 const ACTION_ENUM = new Set(['left', 'right', 'turn', 'up', 'down', 'nod', 'shake', 'mouth', 'blink', 'reset']);
 const GESTURE_FAIL_ENUM = new Set(['api_rejected', 'kernel_not_applied', 'timeout']);
+const PACING_ENUM = new Set(['raf', 'timeout']);
+const PACING_REASON_ENUM = new Set(['blur', 'focus', 'hidden', 'visible', 'watchdog_stall', 'raf_recovered', 'init', 'unknown']);
 
 const NUMERIC_FIELDS = new Set([
     'armed_ms',
@@ -251,6 +254,16 @@ function sanitizeFieldValue(key, value) {
         const low = String(value).trim().toLowerCase();
         if (GESTURE_FAIL_ENUM.has(low)) return low;
         return normalizeErrCode(low);
+    }
+
+    if (key === 'pacing') {
+        const low = String(value).trim().toLowerCase();
+        return PACING_ENUM.has(low) ? low : null;
+    }
+
+    if (key === 'reason') {
+        const low = String(value).trim().toLowerCase();
+        return PACING_REASON_ENUM.has(low) ? low : normalizeErrCode(low);
     }
 
     return normalizeShortString(value, MAX_SHORT_STRING_LEN);

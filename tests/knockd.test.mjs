@@ -175,7 +175,7 @@ test('wrong HMAC / wrong secret is rejected silently and clears state', async ()
     }
 });
 
-test('stale timestamp (now - 6000ms) and future timestamp (now + 6000ms) are rejected', async () => {
+test('timestamps within default ±60s clockSkewMs are accepted while >60s stale/future timestamps are rejected', async () => {
     const secret = crypto.randomBytes(32).toString('hex');
     const allowed = [];
     const events = [];
@@ -191,8 +191,10 @@ test('stale timestamp (now - 6000ms) and future timestamp (now + 6000ms) are rej
     await server.start();
     try {
         const [p1, p2, p3] = server.ports;
-        const staleTs = Date.now() - 6000;
-        const futureTs = Date.now() + 6000;
+
+        // Beyond ±60s clockSkewMs must be rejected
+        const staleTs = Date.now() - 62_000;
+        const futureTs = Date.now() + 62_000;
 
         await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret, timestampMs: staleTs }));
         await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
@@ -206,6 +208,55 @@ test('stale timestamp (now - 6000ms) and future timestamp (now + 6000ms) are rej
         assert.equal(allowed.length, 0);
         const skewRejects = events.filter((e) => e.type === 'reject' && e.reason === 'timestamp_skew');
         assert.equal(skewRejects.length, 2);
+
+        // Within ±60s clockSkewMs (e.g. -55s and +55s) must succeed when 3 steps arrive within 5s windowMs
+        const skewedPast = Date.now() - 55_000;
+        await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret, timestampMs: skewedPast }));
+        await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret, timestampMs: skewedPast + 50 }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret, timestampMs: skewedPast + 100 }));
+        assert.equal(await waitFor(() => allowed.length === 1), true, '-55s clock skew should be accepted');
+
+        const skewedFuture = Date.now() + 55_000;
+        const f1 = buildKnockPacket({ step: 1, port: p1, secret, timestampMs: skewedFuture });
+        const f2 = buildKnockPacket({ step: 2, port: p2, secret, timestampMs: skewedFuture + 50 });
+        const f3 = buildKnockPacket({ step: 3, port: p3, secret, timestampMs: skewedFuture + 100 });
+        await sendRawUdp(p1, f1);
+        await sendRawUdp(p2, f2);
+        await sendRawUdp(p3, f3);
+        assert.equal(await waitFor(() => allowed.length === 2), true, '+55s clock skew should be accepted');
+
+        // Replaying the +55s skewed packet must still be rejected as replay
+        await sendRawUdp(p1, f1);
+        await sleep(50);
+        assert.ok(events.some((e) => e.type === 'reject' && e.reason === 'replay'));
+    } finally {
+        await server.stop();
+    }
+});
+
+test('custom clockSkewMs override enforces tighter timestamp skew bound', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const events = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        windowMs: 5000,
+        clockSkewMs: 5000,
+        onAllowIp: (ip, ttlSec) => allowed.push({ ip, ttlSec }),
+        onEvent: (ev) => events.push(ev)
+    });
+
+    await server.start();
+    try {
+        const [p1, p2, p3] = server.ports;
+        await sendRawUdp(p1, buildKnockPacket({ step: 1, port: p1, secret, timestampMs: Date.now() - 6000 }));
+        await sendRawUdp(p2, buildKnockPacket({ step: 2, port: p2, secret }));
+        await sendRawUdp(p3, buildKnockPacket({ step: 3, port: p3, secret }));
+        await sleep(80);
+        assert.equal(allowed.length, 0);
+        assert.equal(events.filter((e) => e.type === 'reject' && e.reason === 'timestamp_skew').length, 1);
     } finally {
         await server.stop();
     }
@@ -323,13 +374,78 @@ test('scripts/knock-client.mjs sendKnockSequence works end-to-end against real U
             delayMs: cliOpts.delayMs
         });
         assert.equal(res.ok, true);
+        assert.equal(res.protocol, 'tcp');
         assert.equal(res.sent.length, 3);
         assert.ok(res.elapsedMs < 5000);
 
         const matched = await waitFor(() => allowed.length === 1);
-        assert.equal(matched, true, 'knock-client end-to-end sequence should trigger onAllowIp');
+        assert.equal(matched, true, 'knock-client end-to-end TCP sequence should trigger onAllowIp');
         assert.equal(allowed[0].ip, '127.0.0.1');
         assert.equal(allowed[0].ttlSec, 600);
+    } finally {
+        await server.stop();
+    }
+});
+
+test('TCP-only knock server accepts 3-step TCP sequence with zero reply bytes and rejects replay', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const events = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        protocol: 'tcp',
+        windowMs: 5000,
+        allowTtlSec: 900,
+        onAllowIp: (ip, ttlSec, meta) => allowed.push({ ip, ttlSec, meta }),
+        onEvent: (ev) => events.push(ev)
+    });
+
+    await server.start();
+    try {
+        const res = await sendKnockSequence({
+            host: '127.0.0.1',
+            ports: server.ports,
+            secret,
+            delayMs: 20,
+            protocol: 'tcp'
+        });
+        assert.equal(res.ok, true);
+        assert.equal(res.protocol, 'tcp');
+
+        const matched = await waitFor(() => allowed.length === 1);
+        assert.equal(matched, true);
+        assert.equal(allowed[0].ip, '127.0.0.1');
+        assert.equal(allowed[0].meta.transport, 'tcp');
+        assert.equal(allowed[0].ttlSec, 900);
+
+        // Verify UDP fallback still works when a server only listens on UDP
+        const udpAllowed = [];
+        const udpOnly = createKnockServer({
+            bindHost: '127.0.0.1',
+            ports: [0, 0, 0],
+            secret,
+            protocol: 'udp',
+            windowMs: 5000,
+            onAllowIp: (ip, ttlSec, meta) => udpAllowed.push({ ip, ttlSec, meta })
+        });
+        await udpOnly.start();
+        try {
+            const fallbackRes = await sendKnockSequence({
+                host: '127.0.0.1',
+                ports: udpOnly.ports,
+                secret,
+                delayMs: 20,
+                protocol: 'auto'
+            });
+            assert.equal(fallbackRes.ok, true);
+            assert.equal(fallbackRes.protocol, 'udp');
+            assert.equal(await waitFor(() => udpAllowed.length === 1), true);
+            assert.equal(udpAllowed[0].meta.transport, 'udp');
+        } finally {
+            await udpOnly.stop();
+        }
     } finally {
         await server.stop();
     }
@@ -482,6 +598,7 @@ test('loadOrCreateKnockConfig auto-generates 0600 config with 3 distinct high po
         }
         assert.equal(first.config.secret.length, 64);
         assert.equal(first.config.windowMs, 5000);
+        assert.equal(first.config.clockSkewMs, 60_000);
         assert.equal(first.config.allowTtlSec, 3600);
         assert.equal(first.config.targetPort, 8443);
         assert.equal(first.config.nftTable, 'inet tp5_guard');

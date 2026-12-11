@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import dgram from 'node:dgram';
 import http from 'node:http';
+import net from 'node:net';
 import {
     DEFAULT_CLOUD_CONFIG,
     decodeKnockToken,
@@ -48,6 +49,7 @@ test('sendCloudKnockSequence delivers 3 signed UDP packets in order', async () =
             delayMs: 20
         });
         assert.equal(res.ok, true);
+        assert.equal(res.protocol, 'udp');
         await new Promise((r) => setTimeout(r, 80));
         assert.equal(received.length, 3);
         assert.equal(received[0].port, ports[0]);
@@ -59,6 +61,54 @@ test('sendCloudKnockSequence delivers 3 signed UDP packets in order', async () =
     } finally {
         for (const s of socks) {
             try { s.close(); } catch {}
+        }
+    }
+});
+
+test('sendCloudKnockSequence prefers TCP and delivers 3 signed TCP knock lines in order', async () => {
+    const received = [];
+    const servers = [];
+    const ports = [];
+    try {
+        for (let i = 0; i < 3; i++) {
+            const srv = net.createServer((conn) => {
+                const chunks = [];
+                let done = false;
+                const finish = () => {
+                    if (done) return;
+                    done = true;
+                    received.push({ port: srv.address().port, text: Buffer.concat(chunks).toString('utf8').trim() });
+                    conn.end();
+                };
+                conn.on('data', (c) => {
+                    chunks.push(c);
+                    if (c.includes(0x0a)) finish();
+                });
+                conn.on('end', finish);
+            });
+            await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+            servers.push(srv);
+            ports.push(srv.address().port);
+        }
+        const res = await sendCloudKnockSequence({
+            host: '127.0.0.1',
+            ports,
+            secret: 'test-secret-hex',
+            delayMs: 20
+        });
+        assert.equal(res.ok, true);
+        assert.equal(res.protocol, 'tcp');
+        await new Promise((r) => setTimeout(r, 80));
+        assert.equal(received.length, 3);
+        assert.equal(received[0].port, ports[0]);
+        assert.ok(received[0].text.startsWith('v1:1:'));
+        assert.equal(received[1].port, ports[1]);
+        assert.ok(received[1].text.startsWith('v1:2:'));
+        assert.equal(received[2].port, ports[2]);
+        assert.ok(received[2].text.startsWith('v1:3:'));
+    } finally {
+        for (const s of servers) {
+            await new Promise((r) => { try { s.close(() => r()); } catch { r(); } });
         }
     }
 });

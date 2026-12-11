@@ -3,6 +3,10 @@
 // and pushes frame packs + gesture actions to CamInjChild actors over JSWindowActor IPC.
 
 const DEFAULT_CONFIG = Object.freeze({
+  mode: "pack",
+  liveCapture: "daemon",
+  liveUrl: "http://127.0.0.1:18765/stream.bin",
+  swapUrl: "http://127.0.0.1:18765/swap",
   width: 640,
   height: 480,
   fps: 30,
@@ -16,12 +20,30 @@ const DEFAULT_CONFIG = Object.freeze({
 });
 
 const POLL_INTERVAL_MS = 200;
+const LIVE_RECONNECT_MS = 500;
+const LIVE_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const ACTION_DEBUG_LOG_PATH = "/tmp/facecam/action-debug.log";
 
 const activeActors = new Set();
 let pollTimer = null;
 let initialized = false;
 let actionPollCount = 0;
+
+const liveState = {
+  running: false,
+  connected: false,
+  url: "",
+  abortController: null,
+  reconnectTimer: null,
+  healthTimer: null,
+  lastHealth: null,
+  lastSeq: 0,
+  lastFrame: null,
+  framesForwarded: 0,
+  framesDropped: 0,
+  lastError: null,
+  gen: 0,
+};
 
 const state = {
   dir: null,
@@ -245,19 +267,30 @@ function resolveCandidateDirs() {
 function resolveActiveFacecamDir() {
   const candidates = resolveCandidateDirs();
   for (const dir of candidates) {
-    if (statFile(joinPath(dir, "idle.json"))) {
+    if (statFile(joinPath(dir, "config.json")) || statFile(joinPath(dir, "idle.json"))) {
       return dir;
     }
   }
-  // If an explicit dir was configured via pref/env even before idle.json lands, keep watching it.
+  // If an explicit dir was configured via pref/env even before config.json/idle.json lands, keep watching it.
   const explicit = getStringPrefSafe("camoufox.camera.dir", "") || getEnvSafe("CAMOUFOX_FACECAM_DIR");
   return explicit ? explicit.trim().replace(/\/+$/, "") : (candidates[0] || null);
 }
 
+function isEffectiveEnabled() {
+  if (state.config.mode === "live") {
+    return true;
+  }
+  return Boolean(state.enabled && state.idle.length > 0);
+}
+
 function syncPrefsFromState() {
   try {
-    const enabled = Boolean(state.enabled && state.idle.length > 0);
+    const enabled = isEffectiveEnabled();
     Services.prefs.setBoolPref("camoufox.camera.enabled", enabled);
+    Services.prefs.setStringPref("camoufox.camera.mode", state.config.mode || "pack");
+    Services.prefs.setStringPref("camoufox.camera.liveCapture", state.config.liveCapture || "daemon");
+    Services.prefs.setStringPref("camoufox.camera.liveUrl", state.config.liveUrl || DEFAULT_CONFIG.liveUrl);
+    Services.prefs.setStringPref("camoufox.camera.swapUrl", state.config.swapUrl || DEFAULT_CONFIG.swapUrl);
     Services.prefs.setIntPref("camoufox.camera.width", state.config.width);
     Services.prefs.setIntPref("camoufox.camera.height", state.config.height);
     Services.prefs.setIntPref("camoufox.camera.fps", state.config.fps);
@@ -294,6 +327,13 @@ function syncPrefsFromState() {
       "camoufox.kernel.parentStatus",
       JSON.stringify({
         enabled,
+        mode: state.config.mode || "pack",
+        liveUrl: state.config.liveUrl || DEFAULT_CONFIG.liveUrl,
+        liveConnected: liveState.connected,
+        liveSeq: liveState.lastSeq,
+        liveForwarded: liveState.framesForwarded,
+        liveDropped: liveState.framesDropped,
+        liveError: liveState.lastError,
         dir: state.dir,
         w: state.config.width,
         h: state.config.height,
@@ -319,11 +359,26 @@ function normalizeConfig(rawCfg) {
     return Number.isFinite(n) && n > 0 ? Math.round(n) : fb;
   };
   const cfg = rawCfg && typeof rawCfg === "object" ? rawCfg : {};
+  const mode = String(cfg.mode || "").trim().toLowerCase() === "live" ? "live" : "pack";
+  const rawCap = String(cfg.liveCapture || "").trim().toLowerCase();
+  const liveCapture = rawCap === "browser" ? "browser" : "daemon";
+  const rawLiveUrl = typeof cfg.liveUrl === "string" ? cfg.liveUrl.trim() : "";
+  const liveUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawLiveUrl)
+    ? rawLiveUrl
+    : DEFAULT_CONFIG.liveUrl;
+  const rawSwapUrl = typeof cfg.swapUrl === "string" ? cfg.swapUrl.trim() : "";
+  const swapUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawSwapUrl)
+    ? rawSwapUrl
+    : liveUrl.replace(/\/stream\.bin(?:\?.*)?$/i, "/swap");
   const deviceId = typeof cfg.deviceId === "string" && cfg.deviceId.trim() ? cfg.deviceId.trim() : DEFAULT_CONFIG.deviceId;
   const groupId = typeof cfg.groupId === "string" && cfg.groupId.trim() ? cfg.groupId.trim() : deviceId;
   const rawCount = Number(cfg.videoInputCount);
   const videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : DEFAULT_CONFIG.videoInputCount;
   return {
+    mode,
+    liveCapture,
+    liveUrl,
+    swapUrl,
     width: num(cfg.width, DEFAULT_CONFIG.width),
     height: num(cfg.height, DEFAULT_CONFIG.height),
     fps: Math.min(60, num(cfg.fps, DEFAULT_CONFIG.fps)),
@@ -473,13 +528,18 @@ function refreshFromDisk({ broadcastChanges = false } = {}) {
   if (state.pendingPackBroadcast && broadcastChanges && activeActors.size > 0) {
     state.pendingPackBroadcast = false;
     broadcast("CamInj:PackUpdated", {
-      enabled: state.enabled,
+      enabled: isEffectiveEnabled(),
+      mode: state.config.mode || "pack",
       dir: state.dir,
       config: state.config,
       idle: state.idle,
       actions: state.actions,
+      liveConnected: liveState.connected,
     });
   }
+
+  // Start or stop loopback live binary stream based on config.mode
+  syncLiveStreamLifecycle();
 
   // 4. action trigger file (tiny file ~40B; read every poll so rapid clicks within the same 1s mtime window never drop).
   // Only the polling loop (broadcastChanges=true) consumes & broadcasts action changes; non-broadcasting
@@ -598,6 +658,236 @@ function refreshFromDisk({ broadcastChanges = false } = {}) {
   }
 }
 
+function stopLiveStream() {
+  liveState.gen += 1;
+  liveState.running = false;
+  liveState.connected = false;
+  if (liveState.reconnectTimer) {
+    try { liveState.reconnectTimer.cancel(); } catch {}
+    liveState.reconnectTimer = null;
+  }
+  if (liveState.healthTimer) {
+    try { liveState.healthTimer.cancel(); } catch {}
+    liveState.healthTimer = null;
+  }
+  if (liveState.abortController) {
+    try { liveState.abortController.abort(); } catch {}
+    liveState.abortController = null;
+  }
+}
+
+async function pollLiveHealthOnce(expectedGen, streamUrl) {
+  if (!liveState.running || liveState.gen !== expectedGen || typeof fetch !== "function") return;
+  const healthUrl = String(streamUrl || DEFAULT_CONFIG.liveUrl).replace(/\/stream\.bin(?:\?.*)?$/i, "/health");
+  try {
+    const resp = await fetch(healthUrl, { cache: "no-store" });
+    if (!resp.ok) return;
+    const h = await resp.json();
+    if (!liveState.running || liveState.gen !== expectedGen) return;
+    liveState.lastHealth = {
+      liveFps: Number(h?.measuredFps ?? 0),
+      liveE2eP50Ms: Number(h?.e2eP50Ms ?? 0),
+      liveE2eP95Ms: Number(h?.e2eP95Ms ?? 0),
+      faceDetectRate: typeof h?.faceDetectRate === "number" ? h.faceDetectRate : (h?.faceDetected ? 1 : 0),
+      faceDetectWindow: Number(h?.faceDetectWindow ?? 0),
+      seq: Number(h?.seq ?? 0),
+      stageMs: h?.stageMs || null,
+      bridgeConnected: h?.bridgeConnected ?? null,
+      updatedAt: Date.now(),
+    };
+    if (activeActors.size > 0) {
+      broadcast("CamInj:LiveHealth", liveState.lastHealth);
+    }
+  } catch {
+    // ignore transient health poll errors
+  }
+}
+
+function ensureLiveHealthPolling(expectedGen, streamUrl) {
+  if (liveState.healthTimer) {
+    try { liveState.healthTimer.cancel(); } catch {}
+    liveState.healthTimer = null;
+  }
+  void pollLiveHealthOnce(expectedGen, streamUrl);
+  try {
+    const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    liveState.healthTimer = timer;
+    timer.initWithCallback(
+      {
+        notify() {
+          if (!liveState.running || liveState.gen !== expectedGen) {
+            try { timer.cancel(); } catch {}
+            return;
+          }
+          void pollLiveHealthOnce(expectedGen, streamUrl);
+        },
+      },
+      1000,
+      Ci.nsITimer.TYPE_REPEATING_SLACK
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function scheduleLiveReconnect(expectedGen, url) {
+  if (!liveState.running || liveState.gen !== expectedGen) return;
+  if (liveState.reconnectTimer) {
+    try { liveState.reconnectTimer.cancel(); } catch {}
+    liveState.reconnectTimer = null;
+  }
+  try {
+    const timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+    liveState.reconnectTimer = timer;
+    timer.initWithCallback(
+      {
+        notify() {
+          if (liveState.reconnectTimer === timer) {
+            liveState.reconnectTimer = null;
+          }
+          if (!liveState.running || liveState.gen !== expectedGen) return;
+          runLiveStreamLoop(expectedGen, url);
+        },
+      },
+      LIVE_RECONNECT_MS,
+      Ci.nsITimer.TYPE_ONE_SHOT
+    );
+  } catch (e) {
+    logInfo(`scheduleLiveReconnect failed: ${e}`);
+  }
+}
+
+async function runLiveStreamLoop(expectedGen, url) {
+  if (!liveState.running || liveState.gen !== expectedGen) return;
+  if (typeof fetch !== "function") {
+    liveState.lastError = "fetch unavailable in parent module";
+    return;
+  }
+  const ac = typeof AbortController === "function" ? new AbortController() : null;
+  liveState.abortController = ac;
+  try {
+    const resp = await fetch(url, {
+      cache: "no-store",
+      signal: ac ? ac.signal : undefined,
+    });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    if (!liveState.running || liveState.gen !== expectedGen) {
+      try { await resp.body.cancel(); } catch {}
+      return;
+    }
+    liveState.connected = true;
+    liveState.lastError = null;
+    syncPrefsFromState();
+    broadcast("CamInj:LiveStatus", {
+      connected: true,
+      error: null,
+      url,
+      ts: Date.now(),
+    });
+    logInfo(`live stream connected: ${url}`);
+
+    const reader = resp.body.getReader();
+    let buf = new Uint8Array(0);
+
+    while (liveState.running && liveState.gen === expectedGen) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+
+      // Append incoming chunk to accumulator
+      const merged = new Uint8Array(buf.byteLength + value.byteLength);
+      merged.set(buf, 0);
+      merged.set(value, buf.byteLength);
+      buf = merged;
+
+      // Parse all complete frames in buffer; drop intermediate ones and forward only newest
+      let offset = 0;
+      let newestFrame = null;
+      let parsedCount = 0;
+      while (buf.byteLength - offset >= 8) {
+        const view = new DataView(buf.buffer, buf.byteOffset + offset, 8);
+        const seq = view.getUint32(0, true);
+        const len = view.getUint32(4, true);
+        if (len === 0 || len > LIVE_MAX_FRAME_BYTES) {
+          throw new Error(`invalid live frame length: ${len}`);
+        }
+        if (buf.byteLength - offset < 8 + len) {
+          break;
+        }
+        // Copy exact frame slice so underlying buffer can be GC'd cleanly
+        const bytes = buf.slice(offset + 8, offset + 8 + len);
+        newestFrame = { seq, bytes, ts: Date.now() };
+        parsedCount += 1;
+        offset += 8 + len;
+      }
+
+      if (offset > 0) {
+        buf = offset === buf.byteLength ? new Uint8Array(0) : buf.slice(offset);
+      }
+
+      if (newestFrame) {
+        if (parsedCount > 1) {
+          liveState.framesDropped += parsedCount - 1;
+        }
+        liveState.lastSeq = newestFrame.seq;
+        liveState.lastFrame = newestFrame;
+        liveState.framesForwarded += 1;
+        if (activeActors.size > 0) {
+          broadcast("CamInj:LiveFrame", newestFrame);
+        }
+      }
+    }
+  } catch (e) {
+    if (liveState.running && liveState.gen === expectedGen) {
+      liveState.lastError = String(e?.message || e);
+      logInfo(`live stream disconnected (${url}): ${liveState.lastError}`);
+    }
+  } finally {
+    if (liveState.abortController === ac) {
+      liveState.abortController = null;
+    }
+    if (liveState.gen === expectedGen) {
+      liveState.connected = false;
+      syncPrefsFromState();
+      if (liveState.running) {
+        broadcast("CamInj:LiveStatus", {
+          connected: false,
+          error: liveState.lastError || "stream_closed",
+          url,
+          ts: Date.now(),
+        });
+        scheduleLiveReconnect(expectedGen, url);
+      }
+    }
+  }
+}
+
+function syncLiveStreamLifecycle() {
+  const wantLive =
+    state.config.mode === "live" &&
+    state.config.liveCapture !== "browser" &&
+    activeActors.size > 0;
+  const targetUrl = state.config.liveUrl || DEFAULT_CONFIG.liveUrl;
+  if (!wantLive) {
+    if (liveState.running) {
+      stopLiveStream();
+      syncPrefsFromState();
+    }
+    return;
+  }
+  if (liveState.running && liveState.url === targetUrl) {
+    return;
+  }
+  stopLiveStream();
+  liveState.running = true;
+  liveState.url = targetUrl;
+  const gen = liveState.gen;
+  ensureLiveHealthPolling(gen, targetUrl);
+  runLiveStreamLoop(gen, targetUrl);
+}
+
 function ensurePolling() {
   if (pollTimer) return;
   try {
@@ -627,6 +917,7 @@ export function initFacecamParent() {
       Services.obs.addObserver(
         {
           observe() {
+            stopLiveStream();
             if (pollTimer) {
               try { pollTimer.cancel(); } catch {}
               pollTimer = null;
@@ -641,8 +932,10 @@ export function initFacecamParent() {
   }
   refreshFromDisk({ broadcastChanges: false });
   ensurePolling();
+  syncLiveStreamLifecycle();
   return {
-    enabled: state.enabled,
+    enabled: isEffectiveEnabled(),
+    mode: state.config.mode || "pack",
     dir: state.dir,
     idleCount: state.idle.length,
     actionNames: Object.keys(state.actions),
@@ -654,6 +947,7 @@ export class CamInjParent extends JSWindowActorParent {
     activeActors.add(this);
     initFacecamParent();
     syncPrefsFromState();
+    syncLiveStreamLifecycle();
     if (isActionDebugEnabled()) {
       appendActionDebugLog({
         side: "parent",
@@ -666,6 +960,7 @@ export class CamInjParent extends JSWindowActorParent {
 
   didDestroy() {
     activeActors.delete(this);
+    syncLiveStreamLifecycle();
     if (isActionDebugEnabled()) {
       appendActionDebugLog({
         side: "parent",
@@ -723,13 +1018,20 @@ export class CamInjParent extends JSWindowActorParent {
     }
     if (msg.name === "CamInj:GetInit") {
       refreshFromDisk({ broadcastChanges: false });
+      syncLiveStreamLifecycle();
       const resp = {
-        enabled: Boolean(state.enabled && state.idle.length > 0),
+        enabled: isEffectiveEnabled(),
+        mode: state.config.mode || "pack",
+        liveCapture: state.config.liveCapture || "daemon",
         dir: state.dir,
         config: state.config,
         idle: state.idle,
         actions: state.actions,
         lastAction: state.lastActionPayload,
+        liveConnected: liveState.connected,
+        liveError: liveState.lastError,
+        liveHealth: liveState.lastHealth,
+        liveFrame: state.config.mode === "live" && state.config.liveCapture !== "browser" ? liveState.lastFrame : null,
         layer: getStringPrefSafe("camoufox.kernel.layer", "JSWindowActor"),
         realProbe: getBoolPrefSafe("camoufox.camera.realProbe", true),
         realProbeDone: getBoolPrefSafe("camoufox.camera.realProbeDone", false),
@@ -764,16 +1066,85 @@ export class CamInjParent extends JSWindowActorParent {
       logInfo(`realProbe recorded: ${result}`);
       return true;
     }
+    if (msg.name === "CamInj:SwapFrame") {
+      const d = msg.data && typeof msg.data === "object" ? msg.data : {};
+      const seq = Number(d.seq || 0);
+      const rawBytes = d.bytes;
+      const swapUrl =
+        typeof d.swapUrl === "string" && /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(d.swapUrl)
+          ? d.swapUrl
+          : (state.config.swapUrl || DEFAULT_CONFIG.swapUrl);
+      if (!rawBytes || typeof fetch !== "function") {
+        return { ok: false, seq, error: "swap_unavailable" };
+      }
+      return (async () => {
+        try {
+          const ac = typeof AbortController === "function" ? new AbortController() : null;
+          let timer = null;
+          if (ac) {
+            try {
+              timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+              timer.initWithCallback({ notify() { try { ac.abort(); } catch {} } }, 1500, Ci.nsITimer.TYPE_ONE_SHOT);
+            } catch {}
+          }
+          try {
+            const resp = await fetch(swapUrl, {
+              method: "POST",
+              headers: { "Content-Type": "image/jpeg" },
+              body: rawBytes instanceof Uint8Array ? rawBytes : new Uint8Array(rawBytes),
+              cache: "no-store",
+              signal: ac ? ac.signal : undefined,
+            });
+            if (!resp.ok) {
+              return { ok: false, seq, error: `HTTP ${resp.status}` };
+            }
+            const ab = await resp.arrayBuffer();
+            return {
+              ok: true,
+              seq,
+              bytes: new Uint8Array(ab),
+              swapMs: Number(resp.headers.get("X-Swap-Ms") || 0),
+              faceDetected: resp.headers.get("X-Face-Detected") === "1",
+            };
+          } finally {
+            if (timer) {
+              try { timer.cancel(); } catch {}
+            }
+          }
+        } catch (e) {
+          return { ok: false, seq, error: String(e?.message || e) };
+        }
+      })();
+    }
     if (msg.name === "CamInj:Status") {
+      const d = msg.data && typeof msg.data === "object" ? msg.data : {};
       try {
         Services.prefs.setStringPref(
           "camoufox.kernel.childStatus",
-          JSON.stringify(msg.data || {})
+          JSON.stringify(d)
         );
       } catch {
         // ignore
       }
-      logInfo(`child status: ${JSON.stringify(msg.data || {})}`);
+      if (state.dir && (d.mode || d.configuredMode || d.liveFallbackReason !== undefined)) {
+        try {
+          writeTextFileSync(
+            joinPath(state.dir, "live-runtime.json"),
+            JSON.stringify({
+              mode: d.mode || state.config.mode || "pack",
+              configuredMode: d.configuredMode || state.config.mode || "pack",
+              liveCapture: d.liveCapture || state.config.liveCapture || "daemon",
+              liveFallbackReason: d.liveFallbackReason ?? null,
+              liveLastFrameAgeMs: d.liveLastFrameAgeMs ?? null,
+              presentedFps: d.presentedFps ?? null,
+              updatedAt: new Date().toISOString(),
+            })
+          );
+        } catch {
+          // ignore
+        }
+      }
+      logInfo(`child status: ${JSON.stringify(d)}`);
       return true;
     }
     return null;

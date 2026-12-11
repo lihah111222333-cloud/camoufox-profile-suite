@@ -119,10 +119,10 @@ code{color:#7fd}
 <div id=s>准备中…</div>
 <div class=geom-diag id=geomDiag data-testid="camera-geometry-diag">
   <div class=geom-diag-title>
-    <span>诊断 · 几何一致性门禁</span>
+    <span id=geomDiagTitle>诊断 · 几何一致性门禁</span>
     <span class="geom-badge" id=geomOverallBadge>待采样</span>
   </div>
-  <div class=geom-grid>
+  <div class=geom-grid id=geomGrid>
     <div class=geom-card id=geomCardBgDiff data-metric="backgroundDiff">
       <div class=geom-label>backgroundDiff (≤ 1.0)</div>
       <div class=geom-val><span id=geomValBgDiff>--</span><span class=geom-badge id=geomBadgeBgDiff>--</span></div>
@@ -134,6 +134,28 @@ code{color:#7fd}
     <div class=geom-card id=geomCardFaceGrad data-metric="faceGradientP95">
       <div class=geom-label>faceGradientP95 (≥ 85)</div>
       <div class=geom-val><span id=geomValFaceGrad>--</span><span class=geom-badge id=geomBadgeFaceGrad>--</span></div>
+    </div>
+  </div>
+  <div class=geom-grid id=liveGateGrid style="display:none;grid-template-columns:repeat(5,minmax(0,1fr))">
+    <div class=geom-card id=liveCardFps data-metric="liveFps">
+      <div class=geom-label>liveFps (≥ 20)</div>
+      <div class=geom-val><span id=liveValFps>--</span><span class=geom-badge id=liveBadgeFps>--</span></div>
+    </div>
+    <div class=geom-card id=liveCardP95 data-metric="liveE2eP95Ms">
+      <div class=geom-label>liveE2eP95Ms (≤ 120ms)</div>
+      <div class=geom-val><span id=liveValP95>--</span><span class=geom-badge id=liveBadgeP95>--</span></div>
+    </div>
+    <div class=geom-card id=liveCardFaceRate data-metric="faceDetectRate">
+      <div class=geom-label>faceDetectRate (≥ 0.90)</div>
+      <div class=geom-val><span id=liveValFaceRate>--</span><span class=geom-badge id=liveBadgeFaceRate>--</span></div>
+    </div>
+    <div class=geom-card id=liveCardSeq data-metric="swapSeqAdvance">
+      <div class=geom-label>swapSeqAdvance (增长)</div>
+      <div class=geom-val><span id=liveValSeq>--</span><span class=geom-badge id=liveBadgeSeq>--</span></div>
+    </div>
+    <div class=geom-card id=liveCardFallback data-metric="fallbackCount">
+      <div class=geom-label>fallbackCount (== 0)</div>
+      <div class=geom-val><span id=liveValFallback>--</span><span class=geom-badge id=liveBadgeFallback>--</span></div>
     </div>
   </div>
 </div>
@@ -1051,32 +1073,62 @@ code{color:#7fd}
               metricsEl.textContent = JSON.stringify(view, null, 2);
             } catch (e) {}
             try {
+              var setCard = function (cardId, valId, badgeId, valStr, passFlag) {
+                var cardEl = document.getElementById(cardId);
+                var valEl = document.getElementById(valId);
+                var bEl = document.getElementById(badgeId);
+                if (valEl) valEl.textContent = valStr;
+                if (cardEl) {
+                  cardEl.classList.remove('pass', 'fail');
+                  if (passFlag === true) cardEl.classList.add('pass');
+                  else if (passFlag === false) cardEl.classList.add('fail');
+                }
+                if (bEl) {
+                  bEl.classList.remove('pass', 'fail');
+                  bEl.textContent = passFlag === true ? 'PASS' : (passFlag === false ? 'FAIL' : '--');
+                  if (passFlag === true) bEl.classList.add('pass');
+                  else if (passFlag === false) bEl.classList.add('fail');
+                }
+              };
+              var titleEl = document.getElementById('geomDiagTitle');
+              var geomGridEl = document.getElementById('geomGrid');
+              var liveGridEl = document.getElementById('liveGateGrid');
+              var ob = document.getElementById('geomOverallBadge');
+              var lg = lastResult && lastResult.cameraMode === 'live' && lastResult.liveGate ? lastResult.liveGate : null;
               var g = lastResult && lastResult.geometryGate ? lastResult.geometryGate : null;
-              if (g) {
-                var setCard = function (cardId, valId, badgeId, valStr, passFlag) {
-                  var cardEl = document.getElementById(cardId);
-                  var valEl = document.getElementById(valId);
-                  var bEl = document.getElementById(badgeId);
-                  if (valEl) valEl.textContent = valStr;
-                  if (cardEl) {
-                    cardEl.classList.remove('pass', 'fail');
-                    if (passFlag === true) cardEl.classList.add('pass');
-                    else if (passFlag === false) cardEl.classList.add('fail');
-                  }
-                  if (bEl) {
-                    bEl.classList.remove('pass', 'fail');
-                    bEl.textContent = passFlag === true ? 'PASS' : (passFlag === false ? 'FAIL' : '--');
-                    if (passFlag === true) bEl.classList.add('pass');
-                    else if (passFlag === false) bEl.classList.add('fail');
-                  }
-                };
+              if (lg) {
+                if (titleEl) titleEl.textContent = '诊断 · 实时换脸门禁 (live)';
+                if (geomGridEl) geomGridEl.style.display = 'none';
+                if (liveGridEl) liveGridEl.style.display = 'grid';
+                setCard('liveCardFps', 'liveValFps', 'liveBadgeFps',
+                  typeof lg.liveFps === 'number' ? lg.liveFps.toFixed(2) + ' fps' : 'N/A', lg.liveFpsPass);
+                setCard('liveCardP95', 'liveValP95', 'liveBadgeP95',
+                  typeof lg.liveE2eP95Ms === 'number' ? lg.liveE2eP95Ms.toFixed(1) + ' ms' : 'N/A', lg.liveE2eP95Pass);
+                setCard('liveCardFaceRate', 'liveValFaceRate', 'liveBadgeFaceRate',
+                  typeof lg.faceDetectRate === 'number' ? (lg.faceDetectRate * 100).toFixed(1) + '%' : 'N/A', lg.faceDetectRatePass);
+                setCard('liveCardSeq', 'liveValSeq', 'liveBadgeSeq',
+                  typeof lg.swapSeqDelta === 'number' ? ('+' + lg.swapSeqDelta + ' (' + lg.swapSeqEnd + ')') : 'N/A', lg.swapSeqPass);
+                setCard('liveCardFallback', 'liveValFallback', 'liveBadgeFallback',
+                  typeof lg.fallbackCount === 'number' ? String(lg.fallbackCount) : 'N/A', lg.fallbackCountPass);
+                if (ob) {
+                  ob.classList.remove('pass', 'fail');
+                  ob.textContent = lg.pass ? 'PASS' : 'FAIL';
+                  ob.classList.add(lg.pass ? 'pass' : 'fail');
+                }
+                var gdElLive = document.getElementById('geomDiag');
+                if (gdElLive && lastResult) {
+                  lastResult.diagPanelDom = gdElLive.innerText.replace(/\s+/g, ' ').trim();
+                }
+              } else if (g) {
+                if (titleEl) titleEl.textContent = '诊断 · 几何一致性门禁';
+                if (geomGridEl) geomGridEl.style.display = 'grid';
+                if (liveGridEl) liveGridEl.style.display = 'none';
                 setCard('geomCardBgDiff', 'geomValBgDiff', 'geomBadgeBgDiff',
                   typeof g.backgroundDiff === 'number' ? g.backgroundDiff.toFixed(4) : 'N/A', g.bgDiffPass);
                 setCard('geomCardEdgeShift', 'geomValEdgeShift', 'geomBadgeEdgeShift',
                   typeof g.backgroundEdgeShiftPx === 'number' ? g.backgroundEdgeShiftPx.toFixed(3) + ' px' : 'N/A', g.edgeShiftPass);
                 setCard('geomCardFaceGrad', 'geomValFaceGrad', 'geomBadgeFaceGrad',
                   typeof g.faceGradientP95 === 'number' ? g.faceGradientP95.toFixed(2) : 'N/A', g.faceGradPass);
-                var ob = document.getElementById('geomOverallBadge');
                 if (ob) {
                   ob.classList.remove('pass', 'fail');
                   ob.textContent = g.pass ? 'PASS' : 'FAIL';
@@ -1892,6 +1944,14 @@ code{color:#7fd}
             var edgeMinX = Infinity, edgeMaxX = -Infinity, edgeSamples = 0;
             var faceGradCanvas = null, faceGradCtx = null, faceGradRect = null;
             var faceGradVals = [];
+            var liveStartSeq = Number((window.__CAMERA_KERNEL__ && window.__CAMERA_KERNEL__.liveLastSeq) || 0);
+            var liveHealthSnap = null;
+            try {
+              fetch('/api/camera/live/health', { cache: 'no-store' })
+                .then(function (r) { return r.ok ? r.json() : null; })
+                .then(function (h) { if (h && h.ok) liveHealthSnap = h; })
+                .catch(function () {});
+            } catch (e) {}
             var lumaSeq = new Float64Array(EXPO_FRAMES);
             var lumaCount = 0;
             var warmupRemaining = 0;
@@ -2201,6 +2261,56 @@ code{color:#7fd}
               var expoRelPass = expoRelStdPct !== null && expoRelStdPct >= 0.2;
               var expoMaxPass = expoMaxDevPct !== null && expoMaxDevPct <= 2.5;
               var kDiagSnap = window.__CAMERA_KERNEL__ ? JSON.parse(JSON.stringify(window.__CAMERA_KERNEL__)) : null;
+              var cameraMode = (kDiagSnap && typeof kDiagSnap.mode === 'string') ? kDiagSnap.mode : 'pack';
+              var liveGate = null;
+              if (cameraMode === 'live') {
+                var lh = (kDiagSnap && kDiagSnap.liveHealth && typeof kDiagSnap.liveHealth === 'object')
+                  ? kDiagSnap.liveHealth
+                  : null;
+                var lhHttp = (liveHealthSnap && typeof liveHealthSnap === 'object') ? liveHealthSnap : null;
+                var lFpsRaw = (lh && typeof lh.liveFps === 'number') ? lh.liveFps
+                  : ((lhHttp && typeof lhHttp.measuredFps === 'number') ? lhHttp.measuredFps
+                    : ((kDiagSnap && typeof kDiagSnap.presentedFps === 'number') ? kDiagSnap.presentedFps : effectiveFps));
+                var lP95Raw = (lh && typeof lh.liveE2eP95Ms === 'number') ? lh.liveE2eP95Ms
+                  : ((lhHttp && typeof lhHttp.e2eP95Ms === 'number') ? lhHttp.e2eP95Ms : null);
+                var lFaceRateRaw = (lh && typeof lh.faceDetectRate === 'number') ? lh.faceDetectRate
+                  : ((lhHttp && typeof lhHttp.faceDetectRate === 'number') ? lhHttp.faceDetectRate : null);
+                var lEndSeq = Number((kDiagSnap && kDiagSnap.liveLastSeq) || (lh && lh.seq) || (lhHttp && lhHttp.seq) || 0);
+                var lSeqDelta = Math.max(0, lEndSeq - liveStartSeq);
+                var lFallbackCount = Number((kDiagSnap && kDiagSnap.fallbackCount) || 0);
+                var lFpsPass = typeof lFpsRaw === 'number' && isFinite(lFpsRaw) && lFpsRaw >= 20;
+                var lP95Pass = typeof lP95Raw === 'number' && isFinite(lP95Raw) && lP95Raw <= 120;
+                var lFacePass = typeof lFaceRateRaw === 'number' && isFinite(lFaceRateRaw) && lFaceRateRaw >= 0.9;
+                var lSeqPass = lSeqDelta > 0;
+                var lFbPass = lFallbackCount === 0;
+                liveGate = {
+                  mode: 'live',
+                  liveFps: roundNum(lFpsRaw, 2),
+                  liveFpsThreshold: '>= 20',
+                  liveFpsPass: lFpsPass,
+                  liveE2eP95Ms: roundNum(lP95Raw, 2),
+                  liveE2eP95Threshold: '<= 120ms',
+                  liveE2eP95Pass: lP95Pass,
+                  faceDetectRate: roundNum(lFaceRateRaw, 4),
+                  faceDetectRateThreshold: '>= 0.9',
+                  faceDetectRatePass: lFacePass,
+                  swapSeqStart: liveStartSeq,
+                  swapSeqEnd: lEndSeq,
+                  swapSeqDelta: lSeqDelta,
+                  swapSeqAdvance: lSeqPass,
+                  swapSeqPass: lSeqPass,
+                  fallbackCount: lFallbackCount,
+                  fallbackCountThreshold: '== 0',
+                  fallbackCountPass: lFbPass,
+                  stageMs: (lh && lh.stageMs) || (lhHttp && lhHttp.stageMs) || null,
+                  pass: Boolean(lFpsPass && lP95Pass && lFacePass && lSeqPass && lFbPass)
+                };
+                geometryGate.applicable = false;
+                geometryGate.mode = 'live';
+              } else {
+                geometryGate.applicable = true;
+                geometryGate.mode = cameraMode;
+              }
               var cfgW = (cfgSnapshot && cfgSnapshot.width) || null;
               var cfgH = (cfgSnapshot && cfgSnapshot.height) || null;
               var cfgFps = (cfgSnapshot && cfgSnapshot.fps) || (kDiagSnap && kDiagSnap.fps) || 30;
@@ -2323,6 +2433,8 @@ code{color:#7fd}
                   poissonGaussian: poissonGaussian,
                   vignette: vignette,
                   focusMtf: focusMtf,
+                  cameraMode: cameraMode,
+                  liveGate: liveGate,
                   geometryGate: geometryGate,
                   prnuPatch: prnuPatch,
                   psnr: PSNR_SKIP,
@@ -3190,6 +3302,19 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(out)))
             self.end_headers()
             self.wfile.write(out)
+            return
+        if self.path.startswith('/api/camera/live/health'):
+            try:
+                with urllib.request.urlopen('http://127.0.0.1:18765/health', timeout=0.5) as r:
+                    raw = r.read()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(raw)
+            except Exception as e:
+                self._send_json({"ok": False, "error": str(e)}, status=503)
             return
         if self.path.startswith('/snap-status'):
             out = json.dumps(SNAP_RESULTS, ensure_ascii=False).encode()

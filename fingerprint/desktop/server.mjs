@@ -17,7 +17,9 @@ const cameraLaunchState = new Map();   // profileId -> { injected, mode, at, err
 const cameraIdentityJobs = new Map();  // profileId -> { state, jobId, ... }
 const DEFAULT_CAMERA_LIVE_FEED_URL = process.env.CAMERA_FEED_URL || 'http://192.168.3.10:29291/frame.jpg';
 const CAMERA_IDENTITY_REMOTE_HOST = process.env.CAMERA_IDENTITY_HOST || 'spark-f9b3';
-const CAMERA_IDENTITY_REMOTE_PYTHON = process.env.CAMERA_IDENTITY_PYTHON || '~/facecam-build/LivePortrait/.venv/bin/python';
+const CAMERA_DIFFUSION_REMOTE_ROOT = process.env.CAMERA_DIFFUSION_ROOT || '~/faceswap-diffusion';
+const CAMERA_DIFFUSION_REMOTE_PYTHON = process.env.CAMERA_DIFFUSION_PYTHON || '~/faceswap-diffusion/.venv/bin/python';
+const CAMERA_RECORDINGS_ROOT = process.env.CAMERA_RECORDINGS_ROOT || path.join(os.homedir(), 'faceswap', 'recordings');
 const CAMERA_IDENTITY_SSH_OPTS = [
     '-o', 'BatchMode=yes',
     '-o', 'ServerAliveInterval=15',
@@ -45,7 +47,7 @@ const CAMERA_PACK_TIMEOUT_MS = Math.max(1000, Number(process.env.CAMERA_PACK_TIM
 const appendCameraPackLog = (entry) => {
     try {
         fs.mkdirSync('/tmp/facecam', { recursive: true });
-        const line = `${new Date().toISOString()} profile=${entry.profile || '-'} node=${entry.node || '-'} status=${entry.status ?? '-'} bytes=${entry.bytes ?? 0} ms=${entry.ms ?? 0} idle=${entry.idle ?? 0} actions=${entry.actions ?? 0} ok=${Boolean(entry.ok)}${entry.error ? ` err=${String(entry.error).replace(/\s+/g, ' ').slice(0, 160)}` : ''}\n`;
+        const line = `${new Date().toISOString()} profile=${entry.profile || '-'} node=${entry.node || '-'}${entry.packSource ? ` pack_source=${entry.packSource}` : ''} status=${entry.status ?? '-'} bytes=${entry.bytes ?? 0} ms=${entry.ms ?? 0} idle=${entry.idle ?? 0} actions=${entry.actions ?? 0} ok=${Boolean(entry.ok)}${entry.error ? ` err=${String(entry.error).replace(/\s+/g, ' ').slice(0, 160)}` : ''}\n`;
         fs.appendFileSync('/tmp/facecam/pack.log', line);
     } catch { /* ignore */ }
 };
@@ -357,7 +359,65 @@ const resolveCameraPackNodes = () => {
     if (envBase) return [envBase];
     return DEFAULT_CAMERA_PACK_NODES;
 };
+const readLocalDiffusionPackDir = (dir) => {
+    const res = readVerifiedLocalDiffusionPack(dir, { loadFrames: true });
+    return res ? res.flat : null;
+};
 const loadCameraPack = async (profileName, profileId = null) => {
+    // Always prioritize a verified local packs/diffusion/ pack regardless of config.json.packSource.
+    for (const key of [profileId, profileName].filter(Boolean)) {
+        try {
+            const dir = getFacecamDir(key);
+            const meta = readVerifiedLocalDiffusionPack(dir, { loadFrames: false });
+            if (meta) {
+                const cacheHit = [profileId, profileName]
+                    .filter(Boolean)
+                    .map((k) => cameraPackCache.get(k))
+                    .find((c) => c && c.packSource === 'diffusion' && c.diffDir === meta.diffDir && Array.isArray(c.pack?.idle) && c.pack.idle.length > 0 && c.actionCount > 0 && Date.now() - c.at < 120000);
+                if (cacheHit) {
+                    appendCameraPackLog({
+                        profile: profileName || profileId,
+                        node: `local-diffusion:${meta.diffDir}`,
+                        packSource: 'local-diffusion',
+                        status: 200,
+                        bytes: meta.bytes,
+                        ms: 0,
+                        idle: meta.idleCount,
+                        actions: meta.actionNames.length,
+                        ok: true
+                    });
+                    return cacheHit.pack;
+                }
+                const t0 = Date.now();
+                const loaded = readVerifiedLocalDiffusionPack(dir, { loadFrames: true });
+                if (loaded?.flat) {
+                    const ms = Date.now() - t0;
+                    appendCameraPackLog({
+                        profile: profileName || profileId,
+                        node: `local-diffusion:${loaded.diffDir}`,
+                        packSource: 'local-diffusion',
+                        status: 200,
+                        bytes: loaded.bytes,
+                        ms,
+                        idle: loaded.idleCount,
+                        actions: loaded.actionNames.length,
+                        ok: true
+                    });
+                    emitCameraTelemetry('camera_pack_fetch', { bytes: loaded.bytes, ms, ok: true, err_code: null }, profileId || profileName);
+                    const entry = {
+                        at: Date.now(),
+                        pack: loaded.flat,
+                        actionCount: loaded.actionNames.length,
+                        packSource: 'diffusion',
+                        diffDir: loaded.diffDir
+                    };
+                    if (profileName) cameraPackCache.set(profileName, entry);
+                    if (profileId) cameraPackCache.set(profileId, entry);
+                    return loaded.flat;
+                }
+            }
+        } catch { /* fallback to remote/disk */ }
+    }
     const cached = cameraPackCache.get(profileName);
     if (cached && Array.isArray(cached.pack?.idle) && cached.pack.idle.length > 0 && cached.actionCount > 0 && Date.now() - cached.at < 120000) {
         return cached.pack;
@@ -426,6 +486,7 @@ const loadCameraPack = async (profileName, profileId = null) => {
                     const diskMs = Date.now() - diskT0;
                     appendCameraPackLog({ profile: profileName, node: `disk:${dir}`, status: 200, bytes: diskBytes, ms: diskMs, idle: idleCount, actions: actionNames.length, ok: true });
                     emitCameraTelemetry('camera_pack_fetch', { bytes: diskBytes, ms: diskMs, ok: true, err_code: null }, profileId || profileName);
+                    Object.defineProperty(flat, '_fromDiskDir', { value: dir, enumerable: false });
                     return flat;
                 }
             }
@@ -447,6 +508,8 @@ import {
     writeFileAtomicSync,
     deriveCameraIds,
     resolveCameraModelForPreset,
+    readVerifiedLocalDiffusionPack,
+    prepareFacecamDiskConfig,
     writeFacecamDiskPack,
     writeFacecamAction
 } from './camera-fingerprint.mjs';
@@ -1097,6 +1160,179 @@ function getBundledCamoufoxRoot() {
     const suiteRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
     const candidate = path.join(suiteRoot, 'runtime', 'camoufox');
     return fs.existsSync(candidate) ? candidate : null;
+}
+
+const pendingFontsHydrationByDir = new Map();
+
+function hasInstalledCamoufoxFonts(browserDir) {
+    const fontsDir = path.join(browserDir, 'fonts');
+    if (!fs.existsSync(fontsDir)) return false;
+    if (fs.existsSync(path.join(fontsDir, '.hydrated'))) return true;
+    try {
+        let count = 0;
+        for (const ent of fs.readdirSync(fontsDir, { withFileTypes: true })) {
+            if (ent.isFile() && /\.(ttf|otf|ttc|woff2?)$/i.test(ent.name)) {
+                count += 1;
+                if (count >= 10) return true;
+            }
+        }
+    } catch {}
+    return false;
+}
+
+async function downloadFileToPath(urlString, dstPath, { expectedSha256 = '' } = {}) {
+    const res = await fetch(urlString, { redirect: 'follow' });
+    if (!res.ok || !res.body) {
+        throw new Error(`HTTP ${res.status} ${res.statusText} for ${urlString}`);
+    }
+    const tmpPath = `${dstPath}.part-${process.pid}-${Date.now()}`;
+    const hasher = expectedSha256 ? crypto.createHash('sha256') : null;
+    const out = fs.createWriteStream(tmpPath);
+    try {
+        for await (const chunk of res.body) {
+            const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+            if (hasher) hasher.update(buf);
+            if (!out.write(buf)) {
+                await new Promise((resolve) => out.once('drain', resolve));
+            }
+        }
+        await new Promise((resolve, reject) => {
+            out.on('finish', resolve);
+            out.on('error', reject);
+            out.end();
+        });
+        if (hasher) {
+            const actual = hasher.digest('hex').toLowerCase();
+            const expected = String(expectedSha256).trim().toLowerCase();
+            if (actual !== expected) {
+                throw new Error(`SHA-256 mismatch for ${urlString}: expected ${expected}, got ${actual}`);
+            }
+        }
+        fs.renameSync(tmpPath, dstPath);
+    } catch (err) {
+        try { out.destroy(); } catch {}
+        try { fs.rmSync(tmpPath, { force: true }); } catch {}
+        throw err;
+    }
+}
+
+async function extractFontsOnlyFromZip(zipPath, browserDir) {
+    const { default: AdmZip } = await import('adm-zip');
+    const zip = new AdmZip(zipPath);
+    const fontsRoot = path.resolve(browserDir, 'fonts');
+    fs.mkdirSync(fontsRoot, { recursive: true });
+    let files = 0;
+    let bytes = 0;
+    for (const entry of zip.getEntries()) {
+        if (entry.isDirectory) continue;
+        const norm = String(entry.entryName || '').replace(/\\/g, '/').replace(/^\.\/+/, '');
+        if (!norm.startsWith('fonts/')) continue;
+        const rel = norm.slice('fonts/'.length);
+        if (!rel || rel.includes('..') || rel.startsWith('/')) continue;
+        const dst = path.resolve(fontsRoot, ...rel.split('/'));
+        if (!dst.startsWith(fontsRoot + path.sep)) continue;
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        const data = entry.getData();
+        fs.writeFileSync(dst, data);
+        files += 1;
+        bytes += data.length;
+    }
+    return { files, bytes };
+}
+
+async function ensureBundledFontsHydrated(targetExecutableOrDir = null, { awaitRemoteDownload = false } = {}) {
+    if (String(process.env.CAMOUFOX_DISABLE_AUTO_FONTS || '').trim() === '1') return;
+    const candidateDirs = new Set();
+    if (targetExecutableOrDir) {
+        const p = path.resolve(targetExecutableOrDir);
+        const dir = fs.existsSync(p) && fs.statSync(p).isDirectory() ? p : path.dirname(p);
+        candidateDirs.add(dir);
+    }
+    const bundledRoot = getBundledCamoufoxRoot();
+    if (bundledRoot) {
+        try {
+            const cfgFile = path.join(bundledRoot, 'config.json');
+            if (fs.existsSync(cfgFile)) {
+                const cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+                if (cfg?.active_version) {
+                    candidateDirs.add(path.join(bundledRoot, cfg.active_version));
+                }
+            }
+        } catch {}
+    }
+
+    for (const browserDir of candidateDirs) {
+        if (hasInstalledCamoufoxFonts(browserDir)) continue;
+
+        const archivePath = path.join(browserDir, 'fonts.tar.zst');
+        const manifestPath = path.join(browserDir, 'fonts-manifest.json');
+        const hasLocalArchive = fs.existsSync(archivePath);
+        const hasManifest = fs.existsSync(manifestPath);
+        if (!hasLocalArchive && !hasManifest) continue;
+
+        let entry = pendingFontsHydrationByDir.get(browserDir);
+        if (!entry) {
+            const isRemote = !hasLocalArchive;
+            const promise = (async () => {
+                const startedAt = Date.now();
+                const stampPath = path.join(browserDir, 'fonts', '.hydrated');
+                let res;
+                if (hasLocalArchive) {
+                    const { extractTarZst } = await import('../src/utils/tar-zst.mjs');
+                    console.log(`[Camoufox Studio] Hydrating local bundled fonts (${archivePath})...`);
+                    res = await extractTarZst(archivePath, browserDir, { allowedTopPrefix: 'fonts' });
+                    try { fs.rmSync(archivePath, { force: true }); } catch {}
+                } else {
+                    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+                    const customUrl = String(process.env.CAMOUFOX_FONTS_URL || manifest.fontsArchiveUrl || '').trim();
+                    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-fonts-dl-'));
+                    try {
+                        if (customUrl) {
+                            const { extractTarZst } = await import('../src/utils/tar-zst.mjs');
+                            const dlZst = path.join(tmpDir, 'fonts.tar.zst');
+                            console.log(`[Camoufox Studio] Missing Camoufox fonts detected; downloading ${customUrl}...`);
+                            await downloadFileToPath(customUrl, dlZst, {
+                                expectedSha256: manifest.fontsArchiveSha256 || ''
+                            });
+                            res = await extractTarZst(dlZst, browserDir, { allowedTopPrefix: 'fonts' });
+                        } else if (manifest.downloadUrl) {
+                            const dlZip = path.join(tmpDir, 'camoufox-fonts-src.zip');
+                            console.log(`[Camoufox Studio] Missing Camoufox fonts detected; downloading from ${manifest.downloadUrl}...`);
+                            await downloadFileToPath(manifest.downloadUrl, dlZip, {
+                                expectedSha256: manifest.sha256 || ''
+                            });
+                            res = await extractFontsOnlyFromZip(dlZip, browserDir);
+                        } else {
+                            return null;
+                        }
+                    } finally {
+                        try { fs.rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+                    }
+                }
+                if (res && res.files > 0) {
+                    fs.mkdirSync(path.join(browserDir, 'fonts'), { recursive: true });
+                    fs.writeFileSync(stampPath, JSON.stringify({
+                        hydratedAt: new Date().toISOString(),
+                        files: res.files,
+                        bytes: res.bytes
+                    }) + '\n');
+                    console.log(`[Camoufox Studio] Installed ${res.files} Camoufox fonts (${(res.bytes / 1048576).toFixed(0)} MB) in ${((Date.now() - startedAt) / 1000).toFixed(1)}s`);
+                }
+                return res;
+            })().catch((err) => {
+                pendingFontsHydrationByDir.delete(browserDir);
+                console.warn(`[Camoufox Studio] Auto font hydration warning: ${err?.message || err}`);
+                return null;
+            });
+            entry = { promise, isRemote };
+            pendingFontsHydrationByDir.set(browserDir, entry);
+        }
+
+        // Always await fast local extraction; for remote background downloads, don't block browser launch unless requested.
+        if (!entry.isRemote || awaitRemoteDownload) {
+            await entry.promise;
+        }
+    }
 }
 
 function atomicCopyFileSync(src, dst) {
@@ -8237,6 +8473,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             );
         }
     }
+    if (browser?.executable) {
+        try {
+            await ensureBundledFontsHydrated(browser.executable);
+        } catch (err) {
+            console.warn(`[Camoufox Studio] Proceeding after bundled fonts hydration warning: ${err?.message || err}`);
+        }
+    }
     if (isLaunchCancelled()) {
         throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
     }
@@ -8913,6 +9156,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
         session.flushLiveSessionTabsNow = flushLiveSessionTabsNow;
         session.cleanupSession = () => {
+            if (session.postLaunchCameraTimer) {
+                clearTimeout(session.postLaunchCameraTimer);
+                session.postLaunchCameraTimer = null;
+            }
             if (session.selfCheckTimer) {
                 clearInterval(session.selfCheckTimer);
                 session.selfCheckTimer = null;
@@ -8971,47 +9218,29 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 const { firefox } = await import('playwright-core');
                 const geoPermissionPref = launchBundle.firefoxUserPrefs?.['permissions.default.geo'];
                 const shouldPassPlaywrightGeo = geoPermissionPref !== 0;
-                // 内核级摄像头注入：拉取帧包并落盘到 /tmp/facecam/<profileId>/，由 Camoufox 父进程 actor 读盘推送给子进程
+                // 内核级摄像头注入：启动前仅快速落盘 config.json（零网络等待、零大文件阻塞）；
+                // 素材帧包拉取/校验/热落盘与启动自检一律放到浏览器启动完成后异步执行，绝不阻塞或拖垮启动。
                 const cameraLaunchStartMs = Date.now();
+                const cameraProfileKey = String(profile?.id || profile?.name || 'default');
                 let cameraOptions = cameraInject
                     ? (cameraInject.resolveCameraOptions(undefined, profile?.name)
                         || (profile?.id ? cameraInject.resolveCameraOptions(undefined, profile.id) : null))
                     : null;
                 const cameraMode = String(cameraOptions?.mode || 'kernel').toLowerCase();
-                let kernelCameraFeed = null;
-                let cameraPackError = null;
+                let cameraDiskSeed = null;
                 if (cameraOptions) {
-                    const pack = await loadCameraPack(profile?.name || profile?.id, profile?.id);
-                    cameraPackError = pack?._packError || null;
                     try {
-                        // When pack loading failed / returned empty actions, do not silently fall back to static image
-                        const effectiveCameraOpts = cameraPackError
-                            ? { ...cameraOptions, image: null }
-                            : cameraOptions;
-                        kernelCameraFeed = writeFacecamDiskPack(
-                            profile?.id || profile?.name || 'default',
-                            effectiveCameraOpts,
-                            pack,
+                        cameraDiskSeed = prepareFacecamDiskConfig(
+                            cameraProfileKey,
+                            cameraOptions,
                             {
                                 preset,
                                 os: preset?.os || profile?.os || null,
                                 kycExternalWebcam: process.env.CAMERA_KYC_EXTERNAL_WEBCAM !== '0'
                             }
                         );
-                        if (kernelCameraFeed?.ok && (!Array.isArray(kernelCameraFeed.actionNames) || kernelCameraFeed.actionNames.length === 0)) {
-                            const errDoc = cameraPackError || {
-                                at: new Date().toISOString(),
-                                profile: profile?.name || null,
-                                profileId: profile?.id || null,
-                                reason: 'empty_actions_after_write',
-                                attempts: []
-                            };
-                            writeCameraPackError(errDoc);
-                            cameraPackError = errDoc;
-                            kernelCameraFeed = { ...kernelCameraFeed, ok: false, packError: errDoc };
-                        }
                     } catch (error) {
-                        console.error('[camera.kernel.disk.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
+                        console.error('[camera.kernel.seed.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
                     }
                 }
                 // 摄像头注入通过内核层 JSWindowActor + 页面 realm canvas.captureStream() 拦截 getUserMedia，禁止写入全局
@@ -9021,30 +9250,34 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     ...launchBundle.firefoxUserPrefs,
                     // Camoufox 加固默认关闭 canvas.captureStream —— 虚拟摄像头靠它采集画布，必须打开
                     'canvas.capturestream.enabled': true,
-                    ...(kernelCameraFeed?.ok
+                    ...(cameraDiskSeed
                         ? {
-                            'camoufox.camera.enabled': true,
-                            'camoufox.camera.dir': kernelCameraFeed.dir,
-                            'camoufox.camera.profile': String(profile?.id || profile?.name || 'default'),
-                            'camoufox.camera.width': kernelCameraFeed.width,
-                            'camoufox.camera.height': kernelCameraFeed.height,
-                            'camoufox.camera.fps': kernelCameraFeed.fps,
-                            'camoufox.camera.label': String(kernelCameraFeed.label || cameraOptions?.label || 'FaceTime HD Camera'),
-                            'camoufox.camera.deviceId': String(kernelCameraFeed.deviceId || cameraOptions?.deviceId || 'default'),
-                            'camoufox.camera.groupId': String(kernelCameraFeed.groupId || kernelCameraFeed.deviceId || ''),
-                            'camoufox.camera.maxWidth': kernelCameraFeed.maxWidth || 1280,
-                            'camoufox.camera.maxHeight': kernelCameraFeed.maxHeight || 720,
-                            'camoufox.camera.maxFps': kernelCameraFeed.maxFps || 30,
-                            'camoufox.camera.videoInputCount': Number.isInteger(kernelCameraFeed.videoInputCount) ? kernelCameraFeed.videoInputCount : 1,
+                            'camoufox.camera.enabled': Boolean(cameraDiskSeed.mode === 'live' || cameraDiskSeed.hasDiskPack),
+                            'camoufox.camera.mode': String(cameraDiskSeed.mode || 'pack'),
+                            'camoufox.camera.liveCapture': String(cameraDiskSeed.liveCapture || 'daemon'),
+                            'camoufox.camera.liveUrl': String(cameraDiskSeed.liveUrl || 'http://127.0.0.1:18765/stream.bin'),
+                            'camoufox.camera.swapUrl': String(cameraDiskSeed.swapUrl || 'http://127.0.0.1:18765/swap'),
+                            'camoufox.camera.dir': cameraDiskSeed.dir,
+                            'camoufox.camera.profile': cameraProfileKey,
+                            'camoufox.camera.width': cameraDiskSeed.width,
+                            'camoufox.camera.height': cameraDiskSeed.height,
+                            'camoufox.camera.fps': cameraDiskSeed.fps,
+                            'camoufox.camera.label': String(cameraDiskSeed.label || cameraOptions?.label || 'FaceTime HD Camera'),
+                            'camoufox.camera.deviceId': String(cameraDiskSeed.deviceId || cameraOptions?.deviceId || 'default'),
+                            'camoufox.camera.groupId': String(cameraDiskSeed.groupId || cameraDiskSeed.deviceId || ''),
+                            'camoufox.camera.maxWidth': cameraDiskSeed.maxWidth || 1280,
+                            'camoufox.camera.maxHeight': cameraDiskSeed.maxHeight || 720,
+                            'camoufox.camera.maxFps': cameraDiskSeed.maxFps || 30,
+                            'camoufox.camera.videoInputCount': Number.isInteger(cameraDiskSeed.videoInputCount) ? cameraDiskSeed.videoInputCount : 1,
                             'camoufox.camera.realProbe': process.env.CAMERA_REAL_PROBE !== '0'
                         }
                         : { 'camoufox.camera.enabled': false })
                 };
-                const launchEnv = kernelCameraFeed?.ok
+                const launchEnv = cameraDiskSeed
                     ? {
                         ...nativeLogEnv,
-                        CAMOUFOX_FACECAM_DIR: kernelCameraFeed.dir,
-                        CAMOUFOX_FACECAM_PROFILE: String(profile?.id || profile?.name || 'default')
+                        CAMOUFOX_FACECAM_DIR: cameraDiskSeed.dir,
+                        CAMOUFOX_FACECAM_PROFILE: cameraProfileKey
                     }
                     : nativeLogEnv;
                 const pwContext = await firefox.launchPersistentContext(browserDataDir, {
@@ -9065,95 +9298,27 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 });
                 session.pwContext = pwContext;
                 if (cameraOptions) {
-                    // Playwright addInitScript 注入已降级为仅日志，避免与内核层 JSWindowActor 覆盖互相打架
-                    const armed = Boolean(kernelCameraFeed?.ok);
-                    session.cameraInjected = armed;
-                    let initialSelfcheck = null;
-                    if (!armed) {
-                        const failDir = kernelCameraFeed?.dir || getFacecamDir(profile?.id || profile?.name || 'default');
-                        const failCheckPath = path.join(failDir, 'startup-check.json');
-                        const checkedAt = new Date().toISOString();
-                        const failReport = {
-                            ok: false,
-                            checkedAt,
-                            trigger: 'startup',
-                            durationMs: 0,
-                            profileId: profile?.id || '',
-                            profileName: profile?.name || '',
-                            cameraModel: kernelCameraFeed?.cameraModel || null,
-                            packError: cameraPackError || { reason: 'empty_pack_or_actions' },
-                            checks: {
-                                actionsLoaded: false
-                            },
-                            failures: ['actionsLoaded', '动作帧未加载'],
-                            history: [{
-                                checkedAt,
-                                trigger: 'startup',
-                                ok: false,
-                                failures: ['actionsLoaded', '动作帧未加载']
-                            }]
-                        };
-                        try {
-                            fs.mkdirSync(failDir, { recursive: true });
-                            writeFileAtomicSync(failCheckPath, JSON.stringify(failReport, null, 2));
-                        } catch { /* ignore */ }
-                        initialSelfcheck = {
-                            ok: false,
-                            checkedAt,
-                            trigger: 'startup',
-                            durationMs: 0,
-                            failures: failReport.failures,
-                            detail: {
-                                checks: failReport.checks,
-                                cameraModel: failReport.cameraModel,
-                                packError: failReport.packError
-                            },
-                            historyCount: 1,
-                            path: failCheckPath
-                        };
-                    }
+                    // 仅记录初始启动状态，素材校验与自检在启动返回后由 postLaunchCameraTimer 异步完成
+                    const seedArmed = Boolean(cameraDiskSeed?.mode === 'live' || cameraDiskSeed?.hasDiskPack);
+                    session.cameraInjected = seedArmed;
                     cameraLaunchState.set(profile?.id, {
-                        injected: armed,
+                        injected: seedArmed,
+                        pendingPackSync: true,
                         mode: 'kernel',
-                        dir: kernelCameraFeed?.dir || null,
-                        idleCount: kernelCameraFeed?.idleCount || 0,
-                        actions: kernelCameraFeed?.actionNames || [],
-                        cameraModel: kernelCameraFeed?.cameraModel || null,
-                        packError: cameraPackError || null,
-                        startup: initialSelfcheck,
-                        selfcheck: initialSelfcheck,
+                        dir: cameraDiskSeed?.dir || null,
+                        idleCount: 0,
+                        actions: [],
+                        cameraModel: cameraDiskSeed?.cameraModel || null,
+                        packError: null,
+                        startup: null,
+                        selfcheck: null,
                         at: new Date().toISOString(),
                         options: {
-                            w: kernelCameraFeed?.width || cameraOptions.width,
-                            h: kernelCameraFeed?.height || cameraOptions.height,
-                            fps: kernelCameraFeed?.fps || cameraOptions.fps
+                            w: cameraDiskSeed?.width || cameraOptions.width,
+                            h: cameraDiskSeed?.height || cameraOptions.height,
+                            fps: cameraDiskSeed?.fps || cameraOptions.fps
                         }
                     });
-                    const cameraArmedMs = Math.max(0, Date.now() - cameraLaunchStartMs);
-                    emitCameraTelemetry('camera_launch_inject', {
-                        mode: cameraMode,
-                        injected: armed,
-                        armed_ms: cameraArmedMs
-                    }, profile?.id || profile?.name);
-                    if (!armed) {
-                        emitCameraTelemetry('camera_selfcheck', {
-                            mode: cameraMode,
-                            ok: false,
-                            duration_ms: 0,
-                            fail_count: 1,
-                            fail_codes: ['actionsLoaded']
-                        }, profile?.id || profile?.name);
-                    }
-                    console.log('[camera.inject]', JSON.stringify({
-                        profile: profile?.name,
-                        profileId: profile?.id,
-                        armed,
-                        mode: 'kernel',
-                        dir: kernelCameraFeed?.dir || null,
-                        idleCount: kernelCameraFeed?.idleCount || 0,
-                        actions: kernelCameraFeed?.actionNames || [],
-                        packError: cameraPackError?.reason || null
-                    }));
                 }
                 if (isLaunchCancelled()) {
                     await session.closeAsync();
@@ -9313,10 +9478,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 // Always keep Tab 1 (`start.html` IP + fingerprint dashboard) active in the foreground on open
                 await startTab.bringToFront().catch(() => {});
 
-                // 已装配内核摄像头时自动打开自检页（默认开启；CAMERA_SELFTEST=0 可关闭）：
-                // 放在 attachStandardStudioContextHooks 与 startTab.bringToFront() 之后执行，
-                // 避免被 start.html 抢回焦点或因重复定时器开出多页；详细日志落盘 /tmp/facecam/selftest.log。
-                if (kernelCameraFeed?.ok && process.env.CAMERA_SELFTEST !== '0') {
+                // 浏览器启动返回后再异步执行：摄像头素材包拉取/校验/热落盘 + 自检页与 30s 周期自检。
+                // 全程脱离 launchLocalBrowserWindowImpl 的返回链与超时锁，绝不阻塞或影响启动。
+                if (cameraOptions) {
                     const selfTestUrl = String(process.env.CAMERA_SELFTEST_URL || 'http://127.0.0.1:18080/').trim() || 'http://127.0.0.1:18080/';
                     const selfTestPrefix = selfTestUrl.replace(/\/+$/, '');
                     const logPath = '/tmp/facecam/selftest.log';
@@ -9326,7 +9490,178 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             fs.appendFileSync(logPath, `${new Date().toISOString()} [${profile.id}] ${msg}\n`);
                         } catch { /* ignore */ }
                     };
-                    setTimeout(async () => {
+                    const postLaunchCameraTimer = setTimeout(async () => {
+                        session.postLaunchCameraTimer = null;
+                        if (session.closing || activeLocalProcesses.get(profile.id) !== session || !session.pwContext) {
+                            appendSelftestLog('skipped: session closed or replaced');
+                            return;
+                        }
+                        let kernelCameraFeed = null;
+                        let cameraPackError = null;
+                        let wroteFreshDiskPack = false;
+                        try {
+                            const pack = await loadCameraPack(profile?.name || profile?.id, profile?.id);
+                            if (session.closing || activeLocalProcesses.get(profile.id) !== session || !session.pwContext) {
+                                appendSelftestLog('skipped: session closed during pack sync');
+                                return;
+                            }
+                            cameraPackError = pack?._packError || null;
+                            const effectiveCameraOpts = cameraPackError
+                                ? { ...cameraOptions, image: null }
+                                : cameraOptions;
+                            if (
+                                !cameraPackError
+                                && cameraDiskSeed?.hasDiskPack
+                                && pack?._fromDiskDir
+                                && path.resolve(pack._fromDiskDir) === path.resolve(cameraDiskSeed.dir)
+                            ) {
+                                const { idleCount, actionNames } = normalizeCameraPack(pack);
+                                kernelCameraFeed = {
+                                    ...cameraDiskSeed,
+                                    ok: idleCount > 0 && actionNames.length > 0,
+                                    idleCount,
+                                    actionNames
+                                };
+                            } else {
+                                kernelCameraFeed = writeFacecamDiskPack(
+                                    cameraProfileKey,
+                                    effectiveCameraOpts,
+                                    pack,
+                                    {
+                                        preset,
+                                        os: preset?.os || profile?.os || null,
+                                        kycExternalWebcam: process.env.CAMERA_KYC_EXTERNAL_WEBCAM !== '0',
+                                        preserveAction: true,
+                                        ...(pack?._packSource ? { packSource: pack._packSource } : {})
+                                    }
+                                );
+                                wroteFreshDiskPack = Boolean(kernelCameraFeed?.ok);
+                            }
+                            if (kernelCameraFeed?.ok && (!Array.isArray(kernelCameraFeed.actionNames) || kernelCameraFeed.actionNames.length === 0)) {
+                                const errDoc = cameraPackError || {
+                                    at: new Date().toISOString(),
+                                    profile: profile?.name || null,
+                                    profileId: profile?.id || null,
+                                    reason: 'empty_actions_after_write',
+                                    attempts: []
+                                };
+                                writeCameraPackError(errDoc);
+                                cameraPackError = errDoc;
+                                kernelCameraFeed = { ...kernelCameraFeed, ok: false, packError: errDoc };
+                            }
+                        } catch (error) {
+                            console.error('[camera.kernel.disk.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
+                            cameraPackError = cameraPackError || {
+                                at: new Date().toISOString(),
+                                profile: profile?.name || null,
+                                profileId: profile?.id || null,
+                                reason: error?.message || 'disk_write_failed',
+                                attempts: []
+                            };
+                        }
+
+                        if (session.closing || activeLocalProcesses.get(profile.id) !== session || !session.pwContext) {
+                            appendSelftestLog('skipped: session closed after pack sync');
+                            return;
+                        }
+
+                        const armed = Boolean(kernelCameraFeed?.ok);
+                        session.cameraInjected = armed;
+                        let initialSelfcheck = null;
+                        if (!armed) {
+                            const failDir = kernelCameraFeed?.dir || cameraDiskSeed?.dir || getFacecamDir(cameraProfileKey);
+                            const failCheckPath = path.join(failDir, 'startup-check.json');
+                            const checkedAt = new Date().toISOString();
+                            const failReport = {
+                                ok: false,
+                                checkedAt,
+                                trigger: 'startup',
+                                durationMs: 0,
+                                profileId: profile?.id || '',
+                                profileName: profile?.name || '',
+                                cameraModel: kernelCameraFeed?.cameraModel || cameraDiskSeed?.cameraModel || null,
+                                packError: cameraPackError || { reason: 'empty_pack_or_actions' },
+                                checks: {
+                                    actionsLoaded: false
+                                },
+                                failures: ['actionsLoaded', '动作帧未加载'],
+                                history: [{
+                                    checkedAt,
+                                    trigger: 'startup',
+                                    ok: false,
+                                    failures: ['actionsLoaded', '动作帧未加载']
+                                }]
+                            };
+                            try {
+                                fs.mkdirSync(failDir, { recursive: true });
+                                writeFileAtomicSync(failCheckPath, JSON.stringify(failReport, null, 2));
+                            } catch { /* ignore */ }
+                            initialSelfcheck = {
+                                ok: false,
+                                checkedAt,
+                                trigger: 'startup',
+                                durationMs: 0,
+                                failures: failReport.failures,
+                                detail: {
+                                    checks: failReport.checks,
+                                    cameraModel: failReport.cameraModel,
+                                    packError: failReport.packError
+                                },
+                                historyCount: 1,
+                                path: failCheckPath
+                            };
+                        }
+                        cameraLaunchState.set(profile?.id, {
+                            injected: armed,
+                            pendingPackSync: false,
+                            mode: 'kernel',
+                            dir: kernelCameraFeed?.dir || cameraDiskSeed?.dir || null,
+                            idleCount: kernelCameraFeed?.idleCount || 0,
+                            actions: kernelCameraFeed?.actionNames || [],
+                            cameraModel: kernelCameraFeed?.cameraModel || cameraDiskSeed?.cameraModel || null,
+                            packError: cameraPackError || null,
+                            startup: initialSelfcheck,
+                            selfcheck: initialSelfcheck,
+                            at: new Date().toISOString(),
+                            options: {
+                                w: kernelCameraFeed?.width || cameraDiskSeed?.width || cameraOptions.width,
+                                h: kernelCameraFeed?.height || cameraDiskSeed?.height || cameraOptions.height,
+                                fps: kernelCameraFeed?.fps || cameraDiskSeed?.fps || cameraOptions.fps
+                            }
+                        });
+                        const cameraArmedMs = Math.max(0, Date.now() - cameraLaunchStartMs);
+                        emitCameraTelemetry('camera_launch_inject', {
+                            mode: cameraMode,
+                            injected: armed,
+                            armed_ms: cameraArmedMs
+                        }, profile?.id || profile?.name);
+                        if (!armed) {
+                            emitCameraTelemetry('camera_selfcheck', {
+                                mode: cameraMode,
+                                ok: false,
+                                duration_ms: 0,
+                                fail_count: 1,
+                                fail_codes: ['actionsLoaded']
+                            }, profile?.id || profile?.name);
+                        }
+                        console.log('[camera.inject]', JSON.stringify({
+                            profile: profile?.name,
+                            profileId: profile?.id,
+                            armed,
+                            mode: 'kernel',
+                            dir: kernelCameraFeed?.dir || cameraDiskSeed?.dir || null,
+                            idleCount: kernelCameraFeed?.idleCount || 0,
+                            actions: kernelCameraFeed?.actionNames || [],
+                            packError: cameraPackError?.reason || null
+                        }));
+
+                        if (!armed || process.env.CAMERA_SELFTEST === '0') {
+                            return;
+                        }
+
+                        // 等待窗口稳定及 bootstrap.sys.mjs 200ms 轮询消化刚落盘的帧包
+                        const settleMs = wroteFreshDiskPack ? 600 : 1200;
+                        await new Promise((r) => setTimeout(r, settleMs));
                         if (session.closing || activeLocalProcesses.get(profile.id) !== session || !session.pwContext) {
                             appendSelftestLog('skipped: session closed or replaced');
                             return;
@@ -9746,7 +10081,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             appendSelftestLog(`failed: ${error?.message || String(error)}`);
                             console.error('[camera.selftest.failed]', error?.message || error);
                         }
-                    }, 1200).unref?.();
+                    }, 0);
+                    postLaunchCameraTimer.unref?.();
+                    session.postLaunchCameraTimer = postLaunchCameraTimer;
                 }
 
                 // Non-blocking background capture of the 18-vector `start.html` live self-audit -> cloud telemetry
@@ -18339,7 +18676,7 @@ function writeStudioUrlHint(port) {
 }
 
 function inspectFacecamPackStatus(profileKey) {
-    const empty = { hasPack: false, actionCount: 0, idleCount: 0, actionNames: [], dir: null };
+    const empty = { hasPack: false, actionCount: 0, idleCount: 0, actionNames: [], packSource: null, recordingBatch: null, dir: null };
     if (!profileKey) return empty;
     try {
         const dir = getFacecamDir(profileKey);
@@ -18347,6 +18684,43 @@ function inspectFacecamPackStatus(profileKey) {
         const idlePath = path.join(dir, 'idle.json');
         let actionNames = [];
         let idleCount = 0;
+        let detectedPackSource = null;
+        let recordingBatch = null;
+        // Detect packSource from diffusion manifest, config.json, or identity-status.json
+        const diffManifestPath = path.join(dir, 'packs', 'diffusion', 'manifest.json');
+        if (fs.existsSync(diffManifestPath)) {
+            try {
+                const dm = JSON.parse(fs.readFileSync(diffManifestPath, 'utf8'));
+                if (dm && (dm.packSource === 'diffusion' || (dm.frames && Number(dm.frames.idle) >= 16))) {
+                    detectedPackSource = 'diffusion';
+                    if (typeof dm.recordingBatch === 'string' && dm.recordingBatch) {
+                        recordingBatch = dm.recordingBatch;
+                    }
+                }
+            } catch { /* ignore */ }
+        }
+        const cfgPath = path.join(dir, 'config.json');
+        if (!detectedPackSource && fs.existsSync(cfgPath)) {
+            try {
+                const cfgDoc = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+                if (cfgDoc?.packSource === 'diffusion' || cfgDoc?.packSource === 'legacy') {
+                    detectedPackSource = cfgDoc.packSource;
+                }
+            } catch { /* ignore */ }
+        }
+        const statusPath = path.join(dir, 'identity-status.json');
+        let statusDoc = null;
+        if (fs.existsSync(statusPath)) {
+            try {
+                statusDoc = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+                if (!detectedPackSource && (statusDoc?.packSource === 'diffusion' || statusDoc?.packSource === 'legacy')) {
+                    detectedPackSource = statusDoc.packSource;
+                }
+                if (!recordingBatch && typeof statusDoc?.recordingBatch === 'string' && statusDoc.recordingBatch) {
+                    recordingBatch = statusDoc.recordingBatch;
+                }
+            } catch { /* ignore */ }
+        }
         if (fs.existsSync(actionsPath) && fs.existsSync(idlePath)) {
             const idleDoc = JSON.parse(fs.readFileSync(idlePath, 'utf8'));
             const actionsDoc = JSON.parse(fs.readFileSync(actionsPath, 'utf8'));
@@ -18358,21 +18732,36 @@ function inspectFacecamPackStatus(profileKey) {
             }
         }
         if (idleCount > 0 && actionNames.length > 0) {
-            return { hasPack: true, actionCount: actionNames.length, idleCount, actionNames, dir };
+            return {
+                hasPack: true,
+                actionCount: actionNames.length,
+                idleCount,
+                actionNames,
+                packSource: detectedPackSource || 'legacy',
+                recordingBatch,
+                dir
+            };
         }
-        const statusPath = path.join(dir, 'identity-status.json');
-        if (fs.existsSync(statusPath)) {
-            const st = JSON.parse(fs.readFileSync(statusPath, 'utf8'));
+        if (statusDoc) {
+            const st = statusDoc;
             if (st?.state === 'done' && st?.actions && typeof st.actions === 'object') {
                 const names = Object.entries(st.actions)
                     .filter(([k, v]) => k !== 'idle' && Number(v) > 0)
                     .map(([k]) => k);
                 if (names.length > 0) {
-                    return { hasPack: true, actionCount: names.length, idleCount: Number(st.actions.idle || 0), actionNames: names, dir };
+                    return {
+                        hasPack: true,
+                        actionCount: names.length,
+                        idleCount: Number(st.actions.idle || 0),
+                        actionNames: names,
+                        packSource: detectedPackSource || 'legacy',
+                        recordingBatch,
+                        dir
+                    };
                 }
             }
         }
-        return { ...empty, dir };
+        return { ...empty, packSource: detectedPackSource, recordingBatch, dir };
     } catch {
         return empty;
     }
@@ -18443,6 +18832,8 @@ function formatIdentityStatusPublic(rec) {
         warnings: Array.isArray(rec.warnings) ? rec.warnings : [],
         error: rec.error || null,
         actions: rec.actions || null,
+        packSource: rec.packSource || null,
+        recordingBatch: rec.recordingBatch || null,
         logTail: Array.isArray(rec.logTail) ? rec.logTail.slice(-3) : []
     };
 }
@@ -18627,8 +19018,57 @@ async function distributeGesturesToAllNodes(onLog = null) {
     return { ok: true, manifestCheck: check };
 }
 
-function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portrait', size = '1280x720', frames = 32 }) {
+function resolveCameraRecordingDir(explicitDir = '') {
+    const clean = String(explicitDir || '').trim();
+    if (clean) {
+        const resolved = clean.startsWith('~') ? path.join(os.homedir(), clean.slice(1)) : path.resolve(clean);
+        if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) return resolved;
+        return null;
+    }
+    const root = CAMERA_RECORDINGS_ROOT;
+    if (!fs.existsSync(root)) return null;
+    try {
+        const entries = fs.readdirSync(root)
+            .map((name) => path.join(root, name))
+            .filter((p) => {
+                try {
+                    if (!fs.statSync(p).isDirectory()) return false;
+                    return fs.existsSync(path.join(p, 'idle')) && CAMERA_PACK_REQUIRED_ACTIONS.every((a) => fs.existsSync(path.join(p, a)));
+                } catch {
+                    return false;
+                }
+            })
+            .sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs);
+        return entries[0] || null;
+    } catch {
+        return null;
+    }
+}
+
+function resolveLocalCameraPython() {
+    const candidates = [
+        process.env.FACESWAP_PYTHON || '',
+        path.join(os.homedir(), 'faceswap', 'venv', 'bin', 'python'),
+        'python3'
+    ].filter(Boolean);
+    for (const c of candidates) {
+        if (c === 'python3' || fs.existsSync(c)) return c;
+    }
+    return 'python3';
+}
+
+function resolveCameraRepoScript(relPath) {
+    const candidates = [
+        path.resolve(__dirname, '../..', relPath),
+        path.resolve(__dirname, '..', relPath),
+        path.resolve(process.cwd(), relPath)
+    ];
+    return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+
+function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portrait', size = '1280x720', frames = 32, recordingDir = '', tier = 'fast' }) {
     const normalizedKind = String(kind || '').toLowerCase() === 'document' ? 'document' : 'portrait';
+    const normalizedTier = String(tier || 'fast').toLowerCase() === 'hq' ? 'hq' : 'fast';
     const dir = getFacecamDir(profileId);
     fs.mkdirSync(dir, { recursive: true });
     const imagePath = path.join(dir, 'identity.jpg');
@@ -18643,11 +19083,11 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
     const startedMs = Date.now();
     const jobId = `id_${startedMs}_${crypto.randomBytes(3).toString('hex')}`;
     const safeTag = String(profileId || 'default').replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 64) || 'default';
-    const remoteImagePath = `/tmp/identity_${safeTag}_${normalizedKind}_${startedMs}.jpg`;
-    const remoteExtractedPath = `/tmp/portrait_${safeTag}_${startedMs}.jpg`;
-    const remoteStatusPath = `/tmp/facecam/${safeTag}/gen-status.json`;
-    const remotePidPath = `/tmp/gen-${jobId}.pid`;
-    const remoteLogPath = `/tmp/gen-${jobId}.log`;
+    const localExtractedPath = path.join(dir, `portrait_${startedMs}.jpg`);
+    const localStatusPath = `/tmp/facecam/${safeTag}/gen-status.json`;
+    const localPidPath = path.join(dir, `gen-${jobId}.pid`);
+    const localLogPath = path.join(dir, `gen-${jobId}.log`);
+    const diffusionOutDir = path.join(dir, 'packs', 'diffusion');
 
     const prevStore = getIdentityStoreForProfile(profileId, profile);
     const byKind = {
@@ -18658,6 +19098,8 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
     const rec = {
         state: 'running',
         kind: normalizedKind,
+        packSource: 'diffusion',
+        recordingBatch: null,
         phase: normalizedKind === 'document' ? 'extracting' : 'generating',
         jobId,
         profileId,
@@ -18734,7 +19176,7 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
             rec.error = null;
         } else {
             rec.stage = rec.phase;
-            rec.error = errMsg || rec.error || '远端素材生成失败';
+            rec.error = errMsg || rec.error || 'diffusion 素材生成失败';
         }
         persist();
         if (state === 'done') {
@@ -18754,40 +19196,38 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
 
     (async () => {
         try {
-            // Step 1: SCP original full-res image with exit=255 exponential backoff retry
-            const scpRes = await runSshCommandWithRetry('scp', [
-                ...CAMERA_IDENTITY_SSH_OPTS,
-                imagePath,
-                `${CAMERA_IDENTITY_REMOTE_HOST}:${remoteImagePath}`
-            ], { timeoutMs: 45000 });
-            if (scpRes.code !== 0) {
-                finishJob('failed', `上传原图到远端节点失败（scp exit=${scpRes.code}）：${scpRes.stderr.trim().slice(0, 200)}`);
-                return;
-            }
-
             const safeSize = /^\d+x\d+$/i.test(String(size || '')) ? String(size).toLowerCase() : '1280x720';
             const [expectedW, expectedH] = safeSize.split('x').map((n) => Number(n));
-            const safeFrames = Math.max(8, Math.min(64, Number(frames) || 32));
-            let prepareInputPath = remoteImagePath;
+            const localPy = resolveLocalCameraPython();
+            const extractScript = resolveCameraRepoScript('camera/scripts/extract_portrait.py');
+            const diffusionScript = resolveCameraRepoScript('camera/live/diffusion_swap.py');
 
-            // Step 1.5 (kind=document): short idempotent SSH call to extract_portrait.py with retry
+            const resolvedRecordingDir = resolveCameraRecordingDir(recordingDir);
+            if (!resolvedRecordingDir) {
+                finishJob(
+                    'failed',
+                    `未找到已录制的 9 段动作素材批（请先运行 camera/live/record_actions.py 录制动作到 ${CAMERA_RECORDINGS_ROOT}，或通过 recordingDir 指定批次目录）`
+                );
+                return;
+            }
+            rec.recordingBatch = path.basename(resolvedRecordingDir);
+
+            let sourceFacePath = imagePath;
+
+            // Step 1.5 (kind=document): local SCRFD portrait extraction (camera/scripts/extract_portrait.py)
             if (normalizedKind === 'document') {
                 rec.phase = 'extracting';
                 rec.stage = 'extracting';
-                pushLog(`已上传证件原图 (${imageBuffer.length} bytes)，开始抠取证件人像`);
+                pushLog(`已接收证件原图 (${imageBuffer.length} bytes)，开始抠取证件人像`);
                 persist();
 
-                const extractCmd = [
-                    `${CAMERA_IDENTITY_REMOTE_PYTHON} -u ~/camera/scripts/extract_portrait.py`,
-                    `--image '${remoteImagePath}'`,
-                    `--out '${remoteExtractedPath}'`,
-                    `--size '${safeSize}'`
-                ].join(' ');
-                const extRes = await runSshCommandWithRetry('ssh', [
-                    ...CAMERA_IDENTITY_SSH_OPTS,
-                    CAMERA_IDENTITY_REMOTE_HOST,
-                    extractCmd
-                ], { timeoutMs: 60000 });
+                const extRes = await runSshCommandWithRetry(localPy, [
+                    '-u',
+                    extractScript,
+                    '--image', imagePath,
+                    '--out', localExtractedPath,
+                    '--size', safeSize
+                ], { maxRetries: 0, timeoutMs: 60000 });
 
                 let extractJson = null;
                 for (const line of extRes.stdout.split(/\r?\n/)) {
@@ -18811,7 +19251,7 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
                 }
 
                 if (extRes.code !== 0 || extractJson?.ok === false) {
-                    void runSshCommandWithRetry('ssh', [...CAMERA_IDENTITY_SSH_OPTS, CAMERA_IDENTITY_REMOTE_HOST, `rm -f '${remoteImagePath}' '${remoteExtractedPath}'`], { maxRetries: 1, timeoutMs: 10000 });
+                    try { if (fs.existsSync(localExtractedPath)) fs.unlinkSync(localExtractedPath); } catch { /* ignore */ }
                     const errMsg = extractJson?.error || rec.error || extRes.stderr.trim() || `证件抠图失败 (exit=${extRes.code})`;
                     pushLog(`[err] ${errMsg}`);
                     emittedExtracting = true;
@@ -18820,10 +19260,10 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
                     return;
                 }
 
-                pushLog(`证件人像抠图完成（原图人像 ${rec.facePx || '?'}px），开始生成动作素材`);
+                pushLog(`证件人像抠图完成（原图人像 ${rec.facePx || '?'}px），开始 diffusion 录播重绘`);
                 emittedExtracting = true;
                 emitIdentityTelemetry('extracting', { ok: true });
-                prepareInputPath = remoteExtractedPath;
+                sourceFacePath = localExtractedPath;
                 rec.phase = 'generating';
                 rec.stage = 'generating';
                 persist();
@@ -18832,96 +19272,76 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
             } else {
                 rec.phase = 'generating';
                 rec.stage = 'generating';
-                pushLog(`已上传人像原图 (${imageBuffer.length} bytes) 到 ${CAMERA_IDENTITY_REMOTE_HOST}`);
+                pushLog(`已接收人像原图 (${imageBuffer.length} bytes)，动作批=${rec.recordingBatch}，提交 diffusion_swap.py`);
                 persist();
             }
 
-            // Step 2: Submit remote generation via idempotent nohup (returns immediately, zero long-lived SSH dependency)
+            // Step 2: Submit diffusion_swap.py --mode full-pack via idempotent nohup (writes gen-status.json)
+            const shellEscape = (v) => `'${String(v).replace(/'/g, "'\\''")}'`;
             const genInnerCmd = [
-                `${CAMERA_IDENTITY_REMOTE_PYTHON} -u ~/camera/scripts/prepare_identity.py`,
-                `--image '${prepareInputPath}'`,
-                `--name '${safeTag}'`,
-                `--size '${safeSize}'`,
-                `--frames ${safeFrames}`,
-                `--status-file '${remoteStatusPath}'`,
-                '--skip-deploy'
+                shellEscape(localPy),
+                '-u',
+                shellEscape(diffusionScript),
+                '--device', 'gb10',
+                '--mode', 'full-pack',
+                '--tier', shellEscape(normalizedTier),
+                '--recording-dir', shellEscape(resolvedRecordingDir),
+                '--source-face', shellEscape(sourceFacePath),
+                '--out-dir', shellEscape(diffusionOutDir),
+                '--profile', shellEscape(safeTag),
+                '--status-file', shellEscape(localStatusPath),
+                '--size', shellEscape(safeSize),
+                '--host', shellEscape(CAMERA_IDENTITY_REMOTE_HOST),
+                '--remote-root', shellEscape(CAMERA_DIFFUSION_REMOTE_ROOT),
+                '--publish-remote'
             ].join(' ');
             const launchCmd = [
-                `mkdir -p '/tmp/facecam/${safeTag}'`,
-                'cd ~/facecam',
-                `if [ -f '${remotePidPath}' ] && kill -0 "$(cat '${remotePidPath}')" 2>/dev/null; then cat '${remotePidPath}'; else rm -f '${remoteStatusPath}'; nohup bash -lc "${genInnerCmd.replace(/"/g, '\\"')}; RC=\\$?; rm -f '${remoteImagePath}' '${remoteExtractedPath}'; exit \\$RC" > '${remoteLogPath}' 2>&1 < /dev/null & echo $! > '${remotePidPath}'; cat '${remotePidPath}'; fi`
+                `mkdir -p ${shellEscape(path.dirname(localStatusPath))} ${shellEscape(path.dirname(diffusionOutDir))}`,
+                `if [ -f ${shellEscape(localPidPath)} ] && kill -0 "$(cat ${shellEscape(localPidPath)})" 2>/dev/null; then cat ${shellEscape(localPidPath)}; else rm -f ${shellEscape(localStatusPath)}; nohup bash -lc "${genInnerCmd.replace(/"/g, '\\"')}" > ${shellEscape(localLogPath)} 2>&1 < /dev/null & echo $! > ${shellEscape(localPidPath)}; cat ${shellEscape(localPidPath)}; fi`
             ].join(' && ');
 
-            const launchRes = await runSshCommandWithRetry('ssh', [
-                ...CAMERA_IDENTITY_SSH_OPTS,
-                CAMERA_IDENTITY_REMOTE_HOST,
-                launchCmd
-            ], { timeoutMs: 25000 });
+            const launchRes = await runSshCommandWithRetry('bash', ['-lc', launchCmd], { maxRetries: 0, timeoutMs: 20000 });
             if (launchRes.code !== 0) {
-                finishJob('failed', `远端提交生成任务失败（ssh exit=${launchRes.code}）：${launchRes.stderr.trim().slice(0, 200)}`);
+                finishJob('failed', `启动 diffusion 录播重绘任务失败（exit=${launchRes.code}）：${launchRes.stderr.trim().slice(0, 200)}`);
                 return;
             }
-            const remotePid = Number(launchRes.stdout.trim().split(/\s+/).pop() || 0) || null;
-            pushLog(`已通过 nohup 启动远端生成任务 (pid=${remotePid || '?'})`);
+            const jobPid = Number(launchRes.stdout.trim().split(/\s+/).pop() || 0) || null;
+            pushLog(`已通过 nohup 启动 diffusion_swap.py --mode full-pack (pid=${jobPid || '?'}, tier=${normalizedTier})`);
             persist();
 
-            // Step 3: Poll remote gen-status.json via short SSH connections (max 10 minutes)
+            // Step 3: Poll local gen-status.json until done/failed (max 10 minutes)
             const pollDeadline = Date.now() + CAMERA_IDENTITY_POLL_MAX_MS;
-            let remoteFinalStatus = null;
+            let finalStatus = null;
             while (Date.now() < pollDeadline) {
                 await new Promise((r) => setTimeout(r, CAMERA_IDENTITY_POLL_INTERVAL_MS));
-                const pollCmd = [
-                    `ALIVE=0; if [ -f '${remotePidPath}' ] && kill -0 "$(cat '${remotePidPath}')" 2>/dev/null; then ALIVE=1; fi`,
-                    'echo "__ALIVE__=$ALIVE"',
-                    `if [ -f '${remoteStatusPath}' ]; then echo "__STATUS_BEGIN__"; cat '${remoteStatusPath}'; echo ""; echo "__STATUS_END__"; fi`,
-                    `if [ -f '${remoteLogPath}' ]; then echo "__LOG_BEGIN__"; tail -n 3 '${remoteLogPath}'; echo ""; echo "__LOG_END__"; fi`
-                ].join('; ');
-                const pollRes = await runSshCommandWithRetry('ssh', [
-                    ...CAMERA_IDENTITY_SSH_OPTS,
-                    CAMERA_IDENTITY_REMOTE_HOST,
-                    pollCmd
-                ], { timeoutMs: 20000 });
-                if (pollRes.code !== 0) {
-                    pushLog(`短连接轮询暂遇异常 (exit=${pollRes.code})，继续重试`);
-                    persist();
-                    continue;
-                }
+                const isAlive = jobPid ? isPidAlive(jobPid) : false;
 
-                const out = pollRes.stdout || '';
-                const aliveMatch = /__ALIVE__=(\d)/.exec(out);
-                const isAlive = aliveMatch ? aliveMatch[1] === '1' : false;
-                const statusMatch = /__STATUS_BEGIN__\r?\n([\s\S]*?)\r?\n__STATUS_END__/.exec(out);
-                const logMatch = /__LOG_BEGIN__\r?\n([\s\S]*?)\r?\n__LOG_END__/.exec(out);
-                if (logMatch) {
-                    const tailLines = logMatch[1].split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(-3);
-                    if (tailLines.length > 0) rec.logTail = tailLines;
+                if (fs.existsSync(localLogPath)) {
+                    try {
+                        const tailLines = fs.readFileSync(localLogPath, 'utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(-3);
+                        if (tailLines.length > 0) rec.logTail = tailLines;
+                    } catch { /* ignore */ }
                 }
 
                 let parsedStatus = null;
-                if (statusMatch && statusMatch[1].trim()) {
-                    try { parsedStatus = JSON.parse(statusMatch[1].trim()); } catch { /* partial write impossible with atomic rename, ignore */ }
+                if (fs.existsSync(localStatusPath)) {
+                    try {
+                        parsedStatus = JSON.parse(fs.readFileSync(localStatusPath, 'utf8'));
+                    } catch { /* atomic write; ignore transient read error */ }
                 }
 
                 if (parsedStatus) {
-                    if (normalizedKind !== 'document' || rec.facePx === null) {
-                        if (Number.isFinite(Number(parsedStatus.facePx))) rec.facePx = Number(parsedStatus.facePx);
-                        if (Array.isArray(parsedStatus.faceSize)) rec.faceSize = parsedStatus.faceSize;
-                        if (Number.isFinite(Number(parsedStatus.faceCount))) rec.faceCount = Number(parsedStatus.faceCount);
-                    }
-                    if (parsedStatus.restore && typeof parsedStatus.restore === 'object' && parsedStatus.restore.restore_used !== undefined) {
-                        restoreUsed = String(parsedStatus.restore.restore_used);
-                    }
                     if (Array.isArray(parsedStatus.warnings)) parsedStatus.warnings.forEach(addWarning);
                     if (parsedStatus.frames && typeof parsedStatus.frames === 'object' && Object.keys(parsedStatus.frames).length > 0) {
                         rec.actions = parsedStatus.frames;
                     }
                     if (parsedStatus.phase) {
                         rec.stage = parsedStatus.action ? `${parsedStatus.phase}:${parsedStatus.action}` : parsedStatus.phase;
-                        if (!emittedExtracting && parsedStatus.phase !== 'detecting') {
+                        if (!emittedExtracting) {
                             emittedExtracting = true;
                             emitIdentityTelemetry('extracting', { ok: true });
                         }
-                        if (!emittedGenerating && ['generating', 'enhancing', 'idle', 'manifest', 'done'].includes(parsedStatus.phase)) {
+                        if (!emittedGenerating && ['syncing', 'generating', 'pulling', 'validating', 'gating', 'manifest', 'swapping', 'done'].includes(parsedStatus.phase)) {
                             emittedGenerating = true;
                             emitIdentityTelemetry('generating', { ok: true });
                         }
@@ -18929,28 +19349,21 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
                     persist();
 
                     if (parsedStatus.phase === 'done' || parsedStatus.state === 'done') {
-                        remoteFinalStatus = parsedStatus;
+                        finalStatus = parsedStatus;
                         break;
                     }
                     if (parsedStatus.phase === 'failed' || parsedStatus.state === 'failed') {
-                        const errMsg = parsedStatus.error || '远端素材生成失败';
-                        finishJob('failed', errMsg);
+                        finishJob('failed', parsedStatus.error || 'diffusion 素材生成失败');
                         return;
                     }
                 }
 
                 if (!isAlive) {
-                    // Process exited: read full status file once more to avoid race
-                    const finalRead = await runSshCommandWithRetry('ssh', [
-                        ...CAMERA_IDENTITY_SSH_OPTS,
-                        CAMERA_IDENTITY_REMOTE_HOST,
-                        `cat '${remoteStatusPath}' 2>/dev/null || true`
-                    ], { timeoutMs: 15000 });
-                    if (finalRead.code === 0 && finalRead.stdout.trim()) {
+                    if (fs.existsSync(localStatusPath)) {
                         try {
-                            const st = JSON.parse(finalRead.stdout.trim());
+                            const st = JSON.parse(fs.readFileSync(localStatusPath, 'utf8'));
                             if (st.phase === 'done' || st.state === 'done') {
-                                remoteFinalStatus = st;
+                                finalStatus = st;
                                 if (st.frames) rec.actions = st.frames;
                                 if (Array.isArray(st.warnings)) st.warnings.forEach(addWarning);
                                 break;
@@ -18961,19 +19374,19 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
                             }
                         } catch { /* ignore */ }
                     }
-                    finishJob('failed', rec.error || rec.logTail[rec.logTail.length - 1] || '远端生成进程异常退出');
+                    finishJob('failed', rec.error || rec.logTail[rec.logTail.length - 1] || 'diffusion 生成进程异常退出');
                     return;
                 }
             }
 
-            if (!remoteFinalStatus) {
-                finishJob('failed', '远端素材生成超时（超过 10 分钟）');
+            if (!finalStatus) {
+                finishJob('failed', 'diffusion 素材生成超时（超过 10 分钟）');
                 return;
             }
 
             // Step 4: Distribute to all 4 cluster nodes, restart services, and verify 4-node manifest consistency
             rec.stage = 'deploying';
-            pushLog('生成完成，开始原子分发到四台节点并校验 manifest');
+            pushLog('diffusion 重绘完成，开始原子分发到四台节点并校验 manifest');
             persist();
             const distRes = await distributeGesturesToAllNodes((m) => { pushLog(m); persist(); });
             if (!distRes.ok) {
@@ -19016,7 +19429,7 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
                 return;
             }
 
-            // 校验全部通过后，原子写盘（临时文件 + rename）
+            // 校验全部通过后，原子写盘（临时文件 + rename）并标记 packSource='diffusion'
             const existingCfgPath = path.join(dir, 'config.json');
             let existingCfg = null;
             if (fs.existsSync(existingCfgPath)) {
@@ -19026,12 +19439,12 @@ function startCameraIdentityJob({ profileId, profile, imageBuffer, kind = 'portr
                 width: verifiedPack.dims?.width || expectedW || existingCfg?.width || 1280,
                 height: verifiedPack.dims?.height || expectedH || existingCfg?.height || 720,
                 fps: existingCfg?.fps || 30,
-                label: existingCfg?.label || 'FaceTime HD Camera'
+                label: existingCfg?.label || 'FaceTime HD Camera',
+                packSource: 'diffusion'
             }, verifiedPack.pack);
-            pushLog(`素材传输校验通过 sha256=${verifiedPack.sha256.slice(0, 16)} (${verifiedPack.dims?.width}x${verifiedPack.dims?.height})`);
+            pushLog(`diffusion 素材校验通过 sha256=${verifiedPack.sha256.slice(0, 16)} (${verifiedPack.dims?.width}x${verifiedPack.dims?.height})`);
 
-            // Cleanup remote temp pid/log best-effort
-            void runSshCommandWithRetry('ssh', [...CAMERA_IDENTITY_SSH_OPTS, CAMERA_IDENTITY_REMOTE_HOST, `rm -f '${remotePidPath}'`], { maxRetries: 1, timeoutMs: 8000 });
+            try { if (fs.existsSync(localPidPath)) fs.unlinkSync(localPidPath); } catch { /* ignore */ }
             finishJob('done', null);
         } catch (err) {
             finishJob('failed', err?.message || String(err));
@@ -19700,7 +20113,7 @@ const server = http.createServer(async (req, res) => {
         }
     }
 
-    // ---- 摄像头动作素材异步生成：接收原图（multipart 或 JSON dataUrl）原分辨率落盘并远端跑 prepare_identity.py ----
+    // ---- 摄像头动作素材异步生成：接收原图（multipart 或 JSON dataUrl）原分辨率落盘并调度 diffusion_swap.py --mode full-pack ----
     if (reqUrl.pathname === '/api/camera/identity/status') {
         if (req.method !== 'GET') {
             sendJson(res, 405, { ok: false, message: 'GET only' });
@@ -19734,7 +20147,15 @@ const server = http.createServer(async (req, res) => {
         const { active, byKind } = getIdentityStoreForProfile(targetPid, qProf || targetPid);
         const selected = (qKind === 'portrait' || qKind === 'document') ? byKind[qKind] : active;
         const packInfo = inspectFacecamPackStatus(targetPid);
-        sendJson(res, 200, { ok: true, ...selected, byKind, hasPack: packInfo.hasPack, packActionCount: packInfo.actionCount });
+        sendJson(res, 200, {
+            ok: true,
+            ...selected,
+            byKind,
+            hasPack: packInfo.hasPack,
+            packActionCount: packInfo.actionCount,
+            packSource: packInfo.packSource,
+            recordingBatch: packInfo.recordingBatch || selected?.recordingBatch || null
+        });
         return;
     }
 
@@ -19750,6 +20171,8 @@ const server = http.createServer(async (req, res) => {
             let rawKind = reqUrl.searchParams.get('kind') || 'portrait';
             let size = reqUrl.searchParams.get('size') || '1280x720';
             let frames = Number(reqUrl.searchParams.get('frames') || 32) || 32;
+            let recordingDir = reqUrl.searchParams.get('recordingDir') || '';
+            let tier = reqUrl.searchParams.get('tier') || 'fast';
             let imageBuffer = null;
 
             if (/multipart\/form-data/i.test(ct)) {
@@ -19760,6 +20183,8 @@ const server = http.createServer(async (req, res) => {
                 if (fields.kind) rawKind = fields.kind;
                 if (fields.size) size = fields.size;
                 if (fields.frames) frames = Number(fields.frames) || 32;
+                if (fields.recordingDir) recordingDir = fields.recordingDir;
+                if (fields.tier) tier = fields.tier;
                 const fileEntry = files.image || Object.values(files)[0];
                 if (fileEntry?.buffer?.length) {
                     imageBuffer = fileEntry.buffer;
@@ -19771,6 +20196,8 @@ const server = http.createServer(async (req, res) => {
                 if (body.kind) rawKind = String(body.kind);
                 if (body.size) size = String(body.size);
                 if (body.frames) frames = Number(body.frames) || 32;
+                if (body.recordingDir) recordingDir = String(body.recordingDir);
+                if (body.tier) tier = String(body.tier);
                 const rawDataUrl = String(body.dataUrl || body.image || '');
                 const m = /^data:image\/(?:jpeg|jpg|png|webp);base64,(.+)$/i.exec(rawDataUrl.trim());
                 if (m) {
@@ -19807,7 +20234,9 @@ const server = http.createServer(async (req, res) => {
                 imageBuffer,
                 kind,
                 size,
-                frames
+                frames,
+                recordingDir,
+                tier
             });
             sendJson(res, 202, { ok: true, accepted: true, ...status });
             return;
@@ -19816,6 +20245,73 @@ const server = http.createServer(async (req, res) => {
             sendJson(res, code, { ok: false, message: error?.message || 'camera identity submit failed' });
             return;
         }
+    }
+
+    // ---- 实时换脸摄像头权限探测（--probe-permission）----
+    const probeLiveCameraPermission = async () => {
+        const pyBin = process.env.FACESWAP_PYTHON || path.join(os.homedir(), 'faceswap', 'venv', 'bin', 'python');
+        const daemonScriptCandidates = [
+            process.env.FACESWAP_DAEMON_SCRIPT || '',
+            path.resolve(__dirname, '../../camera/live/daemon.py'),
+            path.resolve(__dirname, '../camera/live/daemon.py'),
+            path.resolve(process.cwd(), 'camera/live/daemon.py')
+        ].filter(Boolean);
+        const daemonScript = daemonScriptCandidates.find((p) => fs.existsSync(p));
+        if (!fs.existsSync(pyBin) || !daemonScript) {
+            return {
+                ok: false,
+                exitCode: -1,
+                code: 'LIVE_ENV_MISSING',
+                message: '未找到实时换脸运行环境（~/faceswap/venv 或 camera/live/daemon.py），已保持预生成帧模式'
+            };
+        }
+        return await new Promise((resolve) => {
+            execFile(pyBin, [daemonScript, '--probe-permission'], { timeout: 5000, maxBuffer: 512 * 1024 }, (err, stdout) => {
+                const rawOut = String(stdout || '').trim();
+                const lastLine = rawOut.split(/\r?\n/).filter(Boolean).pop() || '';
+                let parsed = null;
+                try {
+                    if (lastLine.startsWith('{')) parsed = JSON.parse(lastLine);
+                } catch { /* ignore */ }
+                const exitCode = err ? (typeof err.code === 'number' ? err.code : 1) : 0;
+                if (!err && parsed?.ok) {
+                    resolve({ ok: true, exitCode: 0, ...parsed });
+                    return;
+                }
+                if (parsed && parsed.ok === false) {
+                    resolve({ ok: false, exitCode, ...parsed });
+                    return;
+                }
+                resolve({
+                    ok: false,
+                    exitCode,
+                    code: exitCode === 3 ? 'TCC_DENIED' : 'PROBE_FAILED',
+                    message: parsed?.message || err?.message || '摄像头权限探测失败'
+                });
+            });
+        });
+    };
+
+    const readLiveRuntimeStatus = (key) => {
+        if (!key) return null;
+        try {
+            const p = path.join(getFacecamDir(key), 'live-runtime.json');
+            if (!fs.existsSync(p)) return null;
+            const parsed = JSON.parse(fs.readFileSync(p, 'utf8'));
+            return parsed && typeof parsed === 'object' ? parsed : null;
+        } catch {
+            return null;
+        }
+    };
+
+    if (reqUrl.pathname === '/api/camera/live/probe') {
+        if (req.method !== 'GET' && req.method !== 'POST') {
+            sendJson(res, 405, { ok: false, message: 'GET / POST only' });
+            return;
+        }
+        const probe = await probeLiveCameraPermission();
+        sendJson(res, probe.ok ? 200 : (probe.exitCode === 3 ? 403 : 500), probe);
+        return;
     }
 
     // ---- 摄像头接入：上传图片 / 远端帧源 / 动作素材，按环境生效（loopback 已在上面校验） ----
@@ -19858,7 +20354,9 @@ const server = http.createServer(async (req, res) => {
                     packStatus[k] = {
                         hasPack: info.hasPack,
                         actionCount: info.actionCount,
-                        idleCount: info.idleCount
+                        idleCount: info.idleCount,
+                        packSource: info.packSource,
+                        recordingBatch: info.recordingBatch
                     };
                 }
                 const directPack = qPid
@@ -19868,11 +20366,48 @@ const server = http.createServer(async (req, res) => {
                     ? inspectFacecamPackStatus(qProf)
                     : null;
                 const resolvedPack = directPack?.hasPack ? directPack : (fallbackPack?.hasPack ? fallbackPack : directPack);
+                let liveDaemon = { online: false };
+                try {
+                    const lr = await fetch('http://127.0.0.1:18765/health', {
+                        cache: 'no-store',
+                        signal: AbortSignal.timeout(300)
+                    });
+                    if (lr.ok) {
+                        const lj = await lr.json();
+                        liveDaemon = {
+                            online: Boolean(lj?.ok),
+                            captureMode: lj?.captureMode || 'camera',
+                            measuredFps: lj?.measuredFps ?? null,
+                            e2eP50Ms: lj?.e2eP50Ms ?? null,
+                            e2eP95Ms: lj?.e2eP95Ms ?? null,
+                            faceDetected: Boolean(lj?.faceDetected),
+                            width: lj?.width ?? 1280,
+                            height: lj?.height ?? 720,
+                            sourceFace: lj?.sourceFace ?? null
+                        };
+                    }
+                } catch {
+                    liveDaemon = { online: false };
+                }
+                const liveRuntime = {};
+                for (const k of keysToCheck) {
+                    const rt = readLiveRuntimeStatus(k);
+                    if (rt) liveRuntime[k] = rt;
+                }
+                const activeRuntime = (qPid ? liveRuntime[qPid] : null) || (qProf ? liveRuntime[qProf] : null) || null;
                 sendJson(res, 200, {
                     ok: true,
                     ...summary,
                     packStatus,
-                    ...(resolvedPack ? { hasPack: resolvedPack.hasPack, packActionCount: resolvedPack.actionCount } : {})
+                    liveDaemon,
+                    liveRuntime,
+                    ...(activeRuntime ? { effectiveRuntime: activeRuntime } : {}),
+                    ...(resolvedPack ? {
+                        hasPack: resolvedPack.hasPack,
+                        packActionCount: resolvedPack.actionCount,
+                        packSource: resolvedPack.packSource,
+                        recordingBatch: resolvedPack.recordingBatch
+                    } : {})
                 });
                 return;
             }
@@ -19891,6 +20426,14 @@ const server = http.createServer(async (req, res) => {
                     const nextMode = String(next.mode || '').toLowerCase();
                     if (nextMode === 'pack') {
                         if (!next.url) next.url = DEFAULT_CAMERA_LIVE_FEED_URL;
+                    } else if (nextMode === 'live') {
+                        if (!next.liveUrl) next.liveUrl = next.url || 'http://127.0.0.1:18765/stream.bin';
+                        next.liveCapture = String(next.liveCapture || 'daemon').toLowerCase() === 'browser' ? 'browser' : 'daemon';
+                        next.swapUrl = next.swapUrl || next.liveUrl.replace(/\/stream\.bin(?:\?.*)?$/i, '/swap');
+                        next.url = next.liveUrl;
+                        if (!next.width) next.width = 1280;
+                        if (!next.height) next.height = 720;
+                        if (!next.fps) next.fps = 30;
                     } else if (nextMode === 'frames') {
                         if (!next.url) next.url = DEFAULT_CAMERA_LIVE_FEED_URL;
                     } else if (nextMode === 'image') {
@@ -19958,7 +20501,91 @@ const server = http.createServer(async (req, res) => {
                     return;
                 }
                 const prepared = prepareSource(body.source);
+                // Pre-check macOS camera TCC permission before switching to daemon-captured live mode
+                if (prepared?.mode === 'live' && prepared.liveCapture !== 'browser' && !body.skipPermissionProbe) {
+                    let daemonCameraOnline = false;
+                    try {
+                        const hr = await fetch('http://127.0.0.1:18765/health', {
+                            cache: 'no-store',
+                            signal: AbortSignal.timeout(300)
+                        });
+                        if (hr.ok) {
+                            const hj = await hr.json();
+                            daemonCameraOnline = Boolean(hj?.ok && hj?.captureMode !== 'swap-only');
+                        }
+                    } catch { /* probe locally below */ }
+
+                    if (!daemonCameraOnline) {
+                        const probe = await probeLiveCameraPermission();
+                        if (!probe.ok) {
+                            const reason = probe.message || '摄像头权限被拒';
+                            if (facecamKey) {
+                                try {
+                                    const dir = getFacecamDir(facecamKey);
+                                    fs.mkdirSync(dir, { recursive: true });
+                                    writeFileAtomicSync(
+                                        path.join(dir, 'live-runtime.json'),
+                                        JSON.stringify({
+                                            mode: 'live-fallback',
+                                            configuredMode: 'live',
+                                            liveCapture: 'daemon',
+                                            liveFallbackReason: reason,
+                                            liveLastFrameAgeMs: null,
+                                            updatedAt: new Date().toISOString()
+                                        })
+                                    );
+                                } catch { /* ignore */ }
+                            }
+                            emitCameraTelemetry('camera_source_set', {
+                                mode: 'live',
+                                ok: false,
+                                err_code: probe.code || 'TCC_DENIED'
+                            }, facecamKey || body.profile || null);
+                            sendJson(res, probe.exitCode === 3 ? 403 : 400, {
+                                ok: false,
+                                code: probe.code || 'CAMERA_TCC_DENIED',
+                                effectiveMode: 'pack',
+                                liveFallbackReason: reason,
+                                message: reason,
+                                probe
+                            });
+                            return;
+                        }
+                    }
+                }
                 const saved = setProfileSource(body.profile, prepared);
+                // Persist kernel mode ('live' | 'pack') to /tmp/facecam/<profile>/config.json so restarting the profile takes effect immediately
+                if (facecamKey && (saved.mode === 'live' || saved.mode === 'pack')) {
+                    try {
+                        if (saved.mode === 'pack' && saved.packSource === 'diffusion') {
+                            const localDiff = readLocalDiffusionPackDir(getFacecamDir(facecamKey));
+                            if (localDiff) {
+                                writeFacecamDiskPack(facecamKey, saved, localDiff, { preserveAction: true, packSource: 'diffusion' });
+                                cameraPackCache.delete(body.profile);
+                                cameraPackCache.delete(facecamKey);
+                            } else {
+                                prepareFacecamDiskConfig(facecamKey, saved);
+                            }
+                        } else {
+                            prepareFacecamDiskConfig(facecamKey, saved);
+                        }
+                        if (saved.mode === 'pack') {
+                            // Clear stale live-fallback runtime marker when explicitly switching back to pack
+                            writeFileAtomicSync(
+                                path.join(getFacecamDir(facecamKey), 'live-runtime.json'),
+                                JSON.stringify({
+                                    mode: 'pack',
+                                    configuredMode: 'pack',
+                                    packSource: saved.packSource || null,
+                                    liveCapture: 'daemon',
+                                    liveFallbackReason: null,
+                                    liveLastFrameAgeMs: null,
+                                    updatedAt: new Date().toISOString()
+                                })
+                            );
+                        }
+                    } catch { /* ignore disk seed error */ }
+                }
                 const packInfo = inspectFacecamPackStatus(facecamKey || body.profile);
                 emitCameraTelemetry('camera_source_set', {
                     mode: saved.mode,
@@ -19968,7 +20595,17 @@ const server = http.createServer(async (req, res) => {
                 sendJson(res, 200, {
                     ok: true,
                     profile: body.profile,
-                    source: { mode: saved.mode, size: `${saved.width}x${saved.height}`, fps: saved.fps, label: saved.label, url: saved.url },
+                    effectiveMode: saved.mode,
+                    source: {
+                        mode: saved.mode,
+                        liveCapture: saved.liveCapture || 'daemon',
+                        size: `${saved.width}x${saved.height}`,
+                        fps: saved.fps,
+                        label: saved.label,
+                        url: saved.url,
+                        liveUrl: saved.liveUrl,
+                        swapUrl: saved.swapUrl
+                    },
                     hasPack: packInfo.hasPack,
                     packActionCount: packInfo.actionCount
                 });
@@ -20779,6 +21416,7 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
             cachedCanonicalStateDir = stateDir;
             cleanActiveDockStack();
             hydrateBundledCamoufoxAssets();
+            void ensureBundledFontsHydrated().catch(() => {});
             const detected = detectLocalBrowser({ allowStockFallback: false });
             if (detected?.kind === 'camoufox' && !process.env.CAMOUFOX_EXECUTABLE_PATH) {
                 process.env.CAMOUFOX_EXECUTABLE_PATH = detected.executable;
