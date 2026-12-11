@@ -241,22 +241,16 @@ fs.writeFileSync(
     JSON.stringify({ name: 'camoufox-studio-runtime', version: studioVersion, private: true, type: 'module' }, null, 2) + '\n'
 );
 
-// Backend bridge & built frontend
-copyFile('desktop/server.mjs');
-copyFile('desktop/client-entry.mjs');
-copyFile('desktop/cloud-client-server.mjs');
-copyFile('desktop/cloud-bridge.mjs');
-copyFile('desktop/profile-sync.mjs');
-copyFile('desktop/local-cloud-sync.mjs');
-copyFile('desktop/app-updater.mjs');
+// Backend bridge & built frontend (explicit core modules + auto-copy all top-level *.mjs / *.py)
 copyFile('desktop/telemetry.mjs');
 copyFile('desktop/log-collector.mjs');
 copyFile('shared/zstd-duplex-dict.mjs');
-copyFile('desktop/edge-client.mjs');
-copyFile('desktop/proxy-relay.mjs');
-copyFile('desktop/netd-bridge.mjs');
-copyFile('desktop/browser-branding.mjs');
-copyFile('desktop/browser-hud.py');
+for (const entry of fs.readdirSync(desktopDir, { withFileTypes: true })) {
+    if (!entry.isFile()) continue;
+    if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
+    if (!/\.(mjs|py)$/i.test(entry.name)) continue;
+    copyFile(`desktop/${entry.name}`);
+}
 copyDir(path.join(desktopDir, 'dist'), path.join(stageRoot, 'desktop', 'dist'));
 
 // Vendored xfrpc-ios (NexusEdge netd) native engine, nexus-doh & core plugins

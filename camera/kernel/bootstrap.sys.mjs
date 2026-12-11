@@ -16,10 +16,12 @@ const DEFAULT_CONFIG = Object.freeze({
 });
 
 const POLL_INTERVAL_MS = 200;
+const ACTION_DEBUG_LOG_PATH = "/tmp/facecam/action-debug.log";
 
 const activeActors = new Set();
 let pollTimer = null;
 let initialized = false;
+let actionPollCount = 0;
 
 const state = {
   dir: null,
@@ -41,6 +43,8 @@ const state = {
   lastActionRaw: null,
   lastActionSeq: 0,
   lastActionPayload: null,
+  lastActionAck: null,
+  pendingPackBroadcast: false,
 };
 
 function logInfo(msg) {
@@ -120,6 +124,55 @@ function writeTextFileSync(filePath, text) {
   } finally {
     try { if (cos) cos.close(); } catch {}
     try { if (fos) fos.close(); } catch {}
+  }
+}
+
+function isActionDebugEnabled() {
+  return getBoolPrefSafe("camoufox.camera.debugAction", false);
+}
+
+function appendTextFileSync(filePath, text) {
+  const f = makeLocalFile(filePath);
+  if (!f) return false;
+  let fos = null;
+  let cos = null;
+  try {
+    fos = Cc["@mozilla.org/network/file-output-stream;1"].createInstance(Ci.nsIFileOutputStream);
+    // PR_WRONLY | PR_CREATE_FILE | PR_APPEND
+    fos.init(f, 0x02 | 0x08 | 0x10, 0o644, 0);
+    cos = Cc["@mozilla.org/intl/converter-output-stream;1"].createInstance(Ci.nsIConverterOutputStream);
+    cos.init(fos, "UTF-8");
+    cos.writeString(String(text || ""));
+    return true;
+  } catch (e) {
+    logInfo(`appendTextFileSync failed (${filePath}): ${e}`);
+    return false;
+  } finally {
+    try { if (cos) cos.close(); } catch {}
+    try { if (fos) fos.close(); } catch {}
+  }
+}
+
+function describeActor(actor) {
+  const out = { bcId: null, innerWindowId: null, isCurrentGlobal: null, uri: "" };
+  try { out.bcId = actor?.browsingContext?.id ?? null; } catch {}
+  try { out.innerWindowId = actor?.manager?.innerWindowId ?? null; } catch {}
+  try { out.isCurrentGlobal = actor?.manager?.isCurrentGlobal ?? null; } catch {}
+  try { out.uri = String(actor?.manager?.documentURI?.spec || "").slice(0, 140); } catch {}
+  return out;
+}
+
+function appendActionDebugLog(entry) {
+  if (!isActionDebugEnabled()) return;
+  try {
+    const line = JSON.stringify({
+      at: new Date().toISOString(),
+      ts: Date.now(),
+      ...entry,
+    }) + "\n";
+    appendTextFileSync(ACTION_DEBUG_LOG_PATH, line);
+  } catch {
+    // ignore debug logging errors
   }
 }
 
@@ -287,7 +340,7 @@ function normalizeConfig(rawCfg) {
 function parseActionText(raw) {
   const trimmed = String(raw || "").trim();
   if (!trimmed) {
-    return { action: "", ms: 0 };
+    return { action: "", ms: 0, ts: 0 };
   }
   if (trimmed.startsWith("{")) {
     try {
@@ -295,21 +348,39 @@ function parseActionText(raw) {
       return {
         action: String(obj.action || "").trim(),
         ms: Number(obj.ms) > 0 ? Number(obj.ms) : 1500,
+        ts: Number(obj.ts) > 0 ? Number(obj.ts) : 0,
       };
     } catch {
       // fall through to plain text
     }
   }
-  return { action: trimmed, ms: 1500 };
+  return { action: trimmed, ms: 1500, ts: 0 };
 }
 
 function broadcast(name, payload) {
-  for (const actor of Array.from(activeActors)) {
+  const debugAction = name === "CamInj:Action" && isActionDebugEnabled();
+  const actorsSnapshot = Array.from(activeActors);
+  const targets = debugAction ? [] : null;
+  for (const actor of actorsSnapshot) {
+    const meta = debugAction ? describeActor(actor) : null;
     try {
       actor.sendAsyncMessage(name, payload);
-    } catch {
+      if (targets) targets.push({ ...meta, sent: true });
+    } catch (e) {
       activeActors.delete(actor);
+      if (targets) targets.push({ ...meta, sent: false, error: String(e) });
     }
+  }
+  if (debugAction) {
+    appendActionDebugLog({
+      side: "parent",
+      event: "broadcast",
+      name,
+      payload,
+      activeActorsSize: actorsSnapshot.length,
+      remainingActorsSize: activeActors.size,
+      targets,
+    });
   }
 }
 
@@ -396,43 +467,133 @@ function refreshFromDisk({ broadcastChanges = false } = {}) {
       `loaded pack from ${dir}: ${state.config.width}x${state.config.height}@${state.config.fps} ` +
       `idle=${state.idle.length} actions=[${Object.keys(state.actions).join(",")}]`
     );
-    if (broadcastChanges && activeActors.size > 0) {
-      broadcast("CamInj:PackUpdated", {
-        enabled: state.enabled,
-        dir: state.dir,
-        config: state.config,
-        idle: state.idle,
-        actions: state.actions,
-      });
-    }
+    state.pendingPackBroadcast = true;
   }
 
-  // 4. action trigger file (tiny file ~40B; read every poll so rapid clicks within the same 1s mtime window never drop)
+  if (state.pendingPackBroadcast && broadcastChanges && activeActors.size > 0) {
+    state.pendingPackBroadcast = false;
+    broadcast("CamInj:PackUpdated", {
+      enabled: state.enabled,
+      dir: state.dir,
+      config: state.config,
+      idle: state.idle,
+      actions: state.actions,
+    });
+  }
+
+  // 4. action trigger file (tiny file ~40B; read every poll so rapid clicks within the same 1s mtime window never drop).
+  // Only the polling loop (broadcastChanges=true) consumes & broadcasts action changes; non-broadcasting
+  // calls (actorCreated / CamInj:GetInit) only seed initial baseline when state.lastActionRaw === null,
+  // so they can never silently swallow an action trigger before pollTimer broadcasts it.
   const actionPath = joinPath(dir, "action");
   const actionStat = statFile(actionPath);
-  if (actionStat) {
-    const raw = readTextFileSync(actionPath);
-    if (raw !== null) {
-      const isFirstRead = state.lastActionRaw === null;
-      const mtimeChanged = actionStat.mtime !== state.mtimes.action;
-      const contentChanged = raw !== state.lastActionRaw;
-      if (isFirstRead || mtimeChanged || contentChanged) {
+  actionPollCount += 1;
+  const debugOn = isActionDebugEnabled();
+  if (state.lastActionRaw === null) {
+    if (actionStat) {
+      const raw = readTextFileSync(actionPath);
+      if (raw !== null) {
+        const prevMtime = state.mtimes.action;
         state.mtimes.action = actionStat.mtime;
         state.lastActionRaw = raw;
-        if (!isFirstRead) {
+        if (debugOn) {
+          appendActionDebugLog({
+            side: "parent",
+            event: "poll_baseline",
+            pollCount: actionPollCount,
+            broadcastChanges,
+            dir,
+            mtime: actionStat.mtime,
+            prevMtime,
+            size: actionStat.size,
+            parsed: parseActionText(raw),
+            seq: state.lastActionSeq,
+            activeActorsSize: activeActors.size,
+          });
+        }
+      }
+    } else {
+      state.lastActionRaw = "";
+      if (debugOn) {
+        appendActionDebugLog({
+          side: "parent",
+          event: "poll_baseline_missing",
+          pollCount: actionPollCount,
+          broadcastChanges,
+          dir,
+          actionPath,
+          activeActorsSize: activeActors.size,
+        });
+      }
+    }
+  } else if (broadcastChanges) {
+    if (actionStat) {
+      const raw = readTextFileSync(actionPath);
+      if (raw !== null) {
+        const mtimeChanged = actionStat.mtime !== state.mtimes.action;
+        const contentChanged = raw !== state.lastActionRaw;
+        if (mtimeChanged || contentChanged) {
+          const prevMtime = state.mtimes.action;
+          state.mtimes.action = actionStat.mtime;
+          state.lastActionRaw = raw;
           const parsed = parseActionText(raw);
           state.lastActionSeq += 1;
           state.lastActionPayload = {
             action: parsed.action,
             ms: parsed.ms,
             seq: state.lastActionSeq,
+            ts: parsed.ts || 0,
           };
           logInfo(`action trigger: ${JSON.stringify(state.lastActionPayload)}`);
-          if (broadcastChanges && activeActors.size > 0) {
+          let broadcastSent = false;
+          if (activeActors.size > 0) {
             broadcast("CamInj:Action", state.lastActionPayload);
+            broadcastSent = true;
           }
+          if (debugOn) {
+            appendActionDebugLog({
+              side: "parent",
+              event: "poll_change",
+              pollCount: actionPollCount,
+              broadcastChanges,
+              dir,
+              mtime: actionStat.mtime,
+              prevMtime,
+              size: actionStat.size,
+              isFirstRead: false,
+              mtimeChanged,
+              contentChanged,
+              parsed,
+              seq: state.lastActionSeq,
+              activeActorsSize: activeActors.size,
+              broadcastSent,
+            });
+          }
+        } else if (debugOn && actionPollCount % 5 === 0) {
+          appendActionDebugLog({
+            side: "parent",
+            event: "poll_heartbeat",
+            pollCount: actionPollCount,
+            broadcastChanges,
+            dir,
+            mtime: actionStat.mtime,
+            size: actionStat.size,
+            contentChanged: false,
+            activeActorsSize: activeActors.size,
+            lastActionSeq: state.lastActionSeq,
+          });
         }
       }
+    } else if (debugOn && actionPollCount % 5 === 0) {
+      appendActionDebugLog({
+        side: "parent",
+        event: "poll_missing_file",
+        pollCount: actionPollCount,
+        broadcastChanges,
+        dir,
+        actionPath,
+        activeActorsSize: activeActors.size,
+      });
     }
   }
 }
@@ -493,16 +654,76 @@ export class CamInjParent extends JSWindowActorParent {
     activeActors.add(this);
     initFacecamParent();
     syncPrefsFromState();
+    if (isActionDebugEnabled()) {
+      appendActionDebugLog({
+        side: "parent",
+        event: "actorCreated",
+        actor: describeActor(this),
+        activeActorsSize: activeActors.size,
+      });
+    }
   }
 
   didDestroy() {
     activeActors.delete(this);
+    if (isActionDebugEnabled()) {
+      appendActionDebugLog({
+        side: "parent",
+        event: "didDestroy",
+        actor: describeActor(this),
+        activeActorsSize: activeActors.size,
+      });
+    }
   }
 
   receiveMessage(msg) {
+    if (msg.name === "CamInj:ActionApplied") {
+      const d = msg.data && typeof msg.data === "object" ? msg.data : {};
+      const ok = Boolean(d.ok);
+      const seq = Number(d.seq || 0);
+      const hasActiveCamera = Boolean(d.hasActiveCamera);
+      if (ok && state.dir) {
+        const prev = state.lastActionAck;
+        const shouldRecord = !prev || seq > prev.seq || (seq === prev.seq && hasActiveCamera && !prev.hasActiveCamera);
+        if (shouldRecord) {
+          const ack = {
+            action: String(d.action || ""),
+            seq,
+            ts: Number(d.ts || state.lastActionPayload?.ts || 0),
+            ok: true,
+            currentAction: d.currentAction ?? null,
+            actionTriggerCount: Number(d.actionTriggerCount || 0),
+            lastActionAt: d.lastActionAt ?? null,
+            hasActiveCamera,
+            appliedAt: Date.now(),
+          };
+          state.lastActionAck = ack;
+          writeTextFileSync(joinPath(state.dir, "action-ack.json"), JSON.stringify(ack));
+        }
+      }
+      if (isActionDebugEnabled()) {
+        appendActionDebugLog({
+          side: "parent",
+          event: "action_applied_ack",
+          actor: describeActor(this),
+          ack: d,
+        });
+      }
+      return true;
+    }
+    if (msg.name === "CamInj:ActionDebug") {
+      if (isActionDebugEnabled()) {
+        appendActionDebugLog({
+          side: "child",
+          actor: describeActor(this),
+          ...(msg.data && typeof msg.data === "object" ? msg.data : { raw: msg.data }),
+        });
+      }
+      return true;
+    }
     if (msg.name === "CamInj:GetInit") {
       refreshFromDisk({ broadcastChanges: false });
-      return {
+      const resp = {
         enabled: Boolean(state.enabled && state.idle.length > 0),
         dir: state.dir,
         config: state.config,
@@ -514,6 +735,17 @@ export class CamInjParent extends JSWindowActorParent {
         realProbeDone: getBoolPrefSafe("camoufox.camera.realProbeDone", false),
         realProbeResult: getStringPrefSafe("camoufox.camera.realProbeResult", ""),
       };
+      if (isActionDebugEnabled()) {
+        appendActionDebugLog({
+          side: "parent",
+          event: "GetInit",
+          actor: describeActor(this),
+          activeActorsSize: activeActors.size,
+          actionNames: Object.keys(state.actions),
+          lastAction: state.lastActionPayload,
+        });
+      }
+      return resp;
     }
     if (msg.name === "CamInj:RealProbeDone") {
       const result = String(msg.data?.result || "ok");

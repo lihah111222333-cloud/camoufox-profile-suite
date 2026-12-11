@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import base64 as _b64
+import hashlib
 import io
 import json
 import os
@@ -37,6 +38,8 @@ import numpy as np
 STATE = {"store": None, "lock": threading.Lock(), "started": time.time(), "clients": 0,
          "gestures": {}, "gesture": None}   # gesture = {"frames": [...], "pos": 0, "action": str}
 ARGS = None
+REQUIRED_PACK_ACTIONS = ("blink", "down", "left", "mouth", "nod", "right", "turn", "up")
+REQUIRED_PACK_MIN = {"idle": 16, **{a: 32 for a in REQUIRED_PACK_ACTIONS}}
 
 # 推理槽：模型存在就走真推理，否则原样回传（把传输/合成链路先跑通，模型落盘即切换）
 SWAP = {"session": None, "input_name": None, "identities": {}}
@@ -253,32 +256,123 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
 
+        if url.path == "/manifest":
+            gdirs = [os.path.expanduser(p).rstrip("/") for p in str(ARGS.gestures or "").split(":") if p]
+            primary_gdir = gdirs[0] if gdirs else ""
+            mpath = os.path.join(primary_gdir, "manifest.json") if primary_gdir else ""
+            if not mpath or not os.path.isfile(mpath):
+                return self._json(404, {"ok": False, "err": "manifest not found"})
+            try:
+                raw = open(mpath, "rb").read()
+            except Exception as exc:
+                return self._json(500, {"ok": False, "err": str(exc)})
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.send_header("X-Manifest-SHA256", hashlib.sha256(raw).hexdigest())
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+
         if url.path == "/pack":
             q = parse_qs(url.query)
             w = int((q.get("w") or ["256"])[0])
             qual = int((q.get("q") or ["62"])[0])
             per = int((q.get("n") or ["8"])[0])
+
+            # 完整性门禁：检查主动作目录的 .new 暂存锁与 9 个必需目录（idle>=16 + 8动作各>=32）
+            gdirs = [os.path.expanduser(p).rstrip("/") for p in str(ARGS.gestures or "").split(":") if p]
+            primary_gdir = gdirs[0] if gdirs else ""
+            if primary_gdir and os.path.exists(primary_gdir + ".new"):
+                return self._json(503, {
+                    "ok": False,
+                    "reason": "incomplete_assets",
+                    "staging": True,
+                    "missingActions": [],
+                    "insufficient": {},
+                })
+
+            disk_files: dict[str, list[str]] = {}
+            missing_actions: list[str] = []
+            insufficient: dict[str, int] = {}
+            if not primary_gdir or not os.path.isdir(primary_gdir):
+                missing_actions = ["idle", *REQUIRED_PACK_ACTIONS]
+            else:
+                for name, min_req in REQUIRED_PACK_MIN.items():
+                    sub = os.path.join(primary_gdir, name)
+                    if not os.path.isdir(sub):
+                        missing_actions.append(name)
+                        continue
+                    files = sorted(
+                        os.path.join(sub, f)
+                        for f in os.listdir(sub)
+                        if f.lower().endswith((".jpg", ".jpeg", ".png"))
+                        and os.path.getsize(os.path.join(sub, f)) > 0
+                    )
+                    if not files:
+                        missing_actions.append(name)
+                    elif len(files) < min_req:
+                        insufficient[name] = len(files)
+                    else:
+                        disk_files[name] = files
+
+            if missing_actions or insufficient:
+                return self._json(503, {
+                    "ok": False,
+                    "reason": "incomplete_assets",
+                    "staging": False,
+                    "missingActions": missing_actions,
+                    "insufficient": insufficient,
+                })
+
             out = {}
             def enc(img):
                 if img is None:
                     return None
-                h = int(round(img.shape[0] * w / float(img.shape[1])))
-                small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+                if img.shape[1] != w:
+                    h = int(round(img.shape[0] * w / float(img.shape[1])))
+                    small = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
+                else:
+                    small = img
                 ok, buf = cv2.imencode(".jpg", small, [int(cv2.IMWRITE_JPEG_QUALITY), qual])
                 return _b64.encodebytes(buf.tobytes()).decode().replace("\n", "") if ok else None
-            g = STATE.get("gestures") or {}
-            idle_files = list((g.get("idle", {}).get("files") or []))[:per]
-            out["idle"] = [x for x in (enc(cv2.imread(f)) for f in idle_files) if x]
-            for name, entry in g.items():
-                if name == "idle":
-                    continue
-                files = list((entry.get("files") or []))[:per]
-                out[name] = [x for x in (enc(cv2.imread(f)) for f in files) if x]
+
+            enc_insufficient: dict[str, int] = {}
+            enc_missing: list[str] = []
+            for name, min_req in REQUIRED_PACK_MIN.items():
+                files = disk_files[name][:per]
+                encoded = [x for x in (enc(cv2.imread(f)) for f in files) if x]
+                expected_min = min(per, min_req)
+                if not encoded:
+                    enc_missing.append(name)
+                elif len(encoded) < expected_min:
+                    enc_insufficient[name] = len(encoded)
+                out[name] = encoded
+
+            if enc_missing or enc_insufficient:
+                return self._json(503, {
+                    "ok": False,
+                    "reason": "incomplete_assets",
+                    "staging": False,
+                    "missingActions": enc_missing,
+                    "insufficient": enc_insufficient,
+                })
+
             body = json.dumps(out).encode()
+            pack_sha256 = hashlib.sha256(body).hexdigest()
+            pack_frames = ",".join(
+                f"{name}:{len(out[name])}"
+                for name in ("idle", *REQUIRED_PACK_ACTIONS)
+                if name in out
+            )
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Pack-SHA256", pack_sha256)
+            self.send_header("X-Pack-Frames", pack_frames)
             self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "X-Pack-SHA256, X-Pack-Frames")
             self.end_headers()
             self.wfile.write(body)
             return

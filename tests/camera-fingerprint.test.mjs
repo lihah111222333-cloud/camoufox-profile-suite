@@ -269,19 +269,26 @@ test('child.sys.mjs keeps browser/OS camera indicator active via isolated shadow
     assert.ok(childSrc.includes('shadowCameraActive'), 'must expose shadowCameraActive diagnostic flag');
 });
 
-test('server.mjs loadCameraPack retries and falls back to disk pack instead of disabling camera', () => {
+test('server.mjs loadCameraPack retries multi-node, logs pack.log/pack-error.json, and falls back to flat disk pack', () => {
     const serverSrc = fs.readFileSync(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'server.mjs'), 'utf8');
     const fnStart = serverSrc.indexOf('const loadCameraPack = async');
     assert.ok(fnStart >= 0, 'loadCameraPack must exist in server.mjs');
-    const fnBody = serverSrc.slice(fnStart, fnStart + 2200);
+    const fnEnd = serverSrc.indexOf('import {\n    FACECAM_ROOT', fnStart);
+    const fnBody = serverSrc.slice(fnStart, fnEnd > fnStart ? fnEnd : fnStart + 4200);
 
     assert.ok(fnBody.includes('attempt < 2'), 'loadCameraPack must retry transient feed fetch failures');
     assert.ok(fnBody.includes('pack.idle.length > 0'), 'loadCameraPack must not cache empty idle packs');
+    assert.ok(fnBody.includes('actionCount > 0'), 'loadCameraPack must reject empty-actions packs');
     assert.ok(fnBody.includes("path.join(dir, 'idle.json')"), 'loadCameraPack must fall back to persisted disk idle.json');
     assert.ok(fnBody.includes("path.join(dir, 'actions.json')"), 'loadCameraPack must fall back to persisted disk actions.json');
+    assert.ok(serverSrc.includes('90000'), 'server.mjs pack timeout must be raised to 90000ms');
+    assert.ok(serverSrc.includes('/tmp/facecam/pack.log'), 'server.mjs must write pack attempts to /tmp/facecam/pack.log');
+    assert.ok(serverSrc.includes('/tmp/facecam/pack-error.json'), 'server.mjs must write /tmp/facecam/pack-error.json on failure');
+    assert.ok(serverSrc.includes('192.168.3.10:8089') && serverSrc.includes('192.168.3.13:8089'), 'server.mjs must rotate across 192.168.3.10..13:8089');
+    assert.ok(serverSrc.includes('该环境未加载动作帧包，请重启环境'), 'POST /api/camera/gesture must return 409 message when actions are missing');
 });
 
-test('server.mjs self-check enforces full-environment + shadowCameraActive invariants and periodic fallback', () => {
+test('server.mjs self-check enforces full-environment + shadowCameraActive + actionsLoaded invariants and periodic fallback', () => {
     const serverSrc = fs.readFileSync(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'server.mjs'), 'utf8');
     const checkStart = serverSrc.indexOf('const runEnvironmentSelfCheck = async');
     assert.ok(checkStart > 0, 'runEnvironmentSelfCheck must exist in server.mjs');
@@ -301,6 +308,7 @@ test('server.mjs self-check enforces full-environment + shadowCameraActive invar
         'realProbeValid',
         'shadowCameraActive',
         'realStreamIsolated',
+        'actionsLoaded',
         'webdriverFalse',
         'platformMatchesOs',
         'uaMatchesOs',
@@ -309,6 +317,7 @@ test('server.mjs self-check enforces full-environment + shadowCameraActive invar
     ]) {
         assert.ok(checkBody.includes(key), `runEnvironmentSelfCheck missing check: ${key}`);
     }
+    assert.ok(checkBody.includes('动作帧未加载'), 'actionsLoaded failure must surface 动作帧未加载 for panel badge');
     assert.ok(checkBody.includes('fallbackEnvPage'), 'periodic self-check must fall back to open page env when probe tab is closed');
     assert.ok(serverSrc.includes('CAMERA_SELFCHECK_INTERVAL_MS'), 'must support configurable 30s periodic self-check interval');
 });
@@ -329,4 +338,823 @@ test('installer wiring, probe.py gestures, and CameraSource panel alerts remain 
     assert.ok(uiSrc.includes("'blink'") || uiSrc.includes('"blink"'), 'CameraSource.tsx must include blink gesture button');
     assert.ok(uiSrc.includes('camera-selfcheck-error'), 'CameraSource.tsx must render red self-check error badge');
     assert.ok(uiSrc.includes('role="alert"'), 'CameraSource.tsx must render alert toast on self-check failure');
+});
+
+test('camera realism (FPN realm, AE <= 2.2% clamp, pacing/hidden fallback, metadata, constraints/audio, metrics pipeline) invariants hold', () => {
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+
+    // 1. FPN: pageWin realm pixels, NEVER bare createImageData(
+    assert.ok(childSrc.includes('pageWin.Uint8ClampedArray'), 'child.sys.mjs must use pageWin.Uint8ClampedArray for FPN');
+    assert.ok(childSrc.includes('pageWin.ImageData'), 'child.sys.mjs must use pageWin.ImageData for FPN');
+    assert.ok(!childSrc.includes('createImageData('), 'child.sys.mjs must NOT call createImageData(');
+
+    // 2. AE: clamp <= 0.022, sceneMean scene-following, DEADBAND constant, decimated 6-frame metering, KP <= 0.08
+    assert.ok(childSrc.includes('fpnError'), 'child.sys.mjs must expose fpnError diagnostic field');
+    assert.ok(childSrc.includes('_kernelDiag.ae'), 'child.sys.mjs must write _kernelDiag.ae');
+    assert.ok(childSrc.includes('sceneMean'), 'child.sys.mjs AE must track sceneMean');
+    assert.ok(/\bDEADBAND\s*=/.test(childSrc), 'child.sys.mjs AE must declare DEADBAND constant');
+    assert.ok(childSrc.includes('% 6 === 0'), 'child.sys.mjs AE must meter every 6 frames to prevent rAF overshoot');
+    const kpMatch = childSrc.match(/\bKP\s*=\s*([0-9]+(?:\.[0-9]+)?)/);
+    assert.ok(kpMatch && Number(kpMatch[1]) <= 0.08 + 1e-9, `child.sys.mjs AE KP must be <= 0.08, got ${kpMatch?.[1]}`);
+    const clampMatch = childSrc.match(/\bAE_GAIN_CLAMP\s*=\s*([0-9]+(?:\.[0-9]+)?)/);
+    let upperDelta = null;
+    if (clampMatch) {
+        upperDelta = Number(clampMatch[1]);
+    } else {
+        const gainMaxMatch = childSrc.match(/\bGAIN_MAX\s*=\s*([0-9]+(?:\.[0-9]+)?)/);
+        assert.ok(gainMaxMatch, 'child.sys.mjs must declare AE_GAIN_CLAMP or numeric GAIN_MAX');
+        upperDelta = Number(gainMaxMatch[1]) - 1;
+    }
+    assert.ok(
+        Number.isFinite(upperDelta) && upperDelta > 0 && upperDelta <= 0.022 + 1e-9,
+        `AE hard clamp upper bound must be > 0 and <= 0.022, got ${upperDelta}`
+    );
+
+    // 3. Pacing: requestAnimationFrame, captureStream() with NO fps argument (prevent Gecko beat aliasing), presentedFps/vsyncMs/pacing
+    assert.ok(childSrc.includes('requestAnimationFrame'), 'child.sys.mjs must drive draw loop via requestAnimationFrame');
+    const captureCalls = childSrc.match(/\.captureStream\([^)]*\)/g) || [];
+    assert.ok(captureCalls.length >= 2, 'child.sys.mjs must invoke .captureStream()');
+    for (const call of captureCalls) {
+        assert.match(call, /^\.captureStream\(\s*\)$/, `captureStream must not pass fps arg to avoid beat aliasing: ${call}`);
+    }
+    for (const field of ['presentedFps', 'vsyncMs', 'pacing']) {
+        assert.ok(childSrc.includes(field), `child.sys.mjs timing must expose ${field}`);
+    }
+
+    // 4. Hidden-tab fallback: document.hidden, visibilitychange, hiddenSwitches
+    assert.ok(childSrc.includes('document.hidden'), 'child.sys.mjs must check document.hidden for background fallback');
+    assert.ok(childSrc.includes('visibilitychange'), 'child.sys.mjs must listen to visibilitychange');
+    assert.ok(childSrc.includes('hiddenSwitches'), 'child.sys.mjs timing must track hiddenSwitches');
+
+    // 5 & 6. Track metadata: getSettings (deviceId/groupId/facingMode) & getCapabilities (maxWidth/maxHeight/maxFps)
+    const metaStart = childSrc.indexOf('_patchVideoTrackMetadata(');
+    assert.ok(metaStart > 0, '_patchVideoTrackMetadata must exist');
+    const metaBody = childSrc.slice(metaStart, metaStart + 3200);
+    for (const key of ['deviceId', 'groupId', 'facingMode', 'maxWidth', 'maxHeight', 'maxFps']) {
+        assert.ok(metaBody.includes(key), `_patchVideoTrackMetadata missing ${key}`);
+    }
+
+    // 7 & 8. Constraints OverconstrainedError, exact branch, and lightweight synthetic audio track (NO AudioContext!)
+    assert.ok(childSrc.includes('OverconstrainedError'), 'child.sys.mjs must support OverconstrainedError');
+    assert.ok(childSrc.includes('raw.exact') || childSrc.includes('.exact'), 'child.sys.mjs must handle exact constraints');
+    assert.ok(childSrc.includes('_attachSyntheticAudioTrack'), 'child.sys.mjs must attach lightweight synthetic audio track');
+    assert.ok(!/new\s+.*AudioContext/i.test(childSrc), 'child.sys.mjs must NOT instantiate AudioContext');
+    assert.ok(!childSrc.includes('MediaStreamAudioDestinationNode'), 'child.sys.mjs must NOT use MediaStreamAudioDestinationNode');
+
+    // 11. Metrics collection pipeline: probe.py endpoints + collect_metrics.py CLI flags
+    const probeSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'browser_camera', 'probe.py'), 'utf8');
+    for (const token of ['/request-metrics', '/metrics-status', 'cfx-metrics']) {
+        assert.ok(probeSrc.includes(token), `probe.py missing ${token}`);
+    }
+    const collectorPath = path.join(REPO_ROOT, 'camera', 'browser_camera', 'collect_metrics.py');
+    assert.ok(fs.existsSync(collectorPath), 'camera/browser_camera/collect_metrics.py must exist');
+    const collectorSrc = fs.readFileSync(collectorPath, 'utf8');
+    for (const flag of ['--width', '--height', '--wait']) {
+        assert.ok(collectorSrc.includes(flag), `collect_metrics.py must support ${flag}`);
+    }
+});
+
+test('CamInjChild _startDrawLoop switches between raf and timeout pacing on document.hidden and maintains >= 28 fps', async () => {
+    const prevActor = globalThis.JSWindowActorChild;
+    const prevServices = globalThis.Services;
+    globalThis.JSWindowActorChild = class {};
+    globalThis.Services = {
+        prefs: {
+            getBoolPref: (_k, d) => d,
+            getIntPref: (_k, d) => d,
+            getStringPref: (_k, d) => d
+        }
+    };
+    try {
+        const { CamInjChild } = await import(`../camera/kernel/child.sys.mjs?t=${Date.now()}`);
+        const child = new CamInjChild();
+        const listeners = new Map();
+        const rafTimers = new Map();
+        let nextRafId = 1;
+        const doc = {
+            hidden: false,
+            addEventListener(ev, fn) { listeners.set(ev, fn); },
+            removeEventListener(ev) { listeners.delete(ev); }
+        };
+        const xrayWin = {
+            document: doc,
+            performance: { now: () => performance.now() },
+            setTimeout: (fn, ms) => setTimeout(fn, ms),
+            clearTimeout: (id) => clearTimeout(id),
+            requestAnimationFrame: (cb) => {
+                const id = nextRafId++;
+                const t = setTimeout(() => {
+                    rafTimers.delete(id);
+                    cb(performance.now());
+                }, 16);
+                rafTimers.set(id, t);
+                return id;
+            },
+            cancelAnimationFrame: (id) => {
+                const t = rafTimers.get(id);
+                if (t) clearTimeout(t);
+                rafTimers.delete(id);
+            }
+        };
+        child._xrayWin = xrayWin;
+        child._pageWin = {};
+        child._cfg.fps = 30;
+        child._outFps = 30;
+        let painted = 0;
+        child._paintCurrentFrame = () => { painted += 1; return true; };
+        child._publishKernelDiag = () => {};
+
+        child._startDrawLoop();
+        await new Promise((r) => setTimeout(r, 350));
+        assert.equal(child._timing.pacing, 'raf', 'visible document must use raf pacing');
+        assert.equal(child._timing.hiddenSwitches, 0);
+
+        // Simulate tab moving to background (document.hidden = true + visibilitychange)
+        doc.hidden = true;
+        listeners.get('visibilitychange')?.();
+        assert.equal(child._timing.pacing, 'timeout', 'hidden document must switch to timeout pacing');
+        assert.equal(child._timing.hiddenSwitches, 1);
+
+        const p0 = painted;
+        const t0 = performance.now();
+        await new Promise((r) => setTimeout(r, 1100));
+        const hiddenDurSec = (performance.now() - t0) / 1000;
+        const hiddenFps = (painted - p0) / hiddenDurSec;
+        assert.ok(hiddenFps >= 28, `hidden timeout pacing must sustain >= 28 fps, got ${hiddenFps.toFixed(2)}`);
+        assert.ok(child._kernelDiag.timing.presentedFps >= 28, `timing.presentedFps must be >= 28 while hidden, got ${child._kernelDiag.timing.presentedFps}`);
+
+        // Simulate returning to foreground
+        doc.hidden = false;
+        listeners.get('visibilitychange')?.();
+        assert.equal(child._timing.pacing, 'raf', 'visible document must switch back to raf pacing');
+        assert.equal(child._timing.hiddenSwitches, 2);
+
+        child._stopDrawLoop();
+    } finally {
+        globalThis.JSWindowActorChild = prevActor;
+        globalThis.Services = prevServices;
+    }
+});
+
+test('child.sys.mjs uses cover-fit aspect-ratio crop (never stretches faces) and exposes contentAspect/canvasAspect', async () => {
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+    assert.ok(childSrc.includes('_computeCoverRect('), 'child.sys.mjs must define _computeCoverRect helper');
+    assert.ok(childSrc.includes('Math.max(cw / fw, ch / fh)'), 'cover-fit must scale by Math.max(W/frameW, H/frameH)');
+    assert.ok(childSrc.includes('drawW') && childSrc.includes('drawH'), 'cover-fit must compute drawW and drawH');
+    assert.ok(childSrc.includes('contentAspect') && childSrc.includes('canvasAspect'), 'child.sys.mjs must expose contentAspect and canvasAspect');
+    assert.ok(!childSrc.includes('ctx.drawImage(drawable, 0, 0, W, H)'), 'must not use bare ctx.drawImage(drawable, 0, 0, W, H)');
+    assert.ok(!childSrc.includes('ctx.drawImage(drawable, 0, 0, dstW, dstH)'), 'must not use bare ctx.drawImage(drawable, 0, 0, dstW, dstH)');
+
+    const prevActor = globalThis.JSWindowActorChild;
+    const prevServices = globalThis.Services;
+    globalThis.JSWindowActorChild = class {};
+    globalThis.Services = {
+        prefs: {
+            getBoolPref: (_k, d) => d,
+            getIntPref: (_k, d) => d,
+            getStringPref: (_k, d) => d
+        }
+    };
+    try {
+        const { CamInjChild } = await import(`../camera/kernel/child.sys.mjs?cover=${Date.now()}`);
+        const child = new CamInjChild();
+        const calls = [];
+        const mockCtx = { drawImage: (...args) => calls.push(args) };
+
+        // 1) Matching aspect 960x720 -> 960x720 draws 1:1 without crop
+        const r1 = child._drawCover(mockCtx, { width: 960, height: 720 }, 960, 720);
+        assert.equal(r1.cropped, false);
+        assert.equal(r1.dx, 0);
+        assert.equal(r1.dy, 0);
+        assert.equal(r1.drawW, 960);
+        assert.equal(r1.drawH, 720);
+        assert.equal(r1.contentAspect, r1.canvasAspect);
+        assert.equal(child._kernelDiag.contentAspect, child._kernelDiag.canvasAspect);
+        assert.deepEqual(calls[0].slice(1), [0, 0, 960, 720]);
+
+        // 2) Wide canvas 960x720 -> 1280x720 crops top/bottom evenly (drawW=1280, drawH=960, dx=0, dy=-120)
+        const r2 = child._drawCover(mockCtx, { width: 960, height: 720 }, 1280, 720);
+        assert.equal(r2.cropped, true);
+        assert.equal(r2.dx, 0);
+        assert.equal(r2.dy, -120);
+        assert.equal(r2.drawW, 1280);
+        assert.equal(r2.drawH, 960);
+        assert.equal(r2.contentAspect, 1.3333);
+        assert.equal(r2.canvasAspect, 1.7778);
+        assert.equal(child._kernelDiag.contentAspect, 1.3333);
+        assert.equal(child._kernelDiag.canvasAspect, 1.7778);
+        assert.deepEqual(calls[1].slice(1), [0, -120, 1280, 960]);
+
+        // 3) Narrower canvas 1280x720 -> 960x720 crops left/right evenly (drawW=1280, drawH=720, dx=-160, dy=0)
+        const r3 = child._drawCover(mockCtx, { width: 1280, height: 720 }, 960, 720);
+        assert.equal(r3.cropped, true);
+        assert.equal(r3.dx, -160);
+        assert.equal(r3.dy, 0);
+        assert.equal(r3.drawW, 1280);
+        assert.equal(r3.drawH, 720);
+        assert.equal(r3.contentAspect, 1.7778);
+        assert.equal(r3.canvasAspect, 1.3333);
+        assert.deepEqual(calls[2].slice(1), [-160, 0, 1280, 720]);
+    } finally {
+        globalThis.JSWindowActorChild = prevActor;
+        globalThis.Services = prevServices;
+    }
+});
+
+test('child.sys.mjs prevents solid-green canvas on resize/no-frame and tracks assetsPartial/missingActions', async () => {
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+    for (const sym of ['_resizeCanvasIfNeeded(', '_paintBlackFallback(', 'canvasResizes', 'lastPaintAt', 'paintSkips', '"no_frame"', 'assetsPartial', 'missingActions']) {
+        assert.ok(childSrc.includes(sym), `child.sys.mjs missing ${sym}`);
+    }
+
+    const prevActor = globalThis.JSWindowActorChild;
+    const prevServices = globalThis.Services;
+    globalThis.JSWindowActorChild = class {};
+    globalThis.Services = {
+        prefs: {
+            getBoolPref: (_k, d) => d,
+            getIntPref: (_k, d) => d,
+            getStringPref: (_k, d) => d
+        }
+    };
+    try {
+        const { CamInjChild } = await import(`../camera/kernel/child.sys.mjs?green=${Date.now()}`);
+        const child = new CamInjChild();
+        const ops = [];
+        const mockCtx = {
+            globalCompositeOperation: 'source-over',
+            globalAlpha: 1,
+            fillStyle: '',
+            save() {},
+            restore() {},
+            drawImage(...args) { ops.push(['draw', ...args.slice(1)]); },
+            fillRect(...args) { ops.push(['fill', this.fillStyle, ...args]); },
+            getImageData() { return { data: new Uint8ClampedArray(64) }; }
+        };
+        const mockCanvas = { width: 960, height: 720, isConnected: true };
+        child._xrayWin = { document: { documentElement: { appendChild() {} } } };
+        child._pageWin = {};
+        child._canvas = mockCanvas;
+        child._ctx = mockCtx;
+        child._outWidth = 960;
+        child._outHeight = 720;
+        child._publishKernelDiag = () => {
+            child._kernelDiag.lastPaintAt = child._lastPaintAt;
+            child._kernelDiag.canvasResizes = child._canvasResizes;
+            child._kernelDiag.paintSkips = child._paintSkips;
+        };
+
+        // 1) No usable drawable -> fills #000 (never blank/green), increments paintSkips, sets error="no_frame"
+        const okEmpty = child._paintCurrentFrame(false);
+        assert.equal(okEmpty, false);
+        assert.equal(child._paintSkips, 1);
+        assert.equal(child._kernelDiag.error, 'no_frame');
+        assert.ok(child._lastPaintAt > 0);
+        assert.deepEqual(ops[ops.length - 1], ['fill', '#000', 0, 0, 960, 720]);
+
+        // 2) Usable idle frame clears "no_frame", and resize only fires on actual dim change + repaints synchronously
+        const fakeBmp = { width: 1280, height: 720 };
+        child._idleBitmaps = [fakeBmp];
+        const okReal = child._paintCurrentFrame(false);
+        assert.equal(okReal, true);
+        assert.equal(child._kernelDiag.error, null);
+        const sameResize = child._resizeCanvasIfNeeded(960, 720, true);
+        assert.equal(sameResize, false);
+        assert.equal(child._canvasResizes, 0);
+
+        const framesBeforeResize = child._framesDrawn;
+        child._outWidth = 1280;
+        child._outHeight = 720;
+        const changedResize = child._resizeCanvasIfNeeded(1280, 720, true);
+        assert.equal(changedResize, true);
+        assert.equal(child._canvasResizes, 1);
+        assert.equal(child._framesDrawn, framesBeforeResize + 1, 'resize must repaint synchronously');
+
+        // 3) assetsPartial & missingActions track incomplete vs complete 8-action packs
+        child._idleRaw = ['AAAA'];
+        child._actionsRaw = { left: ['L'], right: ['R'] };
+        child._updateAssetsDiag();
+        assert.equal(child._kernelDiag.assetsPartial, true);
+        assert.deepEqual(child._kernelDiag.missingActions, ['blink', 'down', 'mouth', 'nod', 'turn', 'up']);
+
+        child._actionsRaw = {
+            blink: ['1'], down: ['2'], left: ['3'], mouth: ['4'],
+            nod: ['5'], right: ['6'], turn: ['7'], up: ['8']
+        };
+        child._updateAssetsDiag();
+        assert.equal(child._kernelDiag.assetsPartial, false);
+        assert.deepEqual(child._kernelDiag.missingActions, []);
+    } finally {
+        globalThis.JSWindowActorChild = prevActor;
+        globalThis.Services = prevServices;
+    }
+});
+
+test('CamInjChild strictly obeys getUserMedia & applyConstraints (exact/min/max/ideal/aspectRatio/OverconstrainedError/telemetry)', async () => {
+    const prevActor = globalThis.JSWindowActorChild;
+    const prevServices = globalThis.Services;
+    const prevCu = globalThis.Cu;
+    globalThis.JSWindowActorChild = class {};
+    globalThis.Services = {
+        prefs: {
+            getBoolPref: (_k, d) => d,
+            getIntPref: (_k, d) => d,
+            getStringPref: (_k, d) => d
+        }
+    };
+    globalThis.Cu = {
+        exportFunction: (fn) => fn,
+        cloneInto: (obj) => structuredClone(obj)
+    };
+    try {
+        const { CamInjChild } = await import(`../camera/kernel/child.sys.mjs?constraints=${Date.now()}`);
+        const child = new CamInjChild();
+
+        class MockOverconstrainedError extends Error {
+            constructor(constraint, msg) {
+                super(msg || constraint);
+                this.name = 'OverconstrainedError';
+                this.constraint = constraint;
+            }
+        }
+        class MockDOMException extends Error {
+            constructor(msg, name) {
+                super(msg);
+                this.name = name || 'DOMException';
+            }
+        }
+        const mockTrack = () => ({
+            kind: 'video',
+            id: 'v0',
+            readyState: 'live',
+            getSettings() { return {}; },
+            getCapabilities() { return {}; },
+            stop() {}
+        });
+        const mockCanvas = {
+            width: 1280,
+            height: 720,
+            isConnected: true,
+            setAttribute() {},
+            style: {},
+            getContext() {
+                return {
+                    globalCompositeOperation: 'source-over',
+                    globalAlpha: 1,
+                    fillStyle: '',
+                    save() {},
+                    restore() {},
+                    drawImage() {},
+                    fillRect() {},
+                    getImageData() { return { data: new Uint8ClampedArray(64) }; }
+                };
+            },
+            captureStream() {
+                const tr = mockTrack();
+                return {
+                    getVideoTracks: () => [tr],
+                    getAudioTracks: () => [],
+                    getTracks: () => [tr]
+                };
+            }
+        };
+        const pageWin = {
+            Object,
+            Array,
+            Promise,
+            Error,
+            TypeError,
+            DOMException: MockDOMException,
+            OverconstrainedError: MockOverconstrainedError,
+            MediaStream: class { getVideoTracks() { return []; } getAudioTracks() { return []; } getTracks() { return []; } }
+        };
+        child._pageWin = pageWin;
+        child._xrayWin = {
+            document: {
+                hidden: false,
+                documentElement: { appendChild() {} },
+                createElement: () => mockCanvas,
+                addEventListener() {},
+                removeEventListener() {}
+            },
+            performance: { now: () => performance.now() },
+            setTimeout: (fn, ms) => setTimeout(fn, ms),
+            clearTimeout: (id) => clearTimeout(id)
+        };
+        child._cfg = {
+            width: 1280,
+            height: 720,
+            fps: 30,
+            label: 'FaceTime HD Camera',
+            deviceId: 'dev-1',
+            groupId: 'grp-1',
+            maxWidth: 1920,
+            maxHeight: 1080,
+            maxFps: 30,
+            videoInputCount: 1,
+            realProbe: false,
+            realProbeDone: false,
+            realProbeResult: ''
+        };
+        child._outWidth = 1280;
+        child._outHeight = 720;
+        child._outFps = 30;
+        child._paintCurrentFrame = () => true;
+        child._startDrawLoop = () => {};
+        child._markReady();
+
+        // 1) Priority: exact > min/max > ideal > default, fractional frameRate preserved
+        const s24 = await child._handleGetUserMedia({
+            video: { width: { ideal: 960 }, height: { ideal: 720 }, frameRate: { exact: 24 } }
+        });
+        const t24 = s24.getVideoTracks()[0];
+        assert.equal(t24.getSettings().width, 960);
+        assert.equal(t24.getSettings().height, 720);
+        assert.equal(t24.getSettings().frameRate, 24);
+        assert.equal(t24.getSettings().aspectRatio, 1.3333);
+        assert.deepEqual(pageWin.__CAMERA_KERNEL__.requested, {
+            width: { ideal: 960 },
+            height: { ideal: 720 },
+            frameRate: { exact: 24 },
+            aspectRatio: null
+        });
+        assert.deepEqual(pageWin.__CAMERA_KERNEL__.applied, {
+            width: 960,
+            height: 720,
+            frameRate: 24,
+            aspectRatio: 1.3333
+        });
+
+        // 2) getCapabilities derives aspectRatio from [minW/maxH, maxW/minH] instead of hardcoded 0.5..2.0
+        const caps = t24.getCapabilities();
+        assert.deepEqual(caps.width, { min: 160, max: 1920 });
+        assert.deepEqual(caps.height, { min: 120, max: 1080 });
+        assert.deepEqual(caps.frameRate, { min: 1, max: 30 });
+        assert.deepEqual(caps.aspectRatio, {
+            min: Number((160 / 1080).toFixed(4)),
+            max: Number((1920 / 120).toFixed(4))
+        });
+
+        // 3) aspectRatio-only joint solve: { aspectRatio: 1.5 } -> 1080x720 (exact 1.5)
+        const sAr = await child._handleGetUserMedia({ video: { aspectRatio: 1.5 } });
+        const arSet = sAr.getVideoTracks()[0].getSettings();
+        assert.equal(arSet.width, 1080);
+        assert.equal(arSet.height, 720);
+        assert.equal(arSet.aspectRatio, 1.5);
+
+        // 4) Conflicting exact width/height + aspectRatio -> OverconstrainedError('aspectRatio')
+        await assert.rejects(
+            () => child._handleGetUserMedia({
+                video: { width: { exact: 1280 }, height: { exact: 720 }, aspectRatio: { exact: 1.5 } }
+            }),
+            (err) => err?.name === 'OverconstrainedError' && err?.constraint === 'aspectRatio'
+        );
+        // Failed constraint must not clobber previously applied state
+        assert.equal(child._outWidth, 1080);
+        assert.equal(child._outHeight, 720);
+
+        // 5) Out-of-range exact width / frameRate -> OverconstrainedError with exact constraint name
+        await assert.rejects(
+            () => child._handleGetUserMedia({ video: { width: { exact: 4000 } } }),
+            (err) => err?.name === 'OverconstrainedError' && err?.constraint === 'width'
+        );
+        await assert.rejects(
+            () => child._handleGetUserMedia({ video: { frameRate: { exact: 120 } } }),
+            (err) => err?.name === 'OverconstrainedError' && err?.constraint === 'frameRate'
+        );
+
+        // 6) ideal out-of-range clamps cleanly without throwing
+        const sIdeal = await child._handleGetUserMedia({ video: { frameRate: { ideal: 120 }, width: { ideal: 9999 } } });
+        assert.equal(sIdeal.getVideoTracks()[0].getSettings().frameRate, 30);
+        assert.equal(sIdeal.getVideoTracks()[0].getSettings().width, 1920);
+
+        // 7) applyConstraints updates frameRate live & preserves current dimensions; invalid exact rejects cleanly
+        const sLive = await child._handleGetUserMedia({ video: { width: 1280, height: 720, frameRate: 30 } });
+        const trLive = sLive.getVideoTracks()[0];
+        assert.equal(trLive.getSettings().frameRate, 30);
+        await trLive.applyConstraints({ frameRate: 15 });
+        assert.equal(trLive.getSettings().frameRate, 15);
+        assert.equal(trLive.getSettings().width, 1280);
+        assert.equal(trLive.getSettings().height, 720);
+        assert.deepEqual(trLive.getConstraints(), { frameRate: 15 });
+        assert.equal(pageWin.__CAMERA_KERNEL__.applied.frameRate, 15);
+
+        await assert.rejects(
+            () => trLive.applyConstraints({ frameRate: { exact: 120 } }),
+            (err) => err?.name === 'OverconstrainedError' && err?.constraint === 'frameRate'
+        );
+        assert.equal(trLive.getSettings().frameRate, 15, 'rejected applyConstraints must keep previous frameRate');
+
+        // 8) advanced array applies satisfiable entry and skips unsatisfiable entry
+        const sAdv = await child._handleGetUserMedia({
+            video: {
+                width: { min: 640, max: 1920 },
+                advanced: [
+                    { width: 4000 },
+                    { width: 1280, height: 960, frameRate: 24 }
+                ]
+            }
+        });
+        const advSet = sAdv.getVideoTracks()[0].getSettings();
+        assert.equal(advSet.width, 1280);
+        assert.equal(advSet.height, 960);
+        assert.equal(advSet.frameRate, 24);
+    } finally {
+        globalThis.JSWindowActorChild = prevActor;
+        globalThis.Services = prevServices;
+        globalThis.Cu = prevCu;
+    }
+});
+
+test('CamInjChild phase-accumulator draw loop matches 10/15/24/30fps accurately on 60Hz rAF and keeps action duration fps-invariant', async () => {
+    const prevActor = globalThis.JSWindowActorChild;
+    const prevServices = globalThis.Services;
+    globalThis.JSWindowActorChild = class {};
+    globalThis.Services = {
+        prefs: {
+            getBoolPref: (k, d) => (k === 'camoufox.camera.timingJitter' ? false : d),
+            getIntPref: (_k, d) => d,
+            getStringPref: (_k, d) => d
+        }
+    };
+    try {
+        const { CamInjChild } = await import(`../camera/kernel/child.sys.mjs?pacing=${Date.now()}`);
+        const child = new CamInjChild();
+        let rafCb = null;
+        let simNow = 0;
+        child._xrayWin = {
+            document: { hidden: false, addEventListener() {}, removeEventListener() {} },
+            performance: { now: () => simNow },
+            setTimeout: (fn, ms) => setTimeout(fn, ms),
+            clearTimeout: (id) => clearTimeout(id),
+            requestAnimationFrame: (cb) => { rafCb = cb; return 1; },
+            cancelAnimationFrame: () => { rafCb = null; }
+        };
+        child._pageWin = {};
+        child._publishKernelDiag = () => {};
+
+        let paints = 0;
+        child._paintCurrentFrame = () => { paints += 1; return true; };
+        child._startDrawLoop();
+
+        const step60Hz = (seconds) => {
+            const ticks = Math.round(seconds * 60);
+            const dt = 1000 / 60;
+            for (let i = 0; i < ticks; i += 1) {
+                simNow += dt;
+                if (rafCb) {
+                    const cb = rafCb;
+                    rafCb = null;
+                    cb(simNow);
+                }
+            }
+        };
+
+        for (const targetFps of [10, 15, 24, 30]) {
+            child._outFps = targetFps;
+            child._resetDrawPacing();
+            // Warm up 0.2s
+            step60Hz(0.2);
+            const p0 = paints;
+            step60Hz(5.0);
+            const measuredFps = (paints - p0) / 5.0;
+            const relErr = Math.abs(measuredFps - targetFps) / targetFps;
+            assert.ok(
+                relErr <= 0.05,
+                `60Hz rAF phase accumulator for ${targetFps}fps got ${measuredFps.toFixed(2)}fps (err=${(relErr * 100).toFixed(2)}%)`
+            );
+        }
+        child._stopDrawLoop();
+
+        // Action wall-clock duration invariance: 32 frames at 15fps vs 30fps share exact same wall-clock holdMs & ping-pong sweep
+        child._actionsRaw = { turn: Array.from({ length: 32 }, (_, i) => `f${i}`) };
+        const fakeFrames = Array.from({ length: 32 }, (_, i) => ({ id: i, width: 640, height: 480 }));
+        child._actionBitmaps.set('turn', fakeFrames);
+        child._outFps = 15;
+        child._triggerAction('turn', 2000);
+        const dur15 = child._actionUntil - child._actionStartedAt;
+        child._outFps = 30;
+        child._triggerAction('turn', 2000);
+        const dur30 = child._actionUntil - child._actionStartedAt;
+        assert.equal(dur15, dur30, 'action wall-clock duration must not drift between 15fps and 30fps');
+        // Ping-pong picks valid frame across >2s without stalling or out-of-bounds
+        const fStart = child._pickPingPongFrame(fakeFrames, 0, 1000 / 30);
+        const fPeak = child._pickPingPongFrame(fakeFrames, Math.ceil(31 * (1000 / 30)), 1000 / 30);
+        const fReturn = child._pickPingPongFrame(fakeFrames, Math.ceil(62 * (1000 / 30)), 1000 / 30);
+        const fLoop = child._pickPingPongFrame(fakeFrames, Math.ceil(70 * (1000 / 30)), 1000 / 30);
+        assert.equal(fStart.id, 0);
+        assert.equal(fPeak.id, 31);
+        assert.equal(fReturn.id, 0);
+        assert.equal(fLoop.id, 8);
+    } finally {
+        globalThis.JSWindowActorChild = prevActor;
+        globalThis.Services = prevServices;
+    }
+});
+
+test('sensor realism upgrades (1/f pink noise, Y/Cb/Cr chroma, deviceId PRNU, Poisson-Gaussian, vignette, focus breathing) hold invariants', async () => {
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+    const probeSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'browser_camera', 'probe.py'), 'utf8');
+    const collectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'browser_camera', 'collect_metrics.py'), 'utf8');
+
+    // Source-level invariants for all 6 sensor realism stages
+    assert.ok(childSrc.includes('_stepTemporalPinkNoise'), 'child.sys.mjs must implement aperiodic 1/f pink temporal noise');
+    assert.ok(!childSrc.includes('const POOL_SIZE = 8;'), 'old 8-frame fixed temporal rotation must be replaced');
+    assert.ok(childSrc.includes('_hashDeviceSeed'), 'child.sys.mjs must derive PRNU seed from deviceId');
+    assert.ok(childSrc.includes('cbGrid') && childSrc.includes('crGrid'), 'child.sys.mjs must generate Y/Cb/Cr decoupled chroma noise');
+    assert.ok(childSrc.includes('SHOT_ALPHA') && childSrc.includes('READ_PINK_ALPHA'), 'child.sys.mjs must apply Poisson-Gaussian shot + read noise');
+    assert.ok(childSrc.includes('_ensureVignetteTexture'), 'child.sys.mjs must generate radial lens vignette');
+    assert.ok(childSrc.includes('_nextFocusBreathingScale'), 'child.sys.mjs must apply smooth focus breathing');
+
+    for (const token of ['computeTemporalWelchPsd', 'computeChromaNoiseMetrics', 'computePoissonGaussianMetrics', 'computeRadialMtfRollOff', '_evaluate_and_record_prnu']) {
+        assert.ok(probeSrc.includes(token), `probe.py missing sensor realism probe ${token}`);
+    }
+    for (const token of ['temporalPsd', 'chromaNoise', 'prnu', 'poissonGaussian', 'vignette', 'focusMtf']) {
+        assert.ok(collectorSrc.includes(token), `collect_metrics.py missing sensor realism metric ${token}`);
+    }
+
+    // Behavioral checks on CamInjChild: PRNU deviceId determinism/isolation, vignette optical ratio/AE atten, focus breathing excursion
+    const prevActor = globalThis.JSWindowActorChild;
+    const prevServices = globalThis.Services;
+    globalThis.JSWindowActorChild = class {};
+    globalThis.Services = {
+        prefs: {
+            getBoolPref: (_k, d) => d,
+            getIntPref: (_k, d) => d,
+            getStringPref: (_k, d) => d
+        }
+    };
+    try {
+        const { CamInjChild } = await import(`../camera/kernel/child.sys.mjs?realism=${Date.now()}`);
+        const makeMockEnv = () => {
+            const created = [];
+            const pageWin = {
+                Uint8ClampedArray,
+                ImageData: class { constructor(data, w, h) { this.data = data; this.width = w; this.height = h; } }
+            };
+            const xrayWin = {
+                document: {
+                    createElement() {
+                        const c = {
+                            width: 0,
+                            height: 0,
+                            _lastImg: null,
+                            getContext() {
+                                return {
+                                    putImageData(img) { c._lastImg = img; },
+                                    drawImage() {},
+                                    globalCompositeOperation: 'source-over',
+                                    globalAlpha: 1
+                                };
+                            }
+                        };
+                        created.push(c);
+                        return c;
+                    }
+                }
+            };
+            return { pageWin, xrayWin, created };
+        };
+
+        const childA1 = new CamInjChild();
+        const envA1 = makeMockEnv();
+        childA1._pageWin = envA1.pageWin;
+        childA1._xrayWin = envA1.xrayWin;
+        childA1._cfg.deviceId = 'DEV_ALPHA_0001=';
+        const fpnA1 = childA1._ensureFpnTexture(64, 48);
+        assert.ok(fpnA1 && fpnA1._lastImg, 'PRNU texture must be created');
+
+        const childA2 = new CamInjChild();
+        const envA2 = makeMockEnv();
+        childA2._pageWin = envA2.pageWin;
+        childA2._xrayWin = envA2.xrayWin;
+        childA2._cfg.deviceId = 'DEV_ALPHA_0001=';
+        const fpnA2 = childA2._ensureFpnTexture(64, 48);
+
+        const childB = new CamInjChild();
+        const envB = makeMockEnv();
+        childB._pageWin = envB.pageWin;
+        childB._xrayWin = envB.xrayWin;
+        childB._cfg.deviceId = 'DEV_BETA_9999=';
+        const fpnB = childB._ensureFpnTexture(64, 48);
+
+        const pearson = (d1, d2) => {
+            let m1 = 0, m2 = 0, n = 0;
+            for (let i = 0; i < d1.length; i += 4) { m1 += d1[i]; m2 += d2[i]; n += 1; }
+            m1 /= n; m2 /= n;
+            let num = 0, s1 = 0, s2 = 0;
+            for (let i = 0; i < d1.length; i += 4) {
+                const a = d1[i] - m1, b = d2[i] - m2;
+                num += a * b; s1 += a * a; s2 += b * b;
+            }
+            return num / Math.sqrt(s1 * s2);
+        };
+        const sameNcc = pearson(fpnA1._lastImg.data, fpnA2._lastImg.data);
+        const diffNcc = pearson(fpnA1._lastImg.data, fpnB._lastImg.data);
+        assert.ok(sameNcc > 0.999, `same deviceId PRNU must match across restarts (got ${sameNcc})`);
+        assert.ok(Math.abs(diffNcc) < 0.05, `different deviceId PRNU must be uncorrelated (got ${diffNcc})`);
+
+        // Verify chroma channels are NOT grayscale copies (R != B)
+        let chromaDiffCount = 0;
+        for (let i = 0; i < fpnA1._lastImg.data.length; i += 4) {
+            if (fpnA1._lastImg.data[i] !== fpnA1._lastImg.data[i + 2]) chromaDiffCount += 1;
+        }
+        assert.ok(chromaDiffCount > 100, 'PRNU must contain decoupled chroma channels');
+
+        // Verify radial vignette optical ratio in [0.89, 0.92] (and [0.85, 0.93]) across both 160x120 and 960x720, plus AE ROI attenuation < 1.5%
+        for (const [vw, vh] of [[160, 120], [960, 720]]) {
+            const vig = childA1._ensureVignetteTexture(vw, vh);
+            assert.ok(vig && childA1._vignetteStats, `vignette texture & stats must exist for ${vw}x${vh}`);
+            assert.ok(
+                childA1._vignetteStats.cornerCenterRatio >= 0.89 && childA1._vignetteStats.cornerCenterRatio <= 0.92,
+                `vignette cornerCenterRatio out of [0.89, 0.92] at ${vw}x${vh}: ${childA1._vignetteStats.cornerCenterRatio}`
+            );
+            assert.equal(childA1._vignetteStats.cornersRatio.length, 4);
+            for (const cr of childA1._vignetteStats.cornersRatio) {
+                assert.ok(cr >= 0.89 && cr <= 0.92, `individual corner ratio out of [0.89, 0.92] at ${vw}x${vh}: ${cr}`);
+            }
+            assert.ok(
+                childA1._vignetteStats.aeRoiAttenPct < 1.5,
+                `vignette AE ROI attenuation must be < 1.5% at ${vw}x${vh}, got ${childA1._vignetteStats.aeRoiAttenPct}%`
+            );
+        }
+
+        // Verify focus breathing smooth excursion in [0.15%, 0.35%] with no step jumps across 10s (300 frames)
+        let minS = Infinity, maxS = -Infinity, prevS = null, maxStep = 0;
+        for (let f = 0; f < 300; f += 1) {
+            const s = childA1._nextFocusBreathingScale(100000 + f * 33.333);
+            if (s < minS) minS = s;
+            if (s > maxS) maxS = s;
+            if (prevS !== null) maxStep = Math.max(maxStep, Math.abs(s - prevS) * 100);
+            prevS = s;
+        }
+        const excursionPct = (maxS - minS) * 100;
+        assert.ok(excursionPct >= 0.15 && excursionPct <= 0.35, `focus breathing excursionPct=${excursionPct}`);
+        assert.ok(maxStep <= 0.05, `focus breathing must be smooth without step jumps (maxStep=${maxStep}%)`);
+    } finally {
+        globalThis.JSWindowActorChild = prevActor;
+        globalThis.Services = prevServices;
+    }
+});
+
+test('runtime geometry gate (flag_stitching=True, backgroundDiff/backgroundEdgeShiftPx/faceGradientP95, camera_geometry_gate telemetry) invariants hold', async () => {
+    // 1. Regression guard: build_gestures_retarget.py must default flag_stitching=True (never hardcoded False in InferenceConfig)
+    const retargetSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'scripts', 'build_gestures_retarget.py'), 'utf8');
+    assert.ok(
+        !/InferenceConfig\([\s\S]{0,300}flag_stitching\s*=\s*False/.test(retargetSrc),
+        'build_gestures_retarget.py must NOT hardcode flag_stitching=False in InferenceConfig'
+    );
+    assert.ok(
+        retargetSrc.includes('flag_stitching=True')
+        || (retargetSrc.includes('flag_stitching = not bool(getattr(args, "allow_no_stitch", False))')
+            && retargetSrc.includes('flag_stitching=flag_stitching')),
+        'build_gestures_retarget.py must enable flag_stitching=True by default'
+    );
+
+    // 2. collect_metrics.py must declare all three geometry gate metrics and thresholds and fail on violation
+    const collectorSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'browser_camera', 'collect_metrics.py'), 'utf8');
+    for (const token of ['backgroundDiff', 'backgroundEdgeShiftPx', 'faceGradientP95', '<= 1.0', '<= 2.0', '>= 85']) {
+        assert.ok(collectorSrc.includes(token), `collect_metrics.py missing geometry gate token ${token}`);
+    }
+
+    // 3. probe.py must compute geometryGate, render diagnostic panel #geomDiag, and emit camera_geometry_gate telemetry
+    const probeSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'browser_camera', 'probe.py'), 'utf8');
+    for (const token of ['backgroundDiff', 'backgroundEdgeShiftPx', 'faceGradientP95', 'camera-geometry-diag', 'camera_geometry_gate']) {
+        assert.ok(probeSrc.includes(token), `probe.py missing geometry gate token ${token}`);
+    }
+
+    // 4. camera-telemetry.mjs ALLOWED_KEYS must contain camera_geometry_gate and round-trip numeric fields cleanly
+    const { ALLOWED_KEYS, createCameraTelemetry } = await import('../fingerprint/desktop/camera-telemetry.mjs');
+    assert.ok(Array.isArray(ALLOWED_KEYS.camera_geometry_gate), 'ALLOWED_KEYS must include camera_geometry_gate');
+    assert.deepEqual(
+        [...ALLOWED_KEYS.camera_geometry_gate],
+        ['backgroundDiff', 'edgeShiftPx', 'faceP95', 'ok']
+    );
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cam-geom-tel-'));
+    try {
+        const tel = createCameraTelemetry({ dataDir: tmpDir });
+        const rec = tel.record('camera_geometry_gate', {
+            backgroundDiff: 0.77,
+            edgeShiftPx: 0.71,
+            faceP95: 109.37,
+            ok: true,
+            extraShouldDrop: 'nope'
+        }, { profileKey: 'camoufox-test-geom' });
+        assert.equal(rec.event, 'camera_geometry_gate');
+        assert.match(rec.profile_hash, /^[0-9a-f]{12}$/);
+        assert.equal(rec.backgroundDiff, 0.77);
+        assert.equal(rec.edgeShiftPx, 0.71);
+        assert.equal(rec.faceP95, 109.37);
+        assert.equal(rec.ok, true);
+        assert.equal(rec.dropped_keys, 1);
+
+        const q = tel.query({ window: '24h' });
+        assert.equal(q.byEvent.camera_geometry_gate.total, 1);
+        assert.equal(q.byEvent.camera_geometry_gate.ok, 1);
+        assert.equal(q.latestGeometryGate.faceP95, 109.37);
+        tel.close();
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
 });
