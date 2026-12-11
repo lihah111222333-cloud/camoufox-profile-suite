@@ -7,7 +7,7 @@
 
 ```
 ps eww -p <vphone-cli 或 vphone-vm 的 pid> | tr ' ' '\n' | grep -i token
-→ VPHONE_API_TOKEN=pojia-qlab-2026-1209-token
+→ VPHONE_API_TOKEN=<token>
 ```
 
 **注意：不在任何配置文件里（`~/.vphone/**`、launchpad 的 UserDefaults 都没有）。
@@ -18,7 +18,7 @@ API 监听：`127.0.0.1:8765`（由 `vphone-cli vm launch <name> --api-listen` �
 ## 二、鉴权
 
 ```bash
-T='pojia-qlab-2026-1209-token'
+T='<上一步从进程环境读到的 token>'
 curl -H "Authorization: Bearer $T" http://127.0.0.1:8765/v1/health
 ```
 
