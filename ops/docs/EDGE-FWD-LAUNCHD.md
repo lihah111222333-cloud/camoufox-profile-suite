@@ -52,3 +52,34 @@ sleep 3; lsof -nP -iTCP:18083 -sTCP:LISTEN -t      # 应出现新 pid
    —— 两个都 200 说明服务端健康，问题在转发。
 2. Mac 侧看 `/tmp/edge_fwd.err` 与 `launchctl print`。
 3. 仍失败再检查 18083 是否被别的进程占用（`lsof -nP -iTCP:18083`），端口被占就换端口并同步下游脚本。
+
+## 十二、phone-edge 反复 502 的根因：knock 白名单只有 600 秒租约
+
+**现象**：TP5 本机 `curl 127.0.0.1:18081/api/v1/frontend/auth/me` 返回 502，
+但 `systemctl is-active phone-edge` 是 active；本地转发重建也没用；
+只有 `systemctl restart phone-edge` 才恢复 200 —— 今晚出现 3 次。
+
+**根因（/etc/phone-edge/phone-edge.ini 第 15 行）**：
+
+```
+plugin = knock|...;ttl_sec=600;step_gap_ms=10
+```
+
+knock 客户端把「自己 IP 加入边缘白名单」的租约设成 600 秒。
+服务启动时登记一次，10 分钟后租约到期，边缘就不再放行 → 所有请求 502。
+而 systemd 看到的只是「进程还在」，所以不会自动重启。
+
+**修法（已落地）**：加一个 4 分钟跑一次的续租定时器，早于 600 秒到期前重敲。
+
+```ini
+# /etc/systemd/system/phone-edge-reknock.service   (Type=oneshot, ExecStart=/opt/phone-edge/register-ip.sh)
+# /etc/systemd/system/phone-edge-reknock.timer     (OnBootSec=60s, OnUnitActiveSec=240s)
+```
+
+```bash
+systemctl enable --now phone-edge-reknock.timer
+systemctl list-timers phone-edge-reknock.timer
+```
+
+**判据**：装好后再等 10 分钟以上，18081 仍应返回 200（而不是 502）。
+
