@@ -22,6 +22,7 @@ fs.mkdirSync(isolatedStateDir, { recursive: true, mode: 0o700 });
 fs.mkdirSync(isolatedProfilesDir, { recursive: true, mode: 0o700 });
 
 process.env.NODE_ENV = 'test';
+process.env.PING0_GATE = 'off';
 process.env.CAMOUFOX_DISABLE_AUTO_RESTART = '1';
 process.env.GMAIL_CREATOR_STATE_DIR = isolatedStateDir;
 process.env.CAMOUFOX_PROFILES_DIR = isolatedProfilesDir;
