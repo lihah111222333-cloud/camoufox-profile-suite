@@ -596,9 +596,9 @@ test('Chaos #7: ensureProxyIpReputationBeforeLaunch never blocks launch on hung 
     });
     assert.deepEqual(throwRes, staleCached);
 
-    // 7c. Fresh cache for matching IP skips calling reputationFn completely
+    // 7c. Fresh v2 cache for matching IP skips calling reputationFn completely
     let called = false;
-    proxy.last_reputation = { ...staleCached, checkedAt: new Date().toISOString() };
+    proxy.last_reputation = { ...staleCached, schemaVersion: 2, checkedAt: new Date().toISOString() };
     const cachedRes = await H.ensureProxyIpReputationBeforeLaunch(proxy, null, {
         reputationFn: async () => { called = true; return null; }
     });

@@ -623,7 +623,7 @@ export function ProfileTable({
               )}
               <td
                 className={p.proxy && onNetwork ? "clickable" : undefined}
-                title={p.proxy && onNetwork ? t("net.current") : undefined}
+                title={p.proxy && onNetwork && !rep ? t("net.current") : undefined}
                 onClick={() => p.proxy && onNetwork?.(p)}
               >
                 {p.proxy ? (

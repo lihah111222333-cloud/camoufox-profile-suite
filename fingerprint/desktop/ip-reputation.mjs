@@ -12,6 +12,7 @@ import { spawn } from 'child_process';
 import dns from 'dns';
 import net from 'net';
 
+export const IP_REPUTATION_SCHEMA_VERSION = 2;
 const DEFAULT_CACHE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
 const reputationCache = new Map();
@@ -58,6 +59,7 @@ export function curlFetchText(url, { proxy = null, timeoutSec = 7, maxBytes = 25
             'silent',
             'show-error',
             'location',
+            `connect-timeout = "${Math.max(2, Math.min(5, Math.ceil((Number(timeoutSec) || 7) * 0.6)))}"`,
             `max-time = "${Math.max(2, Math.min(20, Number(timeoutSec) || 7))}"`,
             `user-agent = "${escapeCurlConfigString(userAgent)}"`,
             `url = "${escapeCurlConfigString(url)}"`
@@ -260,23 +262,52 @@ export function parsePing0DetailHtml(body) {
     if (!html || isChallengeHtml(html, 200)) {
         return { challenge: true };
     }
-    // Extract risk percentage (e.g. "风控值" / "风险值" -> "15%" or "极度纯净" / "纯净" / "一般" / "极差")
+    // 1. Prefer Ping0's exact active risk bar DOM: <div class="riskitem riskcurrent"...><span class="value">8%</span><span class="lab"> 极度纯净</span></div>
     let riskPercent = null;
-    const pctMatch =
-        html.match(/(?:风控值|风险值|risk)[\s\S]{0,180}?(\d{1,3})\s*%/i) ||
-        html.match(/class=["'][^"']*value[^"']*["'][^>]*>\s*(\d{1,3})\s*%/i);
-    if (pctMatch) {
-        riskPercent = clampScore(pctMatch[1], null);
+    let riskLabel = null;
+    const riskCurMatch = html.match(/class=["'][^"']*\briskcurrent\b[^"']*["'][^>]*>[\s\S]{0,200}?<span[^>]*class=["'][^"']*\bvalue\b[^"']*["'][^>]*>\s*(\d{1,3})\s*%(?:[\s\S]{0,120}?<span[^>]*class=["'][^"']*\blab\b[^"']*["'][^>]*>([^<]+)<\/span>)?/i);
+    if (riskCurMatch) {
+        riskPercent = clampScore(riskCurMatch[1], null);
+        if (riskCurMatch[2]) riskLabel = riskCurMatch[2].trim();
+    } else {
+        // Fallback for compact/test snippets (strip title="..." tooltips first so explanatory text never triggers false hits)
+        const stripped = html.replace(/\btitle=(?:"[^"]*"|'[^']*')/gi, '');
+        const pctMatch =
+            stripped.match(/(?:风控值|风险值|risk)[\s\S]{0,180}?(\d{1,3})\s*%/i) ||
+            stripped.match(/class=["'][^"']*\bvalue\b[^"']*["'][^>]*>\s*(\d{1,3})\s*%/i);
+        if (pctMatch) {
+            riskPercent = clampScore(pctMatch[1], null);
+        }
     }
+
+    // 2. Parse actual badge spans (avoiding title="..." FAQ tooltips which mention all keywords)
+    const strippedForBadges = html.replace(/\btitle=(?:"[^"]*"|'[^']*')/gi, '');
     let ipType = null;
-    if (/家庭宽带|家宽|住宅\s*IP|Residential/i.test(html)) ipType = 'residential';
-    else if (/IDC|机房|数据中心|Hosting|Datacenter/i.test(html)) ipType = 'datacenter';
-    else if (/商业宽带|商业\s*IP|Business/i.test(html)) ipType = 'business';
-    else if (/移动|蜂窝|Mobile/i.test(html)) ipType = 'mobile';
+    const typeSpanMatch = strippedForBadges.match(/<span[^>]*class=["'][^"']*\blabel\b[^"']*["'][^>]*>\s*(家庭宽带\s*IP|家宽|住宅\s*IP|IDC\s*机房\s*IP|IDC\s*机房|机房\s*IP|商业宽带\s*IP|移动[^<]{0,12}IP)\s*<\/span>/i);
+    if (typeSpanMatch) {
+        const t = typeSpanMatch[1];
+        if (/家庭宽带|家宽|住宅/i.test(t)) ipType = 'residential';
+        else if (/IDC|机房/i.test(t)) ipType = 'datacenter';
+        else if (/商业/i.test(t)) ipType = 'business';
+        else if (/移动/i.test(t)) ipType = 'mobile';
+    } else if (!/class=["'][^"']*\briskbar\b/i.test(strippedForBadges)) {
+        if (/家庭宽带|家宽|住宅\s*IP|Residential/i.test(strippedForBadges)) ipType = 'residential';
+        else if (/IDC|机房|数据中心|Hosting|Datacenter/i.test(strippedForBadges)) ipType = 'datacenter';
+        else if (/商业宽带|商业\s*IP|Business/i.test(strippedForBadges)) ipType = 'business';
+        else if (/移动|蜂窝|Mobile/i.test(strippedForBadges)) ipType = 'mobile';
+    }
 
     let isNative = null;
-    if (/原生\s*IP|Native\s*IP/i.test(html)) isNative = true;
-    else if (/广播\s*IP|Broadcast\s*IP/i.test(html)) isNative = false;
+    const nativeSpanMatch = strippedForBadges.match(/<span[^>]*class=["'][^"']*\blabel\b[^"']*["'][^>]*>\s*(原生\s*IP|广播\s*IP|Native\s*IP|Broadcast\s*IP)\s*<\/span>/i);
+    if (nativeSpanMatch) {
+        isNative = /原生|Native/i.test(nativeSpanMatch[1]);
+    } else if (!/class=["'][^"']*\briskbar\b/i.test(strippedForBadges)) {
+        if (/原生\s*IP|Native\s*IP/i.test(strippedForBadges)) isNative = true;
+        else if (/广播\s*IP|Broadcast\s*IP/i.test(strippedForBadges)) isNative = false;
+    }
+
+    const asnMatch = html.match(/https?:\/\/ping0\.cc\/as\/(AS\d+)/i);
+    const asn = asnMatch ? asnMatch[1].toUpperCase() : null;
 
     const hasAnyMetric = riskPercent !== null || ipType !== null || isNative !== null;
     if (!hasAnyMetric) return { challenge: false, parsed: false };
@@ -284,40 +315,68 @@ export function parsePing0DetailHtml(body) {
         challenge: false,
         parsed: true,
         riskPercent,
+        riskLabel,
         ipType,
-        isNative
+        isNative,
+        asn
     };
 }
 
 export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchText, timeoutSec = 7 } = {}) {
+    const started = Date.now();
     const targetUrl = ip ? `https://ping0.cc/ip/${encodeURIComponent(ip)}` : 'https://ping0.cc/';
-    const geoRes = await fetchFn('https://ping0.cc/geo', { proxy, timeoutSec });
-    const geo = geoRes.ok ? parsePing0Geo(geoRes.body) : null;
-    const resolvedIp = ip || geo?.ip || null;
+    let resolvedIp = ip && net.isIP(String(ip).trim()) ? String(ip).trim() : null;
+    let geo = null;
+    let geoRes = null;
+
+    // Only call /geo first if exit IP is still unknown; otherwise query /ip/<ip> directly to avoid double RTT & timeouts
+    if (!resolvedIp) {
+        geoRes = await fetchFn('https://ping0.cc/geo', { proxy, timeoutSec: Math.min(5, timeoutSec) });
+        geo = geoRes.ok ? parsePing0Geo(geoRes.body) : null;
+        if (geo?.ip) resolvedIp = geo.ip;
+    }
 
     let detail = null;
-    let detailMs = 0;
+    let detailRes = null;
     if (resolvedIp) {
-        const detailRes = await fetchFn(`https://ping0.cc/ip/${encodeURIComponent(resolvedIp)}`, { proxy, timeoutSec });
-        detailMs = detailRes.ms ?? 0;
+        const detailUrl = `https://ping0.cc/ip/${encodeURIComponent(resolvedIp)}`;
+        detailRes = await fetchFn(detailUrl, { proxy, timeoutSec: Math.min(6, timeoutSec) });
         if (detailRes.ok) {
-            if (isChallengeHtml(detailRes.body, detailRes.status, detailRes.headers)) {
-                detail = { challenge: true };
-            } else {
-                detail = parsePing0DetailHtml(detailRes.body);
+            detail = isChallengeHtml(detailRes.body, detailRes.status, detailRes.headers)
+                ? { challenge: true }
+                : parsePing0DetailHtml(detailRes.body);
+        }
+        // Fallback to direct query for this public IP when proxy route to ping0.cc times out, fails, or hits challenge
+        if ((!detailRes.ok || !detail?.parsed) && proxy) {
+            const directRes = await fetchFn(detailUrl, { proxy: null, timeoutSec: Math.min(6, timeoutSec) });
+            if (directRes.ok) {
+                const directDetail = isChallengeHtml(directRes.body, directRes.status, directRes.headers)
+                    ? { challenge: true }
+                    : parsePing0DetailHtml(directRes.body);
+                if (directDetail?.parsed) {
+                    detailRes = directRes;
+                    detail = directDetail;
+                } else if (!detail) {
+                    detail = directDetail;
+                }
             }
+        }
+        // If detail page was Turnstile-gated and we haven't queried /geo yet, fetch /geo via proxy for ASN/location
+        if (!detail?.parsed && !geo) {
+            geoRes = await fetchFn('https://ping0.cc/geo', { proxy, timeoutSec: Math.min(5, timeoutSec) });
+            geo = geoRes.ok ? parsePing0Geo(geoRes.body) : null;
         }
     }
 
-    const totalMs = (geoRes.ms ?? 0) + detailMs;
+    const totalMs = Date.now() - started;
     if (detail && detail.parsed) {
         const riskScore = detail.riskPercent;
-        const score = riskScore !== null ? clampScore(100 - riskScore, null) : (detail.ipType === 'residential' ? 82 : detail.ipType === 'datacenter' ? 45 : null);
+        const score = riskScore !== null ? clampScore(100 - riskScore, null) : (detail.ipType === 'residential' ? 85 : detail.ipType === 'datacenter' ? 45 : null);
         const typeZh = detail.ipType === 'residential' ? '家庭宽带/住宅' : detail.ipType === 'datacenter' ? 'IDC机房' : detail.ipType === 'business' ? '商业宽带' : detail.ipType === 'mobile' ? '移动网络' : '属性未知';
         const typeEn = detail.ipType === 'residential' ? 'Residential' : detail.ipType === 'datacenter' ? 'Datacenter' : detail.ipType === 'business' ? 'Business' : detail.ipType === 'mobile' ? 'Mobile' : 'Unknown';
         const nativeZh = detail.isNative === true ? ' · 原生' : detail.isNative === false ? ' · 广播' : '';
         const nativeEn = detail.isNative === true ? ' · Native' : detail.isNative === false ? ' · Broadcast' : '';
-        const riskZh = riskScore !== null ? `风控值 ${riskScore}%` : '无风控百分比';
+        const riskZh = riskScore !== null ? `风控值 ${riskScore}%${detail.riskLabel ? ` (${detail.riskLabel})` : ''}` : '无风控百分比';
         const riskEn = riskScore !== null ? `Risk ${riskScore}%` : 'No risk %';
         return {
             id: 'ping0',
@@ -331,16 +390,17 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
             ms: totalMs || null,
             details: {
                 ...(geo || {}),
+                asn: detail.asn || geo?.asn || null,
                 ipType: detail.ipType,
                 isNative: detail.isNative,
                 riskPercent: riskScore,
+                riskLabel: detail.riskLabel || null,
                 challenge: false
             }
         };
     }
 
     if (geo) {
-        // /geo succeeded cleanly; /ip/<ip> was gated by Turnstile (which we never bypass)
         const asnPart = [geo.asn, geo.org].filter(Boolean).join(' ');
         const gated = Boolean(detail?.challenge);
         return {
@@ -360,17 +420,18 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
         };
     }
 
+    const errMsg = detailRes?.error || geoRes?.error || `HTTP ${detailRes?.status || geoRes?.status || 0}`;
     return {
         id: 'ping0',
         name: 'Ping0',
-        url: targetUrl,
+        url: resolvedIp ? `https://ping0.cc/ip/${encodeURIComponent(resolvedIp)}` : targetUrl,
         status: detail?.challenge ? 'challenge' : 'error',
         score: null,
         riskScore: null,
-        summaryZh: detail?.challenge ? '触发人机验证，请点链接在浏览器查看' : `检测失败 (${geoRes.error || `HTTP ${geoRes.status}`})`,
-        summaryEn: detail?.challenge ? 'Turnstile challenge; open Ping0 in browser' : `Failed (${geoRes.error || `HTTP ${geoRes.status}`})`,
+        summaryZh: detail?.challenge ? '触发人机验证，请点链接在浏览器查看' : `检测失败 (${errMsg})`,
+        summaryEn: detail?.challenge ? 'Turnstile challenge; open Ping0 in browser' : `Failed (${errMsg})`,
         ms: totalMs || null,
-        details: { challenge: Boolean(detail?.challenge), error: geoRes.error || `HTTP ${geoRes.status}` }
+        details: { challenge: Boolean(detail?.challenge), error: errMsg }
     };
 }
 
@@ -941,12 +1002,24 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
     let overallScore = totalWeight > 0 ? clampScore(weightedSum / totalWeight, 50) : null;
 
     // Extract consolidated boolean flags
-    const isResidential = ippure?.details?.isResidential ?? (ping0?.details?.ipType === 'residential' ? true : ping0?.details?.ipType === 'datacenter' ? false : null);
+    const confirmedResidential = ippure?.details?.isResidential === true || ping0?.details?.ipType === 'residential';
+    const isResidential = confirmedResidential
+        ? true
+        : (ippure?.details?.isResidential === false || ping0?.details?.ipType === 'datacenter' ? false : null);
     const isNative = ippure?.details?.isNative ?? ping0?.details?.isNative ?? null;
+    // Scamalytics frequently labels residential ISP fiber ranges (e.g. JP/KR/EU ISPs) as Server=Yes while giving Fraud Score 0.
+    // Do not let a lone Scamalytics Server=Yes override confirmed residential evidence from IPPure/Ping0 when Scamalytics risk is low (<30).
+    const scamServerOnlyFalsePositive = Boolean(
+        confirmedResidential &&
+        scamalytics?.details?.flags?.server === true &&
+        (typeof scamalytics?.riskScore !== 'number' || scamalytics.riskScore < 30) &&
+        ippure?.details?.isResidential !== false &&
+        ping0?.details?.ipType !== 'datacenter'
+    );
     const isDatacenter = Boolean(
         ippure?.details?.isResidential === false ||
         ping0?.details?.ipType === 'datacenter' ||
-        scamalytics?.details?.flags?.server === true
+        (scamalytics?.details?.flags?.server === true && !scamServerOnlyFalsePositive)
     );
     const isProxyOrVpn = Boolean(
         scamalytics?.details?.flags?.vpn === true ||
@@ -1117,6 +1190,7 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
             : (goodReasonsEn.length ? `${goodReasonsEn.join(' · ')} — clean & ready to adopt` : 'Low risk across providers — safe to adopt');
 
     return {
+        schemaVersion: IP_REPUTATION_SCHEMA_VERSION,
         ip: ip || ippure?.details?.ip || ping0?.details?.ip || skk?.details?.skkIp || null,
         overallScore,
         riskScore: overallScore !== null ? 100 - overallScore : null,

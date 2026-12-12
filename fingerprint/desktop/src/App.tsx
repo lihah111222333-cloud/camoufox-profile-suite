@@ -756,6 +756,7 @@ export function App() {
     const now = Date.now();
     const isStaleRep = (rep?: IpReputationReport | null, ip?: string | null) => {
       if (!rep || !rep.checkedAt) return true;
+      if ((rep.schemaVersion ?? 1) < 2) return true;
       if (ip && rep.ip && rep.ip !== ip) return true;
       const ts = Date.parse(rep.checkedAt);
       return !Number.isFinite(ts) || now - ts > STALE_MS;

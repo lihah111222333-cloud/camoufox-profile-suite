@@ -2210,6 +2210,7 @@ async function ensureProxyIpReputationBeforeLaunch(
         !force &&
         cached &&
         typeof cached === 'object' &&
+        (cached.schemaVersion ?? 1) >= 2 &&
         (!exitIp || cached.ip === exitIp) &&
         cached.checkedAt &&
         Date.now() - Date.parse(cached.checkedAt) < cacheTtlMs

@@ -117,6 +117,25 @@ test('parsePing0Geo, parsePing0DetailHtml, parseCloudflareTrace and challenge de
     assert.equal(detail.ipType, 'residential');
     assert.equal(detail.isNative, true);
 
+    // Real Ping0 DOM with explanatory title="..." tooltips mentioning IDC/Broadcast must NOT pollute real badges
+    const realPing0Dom = `
+      <a title='"IDC机房IP" 特指机房专用的IP，除此外均标记为 "家庭宽带IP"'>faq</a>
+      <span class="label green">家庭宽带 IP</span>
+      <div class="riskbar">
+        <div class="riskitem riskcurrent" style="background:green" title="0-15 极度纯净"><span class="value">8%</span><span class="lab"> 极度纯净</span></div>
+      </div>
+      <a title="跨国IDC即为广播 IP">faq</a>
+      <span class="label orange">原生 IP</span>
+      <a href="https://ping0.cc/as/AS2497">AS2497</a>
+    `;
+    const realParsed = parsePing0DetailHtml(realPing0Dom);
+    assert.equal(realParsed.parsed, true);
+    assert.equal(realParsed.riskPercent, 8);
+    assert.equal(realParsed.riskLabel, '极度纯净');
+    assert.equal(realParsed.ipType, 'residential');
+    assert.equal(realParsed.isNative, true);
+    assert.equal(realParsed.asn, 'AS2497');
+
     assert.equal(isChallengeHtml('<div class="cf-turnstile"></div>', 200), true);
     assert.equal(isChallengeHtml('<html><title>Just a moment...</title></html>', 403), true);
 
@@ -195,6 +214,23 @@ test('checkIpReputation aggregates all 6 sources into adopt vs reject recommenda
     assert.equal(dcReport.recommendation, 'caution');
     assert.ok(dcReport.overallScore <= 85, `datacenter IP must not display 100, got ${dcReport.overallScore}`);
     assert.match(dcReport.shortReasonZh, /机房IP/);
+
+    // Confirmed native residential (IPPure 99 + Ping0 8% residential) must NOT be falsely downgraded by Scamalytics Server=Yes when fraudScore=0
+    const jpResiReport = evaluateIpAdoption({
+        ip: '133.169.2.154',
+        providers: {
+            ippure: { id: 'ippure', name: 'IPPure', url: 'https://ippure.com/', status: 'ok', score: 99, riskScore: 1, summaryZh: '风险 1/100 · 住宅IP · 原生IP', summaryEn: 'Risk 1', ms: 100, details: { isResidential: true, isNative: true } },
+            ping0: { id: 'ping0', name: 'Ping0', url: 'https://ping0.cc/ip/133.169.2.154', status: 'ok', score: 92, riskScore: 8, summaryZh: '风控值 8% (极度纯净) · 家庭宽带/住宅 · 原生', summaryEn: 'Risk 8%', ms: 200, details: { ipType: 'residential', isNative: true, riskPercent: 8 } },
+            scamalytics: { id: 'scamalytics', name: 'Scamalytics', url: 'https://scamalytics.com/ip/133.169.2.154', status: 'ok', score: 100, riskScore: 0, summaryZh: '欺诈分 0/100 · 机房服务器', summaryEn: 'Fraud 0', ms: 150, details: { isBlacklistedExternal: false, flags: { server: true } } },
+            spamhaus: { id: 'spamhaus', name: 'Spamhaus', url: 'https://check.spamhaus.org/', status: 'ok', score: 100, riskScore: 0, summaryZh: '干净', summaryEn: 'Clean', ms: 40, details: { listed: false } },
+            whoer: { id: 'whoer', name: 'Whoer', url: 'https://whoer.net/', status: 'partial', score: 100, riskScore: 0, summaryZh: '基线 100%', summaryEn: 'Baseline', ms: 50, details: { tzMismatch: false } },
+            skk: { id: 'skk', name: 'ip.skk.moe', url: 'https://ip.skk.moe/', status: 'ok', score: 95, riskScore: 5, summaryZh: 'Google 连通', summaryEn: 'OK', ms: 80, details: { googleReachable: true, splitRoutingMismatch: false } }
+        }
+    });
+    assert.equal(jpResiReport.recommendation, 'adopt');
+    assert.equal(jpResiReport.flags.isDatacenter, false);
+    assert.equal(jpResiReport.schemaVersion, 2);
+    assert.match(jpResiReport.shortReasonZh, /原生住宅/);
 
     const riskyReport = await checkIpReputation({
         ip: '198.51.100.66',

@@ -47,6 +47,7 @@ export interface IpReputationProviderResult {
 }
 
 export interface IpReputationReport {
+  schemaVersion?: number;
   ip: string | null;
   overallScore: number | null;
   riskScore: number | null;
