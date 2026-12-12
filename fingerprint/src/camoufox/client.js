@@ -663,7 +663,10 @@ export async function createProfile(profileName, proxy = null, options = {}) {
             releaseProfileLease(lease);
         }
     } catch (error) {
-        logger.error('Error creating Camoufox profile', { error: error.message });
+        logger.error('Error creating Camoufox profile', {
+            error: error instanceof Error ? error : new Error(String(error || 'Unknown error')),
+            errorCode: error?.code ? String(error.code) : null
+        });
         throw error;
     }
 }

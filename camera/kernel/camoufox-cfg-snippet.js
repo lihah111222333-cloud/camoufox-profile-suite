@@ -1,7 +1,5 @@
 
 // ---- CAMOUFOX KERNEL CAMERA INJECTION START ----
-defaultPref("canvas.capturestream.enabled", true);
-
 (function () {
   const probe = {
     boot: "start",
@@ -38,8 +36,36 @@ defaultPref("canvas.capturestream.enabled", true);
 
   const { classes: Cc, interfaces: Ci } = Components;
 
+  const isCameraDisabledByConfig = () => {
+    try {
+      const mode = S.prefs.getStringPref("camoufox.camera.mode", "").trim().toLowerCase();
+      if (mode === "off") return true;
+      const enabledPref = S.prefs.getBoolPref("camoufox.camera.enabled", false);
+      if (enabledPref) return false;
+      const prefDir = S.prefs.getStringPref("camoufox.camera.dir", "").trim();
+      if (prefDir) return false;
+      const envDir = S.env && S.env.exists("CAMOUFOX_FACECAM_DIR") ? String(S.env.get("CAMOUFOX_FACECAM_DIR") || "").trim() : "";
+      if (envDir) return false;
+      return true;
+    } catch {
+      return true;
+    }
+  };
+
   const installActor = () => {
     try {
+      if (isCameraDisabledByConfig()) {
+        probe.boot = "disabled";
+        probe.layer = "disabled";
+        writeProbe();
+        return;
+      }
+
+      // Only relax canvas.capturestream.enabled when virtual camera injection is explicitly active
+      try {
+        S.prefs.setBoolPref("canvas.capturestream.enabled", true);
+      } catch {}
+
       const greDir = S.dirsvc.get("GreD", Ci.nsIFile);
       const injectDir = greDir.clone();
       injectDir.append("camera-inject");

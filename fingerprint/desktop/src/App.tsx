@@ -3,7 +3,8 @@
 
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { hydrateLanguage, useI18n, type Key } from "./i18n";
-import { api, ApiError, type LocalProxy, type Me, type MirrorStatus, type Profile, type Project, type Shell, type SuiteOverview, type SuitePreset, type UpdateProgress, type WarmProgress, type Farm } from "./api";
+import { api, ApiError, type IpReputationReport, type LocalProxy, type Me, type MirrorStatus, type Profile, type Project, type Shell, type SuiteOverview, type SuitePreset, type UpdateProgress, type WarmProgress, type Farm } from "./api";
+import { IpReputationPanel } from "./components/IpReputationBadge";
 import { SuiteSummaryBar } from "./components/donut/SuiteSummaryBar";
 import type { LabTab } from "./components/donut/SuiteLabView";
 import { RecoveryBanners } from "./components/RecoveryKey";
@@ -20,7 +21,7 @@ import { countryPrefix } from "./flag";
 import { isSuggested, setStage as saveStage } from "./status";
 import { Select } from "./components/Select";
 import { OUR_SERVERS, versionNewer } from "./defaults";
-import { proxyActionKey, type ProxyAction } from "./proxyAction";
+import { proxyActionKey, proxyReputation, type ProxyAction } from "./proxyAction";
 
 const SuiteLabView = lazy(() => import("./components/donut/SuiteLabView").then((m) => ({ default: m.SuiteLabView })));
 const ApiCliView = lazy(() => import("./components/donut/ApiCliView").then((m) => ({ default: m.ApiCliView })));
@@ -112,6 +113,19 @@ export function App() {
     reasons: string[];
   } | null>(null);
   const [geoConfirmBusy, setGeoConfirmBusy] = useState(false);
+  const [ipRiskLaunchConfirm, setIpRiskLaunchConfirm] = useState<{
+    profile: Profile;
+    force: boolean;
+    reputation: IpReputationReport;
+  } | null>(null);
+  const autoCheckedProxyIds = useRef<Map<string, number>>(new Map());
+  const autoCheckQueueRef = useRef<Array<{ key: string; origin: "local" | "team"; id: string }>>([]);
+  const autoCheckQueuedKeysRef = useRef<Set<string>>(new Set());
+  const autoCheckWorkersRunningRef = useRef(0);
+  const autoCheckUnmountedRef = useRef(false);
+  const runProxyActionRef = useRef<
+    ((action: "check" | "rotate", origin: "local" | "team", proxyId: string) => Promise<boolean>) | null
+  >(null);
   // The release feed's answer, and the version the operator said "later" to.
   const [update, setUpdate] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
   const [dismissedUpdate, setDismissedUpdate] = useState<string | null>(() => {
@@ -726,6 +740,90 @@ export function App() {
     };
   }, [refreshProfiles]);
 
+  useEffect(() => {
+    autoCheckUnmountedRef.current = false;
+    return () => {
+      autoCheckUnmountedRef.current = true;
+    };
+  }, []);
+
+  // Auto-check unchecked or stale proxies in background (persistent queue, max 3 concurrent).
+  // Never cancels in-flight queue on periodic 5s profile refreshes, and retries failed checks after 60s.
+  useEffect(() => {
+    if (!shell || !ready) return;
+    const STALE_MS = 15 * 60 * 1000;
+    const RETRY_COOLDOWN_MS = 60 * 1000;
+    const now = Date.now();
+    const isStaleRep = (rep?: IpReputationReport | null, ip?: string | null) => {
+      if (!rep || !rep.checkedAt) return true;
+      if ((rep.schemaVersion ?? 1) < 2) return true;
+      if (ip && rep.ip && rep.ip !== ip) return true;
+      const ts = Date.parse(rep.checkedAt);
+      return !Number.isFinite(ts) || now - ts > STALE_MS;
+    };
+    const enqueueIfNeeded = (origin: "local" | "team", id: string, rep?: IpReputationReport | null, ip?: string | null) => {
+      const k = `${proxyScope}:${proxyActionKey(origin, id)}`;
+      if (autoCheckQueuedKeysRef.current.has(k)) return;
+      const lastAttempt = autoCheckedProxyIds.current.get(k);
+      if (lastAttempt && now - lastAttempt < RETRY_COOLDOWN_MS) return;
+      if (isStaleRep(rep, ip)) {
+        autoCheckQueuedKeysRef.current.add(k);
+        autoCheckQueueRef.current.push({ key: k, origin, id });
+      }
+    };
+    for (const p of profiles) {
+      if (!p.proxy || (p.origin !== "local" && p.origin !== "team")) continue;
+      if (p.proxy.kind === "wireguard") continue;
+      enqueueIfNeeded(p.origin, p.proxy.id, p.proxy.last_reputation ?? null, p.proxy.last_ip ?? null);
+    }
+    if (Array.isArray(proxyList)) {
+      const side: "local" | "team" = local ? "local" : "team";
+      for (const px of proxyList) {
+        if (px.kind === "wireguard") continue;
+        enqueueIfNeeded(side, px.id, px.last_reputation ?? null, px.last_ip ?? null);
+      }
+    }
+    if (autoCheckQueueRef.current.length === 0) return;
+
+    const MAX_CONCURRENT = 3;
+    const pump = async () => {
+      autoCheckWorkersRunningRef.current += 1;
+      try {
+        while (!autoCheckUnmountedRef.current) {
+          const item = autoCheckQueueRef.current.shift();
+          if (!item) break;
+          autoCheckedProxyIds.current.set(item.key, Date.now());
+          const runner = runProxyActionRef.current;
+          if (!runner) {
+            autoCheckQueuedKeysRef.current.delete(item.key);
+            break;
+          }
+          try {
+            const ok = await runner("check", item.origin, item.id);
+            if (ok) {
+              // Mark succeeded so we don't re-check within STALE_MS
+              autoCheckedProxyIds.current.set(item.key, Date.now() + STALE_MS);
+            }
+          } catch {
+            // Allow retry after RETRY_COOLDOWN_MS
+          } finally {
+            autoCheckQueuedKeysRef.current.delete(item.key);
+          }
+        }
+      } finally {
+        autoCheckWorkersRunningRef.current = Math.max(0, autoCheckWorkersRunningRef.current - 1);
+      }
+    };
+
+    const slotsToStart = Math.min(
+      MAX_CONCURRENT - autoCheckWorkersRunningRef.current,
+      autoCheckQueueRef.current.length,
+    );
+    for (let i = 0; i < slotsToStart; i++) {
+      void pump();
+    }
+  }, [profiles, proxyList, proxyScope, local, shell, ready]);
+
   if (fatal) {
     return (
       <div className="splash">
@@ -913,6 +1011,14 @@ export function App() {
       setGeoLaunchConfirm({ profile, force, reasons });
       return;
     }
+    if (profile.proxy && (profile.origin === "local" || profile.origin === "team")) {
+      const action = proxyActions.get(proxyActionKey(profile.origin, profile.proxy.id));
+      const rep = proxyReputation(action, profile.proxy.last_reputation ?? null);
+      if (rep && rep.recommendation === "reject") {
+        setIpRiskLaunchConfirm({ profile, force, reputation: rep });
+        return;
+      }
+    }
     await launchProfileNow(profile, force);
   };
 
@@ -1043,6 +1149,7 @@ export function App() {
           exit: result.ok
             ? { ip: result.ip, country: result.country, timezone: result.timezone }
             : rechecking ? null : previousExit,
+          reputation: result.ok ? (result.reputation ?? null) : undefined,
           ms: result.ms,
           checkerCountry: result.checker_country,
           error: result.ok
@@ -1081,6 +1188,7 @@ export function App() {
     if (!p.proxy || p.origin !== "local") return;
     await runProxyAction("rotate", p.origin, p.proxy.id);
   };
+  runProxyActionRef.current = runProxyAction;
 
   const toggle = (id: string) =>
     setSelected((prev) => {
@@ -1218,6 +1326,58 @@ export function App() {
   return (
     <div className="app">
       {askDialog}
+      {ipRiskLaunchConfirm && (
+        <div
+          className="scrim"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setIpRiskLaunchConfirm(null);
+          }}
+        >
+          <div className="modal" style={{ height: "auto", maxHeight: "90vh", width: 660 }} role="dialog" aria-modal="true">
+            <div className="modalHead">
+              <h2>
+                {isZh
+                  ? `⛔ IP 风险预警 — 不建议采用当前代理`
+                  : `⛔ IP Risk Alert — Do Not Adopt This Proxy`}
+              </h2>
+            </div>
+            <div className="form" style={{ paddingTop: "var(--s-4)", overflowY: "auto" }}>
+              <p className="hint" style={{ margin: "0 0 var(--s-3)" }}>
+                {isZh
+                  ? `环境「${ipRiskLaunchConfirm.profile.name}」当前出口 IP (${ipRiskLaunchConfirm.reputation.ip || ipRiskLaunchConfirm.profile.proxy?.last_ip || "?"}) 未通过六维风控阈值，继续使用容易触发账号风控或封禁。建议先更换/轮换代理后再打开。`
+                  : `Profile "${ipRiskLaunchConfirm.profile.name}" exit IP (${ipRiskLaunchConfirm.reputation.ip || ipRiskLaunchConfirm.profile.proxy?.last_ip || "?"}) failed multi-source reputation checks. Rotate or replace the proxy before opening.`}
+              </p>
+              <IpReputationPanel reputation={ipRiskLaunchConfirm.reputation} isZh={isZh} compact />
+            </div>
+            <div className="modalFoot">
+              <button className="ghost" onClick={() => setIpRiskLaunchConfirm(null)}>
+                {isZh ? "取消（不采用此 IP）" : "Cancel (Do Not Adopt)"}
+              </button>
+              <div className="spacer" />
+              <button
+                onClick={() => {
+                  const target = ipRiskLaunchConfirm.profile;
+                  setIpRiskLaunchConfirm(null);
+                  setEditTab("Proxy");
+                  setEditing(target);
+                }}
+              >
+                {isZh ? "去更换代理" : "Change Proxy"}
+              </button>
+              <button
+                className="danger"
+                onClick={() => {
+                  const { profile, force } = ipRiskLaunchConfirm;
+                  setIpRiskLaunchConfirm(null);
+                  void launchProfileNow(profile, force);
+                }}
+              >
+                {isZh ? "仍然强制打开" : "Open Anyway"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
       {geoLaunchConfirm && (
         <div
           className="scrim"
@@ -2684,13 +2844,22 @@ export function App() {
             onClose={() => setWarmFor(null)}
           />
         )}
-        {netFor && netFor.proxy && (
-          <NetworkReport
-            proxy={netFor.proxy}
-            onCompleted={() => void refreshProfiles()}
-            onClose={() => setNetFor(null)}
-          />
-        )}
+        {netFor && netFor.proxy && (() => {
+          const liveAct = (netFor.origin === "local" || netFor.origin === "team")
+            ? visibleProxyActions.get(proxyActionKey(netFor.origin, netFor.proxy.id))
+            : undefined;
+          const liveRep = proxyReputation(liveAct, netFor.proxy.last_reputation ?? null);
+          const mergedProxy = liveRep && liveRep !== netFor.proxy.last_reputation
+            ? { ...netFor.proxy, last_reputation: liveRep }
+            : netFor.proxy;
+          return (
+            <NetworkReport
+              proxy={mergedProxy}
+              onCompleted={() => void refreshProfiles()}
+              onClose={() => setNetFor(null)}
+            />
+          );
+        })()}
         {extFor && (
           <Extensions
             profile={extFor}

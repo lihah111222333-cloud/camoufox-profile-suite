@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
+import type { IpReputationReport } from "./api";
+
 export type ProxyExit = { ip?: string | null; country?: string | null; timezone?: string | null };
 
 export type ProxyAction = {
@@ -8,6 +10,7 @@ export type ProxyAction = {
   status: "pending" | "ok" | "error";
   /** `null` means a successful rotation invalidated the old exit. */
   exit?: ProxyExit | null;
+  reputation?: IpReputationReport | null;
   ms?: number;
   checkerCountry?: string | null;
   error?: string;
@@ -21,3 +24,8 @@ export const proxyActionKey = (origin: "local" | "team", id: string) => `${origi
 /** An in-session observation takes precedence over the saved exit. */
 export const proxyExit = (action: ProxyAction | undefined, saved: ProxyExit): ProxyExit | null =>
   action?.exit === undefined ? saved : action.exit;
+
+export const proxyReputation = (
+  action: ProxyAction | undefined,
+  saved?: IpReputationReport | null,
+): IpReputationReport | null => (action?.reputation !== undefined ? action.reputation : (saved ?? null));

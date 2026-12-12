@@ -762,6 +762,29 @@ function emitCameraTelemetry(event, fields = {}, profileKey = null) {
     });
 }
 
+function resolveProfileCameraOptions(profile) {
+    if (!cameraInject || typeof cameraInject.resolveCameraOptions !== 'function') return null;
+    const keys = [profile?.name, profile?.id].filter((k) => typeof k === 'string' && k.trim());
+    if (keys.length === 0) return cameraInject.resolveCameraOptions(undefined, undefined);
+    return cameraInject.resolveCameraOptions(undefined, keys);
+}
+
+function sanitizeProxyForTelemetry(proxy) {
+    if (!proxy || typeof proxy !== 'object') return null;
+    const redactUrlCreds = (raw) => {
+        if (typeof raw !== 'string' || !raw) return raw ?? null;
+        return raw.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/gi, '$1[redacted]@');
+    };
+    const out = { ...proxy };
+    if ('username' in out && out.username) out.username = '[redacted]';
+    if ('password' in out && out.password) out.password = '[redacted]';
+    if ('server' in out) out.server = redactUrlCreds(out.server);
+    if ('url' in out) out.url = redactUrlCreds(out.url);
+    if ('rotate_url' in out) out.rotate_url = redactUrlCreds(out.rotate_url);
+    if ('checker_url' in out) out.checker_url = redactUrlCreds(out.checker_url);
+    return out;
+}
+
 // Single source of truth for the Google QR→SMS User-Agent / redirect rules.
 // The very same file is loaded first by the bundled WebExtension
 // (manifest.json -> background.scripts[0]), so the extension webRequest listener and the
@@ -790,6 +813,7 @@ import {
     writeProfileStartPage
 } from './browser-branding.mjs';
 import { createLocalCloudSyncManager } from './local-cloud-sync.mjs';
+import { checkIpReputation, evaluateIpAdoption } from './ip-reputation.mjs';
 
 const execFileAsync = promisify(execFile);
 const activeLocalProcesses = new Map();
@@ -2183,6 +2207,63 @@ async function lookupIpInLocalMmdb(ip) {
     } catch {
         return null;
     }
+}
+
+async function ensureProxyIpReputationBeforeLaunch(
+    proxy,
+    stateToPersist = null,
+    {
+        expectedTimezone = null,
+        dohEnabled = null,
+        force = false,
+        cacheTtlMs = 15 * 60 * 1000,
+        timeoutSec = 5,
+        reputationFn = checkIpReputation
+    } = {}
+) {
+    if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
+        return null;
+    }
+    if (process.env.CAMOUFOX_DISABLE_AUTO_IP_CHECK === '1') {
+        return proxy.last_reputation || null;
+    }
+    const exitIp = String(proxy.last_ip || '').trim();
+    const cached = proxy.last_reputation;
+    if (
+        !force &&
+        cached &&
+        typeof cached === 'object' &&
+        (cached.schemaVersion ?? 1) >= 2 &&
+        (!exitIp || cached.ip === exitIp) &&
+        cached.checkedAt &&
+        Date.now() - Date.parse(cached.checkedAt) < cacheTtlMs
+    ) {
+        return cached;
+    }
+    const hardTimeoutMs = Math.max(2500, Math.min(9000, Math.round((Number(timeoutSec) || 5) * 1000) + 1500));
+    try {
+        const report = await Promise.race([
+            reputationFn({
+                ip: exitIp || null,
+                proxy,
+                exitTimezone: proxy.last_timezone || null,
+                expectedTimezone: expectedTimezone || null,
+                dohEnabled,
+                force,
+                cacheTtlMs,
+                timeoutSec
+            }),
+            new Promise((resolve) => setTimeout(() => resolve(null), hardTimeoutMs))
+        ]);
+        if (report && typeof report === 'object') {
+            proxy.last_reputation = report;
+            if (stateToPersist) saveState(stateToPersist);
+            return report;
+        }
+    } catch {
+        // Non-fatal: never block profile launch if an external reputation service fails
+    }
+    return proxy.last_reputation || null;
 }
 
 async function ensureProxyExitGeoBeforeLaunch(
@@ -6934,6 +7015,169 @@ function measureDirectoryTreeBytesNonFollowing(dirPath) {
     return { bytes: total, fileCount };
 }
 
+const TRAFFIC_INTEGRITY_ERROR_RE = /(?:SHA-256 mismatch|byte length mismatch|Missing .+ on disk|Invalid capture|Invalid traffic index|Unexpected end of JSON|malformed line)/i;
+
+function isRecoverableTrafficIntegrityError(err) {
+    const msg = String(err?.message || err || '');
+    return TRAFFIC_INTEGRITY_ERROR_RE.test(msg);
+}
+
+async function isLoopbackHttpEndpointReachable(urlString, timeoutMs = 350) {
+    let parsed;
+    try {
+        parsed = new URL(String(urlString || '').trim());
+    } catch {
+        return false;
+    }
+    const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '').toLowerCase();
+    const isLoopback = host === '127.0.0.1' || host === 'localhost' || host === '::1';
+    if (!isLoopback) return true;
+    const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) return false;
+    const probeHost = host === 'localhost' ? '127.0.0.1' : host;
+    return new Promise((resolve) => {
+        let settled = false;
+        const done = (ok) => {
+            if (settled) return;
+            settled = true;
+            try { sock.destroy(); } catch {}
+            resolve(ok);
+        };
+        const sock = net.createConnection({ host: probeHost, port });
+        sock.setTimeout(Math.max(50, Number(timeoutMs) || 350), () => done(false));
+        sock.once('connect', () => done(true));
+        sock.once('error', () => done(false));
+    });
+}
+
+function summarizeFingerprintAndVpnAudit(auditPayload, meta = {}) {
+    const checks = Array.isArray(auditPayload?.checks) ? auditPayload.checks : [];
+    const failedChecks = Array.isArray(auditPayload?.failedChecks) ? auditPayload.failedChecks : [];
+    const findVectorOk = (re) => {
+        const hit = checks.find((c) => c && typeof c.name === 'string' && re.test(c.name));
+        return hit ? Boolean(hit.ok) : null;
+    };
+    const vectors = {
+        browserEngine: findVectorOk(/浏览器内核|Engine|Camoufox/i),
+        uaPlatform: findVectorOk(/UA|User-Agent|Navigator|平台/i),
+        hardware: findVectorOk(/CPU|内存|硬件|Hardware|并发/i),
+        webgl: findVectorOk(/WebGL|GPU|渲染器/i),
+        screenGeometry: findVectorOk(/屏幕几何|DPR|媒体查询/i),
+        timezoneLocale: findVectorOk(/时区|Timezone|语言|Locale/i),
+        webrtcNoLeak: findVectorOk(/WebRTC/i),
+        canvasAudio: findVectorOk(/Canvas|Audio|音频/i),
+        fonts: findVectorOk(/字体|Font/i),
+        workerParity: findVectorOk(/Worker/i),
+        iframeParity: findVectorOk(/iframe/i),
+        prototypeClean: findVectorOk(/原型链|Prototype|toString/i),
+        mediaDevices: findVectorOk(/摄像头|媒体设备|Media/i),
+        webdriverHidden: findVectorOk(/WebDriver|自动化|Automation/i)
+    };
+    const webrtcLeakDetected = vectors.webrtcNoLeak === false;
+    const passedCount = Number(auditPayload?.passedCount ?? 0);
+    const totalCount = Number(auditPayload?.totalCount ?? checks.length ?? 0);
+    const allPassed = Boolean(auditPayload?.allPassed) && failedChecks.length === 0;
+    const status = webrtcLeakDetected
+        ? 'webrtc_leak'
+        : (allPassed ? 'pass' : 'partial_fail');
+    const vpnRouting = {
+        proxyBound: Boolean(meta.proxyBound),
+        proxyKind: meta.proxyKind || null,
+        activeEngine: meta.activeEngine || null,
+        fallbackFromNetd: Boolean(meta.fallbackFromNetd),
+        dnsMode: meta.dnsMode || null,
+        udpMode: meta.udpMode || null,
+        udpSupported: meta.udpSupported ?? null,
+        expectedExitIp: meta.expectedExitIp || null,
+        observedExitIp: meta.observedExitIp || null,
+        exitIpVerified: meta.exitIpVerified ?? null,
+        webrtcNoLeak: vectors.webrtcNoLeak
+    };
+    return {
+        status,
+        fingerprintEffective: allPassed,
+        webrtcLeakDetected,
+        passedCount,
+        totalCount,
+        allPassed,
+        vectors,
+        vpnRouting,
+        failedChecks
+    };
+}
+
+function buildVpnEffectiveTelemetrySnapshot({
+    profile,
+    preset,
+    proxy,
+    relay,
+    effectiveNetworkConfig,
+    launchBundle,
+    geoLocale,
+    ipReputation,
+    ipv4OnlyProxy
+} = {}) {
+    const proxyBound = Boolean(proxy && proxy.host && proxy.port);
+    const expectedExitIp = isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null;
+    const observedExitIp = typeof ipReputation?.ip === 'string' && ipReputation.ip.trim()
+        ? ipReputation.ip.trim()
+        : null;
+    const exitIpVerified = proxyBound
+        ? Boolean(observedExitIp && (!expectedExitIp || observedExitIp === expectedExitIp))
+        : null;
+    const exitIpMismatch = Boolean(proxyBound && expectedExitIp && observedExitIp && observedExitIp !== expectedExitIp);
+    const activeEngine = relay?.engine || (proxyBound ? 'direct-proxy' : 'direct-no-proxy');
+    const fallbackFromNetd = Boolean(relay?.fallbackFromNetd);
+    const prefs = launchBundle?.firefoxUserPrefs || {};
+    const failoverDirectDisabled = prefs['network.proxy.failover_direct'] === false;
+    const socksRemoteDns = prefs['network.proxy.socks_remote_dns'] === true;
+    const vpnEffective = proxyBound
+        ? Boolean(relay && relay.port && !fallbackFromNetd && !exitIpMismatch && (observedExitIp || expectedExitIp))
+        : null;
+    const level = !proxyBound
+        ? 'info'
+        : (!relay || !relay.port || exitIpMismatch)
+            ? 'error'
+            : (fallbackFromNetd || !observedExitIp ? 'warn' : 'info');
+    return {
+        level,
+        message: !proxyBound
+            ? `VPN/Proxy direct mode (${preset?.presetId || 'unknown'})`
+            : `VPN/Proxy ${vpnEffective ? 'EFFECTIVE' : (fallbackFromNetd ? 'DEGRADED(fallback)' : 'UNVERIFIED')} engine=${activeEngine} exit=${observedExitIp || expectedExitIp || 'unknown'} country=${ipReputation?.country || geoLocale?.country || 'unknown'}`,
+        context: {
+            profileId: profile?.id || null,
+            presetId: preset?.presetId || null,
+            os: preset?.os || null,
+            proxyBound,
+            proxyKind: proxy?.kind || null,
+            proxyHost: proxy?.host || null,
+            proxyPort: proxy?.port ?? null,
+            requestedEngine: effectiveNetworkConfig?.engine || null,
+            activeEngine,
+            fallbackFromNetd,
+            fallbackReason: relay?.fallbackReason || null,
+            dnsDisguise: relay?.dnsDisguise || effectiveNetworkConfig?.dns_disguise || null,
+            dnsMode: relay?.dnsMode || null,
+            dnsStubActive: Boolean(relay?.dnsStubPort),
+            dohActive: Boolean(relay?.dohPort),
+            udpMode: relay?.udpMode || effectiveNetworkConfig?.udp_mode || null,
+            udpSupported: Boolean(relay?.udpSupported),
+            ipv4Only: Boolean(ipv4OnlyProxy),
+            failoverDirectDisabled,
+            socksRemoteDns,
+            expectedExitIp,
+            observedExitIp,
+            exitIpVerified,
+            exitIpMismatch,
+            exitCountry: ipReputation?.country || geoLocale?.country || null,
+            exitTimezone: ipReputation?.timezone || geoLocale?.timezone || null,
+            ipScore: typeof ipReputation?.score === 'number' ? ipReputation.score : null,
+            ipVerdict: ipReputation?.verdict || null,
+            vpnEffective
+        }
+    };
+}
+
 function rotateProfileTrafficIfNeeded(storageInfo, { force = false, maxArchives = 2 } = {}) {
     if (!storageInfo?.profileDir || !storageInfo?.trafficDir) return { rotated: false, reason: null };
     let shouldRotate = Boolean(force);
@@ -8736,6 +8980,27 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 onProxyRuntimeError: (errInfo) => recordProfileRuntimeProxyAlert(profile, errInfo),
                 onProxyRuntimeRecovered: () => {
                     profileRuntimeProxyAlerts.delete(profile.id);
+                },
+                onNetdUnexpectedExit: (exitInfo) => {
+                    if (effectiveCloudMode) return;
+                    try {
+                        const tel = getAdminTelemetry();
+                        tel.capture({
+                            level: 'error',
+                            category: 'vpn-runtime-crash',
+                            message: `[${profile.name || profile.id}] netd exited unexpectedly mid-session (code=${exitInfo?.exitCode ?? 'null'}, signal=${exitInfo?.signal || 'none'})`,
+                            context: {
+                                profileId: profile.id,
+                                presetId: preset?.presetId || null,
+                                proxy: sanitizeProxyForTelemetry(proxy),
+                                engine: exitInfo?.engine || 'xfrpc-netd',
+                                pid: exitInfo?.pid || null,
+                                exitCode: exitInfo?.exitCode ?? null,
+                                signal: exitInfo?.signal || null
+                            }
+                        });
+                        void tel.flush?.().catch(() => {});
+                    } catch { /* ignore */ }
                 }
             }
         );
@@ -8762,11 +9027,23 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         }).catch(() => null)
         : Promise.resolve(null);
 
-    const [relaySettled, brandedSettled] = await Promise.allSettled([
+    const ipReputationTask = (proxy && proxy.kind !== 'wireguard' && proxy.host && proxy.port)
+        ? ensureProxyIpReputationBeforeLaunch(px || proxy, activeState, {
+            expectedTimezone: geoLocale.timezone || null,
+            dohEnabled: Boolean(effectiveNetworkConfig?.doh_enabled !== false),
+            timeoutSec: 5
+        }).catch(() => (px || proxy)?.last_reputation || null)
+        : Promise.resolve(null);
+
+    const [relaySettled, brandedSettled, , ipReputationSettled] = await Promise.allSettled([
         networkTask,
         dockTask,
-        warmBundleTask
+        warmBundleTask,
+        ipReputationTask
     ]);
+    const ipReputation = ipReputationSettled?.status === 'fulfilled'
+        ? (ipReputationSettled.value || (px || proxy)?.last_reputation || null)
+        : ((px || proxy)?.last_reputation || null);
     if (relaySettled.status === 'rejected') {
         const relayErr = relaySettled.reason;
         try {
@@ -8781,7 +9058,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     profileId: profile?.id || null,
                     profileName: profile?.name || null,
                     serialNumber: profile?.serial_number ?? null,
-                    proxy: proxy || null,
+                    proxy: sanitizeProxyForTelemetry(proxy),
                     networkConfig: effectiveNetworkConfig || null,
                     exitCode: relayErr?.exitCode ?? null,
                     signal: relayErr?.signal ?? null,
@@ -8876,22 +9153,48 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             );
         }
 
+        // Always emit VPN/proxy effectiveness snapshot on profile launch (sanitized, zero credentials)
+        const vpnTelemetrySnapshot = buildVpnEffectiveTelemetrySnapshot({
+            profile,
+            preset,
+            proxy,
+            relay,
+            effectiveNetworkConfig,
+            launchBundle,
+            geoLocale,
+            ipReputation,
+            ipv4OnlyProxy: Boolean(launchBundle?.firefoxUserPrefs?.['network.dns.disableIPv6'])
+        });
+        if (!effectiveCloudMode) {
+            try {
+                const tel = getAdminTelemetry();
+                tel.capture({
+                    level: vpnTelemetrySnapshot.level,
+                    category: 'vpn-effective',
+                    message: vpnTelemetrySnapshot.message,
+                    context: vpnTelemetrySnapshot.context
+                });
+                if (vpnTelemetrySnapshot.level === 'error') {
+                    void tel.flush?.().catch(() => {});
+                }
+            } catch { /* ignore */ }
+        }
+
         // Generate local startup dashboard (`start.html`) with live 18-vector runtime & hardware coherence self-audit as Tab 1
         const effectiveHardwarePresetForAudit = geoLocale.effectiveGpuPreset || preset;
         const willInjectVirtualCamera = Boolean(
             browser.kind === 'camoufox'
             && options.preferNativeOpen !== true
-            && cameraInject
             && isPackageEntryResolvable('playwright-core', import.meta)
-            && (cameraInject.resolveCameraOptions(undefined, profile?.name)
-                || (profile?.id ? cameraInject.resolveCameraOptions(undefined, profile.id) : null))
+            && resolveProfileCameraOptions(profile)
         );
         const startPagePath = writeProfileStartPage(runtimeRoot, {
             profile,
             preset,
-            proxy,
+            proxy: px || proxy,
             relay,
             projectName,
+            ipReputation,
             browserKind: browser.kind,
             browserVersion: browser.version || '',
             expectedSpec: {
@@ -8961,42 +9264,75 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         let storageInfo = null;
         let trafficRecorder = null;
         let nativeLogEnv = launchBundle.env;
+        const initRecorderOnce = async (storage) => {
+            let nativeLogsClosed = false;
+            const rec = new CamoufoxTrafficRecorder({
+                profileId: profile.id,
+                trafficDir: storage.trafficDir,
+                profileNativeDir: storage.nativeDir,
+                trustedLocal: true,
+                nativeLogsAreClosed: () => nativeLogsClosed,
+                sslKeyLog: sslKeyLogEnabled,
+                sslKeyLogPath: sslKeyLogEnabled ? storage.sslKeyLogPath : null,
+                preTlsWireLogPath: storage.preTlsWireLogPath,
+                neckoMozLog: neckoMozLogEnabled,
+                neckoMozLogPath: neckoMozLogEnabled ? storage.neckoMozLogPath : null,
+                harPath: storage.harPath,
+                os: preset.os,
+                proxyServer: proxy?.host ? `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}` : null,
+                accountEmail: resolveProfileAttributionEmail(profile),
+                recordBodies: recordBodiesEnabled,
+                recordWireLog: recordWireLogEnabled,
+                ...(Number.isSafeInteger(configuredMaxBodyBytes) && configuredMaxBodyBytes >= 1
+                    ? { maxBodyBytes: configuredMaxBodyBytes }
+                    : {}),
+                maxCaptureBytes: STUDIO_MAX_CAPTURE_BYTES
+            });
+            rec._markNativeClosed = () => { nativeLogsClosed = true; };
+            prepareNativeLogs(storage, {
+                sslKeyLog: sslKeyLogEnabled,
+                neckoMozLog: neckoMozLogEnabled,
+                harPath: storage.harPath,
+                sslKeyLogPath: rec.sslKeyLogPath,
+                neckoMozLogPath: rec.neckoMozLogPath
+            });
+            await rec.flushSummary({ nativeLogsClosed: false });
+            return rec;
+        };
         try {
             storageInfo = ensureProfileStorage(profile.id, profilesDir);
             if (recordTrafficEnabled && storageInfo) {
                 rotateProfileTrafficIfNeeded(storageInfo);
-                let nativeLogsClosed = false;
-                trafficRecorder = new CamoufoxTrafficRecorder({
-                    profileId: profile.id,
-                    trafficDir: storageInfo.trafficDir,
-                    profileNativeDir: storageInfo.nativeDir,
-                    trustedLocal: true,
-                    nativeLogsAreClosed: () => nativeLogsClosed,
-                    sslKeyLog: sslKeyLogEnabled,
-                    sslKeyLogPath: sslKeyLogEnabled ? storageInfo.sslKeyLogPath : null,
-                    preTlsWireLogPath: storageInfo.preTlsWireLogPath,
-                    neckoMozLog: neckoMozLogEnabled,
-                    neckoMozLogPath: neckoMozLogEnabled ? storageInfo.neckoMozLogPath : null,
-                    harPath: storageInfo.harPath,
-                    os: preset.os,
-                    proxyServer: proxy?.host ? `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}` : null,
-                    accountEmail: resolveProfileAttributionEmail(profile),
-                    recordBodies: recordBodiesEnabled,
-                    recordWireLog: recordWireLogEnabled,
-                    ...(Number.isSafeInteger(configuredMaxBodyBytes) && configuredMaxBodyBytes >= 1
-                        ? { maxBodyBytes: configuredMaxBodyBytes }
-                        : {}),
-                    maxCaptureBytes: STUDIO_MAX_CAPTURE_BYTES
-                });
-                trafficRecorder._markNativeClosed = () => { nativeLogsClosed = true; };
-                prepareNativeLogs(storageInfo, {
-                    sslKeyLog: sslKeyLogEnabled,
-                    neckoMozLog: neckoMozLogEnabled,
-                    harPath: storageInfo.harPath,
-                    sslKeyLogPath: trafficRecorder.sslKeyLogPath,
-                    neckoMozLogPath: trafficRecorder.neckoMozLogPath
-                });
-                await trafficRecorder.flushSummary({ nativeLogsClosed: false });
+                try {
+                    trafficRecorder = await initRecorderOnce(storageInfo);
+                } catch (firstRecErr) {
+                    if (!isRecoverableTrafficIntegrityError(firstRecErr)) {
+                        throw firstRecErr;
+                    }
+                    const rot = rotateProfileTrafficIfNeeded(storageInfo, { force: true });
+                    console.warn(
+                        `[Camoufox Studio] TrafficRecorder integrity mismatch for ${profile.id} (${firstRecErr?.message || firstRecErr}); archived=${rot.rotated} -> retrying clean session.`
+                    );
+                    if (!effectiveCloudMode) {
+                        try {
+                            getAdminTelemetry().capture({
+                                level: 'warn',
+                                category: 'traffic-recorder',
+                                message: `TrafficRecorder auto-rotated mismatched capture: ${firstRecErr?.message || firstRecErr}`,
+                                context: {
+                                    profileId: profile.id,
+                                    action: 'auto-rotate-recovery',
+                                    rotated: Boolean(rot.rotated),
+                                    reason: firstRecErr?.message || String(firstRecErr)
+                                }
+                            });
+                        } catch { /* ignore */ }
+                    }
+                    if (!rot.rotated) {
+                        throw firstRecErr;
+                    }
+                    trafficRecorder = await initRecorderOnce(storageInfo);
+                }
                 nativeLogEnv = buildNativeLogEnvironment(launchBundle.env, {
                     sslKeyLogPath: trafficRecorder.sslKeyLogPath,
                     neckoMozLogPath: trafficRecorder.neckoMozLogPath,
@@ -9014,6 +9350,20 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             }
         } catch (recErr) {
             console.warn(`[Camoufox Studio] TrafficRecorder init warning for ${profile.id}: ${recErr?.message || recErr}`);
+            if (!effectiveCloudMode) {
+                try {
+                    getAdminTelemetry().capture({
+                        level: 'error',
+                        category: 'traffic-recorder',
+                        message: `TrafficRecorder init failed: ${recErr?.message || recErr}`,
+                        error: recErr instanceof Error ? recErr : null,
+                        context: {
+                            profileId: profile.id,
+                            action: 'init-failed'
+                        }
+                    });
+                } catch { /* ignore */ }
+            }
             if (trafficRecorder) {
                 try { await trafficRecorder.abandon(); } catch {}
             }
@@ -9096,6 +9446,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     processExited = !session.pid || !isPidAlive(session.pid);
                 }
                 if (processExited) {
+                    // Brief settle so Firefox child processes flush final NSPR/MOZ_LOG buffers before sealing SHA-256
+                    await new Promise((r) => setTimeout(r, 200));
                     rec._markNativeClosed?.();
                 }
                 await rec.stop({ nativeLogsClosed: processExited });
@@ -9209,9 +9561,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             profile.allow_no_proxy === false
         );
 
-        if (!canUsePlaywrightContext) {
+        const resolvedCameraOptions = resolveProfileCameraOptions(profile);
+        if (!canUsePlaywrightContext && resolvedCameraOptions) {
             cameraLaunchState.set(profile?.id, { injected: false, at: new Date().toISOString(), error: 'playwright-context-unavailable' });
-            emitCameraTelemetry('camera_launch_inject', { mode: 'kernel', injected: false, armed_ms: null }, profile?.id || profile?.name);
+            emitCameraTelemetry('camera_launch_inject', { mode: String(resolvedCameraOptions?.mode || 'kernel').toLowerCase(), injected: false, armed_ms: null }, profile?.id || profile?.name);
         }
         if (canUsePlaywrightContext) {
             try {
@@ -9222,10 +9575,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 // 素材帧包拉取/校验/热落盘与启动自检一律放到浏览器启动完成后异步执行，绝不阻塞或拖垮启动。
                 const cameraLaunchStartMs = Date.now();
                 const cameraProfileKey = String(profile?.id || profile?.name || 'default');
-                let cameraOptions = cameraInject
-                    ? (cameraInject.resolveCameraOptions(undefined, profile?.name)
-                        || (profile?.id ? cameraInject.resolveCameraOptions(undefined, profile.id) : null))
-                    : null;
+                let cameraOptions = resolvedCameraOptions;
                 const cameraMode = String(cameraOptions?.mode || 'kernel').toLowerCase();
                 let cameraDiskSeed = null;
                 if (cameraOptions) {
@@ -9241,17 +9591,23 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         );
                     } catch (error) {
                         console.error('[camera.kernel.seed.failed]', JSON.stringify({ profile: profile?.name, error: error?.message }));
+                        emitCameraTelemetry('camera_launch_inject', {
+                            mode: cameraMode,
+                            injected: false,
+                            armed_ms: null
+                        }, profile?.id || profile?.name);
                     }
                 }
                 // 摄像头注入通过内核层 JSWindowActor + 页面 realm canvas.captureStream() 拦截 getUserMedia，禁止写入全局
                 // media.navigator.permission.disabled=true / permissions.default.camera=1
                 // （否则会破坏 WebRTC mDNS 隐藏导致宿主机内网/TUN IPv6 泄漏并触发未授权权限异常）。
+                // 不开摄像头时保持 canvas.capturestream.enabled 默认加固状态，并显式写入 mode=off / enabled=false。
                 const mergedPrefs = {
                     ...launchBundle.firefoxUserPrefs,
-                    // Camoufox 加固默认关闭 canvas.captureStream —— 虚拟摄像头靠它采集画布，必须打开
-                    'canvas.capturestream.enabled': true,
                     ...(cameraDiskSeed
                         ? {
+                            // Camoufox 加固默认关闭 canvas.captureStream —— 仅在启用虚拟摄像头时打开
+                            'canvas.capturestream.enabled': true,
                             'camoufox.camera.enabled': Boolean(cameraDiskSeed.mode === 'live' || cameraDiskSeed.hasDiskPack),
                             'camoufox.camera.mode': String(cameraDiskSeed.mode || 'pack'),
                             'camoufox.camera.liveCapture': String(cameraDiskSeed.liveCapture || 'daemon'),
@@ -9271,7 +9627,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             'camoufox.camera.videoInputCount': Number.isInteger(cameraDiskSeed.videoInputCount) ? cameraDiskSeed.videoInputCount : 1,
                             'camoufox.camera.realProbe': process.env.CAMERA_REAL_PROBE !== '0'
                         }
-                        : { 'camoufox.camera.enabled': false })
+                        : {
+                            'camoufox.camera.enabled': false,
+                            'camoufox.camera.mode': 'off',
+                            'camoufox.camera.dir': ''
+                        })
                 };
                 const launchEnv = cameraDiskSeed
                     ? {
@@ -9682,9 +10042,23 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                 await existing.bringToFront().catch(() => {});
                                 probePage = existing;
                             } else {
+                                const probeReachable = await isLoopbackHttpEndpointReachable(selfTestUrl, 350);
+                                if (!probeReachable) {
+                                    appendSelftestLog(`skipped: selftest probe endpoint not listening (${selfTestUrl})`);
+                                    const cur = cameraLaunchState.get(profile.id);
+                                    if (cur) {
+                                        cameraLaunchState.set(profile.id, { ...cur, selftestSkipped: 'probe_not_listening' });
+                                    }
+                                    return;
+                                }
                                 appendSelftestLog(`opening fresh ${selfTestUrl} pagesBefore=${beforePages.length} staleExisting=${Boolean(existing)}`);
                                 const pg = await ctx.newPage();
-                                await pg.goto(selfTestUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+                                try {
+                                    await pg.goto(selfTestUrl, { waitUntil: 'domcontentloaded', timeout: 15000 });
+                                } catch (gotoErr) {
+                                    await pg.close().catch(() => {});
+                                    throw gotoErr;
+                                }
                                 await pg.bringToFront().catch(() => {});
                                 if (existing && !existing.isClosed?.()) {
                                     await existing.close().catch(() => {});
@@ -9826,7 +10200,21 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                     const expectedVideoCount = Number.isInteger(cm.videoInputCount) ? cm.videoInputCount : 1;
                                     const realProbeVal = t1?.realProbe || k0?.realProbe || null;
                                     const lastRealProbeVal = t1?.lastRealProbe || k0?.lastRealProbe || (realProbeVal && realProbeVal !== 'skipped' ? realProbeVal : null);
-                                    const env = s1?.env || t0?.env || fallbackEnv || {};
+                                    const probeClosedReuseCamera = !activeProbePage && trigger === 'periodic' && Boolean(session.lastVerifiedCameraChecks);
+                                    const rawEnv = s1?.env || t0?.env || fallbackEnv || null;
+                                    const hasLiveEnv = Boolean(rawEnv && typeof rawEnv === 'object' && rawEnv.platform && rawEnv.userAgent);
+                                    if (
+                                        hasLiveEnv &&
+                                        rawEnv.webdriver === false &&
+                                        Number(rawEnv.hardwareConcurrency) > 0 &&
+                                        Number(rawEnv.screenW) > 0 &&
+                                        Number(rawEnv.screenH) > 0
+                                    ) {
+                                        session.lastVerifiedEnv = { ...rawEnv };
+                                    }
+                                    const env = hasLiveEnv
+                                        ? rawEnv
+                                        : (probeClosedReuseCamera && session.lastVerifiedEnv ? session.lastVerifiedEnv : (rawEnv || {}));
                                     const targetOs = String(preset?.os || cm.os || '').toLowerCase();
                                     const actorFilesOk = checkActorFilesPresent();
 
@@ -9841,7 +10229,12 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                             : targetOs.includes('win') ? env.userAgent.includes('Windows')
                                                 : targetOs.includes('lin') ? env.userAgent.includes('Linux') : true;
 
-                                    const probeClosedReuseCamera = !activeProbePage && trigger === 'periodic' && Boolean(session.lastVerifiedCameraChecks);
+                                    // 内核采集链固定 720p@30 上限且派生 64 位小写 hex deviceId/groupId（与 bootstrap/child 对齐）
+                                    const expectedCapMaxW = Math.min(1280, cm.maxWidth || kernelCameraFeed.maxWidth || 1280);
+                                    const expectedCapMaxH = Math.min(720, cm.maxHeight || kernelCameraFeed.maxHeight || 720);
+                                    const expectedCapMaxFps = Math.min(30, cm.maxFps || kernelCameraFeed.maxFps || 30);
+                                    const isValidKernelHex64 = (id) => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id);
+
                                     const cameraChecks = probeClosedReuseCamera
                                         ? session.lastVerifiedCameraChecks
                                         : {
@@ -9859,16 +10252,18 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                                     v0 && st &&
                                                     v0.deviceId === st.deviceId &&
                                                     v0.groupId === st.groupId &&
+                                                    v0.deviceId !== v0.groupId &&
+                                                    v0.deviceId !== 'default' &&
                                                     v0.label === t0.trackLabel &&
-                                                    v0.deviceId === kernelCameraFeed.deviceId
+                                                    (v0.deviceId === kernelCameraFeed.deviceId || isValidKernelHex64(v0.deviceId))
                                                 ),
                                             capabilitiesMatchModel: expectedVideoCount === 0
                                                 ? true
                                                 : Boolean(
                                                     cp &&
-                                                    cp.width?.max === (cm.maxWidth || kernelCameraFeed.maxWidth) &&
-                                                    cp.height?.max === (cm.maxHeight || kernelCameraFeed.maxHeight) &&
-                                                    cp.frameRate?.max === (cm.maxFps || kernelCameraFeed.maxFps)
+                                                    cp.width?.max === expectedCapMaxW &&
+                                                    cp.height?.max === expectedCapMaxH &&
+                                                    cp.frameRate?.max === expectedCapMaxFps
                                                 ),
                                             realProbeValid: Boolean(
                                                 realProbeVal === 'ok' ||
@@ -10080,42 +10475,115 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         } catch (error) {
                             appendSelftestLog(`failed: ${error?.message || String(error)}`);
                             console.error('[camera.selftest.failed]', error?.message || error);
+                            emitCameraTelemetry('camera_selfcheck', {
+                                mode: cameraMode,
+                                ok: false,
+                                duration_ms: 0,
+                                fail_count: 1,
+                                fail_codes: ['selftest_nav_failed']
+                            }, profile?.id || profile?.name);
                         }
                     }, 0);
                     postLaunchCameraTimer.unref?.();
                     session.postLaunchCameraTimer = postLaunchCameraTimer;
                 }
 
-                // Non-blocking background capture of the 18-vector `start.html` live self-audit -> cloud telemetry
+                // Non-blocking background capture of the 18-vector `start.html` live fingerprint + VPN self-audit -> cloud telemetry
                 if (!effectiveCloudMode) {
                     void (async () => {
-                        const deadline = Date.now() + 12_000;
+                        const auditStartedAt = Date.now();
+                        const deadline = auditStartedAt + 20_000;
                         let auditPayload = null;
+                        let auditOutcome = 'timeout';
+                        let auditEvalError = null;
                         while (Date.now() < deadline) {
-                            if (session.closing || activeLocalProcesses.get(profile.id) !== session) return;
+                            if (session.closing || activeLocalProcesses.get(profile.id) !== session) {
+                                auditOutcome = 'session_closed';
+                                return;
+                            }
                             try {
                                 const cur = String(startTab.url() || '').trim();
-                                if (!cur || (!cur.startsWith(startPageUrl))) return;
+                                if (!cur || (!cur.startsWith(startPageUrl))) {
+                                    auditOutcome = 'navigated_away';
+                                    break;
+                                }
                                 const rawJson = await startTab.evaluate(() => {
                                     const g = document.getElementById('audit-checks-grid');
                                     return g && g.dataset && g.dataset.auditDone === '1' ? (g.dataset.auditJson || '') : '';
                                 });
                                 if (rawJson) {
                                     auditPayload = JSON.parse(rawJson);
+                                    auditOutcome = 'completed';
                                     break;
                                 }
-                            } catch {
-                                return;
+                            } catch (evalErr) {
+                                auditOutcome = 'eval_error';
+                                auditEvalError = evalErr?.message || String(evalErr);
+                                break;
                             }
                             await new Promise((r) => setTimeout(r, 350));
                         }
-                        if (!auditPayload || typeof auditPayload !== 'object') return;
-                        const passed = Number(auditPayload.passedCount ?? 0);
-                        const total = Number(auditPayload.totalCount ?? 0);
-                        const failedChecks = Array.isArray(auditPayload.failedChecks) ? auditPayload.failedChecks : [];
+                        if (session.closing || activeLocalProcesses.get(profile.id) !== session) return;
+
+                        const vpnCtx = vpnTelemetrySnapshot.context;
+                        if (auditOutcome !== 'completed' || !auditPayload || typeof auditPayload !== 'object') {
+                            try {
+                                const tel = getAdminTelemetry();
+                                tel.capture({
+                                    level: 'warn',
+                                    category: 'self-audit',
+                                    message: `Self-audit incomplete (${auditOutcome}) after ${Date.now() - auditStartedAt}ms (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang})`,
+                                    context: {
+                                        profileId: profile.id,
+                                        presetId: preset.presetId,
+                                        os: preset.os,
+                                        country: geoLocale.country || null,
+                                        timezone: geoLocale.timezone || null,
+                                        primaryLang: geoLocale.primaryLang || null,
+                                        browserKind: browser.kind,
+                                        browserVersion: browser.version || null,
+                                        netdEngine: relay?.engine || null,
+                                        status: auditOutcome,
+                                        durationMs: Date.now() - auditStartedAt,
+                                        evalError: auditEvalError,
+                                        fingerprintEffective: null,
+                                        vpnEffective: vpnCtx.vpnEffective,
+                                        vpnRouting: {
+                                            proxyBound: vpnCtx.proxyBound,
+                                            proxyKind: vpnCtx.proxyKind,
+                                            activeEngine: vpnCtx.activeEngine,
+                                            fallbackFromNetd: vpnCtx.fallbackFromNetd,
+                                            dnsMode: vpnCtx.dnsMode,
+                                            udpMode: vpnCtx.udpMode,
+                                            udpSupported: vpnCtx.udpSupported,
+                                            expectedExitIp: vpnCtx.expectedExitIp,
+                                            observedExitIp: vpnCtx.observedExitIp,
+                                            exitIpVerified: vpnCtx.exitIpVerified
+                                        }
+                                    }
+                                });
+                            } catch {}
+                            return;
+                        }
+
+                        const summary = summarizeFingerprintAndVpnAudit(auditPayload, {
+                            proxyBound: vpnCtx.proxyBound,
+                            proxyKind: vpnCtx.proxyKind,
+                            activeEngine: vpnCtx.activeEngine,
+                            fallbackFromNetd: vpnCtx.fallbackFromNetd,
+                            dnsMode: vpnCtx.dnsMode,
+                            udpMode: vpnCtx.udpMode,
+                            udpSupported: vpnCtx.udpSupported,
+                            expectedExitIp: vpnCtx.expectedExitIp,
+                            observedExitIp: vpnCtx.observedExitIp,
+                            exitIpVerified: vpnCtx.exitIpVerified
+                        });
+                        const passed = summary.passedCount;
+                        const total = summary.totalCount;
+                        const failedChecks = summary.failedChecks;
                         const summaryMsg = failedChecks.length === 0
-                            ? `Self-audit ${passed}/${total} PASS (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang})`
-                            : `Self-audit ${passed}/${total} FAIL (${failedChecks.length}异常): ${failedChecks.map((f) => `${f.name}: ${f.detail}`).join(' | ')}`;
+                            ? `Self-audit ${passed}/${total} PASS (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang}, vpn=${vpnCtx.activeEngine}:${vpnCtx.observedExitIp || vpnCtx.expectedExitIp || 'direct'})`
+                            : `Self-audit ${passed}/${total} ${summary.webrtcLeakDetected ? 'WEBRTC_LEAK' : 'FAIL'} (${failedChecks.length}异常): ${failedChecks.map((f) => `${f.name}: ${f.detail}`).join(' | ')}`;
                         if (failedChecks.length > 0) {
                             console.warn(`[self-audit] [${profile.id}] ${summaryMsg}`);
                         } else {
@@ -10124,7 +10592,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         try {
                             const tel = getAdminTelemetry();
                             tel.capture({
-                                level: failedChecks.length > 0 ? 'warn' : 'info',
+                                level: summary.webrtcLeakDetected ? 'error' : (failedChecks.length > 0 ? 'warn' : 'info'),
                                 category: 'self-audit',
                                 message: summaryMsg,
                                 context: {
@@ -10139,13 +10607,20 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                     browserKind: browser.kind,
                                     browserVersion: browser.version || null,
                                     netdEngine: relay?.engine || null,
+                                    status: summary.status,
+                                    durationMs: Date.now() - auditStartedAt,
+                                    fingerprintEffective: summary.fingerprintEffective,
+                                    webrtcLeakDetected: summary.webrtcLeakDetected,
+                                    vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
+                                    vectors: summary.vectors,
+                                    vpnRouting: summary.vpnRouting,
                                     passedCount: passed,
                                     totalCount: total,
-                                    allPassed: Boolean(auditPayload.allPassed),
+                                    allPassed: summary.allPassed,
                                     failedChecks
                                 }
                             });
-                            if (failedChecks.length > 0) {
+                            if (failedChecks.length > 0 || summary.webrtcLeakDetected) {
                                 void tel.flush?.().catch(() => {});
                             }
                         } catch {}
@@ -10393,7 +10868,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         serialNumber: profile?.serial_number ?? null,
                         browser: browser?.label || browser?.kind || null,
                         executable: browser?.executable || null,
-                        proxy: proxy || null,
+                        proxy: sanitizeProxyForTelemetry(proxy),
                         networkConfig: effectiveNetworkConfig || null,
                         exitCode: err?.exitCode ?? null,
                         signal: err?.signal ?? null,
@@ -11832,7 +12307,8 @@ function proxySummaryOf(proxy) {
         has_rotation: Boolean(proxy.rotate_url),
         country: proxy.last_country || null,
         last_ip: proxy.last_ip || null,
-        last_timezone: proxy.last_timezone || null
+        last_timezone: proxy.last_timezone || null,
+        last_reputation: proxy.last_reputation || null
     };
 }
 
@@ -12204,32 +12680,79 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     }
     const endpoints = [
         {
+            url: 'https://my.ippure.com/v1/info',
+            parse: (raw, proto) => {
+                if (!raw.trim().startsWith('{')) return null;
+                const j = JSON.parse(raw);
+                return (j && j.ip)
+                    ? {
+                        kind: proto,
+                        ip: j.ip || null,
+                        country: j.countryCode || null,
+                        region: j.region || null,
+                        city: j.city || null,
+                        timezone: j.timezone || null,
+                        org: j.asOrganization || null
+                    }
+                    : null;
+            }
+        },
+        {
             url: 'https://ipwho.is/',
-            parse: (j, proto) => (j && j.success === true && j.ip)
-                ? {
-                    kind: proto,
-                    ip: j.ip || null,
-                    country: j.country_code || null,
-                    region: j.region || null,
-                    city: j.city || null,
-                    timezone: (typeof j.timezone === 'object' ? j.timezone?.id : j.timezone) || null,
-                    org: j.connection?.org || j.connection?.isp || null
-                }
-                : null
+            parse: (raw, proto) => {
+                if (!raw.trim().startsWith('{')) return null;
+                const j = JSON.parse(raw);
+                return (j && j.success === true && j.ip)
+                    ? {
+                        kind: proto,
+                        ip: j.ip || null,
+                        country: j.country_code || null,
+                        region: j.region || null,
+                        city: j.city || null,
+                        timezone: (typeof j.timezone === 'object' ? j.timezone?.id : j.timezone) || null,
+                        org: j.connection?.org || j.connection?.isp || null
+                    }
+                    : null;
+            }
         },
         {
             url: 'http://ip-api.com/json/?fields=status,countryCode,regionName,city,timezone,isp,org,query',
-            parse: (j, proto) => (j && j.status === 'success' && j.query)
-                ? {
-                    kind: proto,
-                    ip: j.query || null,
-                    country: j.countryCode || null,
-                    region: j.regionName || null,
-                    city: j.city || null,
-                    timezone: j.timezone || null,
-                    org: j.org || j.isp || null
+            parse: (raw, proto) => {
+                if (!raw.trim().startsWith('{')) return null;
+                const j = JSON.parse(raw);
+                return (j && j.status === 'success' && j.query)
+                    ? {
+                        kind: proto,
+                        ip: j.query || null,
+                        country: j.countryCode || null,
+                        region: j.regionName || null,
+                        city: j.city || null,
+                        timezone: j.timezone || null,
+                        org: j.org || j.isp || null
+                    }
+                    : null;
+            }
+        },
+        {
+            url: 'https://ip.skk.moe/cdn-cgi/trace',
+            parse: (raw, proto) => {
+                const map = {};
+                for (const line of String(raw || '').split(/\r?\n/)) {
+                    const idx = line.indexOf('=');
+                    if (idx > 0) map[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
                 }
-                : null
+                return (map.ip && net.isIP(map.ip))
+                    ? {
+                        kind: proto,
+                        ip: map.ip,
+                        country: map.loc && map.loc.length === 2 ? map.loc.toUpperCase() : null,
+                        region: null,
+                        city: null,
+                        timezone: null,
+                        org: null
+                    }
+                    : null;
+            }
         }
     ];
 
@@ -12239,15 +12762,15 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
         let out = '';
         c.stdout.on('data', (d) => { out += d; });
         c.on('close', (code) => {
-            if (code === 0 && out.trim().startsWith('{')) {
+            if (code === 0 && out.trim()) {
                 try {
-                    const parsed = endpoint.parse(JSON.parse(out), proto);
+                    const parsed = endpoint.parse(out, proto);
                     if (parsed) {
                         resolve(parsed);
                         return;
                     }
                 } catch {
-                    // ignore JSON error
+                    // ignore parse error
                 }
             }
             resolve(null);
@@ -12276,7 +12799,7 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     return null;
 }
 
-async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup, strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE } = {}) {
+async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup, reputationFn = undefined, strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE } = {}) {
     const rawUrl = String(url || '').trim();
     const saved = proxyId ? state.proxies.find((p) => p.id === proxyId) : null;
     let target = null;
@@ -12395,6 +12918,46 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
         code: exitGeo?.ip ? null : 'exit_probe_failed'
     });
 
+    const effectiveReputationFn = reputationFn !== undefined
+        ? reputationFn
+        : (probeFn === probeExitThroughProxy && process.env.CAMOUFOX_DISABLE_AUTO_IP_CHECK !== '1'
+            ? checkIpReputation
+            : null);
+
+    let reputation = null;
+    if (exitGeo?.ip && typeof effectiveReputationFn === 'function') {
+        const repStart = Date.now();
+        try {
+            reputation = await effectiveReputationFn({
+                ip: exitGeo.ip,
+                proxy: target,
+                exitTimezone: mergedTimezone,
+                force: true,
+                timeoutSec: 7
+            });
+            if (reputation) {
+                const scoreText = reputation.overallScore !== null && reputation.overallScore !== undefined
+                    ? `${reputation.overallScore}/100`
+                    : '?/100';
+                steps.push({
+                    step: 'reputation',
+                    ok: reputation.recommendation !== 'reject',
+                    ms: Date.now() - repStart,
+                    detail: `${reputation.verdictLabelZh || reputation.recommendation} (${scoreText}) · ${reputation.verdictReasonZh || ''}`,
+                    code: reputation.recommendation === 'reject' ? 'ip_reputation_reject' : null
+                });
+            }
+        } catch (repErr) {
+            steps.push({
+                step: 'reputation',
+                ok: true,
+                ms: Date.now() - repStart,
+                detail: `IP 风控综合检测跳过: ${repErr?.message || 'error'}`,
+                code: null
+            });
+        }
+    }
+
     if (saved && exitGeo?.ip && (!rawUrl || proxyEndpointMatches(target, saved))) {
         if (exitGeo.kind && (!saved.kind || saved.kind === 'auto')) {
             saved.kind = exitGeo.kind;
@@ -12412,7 +12975,21 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
             saved.last_lat = null;
             saved.last_lon = null;
         }
+        if (reputation) {
+            saved.last_reputation = reputation;
+        } else if (ipChanged) {
+            saved.last_reputation = null;
+        }
         saveState(state);
+    }
+
+    const notes = exitGeo?.ip
+        ? []
+        : [{ code: 'exit_probe_failed', detail: 'TCP reachable, but authenticated exit IP probe did not return an exit IP' }];
+    if (reputation?.recommendation === 'reject') {
+        notes.push({ code: 'ip_reputation_reject', detail: reputation.verdictReasonZh || 'IP 风险过高，不建议采用' });
+    } else if (reputation?.recommendation === 'caution') {
+        notes.push({ code: 'ip_reputation_caution', detail: reputation.verdictReasonZh || 'IP 存在风险提示，请谨慎使用' });
     }
 
     return {
@@ -12426,9 +13003,8 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
             timezone: mergedTimezone,
             org: exitGeo?.org || null
         },
-        notes: exitGeo?.ip
-            ? []
-            : [{ code: 'exit_probe_failed', detail: 'TCP reachable, but authenticated exit IP probe did not return an exit IP' }]
+        reputation,
+        notes
     };
 }
 
@@ -14571,8 +15147,8 @@ const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
 
 const staleCloudProxyCookies = new Set();
 
-// ---- Admin Edition Startup Login Gate (Cloud RBAC, 24h HMAC-bound session) ----
-const ADMIN_GATE_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+// ---- Admin Edition Startup Login Gate (Cloud RBAC, 7-day sliding HMAC-bound session) ----
+const ADMIN_GATE_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ADMIN_GATE_REVERIFY_INTERVAL_MS = 5 * 60 * 1000;
 const ADMIN_GATE_MAX_FAILURES = 5;
 const ADMIN_GATE_LOCKOUT_MS = 30_000;
@@ -14843,7 +15419,25 @@ async function reverifyAdminGateSessionOnline(state, { force = false } = {}) {
                     clearAdminGateSession(state, { persist: true });
                     return { checked: true, valid: false, revoked: true };
                 }
-                return { checked: true, valid: true };
+                // Sliding renewal: refresh 7-day HMAC-bound local session whenever gateway confirms active admin session
+                const renewedAt = Date.now();
+                const nextExpiresAt = renewedAt + ADMIN_GATE_SESSION_TTL_MS;
+                const renewedCookie = meRes.setCookie
+                    ? String(meRes.setCookie).split(';')[0].trim() || session.cookie
+                    : session.cookie;
+                const nextSession = {
+                    username: String(meRes.json?.user?.username || session.username).trim(),
+                    role: String(meRes.json?.user?.role || session.role).trim().toLowerCase(),
+                    serverUrl: session.serverUrl,
+                    cookie: renewedCookie,
+                    unlockedAt: session.unlockedAt,
+                    expiresAt: nextExpiresAt
+                };
+                nextSession.mac = computeAdminGateSessionMac(state.apiKey, nextSession);
+                state.adminGateSession = nextSession;
+                setCloudSyncSessionCookie(session.serverUrl, renewedCookie);
+                saveState(state);
+                return { checked: true, valid: true, renewed: true, expiresAt: nextExpiresAt };
             }
             return { checked: true, valid: true, status: meRes.status };
         } catch {
@@ -16672,6 +17266,9 @@ if res.returncode != 0:
                 last_lon: (clearStaleGeo || ipChanged)
                     ? (incoming.last_lon !== undefined ? incoming.last_lon : null)
                     : (incoming.last_lon !== undefined ? incoming.last_lon : (existing?.last_lon ?? null)),
+                last_reputation: (clearStaleGeo || ipChanged)
+                    ? (incoming.last_reputation !== undefined ? incoming.last_reputation : null)
+                    : (incoming.last_reputation !== undefined ? incoming.last_reputation : (existing?.last_reputation ?? null)),
                 rotate_url: incoming.rotate_url ?? existing?.rotate_url ?? null,
                 checker_url: incoming.checker_url ?? existing?.checker_url ?? null
             };
@@ -16798,12 +17395,70 @@ if res.returncode != 0:
                 country: diag.exit.country || undefined,
                 city: diag.exit.city || undefined,
                 timezone: diag.exit.timezone || undefined,
-                ms: connectStep?.ms ?? undefined
+                org: diag.exit.org || undefined,
+                ms: connectStep?.ms ?? undefined,
+                reputation: diag.reputation || null
             };
         }
 
         case 'diagnose_proxy':
             return diagnoseProxyTarget(state, { url: params.url, proxyId: params.proxyId });
+
+        case 'check_ip_reputation': {
+            const rawUrl = String(params.url || '').trim();
+            const saved = params.proxyId ? state.proxies.find((x) => x.id === params.proxyId) : null;
+            let target = null;
+            if (rawUrl) {
+                target = parseSingleProxyLine(rawUrl);
+            } else if (saved) {
+                target = {
+                    kind: saved.kind,
+                    host: saved.host,
+                    port: saved.port,
+                    username: saved.username || null,
+                    password: saved.password || null
+                };
+            }
+            if (target && (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE)) {
+                await assertPublicProxyHostForCloud(target.host, { strictMode: true, label: 'Proxy host' });
+            }
+            let resolvedIp = params.ip && net.isIP(String(params.ip).trim()) ? String(params.ip).trim() : null;
+            let exitTimezone = saved?.last_timezone || null;
+            if (!resolvedIp && target) {
+                if (saved?.last_ip && net.isIP(saved.last_ip) && !params.force && (!rawUrl || proxyEndpointMatches(target, saved))) {
+                    resolvedIp = saved.last_ip;
+                } else {
+                    const exitGeo = await probeExitThroughProxy(target, 7);
+                    if (exitGeo?.ip) {
+                        resolvedIp = exitGeo.ip;
+                        exitTimezone = exitGeo.timezone || exitTimezone;
+                        if (saved && (!rawUrl || proxyEndpointMatches(target, saved))) {
+                            saved.last_ip = exitGeo.ip;
+                            if (exitGeo.country) saved.last_country = String(exitGeo.country).trim().toUpperCase();
+                            if (exitGeo.timezone) saved.last_timezone = String(exitGeo.timezone).trim();
+                        }
+                    }
+                }
+            }
+            const reputation = await checkIpReputation({
+                ip: resolvedIp,
+                proxy: target,
+                exitTimezone,
+                expectedTimezone: params.expectedTimezone || null,
+                force: Boolean(params.force),
+                timeoutSec: 7
+            });
+            if (saved && reputation && (!rawUrl || proxyEndpointMatches(target, saved))) {
+                saved.last_reputation = reputation;
+                if (reputation.ip && !saved.last_ip) saved.last_ip = reputation.ip;
+                saveState(state);
+            }
+            return {
+                ok: Boolean(reputation && reputation.sourcesAvailable > 0),
+                ip: reputation?.ip || resolvedIp || null,
+                reputation
+            };
+        }
 
         case 'rotate_proxy': {
             const px = state.proxies.find((x) => x.id === params.id);
@@ -16830,6 +17485,7 @@ if res.returncode != 0:
                     px.last_timezone = null;
                     px.last_lat = null;
                     px.last_lon = null;
+                    px.last_reputation = null;
                     saveState(state);
                 }
                 return { ok: resp.ok, status: resp.status, error: resp.ok ? undefined : `HTTP ${resp.status}` };
@@ -19525,6 +20181,20 @@ function sendJson(res, status, payload) {
     res.end(body);
 }
 
+const STATIC_ASSET_EXTENSIONS = new Set([
+    '.js', '.mjs', '.cjs', '.css', '.map', '.wasm',
+    '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.avif',
+    '.woff', '.woff2', '.ttf', '.otf', '.eot', '.json'
+]);
+const staticAsset404SeenAt = new Map();
+
+function isStaticAssetPathname(pathname) {
+    const clean = String(pathname || '');
+    if (clean.startsWith('/assets/')) return true;
+    const ext = path.extname(clean).toLowerCase();
+    return Boolean(ext && STATIC_ASSET_EXTENSIONS.has(ext));
+}
+
 function serveStatic(req, res) {
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${getBoundServerPort()}`);
     let pathname = decodeURIComponent(reqUrl.pathname);
@@ -19539,6 +20209,38 @@ function serveStatic(req, res) {
 
     let filePath = resolved;
     if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        if (isStaticAssetPathname(pathname)) {
+            const now = Date.now();
+            const lastAt = staticAsset404SeenAt.get(pathname) || 0;
+            if (now - lastAt >= 60_000) {
+                staticAsset404SeenAt.set(pathname, now);
+                if (staticAsset404SeenAt.size > 64) {
+                    staticAsset404SeenAt.delete(staticAsset404SeenAt.keys().next().value);
+                }
+                if (!CLOUD_MODE) {
+                    try {
+                        getAdminTelemetry().capture({
+                            level: 'warn',
+                            category: 'static-asset-404',
+                            message: `Missing static asset requested: ${pathname}`,
+                            context: {
+                                pathname,
+                                method: req.method || 'GET',
+                                referer: req.headers?.referer || null
+                            }
+                        });
+                    } catch { /* ignore */ }
+                }
+            }
+            res.writeHead(404, {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'Cross-Origin-Resource-Policy': 'same-origin'
+            });
+            res.end('Not Found');
+            return;
+        }
         filePath = path.join(DIST_DIR, 'index.html');
     }
 
@@ -21337,6 +22039,14 @@ export const __serverTestHooks = {
     clampAppleSiliconCores,
     toPosixUtf8Locale,
     buildSanitizedDesktopBrowserEnv,
+    resolveProfileCameraOptions,
+    sanitizeProxyForTelemetry,
+    isRecoverableTrafficIntegrityError,
+    isLoopbackHttpEndpointReachable,
+    isStaticAssetPathname,
+    summarizeFingerprintAndVpnAudit,
+    buildVpnEffectiveTelemetrySnapshot,
+    rotateProfileTrafficIfNeeded,
     isAllowedInteractiveLoopbackRequest,
     handleSanitizedTelemetryRoute,
     sanitizeMacOsSpeechVoices,
@@ -21363,6 +22073,9 @@ export const __serverTestHooks = {
     discoverInstalledCamoufoxCandidates,
     getLocalGeoipReader,
     ensureProxyExitGeoBeforeLaunch,
+    ensureProxyIpReputationBeforeLaunch,
+    checkIpReputation,
+    evaluateIpAdoption,
     resolveProfileGeoAndLocale,
     buildProxyPrefsObject,
     buildPreview,

@@ -346,7 +346,7 @@ export function buildHardwareCoherenceAuditMeta({ profile = null, preset = null,
  * Write local startup dashboard `start.html` (AdsPower-style) inside `<profileRoot>/start.html`.
  * Loaded via `file://` so it opens instantaneously with zero proxy/network dependency.
  */
-export function writeProfileStartPage(profileRoot, { profile, preset, proxy, relay, projectName, browserKind = 'camoufox', browserVersion = '', expectedSpec = null }) {
+export function writeProfileStartPage(profileRoot, { profile, preset, proxy, relay, projectName, ipReputation = null, browserKind = 'camoufox', browserVersion = '', expectedSpec = null }) {
     const serial = profile?.serial_number ? String(profile.serial_number) : '—';
     const displayName = String(profile?.name || preset?.deviceModel || profile?.id || 'Profile');
     const accountEmail = String(profile?.account_email || '').trim();
@@ -410,6 +410,89 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         || (!specForAudit.webcamLabel && /\bMac\s+(?:mini|Studio|Pro)\b/i.test(String(specForAudit.deviceModel || '')));
     const cameraCardLabel = specForAudit.webcamLabel || (isDesktopWithoutWebcam ? '无内置摄像头 (台式机)' : 'Integrated Camera');
     const micCardLabel = specForAudit.micLabel || (specForAudit.expectMic === false ? '无内置麦克风 (台式机)' : 'Built-in Microphone');
+
+    const effectiveRep = ipReputation || proxy?.last_reputation || null;
+    const repIp = effectiveRep?.ip || (proxy?.last_ip && proxy.last_ip !== '本机直连 (Direct)' ? proxy.last_ip : '');
+    const repScore = typeof effectiveRep?.overallScore === 'number' && Number.isFinite(effectiveRep.overallScore)
+        ? Math.max(0, Math.min(100, Math.round(effectiveRep.overallScore)))
+        : null;
+    const repRec = effectiveRep?.recommendation === 'adopt' || effectiveRep?.recommendation === 'caution' || effectiveRep?.recommendation === 'reject'
+        ? effectiveRep.recommendation
+        : null;
+    const repHeroPillStyle = repRec === 'adopt'
+        ? 'background:rgba(16,185,129,0.9);border-color:#6ee7b7;'
+        : repRec === 'reject'
+            ? 'background:rgba(239,68,68,0.92);border-color:#fca5a5;'
+            : repRec === 'caution'
+                ? 'background:rgba(245,158,11,0.9);border-color:#fde68a;color:#fff;'
+                : 'background:rgba(100,116,139,0.65);border-color:rgba(255,255,255,0.3);';
+    const repHeroPillText = repRec === 'adopt'
+        ? `✅ IP 评分 ${repScore ?? '?'}/100 · 建议采用`
+        : repRec === 'reject'
+            ? `⛔ IP 评分 ${repScore ?? '?'}/100 · 不建议采用（建议换 IP）`
+            : repRec === 'caution'
+                ? `⚠️ IP 评分 ${repScore ?? '?'}/100 · 谨慎使用`
+                : '🔍 IP 六维风控尚未完成检测';
+    const repBannerTitle = repRec === 'adopt'
+        ? `✅ 建议采用此 IP（综合纯净度 ${repScore ?? '?'}/100 · 等级 ${effectiveRep?.grade || 'A'}）`
+        : repRec === 'reject'
+            ? `⛔ 不建议采用此 IP，请更换代理！（综合纯净度 ${repScore ?? '?'}/100 · 等级 ${effectiveRep?.grade || 'D'}）`
+            : repRec === 'caution'
+                ? `⚠️ 谨慎使用此 IP（综合纯净度 ${repScore ?? '?'}/100 · 等级 ${effectiveRep?.grade || 'C'}）`
+                : 'ℹ️ 尚未获取该出口 IP 的六维风控评分（可在 Camoufox Studio 点击代理检测）';
+    const repBannerReason = effectiveRep?.verdictReasonZh || '点击下方 6 个检测站点或回到 Studio 触发自动检测。';
+    const repBannerClass = repRec === 'adopt' ? 'adopt' : repRec === 'reject' ? 'reject' : repRec === 'caution' ? 'caution' : 'idle';
+    const repProviderDefs = [
+        { id: 'ippure', name: 'IPPure', desc: '纯净度 · 原生 · 住宅', fallbackUrl: 'https://ippure.com/' },
+        { id: 'ping0', name: 'Ping0', desc: '住宅/机房 · 风控值', fallbackUrl: repIp ? `https://ping0.cc/ip/${encodeURIComponent(repIp)}` : 'https://ping0.cc/' },
+        { id: 'scamalytics', name: 'Scamalytics', desc: '欺诈风险评分', fallbackUrl: repIp ? `https://scamalytics.com/ip/${encodeURIComponent(repIp)}` : 'https://scamalytics.com/' },
+        { id: 'spamhaus', name: 'Spamhaus', desc: 'ZEN 黑名单查询', fallbackUrl: repIp ? `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(repIp)}` : 'https://check.spamhaus.org/' },
+        { id: 'whoer', name: 'Whoer', desc: '浏览器环境 · DNS/WebRTC', fallbackUrl: 'https://whoer.net/' },
+        { id: 'skk', name: 'ip.skk.moe', desc: '分流 · 出口连通性', fallbackUrl: 'https://ip.skk.moe/' }
+    ];
+    const renderRepProviderCard = (def) => {
+        const p = effectiveRep?.providers?.[def.id] || null;
+        const rawUrl = typeof p?.url === 'string' ? p.url.trim() : '';
+        const pUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : def.fallbackUrl;
+        const pScore = typeof p?.score === 'number' && Number.isFinite(p.score)
+            ? Math.max(0, Math.min(100, Math.round(p.score)))
+            : null;
+        const pStatus = p?.status || 'idle';
+        let badgeText = '待检测';
+        let badgeClass = 'idle';
+        if (pStatus === 'ok' && pScore !== null) {
+            badgeText = `${pScore} 分`;
+            badgeClass = pScore >= 75 ? 'ok' : pScore >= 45 ? 'warn' : 'bad';
+        } else if (pStatus === 'ok') {
+            badgeText = '已获取';
+            badgeClass = 'ok';
+        } else if (pStatus === 'partial') {
+            badgeText = pScore !== null ? `${pScore} 分` : '部分获取';
+            badgeClass = pScore !== null ? (pScore >= 75 ? 'ok' : pScore >= 45 ? 'warn' : 'bad') : 'warn';
+        } else if (pStatus === 'challenge') {
+            badgeText = '需人机验证';
+            badgeClass = 'warn';
+        } else if (pStatus === 'error') {
+            badgeText = '不可达';
+            badgeClass = 'bad';
+        }
+        const summary = p?.summaryZh || '等待检测或点击右侧链接直接打开原站';
+        const msStr = typeof p?.ms === 'number' && p.ms > 0 ? ` · ${p.ms}ms` : '';
+        return `<div class="ip-card" id="ip-provider-${escapeHtml(def.id)}">
+          <div class="ip-card-head">
+            <div>
+              <span class="ip-card-name">${escapeHtml(def.name)}</span>
+              <span class="ip-card-desc">${escapeHtml(def.desc)}</span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <span class="ip-badge ${badgeClass}" id="ip-badge-${escapeHtml(def.id)}">${escapeHtml(badgeText)}</span>
+              <a class="ip-open" href="${escapeHtml(pUrl)}" target="_blank" rel="noopener noreferrer">原站 ↗</a>
+            </div>
+          </div>
+          <div class="ip-card-summary" id="ip-summary-${escapeHtml(def.id)}" title="${escapeHtml(summary)}">${escapeHtml(summary)}${escapeHtml(msStr)}</div>
+        </div>`;
+    };
+    const repCardsHtml = repProviderDefs.map(renderRepProviderCard).join('\n        ');
 
     const html = `<!doctype html>
 <html lang="zh-CN">
@@ -591,6 +674,83 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     flex-shrink: 0;
   }
   .mini-btn:hover { border-color: var(--teal); color: var(--teal); }
+  .ip-banner {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 13px 16px;
+    border-radius: 12px;
+    border: 1px solid var(--line);
+    background: #f8fafc;
+    margin-bottom: 14px;
+  }
+  .ip-banner.adopt { background: #ecfdf5; border-color: #6ee7b7; color: #065f46; }
+  .ip-banner.caution { background: #fffbeb; border-color: #fcd34d; color: #92400e; }
+  .ip-banner.reject { background: #fef2f2; border-color: #fca5a5; color: #991b1b; }
+  .ip-banner-title { font-size: 14.5px; font-weight: 800; line-height: 1.35; }
+  .ip-banner-reason { font-size: 12.5px; margin-top: 4px; opacity: 0.92; line-height: 1.45; }
+  .ip-score-box {
+    flex-shrink: 0;
+    min-width: 72px;
+    text-align: center;
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.75);
+    border: 1px solid rgba(15, 23, 42, 0.1);
+  }
+  .ip-score-num { font-size: 22px; font-weight: 900; line-height: 1.1; }
+  .ip-score-cap { font-size: 10.5px; font-weight: 700; opacity: 0.78; margin-top: 2px; }
+  .ip-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+  @media (max-width: 820px) { .ip-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .ip-grid { grid-template-columns: 1fr; } }
+  .ip-card {
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .ip-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .ip-card-name { font-size: 13px; font-weight: 800; color: var(--text); }
+  .ip-card-desc { display: block; font-size: 11px; color: var(--muted); }
+  .ip-badge {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .ip-badge.ok { background: #dcfce7; color: #166534; }
+  .ip-badge.warn { background: #fef3c7; color: #92400e; }
+  .ip-badge.bad { background: #fee2e2; color: #991b1b; }
+  .ip-badge.idle { background: #e2e8f0; color: #475569; }
+  .ip-open {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--blue);
+    text-decoration: none;
+    white-space: nowrap;
+  }
+  .ip-open:hover { text-decoration: underline; }
+  .ip-card-summary {
+    font-size: 11.5px;
+    color: #334155;
+    line-height: 1.4;
+    word-break: break-word;
+  }
 </style>
 </head>
 <body>
@@ -604,6 +764,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     <div class="hero-pills">
       <span class="pill" style="${browserKind === 'camoufox' ? '' : 'background:rgba(239,68,68,0.88);border-color:#fca5a5;'}">${escapeHtml(kernelBadgeLabel)}</span>
       <span class="pill">${escapeHtml(engineLabel)}</span>
+      <span class="pill" id="hero-ip-score-pill" style="${repHeroPillStyle}">${escapeHtml(repHeroPillText)}</span>
       <span class="pill" id="live-audit-pill">⏳ 正在执行 18 项实机内核与硬件自洽自检…</span>
     </div>
   </header>
@@ -615,9 +776,30 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         <a href="https://accounts.google.com" target="_blank" rel="noopener noreferrer">Google 登录</a>
         <a href="https://mail.google.com" target="_blank" rel="noopener noreferrer">Gmail</a>
         <a href="https://chatgpt.com" target="_blank" rel="noopener noreferrer">ChatGPT</a>
+        <a href="https://ippure.com/" target="_blank" rel="noopener noreferrer">IPPure</a>
+        <a href="${escapeHtml(repIp ? `https://ping0.cc/ip/${encodeURIComponent(repIp)}` : 'https://ping0.cc/')}" target="_blank" rel="noopener noreferrer">Ping0</a>
+        <a href="${escapeHtml(repIp ? `https://scamalytics.com/ip/${encodeURIComponent(repIp)}` : 'https://scamalytics.com/')}" target="_blank" rel="noopener noreferrer">Scamalytics</a>
+        <a href="${escapeHtml(repIp ? `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(repIp)}` : 'https://check.spamhaus.org/')}" target="_blank" rel="noopener noreferrer">Spamhaus</a>
+        <a href="https://whoer.net/" target="_blank" rel="noopener noreferrer">Whoer</a>
+        <a href="https://ip.skk.moe/" target="_blank" rel="noopener noreferrer">ip.skk.moe</a>
         <a href="https://www.browserscan.net/" target="_blank" rel="noopener noreferrer">BrowserScan</a>
         <a href="https://browserleaks.com/ip" target="_blank" rel="noopener noreferrer">BrowserLeaks</a>
         <a href="https://www.ip2location.com/" target="_blank" rel="noopener noreferrer">IP2Location</a>
+      </div>
+
+      <div class="sec-title">IP 质量与风控六维检测（IPPure · Ping0 · Scamalytics · Spamhaus · Whoer · ip.skk.moe）</div>
+      <div class="ip-banner ${repBannerClass}" id="ip-verdict-banner">
+        <div>
+          <div class="ip-banner-title" id="ip-verdict-title">${escapeHtml(repBannerTitle)}</div>
+          <div class="ip-banner-reason" id="ip-verdict-reason">${escapeHtml(repBannerReason)}</div>
+        </div>
+        <div class="ip-score-box">
+          <div class="ip-score-num" id="ip-score-num">${repScore !== null ? escapeHtml(String(repScore)) : '—'}</div>
+          <div class="ip-score-cap">IP 综合分</div>
+        </div>
+      </div>
+      <div class="ip-grid" id="ip-reputation-grid">
+        ${repCardsHtml}
       </div>
 
       <div class="sec-title">账号与环境信息</div>
@@ -711,6 +893,7 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
     const __name = ${serializeInlineScriptJson(displayName)};
     const __email = ${serializeInlineScriptJson(accountEmail)};
     const __expected = ${serializeInlineScriptJson(specForAudit)};
+    const __ipReputation = ${serializeInlineScriptJson(effectiveRep)};
     function copyText(btn, text) {
       if (!text) return;
       navigator.clipboard?.writeText(text).catch(() => {});
@@ -2081,6 +2264,52 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
           });
         } catch {}
       }
+
+      // Live browser-side Whoer (WebRTC / Timezone / Locale) fusion into IP Reputation card
+      try {
+        const webrtcCheck = checks.find((c) => /WebRTC/i.test(c.name));
+        const tzLangCheck = checks.find((c) => /时区|Timezone|语言|Locale/i.test(c.name));
+        const whoerSummaryEl = document.getElementById('ip-summary-whoer');
+        const whoerBadgeEl = document.getElementById('ip-badge-whoer');
+        const bannerEl = document.getElementById('ip-verdict-banner');
+        const bannerTitleEl = document.getElementById('ip-verdict-title');
+        const bannerReasonEl = document.getElementById('ip-verdict-reason');
+        const heroPillEl = document.getElementById('hero-ip-score-pill');
+
+        const liveLeakIssues = [];
+        if (webrtcCheck && !webrtcCheck.ok) liveLeakIssues.push('WebRTC 泄露风险: ' + webrtcCheck.detail);
+        if (tzLangCheck && !tzLangCheck.ok) liveLeakIssues.push('时区/语言偏差: ' + tzLangCheck.detail);
+
+        if (whoerSummaryEl && whoerBadgeEl) {
+          const baseScore = typeof __ipReputation?.providers?.whoer?.score === 'number'
+            ? __ipReputation.providers.whoer.score
+            : 100;
+          const liveScore = Math.max(0, baseScore - (webrtcCheck && !webrtcCheck.ok ? 40 : 0) - (tzLangCheck && !tzLangCheck.ok ? 20 : 0));
+          whoerBadgeEl.textContent = liveScore + ' 分';
+          whoerBadgeEl.className = 'ip-badge ' + (liveScore >= 75 ? 'ok' : liveScore >= 45 ? 'warn' : 'bad');
+          whoerSummaryEl.textContent = liveLeakIssues.length === 0
+            ? ('浏览器实测 ' + liveScore + '% · WebRTC 无泄露 · 时区/语言与代理出口一致')
+            : ('浏览器实测 ' + liveScore + '% · ' + liveLeakIssues.join('；'));
+        }
+
+        if (liveLeakIssues.length > 0 && bannerEl && bannerTitleEl && bannerReasonEl) {
+          const isWebRtcLeak = Boolean(webrtcCheck && !webrtcCheck.ok);
+          if (isWebRtcLeak) {
+            bannerEl.className = 'ip-banner reject';
+            bannerTitleEl.textContent = '⛔ 检测到浏览器实时 WebRTC 泄露，暂不建议直接采用当前网络环境！';
+            bannerReasonEl.textContent = liveLeakIssues.join('；');
+            if (heroPillEl) {
+              heroPillEl.textContent = '⛔ WebRTC 泄露警告 · 不建议采用';
+              heroPillEl.style.background = 'rgba(239,68,68,0.92)';
+              heroPillEl.style.borderColor = '#fca5a5';
+            }
+          } else if (bannerEl.classList.contains('adopt')) {
+            bannerEl.className = 'ip-banner caution';
+            bannerTitleEl.textContent = '⚠️ 谨慎使用此 IP（浏览器实时检测到环境偏差）';
+            bannerReasonEl.textContent = liveLeakIssues.join('；');
+          }
+        }
+      } catch {}
     }
 
     // Defer heavy 18-vector DOM/Hardware/Engine/Worker/WebGL/Canvas/WebRTC probes until after first paint

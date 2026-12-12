@@ -431,3 +431,46 @@ test('camera_pacing_switch whitelist sanitizes pacing/reason and strips sensitiv
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test('normalizeErrCode blocks underscore-wrapped IPs/IPv6 and MODE_ENUM preserves live mode', () => {
+    const underscoredIp = normalizeErrCode('Connection_to_192.168.3.11_closed_by_remote_host.');
+    assert.equal(underscoredIp.includes('192.168.3.11'), false, `leaked IPv4: ${underscoredIp}`);
+    assert.equal(underscoredIp, 'redacted_error');
+
+    const portIp = normalizeErrCode('upstream_10.0.0.5:8089_timeout');
+    assert.equal(portIp.includes('10.0.0.5'), false, `leaked IPv4: ${portIp}`);
+
+    const ipv6Err = normalizeErrCode('dial_2001:0db8:85a3:0000:0000:8a2e:0370:7334_failed');
+    assert.equal(ipv6Err.includes('2001:0db8'), false, `leaked IPv6: ${ipv6Err}`);
+
+    const dir = makeTempDir('cam-tel-live-');
+    const tel = createCameraTelemetry({ dataDir: dir });
+    try {
+        const rec1 = tel.record('camera_source_set', { mode: 'live', ok: true, err_code: null }, { profileKey: 'p-live' });
+        const rec2 = tel.record('camera_launch_inject', { mode: 'live', injected: true, armed_ms: 120 }, { profileKey: 'p-live' });
+        const rec3 = tel.record('camera_selfcheck', { mode: 'live', ok: true, duration_ms: 1500, fail_count: 0, fail_codes: [] }, { profileKey: 'p-live' });
+        const rec4 = tel.record('camera_identity_job', {
+            kind: 'portrait',
+            phase: 'failed',
+            elapsed_ms: 2000,
+            ok: false,
+            err_code: 'Connection_to_192.168.3.11_closed_by_remote_host.'
+        }, { profileKey: 'p-live' });
+
+        assert.equal(rec1.mode, 'live');
+        assert.equal(rec2.mode, 'live');
+        assert.equal(rec3.mode, 'live');
+        assert.equal(rec4.err_code, 'redacted_error');
+
+        const rawDb = new DatabaseSync(tel.getDbPath(), { readOnly: true });
+        try {
+            const rows = rawDb.prepare('SELECT * FROM camera_events').all();
+            assert.equal(JSON.stringify(rows).includes('192.168.3.11'), false);
+        } finally {
+            rawDb.close();
+        }
+    } finally {
+        tel.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

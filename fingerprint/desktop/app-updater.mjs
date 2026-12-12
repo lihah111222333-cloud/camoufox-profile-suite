@@ -137,7 +137,7 @@ function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method =
         // Always route HTTPS through createPinnedHttpsAgent: when pinnedFp is set it enforces
         // strict SHA-256 certificate pinning; when empty (e.g. custom self-signed gateway such as
         // vpn1 without an explicit pin) it still allows self-signed cloud gateway certs cleanly.
-        opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp);
+        opts.agent = createPinnedHttpsAgent(parsedUrl.hostname, opts.port, pinnedFp, { timeoutMs });
     }
     return { opts, transport: isHttps ? https : http };
 }
@@ -151,7 +151,23 @@ function fetchCloudJson(urlString, { tlsFingerprintSha256 = '', timeoutMs = 8_00
             reject(err);
             return;
         }
-        const { opts, transport } = buildTlsRequestOptions(parsed, { tlsFingerprintSha256, method: 'GET', timeoutMs });
+        const effectiveTimeoutMs = Math.max(100, Number(timeoutMs) || 8_000);
+        const { opts, transport } = buildTlsRequestOptions(parsed, {
+            tlsFingerprintSha256,
+            method: 'GET',
+            timeoutMs: effectiveTimeoutMs
+        });
+        let settled = false;
+        let hardTimer = null;
+        const finish = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            if (hardTimer) {
+                clearTimeout(hardTimer);
+                hardTimer = null;
+            }
+            fn(val);
+        };
         const req = transport.request(opts, (res) => {
             const chunks = [];
             res.on('data', (c) => chunks.push(c));
@@ -159,13 +175,23 @@ function fetchCloudJson(urlString, { tlsFingerprintSha256 = '', timeoutMs = 8_00
                 const text = Buffer.concat(chunks).toString('utf8');
                 let json = null;
                 try { json = JSON.parse(text); } catch {}
-                resolve({ status: res.statusCode || 0, json, text });
+                finish(resolve, { status: res.statusCode || 0, json, text });
             });
+            res.on('error', (err) => finish(reject, err));
         });
-        req.on('timeout', () => {
-            req.destroy(Object.assign(new Error('连接云端更新服务器超时'), { code: 'ETIMEDOUT' }));
-        });
-        req.on('error', reject);
+        const triggerTimeout = () => {
+            const toErr = Object.assign(new Error('连接云端更新服务器超时'), {
+                code: 'ETIMEDOUT',
+                stage: 'updater-fetch',
+                timeoutMs: effectiveTimeoutMs
+            });
+            try { req.destroy(toErr); } catch {}
+            finish(reject, toErr);
+        };
+        hardTimer = setTimeout(triggerTimeout, effectiveTimeoutMs + 50);
+        hardTimer.unref?.();
+        req.on('timeout', triggerTimeout);
+        req.on('error', (err) => finish(reject, err));
         req.end();
     });
 }

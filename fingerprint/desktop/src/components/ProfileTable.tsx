@@ -12,9 +12,10 @@ import { isSuggested, statusHue } from "../status";
 import { sortRows, useSort } from "../sort";
 import { useWhenStyle, when } from "../when";
 import { SortTh } from "./SortTh";
-import { proxyActionKey, proxyExit, type ProxyAction } from "../proxyAction";
+import { proxyActionKey, proxyExit, proxyReputation, type ProxyAction } from "../proxyAction";
 import { api } from "../api";
 import { computeLiveTotp, type LiveTotp } from "../totp";
+import { IpReputationPill } from "./IpReputationBadge";
 
 function LiveTotpBadge({
   secret,
@@ -413,6 +414,7 @@ export function ProfileTable({
               ? rotation.error ?? t("px.rotateFailed")
               : rotationLabel;
           const exit = proxyExit(proxyAction, { country: p.proxy?.country, ip: p.proxy?.last_ip });
+          const rep = proxyReputation(proxyAction, p.proxy?.last_reputation ?? null);
           const locked = p.lock !== null;
           const open = isOpenHere(p, { local, userId: me?.user_id, machine: thisMachine });
           const starting = launching?.has(p.id) ?? false;
@@ -621,7 +623,7 @@ export function ProfileTable({
               )}
               <td
                 className={p.proxy && onNetwork ? "clickable" : undefined}
-                title={p.proxy && onNetwork ? t("net.current") : undefined}
+                title={p.proxy && onNetwork && !rep ? t("net.current") : undefined}
                 onClick={() => p.proxy && onNetwork?.(p)}
               >
                 {p.proxy ? (
@@ -673,6 +675,21 @@ export function ProfileTable({
                         {shared >= 2 && <span>{(exit?.country || exit?.ip || !canReveal) && " · "}{t("row.sharedExit", { n: shared })}</span>}
                       </div>
                     )}
+                    {rep ? (
+                      <div style={{ marginTop: 3 }}>
+                        <IpReputationPill
+                          reputation={rep}
+                          isZh={isZh}
+                          onClick={onNetwork ? () => onNetwork(p) : undefined}
+                        />
+                      </div>
+                    ) : check?.status === "pending" ? (
+                      <div style={{ marginTop: 3 }}>
+                        <span className="ipRepPill ipRepPill-pending">
+                          {isZh ? "⏳ IP 自动检测中…" : "⏳ Checking IP…"}
+                        </span>
+                      </div>
+                    ) : null}
                     {check?.status === "pending" && check.afterRotation && <div className="muted small">{t("px.checking")}</div>}
                     {check?.status === "error" && (
                       <div className="warn small" title={check.error}>

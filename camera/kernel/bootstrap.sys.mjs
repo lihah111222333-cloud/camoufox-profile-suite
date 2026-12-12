@@ -25,15 +25,38 @@ const LIVE_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 const ACTION_DEBUG_LOG_PATH = "/tmp/facecam/action-debug.log";
 
 const activeActors = new Set();
+const subscribedActors = new Set();
 let pollTimer = null;
 let initialized = false;
 let actionPollCount = 0;
+let lastParentRssSampleAt = 0;
+let lastParentRssBytes = 0;
+
+function sampleParentRssBytes(now = Date.now()) {
+  if (now - lastParentRssSampleAt < 4000) return lastParentRssBytes;
+  lastParentRssSampleAt = now;
+  try {
+    if (typeof Cc !== "undefined" && typeof Ci !== "undefined" && Cc["@mozilla.org/memory-reporter-manager;1"]) {
+      const mgr = Cc["@mozilla.org/memory-reporter-manager;1"].getService(Ci.nsIMemoryReporterManager);
+      const fast = Number(mgr?.residentFast || mgr?.resident || 0);
+      if (Number.isFinite(fast) && fast > 0) {
+        lastParentRssBytes = fast;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return lastParentRssBytes;
+}
 
 const liveState = {
   running: false,
   connected: false,
   url: "",
   abortController: null,
+  activeTransport: null,
+  activeRawIn: null,
+  activeOutStream: null,
   reconnectTimer: null,
   healthTimer: null,
   lastHealth: null,
@@ -210,6 +233,51 @@ function getStringPrefSafe(key, fallback = "") {
   }
 }
 
+// ---- 稳定的设备标识派生（64 位小写 hex，形态与真机一致）----
+function fnv1a32(str, seed) {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function deriveHex64(input) {
+  let out = "";
+  for (let i = 0; i < 8; i++) {
+    const seed = (0x811c9dc5 ^ Math.imul(i + 1, 0x9e3779b9)) >>> 0;
+    out += fnv1a32(`${input}|${i}`, seed).toString(16).padStart(8, "0");
+  }
+  return out;
+}
+
+function isHex64(v) {
+  return typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+}
+
+// 能力上限固定 720p：采集链（CamCapture + daemon）当前就是 1280×720@30。
+// 报得更高只会暴露"广告与产出不符"，所以不提供 1080p 开关。
+const CAP_MAX_WIDTH = 1280;
+const CAP_MAX_HEIGHT = 720;
+const CAP_MAX_FPS = 30;
+
+// ---- 机型摄像头规格表（用于让 deviceId/分辨率上限/机型三者自洽）----
+// 关键：maxWidth/maxHeight/maxFps 必须与该机型真实摄像头一致，否则"规格与硬件不符"本身是特征。
+const DEVICE_MODELS = Object.freeze({
+  // 720p 级（2019 及更早 MacBook Pro/Air、Intel 机型）
+  "MacBookPro16,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookPro16,2": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookPro15,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookAir8,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookAir10,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+});
+
+function resolveDeviceModel(rawModel) {
+  const key = String(rawModel || "").trim();
+  return key && DEVICE_MODELS[key] ? { key, ...DEVICE_MODELS[key] } : null;
+}
+
 function getBoolPrefSafe(key, fallback = false) {
   try {
     return Services.prefs.getBoolPref(key, fallback);
@@ -226,7 +294,17 @@ function getEnvSafe(key) {
   }
 }
 
+function isCameraDisabledByConfig() {
+  const mode = getStringPrefSafe("camoufox.camera.mode", "").trim().toLowerCase();
+  if (mode === "off") return true;
+  if (getBoolPrefSafe("camoufox.camera.enabled", false)) return false;
+  if (getStringPrefSafe("camoufox.camera.dir", "").trim()) return false;
+  if (getEnvSafe("CAMOUFOX_FACECAM_DIR").trim()) return false;
+  return true;
+}
+
 function resolveCandidateDirs() {
+  if (isCameraDisabledByConfig()) return [];
   const candidates = [];
   const pushUnique = (p) => {
     const clean = String(p || "").trim().replace(/\/+$/, "");
@@ -277,6 +355,8 @@ function resolveActiveFacecamDir() {
 }
 
 function isEffectiveEnabled() {
+  if (isCameraDisabledByConfig()) return false;
+  if (state.config.mode === "off") return false;
   if (state.config.mode === "live") {
     return true;
   }
@@ -295,6 +375,7 @@ function syncPrefsFromState() {
     Services.prefs.setIntPref("camoufox.camera.height", state.config.height);
     Services.prefs.setIntPref("camoufox.camera.fps", state.config.fps);
     Services.prefs.setStringPref("camoufox.camera.label", state.config.label);
+    Services.prefs.setStringPref("camoufox.camera.deviceModel", state.config.deviceModel || "");
     Services.prefs.setStringPref("camoufox.camera.deviceId", state.config.deviceId);
     Services.prefs.setStringPref("camoufox.camera.groupId", state.config.groupId || state.config.deviceId || "");
     Services.prefs.setIntPref("camoufox.camera.maxWidth", state.config.maxWidth || 1280);
@@ -346,6 +427,7 @@ function syncPrefsFromState() {
         idleFrames: state.idle.length,
         actionNames: Object.keys(state.actions),
         actors: activeActors.size,
+        subscribedActors: subscribedActors.size,
       })
     );
   } catch (e) {
@@ -356,10 +438,11 @@ function syncPrefsFromState() {
 function normalizeConfig(rawCfg) {
   const num = (v, fb) => {
     const n = Number(v);
-    return Number.isFinite(n) && n > 0 ? Math.round(n) : fb;
+    return Number.isFinite(n) && n >= 1 ? Math.round(n) : fb;
   };
   const cfg = rawCfg && typeof rawCfg === "object" ? rawCfg : {};
-  const mode = String(cfg.mode || "").trim().toLowerCase() === "live" ? "live" : "pack";
+  const rawMode = String(cfg.mode || "").trim().toLowerCase();
+  const mode = rawMode === "off" ? "off" : (rawMode === "live" ? "live" : "pack");
   const rawCap = String(cfg.liveCapture || "").trim().toLowerCase();
   const liveCapture = rawCap === "browser" ? "browser" : "daemon";
   const rawLiveUrl = typeof cfg.liveUrl === "string" ? cfg.liveUrl.trim() : "";
@@ -370,9 +453,35 @@ function normalizeConfig(rawCfg) {
   const swapUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawSwapUrl)
     ? rawSwapUrl
     : liveUrl.replace(/\/stream\.bin(?:\?.*)?$/i, "/swap");
-  const deviceId = typeof cfg.deviceId === "string" && cfg.deviceId.trim() ? cfg.deviceId.trim() : DEFAULT_CONFIG.deviceId;
-  const groupId = typeof cfg.groupId === "string" && cfg.groupId.trim() ? cfg.groupId.trim() : deviceId;
-  const rawCount = Number(cfg.videoInputCount);
+  // 机型规格：优先用 desktop 生成的 cameraModel 对象，其次 deviceModel 字符串，最后默认值。
+  // 显式的 maxWidth/maxHeight/maxFps 仍然优先于机型表（人工覆盖场景）。
+  const cm = cfg.cameraModel && typeof cfg.cameraModel === "object" ? cfg.cameraModel : null;
+  const model = cm
+    ? {
+        key: String(cm.model || cm.id || cm.name || "cameraModel"),
+        label: typeof cm.label === "string" && cm.label.trim() ? cm.label.trim() : DEFAULT_CONFIG.label,
+        maxWidth: num(cm.maxWidth, DEFAULT_CONFIG.maxWidth),
+        maxHeight: num(cm.maxHeight, DEFAULT_CONFIG.maxHeight),
+        maxFps: Math.min(60, num(cm.maxFps, DEFAULT_CONFIG.maxFps)),
+      }
+    : resolveDeviceModel(cfg.deviceModel);
+  const modelLabel = model ? model.label : DEFAULT_CONFIG.label;
+  // 设备标识：与真机同形态（64 位小写 hex）。显式 hex 直接沿用，否则从 label+profile 稳定派生。
+  const labelForId = typeof cfg.label === "string" && cfg.label.trim() ? cfg.label.trim() : modelLabel;
+  const profileSeed =
+    String((cfg && cfg.profile) || getStringPrefSafe("camoufox.camera.profile", "") || "").trim() || "default";
+  const rawDeviceId = typeof cfg.deviceId === "string" ? cfg.deviceId.trim() : "";
+  const rawGroupId = typeof cfg.groupId === "string" ? cfg.groupId.trim() : "";
+  const deviceId = isHex64(rawDeviceId)
+    ? rawDeviceId
+    : deriveHex64(`camoufox-dev|${labelForId}|${profileSeed}`);
+  let groupId = isHex64(rawGroupId) ? rawGroupId : deriveHex64(`camoufox-grp|${labelForId}|${profileSeed}`);
+  if (groupId === deviceId) {
+    groupId = deriveHex64(`camoufox-grp2|${labelForId}|${profileSeed}`);
+  }
+  const rawCount = cfg.videoInputCount === undefined || cfg.videoInputCount === null || cfg.videoInputCount === ""
+    ? NaN
+    : Number(cfg.videoInputCount);
   const videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : DEFAULT_CONFIG.videoInputCount;
   return {
     mode,
@@ -381,13 +490,14 @@ function normalizeConfig(rawCfg) {
     swapUrl,
     width: num(cfg.width, DEFAULT_CONFIG.width),
     height: num(cfg.height, DEFAULT_CONFIG.height),
-    fps: Math.min(60, num(cfg.fps, DEFAULT_CONFIG.fps)),
-    label: typeof cfg.label === "string" ? cfg.label.trim() : DEFAULT_CONFIG.label,
+    fps: Math.min(CAP_MAX_FPS, num(cfg.fps, DEFAULT_CONFIG.fps)),
+    label: typeof cfg.label === "string" && cfg.label.trim() ? cfg.label.trim() : modelLabel,
     deviceId,
     groupId,
-    maxWidth: videoInputCount === 0 ? 0 : num(cfg.maxWidth, DEFAULT_CONFIG.maxWidth),
-    maxHeight: videoInputCount === 0 ? 0 : num(cfg.maxHeight, DEFAULT_CONFIG.maxHeight),
-    maxFps: videoInputCount === 0 ? 0 : Math.min(60, num(cfg.maxFps, DEFAULT_CONFIG.maxFps)),
+    maxWidth: videoInputCount === 0 ? 0 : CAP_MAX_WIDTH,
+    maxHeight: videoInputCount === 0 ? 0 : CAP_MAX_HEIGHT,
+    maxFps: videoInputCount === 0 ? 0 : CAP_MAX_FPS,
+    deviceModel: model ? model.key : "",
     videoInputCount,
   };
 }
@@ -412,6 +522,22 @@ function parseActionText(raw) {
   return { action: trimmed, ms: 1500, ts: 0 };
 }
 
+function broadcastTo(actorSet, name, payload) {
+  const actorsSnapshot = Array.from(actorSet);
+  let sent = 0;
+  for (const actor of actorsSnapshot) {
+    try {
+      actor.sendAsyncMessage(name, payload);
+      sent += 1;
+    } catch {
+      actorSet.delete(actor);
+      activeActors.delete(actor);
+      subscribedActors.delete(actor);
+    }
+  }
+  return sent;
+}
+
 function broadcast(name, payload) {
   const debugAction = name === "CamInj:Action" && isActionDebugEnabled();
   const actorsSnapshot = Array.from(activeActors);
@@ -423,6 +549,7 @@ function broadcast(name, payload) {
       if (targets) targets.push({ ...meta, sent: true });
     } catch (e) {
       activeActors.delete(actor);
+      subscribedActors.delete(actor);
       if (targets) targets.push({ ...meta, sent: false, error: String(e) });
     }
   }
@@ -440,6 +567,11 @@ function broadcast(name, payload) {
 }
 
 function refreshFromDisk({ broadcastChanges = false } = {}) {
+  if (isCameraDisabledByConfig()) {
+    state.enabled = false;
+    stopLiveStream();
+    return;
+  }
   const dir = resolveActiveFacecamDir();
   if (!dir) return;
   if (state.dir !== dir) {
@@ -674,6 +806,18 @@ function stopLiveStream() {
     try { liveState.abortController.abort(); } catch {}
     liveState.abortController = null;
   }
+  if (liveState.activeRawIn) {
+    try { liveState.activeRawIn.close(); } catch {}
+    liveState.activeRawIn = null;
+  }
+  if (liveState.activeOutStream) {
+    try { liveState.activeOutStream.close(); } catch {}
+    liveState.activeOutStream = null;
+  }
+  if (liveState.activeTransport) {
+    try { liveState.activeTransport.close(0x804b0002 /* NS_BINDING_ABORTED */); } catch {}
+    liveState.activeTransport = null;
+  }
 }
 
 async function pollLiveHealthOnce(expectedGen, streamUrl) {
@@ -696,7 +840,12 @@ async function pollLiveHealthOnce(expectedGen, streamUrl) {
       updatedAt: Date.now(),
     };
     if (activeActors.size > 0) {
-      broadcast("CamInj:LiveHealth", liveState.lastHealth);
+      broadcast("CamInj:LiveHealth", {
+        ...liveState.lastHealth,
+        activeActorsSize: activeActors.size,
+        subscribedActorsSize: subscribedActors.size,
+        parentRssBytes: sampleParentRssBytes(Date.now()),
+      });
     }
   } catch {
     // ignore transient health poll errors
@@ -757,8 +906,340 @@ function scheduleLiveReconnect(expectedGen, url) {
   }
 }
 
+function parseLoopbackHttpUrl(url) {
+  const m = String(url || "").trim().match(/^http:\/\/(127\.0\.0\.1|localhost)(?::(\d+))?(\/.*)?$/i);
+  if (!m) return null;
+  const host = m[1];
+  const port = m[2] ? Number(m[2]) : 80;
+  const reqPath = m[3] || "/stream.bin";
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return null;
+  return { host, port, reqPath };
+}
+
+function findHeaderEnd(buf, len) {
+  for (let i = 0; i + 3 < len; i += 1) {
+    if (buf[i] === 13 && buf[i + 1] === 10 && buf[i + 2] === 13 && buf[i + 3] === 10) {
+      return i + 4;
+    }
+  }
+  return -1;
+}
+
+function runLiveStreamSocket(expectedGen, url) {
+  const parsed = parseLoopbackHttpUrl(url);
+  if (!parsed) return false;
+  if (
+    typeof Cc === "undefined" ||
+    typeof Ci === "undefined" ||
+    !Cc["@mozilla.org/network/socket-transport-service;1"] ||
+    !Cc["@mozilla.org/binaryinputstream;1"] ||
+    !Services?.tm?.currentThread
+  ) {
+    return false;
+  }
+
+  let transport = null;
+  let outStream = null;
+  let rawIn = null;
+  let binIn = null;
+  let closed = false;
+
+  const finish = (errMsg = null) => {
+    if (closed) return;
+    closed = true;
+    try { if (binIn) binIn.close(); } catch {}
+    try { if (rawIn) rawIn.close(); } catch {}
+    try { if (outStream) outStream.close(); } catch {}
+    try { if (transport) transport.close(0); } catch {}
+    if (liveState.activeTransport === transport) liveState.activeTransport = null;
+    if (liveState.activeRawIn === rawIn) liveState.activeRawIn = null;
+    if (liveState.activeOutStream === outStream) liveState.activeOutStream = null;
+    if (liveState.gen === expectedGen) {
+      if (errMsg && liveState.running) {
+        liveState.lastError = String(errMsg);
+        logInfo(`live stream disconnected (${url}): ${liveState.lastError}`);
+      }
+      liveState.connected = false;
+      syncPrefsFromState();
+      if (liveState.running) {
+        broadcast("CamInj:LiveStatus", {
+          connected: false,
+          error: liveState.lastError || "stream_closed",
+          url,
+          ts: Date.now(),
+          activeActorsSize: activeActors.size,
+          subscribedActorsSize: subscribedActors.size,
+          parentRssBytes: sampleParentRssBytes(Date.now()),
+        });
+        scheduleLiveReconnect(expectedGen, url);
+      }
+    }
+  };
+
+  try {
+    const sts = Cc["@mozilla.org/network/socket-transport-service;1"].getService(Ci.nsISocketTransportService);
+    transport = sts.createTransport([], parsed.host, parsed.port, null, null);
+    outStream = transport.openOutputStream(0, 0, 0);
+    rawIn = transport.openInputStream(0, 0, 0).QueryInterface(Ci.nsIAsyncInputStream);
+    binIn = Cc["@mozilla.org/binaryinputstream;1"].createInstance(Ci.nsIBinaryInputStream);
+    binIn.setInputStream(rawIn);
+    liveState.activeTransport = transport;
+    liveState.activeRawIn = rawIn;
+    liveState.activeOutStream = outStream;
+
+    // HTTP/1.0 avoids chunked transfer overhead and bypasses nsHttpChannel observers/body tees completely
+    const reqStr =
+      `GET ${parsed.reqPath} HTTP/1.0\r\n` +
+      `Host: ${parsed.host}:${parsed.port}\r\n` +
+      `Connection: close\r\n\r\n`;
+    outStream.write(reqStr, reqStr.length);
+  } catch (e) {
+    finish(e?.message || e);
+    return true;
+  }
+
+  // Reusable accumulator buffer (avoids per-chunk ArrayBuffer churn in shared JSM global)
+  let accum = new Uint8Array(256 * 1024);
+  let accumLen = 0;
+  let headersParsed = false;
+  let isChunked = false;
+  let chunkedAccum = new Uint8Array(64 * 1024);
+  let chunkedLen = 0;
+  const readScratch = new ArrayBuffer(256 * 1024);
+  const readScratchU8 = new Uint8Array(readScratch);
+
+  const ensureCapacity = (buf, needed) => {
+    if (needed <= buf.byteLength) return buf;
+    let nextSize = buf.byteLength || 65536;
+    while (nextSize < needed) nextSize *= 2;
+    const grown = new Uint8Array(nextSize);
+    grown.set(buf, 0);
+    return grown;
+  };
+
+  const appendPayload = (srcU8, srcLen) => {
+    if (srcLen <= 0) return;
+    if (accumLen + srcLen > LIVE_MAX_FRAME_BYTES * 2 + 65536) {
+      throw new Error("live stream accumulator overflow");
+    }
+    accum = ensureCapacity(accum, accumLen + srcLen);
+    accum.set(srcU8.subarray(0, srcLen), accumLen);
+    accumLen += srcLen;
+  };
+
+  const decodeChunkedIntoPayload = () => {
+    let off = 0;
+    while (off < chunkedLen) {
+      let lineEnd = -1;
+      for (let i = off; i + 1 < chunkedLen; i += 1) {
+        if (chunkedAccum[i] === 13 && chunkedAccum[i + 1] === 10) {
+          lineEnd = i;
+          break;
+        }
+      }
+      if (lineEnd === -1) break;
+      let sizeHex = "";
+      for (let i = off; i < lineEnd; i += 1) {
+        const ch = chunkedAccum[i];
+        if (ch === 59) break; // ';' chunk extension
+        sizeHex += String.fromCharCode(ch);
+      }
+      const chunkSize = parseInt(sizeHex.trim(), 16);
+      if (!Number.isFinite(chunkSize) || chunkSize < 0) {
+        throw new Error(`invalid chunk size: ${sizeHex}`);
+      }
+      const dataStart = lineEnd + 2;
+      if (chunkSize === 0) {
+        if (chunkedLen - dataStart < 2) break;
+        chunkedLen = 0;
+        return true; // EOF chunk
+      }
+      if (chunkedLen - dataStart < chunkSize + 2) break;
+      appendPayload(chunkedAccum.subarray(dataStart, dataStart + chunkSize), chunkSize);
+      off = dataStart + chunkSize + 2;
+    }
+    if (off > 0) {
+      if (off < chunkedLen) {
+        chunkedAccum.copyWithin(0, off, chunkedLen);
+      }
+      chunkedLen -= off;
+    }
+    return false;
+  };
+
+  const drainParsedFrames = () => {
+    let offset = 0;
+    let newestSeq = 0;
+    let newestStart = -1;
+    let newestLen = 0;
+    let parsedCount = 0;
+    const view = new DataView(accum.buffer, accum.byteOffset, accumLen);
+    while (accumLen - offset >= 8) {
+      const seq = view.getUint32(offset, true);
+      const len = view.getUint32(offset + 4, true);
+      if (len === 0 || len > LIVE_MAX_FRAME_BYTES) {
+        throw new Error(`invalid live frame length: ${len}`);
+      }
+      if (accumLen - offset < 8 + len) {
+        break;
+      }
+      newestSeq = seq;
+      newestStart = offset + 8;
+      newestLen = len;
+      parsedCount += 1;
+      offset += 8 + len;
+    }
+    let newestFrame = null;
+    if (newestStart >= 0 && newestLen > 0) {
+      const bytes = accum.slice(newestStart, newestStart + newestLen);
+      newestFrame = { seq: newestSeq, bytes, ts: Date.now() };
+    }
+    if (offset > 0) {
+      if (offset < accumLen) {
+        accum.copyWithin(0, offset, accumLen);
+      }
+      accumLen -= offset;
+    }
+    if (newestFrame) {
+      if (parsedCount > 1) {
+        liveState.framesDropped += parsedCount - 1;
+      }
+      liveState.lastSeq = newestFrame.seq;
+      liveState.lastFrame = newestFrame;
+      liveState.framesForwarded += 1;
+      if (subscribedActors.size > 0) {
+        broadcastTo(subscribedActors, "CamInj:LiveFrame", {
+          ...newestFrame,
+          activeActorsSize: activeActors.size,
+          subscribedActorsSize: subscribedActors.size,
+        });
+      }
+    }
+  };
+
+  const listener = {
+    onInputStreamReady() {
+      if (closed || !liveState.running || liveState.gen !== expectedGen) {
+        finish(null);
+        return;
+      }
+      try {
+        let avail = 0;
+        try {
+          avail = rawIn.available();
+        } catch (eAvail) {
+          finish(eAvail?.message || "stream_closed");
+          return;
+        }
+        if (avail === 0) {
+          finish("stream_eof");
+          return;
+        }
+        while (avail > 0 && !closed && liveState.running && liveState.gen === expectedGen) {
+          const toRead = Math.min(avail, readScratch.byteLength);
+          let got = 0;
+          if (typeof binIn.readArrayBuffer === "function") {
+            got = binIn.readArrayBuffer(toRead, readScratch);
+          } else {
+            const arr = binIn.readByteArray(toRead);
+            got = arr.length;
+            readScratchU8.set(arr, 0);
+          }
+          if (got <= 0) break;
+          avail -= got;
+
+          if (!headersParsed) {
+            appendPayload(readScratchU8, got);
+            const hdrEnd = findHeaderEnd(accum, accumLen);
+            if (hdrEnd === -1) {
+              if (accumLen > 16384) throw new Error("HTTP header too large");
+              continue;
+            }
+            let hdrText = "";
+            for (let i = 0; i < hdrEnd - 4; i += 1) {
+              hdrText += String.fromCharCode(accum[i]);
+            }
+            const statusLine = hdrText.split("\r\n", 1)[0] || "";
+            const mStatus = statusLine.match(/^HTTP\/\d\.\d\s+(\d+)/i);
+            const statusCode = mStatus ? Number(mStatus[1]) : 0;
+            if (statusCode !== 200) {
+              throw new Error(`HTTP ${statusCode || "invalid"}`);
+            }
+            isChunked = /transfer-encoding:\s*chunked/i.test(hdrText);
+            headersParsed = true;
+            liveState.connected = true;
+            liveState.lastError = null;
+            syncPrefsFromState();
+            broadcast("CamInj:LiveStatus", {
+              connected: true,
+              error: null,
+              url,
+              ts: Date.now(),
+              activeActorsSize: activeActors.size,
+              subscribedActorsSize: subscribedActors.size,
+              parentRssBytes: sampleParentRssBytes(Date.now()),
+            });
+            logInfo(`live stream connected (socket): ${url}`);
+
+            const bodyLen = accumLen - hdrEnd;
+            if (isChunked) {
+              if (bodyLen > 0) {
+                chunkedAccum = ensureCapacity(chunkedAccum, bodyLen);
+                chunkedAccum.set(accum.subarray(hdrEnd, accumLen), 0);
+                chunkedLen = bodyLen;
+              }
+              accumLen = 0;
+              const eof = decodeChunkedIntoPayload();
+              drainParsedFrames();
+              if (eof) {
+                finish("stream_eof");
+                return;
+              }
+            } else {
+              if (bodyLen > 0) {
+                accum.copyWithin(0, hdrEnd, accumLen);
+              }
+              accumLen = bodyLen;
+              drainParsedFrames();
+            }
+          } else if (isChunked) {
+            chunkedAccum = ensureCapacity(chunkedAccum, chunkedLen + got);
+            chunkedAccum.set(readScratchU8.subarray(0, got), chunkedLen);
+            chunkedLen += got;
+            const eof = decodeChunkedIntoPayload();
+            drainParsedFrames();
+            if (eof) {
+              finish("stream_eof");
+              return;
+            }
+          } else {
+            appendPayload(readScratchU8, got);
+            drainParsedFrames();
+          }
+        }
+        if (!closed && liveState.running && liveState.gen === expectedGen) {
+          rawIn.asyncWait(listener, 0, 0, Services.tm.currentThread);
+        }
+      } catch (e) {
+        finish(e?.message || e);
+      }
+    },
+  };
+
+  try {
+    rawIn.asyncWait(listener, 0, 0, Services.tm.currentThread);
+  } catch (e) {
+    finish(e?.message || e);
+  }
+  return true;
+}
+
 async function runLiveStreamLoop(expectedGen, url) {
   if (!liveState.running || liveState.gen !== expectedGen) return;
+  // Prefer direct nsISocketTransport to bypass nsHttpChannel/StreamListenerTee body retention in parent process
+  if (runLiveStreamSocket(expectedGen, url)) {
+    return;
+  }
   if (typeof fetch !== "function") {
     liveState.lastError = "fetch unavailable in parent module";
     return;
@@ -785,6 +1266,9 @@ async function runLiveStreamLoop(expectedGen, url) {
       error: null,
       url,
       ts: Date.now(),
+      activeActorsSize: activeActors.size,
+      subscribedActorsSize: subscribedActors.size,
+      parentRssBytes: sampleParentRssBytes(Date.now()),
     });
     logInfo(`live stream connected: ${url}`);
 
@@ -834,8 +1318,13 @@ async function runLiveStreamLoop(expectedGen, url) {
         liveState.lastSeq = newestFrame.seq;
         liveState.lastFrame = newestFrame;
         liveState.framesForwarded += 1;
-        if (activeActors.size > 0) {
-          broadcast("CamInj:LiveFrame", newestFrame);
+        // Push live frames ONLY to actors that actively requested a camera stream (never broadcast to idle tabs/iframes)
+        if (subscribedActors.size > 0) {
+          broadcastTo(subscribedActors, "CamInj:LiveFrame", {
+            ...newestFrame,
+            activeActorsSize: activeActors.size,
+            subscribedActorsSize: subscribedActors.size,
+          });
         }
       }
     }
@@ -857,6 +1346,9 @@ async function runLiveStreamLoop(expectedGen, url) {
           error: liveState.lastError || "stream_closed",
           url,
           ts: Date.now(),
+          activeActorsSize: activeActors.size,
+          subscribedActorsSize: subscribedActors.size,
+          parentRssBytes: sampleParentRssBytes(Date.now()),
         });
         scheduleLiveReconnect(expectedGen, url);
       }
@@ -866,6 +1358,7 @@ async function runLiveStreamLoop(expectedGen, url) {
 
 function syncLiveStreamLifecycle() {
   const wantLive =
+    !isCameraDisabledByConfig() &&
     state.config.mode === "live" &&
     state.config.liveCapture !== "browser" &&
     activeActors.size > 0;
@@ -911,6 +1404,17 @@ function ensurePolling() {
 }
 
 export function initFacecamParent() {
+  if (isCameraDisabledByConfig()) {
+    state.enabled = false;
+    stopLiveStream();
+    return {
+      enabled: false,
+      mode: "off",
+      dir: null,
+      idleCount: 0,
+      actionNames: [],
+    };
+  }
   if (!initialized) {
     initialized = true;
     try {
@@ -960,6 +1464,7 @@ export class CamInjParent extends JSWindowActorParent {
 
   didDestroy() {
     activeActors.delete(this);
+    subscribedActors.delete(this);
     syncLiveStreamLifecycle();
     if (isActionDebugEnabled()) {
       appendActionDebugLog({
@@ -1016,6 +1521,28 @@ export class CamInjParent extends JSWindowActorParent {
       }
       return true;
     }
+    if (msg.name === "CamInj:LiveSubscribe") {
+      const sub = Boolean(msg.data && msg.data.subscribed);
+      if (sub) {
+        subscribedActors.add(this);
+        syncLiveStreamLifecycle();
+        if (state.config.mode === "live" && state.config.liveCapture !== "browser" && liveState.lastFrame) {
+          try {
+            this.sendAsyncMessage("CamInj:LiveFrame", {
+              ...liveState.lastFrame,
+              activeActorsSize: activeActors.size,
+              subscribedActorsSize: subscribedActors.size,
+            });
+          } catch {
+            subscribedActors.delete(this);
+            activeActors.delete(this);
+          }
+        }
+      } else {
+        subscribedActors.delete(this);
+      }
+      return { ok: true, subscribed: sub, subscribedActorsSize: subscribedActors.size, activeActorsSize: activeActors.size };
+    }
     if (msg.name === "CamInj:GetInit") {
       refreshFromDisk({ broadcastChanges: false });
       syncLiveStreamLifecycle();
@@ -1031,7 +1558,13 @@ export class CamInjParent extends JSWindowActorParent {
         liveConnected: liveState.connected,
         liveError: liveState.lastError,
         liveHealth: liveState.lastHealth,
-        liveFrame: state.config.mode === "live" && state.config.liveCapture !== "browser" ? liveState.lastFrame : null,
+        activeActorsSize: activeActors.size,
+        subscribedActorsSize: subscribedActors.size,
+        parentRssBytes: sampleParentRssBytes(Date.now()),
+        liveFrame:
+          subscribedActors.has(this) && state.config.mode === "live" && state.config.liveCapture !== "browser"
+            ? liveState.lastFrame
+            : null,
         layer: getStringPrefSafe("camoufox.kernel.layer", "JSWindowActor"),
         realProbe: getBoolPrefSafe("camoufox.camera.realProbe", true),
         realProbeDone: getBoolPrefSafe("camoufox.camera.realProbeDone", false),
@@ -1137,6 +1670,14 @@ export class CamInjParent extends JSWindowActorParent {
               liveFallbackReason: d.liveFallbackReason ?? null,
               liveLastFrameAgeMs: d.liveLastFrameAgeMs ?? null,
               presentedFps: d.presentedFps ?? null,
+              liveBmpCreated: d.liveBmpCreated ?? null,
+              liveBmpClosed: d.liveBmpClosed ?? null,
+              liveBmpCloseFailed: d.liveBmpCloseFailed ?? null,
+              liveBmpInFlight: d.liveBmpInFlight ?? null,
+              liveBmpLastCloseError: d.liveBmpLastCloseError ?? null,
+              activeActorsSize: activeActors.size,
+              subscribedActorsSize: subscribedActors.size,
+              watchdog: d.watchdog ?? null,
               updatedAt: new Date().toISOString(),
             })
           );
