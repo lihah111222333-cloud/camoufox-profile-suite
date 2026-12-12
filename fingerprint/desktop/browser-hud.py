@@ -34,6 +34,8 @@ DEFAULT_QR_RPC_TIMEOUT = 45.0
 QR_TIMEOUT_ENV = "CAMOUFOX_QR_RPC_TIMEOUT"
 DEFAULT_TRANSLATE_RPC_TIMEOUT = 35.0
 TRANSLATE_TIMEOUT_ENV = "CAMOUFOX_TRANSLATE_RPC_TIMEOUT"
+DEFAULT_DIAGNOSTIC_RPC_TIMEOUT = 15.0
+DIAGNOSTIC_TIMEOUT_ENV = "CAMOUFOX_DIAGNOSTIC_RPC_TIMEOUT"
 
 
 def compute_totp(secret_or_uri: str, step_offset: int = 0):
@@ -167,6 +169,64 @@ def resolve_translate_rpc_timeout(payload: dict) -> float:
     return value
 
 
+def resolve_diagnostic_rpc_timeout(payload: dict) -> float:
+    raw = payload.get("diagnostic_rpc_timeout") if isinstance(payload, dict) else None
+    if raw is None or str(raw).strip() == "":
+        raw = os.environ.get(DIAGNOSTIC_TIMEOUT_ENV) or ""
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_DIAGNOSTIC_RPC_TIMEOUT
+    if not (0 < value <= 600):
+        return DEFAULT_DIAGNOSTIC_RPC_TIMEOUT
+    return value
+
+
+def diagnostic_result_label(res_json: dict) -> str:
+    """Map a capture_page_diagnostic RPC response (success or error) to a concise button label."""
+    if not isinstance(res_json, dict):
+        return "⚠ 上报失败"
+
+    result = res_json.get("result")
+    result_dict = result if isinstance(result, dict) else {}
+
+    if res_json.get("ok") is False or result_dict.get("ok") is False:
+        code = str(result_dict.get("code") or res_json.get("code") or "").strip()
+        by_code = {
+            "window_not_open": "⚠ 窗口未开",
+            "direct_launch_unsupported": "⚠ 降级不支持",
+            "no_web_page": "⚠ 无网页",
+            "diagnostic_timeout": "⚠ 抓拍超时",
+        }
+        return by_code.get(code, "⚠ 上报失败")
+
+    if res_json.get("ok") is not True:
+        return "⚠ 上报失败"
+
+    has_flushed = "flushed" in result_dict or "flushed" in res_json
+    if has_flushed:
+        flushed_val = result_dict["flushed"] if "flushed" in result_dict else res_json["flushed"]
+        if flushed_val is not True:
+            return "⚠ 未上报"
+
+    summary = result_dict.get("summary")
+    if not isinstance(summary, dict):
+        summary = res_json.get("summary")
+    summary = summary if isinstance(summary, dict) else {}
+
+    try:
+        occluded_count = int(summary.get("occludedCount") or 0)
+    except (TypeError, ValueError):
+        occluded_count = 0
+    has_challenge = bool(summary.get("hasChallenge"))
+
+    if occluded_count > 0:
+        return "✓ 发现遮挡"
+    if has_challenge:
+        return "✓ 发现验证"
+    return "✓ 已上报"
+
+
 def translate_result_label(res_json: dict) -> str:
     """Map a translate_profile_page RPC response (success or error) to a concise button label."""
     if not isinstance(res_json, dict):
@@ -265,8 +325,10 @@ class HudController(Foundation.NSObject):
         self.payload = payload
         self.target_pid = int(payload.get("pid") or 0)
         self.profile_id = str(payload.get("profile_id") or "").strip()
-        self.rpc_port = int(payload.get("rpc_port") or 0)
+        self.rpc_port = int(payload.get("rpc_port") or payload.get("bridge_port") or 0)
         self.rpc_token = str(payload.get("rpc_token") or "").strip()
+        raw_show_diag = payload.get("show_diagnostic_btn")
+        self.show_diagnostic_btn = True if raw_show_diag is None else bool(raw_show_diag)
         self.serial = str(payload.get("serial") or "•")
         self.email = str(payload.get("email") or "").strip()
         self.password = str(payload.get("password") or "")
@@ -285,11 +347,17 @@ class HudController(Foundation.NSObject):
         self.qr_flash_until = 0.0
         self.qr_flash_text = ""
         self.qr_rpc_timeout = resolve_qr_rpc_timeout(payload)
+        self.diag_busy = False
+        self.diag_started_at = 0.0
+        self.diag_flash_until = 0.0
+        self.diag_flash_text = ""
+        self.diag_rpc_timeout = resolve_diagnostic_rpc_timeout(payload)
         # Never detour loopback 127.0.0.1 RPCs through macOS system HTTP/VPN proxies (e.g. 127.0.0.1:1082).
         self._loopback_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
         self.panel = None
         self.translate_btn = None
         self.qr_btn = None
+        self.diag_btn = None
         self.totp_btn = None
         self.status_lbl = None
         self._build_panel()
@@ -360,6 +428,15 @@ class HudController(Foundation.NSObject):
             self.qr_btn = self._make_btn("📲 转短信", x, 6, 76, 26, "onQrToSms:", (0.52, 0.28, 0.86, 0.94))
             controls.append(self.qr_btn)
             x += 82
+
+            if self.show_diagnostic_btn:
+                self.diag_btn = self._make_btn("🩺 抓现场", x, 6, 78, 26, "onCaptureDiagnostic:", (0.82, 0.44, 0.08, 0.94))
+                try:
+                    self.diag_btn.setToolTip_("一键抓拍当前页面只读诊断快照并上报云端")
+                except Exception:
+                    pass
+                controls.append(self.diag_btn)
+                x += 84
 
         if self.email:
             btn_email = self._make_btn("⚡ 填账号", x, 6, 70, 26, "onFillEmail:", (0.15, 0.39, 0.92, 0.92))
@@ -463,9 +540,24 @@ class HudController(Foundation.NSObject):
         self._set_btn_text(self.qr_btn, "📲 转短信", (1.0, 1.0, 1.0, 0.96), 11.5, False)
 
     @objc.python_method
+    def _refresh_diag_btn(self):
+        if not self.diag_btn:
+            return
+        if self.diag_busy:
+            self._set_btn_text(self.diag_btn, "⏳ 抓拍中", (0.96, 0.92, 0.55, 1.0), 11.2, False)
+            return
+        if time.time() < self.diag_flash_until and self.diag_flash_text:
+            is_err = self.diag_flash_text.startswith(("⚠", "⛔"))
+            fg = (1.0, 0.78, 0.52, 1.0) if is_err else (0.68, 0.99, 0.85, 1.0)
+            self._set_btn_text(self.diag_btn, self.diag_flash_text, fg, 11.2, False)
+            return
+        self._set_btn_text(self.diag_btn, "🩺 抓现场", (1.0, 1.0, 1.0, 0.96), 11.5, False)
+
+    @objc.python_method
     def _refresh_totp(self):
         self._refresh_translate_btn()
         self._refresh_qr_btn()
+        self._refresh_diag_btn()
         if not self.totp_btn:
             return
         if time.time() < self.flash_until and self.flash_text:
@@ -681,6 +773,138 @@ class HudController(Foundation.NSObject):
 
         threading.Thread(target=worker, daemon=True).start()
 
+    def onFinishDiagnostic_(self, payload):
+        label = "✓ 已上报"
+        detail = ""
+        try:
+            if hasattr(payload, "objectForKey_"):
+                label = str(payload.objectForKey_("label") or label)
+                detail = str(payload.objectForKey_("detail") or "")
+            else:
+                label = str(payload or label)
+        except Exception:
+            label = str(payload or label)
+        self.diag_busy = False
+        self.diag_started_at = 0.0
+        self.diag_flash_text = label
+        is_err = label.startswith(("⚠", "⛔"))
+        self.diag_flash_until = time.time() + (3.2 if is_err else 2.6)
+        if self.diag_btn is not None:
+            try:
+                self.diag_btn.setToolTip_(detail or label)
+            except Exception:
+                pass
+        self._refresh_diag_btn()
+
+    def onCaptureDiagnostic_(self, _sender):
+        if self.diag_busy or self.rpc_port <= 0 or not self.profile_id:
+            return
+        self.diag_busy = True
+        self.diag_started_at = time.time()
+        self._refresh_diag_btn()
+        port = self.rpc_port
+        prof_id = self.profile_id
+        d_timeout = self.diag_rpc_timeout
+        opener = self._loopback_opener
+
+        def worker():
+            label = "⚠ 上报失败"
+            detail = ""
+            try:
+                req = self._build_rpc_request(
+                    port,
+                    "capture_page_diagnostic",
+                    {"profileId": prof_id, "source": "hud"},
+                )
+                with opener.open(req, timeout=d_timeout) as resp:
+                    res_json = json.loads(resp.read().decode("utf-8"))
+                label = diagnostic_result_label(res_json)
+                result_obj = res_json.get("result") if isinstance(res_json, dict) else None
+                result_obj = result_obj if isinstance(result_obj, dict) else {}
+                summary = result_obj.get("summary")
+                if not isinstance(summary, dict) and isinstance(res_json, dict):
+                    summary = res_json.get("summary")
+                summary = summary if isinstance(summary, dict) else {}
+                if not isinstance(res_json, dict) or res_json.get("ok") is False or result_obj.get("ok") is False:
+                    detail = str(
+                        result_obj.get("message")
+                        or result_obj.get("error")
+                        or (res_json.get("message") if isinstance(res_json, dict) else "")
+                        or (res_json.get("error") if isinstance(res_json, dict) else "")
+                        or label
+                    )
+                else:
+                    parts = [label]
+                    has_flushed = "flushed" in result_obj or "flushed" in res_json
+                    flushed_val = (
+                        result_obj["flushed"]
+                        if "flushed" in result_obj
+                        else (res_json.get("flushed") if isinstance(res_json, dict) else None)
+                    )
+                    if has_flushed and flushed_val is not True:
+                        parts.append("遥测未启用或暂未送达云端")
+                    try:
+                        occ = int(summary.get("occludedCount") or 0)
+                    except (TypeError, ValueError):
+                        occ = 0
+                    try:
+                        net_err = int(summary.get("netErrorCount") or 0)
+                    except (TypeError, ValueError):
+                        net_err = 0
+                    if occ > 0:
+                        parts.append(f"遮挡 {occ}")
+                    if summary.get("hasChallenge"):
+                        parts.append("检测到验证")
+                    if net_err > 0:
+                        parts.append(f"网络错误 {net_err}")
+                    event_id = str(result_obj.get("eventId") or res_json.get("eventId") or "").strip()
+                    if event_id:
+                        parts.append(f"ID:{event_id[:12]}")
+                    detail = " · ".join(parts)
+            except urllib.error.HTTPError as err:
+                payload = {}
+                try:
+                    payload = json.loads(err.read().decode("utf-8", "replace"))
+                except Exception:
+                    payload = {}
+                if not isinstance(payload, dict):
+                    payload = {}
+                payload.setdefault("ok", False)
+                label = diagnostic_result_label(payload)
+                detail = str(payload.get("message") or payload.get("error") or err.reason or f"HTTP {err.code}")
+                print(
+                    f"[browser-hud] Diagnostic HTTP {err.code}: {detail}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except (socket.timeout, TimeoutError):
+                label = "⚠ 抓拍超时"
+                detail = f"RPC 超时（{d_timeout:.0f}s）"
+                print(
+                    f"[browser-hud] Diagnostic timed out after {d_timeout:.0f}s",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except urllib.error.URLError as err:
+                if isinstance(getattr(err, "reason", None), (socket.timeout, TimeoutError)):
+                    label = "⚠ 抓拍超时"
+                else:
+                    label = "⚠ 上报失败"
+                detail = str(getattr(err, "reason", None) or err)
+                print(f"[browser-hud] Diagnostic transport error: {err}", file=sys.stderr, flush=True)
+            except Exception as err:  # noqa: BLE001 - never let the HUD thread die silently
+                label = "⚠ 上报失败"
+                detail = str(err)
+                print(f"[browser-hud] Diagnostic failed: {err}", file=sys.stderr, flush=True)
+            finally:
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "onFinishDiagnostic:",
+                    {"label": label, "detail": detail},
+                    False,
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
+
     def onFillEmail_(self, _sender):
         paste_into_active_input(
             self.email,
@@ -736,6 +960,11 @@ class HudController(Foundation.NSObject):
             self.qr_started_at = 0.0
             self.qr_flash_text = "⚠ 请求超时"
             self.qr_flash_until = now + 2.2
+        if self.diag_busy and self.diag_started_at > 0 and (now - self.diag_started_at) > (self.diag_rpc_timeout + 10.0):
+            self.diag_busy = False
+            self.diag_started_at = 0.0
+            self.diag_flash_text = "⚠ 抓拍超时"
+            self.diag_flash_until = now + 3.2
         self._refresh_totp()
         front = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
         front_pid = front.processIdentifier() if front else -1

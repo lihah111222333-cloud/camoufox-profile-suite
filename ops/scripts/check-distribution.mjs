@@ -8,6 +8,13 @@ const gitEnv = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1' };
 const openApiPath = 'docs/openapi-default.json';
 const blockedReleaseTag = 'v1.0.0';
 const captureMetadata = ['traffic.ndjson', 'attribution-index.json'];
+const requiredDesktopRuntimeModules = [
+    'fingerprint/desktop/telemetry.mjs',
+    'fingerprint/desktop/log-collector.mjs',
+    'fingerprint/desktop/browser-telemetry.mjs',
+    'fingerprint/desktop/netd-bridge.mjs',
+    'fingerprint/desktop/camera-fingerprint.mjs'
+];
 const privateNames = new Set([
     'email.txt', 'gmlogin.txt', 'results.json', 'summary.json', 'profiles.json',
     'profile.json', 'storage-state.json', ...captureMetadata,
@@ -282,6 +289,18 @@ function allowedFiles({ files }) {
     return result;
 }
 
+function checkDesktopRuntimeModules() {
+    const desktopDir = path.join(root, 'fingerprint', 'desktop');
+    if (!fs.existsSync(desktopDir)) return;
+    for (const rel of requiredDesktopRuntimeModules) {
+        const abs = path.join(root, rel);
+        const stat = fs.lstatSync(abs, { throwIfNoEntry: false });
+        if (!stat?.isFile()) {
+            throw new Error(`Missing required desktop runtime module for distribution: ${JSON.stringify(rel)}`);
+        }
+    }
+}
+
 function checkPackage(stores) {
     const publicFiles = allowedFiles(packageManifest());
     // npm can include top-level README, license and copying files automatically.
@@ -298,6 +317,7 @@ function checkPackage(stores) {
         }
         if (file === openApiPath) checkOpenApiExamples(fs.readFileSync(file, 'utf8'));
     }
+    checkDesktopRuntimeModules();
 }
 
 function checkPackReport() {

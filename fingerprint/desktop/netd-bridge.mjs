@@ -23,6 +23,7 @@ import {
     writePrivateFile
 } from '../src/utils/private-storage.js';
 import { ensureStateDirectory } from '../src/utils/state-paths.js';
+import { parseNetdLogLine, sanitizeTelemetryText } from './browser-telemetry.mjs';
 import { startLocalProxyRelay } from './proxy-relay.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -3215,6 +3216,86 @@ async function startDirectTcpForwarder(targetIp, targetPort) {
     };
 }
 
+const DEFAULT_RECENT_NETD_LINES = 40;
+const MAX_NETD_LINE_BUFFER_CHARS = 4096;
+
+/**
+ * Line-buffered stderr tracker for xfrpc-netd:
+ * - Maintains a bounded sanitized ring buffer of recent stderr lines (default 40).
+ * - Parses warning/error lines (including `sk5_upstream_fail`) via `parseNetdLogLine`
+ *   and forwards structured anomalies to `onNetAnomaly` safely inside try/catch.
+ */
+export function createNetdStderrTracker({
+    profileId = null,
+    profileName = null,
+    proxyKind = null,
+    onNetAnomaly = null,
+    maxLines = DEFAULT_RECENT_NETD_LINES
+} = {}) {
+    const cap = Number.isInteger(maxLines) && maxLines > 0 ? Math.min(200, maxLines) : DEFAULT_RECENT_NETD_LINES;
+    const recentLines = [];
+    let remainder = '';
+
+    const processLine = (rawLine) => {
+        const trimmed = String(rawLine || '').trim();
+        if (!trimmed) return;
+        const sanitized = sanitizeTelemetryText(trimmed, 300);
+        if (sanitized) {
+            recentLines.push(sanitized);
+            if (recentLines.length > cap) {
+                recentLines.splice(0, recentLines.length - cap);
+            }
+        }
+        if (typeof onNetAnomaly === 'function') {
+            let parsed = null;
+            try {
+                parsed = parseNetdLogLine(trimmed);
+            } catch {
+                parsed = null;
+            }
+            if (parsed) {
+                try {
+                    onNetAnomaly({
+                        source: 'netd',
+                        profileId,
+                        profileName,
+                        ...(proxyKind ? { proxyKind } : {}),
+                        ...parsed
+                    });
+                } catch {
+                    // Never disrupt netd stderr handling on telemetry callback errors
+                }
+            }
+        }
+    };
+
+    const pushChunk = (chunk) => {
+        if (!chunk) return;
+        const combined = remainder + String(chunk);
+        const parts = combined.split(/\r?\n/);
+        remainder = parts.pop() || '';
+        if (remainder.length > MAX_NETD_LINE_BUFFER_CHARS) {
+            remainder = remainder.slice(-MAX_NETD_LINE_BUFFER_CHARS);
+        }
+        for (const line of parts) {
+            processLine(line);
+        }
+    };
+
+    const flushRemainder = () => {
+        if (!remainder) return;
+        const tail = remainder;
+        remainder = '';
+        processLine(tail);
+    };
+
+    return {
+        pushChunk,
+        flushRemainder,
+        getRecentNetdLines: () => recentLines.slice()
+    };
+}
+
 /**
  * Start a per-profile network engine:
  * - Primary: xfrpc-ios native `netd` (tls + dot + router + fwd_local) + `nexus-doh` private encrypted DNS
@@ -3265,6 +3346,36 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         : dohExec;
 
     const normalizedProxyKind = normalizeProxyKindForNetd(proxy.kind);
+    const profileName = typeof _internalOpts?.profileName === 'string' && _internalOpts.profileName.trim()
+        ? _internalOpts.profileName.trim()
+        : (typeof rawNetConfig?.profileName === 'string' && rawNetConfig.profileName.trim()
+            ? rawNetConfig.profileName.trim()
+            : null);
+    const onNetAnomaly = typeof _internalOpts?.onNetAnomaly === 'function'
+        ? _internalOpts.onNetAnomaly
+        : null;
+    const emitNetAnomaly = onNetAnomaly
+        ? (payload) => {
+            if (!payload) return;
+            try {
+                onNetAnomaly({
+                    profileId,
+                    profileName,
+                    proxyKind: normalizedProxyKind,
+                    ...payload
+                });
+            } catch {
+                // Telemetry callbacks must never disrupt network engine operation
+            }
+        }
+        : null;
+    const netdStderrTracker = createNetdStderrTracker({
+        profileId,
+        profileName,
+        proxyKind: normalizedProxyKind,
+        onNetAnomaly: emitNetAnomaly,
+        maxLines: DEFAULT_RECENT_NETD_LINES
+    });
     const willAttemptNetd = cfg.engine === 'xfrpc-netd' && netdInfo.available;
     const explicitEncryptedDnsDisguise = (
         rawNetConfig?.dns_disguise === 'dot-private'
@@ -3310,7 +3421,24 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 cfg,
                 disableNodeDnsFallback: Boolean(_internalOpts?.disableNodeDnsFallback),
                 useNexusDoh: Boolean(_internalOpts?.useNexusDoh),
-                onUpstreamFailure: typeof _internalOpts?.onProxyRuntimeError === 'function' ? _internalOpts.onProxyRuntimeError : null,
+                onUpstreamFailure: (typeof _internalOpts?.onProxyRuntimeError === 'function' || emitNetAnomaly)
+                    ? (info) => {
+                        if (typeof _internalOpts?.onProxyRuntimeError === 'function') {
+                            try { _internalOpts.onProxyRuntimeError(info); } catch {}
+                        }
+                        if (emitNetAnomaly) {
+                            emitNetAnomaly({
+                                source: 'private-dns',
+                                stage: 'dns',
+                                reason: info?.reason || 'dns_resolve_failed',
+                                targetHost: null,
+                                targetPort: null,
+                                repCode: null,
+                                message: info?.rawError || info?.shortLabel || 'Encrypted DNS upstream failed'
+                            });
+                        }
+                    }
+                    : null,
                 onUpstreamRecovered: typeof _internalOpts?.onProxyRuntimeRecovered === 'function' ? _internalOpts.onProxyRuntimeRecovered : null
             });
         } catch (err) {
@@ -3363,7 +3491,10 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     blockPrivateTargets,
                     protectedPorts: initialProtectedPorts,
                     allowedLoopbackPorts,
-                    allowLoopbackCallbacks
+                    allowLoopbackCallbacks,
+                    onAnomaly: emitNetAnomaly
+                        ? (ev) => emitNetAnomaly({ source: 'proxy-relay', ...ev })
+                        : null
                 });
                 if (!innerRelay) {
                     throw new Error('Failed to start inner proxy relay for netd');
@@ -3474,6 +3605,10 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                     const s = d.toString('utf8');
                     netdStderr = (netdStderr + s).slice(-4096);
                     appendNetdLog('stderr', s);
+                    netdStderrTracker.pushChunk(s);
+                });
+                child.once('close', () => {
+                    netdStderrTracker.flushRemainder();
                 });
                 child.stdout.on('data', (d) => {
                     const s = d.toString('utf8');
@@ -3657,6 +3792,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 dohPid: privateDns?.dohPid || null,
                 fallbackFromNetd: false,
                 fallbackReason: null,
+                getRecentNetdLines: netdStderrTracker.getRecentNetdLines,
                 close: closeAll
             };
         } catch (err) {
@@ -3699,7 +3835,10 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         blockPrivateTargets,
         protectedPorts: initialProtectedPorts,
         allowedLoopbackPorts,
-        allowLoopbackCallbacks
+        allowLoopbackCallbacks,
+        onAnomaly: emitNetAnomaly
+            ? (ev) => emitNetAnomaly({ source: 'proxy-relay', ...ev })
+            : null
     });
     if (!fallback) {
         return null;
@@ -3751,6 +3890,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         dohPid: privateDns?.dohPid || null,
         fallbackFromNetd: Boolean(nativeFallbackReason),
         fallbackReason: nativeFallbackReason,
+        getRecentNetdLines: netdStderrTracker.getRecentNetdLines,
         close: async () => {
             try { tcp2udp?.close(); } catch { /* ignore */ }
             try { fallback.close(); } catch { /* ignore */ }

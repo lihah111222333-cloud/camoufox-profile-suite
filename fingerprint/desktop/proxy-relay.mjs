@@ -559,7 +559,45 @@ async function readLocalSocks5Request(clientSocket) {
     return { cmd, target };
 }
 
-async function handleSocks5Client(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, blockUdp = false, targetPolicy = {} }) {
+function sanitizeRelayAnomalyError(err, upstream = null) {
+    let msg = String(err?.message || err?.code || err || '').replace(/\r?\n/g, ' ').trim();
+    if (upstream?.username) {
+        msg = msg.split(String(upstream.username)).join('[redacted]');
+    }
+    if (upstream?.password) {
+        msg = msg.split(String(upstream.password)).join('[redacted]');
+    }
+    msg = msg
+        .replace(/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:@?#]+)(?::([^/\s@?#]*))?@/gi, '$1[redacted]@')
+        .replace(/\b(basic|bearer)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi, '$1 [redacted]');
+    return msg.slice(0, 240);
+}
+
+function inferRelayFailureReason(err) {
+    const msg = String(err?.message || '').toLowerCase();
+    const code = String(err?.code || '').toUpperCase();
+    if (msg.includes('authentication failed') || msg.includes('rejected auth methods') || msg.includes('auth')) {
+        return 'auth_failed';
+    }
+    if (code === 'ETIMEDOUT' || msg.includes('timeout') || msg.includes('timed out')) {
+        return 'timeout';
+    }
+    if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+        return 'dns_resolve_failed';
+    }
+    if (code === 'ECONNREFUSED') {
+        return 'connection_refused';
+    }
+    if (code === 'ECONNRESET' || code === 'EPIPE' || msg.includes('prematurely')) {
+        return 'reset';
+    }
+    if (msg.includes('tls') || msg.includes('ssl') || msg.includes('cert')) {
+        return 'tls_error';
+    }
+    return 'upstream_connect_failed';
+}
+
+async function handleSocks5Client(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, blockUdp = false, targetPolicy = {}, reportAnomaly = null }) {
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
 
@@ -567,6 +605,19 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
     let upstreamSocket = null;
     let localUdp = null;
     let upstreamUdp = null;
+    let reqTarget = null;
+    let currentStage = 'local_handshake';
+    let anomalyReported = false;
+
+    const emitSocksAnomaly = (payload) => {
+        if (anomalyReported || typeof reportAnomaly !== 'function') return;
+        anomalyReported = true;
+        try {
+            reportAnomaly(payload);
+        } catch {
+            // Never disrupt relay sockets on telemetry callback errors
+        }
+    };
 
     const cleanup = () => {
         if (closed) return;
@@ -596,6 +647,8 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
 
     try {
         const { cmd, target } = await readLocalSocks5Request(clientSocket);
+        reqTarget = target;
+        currentStage = 'upstream_connect';
         if (cmd === 0x01) {
             const policyCheck = evaluateRelayTargetPolicy(target.host, target.port, targetPolicy);
             if (policyCheck.blocked) {
@@ -682,6 +735,14 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
             const respHead = await readExact(upstreamSocket, 3);
             const bound = await readSocks5Address(upstreamSocket);
             if (respHead[1] !== 0x00) {
+                emitSocksAnomaly({
+                    stage: 'connect',
+                    reason: 'upstream_socks_rejected',
+                    targetHost: target.host,
+                    targetPort: target.port,
+                    repCode: respHead[1],
+                    error: `SOCKS5 upstream CONNECT rejected (rep=${respHead[1]})`
+                });
                 try {
                     clientSocket.write(buildSocks5Reply(respHead[1]));
                     clientSocket.end();
@@ -720,8 +781,17 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
             const respHead = await readExact(upstreamSocket, 3);
             const upstreamBound = await readSocks5Address(upstreamSocket);
             if (respHead[1] !== 0x00 || !upstreamBound.port) {
+                const failRep = respHead[1] || 0x01;
+                emitSocksAnomaly({
+                    stage: 'udp_associate',
+                    reason: 'upstream_socks_rejected',
+                    targetHost: target.host,
+                    targetPort: target.port,
+                    repCode: failRep,
+                    error: `SOCKS5 upstream UDP ASSOCIATE rejected (rep=${failRep})`
+                });
                 try {
-                    clientSocket.write(buildSocks5Reply(respHead[1] || 0x01));
+                    clientSocket.write(buildSocks5Reply(failRep));
                     clientSocket.end();
                 } catch { /* ignore */ }
                 cleanup();
@@ -815,7 +885,22 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
             clientSocket.end();
         } catch { /* ignore */ }
         cleanup();
-    } catch {
+    } catch (err) {
+        const errMsg = String(err?.message || '');
+        if (!closed && !clientSocket.destroyed && !errMsg.includes('Client cancelled')) {
+            const reason = inferRelayFailureReason(err);
+            const stage = currentStage === 'upstream_connect' && reason === 'auth_failed'
+                ? 'upstream_auth'
+                : currentStage;
+            emitSocksAnomaly({
+                stage,
+                reason,
+                targetHost: reqTarget?.host || null,
+                targetPort: reqTarget?.port || null,
+                repCode: null,
+                error: sanitizeRelayAnomalyError(err, upstream)
+            });
+        }
         try {
             const up = await upstreamPromise.catch(() => null);
             up?.destroy();
@@ -832,7 +917,7 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
     }
 }
 
-function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, tlsSessionBox, targetPolicy = {} }) {
+function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, tlsSessionBox, targetPolicy = {}, reportAnomaly = null }) {
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
 
@@ -843,7 +928,33 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
     let buffered = Buffer.alloc(0);
     let upstreamSocket = null;
     let closed = false;
-    let connectTimer = setTimeout(() => cleanup(), 15000);
+    let httpTargetRef = null;
+    let upstreamConnected = false;
+    let anomalyReported = false;
+
+    const emitHttpAnomaly = (payload) => {
+        if (anomalyReported || typeof reportAnomaly !== 'function') return;
+        anomalyReported = true;
+        try {
+            reportAnomaly(payload);
+        } catch {
+            // Never disrupt relay sockets on telemetry callback errors
+        }
+    };
+
+    let connectTimer = setTimeout(() => {
+        if (httpTargetRef && !upstreamConnected && !closed) {
+            emitHttpAnomaly({
+                stage: 'http_upstream_connect',
+                reason: 'timeout',
+                targetHost: httpTargetRef.host || null,
+                targetPort: httpTargetRef.port || null,
+                repCode: null,
+                error: 'HTTP upstream proxy connect timeout'
+            });
+        }
+        cleanup();
+    }, 15000);
 
     const clearConnectTimer = () => {
         if (connectTimer) {
@@ -886,6 +997,7 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
 
         const lines = rawHead.split('\r\n');
         const httpTarget = extractHttpProxyTarget(lines[0], lines);
+        httpTargetRef = httpTarget;
         const httpPolicyCheck = httpTarget
             ? evaluateRelayTargetPolicy(httpTarget.host, httpTarget.port, targetPolicy)
             : { blocked: false, reason: null, directLocalLoopback: false };
@@ -986,6 +1098,7 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
             }
 
             upstreamSocket.once(connectEvent, () => {
+                upstreamConnected = true;
                 clearConnectTimer();
                 if (closed || clientSocket.destroyed) {
                     cleanup();
@@ -997,7 +1110,17 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
                 pipeline(clientSocket, upstreamSocket, cleanup);
                 pipeline(upstreamSocket, clientSocket, cleanup);
             });
-            upstreamSocket.once('error', () => {
+            upstreamSocket.once('error', (err) => {
+                if (!upstreamConnected && !closed) {
+                    emitHttpAnomaly({
+                        stage: 'http_upstream_connect',
+                        reason: inferRelayFailureReason(err),
+                        targetHost: httpTargetRef?.host || null,
+                        targetPort: httpTargetRef?.port || null,
+                        repCode: null,
+                        error: sanitizeRelayAnomalyError(err, upstream)
+                    });
+                }
                 hostResolver.invalidate();
                 cleanup();
             });
@@ -1017,7 +1140,8 @@ export async function startLocalProxyRelay(proxy, {
     blockPrivateTargets = true,
     protectedPorts = null,
     allowedLoopbackPorts = null,
-    allowLoopbackCallbacks = false
+    allowLoopbackCallbacks = false,
+    onAnomaly = null
 } = {}) {
     if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
         return null;
@@ -1055,6 +1179,20 @@ export async function startLocalProxyRelay(proxy, {
     // Pre-warm DNS resolution of upstream gateway asynchronously on relay creation
     void currentHostResolver.resolve();
 
+    const reportAnomaly = typeof onAnomaly === 'function'
+        ? (ev) => {
+            try {
+                onAnomaly({
+                    source: 'proxy-relay',
+                    proxyKind: isSocks5 ? 'socks5' : kind,
+                    ...ev
+                });
+            } catch {
+                // Never disrupt relay on anomaly callback error
+            }
+        }
+        : null;
+
     const server = net.createServer((socket) => {
         socket.on('error', () => {});
         const connUpstream = currentUpstream;
@@ -1066,7 +1204,8 @@ export async function startLocalProxyRelay(proxy, {
                 activeClosers,
                 hostResolver: connHostResolver,
                 blockUdp,
-                targetPolicy
+                targetPolicy,
+                reportAnomaly
             });
         } else {
             handleHttpProxyClient(socket, connUpstream, {
@@ -1074,7 +1213,8 @@ export async function startLocalProxyRelay(proxy, {
                 activeClosers,
                 hostResolver: connHostResolver,
                 tlsSessionBox: connTlsSessionBox,
-                targetPolicy
+                targetPolicy,
+                reportAnomaly
             });
         }
     });

@@ -1,0 +1,182 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = path.resolve(__dirname, '..');
+
+const HUD_PATH = path.join(REPO_ROOT, 'fingerprint', 'desktop', 'browser-hud.py');
+const CLOUD_INDEX_PATH = path.join(REPO_ROOT, 'ops', 'cloud-server', 'public', 'index.html');
+const PUBLISH_SCRIPT_PATH = path.join(REPO_ROOT, 'ops', 'scripts', 'publish-app-release.mjs');
+const SYNC_SCRIPT_PATH = path.join(REPO_ROOT, 'ops', 'scripts', 'sync-studio-app.mjs');
+const CHECK_DIST_SCRIPT_PATH = path.join(REPO_ROOT, 'ops', 'scripts', 'check-distribution.mjs');
+
+const NEW_TELEMETRY_CATEGORIES = [
+    'vpn-effective',
+    'vpn-runtime-crash',
+    'profile-session',
+    'net-anomaly',
+    'browser-net-error',
+    'page-diagnostic-snapshot'
+];
+
+test('browser-hud.py defines one-click diagnostic button, RPC call, and pure helpers', () => {
+    const hudSrc = fs.readFileSync(HUD_PATH, 'utf8');
+
+    assert.match(hudSrc, /DEFAULT_DIAGNOSTIC_RPC_TIMEOUT\s*=\s*15\.0/);
+    assert.match(hudSrc, /DIAGNOSTIC_TIMEOUT_ENV\s*=\s*"CAMOUFOX_DIAGNOSTIC_RPC_TIMEOUT"/);
+    assert.match(hudSrc, /def resolve_diagnostic_rpc_timeout\(/);
+    assert.match(hudSrc, /def diagnostic_result_label\(/);
+    assert.match(hudSrc, /"🩺 抓现场"/);
+    assert.match(hudSrc, /"⏳ 抓拍中"/);
+    assert.match(hudSrc, /"onCaptureDiagnostic:"/);
+    assert.match(hudSrc, /def onCaptureDiagnostic_\(/);
+    assert.match(hudSrc, /def onFinishDiagnostic_\(/);
+    assert.match(hudSrc, /"capture_page_diagnostic"/);
+    assert.match(hudSrc, /"source":\s*"hud"/);
+    assert.match(hudSrc, /show_diagnostic_btn/);
+    assert.match(hudSrc, /urllib\.request\.ProxyHandler\(\{\}\)/);
+});
+
+test('browser-hud.py pure diagnostic helpers pass Python unit assertions and syntax check', (t) => {
+    const probe = `
+import json, os, sys
+
+hud_path = sys.argv[1]
+src = open(hud_path, encoding="utf-8").read()
+start = src.index("DEFAULT_QR_RPC_TIMEOUT")
+end = src.index("class DraggableHudView")
+ns = {"json": json, "os": os, "sys": sys}
+exec(src[start:end], ns)
+
+resolve_timeout = ns["resolve_diagnostic_rpc_timeout"]
+result_label = ns["diagnostic_result_label"]
+
+# Timeout resolution tests
+prev_env = os.environ.pop("CAMOUFOX_DIAGNOSTIC_RPC_TIMEOUT", None)
+try:
+    assert resolve_timeout({}) == 15.0, "default timeout should be 15.0"
+    assert resolve_timeout(None) == 15.0, "None payload should fall back to 15.0"
+    assert resolve_timeout({"diagnostic_rpc_timeout": 22}) == 22.0
+    assert resolve_timeout({"diagnostic_rpc_timeout": "9.5"}) == 9.5
+    assert resolve_timeout({"diagnostic_rpc_timeout": 0}) == 15.0
+    assert resolve_timeout({"diagnostic_rpc_timeout": -5}) == 15.0
+    assert resolve_timeout({"diagnostic_rpc_timeout": 601}) == 15.0
+    assert resolve_timeout({"diagnostic_rpc_timeout": "not-a-number"}) == 15.0
+    assert resolve_timeout({"diagnostic_rpc_timeout": float("nan")}) == 15.0
+
+    os.environ["CAMOUFOX_DIAGNOSTIC_RPC_TIMEOUT"] = "28"
+    assert resolve_timeout({}) == 28.0
+    assert resolve_timeout({"diagnostic_rpc_timeout": 12}) == 12.0
+    os.environ["CAMOUFOX_DIAGNOSTIC_RPC_TIMEOUT"] = "9999"
+    assert resolve_timeout({}) == 15.0
+finally:
+    if prev_env is None:
+        os.environ.pop("CAMOUFOX_DIAGNOSTIC_RPC_TIMEOUT", None)
+    else:
+        os.environ["CAMOUFOX_DIAGNOSTIC_RPC_TIMEOUT"] = prev_env
+
+# Error label mapping tests
+assert result_label(None) == "⚠ 上报失败"
+assert result_label("bad") == "⚠ 上报失败"
+assert result_label([]) == "⚠ 上报失败"
+assert result_label({}) == "⚠ 上报失败"
+assert result_label({"ok": False, "code": "window_not_open"}) == "⚠ 窗口未开"
+assert result_label({"ok": False, "code": "direct_launch_unsupported"}) == "⚠ 降级不支持"
+assert result_label({"ok": False, "code": "no_web_page"}) == "⚠ 无网页"
+assert result_label({"ok": True, "result": {"ok": False, "code": "no_web_page"}}) == "⚠ 无网页"
+assert result_label({"ok": False, "code": "diagnostic_timeout"}) == "⚠ 抓拍超时"
+assert result_label({"ok": False, "code": "unexpected_code"}) == "⚠ 上报失败"
+assert result_label({"ok": False}) == "⚠ 上报失败"
+
+# Unflushed (telemetry disabled / offline / queued) must never claim ✓ 已上报 (flat & nested)
+assert result_label({"ok": True, "flushed": False}) == "⚠ 未上报"
+assert result_label({"ok": True, "flushed": False, "summary": {"occludedCount": 0, "hasChallenge": False, "netErrorCount": 0}}) == "⚠ 未上报"
+assert result_label({"ok": True, "flushed": False, "summary": {"occludedCount": 2, "hasChallenge": True, "netErrorCount": 1}}) == "⚠ 未上报"
+assert result_label({"ok": True, "flushed": None}) == "⚠ 未上报"
+assert result_label({"ok": True, "result": {"ok": True, "flushed": False}}) == "⚠ 未上报"
+assert result_label({"ok": True, "result": {"ok": True, "flushed": False, "summary": {"occludedCount": 0, "hasChallenge": False, "netErrorCount": 0}}}) == "⚠ 未上报"
+assert result_label({"ok": True, "result": {"ok": True, "flushed": False, "summary": {"occludedCount": 1, "hasChallenge": True, "netErrorCount": 2}}}) == "⚠ 未上报"
+assert result_label({"ok": True, "result": {"ok": True, "flushed": 0, "summary": {"occludedCount": 0, "hasChallenge": False}}}) == "⚠ 未上报"
+
+# Success label mapping tests (both flat and nested RPC result envelope, with flushed=True and omitted)
+assert result_label({"ok": True, "flushed": True, "summary": {"occludedCount": 2, "hasChallenge": True, "netErrorCount": 1}}) == "✓ 发现遮挡"
+assert result_label({"ok": True, "summary": {"occludedCount": 2, "hasChallenge": True, "netErrorCount": 1}}) == "✓ 发现遮挡"
+assert result_label({"ok": True, "result": {"ok": True, "flushed": True, "summary": {"occludedCount": 1, "hasChallenge": False, "netErrorCount": 0}}}) == "✓ 发现遮挡"
+assert result_label({"ok": True, "result": {"ok": True, "flushed": True, "summary": {"occludedCount": 0, "hasChallenge": True, "netErrorCount": 2}}}) == "✓ 发现验证"
+assert result_label({"ok": True, "flushed": True, "summary": {"occludedCount": 0, "hasChallenge": False, "netErrorCount": 3}}) == "✓ 已上报"
+assert result_label({"ok": True, "summary": {"occludedCount": 0, "hasChallenge": False, "netErrorCount": 3}}) == "✓ 已上报"
+assert result_label({"ok": True, "result": {"ok": True, "flushed": True, "summary": {"occludedCount": 0, "hasChallenge": False, "netErrorCount": 0}}}) == "✓ 已上报"
+assert result_label({"ok": True}) == "✓ 已上报"
+
+print("OK")
+`;
+
+    const res = spawnSync('python3', ['-c', probe, HUD_PATH], { encoding: 'utf8' });
+    if (res.error && res.error.code === 'ENOENT') {
+        t.skip('python3 is not available in this environment');
+        return;
+    }
+    assert.equal(res.status, 0, `Python unit assertions failed:\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    assert.equal(res.stdout.trim(), 'OK');
+
+    const compileRes = spawnSync('python3', ['-m', 'py_compile', HUD_PATH], { encoding: 'utf8' });
+    assert.equal(compileRes.status, 0, `py_compile failed: ${compileRes.stderr}`);
+});
+
+test('ops/cloud-server/public/index.html includes all 6 new telemetry categories, badges, and valid JS', () => {
+    const html = fs.readFileSync(CLOUD_INDEX_PATH, 'utf8');
+
+    const selectMatch = html.match(/<select id="telFilterCategory"[^>]*>([\s\S]*?)<\/select>/);
+    assert.ok(selectMatch, '#telFilterCategory dropdown must exist');
+    const selectInner = selectMatch[1];
+
+    for (const cat of NEW_TELEMETRY_CATEGORIES) {
+        assert.ok(
+            selectInner.includes(`value="${cat}"`),
+            `#telFilterCategory must include static option for ${cat}`
+        );
+        assert.ok(
+            html.includes(`'${cat}':`),
+            `TELEMETRY_CATEGORY_META must include readable badge metadata for ${cat}`
+        );
+    }
+
+    assert.match(html, /function telemetryCategoryPill\(/);
+    assert.match(html, /function telemetryCategoryOptionLabel\(/);
+    assert.match(html, /telemetryCategoryPill\(ev\.category\)/);
+    assert.match(html, /esc\(meta\.label\)/);
+    assert.match(html, /esc\(raw\)/);
+
+    const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(scriptMatch, 'inline script block must exist');
+    assert.doesNotThrow(() => new vm.Script(scriptMatch[1]), 'inline script must be syntactically valid JS');
+});
+
+test('packaging, Studio sync, and distribution scripts all wire browser-telemetry.mjs', () => {
+    const publishSrc = fs.readFileSync(PUBLISH_SCRIPT_PATH, 'utf8');
+    const syncSrc = fs.readFileSync(SYNC_SCRIPT_PATH, 'utf8');
+    const checkDistSrc = fs.readFileSync(CHECK_DIST_SCRIPT_PATH, 'utf8');
+
+    assert.ok(
+        publishSrc.includes("path.join(desktopDir, 'browser-telemetry.mjs')"),
+        'publish-app-release.mjs must stage browser-telemetry.mjs'
+    );
+    assert.match(
+        publishSrc,
+        /requiredCoreModules\s*=\s*\[[^\]]*'browser-telemetry\.mjs'/,
+        'publish-app-release.mjs requiredCoreModules must enforce browser-telemetry.mjs'
+    );
+    assert.ok(
+        syncSrc.includes("'desktop/browser-telemetry.mjs'"),
+        'sync-studio-app.mjs must include desktop/browser-telemetry.mjs'
+    );
+    assert.ok(
+        checkDistSrc.includes("'fingerprint/desktop/browser-telemetry.mjs'"),
+        'check-distribution.mjs must include fingerprint/desktop/browser-telemetry.mjs'
+    );
+});
