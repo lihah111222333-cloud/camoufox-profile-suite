@@ -6,7 +6,9 @@
 //   3. 进程收到 SIGINT/SIGTERM 也要先 stop 再退出
 //   4. 每隔 2 分钟主动 saveStorageState 一次，即使意外中断也只丢最后 2 分钟
 //
-// 用法: V_EMAIL=xxx V_SN=F4GV3K76HG6Y node open-account.mjs
+// 用法: V_EMAIL=xxx node open-account.mjs        （建号隧道默认从账本取；V_SN 可覆盖）
+// 退出: touch /tmp/hold_quit_<profileId> 或 Ctrl+C —— 由本进程自己保存登录态再关浏览器
+//       NATIVE_PROFILE_ID=<原生 profile id> 可指定要认领的那个原生 profile
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -18,11 +20,11 @@ const curl = (a) => new Promise((res) => { const p = spawn('curl', a); let s = '
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 const profileId = AP.profileIdForAccount(EMAIL);
-const stateDir = path.join(process.env.HOME, '.local/state/gmail-account-creator/profiles', profileId);
-const statePath = path.join(stateDir, 'storage-state.json');
-const backupPath = path.join(process.env.HOME, 'pojia-backups/sessions', profileId + '.json');
+const LEDGER = ROOT + '/farm/state/accounts-qr.jsonl';
 
 let b = null;
+let p = null;  // 当前页面；保存登录态时从它读 localStorage，不开新标签页
+let nativeIdForGood = '';  // 用来维护「最后一份好的」登录态
 let closing = false;
 async function graceful(reason) {
   if (closing) return;
@@ -30,7 +32,8 @@ async function graceful(reason) {
   log('优雅退出（' + reason + '）：先保存登录态再关浏览器');
   try {
     if (b) {
-      await b.saveStorageState().catch(() => null);
+      await AP.saveLoginState(b, { page: p }).catch(() => null);
+      if (nativeIdForGood) AP.trackGoodStorageState(nativeIdForGood);
       await b.stop();
     }
     log('登录态已保存');
@@ -41,14 +44,26 @@ process.on('SIGINT', () => { graceful('SIGINT'); });
 process.on('SIGTERM', () => { graceful('SIGTERM'); });
 process.on('SIGHUP', () => { graceful('SIGHUP'); });
 
-function exportCookies() {
-  try {
-    const src = statePath;
-    if (fs.existsSync(src)) { fs.copyFileSync(src, backupPath); }
-  } catch { /* ignore */ }
+function appendLedgerRow(row) {
+  try { fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n'); fs.chmodSync(LEDGER, 0o600); } catch { /* ignore */ }
 }
 
-log('profile ' + profileId + ' | 登录态文件 ' + (fs.existsSync(statePath) ? '有' : '无'));
+/** 账本里这个号的记录（后写的覆盖先写的）：建号隧道、建号 IP 都以账本为准 */
+function ledgerRow(email) {
+  const row = {};
+  try {
+    for (const line of fs.readFileSync(LEDGER, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try { const r = JSON.parse(line); if (r.email === email) Object.assign(row, r); } catch { /* 坏行跳过 */ }
+    }
+  } catch { /* 账本不存在 */ }
+  return row;
+}
+
+log('profile ' + profileId + ' | 名下已有原生 profile ' + AP.listNativeProfiles(profileId).length + ' 个');
+// 出口来源优先级：人工显式传的 V_SN > 账本里最新的出口（含换绑记录）> profile 元数据里的注册隧道
+const userSn = process.env.V_SN || '';
+const ledger = ledgerRow(EMAIL);
 
 // AUTO_RESOLVE_SN：从 profile 元数据里反查「建号时用的那条隧道」。
 // 之前靠人工传 V_SN，结果两次传错/没传，导致同一个号换了 IP —— 这是人为失误，不是系统行为。
@@ -76,15 +91,13 @@ function resolveSignupSn(profileId) {
 }
 
 const resolved = resolveSignupSn(profileId);
-if (resolved) {
-  log('自动解析建号隧道: ' + resolved.sn + '（记录于 ' + resolved.created + '）');
-  if (process.env.V_SN && process.env.V_SN !== resolved.sn) {
-    log('⚠ 你传的 V_SN=' + process.env.V_SN + ' 与建号隧道不一致，已改用建号隧道');
-  }
-  process.env.V_SN = resolved.sn;
-} else if (!process.env.V_SN) {
-  log('⚠ 没有找到建号隧道记录，且未指定 V_SN');
-}
+if (resolved) log('注册时的隧道（来自 profile 元数据）: ' + resolved.sn + '（记录于 ' + resolved.created + '）');
+const wantSn = userSn || ledger.exit || (resolved ? resolved.sn : '');
+if (!wantSn) log('⚠ 没有找到建号隧道记录，且未指定 V_SN');
+if (userSn && ledger.exit && userSn !== ledger.exit) log('⚠ 你传的 V_SN=' + userSn + ' 和账本里的出口（' + ledger.exit + '）不一致，按你传的走');
+else if (!ledger.exit && resolved) log('账本里没有出口记录，用 profile 元数据里的注册隧道 ' + resolved.sn);
+else if (resolved && ledger.exit !== resolved.sn) log('账本里的出口 ' + ledger.exit + ' 和注册时的隧道 ' + resolved.sn + ' 不同（换绑过），按账本走');
+process.env.V_SN = wantSn;
 
 // HARD_IP_GUARD：没有建号隧道 == 不允许换 IP 打开。
 // 2026-12-11 的教训：同一个号先后用了三条不同隧道（换 IP、换 ASN），
@@ -109,10 +122,19 @@ if (process.env.V_SN) {
   const raw = rawTunnels;
   try { const it = JSON.parse(raw).items || []; const t = it.find((x) => x.sn === process.env.V_SN); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
 }
-// 用之前先探活：确认这条隧道当前出口就是建号时的 IP
+// 用之前先判出口：隧道必须一致；地址可以漂，但运营商和城市必须和建号时一致（一致就放行，并把新地址记回账本）
+let curIp = '';
 if (process.env.V_SN) {
-  const chk = (await curl(['-s', '--max-time', '12', '-x', entry || '', 'https://api.ipify.org'])).trim();
-  if (entry) log('隧道当前出口: ' + (chk || 'FAIL'));
+  curIp = (await curl(['-s', '--max-time', '12', '-x', entry || '', 'https://api.ipify.org'])).trim();
+  if (entry) log('隧道当前出口: ' + (curIp || 'FAIL'));
+}
+const verdict = await AP.judgeExit(ledger, { sn: process.env.V_SN || '', ip: curIp }, log);
+if (verdict.verdict === 'same') log('出口判定：与建号一致');
+else if (verdict.verdict === 'drift') appendLedgerRow({ email: EMAIL, event: 'exit-drift', exit: process.env.V_SN, exitIp: curIp, exitOrg: verdict.org, exitCity: verdict.city, exitRegion: verdict.region, prevIp: verdict.prevIp });
+else {
+  if (process.env.V_ALLOW_IP_CHANGE !== '1') { log('拒绝打开：' + verdict.reason + '（确认要换出口就加 V_ALLOW_IP_CHANGE=1）'); process.exit(3); }
+  log('⚠ ' + verdict.reason + '，按 V_ALLOW_IP_CHANGE=1 放行');
+  appendLedgerRow({ email: EMAIL, event: 'exit-override', exit: process.env.V_SN, exitIp: curIp, exitOrg: verdict.org || '', exitCity: verdict.city || '', reason: verdict.reason });
 }
 if (!entry) {
   const raw2 = rawTunnels;
@@ -121,24 +143,30 @@ if (!entry) {
 }
 if (!entry) { log('没有可用出口'); process.exit(1); }
 const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
-b = await createAndStartProfile(profileId, entry.replace('socks5h://', 'socks5://'), P);
-const p = await b.getPage();
-const ctx = p.context();
-if (fs.existsSync(statePath)) {
-  try {
-    const st = JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    await ctx.addCookies(st.cookies || []);
-    log('已注入 ' + (st.cookies || []).length + ' 条 cookie');
-  } catch (e) { log('注入 cookie 失败: ' + String(e.message).slice(0, 80)); }
-}
+// 同一个账号永远是同一台设备、同一份登录态：名下已有原生 profile 就复用，没有才按稳定 id 新建。
+// 登录态由框架按 profile 自动加载，这里不再手工注入导出的 cookie。
+const r = await AP.openAccountBrowser({ email: EMAIL, proxy: entry.replace('socks5h://', 'socks5://'), options: P, log, nativeProfileId: process.env.NATIVE_PROFILE_ID || null });
+b = r.session;
+nativeIdForGood = r.nativeProfileId;
+log('profile ' + r.profileId + ' | 原生 ' + r.nativeProfileId + ' | ' + (r.reused ? '复用（指纹与登录态都保留）' : '新建'));
+p = await b.getPage();
 await p.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
-await p.waitForTimeout(8000);
-const where = String(await p.evaluate(() => location.pathname).catch(() => ''));
+// 等路径落稳：Gmail 打开后实测 18 秒左右才跳到验证页，固定等 8 秒会误判
+let last = '', stable = 0, where = '';
+for (let i = 0; i < 30; i += 1) {
+  await p.waitForTimeout(3000);
+  where = String(await p.evaluate(() => location.pathname).catch(() => ''));
+  if (where === last && where && where !== '/') stable += 1; else stable = 0;
+  last = where;
+  if (stable >= 2) break;
+}
 log('Gmail 打开后: ' + where + (where.includes('/mail/u/') ? '  → 已登录 ✅' : '  → 未登录'));
 
 // 每 2 分钟主动落盘一次，防意外中断
-setInterval(async () => {
-  try { await b.saveStorageState(); exportCookies(); } catch { /* ignore */ }
-}, 120000);
-log('浏览器保持打开（Ctrl+C 优雅退出会保存登录态）');
+setInterval(async () => { try { await AP.saveLoginState(b, { page: p }); } catch { /* ignore */ } if (nativeIdForGood) AP.trackGoodStorageState(nativeIdForGood); }, 120000);
+// 退出由本进程自己执行：出现退出指令文件时走同一条收尾路径（外部信号触发保存不可靠）
+const QUIT = '/tmp/hold_quit_' + r.profileId;
+try { fs.rmSync(QUIT, { force: true }); } catch { /* ignore */ }
+setInterval(() => { if (fs.existsSync(QUIT)) graceful('退出指令文件 ' + QUIT); }, 1000);
+log('浏览器保持打开；退出：touch ' + QUIT + '（或 Ctrl+C），会先保存登录态再关');
 setInterval(() => {}, 60000);

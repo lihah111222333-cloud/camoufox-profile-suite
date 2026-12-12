@@ -15,9 +15,7 @@ const CMD = '/tmp/acct_cmd.json';
 const OUT = '/tmp/acct_out.json';
 const curl = (a) => new Promise((res) => { const p = spawn('curl', a); let s=''; p.stdout.on('data',d=>s+=d); p.on('exit',()=>res(s)); p.on('error',()=>res('')); });
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
-const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 const profileId = AP.profileIdForAccount(EMAIL);
-const statePath = path.join(process.env.HOME, '.local/state/gmail-account-creator/profiles', profileId, 'storage-state.json');
 // TUNNEL_RETRY：边缘偶发 502，取隧道要重试，别一失败就退出
 let raw = { out: '' };
 for (let i = 1; i <= 5; i += 1) {
@@ -32,14 +30,14 @@ if (!entry) { log('没有可用出口'); process.exit(1); }
 const ip = (await curl(['-s','--max-time','10','-x',entry,'https://api.ipify.org'])).trim();
 log('出口: ' + (EXIT_SN || '(auto)') + ' → ' + (ip || 'FAIL'));
 const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
-const A = await createAndStartProfile(profileId, entry.replace('socks5h://','socks5://'), P);
+// 同设备同登录态：复用账号名下已有的原生 profile，登录态由框架按 profile 自动加载
+const A = (await AP.openAccountBrowser({ email: EMAIL, proxy: entry.replace('socks5h://','socks5://'), options: P, log })).session;
 const pa = await A.getPage();
 // NETLOG：记录失败请求与控制台错误 —— 验证页卡在 Loading 时要靠这个定性
 const failed = [];
 const consoleErrs = [];
 pa.on('requestfailed', (r) => { if (failed.length < 40) failed.push({ url: String(r.url()).slice(0, 120), err: (r.failure() && r.failure().errorText) || '' }); });
 pa.on('console', (m) => { if (m.type() === 'error' && consoleErrs.length < 30) consoleErrs.push(String(m.text()).slice(0, 160)); });
-if (fs.existsSync(statePath)) { try { const st = JSON.parse(fs.readFileSync(statePath, 'utf8')); await pa.context().addCookies(st.cookies || []); log('注入 cookie ' + (st.cookies||[]).length + ' 条'); } catch { /* ignore */ } }
 log('浏览器已启动（单实例），等待指令 /tmp/acct_cmd.json');
 fs.writeFileSync(OUT, JSON.stringify({ ready: true, profileId, exitIp: ip, url: pa.url() }));
 

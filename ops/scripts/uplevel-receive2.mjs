@@ -18,15 +18,24 @@ const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
 const EMAIL = process.env.V_EMAIL;
 const PASS = process.env.V_PASS || '';
 const SECRET = process.env.V_SECRET || '';
-const EXIT_SN = process.env.EXIT_SN || '';
+let EXIT_SN = process.env.EXIT_SN || '';
 const COUNTRY = process.env.POOL_COUNTRY || 'VN';
 const LEDGER = ROOT + '/farm/state/accounts-qr.jsonl';
 const curl = (a) => new Promise((res) => { const p = spawn('curl', a); let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => res(s)); p.on('error', () => res('')); });
 const S = await import(ROOT + '/ops/scripts/sms-status.mjs');
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
-const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 const profileId = AP.profileIdForAccount(EMAIL);
-const statePath = path.join(process.env.HOME, '.local/state/gmail-account-creator/profiles', profileId, 'storage-state.json');
+// LEDGER_EXIT：建号隧道没传时从账本取；账本也没有就拒绝打开（绝不随便挑一条隧道）
+let wantIp = '';
+if (!EXIT_SN) {
+  try {
+    for (const line of fs.readFileSync(LEDGER, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try { const r = JSON.parse(line); if (r.email === EMAIL) { if (r.exit) EXIT_SN = r.exit; if (r.exitIp) wantIp = r.exitIp; } } catch { /* 坏行跳过 */ }
+    }
+  } catch { /* ignore */ }
+}
+if (!EXIT_SN) { log('拒绝打开：没有传建号隧道，账本里也没有记录'); process.exit(2); }
 
 // 出口：优先建号那条（一账号一 IP），没有才告警回退
 let raw = '';
@@ -40,11 +49,11 @@ try {
   const it = JSON.parse(raw).items || [];
   const t = (EXIT_SN && it.find((x) => x.sn === EXIT_SN)) || null;
   if (t && t.scanner_entry) { entry = t.scanner_entry; sn = t.sn; }
-  else if (!EXIT_SN) { const f = it.find((x) => x.status === 'running' && x.device_online === true && x.scanner_entry); if (f) { entry = f.scanner_entry; sn = f.sn; } }
 } catch { /* ignore */ }
 if (!entry) { log('没有可用出口（EXIT_SN=' + (EXIT_SN || '未指定') + '）'); process.exit(1); }
 const ip = (await curl(['-s', '--max-time', '12', '-x', entry, 'https://api.ipify.org'])).trim();
 log('出口: ' + sn + ' → ' + (ip || 'FAIL'));
+if (!ip || (wantIp && ip !== wantIp)) { log('拒绝继续：出口不通或与建号 IP 不一致' + (wantIp ? '（建号 ' + wantIp + '，现在 ' + (ip || '不通') + '）' : '')); process.exit(3); }
 
 // 独占取号
 log('① 独占取号（' + COUNTRY + '）');
@@ -54,7 +63,8 @@ log('   号码 ' + lease.phone + '（device_id=' + lease.device_id + '）');
 const NATIONAL = String(lease.phone).replace(/^\+84/, '');  // 越南：去掉 +84 前缀（备用，当前直接用完整国际号）
 
 const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
-const A = await createAndStartProfile(profileId, entry.replace('socks5h://', 'socks5://'), P);
+// 同设备同登录态：复用账号名下已有的原生 profile，登录态由框架按 profile 自动加载
+const A = (await AP.openAccountBrowser({ email: EMAIL, proxy: entry.replace('socks5h://', 'socks5://'), options: P, log })).session;
 let ok = false;
 const typeInto = async (page, sel, value) => {
   const el = page.locator(sel).first();
@@ -74,10 +84,16 @@ const clickButton = async (page, name, wait = 8000) => {
 };
 try {
   const pa = await A.getPage();
-  if (fs.existsSync(statePath)) { try { const st = JSON.parse(fs.readFileSync(statePath, 'utf8')); await pa.context().addCookies(st.cookies || []); log('注入 cookie ' + (st.cookies || []).length + ' 条'); } catch { /* ignore */ } }
   await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
-  await pa.waitForTimeout(8000);
-  let p1 = String(await pa.evaluate(() => location.pathname).catch(() => ''));
+  // 等路径落稳：Gmail 打开后实测 18 秒左右才跳到验证页，固定等 8 秒会误判成「没找到验证选项」
+  let p1 = '', lastP = '', stable = 0;
+  for (let i = 0; i < 30; i += 1) {
+    await pa.waitForTimeout(3000);
+    p1 = String(await pa.evaluate(() => location.pathname).catch(() => ''));
+    if (p1 === lastP && p1 && p1 !== '/') stable += 1; else stable = 0;
+    lastP = p1;
+    if (stable >= 2) break;
+  }
   log('② Gmail 首次: ' + p1);
   // 登录（cookie 只到选择账号页时）
   if (/accountchooser|signin/.test(p1) && PASS) {

@@ -1769,6 +1769,9 @@ test(`Chaos Suite 2A (seed=${CHAOS_SEED}): clearStaleLease deletes ONLY dead-PID
 // ---------------------------------------------------------------------------
 // Suite 2B: Profile Reuse + Exit-Geo Sync Chaos (syncReusedProfileGeoMetadata)
 // ---------------------------------------------------------------------------
+// Accept-Language 的规范写法（与建号时 device-presets 一致）：首项不带 q，其余从 0.9 起每次降 0.1
+const qAccept = (langs) => langs.map((l, i) => (i === 0 ? l : l + ';q=' + Math.max(0.1, 0.9 - 0.1 * (i - 1)).toFixed(1))).join(',');
+
 test(`Chaos Suite 2B (seed=${CHAOS_SEED}): syncReusedProfileGeoMetadata repeated exit-country switches & corrupt/missing profile.json resilience`, async () => {
     const rng = createRng(CHAOS_SEED ^ 0x2b06);
     const geoProfilesRoot = path.join(tmpRoot, `geo-sync-profiles-${CHAOS_SEED}`);
@@ -1824,7 +1827,7 @@ test(`Chaos Suite 2B (seed=${CHAOS_SEED}): syncReusedProfileGeoMetadata repeated
         assert.equal(disk.resolvedTimezoneId, expected.timezone);
         assert.equal(disk.resolvedLocale, expected.languages[0]);
         assert.deepEqual(disk.resolvedLanguages, expected.languages);
-        assert.equal(disk.acceptLanguage, expected.languages.join(','));
+        if (country !== prevCountry) assert.equal(disk.acceptLanguage, qAccept(expected.languages));
         assert.equal(disk.proxy, 'socks5://u:p@198.51.100.77:1080', 'Persisted proxy must remain intact');
         assert.equal(disk.customTag, 'preserve-me', 'Unrelated profile metadata fields must survive');
         prevCountry = country;
@@ -1890,6 +1893,41 @@ test(`Chaos Suite 2B (seed=${CHAOS_SEED}): syncReusedProfileGeoMetadata repeated
 // ---------------------------------------------------------------------------
 // Suite 2C: Prefs Survival Fuzzing (mergeProxyHardeningPrefs)
 // ---------------------------------------------------------------------------
+// 回归（2026-12-12 的线上事故）：复用时传入与建号相同的 locale / timezoneId / country，一个字都不该改写。
+// 旧实现拿「字符串」和「数组」直接比较，每次都判成变了，把 locale 改成数组、acceptLanguage 去掉 q 值写回，
+// 导致同一台设备前后两次会话的 Accept-Language 不一致，yki539039 / kzw373718 复用打开后十几分钟被 Google 登出。
+test('Regression (seed=' + CHAOS_SEED + '): reuse with unchanged locale/timezone leaves locale & acceptLanguage untouched; q-less acceptLanguage is healed', async () => {
+    const root = path.join(tmpRoot, 'geo-regress-' + CHAOS_SEED);
+    fs.mkdirSync(root, { recursive: true });
+    const pid = 'geo-regress-' + CHAOS_SEED;
+    fs.mkdirSync(path.join(root, pid), { recursive: true });
+    const metaPath = path.join(root, pid, 'profile.json');
+    const base = {
+        id: pid,
+        profileId: pid,
+        proxy: 'socks5://u:p@198.51.100.77:1080',
+        country: 'US',
+        timezoneId: 'America/New_York',
+        resolvedTimezoneId: 'America/New_York',
+        resolvedLocale: 'en-US',
+        resolvedLanguages: ['en-US', 'en']
+    };
+
+    // 1) 建号时的写法（locale 为字符串、acceptLanguage 带 q 值）：同参数复用必须幂等
+    fs.writeFileSync(metaPath, JSON.stringify({ ...base, locale: 'en-US', acceptLanguage: 'en-US,en;q=0.9' }, null, 2));
+    const same = await syncReusedProfileGeoMetadata(pid, { profilesDir: root, country: 'US', locale: 'en-US', timezoneId: 'America/New_York' });
+    assert.equal(same.updated, false, 'Same locale/timezone/country on reuse must not touch the profile');
+    const diskSame = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+    assert.equal(diskSame.locale, 'en-US', 'locale must keep its original representation');
+    assert.equal(diskSame.acceptLanguage, 'en-US,en;q=0.9', 'acceptLanguage must not lose its q-values');
+
+    // 2) 被旧 bug 改坏过的（acceptLanguage 丢了 q 值）：下次复用时按建号写法恢复
+    fs.writeFileSync(metaPath, JSON.stringify({ ...base, locale: ['en-US', 'en'], acceptLanguage: 'en-US,en' }, null, 2));
+    const healed = await syncReusedProfileGeoMetadata(pid, { profilesDir: root, country: 'US', locale: 'en-US', timezoneId: 'America/New_York' });
+    assert.equal(healed.updated, true, 'A q-less acceptLanguage must be healed');
+    assert.equal(JSON.parse(fs.readFileSync(metaPath, 'utf8')).acceptLanguage, 'en-US,en;q=0.9');
+});
+
 test(`Chaos Suite 2C (seed=${CHAOS_SEED}): mergeProxyHardeningPrefs enforces proxy hardening over adversarial caller prefs while preserving benign prefs`, () => {
     const rng = createRng(CHAOS_SEED ^ 0x2c07);
     const adversarialFailoverVals = [true, 1, 'true', null, undefined];
