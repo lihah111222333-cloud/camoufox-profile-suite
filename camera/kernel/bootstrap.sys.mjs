@@ -256,6 +256,28 @@ function isHex64(v) {
   return typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 }
 
+// 能力上限固定 720p：采集链（CamCapture + daemon）当前就是 1280×720@30。
+// 报得更高只会暴露"广告与产出不符"，所以不提供 1080p 开关。
+const CAP_MAX_WIDTH = 1280;
+const CAP_MAX_HEIGHT = 720;
+const CAP_MAX_FPS = 30;
+
+// ---- 机型摄像头规格表（用于让 deviceId/分辨率上限/机型三者自洽）----
+// 关键：maxWidth/maxHeight/maxFps 必须与该机型真实摄像头一致，否则"规格与硬件不符"本身是特征。
+const DEVICE_MODELS = Object.freeze({
+  // 720p 级（2019 及更早 MacBook Pro/Air、Intel 机型）
+  "MacBookPro16,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookPro16,2": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookPro15,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookAir8,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookAir10,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+});
+
+function resolveDeviceModel(rawModel) {
+  const key = String(rawModel || "").trim();
+  return key && DEVICE_MODELS[key] ? { key, ...DEVICE_MODELS[key] } : null;
+}
+
 function getBoolPrefSafe(key, fallback = false) {
   try {
     return Services.prefs.getBoolPref(key, fallback);
@@ -341,6 +363,7 @@ function syncPrefsFromState() {
     Services.prefs.setIntPref("camoufox.camera.height", state.config.height);
     Services.prefs.setIntPref("camoufox.camera.fps", state.config.fps);
     Services.prefs.setStringPref("camoufox.camera.label", state.config.label);
+    Services.prefs.setStringPref("camoufox.camera.deviceModel", state.config.deviceModel || "");
     Services.prefs.setStringPref("camoufox.camera.deviceId", state.config.deviceId);
     Services.prefs.setStringPref("camoufox.camera.groupId", state.config.groupId || state.config.deviceId || "");
     Services.prefs.setIntPref("camoufox.camera.maxWidth", state.config.maxWidth || 1280);
@@ -417,8 +440,21 @@ function normalizeConfig(rawCfg) {
   const swapUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawSwapUrl)
     ? rawSwapUrl
     : liveUrl.replace(/\/stream\.bin(?:\?.*)?$/i, "/swap");
+  // 机型规格：优先用 desktop 生成的 cameraModel 对象，其次 deviceModel 字符串，最后默认值。
+  // 显式的 maxWidth/maxHeight/maxFps 仍然优先于机型表（人工覆盖场景）。
+  const cm = cfg.cameraModel && typeof cfg.cameraModel === "object" ? cfg.cameraModel : null;
+  const model = cm
+    ? {
+        key: String(cm.model || cm.id || cm.name || "cameraModel"),
+        label: typeof cm.label === "string" && cm.label.trim() ? cm.label.trim() : DEFAULT_CONFIG.label,
+        maxWidth: num(cm.maxWidth, DEFAULT_CONFIG.maxWidth),
+        maxHeight: num(cm.maxHeight, DEFAULT_CONFIG.maxHeight),
+        maxFps: Math.min(60, num(cm.maxFps, DEFAULT_CONFIG.maxFps)),
+      }
+    : resolveDeviceModel(cfg.deviceModel);
+  const modelLabel = model ? model.label : DEFAULT_CONFIG.label;
   // 设备标识：与真机同形态（64 位小写 hex）。显式 hex 直接沿用，否则从 label+profile 稳定派生。
-  const labelForId = typeof cfg.label === "string" && cfg.label.trim() ? cfg.label.trim() : DEFAULT_CONFIG.label;
+  const labelForId = typeof cfg.label === "string" && cfg.label.trim() ? cfg.label.trim() : modelLabel;
   const profileSeed =
     String((cfg && cfg.profile) || getStringPrefSafe("camoufox.camera.profile", "") || "").trim() || "default";
   const rawDeviceId = typeof cfg.deviceId === "string" ? cfg.deviceId.trim() : "";
@@ -430,7 +466,9 @@ function normalizeConfig(rawCfg) {
   if (groupId === deviceId) {
     groupId = deriveHex64(`camoufox-grp2|${labelForId}|${profileSeed}`);
   }
-  const rawCount = Number(cfg.videoInputCount);
+  const rawCount = cfg.videoInputCount === undefined || cfg.videoInputCount === null || cfg.videoInputCount === ""
+    ? NaN
+    : Number(cfg.videoInputCount);
   const videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : DEFAULT_CONFIG.videoInputCount;
   return {
     mode,
@@ -439,13 +477,14 @@ function normalizeConfig(rawCfg) {
     swapUrl,
     width: num(cfg.width, DEFAULT_CONFIG.width),
     height: num(cfg.height, DEFAULT_CONFIG.height),
-    fps: Math.min(60, num(cfg.fps, DEFAULT_CONFIG.fps)),
-    label: typeof cfg.label === "string" ? cfg.label.trim() : DEFAULT_CONFIG.label,
+    fps: Math.min(CAP_MAX_FPS, num(cfg.fps, DEFAULT_CONFIG.fps)),
+    label: typeof cfg.label === "string" && cfg.label.trim() ? cfg.label.trim() : modelLabel,
     deviceId,
     groupId,
-    maxWidth: videoInputCount === 0 ? 0 : num(cfg.maxWidth, DEFAULT_CONFIG.maxWidth),
-    maxHeight: videoInputCount === 0 ? 0 : num(cfg.maxHeight, DEFAULT_CONFIG.maxHeight),
-    maxFps: videoInputCount === 0 ? 0 : Math.min(60, num(cfg.maxFps, DEFAULT_CONFIG.maxFps)),
+    maxWidth: videoInputCount === 0 ? 0 : CAP_MAX_WIDTH,
+    maxHeight: videoInputCount === 0 ? 0 : CAP_MAX_HEIGHT,
+    maxFps: videoInputCount === 0 ? 0 : CAP_MAX_FPS,
+    deviceModel: model ? model.key : "",
     videoInputCount,
   };
 }

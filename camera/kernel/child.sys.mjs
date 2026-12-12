@@ -75,11 +75,28 @@ function isHex64(v) {
   return typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
 }
 
+// ---- 机型摄像头规格表（用于让 deviceId/分辨率上限/机型三者自洽）----
+// 关键：maxWidth/maxHeight/maxFps 必须与该机型真实摄像头一致，否则"规格与硬件不符"本身是特征。
+const DEVICE_MODELS = Object.freeze({
+  // 720p 级（2019 及更早 MacBook Pro/Air、Intel 机型）
+  "MacBookPro16,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookPro16,2": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookPro15,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookAir8,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+  "MacBookAir10,1": { label: "FaceTime HD Camera", maxWidth: 1280, maxHeight: 720, maxFps: 30 },
+});
+
+function resolveDeviceModel(rawModel) {
+  const key = String(rawModel || "").trim();
+  return key && DEVICE_MODELS[key] ? { key, ...DEVICE_MODELS[key] } : null;
+}
+
 function readSyncConfigFromPrefs() {
   const num = (v, fb) => (Number.isFinite(v) && v > 0 ? Math.round(v) : fb);
   const rawCount = getIntPrefSafe("camoufox.camera.videoInputCount", 1);
   const videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : 1;
-  const cfgLabel = getStringPrefSafe("camoufox.camera.label", "FaceTime HD Camera") || "FaceTime HD Camera";
+  const cfgModel = resolveDeviceModel(getStringPrefSafe("camoufox.camera.deviceModel", ""));
+  const cfgLabel = getStringPrefSafe("camoufox.camera.label", cfgModel ? cfgModel.label : "FaceTime HD Camera") || "FaceTime HD Camera";
   const cfgProfile = (getStringPrefSafe("camoufox.camera.profile", "") || "").trim() || "default";
   const rawDeviceId = (getStringPrefSafe("camoufox.camera.deviceId", "") || "").trim();
   const deviceId = isHex64(rawDeviceId) ? rawDeviceId : deriveHex64(`camoufox-dev|${cfgLabel}|${cfgProfile}`);
@@ -100,9 +117,9 @@ function readSyncConfigFromPrefs() {
       const gid = isHex64(raw) ? raw : deriveHex64(`camoufox-grp|${cfgLabel}|${cfgProfile}`);
       return gid === deviceId ? deriveHex64(`camoufox-grp2|${cfgLabel}|${cfgProfile}`) : gid;
     })(),
-    maxWidth: videoInputCount === 0 ? 0 : num(getIntPrefSafe("camoufox.camera.maxWidth", 1280), 1280),
-    maxHeight: videoInputCount === 0 ? 0 : num(getIntPrefSafe("camoufox.camera.maxHeight", 720), 720),
-    maxFps: videoInputCount === 0 ? 0 : Math.min(60, num(getIntPrefSafe("camoufox.camera.maxFps", 30), 30)),
+    maxWidth: videoInputCount === 0 ? 0 : Math.min(1280, num(getIntPrefSafe("camoufox.camera.maxWidth", 1280), 1280)),
+    maxHeight: videoInputCount === 0 ? 0 : Math.min(720, num(getIntPrefSafe("camoufox.camera.maxHeight", 720), 720)),
+    maxFps: videoInputCount === 0 ? 0 : Math.min(30, num(getIntPrefSafe("camoufox.camera.maxFps", 30), 30)),
     videoInputCount,
     realProbe: getBoolPrefSafe("camoufox.camera.realProbe", true),
     realProbeDone: getBoolPrefSafe("camoufox.camera.realProbeDone", false),
@@ -1619,8 +1636,9 @@ export class CamInjChild extends JSWindowActorChild {
         liveCapture: nextCap,
       };
       // Defensive clamp against out-of-range config.json dimensions (e.g. width=100000)
-      const capW = Math.max(160, Math.min(4096, Number(merged.maxWidth) > 0 ? Math.round(merged.maxWidth) : 1920));
-      const capH = Math.max(120, Math.min(2160, Number(merged.maxHeight) > 0 ? Math.round(merged.maxHeight) : 1080));
+      // 与 bootstrap 的 CAP_MAX_* 保持一致（1280×720@30）
+      const capW = Math.max(160, Math.min(1280, Number(merged.maxWidth) > 0 ? Math.round(merged.maxWidth) : 1280));
+      const capH = Math.max(120, Math.min(720, Number(merged.maxHeight) > 0 ? Math.round(merged.maxHeight) : 720));
       const rawW = Number(merged.width);
       const rawH = Number(merged.height);
       const clampedW = Math.max(160, Math.min(capW, Number.isFinite(rawW) && rawW > 0 ? Math.round(rawW) : 640));
@@ -1639,7 +1657,7 @@ export class CamInjChild extends JSWindowActorChild {
       merged.maxWidth = Number(merged.videoInputCount) === 0 ? 0 : capW;
       merged.maxHeight = Number(merged.videoInputCount) === 0 ? 0 : capH;
       const rawMaxFps = Number(merged.maxFps);
-      const capFps = Math.max(1, Math.min(60, Number.isFinite(rawMaxFps) && rawMaxFps > 0 ? Number(rawMaxFps.toFixed(4)) : 30));
+      const capFps = Math.max(1, Math.min(30, Number.isFinite(rawMaxFps) && rawMaxFps > 0 ? Number(rawMaxFps.toFixed(4)) : 30));
       merged.maxFps = Number(merged.videoInputCount) === 0 ? 0 : capFps;
       const rawFps = Number(merged.fps);
       merged.fps = Math.max(1, Math.min(capFps, Number.isFinite(rawFps) && rawFps > 0 ? Number(rawFps.toFixed(4)) : 30));
@@ -1744,6 +1762,13 @@ export class CamInjChild extends JSWindowActorChild {
     // Preferred path: Uint8Array -> Blob -> createImageBitmap (immune to page img-src CSP)
     try {
       const bin = atob(b64);
+      // 嗅探真实图片格式：硬编码 image/jpeg 会让 PNG/WebP 帧静默解码失败（黑屏）
+      let mime = "image/jpeg";
+      {
+        const c0 = bin.charCodeAt(0), c1 = bin.charCodeAt(1), c2 = bin.charCodeAt(2), c3 = bin.charCodeAt(3);
+        if (c0 === 0x89 && c1 === 0x50 && c2 === 0x4e && c3 === 0x47) mime = "image/png";
+        else if (c0 === 0x52 && c1 === 0x49 && c2 === 0x46 && c3 === 0x46) mime = "image/webp";
+      }
       const localU8 = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i++) {
         localU8[i] = bin.charCodeAt(i);
@@ -1751,13 +1776,13 @@ export class CamInjChild extends JSWindowActorChild {
       const u8 = typeof Cu !== "undefined" && typeof Cu.cloneInto === "function"
         ? Cu.cloneInto(localU8, xrayWin)
         : new pageWin.Uint8Array(localU8);
-      const blob = new xrayWin.Blob([u8], { type: "image/jpeg" });
+      const blob = new xrayWin.Blob([u8], { type: mime });
       return await xrayWin.createImageBitmap(blob);
     } catch {
       // Fallback: Image + data URL
       try {
         const img = new xrayWin.Image();
-        img.src = `data:image/jpeg;base64,${b64}`;
+        img.src = `data:${mime};base64,${b64}`;
         if (typeof img.decode === "function") {
           await img.decode();
         } else {

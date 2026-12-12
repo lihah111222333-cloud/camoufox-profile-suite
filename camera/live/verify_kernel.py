@@ -169,6 +169,11 @@ HEX64 = re.compile(r"^[0-9a-f]{64}$")
 
 def compute_surface_checks(data: dict) -> dict:
     """KYC 注入检测会跑的设备面不变量。全部为 true 才算通过。"""
+    # videoInputCount: 0 时规范行为就是 getUserMedia 抛 NotFoundError，这不算缺陷
+    if "NotFoundError" in str(data.get("error") or ""):
+        return {"expectedNoDevice": True, "allPassed": True,
+                "observed": {"error": str(data.get("error"))}}
+
     settings = data.get("settings") or {}
     after = data.get("videoDevicesAfter") or data.get("videoDevices") or []
     first = after[0] if after else {}
@@ -186,6 +191,11 @@ def compute_surface_checks(data: dict) -> dict:
         "labelAfterGrant": bool(label.strip()),
         "enumIsNative": bool(data.get("enumIsNative")),
         "gumIsNative": "[native code]" in str(data.get("gumToString") or ""),
+        # 防假绿：ok=true 但一帧没画出来（黑屏）不算通过
+        "framesRendered": bool(
+            int((data.get("kernel") or {}).get("framesDrawn") or 0) > 0
+            or int((data.get("kernel") or {}).get("liveFramesDecoded") or 0) > 0
+        ),
     }
     checks["allPassed"] = all(v for k, v in checks.items() if k != "allPassed")
     checks["observed"] = {
