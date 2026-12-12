@@ -15,7 +15,7 @@
 //   HOLD_AFTER_2FA=1  绑完 2FA 后停住、不关浏览器、不开 Gmail；Ctrl+C 优雅退出保存登录态
 //   SKIP_GMAIL=1      绑完 2FA 就优雅收尾（不开 Gmail），之后用 uplevel-receive2.mjs 补 Gmail
 //   RECEIVE_UPLEVEL=1 ★完整流程：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，
-//                     然后 graceful 收尾并把登录态导出到账号专属路径 + 备份（RECEIVE_MAX_NUMBERS 默认 3，RECEIVE_WAIT_S 默认 120）
+//                     然后 graceful 收尾并把登录态导出到账号专属路径 + 备份（RECEIVE_MAX_NUMBERS 默认 3，RECEIVE_WAIT_S 默认 150）
 //   HOLD_AFTER_DONE=1 跑完不关浏览器：登录态落盘并导出后停在收件箱，可远程驾驶；
 //                     退出时往 /tmp/hold_quit_<profileId> 写一个文件，由本进程自己优雅收尾（不要从外面发信号）
 //   驾驶指令：/tmp/acct_cmd_<profileId>.json → 结果写 /tmp/acct_out_<profileId>.json（cmd: st / shot / goto / quit）
@@ -419,7 +419,7 @@ function exportLoginState(acctProfileId, nativeProfileId, log) {
 /** 在注册时的同一窗口里过 upleveling：选手机验证 → 独占取号 → Google 下发验证码到我们的号 → 读回填入 → 进收件箱 */
 async function passUplevelByReceive(page, log, account = null) {
   const MAX_NUMBERS = Number(process.env.RECEIVE_MAX_NUMBERS || 3);
-  const WAIT_S = Number(process.env.RECEIVE_WAIT_S || 120);
+  const WAIT_S = Number(process.env.RECEIVE_WAIT_S || 150);  // 默认 150 秒：6 次收码实测 4~18 秒到 5 次、132 秒到 1 次，120 秒会漏掉慢的那次
   const res = { ok: false, attempts: [] };
   let lease = null;
   const openGmail = async () => {
