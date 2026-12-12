@@ -651,6 +651,12 @@
               </select>
               <select id="telFilterCategory" aria-label="分类筛选">
                 <option value="">全部分类</option>
+                <option value="vpn-effective">VPN 生效状态 (vpn-effective)</option>
+                <option value="vpn-runtime-crash">VPN 运行崩溃 (vpn-runtime-crash)</option>
+                <option value="profile-session">环境会话 (profile-session)</option>
+                <option value="net-anomaly">网络/代理异常 (net-anomaly)</option>
+                <option value="browser-net-error">浏览器网络错误 (browser-net-error)</option>
+                <option value="page-diagnostic-snapshot">现场诊断快照 (page-diagnostic-snapshot)</option>
               </select>
               <input id="telFilterQuery" type="search" placeholder="搜索消息、堆栈、主机、用户、IP 或上下文关键词..." />
               <button type="button" id="btnSearchTelemetry" class="primary">筛选</button>
@@ -1646,6 +1652,30 @@
         return `<span class="pill">${esc(lv)}</span>`;
       }
 
+      const TELEMETRY_CATEGORY_META = {
+        'vpn-effective': { label: 'VPN 生效状态', pillClass: 'pill ok' },
+        'vpn-runtime-crash': { label: 'VPN 运行崩溃', pillClass: 'pill danger' },
+        'profile-session': { label: '环境会话', pillClass: 'pill accent' },
+        'net-anomaly': { label: '网络/代理异常', pillClass: 'pill warn' },
+        'browser-net-error': { label: '浏览器网络错误', pillClass: 'pill warn' },
+        'page-diagnostic-snapshot': { label: '现场诊断快照', pillClass: 'pill accent' }
+      };
+
+      function telemetryCategoryOptionLabel(category) {
+        const raw = String(category || '').trim();
+        if (!raw) return '全部分类';
+        const meta = TELEMETRY_CATEGORY_META[raw];
+        return meta ? `${meta.label} (${raw})` : raw;
+      }
+
+      function telemetryCategoryPill(category) {
+        const raw = String(category || '').trim();
+        if (!raw) return '<span class="pill">-</span>';
+        const meta = TELEMETRY_CATEGORY_META[raw];
+        if (!meta) return `<span class="pill">${esc(raw)}</span>`;
+        return `<span class="${meta.pillClass}" title="${esc(raw)}">${esc(meta.label)}</span>`;
+      }
+
       function renderTelemetry() {
         const stats = state.telemetryStats || {};
         const evTotal = stats.total ?? state.telemetryEvents.length ?? 0;
@@ -1670,10 +1700,20 @@
         const catSel = document.getElementById('telFilterCategory');
         if (catSel) {
           const curCat = catSel.value;
-          const catNames = new Set(catEntries.map(([k]) => k));
-          if (curCat) catNames.add(curCat);
+          const knownCats = Object.keys(TELEMETRY_CATEGORY_META);
+          const knownSet = new Set(knownCats);
+          const extraCats = new Set();
+          for (const [k] of catEntries) {
+            const clean = String(k || '').trim();
+            if (clean && !knownSet.has(clean)) extraCats.add(clean);
+          }
+          if (curCat && !knownSet.has(curCat)) extraCats.add(curCat);
+          const orderedCats = [...knownCats, ...[...extraCats].sort()];
           catSel.innerHTML = '<option value="">全部分类</option>' +
-            [...catNames].sort().map((c) => `<option value="${esc(c)}">${esc(c)}${byCategory[c] ? ` (${byCategory[c]})` : ''}</option>`).join('');
+            orderedCats.map((c) => {
+              const cnt = Number(byCategory[c] || 0);
+              return `<option value="${esc(c)}">${esc(telemetryCategoryOptionLabel(c))}${cnt > 0 ? ` (${cnt})` : ''}</option>`;
+            }).join('');
           catSel.value = curCat;
         }
 
@@ -1700,7 +1740,7 @@
               <div>${esc(hostLine)}</div>
               ${subHost ? `<div class="muted" style="font-size:11px;">${esc(subHost)}</div>` : ''}
             </td>
-            <td><span class="pill">${esc(ev.category || '-')}</span></td>
+            <td>${telemetryCategoryPill(ev.category)}</td>
             <td><div class="mono tel-msg-preview" title="${esc(ev.message || '')}">${esc(msgPreview)}</div></td>
             <td><button type="button" class="sm" data-action="view-telemetry" data-id="${esc(ev.id)}">查看详情</button></td>
           </tr>`;
@@ -1718,7 +1758,7 @@
         openModal(`
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px;">
             <h3 style="margin-bottom:0;">遥测事件详情（完整未脱敏）</h3>
-            <div>${telemetryLevelPill(ev.level)} <span class="pill">${esc(ev.category || '-')}</span></div>
+            <div>${telemetryLevelPill(ev.level)} ${telemetryCategoryPill(ev.category)}</div>
           </div>
           <div class="tel-meta-grid">
             <div class="tel-meta-item"><div class="k">事件 ID</div><div class="mono">${esc(ev.id)}</div></div>

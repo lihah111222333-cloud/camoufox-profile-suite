@@ -1,0 +1,1995 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// 3-Layer Enhanced Browser & Network Telemetry Module for Camoufox Studio.
+//
+// ANTI-DETECT INVARIANT (STRICT):
+// - attachPwContext() uses PURE PASSIVE Playwright event listeners ONLY.
+// - NEVER calls addInitScript(), NEVER registers content_scripts, NEVER calls
+//   route()/exposeBinding()/exposeFunction(), and NEVER mutates any page JS
+//   globals, prototypes, or DOM state.
+// - captureActivePageDiagnostic() is strictly ON-DEMAND (triggered only by
+//   explicit operator HUD click / RPC) and runs a single strictly read-only
+//   page.evaluate IIFE with a bounded timeout and zero DOM/global writes.
+//
+// SECURITY & PII INVARIANT:
+// - All URLs strip query strings, hashes, and userinfo credentials, and mask
+//   email-like segments.
+// - All text strips credentials, Bearer/Basic headers, Cookie/Set-Cookie values,
+//   tokens, passwords, JWTs, and embedded query strings.
+// - Diagnostic snapshots never read document.cookie or user-entered input values
+//   and enforce a strict < 64 KB JSON size cap.
+
+import net from 'node:net';
+
+const DEFAULT_MAX_RECENT = 40;
+const DEFAULT_BURST_WINDOW_MS = 15_000;
+const DEFAULT_MAX_EMITS_PER_WINDOW = 12;
+const MAX_BURST_BUCKETS = 256;
+const DEFAULT_DIAGNOSTIC_TIMEOUT_MS = 5_000;
+const DEFAULT_PICK_PAGE_BUDGET_MS = 1_200;
+const MAX_FOCUS_PROBE_TABS = 12;
+const MAX_FOCUS_PROBE_CONCURRENCY = 4;
+const MAX_DIAGNOSTIC_PAYLOAD_BYTES = 60 * 1024; // Strictly below 64 KB (65536 B)
+
+const ALLOWED_BUTTON_LABELS = new Set([
+    'continue_with_google',
+    'continue_with_email',
+    'continue_with_apple',
+    'continue',
+    'sign_in',
+    'sign_up',
+    'verify',
+    'submit',
+    'cancel',
+    'retry',
+    'accept',
+    'input_submit',
+    'input_button',
+    'input_reset',
+    'editable_control',
+    'button',
+    'role_button',
+    'link_button'
+]);
+
+const ALLOWED_ERROR_NAMES = new Set([
+    'Error',
+    'TypeError',
+    'ReferenceError',
+    'SyntaxError',
+    'RangeError',
+    'URIError',
+    'EvalError',
+    'AggregateError',
+    'DOMException',
+    'SecurityError',
+    'NetworkError',
+    'AbortError',
+    'TimeoutError',
+    'QuotaExceededError',
+    'NotAllowedError',
+    'InvalidStateError',
+    'ChunkLoadError'
+]);
+
+const HTTP_STATUS_LABELS = Object.freeze({
+    400: 'Bad Request',
+    401: 'Unauthorized',
+    402: 'Payment Required',
+    403: 'Forbidden',
+    404: 'Not Found',
+    405: 'Method Not Allowed',
+    407: 'Proxy Authentication Required',
+    408: 'Request Timeout',
+    409: 'Conflict',
+    410: 'Gone',
+    413: 'Payload Too Large',
+    415: 'Unsupported Media Type',
+    422: 'Unprocessable Entity',
+    429: 'Too Many Requests',
+    451: 'Unavailable For Legal Reasons',
+    500: 'Internal Server Error',
+    502: 'Bad Gateway',
+    503: 'Service Unavailable',
+    504: 'Gateway Timeout'
+});
+
+const BROWSER_NET_ERROR_CODE_RE = /^(?:NS_ERROR_[A-Z0-9_]{2,64}|NS_BINDING_[A-Z0-9_]{2,64}|net::ERR_[A-Z0-9_]{2,64}|ERR_[A-Z0-9_]{2,64})$/;
+
+function normalizeAllowedButtonLabel(rawLabel, rawTag = 'button') {
+    const tag = String(rawTag || 'button').trim().toLowerCase();
+    const fallback = tag === 'input'
+        ? 'input_submit'
+        : (tag === 'a' ? 'link_button' : (tag === 'button' ? 'button' : 'role_button'));
+    if (typeof rawLabel !== 'string') return fallback;
+    const trimmed = rawLabel.trim().replace(/\s+/g, ' ');
+    if (!trimmed) return fallback;
+    const lower = trimmed.toLowerCase();
+    if (ALLOWED_BUTTON_LABELS.has(lower)) return lower;
+    if (/(?:continue|sign\s*in|log\s*in)\s+with\s+google\b/i.test(trimmed)) return 'continue_with_google';
+    if (/(?:continue|sign\s*in|log\s*in)\s+with\s+email\b/i.test(trimmed)) return 'continue_with_email';
+    if (/(?:continue|sign\s*in|log\s*in)\s+with\s+apple\b/i.test(trimmed)) return 'continue_with_apple';
+    if (/^(?:continue|next|继续|下一步)$/i.test(trimmed)) return 'continue';
+    if (/^(?:sign\s*in|log\s*in|login|登录)$/i.test(trimmed)) return 'sign_in';
+    if (/^(?:sign\s*up|create\s+account|register|注册)$/i.test(trimmed)) return 'sign_up';
+    if (/^(?:verify|verify\s+you\s+are\s+human|i\s+am\s+human|human\s+verification|验证|人机验证)$/i.test(trimmed)) return 'verify';
+    if (/^(?:submit|send|confirm|ok|提交|发送|确定|确认)$/i.test(trimmed)) return 'submit';
+    if (/^(?:cancel|close|dismiss|back|取消|关闭|返回)$/i.test(trimmed)) return 'cancel';
+    if (/^(?:retry|try\s+again|resend|reload|重试|重新发送)$/i.test(trimmed)) return 'retry';
+    if (/^(?:accept|agree|allow|同意|接受|允许)$/i.test(trimmed)) return 'accept';
+    return fallback;
+}
+
+function normalizeAllowedErrorName(rawName) {
+    const clean = String(rawName || '').trim();
+    if (ALLOWED_ERROR_NAMES.has(clean)) return clean;
+    return 'UnknownError';
+}
+
+function classifyBrowserErrorCategory(rawName, rawText, defaultCategory = 'runtime_error') {
+    const combined = `${String(rawName || '')} ${String(rawText || '')}`.toLowerCase();
+    if (/turnstile|cloudflare|cf-chl|challenge-platform|captcha/.test(combined)) {
+        return 'turnstile_challenge_error';
+    }
+    if (/\bgsi\b|one\s*tap|credential_picker|accounts\.google|fedcm|oauth/.test(combined)) {
+        return 'google_gsi_oauth_error';
+    }
+    if (/content\s*security\s*policy|\bcsp\b|refused\s+to\s+(?:load|frame|execute|connect)/.test(combined)) {
+        return 'csp_violation';
+    }
+    if (/\bcors\b|cross-origin|access-control-allow-origin/.test(combined)) {
+        return 'cors_error';
+    }
+    if (/securityerror|blocked\s+a\s+frame|x-frame-options|sameorigin|mixed\s+content|sandbox/.test(combined)) {
+        return 'security_frame_error';
+    }
+    if (/failed\s+to\s+fetch|networkerror|load\s+failed|ns_error_|net::err_|websocket|timed\s*out|timeout/.test(combined)) {
+        return 'network_fetch_error';
+    }
+    if (/chunkloaderror|loading\s+chunk|failed\s+to\s+load\s+module|importing\s+a\s+module|script\s+error/.test(combined)) {
+        return 'script_chunk_load_error';
+    }
+    if (/hydration|minified\s+react\s+error|cannot\s+read\s+propert|is\s+not\s+a\s+function|null\s+is\s+not\s+an\s+object/.test(combined)) {
+        return 'dom_hydration_error';
+    }
+    if (/quotaexceeded|localstorage|indexeddb|storage/.test(combined)) {
+        return 'storage_quota_error';
+    }
+    return defaultCategory;
+}
+
+function normalizeBrowserNetFailureCode(rawErrorText) {
+    const clean = String(rawErrorText || '').trim();
+    if (BROWSER_NET_ERROR_CODE_RE.test(clean)) return clean;
+    return 'request_failed';
+}
+
+const INTERNAL_URL_SCHEMES = new Set([
+    'about:',
+    'moz-extension:',
+    'chrome:',
+    'chrome-extension:',
+    'resource:',
+    'file:',
+    'data:',
+    'blob:',
+    'javascript:',
+    'view-source:'
+]);
+
+export const SOCKS5_REP_CODES = Object.freeze({
+    1: { name: 'general_socks_failure', label: 'General SOCKS server failure' },
+    2: { name: 'connection_not_allowed', label: 'Connection not allowed by ruleset' },
+    3: { name: 'network_unreachable', label: 'Network unreachable' },
+    4: { name: 'host_unreachable', label: 'Host unreachable' },
+    5: { name: 'connection_refused', label: 'Connection refused' },
+    6: { name: 'ttl_expired', label: 'TTL expired' },
+    7: { name: 'command_not_supported', label: 'Command not supported' },
+    8: { name: 'address_type_not_supported', label: 'Address type not supported' }
+});
+
+const KNOWN_IPV6_PROBE_HOSTS = new Set([
+    'brunhild.challenges.cloudflare.com',
+    'ipv6.google.com',
+    'ipv6.msftconnecttest.com',
+    'v6.ipv6-test.com',
+    'ipv6.icanhazip.com',
+    'ipv6.test-ipv6.com'
+]);
+
+const CRITICAL_DOMAIN_SUFFIXES = [
+    'claude.ai',
+    'anthropic.com',
+    'challenges.cloudflare.com',
+    'accounts.google.com',
+    'google.com',
+    'googleapis.com',
+    'gstatic.com',
+    'openai.com',
+    'chatgpt.com',
+    'auth0.com',
+    'appleid.apple.com',
+    'login.microsoftonline.com'
+];
+
+const SENSITIVE_KEY_RE = /^(?:pass(?:word|wd)?|pwd|user(?:name)?|secret|client_secret|token|access_token|refresh_token|id_token|auth_token|api[_-]?key|cookie|set-cookie|authorization|proxy-authorization|auth|credential|credentials|jwt|csrf|session[_-]?id)$/i;
+
+const EMAIL_RAW_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+const EMAIL_ENCODED_RE = /[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi;
+const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g;
+const URL_USERINFO_RE = /(\b[a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:@?#]+)(?::([^/\s@?#]*))?@/gi;
+const EMBEDDED_HTTP_URL_QS_RE = /(\bhttps?:\/\/[^\s'"<>?#]+)[?#][^\s'"<>)]*/gi;
+const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\s*[:=]\s*)(?:basic|bearer|digest|token)\s+[^\s,;'"}\]]+/gi;
+const BEARER_OR_BASIC_RE = /\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi;
+const COOKIE_HEADER_RE = /\b((?:set-)?cookie\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\r\n]+)/gi;
+const JSON_SECRET_RE = /("(?:password|passwd|pwd|pass|access_token|refresh_token|id_token|auth_token|token|api[_-]?key|secret|client_secret|session[_-]?id|csrf[_-]?token|cookie|authorization|proxy-authorization)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
+const KV_SECRET_RE = /(\b(?:password|passwd|pwd|pass|access_token|refresh_token|id_token|auth_token|token|api[_-]?key|secret|client_secret|session[_-]?id|csrf[_-]?token|cookie|authorization)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;'"}\]]+)/gi;
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+
+function normalizeHostName(rawHost) {
+    let host = String(rawHost || '').trim().toLowerCase();
+    if (!host) return '';
+    if (host.startsWith('[') && host.endsWith(']')) {
+        host = host.slice(1, -1);
+    }
+    const pct = host.indexOf('%');
+    if (pct !== -1) host = host.slice(0, pct);
+    while (host.endsWith('.')) host = host.slice(0, -1);
+    return host;
+}
+
+function isIpv6HostLiteral(rawHost) {
+    const clean = normalizeHostName(rawHost);
+    return Boolean(clean && net.isIP(clean) === 6);
+}
+
+function isKnownIpv6ProbeHost(rawHost) {
+    const clean = normalizeHostName(rawHost);
+    if (!clean) return false;
+    if (KNOWN_IPV6_PROBE_HOSTS.has(clean)) return true;
+    if (clean.endsWith('.ipv6-literal.net')) return true;
+    if (clean.startsWith('ipv6.') || clean.startsWith('v6.')) return true;
+    return false;
+}
+
+function isCriticalHost(rawHost) {
+    const clean = normalizeHostName(rawHost);
+    if (!clean) return false;
+    for (const suffix of CRITICAL_DOMAIN_SUFFIXES) {
+        if (clean === suffix || clean.endsWith(`.${suffix}`)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function maskEmailSegmentsInPath(pathname) {
+    const raw = String(pathname || '');
+    if (!raw) return '';
+    return raw
+        .replace(EMAIL_RAW_RE, '[email]')
+        .replace(EMAIL_ENCODED_RE, '[email]')
+        .slice(0, 220);
+}
+
+export function isInternalTelemetryUrl(rawUrl) {
+    const s = String(rawUrl || '').trim();
+    if (!s) return true;
+    const lower = s.toLowerCase();
+    for (const scheme of INTERNAL_URL_SCHEMES) {
+        if (lower.startsWith(scheme)) return true;
+    }
+    return false;
+}
+
+/**
+ * Strips ALL query strings, hashes, userinfo/credentials, and masks email-like
+ * segments from a URL. Never throws on invalid URLs.
+ */
+export function sanitizeTelemetryUrl(rawUrl) {
+    if (rawUrl === null || rawUrl === undefined) {
+        return { origin: '', host: '', pathname: '', sanitized: '' };
+    }
+    const input = String(rawUrl).trim();
+    if (!input) {
+        return { origin: '', host: '', pathname: '', sanitized: '' };
+    }
+
+    const lower = input.toLowerCase();
+    if (lower.startsWith('data:')) {
+        return { origin: '', host: '', pathname: '', sanitized: 'data:[redacted]' };
+    }
+    if (lower.startsWith('javascript:')) {
+        return { origin: '', host: '', pathname: '', sanitized: 'javascript:[redacted]' };
+    }
+    if (lower.startsWith('file:')) {
+        return { origin: '', host: '', pathname: '/[redacted]', sanitized: 'file:///[redacted]' };
+    }
+    if (lower.startsWith('about:')) {
+        const rest = input.slice(6).split(/[?#]/)[0].slice(0, 64);
+        return { origin: '', host: '', pathname: rest, sanitized: `about:${rest}` };
+    }
+    if (lower.startsWith('blob:')) {
+        const inner = input.slice(5);
+        if (/^https?:\/\//i.test(inner)) {
+            const innerSan = sanitizeTelemetryUrl(inner);
+            return {
+                origin: innerSan.origin,
+                host: innerSan.host,
+                pathname: innerSan.pathname,
+                sanitized: innerSan.sanitized ? `blob:${innerSan.sanitized}` : 'blob:[redacted]'
+            };
+        }
+        return { origin: '', host: '', pathname: '', sanitized: 'blob:[redacted]' };
+    }
+
+    try {
+        const parsed = new URL(input);
+        const host = parsed.host || '';
+        const protocol = parsed.protocol || '';
+        const origin = host ? `${protocol}//${host}` : '';
+        const pathname = maskEmailSegmentsInPath(parsed.pathname || '/');
+        const sanitized = origin
+            ? `${origin}${pathname}`.slice(0, 260)
+            : `${protocol}${pathname}`.slice(0, 260);
+        return {
+            origin,
+            host,
+            pathname,
+            sanitized
+        };
+    } catch {
+        // Fallback for malformed URLs: strip query/hash/userinfo/emails safely
+        const withoutQueryHash = input.split(/[?#]/)[0];
+        const withoutCreds = withoutQueryHash
+            .replace(URL_USERINFO_RE, '$1')
+            .replace(EMAIL_RAW_RE, '[email]')
+            .replace(EMAIL_ENCODED_RE, '[email]')
+            .slice(0, 220);
+        return {
+            origin: '',
+            host: '',
+            pathname: '',
+            sanitized: withoutCreds
+        };
+    }
+}
+
+/**
+ * Strips credentials, Bearer/Basic tokens, cookies, passwords, JWTs, emails,
+ * basic-auth URLs, and embedded URL query strings, then truncates safely.
+ */
+export function sanitizeTelemetryText(str, maxLen = 400) {
+    if (str === null || str === undefined) return '';
+    const limit = Number.isInteger(maxLen) && maxLen > 0 ? maxLen : 400;
+    let out = String(str)
+        .replace(ANSI_ESCAPE_RE, '')
+        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+        .replace(/\r?\n/g, ' ');
+
+    out = out
+        .replace(URL_USERINFO_RE, '$1[redacted]@')
+        .replace(EMBEDDED_HTTP_URL_QS_RE, '$1')
+        .replace(AUTH_HEADER_RE, '$1[redacted]')
+        .replace(COOKIE_HEADER_RE, '$1[redacted]')
+        .replace(JSON_SECRET_RE, '$1"[redacted]"')
+        .replace(KV_SECRET_RE, '$1[redacted]')
+        .replace(BEARER_OR_BASIC_RE, '$1 [redacted]')
+        .replace(JWT_RE, '[jwt-redacted]')
+        .replace(EMAIL_RAW_RE, '[email]')
+        .replace(EMAIL_ENCODED_RE, '[email]')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    if (out.length <= limit) return out;
+    if (limit <= 3) return out.slice(0, limit);
+    return `${out.slice(0, limit - 3)}...`;
+}
+
+function sanitizeStructuredValue(value, depth = 0, seen = new WeakSet()) {
+    if (value === null || value === undefined) return value ?? null;
+    const t = typeof value;
+    if (t === 'string') return sanitizeTelemetryText(value, 320);
+    if (t === 'number') return Number.isFinite(value) ? value : null;
+    if (t === 'boolean') return value;
+    if (t === 'bigint') return value.toString();
+    if (depth > 4) return '[max-depth]';
+    if (Array.isArray(value)) {
+        if (seen.has(value)) return '[circular]';
+        seen.add(value);
+        return value.slice(0, 50).map((item) => sanitizeStructuredValue(item, depth + 1, seen));
+    }
+    if (t === 'object') {
+        if (seen.has(value)) return '[circular]';
+        seen.add(value);
+        const out = {};
+        const keys = Object.keys(value);
+        for (let i = 0; i < keys.length && i < 60; i += 1) {
+            const k = keys[i];
+            if (SENSITIVE_KEY_RE.test(k)) continue;
+            try {
+                out[k] = sanitizeStructuredValue(value[k], depth + 1, seen);
+            } catch {
+                out[k] = '[unserializable]';
+            }
+        }
+        return out;
+    }
+    return sanitizeTelemetryText(String(value), 200);
+}
+
+function sanitizeProxySummary(proxySummary) {
+    if (!proxySummary || typeof proxySummary !== 'object') return null;
+    const out = {};
+    for (const key of ['id', 'kind', 'host', 'port', 'country', 'egress', 'engine', 'ipv4Only', 'udpMode', 'dnsMode', 'dnsDisguise', 'name']) {
+        if (proxySummary[key] === undefined || proxySummary[key] === null) continue;
+        if (typeof proxySummary[key] === 'string') {
+            out[key] = sanitizeTelemetryText(proxySummary[key], 120);
+        } else if (typeof proxySummary[key] === 'number' || typeof proxySummary[key] === 'boolean') {
+            out[key] = proxySummary[key];
+        }
+    }
+    return Object.keys(out).length > 0 ? out : null;
+}
+
+/**
+ * Classifies network/proxy anomalies, maps SOCKS5 rep codes (1..8), and
+ * distinguishes expected IPv6-only probe noise on IPv4 proxies from real
+ * network/proxy failures.
+ */
+export function classifyNetAnomaly({
+    targetHost = null,
+    targetPort = null,
+    reason = null,
+    repCode = null,
+    stage = null,
+    proxyKind = null
+} = {}) {
+    const cleanHost = normalizeHostName(targetHost) || null;
+    const parsedPort = Number(targetPort);
+    const cleanPort = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : null;
+    const cleanStage = stage ? sanitizeTelemetryText(stage, 48).toLowerCase() : null;
+    const cleanReason = reason ? sanitizeTelemetryText(reason, 96).toLowerCase() : null;
+    const cleanProxyKind = proxyKind ? sanitizeTelemetryText(proxyKind, 32).toLowerCase() : null;
+
+    const rawRep = repCode === null || repCode === undefined || repCode === '' ? null : Number(repCode);
+    const repCodeNum = Number.isInteger(rawRep) && rawRep >= 1 && rawRep <= 255 ? rawRep : null;
+    const repMeta = repCodeNum !== null && SOCKS5_REP_CODES[repCodeNum] ? SOCKS5_REP_CODES[repCodeNum] : null;
+    const repName = repMeta ? repMeta.name : null;
+    const repLabel = repMeta ? repMeta.label : null;
+
+    const proxyIsIpv6Capable = Boolean(
+        cleanProxyKind && (cleanProxyKind === 'ipv6' || cleanProxyKind.includes('dual') || cleanProxyKind === 'v6')
+    );
+    const isIpv6Target = Boolean(cleanHost && (isKnownIpv6ProbeHost(cleanHost) || isIpv6HostLiteral(cleanHost)));
+    const isUnreachableIpv6Rep = (
+        repCodeNum === 3
+        || repCodeNum === 8
+        || (cleanReason && (
+            cleanReason.includes('enetunreach')
+            || cleanReason.includes('network_unreachable')
+            || cleanReason.includes('ipv6_unreachable')
+        ))
+    );
+    const expectedIpv6Probe = Boolean(!proxyIsIpv6Capable && isIpv6Target && isUnreachableIpv6Rep);
+
+    // Note: brunhild.challenges.cloudflare.com is specifically an IPv6 probe, not a real challenge failure when expectedIpv6Probe is true.
+    const critical = Boolean(!expectedIpv6Probe && cleanHost && isCriticalHost(cleanHost));
+
+    let severity = 'warn';
+    let classification = 'net_anomaly';
+    let suppressAlert = false;
+
+    const reasonText = `${cleanReason || ''} ${cleanStage || ''}`.trim();
+
+    if (expectedIpv6Probe) {
+        severity = 'noise';
+        classification = 'expected_ipv6_probe';
+        suppressAlert = true;
+    } else if (
+        reasonText.includes('auth_failed')
+        || reasonText.includes('auth_required')
+        || reasonText.includes('auth_rejected')
+        || reasonText.includes('407')
+    ) {
+        severity = 'error';
+        classification = 'proxy_auth_failed';
+    } else if (
+        reasonText.includes('tls')
+        || reasonText.includes('ssl')
+        || reasonText.includes('cert')
+        || reasonText.includes('x509')
+    ) {
+        severity = 'error';
+        classification = 'tls_error';
+    } else if (
+        reasonText.includes('dns_resolve_failed')
+        || reasonText.includes('dns_failed')
+        || reasonText.includes('enotfound')
+        || reasonText.includes('eai_again')
+        || reasonText.includes('servfail')
+        || cleanStage === 'dns'
+    ) {
+        severity = critical ? 'error' : 'warn';
+        classification = 'dns_resolve_failed';
+    } else if (
+        repCodeNum !== null
+    ) {
+        if (repCodeNum === 1 || repCodeNum === 2) {
+            severity = 'error';
+        } else {
+            severity = critical ? 'error' : 'warn';
+        }
+        classification = repName ? `socks5_${repName}` : `socks5_rep_${repCodeNum}`;
+    } else if (
+        reasonText.includes('timeout')
+        || reasonText.includes('timed_out')
+        || reasonText.includes('etimedout')
+    ) {
+        severity = critical ? 'error' : 'warn';
+        classification = 'timeout';
+    } else if (
+        reasonText.includes('reset')
+        || reasonText.includes('econnreset')
+        || reasonText.includes('epipe')
+        || reasonText.includes('refused')
+        || reasonText.includes('econnrefused')
+    ) {
+        severity = critical ? 'error' : 'warn';
+        classification = reasonText.includes('refused') ? 'connection_refused' : 'connection_reset';
+    } else if (
+        reasonText.includes('upstream_socks_rejected')
+        || reasonText.includes('upstream_rejected')
+        || reasonText.includes('upstream_connect_failed')
+        || reasonText.includes('unreachable')
+    ) {
+        severity = critical ? 'error' : 'warn';
+        classification = 'upstream_failure';
+    } else {
+        severity = critical ? 'error' : 'warn';
+        classification = cleanReason ? cleanReason.replace(/[^a-z0-9_]+/g, '_').slice(0, 48) || 'net_anomaly' : 'net_anomaly';
+    }
+
+    return {
+        targetHost: cleanHost,
+        targetPort: cleanPort,
+        stage: cleanStage,
+        reason: cleanReason || repName || classification,
+        repCode: repCodeNum,
+        repName,
+        repLabel,
+        proxyKind: cleanProxyKind,
+        expectedIpv6Probe,
+        isCriticalDomain: critical,
+        severity,
+        suppressAlert,
+        classification
+    };
+}
+
+function parseHostPortToken(rawTarget) {
+    const token = String(rawTarget || '').trim().replace(/[,;)]+$/, '');
+    if (!token) return { host: null, port: null };
+
+    if (token.startsWith('[')) {
+        const close = token.indexOf(']');
+        if (close === -1) return { host: normalizeHostName(token) || null, port: null };
+        const host = normalizeHostName(token.slice(1, close)) || null;
+        const rest = token.slice(close + 1);
+        if (rest.startsWith(':')) {
+            const port = Number.parseInt(rest.slice(1), 10);
+            return {
+                host,
+                port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : null
+            };
+        }
+        return { host, port: null };
+    }
+
+    const firstColon = token.indexOf(':');
+    const lastColon = token.lastIndexOf(':');
+    if (lastColon !== -1 && firstColon === lastColon) {
+        const host = normalizeHostName(token.slice(0, lastColon)) || null;
+        const port = Number.parseInt(token.slice(lastColon + 1), 10);
+        return {
+            host,
+            port: Number.isInteger(port) && port > 0 && port <= 65535 ? port : null
+        };
+    }
+
+    // Bare IPv6 literal or bare hostname
+    return { host: normalizeHostName(token) || null, port: null };
+}
+
+/**
+ * Parses xfrpc-netd stderr lines including `sk5_upstream_fail` and `[ERR]`/`[WRN]`
+ * lines into structured anomaly records. Returns `null` for normal info/debug lines.
+ */
+export function parseNetdLogLine(line) {
+    if (typeof line !== 'string') return null;
+    const cleaned = line.replace(ANSI_ESCAPE_RE, '').trim();
+    if (!cleaned) return null;
+
+    const hasSk5Fail = /\bsk5_upstream_fail\b/i.test(cleaned);
+    const hasErrTag = /(?:\[(?:ERR|ERROR|FATAL)\]|\b(?:ERROR|FATAL):)/i.test(cleaned);
+    const hasWrnTag = /(?:\[(?:WRN|WARN|WARNING)\]|\b(?:WARN|WARNING):)/i.test(cleaned);
+    const hasInfoOnlyTag = /(?:\[(?:INF|INFO|DBG|DEBUG|TRC|TRACE)\])/i.test(cleaned);
+
+    if (!hasSk5Fail && !hasErrTag && !hasWrnTag) {
+        return null;
+    }
+    if (!hasSk5Fail && hasInfoOnlyTag && !hasErrTag && !hasWrnTag) {
+        return null;
+    }
+
+    const level = hasErrTag ? 'error' : 'warn';
+
+    // Extract component tag like [fwd_local], [dot], [router], [tls]
+    let component = null;
+    const bracketMatches = cleaned.match(/\[([a-zA-Z0-9_.-]{2,32})\]/g) || [];
+    for (const rawTag of bracketMatches) {
+        const inner = rawTag.slice(1, -1);
+        const upper = inner.toUpperCase();
+        if (['ERR', 'ERROR', 'WRN', 'WARN', 'WARNING', 'INF', 'INFO', 'DBG', 'DEBUG', 'FATAL', 'STDERR', 'STDOUT'].includes(upper)) {
+            continue;
+        }
+        if (/^\d{4}-\d{2}-\d{2}/.test(inner)) continue;
+        component = inner.toLowerCase();
+        break;
+    }
+
+    // Extract key=value pairs (supports values with brackets/IPv6/colons, quoted or unquoted)
+    const kv = Object.create(null);
+    const kvRe = /\b([a-zA-Z][a-zA-Z0-9_.-]{1,31})=(?:"([^"]*)"|'([^']*)'|([^\s,;]+))/g;
+    let m;
+    while ((m = kvRe.exec(cleaned)) !== null) {
+        const key = m[1].toLowerCase();
+        const val = m[2] ?? m[3] ?? m[4] ?? '';
+        if (SENSITIVE_KEY_RE.test(key)) continue;
+        kv[key] = val;
+    }
+
+    let targetHost = null;
+    let targetPort = null;
+    const rawTarget = kv.target || kv.dst || kv.dest || kv.addr || null;
+    if (rawTarget) {
+        const parsedTarget = parseHostPortToken(rawTarget);
+        targetHost = parsedTarget.host;
+        targetPort = parsedTarget.port;
+    }
+    if (!targetHost && kv.host) {
+        const parsedHost = parseHostPortToken(kv.host);
+        targetHost = parsedHost.host;
+        if (!targetPort && parsedHost.port) targetPort = parsedHost.port;
+    }
+    if (!targetPort && kv.port) {
+        const p = Number.parseInt(kv.port, 10);
+        if (Number.isInteger(p) && p > 0 && p <= 65535) targetPort = p;
+    }
+
+    let repCode = null;
+    if (kv.rep !== undefined) {
+        const repParsed = Number.parseInt(kv.rep, 10);
+        if (Number.isInteger(repParsed) && repParsed >= 1 && repParsed <= 255) {
+            repCode = repParsed;
+        }
+    }
+
+    let elapsedMs = null;
+    if (kv.elapsed_ms !== undefined) {
+        const msParsed = Number(kv.elapsed_ms);
+        if (Number.isFinite(msParsed) && msParsed >= 0) {
+            elapsedMs = msParsed;
+        }
+    }
+
+    let errno = null;
+    if (kv.errno !== undefined) {
+        const errParsed = Number.parseInt(kv.errno, 10);
+        errno = Number.isInteger(errParsed) ? errParsed : sanitizeTelemetryText(kv.errno, 32);
+    }
+
+    const stage = kv.stage ? sanitizeTelemetryText(kv.stage, 48).toLowerCase() : null;
+    let reason = kv.reason ? sanitizeTelemetryText(kv.reason, 96).toLowerCase() : null;
+
+    if (!reason) {
+        if (repCode !== null) {
+            reason = 'upstream_socks_rejected';
+        } else if (/\btimeout|timed out\b/i.test(cleaned)) {
+            reason = 'timeout';
+        } else if (/\breset|econnreset\b/i.test(cleaned)) {
+            reason = 'reset';
+        } else if (/\brefused|econnrefused\b/i.test(cleaned)) {
+            reason = 'connection_refused';
+        } else if (/\bdns\b.*\bfail|servfail|enotfound\b/i.test(cleaned)) {
+            reason = 'dns_resolve_failed';
+        } else if (/\btls|ssl|cert\b/i.test(cleaned)) {
+            reason = 'tls_error';
+        } else if (hasSk5Fail) {
+            reason = 'sk5_upstream_fail';
+        } else {
+            reason = level === 'error' ? 'netd_error' : 'netd_warning';
+        }
+    }
+
+    return {
+        kind: hasSk5Fail ? 'sk5_upstream_fail' : (level === 'error' ? 'netd_err' : 'netd_warn'),
+        level,
+        component,
+        stage,
+        reason,
+        targetHost,
+        targetPort,
+        repCode,
+        elapsedMs,
+        errno,
+        message: sanitizeTelemetryText(cleaned, 300)
+    };
+}
+
+/**
+ * Strictly read-only DOM diagnostic function executed ONLY on explicit on-demand
+ * user HUD click / RPC via page.evaluate(). Performs zero DOM/global mutations
+ * and never reads cookies or text/password/email input values.
+ */
+function readOnlyDomDiagnosticProbe() {
+    try {
+        const vw = Number(window.innerWidth) || 0;
+        const vh = Number(window.innerHeight) || 0;
+        const dpr = Number(window.devicePixelRatio) || 1;
+
+        const cleanUrlOriginPath = (raw) => {
+            try {
+                if (!raw) return '';
+                const u = new URL(String(raw), window.location ? window.location.href : 'http://localhost');
+                if (u.protocol === 'http:' || u.protocol === 'https:') {
+                    return `${u.origin}${u.pathname || '/'}`.slice(0, 240);
+                }
+                return `${u.protocol}//[non-http]`;
+            } catch {
+                return '';
+            }
+        };
+
+        const getShortClass = (el) => {
+            if (!el) return '';
+            const raw = typeof el.className === 'string'
+                ? el.className
+                : (el.className && typeof el.className.baseVal === 'string' ? el.className.baseVal : '');
+            return raw.trim().replace(/\s+/g, ' ').slice(0, 120);
+        };
+
+        const safeButtonLabel = (el) => {
+            if (!el) return 'button';
+            const tag = String(el.tagName || '').toLowerCase();
+            // Never read input.value (not even for submit/button inputs)
+            if (tag === 'input') {
+                const inputType = String((el.getAttribute ? el.getAttribute('type') : '') || '').toLowerCase();
+                if (inputType === 'submit') return 'input_submit';
+                if (inputType === 'reset') return 'input_reset';
+                return 'input_button';
+            }
+            // Never read text from editable controls or buttons wrapping editable controls
+            const ceAttr = el.getAttribute ? el.getAttribute('contenteditable') : null;
+            const isEditable = Boolean(
+                el.isContentEditable
+                || ceAttr === ''
+                || String(ceAttr || '').toLowerCase() === 'true'
+                || String(ceAttr || '').toLowerCase() === 'plaintext-only'
+                || tag === 'textarea'
+                || tag === 'select'
+                || (typeof el.querySelector === 'function' && el.querySelector('input, textarea, select, [contenteditable]'))
+            );
+            if (isEditable) return 'editable_control';
+
+            const fallback = tag === 'a' ? 'link_button' : (tag === 'button' ? 'button' : 'role_button');
+            const aria = el.getAttribute ? (el.getAttribute('aria-label') || el.getAttribute('title') || '') : '';
+            const candidate = (aria.trim() || String(el.innerText || el.textContent || '').trim()).replace(/\s+/g, ' ').slice(0, 80);
+            if (!candidate) return fallback;
+            // Strictly classify into fixed UI action allowlist; never return arbitrary page text
+            if (/(?:continue|sign\s*in|log\s*in)\s+with\s+google\b/i.test(candidate)) return 'continue_with_google';
+            if (/(?:continue|sign\s*in|log\s*in)\s+with\s+email\b/i.test(candidate)) return 'continue_with_email';
+            if (/(?:continue|sign\s*in|log\s*in)\s+with\s+apple\b/i.test(candidate)) return 'continue_with_apple';
+            if (/^(?:continue|next|继续|下一步)$/i.test(candidate)) return 'continue';
+            if (/^(?:sign\s*in|log\s*in|login|登录)$/i.test(candidate)) return 'sign_in';
+            if (/^(?:sign\s*up|create\s+account|register|注册)$/i.test(candidate)) return 'sign_up';
+            if (/^(?:verify|verify\s+you\s+are\s+human|i\s+am\s+human|human\s+verification|验证|人机验证)$/i.test(candidate)) return 'verify';
+            if (/^(?:submit|send|confirm|ok|提交|发送|确定|确认)$/i.test(candidate)) return 'submit';
+            if (/^(?:cancel|close|dismiss|back|取消|关闭|返回)$/i.test(candidate)) return 'cancel';
+            if (/^(?:retry|try\s+again|resend|reload|重试|重新发送)$/i.test(candidate)) return 'retry';
+            if (/^(?:accept|agree|allow|同意|接受|允许)$/i.test(candidate)) return 'accept';
+            return fallback;
+        };
+
+        const roundRect = (rect) => ({
+            x: Math.round(rect.left),
+            y: Math.round(rect.top),
+            width: Math.round(rect.width),
+            height: Math.round(rect.height)
+        });
+
+        const activeEl = document.activeElement;
+        const activeElement = activeEl ? {
+            tag: String(activeEl.tagName || '').toLowerCase(),
+            id: activeEl.id ? String(activeEl.id).slice(0, 80) : null,
+            role: activeEl.getAttribute ? (activeEl.getAttribute('role') || null) : null,
+            type: activeEl.getAttribute ? (activeEl.getAttribute('type') || null) : null,
+            disabled: Boolean(activeEl.disabled),
+            ariaDisabled: activeEl.getAttribute ? activeEl.getAttribute('aria-disabled') === 'true' : false
+        } : null;
+
+        // 1. Iframes (max 15)
+        const iframes = [];
+        const iframeNodes = document.querySelectorAll ? document.querySelectorAll('iframe') : [];
+        let hasCfIframe = false;
+        let hasGsiIframe = false;
+        for (let i = 0; i < iframeNodes.length; i += 1) {
+            const frame = iframeNodes[i];
+            const rawSrc = frame.getAttribute ? (frame.getAttribute('src') || '') : (frame.src || '');
+            const cleanSrc = cleanUrlOriginPath(rawSrc);
+            const lowerSrc = String(rawSrc || '').toLowerCase();
+            const isCloudflareChallenge = lowerSrc.includes('challenges.cloudflare.com');
+            const isGoogleGsi = lowerSrc.includes('accounts.google.com/gsi');
+            if (isCloudflareChallenge) hasCfIframe = true;
+            if (isGoogleGsi) hasGsiIframe = true;
+            if (iframes.length < 15) {
+                const rect = typeof frame.getBoundingClientRect === 'function'
+                    ? frame.getBoundingClientRect()
+                    : { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0 };
+                const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(frame) : null;
+                const visible = Boolean(
+                    rect.width > 0
+                    && rect.height > 0
+                    && (!cs || (cs.display !== 'none' && cs.visibility !== 'hidden' && Number.parseFloat(cs.opacity || '1') > 0))
+                );
+                iframes.push({
+                    src: cleanSrc,
+                    width: Math.round(rect.width),
+                    height: Math.round(rect.height),
+                    visible,
+                    isCloudflareChallenge,
+                    isGoogleGsi
+                });
+            }
+        }
+
+        // 2. Challenge & Google One Tap signals
+        const matchedSelectors = [];
+        const checkSelector = (sel) => {
+            try {
+                if (document.querySelector && document.querySelector(sel)) {
+                    matchedSelectors.push(sel);
+                    return true;
+                }
+            } catch {
+                // ignore selector errors
+            }
+            return false;
+        };
+        const cfRunning = checkSelector('#challenge-running');
+        const cfStage = checkSelector('#challenge-stage');
+        const cfTurnstile = checkSelector('.cf-turnstile');
+        const cfTurnstileInput = checkSelector('input[name="cf-turnstile-response"]');
+        if (hasCfIframe) matchedSelectors.push('iframe[src*="challenges.cloudflare.com"]');
+
+        const gsiPicker = checkSelector('#credential_picker_container');
+        if (hasGsiIframe) matchedSelectors.push('iframe[src*="accounts.google.com/gsi"]');
+
+        const challengeSignals = {
+            hasCloudflareChallenge: Boolean(cfRunning || cfStage || cfTurnstile || cfTurnstileInput || hasCfIframe),
+            hasTurnstile: Boolean(cfTurnstile || cfTurnstileInput || hasCfIframe),
+            hasGoogleOneTap: Boolean(gsiPicker || hasGsiIframe),
+            matchedSelectors: matchedSelectors.slice(0, 12)
+        };
+
+        // 3. Interactive buttons in viewport (max 25) + elementsFromPoint occlusion check
+        const interactiveButtons = [];
+        const btnNodes = document.querySelectorAll
+            ? document.querySelectorAll('button, [role="button"], input[type="submit"], a[role="button"]')
+            : [];
+        for (let i = 0; i < btnNodes.length && interactiveButtons.length < 25; i += 1) {
+            const el = btnNodes[i];
+            if (!el || typeof el.getBoundingClientRect !== 'function') continue;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            if (vw > 0 && vh > 0) {
+                if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
+            }
+            const cs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(el) : null;
+            if (cs && (cs.display === 'none' || cs.visibility === 'hidden')) continue;
+
+            const rawCx = rect.left + rect.width / 2;
+            const rawCy = rect.top + rect.height / 2;
+            const cx = vw > 0 ? Math.max(0, Math.min(vw - 1, rawCx)) : rawCx;
+            const cy = vh > 0 ? Math.max(0, Math.min(vh - 1, rawCy)) : rawCy;
+
+            let topHit = null;
+            let occluded = false;
+            let topHitTag = null;
+            let topHitId = null;
+            let topHitClass = null;
+            let topHitIsIframe = false;
+            let topHitPointerEvents = null;
+
+            if (typeof document.elementsFromPoint === 'function') {
+                const hits = document.elementsFromPoint(cx, cy);
+                topHit = hits && hits.length > 0 ? hits[0] : null;
+                if (topHit) {
+                    const isSelfOrDescendant = topHit === el || (typeof el.contains === 'function' && el.contains(topHit));
+                    occluded = !isSelfOrDescendant;
+                    topHitTag = String(topHit.tagName || '').toLowerCase() || null;
+                    topHitId = topHit.id ? String(topHit.id).slice(0, 80) : null;
+                    topHitClass = getShortClass(topHit) || null;
+                    topHitIsIframe = topHitTag === 'iframe';
+                    const topCs = typeof window.getComputedStyle === 'function' ? window.getComputedStyle(topHit) : null;
+                    topHitPointerEvents = topCs ? (topCs.pointerEvents || null) : null;
+                }
+            }
+
+            const disabled = Boolean(el.disabled || (el.hasAttribute && el.hasAttribute('disabled')));
+            const ariaDisabled = Boolean(el.getAttribute && el.getAttribute('aria-disabled') === 'true');
+
+            interactiveButtons.push({
+                label: safeButtonLabel(el),
+                tag: String(el.tagName || '').toLowerCase(),
+                disabled,
+                ariaDisabled,
+                pointerEvents: cs ? (cs.pointerEvents || null) : null,
+                opacity: cs ? (cs.opacity || null) : null,
+                rect: roundRect(rect),
+                occluded,
+                topHitTag,
+                topHitId,
+                topHitClass,
+                topHitIsIframe,
+                topHitPointerEvents
+            });
+        }
+
+        // 4. Fixed / sticky high z-index overlays overlapping viewport (max 10)
+        const fixedCandidates = [];
+        const allNodes = document.querySelectorAll ? document.querySelectorAll('body *') : [];
+        const scanCap = Math.min(allNodes.length, 1500);
+        const vpArea = Math.max(1, vw * vh);
+        for (let i = 0; i < scanCap; i += 1) {
+            const el = allNodes[i];
+            if (!el || typeof window.getComputedStyle !== 'function' || typeof el.getBoundingClientRect !== 'function') continue;
+            const cs = window.getComputedStyle(el);
+            if (!cs) continue;
+            if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+            if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+            const zRaw = Number.parseInt(cs.zIndex, 10);
+            const zIndex = Number.isFinite(zRaw) ? zRaw : 0;
+            const rect = el.getBoundingClientRect();
+            if (rect.width <= 0 || rect.height <= 0) continue;
+            if (vw > 0 && vh > 0) {
+                if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
+            }
+            const overlapW = vw > 0 ? Math.max(0, Math.min(vw, rect.right) - Math.max(0, rect.left)) : rect.width;
+            const overlapH = vh > 0 ? Math.max(0, Math.min(vh, rect.bottom) - Math.max(0, rect.top)) : rect.height;
+            const coversViewportRatio = Number(((overlapW * overlapH) / vpArea).toFixed(3));
+            if (zIndex < 10 && coversViewportRatio < 0.25) continue;
+
+            const tag = String(el.tagName || '').toLowerCase();
+            fixedCandidates.push({
+                tag,
+                id: el.id ? String(el.id).slice(0, 80) : null,
+                className: getShortClass(el) || null,
+                position: cs.position,
+                zIndex,
+                pointerEvents: cs.pointerEvents || null,
+                opacity: cs.opacity || null,
+                rect: roundRect(rect),
+                isIframe: tag === 'iframe',
+                coversViewportRatio
+            });
+        }
+        fixedCandidates.sort((a, b) => (b.zIndex - a.zIndex) || (b.coversViewportRatio - a.coversViewportRatio));
+        const fixedOverlays = fixedCandidates.slice(0, 10);
+
+        return {
+            url: cleanUrlOriginPath(window.location ? window.location.href : ''),
+            title: String(document.title || '').slice(0, 200),
+            readyState: String(document.readyState || ''),
+            visibilityState: String(document.visibilityState || ''),
+            hasFocus: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
+            viewport: {
+                innerWidth: vw,
+                innerHeight: vh,
+                devicePixelRatio: dpr
+            },
+            activeElement,
+            iframes,
+            challengeSignals,
+            interactiveButtons,
+            fixedOverlays
+        };
+    } catch (err) {
+        return {
+            _evalError: String(err && err.message ? err.message : err).slice(0, 200)
+        };
+    }
+}
+
+function readOnlyPageFocusProbe() {
+    try {
+        return {
+            visibilityState: String(document.visibilityState || ''),
+            hasFocus: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false
+        };
+    } catch {
+        return { visibilityState: '', hasFocus: false };
+    }
+}
+
+function withTimeout(promise, timeoutMs, timeoutCode = 'diagnostic_timeout') {
+    let timer = null;
+    const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+            const err = new Error(`Timed out after ${timeoutMs}ms`);
+            err.code = timeoutCode;
+            reject(err);
+        }, timeoutMs);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+        if (timer) {
+            clearTimeout(timer);
+            timer = null;
+        }
+    });
+}
+
+function sanitizeDomDiagnosticResult(rawDom, fallbackUrl) {
+    const urlInfo = sanitizeTelemetryUrl(rawDom?.url || fallbackUrl || '');
+    const iframes = Array.isArray(rawDom?.iframes)
+        ? rawDom.iframes.slice(0, 15).map((item) => {
+            const frameUrl = sanitizeTelemetryUrl(item?.src || '');
+            return {
+                src: frameUrl.sanitized,
+                host: frameUrl.host,
+                width: Number.isFinite(Number(item?.width)) ? Math.round(Number(item.width)) : 0,
+                height: Number.isFinite(Number(item?.height)) ? Math.round(Number(item.height)) : 0,
+                visible: Boolean(item?.visible),
+                isCloudflareChallenge: Boolean(item?.isCloudflareChallenge),
+                isGoogleGsi: Boolean(item?.isGoogleGsi)
+            };
+        })
+        : [];
+
+    const interactiveButtons = Array.isArray(rawDom?.interactiveButtons)
+        ? rawDom.interactiveButtons.slice(0, 25).map((btn) => {
+            const cleanTag = sanitizeTelemetryText(btn?.tag || '', 24).toLowerCase();
+            return {
+                label: normalizeAllowedButtonLabel(btn?.label, cleanTag),
+                tag: cleanTag,
+                disabled: Boolean(btn?.disabled),
+                ariaDisabled: Boolean(btn?.ariaDisabled),
+                pointerEvents: btn?.pointerEvents ? sanitizeTelemetryText(btn.pointerEvents, 24) : null,
+                opacity: btn?.opacity !== undefined && btn?.opacity !== null ? sanitizeTelemetryText(String(btn.opacity), 16) : null,
+                rect: btn?.rect && typeof btn.rect === 'object' ? {
+                    x: Number.isFinite(Number(btn.rect.x)) ? Math.round(Number(btn.rect.x)) : 0,
+                    y: Number.isFinite(Number(btn.rect.y)) ? Math.round(Number(btn.rect.y)) : 0,
+                    width: Number.isFinite(Number(btn.rect.width)) ? Math.round(Number(btn.rect.width)) : 0,
+                    height: Number.isFinite(Number(btn.rect.height)) ? Math.round(Number(btn.rect.height)) : 0
+                } : null,
+                occluded: Boolean(btn?.occluded),
+                topHitTag: btn?.topHitTag ? sanitizeTelemetryText(btn.topHitTag, 24).toLowerCase() : null,
+                topHitId: btn?.topHitId ? sanitizeTelemetryText(btn.topHitId, 80) : null,
+                topHitClass: btn?.topHitClass ? sanitizeTelemetryText(btn.topHitClass, 120) : null,
+                topHitIsIframe: Boolean(btn?.topHitIsIframe),
+                topHitPointerEvents: btn?.topHitPointerEvents ? sanitizeTelemetryText(btn.topHitPointerEvents, 24) : null
+            };
+        })
+        : [];
+
+    const fixedOverlays = Array.isArray(rawDom?.fixedOverlays)
+        ? rawDom.fixedOverlays.slice(0, 10).map((ov) => ({
+            tag: sanitizeTelemetryText(ov?.tag || '', 24).toLowerCase(),
+            id: ov?.id ? sanitizeTelemetryText(ov.id, 80) : null,
+            className: ov?.className ? sanitizeTelemetryText(ov.className, 120) : null,
+            position: ov?.position ? sanitizeTelemetryText(ov.position, 16) : null,
+            zIndex: Number.isFinite(Number(ov?.zIndex)) ? Math.trunc(Number(ov.zIndex)) : 0,
+            pointerEvents: ov?.pointerEvents ? sanitizeTelemetryText(ov.pointerEvents, 24) : null,
+            opacity: ov?.opacity !== undefined && ov?.opacity !== null ? sanitizeTelemetryText(String(ov.opacity), 16) : null,
+            rect: ov?.rect && typeof ov.rect === 'object' ? {
+                x: Number.isFinite(Number(ov.rect.x)) ? Math.round(Number(ov.rect.x)) : 0,
+                y: Number.isFinite(Number(ov.rect.y)) ? Math.round(Number(ov.rect.y)) : 0,
+                width: Number.isFinite(Number(ov.rect.width)) ? Math.round(Number(ov.rect.width)) : 0,
+                height: Number.isFinite(Number(ov.rect.height)) ? Math.round(Number(ov.rect.height)) : 0
+            } : null,
+            isIframe: Boolean(ov?.isIframe),
+            coversViewportRatio: Number.isFinite(Number(ov?.coversViewportRatio)) ? Number(ov.coversViewportRatio) : 0
+        }))
+        : [];
+
+    const rawSignals = rawDom?.challengeSignals || {};
+    const challengeSignals = {
+        hasCloudflareChallenge: Boolean(rawSignals.hasCloudflareChallenge || iframes.some((f) => f.isCloudflareChallenge)),
+        hasTurnstile: Boolean(rawSignals.hasTurnstile || iframes.some((f) => f.isCloudflareChallenge)),
+        hasGoogleOneTap: Boolean(rawSignals.hasGoogleOneTap || iframes.some((f) => f.isGoogleGsi)),
+        matchedSelectors: Array.isArray(rawSignals.matchedSelectors)
+            ? rawSignals.matchedSelectors.slice(0, 12).map((s) => sanitizeTelemetryText(s, 80))
+            : []
+    };
+
+    const rawActive = rawDom?.activeElement && typeof rawDom.activeElement === 'object' ? rawDom.activeElement : null;
+    const activeElement = rawActive ? {
+        tag: sanitizeTelemetryText(rawActive.tag || '', 24).toLowerCase(),
+        id: rawActive.id ? sanitizeTelemetryText(rawActive.id, 80) : null,
+        role: rawActive.role ? sanitizeTelemetryText(rawActive.role, 32) : null,
+        type: rawActive.type ? sanitizeTelemetryText(rawActive.type, 32) : null,
+        disabled: Boolean(rawActive.disabled),
+        ariaDisabled: Boolean(rawActive.ariaDisabled)
+    } : null;
+
+    const rawVp = rawDom?.viewport && typeof rawDom.viewport === 'object' ? rawDom.viewport : {};
+    const viewport = {
+        innerWidth: Number.isFinite(Number(rawVp.innerWidth)) ? Math.round(Number(rawVp.innerWidth)) : 0,
+        innerHeight: Number.isFinite(Number(rawVp.innerHeight)) ? Math.round(Number(rawVp.innerHeight)) : 0,
+        devicePixelRatio: Number.isFinite(Number(rawVp.devicePixelRatio)) ? Number(rawVp.devicePixelRatio) : 1
+    };
+
+    return {
+        page: {
+            url: urlInfo.sanitized,
+            origin: urlInfo.origin,
+            host: urlInfo.host,
+            pathname: urlInfo.pathname,
+            title: sanitizeTelemetryText(rawDom?.title || '', 160),
+            readyState: sanitizeTelemetryText(rawDom?.readyState || '', 24),
+            visibilityState: sanitizeTelemetryText(rawDom?.visibilityState || '', 24),
+            hasFocus: Boolean(rawDom?.hasFocus),
+            viewport,
+            activeElement,
+            ...(rawDom?._evalError ? { evalError: sanitizeTelemetryText(rawDom._evalError, 200) } : {})
+        },
+        iframes,
+        challengeSignals,
+        interactiveButtons,
+        fixedOverlays
+    };
+}
+
+function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTES) {
+    const measure = (obj) => Buffer.byteLength(JSON.stringify(obj), 'utf8');
+    let bytes = measure(snapshot);
+    if (bytes <= maxBytes) {
+        snapshot.truncated = false;
+        snapshot.payloadBytes = bytes;
+        return snapshot;
+    }
+
+    snapshot.truncated = true;
+
+    const trimSteps = [
+        () => {
+            if (Array.isArray(snapshot.recentNetdLines) && snapshot.recentNetdLines.length > 15) {
+                snapshot.recentNetdLines = snapshot.recentNetdLines.slice(-15).map((l) => sanitizeTelemetryText(l, 180));
+            }
+        },
+        () => {
+            if (Array.isArray(snapshot.recentNetAnomalies) && snapshot.recentNetAnomalies.length > 15) {
+                snapshot.recentNetAnomalies = snapshot.recentNetAnomalies.slice(-15);
+            }
+            if (Array.isArray(snapshot.recentBrowserNetErrors) && snapshot.recentBrowserNetErrors.length > 15) {
+                snapshot.recentBrowserNetErrors = snapshot.recentBrowserNetErrors.slice(-15);
+            }
+            if (Array.isArray(snapshot.recentPageErrors) && snapshot.recentPageErrors.length > 15) {
+                snapshot.recentPageErrors = snapshot.recentPageErrors.slice(-15);
+            }
+        },
+        () => {
+            if (Array.isArray(snapshot.interactiveButtons) && snapshot.interactiveButtons.length > 12) {
+                const priority = snapshot.interactiveButtons.filter((b) => b.occluded || b.disabled || b.ariaDisabled);
+                const rest = snapshot.interactiveButtons.filter((b) => !b.occluded && !b.disabled && !b.ariaDisabled);
+                snapshot.interactiveButtons = [...priority, ...rest].slice(0, 12);
+            }
+            if (Array.isArray(snapshot.fixedOverlays) && snapshot.fixedOverlays.length > 5) {
+                snapshot.fixedOverlays = snapshot.fixedOverlays.slice(0, 5);
+            }
+            if (Array.isArray(snapshot.iframes) && snapshot.iframes.length > 8) {
+                snapshot.iframes = snapshot.iframes.slice(0, 8);
+            }
+        },
+        () => {
+            if (snapshot.selfAudit && typeof snapshot.selfAudit === 'object') {
+                snapshot.selfAudit = {
+                    status: snapshot.selfAudit.status ?? null,
+                    fingerprintEffective: snapshot.selfAudit.fingerprintEffective ?? null,
+                    webrtcLeakDetected: snapshot.selfAudit.webrtcLeakDetected ?? null,
+                    truncated: true
+                };
+            }
+            if (snapshot.vpnEffective && typeof snapshot.vpnEffective === 'object') {
+                snapshot.vpnEffective = {
+                    vpnEffective: snapshot.vpnEffective.vpnEffective ?? null,
+                    engine: snapshot.vpnEffective.engine ?? null,
+                    exitIpVerified: snapshot.vpnEffective.exitIpVerified ?? null,
+                    fallbackFromNetd: snapshot.vpnEffective.fallbackFromNetd ?? null,
+                    truncated: true
+                };
+            }
+            if (snapshot.extraContext) {
+                snapshot.extraContext = { truncated: true };
+            }
+        },
+        () => {
+            snapshot.recentNetdLines = Array.isArray(snapshot.recentNetdLines) ? snapshot.recentNetdLines.slice(-5) : [];
+            snapshot.recentNetAnomalies = Array.isArray(snapshot.recentNetAnomalies) ? snapshot.recentNetAnomalies.slice(-5) : [];
+            snapshot.recentBrowserNetErrors = Array.isArray(snapshot.recentBrowserNetErrors) ? snapshot.recentBrowserNetErrors.slice(-5) : [];
+            snapshot.recentPageErrors = Array.isArray(snapshot.recentPageErrors) ? snapshot.recentPageErrors.slice(-5) : [];
+            snapshot.interactiveButtons = Array.isArray(snapshot.interactiveButtons) ? snapshot.interactiveButtons.slice(0, 6) : [];
+            snapshot.fixedOverlays = Array.isArray(snapshot.fixedOverlays) ? snapshot.fixedOverlays.slice(0, 3) : [];
+        }
+    ];
+
+    for (const step of trimSteps) {
+        step();
+        bytes = measure(snapshot);
+        if (bytes <= maxBytes) break;
+    }
+
+    // Absolute hard guarantee even if caller stuffed giant strings in remaining fields
+    if (bytes > maxBytes) {
+        snapshot.recentNetdLines = [];
+        snapshot.recentNetAnomalies = [];
+        snapshot.recentBrowserNetErrors = [];
+        snapshot.recentPageErrors = [];
+        snapshot.fixedOverlays = [];
+        snapshot.iframes = [];
+        snapshot.interactiveButtons = [];
+        snapshot.selfAudit = null;
+        snapshot.vpnEffective = null;
+        snapshot.extraContext = null;
+        bytes = measure(snapshot);
+    }
+
+    snapshot.payloadBytes = measure(snapshot);
+    return snapshot;
+}
+
+/**
+ * Creates a per-profile telemetry observer combining:
+ * - Layer 1: Network/proxy anomaly classification + sliding-window burst dedup
+ * - Layer 2: Pure passive Playwright browser network/page-error listeners
+ * - Layer 3: On-demand strictly read-only active page diagnostic snapshots
+ */
+export function createProfileTelemetryObserver({
+    profileId = '',
+    profileName = '',
+    proxySummary = null,
+    emitEvent = null,
+    maxRecent = DEFAULT_MAX_RECENT,
+    burstWindowMs = DEFAULT_BURST_WINDOW_MS,
+    maxEmitsPerWindow = DEFAULT_MAX_EMITS_PER_WINDOW,
+    nowFn = Date.now
+} = {}) {
+    const cleanProfileId = sanitizeTelemetryText(profileId || '', 96);
+    const cleanProfileName = sanitizeTelemetryText(profileName || '', 120);
+    const cap = Number.isInteger(maxRecent) && maxRecent > 0 ? Math.min(200, Math.max(5, maxRecent)) : DEFAULT_MAX_RECENT;
+    const windowMs = Number.isFinite(Number(burstWindowMs)) && Number(burstWindowMs) >= 100
+        ? Number(burstWindowMs)
+        : DEFAULT_BURST_WINDOW_MS;
+    const profileEmitCap = Number.isInteger(maxEmitsPerWindow) && maxEmitsPerWindow > 0
+        ? Math.min(100, Math.max(1, maxEmitsPerWindow))
+        : DEFAULT_MAX_EMITS_PER_WINDOW;
+    const getNow = typeof nowFn === 'function' ? nowFn : Date.now;
+    let currentProxySummary = sanitizeProxySummary(proxySummary);
+
+    // Bounded in-memory ring buffers
+    const recentNetAnomalies = [];
+    const recentBrowserNetErrors = [];
+    const recentPageErrors = [];
+
+    // Counters
+    const counts = {
+        netAnomalies: 0,
+        netAnomalyNoise: 0,
+        browserNetErrors: 0,
+        pageErrors: 0,
+        rateLimited: 0
+    };
+
+    // Sliding-window burst aggregation buckets (bounded) + per-profile global emission cap
+    const burstBuckets = new Map();
+    const emittedTimestamps = [];
+    let pendingProfileRateSuppressed = 0;
+
+    // WeakSet ensures each Playwright page gets passive listeners at most once
+    const attachedPages = new WeakSet();
+    const attachedContexts = new WeakSet();
+    const detachCallbacks = new Set();
+    let detached = false;
+
+    function pushBounded(ring, item) {
+        ring.push(item);
+        if (ring.length > cap) {
+            ring.splice(0, ring.length - cap);
+        }
+    }
+
+    function safeEmit(eventPayload) {
+        if (typeof emitEvent !== 'function') return;
+        try {
+            emitEvent(eventPayload);
+        } catch {
+            // Telemetry emission must never disrupt browser or proxy execution
+        }
+    }
+
+    function pruneBurstBuckets(now) {
+        if (burstBuckets.size < MAX_BURST_BUCKETS) return;
+        for (const [k, b] of burstBuckets) {
+            if (now - b.lastSeenAt >= windowMs * 2) {
+                burstBuckets.delete(k);
+            }
+        }
+        while (burstBuckets.size >= MAX_BURST_BUCKETS) {
+            const oldestKey = burstBuckets.keys().next().value;
+            if (oldestKey === undefined) break;
+            burstBuckets.delete(oldestKey);
+        }
+    }
+
+    function checkBurstWindow(key, now) {
+        pruneBurstBuckets(now);
+        const existing = burstBuckets.get(key);
+        if (!existing || now - existing.firstSeenAt >= windowMs) {
+            const previousWindowSuppressed = existing ? Math.max(0, existing.count - 1) : 0;
+            burstBuckets.set(key, {
+                firstSeenAt: now,
+                lastSeenAt: now,
+                count: 1
+            });
+            return { shouldEmit: true, burstCount: 1, previousWindowSuppressed };
+        }
+        existing.count += 1;
+        existing.lastSeenAt = now;
+        return { shouldEmit: false, burstCount: existing.count, previousWindowSuppressed: 0 };
+    }
+
+    function consumeProfileEmitBudget(now) {
+        const cutoff = now - windowMs;
+        while (emittedTimestamps.length > 0 && emittedTimestamps[0] <= cutoff) {
+            emittedTimestamps.shift();
+        }
+        if (emittedTimestamps.length >= profileEmitCap) {
+            counts.rateLimited += 1;
+            pendingProfileRateSuppressed += 1;
+            return { allowed: false, profileRateSuppressed: 0 };
+        }
+        emittedTimestamps.push(now);
+        const suppressed = pendingProfileRateSuppressed;
+        pendingProfileRateSuppressed = 0;
+        return { allowed: true, profileRateSuppressed: suppressed };
+    }
+
+    function recordNetAnomaly(raw = {}) {
+        try {
+            const now = getNow();
+            const inferredProxyKind = raw?.proxyKind
+                || (currentProxySummary?.ipv4Only ? 'ipv4' : currentProxySummary?.kind)
+                || 'ipv4';
+            const classified = classifyNetAnomaly({
+                targetHost: raw?.targetHost ?? raw?.host ?? null,
+                targetPort: raw?.targetPort ?? raw?.port ?? null,
+                reason: raw?.reason ?? null,
+                repCode: raw?.repCode ?? raw?.rep ?? null,
+                stage: raw?.stage ?? null,
+                proxyKind: inferredProxyKind
+            });
+
+            const entry = {
+                ts: new Date(now).toISOString(),
+                source: sanitizeTelemetryText(raw?.source || 'netd', 40) || 'netd',
+                profileId: cleanProfileId,
+                profileName: cleanProfileName,
+                component: raw?.component ? sanitizeTelemetryText(raw.component, 32) : null,
+                targetHost: classified.targetHost,
+                targetPort: classified.targetPort,
+                stage: classified.stage,
+                reason: classified.reason,
+                repCode: classified.repCode,
+                repName: classified.repName,
+                elapsedMs: Number.isFinite(Number(raw?.elapsedMs)) ? Number(raw.elapsedMs) : null,
+                errno: raw?.errno ?? null,
+                expectedIpv6Probe: classified.expectedIpv6Probe,
+                isCriticalDomain: classified.isCriticalDomain,
+                severity: classified.severity,
+                classification: classified.classification,
+                message: raw?.message
+                    ? sanitizeTelemetryText(raw.message, 280)
+                    : (raw?.error ? sanitizeTelemetryText(raw.error, 280) : null)
+            };
+
+            pushBounded(recentNetAnomalies, entry);
+
+            if (classified.expectedIpv6Probe || classified.severity === 'noise' || classified.suppressAlert) {
+                counts.netAnomalyNoise += 1;
+                return { emitted: false, suppressed: true, suppressReason: 'expected_ipv6_probe', entry };
+            }
+
+            counts.netAnomalies += 1;
+
+            const burstKey = `net|${classified.targetHost || ''}|${classified.reason || ''}|${classified.repCode ?? ''}`;
+            const burst = checkBurstWindow(burstKey, now);
+            if (!burst.shouldEmit) {
+                return { emitted: false, suppressed: true, suppressReason: 'burst_dedup', burstCount: burst.burstCount, entry };
+            }
+
+            const budget = consumeProfileEmitBudget(now);
+            if (!budget.allowed) {
+                return { emitted: false, suppressed: true, suppressReason: 'profile_rate_limit', burstCount: burst.burstCount, entry };
+            }
+
+            const targetDesc = classified.targetHost
+                ? `${classified.targetHost}${classified.targetPort ? `:${classified.targetPort}` : ''}`
+                : 'unknown';
+            const repSuffix = classified.repCode !== null ? ` rep=${classified.repCode}` : '';
+            const label = cleanProfileName || cleanProfileId || 'profile';
+
+            safeEmit({
+                level: classified.severity === 'error' ? 'error' : 'warn',
+                category: 'net-anomaly',
+                message: `[net-anomaly] ${label} ${classified.classification} target=${targetDesc}${repSuffix}`,
+                context: {
+                    profileId: cleanProfileId,
+                    profileName: cleanProfileName,
+                    proxy: currentProxySummary,
+                    ...entry,
+                    burstCount: burst.burstCount,
+                    burstWindowMs: windowMs,
+                    ...(burst.previousWindowSuppressed > 0 ? { previousWindowSuppressed: burst.previousWindowSuppressed } : {}),
+                    ...(budget.profileRateSuppressed > 0 ? { profileRateSuppressed: budget.profileRateSuppressed } : {})
+                }
+            });
+
+            return {
+                emitted: true,
+                suppressed: false,
+                burstCount: burst.burstCount,
+                previousWindowSuppressed: burst.previousWindowSuppressed,
+                entry
+            };
+        } catch {
+            return { emitted: false, suppressed: true, suppressReason: 'internal_error', entry: null };
+        }
+    }
+
+    function recordBrowserEvent(kind, {
+        level = 'warn',
+        urlInfo,
+        method = null,
+        resourceType = null,
+        status = null,
+        statusText = null,
+        failureText = null,
+        errorName = null,
+        errorCategory = null,
+        stackFrameCount = null,
+        message = '',
+        ring = 'net',
+        suppressEmit = false,
+        dedupExtra = ''
+    }) {
+        const now = getNow();
+        const entry = {
+            ts: new Date(now).toISOString(),
+            kind,
+            url: urlInfo.sanitized,
+            origin: urlInfo.origin,
+            host: urlInfo.host,
+            pathname: urlInfo.pathname,
+            ...(method ? { method } : {}),
+            ...(resourceType ? { resourceType } : {}),
+            ...(status !== null ? { status } : {}),
+            ...(statusText ? { statusText } : {}),
+            ...(failureText ? { failureText } : {}),
+            ...(errorName ? { errorName } : {}),
+            ...(errorCategory ? { errorCategory } : {}),
+            ...(Number.isInteger(stackFrameCount) ? { stackFrameCount } : {}),
+            ...(message ? { message } : {})
+        };
+
+        if (ring === 'page') {
+            pushBounded(recentPageErrors, entry);
+            counts.pageErrors += 1;
+        } else {
+            pushBounded(recentBrowserNetErrors, entry);
+            counts.browserNetErrors += 1;
+        }
+
+        if (suppressEmit) {
+            return;
+        }
+
+        const burstKey = `bw|${kind}|${urlInfo.host || ''}|${urlInfo.pathname || ''}|${dedupExtra}`;
+        const burst = checkBurstWindow(burstKey, now);
+        if (!burst.shouldEmit) return;
+
+        const budget = consumeProfileEmitBudget(now);
+        if (!budget.allowed) return;
+
+        const label = cleanProfileName || cleanProfileId || 'profile';
+        const summaryPart = status !== null
+            ? `HTTP ${status} ${urlInfo.sanitized}`
+            : (failureText ? `${failureText} ${urlInfo.sanitized}` : `${message || kind} ${urlInfo.sanitized}`);
+
+        safeEmit({
+            level,
+            category: 'browser-net-error',
+            message: `[browser-net-error] ${label} ${kind}: ${sanitizeTelemetryText(summaryPart, 260)}`,
+            context: {
+                profileId: cleanProfileId,
+                profileName: cleanProfileName,
+                proxy: currentProxySummary,
+                ...entry,
+                burstCount: burst.burstCount,
+                burstWindowMs: windowMs,
+                ...(burst.previousWindowSuppressed > 0 ? { previousWindowSuppressed: burst.previousWindowSuppressed } : {}),
+                ...(budget.profileRateSuppressed > 0 ? { profileRateSuppressed: budget.profileRateSuppressed } : {})
+            }
+        });
+    }
+
+    function attachSinglePage(page) {
+        if (detached || !page || typeof page.on !== 'function') return;
+        if (attachedPages.has(page)) return;
+        attachedPages.add(page);
+
+        const safePageUrlInfo = () => {
+            try {
+                const raw = typeof page.url === 'function' ? page.url() : '';
+                if (isInternalTelemetryUrl(raw)) return null;
+                return sanitizeTelemetryUrl(raw);
+            } catch {
+                return null;
+            }
+        };
+
+        const onRequestFailed = (request) => {
+            try {
+                if (detached || !request) return;
+                const rawUrl = typeof request.url === 'function' ? request.url() : '';
+                if (isInternalTelemetryUrl(rawUrl)) return;
+                const urlInfo = sanitizeTelemetryUrl(rawUrl);
+                const method = sanitizeTelemetryText(typeof request.method === 'function' ? request.method() : 'GET', 16).toUpperCase();
+                const resourceType = sanitizeTelemetryText(typeof request.resourceType === 'function' ? request.resourceType() : 'other', 32).toLowerCase();
+                const failureObj = typeof request.failure === 'function' ? request.failure() : null;
+                const failureText = normalizeBrowserNetFailureCode(failureObj?.errorText);
+
+                const isBenignAbort = resourceType !== 'document' && /NS_BINDING_ABORTED|ERR_ABORTED/i.test(failureText);
+                const critical = isCriticalHost(urlInfo.host);
+                const level = (critical || resourceType === 'document') ? 'error' : 'warn';
+
+                recordBrowserEvent('requestfailed', {
+                    level,
+                    urlInfo,
+                    method,
+                    resourceType,
+                    failureText,
+                    ring: 'net',
+                    suppressEmit: isBenignAbort,
+                    dedupExtra: failureText.slice(0, 64)
+                });
+            } catch {
+                // passive listener must never throw
+            }
+        };
+
+        const onResponse = (response) => {
+            try {
+                if (detached || !response) return;
+                const status = Number(typeof response.status === 'function' ? response.status() : 0);
+                if (!Number.isInteger(status) || status < 400) return;
+
+                const rawUrl = typeof response.url === 'function' ? response.url() : '';
+                if (isInternalTelemetryUrl(rawUrl)) return;
+                const urlInfo = sanitizeTelemetryUrl(rawUrl);
+
+                const req = typeof response.request === 'function' ? response.request() : null;
+                const method = sanitizeTelemetryText(req && typeof req.method === 'function' ? req.method() : 'GET', 16).toUpperCase();
+                const resourceType = sanitizeTelemetryText(req && typeof req.resourceType === 'function' ? req.resourceType() : 'other', 32).toLowerCase();
+                const statusText = HTTP_STATUS_LABELS[status] || 'HTTP Error';
+
+                const critical = isCriticalHost(urlInfo.host);
+                const isBenignAsset404 = status === 404 && !critical && ['image', 'font', 'media'].includes(resourceType);
+                const level = (status >= 500 || status === 407 || (critical && (status === 401 || status === 403 || status === 429)))
+                    ? 'error'
+                    : 'warn';
+
+                recordBrowserEvent('http_error', {
+                    level,
+                    urlInfo,
+                    method,
+                    resourceType,
+                    status,
+                    statusText,
+                    ring: 'net',
+                    suppressEmit: isBenignAsset404,
+                    dedupExtra: String(status)
+                });
+            } catch {
+                // passive listener must never throw
+            }
+        };
+
+        const onPageError = (err) => {
+            try {
+                if (detached) return;
+                const urlInfo = safePageUrlInfo();
+                if (!urlInfo) return;
+                const errorName = normalizeAllowedErrorName(err?.name || 'Error');
+                const errorCategory = classifyBrowserErrorCategory(
+                    err?.name,
+                    err?.message || String(err || ''),
+                    'runtime_error'
+                );
+                const stackFrameCount = typeof err?.stack === 'string'
+                    ? Math.max(0, err.stack.split('\n').length - 1)
+                    : 0;
+
+                // Fixed allowlisted category only — never persist or emit arbitrary error text/stack
+                recordBrowserEvent('pageerror', {
+                    level: 'error',
+                    urlInfo,
+                    errorName,
+                    errorCategory,
+                    stackFrameCount,
+                    message: `${errorName}:${errorCategory}`,
+                    ring: 'page',
+                    dedupExtra: `${errorName}|${errorCategory}`
+                });
+            } catch {
+                // passive listener must never throw
+            }
+        };
+
+        const onConsole = (msg) => {
+            try {
+                if (detached || !msg) return;
+                const type = typeof msg.type === 'function' ? String(msg.type()).toLowerCase() : '';
+                if (type !== 'error') return;
+                const urlInfo = safePageUrlInfo();
+                if (!urlInfo) return;
+                const rawText = typeof msg.text === 'function' ? String(msg.text() || '') : '';
+                if (!rawText.trim()) return;
+                const errorCategory = classifyBrowserErrorCategory('', rawText, 'console_error');
+
+                // Fixed allowlisted category only — never persist or emit arbitrary console text
+                recordBrowserEvent('console_error', {
+                    level: 'warn',
+                    urlInfo,
+                    errorCategory,
+                    message: `console_error:${errorCategory}`,
+                    ring: 'page',
+                    dedupExtra: errorCategory
+                });
+            } catch {
+                // passive listener must never throw
+            }
+        };
+
+        const onCrash = () => {
+            try {
+                if (detached) return;
+                const urlInfo = safePageUrlInfo() || { origin: '', host: '', pathname: '', sanitized: '' };
+                recordBrowserEvent('page_crash', {
+                    level: 'error',
+                    urlInfo,
+                    message: 'Browser page process crashed',
+                    ring: 'page',
+                    dedupExtra: 'crash'
+                });
+            } catch {
+                // passive listener must never throw
+            }
+        };
+
+        const detachPage = () => {
+            detachCallbacks.delete(detachPage);
+            const off = typeof page.off === 'function'
+                ? page.off.bind(page)
+                : (typeof page.removeListener === 'function' ? page.removeListener.bind(page) : null);
+            if (!off) return;
+            try { off('requestfailed', onRequestFailed); } catch {}
+            try { off('response', onResponse); } catch {}
+            try { off('pageerror', onPageError); } catch {}
+            try { off('console', onConsole); } catch {}
+            try { off('crash', onCrash); } catch {}
+            try { off('close', detachPage); } catch {}
+        };
+
+        page.on('requestfailed', onRequestFailed);
+        page.on('response', onResponse);
+        page.on('pageerror', onPageError);
+        page.on('console', onConsole);
+        page.on('crash', onCrash);
+        if (typeof page.once === 'function') {
+            page.once('close', detachPage);
+        } else {
+            page.on('close', detachPage);
+        }
+        detachCallbacks.add(detachPage);
+    }
+
+    /**
+     * Attaches PURE PASSIVE listeners to a Playwright BrowserContext and its pages.
+     * NEVER calls addInitScript(), NEVER registers content_scripts, NEVER mutates pages.
+     */
+    function attachPwContext(pwContext) {
+        if (detached || !pwContext || typeof pwContext.on !== 'function') return false;
+
+        if (!attachedContexts.has(pwContext)) {
+            attachedContexts.add(pwContext);
+
+            const onNewPage = (page) => {
+                try {
+                    attachSinglePage(page);
+                } catch {
+                    // ignore
+                }
+            };
+
+            const detachCtx = () => {
+                detachCallbacks.delete(detachCtx);
+                const off = typeof pwContext.off === 'function'
+                    ? pwContext.off.bind(pwContext)
+                    : (typeof pwContext.removeListener === 'function' ? pwContext.removeListener.bind(pwContext) : null);
+                if (!off) return;
+                try { off('page', onNewPage); } catch {}
+                try { off('close', detachCtx); } catch {}
+            };
+
+            pwContext.on('page', onNewPage);
+            if (typeof pwContext.once === 'function') {
+                pwContext.once('close', detachCtx);
+            }
+            detachCallbacks.add(detachCtx);
+        }
+
+        // Attach to all currently open pages (WeakSet prevents duplicates)
+        try {
+            const pages = typeof pwContext.pages === 'function' ? pwContext.pages() : [];
+            for (const page of pages) {
+                attachSinglePage(page);
+            }
+        } catch {
+            // ignore
+        }
+
+        return true;
+    }
+
+    async function pickActiveWebPage(pwContext, {
+        budgetMs = DEFAULT_PICK_PAGE_BUDGET_MS,
+        concurrency = MAX_FOCUS_PROBE_CONCURRENCY
+    } = {}) {
+        if (!pwContext || typeof pwContext.pages !== 'function') return null;
+        let pages = [];
+        try {
+            pages = pwContext.pages() || [];
+        } catch {
+            return null;
+        }
+        const candidates = pages.filter((p) => {
+            if (!p) return false;
+            try {
+                if (typeof p.isClosed === 'function' && p.isClosed()) return false;
+                const url = typeof p.url === 'function' ? p.url() : '';
+                return !isInternalTelemetryUrl(url);
+            } catch {
+                return false;
+            }
+        });
+        if (candidates.length === 0) return null;
+        if (candidates.length === 1) return candidates[0];
+
+        // Probe most-recently-opened tabs first with bounded concurrency and a strict total time budget
+        // so hung tabs can never exhaust the HUD RPC timeout.
+        const probeList = candidates.slice(-MAX_FOCUS_PROBE_TABS).reverse();
+        const totalBudgetMs = Number.isFinite(Number(budgetMs)) && Number(budgetMs) > 0
+            ? Math.min(3_000, Math.max(40, Number(budgetMs)))
+            : DEFAULT_PICK_PAGE_BUDGET_MS;
+        const batchSize = Number.isInteger(concurrency) && concurrency > 0
+            ? Math.min(8, concurrency)
+            : MAX_FOCUS_PROBE_CONCURRENCY;
+        const perProbeCapMs = Math.min(450, Math.max(30, Math.floor(totalBudgetMs / 2)));
+        const deadline = Date.now() + totalBudgetMs;
+
+        let bestVisibleFocused = null;
+        let bestVisible = null;
+
+        for (let i = 0; i < probeList.length; i += batchSize) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) break;
+            const batch = probeList.slice(i, i + batchSize);
+            const probeTimeout = Math.max(20, Math.min(perProbeCapMs, remaining));
+            const results = await Promise.all(
+                batch.map((page) => {
+                    if (typeof page.evaluate !== 'function') {
+                        return Promise.resolve({ page, state: null });
+                    }
+                    return withTimeout(page.evaluate(readOnlyPageFocusProbe), probeTimeout, 'focus_probe_timeout')
+                        .then((state) => ({ page, state }))
+                        .catch(() => ({ page, state: null }));
+                })
+            );
+            for (const { page, state } of results) {
+                if (state?.visibilityState === 'visible') {
+                    if (!bestVisible) bestVisible = page;
+                    if (state.hasFocus && !bestVisibleFocused) {
+                        bestVisibleFocused = page;
+                    }
+                }
+            }
+            if (bestVisibleFocused) break;
+        }
+        return bestVisibleFocused || bestVisible || candidates[candidates.length - 1];
+    }
+
+    /**
+     * ON-DEMAND strictly read-only diagnostic snapshot of the active web page,
+     * combined with bounded ring buffers and extraContext (< 64 KB).
+     */
+    async function captureActivePageDiagnostic(pwContext, extraContext = {}) {
+        const evalTimeoutMs = Number.isFinite(Number(extraContext?.timeoutMs)) && Number(extraContext.timeoutMs) > 0
+            ? Math.min(15_000, Math.max(50, Number(extraContext.timeoutMs)))
+            : DEFAULT_DIAGNOSTIC_TIMEOUT_MS;
+        const pickBudgetMs = Number.isFinite(Number(extraContext?.pickPageBudgetMs)) && Number(extraContext.pickPageBudgetMs) > 0
+            ? Number(extraContext.pickPageBudgetMs)
+            : Math.min(DEFAULT_PICK_PAGE_BUDGET_MS, Math.max(150, Math.floor(evalTimeoutMs * 0.4)));
+
+        const page = await pickActiveWebPage(pwContext, { budgetMs: pickBudgetMs });
+        if (!page) {
+            return {
+                ok: false,
+                code: 'no_web_page',
+                error: 'No active web page open',
+                snapshot: null,
+                summary: null
+            };
+        }
+
+        let rawDom;
+        try {
+            rawDom = await withTimeout(
+                page.evaluate(readOnlyDomDiagnosticProbe),
+                evalTimeoutMs,
+                'diagnostic_timeout'
+            );
+        } catch (err) {
+            if (err?.code === 'diagnostic_timeout') {
+                return {
+                    ok: false,
+                    code: 'diagnostic_timeout',
+                    error: `Page diagnostic timed out after ${evalTimeoutMs}ms`,
+                    snapshot: null,
+                    summary: null
+                };
+            }
+            return {
+                ok: false,
+                code: 'diagnostic_eval_failed',
+                error: sanitizeTelemetryText(err?.message || String(err || 'evaluate failed'), 200),
+                snapshot: null,
+                summary: null
+            };
+        }
+
+        const fallbackUrl = (() => {
+            try { return typeof page.url === 'function' ? page.url() : ''; } catch { return ''; }
+        })();
+        const dom = sanitizeDomDiagnosticResult(rawDom, fallbackUrl);
+
+        const occludedCount = dom.interactiveButtons.filter((b) => b.occluded).length;
+        const disabledCount = dom.interactiveButtons.filter((b) => b.disabled || b.ariaDisabled).length;
+        const hasChallenge = Boolean(dom.challengeSignals.hasCloudflareChallenge || dom.challengeSignals.hasTurnstile);
+        const hasGoogleOneTap = Boolean(dom.challengeSignals.hasGoogleOneTap);
+
+        const summary = {
+            occludedCount,
+            disabledCount,
+            hasChallenge,
+            hasGoogleOneTap,
+            netErrorCount: recentBrowserNetErrors.length,
+            pageErrorCount: recentPageErrors.length,
+            netAnomalyCount: recentNetAnomalies.filter((a) => !a.expectedIpv6Probe).length,
+            urlHost: dom.page.host || ''
+        };
+
+        const safeRecentNetdLines = Array.isArray(extraContext?.recentNetdLines)
+            ? extraContext.recentNetdLines.slice(-cap).map((l) => sanitizeTelemetryText(l, 260)).filter(Boolean)
+            : [];
+        const safeVpnEffective = extraContext?.vpnEffective
+            ? sanitizeStructuredValue(extraContext.vpnEffective)
+            : null;
+        const safeSelfAudit = extraContext?.selfAudit
+            ? sanitizeStructuredValue(extraContext.selfAudit)
+            : null;
+        const safeSource = sanitizeTelemetryText(extraContext?.source || 'hud', 40) || 'hud';
+
+        // Include any additional non-sensitive extraContext keys cleanly
+        const knownExtraKeys = new Set(['vpnEffective', 'selfAudit', 'recentNetdLines', 'source', 'timeoutMs', 'pickPageBudgetMs']);
+        const remainingExtra = {};
+        if (extraContext && typeof extraContext === 'object') {
+            for (const k of Object.keys(extraContext)) {
+                if (knownExtraKeys.has(k) || SENSITIVE_KEY_RE.test(k)) continue;
+                remainingExtra[k] = sanitizeStructuredValue(extraContext[k]);
+            }
+        }
+
+        const snapshot = {
+            capturedAt: new Date(getNow()).toISOString(),
+            source: safeSource,
+            profileId: cleanProfileId,
+            profileName: cleanProfileName,
+            proxy: currentProxySummary,
+            summary,
+            page: dom.page,
+            iframes: dom.iframes,
+            challengeSignals: dom.challengeSignals,
+            interactiveButtons: dom.interactiveButtons,
+            fixedOverlays: dom.fixedOverlays,
+            recentNetAnomalies: recentNetAnomalies.slice(),
+            recentBrowserNetErrors: recentBrowserNetErrors.slice(),
+            recentPageErrors: recentPageErrors.slice(),
+            recentNetdLines: safeRecentNetdLines,
+            vpnEffective: safeVpnEffective,
+            selfAudit: safeSelfAudit,
+            ...(Object.keys(remainingExtra).length > 0 ? { extraContext: remainingExtra } : {}),
+            truncated: false,
+            payloadBytes: 0
+        };
+
+        enforceSnapshotSizeCap(snapshot, MAX_DIAGNOSTIC_PAYLOAD_BYTES);
+
+        return {
+            ok: true,
+            snapshot,
+            summary
+        };
+    }
+
+    function detach() {
+        detached = true;
+        for (const fn of [...detachCallbacks]) {
+            try { fn(); } catch {}
+        }
+        detachCallbacks.clear();
+        burstBuckets.clear();
+        emittedTimestamps.length = 0;
+    }
+
+    function setProxySummary(nextProxySummary) {
+        currentProxySummary = sanitizeProxySummary(nextProxySummary);
+    }
+
+    function getAnomalyCounts() {
+        return {
+            netAnomalies: counts.netAnomalies,
+            netAnomalyNoise: counts.netAnomalyNoise,
+            browserNetErrors: counts.browserNetErrors,
+            pageErrors: counts.pageErrors,
+            rateLimited: counts.rateLimited,
+            total: counts.netAnomalies + counts.browserNetErrors + counts.pageErrors
+        };
+    }
+
+    function getRecentBuffers() {
+        return {
+            recentNetAnomalies: recentNetAnomalies.slice(),
+            recentBrowserNetErrors: recentBrowserNetErrors.slice(),
+            recentPageErrors: recentPageErrors.slice()
+        };
+    }
+
+    return {
+        recordNetAnomaly,
+        attachPwContext,
+        captureActivePageDiagnostic,
+        detach,
+        setProxySummary,
+        getAnomalyCounts,
+        getRecentBuffers
+    };
+}

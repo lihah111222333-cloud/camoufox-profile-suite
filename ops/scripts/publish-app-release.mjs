@@ -132,6 +132,7 @@ export function buildAppHotPatch(edition, version) {
     fs.copyFileSync(path.join(desktopDir, 'app-updater.mjs'), path.join(stage, 'desktop', 'app-updater.mjs'));
     fs.copyFileSync(path.join(desktopDir, 'telemetry.mjs'), path.join(stage, 'desktop', 'telemetry.mjs'));
     fs.copyFileSync(path.join(desktopDir, 'log-collector.mjs'), path.join(stage, 'desktop', 'log-collector.mjs'));
+    fs.copyFileSync(path.join(desktopDir, 'browser-telemetry.mjs'), path.join(stage, 'desktop', 'browser-telemetry.mjs'));
     fs.mkdirSync(path.join(stage, 'shared'), { recursive: true });
     fs.copyFileSync(
         path.join(REPO_ROOT, 'fingerprint', 'shared', 'zstd-duplex-dict.mjs'),
@@ -143,7 +144,7 @@ export function buildAppHotPatch(edition, version) {
 
     // Auto-stage every top-level runtime module (*.mjs / *.py) in fingerprint/desktop/
     // so newly added desktop modules (e.g. camera-fingerprint.mjs) are never silently omitted.
-    const requiredCoreModules = ['cloud-bridge.mjs', 'app-updater.mjs', 'telemetry.mjs', 'log-collector.mjs', 'netd-bridge.mjs', 'camera-fingerprint.mjs'];
+    const requiredCoreModules = ['cloud-bridge.mjs', 'app-updater.mjs', 'telemetry.mjs', 'log-collector.mjs', 'browser-telemetry.mjs', 'netd-bridge.mjs', 'camera-fingerprint.mjs'];
     for (const reqFile of requiredCoreModules) {
         const abs = path.join(desktopDir, reqFile);
         if (!fs.existsSync(abs)) {

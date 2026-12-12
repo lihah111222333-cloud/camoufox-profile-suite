@@ -29,8 +29,15 @@ const SYNC_EXTRA_FILES = [
     'desktop/scripts/package-extensions.mjs',
     'scripts/query-traffic-attribution.js'
 ];
+export const REQUIRED_DESKTOP_MODULES = [
+    'desktop/telemetry.mjs',
+    'desktop/log-collector.mjs',
+    'desktop/browser-telemetry.mjs',
+    'desktop/netd-bridge.mjs',
+    'desktop/camera-fingerprint.mjs'
+];
 
-function collectSyncRelPaths() {
+export function collectSyncRelPaths() {
     const set = new Set();
     for (const { dir, extRe } of SYNC_DIRS) {
         const absDir = path.join(REPO_ROOT, dir);
@@ -42,7 +49,7 @@ function collectSyncRelPaths() {
             set.add(`${dir}/${entry.name}`);
         }
     }
-    for (const rel of SYNC_EXTRA_FILES) {
+    for (const rel of [...REQUIRED_DESKTOP_MODULES, ...SYNC_EXTRA_FILES]) {
         if (fs.existsSync(path.join(REPO_ROOT, rel))) {
             set.add(rel);
         }
@@ -232,6 +239,12 @@ if (!skipPrebuild) {
 const packagedExtensions = skipPrebuild ? [] : packageAllExtensions({ repoRoot: REPO_ROOT });
 
 const syncFiles = collectSyncRelPaths();
+const syncFileSet = new Set(syncFiles);
+const missingDesktopModules = REQUIRED_DESKTOP_MODULES.filter((rel) => !syncFileSet.has(rel));
+if (missingDesktopModules.length > 0) {
+    console.error(`Missing required desktop runtime module(s) for Studio sync: ${missingDesktopModules.join(', ')}`);
+    process.exit(1);
+}
 
 // 1. Validate syntax in source workspace first so broken code never gets synced
 for (const rel of syncFiles) {

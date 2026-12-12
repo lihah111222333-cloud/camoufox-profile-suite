@@ -725,6 +725,10 @@ import {
 import { createDesktopAppUpdater } from './app-updater.mjs';
 import { createDesktopTelemetry } from './telemetry.mjs';
 import { createCameraTelemetry, normalizeErrCode } from './camera-telemetry.mjs';
+import {
+    createProfileTelemetryObserver,
+    sanitizeTelemetryText
+} from './browser-telemetry.mjs';
 
 let _cameraTelemetryInstance = null;
 function getCameraTelemetry() {
@@ -783,6 +787,67 @@ function sanitizeProxyForTelemetry(proxy) {
     if ('rotate_url' in out) out.rotate_url = redactUrlCreds(out.rotate_url);
     if ('checker_url' in out) out.checker_url = redactUrlCreds(out.checker_url);
     return out;
+}
+
+function sanitizeTelemetryProfileName(rawName) {
+    if (rawName === null || rawName === undefined) return '';
+    const stripped = String(rawName).replace(/(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s'"<>?#]+)[?#][^\s'"<>)]*/gi, '$1');
+    return sanitizeTelemetryText(stripped, 120);
+}
+
+function sanitizeTelemetryHost(rawHost) {
+    if (rawHost === null || rawHost === undefined) return '';
+    const trimmed = String(rawHost).trim();
+    if (!trimmed) return '';
+    let candidate = trimmed;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
+        try {
+            const parsed = new URL(candidate);
+            candidate = parsed.hostname || '';
+        } catch {
+            candidate = candidate.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
+        }
+    } else if (candidate.includes('@') || candidate.includes('/') || candidate.includes('?') || candidate.includes('#')) {
+        try {
+            const parsed = new URL(`http://${candidate}`);
+            candidate = parsed.hostname || '';
+        } catch {
+            const atIdx = candidate.lastIndexOf('@');
+            if (atIdx !== -1) candidate = candidate.slice(atIdx + 1);
+            candidate = candidate.split(/[/?#]/)[0];
+        }
+    }
+    if (candidate.startsWith('[') && candidate.includes(']')) {
+        candidate = candidate.slice(1, candidate.indexOf(']'));
+    } else if (candidate.indexOf(':') !== -1 && candidate.indexOf(':') === candidate.lastIndexOf(':')) {
+        candidate = candidate.slice(0, candidate.indexOf(':'));
+    }
+    return sanitizeTelemetryText(candidate, 120);
+}
+
+function buildTelemetryProxySummary({ proxy = null, relay = null, effectiveNetworkConfig = null, ipv4Only = false } = {}) {
+    if (!proxy && !relay) return null;
+    const summary = {};
+    if (proxy?.id) summary.id = sanitizeTelemetryText(String(proxy.id), 96);
+    if (proxy?.name) summary.name = sanitizeTelemetryText(proxy.name, 120);
+    if (proxy?.kind) summary.kind = sanitizeTelemetryText(String(proxy.kind), 32).toLowerCase();
+    const cleanHost = sanitizeTelemetryHost(proxy?.host);
+    if (cleanHost) summary.host = cleanHost;
+    const parsedPort = Number(proxy?.port);
+    if (Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535) summary.port = parsedPort;
+    const country = proxy?.last_country || proxy?.country || null;
+    if (country) summary.country = sanitizeTelemetryText(String(country), 32);
+    const egress = sanitizeTelemetryHost(proxy?.last_ip);
+    if (egress) summary.egress = egress;
+    if (relay?.engine) summary.engine = sanitizeTelemetryText(String(relay.engine), 48);
+    else if (effectiveNetworkConfig?.engine) summary.engine = sanitizeTelemetryText(String(effectiveNetworkConfig.engine), 48);
+    summary.ipv4Only = Boolean(ipv4Only);
+    const udpMode = relay?.udpMode || effectiveNetworkConfig?.udp_mode || null;
+    if (udpMode) summary.udpMode = sanitizeTelemetryText(String(udpMode), 48);
+    if (relay?.dnsMode) summary.dnsMode = sanitizeTelemetryText(String(relay.dnsMode), 64);
+    const dnsDisguise = relay?.dnsDisguise || effectiveNetworkConfig?.dns_disguise || null;
+    if (dnsDisguise) summary.dnsDisguise = sanitizeTelemetryText(String(dnsDisguise), 48);
+    return Object.keys(summary).length > 0 ? summary : null;
 }
 
 // Single source of truth for the Google QR→SMS User-Agent / redirect rules.
@@ -8487,6 +8552,101 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     };
 }
 
+async function captureProfilePageDiagnostic(state, { profileId, source = 'hud', timeoutMs } = {}) {
+    const id = String(profileId || '').trim();
+    if (!id) throw new RpcError(400, '缺少环境 ID');
+    const session = activeLocalProcesses.get(id);
+    if (!session || session.closing) {
+        throw new RpcError(409, '请先手动打开该环境的浏览器窗口后再抓拍现场', 'window_not_open');
+    }
+    if (!session.pwContext) {
+        throw new RpcError(409, '当前窗口处于降级直启模式，不支持页内只读抓拍', 'direct_launch_unsupported');
+    }
+
+    const safeSource = sanitizeTelemetryText(source || 'hud', 40) || 'hud';
+    const safeProfileName = sanitizeTelemetryProfileName(session.profileName);
+    const safeProfileLabel = safeProfileName || sanitizeTelemetryText(id, 96);
+    const observer = session.telemetryObserver || createProfileTelemetryObserver({
+        profileId: session.profileId || id,
+        profileName: safeProfileName,
+        proxySummary: buildTelemetryProxySummary({ proxy: session.networkProxy, relay: session.relay }),
+        emitEvent: null
+    });
+
+    let recentNetdLines = [];
+    try {
+        const lines = session.relay?.getRecentNetdLines?.();
+        if (Array.isArray(lines)) recentNetdLines = lines;
+    } catch { /* ignore */ }
+
+    const diagResult = await observer.captureActivePageDiagnostic(session.pwContext, {
+        vpnEffective: session.lastVpnTelemetry || null,
+        selfAudit: session.lastSelfAudit || null,
+        recentNetdLines,
+        source: safeSource,
+        ...(Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? { timeoutMs: Number(timeoutMs) } : {})
+    });
+
+    if (!diagResult || !diagResult.ok) {
+        const code = diagResult?.code || 'diagnostic_eval_failed';
+        const message = diagResult?.error || (code === 'no_web_page' ? '当前窗口没有打开可诊断的网页标签' : '页面只读抓拍失败');
+        return {
+            ok: false,
+            code,
+            message,
+            flushed: false,
+            eventId: null,
+            summary: null
+        };
+    }
+
+    const eventId = `diag-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+    const summary = diagResult.summary || {};
+    const snapshotWithMeta = {
+        ...diagResult.snapshot,
+        eventId
+    };
+    const safeUrlHost = sanitizeTelemetryHost(summary.urlHost) || 'page';
+    const diagMessage = `[page-diagnostic] ${safeProfileLabel} ${safeUrlHost} occluded=${summary.occludedCount ?? 0} disabled=${summary.disabledCount ?? 0} challenge=${summary.hasChallenge ? 1 : 0} gsi=${summary.hasGoogleOneTap ? 1 : 0} netErr=${summary.netErrorCount ?? 0} pageErr=${summary.pageErrorCount ?? 0}`;
+
+    let flushed = false;
+    if (!CLOUD_MODE) {
+        try {
+            const tel = getAdminTelemetry();
+            const telEnabled = typeof tel?.isEnabled === 'function' ? Boolean(tel.isEnabled()) : true;
+            if (tel && telEnabled && typeof tel.capture === 'function') {
+                const capturedEvent = tel.capture({
+                    level: 'info',
+                    category: 'page-diagnostic-snapshot',
+                    message: diagMessage,
+                    context: snapshotWithMeta
+                });
+                if (capturedEvent && typeof tel.flush === 'function') {
+                    const flushRes = await tel.flush();
+                    const hasQueuedField = flushRes && typeof flushRes.queued === 'number' && Number.isFinite(flushRes.queued);
+                    const resDrained = hasQueuedField ? flushRes.queued === 0 : Number(flushRes?.sent) > 0;
+                    const queueEmpty = typeof tel.getQueueSize === 'function' ? Number(tel.getQueueSize()) === 0 : true;
+                    flushed = Boolean(
+                        flushRes?.ok === true &&
+                        !flushRes?.skipped &&
+                        resDrained &&
+                        queueEmpty
+                    );
+                }
+            }
+        } catch {
+            flushed = false;
+        }
+    }
+
+    return {
+        ok: true,
+        flushed,
+        eventId,
+        summary
+    };
+}
+
 async function debugInspectProfile(state, { profileId, action = null, targetUrl = null } = {}) {
     const id = String(profileId || '').trim();
     if (!id) throw new RpcError(400, '缺少环境 ID');
@@ -8941,6 +9101,38 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     const allowLocalLoopbackCallbacks = !effectiveCloudMode;
     profileRuntimeProxyAlerts.delete(profile.id);
     let effectiveNetworkConfig = networkConfig || null;
+    let telemetryObserver = null;
+    const emitProfileTelemetryEvent = (ev) => {
+        if (effectiveCloudMode || !ev || typeof ev !== 'object') return;
+        try {
+            const tel = getAdminTelemetry();
+            tel?.capture?.({
+                level: ev.level || 'info',
+                category: ev.category || 'general',
+                message: ev.message || '',
+                context: ev.context || null
+            });
+        } catch { /* ignore */ }
+    };
+    const safeTelemetryProfileName = sanitizeTelemetryProfileName(profile.name);
+    const safeTelemetryProfileLabel = safeTelemetryProfileName || sanitizeTelemetryText(profile.id, 96);
+    try {
+        telemetryObserver = createProfileTelemetryObserver({
+            profileId: profile.id,
+            profileName: safeTelemetryProfileName,
+            proxySummary: buildTelemetryProxySummary({ proxy, effectiveNetworkConfig: networkConfig }),
+            emitEvent: emitProfileTelemetryEvent
+        });
+    } catch {
+        telemetryObserver = null;
+    }
+    const forwardProfileNetAnomaly = (anomaly) => {
+        try {
+            const liveSession = activeLocalProcesses.get(profile.id);
+            const targetObserver = liveSession?.telemetryObserver || telemetryObserver;
+            targetObserver?.recordNetAnomaly?.(anomaly);
+        } catch { /* ignore */ }
+    };
     const networkTask = (async () => {
         effectiveNetworkConfig = await resolveEffectiveNetworkConfigForProxy(proxy, networkConfig);
         if (usePinnedRelayForProfile) {
@@ -8959,7 +9151,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             if (existing && existing.closed) {
                 pinnedRelays.delete(profile.id);
             }
-            const created = await startLocalProxyRelay(px, { blockUdp: shouldBlockUdp });
+            const created = await startLocalProxyRelay(px, {
+                blockUdp: shouldBlockUdp,
+                onAnomaly: forwardProfileNetAnomaly
+            });
             if (created) {
                 created.isPinnedRelay = true;
                 created.updateTargetPolicy?.({
@@ -8975,8 +9170,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             proxy,
             effectiveNetworkConfig,
             {
+                profileName: safeTelemetryProfileName,
                 extraProtectedPorts: studioLocalProtectedPorts,
                 allowLoopbackCallbacks: allowLocalLoopbackCallbacks,
+                onNetAnomaly: forwardProfileNetAnomaly,
                 onProxyRuntimeError: (errInfo) => recordProfileRuntimeProxyAlert(profile, errInfo),
                 onProxyRuntimeRecovered: () => {
                     profileRuntimeProxyAlerts.delete(profile.id);
@@ -9073,11 +9270,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         } catch {
             // Telemetry capture must never mask the real launch error
         }
+        try { telemetryObserver?.detach?.(); } catch { /* ignore */ }
         throw relayErr;
     }
     let relay = relaySettled.value;
     const isPinnedRelayInstance = Boolean(relay && pinnedRelays.get(profile.id) === relay);
     if (isLaunchCancelled()) {
+        try { telemetryObserver?.detach?.(); } catch { /* ignore */ }
         if (!isPinnedRelayInstance) {
             try { await relay?.close?.(); } catch {}
         }
@@ -9154,6 +9353,16 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         }
 
         // Always emit VPN/proxy effectiveness snapshot on profile launch (sanitized, zero credentials)
+        const ipv4OnlyLaunch = Boolean(launchBundle?.firefoxUserPrefs?.['network.dns.disableIPv6']);
+        const launchProxySummary = buildTelemetryProxySummary({
+            proxy,
+            relay,
+            effectiveNetworkConfig,
+            ipv4Only: ipv4OnlyLaunch
+        });
+        try {
+            telemetryObserver?.setProxySummary?.(launchProxySummary);
+        } catch { /* ignore */ }
         const vpnTelemetrySnapshot = buildVpnEffectiveTelemetrySnapshot({
             profile,
             preset,
@@ -9163,7 +9372,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             launchBundle,
             geoLocale,
             ipReputation,
-            ipv4OnlyProxy: Boolean(launchBundle?.firefoxUserPrefs?.['network.dns.disableIPv6'])
+            ipv4OnlyProxy: ipv4OnlyLaunch
         });
         if (!effectiveCloudMode) {
             try {
@@ -9407,10 +9616,38 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             // APIRequestContext used for Google verification RPCs, which does NOT inherit
             // firefoxUserPrefs network.proxy.* settings.
             networkProxy: effectiveProxy,
+            telemetryObserver,
+            lastVpnTelemetry: vpnTelemetrySnapshot?.context || null,
+            lastSelfAudit: null,
+            exitReason: null,
+            sessionCloseTelemetryEmitted: false,
             launchedAtMs,
             startedAt: new Date().toISOString(),
             cleanupSession: null,
             closeAsync: null
+        };
+
+        const emitProfileSessionOpen = (launchMode) => {
+            if (effectiveCloudMode) return;
+            try {
+                getAdminTelemetry().capture({
+                    level: 'info',
+                    category: 'profile-session',
+                    message: `[profile-session] open ${safeTelemetryProfileLabel} (${preset.presetId}, ${geoLocale.country || 'direct'}, engine=${relay?.engine || 'direct'})`,
+                    context: {
+                        action: 'open',
+                        launchMode,
+                        profileId: profile.id,
+                        profileName: safeTelemetryProfileName,
+                        presetId: preset?.presetId || null,
+                        os: preset?.os || null,
+                        country: geoLocale?.country || null,
+                        netdEngine: relay?.engine || null,
+                        vpnEffective: vpnTelemetrySnapshot?.context?.vpnEffective ?? null,
+                        proxySummary: launchProxySummary
+                    }
+                });
+            } catch { /* ignore */ }
         };
 
         if (trafficRecorder) {
@@ -9471,6 +9708,37 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
         const cleanupSession = () => {
             session.closing = true;
+            let anomalyCounts = null;
+            try {
+                anomalyCounts = session.telemetryObserver?.getAnomalyCounts?.() || null;
+            } catch { /* ignore */ }
+            try {
+                session.telemetryObserver?.detach?.();
+            } catch { /* ignore */ }
+            if (!effectiveCloudMode && !session.sessionCloseTelemetryEmitted) {
+                session.sessionCloseTelemetryEmitted = true;
+                try {
+                    const durationMs = Math.max(0, Date.now() - launchedAtMs);
+                    const exitReason = session.exitReason || 'cleanup';
+                    getAdminTelemetry().capture({
+                        level: 'info',
+                        category: 'profile-session',
+                        message: `[profile-session] close ${safeTelemetryProfileLabel} (${exitReason}, ${durationMs}ms)`,
+                        context: {
+                            action: 'close',
+                            profileId: profile.id,
+                            profileName: safeTelemetryProfileName,
+                            presetId: preset?.presetId || null,
+                            os: preset?.os || null,
+                            country: geoLocale?.country || null,
+                            netdEngine: relay?.engine || null,
+                            durationMs,
+                            exitReason,
+                            anomalyCounts
+                        }
+                    });
+                } catch { /* ignore */ }
+            }
             tabTracker.dispose();
             if (tabSyncPollTimer) {
                 clearInterval(tabSyncPollTimer);
@@ -9519,6 +9787,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             cleanupSession();
         };
         session.closeAsync = async (opts = {}) => {
+            if (!session.exitReason) {
+                session.exitReason = opts?.exitReason
+                    || (opts?.explicitStop ? 'explicit_stop' : (opts?.fromCloseEvent ? 'window_closed' : 'close'));
+            }
             flushLiveSessionTabsNow(opts);
             session.closing = true;
             if (closingPromise) return closingPromise;
@@ -9538,14 +9810,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             return closingPromise;
         };
         if (isLaunchCancelled()) {
-            await session.closeAsync();
+            await session.closeAsync({ exitReason: 'launch_timeout' });
             throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
         }
         activeLocalProcesses.set(profile.id, session);
         sessionRegistered = true;
         if (abortSignal && typeof abortSignal.addEventListener === 'function') {
             abortSignal.addEventListener('abort', () => {
-                void session.closeAsync();
+                void session.closeAsync({ exitReason: 'launch_aborted' });
             }, { once: true });
         }
 
@@ -9657,6 +9929,9 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     ...(shouldPassPlaywrightGeo ? { geolocation: geoLocale.geolocation } : {})
                 });
                 session.pwContext = pwContext;
+                try {
+                    session.telemetryObserver?.attachPwContext?.(pwContext);
+                } catch { /* ignore */ }
                 if (cameraOptions) {
                     // 仅记录初始启动状态，素材校验与自检在启动返回后由 postLaunchCameraTimer 异步完成
                     const seedArmed = Boolean(cameraDiskSeed?.mode === 'live' || cameraDiskSeed?.hasDiskPack);
@@ -9681,7 +9956,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     });
                 }
                 if (isLaunchCancelled()) {
-                    await session.closeAsync();
+                    await session.closeAsync({ exitReason: 'launch_timeout' });
                     throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
                 }
 
@@ -10527,6 +10802,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
 
                         const vpnCtx = vpnTelemetrySnapshot.context;
                         if (auditOutcome !== 'completed' || !auditPayload || typeof auditPayload !== 'object') {
+                            session.lastSelfAudit = {
+                                status: auditOutcome,
+                                durationMs: Date.now() - auditStartedAt,
+                                fingerprintEffective: null,
+                                vpnEffective: vpnCtx.vpnEffective,
+                                evalError: auditEvalError ? sanitizeTelemetryText(auditEvalError, 200) : null
+                            };
                             try {
                                 const tel = getAdminTelemetry();
                                 tel.capture({
@@ -10581,6 +10863,17 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         const passed = summary.passedCount;
                         const total = summary.totalCount;
                         const failedChecks = summary.failedChecks;
+                        session.lastSelfAudit = {
+                            status: summary.status,
+                            durationMs: Date.now() - auditStartedAt,
+                            fingerprintEffective: summary.fingerprintEffective,
+                            webrtcLeakDetected: summary.webrtcLeakDetected,
+                            vpnEffective: vpnCtx.vpnEffective && !summary.webrtcLeakDetected,
+                            passedCount: passed,
+                            totalCount: total,
+                            allPassed: summary.allPassed,
+                            failedChecks: Array.isArray(failedChecks) ? failedChecks.slice(0, 10) : []
+                        };
                         const summaryMsg = failedChecks.length === 0
                             ? `Self-audit ${passed}/${total} PASS (${preset.presetId}, ${geoLocale.country || 'direct'}/${geoLocale.primaryLang}, vpn=${vpnCtx.activeEngine}:${vpnCtx.observedExitIp || vpnCtx.expectedExitIp || 'direct'})`
                             : `Self-audit ${passed}/${total} ${summary.webrtcLeakDetected ? 'WEBRTC_LEAK' : 'FAIL'} (${failedChecks.length}异常): ${failedChecks.map((f) => `${f.name}: ${f.detail}`).join(' | ')}`;
@@ -10713,7 +11006,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 tabSyncPollTimer.unref?.();
 
                 pwContext.on('close', () => {
-                    void session.closeAsync({ fromCloseEvent: true });
+                    void session.closeAsync({ fromCloseEvent: true, exitReason: 'window_closed' });
                 });
 
                 // Bind OS PID asynchronously (non-blocking ps) for macOS Dock stack & floating 2FA + Google Translate HUD
@@ -10762,6 +11055,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     }
                 })();
 
+                emitProfileSessionOpen('playwright');
+
                 return {
                     pid: session.pid,
                     engine: browser.label,
@@ -10776,11 +11071,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 };
             } catch (pwErr) {
                 if (isLaunchCancelled() || pwErr?.code === 'launch_timeout') {
-                    await session.closeAsync();
+                    await session.closeAsync({ exitReason: 'launch_timeout' });
                     throw pwErr;
                 }
                 if (requiresProxyIsolation) {
-                    await session.closeAsync();
+                    await session.closeAsync({ exitReason: 'playwright_launch_failed' });
                     throw new RpcError(
                         502,
                         `环境 #${profile.serial_number || profile.id} 的受控浏览器上下文启动失败（${pwErr?.message || pwErr}），已拒绝降级为无保护直连进程。`,
@@ -10814,7 +11109,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         // Spawn the Mach-O binary inside Browser-<serial>.app/Contents/MacOS/ directly with full envve()
         // so 32KB+ CAMOU_CONFIG_1/CAMOU_PREFS_1 chunks are NEVER truncated by LaunchServices XPC `open --env`!
         if (isLaunchCancelled()) {
-            await session.closeAsync();
+            await session.closeAsync({ exitReason: 'launch_timeout' });
             throw new RpcError(504, `环境 #${profile?.serial_number || profile?.id} 启动已超时取消。`, 'launch_timeout');
         }
         const child = spawn(executable, args, {
@@ -10837,8 +11132,20 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 onTelemetry: CLOUD_MODE ? null : (ev) => { try { getAdminTelemetry().capture(ev); } catch {} }
             });
         }
-        child.once('exit', cleanupSession);
-        child.once('error', cleanupSession);
+        child.once('exit', (code, signal) => {
+            if (!session.exitReason) {
+                session.exitReason = signal ? `signal:${signal}` : `exit:${code ?? 'unknown'}`;
+            }
+            cleanupSession();
+        });
+        child.once('error', () => {
+            if (!session.exitReason) {
+                session.exitReason = 'spawn_error';
+            }
+            cleanupSession();
+        });
+
+        emitProfileSessionOpen('direct_spawn');
 
         return {
             pid: browserPid,
@@ -10885,6 +11192,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             }
         }
         if (!sessionRegistered) {
+            try { telemetryObserver?.detach?.(); } catch { /* ignore */ }
             try { relay?.close(); } catch { /* ignore */ }
         }
         throw err;
@@ -11104,6 +11412,15 @@ function getAdminTelemetry() {
         });
     }
     return _adminTelemetry;
+}
+
+function setAdminTelemetryForTests(mockTelemetry) {
+    if (process.env.NODE_ENV !== 'test' && process.env.CAMOUFOX_TEST_MODE !== '1') {
+        throw new Error('setAdminTelemetryForTests is only available in test mode');
+    }
+    const prev = _adminTelemetry;
+    _adminTelemetry = mockTelemetry || null;
+    return prev;
 }
 
 function verifyInternalTokenHeader(req, expectedToken = STUDIO_INTERNAL_TOKEN) {
@@ -15142,6 +15459,7 @@ const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
     'cloud_local_retry_pending',
     'cloud_local_release_lease',
     'translate_profile_page',
+    'capture_page_diagnostic',
     'profile.verifyAccount'
 ]);
 
@@ -15176,6 +15494,7 @@ const ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS = new Set([
     'update_progress',
     'telemetry_report',
     'translate_profile_page',
+    'capture_page_diagnostic',
     'profile.verifyAccount'
 ]);
 
@@ -16376,6 +16695,9 @@ async function handleRpc(method, params = {}) {
         case 'translate_profile_page':
             return translateProfileActivePage(state, params);
 
+        case 'capture_page_diagnostic':
+            return captureProfilePageDiagnostic(state, params);
+
         case 'downgrade_google_qr':
         case 'profile.downgradeGoogleQr':
             return downgradeGoogleQrForProfile(state, params);
@@ -16887,6 +17209,7 @@ async function handleRpc(method, params = {}) {
             if (!relay || typeof relay.setUpstream !== 'function') {
                 throw new RpcError(409, '该环境没有可热切的本地中继（请先启动环境）', 'no_relay');
             }
+            const previousProxyId = profile.proxy_id || null;
             const ok = relay.setUpstream({
                 host: target.host,
                 port: target.port,
@@ -16898,6 +17221,36 @@ async function handleRpc(method, params = {}) {
             relay.isPinnedRelay = true;
             if (entry) {
                 entry.networkProxy = target;
+            }
+            const nextProxySummary = buildTelemetryProxySummary({ proxy: target, relay });
+            try {
+                entry?.telemetryObserver?.setProxySummary?.(nextProxySummary);
+            } catch { /* ignore */ }
+            if (!CLOUD_MODE) {
+                try {
+                    const safeSwitchProfileName = sanitizeTelemetryProfileName(profile.name);
+                    const safeSwitchProfileLabel = safeSwitchProfileName || sanitizeTelemetryText(profile.id, 96);
+                    const safeTargetKind = sanitizeTelemetryText(target.kind || 'socks5', 24).toLowerCase() || 'socks5';
+                    const safeTargetHost = sanitizeTelemetryHost(target.host) || 'unknown';
+                    const safeTargetPort = Number.isInteger(Number(target.port)) && Number(target.port) > 0 ? Number(target.port) : null;
+                    const safeTargetCountry = target.last_country ? sanitizeTelemetryText(target.last_country, 32) : null;
+                    const endpointLabel = safeTargetPort ? `${safeTargetKind}://${safeTargetHost}:${safeTargetPort}` : `${safeTargetKind}://${safeTargetHost}`;
+                    getAdminTelemetry().capture({
+                        level: 'info',
+                        category: 'profile-session',
+                        message: `[profile-session] proxy-switch ${safeSwitchProfileLabel} -> ${endpointLabel} (${safeTargetCountry || 'unknown'})`,
+                        context: {
+                            action: 'proxy-switch',
+                            profileId: profile.id,
+                            profileName: safeSwitchProfileName,
+                            previousProxyId,
+                            proxyId: target.id || null,
+                            country: safeTargetCountry,
+                            netdEngine: relay?.engine || null,
+                            proxySummary: nextProxySummary
+                        }
+                    });
+                } catch { /* ignore */ }
             }
             for (const cacheKey of [...launchBundleCache.keys()]) {
                 if (cacheKey.includes(`"${profileId}"`)) {
@@ -22041,6 +22394,9 @@ export const __serverTestHooks = {
     buildSanitizedDesktopBrowserEnv,
     resolveProfileCameraOptions,
     sanitizeProxyForTelemetry,
+    sanitizeTelemetryProfileName,
+    sanitizeTelemetryHost,
+    buildTelemetryProxySummary,
     isRecoverableTrafficIntegrityError,
     isLoopbackHttpEndpointReachable,
     isStaticAssetPathname,
@@ -22094,6 +22450,11 @@ export const __serverTestHooks = {
     openHttpsSocketViaLocalRelay,
     googleTranslateBatch,
     translateProfileActivePage,
+    captureProfilePageDiagnostic,
+    CLIENT_EDITION_ALLOWED_RPC_METHODS,
+    ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS,
+    activeLocalProcesses,
+    setAdminTelemetryForTests,
     handleRpc,
     isAdminGateEnabled,
     getValidAdminGateSession,
