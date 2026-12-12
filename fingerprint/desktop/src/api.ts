@@ -54,6 +54,8 @@ export interface IpReputationReport {
   recommendation: "adopt" | "caution" | "reject";
   verdictLabelZh: string;
   verdictLabelEn: string;
+  shortReasonZh?: string;
+  shortReasonEn?: string;
   verdictReasonZh: string;
   verdictReasonEn: string;
   reasonsZh: string[];

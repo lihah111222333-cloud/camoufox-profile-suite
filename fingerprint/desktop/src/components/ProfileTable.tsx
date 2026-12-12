@@ -675,7 +675,7 @@ export function ProfileTable({
                         {shared >= 2 && <span>{(exit?.country || exit?.ip || !canReveal) && " · "}{t("row.sharedExit", { n: shared })}</span>}
                       </div>
                     )}
-                    {rep && (
+                    {rep ? (
                       <div style={{ marginTop: 3 }}>
                         <IpReputationPill
                           reputation={rep}
@@ -683,7 +683,13 @@ export function ProfileTable({
                           onClick={onNetwork ? () => onNetwork(p) : undefined}
                         />
                       </div>
-                    )}
+                    ) : check?.status === "pending" ? (
+                      <div style={{ marginTop: 3 }}>
+                        <span className="ipRepPill ipRepPill-pending">
+                          {isZh ? "⏳ IP 自动检测中…" : "⏳ Checking IP…"}
+                        </span>
+                      </div>
+                    ) : null}
                     {check?.status === "pending" && check.afterRotation && <div className="muted small">{t("px.checking")}</div>}
                     {check?.status === "error" && (
                       <div className="warn small" title={check.error}>

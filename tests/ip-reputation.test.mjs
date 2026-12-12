@@ -177,9 +177,24 @@ test('checkIpReputation aggregates all 6 sources into adopt vs reject recommenda
     });
     assert.equal(cleanReport.recommendation, 'adopt');
     assert.ok(cleanReport.overallScore >= 85);
+    assert.ok(cleanReport.shortReasonZh && cleanReport.shortReasonZh.length > 0);
     assert.equal(cleanReport.sourcesAvailable, 6);
     assert.equal(cleanReport.providers.ping0.status, 'partial');
     assert.equal(cleanReport.providers.spamhaus.details.pblOnly, true);
+
+    // Datacenter IP with otherwise clean scores must never show "100 + 谨慎使用" contradiction
+    const dcReport = evaluateIpAdoption({
+        ip: '133.169.2.154',
+        providers: {
+            scamalytics: { id: 'scamalytics', name: 'Scamalytics', url: 'https://scamalytics.com/ip/133.169.2.154', status: 'ok', score: 100, riskScore: 0, summaryZh: '欺诈分 0/100 · 机房服务器', summaryEn: 'Fraud 0', ms: 100, details: { isBlacklistedExternal: false, flags: { server: true } } },
+            spamhaus: { id: 'spamhaus', name: 'Spamhaus', url: 'https://check.spamhaus.org/', status: 'ok', score: 100, riskScore: 0, summaryZh: '干净', summaryEn: 'Clean', ms: 40, details: { listed: false } },
+            whoer: { id: 'whoer', name: 'Whoer', url: 'https://whoer.net/', status: 'partial', score: 100, riskScore: 0, summaryZh: '基线 100%', summaryEn: 'Baseline', ms: 50, details: { tzMismatch: false } },
+            skk: { id: 'skk', name: 'ip.skk.moe', url: 'https://ip.skk.moe/', status: 'ok', score: 100, riskScore: 0, summaryZh: 'Google 连通', summaryEn: 'OK', ms: 80, details: { googleReachable: true, splitRoutingMismatch: false } }
+        }
+    });
+    assert.equal(dcReport.recommendation, 'caution');
+    assert.ok(dcReport.overallScore <= 85, `datacenter IP must not display 100, got ${dcReport.overallScore}`);
+    assert.match(dcReport.shortReasonZh, /机房IP/);
 
     const riskyReport = await checkIpReputation({
         ip: '198.51.100.66',

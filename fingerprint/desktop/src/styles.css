@@ -4095,18 +4095,26 @@ button.primary.newProfile {
 }
 
 /* Multi-source IP reputation score pill & 6-provider adoption panel */
+.ipRepWrap {
+  position: relative;
+  display: inline-flex;
+  max-width: 100%;
+}
 .ipRepPill {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 1px 7px;
+  padding: 1px 8px;
   border-radius: 999px;
   font-size: 11px;
   font-weight: 700;
-  line-height: 1.5;
+  line-height: 1.55;
   border: 1px solid transparent;
   cursor: pointer;
   white-space: nowrap;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .ipRepPill-adopt {
   background: rgba(76, 175, 125, 0.14);
@@ -4123,12 +4131,104 @@ button.primary.newProfile {
   border-color: rgba(224, 85, 47, 0.5);
   color: var(--accent-hover);
 }
+.ipRepPill-pending {
+  background: rgba(148, 163, 184, 0.12);
+  border-color: var(--line-strong);
+  color: var(--text-dim);
+  cursor: default;
+}
 .ipRepPillScore {
   font-family: var(--mono);
   font-weight: 800;
+  flex-shrink: 0;
 }
 .ipRepPillLabel {
-  font-weight: 600;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.ipRepPillReason {
+  font-weight: 500;
+  opacity: 0.88;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 170px;
+}
+
+.ipRepPopover {
+  position: fixed;
+  z-index: 9999;
+  width: 360px;
+  padding: 11px 12px;
+  border-radius: var(--r);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.45);
+  text-align: left;
+  white-space: normal;
+  pointer-events: auto;
+}
+.ipRepPopover.above {
+  transform: translateY(-100%);
+}
+.ipRepPopover-adopt { border-color: rgba(76, 175, 125, 0.5); }
+.ipRepPopover-caution { border-color: rgba(224, 160, 48, 0.55); }
+.ipRepPopover-reject { border-color: rgba(224, 85, 47, 0.6); }
+.ipRepPopHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.ipRepPopTitle {
+  font-size: 12.5px;
+  font-weight: 800;
+}
+.ipRepPopover-adopt .ipRepPopTitle { color: var(--ok); }
+.ipRepPopover-caution .ipRepPopTitle { color: var(--warn); }
+.ipRepPopover-reject .ipRepPopTitle { color: var(--accent-hover); }
+.ipRepPopReason {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+.ipRepPopIp {
+  font-size: 11px;
+  color: var(--text-faint);
+  flex-shrink: 0;
+}
+.ipRepPopList {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ipRepPopRow {
+  display: grid;
+  grid-template-columns: 76px 52px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 6px;
+  font-size: 11px;
+  line-height: 1.35;
+}
+.ipRepPopProv {
+  font-weight: 700;
+  color: var(--text);
+}
+.ipRepPopSummary {
+  color: var(--text-dim);
+  word-break: break-word;
+}
+.ipRepPopFoot {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+  text-align: right;
+  font-size: 11px;
 }
 
 .ipRepPanel {

@@ -118,7 +118,11 @@ export function App() {
     force: boolean;
     reputation: IpReputationReport;
   } | null>(null);
-  const autoCheckedProxyIds = useRef<Set<string>>(new Set());
+  const autoCheckedProxyIds = useRef<Map<string, number>>(new Map());
+  const autoCheckQueueRef = useRef<Array<{ key: string; origin: "local" | "team"; id: string }>>([]);
+  const autoCheckQueuedKeysRef = useRef<Set<string>>(new Set());
+  const autoCheckWorkersRunningRef = useRef(0);
+  const autoCheckUnmountedRef = useRef(false);
   const runProxyActionRef = useRef<
     ((action: "check" | "rotate", origin: "local" | "team", proxyId: string) => Promise<boolean>) | null
   >(null);
@@ -736,64 +740,87 @@ export function App() {
     };
   }, [refreshProfiles]);
 
-  // Auto-check unchecked or stale proxies in background (max 2 concurrent, once per proxy per session).
-  // Placed before early returns to preserve React Hook call order across renders.
+  useEffect(() => {
+    autoCheckUnmountedRef.current = false;
+    return () => {
+      autoCheckUnmountedRef.current = true;
+    };
+  }, []);
+
+  // Auto-check unchecked or stale proxies in background (persistent queue, max 3 concurrent).
+  // Never cancels in-flight queue on periodic 5s profile refreshes, and retries failed checks after 60s.
   useEffect(() => {
     if (!shell || !ready) return;
-    const candidates: Array<{ origin: "local" | "team"; id: string }> = [];
-    const seen = new Set<string>();
     const STALE_MS = 15 * 60 * 1000;
+    const RETRY_COOLDOWN_MS = 60 * 1000;
+    const now = Date.now();
     const isStaleRep = (rep?: IpReputationReport | null, ip?: string | null) => {
       if (!rep || !rep.checkedAt) return true;
       if (ip && rep.ip && rep.ip !== ip) return true;
       const ts = Date.parse(rep.checkedAt);
-      return !Number.isFinite(ts) || Date.now() - ts > STALE_MS;
+      return !Number.isFinite(ts) || now - ts > STALE_MS;
+    };
+    const enqueueIfNeeded = (origin: "local" | "team", id: string, rep?: IpReputationReport | null, ip?: string | null) => {
+      const k = `${proxyScope}:${proxyActionKey(origin, id)}`;
+      if (autoCheckQueuedKeysRef.current.has(k)) return;
+      const lastAttempt = autoCheckedProxyIds.current.get(k);
+      if (lastAttempt && now - lastAttempt < RETRY_COOLDOWN_MS) return;
+      if (isStaleRep(rep, ip)) {
+        autoCheckQueuedKeysRef.current.add(k);
+        autoCheckQueueRef.current.push({ key: k, origin, id });
+      }
     };
     for (const p of profiles) {
       if (!p.proxy || (p.origin !== "local" && p.origin !== "team")) continue;
       if (p.proxy.kind === "wireguard") continue;
-      const k = `${proxyScope}:${proxyActionKey(p.origin, p.proxy.id)}`;
-      if (seen.has(k) || autoCheckedProxyIds.current.has(k)) continue;
-      if (isStaleRep(p.proxy.last_reputation ?? null, p.proxy.last_ip ?? null)) {
-        seen.add(k);
-        candidates.push({ origin: p.origin, id: p.proxy.id });
-      }
+      enqueueIfNeeded(p.origin, p.proxy.id, p.proxy.last_reputation ?? null, p.proxy.last_ip ?? null);
     }
     if (Array.isArray(proxyList)) {
       const side: "local" | "team" = local ? "local" : "team";
       for (const px of proxyList) {
         if (px.kind === "wireguard") continue;
-        const k = `${proxyScope}:${proxyActionKey(side, px.id)}`;
-        if (seen.has(k) || autoCheckedProxyIds.current.has(k)) continue;
-        if (isStaleRep(px.last_reputation ?? null, px.last_ip ?? null)) {
-          seen.add(k);
-          candidates.push({ origin: side, id: px.id });
-        }
+        enqueueIfNeeded(side, px.id, px.last_reputation ?? null, px.last_ip ?? null);
       }
     }
-    if (candidates.length === 0) return;
+    if (autoCheckQueueRef.current.length === 0) return;
 
-    let cancelled = false;
-    const queue = candidates.slice(0, 12);
-    for (const item of queue) {
-      autoCheckedProxyIds.current.add(`${proxyScope}:${proxyActionKey(item.origin, item.id)}`);
-    }
-    const timer = window.setTimeout(() => {
-      const worker = async () => {
-        while (!cancelled) {
-          const item = queue.shift();
-          if (!item) return;
+    const MAX_CONCURRENT = 3;
+    const pump = async () => {
+      autoCheckWorkersRunningRef.current += 1;
+      try {
+        while (!autoCheckUnmountedRef.current) {
+          const item = autoCheckQueueRef.current.shift();
+          if (!item) break;
+          autoCheckedProxyIds.current.set(item.key, Date.now());
           const runner = runProxyActionRef.current;
-          if (!runner) return;
-          await runner("check", item.origin, item.id).catch(() => false);
+          if (!runner) {
+            autoCheckQueuedKeysRef.current.delete(item.key);
+            break;
+          }
+          try {
+            const ok = await runner("check", item.origin, item.id);
+            if (ok) {
+              // Mark succeeded so we don't re-check within STALE_MS
+              autoCheckedProxyIds.current.set(item.key, Date.now() + STALE_MS);
+            }
+          } catch {
+            // Allow retry after RETRY_COOLDOWN_MS
+          } finally {
+            autoCheckQueuedKeysRef.current.delete(item.key);
+          }
         }
-      };
-      void Promise.all([worker(), worker()]);
-    }, 800);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
+      } finally {
+        autoCheckWorkersRunningRef.current = Math.max(0, autoCheckWorkersRunningRef.current - 1);
+      }
     };
+
+    const slotsToStart = Math.min(
+      MAX_CONCURRENT - autoCheckWorkersRunningRef.current,
+      autoCheckQueueRef.current.length,
+    );
+    for (let i = 0; i < slotsToStart; i++) {
+      void pump();
+    }
   }, [profiles, proxyList, proxyScope, local, shell, ready]);
 
   if (fatal) {

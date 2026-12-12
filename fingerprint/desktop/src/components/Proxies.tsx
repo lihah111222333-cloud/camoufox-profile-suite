@@ -236,7 +236,7 @@ export function Proxies({
                         <span className="flag">{flag(exit.country)}</span> {exit.country}
                       </>
                     )}
-                    {rep && (
+                    {rep ? (
                       <div style={{ marginTop: 3 }}>
                         <IpReputationPill
                           reputation={rep}
@@ -244,7 +244,13 @@ export function Proxies({
                           onClick={() => setInspecting(p)}
                         />
                       </div>
-                    )}
+                    ) : check?.status === "pending" ? (
+                      <div style={{ marginTop: 3 }}>
+                        <span className="ipRepPill ipRepPill-pending">
+                          {isZh ? "⏳ IP 自动检测中…" : "⏳ Checking IP…"}
+                        </span>
+                      </div>
+                    ) : null}
                     {check?.status === "pending" && check.afterRotation && <div>{t("px.checking")}</div>}
                     {check?.status === "ok" && <div className="ok">{t("px.checkOk", { ms: check.ms ?? 0 })}</div>}
                     {check?.checkerCountry && <div title={t("px.serverInWhy")}>{t("px.serverIn", { country: check.checkerCountry })}</div>}

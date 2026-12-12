@@ -12275,32 +12275,79 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     }
     const endpoints = [
         {
+            url: 'https://my.ippure.com/v1/info',
+            parse: (raw, proto) => {
+                if (!raw.trim().startsWith('{')) return null;
+                const j = JSON.parse(raw);
+                return (j && j.ip)
+                    ? {
+                        kind: proto,
+                        ip: j.ip || null,
+                        country: j.countryCode || null,
+                        region: j.region || null,
+                        city: j.city || null,
+                        timezone: j.timezone || null,
+                        org: j.asOrganization || null
+                    }
+                    : null;
+            }
+        },
+        {
             url: 'https://ipwho.is/',
-            parse: (j, proto) => (j && j.success === true && j.ip)
-                ? {
-                    kind: proto,
-                    ip: j.ip || null,
-                    country: j.country_code || null,
-                    region: j.region || null,
-                    city: j.city || null,
-                    timezone: (typeof j.timezone === 'object' ? j.timezone?.id : j.timezone) || null,
-                    org: j.connection?.org || j.connection?.isp || null
-                }
-                : null
+            parse: (raw, proto) => {
+                if (!raw.trim().startsWith('{')) return null;
+                const j = JSON.parse(raw);
+                return (j && j.success === true && j.ip)
+                    ? {
+                        kind: proto,
+                        ip: j.ip || null,
+                        country: j.country_code || null,
+                        region: j.region || null,
+                        city: j.city || null,
+                        timezone: (typeof j.timezone === 'object' ? j.timezone?.id : j.timezone) || null,
+                        org: j.connection?.org || j.connection?.isp || null
+                    }
+                    : null;
+            }
         },
         {
             url: 'http://ip-api.com/json/?fields=status,countryCode,regionName,city,timezone,isp,org,query',
-            parse: (j, proto) => (j && j.status === 'success' && j.query)
-                ? {
-                    kind: proto,
-                    ip: j.query || null,
-                    country: j.countryCode || null,
-                    region: j.regionName || null,
-                    city: j.city || null,
-                    timezone: j.timezone || null,
-                    org: j.org || j.isp || null
+            parse: (raw, proto) => {
+                if (!raw.trim().startsWith('{')) return null;
+                const j = JSON.parse(raw);
+                return (j && j.status === 'success' && j.query)
+                    ? {
+                        kind: proto,
+                        ip: j.query || null,
+                        country: j.countryCode || null,
+                        region: j.regionName || null,
+                        city: j.city || null,
+                        timezone: j.timezone || null,
+                        org: j.org || j.isp || null
+                    }
+                    : null;
+            }
+        },
+        {
+            url: 'https://ip.skk.moe/cdn-cgi/trace',
+            parse: (raw, proto) => {
+                const map = {};
+                for (const line of String(raw || '').split(/\r?\n/)) {
+                    const idx = line.indexOf('=');
+                    if (idx > 0) map[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
                 }
-                : null
+                return (map.ip && net.isIP(map.ip))
+                    ? {
+                        kind: proto,
+                        ip: map.ip,
+                        country: map.loc && map.loc.length === 2 ? map.loc.toUpperCase() : null,
+                        region: null,
+                        city: null,
+                        timezone: null,
+                        org: null
+                    }
+                    : null;
+            }
         }
     ];
 
@@ -12310,15 +12357,15 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
         let out = '';
         c.stdout.on('data', (d) => { out += d; });
         c.on('close', (code) => {
-            if (code === 0 && out.trim().startsWith('{')) {
+            if (code === 0 && out.trim()) {
                 try {
-                    const parsed = endpoint.parse(JSON.parse(out), proto);
+                    const parsed = endpoint.parse(out, proto);
                     if (parsed) {
                         resolve(parsed);
                         return;
                     }
                 } catch {
-                    // ignore JSON error
+                    // ignore parse error
                 }
             }
             resolve(null);

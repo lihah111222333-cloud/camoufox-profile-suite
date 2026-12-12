@@ -970,7 +970,11 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         if (isResidential === true && isNative === true && !isBlacklisted && !isProxyOrVpn) {
             overallScore = clampScore(overallScore + 4, overallScore);
         } else if (isDatacenter && isNative === false) {
-            overallScore = clampScore(overallScore - 6, overallScore);
+            overallScore = Math.min(clampScore(overallScore - 15, overallScore), 78);
+        } else if (isDatacenter) {
+            overallScore = Math.min(clampScore(overallScore - 10, overallScore), 85);
+        } else if (isNative === false) {
+            overallScore = Math.min(clampScore(overallScore - 8, overallScore), 86);
         }
     }
 
@@ -1054,6 +1058,10 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         recommendation = 'caution';
     }
 
+    if (overallScore !== null && recommendation === 'caution' && cautionReasonsZh.length > 0) {
+        overallScore = Math.min(overallScore, 89);
+    }
+
     const grade = overallScore === null
         ? '?'
         : overallScore >= 85 ? 'A' : overallScore >= 70 ? 'B' : overallScore >= 45 ? 'C' : 'D';
@@ -1063,6 +1071,38 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         caution: { zh: '谨慎使用', en: 'Use Caution' },
         reject: { zh: '不建议采用', en: 'Do Not Adopt' }
     };
+
+    const shortTagsZh = [];
+    const shortTagsEn = [];
+    if (recommendation === 'reject') {
+        if (spamhaus?.details?.listed || scamalytics?.details?.isBlacklistedExternal) { shortTagsZh.push('黑名单'); shortTagsEn.push('Blacklisted'); }
+        if (scamalytics?.details?.flags?.tor) { shortTagsZh.push('Tor'); shortTagsEn.push('Tor'); }
+        if (scamalytics?.details?.flags?.publicProxy || scamalytics?.details?.flags?.webProxy) { shortTagsZh.push('公共代理'); shortTagsEn.push('Open proxy'); }
+        if (googleReachable === false) { shortTagsZh.push('Google不通'); shortTagsEn.push('No Google'); }
+        if (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 75) { shortTagsZh.push(`欺诈${scamalytics.riskScore}`); shortTagsEn.push(`Fraud ${scamalytics.riskScore}`); }
+        if (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 75) { shortTagsZh.push(`风险${ippure.riskScore}`); shortTagsEn.push(`Risk ${ippure.riskScore}`); }
+    } else if (recommendation === 'caution') {
+        if (isDatacenter) { shortTagsZh.push('机房IP'); shortTagsEn.push('Datacenter'); }
+        if (isNative === false) { shortTagsZh.push('广播IP'); shortTagsEn.push('Broadcast'); }
+        if (scamalytics?.details?.flags?.vpn) { shortTagsZh.push('VPN'); shortTagsEn.push('VPN'); }
+        if (splitRoutingMismatch) { shortTagsZh.push('分流不一致'); shortTagsEn.push('Split IP'); }
+        if (tzMismatch) { shortTagsZh.push('时区偏差'); shortTagsEn.push('TZ mismatch'); }
+        if (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 45) { shortTagsZh.push(`IPPure风险${ippure.riskScore}`); shortTagsEn.push(`IPPure ${ippure.riskScore}`); }
+        if (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 40) { shortTagsZh.push(`欺诈${scamalytics.riskScore}`); shortTagsEn.push(`Fraud ${scamalytics.riskScore}`); }
+    } else {
+        if (isResidential === true && isNative === true) { shortTagsZh.push('原生住宅'); shortTagsEn.push('Native Resi'); }
+        else if (isResidential === true) { shortTagsZh.push('住宅IP'); shortTagsEn.push('Residential'); }
+        else if (isNative === true) { shortTagsZh.push('原生IP'); shortTagsEn.push('Native'); }
+        if (spamhaus?.status === 'ok' && !spamhaus?.details?.listed) { shortTagsZh.push('干净'); shortTagsEn.push('Clean'); }
+        else if (googleReachable === true) { shortTagsZh.push('连通正常'); shortTagsEn.push('Reachable'); }
+    }
+
+    const shortReasonZh = shortTagsZh.length > 0
+        ? shortTagsZh.slice(0, 2).join(' · ')
+        : (recommendation === 'adopt' ? '纯净度良好' : recommendation === 'reject' ? '风险过高' : (overallScore === null ? '部分源未返回' : '存在风控提示'));
+    const shortReasonEn = shortTagsEn.length > 0
+        ? shortTagsEn.slice(0, 2).join(' · ')
+        : (recommendation === 'adopt' ? 'Clean IP' : recommendation === 'reject' ? 'High risk' : (overallScore === null ? 'Partial data' : 'Caution'));
 
     const verdictReasonZh = recommendation === 'reject'
         ? (rejectReasonsZh.length ? rejectReasonsZh.join('；') : `综合评分过低 (${overallScore}/100)`) + '，建议更换代理 IP'
@@ -1084,6 +1124,8 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         recommendation,
         verdictLabelZh: labelMap[recommendation].zh,
         verdictLabelEn: labelMap[recommendation].en,
+        shortReasonZh,
+        shortReasonEn,
         verdictReasonZh,
         verdictReasonEn,
         reasonsZh: recommendation === 'reject' ? rejectReasonsZh : recommendation === 'caution' ? cautionReasonsZh : goodReasonsZh,
