@@ -560,10 +560,9 @@ async function runOne(idx, exit) {
   let exportWanted = false;  // 只有走到 2FA 之后的号才导出登录态（没建成的号导出的是空壳）
   try {
     // 先算账号再开浏览器：profileId 由账号推导，保证「同一账号永远同一设备」
-    const A3 = 'abcdefghijklmnopqrstuvwxyz';
-    const pick3 = () => A3[Math.floor(Math.random() * A3.length)];
-    const presetUser = pick3() + pick3() + pick3() + String(100000 + Math.floor(Math.random() * 900000));
-    const presetPass = 'Str0ng!Pass' + (1000 + Math.floor(Math.random() * 9000));
+    // 用户名 4 个字母 + 6 位数字；密码不带固定前缀（生成规则统一放在 qr-signup.mjs）
+    const presetUser = S.randomUsername();
+    const presetPass = S.randomPassword();
     const presetEmail = presetUser + '@gmail.com';
     const profileId = AP.profileIdForAccount(presetEmail);
     acctProfileId = profileId;
@@ -578,7 +577,7 @@ async function runOne(idx, exit) {
     await S.assertFingerprintCoherent(pa, { log });
     await gate('0-出口与指纹就绪', { exitSn: exit.sn, exitIp: ip });
     await pa.goto('https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp', { waitUntil: 'domcontentloaded', timeout: 60000 });
-    const { email, password } = await S.fillSignupForm(pa, { log, username: presetUser, password: presetPass });
+    const { email, password, identity } = await S.fillSignupForm(pa, { log, username: presetUser, password: presetPass });
     // 用户名被占用时表单会偷偷换一个名字，此时 profileId 与真实账号就对不上了。
     // 身份绑定是硬要求，所以直接放弃这一单、下一轮用新身份重来。
     if (email !== presetEmail) {
@@ -633,7 +632,7 @@ async function runOne(idx, exit) {
     // RECEIVE_UPLEVEL=1：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，再优雅收尾
     if (process.env.RECEIVE_UPLEVEL === '1') {
       const up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email);
-      fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+      fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
       log('#' + idx + ' === ' + email + ' 收码过 upleveling ' + (up.ok ? '成功，Gmail 可用 ✅' : '未过: ' + (up.reason || '')) + ' ===');
       if (process.env.HOLD_AFTER_DONE === '1') {
         // 跑完不关浏览器：先把登录态落盘并导出，再停在当前页；退出指令到了才交回 finally 优雅收尾
@@ -647,7 +646,7 @@ async function runOne(idx, exit) {
     // HOLD_AFTER_2FA=1：2FA 完成后停住，**不关浏览器、不访问 Gmail**。
     // 用途：让用户在「同一 IP、同一会话」下自己打开 Gmail，观察 upleveling 到底由什么触发。
     if (process.env.HOLD_AFTER_2FA === '1') {
-      const rowH = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: '2fa-done', gmailOk: false, gmailPending: true, totpSecret: totp || '', profileId, via: 'sms-dpv' };
+      const rowH = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: '2fa-done', gmailOk: false, gmailPending: true, totpSecret: totp || '', profileId, via: 'sms-dpv', identity };
       fs.appendFileSync(LEDGER, JSON.stringify(rowH) + String.fromCharCode(10), { mode: 0o600 });
       log('=== 已停在 2FA 之后（HOLD_AFTER_2FA=1）===');
       log('账号      : ' + email);
@@ -703,7 +702,7 @@ async function runOne(idx, exit) {
     // 留到需要时用「同一 profile + 密码 + TOTP」单独补更可控。
     if (process.env.SKIP_GMAIL === '1') {
       log('#' + idx + ' SKIP_GMAIL=1：跳过 Gmail，账号收尾（Gmail 待补）');
-      const row0 = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: 'final', gmailOk: false, totpSecret: totp || '', via: 'sms-dpv', profileId, profileDir: null, gmailPending: true };
+      const row0 = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: 'final', gmailOk: false, totpSecret: totp || '', via: 'sms-dpv', profileId, profileDir: null, gmailPending: true, identity };
       fs.appendFileSync(LEDGER, JSON.stringify(row0) + String.fromCharCode(10), { mode: 0o600 });
       return { ok: false, reason: 'gmail-pending' };
     }
@@ -754,7 +753,7 @@ async function runOne(idx, exit) {
       }
     } catch (e) { log('#' + idx + ' profile 保存失败: ' + String(e.message).slice(0, 80)); }
 
-    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: ip, stage: 'final', gmailOk, totpSecret: totp, via: 'sms-dpv', profileId, profileDir: savedProfileDir, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: ip, stage: 'final', gmailOk, totpSecret: totp, via: 'sms-dpv', profileId, profileDir: savedProfileDir, identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
     log('#' + idx + ' === ' + email + ' Gmail=' + (gmailOk ? '可用' : '未进') + ' 2FA=' + (totp ? '已绑' : '未绑') + ' ===');
     return { ok: gmailOk, email, gmailOk };
   } finally {

@@ -30,6 +30,49 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 
 const rnd = (n) => Math.floor(Math.random() * n);
 const ALPHA = 'abcdefghijkmnpqrstuvwxyz';
 
+// 注册身份要发散：此前所有号都是 John Smith / Female / 1990-03-12，等于给站点送了一个现成的聚类特征。
+// 名字以越南常用名为主（出口在越南）、混三成英文常用名，全部 ASCII，避免不同键盘/区域下输入出问题；
+// 生日在 1985–2004 年间随机（建号时 22–41 岁），日取 1–28 保证每个月都合法；性别随机。
+const FIRST_NAMES_VN = ['Minh', 'Anh', 'Linh', 'Quang', 'Hieu', 'Tuan', 'Ngoc', 'Bao', 'Duc', 'Khanh', 'Hung', 'Son', 'Nam', 'Hoa', 'Thao', 'Huong', 'Mai', 'Lan', 'Trang', 'Thu', 'Ha', 'Vy', 'Khoa', 'Duy', 'Long', 'Phuc', 'Tien', 'Thanh', 'Huy', 'Manh', 'Nhi', 'Uyen', 'Chau', 'Giang', 'Chi', 'Dung', 'Phong', 'Tam', 'Xuan', 'Yen'];
+const LAST_NAMES_VN = ['Nguyen', 'Tran', 'Le', 'Pham', 'Hoang', 'Vu', 'Dang', 'Bui', 'Do', 'Ngo', 'Duong', 'Dao', 'Dinh', 'Vuong', 'Phan', 'Trinh', 'Luong', 'Ly', 'Ton', 'Vo'];
+const FIRST_NAMES_EN = ['James', 'Mary', 'Robert', 'Patricia', 'Jennifer', 'Michael', 'Linda', 'David', 'Elizabeth', 'William', 'Richard', 'Susan', 'Joseph', 'Jessica', 'Thomas', 'Sarah', 'Daniel', 'Karen', 'Matthew', 'Lisa', 'Anthony', 'Nancy', 'Mark', 'Sandra', 'Steven', 'Ashley', 'Emily', 'Andrew', 'Joshua', 'Michelle', 'Kenneth', 'Carol', 'Kevin', 'Amanda', 'Brian', 'Melissa', 'Timothy', 'Stephanie', 'Ronald', 'Rebecca', 'Edward', 'Laura', 'Helen', 'Ryan', 'Anna', 'Victor', 'Julia'];
+const LAST_NAMES_EN = ['Smith', 'Johnson', 'Williams', 'Brown', 'Jones', 'Garcia', 'Miller', 'Davis', 'Rodriguez', 'Martinez', 'Wilson', 'Anderson', 'Taylor', 'Thomas', 'Moore', 'Jackson', 'Martin', 'Lee', 'Thompson', 'White', 'Harris', 'Clark', 'Lewis', 'Robinson', 'Walker', 'Young', 'Allen', 'King', 'Wright', 'Scott', 'Torres', 'Hill', 'Flores', 'Green', 'Adams', 'Nelson', 'Baker', 'Hall', 'Rivera', 'Campbell', 'Mitchell', 'Carter', 'Roberts', 'Gomez', 'Phillips', 'Evans', 'Turner', 'Diaz', 'Parker'];
+const GENDERS = ['Female', 'Male'];
+
+/** 用户名：4 个随机字母 + 6 位数字（如 kqzm482139）。实测常见人名前缀一连几次都被判「已被占用」，随机串一次即过 */
+export function randomUsername() {
+    return Array.from({ length: 4 }, () => ALPHA[rnd(ALPHA.length)]).join('') + String(100000 + rnd(900000));
+}
+
+const PASS_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const PASS_LOWER = ALPHA;
+const PASS_DIGITS = '0123456789';
+const PASS_SYMBOLS = '!@#$%&*?';
+/** 密码：不带固定前缀。8~10 个大小写字母 + 5 位数字 + 1 个符号，字符顺序打乱（填入用 fill，不涉及键盘布局） */
+export function randomPassword() {
+    const chars = [];
+    for (let i = 0; i < 2; i += 1) chars.push(PASS_UPPER[rnd(PASS_UPPER.length)], PASS_LOWER[rnd(PASS_LOWER.length)]);
+    for (let i = 0, n = 4 + rnd(3); i < n; i += 1) { const set = Math.random() < 0.5 ? PASS_UPPER : PASS_LOWER; chars.push(set[rnd(set.length)]); }
+    for (let i = 0; i < 5; i += 1) chars.push(PASS_DIGITS[rnd(PASS_DIGITS.length)]);
+    chars.push(PASS_SYMBOLS[rnd(PASS_SYMBOLS.length)]);
+    for (let i = chars.length - 1; i > 0; i -= 1) { const j = rnd(i + 1); const t = chars[i]; chars[i] = chars[j]; chars[j] = t; }
+    // 首位保持是字母（部分站点不接受以数字或符号开头的密码），其余位置完全随机
+    if (!/[A-Za-z]/.test(chars[0])) { const k = chars.findIndex((c) => /[A-Za-z]/.test(c)); const t = chars[0]; chars[0] = chars[k]; chars[k] = t; }
+    return chars.join('');
+}
+
+/** 随机生成一套注册身份；调用方也可以只指定其中几项，其余仍随机 */
+export function randomIdentity() {
+    const first = Math.random() < 0.7 ? FIRST_NAMES_VN : FIRST_NAMES_EN;
+    const last = first === FIRST_NAMES_VN ? LAST_NAMES_VN : LAST_NAMES_EN;
+    return {
+        firstName: first[rnd(first.length)],
+        lastName: last[rnd(last.length)],
+        gender: GENDERS[rnd(GENDERS.length)],
+        birthday: { year: String(1985 + rnd(20)), month: MONTHS[rnd(MONTHS.length)], day: String(1 + rnd(28)) },
+    };
+}
+
 export const QR_LEDGER = path.resolve(process.cwd(), 'farm/state/accounts-qr.jsonl');
 export const QR_SCAN_TIMEOUT_MS = Number(process.env.QR_SCAN_TIMEOUT_MS || 600000);
 
@@ -105,35 +148,38 @@ async function waitStage(page, prev, ms) {
  * 走完注册表单（姓名 → 生日性别 → 用户名 → 密码），返回 { email, password }
  * 注意：这里不碰手机验证，调用方拿到二维码后自己决定用扫码还是别的方式。
  */
-export async function fillSignupForm(page, { log = () => {}, firstName = 'John', lastName = 'Smith', username: presetUsername = null, password: presetPassword = null } = {}) {
-    const b3 = Array.from({ length: 3 }, () => ALPHA[rnd(ALPHA.length)]).join('');
+export async function fillSignupForm(page, { log = () => {}, firstName = null, lastName = null, gender = null, birthday = null, username: presetUsername = null, password: presetPassword = null } = {}) {
     // 允许调用方预先指定用户名/密码：这样能在启动浏览器前算出账号，
     // 从而用「按账号推导的 profileId」启动同一设备（同账号 = 同指纹 + 同 cookie）
-    let username = presetUsername || (b3 + (100000 + rnd(900000)));
-    const password = presetPassword || ('Str0ng!Pass' + (1000 + rnd(9000)));
+    let username = presetUsername || randomUsername();
+    const password = presetPassword || randomPassword();
 
     await page.waitForSelector('input[name="firstName"]', { timeout: 30000 });
-    await page.locator('input[name="firstName"]').fill(firstName);
-    await page.locator('input[name="lastName"]').fill(lastName);
+    // 没指定的字段随机取；最终这套身份随表单完成一起落账（以后找回账号时要用同一套）
+    const base = randomIdentity();
+    const identity = { firstName: firstName || base.firstName, lastName: lastName || base.lastName, gender: gender || base.gender, birthday: birthday || base.birthday };
+    await page.locator('input[name="firstName"]').fill(identity.firstName);
+    await page.locator('input[name="lastName"]').fill(identity.lastName);
     await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
     await waitStage(page, 'name', 15000);
 
     // 生日页可能因代理/渲染延迟晚出现：先等它就绪再填，避免 locator 30s 超时直接判失败
     await page.waitForSelector('input#day', { timeout: 45000 });
-    await page.locator('input#day').fill('12');
-    await page.locator('input#year').fill('1990');
+    await page.locator('input#day').fill(String(identity.birthday.day));
+    await page.locator('input#year').fill(String(identity.birthday.year));
     await page.locator('div[role="combobox"]').nth(0).click();
     await page.waitForTimeout(600);
-    await page.locator('ul[aria-label="Month"] li[role="option"]').filter({ hasText: MONTHS[2] }).first().click();
+    await page.locator('ul[aria-label="Month"] li[role="option"]').filter({ hasText: identity.birthday.month }).first().click();
     await page.locator('div[role="combobox"]').nth(1).click();
     await page.waitForTimeout(600);
-    await page.locator('ul[aria-label="Gender"] li[role="option"]').filter({ hasText: 'Female' }).first().click();
+    // hasText 传字符串是不分大小写的子串匹配，'Male' 会同时命中 Female；这里用整词匹配
+    await page.locator('ul[aria-label="Gender"] li[role="option"]').filter({ hasText: new RegExp('^' + identity.gender + '$', 'i') }).first().click();
     await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
     await waitStage(page, 'birthday', 15000);
 
     let st = await domStage(page);
     for (let i = 0; i < 6 && st === 'username'; i += 1) {
-        if (i > 0) username = presetUsername || (b3 + (100000 + rnd(900000)));
+        if (i > 0) username = presetUsername || randomUsername();
         await page.locator('input[name="Username"]').fill(username);
         await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
         st = (await waitStage(page, 'username', 9000)) || (await domStage(page));
@@ -149,7 +195,7 @@ export async function fillSignupForm(page, { log = () => {}, firstName = 'John',
 
     const email = username + '@gmail.com';
     // ★ 硬闸：先落盘并回读校验，验不过就抛错，绝不在无凭据情况下继续
-    appendLedger({ ts: new Date().toISOString(), email, password, stage: 'form-done', via: 'qr' });
+    appendLedger({ ts: new Date().toISOString(), email, password, stage: 'form-done', via: 'qr', ...identity });
     let readBack = false;
     try {
         const all = fs.readFileSync(QR_LEDGER, 'utf8').trim().split('\n');
@@ -157,8 +203,8 @@ export async function fillSignupForm(page, { log = () => {}, firstName = 'John',
         readBack = last && last.email === email && last.password === password;
     } catch (e) { readBack = false; }
     if (!readBack) throw new Error('密码回读校验失败，中止（不允许在无凭据情况下继续）');
-    log('① 表单完成 ' + email + ' | 密码已落盘并回读校验 OK');
-    return { email, password };
+    log('① 表单完成 ' + email + ' | 身份 ' + identity.firstName + ' ' + identity.lastName + ' · ' + identity.gender + ' · ' + identity.birthday.year + '-' + identity.birthday.month + '-' + identity.birthday.day + ' | 密码已落盘并回读校验 OK');
+    return { email, password, identity };
 }
 
 /**
