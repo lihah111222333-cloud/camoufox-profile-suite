@@ -14,7 +14,6 @@ const QR = await import(ROOT + '/farm/core/qr-verify.mjs');
 const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 const profileId = AP.profileIdForAccount(EMAIL);
-const statePath = path.join(process.env.HOME, '.local/state/gmail-account-creator/profiles', profileId, 'storage-state.json');
 const raw = await curl(['-s','--max-time','25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
 let entry = '', sn = '';
 // HONOR_EXIT_SN：优先用「建号那条隧道」（一账号一 IP 的规则），没有才随便挑
@@ -30,13 +29,11 @@ log('出口: ' + sn);
 const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1280, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
 const proxy = entry.replace('socks5h://','socks5://');
 
-const A = await createAndStartProfile(profileId, proxy, P);
+// 同设备同登录态：复用账号名下已有的原生 profile，登录态由框架按 profile 自动加载
+const A = (await AP.openAccountBrowser({ email: EMAIL, proxy, options: P, log })).session;
 let ok = false;
 try {
   const pa = await A.getPage();
-  if (fs.existsSync(statePath)) {
-    try { const st = JSON.parse(fs.readFileSync(statePath, 'utf8')); await pa.context().addCookies(st.cookies || []); log('注入 ' + (st.cookies||[]).length + ' 条 cookie'); } catch { /* ignore */ }
-  }
   // LOGIN_FIRST：cookie 只能到「选择账号」，还需要一次密码 + TOTP。
   // 用 gmail-2fa 的 loginWithTotp（它内部有风控熔断：撞到风控会直接抛）。
   const EMAIL_PASS = process.env.V_PASS || '';

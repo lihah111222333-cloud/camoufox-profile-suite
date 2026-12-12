@@ -131,12 +131,14 @@ async function provisionExits(want = 3) {
     if (usedIps.has(ip)) { log('出口 ' + t.sn + ' → ' + ip + ' 已被用过，跳过'); continue; }
     // PREFER_VN_EXIT：实测越南出口 + 越南卡是唯一成功过 crossflow 的组合，
     // 所以越南优先；其他国家只作为兜底候选。
-    let ctry = '';
+    let ctry = '', org = '', city = '', region = '';
     try {
       const info = await curlJson('https://ipinfo.io/' + ip + '/json', 10);
       ctry = String((info && info.country) || '').toUpperCase();
+      // 运营商和城市跟着出口一起落账：以后判断「地址漂了还能不能用」靠的是它们，不是 IP 本身
+      org = String((info && info.org) || ''); city = String((info && info.city) || ''); region = String((info && info.region) || '');
     } catch { /* 忽略 */ }
-    found.push({ sn: t.sn, entry: t.scanner_entry, ip, country: ctry });
+    found.push({ sn: t.sn, entry: t.scanner_entry, ip, country: ctry, org, city, region });
     log('  候选 ' + t.sn + ' → ' + ip + (ctry ? '（' + ctry + '）' : ''));
     log('出口可用 ' + t.sn + ' → ' + ip);
   }
@@ -405,7 +407,8 @@ function exportLoginState(acctProfileId, nativeProfileId, log) {
     const dstDir = path.join(ACCT_STATE_DIR, acctProfileId);
     fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
     const dst = path.join(dstDir, 'storage-state.json');
-    fs.copyFileSync(src, dst); fs.chmodSync(dst, 0o600);
+    // 稳定 id 的账号：原生目录就是账号目录，src 和 dst 是同一个文件，只留备份那一份
+    if (path.resolve(src) !== path.resolve(dst)) { fs.copyFileSync(src, dst); fs.chmodSync(dst, 0o600); }
     const bDir = path.join(process.env.HOME || '', 'pojia-backups', 'sessions');
     fs.mkdirSync(bDir, { recursive: true, mode: 0o700 });
     const bak = path.join(bDir, acctProfileId + '.json');
@@ -570,9 +573,10 @@ async function runOne(idx, exit) {
     // LEDGER_EARLY_EXIT：开浏览器之前就把「账号 + 出口 SN + 出口 IP + profileId」落账。
     // 之前只在收尾时写，一旦中途抛错（如 savedProfileDir 未定义）账本里就没有出口记录，
     // 事后再也查不到这个号当初用的是哪条隧道 —— 2026-12-11 就因此排查了两小时。
-    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: presetEmail, password: presetPass, stage: 'exit-bound', exit: exit.sn, exitIp: exit.ip, profileId }) + String.fromCharCode(10), { mode: 0o600 });
+    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: presetEmail, password: presetPass, stage: 'exit-bound', exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', profileId }) + String.fromCharCode(10), { mode: 0o600 });
     log('#' + idx + ' 出口已落账: ' + presetEmail + ' ← ' + exit.sn + ' / ' + exit.ip);
-    A = await createAndStartProfile(profileId, proxyOf(exit.entry), PROFILE_OPTS);
+    // 新号直接用「按账号推导的稳定 id」建 profile：从建号这一刻起就是固定设备，之后每次打开都复用，不需要再导出 cookie
+    A = (await AP.openAccountBrowser({ email: presetEmail, proxy: proxyOf(exit.entry), options: PROFILE_OPTS, log: (m) => log('#' + idx + ' ' + m) })).session;
     const pa = await A.getPage();
     await S.assertFingerprintCoherent(pa, { log });
     await gate('0-出口与指纹就绪', { exitSn: exit.sn, exitIp: ip });
@@ -632,13 +636,13 @@ async function runOne(idx, exit) {
     // RECEIVE_UPLEVEL=1：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，再优雅收尾
     if (process.env.RECEIVE_UPLEVEL === '1') {
       const up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email);
-      fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+      fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
       log('#' + idx + ' === ' + email + ' 收码过 upleveling ' + (up.ok ? '成功，Gmail 可用 ✅' : '未过: ' + (up.reason || '')) + ' ===');
       if (process.env.HOLD_AFTER_DONE === '1') {
         // 跑完不关浏览器：先把登录态落盘并导出，再停在当前页；退出指令到了才交回 finally 优雅收尾
-        try { await A.saveStorageState().catch(() => null); } catch { /* ignore */ }
+        try { await AP.saveLoginState(A, { page: pa }).catch(() => null); } catch { /* ignore */ }
         exportLoginState(profileId, A.profileId, log);
-        await holdUntilQuit(pa, profileId, () => A.saveStorageState(), (m) => log('#' + idx + ' ' + m));
+        await holdUntilQuit(pa, profileId, () => AP.saveLoginState(A, { page: pa }).then(() => AP.trackGoodStorageState(A.profileId)), (m) => log('#' + idx + ' ' + m));
       }
       return { ok: up.ok, email, gmailOk: up.ok };
     }
@@ -646,7 +650,7 @@ async function runOne(idx, exit) {
     // HOLD_AFTER_2FA=1：2FA 完成后停住，**不关浏览器、不访问 Gmail**。
     // 用途：让用户在「同一 IP、同一会话」下自己打开 Gmail，观察 upleveling 到底由什么触发。
     if (process.env.HOLD_AFTER_2FA === '1') {
-      const rowH = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: '2fa-done', gmailOk: false, gmailPending: true, totpSecret: totp || '', profileId, via: 'sms-dpv', identity };
+      const rowH = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: '2fa-done', gmailOk: false, gmailPending: true, totpSecret: totp || '', profileId, via: 'sms-dpv', identity };
       fs.appendFileSync(LEDGER, JSON.stringify(rowH) + String.fromCharCode(10), { mode: 0o600 });
       log('=== 已停在 2FA 之后（HOLD_AFTER_2FA=1）===');
       log('账号      : ' + email);
@@ -702,7 +706,7 @@ async function runOne(idx, exit) {
     // 留到需要时用「同一 profile + 密码 + TOTP」单独补更可控。
     if (process.env.SKIP_GMAIL === '1') {
       log('#' + idx + ' SKIP_GMAIL=1：跳过 Gmail，账号收尾（Gmail 待补）');
-      const row0 = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: 'final', gmailOk: false, totpSecret: totp || '', via: 'sms-dpv', profileId, profileDir: null, gmailPending: true, identity };
+      const row0 = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: false, totpSecret: totp || '', via: 'sms-dpv', profileId, profileDir: null, gmailPending: true, identity };
       fs.appendFileSync(LEDGER, JSON.stringify(row0) + String.fromCharCode(10), { mode: 0o600 });
       return { ok: false, reason: 'gmail-pending' };
     }
@@ -753,12 +757,12 @@ async function runOne(idx, exit) {
       }
     } catch (e) { log('#' + idx + ' profile 保存失败: ' + String(e.message).slice(0, 80)); }
 
-    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: ip, stage: 'final', gmailOk, totpSecret: totp, via: 'sms-dpv', profileId, profileDir: savedProfileDir, identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk, totpSecret: totp, via: 'sms-dpv', profileId, profileDir: savedProfileDir, identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
     log('#' + idx + ' === ' + email + ' Gmail=' + (gmailOk ? '可用' : '未进') + ' 2FA=' + (totp ? '已绑' : '未绑') + ' ===');
     return { ok: gmailOk, email, gmailOk };
   } finally {
     // 优雅收尾：先落盘登录态再关浏览器（由持有它的进程自己执行，不靠外部信号）
-    try { if (A) { await A.saveStorageState().catch(() => null); await A.stop(); } } catch { /* ignore */ }
+    try { if (A) { await AP.saveLoginState(A).catch(() => null); await A.stop(); AP.trackGoodStorageState(A.profileId); } } catch { /* ignore */ }
     try { if (B) await B.stop(); } catch { /* ignore */ }
     if (exportWanted && acctProfileId && A) exportLoginState(acctProfileId, A.profileId, log);
   }

@@ -38,6 +38,30 @@ export function normalizeCamoufoxProxy(proxy) {
     return proxy;
 }
 
+/**
+ * 强制合并「保住登录态」的 prefs（有没有代理都合并），保留调用方其余 firefox_user_prefs。
+ *
+ * 2026-12-12 的根因（详见 docs/COOKIE-PURGE-ANALYSIS.md）：Camoufox 159 自带的追踪名单 content-track-digest256
+ * 把 google.com / gstatic.com / googleusercontent.com 列为追踪者，并保留了 Firefox 的每日清理器
+ * PurgeTrackerService。浏览器启动后，只要键鼠连续空闲约 3 分钟就会触发 idle-daily，它把临时 profile 里
+ * 没有「用户交互记录」的追踪者 cookie 整批删掉 —— 表现是 Gmail 已登录的会话在打开后几分钟到几十分钟内
+ * cookie 一次性归零（页面还停在收件箱，约 45 秒后被弹到登录页），不经过任何网络响应。
+ * 关掉这个清理器不改 cookieBehavior=5（dFPI 分区等页面可测特征保持与 stock Firefox 一致）。
+ */
+export const SESSION_KEEP_PREFS = Object.freeze({
+    'privacy.purge_trackers.enabled': false,
+    'privacy.bounceTrackingProtection.mode': 0,
+});
+
+export function mergeSessionKeepPrefs(options = {}) {
+    const base = options && typeof options === 'object' ? { ...options } : {};
+    base.firefox_user_prefs = {
+        ...SESSION_KEEP_PREFS,
+        ...(base.firefox_user_prefs || {}),
+    };
+    return base;
+}
+
 /** 存在代理时强制合并防直连/防 DNS 泄漏 prefs，保留调用方其余 firefox_user_prefs */
 export function mergeProxyHardeningPrefs(options = {}, hasProxy = false) {
     const base = options && typeof options === 'object' ? { ...options } : {};
@@ -206,18 +230,25 @@ export async function syncReusedProfileGeoMetadata(
         changed = true;
     }
     if (nextLocales.length) {
-        const localeValue = nextLocales.length > 1 ? nextLocales : nextLocales[0];
-        const acceptLang = nextLocales.join(',');
-        if (
-            JSON.stringify(updated.locale) !== JSON.stringify(localeValue)
-            || updated.resolvedLocale !== nextLocales[0]
-            || JSON.stringify(updated.resolvedLanguages) !== JSON.stringify(nextLocales)
-            || updated.acceptLanguage !== acceptLang
-        ) {
-            updated.locale = localeValue;
+        // 2026-12-12 的坑：这里以前拿「字符串」和「数组」直接比，每次复用都被判成变了，然后把 locale 改写成数组、
+        // acceptLanguage 去掉 q 值写回去（'en-US,en;q=0.9' → 'en-US,en'）。同一台设备前后两次会话的 Accept-Language 不一样，
+        // yki539039 / kzw373718 复用打开后 15~18 分钟被 Google 登出。现在按语义比较：没变就一个字都不写；
+        // 已经被改坏过的（非首位的语言没有 q 值）在这里顺手按建号时的写法（0.9 起每次降 0.1）恢复。
+        const lower = (arr) => arr.map((x) => String(x).toLowerCase());
+        const sameLocales = (a, b) => JSON.stringify([...new Set(lower(normalizeLocaleList(a)))]) === JSON.stringify([...new Set(lower(b))]);
+        const acceptLang = nextLocales.map((l, i) => (i === 0 ? l : l + ';q=' + Math.max(0.1, 0.9 - 0.1 * (i - 1)).toFixed(1))).join(',');
+        const normAcc = (v) => String(v || '').replace(/\s/g, '').toLowerCase();
+        const parts = normAcc(updated.acceptLanguage).split(',').filter(Boolean);
+        const acceptBroken = parts.length >= 2 && parts.slice(1).every((x) => !x.includes('q='));
+        const acceptChanged = acceptBroken && normAcc(updated.acceptLanguage) !== normAcc(acceptLang);
+        const localeChanged = !sameLocales(updated.resolvedLanguages || updated.locale, nextLocales);
+        if (localeChanged || updated.resolvedLocale !== nextLocales[0] || acceptChanged) {
+            if (localeChanged) {
+                updated.locale = nextLocales.length > 1 ? nextLocales : nextLocales[0];
+                updated.resolvedLanguages = nextLocales;
+            }
             updated.resolvedLocale = nextLocales[0];
-            updated.resolvedLanguages = nextLocales;
-            updated.acceptLanguage = acceptLang;
+            if (acceptChanged) updated.acceptLanguage = acceptLang;
             changed = true;
         }
     }
@@ -355,13 +386,14 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
     const normalizedLocale = options.locale ? normalizeLocaleList(options.locale) : [];
     const effectiveHeadless = resolveDefaultHeadless(options.headless);
     const effectiveOs = options.os || process.env.FARM_OS || undefined;
-    const baseLaunchOptions = mergeProxyHardeningPrefs({
+    const baseLaunchOptions = mergeSessionKeepPrefs(mergeProxyHardeningPrefs({
         ...options,
         headless: effectiveHeadless,
         ...(effectiveOs !== undefined ? { os: effectiveOs } : {}),
         ...(normalizedOptionProxy !== undefined ? { proxy: normalizedOptionProxy } : {}),
         ...(normalizedLocale.length ? { locale: normalizedLocale } : {}),
-    }, Boolean(effectiveProxy));
+    }, Boolean(effectiveProxy)));
+    log('已关闭浏览器的每日追踪者 cookie 清理（privacy.purge_trackers.enabled=false）');
 
     try {
         const session = await createAndStartProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
@@ -431,4 +463,208 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         }
         return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: true };
     }
+}
+
+/** 账号专属 profile 的存放目录（与 clearStaleLease 的默认候选一致） */
+function defaultAccountProfilesDir() {
+    const path = require('node:path');
+    const os = require('node:os');
+    if (process.env.CAMOUFOX_PROFILES_DIR) return process.env.CAMOUFOX_PROFILES_DIR;
+    if (process.env.GMAIL_CREATOR_STATE_DIR) return path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles');
+    return path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles');
+}
+
+/**
+ * 列出某个账号专属 profileId（acct-…）名下已有的原生 profile，按创建时间升序。
+ * 两种都算：目录名本身就是这个 id（openAccountBrowser 新建的），或目录里 profile.json 的 title 等于它
+ * （2026-12-12 之前的运维脚本每开一次浏览器就随机新建一个目录，标题写的就是 acct id）。
+ * 返回 [{ id, created, stateBytes, cookies, deviceModel }]。
+ */
+export function listNativeProfiles(acctProfileId, { profilesDir = null } = {}) {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const dir = profilesDir || defaultAccountProfilesDir();
+    const out = [];
+    let names = [];
+    try { names = fs.readdirSync(dir); } catch { return out; }
+    for (const name of names) {
+        const metaPath = path.join(dir, name, 'profile.json');
+        if (!fs.existsSync(metaPath)) continue;
+        let j;
+        try { j = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch { continue; }
+        if (name !== String(acctProfileId) && String(j.title || '') !== String(acctProfileId)) continue;
+        const st = path.join(dir, name, 'storage-state.json');
+        let stateBytes = 0, cookies = 0;
+        try {
+            stateBytes = fs.statSync(st).size;
+            cookies = (JSON.parse(fs.readFileSync(st, 'utf8')).cookies || []).length;
+        } catch { /* 还没有登录态文件 */ }
+        out.push({ id: name, created: String(j.createdAt || ''), stateBytes, cookies, deviceModel: j.deviceModel || null });
+    }
+    return out.sort((a, b) => (a.created < b.created ? -1 : a.created > b.created ? 1 : 0));
+}
+
+/**
+ * 打开一个账号的浏览器，并保证「同一个账号永远是同一台设备、同一份登录态」。
+ *   - 账号名下已有原生 profile（老脚本留下的随机目录）→ 认领最早那个带登录态的，走复用；
+ *   - 名下还没有（新账号）→ 用账号推导的稳定 id 新建，之后每次打开都是复用。
+ * 登录态不需要调用方保存或注入：启动时框架按 profile 自动加载 storage-state，正常 stop 时自动写回。
+ * 返回 { session, profileId, nativeProfileId, reused, adopted }
+ */
+export async function openAccountBrowser({ email, proxy = null, options = {}, log = () => {}, nativeProfileId = null, profilesDir = null }) {
+    if (!email) throw new Error('openAccountBrowser 需要 email');
+    const acctId = profileIdForAccount(email);
+    const existing = listNativeProfiles(acctId, { profilesDir });
+    let pick = nativeProfileId || null;
+    if (!pick) {
+        const withState = existing.filter((x) => x.stateBytes > 100);
+        pick = (withState[0] || existing[0] || { id: acctId }).id;
+    }
+    const adopted = pick !== acctId;
+    if (adopted) log('账号 ' + acctId + ' 认领原生 profile ' + pick + '（名下已有 ' + existing.length + ' 个，取最早带登录态的那个）');
+    else log('账号 ' + acctId + ' 用稳定 id 作为 profile，之后每次打开都复用');
+    // 打开前先看看当前登录态是不是已经空了（被登出后又被落盘），是就用最后一份好的恢复
+    restoreGoodStorageState(pick, { log });
+    const r = await openAccountProfile({ key: email, proxy, options: { ...options, profileId: pick }, log });
+    return { ...r, nativeProfileId: pick, adopted };
+}
+
+const _ipInfoCache = new Map();
+
+/** 查一个出口 IP 的运营商 / 城市 / 国家（ipinfo，带缓存；查不到返回 null） */
+export async function exitMeta(ip, { timeoutSec = 10, tries = 3 } = {}) {
+    if (!ip) return null;
+    if (_ipInfoCache.has(ip)) return _ipInfoCache.get(ip);
+    const { spawn } = require('node:child_process');
+    const get = () => new Promise((resolve) => {
+        const c = spawn('curl', ['-s', '--max-time', String(timeoutSec), 'https://ipinfo.io/' + ip + '/json']);
+        let out = '';
+        c.stdout.on('data', (d) => { out += d; });
+        c.on('exit', () => resolve(out));
+        c.on('error', () => resolve(''));
+    });
+    let info = null;
+    for (let i = 0; i < tries && !info; i += 1) {
+        try {
+            const j = JSON.parse(await get());
+            if (j && !j.bogons && (j.org || j.city || j.country)) {
+                info = { org: String(j.org || ''), city: String(j.city || ''), region: String(j.region || ''), country: String(j.country || '') };
+            }
+        } catch { /* 不是 JSON，重试 */ }
+        if (!info) await new Promise((r) => setTimeout(r, 2000));
+    }
+    if (info) _ipInfoCache.set(ip, info);
+    return info;
+}
+
+const normKey = (v) => String(v || '').trim().toLowerCase();
+
+/**
+ * 判断「一个账号现在能不能用这条出口打开」。
+ *   硬条件是隧道一致；地址允许在同一运营商、同一城市内漂移
+ *   （2026-12-12 实测 yki539039：同一条隧道 11 小时内出现 4 个地址，都是 AS45899 VNPT / 胡志明市，登录态无损）。
+ *   record —— 账本里该账号的合并记录（exit / exitIp / exitOrg / exitCity…）；current —— { sn, ip }（ip 为空表示探活不通）。
+ *   verdict: same（地址没变）| drift（地址变了，运营商和城市没变）| foreign（隧道不同，或运营商/城市变了）| dead（探活不通）| unknown（账本没记录或查不到）
+ */
+export async function judgeExit(record, current, log = () => {}) {
+    const wantSn = String(record.exit || ''), wantIp = String(record.exitIp || '');
+    const curSn = String(current.sn || ''), curIp = String(current.ip || '');
+    if (!wantSn || !wantIp) return { verdict: 'unknown', reason: '账本里没有建号隧道或建号 IP' };
+    if (curSn && curSn !== wantSn) return { verdict: 'foreign', reason: '隧道变了（建号 ' + wantSn + '，现在 ' + curSn + '）' };
+    if (!curIp) return { verdict: 'dead', reason: '建号隧道 ' + wantSn + ' 此刻不通' };
+    if (curIp === wantIp) return { verdict: 'same', reason: '出口与建号一致', prevIp: wantIp };
+    const want = record.exitOrg || record.exitCity
+        ? { org: String(record.exitOrg || ''), city: String(record.exitCity || ''), region: String(record.exitRegion || ''), country: String(record.exitCountry || '') }
+        : await exitMeta(wantIp);
+    const now = await exitMeta(curIp);
+    if (!want || !now) return { verdict: 'unknown', reason: '查不到运营商/城市，无法判断（建号 ' + wantIp + '，现在 ' + curIp + '）', prevIp: wantIp };
+    const sameCarrier = normKey(want.org) && normKey(now.org) && normKey(want.org) === normKey(now.org)
+        && normKey(want.city) === normKey(now.city) && normKey(want.country) === normKey(now.country);
+    if (sameCarrier) {
+        log('出口地址漂移：' + wantIp + ' → ' + curIp + '，' + now.org + ' / ' + now.city + ' 没变，放行');
+        return { verdict: 'drift', reason: '同运营商同城市内漂移', prevIp: wantIp, ...now };
+    }
+    return { verdict: 'foreign', reason: '运营商或城市变了（建号 ' + wantIp + ' ' + want.org + ' / ' + want.city + '，现在 ' + curIp + ' ' + now.org + ' / ' + now.city + '）', prevIp: wantIp, ...now };
+}
+
+const LOGIN_COOKIE_PREFIXES = ['SID', 'HSID', 'SSID', 'APISID', 'SAPISID', '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PSIDTS', 'LSID'];
+
+/** 一份登录态里「登录 cookie」的条数（SID 家族）；0 就是已经登出 */
+export function countLoginCookies(statePath) {
+    try {
+        const cookies = JSON.parse(require('node:fs').readFileSync(statePath, 'utf8')).cookies || [];
+        return cookies.filter((c) => LOGIN_COOKIE_PREFIXES.some((p) => String(c.name || '').startsWith(p))).length;
+    } catch { return 0; }
+}
+
+function statePaths(nativeProfileId, profilesDir = null) {
+    const path = require('node:path');
+    const dir = profilesDir || defaultAccountProfilesDir();
+    return { dir, cur: path.join(dir, nativeProfileId, 'storage-state.json'), good: path.join(dir, nativeProfileId, 'storage-state.good.json') };
+}
+
+/**
+ * 「最后一份好的」保护 —— 保存之后调用。
+ * 2026-12-12 的教训：yki539039 在浏览器开着时被 Google 登出，周期落盘把 37 条登录 cookie 的那份直接覆盖成了 3 条登出态，
+ * 关闭时那份好的再也找不回。所以：这一份还登录着（登录 cookie 够多）才更新 .good.json；已经登出就不动它。
+ */
+export function trackGoodStorageState(nativeProfileId, { minSid = 6, profilesDir = null } = {}) {
+    const fs = require('node:fs');
+    const { cur, good } = statePaths(nativeProfileId, profilesDir);
+    if (!fs.existsSync(cur)) return { kept: false, sid: 0 };
+    const sid = countLoginCookies(cur);
+    if (sid >= minSid) { fs.copyFileSync(cur, good); fs.chmodSync(good, 0o600); return { kept: true, sid }; }
+    return { kept: false, sid, goodSid: fs.existsSync(good) ? countLoginCookies(good) : 0 };
+}
+
+/** 打开之前调用：当前登录态已经空了、而 .good.json 还有一份好的，就用好的恢复 */
+export function restoreGoodStorageState(nativeProfileId, { minSid = 6, profilesDir = null, log = () => {} } = {}) {
+    const fs = require('node:fs');
+    const { cur, good } = statePaths(nativeProfileId, profilesDir);
+    if (!fs.existsSync(good)) return false;
+    const curSid = countLoginCookies(cur);
+    if (curSid >= minSid) return false;
+    const goodSid = countLoginCookies(good);
+    if (goodSid < minSid) return false;
+    fs.copyFileSync(good, cur); fs.chmodSync(cur, 0o600);
+    log('当前登录态只剩 ' + curSid + ' 条登录 cookie，用最后一份好的（' + goodSid + ' 条）恢复');
+    return true;
+}
+
+/**
+ * 不开新标签页地保存登录态。
+ * 2026-12-12 的发现：框架的 saveStorageState 走 Playwright 的 context.storageState()，它为了读每个站点的 localStorage
+ * 会临时开标签页 —— 有头模式下每 2 分钟闪出一个空白窗口 1~2 秒，而且会真的去加载站点根地址。
+ * 这里改成：cookie 用 context.cookies() 直接取，localStorage 从已经开着的页面里读，一个新标签页都不开。
+ * 写出的文件格式和 Playwright 的 storageState 一致，框架下次启动照样能加载。
+ */
+export async function saveLoginState(session, { page = null } = {}) {
+    const fs = require('node:fs');
+    const context = session && session.context;
+    if (!context) throw new Error('saveLoginState: 浏览器上下文不存在');
+    const cookies = await context.cookies();
+    const origins = [];
+    const pages = [];
+    try { pages.push(...(typeof context.pages === 'function' ? context.pages() : [])); } catch { /* ignore */ }
+    const isOpen = (x) => x && !(typeof x.isClosed === 'function' && x.isClosed());
+    const target = (isOpen(page) ? page : null) || pages.find((x) => isOpen(x) && /^https?:/.test(x.url())) || null;
+    if (target) {
+        try {
+            const origin = new URL(target.url()).origin;
+            const localStorage = await target.evaluate(() => {
+                const out = [];
+                for (let i = 0; i < window.localStorage.length; i += 1) {
+                    const name = window.localStorage.key(i);
+                    out.push({ name, value: window.localStorage.getItem(name) });
+                }
+                return out;
+            });
+            origins.push({ origin, localStorage });
+        } catch { /* 页面正在跳转时读不到，下一次保存再读 */ }
+    }
+    const { cur } = statePaths(session.profileId);
+    const tmp = cur + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify({ cookies, origins }, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, cur);
+    return { path: cur, cookies: cookies.length, origins: origins.length };
 }

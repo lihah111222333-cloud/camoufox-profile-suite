@@ -143,3 +143,24 @@ vphone YouTube  → "Open in YouTube" "com.google.ios.youtube"
 knock 502       → "upstream_knock_failed" "ttl_sec=600" "PartOf"
 串号            → "mcozzi298" "来历不明"
 ```
+
+## 10. 2026-12-12 追加：待验证的实验与已定的规矩
+
+### 实验：建号时主动加域名恢复邮箱（只拿一个新号试，不做成通用）
+- 起因：人工重登时，拿手机号当恢复手机号直接过；拿我们的域名邮箱当恢复邮箱，Google 仍要求继续收码验证（各 1 个样本，怀疑域名邮箱置信度不高）。
+- 做法：下一次注册时，**只挑一个新号**，在「Add recovery email」那步不跳过，填我们的域名邮箱（\<账号\>@mcbql3.cc），其余账号照旧跳过。
+- 验证时机：等这个号以后需要重新登录时，看 Google 是认这个恢复邮箱直接放行，还是仍要收码。
+- 用户明确要求：不要做成通用流程，只试一个。
+
+### 已定的规矩
+- 同一个手机号不要给多个账号当恢复手机号：Google 对号码有使用次数限制，也会把账号关联起来。
+- crossflow 发短信的那张卡会被 Google 记成账号手机号，之后它只往这个号码发码。选发信设备时要优先「入站短信上报正常」的。
+- 被安全登出后不要急着重登，先冷却；今天 kzw373718 就是 20 分钟后自动重登撞了人机验证。
+
+### 2026-12-12 根因：登录态凭空消失 = Firefox 每日清理器把 Google 当追踪者
+- 现象：账号浏览器开着没人动，几分钟到几十分钟后 cookie 一次性归零，页面还停在收件箱，约 45 秒后被弹到登录页。不经过任何网络响应。
+- 根因：Camoufox 159 自带的追踪名单把 google.com 列为追踪者；我们每次启动用的是全新的临时 Firefox 数据目录（只有 cookie 快照被注入，没有操作记录）；键鼠连续空闲约 3 分钟触发 idle-daily，Firefox 的 PurgeTrackerService 把整个 Google 家族的 cookie 整批删掉。
+- 为什么旧保存方法没中招：它每 2 分钟开一次临时窗口，把空闲计时重置了，每日任务一直没触发。
+- 修复：farm/core/account-profile.mjs 的 mergeSessionKeepPrefs，所有账号浏览器启动时带 privacy.purge_trackers.enabled=false 和 privacy.bounceTrackingProtection.mode=0。不改 cookieBehavior=5。
+- 验证：无账号对照（默认 → 空闲满 3 分钟被清；带修复 → 空闲任务照常触发、cookie 保住）；真实账号 yki539039 带修复打开，idle-daily 17:50:41 触发，登录态完好。
+- 完整分析：docs/COOKIE-PURGE-ANALYSIS.md。更彻底的做法是让 Firefox 数据目录按 id 持久化，未做。
