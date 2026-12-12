@@ -33,6 +33,7 @@ const BulkProfiles = lazy(() => import("./components/BulkProfiles").then((m) => 
 const Cookies = lazy(() => import("./components/Cookies").then((m) => ({ default: m.Cookies })));
 const Extensions = lazy(() => import("./components/Extensions").then((m) => ({ default: m.Extensions })));
 const NetworkReport = lazy(() => import("./components/NetworkReport").then((m) => ({ default: m.NetworkReport })));
+const ProxyQrModal = lazy(() => import("./components/ProxyQrModal").then((m) => ({ default: m.ProxyQrModal })));
 const BookmarksView = lazy(() => import("./components/BookmarksView").then((m) => ({ default: m.BookmarksView })));
 const ExtensionsView = lazy(() => import("./components/ExtensionsView").then((m) => ({ default: m.ExtensionsView })));
 const AssistantsView = lazy(() => import("./components/AssistantsView").then((m) => ({ default: m.AssistantsView })));
@@ -354,6 +355,7 @@ export function App() {
   const [cookiesFor, setCookiesFor] = useState<Profile | null>(null);
   const [extFor, setExtFor] = useState<Profile | null>(null);
   const [netFor, setNetFor] = useState<Profile | null>(null);
+  const [qrFor, setQrFor] = useState<Profile | null>(null);
   // The synchronised group, polled while it runs so the banner's counter and
   // membership stay true to the agent rather than to the click that started it.
   const [mirror, setMirror] = useState<MirrorStatus | null>(null);
@@ -2684,6 +2686,7 @@ export function App() {
               onEditProxy={(p) => { setEditTab("Proxy"); setEditing(p); }}
               onCheckProxy={checkProfileProxy}
               onRotateProxy={rotateProfileProxy}
+              onProxyQr={setQrFor}
               proxyActions={visibleProxyActions}
               onExtensions={setExtFor}
               onShare={local ? undefined : (p) => setSharing([p])}
@@ -2860,6 +2863,15 @@ export function App() {
             />
           );
         })()}
+        {qrFor && qrFor.proxy && (
+          <ProxyQrModal
+            proxy={proxyList?.find((x) => x.id === qrFor.proxy!.id) ?? null}
+            proxySummary={qrFor.proxy}
+            origin={qrFor.origin}
+            profileName={qrFor.name}
+            onClose={() => setQrFor(null)}
+          />
+        )}
         {extFor && (
           <Extensions
             profile={extFor}

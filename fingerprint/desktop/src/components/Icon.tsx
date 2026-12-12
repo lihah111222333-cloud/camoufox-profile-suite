@@ -53,6 +53,7 @@ const P = {
   /** A paper plane: write to someone (Telegram). */
   tag: "M3 12V4a1 1 0 0 1 1-1h8l9 9-9 9-9-9ZM7.5 7.5h.01",
   send: "M21 3 10 14M21 3l-7 18-4-7-7-4 18-7Z",
+  qr: "M4 4h6v6H4ZM14 4h6v6h-6ZM4 14h6v6H4ZM14 14h2v2h-2ZM19 14h1M14 20h2M19 19h1v1",
 } as const;
 
 export type IconName = keyof typeof P;

@@ -16,6 +16,7 @@ import { proxyActionKey, proxyExit, proxyReputation, type ProxyAction } from "..
 import { api } from "../api";
 import { computeLiveTotp, type LiveTotp } from "../totp";
 import { IpReputationPill } from "./IpReputationBadge";
+import { isQrSupportedProxyKind } from "../proxyQr";
 
 function LiveTotpBadge({
   secret,
@@ -119,6 +120,7 @@ export function ProfileTable({
   onEditProxy,
   onCheckProxy,
   onRotateProxy,
+  onProxyQr,
   proxyActions,
   onDelete,
   onExtensions,
@@ -151,6 +153,8 @@ export function ProfileTable({
   /** Checks the proxy assigned to a visible profile. */
   onCheckProxy?: (p: Profile) => void;
   onRotateProxy?: (p: Profile) => void;
+  /** Opens a scannable mobile QR code modal for the profile's proxy. */
+  onProxyQr?: (p: Profile) => void;
   proxyActions?: Map<string, ProxyAction>;
   onDelete?: (p: Profile) => void;
   /** Extensions and disk usage — the two things beside the browser data. */
@@ -654,6 +658,16 @@ export function ProfileTable({
                       <div className="proxyLabel" title={p.proxy.name}>
                         {p.proxy.name || p.proxy.display}
                       </div>
+                      {onProxyQr && canReveal && isQrSupportedProxyKind(p.proxy.kind) && (
+                        <span className="proxyQr" onClick={(e) => e.stopPropagation()}>
+                          <IconButton
+                            icon="qr"
+                            label={isZh ? "手机扫码连接代理" : "Proxy QR code"}
+                            title={isZh ? "点击弹出二维码，手机扫码连接该 SOCKS5 代理" : "Show QR code to connect on mobile"}
+                            onClick={() => onProxyQr(p)}
+                          />
+                        </span>
+                      )}
                       {onEditProxy && canEdit && (
                         <span className="proxyEdit" onClick={(e) => e.stopPropagation()}>
                           <IconButton icon="pencil" label={t("px.edit")} disabled={busy} onClick={() => onEditProxy(p)} />
