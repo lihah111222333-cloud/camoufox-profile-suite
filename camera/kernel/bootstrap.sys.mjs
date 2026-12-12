@@ -294,7 +294,17 @@ function getEnvSafe(key) {
   }
 }
 
+function isCameraDisabledByConfig() {
+  const mode = getStringPrefSafe("camoufox.camera.mode", "").trim().toLowerCase();
+  if (mode === "off") return true;
+  if (getBoolPrefSafe("camoufox.camera.enabled", false)) return false;
+  if (getStringPrefSafe("camoufox.camera.dir", "").trim()) return false;
+  if (getEnvSafe("CAMOUFOX_FACECAM_DIR").trim()) return false;
+  return true;
+}
+
 function resolveCandidateDirs() {
+  if (isCameraDisabledByConfig()) return [];
   const candidates = [];
   const pushUnique = (p) => {
     const clean = String(p || "").trim().replace(/\/+$/, "");
@@ -345,6 +355,8 @@ function resolveActiveFacecamDir() {
 }
 
 function isEffectiveEnabled() {
+  if (isCameraDisabledByConfig()) return false;
+  if (state.config.mode === "off") return false;
   if (state.config.mode === "live") {
     return true;
   }
@@ -429,7 +441,8 @@ function normalizeConfig(rawCfg) {
     return Number.isFinite(n) && n >= 1 ? Math.round(n) : fb;
   };
   const cfg = rawCfg && typeof rawCfg === "object" ? rawCfg : {};
-  const mode = String(cfg.mode || "").trim().toLowerCase() === "live" ? "live" : "pack";
+  const rawMode = String(cfg.mode || "").trim().toLowerCase();
+  const mode = rawMode === "off" ? "off" : (rawMode === "live" ? "live" : "pack");
   const rawCap = String(cfg.liveCapture || "").trim().toLowerCase();
   const liveCapture = rawCap === "browser" ? "browser" : "daemon";
   const rawLiveUrl = typeof cfg.liveUrl === "string" ? cfg.liveUrl.trim() : "";
@@ -554,6 +567,11 @@ function broadcast(name, payload) {
 }
 
 function refreshFromDisk({ broadcastChanges = false } = {}) {
+  if (isCameraDisabledByConfig()) {
+    state.enabled = false;
+    stopLiveStream();
+    return;
+  }
   const dir = resolveActiveFacecamDir();
   if (!dir) return;
   if (state.dir !== dir) {
@@ -1340,6 +1358,7 @@ async function runLiveStreamLoop(expectedGen, url) {
 
 function syncLiveStreamLifecycle() {
   const wantLive =
+    !isCameraDisabledByConfig() &&
     state.config.mode === "live" &&
     state.config.liveCapture !== "browser" &&
     activeActors.size > 0;
@@ -1385,6 +1404,17 @@ function ensurePolling() {
 }
 
 export function initFacecamParent() {
+  if (isCameraDisabledByConfig()) {
+    state.enabled = false;
+    stopLiveStream();
+    return {
+      enabled: false,
+      mode: "off",
+      dir: null,
+      idleCount: 0,
+      actionNames: [],
+    };
+  }
   if (!initialized) {
     initialized = true;
     try {

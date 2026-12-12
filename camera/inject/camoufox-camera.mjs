@@ -553,7 +553,17 @@ export function resolveCameraOptions(env = typeof process !== 'undefined' ? proc
             fps: num(env.CAMERA_INJECT_FPS, DEFAULTS.fps) };
     }
     const sources = readSources();
-    const hit = (profileName && sources?.profiles?.[profileName]) || sources?.default || null;
+    const keys = Array.isArray(profileName)
+        ? profileName.filter((k) => typeof k === 'string' && k.trim())
+        : (typeof profileName === 'string' && profileName.trim() ? [profileName] : []);
+    let explicitHit = null;
+    for (const k of keys) {
+        if (sources?.profiles && Object.prototype.hasOwnProperty.call(sources.profiles, k)) {
+            explicitHit = sources.profiles[k];
+            break;
+        }
+    }
+    const hit = explicitHit || sources?.default || null;
     const cfg = pick(hit);
     if (!cfg || cfg.mode === 'off') return null;
     if (cfg.mode === 'image' && !cfg.image) return null;

@@ -762,6 +762,29 @@ function emitCameraTelemetry(event, fields = {}, profileKey = null) {
     });
 }
 
+function resolveProfileCameraOptions(profile) {
+    if (!cameraInject || typeof cameraInject.resolveCameraOptions !== 'function') return null;
+    const keys = [profile?.name, profile?.id].filter((k) => typeof k === 'string' && k.trim());
+    if (keys.length === 0) return cameraInject.resolveCameraOptions(undefined, undefined);
+    return cameraInject.resolveCameraOptions(undefined, keys);
+}
+
+function sanitizeProxyForTelemetry(proxy) {
+    if (!proxy || typeof proxy !== 'object') return null;
+    const redactUrlCreds = (raw) => {
+        if (typeof raw !== 'string' || !raw) return raw ?? null;
+        return raw.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/gi, '$1[redacted]@');
+    };
+    const out = { ...proxy };
+    if ('username' in out && out.username) out.username = '[redacted]';
+    if ('password' in out && out.password) out.password = '[redacted]';
+    if ('server' in out) out.server = redactUrlCreds(out.server);
+    if ('url' in out) out.url = redactUrlCreds(out.url);
+    if ('rotate_url' in out) out.rotate_url = redactUrlCreds(out.rotate_url);
+    if ('checker_url' in out) out.checker_url = redactUrlCreds(out.checker_url);
+    return out;
+}
+
 // Single source of truth for the Google QR→SMS User-Agent / redirect rules.
 // The very same file is loaded first by the bundled WebExtension
 // (manifest.json -> background.scripts[0]), so the extension webRequest listener and the
@@ -8851,7 +8874,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     profileId: profile?.id || null,
                     profileName: profile?.name || null,
                     serialNumber: profile?.serial_number ?? null,
-                    proxy: proxy || null,
+                    proxy: sanitizeProxyForTelemetry(proxy),
                     networkConfig: effectiveNetworkConfig || null,
                     exitCode: relayErr?.exitCode ?? null,
                     signal: relayErr?.signal ?? null,
@@ -8951,10 +8974,8 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const willInjectVirtualCamera = Boolean(
             browser.kind === 'camoufox'
             && options.preferNativeOpen !== true
-            && cameraInject
             && isPackageEntryResolvable('playwright-core', import.meta)
-            && (cameraInject.resolveCameraOptions(undefined, profile?.name)
-                || (profile?.id ? cameraInject.resolveCameraOptions(undefined, profile.id) : null))
+            && resolveProfileCameraOptions(profile)
         );
         const startPagePath = writeProfileStartPage(runtimeRoot, {
             profile,
@@ -9280,9 +9301,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             profile.allow_no_proxy === false
         );
 
-        if (!canUsePlaywrightContext) {
+        const resolvedCameraOptions = resolveProfileCameraOptions(profile);
+        if (!canUsePlaywrightContext && resolvedCameraOptions) {
             cameraLaunchState.set(profile?.id, { injected: false, at: new Date().toISOString(), error: 'playwright-context-unavailable' });
-            emitCameraTelemetry('camera_launch_inject', { mode: 'kernel', injected: false, armed_ms: null }, profile?.id || profile?.name);
+            emitCameraTelemetry('camera_launch_inject', { mode: String(resolvedCameraOptions?.mode || 'kernel').toLowerCase(), injected: false, armed_ms: null }, profile?.id || profile?.name);
         }
         if (canUsePlaywrightContext) {
             try {
@@ -9293,10 +9315,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 // 素材帧包拉取/校验/热落盘与启动自检一律放到浏览器启动完成后异步执行，绝不阻塞或拖垮启动。
                 const cameraLaunchStartMs = Date.now();
                 const cameraProfileKey = String(profile?.id || profile?.name || 'default');
-                let cameraOptions = cameraInject
-                    ? (cameraInject.resolveCameraOptions(undefined, profile?.name)
-                        || (profile?.id ? cameraInject.resolveCameraOptions(undefined, profile.id) : null))
-                    : null;
+                let cameraOptions = resolvedCameraOptions;
                 const cameraMode = String(cameraOptions?.mode || 'kernel').toLowerCase();
                 let cameraDiskSeed = null;
                 if (cameraOptions) {
@@ -9317,12 +9336,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 // 摄像头注入通过内核层 JSWindowActor + 页面 realm canvas.captureStream() 拦截 getUserMedia，禁止写入全局
                 // media.navigator.permission.disabled=true / permissions.default.camera=1
                 // （否则会破坏 WebRTC mDNS 隐藏导致宿主机内网/TUN IPv6 泄漏并触发未授权权限异常）。
+                // 不开摄像头时保持 canvas.capturestream.enabled 默认加固状态，并显式写入 mode=off / enabled=false。
                 const mergedPrefs = {
                     ...launchBundle.firefoxUserPrefs,
-                    // Camoufox 加固默认关闭 canvas.captureStream —— 虚拟摄像头靠它采集画布，必须打开
-                    'canvas.capturestream.enabled': true,
                     ...(cameraDiskSeed
                         ? {
+                            // Camoufox 加固默认关闭 canvas.captureStream —— 仅在启用虚拟摄像头时打开
+                            'canvas.capturestream.enabled': true,
                             'camoufox.camera.enabled': Boolean(cameraDiskSeed.mode === 'live' || cameraDiskSeed.hasDiskPack),
                             'camoufox.camera.mode': String(cameraDiskSeed.mode || 'pack'),
                             'camoufox.camera.liveCapture': String(cameraDiskSeed.liveCapture || 'daemon'),
@@ -9342,7 +9362,11 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                             'camoufox.camera.videoInputCount': Number.isInteger(cameraDiskSeed.videoInputCount) ? cameraDiskSeed.videoInputCount : 1,
                             'camoufox.camera.realProbe': process.env.CAMERA_REAL_PROBE !== '0'
                         }
-                        : { 'camoufox.camera.enabled': false })
+                        : {
+                            'camoufox.camera.enabled': false,
+                            'camoufox.camera.mode': 'off',
+                            'camoufox.camera.dir': ''
+                        })
                 };
                 const launchEnv = cameraDiskSeed
                     ? {
@@ -9897,7 +9921,21 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                     const expectedVideoCount = Number.isInteger(cm.videoInputCount) ? cm.videoInputCount : 1;
                                     const realProbeVal = t1?.realProbe || k0?.realProbe || null;
                                     const lastRealProbeVal = t1?.lastRealProbe || k0?.lastRealProbe || (realProbeVal && realProbeVal !== 'skipped' ? realProbeVal : null);
-                                    const env = s1?.env || t0?.env || fallbackEnv || {};
+                                    const probeClosedReuseCamera = !activeProbePage && trigger === 'periodic' && Boolean(session.lastVerifiedCameraChecks);
+                                    const rawEnv = s1?.env || t0?.env || fallbackEnv || null;
+                                    const hasLiveEnv = Boolean(rawEnv && typeof rawEnv === 'object' && rawEnv.platform && rawEnv.userAgent);
+                                    if (
+                                        hasLiveEnv &&
+                                        rawEnv.webdriver === false &&
+                                        Number(rawEnv.hardwareConcurrency) > 0 &&
+                                        Number(rawEnv.screenW) > 0 &&
+                                        Number(rawEnv.screenH) > 0
+                                    ) {
+                                        session.lastVerifiedEnv = { ...rawEnv };
+                                    }
+                                    const env = hasLiveEnv
+                                        ? rawEnv
+                                        : (probeClosedReuseCamera && session.lastVerifiedEnv ? session.lastVerifiedEnv : (rawEnv || {}));
                                     const targetOs = String(preset?.os || cm.os || '').toLowerCase();
                                     const actorFilesOk = checkActorFilesPresent();
 
@@ -9912,7 +9950,12 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                             : targetOs.includes('win') ? env.userAgent.includes('Windows')
                                                 : targetOs.includes('lin') ? env.userAgent.includes('Linux') : true;
 
-                                    const probeClosedReuseCamera = !activeProbePage && trigger === 'periodic' && Boolean(session.lastVerifiedCameraChecks);
+                                    // 内核采集链固定 720p@30 上限且派生 64 位小写 hex deviceId/groupId（与 bootstrap/child 对齐）
+                                    const expectedCapMaxW = Math.min(1280, cm.maxWidth || kernelCameraFeed.maxWidth || 1280);
+                                    const expectedCapMaxH = Math.min(720, cm.maxHeight || kernelCameraFeed.maxHeight || 720);
+                                    const expectedCapMaxFps = Math.min(30, cm.maxFps || kernelCameraFeed.maxFps || 30);
+                                    const isValidKernelHex64 = (id) => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id);
+
                                     const cameraChecks = probeClosedReuseCamera
                                         ? session.lastVerifiedCameraChecks
                                         : {
@@ -9930,16 +9973,18 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                                                     v0 && st &&
                                                     v0.deviceId === st.deviceId &&
                                                     v0.groupId === st.groupId &&
+                                                    v0.deviceId !== v0.groupId &&
+                                                    v0.deviceId !== 'default' &&
                                                     v0.label === t0.trackLabel &&
-                                                    v0.deviceId === kernelCameraFeed.deviceId
+                                                    (v0.deviceId === kernelCameraFeed.deviceId || isValidKernelHex64(v0.deviceId))
                                                 ),
                                             capabilitiesMatchModel: expectedVideoCount === 0
                                                 ? true
                                                 : Boolean(
                                                     cp &&
-                                                    cp.width?.max === (cm.maxWidth || kernelCameraFeed.maxWidth) &&
-                                                    cp.height?.max === (cm.maxHeight || kernelCameraFeed.maxHeight) &&
-                                                    cp.frameRate?.max === (cm.maxFps || kernelCameraFeed.maxFps)
+                                                    cp.width?.max === expectedCapMaxW &&
+                                                    cp.height?.max === expectedCapMaxH &&
+                                                    cp.frameRate?.max === expectedCapMaxFps
                                                 ),
                                             realProbeValid: Boolean(
                                                 realProbeVal === 'ok' ||
@@ -10464,7 +10509,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                         serialNumber: profile?.serial_number ?? null,
                         browser: browser?.label || browser?.kind || null,
                         executable: browser?.executable || null,
-                        proxy: proxy || null,
+                        proxy: sanitizeProxyForTelemetry(proxy),
                         networkConfig: effectiveNetworkConfig || null,
                         exitCode: err?.exitCode ?? null,
                         signal: err?.signal ?? null,
@@ -21589,6 +21634,8 @@ export const __serverTestHooks = {
     clampAppleSiliconCores,
     toPosixUtf8Locale,
     buildSanitizedDesktopBrowserEnv,
+    resolveProfileCameraOptions,
+    sanitizeProxyForTelemetry,
     isAllowedInteractiveLoopbackRequest,
     handleSanitizedTelemetryRoute,
     sanitizeMacOsSpeechVoices,

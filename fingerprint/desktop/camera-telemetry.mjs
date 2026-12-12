@@ -63,8 +63,9 @@ const FORBIDDEN_VALUE_PATTERNS = [
     /https?:\/\//i,
     /file:\/\//i,
     /[^\s@]+@[^\s@]+\.[^\s@]+/,
-    /\b(?:\d{1,3}\.){3}\d{1,3}\b/,
-    /(?:^|[\s"'=])\/(?:Users|home|tmp|var|etc|opt|Volumes|Applications|private)\//,
+    /(?<![0-9])(?:\d{1,3}\.){3}\d{1,3}(?![0-9])/,
+    /(?<![0-9a-f])(?:(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4})(?![0-9a-f])/i,
+    /(?:^|[^A-Za-z0-9.])\/(?:Users|home|tmp|var|etc|opt|Volumes|Applications|private)\//,
     /[A-Za-z]:\\[^\s]+/,
     /(?:[A-Za-z0-9+/]{48,}={0,2})/
 ];
@@ -75,7 +76,7 @@ const WINDOW_MAP_MS = Object.freeze({
     '30d': 30 * 24 * 60 * 60 * 1000
 });
 
-const MODE_ENUM = new Set(['off', 'image', 'frames', 'pack', 'kernel', 'unknown']);
+const MODE_ENUM = new Set(['off', 'image', 'frames', 'pack', 'kernel', 'live', 'unknown']);
 const KIND_ENUM = new Set(['portrait', 'document']);
 const PHASE_ENUM = new Set(['extracting', 'generating', 'done', 'failed', 'startup', 'periodic', 'runtime', 'unknown']);
 const CHANNEL_ENUM = new Set(['kernel', 'frames', 'page', 'none']);
@@ -160,18 +161,27 @@ export function normalizeErrCode(value) {
     const head = raw.split(/[:(（]/)[0].trim();
     const candidate = head || raw;
     if (containsSensitiveLiteral(candidate)) {
-        const token = candidate.match(/^[A-Za-z0-9_.-]{2,48}/);
-        return token ? token[0] : 'redacted_error';
+        // Only preserve a leading code token if it is clearly whitespace-delimited before the sensitive literal;
+        // never slice a single unbroken sensitive string (e.g. tok_<base64> or underscore-joined IPs).
+        const firstWord = candidate.match(/^([A-Za-z0-9_.-]{2,48})\s+/);
+        if (firstWord && !containsSensitiveLiteral(firstWord[1])) {
+            return firstWord[1];
+        }
+        return 'redacted_error';
     }
     // Prefer compact code-like tokens when raw contains spaces/URLs/paths
     if (containsSensitiveLiteral(raw)) {
         const token = candidate.replace(/[^A-Za-z0-9_.-]+/g, '_').replace(/^_+|_+$/g, '');
-        return (token || 'redacted_error').slice(0, MAX_SHORT_STRING_LEN);
+        if (token && !containsSensitiveLiteral(token)) {
+            return token.slice(0, MAX_SHORT_STRING_LEN);
+        }
+        return 'redacted_error';
     }
     const compact = candidate
         .replace(/[^A-Za-z0-9_.\-\u4e00-\u9fa5]+/g, '_')
         .replace(/^_+|_+$/g, '');
     if (!compact) return 'unknown_error';
+    if (containsSensitiveLiteral(compact)) return 'redacted_error';
     return compact.slice(0, MAX_SHORT_STRING_LEN);
 }
 

@@ -100,7 +100,8 @@ function readSyncConfigFromPrefs() {
   const cfgProfile = (getStringPrefSafe("camoufox.camera.profile", "") || "").trim() || "default";
   const rawDeviceId = (getStringPrefSafe("camoufox.camera.deviceId", "") || "").trim();
   const deviceId = isHex64(rawDeviceId) ? rawDeviceId : deriveHex64(`camoufox-dev|${cfgLabel}|${cfgProfile}`);
-  const mode = getStringPrefSafe("camoufox.camera.mode", "pack") === "live" ? "live" : "pack";
+  const rawModePref = getStringPrefSafe("camoufox.camera.mode", "pack").trim().toLowerCase();
+  const mode = rawModePref === "off" ? "off" : (rawModePref === "live" ? "live" : "pack");
   const liveCapture = getStringPrefSafe("camoufox.camera.liveCapture", "daemon") === "browser" ? "browser" : "daemon";
   const swapUrl = getStringPrefSafe("camoufox.camera.swapUrl", "http://127.0.0.1:18765/swap") || "http://127.0.0.1:18765/swap";
   return {
@@ -1392,6 +1393,7 @@ export class CamInjChild extends JSWindowActorChild {
 
   _maybeInstall(forceEnabled = false) {
     if (this._installed || this._destroyed) return;
+    if (getStringPrefSafe("camoufox.camera.mode", "").trim().toLowerCase() === "off") return;
     if (!forceEnabled && !getBoolPrefSafe("camoufox.camera.enabled", false)) return;
 
     const xrayWin = this.contentWindow;

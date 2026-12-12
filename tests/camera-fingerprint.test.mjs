@@ -1604,3 +1604,65 @@ test('sync-studio-app preserves runtime sources.json profile bindings unless --r
         fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });
+
+test('camera remains strictly disabled when not enabled and server.mjs selfcheck/proxy telemetry stay leak-free', async () => {
+    const snippetSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'camoufox-cfg-snippet.js'), 'utf8');
+    const bootstrapSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'bootstrap.sys.mjs'), 'utf8');
+    const childSrc = fs.readFileSync(path.join(REPO_ROOT, 'camera', 'kernel', 'child.sys.mjs'), 'utf8');
+    const serverSrc = fs.readFileSync(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'server.mjs'), 'utf8');
+
+    // 1. camoufox-cfg-snippet.js must NOT globally flip canvas.capturestream.enabled on boot
+    assert.ok(!snippetSrc.includes('defaultPref("canvas.capturestream.enabled", true)'), 'must not unconditionally enable canvas.capturestream');
+    assert.ok(snippetSrc.includes('isCameraDisabledByConfig'), 'camoufox-cfg-snippet.js must gate actor registration on camera config');
+    assert.ok(snippetSrc.includes('probe.boot = "disabled"'), 'camoufox-cfg-snippet.js must record disabled state and exit early');
+
+    // 2. bootstrap.sys.mjs & child.sys.mjs must refuse activation when mode=off / disabled
+    assert.ok(bootstrapSrc.includes('isCameraDisabledByConfig'), 'bootstrap.sys.mjs must gate polling and disk fallback');
+    assert.ok(childSrc.includes('getStringPrefSafe("camoufox.camera.mode", "").trim().toLowerCase() === "off"'), 'child.sys.mjs must block install when mode=off');
+
+    // Behavioral check on bootstrap.sys.mjs: even if /tmp/facecam/default exists, mode=off stays disabled
+    const prevServices = globalThis.Services;
+    const prevCc = globalThis.Cc;
+    const prevCi = globalThis.Ci;
+    const prevParent = globalThis.JSWindowActorParent;
+    try {
+        globalThis.JSWindowActorParent = class {};
+        globalThis.Cc = {};
+        globalThis.Ci = {};
+        globalThis.Services = {
+            prefs: {
+                PREF_INVALID: 0,
+                getBoolPref: (k, d) => (k === 'camoufox.camera.enabled' ? false : d),
+                getStringPref: (k, d) => (k === 'camoufox.camera.mode' ? 'off' : d),
+                getPrefType: () => 0,
+                setBoolPref: () => {},
+                setStringPref: () => {},
+                setIntPref: () => {}
+            },
+            env: {
+                exists: () => false,
+                get: () => ''
+            },
+            obs: { addObserver: () => {} },
+            dirsvc: { get: () => null }
+        };
+        const bootMod = await import(`../camera/kernel/bootstrap.sys.mjs?disabled-check=${Date.now()}`);
+        const res = bootMod.initFacecamParent();
+        assert.equal(res.enabled, false);
+        assert.equal(res.mode, 'off');
+        assert.equal(res.dir, null);
+    } finally {
+        globalThis.Services = prevServices;
+        globalThis.Cc = prevCc;
+        globalThis.Ci = prevCi;
+        globalThis.JSWindowActorParent = prevParent;
+    }
+
+    // 3. server.mjs gates canvas.capturestream.enabled + !canUsePlaywrightContext telemetry + selfcheck + proxy redaction
+    assert.ok(serverSrc.includes("if (!canUsePlaywrightContext && resolvedCameraOptions)"), 'server.mjs must not emit camera_launch_inject when camera is off');
+    assert.ok(serverSrc.includes("'camoufox.camera.mode': 'off'"), 'server.mjs must explicitly set camoufox.camera.mode=off when camera is disabled');
+    assert.ok(serverSrc.includes('session.lastVerifiedEnv'), 'periodic self-check must reuse lastVerifiedEnv when probe and fallback pages are closed');
+    assert.ok(serverSrc.includes('isValidKernelHex64'), 'deviceSettingsMatch must align with kernel 64-char hex deviceId');
+    assert.ok(serverSrc.includes('expectedCapMaxW = Math.min(1280'), 'capabilitiesMatchModel must align with kernel 720p@30 cap');
+    assert.ok(serverSrc.includes('sanitizeProxyForTelemetry(proxy)'), 'server.mjs must redact proxy credentials before desktop telemetry upload');
+});
