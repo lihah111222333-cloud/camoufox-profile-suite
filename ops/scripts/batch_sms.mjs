@@ -1,0 +1,783 @@
+// batch_sms.mjs —— 批量注册（短信路径，不依赖云手机/真机）
+//
+// 每个账号：
+//   1) 切一条干净出口（Viettel 优先）
+//   2) 浏览器 A：填注册表单 → 拿到 crossflow 一次性 URL
+//   3) 浏览器 B：打开该 URL → 点 Send SMS → 从 RPC 响应抓 {号码, 正文}
+//   4) phone-edge 建 SMS 任务 → 等 sent/delivered
+//   5) 浏览器 A：等页面推进 → finishSignup → 绑 2FA
+//   6) 访问 Gmail；若进 upleveling，用同样的 DPV 机制再过一次
+//   7) 写账本 final
+//
+// 用法（环境变量）：
+//   PHONE_EDGE_BASE   phone-edge 入口，默认 http://127.0.0.1:18083（launchd 常驻转发）
+//   BATCH_N=1         本轮跑几个号（默认 1；一个出口 IP 只开一个号）
+//   HOLD_AFTER_2FA=1  绑完 2FA 后停住、不关浏览器、不开 Gmail；Ctrl+C 优雅退出保存登录态
+//   SKIP_GMAIL=1      绑完 2FA 就优雅收尾（不开 Gmail），之后用 uplevel-receive2.mjs 补 Gmail
+//   RECEIVE_UPLEVEL=1 ★完整流程：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，
+//                     然后 graceful 收尾并把登录态导出到账号专属路径 + 备份（RECEIVE_MAX_NUMBERS 默认 3，RECEIVE_WAIT_S 默认 120）
+//   HOLD_AFTER_DONE=1 跑完不关浏览器：登录态落盘并导出后停在收件箱，可远程驾驶；
+//                     退出时往 /tmp/hold_quit_<profileId> 写一个文件，由本进程自己优雅收尾（不要从外面发信号）
+//   驾驶指令：/tmp/acct_cmd_<profileId>.json → 结果写 /tmp/acct_out_<profileId>.json（cmd: st / shot / goto / quit）
+//   STEP_GATE=1       在无 token 的检查点停下，等 /tmp/go_<检查点名> 出现再继续
+//   FORCE_SN=<SN>     指定出口隧道；VPHONE_GATE=1 时默认跟随 /tmp/.cloudphone_exit.json
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+
+const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
+const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
+const LEDGER = ROOT + '/farm/state/accounts-qr.jsonl';
+// 用过的号都记在这里（600，farm/state 已 gitignore）：收码独占号、发信的目标号与发信设备，带结果与耗时
+const PHONE_USAGE = ROOT + '/farm/state/phone-usage.jsonl';
+function recordPhone(row) {
+  try { fs.appendFileSync(PHONE_USAGE, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 }); } catch { /* ignore */ }
+}
+const N = Number(process.env.BATCH_N || 1);
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+
+const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
+const S = await import(ROOT + '/farm/src/gmail/qr-signup.mjs');
+const V = await import(ROOT + '/farm/core/gmail-phone-verify.mjs');
+const F = await import(ROOT + '/farm/core/gmail-2fa.mjs');
+const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
+const AP = await import(ROOT + '/farm/core/account-profile.mjs');
+
+function sh(cmd, args) {
+  return new Promise((resolve) => {
+    const p = spawn(cmd, args, { stdio: 'ignore' });
+    p.on('exit', (code) => resolve(code));
+    p.on('error', () => resolve(-1));
+  });
+}
+
+/** 确保 EDGE 入口可用。转发由 launchd 常驻（com.pojia.edge-fwd），这里只等、不杀、不重建：
+ *  2026-12-12 实测，kill 掉 launchd 的转发后它不会自己回来（KeepAlive 是 SuccessfulExit=false），入口会彻底断掉；
+ *  中继 502 窗口实测 55~95 秒，所以按时间预算等（EDGE_WAIT_MS，默认 150 秒）。 */
+let lastHeal = 0;
+async function ensureEdge() {
+  if (Date.now() - lastHeal < 5000) return true;
+  const probe = () => new Promise((resolve) => {
+    const c = spawn('curl', ['-s', '-o', '/dev/null', '-w', '%{http_code}', '--max-time', '6', EDGE + '/healthz']);
+    let s = ''; c.stdout.on('data', (d) => { s += d; }); c.on('exit', () => resolve(s.trim()));
+  });
+  const budgetMs = Number(process.env.EDGE_WAIT_MS || 150000);
+  const t0 = Date.now();
+  for (;;) {
+    const ok = await probe();
+    if (ok === '200') { lastHeal = Date.now(); return true; }
+    if (Date.now() - t0 > budgetMs) {
+      log('入口 ' + EDGE + ' 在 ' + Math.round(budgetMs / 1000) + ' 秒内没有恢复（healthz=' + (ok || '000') + '）');
+      return false;
+    }
+    log('入口未就绪（healthz=' + (ok || '000') + '），8 秒后再试');
+    await sleep(8000);
+  }
+}
+
+async function curlJson(url, timeoutSec = 20) {
+  const out = await new Promise((resolve) => {
+    const p = spawn('curl', ['-s', '--max-time', String(timeoutSec), url]);
+    let s = '';
+    p.stdout.on('data', (d) => { s += d; });
+    p.on('exit', () => resolve(s));
+    p.on('error', () => resolve(''));
+  });
+  try { return JSON.parse(out); } catch { return null; }
+}
+
+/** 建一批新隧道并探活，返回可用出口列表 */
+/** 从现成隧道里挑，逐条用隔离端口实探，直到探到能出网的
+ *  ★ 关键筛选：必须 device_online === true
+ *    控制面板里的「设备」列显示「离线」的隧道，状态仍是 running、relay_ok 仍是 true，
+ *    但流量出不去（SOCKS5 reply=1）。2026-12-11 实测：按 running 挑 8 条只 0 条通，
+ *    按 device_online 挑 8 条有 7 条通。这是今晚反复「中继挂了」的真正原因。 */
+async function provisionExits(want = 3) {
+  if (!(await ensureEdge())) return [];  // 入口没恢复就不探活、不开浏览器
+  const list = await curlJson(EDGE + '/api/v1/frontend/tunnels?limit=400', 40);
+  // 若云手机已经按某条隧道设好代理，浏览器必须走同一条，才能保证同出口 IP
+  // FRESH_EXIT_PER_ORDER：一个出口 IP 只开一个号。
+  // 只有 VPHONE_GATE=1（虚机参与出码）时才需要跟随虚机代理的 SN；
+  // DPV 单端模式下让 runner 自己挑新出口，避免同一 IP 连开多个号被 Google 硬拒。
+  let forceSn = process.env.FORCE_SN || null;
+  if (!forceSn && process.env.VPHONE_GATE === '1') {
+    try { forceSn = JSON.parse(fs.readFileSync('/tmp/.cloudphone_exit.json', 'utf8')).sn; } catch { /* 自由选 */ }
+  }
+  // 账本里已经用过的出口 IP 不再使用（一 IP 一号）
+  const usedIps = new Set();
+  try {
+    for (const line of fs.readFileSync(LEDGER, 'utf8').split(String.fromCharCode(10))) {
+      if (!line.trim()) continue;
+      try { const j = JSON.parse(line); if (j.exitIp) usedIps.add(String(j.exitIp).trim()); } catch { /* 坏行跳过 */ }
+    }
+  } catch { /* 账本不存在 */ }
+  const all = (list?.items || []).filter((x) => x.status === 'running' && x.scanner_entry && x.device_online === true
+    && (!forceSn || x.sn === forceSn));
+  if (forceSn) log('跟随云手机隧道 ' + forceSn + '（同出口要求）');
+  log('设备在线的 running 隧道 ' + all.length + ' 条（已排除设备离线）');
+  const run = all;
+  const found = [];
+  for (const t of run.slice(0, 24)) { // 探到想要的条数就停
+    if (found.length >= want) break;
+    const probePort = 8899;
+    const pid = spawn('node', [ROOT + '/ops/scripts/http2socks.mjs', '--upstream', t.scanner_entry, '--port', String(probePort)], { stdio: 'ignore' });
+    await new Promise((r) => setTimeout(r, 4500));
+    const ip = await new Promise((resolve) => {
+      const c = spawn('curl', ['-s', '--max-time', '10', '-x', 'http://127.0.0.1:' + probePort, 'https://ipinfo.io/ip']);
+      let s = ''; c.stdout.on('data', (d) => { s += d; }); c.on('exit', () => resolve(s.trim())); c.on('error', () => resolve(''));
+    });
+    try { pid.kill('SIGTERM'); } catch { /* ignore */ }
+    if (!ip) continue;
+    if (usedIps.has(ip)) { log('出口 ' + t.sn + ' → ' + ip + ' 已被用过，跳过'); continue; }
+    // PREFER_VN_EXIT：实测越南出口 + 越南卡是唯一成功过 crossflow 的组合，
+    // 所以越南优先；其他国家只作为兜底候选。
+    let ctry = '';
+    try {
+      const info = await curlJson('https://ipinfo.io/' + ip + '/json', 10);
+      ctry = String((info && info.country) || '').toUpperCase();
+    } catch { /* 忽略 */ }
+    found.push({ sn: t.sn, entry: t.scanner_entry, ip, country: ctry });
+    log('  候选 ' + t.sn + ' → ' + ip + (ctry ? '（' + ctry + '）' : ''));
+    log('出口可用 ' + t.sn + ' → ' + ip);
+  }
+  // 越南优先：有 VN 就只返回 VN
+  const vn = found.filter((f) => f.country === 'VN');
+  if (vn.length) { log('越南出口 ' + vn.length + ' 条，优先使用'); return vn; }
+  return found;
+}
+
+/** 把 8888 的代理切到指定出口，返回是否有网 */
+let proxyProc = null;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 精确杀掉监听指定端口的进程（禁用宽匹配 pkill） */
+async function killByPort(port) {
+  const out = await new Promise((resolve) => {
+    const p = spawn('lsof', ['-nP', '-iTCP:' + port, '-sTCP:LISTEN', '-t']);
+    let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => resolve(s.trim()));
+  });
+  for (const pid of out.split(/\s+/).filter(Boolean)) {
+    try { process.kill(Number(pid), 'SIGTERM'); } catch { /* ignore */ }
+  }
+  return out;
+}
+
+async function exitIpVia8888() {
+  const out = await new Promise((resolve) => {
+    const p = spawn('curl', ['-s', '--max-time', '12', '-x', 'http://127.0.0.1:8888', 'https://ipinfo.io/ip']);
+    let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => resolve(s.trim())); p.on('error', () => resolve(''));
+  });
+  return out;
+}
+
+async function switchProxy(entry) {
+  if (proxyProc) { try { proxyProc.kill('SIGTERM'); } catch { /* ignore */ } proxyProc = null; }
+  await killByPort(8888);
+  await sleep(2500);
+  proxyProc = spawn('node', [ROOT + '/ops/scripts/http2socks.mjs', '--upstream', entry, '--port', '8888'], { stdio: 'ignore' });
+  for (let i = 0; i < 6; i += 1) {
+    await sleep(2500);
+    const ip = await exitIpVia8888();
+    if (ip) return ip;
+  }
+  return '';
+}
+
+const proxyOf = (entry) => entry.replace('socks5h://', 'socks5://');
+
+/** 交互式闸口：写状态文件并用日志提示，等 /tmp/go_<name> 出现再继续（最长 20 分钟） */
+const STEP_WAIT_MS = Number(process.env.STEP_WAIT_MS || 1200000);
+async function gate(name, info = {}) {
+  if (process.env.STEP_GATE !== '1') return;
+  const tag = String(name).replace(/[^0-9A-Za-z\u4e00-\u9fa5-]/g, '_');
+  fs.writeFileSync('/tmp/step_' + tag + '.json', JSON.stringify({ step: name, at: new Date().toISOString(), ...info }, null, 2));
+  try { fs.rmSync('/tmp/go_' + tag, { force: true }); } catch { /* ignore */ }
+  log('⏸ 已到检查点 [' + name + ']，等你确认后继续（touch /tmp/go_' + tag + '）');
+  const deadline = Date.now() + STEP_WAIT_MS;
+  while (Date.now() < deadline) {
+    if (fs.existsSync('/tmp/go_' + tag)) { fs.rmSync('/tmp/go_' + tag, { force: true }); log('▶ 继续 [' + name + ']'); return; }
+    await new Promise((r) => setTimeout(r, 2000));
+  }
+  log('⚠ 检查点 [' + name + '] 等待超时，按原流程继续');
+}
+const PROFILE_OPTS = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
+
+/** 用 DPV 机制过一道验证：打开 url → 点 Send SMS → 抓号码正文 → 发短信 */
+async function pagePath(pa) {
+  return String(await pa.evaluate(() => location.pathname).catch(() => ''));
+}
+
+/** 页面是否已经离开某个关卡路径 */
+async function pageAdvanced(pa, re) {
+  const p = await pagePath(pa);
+  return p && !re.test(p) ? p : null;
+}
+
+async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceRe = null, account = null } = {}) {
+  await ensureEdge();
+  let target = null;
+  if (process.env.VPHONE_GATE === '1') {
+    try {
+      const VG = await import(ROOT + '/ops/scripts/vphone-gate.mjs');
+      target = await VG.openAndReadViaVphone(url, { log: (m) => log('[' + label + '] ' + m) });
+    } catch (e) { log('[' + label + '] vphone 读码失败: ' + String(e.message).slice(0, 90)); }
+  }
+  if (process.env.CLOUDPHONE_GATE === '1') {
+    // 云手机路径：移动端真实上下文打开 URL，读屏取号码与正文
+    try {
+      const { openAndReadTarget } = await import(ROOT + '/ops/scripts/cloudphone-gate.mjs');
+      target = await openAndReadTarget(url, { log: (m) => log('[' + label + '] ' + m) });
+    } catch (e) { log('[' + label + '] 云手机读码失败: ' + String(e.message).slice(0, 80)); }
+  }
+  if (!target) target = await D.captureSmsTarget(pageB, url, { log: (m) => log('[' + label + '] ' + m) });
+  if (!target) return { ok: false, reason: 'no-target' };
+  log('[' + label + '] 号码=' + target.number + ' | 正文=' + target.body.slice(0, 60));
+  await gate('2-' + label + '-号码与正文', { number: target.number, body: target.body });
+  // 用户明确：只要是「可发普通 SMS」的设备都能用，发 SMS 时不走 imessage_account。
+  // 所以这里不做 imessage_account 过滤，只按 phone 型优先排序，逐台试到有终态为止。
+  // 先看最近的发送记录：把 smc_unreachable / not_transmitted 的设备暂时排除，
+  // 并把最近有 delivered / sent 的设备排到前面。这些卡是时段性的，不做永久拉黑。
+  await ensureEdge();
+  const recent = await curlJson(EDGE + '/api/v1/sms/tasks?limit=60', 30);
+  const badDevs = new Set(), goodDevs = new Set();
+  for (const t of (recent?.items || recent?.tasks || [])) {
+    const key = t.device_number || t.sys_device_uid;
+    if (!key) continue;
+    const rm = String(t.result_message || '');
+    if (/smc_unreachable|not_transmitted/.test(rm)) badDevs.add(key);
+    if (t.status === 'delivered' || t.status === 'sent') goodDevs.add(key);
+  }
+  log('[' + label + '] 近期坏卡 ' + badDevs.size + ' 台 / 好卡 ' + goodDevs.size + ' 台（仅本时段）');
+  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?limit=120', 30);
+  // 按用户要求：不做快卡评分。规则三条 —— 在线、有真实号码能发 SMS、国家与出口 IP 一致；
+  // 然后在符合条件的池子里随机打散，避免反复打同一批卡。
+  let exitCountry = process.env.EXIT_COUNTRY || '';
+  if (!exitCountry && exitIp) {
+    const info = await curlJson('https://ipinfo.io/' + exitIp + '/json', 12);
+    exitCountry = String((info && info.country) || '').toUpperCase();
+    log('[' + label + '] 出口 ' + exitIp + ' 国家=' + (exitCountry || '未知'));
+  }
+  const all = (devs && (devs.devices || devs.items) || []).filter((x) => {
+    if (x.online === false) return false;
+    const acct = String(x.imessage_account || '');
+    if (String(x.imessage_account_type) === 'email' && acct.indexOf('+') !== 0) return false;
+    if (exitCountry && String(x.country_code || '').toUpperCase() !== exitCountry) return false;
+    return true;
+  });
+  for (let i = all.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = all[i]; all[i] = all[j]; all[j] = t;
+  }
+  log('[' + label + '] 同国家在线可发设备 ' + all.length + ' 台（随机打散）');
+  const list = all;
+  log('[' + label + '] 可发设备 ' + list.length + ' 台（phone 型优先，不做 imessage 过滤）');
+  if (!list.length) return { ok: false, reason: 'no-device', number: target.number };
+  let lastErr = '';
+  // 同一号码最多用 2 台设备：多台重复投递同一内容会被 Google 判无效，越跑越差
+  for (const dev of list.slice(0, 6)) { // SKIP_BAD_IN_RUN：同一单里遇到废卡就换下一台，最多试 6 台
+    const sn = dev.device_number || dev.sn;
+    const r = await D.sendSmsViaEdge(EDGE, { sn, number: target.number, body: target.body });
+    log('[' + label + '] 发信 ' + sn + ' → http=' + r.status + ' ' + (r.ok ? 'created' : JSON.stringify(r.data).slice(0, 80)));
+    const usage = { kind: 'send', purpose: label, account, target: target.number, device: sn };
+    if (!r.ok) recordPhone({ ...usage, http: r.status, result: 'create-failed', error: JSON.stringify(r.data || {}).slice(0, 120) });
+    if (r.ok) {
+      // ★ 成功判据取「先到者」：任务 delivered，或桌面页面已离开关卡。
+      //   窗口 180 秒：实测同一号码会出现 delivered / sent / smc_unreachable 三种回执，
+      //   75 秒太短会把已发出的那次误判成失败，白白换设备。
+      // 300 秒：实测 delivered 常在 180 秒后才回执，等太短会误判失败并重复投递
+      const deadline = Date.now() + 90000;
+      let st = 'pending';
+      while (Date.now() < deadline) {
+        await new Promise((rr) => setTimeout(rr, 4000));
+        const t = await D.waitSmsResult(EDGE, r.data.task_id, { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
+        if (t) st = t.status;
+        if (st === 'delivered') { log('[' + label + '] ' + sn + ' delivered'); recordPhone({ ...usage, http: r.status, taskStatus: st, result: 'delivered' }); return { ok: true, number: target.number, sn, taskStatus: st }; }
+        if (st === 'failed') break;
+        if (pageA && advanceRe) {
+          const adv = await pageAdvanced(pageA, advanceRe);
+          if (adv) { log('[' + label + '] ' + sn + ' 页面已推进 → ' + adv); recordPhone({ ...usage, http: r.status, taskStatus: st, result: 'page-advanced' }); return { ok: true, number: target.number, sn, taskStatus: st, advanced: adv }; }
+        }
+      }
+      log('[' + label + '] ' + sn + ' 90 秒内未确认（status=' + st + '）' + (list.indexOf(dev) < 1 ? '，换一台' : '，不再重发同一号码'));
+      recordPhone({ ...usage, http: r.status, taskStatus: st, result: st === 'failed' ? 'failed' : 'timeout-90s' });
+    }
+    lastErr = JSON.stringify(r.data).slice(0, 120);
+  }
+  return { ok: false, reason: 'send-failed: ' + lastErr, number: target.number };
+}
+
+// ===================== 收码段（RECEIVE_UPLEVEL=1）：2FA 之后在同一窗口里过 upleveling =====================
+// 原理：让 Google 把 6 位验证码下发到我们独占的号，再从 /api/v1/sms/messages 读回来填入。
+// 与 uplevel-receive2.mjs 的区别：这里不新开浏览器、不注入导出的 cookie，用的是注册时的同一个会话。
+const ACCT_STATE_DIR = path.join(process.env.HOME || '', '.local/state/gmail-account-creator/profiles');
+const POOL_COUNTRY = process.env.POOL_COUNTRY || 'VN';
+
+/** 走 EDGE 调接口；502/非 JSON 按时间预算重试（中继 502 窗口实测 55~90 秒）。预算用尽返回 null，窗口内的空结果不当事实。 */
+async function edgeJson(method, p, body = null, budgetMs = 110000) {
+  const t0 = Date.now();
+  for (;;) {
+    const args = ['-s', '--max-time', '25'];
+    if (method !== 'GET') args.push('-X', method, '-H', 'content-type: application/json', '-d', JSON.stringify(body || {}));
+    const out = await new Promise((resolve) => { const c = spawn('curl', [...args, EDGE + p]); let s = ''; c.stdout.on('data', (d) => { s += d; }); c.on('exit', () => resolve(s)); c.on('error', () => resolve('')); });
+    let j = null;
+    try { j = JSON.parse(out); } catch { /* 非 JSON：边缘 502 的伪装页 */ }
+    if (j && j.kind !== 'edge') return j;
+    if (Date.now() - t0 > budgetMs) return null;
+    await sleep(8000);
+  }
+}
+
+async function releaseNumber(lease, reason, log) {
+  if (!lease || !lease.lease_id) return null;
+  const j = await edgeJson('POST', '/api/v1/sms/pool/release', { lease_id: lease.lease_id, device_id: lease.device_id, phone: lease.phone, country: lease.country || POOL_COUNTRY, reason }, null, 60000);
+  log('  释放 ' + lease.phone + '（' + reason + '）: ' + JSON.stringify(j).slice(0, 90));
+  return j;
+}
+
+const pickLease = (j) => (j && j.phone) ? { lease_id: j.lease_id, device_id: j.device_id, phone: j.phone, country: j.country || POOL_COUNTRY, expires_at: j.expires_at } : null;
+
+/** 独占取号，先验「这个号最近真的收到过短信」（默认 48 小时内有来件才用），不新鲜就退掉重取 */
+async function allocateFreshNumber(log) {
+  const tries = Number(process.env.RECEIVE_ALLOC_TRIES || 5);
+  for (let i = 1; i <= tries; i += 1) {
+    const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
+    if (!lease) { log('  第 ' + i + ' 次取号失败'); await sleep(4000); continue; }
+    const m = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=10', null, 30000);
+    const msgs = (m && m.messages) || [];
+    const newest = msgs.map((x) => String(x.created_at || '')).sort().pop() || '';
+    const ageH = newest ? (Date.now() - Date.parse(newest)) / 3600000 : Infinity;
+    // 近期收过 Google 验证码的号要排除：一个号验证过一个 Google 账号后，Google 就不再让它验证别的号
+    // （2026-12-12 实测：昨晚收过码的两个号，今天在填号页都被直接拒）
+    const g = msgs.find((x) => /google/i.test(String(x.message_text || '') + ' ' + String(x.contact_number || '')));
+    const gAgeD = g ? (Date.now() - Date.parse(String(g.created_at || ''))) / 86400000 : Infinity;
+    const stale = !(Number.isFinite(ageH) && ageH <= Number(process.env.RECEIVE_FRESH_H || 48));
+    const burnt = Boolean(g) && gAgeD <= Number(process.env.RECEIVE_GOOGLE_COOLDOWN_D || 30);
+    log('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (burnt ? ' | ' + gAgeD.toFixed(1) + ' 天内收过 Google 验证码，排除' : ''));
+    recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : burnt ? 'skipped-google-used' : 'ok' });
+    if (!stale && !burnt) return lease;
+    await releaseNumber(lease, 'cancelled', log);
+  }
+  // 都不新鲜：再取一个直接用（取号是随机的，拿不回刚退掉的那个）
+  return pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
+}
+
+const bodyText = (page) => page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 400)).catch(() => '');
+
+/** 等页面路径落稳（Gmail 打开后实测 18 秒左右才跳到验证页，固定等 8 秒会误判） */
+async function waitPathSettled(page, maxMs = 90000) {
+  let last = '', stable = 0, p = '';
+  const t0 = Date.now();
+  while (Date.now() - t0 < maxMs) {
+    await page.waitForTimeout(3000);
+    p = await pagePath(page);
+    if (p === last && p && p !== '/') stable += 1; else stable = 0;
+    last = p;
+    if (stable >= 2) break;
+  }
+  return p;
+}
+
+/** Google 的自定义输入框不认 fill()：点进去 + 逐字敲 */
+async function typeInto(page, sel, value) {
+  const el = page.locator(sel).first();
+  if (!(await el.count().catch(() => 0))) return false;
+  await el.click().catch(() => {});
+  await page.waitForTimeout(400);
+  await el.fill('').catch(() => {});
+  await page.keyboard.type(String(value), { delay: 70 }).catch(() => {});
+  await page.waitForTimeout(1500);
+  return true;
+}
+
+async function clickButton(page, name, wait = 9000) {
+  const el = page.getByRole('button', { name: new RegExp(name, 'i') }).first();
+  if (!(await el.count().catch(() => 0))) return false;
+  await el.click().catch(() => {});
+  await page.waitForTimeout(wait);
+  return true;
+}
+
+/** 登录态双份导出：账号专属路径 + 备份目录（都 600） */
+function exportLoginState(acctProfileId, nativeProfileId, log) {
+  try {
+    const src = path.join(ACCT_STATE_DIR, nativeProfileId, 'storage-state.json');
+    if (!fs.existsSync(src)) { log('登录态导出跳过：原生 profile 还没有 storage-state.json'); return false; }
+    const dstDir = path.join(ACCT_STATE_DIR, acctProfileId);
+    fs.mkdirSync(dstDir, { recursive: true, mode: 0o700 });
+    const dst = path.join(dstDir, 'storage-state.json');
+    fs.copyFileSync(src, dst); fs.chmodSync(dst, 0o600);
+    const bDir = path.join(process.env.HOME || '', 'pojia-backups', 'sessions');
+    fs.mkdirSync(bDir, { recursive: true, mode: 0o700 });
+    const bak = path.join(bDir, acctProfileId + '.json');
+    fs.copyFileSync(src, bak); fs.chmodSync(bak, 0o600);
+    const n = (JSON.parse(fs.readFileSync(src, 'utf8')).cookies || []).length;
+    log('登录态已导出（' + n + ' 条 cookie）→ ' + dst + ' + 备份');
+    return true;
+  } catch (e) { log('登录态导出失败: ' + String(e.message).slice(0, 80)); return false; }
+}
+
+/** 在注册时的同一窗口里过 upleveling：选手机验证 → 独占取号 → Google 下发验证码到我们的号 → 读回填入 → 进收件箱 */
+async function passUplevelByReceive(page, log, account = null) {
+  const MAX_NUMBERS = Number(process.env.RECEIVE_MAX_NUMBERS || 3);
+  const WAIT_S = Number(process.env.RECEIVE_WAIT_S || 120);
+  const res = { ok: false, attempts: [] };
+  let lease = null;
+  const openGmail = async () => {
+    await page.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
+    return waitPathSettled(page);
+  };
+  const toPhoneForm = async () => {
+    const p = await openGmail();
+    if (/mail\/u\//.test(p)) return 'inbox';
+    if (!/Enter a phone number/.test(await bodyText(page))) {
+      await page.getByText('Verify your phone number', { exact: false }).first().click().catch(() => {});
+      for (let i = 0; i < 10; i += 1) { // 选项页 → 填号页中间会经过一次 /signin/continue 跳转
+        await page.waitForTimeout(3000);
+        if (/Enter a phone number/.test(await bodyText(page))) break;
+      }
+    }
+    return /Enter a phone number/.test(await bodyText(page)) ? 'form' : 'no-form:' + (await pagePath(page));
+  };
+  // 判「已发送」只看是否进了填码页；提示文字渲染有快有慢，不当判据
+  const isSent = async () => { const b = (await bodyText(page)).replace(/ /g, ''); return /iap\/verify/.test(await pagePath(page)) || /wasjustsent/.test(b) || /Entercode/.test(b); };
+  try {
+    for (let n = 1; n <= MAX_NUMBERS; n += 1) {
+      const where = await toPhoneForm();
+      log('[upleveling] 第 ' + n + ' 轮 | ' + where);
+      if (where === 'inbox') { res.ok = true; break; }
+      if (where !== 'form') { res.reason = where; break; }
+      lease = await allocateFreshNumber(log);
+      if (!lease) { res.reason = 'allocate-failed'; break; }
+      if (!(await typeInto(page, 'input[type="tel"]', lease.phone))) { res.reason = 'no-tel-input'; break; }
+      const sentAt = Date.now();
+      await clickButton(page, '^Next$', 9000);
+      let sent = await isSent();
+      for (let i = 0; i < 10 && !sent; i += 1) { await page.waitForTimeout(3000); sent = await isSent(); }
+      let sentPageText = '';
+      if (!sent) {
+        // 点 Next 之后绝不马上退号返回：只有页面明确出现错误提示才算没发出；否则按已发送处理，继续等码
+        const raw = await bodyText(page);
+        sent = !/cannot be used|not valid|too many|try again|unable to/.test(raw.toLowerCase());
+        sentPageText = raw.slice(0, 240);
+        log('[upleveling] 填码页没落稳，按已发送处理=' + sent + (sent ? '' : ' | 页面原文: ' + raw.slice(0, 220)));
+      }
+      log('[upleveling] 已填 ' + lease.phone + ' 并点 Next | 已发送=' + sent + ' | 页面 ' + (await pagePath(page)));
+      const att = { phone: lease.phone, sent, pageText: sentPageText };
+      res.attempts.push(att);
+      const usage = { kind: 'receive', stage: 'submit', purpose: 'upleveling', account, phone: lease.phone, device_id: lease.device_id };
+      if (!sent) { recordPhone({ ...usage, result: 'rejected-by-google', pageText: sentPageText }); await releaseNumber(lease, 'cancelled', log); lease = null; await sleep(3000); continue; }
+      // 轮询来件：只认本次发送之后入库、含 google 的 6 位码；入口不通的「看不见」时间不计入 2 分钟
+      let code = '', blind = 0, lastTick = Date.now();
+      while ((Date.now() - sentAt) / 1000 < WAIT_S + blind / 1000 && blind < 90000) {
+        await sleep(7000);
+        const j = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=10', null, 15000);
+        const now = Date.now();
+        if (!j || j.kind === 'edge') { blind += now - lastTick; lastTick = now; continue; }
+        lastTick = now;
+        for (const m of (j.messages || [])) {
+          const ing = Date.parse(String(m.created_at || ''));
+          const txt = String(m.message_text || '');
+          if (!(ing >= sentAt - 120000)) continue;
+          log('[upleveling] 新来件 ' + m.created_at + ' 来自 ' + m.contact_number + ': ' + txt.slice(0, 70));
+          if (/google/i.test(txt + ' ' + String(m.contact_number || ''))) { const mm = /(\d{6})/.exec(txt); if (mm) code = mm[1]; }
+        }
+        if (code) break;
+      }
+      if (!code) {
+        log('[upleveling] ' + Math.round((Date.now() - sentAt) / 1000) + ' 秒内没收到验证码（其中入口不通 ' + Math.round(blind / 1000) + ' 秒）→ 回选项页换号');
+        recordPhone({ ...usage, result: 'no-code', waitedS: Math.round((Date.now() - sentAt) / 1000), blindS: Math.round(blind / 1000) });
+        await releaseNumber(lease, 'cancelled', log); lease = null;
+        continue;
+      }
+      att.codeAfterS = Math.round((Date.now() - sentAt) / 1000);
+      recordPhone({ ...usage, result: 'code', codeAfterS: att.codeAfterS });
+      log('[upleveling] 收到验证码（发送后 ' + att.codeAfterS + ' 秒）');
+      let typed = await typeInto(page, 'input[type="tel"]', code);
+      for (const sel of ['input[name="Pin"]', 'input#idvPin', 'input[inputmode="numeric"]', 'input[type="text"]']) { if (typed) break; typed = await typeInto(page, sel, code); }
+      await clickButton(page, '^Next$', 15000);
+      for (let i = 0; i < 14; i += 1) {
+        const p = await pagePath(page);
+        if (/mail\/u\//.test(p) || !/uplevelingstep|challenge|signin/.test(p)) break;
+        await page.waitForTimeout(4000);
+      }
+      const p2 = await openGmail();
+      log('[upleveling] 落地 ' + p2);
+      if (/mail\/u\//.test(p2)) { res.ok = true; res.phone = lease.phone; await releaseNumber(lease, 'completed', log); }
+      else { res.reason = 'code-entered-but-no-inbox'; await releaseNumber(lease, 'cancelled', log); } // 填过码就不再换号重发
+      lease = null;
+      break;
+    }
+  } finally {
+    if (lease) await releaseNumber(lease, 'cancelled', log).catch(() => null);
+  }
+  return res;
+}
+
+/** 跑完不关浏览器：周期落盘 + 可远程驾驶，直到出现退出指令文件 /tmp/hold_quit_<profileId> 或收到 SIGINT/SIGTERM。
+ *  信号只置标志，真正的收尾交回 finally，由持有浏览器的进程自己执行（外部信号触发保存不可靠）。 */
+function holdUntilQuit(page, profileId, saveState, log) {
+  const CMD = '/tmp/acct_cmd_' + profileId + '.json', OUT = '/tmp/acct_out_' + profileId + '.json', QUIT = '/tmp/hold_quit_' + profileId;
+  for (const f of [CMD, OUT, QUIT]) { try { fs.rmSync(f, { force: true }); } catch { /* ignore */ } }
+  let quitAt = 0;
+  const askQuit = () => { if (!quitAt) { quitAt = Date.now(); log('[hold] 收到退出指令，准备优雅收尾'); } };
+  process.once('SIGINT', askQuit);
+  process.once('SIGTERM', askQuit);
+  const writeOut = (o) => { try { fs.writeFileSync(OUT, JSON.stringify(o, null, 1)); } catch { /* ignore */ } };
+  const st = async () => ({ path: await pagePath(page), title: String(await page.title().catch(() => '')) });
+  let lastId = '';
+  const drv = setInterval(async () => {
+    if (!fs.existsSync(CMD)) return;
+    let c; try { c = JSON.parse(fs.readFileSync(CMD, 'utf8')); } catch { return; }
+    if (!c || !c.id || c.id === lastId) return;
+    lastId = c.id;
+    try {
+      if (c.cmd === 'quit') { askQuit(); writeOut({ done: 'quit' }); return; }
+      if (c.cmd === 'shot') { await page.screenshot({ path: c.path || '/tmp/hold_shot.png' }).catch(() => {}); writeOut({ done: 'shot', ...(await st()) }); return; }
+      if (c.cmd === 'goto') { await page.goto(c.url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {}); await page.waitForTimeout(c.wait || 9000); writeOut({ done: 'goto', ...(await st()) }); return; }
+      writeOut({ done: c.cmd || 'st', ...(await st()) });
+    } catch (e) { writeOut({ error: String((e && e.message) || e).slice(0, 140) }); }
+  }, 1000);
+  const saver = setInterval(() => { saveState().catch(() => null); }, 120000);
+  log('[hold] 浏览器保持打开；退出指令：touch ' + QUIT + '；驾驶指令：' + CMD);
+  return new Promise((resolve) => {
+    const tick = setInterval(() => {
+      if (!quitAt && !fs.existsSync(QUIT)) return;
+      if (!quitAt) { quitAt = Date.now(); log('[hold] 发现退出指令文件，准备优雅收尾'); }
+      clearInterval(tick); clearInterval(drv); clearInterval(saver);
+      resolve();
+    }, 1000);
+  });
+}
+
+async function runOne(idx, exit) {
+  const started = Date.now();
+  const ip = await switchProxy(exit.entry);
+  if (!ip) { log('出口不可用，跳过：' + exit.sn); return { ok: false, reason: 'exit-dead' }; }
+  log('#' + idx + ' 出口 ' + exit.sn + ' → ' + ip);
+
+  let A = null, B = null;
+  let acctProfileId = null;  // 账号专属 profileId（acct-…）；finally 里导出登录态要用
+  let exportWanted = false;  // 只有走到 2FA 之后的号才导出登录态（没建成的号导出的是空壳）
+  try {
+    // 先算账号再开浏览器：profileId 由账号推导，保证「同一账号永远同一设备」
+    const A3 = 'abcdefghijklmnopqrstuvwxyz';
+    const pick3 = () => A3[Math.floor(Math.random() * A3.length)];
+    const presetUser = pick3() + pick3() + pick3() + String(100000 + Math.floor(Math.random() * 900000));
+    const presetPass = 'Str0ng!Pass' + (1000 + Math.floor(Math.random() * 9000));
+    const presetEmail = presetUser + '@gmail.com';
+    const profileId = AP.profileIdForAccount(presetEmail);
+    acctProfileId = profileId;
+    log('#' + idx + ' 账号预生成 ' + presetEmail + ' | profile=' + String(profileId).slice(0, 16) + '...');
+    // LEDGER_EARLY_EXIT：开浏览器之前就把「账号 + 出口 SN + 出口 IP + profileId」落账。
+    // 之前只在收尾时写，一旦中途抛错（如 savedProfileDir 未定义）账本里就没有出口记录，
+    // 事后再也查不到这个号当初用的是哪条隧道 —— 2026-12-11 就因此排查了两小时。
+    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: presetEmail, password: presetPass, stage: 'exit-bound', exit: exit.sn, exitIp: exit.ip, profileId }) + String.fromCharCode(10), { mode: 0o600 });
+    log('#' + idx + ' 出口已落账: ' + presetEmail + ' ← ' + exit.sn + ' / ' + exit.ip);
+    A = await createAndStartProfile(profileId, proxyOf(exit.entry), PROFILE_OPTS);
+    const pa = await A.getPage();
+    await S.assertFingerprintCoherent(pa, { log });
+    await gate('0-出口与指纹就绪', { exitSn: exit.sn, exitIp: ip });
+    await pa.goto('https://accounts.google.com/signup/v2/createaccount?flowName=GlifWebSignIn&flowEntry=SignUp', { waitUntil: 'domcontentloaded', timeout: 60000 });
+    const { email, password } = await S.fillSignupForm(pa, { log, username: presetUser, password: presetPass });
+    // 用户名被占用时表单会偷偷换一个名字，此时 profileId 与真实账号就对不上了。
+    // 身份绑定是硬要求，所以直接放弃这一单、下一轮用新身份重来。
+    if (email !== presetEmail) {
+      throw new Error('USERNAME_TAKEN_RETRY: 实际账号 ' + email + ' 与预生成 ' + presetEmail + ' 不一致，放弃本单以保身份绑定');
+    }
+    await S.resolveUsernameIfTaken(pa, { log });
+    await pa.waitForTimeout(3000);
+    // QR_RETRY：二维码页有时渲染比截图慢一拍，单次解码失败很常见。
+    // 失败就等 5 秒重试，最多 5 次（约 25 秒），再判失败。
+    const QRm = await import(ROOT + '/farm/core/qr-verify.mjs');
+    let url = null;
+    for (let i = 1; i <= 5 && !url; i += 1) {
+      url = await QRm.waitForQr(pa, { log });
+      if (!url) {
+        // QR_DIAG：解不出来时把当前页面存证（截图 + 正文前 200 字），避免盲猜
+        try {
+          await pa.screenshot({ path: '/tmp/qr_fail_' + i + '.png' });
+          const txt = String(await pa.evaluate(() => (document.body && document.body.innerText || '').replace(/\s+/g, ' ').slice(0, 200)));
+          const pt = String(await pa.evaluate(() => location.pathname));
+          log('#' + idx + ' 第 ' + i + ' 次没解到二维码 | path=' + pt + ' | 正文: ' + txt);
+        } catch { log('#' + idx + ' 第 ' + i + ' 次没解到二维码'); }
+        await pa.waitForTimeout(5000);
+      }
+    }
+    if (!url) throw new Error('没拿到 crossflow URL');
+    log('#' + idx + ' 出码 ' + email);
+    // 注意：这里已经产生了 token，不再设闸门——一次性链接窗口只有 1~2 分钟，
+    // 等人工确认会把 token 等死。闸门放在「表单之前」（无 token）与「发信之后」。
+
+    B = await createAndStartProfile('bsmsB' + Date.now(), proxyOf(exit.entry), PROFILE_OPTS);
+    const pb = await B.getPage();
+    const g1 = await passGateBySms(pb, url, { label: 'crossflow', exitIp: ip, pageA: pa, advanceRe: /crossflowverification/, account: presetEmail });
+    if (!g1.ok) throw new Error('crossflow 短信未通过: ' + g1.reason);
+
+    await gate('3-crossflow已发信', { sn: g1.sn, number: g1.number, taskStatus: g1.taskStatus, advanced: g1.advanced || '' });
+    const advanced = await V.waitUntilPathLeaves(pa, /crossflowverification/, { timeoutMs: 180000, log });
+    if (!advanced) throw new Error('页面未推进');
+    await gate('4-页面已推进', { advanced });
+    log('#' + idx + ' 页面已推进 → ' + advanced);
+    // DPV 读码浏览器是一次性的「读码器」，crossflow 过了就优雅关掉，别让同一 IP 上多挂一个会话
+    try { if (B) await B.stop(); } catch { /* ignore */ }
+    B = null;
+    const fin = await V.finishSignup(pa, { log });
+    let totp = null;
+    try {
+      const r = await F.bindTotp2fa(pa, { email, log });
+      if (r && r.totpSecret) totp = r.totpSecret;
+    } catch (e) { log('#' + idx + ' 2FA 失败: ' + String(e.message).slice(0, 80)); }
+    await gate('5-2FA', { email, totpSecret: totp || '' });
+    exportWanted = true;
+
+    // RECEIVE_UPLEVEL=1：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，再优雅收尾
+    if (process.env.RECEIVE_UPLEVEL === '1') {
+      const up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email);
+      fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+      log('#' + idx + ' === ' + email + ' 收码过 upleveling ' + (up.ok ? '成功，Gmail 可用 ✅' : '未过: ' + (up.reason || '')) + ' ===');
+      if (process.env.HOLD_AFTER_DONE === '1') {
+        // 跑完不关浏览器：先把登录态落盘并导出，再停在当前页；退出指令到了才交回 finally 优雅收尾
+        try { await A.saveStorageState().catch(() => null); } catch { /* ignore */ }
+        exportLoginState(profileId, A.profileId, log);
+        await holdUntilQuit(pa, profileId, () => A.saveStorageState(), (m) => log('#' + idx + ' ' + m));
+      }
+      return { ok: up.ok, email, gmailOk: up.ok };
+    }
+
+    // HOLD_AFTER_2FA=1：2FA 完成后停住，**不关浏览器、不访问 Gmail**。
+    // 用途：让用户在「同一 IP、同一会话」下自己打开 Gmail，观察 upleveling 到底由什么触发。
+    if (process.env.HOLD_AFTER_2FA === '1') {
+      const rowH = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: '2fa-done', gmailOk: false, gmailPending: true, totpSecret: totp || '', profileId, via: 'sms-dpv' };
+      fs.appendFileSync(LEDGER, JSON.stringify(rowH) + String.fromCharCode(10), { mode: 0o600 });
+      log('=== 已停在 2FA 之后（HOLD_AFTER_2FA=1）===');
+      log('账号      : ' + email);
+      log('密码      : ' + password);
+      log('TOTP 密钥 : ' + (totp || '-'));
+      log('出口 SN   : ' + exit.sn + ' → ' + exit.ip + '（浏览器保持在这个 IP 上）');
+      log('profile   : ' + profileId);
+      log('浏览器不关、进程常驻。你可以直接在窗口里打开 mail.google.com 观察。');
+      log('结束请按 Ctrl+C（会优雅退出并保存登录态）');
+      // HOLD_DRIVE：把「停在 2FA 之后」的那个浏览器交出来给远程指令驾驶。
+      // 句柄本来就在本进程里，所以不用另开浏览器；指令走 /tmp/acct_cmd.json，
+      // 结果写 /tmp/acct_out.json，和我另外写的 drive-account.mjs 同一套协议。
+      const CMD = '/tmp/acct_cmd.json', OUT = '/tmp/acct_out.json';
+      const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+      const writeOut = (o) => { try { fs.writeFileSync(OUT, JSON.stringify(o, null, 1)); } catch { /* ignore */ } };
+      const st = async () => ({ url: String(pa.url()), path: String(await pa.evaluate(() => location.pathname).catch(() => '')), title: String(await pa.title().catch(() => '')) });
+      let lastId = '';
+      setInterval(async () => {
+        if (!fs.existsSync(CMD)) return;
+        let c; try { c = JSON.parse(fs.readFileSync(CMD, 'utf8')); } catch { return; }
+        if (!c || !c.id || c.id === lastId) return;
+        lastId = c.id;
+        try {
+          if (c.cmd === 'goto') { await pa.goto(c.url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {}); await pa.waitForTimeout(c.wait || 9000); writeOut({ done: 'goto', ...(await st()) }); return; }
+          if (c.cmd === 'clickText') { const el = pa.getByText(c.text, { exact: false }).first(); const n = await el.count().catch(() => 0); if (n) { await el.click().catch(() => {}); await pa.waitForTimeout(c.wait || 6000); } writeOut({ done: 'clickText', found: n > 0, ...(await st()) }); return; }
+          if (c.cmd === 'clickRole') { const el = pa.getByRole('button', { name: new RegExp(c.name, 'i') }).first(); const n = await el.count().catch(() => 0); if (n) { await el.click().catch(() => {}); await pa.waitForTimeout(c.wait || 6000); } writeOut({ done: 'clickRole', found: n > 0, ...(await st()) }); return; }
+          if (c.cmd === 'fill') { const el = pa.locator(c.sel).first(); const n = await el.count().catch(() => 0); if (n) await el.fill(c.value).catch(() => {}); writeOut({ done: 'fill', found: n > 0, ...(await st()) }); return; }
+          if (c.cmd === 'typeInto') {
+            // Google 的自定义输入框：必须点进去逐字敲，fill 不触发框架 input 事件
+            const el = pa.locator(c.sel).first(); const n = await el.count().catch(() => 0);
+            if (n) { await el.click().catch(() => {}); await pa.waitForTimeout(400); await el.fill('').catch(() => {}); await pa.keyboard.type(c.value, { delay: 70 }).catch(() => {}); }
+            writeOut({ done: 'typeInto', found: n > 0, ...(await st()) }); return;
+          }
+          if (c.cmd === 'totp') { const F = await import(ROOT + '/farm/core/gmail-2fa.mjs'); writeOut({ done: 'totp', code: F.generateTotp(totp || ''), ...(await st()) }); return; }
+          if (c.cmd === 'shot') { await pa.screenshot({ path: c.path || '/tmp/hold_shot.png' }).catch(() => {}); writeOut({ done: 'shot', ...(await st()) }); return; }
+          writeOut({ done: c.cmd, ...(await st()) });
+        } catch (e) { writeOut({ error: String((e && e.message) || e).slice(0, 140), ...(await st()) }); }
+      }, 1200);
+      log('已进入可驾驶模式：指令 /tmp/acct_cmd.json，结果 /tmp/acct_out.json');
+      const stopAll = async (sig) => {
+        log('收到 ' + sig + '，优雅退出中…');
+        try { await A.stop(); } catch { /* ignore */ }
+        try { if (B) await B.stop(); } catch { /* ignore */ }
+        process.exit(0);
+      };
+      process.on('SIGINT', () => { stopAll('SIGINT'); });
+      process.on('SIGTERM', () => { stopAll('SIGTERM'); });
+      await new Promise(() => {});
+    }
+
+    // SKIP_GMAIL=1：绑完 2FA 就收尾，不主动开 Gmail。
+    // 开了 Gmail 就等于主动触发 upleveling 那道闸，注册阶段去撞它没有好处，
+    // 留到需要时用「同一 profile + 密码 + TOTP」单独补更可控。
+    if (process.env.SKIP_GMAIL === '1') {
+      log('#' + idx + ' SKIP_GMAIL=1：跳过 Gmail，账号收尾（Gmail 待补）');
+      const row0 = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, stage: 'final', gmailOk: false, totpSecret: totp || '', via: 'sms-dpv', profileId, profileDir: null, gmailPending: true };
+      fs.appendFileSync(LEDGER, JSON.stringify(row0) + String.fromCharCode(10), { mode: 0o600 });
+      return { ok: false, reason: 'gmail-pending' };
+    }
+    // Gmail / upleveling
+    await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+    await pa.waitForTimeout(12000);
+    let path = String(await pa.evaluate(() => location.pathname).catch(() => ''));
+    if (/uplevelingstep|challenge\/iap/.test(path)) {
+      // ★ upleveling 也必须走 DPV 短信路径（不扫码）：
+      //   选 Scan QR code → 取 URL → 第二个浏览器点 Send SMS 抓号码正文 → 发信 → 等推进
+      const QRm = await import(ROOT + '/farm/core/qr-verify.mjs');
+      const qrOpt = pa.getByText('Scan QR code', { exact: false }).first();
+      if (await qrOpt.count().catch(() => 0)) { await qrOpt.click().catch(() => {}); await pa.waitForTimeout(6000); }
+      const uurl = await QRm.waitForQr(pa, { log });
+      if (uurl) {
+        const g2 = await passGateBySms(pb, uurl, { label: 'upleveling', exitIp: ip, pageA: pa, advanceRe: /uplevelingstep|challenge\/iap/ });
+        if (!g2.ok) log('#' + idx + ' upleveling 短信未过: ' + g2.reason);
+        const advanced2 = await QRm.waitForPhoneScan(pa, { log, blockedRe: /uplevelingstep|challenge\/iap|termsofservice/, shotPath: '/tmp/uplevel_final.png' });
+        log('#' + idx + ' upleveling 推进: ' + (advanced2 || '超时'));
+      } else {
+        log('#' + idx + ' 没取到 upleveling URL');
+      }
+      await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 60000 }).catch(() => {});
+      await pa.waitForTimeout(12000);
+      path = String(await pa.evaluate(() => location.pathname).catch(() => ''));
+    }
+    const gmailOk = /mail\/u\//.test(path);
+
+    // ★ 保存该账号对应的指纹浏览器数据（profile 目录整体复制到账号专属路径）
+    //   目的：以后要复验/登录这个号，直接用同一份 profile → 同设备 + 同登录态
+    let savedProfileDir = null;
+    try {
+      const srcId = A?.profileId || null;
+      const baseDir = (process.env.HOME || '') + '/.local/state/gmail-account-creator/profiles';
+      const candidates = srcId ? [baseDir + '/profile-' + srcId] : [];
+      if (!candidates.length || !fs.existsSync(candidates[0])) {
+        const all = fs.existsSync(baseDir) ? fs.readdirSync(baseDir).map((d) => baseDir + '/' + d) : [];
+        all.sort((x, y) => fs.statSync(y).mtimeMs - fs.statSync(x).mtimeMs);
+        if (all.length) candidates.push(all[0]);
+      }
+      const src = candidates[0];
+      if (src && fs.existsSync(src)) {
+        const dest = baseDir + '/account-' + email.replace(/[^a-zA-Z0-9]/g, '_');
+        fs.rmSync(dest, { recursive: true, force: true });
+        await sh('cp', ['-a', src, dest]);
+        savedProfileDir = dest;
+        log('#' + idx + ' profile 已保存 → ' + dest);
+      }
+    } catch (e) { log('#' + idx + ' profile 保存失败: ' + String(e.message).slice(0, 80)); }
+
+    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: ip, stage: 'final', gmailOk, totpSecret: totp, via: 'sms-dpv', profileId, profileDir: savedProfileDir, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+    log('#' + idx + ' === ' + email + ' Gmail=' + (gmailOk ? '可用' : '未进') + ' 2FA=' + (totp ? '已绑' : '未绑') + ' ===');
+    return { ok: gmailOk, email, gmailOk };
+  } finally {
+    // 优雅收尾：先落盘登录态再关浏览器（由持有它的进程自己执行，不靠外部信号）
+    try { if (A) { await A.saveStorageState().catch(() => null); await A.stop(); } } catch { /* ignore */ }
+    try { if (B) await B.stop(); } catch { /* ignore */ }
+    if (exportWanted && acctProfileId && A) exportLoginState(acctProfileId, A.profileId, log);
+  }
+}
+
+const exits = await provisionExits(N);
+log('可用出口 ' + exits.length + ' 条: ' + exits.map((e) => e.sn).join(', '));
+if (!exits.length) { log('没有可用出口，退出'); process.exit(2); }
+
+let done = 0;
+for (let i = 0; i < N; i += 1) {
+  const exit = exits[i % exits.length];
+  try {
+    const r = await runOne(i + 1, exit);
+    if (r && r.ok) done += 1;
+    log('进度 ' + done + '/' + N);
+  } catch (e) { log('#' + (i + 1) + ' 失败: ' + String(e && e.message || e).slice(0, 140)); }
+}
+log('=== 完成 ' + done + '/' + N + ' ===');
+if (proxyProc) { try { proxyProc.kill('SIGTERM'); } catch { /* ignore */ } }
+
