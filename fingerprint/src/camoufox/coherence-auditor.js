@@ -1600,6 +1600,10 @@ export async function collectBrowserFingerprint(page) {
             rawStack.toLowerCase().includes(marker.toLowerCase())
         );
 
+        const isSecureContext =
+            typeof window !== 'undefined' && typeof window.isSecureContext === 'boolean'
+                ? window.isSecureContext
+                : null;
         const mediaDevicesAvailable =
             typeof navigator !== 'undefined' &&
             typeof navigator.mediaDevices !== 'undefined' &&
@@ -1666,11 +1670,13 @@ export async function collectBrowserFingerprint(page) {
         }
 
         const stackAndMediaHygiene = {
+            isSecureContext,
             hasAtSignFormat,
             leakedStackMarkers,
             enumerateDevicesNative,
             unpermittedLabelsLeaked,
             mediaDevices: {
+                isSecureContext,
                 available: mediaDevicesAvailable,
                 enumerateDevicesNative,
                 unpermittedLabelsLeaked
@@ -3192,11 +3198,17 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         const labelEvidence = [hygiene?.unpermittedLabelsLeaked, hygiene?.mediaDevices?.unpermittedLabelsLeaked];
         const stackObserved = typeof hygiene?.hasAtSignFormat === 'boolean' ||
             (typeof hygiene?.stack === 'string' && hygiene.stack.length > 0);
+        const insecureContextUnavailable =
+            stackObserved &&
+            !labelEvidence.includes(false) &&
+            (hygiene?.isSecureContext === false || hygiene?.mediaDevices?.isSecureContext === false);
         checks.push(evidenceCheck('stack-trace-and-mediadevices-hygiene', {
             issues,
             observed: stackObserved && labelEvidence.includes(false),
             success: 'Observed stack format and media device label checks pass',
-            unavailable: 'Stack or unpermitted media label evidence is unavailable'
+            unavailable: insecureContextUnavailable
+                ? 'Unpermitted media label evidence is unavailable in a non-secure context (isSecureContext=false; navigator.mediaDevices requires HTTPS/localhost)'
+                : 'Stack or unpermitted media label evidence is unavailable'
         }));
     }
 

@@ -858,6 +858,32 @@ function classifyGpuVendorFamily(text) {
  * }} [params]
  * @returns {boolean}
  */
+export const DETERMINISTIC_CANVAS_RANDOMIZATION_PREFS = Object.freeze({
+    'privacy.fingerprintingProtection': true,
+    'privacy.fingerprintingProtection.overrides': '-AllTargets,+CanvasRandomization'
+});
+
+/**
+ * Attach Gecko's native per-session/per-site deterministic CanvasRandomization FPP prefs
+ * whenever `canvas_noise` is enabled, superseding Camoufox's per-read BFP placeholder
+ * (`CanvasImageExtractionPrompt`) while preserving cross-OS/GPU pixel masking.
+ */
+export function applyDeterministicCanvasNoisePrefs(prefs, canvasNoiseEnabled) {
+    const next = prefs && typeof prefs === 'object' ? { ...prefs } : {};
+    if (!canvasNoiseEnabled) {
+        return next;
+    }
+    if (!Object.hasOwn(next, 'privacy.fingerprintingProtection')) {
+        next['privacy.fingerprintingProtection'] =
+            DETERMINISTIC_CANVAS_RANDOMIZATION_PREFS['privacy.fingerprintingProtection'];
+    }
+    if (!Object.hasOwn(next, 'privacy.fingerprintingProtection.overrides')) {
+        next['privacy.fingerprintingProtection.overrides'] =
+            DETERMINISTIC_CANVAS_RANDOMIZATION_PREFS['privacy.fingerprintingProtection.overrides'];
+    }
+    return next;
+}
+
 export function resolveDefaultCanvasNoise({
     targetOs,
     hostPlatform = process.platform,
@@ -1439,14 +1465,17 @@ export function buildCoherentLaunchSpec(opts = {}) {
 
     // 禁止全局开启 media.navigator.permission.disabled / permissions.default.camera=1，
     // 否则会破坏 WebRTC mDNS 隐藏（泄漏宿主机局域网/TUN IPv6）并触发未授权媒体权限异常。
-    const firefoxUserPrefs = {
-        ...geometry.firefox_user_prefs,
-        ...(resolvedHardware.cpuIdentityPref
-            ? { 'general.cpu_identity': resolvedHardware.cpuIdentityPref }
-            : {}),
-        ...(shouldBlockWebgpu ? { 'gfx.blacklist.webgpu': 4 } : {}),
-        ...(extraPrefs || {})
-    };
+    const firefoxUserPrefs = applyDeterministicCanvasNoisePrefs(
+        {
+            ...geometry.firefox_user_prefs,
+            ...(resolvedHardware.cpuIdentityPref
+                ? { 'general.cpu_identity': resolvedHardware.cpuIdentityPref }
+                : {}),
+            ...(shouldBlockWebgpu ? { 'gfx.blacklist.webgpu': 4 } : {}),
+            ...(extraPrefs || {})
+        },
+        canvasNoise
+    );
 
     // Fail-closed validation on assembled launch config before returning
     const validationSnapshot = {
@@ -1626,6 +1655,8 @@ export default {
     normalizeCamoufoxOs,
     resolveCanonicalWebglDonor,
     resolveEffectiveHardwareSpec,
+    DETERMINISTIC_CANVAS_RANDOMIZATION_PREFS,
+    applyDeterministicCanvasNoisePrefs,
     resolveDefaultCanvasNoise,
     buildCoherentBfpGeometry,
     buildCoherentLaunchSpec,

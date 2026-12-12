@@ -491,6 +491,19 @@ async function auditLiveTarget(targetOs, auditProfileCoherence, collectBrowserFi
 
         const page = await session.getPage();
         if (typeof page?.goto === 'function' && typeof collectBrowserFingerprint === 'function') {
+            if (typeof page?.route === 'function') {
+                await page.route('https://coherence-audit.invalid/**', (route) =>
+                    route.fulfill({
+                        status: 200,
+                        contentType: 'text/html; charset=utf-8',
+                        body: '<!doctype html><html><head><title>audit</title></head><body></body></html>'
+                    })
+                );
+                await page.goto('https://coherence-audit.invalid/probe', {
+                    waitUntil: 'domcontentloaded',
+                    timeout: 10000
+                });
+            }
             const baseTelemetry = await collectBrowserFingerprint(page);
             const liveExtra = await page.evaluate(async () => {
                 const out = {
@@ -502,7 +515,7 @@ async function auditLiveTarget(targetOs, auditProfileCoherence, collectBrowserFi
                         mdnsCandidates: [],
                         privateIpLeaked: false
                     },
-                    unpermittedLabelsLeaked: false,
+                    unpermittedLabelsLeaked: null,
                     speechVoices: []
                 };
                 try {
@@ -518,9 +531,11 @@ async function auditLiveTarget(targetOs, auditProfileCoherence, collectBrowserFi
                 try {
                     if (navigator.mediaDevices && typeof navigator.mediaDevices.enumerateDevices === 'function') {
                         const devs = await navigator.mediaDevices.enumerateDevices();
-                        out.unpermittedLabelsLeaked = Array.isArray(devs)
-                            ? devs.some((d) => Boolean(d && typeof d.label === 'string' && d.label.trim().length > 0))
-                            : false;
+                        if (Array.isArray(devs)) {
+                            out.unpermittedLabelsLeaked = devs.some(
+                                (d) => Boolean(d && typeof d.label === 'string' && d.label.trim().length > 0)
+                            );
+                        }
                     }
                 } catch {}
                 try {
@@ -573,6 +588,12 @@ async function auditLiveTarget(targetOs, auditProfileCoherence, collectBrowserFi
                 } catch {}
                 return out;
             });
+            const resolvedUnpermittedLabelsLeaked =
+                typeof baseTelemetry.stackAndMediaHygiene?.unpermittedLabelsLeaked === 'boolean'
+                    ? baseTelemetry.stackAndMediaHygiene.unpermittedLabelsLeaked
+                    : typeof liveExtra.unpermittedLabelsLeaked === 'boolean'
+                        ? liveExtra.unpermittedLabelsLeaked
+                        : null;
             const merged = {
                 ...baseTelemetry,
                 speechVoices:
@@ -586,11 +607,11 @@ async function auditLiveTarget(targetOs, auditProfileCoherence, collectBrowserFi
                 stackAndMediaHygiene: baseTelemetry.stackAndMediaHygiene
                     ? {
                           ...baseTelemetry.stackAndMediaHygiene,
-                          unpermittedLabelsLeaked: Boolean(liveExtra.unpermittedLabelsLeaked),
+                          unpermittedLabelsLeaked: resolvedUnpermittedLabelsLeaked,
                           mediaDevices: baseTelemetry.stackAndMediaHygiene.mediaDevices
                               ? {
                                     ...baseTelemetry.stackAndMediaHygiene.mediaDevices,
-                                    unpermittedLabelsLeaked: Boolean(liveExtra.unpermittedLabelsLeaked)
+                                    unpermittedLabelsLeaked: resolvedUnpermittedLabelsLeaked
                                 }
                               : undefined
                       }

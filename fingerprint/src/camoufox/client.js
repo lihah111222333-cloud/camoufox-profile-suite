@@ -87,6 +87,7 @@ import {
 import {
     buildCoherentLaunchSpec,
     resolveDefaultCanvasNoise,
+    applyDeterministicCanvasNoisePrefs,
     normalizeShortOs,
     assertCoherentCamouConfig
 } from './launch-profile-builder.js';
@@ -552,6 +553,10 @@ async function getOrCreateSharedBrowser(options) {
             canvas_noise: canvasNoise
         });
 
+        const sharedFirefoxUserPrefs = applyDeterministicCanvasNoisePrefs(
+            options.firefox_user_prefs,
+            canvasNoise
+        );
         const browser = await launchFn({
             os: targetOs,
             headless,
@@ -559,7 +564,9 @@ async function getOrCreateSharedBrowser(options) {
             canvas_noise: canvasNoise,
             ...(options.webgl_config ? { webgl_config: options.webgl_config } : {}),
             ...(options.cpu ? { cpu: options.cpu } : {}),
-            ...(options.firefox_user_prefs ? { firefox_user_prefs: options.firefox_user_prefs } : {}),
+            ...(Object.keys(sharedFirefoxUserPrefs).length > 0
+                ? { firefox_user_prefs: sharedFirefoxUserPrefs }
+                : {}),
             env
         });
 
@@ -1534,6 +1541,10 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 return {};
             })();
 
+            const explicitCanvasNoiseOption =
+                mergedOptions.canvas_noise !== undefined
+                    ? mergedOptions.canvas_noise
+                    : launchOptions?.canvas_noise;
             let launchSpec = null;
             if (!useSharedBrowser && hardwareProfilePreset) {
                 launchSpec = buildCoherentLaunchSpec({
@@ -1552,7 +1563,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     locale: effectiveLocale,
                     timezoneId: effectiveTimezoneId,
                     geolocation: shouldInjectConfigGeolocation ? playwrightGeolocation : null,
-                    canvas_noise: mergedOptions.canvas_noise,
+                    canvas_noise: explicitCanvasNoiseOption,
                     config: mergedOptions.config || {},
                     firefox_user_prefs: mergedOptions.firefox_user_prefs || {}
                 });
@@ -1588,7 +1599,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                       headless,
                       cloudMode,
                       webglDonor: mergedOptions.webgl_config || null,
-                      explicitCanvasMode: mergedOptions.canvas_noise
+                      explicitCanvasMode: explicitCanvasNoiseOption
                   });
             const resolvedWebglConfig = mergedOptions.webgl_config || launchSpec?.webgl_config || undefined;
             const resolvedCpu = mergedOptions.cpu || launchSpec?.cpu || undefined;
@@ -1681,6 +1692,12 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                         neckoMozLogModules
                     })
                 };
+                if (launchOpts.canvas_noise) {
+                    launchOpts.firefox_user_prefs = applyDeterministicCanvasNoisePrefs(
+                        launchOpts.firefox_user_prefs,
+                        true
+                    );
+                }
                 if (managedProxyBinding) assertManagedProxyLaunchEnvironment(launchOpts.env);
 
                 logger.info('Launching isolated Camoufox browser for profile', {
