@@ -180,7 +180,7 @@ export function normalizeUsername(raw) {
     return u;
 }
 
-export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {}) {
+export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, sessionRenewThresholdMs = 60 * 60 * 1000 } = {}) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(dbPath);
     db.exec('PRAGMA journal_mode = WAL;');
@@ -1058,7 +1058,7 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
         return session;
     }
 
-    function verifySessionToken(rawToken) {
+    function verifySessionToken(rawToken, { autoRenew = true } = {}) {
         if (!rawToken || typeof rawToken !== 'string') return null;
         const tokenHash = sha256Hex(rawToken);
         const row = db.prepare(`
@@ -1073,10 +1073,26 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
         if (row.revoked_at) return null;
         if (row.disabled) return null;
         if (row.session_tv !== row.user_tv) return null;
-        if (Date.parse(row.expires_at) <= Date.now()) return null;
+        const now = Date.now();
+        const currentExpiresMs = Date.parse(row.expires_at);
+        if (!Number.isFinite(currentExpiresMs) || currentExpiresMs <= now) return null;
+        let expiresAt = row.expires_at;
+        let renewed = false;
+        const effectiveThreshold = Math.max(0, Math.min(sessionRenewThresholdMs, Math.floor(sessionTtlMs / 2)));
+        if (autoRenew && (currentExpiresMs - now) <= (sessionTtlMs - effectiveThreshold)) {
+            const nextExpiresAt = new Date(now + sessionTtlMs).toISOString();
+            try {
+                db.prepare('UPDATE sessions SET expires_at = ? WHERE id = ? AND revoked_at IS NULL').run(nextExpiresAt, row.session_id);
+                expiresAt = nextExpiresAt;
+                renewed = true;
+            } catch {
+                // Non-fatal: keep existing valid session expiry if DB write fails transiently
+            }
+        }
         return {
             sessionId: row.session_id,
-            expiresAt: row.expires_at,
+            expiresAt,
+            renewed,
             user: {
                 id: row.id,
                 username: row.username,
@@ -1090,7 +1106,7 @@ export function createCloudDb(dbPath, { sessionTtlMs = 24 * 60 * 60 * 1000 } = {
     function revokeSession(rawToken, { ip = null } = {}) {
         if (!rawToken) return;
         const tokenHash = sha256Hex(rawToken);
-        const session = verifySessionToken(rawToken);
+        const session = verifySessionToken(rawToken, { autoRenew: false });
         db.prepare('UPDATE sessions SET revoked_at = ? WHERE token_hash = ?').run(nowIso(), tokenHash);
         if (session?.user) {
             appendAudit({ userId: session.user.id, username: session.user.username, ip, action: 'auth.logout', target: session.sessionId });

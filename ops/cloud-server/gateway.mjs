@@ -1800,7 +1800,7 @@ export function createCloudGateway({
                 'HttpOnly',
                 'SameSite=Strict',
                 ...(useTls ? ['Secure'] : []),
-                'Max-Age=86400'
+                'Max-Age=604800'
             ].join('; ');
             sendJson(res, 200, {
                 ok: true,
@@ -1837,6 +1837,17 @@ export function createCloudGateway({
             sendJson(res, 401, { error: '未登录或会话已失效，请重新登录' });
             return;
         }
+        if (session.renewed && token) {
+            const refreshedCookie = [
+                `cfx_cloud_token=${encodeURIComponent(token)}`,
+                'Path=/',
+                'HttpOnly',
+                'SameSite=Strict',
+                ...(useTls ? ['Secure'] : []),
+                'Max-Age=604800'
+            ].join('; ');
+            res.setHeader('Set-Cookie', refreshedCookie);
+        }
         const user = session.user;
         const isAdminUser = cloudDb.isAdmin(user);
         const canManageProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy']);
@@ -1847,6 +1858,8 @@ export function createCloudGateway({
             sendJson(res, 200, {
                 ok: true,
                 user,
+                expiresAt: session.expiresAt,
+                renewed: Boolean(session.renewed),
                 isAdmin: isAdminUser,
                 directEgressDisabled: disableDirectEgress,
                 allPerms: ALL_PERMS,
@@ -1885,7 +1898,7 @@ export function createCloudGateway({
                 'HttpOnly',
                 'SameSite=Strict',
                 ...(useTls ? ['Secure'] : []),
-                'Max-Age=86400'
+                'Max-Age=604800'
             ].join('; ');
             sendJson(res, 200, { ok: true }, { 'Set-Cookie': cookieFlags });
             return;

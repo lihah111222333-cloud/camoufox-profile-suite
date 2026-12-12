@@ -322,3 +322,21 @@ test('Admin Gate: dual-role login (allowUserMode=true) routes non-admin member t
     const cloudCfg = await H.handleRpc('cloud_get_config', {});
     assert.equal(cloudCfg.serverUrl, gwUrl);
 });
+
+test('Admin Gate: 7-day TTL and automatic sliding renewal on online re-verification', async () => {
+    H.resetAdminGateRateLimitForTests();
+    assert.equal(H.ADMIN_GATE_SESSION_TTL_MS, 7 * 24 * 60 * 60 * 1000);
+    const login = await H.handleRpc('admin_gate_login', {
+        username: 'boss',
+        password: 'AdminSecret#2026'
+    });
+    assert.equal(login.unlocked, true);
+    const st = H.loadState();
+    const initialExpiresAt = st.adminGateSession.expiresAt;
+    await new Promise((r) => setTimeout(r, 20));
+    const rev = await H.reverifyAdminGateSessionOnline(st, { force: true });
+    assert.equal(rev.valid, true);
+    assert.equal(rev.renewed, true);
+    assert.ok(st.adminGateSession.expiresAt > initialExpiresAt, 'sliding renewal must extend expiresAt');
+    assert.ok(H.getValidAdminGateSession(st), 'renewed session must pass HMAC validation');
+});

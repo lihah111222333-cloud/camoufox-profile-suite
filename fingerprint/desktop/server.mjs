@@ -14695,8 +14695,8 @@ const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
 
 const staleCloudProxyCookies = new Set();
 
-// ---- Admin Edition Startup Login Gate (Cloud RBAC, 24h HMAC-bound session) ----
-const ADMIN_GATE_SESSION_TTL_MS = 24 * 60 * 60 * 1000;
+// ---- Admin Edition Startup Login Gate (Cloud RBAC, 7-day sliding HMAC-bound session) ----
+const ADMIN_GATE_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const ADMIN_GATE_REVERIFY_INTERVAL_MS = 5 * 60 * 1000;
 const ADMIN_GATE_MAX_FAILURES = 5;
 const ADMIN_GATE_LOCKOUT_MS = 30_000;
@@ -14967,7 +14967,25 @@ async function reverifyAdminGateSessionOnline(state, { force = false } = {}) {
                     clearAdminGateSession(state, { persist: true });
                     return { checked: true, valid: false, revoked: true };
                 }
-                return { checked: true, valid: true };
+                // Sliding renewal: refresh 7-day HMAC-bound local session whenever gateway confirms active admin session
+                const renewedAt = Date.now();
+                const nextExpiresAt = renewedAt + ADMIN_GATE_SESSION_TTL_MS;
+                const renewedCookie = meRes.setCookie
+                    ? String(meRes.setCookie).split(';')[0].trim() || session.cookie
+                    : session.cookie;
+                const nextSession = {
+                    username: String(meRes.json?.user?.username || session.username).trim(),
+                    role: String(meRes.json?.user?.role || session.role).trim().toLowerCase(),
+                    serverUrl: session.serverUrl,
+                    cookie: renewedCookie,
+                    unlockedAt: session.unlockedAt,
+                    expiresAt: nextExpiresAt
+                };
+                nextSession.mac = computeAdminGateSessionMac(state.apiKey, nextSession);
+                state.adminGateSession = nextSession;
+                setCloudSyncSessionCookie(session.serverUrl, renewedCookie);
+                saveState(state);
+                return { checked: true, valid: true, renewed: true, expiresAt: nextExpiresAt };
             }
             return { checked: true, valid: true, status: meRes.status };
         } catch {
