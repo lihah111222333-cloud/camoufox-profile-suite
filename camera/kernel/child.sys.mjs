@@ -14,6 +14,19 @@ const PAINT_STALL_MS = 400;
 const WATCHDOG_INTERVAL_MS = 250;
 const RAF_RECOVER_CONSECUTIVE = 3;
 const LIVE_FALLBACK_TIMEOUT_MS = 3000;
+const MEM_WATCHDOG_RSS_SAMPLE_MS = 4000;
+const MEM_SOFT_INFLIGHT = 4;
+const MEM_HARD_INFLIGHT = 16;
+const MEM_SOFT_EST_BYTES = 256 * 1024 * 1024;
+const MEM_SOFT_RSS_BYTES = 1536 * 1024 * 1024;
+const MEM_HARD_RSS_BYTES = 3072 * 1024 * 1024;
+const MEM_SOFT_RECOVER_EST_BYTES = 200 * 1024 * 1024;
+const MEM_SOFT_RECOVER_RSS_BYTES = 1280 * 1024 * 1024;
+const MEM_HARD_CLOSE_FAIL_STREAK = 3;
+const LIVE_SOFT_THROTTLE_FPS = 15;
+const LIVE_HARD_FALLBACK_WIDTH = 640;
+const LIVE_HARD_FALLBACK_HEIGHT = 360;
+const DIAG_PUBLISH_MIN_INTERVAL_MS = 250;
 
 function getBoolPrefSafe(key, fallback = false) {
   try {
@@ -39,11 +52,37 @@ function getStringPrefSafe(key, fallback = "") {
   }
 }
 
+// ---- 稳定设备标识派生：与真机同形态（64 位小写 hex）----
+function fnv1a32(str, seed) {
+  let h = seed >>> 0;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function deriveHex64(input) {
+  let out = "";
+  for (let i = 0; i < 8; i++) {
+    const seed = (0x811c9dc5 ^ Math.imul(i + 1, 0x9e3779b9)) >>> 0;
+    out += fnv1a32(`${input}|${i}`, seed).toString(16).padStart(8, "0");
+  }
+  return out;
+}
+
+function isHex64(v) {
+  return typeof v === "string" && /^[0-9a-f]{64}$/.test(v);
+}
+
 function readSyncConfigFromPrefs() {
   const num = (v, fb) => (Number.isFinite(v) && v > 0 ? Math.round(v) : fb);
   const rawCount = getIntPrefSafe("camoufox.camera.videoInputCount", 1);
   const videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : 1;
-  const deviceId = getStringPrefSafe("camoufox.camera.deviceId", "default") || "default";
+  const cfgLabel = getStringPrefSafe("camoufox.camera.label", "FaceTime HD Camera") || "FaceTime HD Camera";
+  const cfgProfile = (getStringPrefSafe("camoufox.camera.profile", "") || "").trim() || "default";
+  const rawDeviceId = (getStringPrefSafe("camoufox.camera.deviceId", "") || "").trim();
+  const deviceId = isHex64(rawDeviceId) ? rawDeviceId : deriveHex64(`camoufox-dev|${cfgLabel}|${cfgProfile}`);
   const mode = getStringPrefSafe("camoufox.camera.mode", "pack") === "live" ? "live" : "pack";
   const liveCapture = getStringPrefSafe("camoufox.camera.liveCapture", "daemon") === "browser" ? "browser" : "daemon";
   const swapUrl = getStringPrefSafe("camoufox.camera.swapUrl", "http://127.0.0.1:18765/swap") || "http://127.0.0.1:18765/swap";
@@ -56,7 +95,11 @@ function readSyncConfigFromPrefs() {
     fps: Math.min(60, num(getIntPrefSafe("camoufox.camera.fps", 30), 30)),
     label: getStringPrefSafe("camoufox.camera.label", "FaceTime HD Camera"),
     deviceId,
-    groupId: getStringPrefSafe("camoufox.camera.groupId", "") || deviceId,
+    groupId: (() => {
+      const raw = (getStringPrefSafe("camoufox.camera.groupId", "") || "").trim();
+      const gid = isHex64(raw) ? raw : deriveHex64(`camoufox-grp|${cfgLabel}|${cfgProfile}`);
+      return gid === deviceId ? deriveHex64(`camoufox-grp2|${cfgLabel}|${cfgProfile}`) : gid;
+    })(),
     maxWidth: videoInputCount === 0 ? 0 : num(getIntPrefSafe("camoufox.camera.maxWidth", 1280), 1280),
     maxHeight: videoInputCount === 0 ? 0 : num(getIntPrefSafe("camoufox.camera.maxHeight", 720), 720),
     maxFps: videoInputCount === 0 ? 0 : Math.min(60, num(getIntPrefSafe("camoufox.camera.maxFps", 30), 30)),
@@ -195,14 +238,53 @@ export class CamInjChild extends JSWindowActorChild {
 
     this._liveBitmap = null;
     this._liveBitmapSeq = 0;
+    this._liveStageCanvases = [null, null];
+    this._liveStageCtxs = [null, null];
+    this._liveFrontIdx = -1;
+    this._liveFrontCanvas = null;
+    this._liveFrontW = 0;
+    this._liveFrontH = 0;
     this._livePendingFrame = null;
     this._liveDecoding = false;
+    this._liveDecodeTripped = false;
+    this._liveDecodeMinIntervalMs = 0;
+    this._liveLastDecodeAt = 0;
+    this._liveSubscribed = false;
+    this._activeVideoTracks = new Set();
     this._liveFramesReceived = 0;
     this._liveFramesDecoded = 0;
     this._liveFramesDropped = 0;
     this._liveLastSeq = 0;
     this._liveLastDrawnSeq = 0;
     this._livePresentTimes = [];
+    this._liveBmpCreated = 0;
+    this._liveBmpClosed = 0;
+    this._liveBmpCloseFailed = 0;
+    this._liveBmpLastCloseError = null;
+    this._liveBmpClosedSet = new WeakSet();
+    this._activeActorsSize = null;
+    this._subscribedActorsSize = null;
+    this._parentRssBytes = 0;
+    this._lastLiveTelemetryAt = 0;
+    this._lastDiagPublishAt = 0;
+    this._lastRssSampleAt = 0;
+    this._lastRssBytes = 0;
+    this._lastWatchdogCheckAt = 0;
+    this._prevCloseFailedForWatchdog = 0;
+    this._closeFailGrowthStreak = 0;
+    this._memWatchdog = {
+      level: "normal",
+      reason: null,
+      rssMB: 0,
+      estBytesMB: 0,
+      inFlight: 0,
+      closeFailed: 0,
+      liveFpsCap: null,
+      tripped: false,
+      softCount: 0,
+      hardCount: 0,
+      updatedAt: 0,
+    };
 
     // Plan B: browser-side isolated native camera capture -> POST /swap
     this._browserCapRunning = false;
@@ -242,6 +324,14 @@ export class CamInjChild extends JSWindowActorChild {
       liveFramesDecoded: 0,
       liveFramesDropped: 0,
       liveLastSeq: 0,
+      liveBmpCreated: 0,
+      liveBmpClosed: 0,
+      liveBmpCloseFailed: 0,
+      liveBmpInFlight: 0,
+      liveBmpLastCloseError: null,
+      activeActorsSize: null,
+      subscribedActorsSize: null,
+      watchdog: null,
       browserCaptureStats: null,
       w: this._cfg.width,
       h: this._cfg.height,
@@ -330,22 +420,47 @@ export class CamInjChild extends JSWindowActorChild {
       if (!this._installed) {
         this._maybeInstall(true);
       }
-      if (msg.data && msg.data.bytes) {
+      if (msg.data && typeof msg.data.activeActorsSize === "number") {
+        this._activeActorsSize = msg.data.activeActorsSize;
+      }
+      if (msg.data && typeof msg.data.subscribedActorsSize === "number") {
+        this._subscribedActorsSize = msg.data.subscribedActorsSize;
+      }
+      // Only decode live frames in actors that actually own an active camera stream
+      if (msg.data && msg.data.bytes && (this._liveSubscribed || this._kernelDiag.streamIssued || this._timingActive)) {
         this._enqueueLiveFrame(msg.data);
       }
     } else if (msg.name === "CamInj:LiveStatus") {
       const st = msg.data || {};
+      if (typeof st.activeActorsSize === "number") {
+        this._activeActorsSize = st.activeActorsSize;
+      }
+      if (typeof st.subscribedActorsSize === "number") {
+        this._subscribedActorsSize = st.subscribedActorsSize;
+      }
+      if (typeof st.parentRssBytes === "number" && st.parentRssBytes > 0) {
+        this._parentRssBytes = st.parentRssBytes;
+      }
       if (st.connected) {
         this._liveLastError = null;
       } else if (st.error) {
         this._liveLastError = String(st.error);
       }
       this._evaluateLiveState(Date.now());
-      this._publishKernelDiag();
+      this._publishKernelDiag(true);
     } else if (msg.name === "CamInj:LiveHealth") {
       if (msg.data && typeof msg.data === "object") {
+        if (typeof msg.data.activeActorsSize === "number") {
+          this._activeActorsSize = msg.data.activeActorsSize;
+        }
+        if (typeof msg.data.subscribedActorsSize === "number") {
+          this._subscribedActorsSize = msg.data.subscribedActorsSize;
+        }
+        if (typeof msg.data.parentRssBytes === "number" && msg.data.parentRssBytes > 0) {
+          this._parentRssBytes = msg.data.parentRssBytes;
+        }
         this._liveHealth = msg.data;
-        this._publishKernelDiag();
+        this._publishKernelDiag(true);
       }
     } else if (msg.name === "CamInj:PackUpdated") {
       if (!this._installed && msg.data?.enabled) {
@@ -419,14 +534,24 @@ export class CamInjChild extends JSWindowActorChild {
       installedInnerWindowIds.delete(this._innerWindowId);
       this._innerWindowId = null;
     }
+    this._setLiveSubscribed(false);
+    this._activeVideoTracks.clear();
     this._stopBrowserCapture();
     this._stopAllShadowRealStreams();
     this._stopDrawLoop();
     this._livePendingFrame = null;
-    if (this._liveBitmap && typeof this._liveBitmap.close === "function") {
-      try { this._liveBitmap.close(); } catch {}
+    if (this._liveBitmap) {
+      this._closeLiveBmpTracked(this._liveBitmap, "didDestroy_liveBitmap");
     }
     this._liveBitmap = null;
+    this._releaseLiveStagingCanvases();
+    const strayLast = this._lastDrawable;
+    const strayLastIsPack = Boolean(
+      strayLast &&
+      (this._idleBitmaps.includes(strayLast) ||
+        Array.from(this._actionBitmaps.values()).some((l) => Array.isArray(l) && l.includes(strayLast)))
+    );
+    this._lastDrawable = null;
     this._tnoiseCanvases = null;
     this._fpnCanvas = null;
     this._fpnW = 0;
@@ -448,6 +573,17 @@ export class CamInjChild extends JSWindowActorChild {
     }
     this._actionBitmaps.clear();
     this._actionDecoding.clear();
+    if (strayLast && !strayLastIsPack && typeof strayLast.close === "function") {
+      this._closeLiveBmpTracked(strayLast, "didDestroy_lastDrawable");
+    }
+    if (this._canvas) {
+      try {
+        this._canvas.width = 0;
+        this._canvas.height = 0;
+      } catch {}
+    }
+    this._canvas = null;
+    this._ctx = null;
     this._markReady();
   }
 
@@ -582,6 +718,12 @@ export class CamInjChild extends JSWindowActorChild {
       this._mode = "pack";
       this._liveFallbackReason = null;
       return null;
+    }
+    if (this._liveDecodeTripped) {
+      this._effectiveMode = "live-fallback";
+      this._mode = "live-fallback";
+      this._liveFallbackReason = `mem_watchdog_hard: ${this._memWatchdog?.reason || "tripped"}`;
+      return this._liveLastFrameAt > 0 ? Math.max(0, now - this._liveLastFrameAt) : 0;
     }
     if (!this._liveModeEnteredAt) {
       this._liveModeEnteredAt = now;
@@ -792,12 +934,313 @@ export class CamInjChild extends JSWindowActorChild {
     void loop();
   }
 
+  _setLiveSubscribed(flag) {
+    const next = Boolean(flag);
+    if (this._liveSubscribed === next) return;
+    this._liveSubscribed = next;
+    try {
+      this.sendAsyncMessage("CamInj:LiveSubscribe", { subscribed: next });
+    } catch {
+      // ignore if actor torn down
+    }
+  }
+
+  _ensureLiveStagingSlot(idx, w, h) {
+    if (this._destroyed || (idx !== 0 && idx !== 1)) return null;
+    const targetW = Math.max(1, Math.round(Number(w) || this._outWidth || this._cfg.width || 1280));
+    const targetH = Math.max(1, Math.round(Number(h) || this._outHeight || this._cfg.height || 720));
+    let canvas = this._liveStageCanvases[idx];
+    let ctx = this._liveStageCtxs[idx];
+    if (!canvas) {
+      const doc = this._xrayWin?.document || this._pageWin?.document;
+      if (!doc || typeof doc.createElement !== "function") return null;
+      canvas = doc.createElement("canvas");
+      canvas.width = targetW;
+      canvas.height = targetH;
+      ctx = canvas.getContext("2d", { alpha: false });
+      if (!ctx) return null;
+      this._liveStageCanvases[idx] = canvas;
+      this._liveStageCtxs[idx] = ctx;
+    } else if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    return { canvas, ctx };
+  }
+
+  _releaseLiveStagingCanvases() {
+    for (let i = 0; i < this._liveStageCanvases.length; i += 1) {
+      const c = this._liveStageCanvases[i];
+      if (c) {
+        try {
+          c.width = 0;
+          c.height = 0;
+        } catch {}
+      }
+      this._liveStageCanvases[i] = null;
+      this._liveStageCtxs[i] = null;
+    }
+    this._liveFrontIdx = -1;
+    this._liveFrontCanvas = null;
+    this._liveFrontW = 0;
+    this._liveFrontH = 0;
+  }
+
+  _closeLiveBmpTracked(bmp, site = "unknown") {
+    if (!bmp) return false;
+    if (this._liveBmpClosedSet && this._liveBmpClosedSet.has(bmp)) return true;
+    if (typeof bmp.close !== "function") {
+      this._liveBmpCloseFailed += 1;
+      this._liveBmpLastCloseError = `${site}: close_not_function (type=${typeof bmp.close})`;
+      return false;
+    }
+    try {
+      bmp.close();
+      if (this._liveBmpClosedSet) this._liveBmpClosedSet.add(bmp);
+      this._liveBmpClosed += 1;
+      return true;
+    } catch (e) {
+      this._liveBmpCloseFailed += 1;
+      this._liveBmpLastCloseError = `${site}: ${e?.name || "Error"}: ${e?.message || String(e)}`;
+      return false;
+    }
+  }
+
+  _getLiveBmpInFlight() {
+    return Math.max(0, (this._liveBmpCreated || 0) - (this._liveBmpClosed || 0));
+  }
+
+  _estimateLiveAndDecodeBytes() {
+    let bytes = this._totalDecodedBytes();
+    const w = this._liveFrontW || this._outWidth || this._cfg.width || 1280;
+    const h = this._liveFrontH || this._outHeight || this._cfg.height || 720;
+    const frameBytes = Math.max(1, w) * Math.max(1, h) * 4;
+    bytes += this._getLiveBmpInFlight() * frameBytes;
+    for (const c of this._liveStageCanvases) {
+      if (c && c.width > 0 && c.height > 0) {
+        bytes += c.width * c.height * 4;
+      }
+    }
+    return bytes;
+  }
+
+  _sampleProcessRssBytes(now = Date.now(), force = false) {
+    if (!force && now - (this._lastRssSampleAt || 0) < MEM_WATCHDOG_RSS_SAMPLE_MS) {
+      return this._lastRssBytes || 0;
+    }
+    this._lastRssSampleAt = now;
+    let rss = 0;
+    if (typeof this._rssOverrideBytes === "number" && Number.isFinite(this._rssOverrideBytes) && this._rssOverrideBytes >= 0) {
+      rss = this._rssOverrideBytes;
+    } else {
+      try {
+        if (typeof Cc !== "undefined" && typeof Ci !== "undefined" && Cc["@mozilla.org/memory-reporter-manager;1"]) {
+          const mgr = Cc["@mozilla.org/memory-reporter-manager;1"].getService(Ci.nsIMemoryReporterManager);
+          const fast = Number(mgr?.residentFast || mgr?.resident || 0);
+          if (Number.isFinite(fast) && fast > 0) rss = fast;
+        }
+      } catch {
+        // ignore if memory reporter unavailable
+      }
+      if (this._parentRssBytes > rss) {
+        rss = this._parentRssBytes;
+      }
+    }
+    this._lastRssBytes = rss;
+    return rss;
+  }
+
+  _evictInactiveActionCaches() {
+    let evicted = 0;
+    for (const [k, list] of Array.from(this._actionBitmaps.entries())) {
+      if (k === this._curAction) continue;
+      this._actionBitmaps.delete(k);
+      this._closeDrawableList(list);
+      this._decodeEvictions += 1;
+      evicted += 1;
+    }
+    if (evicted > 0) {
+      this._updateDecodeCacheDiag(false);
+    }
+    return evicted;
+  }
+
+  _releaseAllDecodeCachesForHardWatchdog() {
+    this._livePendingFrame = null;
+    if (this._liveBitmap) {
+      this._closeLiveBmpTracked(this._liveBitmap, "watchdog_hard");
+      this._liveBitmap = null;
+    }
+    this._releaseLiveStagingCanvases();
+    const strayLast = this._lastDrawable;
+    const strayLastIsPack = Boolean(
+      strayLast &&
+      (this._idleBitmaps.includes(strayLast) ||
+        Array.from(this._actionBitmaps.values()).some((l) => Array.isArray(l) && l.includes(strayLast)))
+    );
+    this._lastDrawable = null;
+    for (const list of this._actionBitmaps.values()) {
+      this._closeDrawableList(list);
+    }
+    this._actionBitmaps.clear();
+    this._actionDecoding.clear();
+    this._closeDrawableList(this._idleBitmaps);
+    this._idleBitmaps = [];
+    if (strayLast && !strayLastIsPack && typeof strayLast.close === "function") {
+      this._closeLiveBmpTracked(strayLast, "watchdog_hard_last");
+    }
+    this._tnoiseCanvases = null;
+    this._fpnCanvas = null;
+    this._vignetteCanvas = null;
+    this._updateDecodeCacheDiag(false);
+  }
+
+  _checkMemoryWatchdog(now = Date.now(), { forceRss = false } = {}) {
+    if (this._destroyed) return this._memWatchdog;
+    const inFlight = this._getLiveBmpInFlight();
+    const estBytes = this._estimateLiveAndDecodeBytes();
+    const rssBytes = this._sampleProcessRssBytes(now, forceRss);
+    const closeFailed = this._liveBmpCloseFailed || 0;
+
+    if (closeFailed > this._prevCloseFailedForWatchdog) {
+      this._closeFailGrowthStreak += 1;
+      this._prevCloseFailedForWatchdog = closeFailed;
+    } else if (closeFailed === 0) {
+      this._closeFailGrowthStreak = 0;
+    }
+
+    const hardReasons = [];
+    if (inFlight > MEM_HARD_INFLIGHT) hardReasons.push(`inflight>${MEM_HARD_INFLIGHT}(${inFlight})`);
+    if (this._closeFailGrowthStreak >= MEM_HARD_CLOSE_FAIL_STREAK) {
+      hardReasons.push(`close_failed_growing(${closeFailed})`);
+    }
+    if (rssBytes > MEM_HARD_RSS_BYTES) {
+      hardReasons.push(`rss>${(MEM_HARD_RSS_BYTES / (1024 * 1024 * 1024)).toFixed(1)}GB(${(rssBytes / (1024 * 1024)).toFixed(0)}MB)`);
+    }
+
+    const softReasons = [];
+    if (inFlight > MEM_SOFT_INFLIGHT) softReasons.push(`inflight>${MEM_SOFT_INFLIGHT}(${inFlight})`);
+    if (estBytes > MEM_SOFT_EST_BYTES) {
+      softReasons.push(`est>${Math.round(MEM_SOFT_EST_BYTES / (1024 * 1024))}MB(${(estBytes / (1024 * 1024)).toFixed(0)}MB)`);
+    }
+    if (rssBytes > MEM_SOFT_RSS_BYTES) {
+      softReasons.push(`rss>${(MEM_SOFT_RSS_BYTES / (1024 * 1024 * 1024)).toFixed(1)}GB(${(rssBytes / (1024 * 1024)).toFixed(0)}MB)`);
+    }
+
+    const prevLevel = this._memWatchdog.level;
+    let nextLevel = prevLevel;
+    let reason = this._memWatchdog.reason;
+
+    if (hardReasons.length > 0 || this._liveDecodeTripped) {
+      nextLevel = "hard";
+      reason = hardReasons.length > 0 ? hardReasons.join(",") : (reason || "tripped");
+      const firstTrip = !this._liveDecodeTripped;
+      this._liveDecodeTripped = true;
+      this._liveDecodeMinIntervalMs = Math.floor(1000 / LIVE_SOFT_THROTTLE_FPS);
+      if (firstTrip || prevLevel !== "hard") {
+        this._memWatchdog.hardCount += 1;
+        this._releaseAllDecodeCachesForHardWatchdog();
+        this._effectiveMode = "live-fallback";
+        this._mode = "live-fallback";
+        this._liveFallbackReason = `mem_watchdog_hard: ${reason}`;
+        this._fallbackCount += 1;
+        // Degrade resolution to <= 640x360 and fallback to pack
+        const degradedW = Math.min(this._outWidth || LIVE_HARD_FALLBACK_WIDTH, LIVE_HARD_FALLBACK_WIDTH);
+        const degradedH = Math.min(this._outHeight || LIVE_HARD_FALLBACK_HEIGHT, LIVE_HARD_FALLBACK_HEIGHT);
+        if (degradedW !== this._outWidth || degradedH !== this._outHeight) {
+          this._outWidth = degradedW;
+          this._outHeight = degradedH;
+          if (this._canvas) {
+            this._resizeCanvasIfNeeded(degradedW, degradedH, false);
+          }
+        }
+      }
+    } else if (softReasons.length > 0) {
+      nextLevel = "soft";
+      reason = softReasons.join(",");
+      if (prevLevel !== "soft") {
+        this._memWatchdog.softCount += 1;
+      }
+      if (this._livePendingFrame) {
+        this._livePendingFrame = null;
+        this._liveFramesDropped += 1;
+      }
+      this._evictInactiveActionCaches();
+      this._liveDecodeMinIntervalMs = Math.floor(1000 / LIVE_SOFT_THROTTLE_FPS);
+    } else if (
+      prevLevel === "soft" &&
+      inFlight <= 2 &&
+      estBytes < MEM_SOFT_RECOVER_EST_BYTES &&
+      rssBytes < MEM_SOFT_RECOVER_RSS_BYTES
+    ) {
+      nextLevel = "normal";
+      reason = null;
+      this._liveDecodeMinIntervalMs = 0;
+    } else if (prevLevel === "normal") {
+      reason = null;
+      this._liveDecodeMinIntervalMs = 0;
+    }
+
+    this._memWatchdog.level = nextLevel;
+    this._memWatchdog.reason = reason;
+    this._memWatchdog.rssMB = Number((rssBytes / (1024 * 1024)).toFixed(1));
+    this._memWatchdog.estBytesMB = Number((estBytes / (1024 * 1024)).toFixed(1));
+    this._memWatchdog.inFlight = inFlight;
+    this._memWatchdog.closeFailed = closeFailed;
+    this._memWatchdog.liveFpsCap = this._liveDecodeMinIntervalMs > 0 ? LIVE_SOFT_THROTTLE_FPS : null;
+    this._memWatchdog.tripped = Boolean(this._liveDecodeTripped);
+    this._memWatchdog.updatedAt = now;
+
+    if (nextLevel !== prevLevel) {
+      this._publishKernelDiag(true);
+      this._maybeReportLiveTelemetry(now, true);
+    }
+    return this._memWatchdog;
+  }
+
+  _maybeReportLiveTelemetry(now = Date.now(), force = false) {
+    if (!force && now - (this._lastLiveTelemetryAt || 0) < 1000) return;
+    this._lastLiveTelemetryAt = now;
+    this._publishKernelDiag(true);
+    try {
+      this.sendAsyncMessage("CamInj:Status", {
+        mode: this._effectiveMode,
+        configuredMode: this._configuredMode,
+        liveCapture: this._liveCapture,
+        liveFallbackReason: this._liveFallbackReason,
+        liveLastFrameAgeMs: this._liveLastFrameAt > 0 ? Math.max(0, now - this._liveLastFrameAt) : null,
+        presentedFps: this._computePresentedFps(now),
+        liveBmpCreated: this._liveBmpCreated,
+        liveBmpClosed: this._liveBmpClosed,
+        liveBmpCloseFailed: this._liveBmpCloseFailed,
+        liveBmpInFlight: this._getLiveBmpInFlight(),
+        liveBmpLastCloseError: this._liveBmpLastCloseError,
+        activeActorsSize: this._activeActorsSize,
+        subscribedActorsSize: this._subscribedActorsSize,
+        watchdog: { ...this._memWatchdog },
+      });
+    } catch {
+      // ignore if actor torn down
+    }
+  }
+
   _enqueueLiveFrame(frame) {
     if (this._destroyed || !frame || !frame.bytes) return;
+    if (this._liveDecodeTripped) {
+      this._liveFramesDropped += 1;
+      return;
+    }
     this._liveFramesReceived += 1;
     const seq = Number(frame.seq || 0);
     if (seq > 0 && seq <= this._liveLastSeq) {
       return;
+    }
+    if (this._liveDecodeMinIntervalMs > 0 && this._liveLastDecodeAt > 0) {
+      const now = Date.now();
+      if (now - this._liveLastDecodeAt < this._liveDecodeMinIntervalMs) {
+        this._liveFramesDropped += 1;
+        return;
+      }
     }
     if (this._livePendingFrame) {
       this._liveFramesDropped += 1;
@@ -809,10 +1252,16 @@ export class CamInjChild extends JSWindowActorChild {
   }
 
   async _drainLiveDecode() {
-    if (this._liveDecoding || this._destroyed) return;
+    if (this._liveDecoding || this._destroyed || this._liveDecodeTripped) return;
     this._liveDecoding = true;
     try {
-      while (!this._destroyed && this._livePendingFrame) {
+      while (!this._destroyed && !this._liveDecodeTripped && this._livePendingFrame) {
+        const now = Date.now();
+        if (now - (this._lastWatchdogCheckAt || 0) >= WATCHDOG_INTERVAL_MS) {
+          this._lastWatchdogCheckAt = now;
+          this._checkMemoryWatchdog(now);
+          if (this._liveDecodeTripped) break;
+        }
         const frame = this._livePendingFrame;
         this._livePendingFrame = null;
         const xrayWin = this._xrayWin;
@@ -829,32 +1278,47 @@ export class CamInjChild extends JSWindowActorChild {
             : new pageWin.Uint8Array(localU8);
           const blob = new xrayWin.Blob([u8], { type: "image/jpeg" });
           bmp = await xrayWin.createImageBitmap(blob);
-        } catch {
-          bmp = null;
-        }
-        if (this._destroyed) {
-          if (bmp && typeof bmp.close === "function") {
-            try { bmp.close(); } catch {}
+          if (bmp) {
+            this._liveBmpCreated += 1;
           }
-          break;
-        }
-        if (bmp) {
-          const prev = this._liveBitmap;
-          this._liveBitmap = bmp;
-          this._liveBitmapSeq = Number(frame.seq || (this._liveBitmapSeq + 1));
-          this._liveLastSeq = this._liveBitmapSeq;
-          this._liveLastFrameAt = Date.now();
-          this._liveLastError = null;
-          this._liveFramesDecoded += 1;
-          this._kernelDiag.framesReady = true;
-          this._evaluateLiveState(this._liveLastFrameAt);
-          if (prev && prev !== bmp && prev !== this._lastDrawable && typeof prev.close === "function") {
-            try { prev.close(); } catch {}
+          if (!bmp || this._destroyed || this._liveDecodeTripped) {
+            continue;
           }
-          if (this._canvas && this._framesDrawn === 0) {
-            this._paintCurrentFrame(false);
+          const bw = Number(bmp.width || bmp.naturalWidth || this._outWidth || this._cfg.width || 1280);
+          const bh = Number(bmp.height || bmp.naturalHeight || this._outHeight || this._cfg.height || 720);
+          const backIdx = this._liveFrontIdx === 0 ? 1 : 0;
+          const stage = this._ensureLiveStagingSlot(backIdx, bw, bh);
+          if (stage && stage.ctx && stage.canvas) {
+            stage.ctx.globalCompositeOperation = "copy";
+            stage.ctx.drawImage(bmp, 0, 0, bw, bh);
+            stage.ctx.globalCompositeOperation = "source-over";
+            // Atomic front/back pointer flip; bmp is closed immediately in finally so inFlight stays <= 1
+            this._liveFrontIdx = backIdx;
+            this._liveFrontCanvas = stage.canvas;
+            this._liveFrontW = bw;
+            this._liveFrontH = bh;
+            this._liveBitmapSeq = Number(frame.seq || (this._liveBitmapSeq + 1));
+            this._liveLastSeq = this._liveBitmapSeq;
+            const decodedAt = Date.now();
+            this._liveLastDecodeAt = decodedAt;
+            this._liveLastFrameAt = decodedAt;
+            this._liveLastError = null;
+            this._liveFramesDecoded += 1;
+            this._kernelDiag.framesReady = true;
+            this._evaluateLiveState(decodedAt);
+            this._maybeReportLiveTelemetry(decodedAt);
+            if (this._canvas && this._framesDrawn === 0) {
+              this._paintCurrentFrame(false);
+            }
+            this._markReady();
           }
-          this._markReady();
+        } catch (e) {
+          this._liveLastError = `live_decode_failed: ${e?.message || String(e)}`;
+        } finally {
+          if (bmp) {
+            this._closeLiveBmpTracked(bmp, "drain_finally");
+            bmp = null;
+          }
         }
       }
     } finally {
@@ -862,11 +1326,15 @@ export class CamInjChild extends JSWindowActorChild {
     }
   }
 
-  _publishKernelDiag() {
+  _publishKernelDiag(force = false) {
     const pageWin = this._pageWin;
     if (!pageWin || this._destroyed) return;
+    const now = Date.now();
+    if (!force && this._framesDrawn > 3 && now - (this._lastDiagPublishAt || 0) < DIAG_PUBLISH_MIN_INTERVAL_MS) {
+      return;
+    }
+    this._lastDiagPublishAt = now;
     try {
-      const now = Date.now();
       const ageMs = this._evaluateLiveState(now);
       this._kernelDiag.mode = this._effectiveMode || "pack";
       this._kernelDiag.configuredMode = this._configuredMode || "pack";
@@ -880,6 +1348,14 @@ export class CamInjChild extends JSWindowActorChild {
       this._kernelDiag.liveFramesDecoded = this._liveFramesDecoded;
       this._kernelDiag.liveFramesDropped = this._liveFramesDropped;
       this._kernelDiag.liveLastSeq = this._liveLastSeq;
+      this._kernelDiag.liveBmpCreated = this._liveBmpCreated;
+      this._kernelDiag.liveBmpClosed = this._liveBmpClosed;
+      this._kernelDiag.liveBmpCloseFailed = this._liveBmpCloseFailed;
+      this._kernelDiag.liveBmpInFlight = this._getLiveBmpInFlight();
+      this._kernelDiag.liveBmpLastCloseError = this._liveBmpLastCloseError;
+      this._kernelDiag.activeActorsSize = this._activeActorsSize;
+      this._kernelDiag.subscribedActorsSize = this._subscribedActorsSize;
+      this._kernelDiag.watchdog = { ...this._memWatchdog };
       this._kernelDiag.w = this._outWidth || this._cfg.width;
       this._kernelDiag.h = this._outHeight || this._cfg.height;
       this._kernelDiag.fps = this._outFps || this._cfg.fps;
@@ -1123,6 +1599,15 @@ export class CamInjChild extends JSWindowActorChild {
       if (data.liveError) {
         this._liveLastError = String(data.liveError);
       }
+      if (typeof data.activeActorsSize === "number") {
+        this._activeActorsSize = data.activeActorsSize;
+      }
+      if (typeof data.subscribedActorsSize === "number") {
+        this._subscribedActorsSize = data.subscribedActorsSize;
+      }
+      if (typeof data.parentRssBytes === "number" && data.parentRssBytes > 0) {
+        this._parentRssBytes = data.parentRssBytes;
+      }
       if (data.liveHealth && typeof data.liveHealth === "object") {
         this._liveHealth = data.liveHealth;
       }
@@ -1169,10 +1654,10 @@ export class CamInjChild extends JSWindowActorChild {
       }
     }
     if (this._configuredMode === "live") {
-      if (data.liveFrame && data.liveFrame.bytes) {
+      if (data.liveFrame && data.liveFrame.bytes && (this._liveSubscribed || this._kernelDiag.streamIssued || this._timingActive)) {
         this._enqueueLiveFrame(data.liveFrame);
       }
-      if (this._liveBitmap || data.liveFrame) {
+      if (this._liveFrontCanvas || this._liveBitmap || data.liveFrame) {
         this._kernelDiag.framesReady = true;
       }
       // Continue decoding idle pack frames below so fallback to pack is 0ms instantaneous (zero blank/green frame)
@@ -1575,11 +2060,12 @@ export class CamInjChild extends JSWindowActorChild {
     try {
       const now = Date.now();
       this._evaluateLiveState(now);
-      const isLive = this._effectiveMode === "live" && this._isDrawableUsable(this._liveBitmap);
+      const liveDrawable = this._liveFrontCanvas || this._liveBitmap;
+      const isLive = this._effectiveMode === "live" && !this._liveDecodeTripped && this._isDrawableUsable(liveDrawable);
       let drawable = holdFrame && this._isDrawableUsable(this._lastDrawable) ? this._lastDrawable : null;
 
       if (isLive) {
-        drawable = this._liveBitmap;
+        drawable = liveDrawable;
       } else {
         if (!drawable && this._curAction) {
           if (now >= this._actionUntil) {
@@ -1664,8 +2150,16 @@ export class CamInjChild extends JSWindowActorChild {
         if (drewBase) {
           const prevLast = this._lastDrawable;
           this._lastDrawable = activeDrawable;
-          if (isLive && prevLast && prevLast !== activeDrawable && prevLast !== this._liveBitmap && typeof prevLast.close === "function") {
-            try { prevLast.close(); } catch {}
+          if (
+            prevLast &&
+            prevLast !== activeDrawable &&
+            prevLast !== this._liveBitmap &&
+            prevLast !== this._liveFrontCanvas &&
+            typeof prevLast.close === "function" &&
+            !this._idleBitmaps.includes(prevLast) &&
+            !Array.from(this._actionBitmaps.values()).some((l) => Array.isArray(l) && l.includes(prevLast))
+          ) {
+            this._closeLiveBmpTracked(prevLast, "paint_replace");
           }
           if (!isLive || this._liveBitmapSeq !== this._liveLastDrawnSeq) {
             this._liveLastDrawnSeq = this._liveBitmapSeq;
@@ -2812,8 +3306,11 @@ export class CamInjChild extends JSWindowActorChild {
 
     const onWatchdogTick = () => {
       if (this._destroyed || !this._timingActive || !this._xrayWin) return;
+      const now = Date.now();
+      this._lastWatchdogCheckAt = now;
+      this._checkMemoryWatchdog(now);
       if (this._timing.pacing === "raf") {
-        const stallMs = Date.now() - (this._lastPaintAt || 0);
+        const stallMs = now - (this._lastPaintAt || 0);
         if (stallMs > PAINT_STALL_MS) {
           rafStalled = true;
           switchPacing("timeout", "watchdog_stall");
@@ -4553,6 +5050,7 @@ export class CamInjChild extends JSWindowActorChild {
             }
 
             this._ensureCanvasMounted();
+            this._setLiveSubscribed(true);
             this._paintCurrentFrame(true);
             this._startDrawLoop();
 
@@ -4570,6 +5068,21 @@ export class CamInjChild extends JSWindowActorChild {
 
             if (pageStream) {
               this._patchVideoTrackMetadata(pageStream);
+              try {
+                const vTracks = typeof pageStream.getVideoTracks === "function" ? pageStream.getVideoTracks() : [];
+                for (const tr of vTracks) {
+                  if (!tr) continue;
+                  this._activeVideoTracks.add(tr);
+                  if (typeof tr.addEventListener === "function") {
+                    tr.addEventListener("ended", Cu.exportFunction(() => {
+                      this._activeVideoTracks.delete(tr);
+                      if (this._activeVideoTracks.size === 0) {
+                        this._setLiveSubscribed(false);
+                      }
+                    }, pageWin), { once: true });
+                  }
+                }
+              } catch {}
               if (wantsAudio) {
                 this._attachSyntheticAudioTrack(pageStream);
               }

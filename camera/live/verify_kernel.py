@@ -11,6 +11,7 @@ import argparse
 import base64
 import http.server
 import json
+import re
 import os
 import shutil
 import subprocess
@@ -43,10 +44,10 @@ TEST_HTML = """<!doctype html>
     while (!window.__CAMERA_KERNEL__ && Date.now() - tWait < 3000) {
       await new Promise(r => setTimeout(r, 50));
     }
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const videoDevices = devices.filter(d => d.kind === 'videoinput').map(d => ({
+    const snapshot = (list) => list.filter(d => d.kind === 'videoinput').map(d => ({
       deviceId: d.deviceId, label: d.label, groupId: d.groupId
     }));
+    const videoDevicesBefore = snapshot(await navigator.mediaDevices.enumerateDevices());
     const gumStr = String(navigator.mediaDevices.getUserMedia);
     const enumStr = String(navigator.mediaDevices.enumerateDevices);
     const stream = await navigator.mediaDevices.getUserMedia({
@@ -57,6 +58,17 @@ TEST_HTML = """<!doctype html>
     await v.play();
     const track = stream.getVideoTracks()[0];
     const settings = track.getSettings ? track.getSettings() : {};
+    // 授权后再枚举一次：注入实现必须在授权态给出与 getSettings 一致的 deviceId/groupId
+    const videoDevicesAfter = snapshot(await navigator.mediaDevices.enumerateDevices());
+    const capabilities = track.getCapabilities ? track.getCapabilities() : null;
+    const supportedConstraints = navigator.mediaDevices.getSupportedConstraints
+      ? JSON.parse(JSON.stringify(navigator.mediaDevices.getSupportedConstraints())) : null;
+    // deviceId 在重复 getUserMedia 后是否稳定（真机稳定，虚拟设备若每次重算会露）
+    const s2 = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    const settings2 = s2.getVideoTracks()[0].getSettings ? s2.getVideoTracks()[0].getSettings() : {};
+    s2.getTracks().forEach(t => t.stop());
+    const deviceIdStableAcrossStreams = !!settings.deviceId && settings.deviceId === settings2.deviceId;
+    const videoDevices = videoDevicesAfter.length ? videoDevicesAfter : videoDevicesBefore;
 
     // Warm up 800ms so stream settles
     await new Promise(r => setTimeout(r, 800));
@@ -120,7 +132,13 @@ TEST_HTML = """<!doctype html>
       presentedDelta,
       presentedFps,
       settings,
+      capabilities,
+      supportedConstraints,
+      deviceIdStableAcrossStreams,
+      settings2deviceId: settings2.deviceId,
       videoDevices,
+      videoDevicesBefore,
+      videoDevicesAfter,
       enumIsNative: /\\[native code\\]/.test(enumStr),
       gumToString: gumStr.slice(0, 80),
       kernel: window.__CAMERA_KERNEL__ ? JSON.parse(JSON.stringify(window.__CAMERA_KERNEL__)) : null,
@@ -144,6 +162,40 @@ TEST_HTML = """<!doctype html>
 </html>
 """
 
+
+
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def compute_surface_checks(data: dict) -> dict:
+    """KYC 注入检测会跑的设备面不变量。全部为 true 才算通过。"""
+    settings = data.get("settings") or {}
+    after = data.get("videoDevicesAfter") or data.get("videoDevices") or []
+    first = after[0] if after else {}
+    dev = str(settings.get("deviceId") or "")
+    grp = str(settings.get("groupId") or "")
+    enum_dev = str(first.get("deviceId") or "")
+    enum_grp = str(first.get("groupId") or "")
+    label = str(first.get("label") or "")
+    checks = {
+        "deviceIdIs64Hex": bool(HEX64.match(dev)),
+        "groupIdIs64Hex": bool(HEX64.match(grp)),
+        "groupIdDiffers": bool(grp) and grp != dev,
+        "idInEnumeration": bool(dev) and dev == enum_dev,
+        "groupMatchesEnumeration": bool(grp) and grp == enum_grp,
+        "labelAfterGrant": bool(label.strip()),
+        "enumIsNative": bool(data.get("enumIsNative")),
+        "gumIsNative": "[native code]" in str(data.get("gumToString") or ""),
+    }
+    checks["allPassed"] = all(v for k, v in checks.items() if k != "allPassed")
+    checks["observed"] = {
+        "settings.deviceId": dev,
+        "settings.groupId": grp,
+        "enum.deviceId": enum_dev,
+        "enum.groupId": enum_grp,
+        "enum.label": label,
+    }
+    return checks
 
 def main() -> None:
     ap = argparse.ArgumentParser()
@@ -245,6 +297,7 @@ def main() -> None:
         Path(args.out_png).write_bytes(base64.b64decode(png_b64))
         data["outPng"] = args.out_png
 
+    data["surfaceChecks"] = compute_surface_checks(data)
     Path(args.out_json).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out_json).write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     print(json.dumps(data, indent=2, ensure_ascii=False))
