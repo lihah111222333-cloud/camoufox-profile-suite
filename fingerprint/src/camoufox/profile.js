@@ -1393,7 +1393,10 @@ export async function createAndStartProfile(profileName, proxy = null, options =
 
             return profileManager;
         } catch (error) {
-            logger.error('Failed to create and start Camoufox profile', { error: error?.message });
+            logger.error('Failed to create and start Camoufox profile', {
+                error: error instanceof Error ? error : new Error(String(error || 'Unknown error')),
+                errorCode: error?.code ? String(error.code) : null
+            });
             if (!profileData) throw error;
             throw startupError(error, await rollback());
         }

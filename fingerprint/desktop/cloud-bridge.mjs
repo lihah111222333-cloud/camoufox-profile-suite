@@ -284,13 +284,24 @@ export function checkCloudPeerCertificate(cert, expectedFingerprintSha256) {
     return null;
 }
 
-export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256) {
+export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256, { timeoutMs = 0 } = {}) {
     const pinnedFp = normalizeFingerprint(expectedFingerprintSha256);
+    const defaultTimeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
     const agent = new https.Agent({ keepAlive: false });
     agent.createConnection = (connOpts = {}, oncreate) => {
         const targetHost = connOpts.host || connOpts.hostname || hostname;
         const targetPort = Number(connOpts.port || port || 443);
+        const effectiveTimeoutMs = Number(connOpts.timeout) > 0
+            ? Number(connOpts.timeout)
+            : defaultTimeoutMs;
         let settled = false;
+        let handshakeTimer = null;
+        const clearHandshakeTimer = () => {
+            if (handshakeTimer) {
+                clearTimeout(handshakeTimer);
+                handshakeTimer = null;
+            }
+        };
         const sock = tls.connect({
             host: targetHost,
             port: targetPort,
@@ -300,16 +311,41 @@ export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256
         const onPreConnectError = (err) => {
             if (settled) return;
             settled = true;
+            clearHandshakeTimer();
+            sock.setTimeout(0);
+            if (err && typeof err === 'object' && !err.stage) {
+                err.stage = 'tls-handshake';
+            }
             if (!sock.destroyed) sock.destroy();
             if (typeof oncreate === 'function') {
                 oncreate(err);
             }
         };
+        if (effectiveTimeoutMs > 0) {
+            const onHandshakeTimeout = () => {
+                const toErr = Object.assign(
+                    new Error(`TLS handshake timed out after ${effectiveTimeoutMs}ms`),
+                    {
+                        code: 'ETIMEDOUT',
+                        stage: 'tls-handshake',
+                        timeoutMs: effectiveTimeoutMs
+                    }
+                );
+                onPreConnectError(toErr);
+            };
+            sock.setTimeout(effectiveTimeoutMs, onHandshakeTimeout);
+            handshakeTimer = setTimeout(onHandshakeTimeout, effectiveTimeoutMs);
+            handshakeTimer.unref?.();
+        }
         sock.once('error', onPreConnectError);
+        sock.once('close', clearHandshakeTimer);
         sock.once('secureConnect', () => {
             if (settled) return;
+            clearHandshakeTimer();
+            sock.setTimeout(0);
             const pinErr = checkCloudPeerCertificate(sock.getPeerCertificate(false), pinnedFp);
             if (pinErr) {
+                pinErr.stage = 'tls-pin';
                 onPreConnectError(pinErr);
                 return;
             }
@@ -332,13 +368,20 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
     const isHttps = parsed.protocol === 'https:';
     const mod = isHttps ? https : http;
     const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
+    const effectiveTimeoutMs = Math.max(100, Number(timeoutMs) || 4500);
 
     return new Promise((resolve) => {
         const startedAt = Date.now();
         let settled = false;
+        let hardTimer = null;
+        let stage = isHttps ? 'tls-handshake' : 'connect';
         const finish = (payload) => {
             if (settled) return;
             settled = true;
+            if (hardTimer) {
+                clearTimeout(hardTimer);
+                hardTimer = null;
+            }
             resolve(payload);
         };
         const opts = {
@@ -347,17 +390,20 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
             port: parsed.port || (isHttps ? 443 : 80),
             path: '/api/health',
             method: 'GET',
-            timeout: timeoutMs,
+            timeout: effectiveTimeoutMs,
             headers: { Accept: 'application/json' }
         };
         if (isHttps) {
             opts.rejectUnauthorized = !pinnedFp;
             if (pinnedFp) {
-                opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp);
+                opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp, {
+                    timeoutMs: effectiveTimeoutMs
+                });
             }
         }
 
         const req = mod.request(opts, (res) => {
+            stage = 'http-response';
             if (isHttps && pinnedFp) {
                 const pinErr = checkCloudPeerCertificate(res.socket?.getPeerCertificate?.(false), pinnedFp);
                 if (pinErr) {
@@ -368,6 +414,10 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
                         reachable: false,
                         status: 0,
                         latencyMs: Date.now() - startedAt,
+                        timeoutMs: effectiveTimeoutMs,
+                        timedOut: false,
+                        stage: 'tls-pin',
+                        code: pinErr.code || 'ERR_TLS_PIN_MISMATCH',
                         health: null,
                         error: pinErr.message
                     });
@@ -385,30 +435,49 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
                     reachable: true,
                     status: res.statusCode,
                     latencyMs: Date.now() - startedAt,
+                    timeoutMs: effectiveTimeoutMs,
+                    timedOut: false,
+                    stage: 'http-response',
+                    code: null,
                     health: data,
                     error: res.statusCode === 200 ? null : `HTTP ${res.statusCode}`
                 });
             });
         });
-        req.on('timeout', () => {
-            req.destroy();
+        const finishTimeout = (timeoutStage = stage) => {
+            try { req.destroy(); } catch {}
             finish({
                 ok: false,
                 reachable: false,
                 status: 0,
                 latencyMs: Date.now() - startedAt,
+                timeoutMs: effectiveTimeoutMs,
+                timedOut: true,
+                stage: timeoutStage,
+                code: 'ETIMEDOUT',
                 health: null,
                 error: '连接超时（端口可能处于敲门隐身锁定状态，请先点击「5 秒敲门放行」）'
             });
-        });
+        };
+        hardTimer = setTimeout(() => finishTimeout(stage), effectiveTimeoutMs + 50);
+        hardTimer.unref?.();
+        req.on('timeout', () => finishTimeout(stage));
         req.on('error', (err) => {
+            const errStage = err?.stage || stage;
+            const isTimeout = err?.code === 'ETIMEDOUT';
             finish({
                 ok: false,
                 reachable: false,
                 status: 0,
                 latencyMs: Date.now() - startedAt,
+                timeoutMs: effectiveTimeoutMs,
+                timedOut: isTimeout,
+                stage: errStage,
+                code: err?.code || null,
                 health: null,
-                error: err?.message || String(err)
+                error: isTimeout
+                    ? '连接超时（端口可能处于敲门隐身锁定状态，请先点击「5 秒敲门放行」）'
+                    : (err?.message || String(err))
             });
         });
         req.end();
@@ -537,7 +606,9 @@ export async function requestCloudGatewayBinary(
         if (isHttps) {
             opts.rejectUnauthorized = !pinnedFp;
             if (pinnedFp) {
-                opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp);
+                opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp, {
+                    timeoutMs: opts.timeout
+                });
             }
         }
 
@@ -852,7 +923,9 @@ export function proxyCloudHttpRequest(
     if (isHttps) {
         opts.rejectUnauthorized = !pinnedFp;
         if (pinnedFp) {
-            opts.agent = createPinnedHttpsAgent(parsedTarget.hostname, opts.port, pinnedFp);
+            opts.agent = createPinnedHttpsAgent(parsedTarget.hostname, opts.port, pinnedFp, {
+                timeoutMs: opts.timeout
+            });
         }
     }
 

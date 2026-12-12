@@ -3334,6 +3334,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     }
 
     // 2. Launch native xfrpc-ios `netd` engine when enabled & available
+    let nativeFallbackReason = null;
     if (willAttemptNetd) {
         let innerRelay = null;
         let netdChild = null;
@@ -3582,8 +3583,27 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             }
 
             let closeAllPromise = null;
+            let closingIntentionally = false;
+            const onNetdUnexpectedExit = typeof _internalOpts?.onNetdUnexpectedExit === 'function'
+                ? _internalOpts.onNetdUnexpectedExit
+                : null;
+            if (netdChild && onNetdUnexpectedExit) {
+                netdChild.once('exit', (code, signal) => {
+                    if (closingIntentionally) return;
+                    try {
+                        onNetdUnexpectedExit({
+                            profileId,
+                            engine: 'xfrpc-netd',
+                            pid: netdChild.pid || null,
+                            exitCode: code ?? null,
+                            signal: signal || null
+                        });
+                    } catch { /* ignore */ }
+                });
+            }
             const closeAll = () => {
                 if (closeAllPromise) return closeAllPromise;
+                closingIntentionally = true;
                 closeAllPromise = (async () => {
                     try { tcp2udp?.close(); } catch { /* ignore */ }
                     await Promise.allSettled([
@@ -3635,6 +3655,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 upstreamMode: innerRelay ? `${proxy.kind || 'socks5'}-via-relay` : String(proxy.kind || 'socks5'),
                 pid: netdChild.pid || null,
                 dohPid: privateDns?.dohPid || null,
+                fallbackFromNetd: false,
+                fallbackReason: null,
                 close: closeAll
             };
         } catch (err) {
@@ -3662,7 +3684,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 });
                 throw wrapped;
             }
-            console.warn(`[netd-bridge] Native netd boot failed (${err?.message || err}); falling back to node-relay.`);
+            nativeFallbackReason = err?.message || String(err);
+            console.warn(`[netd-bridge] Native netd boot failed (${nativeFallbackReason}); falling back to node-relay.`);
         }
     } else if (failClosedEncryptedDns) {
         throw new Error(
@@ -3726,6 +3749,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
         upstreamMode: String(proxy.kind || 'socks5'),
         pid: null,
         dohPid: privateDns?.dohPid || null,
+        fallbackFromNetd: Boolean(nativeFallbackReason),
+        fallbackReason: nativeFallbackReason,
         close: async () => {
             try { tcp2udp?.close(); } catch { /* ignore */ }
             try { fallback.close(); } catch { /* ignore */ }

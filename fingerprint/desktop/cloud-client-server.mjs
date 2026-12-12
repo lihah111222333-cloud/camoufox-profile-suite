@@ -237,6 +237,20 @@ function sendJson(res, status, payload) {
     res.end(body);
 }
 
+const STATIC_ASSET_EXTENSIONS = new Set([
+    '.js', '.mjs', '.cjs', '.css', '.map', '.wasm',
+    '.png', '.jpg', '.jpeg', '.gif', '.svg', '.ico', '.webp', '.avif',
+    '.woff', '.woff2', '.ttf', '.otf', '.eot', '.json'
+]);
+const staticAsset404SeenAt = new Map();
+
+function isStaticAssetPathname(pathname) {
+    const clean = String(pathname || '');
+    if (clean.startsWith('/assets/')) return true;
+    const ext = path.extname(clean).toLowerCase();
+    return Boolean(ext && STATIC_ASSET_EXTENSIONS.has(ext));
+}
+
 function serveStatic(req, res) {
     const reqUrl = new URL(req.url || '/', `http://${HOST}:${getBoundServerPort()}`);
     let pathname = decodeURIComponent(reqUrl.pathname);
@@ -251,6 +265,34 @@ function serveStatic(req, res) {
 
     let filePath = resolved;
     if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        if (isStaticAssetPathname(pathname)) {
+            const now = Date.now();
+            const lastAt = staticAsset404SeenAt.get(pathname) || 0;
+            if (now - lastAt >= 60_000) {
+                staticAsset404SeenAt.set(pathname, now);
+                if (staticAsset404SeenAt.size > 64) {
+                    staticAsset404SeenAt.delete(staticAsset404SeenAt.keys().next().value);
+                }
+                clientTelemetry.capture({
+                    level: 'warn',
+                    category: 'static-asset-404',
+                    message: `Missing static asset requested: ${pathname}`,
+                    context: {
+                        pathname,
+                        method: req.method || 'GET',
+                        referer: req.headers?.referer || null
+                    }
+                });
+            }
+            res.writeHead(404, {
+                'Content-Type': 'text/plain; charset=utf-8',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'Cross-Origin-Resource-Policy': 'same-origin'
+            });
+            res.end('Not Found');
+            return;
+        }
         filePath = path.join(DIST_DIR, 'index.html');
     }
     if (!fs.existsSync(filePath)) {
