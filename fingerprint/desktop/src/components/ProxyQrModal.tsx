@@ -35,7 +35,7 @@ export function ProxyQrModal({
   const [loadedProxy, setLoadedProxy] = useState<LocalProxy | null>(initialProxy);
   const [loading, setLoading] = useState<boolean>(!initialProxy && Boolean(targetId));
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [format, setFormat] = useState<ProxyQrFormat>("shadowrocket");
+  const [format, setFormat] = useState<ProxyQrFormat>("standard");
   const [showPassword, setShowPassword] = useState(false);
   const [copiedKey, setCopiedKey] = useState<"uri" | "plain" | null>(null);
   const sayRef = useRef(say);
@@ -242,20 +242,20 @@ export function ProxyQrModal({
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={format === "shadowrocket"}
-                  className={format === "shadowrocket" ? "qrFormatTab active" : "qrFormatTab"}
-                  onClick={() => switchFormat("shadowrocket")}
-                >
-                  {isZh ? "小火箭 / v2rayNG" : "Shadowrocket / v2rayNG"}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
                   aria-selected={format === "standard"}
                   className={format === "standard" ? "qrFormatTab active" : "qrFormatTab"}
                   onClick={() => switchFormat("standard")}
                 >
                   {isZh ? "通用 SOCKS5 / NekoBox" : "Standard / NekoBox"}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={format === "shadowrocket"}
+                  className={format === "shadowrocket" ? "qrFormatTab active" : "qrFormatTab"}
+                  onClick={() => switchFormat("shadowrocket")}
+                >
+                  {isZh ? "小火箭 / v2rayNG" : "Shadowrocket / v2rayNG"}
                 </button>
               </div>
 
