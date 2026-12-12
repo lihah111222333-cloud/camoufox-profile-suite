@@ -92,7 +92,7 @@ function resolveDeviceModel(rawModel) {
 }
 
 function readSyncConfigFromPrefs() {
-  const num = (v, fb) => (Number.isFinite(v) && v > 0 ? Math.round(v) : fb);
+  const num = (v, fb) => (Number.isFinite(v) && v >= 1 ? Math.round(v) : fb);
   const rawCount = getIntPrefSafe("camoufox.camera.videoInputCount", 1);
   const videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : 1;
   const cfgModel = resolveDeviceModel(getStringPrefSafe("camoufox.camera.deviceModel", ""));
@@ -484,7 +484,7 @@ export class CamInjChild extends JSWindowActorChild {
         this._maybeInstall(true);
       }
       if (this._installed) {
-        this._applyPackPayload(msg.data);
+        void this._applyPackPayload(msg.data).catch(() => {});
       }
     } else if (msg.name === "CamInj:Action") {
       const payload = msg.data || {};
@@ -1760,10 +1760,10 @@ export class CamInjChild extends JSWindowActorChild {
     if (!xrayWin || !pageWin || this._destroyed) return null;
 
     // Preferred path: Uint8Array -> Blob -> createImageBitmap (immune to page img-src CSP)
+    let mime = "image/jpeg";
     try {
       const bin = atob(b64);
       // 嗅探真实图片格式：硬编码 image/jpeg 会让 PNG/WebP 帧静默解码失败（黑屏）
-      let mime = "image/jpeg";
       {
         const c0 = bin.charCodeAt(0), c1 = bin.charCodeAt(1), c2 = bin.charCodeAt(2), c3 = bin.charCodeAt(3);
         if (c0 === 0x89 && c1 === 0x50 && c2 === 0x4e && c3 === 0x47) mime = "image/png";
@@ -2445,6 +2445,21 @@ export class CamInjChild extends JSWindowActorChild {
     return (h >>> 0) || 0x1234567;
   }
 
+  _createPageImageData(localBuf, w, h) {
+    const xrayWin = this._xrayWin;
+    const pageWin = this._pageWin;
+    if (!xrayWin || !pageWin) return null;
+    // Clone pixel buffer into content realm in a single native copy instead of writing millions of
+    // elements across a Cross-Compartment Wrapper proxy (which stalls main thread for ~6s at 720p).
+    const clonedBuf = typeof Cu !== "undefined" && typeof Cu.cloneInto === "function"
+      ? Cu.cloneInto(localBuf, xrayWin)
+      : new pageWin.Uint8ClampedArray(localBuf);
+    if (typeof xrayWin.ImageData === "function") {
+      return new xrayWin.ImageData(clonedBuf, w, h);
+    }
+    return new pageWin.ImageData(clonedBuf, w, h);
+  }
+
   _ensureFpnTexture(w, h) {
     const devKey = String(this._cfg?.deviceId || getStringPrefSafe("camoufox.camera.deviceId", "default") || "default");
     if (this._fpnCanvas && this._fpnW === w && this._fpnH === h && this._fpnDeviceId === devKey) {
@@ -2469,7 +2484,7 @@ export class CamInjChild extends JSWindowActorChild {
         throw new Error("fpn 2d context unavailable");
       }
       const n = w * h * 4;
-      const buf = new pageWin.Uint8ClampedArray(n);
+      const buf = new Uint8ClampedArray(n);
       let seed = this._hashDeviceSeed(devKey, 0x517cc1b7);
       const seedHex = seed.toString(16).padStart(8, "0");
       const rnd = () => {
@@ -2549,7 +2564,7 @@ export class CamInjChild extends JSWindowActorChild {
         buf[o + 2] = Math.max(0, Math.min(255, Math.round(128 + dbArr[p] - mB)));
         buf[o + 3] = 255;
       }
-      const img = new pageWin.ImageData(buf, w, h);
+      const img = this._createPageImageData(buf, w, h);
       g.putImageData(img, 0, 0);
       this._fpnCanvas = c;
       this._fpnW = w;
@@ -2586,7 +2601,7 @@ export class CamInjChild extends JSWindowActorChild {
       c.height = h;
       const g = c.getContext("2d", { alpha: false });
       if (!g) return null;
-      const buf = new pageWin.Uint8ClampedArray(w * h * 4);
+      const buf = new Uint8ClampedArray(w * h * 4);
       const cx = (w - 1) * 0.5;
       const cy = (h - 1) * 0.5;
       const invCx = cx > 0 ? 1 / cx : 0;
@@ -2634,7 +2649,7 @@ export class CamInjChild extends JSWindowActorChild {
           }
         }
       }
-      const img = new pageWin.ImageData(buf, w, h);
+      const img = this._createPageImageData(buf, w, h);
       g.putImageData(img, 0, 0);
       const centerMean = centerCnt > 0 ? centerSum / centerCnt : 1;
       const denomCenter = Math.max(1e-6, centerMean);
@@ -2677,7 +2692,7 @@ export class CamInjChild extends JSWindowActorChild {
       const g = c.getContext("2d", { alpha: false });
       if (!g) return null;
       const n = tw * th * 4;
-      const buf = new pageWin.Uint8ClampedArray(n);
+      const buf = new Uint8ClampedArray(n);
       let seed = seedInit >>> 0;
       const rnd = () => {
         seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
@@ -2717,7 +2732,7 @@ export class CamInjChild extends JSWindowActorChild {
           i += 4;
         }
       }
-      const img = new pageWin.ImageData(buf, tw, th);
+      const img = this._createPageImageData(buf, tw, th);
       g.putImageData(img, 0, 0);
       return c;
     } catch {

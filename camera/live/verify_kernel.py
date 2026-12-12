@@ -63,11 +63,6 @@ TEST_HTML = """<!doctype html>
     const capabilities = track.getCapabilities ? track.getCapabilities() : null;
     const supportedConstraints = navigator.mediaDevices.getSupportedConstraints
       ? JSON.parse(JSON.stringify(navigator.mediaDevices.getSupportedConstraints())) : null;
-    // deviceId 在重复 getUserMedia 后是否稳定（真机稳定，虚拟设备若每次重算会露）
-    const s2 = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
-    const settings2 = s2.getVideoTracks()[0].getSettings ? s2.getVideoTracks()[0].getSettings() : {};
-    s2.getTracks().forEach(t => t.stop());
-    const deviceIdStableAcrossStreams = !!settings.deviceId && settings.deviceId === settings2.deviceId;
     const videoDevices = videoDevicesAfter.length ? videoDevicesAfter : videoDevicesBefore;
 
     // Warm up 800ms so stream settles
@@ -117,6 +112,51 @@ TEST_HTML = """<!doctype html>
     c.height = v.videoHeight || 720;
     c.getContext('2d').drawImage(v, 0, 0, c.width, c.height);
     const pngB64 = c.toDataURL('image/png').split(',')[1];
+    const measuredVideoWidth = v.videoWidth;
+    const measuredVideoHeight = v.videoHeight;
+    // Snapshot primary kernel diagnostics BEFORE secondary probes so intentional OverconstrainedError / resize probes don't overwrite primary error/perf/requested
+    const primaryKernel = window.__CAMERA_KERNEL__ ? JSON.parse(JSON.stringify(window.__CAMERA_KERNEL__)) : null;
+
+    // Secondary probes run AFTER primary stream measurement & snapshot so shared canvas isn't resized mid-test:
+    // 1) 软约束越界回落：ideal 超过上限时必须成功并夹回 capabilities 范围内（先跑，与主路 1280×720 同尺寸免重复重建贴图）
+    let outOfRangeIdeal = null;
+    try {
+      const s3 = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 9999 }, height: { ideal: 9999 }, frameRate: { ideal: 120 } },
+        audio: false
+      });
+      const t3 = s3.getVideoTracks()[0];
+      const s3Settings = t3 && t3.getSettings ? t3.getSettings() : {};
+      s3.getTracks().forEach(t => t.stop());
+      outOfRangeIdeal = { ok: true, settings: s3Settings };
+    } catch (e) {
+      outOfRangeIdeal = { ok: false, errorName: String((e && e.name) || ''), error: String(e) };
+    }
+
+    // 2) 硬约束越界拒绝：exact 超过上限时必须抛 OverconstrainedError
+    let outOfRangeExact = null;
+    try {
+      const s4 = await navigator.mediaDevices.getUserMedia({
+        video: { width: { exact: 9999 } },
+        audio: false
+      });
+      s4.getTracks().forEach(t => t.stop());
+      outOfRangeExact = { rejected: false, errorName: null, constraint: null };
+    } catch (e) {
+      outOfRangeExact = {
+        rejected: true,
+        errorName: String((e && e.name) || ''),
+        constraint: String((e && e.constraint) || ''),
+      };
+    }
+
+    // 3) 重复 getUserMedia 后 deviceId/groupId 是否稳定
+    const s2 = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+    const t2 = s2.getVideoTracks()[0];
+    const settings2 = t2 && t2.getSettings ? t2.getSettings() : {};
+    s2.getTracks().forEach(t => t.stop());
+    const deviceIdStableAcrossStreams = !!settings.deviceId && settings.deviceId === settings2.deviceId;
+    const groupIdStableAcrossStreams = !!settings.groupId && settings.groupId === settings2.groupId;
 
     const dtSec = (lastTs > firstTs) ? (lastTs - firstTs) / 1000 : 0;
     const rvfcFps = dtSec > 0 ? Number(((rvfcCount - 1) / dtSec).toFixed(2)) : 0;
@@ -125,8 +165,8 @@ TEST_HTML = """<!doctype html>
 
     const payload = {
       ok: true,
-      videoWidth: v.videoWidth,
-      videoHeight: v.videoHeight,
+      videoWidth: measuredVideoWidth,
+      videoHeight: measuredVideoHeight,
       rvfcFrames: rvfcCount,
       rvfcFps,
       presentedDelta,
@@ -135,13 +175,17 @@ TEST_HTML = """<!doctype html>
       capabilities,
       supportedConstraints,
       deviceIdStableAcrossStreams,
+      groupIdStableAcrossStreams,
       settings2deviceId: settings2.deviceId,
+      settings2groupId: settings2.groupId,
+      outOfRangeIdeal,
+      outOfRangeExact,
       videoDevices,
       videoDevicesBefore,
       videoDevicesAfter,
       enumIsNative: /\\[native code\\]/.test(enumStr),
       gumToString: gumStr.slice(0, 80),
-      kernel: window.__CAMERA_KERNEL__ ? JSON.parse(JSON.stringify(window.__CAMERA_KERNEL__)) : null,
+      kernel: primaryKernel,
       pngB64
     };
     outEl.textContent = JSON.stringify({ ...payload, pngB64: `<${pngB64.length} b64>` }, null, 2);
@@ -175,6 +219,7 @@ def compute_surface_checks(data: dict) -> dict:
                 "observed": {"error": str(data.get("error"))}}
 
     settings = data.get("settings") or {}
+    caps = data.get("capabilities") or {}
     after = data.get("videoDevicesAfter") or data.get("videoDevices") or []
     first = after[0] if after else {}
     dev = str(settings.get("deviceId") or "")
@@ -182,6 +227,50 @@ def compute_surface_checks(data: dict) -> dict:
     enum_dev = str(first.get("deviceId") or "")
     enum_grp = str(first.get("groupId") or "")
     label = str(first.get("label") or "")
+
+    def _in_range(val, cap_obj, eps=0.0) -> bool:
+        if not isinstance(cap_obj, dict):
+            return False
+        lo, hi = cap_obj.get("min"), cap_obj.get("max")
+        if not isinstance(val, (int, float)) or not isinstance(lo, (int, float)) or not isinstance(hi, (int, float)):
+            return False
+        return (lo - eps) <= val <= (hi + eps)
+
+    caps_cover_settings = bool(
+        isinstance(caps, dict)
+        and _in_range(settings.get("width"), caps.get("width"))
+        and _in_range(settings.get("height"), caps.get("height"))
+        and _in_range(settings.get("frameRate"), caps.get("frameRate"))
+        and (
+            "aspectRatio" not in settings
+            or _in_range(settings.get("aspectRatio"), caps.get("aspectRatio"), eps=1e-3)
+        )
+        and str(caps.get("deviceId") or "") == dev
+        and str(caps.get("groupId") or "") == grp
+        and (
+            "facingMode" not in settings
+            or (isinstance(caps.get("facingMode"), list) and settings.get("facingMode") in caps.get("facingMode"))
+        )
+    )
+
+    oor_ideal = data.get("outOfRangeIdeal") or {}
+    oor_ideal_settings = oor_ideal.get("settings") if isinstance(oor_ideal, dict) else {}
+    oor_ideal_clamped = bool(
+        isinstance(oor_ideal, dict)
+        and oor_ideal.get("ok") is True
+        and isinstance(oor_ideal_settings, dict)
+        and _in_range(oor_ideal_settings.get("width"), caps.get("width"))
+        and _in_range(oor_ideal_settings.get("height"), caps.get("height"))
+        and _in_range(oor_ideal_settings.get("frameRate"), caps.get("frameRate"))
+    )
+
+    oor_exact = data.get("outOfRangeExact") or {}
+    oor_exact_rejected = bool(
+        isinstance(oor_exact, dict)
+        and oor_exact.get("rejected") is True
+        and oor_exact.get("errorName") == "OverconstrainedError"
+    )
+
     checks = {
         "deviceIdIs64Hex": bool(HEX64.match(dev)),
         "groupIdIs64Hex": bool(HEX64.match(grp)),
@@ -196,14 +285,23 @@ def compute_surface_checks(data: dict) -> dict:
             int((data.get("kernel") or {}).get("framesDrawn") or 0) > 0
             or int((data.get("kernel") or {}).get("liveFramesDecoded") or 0) > 0
         ),
+        "capabilitiesCoverSettings": caps_cover_settings,
+        "outOfRangeIdealClamped": oor_ideal_clamped,
+        "outOfRangeExactRejected": oor_exact_rejected,
+        "deviceIdStableAcrossStreams": bool(data.get("deviceIdStableAcrossStreams"))
+        and bool(data.get("groupIdStableAcrossStreams", True)),
     }
     checks["allPassed"] = all(v for k, v in checks.items() if k != "allPassed")
     checks["observed"] = {
         "settings.deviceId": dev,
         "settings.groupId": grp,
+        "settings2.deviceId": str(data.get("settings2deviceId") or ""),
+        "settings2.groupId": str(data.get("settings2groupId") or ""),
         "enum.deviceId": enum_dev,
         "enum.groupId": enum_grp,
         "enum.label": label,
+        "outOfRangeIdeal": oor_ideal,
+        "outOfRangeExact": oor_exact,
     }
     return checks
 
@@ -227,7 +325,7 @@ def main() -> None:
             health = json.loads(r.read().decode("utf-8"))
         print("[verify] daemon health:", json.dumps(health), flush=True)
 
-    result_holder: dict = {}
+    result_holder: dict = {"got_get": False}
     done_ev = threading.Event()
     html_bytes = TEST_HTML.replace("__DURATION_MS__", str(args.duration_ms)).encode("utf-8")
 
@@ -236,6 +334,7 @@ def main() -> None:
             pass
 
         def do_GET(self):
+            result_holder["got_get"] = True
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html_bytes)))
@@ -286,7 +385,7 @@ def main() -> None:
                 stderr_tail = err.decode("utf-8", errors="replace")[-1500:]
             except Exception:
                 pass
-            sys.exit(f"[verify] TIMEOUT after {args.timeout}s waiting for browser result.\nstderr:\n{stderr_tail}")
+            sys.exit(f"[verify] TIMEOUT after {args.timeout}s waiting for browser result (got_get={result_holder.get('got_get')}).\nstderr:\n{stderr_tail}")
     finally:
         try:
             proc.terminate()

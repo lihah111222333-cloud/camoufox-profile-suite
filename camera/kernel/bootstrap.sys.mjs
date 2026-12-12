@@ -426,7 +426,7 @@ function syncPrefsFromState() {
 function normalizeConfig(rawCfg) {
   const num = (v, fb) => {
     const n = Number(v);
-    return Number.isFinite(n) && n > 0 ? Math.round(n) : fb;
+    return Number.isFinite(n) && n >= 1 ? Math.round(n) : fb;
   };
   const cfg = rawCfg && typeof rawCfg === "object" ? rawCfg : {};
   const mode = String(cfg.mode || "").trim().toLowerCase() === "live" ? "live" : "pack";

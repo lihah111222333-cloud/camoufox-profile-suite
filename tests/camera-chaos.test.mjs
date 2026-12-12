@@ -1491,11 +1491,11 @@ if (isMain) {
             child._pageWin = { Uint8Array };
             child._publishKernelDiag = () => {};
 
-            // 1) Out-of-range config width=100000 must clamp <= maxWidth
+            // 1) Out-of-range config width=100000 must clamp <= CAP_MAX_WIDTH (1280)
             await child._applyPackPayload({ config: { width: 100000, height: 720, maxWidth: 1920, maxHeight: 1080 } });
-            assert.equal(child._cfg.width, 1920);
+            assert.equal(child._cfg.width, 1280);
             assert.equal(child._kernelDiag.configClamped?.requested?.[0], 100000);
-            assert.deepEqual(child._kernelDiag.configClamped?.applied, [1920, 720]);
+            assert.deepEqual(child._kernelDiag.configClamped?.applied, [1280, 720]);
 
             // 2) Corrupt base64 idle frames set _kernelDiag.error without throwing
             await child._applyPackPayload({ idle: ['!!!not-valid-base64!!!'] });
