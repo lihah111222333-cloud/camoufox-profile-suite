@@ -4374,3 +4374,42 @@ button.primary.newProfile {
   line-height: 1.35;
   word-break: break-word;
 }
+.ipRepBannerMeta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 5px;
+  font-size: 11px;
+  color: var(--text-faint);
+}
+.ipRepChips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+.ipRepChip {
+  display: inline-block;
+  padding: 1px 6px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--text-dim);
+}
+.ipRepChip-ok {
+  border-color: rgba(76, 175, 125, 0.36);
+  background: rgba(76, 175, 125, 0.1);
+  color: var(--ok);
+}
+.ipRepChip-warn {
+  border-color: rgba(224, 160, 48, 0.42);
+  background: rgba(224, 160, 48, 0.1);
+  color: var(--warn);
+}
+.ipRepChip-bad {
+  border-color: rgba(224, 85, 47, 0.45);
+  background: rgba(224, 85, 47, 0.12);
+  color: var(--accent-hover);
+}

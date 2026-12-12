@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api, type IpReputationProviderResult, type IpReputationReport } from "../api";
 
 const PROVIDER_ORDER: Array<{
@@ -142,6 +143,21 @@ export function IpReputationPill({
   const [popPos, setPopPos] = useState<{ top: number; left: number; above: boolean } | null>(null);
   const triggerRef = useRef<HTMLSpanElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const lastTriggerTsRef = useRef(0);
+
+  const fireOpen = (e: { stopPropagation: () => void; preventDefault?: () => void }) => {
+    e.stopPropagation();
+    if (!onClick) return;
+    const now = Date.now();
+    if (now - lastTriggerTsRef.current < 250) return;
+    lastTriggerTsRef.current = now;
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = null;
+    }
+    setHovered(false);
+    onClick();
+  };
 
   useEffect(() => {
     return () => {
@@ -187,8 +203,70 @@ export function IpReputationPill({
     if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
     closeTimerRef.current = window.setTimeout(() => {
       setHovered(false);
-    }, 120);
+    }, 240);
   };
+
+  const popoverNode = hovered && popPos ? (
+    <div
+      className={`ipRepPopover ipRepPopover-${tone}${popPos.above ? " above" : ""}`}
+      style={{ top: popPos.top, left: popPos.left, cursor: onClick ? "pointer" : "default" }}
+      onMouseEnter={openPopover}
+      onMouseLeave={scheduleClose}
+      onMouseDown={(e) => {
+        if (e.button === 0 && onClick) {
+          e.preventDefault();
+          fireOpen(e);
+        }
+      }}
+      onClick={(e) => {
+        if (onClick) fireOpen(e);
+        else e.stopPropagation();
+      }}
+    >
+      <div className="ipRepPopHead">
+        <div>
+          <div className="ipRepPopTitle">
+            {icon} {scoreText}/100 · {label}
+          </div>
+          <div className="ipRepPopReason">{fullReason}</div>
+        </div>
+        {reputation.ip && <span className="mono ipRepPopIp">{reputation.ip}</span>}
+      </div>
+
+      <div className="ipRepPopList">
+        {PROVIDER_ORDER.map((def) => {
+          const p = reputation.providers?.[def.id] ?? null;
+          const badge = providerBadgeMeta(p, isZh);
+          const summary = p ? (isZh ? p.summaryZh : p.summaryEn) : (isZh ? "暂无数据" : "No data");
+          return (
+            <div key={def.id} className="ipRepPopRow">
+              <span className="ipRepPopProv">{def.name}</span>
+              <span className={`ipRepTag ipRepTag-${badge.cls}`}>{badge.text}</span>
+              <span className="ipRepPopSummary">{summary}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      {onClick && (
+        <div className="ipRepPopFoot">
+          <button
+            type="button"
+            className="linky"
+            onMouseDown={(e) => {
+              if (e.button === 0) {
+                e.preventDefault();
+                fireOpen(e);
+              }
+            }}
+            onClick={(e) => fireOpen(e)}
+          >
+            {isZh ? "点击查看完整 6 源详细评测 ↗" : "Click for full 6-source evaluation ↗"}
+          </button>
+        </div>
+      )}
+    </div>
+  ) : null;
 
   return (
     <span
@@ -196,7 +274,13 @@ export function IpReputationPill({
       className="ipRepWrap"
       onMouseEnter={openPopover}
       onMouseLeave={scheduleClose}
-      onClick={onClick ? (e) => { e.stopPropagation(); setHovered(false); onClick(); } : undefined}
+      onMouseDown={onClick ? (e) => {
+        if (e.button === 0) {
+          e.preventDefault();
+          fireOpen(e);
+        }
+      } : undefined}
+      onClick={onClick ? (e) => fireOpen(e) : undefined}
     >
       <span
         className={`ipRepPill ipRepPill-${tone}`}
@@ -206,62 +290,107 @@ export function IpReputationPill({
         <span className="ipRepPillLabel">{label}</span>
         {shortReason && <span className="ipRepPillReason">· {shortReason}</span>}
       </span>
-
-      {hovered && popPos && (
-        <div
-          className={`ipRepPopover ipRepPopover-${tone}${popPos.above ? " above" : ""}`}
-          style={{ top: popPos.top, left: popPos.left }}
-          onMouseEnter={openPopover}
-          onMouseLeave={scheduleClose}
-          onClick={(e) => e.stopPropagation()}
-        >
-          <div className="ipRepPopHead">
-            <div>
-              <div className="ipRepPopTitle">
-                {icon} {scoreText}/100 · {label}
-              </div>
-              <div className="ipRepPopReason">{fullReason}</div>
-            </div>
-            {reputation.ip && <span className="mono ipRepPopIp">{reputation.ip}</span>}
-          </div>
-
-          <div className="ipRepPopList">
-            {PROVIDER_ORDER.map((def) => {
-              const p = reputation.providers?.[def.id] ?? null;
-              const badge = providerBadgeMeta(p, isZh);
-              const summary = p ? (isZh ? p.summaryZh : p.summaryEn) : (isZh ? "暂无数据" : "No data");
-              return (
-                <div key={def.id} className="ipRepPopRow">
-                  <span className="ipRepPopProv">{def.name}</span>
-                  <span className={`ipRepTag ipRepTag-${badge.cls}`}>{badge.text}</span>
-                  <span className="ipRepPopSummary">{summary}</span>
-                </div>
-              );
-            })}
-          </div>
-
-          {onClick && (
-            <div className="ipRepPopFoot">
-              <button
-                type="button"
-                className="linky"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setHovered(false);
-                  onClick();
-                }}
-              >
-                {isZh ? "点击查看完整 6 源诊断报告 ↗" : "Click for full 6-source report ↗"}
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+      {popoverNode && typeof document !== "undefined" ? createPortal(popoverNode, document.body) : popoverNode}
     </span>
   );
 }
 
-/** Full 6-provider reputation panel with adopt/reject reminder banner and quick links. */
+function renderProviderDetailChips(
+  id: string,
+  p: IpReputationProviderResult | null | undefined,
+  isZh: boolean,
+): Array<{ label: string; tone?: "ok" | "warn" | "bad" | "neutral" }> {
+  const d = (p?.details ?? {}) as Record<string, any>;
+  const chips: Array<{ label: string; tone?: "ok" | "warn" | "bad" | "neutral" }> = [];
+  if (!p) return chips;
+
+  if (id === "ippure") {
+    if (d.asn) chips.push({ label: `AS${d.asn}`, tone: "neutral" });
+    if (d.org) chips.push({ label: String(d.org), tone: "neutral" });
+    if (d.isResidential === true) chips.push({ label: isZh ? "住宅 IP" : "Residential", tone: "ok" });
+    else if (d.isResidential === false) chips.push({ label: isZh ? "非住宅/机房" : "Non-Resi", tone: "warn" });
+    if (d.isNative === true) chips.push({ label: isZh ? "原生 IP" : "Native", tone: "ok" });
+    else if (d.isNative === false) chips.push({ label: isZh ? "广播 IP" : "Broadcast", tone: "warn" });
+    if (typeof d.fraudScore === "number") {
+      chips.push({
+        label: isZh ? `风险值 ${d.fraudScore}/100` : `Risk ${d.fraudScore}/100`,
+        tone: d.fraudScore <= 25 ? "ok" : d.fraudScore <= 60 ? "warn" : "bad",
+      });
+    }
+    if (d.timezone) chips.push({ label: String(d.timezone), tone: "neutral" });
+  } else if (id === "ping0") {
+    if (d.asn) chips.push({ label: String(d.asn), tone: "neutral" });
+    if (d.org) chips.push({ label: String(d.org), tone: "neutral" });
+    if (d.ipType === "residential") chips.push({ label: isZh ? "家庭宽带" : "Residential", tone: "ok" });
+    else if (d.ipType === "datacenter") chips.push({ label: isZh ? "IDC 机房" : "Datacenter", tone: "warn" });
+    if (d.isNative === true) chips.push({ label: isZh ? "原生 IP" : "Native", tone: "ok" });
+    else if (d.isNative === false) chips.push({ label: isZh ? "广播 IP" : "Broadcast", tone: "warn" });
+    if (typeof d.riskPercent === "number") {
+      chips.push({
+        label: isZh ? `风控 ${d.riskPercent}%${d.riskLabel ? ` · ${d.riskLabel}` : ""}` : `Risk ${d.riskPercent}%`,
+        tone: d.riskPercent <= 25 ? "ok" : d.riskPercent <= 50 ? "warn" : "bad",
+      });
+    }
+    if (d.challenge) chips.push({ label: isZh ? "详情页 Turnstile 门控" : "Turnstile gated", tone: "warn" });
+  } else if (id === "scamalytics") {
+    if (typeof d.fraudScore === "number") {
+      chips.push({
+        label: isZh ? `欺诈分 ${d.fraudScore}/100` : `Fraud ${d.fraudScore}/100`,
+        tone: d.fraudScore < 25 ? "ok" : d.fraudScore < 50 ? "warn" : "bad",
+      });
+    }
+    const f = d.flags || {};
+    if (f.vpn === true) chips.push({ label: "VPN: Yes", tone: "warn" });
+    else if (f.vpn === false) chips.push({ label: "VPN: No", tone: "ok" });
+    if (f.tor === true) chips.push({ label: "Tor: Yes", tone: "bad" });
+    else if (f.tor === false) chips.push({ label: "Tor: No", tone: "ok" });
+    if (f.publicProxy === true || f.webProxy === true) chips.push({ label: isZh ? "公共代理: Yes" : "Proxy: Yes", tone: "bad" });
+    else if (f.publicProxy === false) chips.push({ label: isZh ? "公共代理: No" : "Proxy: No", tone: "ok" });
+    if (f.server === true) chips.push({ label: "Server: Yes", tone: "warn" });
+    else if (f.server === false) chips.push({ label: "Server: No", tone: "ok" });
+    if (d.isBlacklistedExternal === true) chips.push({ label: isZh ? "外部黑名单" : "Blacklisted", tone: "bad" });
+  } else if (id === "spamhaus") {
+    if (d.listed) {
+      chips.push({ label: isZh ? `命中 ${(d.hits || []).join("/")}` : `Listed ${(d.hits || []).join("/")}`, tone: "bad" });
+    } else {
+      chips.push({ label: isZh ? "SBL/XBL/DROP 未命中" : "SBL/XBL/DROP Clean", tone: "ok" });
+    }
+    if (d.pblOnly) chips.push({ label: isZh ? "PBL 住宅宽带段" : "PBL Residential", tone: "ok" });
+    if (Array.isArray(d.rawCodes) && d.rawCodes.length > 0) {
+      chips.push({ label: d.rawCodes.join(", "), tone: "neutral" });
+    }
+  } else if (id === "whoer") {
+    chips.push({
+      label: d.tzMismatch ? (isZh ? "时区不一致" : "TZ Mismatch") : (isZh ? "时区一致" : "TZ Match"),
+      tone: d.tzMismatch ? "warn" : "ok",
+    });
+    chips.push({
+      label: d.remoteDnsProtected ? (isZh ? "远端加密 DNS 保护" : "Remote DNS OK") : (isZh ? "DNS 未确认" : "DNS Unverified"),
+      tone: d.remoteDnsProtected ? "ok" : "warn",
+    });
+    if (d.exitTimezone) chips.push({ label: String(d.exitTimezone), tone: "neutral" });
+    if (d.browserWebRtcPending) chips.push({ label: isZh ? "启动页同步实测 WebRTC" : "Live WebRTC in start page", tone: "neutral" });
+  } else if (id === "skk") {
+    if (d.colo) chips.push({ label: `CF ${d.colo}${d.loc ? ` (${d.loc})` : ""}`, tone: "neutral" });
+    if (d.googleReachable === true) {
+      chips.push({
+        label: isZh ? `Google 连通 ${d.googleMs ?? "?"}ms` : `Google OK ${d.googleMs ?? "?"}ms`,
+        tone: (d.googleMs ?? 0) > 2500 ? "warn" : "ok",
+      });
+    } else if (d.googleReachable === false) {
+      chips.push({ label: isZh ? "Google 不可达" : "Google Blocked", tone: "bad" });
+    }
+    chips.push({
+      label: d.splitRoutingMismatch ? (isZh ? "分流出口不一致" : "Split IP Mismatch") : (isZh ? "分流出口一致" : "Exit Consistent"),
+      tone: d.splitRoutingMismatch ? "warn" : "ok",
+    });
+    if (d.warp && d.warp !== "off") chips.push({ label: `WARP: ${d.warp}`, tone: "warn" });
+    if (d.tls) chips.push({ label: String(d.tls), tone: "neutral" });
+  }
+  return chips;
+}
+
+/** Full 6-provider reputation panel with adopt/reject reminder banner, metric chips and quick links. */
 export function IpReputationPanel({
   reputation,
   isZh,
@@ -287,6 +416,9 @@ export function IpReputationPanel({
         ? `Do NOT adopt this IP — rotate/replace proxy (Score ${score ?? "?"}/100 · Grade ${reputation.grade})`
         : `Use this IP with caution (Score ${score ?? "?"}/100 · Grade ${reputation.grade})`;
   const reason = isZh ? reputation.verdictReasonZh : reputation.verdictReasonEn;
+  const checkedTime = reputation.checkedAt
+    ? new Date(reputation.checkedAt).toLocaleString(isZh ? "zh-CN" : "en-US", { hour12: false })
+    : null;
 
   return (
     <div className={`ipRepPanel${compact ? " compact" : ""}`}>
@@ -294,6 +426,13 @@ export function IpReputationPanel({
         <div className="ipRepBannerText">
           <div className="ipRepBannerTitle">{title}</div>
           <div className="ipRepBannerReason">{reason}</div>
+          {!compact && (
+            <div className="ipRepBannerMeta">
+              <span>{isZh ? `检测覆盖 ${reputation.sourcesAvailable}/${reputation.sourcesTotal} 源` : `${reputation.sourcesAvailable}/${reputation.sourcesTotal} sources`}</span>
+              {reputation.ip && <span className="mono">IP: {reputation.ip}</span>}
+              {checkedTime && <span>{isZh ? `检测时间 ${checkedTime}` : `Checked ${checkedTime}`}</span>}
+            </div>
+          )}
         </div>
         <div className="ipRepScoreChip">
           <div className="ipRepScoreNum">{score ?? "—"}</div>
@@ -307,6 +446,7 @@ export function IpReputationPanel({
           const badge = providerBadgeMeta(p, isZh);
           const targetUrl = p?.url || def.fallbackUrl(reputation.ip);
           const summary = p ? (isZh ? p.summaryZh : p.summaryEn) : (isZh ? "暂无数据" : "No data");
+          const chips = compact ? [] : renderProviderDetailChips(def.id, p, isZh);
           return (
             <div key={def.id} className="ipRepCard">
               <div className="ipRepCardHead">
@@ -322,7 +462,7 @@ export function IpReputationPanel({
                     onClick={() => void api.openUrl(targetUrl)}
                     title={targetUrl}
                   >
-                    ↗
+                    {isZh ? "原站 ↗" : "Open ↗"}
                   </button>
                 </div>
               </div>
@@ -330,6 +470,15 @@ export function IpReputationPanel({
                 {summary}
                 {typeof p?.ms === "number" && p.ms > 0 ? <span className="muted"> · {p.ms}ms</span> : null}
               </div>
+              {chips.length > 0 && (
+                <div className="ipRepChips">
+                  {chips.map((c, idx) => (
+                    <span key={idx} className={`ipRepChip ipRepChip-${c.tone ?? "neutral"}`}>
+                      {c.label}
+                    </span>
+                  ))}
+                </div>
+              )}
             </div>
           );
         })}

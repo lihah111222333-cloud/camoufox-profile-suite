@@ -2844,13 +2844,22 @@ export function App() {
             onClose={() => setWarmFor(null)}
           />
         )}
-        {netFor && netFor.proxy && (
-          <NetworkReport
-            proxy={netFor.proxy}
-            onCompleted={() => void refreshProfiles()}
-            onClose={() => setNetFor(null)}
-          />
-        )}
+        {netFor && netFor.proxy && (() => {
+          const liveAct = (netFor.origin === "local" || netFor.origin === "team")
+            ? visibleProxyActions.get(proxyActionKey(netFor.origin, netFor.proxy.id))
+            : undefined;
+          const liveRep = proxyReputation(liveAct, netFor.proxy.last_reputation ?? null);
+          const mergedProxy = liveRep && liveRep !== netFor.proxy.last_reputation
+            ? { ...netFor.proxy, last_reputation: liveRep }
+            : netFor.proxy;
+          return (
+            <NetworkReport
+              proxy={mergedProxy}
+              onCompleted={() => void refreshProfiles()}
+              onClose={() => setNetFor(null)}
+            />
+          );
+        })()}
         {extFor && (
           <Extensions
             profile={extFor}

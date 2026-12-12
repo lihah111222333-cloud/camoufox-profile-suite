@@ -1,22 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api, type Diagnosis, type ProxySummary } from "../api";
 import { useI18n } from "../i18n";
 import { IpReputationPanel } from "./IpReputationBadge";
 
-/** What the world sees when this proxy is used, and — when it cannot be used —
- *  which step failed, in a sentence that names the fix.
- *
- *  One component for two places: the row of a profile (what network is this
- *  profile on) and the proxy form (does this proxy work). Both used to get a
- *  yes/no; the no is where the time went, and AdsPower and Kameleo both ship a
- *  step-by-step tester for that reason (docs/12).
- *
- *  Codes come from agent/src/diagnose.rs and are translated here; the agent's
- *  own English sentence is kept as a fallback for a code this file has not
- *  learned yet, so an untranslated cause beats a blank one. */
+/** Detailed network & 6-source IP evaluation dialog.
+ *  Shows cached 6-source evaluation immediately when available (zero wait),
+ *  and lets the operator trigger a live full re-diagnosis at any time. */
 export function NetworkReport({
   url,
   proxy,
@@ -24,10 +16,7 @@ export function NetworkReport({
   onClose,
   onCompleted,
 }: {
-  /** The proxy URL when the interface has one (local mode, or the form). */
   url?: string;
-  /** The stored proxy, when checking one that already exists — its id lets a
-   *  team server open sealed credentials on our behalf. */
   proxy?: ProxySummary | null;
   checkerUrl?: string | null;
   onClose: () => void;
@@ -35,26 +24,56 @@ export function NetworkReport({
 }) {
   const { t, say, resolved } = useI18n();
   const isZh = resolved === "zh";
+  const cachedRep = proxy?.last_reputation ?? null;
   const [report, setReport] = useState<Diagnosis | null>(null);
+  const [running, setRunning] = useState<boolean>(!cachedRep);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
+  const runLiveDiagnosis = useCallback(() => {
     let cancelled = false;
-    setReport(null);
+    setRunning(true);
     setError(null);
     api
       .diagnoseProxy(url ?? "", checkerUrl ?? null, proxy?.id ?? null)
       .then((r) => {
         if (cancelled) return;
         setReport(r);
+        setRunning(false);
         onCompleted?.(r);
       })
-      .catch((e) => !cancelled && setError(say(e)));
+      .catch((e) => {
+        if (cancelled) return;
+        setError(say(e));
+        setRunning(false);
+      });
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [url, proxy?.id, checkerUrl]);
+
+  // If no cached 6-source evaluation exists yet, run live diagnosis automatically on open
+  useEffect(() => {
+    if (cachedRep) return;
+    return runLiveDiagnosis();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [url, proxy?.id, checkerUrl]);
+
+  const activeReputation = report?.reputation ?? cachedRep;
+  const displayIp = report?.exit.ip ?? activeReputation?.ip ?? proxy?.last_ip ?? null;
+  const displayWhere = report
+    ? [report.exit.country, report.exit.region, report.exit.city].filter(Boolean).join(" / ")
+    : [proxy?.country, (activeReputation?.providers?.ippure?.details as any)?.city].filter(Boolean).join(" / ");
+  const displayOrg =
+    report?.exit.org ??
+    (activeReputation?.providers?.ippure?.details as any)?.org ??
+    (activeReputation?.providers?.ping0?.details as any)?.org ??
+    null;
+  const displayTz =
+    report?.exit.timezone ??
+    proxy?.last_timezone ??
+    (activeReputation?.providers?.ippure?.details as any)?.timezone ??
+    null;
 
   const stepName = (s: string) => {
     if (s === "reputation") return isZh ? "IP 六维风控" : "IP Reputation";
@@ -71,32 +90,35 @@ export function NetworkReport({
 
   return (
     <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" style={{ height: "auto", maxHeight: "90vh", width: 680 }} role="dialog" aria-modal="true">
+      <div className="modal" style={{ height: "auto", maxHeight: "90vh", width: 740 }} role="dialog" aria-modal="true">
         <div className="modalHead">
           <h2>{t("net.title", { name: proxy?.name ?? proxy?.display ?? url ?? "" })}</h2>
         </div>
-        <div className="form" style={{ paddingTop: "var(--s-5)", overflowY: "auto" }}>
-          {!report && !error && <p className="hint">{t("net.running")}</p>}
+        <div className="form" style={{ paddingTop: "var(--s-4)", overflowY: "auto" }}>
+          {running && !activeReputation && !error && <p className="hint">{t("net.running")}</p>}
           {error && <p className="error">{error}</p>}
+
+          {(displayIp || displayWhere || displayOrg || displayTz) && (
+            <dl className="kv" style={{ marginBottom: "var(--s-4)" }}>
+              <dt>{t("net.ip")}</dt>
+              <dd className="mono">{displayIp ?? "?"}</dd>
+              <dt>{t("net.where")}</dt>
+              <dd>{displayWhere || "?"}</dd>
+              <dt>{t("net.network")}</dt>
+              <dd className="small">{displayOrg ?? "?"}</dd>
+              <dt>{t("net.timezone")}</dt>
+              <dd>{displayTz ?? "?"}</dd>
+            </dl>
+          )}
+
+          {activeReputation && (
+            <div style={{ marginBottom: "var(--s-4)" }}>
+              <IpReputationPanel reputation={activeReputation} isZh={isZh} />
+            </div>
+          )}
+
           {report && (
             <>
-              {report.ok && (
-                <dl className="kv" style={{ marginBottom: "var(--s-4)" }}>
-                  <dt>{t("net.ip")}</dt>
-                  <dd className="mono">{report.exit.ip ?? "?"}</dd>
-                  <dt>{t("net.where")}</dt>
-                  <dd>{[report.exit.country, report.exit.region, report.exit.city].filter(Boolean).join(" / ") || "?"}</dd>
-                  <dt>{t("net.network")}</dt>
-                  <dd className="small">{report.exit.org ?? "?"}</dd>
-                  <dt>{t("net.timezone")}</dt>
-                  <dd>{report.exit.timezone ?? "?"}</dd>
-                </dl>
-              )}
-              {report.reputation && (
-                <div style={{ marginBottom: "var(--s-4)" }}>
-                  <IpReputationPanel reputation={report.reputation} isZh={isZh} />
-                </div>
-              )}
               <ol className="reportSteps">
                 {report.steps.map((s) => (
                   <li key={s.step} className={s.ok ? "ok" : "bad"}>
@@ -125,6 +147,17 @@ export function NetworkReport({
           )}
         </div>
         <div className="modalFoot">
+          <button
+            className="ghost"
+            disabled={running}
+            onClick={() => {
+              runLiveDiagnosis();
+            }}
+          >
+            {running
+              ? (isZh ? "正在实时重新检测 6 源…" : "Re-testing 6 sources…")
+              : (isZh ? "重新实时检测" : "Re-check live")}
+          </button>
           <div className="spacer" />
           <button onClick={onClose}>{t("ui.close")}</button>
         </div>
