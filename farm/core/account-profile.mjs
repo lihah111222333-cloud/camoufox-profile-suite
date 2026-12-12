@@ -240,8 +240,9 @@ export async function syncReusedProfileGeoMetadata(
         const normAcc = (v) => String(v || '').replace(/\s/g, '').toLowerCase();
         const parts = normAcc(updated.acceptLanguage).split(',').filter(Boolean);
         const acceptBroken = parts.length >= 2 && parts.slice(1).every((x) => !x.includes('q='));
-        const acceptChanged = acceptBroken && normAcc(updated.acceptLanguage) !== normAcc(acceptLang);
         const localeChanged = !sameLocales(updated.resolvedLanguages || updated.locale, nextLocales);
+        // 语言列表真变了（换出口国家）→ 按新语言重写；语言没变但旧值丢了 q 值 → 恢复成建号写法；其余情况一个字不动
+        const acceptChanged = localeChanged || (acceptBroken && normAcc(updated.acceptLanguage) !== normAcc(acceptLang));
         if (localeChanged || updated.resolvedLocale !== nextLocales[0] || acceptChanged) {
             if (localeChanged) {
                 updated.locale = nextLocales.length > 1 ? nextLocales : nextLocales[0];
