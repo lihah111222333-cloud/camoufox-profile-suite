@@ -52,35 +52,61 @@ export function isChallengeHtml(body, statusCode = 200, headersRaw = '') {
  * Execute an HTTP GET request via curl, optionally routed through a parsed proxy.
  * Uses curl `--config -` on stdin so credentials never appear in `ps` args.
  */
-export function curlFetchText(url, { proxy = null, timeoutSec = 7, maxBytes = 256 * 1024, userAgent = DEFAULT_UA, includeStatus = true } = {}) {
+/**
+ * Build the `curl --config -` line list for a single GET.
+ * Exported so unit tests can assert header/cookie assembly without spawning curl.
+ */
+export function buildCurlConfigLines(url, {
+    proxy = null,
+    timeoutSec = 7,
+    userAgent = DEFAULT_UA,
+    includeStatus = true,
+    cookie = null,
+    extraHeaders = null
+} = {}) {
+    const cfgLines = [
+        'silent',
+        'show-error',
+        'location',
+        `connect-timeout = "${Math.max(2, Math.min(5, Math.ceil((Number(timeoutSec) || 7) * 0.6)))}"`,
+        `max-time = "${Math.max(2, Math.min(20, Number(timeoutSec) || 7))}"`,
+        `user-agent = "${escapeCurlConfigString(userAgent)}"`,
+        `url = "${escapeCurlConfigString(url)}"`
+    ];
+    if (cookie) {
+        const cookieText = typeof cookie === 'string'
+            ? cookie
+            : Object.entries(cookie).map(([k, v]) => `${k}=${v}`).join('; ');
+        if (cookieText) cfgLines.push(`header = "Cookie: ${escapeCurlConfigString(cookieText)}"`);
+    }
+    if (extraHeaders && typeof extraHeaders === 'object') {
+        for (const [name, value] of Object.entries(extraHeaders)) {
+            if (value === null || value === undefined) continue;
+            cfgLines.push(`header = "${escapeCurlConfigString(`${name}: ${value}`)}"`);
+        }
+    }
+    if (proxy && proxy.host && proxy.port && proxy.kind !== 'wireguard') {
+        const hostPort = formatHostPort(proxy.host, proxy.port);
+        const proto = String(proxy.kind || 'socks5').trim().toLowerCase();
+        if (proto === 'socks5' || proto === 'socks5h' || proto === 'auto') {
+            cfgLines.push(`socks5-hostname = "${escapeCurlConfigString(hostPort)}"`);
+        } else if (proto === 'https') {
+            cfgLines.push(`proxy = "${escapeCurlConfigString(`https://${hostPort}`)}"`);
+        } else {
+            cfgLines.push(`proxy = "${escapeCurlConfigString(`http://${hostPort}`)}"`);
+        }
+        if (proxy.username || proxy.password) {
+            cfgLines.push(`proxy-user = "${escapeCurlConfigString(`${proxy.username || ''}:${proxy.password || ''}`)}"`);
+        }
+    }
+    if (includeStatus) cfgLines.push('dump-header = "-"');
+    return cfgLines;
+}
+
+export function curlFetchText(url, { proxy = null, timeoutSec = 7, maxBytes = 256 * 1024, userAgent = DEFAULT_UA, includeStatus = true, cookie = null, extraHeaders = null } = {}) {
     return new Promise((resolve) => {
         const started = Date.now();
-        const cfgLines = [
-            'silent',
-            'show-error',
-            'location',
-            `connect-timeout = "${Math.max(2, Math.min(5, Math.ceil((Number(timeoutSec) || 7) * 0.6)))}"`,
-            `max-time = "${Math.max(2, Math.min(20, Number(timeoutSec) || 7))}"`,
-            `user-agent = "${escapeCurlConfigString(userAgent)}"`,
-            `url = "${escapeCurlConfigString(url)}"`
-        ];
-        if (proxy && proxy.host && proxy.port && proxy.kind !== 'wireguard') {
-            const hostPort = formatHostPort(proxy.host, proxy.port);
-            const proto = String(proxy.kind || 'socks5').trim().toLowerCase();
-            if (proto === 'socks5' || proto === 'socks5h' || proto === 'auto') {
-                cfgLines.push(`socks5-hostname = "${escapeCurlConfigString(hostPort)}"`);
-            } else if (proto === 'https') {
-                cfgLines.push(`proxy = "${escapeCurlConfigString(`https://${hostPort}`)}"`);
-            } else {
-                cfgLines.push(`proxy = "${escapeCurlConfigString(`http://${hostPort}`)}"`);
-            }
-            if (proxy.username || proxy.password) {
-                cfgLines.push(`proxy-user = "${escapeCurlConfigString(`${proxy.username || ''}:${proxy.password || ''}`)}"`);
-            }
-        }
-        if (includeStatus) {
-            cfgLines.push('dump-header = "-"');
-        }
+        const cfgLines = buildCurlConfigLines(url, { proxy, timeoutSec, userAgent, includeStatus, cookie, extraHeaders });
         const args = ['--config', '-'];
         const child = spawn('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] });
         const chunks = [];
@@ -322,22 +348,56 @@ export function parsePing0DetailHtml(body) {
     };
 }
 
-export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchText, timeoutSec = 7 } = {}) {
+/**
+ * Lazily obtain a browser-issued visitor session for ping0.cc.
+ * Never throws: any failure degrades to "no session" so the probe keeps working.
+ */
+export async function acquirePing0Session({ ip = null, proxy = null, sessionFn = null } = {}) {
+    // PING0_GATE=off disables the built-in browser collector; an injected sessionFn bypasses it (tests / DI).
+    if (!sessionFn && String(process.env.PING0_GATE || '').trim().toLowerCase() === 'off') {
+        return { ok: false, reason: 'disabled', ms: 0 };
+    }
+    const started = Date.now();
+    try {
+        const fn = sessionFn || (async (args) => {
+            const mod = await import('./ping0-gate.mjs');
+            return mod.ping0Session(args);
+        });
+        const session = await fn({ ip, proxy });
+        if (session && session.ok && session.token) return session;
+        return { ...(session || {}), ok: false, reason: session?.reason || 'no_cookie', ms: session?.ms ?? (Date.now() - started) };
+    } catch (err) {
+        return { ok: false, reason: 'launch_failed', error: err?.message || String(err), ms: Date.now() - started };
+    }
+}
+
+function mapPing0GateReason(session) {
+    const reason = String(session?.reason || '').toLowerCase();
+    if (reason === 'timeout') return 'timeout';
+    if (reason === 'disabled' || reason === 'cooldown' || reason === 'no_cookie') return 'token_required';
+    return 'solver_failed';
+}
+
+export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchText, timeoutSec = 7, sessionFn = null } = {}) {
     const started = Date.now();
     const targetUrl = ip ? `https://ping0.cc/ip/${encodeURIComponent(ip)}` : 'https://ping0.cc/';
     let resolvedIp = ip && net.isIP(String(ip).trim()) ? String(ip).trim() : null;
     let geo = null;
     let geoRes = null;
+    let geoIsSelf = false;
 
     // Only call /geo first if exit IP is still unknown; otherwise query /ip/<ip> directly to avoid double RTT & timeouts
     if (!resolvedIp) {
         geoRes = await fetchFn('https://ping0.cc/geo', { proxy, timeoutSec: Math.min(5, timeoutSec) });
         geo = geoRes.ok ? parsePing0Geo(geoRes.body) : null;
+        geoIsSelf = true;
         if (geo?.ip) resolvedIp = geo.ip;
     }
 
     let detail = null;
     let detailRes = null;
+    let session = null;
+    let gateState = 'none';
     if (resolvedIp) {
         const detailUrl = `https://ping0.cc/ip/${encodeURIComponent(resolvedIp)}`;
         detailRes = await fetchFn(detailUrl, { proxy, timeoutSec: Math.min(6, timeoutSec) });
@@ -346,7 +406,39 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
                 ? { challenge: true }
                 : parsePing0DetailHtml(detailRes.body);
         }
-        // Fallback to direct query for this public IP when proxy route to ping0.cc times out, fails, or hits challenge
+        // Guide page: obtain the visitor session the site itself issues, then retry with the same UA + cookie.
+        if (!detail?.parsed) {
+            session = await acquirePing0Session({ ip: resolvedIp, proxy, sessionFn });
+            if (session.ok && !session.token && session.html) {
+                // The collector already received the rendered detail page.
+                const fromHtml = isChallengeHtml(session.html, 200, '')
+                    ? { challenge: true }
+                    : parsePing0DetailHtml(session.html);
+                if (fromHtml?.parsed) {
+                    detail = fromHtml;
+                }
+            } else if (session.ok) {
+                const retryRes = await fetchFn(detailUrl, {
+                    proxy,
+                    timeoutSec: Math.min(6, timeoutSec),
+                    userAgent: session.ua || undefined,
+                    cookie: `token=${session.token}; tokentype=${session.tokentype || 'cf'}`
+                });
+                if (retryRes.ok) {
+                    const retryDetail = isChallengeHtml(retryRes.body, retryRes.status, retryRes.headers)
+                        ? { challenge: true }
+                        : parsePing0DetailHtml(retryRes.body);
+                    if (retryDetail?.parsed) {
+                        detailRes = retryRes;
+                        detail = retryDetail;
+                    } else if (!detail) {
+                        detail = retryDetail;
+                    }
+                }
+            }
+            if (!detail?.parsed) gateState = mapPing0GateReason(session);
+        }
+        // Fallback to direct query for this public IP when proxy route to ping0.cc times out, fails, or hits the guide page
         if ((!detailRes.ok || !detail?.parsed) && proxy) {
             const directRes = await fetchFn(detailUrl, { proxy: null, timeoutSec: Math.min(6, timeoutSec) });
             if (directRes.ok) {
@@ -356,12 +448,13 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
                 if (directDetail?.parsed) {
                     detailRes = directRes;
                     detail = directDetail;
+                    gateState = 'none';
                 } else if (!detail) {
                     detail = directDetail;
                 }
             }
         }
-        // If detail page was Turnstile-gated and we haven't queried /geo yet, fetch /geo via proxy for ASN/location
+        // If the detail page stayed gated and we haven't queried /geo yet, fetch /geo via proxy for ASN/location
         if (!detail?.parsed && !geo) {
             geoRes = await fetchFn('https://ping0.cc/geo', { proxy, timeoutSec: Math.min(5, timeoutSec) });
             geo = geoRes.ok ? parsePing0Geo(geoRes.body) : null;
@@ -395,6 +488,7 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
                 isNative: detail.isNative,
                 riskPercent: riskScore,
                 riskLabel: detail.riskLabel || null,
+                gate: 'none',
                 challenge: false
             }
         };
@@ -402,7 +496,7 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
 
     if (geo) {
         const asnPart = [geo.asn, geo.org].filter(Boolean).join(' ');
-        const gated = Boolean(detail?.challenge);
+        const gated = Boolean(detail?.challenge) || gateState !== 'none';
         return {
             id: 'ping0',
             name: 'Ping0',
@@ -410,11 +504,13 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
             status: gated ? 'partial' : 'ok',
             score: null,
             riskScore: null,
-            summaryZh: `${geo.location || geo.ip}${asnPart ? ` · ${asnPart}` : ''}${gated ? '（详情页需浏览器人机验证）' : ''}`,
-            summaryEn: `${geo.location || geo.ip}${asnPart ? ` · ${asnPart}` : ''}${gated ? ' (detail page Turnstile-gated)' : ''}`,
+            summaryZh: `${geo.location || geo.ip}${asnPart ? ` · ${asnPart}` : ''}${gated ? '（详情页需浏览器会话，已降级 /geo）' : ''}`,
+            summaryEn: `${geo.location || geo.ip}${asnPart ? ` · ${asnPart}` : ''}${gated ? ' (visitor session required; degraded to /geo)' : ''}`,
             ms: totalMs || null,
             details: {
                 ...geo,
+                gate: gated ? (gateState !== 'none' ? gateState : 'token_required') : 'none',
+                geoIsSelf: geoIsSelf || undefined,
                 challenge: gated
             }
         };
@@ -428,10 +524,14 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
         status: detail?.challenge ? 'challenge' : 'error',
         score: null,
         riskScore: null,
-        summaryZh: detail?.challenge ? '触发人机验证，请点链接在浏览器查看' : `检测失败 (${errMsg})`,
-        summaryEn: detail?.challenge ? 'Turnstile challenge; open Ping0 in browser' : `Failed (${errMsg})`,
+        summaryZh: detail?.challenge ? '详情页需浏览器会话，请点链接在浏览器查看' : `检测失败 (${errMsg})`,
+        summaryEn: detail?.challenge ? 'Visitor session required; open Ping0 in browser' : `Failed (${errMsg})`,
         ms: totalMs || null,
-        details: { challenge: Boolean(detail?.challenge), error: errMsg }
+        details: {
+            gate: detail?.challenge ? (gateState !== 'none' ? gateState : 'token_required') : 'none',
+            challenge: Boolean(detail?.challenge),
+            error: errMsg
+        }
     };
 }
 

@@ -14,10 +14,14 @@ import {
     evaluateIpAdoption,
     checkIpReputation,
     clearIpReputationCache,
-    isChallengeHtml
+    isChallengeHtml,
+    probePing0,
+    acquirePing0Session,
+    buildCurlConfigLines
 } from '../fingerprint/desktop/ip-reputation.mjs';
 const tmpStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-iprep-state-'));
 process.env.NODE_ENV = 'test';
+process.env.PING0_GATE = 'off';
 process.env.CAMOUFOX_DISABLE_AUTO_RESTART = '1';
 process.env.GMAIL_CREATOR_STATE_DIR = path.join(tmpStateRoot, 'state');
 process.env.CAMOUFOX_PROFILES_DIR = path.join(tmpStateRoot, 'profiles');
@@ -323,4 +327,100 @@ test('diagnoseProxyTarget persists reputation and writeProfileStartPage renders 
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+
+test('buildCurlConfigLines assembles visitor cookie and extra headers into the stdin config', () => {
+    const lines = buildCurlConfigLines('https://ping0.cc/ip/203.0.113.9', {
+        cookie: { token: 'abc', tokentype: 'cf' },
+        extraHeaders: { 'Accept-Language': 'zh-CN' },
+        userAgent: 'UA-TEST',
+        timeoutSec: 6
+    });
+    assert.ok(lines.includes('header = "Cookie: token=abc; tokentype=cf"'), lines.join('\n'));
+    assert.ok(lines.includes('header = "Accept-Language: zh-CN"'), lines.join('\n'));
+    assert.ok(lines.includes('user-agent = "UA-TEST"'));
+    assert.ok(lines.includes('max-time = "6"'));
+    assert.ok(lines.includes('dump-header = "-"'));
+
+    const plain = buildCurlConfigLines('https://ping0.cc/geo', { includeStatus: false });
+    assert.ok(!plain.some((line) => line.startsWith('header = ')));
+    assert.ok(!plain.includes('dump-header = "-"'));
+});
+
+test('probePing0 retries with the browser-issued visitor session and returns full Ping0 metrics', async () => {
+    clearIpReputationCache();
+    const gatedHtml = '<html><head><title>Just a moment...</title></head><body><div class="cf-turnstile"></div></body></html>';
+    const detailHtml = `
+      <span class="label green">家庭宽带 IP</span>
+      <div class="riskbar">
+        <div class="riskitem riskcurrent" title="0-15 极度纯净"><span class="value">6%</span><span class="lab"> 极度纯净</span></div>
+      </div>
+      <span class="label orange">原生 IP</span>
+      <a href="https://ping0.cc/as/AS4713">AS4713</a>`;
+    const calls = [];
+    const fetchFn = async (url, opts = {}) => {
+        calls.push({ url, opts });
+        if (url.includes('/ip/')) {
+            if (opts.cookie && opts.cookie.includes('token=good-token')) {
+                return { ok: true, status: 200, headers: '', body: detailHtml, ms: 90 };
+            }
+            return { ok: true, status: 200, headers: '', body: gatedHtml, ms: 70 };
+        }
+        return { ok: true, status: 200, headers: '', body: '203.0.113.9\n日本 东京\nAS4713\nNTT Communications\n', ms: 60 };
+    };
+    const rep = await probePing0({
+        ip: '203.0.113.9',
+        proxy: { kind: 'socks5', host: '198.51.100.9', port: 1080 },
+        fetchFn,
+        sessionFn: async () => ({ ok: true, token: 'good-token', tokentype: 'cf', ua: 'UA-BROWSER', ms: 4200 })
+    });
+    assert.equal(rep.status, 'ok');
+    assert.equal(rep.riskScore, 6);
+    assert.equal(rep.details.ipType, 'residential');
+    assert.equal(rep.details.isNative, true);
+    assert.equal(rep.details.gate, 'none');
+    const retry = calls.find((c) => c.opts && c.opts.cookie);
+    assert.ok(retry, 'expected a retry carrying the visitor session cookie');
+    assert.equal(retry.opts.cookie, 'token=good-token; tokentype=cf');
+    assert.equal(retry.opts.userAgent, 'UA-BROWSER');
+});
+
+test('probePing0 degrades to /geo and records the gate reason when no visitor session is available', async () => {
+    const fetchFn = async (url) => {
+        if (url.includes('/ip/')) {
+            return { ok: true, status: 200, headers: '', body: '<div class="cf-turnstile"></div>', ms: 70 };
+        }
+        return { ok: true, status: 200, headers: '', body: '203.0.113.10\n日本 东京\nAS4713\nNTT Communications\n', ms: 55 };
+    };
+    const rep = await probePing0({
+        ip: '203.0.113.10',
+        proxy: { kind: 'socks5', host: '198.51.100.10', port: 1080 },
+        fetchFn,
+        sessionFn: async () => ({ ok: false, reason: 'timeout', ms: 25000 })
+    });
+    assert.equal(rep.status, 'partial');
+    assert.equal(rep.details.gate, 'timeout');
+    assert.equal(rep.riskScore, null);
+    assert.match(rep.summaryZh, /已降级 \/geo/);
+    assert.equal(rep.summaryEn.includes('degraded to /geo'), true);
+});
+
+test('acquirePing0Session short-circuits on PING0_GATE=off and never throws on browser failures', async () => {
+    const previous = process.env.PING0_GATE;
+    process.env.PING0_GATE = 'off';
+    const disabled = await acquirePing0Session({ ip: '1.1.1.1' });
+    assert.equal(disabled.ok, false);
+    assert.equal(disabled.reason, 'disabled');
+
+    process.env.PING0_GATE = 'on';
+    const failed = await acquirePing0Session({
+        ip: '1.1.1.1',
+        sessionFn: async () => { throw new Error('launch boom'); }
+    });
+    assert.equal(failed.ok, false);
+    assert.equal(failed.reason, 'launch_failed');
+    assert.match(failed.error, /launch boom/);
+
+    process.env.PING0_GATE = previous === undefined ? '' : previous;
 });

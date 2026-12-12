@@ -43,7 +43,11 @@ export interface IpReputationProviderResult {
   summaryZh: string;
   summaryEn: string;
   ms: number | null;
-  details?: Record<string, unknown>;
+  details?: {
+    gate?: "none" | "token_required" | "solver_failed" | "timeout";
+    geoIsSelf?: boolean;
+    [key: string]: unknown;
+  };
 }
 
 export interface IpReputationReport {

@@ -331,7 +331,9 @@ function renderProviderDetailChips(
         tone: d.riskPercent <= 25 ? "ok" : d.riskPercent <= 50 ? "warn" : "bad",
       });
     }
-    if (d.challenge) chips.push({ label: isZh ? "详情页 Turnstile 门控" : "Turnstile gated", tone: "warn" });
+    if (d.challenge && (!d.gate || d.gate === "none")) {
+      chips.push({ label: isZh ? "详情页 Turnstile 门控" : "Turnstile gated", tone: "warn" });
+    }
   } else if (id === "scamalytics") {
     if (typeof d.fraudScore === "number") {
       chips.push({
@@ -386,6 +388,12 @@ function renderProviderDetailChips(
     });
     if (d.warp && d.warp !== "off") chips.push({ label: `WARP: ${d.warp}`, tone: "warn" });
     if (d.tls) chips.push({ label: String(d.tls), tone: "neutral" });
+  }
+  if (typeof d.gate === "string" && d.gate !== "none") {
+    chips.push({
+      label: isZh ? "已降级 /geo · 其余 5 源正常" : "Fallback /geo · 5 other sources OK",
+      tone: "warn",
+    });
   }
   return chips;
 }
@@ -446,7 +454,13 @@ export function IpReputationPanel({
           const badge = providerBadgeMeta(p, isZh);
           const targetUrl = p?.url || def.fallbackUrl(reputation.ip);
           const summary = p ? (isZh ? p.summaryZh : p.summaryEn) : (isZh ? "暂无数据" : "No data");
-          const chips = compact ? [] : renderProviderDetailChips(def.id, p, isZh);
+          const gate = p?.details?.gate;
+          const isGated = typeof gate === "string" && gate !== "none";
+          const chips = compact
+            ? (isGated
+              ? [{ label: isZh ? "已降级 /geo · 其余 5 源正常" : "Fallback /geo · 5 other sources OK", tone: "warn" as const }]
+              : [])
+            : renderProviderDetailChips(def.id, p, isZh);
           return (
             <div key={def.id} className="ipRepCard">
               <div className="ipRepCardHead">

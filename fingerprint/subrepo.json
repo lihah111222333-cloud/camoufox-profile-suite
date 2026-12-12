@@ -3,7 +3,7 @@
   "role": "sub",
   "name": "指纹浏览器子仓 (Fingerprint)",
   "boundMainRepo": "..",
-  "boundMainVersion": "1.0.106",
+  "boundMainVersion": "1.0.107",
   "agentWorkspaceBoundary": "fingerprint/",
   "owns": [
     "fingerprint/desktop/",
