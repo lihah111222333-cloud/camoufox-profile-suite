@@ -1,0 +1,1193 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Multi-source IP reputation, purity, blacklist, leak & split-routing analyzer.
+// Integrates:
+//   1. IPPure      (https://ippure.com      -> https://my.ippure.com/v1/info)
+//   2. Ping0       (https://ping0.cc        -> https://ping0.cc/geo + /ip/<ip>)
+//   3. Scamalytics (https://scamalytics.com -> https://scamalytics.com/ip/<ip>)
+//   4. Spamhaus    (https://spamhaus.org    -> zen.spamhaus.org via Quad9 DNS / DoH)
+//   5. Whoer       (https://whoer.net       -> https://whoer.net/resolve + leak audit)
+//   6. ip.skk.moe  (https://ip.skk.moe      -> /cdn-cgi/trace + Google 204 + split-routing)
+
+import { spawn } from 'child_process';
+import dns from 'dns';
+import net from 'net';
+
+const DEFAULT_CACHE_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const reputationCache = new Map();
+
+function clampScore(value, fallback = null) {
+    const n = Number(value);
+    if (!Number.isFinite(n)) return fallback;
+    return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+function escapeCurlConfigString(value) {
+    return String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/[\r\n]/g, '');
+}
+
+function formatHostPort(host, port) {
+    const cleanHost = String(host || '').trim().replace(/^\[|\]$/g, '');
+    const bracketed = cleanHost.includes(':') ? `[${cleanHost}]` : cleanHost;
+    return `${bracketed}:${port}`;
+}
+
+export function isChallengeHtml(body, statusCode = 200, headersRaw = '') {
+    const text = String(body || '');
+    const headers = String(headersRaw || '').toLowerCase();
+    if (headers.includes('cf-mitigated: challenge')) return true;
+    if (statusCode === 403 || statusCode === 503) {
+        if (/just a moment|cf-turnstile|challenges\.cloudflare\.com|captcha\s*\|\s*sukka|aliyuncaptchaconfig/i.test(text)) {
+            return true;
+        }
+    }
+    if (/cf-turnstile|challenges\.cloudflare\.com\/turnstile|window\.AliyunCaptchaConfig|<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(text)) {
+        return true;
+    }
+    return false;
+}
+
+/**
+ * Execute an HTTP GET request via curl, optionally routed through a parsed proxy.
+ * Uses curl `--config -` on stdin so credentials never appear in `ps` args.
+ */
+export function curlFetchText(url, { proxy = null, timeoutSec = 7, maxBytes = 256 * 1024, userAgent = DEFAULT_UA, includeStatus = true } = {}) {
+    return new Promise((resolve) => {
+        const started = Date.now();
+        const cfgLines = [
+            'silent',
+            'show-error',
+            'location',
+            `max-time = "${Math.max(2, Math.min(20, Number(timeoutSec) || 7))}"`,
+            `user-agent = "${escapeCurlConfigString(userAgent)}"`,
+            `url = "${escapeCurlConfigString(url)}"`
+        ];
+        if (proxy && proxy.host && proxy.port && proxy.kind !== 'wireguard') {
+            const hostPort = formatHostPort(proxy.host, proxy.port);
+            const proto = String(proxy.kind || 'socks5').trim().toLowerCase();
+            if (proto === 'socks5' || proto === 'socks5h' || proto === 'auto') {
+                cfgLines.push(`socks5-hostname = "${escapeCurlConfigString(hostPort)}"`);
+            } else if (proto === 'https') {
+                cfgLines.push(`proxy = "${escapeCurlConfigString(`https://${hostPort}`)}"`);
+            } else {
+                cfgLines.push(`proxy = "${escapeCurlConfigString(`http://${hostPort}`)}"`);
+            }
+            if (proxy.username || proxy.password) {
+                cfgLines.push(`proxy-user = "${escapeCurlConfigString(`${proxy.username || ''}:${proxy.password || ''}`)}"`);
+            }
+        }
+        if (includeStatus) {
+            cfgLines.push('dump-header = "-"');
+        }
+        const args = ['--config', '-'];
+        const child = spawn('curl', args, { stdio: ['pipe', 'pipe', 'pipe'] });
+        const chunks = [];
+        let totalBytes = 0;
+        let errText = '';
+        child.stdout.on('data', (chunk) => {
+            if (totalBytes < maxBytes) {
+                const remain = maxBytes - totalBytes;
+                chunks.push(chunk.length > remain ? chunk.subarray(0, remain) : chunk);
+                totalBytes += Math.min(chunk.length, remain);
+            }
+        });
+        child.stderr.on('data', (d) => {
+            if (errText.length < 400) errText += String(d);
+        });
+        child.on('error', (err) => {
+            resolve({ ok: false, status: 0, headers: '', body: '', error: err.message, ms: Date.now() - started });
+        });
+        child.on('close', (code) => {
+            const ms = Date.now() - started;
+            const raw = Buffer.concat(chunks).toString('utf8');
+            if (!includeStatus) {
+                resolve({ ok: code === 0, status: code === 0 ? 200 : 0, headers: '', body: raw, error: code === 0 ? null : (errText.trim() || `curl exit ${code}`), ms });
+                return;
+            }
+            // Split HTTP headers (may have proxy CONNECT + redirect blocks) from final body
+            let headers = '';
+            let body = raw;
+            let status = 0;
+            const sepRe = /\r?\n\r?\n/g;
+            let lastHeaderEnd = 0;
+            let cursor = 0;
+            while (cursor < raw.length && /^HTTP\/\d(?:\.\d)?\s+\d{3}/i.test(raw.slice(cursor))) {
+                sepRe.lastIndex = cursor;
+                const match = sepRe.exec(raw);
+                if (!match) break;
+                const block = raw.slice(cursor, match.index);
+                headers += (headers ? '\n\n' : '') + block;
+                const statusMatch = block.match(/^HTTP\/\d(?:\.\d)?\s+(\d{3})/i);
+                if (statusMatch) status = Number.parseInt(statusMatch[1], 10);
+                cursor = match.index + match[0].length;
+                lastHeaderEnd = cursor;
+            }
+            body = raw.slice(lastHeaderEnd);
+            resolve({
+                ok: code === 0 && status > 0,
+                status,
+                headers,
+                body,
+                error: code === 0 ? null : (errText.trim() || `curl exit ${code}`),
+                ms
+            });
+        });
+        try {
+            child.stdin.end(cfgLines.join('\n') + '\n');
+        } catch (err) {
+            resolve({ ok: false, status: 0, headers: '', body: '', error: err.message, ms: Date.now() - started });
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// 1. IPPure parser & probe (https://my.ippure.com/v1/info)
+// ---------------------------------------------------------------------------
+
+export function parseIpPureResponse(body, ms = null) {
+    let data = null;
+    try {
+        data = typeof body === 'string' ? JSON.parse(body) : body;
+    } catch {
+        return null;
+    }
+    if (!data || typeof data !== 'object' || !data.ip) return null;
+    const fraudScore = clampScore(data.fraudScore, null);
+    const purityScore = fraudScore !== null ? clampScore(100 - fraudScore, null) : null;
+    const isResidential = typeof data.isResidential === 'boolean' ? data.isResidential : null;
+    const isBroadcast = typeof data.isBroadcast === 'boolean' ? data.isBroadcast : null;
+    const isNative = isBroadcast === null ? null : !isBroadcast;
+    const typeLabelZh = isResidential === true ? '住宅IP' : isResidential === false ? '机房/非住宅' : '类型未知';
+    const nativeLabelZh = isNative === true ? '原生IP' : isNative === false ? '广播IP' : '原生未知';
+    const typeLabelEn = isResidential === true ? 'Residential' : isResidential === false ? 'Datacenter/Non-Res' : 'Unknown type';
+    const nativeLabelEn = isNative === true ? 'Native' : isNative === false ? 'Broadcast' : 'Unknown origin';
+    const scorePartZh = fraudScore !== null ? `风险 ${fraudScore}/100 (纯净度 ${purityScore})` : '无评分';
+    const scorePartEn = fraudScore !== null ? `Risk ${fraudScore}/100 (Purity ${purityScore})` : 'No score';
+    return {
+        id: 'ippure',
+        name: 'IPPure',
+        url: 'https://ippure.com/',
+        status: 'ok',
+        score: purityScore,
+        riskScore: fraudScore,
+        summaryZh: `${scorePartZh} · ${typeLabelZh} · ${nativeLabelZh}`,
+        summaryEn: `${scorePartEn} · ${typeLabelEn} · ${nativeLabelEn}`,
+        ms,
+        details: {
+            ip: String(data.ip),
+            asn: data.asn ?? null,
+            org: data.asOrganization || null,
+            countryCode: data.countryCode || null,
+            city: data.city || null,
+            timezone: data.timezone || null,
+            fraudScore,
+            purityScore,
+            isResidential,
+            isBroadcast,
+            isNative
+        }
+    };
+}
+
+export async function probeIpPure({ proxy = null, fetchFn = curlFetchText, timeoutSec = 7 } = {}) {
+    const res = await fetchFn('https://my.ippure.com/v1/info', { proxy, timeoutSec });
+    if (!res.ok) {
+        return {
+            id: 'ippure',
+            name: 'IPPure',
+            url: 'https://ippure.com/',
+            status: 'error',
+            score: null,
+            riskScore: null,
+            summaryZh: `检测失败 (${res.error || `HTTP ${res.status}`})`,
+            summaryEn: `Failed (${res.error || `HTTP ${res.status}`})`,
+            ms: res.ms ?? null,
+            details: { error: res.error || `HTTP ${res.status}` }
+        };
+    }
+    if (isChallengeHtml(res.body, res.status, res.headers)) {
+        return {
+            id: 'ippure',
+            name: 'IPPure',
+            url: 'https://ippure.com/',
+            status: 'challenge',
+            score: null,
+            riskScore: null,
+            summaryZh: '触发人机验证，请在浏览器内打开 IPPure 查看',
+            summaryEn: 'Challenge gated; open IPPure in browser',
+            ms: res.ms ?? null,
+            details: { challenge: true }
+        };
+    }
+    const parsed = parseIpPureResponse(res.body, res.ms ?? null);
+    if (!parsed) {
+        return {
+            id: 'ippure',
+            name: 'IPPure',
+            url: 'https://ippure.com/',
+            status: 'error',
+            score: null,
+            riskScore: null,
+            summaryZh: `返回格式无法解析 (HTTP ${res.status})`,
+            summaryEn: `Unparseable response (HTTP ${res.status})`,
+            ms: res.ms ?? null,
+            details: { status: res.status }
+        };
+    }
+    return parsed;
+}
+
+// ---------------------------------------------------------------------------
+// 2. Ping0 parser & probe (https://ping0.cc/geo + https://ping0.cc/ip/<ip>)
+// ---------------------------------------------------------------------------
+
+export function parsePing0Geo(body) {
+    const lines = String(body || '')
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+    if (lines.length === 0 || !net.isIP(lines[0])) return null;
+    return {
+        ip: lines[0],
+        location: lines[1] || null,
+        asn: lines[2] || null,
+        org: lines[3] || null
+    };
+}
+
+export function parsePing0DetailHtml(body) {
+    const html = String(body || '');
+    if (!html || isChallengeHtml(html, 200)) {
+        return { challenge: true };
+    }
+    // Extract risk percentage (e.g. "风控值" / "风险值" -> "15%" or "极度纯净" / "纯净" / "一般" / "极差")
+    let riskPercent = null;
+    const pctMatch =
+        html.match(/(?:风控值|风险值|risk)[\s\S]{0,180}?(\d{1,3})\s*%/i) ||
+        html.match(/class=["'][^"']*value[^"']*["'][^>]*>\s*(\d{1,3})\s*%/i);
+    if (pctMatch) {
+        riskPercent = clampScore(pctMatch[1], null);
+    }
+    let ipType = null;
+    if (/家庭宽带|家宽|住宅\s*IP|Residential/i.test(html)) ipType = 'residential';
+    else if (/IDC|机房|数据中心|Hosting|Datacenter/i.test(html)) ipType = 'datacenter';
+    else if (/商业宽带|商业\s*IP|Business/i.test(html)) ipType = 'business';
+    else if (/移动|蜂窝|Mobile/i.test(html)) ipType = 'mobile';
+
+    let isNative = null;
+    if (/原生\s*IP|Native\s*IP/i.test(html)) isNative = true;
+    else if (/广播\s*IP|Broadcast\s*IP/i.test(html)) isNative = false;
+
+    const hasAnyMetric = riskPercent !== null || ipType !== null || isNative !== null;
+    if (!hasAnyMetric) return { challenge: false, parsed: false };
+    return {
+        challenge: false,
+        parsed: true,
+        riskPercent,
+        ipType,
+        isNative
+    };
+}
+
+export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchText, timeoutSec = 7 } = {}) {
+    const targetUrl = ip ? `https://ping0.cc/ip/${encodeURIComponent(ip)}` : 'https://ping0.cc/';
+    const geoRes = await fetchFn('https://ping0.cc/geo', { proxy, timeoutSec });
+    const geo = geoRes.ok ? parsePing0Geo(geoRes.body) : null;
+    const resolvedIp = ip || geo?.ip || null;
+
+    let detail = null;
+    let detailMs = 0;
+    if (resolvedIp) {
+        const detailRes = await fetchFn(`https://ping0.cc/ip/${encodeURIComponent(resolvedIp)}`, { proxy, timeoutSec });
+        detailMs = detailRes.ms ?? 0;
+        if (detailRes.ok) {
+            if (isChallengeHtml(detailRes.body, detailRes.status, detailRes.headers)) {
+                detail = { challenge: true };
+            } else {
+                detail = parsePing0DetailHtml(detailRes.body);
+            }
+        }
+    }
+
+    const totalMs = (geoRes.ms ?? 0) + detailMs;
+    if (detail && detail.parsed) {
+        const riskScore = detail.riskPercent;
+        const score = riskScore !== null ? clampScore(100 - riskScore, null) : (detail.ipType === 'residential' ? 82 : detail.ipType === 'datacenter' ? 45 : null);
+        const typeZh = detail.ipType === 'residential' ? '家庭宽带/住宅' : detail.ipType === 'datacenter' ? 'IDC机房' : detail.ipType === 'business' ? '商业宽带' : detail.ipType === 'mobile' ? '移动网络' : '属性未知';
+        const typeEn = detail.ipType === 'residential' ? 'Residential' : detail.ipType === 'datacenter' ? 'Datacenter' : detail.ipType === 'business' ? 'Business' : detail.ipType === 'mobile' ? 'Mobile' : 'Unknown';
+        const nativeZh = detail.isNative === true ? ' · 原生' : detail.isNative === false ? ' · 广播' : '';
+        const nativeEn = detail.isNative === true ? ' · Native' : detail.isNative === false ? ' · Broadcast' : '';
+        const riskZh = riskScore !== null ? `风控值 ${riskScore}%` : '无风控百分比';
+        const riskEn = riskScore !== null ? `Risk ${riskScore}%` : 'No risk %';
+        return {
+            id: 'ping0',
+            name: 'Ping0',
+            url: resolvedIp ? `https://ping0.cc/ip/${encodeURIComponent(resolvedIp)}` : targetUrl,
+            status: 'ok',
+            score,
+            riskScore,
+            summaryZh: `${riskZh} · ${typeZh}${nativeZh}`,
+            summaryEn: `${riskEn} · ${typeEn}${nativeEn}`,
+            ms: totalMs || null,
+            details: {
+                ...(geo || {}),
+                ipType: detail.ipType,
+                isNative: detail.isNative,
+                riskPercent: riskScore,
+                challenge: false
+            }
+        };
+    }
+
+    if (geo) {
+        // /geo succeeded cleanly; /ip/<ip> was gated by Turnstile (which we never bypass)
+        const asnPart = [geo.asn, geo.org].filter(Boolean).join(' ');
+        const gated = Boolean(detail?.challenge);
+        return {
+            id: 'ping0',
+            name: 'Ping0',
+            url: resolvedIp ? `https://ping0.cc/ip/${encodeURIComponent(resolvedIp)}` : targetUrl,
+            status: gated ? 'partial' : 'ok',
+            score: null,
+            riskScore: null,
+            summaryZh: `${geo.location || geo.ip}${asnPart ? ` · ${asnPart}` : ''}${gated ? '（详情页需浏览器人机验证）' : ''}`,
+            summaryEn: `${geo.location || geo.ip}${asnPart ? ` · ${asnPart}` : ''}${gated ? ' (detail page Turnstile-gated)' : ''}`,
+            ms: totalMs || null,
+            details: {
+                ...geo,
+                challenge: gated
+            }
+        };
+    }
+
+    return {
+        id: 'ping0',
+        name: 'Ping0',
+        url: targetUrl,
+        status: detail?.challenge ? 'challenge' : 'error',
+        score: null,
+        riskScore: null,
+        summaryZh: detail?.challenge ? '触发人机验证，请点链接在浏览器查看' : `检测失败 (${geoRes.error || `HTTP ${geoRes.status}`})`,
+        summaryEn: detail?.challenge ? 'Turnstile challenge; open Ping0 in browser' : `Failed (${geoRes.error || `HTTP ${geoRes.status}`})`,
+        ms: totalMs || null,
+        details: { challenge: Boolean(detail?.challenge), error: geoRes.error || `HTTP ${geoRes.status}` }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Scamalytics parser & probe (https://scamalytics.com/ip/<ip>)
+// ---------------------------------------------------------------------------
+
+export function parseScamalyticsHtml(body, ip, ms = null) {
+    const html = String(body || '');
+    if (!html) return null;
+
+    let fraudScore = null;
+    let risk = null;
+    let isBlacklistedExternal = null;
+
+    // 1. Parse JSON preview inside <pre>...</pre>
+    const preMatch = html.match(/<pre[^>]*>([\s\S]*?)<\/pre>/i);
+    if (preMatch) {
+        const pre = preMatch[1];
+        const scoreM = pre.match(/"score"\s*:\s*"?(\d{1,3})"?/i);
+        if (scoreM) fraudScore = clampScore(scoreM[1], null);
+        const riskM = pre.match(/"risk"\s*:\s*"([^"]+)"/i);
+        if (riskM) risk = riskM[1].trim().toLowerCase();
+        const blM = pre.match(/"is_blacklisted_external"\s*:\s*(true|false)/i);
+        if (blM) isBlacklistedExternal = blM[1].toLowerCase() === 'true';
+    }
+    // 2. Fallback to <div class="score">Fraud Score: N</div>
+    if (fraudScore === null) {
+        const divM = html.match(/Fraud\s+Score\s*:\s*(\d{1,3})/i);
+        if (divM) fraudScore = clampScore(divM[1], null);
+    }
+    if (fraudScore === null) return null;
+
+    const readFlag = (label) => {
+        const re = new RegExp(`<th>\\s*${label}\\s*<\\/th>[\\s\\S]{0,120}?<div[^>]*class=["'][^"']*\\brisk\\b[^"']*["'][^>]*>([^<]*)<\\/div>`, 'i');
+        const m = html.match(re);
+        if (!m) return null;
+        const v = m[1].trim().toLowerCase();
+        if (v === 'yes') return true;
+        if (v === 'no') return false;
+        return null;
+    };
+
+    const flags = {
+        vpn: readFlag('Anonymizing VPN'),
+        tor: readFlag('Tor Exit Node'),
+        server: readFlag('Server'),
+        publicProxy: readFlag('Public Proxy'),
+        webProxy: readFlag('Web Proxy'),
+        searchRobot: readFlag('Search Engine Robot')
+    };
+
+    if (!risk) {
+        risk = fraudScore >= 75 ? 'very high' : fraudScore >= 50 ? 'high' : fraudScore >= 25 ? 'medium' : 'low';
+    }
+    const riskZhMap = { low: '低风险', medium: '中风险', high: '高风险', 'very high': '极高风险' };
+    const riskZh = riskZhMap[risk] || risk;
+    const hitTagsZh = [];
+    const hitTagsEn = [];
+    if (flags.tor) { hitTagsZh.push('Tor'); hitTagsEn.push('Tor'); }
+    if (flags.publicProxy || flags.webProxy) { hitTagsZh.push('公共代理'); hitTagsEn.push('Proxy'); }
+    if (flags.vpn) { hitTagsZh.push('VPN'); hitTagsEn.push('VPN'); }
+    if (flags.server) { hitTagsZh.push('机房服务器'); hitTagsEn.push('Server'); }
+    if (isBlacklistedExternal) { hitTagsZh.push('外部黑名单'); hitTagsEn.push('Blacklisted'); }
+
+    const purityScore = clampScore(100 - fraudScore, 0);
+    return {
+        id: 'scamalytics',
+        name: 'Scamalytics',
+        url: `https://scamalytics.com/ip/${encodeURIComponent(ip)}`,
+        status: 'ok',
+        score: purityScore,
+        riskScore: fraudScore,
+        summaryZh: `欺诈分 ${fraudScore}/100 (${riskZh})${hitTagsZh.length ? ` · ${hitTagsZh.join('/')}` : ''}`,
+        summaryEn: `Fraud ${fraudScore}/100 (${risk})${hitTagsEn.length ? ` · ${hitTagsEn.join('/')}` : ''}`,
+        ms,
+        details: {
+            ip,
+            fraudScore,
+            risk,
+            isBlacklistedExternal,
+            flags
+        }
+    };
+}
+
+export async function probeScamalytics({ ip, proxy = null, fetchFn = curlFetchText, timeoutSec = 8 } = {}) {
+    if (!ip || !net.isIP(ip)) {
+        return {
+            id: 'scamalytics',
+            name: 'Scamalytics',
+            url: 'https://scamalytics.com/',
+            status: 'error',
+            score: null,
+            riskScore: null,
+            summaryZh: '缺少有效出口 IP',
+            summaryEn: 'Missing valid exit IP',
+            ms: null,
+            details: { error: 'missing_ip' }
+        };
+    }
+    const url = `https://scamalytics.com/ip/${encodeURIComponent(ip)}`;
+    // Query via proxy first; if proxy fails or is blocked, fallback to direct public query for this IP
+    let res = await fetchFn(url, { proxy, timeoutSec });
+    if ((!res.ok || isChallengeHtml(res.body, res.status, res.headers)) && proxy) {
+        const directRes = await fetchFn(url, { proxy: null, timeoutSec });
+        if (directRes.ok && !isChallengeHtml(directRes.body, directRes.status, directRes.headers)) {
+            res = directRes;
+        }
+    }
+    if (!res.ok) {
+        return {
+            id: 'scamalytics',
+            name: 'Scamalytics',
+            url,
+            status: 'error',
+            score: null,
+            riskScore: null,
+            summaryZh: `查询失败 (${res.error || `HTTP ${res.status}`})`,
+            summaryEn: `Query failed (${res.error || `HTTP ${res.status}`})`,
+            ms: res.ms ?? null,
+            details: { error: res.error || `HTTP ${res.status}` }
+        };
+    }
+    if (isChallengeHtml(res.body, res.status, res.headers)) {
+        return {
+            id: 'scamalytics',
+            name: 'Scamalytics',
+            url,
+            status: 'challenge',
+            score: null,
+            riskScore: null,
+            summaryZh: '触发人机验证，请点链接查看',
+            summaryEn: 'Challenge gated; open Scamalytics in browser',
+            ms: res.ms ?? null,
+            details: { challenge: true }
+        };
+    }
+    const parsed = parseScamalyticsHtml(res.body, ip, res.ms ?? null);
+    if (!parsed) {
+        return {
+            id: 'scamalytics',
+            name: 'Scamalytics',
+            url,
+            status: 'error',
+            score: null,
+            riskScore: null,
+            summaryZh: `未解析到欺诈分 (HTTP ${res.status})`,
+            summaryEn: `Could not parse score (HTTP ${res.status})`,
+            ms: res.ms ?? null,
+            details: { status: res.status }
+        };
+    }
+    return parsed;
+}
+
+// ---------------------------------------------------------------------------
+// 4. Spamhaus DNSBL parser & probe (zen.spamhaus.org via Quad9 DNS / DoH)
+// ---------------------------------------------------------------------------
+
+export function decodeSpamhausRecords(records, ip, ms = null) {
+    const url = `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(ip)}`;
+    const list = Array.isArray(records) ? records.map((r) => String(r).trim()).filter(Boolean) : [];
+    const errorCodes = list.filter((r) => r.startsWith('127.255.255.'));
+    if (errorCodes.length > 0 && list.length === errorCodes.length) {
+        return {
+            id: 'spamhaus',
+            name: 'Spamhaus',
+            url,
+            status: 'error',
+            score: null,
+            riskScore: null,
+            summaryZh: `DNSBL 查询受限 (${errorCodes.join(', ')})`,
+            summaryEn: `DNSBL query restricted (${errorCodes.join(', ')})`,
+            ms,
+            details: { ip, codes: list, restricted: true }
+        };
+    }
+
+    const hits = [];
+    let hasPbl = false;
+    let hasSevere = false;
+    let hasSpam = false;
+
+    for (const code of list) {
+        if (code === '127.0.0.2') { hits.push('SBL'); hasSpam = true; }
+        else if (code === '127.0.0.3') { hits.push('SBL-CSS'); hasSpam = true; }
+        else if (code === '127.0.0.4' || code === '127.0.0.5' || code === '127.0.0.6' || code === '127.0.0.7') {
+            if (!hits.includes('XBL')) hits.push('XBL');
+            hasSevere = true;
+        } else if (code === '127.0.0.9') {
+            hits.push('DROP');
+            hasSevere = true;
+        } else if (code === '127.0.0.10' || code === '127.0.0.11') {
+            hasPbl = true;
+        }
+    }
+
+    const listed = hits.length > 0;
+    const score = hasSevere ? 0 : hasSpam ? 15 : 100;
+    const riskScore = 100 - score;
+
+    let summaryZh;
+    let summaryEn;
+    if (listed) {
+        summaryZh = `命中黑名单: ${hits.join(' / ')}${hasPbl ? ' (+PBL)' : ''}`;
+        summaryEn = `Blacklisted: ${hits.join(' / ')}${hasPbl ? ' (+PBL)' : ''}`;
+    } else if (hasPbl) {
+        summaryZh = '未命中滥用黑名单（仅 PBL 住宅宽带策略段，属正常家宽特征）';
+        summaryEn = 'Clean (PBL residential ISP range only, normal)';
+    } else {
+        summaryZh = '干净 · 未列入 Spamhaus ZEN 黑名单';
+        summaryEn = 'Clean · Not listed on Spamhaus ZEN';
+    }
+
+    return {
+        id: 'spamhaus',
+        name: 'Spamhaus',
+        url,
+        status: 'ok',
+        score,
+        riskScore,
+        summaryZh,
+        summaryEn,
+        ms,
+        details: {
+            ip,
+            listed,
+            hits,
+            pblOnly: !listed && hasPbl,
+            hasPbl,
+            rawCodes: list
+        }
+    };
+}
+
+export async function querySpamhausZen(ip, { resolve4Fn = null, fetchFn = curlFetchText, timeoutMs = 5000 } = {}) {
+    const started = Date.now();
+    if (!ip || net.isIPv4(ip) !== true) {
+        return {
+            id: 'spamhaus',
+            name: 'Spamhaus',
+            url: ip ? `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(ip)}` : 'https://check.spamhaus.org/',
+            status: 'partial',
+            score: null,
+            riskScore: null,
+            summaryZh: ip ? '仅支持 IPv4 DNSBL 实时查询，请点链接查 IPv6' : '缺少有效 IPv4',
+            summaryEn: ip ? 'IPv4 DNSBL only; open link for IPv6' : 'Missing valid IPv4',
+            ms: null,
+            details: { ip: ip || null, ipv6Unsupported: Boolean(ip) }
+        };
+    }
+    const reversed = ip.split('.').reverse().join('.');
+    const queryHost = `${reversed}.zen.spamhaus.org`;
+
+    if (resolve4Fn) {
+        try {
+            const addrs = await resolve4Fn(queryHost);
+            return decodeSpamhausRecords(addrs, ip, Date.now() - started);
+        } catch (err) {
+            if (err && (err.code === 'ENOTFOUND' || err.code === 'ENODATA' || err.code === 'NXDOMAIN')) {
+                return decodeSpamhausRecords([], ip, Date.now() - started);
+            }
+            return {
+                id: 'spamhaus',
+                name: 'Spamhaus',
+                url: `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(ip)}`,
+                status: 'error',
+                score: null,
+                riskScore: null,
+                summaryZh: `DNS 查询失败 (${err?.code || err?.message || 'error'})`,
+                summaryEn: `DNS lookup failed (${err?.code || err?.message || 'error'})`,
+                ms: Date.now() - started,
+                details: { error: err?.code || err?.message || 'error' }
+            };
+        }
+    }
+
+    // Use Quad9 (9.9.9.9 / 149.112.112.112) which forwards Spamhaus ZEN cleanly
+    const resolver = new dns.promises.Resolver({ timeout: timeoutMs, tries: 1 });
+    resolver.setServers(['9.9.9.9', '149.112.112.112']);
+    try {
+        const addrs = await resolver.resolve4(queryHost);
+        const decoded = decodeSpamhausRecords(addrs, ip, Date.now() - started);
+        if (decoded.status === 'ok') return decoded;
+    } catch (err) {
+        if (err && (err.code === 'ENOTFOUND' || err.code === 'ENODATA')) {
+            return decodeSpamhausRecords([], ip, Date.now() - started);
+        }
+        // Fallback to Quad9 DoH JSON endpoint when UDP/53 is firewalled
+        const dohUrl = `https://dns.quad9.net:5053/dns-query?name=${encodeURIComponent(queryHost)}&type=A`;
+        const dohRes = await fetchFn(dohUrl, { proxy: null, timeoutSec: 5 });
+        if (dohRes.ok && dohRes.body.trim().startsWith('{')) {
+            try {
+                const j = JSON.parse(dohRes.body);
+                if (j.Status === 3) {
+                    return decodeSpamhausRecords([], ip, Date.now() - started);
+                }
+                const answers = Array.isArray(j.Answer) ? j.Answer.map((a) => a.data).filter(Boolean) : [];
+                return decodeSpamhausRecords(answers, ip, Date.now() - started);
+            } catch {
+                // fall through
+            }
+        }
+        return {
+            id: 'spamhaus',
+            name: 'Spamhaus',
+            url: `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(ip)}`,
+            status: 'error',
+            score: null,
+            riskScore: null,
+            summaryZh: `DNS 查询失败 (${err?.code || err?.message || 'timeout'})`,
+            summaryEn: `DNS lookup failed (${err?.code || err?.message || 'timeout'})`,
+            ms: Date.now() - started,
+            details: { error: err?.code || err?.message || 'timeout' }
+        };
+    }
+    return decodeSpamhausRecords([], ip, Date.now() - started);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Whoer probe (https://whoer.net + DNS/Proxy-header/Timezone leak audit)
+// ---------------------------------------------------------------------------
+
+export async function probeWhoer({
+    ip = null,
+    proxy = null,
+    exitTimezone = null,
+    expectedTimezone = null,
+    dohEnabled = null,
+    fetchFn = curlFetchText,
+    timeoutSec = 6
+} = {}) {
+    const started = Date.now();
+    const issuesZh = [];
+    const issuesEn = [];
+    let score = 100;
+
+    // 1. Optional upstream Whoer resolve probe (never bypass Cloudflare challenge)
+    let upstreamStatus = 'untested';
+    let upstreamIp = null;
+    const whoerRes = await fetchFn('https://whoer.net/resolve', { proxy, timeoutSec });
+    if (whoerRes.ok && !isChallengeHtml(whoerRes.body, whoerRes.status, whoerRes.headers)) {
+        const trimmed = whoerRes.body.trim();
+        if (net.isIP(trimmed)) {
+            upstreamStatus = 'ok';
+            upstreamIp = trimmed;
+            if (ip && upstreamIp !== ip) {
+                score -= 25;
+                issuesZh.push(`Whoer 出口与主出口不一致 (${upstreamIp})`);
+                issuesEn.push(`Whoer exit differs (${upstreamIp})`);
+            }
+        } else if (trimmed.startsWith('{')) {
+            try {
+                const j = JSON.parse(trimmed);
+                upstreamStatus = 'ok';
+                upstreamIp = j.ip || j.query || null;
+            } catch {
+                upstreamStatus = 'partial';
+            }
+        }
+    } else if (isChallengeHtml(whoerRes.body, whoerRes.status, whoerRes.headers)) {
+        upstreamStatus = 'challenge';
+    } else {
+        upstreamStatus = 'error';
+    }
+
+    // 2. Timezone consistency (classic Whoer -10% to -30% deduction)
+    const normTz = (v) => String(v || '').trim();
+    const tzMismatch = Boolean(normTz(exitTimezone) && normTz(expectedTimezone) && normTz(exitTimezone) !== normTz(expectedTimezone));
+    if (tzMismatch) {
+        score -= 25;
+        issuesZh.push(`时区偏差 (${expectedTimezone} ≠ ${exitTimezone})`);
+        issuesEn.push(`TZ mismatch (${expectedTimezone} != ${exitTimezone})`);
+    }
+
+    // 3. DNS / SOCKS5h remote DNS protection
+    const proxyKind = String(proxy?.kind || '').toLowerCase();
+    const remoteDnsProtected = Boolean(dohEnabled === true || proxyKind === 'socks5' || proxyKind === 'socks5h' || proxyKind === 'http' || proxyKind === 'https');
+    if (proxy && !remoteDnsProtected) {
+        score -= 15;
+        issuesZh.push('未确认远端加密 DNS 保护');
+        issuesEn.push('Remote DNS protection unconfirmed');
+    }
+
+    // 4. Local/private exit IP check
+    if (ip && (/^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip))) {
+        score -= 60;
+        issuesZh.push('检测到内网/回环出口 IP');
+        issuesEn.push('Private/loopback exit IP');
+    }
+
+    score = clampScore(score, 0);
+    const ms = Date.now() - started;
+    const summaryZh = issuesZh.length > 0
+        ? `伪装度 ${score}% · ${issuesZh.join('；')}`
+        : `伪装基线 ${score}% · 无时区/DNS 泄露${upstreamStatus === 'challenge' ? '（Whoer 网页需浏览器内访问，启动页同步检测 WebRTC）' : ''}`;
+    const summaryEn = issuesEn.length > 0
+        ? `Anonymity ${score}% · ${issuesEn.join('; ')}`
+        : `Baseline ${score}% · No TZ/DNS leak${upstreamStatus === 'challenge' ? ' (Whoer web gated; live WebRTC checked in browser)' : ''}`;
+
+    return {
+        id: 'whoer',
+        name: 'Whoer',
+        url: 'https://whoer.net/',
+        status: upstreamStatus === 'ok' ? 'ok' : 'partial',
+        score,
+        riskScore: 100 - score,
+        summaryZh,
+        summaryEn,
+        ms,
+        details: {
+            upstreamStatus,
+            upstreamIp,
+            exitTimezone: exitTimezone || null,
+            expectedTimezone: expectedTimezone || null,
+            tzMismatch,
+            remoteDnsProtected,
+            browserWebRtcPending: true,
+            issuesZh,
+            issuesEn
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// 6. ip.skk.moe split-routing & egress connectivity matrix
+// ---------------------------------------------------------------------------
+
+export function parseCloudflareTrace(body) {
+    const out = {};
+    for (const line of String(body || '').split(/\r?\n/)) {
+        const idx = line.indexOf('=');
+        if (idx <= 0) continue;
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k) out[k] = v;
+    }
+    return out.ip ? out : null;
+}
+
+export async function probeSkkConnectivity({ ip = null, proxy = null, fetchFn = curlFetchText, timeoutSec = 7 } = {}) {
+    const started = Date.now();
+    const [skkRes, googleRes, altRes] = await Promise.all([
+        fetchFn('https://ip.skk.moe/cdn-cgi/trace', { proxy, timeoutSec }),
+        fetchFn('https://www.google.com/generate_204', { proxy, timeoutSec }),
+        fetchFn('https://api-ipv4.ip.sb/ip', { proxy, timeoutSec })
+    ]);
+
+    const trace = skkRes.ok ? parseCloudflareTrace(skkRes.body) : null;
+    const skkIp = trace?.ip || null;
+    const colo = trace?.colo || null;
+    const loc = trace?.loc || null;
+    const warp = trace?.warp || null;
+    const googleReachable = Boolean(googleRes.ok && (googleRes.status === 204 || googleRes.status === 200));
+    const googleMs = googleRes.ms ?? null;
+    const altCandidate = altRes.ok ? String(altRes.body || '').trim().split(/\s+/)[0] : '';
+    const altIp = net.isIP(altCandidate) ? altCandidate : null;
+
+    const observedIps = [...new Set([ip, skkIp, altIp].filter((v) => v && net.isIP(v)))];
+    const splitRoutingMismatch = observedIps.length > 1;
+
+    let score = 100;
+    const partsZh = [];
+    const partsEn = [];
+
+    if (skkIp) {
+        partsZh.push(`CF节点 ${colo || '?'}${loc ? `(${loc})` : ''}`);
+        partsEn.push(`CF ${colo || '?'}${loc ? `(${loc})` : ''}`);
+    } else {
+        score -= 25;
+        partsZh.push('skk.moe 出口不可达');
+        partsEn.push('skk.moe unreachable');
+    }
+
+    if (googleReachable) {
+        partsZh.push(`Google 连通 ${googleMs ?? '?'}ms`);
+        partsEn.push(`Google OK ${googleMs ?? '?'}ms`);
+        if (googleMs !== null && googleMs > 2500) score -= 15;
+        else if (googleMs !== null && googleMs > 1200) score -= 5;
+    } else {
+        score -= 40;
+        partsZh.push('Google 不可达');
+        partsEn.push('Google blocked/unreachable');
+    }
+
+    if (splitRoutingMismatch) {
+        score -= 30;
+        partsZh.push(`分流出口不一致 (${observedIps.join(' ≠ ')})`);
+        partsEn.push(`Split-routing mismatch (${observedIps.join(' != ')})`);
+    } else if (observedIps.length === 1) {
+        partsZh.push('分流出口一致');
+        partsEn.push('Exit consistent');
+    }
+
+    if (warp && warp !== 'off') {
+        score -= 10;
+        partsZh.push(`WARP=${warp}`);
+        partsEn.push(`WARP=${warp}`);
+    }
+
+    score = clampScore(score, 0);
+    const anyOk = Boolean(skkIp || googleReachable || altIp);
+    return {
+        id: 'skk',
+        name: 'ip.skk.moe',
+        url: 'https://ip.skk.moe/',
+        status: anyOk ? 'ok' : 'error',
+        score: anyOk ? score : 0,
+        riskScore: anyOk ? 100 - score : 100,
+        summaryZh: partsZh.join(' · '),
+        summaryEn: partsEn.join(' · '),
+        ms: Date.now() - started,
+        details: {
+            skkIp,
+            altIp,
+            observedIps,
+            colo,
+            loc,
+            warp,
+            tls: trace?.tls || null,
+            http: trace?.http || null,
+            googleReachable,
+            googleStatus: googleRes.status ?? 0,
+            googleMs,
+            skkMs: skkRes.ms ?? null,
+            splitRoutingMismatch
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Composite Scoring & Adoption Recommendation Engine
+// ---------------------------------------------------------------------------
+
+export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
+    const ippure = providers.ippure || null;
+    const ping0 = providers.ping0 || null;
+    const scamalytics = providers.scamalytics || null;
+    const spamhaus = providers.spamhaus || null;
+    const whoer = providers.whoer || null;
+    const skk = providers.skk || null;
+
+    // Weighted purity score (higher = cleaner/safer)
+    const weights = [
+        { p: ippure, w: 0.28 },
+        { p: scamalytics, w: 0.26 },
+        { p: spamhaus, w: 0.18 },
+        { p: skk, w: 0.12 },
+        { p: whoer, w: 0.10 },
+        { p: ping0, w: 0.06 }
+    ];
+
+    let weightedSum = 0;
+    let totalWeight = 0;
+    let sourcesAvailable = 0;
+    const allList = [ippure, ping0, scamalytics, spamhaus, whoer, skk].filter(Boolean);
+    for (const p of allList) {
+        if (p.status === 'ok' || p.status === 'partial') sourcesAvailable++;
+    }
+    for (const { p, w } of weights) {
+        if (p && typeof p.score === 'number' && Number.isFinite(p.score)) {
+            weightedSum += p.score * w;
+            totalWeight += w;
+        }
+    }
+
+    let overallScore = totalWeight > 0 ? clampScore(weightedSum / totalWeight, 50) : null;
+
+    // Extract consolidated boolean flags
+    const isResidential = ippure?.details?.isResidential ?? (ping0?.details?.ipType === 'residential' ? true : ping0?.details?.ipType === 'datacenter' ? false : null);
+    const isNative = ippure?.details?.isNative ?? ping0?.details?.isNative ?? null;
+    const isDatacenter = Boolean(
+        ippure?.details?.isResidential === false ||
+        ping0?.details?.ipType === 'datacenter' ||
+        scamalytics?.details?.flags?.server === true
+    );
+    const isProxyOrVpn = Boolean(
+        scamalytics?.details?.flags?.vpn === true ||
+        scamalytics?.details?.flags?.tor === true ||
+        scamalytics?.details?.flags?.publicProxy === true ||
+        scamalytics?.details?.flags?.webProxy === true
+    );
+    const isBlacklisted = Boolean(
+        spamhaus?.details?.listed === true ||
+        scamalytics?.details?.isBlacklistedExternal === true
+    );
+    const splitRoutingMismatch = Boolean(skk?.details?.splitRoutingMismatch);
+    const googleReachable = skk?.details?.googleReachable ?? null;
+    const tzMismatch = Boolean(whoer?.details?.tzMismatch);
+
+    // Subtle bonus/penalty adjustments on overallScore for clear residential/native vs datacenter/broadcast
+    if (overallScore !== null) {
+        if (isBlacklisted) overallScore = Math.min(overallScore, 20);
+        if (scamalytics?.details?.flags?.tor || scamalytics?.details?.flags?.publicProxy) overallScore = Math.min(overallScore, 15);
+        if (googleReachable === false) overallScore = Math.min(overallScore, 35);
+        if (isResidential === true && isNative === true && !isBlacklisted && !isProxyOrVpn) {
+            overallScore = clampScore(overallScore + 4, overallScore);
+        } else if (isDatacenter && isNative === false) {
+            overallScore = clampScore(overallScore - 6, overallScore);
+        }
+    }
+
+    const rejectReasonsZh = [];
+    const rejectReasonsEn = [];
+    const cautionReasonsZh = [];
+    const cautionReasonsEn = [];
+    const goodReasonsZh = [];
+    const goodReasonsEn = [];
+
+    if (spamhaus?.details?.listed) {
+        rejectReasonsZh.push(`命中 Spamhaus 黑名单 (${(spamhaus.details.hits || []).join('/')})`);
+        rejectReasonsEn.push(`Listed on Spamhaus (${(spamhaus.details.hits || []).join('/')})`);
+    }
+    if (scamalytics?.details?.isBlacklistedExternal) {
+        rejectReasonsZh.push('Scamalytics 标记外部黑名单');
+        rejectReasonsEn.push('Scamalytics external blacklist');
+    }
+    if (scamalytics?.details?.flags?.tor) {
+        rejectReasonsZh.push('检测到 Tor 出口节点');
+        rejectReasonsEn.push('Tor exit node detected');
+    }
+    if (scamalytics?.details?.flags?.publicProxy || scamalytics?.details?.flags?.webProxy) {
+        rejectReasonsZh.push('检测到公共/开放代理');
+        rejectReasonsEn.push('Public/open proxy detected');
+    }
+    if (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 75) {
+        rejectReasonsZh.push(`Scamalytics 欺诈分过高 (${scamalytics.riskScore})`);
+        rejectReasonsEn.push(`Scamalytics fraud score too high (${scamalytics.riskScore})`);
+    } else if (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 40) {
+        cautionReasonsZh.push(`Scamalytics 欺诈分偏高 (${scamalytics.riskScore})`);
+        cautionReasonsEn.push(`Elevated Scamalytics fraud score (${scamalytics.riskScore})`);
+    }
+    if (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 75) {
+        rejectReasonsZh.push(`IPPure 风险值过高 (${ippure.riskScore})`);
+        rejectReasonsEn.push(`IPPure fraud score too high (${ippure.riskScore})`);
+    } else if (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 45) {
+        cautionReasonsZh.push(`IPPure 风险值中等 (${ippure.riskScore})`);
+        cautionReasonsEn.push(`Moderate IPPure risk (${ippure.riskScore})`);
+    }
+    if (googleReachable === false) {
+        rejectReasonsZh.push('Google 连通性失败');
+        rejectReasonsEn.push('Google unreachable through proxy');
+    }
+    if (splitRoutingMismatch) {
+        cautionReasonsZh.push('分流出口 IP 不一致');
+        cautionReasonsEn.push('Split-routing exit IP mismatch');
+    }
+    if (scamalytics?.details?.flags?.vpn) {
+        cautionReasonsZh.push('识别为商业 VPN');
+        cautionReasonsEn.push('Flagged as VPN');
+    }
+    if (isDatacenter) {
+        cautionReasonsZh.push('机房/非住宅 IP');
+        cautionReasonsEn.push('Datacenter/non-residential IP');
+    }
+    if (isNative === false) {
+        cautionReasonsZh.push('广播 IP（非原生）');
+        cautionReasonsEn.push('Broadcast IP (non-native)');
+    }
+    if (tzMismatch) {
+        cautionReasonsZh.push('环境时区与出口 IP 不一致');
+        cautionReasonsEn.push('Profile timezone differs from exit IP');
+    }
+
+    if (isResidential === true) { goodReasonsZh.push('住宅 IP'); goodReasonsEn.push('Residential IP'); }
+    if (isNative === true) { goodReasonsZh.push('原生 IP'); goodReasonsEn.push('Native IP'); }
+    if (spamhaus?.status === 'ok' && !spamhaus?.details?.listed) { goodReasonsZh.push('Spamhaus 干净'); goodReasonsEn.push('Spamhaus clean'); }
+    if (googleReachable === true) { goodReasonsZh.push('Google 连通正常'); goodReasonsEn.push('Google reachable'); }
+
+    let recommendation = 'caution';
+    if (overallScore === null) {
+        recommendation = 'caution';
+    } else if (rejectReasonsZh.length > 0 || overallScore < 45) {
+        recommendation = 'reject';
+    } else if (overallScore >= 75 && cautionReasonsZh.length === 0) {
+        recommendation = 'adopt';
+    } else if (overallScore >= 78 && !isProxyOrVpn && !splitRoutingMismatch && !tzMismatch && !isDatacenter) {
+        recommendation = 'adopt';
+    } else {
+        recommendation = 'caution';
+    }
+
+    const grade = overallScore === null
+        ? '?'
+        : overallScore >= 85 ? 'A' : overallScore >= 70 ? 'B' : overallScore >= 45 ? 'C' : 'D';
+
+    const labelMap = {
+        adopt: { zh: '建议采用', en: 'Adopt IP' },
+        caution: { zh: '谨慎使用', en: 'Use Caution' },
+        reject: { zh: '不建议采用', en: 'Do Not Adopt' }
+    };
+
+    const verdictReasonZh = recommendation === 'reject'
+        ? (rejectReasonsZh.length ? rejectReasonsZh.join('；') : `综合评分过低 (${overallScore}/100)`) + '，建议更换代理 IP'
+        : recommendation === 'caution'
+            ? (cautionReasonsZh.length ? cautionReasonsZh.join('；') : (overallScore === null ? '部分检测源未返回评分' : `综合评分 ${overallScore}/100`))
+            : (goodReasonsZh.length ? `${goodReasonsZh.join(' · ')}，纯净度良好，适合采用` : '多源检测风险低，建议采用');
+
+    const verdictReasonEn = recommendation === 'reject'
+        ? (rejectReasonsEn.length ? rejectReasonsEn.join('; ') : `Low overall score (${overallScore}/100)`) + ' — rotate or replace IP'
+        : recommendation === 'caution'
+            ? (cautionReasonsEn.length ? cautionReasonsEn.join('; ') : (overallScore === null ? 'Partial provider coverage' : `Score ${overallScore}/100`))
+            : (goodReasonsEn.length ? `${goodReasonsEn.join(' · ')} — clean & ready to adopt` : 'Low risk across providers — safe to adopt');
+
+    return {
+        ip: ip || ippure?.details?.ip || ping0?.details?.ip || skk?.details?.skkIp || null,
+        overallScore,
+        riskScore: overallScore !== null ? 100 - overallScore : null,
+        grade,
+        recommendation,
+        verdictLabelZh: labelMap[recommendation].zh,
+        verdictLabelEn: labelMap[recommendation].en,
+        verdictReasonZh,
+        verdictReasonEn,
+        reasonsZh: recommendation === 'reject' ? rejectReasonsZh : recommendation === 'caution' ? cautionReasonsZh : goodReasonsZh,
+        reasonsEn: recommendation === 'reject' ? rejectReasonsEn : recommendation === 'caution' ? cautionReasonsEn : goodReasonsEn,
+        sourcesAvailable,
+        sourcesTotal: 6,
+        checkedAt: new Date().toISOString(),
+        flags: {
+            isResidential,
+            isNative,
+            isDatacenter,
+            isProxyOrVpn,
+            isBlacklisted,
+            splitRoutingMismatch,
+            googleReachable,
+            tzMismatch
+        },
+        providers: {
+            ippure,
+            ping0,
+            scamalytics,
+            spamhaus,
+            whoer,
+            skk
+        }
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Orchestrator with TTL Cache & Parallel Bounded Execution
+// ---------------------------------------------------------------------------
+
+function buildCacheKey(ip, proxy) {
+    const proxyKey = proxy?.host ? `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}:${proxy.username || ''}` : 'direct';
+    return `${ip || 'unknown'}|${proxyKey}`;
+}
+
+export function clearIpReputationCache() {
+    reputationCache.clear();
+}
+
+export async function checkIpReputation({
+    ip = null,
+    proxy = null,
+    exitTimezone = null,
+    expectedTimezone = null,
+    dohEnabled = null,
+    force = false,
+    cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+    timeoutSec = 7,
+    fetchFn = curlFetchText,
+    resolve4Fn = null
+} = {}) {
+    const cleanIp = ip && net.isIP(String(ip).trim()) ? String(ip).trim() : null;
+    const cacheKey = cleanIp ? buildCacheKey(cleanIp, proxy) : null;
+    if (!force && cacheKey) {
+        const hit = reputationCache.get(cacheKey);
+        if (hit && Date.now() - hit.ts < cacheTtlMs) {
+            return hit.report;
+        }
+    }
+
+    // If exit IP was not known yet, fetch IPPure first to discover exit IP; otherwise run all 6 in parallel
+    let resolvedIp = cleanIp;
+    let ippurePromise;
+    if (!resolvedIp) {
+        const firstIppure = await probeIpPure({ proxy, fetchFn, timeoutSec });
+        if (firstIppure?.details?.ip && net.isIP(firstIppure.details.ip)) {
+            resolvedIp = firstIppure.details.ip;
+        }
+        ippurePromise = Promise.resolve(firstIppure);
+    } else {
+        ippurePromise = probeIpPure({ proxy, fetchFn, timeoutSec });
+    }
+
+    const [ippure, ping0, scamalytics, spamhaus, whoer, skk] = await Promise.all([
+        ippurePromise,
+        probePing0({ ip: resolvedIp, proxy, fetchFn, timeoutSec }),
+        probeScamalytics({ ip: resolvedIp, proxy, fetchFn, timeoutSec }),
+        querySpamhausZen(resolvedIp, { resolve4Fn, fetchFn, timeoutMs: Math.min(5500, timeoutSec * 1000) }),
+        probeWhoer({
+            ip: resolvedIp,
+            proxy,
+            exitTimezone,
+            expectedTimezone,
+            dohEnabled,
+            fetchFn,
+            timeoutSec: Math.min(6, timeoutSec)
+        }),
+        probeSkkConnectivity({ ip: resolvedIp, proxy, fetchFn, timeoutSec })
+    ]);
+
+    const finalIp = resolvedIp || ippure?.details?.ip || ping0?.details?.ip || skk?.details?.skkIp || null;
+    const report = evaluateIpAdoption({
+        ip: finalIp,
+        providers: { ippure, ping0, scamalytics, spamhaus, whoer, skk }
+    });
+
+    if (finalIp) {
+        reputationCache.set(buildCacheKey(finalIp, proxy), { ts: Date.now(), report });
+        if (reputationCache.size > 500) {
+            const oldestKey = reputationCache.keys().next().value;
+            if (oldestKey) reputationCache.delete(oldestKey);
+        }
+    }
+    return report;
+}

@@ -790,6 +790,7 @@ import {
     writeProfileStartPage
 } from './browser-branding.mjs';
 import { createLocalCloudSyncManager } from './local-cloud-sync.mjs';
+import { checkIpReputation, evaluateIpAdoption } from './ip-reputation.mjs';
 
 const execFileAsync = promisify(execFile);
 const activeLocalProcesses = new Map();
@@ -2183,6 +2184,62 @@ async function lookupIpInLocalMmdb(ip) {
     } catch {
         return null;
     }
+}
+
+async function ensureProxyIpReputationBeforeLaunch(
+    proxy,
+    stateToPersist = null,
+    {
+        expectedTimezone = null,
+        dohEnabled = null,
+        force = false,
+        cacheTtlMs = 15 * 60 * 1000,
+        timeoutSec = 5,
+        reputationFn = checkIpReputation
+    } = {}
+) {
+    if (!proxy || !proxy.host || !proxy.port || proxy.kind === 'wireguard') {
+        return null;
+    }
+    if (process.env.CAMOUFOX_DISABLE_AUTO_IP_CHECK === '1') {
+        return proxy.last_reputation || null;
+    }
+    const exitIp = String(proxy.last_ip || '').trim();
+    const cached = proxy.last_reputation;
+    if (
+        !force &&
+        cached &&
+        typeof cached === 'object' &&
+        (!exitIp || cached.ip === exitIp) &&
+        cached.checkedAt &&
+        Date.now() - Date.parse(cached.checkedAt) < cacheTtlMs
+    ) {
+        return cached;
+    }
+    const hardTimeoutMs = Math.max(2500, Math.min(9000, Math.round((Number(timeoutSec) || 5) * 1000) + 1500));
+    try {
+        const report = await Promise.race([
+            reputationFn({
+                ip: exitIp || null,
+                proxy,
+                exitTimezone: proxy.last_timezone || null,
+                expectedTimezone: expectedTimezone || null,
+                dohEnabled,
+                force,
+                cacheTtlMs,
+                timeoutSec
+            }),
+            new Promise((resolve) => setTimeout(() => resolve(null), hardTimeoutMs))
+        ]);
+        if (report && typeof report === 'object') {
+            proxy.last_reputation = report;
+            if (stateToPersist) saveState(stateToPersist);
+            return report;
+        }
+    } catch {
+        // Non-fatal: never block profile launch if an external reputation service fails
+    }
+    return proxy.last_reputation || null;
 }
 
 async function ensureProxyExitGeoBeforeLaunch(
@@ -8762,11 +8819,23 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         }).catch(() => null)
         : Promise.resolve(null);
 
-    const [relaySettled, brandedSettled] = await Promise.allSettled([
+    const ipReputationTask = (proxy && proxy.kind !== 'wireguard' && proxy.host && proxy.port)
+        ? ensureProxyIpReputationBeforeLaunch(px || proxy, activeState, {
+            expectedTimezone: geoLocale.timezone || null,
+            dohEnabled: Boolean(effectiveNetworkConfig?.doh_enabled !== false),
+            timeoutSec: 5
+        }).catch(() => (px || proxy)?.last_reputation || null)
+        : Promise.resolve(null);
+
+    const [relaySettled, brandedSettled, , ipReputationSettled] = await Promise.allSettled([
         networkTask,
         dockTask,
-        warmBundleTask
+        warmBundleTask,
+        ipReputationTask
     ]);
+    const ipReputation = ipReputationSettled?.status === 'fulfilled'
+        ? (ipReputationSettled.value || (px || proxy)?.last_reputation || null)
+        : ((px || proxy)?.last_reputation || null);
     if (relaySettled.status === 'rejected') {
         const relayErr = relaySettled.reason;
         try {
@@ -8889,9 +8958,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const startPagePath = writeProfileStartPage(runtimeRoot, {
             profile,
             preset,
-            proxy,
+            proxy: px || proxy,
             relay,
             projectName,
+            ipReputation,
             browserKind: browser.kind,
             browserVersion: browser.version || '',
             expectedSpec: {
@@ -11832,7 +11902,8 @@ function proxySummaryOf(proxy) {
         has_rotation: Boolean(proxy.rotate_url),
         country: proxy.last_country || null,
         last_ip: proxy.last_ip || null,
-        last_timezone: proxy.last_timezone || null
+        last_timezone: proxy.last_timezone || null,
+        last_reputation: proxy.last_reputation || null
     };
 }
 
@@ -12276,7 +12347,7 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     return null;
 }
 
-async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup, strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE } = {}) {
+async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup, reputationFn = undefined, strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE } = {}) {
     const rawUrl = String(url || '').trim();
     const saved = proxyId ? state.proxies.find((p) => p.id === proxyId) : null;
     let target = null;
@@ -12395,6 +12466,46 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
         code: exitGeo?.ip ? null : 'exit_probe_failed'
     });
 
+    const effectiveReputationFn = reputationFn !== undefined
+        ? reputationFn
+        : (probeFn === probeExitThroughProxy && process.env.CAMOUFOX_DISABLE_AUTO_IP_CHECK !== '1'
+            ? checkIpReputation
+            : null);
+
+    let reputation = null;
+    if (exitGeo?.ip && typeof effectiveReputationFn === 'function') {
+        const repStart = Date.now();
+        try {
+            reputation = await effectiveReputationFn({
+                ip: exitGeo.ip,
+                proxy: target,
+                exitTimezone: mergedTimezone,
+                force: true,
+                timeoutSec: 7
+            });
+            if (reputation) {
+                const scoreText = reputation.overallScore !== null && reputation.overallScore !== undefined
+                    ? `${reputation.overallScore}/100`
+                    : '?/100';
+                steps.push({
+                    step: 'reputation',
+                    ok: reputation.recommendation !== 'reject',
+                    ms: Date.now() - repStart,
+                    detail: `${reputation.verdictLabelZh || reputation.recommendation} (${scoreText}) · ${reputation.verdictReasonZh || ''}`,
+                    code: reputation.recommendation === 'reject' ? 'ip_reputation_reject' : null
+                });
+            }
+        } catch (repErr) {
+            steps.push({
+                step: 'reputation',
+                ok: true,
+                ms: Date.now() - repStart,
+                detail: `IP 风控综合检测跳过: ${repErr?.message || 'error'}`,
+                code: null
+            });
+        }
+    }
+
     if (saved && exitGeo?.ip && (!rawUrl || proxyEndpointMatches(target, saved))) {
         if (exitGeo.kind && (!saved.kind || saved.kind === 'auto')) {
             saved.kind = exitGeo.kind;
@@ -12412,7 +12523,21 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
             saved.last_lat = null;
             saved.last_lon = null;
         }
+        if (reputation) {
+            saved.last_reputation = reputation;
+        } else if (ipChanged) {
+            saved.last_reputation = null;
+        }
         saveState(state);
+    }
+
+    const notes = exitGeo?.ip
+        ? []
+        : [{ code: 'exit_probe_failed', detail: 'TCP reachable, but authenticated exit IP probe did not return an exit IP' }];
+    if (reputation?.recommendation === 'reject') {
+        notes.push({ code: 'ip_reputation_reject', detail: reputation.verdictReasonZh || 'IP 风险过高，不建议采用' });
+    } else if (reputation?.recommendation === 'caution') {
+        notes.push({ code: 'ip_reputation_caution', detail: reputation.verdictReasonZh || 'IP 存在风险提示，请谨慎使用' });
     }
 
     return {
@@ -12426,9 +12551,8 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
             timezone: mergedTimezone,
             org: exitGeo?.org || null
         },
-        notes: exitGeo?.ip
-            ? []
-            : [{ code: 'exit_probe_failed', detail: 'TCP reachable, but authenticated exit IP probe did not return an exit IP' }]
+        reputation,
+        notes
     };
 }
 
@@ -16672,6 +16796,9 @@ if res.returncode != 0:
                 last_lon: (clearStaleGeo || ipChanged)
                     ? (incoming.last_lon !== undefined ? incoming.last_lon : null)
                     : (incoming.last_lon !== undefined ? incoming.last_lon : (existing?.last_lon ?? null)),
+                last_reputation: (clearStaleGeo || ipChanged)
+                    ? (incoming.last_reputation !== undefined ? incoming.last_reputation : null)
+                    : (incoming.last_reputation !== undefined ? incoming.last_reputation : (existing?.last_reputation ?? null)),
                 rotate_url: incoming.rotate_url ?? existing?.rotate_url ?? null,
                 checker_url: incoming.checker_url ?? existing?.checker_url ?? null
             };
@@ -16798,12 +16925,70 @@ if res.returncode != 0:
                 country: diag.exit.country || undefined,
                 city: diag.exit.city || undefined,
                 timezone: diag.exit.timezone || undefined,
-                ms: connectStep?.ms ?? undefined
+                org: diag.exit.org || undefined,
+                ms: connectStep?.ms ?? undefined,
+                reputation: diag.reputation || null
             };
         }
 
         case 'diagnose_proxy':
             return diagnoseProxyTarget(state, { url: params.url, proxyId: params.proxyId });
+
+        case 'check_ip_reputation': {
+            const rawUrl = String(params.url || '').trim();
+            const saved = params.proxyId ? state.proxies.find((x) => x.id === params.proxyId) : null;
+            let target = null;
+            if (rawUrl) {
+                target = parseSingleProxyLine(rawUrl);
+            } else if (saved) {
+                target = {
+                    kind: saved.kind,
+                    host: saved.host,
+                    port: saved.port,
+                    username: saved.username || null,
+                    password: saved.password || null
+                };
+            }
+            if (target && (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE)) {
+                await assertPublicProxyHostForCloud(target.host, { strictMode: true, label: 'Proxy host' });
+            }
+            let resolvedIp = params.ip && net.isIP(String(params.ip).trim()) ? String(params.ip).trim() : null;
+            let exitTimezone = saved?.last_timezone || null;
+            if (!resolvedIp && target) {
+                if (saved?.last_ip && net.isIP(saved.last_ip) && !params.force && (!rawUrl || proxyEndpointMatches(target, saved))) {
+                    resolvedIp = saved.last_ip;
+                } else {
+                    const exitGeo = await probeExitThroughProxy(target, 7);
+                    if (exitGeo?.ip) {
+                        resolvedIp = exitGeo.ip;
+                        exitTimezone = exitGeo.timezone || exitTimezone;
+                        if (saved && (!rawUrl || proxyEndpointMatches(target, saved))) {
+                            saved.last_ip = exitGeo.ip;
+                            if (exitGeo.country) saved.last_country = String(exitGeo.country).trim().toUpperCase();
+                            if (exitGeo.timezone) saved.last_timezone = String(exitGeo.timezone).trim();
+                        }
+                    }
+                }
+            }
+            const reputation = await checkIpReputation({
+                ip: resolvedIp,
+                proxy: target,
+                exitTimezone,
+                expectedTimezone: params.expectedTimezone || null,
+                force: Boolean(params.force),
+                timeoutSec: 7
+            });
+            if (saved && reputation && (!rawUrl || proxyEndpointMatches(target, saved))) {
+                saved.last_reputation = reputation;
+                if (reputation.ip && !saved.last_ip) saved.last_ip = reputation.ip;
+                saveState(state);
+            }
+            return {
+                ok: Boolean(reputation && reputation.sourcesAvailable > 0),
+                ip: reputation?.ip || resolvedIp || null,
+                reputation
+            };
+        }
 
         case 'rotate_proxy': {
             const px = state.proxies.find((x) => x.id === params.id);
@@ -16830,6 +17015,7 @@ if res.returncode != 0:
                     px.last_timezone = null;
                     px.last_lat = null;
                     px.last_lon = null;
+                    px.last_reputation = null;
                     saveState(state);
                 }
                 return { ok: resp.ok, status: resp.status, error: resp.ok ? undefined : `HTTP ${resp.status}` };
@@ -21363,6 +21549,9 @@ export const __serverTestHooks = {
     discoverInstalledCamoufoxCandidates,
     getLocalGeoipReader,
     ensureProxyExitGeoBeforeLaunch,
+    ensureProxyIpReputationBeforeLaunch,
+    checkIpReputation,
+    evaluateIpAdoption,
     resolveProfileGeoAndLocale,
     buildProxyPrefsObject,
     buildPreview,

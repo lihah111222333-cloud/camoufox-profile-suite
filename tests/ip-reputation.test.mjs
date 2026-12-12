@@ -1,0 +1,275 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import {
+    parseIpPureResponse,
+    parsePing0Geo,
+    parsePing0DetailHtml,
+    parseScamalyticsHtml,
+    decodeSpamhausRecords,
+    parseCloudflareTrace,
+    evaluateIpAdoption,
+    checkIpReputation,
+    clearIpReputationCache,
+    isChallengeHtml
+} from '../fingerprint/desktop/ip-reputation.mjs';
+const tmpStateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-iprep-state-'));
+process.env.NODE_ENV = 'test';
+process.env.CAMOUFOX_DISABLE_AUTO_RESTART = '1';
+process.env.GMAIL_CREATOR_STATE_DIR = path.join(tmpStateRoot, 'state');
+process.env.CAMOUFOX_PROFILES_DIR = path.join(tmpStateRoot, 'profiles');
+fs.mkdirSync(process.env.GMAIL_CREATOR_STATE_DIR, { recursive: true, mode: 0o700 });
+fs.mkdirSync(process.env.CAMOUFOX_PROFILES_DIR, { recursive: true, mode: 0o700 });
+
+const { writeProfileStartPage } = await import('../fingerprint/desktop/browser-branding.mjs');
+const { __serverTestHooks: H } = await import('../fingerprint/desktop/server.mjs');
+
+test.after(() => {
+    try { H.flushPendingStateSync(); } catch {}
+    try { fs.rmSync(tmpStateRoot, { recursive: true, force: true }); } catch {}
+});
+
+test('parseIpPureResponse parses purity, residential and native flags', () => {
+    const raw = JSON.stringify({
+        ip: '203.0.113.42',
+        asn: 12345,
+        asOrganization: 'Example Fiber Broadband',
+        countryCode: 'JP',
+        city: 'Tokyo',
+        timezone: 'Asia/Tokyo',
+        fraudScore: 12,
+        isResidential: true,
+        isBroadcast: false
+    });
+    const res = parseIpPureResponse(raw, 180);
+    assert.equal(res.id, 'ippure');
+    assert.equal(res.status, 'ok');
+    assert.equal(res.riskScore, 12);
+    assert.equal(res.score, 88);
+    assert.equal(res.details.isResidential, true);
+    assert.equal(res.details.isNative, true);
+    assert.match(res.summaryZh, /住宅IP/);
+    assert.match(res.summaryZh, /原生IP/);
+});
+
+test('parseScamalyticsHtml extracts fraud score, risk and server/proxy flags', () => {
+    const html = `
+      <div class="score">Fraud Score: 82</div>
+      <pre>
+        "ip":"198.51.100.7",
+        "score":"82",
+        "risk":"very high",
+        "is_blacklisted_external": true,
+      </pre>
+      <table>
+        <tr><th>Anonymizing VPN</th><td><div class="risk yes">Yes</div></td></tr>
+        <tr><th>Tor Exit Node</th><td><div class="risk no">No</div></td></tr>
+        <tr><th>Server</th><td><div class="risk yes">Yes</div></td></tr>
+        <tr><th>Public Proxy</th><td><div class="risk yes">Yes</div></td></tr>
+        <tr><th>Web Proxy</th><td><div class="risk no">No</div></td></tr>
+        <tr><th>Search Engine Robot</th><td><div class="risk no">No</div></td></tr>
+      </table>
+    `;
+    const res = parseScamalyticsHtml(html, '198.51.100.7', 310);
+    assert.equal(res.status, 'ok');
+    assert.equal(res.riskScore, 82);
+    assert.equal(res.score, 18);
+    assert.equal(res.details.isBlacklistedExternal, true);
+    assert.equal(res.details.flags.vpn, true);
+    assert.equal(res.details.flags.publicProxy, true);
+    assert.equal(res.details.flags.tor, false);
+});
+
+test('decodeSpamhausRecords distinguishes SBL/XBL hits from residential PBL-only ranges', () => {
+    const clean = decodeSpamhausRecords([], '203.0.113.10', 40);
+    assert.equal(clean.status, 'ok');
+    assert.equal(clean.score, 100);
+    assert.equal(clean.details.listed, false);
+
+    const pblOnly = decodeSpamhausRecords(['127.0.0.10'], '203.0.113.11', 42);
+    assert.equal(pblOnly.status, 'ok');
+    assert.equal(pblOnly.score, 100);
+    assert.equal(pblOnly.details.listed, false);
+    assert.equal(pblOnly.details.pblOnly, true);
+
+    const listed = decodeSpamhausRecords(['127.0.0.2', '127.0.0.4'], '198.51.100.9', 55);
+    assert.equal(listed.status, 'ok');
+    assert.equal(listed.score, 0);
+    assert.equal(listed.details.listed, true);
+    assert.deepEqual(listed.details.hits, ['SBL', 'XBL']);
+
+    const restricted = decodeSpamhausRecords(['127.255.255.254'], '198.51.100.9', 50);
+    assert.equal(restricted.status, 'error');
+    assert.equal(restricted.score, null);
+});
+
+test('parsePing0Geo, parsePing0DetailHtml, parseCloudflareTrace and challenge detection', () => {
+    const geo = parsePing0Geo('203.0.113.8\n日本 东京\nAS4713\nNTT Communications\n');
+    assert.equal(geo.ip, '203.0.113.8');
+    assert.equal(geo.asn, 'AS4713');
+
+    const detail = parsePing0DetailHtml('<div>原生 IP</div><div>家庭宽带</div><div>风控值：18%</div>');
+    assert.equal(detail.parsed, true);
+    assert.equal(detail.riskPercent, 18);
+    assert.equal(detail.ipType, 'residential');
+    assert.equal(detail.isNative, true);
+
+    assert.equal(isChallengeHtml('<div class="cf-turnstile"></div>', 200), true);
+    assert.equal(isChallengeHtml('<html><title>Just a moment...</title></html>', 403), true);
+
+    const trace = parseCloudflareTrace('fl=23f\nh=ip.skk.moe\nip=203.0.113.8\ncolo=NRT\nloc=JP\nwarp=off\n');
+    assert.equal(trace.ip, '203.0.113.8');
+    assert.equal(trace.colo, 'NRT');
+});
+
+test('checkIpReputation aggregates all 6 sources into adopt vs reject recommendations', async () => {
+    clearIpReputationCache();
+    const cleanFetch = async (url) => {
+        if (url.includes('my.ippure.com')) {
+            return {
+                ok: true, status: 200, headers: '', ms: 90,
+                body: JSON.stringify({
+                    ip: '203.0.113.88', asn: 4713, asOrganization: 'NTT Home',
+                    countryCode: 'JP', city: 'Tokyo', timezone: 'Asia/Tokyo',
+                    fraudScore: 8, isResidential: true, isBroadcast: false
+                })
+            };
+        }
+        if (url.includes('ping0.cc/geo')) {
+            return { ok: true, status: 200, headers: '', ms: 70, body: '203.0.113.88\n日本 东京\nAS4713\nNTT\n' };
+        }
+        if (url.includes('ping0.cc/ip/')) {
+            return { ok: true, status: 200, headers: '', ms: 80, body: '<div class="cf-turnstile"></div>' };
+        }
+        if (url.includes('scamalytics.com/ip/')) {
+            return {
+                ok: true, status: 200, headers: '', ms: 120,
+                body: '<pre>"ip":"203.0.113.88","score":"5","risk":"low","is_blacklisted_external":false</pre>'
+            };
+        }
+        if (url.includes('whoer.net/resolve')) {
+            return { ok: true, status: 200, headers: '', ms: 110, body: '203.0.113.88' };
+        }
+        if (url.includes('ip.skk.moe/cdn-cgi/trace')) {
+            return { ok: true, status: 200, headers: '', ms: 60, body: 'ip=203.0.113.88\ncolo=NRT\nloc=JP\nwarp=off\n' };
+        }
+        if (url.includes('google.com/generate_204')) {
+            return { ok: true, status: 204, headers: '', ms: 95, body: '' };
+        }
+        if (url.includes('api-ipv4.ip.sb')) {
+            return { ok: true, status: 200, headers: '', ms: 85, body: '203.0.113.88\n' };
+        }
+        return { ok: false, status: 404, headers: '', ms: 10, body: '', error: 'not mocked' };
+    };
+
+    const cleanReport = await checkIpReputation({
+        ip: '203.0.113.88',
+        proxy: { kind: 'socks5', host: '198.51.100.1', port: 1080 },
+        exitTimezone: 'Asia/Tokyo',
+        expectedTimezone: 'Asia/Tokyo',
+        dohEnabled: true,
+        force: true,
+        fetchFn: cleanFetch,
+        resolve4Fn: async () => ['127.0.0.10']
+    });
+    assert.equal(cleanReport.recommendation, 'adopt');
+    assert.ok(cleanReport.overallScore >= 85);
+    assert.equal(cleanReport.sourcesAvailable, 6);
+    assert.equal(cleanReport.providers.ping0.status, 'partial');
+    assert.equal(cleanReport.providers.spamhaus.details.pblOnly, true);
+
+    const riskyReport = await checkIpReputation({
+        ip: '198.51.100.66',
+        proxy: { kind: 'socks5', host: '198.51.100.2', port: 1080 },
+        force: true,
+        fetchFn: async (url) => {
+            if (url.includes('my.ippure.com')) {
+                return {
+                    ok: true, status: 200, headers: '', ms: 90,
+                    body: JSON.stringify({ ip: '198.51.100.66', fraudScore: 88, isResidential: false, isBroadcast: true })
+                };
+            }
+            if (url.includes('scamalytics.com/ip/')) {
+                return {
+                    ok: true, status: 200, headers: '', ms: 100,
+                    body: '<pre>"ip":"198.51.100.66","score":"91","risk":"very high","is_blacklisted_external":true</pre>'
+                };
+            }
+            if (url.includes('google.com/generate_204')) {
+                return { ok: false, status: 0, headers: '', ms: 5000, body: '', error: 'timeout' };
+            }
+            return { ok: false, status: 403, headers: 'cf-mitigated: challenge', ms: 50, body: '<title>Just a moment...</title>' };
+        },
+        resolve4Fn: async () => ['127.0.0.2', '127.0.0.4']
+    });
+    assert.equal(riskyReport.recommendation, 'reject');
+    assert.ok(riskyReport.overallScore <= 20);
+    assert.match(riskyReport.verdictReasonZh, /Spamhaus/);
+    assert.match(riskyReport.verdictReasonZh, /Google/);
+});
+
+test('diagnoseProxyTarget persists reputation and writeProfileStartPage renders 6-source card', async () => {
+    const state = H.loadState();
+    const proxy = {
+        id: 'px-rep-1',
+        name: 'Tokyo Resi',
+        kind: 'socks5',
+        host: '198.51.100.30',
+        port: 1080,
+        username: 'u',
+        password: 'p',
+        last_ip: null,
+        last_country: null,
+        last_timezone: null,
+        last_reputation: null
+    };
+    state.proxies.push(proxy);
+
+    const fakeRep = evaluateIpAdoption({
+        ip: '203.0.113.77',
+        providers: {
+            ippure: { id: 'ippure', name: 'IPPure', url: 'https://ippure.com/', status: 'ok', score: 92, riskScore: 8, summaryZh: '风险 8/100 · 住宅IP · 原生IP', summaryEn: 'Risk 8', ms: 110, details: { isResidential: true, isNative: true } },
+            ping0: { id: 'ping0', name: 'Ping0', url: 'https://ping0.cc/ip/203.0.113.77', status: 'partial', score: null, riskScore: null, summaryZh: '日本 东京 · AS4713', summaryEn: 'JP Tokyo', ms: 90, details: {} },
+            scamalytics: { id: 'scamalytics', name: 'Scamalytics', url: 'https://scamalytics.com/ip/203.0.113.77', status: 'ok', score: 96, riskScore: 4, summaryZh: '欺诈分 4/100 (低风险)', summaryEn: 'Fraud 4', ms: 150, details: { isBlacklistedExternal: false, flags: {} } },
+            spamhaus: { id: 'spamhaus', name: 'Spamhaus', url: 'https://check.spamhaus.org/', status: 'ok', score: 100, riskScore: 0, summaryZh: '干净', summaryEn: 'Clean', ms: 35, details: { listed: false } },
+            whoer: { id: 'whoer', name: 'Whoer', url: 'https://whoer.net/', status: 'partial', score: 100, riskScore: 0, summaryZh: '伪装基线 100%', summaryEn: 'Baseline 100%', ms: 80, details: { tzMismatch: false } },
+            skk: { id: 'skk', name: 'ip.skk.moe', url: 'https://ip.skk.moe/', status: 'ok', score: 100, riskScore: 0, summaryZh: 'CF节点 NRT(JP) · Google 连通 88ms · 分流出口一致', summaryEn: 'OK', ms: 100, details: { googleReachable: true, splitRoutingMismatch: false } }
+        }
+    });
+
+    const diag = await H.diagnoseProxyTarget(
+        state,
+        { url: '', proxyId: 'px-rep-1' },
+        {
+            tcpProbeFn: async () => ({ ok: true, ms: 10 }),
+            probeFn: async () => ({ kind: 'socks5', ip: '203.0.113.77', country: 'JP', timezone: 'Asia/Tokyo' }),
+            mmdbFn: async () => null,
+            reputationFn: async () => fakeRep
+        }
+    );
+    assert.equal(diag.ok, true);
+    assert.equal(diag.reputation.recommendation, 'adopt');
+    assert.equal(proxy.last_reputation.overallScore, diag.reputation.overallScore);
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-iprep-'));
+    try {
+        const startPath = writeProfileStartPage(tmpDir, {
+            profile: { id: 'prof-1', name: 'JP #1', serial_number: 1 },
+            proxy,
+            ipReputation: fakeRep
+        });
+        const html = fs.readFileSync(startPath, 'utf8');
+        assert.match(html, /建议采用此 IP/);
+        assert.match(html, /id="ip-provider-ippure"/);
+        assert.match(html, /id="ip-provider-ping0"/);
+        assert.match(html, /id="ip-provider-scamalytics"/);
+        assert.match(html, /id="ip-provider-spamhaus"/);
+        assert.match(html, /id="ip-provider-whoer"/);
+        assert.match(html, /id="ip-provider-skk"/);
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

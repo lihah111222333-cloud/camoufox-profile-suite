@@ -8,7 +8,8 @@ import { spreadPastedProxy } from "../proxyLine";
 import { proxyUrl, wgEndpoint } from "../proxyUrl";
 import { WireGuardConf } from "./WireGuardConf";
 import { SUGGESTED } from "../status";
-import { api, type DomainList, type LocalProxy, type MachineOverrides, type Persona, type Preview, type Profile, type Project } from "../api";
+import { api, type DomainList, type IpReputationReport, type LocalProxy, type MachineOverrides, type Persona, type Preview, type Profile, type Project } from "../api";
+import { IpReputationPanel } from "./IpReputationBadge";
 import { Logins } from "./Logins";
 import { countryPrefix } from "../flag";
 import { ProfileExtensions } from "./ProfileExtensions";
@@ -254,6 +255,7 @@ export function ProfileDialog({
   const [pxCheck, setPxCheck] = useState<{
     ok: boolean; error?: string; ip?: string; country?: string;
     city?: string; timezone?: string; ms?: number; error_code?: string | null; error_detail?: string | null;
+    reputation?: IpReputationReport | null;
   } | null>(null);
 
   const [name, setName] = useState(editing?.name ?? "");
@@ -462,6 +464,7 @@ export function ProfileDialog({
           last_country: pxCheck?.ok ? (pxCheck.country ?? null) : null,
           last_ip: pxCheck?.ok ? (pxCheck.ip ?? null) : null,
           last_timezone: pxCheck?.ok ? (pxCheck.timezone ?? null) : null,
+          last_reputation: pxCheck?.ok ? (pxCheck.reputation ?? null) : null,
           rotate_url: pxWg ? null : (pxRotate.trim() || null),
           checker_url: pxChecker.trim() || null,
         }, target === "shared" ? undefined : target);
@@ -1022,6 +1025,11 @@ export function ProfileDialog({
                                   .filter(Boolean)
                                   .join(" · ")
                               : say({ code: pxCheck.error_code ? `pxc.${pxCheck.error_code}` : null, message: pxCheck.error, vars: { why: pxCheck.error_detail ?? "" } })}
+                          </div>
+                        )}
+                        {pxCheck?.ok && pxCheck.reputation && (
+                          <div style={{ marginTop: "var(--s-2)" }}>
+                            <IpReputationPanel reputation={pxCheck.reputation} isZh={isZh} compact />
                           </div>
                         )}
                         {/* The exit's zone is what the profile has to agree

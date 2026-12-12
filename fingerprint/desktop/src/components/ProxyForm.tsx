@@ -2,13 +2,14 @@
 // Copyright 2026 Bogdan Shapovalov and the Fury authors
 
 import { useRef, useState } from "react";
-import { api, type LocalProxy } from "../api";
+import { api, type IpReputationReport, type LocalProxy } from "../api";
 import { Icon } from "./Icon";
 import { NetworkReport } from "./NetworkReport";
 import { useI18n } from "../i18n";
 import { spreadPastedProxy } from "../proxyLine";
 import { proxyUrl, wgEndpoint } from "../proxyUrl";
 import { WireGuardConf } from "./WireGuardConf";
+import { IpReputationPanel } from "./IpReputationBadge";
 
 const KINDS = ["socks5", "http", "https", "wireguard"] as const;
 
@@ -49,7 +50,8 @@ export function ProxyForm({
   onClose: () => void;
   onSaved: (id: string) => void;
 }) {
-  const { t, say } = useI18n();
+  const { t, say, resolved } = useI18n();
+  const isZh = resolved === "zh";
   const locked = editing ? proxyLock(editing, myEmail, t) : null;
   const [name, setName] = useState(editing?.name ?? "");
   const [kind, setKind] = useState(editing?.kind ?? "socks5");
@@ -78,6 +80,7 @@ export function ProxyForm({
     ok: boolean; error?: string; ip?: string; country?: string;
     city?: string; timezone?: string; ms?: number; suggested_kind?: string | null;
     error_code?: string | null; error_detail?: string | null; checker_country?: string | null;
+    reputation?: IpReputationReport | null;
   } | null>(null);
   const [diagnosing, setDiagnosing] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -199,6 +202,16 @@ export function ProxyForm({
                   )}
                 </div>
               )}
+              {check?.ok && check.reputation && (
+                <div style={{ marginTop: "var(--s-2)" }}>
+                  <IpReputationPanel reputation={check.reputation} isZh={isZh} compact />
+                </div>
+              )}
+              {!check && !endpointDirty && editing?.last_reputation && (
+                <div style={{ marginTop: "var(--s-2)" }}>
+                  <IpReputationPanel reputation={editing.last_reputation} isZh={isZh} compact />
+                </div>
+              )}
               {/* A provider hands out `host:port:user:pass`, which says nothing
                   about the protocol, so the form has to guess and is wrong
                   about half the time. Being wrong looks identical to a dead
@@ -288,6 +301,7 @@ export function ProxyForm({
                   last_country: check?.ok ? (check.country ?? null) : (endpointDirty ? null : (editing?.last_country ?? null)),
                   last_ip: check?.ok ? (check.ip ?? null) : (endpointDirty ? null : (editing?.last_ip ?? null)),
                   last_timezone: check?.ok ? (check.timezone ?? null) : (endpointDirty ? null : (editing?.last_timezone ?? null)),
+                  last_reputation: check?.ok ? (check.reputation ?? null) : (endpointDirty ? null : (editing?.last_reputation ?? null)),
                   rotate_url: wg ? null : (rotate.trim() || null),
                   checker_url: checker.trim() || null,
                 });

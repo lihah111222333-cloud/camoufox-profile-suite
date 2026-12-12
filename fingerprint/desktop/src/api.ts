@@ -33,6 +33,54 @@ export interface Project {
   profile_count: number;
 }
 
+export interface IpReputationProviderResult {
+  id: "ippure" | "ping0" | "scamalytics" | "spamhaus" | "whoer" | "skk" | string;
+  name: string;
+  url: string;
+  status: "ok" | "partial" | "challenge" | "error";
+  score: number | null;
+  riskScore: number | null;
+  summaryZh: string;
+  summaryEn: string;
+  ms: number | null;
+  details?: Record<string, unknown>;
+}
+
+export interface IpReputationReport {
+  ip: string | null;
+  overallScore: number | null;
+  riskScore: number | null;
+  grade: string;
+  recommendation: "adopt" | "caution" | "reject";
+  verdictLabelZh: string;
+  verdictLabelEn: string;
+  verdictReasonZh: string;
+  verdictReasonEn: string;
+  reasonsZh: string[];
+  reasonsEn: string[];
+  sourcesAvailable: number;
+  sourcesTotal: number;
+  checkedAt: string;
+  flags?: {
+    isResidential: boolean | null;
+    isNative: boolean | null;
+    isDatacenter: boolean;
+    isProxyOrVpn: boolean;
+    isBlacklisted: boolean;
+    splitRoutingMismatch: boolean;
+    googleReachable: boolean | null;
+    tzMismatch: boolean;
+  };
+  providers: {
+    ippure?: IpReputationProviderResult | null;
+    ping0?: IpReputationProviderResult | null;
+    scamalytics?: IpReputationProviderResult | null;
+    spamhaus?: IpReputationProviderResult | null;
+    whoer?: IpReputationProviderResult | null;
+    skk?: IpReputationProviderResult | null;
+  };
+}
+
 export interface ProxySummary {
   id: string;
   name: string;
@@ -45,6 +93,7 @@ export interface ProxySummary {
   last_ip?: string | null;
   /** The exit's zone from the last check, if any — what "follow the exit" resolves to. */
   last_timezone?: string | null;
+  last_reputation?: IpReputationReport | null;
 }
 
 export interface LockInfo {
@@ -327,6 +376,7 @@ export interface Diagnosis {
     ip: string | null; country: string | null; region: string | null; city: string | null;
     timezone: string | null; org: string | null;
   };
+  reputation?: IpReputationReport | null;
   notes: { code: string; detail: string }[];
 }
 
@@ -573,6 +623,7 @@ export interface LocalProxy {
   last_ip: string | null;
   /** The exit's zone from the last check; absent from a server-side proxy. */
   last_timezone?: string | null;
+  last_reputation?: IpReputationReport | null;
   /** Provider link that hands out a new exit IP. */
   rotate_url: string | null;
   /** Where to ask what the exit looks like; null uses the default. */
@@ -799,6 +850,7 @@ async function cmd<T>(name: string, args: Record<string, unknown> = {}): Promise
     name === "launch_many" ||
     name === "check_proxy" ||
     name === "diagnose_proxy" ||
+    name === "check_ip_reputation" ||
     name === "import_accounts_batch" ||
     name === "suite_run_coherence" ||
     name === "suite_audit_profile" ||
@@ -1339,7 +1391,22 @@ export const api = {
      *  nothing. Present only on a failure, and only when the other family
      *  actually worked — see agent/src/diagnose.rs `speaks_instead`. */
     suggested_kind?: string | null;
+    reputation?: IpReputationReport | null;
   }> => cmd("check_proxy", { url, checkerUrl: checkerUrl || null, proxyId: proxyId || null, origin: origin ?? null }),
+  checkIpReputation: (args: {
+    url?: string;
+    proxyId?: string | null;
+    ip?: string | null;
+    expectedTimezone?: string | null;
+    force?: boolean;
+  }): Promise<{ ok: boolean; ip: string | null; reputation: IpReputationReport | null }> =>
+    cmd("check_ip_reputation", {
+      url: args.url || "",
+      proxyId: args.proxyId ?? null,
+      ip: args.ip ?? null,
+      expectedTimezone: args.expectedTimezone ?? null,
+      force: Boolean(args.force),
+    }),
   /** The check step by step; the first failing step carries a `code` the
    *  interface translates. See agent/src/diagnose.rs. */
   diagnoseProxy: (url: string, checkerUrl?: string | null, proxyId?: string | null): Promise<Diagnosis> =>

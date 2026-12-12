@@ -12,9 +12,10 @@ import { isSuggested, statusHue } from "../status";
 import { sortRows, useSort } from "../sort";
 import { useWhenStyle, when } from "../when";
 import { SortTh } from "./SortTh";
-import { proxyActionKey, proxyExit, type ProxyAction } from "../proxyAction";
+import { proxyActionKey, proxyExit, proxyReputation, type ProxyAction } from "../proxyAction";
 import { api } from "../api";
 import { computeLiveTotp, type LiveTotp } from "../totp";
+import { IpReputationPill } from "./IpReputationBadge";
 
 function LiveTotpBadge({
   secret,
@@ -413,6 +414,7 @@ export function ProfileTable({
               ? rotation.error ?? t("px.rotateFailed")
               : rotationLabel;
           const exit = proxyExit(proxyAction, { country: p.proxy?.country, ip: p.proxy?.last_ip });
+          const rep = proxyReputation(proxyAction, p.proxy?.last_reputation ?? null);
           const locked = p.lock !== null;
           const open = isOpenHere(p, { local, userId: me?.user_id, machine: thisMachine });
           const starting = launching?.has(p.id) ?? false;
@@ -671,6 +673,15 @@ export function ProfileTable({
                         {exit?.ip && <span className="mono">{exit.ip}</span>}
                         {!canReveal && <>{(exit?.country || exit?.ip) && " · "}{t("row.masked")}</>}
                         {shared >= 2 && <span>{(exit?.country || exit?.ip || !canReveal) && " · "}{t("row.sharedExit", { n: shared })}</span>}
+                      </div>
+                    )}
+                    {rep && (
+                      <div style={{ marginTop: 3 }}>
+                        <IpReputationPill
+                          reputation={rep}
+                          isZh={isZh}
+                          onClick={onNetwork ? () => onNetwork(p) : undefined}
+                        />
                       </div>
                     )}
                     {check?.status === "pending" && check.afterRotation && <div className="muted small">{t("px.checking")}</div>}

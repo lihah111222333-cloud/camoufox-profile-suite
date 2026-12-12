@@ -12,8 +12,10 @@ import { ProxyPaste } from "./ProxyPaste";
 import { PartnerCard } from "./Partner";
 import { sortRows, useSort } from "../sort";
 import { SortTh } from "./SortTh";
-import { proxyExit, type ProxyAction } from "../proxyAction";
+import { proxyExit, proxyReputation, type ProxyAction } from "../proxyAction";
 import { NetworkEngineBar } from "./donut/NetworkEngineBar";
+import { IpReputationPill } from "./IpReputationBadge";
+import { NetworkReport } from "./NetworkReport";
 
 const SORT_KEYS = ["name", "address", "lastSeen", "usedBy"] as const;
 type SortKey = (typeof SORT_KEYS)[number];
@@ -51,6 +53,7 @@ export function Proxies({
   const { ask, dialog } = useAsk();
   const [rows, setRows] = useState<LocalProxy[]>([]);
   const [editing, setEditing] = useState<LocalProxy | null | undefined>(undefined);
+  const [inspecting, setInspecting] = useState<LocalProxy | null>(null);
   const [pasting, setPasting] = useState(false);
   const [shopping, setShopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -200,6 +203,7 @@ export function Proxies({
                 const check = action?.action === "check" ? action : undefined;
                 const rotation = action?.action === "rotate" ? action : undefined;
                 const exit = proxyExit(action, { ip: p.last_ip, country: p.last_country });
+                const rep = proxyReputation(action, p.last_reputation ?? null);
                 const checkLabel = check?.status === "pending" ? t("px.checking") : t("px.check");
                 const checkTitle = check?.status === "ok"
                   ? t("px.checkOk", { ms: check.ms ?? 0 })
@@ -231,6 +235,15 @@ export function Proxies({
                         {" · "}
                         <span className="flag">{flag(exit.country)}</span> {exit.country}
                       </>
+                    )}
+                    {rep && (
+                      <div style={{ marginTop: 3 }}>
+                        <IpReputationPill
+                          reputation={rep}
+                          isZh={isZh}
+                          onClick={() => setInspecting(p)}
+                        />
+                      </div>
                     )}
                     {check?.status === "pending" && check.afterRotation && <div>{t("px.checking")}</div>}
                     {check?.status === "ok" && <div className="ok">{t("px.checkOk", { ms: check.ms ?? 0 })}</div>}
@@ -316,6 +329,24 @@ export function Proxies({
             setEditing(undefined);
             await load();
           }}
+        />
+      )}
+
+      {inspecting && (
+        <NetworkReport
+          proxy={{
+            id: inspecting.id,
+            name: inspecting.name,
+            kind: inspecting.kind,
+            display: `${inspecting.host}:${inspecting.port}`,
+            country: inspecting.last_country,
+            last_ip: inspecting.last_ip,
+            last_timezone: inspecting.last_timezone,
+            last_reputation: inspecting.last_reputation ?? null,
+          }}
+          checkerUrl={inspecting.checker_url}
+          onCompleted={() => void load()}
+          onClose={() => setInspecting(null)}
         />
       )}
 

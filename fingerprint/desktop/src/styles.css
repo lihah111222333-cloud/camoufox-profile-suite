@@ -4093,3 +4093,184 @@ button.primary.newProfile {
   font-size: 11px;
   font-weight: 600;
 }
+
+/* Multi-source IP reputation score pill & 6-provider adoption panel */
+.ipRepPill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.5;
+  border: 1px solid transparent;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ipRepPill-adopt {
+  background: rgba(76, 175, 125, 0.14);
+  border-color: rgba(76, 175, 125, 0.42);
+  color: var(--ok);
+}
+.ipRepPill-caution {
+  background: rgba(224, 160, 48, 0.14);
+  border-color: rgba(224, 160, 48, 0.45);
+  color: var(--warn);
+}
+.ipRepPill-reject {
+  background: rgba(224, 85, 47, 0.16);
+  border-color: rgba(224, 85, 47, 0.5);
+  color: var(--accent-hover);
+}
+.ipRepPillScore {
+  font-family: var(--mono);
+  font-weight: 800;
+}
+.ipRepPillLabel {
+  font-weight: 600;
+}
+
+.ipRepPanel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ipRepBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border-radius: var(--r);
+  border: 1px solid var(--line);
+  background: var(--raised);
+}
+.ipRepBanner-adopt {
+  border-color: rgba(76, 175, 125, 0.45);
+  background: rgba(76, 175, 125, 0.1);
+}
+.ipRepBanner-caution {
+  border-color: rgba(224, 160, 48, 0.48);
+  background: rgba(224, 160, 48, 0.1);
+}
+.ipRepBanner-reject {
+  border-color: rgba(224, 85, 47, 0.55);
+  background: rgba(224, 85, 47, 0.12);
+}
+.ipRepBannerText {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+.ipRepBannerTitle {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text);
+}
+.ipRepBanner-adopt .ipRepBannerTitle { color: var(--ok); }
+.ipRepBanner-caution .ipRepBannerTitle { color: var(--warn); }
+.ipRepBanner-reject .ipRepBannerTitle { color: var(--accent-hover); }
+.ipRepBannerReason {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+.ipRepScoreChip {
+  flex-shrink: 0;
+  min-width: 60px;
+  text-align: center;
+  padding: 5px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+}
+.ipRepScoreNum {
+  font-family: var(--mono);
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.1;
+}
+.ipRepScoreCap {
+  font-size: 10px;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+.ipRepGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+.ipRepPanel.compact .ipRepGrid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+@media (max-width: 600px) {
+  .ipRepGrid,
+  .ipRepPanel.compact .ipRepGrid {
+    grid-template-columns: 1fr;
+  }
+}
+.ipRepCard {
+  padding: 8px 10px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--line);
+  background: var(--raised);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.ipRepCardHead {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+.ipRepCardTitle {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  font-size: 12px;
+}
+.ipRepCardTitle span {
+  font-size: 10.5px;
+}
+.ipRepCardRight {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.ipRepTag {
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  font-family: var(--mono);
+}
+.ipRepTag-adopt {
+  background: rgba(76, 175, 125, 0.16);
+  color: var(--ok);
+}
+.ipRepTag-caution {
+  background: rgba(224, 160, 48, 0.16);
+  color: var(--warn);
+}
+.ipRepTag-reject {
+  background: rgba(224, 85, 47, 0.18);
+  color: var(--accent-hover);
+}
+.ipRepTag-idle {
+  background: var(--hover);
+  color: var(--text-dim);
+}
+.ipRepOpenBtn {
+  font-size: 12px;
+  padding: 0 3px;
+}
+.ipRepCardBody {
+  font-size: 11.5px;
+  color: var(--text-dim);
+  line-height: 1.35;
+  word-break: break-word;
+}

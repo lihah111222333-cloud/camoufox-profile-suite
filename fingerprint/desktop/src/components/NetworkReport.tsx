@@ -4,6 +4,7 @@
 import { useEffect, useState } from "react";
 import { api, type Diagnosis, type ProxySummary } from "../api";
 import { useI18n } from "../i18n";
+import { IpReputationPanel } from "./IpReputationBadge";
 
 /** What the world sees when this proxy is used, and — when it cannot be used —
  *  which step failed, in a sentence that names the fix.
@@ -32,7 +33,8 @@ export function NetworkReport({
   onClose: () => void;
   onCompleted?: (report: Diagnosis) => void;
 }) {
-  const { t, say } = useI18n();
+  const { t, say, resolved } = useI18n();
+  const isZh = resolved === "zh";
   const [report, setReport] = useState<Diagnosis | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -55,6 +57,7 @@ export function NetworkReport({
   }, [url, proxy?.id, checkerUrl]);
 
   const stepName = (s: string) => {
+    if (s === "reputation") return isZh ? "IP 六维风控" : "IP Reputation";
     const key = `net.step.${s}`;
     const translated = t(key as never);
     return translated === key ? s : translated;
@@ -68,7 +71,7 @@ export function NetworkReport({
 
   return (
     <div className="scrim" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      <div className="modal" style={{ height: "auto", maxHeight: "88vh", width: 560 }} role="dialog" aria-modal="true">
+      <div className="modal" style={{ height: "auto", maxHeight: "90vh", width: 680 }} role="dialog" aria-modal="true">
         <div className="modalHead">
           <h2>{t("net.title", { name: proxy?.name ?? proxy?.display ?? url ?? "" })}</h2>
         </div>
@@ -88,6 +91,11 @@ export function NetworkReport({
                   <dt>{t("net.timezone")}</dt>
                   <dd>{report.exit.timezone ?? "?"}</dd>
                 </dl>
+              )}
+              {report.reputation && (
+                <div style={{ marginBottom: "var(--s-4)" }}>
+                  <IpReputationPanel reputation={report.reputation} isZh={isZh} />
+                </div>
               )}
               <ol className="reportSteps">
                 {report.steps.map((s) => (
