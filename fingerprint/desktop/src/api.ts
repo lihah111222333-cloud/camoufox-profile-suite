@@ -1816,6 +1816,8 @@ export const api = {
     email: string;
     action: "open_browser";
     nativeProfileId?: string | null;
+    accountId?: string | null;
+    offlineEmergencyConfirm?: boolean;
   }): Promise<AccountActionRunResult> => cmd<AccountActionRunResult>("accounts_action_run", params),
   accountsActionStatus: (params?: {
     jobId?: string | null;
@@ -1828,6 +1830,23 @@ export const api = {
     nativeProfileId?: string | null;
   }): Promise<AccountActionStopResult> =>
     cmd<AccountActionStopResult>("accounts_action_stop", params),
+  accountsVaultConfig: (params?: AccountVaultConfigRequest): Promise<AccountVaultConfigStatus> =>
+    cmd<AccountVaultConfigStatus>("accounts_vault_config", (params ?? {}) as Record<string, unknown>),
+  accountsLeaseForceRelease: (params: {
+    accountId?: string;
+    accountIdOrEmail?: string;
+    email?: string;
+    reason: string;
+  }): Promise<AccountForceReleaseResult> =>
+    cmd<AccountForceReleaseResult>("accounts_lease_force_release", params),
+  accountsSyncFlush: (params?: {
+    resolveDirty?: {
+      deviceId: string;
+      decision: "discard" | "overwrite_server";
+      accountIdOrEmail?: string;
+    };
+  }): Promise<AccountSyncFlushResult> =>
+    cmd<AccountSyncFlushResult>("accounts_sync_flush", params ?? {}),
 };
 
 export interface UiPrefs {
@@ -2514,9 +2533,46 @@ export interface AccountDeviceInfo {
   loginCookieCount: number;
   goodCookieCount: number;
   deviceModel?: string | null;
+  revision?: number | null;
   leaseStatus: "idle" | "active" | "stale" | "unconfirmed";
   leasePid: number | null;
   activeJobId: string | null;
+}
+
+export interface AccountRemoteLeaseInfo {
+  status?: string;
+  holderMachineId?: string | null;
+  holderHostname?: string | null;
+  holderPid?: number | null;
+  holderActor?: string | null;
+  machineId?: string | null;
+  hostname?: string | null;
+  pid?: number | null;
+  actor?: string | null;
+  acquiredAt?: string | null;
+  lastHeartbeatAt?: string | null;
+  expiresAt: string | null;
+  fencingToken: number | null;
+  uncleanExitFlag?: boolean;
+}
+
+export interface AccountOfflineDirtyInfo {
+  email?: string;
+  deviceId?: string;
+  markedAt: string | null;
+  reason?: string;
+  localLoginCookieCount?: number;
+}
+
+export interface AccountPendingUploadInfo {
+  deviceId: string;
+  accountIdOrEmail: string | null;
+  attempts: number;
+  conflict: boolean;
+  lastError: string | null;
+  lastErrorCode: string | null;
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
 export interface AccountExitInfo {
@@ -2529,6 +2585,7 @@ export interface AccountExitInfo {
 }
 
 export interface AccountManagerItem {
+  id?: string | null;
   email: string;
   acctId: string;
   stage: string | null;
@@ -2553,6 +2610,9 @@ export interface AccountManagerItem {
   canLaunch: boolean;
   launchDisabledReason: string | null;
   lastCheckedAt: string | null;
+  remoteLease?: AccountRemoteLeaseInfo | null;
+  dirtyOffline?: AccountOfflineDirtyInfo | null;
+  pendingUpload?: AccountPendingUploadInfo | null;
 }
 
 export interface AccountManagerSummary {
@@ -2569,6 +2629,12 @@ export interface AccountManagerSummary {
 
 export interface AccountManagerListResult {
   configured: boolean;
+  mode?: "local" | "server";
+  offline?: boolean;
+  cachedAt?: string | null;
+  offlineError?: string | null;
+  pendingUploadsCount?: number;
+  pendingUploads?: AccountPendingUploadInfo[];
   reason: string | null;
   guide: string | null;
   farmRoot: string | null;
@@ -2582,6 +2648,9 @@ export interface AccountManagerListResult {
 
 export interface AccountManagerRefreshResult {
   ok: boolean;
+  mode?: "local" | "server";
+  offline?: boolean;
+  cachedAt?: string | null;
   configured: boolean;
   refreshedAt: string;
   summary: AccountManagerSummary;
@@ -2601,6 +2670,10 @@ export interface AccountActionRunResult {
   action: string;
   nativeProfileId: string;
   pid: number | null;
+  keeperPid?: number | null;
+  mode?: "local" | "server";
+  offlineEmergency?: boolean;
+  uncleanExitWarning?: string | null;
   status: "running" | "succeeded" | "failed" | "stopped";
   startedAt: string;
 }
@@ -2633,4 +2706,60 @@ export interface AccountActionStopResult {
   waitedMs?: number;
   stillRunning?: boolean;
   steps?: string[];
+}
+
+export interface AccountVaultConfigRequest {
+  save?: boolean;
+  probe?: boolean;
+  mode?: "local" | "server";
+  serverUrl?: string;
+  knockToken?: string;
+  tlsFingerprintSha256?: string;
+  machineToken?: string;
+  allowInsecureTls?: boolean;
+  clearMachineToken?: boolean;
+  clearKnockToken?: boolean;
+}
+
+export interface AccountVaultConfigStatus {
+  mode: "local" | "server";
+  serverUrl: string;
+  tlsFingerprintSha256: string;
+  machineId: string;
+  allowInsecureTls: boolean;
+  hasMachineToken: boolean;
+  tokenPrefix: string;
+  hasKnockToken: boolean;
+  updatedAt: string | null;
+  pendingUploadsCount: number;
+  pendingUploads: AccountPendingUploadInfo[];
+  connected?: boolean;
+  actor?: string | null;
+  actorType?: string | null;
+  scopes?: string[];
+  probeError?: string;
+}
+
+export interface AccountForceReleaseResult {
+  ok: boolean;
+  accountId: string;
+  fencingToken: number | null;
+}
+
+export interface AccountSyncFlushResult {
+  ok: boolean;
+  flushed: number;
+  remaining: number;
+  conflicts: Array<{
+    deviceId: string;
+    accountIdOrEmail: string | null;
+    code?: string;
+    error: string;
+  }>;
+  errors: Array<{
+    deviceId: string;
+    accountIdOrEmail: string | null;
+    error: string;
+  }>;
+  dirtyDevices?: Array<AccountOfflineDirtyInfo & { deviceId: string }>;
 }

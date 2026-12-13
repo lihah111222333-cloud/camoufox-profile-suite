@@ -630,6 +630,96 @@ function leaseCandidateDirs(profileId, profilesDir = null) {
     return [...new Set(safeDirs)];
 }
 
+export function resolveLeaseCandidateDirs(profileId, rawOpts = {}) {
+    const { profilesDir = null } = isPlainObject(rawOpts) ? rawOpts : {};
+    return leaseCandidateDirs(profileId, profilesDir);
+}
+
+/**
+ * 检查 profile 的本机租约目录状态，明确区分活进程持锁与死进程/异常退出残留。
+ * 返回 { status: 'missing' | 'active' | 'unconfirmed' | 'stale', pid, activePids, deadPids, markers, unconfirmed, dir, existingDirs }
+ */
+export function inspectProfileLease(profileId, rawOpts = {}) {
+    if (!isSafeProfileId(profileId)) {
+        return {
+            status: 'missing',
+            pid: null,
+            activePids: [],
+            deadPids: [],
+            markers: [],
+            unconfirmed: false,
+            dir: null,
+            existingDirs: [],
+        };
+    }
+    const { profilesDir = null, killFn = process.kill } = isPlainObject(rawOpts) ? rawOpts : {};
+    const fs = require('node:fs');
+    const candidates = leaseCandidateDirs(profileId, profilesDir);
+    const existingDirs = candidates.filter((d) => fs.existsSync(d));
+    if (existingDirs.length === 0) {
+        return {
+            status: 'missing',
+            pid: null,
+            activePids: [],
+            deadPids: [],
+            markers: [],
+            unconfirmed: false,
+            dir: null,
+            existingDirs: [],
+        };
+    }
+    const allMarkers = [];
+    const activePids = [];
+    const deadPids = [];
+    let activeDir = null;
+    let unconfirmed = false;
+    for (const dir of existingDirs) {
+        let entries = [];
+        try {
+            entries = fs.readdirSync(dir);
+        } catch {
+            continue;
+        }
+        if (entries.some((f) => f.includes('native-exit-unconfirmed'))) {
+            unconfirmed = true;
+        }
+        const markers = entries.filter((f) => /^\d+-/.test(f));
+        for (const f of markers) {
+            allMarkers.push(f);
+            const pid = Number(f.split('-')[0]);
+            if (!Number.isInteger(pid) || pid <= 0) continue;
+            if (isPidAlive(pid, killFn)) {
+                if (!activePids.includes(pid)) activePids.push(pid);
+                if (!activeDir) activeDir = dir;
+            } else if (!deadPids.includes(pid)) {
+                deadPids.push(pid);
+            }
+        }
+    }
+    if (activePids.length > 0) {
+        return {
+            status: 'active',
+            pid: activePids[0],
+            activePids,
+            deadPids,
+            markers: allMarkers,
+            unconfirmed,
+            dir: activeDir || existingDirs[0],
+            existingDirs,
+        };
+    }
+    return {
+        status: unconfirmed ? 'unconfirmed' : 'stale',
+        pid: deadPids[0] ?? null,
+        activePids: [],
+        deadPids,
+        markers: allMarkers,
+        unconfirmed,
+        dir: existingDirs[0],
+        existingDirs,
+    };
+}
+
 /** 兜底：直接删掉该 profile 的租约目录（含 ~native-exit-unconfirmed 标记）。 */
 export function forceClearLeaseDir(profileId, log = () => {}, rawOpts = {}) {
     if (!isSafeProfileId(profileId)) return false;
@@ -1001,6 +1091,55 @@ export function clearStaleLease(profileId, log = () => {}, rawOpts = {}) {
     return false;
 }
 
+/**
+ * 仅在确认无活进程持锁时清理死租约/残留标记；
+ * 若检测到活 PID，绝对不调用 forceClearLeaseDir，直接抛出 ERR_CAMOUFOX_PROFILE_BUSY。
+ */
+export function recoverStaleLeaseIfDead(profileId, rawOpts = {}) {
+    const {
+        profilesDir = null,
+        log = () => {},
+        originalError = null,
+        killFn = process.kill,
+    } = isPlainObject(rawOpts) ? rawOpts : {};
+    if (!isSafeProfileId(profileId)) {
+        return { recovered: false, status: 'missing', clearedDirs: [] };
+    }
+    const fs = require('node:fs');
+    const info = inspectProfileLease(profileId, { profilesDir, killFn });
+    if (info.status === 'active') {
+        log('拒绝清理：租约正被活进程持有 (PID=' + info.pid + ')');
+        const detail = originalError?.message ? `: ${originalError.message}` : '';
+        throw Object.assign(
+            new Error(`Profile ${profileId} 租约正被活进程持有 (PID=${info.pid})，禁止删除或双开${detail}`),
+            {
+                code: 'ERR_CAMOUFOX_PROFILE_BUSY',
+                activePid: info.pid,
+                activePids: info.activePids,
+                leaseDir: info.dir,
+                cause: originalError || undefined,
+            },
+        );
+    }
+    if (info.status === 'missing') {
+        return { recovered: false, status: 'missing', clearedDirs: [] };
+    }
+    const clearedDirs = [];
+    for (const dir of info.existingDirs) {
+        if (!fs.existsSync(dir)) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
+        log('已清理无活进程的陈旧租约目录: ' + dir);
+        clearedDirs.push(dir);
+    }
+    return {
+        recovered: clearedDirs.length > 0,
+        status: info.status,
+        deadPids: info.deadPids,
+        unconfirmed: info.unconfirmed,
+        clearedDirs,
+    };
+}
+
 /** 由账号标识推导稳定的 profileId（同一个 key 永远同一个值） */
 export function profileIdForAccount(key) {
     const h = createHash('sha1').update(String(key || '')).digest('hex').slice(0, 12);
@@ -1233,17 +1372,22 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
                 // 复用时撞到的两种"上次没干净退出"的残留：
                 //  ① in use by an active owner —— 租约没释放（进程被 kill）
                 //  ② ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED —— 上次启动中途崩了，留下 ~native-exit-unconfirmed 标记
-                // 两种都严格走"PID 已死才清"的自救，遇活进程或未知 I/O 异常立即停止，绝不回退强删活租约！
+                // 两种都严格走"PID 已死才清"的自救，遇活进程立即抛出 ERR_CAMOUFOX_PROFILE_BUSY，绝不回退强删活租约！
                 const msg = String(startErr && startErr.message || '');
                 const recoverable = /in use by an active owner/i.test(msg)
                     || /lease owner could not be verified/i.test(msg)
                     || /invalid camoufox profile lease/i.test(msg)
                     || startErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
                     || /native browser exit is unconfirmed/i.test(msg);
-                if (!recoverable || hasLiveLeaseOwner(profileId, profilesDir || null)) {
+                if (!recoverable) {
                     throw startErr;
                 }
-                if (!clearStaleLease(profileId, log, { profilesDir: profilesDir || null })) {
+                const leaseRecovery = recoverStaleLeaseIfDead(profileId, {
+                    profilesDir: startOpts.profilesDir || null,
+                    log,
+                    originalError: startErr,
+                });
+                if (!leaseRecovery.recovered) {
                     throw startErr;
                 }
                 const retry = new CamoufoxProfile(profileId, startOpts);

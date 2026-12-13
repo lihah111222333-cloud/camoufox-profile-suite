@@ -17,13 +17,27 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn as defaultSpawn } from 'node:child_process';
 import {
+    countLoginCookies,
     inspectProfileLease,
     isProcessAlive,
     normalizeEmail,
     profileIdForAccount
 } from './account-manager-store.mjs';
+import {
+    loadVaultClientConfig,
+    materializeDeviceBundle,
+    readLocalDeviceVaultMeta
+} from './account-vault-client.mjs';
+import {
+    DEFAULT_LEASE_HEARTBEAT_MS,
+    DEFAULT_LEASE_TTL_SEC,
+    VAULT_ERROR_CODES
+} from '../../ops/cloud-server/account-vault-contract.mjs';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 
 export const DEFAULT_STOP_WAIT_MS = 15_000;
 export const DEFAULT_SIGTERM_WAIT_MS = 5_000;
@@ -378,6 +392,12 @@ export function createAccountOpsRunner({
     maxLogAgeMs = MAX_LOG_AGE_MS,
     getStateDir = null,
     getProfilesDir = null,
+    getMode = null,
+    getVaultClient = null,
+    getVaultTransportConfig = null,
+    keeperScriptPath = path.join(HERE, 'account-session-keeper.mjs'),
+    heartbeatMs = DEFAULT_LEASE_HEARTBEAT_MS,
+    leaseTtlSec = DEFAULT_LEASE_TTL_SEC,
     resolveAccountDevice = null,
     listActiveLeasedAccounts = null,
     onJobFinished = null
@@ -452,15 +472,55 @@ export function createAccountOpsRunner({
         return null;
     }
 
+    function writeOfflineDirtyMarker(deviceDir, { email, deviceId }) {
+        if (!deviceDir) return;
+        fs.mkdirSync(deviceDir, { recursive: true, mode: 0o700 });
+        const markerPath = path.join(deviceDir, '.offline-dirty.json');
+        const statePath = path.join(deviceDir, 'storage-state.json');
+        const doc = {
+            email,
+            deviceId,
+            markedAt: new Date().toISOString(),
+            reason: 'offline_emergency_launch',
+            localLoginCookieCount: fs.existsSync(statePath) ? countLoginCookies(statePath) : 0
+        };
+        const tmpPath = path.join(deviceDir, `.offline-dirty.json.tmp-${process.pid}`);
+        try {
+            fs.writeFileSync(tmpPath, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
+            try { fs.chmodSync(tmpPath, 0o600); } catch { /* ignore */ }
+            fs.renameSync(tmpPath, markerPath);
+            try { fs.chmodSync(markerPath, 0o600); } catch { /* ignore */ }
+        } finally {
+            if (fs.existsSync(tmpPath)) {
+                try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+            }
+        }
+    }
+
+    function resolveEffectiveMode(explicitMode = null) {
+        if (explicitMode) {
+            const m = String(explicitMode).trim().toLowerCase();
+            if (m === 'server' || m === 'local') return m;
+        }
+        if (typeof getMode === 'function') {
+            const m = String(getMode() || '').trim().toLowerCase();
+            if (m === 'server' || m === 'local') return m;
+        }
+        return 'local';
+    }
+
     async function runAction({
         email,
         action = 'open_browser',
         nativeProfileId = null,
+        accountId = null,
         profilesDir = null,
         stateDir = null,
         repoRoot = null,
         scriptPath = null,
-        baseEnv = process.env
+        baseEnv = process.env,
+        mode = null,
+        offlineEmergencyConfirm = false
     } = {}) {
         const wantEmail = normalizeEmail(email);
         if (!wantEmail) {
@@ -484,8 +544,9 @@ export function createAccountOpsRunner({
         }
 
         const effProfilesDir = resolveEffectiveProfilesDir(profilesDir);
+        const effStateDir = stateDir || (typeof getStateDir === 'function' ? getStateDir() : null);
         const acctId = profileIdForAccount(wantEmail);
-        const targetProfileId = String(nativeProfileId || '').trim() || acctId;
+        let targetProfileId = String(nativeProfileId || '').trim() || acctId;
 
         // 2) Pre-spawn active lease check (guards against farm/core/account-profile.mjs:723 double-launch bug)
         if (effProfilesDir) {
@@ -517,13 +578,175 @@ export function createAccountOpsRunner({
         }
 
         // 4) Pre-spawn /tmp/hold_quit_<deviceId> cleanup (fail closed if unremovable)
-        const { quitFile } = cleanHoldQuitFileOrThrow(targetProfileId, quitDir);
-        if (acctId !== targetProfileId) {
-            cleanHoldQuitFileOrThrow(acctId, quitDir);
+        const effectiveMode = resolveEffectiveMode(mode);
+        let remoteLease = null;
+        let pulledMeta = null;
+        let offlineEmergencyUsed = false;
+        let uncleanExitWarning = null;
+        const vaultClient = effectiveMode === 'server' && typeof getVaultClient === 'function'
+            ? getVaultClient()
+            : null;
+
+        if (effectiveMode === 'server') {
+            if (!vaultClient || !vaultClient.isConfigured()) {
+                throw Object.assign(
+                    new Error('当前处于服务端模式，但尚未配置 Account Vault 服务端地址与令牌'),
+                    { status: 400, code: VAULT_ERROR_CODES.NOT_CONFIGURED }
+                );
+            }
+            if (!effProfilesDir) {
+                throw Object.assign(new Error('缺少 profilesDir，无法同步设备快照'), {
+                    status: 500,
+                    code: 'PROFILES_DIR_MISSING'
+                });
+            }
+
+            const candidateLeaseToken = crypto.randomBytes(24).toString('hex');
+            let acquired = null;
+            try {
+                acquired = await vaultClient.acquireLease({
+                    accountIdOrEmail: accountId || wantEmail,
+                    deviceId: targetProfileId,
+                    machineId: vaultClient.machineId,
+                    hostname: os.hostname(),
+                    pid: process.pid,
+                    ttlSec: leaseTtlSec,
+                    leaseToken: candidateLeaseToken
+                });
+            } catch (err) {
+                const isOffline = typeof vaultClient.isNetworkFailureError === 'function'
+                    ? vaultClient.isNetworkFailureError(err)
+                    : false;
+                const isUnavailable = isOffline || (err?.status === 503 && err?.code !== VAULT_ERROR_CODES.NOT_CONFIGURED);
+                if (isUnavailable) {
+                    if (!offlineEmergencyConfirm) {
+                        throw Object.assign(
+                            new Error('当前无法连接服务端 Account Vault，为防止双机并发损坏登录态已禁止启动。若确认单机应急启动，请二次确认。'),
+                            {
+                                status: 503,
+                                code: VAULT_ERROR_CODES.OFFLINE_BLOCKED,
+                                requiresEmergencyConfirm: true
+                            }
+                        );
+                    }
+                    const localDeviceDir = path.join(effProfilesDir, targetProfileId);
+                    const hasLocalCache = fs.existsSync(path.join(localDeviceDir, 'profile.json'))
+                        || fs.existsSync(path.join(localDeviceDir, 'storage-state.json'));
+                    if (!hasLocalCache) {
+                        throw Object.assign(
+                            new Error(`离线应急启动失败：本机不存在设备 ${targetProfileId} 的本地缓存`),
+                            { status: 404, code: 'OFFLINE_DEVICE_CACHE_MISSING' }
+                        );
+                    }
+                    writeOfflineDirtyMarker(localDeviceDir, { email: wantEmail, deviceId: targetProfileId });
+                    offlineEmergencyUsed = true;
+                } else {
+                    if (err?.status === 409 || err?.code === VAULT_ERROR_CODES.LEASE_CONFLICT) {
+                        const rawHolder = err?.holder && typeof err.holder === 'object' ? err.holder : null;
+                        const normalizedHolder = rawHolder
+                            ? {
+                                status: rawHolder.status || 'active',
+                                holderMachineId: rawHolder.holderMachineId ?? rawHolder.machineId ?? null,
+                                holderHostname: rawHolder.holderHostname ?? rawHolder.hostname ?? null,
+                                holderPid: rawHolder.holderPid ?? rawHolder.pid ?? null,
+                                holderActor: rawHolder.holderActor ?? rawHolder.actor ?? null,
+                                acquiredAt: rawHolder.acquiredAt ?? null,
+                                lastHeartbeatAt: rawHolder.lastHeartbeatAt ?? null,
+                                expiresAt: rawHolder.expiresAt ?? null,
+                                fencingToken: rawHolder.fencingToken ?? null,
+                                uncleanExitFlag: Boolean(rawHolder.uncleanExitFlag)
+                            }
+                            : null;
+                        throw Object.assign(
+                            new Error(err?.message || '该账号当前正由其他机器持有活跃租约'),
+                            {
+                                status: 409,
+                                code: VAULT_ERROR_CODES.LEASE_CONFLICT,
+                                holder: normalizedHolder
+                            }
+                        );
+                    }
+                    throw err;
+                }
+            }
+
+            if (acquired) {
+                const resolvedAccountId = acquired.accountId || accountId || wantEmail;
+                const resolvedDeviceId = acquired.deviceId || targetProfileId;
+                targetProfileId = resolvedDeviceId;
+                remoteLease = {
+                    accountId: resolvedAccountId,
+                    deviceId: resolvedDeviceId,
+                    leaseToken: acquired.leaseToken || candidateLeaseToken,
+                    fencingToken: acquired.fencingToken,
+                    expiresAt: acquired.expiresAt || null,
+                    previousLeaseExpiredUncleanly: Boolean(acquired.previousLeaseExpiredUncleanly)
+                };
+                if (remoteLease.previousLeaseExpiredUncleanly) {
+                    uncleanExitWarning = '上次租约异常过期未优雅释放，请留意登录态与最近快照时间';
+                }
+
+                try {
+                    const localDevDir = path.join(effProfilesDir, resolvedDeviceId);
+                    const localMeta = readLocalDeviceVaultMeta(localDevDir);
+                    const bundle = await vaultClient.pullDeviceBundle(resolvedDeviceId, {
+                        ifNoneMatch: localMeta?.etag || null,
+                        accountIdOrEmail: resolvedAccountId
+                    });
+                    if (!bundle.notModified) {
+                        materializeDeviceBundle({
+                            profilesDir: effProfilesDir,
+                            deviceId: resolvedDeviceId,
+                            bundle
+                        });
+                    }
+                    pulledMeta = {
+                        revision: bundle?.revision ?? localMeta?.revision ?? null,
+                        etag: bundle?.etag ?? localMeta?.etag ?? null,
+                        notModified: Boolean(bundle?.notModified)
+                    };
+                } catch (pullErr) {
+                    if (pullErr?.status === 404 || pullErr?.code === VAULT_ERROR_CODES.NOT_FOUND) {
+                        pulledMeta = {
+                            revision: 0,
+                            etag: null,
+                            notModified: false,
+                            missingOnServer: true
+                        };
+                    } else {
+                        await vaultClient.releaseLease(remoteLease.accountId, {
+                            leaseToken: remoteLease.leaseToken,
+                            fencingToken: remoteLease.fencingToken,
+                            machineId: vaultClient.machineId
+                        }).catch(() => {});
+                        throw pullErr;
+                    }
+                }
+            }
+        }
+
+        const releaseRemoteLeaseOnAbort = async () => {
+            if (!remoteLease || !vaultClient) return;
+            await vaultClient.releaseLease(remoteLease.accountId, {
+                leaseToken: remoteLease.leaseToken,
+                fencingToken: remoteLease.fencingToken,
+                machineId: vaultClient.machineId
+            }).catch(() => {});
+        };
+
+        let quitFile;
+        try {
+            ({ quitFile } = cleanHoldQuitFileOrThrow(targetProfileId, quitDir));
+            if (acctId !== targetProfileId) {
+                cleanHoldQuitFileOrThrow(acctId, quitDir);
+            }
+        } catch (err) {
+            await releaseRemoteLeaseOnAbort();
+            throw err;
         }
 
         // 5) Prepare 0600 log file under <stateDir>/account-jobs/<deviceId>.log (NO pipes -> zero EPIPE on parent exit)
-        const jobsDir = resolveEffectiveJobsDir({ stateDir, profilesDir: effProfilesDir });
+        const jobsDir = resolveEffectiveJobsDir({ stateDir: effStateDir, profilesDir: effProfilesDir });
         const { logFile, fd } = prepareDeviceLogFile(targetProfileId, jobsDir, {
             maxFilesPerDevice: maxLogFilesPerDevice,
             maxAgeMs: maxLogAgeMs
@@ -532,7 +755,7 @@ export function createAccountOpsRunner({
         const env = buildAccountBrowserEnv({
             baseEnv,
             email: wantEmail,
-            nativeProfileId: nativeProfileId ? targetProfileId : null,
+            nativeProfileId: (nativeProfileId || remoteLease) ? targetProfileId : null,
             profilesDir: effProfilesDir
         });
 
@@ -545,12 +768,80 @@ export function createAccountOpsRunner({
                 detached: true,
                 stdio: ['ignore', fd, fd]
             });
-        } finally {
+        } catch (spawnErr) {
             try { fs.closeSync(fd); } catch { /* ignore */ }
+            await releaseRemoteLeaseOnAbort();
+            throw spawnErr;
         }
+        try { fs.closeSync(fd); } catch { /* ignore */ }
 
         if (typeof child.unref === 'function') {
             child.unref();
+        }
+
+        // Spawn detached session keeper in server mode when remote lease was acquired
+        let keeperPid = null;
+        if (remoteLease && child.pid && keeperScriptPath && fs.existsSync(keeperScriptPath)) {
+            const rawCfg = typeof getVaultTransportConfig === 'function'
+                ? getVaultTransportConfig()
+                : (effStateDir ? loadVaultClientConfig(effStateDir) : {});
+            const keeperJobFile = path.join(
+                jobsDir,
+                `keeper-${sanitizeDeviceId(targetProfileId)}-${crypto.randomBytes(4).toString('hex')}.json`
+            );
+            const keeperPayload = {
+                accountId: remoteLease.accountId,
+                email: wantEmail,
+                deviceId: targetProfileId,
+                profileDir: path.join(effProfilesDir, targetProfileId),
+                browserPid: child.pid,
+                leaseToken: remoteLease.leaseToken,
+                fencingToken: remoteLease.fencingToken,
+                ttlSec: leaseTtlSec,
+                heartbeatMs,
+                baseRevision: pulledMeta?.revision ?? null,
+                quitDir,
+                logFile,
+                vault: {
+                    stateDir: effStateDir,
+                    serverUrl: rawCfg?.serverUrl || vaultClient?.serverUrl || '',
+                    knockToken: rawCfg?._knockToken || rawCfg?.knockToken || '',
+                    tlsFingerprintSha256: rawCfg?.tlsFingerprintSha256 || '',
+                    machineToken: rawCfg?._machineToken || rawCfg?.machineToken || '',
+                    sessionCookie: rawCfg?.sessionCookie || '',
+                    machineId: rawCfg?.machineId || vaultClient?.machineId || '',
+                    allowInsecureTls: Boolean(rawCfg?.allowInsecureTls)
+                }
+            };
+            try {
+                fs.writeFileSync(keeperJobFile, `${JSON.stringify(keeperPayload)}\n`, { mode: 0o600 });
+                try { fs.chmodSync(keeperJobFile, 0o600); } catch { /* ignore */ }
+                const keeperEnv = {
+                    PATH: env.PATH,
+                    HOME: env.HOME,
+                    TMPDIR: env.TMPDIR,
+                    CAMOUFOX_VAULT_KEEPER_JOB: keeperJobFile
+                };
+                const keeperChild = spawnImpl(process.execPath, [keeperScriptPath], {
+                    cwd,
+                    env: keeperEnv,
+                    detached: true,
+                    stdio: ['ignore', 'ignore', 'ignore']
+                });
+                if (typeof keeperChild?.unref === 'function') {
+                    keeperChild.unref();
+                }
+                keeperPid = typeof keeperChild?.pid === 'number' ? keeperChild.pid : null;
+            } catch (keeperErr) {
+                try { if (fs.existsSync(keeperJobFile)) fs.rmSync(keeperJobFile, { force: true }); } catch { /* ignore */ }
+                try {
+                    fs.appendFileSync(
+                        logFile,
+                        `${redactLogLine(`[vault-keeper] spawn failed: ${keeperErr?.message || keeperErr}`)}\n`,
+                        { mode: 0o600 }
+                    );
+                } catch { /* ignore */ }
+            }
         }
 
         const jobId = `acctjob-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
@@ -562,6 +853,7 @@ export function createAccountOpsRunner({
             quitFile,
             logFile,
             pid: typeof child.pid === 'number' ? child.pid : null,
+            keeperPid,
             status: 'running',
             exitCode: null,
             signal: null,
@@ -621,6 +913,10 @@ export function createAccountOpsRunner({
             nativeProfileId: job.nativeProfileId,
             logFile: job.logFile,
             pid: job.pid,
+            keeperPid,
+            mode: effectiveMode,
+            offlineEmergency: offlineEmergencyUsed,
+            uncleanExitWarning,
             status: job.status,
             startedAt: job.startedAt
         };

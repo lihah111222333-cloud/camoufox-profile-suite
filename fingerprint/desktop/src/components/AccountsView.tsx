@@ -8,9 +8,13 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   api,
+  ApiError,
   type AccountActionJob,
   type AccountManagerItem,
   type AccountManagerListResult,
+  type AccountRemoteLeaseInfo,
+  type AccountSyncFlushResult,
+  type AccountVaultConfigStatus,
 } from "../api";
 import { MaskedSecretCell } from "./MaskedSecretCell";
 
@@ -32,6 +36,21 @@ function formatTime(iso: string | null): string {
     return new Date(ts).toLocaleString("zh-CN", {
       month: "2-digit",
       day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function formatHourMinute(iso: string | null | undefined): string {
+  if (!iso) return "未知时间";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  try {
+    return new Date(ts).toLocaleTimeString("zh-CN", {
       hour: "2-digit",
       minute: "2-digit",
       hour12: false,
@@ -104,6 +123,47 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   const [confirmItem, setConfirmItem] = useState<AccountManagerItem | null>(null);
   const [selectedJobId, setSelectedJobId] = useState<string | null>(null);
 
+  const [vaultConfig, setVaultConfig] = useState<AccountVaultConfigStatus | null>(null);
+  const [showVaultConfig, setShowVaultConfig] = useState(false);
+  const [vaultModeDraft, setVaultModeDraft] = useState<"local" | "server">("local");
+  const [vaultServerUrlDraft, setVaultServerUrlDraft] = useState("");
+  const [vaultMachineTokenDraft, setVaultMachineTokenDraft] = useState("");
+  const [vaultKnockTokenDraft, setVaultKnockTokenDraft] = useState("");
+  const [vaultTlsPinDraft, setVaultTlsPinDraft] = useState("");
+  const [vaultInsecureDraft, setVaultInsecureDraft] = useState(false);
+  const [savingVault, setSavingVault] = useState(false);
+  const [syncingFlush, setSyncingFlush] = useState(false);
+  const [flushResult, setFlushResult] = useState<AccountSyncFlushResult | null>(null);
+
+  const [forceReleaseTarget, setForceReleaseTarget] = useState<AccountManagerItem | null>(null);
+  const [forceReleaseReason, setForceReleaseReason] = useState("");
+  const [forceReleasing, setForceReleasing] = useState(false);
+
+  const [emergencyLaunchItem, setEmergencyLaunchItem] = useState<AccountManagerItem | null>(null);
+  const [emergencyConfirmedRisk, setEmergencyConfirmedRisk] = useState(false);
+
+  const [leaseConflictAlert, setLeaseConflictAlert] = useState<{
+    item: AccountManagerItem;
+    message: string;
+    holder: AccountRemoteLeaseInfo | null;
+  } | null>(null);
+
+  const [dirtyResolveTarget, setDirtyResolveTarget] = useState<AccountManagerItem | null>(null);
+  const [resolvingDirty, setResolvingDirty] = useState(false);
+
+  const fetchVaultConfig = useCallback(async (probe = false) => {
+    try {
+      const cfg = await api.accountsVaultConfig(probe ? { probe: true } : {});
+      setVaultConfig(cfg);
+      setVaultModeDraft(cfg.mode);
+      if (cfg.serverUrl) setVaultServerUrlDraft(cfg.serverUrl);
+      if (cfg.tlsFingerprintSha256) setVaultTlsPinDraft(cfg.tlsFingerprintSha256);
+      setVaultInsecureDraft(Boolean(cfg.allowInsecureTls));
+    } catch {
+      // ignore initial vault config probe errors
+    }
+  }, []);
+
   const fetchAll = useCallback(async (forceRefresh = false) => {
     setError(null);
     try {
@@ -126,6 +186,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
 
   useEffect(() => {
     void fetchAll(false);
+    void fetchVaultConfig(false);
   }, []);
 
   const hasRunningJobs = useMemo(
@@ -230,20 +291,163 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
     });
   };
 
-  const executeLaunch = async (item: AccountManagerItem) => {
-    setEmailBusy(item.email, true);
+  const dirtyItems = useMemo(
+    () => (data?.items || []).filter((x) => Boolean(x.dirtyOffline)),
+    [data],
+  );
+
+  const conflictUploads = useMemo(
+    () => (data?.pendingUploads || []).filter((u) => u.conflict),
+    [data],
+  );
+
+  const effectiveMode = data?.mode || vaultConfig?.mode || "local";
+
+  const handleSaveVaultConfig = async () => {
+    setSavingVault(true);
     setError(null);
     setNotice(null);
     try {
-      const res = await api.accountsActionRun({
-        email: item.email,
-        action: "open_browser",
-        nativeProfileId: item.device.primaryNativeProfileId || null,
+      const saved = await api.accountsVaultConfig({
+        save: true,
+        probe: vaultModeDraft === "server",
+        mode: vaultModeDraft,
+        serverUrl: vaultServerUrlDraft.trim(),
+        tlsFingerprintSha256: vaultTlsPinDraft.trim(),
+        allowInsecureTls: vaultInsecureDraft,
+        ...(vaultMachineTokenDraft.trim() ? { machineToken: vaultMachineTokenDraft.trim() } : {}),
+        ...(vaultKnockTokenDraft.trim() ? { knockToken: vaultKnockTokenDraft.trim() } : {}),
       });
-      setSelectedJobId(res.jobId);
-      setNotice(`已启动 ${item.email}（设备 ${res.nativeProfileId}，PID ${res.pid ?? "—"}）`);
+      setVaultConfig(saved);
+      setVaultMachineTokenDraft("");
+      setVaultKnockTokenDraft("");
+      if (saved.mode === "server" && saved.connected === false) {
+        setError(`Vault 配置已保存，但连通测试失败：${saved.probeError || "请检查地址与令牌"}`);
+      } else {
+        setNotice(
+          saved.mode === "server"
+            ? `已切换至服务端 Vault 模式（${saved.actor ? `已认证：${saved.actor}` : saved.serverUrl}）`
+            : "已切换至本地模式",
+        );
+        setShowVaultConfig(false);
+      }
       await fetchAll(true);
     } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSavingVault(false);
+    }
+  };
+
+  const handleSyncFlush = async () => {
+    setSyncingFlush(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.accountsSyncFlush();
+      setFlushResult(res);
+      setNotice(`同步队列刷新完成：成功回传 ${res.flushed} 条，剩余 ${res.remaining} 条`);
+      await fetchAll(true);
+      await fetchVaultConfig(false);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSyncingFlush(false);
+    }
+  };
+
+  const handleForceReleaseSubmit = async () => {
+    if (!forceReleaseTarget) return;
+    const reason = forceReleaseReason.trim();
+    if (!reason) {
+      setError("请填写强制释放租约的原因");
+      return;
+    }
+    setForceReleasing(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.accountsLeaseForceRelease({
+        accountId: forceReleaseTarget.id || forceReleaseTarget.email,
+        email: forceReleaseTarget.email,
+        reason,
+      });
+      setNotice(`已强制释放 ${forceReleaseTarget.email} 的远端租约（fencing token 已递增，旧机器将被拒绝回传）`);
+      setForceReleaseTarget(null);
+      setForceReleaseReason("");
+      setLeaseConflictAlert(null);
+      await fetchAll(true);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setForceReleasing(false);
+    }
+  };
+
+  const handleResolveDirty = async (decision: "discard" | "overwrite_server") => {
+    if (!dirtyResolveTarget?.device?.primaryNativeProfileId) return;
+    setResolvingDirty(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.accountsSyncFlush({
+        resolveDirty: {
+          deviceId: dirtyResolveTarget.device.primaryNativeProfileId,
+          decision,
+          accountIdOrEmail: dirtyResolveTarget.id || dirtyResolveTarget.email,
+        },
+      });
+      setNotice(
+        decision === "overwrite_server"
+          ? `已使用本机离线应急状态强制覆盖服务端：${dirtyResolveTarget.email}`
+          : `已放弃本地离线应急改动并重新拉取服务端快照：${dirtyResolveTarget.email}`,
+      );
+      setDirtyResolveTarget(null);
+      await fetchAll(true);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setResolvingDirty(false);
+    }
+  };
+
+  const executeLaunch = async (item: AccountManagerItem, offlineEmergencyConfirm = false) => {
+    setEmailBusy(item.email, true);
+    setError(null);
+    setNotice(null);
+    setLeaseConflictAlert(null);
+    try {
+      const res = await api.accountsActionRun({
+        email: item.email,
+        accountId: item.id || null,
+        action: "open_browser",
+        nativeProfileId: item.device.primaryNativeProfileId || null,
+        offlineEmergencyConfirm,
+      });
+      setSelectedJobId(res.jobId);
+      const extraWarn = res.uncleanExitWarning ? ` · 注意：${res.uncleanExitWarning}` : "";
+      const emgTag = res.offlineEmergency ? " [离线应急单机启动]" : "";
+      setNotice(`已启动 ${item.email}（设备 ${res.nativeProfileId}，PID ${res.pid ?? "—"}${emgTag}${extraWarn}）`);
+      await fetchAll(true);
+    } catch (e: unknown) {
+      if (e instanceof ApiError) {
+        const body = e.body && typeof e.body === "object" ? (e.body as Record<string, unknown>) : null;
+        if (e.code === "vault_offline_blocked" || body?.requiresEmergencyConfirm === true) {
+          setEmergencyLaunchItem(item);
+          setEmergencyConfirmedRisk(false);
+          return;
+        }
+        if (e.code === "vault_lease_conflict" || e.status === 409) {
+          const holder = (body?.holder as AccountRemoteLeaseInfo | null) || item.remoteLease || null;
+          setLeaseConflictAlert({
+            item,
+            message: e.message || "该账号当前正由其他机器持有活跃租约",
+            holder,
+          });
+          await fetchAll(true);
+          return;
+        }
+      }
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       setEmailBusy(item.email, false);
@@ -325,6 +529,52 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
           <button
             type="button"
             className="ghost"
+            onClick={() => {
+              const next = !showVaultConfig;
+              setShowVaultConfig(next);
+              if (next) void fetchVaultConfig(false);
+            }}
+          >
+            {showVaultConfig ? "收起 Vault 配置" : "Vault 配置"}
+          </button>
+          <span
+            className="badge"
+            style={{
+              padding: "3px 8px",
+              borderRadius: 999,
+              fontSize: 11,
+              fontWeight: 600,
+              border: "1px solid var(--line-strong)",
+              background: effectiveMode === "server" ? "var(--raised)" : "var(--surface)",
+              color: data?.offline
+                ? "var(--warn)"
+                : effectiveMode === "server"
+                  ? "var(--ok)"
+                  : "var(--text-dim)",
+            }}
+          >
+            {effectiveMode === "server"
+              ? data?.offline
+                ? "服务端 Vault · 离线只读"
+                : "服务端 Vault · 在线"
+              : "本地文件模式"}
+          </span>
+          {effectiveMode === "server" && ((data?.pendingUploadsCount ?? 0) > 0 || dirtyItems.length > 0) && (
+            <button
+              type="button"
+              className="ghost"
+              disabled={syncingFlush || Boolean(data?.offline)}
+              onClick={() => void handleSyncFlush()}
+              title="补推本地离线/失败待回传快照队列"
+            >
+              {syncingFlush
+                ? "同步中…"
+                : `待同步 (${(data?.pendingUploadsCount ?? 0) + dirtyItems.length})`}
+            </button>
+          )}
+          <button
+            type="button"
+            className="ghost"
             onClick={() => setShowPathConfig((v) => !v)}
           >
             {showPathConfig ? "收起路径配置" : "数据路径"}
@@ -335,6 +585,284 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
           {data?.generatedAt ? `更新时间：${formatTime(data.generatedAt)}` : ""}
         </div>
       </div>
+
+      {/* Offline read-only banner */}
+      {data?.offline && (
+        <div
+          style={{
+            padding: "9px 12px",
+            borderRadius: "var(--r-sm)",
+            border: "1px solid var(--warn)",
+            background: "var(--raised)",
+            color: "var(--warn)",
+            fontSize: 12,
+            fontWeight: 600,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 10,
+            flexWrap: "wrap",
+          }}
+        >
+          <span>
+            离线模式：数据截至 {formatHourMinute(data.cachedAt)}，仅供查看，操作已锁定（密文禁止离线读取；启动浏览器默认禁用以防双机并发）
+          </span>
+          {data.offlineError && (
+            <span style={{ fontWeight: 400, color: "var(--text-dim)", fontSize: 11 }}>
+              {data.offlineError}
+            </span>
+          )}
+        </div>
+      )}
+
+      {/* Lease conflict alert */}
+      {leaseConflictAlert && (
+        <div
+          style={{
+            padding: "10px 12px",
+            borderRadius: "var(--r-sm)",
+            border: "1px solid var(--accent)",
+            background: "var(--accent-dim)",
+            color: "var(--text)",
+            fontSize: 12,
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div>
+            <strong>跨机租约冲突</strong>（<span style={{ fontFamily: "var(--mono)" }}>{leaseConflictAlert.item.email}</span>）：
+            {leaseConflictAlert.message}
+            {leaseConflictAlert.holder && (
+              <div style={{ marginTop: 4, fontSize: 11, color: "var(--text-dim)" }}>
+                当前持锁方：
+                {leaseConflictAlert.holder.holderHostname ||
+                  leaseConflictAlert.holder.hostname ||
+                  leaseConflictAlert.holder.holderMachineId ||
+                  leaseConflictAlert.holder.machineId ||
+                  "未知主机"}{" "}
+                · 操作人 {leaseConflictAlert.holder.holderActor || leaseConflictAlert.holder.actor || "—"} · PID{" "}
+                {leaseConflictAlert.holder.holderPid ?? leaseConflictAlert.holder.pid ?? "—"} · 租约到期{" "}
+                {formatTime(leaseConflictAlert.holder.expiresAt)}
+              </div>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 6 }}>
+            <button
+              type="button"
+              className="danger"
+              style={{ padding: "4px 10px", fontSize: 11 }}
+              onClick={() => {
+                setForceReleaseTarget(leaseConflictAlert.item);
+                setForceReleaseReason("");
+              }}
+            >
+              管理员强制释放
+            </button>
+            <button
+              type="button"
+              className="ghost"
+              style={{ padding: "4px 8px", fontSize: 11 }}
+              onClick={() => setLeaseConflictAlert(null)}
+            >
+              关闭
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Sync / offline-dirty conflict alert */}
+      {(conflictUploads.length > 0 || (flushResult?.conflicts?.length ?? 0) > 0 || dirtyItems.length > 0) && (
+        <div
+          style={{
+            padding: "9px 12px",
+            borderRadius: "var(--r-sm)",
+            border: "1px solid var(--warn)",
+            background: "var(--raised)",
+            fontSize: 12,
+            display: "flex",
+            flexDirection: "column",
+            gap: 4,
+          }}
+        >
+          <div style={{ fontWeight: 600, color: "var(--warn)" }}>
+            存在待人工裁决的离线改动或版本冲突（禁止自动覆盖服务端）
+          </div>
+          {dirtyItems.map((dItem) => (
+            <div key={dItem.email} style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <span style={{ fontFamily: "var(--mono)" }}>{dItem.email}</span>
+              <span style={{ color: "var(--text-dim)", fontSize: 11 }}>
+                离线应急启动时间 {formatTime(dItem.dirtyOffline?.markedAt || null)} · 本地 SID {dItem.dirtyOffline?.localLoginCookieCount ?? "?"} / 服务端 SID {dItem.device.loginCookieCount}
+              </span>
+              <button
+                type="button"
+                className="ghost"
+                style={{ padding: "2px 8px", fontSize: 11 }}
+                disabled={Boolean(data?.offline)}
+                onClick={() => setDirtyResolveTarget(dItem)}
+              >
+                对比与裁决
+              </button>
+            </div>
+          ))}
+          {conflictUploads.map((cu) => (
+            <div key={cu.deviceId} style={{ fontSize: 11, color: "var(--text-dim)" }}>
+              设备 <span style={{ fontFamily: "var(--mono)" }}>{cu.deviceId}</span> 回传冲突：{cu.lastError || cu.lastErrorCode}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Vault configuration drawer */}
+      {showVaultConfig && (
+        <div
+          style={{
+            padding: 14,
+            borderRadius: "var(--r)",
+            border: "1px solid var(--line-strong)",
+            background: "var(--surface)",
+            display: "flex",
+            flexDirection: "column",
+            gap: 10,
+          }}
+        >
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+            <strong>Account Vault 服务端存储配置</strong>
+            {vaultConfig?.machineId && (
+              <span style={{ fontSize: 11, color: "var(--text-faint)", fontFamily: "var(--mono)" }}>
+                本机 ID：{vaultConfig.machineId}
+              </span>
+            )}
+          </div>
+          <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap", fontSize: 12 }}>
+            <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+              <input
+                type="radio"
+                name="vaultMode"
+                checked={vaultModeDraft === "local"}
+                onChange={() => setVaultModeDraft("local")}
+              />
+              本地模式（local）
+            </label>
+            <label style={{ display: "flex", alignItems: "center", gap: 5, cursor: "pointer" }}>
+              <input
+                type="radio"
+                name="vaultMode"
+                checked={vaultModeDraft === "server"}
+                onChange={() => setVaultModeDraft("server")}
+              />
+              服务端统一账号池（server）
+            </label>
+          </div>
+          {vaultModeDraft === "server" && (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))", gap: 8 }}>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span style={{ color: "var(--text-dim)" }}>服务端地址（serverUrl）</span>
+                <input
+                  type="text"
+                  value={vaultServerUrlDraft}
+                  onChange={(e) => setVaultServerUrlDraft(e.target.value)}
+                  placeholder="https://156.240.236.16:8443"
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--line-strong)",
+                    background: "var(--bg)",
+                    fontFamily: "var(--mono)",
+                    fontSize: 12,
+                  }}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span style={{ color: "var(--text-dim)" }}>
+                  机器令牌 {vaultConfig?.hasMachineToken ? `（已保存：${vaultConfig.tokenPrefix}…，留空保持不变）` : "（cfx_m_...）"}
+                </span>
+                <input
+                  type="password"
+                  value={vaultMachineTokenDraft}
+                  onChange={(e) => setVaultMachineTokenDraft(e.target.value)}
+                  placeholder={vaultConfig?.hasMachineToken ? "已保存，输入新令牌可覆盖" : "粘贴 cfx_m_... 机器令牌"}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--line-strong)",
+                    background: "var(--bg)",
+                    fontFamily: "var(--mono)",
+                    fontSize: 12,
+                  }}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span style={{ color: "var(--text-dim)" }}>
+                  敲门令牌 {vaultConfig?.hasKnockToken ? "（已保存，留空保持不变）" : "（可选，Knock Token）"}
+                </span>
+                <input
+                  type="password"
+                  value={vaultKnockTokenDraft}
+                  onChange={(e) => setVaultKnockTokenDraft(e.target.value)}
+                  placeholder={vaultConfig?.hasKnockToken ? "已保存，输入可更新" : "可选敲门 Token"}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--line-strong)",
+                    background: "var(--bg)",
+                    fontFamily: "var(--mono)",
+                    fontSize: 12,
+                  }}
+                />
+              </label>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span style={{ color: "var(--text-dim)" }}>TLS SHA-256 指纹 Pin（可选）</span>
+                <input
+                  type="text"
+                  value={vaultTlsPinDraft}
+                  onChange={(e) => setVaultTlsPinDraft(e.target.value)}
+                  placeholder="AA:BB:CC:..."
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--line-strong)",
+                    background: "var(--bg)",
+                    fontFamily: "var(--mono)",
+                    fontSize: 12,
+                  }}
+                />
+              </label>
+            </div>
+          )}
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 }}>
+            {vaultModeDraft === "server" ? (
+              <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12, color: "var(--text-dim)" }}>
+                <input
+                  type="checkbox"
+                  checked={vaultInsecureDraft}
+                  onChange={(e) => setVaultInsecureDraft(e.target.checked)}
+                />
+                允许自签名测试证书（未配置 TLS Pin 时）
+              </label>
+            ) : <span />}
+            <div style={{ display: "flex", gap: 8 }}>
+              <button
+                type="button"
+                className="ghost"
+                onClick={() => setShowVaultConfig(false)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="primary"
+                disabled={savingVault}
+                onClick={() => void handleSaveVaultConfig()}
+              >
+                {savingVault ? "保存并测试…" : vaultModeDraft === "server" ? "保存并验证连接" : "保存并切回本地"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Notices & errors */}
       {error && (
@@ -366,8 +894,8 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         </div>
       )}
 
-      {/* Unconfigured or editable farmRootPath panel */}
-      {(!loading && data && !data.configured) || showPathConfig ? (
+      {/* Unconfigured or editable farmRootPath panel (local mode, or explicit toggle) */}
+      {(!loading && data && !data.configured && data.mode !== "server") || showPathConfig ? (
         <div
           style={{
             padding: 14,
@@ -417,6 +945,33 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               {savingPath ? "保存中…" : "保存路径并加载"}
             </button>
           </div>
+        </div>
+      ) : null}
+
+      {/* Server mode unconfigured or offline-without-cache prompt */}
+      {!loading && data && !data.configured && data.mode === "server" && !showVaultConfig ? (
+        <div
+          style={{
+            padding: 16,
+            borderRadius: "var(--r)",
+            border: "1px solid var(--line-strong)",
+            background: "var(--surface)",
+            display: "flex",
+            justifyContent: "space-between",
+            alignItems: "center",
+            gap: 12,
+            flexWrap: "wrap",
+          }}
+        >
+          <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+            <strong>{data.offline ? "服务端暂不可达且尚无本地离线缓存" : "尚未完成 Account Vault 服务端配置"}</strong>
+            <span style={{ fontSize: 12, color: "var(--text-dim)" }}>
+              {data.guide || "请点击右侧按钮填写服务端地址（serverUrl）与机器令牌（cfx_m_...）。"}
+            </span>
+          </div>
+          <button type="button" className="primary" onClick={() => setShowVaultConfig(true)}>
+            配置 Account Vault
+          </button>
         </div>
       ) : null}
 
@@ -790,6 +1345,43 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                       <div style={{ color: lease.color, fontWeight: item.device.leaseStatus === "active" ? 600 : 400 }}>
                         {lease.text}
                       </div>
+                      {item.remoteLease?.status === "active" && (
+                        <div style={{ fontSize: 11, color: "var(--text-dim)", marginTop: 2 }}>
+                          <div>
+                            持锁：{item.remoteLease.holderHostname || item.remoteLease.holderMachineId || "未知"}
+                            {item.remoteLease.holderActor ? ` (${item.remoteLease.holderActor})` : ""}
+                          </div>
+                          <div style={{ color: "var(--text-faint)" }}>
+                            PID {item.remoteLease.holderPid ?? "—"} · 过期 {formatTime(item.remoteLease.expiresAt)}
+                          </div>
+                          {item.remoteLease.uncleanExitFlag && (
+                            <div style={{ color: "var(--warn)" }}>上次异常过期</div>
+                          )}
+                          {!data?.offline && (
+                            <button
+                              type="button"
+                              className="ghost"
+                              style={{ padding: "1px 6px", fontSize: 10, marginTop: 3, color: "var(--accent)" }}
+                              onClick={() => {
+                                setForceReleaseTarget(item);
+                                setForceReleaseReason("");
+                              }}
+                            >
+                              强制释放
+                            </button>
+                          )}
+                        </div>
+                      )}
+                      {item.dirtyOffline && (
+                        <div style={{ fontSize: 11, color: "var(--warn)", marginTop: 2 }}>
+                          离线应急待裁决
+                        </div>
+                      )}
+                      {item.pendingUpload && (
+                        <div style={{ fontSize: 11, color: item.pendingUpload.conflict ? "var(--accent)" : "var(--warn)", marginTop: 2 }}>
+                          {item.pendingUpload.conflict ? "回传冲突" : "待补推同步"}
+                        </div>
+                      )}
                       <div style={{ fontSize: 11, color: "var(--text-faint)", marginTop: 2 }}>
                         {formatTime(item.lastCheckedAt)}
                       </div>
@@ -1017,6 +1609,176 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               >
                 确认继续启动
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Offline emergency double-confirm modal */}
+      {emergencyLaunchItem && (
+        <div className="scrim" onClick={() => setEmergencyLaunchItem(null)}>
+          <div
+            className="modal"
+            style={{ maxWidth: 480 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modalHead">
+              <h2>离线应急单机启动二次确认</h2>
+            </div>
+            <div className="modalBody" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div>
+                无法连接服务端 Account Vault，无法为账号{" "}
+                <strong style={{ fontFamily: "var(--mono)" }}>{emergencyLaunchItem.email}</strong>{" "}
+                获取分布式租约。
+              </div>
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: "var(--r-sm)",
+                  border: "1px solid var(--accent)",
+                  background: "var(--accent-dim)",
+                  fontSize: 12,
+                }}
+              >
+                <strong>风险警告</strong>：如果另一台机器当前同时打开了同一个账号，离线强行启动会导致 Google 风控或双机登录态互相覆盖。仅限确认没有其他机器占用时应急使用。
+              </div>
+              <div style={{ fontSize: 12, color: "var(--text-dim)" }}>
+                启动后本地设备会被标记为 <code style={{ fontFamily: "var(--mono)" }}>.offline-dirty.json</code>，恢复联网后不会自动覆盖服务端，须人工对比确认。
+              </div>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={emergencyConfirmedRisk}
+                  onChange={(e) => setEmergencyConfirmedRisk(e.target.checked)}
+                />
+                我已确认离线应急单机启动风险，确认当前仅本机操作此账号
+              </label>
+            </div>
+            <div className="modalFoot">
+              <button type="button" className="ghost" onClick={() => setEmergencyLaunchItem(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={!emergencyConfirmedRisk}
+                onClick={() => {
+                  const target = emergencyLaunchItem;
+                  setEmergencyLaunchItem(null);
+                  setEmergencyConfirmedRisk(false);
+                  void executeLaunch(target, true);
+                }}
+              >
+                确认离线应急启动
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Admin force-release lease modal */}
+      {forceReleaseTarget && (
+        <div className="scrim" onClick={() => setForceReleaseTarget(null)}>
+          <div
+            className="modal"
+            style={{ maxWidth: 460 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modalHead">
+              <h2>管理员强制释放远端租约</h2>
+            </div>
+            <div className="modalBody" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div>
+                将强制收回账号{" "}
+                <strong style={{ fontFamily: "var(--mono)" }}>{forceReleaseTarget.email}</strong>{" "}
+                的跨机租约并递增 fencing token（旧机器后续心跳/上传将被服务端 409 拒绝并触发退出）。
+              </div>
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span>释放原因（必填，将记入不可变审计日志）</span>
+                <input
+                  type="text"
+                  value={forceReleaseReason}
+                  onChange={(e) => setForceReleaseReason(e.target.value)}
+                  placeholder="例如：Mac-A 已关机或进程卡死，接管继续操作"
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--line-strong)",
+                    background: "var(--bg)",
+                    fontSize: 12,
+                  }}
+                />
+              </label>
+            </div>
+            <div className="modalFoot">
+              <button type="button" className="ghost" onClick={() => setForceReleaseTarget(null)}>
+                取消
+              </button>
+              <button
+                type="button"
+                className="danger"
+                disabled={forceReleasing || !forceReleaseReason.trim()}
+                onClick={() => void handleForceReleaseSubmit()}
+              >
+                {forceReleasing ? "释放中…" : "确认强制释放"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Offline dirty state comparison & resolution modal */}
+      {dirtyResolveTarget && (
+        <div className="scrim" onClick={() => setDirtyResolveTarget(null)}>
+          <div
+            className="modal"
+            style={{ maxWidth: 480 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modalHead">
+              <h2>离线应急改动差异裁决</h2>
+            </div>
+            <div className="modalBody" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+              <div>
+                账号 <strong style={{ fontFamily: "var(--mono)" }}>{dirtyResolveTarget.email}</strong>{" "}
+                （设备 <span style={{ fontFamily: "var(--mono)" }}>{dirtyResolveTarget.device.primaryNativeProfileId}</span>）存在离线应急标记：
+              </div>
+              <div
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: "var(--r-sm)",
+                  border: "1px solid var(--line-strong)",
+                  background: "var(--bg)",
+                  fontSize: 12,
+                }}
+              >
+                <div>本机离线应急时间：{formatTime(dirtyResolveTarget.dirtyOffline?.markedAt || null)}</div>
+                <div>本机登录 Cookie：{dirtyResolveTarget.dirtyOffline?.localLoginCookieCount ?? "未知"} 条</div>
+                <div>服务端登录 Cookie：{dirtyResolveTarget.device.loginCookieCount} 条（good：{dirtyResolveTarget.device.goodCookieCount}）</div>
+              </div>
+            </div>
+            <div className="modalFoot" style={{ justifyContent: "space-between" }}>
+              <button type="button" className="ghost" onClick={() => setDirtyResolveTarget(null)}>
+                暂不处理
+              </button>
+              <div style={{ display: "flex", gap: 8 }}>
+                <button
+                  type="button"
+                  className="ghost"
+                  disabled={resolvingDirty}
+                  onClick={() => void handleResolveDirty("discard")}
+                >
+                  放弃本地并重拉服务端
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  disabled={resolvingDirty}
+                  onClick={() => void handleResolveDirty("overwrite_server")}
+                >
+                  用本机覆盖服务端
+                </button>
+              </div>
             </div>
           </div>
         </div>
