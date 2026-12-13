@@ -15,7 +15,6 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import pg from 'pg';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -63,11 +62,13 @@ function resolvePgImage() {
 }
 
 async function waitForPostgresReady(pgUrl, containerName, timeoutMs = 45_000) {
+    const pgMod = await import('pg');
+    const PgClient = pgMod.Client || pgMod.default?.Client;
     const deadline = Date.now() + timeoutMs;
     let lastErr = null;
     while (Date.now() < deadline) {
         try {
-            const client = new pg.Client({
+            const client = new PgClient({
                 connectionString: pgUrl,
                 connectionTimeoutMillis: 2000,
                 statement_timeout: 3000
