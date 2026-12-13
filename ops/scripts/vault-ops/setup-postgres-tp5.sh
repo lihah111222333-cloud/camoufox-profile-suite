@@ -13,7 +13,7 @@ umask 077
 
 CONFIRM=""
 PG_MAJOR="${PG_MAJOR:-16}"
-PG_CLUSTER="${PG_CLUSTER:-camoufox-vault}"
+PG_CLUSTER="${PG_CLUSTER:-camoufox_vault}"
 PG_PORT="${PG_PORT:-15432}"
 PG_DB="${PG_DB:-camoufox_vault}"
 PG_MIGRATOR_ROLE="${PG_MIGRATOR_ROLE:-camoufox_vault_migrator}"
@@ -66,8 +66,8 @@ if [[ ! "${PG_MAJOR}" =~ ^[0-9]+$ ]]; then
     echo "Invalid PG_MAJOR: ${PG_MAJOR}" >&2
     exit 2
 fi
-if [[ ! "${PG_CLUSTER}" =~ ^[a-zA-Z0-9_-]{1,48}$ ]]; then
-    echo "Invalid PG_CLUSTER: ${PG_CLUSTER}" >&2
+if [[ ! "${PG_CLUSTER}" =~ ^[a-zA-Z0-9_]{1,48}$ ]]; then
+    echo "Invalid PG_CLUSTER: ${PG_CLUSTER} (must not contain dashes; systemd postgresql@%I breaks on '-')" >&2
     exit 2
 fi
 if [[ ! "${PG_DB}" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; then
@@ -131,6 +131,16 @@ if ! pg_lsclusters -h | awk '{print $1, $2}' | grep -qx "${PG_MAJOR} ${PG_CLUSTE
 fi
 
 PG_CONF_DIR="/etc/postgresql/${PG_MAJOR}/${PG_CLUSTER}"
+mkdir -p "${PG_CONF_DIR}/conf.d"
+chown postgres:postgres "${PG_CONF_DIR}/conf.d"
+chmod 0750 "${PG_CONF_DIR}/conf.d"
+if ! grep -qE "^[[:space:]]*include_dir[[:space:]]*=[[:space:]]*'conf\\.d'" "${PG_CONF_DIR}/postgresql.conf"; then
+    printf "\ninclude_dir = 'conf.d'\n" >> "${PG_CONF_DIR}/postgresql.conf"
+fi
+cat >"/etc/tmpfiles.d/camoufox-vault-pg.conf" <<EOF
+d ${PG_SOCKET_DIR} 0750 postgres postgres -
+EOF
+chmod 0644 "/etc/tmpfiles.d/camoufox-vault-pg.conf"
 cat >"${PG_CONF_DIR}/conf.d/99-camoufox-vault.conf" <<EOF
 listen_addresses = '127.0.0.1'
 port = ${PG_PORT}
@@ -155,7 +165,8 @@ EOF
 chown postgres:postgres "${PG_CONF_DIR}/pg_hba.conf" "${PG_CONF_DIR}/conf.d/99-camoufox-vault.conf"
 chmod 0640 "${PG_CONF_DIR}/pg_hba.conf" "${PG_CONF_DIR}/conf.d/99-camoufox-vault.conf"
 
-systemctl enable --now "postgresql@${PG_MAJOR}-${PG_CLUSTER}.service"
+systemctl enable "postgresql@${PG_MAJOR}-${PG_CLUSTER}.service"
+systemctl restart "postgresql@${PG_MAJOR}-${PG_CLUSTER}.service"
 
 # 5. Generate strong random passwords for migrator (root-only 0400) & minimal app role (gw-readable 0440)
 APP_ENV="${VAULT_ETC_DIR}/pg-app.env"

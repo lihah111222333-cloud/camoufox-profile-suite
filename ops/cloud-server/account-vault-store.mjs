@@ -482,7 +482,7 @@ export function createAccountVaultStore({
             const probe = await db.query(
                 `SELECT (
                     to_regclass('vault.accounts') IS NOT NULL
-                    AND to_regclass('vault.leases') IS NOT NULL
+                    AND to_regclass('vault.account_leases') IS NOT NULL
                     AND to_regclass('vault.audit_logs') IS NOT NULL
                     AND to_regclass('vault.machine_tokens') IS NOT NULL
                 ) AS ready`
