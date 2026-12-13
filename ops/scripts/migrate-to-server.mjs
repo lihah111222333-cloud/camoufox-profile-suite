@@ -92,16 +92,28 @@ export function stripLocalPathsFromProfileSpec(profileSpec) {
     return cloned;
 }
 
-export function countLoginCookiesFromObject(storageState) {
+export function countLoginCookiesFromObject(storageState, nowMs = Date.now()) {
     const cookies = Array.isArray(storageState?.cookies) ? storageState.cookies : [];
-    let count = 0;
+    const seen = new Set();
+    const nowSec = nowMs / 1000;
     for (const c of cookies) {
         const name = String(c?.name || '');
         if (!name || !GOOGLE_LOGIN_COOKIE_NAMES.has(name)) continue;
         if (c?.value === undefined || c?.value === null || String(c.value) === '') continue;
-        count += 1;
+        const domain = String(c?.domain || '').trim().toLowerCase();
+        if (domain) {
+            const normDomain = domain.startsWith('.') ? domain.slice(1) : domain;
+            const isGoogleDomain = normDomain === 'google.com'
+                || normDomain.endsWith('.google.com')
+                || normDomain === 'youtube.com'
+                || normDomain.endsWith('.youtube.com');
+            if (!isGoogleDomain) continue;
+        }
+        const exp = Number(c?.expires);
+        if (Number.isFinite(exp) && exp > 0 && exp <= nowSec) continue;
+        seen.add(`${domain}::${name}`);
     }
-    return count;
+    return seen.size;
 }
 
 function readJsonlRows(filePath) {
@@ -345,6 +357,7 @@ export function buildLocalMigrationPlan({
 
         const rec = ledgerByEmail.get(email) || {
             stage: null,
+            lastEvent: null,
             gmailOk: null,
             nativeProfile: null,
             exit: null,
@@ -358,11 +371,13 @@ export function buildLocalMigrationPlan({
             modelsCount: null,
             recoveryPhone: null,
             recoveryEmail: null,
+            risk: null,
             riskFlags: [],
             cooldownUntil: null,
             lastCheckedAt: null,
         };
         rec.stage = pickStr(clean.stage, rec.stage);
+        rec.lastEvent = pickStr(clean.event, rec.lastEvent);
         if (typeof clean.gmailOk === 'boolean') rec.gmailOk = clean.gmailOk;
         rec.nativeProfile = pickStr(clean.nativeProfile || clean.native_profile, rec.nativeProfile);
         rec.exit = pickStr(clean.exit, rec.exit);
@@ -379,10 +394,14 @@ export function buildLocalMigrationPlan({
         rec.recoveryPhone = pickStr(clean.recoveryPhone || clean.recovery_phone, rec.recoveryPhone);
         rec.recoveryEmail = pickStr(clean.recoveryEmail || clean.recovery_email, rec.recoveryEmail);
         if (clean.event === 'risk-cleared' && !clean.risk) {
+            rec.risk = null;
             rec.riskFlags = [];
         } else if (clean.risk) {
             const flag = String(clean.risk).trim();
-            if (flag && !rec.riskFlags.includes(flag)) rec.riskFlags.push(flag);
+            if (flag) {
+                rec.risk = flag;
+                if (!rec.riskFlags.includes(flag)) rec.riskFlags.push(flag);
+            }
         }
         if (Object.prototype.hasOwnProperty.call(clean, 'cooldownUntil') && clean.cooldownUntil === null) {
             rec.cooldownUntil = null;
@@ -530,6 +549,7 @@ export function buildLocalMigrationPlan({
                 : null,
             accountPatch: {
                 stage: ledger?.stage || (cred?.password && cred?.totpSecret ? '2fa_bound' : 'created'),
+                lastEvent: ledger?.lastEvent || null,
                 gmailOk: ledger ? ledger.gmailOk : null,
                 primaryDeviceId: selectedDevice ? selectedDevice.id : null,
                 exitSn,
@@ -544,6 +564,7 @@ export function buildLocalMigrationPlan({
                 validationRequired: Boolean(tok?.validationRequired || ledger?.validationRequired),
                 projectId: tok?.projectId || ledger?.projectId || null,
                 modelsCount: tok?.modelsCount ?? ledger?.modelsCount ?? null,
+                risk: ledger?.risk || null,
                 riskFlags: ledger?.riskFlags || [],
                 cooldownUntil: ledger?.cooldownUntil || null,
                 lastCheckedAt: latestIso(
@@ -578,6 +599,7 @@ export function buildLocalMigrationPlan({
         activeLocalLeases: accounts.filter((a) => a.device?.leaseStatus === 'active').length,
         totalEvents: accounts.reduce((sum, a) => sum + a.events.length, 0),
         totalPhoneEvents: accounts.reduce((sum, a) => sum + a.phoneEvents.length, 0),
+        unlinkedPhoneEventsCount: unlinkedPhoneEvents.length,
         strippedSecretFieldsFromQr: strippedSecretCount,
         totalCoreDeviceBytes: accounts.reduce((sum, a) => sum + (a.device?.coreBytes || 0), 0),
         excludedTrafficBytes: accounts.reduce((sum, a) => sum + (a.device?.excludedBytes || 0), 0),
@@ -644,13 +666,14 @@ export async function applyMigration({
             machineId,
         });
 
-        // 2. Append remaining historical sanitized events & phone usage idempotently
+        // 2. Append remaining historical sanitized events & phone usage idempotently without clobbering final projections
         let extraEventsSynced = 0;
         for (let i = 1; i < acct.events.length; i += 1) {
             await vaultClient.ingestAccount({
                 email: acct.email,
                 acctId: acct.acctId,
                 event: acct.events[i],
+                historicalEventOnly: true,
                 machineId,
             });
             extraEventsSynced += 1;
@@ -660,6 +683,7 @@ export async function applyMigration({
                 email: acct.email,
                 acctId: acct.acctId,
                 phoneUsage: acct.phoneEvents[i],
+                historicalEventOnly: true,
                 machineId,
             });
         }
@@ -747,6 +771,12 @@ export async function verifyMigration({
                 if (local.device.loginCookieCount > 0 && (bundle?.loginCookieCount ?? 0) === 0) {
                     issues.push('login_cookies_lost');
                 }
+                if (
+                    local.device.goodCookieCount >= GOOD_STATE_MIN_LOGIN_COOKIES
+                    && (bundle?.goodCookieCount ?? 0) < GOOD_STATE_MIN_LOGIN_COOKIES
+                ) {
+                    issues.push('good_snapshot_cookies_lost');
+                }
             }
         }
         if (issues.length > 0) mismatchCount += 1;
@@ -809,6 +839,7 @@ async function resolveVaultClientFromCli(opts) {
             || path.join(os.homedir(), '.local', 'state', 'gmail-account-creator'));
     return mod.createAccountVaultClient({
         stateDir: defaultVaultStateDir,
+        ...(opts.vaultConfigPath ? { configFilePath: path.resolve(opts.vaultConfigPath) } : {}),
         ...(opts.serverUrl ? { serverUrl: opts.serverUrl } : {}),
         ...(opts.machineToken ? { machineToken: opts.machineToken } : {}),
         ...(opts.insecure ? { allowInsecureTls: true } : {}),

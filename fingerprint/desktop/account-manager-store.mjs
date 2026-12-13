@@ -1031,6 +1031,9 @@ export function createAccountManagerStore({
                     revision: raw?.device?.revision ?? null,
                     leaseStatus: effectiveLeaseStatus,
                     leasePid: isLocalActive ? localLease.pid : (remoteLease?.holderPid ?? raw?.device?.leasePid ?? null),
+                    localLeaseStatus: localLease.status,
+                    localLeasePid: localLease.pid ?? null,
+                    isLocalActive,
                     activeJobId: raw?.device?.activeJobId || null
                 },
                 exit: {

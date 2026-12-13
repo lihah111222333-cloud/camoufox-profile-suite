@@ -80,11 +80,14 @@ export function createAccountVaultRouteHandler({
         const status = Number.isInteger(err?.statusCode)
             ? err.statusCode
             : (Number.isInteger(err?.status) ? err.status : 500);
-        const rawMessage = err?.message ? String(err.message) : 'Account Vault 内部错误';
-        const message = safeRedact(rawMessage) || 'Account Vault 内部错误';
+        const isServerErr = status >= 500;
+        const rawMessage = !isServerErr && err?.message ? String(err.message) : 'Account Vault 内部错误';
+        const message = isServerErr ? 'Account Vault 内部错误' : (safeRedact(rawMessage) || 'Account Vault 内部错误');
         const payload = {
             error: message,
-            code: err?.code || (status === 400 ? VAULT_ERROR_CODES.INVALID_INPUT : 'vault_internal_error')
+            code: isServerErr
+                ? 'vault_internal_error'
+                : (err?.code || (status === 400 ? VAULT_ERROR_CODES.INVALID_INPUT : 'vault_internal_error'))
         };
         if (err?.holder !== undefined) {
             payload.holder = err.holder;
@@ -118,7 +121,8 @@ export function createAccountVaultRouteHandler({
         return true;
     }
 
-    async function authenticateRequest(req, res, ip) {
+    async function authenticateRequest(req, res, ip, pathname) {
+        const safeTarget = pathname || VAULT_API_PREFIX;
         const authHeader = String(req.headers.authorization || '').trim();
         const bearerMatch = /^Bearer\s+(.+)$/i.exec(authHeader);
         const bearerToken = bearerMatch ? bearerMatch[1].trim() : '';
@@ -130,7 +134,7 @@ export function createAccountVaultRouteHandler({
                 safeAudit(auditLog, {
                     ip,
                     action: 'vault.machine_auth_failed',
-                    target: req.url || VAULT_API_PREFIX
+                    target: safeTarget
                 });
                 sendJson(res, 401, {
                     error: '机器令牌无效、已过期或已被吊销',
@@ -168,7 +172,7 @@ export function createAccountVaultRouteHandler({
                 username: user.username,
                 ip,
                 action: 'vault.forbidden_role',
-                target: req.url || VAULT_API_PREFIX,
+                target: safeTarget,
                 detail: { role: user.role }
             });
             sendJson(res, 403, {
@@ -205,7 +209,7 @@ export function createAccountVaultRouteHandler({
         }
 
         try {
-            const actor = await authenticateRequest(req, res, ip);
+            const actor = await authenticateRequest(req, res, ip, pathname);
             if (!actor) {
                 return true;
             }
@@ -247,6 +251,16 @@ export function createAccountVaultRouteHandler({
                 return true;
             }
 
+            // 3b. GET /api/v1/phone-usage (for rollback export / reconciliation)
+            if (pathname === '/api/v1/phone-usage' && method === 'GET' && typeof vaultStore.listPhoneUsage === 'function') {
+                if (!hasScope(actor, VAULT_SCOPES.ACCOUNTS_READ)) {
+                    return sendForbiddenScope(req, res, ip, actor, pathname, VAULT_SCOPES.ACCOUNTS_READ);
+                }
+                const result = await vaultStore.listPhoneUsage();
+                sendJson(res, 200, { ok: true, items: Array.isArray(result) ? result : (result?.items || []) });
+                return true;
+            }
+
             // 4. POST /api/v1/accounts/ingest
             if (pathname === '/api/v1/accounts/ingest' && method === 'POST') {
                 if (!hasScope(actor, VAULT_SCOPES.ACCOUNTS_WRITE)) {
@@ -264,6 +278,7 @@ export function createAccountVaultRouteHandler({
                     event: body?.event,
                     accountPatch: body?.accountPatch,
                     phoneUsage: body?.phoneUsage,
+                    historicalEventOnly: Boolean(body?.historicalEventOnly),
                     rotate: Boolean(body?.rotate),
                     machineId: resolveMachineId(actor, body?.machineId),
                     actor: actor.actor,
@@ -467,6 +482,17 @@ export function createAccountVaultRouteHandler({
                 }
                 const deviceId = safeDecodeParam(deviceBundleMatch[1]);
                 const body = await readJsonBody(req, 16 * 1024 * 1024);
+                const wantForceOverwrite = Boolean(body?.forceOverwrite);
+                if (wantForceOverwrite && !hasAnyScope(actor, [VAULT_SCOPES.LEASES_FORCE_RELEASE, VAULT_SCOPES.TOKENS_MANAGE])) {
+                    return sendForbiddenScope(
+                        req,
+                        res,
+                        ip,
+                        actor,
+                        pathname,
+                        `${VAULT_SCOPES.LEASES_FORCE_RELEASE} or ${VAULT_SCOPES.TOKENS_MANAGE}`
+                    );
+                }
                 const result = await vaultStore.pushDeviceBundle({
                     accountIdOrEmail: body?.accountIdOrEmail ?? body?.accountId ?? body?.email,
                     deviceId,
@@ -477,7 +503,7 @@ export function createAccountVaultRouteHandler({
                     leaseToken: body?.leaseToken,
                     fencingToken: body?.fencingToken,
                     baseRevision: body?.baseRevision,
-                    forceOverwrite: Boolean(body?.forceOverwrite),
+                    forceOverwrite: wantForceOverwrite,
                     machineId: resolveMachineId(actor, body?.machineId),
                     actor: actor.actor,
                     ip
@@ -563,14 +589,14 @@ export function createAccountVaultRouteHandler({
 
             // 15. GET /api/v1/admin/vault-audit
             if (pathname === '/api/v1/admin/vault-audit' && method === 'GET') {
-                if (!hasAnyScope(actor, [VAULT_SCOPES.TOKENS_MANAGE, VAULT_SCOPES.ACCOUNTS_READ])) {
+                if (!hasScope(actor, VAULT_SCOPES.TOKENS_MANAGE)) {
                     return sendForbiddenScope(
                         req,
                         res,
                         ip,
                         actor,
                         pathname,
-                        `${VAULT_SCOPES.TOKENS_MANAGE} or ${VAULT_SCOPES.ACCOUNTS_READ}`
+                        VAULT_SCOPES.TOKENS_MANAGE
                     );
                 }
                 const rawLimit = reqUrl.searchParams.get('limit');

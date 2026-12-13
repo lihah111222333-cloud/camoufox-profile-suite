@@ -103,7 +103,7 @@ sudo node ops/scripts/vault-ops/init-master-key.mjs \
 sudo mkdir -p /etc/systemd/system/camoufox-cloud-gateway.service.d
 sudo tee /etc/systemd/system/camoufox-cloud-gateway.service.d/account-vault.conf >/dev/null <<'EOF'
 [Service]
-EnvironmentFile=/etc/camoufox-vault/pg-roles.env
+EnvironmentFile=/etc/camoufox-vault/pg-app.env
 Environment="CAMOUFOX_VAULT_KEY_FILE=/etc/camoufox-vault/master.key"
 Environment="CAMOUFOX_VAULT_BLOB_DIR=/var/lib/camoufox-account-vault/blobs"
 EOF
@@ -198,7 +198,7 @@ node ops/scripts/migrate-to-server.mjs --apply --verify
 ### Step 3：灰度双跑与模式切换
 
 1. **阶段 A（隔离目录验证）**：用临时 `CAMOUFOX_VAULT_STATE_DIR=/tmp/test-vault-smoke` 启动 Camoufox Studio 管理版验证列表渲染、租约抢占、1 个非核心号拉取打开进 Gmail 收件箱、关闭后自动上传递增 `revision`；
-2. **阶段 B（全量切换）**：将本机 `ui-prefs.json` / `vault-client.json` 中 `accountStoreMode` 设为 `"server"`；
+2. **阶段 B（全量切换）**：将本机 `desktop-state.json`（`uiPrefs.accountStoreMode`）/ `vault-client.json`（`mode`）设为 `"server"`；
 3. **阶段 C（对账与补推定时任务）**：日常定时或按需执行：
    ```bash
    node ops/scripts/account-sync-reconcile.mjs
@@ -252,7 +252,7 @@ rm -f /tmp/vault-bootstrap.json
 若服务端出现重大故障需要立即回退至单机本地模式：
 
 ### 方案 A：无新增本地数据时秒级切回
-在 App 设置中切换为「本地模式」，或将 `~/.local/state/gmail-account-creator/ui-prefs.json` 的 `accountStoreMode` 改回 `"local"`（同步检查 `vault-client.json` 的 `mode`），立即恢复读取本机 `farm/state/` 与 `profiles/`。
+在 App 设置中切换为「本地模式」，或将 `~/.local/state/gmail-account-creator/desktop-state.json` 的 `uiPrefs.accountStoreMode` 改回 `"local"`（同步检查 `vault-client.json` 的 `mode`），立即恢复读取本机 `farm/state/` 与 `profiles/`。
 
 ### 方案 B：服务端已产生新号或新登录态，无损导出回本地
 ```bash

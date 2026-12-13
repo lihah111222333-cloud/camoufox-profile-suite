@@ -20,9 +20,11 @@ export function resolveDefaultOutboxStateDir(env = process.env) {
 export function resolveOutboxDirs({ outboxDir = null, stateDir = null, env = process.env } = {}) {
     const root = outboxDir
         ? path.resolve(outboxDir)
-        : (env.CAMOUFOX_ACCOUNT_OUTBOX_DIR
-            ? path.resolve(env.CAMOUFOX_ACCOUNT_OUTBOX_DIR)
-            : path.join(resolveDefaultOutboxStateDir(env), 'account-outbox'));
+        : (stateDir
+            ? path.join(path.resolve(stateDir), 'account-outbox')
+            : (env.CAMOUFOX_ACCOUNT_OUTBOX_DIR
+                ? path.resolve(env.CAMOUFOX_ACCOUNT_OUTBOX_DIR)
+                : path.join(resolveDefaultOutboxStateDir(env), 'account-outbox')));
     return {
         root,
         pendingDir: path.join(root, 'pending'),
@@ -48,6 +50,8 @@ export function redactOutboxText(input) {
     let text = String(input || '');
     text = text
         .replace(/cfx_m_[A-Za-z0-9_-]+/g, 'cfx_m_<redacted>')
+        .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer <redacted>')
+        .replace(/eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, 'jwt.<redacted>')
         .replace(/1\/\/[A-Za-z0-9_-]+/g, '1//<redacted>')
         .replace(/ya29\.[A-Za-z0-9_.-]+/g, 'ya29.<redacted>')
         .replace(/otpauth:\/\/[^\s"']+/gi, 'otpauth://<redacted>');
@@ -59,26 +63,41 @@ export function redactOutboxText(input) {
     return text.slice(0, 500);
 }
 
+function canonicalizeForHash(value) {
+    if (Array.isArray(value)) return value.map((v) => canonicalizeForHash(v));
+    if (!value || typeof value !== 'object') return value;
+    const out = {};
+    for (const k of Object.keys(value).sort()) {
+        if (value[k] !== undefined) out[k] = canonicalizeForHash(value[k]);
+    }
+    return out;
+}
+
 function sha256Hex(value) {
     return crypto.createHash('sha256').update(String(value ?? ''), 'utf8').digest('hex');
 }
 
 function stableNormalizePayloadForKey(payload = {}) {
     const email = String(payload.email || '').trim().toLowerCase();
+    const rawTotp = payload.credentials?.totpSecret || payload.credentials?.totp_secret || '';
+    const rawOtp = payload.credentials?.otpauthUri || payload.credentials?.otpauth_uri || '';
     const creds = payload.credentials && typeof payload.credentials === 'object'
         ? {
             passwordHash: payload.credentials.password ? sha256Hex(payload.credentials.password) : '',
-            totpHash: payload.credentials.totpSecret ? sha256Hex(payload.credentials.totpSecret) : '',
-            otpHash: payload.credentials.otpauthUri ? sha256Hex(payload.credentials.otpauthUri) : '',
-            sourceVia: String(payload.credentials.sourceVia || payload.credentials.via || ''),
+            totpHash: rawTotp ? sha256Hex(rawTotp) : '',
+            otpHash: rawOtp ? sha256Hex(rawOtp) : '',
+            sourceVia: String(payload.credentials.sourceVia || payload.credentials.source_via || payload.credentials.via || ''),
         }
         : null;
+    const rawRt = payload.oauthToken?.refreshToken || payload.oauthToken?.refresh_token || '';
+    const rawAt = payload.oauthToken?.accessToken || payload.oauthToken?.access_token || '';
+    const rawId = payload.oauthToken?.idToken || payload.oauthToken?.id_token || '';
     const oauth = payload.oauthToken && typeof payload.oauthToken === 'object'
         ? {
             provider: String(payload.oauthToken.provider || 'antigravity'),
-            rtHash: payload.oauthToken.refreshToken || payload.oauthToken.refresh_token
-                ? sha256Hex(payload.oauthToken.refreshToken || payload.oauthToken.refresh_token)
-                : '',
+            rtHash: rawRt ? sha256Hex(rawRt) : '',
+            atHash: rawAt ? sha256Hex(rawAt) : '',
+            idHash: rawId ? sha256Hex(rawId) : '',
             eligibility: String(payload.oauthToken.eligibility || ''),
             projectId: String(payload.oauthToken.projectId || payload.oauthToken.project_id || ''),
         }
@@ -89,15 +108,15 @@ function stableNormalizePayloadForKey(payload = {}) {
             eventType: String(payload.event.eventType || payload.event.event_type || ''),
             stage: String(payload.event.stage || ''),
             occurredAt: String(payload.event.occurredAt || payload.event.occurred_at || ''),
-            payload: payload.event.payload || payload.event.payloadJson || null,
+            payload: canonicalizeForHash(payload.event.payload || payload.event.payloadJson || null),
         }
         : null;
     const phoneUsage = payload.phoneUsage && typeof payload.phoneUsage === 'object'
         ? {
             clientEventId: String(payload.phoneUsage.clientEventId || payload.phoneUsage.client_event_id || ''),
-            phoneE164: String(payload.phoneUsage.phoneE164 || payload.phoneUsage.phone || ''),
+            phoneE164: String(payload.phoneUsage.phoneE164 || payload.phoneUsage.phone_e164 || payload.phoneUsage.phone || ''),
             kind: String(payload.phoneUsage.kind || ''),
-            occurredAt: String(payload.phoneUsage.occurredAt || ''),
+            occurredAt: String(payload.phoneUsage.occurredAt || payload.phoneUsage.occurred_at || ''),
         }
         : null;
     return {
@@ -107,7 +126,7 @@ function stableNormalizePayloadForKey(payload = {}) {
         creds,
         oauth,
         event,
-        accountPatch: payload.accountPatch || null,
+        accountPatch: canonicalizeForHash(payload.accountPatch || null),
         phoneUsage,
     };
 }
@@ -133,7 +152,15 @@ function stripSecretsFromReceipt(payload = {}) {
     return {
         email: String(payload.email || '').trim().toLowerCase(),
         acctId: payload.acctId || null,
-        hasCredentials: Boolean(payload.credentials && (payload.credentials.password || payload.credentials.totpSecret || payload.credentials.otpauthUri)),
+        hasCredentials: Boolean(
+            payload.credentials && (
+                payload.credentials.password
+                || payload.credentials.totpSecret
+                || payload.credentials.totp_secret
+                || payload.credentials.otpauthUri
+                || payload.credentials.otpauth_uri
+            )
+        ),
         hasOauthToken: Boolean(payload.oauthToken && (payload.oauthToken.refreshToken || payload.oauthToken.refresh_token)),
         eventType: payload.event?.eventType || payload.event?.event_type || null,
         hasAccountPatch: Boolean(payload.accountPatch),
@@ -287,6 +314,12 @@ export async function flushOutbox({
 
     for (const { filePath, entry } of filtered) {
         if (attempted >= limit) break;
+        if (!fs.existsSync(filePath)) continue;
+        const receiptPath = path.join(dirs.syncedDir, `${sanitizeSafeFileName(entry.idempotencyKey)}.json`);
+        if (!force && fs.existsSync(receiptPath)) {
+            try { fs.unlinkSync(filePath); } catch { /* ignore */ }
+            continue;
+        }
         const nextRetryMs = entry.nextRetryAt ? Date.parse(entry.nextRetryAt) : 0;
         if (!force && Number.isFinite(nextRetryMs) && nextRetryMs > nowMs) {
             skippedBackoff += 1;
@@ -296,7 +329,6 @@ export async function flushOutbox({
         try {
             const resp = await sender(entry.payload, entry);
             const syncedAt = new Date(nowMs).toISOString();
-            const receiptPath = path.join(dirs.syncedDir, `${sanitizeSafeFileName(entry.idempotencyKey)}.json`);
             writePrivateJsonAtomic(receiptPath, {
                 idempotencyKey: entry.idempotencyKey,
                 status: 'synced',

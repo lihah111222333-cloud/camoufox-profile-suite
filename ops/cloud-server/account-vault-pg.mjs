@@ -46,9 +46,15 @@ export function createVaultPgPool({
             throw new Error(`Unsupported pgUrl protocol: ${parsed.protocol}`);
         }
         const socketHostParam = parsed.searchParams.get('host');
-        if (socketHostParam && socketHostParam.startsWith('/')) {
-            if (!path.isAbsolute(socketHostParam) || socketHostParam.includes('..')) {
-                throw new Error('pgUrl socket host must be a clean absolute path');
+        if (socketHostParam) {
+            if (socketHostParam.startsWith('/')) {
+                if (!path.isAbsolute(socketHostParam) || socketHostParam.includes('..')) {
+                    throw new Error('pgUrl socket host must be a clean absolute path');
+                }
+            } else if (!isLoopbackHost(socketHostParam) && !hasExplicitTls(parsed, ssl)) {
+                throw new Error(
+                    `Refusing non-TLS remote PostgreSQL connection to ${socketHostParam}; use loopback, Unix socket, or explicit TLS`
+                );
             }
         } else if (parsed.hostname) {
             if (!isLoopbackHost(parsed.hostname) && !hasExplicitTls(parsed, ssl)) {

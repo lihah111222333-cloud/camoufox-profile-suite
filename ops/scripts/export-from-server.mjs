@@ -9,9 +9,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+    materializeDeviceBundle,
+    sanitizeDeviceIdOrThrow,
+} from '../../fingerprint/desktop/account-vault-client.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../..');
+
+async function revealOptionalSecret(vaultClient, email, kind) {
+    try {
+        const res = await vaultClient.revealSecret(email, kind);
+        return String(res?.value || '');
+    } catch (err) {
+        if (err?.status === 404 || err?.code === 'not_found' || err?.code === 'secret_not_found') {
+            return '';
+        }
+        throw err;
+    }
+}
 
 function ensurePrivateDir(dirPath) {
     fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
@@ -68,22 +84,23 @@ export async function exportFromServer({
         if (includeSecrets && (item.hasPassword || item.has2fa)) {
             let password = '';
             let totpSecret = '';
+            let otpauthUri = '';
             if (item.hasPassword) {
                 const res = await vaultClient.revealSecret(email, 'password');
                 password = String(res?.value || '');
             }
             if (item.has2fa) {
-                const res = await vaultClient.revealSecret(email, 'totp_secret');
-                totpSecret = String(res?.value || '');
+                totpSecret = await revealOptionalSecret(vaultClient, email, 'totp_secret');
+                otpauthUri = await revealOptionalSecret(vaultClient, email, 'otpauth_uri');
             }
-            if (password || totpSecret) {
+            if (password || totpSecret || otpauthUri) {
                 credRows.push({
                     email,
                     password,
                     totpSecret,
-                    otpauthUri: totpSecret
+                    otpauthUri: otpauthUri || (totpSecret
                         ? `otpauth://totp/Google:${email}?secret=${totpSecret}&issuer=Google`
-                        : '',
+                        : ''),
                     exit: item.exit?.sn || '',
                     profileId: item.device?.primaryNativeProfileId || item.acctId || '',
                     createdAt: item.lastCheckedAt || nowIso,
@@ -97,9 +114,18 @@ export async function exportFromServer({
             const rtRes = await vaultClient.revealSecret(email, 'refresh_token');
             const rt = String(rtRes?.value || '');
             if (rt) {
+                const accessToken = await revealOptionalSecret(vaultClient, email, 'access_token');
+                const idToken = await revealOptionalSecret(vaultClient, email, 'id_token');
+                const meta = item.oauthMeta || {};
                 tokenRows.push({
                     email,
+                    provider: meta.provider || 'antigravity',
                     refresh_token: rt,
+                    ...(accessToken ? { access_token: accessToken } : {}),
+                    ...(idToken ? { id_token: idToken } : {}),
+                    ...(meta.scope ? { scope: meta.scope } : {}),
+                    ...(meta.tierId ? { tier_id: meta.tierId } : {}),
+                    ...(meta.expiresAt ? { expires_at: meta.expiresAt } : {}),
                     eligibility: item.eligibility || null,
                     validation_required: Boolean(item.validationRequired),
                     project_id: item.projectId || null,
@@ -109,6 +135,12 @@ export async function exportFromServer({
                     ts: nowIso,
                 });
             }
+        }
+
+        let recoveryPhoneForLedger = item.recoveryPhone || null;
+        if (includeSecrets && item.recoveryPhone) {
+            const rawPhone = await revealOptionalSecret(vaultClient, email, 'recovery_phone');
+            if (rawPhone) recoveryPhoneForLedger = rawPhone;
         }
 
         qrRows.push({
@@ -125,7 +157,7 @@ export async function exportFromServer({
             validationRequired: Boolean(item.validationRequired),
             projectId: item.projectId || null,
             modelsCount: item.modelsCount ?? null,
-            recoveryPhone: item.recoveryPhone || null,
+            recoveryPhone: recoveryPhoneForLedger,
             recoveryEmail: item.recoveryEmail || null,
             risk: item.risk || null,
             cooldownUntil: item.cooldownUntil || null,
@@ -134,35 +166,35 @@ export async function exportFromServer({
         });
 
         if (item.exit?.tunnelLost) {
-            tunnelLostMap[email] = { at: nowIso, exit: item.exit?.sn || null };
+            tunnelLostMap[email] = {
+                at: item.exit?.tunnelLostSince || nowIso,
+                exit: item.exit?.sn || null,
+            };
         }
 
-        const deviceId = item.device?.primaryNativeProfileId;
-        if (deviceId) {
+        const rawDeviceId = item.device?.primaryNativeProfileId;
+        if (rawDeviceId) {
+            const deviceId = sanitizeDeviceIdOrThrow(rawDeviceId);
             const bundle = await vaultClient.pullDeviceBundle(deviceId, { accountIdOrEmail: email });
             if (bundle && !bundle.notModified) {
-                const devDir = path.join(absProfilesDir, deviceId);
-                ensurePrivateDir(devDir);
-                if (bundle.profileSpec) {
-                    const localSpec = JSON.parse(JSON.stringify(bundle.profileSpec));
-                    localSpec.profileDir = devDir;
-                    localSpec.storageStatePath = path.join(devDir, 'storage-state.json');
-                    writePrivateAtomic(path.join(devDir, 'profile.json'), JSON.stringify(localSpec, null, 2) + '\n');
-                }
-                if (bundle.storageState) {
-                    writePrivateAtomic(
-                        path.join(devDir, 'storage-state.json'),
-                        JSON.stringify(bundle.storageState, null, 2) + '\n'
-                    );
-                }
-                if (bundle.goodStorageState) {
-                    writePrivateAtomic(
-                        path.join(devDir, 'storage-state.good.json'),
-                        JSON.stringify(bundle.goodStorageState, null, 2) + '\n'
-                    );
-                }
+                materializeDeviceBundle({
+                    profilesDir: absProfilesDir,
+                    deviceId,
+                    bundle,
+                    forceOverwriteLocal: true,
+                });
                 exportedDeviceIds.push(deviceId);
             }
+        }
+    }
+
+    let phoneUsageRows = [];
+    if (typeof vaultClient.listPhoneUsage === 'function') {
+        try {
+            const phoneRes = await vaultClient.listPhoneUsage();
+            phoneUsageRows = Array.isArray(phoneRes?.items) ? phoneRes.items : [];
+        } catch (err) {
+            if (err?.status !== 404 && err?.status !== 403) throw err;
         }
     }
 
@@ -170,10 +202,11 @@ export async function exportFromServer({
     const qrPath = path.join(absStateDir, 'accounts-qr.jsonl');
     const tokensPath = path.join(absStateDir, 'antigravity-tokens.jsonl');
     const tunnelLostPath = path.join(absStateDir, 'tunnel-lost.json');
+    const phoneUsagePath = path.join(absStateDir, 'phone-usage.jsonl');
 
     const backups = [];
     if (backupExisting) {
-        for (const fp of [credPath, qrPath, tokensPath, tunnelLostPath]) {
+        for (const fp of [credPath, qrPath, tokensPath, tunnelLostPath, phoneUsagePath]) {
             const b = backupIfExists(fp);
             if (b) backups.push(b);
         }
@@ -194,6 +227,21 @@ export async function exportFromServer({
         qrRows.map((r) => JSON.stringify(r)).join('\n') + (qrRows.length ? '\n' : '')
     );
     writePrivateAtomic(tunnelLostPath, JSON.stringify(tunnelLostMap, null, 2) + '\n');
+    if (phoneUsageRows.length > 0) {
+        writePrivateAtomic(
+            phoneUsagePath,
+            phoneUsageRows.map((r) => JSON.stringify({
+                account: r.email || null,
+                phone: r.phoneE164 || r.phone || null,
+                kind: r.kind || 'recovery-phone',
+                deviceId: r.deviceId || null,
+                carrier: r.carrier || null,
+                ok: r.ok !== false,
+                ts: r.occurredAt || nowIso,
+                ...(r.detail && typeof r.detail === 'object' ? r.detail : {}),
+            })).join('\n') + '\n'
+        );
+    }
 
     return {
         outStateDir: absStateDir,
@@ -201,6 +249,7 @@ export async function exportFromServer({
         exportedAccounts: qrRows.length,
         exportedCredentials: credRows.length,
         exportedTokens: tokenRows.length,
+        exportedPhoneUsage: phoneUsageRows.length,
         exportedDevices: exportedDeviceIds.length,
         backups,
     };
@@ -245,6 +294,7 @@ async function resolveVaultClientFromCli(opts) {
             || path.join(os.homedir(), '.local', 'state', 'gmail-account-creator'));
     return mod.createAccountVaultClient({
         stateDir: defaultVaultStateDir,
+        ...(opts.vaultConfigPath ? { configFilePath: path.resolve(opts.vaultConfigPath) } : {}),
         ...(opts.serverUrl ? { serverUrl: opts.serverUrl } : {}),
         ...(opts.machineToken ? { machineToken: opts.machineToken } : {}),
         ...(opts.insecure ? { allowInsecureTls: true } : {}),

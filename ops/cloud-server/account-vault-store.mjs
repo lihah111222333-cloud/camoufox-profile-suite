@@ -110,6 +110,53 @@ function normalizeIp(rawIp) {
     return s;
 }
 
+function parseOptionalTimestamp(raw, fieldName = 'timestamp') {
+    if (raw === null || raw === undefined || raw === '') return null;
+    if (raw instanceof Date) {
+        if (!Number.isFinite(raw.getTime())) {
+            throw makeError(`Invalid ${fieldName} timestamp`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        return raw.toISOString();
+    }
+    if (typeof raw === 'number') {
+        if (!Number.isFinite(raw)) {
+            throw makeError(`Invalid ${fieldName} timestamp`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const ms = Math.abs(raw) < 1e12 ? Math.trunc(raw * 1000) : Math.trunc(raw);
+        const d = new Date(ms);
+        if (!Number.isFinite(d.getTime())) {
+            throw makeError(`Invalid ${fieldName} timestamp`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        return d.toISOString();
+    }
+    const s = String(raw).trim();
+    if (!s) return null;
+    if (/^-?\d+(\.\d+)?$/.test(s)) {
+        const num = Number(s);
+        if (!Number.isFinite(num)) {
+            throw makeError(`Invalid ${fieldName} timestamp`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const ms = Math.abs(num) < 1e12 ? Math.trunc(num * 1000) : Math.trunc(num);
+        const d = new Date(ms);
+        if (!Number.isFinite(d.getTime())) {
+            throw makeError(`Invalid ${fieldName} timestamp`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        return d.toISOString();
+    }
+    const d = new Date(s);
+    if (!Number.isFinite(d.getTime())) {
+        throw makeError(`Invalid ${fieldName} timestamp`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    return d.toISOString();
+}
+
+function parseOptionalPid(pid) {
+    if (pid === null || pid === undefined || pid === '' || typeof pid === 'boolean') return null;
+    const n = Number(pid);
+    if (!Number.isInteger(n) || n <= 0) return null;
+    return n;
+}
+
 function ipv4ToInt(ip) {
     const parts = ip.split('.');
     if (parts.length !== 4) return null;
@@ -123,18 +170,100 @@ function ipv4ToInt(ip) {
     return num >>> 0;
 }
 
+function ipv6ToBigInt(rawIp) {
+    const ip = String(rawIp || '').trim().toLowerCase();
+    if (!net.isIPv6(ip)) return null;
+    const zoneIdx = ip.indexOf('%');
+    const clean = zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip;
+    const halves = clean.split('::');
+    if (halves.length > 2) return null;
+
+    const parseGroupList = (str) => {
+        if (!str) return [];
+        const parts = str.split(':');
+        const out = [];
+        for (let i = 0; i < parts.length; i += 1) {
+            const p = parts[i];
+            if (p.includes('.') && i === parts.length - 1) {
+                const v4 = ipv4ToInt(p);
+                if (v4 === null) return null;
+                out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+            } else {
+                if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+                out.push(parseInt(p, 16));
+            }
+        }
+        return out;
+    };
+
+    const left = parseGroupList(halves[0]);
+    const right = halves.length === 2 ? parseGroupList(halves[1]) : [];
+    if (left === null || right === null) return null;
+
+    let groups;
+    if (halves.length === 2) {
+        const missing = 8 - (left.length + right.length);
+        if (missing < 0) return null;
+        groups = [...left, ...new Array(missing).fill(0), ...right];
+    } else {
+        if (left.length !== 8) return null;
+        groups = left;
+    }
+
+    let result = 0n;
+    for (const g of groups) {
+        result = (result << 16n) | BigInt(g);
+    }
+    return result;
+}
+
+function isValidCidrOrIp(raw) {
+    const target = normalizeIp(raw);
+    if (!target) return false;
+    if (!target.includes('/')) {
+        return net.isIP(target) !== 0;
+    }
+    const parts = target.split('/');
+    if (parts.length !== 2) return false;
+    const [netAddr, prefixStr] = parts;
+    if (!/^\d{1,3}$/.test(prefixStr)) return false;
+    const prefix = Number(prefixStr);
+    if (net.isIPv4(netAddr)) return prefix >= 0 && prefix <= 32;
+    if (net.isIPv6(netAddr)) return prefix >= 0 && prefix <= 128;
+    return false;
+}
+
 function ipMatchesCidr(rawIp, cidrOrIp) {
     const ip = normalizeIp(rawIp);
     const target = normalizeIp(cidrOrIp);
     if (!ip || !target) return false;
-    if (!target.includes('/')) return ip === target;
-    const [netAddr, prefixStr] = target.split('/');
+    if (!target.includes('/')) {
+        if (net.isIPv4(ip) && net.isIPv4(target)) {
+            return ipv4ToInt(ip) === ipv4ToInt(target);
+        }
+        if (net.isIPv6(ip) && net.isIPv6(target)) {
+            return ipv6ToBigInt(ip) === ipv6ToBigInt(target);
+        }
+        return false;
+    }
+    const parts = target.split('/');
+    if (parts.length !== 2) return false;
+    const [netAddr, prefixStr] = parts;
+    if (!/^\d{1,3}$/.test(prefixStr)) return false;
     const prefix = Number(prefixStr);
-    if (net.isIPv4(ip) && net.isIPv4(netAddr) && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+    if (net.isIPv4(ip) && net.isIPv4(netAddr) && prefix >= 0 && prefix <= 32) {
         const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
         return (ipv4ToInt(ip) & mask) === (ipv4ToInt(netAddr) & mask);
     }
-    return ip === netAddr;
+    if (net.isIPv6(ip) && net.isIPv6(netAddr) && prefix >= 0 && prefix <= 128) {
+        const ipBig = ipv6ToBigInt(ip);
+        const netBig = ipv6ToBigInt(netAddr);
+        if (ipBig === null || netBig === null) return false;
+        if (prefix === 0) return true;
+        const shift = BigInt(128 - prefix);
+        return (ipBig >> shift) === (netBig >> shift);
+    }
+    return false;
 }
 
 function makeError(message, statusCode, code, extra = {}) {
@@ -166,16 +295,29 @@ function extractCookiesArray(storageState) {
     return [];
 }
 
-export function countGoogleLoginCookies(storageState) {
+const GOOGLE_AUTH_COOKIE_DOMAIN_RE = /(^|\.)(google\.com|youtube\.com)$/i;
+
+export function countGoogleLoginCookies(storageState, nowMs = Date.now()) {
     const cookies = extractCookiesArray(storageState);
-    let count = 0;
+    const nowSec = nowMs / 1000;
+    const seen = new Set();
     for (const c of cookies) {
-        const name = String(c?.name || '');
+        const name = String(c?.name || '').trim();
         if (!name || !GOOGLE_LOGIN_COOKIE_NAMES.has(name)) continue;
         if (c?.value === undefined || c?.value === null || String(c.value) === '') continue;
-        count += 1;
+        const rawDomain = String(c?.domain || '').trim().toLowerCase();
+        if (rawDomain && !GOOGLE_AUTH_COOKIE_DOMAIN_RE.test(rawDomain)) continue;
+        const rawExp = c?.expires ?? c?.expirationDate;
+        if (rawExp !== undefined && rawExp !== null && rawExp !== '' && rawExp !== -1) {
+            const expNum = Number(rawExp);
+            if (Number.isFinite(expNum) && expNum > 0) {
+                const expSec = expNum > 1e12 ? expNum / 1000 : expNum;
+                if (expSec <= nowSec) continue;
+            }
+        }
+        seen.add(`${rawDomain || '.google.com'}::${name}`);
     }
-    return count;
+    return seen.size;
 }
 
 export function stripMachinePathsFromProfileSpec(profileSpec) {
@@ -188,17 +330,31 @@ export function stripMachinePathsFromProfileSpec(profileSpec) {
     return cloned;
 }
 
+function redactStringsDeep(value, depth = 0) {
+    if (depth > 16 || value === null || value === undefined) return value;
+    if (typeof value === 'string') return redactText(value);
+    if (Array.isArray(value)) return value.map((item) => redactStringsDeep(item, depth + 1));
+    if (typeof value === 'object') {
+        const out = {};
+        for (const [k, v] of Object.entries(value)) {
+            out[k] = redactStringsDeep(v, depth + 1);
+        }
+        return out;
+    }
+    return value;
+}
+
 function sanitizeAuditDetail(detail) {
     if (!detail || typeof detail !== 'object') return {};
     const stripped = stripSecretKeys(detail);
-    return JSON.parse(redactText(JSON.stringify(stripped)));
+    return redactStringsDeep(stripped);
 }
 
 export function createAccountVaultStore({
     db,
     kekRing,
     blobStore,
-    nowFn = () => new Date(),
+    nowFn = null,
     logger = null
 }) {
     if (!db || typeof db.query !== 'function') {
@@ -209,6 +365,26 @@ export function createAccountVaultStore({
     }
     if (!blobStore || typeof blobStore.putBlob !== 'function' || typeof blobStore.getBlob !== 'function') {
         throw new Error('createAccountVaultStore requires blobStore');
+    }
+
+    const useDbClock = typeof nowFn !== 'function';
+    const clockFn = typeof nowFn === 'function' ? nowFn : () => new Date();
+
+    async function resolveTxNow(client) {
+        if (!useDbClock) {
+            return clockFn();
+        }
+        try {
+            const { rows } = await client.query('SELECT NOW() AS db_now');
+            const raw = rows?.[0]?.db_now;
+            if (raw) {
+                const d = raw instanceof Date ? raw : new Date(raw);
+                if (Number.isFinite(d.getTime())) return d;
+            }
+        } catch {
+            // Fallback for minimal mock DB drivers in isolated unit tests
+        }
+        return clockFn();
     }
 
     async function withTx(fn) {
@@ -335,10 +511,14 @@ export function createAccountVaultStore({
         const normalizedCidrs = Array.isArray(allowedCidrs) && allowedCidrs.length > 0
             ? allowedCidrs.map((c) => String(c).trim()).filter(Boolean)
             : null;
-        const parsedExpires = expiresAt ? new Date(expiresAt) : null;
-        if (parsedExpires && !Number.isFinite(parsedExpires.getTime())) {
-            throw makeError('Invalid expiresAt timestamp', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        if (normalizedCidrs) {
+            for (const cidr of normalizedCidrs) {
+                if (!isValidCidrOrIp(cidr)) {
+                    throw makeError(`Invalid CIDR or IP in allowedCidrs: ${cidr}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                }
+            }
         }
+        const parsedExpiresIso = parseOptionalTimestamp(expiresAt, 'expiresAt');
 
         const prefixHex = crypto.randomBytes(4).toString('hex');
         const secret = crypto.randomBytes(32).toString('base64url');
@@ -346,7 +526,7 @@ export function createAccountVaultStore({
         const tokenPrefix = `${MACHINE_TOKEN_PREFIX}${prefixHex}`;
         const tokenHash = sha256Hex(token);
         const id = crypto.randomUUID();
-        const now = nowFn();
+        const now = clockFn();
 
         const record = await withTx(async (client) => {
             const { rows } = await client.query(
@@ -365,7 +545,7 @@ export function createAccountVaultStore({
                     normalizedScopes,
                     ownerUserId ? String(ownerUserId) : null,
                     normalizedCidrs,
-                    parsedExpires ? parsedExpires.toISOString() : null,
+                    parsedExpiresIso,
                     now.toISOString()
                 ]
             );
@@ -412,7 +592,7 @@ export function createAccountVaultStore({
         const row = rows[0];
         if (!row) return null;
         if (row.revoked_at !== null && row.revoked_at !== undefined) return null;
-        const now = nowFn();
+        const now = clockFn();
         if (row.expires_at && new Date(row.expires_at).getTime() <= now.getTime()) return null;
         if (Array.isArray(row.allowed_cidrs) && row.allowed_cidrs.length > 0) {
             if (!ip || !row.allowed_cidrs.some((cidr) => ipMatchesCidr(ip, cidr))) {
@@ -462,7 +642,7 @@ export function createAccountVaultStore({
         if (!UUID_RE.test(cleanId)) {
             throw makeError('Invalid machine token id', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
-        const now = nowFn();
+        const now = clockFn();
         return withTx(async (client) => {
             const { rows } = await client.query(
                 `UPDATE vault.machine_tokens
@@ -579,8 +759,15 @@ export function createAccountVaultStore({
                 org: row.exit_org || null,
                 city: row.exit_city || null,
                 country: row.exit_country || null,
-                tunnelLost: Boolean(row.tunnel_lost_since)
+                tunnelLost: Boolean(row.tunnel_lost_since),
+                tunnelLostSince: toIso(row.tunnel_lost_since)
             },
+            oauthMeta: hasRt ? {
+                provider: 'antigravity',
+                scope: row.oauth_scope || null,
+                tierId: row.oauth_tier_id || null,
+                expiresAt: toIso(row.oauth_expires_at)
+            } : null,
             risk: row.risk || null,
             riskFlags: Array.isArray(row.risk_flags) ? row.risk_flags : [],
             cooldownUntil,
@@ -629,6 +816,9 @@ export function createAccountVaultStore({
                 WHERE c.account_id = a.id AND c.cred_type IN ('totp_secret', 'otpauth_uri') AND c.is_current
             ) AS has_2fa,
             (ot.id IS NOT NULL) AS has_rt,
+            ot.scope AS oauth_scope,
+            ot.tier_id AS oauth_tier_id,
+            ot.expires_at AS oauth_expires_at,
             d.device_id AS effective_device_id,
             d.device_model,
             d.latest_snapshot_id,
@@ -659,7 +849,7 @@ export function createAccountVaultStore({
     `;
 
     async function listAccounts({ stage = null, search = null, query = null, filter = null } = {}) {
-        const now = nowFn();
+        const now = await resolveTxNow(db);
         const nowMs = now.getTime();
         const { rows } = await db.query(ACCOUNT_LIST_SQL);
         const allItems = rows.map((row) => mapAccountRowToItem(row, nowMs));
@@ -735,7 +925,7 @@ export function createAccountVaultStore({
     async function getAccount(accountIdOrEmail) {
         const raw = String(accountIdOrEmail || '').trim();
         if (!raw) return null;
-        const nowMs = nowFn().getTime();
+        const nowMs = (await resolveTxNow(db)).getTime();
         let sql;
         let params;
         if (UUID_RE.test(raw)) {
@@ -758,6 +948,7 @@ export function createAccountVaultStore({
         event = null,
         accountPatch = null,
         phoneUsage = null,
+        historicalEventOnly = false,
         rotate = false,
         machineId = null,
         actor = 'system',
@@ -779,11 +970,11 @@ export function createAccountVaultStore({
         }
 
         const resolvedAcctId = String(acctId || '').trim() || profileIdForAccount(normEmail);
-        const now = nowFn();
-        const nowIso = now.toISOString();
 
         return withTx(async (client) => {
             let account = await resolveAccountRow(client, normEmail, { forUpdate: true });
+            const now = await resolveTxNow(client);
+            const nowIso = now.toISOString();
             const patch = (accountPatch && typeof accountPatch === 'object') ? accountPatch : {};
             const evObj = (event && typeof event === 'object') ? event : null;
 
@@ -812,15 +1003,21 @@ export function createAccountVaultStore({
                 account = rows[0];
             }
 
-            // Build account projection update
-            const nextStage = pickNonEmptyString(patch.stage ?? evObj?.stage, account.stage);
-            const nextLastEvent = pickNonEmptyString(
-                patch.lastEvent ?? evObj?.eventType ?? evObj?.event_type ?? evObj?.event,
-                account.last_event
-            );
-            const gmailOkVal = typeof patch.gmailOk === 'boolean'
-                ? patch.gmailOk
-                : (typeof evObj?.gmailOk === 'boolean' ? evObj.gmailOk : account.gmail_ok);
+            // Build account projection update (skip clobbering newer state when replaying historical ledger events)
+            const nextStage = historicalEventOnly
+                ? account.stage
+                : pickNonEmptyString(patch.stage ?? evObj?.stage, account.stage);
+            const nextLastEvent = historicalEventOnly
+                ? account.last_event
+                : pickNonEmptyString(
+                    patch.lastEvent ?? evObj?.eventType ?? evObj?.event_type ?? evObj?.event,
+                    account.last_event
+                );
+            const gmailOkVal = historicalEventOnly
+                ? account.gmail_ok
+                : (typeof patch.gmailOk === 'boolean'
+                    ? patch.gmailOk
+                    : (typeof evObj?.gmailOk === 'boolean' ? evObj.gmailOk : account.gmail_ok));
 
             const nextExitSn = pickNonEmptyString(patch.exitSn ?? patch.exit ?? evObj?.exit, account.exit_sn);
             const nextExitIp = pickNonEmptyString(patch.exitIp ?? patch.exit_ip ?? evObj?.exitIp ?? evObj?.exit_ip, account.exit_ip);
@@ -831,7 +1028,7 @@ export function createAccountVaultStore({
 
             let nextTunnelLostSince = account.tunnel_lost_since;
             if (Object.prototype.hasOwnProperty.call(patch, 'tunnelLostSince')) {
-                nextTunnelLostSince = patch.tunnelLostSince ? new Date(patch.tunnelLostSince).toISOString() : null;
+                nextTunnelLostSince = parseOptionalTimestamp(patch.tunnelLostSince, 'tunnelLostSince');
             } else if (typeof patch.tunnelLost === 'boolean') {
                 nextTunnelLostSince = patch.tunnelLost ? (account.tunnel_lost_since || nowIso) : null;
             }
@@ -859,29 +1056,35 @@ export function createAccountVaultStore({
                     : (typeof oauthToken?.models_count === 'number' ? oauthToken.models_count : account.models_count));
 
             let nextRisk = account.risk;
-            if (Object.prototype.hasOwnProperty.call(patch, 'risk')) {
-                nextRisk = patch.risk ? String(patch.risk).trim() : null;
-            } else if (evObj?.eventType === 'risk-cleared' || evObj?.event === 'risk-cleared') {
-                nextRisk = null;
-            } else if (evObj?.risk) {
-                nextRisk = String(evObj.risk).trim();
+            if (!historicalEventOnly) {
+                if (Object.prototype.hasOwnProperty.call(patch, 'risk')) {
+                    nextRisk = patch.risk ? String(patch.risk).trim() : null;
+                } else if (evObj?.eventType === 'risk-cleared' || evObj?.event === 'risk-cleared') {
+                    nextRisk = null;
+                } else if (evObj?.risk) {
+                    nextRisk = String(evObj.risk).trim();
+                }
             }
 
-            const nextRiskFlags = Array.isArray(patch.riskFlags)
+            const nextRiskFlags = (!historicalEventOnly && Array.isArray(patch.riskFlags))
                 ? patch.riskFlags
                 : (Array.isArray(account.risk_flags) ? account.risk_flags : []);
 
             let nextCooldownUntil = account.cooldown_until;
-            if (Object.prototype.hasOwnProperty.call(patch, 'cooldownUntil')) {
-                nextCooldownUntil = patch.cooldownUntil ? new Date(patch.cooldownUntil).toISOString() : null;
-            } else if (evObj && Object.prototype.hasOwnProperty.call(evObj, 'cooldownUntil')) {
-                nextCooldownUntil = evObj.cooldownUntil ? new Date(evObj.cooldownUntil).toISOString() : null;
+            if (!historicalEventOnly) {
+                if (Object.prototype.hasOwnProperty.call(patch, 'cooldownUntil')) {
+                    nextCooldownUntil = parseOptionalTimestamp(patch.cooldownUntil, 'cooldownUntil');
+                } else if (evObj && Object.prototype.hasOwnProperty.call(evObj, 'cooldownUntil')) {
+                    nextCooldownUntil = parseOptionalTimestamp(evObj.cooldownUntil, 'cooldownUntil');
+                }
             }
 
-            const nextLastCheckedAt = pickNonEmptyString(
-                patch.lastCheckedAt ?? evObj?.occurredAt ?? evObj?.occurred_at,
-                null
-            ) || nowIso;
+            const nextLastCheckedAt = historicalEventOnly
+                ? (account.last_checked_at ? toIso(account.last_checked_at) : nowIso)
+                : (parseOptionalTimestamp(
+                    patch.lastCheckedAt ?? evObj?.occurredAt ?? evObj?.occurred_at,
+                    'lastCheckedAt'
+                ) || nowIso);
 
             let recoveryEnc = account.recovery_phone_enc;
             let recoveryIv = account.recovery_phone_iv;
@@ -1136,9 +1339,7 @@ export function createAccountVaultStore({
                         typeof (oauthToken.models_count ?? oauthToken.modelsCount) === 'number'
                             ? (oauthToken.models_count ?? oauthToken.modelsCount)
                             : null,
-                        (oauthToken.expires_at ?? oauthToken.expiresAt)
-                            ? new Date(oauthToken.expires_at ?? oauthToken.expiresAt).toISOString()
-                            : null
+                        parseOptionalTimestamp(oauthToken.expires_at ?? oauthToken.expiresAt, 'oauthToken.expiresAt')
                     ];
                     if (curTok && curTok.fingerprint_sha256 === fp) {
                         await client.query(
@@ -1226,7 +1427,7 @@ export function createAccountVaultStore({
                 const evStage = pickNonEmptyString(evObj.stage, nextStage);
                 const rawPayload = (evObj.payload && typeof evObj.payload === 'object') ? evObj.payload : evObj;
                 const cleanPayload = stripSecretKeys(rawPayload);
-                const occurredAt = pickNonEmptyString(evObj.occurredAt ?? evObj.occurred_at, null) || nowIso;
+                const occurredAt = parseOptionalTimestamp(evObj.occurredAt ?? evObj.occurred_at, 'event.occurredAt') || nowIso;
 
                 if (clientEventId) {
                     const { rows: evRows } = await client.query(
@@ -1280,7 +1481,7 @@ export function createAccountVaultStore({
                     const puCarrier = pickNonEmptyString(phoneUsage.carrier, null);
                     const puOk = phoneUsage.ok === undefined ? true : Boolean(phoneUsage.ok);
                     const puDetail = stripSecretKeys(phoneUsage.detail ?? phoneUsage.detail_json ?? {});
-                    const puOccurred = pickNonEmptyString(phoneUsage.occurredAt ?? phoneUsage.occurred_at, null) || nowIso;
+                    const puOccurred = parseOptionalTimestamp(phoneUsage.occurredAt ?? phoneUsage.occurred_at, 'phoneUsage.occurredAt') || nowIso;
                     if (puClientEventId) {
                         await client.query(
                             `INSERT INTO vault.phone_usage_events (
@@ -1423,7 +1624,7 @@ export function createAccountVaultStore({
                     return { email: normalizeEmail(account.email), field: wantField, value: secret };
                 }
 
-                const totp = generateTotpCode(secret, { nowMs: nowFn().getTime() });
+                const totp = generateTotpCode(secret, { nowMs: clockFn().getTime() });
                 await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
                 return {
                     email: normalizeEmail(account.email),
@@ -1434,7 +1635,26 @@ export function createAccountVaultStore({
                 };
             }
 
-            // refresh_token or access_token
+            if (wantField === 'recovery_phone') {
+                if (!account.recovery_phone_enc || !account.recovery_phone_iv || !account.recovery_phone_auth_tag || !account.recovery_phone_wrapped_dek) {
+                    throw makeError('Recovery phone not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                }
+                const plainPhone = openField(kekRing, {
+                    ciphertext: account.recovery_phone_enc,
+                    iv: account.recovery_phone_iv,
+                    auth_tag: account.recovery_phone_auth_tag,
+                    wrapped_dek: account.recovery_phone_wrapped_dek,
+                    kek_version: account.recovery_phone_kek_version
+                }, {
+                    table: 'accounts',
+                    entityId: account.id,
+                    recordId: account.id
+                }).toString('utf8');
+                await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
+                return { email: normalizeEmail(account.email), field: wantField, value: plainPhone };
+            }
+
+            // refresh_token, access_token, or id_token
             const { rows } = await db.query(
                 `SELECT id, payload_enc, iv, auth_tag, wrapped_dek, kek_version
                  FROM vault.account_oauth_tokens
@@ -1471,7 +1691,7 @@ export function createAccountVaultStore({
                     detail: { field: wantField, code: err?.code || 'error' }
                 });
             } catch (auditErr) {
-                logger?.warn?.('Audit write failed during revealSecret', auditErr?.message);
+                logger?.warn?.('Audit write failed during revealSecret', redactText(String(auditErr?.message || '')));
             }
             throw err;
         }
@@ -1501,9 +1721,7 @@ export function createAccountVaultStore({
             );
         }
 
-        const now = nowFn();
-        const nowMs = now.getTime();
-        const expiresAt = new Date(nowMs + ttl * 1000);
+        const cleanPid = parseOptionalPid(pid);
 
         return withTx(async (client) => {
             const account = await resolveAccountRow(client, accountIdOrEmail, { forUpdate: true });
@@ -1516,6 +1734,9 @@ export function createAccountVaultStore({
                 [account.id]
             );
             const existing = leaseRows[0] || null;
+            const now = await resolveTxNow(client);
+            const nowMs = now.getTime();
+            const expiresAt = new Date(nowMs + ttl * 1000);
 
             if (existing && existing.status === 'active') {
                 const existingExpiresMs = new Date(existing.expires_at).getTime();
@@ -1535,7 +1756,7 @@ export function createAccountVaultStore({
                                 account.id,
                                 now.toISOString(),
                                 expiresAt.toISOString(),
-                                Number.isInteger(Number(pid)) ? Number(pid) : null
+                                cleanPid
                             ]
                         );
                         return {
@@ -1576,9 +1797,6 @@ export function createAccountVaultStore({
                 deviceId,
                 existing?.device_id || account.primary_device_id || account.acct_id
             );
-            const cleanPid = (pid !== null && pid !== undefined && Number.isInteger(Number(pid)))
-                ? Number(pid)
-                : null;
 
             await client.query(
                 `INSERT INTO vault.account_leases (
@@ -1658,9 +1876,7 @@ export function createAccountVaultStore({
             throw makeError('leaseToken is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
 
-        const now = nowFn();
-        const nowMs = now.getTime();
-        const nextExpiresAt = new Date(nowMs + ttl * 1000);
+        const cleanPid = parseOptionalPid(pid);
 
         return withTx(async (client) => {
             const account = await resolveAccountRow(client, accountIdOrEmail);
@@ -1672,6 +1888,9 @@ export function createAccountVaultStore({
                 [account.id]
             );
             const row = rows[0];
+            const now = await resolveTxNow(client);
+            const nowMs = now.getTime();
+            const nextExpiresAt = new Date(nowMs + ttl * 1000);
             if (
                 !row ||
                 row.status !== 'active' ||
@@ -1683,9 +1902,6 @@ export function createAccountVaultStore({
                 throw makeError('租约已失效或已被其他管理员接管', 409, VAULT_ERROR_CODES.LEASE_REVOKED);
             }
 
-            const cleanPid = (pid !== null && pid !== undefined && Number.isInteger(Number(pid)))
-                ? Number(pid)
-                : null;
             await client.query(
                 `UPDATE vault.account_leases
                  SET last_heartbeat_at = $2::timestamptz,
@@ -1714,8 +1930,6 @@ export function createAccountVaultStore({
         if (!leaseToken) {
             throw makeError('leaseToken is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
-        const now = nowFn();
-        const nowMs = now.getTime();
 
         return withTx(async (client) => {
             const account = await resolveAccountRow(client, accountIdOrEmail);
@@ -1727,6 +1941,8 @@ export function createAccountVaultStore({
                 [account.id]
             );
             const row = rows[0];
+            const now = await resolveTxNow(client);
+            const nowMs = now.getTime();
             if (
                 !row ||
                 row.status !== 'active' ||
@@ -1776,10 +1992,9 @@ export function createAccountVaultStore({
         if (!cleanReason) {
             throw makeError('强制释放租约必须提供原因 reason', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
-        const now = nowFn();
 
         return withTx(async (client) => {
-            const account = await resolveAccountRow(client, accountIdOrEmail);
+            const account = await resolveAccountRow(client, accountIdOrEmail, { forUpdate: true });
             if (!account) {
                 throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
             }
@@ -1788,6 +2003,7 @@ export function createAccountVaultStore({
                 [account.id]
             );
             const existing = rows[0];
+            const now = await resolveTxNow(client);
             const nextFencing = existing ? Number(existing.fencing_token) + 1 : 1;
             const targetDeviceId = existing?.device_id || account.primary_device_id || account.acct_id;
 
@@ -1859,350 +2075,456 @@ export function createAccountVaultStore({
             throw makeError(`Invalid storageMode: ${cleanMode}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
 
-        const now = nowFn();
-        const nowMs = now.getTime();
-        const nowIso = now.toISOString();
-
         const parsedStorage = parseStorageStateInput(storageState);
         const parsedGoodStorage = parseStorageStateInput(goodStorageState);
+        const createdBlobKeys = [];
 
-        return withTx(async (client) => {
-            let account = null;
-            if (accountIdOrEmail) {
-                account = await resolveAccountRow(client, accountIdOrEmail, { forUpdate: true });
-                if (!account) {
-                    throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
-                }
-            }
-
-            const { rows: devRows } = await client.query(
-                'SELECT * FROM vault.devices WHERE device_id = $1 FOR UPDATE',
-                [cleanDeviceId]
-            );
-            const existingDevice = devRows[0] || null;
-
-            const effectiveAccountId = account?.id || existingDevice?.account_id || null;
-
-            // Lease + fencing enforcement
-            const hasLeaseCredentials = (
-                (leaseToken !== null && leaseToken !== undefined && String(leaseToken) !== '') ||
-                (fencingToken !== null && fencingToken !== undefined)
-            );
-            if (effectiveAccountId) {
-                const { rows: leaseRows } = await client.query(
-                    'SELECT * FROM vault.account_leases WHERE account_id = $1::uuid FOR UPDATE',
-                    [effectiveAccountId]
-                );
-                const lease = leaseRows[0] || null;
-                const activeLease = Boolean(
-                    lease &&
-                    lease.status === 'active' &&
-                    new Date(lease.expires_at).getTime() > nowMs
-                );
-
-                if (hasLeaseCredentials) {
-                    if (
-                        !activeLease ||
-                        !leaseToken ||
-                        lease.lease_token_hash !== sha256Hex(leaseToken) ||
-                        Number(lease.fencing_token) !== Number(fencingToken)
-                    ) {
-                        throw makeError('租约或 fencing_token 已失效，拒绝覆盖上传', 409, VAULT_ERROR_CODES.LEASE_REVOKED);
+        try {
+            return await withTx(async (client) => {
+                // Global lock ordering: accounts -> devices -> account_leases (prevents AB-BA deadlocks)
+                let targetAccountLookup = accountIdOrEmail;
+                if (!targetAccountLookup) {
+                    const { rows: peekRows } = await client.query(
+                        'SELECT account_id FROM vault.devices WHERE device_id = $1',
+                        [cleanDeviceId]
+                    );
+                    if (peekRows[0]?.account_id) {
+                        targetAccountLookup = peekRows[0].account_id;
                     }
-                } else if (activeLease) {
-                    throw makeError('账号当前持有活跃租约，上传必须携带匹配的 leaseToken 与 fencingToken', 409, VAULT_ERROR_CODES.LEASE_CONFLICT, {
-                        holder: {
-                            machineId: lease.holder_machine_id,
-                            hostname: lease.holder_hostname || null,
-                            pid: lease.holder_pid ?? null,
-                            actor: lease.holder_actor,
-                            expiresAt: toIso(lease.expires_at),
-                            fencingToken: Number(lease.fencing_token)
-                        }
-                    });
-                } else if (requireLease) {
-                    throw makeError('上传快照需要有效租约', 409, VAULT_ERROR_CODES.LEASE_REQUIRED);
                 }
-            } else if (requireLease) {
-                throw makeError('上传快照需要关联账号并持有有效租约', 409, VAULT_ERROR_CODES.LEASE_REQUIRED);
-            }
 
-            const { rows: revRows } = await client.query(
-                'SELECT COALESCE(MAX(revision), 0) AS max_rev FROM vault.device_snapshots WHERE device_id = $1',
-                [cleanDeviceId]
-            );
-            const currentMaxRev = Number(revRows[0]?.max_rev || 0);
+                let account = null;
+                if (targetAccountLookup) {
+                    account = await resolveAccountRow(client, targetAccountLookup, { forUpdate: true });
+                    if (!account && accountIdOrEmail) {
+                        throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                    }
+                }
 
-            if (baseRevision !== null && baseRevision !== undefined && !forceOverwrite) {
-                if (Number(baseRevision) !== currentMaxRev) {
+                const { rows: devRows } = await client.query(
+                    'SELECT * FROM vault.devices WHERE device_id = $1 FOR UPDATE',
+                    [cleanDeviceId]
+                );
+                const existingDevice = devRows[0] || null;
+
+                // S1: Prevent cross-account device hijacking & lease bypass
+                if (existingDevice && existingDevice.account_id && account && existingDevice.account_id !== account.id) {
                     throw makeError(
-                        `Device revision conflict: expected ${baseRevision}, current ${currentMaxRev}`,
+                        '设备已归属其他账号，拒绝跨账号覆盖或抢占',
                         409,
-                        VAULT_ERROR_CODES.VERSION_CONFLICT
+                        VAULT_ERROR_CODES.LEASE_CONFLICT
                     );
                 }
-            }
 
-            if (!existingDevice && (!profileSpec || typeof profileSpec !== 'object')) {
-                throw makeError('profileSpec is required when creating a new device', 400, VAULT_ERROR_CODES.INVALID_INPUT);
-            }
+                const effectiveAccountId = account?.id || existingDevice?.account_id || null;
+                if (!account && effectiveAccountId) {
+                    account = await resolveAccountRow(client, effectiveAccountId, { forUpdate: true });
+                }
 
-            let specSha256 = existingDevice?.spec_sha256 || null;
-            if (profileSpec && typeof profileSpec === 'object') {
-                const cleanSpec = stripMachinePathsFromProfileSpec(profileSpec);
-                const specJson = JSON.stringify(cleanSpec);
-                specSha256 = sha256Hex(specJson);
-                const sealedSpec = sealField(kekRing, specJson, {
-                    table: 'devices',
-                    entityId: cleanDeviceId,
-                    recordId: cleanDeviceId
-                });
-                const deviceModel = cleanSpec.deviceModel || cleanSpec.hardwareProfile?.model || null;
-                const osName = cleanSpec.os || null;
-                const resolvedLocale = cleanSpec.resolvedLocale
-                    || (Array.isArray(cleanSpec.locale) ? cleanSpec.locale[0] : cleanSpec.locale)
-                    || null;
-                const resolvedTimezone = cleanSpec.resolvedTimezoneId || cleanSpec.timezoneId || null;
-                const exitSnOrigin = parseSignupSnFromProxyUsername(cleanSpec.proxy?.username) || null;
-                const camoufoxVersion = cleanSpec.camoufoxVersion || null;
+                // Lease + fencing enforcement (evaluated against post-lock DB NOW())
+                let now = await resolveTxNow(client);
+                let nowMs = now.getTime();
+                let nowIso = now.toISOString();
 
-                if (existingDevice) {
-                    await client.query(
-                        `UPDATE vault.devices
-                         SET account_id = COALESCE(account_id, $2::uuid),
-                             storage_mode = $3,
-                             device_model = COALESCE($4, device_model),
-                             os = COALESCE($5, os),
-                             resolved_locale = COALESCE($6, resolved_locale),
-                             resolved_timezone = COALESCE($7, resolved_timezone),
-                             exit_sn_origin = COALESCE($8, exit_sn_origin),
-                             camoufox_version = COALESCE($9, camoufox_version),
-                             profile_spec_enc = $10,
-                             iv = $11,
-                             auth_tag = $12,
-                             wrapped_dek = $13,
-                             kek_version = $14,
-                             spec_sha256 = $15,
-                             spec_version = spec_version + 1,
-                             updated_at = $16::timestamptz
-                         WHERE device_id = $1`,
-                        [
-                            cleanDeviceId,
-                            effectiveAccountId,
-                            cleanMode,
-                            deviceModel,
-                            osName,
-                            resolvedLocale ? String(resolvedLocale) : null,
-                            resolvedTimezone ? String(resolvedTimezone) : null,
-                            exitSnOrigin,
-                            camoufoxVersion ? String(camoufoxVersion) : null,
-                            sealedSpec.ciphertext,
-                            sealedSpec.iv,
-                            sealedSpec.authTag,
-                            sealedSpec.wrappedDek,
-                            sealedSpec.kekVersion,
-                            specSha256,
-                            nowIso
-                        ]
+                const hasLeaseCredentials = (
+                    (leaseToken !== null && leaseToken !== undefined && String(leaseToken) !== '') ||
+                    (fencingToken !== null && fencingToken !== undefined)
+                );
+                if (effectiveAccountId) {
+                    const { rows: leaseRows } = await client.query(
+                        'SELECT * FROM vault.account_leases WHERE account_id = $1::uuid FOR UPDATE',
+                        [effectiveAccountId]
                     );
-                } else {
+                    const lease = leaseRows[0] || null;
+                    now = await resolveTxNow(client);
+                    nowMs = now.getTime();
+                    nowIso = now.toISOString();
+                    const activeLease = Boolean(
+                        lease &&
+                        lease.status === 'active' &&
+                        new Date(lease.expires_at).getTime() > nowMs
+                    );
+                    const expiredActiveLease = Boolean(
+                        lease &&
+                        lease.status === 'active' &&
+                        new Date(lease.expires_at).getTime() <= nowMs
+                    );
+
+                    if (hasLeaseCredentials) {
+                        if (
+                            !activeLease ||
+                            !leaseToken ||
+                            lease.lease_token_hash !== sha256Hex(leaseToken) ||
+                            Number(lease.fencing_token) !== Number(fencingToken)
+                        ) {
+                            throw makeError('租约或 fencing_token 已失效，拒绝覆盖上传', 409, VAULT_ERROR_CODES.LEASE_REVOKED);
+                        }
+                    } else if (activeLease) {
+                        throw makeError('账号当前持有活跃租约，上传必须携带匹配的 leaseToken 与 fencingToken', 409, VAULT_ERROR_CODES.LEASE_CONFLICT, {
+                            holder: {
+                                machineId: lease.holder_machine_id,
+                                hostname: lease.holder_hostname || null,
+                                pid: lease.holder_pid ?? null,
+                                actor: lease.holder_actor,
+                                expiresAt: toIso(lease.expires_at),
+                                fencingToken: Number(lease.fencing_token)
+                            }
+                        });
+                    } else if (
+                        existingDevice &&
+                        !forceOverwrite &&
+                        lease &&
+                        (lease.status === 'force_released' || expiredActiveLease)
+                    ) {
+                        // S2: After force-release or unclean expiry, unleased overwrites are rejected unless admin forceOverwrite
+                        throw makeError(
+                            '账号租约曾被强制释放或异常过期，未携带有效租约时拒绝覆盖上传',
+                            409,
+                            VAULT_ERROR_CODES.LEASE_REVOKED
+                        );
+                    } else if (requireLease) {
+                        throw makeError('上传快照需要有效租约', 409, VAULT_ERROR_CODES.LEASE_REQUIRED);
+                    }
+                } else if (requireLease) {
+                    throw makeError('上传快照需要关联账号并持有有效租约', 409, VAULT_ERROR_CODES.LEASE_REQUIRED);
+                }
+
+                const { rows: revRows } = await client.query(
+                    'SELECT COALESCE(MAX(revision), 0) AS max_rev FROM vault.device_snapshots WHERE device_id = $1',
+                    [cleanDeviceId]
+                );
+                const currentMaxRev = Number(revRows[0]?.max_rev || 0);
+
+                if (baseRevision !== null && baseRevision !== undefined && !forceOverwrite) {
+                    if (Number(baseRevision) !== currentMaxRev) {
+                        throw makeError(
+                            `Device revision conflict: expected ${baseRevision}, current ${currentMaxRev}`,
+                            409,
+                            VAULT_ERROR_CODES.VERSION_CONFLICT
+                        );
+                    }
+                }
+
+                if (!existingDevice && (!profileSpec || typeof profileSpec !== 'object')) {
+                    throw makeError('profileSpec is required when creating a new device', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                }
+
+                // F6: Idempotent dedup for migration/resume when spec & snapshot hashes are already identical
+                const candidateSpecJson = (profileSpec && typeof profileSpec === 'object')
+                    ? JSON.stringify(stripMachinePathsFromProfileSpec(profileSpec))
+                    : null;
+                const candidateSpecSha = candidateSpecJson ? sha256Hex(candidateSpecJson) : (existingDevice?.spec_sha256 || null);
+                const candidateStorageSha = parsedStorage ? sha256Hex(JSON.stringify(parsedStorage)) : null;
+                const candidateGoodSha = parsedGoodStorage ? sha256Hex(JSON.stringify(parsedGoodStorage)) : null;
+
+                let existingLatestSnap = null;
+                let existingGoodSnap = null;
+                if (existingDevice?.latest_snapshot_id) {
+                    const { rows: lsRows } = await client.query(
+                        'SELECT id, content_sha256, login_cookie_count FROM vault.device_snapshots WHERE id = $1::uuid',
+                        [existingDevice.latest_snapshot_id]
+                    );
+                    existingLatestSnap = lsRows[0] || null;
+                }
+                if (existingDevice?.good_snapshot_id) {
+                    if (existingLatestSnap && existingDevice.good_snapshot_id === existingLatestSnap.id) {
+                        existingGoodSnap = existingLatestSnap;
+                    } else {
+                        const { rows: gsRows } = await client.query(
+                            'SELECT id, content_sha256, login_cookie_count FROM vault.device_snapshots WHERE id = $1::uuid',
+                            [existingDevice.good_snapshot_id]
+                        );
+                        existingGoodSnap = gsRows[0] || null;
+                    }
+                }
+
+                if (
+                    existingDevice &&
+                    (!candidateSpecJson || candidateSpecSha === existingDevice.spec_sha256) &&
+                    (!candidateStorageSha || candidateStorageSha === existingLatestSnap?.content_sha256) &&
+                    (!candidateGoodSha || candidateGoodSha === existingGoodSnap?.content_sha256) &&
+                    (candidateSpecJson || candidateStorageSha || candidateGoodSha)
+                ) {
+                    return {
+                        ok: true,
+                        deduplicated: true,
+                        deviceId: cleanDeviceId,
+                        revision: currentMaxRev,
+                        specSha256: existingDevice.spec_sha256 || null,
+                        snapshotSha256: existingLatestSnap?.content_sha256 || existingGoodSnap?.content_sha256 || null,
+                        loginCookieCount: Number(existingLatestSnap?.login_cookie_count || 0),
+                        goodCookieCount: Number(existingGoodSnap?.login_cookie_count || 0),
+                        goodPromoted: false,
+                        warning: null
+                    };
+                }
+
+                let specSha256 = existingDevice?.spec_sha256 || null;
+                if (profileSpec && typeof profileSpec === 'object') {
+                    const cleanSpec = stripMachinePathsFromProfileSpec(profileSpec);
+                    const specJson = JSON.stringify(cleanSpec);
+                    specSha256 = sha256Hex(specJson);
+                    const sealedSpec = sealField(kekRing, specJson, {
+                        table: 'devices',
+                        entityId: cleanDeviceId,
+                        recordId: cleanDeviceId
+                    });
+                    const deviceModel = cleanSpec.deviceModel || cleanSpec.hardwareProfile?.model || null;
+                    const osName = cleanSpec.os || null;
+                    const resolvedLocale = cleanSpec.resolvedLocale
+                        || (Array.isArray(cleanSpec.locale) ? cleanSpec.locale[0] : cleanSpec.locale)
+                        || null;
+                    const resolvedTimezone = cleanSpec.resolvedTimezoneId || cleanSpec.timezoneId || null;
+                    const exitSnOrigin = parseSignupSnFromProxyUsername(cleanSpec.proxy?.username) || null;
+                    const camoufoxVersion = cleanSpec.camoufoxVersion || null;
+
+                    if (existingDevice) {
+                        await client.query(
+                            `UPDATE vault.devices
+                             SET account_id = COALESCE(account_id, $2::uuid),
+                                 storage_mode = $3,
+                                 device_model = COALESCE($4, device_model),
+                                 os = COALESCE($5, os),
+                                 resolved_locale = COALESCE($6, resolved_locale),
+                                 resolved_timezone = COALESCE($7, resolved_timezone),
+                                 exit_sn_origin = COALESCE($8, exit_sn_origin),
+                                 camoufox_version = COALESCE($9, camoufox_version),
+                                 profile_spec_enc = $10,
+                                 iv = $11,
+                                 auth_tag = $12,
+                                 wrapped_dek = $13,
+                                 kek_version = $14,
+                                 spec_sha256 = $15,
+                                 spec_version = spec_version + 1,
+                                 updated_at = $16::timestamptz
+                             WHERE device_id = $1`,
+                            [
+                                cleanDeviceId,
+                                effectiveAccountId,
+                                cleanMode,
+                                deviceModel,
+                                osName,
+                                resolvedLocale ? String(resolvedLocale) : null,
+                                resolvedTimezone ? String(resolvedTimezone) : null,
+                                exitSnOrigin,
+                                camoufoxVersion ? String(camoufoxVersion) : null,
+                                sealedSpec.ciphertext,
+                                sealedSpec.iv,
+                                sealedSpec.authTag,
+                                sealedSpec.wrappedDek,
+                                sealedSpec.kekVersion,
+                                specSha256,
+                                nowIso
+                            ]
+                        );
+                    } else {
+                        await client.query(
+                            `INSERT INTO vault.devices (
+                                device_id, account_id, storage_mode, device_model, os,
+                                resolved_locale, resolved_timezone, exit_sn_origin, camoufox_version,
+                                profile_spec_enc, iv, auth_tag, wrapped_dek, kek_version,
+                                spec_sha256, spec_version, created_at, updated_at
+                            ) VALUES (
+                                $1, $2::uuid, $3, $4, $5,
+                                $6, $7, $8, $9,
+                                $10, $11, $12, $13, $14,
+                                $15, 1, $16::timestamptz, $16::timestamptz
+                            )`,
+                            [
+                                cleanDeviceId,
+                                effectiveAccountId,
+                                cleanMode,
+                                deviceModel,
+                                osName,
+                                resolvedLocale ? String(resolvedLocale) : null,
+                                resolvedTimezone ? String(resolvedTimezone) : null,
+                                exitSnOrigin,
+                                camoufoxVersion ? String(camoufoxVersion) : null,
+                                sealedSpec.ciphertext,
+                                sealedSpec.iv,
+                                sealedSpec.authTag,
+                                sealedSpec.wrappedDek,
+                                sealedSpec.kekVersion,
+                                specSha256,
+                                nowIso
+                            ]
+                        );
+                    }
+                }
+
+                if (effectiveAccountId) {
                     await client.query(
-                        `INSERT INTO vault.devices (
-                            device_id, account_id, storage_mode, device_model, os,
-                            resolved_locale, resolved_timezone, exit_sn_origin, camoufox_version,
-                            profile_spec_enc, iv, auth_tag, wrapped_dek, kek_version,
-                            spec_sha256, spec_version, created_at, updated_at
+                        `UPDATE vault.accounts
+                         SET primary_device_id = COALESCE(primary_device_id, $2),
+                             updated_at = $3::timestamptz
+                         WHERE id = $1::uuid`,
+                        [effectiveAccountId, cleanDeviceId, nowIso]
+                    );
+                }
+
+                const existingGoodCount = Number(existingGoodSnap?.login_cookie_count || 0);
+
+                let nextRevision = currentMaxRev;
+                let latestSnapshotId = existingDevice?.latest_snapshot_id || null;
+                let goodSnapshotId = existingDevice?.good_snapshot_id || null;
+                let snapshotSha256 = existingLatestSnap?.content_sha256 || null;
+                let loginCookieCount = Number(existingLatestSnap?.login_cookie_count || 0);
+                let goodCookieCount = existingGoodCount;
+                let goodPromoted = false;
+                let warning = null;
+
+                async function persistSnapshot(stateObj, kind, stateLoginCookies) {
+                    const rawJson = JSON.stringify(stateObj);
+                    const rawBuf = Buffer.from(rawJson, 'utf8');
+                    const totalCookies = extractCookiesArray(stateObj).length;
+                    const snapId = crypto.randomUUID();
+                    const sealed = sealBlobBuffer(kekRing, rawBuf, {
+                        table: 'device_snapshots',
+                        entityId: cleanDeviceId,
+                        recordId: snapId
+                    });
+                    const blobSha = sha256Hex(sealed.cipherBuf);
+                    const putRes = blobStore.putBlob(blobSha, sealed.cipherBuf);
+                    const { blobKey } = putRes;
+                    if (putRes.created) {
+                        createdBlobKeys.push(blobKey);
+                    }
+                    nextRevision += 1;
+
+                    await client.query(
+                        `INSERT INTO vault.device_snapshots (
+                            id, device_id, revision, snapshot_kind, blob_key,
+                            content_sha256, raw_bytes, cipher_bytes,
+                            wrapped_dek, iv, auth_tag, kek_version,
+                            total_cookie_count, login_cookie_count,
+                            uploaded_by_machine_id, lease_fencing_token, created_at
                         ) VALUES (
-                            $1, $2::uuid, $3, $4, $5,
-                            $6, $7, $8, $9,
-                            $10, $11, $12, $13, $14,
-                            $15, 1, $16::timestamptz, $16::timestamptz
+                            $1::uuid, $2, $3, $4, $5,
+                            $6, $7, $8,
+                            $9, $10, $11, $12,
+                            $13, $14,
+                            $15, $16, $17::timestamptz
                         )`,
                         [
+                            snapId,
                             cleanDeviceId,
-                            effectiveAccountId,
-                            cleanMode,
-                            deviceModel,
-                            osName,
-                            resolvedLocale ? String(resolvedLocale) : null,
-                            resolvedTimezone ? String(resolvedTimezone) : null,
-                            exitSnOrigin,
-                            camoufoxVersion ? String(camoufoxVersion) : null,
-                            sealedSpec.ciphertext,
-                            sealedSpec.iv,
-                            sealedSpec.authTag,
-                            sealedSpec.wrappedDek,
-                            sealedSpec.kekVersion,
-                            specSha256,
+                            nextRevision,
+                            kind,
+                            blobKey,
+                            sealed.contentSha256,
+                            sealed.rawBytes,
+                            sealed.cipherBytes,
+                            sealed.wrappedDek,
+                            sealed.iv,
+                            sealed.authTag,
+                            sealed.kekVersion,
+                            totalCookies,
+                            stateLoginCookies,
+                            String(machineId || 'unknown'),
+                            fencingToken !== null && fencingToken !== undefined ? Number(fencingToken) : null,
                             nowIso
                         ]
                     );
+                    return { snapId, contentSha256: sealed.contentSha256 };
                 }
-            }
 
-            if (effectiveAccountId) {
-                await client.query(
-                    `UPDATE vault.accounts
-                     SET primary_device_id = COALESCE(primary_device_id, $2),
-                         updated_at = $3::timestamptz
-                     WHERE id = $1::uuid`,
-                    [effectiveAccountId, cleanDeviceId, nowIso]
-                );
-            }
+                if (parsedStorage) {
+                    loginCookieCount = countGoogleLoginCookies(parsedStorage, nowMs);
+                    const saved = await persistSnapshot(parsedStorage, 'storage_state', loginCookieCount);
+                    latestSnapshotId = saved.snapId;
+                    snapshotSha256 = saved.contentSha256;
 
-            let existingGoodCount = 0;
-            if (existingDevice?.good_snapshot_id) {
-                const { rows: gsRows } = await client.query(
-                    'SELECT id, login_cookie_count FROM vault.device_snapshots WHERE id = $1::uuid',
-                    [existingDevice.good_snapshot_id]
-                );
-                existingGoodCount = Number(gsRows[0]?.login_cookie_count || 0);
-            }
+                    if (!parsedGoodStorage) {
+                        if (
+                            loginCookieCount >= GOOD_STATE_MIN_LOGIN_COOKIES &&
+                            (!goodSnapshotId || loginCookieCount >= existingGoodCount)
+                        ) {
+                            goodSnapshotId = saved.snapId;
+                            goodCookieCount = loginCookieCount;
+                            goodPromoted = true;
+                        } else if (goodSnapshotId && loginCookieCount < existingGoodCount) {
+                            warning = 'preserved_previous_good_snapshot';
+                        }
+                    }
+                }
 
-            let nextRevision = currentMaxRev;
-            let latestSnapshotId = existingDevice?.latest_snapshot_id || null;
-            let goodSnapshotId = existingDevice?.good_snapshot_id || null;
-            let snapshotSha256 = null;
-            let loginCookieCount = 0;
-            let goodCookieCount = existingGoodCount;
-            let goodPromoted = false;
-            let warning = null;
-
-            async function persistSnapshot(stateObj, kind, stateLoginCookies) {
-                const rawJson = JSON.stringify(stateObj);
-                const rawBuf = Buffer.from(rawJson, 'utf8');
-                const totalCookies = extractCookiesArray(stateObj).length;
-                const snapId = crypto.randomUUID();
-                const sealed = sealBlobBuffer(kekRing, rawBuf, {
-                    table: 'device_snapshots',
-                    entityId: cleanDeviceId,
-                    recordId: snapId
-                });
-                const blobSha = sha256Hex(sealed.cipherBuf);
-                const { blobKey } = blobStore.putBlob(blobSha, sealed.cipherBuf);
-                nextRevision += 1;
-
-                await client.query(
-                    `INSERT INTO vault.device_snapshots (
-                        id, device_id, revision, snapshot_kind, blob_key,
-                        content_sha256, raw_bytes, cipher_bytes,
-                        wrapped_dek, iv, auth_tag, kek_version,
-                        total_cookie_count, login_cookie_count,
-                        uploaded_by_machine_id, lease_fencing_token, created_at
-                    ) VALUES (
-                        $1::uuid, $2, $3, $4, $5,
-                        $6, $7, $8,
-                        $9, $10, $11, $12,
-                        $13, $14,
-                        $15, $16, $17::timestamptz
-                    )`,
-                    [
-                        snapId,
-                        cleanDeviceId,
-                        nextRevision,
-                        kind,
-                        blobKey,
-                        sealed.contentSha256,
-                        sealed.rawBytes,
-                        sealed.cipherBytes,
-                        sealed.wrappedDek,
-                        sealed.iv,
-                        sealed.authTag,
-                        sealed.kekVersion,
-                        totalCookies,
-                        stateLoginCookies,
-                        String(machineId || 'unknown'),
-                        fencingToken !== null && fencingToken !== undefined ? Number(fencingToken) : null,
-                        nowIso
-                    ]
-                );
-                return { snapId, contentSha256: sealed.contentSha256 };
-            }
-
-            if (parsedStorage) {
-                loginCookieCount = countGoogleLoginCookies(parsedStorage);
-                const saved = await persistSnapshot(parsedStorage, 'storage_state', loginCookieCount);
-                latestSnapshotId = saved.snapId;
-                snapshotSha256 = saved.contentSha256;
-
-                if (!parsedGoodStorage) {
+                if (parsedGoodStorage) {
+                    const candidateGoodCount = countGoogleLoginCookies(parsedGoodStorage, nowMs);
                     if (
-                        loginCookieCount >= GOOD_STATE_MIN_LOGIN_COOKIES &&
-                        (!goodSnapshotId || loginCookieCount >= existingGoodCount)
+                        candidateGoodCount >= GOOD_STATE_MIN_LOGIN_COOKIES &&
+                        (!goodSnapshotId || candidateGoodCount >= existingGoodCount)
                     ) {
-                        goodSnapshotId = saved.snapId;
-                        goodCookieCount = loginCookieCount;
+                        const candidateSha = sha256Hex(JSON.stringify(parsedGoodStorage));
+                        if (latestSnapshotId && snapshotSha256 === candidateSha) {
+                            goodSnapshotId = latestSnapshotId;
+                        } else {
+                            const savedGood = await persistSnapshot(parsedGoodStorage, 'good_storage_state', candidateGoodCount);
+                            goodSnapshotId = savedGood.snapId;
+                            if (!latestSnapshotId) {
+                                latestSnapshotId = savedGood.snapId;
+                                snapshotSha256 = savedGood.contentSha256;
+                                loginCookieCount = candidateGoodCount;
+                            }
+                        }
+                        goodCookieCount = candidateGoodCount;
                         goodPromoted = true;
-                    } else if (goodSnapshotId && loginCookieCount < existingGoodCount) {
+                    } else if (goodSnapshotId) {
                         warning = 'preserved_previous_good_snapshot';
                     }
                 }
-            }
 
-            if (parsedGoodStorage) {
-                const candidateGoodCount = countGoogleLoginCookies(parsedGoodStorage);
-                if (
-                    candidateGoodCount >= GOOD_STATE_MIN_LOGIN_COOKIES &&
-                    (!goodSnapshotId || candidateGoodCount >= existingGoodCount)
-                ) {
-                    const candidateSha = sha256Hex(JSON.stringify(parsedGoodStorage));
-                    if (latestSnapshotId && snapshotSha256 === candidateSha) {
-                        goodSnapshotId = latestSnapshotId;
-                    } else {
-                        const savedGood = await persistSnapshot(parsedGoodStorage, 'good_storage_state', candidateGoodCount);
-                        goodSnapshotId = savedGood.snapId;
-                        if (!latestSnapshotId) {
-                            latestSnapshotId = savedGood.snapId;
-                            snapshotSha256 = savedGood.contentSha256;
-                            loginCookieCount = candidateGoodCount;
-                        }
+                await client.query(
+                    `UPDATE vault.devices
+                     SET latest_snapshot_id = $2::uuid,
+                         good_snapshot_id = $3::uuid,
+                         updated_at = $4::timestamptz
+                     WHERE device_id = $1`,
+                    [cleanDeviceId, latestSnapshotId, goodSnapshotId, nowIso]
+                );
+
+                await writeAudit(client, {
+                    action: 'device.push',
+                    actor,
+                    actorType: 'machine',
+                    machineId,
+                    accountId: effectiveAccountId,
+                    deviceId: cleanDeviceId,
+                    ip,
+                    ok: true,
+                    detail: {
+                        revision: nextRevision,
+                        loginCookieCount,
+                        goodCookieCount,
+                        goodPromoted,
+                        warning
                     }
-                    goodCookieCount = candidateGoodCount;
-                    goodPromoted = true;
-                } else if (goodSnapshotId) {
-                    warning = 'preserved_previous_good_snapshot';
-                }
-            }
+                });
 
-            await client.query(
-                `UPDATE vault.devices
-                 SET latest_snapshot_id = $2::uuid,
-                     good_snapshot_id = $3::uuid,
-                     updated_at = $4::timestamptz
-                 WHERE device_id = $1`,
-                [cleanDeviceId, latestSnapshotId, goodSnapshotId, nowIso]
-            );
-
-            await writeAudit(client, {
-                action: 'device.push',
-                actor,
-                actorType: 'machine',
-                machineId,
-                accountId: effectiveAccountId,
-                deviceId: cleanDeviceId,
-                ip,
-                ok: true,
-                detail: {
+                return {
+                    ok: true,
+                    deviceId: cleanDeviceId,
                     revision: nextRevision,
+                    specSha256,
+                    snapshotSha256,
                     loginCookieCount,
                     goodCookieCount,
                     goodPromoted,
                     warning
-                }
+                };
             });
-
-            return {
-                ok: true,
-                deviceId: cleanDeviceId,
-                revision: nextRevision,
-                specSha256,
-                snapshotSha256,
-                loginCookieCount,
-                goodCookieCount,
-                goodPromoted,
-                warning
-            };
-        });
+        } catch (err) {
+            // S5: Remove any newly created blob files if the DB transaction rolled back
+            if (typeof blobStore.deleteBlob === 'function') {
+                for (const blobKey of createdBlobKeys) {
+                    try {
+                        blobStore.deleteBlob(blobKey);
+                    } catch {
+                        // Best-effort cleanup
+                    }
+                }
+            }
+            throw err;
+        }
     }
 
     async function pullDeviceBundle({
@@ -2338,6 +2660,7 @@ export function createAccountVaultStore({
             revision,
             specSha256: device.spec_sha256,
             snapshotSha256,
+            goodSnapshotSha256: goodSnap?.content_sha256 || null,
             storageMode: device.storage_mode,
             profileSpec,
             storageState,
@@ -2395,13 +2718,14 @@ export function createAccountVaultStore({
             throw makeError(`Target KEK version ${targetVer} not found in key ring`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
 
-        return withTx(async (client) => {
+        const result = await withTx(async (client) => {
             let rewrappedCount = 0;
 
             const { rows: acctRows } = await client.query(
                 `SELECT id, recovery_phone_wrapped_dek, recovery_phone_kek_version
                  FROM vault.accounts
                  WHERE recovery_phone_wrapped_dek IS NOT NULL AND recovery_phone_kek_version <> $1
+                 ORDER BY id ASC
                  FOR UPDATE`,
                 [targetVer]
             );
@@ -2424,6 +2748,7 @@ export function createAccountVaultStore({
                 `SELECT id, account_id, wrapped_dek, kek_version
                  FROM vault.account_credentials
                  WHERE kek_version <> $1
+                 ORDER BY id ASC
                  FOR UPDATE`,
                 [targetVer]
             );
@@ -2446,6 +2771,7 @@ export function createAccountVaultStore({
                 `SELECT id, account_id, wrapped_dek, kek_version
                  FROM vault.account_oauth_tokens
                  WHERE kek_version <> $1
+                 ORDER BY id ASC
                  FOR UPDATE`,
                 [targetVer]
             );
@@ -2468,6 +2794,7 @@ export function createAccountVaultStore({
                 `SELECT device_id, wrapped_dek, kek_version
                  FROM vault.devices
                  WHERE kek_version <> $1
+                 ORDER BY device_id ASC
                  FOR UPDATE`,
                 [targetVer]
             );
@@ -2491,6 +2818,7 @@ export function createAccountVaultStore({
                 `SELECT id, device_id, wrapped_dek, kek_version
                  FROM vault.device_snapshots
                  WHERE kek_version <> $1
+                 ORDER BY id ASC
                  FOR UPDATE`,
                 [targetVer]
             );
@@ -2523,6 +2851,37 @@ export function createAccountVaultStore({
                 targetKekVersion: targetVer
             };
         });
+
+        // S10: Advance in-memory active KEK version after transaction commits so subsequent writes use the rotated key
+        kekRing.activeVersion = targetVer;
+        return result;
+    }
+
+    async function listPhoneUsage({ limit = 5000 } = {}) {
+        const safeLimit = Math.max(1, Math.min(20000, Number(limit) || 5000));
+        const { rows } = await db.query(
+            `SELECT p.id, p.client_event_id, p.phone_e164, p.account_id, lower(a.email) AS email,
+                    p.kind, p.device_id, p.carrier, p.ok, p.detail_json, p.occurred_at, p.ingested_at
+             FROM vault.phone_usage_events p
+             LEFT JOIN vault.accounts a ON a.id = p.account_id
+             ORDER BY p.occurred_at ASC, p.id ASC
+             LIMIT $1`,
+            [safeLimit]
+        );
+        return rows.map((row) => ({
+            id: Number(row.id),
+            clientEventId: row.client_event_id || null,
+            phone: row.phone_e164,
+            accountId: row.account_id || null,
+            email: row.email || null,
+            kind: row.kind || 'recovery-phone',
+            deviceId: row.device_id || null,
+            carrier: row.carrier || null,
+            ok: Boolean(row.ok),
+            detail: row.detail_json || {},
+            occurredAt: toIso(row.occurred_at),
+            ingestedAt: toIso(row.ingested_at)
+        }));
     }
 
     async function listAuditLogs({ limit = 100, action = null, accountId = null } = {}) {
@@ -2593,6 +2952,7 @@ export function createAccountVaultStore({
         pullDeviceBundle,
         reconcileDigest,
         rotateKek,
-        listAuditLogs
+        listAuditLogs,
+        listPhoneUsage
     };
 }

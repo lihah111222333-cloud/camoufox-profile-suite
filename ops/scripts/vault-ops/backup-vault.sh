@@ -42,11 +42,21 @@ if [[ -z "${MODE}" ]]; then
     exit 2
 fi
 
-# Safety invariant: KEK MUST NEVER sit inside backup directory or blob directory
+# Safety invariant: KEK MUST NEVER sit inside backup directory or blob directory (strict path-boundary check)
 REAL_KEK_DIR="$(dirname "$(readlink -f "${KEK_FILE}" 2>/dev/null || echo "${KEK_FILE}")")"
 REAL_BACKUP_ROOT="$(readlink -f "${BACKUP_ROOT}" 2>/dev/null || echo "${BACKUP_ROOT}")"
-if [[ "${REAL_BACKUP_ROOT}" == "${REAL_KEK_DIR}"* ]] || [[ "${REAL_KEK_DIR}" == "${REAL_BACKUP_ROOT}"* ]]; then
+REAL_BLOB_DIR="$(readlink -f "${BLOB_DIR}" 2>/dev/null || echo "${BLOB_DIR}")"
+paths_overlap() {
+    local a="${1%/}/"
+    local b="${2%/}/"
+    [[ "${a}" == "${b}"* || "${b}" == "${a}"* ]]
+}
+if paths_overlap "${REAL_BACKUP_ROOT}" "${REAL_KEK_DIR}"; then
     echo "FATAL: KEK directory (${REAL_KEK_DIR}) overlaps backup directory (${REAL_BACKUP_ROOT}). Violates three-way separation!" >&2
+    exit 1
+fi
+if paths_overlap "${REAL_BLOB_DIR}" "${REAL_KEK_DIR}"; then
+    echo "FATAL: KEK directory (${REAL_KEK_DIR}) overlaps blob directory (${REAL_BLOB_DIR}). Violates three-way separation!" >&2
     exit 1
 fi
 
@@ -64,6 +74,21 @@ fi
 
 mkdir -p "${DB_BACKUP_DIR}" "${BLOB_BACKUP_DIR}"
 chmod 0700 "${BACKUP_ROOT}" "${DB_BACKUP_DIR}" "${BLOB_BACKUP_DIR}"
+
+# Load migrator password from root-only env file when PGPASSWORD is not explicitly provided
+MIGRATOR_ENV_FILE="${CAMOUFOX_VAULT_MIGRATOR_ENV:-/etc/camoufox-vault/pg-migrator.env}"
+LEGACY_ROLES_ENV_FILE="/etc/camoufox-vault/pg-roles.env"
+if [[ -z "${PGPASSWORD:-}" ]]; then
+    if [[ -f "${MIGRATOR_ENV_FILE}" ]]; then
+        # shellcheck disable=SC1090
+        source "${MIGRATOR_ENV_FILE}"
+        export PGPASSWORD="${CAMOUFOX_VAULT_MIGRATOR_PASSWORD:-}"
+    elif [[ -f "${LEGACY_ROLES_ENV_FILE}" ]]; then
+        # shellcheck disable=SC1090
+        source "${LEGACY_ROLES_ENV_FILE}"
+        export PGPASSWORD="${CAMOUFOX_VAULT_MIGRATOR_PASSWORD:-}"
+    fi
+fi
 
 # 1. Database dump (consistent online custom format)
 pg_dump \
@@ -83,25 +108,25 @@ chmod 0600 "${DUMP_FILE}.sha256"
 # Prune old local DB dumps (> RETENTION_DAYS)
 find "${DB_BACKUP_DIR}" -maxdepth 1 -type f \( -name 'camoufox-vault-*.dump' -o -name 'camoufox-vault-*.dump.sha256' \) -mtime +"${RETENTION_DAYS}" -delete
 
-# 2. Incremental immutable Blob sync (strictly excluding any *.key* / master.key)
+# 2. Incremental immutable Blob sync (append-only, strictly excluding any *.key* / master.key)
 if [[ -d "${BLOB_DIR}" ]]; then
-    rsync -a --delete \
+    rsync -a \
         --exclude='*master.key*' \
         --exclude='*.key' \
         --exclude='*.tmp-*' \
         "${BLOB_DIR}/" "${BLOB_BACKUP_DIR}/"
 fi
 
-# 3. Optional offsite push (DB + Blobs only; NEVER KEK)
+# 3. Optional offsite push (DB + Blobs only; NEVER KEK; no --delete so empty local mount never wipes offsite)
 if [[ -n "${OFFSITE_RSYNC}" ]]; then
-    rsync -az --delete \
+    rsync -az \
         --exclude='*master.key*' \
         --exclude='*.key' \
         "${BACKUP_ROOT}/" "${OFFSITE_RSYNC}/"
 fi
 
 if [[ -n "${OFFSITE_RCLONE}" ]]; then
-    rclone sync "${BACKUP_ROOT}" "${OFFSITE_RCLONE}" \
+    rclone copy "${BACKUP_ROOT}" "${OFFSITE_RCLONE}" \
         --exclude '*master.key*' \
         --exclude '*.key'
 fi

@@ -32,7 +32,7 @@ export const VAULT_MACHINE_AUTH_FILE = 'vault-machine-auth.json';
 export const VAULT_OFFLINE_CACHE_FILE = 'account-vault-cache.json';
 export const VAULT_UPLOAD_QUEUE_DIR = 'account-upload-queue';
 
-function sanitizeDeviceIdOrThrow(deviceId) {
+export function sanitizeDeviceIdOrThrow(deviceId) {
     const clean = String(deviceId || '').trim();
     if (!SAFE_DEVICE_ID_RE.test(clean) || clean === '.' || clean === '..' || clean.includes('..')) {
         const err = new Error(`无效的设备 ID: ${clean}`);
@@ -41,6 +41,73 @@ function sanitizeDeviceIdOrThrow(deviceId) {
         throw err;
     }
     return clean;
+}
+
+const GOOGLE_LOGIN_COOKIE_NAMES_CLIENT = new Set([
+    'SID',
+    'HSID',
+    'SSID',
+    'APISID',
+    'SAPISID',
+    '__Secure-1PSID',
+    '__Secure-3PSID',
+    '__Secure-1PAPISID',
+    '__Secure-3PAPISID',
+    '__Secure-1PSIDTS',
+    '__Secure-3PSIDTS',
+    'SIDCC',
+    '__Secure-1PSIDCC',
+    '__Secure-3PSIDCC'
+]);
+const GOOGLE_AUTH_DOMAIN_RE_CLIENT = /(^|\.)(google\.com|youtube\.com)$/i;
+
+function countValidGoogleLoginCookiesObj(storageState, nowMs = Date.now()) {
+    if (!storageState || typeof storageState !== 'object') return 0;
+    const cookies = Array.isArray(storageState)
+        ? storageState
+        : (Array.isArray(storageState.cookies) ? storageState.cookies : []);
+    const nowSec = nowMs / 1000;
+    const seen = new Set();
+    for (const c of cookies) {
+        const name = String(c?.name || '').trim();
+        if (!name || !GOOGLE_LOGIN_COOKIE_NAMES_CLIENT.has(name)) continue;
+        if (c?.value === undefined || c?.value === null || String(c.value) === '') continue;
+        const rawDomain = String(c?.domain || '').trim().toLowerCase();
+        if (rawDomain && !GOOGLE_AUTH_DOMAIN_RE_CLIENT.test(rawDomain)) continue;
+        const rawExp = c?.expires ?? c?.expirationDate;
+        if (rawExp !== undefined && rawExp !== null && rawExp !== '' && rawExp !== -1) {
+            const expNum = Number(rawExp);
+            if (Number.isFinite(expNum) && expNum > 0) {
+                const expSec = expNum > 1e12 ? expNum / 1000 : expNum;
+                if (expSec <= nowSec) continue;
+            }
+        }
+        seen.add(`${rawDomain || '.google.com'}::${name}`);
+    }
+    return seen.size;
+}
+
+export function normalizeAndValidateTlsPin(rawPin) {
+    const raw = String(rawPin || '').trim();
+    if (!raw) return '';
+    const stripped = raw.replace(/^sha256:/i, '').replace(/[:\s-]/g, '').toLowerCase();
+    if (!/^[0-9a-f]{64}$/.test(stripped)) {
+        const err = new Error('无效的 TLS 证书 SHA-256 指纹（需要 64 位十六进制字符）');
+        err.status = 400;
+        err.code = 'ERR_INVALID_TLS_FINGERPRINT';
+        throw err;
+    }
+    return stripped;
+}
+
+function redactErrorText(msg) {
+    return String(msg || '')
+        .replace(/cfx_m_[A-Za-z0-9_-]+/gi, '[REDACTED_TOKEN]')
+        .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+        .replace(/1\/\/[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
+        .replace(/ya29\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]')
+        .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
+        .replace(/otpauth:\/\/[^\s"'`]+/gi, '[REDACTED]');
 }
 
 function stableSortValue(value) {
@@ -193,7 +260,7 @@ export function packLocalDeviceForUpload(profileDir) {
     };
 }
 
-function verifyBundleIntegrityOrThrow(bundle) {
+export function verifyBundleIntegrityOrThrow(bundle) {
     if (!bundle || typeof bundle !== 'object') {
         throw Object.assign(new Error('无效的设备包响应'), {
             status: 502,
@@ -223,8 +290,18 @@ function verifyBundleIntegrityOrThrow(bundle) {
         });
     }
 
-    if (typeof bundle.contentSha256 === 'string' && /^[0-9a-f]{64}$/i.test(bundle.contentSha256)) {
-        const expected = bundle.contentSha256.toLowerCase();
+    const assertValidHexSha = (val, label) => {
+        if (typeof val !== 'string' || !/^[0-9a-f]{64}$/i.test(val)) {
+            throw Object.assign(new Error(`设备包完整性校验失败 (${label} format invalid)`), {
+                status: 422,
+                code: 'vault_bundle_integrity_failed'
+            });
+        }
+        return val.toLowerCase();
+    };
+
+    if (bundle.contentSha256 !== undefined && bundle.contentSha256 !== null && bundle.contentSha256 !== '') {
+        const expected = assertValidHexSha(bundle.contentSha256, 'contentSha256');
         const canonical = sha256Hex(canonicalJsonStringify({ profileSpec, storageState, goodStorageState }));
         const raw = sha256Hex(JSON.stringify({ profileSpec, storageState, goodStorageState }));
         if (expected !== canonical && expected !== raw) {
@@ -234,14 +311,14 @@ function verifyBundleIntegrityOrThrow(bundle) {
             });
         }
     }
-    if (profileSpec && typeof bundle.specSha256 === 'string' && /^[0-9a-f]{64}$/i.test(bundle.specSha256)) {
+    if (profileSpec && bundle.specSha256 !== undefined && bundle.specSha256 !== null && bundle.specSha256 !== '') {
+        const expected = assertValidHexSha(bundle.specSha256, 'specSha256');
         const deletedSpec = JSON.parse(JSON.stringify(profileSpec));
         delete deletedSpec.profileDir;
         delete deletedSpec.storageStatePath;
         const emptyPathSpec = JSON.parse(JSON.stringify(profileSpec));
         emptyPathSpec.profileDir = '';
         emptyPathSpec.storageStatePath = '';
-        const expected = bundle.specSha256.toLowerCase();
         const candidates = new Set([
             sha256Hex(canonicalJsonStringify(profileSpec)),
             sha256Hex(JSON.stringify(profileSpec)),
@@ -258,12 +335,23 @@ function verifyBundleIntegrityOrThrow(bundle) {
         }
     }
     const targetSnapshot = storageState ?? goodStorageState;
-    if (targetSnapshot && typeof bundle.snapshotSha256 === 'string' && /^[0-9a-f]{64}$/i.test(bundle.snapshotSha256)) {
-        const expected = bundle.snapshotSha256.toLowerCase();
+    if (targetSnapshot && bundle.snapshotSha256 !== undefined && bundle.snapshotSha256 !== null && bundle.snapshotSha256 !== '') {
+        const expected = assertValidHexSha(bundle.snapshotSha256, 'snapshotSha256');
         const canonical = sha256Hex(canonicalJsonStringify(targetSnapshot));
         const raw = sha256Hex(JSON.stringify(targetSnapshot));
         if (expected !== canonical && expected !== raw) {
             throw Object.assign(new Error('设备包完整性校验失败 (snapshotSha256 mismatch)'), {
+                status: 422,
+                code: 'vault_bundle_integrity_failed'
+            });
+        }
+    }
+    if (goodStorageState && bundle.goodSnapshotSha256 !== undefined && bundle.goodSnapshotSha256 !== null && bundle.goodSnapshotSha256 !== '') {
+        const expected = assertValidHexSha(bundle.goodSnapshotSha256, 'goodSnapshotSha256');
+        const canonical = sha256Hex(canonicalJsonStringify(goodStorageState));
+        const raw = sha256Hex(JSON.stringify(goodStorageState));
+        if (expected !== canonical && expected !== raw) {
+            throw Object.assign(new Error('设备包完整性校验失败 (goodSnapshotSha256 mismatch)'), {
                 status: 422,
                 code: 'vault_bundle_integrity_failed'
             });
@@ -278,9 +366,10 @@ export function readLocalDeviceVaultMeta(deviceDir) {
 
 /**
  * Materialize a pulled device bundle atomically into <profilesDir>/<deviceId>/
- * with 0700 directory and 0600 file permissions.
+ * with 0700 directory and 0600 file permissions, preserving a strictly stronger local
+ * storage-state.good.json unless forceOverwriteLocal=true, and rolling back on write errors.
  */
-export function materializeDeviceBundle({ profilesDir, deviceId, bundle }) {
+export function materializeDeviceBundle({ profilesDir, deviceId, bundle, forceOverwriteLocal = false }) {
     if (!profilesDir || !String(profilesDir).trim()) {
         throw Object.assign(new Error('缺少 profilesDir'), { status: 400, code: VAULT_ERROR_CODES.INVALID_INPUT });
     }
@@ -298,14 +387,20 @@ export function materializeDeviceBundle({ profilesDir, deviceId, bundle }) {
         })
         : null;
 
-    if (rewrittenSpec) {
-        writeFileAtomicSync(path.join(targetDir, 'profile.json'), `${JSON.stringify(rewrittenSpec, null, 2)}\n`, 0o600);
-    }
-    if (bundle.storageState !== null && bundle.storageState !== undefined) {
-        writeFileAtomicSync(path.join(targetDir, 'storage-state.json'), JSON.stringify(bundle.storageState), 0o600);
-    }
-    if (bundle.goodStorageState !== null && bundle.goodStorageState !== undefined) {
-        writeFileAtomicSync(path.join(targetDir, 'storage-state.good.json'), JSON.stringify(bundle.goodStorageState), 0o600);
+    // D3: Protect local storage-state.good.json from being downgraded by an inferior incoming bundle
+    let preservedLocalGoodState = false;
+    let shouldWriteGoodState = bundle.goodStorageState !== null && bundle.goodStorageState !== undefined;
+    if (shouldWriteGoodState && !forceOverwriteLocal) {
+        const existingGoodPath = path.join(targetDir, 'storage-state.good.json');
+        const existingGoodObj = readJsonIfExists(existingGoodPath);
+        if (existingGoodObj) {
+            const localGoodCount = countValidGoogleLoginCookiesObj(existingGoodObj);
+            const incomingGoodCount = countValidGoogleLoginCookiesObj(bundle.goodStorageState);
+            if (localGoodCount > incomingGoodCount) {
+                shouldWriteGoodState = false;
+                preservedLocalGoodState = true;
+            }
+        }
     }
 
     const meta = {
@@ -314,16 +409,76 @@ export function materializeDeviceBundle({ profilesDir, deviceId, bundle }) {
         etag: bundle.etag ?? null,
         specSha256: bundle.specSha256 ?? null,
         snapshotSha256: bundle.snapshotSha256 ?? null,
+        goodSnapshotSha256: bundle.goodSnapshotSha256 ?? null,
         materializedAt: new Date().toISOString()
     };
-    writeFileAtomicSync(path.join(targetDir, '.vault-meta.json'), `${JSON.stringify(meta, null, 2)}\n`, 0o600);
+
+    const filesToWrite = [];
+    if (rewrittenSpec) {
+        filesToWrite.push({
+            finalPath: path.join(targetDir, 'profile.json'),
+            content: `${JSON.stringify(rewrittenSpec, null, 2)}\n`
+        });
+    }
+    if (bundle.storageState !== null && bundle.storageState !== undefined) {
+        filesToWrite.push({
+            finalPath: path.join(targetDir, 'storage-state.json'),
+            content: JSON.stringify(bundle.storageState)
+        });
+    }
+    if (shouldWriteGoodState) {
+        filesToWrite.push({
+            finalPath: path.join(targetDir, 'storage-state.good.json'),
+            content: JSON.stringify(bundle.goodStorageState)
+        });
+    }
+    filesToWrite.push({
+        finalPath: path.join(targetDir, '.vault-meta.json'),
+        content: `${JSON.stringify(meta, null, 2)}\n`
+    });
+
+    // D7: Two-phase stage + backup + atomic rename with rollback on any error
+    const txToken = `${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+    const staged = [];
+    const committed = [];
+    try {
+        for (const item of filesToWrite) {
+            const stagePath = path.join(targetDir, `.${path.basename(item.finalPath)}.stage-${txToken}`);
+            fs.writeFileSync(stagePath, item.content, { mode: 0o600 });
+            try { fs.chmodSync(stagePath, 0o600); } catch { /* ignore */ }
+            const prevBytes = fs.existsSync(item.finalPath) ? fs.readFileSync(item.finalPath) : null;
+            staged.push({ ...item, stagePath, prevBytes });
+        }
+        for (const item of staged) {
+            fs.renameSync(item.stagePath, item.finalPath);
+            try { fs.chmodSync(item.finalPath, 0o600); } catch { /* ignore */ }
+            committed.push(item);
+        }
+    } catch (err) {
+        for (const item of committed.reverse()) {
+            try {
+                if (item.prevBytes !== null) {
+                    fs.writeFileSync(item.finalPath, item.prevBytes, { mode: 0o600 });
+                } else if (fs.existsSync(item.finalPath)) {
+                    fs.rmSync(item.finalPath, { force: true });
+                }
+            } catch { /* best-effort rollback */ }
+        }
+        for (const item of staged) {
+            try {
+                if (fs.existsSync(item.stagePath)) fs.rmSync(item.stagePath, { force: true });
+            } catch { /* ignore */ }
+        }
+        throw err;
+    }
 
     return {
         deviceId: safeId,
         profileDir: targetDir,
         profileSpec: rewrittenSpec,
         revision: meta.revision,
-        etag: meta.etag
+        etag: meta.etag,
+        preservedLocalGoodState
     };
 }
 
@@ -338,8 +493,8 @@ function normalizeServerUrl(raw) {
     return s;
 }
 
-export function loadVaultClientConfig(stateDir) {
-    if (!stateDir) {
+export function loadVaultClientConfig(stateDir, { configFilePath = null } = {}) {
+    if (!stateDir && !configFilePath) {
         return {
             mode: 'local',
             serverUrl: '',
@@ -351,8 +506,11 @@ export function loadVaultClientConfig(stateDir) {
             hasKnockToken: false
         };
     }
-    const baseDir = path.resolve(String(stateDir));
-    const configPath = path.join(baseDir, VAULT_CLIENT_CONFIG_FILE);
+    const resolvedConfigPath = configFilePath
+        ? path.resolve(String(configFilePath))
+        : path.join(path.resolve(String(stateDir)), VAULT_CLIENT_CONFIG_FILE);
+    const baseDir = stateDir ? path.resolve(String(stateDir)) : path.dirname(resolvedConfigPath);
+    const configPath = resolvedConfigPath;
     const authPath = path.join(baseDir, VAULT_MACHINE_AUTH_FILE);
     const rawCfg = readJsonIfExists(configPath) || {};
     const rawAuth = readJsonIfExists(authPath) || {};
@@ -436,7 +594,7 @@ export function saveVaultClientConfig(stateDir, patch = {}) {
         ? normalizeServerUrl(patch.serverUrl)
         : current.serverUrl;
     const nextTlsPin = patch.tlsFingerprintSha256 !== undefined
-        ? String(patch.tlsFingerprintSha256 || '').trim()
+        ? normalizeAndValidateTlsPin(patch.tlsFingerprintSha256)
         : current.tlsFingerprintSha256;
     const nextMachineId = patch.machineId ? String(patch.machineId).trim() : current.machineId;
     const nextAllowInsecureTls = patch.allowInsecureTls !== undefined
@@ -534,11 +692,21 @@ function performNodeHttpRequest({
         const mod = isHttps ? https : http;
 
         let agent;
+        let validatedPin = '';
         if (isHttps) {
-            if (tlsFingerprintSha256) {
-                agent = createPinnedHttpsAgent(parsed.hostname, port, tlsFingerprintSha256, { timeoutMs });
-            } else if (allowInsecureTls) {
+            if (allowInsecureTls && !tlsFingerprintSha256) {
                 agent = new https.Agent({ keepAlive: false, rejectUnauthorized: false });
+            } else {
+                try {
+                    validatedPin = normalizeAndValidateTlsPin(tlsFingerprintSha256);
+                } catch (pinErr) {
+                    reject(pinErr);
+                    return;
+                }
+                agent = createPinnedHttpsAgent(parsed.hostname, port, validatedPin, {
+                    timeoutMs,
+                    requirePin: true
+                });
             }
         }
 
@@ -569,8 +737,8 @@ function performNodeHttpRequest({
                 agent
             },
             (res) => {
-                if (isHttps && tlsFingerprintSha256 && res.socket && typeof res.socket.getPeerCertificate === 'function') {
-                    const pinErr = checkCloudPeerCertificate(res.socket.getPeerCertificate(false), tlsFingerprintSha256);
+                if (isHttps && validatedPin && res.socket && typeof res.socket.getPeerCertificate === 'function') {
+                    const pinErr = checkCloudPeerCertificate(res.socket.getPeerCertificate(false), validatedPin);
                     if (pinErr) {
                         req.destroy(pinErr);
                         finishErr(pinErr);
@@ -606,7 +774,7 @@ function performNodeHttpRequest({
         });
 
         req.on('error', (err) => {
-            if (err && err.code !== 'ERR_TLS_PIN_MISMATCH') {
+            if (err && err.code !== 'ERR_TLS_PIN_MISMATCH' && err.code !== 'ERR_INVALID_TLS_FINGERPRINT') {
                 err.isNetworkError = true;
             }
             finishErr(err);
@@ -621,6 +789,7 @@ function performNodeHttpRequest({
 
 export function createAccountVaultClient({
     stateDir = null,
+    configFilePath = null,
     serverUrl = null,
     knockToken = null,
     tlsFingerprintSha256 = null,
@@ -631,7 +800,9 @@ export function createAccountVaultClient({
     fetchImpl = null,
     timeoutMs = 15_000
 } = {}) {
-    const loaded = stateDir ? loadVaultClientConfig(stateDir) : null;
+    const loaded = (stateDir || configFilePath)
+        ? loadVaultClientConfig(stateDir, { configFilePath })
+        : null;
     const effectiveMachineId = String(
         machineId || loaded?.machineId || crypto.randomUUID()
     ).trim();
@@ -897,6 +1068,10 @@ export function createAccountVaultClient({
         return doRawRequest('/accounts/reconcile-digest', { method: 'GET' });
     }
 
+    async function listPhoneUsage() {
+        return doRawRequest('/phone-usage', { method: 'GET' });
+    }
+
     async function revealSecret(accountIdOrEmail, field) {
         const id = encodeURIComponent(String(accountIdOrEmail || '').trim());
         return doRawRequest(`/accounts/${id}/reveal`, {
@@ -1015,7 +1190,7 @@ export function createAccountVaultClient({
             accountIdOrEmail: accountIdOrEmail || existing?.accountIdOrEmail || null,
             payload,
             attempts: Number(existing?.attempts || 0) + (error ? 1 : 0),
-            lastError: error ? String(error?.message || error) : (existing?.lastError || null),
+            lastError: error ? redactErrorText(error?.message || error) : (existing?.lastError || null),
             lastErrorCode: error?.code || existing?.lastErrorCode || null,
             conflict: Boolean(error?.status === 409 || error?.code === VAULT_ERROR_CODES.VERSION_CONFLICT || error?.code === VAULT_ERROR_CODES.LEASE_REVOKED),
             createdAt: existing?.createdAt || nowIso,
@@ -1086,18 +1261,19 @@ export function createAccountVaultClient({
                 continue;
             }
             try {
-                const res = await pushDeviceBundle(entry.deviceId, entry.payload);
+                const safeEntryDeviceId = sanitizeDeviceIdOrThrow(entry.deviceId);
+                const res = await pushDeviceBundle(safeEntryDeviceId, entry.payload);
                 try { fs.rmSync(filePath, { force: true }); } catch { /* ignore */ }
                 flushed += 1;
                 if (profilesDir) {
-                    const devDir = path.join(path.resolve(String(profilesDir)), entry.deviceId);
+                    const devDir = path.join(path.resolve(String(profilesDir)), safeEntryDeviceId);
                     if (fs.existsSync(devDir)) {
                         const prevMeta = readLocalDeviceVaultMeta(devDir) || {};
                         writeFileAtomicSync(
                             path.join(devDir, '.vault-meta.json'),
                             `${JSON.stringify({
                                 ...prevMeta,
-                                deviceId: entry.deviceId,
+                                deviceId: safeEntryDeviceId,
                                 revision: res?.revision ?? prevMeta.revision ?? null,
                                 specSha256: res?.specSha256 ?? prevMeta.specSha256 ?? null,
                                 snapshotSha256: res?.snapshotSha256 ?? prevMeta.snapshotSha256 ?? null,
@@ -1116,7 +1292,7 @@ export function createAccountVaultClient({
                     ...entry,
                     attempts: Number(entry.attempts || 0) + 1,
                     conflict: isConflict,
-                    lastError: err?.message || String(err),
+                    lastError: redactErrorText(err?.message || String(err)),
                     lastErrorCode: err?.code || null,
                     updatedAt: new Date().toISOString()
                 };
@@ -1149,6 +1325,80 @@ export function createAccountVaultClient({
         };
     }
 
+    async function resolvePendingUpload(deviceId, { decision, profilesDir = null } = {}) {
+        const queueDir = getUploadQueueDir();
+        if (!queueDir) {
+            throw Object.assign(new Error('缺少 stateDir，无法处理冲突队列'), { status: 400, code: VAULT_ERROR_CODES.INVALID_INPUT });
+        }
+        const safeId = sanitizeDeviceIdOrThrow(deviceId);
+        const cleanDecision = String(decision || '').trim();
+        if (!['discard', 'force_overwrite'].includes(cleanDecision)) {
+            throw Object.assign(new Error(`无效的冲突解决选项: ${cleanDecision}`), { status: 400, code: VAULT_ERROR_CODES.INVALID_INPUT });
+        }
+        const filePath = path.join(queueDir, `${safeId}.json`);
+        const entry = readJsonIfExists(filePath);
+        if (!entry) {
+            return { ok: true, deviceId: safeId, decision: cleanDecision, resolved: false };
+        }
+        if (cleanDecision === 'discard') {
+            try { fs.rmSync(filePath, { force: true }); } catch { /* ignore */ }
+            return { ok: true, deviceId: safeId, decision: 'discard', resolved: true };
+        }
+        const acctOrEmail = entry.accountIdOrEmail || entry.payload?.accountIdOrEmail || null;
+        if (!acctOrEmail) {
+            throw Object.assign(new Error('冲突队列缺少 accountIdOrEmail，无法强制覆盖上传'), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+        const leaseToken = crypto.randomBytes(24).toString('hex');
+        const acquired = await acquireLease({
+            accountIdOrEmail: acctOrEmail,
+            deviceId: safeId,
+            machineId: effectiveMachineId,
+            hostname: os.hostname(),
+            pid: process.pid,
+            leaseToken
+        });
+        try {
+            const payload = {
+                ...(entry.payload || {}),
+                accountIdOrEmail: acquired?.accountId || acctOrEmail,
+                leaseToken: acquired?.leaseToken || leaseToken,
+                fencingToken: acquired?.fencingToken,
+                forceOverwrite: true,
+                machineId: effectiveMachineId
+            };
+            const res = await pushDeviceBundle(safeId, payload);
+            try { fs.rmSync(filePath, { force: true }); } catch { /* ignore */ }
+            if (profilesDir) {
+                const devDir = path.join(path.resolve(String(profilesDir)), safeId);
+                if (fs.existsSync(devDir)) {
+                    const prevMeta = readLocalDeviceVaultMeta(devDir) || {};
+                    writeFileAtomicSync(
+                        path.join(devDir, '.vault-meta.json'),
+                        `${JSON.stringify({
+                            ...prevMeta,
+                            deviceId: safeId,
+                            revision: res?.revision ?? prevMeta.revision ?? null,
+                            specSha256: res?.specSha256 ?? prevMeta.specSha256 ?? null,
+                            snapshotSha256: res?.snapshotSha256 ?? prevMeta.snapshotSha256 ?? null,
+                            syncedAt: new Date().toISOString()
+                        }, null, 2)}\n`,
+                        0o600
+                    );
+                }
+            }
+            return { ok: true, deviceId: safeId, decision: 'force_overwrite', resolved: true, revision: res?.revision ?? null };
+        } finally {
+            await releaseLease(acquired?.accountId || acctOrEmail, {
+                leaseToken: acquired?.leaseToken || leaseToken,
+                fencingToken: acquired?.fencingToken,
+                machineId: effectiveMachineId
+            }).catch(() => {});
+        }
+    }
+
     return {
         machineId: effectiveMachineId,
         serverUrl: effectiveServerUrl,
@@ -1158,6 +1408,7 @@ export function createAccountVaultClient({
         getOfflineCachedAccounts,
         ingestAccount,
         reconcileDigest,
+        listPhoneUsage,
         revealSecret,
         acquireLease,
         heartbeatLease,
@@ -1168,6 +1419,7 @@ export function createAccountVaultClient({
         enqueuePendingUpload,
         listPendingUploads,
         flushPendingUploads,
+        resolvePendingUpload,
         isNetworkFailureError
     };
 }

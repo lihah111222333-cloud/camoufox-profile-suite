@@ -57,18 +57,53 @@ if [[ ! -f "${MIGRATION_SQL}" ]]; then
     exit 1
 fi
 
-# 1. Verify existing Docker containers will NOT be touched and check port availability
+# Strict identifier & port validation (prevents SQL/config injection via env overrides)
+if [[ ! "${PG_PORT}" =~ ^[0-9]+$ ]] || (( PG_PORT < 1024 || PG_PORT > 65535 )); then
+    echo "Invalid PG_PORT: ${PG_PORT} (must be 1024..65535)" >&2
+    exit 2
+fi
+if [[ ! "${PG_MAJOR}" =~ ^[0-9]+$ ]]; then
+    echo "Invalid PG_MAJOR: ${PG_MAJOR}" >&2
+    exit 2
+fi
+if [[ ! "${PG_CLUSTER}" =~ ^[a-zA-Z0-9_-]{1,48}$ ]]; then
+    echo "Invalid PG_CLUSTER: ${PG_CLUSTER}" >&2
+    exit 2
+fi
+if [[ ! "${PG_DB}" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; then
+    echo "Invalid PG_DB identifier: ${PG_DB}" >&2
+    exit 2
+fi
+if [[ ! "${PG_MIGRATOR_ROLE}" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; then
+    echo "Invalid PG_MIGRATOR_ROLE identifier: ${PG_MIGRATOR_ROLE}" >&2
+    exit 2
+fi
+if [[ ! "${PG_APP_ROLE}" =~ ^[a-z_][a-z0-9_]{0,62}$ ]]; then
+    echo "Invalid PG_APP_ROLE identifier: ${PG_APP_ROLE}" >&2
+    exit 2
+fi
+
+# 1. Verify existing Docker containers will NOT be touched and check port availability (idempotent if our cluster already owns it)
+OUR_CLUSTER_EXISTS="no"
+if command -v pg_lsclusters >/dev/null 2>&1 && pg_lsclusters -h | awk '{print $1, $2}' | grep -qx "${PG_MAJOR} ${PG_CLUSTER}"; then
+    OUR_CLUSTER_EXISTS="yes"
+fi
 if ss -ltn | grep -qE "[:.]${PG_PORT}\b"; then
-    echo "Port ${PG_PORT} is already in use; aborting to avoid touching existing services." >&2
-    exit 1
+    if [[ "${OUR_CLUSTER_EXISTS}" == "yes" ]] && pg_lsclusters -h | awk -v maj="${PG_MAJOR}" -v cls="${PG_CLUSTER}" -v port="${PG_PORT}" '$1==maj && $2==cls && $3==port {found=1} END {exit !found}'; then
+        echo "Cluster ${PG_MAJOR}/${PG_CLUSTER} already owns port ${PG_PORT}; continuing idempotently."
+    else
+        echo "Port ${PG_PORT} is already in use by another service; aborting to avoid touching existing services." >&2
+        exit 1
+    fi
 fi
 
 # 2. Install PostgreSQL packages (disable default port-5432 'main' cluster auto-start if freshly installed)
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 if ! command -v pg_createcluster >/dev/null 2>&1; then
+    mkdir -p /etc/postgresql-common
     echo "create_main_cluster = false" >/etc/postgresql-common/createcluster.conf
-    apt-get install -y -qq "postgresql-${PG_MAJOR}" postgresql-client-"${PG_MAJOR}"
+    apt-get install -y -qq "postgresql-${PG_MAJOR}" "postgresql-client-${PG_MAJOR}"
 fi
 
 # 3. Prepare isolated directories (NEVER inside /opt/camoufox-cloud or /root/build-workspaces)
@@ -120,25 +155,45 @@ chmod 0640 "${PG_CONF_DIR}/pg_hba.conf" "${PG_CONF_DIR}/conf.d/99-camoufox-vault
 
 systemctl enable --now "postgresql@${PG_MAJOR}-${PG_CLUSTER}.service"
 
-# 5. Generate strong random passwords for migrator & minimal app roles (stored 0400 in /etc/camoufox-vault)
-PASS_ENV="${VAULT_ETC_DIR}/pg-roles.env"
-if [[ ! -f "${PASS_ENV}" ]]; then
-    MIGRATOR_PASS="$(openssl rand -hex 24)"
-    APP_PASS="$(openssl rand -hex 24)"
-    cat >"${PASS_ENV}" <<EOF
+# 5. Generate strong random passwords for migrator (root-only 0400) & minimal app role (gw-readable 0440)
+APP_ENV="${VAULT_ETC_DIR}/pg-app.env"
+MIGRATOR_ENV="${VAULT_ETC_DIR}/pg-migrator.env"
+LEGACY_ENV="${VAULT_ETC_DIR}/pg-roles.env"
+if [[ ! -f "${APP_ENV}" || ! -f "${MIGRATOR_ENV}" ]]; then
+    if [[ -f "${LEGACY_ENV}" ]]; then
+        # shellcheck disable=SC1090
+        source "${LEGACY_ENV}"
+        MIGRATOR_PASS="${CAMOUFOX_VAULT_MIGRATOR_PASSWORD:-$(openssl rand -hex 24)}"
+        APP_PASS="${CAMOUFOX_VAULT_PG_PASSWORD:-$(openssl rand -hex 24)}"
+    else
+        MIGRATOR_PASS="$(openssl rand -hex 24)"
+        APP_PASS="$(openssl rand -hex 24)"
+    fi
+    cat >"${APP_ENV}" <<EOF
 CAMOUFOX_VAULT_PG_URL=postgres://${PG_APP_ROLE}:${APP_PASS}@127.0.0.1:${PG_PORT}/${PG_DB}
 CAMOUFOX_VAULT_PG_SOCKET=${PG_SOCKET_DIR}
 CAMOUFOX_VAULT_PG_PORT=${PG_PORT}
 CAMOUFOX_VAULT_PG_DATABASE=${PG_DB}
 CAMOUFOX_VAULT_PG_USER=${PG_APP_ROLE}
 CAMOUFOX_VAULT_PG_PASSWORD=${APP_PASS}
+EOF
+    chown root:"${GW_OS_USER}" "${APP_ENV}"
+    chmod 0440 "${APP_ENV}"
+
+    cat >"${MIGRATOR_ENV}" <<EOF
+CAMOUFOX_VAULT_PG_SOCKET=${PG_SOCKET_DIR}
+CAMOUFOX_VAULT_PG_PORT=${PG_PORT}
+CAMOUFOX_VAULT_PG_DATABASE=${PG_DB}
+CAMOUFOX_VAULT_MIGRATOR_USER=${PG_MIGRATOR_ROLE}
 CAMOUFOX_VAULT_MIGRATOR_PASSWORD=${MIGRATOR_PASS}
 EOF
-    chown root:"${GW_OS_USER}" "${PASS_ENV}"
-    chmod 0440 "${PASS_ENV}"
+    chown root:root "${MIGRATOR_ENV}"
+    chmod 0400 "${MIGRATOR_ENV}"
 else
     # shellcheck disable=SC1090
-    source "${PASS_ENV}"
+    source "${APP_ENV}"
+    # shellcheck disable=SC1090
+    source "${MIGRATOR_ENV}"
     MIGRATOR_PASS="${CAMOUFOX_VAULT_MIGRATOR_PASSWORD}"
     APP_PASS="${CAMOUFOX_VAULT_PG_PASSWORD}"
 fi
@@ -176,6 +231,7 @@ REVOKE ALL ON DATABASE ${PG_DB} FROM PUBLIC;
 GRANT CONNECT ON DATABASE ${PG_DB} TO ${PG_APP_ROLE};
 GRANT USAGE ON SCHEMA vault TO ${PG_APP_ROLE};
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA vault TO ${PG_APP_ROLE};
+REVOKE UPDATE, DELETE, TRUNCATE ON TABLE vault.audit_logs FROM ${PG_APP_ROLE};
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA vault TO ${PG_APP_ROLE};
 ALTER DEFAULT PRIVILEGES FOR ROLE ${PG_MIGRATOR_ROLE} IN SCHEMA vault
     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO ${PG_APP_ROLE};
@@ -184,4 +240,4 @@ ALTER DEFAULT PRIVILEGES FOR ROLE ${PG_MIGRATOR_ROLE} IN SCHEMA vault
 SQL
 
 echo "OK: Independent PostgreSQL cluster '${PG_MAJOR}/${PG_CLUSTER}' ready on 127.0.0.1:${PG_PORT} & ${PG_SOCKET_DIR}."
-echo "Roles env written to ${PASS_ENV} (never printed)."
+echo "Role envs written to ${APP_ENV} (0440) and ${MIGRATOR_ENV} (0400, root-only; never printed)."

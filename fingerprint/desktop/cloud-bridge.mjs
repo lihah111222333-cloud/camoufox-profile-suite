@@ -284,8 +284,13 @@ export function checkCloudPeerCertificate(cert, expectedFingerprintSha256) {
     return null;
 }
 
-export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256, { timeoutMs = 0 } = {}) {
+export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256, { timeoutMs = 0, requirePin = false } = {}) {
     const pinnedFp = normalizeFingerprint(expectedFingerprintSha256);
+    if ((requirePin || pinnedFp) && !/^[0-9a-fA-F]{64}$/.test(pinnedFp)) {
+        const err = new Error('无效的 TLS 证书 SHA-256 指纹（必须是 64 位十六进制字符）');
+        err.code = 'ERR_INVALID_TLS_FINGERPRINT';
+        throw err;
+    }
     const defaultTimeoutMs = Number(timeoutMs) > 0 ? Number(timeoutMs) : 0;
     const agent = new https.Agent({ keepAlive: false });
     agent.createConnection = (connOpts = {}, oncreate) => {

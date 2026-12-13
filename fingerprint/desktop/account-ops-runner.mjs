@@ -24,7 +24,8 @@ import {
     inspectProfileLease,
     isProcessAlive,
     normalizeEmail,
-    profileIdForAccount
+    profileIdForAccount,
+    readOfflineDirtyMarker
 } from './account-manager-store.mjs';
 import {
     loadVaultClientConfig,
@@ -61,6 +62,10 @@ export const ENV_WHITELIST = Object.freeze([
 const SUPPORTED_ACTIONS = new Set(['open_browser']);
 
 const SECRET_PATTERNS = [
+    // Vault machine tokens (cfx_m_...)
+    /cfx_m_[A-Za-z0-9_-]+/gi,
+    // Authorization Bearer tokens
+    /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
     // Google OAuth refresh tokens (1//...)
     /1\/\/[A-Za-z0-9_-]{12,}/g,
     // Google OAuth access tokens (ya29....)
@@ -70,7 +75,7 @@ const SECRET_PATTERNS = [
     // otpauth URI
     /otpauth:\/\/[^\s"'`]+/gi,
     // key=value or "key":"value" secret fields
-    /((?:password|passwd|totpSecret|totp_secret|otpauthUri|refresh_token|access_token|id_token)\s*["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)/gi
+    /((?:password|passwd|totpSecret|totp_secret|otpauthUri|refresh_token|access_token|id_token|leaseToken|lease_token)\s*["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)/gi
 ];
 
 export function redactLogLine(line) {
@@ -253,6 +258,7 @@ export function buildAccountBrowserEnv({
     email,
     nativeProfileId = null,
     profilesDir = null,
+    leaseGuardFile = null,
     execPath = process.execPath
 } = {}) {
     const env = {};
@@ -268,6 +274,9 @@ export function buildAccountBrowserEnv({
     }
     if (profilesDir) {
         env.CAMOUFOX_PROFILES_DIR = String(profilesDir);
+    }
+    if (leaseGuardFile) {
+        env.CAMOUFOX_VAULT_LEASE_GUARD_FILE = String(leaseGuardFile);
     }
     return env;
 }
@@ -404,6 +413,7 @@ export function createAccountOpsRunner({
 } = {}) {
     const jobsById = new Map();
     const activeJobByEmail = new Map();
+    const pendingEmails = new Set();
 
     function trimHistory() {
         if (jobsById.size <= maxHistory) return;
@@ -484,7 +494,10 @@ export function createAccountOpsRunner({
             reason: 'offline_emergency_launch',
             localLoginCookieCount: fs.existsSync(statePath) ? countLoginCookies(statePath) : 0
         };
-        const tmpPath = path.join(deviceDir, `.offline-dirty.json.tmp-${process.pid}`);
+        const tmpPath = path.join(
+            deviceDir,
+            `.offline-dirty.json.tmp-${process.pid}-${crypto.randomBytes(6).toString('hex')}`
+        );
         try {
             fs.writeFileSync(tmpPath, `${JSON.stringify(doc, null, 2)}\n`, { mode: 0o600 });
             try { fs.chmodSync(tmpPath, 0o600); } catch { /* ignore */ }
@@ -534,7 +547,13 @@ export function createAccountOpsRunner({
             );
         }
 
-        // 1) Per-account mutex
+        // 1) Synchronous per-account mutex (prevents concurrent async double-click races)
+        if (pendingEmails.has(wantEmail)) {
+            throw Object.assign(
+                new Error('该账号正在启动中，请勿重复点击'),
+                { status: 409, code: 'ACCOUNT_ACTION_ALREADY_RUNNING' }
+            );
+        }
         const existingJob = activeJobByEmail.get(wantEmail);
         if (existingJob && existingJob.status === 'running') {
             throw Object.assign(
@@ -542,7 +561,9 @@ export function createAccountOpsRunner({
                 { status: 409, code: 'ACCOUNT_ACTION_ALREADY_RUNNING', jobId: existingJob.jobId }
             );
         }
+        pendingEmails.add(wantEmail);
 
+        try {
         const effProfilesDir = resolveEffectiveProfilesDir(profilesDir);
         const effStateDir = stateDir || (typeof getStateDir === 'function' ? getStateDir() : null);
         const acctId = profileIdForAccount(wantEmail);
@@ -599,6 +620,30 @@ export function createAccountOpsRunner({
                     status: 500,
                     code: 'PROFILES_DIR_MISSING'
                 });
+            }
+            // Pre-check offline-dirty / pending-upload before acquiring remote lease to avoid unnecessary lease churn
+            if (targetProfileId) {
+                const preLocalDevDir = path.join(effProfilesDir, targetProfileId);
+                const preDirtyMarker = readOfflineDirtyMarker(preLocalDevDir);
+                const prePending = typeof vaultClient.listPendingUploads === 'function'
+                    ? vaultClient.listPendingUploads().find((u) => u?.deviceId === targetProfileId)
+                    : null;
+                if (preDirtyMarker || prePending) {
+                    throw Object.assign(
+                        new Error(
+                            preDirtyMarker
+                                ? `设备 ${targetProfileId} 存在未同步的离线应急修改（.offline-dirty.json），请先在「同步队列」选择覆盖服务端或放弃本地修改后再启动`
+                                : `设备 ${targetProfileId} 存在待上传/冲突快照队列，请先完成同步队列处理后再启动`
+                        ),
+                        {
+                            status: 409,
+                            code: 'vault_offline_dirty_conflict',
+                            deviceId: targetProfileId,
+                            dirtyOffline: preDirtyMarker || null,
+                            pendingUpload: prePending || null
+                        }
+                    );
+                }
             }
 
             const candidateLeaseToken = crypto.randomBytes(24).toString('hex');
@@ -688,6 +733,28 @@ export function createAccountOpsRunner({
 
                 try {
                     const localDevDir = path.join(effProfilesDir, resolvedDeviceId);
+                    // D3: Refuse to silently overwrite unsynced offline-emergency or pending-upload local state
+                    const dirtyMarker = readOfflineDirtyMarker(localDevDir);
+                    const pendingForDevice = typeof vaultClient.listPendingUploads === 'function'
+                        ? vaultClient.listPendingUploads().find((u) => u?.deviceId === resolvedDeviceId)
+                        : null;
+                    if (dirtyMarker || pendingForDevice) {
+                        const conflictErr = Object.assign(
+                            new Error(
+                                dirtyMarker
+                                    ? `设备 ${resolvedDeviceId} 存在未同步的离线应急修改（.offline-dirty.json），请先在「同步队列」选择覆盖服务端或放弃本地修改后再启动`
+                                    : `设备 ${resolvedDeviceId} 存在待上传/冲突快照队列，请先完成同步队列处理后再启动`
+                            ),
+                            {
+                                status: 409,
+                                code: 'vault_offline_dirty_conflict',
+                                deviceId: resolvedDeviceId,
+                                dirtyOffline: dirtyMarker || null,
+                                pendingUpload: pendingForDevice || null
+                            }
+                        );
+                        throw conflictErr;
+                    }
                     const localMeta = readLocalDeviceVaultMeta(localDevDir);
                     const bundle = await vaultClient.pullDeviceBundle(resolvedDeviceId, {
                         ifNoneMatch: localMeta?.etag || null,
@@ -752,11 +819,40 @@ export function createAccountOpsRunner({
             maxAgeMs: maxLogAgeMs
         });
 
+        // D1: Prepare lease-guard file before browser spawn so browser self-terminates if keeper dies or TTL expires
+        let leaseGuardFile = null;
+        if (remoteLease) {
+            fs.mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
+            leaseGuardFile = path.join(
+                jobsDir,
+                `lease-guard-${sanitizeDeviceId(targetProfileId)}-${crypto.randomBytes(4).toString('hex')}.json`
+            );
+            const parsedExp = remoteLease.expiresAt ? Date.parse(remoteLease.expiresAt) : NaN;
+            const initialExpiresAtMs = Number.isFinite(parsedExp) ? parsedExp : (Date.now() + leaseTtlSec * 1000);
+            try {
+                fs.writeFileSync(
+                    leaseGuardFile,
+                    `${JSON.stringify({
+                        keeperPid: null,
+                        deviceId: targetProfileId,
+                        fencingToken: remoteLease.fencingToken,
+                        expiresAtMs: initialExpiresAtMs,
+                        status: 'starting',
+                        updatedAt: new Date().toISOString()
+                    })}\n`,
+                    { mode: 0o600 }
+                );
+            } catch {
+                leaseGuardFile = null;
+            }
+        }
+
         const env = buildAccountBrowserEnv({
             baseEnv,
             email: wantEmail,
             nativeProfileId: (nativeProfileId || remoteLease) ? targetProfileId : null,
-            profilesDir: effProfilesDir
+            profilesDir: effProfilesDir,
+            leaseGuardFile
         });
 
         const cwd = repoRoot && fs.existsSync(repoRoot) ? repoRoot : path.dirname(resolvedScript);
@@ -770,6 +866,7 @@ export function createAccountOpsRunner({
             });
         } catch (spawnErr) {
             try { fs.closeSync(fd); } catch { /* ignore */ }
+            if (leaseGuardFile) { try { fs.rmSync(leaseGuardFile, { force: true }); } catch { /* ignore */ } }
             await releaseRemoteLeaseOnAbort();
             throw spawnErr;
         }
@@ -779,9 +876,21 @@ export function createAccountOpsRunner({
             child.unref();
         }
 
-        // Spawn detached session keeper in server mode when remote lease was acquired
+        // Spawn detached session keeper in server mode when remote lease was acquired (fail-closed if keeper fails!)
         let keeperPid = null;
-        if (remoteLease && child.pid && keeperScriptPath && fs.existsSync(keeperScriptPath)) {
+        if (remoteLease) {
+            if (!child.pid || !keeperScriptPath || !fs.existsSync(keeperScriptPath)) {
+                try { fs.writeFileSync(quitFile, `keeper-missing:${targetProfileId}:${new Date().toISOString()}\n`, { mode: 0o600 }); } catch { /* ignore */ }
+                if (child.pid && isProcessAlive(child.pid)) {
+                    try { process.kill(child.pid, 'SIGTERM'); } catch { /* ignore */ }
+                }
+                if (leaseGuardFile) { try { fs.rmSync(leaseGuardFile, { force: true }); } catch { /* ignore */ } }
+                await releaseRemoteLeaseOnAbort();
+                throw Object.assign(
+                    new Error('服务端模式缺少保活守护脚本，为防止跨机双开已中止启动浏览器'),
+                    { status: 500, code: 'VAULT_KEEPER_SPAWN_FAILED' }
+                );
+            }
             const rawCfg = typeof getVaultTransportConfig === 'function'
                 ? getVaultTransportConfig()
                 : (effStateDir ? loadVaultClientConfig(effStateDir) : {});
@@ -797,11 +906,14 @@ export function createAccountOpsRunner({
                 browserPid: child.pid,
                 leaseToken: remoteLease.leaseToken,
                 fencingToken: remoteLease.fencingToken,
+                expiresAt: remoteLease.expiresAt || null,
                 ttlSec: leaseTtlSec,
                 heartbeatMs,
+                stopWaitMs,
                 baseRevision: pulledMeta?.revision ?? null,
                 quitDir,
                 logFile,
+                leaseGuardFile,
                 vault: {
                     stateDir: effStateDir,
                     serverUrl: rawCfg?.serverUrl || vaultClient?.serverUrl || '',
@@ -828,19 +940,57 @@ export function createAccountOpsRunner({
                     detached: true,
                     stdio: ['ignore', 'ignore', 'ignore']
                 });
+                if (!keeperChild || typeof keeperChild.pid !== 'number' || keeperChild.pid <= 0) {
+                    throw new Error('keeper process returned invalid pid');
+                }
                 if (typeof keeperChild?.unref === 'function') {
                     keeperChild.unref();
                 }
-                keeperPid = typeof keeperChild?.pid === 'number' ? keeperChild.pid : null;
+                keeperPid = keeperChild.pid;
+                // Update lease-guard file immediately with keeperPid so browser watchdog knows the exact PID
+                if (leaseGuardFile) {
+                    const parsedExp = remoteLease.expiresAt ? Date.parse(remoteLease.expiresAt) : NaN;
+                    try {
+                        fs.writeFileSync(
+                            leaseGuardFile,
+                            `${JSON.stringify({
+                                keeperPid,
+                                browserPid: child.pid,
+                                deviceId: targetProfileId,
+                                fencingToken: remoteLease.fencingToken,
+                                expiresAtMs: Number.isFinite(parsedExp) ? parsedExp : (Date.now() + leaseTtlSec * 1000),
+                                status: 'active',
+                                updatedAt: new Date().toISOString()
+                            })}\n`,
+                            { mode: 0o600 }
+                        );
+                    } catch { /* ignore */ }
+                }
+                if (typeof keeperChild.on === 'function') {
+                    keeperChild.on('error', () => {
+                        try { fs.writeFileSync(quitFile, `keeper-error:${targetProfileId}:${new Date().toISOString()}\n`, { mode: 0o600 }); } catch { /* ignore */ }
+                    });
+                }
             } catch (keeperErr) {
                 try { if (fs.existsSync(keeperJobFile)) fs.rmSync(keeperJobFile, { force: true }); } catch { /* ignore */ }
                 try {
                     fs.appendFileSync(
                         logFile,
-                        `${redactLogLine(`[vault-keeper] spawn failed: ${keeperErr?.message || keeperErr}`)}\n`,
+                        `${redactLogLine(`[vault-keeper] spawn failed (aborting browser to prevent split-brain): ${keeperErr?.message || keeperErr}`)}\n`,
                         { mode: 0o600 }
                     );
                 } catch { /* ignore */ }
+                // Abort browser cleanly and release remote lease instead of leaving an unmonitored browser running!
+                try { fs.writeFileSync(quitFile, `keeper-spawn-failed:${targetProfileId}:${new Date().toISOString()}\n`, { mode: 0o600 }); } catch { /* ignore */ }
+                if (child.pid && isProcessAlive(child.pid)) {
+                    try { process.kill(child.pid, 'SIGTERM'); } catch { /* ignore */ }
+                }
+                if (leaseGuardFile) { try { fs.rmSync(leaseGuardFile, { force: true }); } catch { /* ignore */ } }
+                await releaseRemoteLeaseOnAbort();
+                throw Object.assign(
+                    new Error(`启动远端租约保活进程失败，已中止浏览器以防跨机双开: ${redactLogLine(keeperErr?.message || keeperErr)}`),
+                    { status: 500, code: 'VAULT_KEEPER_SPAWN_FAILED' }
+                );
             }
         }
 
@@ -920,6 +1070,9 @@ export function createAccountOpsRunner({
             status: job.status,
             startedAt: job.startedAt
         };
+        } finally {
+            pendingEmails.delete(wantEmail);
+        }
     }
 
     async function getStatus({ jobId = null, email = null, profilesDir = null, stateDir = null } = {}) {

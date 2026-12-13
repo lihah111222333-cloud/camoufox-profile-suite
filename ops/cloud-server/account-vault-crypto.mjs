@@ -286,7 +286,9 @@ export function sealBlobBuffer(kekRing, rawBuf, aadParts) {
     };
 }
 
-export function openBlobBuffer(kekRing, sealedBlob, aadParts) {
+export const DEFAULT_MAX_BLOB_DECOMPRESS_BYTES = 32 * 1024 * 1024;
+
+export function openBlobBuffer(kekRing, sealedBlob, aadParts, { maxOutputLength = DEFAULT_MAX_BLOB_DECOMPRESS_BYTES } = {}) {
     if (!sealedBlob || typeof sealedBlob !== 'object') {
         throw new Error('Sealed blob descriptor is required');
     }
@@ -297,7 +299,10 @@ export function openBlobBuffer(kekRing, sealedBlob, aadParts) {
         wrappedDek: sealedBlob.wrappedDek ?? sealedBlob.wrapped_dek,
         kekVersion: sealedBlob.kekVersion ?? sealedBlob.kek_version
     }, aadParts);
-    const rawBuf = zlib.zstdDecompressSync(compressed);
+    const limit = Number.isInteger(Number(maxOutputLength)) && Number(maxOutputLength) > 0
+        ? Number(maxOutputLength)
+        : DEFAULT_MAX_BLOB_DECOMPRESS_BYTES;
+    const rawBuf = zlib.zstdDecompressSync(compressed, { maxOutputLength: limit });
     const expectedSha = sealedBlob.contentSha256 ?? sealedBlob.content_sha256;
     if (expectedSha) {
         const actualSha = crypto.createHash('sha256').update(rawBuf).digest('hex');
@@ -436,14 +441,18 @@ export function stripSecretKeys(obj, seen = new WeakSet()) {
 export function redactText(text) {
     if (text === null || text === undefined) return '';
     let s = String(text);
-    s = s.replace(/cfx_m_[a-f0-9]+_[A-Za-z0-9_-]+/gi, 'cfx_m_[REDACTED]');
+    s = s.replace(/cfx_m_[A-Za-z0-9_-]+/gi, 'cfx_m_[REDACTED]');
     s = s.replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]');
     s = s.replace(/1\/\/0[A-Za-z0-9_-]{8,}/g, '[REDACTED_RT]');
     s = s.replace(/ya29\.[A-Za-z0-9._-]{8,}/g, '[REDACTED_AT]');
     s = s.replace(/otpauth:\/\/[^\s"']+/gi, 'otpauth://[REDACTED]');
     s = s.replace(/([a-z][a-z0-9+.-]*:\/\/)([^:@\s/]+):([^@\s/]+)@/gi, '$1[REDACTED]:[REDACTED]@');
     s = s.replace(
-        /\b(password|totpSecret|totp_secret|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|apiKey|api_key|kek|dek|leaseToken|lease_token)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+        /"(password|totpSecret|totp_secret|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|apiKey|api_key|kek|dek|leaseToken|lease_token)"(\s*:\s*)"[^"]*"/gi,
+        '"$1"$2"[REDACTED]"'
+    );
+    s = s.replace(
+        /\b(password|totpSecret|totp_secret|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|apiKey|api_key|kek|dek|leaseToken|lease_token)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}\]"']+)/gi,
         '$1$2[REDACTED]'
     );
     return s;

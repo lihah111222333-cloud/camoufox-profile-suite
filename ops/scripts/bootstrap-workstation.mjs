@@ -6,6 +6,7 @@
 // and performs a read-only smoke check against /api/v1/auth/whoami & /api/v1/accounts.
 
 import { execFileSync, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -91,6 +92,19 @@ export function validateSshKeyPath(rawKeyPath, { homeDir = os.homedir(), checkEx
     return resolved;
 }
 
+function escapeRegExp(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function escapeXml(str) {
+    return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&apos;');
+}
+
 export function upsertSshConfigBlock(existingContent, {
     alias = 'tp5',
     hostName = DEFAULT_TP5_HOST,
@@ -112,11 +126,11 @@ export function upsertSshConfigBlock(existingContent, {
     ].join('\n');
 
     const text = String(existingContent || '');
-    const re = new RegExp(`${begin}[\\s\\S]*?${end}\\n?`, 'm');
+    const re = new RegExp(`${escapeRegExp(begin)}[\\s\\S]*?${escapeRegExp(end)}\\n?`, 'm');
     if (re.test(text)) {
         return text.replace(re, block + '\n');
     }
-    const hostRe = new RegExp(`^Host\\s+${alias}\\b`, 'm');
+    const hostRe = new RegExp(`^Host\\s+${escapeRegExp(alias)}(?:\\s|$)`, 'm');
     if (hostRe.test(text)) {
         return text;
     }
@@ -137,7 +151,7 @@ export function renderLaunchdPlist({
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>${label}</string>
+    <string>${escapeXml(label)}</string>
     <key>ProgramArguments</key>
     <array>
         <string>/usr/bin/ssh</string>
@@ -151,8 +165,8 @@ export function renderLaunchdPlist({
         <string>-o</string>
         <string>ServerAliveCountMax=3</string>
         <string>-L</string>
-        <string>127.0.0.1:${localPort}:127.0.0.1:${remotePort}</string>
-        <string>${sshAlias}</string>
+        <string>127.0.0.1:${escapeXml(String(localPort))}:127.0.0.1:${escapeXml(String(remotePort))}</string>
+        <string>${escapeXml(sshAlias)}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -161,9 +175,9 @@ export function renderLaunchdPlist({
     <key>ThrottleInterval</key>
     <integer>10</integer>
     <key>StandardOutPath</key>
-    <string>${outLog}</string>
+    <string>${escapeXml(outLog)}</string>
     <key>StandardErrorPath</key>
-    <string>${errLog}</string>
+    <string>${escapeXml(errLog)}</string>
 </dict>
 </plist>
 `;
@@ -191,7 +205,7 @@ WantedBy=default.target
 
 function writePrivateAtomic(filePath, content, mode = 0o600) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     fs.writeFileSync(tmp, content, { mode });
     try { fs.chmodSync(tmp, mode); } catch { /* ignore */ }
     fs.renameSync(tmp, filePath);
@@ -395,14 +409,25 @@ Options:
         console.log(`[4/6] [dry-run] Target vault client config dir: ${absVaultStateDir}`);
     }
 
-    // 5. Configure App mode=server in uiPrefs (if desktop state exists or stateDir)
+    // 5. Configure App mode=server in desktop-state.json (if already present) so it never overrides vault-client.json
     if (!opts.dryRun) {
-        const uiPrefsPath = path.join(absVaultStateDir, 'ui-prefs.json');
-        const prevPrefs = fs.existsSync(uiPrefsPath) ? JSON.parse(fs.readFileSync(uiPrefsPath, 'utf8')) : {};
-        writePrivateAtomic(uiPrefsPath, JSON.stringify({ ...prevPrefs, accountStoreMode: 'server' }, null, 2) + '\n', 0o600);
-        console.log(`[5/6] Set accountStoreMode=server in ${uiPrefsPath}`);
+        const desktopStatePath = path.join(absVaultStateDir, 'desktop-state.json');
+        if (fs.existsSync(desktopStatePath)) {
+            const prevState = JSON.parse(fs.readFileSync(desktopStatePath, 'utf8'));
+            const nextState = {
+                ...(prevState && typeof prevState === 'object' ? prevState : {}),
+                uiPrefs: {
+                    ...(prevState?.uiPrefs && typeof prevState.uiPrefs === 'object' ? prevState.uiPrefs : {}),
+                    accountStoreMode: 'server',
+                },
+            };
+            writePrivateAtomic(desktopStatePath, JSON.stringify(nextState, null, 2) + '\n', 0o600);
+            console.log(`[5/6] Set uiPrefs.accountStoreMode=server in ${desktopStatePath}`);
+        } else {
+            console.log('[5/6] desktop-state.json not yet created; App will inherit mode=server from vault-client.json');
+        }
     } else {
-        console.log('[5/6] [dry-run] Would set accountStoreMode=server');
+        console.log('[5/6] [dry-run] Would set uiPrefs.accountStoreMode=server in desktop-state.json (if present)');
     }
 
     // 6. Read-only smoke check (whoami + listAccounts) — NEVER launches any browser

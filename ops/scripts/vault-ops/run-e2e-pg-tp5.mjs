@@ -23,6 +23,7 @@ const REPO_ROOT = path.resolve(__dirname, '../../..');
 const TEST_FILES = [
     'tests/account-profile-lease-guard.test.mjs',
     'tests/account-vault-crypto.test.mjs',
+    'tests/account-vault-review-regressions.test.mjs',
     'tests/account-vault-e2e-pg.test.mjs'
 ];
 

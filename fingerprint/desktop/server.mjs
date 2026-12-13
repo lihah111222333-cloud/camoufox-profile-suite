@@ -947,6 +947,7 @@ import {
     materializeDeviceBundle,
     packLocalDeviceForUpload,
     redactVaultConfig,
+    sanitizeDeviceIdOrThrow,
     saveVaultClientConfig
 } from './account-vault-client.mjs';
 
@@ -1032,11 +1033,18 @@ function getAccountOpsRunner() {
             listActiveLeasedAccounts: async () => {
                 const snap = await getAccountManagerStore().listAccounts({ forceRefresh: false });
                 return snap.items
-                    .filter((x) => x.device?.leaseStatus === 'active' && x.device?.primaryNativeProfileId)
+                    .filter((x) => {
+                        if (!x.device?.primaryNativeProfileId) return false;
+                        // D6: In server mode only report accounts with an active LOCAL lease, never remote leases on other machines
+                        if (x.device.localLeaseStatus !== undefined) {
+                            return x.device.localLeaseStatus === 'active';
+                        }
+                        return x.device.leaseStatus === 'active';
+                    })
                     .map((x) => ({
                         email: x.email,
                         nativeProfileId: x.device.primaryNativeProfileId,
-                        leasePid: x.device.leasePid
+                        leasePid: x.device.localLeasePid ?? x.device.leasePid
                     }));
             },
             onJobFinished: () => {
@@ -19137,6 +19145,34 @@ if res.returncode != 0:
                 )
             );
             if (hasMutation) {
+                const requestedMode = params?.mode === 'server' || params?.mode === 'local' ? params.mode : null;
+                const currentMode = getAccountStoreMode();
+                if (requestedMode && requestedMode !== currentMode) {
+                    const envModeOverride = String(process.env.CAMOUFOX_ACCOUNT_STORE_MODE || '').trim().toLowerCase();
+                    if (envModeOverride === 'server' || envModeOverride === 'local') {
+                        throw new RpcError(
+                            409,
+                            `账号存储模式已被环境变量 CAMOUFOX_ACCOUNT_STORE_MODE=${envModeOverride} 锁定，无法通过界面切换`,
+                            'VAULT_MODE_ENV_LOCKED'
+                        );
+                    }
+                    const runner = getAccountOpsRunner();
+                    const activeJobs = runner.getActiveJobsMap();
+                    const runningLocalCount = activeJobs ? activeJobs.size : 0;
+                    const snap = await store.listAccounts({ forceRefresh: false, activeJobsByEmail: activeJobs });
+                    const activeLocalLeases = (snap?.items || []).filter((item) =>
+                        item.device?.localLeaseStatus !== undefined
+                            ? item.device.localLeaseStatus === 'active'
+                            : item.device?.leaseStatus === 'active'
+                    );
+                    if (runningLocalCount > 0 || activeLocalLeases.length > 0) {
+                        throw new RpcError(
+                            409,
+                            `当前本机仍有 ${Math.max(runningLocalCount, activeLocalLeases.length)} 个账号浏览器正在运行，请先优雅停止后再切换 local/server 模式`,
+                            'ACCOUNT_BROWSER_ALREADY_RUNNING'
+                        );
+                    }
+                }
                 saveVaultClientConfig(stateDir, {
                     mode: params?.mode,
                     serverUrl: params?.serverUrl,
@@ -19147,10 +19183,10 @@ if res.returncode != 0:
                     clearMachineToken: params?.clearMachineToken === true,
                     clearKnockToken: params?.clearKnockToken === true
                 });
-                if (params?.mode === 'server' || params?.mode === 'local') {
+                if (requestedMode) {
                     state.uiPrefs = {
                         ...(state.uiPrefs && typeof state.uiPrefs === 'object' ? state.uiPrefs : {}),
-                        accountStoreMode: params.mode
+                        accountStoreMode: requestedMode
                     };
                     saveState(state);
                 }
@@ -19219,7 +19255,12 @@ if res.returncode != 0:
             }
             try {
                 if (params?.resolveDirty && typeof params.resolveDirty === 'object') {
-                    const dirtyDevId = String(params.resolveDirty.deviceId || '').replace(/[^a-zA-Z0-9._-]/g, '');
+                    let dirtyDevId;
+                    try {
+                        dirtyDevId = sanitizeDeviceIdOrThrow(params.resolveDirty.deviceId);
+                    } catch {
+                        throw new RpcError(400, '无效的离线冲突设备 ID', 'vault_invalid_input');
+                    }
                     const decision = String(params.resolveDirty.decision || '').trim();
                     const acctOrEmail = String(params.resolveDirty.accountIdOrEmail || '').trim();
                     if (!dirtyDevId || !['discard', 'overwrite_server'].includes(decision)) {
@@ -19230,7 +19271,7 @@ if res.returncode != 0:
                     if (decision === 'discard') {
                         const bundle = await client.pullDeviceBundle(dirtyDevId, { accountIdOrEmail: acctOrEmail || undefined });
                         if (!bundle.notModified) {
-                            materializeDeviceBundle({ profilesDir, deviceId: dirtyDevId, bundle });
+                            materializeDeviceBundle({ profilesDir, deviceId: dirtyDevId, bundle, forceOverwriteLocal: true });
                         }
                         try { if (fs.existsSync(markerPath)) fs.rmSync(markerPath, { force: true }); } catch { /* ignore */ }
                     } else if (decision === 'overwrite_server') {
@@ -19268,6 +19309,20 @@ if res.returncode != 0:
                             }).catch(() => {});
                         }
                     }
+                }
+
+                if (params?.resolvePendingUpload && typeof params.resolvePendingUpload === 'object') {
+                    let pendingDevId;
+                    try {
+                        pendingDevId = sanitizeDeviceIdOrThrow(params.resolvePendingUpload.deviceId);
+                    } catch {
+                        throw new RpcError(400, '无效的上传冲突设备 ID', 'vault_invalid_input');
+                    }
+                    const pendingDecision = String(params.resolvePendingUpload.decision || '').trim();
+                    await client.resolvePendingUpload(pendingDevId, {
+                        decision: pendingDecision,
+                        profilesDir
+                    });
                 }
 
                 const flushRes = await client.flushPendingUploads({ profilesDir });

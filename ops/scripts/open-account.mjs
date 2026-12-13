@@ -13,6 +13,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
+const PROCESS_START_MS = Date.now();
+const LEASE_GUARD_FILE = String(process.env.CAMOUFOX_VAULT_LEASE_GUARD_FILE || '').trim();
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const EMAIL = process.env.V_EMAIL;
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
@@ -166,7 +168,57 @@ log('Gmail 打开后: ' + where + (where.includes('/mail/u/') ? '  → 已登录
 setInterval(async () => { try { await AP.saveLoginState(b, { page: p }); } catch { /* ignore */ } if (nativeIdForGood) AP.trackGoodStorageState(nativeIdForGood); }, 120000);
 // 退出由本进程自己执行：出现退出指令文件时走同一条收尾路径（外部信号触发保存不可靠）
 const QUIT = '/tmp/hold_quit_' + r.profileId;
-try { fs.rmSync(QUIT, { force: true }); } catch { /* ignore */ }
+// 只清理启动前残留的旧退出指令文件；如果启动期间刚写入了新的退出文件则立刻触发优雅退出
+try {
+  if (fs.existsSync(QUIT)) {
+    const st = fs.statSync(QUIT);
+    if (st.mtimeMs < PROCESS_START_MS) {
+      fs.rmSync(QUIT, { force: true });
+    } else {
+      await graceful('启动期间收到退出指令文件 ' + QUIT);
+    }
+  }
+} catch { /* ignore */ }
 setInterval(() => { if (fs.existsSync(QUIT)) graceful('退出指令文件 ' + QUIT); }, 1000);
+if (LEASE_GUARD_FILE) {
+  let sawKeeperPid = false;
+  const checkLeaseGuard = () => {
+    try {
+      if (!fs.existsSync(LEASE_GUARD_FILE)) {
+        if (sawKeeperPid || (Date.now() - PROCESS_START_MS > 15_000)) {
+          graceful('Vault 租约守卫文件已移除，主动关闭浏览器防跨机双开');
+        }
+        return;
+      }
+      const guard = JSON.parse(fs.readFileSync(LEASE_GUARD_FILE, 'utf8'));
+      if (guard?.status === 'revoked' || guard?.status === 'expired') {
+        graceful(`Vault 租约状态异常 (${guard.status})，主动关闭浏览器`);
+        return;
+      }
+      const kp = Number(guard?.keeperPid || 0);
+      if (Number.isInteger(kp) && kp > 0) {
+        sawKeeperPid = true;
+        try {
+          process.kill(kp, 0);
+        } catch (err) {
+          if (err?.code !== 'EPERM') {
+            graceful(`Vault 保活进程 PID=${kp} 已退出，主动关闭浏览器防跨机双开`);
+            return;
+          }
+        }
+      } else if (Date.now() - PROCESS_START_MS > 15_000) {
+        graceful('Vault 保活进程未在限定时间内就绪，主动关闭浏览器防跨机双开');
+        return;
+      }
+      const expMs = Number(guard?.expiresAtMs || 0);
+      if (Number.isFinite(expMs) && expMs > 0 && Date.now() >= expMs) {
+        graceful('Vault 租约已过本地 TTL 上限，主动关闭浏览器防跨机双开');
+      }
+    } catch {
+      // Transient atomic rename read race; recheck next tick
+    }
+  };
+  setInterval(checkLeaseGuard, 2000);
+}
 log('浏览器保持打开；退出：touch ' + QUIT + '（或 Ctrl+C），会先保存登录态再关');
 setInterval(() => {}, 60000);
