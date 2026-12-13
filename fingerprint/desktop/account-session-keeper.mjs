@@ -35,9 +35,57 @@ function isProcessAlive(pid) {
 
 function redactMessage(msg) {
     return String(msg || '')
-        .replace(/cfx_m_[A-Za-z0-9_-]+/g, '[REDACTED_TOKEN]')
+        .replace(/cfx_m_[A-Za-z0-9_-]+/gi, '[REDACTED_TOKEN]')
+        .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
         .replace(/1\/\/[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
         .replace(/ya29\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]');
+}
+
+function writeLeaseGuardFile(guardFile, payload) {
+    if (!guardFile) return;
+    try {
+        const dir = path.dirname(guardFile);
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const tmp = `${guardFile}.tmp-${process.pid}`;
+        fs.writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+        try { fs.chmodSync(tmp, 0o600); } catch { /* ignore */ }
+        fs.renameSync(tmp, guardFile);
+        try { fs.chmodSync(guardFile, 0o600); } catch { /* ignore */ }
+    } catch {
+        // best-effort guard file write
+    }
+}
+
+async function stopBrowserGracefully(browserPid, holdQuitPath, deviceId, logFile, { waitMs = 15_000, reason = 'revoked' } = {}) {
+    try {
+        fs.writeFileSync(
+            holdQuitPath,
+            `${reason}:${deviceId}:${new Date().toISOString()}\n`,
+            { mode: 0o600 }
+        );
+    } catch (writeErr) {
+        appendKeeperLog(logFile, 'error', `写入退出通知文件失败: ${writeErr?.message || writeErr}`);
+    }
+    const deadline = Date.now() + Math.max(200, Number(waitMs) || 15_000);
+    while (isProcessAlive(browserPid)) {
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await sleepMs(Math.min(200, remaining));
+    }
+    if (isProcessAlive(browserPid)) {
+        appendKeeperLog(logFile, 'warn', `浏览器进程 PID=${browserPid} 在等待优雅退出超时后仍存活，发送 SIGTERM`);
+        try {
+            process.kill(browserPid, 'SIGTERM');
+        } catch (sigErr) {
+            if (sigErr?.code !== 'ESRCH') {
+                appendKeeperLog(logFile, 'error', `发送 SIGTERM 失败: ${sigErr?.message || sigErr}`);
+            }
+        }
+        const termDeadline = Date.now() + 3_000;
+        while (isProcessAlive(browserPid) && Date.now() < termDeadline) {
+            await sleepMs(150);
+        }
+    }
 }
 
 function appendKeeperLog(logFile, level, message) {
@@ -116,7 +164,9 @@ export async function runSessionKeeper(jobConfig, { vaultClient = null } = {}) {
     const quitDir = String(cfg.quitDir || '/tmp').trim() || '/tmp';
     const logFile = cfg.logFile ? String(cfg.logFile) : null;
     const lockWaitTimeoutMs = Number(cfg.lockWaitTimeoutMs) > 0 ? Number(cfg.lockWaitTimeoutMs) : 20_000;
+    const stopWaitMs = Number(cfg.stopWaitMs) > 0 ? Number(cfg.stopWaitMs) : 15_000;
     const baseRevision = cfg.baseRevision ?? null;
+    const leaseGuardFile = cfg.leaseGuardFile ? String(cfg.leaseGuardFile).trim() : null;
 
     if (!deviceId || !accountId || !Number.isInteger(browserPid) || browserPid <= 0 || !leaseToken) {
         throw new Error('Session keeper config missing required fields');
@@ -127,153 +177,247 @@ export async function runSessionKeeper(jobConfig, { vaultClient = null } = {}) {
     const holdQuitPath = path.join(quitDir, `hold_quit_${safeQuitId}`);
 
     let leaseRevoked = false;
+    let leaseExpired = false;
     let consecutiveHeartbeatErrors = 0;
+    const parsedInitialExp = cfg.expiresAt ? Date.parse(cfg.expiresAt) : NaN;
+    let leaseExpiresAtMs = Number.isFinite(parsedInitialExp)
+        ? parsedInitialExp
+        : (Date.now() + ttlSec * 1000);
+    const expirySafetyMarginMs = Math.min(5_000, Math.max(500, Math.floor((ttlSec * 1000) / 5)));
+
+    writeLeaseGuardFile(leaseGuardFile, {
+        keeperPid: process.pid,
+        browserPid,
+        deviceId,
+        fencingToken,
+        expiresAtMs: leaseExpiresAtMs,
+        status: 'active',
+        updatedAt: new Date().toISOString()
+    });
 
     appendKeeperLog(logFile, 'info', `started keeper for device=${deviceId} pid=${browserPid} fencing=${fencingToken}`);
 
-    // Poll pid + send heartbeat every heartbeatMs while browserPid is alive
-    let lastBeatAt = Date.now();
-    const pollStepMs = Math.min(1000, Math.max(50, Math.floor(heartbeatMs / 4)));
+    try {
+        // Poll pid + send immediate first heartbeat (to bind real browserPid) and every heartbeatMs while alive
+        let lastBeatAt = 0;
+        const pollStepMs = Math.min(1000, Math.max(50, Math.floor(heartbeatMs / 4)));
 
-    while (isProcessAlive(browserPid)) {
-        await sleepMs(pollStepMs);
-        if (!isProcessAlive(browserPid)) break;
+        while (isProcessAlive(browserPid)) {
+            const now = Date.now();
+            if (lastBeatAt > 0 && now - lastBeatAt < heartbeatMs) {
+                if (consecutiveHeartbeatErrors > 0 && now >= leaseExpiresAtMs - expirySafetyMarginMs) {
+                    leaseExpired = true;
+                    appendKeeperLog(
+                        logFile,
+                        'warn',
+                        `租约心跳连续失败且已逼近本地 TTL 到期 (${new Date(leaseExpiresAtMs).toISOString()})，正在通知浏览器优雅退出防跨机双开`
+                    );
+                    writeLeaseGuardFile(leaseGuardFile, {
+                        keeperPid: process.pid,
+                        browserPid,
+                        deviceId,
+                        fencingToken,
+                        expiresAtMs: leaseExpiresAtMs,
+                        status: 'expired',
+                        updatedAt: new Date().toISOString()
+                    });
+                    await stopBrowserGracefully(browserPid, holdQuitPath, deviceId, logFile, {
+                        waitMs: stopWaitMs,
+                        reason: 'lease_expired'
+                    });
+                    break;
+                }
+                await sleepMs(pollStepMs);
+                continue;
+            }
+            if (!isProcessAlive(browserPid)) break;
+            lastBeatAt = now;
 
-        const now = Date.now();
-        if (now - lastBeatAt < heartbeatMs) continue;
-        lastBeatAt = now;
-
-        try {
-            await client.heartbeatLease(accountId, {
-                leaseToken,
-                fencingToken,
-                pid: browserPid,
-                machineId: client.machineId,
-                ttlSec
-            });
-            consecutiveHeartbeatErrors = 0;
-        } catch (err) {
-            const isRevoked =
-                err?.code === VAULT_ERROR_CODES.LEASE_REVOKED ||
-                err?.code === 'lease_revoked' ||
-                (err?.status === 409 && /revoked|fencing/i.test(String(err?.code || err?.message || '')));
-            if (isRevoked) {
-                leaseRevoked = true;
+            try {
+                const hbRes = await client.heartbeatLease(accountId, {
+                    leaseToken,
+                    fencingToken,
+                    pid: browserPid,
+                    machineId: client.machineId,
+                    ttlSec
+                });
+                consecutiveHeartbeatErrors = 0;
+                const nextExpMs = hbRes?.expiresAt ? Date.parse(hbRes.expiresAt) : NaN;
+                leaseExpiresAtMs = Number.isFinite(nextExpMs)
+                    ? nextExpMs
+                    : (Date.now() + ttlSec * 1000);
+                writeLeaseGuardFile(leaseGuardFile, {
+                    keeperPid: process.pid,
+                    browserPid,
+                    deviceId,
+                    fencingToken,
+                    expiresAtMs: leaseExpiresAtMs,
+                    status: 'active',
+                    updatedAt: new Date().toISOString()
+                });
+            } catch (err) {
+                const isRevoked =
+                    err?.code === VAULT_ERROR_CODES.LEASE_REVOKED ||
+                    err?.code === 'lease_revoked' ||
+                    err?.status === 401 ||
+                    err?.status === 404 ||
+                    err?.status === 410 ||
+                    (err?.status === 409 && /revoked|fencing/i.test(String(err?.code || err?.message || '')));
+                if (isRevoked) {
+                    leaseRevoked = true;
+                    appendKeeperLog(
+                        logFile,
+                        'warn',
+                        `租约或机器令牌已被远端回收/吊销 (${err?.status || err?.code || 'revoked'})，正在通知浏览器优雅退出: ${holdQuitPath}`
+                    );
+                    writeLeaseGuardFile(leaseGuardFile, {
+                        keeperPid: process.pid,
+                        browserPid,
+                        deviceId,
+                        fencingToken,
+                        expiresAtMs: leaseExpiresAtMs,
+                        status: 'revoked',
+                        updatedAt: new Date().toISOString()
+                    });
+                    await stopBrowserGracefully(browserPid, holdQuitPath, deviceId, logFile, {
+                        waitMs: stopWaitMs,
+                        reason: 'revoked'
+                    });
+                    break;
+                }
+                consecutiveHeartbeatErrors += 1;
                 appendKeeperLog(
                     logFile,
                     'warn',
-                    `租约已被远端回收或强制接管 (409 lease_revoked)，正在通知浏览器优雅退出: ${holdQuitPath}`
+                    `租约心跳失败 (第 ${consecutiveHeartbeatErrors} 次，将在 TTL 到期前持续重试): ${err?.message || err}`
                 );
-                try {
-                    fs.writeFileSync(
-                        holdQuitPath,
-                        `revoked:${deviceId}:${new Date().toISOString()}\n`,
-                        { mode: 0o600 }
+                if (Date.now() >= leaseExpiresAtMs - expirySafetyMarginMs) {
+                    leaseExpired = true;
+                    appendKeeperLog(
+                        logFile,
+                        'warn',
+                        `租约心跳持续失败并已到达本地 TTL 上限，主动优雅退出浏览器防跨机双开`
                     );
-                } catch (writeErr) {
-                    appendKeeperLog(logFile, 'error', `写入退出通知文件失败: ${writeErr?.message || writeErr}`);
+                    writeLeaseGuardFile(leaseGuardFile, {
+                        keeperPid: process.pid,
+                        browserPid,
+                        deviceId,
+                        fencingToken,
+                        expiresAtMs: leaseExpiresAtMs,
+                        status: 'expired',
+                        updatedAt: new Date().toISOString()
+                    });
+                    await stopBrowserGracefully(browserPid, holdQuitPath, deviceId, logFile, {
+                        waitMs: stopWaitMs,
+                        reason: 'lease_expired'
+                    });
+                    break;
                 }
-                break;
             }
-            consecutiveHeartbeatErrors += 1;
+            if (isProcessAlive(browserPid)) {
+                await sleepMs(pollStepMs);
+            }
+        }
+
+        // If lease was revoked or expired mid-flight, never push back over remote state
+        if (leaseRevoked || leaseExpired) {
             appendKeeperLog(
                 logFile,
                 'warn',
-                `租约心跳失败 (第 ${consecutiveHeartbeatErrors} 次，不强杀浏览器): ${err?.message || err}`
+                `因租约已${leaseRevoked ? '被回收' : '到期失效'}，跳过关闭回传与远端覆盖 (device=${deviceId})`
             );
-        }
-    }
-
-    // If lease was revoked mid-flight, wait briefly for graceful quit or stop immediately without pushing
-    if (leaseRevoked) {
-        appendKeeperLog(logFile, 'warn', `因租约已失效，跳过关闭回传与远端覆盖 (device=${deviceId})`);
-        return { ok: false, leaseRevoked: true, pushed: false };
-    }
-
-    // Wait for Firefox profile lock release after browser process exits
-    if (profileDir && fs.existsSync(profileDir)) {
-        const lockReleased = await waitForFirefoxLockRelease(profileDir, { timeoutMs: lockWaitTimeoutMs });
-        if (!lockReleased) {
-            appendKeeperLog(logFile, 'warn', `等待 Firefox 锁释放超时，继续尝试打包上传 (${deviceId})`);
-        }
-    }
-
-    let pushed = false;
-    let queued = false;
-
-    if (profileDir && fs.existsSync(profileDir)) {
-        let packed;
-        try {
-            packed = packLocalDeviceForUpload(profileDir);
-        } catch (packErr) {
-            appendKeeperLog(logFile, 'error', `打包设备快照失败 (${deviceId}): ${packErr?.message || packErr}`);
-            packed = null;
+            return { ok: false, leaseRevoked, leaseExpired, pushed: false };
         }
 
-        if (packed) {
-            const meta = readLocalDeviceVaultMeta(profileDir);
-            const effectiveBaseRevision = baseRevision ?? meta?.revision ?? null;
-            const pushPayload = {
-                accountIdOrEmail: accountId,
-                profileSpec: packed.profileSpec,
-                storageState: packed.storageState,
-                goodStorageState: packed.goodStorageState,
-                storageMode: 'snapshot',
-                leaseToken,
-                fencingToken,
-                baseRevision: effectiveBaseRevision,
-                machineId: client.machineId
-            };
+        // Wait for Firefox profile lock release after browser process exits
+        if (profileDir && fs.existsSync(profileDir)) {
+            const lockReleased = await waitForFirefoxLockRelease(profileDir, { timeoutMs: lockWaitTimeoutMs });
+            if (!lockReleased) {
+                appendKeeperLog(logFile, 'warn', `等待 Firefox 锁释放超时，继续尝试打包上传 (${deviceId})`);
+            }
+        }
+
+        let pushed = false;
+        let queued = false;
+
+        if (profileDir && fs.existsSync(profileDir)) {
+            let packed;
             try {
-                const pushRes = await client.pushDeviceBundle(deviceId, pushPayload);
-                pushed = true;
-                writeVaultMetaAfterPush(profileDir, deviceId, pushRes);
-                if (pushRes?.warning) {
-                    appendKeeperLog(logFile, 'warn', `设备快照已上传但触发护栏告警: ${pushRes.warning}`);
-                } else {
-                    appendKeeperLog(
-                        logFile,
-                        'info',
-                        `设备快照已上传 (device=${deviceId}, rev=${pushRes?.revision ?? 'n/a'}, cookies=${pushRes?.loginCookieCount ?? 'n/a'})`
-                    );
-                }
-            } catch (pushErr) {
-                const isConflict =
-                    pushErr?.status === 409 ||
-                    pushErr?.code === VAULT_ERROR_CODES.LEASE_REVOKED ||
-                    pushErr?.code === VAULT_ERROR_CODES.VERSION_CONFLICT;
-                if (isConflict) {
-                    appendKeeperLog(logFile, 'warn', `上传设备快照冲突 (${pushErr?.code || 409})，已入本地冲突队列保留现场`);
-                } else {
-                    appendKeeperLog(logFile, 'warn', `上传设备快照网络异常，已写入本地重试队列: ${pushErr?.message || pushErr}`);
-                }
+                packed = packLocalDeviceForUpload(profileDir);
+            } catch (packErr) {
+                appendKeeperLog(logFile, 'error', `打包设备快照失败 (${deviceId}): ${packErr?.message || packErr}`);
+                packed = null;
+            }
+
+            if (packed) {
+                const meta = readLocalDeviceVaultMeta(profileDir);
+                const effectiveBaseRevision = baseRevision ?? meta?.revision ?? null;
+                const pushPayload = {
+                    accountIdOrEmail: accountId,
+                    profileSpec: packed.profileSpec,
+                    storageState: packed.storageState,
+                    goodStorageState: packed.goodStorageState,
+                    storageMode: 'snapshot',
+                    leaseToken,
+                    fencingToken,
+                    baseRevision: effectiveBaseRevision,
+                    machineId: client.machineId
+                };
                 try {
-                    client.enqueuePendingUpload({
-                        deviceId,
-                        accountIdOrEmail: accountId,
-                        payload: pushPayload,
-                        error: pushErr
-                    });
-                    queued = true;
-                } catch (queueErr) {
-                    appendKeeperLog(logFile, 'error', `写入上传重试队列失败: ${queueErr?.message || queueErr}`);
+                    const pushRes = await client.pushDeviceBundle(deviceId, pushPayload);
+                    pushed = true;
+                    writeVaultMetaAfterPush(profileDir, deviceId, pushRes);
+                    if (pushRes?.warning) {
+                        appendKeeperLog(logFile, 'warn', `设备快照已上传但触发护栏告警: ${pushRes.warning}`);
+                    } else {
+                        appendKeeperLog(
+                            logFile,
+                            'info',
+                            `设备快照已上传 (device=${deviceId}, rev=${pushRes?.revision ?? 'n/a'}, cookies=${pushRes?.loginCookieCount ?? 'n/a'})`
+                        );
+                    }
+                } catch (pushErr) {
+                    const isConflict =
+                        pushErr?.status === 409 ||
+                        pushErr?.code === VAULT_ERROR_CODES.LEASE_REVOKED ||
+                        pushErr?.code === VAULT_ERROR_CODES.VERSION_CONFLICT;
+                    if (isConflict) {
+                        appendKeeperLog(logFile, 'warn', `上传设备快照冲突 (${pushErr?.code || 409})，已入本地冲突队列保留现场`);
+                    } else {
+                        appendKeeperLog(logFile, 'warn', `上传设备快照网络异常，已写入本地重试队列: ${pushErr?.message || pushErr}`);
+                    }
+                    try {
+                        client.enqueuePendingUpload({
+                            deviceId,
+                            accountIdOrEmail: accountId,
+                            payload: pushPayload,
+                            error: pushErr
+                        });
+                        queued = true;
+                    } catch (queueErr) {
+                        appendKeeperLog(logFile, 'error', `写入上传重试队列失败: ${queueErr?.message || queueErr}`);
+                    }
                 }
             }
         }
-    }
 
-    try {
-        await client.releaseLease(accountId, {
-            leaseToken,
-            fencingToken,
-            machineId: client.machineId
-        });
-        appendKeeperLog(logFile, 'info', `已释放远端租约 (device=${deviceId})`);
-    } catch (relErr) {
-        appendKeeperLog(logFile, 'warn', `释放远端租约失败（将随 TTL 自动过期）: ${relErr?.message || relErr}`);
-    }
+        try {
+            await client.releaseLease(accountId, {
+                leaseToken,
+                fencingToken,
+                machineId: client.machineId
+            });
+            appendKeeperLog(logFile, 'info', `已释放远端租约 (device=${deviceId})`);
+        } catch (relErr) {
+            appendKeeperLog(logFile, 'warn', `释放远端租约失败（将随 TTL 自动过期）: ${relErr?.message || relErr}`);
+        }
 
-    return { ok: true, leaseRevoked: false, pushed, queued };
+        return { ok: true, leaseRevoked: false, leaseExpired: false, pushed, queued };
+    } finally {
+        if (leaseGuardFile && fs.existsSync(leaseGuardFile)) {
+            try { fs.rmSync(leaseGuardFile, { force: true }); } catch { /* ignore */ }
+        }
+    }
 }
 
 function readJobFromEnvOrStdin() {

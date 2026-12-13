@@ -36,7 +36,7 @@ function readJsonSafe(filePath, fallback = {}) {
 
 function writePrivateJsonAtomic(filePath, obj) {
     fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+    const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
     fs.writeFileSync(tmp, JSON.stringify(obj, null, 2) + '\n', { mode: 0o600 });
     try { fs.chmodSync(tmp, 0o600); } catch { /* ignore */ }
     fs.renameSync(tmp, filePath);
@@ -130,7 +130,8 @@ export async function reconcileAccounts({
         const srv = serverItems[email] || null;
 
         const localPasswordFp = cred?.password ? sha256Hex(cred.password) : null;
-        const localTotpFp = cred?.totpSecret ? sha256Hex(cred.totpSecret) : null;
+        const localTotpSource = cred?.totpSecret || cred?.otpauthUri || '';
+        const localTotpFp = localTotpSource ? sha256Hex(localTotpSource) : null;
         const localRtFp = tok?.refreshToken ? sha256Hex(tok.refreshToken) : null;
 
         const missingAccount = !srv;
@@ -148,6 +149,13 @@ export async function reconcileAccounts({
                 (localPasswordFp && prev.passwordFp && localPasswordFp !== prev.passwordFp) ||
                 (localTotpFp && prev.totpFp && localTotpFp !== prev.totpFp) ||
                 (localRtFp && prev.rtFp && localRtFp !== prev.rtFp)
+            )
+        );
+        const serverChangedSinceSync = Boolean(
+            prev && srv && (
+                (srv.passwordFp && prev.serverPasswordFp && srv.passwordFp !== prev.serverPasswordFp) ||
+                (srv.totpFp && prev.serverTotpFp && srv.totpFp !== prev.serverTotpFp) ||
+                (srv.rtFp && prev.serverRtFp && srv.rtFp !== prev.serverRtFp)
             )
         );
 
@@ -181,18 +189,34 @@ export async function reconcileAccounts({
                         passwordFp: localPasswordFp,
                         totpFp: localTotpFp,
                         rtFp: localRtFp,
+                        serverPasswordFp: srv?.passwordFp || prev?.serverPasswordFp || null,
+                        serverTotpFp: srv?.totpFp || prev?.serverTotpFp || null,
+                        serverRtFp: srv?.rtFp || prev?.serverRtFp || null,
                         syncedAt: new Date().toISOString(),
                     };
                 }
             }
-        } else if (localChangedSinceSync) {
-            // Do NOT auto-overwrite existing server credentials on silent local drift; flag for operator review
+        } else if (localChangedSinceSync || serverChangedSinceSync) {
+            // Do NOT auto-overwrite existing server credentials on silent local or remote drift; flag for operator review
             conflicts.push({
                 email,
-                reason: 'local_credentials_changed_since_last_sync',
-                passwordChanged: Boolean(localPasswordFp && prev?.passwordFp && localPasswordFp !== prev.passwordFp),
-                totpChanged: Boolean(localTotpFp && prev?.totpFp && localTotpFp !== prev.totpFp),
-                rtChanged: Boolean(localRtFp && prev?.rtFp && localRtFp !== prev.rtFp),
+                reason: localChangedSinceSync && serverChangedSinceSync
+                    ? 'both_local_and_server_credentials_changed_since_last_sync'
+                    : (serverChangedSinceSync
+                        ? 'server_credentials_changed_since_last_sync'
+                        : 'local_credentials_changed_since_last_sync'),
+                passwordChanged: Boolean(
+                    (localPasswordFp && prev?.passwordFp && localPasswordFp !== prev.passwordFp)
+                    || (srv?.passwordFp && prev?.serverPasswordFp && srv.passwordFp !== prev.serverPasswordFp)
+                ),
+                totpChanged: Boolean(
+                    (localTotpFp && prev?.totpFp && localTotpFp !== prev.totpFp)
+                    || (srv?.totpFp && prev?.serverTotpFp && srv.totpFp !== prev.serverTotpFp)
+                ),
+                rtChanged: Boolean(
+                    (localRtFp && prev?.rtFp && localRtFp !== prev.rtFp)
+                    || (srv?.rtFp && prev?.serverRtFp && srv.rtFp !== prev.serverRtFp)
+                ),
             });
         } else {
             matched.push({ email, accountId: srv.accountId, primaryDeviceId: srv.primaryDeviceId });
@@ -200,6 +224,9 @@ export async function reconcileAccounts({
                 passwordFp: localPasswordFp,
                 totpFp: localTotpFp,
                 rtFp: localRtFp,
+                serverPasswordFp: srv.passwordFp || null,
+                serverTotpFp: srv.totpFp || null,
+                serverRtFp: srv.rtFp || null,
                 syncedAt: prev?.syncedAt || new Date().toISOString(),
             };
         }
@@ -265,6 +292,7 @@ async function resolveVaultClientFromCli(opts) {
             || path.join(os.homedir(), '.local', 'state', 'gmail-account-creator'));
     return mod.createAccountVaultClient({
         stateDir: defaultVaultStateDir,
+        ...(opts.vaultConfigPath ? { configFilePath: path.resolve(opts.vaultConfigPath) } : {}),
         ...(opts.serverUrl ? { serverUrl: opts.serverUrl } : {}),
         ...(opts.machineToken ? { machineToken: opts.machineToken } : {}),
         ...(opts.insecure ? { allowInsecureTls: true } : {}),
@@ -295,12 +323,17 @@ Options:
     });
     if (opts.json) {
         console.log(JSON.stringify(report, null, 2));
+        if (report.conflicts.length > 0) process.exitCode = 3;
+        else if (report.outboxFlush.failed > 0) process.exitCode = 4;
     } else {
         console.log(`Outbox flushed: synced=${report.outboxFlush.synced} failed=${report.outboxFlush.failed} remaining=${report.outboxFlush.remainingPending}`);
         console.log(`Reconcile: matched=${report.matched.length} missingOnServer=${report.missingOnServer.length} pushed=${report.pushedMissing.length} conflicts=${report.conflicts.length} serverOnly=${report.serverOnly.length}`);
         if (report.conflicts.length > 0) {
             console.error('Conflicts detected (manual review required, NOT auto-overwritten):', JSON.stringify(report.conflicts));
             process.exitCode = 3;
+        } else if (report.outboxFlush.failed > 0) {
+            console.error(`Outbox flush failed for ${report.outboxFlush.failed} item(s).`);
+            process.exitCode = 4;
         }
     }
 }

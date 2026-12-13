@@ -55,6 +55,7 @@ export function createAccountVaultBlobStore({ blobDir }) {
         }
         const blobKey = `${sha.slice(0, 2)}/${sha}.zst.enc`;
         const targetPath = blobPathForKey(blobKey);
+        const existedBefore = fs.existsSync(targetPath);
         const subDir = path.dirname(targetPath);
         fs.mkdirSync(subDir, { recursive: true, mode: 0o700 });
 
@@ -70,7 +71,8 @@ export function createAccountVaultBlobStore({ blobDir }) {
         return {
             blobKey,
             path: targetPath,
-            bytes: buf.length
+            bytes: buf.length,
+            created: !existedBefore
         };
     }
 

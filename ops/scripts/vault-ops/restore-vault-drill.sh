@@ -65,12 +65,18 @@ docker run -d --rm \
     -p "127.0.0.1:${FREE_PORT}:5432" \
     "${PG_IMAGE}" >/dev/null
 
+PG_READY="no"
 for _ in $(seq 1 40); do
     if docker exec "${CONTAINER_NAME}" pg_isready -U drill -d camoufox_vault_drill >/dev/null 2>&1; then
+        PG_READY="yes"
         break
     fi
     sleep 0.5
 done
+if [[ "${PG_READY}" != "yes" ]]; then
+    echo "FATAL: Ephemeral PostgreSQL drill container failed to become ready in time." >&2
+    exit 1
+fi
 
 docker cp "${DUMP_FILE}" "${CONTAINER_NAME}:/tmp/drill.dump"
 docker exec "${CONTAINER_NAME}" pg_restore \
@@ -80,26 +86,45 @@ docker exec "${CONTAINER_NAME}" pg_restore \
     --username=drill \
     /tmp/drill.dump
 
-cp -R "${BLOB_BACKUP_DIR}" "${DRILL_DIR}/blobs"
+mkdir -p "${DRILL_DIR}/blobs"
+cp -R "${BLOB_BACKUP_DIR}/." "${DRILL_DIR}/blobs/"
 cp "${KEK_FILE}" "${DRILL_DIR}/master.key"
 chmod 0600 "${DRILL_DIR}/master.key"
 
 PG_URL="postgres://drill:${PG_PASS}@127.0.0.1:${FREE_PORT}/camoufox_vault_drill"
 
-node --input-type=module - <<EOF
+DRILL_REPO_ROOT="${REPO_ROOT}" \
+DRILL_KEK_PATH="${DRILL_DIR}/master.key" \
+DRILL_BLOBS_PATH="${DRILL_DIR}/blobs" \
+DRILL_PG_URL="${PG_URL}" \
+node --input-type=module - <<'EOF'
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-const cryptoMod = await import(pathToFileURL(path.join(${JSON.stringify(REPO_ROOT)}, 'ops/cloud-server/account-vault-crypto.mjs')).href);
-const blobsMod = await import(pathToFileURL(path.join(${JSON.stringify(REPO_ROOT)}, 'ops/cloud-server/account-vault-blobs.mjs')).href);
-const pgMod = await import(pathToFileURL(path.join(${JSON.stringify(REPO_ROOT)}, 'ops/cloud-server/account-vault-pg.mjs')).href);
+const repoRoot = process.env.DRILL_REPO_ROOT;
+const cryptoMod = await import(pathToFileURL(path.join(repoRoot, 'ops/cloud-server/account-vault-crypto.mjs')).href);
+const blobsMod = await import(pathToFileURL(path.join(repoRoot, 'ops/cloud-server/account-vault-blobs.mjs')).href);
+const pgMod = await import(pathToFileURL(path.join(repoRoot, 'ops/cloud-server/account-vault-pg.mjs')).href);
 
-const kekRing = cryptoMod.loadKekRing(${JSON.stringify(DRILL_DIR + '/master.key')});
-const blobStore = blobsMod.createAccountVaultBlobStore({ blobDir: ${JSON.stringify(DRILL_DIR + '/blobs')} });
-const db = pgMod.createVaultPgPool({ pgUrl: ${JSON.stringify(PG_URL)} });
+const kekRing = cryptoMod.loadKekRing(process.env.DRILL_KEK_PATH);
+const blobStore = blobsMod.createAccountVaultBlobStore({ blobDir: process.env.DRILL_BLOBS_PATH });
+const db = pgMod.createVaultPgPool({ pgUrl: process.env.DRILL_PG_URL });
 
 try {
-    const accounts = await db.query('SELECT id, email FROM vault.accounts');
+    const accounts = await db.query('SELECT id, email, recovery_phone_enc, recovery_phone_iv, recovery_phone_auth_tag, recovery_phone_wrapped_dek, recovery_phone_kek_version FROM vault.accounts');
+    let phonesDecrypted = 0;
+    for (const row of accounts.rows) {
+        if (!row.recovery_phone_enc) continue;
+        const pt = cryptoMod.openField(kekRing, {
+            ciphertext: row.recovery_phone_enc,
+            iv: row.recovery_phone_iv,
+            authTag: row.recovery_phone_auth_tag,
+            wrappedDek: row.recovery_phone_wrapped_dek,
+            kekVersion: row.recovery_phone_kek_version
+        }, { table: 'accounts', entityId: row.id, recordId: `${row.id}:recovery_phone`, kekVersion: row.recovery_phone_kek_version });
+        if (!pt || pt.length === 0) throw new Error('Empty decrypted recovery_phone: ' + row.id);
+        phonesDecrypted += 1;
+    }
     const creds = await db.query('SELECT id, account_id, cred_type, ciphertext, iv, auth_tag, wrapped_dek, kek_version FROM vault.account_credentials');
     for (const row of creds.rows) {
         const pt = cryptoMod.openField(kekRing, {
@@ -153,6 +178,7 @@ try {
     console.log(JSON.stringify({
         status: 'DRILL_PASS',
         accounts: accounts.rows.length,
+        recoveryPhonesDecrypted: phonesDecrypted,
         credentialsDecrypted: creds.rows.length,
         oauthTokensDecrypted: tokens.rows.length,
         devicesDecrypted: devices.rows.length,

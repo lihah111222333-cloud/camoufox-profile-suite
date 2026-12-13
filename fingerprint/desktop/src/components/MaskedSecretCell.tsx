@@ -33,27 +33,35 @@ export function MaskedSecretCell({
 
   const timerRef = useRef<number | null>(null);
   const copiedTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef<boolean>(true);
 
   const clearSecret = useCallback(() => {
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
+    if (!mountedRef.current) return;
     setValue(null);
     setTotpRemaining(null);
     setMaskRemaining(0);
   }, []);
 
   useEffect(() => {
+    mountedRef.current = true;
     const onVisibility = () => {
       if (document.hidden) clearSecret();
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      mountedRef.current = false;
       document.removeEventListener("visibilitychange", onVisibility);
-      clearSecret();
+      if (timerRef.current !== null) {
+        window.clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
       if (copiedTimerRef.current !== null) {
         window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
       }
     };
   }, [clearSecret]);
@@ -61,11 +69,14 @@ export function MaskedSecretCell({
   const copyToClipboard = async (text: string) => {
     try {
       await navigator.clipboard.writeText(text);
+      if (!mountedRef.current) return;
       setCopied(true);
       if (copiedTimerRef.current !== null) window.clearTimeout(copiedTimerRef.current);
-      copiedTimerRef.current = window.setTimeout(() => setCopied(false), 1800);
+      copiedTimerRef.current = window.setTimeout(() => {
+        if (mountedRef.current) setCopied(false);
+      }, 1800);
     } catch {
-      setError("复制失败");
+      if (mountedRef.current) setError("复制失败");
     }
   };
 
@@ -75,6 +86,7 @@ export function MaskedSecretCell({
     setError(null);
     try {
       const res = await api.accountsSecretReveal(email, field, true);
+      if (!mountedRef.current) return;
       if (copyDirect) {
         await copyToClipboard(res.value);
         clearSecret();
@@ -88,6 +100,13 @@ export function MaskedSecretCell({
 
       if (timerRef.current !== null) window.clearInterval(timerRef.current);
       timerRef.current = window.setInterval(() => {
+        if (!mountedRef.current) {
+          if (timerRef.current !== null) {
+            window.clearInterval(timerRef.current);
+            timerRef.current = null;
+          }
+          return;
+        }
         const leftMs = expireAt - Date.now();
         if (leftMs <= 0) {
           clearSecret();
@@ -99,10 +118,11 @@ export function MaskedSecretCell({
         }
       }, 1000);
     } catch (e: unknown) {
+      if (!mountedRef.current) return;
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   };
 

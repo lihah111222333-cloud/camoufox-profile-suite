@@ -437,7 +437,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
           setEmergencyConfirmedRisk(false);
           return;
         }
-        if (e.code === "vault_lease_conflict" || e.status === 409) {
+        if (e.code === "vault_lease_conflict") {
           const holder = (body?.holder as AccountRemoteLeaseInfo | null) || item.remoteLease || null;
           setLeaseConflictAlert({
             item,

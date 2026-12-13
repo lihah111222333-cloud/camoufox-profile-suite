@@ -49,7 +49,9 @@ export const VAULT_REVEAL_FIELDS = Object.freeze([
     'totp_code',
     'otpauth_uri',
     'refresh_token',
-    'access_token'
+    'access_token',
+    'id_token',
+    'recovery_phone'
 ]);
 
 export const VAULT_SNAPSHOT_KINDS = Object.freeze([
@@ -87,6 +89,8 @@ export const FORBIDDEN_EVENT_SECRET_KEYS = Object.freeze([
     'secret',
     'apiKey',
     'api_key',
+    'leaseToken',
+    'lease_token',
     'kek',
     'dek'
 ]);

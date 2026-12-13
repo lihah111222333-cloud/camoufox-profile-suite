@@ -57,14 +57,19 @@ export function combineShares2of3(shares) {
         throw new Error('At least 2 shares are required');
     }
     const [s1, s2] = shares;
-    const x1 = Number(s1.x);
-    const x2 = Number(s2.x);
-    if (!x1 || !x2 || x1 === x2) {
-        throw new Error('Distinct share indices required');
+    const x1 = Number(s1?.x);
+    const x2 = Number(s2?.x);
+    if (!Number.isInteger(x1) || !Number.isInteger(x2) || x1 < 1 || x1 > 255 || x2 < 1 || x2 > 255 || x1 === x2) {
+        throw new Error('Distinct valid integer share indices (1..255) required');
     }
-    const b1 = Buffer.from(s1.dataHex, 'hex');
-    const b2 = Buffer.from(s2.dataHex, 'hex');
-    if (b1.length !== b2.length) throw new Error('Share lengths do not match');
+    const h1 = String(s1?.dataHex || '');
+    const h2 = String(s2?.dataHex || '');
+    if (!/^[0-9a-f]+$/i.test(h1) || !/^[0-9a-f]+$/i.test(h2) || h1.length % 2 !== 0 || h2.length % 2 !== 0) {
+        throw new Error('Invalid hex payload in share');
+    }
+    const b1 = Buffer.from(h1, 'hex');
+    const b2 = Buffer.from(h2, 'hex');
+    if (b1.length !== b2.length || b1.length === 0) throw new Error('Share lengths do not match');
     const denomInv = GF_INV[x1 ^ x2];
     const l1 = gfMul(x2, denomInv);
     const l2 = gfMul(x1, denomInv);
@@ -82,8 +87,12 @@ export function createKekRingPayload({ existingRing = null, rotate = false } = {
         });
     }
     if (existingRing && rotate) {
-        const nextVersion = Number(existingRing.activeVersion || 1) + 1;
         const keys = { ...(existingRing.keys || {}) };
+        const existingVersions = Object.keys(keys)
+            .map((k) => Number(k))
+            .filter((n) => Number.isInteger(n) && n > 0);
+        const maxVersion = Math.max(Number(existingRing.activeVersion || 1), ...existingVersions, 0);
+        const nextVersion = maxVersion + 1;
         keys[String(nextVersion)] = crypto.randomBytes(32).toString('hex');
         return {
             activeVersion: nextVersion,
@@ -118,7 +127,8 @@ export function encryptColdBackup(ring, passphrase) {
     }
     const salt = crypto.randomBytes(16);
     const iv = crypto.randomBytes(12);
-    const key = crypto.scryptSync(passphrase, salt, 32, { N: 16384, r: 8, p: 1 });
+    const scryptParams = { N: 16384, r: 8, p: 1 };
+    const key = crypto.scryptSync(passphrase, salt, 32, scryptParams);
     const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
     const plaintext = Buffer.from(JSON.stringify(ring), 'utf8');
     const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
@@ -127,6 +137,7 @@ export function encryptColdBackup(ring, passphrase) {
     return {
         format: 'camoufox-vault-kek-backup-v1',
         kdf: 'scrypt',
+        scryptParams,
         saltHex: salt.toString('hex'),
         ivHex: iv.toString('hex'),
         authTagHex: authTag.toString('hex'),
@@ -141,7 +152,14 @@ export function decryptColdBackup(envelope, passphrase) {
     const iv = Buffer.from(envelope.ivHex, 'hex');
     const authTag = Buffer.from(envelope.authTagHex, 'hex');
     const ciphertext = Buffer.from(envelope.ciphertextB64, 'base64');
-    const key = crypto.scryptSync(passphrase, salt, 32, { N: 16384, r: 8, p: 1 });
+    const scryptParams = envelope?.scryptParams && typeof envelope.scryptParams === 'object'
+        ? {
+            N: Number(envelope.scryptParams.N) || 16384,
+            r: Number(envelope.scryptParams.r) || 8,
+            p: Number(envelope.scryptParams.p) || 1,
+        }
+        : { N: 16384, r: 8, p: 1 };
+    const key = crypto.scryptSync(passphrase, salt, 32, scryptParams);
     try {
         const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
         decipher.setAuthTag(authTag);
@@ -179,7 +197,12 @@ function parseCliArgs(argv = process.argv.slice(2)) {
 
 async function resolvePassphrase(opts) {
     if (opts.passphraseFile) {
-        return fs.readFileSync(path.resolve(opts.passphraseFile), 'utf8').trim();
+        const absPass = path.resolve(opts.passphraseFile);
+        const st = fs.statSync(absPass);
+        if ((st.mode & 0o077) !== 0) {
+            throw new Error(`Passphrase file permissions too wide (${(st.mode & 0o777).toString(8)}); chmod 600 ${absPass} first`);
+        }
+        return fs.readFileSync(absPass, 'utf8').trim();
     }
     if (!process.stdin.isTTY) {
         throw new Error('--cold-backup-out requires --passphrase-file <0600-file> in non-interactive mode');

@@ -1039,22 +1039,6 @@ export function exitGroupFromLedger(email) {
     return null;
 }
 
-function hasLiveLeaseOwner(profileId, profilesDir = null, killFn = process.kill) {
-    if (!isSafeProfileId(profileId)) return false;
-    const fs = require('node:fs');
-    for (const dir of leaseCandidateDirs(profileId, profilesDir)) {
-        if (!fs.existsSync(dir)) continue;
-        let entries = [];
-        try { entries = fs.readdirSync(dir); } catch { continue; }
-        for (const f of entries) {
-            if (!/^\d+-/.test(f)) continue;
-            const pid = Number(f.split('-')[0]);
-            if (isPidAlive(pid, killFn)) return true;
-        }
-    }
-    return false;
-}
-
 /**
  * 清掉死进程留下的 profile 租约（租约目录里标记文件名以 PID 开头）。
  * 只在 PID 确实不存在（ESRCH）时删；跨 UID 活进程返回 EPERM 同样视为存活不清理。

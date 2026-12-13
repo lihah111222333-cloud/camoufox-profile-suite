@@ -1165,6 +1165,199 @@ test(
                 assert.equal(fs.existsSync(path.join(migOutProfiles, devIdB, 'traffic')), false);
 
                 // ------------------------------------------------------------------
+                // 9. Review Regressions (Real PostgreSQL + Gateway)
+                // ------------------------------------------------------------------
+                // 9a. GET /api/v1/admin/vault-audit requires tokens:manage (accounts:read alone gets 403)
+                const auditDeniedRes = await fetch(`${gwBase}/api/v1/admin/vault-audit?limit=5`, {
+                    headers: { Authorization: `Bearer ${tokA.token}` }
+                });
+                assert.equal(auditDeniedRes.status, 403, 'vault-audit must reject accounts:read-only machine token');
+                const auditAdminRes = await fetch(`${gwBase}/api/v1/admin/vault-audit?limit=5`, {
+                    headers: { Cookie: adminCookie }
+                });
+                assert.equal(auditAdminRes.status, 200, 'vault-audit must allow admin session');
+
+                // 9b. Cross-account device hijack blocked (409)
+                await assert.rejects(
+                    () => clientA.pushDeviceBundle(devIdB, {
+                        accountIdOrEmail: SYNTH.emailA,
+                        profileSpec: migSpecB,
+                        storageState: goodStateB
+                    }),
+                    (err) => err?.status === 409,
+                    'Cross-account device hijack must fail with 409'
+                );
+
+                // 9c. Post-force-release unleased push blocked (409), and forceOverwrite requires admin/force scope (403)
+                const leaseForRevoke = await clientA.acquireLease({ email: SYNTH.emailB, deviceId: devIdB, ttlSec: 180 });
+                const forceRelRegRes = await fetch(`${gwBase}/api/v1/leases/${encodeURIComponent(SYNTH.emailB)}/force-release`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+                    body: JSON.stringify({ reason: 'review-regression-test' })
+                });
+                assert.equal(forceRelRegRes.status, 200);
+                // Old leaseToken must fail with 409
+                await assert.rejects(
+                    () => clientA.pushDeviceBundle(devIdB, {
+                        accountIdOrEmail: SYNTH.emailB,
+                        profileSpec: migSpecB,
+                        storageState: goodStateB,
+                        leaseToken: leaseForRevoke.leaseToken,
+                        fencingToken: leaseForRevoke.fencingToken
+                    }),
+                    (err) => err?.status === 409
+                );
+                // Unleased push right after force_release must also fail with 409
+                await assert.rejects(
+                    () => clientA.pushDeviceBundle(devIdB, {
+                        accountIdOrEmail: SYNTH.emailB,
+                        profileSpec: migSpecB,
+                        storageState: goodStateB
+                    }),
+                    (err) => err?.status === 409,
+                    'Unleased push after force_release must be blocked without forceOverwrite'
+                );
+                // Non-admin token requesting forceOverwrite must get 403
+                await assert.rejects(
+                    () => clientA.pushDeviceBundle(devIdB, {
+                        accountIdOrEmail: SYNTH.emailB,
+                        profileSpec: migSpecB,
+                        storageState: goodStateB,
+                        forceOverwrite: true
+                    }),
+                    (err) => err?.status === 403,
+                    'forceOverwrite must be denied for tokens without leases:force_release or tokens:manage'
+                );
+
+                // 9d. Idempotent duplicate push returns deduplicated: true without bumping revision
+                const leaseDedup = await clientA.acquireLease({ email: SYNTH.emailB, deviceId: devIdB, ttlSec: 180 });
+                const push1 = await clientA.pushDeviceBundle(devIdB, {
+                    accountIdOrEmail: SYNTH.emailB,
+                    profileSpec: migSpecB,
+                    storageState: goodStateB,
+                    goodStorageState: goodStateB,
+                    leaseToken: leaseDedup.leaseToken,
+                    fencingToken: leaseDedup.fencingToken
+                });
+                const push2 = await clientA.pushDeviceBundle(devIdB, {
+                    accountIdOrEmail: SYNTH.emailB,
+                    profileSpec: migSpecB,
+                    storageState: goodStateB,
+                    goodStorageState: goodStateB,
+                    leaseToken: leaseDedup.leaseToken,
+                    fencingToken: leaseDedup.fencingToken
+                });
+                assert.equal(push2.deduplicated, true, 'Identical consecutive push must deduplicate');
+                assert.equal(push2.revision, push1.revision, 'Deduplicated push must not bump revision');
+                await clientA.releaseLease(SYNTH.emailB, {
+                    leaseToken: leaseDedup.leaseToken,
+                    fencingToken: leaseDedup.fencingToken
+                });
+
+                // 9e. historicalEventOnly does not clobber newer stage/risk/lastEvent
+                await clientA.ingestAccount({
+                    email: SYNTH.emailB,
+                    accountPatch: { stage: 'ready', lastEvent: 'final-ready-check', risk: 'none_flagged' }
+                });
+                await clientA.ingestAccount({
+                    email: SYNTH.emailB,
+                    historicalEventOnly: true,
+                    event: {
+                        clientEventId: 'hist-old-evt-1',
+                        eventType: 'old-signup-event',
+                        stage: 'created',
+                        risk: 'old_risk_flag',
+                        occurredAt: '2025-01-01T00:00:00.000Z',
+                        payload: { note: 'historical replay' }
+                    }
+                });
+                const listAfterHist = await clientA.listAccounts({ forceRefresh: true });
+                const afterHist = (listAfterHist?.items || []).find((it) => it.email === SYNTH.emailB);
+                assert.ok(afterHist, 'Account B should be present in listAccounts');
+                assert.equal(afterHist.stage, 'ready', 'historicalEventOnly must not clobber stage');
+                assert.equal(afterHist.lastEvent, 'final-ready-check', 'historicalEventOnly must not clobber lastEvent');
+                assert.equal(afterHist.risk, 'none_flagged', 'historicalEventOnly must not clobber risk');
+
+                // 9f. recovery_phone + id_token reveal, phone-usage endpoint, and lossless exportFromServer
+                const synthPhoneB = '+14155550142';
+                const synthAccessB = 'ya29.FAKE_ACCESS_TOKEN_BETA_999';
+                const synthIdTokB = 'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJzeW50aC1iZXRhIn0.FAKE_ID_SIG_BETA';
+                await clientA.ingestAccount({
+                    email: SYNTH.emailB,
+                    rotate: true,
+                    accountPatch: {
+                        recoveryPhone: synthPhoneB,
+                        tunnelLostSince: '2026-02-02T03:04:05.000Z'
+                    },
+                    oauthToken: {
+                        provider: 'antigravity',
+                        refreshToken: SYNTH.rtB,
+                        accessToken: synthAccessB,
+                        idToken: synthIdTokB,
+                        scope: 'openid email profile',
+                        tierId: 'pro-tier',
+                        expiresAt: '2026-12-31T00:00:00.000Z'
+                    },
+                    phoneUsage: {
+                        clientEventId: 'phone-usage-beta-1',
+                        phoneE164: synthPhoneB,
+                        kind: 'recovery-phone',
+                        deviceId: devIdB,
+                        carrier: 'synth-carrier',
+                        ok: true,
+                        occurredAt: '2026-02-02T03:00:00.000Z'
+                    }
+                });
+                const revealedPhone = await clientA.revealSecret(SYNTH.emailB, 'recovery_phone');
+                assert.equal(revealedPhone.value, synthPhoneB);
+                const revealedIdTok = await clientA.revealSecret(SYNTH.emailB, 'id_token');
+                assert.equal(revealedIdTok.value, synthIdTokB);
+
+                const fullExportState = path.join(tmpRoot, 'full-export-state');
+                const fullExportProfiles = path.join(tmpRoot, 'full-export-profiles');
+                const fullExp = await exportFromServer({
+                    vaultClient: clientA,
+                    outStateDir: fullExportState,
+                    outProfilesDir: fullExportProfiles,
+                    includeSecrets: true
+                });
+                assert.ok(fullExp.exportedPhoneUsage >= 1, 'exportFromServer must export phone-usage.jsonl');
+                const expQrRows = fs.readFileSync(path.join(fullExportState, 'accounts-qr.jsonl'), 'utf8');
+                assert.ok(expQrRows.includes(synthPhoneB), 'Exported accounts-qr.jsonl must preserve plaintext recoveryPhone');
+                const expTokRows = fs.readFileSync(path.join(fullExportState, 'antigravity-tokens.jsonl'), 'utf8');
+                assert.ok(expTokRows.includes(synthAccessB) && expTokRows.includes(synthIdTokB) && expTokRows.includes('pro-tier'));
+                const expTunnelLost = JSON.parse(fs.readFileSync(path.join(fullExportState, 'tunnel-lost.json'), 'utf8'));
+                assert.equal(expTunnelLost[SYNTH.emailB]?.at, '2026-02-02T03:04:05.000Z');
+                assert.equal(fs.existsSync(path.join(fullExportState, 'phone-usage.jsonl')), true);
+                const expPhoneUsage = fs.readFileSync(path.join(fullExportState, 'phone-usage.jsonl'), 'utf8');
+                assert.ok(expPhoneUsage.includes(synthPhoneB), 'Exported phone-usage.jsonl must contain phone number');
+
+                // 9g. Invalid CIDR rejected (400), IPv6 CIDR accepted (201)
+                const badCidrRes = await fetch(`${gwBase}/api/v1/admin/machine-tokens`, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json', Cookie: adminCookie },
+                    body: JSON.stringify({
+                        name: 'bad-cidr-tok',
+                        machineId: 'bad-cidr-box',
+                        scopes: ['accounts:read'],
+                        allowedCidrs: ['not-a-cidr/99']
+                    })
+                });
+                assert.equal(badCidrRes.status, 400, 'Invalid CIDR must be rejected with 400');
+                const ipv6Tok = await createTokenViaHttp({
+                    name: 'ipv6-cidr-tok',
+                    machineId: 'ipv6-box',
+                    scopes: ['accounts:read'],
+                    allowedCidrs: ['::1/128', '2001:db8::/32']
+                });
+                assert.ok(ipv6Tok.record.allowedCidrs.includes('2001:db8::/32'));
+
+                // 9h. rotateKek updates kekRing.activeVersion in memory after commit
+                const rotRes = await vaultStore.rotateKek({ targetKekVersion: 2, actor: 'e2e-admin' });
+                assert.equal(rotRes.targetKekVersion, 2);
+                assert.equal(kekRing.activeVersion, 2, 'kekRing.activeVersion must advance in memory after rotateKek');
+
+                // ------------------------------------------------------------------
                 // 1. Ciphertext-only at rest in PostgreSQL & encrypted blob files
                 // ------------------------------------------------------------------
                 const vaultTablesToInspect = [
