@@ -166,9 +166,10 @@ export function loadKekRing(filePath, { strictPermissions = true } = {}) {
     }
     if (strictPermissions !== false && process.platform !== 'win32') {
         const mode = stat.mode & 0o777;
-        if ((mode & 0o077) !== 0) {
+        const isRootReadOnlyGroup = stat.uid === 0 && mode === 0o440;
+        if ((mode & 0o077) !== 0 && !isRootReadOnlyGroup) {
             throw new Error(
-                `Insecure KEK file permissions on ${resolved} (mode=${mode.toString(8)}, expected 0600 or 0400)`
+                `Insecure KEK file permissions on ${resolved} (mode=${mode.toString(8)}, expected 0600, 0400, or root-owned 0440)`
             );
         }
     }

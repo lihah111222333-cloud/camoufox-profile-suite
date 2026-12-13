@@ -109,14 +109,16 @@ fi
 # 3. Prepare isolated directories (NEVER inside /opt/camoufox-cloud or /root/build-workspaces)
 id -u "${GW_OS_USER}" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "${GW_OS_USER}"
 mkdir -p "${VAULT_LIB_DIR}" "${PG_DATA_DIR}" "${BLOB_DIR}" "${PG_SOCKET_DIR}" "${VAULT_ETC_DIR}"
+chown root:root "${VAULT_LIB_DIR}"
+chmod 0755 "${VAULT_LIB_DIR}"
 chown postgres:postgres "${PG_DATA_DIR}" "${PG_SOCKET_DIR}"
 chmod 0700 "${PG_DATA_DIR}"
 chmod 0750 "${PG_SOCKET_DIR}"
 usermod -a -G postgres "${GW_OS_USER}" || true
 chown -R "${GW_OS_USER}:${GW_OS_USER}" "${BLOB_DIR}"
 chmod 0700 "${BLOB_DIR}"
-chown root:root "${VAULT_ETC_DIR}"
-chmod 0700 "${VAULT_ETC_DIR}"
+chown root:"${GW_OS_USER}" "${VAULT_ETC_DIR}"
+chmod 0750 "${VAULT_ETC_DIR}"
 
 # 4. Create independent cluster listening ONLY on 127.0.0.1 and private Unix socket
 if ! pg_lsclusters -h | awk '{print $1, $2}' | grep -qx "${PG_MAJOR} ${PG_CLUSTER}"; then

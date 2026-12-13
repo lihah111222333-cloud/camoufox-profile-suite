@@ -478,6 +478,22 @@ export function createAccountVaultStore({
     }
 
     async function runMigrations() {
+        try {
+            const probe = await db.query(
+                `SELECT (
+                    to_regclass('vault.accounts') IS NOT NULL
+                    AND to_regclass('vault.leases') IS NOT NULL
+                    AND to_regclass('vault.audit_logs') IS NOT NULL
+                    AND to_regclass('vault.machine_tokens') IS NOT NULL
+                ) AS ready`
+            );
+            if (probe.rows[0]?.ready === true) {
+                await db.query('SELECT 1 FROM vault.accounts LIMIT 0');
+                return { ok: true, skippedExisting: true };
+            }
+        } catch {
+            // Fall through to full migration on fresh databases
+        }
         const sql = fs.readFileSync(new URL('./migrations/001-account-vault.sql', import.meta.url), 'utf8');
         await db.query(sql);
         return { ok: true };
