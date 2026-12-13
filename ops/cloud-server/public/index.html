@@ -520,7 +520,7 @@
         <div class="header-row">
           <div>
             <h2>子用户与权限控制</h2>
-            <span class="muted" style="font-size:12px;">收回分组/环境权限或禁用账号后，服务端会立即切断对方画面并停止对应浏览器会话。</span>
+            <span class="muted" style="font-size:12px;">收回权限或禁用账号会立即切断会话；点击「封禁账号」后，该账号若再次发起任何请求将自动拉黑其来源 IP。</span>
           </div>
           <button id="btnNewUser" class="primary">+ 创建子用户</button>
         </div>
@@ -536,6 +536,34 @@
               </tr>
             </thead>
             <tbody id="usersBody"></tbody>
+          </table>
+        </div>
+
+        <div class="header-row" style="margin-top:20px;">
+          <div>
+            <h2>IP 黑名单 <span id="ipBlacklistCountPill" class="pill danger" style="margin-left:6px;">0</span></h2>
+            <span class="muted" style="font-size:12px;">被封禁账号再次请求时自动拉黑来源 IP（网关 + 防火墙双重拦截），也可在此手动添加或解除拉黑。</span>
+          </div>
+          <div class="actions">
+            <input id="newBlacklistIp" placeholder="输入 IPv4 / IPv6 地址" style="width:185px;" />
+            <input id="newBlacklistReason" placeholder="封禁原因（选填）" style="width:200px;" />
+            <button type="button" id="btnAddIpBlacklist" class="danger">+ 手动拉黑 IP</button>
+            <button type="button" id="btnRefreshIpBlacklist">刷新</button>
+          </div>
+        </div>
+        <div class="card">
+          <table>
+            <thead>
+              <tr>
+                <th>IP 地址</th>
+                <th>触发来源 / 关联账号</th>
+                <th>封禁原因</th>
+                <th>拦截次数</th>
+                <th>拉黑时间 / 最近命中</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="ipBlacklistBody"></tbody>
           </table>
         </div>
       </section>
@@ -924,6 +952,7 @@
         presets: [],
         profiles: [],
         users: [],
+        ipBlacklist: [],
         audit: [],
         telemetryEvents: [],
         telemetryStats: null,
@@ -1304,11 +1333,21 @@
         }
         document.getElementById('appView').classList.add('hidden');
         document.getElementById('loginView').classList.remove('hidden');
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'camoufox:cloud-auth-logout' }, window.location.origin);
+          }
+        } catch {}
       }
 
       function showApp() {
         document.getElementById('loginView').classList.add('hidden');
         document.getElementById('appView').classList.remove('hidden');
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage({ type: 'camoufox:cloud-auth-ready' }, window.location.origin);
+          }
+        } catch {}
         document.getElementById('meName').textContent = state.me.username;
         document.getElementById('meRole').textContent = state.me.role;
         document.querySelectorAll('.admin-only').forEach((el) => {
@@ -2428,8 +2467,9 @@
         lastProfilesLoadedAt = Date.now();
 
         if (state.isAdmin) {
-          const [u, a, tel, telLogs, telComp, upd, rels] = await Promise.all([
+          const [u, bl, a, tel, telLogs, telComp, upd, rels] = await Promise.all([
             api('/api/admin/users'),
+            api('/api/admin/ip-blacklist').catch(() => ({ items: [] })),
             api('/api/admin/audit?limit=150'),
             api('/api/admin/telemetry/events?limit=150').catch(() => null),
             api('/api/admin/telemetry/logs?limit=150').catch(() => null),
@@ -2438,6 +2478,7 @@
             api('/api/releases/latest').catch(() => null)
           ]);
           state.users = u.users || [];
+          state.ipBlacklist = Array.isArray(bl?.items) ? bl.items : [];
           state.audit = a.logs || [];
           if (tel) {
             state.telemetryEvents = Array.isArray(tel.events) ? tel.events : [];
@@ -2468,6 +2509,7 @@
         if (state.isAdmin) {
           renderProjects();
           renderUsers();
+          renderIpBlacklist();
           renderAudit();
           renderTelemetryCompression();
           renderTelemetry();
@@ -2629,7 +2671,9 @@
                 const plabels = (g.perms || []).map((k) => PERM_LABELS[k] || k).join('、');
                 return `<div style="margin-bottom:4px;"><span class="pill">${esc(pname)}</span> <span class="muted" style="font-size:11px;">${esc(plabels)}</span></div>`;
               }).join('') || '<span class="muted">未授权任何分组</span>');
-          const statusPill = u.disabled ? '<span class="pill danger">已禁用</span>' : '<span class="pill ok">正常</span>';
+          const statusPill = u.banned
+            ? `<span class="pill danger" title="${esc(u.ban_reason || '已封禁（再次请求自动拉黑 IP）')}">已封禁 · 自动拉黑IP</span>`
+            : (u.disabled ? '<span class="pill danger">已禁用</span>' : '<span class="pill ok">正常</span>');
           const isOwner = u.role === 'owner';
           return `<tr>
             <td><strong class="mono">${esc(u.username)}</strong><div class="muted" style="font-size:11px;">${esc(u.display_name || '')}</div></td>
@@ -2639,9 +2683,49 @@
             <td class="actions">
               ${!isOwner ? `<button type="button" class="sm" data-action="open-grants" data-user-id="${esc(u.id)}">配置权限</button>` : ''}
               ${!isOwner ? `<button type="button" class="sm" data-action="reset-user-pw" data-user-id="${esc(u.id)}" data-username="${esc(u.username)}">重置密码</button>` : ''}
-              ${!isOwner ? `<button type="button" class="sm" data-action="toggle-disable-user" data-user-id="${esc(u.id)}" data-disabled="${u.disabled ? 'false' : 'true'}">${u.disabled ? '启用' : '禁用并踢出'}</button>` : ''}
+              ${!isOwner ? `<button type="button" class="${u.banned ? 'sm' : 'danger sm'}" data-action="toggle-ban-user" data-user-id="${esc(u.id)}" data-username="${esc(u.username)}" data-display-name="${esc(u.display_name || '')}" data-banned="${u.banned ? 'false' : 'true'}">${u.banned ? '解除封禁' : '封禁账号'}</button>` : ''}
+              ${!isOwner && !u.banned ? `<button type="button" class="sm" data-action="toggle-disable-user" data-user-id="${esc(u.id)}" data-disabled="${u.disabled ? 'false' : 'true'}">${u.disabled ? '启用' : '暂停禁用'}</button>` : ''}
               ${!isOwner ? `<button type="button" class="danger sm" data-action="kick-user" data-user-id="${esc(u.id)}">强踢下线</button>` : ''}
               ${!isOwner ? `<button type="button" class="danger sm" data-action="delete-user" data-user-id="${esc(u.id)}" data-username="${esc(u.username)}">删除</button>` : ''}
+            </td>
+          </tr>`;
+        }).join('');
+      }
+
+      const BLACKLIST_SOURCE_LABELS = {
+        banned_account_login: '被封禁账号尝试登录',
+        banned_account_token: '被封禁账号携带凭证请求',
+        banned_account_telemetry: '被封禁账号客户端请求',
+        admin_ban_last_ip: '封禁账号同步拉黑',
+        manual_admin: '管理员手动拉黑',
+        auto_banned_user: '被封禁账号请求触发'
+      };
+
+      function renderIpBlacklist() {
+        const tbody = document.getElementById('ipBlacklistBody');
+        const pill = document.getElementById('ipBlacklistCountPill');
+        const list = Array.isArray(state.ipBlacklist) ? state.ipBlacklist : [];
+        if (pill) pill.textContent = String(list.length);
+        if (!tbody) return;
+        if (list.length === 0) {
+          tbody.innerHTML = '<tr><td colspan="6" class="muted">当前暂无被拉黑的 IP 地址</td></tr>';
+          return;
+        }
+        tbody.innerHTML = list.map((item) => {
+          const srcLabel = BLACKLIST_SOURCE_LABELS[item.source] || item.source || '-';
+          const userBadge = item.triggered_username
+            ? `<div style="margin-top:3px;"><span class="pill danger mono">${esc(item.triggered_username)}</span></div>`
+            : '';
+          const createdStr = item.created_at ? String(item.created_at).replace('T', ' ').slice(0, 19) : '-';
+          const hitStr = item.last_hit_at ? String(item.last_hit_at).replace('T', ' ').slice(0, 19) : '-';
+          return `<tr>
+            <td><strong class="mono">${esc(item.ip)}</strong> <span class="pill" style="font-size:10px;">IPv${item.family === 6 ? '6' : '4'}</span></td>
+            <td style="font-size:12px;">${esc(srcLabel)}${userBadge}</td>
+            <td class="muted" style="font-size:12px;max-width:260px;">${esc(item.reason || '-')}</td>
+            <td class="mono">${Number(item.hit_count) || 1}</td>
+            <td class="mono muted" style="font-size:11px;">拉黑: ${esc(createdStr)}<br>命中: ${esc(hitStr)}</td>
+            <td class="actions">
+              <button type="button" class="sm" data-action="unban-ip" data-ip="${esc(item.ip)}">解除拉黑</button>
             </td>
           </tr>`;
         }).join('');
@@ -4050,8 +4134,81 @@
           const r = await api(`/api/admin/users/${encodeURIComponent(id)}`, { method: 'PATCH', body: { disabled } });
           if (disabled) {
             showNotice(`账号已禁用${r.terminatedStreams?.length ? `，已切断 ${r.terminatedStreams.length} 个运行中会话` : ''}。`);
+          } else {
+            showNotice('账号已恢复启用。');
           }
           await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function toggleBanUser(id, banned, username, displayName) {
+        if (!id) return;
+        const label = displayName ? `${username} (${displayName})` : (username || id);
+        if (banned) {
+          const confirmed = await showConfirmModal({
+            title: '封禁子账号（后续请求自动拉黑 IP）',
+            message: `确认封禁子账号 ${label}？封禁后立即踢出其所有登录与浏览器会话；一旦该账号再次尝试登录或携带旧凭证发起请求，系统将自动拉黑其来源 IP。`,
+            confirmText: '确认封禁',
+            danger: true
+          });
+          if (!confirmed) return;
+        }
+        try {
+          const r = await api(`/api/admin/users/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            body: banned
+              ? { banned: true, banReason: '管理员封禁（再次请求自动拉黑 IP）' }
+              : { banned: false, disabled: false }
+          });
+          if (banned) {
+            showNotice(`已封禁账号 ${label}${r.terminatedStreams?.length ? `，并切断 ${r.terminatedStreams.length} 个运行中会话` : ''}。该账号后续请求将自动拉黑 IP。`);
+          } else {
+            showNotice(`已解除 ${label} 的账号封禁（如有已拉黑 IP，可在下方 IP 黑名单按需解除）。`);
+          }
+          await loadAll();
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function loadIpBlacklistOnly() {
+        if (!state.isAdmin) return;
+        const r = await api('/api/admin/ip-blacklist');
+        state.ipBlacklist = Array.isArray(r?.items) ? r.items : [];
+        renderIpBlacklist();
+      }
+
+      async function addManualIpBlacklist() {
+        const ipEl = document.getElementById('newBlacklistIp');
+        const reasonEl = document.getElementById('newBlacklistReason');
+        const ip = (ipEl?.value || '').trim();
+        const reason = (reasonEl?.value || '').trim();
+        if (!ip) {
+          showAlert('请输入要拉黑的 IPv4 或 IPv6 地址');
+          return;
+        }
+        try {
+          await api('/api/admin/ip-blacklist', {
+            method: 'POST',
+            body: { ip, reason: reason || '管理员手动拉黑' }
+          });
+          if (ipEl) ipEl.value = '';
+          if (reasonEl) reasonEl.value = '';
+          showNotice(`已将 IP ${ip} 加入黑名单。`);
+          await Promise.all([loadIpBlacklistOnly(), loadAuditOnly().catch(() => {})]);
+        } catch (e) {
+          showAlert(e.message);
+        }
+      }
+
+      async function unbanIp(ip) {
+        if (!ip) return;
+        try {
+          await api(`/api/admin/ip-blacklist/${encodeURIComponent(ip)}`, { method: 'DELETE' });
+          showNotice(`已解除 IP ${ip} 的黑名单封锁。`);
+          await Promise.all([loadIpBlacklistOnly(), loadAuditOnly().catch(() => {})]);
         } catch (e) {
           showAlert(e.message);
         }
@@ -4145,6 +4302,12 @@
             break;
           case 'toggle-disable-user':
             toggleDisableUser(btn.dataset.userId, btn.dataset.disabled === 'true');
+            break;
+          case 'toggle-ban-user':
+            toggleBanUser(btn.dataset.userId, btn.dataset.banned === 'true', btn.dataset.username, btn.dataset.displayName);
+            break;
+          case 'unban-ip':
+            unbanIp(btn.dataset.ip);
             break;
           case 'kick-user':
             kickUser(btn.dataset.userId);
@@ -4273,6 +4436,8 @@
       document.getElementById('btnNewProxy').onclick = () => openNewProxyModal();
       document.getElementById('btnBatchProxy').onclick = () => openBatchProxyModal();
       document.getElementById('btnNewUser').onclick = () => openNewUserModal();
+      document.getElementById('btnAddIpBlacklist').onclick = () => addManualIpBlacklist();
+      document.getElementById('btnRefreshIpBlacklist').onclick = () => loadIpBlacklistOnly().catch((e) => showAlert(e.message));
       document.getElementById('btnRefreshAudit').onclick = () => loadAuditOnly().catch((e) => showAlert(e.message));
       document.getElementById('btnRefreshTelemetry').onclick = () => refreshActiveTelemetryView().catch((e) => showAlert(e.message));
       document.getElementById('btnSearchTelemetry').onclick = () => loadTelemetry().catch((e) => showAlert(e.message));

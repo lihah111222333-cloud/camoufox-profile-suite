@@ -1291,7 +1291,8 @@ export const api = {
     url: string | null;
     download: string | null;
     notes: string | null;
-    status: "current" | "available" | "unpublished" | "unreachable";
+    status: "current" | "available" | "unpublished" | "unreachable" | "unauthenticated";
+    code?: string | null;
     message: string | null;
   }> =>
     isDesktop

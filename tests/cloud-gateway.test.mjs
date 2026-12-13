@@ -1175,3 +1175,259 @@ test('sub-account with edit_proxy can manage proxies unredacted (GET/POST/batch/
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('banned account subsequent requests (token, login, telemetry, WS) automatically blacklist client IP and invoke firewall hook', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-ban-ip-test-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const credsPath = path.join(tmpDir, 'admin.json');
+    const firewallEvents = [];
+
+    const gateway = createCloudGateway({
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        trustProxy: true,
+        backendRpc: async (method) => {
+            if (method === 'projects') return [{ id: 'proj-1', name: 'VN', profile_count: 0 }];
+            if (method === 'profiles') return [];
+            if (method === 'proxies') return [];
+            if (method === 'presets') return [];
+            return {};
+        },
+        streamManager: {
+            listSessions: () => [],
+            getSession: () => null,
+            hasPendingStarts: () => false,
+            disconnectUserSockets: () => {},
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        onIpBlacklistChange: ({ action, ip, family }) => {
+            firewallEvents.push({ action, ip, family });
+        }
+    });
+
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const port = gateway.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const adminCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+
+    try {
+        const adminIp = '198.51.100.1';
+        const adminLogin = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ username: adminCreds.username, password: adminCreds.password })
+        });
+        assert.equal(adminLogin.status, 200);
+        const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+
+        // Owner cannot be banned
+        const banOwnerRes = await fetch(`${base}/api/admin/users/${gateway.boot.user.id}`, {
+            method: 'PATCH',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ banned: true })
+        });
+        assert.equal(banOwnerRes.status, 400);
+
+        // Create sub-account ("越南") and log in to obtain a valid session cookie
+        const subCreateRes = await fetch(`${base}/api/admin/users`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ display_name: '越南' })
+        });
+        assert.equal(subCreateRes.status, 201);
+        const subCreated = await subCreateRes.json();
+        const subUser = subCreated.user;
+        const subCreds = subCreated.credentials;
+
+        const subLogin1 = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': '203.0.113.10'
+            },
+            body: JSON.stringify({ username: subCreds.username, password: subCreds.password })
+        });
+        assert.equal(subLogin1.status, 200);
+        const subCookie = subLogin1.headers.get('set-cookie').split(';')[0];
+
+        // Admin bans the sub-account
+        const banSubRes = await fetch(`${base}/api/admin/users/${subUser.id}`, {
+            method: 'PATCH',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ banned: true, banReason: '违规操作封禁' })
+        });
+        assert.equal(banSubRes.status, 200);
+        const bannedJson = await banSubRes.json();
+        assert.equal(bannedJson.user.banned, 1);
+        assert.equal(bannedJson.user.disabled, 1);
+
+        // 1) Banned user sends a request with their old saved cookie from IP A -> IP A gets auto-blacklisted!
+        const ipA = '203.0.113.55';
+        const staleReq = await fetch(`${base}/api/auth/me`, {
+            headers: {
+                Cookie: subCookie,
+                'X-Forwarded-For': ipA
+            }
+        });
+        assert.equal(staleReq.status, 403);
+        const staleJson = await staleReq.json();
+        assert.equal(staleJson.code, 'ACCOUNT_BANNED');
+        assert.equal(staleJson.ipBlacklisted, true);
+        assert.ok(firewallEvents.some((e) => e.action === 'ban' && e.ip === ipA));
+
+        // Subsequent request from IP A (even without any cookie, e.g. GET /api/health or GET /) is immediately blocked with 403 IP_BLACKLISTED
+        const healthFromIpA = await fetch(`${base}/api/health`, {
+            headers: { 'X-Forwarded-For': ipA }
+        });
+        assert.equal(healthFromIpA.status, 403);
+        assert.equal((await healthFromIpA.json()).code, 'IP_BLACKLISTED');
+
+        // 2) Banned user tries to log in from a new IP B (even with wrong password!) -> IP B gets auto-blacklisted!
+        const ipB = '198.51.100.77';
+        const reloginRes = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': ipB
+            },
+            body: JSON.stringify({ username: subCreds.username, password: 'WrongPassword999!' })
+        });
+        assert.equal(reloginRes.status, 403);
+        const reloginJson = await reloginRes.json();
+        assert.equal(reloginJson.code, 'ACCOUNT_BANNED');
+        assert.equal(reloginJson.ipBlacklisted, true);
+        assert.ok(firewallEvents.some((e) => e.action === 'ban' && e.ip === ipB));
+
+        const indexFromIpB = await fetch(`${base}/`, {
+            headers: { 'X-Forwarded-For': ipB }
+        });
+        assert.equal(indexFromIpB.status, 403);
+
+        // 3) Banned user's desktop client uploads telemetry logs from IP C -> IP C gets auto-blacklisted!
+        const ipC = '203.0.113.99';
+        const telRes = await fetch(`${base}/api/telemetry/logs`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': ipC
+            },
+            body: JSON.stringify({
+                username: subCreds.username,
+                edition: 'client',
+                logs: [{ source: 'client', content: 'boot check' }]
+            })
+        });
+        assert.equal(telRes.status, 403);
+        assert.ok(firewallEvents.some((e) => e.action === 'ban' && e.ip === ipC));
+
+        // 4) WebSocket upgrade from blacklisted IP A or carrying banned subCookie from IP D -> rejected & IP D blacklisted
+        const ipD = '203.0.113.120';
+        await new Promise((resolve) => {
+            const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/vnc/prof-1`, {
+                headers: {
+                    Origin: base,
+                    Cookie: subCookie,
+                    'X-Forwarded-For': ipD
+                }
+            });
+            ws.on('unexpected-response', (_req, res) => {
+                assert.equal(res.statusCode, 403);
+                ws.terminate();
+                resolve();
+            });
+            ws.on('error', () => resolve());
+        });
+        assert.ok(firewallEvents.some((e) => e.action === 'ban' && e.ip === ipD));
+
+        // 5) Admin inspects blacklist, cannot blacklist own IP, can unban IP A, and can unban sub-account
+        const listRes = await fetch(`${base}/api/admin/ip-blacklist`, {
+            headers: { Cookie: adminCookie, 'X-Forwarded-For': adminIp }
+        });
+        assert.equal(listRes.status, 200);
+        const listJson = await listRes.json();
+        const blockedSet = new Set(listJson.items.map((x) => x.ip));
+        assert.ok(blockedSet.has(ipA));
+        assert.ok(blockedSet.has(ipB));
+        assert.ok(blockedSet.has(ipC));
+        assert.ok(blockedSet.has(ipD));
+
+        const selfBanRes = await fetch(`${base}/api/admin/ip-blacklist`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ ip: adminIp })
+        });
+        assert.equal(selfBanRes.status, 400);
+
+        const unbanIpARes = await fetch(`${base}/api/admin/ip-blacklist/${encodeURIComponent(ipA)}`, {
+            method: 'DELETE',
+            headers: {
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            }
+        });
+        assert.equal(unbanIpARes.status, 200);
+        assert.ok(firewallEvents.some((e) => e.action === 'unban' && e.ip === ipA));
+
+        const healthAfterUnban = await fetch(`${base}/api/health`, {
+            headers: { 'X-Forwarded-For': ipA }
+        });
+        assert.equal(healthAfterUnban.status, 200);
+
+        // Unban sub-account -> can log in again from unbanned IP A
+        const unbanUserRes = await fetch(`${base}/api/admin/users/${subUser.id}`, {
+            method: 'PATCH',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ banned: false })
+        });
+        assert.equal(unbanUserRes.status, 200);
+        const reloginAfterUnban = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': ipA
+            },
+            body: JSON.stringify({ username: subCreds.username, password: subCreds.password })
+        });
+        assert.equal(reloginAfterUnban.status, 200);
+    } finally {
+        await gateway.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

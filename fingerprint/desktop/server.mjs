@@ -12105,6 +12105,30 @@ function notifyLocalProfileSessionEnded(profileId) {
     });
 }
 
+function resolveDesktopUpdaterAuthCookie(serverUrl) {
+    const st = loadState();
+    const cleanTarget = String(serverUrl || normalizeCloudConfig(st?.cloudConfig || {}).serverUrl || '').trim().replace(/\/+$/, '');
+    if (!cleanTarget) return '';
+    if (!IS_CLIENT_EDITION) {
+        const adminSession = getValidAdminGateSession(st);
+        if (adminSession?.cookie && adminSession.serverUrl === cleanTarget) {
+            return adminSession.cookie;
+        }
+    }
+    return getCloudSyncSessionCookie(cleanTarget);
+}
+
+function hasAuthenticatedUpdateSession(state) {
+    const cloudCfg = normalizeCloudConfig(state?.cloudConfig || {});
+    if (IS_CLIENT_EDITION) {
+        return Boolean(getCloudSyncSessionCookie(cloudCfg.serverUrl));
+    }
+    if (isAdminGateEnabled()) {
+        return Boolean(getValidAdminGateSession(state));
+    }
+    return Boolean(getValidAdminGateSession(state) || getCloudSyncSessionCookie(cloudCfg.serverUrl));
+}
+
 let _adminAppUpdater = null;
 function getAdminAppUpdater() {
     if (!_adminAppUpdater) {
@@ -12112,6 +12136,10 @@ function getAdminAppUpdater() {
             edition: EFFECTIVE_EDITION,
             currentVersion: STUDIO_VERSION,
             getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
+            getAuthCredentials: (serverUrl) => ({
+                cookie: resolveDesktopUpdaterAuthCookie(serverUrl)
+            }),
+            requireAuth: true,
             baseDir: __dirname,
             getActiveProfilesCount: () => activeLocalProcesses.size
         });
@@ -16310,7 +16338,6 @@ const ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS = new Set([
     'cloud_local_retry_pending',
     'cloud_local_release_lease',
     'check_update',
-    'install_update',
     'update_progress',
     'telemetry_report',
     'translate_profile_page',
@@ -17140,6 +17167,22 @@ async function handleRpc(method, params = {}, desktopPage = false) {
                     message: 'Cloud backend mode uses server hot-update.'
                 };
             }
+            if (!hasAuthenticatedUpdateSession(state)) {
+                return {
+                    current: STUDIO_VERSION,
+                    latest: null,
+                    url: null,
+                    download: null,
+                    notes: null,
+                    status: 'unauthenticated',
+                    code: 'update_auth_required',
+                    message: IS_CLIENT_EDITION
+                        ? '未认证：请先登录云端账号后再检查与下载更新。'
+                        : '未认证：请先登录管理员账号解锁后再检查与下载更新。',
+                    edition: EFFECTIVE_EDITION,
+                    asset: null
+                };
+            }
             try {
                 const res = await getAdminAppUpdater().checkUpdate({
                     allowAutoKnock: params?.allowAutoKnock !== false
@@ -17173,6 +17216,15 @@ async function handleRpc(method, params = {}, desktopPage = false) {
         case 'install_update': {
             if (CLOUD_MODE) {
                 throw new RpcError(400, '云端后端模式请使用网关热更新接口。', 'cloud_mode_unsupported');
+            }
+            if (!hasAuthenticatedUpdateSession(state)) {
+                throw new RpcError(
+                    401,
+                    IS_CLIENT_EDITION
+                        ? '未认证：请先登录云端账号后再下载安装更新。'
+                        : '未认证：请先登录管理员账号解锁后再下载安装更新。',
+                    'update_auth_required'
+                );
             }
             try {
                 return await getAdminAppUpdater().installUpdate();
@@ -23954,6 +24006,8 @@ export const __serverTestHooks = {
     clearAdminGateSession,
     resetAdminGateRateLimitForTests,
     ADMIN_GATE_SESSION_TTL_MS,
+    getCloudSyncSessionCookie,
+    setCloudSyncSessionCookie,
     loadState,
     saveState,
     flushPendingStateSync,

@@ -167,14 +167,19 @@ test('Admin Gate: locked by default, hides default server URL until user sets it
     assert.equal(status.unlocked, false);
     assert.equal(status.serverUrl, null);
 
-    // Protected RPCs must fail closed with 401 admin_gate_locked
-    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config']) {
+    // Protected RPCs (including install_update!) must fail closed with 401 admin_gate_locked
+    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config', 'install_update']) {
         await assert.rejects(
             () => H.handleRpc(method, {}),
             (err) => err?.status === 401 && err?.code === 'admin_gate_locked',
             `Expected ${method} to be blocked while Admin Gate is locked`
         );
     }
+
+    // check_update while locked returns status=unauthenticated without leaking server release info
+    const lockedCheck = await H.handleRpc('check_update', {});
+    assert.equal(lockedCheck.status, 'unauthenticated');
+    assert.equal(lockedCheck.code, 'update_auth_required');
 });
 
 test('Admin Gate: rejects non-admin member accounts (403 admin_role_required) and stays locked', async () => {
@@ -307,16 +312,19 @@ test('Admin Gate: dual-role login (allowUserMode=true) routes non-admin member t
     assert.equal(res.role, 'member');
     assert.ok(typeof res._setCloudCookie === 'string' && res._setCloudCookie.startsWith('cfx_cloud_token='));
 
-    // Admin Gate MUST remain strictly locked for local Admin RPCs
+    // Admin Gate MUST remain strictly locked for local Admin RPCs (including install_update)
     const status = await H.handleRpc('admin_gate_status', {});
     assert.equal(status.unlocked, false);
-    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config']) {
+    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config', 'install_update']) {
         await assert.rejects(
             () => H.handleRpc(method, {}),
             (err) => err?.status === 401 && err?.code === 'admin_gate_locked',
             `Expected ${method} to remain blocked after non-admin user login`
         );
     }
+    const memberAdminCheck = await H.handleRpc('check_update', {});
+    assert.equal(memberAdminCheck.status, 'unauthenticated');
+    assert.equal(memberAdminCheck.code, 'update_auth_required');
 
     // User-mode Cloud Console read RPCs work while Admin Gate is locked
     const cloudCfg = await H.handleRpc('cloud_get_config', {});

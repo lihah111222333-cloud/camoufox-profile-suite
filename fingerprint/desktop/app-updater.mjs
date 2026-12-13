@@ -142,7 +142,20 @@ function buildTlsRequestOptions(parsedUrl, { tlsFingerprintSha256 = '', method =
     return { opts, transport: isHttps ? https : http };
 }
 
-function fetchCloudJson(urlString, { tlsFingerprintSha256 = '', timeoutMs = 8_000 } = {}) {
+function buildAuthHeaders(auth = {}) {
+    const out = {};
+    const cookie = typeof auth?.cookie === 'string' ? auth.cookie.trim() : '';
+    const bearer = typeof auth?.bearerToken === 'string' ? auth.bearerToken.trim() : '';
+    if (cookie) {
+        out.Cookie = cookie;
+    }
+    if (bearer) {
+        out.Authorization = /^Bearer\s+/i.test(bearer) ? bearer : `Bearer ${bearer}`;
+    }
+    return out;
+}
+
+function fetchCloudJson(urlString, { tlsFingerprintSha256 = '', timeoutMs = 8_000, auth = null } = {}) {
     return new Promise((resolve, reject) => {
         let parsed;
         try {
@@ -155,7 +168,8 @@ function fetchCloudJson(urlString, { tlsFingerprintSha256 = '', timeoutMs = 8_00
         const { opts, transport } = buildTlsRequestOptions(parsed, {
             tlsFingerprintSha256,
             method: 'GET',
-            timeoutMs: effectiveTimeoutMs
+            timeoutMs: effectiveTimeoutMs,
+            headers: buildAuthHeaders(auth)
         });
         let settled = false;
         let hardTimer = null;
@@ -299,6 +313,7 @@ function closeWriteStreamCleanly(out) {
 
 function downloadSingleAttempt(urlString, partPath, {
     tlsFingerprintSha256 = '',
+    auth = null,
     existingSize = 0,
     expectedSize = 0,
     etag = '',
@@ -316,7 +331,10 @@ function downloadSingleAttempt(urlString, partPath, {
             return;
         }
 
-        const headers = { Accept: 'application/octet-stream' };
+        const headers = {
+            Accept: 'application/octet-stream',
+            ...buildAuthHeaders(auth)
+        };
         if (existingSize > 0) {
             headers.Range = `bytes=${existingSize}-`;
             if (etag) {
@@ -426,7 +444,27 @@ function downloadSingleAttempt(urlString, partPath, {
                 });
                 res.on('end', () => {
                     const body = Buffer.concat(chunks).toString('utf8').slice(0, 300);
-                    const err = new Error(`下载更新包失败 (HTTP ${status}): ${body || 'Server Error'}`);
+                    let parsedMsg = '';
+                    let parsedCode = '';
+                    try {
+                        const parsedJson = JSON.parse(body);
+                        if (parsedJson && typeof parsedJson.error === 'string') parsedMsg = parsedJson.error;
+                        if (parsedJson && typeof parsedJson.code === 'string') parsedCode = parsedJson.code;
+                    } catch {}
+                    const err = status === 401
+                        ? Object.assign(
+                            new Error(parsedMsg || '未登录或认证会话已失效，请先登录账号后再下载更新。'),
+                            { status: 401, code: 'update_auth_required' }
+                        )
+                        : status === 403
+                            ? Object.assign(
+                                new Error(parsedMsg || '当前账号无权下载该版本更新包。'),
+                                { status: 403, code: parsedCode || 'update_auth_forbidden' }
+                            )
+                            : Object.assign(
+                                new Error(`下载更新包失败 (HTTP ${status}): ${parsedMsg || body || 'Server Error'}`),
+                                { status }
+                            );
                     if (status >= 500 && status <= 599) {
                         err.code = 'EHTTP_5XX';
                     }
@@ -554,6 +592,7 @@ function downloadSingleAttempt(urlString, partPath, {
 
 async function downloadCloudFileResumable(urlString, partPath, {
     tlsFingerprintSha256 = '',
+    auth = null,
     expectedSize = 0,
     expectedSha256 = '',
     knockToken = '',
@@ -602,6 +641,7 @@ async function downloadCloudFileResumable(urlString, partPath, {
             try {
                 const attemptRes = await downloadSingleAttempt(urlString, partPath, {
                     tlsFingerprintSha256,
+                    auth,
                     existingSize,
                     expectedSize,
                     etag: capturedEtag,
@@ -1295,6 +1335,8 @@ export function createDesktopAppUpdater({
     edition = 'admin',
     currentVersion = '1.1.5',
     getCloudConfig,
+    getAuthCredentials = null,
+    requireAuth = false,
     baseDir,
     getActiveProfilesCount = () => 0,
     parentPid = Number.parseInt(String(process.env.CAMOUFOX_UI_PARENT_PID || ''), 10) || 0,
@@ -1350,6 +1392,19 @@ export function createDesktopAppUpdater({
         return { ...progress };
     }
 
+    function resolveAuthContext(serverUrl = '') {
+        let raw = null;
+        if (typeof getAuthCredentials === 'function') {
+            raw = getAuthCredentials(serverUrl);
+        }
+        const cookie = typeof raw === 'string'
+            ? raw.trim()
+            : (typeof raw?.cookie === 'string' ? raw.cookie.trim() : '');
+        const bearerToken = typeof raw?.bearerToken === 'string' ? raw.bearerToken.trim() : '';
+        const hasAuth = Boolean(cookie || bearerToken);
+        return { cookie, bearerToken, hasAuth };
+    }
+
     async function checkUpdate({ allowAutoKnock = true } = {}) {
         const cfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
         const serverUrl = cfg.serverUrl;
@@ -1367,12 +1422,30 @@ export function createDesktopAppUpdater({
             };
         }
 
+        const auth = resolveAuthContext(serverUrl);
+        if (requireAuth && !auth.hasAuth) {
+            cachedCheck = null;
+            return {
+                current: currentVersion,
+                latest: null,
+                url: null,
+                download: null,
+                notes: null,
+                status: 'unauthenticated',
+                code: 'update_auth_required',
+                message: '未认证：请先登录云端账号后再检查与下载更新。',
+                edition: cleanEdition,
+                asset: null
+            };
+        }
+
         const latestUrl = `${serverUrl}/api/releases/latest?edition=${encodeURIComponent(cleanEdition)}`;
         let resp = null;
         try {
             resp = await fetchCloudJson(latestUrl, {
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                timeoutMs: 6_000
+                timeoutMs: 6_000,
+                auth
             });
         } catch (err) {
             // If stealth-locked and we have a knock token, knock once automatically and retry
@@ -1388,7 +1461,8 @@ export function createDesktopAppUpdater({
                     await new Promise((r) => setTimeout(r, 200));
                     resp = await fetchCloudJson(latestUrl, {
                         tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                        timeoutMs: 6_000
+                        timeoutMs: 6_000,
+                        auth
                     });
                 } catch (retryErr) {
                     return {
@@ -1416,6 +1490,27 @@ export function createDesktopAppUpdater({
                     asset: null
                 };
             }
+        }
+
+        if (resp?.status === 401 || resp?.status === 403) {
+            cachedCheck = null;
+            const errMsg = resp?.json?.error
+                || (resp.status === 401
+                    ? '未登录或认证会话已失效，请先登录云端账号后再检查与下载更新。'
+                    : '当前账号无权获取该版本更新包。');
+            return {
+                current: currentVersion,
+                latest: null,
+                url: null,
+                download: null,
+                notes: null,
+                status: 'unauthenticated',
+                code: resp.status === 401 ? 'update_auth_required' : (resp?.json?.code || 'update_auth_forbidden'),
+                httpStatus: resp.status,
+                message: errMsg,
+                edition: cleanEdition,
+                asset: null
+            };
         }
 
         if (!resp || resp.status !== 200 || !resp.json?.ok) {
@@ -1487,7 +1582,24 @@ export function createDesktopAppUpdater({
         let partPath = '';
         let mountedPoint = '';
         try {
+            const preCfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
+            const preAuth = resolveAuthContext(preCfg.serverUrl);
+            if (requireAuth && !preAuth.hasAuth) {
+                throw Object.assign(
+                    new Error('未认证：请先登录云端账号后再下载安装更新。'),
+                    { status: 401, code: 'update_auth_required' }
+                );
+            }
             const check = await checkUpdate({ allowAutoKnock: true });
+            if (check.status === 'unauthenticated') {
+                throw Object.assign(
+                    new Error(check.message || '未登录或认证已失效，请先登录账号后再更新。'),
+                    {
+                        status: check.httpStatus === 403 ? 403 : 401,
+                        code: check.code || 'update_auth_required'
+                    }
+                );
+            }
             if (check.status !== 'available' || !check.asset || !check.download) {
                 setProgress({ stage: 'idle', message: check.message || '当前已是最新版本' });
                 return { ok: true, upToDate: true, message: check.message || '当前已是最新版本' };
@@ -1495,6 +1607,13 @@ export function createDesktopAppUpdater({
 
             const asset = check.asset;
             const cfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
+            const auth = resolveAuthContext(cfg.serverUrl);
+            if (requireAuth && !auth.hasAuth) {
+                throw Object.assign(
+                    new Error('未认证：请先登录云端账号后再下载安装更新。'),
+                    { status: 401, code: 'update_auth_required' }
+                );
+            }
             const safeBaseName = path.basename(asset.filename || 'camoufox-update.bin').replace(/[^A-Za-z0-9._-]/g, '_');
             const sha12 = String(asset.sha256 || '').trim().toLowerCase().slice(0, 12)
                 || crypto.createHash('sha256').update(`${check.latest || ''}:${safeBaseName}:${asset.size || 0}`).digest('hex').slice(0, 12);
@@ -1526,6 +1645,7 @@ export function createDesktopAppUpdater({
 
             const dl = await downloadCloudFileResumable(check.download, partPath, {
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                auth,
                 expectedSize: Number(asset.size) > 0 ? Number(asset.size) : 0,
                 expectedSha256: asset.sha256 || '',
                 knockToken: cfg.knockToken || '',

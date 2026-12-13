@@ -183,6 +183,13 @@ export function AdminGateLogin({
             ? `已是最新版本 v${res.current}`
             : `Up to date (v${res.current})`
         );
+      } else if (res.status === "unauthenticated") {
+        setUpdateMsg(
+          res.message ||
+            (isZh
+              ? "安全策略已启用：未登录认证账号不允许检测与下载更新，请先登录。"
+              : "Authentication required: please sign in first before checking or downloading updates.")
+        );
       } else {
         setUpdateMsg(res.message || (isZh ? "暂时无法检测更新，请先敲门放行。" : "Unable to check updates."));
       }

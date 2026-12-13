@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 
@@ -24,6 +25,8 @@ export const DEFAULT_TARGET_PORT = 8443;
 export const DEFAULT_NFT_TABLE = 'inet tp5_guard';
 export const DEFAULT_NFT_SET4 = 'knock_allow4';
 export const DEFAULT_NFT_SET6 = 'knock_allow6';
+export const DEFAULT_NFT_BLOCK_SET4 = 'ip_block4';
+export const DEFAULT_NFT_BLOCK_SET6 = 'ip_block6';
 export const MAX_PACKET_BYTES = 256;
 export const MAX_NONCE_CACHE = 10_000;
 export const MAX_TRACKED_IPS = 5_000;
@@ -71,7 +74,13 @@ export function normalizeAndValidateIp(rawIp) {
     return { ip: candidate, family };
 }
 
-export function validateNftIdentifiers({ nftTable, nftSet4, nftSet6 }) {
+export function validateNftIdentifiers({
+    nftTable,
+    nftSet4,
+    nftSet6,
+    nftBlockSet4 = DEFAULT_NFT_BLOCK_SET4,
+    nftBlockSet6 = DEFAULT_NFT_BLOCK_SET6
+}) {
     const tableMatch = typeof nftTable === 'string' ? NFT_TABLE_RE.exec(nftTable.trim()) : null;
     if (!tableMatch) {
         throw new Error(`Invalid nftTable identifier: ${String(nftTable)}`);
@@ -82,12 +91,20 @@ export function validateNftIdentifiers({ nftTable, nftSet4, nftSet6 }) {
     if (typeof nftSet6 !== 'string' || !NFT_SET_RE.test(nftSet6)) {
         throw new Error(`Invalid nftSet6 identifier: ${String(nftSet6)}`);
     }
+    if (typeof nftBlockSet4 !== 'string' || !NFT_SET_RE.test(nftBlockSet4)) {
+        throw new Error(`Invalid nftBlockSet4 identifier: ${String(nftBlockSet4)}`);
+    }
+    if (typeof nftBlockSet6 !== 'string' || !NFT_SET_RE.test(nftBlockSet6)) {
+        throw new Error(`Invalid nftBlockSet6 identifier: ${String(nftBlockSet6)}`);
+    }
     return {
         nftFamily: tableMatch[1],
         nftTableName: tableMatch[2],
         nftTable: `${tableMatch[1]} ${tableMatch[2]}`,
         nftSet4,
-        nftSet6
+        nftSet6,
+        nftBlockSet4,
+        nftBlockSet6
     };
 }
 
@@ -217,7 +234,9 @@ export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CON
             targetPort: clampInt(process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
             nftTable: DEFAULT_NFT_TABLE,
             nftSet4: DEFAULT_NFT_SET4,
-            nftSet6: DEFAULT_NFT_SET6
+            nftSet6: DEFAULT_NFT_SET6,
+            nftBlockSet4: DEFAULT_NFT_BLOCK_SET4,
+            nftBlockSet6: DEFAULT_NFT_BLOCK_SET6
         };
     }
 
@@ -235,7 +254,9 @@ export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CON
         targetPort: clampInt(overrides.targetPort ?? existing.targetPort ?? process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
         nftTable: String(overrides.nftTable ?? existing.nftTable ?? DEFAULT_NFT_TABLE),
         nftSet4: String(overrides.nftSet4 ?? existing.nftSet4 ?? DEFAULT_NFT_SET4),
-        nftSet6: String(overrides.nftSet6 ?? existing.nftSet6 ?? DEFAULT_NFT_SET6)
+        nftSet6: String(overrides.nftSet6 ?? existing.nftSet6 ?? DEFAULT_NFT_SET6),
+        nftBlockSet4: String(overrides.nftBlockSet4 ?? existing.nftBlockSet4 ?? DEFAULT_NFT_BLOCK_SET4),
+        nftBlockSet6: String(overrides.nftBlockSet6 ?? existing.nftBlockSet6 ?? DEFAULT_NFT_BLOCK_SET6)
     };
 
     if (!merged.secret || merged.secret.length < 32) {
@@ -255,6 +276,97 @@ export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CON
     }
 
     return { config: merged, configPath: resolvedPath, created };
+}
+
+export function rotateKnockConfig(configPath = process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH, { minPort = 30000, maxPort = 60000 } = {}) {
+    const { config: current, configPath: resolvedPath } = loadOrCreateKnockConfig(configPath);
+    const oldPortSet = new Set(current.ports || []);
+    let nextPorts = generateRandomPorts(3, minPort, maxPort);
+    let guard = 0;
+    while (nextPorts.some((p) => oldPortSet.has(p)) && guard < 20) {
+        nextPorts = generateRandomPorts(3, minPort, maxPort);
+        guard += 1;
+    }
+    const nextConfig = {
+        ...current,
+        ports: nextPorts,
+        secret: crypto.randomBytes(32).toString('hex')
+    };
+    const dir = path.dirname(resolvedPath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${resolvedPath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmpPath, `${JSON.stringify(nextConfig, null, 2)}\n`, { mode: 0o600 });
+    fs.chmodSync(tmpPath, 0o600);
+    fs.renameSync(tmpPath, resolvedPath);
+    fs.chmodSync(resolvedPath, 0o600);
+    return {
+        previousPorts: current.ports,
+        config: nextConfig,
+        configPath: resolvedPath
+    };
+}
+
+export async function applyNftIpBlock({
+    ip: rawIp,
+    action = 'ban',
+    config,
+    execFileFn = execFileAsync
+}) {
+    const parsed = normalizeAndValidateIp(rawIp);
+    if (!parsed) {
+        throw new Error(`Invalid IP address: ${String(rawIp)}`);
+    }
+    const lowerIp = parsed.ip.toLowerCase();
+    if (lowerIp === '127.0.0.1' || lowerIp === '::1' || lowerIp.startsWith('127.')) {
+        throw new Error(`Refusing to block loopback IP: ${parsed.ip}`);
+    }
+    const nftIds = validateNftIdentifiers(config || {
+        nftTable: DEFAULT_NFT_TABLE,
+        nftSet4: DEFAULT_NFT_SET4,
+        nftSet6: DEFAULT_NFT_SET6,
+        nftBlockSet4: DEFAULT_NFT_BLOCK_SET4,
+        nftBlockSet6: DEFAULT_NFT_BLOCK_SET6
+    });
+    const allowSet = parsed.family === 4 ? nftIds.nftSet4 : nftIds.nftSet6;
+    const blockSet = parsed.family === 4 ? nftIds.nftBlockSet4 : nftIds.nftBlockSet6;
+
+    if (action === 'unban') {
+        let removedFromBlock = false;
+        try {
+            await execFileFn('nft', [
+                'delete', 'element', nftIds.nftFamily, nftIds.nftTableName, blockSet, `{ ${parsed.ip} }`
+            ]);
+            removedFromBlock = true;
+        } catch {
+            // Element or set may not exist
+        }
+        return { ip: parsed.ip, family: parsed.family, removedFromBlock };
+    }
+
+    let evictedFromAllow = false;
+    try {
+        await execFileFn('nft', [
+            'delete', 'element', nftIds.nftFamily, nftIds.nftTableName, allowSet, `{ ${parsed.ip} }`
+        ]);
+        evictedFromAllow = true;
+    } catch {
+        // Not currently in knock_allow
+    }
+
+    let addedToBlock = false;
+    try {
+        await execFileFn('nft', [
+            'add', 'element', nftIds.nftFamily, nftIds.nftTableName, blockSet, `{ ${parsed.ip} }`
+        ]);
+        addedToBlock = true;
+    } catch (err) {
+        const detail = `${err?.stderr || ''} ${err?.message || ''}`;
+        if (/file exists/i.test(detail)) {
+            addedToBlock = true;
+        }
+    }
+
+    return { ip: parsed.ip, family: parsed.family, evictedFromAllow, addedToBlock };
 }
 
 export function encodeKnockToken({ host, ports, secret, url }) {
@@ -296,7 +408,9 @@ export function createKnockServer(options = {}) {
             targetPort: clampInt(options.targetPort ?? process.env.CLOUD_PORT, DEFAULT_TARGET_PORT, 1, 65535),
             nftTable: String(options.nftTable ?? DEFAULT_NFT_TABLE),
             nftSet4: String(options.nftSet4 ?? DEFAULT_NFT_SET4),
-            nftSet6: String(options.nftSet6 ?? DEFAULT_NFT_SET6)
+            nftSet6: String(options.nftSet6 ?? DEFAULT_NFT_SET6),
+            nftBlockSet4: String(options.nftBlockSet4 ?? DEFAULT_NFT_BLOCK_SET4),
+            nftBlockSet6: String(options.nftBlockSet6 ?? DEFAULT_NFT_BLOCK_SET6)
         };
     } else {
         const loaded = loadOrCreateKnockConfig(options.configPath || process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH, {
@@ -308,7 +422,9 @@ export function createKnockServer(options = {}) {
             targetPort: options.targetPort,
             nftTable: options.nftTable,
             nftSet4: options.nftSet4,
-            nftSet6: options.nftSet6
+            nftSet6: options.nftSet6,
+            nftBlockSet4: options.nftBlockSet4,
+            nftBlockSet6: options.nftBlockSet6
         });
         baseConfig = loaded.config;
         resolvedConfigPath = loaded.configPath;
@@ -338,7 +454,54 @@ export function createKnockServer(options = {}) {
     const onAllowIp = typeof options.onAllowIp === 'function' ? options.onAllowIp : null;
     const onRevokeIp = typeof options.onRevokeIp === 'function' ? options.onRevokeIp : null;
     const onEvent = typeof options.onEvent === 'function' ? options.onEvent : null;
+    const externalIsIpBlocked = typeof options.isIpBlocked === 'function' ? options.isIpBlocked : null;
     const logger = options.logger ?? null;
+
+    const blockedIps = new Set();
+    if (Array.isArray(options.blockedIps)) {
+        for (const raw of options.blockedIps) {
+            const p = normalizeAndValidateIp(raw);
+            if (p) blockedIps.add(p.ip);
+        }
+    }
+
+    function isIpBlocked(rawIp) {
+        const parsed = normalizeAndValidateIp(rawIp);
+        if (!parsed) return false;
+        if (blockedIps.has(parsed.ip)) return true;
+        if (externalIsIpBlocked) {
+            try {
+                return Boolean(externalIsIpBlocked(parsed.ip));
+            } catch {
+                return false;
+            }
+        }
+        return false;
+    }
+
+    async function blockIp(rawIp, { applyNft = false } = {}) {
+        const parsed = normalizeAndValidateIp(rawIp);
+        if (!parsed) throw new Error(`Invalid IP address for blockIp: ${String(rawIp)}`);
+        blockedIps.add(parsed.ip);
+        ipStates.delete(parsed.ip);
+        allowedIps.delete(parsed.ip);
+        if (applyNft) {
+            await applyNftIpBlock({ ip: parsed.ip, action: 'ban', config: baseConfig, execFileFn });
+        }
+        emitEvent('block', { ip: parsed.ip, family: parsed.family === 4 ? 'ipv4' : 'ipv6' });
+        return { ip: parsed.ip, blocked: true };
+    }
+
+    async function unblockIp(rawIp, { applyNft = false } = {}) {
+        const parsed = normalizeAndValidateIp(rawIp);
+        if (!parsed) throw new Error(`Invalid IP address for unblockIp: ${String(rawIp)}`);
+        blockedIps.delete(parsed.ip);
+        if (applyNft) {
+            await applyNftIpBlock({ ip: parsed.ip, action: 'unban', config: baseConfig, execFileFn });
+        }
+        emitEvent('unblock', { ip: parsed.ip, family: parsed.family === 4 ? 'ipv4' : 'ipv6' });
+        return { ip: parsed.ip, blocked: false };
+    }
 
     // Per-IP in-progress knock state: Map<ip, { step, startedAt, lastAt }>
     const ipStates = new Map();
@@ -596,6 +759,13 @@ export function createKnockServer(options = {}) {
         const parsedIp = normalizeAndValidateIp(rinfo?.address);
         if (!parsedIp) return;
         const ip = parsedIp.ip;
+
+        if (isIpBlocked(ip)) {
+            ipStates.delete(ip);
+            emitEvent('reject', { ip, reason: 'blacklisted', socketIndex, transport });
+            logReject(ip, socketIndex, 'blacklisted', transport);
+            return;
+        }
 
         if (!checkRateLimit(ip, now)) {
             ipStates.delete(ip);
@@ -972,6 +1142,9 @@ export function createKnockServer(options = {}) {
         close: stop,
         allowIp,
         revokeIp,
+        blockIp,
+        unblockIp,
+        isIpBlocked,
         listAllowedIps,
         sweepExpired,
         get ports() {
@@ -1008,9 +1181,13 @@ export function createKnockServer(options = {}) {
 function parseDaemonArgs(argv) {
     const opts = {
         configPath: process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH,
+        dbPath: process.env.CLOUD_DB_PATH || path.join(__dirname, 'data', 'cloud-gateway.sqlite'),
         bindHost: process.env.KNOCK_BIND_HOST || '0.0.0.0',
         printToken: false,
         initOnly: false,
+        rotate: false,
+        banIp: '',
+        unbanIp: '',
         host: process.env.KNOCK_PUBLIC_HOST || '',
         url: ''
     };
@@ -1020,6 +1197,10 @@ function parseDaemonArgs(argv) {
             opts.configPath = argv[++i];
         } else if (arg.startsWith('--config=')) {
             opts.configPath = arg.slice('--config='.length);
+        } else if (arg === '--db' && argv[i + 1]) {
+            opts.dbPath = argv[++i];
+        } else if (arg.startsWith('--db=')) {
+            opts.dbPath = arg.slice('--db='.length);
         } else if (arg === '--bind' && argv[i + 1]) {
             opts.bindHost = argv[++i];
         } else if (arg.startsWith('--bind=')) {
@@ -1028,6 +1209,16 @@ function parseDaemonArgs(argv) {
             opts.printToken = true;
         } else if (arg === '--init-only') {
             opts.initOnly = true;
+        } else if (arg === '--rotate') {
+            opts.rotate = true;
+        } else if (arg === '--ban-ip' && argv[i + 1]) {
+            opts.banIp = argv[++i];
+        } else if (arg.startsWith('--ban-ip=')) {
+            opts.banIp = arg.slice('--ban-ip='.length);
+        } else if (arg === '--unban-ip' && argv[i + 1]) {
+            opts.unbanIp = argv[++i];
+        } else if (arg.startsWith('--unban-ip=')) {
+            opts.unbanIp = arg.slice('--unban-ip='.length);
         } else if (arg === '--host' && argv[i + 1]) {
             opts.host = argv[++i];
         } else if (arg.startsWith('--host=')) {
@@ -1043,7 +1234,39 @@ function parseDaemonArgs(argv) {
 
 async function runMain() {
     const opts = parseDaemonArgs(process.argv.slice(2));
+
+    if (opts.rotate) {
+        const rotated = rotateKnockConfig(opts.configPath);
+        console.log(
+            `[knockd] Rotated knock config at ${rotated.configPath} ` +
+            `(previousPorts=[${rotated.previousPorts.join(', ')}] -> newPorts=[${rotated.config.ports.join(', ')}])`
+        );
+        if (opts.host) {
+            const url = opts.url || `https://${opts.host}:${rotated.config.targetPort}`;
+            const token = encodeKnockToken({
+                host: opts.host,
+                ports: rotated.config.ports,
+                secret: rotated.config.secret,
+                url
+            });
+            console.log(token);
+        }
+        return;
+    }
+
     const { config, configPath, created } = loadOrCreateKnockConfig(opts.configPath);
+
+    if (opts.banIp) {
+        const res = await applyNftIpBlock({ ip: opts.banIp, action: 'ban', config });
+        console.log(JSON.stringify({ ok: true, action: 'ban', ...res }));
+        return;
+    }
+
+    if (opts.unbanIp) {
+        const res = await applyNftIpBlock({ ip: opts.unbanIp, action: 'unban', config });
+        console.log(JSON.stringify({ ok: true, action: 'unban', ...res }));
+        return;
+    }
 
     if (opts.printToken) {
         if (!opts.host) {
@@ -1069,10 +1292,51 @@ async function runMain() {
         return;
     }
 
+    // Optional read-only SQLite blacklist integration so knockd rejects blacklisted IPs & restores nft block sets on boot
+    let roDb = null;
+    let checkStmt = null;
+    const openReadOnlyBlacklistDb = () => {
+        if (roDb || !opts.dbPath || !fs.existsSync(opts.dbPath)) return null;
+        try {
+            roDb = new DatabaseSync(opts.dbPath, { readOnly: true });
+            checkStmt = roDb.prepare(`
+                SELECT 1 FROM ip_blacklist
+                WHERE ip = ? AND (expires_at IS NULL OR expires_at > ?)
+                LIMIT 1
+            `);
+            const activeRows = roDb.prepare(`
+                SELECT ip FROM ip_blacklist
+                WHERE expires_at IS NULL OR expires_at > ?
+            `).all(new Date().toISOString());
+            for (const row of activeRows) {
+                if (row?.ip) {
+                    applyNftIpBlock({ ip: row.ip, action: 'ban', config }).catch(() => {});
+                }
+            }
+            if (activeRows.length > 0) {
+                console.log(`[knockd] Restored ${activeRows.length} blacklisted IP(s) into nftables block set`);
+            }
+        } catch {
+            roDb = null;
+            checkStmt = null;
+        }
+        return checkStmt;
+    };
+    openReadOnlyBlacklistDb();
+
     const server = createKnockServer({
         configPath,
         bindHost: opts.bindHost,
-        logger: console
+        logger: console,
+        isIpBlocked: (candidateIp) => {
+            const stmt = checkStmt || openReadOnlyBlacklistDb();
+            if (!stmt) return false;
+            try {
+                return Boolean(stmt.get(candidateIp, new Date().toISOString()));
+            } catch {
+                return false;
+            }
+        }
     });
 
     await server.start();
@@ -1085,6 +1349,7 @@ async function runMain() {
         try {
             await server.stop();
         } finally {
+            try { roDb?.close(); } catch {}
             process.exit(0);
         }
     };

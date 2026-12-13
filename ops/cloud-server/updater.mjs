@@ -1366,32 +1366,42 @@ export function createCloudUpdater(options = {}) {
         }
     }
 
-    function findAssetSha256InManifest(filename, size) {
+    function findAssetMetadataInManifest(filename, size) {
         const manifest = getLatestClientRelease();
-        if (!manifest || typeof manifest !== 'object') return '';
+        if (!manifest || typeof manifest !== 'object') return { sha256: '', edition: '' };
         const candidates = [];
-        if (manifest.platforms && typeof manifest.platforms === 'object') {
-            candidates.push(...Object.values(manifest.platforms));
-        }
         if (manifest.editions && typeof manifest.editions === 'object') {
-            for (const ed of Object.values(manifest.editions)) {
+            for (const [edKey, ed] of Object.entries(manifest.editions)) {
                 if (ed && ed.platforms && typeof ed.platforms === 'object') {
-                    candidates.push(...Object.values(ed.platforms));
+                    for (const item of Object.values(ed.platforms)) {
+                        if (item && typeof item === 'object') {
+                            candidates.push({ item, fallbackEdition: normalizeEdition(ed.edition || edKey) });
+                        }
+                    }
                 }
             }
         }
-        for (const item of candidates) {
-            if (
-                item
-                && item.filename === filename
-                && typeof item.sha256 === 'string'
-                && /^[a-f0-9]{64}$/i.test(item.sha256.trim())
-                && (!Number.isFinite(Number(item.size)) || Number(item.size) === size)
-            ) {
-                return item.sha256.trim().toLowerCase();
+        if (manifest.platforms && typeof manifest.platforms === 'object') {
+            const topEdition = normalizeEdition(manifest.edition || '');
+            for (const item of Object.values(manifest.platforms)) {
+                if (item && typeof item === 'object') {
+                    candidates.push({ item, fallbackEdition: topEdition });
+                }
             }
         }
-        return '';
+        for (const { item, fallbackEdition } of candidates) {
+            if (
+                item.filename === filename
+                && (!Number.isFinite(Number(item.size)) || Number(item.size) === size)
+            ) {
+                const sha256 = typeof item.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(item.sha256.trim())
+                    ? item.sha256.trim().toLowerCase()
+                    : '';
+                const edition = normalizeEdition(item.edition || fallbackEdition, filename);
+                return { sha256, edition };
+            }
+        }
+        return { sha256: '', edition: normalizeEdition('', filename) };
     }
 
     function resolveReleaseAsset(filename) {
@@ -1406,12 +1416,13 @@ export function createCloudUpdater(options = {}) {
         try {
             const st = fs.lstatSync(resolved);
             if (!st.isFile() || st.isSymbolicLink()) return null;
-            const manifestSha = findAssetSha256InManifest(raw, st.size);
-            const etag = manifestSha
-                ? `"${manifestSha}"`
+            const meta = findAssetMetadataInManifest(raw, st.size);
+            const etag = meta.sha256
+                ? `"${meta.sha256}"`
                 : `"${st.size}-${Math.trunc(st.mtimeMs)}"`;
             return {
                 filename: raw,
+                edition: meta.edition || null,
                 filePath: resolved,
                 size: st.size,
                 mtime: st.mtime,

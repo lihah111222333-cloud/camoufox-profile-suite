@@ -1,3 +1,4 @@
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -13,7 +14,8 @@ import {
     ROLE_TEMPLATES,
     createCloudDb,
     generateAdminUsername,
-    generateStrongPassword
+    generateStrongPassword,
+    normalizeClientIp
 } from './auth-db.mjs';
 import { createCloudStreamManager } from './stream-manager.mjs';
 import {
@@ -103,11 +105,16 @@ const MIME_TYPES = {
 };
 
 function getClientIp(req, trustProxy = TRUST_PROXY) {
+    let raw = '';
     if (trustProxy) {
         const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-        if (xff) return xff;
+        if (xff) raw = xff;
     }
-    return req.socket?.remoteAddress || 'unknown';
+    if (!raw) {
+        raw = req.socket?.remoteAddress || 'unknown';
+    }
+    const parsed = normalizeClientIp(raw);
+    return parsed ? parsed.ip : raw;
 }
 
 function normalizeOrigin(rawOrigin) {
@@ -901,11 +908,94 @@ export function createCloudGateway({
     bandwidthHighWatermark = DEFAULT_BANDWIDTH_HIGH_WATERMARK,
     bandwidthCriticalWatermark = DEFAULT_BANDWIDTH_CRITICAL_WATERMARK,
     enableHostNicMeter = true,
-    accountVaultStore = null
+    accountVaultStore = null,
+    onIpBlacklistChange = null,
+    knockConfigPath = process.env.CLOUD_KNOCK_CONFIG || ''
 } = {}) {
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
     const boot = cloudDb.bootstrapAdmin({ credentialsFile });
+
+    function notifyFirewallIpBlock(action, targetIp, entry = null) {
+        const parsed = normalizeClientIp(targetIp);
+        if (!parsed || parsed.isLoopback) return;
+        if (typeof onIpBlacklistChange === 'function') {
+            try {
+                Promise.resolve(onIpBlacklistChange({
+                    action,
+                    ip: parsed.ip,
+                    family: parsed.family,
+                    entry
+                })).catch(() => {});
+            } catch {}
+            return;
+        }
+        if (process.env.CLOUD_USE_SUDO_KNOCK_BAN === '1') {
+            const flag = action === 'unban' ? '--unban-ip' : '--ban-ip';
+            const args = [
+                '-n',
+                process.execPath,
+                path.join(__dirname, 'knockd.mjs'),
+                ...(knockConfigPath ? ['--config', knockConfigPath] : []),
+                flag,
+                parsed.ip
+            ];
+            try {
+                execFile('sudo', args, { timeout: 5000 }, () => {});
+            } catch {}
+        }
+    }
+
+    function blacklistIpForBannedUser(clientIp, bannedUser, source, reason) {
+        if (!bannedUser) return null;
+        const bl = cloudDb.blacklistIp(clientIp, {
+            reason: reason || `被封禁账号 (${bannedUser.username}) 再次发起请求`,
+            source,
+            triggeredUserId: bannedUser.id,
+            triggeredUsername: bannedUser.username
+        });
+        if (bl) {
+            notifyFirewallIpBlock('ban', bl.ip, bl);
+        }
+        return bl;
+    }
+
+    function checkRequestFromBannedSessionToken(req, clientIp) {
+        const rawToken = extractSessionToken(req);
+        if (!rawToken) return null;
+        const owner = cloudDb.inspectSessionTokenOwner(rawToken);
+        if (!owner?.user?.banned) return null;
+        const bl = blacklistIpForBannedUser(
+            clientIp,
+            owner.user,
+            'banned_account_token',
+            `被封禁账号 (${owner.user.username}) 携带会话凭证再次请求`
+        );
+        cloudDb.appendAudit({
+            userId: owner.user.id,
+            username: owner.user.username,
+            ip: clientIp,
+            action: 'security.banned_user_request',
+            target: owner.sessionId || owner.user.id,
+            detail: { path: String(req.url || '').slice(0, 160), ipBlacklisted: Boolean(bl) }
+        });
+        return { user: owner.user, blacklisted: bl };
+    }
+
+    function findBannedTelemetryUser(topUsername, items = []) {
+        const checked = new Set();
+        const candidates = [topUsername, ...items.map((it) => it?.username)];
+        for (const raw of candidates) {
+            const u = typeof raw === 'string' ? raw.trim() : '';
+            if (!u || u.length > 64) continue;
+            const key = u.toLowerCase();
+            if (checked.has(key)) continue;
+            checked.add(key);
+            const found = cloudDb.getUserWithHashByUsername(u);
+            if (found?.banned) return found;
+        }
+        return null;
+    }
     const telemetryDuplex = createZstdDuplexManager({
         role: 'server',
         persistDir: path.join(effectiveDataDir, 'telemetry-dicts'),
@@ -1460,7 +1550,7 @@ export function createCloudGateway({
 
     async function enforceRevocationForUser(userId, actor, reason) {
         const target = cloudDb.getUserById(userId);
-        if (!target || target.disabled) {
+        if (!target || target.disabled || target.banned) {
             for (const [pid, lease] of localLeases.entries()) {
                 if (lease.userId === userId) localLeases.delete(pid);
             }
@@ -1564,11 +1654,324 @@ export function createCloudGateway({
             return;
         }
 
-        // ---- Desktop Client Release Check & Download (accessible post-knock for pre-login auto-update & authenticated users) ----
+        // ---- Internal Client Telemetry Dictionary Sync & Bidirectional Zstd Ingest (post-knock + TLS pin) ----
+        if (pathname === '/api/telemetry/dict' && req.method === 'POST') {
+            const wireBuf = await readRawBody(req, 256 * 1024);
+            const rawEnc = String(req.headers['content-encoding'] || 'identity').trim().toLowerCase() || 'identity';
+            let dictBuf = wireBuf;
+            if (rawEnc === 'zstd') {
+                try {
+                    dictBuf = zlib.zstdDecompressSync(wireBuf, { maxOutputLength: AUTO_DICT_MAX_BYTES });
+                } catch (err) {
+                    const status = err?.code === 'ERR_BUFFER_TOO_LARGE' ? 413 : 400;
+                    sendJson(res, status, { ok: false, error: '无效的 Zstd 字典压缩体' });
+                    return;
+                }
+            } else if (rawEnc !== 'identity') {
+                sendJson(res, 415, { ok: false, error: `不支持的字典编码: ${rawEnc}` });
+                return;
+            }
+            if (!dictBuf || dictBuf.length === 0 || dictBuf.length > AUTO_DICT_MAX_BYTES) {
+                sendJson(res, 400, { ok: false, error: `字典大小必须在 1..${AUTO_DICT_MAX_BYTES} 字节之间` });
+                return;
+            }
+            const expectedSha = String(req.headers['x-zstd-dict-sha256'] || '').trim().toLowerCase();
+            if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
+                sendJson(res, 400, { ok: false, error: '缺少有效的 X-Zstd-Dict-Sha256 请求头' });
+                return;
+            }
+            const gen = Number(req.headers['x-zstd-dict-gen'] || 1) || 1;
+            const trainer = String(req.headers['x-zstd-dict-trainer'] || 'client').trim().slice(0, 64) || 'client';
+            const registered = telemetryDuplex.registerRxDict(dictBuf, {
+                sha256: expectedSha,
+                gen,
+                trainer
+            });
+            sendTelemetryJson(req, res, 200, {
+                ok: true,
+                ...registered
+            });
+            return;
+        }
+
+        const telemetryDictGetMatch = pathname.match(/^\/api\/telemetry\/dict\/(latest|[0-9a-fA-F]{64})$/);
+        if (telemetryDictGetMatch && req.method === 'GET') {
+            const key = telemetryDictGetMatch[1].toLowerCase();
+            const entry = key === 'latest'
+                ? telemetryDuplex.getTxDict()
+                : telemetryDuplex.getDict(key);
+            if (!entry || !entry.dict) {
+                sendJson(res, 404, { ok: false, error: 'dict_not_found' });
+                return;
+            }
+            const acceptTokens = String(req.headers['accept-encoding'] || '')
+                .toLowerCase()
+                .split(',')
+                .map((t) => t.split(';')[0].trim())
+                .filter(Boolean);
+            let outBuf = entry.dict;
+            const headers = {
+                'Content-Type': 'application/octet-stream',
+                'Cache-Control': 'no-store',
+                'X-Content-Type-Options': 'nosniff',
+                'X-Zstd-Dict-Sha256': entry.sha256,
+                'X-Zstd-Dict-Gen': String(entry.gen),
+                'X-Zstd-Dict-Size': String(entry.size),
+                'X-Zstd-Dict-Trainer': String(entry.trainer || 'xfrpc-auto-dict')
+            };
+            if (acceptTokens.includes('zstd')) {
+                try {
+                    const comp = zlib.zstdCompressSync(entry.dict);
+                    if (comp.length < entry.dict.length) {
+                        outBuf = comp;
+                        headers['Content-Encoding'] = 'zstd';
+                    }
+                } catch {
+                    outBuf = entry.dict;
+                }
+            }
+            headers['Content-Length'] = String(outBuf.length);
+            res.writeHead(200, headers);
+            res.end(outBuf);
+            return;
+        }
+
+        if (pathname === '/api/telemetry/logs' && req.method === 'POST') {
+            const parsed = await readTelemetryRequestBody(req, 2 * 1024 * 1024);
+            const body = parsed.json;
+            let list = [];
+            if (Array.isArray(body?.logs)) {
+                list = body.logs;
+            } else if (body?.log && typeof body.log === 'object' && !Array.isArray(body.log)) {
+                list = [body.log];
+            }
+            const validLogs = list.filter((item) => item && typeof item === 'object' && !Array.isArray(item) && typeof item.content === 'string' && item.content.length > 0);
+            const bannedTelUser = findBannedTelemetryUser(body?.username, validLogs);
+            if (bannedTelUser) {
+                const bl = blacklistIpForBannedUser(
+                    ip,
+                    bannedTelUser,
+                    'banned_account_telemetry',
+                    `被封禁账号 (${bannedTelUser.username}) 客户端再次上报日志请求`
+                );
+                sendTelemetryJson(req, res, 403, {
+                    ok: false,
+                    error: bl ? '该账号已被封禁，当前 IP 已被拉黑' : '该账号已被管理员封禁',
+                    code: 'ACCOUNT_BANNED',
+                    ipBlacklisted: Boolean(bl)
+                });
+                return;
+            }
+            if (validLogs.length === 0) {
+                sendTelemetryJson(req, res, 400, { ok: false, error: '请提供有效的 log 对象或非空 logs 数组' });
+                return;
+            }
+            // Feed incoming decompressed log corpus into server TX trainer so server builds a shared downlink dictionary
+            telemetryDuplex.feedSample(parsed.rawBuf);
+            for (const item of validLogs) {
+                if (item.content.length >= 12) {
+                    telemetryDuplex.feedSample(item.content);
+                }
+            }
+            const result = cloudDb.insertTelemetryLogs(validLogs.slice(0, 50), {
+                ip,
+                machineId: body.machineId ?? body.machine_id ?? null,
+                hostname: body.hostname ?? null,
+                username: body.username ?? null,
+                edition: body.edition ?? null,
+                appVersion: body.appVersion ?? body.app_version ?? null,
+                codec: parsed.codec,
+                dictSha256: parsed.dictSha256,
+                rawBytes: parsed.rawBytes,
+                compressedBytes: parsed.compressedBytes
+            });
+            const serverTxDict = telemetryDuplex.getTxDict();
+            sendTelemetryJson(req, res, 200, {
+                ok: true,
+                inserted: result.inserted,
+                codec: parsed.codec,
+                rawBytes: parsed.rawBytes,
+                compressedBytes: parsed.compressedBytes,
+                serverDict: serverTxDict ? {
+                    sha256: serverTxDict.sha256,
+                    gen: serverTxDict.gen,
+                    size: serverTxDict.size,
+                    trainer: serverTxDict.trainer
+                } : null
+            });
+            return;
+        }
+
+        if (pathname === '/api/telemetry/events' && req.method === 'POST') {
+            const parsed = await readTelemetryRequestBody(req, 512 * 1024);
+            const body = parsed.json;
+            let list = [];
+            if (Array.isArray(body?.events)) {
+                list = body.events;
+            } else if (body?.event && typeof body.event === 'object' && !Array.isArray(body.event)) {
+                list = [body.event];
+            }
+            const validEvents = list.filter((ev) => ev && typeof ev === 'object' && !Array.isArray(ev));
+            const bannedEvUser = findBannedTelemetryUser(body?.username, validEvents);
+            if (bannedEvUser) {
+                const bl = blacklistIpForBannedUser(
+                    ip,
+                    bannedEvUser,
+                    'banned_account_telemetry',
+                    `被封禁账号 (${bannedEvUser.username}) 客户端再次上报事件请求`
+                );
+                sendTelemetryJson(req, res, 403, {
+                    ok: false,
+                    error: bl ? '该账号已被封禁，当前 IP 已被拉黑' : '该账号已被管理员封禁',
+                    code: 'ACCOUNT_BANNED',
+                    ipBlacklisted: Boolean(bl)
+                });
+                return;
+            }
+            if (validEvents.length === 0) {
+                sendTelemetryJson(req, res, 400, { error: '请提供有效的 event 对象或非空 events 数组' });
+                return;
+            }
+            telemetryDuplex.feedSample(parsed.rawBuf);
+            const result = cloudDb.insertTelemetryEvents(validEvents.slice(0, 50), { ip });
+            sendTelemetryJson(req, res, 200, { ok: true, inserted: result.inserted });
+            return;
+        }
+
+        // ---- Auth endpoints (unauthenticated) ----
+        if (pathname === '/api/auth/login' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const username = String(body.username || '').trim();
+            const password = String(body.password || '');
+            const rateKeyIpUser = `${ip}:${username.toLowerCase()}`;
+            const rateKeyUser = `user:${username.toLowerCase()}`;
+            const preLookup = username ? cloudDb.getUserWithHashByUsername(username) : null;
+            if (!preLookup?.banned) {
+                const rlIp = checkLoginRateLimit(rateKeyIpUser);
+                if (!rlIp.ok) {
+                    sendJson(res, 429, { error: `尝试过于频繁，请 ${rlIp.retryAfterSec} 秒后重试` });
+                    return;
+                }
+                const rlUser = username ? checkLoginRateLimit(rateKeyUser) : { ok: true };
+                if (!rlUser.ok) {
+                    sendJson(res, 429, { error: `账号尝试过于频繁，请 ${rlUser.retryAfterSec} 秒后重试` });
+                    return;
+                }
+            }
+            const authRes = await cloudDb.authenticate(username, password, {
+                ip,
+                userAgent: req.headers['user-agent']
+            });
+            if (!authRes.ok) {
+                if (authRes.ipBlacklisted && authRes.blacklistedEntry) {
+                    notifyFirewallIpBlock('ban', authRes.blacklistedEntry.ip, authRes.blacklistedEntry);
+                }
+                recordLoginFailure(rateKeyIpUser, 8);
+                if (username) recordLoginFailure(rateKeyUser, 16);
+                sendJson(res, authRes.status || 401, {
+                    error: authRes.error,
+                    ...(authRes.banned ? { code: 'ACCOUNT_BANNED', ipBlacklisted: Boolean(authRes.ipBlacklisted) } : {})
+                });
+                return;
+            }
+            clearLoginFailure(rateKeyIpUser);
+            if (username) clearLoginFailure(rateKeyUser);
+            const cookieFlags = [
+                `cfx_cloud_token=${encodeURIComponent(authRes.token)}`,
+                'Path=/',
+                'HttpOnly',
+                'SameSite=Strict',
+                ...(useTls ? ['Secure'] : []),
+                'Max-Age=604800'
+            ].join('; ');
+            sendJson(res, 200, {
+                ok: true,
+                user: authRes.user,
+                expiresAt: authRes.expiresAt,
+                directEgressDisabled: disableDirectEgress
+            }, { 'Set-Cookie': cookieFlags });
+            return;
+        }
+
+        if (pathname === '/api/auth/logout' && req.method === 'POST') {
+            const token = extractSessionToken(req);
+            const verified = cloudDb.verifySessionToken(token);
+            if (verified?.user) {
+                streams.disconnectUserSockets(verified.user.id, null, '已退出登录');
+            }
+            cloudDb.revokeSession(token, { ip });
+            const clearCookie = [
+                'cfx_cloud_token=',
+                'Path=/',
+                'HttpOnly',
+                'SameSite=Strict',
+                ...(useTls ? ['Secure'] : []),
+                'Max-Age=0'
+            ].join('; ');
+            sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie });
+            return;
+        }
+
+        // ---- Account Vault API (/api/v1/*, supports Bearer cfx_m_... machine tokens OR admin/owner session) ----
+        if (pathname.startsWith('/api/v1/')) {
+            let vaultHandler;
+            try {
+                vaultHandler = await getAccountVaultHandler();
+            } catch {
+                req.resume?.();
+                sendJson(res, 503, { error: 'Account Vault 初始化失败', code: 'vault_not_configured' });
+                return;
+            }
+            const handled = await vaultHandler(req, res, pathname, ip);
+            if (handled) return;
+        }
+
+        // ---- Authenticated endpoints ----
+        const token = extractSessionToken(req);
+        const session = cloudDb.verifySessionToken(token);
+        if (!session) {
+            sendJson(res, 401, { error: '未登录或会话已失效，请重新登录' });
+            return;
+        }
+        if (session.renewed && token) {
+            const refreshedCookie = [
+                `cfx_cloud_token=${encodeURIComponent(token)}`,
+                'Path=/',
+                'HttpOnly',
+                'SameSite=Strict',
+                ...(useTls ? ['Secure'] : []),
+                'Max-Age=604800'
+            ].join('; ');
+            res.setHeader('Set-Cookie', refreshedCookie);
+        }
+        const user = session.user;
+        const isAdminUser = cloudDb.isAdmin(user);
+        const canManageProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy']);
+        const canReadProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy', 'create_profile']);
+
+        // ---- Desktop Client Release Check & Download (strictly authenticated + role-scoped) ----
         if (pathname === '/api/releases/latest' && req.method === 'GET') {
-            const edition = String(reqUrl.searchParams.get('edition') || '').trim();
+            const rawEdition = String(reqUrl.searchParams.get('edition') || '').trim().toLowerCase();
+            const isAdminReq = rawEdition === 'admin' || rawEdition === 'studio';
+            if (isAdminReq && !isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可检查管理端更新包', code: 'admin_role_required' });
+                return;
+            }
             const fullManifest = updater.getLatestClientRelease();
-            const editionRelease = edition ? updater.getLatestClientRelease({ edition }) : fullManifest;
+            if (!isAdminUser) {
+                const clientRelease = updater.getLatestClientRelease({ edition: 'client' });
+                const safeEditions = {};
+                if (fullManifest?.editions?.client) {
+                    safeEditions.client = fullManifest.editions.client;
+                }
+                sendJson(res, 200, {
+                    ok: true,
+                    release: clientRelease,
+                    editions: safeEditions
+                });
+                return;
+            }
+            const editionRelease = rawEdition ? updater.getLatestClientRelease({ edition: rawEdition }) : fullManifest;
             sendJson(res, 200, {
                 ok: true,
                 release: editionRelease,
@@ -1577,12 +1980,22 @@ export function createCloudGateway({
             return;
         }
 
-        const publicReleaseDlMatch = pathname.match(/^\/api\/releases\/download\/([^/]+)$/);
-        if (publicReleaseDlMatch && (req.method === 'GET' || req.method === 'HEAD')) {
-            const filename = decodeURIComponent(publicReleaseDlMatch[1]);
+        const authReleaseDlMatch = pathname.match(/^\/api\/releases\/download\/([^/]+)$/);
+        if (authReleaseDlMatch && (req.method === 'GET' || req.method === 'HEAD')) {
+            let filename = '';
+            try {
+                filename = decodeURIComponent(authReleaseDlMatch[1]);
+            } catch {
+                sendJson(res, 400, { error: '无效的发布文件名编码' });
+                return;
+            }
             const asset = updater.resolveReleaseAsset(filename);
             if (!asset) {
                 sendJson(res, 404, { error: '未找到指定的发布文件' });
+                return;
+            }
+            if (asset.edition === 'admin' && !isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可下载管理端更新包', code: 'admin_role_required' });
                 return;
             }
             const etag = asset.etag || `"${asset.size}-${Math.trunc(asset.mtime?.getTime?.() || 0)}"`;
@@ -1711,260 +2124,6 @@ export function createCloudGateway({
             });
             return;
         }
-
-        // ---- Internal Client Telemetry Dictionary Sync & Bidirectional Zstd Ingest (post-knock + TLS pin) ----
-        if (pathname === '/api/telemetry/dict' && req.method === 'POST') {
-            const wireBuf = await readRawBody(req, 256 * 1024);
-            const rawEnc = String(req.headers['content-encoding'] || 'identity').trim().toLowerCase() || 'identity';
-            let dictBuf = wireBuf;
-            if (rawEnc === 'zstd') {
-                try {
-                    dictBuf = zlib.zstdDecompressSync(wireBuf, { maxOutputLength: AUTO_DICT_MAX_BYTES });
-                } catch (err) {
-                    const status = err?.code === 'ERR_BUFFER_TOO_LARGE' ? 413 : 400;
-                    sendJson(res, status, { ok: false, error: '无效的 Zstd 字典压缩体' });
-                    return;
-                }
-            } else if (rawEnc !== 'identity') {
-                sendJson(res, 415, { ok: false, error: `不支持的字典编码: ${rawEnc}` });
-                return;
-            }
-            if (!dictBuf || dictBuf.length === 0 || dictBuf.length > AUTO_DICT_MAX_BYTES) {
-                sendJson(res, 400, { ok: false, error: `字典大小必须在 1..${AUTO_DICT_MAX_BYTES} 字节之间` });
-                return;
-            }
-            const expectedSha = String(req.headers['x-zstd-dict-sha256'] || '').trim().toLowerCase();
-            if (!/^[0-9a-f]{64}$/.test(expectedSha)) {
-                sendJson(res, 400, { ok: false, error: '缺少有效的 X-Zstd-Dict-Sha256 请求头' });
-                return;
-            }
-            const gen = Number(req.headers['x-zstd-dict-gen'] || 1) || 1;
-            const trainer = String(req.headers['x-zstd-dict-trainer'] || 'client').trim().slice(0, 64) || 'client';
-            const registered = telemetryDuplex.registerRxDict(dictBuf, {
-                sha256: expectedSha,
-                gen,
-                trainer
-            });
-            sendTelemetryJson(req, res, 200, {
-                ok: true,
-                ...registered
-            });
-            return;
-        }
-
-        const telemetryDictGetMatch = pathname.match(/^\/api\/telemetry\/dict\/(latest|[0-9a-fA-F]{64})$/);
-        if (telemetryDictGetMatch && req.method === 'GET') {
-            const key = telemetryDictGetMatch[1].toLowerCase();
-            const entry = key === 'latest'
-                ? telemetryDuplex.getTxDict()
-                : telemetryDuplex.getDict(key);
-            if (!entry || !entry.dict) {
-                sendJson(res, 404, { ok: false, error: 'dict_not_found' });
-                return;
-            }
-            const acceptTokens = String(req.headers['accept-encoding'] || '')
-                .toLowerCase()
-                .split(',')
-                .map((t) => t.split(';')[0].trim())
-                .filter(Boolean);
-            let outBuf = entry.dict;
-            const headers = {
-                'Content-Type': 'application/octet-stream',
-                'Cache-Control': 'no-store',
-                'X-Content-Type-Options': 'nosniff',
-                'X-Zstd-Dict-Sha256': entry.sha256,
-                'X-Zstd-Dict-Gen': String(entry.gen),
-                'X-Zstd-Dict-Size': String(entry.size),
-                'X-Zstd-Dict-Trainer': String(entry.trainer || 'xfrpc-auto-dict')
-            };
-            if (acceptTokens.includes('zstd')) {
-                try {
-                    const comp = zlib.zstdCompressSync(entry.dict);
-                    if (comp.length < entry.dict.length) {
-                        outBuf = comp;
-                        headers['Content-Encoding'] = 'zstd';
-                    }
-                } catch {
-                    outBuf = entry.dict;
-                }
-            }
-            headers['Content-Length'] = String(outBuf.length);
-            res.writeHead(200, headers);
-            res.end(outBuf);
-            return;
-        }
-
-        if (pathname === '/api/telemetry/logs' && req.method === 'POST') {
-            const parsed = await readTelemetryRequestBody(req, 2 * 1024 * 1024);
-            const body = parsed.json;
-            let list = [];
-            if (Array.isArray(body?.logs)) {
-                list = body.logs;
-            } else if (body?.log && typeof body.log === 'object' && !Array.isArray(body.log)) {
-                list = [body.log];
-            }
-            const validLogs = list.filter((item) => item && typeof item === 'object' && !Array.isArray(item) && typeof item.content === 'string' && item.content.length > 0);
-            if (validLogs.length === 0) {
-                sendTelemetryJson(req, res, 400, { ok: false, error: '请提供有效的 log 对象或非空 logs 数组' });
-                return;
-            }
-            // Feed incoming decompressed log corpus into server TX trainer so server builds a shared downlink dictionary
-            telemetryDuplex.feedSample(parsed.rawBuf);
-            for (const item of validLogs) {
-                if (item.content.length >= 12) {
-                    telemetryDuplex.feedSample(item.content);
-                }
-            }
-            const result = cloudDb.insertTelemetryLogs(validLogs.slice(0, 50), {
-                ip,
-                machineId: body.machineId ?? body.machine_id ?? null,
-                hostname: body.hostname ?? null,
-                username: body.username ?? null,
-                edition: body.edition ?? null,
-                appVersion: body.appVersion ?? body.app_version ?? null,
-                codec: parsed.codec,
-                dictSha256: parsed.dictSha256,
-                rawBytes: parsed.rawBytes,
-                compressedBytes: parsed.compressedBytes
-            });
-            const serverTxDict = telemetryDuplex.getTxDict();
-            sendTelemetryJson(req, res, 200, {
-                ok: true,
-                inserted: result.inserted,
-                codec: parsed.codec,
-                rawBytes: parsed.rawBytes,
-                compressedBytes: parsed.compressedBytes,
-                serverDict: serverTxDict ? {
-                    sha256: serverTxDict.sha256,
-                    gen: serverTxDict.gen,
-                    size: serverTxDict.size,
-                    trainer: serverTxDict.trainer
-                } : null
-            });
-            return;
-        }
-
-        if (pathname === '/api/telemetry/events' && req.method === 'POST') {
-            const parsed = await readTelemetryRequestBody(req, 512 * 1024);
-            const body = parsed.json;
-            let list = [];
-            if (Array.isArray(body?.events)) {
-                list = body.events;
-            } else if (body?.event && typeof body.event === 'object' && !Array.isArray(body.event)) {
-                list = [body.event];
-            }
-            const validEvents = list.filter((ev) => ev && typeof ev === 'object' && !Array.isArray(ev));
-            if (validEvents.length === 0) {
-                sendTelemetryJson(req, res, 400, { error: '请提供有效的 event 对象或非空 events 数组' });
-                return;
-            }
-            telemetryDuplex.feedSample(parsed.rawBuf);
-            const result = cloudDb.insertTelemetryEvents(validEvents.slice(0, 50), { ip });
-            sendTelemetryJson(req, res, 200, { ok: true, inserted: result.inserted });
-            return;
-        }
-
-        // ---- Auth endpoints (unauthenticated) ----
-        if (pathname === '/api/auth/login' && req.method === 'POST') {
-            const body = await readJsonBody(req);
-            const username = String(body.username || '').trim();
-            const password = String(body.password || '');
-            const rateKeyIpUser = `${ip}:${username.toLowerCase()}`;
-            const rateKeyUser = `user:${username.toLowerCase()}`;
-            const rlIp = checkLoginRateLimit(rateKeyIpUser);
-            if (!rlIp.ok) {
-                sendJson(res, 429, { error: `尝试过于频繁，请 ${rlIp.retryAfterSec} 秒后重试` });
-                return;
-            }
-            const rlUser = username ? checkLoginRateLimit(rateKeyUser) : { ok: true };
-            if (!rlUser.ok) {
-                sendJson(res, 429, { error: `账号尝试过于频繁，请 ${rlUser.retryAfterSec} 秒后重试` });
-                return;
-            }
-            const authRes = await cloudDb.authenticate(username, password, {
-                ip,
-                userAgent: req.headers['user-agent']
-            });
-            if (!authRes.ok) {
-                recordLoginFailure(rateKeyIpUser, 8);
-                if (username) recordLoginFailure(rateKeyUser, 16);
-                sendJson(res, authRes.status || 401, { error: authRes.error });
-                return;
-            }
-            clearLoginFailure(rateKeyIpUser);
-            if (username) clearLoginFailure(rateKeyUser);
-            const cookieFlags = [
-                `cfx_cloud_token=${encodeURIComponent(authRes.token)}`,
-                'Path=/',
-                'HttpOnly',
-                'SameSite=Strict',
-                ...(useTls ? ['Secure'] : []),
-                'Max-Age=604800'
-            ].join('; ');
-            sendJson(res, 200, {
-                ok: true,
-                user: authRes.user,
-                expiresAt: authRes.expiresAt,
-                directEgressDisabled: disableDirectEgress
-            }, { 'Set-Cookie': cookieFlags });
-            return;
-        }
-
-        if (pathname === '/api/auth/logout' && req.method === 'POST') {
-            const token = extractSessionToken(req);
-            const verified = cloudDb.verifySessionToken(token);
-            if (verified?.user) {
-                streams.disconnectUserSockets(verified.user.id, null, '已退出登录');
-            }
-            cloudDb.revokeSession(token, { ip });
-            const clearCookie = [
-                'cfx_cloud_token=',
-                'Path=/',
-                'HttpOnly',
-                'SameSite=Strict',
-                ...(useTls ? ['Secure'] : []),
-                'Max-Age=0'
-            ].join('; ');
-            sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie });
-            return;
-        }
-
-        // ---- Account Vault API (/api/v1/*, supports Bearer cfx_m_... machine tokens OR admin/owner session) ----
-        if (pathname.startsWith('/api/v1/')) {
-            let vaultHandler;
-            try {
-                vaultHandler = await getAccountVaultHandler();
-            } catch {
-                req.resume?.();
-                sendJson(res, 503, { error: 'Account Vault 初始化失败', code: 'vault_not_configured' });
-                return;
-            }
-            const handled = await vaultHandler(req, res, pathname, ip);
-            if (handled) return;
-        }
-
-        // ---- Authenticated endpoints ----
-        const token = extractSessionToken(req);
-        const session = cloudDb.verifySessionToken(token);
-        if (!session) {
-            sendJson(res, 401, { error: '未登录或会话已失效，请重新登录' });
-            return;
-        }
-        if (session.renewed && token) {
-            const refreshedCookie = [
-                `cfx_cloud_token=${encodeURIComponent(token)}`,
-                'Path=/',
-                'HttpOnly',
-                'SameSite=Strict',
-                ...(useTls ? ['Secure'] : []),
-                'Max-Age=604800'
-            ].join('; ');
-            res.setHeader('Set-Cookie', refreshedCookie);
-        }
-        const user = session.user;
-        const isAdminUser = cloudDb.isAdmin(user);
-        const canManageProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy']);
-        const canReadProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy', 'create_profile']);
 
         if (pathname === '/api/auth/me' && req.method === 'GET') {
             const { projectMap, profileMap } = cloudDb.getUserGrants(user.id);
@@ -2591,13 +2750,42 @@ export function createCloudGateway({
                 displayName: body.display_name ?? body.displayName,
                 role: body.role,
                 disabled: body.disabled,
+                banned: body.banned,
+                banReason: body.ban_reason ?? body.banReason,
                 password: body.password
             }, { actor: user, ip });
-            let terminated = [];
-            if (body.disabled === true || body.password || body.role) {
-                terminated = await enforceRevocationForUser(targetId, user, '管理员已修改或禁用您的账号');
+            let blacklistedLastIp = null;
+            if (body.banned === true && (body.blacklist_last_ip === true || body.blacklistLastIp === true) && targetUser.last_login_ip) {
+                const targetLastIp = normalizeClientIp(targetUser.last_login_ip);
+                const actorCurIp = normalizeClientIp(ip);
+                if (targetLastIp && !targetLastIp.isLoopback && (!actorCurIp || targetLastIp.ip !== actorCurIp.ip)) {
+                    blacklistedLastIp = cloudDb.blacklistIp(targetLastIp.ip, {
+                        reason: `封禁账号 (${targetUser.username}) 时同步拉黑最近登录 IP`,
+                        source: 'admin_ban_last_ip',
+                        triggeredUserId: targetUser.id,
+                        triggeredUsername: targetUser.username,
+                        actor: user,
+                        actorIp: ip
+                    });
+                    if (blacklistedLastIp) {
+                        notifyFirewallIpBlock('ban', blacklistedLastIp.ip, blacklistedLastIp);
+                    }
+                }
             }
-            sendJson(res, 200, { ok: true, user: updated, terminatedStreams: terminated });
+            let terminated = [];
+            if (body.banned === true || body.disabled === true || body.password || body.role) {
+                terminated = await enforceRevocationForUser(
+                    targetId,
+                    user,
+                    body.banned === true ? '您的账号已被管理员封禁' : '管理员已修改或禁用您的账号'
+                );
+            }
+            sendJson(res, 200, {
+                ok: true,
+                user: updated,
+                terminatedStreams: terminated,
+                blacklistedLastIp: blacklistedLastIp ? blacklistedLastIp.ip : null
+            });
             return;
         }
 
@@ -2675,6 +2863,69 @@ export function createCloudGateway({
             cloudDb.removeProjectGrant(targetId, projectId, { actor: user, ip });
             const terminated = await enforceRevocationForUser(targetId, user, '管理员已收回分组访问权限');
             sendJson(res, 200, { ok: true, terminatedStreams: terminated });
+            return;
+        }
+
+        // ---- Admin: IP Blacklist Management ----
+        if (pathname === '/api/admin/ip-blacklist' && req.method === 'GET') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可查看 IP 黑名单' });
+                return;
+            }
+            sendJson(res, 200, {
+                ok: true,
+                items: cloudDb.listBlacklistedIps()
+            });
+            return;
+        }
+
+        if (pathname === '/api/admin/ip-blacklist' && req.method === 'POST') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可添加 IP 黑名单' });
+                return;
+            }
+            const body = await readJsonBody(req);
+            const rawTargetIp = String(body.ip || '').trim();
+            const parsedTarget = normalizeClientIp(rawTargetIp);
+            if (!parsedTarget) {
+                sendJson(res, 400, { error: 'IP 地址格式无效（仅支持标准 IPv4 或 IPv6 地址）' });
+                return;
+            }
+            const parsedActorIp = normalizeClientIp(ip);
+            if (parsedActorIp && parsedActorIp.ip === parsedTarget.ip) {
+                sendJson(res, 400, { error: '不能拉黑您当前正在使用的管理端 IP' });
+                return;
+            }
+            const entry = cloudDb.blacklistIp(parsedTarget.ip, {
+                reason: body.reason || '管理员手动拉黑',
+                source: 'manual_admin',
+                expiresAt: body.expires_at ?? body.expiresAt ?? null,
+                actor: user,
+                actorIp: ip
+            });
+            if (entry) {
+                notifyFirewallIpBlock('ban', entry.ip, entry);
+            }
+            sendJson(res, 201, { ok: true, entry });
+            return;
+        }
+
+        const ipBlacklistDelMatch = pathname.match(/^\/api\/admin\/ip-blacklist\/([^/]+)$/);
+        if (ipBlacklistDelMatch && req.method === 'DELETE') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可移除 IP 黑名单' });
+                return;
+            }
+            let targetIp = '';
+            try {
+                targetIp = decodeURIComponent(ipBlacklistDelMatch[1]);
+            } catch {
+                sendJson(res, 400, { error: '无效的 IP 参数编码' });
+                return;
+            }
+            const result = cloudDb.unblacklistIp(targetIp, { actor: user, actorIp: ip });
+            notifyFirewallIpBlock('unban', result.ip);
+            sendJson(res, 200, { ok: true, ...result });
             return;
         }
 
@@ -4054,6 +4305,36 @@ export function createCloudGateway({
 
     const requestHandler = async (req, res) => {
         try {
+            const clientIp = getClientIp(req, trustProxy);
+            if (cloudDb.isIpBlacklisted(clientIp, { recordHit: true })) {
+                sendJson(res, 403, {
+                    error: '当前 IP 已被安全策略封禁',
+                    code: 'IP_BLACKLISTED'
+                }, { Connection: 'close' });
+                try { req.socket?.destroySoon?.(); } catch {}
+                return;
+            }
+            const bannedTokenHit = checkRequestFromBannedSessionToken(req, clientIp);
+            if (bannedTokenHit) {
+                const clearCookie = [
+                    'cfx_cloud_token=',
+                    'Path=/',
+                    'HttpOnly',
+                    'SameSite=Strict',
+                    ...(useTls ? ['Secure'] : []),
+                    'Max-Age=0'
+                ].join('; ');
+                sendJson(res, 403, {
+                    error: bannedTokenHit.blacklisted ? '该账号已被封禁，当前 IP 已被拉黑' : '该账号已被管理员封禁',
+                    code: 'ACCOUNT_BANNED',
+                    ipBlacklisted: Boolean(bannedTokenHit.blacklisted)
+                }, {
+                    'Set-Cookie': clearCookie,
+                    Connection: 'close'
+                });
+                try { req.socket?.destroySoon?.(); } catch {}
+                return;
+            }
             const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
             if (reqUrl.pathname.startsWith('/api/')) {
                 await handleApi(req, res, reqUrl);
@@ -4100,6 +4381,18 @@ export function createCloudGateway({
 
     server.on('upgrade', async (req, socket, head) => {
         try {
+            const upgradeIp = getClientIp(req, trustProxy);
+            if (cloudDb.isIpBlacklisted(upgradeIp, { recordHit: true })) {
+                socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+                socket.destroy();
+                return;
+            }
+            const bannedWsHit = checkRequestFromBannedSessionToken(req, upgradeIp);
+            if (bannedWsHit) {
+                socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+                socket.destroy();
+                return;
+            }
             const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
             const match = reqUrl.pathname.match(/^\/ws\/vnc\/([^/]+)$/);
             if (!match) {
@@ -4175,6 +4468,11 @@ export function createCloudGateway({
                     if (permCheckInFlight) return;
                     permCheckInFlight = true;
                     try {
+                        if (cloudDb.isIpBlacklisted(upgradeIp)) {
+                            ws.close(4003, 'IP 已被安全策略封禁');
+                            vncSock.destroy();
+                            return;
+                        }
                         const stillAuthed = cloudDb.verifySessionToken(token);
                         if (!stillAuthed) {
                             ws.close(4001, '会话已过期或被踢下线');

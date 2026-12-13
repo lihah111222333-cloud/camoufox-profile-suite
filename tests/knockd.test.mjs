@@ -9,6 +9,8 @@ import {
     createKnockServer,
     buildKnockPacket,
     loadOrCreateKnockConfig,
+    rotateKnockConfig,
+    applyNftIpBlock,
     encodeKnockToken,
     normalizeAndValidateIp
 } from '../cloud-server/knockd.mjs';
@@ -611,7 +613,77 @@ test('loadOrCreateKnockConfig auto-generates 0600 config with 3 distinct high po
         const second = loadOrCreateKnockConfig(cfgPath);
         assert.equal(second.created, false);
         assert.deepEqual(second.config, first.config);
+
+        const rotated = rotateKnockConfig(cfgPath);
+        assert.equal(rotated.config.ports.length, 3);
+        assert.ok(rotated.config.ports.every((p) => !first.config.ports.includes(p)), 'rotated ports must differ from previous ports');
+        assert.notEqual(rotated.config.secret, first.config.secret);
+        assert.equal(rotated.config.secret.length, 64);
+        assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+test('knockd rejects valid knocks from blacklisted IPs and applyNftIpBlock updates nftables allow/block sets', async () => {
+    const secret = crypto.randomBytes(32).toString('hex');
+    const allowed = [];
+    const rejected = [];
+    const server = createKnockServer({
+        bindHost: '127.0.0.1',
+        ports: [0, 0, 0],
+        secret,
+        onAllowIp: async (ip) => { allowed.push(ip); },
+        onEvent: (ev) => {
+            if (ev.type === 'reject') rejected.push(ev);
+        }
+    });
+    await server.start();
+    try {
+        await server.blockIp('127.0.0.1');
+        assert.equal(server.isIpBlocked('127.0.0.1'), true);
+        await sendKnockSequence({
+            host: '127.0.0.1',
+            ports: server.ports,
+            secret,
+            delayMs: 15
+        });
+        await sleep(60);
+        assert.equal(allowed.length, 0, 'blacklisted IP must never be granted allowIp');
+        assert.ok(rejected.some((r) => r.reason === 'blacklisted'));
+
+        await server.unblockIp('127.0.0.1');
+        assert.equal(server.isIpBlocked('127.0.0.1'), false);
+        await sendKnockSequence({
+            host: '127.0.0.1',
+            ports: server.ports,
+            secret,
+            delayMs: 15
+        });
+        await waitFor(() => allowed.length === 1, 1500);
+        assert.equal(allowed[0], '127.0.0.1');
+    } finally {
+        await server.stop();
+    }
+
+    const nftCalls = [];
+    const banRes = await applyNftIpBlock({
+        ip: '203.0.113.88',
+        action: 'ban',
+        config: {
+            nftTable: 'inet camoufox_guard',
+            nftSet4: 'knock_allow4',
+            nftSet6: 'knock_allow6',
+            nftBlockSet4: 'ip_block4',
+            nftBlockSet6: 'ip_block6'
+        },
+        execFileFn: async (bin, args) => {
+            nftCalls.push({ bin, args });
+        }
+    });
+    assert.equal(banRes.evictedFromAllow, true);
+    assert.equal(banRes.addedToBlock, true);
+    assert.deepEqual(nftCalls[0].args, ['delete', 'element', 'inet', 'camoufox_guard', 'knock_allow4', '{ 203.0.113.88 }']);
+    assert.deepEqual(nftCalls[1].args, ['add', 'element', 'inet', 'camoufox_guard', 'ip_block4', '{ 203.0.113.88 }']);
+    await assert.rejects(() => applyNftIpBlock({ ip: '127.0.0.1', action: 'ban' }), /Refusing to block loopback/);
 });

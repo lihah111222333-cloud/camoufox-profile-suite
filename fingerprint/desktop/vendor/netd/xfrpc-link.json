@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "sourceRepo": "../xfrpc-ios",
-  "commit": "f38f801f036235676d25a9dd69f054a71f0eb929",
+  "commit": "9b37f2373c7490413ada11edb7f9dccd8c4f0357",
   "platform": "darwin-arm64",
-  "linkedAt": "2026-12-10T14:16:00.485Z",
+  "linkedAt": "2026-12-12T16:08:14.330Z",
   "artifacts": {
     "netd": {
       "size": 259520,
@@ -22,8 +22,8 @@
     },
     "plugins/libnetd_dot.dylib": {
       "size": 87184,
-      "sourceSha256": "8140e173f15030faf5b5913d20285cf81eafe32729c2f6546f40c2704a9b842b",
-      "sha256": "629c061bb8b2591cbe38f772d0c202ed6b871346763966a978891d01ac05e0ea"
+      "sourceSha256": "4fefbce5afc91bf66e784ff22a148f76b9f87278739dc7d7b72a206ad0d01063",
+      "sha256": "0178d3e8f24bdc8c2f822753a86cf8356e358430826d9dbe12f7b5fe684e5f4e"
     },
     "plugins/libnetd_router.dylib": {
       "size": 171344,

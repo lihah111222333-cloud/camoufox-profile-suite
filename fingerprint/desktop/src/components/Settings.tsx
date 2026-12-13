@@ -509,7 +509,7 @@ function About({ shell, support }: { shell: Shell; support: boolean }) {
             {check.status === "available" && (
               <>
                 {t("about.available", { version: check.latest ?? "" })}{" "}
-                {check.url && (
+                {check.url && !check.url.includes("/api/releases/download/") && (
                   <a
                     href={check.url}
                     onClick={(e) => {
@@ -530,6 +530,7 @@ function About({ shell, support }: { shell: Shell; support: boolean }) {
                 its first release, and saying "you are up to date" would be a
                 claim the feed did not make. */}
             {check.status === "unpublished" && t("about.noReleases")}
+            {check.status === "unauthenticated" && (check.message ?? "Sign in to check and download updates.")}
             {check.status === "unreachable" && (check.message ?? t("about.unreachable"))}
           </p>
         )}
