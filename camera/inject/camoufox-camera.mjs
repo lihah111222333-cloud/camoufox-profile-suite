@@ -30,6 +30,34 @@ export const DEFAULTS = Object.freeze({
     deviceId: 'default'
 });
 
+function safePositiveInt(v, fallback, max = 7680) {
+    let n = Number.NaN;
+    try {
+        n = typeof v === 'symbol' ? Number.NaN : Number(v);
+    } catch {
+        n = Number.NaN;
+    }
+    if (!Number.isFinite(n) || n < 1) return fallback;
+    return Math.min(max, Math.max(1, Math.round(n)));
+}
+
+function safeFiniteNum(v, fallback) {
+    let n = Number.NaN;
+    try {
+        n = typeof v === 'symbol' ? Number.NaN : Number(v);
+    } catch {
+        n = Number.NaN;
+    }
+    return Number.isFinite(n) ? n : fallback;
+}
+
+function safeStr(v, fallback = '') {
+    if (v === null || v === undefined) return fallback;
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return String(v);
+    return fallback;
+}
+
 const MOTION = `
   // 静态图也要"活"：呼吸缩放 + 两轴慢漂 + 曝光呼吸 + 逐帧噪声
   const t0 = performance.now();
@@ -74,7 +102,7 @@ const MOTION = `
     }
   }
   function paintImage() {
-    if (!IMG) return;
+    if (!IMG || !IMG.width || !IMG.height) return;
     const t = (performance.now() - t0) / 1000;
     const breath = 1 + 0.0035 * Math.sin(2 * Math.PI * t / 4.2);
     const dx = 2.6 * Math.sin(2 * Math.PI * t / 7.3);
@@ -173,13 +201,29 @@ const MOTION = `
 `;
 
 export function buildInitSource(cfg) {
-    const c = { ...DEFAULTS, ...cfg };
-    const isImage = c.mode === 'image' && typeof c.image === 'string' && c.image.length > 0;
-    const isFrames = c.mode === 'frames' && typeof c.url === 'string' && c.url.length > 0;
-    const isPack = c.mode === 'pack' && c.pack && Array.isArray(c.pack.idle) && c.pack.idle.length > 0;
+    const c = cfg && typeof cfg === 'object' ? { ...DEFAULTS, ...cfg } : { ...DEFAULTS };
+    const safeMode = safeStr(c.mode, DEFAULTS.mode);
+    const safeFps = safePositiveInt(c.fps, DEFAULTS.fps, 30);
+    const safeWidth = safePositiveInt(c.width, DEFAULTS.width, 1280);
+    const safeHeight = safePositiveInt(c.height, DEFAULTS.height, 720);
+    const safeLabel = safeStr(c.label, DEFAULTS.label) || DEFAULTS.label;
+    const safeDeviceId = safeStr(c.deviceId, DEFAULTS.deviceId) || DEFAULTS.deviceId;
+    const safeNoise = safeFiniteNum(c.noise ?? 2.0, 2.0);
+    const rawFace = c.face && typeof c.face === 'object' ? c.face : null;
+    const safeFace = rawFace
+        ? {
+              cx: Math.min(0.95, Math.max(0.05, safeFiniteNum(rawFace.cx, 0.5))),
+              cy: Math.min(0.95, Math.max(0.05, safeFiniteNum(rawFace.cy, 0.42))),
+              w: Math.min(0.9, Math.max(0.08, safeFiniteNum(rawFace.w, 0.34))),
+              h: Math.min(0.9, Math.max(0.08, safeFiniteNum(rawFace.h, 0.44)))
+          }
+        : { cx: 0.5, cy: 0.42, w: 0.34, h: 0.44 };
+    const isImage = safeMode === 'image' && typeof c.image === 'string' && c.image.length > 0;
+    const isFrames = safeMode === 'frames' && typeof c.url === 'string' && c.url.length > 0;
+    const isPack = safeMode === 'pack' && c.pack && Array.isArray(c.pack.idle) && c.pack.idle.length > 0;
     return `
 (() => {
-  const CFG = ${JSON.stringify({ fps: c.fps, width: c.width, height: c.height, label: c.label, deviceId: c.deviceId, face: c.face || { cx: 0.5, cy: 0.42, w: 0.34, h: 0.44 } })};
+  const CFG = ${JSON.stringify({ fps: safeFps, width: safeWidth, height: safeHeight, label: safeLabel, deviceId: safeDeviceId, face: safeFace })};
   const MODE = ${JSON.stringify(isPack ? 'pack' : (isImage ? 'image' : (isFrames ? 'frames' : 'off')))};
   if (MODE === 'off') return;
   const pw = window.wrappedJSObject || window;
@@ -249,8 +293,6 @@ export function buildInitSource(cfg) {
     fail('canvas 2d context unavailable');
     return;
   }
-  uCtx.fillStyle = '#000';
-  uCtx.fillRect(0, 0, CFG.width, CFG.height);
 
   // 2. 跨 Camoufox Juggler Xray 沙箱向页面主世界安装 CSP 免疫的 getUserMedia 覆盖：
   //    用页面 realm 原生 bind(Promise.prototype.then, captureStream) 每次返回全新 live MediaStream，
@@ -263,6 +305,8 @@ export function buildInitSource(cfg) {
       return c || ctx;
     } catch (e) { return ctx; }
   })();
+  uCtx.fillStyle = '#000';
+  uCtx.fillRect(0, 0, CFG.width, CFG.height);
   // 沙箱 realm 里 pw.HTMLCanvasElement 可能取不到，任何裸访问都会抛断整个注入
   const pageCapture = (() => {
     const candidates = [
@@ -293,6 +337,7 @@ export function buildInitSource(cfg) {
     return;
   }
 
+  let armed = false;
   try {
     const pageResolved = pw.Promise.resolve();
     const pageBoundGum = pw.Promise.prototype.then.bind(pageResolved, pageCapture);
@@ -334,7 +379,7 @@ export function buildInitSource(cfg) {
     const instOk = (!pw.navigator || !pw.navigator.mediaDevices)
       ? protoOk
       : Boolean(instNow && instNow === pageBoundGum && instNow !== origInstGum);
-    const armed = Boolean(protoOk || instOk);
+    armed = Boolean(protoOk || instOk);
     diag.protoOk = protoOk;
     diag.instOk = instOk;
     diag.armed = armed;
@@ -399,11 +444,11 @@ export function buildInitSource(cfg) {
 
   ${isImage ? `
   const IMG = new Image();
-  const NOISE = ${Number(c.noise ?? 2.0)};
+  const NOISE = ${safeNoise};
+  ${MOTION}
   IMG.onload = () => { paintImage(); };
   IMG.onerror = () => { diag.fetchError = 'image data URL decode failed'; };
   IMG.src = ${JSON.stringify(c.image)};
-  ${MOTION}
   ` : ''}
 
   ${isPack ? `
@@ -528,29 +573,26 @@ function readSources() {
  * @param {string} [profileName]
  */
 export function resolveCameraOptions(env = typeof process !== 'undefined' ? process.env : {}, profileName) {
-    const num = (v, f) => {
-        const n = Number(v);
-        return Number.isFinite(n) && n > 0 ? Math.round(n) : f;
-    };
-    const pick = (src) => src && ({
-        mode: src.mode || DEFAULTS.mode,
-        url: src.url,
-        liveUrl: src.liveUrl,
-        swapUrl: src.swapUrl,
+    const pick = (src) => src && typeof src === 'object' && ({
+        mode: safeStr(src.mode, DEFAULTS.mode) || DEFAULTS.mode,
+        url: typeof src.url === 'string' ? src.url : undefined,
+        liveUrl: typeof src.liveUrl === 'string' ? src.liveUrl : undefined,
+        swapUrl: typeof src.swapUrl === 'string' ? src.swapUrl : undefined,
         liveCapture: src.liveCapture,
-        sourceFace: src.sourceFace,
-        image: src.image,
-        noise: src.noise,
-        fps: num(src.fps, DEFAULTS.fps),
-        width: num(src.width, DEFAULTS.width),
-        height: num(src.height, DEFAULTS.height),
-        label: src.label || DEFAULTS.label,
-        deviceId: src.deviceId || DEFAULTS.deviceId
+        sourceFace: typeof src.sourceFace === 'string' ? src.sourceFace : undefined,
+        image: typeof src.image === 'string' ? src.image : undefined,
+        noise: src.noise !== undefined ? safeFiniteNum(src.noise, 2.0) : undefined,
+        fps: safePositiveInt(src.fps, DEFAULTS.fps, 30),
+        width: safePositiveInt(src.width, DEFAULTS.width, 1280),
+        height: safePositiveInt(src.height, DEFAULTS.height, 720),
+        label: safeStr(src.label, DEFAULTS.label) || DEFAULTS.label,
+        deviceId: safeStr(src.deviceId, DEFAULTS.deviceId) || DEFAULTS.deviceId
     });
 
-    if (env?.CAMERA_INJECT_URL) {
-        return { ...pick({ mode: 'frames', url: env.CAMERA_INJECT_URL }), url: env.CAMERA_INJECT_URL,
-            fps: num(env.CAMERA_INJECT_FPS, DEFAULTS.fps) };
+    const envUrl = safeStr(env?.CAMERA_INJECT_URL, '').trim();
+    if (envUrl) {
+        return { ...pick({ mode: 'frames', url: envUrl }), url: envUrl,
+            fps: safePositiveInt(env?.CAMERA_INJECT_FPS, DEFAULTS.fps, 30) };
     }
     const sources = readSources();
     const keys = Array.isArray(profileName)
@@ -582,10 +624,12 @@ const bridgedContexts = new WeakSet();
 export async function installCameraInjection(context, options) {
     if (!context || typeof context.addInitScript !== 'function') return false;
     const cfg = options || resolveCameraOptions();
-    if (!cfg || cfg.mode === 'off') return false;
-    if (cfg.mode === 'frames' && cfg.url && typeof context.exposeFunction === 'function' && !bridgedContexts.has(context)) {
+    const cfgMode = cfg && typeof cfg === 'object' ? safeStr(cfg.mode, 'off') : 'off';
+    if (!cfg || cfgMode === 'off') return false;
+    if (cfgMode === 'frames' && typeof cfg.url === 'string' && cfg.url && typeof context.exposeFunction === 'function' && !bridgedContexts.has(context)) {
         bridgedContexts.add(context);
-        const minIntervalMs = Math.max(15, Math.floor(1000 / Math.max(1, Number(cfg.fps) || 30)) - 5);
+        const bridgeFps = safePositiveInt(cfg.fps, DEFAULTS.fps, 30);
+        const minIntervalMs = Math.max(15, Math.floor(1000 / bridgeFps) - 5);
         let cached = null;
         let cachedAt = 0;
         let inflight = null;

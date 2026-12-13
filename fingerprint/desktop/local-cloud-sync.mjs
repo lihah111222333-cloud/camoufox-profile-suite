@@ -236,6 +236,7 @@ export function computeProfileDirContentDigest(profileDir) {
     };
     try {
         walk(profileDir, '');
+        if (files.length === 0) return '';
         const h = crypto.createHash('sha256');
         for (const f of files) {
             h.update(f.relPosix);

@@ -12,6 +12,7 @@
  */
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
+import { isIP } from 'node:net';
 import { COUNTRY_MATRIX, normalizeLocaleList, resolveDefaultHeadless } from './env-matrix.js';
 import { COUNTRY_GEO_PROFILE_CATALOG } from '../../fingerprint/src/camoufox/device-presets.js';
 const require = createRequire(import.meta.url);
@@ -969,20 +970,35 @@ const normKey = (v) => String(v || '').trim().toLowerCase();
  *   record —— 账本里该账号的合并记录（exit / exitIp / exitOrg / exitCity…）；current —— { sn, ip }（ip 为空表示探活不通）。
  *   verdict: same（地址没变）| drift（地址变了，运营商和城市没变）| foreign（隧道不同，或运营商/城市变了）| dead（探活不通）| unknown（账本没记录或查不到）
  */
-export async function judgeExit(record, current, log = () => {}) {
-    const wantSn = String(record.exit || ''), wantIp = String(record.exitIp || '');
-    const curSn = String(current.sn || ''), curIp = String(current.ip || '');
-    if (!wantSn || !wantIp) return { verdict: 'unknown', reason: '账本里没有建号隧道或建号 IP' };
-    if (curSn && curSn !== wantSn) return { verdict: 'foreign', reason: '隧道变了（建号 ' + wantSn + '，现在 ' + curSn + '）' };
-    if (!curIp) return { verdict: 'dead', reason: '建号隧道 ' + wantSn + ' 此刻不通' };
+export async function judgeExit(record, current, log = () => {}, { metaLookup = exitMeta } = {}) {
+    if (!isPlainObject(record) || !isPlainObject(current)) {
+        return { verdict: 'unknown', reason: '账本里没有建号隧道或建号 IP' };
+    }
+    const wantSn = String(record.exit || '').trim();
+    const wantIp = String(record.exitIp || '').trim();
+    const curSn = String(current.sn || '').trim();
+    const curIp = String(current.ip || '').trim();
+    if (!wantSn || !wantIp || !isIP(wantIp)) return { verdict: 'unknown', reason: '账本里没有建号隧道或建号 IP' };
+    if (!curSn || curSn !== wantSn) return { verdict: 'foreign', reason: '隧道变了（建号 ' + wantSn + '，现在 ' + (curSn || '缺失') + '）' };
+    if (!curIp || !isIP(curIp)) return { verdict: 'dead', reason: '建号隧道 ' + wantSn + ' 此刻不通' };
     if (curIp === wantIp) return { verdict: 'same', reason: '出口与建号一致', prevIp: wantIp };
+    const lookup = typeof metaLookup === 'function' ? metaLookup : exitMeta;
     const want = record.exitOrg || record.exitCity
         ? { org: String(record.exitOrg || ''), city: String(record.exitCity || ''), region: String(record.exitRegion || ''), country: String(record.exitCountry || '') }
-        : await exitMeta(wantIp);
-    const now = await exitMeta(curIp);
+        : await lookup(wantIp);
+    const now = await lookup(curIp);
     if (!want || !now) return { verdict: 'unknown', reason: '查不到运营商/城市，无法判断（建号 ' + wantIp + '，现在 ' + curIp + '）', prevIp: wantIp };
-    const sameCarrier = normKey(want.org) && normKey(now.org) && normKey(want.org) === normKey(now.org)
-        && normKey(want.city) === normKey(now.city) && normKey(want.country) === normKey(now.country);
+    const wantCountry = normKey(want.country);
+    const nowCountry = normKey(now.country);
+    const countryMatches = (!wantCountry || !nowCountry) ? true : wantCountry === nowCountry;
+    const sameCarrier = Boolean(
+        normKey(want.org)
+        && normKey(now.org)
+        && normKey(want.org) === normKey(now.org)
+        && normKey(want.city)
+        && normKey(want.city) === normKey(now.city)
+        && countryMatches
+    );
     if (sameCarrier) {
         log('出口地址漂移：' + wantIp + ' → ' + curIp + '，' + now.org + ' / ' + now.city + ' 没变，放行');
         return { verdict: 'drift', reason: '同运营商同城市内漂移', prevIp: wantIp, ...now };

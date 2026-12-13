@@ -57,11 +57,24 @@ function safeRelayString(value) {
 }
 
 function stripHostFormatting(rawHost) {
-    let host = safeRelayString(rawHost).trim().toLowerCase();
-    if (host.startsWith('[') && host.endsWith(']')) {
-        host = host.slice(1, -1);
+    let host = safeRelayString(rawHost)
+        .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '')
+        .replace(/[\t\r\n]/g, '')
+        .toLowerCase();
+    if (!host) return '';
+    if (host.includes('://') || host.startsWith('//')) {
+        host = host.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').replace(/^\/\//, '');
     }
-    // Strip IPv6 zone identifier (e.g. fe80::1%en0)
+    const pathCut = host.search(/[/?#\\\s]/);
+    if (pathCut !== -1) host = host.slice(0, pathCut);
+    const atIdx = host.lastIndexOf('@');
+    if (atIdx !== -1) host = host.slice(atIdx + 1);
+    if (host.startsWith('[') && host.includes(']')) {
+        host = host.slice(1, host.indexOf(']'));
+    } else if (host.indexOf(':') !== -1 && host.indexOf(':') === host.lastIndexOf(':')) {
+        host = host.slice(0, host.indexOf(':'));
+    }
+    // Strip IPv6 zone identifier (e.g. fe80::1%en0 or ::1%25lo0)
     const pct = host.indexOf('%');
     if (pct !== -1) host = host.slice(0, pct);
     // Strip trailing DNS root dot
@@ -69,39 +82,86 @@ function stripHostFormatting(rawHost) {
     return host;
 }
 
-function parseIpv4Octets(ip) {
-    if (net.isIP(ip) !== 4) return null;
-    const parts = ip.split('.').map((p) => Number.parseInt(p, 10));
-    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-    return parts;
+/**
+ * Parses standard dotted-quad as well as POSIX inet_aton / WHATWG non-standard
+ * 1..4 segment decimal, octal (0177...), and hex (0x7f...) IPv4 literals.
+ * Returns `[a, b, c, d]` for valid IPv4 literals, `'invalid'` for malformed
+ * numeric-only IPv4 tokens (fail-closed), or `null` for non-IPv4 hostnames.
+ */
+function parseFlexibleIpv4Octets(ip) {
+    if (!ip) return null;
+    if (!/^(?:0x[0-9a-f]+|\d+)(?:\.(?:0x[0-9a-f]+|\d+)){0,3}$/i.test(ip)) {
+        return null;
+    }
+    const rawParts = ip.split('.');
+    if (rawParts.length < 1 || rawParts.length > 4) return 'invalid';
+    const nums = [];
+    for (const part of rawParts) {
+        let val;
+        if (/^0x[0-9a-f]+$/i.test(part)) {
+            val = Number.parseInt(part.slice(2), 16);
+        } else if (part.length > 1 && part.startsWith('0')) {
+            if (!/^0[0-7]+$/.test(part)) return 'invalid';
+            val = Number.parseInt(part, 8);
+        } else if (/^\d+$/.test(part)) {
+            val = Number(part);
+        } else {
+            return 'invalid';
+        }
+        if (!Number.isInteger(val) || val < 0 || val > 0xffffffff) {
+            return 'invalid';
+        }
+        nums.push(val);
+    }
+    if (nums.length === 1) {
+        const [a] = nums;
+        return [(a >>> 24) & 0xff, (a >>> 16) & 0xff, (a >>> 8) & 0xff, a & 0xff];
+    }
+    if (nums.length === 2) {
+        const [a, b] = nums;
+        if (a > 0xff || b > 0xffffff) return 'invalid';
+        return [a, (b >>> 16) & 0xff, (b >>> 8) & 0xff, b & 0xff];
+    }
+    if (nums.length === 3) {
+        const [a, b, c] = nums;
+        if (a > 0xff || b > 0xff || c > 0xffff) return 'invalid';
+        return [a, b, (c >>> 8) & 0xff, c & 0xff];
+    }
+    const [a, b, c, d] = nums;
+    if (a > 0xff || b > 0xff || c > 0xff || d > 0xff) return 'invalid';
+    return [a, b, c, d];
 }
 
 function expandIpv6Words(ip) {
-    if (net.isIP(ip) !== 6) return null;
+    if (!ip || !ip.includes(':')) return null;
     let normalized = ip;
     const lastColon = normalized.lastIndexOf(':');
     if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
-        const v4 = parseIpv4Octets(normalized.slice(lastColon + 1));
-        if (!v4) return null;
+        const v4 = parseFlexibleIpv4Octets(normalized.slice(lastColon + 1));
+        if (!Array.isArray(v4)) return null;
         const hi = ((v4[0] << 8) | v4[1]).toString(16);
         const lo = ((v4[2] << 8) | v4[3]).toString(16);
         normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
     }
     const halves = normalized.split('::');
     if (halves.length > 2) return null;
-    const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
-    const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
-    const fill = halves.length === 2 ? 8 - left.length - right.length : 0;
-    if (fill < 0) return null;
-    const full = halves.length === 2 ? [...left, ...Array(fill).fill('0'), ...right] : left;
-    if (full.length !== 8) return null;
-    const words = full.map((w) => Number.parseInt(w, 16));
-    if (words.some((w) => !Number.isInteger(w) || w < 0 || w > 0xffff)) return null;
-    return words;
+    if (halves.length === 2) {
+        const leftRaw = halves[0] ? halves[0].split(':') : [];
+        const rightRaw = halves[1] ? halves[1].split(':') : [];
+        if (leftRaw.some((g) => !g) || rightRaw.some((g) => !g)) return null;
+        const fill = 8 - leftRaw.length - rightRaw.length;
+        if (fill < 1) return null;
+        const full = [...leftRaw, ...Array(fill).fill('0'), ...rightRaw];
+        if (full.length !== 8 || full.some((w) => !/^[0-9a-f]{1,4}$/i.test(w))) return null;
+        return full.map((w) => Number.parseInt(w, 16));
+    }
+    const full = normalized.split(':');
+    if (full.length !== 8 || full.some((w) => !/^[0-9a-f]{1,4}$/i.test(w))) return null;
+    return full.map((w) => Number.parseInt(w, 16));
 }
 
 function classifyIpv4Address(octets) {
-    const [a, b] = octets;
+    const [a, b, c] = octets;
     if (a === 127) return 'loopback';
     if (a === 0) return 'loopback'; // 0.0.0.0/8 ("this host" / unspecified)
     if (a === 10) return 'rfc1918';
@@ -109,7 +169,18 @@ function classifyIpv4Address(octets) {
     if (a === 192 && b === 168) return 'rfc1918';
     if (a === 169 && b === 254) return 'link-local';
     if (a === 100 && b >= 64 && b <= 127) return 'cgnat';
+    if (a === 198 && (b === 18 || b === 19)) return 'rfc1918'; // RFC 2544 benchmark
+    if (a === 192 && b === 0 && c === 0) return 'rfc1918'; // RFC 6890 IETF protocol assignments
     return null;
+}
+
+function classifyIpv6WordPairAsIpv4(hiWord, loWord) {
+    return classifyIpv4Address([
+        (hiWord >> 8) & 0xff,
+        hiWord & 0xff,
+        (loWord >> 8) & 0xff,
+        loWord & 0xff
+    ]);
 }
 
 /**
@@ -119,11 +190,21 @@ function classifyIpv4Address(octets) {
 export function classifyPrivateOrLoopbackHost(rawHost) {
     const host = stripHostFormatting(rawHost);
     if (!host) return 'loopback';
-    if (host === 'localhost' || host.endsWith('.localhost')) {
+    if (
+        host === 'localhost'
+        || host.endsWith('.localhost')
+        || host === 'ip6-localhost'
+        || host.endsWith('.ip6-localhost')
+        || host === 'ip6-loopback'
+        || host.endsWith('.ip6-loopback')
+    ) {
         return 'loopback';
     }
-    const v4 = parseIpv4Octets(host);
-    if (v4) {
+    const v4 = parseFlexibleIpv4Octets(host);
+    if (v4 === 'invalid') {
+        return 'loopback';
+    }
+    if (Array.isArray(v4)) {
         return classifyIpv4Address(v4);
     }
     const v6 = expandIpv6Words(host);
@@ -133,14 +214,44 @@ export function classifyPrivateOrLoopbackHost(rawHost) {
         const isLoopback = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
             && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1;
         if (isLoopback) return 'loopback'; // ::1
-        // IPv4-mapped (::ffff:a.b.c.d) or IPv4-compatible (::a.b.c.d)
+        // IPv4-mapped (::ffff:a.b.c.d)
         const isV4Mapped = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
             && v6[4] === 0 && v6[5] === 0xffff;
         if (isV4Mapped) {
-            return classifyIpv4Address([
-                (v6[6] >> 8) & 0xff, v6[6] & 0xff,
-                (v6[7] >> 8) & 0xff, v6[7] & 0xff
-            ]);
+            return classifyIpv6WordPairAsIpv4(v6[6], v6[7]);
+        }
+        // IPv4-compatible (::a.b.c.d / ::7f00:1, where low 32 bits != 0 and != 1)
+        const isV4Compatible = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
+            && v6[4] === 0 && v6[5] === 0 && (v6[6] !== 0 || v6[7] > 1);
+        if (isV4Compatible) {
+            return classifyIpv6WordPairAsIpv4(v6[6], v6[7]);
+        }
+        // SIIT IPv4-translated (::ffff:0:a.b.c.d, RFC 2765)
+        const isSiit = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
+            && v6[4] === 0xffff && v6[5] === 0;
+        if (isSiit) {
+            return classifyIpv6WordPairAsIpv4(v6[6], v6[7]);
+        }
+        // RFC 6052 Well-Known NAT64 (64:ff9b::/96)
+        const isWellKnownNat64 = v6[0] === 0x0064 && v6[1] === 0xff9b
+            && v6[2] === 0 && v6[3] === 0 && v6[4] === 0 && v6[5] === 0;
+        if (isWellKnownNat64) {
+            return classifyIpv6WordPairAsIpv4(v6[6], v6[7]);
+        }
+        // RFC 8215 Local-Use NAT64 (64:ff9b:1::/48 — always private/local translation space)
+        const isLocalUseNat64 = v6[0] === 0x0064 && v6[1] === 0xff9b && v6[2] === 0x0001;
+        if (isLocalUseNat64) {
+            return classifyIpv6WordPairAsIpv4(v6[6], v6[7])
+                || classifyIpv6WordPairAsIpv4(v6[3], ((v6[4] & 0xff00) | (v6[5] & 0x00ff)))
+                || 'rfc1918';
+        }
+        // RFC 3056 6to4 (2002:WWXX:YYZZ::/16)
+        if (v6[0] === 0x2002) {
+            return classifyIpv6WordPairAsIpv4(v6[1], v6[2]);
+        }
+        // RFC 6666 Discard-Only Prefix (100::/64)
+        if (v6[0] === 0x0100 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0) {
+            return 'rfc1918';
         }
         // Link-local fe80::/10
         if ((v6[0] & 0xffc0) === 0xfe80) return 'link-local';
@@ -206,6 +317,10 @@ function resolveDirectLoopbackConnectHost(rawHost) {
     const clean = stripHostFormatting(rawHost);
     if (!clean || clean === 'localhost' || clean.endsWith('.localhost') || clean === '0.0.0.0') {
         return '127.0.0.1';
+    }
+    const v4 = parseFlexibleIpv4Octets(clean);
+    if (Array.isArray(v4)) {
+        return v4[0] === 0 ? '127.0.0.1' : `${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}`;
     }
     if (clean === '::1' || clean === '0:0:0:0:0:0:0:1' || clean === '::') {
         return '::1';

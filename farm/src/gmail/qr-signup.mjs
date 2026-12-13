@@ -84,19 +84,31 @@ function appendLedger(rec) {
     } catch (e) { return false; }
 }
 
-/** 从页面上的 data:image/png 解出二维码内容 */
+/** 从页面上的 data:image/png 或整页 PNG 截图解出二维码内容 */
 export async function decodeQrFromPage(page) {
     if (!PNG || !jsQR) return '';
-    const b64 = await page.evaluate(() => {
-        const im = Array.from(document.querySelectorAll('img')).find((x) => (x.src || '').startsWith('data:image/png'));
-        return im ? im.src.split(',')[1] : null;
-    }).catch(() => null);
-    if (!b64) return '';
+    const b64List = await page.evaluate(() => (
+        Array.from(document.querySelectorAll('img'))
+            .filter((x) => (x.src || '').startsWith('data:image/png'))
+            .map((x) => x.src.split(',')[1])
+            .filter(Boolean)
+    )).catch(() => null);
+    if (Array.isArray(b64List)) {
+        for (const b64 of b64List) {
+            try {
+                const png = PNG.sync.read(Buffer.from(b64, 'base64'));
+                const q = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
+                if (q && q.data) return q.data;
+            } catch (e) { /* 继续尝试下一张或落到整页截图兜底 */ }
+        }
+    }
     try {
-        const png = PNG.sync.read(Buffer.from(b64, 'base64'));
-        const q = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
-        return q && q.data ? q.data : '';
-    } catch (e) { return ''; }
+        const shot = await page.screenshot({ type: 'png' });
+        const png2 = PNG.sync.read(shot);
+        const q2 = jsQR(new Uint8ClampedArray(png2.data), png2.width, png2.height);
+        if (q2 && q2.data) return q2.data;
+    } catch (e) { /* 忽略 */ }
+    return '';
 }
 
 export async function waitForQr(page, { tries = 18, gapMs = 2500 } = {}) {
@@ -257,28 +269,50 @@ export async function assertFingerprintCoherent(page, { log = () => {} } = {}) {
     const probe = await page.evaluate(() => ({
         ua: navigator.userAgent || '',
         platform: navigator.platform || '',
-        cores: navigator.hardwareConcurrency || 0,
+        cores: navigator.hardwareConcurrency,
     })).catch(() => null);
     if (!probe) { log('⚠ 指纹自检读不到，跳过'); return { ok: true, skipped: true }; }
 
-    const isMacUa = /Macintosh|Mac OS X/i.test(probe.ua) || /Mac/i.test(probe.platform);
+    const ua = String(probe.ua || '');
+    const plat = String(probe.platform || '');
+    const cores = probe.cores;
+
+    const uaIsMac = /Macintosh|Mac OS X/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua);
+    const uaIsWin = /Windows NT/i.test(ua);
+    const uaIsLinux = /\bLinux\b/i.test(ua) && !/Android/i.test(ua);
+    const platIsMac = /^Mac/i.test(plat);
+    const platIsWin = /^Win/i.test(plat);
+    const platIsLinux = /^Linux/i.test(plat);
+
     const problems = [];
-    // Apple Silicon 最多 8~16 核（M3 Ultra 才 32，但那不是 UA 里会出现的消费机型组合）
-    if (isMacUa && probe.cores > 16) {
-        problems.push('macOS UA 但 hardwareConcurrency=' + probe.cores + '（Apple Silicon 不可能）');
+    if (
+        (uaIsMac && (platIsWin || platIsLinux))
+        || (uaIsWin && (platIsMac || platIsLinux))
+        || (uaIsLinux && (platIsMac || platIsWin))
+    ) {
+        problems.push('UA 与 navigator.platform 跨系统矛盾（platform=' + plat + '）');
     }
-    // Windows 消费机型上限放宽到 32（HEDT/工作站存在）
-    if (!isMacUa && probe.cores > 32) {
-        problems.push('hardwareConcurrency=' + probe.cores + ' 超出常见消费机型');
+    if (typeof cores !== 'number' || !Number.isInteger(cores) || cores < 1) {
+        problems.push('hardwareConcurrency=' + String(cores) + ' 非法（必须为正整数）');
+    } else {
+        const isMacUa = uaIsMac || platIsMac;
+        // Apple Silicon 最多 8~16 核（M3 Ultra 才 32，但那不是 UA 里会出现的消费机型组合）
+        if (isMacUa && cores > 16) {
+            problems.push('macOS UA 但 hardwareConcurrency=' + cores + '（Apple Silicon 不可能）');
+        }
+        // Windows/Linux 消费机型上限放宽到 32（HEDT/工作站存在）
+        if (!isMacUa && cores > 32) {
+            problems.push('hardwareConcurrency=' + cores + ' 超出常见消费机型');
+        }
     }
     if (problems.length) {
-        const msg = '指纹不自洽：' + problems.join('；') + '（ua=' + probe.ua.slice(0, 60) + '）';
+        const msg = '指纹不自洽：' + problems.join('；') + '（ua=' + ua.slice(0, 60) + '）';
         log('✗ ' + msg);
         const err = new Error(msg);
         err.code = 'FINGERPRINT_INCOHERENT';
         throw err;
     }
-    log('指纹自检通过：cores=' + probe.cores + ' platform=' + probe.platform);
-    return { ok: true, cores: probe.cores, platform: probe.platform };
+    log('指纹自检通过：cores=' + cores + ' platform=' + plat);
+    return { ok: true, cores, platform: plat };
 }
 

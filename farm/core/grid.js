@@ -61,7 +61,7 @@ export async function sliceGrid(page, box, opts = {}) {
  * @param {{rows?:number, cols?:number}} [opts]
  */
 export function cellCenters(box, indexes, { rows = 3, cols = 3 } = {}) {
-    if (!box || !(box.width > 0)) return [];
+    if (!box || !(box.width > 0) || !(box.height > 0)) return [];
     const cw = box.width / cols;
     const ch = box.height / rows;
     return indexes.map((i) => ({

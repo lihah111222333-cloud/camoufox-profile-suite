@@ -52,6 +52,24 @@ function getStringPrefSafe(key, fallback = "") {
   }
 }
 
+function safeNum(v) {
+  if (typeof v === "symbol") return NaN;
+  try {
+    return Number(v);
+  } catch {
+    return NaN;
+  }
+}
+
+function safeStr(v) {
+  if (v === null || v === undefined || typeof v === "symbol") return "";
+  try {
+    return String(v);
+  } catch {
+    return "";
+  }
+}
+
 // ---- 稳定设备标识派生：与真机同形态（64 位小写 hex）----
 function fnv1a32(str, seed) {
   let h = seed >>> 0;
@@ -110,7 +128,7 @@ function readSyncConfigFromPrefs() {
     swapUrl,
     width: num(getIntPrefSafe("camoufox.camera.width", 640), 640),
     height: num(getIntPrefSafe("camoufox.camera.height", 480), 480),
-    fps: Math.min(60, num(getIntPrefSafe("camoufox.camera.fps", 30), 30)),
+    fps: Math.min(30, num(getIntPrefSafe("camoufox.camera.fps", 30), 30)),
     label: getStringPrefSafe("camoufox.camera.label", "FaceTime HD Camera"),
     deviceId,
     groupId: (() => {
@@ -1639,12 +1657,14 @@ export class CamInjChild extends JSWindowActorChild {
       };
       // Defensive clamp against out-of-range config.json dimensions (e.g. width=100000)
       // 与 bootstrap 的 CAP_MAX_* 保持一致（1280×720@30）
-      const capW = Math.max(160, Math.min(1280, Number(merged.maxWidth) > 0 ? Math.round(merged.maxWidth) : 1280));
-      const capH = Math.max(120, Math.min(720, Number(merged.maxHeight) > 0 ? Math.round(merged.maxHeight) : 720));
-      const rawW = Number(merged.width);
-      const rawH = Number(merged.height);
-      const clampedW = Math.max(160, Math.min(capW, Number.isFinite(rawW) && rawW > 0 ? Math.round(rawW) : 640));
-      const clampedH = Math.max(120, Math.min(capH, Number.isFinite(rawH) && rawH > 0 ? Math.round(rawH) : 480));
+      const rawMaxW = safeNum(merged.maxWidth);
+      const rawMaxH = safeNum(merged.maxHeight);
+      const capW = Math.max(160, Math.min(1280, Number.isFinite(rawMaxW) && rawMaxW > 0 ? Math.round(rawMaxW) : 1280));
+      const capH = Math.max(120, Math.min(720, Number.isFinite(rawMaxH) && rawMaxH > 0 ? Math.round(rawMaxH) : 720));
+      const rawW = safeNum(merged.width);
+      const rawH = safeNum(merged.height);
+      const clampedW = Math.max(160, Math.min(capW, Number.isFinite(rawW) && rawW >= 1 ? Math.round(rawW) : 640));
+      const clampedH = Math.max(120, Math.min(capH, Number.isFinite(rawH) && rawH >= 1 ? Math.round(rawH) : 480));
       if (clampedW !== rawW || clampedH !== rawH) {
         this._kernelDiag.configClamped = {
           requested: [rawW, rawH],
@@ -1654,15 +1674,24 @@ export class CamInjChild extends JSWindowActorChild {
       } else {
         this._kernelDiag.configClamped = null;
       }
+      const rawCount =
+        merged.videoInputCount === undefined ||
+        merged.videoInputCount === null ||
+        merged.videoInputCount === "" ||
+        typeof merged.videoInputCount === "boolean"
+          ? NaN
+          : safeNum(merged.videoInputCount);
+      const isZeroCamera = Number.isInteger(rawCount) && rawCount === 0;
+      merged.videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : 1;
       merged.width = clampedW;
       merged.height = clampedH;
-      merged.maxWidth = Number(merged.videoInputCount) === 0 ? 0 : capW;
-      merged.maxHeight = Number(merged.videoInputCount) === 0 ? 0 : capH;
-      const rawMaxFps = Number(merged.maxFps);
-      const capFps = Math.max(1, Math.min(30, Number.isFinite(rawMaxFps) && rawMaxFps > 0 ? Number(rawMaxFps.toFixed(4)) : 30));
-      merged.maxFps = Number(merged.videoInputCount) === 0 ? 0 : capFps;
-      const rawFps = Number(merged.fps);
-      merged.fps = Math.max(1, Math.min(capFps, Number.isFinite(rawFps) && rawFps > 0 ? Number(rawFps.toFixed(4)) : 30));
+      merged.maxWidth = isZeroCamera ? 0 : capW;
+      merged.maxHeight = isZeroCamera ? 0 : capH;
+      const rawMaxFps = safeNum(merged.maxFps);
+      const capFps = Math.max(1, Math.min(30, Number.isFinite(rawMaxFps) && rawMaxFps >= 1 ? Number(rawMaxFps.toFixed(4)) : 30));
+      merged.maxFps = isZeroCamera ? 0 : capFps;
+      const rawFps = safeNum(merged.fps);
+      merged.fps = Math.max(1, Math.min(capFps, Number.isFinite(rawFps) && rawFps >= 1 ? Number(rawFps.toFixed(4)) : 30));
       this._cfg = merged;
       if (!this._constraintsApplied) {
         this._outWidth = this._cfg.width;
@@ -4270,8 +4299,8 @@ export class CamInjChild extends JSWindowActorChild {
       const hasMin = raw.min !== undefined && raw.min !== null;
       const hasMax = raw.max !== undefined && raw.max !== null;
 
-      const minReq = hasMin ? Number(raw.min) : null;
-      const maxReq = hasMax ? Number(raw.max) : null;
+      const minReq = hasMin ? safeNum(raw.min) : null;
+      const maxReq = hasMax ? safeNum(raw.max) : null;
       if ((hasMin && (!Number.isFinite(minReq) || minReq <= 0)) ||
           (hasMax && (!Number.isFinite(maxReq) || maxReq <= 0))) {
         return { error: { constraint: name, message: `Invalid ${name} range constraint` } };
@@ -4291,12 +4320,12 @@ export class CamInjChild extends JSWindowActorChild {
       }
 
       if (hasExact) {
-        const exactVal = Number(raw.exact);
+        const exactVal = safeNum(raw.exact);
         if (!Number.isFinite(exactVal) || exactVal <= 0 || exactVal < lo - eps || exactVal > hi + eps) {
           return {
             error: {
               constraint: name,
-              message: `${name}.exact=${raw.exact} outside supported range [${lo}, ${hi}]`,
+              message: `${name}.exact=${safeStr(raw.exact) || "[invalid]"} outside supported range [${lo}, ${hi}]`,
             },
           };
         }
@@ -4305,7 +4334,7 @@ export class CamInjChild extends JSWindowActorChild {
           return {
             error: {
               constraint: name,
-              message: `${name}.exact=${raw.exact} outside integer range [${lo}, ${hi}]`,
+              message: `${name}.exact=${safeStr(raw.exact) || "[invalid]"} outside integer range [${lo}, ${hi}]`,
             },
           };
         }
@@ -4321,7 +4350,7 @@ export class CamInjChild extends JSWindowActorChild {
       }
 
       if (hasIdeal) {
-        const idealVal = Number(raw.ideal);
+        const idealVal = safeNum(raw.ideal);
         if (Number.isFinite(idealVal) && idealVal > 0) {
           const clamped = Math.max(lo, Math.min(hi, idealVal));
           return {

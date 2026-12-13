@@ -152,11 +152,18 @@ export async function readIdentity({
     // 并发太高时部分请求会直接抛错，于是「全部样本失败 → no-valid-votes」。
     // 宁可慢一点，也不要让采样因为自己把服务打满而失败。
     const askOne = async (b64, prompt, maxTokens, v = vision) => {
-        const timeout = new Promise((resolve) => setTimeout(() => resolve({ ok: false, reason: 'timeout' }), 120000));
-        return Promise.race([
-            v.askJson({ imageBase64: b64, prompt, maxTokens }).catch(() => ({ ok: false, reason: 'throw' })),
-            timeout,
-        ]);
+        let timer = null;
+        const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => resolve({ ok: false, reason: 'timeout' }), 120000);
+        });
+        try {
+            return await Promise.race([
+                v.askJson({ imageBase64: b64, prompt, maxTokens }).catch(() => ({ ok: false, reason: 'throw' })),
+                timeout,
+            ]);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
     };
     const askBatch = async (b64, prompt, maxTokens, n, concurrency = 2, v = vision) => {
         const out = [];
@@ -298,7 +305,7 @@ export function tileFromBgPosition(bgPosition) {
     const m = /(-?\d+(?:\.\d+)?)px\s+(-?\d+(?:\.\d+)?)px/.exec(String(bgPosition || ''));
     if (!m) return null;
     const x = Number(m[1]);
-    return Number.isFinite(x) ? Math.round(-x / 200) : null;
+    return Number.isFinite(x) ? (Math.round(-x / 200) || 0) : null;
 }
 
 /**

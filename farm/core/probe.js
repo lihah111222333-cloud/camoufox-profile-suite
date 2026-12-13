@@ -112,14 +112,20 @@ export function detectRegionVariant(signupUrl, finalUrl) {
         const a = new URL(signupUrl);
         const b = new URL(finalUrl);
         if (a.host !== b.host) return { region: null, samePage: false, crossHost: true };
-        const m = /^\/([a-z]{2}(?:[-_][a-z]{2,4})?)(\/|$)/i.exec(b.pathname);
-        const seg = m ? m[1].toLowerCase() : null;
-        // 常见地区前缀形态：vi_vn / vn-vi / en-us / ja-jp / us
-        const looksRegional = seg && (/^[a-z]{2}[-_][a-z]{2,4}$/.test(seg) || /^(us|uk|vn|jp|kr|sg|th|id|ph|my|br|mx|de|fr|nl|au|ca)$/.test(seg));
-        if (!looksRegional) return { region: null, samePage: a.pathname === b.pathname };
-        const restA = a.pathname.replace(/^\/[a-z]{2}([-_][a-z]{2,4})?/i, '') || '/';
-        const restB = b.pathname.replace(/^\/[a-z]{2}([-_][a-z]{2,4})?/i, '') || '/';
-        return { region: seg, samePage: restA === restB };
+        const isRegionalSeg = (s) => Boolean(
+            s && (/^[a-z]{2}[-_][a-z]{2,4}$/.test(s) || /^(us|uk|vn|jp|kr|sg|th|id|ph|my|br|mx|de|fr|nl|au|ca)$/.test(s))
+        );
+        const parsePath = (pathname) => {
+            const m = /^\/([a-z]{2}(?:[-_][a-z]{2,4})?)(?=\/|$)/i.exec(pathname);
+            const seg = m ? m[1].toLowerCase() : null;
+            if (!isRegionalSeg(seg)) return { region: null, rest: pathname.replace(/\/+$/, '') || '/' };
+            const rest = pathname.slice(m[0].length).replace(/\/+$/, '') || '/';
+            return { region: seg, rest };
+        };
+        const pa = parsePath(a.pathname);
+        const pb = parsePath(b.pathname);
+        if (!pb.region) return { region: null, samePage: a.pathname === b.pathname };
+        return { region: pb.region, samePage: pa.rest === pb.rest };
     } catch { return { region: null, samePage: false }; }
 }
 

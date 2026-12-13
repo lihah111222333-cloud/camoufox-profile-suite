@@ -528,6 +528,17 @@ async function getOrCreateSharedBrowser(options) {
     });
     const profilesDir = resolveProfilesRoot(options.profilesDir || getDefaultProfilesDirectory());
     const env = buildNativeLogEnvironment(options.env);
+    const sharedFirefoxUserPrefs = applyDeterministicCanvasNoisePrefs(
+        options.firefox_user_prefs,
+        canvasNoise
+    );
+    const normalizedPrefsEntries = Object.keys(sharedFirefoxUserPrefs)
+        .sort()
+        .map((k) => [k, sharedFirefoxUserPrefs[k]]);
+    const normalizedCpu =
+        options.cpu && typeof options.cpu === 'object' && !Array.isArray(options.cpu)
+            ? Object.fromEntries(Object.keys(options.cpu).sort().map((k) => [k, options.cpu[k]]))
+            : null;
     const configKey = JSON.stringify({
         os: targetOs,
         profilesDir,
@@ -535,6 +546,9 @@ async function getOrCreateSharedBrowser(options) {
         cloudMode,
         humanize,
         canvas_noise: canvasNoise,
+        webgl_config: options.webgl_config || null,
+        cpu: normalizedCpu,
+        firefox_user_prefs: normalizedPrefsEntries,
         env
     });
 
@@ -553,10 +567,6 @@ async function getOrCreateSharedBrowser(options) {
             canvas_noise: canvasNoise
         });
 
-        const sharedFirefoxUserPrefs = applyDeterministicCanvasNoisePrefs(
-            options.firefox_user_prefs,
-            canvasNoise
-        );
         const browser = await launchFn({
             os: targetOs,
             headless,
@@ -1626,7 +1636,18 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
             }
 
             if (useSharedBrowser) {
-                const sharedWebgl = resolvedWebglConfig;
+                const presetWebglPair =
+                    !resolvedCanvasNoise &&
+                    typeof callerFingerprintPreset?.webgl?.unmaskedVendor === 'string' &&
+                    callerFingerprintPreset.webgl.unmaskedVendor &&
+                    typeof callerFingerprintPreset?.webgl?.unmaskedRenderer === 'string' &&
+                    callerFingerprintPreset.webgl.unmaskedRenderer
+                        ? [
+                              callerFingerprintPreset.webgl.unmaskedVendor,
+                              callerFingerprintPreset.webgl.unmaskedRenderer
+                          ]
+                        : undefined;
+                const sharedWebgl = resolvedWebglConfig || presetWebglPair;
                 const sharedCpu = resolvedCpu;
                 const sharedPrefs =
                     headless || cloudMode || normalizeShortOs(targetOs) !== normalizeShortOs(process.platform)

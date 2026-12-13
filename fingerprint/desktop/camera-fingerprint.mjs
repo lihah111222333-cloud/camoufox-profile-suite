@@ -548,13 +548,37 @@ const readExistingFacecamConfig = (dir) => {
     }
 };
 
+const safeNum = (v) => {
+    if (typeof v === 'symbol') return NaN;
+    try {
+        return Number(v);
+    } catch {
+        return NaN;
+    }
+};
+
+const safeStr = (v) => {
+    if (v === null || v === undefined || typeof v === 'symbol') return '';
+    try {
+        return String(v);
+    } catch {
+        return '';
+    }
+};
+
+const safePositiveInt = (v, fallback, max = Infinity) => {
+    const n = safeNum(v);
+    if (!Number.isFinite(n) || n < 1) return fallback;
+    return Math.min(max, Math.round(n));
+};
+
 const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
     const profileKey = profileId;
     const facecamRoot = opts.facecamRoot || FACECAM_ROOT;
     const dir = getFacecamDir(profileId, facecamRoot);
-    const width = Number(cameraOptions?.width) > 0 ? Math.round(Number(cameraOptions.width)) : 640;
-    const height = Number(cameraOptions?.height) > 0 ? Math.round(Number(cameraOptions.height)) : 480;
-    const fps = Number(cameraOptions?.fps) > 0 ? Math.min(60, Math.round(Number(cameraOptions.fps))) : 30;
+    const width = safePositiveInt(cameraOptions?.width, 640, 1280);
+    const height = safePositiveInt(cameraOptions?.height, 480, 720);
+    const fps = safePositiveInt(cameraOptions?.fps, 30, 30);
 
     // Always read existing config.json so packSource, recordingBatch, and custom fields are
     // preserved across every write even when opts.preset is passed on browser launch.
@@ -589,9 +613,9 @@ const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
         label = cameraModel.label || explicitOptLabel || 'FaceTime HD Camera';
     }
 
-    const existingMaxW = Number(existingCfg?.maxWidth) > 0 ? Math.round(Number(existingCfg.maxWidth)) : 0;
-    const existingMaxH = Number(existingCfg?.maxHeight) > 0 ? Math.round(Number(existingCfg.maxHeight)) : 0;
-    const existingMaxFps = Number(existingCfg?.maxFps) > 0 ? Math.round(Number(existingCfg.maxFps)) : 0;
+    const existingMaxW = safePositiveInt(existingCfg?.maxWidth, 0);
+    const existingMaxH = safePositiveInt(existingCfg?.maxHeight, 0);
+    const existingMaxFps = safePositiveInt(existingCfg?.maxFps, 0);
 
     const maxWidth = videoInputCount === 0
         ? 0
@@ -625,27 +649,27 @@ const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
     const cameraModelExpectedLabels = cameraModelValidation.expectedLabels;
     const cameraModelError = cameraModel.validationError || cameraModelValidation.reason || null;
     const ids = deriveCameraIds(profileKey);
-    const rawMode = String(cameraOptions?.mode || diskCfg?.mode || 'pack').trim().toLowerCase();
+    const rawMode = safeStr(cameraOptions?.mode || diskCfg?.mode || 'pack').trim().toLowerCase();
     const mode = rawMode === 'live' ? 'live' : 'pack';
-    const rawCap = String(cameraOptions?.liveCapture || diskCfg?.liveCapture || 'daemon').trim().toLowerCase();
+    const rawCap = safeStr(cameraOptions?.liveCapture || diskCfg?.liveCapture || 'daemon').trim().toLowerCase();
     const liveCapture = rawCap === 'browser' ? 'browser' : 'daemon';
-    const rawLiveUrl = String(cameraOptions?.liveUrl || diskCfg?.liveUrl || 'http://127.0.0.1:18765/stream.bin').trim();
+    const rawLiveUrl = safeStr(cameraOptions?.liveUrl || diskCfg?.liveUrl || 'http://127.0.0.1:18765/stream.bin').trim();
     const liveUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawLiveUrl)
         ? rawLiveUrl
         : 'http://127.0.0.1:18765/stream.bin';
-    const rawSwapUrl = String(
+    const rawSwapUrl = safeStr(
         cameraOptions?.swapUrl || diskCfg?.swapUrl || liveUrl.replace(/\/stream\.bin(?:\?.*)?$/i, '/swap')
     ).trim();
     const swapUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawSwapUrl)
         ? rawSwapUrl
         : 'http://127.0.0.1:18765/swap';
-    const rawPackSource = String(
+    const rawPackSource = safeStr(
         opts?.packSource || cameraOptions?.packSource || diskCfg?.packSource || ''
     ).trim().toLowerCase();
     const packSource = rawPackSource === 'diffusion' || rawPackSource === 'legacy'
         ? rawPackSource
         : (localDiffMeta ? 'diffusion' : null);
-    const recordingBatch = String(
+    const recordingBatch = safeStr(
         opts?.recordingBatch || cameraOptions?.recordingBatch || diskCfg?.recordingBatch || localDiffMeta?.recordingBatch || ''
     ).trim() || null;
 
@@ -924,9 +948,11 @@ export const writeFacecamAction = (profileId, action, ms = 1500, opts = {}) => {
     const dir = getFacecamDir(profileId, opts.facecamRoot || FACECAM_ROOT);
     const actionPath = path.join(dir, 'action');
     if (!fs.existsSync(dir)) return { ok: false, path: actionPath };
-    const payload = action === 'reset'
+    const actStr = safeStr(action);
+    const msNum = safeNum(ms);
+    const payload = actStr === 'reset'
         ? ''
-        : JSON.stringify({ action: String(action), ms: Number(ms) > 0 ? Number(ms) : 1500, ts: Date.now() });
+        : JSON.stringify({ action: actStr, ms: Number.isFinite(msNum) && msNum > 0 ? msNum : 1500, ts: Date.now() });
     writeFileAtomicSync(actionPath, payload);
     return { ok: true, path: actionPath };
 };

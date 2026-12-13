@@ -81,9 +81,14 @@ export function toWindowPoint(devX, devY) {
 /** 设备坐标点击（走 /v1/input/touch 真实触控） */
 export async function tapDevice(devX, devY, { log = () => {} } = {}) {
   // ★ API 的 /v1/input/touch 收的是归一化坐标（0..1），不是设备像素；
-  //   传像素会返回 {code:failed, message:'normalized coordinates ...'}。
-  const nx = +(devX / 393).toFixed(4);
-  const ny = +(devY / 852).toFixed(4);
+  //   传像素或越界值会返回 {code:failed, message:'normalized coordinates ...'}。
+  if (typeof devX !== 'number' || typeof devY !== 'number' || !Number.isFinite(devX) || !Number.isFinite(devY)) {
+    log('vphone: invalid tap (' + String(devX) + ',' + String(devY) + ')');
+    return false;
+  }
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  const nx = +clamp01(devX / 393).toFixed(4);
+  const ny = +clamp01(devY / 852).toFixed(4);
   const body = { phase: 'down', x: nx, y: ny };
   const a = await api('POST', '/v1/input/touch', body);
   await sleep(80);

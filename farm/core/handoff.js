@@ -27,7 +27,7 @@ export const HANDOFF_STATE = Object.freeze({
     FAILED_OR_EXPIRED: 'FAILED_OR_EXPIRED'
 });
 
-const CHALLENGE_URL_RE = /arkose|recaptcha|hcaptcha|turnstile|captcha/i;
+const CHALLENGE_URL_RE = /arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i;
 
 export function createHandoffStore({ file } = {}) {
     const p = file || path.join(process.cwd(), 'farm', 'state', 'handoffs.jsonl');
@@ -123,9 +123,9 @@ export function createHandoffController({ store, ttlMs = 5 * 60 * 1000, pollMs =
             return { resumed: false, evidence };
         },
 
-        /** 判定某次回执里是否有「业务提交」成功（排除挑战类接口） */
+        /** 判定某次回执里是否有「业务提交」成功（2xx/3xx，排除挑战类接口） */
         isBusinessReceipt(posts = []) {
-            return (posts || []).some((p) => p.status >= 200 && p.status < 300 && !CHALLENGE_URL_RE.test(String(p.url || '')));
+            return (posts || []).some((p) => p.status >= 200 && p.status < 400 && !CHALLENGE_URL_RE.test(String(p.url || '')));
         },
     };
 }

@@ -21,17 +21,21 @@ export const QR_SCAN_TIMEOUT_MS = Number(process.env.QR_SCAN_TIMEOUT_MS || 60000
 /** 从页面上任意 data:image/png 的 <img> 里解出二维码内容 */
 export async function decodeQrFromPage(page) {
     if (!jsQR || !PNG) return '';
-    const b64 = await page.evaluate(() => {
-        const im = Array.from(document.querySelectorAll('img')).find((x) => (x.src || '').startsWith('data:image/png'));
-        return im ? im.src.split(',')[1] : null;
-    }).catch(() => null);
-    // 主路径：页面里以 data:image/png 内联的二维码
-    if (b64) {
-        try {
-            const png = PNG.sync.read(Buffer.from(b64, 'base64'));
-            const q = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
-            if (q && q.data) return q.data;
-        } catch (e) { /* 落到截图兜底 */ }
+    const b64List = await page.evaluate(() => (
+        Array.from(document.querySelectorAll('img'))
+            .filter((x) => (x.src || '').startsWith('data:image/png'))
+            .map((x) => x.src.split(',')[1])
+            .filter(Boolean)
+    )).catch(() => null);
+    // 主路径：遍历页面里所有以 data:image/png 内联的图片（避免前序非二维码小图标遮蔽真二维码）
+    if (Array.isArray(b64List)) {
+        for (const b64 of b64List) {
+            try {
+                const png = PNG.sync.read(Buffer.from(b64, 'base64'));
+                const q = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
+                if (q && q.data) return q.data;
+            } catch (e) { /* 继续尝试下一张或落到截图兜底 */ }
+        }
     }
     // SCREENSHOT_FALLBACK：新版页面二维码不一定再是 data:image/png（可能是 canvas/blob），
     // 这时直接对整页截图再解码。实测整页截图（1360x812）能稳定解出。

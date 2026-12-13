@@ -4748,7 +4748,7 @@ export function parseDeviceSmsChallenge({ text = '', links = [] } = {}) {
     const rawText = String(text || '');
     for (const href of Array.isArray(links) ? links : []) {
         const raw = String(href || '');
-        const m = /^sms(t o)?:([^?]+)(?:\?(?:body=)?(.+))?$/i.exec(raw);
+        const m = /^sms(to)?:([^?]+)(?:\?(?:body=)?(.+))?$/i.exec(raw);
         if (m) {
             const number = decodeURIComponent(m[2] || '').trim();
             const message = decodeURIComponent((m[3] || '').replace(/\+/g, ' ')).trim();
@@ -16090,9 +16090,11 @@ async function reverifyAdminGateSessionOnline(state, { force = false } = {}) {
                 // Sliding renewal: refresh 7-day HMAC-bound local session whenever gateway confirms active admin session
                 const renewedAt = Date.now();
                 const nextExpiresAt = renewedAt + ADMIN_GATE_SESSION_TTL_MS;
-                const renewedCookie = meRes.setCookie
-                    ? String(meRes.setCookie).split(';')[0].trim() || session.cookie
-                    : session.cookie;
+                const headerCookie = extractCloudSessionCookieFromHeaders(meRes.headers);
+                const fallbackSetCookie = !headerCookie && meRes.setCookie
+                    ? String(meRes.setCookie).split(';')[0].trim()
+                    : '';
+                const renewedCookie = headerCookie || fallbackSetCookie || session.cookie;
                 const nextSession = {
                     username: String(meRes.json?.user?.username || session.username).trim(),
                     role: String(meRes.json?.user?.role || session.role).trim().toLowerCase(),
@@ -18177,15 +18179,21 @@ if res.returncode != 0:
                 last_timezone: clearStaleGeo
                     ? null
                     : (incoming.last_timezone !== undefined ? incoming.last_timezone : (existing?.last_timezone ?? null)),
-                last_lat: (clearStaleGeo || ipChanged)
-                    ? (incoming.last_lat !== undefined ? incoming.last_lat : null)
-                    : (incoming.last_lat !== undefined ? incoming.last_lat : (existing?.last_lat ?? null)),
-                last_lon: (clearStaleGeo || ipChanged)
-                    ? (incoming.last_lon !== undefined ? incoming.last_lon : null)
-                    : (incoming.last_lon !== undefined ? incoming.last_lon : (existing?.last_lon ?? null)),
-                last_reputation: (clearStaleGeo || ipChanged)
-                    ? (incoming.last_reputation !== undefined ? incoming.last_reputation : null)
-                    : (incoming.last_reputation !== undefined ? incoming.last_reputation : (existing?.last_reputation ?? null)),
+                last_lat: clearStaleGeo
+                    ? null
+                    : (ipChanged
+                        ? (incoming.last_lat !== undefined ? incoming.last_lat : null)
+                        : (incoming.last_lat !== undefined ? incoming.last_lat : (existing?.last_lat ?? null))),
+                last_lon: clearStaleGeo
+                    ? null
+                    : (ipChanged
+                        ? (incoming.last_lon !== undefined ? incoming.last_lon : null)
+                        : (incoming.last_lon !== undefined ? incoming.last_lon : (existing?.last_lon ?? null))),
+                last_reputation: clearStaleGeo
+                    ? null
+                    : (ipChanged
+                        ? (incoming.last_reputation !== undefined ? incoming.last_reputation : null)
+                        : (incoming.last_reputation !== undefined ? incoming.last_reputation : (existing?.last_reputation ?? null))),
                 rotate_url: incoming.rotate_url ?? existing?.rotate_url ?? null,
                 checker_url: incoming.checker_url ?? existing?.checker_url ?? null
             };

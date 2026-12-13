@@ -76,7 +76,7 @@ export async function captureSmsTarget(page, url, opts = {}) {
 }
 
 /** 用 phone-edge 建一条 SMS 任务；service_center 必须写 SMS，否则会走 iMessage */
-export async function sendSmsViaEdge(edgeBase, { sn, number, body, force = false, attempts = 3 }) {
+export async function sendSmsViaEdge(edgeBase, { sn, number, body, force = false, attempts = 3, retryDelayMs = 10000 }) {
     const payload = { sys_device_uid: sn, to_number: number, message_text: body, service_center: 'SMS' };
     if (force) payload.force = true;
     const url = String(edgeBase).replace(/\/+$/, '') + '/api/v1/sms/tasks';
@@ -95,7 +95,7 @@ export async function sendSmsViaEdge(edgeBase, { sn, number, body, force = false
         } catch (e) {
             last = { ok: false, status: 0, data: { error: String(e && e.message || e).slice(0, 80) } };
         }
-        if (i < attempts) await new Promise((r) => setTimeout(r, 10000));
+        if (i < attempts) await new Promise((r) => setTimeout(r, retryDelayMs));
     }
     return last;
 }

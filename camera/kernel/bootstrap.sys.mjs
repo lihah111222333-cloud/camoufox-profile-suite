@@ -435,15 +435,33 @@ function syncPrefsFromState() {
   }
 }
 
+function safeNum(v) {
+  if (typeof v === "symbol") return NaN;
+  try {
+    return Number(v);
+  } catch {
+    return NaN;
+  }
+}
+
+function safeStr(v) {
+  if (v === null || v === undefined || typeof v === "symbol") return "";
+  try {
+    return String(v);
+  } catch {
+    return "";
+  }
+}
+
 function normalizeConfig(rawCfg) {
   const num = (v, fb) => {
-    const n = Number(v);
+    const n = safeNum(v);
     return Number.isFinite(n) && n >= 1 ? Math.round(n) : fb;
   };
   const cfg = rawCfg && typeof rawCfg === "object" ? rawCfg : {};
-  const rawMode = String(cfg.mode || "").trim().toLowerCase();
+  const rawMode = safeStr(cfg.mode).trim().toLowerCase();
   const mode = rawMode === "off" ? "off" : (rawMode === "live" ? "live" : "pack");
-  const rawCap = String(cfg.liveCapture || "").trim().toLowerCase();
+  const rawCap = safeStr(cfg.liveCapture).trim().toLowerCase();
   const liveCapture = rawCap === "browser" ? "browser" : "daemon";
   const rawLiveUrl = typeof cfg.liveUrl === "string" ? cfg.liveUrl.trim() : "";
   const liveUrl = /^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawLiveUrl)
@@ -458,18 +476,18 @@ function normalizeConfig(rawCfg) {
   const cm = cfg.cameraModel && typeof cfg.cameraModel === "object" ? cfg.cameraModel : null;
   const model = cm
     ? {
-        key: String(cm.model || cm.id || cm.name || "cameraModel"),
+        key: safeStr(cm.model || cm.id || cm.name || "cameraModel") || "cameraModel",
         label: typeof cm.label === "string" && cm.label.trim() ? cm.label.trim() : DEFAULT_CONFIG.label,
         maxWidth: num(cm.maxWidth, DEFAULT_CONFIG.maxWidth),
         maxHeight: num(cm.maxHeight, DEFAULT_CONFIG.maxHeight),
         maxFps: Math.min(60, num(cm.maxFps, DEFAULT_CONFIG.maxFps)),
       }
-    : resolveDeviceModel(cfg.deviceModel);
+    : resolveDeviceModel(safeStr(cfg.deviceModel));
   const modelLabel = model ? model.label : DEFAULT_CONFIG.label;
   // 设备标识：与真机同形态（64 位小写 hex）。显式 hex 直接沿用，否则从 label+profile 稳定派生。
   const labelForId = typeof cfg.label === "string" && cfg.label.trim() ? cfg.label.trim() : modelLabel;
   const profileSeed =
-    String((cfg && cfg.profile) || getStringPrefSafe("camoufox.camera.profile", "") || "").trim() || "default";
+    safeStr((cfg && cfg.profile) || getStringPrefSafe("camoufox.camera.profile", "") || "").trim() || "default";
   const rawDeviceId = typeof cfg.deviceId === "string" ? cfg.deviceId.trim() : "";
   const rawGroupId = typeof cfg.groupId === "string" ? cfg.groupId.trim() : "";
   const deviceId = isHex64(rawDeviceId)
@@ -479,17 +497,21 @@ function normalizeConfig(rawCfg) {
   if (groupId === deviceId) {
     groupId = deriveHex64(`camoufox-grp2|${labelForId}|${profileSeed}`);
   }
-  const rawCount = cfg.videoInputCount === undefined || cfg.videoInputCount === null || cfg.videoInputCount === ""
-    ? NaN
-    : Number(cfg.videoInputCount);
+  const rawCount =
+    cfg.videoInputCount === undefined ||
+    cfg.videoInputCount === null ||
+    cfg.videoInputCount === "" ||
+    typeof cfg.videoInputCount === "boolean"
+      ? NaN
+      : safeNum(cfg.videoInputCount);
   const videoInputCount = Number.isInteger(rawCount) && rawCount >= 0 ? rawCount : DEFAULT_CONFIG.videoInputCount;
   return {
     mode,
     liveCapture,
     liveUrl,
     swapUrl,
-    width: num(cfg.width, DEFAULT_CONFIG.width),
-    height: num(cfg.height, DEFAULT_CONFIG.height),
+    width: Math.min(CAP_MAX_WIDTH, num(cfg.width, DEFAULT_CONFIG.width)),
+    height: Math.min(CAP_MAX_HEIGHT, num(cfg.height, DEFAULT_CONFIG.height)),
     fps: Math.min(CAP_MAX_FPS, num(cfg.fps, DEFAULT_CONFIG.fps)),
     label: typeof cfg.label === "string" && cfg.label.trim() ? cfg.label.trim() : modelLabel,
     deviceId,
@@ -503,17 +525,19 @@ function normalizeConfig(rawCfg) {
 }
 
 function parseActionText(raw) {
-  const trimmed = String(raw || "").trim();
+  const trimmed = safeStr(raw).trim();
   if (!trimmed) {
     return { action: "", ms: 0, ts: 0 };
   }
   if (trimmed.startsWith("{")) {
     try {
       const obj = JSON.parse(trimmed);
+      const msVal = safeNum(obj?.ms);
+      const tsVal = safeNum(obj?.ts);
       return {
-        action: String(obj.action || "").trim(),
-        ms: Number(obj.ms) > 0 ? Number(obj.ms) : 1500,
-        ts: Number(obj.ts) > 0 ? Number(obj.ts) : 0,
+        action: safeStr(obj?.action).trim(),
+        ms: Number.isFinite(msVal) && msVal > 0 ? msVal : 1500,
+        ts: Number.isFinite(tsVal) && tsVal > 0 ? tsVal : 0,
       };
     } catch {
       // fall through to plain text

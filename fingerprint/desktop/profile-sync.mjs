@@ -100,15 +100,16 @@ function proxyEndpointMatches(a, b) {
     );
 }
 
-function allocateSerialNumber(state, preferred = null, existingSerial = null) {
-    if (Number.isInteger(existingSerial) && existingSerial > 0) {
-        return existingSerial;
-    }
+function allocateSerialNumber(state, preferred = null, existingSerial = null, excludeProfileId = null) {
     const used = new Set();
     for (const p of [...(state.profiles || []), ...(state.trash || [])]) {
+        if (excludeProfileId && p?.id === excludeProfileId) continue;
         if (Number.isInteger(p?.serial_number) && p.serial_number > 0) {
             used.add(p.serial_number);
         }
+    }
+    if (Number.isInteger(existingSerial) && existingSerial > 0 && !used.has(existingSerial)) {
+        return existingSerial;
     }
     if (Number.isInteger(preferred) && preferred > 0 && !used.has(preferred)) {
         return preferred;
@@ -1362,6 +1363,12 @@ export async function importProfileSyncBundle({
                 committedProfile = liveExisting;
                 action = 'updated';
             } else if (liveExisting) {
+                provisionalProfile.serial_number = allocateSerialNumber(
+                    state,
+                    bundle.profile.serial_number,
+                    liveExisting.serial_number,
+                    targetId
+                );
                 Object.assign(liveExisting, provisionalProfile);
                 committedProfile = liveExisting;
                 action = 'updated';
