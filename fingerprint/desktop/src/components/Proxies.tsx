@@ -16,6 +16,8 @@ import { proxyExit, proxyReputation, type ProxyAction } from "../proxyAction";
 import { NetworkEngineBar } from "./donut/NetworkEngineBar";
 import { IpReputationPill } from "./IpReputationBadge";
 import { NetworkReport } from "./NetworkReport";
+import { ProxyQrModal } from "./ProxyQrModal";
+import { isQrSupportedProxyKind } from "../proxyQr";
 
 const SORT_KEYS = ["name", "address", "lastSeen", "usedBy"] as const;
 type SortKey = (typeof SORT_KEYS)[number];
@@ -54,6 +56,7 @@ export function Proxies({
   const [rows, setRows] = useState<LocalProxy[]>([]);
   const [editing, setEditing] = useState<LocalProxy | null | undefined>(undefined);
   const [inspecting, setInspecting] = useState<LocalProxy | null>(null);
+  const [qrProxy, setQrProxy] = useState<LocalProxy | null>(null);
   const [pasting, setPasting] = useState(false);
   const [shopping, setShopping] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -292,6 +295,14 @@ export function Proxies({
                           }}
                         />
                       )}
+                      {!p.sealed && isQrSupportedProxyKind(p.kind) && (
+                        <IconButton
+                          icon="qr"
+                          label={isZh ? "手机扫码连接代理" : "Proxy QR code"}
+                          title={isZh ? "点击弹出二维码，手机扫码连接该代理" : "Show QR code to connect on mobile"}
+                          onClick={() => setQrProxy(p)}
+                        />
+                      )}
                       <IconButton icon="pencil" label={t("row.edit")} onClick={() => setEditing(p)} />
                       <IconButton
                         icon="trash"
@@ -353,6 +364,13 @@ export function Proxies({
           checkerUrl={inspecting.checker_url}
           onCompleted={() => void load()}
           onClose={() => setInspecting(null)}
+        />
+      )}
+
+      {qrProxy && (
+        <ProxyQrModal
+          proxy={qrProxy}
+          onClose={() => setQrProxy(null)}
         />
       )}
 
