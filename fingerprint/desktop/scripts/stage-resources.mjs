@@ -338,7 +338,8 @@ const visitedSrcDirs = new Set();
 const queue = [
     { name: 'camoufox', parentSrcDir: null, parentDstDir: null, required: true },
     { name: 'playwright-core', parentSrcDir: null, parentDstDir: null, required: true },
-    { name: 'dotenv', parentSrcDir: null, parentDstDir: null, required: true }
+    { name: 'dotenv', parentSrcDir: null, parentDstDir: null, required: true },
+    { name: 'pg', parentSrcDir: null, parentDstDir: null, required: false }
 ];
 
 while (queue.length > 0) {

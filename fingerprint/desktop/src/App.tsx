@@ -9,6 +9,8 @@ import { SuiteSummaryBar } from "./components/donut/SuiteSummaryBar";
 import type { LabTab } from "./components/donut/SuiteLabView";
 import { RecoveryBanners } from "./components/RecoveryKey";
 import { useAsk } from "./components/Ask";
+import { LocalProfileDisplay } from "./components/LocalProfileDisplay";
+import { canManage, deletionPrompt, latestLocalRefresh, localProfileFailure, managed, sameLocalTarget, singleLocalMutation } from "./localProfile";
 import type { Command } from "./components/CommandPalette";
 import { ProfileTable, isOpenHere } from "./components/ProfileTable";
 import { Sidebar, type View } from "./components/Sidebar";
@@ -337,6 +339,7 @@ export function App() {
       }
     };
   }, []);
+  const [displayTarget, setDisplayTarget] = useState<Pick<Profile, "id" | "name" | "project_id"> | null>(null);
   const [editing, setEditing] = useState<Profile | null | undefined>(undefined);
   // The tab the profile dialog opens on; set only by the no-proxy refusal.
   const [editTab, setEditTab] = useState<"Proxy" | undefined>(undefined);
@@ -660,8 +663,16 @@ export function App() {
   // the old value and would ask the server for a project that no longer
   // exists — which answers 404, and 404 renders as "not found, or you no
   // longer have access" next to a delete that in fact worked.
+  const [submitTrash] = useState(singleLocalMutation);
+  const [beginProfileRefresh] = useState(latestLocalRefresh);
+  const refreshing = useRef(false);
+  const currentRows = useRef({ profiles, launching, ready, active });
+  currentRows.current = { profiles, launching, ready, active };
   const lastOverviewFetchRef = useRef(0);
   const refreshProfiles = useCallback(async (scope?: string | null, forceOverview = false) => {
+    if (active !== currentRows.current.active || ready !== currentRows.current.ready) return;
+    const latest = beginProfileRefresh();
+    refreshing.current = ready;
     if (!ready) {
       setProfiles([]);
       return;
@@ -675,6 +686,7 @@ export function App() {
         api.projects(),
         api.shell(),
       ]);
+      if (!latest()) return;
       setProfiles(rows);
       setProjects(list);
       setShell(current);
@@ -710,23 +722,27 @@ export function App() {
       // cost you the borrowed ones only.
       if (current.mode !== "local") {
         try {
-          setShared(await api.sharedWithMe());
+          const sharedRows = await api.sharedWithMe();
+          if (latest()) setShared(sharedRows);
         } catch {
-          setShared([]);
+          if (latest()) setShared([]);
         }
       } else {
         setShared([]);
       }
     } catch (e) {
+      if (!latest()) return;
       if (e instanceof ApiError && e.status === 401) void api.shell().then(setShell);
       else setError(say(e));
+    } finally {
+      if (latest()) refreshing.current = false;
     }
-  }, [active, ready, me?.user_id]);
+  }, [active, ready, me?.user_id, beginProfileRefresh]);
 
   useEffect(() => {
     void refreshProfiles(undefined, true);
     const timer = setInterval(() => {
-      if (document.visibilityState !== "hidden") {
+      if (document.visibilityState !== "hidden" && !refreshing.current) {
         void refreshProfiles();
       }
     }, 5_000);
@@ -854,6 +870,7 @@ export function App() {
             fullScreen
             version={shell.version}
             workspaceMode="user"
+            localBrowsing={shell.local_browsing && shell.firefox_menu ? { labels: !!shell.browsing_labels, menu: !!shell.firefox_menu, workspaces: !!shell.firefox_workspaces } : undefined}
             onSwitchWorkspaceMode={isClientEdition ? undefined : switchWorkspaceMode}
           />
         </Suspense>
@@ -1210,6 +1227,28 @@ export function App() {
   const chosen = shown.filter((p) => selected.has(p.id));
   const openable = chosen.filter((p) => !p.running);
   const closable = chosen.filter((p) => p.running);
+  const protectedSelection = chosen.some(managed);
+  const canTrashSelection = !protectedSelection || (chosen.length === 1 && !!shell.local_profile_management && canManage(chosen[0], "trash", launching.has(chosen[0].id)));
+
+  const trashOne = (p: Profile) => submitTrash(async () => {
+    if (busy || !shell.local_profile_management || !canManage(p, "trash", launching.has(p.id))) return;
+    const confirmation = await ask(deletionPrompt(p, false, isZh));
+    if (confirmation !== p.id) return;
+    const snapshot = currentRows.current;
+    const target = snapshot.profiles.find(row => row.origin === "local" && row.id === p.id);
+    if (!snapshot.ready || !target || !sameLocalTarget(p, target) || !canManage(target, "trash", snapshot.launching.has(p.id))) {
+      setError(localProfileFailure({ code: "local_profile_invalid" }, isZh));
+      return;
+    }
+    setBusy(true); setError(null); setNotice(null);
+    try {
+      await api.trashLocalProfile(p.id, confirmation);
+      setProfiles(prev => prev.filter(row => row.origin !== "local" || row.id !== p.id));
+      setSelected(prev => { const next = new Set(prev); next.delete(p.id); return next; });
+      setNotice({ text: isZh ? "环境已移入回收站，仍可还原。" : "Moved to Trash. You can still restore it.", forProfile: null });
+    } catch (err) { setError(localProfileFailure(err, isZh)); }
+    finally { await refreshProfiles(undefined, true); setBusy(false); }
+  });
 
   /** One at a time, deliberately.
    *
@@ -2523,9 +2562,10 @@ export function App() {
                 )}
                 <button
                   className="danger bulkDelete"
-                  title={closable.length > 0 ? t("row.closeFirst") : undefined}
-                  disabled={busy || closable.length > 0}
+                  title={protectedSelection && chosen.length > 1 ? (isZh ? "受保护的本机环境需逐项移入回收站" : "Move protected local profiles to Trash individually") : closable.length > 0 ? t("row.closeFirst") : undefined}
+                  disabled={busy || closable.length > 0 || !canTrashSelection}
                   onClick={async () => {
+                    if (protectedSelection) { if (chosen.length === 1) await trashOne(chosen[0]); return; }
                     const go = await ask({
                       title: t("bar.deleteSelected", { n: chosen.length }),
                       detail: t("bar.confirmDeleteMany", { n: chosen.length }),
@@ -2631,6 +2671,7 @@ export function App() {
 
         {view === "trash" && (
           <Trash
+            localManagement={!!shell.local_profile_management}
             onChanged={async () => {
               await load();
               await refreshProfiles();
@@ -2682,6 +2723,7 @@ export function App() {
               launching={launching}
               onLaunch={onLaunch}
               onStop={onStop}
+              onEditDisplay={shell.local_profile_management ? ({ id, name, project_id }) => setDisplayTarget({ id, name, project_id }) : undefined}
               onEdit={(p) => { setEditTab(undefined); setEditing(p); }}
               onEditProxy={(p) => { setEditTab("Proxy"); setEditing(p); }}
               onCheckProxy={checkProfileProxy}
@@ -2702,6 +2744,7 @@ export function App() {
                  permissions allow it, and a local row carries all of them. */
               onDelete={
                 (async (p) => {
+                      if (managed(p)) return trashOne(p);
                       const go = await ask({
                         title: t("row.delete"),
                         detail: t("row.confirmDelete", { name: p.name }),
@@ -2768,6 +2811,22 @@ export function App() {
               setSigningUp(true);
             }}
             onClose={() => setSettingsOpen(false)}
+          />
+        )}
+
+        {displayTarget && shell.local_profile_management && (
+          <LocalProfileDisplay
+            initial={displayTarget}
+            current={profiles.find(p => p.origin === "local" && p.id === displayTarget.id)}
+            projects={projects}
+            starting={launching.has(displayTarget.id) || busy}
+            onClose={() => setDisplayTarget(null)}
+            onSaved={() => {
+              setDisplayTarget(null);
+              setSelected(prev => { const next = new Set(prev); next.delete(displayTarget.id); return next; });
+              setNotice({ text: isZh ? "名称和分组已保存到本机。" : "Name and project saved locally.", forProfile: null });
+              void refreshProfiles(undefined, true);
+            }}
           />
         )}
 

@@ -48,6 +48,8 @@ const V = await import(ROOT + '/farm/core/gmail-phone-verify.mjs');
 const F = await import(ROOT + '/farm/core/gmail-2fa.mjs');
 const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
+const RP = await import(ROOT + '/farm/core/recovery-phone.mjs');  // 恢复手机号：取号 / 读码 / 绑定
+const { edgeJson, releaseNumber, allocateFreshNumber } = RP;
 
 function sh(cmd, args) {
   return new Promise((resolve) => {
@@ -318,56 +320,6 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
 // 原理：让 Google 把 6 位验证码下发到我们独占的号，再从 /api/v1/sms/messages 读回来填入。
 // 与 uplevel-receive2.mjs 的区别：这里不新开浏览器、不注入导出的 cookie，用的是注册时的同一个会话。
 const ACCT_STATE_DIR = path.join(process.env.HOME || '', '.local/state/gmail-account-creator/profiles');
-const POOL_COUNTRY = process.env.POOL_COUNTRY || 'VN';
-
-/** 走 EDGE 调接口；502/非 JSON 按时间预算重试（中继 502 窗口实测 55~90 秒）。预算用尽返回 null，窗口内的空结果不当事实。 */
-async function edgeJson(method, p, body = null, budgetMs = 110000) {
-  const t0 = Date.now();
-  for (;;) {
-    const args = ['-s', '--max-time', '25'];
-    if (method !== 'GET') args.push('-X', method, '-H', 'content-type: application/json', '-d', JSON.stringify(body || {}));
-    const out = await new Promise((resolve) => { const c = spawn('curl', [...args, EDGE + p]); let s = ''; c.stdout.on('data', (d) => { s += d; }); c.on('exit', () => resolve(s)); c.on('error', () => resolve('')); });
-    let j = null;
-    try { j = JSON.parse(out); } catch { /* 非 JSON：边缘 502 的伪装页 */ }
-    if (j && j.kind !== 'edge') return j;
-    if (Date.now() - t0 > budgetMs) return null;
-    await sleep(8000);
-  }
-}
-
-async function releaseNumber(lease, reason, log) {
-  if (!lease || !lease.lease_id) return null;
-  const j = await edgeJson('POST', '/api/v1/sms/pool/release', { lease_id: lease.lease_id, device_id: lease.device_id, phone: lease.phone, country: lease.country || POOL_COUNTRY, reason }, null, 60000);
-  log('  释放 ' + lease.phone + '（' + reason + '）: ' + JSON.stringify(j).slice(0, 90));
-  return j;
-}
-
-const pickLease = (j) => (j && j.phone) ? { lease_id: j.lease_id, device_id: j.device_id, phone: j.phone, country: j.country || POOL_COUNTRY, expires_at: j.expires_at } : null;
-
-/** 独占取号，先验「这个号最近真的收到过短信」（默认 48 小时内有来件才用），不新鲜就退掉重取 */
-async function allocateFreshNumber(log) {
-  const tries = Number(process.env.RECEIVE_ALLOC_TRIES || 5);
-  for (let i = 1; i <= tries; i += 1) {
-    const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
-    if (!lease) { log('  第 ' + i + ' 次取号失败'); await sleep(4000); continue; }
-    const m = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=10', null, 30000);
-    const msgs = (m && m.messages) || [];
-    const newest = msgs.map((x) => String(x.created_at || '')).sort().pop() || '';
-    const ageH = newest ? (Date.now() - Date.parse(newest)) / 3600000 : Infinity;
-    // 近期收过 Google 验证码的号要排除：一个号验证过一个 Google 账号后，Google 就不再让它验证别的号
-    // （2026-12-12 实测：昨晚收过码的两个号，今天在填号页都被直接拒）
-    const g = msgs.find((x) => /google/i.test(String(x.message_text || '') + ' ' + String(x.contact_number || '')));
-    const gAgeD = g ? (Date.now() - Date.parse(String(g.created_at || ''))) / 86400000 : Infinity;
-    const stale = !(Number.isFinite(ageH) && ageH <= Number(process.env.RECEIVE_FRESH_H || 48));
-    const burnt = Boolean(g) && gAgeD <= Number(process.env.RECEIVE_GOOGLE_COOLDOWN_D || 30);
-    log('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (burnt ? ' | ' + gAgeD.toFixed(1) + ' 天内收过 Google 验证码，排除' : ''));
-    recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : burnt ? 'skipped-google-used' : 'ok' });
-    if (!stale && !burnt) return lease;
-    await releaseNumber(lease, 'cancelled', log);
-  }
-  // 都不新鲜：再取一个直接用（取号是随机的，拿不回刚退掉的那个）
-  return pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
-}
 
 const bodyText = (page) => page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 400)).catch(() => '');
 
@@ -543,7 +495,14 @@ function holdUntilQuit(page, profileId, saveState, log) {
       if (c.cmd === 'quit') { askQuit(); writeOut({ done: 'quit' }); return; }
       if (c.cmd === 'shot') { await page.screenshot({ path: c.path || '/tmp/hold_shot.png' }).catch(() => {}); writeOut({ done: 'shot', ...(await st()) }); return; }
       if (c.cmd === 'goto') { await page.goto(c.url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {}); await page.waitForTimeout(c.wait || 9000); writeOut({ done: 'goto', ...(await st()) }); return; }
-      writeOut({ done: c.cmd || 'st', ...(await st()) });
+      if (c.cmd === 'recovery-phone') {
+        // 驻留期间补绑恢复手机号：{ id, cmd: 'recovery-phone', account, exit: { org }, totp }
+        try {
+          const rec = await RP.bindRecoveryPhone(page, log, { account: c.account || null, exit: c.exit || null, totp: c.totp || null, ui: { typeInto, clickButton, waitPathSettled, pagePath, bodyText }, generateTotp: F.generateTotp });
+          writeOut({ done: 'recovery-phone', ok: rec.ok, result: rec.result, phone: rec.phone, carrier: rec.carrier, exitCarrier: rec.exitCarrier, pageText: rec.pageText || '', risk: rec.risk || '', steps: rec.steps.slice(-8) });
+        } catch (e) { writeOut({ done: 'recovery-phone', ok: false, error: String((e && e.message) || e).slice(0, 160) }); }
+        return;
+      }      writeOut({ done: c.cmd || 'st', ...(await st()) });
     } catch (e) { writeOut({ error: String((e && e.message) || e).slice(0, 140) }); }
   }, 1000);
   const saver = setInterval(() => { saveState().catch(() => null); }, 120000);

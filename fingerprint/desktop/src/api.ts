@@ -147,6 +147,10 @@ export type Origin = "local" | "team" | "shared";
 
 export interface Profile {
   id: string;
+  deleted_at?: string | null;
+  local_profile_managed?: boolean;
+  local_purge_allowed?: boolean;
+  local_purge_pending?: boolean;
   origin: Origin;
   /** How many people hold this profile through a share. Zero for a local one. */
   shared_with: number;
@@ -658,6 +662,11 @@ export interface Shell {
   edition?: "admin" | "client";
   /** True when the local Camoufox engine is bundled and ready for zero-latency local runs. */
   local_runner_ready?: boolean;
+  local_browsing?: boolean;
+  browsing_labels?: boolean;
+  firefox_menu?: boolean;
+  firefox_workspaces?: boolean;
+  local_profile_management?: boolean;
   agent_ready: boolean;
   /** Whether a browser is installed at all. The application and the browser are
    *  two downloads, so "the app runs" and "there is something to launch" are
@@ -949,7 +958,17 @@ function devMachineId(): string {
 
 // ---------------------------------------------------------------------------
 
+export type BrowsingSettings = { name: string; mode: "private" | "persistent"; group?: string };
+export type BrowsingLabel = { id: string; version: number; settings: BrowsingSettings };
+
 export const api = {
+  browsingLabels: () => cmd<BrowsingLabel[]>("browsing_labels", { action: "list" }),
+  saveBrowsingLabel: (settings: BrowsingSettings, existing?: BrowsingLabel) =>
+    cmd<BrowsingLabel>("browsing_labels", existing
+      ? { action: "update", id: existing.id, version: existing.version, settings }
+      : { action: "create", settings }),
+  removeBrowsingLabel: ({ id, version }: BrowsingLabel) =>
+    cmd<BrowsingLabel>("browsing_labels", { action: "remove", id, version }),
   shell(): Promise<Shell> {
     if (isDesktop) return cmd<Shell>("shell_state");
     return Promise.resolve({
@@ -1458,6 +1477,12 @@ export const api = {
 
   saveProfile: (profile: unknown, origin?: Origin): Promise<{ id: string }> =>
     cmd<{ id: string }>("save_profile", { profile, origin: origin ?? null }),
+  updateLocalProfileDisplay: (id: string, name: string, project_id: string | null) =>
+    cmd<{ ok: true }>("update_local_profile_display", { id, name, project_id }),
+  trashLocalProfile: (id: string, confirmation: string) =>
+    cmd<{ ok: true }>("delete_local_profile", { id, confirm_id: confirmation }),
+  purgeLocalProfile: (id: string, confirmation: string) =>
+    cmd<{ ok: true }>("purge_local_profile", { id, confirm_id: confirmation }),
   deleteProfile: (id: string, origin?: Origin): Promise<unknown> =>
     cmd("delete_profile", { id, origin: origin ?? null }),
 

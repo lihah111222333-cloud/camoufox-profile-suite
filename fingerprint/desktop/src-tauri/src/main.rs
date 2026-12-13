@@ -17,6 +17,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tauri::Manager;
 
+#[cfg(target_os = "macos")]
+mod firefox_menu;
+#[cfg(target_os = "macos")]
+mod firefox_workspaces;
+
 struct BridgeProcess {
     child: Arc<Mutex<Option<Child>>>,
     shutting_down: Arc<AtomicBool>,
@@ -460,6 +465,16 @@ fn spawn_bridge(
     let script = suite_root.join("desktop").join("server.mjs");
     let (stderr_io, log_path) = spawn_bridge_stderr_log(is_client);
     let mut cmd = Command::new(node_bin);
+    cmd.env_remove("CAMOUFOX_FIREFOX_MENU");
+    cmd.env_remove("CAMOUFOX_FIREFOX_WORKSPACES");
+    #[cfg(target_os = "macos")]
+    if firefox_menu::WORKSPACES.load(Ordering::Acquire) {
+        cmd.env("CAMOUFOX_FIREFOX_WORKSPACES", "1");
+    }
+    #[cfg(target_os = "macos")]
+    if firefox_menu::INSTALLED.load(Ordering::Acquire) {
+        cmd.env("CAMOUFOX_FIREFOX_MENU", "1");
+    }
     cmd.arg(&script)
         .current_dir(suite_root)
         .env("CAMOUFOX_UI_HOST", "127.0.0.1")
@@ -573,6 +588,17 @@ fn main() {
                     }
                 });
             let suite_root_res = resolve_suite_root(app, &product_name);
+            #[cfg(target_os = "macos")]
+            // Independent legacy Firefox workspaces are opt-in, not Camoufox profiles.
+            if std::env::var("CAMOUFOX_ENABLE_FIREFOX_MENU").as_deref() == Ok("1")
+                && std::env::var("CAMOUFOX_CLOUD_MODE").as_deref() != Ok("1")
+                && std::env::var("CAMOUFOX_DISABLE_DIRECT_EGRESS").as_deref() != Ok("1")
+                && suite_root_res.as_ref().is_ok_and(|root| root.join("desktop/browsing-labels.mjs").is_file())
+            {
+                if let Err(err) = firefox_menu::install(app) {
+                    eprintln!("Firefox menu unavailable: {err}");
+                }
+            }
 
             // Show native window immediately with a sleek dark boot splash so cold launches feel instantaneous
             if let Some(win) = app.get_webview_window("main") {
