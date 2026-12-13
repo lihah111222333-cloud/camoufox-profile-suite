@@ -635,3 +635,102 @@ sequenceDiagram
 - 尚未将 `feat/account-server-store` 合并到 `main`；
 - 尚未在 `tp5` 生产环境执行 `setup-postgres-tp5.sh`、`init-master-key.mjs` 及发布新版网关到 `/opt/camoufox-cloud`；
 - 尚未迁移本机 10 个真实成品号，也未改动本机 `farm/state`、设备目录或启动任何真实账号浏览器。
+
+---
+
+## 16. 合并与复验记录
+
+### 16.1 合并前四项生产安全复核（已全部 `已确认`）
+
+1. **本地模式零回归（`已确认`）**：
+   - 使用特性分支 `fingerprint/desktop/account-manager-store.mjs` 在无任何 Account Vault 配置（空白 `stateDir`）下，对本机真实 `farm/state` 与 `~/.local/state/gmail-account-creator/profiles` 执行只读归并，同时拦截 `globalThis.fetch` / `http.request` / `https.request`。
+   - 结果：`mode="local"`、`configured=true`、`offline=false`，汇总 `total=10, withPassword=10, with2fa=10, withRt=1, readyCount=10, withDevice=8, withRisk=2, tunnelLost=3, activeLeases=0`；8 个设备目录 ID 与登录/好态 Cookie 条数与合并前一致（`jta158038` 20/20、6 号 13/13、`yki539039` 13/0、`caq839189` & `nkm399377` 无设备 0/0）；针对 33 条真实密文检索 `secretHits=0`，对外网络调用 `netCalls=0`。
+2. **网关启动不依赖 `pg`（`已确认`）**：
+   - 代码核实：`ops/cloud-server/gateway.mjs` 仅静态导入 `account-vault-routes.mjs`（不引 `pg`），唯一加载 `pg` 的 `account-vault-pg.mjs` 仅在 `initAccountVaultFromEnv()` 检测到 `CAMOUFOX_VAULT_PG_URL`/`CAMOUFOX_VAULT_PG_SOCKET` + `CAMOUFOX_VAULT_KEY_FILE` + `CAMOUFOX_VAULT_BLOB_DIR` 全齐时动态 `import()`。
+   - `tp5` 隔离目录实启验证：在仅含 `ws`、确认 `require('pg')` 报 `MODULE_NOT_FOUND` 的临时目录 `/tmp/gw-nopg-check-*` 启动 `createCloudGateway`，实测 `GET /api/health` 返回 `200 {"ok":true,"service":"camoufox-cloud-gateway"}`，`GET /api/v1/accounts` 返回 `503 {"error":"Account Vault 未配置","code":"vault_not_configured"}`。
+3. **注册与运维脚本默认行为不变（`已确认`）**：
+   - `git diff --name-status main..HEAD -- farm/ ops/scripts/` 核实 `batch_sms.mjs`、`open-account.mjs`、`relogin-account.mjs`、`keepalive.mjs`、`credentials.mjs`、`qr-signup.mjs`、`creator.js` 零改动；`farm/core/account-outbox.mjs` 未配置时不动作。
+4. **`ops/scripts/vault-ops/run-e2e-pg-tp5.mjs` 延迟加载 `pg` 修复（`已确认`）**：
+   - 移除顶层 `import pg from 'pg'`，改为仅在 Linux/`tp5` 侧 `waitForPostgresReady()` 内动态 `await import('pg')`（已提交至 `feat/account-server-store` `3e231aa` / `v1.0.117`）。
+   - macOS 本机直跑 `TMPDIR=/tmp CAMOUFOX_REMOTE_DIR=/root/build-workspaces/camoufox-profile-suite-acct-vault node ops/scripts/vault-ops/run-e2e-pg-tp5.mjs` 自动转交 `tp5` 执行，一次性容器 `camoufox-vault-e2e-12caf8e9f38b` 通过 `8/8`（0 失败，0 跳过）。
+
+### 16.2 上一轮基线 13 项混沌测试结果（`feat/account-server-store` `3e231aa` 合并 `origin/main` 前，`tp5` / `PING0_GATE=off`）
+
+| 测试文件 | 退出码 | 结果 | 备注 |
+| :--- | :---: | :--- | :--- |
+| `tests/camera-chaos.test.mjs` | 0 | 5/5 pass, 0 fail, 0 skip | — |
+| `tests/camera-pack-chaos.test.mjs` | 0 | 7/7 pass, 0 fail, 0 skip | — |
+| `tests/cloud-engine-chaos.test.mjs` | 0 | 5/5 pass, 0 fail, 0 skip | — |
+| `tests/core-subengines-chaos.test.mjs` | 0 | 11/11 pass, 0 fail, 0 skip | — |
+| `tests/desktop-sync-engine-chaos.test.mjs` | 0 | 11/11 pass, 0 fail, 0 skip | — |
+| `tests/farm-engine-chaos.test.mjs` | 0 | 11/11 pass, 0 fail, 0 skip | — |
+| `tests/fingerprint-chaos.test.mjs` | 0 | 8/10 pass, 0 fail, 2 skip | 2 项为 `CAMOUFOX_CHAOS_LIVE=1` 选跑无头压测 |
+| `tests/ip-reputation-chaos.test.mjs` | 0 | 10/10 pass, 0 fail, 0 skip | `PING0_GATE=off` 隔离外网 |
+| `tests/local-profile-chaos.test.mjs` | 0 | 9/9 pass, 0 fail, 0 skip | — |
+| `tests/local-profile-ui-chaos.test.mjs` | 0 | 7/7 pass, 0 fail, 0 skip | — |
+| `tests/network-proxy-chaos.test.mjs` | 0 | 9/9 pass, 0 fail, 0 skip | — |
+| `tests/runtime-concurrency-chaos.test.mjs` | 0 | 6/6 pass, 0 fail, 0 skip | — |
+| `tests/telemetry-camera-gating-chaos.test.mjs` | 0 | 6/6 pass, 0 fail, 0 skip | — |
+
+### 16.3 合入 `origin/main`（`154eb74` / `v1.0.118`）冲突解决与三项核对
+
+1. **版本/清单类 7 个文件**：`VERSION`、`biz/subrepo.json`、`farm/subrepo.json`、`fingerprint/subrepo.json`、`ops/subrepo.json`、`repo-manifest.json`、`package.json` 全部取远端更高版本 `1.0.118`（提交时由 `.githooks` 自动递增绑定主仓版本）；确认 `package.json` 第 173 行完整保留 `"pg": "^8.16.0"`。
+2. **`fingerprint/desktop/server.mjs`**：自动合并成功，`node --check` 与后续全套测试无回归。
+3. **`farm/core/account-profile.mjs` 三处实质冲突解决**：
+   - 以 `origin/main` 同事结构为底（完整保留 `isSafeProfileId`、`resolveSafeChildPath`、含 `CAMOUFOX_STORAGE_DIR` 的 `leaseCandidateDirs`、`isPidAlive(pid, killFn)`、`forceClearLeaseDir`/`clearStaleLease` 的 `rawOpts` 与严格单目录 `profilesDir` 语义、以及 `openAccountProfile` 外层 `networkEngine.close()` 泄漏防护与所有其他修复）；
+   - 在其上接入本分支活进程保护：导出 `resolveLeaseCandidateDirs` 与 `inspectProfileLease`（复用 `isSafeProfileId`、`leaseCandidateDirs`、`isPidAlive(pid, killFn)`）；导出 `recoverStaleLeaseIfDead`（检测到活 PID 绝不调用 `forceClearLeaseDir`，直接抛出 `ERR_CAMOUFOX_PROFILE_BUSY` 并附原始错误消息与 `activePid`/`activePids`/`leaseDir`/`cause`）；在 `openAccountProfile` 复用异常捕获中改由 `recoverStaleLeaseIfDead` 统一执行活进程拦截与死租约回收。
+   - **三项核对（全部通过）**：
+     - 冲突标记检查：`grep` 全冲突文件及 `server.mjs`，结果 `CONFLICT_MARKERS=0`，`node --check` 退出码 `0`；
+     - 相对 `origin/main` 差异（`git diff origin/main -- farm/core/account-profile.mjs`）：**仅有 3 处本分支活进程保护增量**（`resolveLeaseCandidateDirs`/`inspectProfileLease`、`recoverStaleLeaseIfDead`、`openAccountProfile` 复用捕获接入）；
+     - 相对本分支原 HEAD 差异（`git diff HEAD -- farm/core/account-profile.mjs`）：**仅含 `origin/main` 同事新增改动**（+875/-183 行，含路径安全、`CAMOUFOX_STORAGE_DIR`、`rawOpts`、时区/代理/netd 修复等）。
+
+### 16.4 合并 `origin/main` 后 `tp5` 完整复验结果（`CAMOUFOX_REMOTE_DIR=/root/build-workspaces/camoufox-profile-suite-acct-vault`、`PING0_GATE=off`）
+
+1. **账号库、网关与更新器套件（5 文件全过，0 失败，0 跳过）**：
+   - `tests/account-vault-crypto.test.mjs`：5/5 pass（`rc=0`）
+   - `tests/account-profile-lease-guard.test.mjs`：2/2 pass（`rc=0`）
+   - `tests/account-manager.test.mjs`：7/7 pass（`rc=0`）
+   - `tests/cloud-gateway.test.mjs`：7/7 pass（`rc=0`）
+   - `tests/desktop-app-updater.test.mjs`：13/13 pass（`rc=0`）
+2. **一次性 PostgreSQL 16 端到端验收（`node ops/scripts/vault-ops/run-e2e-pg-tp5.mjs`，macOS 直跑转交 `tp5`）**：
+   - 结果：**8/8 pass, 0 fail, 0 skip**（`rc=0`，容器 `camoufox-vault-e2e-dd6c921ef0da` 测试后自动清理）。
+3. **仓库全部 27 个 `*chaos*.test.mjs` 套件逐项结果（全部 `rc=0 / fail=0`）**：
+
+| # | 测试文件 | 结果 | 备注 |
+| :-: | :--- | :--- | :--- |
+| 1 | `tests/account-profile-fingerprint-chaos.test.mjs` | 10/10 pass, 0 fail, 0 skip | 同事新增 |
+| 2 | `tests/camera-chaos.test.mjs` | 5/5 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 3 | `tests/camera-pack-chaos.test.mjs` | 7/7 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 4 | `tests/canvas-randomization-chaos.test.mjs` | 11/11 pass, 0 fail, 0 skip | 同事新增 |
+| 5 | `tests/cloud-engine-chaos.test.mjs` | 5/5 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 6 | `tests/core-subengines-chaos.test.mjs` | 11/11 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 7 | `tests/desktop-sync-engine-chaos.test.mjs` | 11/11 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 8 | `tests/farm-engine-chaos.test.mjs` | 11/11 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 9 | `tests/fingerprint-chaos.test.mjs` | 8/10 pass, 0 fail, 2 skip | 原有 13 之一；2 skip 为 `CAMOUFOX_CHAOS_LIVE=1` 门控 |
+| 10 | `tests/fingerprint-telemetry-chaos.test.mjs` | 11/11 pass, 0 fail, 0 skip | 同事新增 |
+| 11 | `tests/historical-camera-device-chaos.test.mjs` | 7/7 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 12 | `tests/historical-cloud-zstd-packaging-chaos.test.mjs` | 7/7 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 13 | `tests/historical-desktop-lifecycle-chaos.test.mjs` | 8/8 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 14 | `tests/historical-farm-flow-vision-chaos.test.mjs` | 12/12 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 15 | `tests/historical-farm-identity-chaos.test.mjs` | 8/8 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 16 | `tests/historical-fingerprint-core-chaos.test.mjs` | 12/12 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 17 | `tests/historical-network-geo-firewall-chaos.test.mjs` | 13/13 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 18 | `tests/historical-security-updater-chaos.test.mjs` | 11/11 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 19 | `tests/historical-traffic-capture-privacy-chaos.test.mjs` | 9/9 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 20 | `tests/historical-ziniao-sku-audit-chaos.test.mjs` | 14/14 pass, 0 fail, 0 skip | 历史 10 套之一 |
+| 21 | `tests/ip-reputation-chaos.test.mjs` | 11/11 pass, 0 fail, 0 skip | 原有 13 之一；`PING0_GATE=off` 隔离外网 |
+| 22 | `tests/local-profile-chaos.test.mjs` | 9/9 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 23 | `tests/local-profile-ui-chaos.test.mjs` | 7/7 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 24 | `tests/network-proxy-chaos.test.mjs` | 9/9 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 25 | `tests/ping0-gate-chaos.test.mjs` | 8/8 pass, 0 fail, 0 skip | 同事新增；`PING0_GATE=off` 隔离外网 |
+| 26 | `tests/runtime-concurrency-chaos.test.mjs` | 6/6 pass, 0 fail, 0 skip | 原有 13 之一 |
+| 27 | `tests/telemetry-camera-gating-chaos.test.mjs` | 6/6 pass, 0 fail, 0 skip | 原有 13 之一 |
+
+4. **分发预检与前端编译**：
+   - `node ops/scripts/remote-ops.mjs check`：退出码 `0`；
+   - `node ops/scripts/remote-ops.mjs build:ui --no-pull-dist`：退出码 `0`（UI 缓存命中 `sha256=13e7ae8f39d3`，零错误）。
+   - **未验证项**：仅 `tests/fingerprint-chaos.test.mjs` 中需显式开启 `CAMOUFOX_CHAOS_LIVE=1` 的 2 项实机无头压测未运行；其余生产上线动作（装 PostgreSQL、生成主密钥、发布网关、签发令牌、迁移真实账号、同步本机 App）按本轮约束未执行。
+
+### 16.5 合入 `main`、远端推送回读与工作树回收
+
+（待主分支合并与回收完成后回填）

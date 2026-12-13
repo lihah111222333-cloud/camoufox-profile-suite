@@ -30,6 +30,39 @@ export const DEFAULTS = Object.freeze({
     deviceId: 'default'
 });
 
+function safePositiveInt(v, fallback, max = 7680) {
+    let n = Number.NaN;
+    try {
+        n = typeof v === 'symbol' ? Number.NaN : Number(v);
+    } catch {
+        n = Number.NaN;
+    }
+    if (!Number.isFinite(n) || n < 1) return fallback;
+    return Math.min(max, Math.max(1, Math.round(n)));
+}
+
+function safeFiniteNum(v, fallback) {
+    let n = Number.NaN;
+    try {
+        n = typeof v === 'symbol' ? Number.NaN : Number(v);
+    } catch {
+        n = Number.NaN;
+    }
+    return Number.isFinite(n) ? n : fallback;
+}
+
+function safeStr(v, fallback = '') {
+    if (v === null || v === undefined) return fallback;
+    if (typeof v === 'string') return v;
+    if (typeof v === 'number' || typeof v === 'boolean' || typeof v === 'bigint') return String(v);
+    return fallback;
+}
+
+function normalizeCameraMode(v, fallback = DEFAULTS.mode) {
+    const m = safeStr(v, fallback).trim().toLowerCase();
+    return m || fallback;
+}
+
 const MOTION = `
   // 静态图也要"活"：呼吸缩放 + 两轴慢漂 + 曝光呼吸 + 逐帧噪声
   const t0 = performance.now();
@@ -62,6 +95,8 @@ const MOTION = `
     return true;
   };
   window.__CAMERA_GESTURE_STATE__ = G;
+  try { pw.__CAMERA_GESTURE__ = window.__CAMERA_GESTURE__; } catch (e) {}
+  try { pw.__CAMERA_GESTURE_STATE__ = G; } catch (e) {}
 
   function stepGesture() {
     const now = performance.now();
@@ -74,31 +109,40 @@ const MOTION = `
     }
   }
   function paintImage() {
-    if (!IMG) return;
+    if (!IMG || !IMG.width || !IMG.height) return;
     const t = (performance.now() - t0) / 1000;
     const breath = 1 + 0.0035 * Math.sin(2 * Math.PI * t / 4.2);
     const dx = 2.6 * Math.sin(2 * Math.PI * t / 7.3);
     const dy = 1.8 * Math.sin(2 * Math.PI * t / 9.1);
     const rot = 0.30 * Math.sin(2 * Math.PI * t / 11.7) * Math.PI / 180;
     const expo = 1 + 0.012 * Math.sin(2 * Math.PI * t / 5.9);
+    const drawTarget = uCtx || ctx;
+    const srcCanvas = uCanvas || canvas;
 
-    ctx.save();
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    drawTarget.save();
+    drawTarget.fillStyle = '#000';
+    drawTarget.fillRect(0, 0, canvas.width, canvas.height);
     stepGesture();
     const yaw = G.yaw, pitch = G.pitch;
 
     // 底图：只有轻微呼吸/漂移（镜头本身），不做左右平移——左右是"转头"不是"挪图"
-    ctx.translate(canvas.width / 2 + dx * 0.35, canvas.height / 2 + dy * 0.35);
-    ctx.rotate(rot * 0.35);
-    ctx.scale(breath, breath);
+    drawTarget.translate(canvas.width / 2 + dx * 0.35, canvas.height / 2 + dy * 0.35);
+    drawTarget.rotate(rot * 0.35);
+    drawTarget.scale(breath, breath);
     const s = Math.max(canvas.width / IMG.width, canvas.height / IMG.height);
     const w = IMG.width * s, h = IMG.height * s;
-    ctx.globalAlpha = Math.min(1, expo);
-    ctx.drawImage(IMG, -w / 2, -h / 2, w, h);
-    ctx.restore();
+    drawTarget.globalAlpha = Math.min(1, expo);
+    drawTarget.drawImage(IMG, -w / 2, -h / 2, w, h);
+    drawTarget.restore();
 
     // 人脸局部形变：以 CFG.face 框为中心做 yaw/pitch，羽化后融回底图
+    const mkCanvas = (cw, ch) => {
+      const raw = document.createElement('canvas');
+      const el = raw.wrappedJSObject || raw;
+      raw.width = cw; raw.height = ch;
+      if (el !== raw) { try { el.width = cw; el.height = ch; } catch (e) {} }
+      return el;
+    };
     if (Math.abs(yaw) > 0.01 || Math.abs(pitch) > 0.01) {
       const F = CFG.face;
       const fw = F.w * canvas.width, fh = F.h * canvas.height;
@@ -107,13 +151,12 @@ const MOTION = `
       const fx = Math.max(0, Math.min(canvas.width - sw, F.cx * canvas.width - sw / 2));
       const fy = Math.max(0, Math.min(canvas.height - sh, F.cy * canvas.height - sh / 2));
       if (sw > 8 && sh > 8) {
-        const patch = document.createElement('canvas');
-        patch.width = Math.round(sw); patch.height = Math.round(sh);
-        patch.getContext('2d').drawImage(canvas, fx, fy, sw, sh);
+        const pw0 = Math.round(sw), ph0 = Math.round(sh);
+        const patch = mkCanvas(pw0, ph0);
+        patch.getContext('2d').drawImage(srcCanvas, fx, fy, sw, sh);
 
         // 羽化权重（椭圆 + blur），只保留 alpha
-        const weight = document.createElement('canvas');
-        weight.width = patch.width; weight.height = patch.height;
+        const weight = mkCanvas(pw0, ph0);
         const wctx = weight.getContext('2d');
         wctx.filter = 'blur(14px)';
         wctx.fillStyle = '#fff';
@@ -126,8 +169,7 @@ const MOTION = `
         const gy = 1 - Math.abs(pitch) * 0.30;
         const ox = -yaw * fw * 0.16;
         const oy = pitch * fh * 0.14;
-        const warped = document.createElement('canvas');
-        warped.width = patch.width; warped.height = patch.height;
+        const warped = mkCanvas(pw0, ph0);
         const wp = warped.getContext('2d');
         wp.translate(patch.width / 2 + ox, patch.height / 2 + oy);
         wp.rotate(yaw * 0.10);
@@ -137,7 +179,7 @@ const MOTION = `
         wp.globalCompositeOperation = 'destination-in';
         wp.drawImage(weight, 0, 0);
 
-        ctx.drawImage(warped, fx, fy, sw, sh);
+        drawTarget.drawImage(warped, fx, fy, sw, sh);
       }
     }
 
@@ -148,19 +190,17 @@ const MOTION = `
       const mx = canvas.width / 2 - mw / 2;
       const my = canvas.height * 0.58;
       const open = 1 + G.mouth * 0.16;
-      const patch = document.createElement('canvas');
-      patch.width = Math.round(mw);
-      patch.height = Math.round(mh);
+      const patch = mkCanvas(Math.round(mw), Math.round(mh));
       const pctx = patch.getContext('2d');
       if (pctx) {
-        pctx.drawImage(canvas, mx, my, mw, mh, 0, 0, mw, mh);
-        ctx.save();
-        ctx.beginPath();
-        ctx.ellipse(mx + mw / 2, my + mh / 2, mw / 2, (mh * open) / 2, 0, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.drawImage(patch, 0, 0, patch.width, patch.height,
+        pctx.drawImage(srcCanvas, mx, my, mw, mh, 0, 0, mw, mh);
+        drawTarget.save();
+        drawTarget.beginPath();
+        drawTarget.ellipse(mx + mw / 2, my + mh / 2, mw / 2, (mh * open) / 2, 0, 0, Math.PI * 2);
+        drawTarget.clip();
+        drawTarget.drawImage(patch, 0, 0, patch.width, patch.height,
                       mx, my + (mh - mh * open) / 2, mw, mh * open);
-        ctx.restore();
+        drawTarget.restore();
       }
     }
 
@@ -173,13 +213,29 @@ const MOTION = `
 `;
 
 export function buildInitSource(cfg) {
-    const c = { ...DEFAULTS, ...cfg };
-    const isImage = c.mode === 'image' && typeof c.image === 'string' && c.image.length > 0;
-    const isFrames = c.mode === 'frames' && typeof c.url === 'string' && c.url.length > 0;
-    const isPack = c.mode === 'pack' && c.pack && Array.isArray(c.pack.idle) && c.pack.idle.length > 0;
+    const c = cfg && typeof cfg === 'object' ? { ...DEFAULTS, ...cfg } : { ...DEFAULTS };
+    const safeMode = normalizeCameraMode(c.mode, DEFAULTS.mode);
+    const safeFps = safePositiveInt(c.fps, DEFAULTS.fps, 30);
+    const safeWidth = safePositiveInt(c.width, DEFAULTS.width, 1280);
+    const safeHeight = safePositiveInt(c.height, DEFAULTS.height, 720);
+    const safeLabel = safeStr(c.label, DEFAULTS.label) || DEFAULTS.label;
+    const safeDeviceId = safeStr(c.deviceId, DEFAULTS.deviceId) || DEFAULTS.deviceId;
+    const safeNoise = safeFiniteNum(c.noise ?? 2.0, 2.0);
+    const rawFace = c.face && typeof c.face === 'object' ? c.face : null;
+    const safeFace = rawFace
+        ? {
+              cx: Math.min(0.95, Math.max(0.05, safeFiniteNum(rawFace.cx, 0.5))),
+              cy: Math.min(0.95, Math.max(0.05, safeFiniteNum(rawFace.cy, 0.42))),
+              w: Math.min(0.9, Math.max(0.08, safeFiniteNum(rawFace.w, 0.34))),
+              h: Math.min(0.9, Math.max(0.08, safeFiniteNum(rawFace.h, 0.44)))
+          }
+        : { cx: 0.5, cy: 0.42, w: 0.34, h: 0.44 };
+    const isImage = safeMode === 'image' && typeof c.image === 'string' && c.image.length > 0;
+    const isFrames = safeMode === 'frames' && typeof c.url === 'string' && c.url.length > 0;
+    const isPack = safeMode === 'pack' && c.pack && Array.isArray(c.pack.idle) && c.pack.idle.length > 0;
     return `
 (() => {
-  const CFG = ${JSON.stringify({ fps: c.fps, width: c.width, height: c.height, label: c.label, deviceId: c.deviceId, face: c.face || { cx: 0.5, cy: 0.42, w: 0.34, h: 0.44 } })};
+  const CFG = ${JSON.stringify({ fps: safeFps, width: safeWidth, height: safeHeight, label: safeLabel, deviceId: safeDeviceId, face: safeFace })};
   const MODE = ${JSON.stringify(isPack ? 'pack' : (isImage ? 'image' : (isFrames ? 'frames' : 'off')))};
   if (MODE === 'off') return;
   const pw = window.wrappedJSObject || window;
@@ -249,13 +305,17 @@ export function buildInitSource(cfg) {
     fail('canvas 2d context unavailable');
     return;
   }
-  uCtx.fillStyle = '#000';
-  uCtx.fillRect(0, 0, CFG.width, CFG.height);
 
   // 2. 跨 Camoufox Juggler Xray 沙箱向页面主世界安装 CSP 免疫的 getUserMedia 覆盖：
   //    用页面 realm 原生 bind(Promise.prototype.then, captureStream) 每次返回全新 live MediaStream，
   //    不依赖 eval/Function，不被 script-src 'none' 拦截，且永不回落原生 AVFoundation/TCC。
   const uCanvas = canvas.wrappedJSObject || canvas;
+  try {
+    if (uCanvas !== canvas) {
+      uCanvas.width = canvas.width;
+      uCanvas.height = canvas.height;
+    }
+  } catch (e) {}
   // Xray 关键：必须用解包后的画布取 2d 上下文，否则画在包装对象上、采集读页面对象 → 永远黑帧
   const uCtx = (() => {
     try {
@@ -263,6 +323,8 @@ export function buildInitSource(cfg) {
       return c || ctx;
     } catch (e) { return ctx; }
   })();
+  uCtx.fillStyle = '#000';
+  uCtx.fillRect(0, 0, CFG.width, CFG.height);
   // 沙箱 realm 里 pw.HTMLCanvasElement 可能取不到，任何裸访问都会抛断整个注入
   const pageCapture = (() => {
     const candidates = [
@@ -293,6 +355,7 @@ export function buildInitSource(cfg) {
     return;
   }
 
+  let armed = false;
   try {
     const pageResolved = pw.Promise.resolve();
     const pageBoundGum = pw.Promise.prototype.then.bind(pageResolved, pageCapture);
@@ -334,7 +397,7 @@ export function buildInitSource(cfg) {
     const instOk = (!pw.navigator || !pw.navigator.mediaDevices)
       ? protoOk
       : Boolean(instNow && instNow === pageBoundGum && instNow !== origInstGum);
-    const armed = Boolean(protoOk || instOk);
+    armed = Boolean(protoOk || instOk);
     diag.protoOk = protoOk;
     diag.instOk = instOk;
     diag.armed = armed;
@@ -399,11 +462,11 @@ export function buildInitSource(cfg) {
 
   ${isImage ? `
   const IMG = new Image();
-  const NOISE = ${Number(c.noise ?? 2.0)};
+  const NOISE = ${safeNoise};
+  ${MOTION}
   IMG.onload = () => { paintImage(); };
   IMG.onerror = () => { diag.fetchError = 'image data URL decode failed'; };
   IMG.src = ${JSON.stringify(c.image)};
-  ${MOTION}
   ` : ''}
 
   ${isPack ? `
@@ -528,29 +591,26 @@ function readSources() {
  * @param {string} [profileName]
  */
 export function resolveCameraOptions(env = typeof process !== 'undefined' ? process.env : {}, profileName) {
-    const num = (v, f) => {
-        const n = Number(v);
-        return Number.isFinite(n) && n > 0 ? Math.round(n) : f;
-    };
-    const pick = (src) => src && ({
-        mode: src.mode || DEFAULTS.mode,
-        url: src.url,
-        liveUrl: src.liveUrl,
-        swapUrl: src.swapUrl,
+    const pick = (src) => src && typeof src === 'object' && ({
+        mode: normalizeCameraMode(src.mode, DEFAULTS.mode),
+        url: typeof src.url === 'string' ? src.url : undefined,
+        liveUrl: typeof src.liveUrl === 'string' ? src.liveUrl : undefined,
+        swapUrl: typeof src.swapUrl === 'string' ? src.swapUrl : undefined,
         liveCapture: src.liveCapture,
-        sourceFace: src.sourceFace,
-        image: src.image,
-        noise: src.noise,
-        fps: num(src.fps, DEFAULTS.fps),
-        width: num(src.width, DEFAULTS.width),
-        height: num(src.height, DEFAULTS.height),
-        label: src.label || DEFAULTS.label,
-        deviceId: src.deviceId || DEFAULTS.deviceId
+        sourceFace: typeof src.sourceFace === 'string' ? src.sourceFace : undefined,
+        image: typeof src.image === 'string' ? src.image : undefined,
+        noise: src.noise !== undefined ? safeFiniteNum(src.noise, 2.0) : undefined,
+        fps: safePositiveInt(src.fps, DEFAULTS.fps, 30),
+        width: safePositiveInt(src.width, DEFAULTS.width, 1280),
+        height: safePositiveInt(src.height, DEFAULTS.height, 720),
+        label: safeStr(src.label, DEFAULTS.label) || DEFAULTS.label,
+        deviceId: safeStr(src.deviceId, DEFAULTS.deviceId) || DEFAULTS.deviceId
     });
 
-    if (env?.CAMERA_INJECT_URL) {
-        return { ...pick({ mode: 'frames', url: env.CAMERA_INJECT_URL }), url: env.CAMERA_INJECT_URL,
-            fps: num(env.CAMERA_INJECT_FPS, DEFAULTS.fps) };
+    const envUrl = safeStr(env?.CAMERA_INJECT_URL, '').trim();
+    if (envUrl) {
+        return { ...pick({ mode: 'frames', url: envUrl }), url: envUrl,
+            fps: safePositiveInt(env?.CAMERA_INJECT_FPS, DEFAULTS.fps, 30) };
     }
     const sources = readSources();
     const keys = Array.isArray(profileName)
@@ -582,10 +642,16 @@ const bridgedContexts = new WeakSet();
 export async function installCameraInjection(context, options) {
     if (!context || typeof context.addInitScript !== 'function') return false;
     const cfg = options || resolveCameraOptions();
-    if (!cfg || cfg.mode === 'off') return false;
-    if (cfg.mode === 'frames' && cfg.url && typeof context.exposeFunction === 'function' && !bridgedContexts.has(context)) {
+    const cfgMode = cfg && typeof cfg === 'object' ? normalizeCameraMode(cfg.mode, 'off') : 'off';
+    if (!cfg || cfgMode === 'off') return false;
+    if (cfgMode !== 'image' && cfgMode !== 'frames' && cfgMode !== 'pack') return false;
+    if (cfgMode === 'image' && (typeof cfg.image !== 'string' || !cfg.image.length)) return false;
+    if (cfgMode === 'frames' && (typeof cfg.url !== 'string' || !cfg.url.length)) return false;
+    if (cfgMode === 'pack' && (!cfg.pack || !Array.isArray(cfg.pack.idle) || !cfg.pack.idle.length)) return false;
+    if (cfgMode === 'frames' && typeof cfg.url === 'string' && cfg.url && typeof context.exposeFunction === 'function' && !bridgedContexts.has(context)) {
         bridgedContexts.add(context);
-        const minIntervalMs = Math.max(15, Math.floor(1000 / Math.max(1, Number(cfg.fps) || 30)) - 5);
+        const bridgeFps = safePositiveInt(cfg.fps, DEFAULTS.fps, 30);
+        const minIntervalMs = Math.max(15, Math.floor(1000 / bridgeFps) - 5);
         let cached = null;
         let cachedAt = 0;
         let inflight = null;

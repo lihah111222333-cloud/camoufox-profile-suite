@@ -260,12 +260,14 @@ export function assertFirefoxCoherence(options = {}) {
         options.ua,
         options?.config?.['navigator.userAgent'],
         options?.firefox_user_prefs?.['general.useragent.override'],
+        options?.firefoxUserPrefs?.['general.useragent.override'],
         options?.contextOptions?.userAgent,
         options?.contextOptions?.user_agent,
         options?.launchOptions?.userAgent,
         options?.launchOptions?.user_agent,
         options?.launchOptions?.config?.['navigator.userAgent'],
-        options?.launchOptions?.firefox_user_prefs?.['general.useragent.override']
+        options?.launchOptions?.firefox_user_prefs?.['general.useragent.override'],
+        options?.launchOptions?.firefoxUserPrefs?.['general.useragent.override']
     ];
 
     for (const candidateUa of candidates) {
@@ -528,14 +530,48 @@ async function getOrCreateSharedBrowser(options) {
     });
     const profilesDir = resolveProfilesRoot(options.profilesDir || getDefaultProfilesDirectory());
     const env = buildNativeLogEnvironment(options.env);
+    const sortedEnvEntries = Object.keys(env)
+        .filter((k) => env[k] !== undefined)
+        .sort()
+        .map((k) => [k, env[k]]);
+    const rawSharedPrefs =
+        options.firefox_user_prefs &&
+        typeof options.firefox_user_prefs === 'object' &&
+        !Array.isArray(options.firefox_user_prefs)
+            ? Object.fromEntries(
+                  Object.entries(options.firefox_user_prefs).filter(([, v]) => v !== undefined)
+              )
+            : {};
+    const sharedFirefoxUserPrefs = applyDeterministicCanvasNoisePrefs(
+        rawSharedPrefs,
+        canvasNoise
+    );
+    const normalizedPrefsEntries = Object.keys(sharedFirefoxUserPrefs)
+        .filter((k) => sharedFirefoxUserPrefs[k] !== undefined)
+        .sort()
+        .map((k) => [k, sharedFirefoxUserPrefs[k]]);
+    const normalizedCpuEntries =
+        options.cpu && typeof options.cpu === 'object' && !Array.isArray(options.cpu)
+            ? Object.keys(options.cpu)
+                  .filter((k) => options.cpu[k] !== undefined)
+                  .sort()
+                  .map((k) => [k, options.cpu[k]])
+            : [];
+    const normalizedCpu =
+        normalizedCpuEntries.length > 0 ? Object.fromEntries(normalizedCpuEntries) : null;
+    const normalizedHumanizeKey =
+        typeof humanize === 'number' && !Number.isFinite(humanize) ? `num:${String(humanize)}` : humanize;
     const configKey = JSON.stringify({
         os: targetOs,
         profilesDir,
         headless,
         cloudMode,
-        humanize,
+        humanize: normalizedHumanizeKey,
         canvas_noise: canvasNoise,
-        env
+        webgl_config: options.webgl_config || null,
+        cpu: normalizedCpu,
+        firefox_user_prefs: normalizedPrefsEntries,
+        env: sortedEnvEntries
     });
 
     const existing = sharedBrowsers.get(configKey);
@@ -553,10 +589,6 @@ async function getOrCreateSharedBrowser(options) {
             canvas_noise: canvasNoise
         });
 
-        const sharedFirefoxUserPrefs = applyDeterministicCanvasNoisePrefs(
-            options.firefox_user_prefs,
-            canvasNoise
-        );
         const browser = await launchFn({
             os: targetOs,
             headless,
@@ -953,7 +985,7 @@ function resolveSessionStartSettings(options, savedMetadata, managedProxyBinding
     const env = buildBrowserEnvironment({ ...launchEnv, ...startOptions.env }, process.env);
 
     if (useSharedBrowser && (Object.keys(launchOptions).length ||
-        ['addons', 'fonts', 'screen', 'window', 'config', 'firefox_user_prefs'].some((key) => startOptions[key]))) {
+        ['addons', 'fonts', 'screen', 'window', 'config', 'firefox_user_prefs', 'firefoxUserPrefs'].some((key) => startOptions[key]))) {
         throw new Error('Shared Camoufox profiles require default process launch settings and per-context proxies');
     }
 
@@ -976,7 +1008,7 @@ function resolveSessionStartSettings(options, savedMetadata, managedProxyBinding
         'ignoreHTTPSErrors', 'acceptDownloads', 'permissions'
     ]);
     Object.assign(contextOptions, structuredClone(contextRouting));
-    const processRouting = copyOptionValues(startOptions, ['firefox_user_prefs', 'config']);
+    const processRouting = copyOptionValues(startOptions, ['firefox_user_prefs', 'firefoxUserPrefs', 'config']);
 
     const recordingSettings = resolveRecordingSettings(startOptions, useSharedBrowser, nativeHarOptions, location);
     // Attaching by ID alone should preserve a session's deliberate choice to disable default recording.
@@ -1476,11 +1508,15 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                   : null;
             const effectiveTimezoneId =
                 mergedOptions.timezoneId || (!geoip ? mergedOptions.resolvedTimezoneId : null) || null;
+            const toPlainPrefs = (obj) =>
+                obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
             const effectiveFirefoxUserPrefs = {
-                ...(mergedOptions.firefox_user_prefs || {}),
-                ...(launchOptions.firefox_user_prefs || {}),
-                ...(launchOptions.firefoxUserPrefs || {})
+                ...toPlainPrefs(mergedOptions.firefox_user_prefs),
+                ...toPlainPrefs(mergedOptions.firefoxUserPrefs),
+                ...toPlainPrefs(launchOptions.firefox_user_prefs),
+                ...toPlainPrefs(launchOptions.firefoxUserPrefs)
             };
+            const hasCallerFirefoxUserPrefs = Object.keys(effectiveFirefoxUserPrefs).length > 0;
             const geoPermissionPref = effectiveFirefoxUserPrefs['permissions.default.geo'];
             const explicitPermissions = Array.isArray(contextOptions.permissions)
                 ? contextOptions.permissions
@@ -1542,9 +1578,9 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
             })();
 
             const explicitCanvasNoiseOption =
-                mergedOptions.canvas_noise !== undefined
-                    ? mergedOptions.canvas_noise
-                    : launchOptions?.canvas_noise;
+                launchOptions?.canvas_noise !== undefined
+                    ? launchOptions.canvas_noise
+                    : mergedOptions.canvas_noise;
             let launchSpec = null;
             if (!useSharedBrowser && hardwareProfilePreset) {
                 launchSpec = buildCoherentLaunchSpec({
@@ -1565,17 +1601,17 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     geolocation: shouldInjectConfigGeolocation ? playwrightGeolocation : null,
                     canvas_noise: explicitCanvasNoiseOption,
                     config: mergedOptions.config || {},
-                    firefox_user_prefs: mergedOptions.firefox_user_prefs || {}
+                    firefox_user_prefs: effectiveFirefoxUserPrefs
                 });
             }
 
             const mergedFirefoxUserPrefs = launchSpec
                 ? {
                       ...launchSpec.firefox_user_prefs,
-                      ...(mergedOptions.firefox_user_prefs || {})
+                      ...effectiveFirefoxUserPrefs
                   }
-                : mergedOptions.firefox_user_prefs
-                  ? { ...mergedOptions.firefox_user_prefs }
+                : hasCallerFirefoxUserPrefs
+                  ? { ...effectiveFirefoxUserPrefs }
                   : null;
             const mergedLaunchConfig = launchSpec
                 ? { ...launchSpec.config }
@@ -1592,26 +1628,38 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                   };
             const effectiveLaunchConfig =
                 Object.keys(mergedLaunchConfig).length > 0 ? mergedLaunchConfig : null;
+            const rawPresetWebglPair =
+                typeof callerFingerprintPreset?.webgl?.unmaskedVendor === 'string' &&
+                callerFingerprintPreset.webgl.unmaskedVendor &&
+                typeof callerFingerprintPreset?.webgl?.unmaskedRenderer === 'string' &&
+                callerFingerprintPreset.webgl.unmaskedRenderer
+                    ? [
+                          callerFingerprintPreset.webgl.unmaskedVendor,
+                          callerFingerprintPreset.webgl.unmaskedRenderer
+                      ]
+                    : undefined;
             const resolvedCanvasNoise = launchSpec
                 ? launchSpec.canvas_noise
                 : resolveDefaultCanvasNoise({
                       targetOs,
                       headless,
                       cloudMode,
-                      webglDonor: mergedOptions.webgl_config || null,
+                      webglDonor: mergedOptions.webgl_config || rawPresetWebglPair || null,
                       explicitCanvasMode: explicitCanvasNoiseOption
                   });
             const resolvedWebglConfig = mergedOptions.webgl_config || launchSpec?.webgl_config || undefined;
+            const presetWebglPair = !resolvedCanvasNoise ? rawPresetWebglPair : undefined;
+            const effectiveValidationWebgl = resolvedWebglConfig || presetWebglPair;
             const resolvedCpu = mergedOptions.cpu || launchSpec?.cpu || undefined;
 
-            // Fail-closed validation when manual config / launchSpec is assembled
-            if (effectiveLaunchConfig && (launchSpec || resolvedWebglConfig || resolvedCpu)) {
+            // Fail-closed validation when manual config / launchSpec / GPU / CPU is assembled (even when geoip=true)
+            if (launchSpec || effectiveValidationWebgl || resolvedCpu) {
                 const validationSnapshot = {
-                    ...effectiveLaunchConfig,
-                    ...(Array.isArray(resolvedWebglConfig) && resolvedWebglConfig.length >= 2
+                    ...(effectiveLaunchConfig || {}),
+                    ...(Array.isArray(effectiveValidationWebgl) && effectiveValidationWebgl.length >= 2
                         ? {
-                              'webGl:vendor': resolvedWebglConfig[0],
-                              'webGl:renderer': resolvedWebglConfig[1]
+                              'webGl:vendor': effectiveValidationWebgl[0],
+                              'webGl:renderer': effectiveValidationWebgl[1]
                           }
                         : {}),
                     ...(resolvedCpu?.arch ? { 'cpu:arch': resolvedCpu.arch } : {}),
@@ -1623,10 +1671,14 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
             }
 
             if (useSharedBrowser) {
-                const sharedWebgl = resolvedWebglConfig;
+                const sharedWebgl = resolvedWebglConfig || presetWebglPair;
                 const sharedCpu = resolvedCpu;
+                const hostShortOs = normalizeShortOs(process.platform);
                 const sharedPrefs =
-                    headless || cloudMode || normalizeShortOs(targetOs) !== normalizeShortOs(process.platform)
+                    headless ||
+                    cloudMode ||
+                    normalizeShortOs(targetOs) !== hostShortOs ||
+                    (hostShortOs === 'lin' && !mergedOptions.hostGpu)
                         ? { 'gfx.blacklist.webgpu': 4 }
                         : undefined;
                 browser = await getOrCreateSharedBrowser({
@@ -1663,12 +1715,17 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     ? await newContextFn(browser, contextOpts)
                     : await browser.newContext(contextOpts);
             } else {
+                const {
+                    canvas_noise: _rawLaunchCanvasNoise,
+                    firefox_user_prefs: _rawLaunchPrefs,
+                    firefoxUserPrefs: _rawLaunchPrefsCamel,
+                    ...passthroughLaunchOptions
+                } = launchOptions || {};
                 const launchOpts = {
                     os: targetOs,
                     headless,
                     humanize,
                     geoip,
-                    canvas_noise: resolvedCanvasNoise,
                     ...(resolvedWebglConfig ? { webgl_config: resolvedWebglConfig } : {}),
                     ...(resolvedCpu ? { cpu: resolvedCpu } : {}),
                     ...(callerFingerprintPreset !== undefined ? { fingerprint_preset: callerFingerprintPreset } : {}),
@@ -1681,18 +1738,19 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     ...(mergedOptions.screen && !launchSpec ? { screen: mergedOptions.screen } : {}),
                     ...(mergedOptions.window && !launchSpec ? { window: mergedOptions.window } : {}),
                     ...(effectiveLaunchConfig ? { config: effectiveLaunchConfig } : {}),
+                    ...(effectiveLaunchConfig ? { i_know_what_im_doing: true } : {}),
+                    ...passthroughLaunchOptions,
+                    canvas_noise: resolvedCanvasNoise,
                     ...(mergedFirefoxUserPrefs
                         ? { firefox_user_prefs: mergedFirefoxUserPrefs }
                         : {}),
-                    ...(effectiveLaunchConfig ? { i_know_what_im_doing: true } : {}),
-                    ...launchOptions,
                     env: buildNativeLogEnvironment(env, {
                         sslKeyLogPath: trafficPaths.sslKeyLogPath,
                         neckoMozLogPath: trafficPaths.neckoMozLogPath,
                         neckoMozLogModules
                     })
                 };
-                if (launchOpts.canvas_noise) {
+                if (launchOpts.canvas_noise === true) {
                     launchOpts.firefox_user_prefs = applyDeterministicCanvasNoisePrefs(
                         launchOpts.firefox_user_prefs,
                         true

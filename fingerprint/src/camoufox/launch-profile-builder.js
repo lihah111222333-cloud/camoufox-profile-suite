@@ -863,14 +863,30 @@ export const DETERMINISTIC_CANVAS_RANDOMIZATION_PREFS = Object.freeze({
     'privacy.fingerprintingProtection.overrides': '-AllTargets,+CanvasRandomization'
 });
 
+function isDeterministicCanvasNoiseEnabled(value) {
+    if (value === true) return true;
+    if (typeof value === 'string') {
+        const mode = value.trim().toLowerCase();
+        return mode === 'noise' || mode === 'true' || mode === 'on' || mode === '1';
+    }
+    return false;
+}
+
 /**
  * Attach Gecko's native per-session/per-site deterministic CanvasRandomization FPP prefs
  * whenever `canvas_noise` is enabled, superseding Camoufox's per-read BFP placeholder
  * (`CanvasImageExtractionPrompt`) while preserving cross-OS/GPU pixel masking.
  */
 export function applyDeterministicCanvasNoisePrefs(prefs, canvasNoiseEnabled) {
-    const next = prefs && typeof prefs === 'object' ? { ...prefs } : {};
-    if (!canvasNoiseEnabled) {
+    const next = {};
+    if (prefs && typeof prefs === 'object' && !Array.isArray(prefs)) {
+        for (const [k, v] of Object.entries(prefs)) {
+            if (k !== '__proto__') {
+                next[k] = v;
+            }
+        }
+    }
+    if (!isDeterministicCanvasNoiseEnabled(canvasNoiseEnabled)) {
         return next;
     }
     if (!Object.hasOwn(next, 'privacy.fingerprintingProtection')) {
@@ -1460,7 +1476,9 @@ export function buildCoherentLaunchSpec(opts = {}) {
                       : 35
               }
             : {}),
-        ...(extraConfig || {})
+        ...(extraConfig && typeof extraConfig === 'object' && !Array.isArray(extraConfig)
+            ? extraConfig
+            : {})
     };
 
     // 禁止全局开启 media.navigator.permission.disabled / permissions.default.camera=1，
@@ -1472,7 +1490,9 @@ export function buildCoherentLaunchSpec(opts = {}) {
                 ? { 'general.cpu_identity': resolvedHardware.cpuIdentityPref }
                 : {}),
             ...(shouldBlockWebgpu ? { 'gfx.blacklist.webgpu': 4 } : {}),
-            ...(extraPrefs || {})
+            ...(extraPrefs && typeof extraPrefs === 'object' && !Array.isArray(extraPrefs)
+                ? extraPrefs
+                : {})
         },
         canvasNoise
     );

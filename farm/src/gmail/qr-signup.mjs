@@ -17,6 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 let PNG = null;
@@ -73,30 +74,43 @@ export function randomIdentity() {
     };
 }
 
-export const QR_LEDGER = path.resolve(process.cwd(), 'farm/state/accounts-qr.jsonl');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const QR_LEDGER = path.resolve(__dirname, '../../state/accounts-qr.jsonl');
 export const QR_SCAN_TIMEOUT_MS = Number(process.env.QR_SCAN_TIMEOUT_MS || 600000);
 
-function appendLedger(rec) {
+function appendLedger(rec, ledgerFile = QR_LEDGER) {
     try {
-        fs.mkdirSync(path.dirname(QR_LEDGER), { recursive: true });
-        fs.appendFileSync(QR_LEDGER, JSON.stringify(rec) + '\n', { mode: 0o600 });
+        fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+        fs.appendFileSync(ledgerFile, JSON.stringify(rec) + '\n', { mode: 0o600 });
         return true;
     } catch (e) { return false; }
 }
 
-/** 从页面上的 data:image/png 解出二维码内容 */
+/** 从页面上的 data:image/png 或整页 PNG 截图解出二维码内容 */
 export async function decodeQrFromPage(page) {
     if (!PNG || !jsQR) return '';
-    const b64 = await page.evaluate(() => {
-        const im = Array.from(document.querySelectorAll('img')).find((x) => (x.src || '').startsWith('data:image/png'));
-        return im ? im.src.split(',')[1] : null;
-    }).catch(() => null);
-    if (!b64) return '';
+    const b64List = await page.evaluate(() => (
+        Array.from(document.querySelectorAll('img'))
+            .filter((x) => (x.src || '').startsWith('data:image/png'))
+            .map((x) => x.src.split(',')[1])
+            .filter(Boolean)
+    )).catch(() => null);
+    if (Array.isArray(b64List)) {
+        for (const b64 of b64List) {
+            try {
+                const png = PNG.sync.read(Buffer.from(b64, 'base64'));
+                const q = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
+                if (q && q.data) return q.data;
+            } catch (e) { /* 继续尝试下一张或落到整页截图兜底 */ }
+        }
+    }
     try {
-        const png = PNG.sync.read(Buffer.from(b64, 'base64'));
-        const q = jsQR(new Uint8ClampedArray(png.data), png.width, png.height);
-        return q && q.data ? q.data : '';
-    } catch (e) { return ''; }
+        const shot = await page.screenshot({ type: 'png' });
+        const png2 = PNG.sync.read(shot);
+        const q2 = jsQR(new Uint8ClampedArray(png2.data), png2.width, png2.height);
+        if (q2 && q2.data) return q2.data;
+    } catch (e) { /* 忽略 */ }
+    return '';
 }
 
 export async function waitForQr(page, { tries = 18, gapMs = 2500 } = {}) {
@@ -148,7 +162,7 @@ async function waitStage(page, prev, ms) {
  * 走完注册表单（姓名 → 生日性别 → 用户名 → 密码），返回 { email, password }
  * 注意：这里不碰手机验证，调用方拿到二维码后自己决定用扫码还是别的方式。
  */
-export async function fillSignupForm(page, { log = () => {}, firstName = null, lastName = null, gender = null, birthday = null, username: presetUsername = null, password: presetPassword = null } = {}) {
+export async function fillSignupForm(page, { log = () => {}, firstName = null, lastName = null, gender = null, birthday = null, username: presetUsername = null, password: presetPassword = null, ledgerPath = null } = {}) {
     // 允许调用方预先指定用户名/密码：这样能在启动浏览器前算出账号，
     // 从而用「按账号推导的 profileId」启动同一设备（同账号 = 同指纹 + 同 cookie）
     let username = presetUsername || randomUsername();
@@ -179,28 +193,56 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
 
     let st = await domStage(page);
     for (let i = 0; i < 6 && st === 'username'; i += 1) {
-        if (i > 0) username = presetUsername || randomUsername();
+        if (i > 0) {
+            // 首轮 presetUsername 已被拒（已被占用），重试必须换新随机名，禁止死循环重复提交同一占用名
+            username = randomUsername();
+        }
         await page.locator('input[name="Username"]').fill(username);
         await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
         st = (await waitStage(page, 'username', 9000)) || (await domStage(page));
     }
+    if (st === 'username') {
+        throw Object.assign(
+            new Error('用户名连续 6 轮冲突未能进入密码页: ' + username),
+            { code: 'USERNAME_TAKEN', username }
+        );
+    }
 
+    let passwordFilled = false;
     if (st === 'password') {
         const pw = page.locator('input[type="password"]');
         const n = await pw.count();
-        for (let i = 0; i < n; i += 1) await pw.nth(i).fill(password);
-        await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
-        await waitStage(page, 'password', 15000);
+        if (n > 0) {
+            for (let i = 0; i < n; i += 1) await pw.nth(i).fill(password);
+            passwordFilled = true;
+            await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
+            await waitStage(page, 'password', 15000);
+            st = await domStage(page);
+        }
+    }
+    if (!passwordFilled || st === 'name' || st === 'birthday' || st === 'username' || st === 'password') {
+        throw Object.assign(
+            new Error(`注册表单未完成密码提交（passwordFilled=${passwordFilled}, stage=${String(st)}），禁止伪造 form-done 落账`),
+            { code: 'SIGNUP_FORM_INCOMPLETE', stage: st }
+        );
     }
 
     const email = username + '@gmail.com';
-    // ★ 硬闸：先落盘并回读校验，验不过就抛错，绝不在无凭据情况下继续
-    appendLedger({ ts: new Date().toISOString(), email, password, stage: 'form-done', via: 'qr', ...identity });
+    const targetLedger = ledgerPath || QR_LEDGER;
+    // ★ 硬闸：先落盘并从尾部反向扫描回读校验（防多 worker 并发追加挤掉尾行），验不过就抛错
+    appendLedger({ ts: new Date().toISOString(), email, password, stage: 'form-done', via: 'qr', ...identity }, targetLedger);
     let readBack = false;
     try {
-        const all = fs.readFileSync(QR_LEDGER, 'utf8').trim().split('\n');
-        const last = JSON.parse(all[all.length - 1]);
-        readBack = last && last.email === email && last.password === password;
+        const all = fs.readFileSync(targetLedger, 'utf8').trim().split('\n').filter(Boolean);
+        for (let idx = all.length - 1; idx >= 0; idx -= 1) {
+            try {
+                const row = JSON.parse(all[idx]);
+                if (row && row.email === email && row.password === password) {
+                    readBack = true;
+                    break;
+                }
+            } catch { /* 忽略并发半行或坏行 */ }
+        }
     } catch (e) { readBack = false; }
     if (!readBack) throw new Error('密码回读校验失败，中止（不允许在无凭据情况下继续）');
     log('① 表单完成 ' + email + ' | 身份 ' + identity.firstName + ' ' + identity.lastName + ' · ' + identity.gender + ' · ' + identity.birthday.year + '-' + identity.birthday.month + '-' + identity.birthday.day + ' | 密码已落盘并回读校验 OK');
@@ -257,28 +299,50 @@ export async function assertFingerprintCoherent(page, { log = () => {} } = {}) {
     const probe = await page.evaluate(() => ({
         ua: navigator.userAgent || '',
         platform: navigator.platform || '',
-        cores: navigator.hardwareConcurrency || 0,
+        cores: navigator.hardwareConcurrency,
     })).catch(() => null);
     if (!probe) { log('⚠ 指纹自检读不到，跳过'); return { ok: true, skipped: true }; }
 
-    const isMacUa = /Macintosh|Mac OS X/i.test(probe.ua) || /Mac/i.test(probe.platform);
+    const ua = String(probe.ua || '');
+    const plat = String(probe.platform || '');
+    const cores = probe.cores;
+
+    const uaIsMac = /Macintosh|Mac OS X/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua);
+    const uaIsWin = /Windows NT/i.test(ua);
+    const uaIsLinux = /\bLinux\b/i.test(ua) && !/Android/i.test(ua);
+    const platIsMac = /^Mac/i.test(plat);
+    const platIsWin = /^Win/i.test(plat);
+    const platIsLinux = /^Linux/i.test(plat) && !/Android/i.test(plat);
+
     const problems = [];
-    // Apple Silicon 最多 8~16 核（M3 Ultra 才 32，但那不是 UA 里会出现的消费机型组合）
-    if (isMacUa && probe.cores > 16) {
-        problems.push('macOS UA 但 hardwareConcurrency=' + probe.cores + '（Apple Silicon 不可能）');
+    if (
+        (uaIsMac && !platIsMac)
+        || (uaIsWin && !platIsWin)
+        || (uaIsLinux && !platIsLinux)
+    ) {
+        problems.push('UA 与 navigator.platform 跨系统矛盾（platform=' + (plat || '<empty>') + '）');
     }
-    // Windows 消费机型上限放宽到 32（HEDT/工作站存在）
-    if (!isMacUa && probe.cores > 32) {
-        problems.push('hardwareConcurrency=' + probe.cores + ' 超出常见消费机型');
+    if (typeof cores !== 'number' || !Number.isInteger(cores) || cores < 1) {
+        problems.push('hardwareConcurrency=' + String(cores) + ' 非法（必须为正整数）');
+    } else {
+        const isMacUa = uaIsMac || platIsMac;
+        // Apple Silicon 最多 8~16 核（M3 Ultra 才 32，但那不是 UA 里会出现的消费机型组合）
+        if (isMacUa && cores > 16) {
+            problems.push('macOS UA 但 hardwareConcurrency=' + cores + '（Apple Silicon 不可能）');
+        }
+        // Windows/Linux 消费机型上限放宽到 32（HEDT/工作站存在）
+        if (!isMacUa && cores > 32) {
+            problems.push('hardwareConcurrency=' + cores + ' 超出常见消费机型');
+        }
     }
     if (problems.length) {
-        const msg = '指纹不自洽：' + problems.join('；') + '（ua=' + probe.ua.slice(0, 60) + '）';
+        const msg = '指纹不自洽：' + problems.join('；') + '（ua=' + ua.slice(0, 60) + '）';
         log('✗ ' + msg);
         const err = new Error(msg);
         err.code = 'FINGERPRINT_INCOHERENT';
         throw err;
     }
-    log('指纹自检通过：cores=' + probe.cores + ' platform=' + probe.platform);
-    return { ok: true, cores: probe.cores, platform: probe.platform };
+    log('指纹自检通过：cores=' + cores + ' platform=' + plat);
+    return { ok: true, cores, platform: plat };
 }
 

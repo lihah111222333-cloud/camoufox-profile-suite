@@ -152,17 +152,28 @@ export async function readIdentity({
     // 并发太高时部分请求会直接抛错，于是「全部样本失败 → no-valid-votes」。
     // 宁可慢一点，也不要让采样因为自己把服务打满而失败。
     const askOne = async (b64, prompt, maxTokens, v = vision) => {
-        const timeout = new Promise((resolve) => setTimeout(() => resolve({ ok: false, reason: 'timeout' }), 120000));
-        return Promise.race([
-            v.askJson({ imageBase64: b64, prompt, maxTokens }).catch(() => ({ ok: false, reason: 'throw' })),
-            timeout,
-        ]);
+        let timer = null;
+        const timeout = new Promise((resolve) => {
+            timer = setTimeout(() => resolve({ ok: false, reason: 'timeout' }), 120000);
+        });
+        try {
+            return await Promise.race([
+                v.askJson({ imageBase64: b64, prompt, maxTokens }).catch(() => ({ ok: false, reason: 'throw' })),
+                timeout,
+            ]);
+        } finally {
+            if (timer) clearTimeout(timer);
+        }
     };
     const askBatch = async (b64, prompt, maxTokens, n, concurrency = 2, v = vision) => {
+        const total = Number.isFinite(Number(n)) && Number(n) > 0 ? Math.floor(Number(n)) : 0;
+        const step = Number.isFinite(Number(concurrency)) && Number(concurrency) >= 1
+            ? Math.floor(Number(concurrency))
+            : 1;
         const out = [];
-        for (let i = 0; i < n; i += concurrency) {
+        for (let i = 0; i < total; i += step) {
             const chunk = [];
-            for (let k = i; k < Math.min(i + concurrency, n); k += 1) chunk.push(askOne(b64, prompt, maxTokens, v));
+            for (let k = i; k < Math.min(i + step, total); k += 1) chunk.push(askOne(b64, prompt, maxTokens, v));
             out.push(...await Promise.all(chunk));
         }
         return out;
@@ -171,7 +182,12 @@ export async function readIdentity({
     const vote = async (file, prompt, prefix, n, v = vision, veto = null) => {
         const useVeto = veto === null ? vetoFor(v) : Boolean(veto);
         if (!file || !fs.existsSync(file)) return { ok: false, reason: 'no-sheet', votes: [] };
-        const b64 = fs.readFileSync(file).toString('base64');
+        let b64 = '';
+        try {
+            b64 = fs.readFileSync(file).toString('base64');
+        } catch {
+            return { ok: false, reason: 'no-sheet', votes: [] };
+        }
         const raw = await askBatch(b64, prompt, 400, samples, 2, v);
 
         const votes = [];
@@ -298,7 +314,7 @@ export function tileFromBgPosition(bgPosition) {
     const m = /(-?\d+(?:\.\d+)?)px\s+(-?\d+(?:\.\d+)?)px/.exec(String(bgPosition || ''));
     if (!m) return null;
     const x = Number(m[1]);
-    return Number.isFinite(x) ? Math.round(-x / 200) : null;
+    return Number.isFinite(x) ? (Math.round(-x / 200) || 0) : null;
 }
 
 /**

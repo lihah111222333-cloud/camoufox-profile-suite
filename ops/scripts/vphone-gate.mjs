@@ -12,6 +12,31 @@ import { execFileSync, spawnSync } from 'node:child_process';
 export const API = process.env.VPHONE_API || 'http://127.0.0.1:8765';
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+export function syncSleep(ms) {
+  const waitMs = Number.isFinite(Number(ms)) && Number(ms) > 0 ? Math.round(Number(ms)) : 0;
+  if (waitMs <= 0) return;
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, waitMs);
+  } catch {
+    spawnSync('sleep', [String((waitMs / 1000).toFixed(3))]);
+  }
+}
+
+export function resolveNormalizedVisionTap(hit) {
+  if (!hit || typeof hit !== 'object' || !hit.found) return null;
+  const { x, y } = hit;
+  if (typeof x !== 'number' || typeof y !== 'number' || !Number.isFinite(x) || !Number.isFinite(y)) {
+    throw new RangeError(`vphone: vision tap coordinates must be finite numbers in [0, 1], got (${String(x)}, ${String(y)})`);
+  }
+  if (x < 0 || x > 1 || y < 0 || y > 1) {
+    throw new RangeError(`vphone: vision tap coordinates out of normalized [0, 1] range (refusing pixel-clamping to (1,1)): (${x}, ${y})`);
+  }
+  return {
+    devX: Math.round(x * 393),
+    devY: Math.round(y * 852),
+  };
+}
+
 export function token() {
   if (process.env.VPHONE_API_TOKEN) return process.env.VPHONE_API_TOKEN;
   const out = execFileSync('bash', ['-lc', "ps eww -Ao pid,command | grep -E 'vphone-(cli|vm) ' | grep -v grep | head -1"], { encoding: 'utf8' });
@@ -60,11 +85,11 @@ export function focusWindow() {
 }
 
 /** 截取 vphone 窗口，返回 png 路径 */
-export function capture(out = '/tmp/vphone.png') {
+export function capture(out = '/tmp/vphone.png', { settleMs = 600, execFn = execFileSync } = {}) {
   focusWindow();
-  sleep(600);
+  syncSleep(settleMs);
   const g = windowGeometry();
-  execFileSync('screencapture', ['-x', '-R' + [g.x, g.y, g.w, g.h].join(','), out]);
+  execFn('screencapture', ['-x', '-R' + [g.x, g.y, g.w, g.h].join(','), out]);
   return out;
 }
 
@@ -81,9 +106,14 @@ export function toWindowPoint(devX, devY) {
 /** 设备坐标点击（走 /v1/input/touch 真实触控） */
 export async function tapDevice(devX, devY, { log = () => {} } = {}) {
   // ★ API 的 /v1/input/touch 收的是归一化坐标（0..1），不是设备像素；
-  //   传像素会返回 {code:failed, message:'normalized coordinates ...'}。
-  const nx = +(devX / 393).toFixed(4);
-  const ny = +(devY / 852).toFixed(4);
+  //   传像素或越界值会返回 {code:failed, message:'normalized coordinates ...'}。
+  if (typeof devX !== 'number' || typeof devY !== 'number' || !Number.isFinite(devX) || !Number.isFinite(devY)) {
+    log('vphone: invalid tap (' + String(devX) + ',' + String(devY) + ')');
+    return false;
+  }
+  const clamp01 = (v) => Math.min(1, Math.max(0, v));
+  const nx = +clamp01(devX / 393).toFixed(4);
+  const ny = +clamp01(devY / 852).toFixed(4);
   const body = { phase: 'down', x: nx, y: ny };
   const a = await api('POST', '/v1/input/touch', body);
   await sleep(80);
@@ -121,8 +151,9 @@ export async function openAndReadViaVphone(url, { log = () => {} } = {}) {
     const b = await visionAsk(shot, PROMPT_FIND);
     const hit = (b && b.data) || {};
     log('vphone: 第 ' + i + ' 次检测 -> ' + JSON.stringify(hit).slice(0, 90));
-    if (hit.found && typeof hit.x === 'number' && typeof hit.y === 'number') {
-      await tapDevice(Math.round(hit.x * 393), Math.round(hit.y * 852), { log });
+    if (hit.found) {
+      const targetPt = resolveNormalizedVisionTap(hit);
+      await tapDevice(targetPt.devX, targetPt.devY, { log });
       tapped = true;
       await sleep(7000);
       break;

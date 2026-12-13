@@ -902,7 +902,9 @@ export function normalizeCameraInjectLayout(suiteDir, appliedFiles = []) {
     return result;
 }
 
-function validateAndApplyAppPatch(tarGzPath, suiteDir) {
+export function validateAndApplyAppPatch(tarGzPath, rawSuiteDir) {
+    const suiteDir = path.resolve(String(rawSuiteDir));
+    const suiteLexPrefix = suiteDir === path.sep ? path.sep : `${suiteDir}${path.sep}`;
     const listing = execFileSync('tar', ['-tzvf', tarGzPath], { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024 });
     const lines = listing.split('\n').filter(Boolean);
     if (lines.length === 0) {
@@ -1010,8 +1012,108 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
         }
 
         // Apply files atomically into suiteDir with full backup & rollback on mid-apply fault,
-        // never overwriting desktop/cloud-defaults.json or .env*
+        // never overwriting desktop/cloud-defaults.json or .env* and strictly preventing symlink escape
+        const suiteRootReal = fs.realpathSync(suiteDir);
+        const isWithinSuiteReal = (candidateReal) => (
+            candidateReal === suiteRootReal || candidateReal.startsWith(suiteRootReal + path.sep)
+        );
+        const verifyExistingPrefixWithinSuite = (absTarget, relLabel) => {
+            let probe = absTarget;
+            while (probe && probe !== path.dirname(probe)) {
+                const st = fs.lstatSync(probe, { throwIfNoEntry: false });
+                if (st) {
+                    let probeReal;
+                    try {
+                        probeReal = fs.realpathSync(probe);
+                    } catch {
+                        throw new Error(`安全拒绝：目标路径包含悬空或循环软链接 (${relLabel})`);
+                    }
+                    if (!isWithinSuiteReal(probeReal)) {
+                        throw new Error(`安全拒绝：目标路径软链接越界 (${relLabel})`);
+                    }
+                    return probeReal;
+                }
+                probe = path.dirname(probe);
+            }
+            throw new Error(`安全拒绝：无法校验目标祖先路径 (${relLabel})`);
+        };
+        const assertPatchTargetWithinSuiteReal = (rel) => {
+            const segs = rel.split('/').filter(Boolean);
+            let curLex = suiteDir;
+            let parentReal = suiteRootReal;
+            for (let i = 0; i < segs.length; i += 1) {
+                const seg = segs[i];
+                curLex = path.join(curLex, seg);
+                const st = fs.lstatSync(curLex, { throwIfNoEntry: false });
+                if (!st) {
+                    const projected = path.resolve(parentReal, ...segs.slice(i));
+                    if (!isWithinSuiteReal(projected)) {
+                        throw new Error(`安全拒绝：目标路径越界 (${rel})`);
+                    }
+                    return;
+                }
+                if (st.isSymbolicLink()) {
+                    const linkRaw = fs.readlinkSync(curLex);
+                    const lexResolved = path.resolve(parentReal, linkRaw);
+                    if (!isWithinSuiteReal(lexResolved)) {
+                        throw new Error(`安全拒绝：目标路径软链接越界 (${rel})`);
+                    }
+                    let realResolved = null;
+                    try {
+                        realResolved = fs.realpathSync(curLex);
+                    } catch (err) {
+                        if (err?.code !== 'ENOENT') {
+                            throw new Error(`安全拒绝：目标路径软链接非法 (${rel})`);
+                        }
+                        // Dangling intra-suite symlink: ensure its deepest existing ancestor stays inside suiteRootReal
+                        verifyExistingPrefixWithinSuite(lexResolved, rel);
+                        realResolved = lexResolved;
+                    }
+                    if (!isWithinSuiteReal(realResolved)) {
+                        throw new Error(`安全拒绝：目标路径软链接越界 (${rel})`);
+                    }
+                    parentReal = realResolved;
+                } else {
+                    const realCur = fs.realpathSync(curLex);
+                    if (!isWithinSuiteReal(realCur)) {
+                        throw new Error(`安全拒绝：目标真实路径越界 (${rel})`);
+                    }
+                    parentReal = realCur;
+                }
+            }
+        };
+
         const appliedRecords = [];
+        const createdParentDirs = [];
+        const createdParentDirSet = new Set();
+        const ensureParentDirsTracked = (parentDirAbs) => {
+            const missingChain = [];
+            let cur = parentDirAbs;
+            while (cur && cur !== suiteDir && cur !== path.dirname(cur)) {
+                const st = fs.lstatSync(cur, { throwIfNoEntry: false });
+                if (st) {
+                    if (st.isSymbolicLink() && !fs.existsSync(cur)) {
+                        // Dangling intra-suite directory symlink already verified within suiteRootReal
+                        const targetInside = path.resolve(fs.realpathSync(path.dirname(cur)), fs.readlinkSync(cur));
+                        if (!isWithinSuiteReal(targetInside)) {
+                            throw new Error(`安全拒绝：目标父目录软链接越界 (${cur})`);
+                        }
+                        ensureParentDirsTracked(targetInside);
+                    }
+                    break;
+                }
+                missingChain.push(cur);
+                cur = path.dirname(cur);
+            }
+            for (let k = missingChain.length - 1; k >= 0; k -= 1) {
+                const dirToMake = missingChain[k];
+                fs.mkdirSync(dirToMake);
+                if (!createdParentDirSet.has(dirToMake)) {
+                    createdParentDirSet.add(dirToMake);
+                    createdParentDirs.push(dirToMake);
+                }
+            }
+        };
         let pendingTmpDst = null;
         try {
             for (let idx = 0; idx < expectedFiles.length; idx += 1) {
@@ -1019,20 +1121,30 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
                 if (PROTECTED_PATCH_PATHS.has(rel)) continue;
                 const srcAbs = path.join(stageDir, rel);
                 const dstAbs = path.resolve(suiteDir, rel);
-                if (!dstAbs.startsWith(suiteDir + path.sep)) {
+                if (!dstAbs.startsWith(suiteLexPrefix)) {
                     throw new Error(`越界目标路径: ${rel}`);
                 }
                 if (!fs.existsSync(srcAbs) || !fs.lstatSync(srcAbs).isFile()) continue;
+                assertPatchTargetWithinSuiteReal(rel);
                 const dstStat = fs.lstatSync(dstAbs, { throwIfNoEntry: false });
                 if (dstStat && dstStat.isDirectory()) {
                     throw new Error(`目标路径与现有目录冲突: ${rel}`);
                 }
                 let backupPath = null;
-                if (dstStat && dstStat.isFile()) {
+                let wasSymlink = false;
+                let symlinkTarget = null;
+                if (dstStat && dstStat.isSymbolicLink()) {
+                    wasSymlink = true;
+                    symlinkTarget = fs.readlinkSync(dstAbs);
+                } else if (dstStat && dstStat.isFile()) {
                     backupPath = path.join(backupDir, `bak-${idx}`);
                     fs.copyFileSync(dstAbs, backupPath);
                 }
-                fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
+                ensureParentDirsTracked(path.dirname(dstAbs));
+                const parentDirReal = fs.realpathSync(path.dirname(dstAbs));
+                if (!isWithinSuiteReal(parentDirReal)) {
+                    throw new Error(`安全拒绝：父目录真实路径越界 (${rel})`);
+                }
                 const tmpDst = `${dstAbs}.upd.${process.pid}.${Date.now()}.${idx}`;
                 pendingTmpDst = tmpDst;
                 fs.copyFileSync(srcAbs, tmpDst);
@@ -1041,7 +1153,9 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
                 appliedRecords.push({
                     dstAbs,
                     existed: Boolean(dstStat),
-                    backupPath
+                    backupPath,
+                    wasSymlink,
+                    symlinkTarget
                 });
             }
         } catch (applyErr) {
@@ -1052,15 +1166,36 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
             for (let i = appliedRecords.length - 1; i >= 0; i -= 1) {
                 const rec = appliedRecords[i];
                 try {
-                    if (rec.existed && rec.backupPath && fs.existsSync(rec.backupPath)) {
+                    if (rec.existed && rec.wasSymlink && rec.symlinkTarget !== null) {
+                        const rollbackLinkTmp = `${rec.dstAbs}.rblnk.${process.pid}.${i}`;
+                        try {
+                            try { fs.rmSync(rollbackLinkTmp, { force: true }); } catch {}
+                            fs.symlinkSync(rec.symlinkTarget, rollbackLinkTmp);
+                            fs.renameSync(rollbackLinkTmp, rec.dstAbs);
+                        } finally {
+                            try { fs.rmSync(rollbackLinkTmp, { force: true }); } catch {}
+                        }
+                    } else if (rec.existed && rec.backupPath && fs.existsSync(rec.backupPath)) {
                         const rollbackTmp = `${rec.dstAbs}.rb.${process.pid}.${i}`;
-                        fs.copyFileSync(rec.backupPath, rollbackTmp);
-                        fs.renameSync(rollbackTmp, rec.dstAbs);
+                        try {
+                            fs.copyFileSync(rec.backupPath, rollbackTmp);
+                            fs.renameSync(rollbackTmp, rec.dstAbs);
+                        } finally {
+                            try { fs.rmSync(rollbackTmp, { force: true }); } catch {}
+                        }
                     } else if (!rec.existed) {
                         fs.rmSync(rec.dstAbs, { force: true });
                     }
                 } catch {
                     // best-effort rollback for remaining records
+                }
+            }
+            // Remove newly created nested directories bottom-up so mid-apply rollback leaves zero directory residue
+            for (let i = createdParentDirs.length - 1; i >= 0; i -= 1) {
+                try {
+                    fs.rmdirSync(createdParentDirs[i]);
+                } catch {
+                    // non-empty or already removed
                 }
             }
             throw applyErr;
@@ -1084,10 +1219,18 @@ function validateAndApplyAppPatch(tarGzPath, suiteDir) {
         const stagedAssetsDir = path.join(stageDir, 'desktop', 'dist', 'assets');
         const liveAssetsDir = path.join(suiteDir, 'desktop', 'dist', 'assets');
         if (fs.existsSync(stagedAssetsDir) && fs.existsSync(liveAssetsDir)) {
-            const keep = new Set(fs.readdirSync(stagedAssetsDir));
-            for (const f of fs.readdirSync(liveAssetsDir)) {
-                if (!keep.has(f)) {
-                    try { fs.rmSync(path.join(liveAssetsDir, f), { force: true }); } catch {}
+            let liveAssetsReal = '';
+            try {
+                liveAssetsReal = fs.realpathSync(liveAssetsDir);
+            } catch {
+                liveAssetsReal = '';
+            }
+            if (liveAssetsReal && isWithinSuiteReal(liveAssetsReal)) {
+                const keep = new Set(fs.readdirSync(stagedAssetsDir));
+                for (const f of fs.readdirSync(liveAssetsDir)) {
+                    if (!keep.has(f)) {
+                        try { fs.rmSync(path.join(liveAssetsDir, f), { force: true }); } catch {}
+                    }
                 }
             }
         }

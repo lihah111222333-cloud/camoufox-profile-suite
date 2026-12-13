@@ -327,26 +327,66 @@ export class FlowRunner {
                         }
                         this.log(`[requestsEmail] ${this.vars.email} at=${this.vars.emailRequestedAt} seen=${this.vars.emailSeenIds.length}`);
                     }
-                    const gateRes = await this.clickWithEffectGate(step.to, step);
-                    // 业务回执判定：effectGate 已经看到 effect=network，但那只说明「发了请求」，
-                    // 不说明「请求被受理」。这里用同一套排除挑战类 URL 的口径补判一次。
-                    //
-                    // 关键细节：observe() 在「发出请求」那一刻就提前返回了（netCount>0），
-                    // 此时响应还没回来，effPosts 必然是空的。所以判定前必须留一个响应窗口，
-                    // 否则永远得到「未见业务提交回执（无）」——这正是 2026-12-07 实测踩到的现象。
-                    if (step.requireSignupPost) {
-                        const waitReceipt = Number(step.receiptWaitMs || 5000);
-                        const t0 = Date.now();
-                        while (Date.now() - t0 < waitReceipt) {
-                            if ((this.vars.lastEffectPosts || []).length > 0) break;
-                            await this.page.waitForTimeout(120);
+                    if (step.requestsEmail || step.requireSignupPost) {
+                        this.vars.submitReceipts = [];
+                        this.vars.lastEffectPosts = [];
+                    }
+                    const challengeUrlRe = /arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i;
+                    const seenResponses = new WeakSet();
+                    const sharedPosts = [];
+                    const onLateRes = (res) => {
+                        try {
+                            if (res && (typeof res === 'object' || typeof res === 'function')) {
+                                if (seenResponses.has(res)) return;
+                                seenResponses.add(res);
+                            }
+                            const req = typeof res?.request === 'function' ? res.request() : null;
+                            const method = typeof req?.method === 'function' ? req.method() : 'POST';
+                            if (method === 'GET') return;
+                            const rawUrl = typeof res?.url === 'function'
+                                ? res.url()
+                                : (typeof req?.url === 'function' ? req.url() : '');
+                            sharedPosts.push({
+                                status: res.status(),
+                                method,
+                                url: String(rawUrl).slice(0, 140)
+                            });
+                            this.vars.lastEffectPosts = sharedPosts;
+                        } catch { /* 忽略 */ }
+                    };
+                    if (step.requireSignupPost && typeof this.page.on === 'function') this.page.on('response', onLateRes);
+                    let gateRes;
+                    try {
+                        gateRes = await this.clickWithEffectGate(
+                            step.to,
+                            step,
+                            step.requireSignupPost ? { seenResponses, effPosts: sharedPosts } : undefined,
+                        );
+                        // 业务回执判定：effectGate 已经看到 effect=network，但那只说明「发了请求」，
+                        // 不说明「请求被受理」。这里用同一套排除挑战类 URL 的口径补判一次。
+                        //
+                        // 关键细节：clickWithEffectGate 与 onLateRes 通过 seenResponses WeakSet 全程共享去重，
+                        // 彻底消除 finally 摘除 onRes 到 await 恢复之间的微任务响应盲窗；
+                        // 且等待循环仅在收到 2xx/3xx 非挑战成功回执时提前退出，不被前置 429/403 打断。
+                        if (step.requireSignupPost) {
+                            const waitReceipt = Number(step.receiptWaitMs || 5000);
+                            const t0 = Date.now();
+                            while (Date.now() - t0 < waitReceipt) {
+                                const cur = this.vars.lastEffectPosts || [];
+                                if (cur.some((p) => p.status >= 200 && p.status < 400 && !challengeUrlRe.test(String(p.url)))) break;
+                                await this.page.waitForTimeout(120);
+                            }
+                            const posts = this.vars.lastEffectPosts || [];
+                            const ok = posts.some((p) => p.status >= 200 && p.status < 400
+                                && !challengeUrlRe.test(String(p.url)));
+                            this.vars.submitBlocked = !ok;
+                            this.vars.submitReceiptSummary = posts.map((p) => `${p.status} ${p.url}`).join(' | ') || '无';
+                            if (!ok) this.log(`[submitBlocked] 未见业务提交回执（${this.vars.submitReceiptSummary}），交给挑战处置`);
                         }
-                        const posts = this.vars.lastEffectPosts || [];
-                        const ok = posts.some((p) => p.status >= 200 && p.status < 400
-                            && !/arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i.test(String(p.url)));
-                        this.vars.submitBlocked = !ok;
-                        this.vars.submitReceiptSummary = posts.map((p) => `${p.status} ${p.url}`).join(' | ') || '无';
-                        if (!ok) this.log(`[submitBlocked] 未见业务提交回执（${this.vars.submitReceiptSummary}），交给挑战处置`);
+                    } finally {
+                        if (step.requireSignupPost && typeof this.page.off === 'function') {
+                            try { this.page.off('response', onLateRes); } catch { /* 已卸载 */ }
+                        }
                     }
                     return gateRes;
                 }
@@ -380,14 +420,22 @@ export class FlowRunner {
                 // 也会漏掉 form 导航提交与前端脚本自身报错（后者会让提交流程静默中断）。
                 const posts = [];
                 const netlog = [];
+                const trackReceipts = Boolean(step.requestsEmail || step.requireSignupPost);
+                if (trackReceipts) {
+                    this.vars.submitReceipts = [];
+                    this.vars.lastEffectPosts = [];
+                }
                 const onResponse = (res) => {
                     try {
                         const req = res.request();
                         if (req.method() === 'GET') return;
-                        const url = String(res.url());
+                        const url = String(typeof res.url === 'function' ? res.url() : (typeof req.url === 'function' ? req.url() : ''));
                         const rec = { t: 'resp', method: req.method(), url: url.slice(0, 140), status: res.status() };
                         netlog.push(rec);
-                        if (req.method() === 'POST' && /signup|register|account|verify|api|graphql/i.test(url)) {
+                        if (
+                            (req.method() === 'POST' && /signup|register|account|verify|api|graphql/i.test(url))
+                            || (step.requireSignupPost && !step.requestsEmail)
+                        ) {
                             posts.push({ url: rec.url, status: rec.status });
                         }
                     } catch { /* 忽略单个响应解析失败 */ }
@@ -407,11 +455,14 @@ export class FlowRunner {
                 const onNav = (frame) => {
                     if (frame === this.page.mainFrame()) netlog.push({ t: 'nav', url: String(frame.url()).slice(0, 140) });
                 };
-                if (step.requestsEmail) {
+                const canAttachPageEvents = typeof this.page.on === 'function' && typeof this.page.off === 'function';
+                if (trackReceipts && canAttachPageEvents) {
                     this.page.on('response', onResponse);
                     this.page.on('requestfailed', onRequestFailed);
                     this.page.on('pageerror', onPageError);
                     this.page.on('framenavigated', onNav);
+                }
+                if (step.requestsEmail) {
                     this.vars.emailRequestedAt = Date.now();
                     this.vars.emailSeenIds = [];
                     if (this.deps.mailbox?.snapshot) {
@@ -421,13 +472,20 @@ export class FlowRunner {
                     }
                     this.log(`[requestsEmail] ${this.vars.email} at=${this.vars.emailRequestedAt} seen=${this.vars.emailSeenIds.length}`);
                 }
-                await this.clickEl(found.el);
-                if (step.requestsEmail) {
-                    // 给提交与发信请求留出落地时间，再把回执写进日志/变量
-                    await this.page.waitForTimeout(Number(step.receiptWaitMs || 4000));
-                    for (const [ev, fn] of [['response', onResponse], ['requestfailed', onRequestFailed], ['pageerror', onPageError], ['framenavigated', onNav]]) {
-                        try { this.page.off(ev, fn); } catch { /* 已卸载 */ }
+                try {
+                    await this.clickEl(found.el);
+                    if (trackReceipts && typeof this.page.waitForTimeout === 'function') {
+                        // 给提交与发信请求留出落地时间，再把回执写进日志/变量
+                        await this.page.waitForTimeout(Number(step.receiptWaitMs || 4000));
                     }
+                } finally {
+                    if (trackReceipts && canAttachPageEvents) {
+                        for (const [ev, fn] of [['response', onResponse], ['requestfailed', onRequestFailed], ['pageerror', onPageError], ['framenavigated', onNav]]) {
+                            try { this.page.off(ev, fn); } catch { /* 已卸载 */ }
+                        }
+                    }
+                }
+                if (trackReceipts) {
                     this.vars.submitReceipts = posts;
                     this.vars.netlog = netlog;
                     const fails = netlog.filter((x) => x.t === 'fail').slice(0, 3);
@@ -917,9 +975,22 @@ export class FlowRunner {
             if (el && typeof el.boundingBox === 'function') {
                 try { box = await el.boundingBox(); } catch { box = null; }
             }
-            const buf = box
-                ? await this.page.screenshot({ clip: box }).catch(() => null)
-                : await this.page.screenshot().catch(() => null);
+            const hasValidBox = Boolean(
+                box
+                && (box.x === undefined || Number.isFinite(box.x))
+                && (box.y === undefined || Number.isFinite(box.y))
+                && Number.isFinite(box.width)
+                && Number.isFinite(box.height)
+                && box.width > 0
+                && box.height > 0
+            );
+            let buf = null;
+            if (hasValidBox) {
+                buf = await this.page.screenshot({ clip: box }).catch(() => null);
+            }
+            if (!buf) {
+                buf = await this.page.screenshot().catch(() => null);
+            }
             return buf ? buf.toString('base64') : null;
         };
 
@@ -1029,8 +1100,23 @@ export class FlowRunner {
                 return false;
             }
             this.log(`[vision] 九宫格目标: "${target}"`);
-            const r = await vision.classifyGrid({ cells, target, votes: Number(step?.gridVotes || 2) });
-            if (!r.ok || r.picked.length === 0) {
+            const gridCandidates = [vision, this.deps.visionFallback]
+                .filter((v, idx, arr) => v && typeof v.classifyGrid === 'function' && arr.indexOf(v) === idx);
+            if (!gridCandidates.length) {
+                this.log('[vision] 当前视觉通道无九宫格分类能力，转人工');
+                return false;
+            }
+            let r = { ok: false, picked: [], reason: 'no-candidate' };
+            for (const gv of gridCandidates) {
+                try {
+                    const attempt = await gv.classifyGrid({ cells, target, votes: Number(step?.gridVotes || 2) });
+                    if (attempt && typeof attempt === 'object') r = attempt;
+                    if (r.ok && Array.isArray(r.picked) && r.picked.length > 0) break;
+                } catch (err) {
+                    r = { ok: false, picked: [], reason: 'throw:' + String(err?.message || err).slice(0, 60) };
+                }
+            }
+            if (!r.ok || !Array.isArray(r.picked) || r.picked.length === 0) {
                 this.log(`[vision] 九宫格未选出目标格（${r.reason}），转人工`);
                 return false;
             }
@@ -1460,7 +1546,8 @@ export class FlowRunner {
             await this.page.waitForTimeout(1200);
             const still = await this.find('captchaFrames', { timeout: 800 }).catch(() => null);
             if (still) continue;
-            const receipt = (this.vars.submitReceipts || []).some((p) => p.status >= 200 && p.status < 300
+            const receipts = [...(this.vars.submitReceipts || []), ...(this.vars.lastEffectPosts || [])];
+            const receipt = receipts.some((p) => p.status >= 200 && p.status < 400
                 && !/arkose|recaptcha|hcaptcha|turnstile|captcha|friendly/i.test(String(p.url || '')));
             if (receipt || !this.vars.submitBlocked) {
                 this.log('[vision] 挑战已消失' + (receipt ? '且收到业务回执' : ''));
@@ -1494,8 +1581,9 @@ export class FlowRunner {
         if (Array.isArray(step.abortOn)) {
             for (const a of step.abortOn) if (a && a.key) aborts.push({ key: a.key, reason: a.reason || 'FORM_VALIDATION_ERROR' });
         }
+        const compileSafeRegExp = (pattern, flags = '') => this._compileSafeRegExp(pattern, flags);
         const errorRe = step.errorText
-            ? (step.errorText instanceof RegExp ? step.errorText : new RegExp(step.errorText, 'i'))
+            ? compileSafeRegExp(step.errorText, 'i')
             : null;
         const timeout = step.timeout || step.timeoutMs || 20000;
         const startedAt = Date.now();
@@ -1527,7 +1615,7 @@ export class FlowRunner {
                     // registry 里 urlPattern 写的是正则意图（如 'canva\\.com/(projects|templates)'）。
                     // 早期这里做了全量元字符转义，把 | ( ) ? 都当字面量，正则退化成子串匹配 →
                     // 永远命中不了。2026-12-09 canva 连续 5 次 SELECTOR_MISS 即此因，去掉转义后通过。
-                    const re = b.pattern instanceof RegExp ? b.pattern : new RegExp(String(b.pattern));
+                    const re = compileSafeRegExp(b.pattern);
                     if (re.test(this.page.url())) {
                         return { matched: 'ready', branch: 'url', url: this.page.url(), elapsedMs: Date.now() - startedAt };
                     }
@@ -1565,13 +1653,39 @@ export class FlowRunner {
             `等待就绪超时: ${branches.map((b) => b.key || b.pattern).join(',') || 'n/a'}${await this.debugSnapshot()}`);
     }
 
+    _compileSafeRegExp(pattern, flags = '') {
+        if (pattern instanceof RegExp) {
+            const cleanFlags = pattern.flags.replace(/[gy]/g, '');
+            return cleanFlags === pattern.flags ? pattern : new RegExp(pattern.source, cleanFlags);
+        }
+        const cleanFlags = String(flags || '').replace(/[gy]/g, '');
+        const rawSrc = String(pattern ?? '');
+        let trimmedSrc = rawSrc.replace(/^\|+/, '');
+        while (trimmedSrc.endsWith('|')) {
+            let backslashes = 0;
+            for (let i = trimmedSrc.length - 2; i >= 0 && trimmedSrc[i] === '\\'; i -= 1) {
+                backslashes += 1;
+            }
+            if (backslashes % 2 === 1) break;
+            trimmedSrc = trimmedSrc.slice(0, -1);
+        }
+        if (!trimmedSrc.trim()) return /(?!)/;
+        try {
+            return new RegExp(trimmedSrc, cleanFlags);
+        } catch {
+            this.log(`[waitVisible] 正则语法非法，回退字面量匹配: ${rawSrc.slice(0, 80)}`);
+            return new RegExp(rawSrc.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), cleanFlags);
+        }
+    }
+
     /** 旧签名保留（to/url/errorText），内部走新契约 */
     async waitVisibleLegacy(step = {}) {
+        const compileSafeRegExp = (pattern, flags = '') => this._compileSafeRegExp(pattern, flags);
         const keys = step.to ? (Array.isArray(step.to) ? step.to : [step.to]) : [];
         const urlPattern = step.url
-            ? (step.url instanceof RegExp ? step.url : new RegExp(String(step.url).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+            ? compileSafeRegExp(step.url)
             : null;
-        const errorRe = step.errorText ? (step.errorText instanceof RegExp ? step.errorText : new RegExp(step.errorText, 'i')) : null;
+        const errorRe = step.errorText ? compileSafeRegExp(step.errorText, 'i') : null;
         const timeout = step.timeout || 20000;
         const deadline = Date.now() + timeout;
 
@@ -1617,7 +1731,7 @@ export class FlowRunner {
      *   ④ force click + 派发完整指针序列（pointerdown/mousedown/pointerup/mouseup/click）
      * 效果判据（任一即可）：发出新请求 / URL 变化 / 元素进入 busy·disabled / 出现 alert·aria-invalid
      */
-    async clickWithEffectGate(key, step = {}) {
+    async clickWithEffectGate(key, step = {}, internal = {}) {
         const receiptMs = Number(step.receiptMs || 2000);
         const found = await this.find(key, { timeout: step.timeout || 8000 });
         if (!found) throw new FarmError(FAILURE.SELECTOR_MISS, `找不到按钮: ${key}`);
@@ -1637,15 +1751,24 @@ export class FlowRunner {
         const urlBefore = this.page.url();
         let netCount = 0;
         // 顺带把响应回执收集起来，供 requireSignupPost 判定使用。
-        // 之前 effectGate 路径完全不知道「发出去的是什么请求、有没有被受理」，
-        // 只能靠 effect=network 说明「点了会动」，那和「提交被受理」是两件事。
-        const effPosts = [];
+        // 支持与外层 onLateRes 共享 effPosts 数组与 seenResponses WeakSet，实现零盲窗不丢不重。
+        const effPosts = Array.isArray(internal?.effPosts) ? internal.effPosts : [];
+        const seenResponses = internal?.seenResponses instanceof WeakSet ? internal.seenResponses : new WeakSet();
+        this.vars.lastEffectPosts = effPosts;
         const onReq = () => { netCount += 1; };
         const onRes = (res) => {
             try {
-                const req = res.request();
-                if (req.method() === 'GET') return;
-                effPosts.push({ status: res.status(), method: req.method(), url: String(req.url()).slice(0, 140) });
+                if (res && (typeof res === 'object' || typeof res === 'function')) {
+                    if (seenResponses.has(res)) return;
+                    seenResponses.add(res);
+                }
+                const req = typeof res?.request === 'function' ? res.request() : null;
+                const method = typeof req?.method === 'function' ? req.method() : 'POST';
+                if (method === 'GET') return;
+                const rawUrl = typeof res?.url === 'function'
+                    ? res.url()
+                    : (typeof req?.url === 'function' ? req.url() : '');
+                effPosts.push({ status: res.status(), method, url: String(rawUrl).slice(0, 140) });
                 this.vars.lastEffectPosts = effPosts;
             } catch { /* 忽略 */ }
         };

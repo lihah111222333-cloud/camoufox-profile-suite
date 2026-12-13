@@ -107,19 +107,66 @@ function pathOf(u) {
  * 探活阶段就必须把这一维记下来，否则后面会按错误的假设批量补采。
  * 返回 { region, samePage } —— region 是检测到的地区前缀，samePage 表示路径除前缀外是否一致。
  */
+const WEB_ISO_LANG_2 = new Set([
+    'ar', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'en', 'es', 'et', 'fa', 'fi', 'fr',
+    'gu', 'he', 'hi', 'hr', 'hu', 'id', 'it', 'ja', 'km', 'kn', 'ko', 'lo', 'lt', 'lv',
+    'ml', 'mr', 'ms', 'my', 'nb', 'nl', 'nn', 'no', 'pl', 'pt', 'ro', 'ru', 'sk', 'sl',
+    'sr', 'sv', 'sw', 'ta', 'te', 'th', 'tl', 'tr', 'uk', 'ur', 'vi', 'zh'
+]);
+
+const ISO_COUNTRY_2 = new Set([
+    'ae', 'ar', 'at', 'au', 'bd', 'be', 'bg', 'br', 'ca', 'ch', 'cl', 'cn', 'co', 'cz',
+    'de', 'dk', 'eg', 'es', 'fi', 'fr', 'gb', 'gr', 'hk', 'hr', 'hu', 'id', 'ie', 'il',
+    'in', 'it', 'jp', 'kh', 'kr', 'kz', 'la', 'lt', 'lv', 'mm', 'mx', 'my', 'ng', 'nl',
+    'no', 'nz', 'pe', 'ph', 'pk', 'pl', 'pt', 'ro', 'rs', 'ru', 'sa', 'se', 'sg', 'si',
+    'sk', 'th', 'tr', 'tw', 'ua', 'uk', 'us', 'vn', 'za'
+]);
+
+const ISO_SCRIPT_OR_REGION_EXT = new Set(['hans', 'hant', 'latn', 'cyrl', '419']);
+
+// 单两字母路径段白名单：严格排除 my (/my/account)、id (/id/login)、in、it、no 等高碰撞英文路由词
+const SAFE_BARE_REGION_SEGS = new Set([
+    'us', 'uk', 'gb', 'vn', 'jp', 'kr', 'sg', 'th', 'ph',
+    'br', 'mx', 'de', 'fr', 'nl', 'au', 'ca', 'tw', 'hk'
+]);
+
+function isRegionalPathSegment(seg) {
+    if (!seg) return false;
+    const lower = String(seg).toLowerCase();
+    if (SAFE_BARE_REGION_SEGS.has(lower)) return true;
+    const m = /^([a-z]{2})[-_]([a-z]{2,4}|\d{3})$/.exec(lower);
+    if (!m) return false;
+    const [, p1, p2] = m;
+    if (WEB_ISO_LANG_2.has(p1) && (ISO_COUNTRY_2.has(p2) || ISO_SCRIPT_OR_REGION_EXT.has(p2))) {
+        return true;
+    }
+    if (ISO_COUNTRY_2.has(p1) && WEB_ISO_LANG_2.has(p2)) {
+        return true;
+    }
+    return false;
+}
+
 export function detectRegionVariant(signupUrl, finalUrl) {
     try {
         const a = new URL(signupUrl);
         const b = new URL(finalUrl);
         if (a.host !== b.host) return { region: null, samePage: false, crossHost: true };
-        const m = /^\/([a-z]{2}(?:[-_][a-z]{2,4})?)(\/|$)/i.exec(b.pathname);
-        const seg = m ? m[1].toLowerCase() : null;
-        // 常见地区前缀形态：vi_vn / vn-vi / en-us / ja-jp / us
-        const looksRegional = seg && (/^[a-z]{2}[-_][a-z]{2,4}$/.test(seg) || /^(us|uk|vn|jp|kr|sg|th|id|ph|my|br|mx|de|fr|nl|au|ca)$/.test(seg));
-        if (!looksRegional) return { region: null, samePage: a.pathname === b.pathname };
-        const restA = a.pathname.replace(/^\/[a-z]{2}([-_][a-z]{2,4})?/i, '') || '/';
-        const restB = b.pathname.replace(/^\/[a-z]{2}([-_][a-z]{2,4})?/i, '') || '/';
-        return { region: seg, samePage: restA === restB };
+        const normPath = (p) => p.replace(/\/+$/, '') || '/';
+        const parsePath = (pathname) => {
+            const m = /^\/([a-z]{2}(?:[-_](?:[a-z]{2,4}|\d{3}))?)(?=\/|$)/i.exec(pathname);
+            const seg = m ? m[1].toLowerCase() : null;
+            if (!isRegionalPathSegment(seg)) return { region: null, rest: normPath(pathname) };
+            const rest = normPath(pathname.slice(m[0].length));
+            return { region: seg, rest };
+        };
+        const pa = parsePath(a.pathname);
+        const pb = parsePath(b.pathname);
+        if (!pb.region) return { region: null, samePage: normPath(a.pathname) === normPath(b.pathname) };
+        // 若入口 URL 本身已携带完全相同的地区前缀（如 /en-us/signup -> /en-us/signup），未发生跨区变体跳转
+        if (pa.region && pa.region === pb.region) {
+            return { region: null, samePage: pa.rest === pb.rest };
+        }
+        return { region: pb.region, samePage: pa.rest === pb.rest };
     } catch { return { region: null, samePage: false }; }
 }
 

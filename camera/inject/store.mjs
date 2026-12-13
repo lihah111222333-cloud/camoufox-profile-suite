@@ -35,28 +35,47 @@ export function loadStore() {
     }
 }
 
+function safeNum(v) {
+    if (typeof v === 'symbol') return NaN;
+    try {
+        return Number(v);
+    } catch {
+        return NaN;
+    }
+}
+
+function safeStr(v) {
+    if (v === null || v === undefined || typeof v === 'symbol') return '';
+    try {
+        return String(v);
+    } catch {
+        return '';
+    }
+}
+
 function normalize(source, { requirePayload = true } = {}) {
     if (!source || typeof source !== 'object') throw Object.assign(new Error('source 必须是对象'), { code: 'EBADSOURCE' });
-    const mode = String(source.mode || '').toLowerCase();
+    const mode = safeStr(source.mode).toLowerCase();
     if (!MODES.has(mode)) throw Object.assign(new Error("mode 仅支持主路线 'live' / 'pack'（兼容 'image' / 'frames'）"), { code: 'EBADMODE' });
-    const num = (v, f) => {
-        const n = Number(v);
-        return Number.isFinite(n) && n > 0 ? Math.round(n) : f;
+    const num = (v, f, max = Infinity) => {
+        const n = safeNum(v);
+        return Number.isFinite(n) && n >= 1 ? Math.min(max, Math.round(n)) : f;
     };
+    const noiseNum = safeNum(source.noise);
     const out = {
         mode,
-        fps: num(source.fps, DEFAULTS.fps),
-        width: num(source.width, DEFAULTS.width),
-        height: num(source.height, DEFAULTS.height),
-        label: String(source.label || DEFAULTS.label),
-        deviceId: String(source.deviceId || DEFAULTS.deviceId),
-        noise: Number.isFinite(Number(source.noise)) ? Number(source.noise) : DEFAULTS.noise
+        fps: num(source.fps, DEFAULTS.fps, 30),
+        width: num(source.width, DEFAULTS.width, 1280),
+        height: num(source.height, DEFAULTS.height, 720),
+        label: safeStr(source.label) || DEFAULTS.label,
+        deviceId: safeStr(source.deviceId) || DEFAULTS.deviceId,
+        noise: Number.isFinite(noiseNum) ? noiseNum : DEFAULTS.noise
     };
     // 人脸框（归一化 cx/cy/w/h），用于把动作限制在人脸区域，而不是整张图平移
     if (source.face && typeof source.face === 'object') {
         const f = source.face;
         const clamp = (v, lo, hi, dflt) => {
-            const n = Number(v);
+            const n = safeNum(v);
             return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt;
         };
         out.face = {
@@ -67,31 +86,31 @@ function normalize(source, { requirePayload = true } = {}) {
         };
     }
     if (mode === 'image') {
-        const image = String(source.image || '');
+        const image = safeStr(source.image);
         if (requirePayload && !/^data:image\/(jpeg|png|webp);base64,/.test(image)) {
             throw Object.assign(new Error('image 需要 data:image/jpeg|png|webp;base64,... 形式'), { code: 'EBADIMAGE' });
         }
         if (image) out.image = image;
     } else if (mode === 'live') {
-        const rawLive = String(source.liveUrl || source.url || DEFAULTS.liveUrl).trim();
+        const rawLive = safeStr(source.liveUrl || source.url || DEFAULTS.liveUrl).trim();
         if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\//i.test(rawLive)) {
             throw Object.assign(new Error('liveUrl 必须是本机 loopback http://127.0.0.1:... 地址'), { code: 'EBADURL' });
         }
-        const rawCap = String(source.liveCapture || 'daemon').trim().toLowerCase();
+        const rawCap = safeStr(source.liveCapture || 'daemon').trim().toLowerCase();
         out.liveCapture = rawCap === 'browser' ? 'browser' : 'daemon';
         out.liveUrl = rawLive;
-        out.swapUrl = String(source.swapUrl || rawLive.replace(/\/stream\.bin(?:\?.*)?$/i, '/swap')).trim();
+        out.swapUrl = safeStr(source.swapUrl || rawLive.replace(/\/stream\.bin(?:\?.*)?$/i, '/swap')).trim();
         out.url = rawLive;
         if (typeof source.sourceFace === 'string' && source.sourceFace.trim()) {
             out.sourceFace = source.sourceFace.trim();
         }
     } else if (mode === 'pack') {
-        const url = String(source.url || '');
+        const url = safeStr(source.url);
         if (requirePayload && url && !/^https?:\/\/|^\/\//.test(url)) {
             throw Object.assign(new Error('url 需要 http(s)://'), { code: 'EBADURL' });
         }
         if (url) out.url = url;
-        const rawPackSrc = String(source.packSource || '').trim().toLowerCase();
+        const rawPackSrc = safeStr(source.packSource).trim().toLowerCase();
         if (rawPackSrc === 'diffusion' || rawPackSrc === 'legacy') {
             out.packSource = rawPackSrc;
         }
@@ -99,7 +118,7 @@ function normalize(source, { requirePayload = true } = {}) {
             out.recordingBatch = source.recordingBatch.trim();
         }
     } else {
-        const url = String(source.url || '');
+        const url = safeStr(source.url);
         if (requirePayload && !/^https?:\/\/|^\/\//.test(url)) {
             throw Object.assign(new Error('url 需要 http(s)://'), { code: 'EBADURL' });
         }
