@@ -20,7 +20,7 @@ import {
     DEFAULT_LEASE_HEARTBEAT_MS,
     DEFAULT_LEASE_TTL_SEC,
     VAULT_ERROR_CODES
-} from '../../ops/cloud-server/account-vault-contract.mjs';
+} from './account-vault-contract.mjs';
 
 function isProcessAlive(pid) {
     const num = Number(pid);

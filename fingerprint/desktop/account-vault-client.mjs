@@ -21,7 +21,7 @@ import {
     FORBIDDEN_EVENT_SECRET_KEYS,
     VAULT_API_PREFIX,
     VAULT_ERROR_CODES
-} from '../../ops/cloud-server/account-vault-contract.mjs';
+} from './account-vault-contract.mjs';
 
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9._-]{3,128}$/;
 const EXCLUDED_TOP_DIRS_SET = new Set(DEVICE_SYNC_EXCLUDED_TOP_DIRS.map((d) => String(d)));
