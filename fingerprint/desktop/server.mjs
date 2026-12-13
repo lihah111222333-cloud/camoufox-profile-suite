@@ -887,16 +887,69 @@ import {
 } from './browser-branding.mjs';
 import { createLocalCloudSyncManager } from './local-cloud-sync.mjs';
 import { checkIpReputation, evaluateIpAdoption } from './ip-reputation.mjs';
-import { createAccountManagerStore } from './account-manager-store.mjs';
+import { createAccountManagerStore, readOfflineDirtyMarker } from './account-manager-store.mjs';
 import { createAccountOpsRunner, redactLogLine } from './account-ops-runner.mjs';
+import {
+    createAccountVaultClient,
+    loadVaultClientConfig,
+    materializeDeviceBundle,
+    packLocalDeviceForUpload,
+    redactVaultConfig,
+    saveVaultClientConfig
+} from './account-vault-client.mjs';
 
 let accountManagerStoreInstance = null;
 let accountOpsRunnerInstance = null;
+
+function getAccountVaultRawConfig() {
+    const stateDir = cachedCanonicalStateDir || ensureStateDirectory();
+    const cfg = loadVaultClientConfig(stateDir);
+    const sessionCookie = !cfg._machineToken && cfg.serverUrl
+        ? (getCloudSyncSessionCookie(cfg.serverUrl) || '')
+        : '';
+    return {
+        ...cfg,
+        stateDir,
+        sessionCookie
+    };
+}
+
+function getAccountStoreMode() {
+    const envMode = String(process.env.CAMOUFOX_ACCOUNT_STORE_MODE || '').trim().toLowerCase();
+    if (envMode === 'server' || envMode === 'local') return envMode;
+    try {
+        const st = loadState();
+        const prefMode = String(st?.uiPrefs?.accountStoreMode || '').trim().toLowerCase();
+        if (prefMode === 'server' || prefMode === 'local') return prefMode;
+    } catch { /* ignore */ }
+    try {
+        return getAccountVaultRawConfig().mode || 'local';
+    } catch {
+        return 'local';
+    }
+}
+
+function getAccountVaultClient() {
+    const raw = getAccountVaultRawConfig();
+    return createAccountVaultClient({
+        stateDir: raw.stateDir,
+        serverUrl: raw.serverUrl,
+        knockToken: raw._knockToken,
+        tlsFingerprintSha256: raw.tlsFingerprintSha256,
+        machineToken: raw._machineToken,
+        sessionCookie: raw.sessionCookie,
+        machineId: raw.machineId,
+        allowInsecureTls: raw.allowInsecureTls
+    });
+}
 
 function getAccountManagerStore() {
     if (!accountManagerStoreInstance) {
         accountManagerStoreInstance = createAccountManagerStore({
             getProfilesDir: () => cachedCanonicalProfilesDir || getDefaultProfilesDirectory(),
+            getStateDir: () => cachedCanonicalStateDir || ensureStateDirectory(),
+            getMode: getAccountStoreMode,
+            getVaultClient: getAccountVaultClient,
             getUiPrefs: () => {
                 try {
                     const st = loadState();
@@ -916,6 +969,9 @@ function getAccountOpsRunner() {
         accountOpsRunnerInstance = createAccountOpsRunner({
             getStateDir: () => cachedCanonicalStateDir || ensureStateDirectory(),
             getProfilesDir: () => cachedCanonicalProfilesDir || getDefaultProfilesDirectory(),
+            getMode: getAccountStoreMode,
+            getVaultClient: getAccountVaultClient,
+            getVaultTransportConfig: getAccountVaultRawConfig,
             resolveAccountDevice: async (email) => {
                 const snap = await getAccountManagerStore().listAccounts({ forceRefresh: false });
                 const found = snap.items.find((x) => x.email === email);
@@ -18322,6 +18378,9 @@ if res.returncode != 0:
             });
             return {
                 ok: true,
+                mode: refreshed.mode || 'local',
+                offline: Boolean(refreshed.offline),
+                cachedAt: refreshed.cachedAt || null,
                 configured: refreshed.configured,
                 refreshedAt: refreshed.generatedAt,
                 summary: refreshed.summary
@@ -18348,36 +18407,53 @@ if res.returncode != 0:
         case 'accounts_action_run': {
             const store = getAccountManagerStore();
             const runner = getAccountOpsRunner();
+            const storeMode = typeof store.getMode === 'function' ? store.getMode() : 'local';
             const paths = store.getResolvedPaths();
-            if (!paths.configured) {
+            if (storeMode !== 'server' && !paths.configured) {
                 throw new RpcError(400, paths.guide || '尚未配置 farm 数据目录', 'FARM_STATE_DIR_NOT_FOUND');
             }
             const wantEmail = String(params?.email || '').trim().toLowerCase();
             let resolvedNativeId = params?.nativeProfileId ? String(params.nativeProfileId).trim() : null;
-            if (!resolvedNativeId && wantEmail) {
-                const snap = await store.listAccounts({ forceRefresh: false, activeJobsByEmail: runner.getActiveJobsMap() });
-                const found = snap.items.find((x) => x.email === wantEmail);
-                if (found?.device?.primaryNativeProfileId) {
-                    resolvedNativeId = found.device.primaryNativeProfileId;
+            let resolvedAccountId = params?.accountId ? String(params.accountId).trim() : null;
+            if ((!resolvedNativeId || !resolvedAccountId) && wantEmail) {
+                try {
+                    const snap = await store.listAccounts({ forceRefresh: false, activeJobsByEmail: runner.getActiveJobsMap() });
+                    const found = snap.items.find((x) => x.email === wantEmail);
+                    if (!resolvedNativeId && found?.device?.primaryNativeProfileId) {
+                        resolvedNativeId = found.device.primaryNativeProfileId;
+                    }
+                    if (!resolvedAccountId && found?.id) {
+                        resolvedAccountId = found.id;
+                    }
+                } catch {
+                    // Proceed with email fallback if list lookup fails
                 }
             }
             try {
                 const result = await runner.runAction({
                     email: wantEmail,
+                    accountId: resolvedAccountId,
                     action: params?.action || 'open_browser',
                     nativeProfileId: resolvedNativeId,
                     profilesDir,
                     stateDir,
                     repoRoot: paths.repoRoot,
-                    scriptPath: paths.openAccountScriptPath
+                    scriptPath: paths.openAccountScriptPath,
+                    offlineEmergencyConfirm: Boolean(params?.offlineEmergencyConfirm)
                 });
                 store.invalidateCache();
                 return result;
             } catch (err) {
+                const errBody = {};
+                if (err?.holder !== undefined) errBody.holder = err.holder;
+                if (err?.requiresEmergencyConfirm !== undefined) {
+                    errBody.requiresEmergencyConfirm = Boolean(err.requiresEmergencyConfirm);
+                }
                 throw new RpcError(
                     typeof err?.status === 'number' ? err.status : 500,
                     err?.message || '启动账号动作失败',
-                    err?.code || 'ACCOUNT_ACTION_FAILED'
+                    err?.code || 'ACCOUNT_ACTION_FAILED',
+                    Object.keys(errBody).length > 0 ? errBody : null
                 );
             }
         }
@@ -18409,6 +18485,185 @@ if res.returncode != 0:
                     typeof err?.status === 'number' ? err.status : 500,
                     err?.message || '停止账号动作失败',
                     err?.code || 'ACCOUNT_ACTION_STOP_FAILED'
+                );
+            }
+        }
+
+        case 'accounts_vault_config': {
+            const store = getAccountManagerStore();
+            const hasMutation = Boolean(
+                params && (
+                    params.save === true ||
+                    params.mode !== undefined ||
+                    params.serverUrl !== undefined ||
+                    params.machineToken !== undefined ||
+                    params.knockToken !== undefined ||
+                    params.tlsFingerprintSha256 !== undefined ||
+                    params.allowInsecureTls !== undefined ||
+                    params.clearMachineToken === true ||
+                    params.clearKnockToken === true
+                )
+            );
+            if (hasMutation) {
+                saveVaultClientConfig(stateDir, {
+                    mode: params?.mode,
+                    serverUrl: params?.serverUrl,
+                    machineToken: params?.machineToken,
+                    knockToken: params?.knockToken,
+                    tlsFingerprintSha256: params?.tlsFingerprintSha256,
+                    allowInsecureTls: params?.allowInsecureTls,
+                    clearMachineToken: params?.clearMachineToken === true,
+                    clearKnockToken: params?.clearKnockToken === true
+                });
+                if (params?.mode === 'server' || params?.mode === 'local') {
+                    state.uiPrefs = {
+                        ...(state.uiPrefs && typeof state.uiPrefs === 'object' ? state.uiPrefs : {}),
+                        accountStoreMode: params.mode
+                    };
+                    saveState(state);
+                }
+                store.invalidateCache();
+            }
+            const safeCfg = redactVaultConfig(loadVaultClientConfig(stateDir));
+            const client = getAccountVaultClient();
+            const pendingUploads = client.listPendingUploads();
+            const out = {
+                ...safeCfg,
+                mode: getAccountStoreMode(),
+                pendingUploadsCount: pendingUploads.length,
+                pendingUploads
+            };
+            if (params?.probe === true && client.isConfigured()) {
+                try {
+                    const who = await client.whoami();
+                    out.connected = true;
+                    out.actor = who?.actor || null;
+                    out.actorType = who?.actorType || null;
+                    out.scopes = Array.isArray(who?.scopes) ? who.scopes : [];
+                } catch (err) {
+                    out.connected = false;
+                    out.probeError = redactLogLine(err?.message || '连接 Account Vault 失败');
+                }
+            }
+            return out;
+        }
+
+        case 'accounts_lease_force_release': {
+            const store = getAccountManagerStore();
+            const client = getAccountVaultClient();
+            if (!client.isConfigured()) {
+                throw new RpcError(400, '尚未配置 Account Vault 服务端', 'vault_not_configured');
+            }
+            const targetAccount = String(params?.accountId || params?.accountIdOrEmail || params?.email || '').trim();
+            const reason = String(params?.reason || '').trim();
+            if (!targetAccount) {
+                throw new RpcError(400, '缺少目标账号 ID 或邮箱', 'vault_invalid_input');
+            }
+            if (!reason) {
+                throw new RpcError(400, '强制释放租约必须填写操作原因', 'vault_invalid_input');
+            }
+            try {
+                const res = await client.forceReleaseLease(targetAccount, { reason });
+                store.invalidateCache();
+                return {
+                    ok: true,
+                    accountId: res?.accountId || targetAccount,
+                    fencingToken: res?.fencingToken ?? null
+                };
+            } catch (err) {
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    redactLogLine(err?.message || '强制释放租约失败'),
+                    err?.code || 'vault_force_release_failed'
+                );
+            }
+        }
+
+        case 'accounts_sync_flush': {
+            const store = getAccountManagerStore();
+            const client = getAccountVaultClient();
+            if (!client.isConfigured()) {
+                throw new RpcError(400, '尚未配置 Account Vault 服务端', 'vault_not_configured');
+            }
+            try {
+                if (params?.resolveDirty && typeof params.resolveDirty === 'object') {
+                    const dirtyDevId = String(params.resolveDirty.deviceId || '').replace(/[^a-zA-Z0-9._-]/g, '');
+                    const decision = String(params.resolveDirty.decision || '').trim();
+                    const acctOrEmail = String(params.resolveDirty.accountIdOrEmail || '').trim();
+                    if (!dirtyDevId || !['discard', 'overwrite_server'].includes(decision)) {
+                        throw new RpcError(400, '无效的离线冲突处理参数', 'vault_invalid_input');
+                    }
+                    const devDir = path.join(profilesDir, dirtyDevId);
+                    const markerPath = path.join(devDir, '.offline-dirty.json');
+                    if (decision === 'discard') {
+                        const bundle = await client.pullDeviceBundle(dirtyDevId, { accountIdOrEmail: acctOrEmail || undefined });
+                        if (!bundle.notModified) {
+                            materializeDeviceBundle({ profilesDir, deviceId: dirtyDevId, bundle });
+                        }
+                        try { if (fs.existsSync(markerPath)) fs.rmSync(markerPath, { force: true }); } catch { /* ignore */ }
+                    } else if (decision === 'overwrite_server') {
+                        if (!acctOrEmail) {
+                            throw new RpcError(400, '覆盖服务端时必须提供 accountIdOrEmail', 'vault_invalid_input');
+                        }
+                        const leaseToken = crypto.randomBytes(24).toString('hex');
+                        const acquired = await client.acquireLease({
+                            accountIdOrEmail: acctOrEmail,
+                            deviceId: dirtyDevId,
+                            machineId: client.machineId,
+                            hostname: os.hostname(),
+                            pid: process.pid,
+                            leaseToken
+                        });
+                        try {
+                            const packed = packLocalDeviceForUpload(devDir);
+                            await client.pushDeviceBundle(dirtyDevId, {
+                                accountIdOrEmail: acquired?.accountId || acctOrEmail,
+                                profileSpec: packed.profileSpec,
+                                storageState: packed.storageState,
+                                goodStorageState: packed.goodStorageState,
+                                storageMode: 'snapshot',
+                                leaseToken: acquired?.leaseToken || leaseToken,
+                                fencingToken: acquired?.fencingToken,
+                                forceOverwrite: true,
+                                machineId: client.machineId
+                            });
+                            try { if (fs.existsSync(markerPath)) fs.rmSync(markerPath, { force: true }); } catch { /* ignore */ }
+                        } finally {
+                            await client.releaseLease(acquired?.accountId || acctOrEmail, {
+                                leaseToken: acquired?.leaseToken || leaseToken,
+                                fencingToken: acquired?.fencingToken,
+                                machineId: client.machineId
+                            }).catch(() => {});
+                        }
+                    }
+                }
+
+                const flushRes = await client.flushPendingUploads({ profilesDir });
+                const dirtyDevices = [];
+                try {
+                    if (profilesDir && fs.existsSync(profilesDir)) {
+                        for (const name of fs.readdirSync(profilesDir)) {
+                            if (!name || name.startsWith('.')) continue;
+                            const marker = readOfflineDirtyMarker(path.join(profilesDir, name));
+                            if (marker) {
+                                dirtyDevices.push({ deviceId: name, ...marker });
+                            }
+                        }
+                    }
+                } catch { /* ignore */ }
+                store.invalidateCache();
+                return {
+                    ...flushRes,
+                    dirtyDevices
+                };
+            } catch (err) {
+                if (err instanceof RpcError) throw err;
+                const errBody = err?.holder !== undefined ? { holder: err.holder } : null;
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    redactLogLine(err?.message || '刷新同步队列失败'),
+                    err?.code || 'vault_sync_flush_failed',
+                    errBody
                 );
             }
         }
@@ -22328,7 +22583,7 @@ const server = http.createServer(async (req, res) => {
                     extraHeaders['Set-Cookie'] = 'cfx_cloud_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
                 }
             }
-            if (method === 'accounts_secret_reveal') {
+            if (method === 'accounts_secret_reveal' || method === 'accounts_vault_config') {
                 extraHeaders['Cache-Control'] = 'no-store';
                 extraHeaders['Pragma'] = 'no-cache';
             }

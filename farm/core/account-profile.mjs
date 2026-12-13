@@ -285,17 +285,118 @@ export async function probeExit(proxyUrl, { log = () => {}, gapMs = 3000 } = {})
     return { state: second.state === 'DEAD' ? 'DEAD' : 'PROBE_ERROR', detail: second.detail };
 }
 
+function isPidAlive(pid) {
+    const num = Number(pid);
+    if (!Number.isInteger(num) || num <= 0) return false;
+    try {
+        process.kill(num, 0);
+        return true;
+    } catch (err) {
+        return err?.code === 'EPERM';
+    }
+}
+
+export function resolveLeaseCandidateDirs(profileId, { profilesDir = null } = {}) {
+    const path = require('node:path');
+    const os = require('node:os');
+    const cleanId = String(profileId || '').trim();
+    if (!cleanId || cleanId === '.' || cleanId === '..' || /[\\/]/.test(cleanId)) {
+        return [];
+    }
+    const raw = [
+        profilesDir ? path.join(profilesDir, '.camoufox-leases~', cleanId) : null,
+        process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~', cleanId) : null,
+        process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~', cleanId) : null,
+        path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~', cleanId),
+        path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~', cleanId),
+    ].filter(Boolean);
+    const seen = new Set();
+    const out = [];
+    for (const dir of raw) {
+        const resolved = path.resolve(dir);
+        if (seen.has(resolved)) continue;
+        seen.add(resolved);
+        out.push(resolved);
+    }
+    return out;
+}
+
+/**
+ * 检查 profile 的本机租约目录状态，明确区分活进程持锁与死进程/异常退出残留。
+ * 返回 { status: 'missing' | 'active' | 'unconfirmed' | 'stale', pid, activePids, deadPids, markers, unconfirmed, dir, existingDirs }
+ */
+export function inspectProfileLease(profileId, { profilesDir = null } = {}) {
+    const fs = require('node:fs');
+    const candidates = resolveLeaseCandidateDirs(profileId, { profilesDir });
+    const existingDirs = candidates.filter((d) => fs.existsSync(d));
+    if (existingDirs.length === 0) {
+        return {
+            status: 'missing',
+            pid: null,
+            activePids: [],
+            deadPids: [],
+            markers: [],
+            unconfirmed: false,
+            dir: null,
+            existingDirs: [],
+        };
+    }
+    const allMarkers = [];
+    const activePids = [];
+    const deadPids = [];
+    let activeDir = null;
+    let unconfirmed = false;
+    for (const dir of existingDirs) {
+        let entries = [];
+        try {
+            entries = fs.readdirSync(dir);
+        } catch {
+            continue;
+        }
+        if (entries.some((f) => f.includes('native-exit-unconfirmed'))) {
+            unconfirmed = true;
+        }
+        const markers = entries.filter((f) => /^\d+-/.test(f));
+        for (const f of markers) {
+            allMarkers.push(f);
+            const pid = Number(f.split('-')[0]);
+            if (!Number.isInteger(pid) || pid <= 0) continue;
+            if (isPidAlive(pid)) {
+                if (!activePids.includes(pid)) activePids.push(pid);
+                if (!activeDir) activeDir = dir;
+            } else if (!deadPids.includes(pid)) {
+                deadPids.push(pid);
+            }
+        }
+    }
+    if (activePids.length > 0) {
+        return {
+            status: 'active',
+            pid: activePids[0],
+            activePids,
+            deadPids,
+            markers: allMarkers,
+            unconfirmed,
+            dir: activeDir || existingDirs[0],
+            existingDirs,
+        };
+    }
+    return {
+        status: unconfirmed ? 'unconfirmed' : 'stale',
+        pid: deadPids[0] ?? null,
+        activePids: [],
+        deadPids,
+        markers: allMarkers,
+        unconfirmed,
+        dir: existingDirs[0],
+        existingDirs,
+    };
+}
+
 /** 兜底：直接删掉该 profile 的租约目录（含 ~native-exit-unconfirmed 标记）。 */
 export function forceClearLeaseDir(profileId, log = () => {}) {
     const fs = require('node:fs');
-    const path = require('node:path');
-    const os = require('node:os');
-    const dirs = [
-        process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~', profileId) : null,
-        process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~', profileId) : null,
-        path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~', profileId),
-        path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~', profileId),
-    ].filter(Boolean);
+    const dirs = resolveLeaseCandidateDirs(profileId);
     let any = false;
     for (const d of dirs) {
         if (!fs.existsSync(d)) continue;
@@ -459,34 +560,68 @@ export function exitGroupFromLedger(email) {
 
 /**
  * 清掉死进程留下的 profile 租约（租约目录里标记文件名以 PID 开头）。
- * 只在 PID 确实不存在时删，避免误删正在跑的实例。
+ * 只在确认所有候选目录都无活 PID 时删，避免误删正在跑的实例。
  */
-export function clearStaleLease(profileId, log = () => {}) {
+export function clearStaleLease(profileId, log = () => {}, { profilesDir = null } = {}) {
     try {
         const fs = require('node:fs');
-        const path = require('node:path');
-        const os = require('node:os');
-        const candidates = [
-            process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~', profileId) : null,
-            process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~', profileId) : null,
-            path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~', profileId),
-            path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~', profileId),
-        ].filter(Boolean);
-        for (const dir of candidates) {
+        const info = inspectProfileLease(profileId, { profilesDir });
+        if (info.status === 'missing') return false;
+        if (info.status === 'active') {
+            log('租约仍被活进程持有，不清理 (PID=' + info.pid + ')');
+            return false;
+        }
+        let cleared = false;
+        for (const dir of info.existingDirs) {
             if (!fs.existsSync(dir)) continue;
-            const markers = fs.readdirSync(dir).filter((f) => /^\d+-/.test(f));
-            const alive = markers.some((f) => {
-                const pid = Number(f.split('-')[0]);
-                if (!pid) return false;
-                try { process.kill(pid, 0); return true; } catch { return false; }
-            });
-            if (alive) { log('租约仍被活进程持有，不清理'); return false; }
             fs.rmSync(dir, { recursive: true, force: true });
             log('已清理死进程留下的租约: ' + dir);
-            return true;
+            cleared = true;
         }
-    } catch (e) { log('清理租约失败: ' + String(e.message).slice(0, 80)); }
-    return false;
+        return cleared;
+    } catch (e) {
+        log('清理租约失败: ' + String(e.message).slice(0, 80));
+        return false;
+    }
+}
+
+/**
+ * 仅在确认无活进程持锁时清理死租约/残留标记；
+ * 若检测到活 PID，绝对不调用 forceClearLeaseDir，直接抛出 ERR_CAMOUFOX_PROFILE_BUSY。
+ */
+export function recoverStaleLeaseIfDead(profileId, { profilesDir = null, log = () => {}, originalError = null } = {}) {
+    const fs = require('node:fs');
+    const info = inspectProfileLease(profileId, { profilesDir });
+    if (info.status === 'active') {
+        log('拒绝清理：租约正被活进程持有 (PID=' + info.pid + ')');
+        throw Object.assign(
+            new Error(`Profile ${profileId} 租约正被活进程持有 (PID=${info.pid})，禁止删除或双开`),
+            {
+                code: 'ERR_CAMOUFOX_PROFILE_BUSY',
+                activePid: info.pid,
+                activePids: info.activePids,
+                leaseDir: info.dir,
+                cause: originalError || undefined,
+            },
+        );
+    }
+    if (info.status === 'missing') {
+        return { recovered: false, status: 'missing', clearedDirs: [] };
+    }
+    const clearedDirs = [];
+    for (const dir of info.existingDirs) {
+        if (!fs.existsSync(dir)) continue;
+        fs.rmSync(dir, { recursive: true, force: true });
+        log('已清理无活进程的陈旧租约目录: ' + dir);
+        clearedDirs.push(dir);
+    }
+    return {
+        recovered: clearedDirs.length > 0,
+        status: info.status,
+        deadPids: info.deadPids,
+        unconfirmed: info.unconfirmed,
+        clearedDirs,
+    };
 }
 
 /** 由账号标识推导稳定的 profileId（同一个 key 永远同一个值） */
@@ -720,7 +855,18 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
                 try { await networkEngine?.close?.(); } catch { /* ignore */ }
                 throw startErr;
             }
-            if (!clearStaleLease(profileId, log) && !forceClearLeaseDir(profileId, log)) {
+            let leaseRecovery;
+            try {
+                leaseRecovery = recoverStaleLeaseIfDead(profileId, {
+                    profilesDir: startOpts.profilesDir || null,
+                    log,
+                    originalError: startErr,
+                });
+            } catch (leaseErr) {
+                try { await networkEngine?.close?.(); } catch { /* ignore */ }
+                throw leaseErr;
+            }
+            if (!leaseRecovery.recovered) {
                 try { await networkEngine?.close?.(); } catch { /* ignore */ }
                 throw startErr;
             }

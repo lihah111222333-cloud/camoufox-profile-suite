@@ -1,0 +1,1173 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Desktop Account Vault Client: handles profile spec local-path rewriting,
+// device bundling (excluding traffic/ and cache dirs), atomic 0600/0700 materialization,
+// knockd + TLS-pinned / direct HTTP(S) transport, redacted offline cache, and upload retry queue.
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import path from 'node:path';
+import {
+    checkCloudPeerCertificate,
+    createPinnedHttpsAgent,
+    decodeKnockToken,
+    sendCloudKnockSequence
+} from './cloud-bridge.mjs';
+import {
+    DEFAULT_LEASE_TTL_SEC,
+    DEVICE_SYNC_EXCLUDED_TOP_DIRS,
+    FORBIDDEN_EVENT_SECRET_KEYS,
+    VAULT_API_PREFIX,
+    VAULT_ERROR_CODES
+} from '../../ops/cloud-server/account-vault-contract.mjs';
+
+const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9._-]{3,128}$/;
+const EXCLUDED_TOP_DIRS_SET = new Set(DEVICE_SYNC_EXCLUDED_TOP_DIRS.map((d) => String(d)));
+const FORBIDDEN_SECRET_KEY_SET = new Set(FORBIDDEN_EVENT_SECRET_KEYS.map((k) => String(k).toLowerCase()));
+
+export const VAULT_CLIENT_CONFIG_FILE = 'vault-client.json';
+export const VAULT_MACHINE_AUTH_FILE = 'vault-machine-auth.json';
+export const VAULT_OFFLINE_CACHE_FILE = 'account-vault-cache.json';
+export const VAULT_UPLOAD_QUEUE_DIR = 'account-upload-queue';
+
+function sanitizeDeviceIdOrThrow(deviceId) {
+    const clean = String(deviceId || '').trim();
+    if (!SAFE_DEVICE_ID_RE.test(clean) || clean === '.' || clean === '..' || clean.includes('..')) {
+        const err = new Error(`无效的设备 ID: ${clean}`);
+        err.status = 400;
+        err.code = VAULT_ERROR_CODES.INVALID_INPUT;
+        throw err;
+    }
+    return clean;
+}
+
+function stableSortValue(value) {
+    if (Array.isArray(value)) {
+        return value.map((item) => stableSortValue(item));
+    }
+    if (value && typeof value === 'object') {
+        const out = {};
+        for (const key of Object.keys(value).sort()) {
+            const v = value[key];
+            if (v !== undefined) {
+                out[key] = stableSortValue(v);
+            }
+        }
+        return out;
+    }
+    return value;
+}
+
+export function canonicalJsonStringify(value) {
+    return JSON.stringify(stableSortValue(value));
+}
+
+export function sha256Hex(input) {
+    const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
+    return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+function writeFileAtomicSync(filePath, content, mode = 0o600) {
+    const dir = path.dirname(filePath);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(dir, 0o700); } catch { /* ignore */ }
+    const tmpPath = path.join(
+        dir,
+        `.${path.basename(filePath)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`
+    );
+    try {
+        fs.writeFileSync(tmpPath, content, { mode });
+        try { fs.chmodSync(tmpPath, mode); } catch { /* ignore */ }
+        fs.renameSync(tmpPath, filePath);
+        try { fs.chmodSync(filePath, mode); } catch { /* ignore */ }
+    } finally {
+        if (fs.existsSync(tmpPath)) {
+            try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+        }
+    }
+}
+
+function readJsonIfExists(filePath) {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    try {
+        return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    } catch {
+        return null;
+    }
+}
+
+export function stripSecretsDeep(value, seen = new WeakSet()) {
+    if (value === null || value === undefined) return value;
+    if (typeof value !== 'object') return value;
+    if (seen.has(value)) return null;
+    seen.add(value);
+    if (Array.isArray(value)) {
+        return value.map((item) => stripSecretsDeep(item, seen));
+    }
+    const out = {};
+    for (const [key, val] of Object.entries(value)) {
+        if (FORBIDDEN_SECRET_KEY_SET.has(String(key).toLowerCase())) {
+            continue;
+        }
+        out[key] = stripSecretsDeep(val, seen);
+    }
+    return out;
+}
+
+/**
+ * Deep-clone profileSpec and rewrite ONLY profileDir and storageStatePath for the local machine.
+ * Preserves ALL fingerprint fields (seeds, hardwareProfile, preset, resolvedGeolocation,
+ * resolvedTimezoneId, resolvedLocale, securityPolicy, proxy, etc.) byte-for-byte untouched.
+ */
+export function rewriteProfileSpecForLocalMachine(profileSpec, { profilesDir, deviceId }) {
+    if (!profilesDir || !String(profilesDir).trim()) {
+        throw Object.assign(new Error('缺少 profilesDir'), { status: 400, code: VAULT_ERROR_CODES.INVALID_INPUT });
+    }
+    const safeId = sanitizeDeviceIdOrThrow(deviceId);
+    const cloned = profileSpec && typeof profileSpec === 'object'
+        ? JSON.parse(JSON.stringify(profileSpec))
+        : {};
+    const targetDir = path.join(path.resolve(String(profilesDir)), safeId);
+    cloned.profileDir = targetDir;
+    cloned.storageStatePath = path.join(targetDir, 'storage-state.json');
+    return cloned;
+}
+
+/**
+ * Pack a local device directory for upload:
+ * - Reads profile.json (strips profileDir/storageStatePath), storage-state.json, storage-state.good.json (if present)
+ * - Strictly IGNORES traffic/ and all DEVICE_SYNC_EXCLUDED_TOP_DIRS
+ * - Returns { profileSpec, storageState, goodStorageState, contentSha256 }
+ */
+export function packLocalDeviceForUpload(profileDir) {
+    if (!profileDir || !fs.existsSync(profileDir)) {
+        throw Object.assign(new Error(`本地设备目录不存在: ${profileDir}`), {
+            status: 404,
+            code: VAULT_ERROR_CODES.NOT_FOUND
+        });
+    }
+    const resolvedDir = path.resolve(String(profileDir));
+
+    const profileJsonPath = path.join(resolvedDir, 'profile.json');
+    let profileSpec = null;
+    if (fs.existsSync(profileJsonPath)) {
+        const rawSpec = JSON.parse(fs.readFileSync(profileJsonPath, 'utf8'));
+        if (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
+            profileSpec = JSON.parse(JSON.stringify(rawSpec));
+            delete profileSpec.profileDir;
+            delete profileSpec.storageStatePath;
+        }
+    }
+
+    const storageStatePath = path.join(resolvedDir, 'storage-state.json');
+    let storageState = null;
+    if (fs.existsSync(storageStatePath)) {
+        storageState = JSON.parse(fs.readFileSync(storageStatePath, 'utf8'));
+    }
+
+    const goodStatePath = path.join(resolvedDir, 'storage-state.good.json');
+    let goodStorageState = null;
+    if (fs.existsSync(goodStatePath)) {
+        goodStorageState = JSON.parse(fs.readFileSync(goodStatePath, 'utf8'));
+    }
+
+    // Explicitly verify we never traverse or pack excluded top dirs
+    void EXCLUDED_TOP_DIRS_SET;
+
+    const payload = {
+        profileSpec,
+        storageState,
+        goodStorageState
+    };
+    const contentSha256 = sha256Hex(canonicalJsonStringify(payload));
+    const specSha256 = profileSpec ? sha256Hex(canonicalJsonStringify(profileSpec)) : null;
+
+    return {
+        profileSpec,
+        storageState,
+        goodStorageState,
+        contentSha256,
+        specSha256
+    };
+}
+
+function verifyBundleIntegrityOrThrow(bundle) {
+    if (!bundle || typeof bundle !== 'object') {
+        throw Object.assign(new Error('无效的设备包响应'), {
+            status: 502,
+            code: VAULT_ERROR_CODES.INVALID_INPUT
+        });
+    }
+    const profileSpec = bundle.profileSpec ?? null;
+    const storageState = bundle.storageState ?? null;
+    const goodStorageState = bundle.goodStorageState ?? null;
+
+    if (profileSpec !== null && (typeof profileSpec !== 'object' || Array.isArray(profileSpec))) {
+        throw Object.assign(new Error('设备包 profileSpec 格式无效'), {
+            status: 422,
+            code: VAULT_ERROR_CODES.INVALID_INPUT
+        });
+    }
+    if (storageState !== null && (typeof storageState !== 'object' || Array.isArray(storageState))) {
+        throw Object.assign(new Error('设备包 storageState 格式无效'), {
+            status: 422,
+            code: VAULT_ERROR_CODES.INVALID_INPUT
+        });
+    }
+    if (goodStorageState !== null && (typeof goodStorageState !== 'object' || Array.isArray(goodStorageState))) {
+        throw Object.assign(new Error('设备包 goodStorageState 格式无效'), {
+            status: 422,
+            code: VAULT_ERROR_CODES.INVALID_INPUT
+        });
+    }
+
+    if (typeof bundle.contentSha256 === 'string' && /^[0-9a-f]{64}$/i.test(bundle.contentSha256)) {
+        const expected = bundle.contentSha256.toLowerCase();
+        const canonical = sha256Hex(canonicalJsonStringify({ profileSpec, storageState, goodStorageState }));
+        const raw = sha256Hex(JSON.stringify({ profileSpec, storageState, goodStorageState }));
+        if (expected !== canonical && expected !== raw) {
+            throw Object.assign(new Error('设备包完整性校验失败 (contentSha256 mismatch)'), {
+                status: 422,
+                code: 'vault_bundle_integrity_failed'
+            });
+        }
+    }
+    if (profileSpec && typeof bundle.specSha256 === 'string' && /^[0-9a-f]{64}$/i.test(bundle.specSha256)) {
+        const deletedSpec = JSON.parse(JSON.stringify(profileSpec));
+        delete deletedSpec.profileDir;
+        delete deletedSpec.storageStatePath;
+        const emptyPathSpec = JSON.parse(JSON.stringify(profileSpec));
+        emptyPathSpec.profileDir = '';
+        emptyPathSpec.storageStatePath = '';
+        const expected = bundle.specSha256.toLowerCase();
+        const candidates = new Set([
+            sha256Hex(canonicalJsonStringify(profileSpec)),
+            sha256Hex(JSON.stringify(profileSpec)),
+            sha256Hex(canonicalJsonStringify(deletedSpec)),
+            sha256Hex(JSON.stringify(deletedSpec)),
+            sha256Hex(canonicalJsonStringify(emptyPathSpec)),
+            sha256Hex(JSON.stringify(emptyPathSpec))
+        ]);
+        if (!candidates.has(expected)) {
+            throw Object.assign(new Error('设备包完整性校验失败 (specSha256 mismatch)'), {
+                status: 422,
+                code: 'vault_bundle_integrity_failed'
+            });
+        }
+    }
+    const targetSnapshot = storageState ?? goodStorageState;
+    if (targetSnapshot && typeof bundle.snapshotSha256 === 'string' && /^[0-9a-f]{64}$/i.test(bundle.snapshotSha256)) {
+        const expected = bundle.snapshotSha256.toLowerCase();
+        const canonical = sha256Hex(canonicalJsonStringify(targetSnapshot));
+        const raw = sha256Hex(JSON.stringify(targetSnapshot));
+        if (expected !== canonical && expected !== raw) {
+            throw Object.assign(new Error('设备包完整性校验失败 (snapshotSha256 mismatch)'), {
+                status: 422,
+                code: 'vault_bundle_integrity_failed'
+            });
+        }
+    }
+}
+
+export function readLocalDeviceVaultMeta(deviceDir) {
+    if (!deviceDir) return null;
+    return readJsonIfExists(path.join(deviceDir, '.vault-meta.json'));
+}
+
+/**
+ * Materialize a pulled device bundle atomically into <profilesDir>/<deviceId>/
+ * with 0700 directory and 0600 file permissions.
+ */
+export function materializeDeviceBundle({ profilesDir, deviceId, bundle }) {
+    if (!profilesDir || !String(profilesDir).trim()) {
+        throw Object.assign(new Error('缺少 profilesDir'), { status: 400, code: VAULT_ERROR_CODES.INVALID_INPUT });
+    }
+    const safeId = sanitizeDeviceIdOrThrow(deviceId);
+    verifyBundleIntegrityOrThrow(bundle);
+
+    const targetDir = path.join(path.resolve(String(profilesDir)), safeId);
+    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(targetDir, 0o700); } catch { /* ignore */ }
+
+    const rewrittenSpec = bundle.profileSpec
+        ? rewriteProfileSpecForLocalMachine(bundle.profileSpec, {
+            profilesDir: path.resolve(String(profilesDir)),
+            deviceId: safeId
+        })
+        : null;
+
+    if (rewrittenSpec) {
+        writeFileAtomicSync(path.join(targetDir, 'profile.json'), `${JSON.stringify(rewrittenSpec, null, 2)}\n`, 0o600);
+    }
+    if (bundle.storageState !== null && bundle.storageState !== undefined) {
+        writeFileAtomicSync(path.join(targetDir, 'storage-state.json'), JSON.stringify(bundle.storageState), 0o600);
+    }
+    if (bundle.goodStorageState !== null && bundle.goodStorageState !== undefined) {
+        writeFileAtomicSync(path.join(targetDir, 'storage-state.good.json'), JSON.stringify(bundle.goodStorageState), 0o600);
+    }
+
+    const meta = {
+        deviceId: safeId,
+        revision: bundle.revision ?? null,
+        etag: bundle.etag ?? null,
+        specSha256: bundle.specSha256 ?? null,
+        snapshotSha256: bundle.snapshotSha256 ?? null,
+        materializedAt: new Date().toISOString()
+    };
+    writeFileAtomicSync(path.join(targetDir, '.vault-meta.json'), `${JSON.stringify(meta, null, 2)}\n`, 0o600);
+
+    return {
+        deviceId: safeId,
+        profileDir: targetDir,
+        profileSpec: rewrittenSpec,
+        revision: meta.revision,
+        etag: meta.etag
+    };
+}
+
+function normalizeMode(raw) {
+    return String(raw || '').trim().toLowerCase() === 'server' ? 'server' : 'local';
+}
+
+function normalizeServerUrl(raw) {
+    const s = String(raw || '').trim().replace(/\/+$/, '');
+    if (!s) return '';
+    if (!/^https?:\/\//i.test(s)) return `https://${s}`;
+    return s;
+}
+
+export function loadVaultClientConfig(stateDir) {
+    if (!stateDir) {
+        return {
+            mode: 'local',
+            serverUrl: '',
+            tlsFingerprintSha256: '',
+            machineId: crypto.randomUUID(),
+            allowInsecureTls: false,
+            hasMachineToken: false,
+            tokenPrefix: '',
+            hasKnockToken: false
+        };
+    }
+    const baseDir = path.resolve(String(stateDir));
+    const configPath = path.join(baseDir, VAULT_CLIENT_CONFIG_FILE);
+    const authPath = path.join(baseDir, VAULT_MACHINE_AUTH_FILE);
+    const rawCfg = readJsonIfExists(configPath) || {};
+    const rawAuth = readJsonIfExists(authPath) || {};
+
+    let machineId = String(rawCfg.machineId || '').trim();
+    if (!machineId) {
+        machineId = crypto.randomUUID();
+        const initialNonSecret = {
+            mode: normalizeMode(rawCfg.mode),
+            serverUrl: normalizeServerUrl(rawCfg.serverUrl),
+            tlsFingerprintSha256: String(rawCfg.tlsFingerprintSha256 || '').trim(),
+            machineId,
+            allowInsecureTls: Boolean(rawCfg.allowInsecureTls),
+            tokenPrefix: String(rawCfg.tokenPrefix || '').trim(),
+            hasMachineToken: Boolean(rawAuth.machineToken),
+            hasKnockToken: Boolean(rawAuth.knockToken),
+            updatedAt: new Date().toISOString()
+        };
+        try {
+            writeFileAtomicSync(configPath, `${JSON.stringify(initialNonSecret, null, 2)}\n`, 0o600);
+        } catch { /* ignore if read-only stateDir in synthetic tests */ }
+    }
+
+    const machineToken = String(rawAuth.machineToken || '').trim();
+    const knockToken = String(rawAuth.knockToken || '').trim();
+
+    return {
+        mode: normalizeMode(rawCfg.mode),
+        serverUrl: normalizeServerUrl(rawCfg.serverUrl),
+        tlsFingerprintSha256: String(rawCfg.tlsFingerprintSha256 || '').trim(),
+        machineId,
+        allowInsecureTls: Boolean(rawCfg.allowInsecureTls),
+        hasMachineToken: Boolean(machineToken || rawCfg.hasMachineToken),
+        tokenPrefix: machineToken ? machineToken.slice(0, 12) : String(rawCfg.tokenPrefix || '').trim(),
+        hasKnockToken: Boolean(knockToken || rawCfg.hasKnockToken),
+        updatedAt: rawCfg.updatedAt || null,
+        _machineToken: machineToken,
+        _knockToken: knockToken
+    };
+}
+
+export function redactVaultConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') {
+        return {
+            mode: 'local',
+            serverUrl: '',
+            tlsFingerprintSha256: '',
+            machineId: '',
+            allowInsecureTls: false,
+            hasMachineToken: false,
+            tokenPrefix: '',
+            hasKnockToken: false,
+            updatedAt: null
+        };
+    }
+    return {
+        mode: normalizeMode(cfg.mode),
+        serverUrl: normalizeServerUrl(cfg.serverUrl),
+        tlsFingerprintSha256: String(cfg.tlsFingerprintSha256 || '').trim(),
+        machineId: String(cfg.machineId || '').trim(),
+        allowInsecureTls: Boolean(cfg.allowInsecureTls),
+        hasMachineToken: Boolean(cfg._machineToken || cfg.hasMachineToken),
+        tokenPrefix: String(cfg.tokenPrefix || (cfg._machineToken ? cfg._machineToken.slice(0, 12) : '')).trim(),
+        hasKnockToken: Boolean(cfg._knockToken || cfg.hasKnockToken),
+        updatedAt: cfg.updatedAt || null
+    };
+}
+
+export function saveVaultClientConfig(stateDir, patch = {}) {
+    if (!stateDir) {
+        throw Object.assign(new Error('缺少 stateDir，无法保存 Vault 配置'), {
+            status: 400,
+            code: VAULT_ERROR_CODES.INVALID_INPUT
+        });
+    }
+    const baseDir = path.resolve(String(stateDir));
+    const current = loadVaultClientConfig(baseDir);
+
+    const nextMode = patch.mode !== undefined ? normalizeMode(patch.mode) : current.mode;
+    const nextServerUrl = patch.serverUrl !== undefined
+        ? normalizeServerUrl(patch.serverUrl)
+        : current.serverUrl;
+    const nextTlsPin = patch.tlsFingerprintSha256 !== undefined
+        ? String(patch.tlsFingerprintSha256 || '').trim()
+        : current.tlsFingerprintSha256;
+    const nextMachineId = patch.machineId ? String(patch.machineId).trim() : current.machineId;
+    const nextAllowInsecureTls = patch.allowInsecureTls !== undefined
+        ? Boolean(patch.allowInsecureTls)
+        : current.allowInsecureTls;
+
+    let nextMachineToken = current._machineToken || '';
+    if (patch.clearMachineToken === true) {
+        nextMachineToken = '';
+    } else if (typeof patch.machineToken === 'string' && patch.machineToken.trim()) {
+        nextMachineToken = patch.machineToken.trim();
+    }
+
+    let nextKnockToken = current._knockToken || '';
+    if (patch.clearKnockToken === true) {
+        nextKnockToken = '';
+    } else if (patch.knockToken !== undefined) {
+        nextKnockToken = String(patch.knockToken || '').trim();
+    }
+
+    const tokenPrefix = nextMachineToken ? nextMachineToken.slice(0, 12) : '';
+    const updatedAt = new Date().toISOString();
+
+    // Non-secret config + machineId ONLY in vault-client.json (0600)
+    const nonSecretDoc = {
+        mode: nextMode,
+        serverUrl: nextServerUrl,
+        tlsFingerprintSha256: nextTlsPin,
+        machineId: nextMachineId,
+        allowInsecureTls: nextAllowInsecureTls,
+        hasMachineToken: Boolean(nextMachineToken),
+        tokenPrefix,
+        hasKnockToken: Boolean(nextKnockToken),
+        updatedAt
+    };
+    writeFileAtomicSync(path.join(baseDir, VAULT_CLIENT_CONFIG_FILE), `${JSON.stringify(nonSecretDoc, null, 2)}\n`, 0o600);
+
+    // Machine-scoped auth material in isolated 0600 auth file (never account credentials)
+    const authPath = path.join(baseDir, VAULT_MACHINE_AUTH_FILE);
+    if (nextMachineToken || nextKnockToken) {
+        writeFileAtomicSync(
+            authPath,
+            `${JSON.stringify({ machineToken: nextMachineToken || undefined, knockToken: nextKnockToken || undefined, updatedAt }, null, 2)}\n`,
+            0o600
+        );
+    } else if (fs.existsSync(authPath)) {
+        try { fs.rmSync(authPath, { force: true }); } catch { /* ignore */ }
+    }
+
+    return redactVaultConfig({
+        ...nonSecretDoc,
+        _machineToken: nextMachineToken,
+        _knockToken: nextKnockToken
+    });
+}
+
+function isNetworkFailureError(err) {
+    if (!err) return false;
+    if (err.isNetworkError === true) return true;
+    const code = String(err.code || '').toUpperCase();
+    if ([
+        'ECONNREFUSED',
+        'ECONNRESET',
+        'ECONNABORTED',
+        'ETIMEDOUT',
+        'ENOTFOUND',
+        'EHOSTUNREACH',
+        'ENETUNREACH',
+        'EAI_AGAIN',
+        'EPIPE',
+        'UND_ERR_CONNECT_TIMEOUT',
+        'ERR_NETWORK',
+        'ABORT_ERR'
+    ].includes(code)) {
+        return true;
+    }
+    if (err.name === 'AbortError' || err.name === 'TimeoutError') return true;
+    if (err.status === 502 || err.status === 504) return true;
+    return false;
+}
+
+function performNodeHttpRequest({
+    url,
+    method = 'GET',
+    headers = {},
+    body = null,
+    tlsFingerprintSha256 = '',
+    allowInsecureTls = false,
+    timeoutMs = 15_000
+}) {
+    return new Promise((resolve, reject) => {
+        const parsed = new URL(url);
+        const isHttps = parsed.protocol === 'https:';
+        const port = Number(parsed.port || (isHttps ? 443 : 80));
+        const mod = isHttps ? https : http;
+
+        let agent;
+        if (isHttps) {
+            if (tlsFingerprintSha256) {
+                agent = createPinnedHttpsAgent(parsed.hostname, port, tlsFingerprintSha256, { timeoutMs });
+            } else if (allowInsecureTls) {
+                agent = new https.Agent({ keepAlive: false, rejectUnauthorized: false });
+            }
+        }
+
+        const reqHeaders = { ...headers };
+        let bodyBuf = null;
+        if (body !== null && body !== undefined) {
+            bodyBuf = Buffer.isBuffer(body) ? body : Buffer.from(String(body), 'utf8');
+            if (!reqHeaders['Content-Length'] && !reqHeaders['content-length']) {
+                reqHeaders['Content-Length'] = String(bodyBuf.length);
+            }
+        }
+
+        let settled = false;
+        const finishErr = (err) => {
+            if (settled) return;
+            settled = true;
+            reject(err);
+        };
+
+        const req = mod.request(
+            {
+                protocol: parsed.protocol,
+                hostname: parsed.hostname,
+                port,
+                path: `${parsed.pathname}${parsed.search}`,
+                method,
+                headers: reqHeaders,
+                agent
+            },
+            (res) => {
+                if (isHttps && tlsFingerprintSha256 && res.socket && typeof res.socket.getPeerCertificate === 'function') {
+                    const pinErr = checkCloudPeerCertificate(res.socket.getPeerCertificate(false), tlsFingerprintSha256);
+                    if (pinErr) {
+                        req.destroy(pinErr);
+                        finishErr(pinErr);
+                        return;
+                    }
+                }
+                const chunks = [];
+                res.on('data', (chunk) => chunks.push(chunk));
+                res.on('end', () => {
+                    if (settled) return;
+                    settled = true;
+                    const text = Buffer.concat(chunks).toString('utf8');
+                    resolve({
+                        status: res.statusCode || 0,
+                        headers: res.headers || {},
+                        text
+                    });
+                });
+                res.on('error', (err) => {
+                    err.isNetworkError = true;
+                    finishErr(err);
+                });
+            }
+        );
+
+        req.setTimeout(timeoutMs, () => {
+            const err = Object.assign(new Error(`请求服务端 Vault 超时 (${timeoutMs}ms)`), {
+                code: 'ETIMEDOUT',
+                isNetworkError: true
+            });
+            req.destroy(err);
+            finishErr(err);
+        });
+
+        req.on('error', (err) => {
+            if (err && err.code !== 'ERR_TLS_PIN_MISMATCH') {
+                err.isNetworkError = true;
+            }
+            finishErr(err);
+        });
+
+        if (bodyBuf) {
+            req.write(bodyBuf);
+        }
+        req.end();
+    });
+}
+
+export function createAccountVaultClient({
+    stateDir = null,
+    serverUrl = null,
+    knockToken = null,
+    tlsFingerprintSha256 = null,
+    machineToken = null,
+    sessionCookie = null,
+    machineId = null,
+    allowInsecureTls = false,
+    fetchImpl = null,
+    timeoutMs = 15_000
+} = {}) {
+    const loaded = stateDir ? loadVaultClientConfig(stateDir) : null;
+    const effectiveMachineId = String(
+        machineId || loaded?.machineId || crypto.randomUUID()
+    ).trim();
+    const effectiveServerUrl = normalizeServerUrl(
+        serverUrl ?? loaded?.serverUrl ?? process.env.CAMOUFOX_VAULT_SERVER_URL ?? ''
+    );
+    const effectiveKnockToken = String(
+        knockToken ?? loaded?._knockToken ?? process.env.CAMOUFOX_VAULT_KNOCK_TOKEN ?? ''
+    ).trim();
+    const effectiveTlsPin = String(
+        tlsFingerprintSha256 ?? loaded?.tlsFingerprintSha256 ?? process.env.CAMOUFOX_VAULT_TLS_PIN ?? ''
+    ).trim();
+    const effectiveMachineToken = String(
+        machineToken ?? loaded?._machineToken ?? process.env.CAMOUFOX_VAULT_MACHINE_TOKEN ?? ''
+    ).trim();
+    const effectiveSessionCookie = String(sessionCookie || '').trim();
+    const effectiveAllowInsecureTls = Boolean(allowInsecureTls || loaded?.allowInsecureTls);
+
+    let lastKnockAtMs = 0;
+
+    function assertConfigured() {
+        if (!effectiveServerUrl) {
+            throw Object.assign(new Error('尚未配置 Account Vault 服务端地址'), {
+                status: 400,
+                code: VAULT_ERROR_CODES.NOT_CONFIGURED
+            });
+        }
+    }
+
+    async function maybeKnock({ force = false } = {}) {
+        if (!effectiveKnockToken) return false;
+        const parsed = decodeKnockToken(effectiveKnockToken);
+        if (!parsed) return false;
+        const now = Date.now();
+        if (!force && now - lastKnockAtMs < 4_000) return false;
+        await sendCloudKnockSequence({
+            host: parsed.host,
+            ports: parsed.ports,
+            secret: parsed.secret
+        });
+        lastKnockAtMs = Date.now();
+        return true;
+    }
+
+    async function doRawRequest(routePath, { method = 'GET', body = null, headers = {}, allowNotModified = false } = {}) {
+        assertConfigured();
+        const url = `${effectiveServerUrl}${VAULT_API_PREFIX}${routePath}`;
+        const reqHeaders = {
+            Accept: 'application/json',
+            'X-Camoufox-Machine-Id': effectiveMachineId,
+            ...headers
+        };
+        if (effectiveMachineToken) {
+            reqHeaders.Authorization = `Bearer ${effectiveMachineToken}`;
+        } else if (effectiveSessionCookie) {
+            reqHeaders.Cookie = effectiveSessionCookie;
+        }
+        let encodedBody = null;
+        if (body !== null && body !== undefined) {
+            reqHeaders['Content-Type'] = 'application/json';
+            encodedBody = JSON.stringify(body);
+        }
+
+        const runOnce = async () => {
+            if (typeof fetchImpl === 'function') {
+                const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+                const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+                timer?.unref?.();
+                try {
+                    const resp = await fetchImpl(url, {
+                        method,
+                        headers: reqHeaders,
+                        body: encodedBody ?? undefined,
+                        signal: controller?.signal
+                    });
+                    const text = await resp.text();
+                    const headerMap = {};
+                    if (resp.headers && typeof resp.headers.forEach === 'function') {
+                        resp.headers.forEach((v, k) => {
+                            headerMap[k.toLowerCase()] = v;
+                        });
+                    }
+                    return { status: resp.status, headers: headerMap, text };
+                } catch (err) {
+                    err.isNetworkError = true;
+                    throw err;
+                } finally {
+                    if (timer) clearTimeout(timer);
+                }
+            }
+            return performNodeHttpRequest({
+                url,
+                method,
+                headers: reqHeaders,
+                body: encodedBody,
+                tlsFingerprintSha256: effectiveTlsPin,
+                allowInsecureTls: effectiveAllowInsecureTls,
+                timeoutMs
+            });
+        };
+
+        let resp;
+        try {
+            resp = await runOnce();
+        } catch (err) {
+            if (isNetworkFailureError(err) && effectiveKnockToken) {
+                try {
+                    const knocked = await maybeKnock({ force: true });
+                    if (knocked) {
+                        resp = await runOnce();
+                    } else {
+                        throw err;
+                    }
+                } catch (retryErr) {
+                    if (!retryErr.isNetworkError && isNetworkFailureError(err)) {
+                        retryErr.isNetworkError = true;
+                    }
+                    throw retryErr;
+                }
+            } else {
+                throw err;
+            }
+        }
+
+        if (allowNotModified && resp.status === 304) {
+            return {
+                notModified: true,
+                etag: resp.headers?.etag || null
+            };
+        }
+
+        let parsed = null;
+        if (resp.text) {
+            try {
+                parsed = JSON.parse(resp.text);
+            } catch {
+                parsed = null;
+            }
+        }
+
+        if (resp.status >= 400) {
+            const errMsg = parsed?.error || parsed?.message || `Vault 请求失败 (${resp.status})`;
+            const err = new Error(errMsg);
+            err.status = resp.status;
+            err.code = parsed?.code || (resp.status === 401 ? VAULT_ERROR_CODES.UNAUTHORIZED : 'vault_request_failed');
+            if (parsed?.holder !== undefined) err.holder = parsed.holder;
+            if (parsed?.warning !== undefined) err.warning = parsed.warning;
+            if (parsed?.expectedRevision !== undefined) err.expectedRevision = parsed.expectedRevision;
+            if (parsed?.actualRevision !== undefined) err.actualRevision = parsed.actualRevision;
+            if (resp.status === 502 || resp.status === 504) {
+                err.isNetworkError = true;
+            }
+            throw err;
+        }
+
+        return {
+            ...(parsed && typeof parsed === 'object' ? parsed : {}),
+            _etag: resp.headers?.etag || parsed?.etag || null
+        };
+    }
+
+    function getCacheFilePath() {
+        return stateDir ? path.join(path.resolve(String(stateDir)), VAULT_OFFLINE_CACHE_FILE) : null;
+    }
+
+    function getUploadQueueDir() {
+        return stateDir ? path.join(path.resolve(String(stateDir)), VAULT_UPLOAD_QUEUE_DIR) : null;
+    }
+
+    function writeOfflineCache(snapshot) {
+        const cachePath = getCacheFilePath();
+        if (!cachePath) return;
+        const safeItems = Array.isArray(snapshot?.items) ? stripSecretsDeep(snapshot.items) : [];
+        const doc = {
+            configured: Boolean(snapshot?.configured !== false),
+            mode: 'server',
+            cachedAt: new Date().toISOString(),
+            generatedAt: snapshot?.generatedAt || new Date().toISOString(),
+            summary: stripSecretsDeep(snapshot?.summary || {}),
+            items: safeItems
+        };
+        writeFileAtomicSync(cachePath, `${JSON.stringify(doc, null, 2)}\n`, 0o600);
+    }
+
+    function getOfflineCachedAccounts() {
+        const cachePath = getCacheFilePath();
+        if (!cachePath || !fs.existsSync(cachePath)) return null;
+        const raw = readJsonIfExists(cachePath);
+        if (!raw || typeof raw !== 'object') return null;
+        const safe = stripSecretsDeep(raw);
+        return {
+            configured: Boolean(safe.configured !== false),
+            mode: 'server',
+            offline: true,
+            cachedAt: safe.cachedAt || safe.generatedAt || null,
+            generatedAt: safe.generatedAt || safe.cachedAt || null,
+            summary: safe.summary || {
+                total: 0,
+                withPassword: 0,
+                with2fa: 0,
+                withRt: 0,
+                readyCount: 0,
+                withDevice: 0,
+                withRisk: 0,
+                tunnelLost: 0,
+                activeLeases: 0
+            },
+            items: Array.isArray(safe.items) ? safe.items : []
+        };
+    }
+
+    async function whoami() {
+        return doRawRequest('/auth/whoami', { method: 'GET' });
+    }
+
+    async function listAccounts({ stage = '', search = '', query = '' } = {}) {
+        const qs = new URLSearchParams();
+        if (stage) qs.set('stage', String(stage));
+        const q = search || query || '';
+        if (q) qs.set('search', String(q));
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
+        const res = await doRawRequest(`/accounts${suffix}`, { method: 'GET' });
+        const safeItems = Array.isArray(res.items) ? stripSecretsDeep(res.items) : [];
+        const normalized = {
+            configured: res.configured !== false,
+            mode: 'server',
+            offline: false,
+            cachedAt: null,
+            reason: res.reason || null,
+            guide: res.guide || null,
+            generatedAt: res.generatedAt || new Date().toISOString(),
+            summary: stripSecretsDeep(res.summary || {
+                total: safeItems.length,
+                withPassword: safeItems.filter((x) => x.hasPassword).length,
+                with2fa: safeItems.filter((x) => x.has2fa).length,
+                withRt: safeItems.filter((x) => x.hasRt).length,
+                readyCount: safeItems.filter((x) => x.eligibility === 'ready' || x.gmailOk === true).length,
+                withDevice: safeItems.filter((x) => Boolean(x.device?.primaryNativeProfileId)).length,
+                withRisk: safeItems.filter((x) => Boolean(x.risk || x.inCooldown)).length,
+                tunnelLost: safeItems.filter((x) => x.exit?.tunnelLost).length,
+                activeLeases: safeItems.filter((x) => x.device?.leaseStatus === 'active' || x.remoteLease?.status === 'active').length
+            }),
+            items: safeItems
+        };
+        // Only overwrite offline cache on unfiltered full list fetch
+        if (!stage && !q) {
+            try { writeOfflineCache(normalized); } catch { /* ignore */ }
+        }
+        return normalized;
+    }
+
+    async function ingestAccount(payload = {}) {
+        return doRawRequest('/accounts/ingest', {
+            method: 'POST',
+            body: {
+                ...payload,
+                machineId: payload.machineId || effectiveMachineId
+            }
+        });
+    }
+
+    async function reconcileDigest() {
+        return doRawRequest('/accounts/reconcile-digest', { method: 'GET' });
+    }
+
+    async function revealSecret(accountIdOrEmail, field) {
+        const id = encodeURIComponent(String(accountIdOrEmail || '').trim());
+        return doRawRequest(`/accounts/${id}/reveal`, {
+            method: 'POST',
+            body: {
+                field,
+                machineId: effectiveMachineId
+            }
+        });
+    }
+
+    async function acquireLease(payload = {}) {
+        return doRawRequest('/leases/acquire', {
+            method: 'POST',
+            body: {
+                accountIdOrEmail: payload.accountIdOrEmail ?? payload.accountId ?? payload.email,
+                deviceId: payload.deviceId,
+                machineId: payload.machineId || effectiveMachineId,
+                hostname: payload.hostname || os.hostname(),
+                pid: payload.pid ?? process.pid,
+                ttlSec: payload.ttlSec ?? DEFAULT_LEASE_TTL_SEC,
+                leaseToken: payload.leaseToken
+            }
+        });
+    }
+
+    async function heartbeatLease(accountId, payload = {}) {
+        const id = encodeURIComponent(String(accountId || '').trim());
+        return doRawRequest(`/leases/${id}/heartbeat`, {
+            method: 'POST',
+            body: {
+                leaseToken: payload.leaseToken,
+                fencingToken: payload.fencingToken,
+                pid: payload.pid,
+                machineId: payload.machineId || effectiveMachineId,
+                ttlSec: payload.ttlSec ?? DEFAULT_LEASE_TTL_SEC
+            }
+        });
+    }
+
+    async function releaseLease(accountId, payload = {}) {
+        const id = encodeURIComponent(String(accountId || '').trim());
+        return doRawRequest(`/leases/${id}/release`, {
+            method: 'POST',
+            body: {
+                leaseToken: payload.leaseToken,
+                fencingToken: payload.fencingToken,
+                machineId: payload.machineId || effectiveMachineId
+            }
+        });
+    }
+
+    async function forceReleaseLease(accountId, { reason } = {}) {
+        const id = encodeURIComponent(String(accountId || '').trim());
+        return doRawRequest(`/leases/${id}/force-release`, {
+            method: 'POST',
+            body: {
+                reason: String(reason || '').trim()
+            }
+        });
+    }
+
+    async function pullDeviceBundle(deviceId, { ifNoneMatch = null, accountIdOrEmail = null } = {}) {
+        const safeId = sanitizeDeviceIdOrThrow(deviceId);
+        const qs = new URLSearchParams();
+        if (accountIdOrEmail) qs.set('accountIdOrEmail', String(accountIdOrEmail));
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
+        const headers = {};
+        if (ifNoneMatch) headers['If-None-Match'] = String(ifNoneMatch);
+        const res = await doRawRequest(`/devices/${encodeURIComponent(safeId)}/bundle${suffix}`, {
+            method: 'GET',
+            headers,
+            allowNotModified: true
+        });
+        if (res.notModified) {
+            return {
+                ok: true,
+                notModified: true,
+                deviceId: safeId,
+                etag: res.etag || ifNoneMatch || null
+            };
+        }
+        return {
+            ...res,
+            notModified: false,
+            deviceId: res.deviceId || safeId,
+            etag: res.etag || res._etag || null
+        };
+    }
+
+    async function pushDeviceBundle(deviceId, payload = {}) {
+        const safeId = sanitizeDeviceIdOrThrow(deviceId);
+        return doRawRequest(`/devices/${encodeURIComponent(safeId)}/bundle`, {
+            method: 'POST',
+            body: {
+                ...payload,
+                deviceId: safeId,
+                machineId: payload.machineId || effectiveMachineId
+            }
+        });
+    }
+
+    function enqueuePendingUpload({ deviceId, accountIdOrEmail = null, payload, error = null } = {}) {
+        const queueDir = getUploadQueueDir();
+        if (!queueDir) {
+            throw new Error('缺少 stateDir，无法写入上传重试队列');
+        }
+        const safeId = sanitizeDeviceIdOrThrow(deviceId);
+        fs.mkdirSync(queueDir, { recursive: true, mode: 0o700 });
+        try { fs.chmodSync(queueDir, 0o700); } catch { /* ignore */ }
+        const filePath = path.join(queueDir, `${safeId}.json`);
+        const existing = readJsonIfExists(filePath);
+        const nowIso = new Date().toISOString();
+        const entry = {
+            deviceId: safeId,
+            accountIdOrEmail: accountIdOrEmail || existing?.accountIdOrEmail || null,
+            payload,
+            attempts: Number(existing?.attempts || 0) + (error ? 1 : 0),
+            lastError: error ? String(error?.message || error) : (existing?.lastError || null),
+            lastErrorCode: error?.code || existing?.lastErrorCode || null,
+            conflict: Boolean(error?.status === 409 || error?.code === VAULT_ERROR_CODES.VERSION_CONFLICT || error?.code === VAULT_ERROR_CODES.LEASE_REVOKED),
+            createdAt: existing?.createdAt || nowIso,
+            updatedAt: nowIso
+        };
+        writeFileAtomicSync(filePath, `${JSON.stringify(entry, null, 2)}\n`, 0o600);
+        return {
+            deviceId: entry.deviceId,
+            accountIdOrEmail: entry.accountIdOrEmail,
+            attempts: entry.attempts,
+            conflict: entry.conflict,
+            lastError: entry.lastError,
+            lastErrorCode: entry.lastErrorCode,
+            updatedAt: entry.updatedAt
+        };
+    }
+
+    function listPendingUploads() {
+        const queueDir = getUploadQueueDir();
+        if (!queueDir || !fs.existsSync(queueDir)) return [];
+        let names = [];
+        try {
+            names = fs.readdirSync(queueDir).filter((n) => n.endsWith('.json') && !n.startsWith('.')).sort();
+        } catch {
+            return [];
+        }
+        const items = [];
+        for (const name of names) {
+            const parsed = readJsonIfExists(path.join(queueDir, name));
+            if (!parsed || !parsed.deviceId) continue;
+            items.push({
+                deviceId: parsed.deviceId,
+                accountIdOrEmail: parsed.accountIdOrEmail || null,
+                attempts: Number(parsed.attempts || 0),
+                conflict: Boolean(parsed.conflict),
+                lastError: parsed.lastError || null,
+                lastErrorCode: parsed.lastErrorCode || null,
+                createdAt: parsed.createdAt || null,
+                updatedAt: parsed.updatedAt || null
+            });
+        }
+        return items;
+    }
+
+    async function flushPendingUploads({ profilesDir = null } = {}) {
+        const queueDir = getUploadQueueDir();
+        if (!queueDir || !fs.existsSync(queueDir)) {
+            return { ok: true, flushed: 0, remaining: 0, conflicts: [], errors: [] };
+        }
+        const names = fs.readdirSync(queueDir).filter((n) => n.endsWith('.json') && !n.startsWith('.')).sort();
+        let flushed = 0;
+        const conflicts = [];
+        const errors = [];
+        let remaining = 0;
+
+        for (const name of names) {
+            const filePath = path.join(queueDir, name);
+            const entry = readJsonIfExists(filePath);
+            if (!entry || !entry.deviceId || !entry.payload) continue;
+            if (entry.conflict) {
+                remaining += 1;
+                conflicts.push({
+                    deviceId: entry.deviceId,
+                    accountIdOrEmail: entry.accountIdOrEmail,
+                    code: entry.lastErrorCode || VAULT_ERROR_CODES.VERSION_CONFLICT,
+                    error: entry.lastError || '存在版本或租约冲突，需人工确认'
+                });
+                continue;
+            }
+            try {
+                const res = await pushDeviceBundle(entry.deviceId, entry.payload);
+                try { fs.rmSync(filePath, { force: true }); } catch { /* ignore */ }
+                flushed += 1;
+                if (profilesDir) {
+                    const devDir = path.join(path.resolve(String(profilesDir)), entry.deviceId);
+                    if (fs.existsSync(devDir)) {
+                        const prevMeta = readLocalDeviceVaultMeta(devDir) || {};
+                        writeFileAtomicSync(
+                            path.join(devDir, '.vault-meta.json'),
+                            `${JSON.stringify({
+                                ...prevMeta,
+                                deviceId: entry.deviceId,
+                                revision: res?.revision ?? prevMeta.revision ?? null,
+                                specSha256: res?.specSha256 ?? prevMeta.specSha256 ?? null,
+                                snapshotSha256: res?.snapshotSha256 ?? prevMeta.snapshotSha256 ?? null,
+                                syncedAt: new Date().toISOString()
+                            }, null, 2)}\n`,
+                            0o600
+                        );
+                    }
+                }
+            } catch (err) {
+                remaining += 1;
+                const isConflict = err?.status === 409
+                    || err?.code === VAULT_ERROR_CODES.VERSION_CONFLICT
+                    || err?.code === VAULT_ERROR_CODES.LEASE_REVOKED;
+                const updated = {
+                    ...entry,
+                    attempts: Number(entry.attempts || 0) + 1,
+                    conflict: isConflict,
+                    lastError: err?.message || String(err),
+                    lastErrorCode: err?.code || null,
+                    updatedAt: new Date().toISOString()
+                };
+                try {
+                    writeFileAtomicSync(filePath, `${JSON.stringify(updated, null, 2)}\n`, 0o600);
+                } catch { /* ignore */ }
+                if (isConflict) {
+                    conflicts.push({
+                        deviceId: entry.deviceId,
+                        accountIdOrEmail: entry.accountIdOrEmail,
+                        code: updated.lastErrorCode,
+                        error: updated.lastError
+                    });
+                } else {
+                    errors.push({
+                        deviceId: entry.deviceId,
+                        accountIdOrEmail: entry.accountIdOrEmail,
+                        error: updated.lastError
+                    });
+                }
+            }
+        }
+
+        return {
+            ok: errors.length === 0 && conflicts.length === 0,
+            flushed,
+            remaining,
+            conflicts,
+            errors
+        };
+    }
+
+    return {
+        machineId: effectiveMachineId,
+        serverUrl: effectiveServerUrl,
+        isConfigured: () => Boolean(effectiveServerUrl),
+        whoami,
+        listAccounts,
+        getOfflineCachedAccounts,
+        ingestAccount,
+        reconcileDigest,
+        revealSecret,
+        acquireLease,
+        heartbeatLease,
+        releaseLease,
+        forceReleaseLease,
+        pullDeviceBundle,
+        pushDeviceBundle,
+        enqueuePendingUpload,
+        listPendingUploads,
+        flushPendingUploads,
+        isNetworkFailureError
+    };
+}

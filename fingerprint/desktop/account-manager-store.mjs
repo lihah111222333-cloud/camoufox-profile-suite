@@ -507,12 +507,28 @@ function parseSignupSnFromProxyUsername(username) {
     return m ? m[1] : null;
 }
 
+export function readOfflineDirtyMarker(deviceDir) {
+    if (!deviceDir) return null;
+    const markerPath = path.join(String(deviceDir), '.offline-dirty.json');
+    if (!fs.existsSync(markerPath)) return null;
+    try {
+        const parsed = JSON.parse(fs.readFileSync(markerPath, 'utf8'));
+        return parsed && typeof parsed === 'object' ? parsed : { markedAt: null };
+    } catch {
+        return { markedAt: null };
+    }
+}
+
 export function createAccountManagerStore({
     getProfilesDir = () => process.env.CAMOUFOX_PROFILES_DIR
         || (process.env.GMAIL_CREATOR_STATE_DIR
             ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles')
             : path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles')),
     getUiPrefs = () => ({}),
+    getStateDir = null,
+    getVaultClient = null,
+    mode = null,
+    getMode = null,
     generateTotp = generateTotpFallback,
     env = process.env,
     moduleDir = HERE,
@@ -521,6 +537,35 @@ export function createAccountManagerStore({
 } = {}) {
     let cache = null; // { key, expiresAt, snapshot }
     const credModCache = new Map();
+
+    function resolveMode() {
+        if (typeof getMode === 'function') {
+            const m = String(getMode() || '').trim().toLowerCase();
+            if (m === 'server' || m === 'local') return m;
+        }
+        if (mode) {
+            const m = String(mode).trim().toLowerCase();
+            if (m === 'server' || m === 'local') return m;
+        }
+        const envMode = String(env?.CAMOUFOX_ACCOUNT_STORE_MODE || '').trim().toLowerCase();
+        if (envMode === 'server' || envMode === 'local') return envMode;
+        const uiPrefs = typeof getUiPrefs === 'function' ? (getUiPrefs() || {}) : {};
+        const prefMode = String(uiPrefs?.accountStoreMode || '').trim().toLowerCase();
+        if (prefMode === 'server' || prefMode === 'local') return prefMode;
+        const stateDir = typeof getStateDir === 'function' ? getStateDir() : null;
+        if (stateDir) {
+            try {
+                const cfgPath = path.join(path.resolve(String(stateDir)), 'vault-client.json');
+                if (fs.existsSync(cfgPath)) {
+                    const parsed = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+                    if (String(parsed?.mode || '').trim().toLowerCase() === 'server') {
+                        return 'server';
+                    }
+                }
+            } catch { /* ignore */ }
+        }
+        return 'local';
+    }
 
     async function loadCredentialsModule(paths) {
         if (!paths.credentialsModulePath) {
@@ -872,16 +917,12 @@ export function createAccountManagerStore({
         return snapshot;
     }
 
-    async function listAccounts({ query = '', filter = 'all', forceRefresh = false, activeJobsByEmail = null } = {}) {
-        const snapshot = await buildSnapshot({ forceRefresh });
-        if (!snapshot.configured) return snapshot;
-
-        // Clone items shallowly to attach live runner job ids without mutating cache
-        let items = snapshot.items.map((item) => {
+    function applyQueryAndFilter(rawItems, { query = '', filter = 'all', activeJobsByEmail = null } = {}) {
+        let items = rawItems.map((item) => {
             const activeJobId = activeJobsByEmail instanceof Map
                 ? (activeJobsByEmail.get(item.email) || null)
                 : (activeJobsByEmail && activeJobsByEmail[item.email]) || null;
-            if (!activeJobId && !item.device.activeJobId) return item;
+            if (!activeJobId && !item.device?.activeJobId) return item;
             return {
                 ...item,
                 device: {
@@ -896,11 +937,11 @@ export function createAccountManagerStore({
             items = items.filter((x) =>
                 x.email.includes(q) ||
                 x.acctId.includes(q) ||
-                String(x.device.primaryNativeProfileId || '').toLowerCase().includes(q) ||
-                String(x.exit.sn || '').toLowerCase().includes(q) ||
-                String(x.exit.ip || '').toLowerCase().includes(q) ||
-                String(x.exit.org || '').toLowerCase().includes(q) ||
-                String(x.exit.city || '').toLowerCase().includes(q) ||
+                String(x.device?.primaryNativeProfileId || '').toLowerCase().includes(q) ||
+                String(x.exit?.sn || '').toLowerCase().includes(q) ||
+                String(x.exit?.ip || '').toLowerCase().includes(q) ||
+                String(x.exit?.org || '').toLowerCase().includes(q) ||
+                String(x.exit?.city || '').toLowerCase().includes(q) ||
                 String(x.recoveryPhone || '').toLowerCase().includes(q) ||
                 String(x.stage || '').toLowerCase().includes(q)
             );
@@ -909,14 +950,249 @@ export function createAccountManagerStore({
         const f = String(filter || 'all').trim().toLowerCase();
         if (f === 'has_2fa') items = items.filter((x) => x.has2fa);
         else if (f === 'has_rt') items = items.filter((x) => x.hasRt);
-        else if (f === 'has_device') items = items.filter((x) => Boolean(x.device.primaryNativeProfileId));
-        else if (f === 'good_login') items = items.filter((x) => x.device.hasGoodState || x.device.loginCookieCount >= 6);
+        else if (f === 'has_device') items = items.filter((x) => Boolean(x.device?.primaryNativeProfileId));
+        else if (f === 'good_login') items = items.filter((x) => x.device?.hasGoodState || (x.device?.loginCookieCount || 0) >= 6);
         else if (f === 'risk') items = items.filter((x) => Boolean(x.risk || x.inCooldown));
-        else if (f === 'tunnel_lost') items = items.filter((x) => x.exit.tunnelLost);
-        else if (f === 'running') items = items.filter((x) => x.device.leaseStatus === 'active' || Boolean(x.device.activeJobId));
+        else if (f === 'tunnel_lost') items = items.filter((x) => x.exit?.tunnelLost);
+        else if (f === 'running') {
+            items = items.filter((x) =>
+                x.device?.leaseStatus === 'active' ||
+                Boolean(x.device?.activeJobId) ||
+                x.remoteLease?.status === 'active'
+            );
+        }
+
+        return items;
+    }
+
+    function enrichServerItemsWithLocalState(rawItems, { profilesDir, pendingUploads = [] } = {}) {
+        const pendingMap = new Map();
+        for (const p of pendingUploads) {
+            if (p?.deviceId) pendingMap.set(p.deviceId, p);
+        }
+        const nowMs = Date.now();
+        return (Array.isArray(rawItems) ? rawItems : []).map((raw) => {
+            const email = normalizeEmail(raw?.email);
+            const acctId = String(raw?.acctId || profileIdForAccount(email)).trim();
+            const devId = raw?.device?.primaryNativeProfileId || raw?.primaryDeviceId || null;
+            const localLease = (devId && profilesDir)
+                ? inspectProfileLease(devId, profilesDir)
+                : { status: 'idle', pid: null };
+            const devDir = (devId && profilesDir) ? path.join(profilesDir, devId) : null;
+            const dirtyOffline = devDir ? readOfflineDirtyMarker(devDir) : null;
+            const pendingUpload = devId ? (pendingMap.get(devId) || null) : null;
+
+            const remoteLease = raw?.remoteLease || null;
+            const isLocalActive = localLease.status === 'active';
+            const isRemoteActive = remoteLease?.status === 'active';
+            const effectiveLeaseStatus = isLocalActive
+                ? 'active'
+                : (isRemoteActive ? 'active' : (localLease.status || raw?.device?.leaseStatus || 'idle'));
+
+            const cooldownUntil = raw?.cooldownUntil || null;
+            const cooldownTs = cooldownUntil ? Date.parse(cooldownUntil) : NaN;
+            const inCooldown = Boolean(
+                raw?.inCooldown || (Number.isFinite(cooldownTs) && cooldownTs > nowMs)
+            );
+            const cooldownRemainingMs = inCooldown && Number.isFinite(cooldownTs)
+                ? Math.max(0, cooldownTs - nowMs)
+                : Number(raw?.cooldownRemainingMs || 0);
+
+            const hasDevice = Boolean(devId);
+            const has2fa = Boolean(raw?.has2fa);
+            const canLaunch = raw?.canLaunch !== undefined ? Boolean(raw.canLaunch) : Boolean(hasDevice || has2fa);
+
+            return {
+                id: raw?.id || null,
+                email,
+                acctId,
+                stage: raw?.stage || null,
+                lastEvent: raw?.lastEvent || null,
+                gmailOk: raw?.gmailOk ?? null,
+                hasPassword: Boolean(raw?.hasPassword),
+                has2fa,
+                hasRt: Boolean(raw?.hasRt),
+                eligibility: raw?.eligibility || null,
+                validationRequired: Boolean(raw?.validationRequired),
+                projectId: raw?.projectId || null,
+                modelsCount: raw?.modelsCount ?? null,
+                recoveryPhone: raw?.recoveryPhone || null,
+                recoveryEmail: raw?.recoveryEmail || null,
+                device: {
+                    primaryNativeProfileId: devId,
+                    matchedCount: raw?.device?.matchedCount ?? (hasDevice ? 1 : 0),
+                    selectionSource: raw?.device?.selectionSource || 'vault',
+                    hasProfileJson: Boolean(raw?.device?.hasProfileJson),
+                    hasStorageState: Boolean(raw?.device?.hasStorageState),
+                    hasGoodState: Boolean(raw?.device?.hasGoodState),
+                    loginCookieCount: Number(raw?.device?.loginCookieCount || 0),
+                    goodCookieCount: Number(raw?.device?.goodCookieCount || 0),
+                    deviceModel: raw?.device?.deviceModel || null,
+                    revision: raw?.device?.revision ?? null,
+                    leaseStatus: effectiveLeaseStatus,
+                    leasePid: isLocalActive ? localLease.pid : (remoteLease?.holderPid ?? raw?.device?.leasePid ?? null),
+                    activeJobId: raw?.device?.activeJobId || null
+                },
+                exit: {
+                    sn: raw?.exit?.sn || null,
+                    ip: raw?.exit?.ip || null,
+                    org: raw?.exit?.org || null,
+                    city: raw?.exit?.city || null,
+                    country: raw?.exit?.country || null,
+                    tunnelLost: Boolean(raw?.exit?.tunnelLost)
+                },
+                risk: raw?.risk || null,
+                cooldownUntil,
+                inCooldown,
+                cooldownRemainingMs,
+                requiresLaunchConfirm: Boolean(raw?.requiresLaunchConfirm || inCooldown || raw?.risk),
+                canLaunch,
+                launchDisabledReason: canLaunch ? null : (raw?.launchDisabledReason || '该账号既无设备也未绑定 2FA，暂不可直接启动'),
+                lastCheckedAt: raw?.lastCheckedAt || null,
+                remoteLease,
+                dirtyOffline,
+                pendingUpload
+            };
+        });
+    }
+
+    async function listAccountsServerMode({ query = '', filter = 'all', activeJobsByEmail = null } = {}) {
+        const paths = getResolvedPaths();
+        const profilesDir = typeof getProfilesDir === 'function' ? getProfilesDir() : String(getProfilesDir || '');
+        const vaultClient = typeof getVaultClient === 'function' ? getVaultClient() : null;
+        const pendingUploads = vaultClient && typeof vaultClient.listPendingUploads === 'function'
+            ? vaultClient.listPendingUploads()
+            : [];
+
+        const emptySummary = {
+            total: 0,
+            withPassword: 0,
+            with2fa: 0,
+            withRt: 0,
+            readyCount: 0,
+            withDevice: 0,
+            withRisk: 0,
+            tunnelLost: 0,
+            activeLeases: 0
+        };
+
+        if (!vaultClient || !vaultClient.isConfigured()) {
+            return {
+                configured: false,
+                mode: 'server',
+                offline: false,
+                cachedAt: null,
+                reason: 'VAULT_NOT_CONFIGURED',
+                guide: '当前处于服务端模式，请先配置 Account Vault 服务端地址与机器令牌。',
+                farmRoot: paths.farmRoot,
+                farmStateDir: paths.farmStateDir,
+                repoRoot: paths.repoRoot,
+                profilesDir,
+                generatedAt: new Date().toISOString(),
+                pendingUploadsCount: pendingUploads.length,
+                pendingUploads,
+                summary: emptySummary,
+                items: []
+            };
+        }
+
+        try {
+            const remote = await vaultClient.listAccounts();
+            const enriched = enrichServerItemsWithLocalState(remote.items, { profilesDir, pendingUploads });
+            const items = applyQueryAndFilter(enriched, { query, filter, activeJobsByEmail });
+            return {
+                configured: remote.configured !== false,
+                mode: 'server',
+                offline: false,
+                cachedAt: null,
+                reason: remote.reason || null,
+                guide: remote.guide || null,
+                farmRoot: paths.farmRoot,
+                farmStateDir: paths.farmStateDir,
+                repoRoot: paths.repoRoot,
+                profilesDir,
+                generatedAt: remote.generatedAt || new Date().toISOString(),
+                pendingUploadsCount: pendingUploads.length,
+                pendingUploads,
+                summary: remote.summary || emptySummary,
+                items
+            };
+        } catch (err) {
+            const isOffline = typeof vaultClient.isNetworkFailureError === 'function'
+                ? vaultClient.isNetworkFailureError(err)
+                : false;
+            const isUnavailable = isOffline || (err?.status === 503 && err?.code !== 'vault_not_configured');
+            if (!isUnavailable) {
+                throw err;
+            }
+            const cached = typeof vaultClient.getOfflineCachedAccounts === 'function'
+                ? vaultClient.getOfflineCachedAccounts()
+                : null;
+            if (!cached) {
+                return {
+                    configured: false,
+                    mode: 'server',
+                    offline: true,
+                    cachedAt: null,
+                    offlineError: err?.message || '无法连接服务端 Account Vault',
+                    reason: 'VAULT_OFFLINE_NO_CACHE',
+                    guide: `当前无法连接服务端 Account Vault（${err?.message || '网络不可达'}），且本地尚无缓存快照。`,
+                    farmRoot: paths.farmRoot,
+                    farmStateDir: paths.farmStateDir,
+                    repoRoot: paths.repoRoot,
+                    profilesDir,
+                    generatedAt: new Date().toISOString(),
+                    pendingUploadsCount: pendingUploads.length,
+                    pendingUploads,
+                    summary: emptySummary,
+                    items: []
+                };
+            }
+            const enriched = enrichServerItemsWithLocalState(cached.items, { profilesDir, pendingUploads });
+            const items = applyQueryAndFilter(enriched, { query, filter, activeJobsByEmail });
+            return {
+                configured: cached.configured !== false,
+                mode: 'server',
+                offline: true,
+                cachedAt: cached.cachedAt || cached.generatedAt || null,
+                offlineError: err?.message || '无法连接服务端 Account Vault',
+                reason: null,
+                guide: null,
+                farmRoot: paths.farmRoot,
+                farmStateDir: paths.farmStateDir,
+                repoRoot: paths.repoRoot,
+                profilesDir,
+                generatedAt: cached.generatedAt || cached.cachedAt || new Date().toISOString(),
+                pendingUploadsCount: pendingUploads.length,
+                pendingUploads,
+                summary: cached.summary || emptySummary,
+                items
+            };
+        }
+    }
+
+    async function listAccounts({ query = '', filter = 'all', forceRefresh = false, activeJobsByEmail = null } = {}) {
+        if (resolveMode() === 'server') {
+            return listAccountsServerMode({ query, filter, activeJobsByEmail });
+        }
+
+        const snapshot = await buildSnapshot({ forceRefresh });
+        if (!snapshot.configured) {
+            return {
+                ...snapshot,
+                mode: 'local',
+                offline: false,
+                cachedAt: null
+            };
+        }
+
+        const items = applyQueryAndFilter(snapshot.items, { query, filter, activeJobsByEmail });
 
         return {
             ...snapshot,
+            mode: 'local',
+            offline: false,
+            cachedAt: null,
             items
         };
     }
@@ -933,6 +1209,21 @@ export function createAccountManagerStore({
         const wantField = String(field || '').trim();
         if (!allowedFields.has(wantField)) {
             throw Object.assign(new Error(`不支持的敏感字段: ${wantField}`), { status: 400, code: 'INVALID_FIELD' });
+        }
+
+        if (resolveMode() === 'server') {
+            const vaultClient = typeof getVaultClient === 'function' ? getVaultClient() : null;
+            if (!vaultClient || !vaultClient.isConfigured()) {
+                throw Object.assign(new Error('尚未配置 Account Vault 服务端'), { status: 400, code: 'VAULT_NOT_CONFIGURED' });
+            }
+            const res = await vaultClient.revealSecret(wantEmail, wantField);
+            return {
+                email: res.email || wantEmail,
+                field: res.field || wantField,
+                value: res.value,
+                secondsRemaining: res.secondsRemaining ?? res.remainingSec ?? undefined,
+                expiresInMs: res.expiresInMs ?? DEFAULT_REVEAL_TTL_MS
+            };
         }
 
         const paths = getResolvedPaths();
@@ -1006,6 +1297,7 @@ export function createAccountManagerStore({
     }
 
     return {
+        getMode: resolveMode,
         getResolvedPaths,
         invalidateCache,
         listAccounts,

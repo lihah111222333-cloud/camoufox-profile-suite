@@ -21,6 +21,7 @@ import {
     DEFAULT_MAX_CLIENT_ASSET_BYTES,
     createCloudUpdater
 } from './updater.mjs';
+import { createAccountVaultRouteHandler } from './account-vault-routes.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -832,6 +833,51 @@ function formatSyncProxyLabel(px) {
     return px.name ? String(px.name) : null;
 }
 
+function hasAccountVaultEnvConfig() {
+    const pgUrl = String(process.env.CAMOUFOX_VAULT_PG_URL || '').trim();
+    const pgSocket = String(process.env.CAMOUFOX_VAULT_PG_SOCKET || '').trim();
+    const keyFile = String(process.env.CAMOUFOX_VAULT_KEY_FILE || '').trim();
+    const blobDir = String(process.env.CAMOUFOX_VAULT_BLOB_DIR || '').trim();
+    return Boolean((pgUrl || pgSocket) && keyFile && blobDir);
+}
+
+async function initAccountVaultFromEnv() {
+    if (!hasAccountVaultEnvConfig()) return null;
+    const pgUrl = String(process.env.CAMOUFOX_VAULT_PG_URL || '').trim();
+    const pgSocketDir = String(process.env.CAMOUFOX_VAULT_PG_SOCKET || '').trim();
+    const keyFile = String(process.env.CAMOUFOX_VAULT_KEY_FILE || '').trim();
+    const blobDir = String(process.env.CAMOUFOX_VAULT_BLOB_DIR || '').trim();
+    const [
+        { createVaultPgPool },
+        { loadKekRing },
+        { createAccountVaultBlobStore },
+        { createAccountVaultStore }
+    ] = await Promise.all([
+        import('./account-vault-pg.mjs'),
+        import('./account-vault-crypto.mjs'),
+        import('./account-vault-blobs.mjs'),
+        import('./account-vault-store.mjs')
+    ]);
+    const kekRing = loadKekRing(keyFile);
+    const blobStore = createAccountVaultBlobStore({ blobDir });
+    const db = createVaultPgPool({
+        pgUrl: pgUrl || undefined,
+        pgSocketDir: pgSocketDir || undefined,
+        pgPort: process.env.CAMOUFOX_VAULT_PG_PORT ? Number(process.env.CAMOUFOX_VAULT_PG_PORT) : undefined,
+        pgDatabase: process.env.CAMOUFOX_VAULT_PG_DB || process.env.CAMOUFOX_VAULT_PG_DATABASE || undefined,
+        pgUser: process.env.CAMOUFOX_VAULT_PG_USER || undefined,
+        pgPassword: process.env.CAMOUFOX_VAULT_PG_PASSWORD || undefined
+    });
+    const store = createAccountVaultStore({ db, kekRing, blobStore });
+    try {
+        await store.runMigrations();
+    } catch (err) {
+        try { await db.close(); } catch {}
+        throw err;
+    }
+    return { db, store };
+}
+
 export function createCloudGateway({
     dbPath = DB_PATH,
     credentialsFile = CREDENTIALS_FILE,
@@ -854,7 +900,8 @@ export function createCloudGateway({
     bandwidthDownMbps = DEFAULT_BANDWIDTH_DOWN_MBPS,
     bandwidthHighWatermark = DEFAULT_BANDWIDTH_HIGH_WATERMARK,
     bandwidthCriticalWatermark = DEFAULT_BANDWIDTH_CRITICAL_WATERMARK,
-    enableHostNicMeter = true
+    enableHostNicMeter = true,
+    accountVaultStore = null
 } = {}) {
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
@@ -873,6 +920,58 @@ export function createCloudGateway({
                 .filter(Boolean)
         );
     const effectiveInternalToken = String(internalToken || '').trim();
+
+    let resolvedVaultStore = accountVaultStore || null;
+    let ownedVaultDb = null;
+    let vaultInitPromise = null;
+    let accountVaultHandler = resolvedVaultStore
+        ? createAccountVaultRouteHandler({
+            vaultStore: resolvedVaultStore,
+            cloudDb,
+            sendJson,
+            readJsonBody,
+            extractSessionToken,
+            auditLog: (entry) => cloudDb.appendAudit(entry)
+        })
+        : null;
+
+    async function getAccountVaultHandler() {
+        if (accountVaultHandler) return accountVaultHandler;
+        if (!hasAccountVaultEnvConfig()) {
+            accountVaultHandler = createAccountVaultRouteHandler({
+                vaultStore: null,
+                cloudDb,
+                sendJson,
+                readJsonBody,
+                extractSessionToken,
+                auditLog: (entry) => cloudDb.appendAudit(entry)
+            });
+            return accountVaultHandler;
+        }
+        if (!vaultInitPromise) {
+            vaultInitPromise = initAccountVaultFromEnv()
+                .then((res) => {
+                    if (res) {
+                        ownedVaultDb = res.db;
+                        resolvedVaultStore = res.store;
+                    }
+                    accountVaultHandler = createAccountVaultRouteHandler({
+                        vaultStore: resolvedVaultStore,
+                        cloudDb,
+                        sendJson,
+                        readJsonBody,
+                        extractSessionToken,
+                        auditLog: (entry) => cloudDb.appendAudit(entry)
+                    });
+                    return accountVaultHandler;
+                })
+                .catch((err) => {
+                    vaultInitPromise = null;
+                    throw err;
+                });
+        }
+        return await vaultInitPromise;
+    }
 
     function buildBackendHeaders(extra = {}) {
         const headers = { ...extra };
@@ -1828,6 +1927,20 @@ export function createCloudGateway({
             ].join('; ');
             sendJson(res, 200, { ok: true }, { 'Set-Cookie': clearCookie });
             return;
+        }
+
+        // ---- Account Vault API (/api/v1/*, supports Bearer cfx_m_... machine tokens OR admin/owner session) ----
+        if (pathname.startsWith('/api/v1/')) {
+            let vaultHandler;
+            try {
+                vaultHandler = await getAccountVaultHandler();
+            } catch {
+                req.resume?.();
+                sendJson(res, 503, { error: 'Account Vault 初始化失败', code: 'vault_not_configured' });
+                return;
+            }
+            const handled = await vaultHandler(req, res, pathname, ip);
+            if (handled) return;
         }
 
         // ---- Authenticated endpoints ----
@@ -4148,6 +4261,13 @@ export function createCloudGateway({
         try { server.closeIdleConnections?.(); } catch {}
         try { server.closeAllConnections?.(); } catch {}
         await new Promise((resolve) => server.close(() => resolve()));
+        if (vaultInitPromise) {
+            try { await vaultInitPromise; } catch {}
+        }
+        if (ownedVaultDb && typeof ownedVaultDb.close === 'function') {
+            try { await ownedVaultDb.close(); } catch {}
+            ownedVaultDb = null;
+        }
         cloudDb.close();
     }
 
@@ -4165,11 +4285,20 @@ export function createCloudGateway({
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === __filename;
 if (isMain) {
-    const gateway = createCloudGateway();
+    let envVault = null;
+    if (hasAccountVaultEnvConfig()) {
+        envVault = await initAccountVaultFromEnv();
+    }
+    const gateway = createCloudGateway({
+        accountVaultStore: envVault?.store || null
+    });
     gateway.server.listen(LISTEN_PORT, LISTEN_HOST, () => {
         const proto = (TLS_CERT_PATH && TLS_KEY_PATH && fs.existsSync(TLS_CERT_PATH) && fs.existsSync(TLS_KEY_PATH)) ? 'https' : 'http';
         console.log(`[Camoufox Cloud Gateway] Listening on ${proto}://${LISTEN_HOST}:${LISTEN_PORT}`);
         console.log(`[Camoufox Cloud Gateway] Backend: ${BACKEND_URL} | Direct Egress Disabled: ${DISABLE_DIRECT_EGRESS}`);
+        if (envVault) {
+            console.log('[Camoufox Cloud Gateway] Account Vault: enabled (PostgreSQL)');
+        }
         if (gateway.boot.created) {
             console.log(`[Camoufox Cloud Gateway] Initialized owner account "${gateway.boot.user.username}" (credentials saved to ${CREDENTIALS_FILE} with 0600 permissions)`);
         }
@@ -4178,6 +4307,9 @@ if (isMain) {
     const shutdown = async () => {
         console.log('[Camoufox Cloud Gateway] Shutting down...');
         await gateway.close();
+        if (envVault?.db && typeof envVault.db.close === 'function') {
+            try { await envVault.db.close(); } catch {}
+        }
         process.exit(0);
     };
     process.on('SIGINT', shutdown);

@@ -1,0 +1,2598 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// PostgreSQL + Encrypted Blob Store repository for Account Vault.
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import net from 'node:net';
+import {
+    ALL_VAULT_SCOPES,
+    DEFAULT_LEASE_TTL_SEC,
+    GOOD_STATE_MIN_LOGIN_COOKIES,
+    MACHINE_TOKEN_PREFIX,
+    MAX_LEASE_TTL_SEC,
+    MIN_LEASE_TTL_SEC,
+    VAULT_CRED_TYPES,
+    VAULT_ERROR_CODES,
+    VAULT_REVEAL_FIELDS,
+    VAULT_STORAGE_MODES
+} from './account-vault-contract.mjs';
+import {
+    assertNoSecretKeys,
+    generateTotpCode,
+    hmacFingerprint,
+    openBlobBuffer,
+    openField,
+    redactText,
+    rewrapDek,
+    sealBlobBuffer,
+    sealField,
+    stripSecretKeys
+} from './account-vault-crypto.mjs';
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const DEVICE_ID_RE = /^[a-zA-Z0-9._-]{3,128}$/;
+
+const GOOGLE_LOGIN_COOKIE_NAMES = new Set([
+    'SID',
+    'HSID',
+    'SSID',
+    'APISID',
+    'SAPISID',
+    '__Secure-1PSID',
+    '__Secure-3PSID',
+    '__Secure-1PAPISID',
+    '__Secure-3PAPISID',
+    '__Secure-1PSIDTS',
+    '__Secure-3PSIDTS',
+    'SIDCC',
+    '__Secure-1PSIDCC',
+    '__Secure-3PSIDCC'
+]);
+
+const VALID_SCOPE_SET = new Set(ALL_VAULT_SCOPES);
+
+function sha256Hex(input) {
+    const data = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
+    return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+function normalizeEmail(raw) {
+    return String(raw || '').trim().toLowerCase();
+}
+
+function profileIdForAccount(email) {
+    const h = crypto.createHash('sha1').update(String(email || '')).digest('hex').slice(0, 12);
+    return `acct-${h}`;
+}
+
+function toIso(val) {
+    if (!val) return null;
+    if (val instanceof Date) return Number.isFinite(val.getTime()) ? val.toISOString() : null;
+    const d = new Date(val);
+    return Number.isFinite(d.getTime()) ? d.toISOString() : null;
+}
+
+function pickNonEmptyString(next, prev = null) {
+    if (next === null || next === undefined) return prev;
+    const s = String(next).trim();
+    return s ? s : prev;
+}
+
+function maskPhone(rawPhone) {
+    const s = String(rawPhone || '').trim();
+    if (!s) return null;
+    if (s.length <= 4) return '***';
+    const prefix = s.startsWith('+') ? s.slice(0, Math.min(4, s.length - 4)) : s.slice(0, Math.min(3, s.length - 4));
+    return `${prefix}***${s.slice(-4)}`;
+}
+
+function parseSignupSnFromProxyUsername(username) {
+    const m = /scanner\+([A-Z0-9]+)/i.exec(String(username || ''));
+    return m ? m[1] : null;
+}
+
+function extractTotpSecret(secretOrUri) {
+    let secret = String(secretOrUri || '').trim();
+    if (secret.startsWith('otpauth://')) {
+        try {
+            secret = new URL(secret).searchParams.get('secret') || '';
+        } catch {
+            secret = '';
+        }
+    }
+    return secret.trim();
+}
+
+function normalizeIp(rawIp) {
+    const s = String(rawIp || '').trim();
+    if (!s) return '';
+    if (s.startsWith('::ffff:')) return s.slice(7);
+    return s;
+}
+
+function ipv4ToInt(ip) {
+    const parts = ip.split('.');
+    if (parts.length !== 4) return null;
+    let num = 0;
+    for (const part of parts) {
+        if (!/^\d{1,3}$/.test(part)) return null;
+        const n = Number(part);
+        if (n < 0 || n > 255) return null;
+        num = (num << 8) | n;
+    }
+    return num >>> 0;
+}
+
+function ipMatchesCidr(rawIp, cidrOrIp) {
+    const ip = normalizeIp(rawIp);
+    const target = normalizeIp(cidrOrIp);
+    if (!ip || !target) return false;
+    if (!target.includes('/')) return ip === target;
+    const [netAddr, prefixStr] = target.split('/');
+    const prefix = Number(prefixStr);
+    if (net.isIPv4(ip) && net.isIPv4(netAddr) && Number.isInteger(prefix) && prefix >= 0 && prefix <= 32) {
+        const mask = prefix === 0 ? 0 : (~0 << (32 - prefix)) >>> 0;
+        return (ipv4ToInt(ip) & mask) === (ipv4ToInt(netAddr) & mask);
+    }
+    return ip === netAddr;
+}
+
+function makeError(message, statusCode, code, extra = {}) {
+    return Object.assign(new Error(redactText(message)), { statusCode, code, ...extra });
+}
+
+function parseStorageStateInput(input) {
+    if (input === null || input === undefined) return null;
+    if (typeof input === 'string') {
+        const trimmed = input.trim();
+        if (!trimmed) return null;
+        try {
+            return JSON.parse(trimmed);
+        } catch {
+            throw makeError('Invalid storageState JSON', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+    }
+    if (typeof input === 'object') return input;
+    throw makeError('Invalid storageState format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+}
+
+function extractCookiesArray(storageState) {
+    const parsed = typeof storageState === 'string'
+        ? (() => { try { return JSON.parse(storageState); } catch { return null; } })()
+        : storageState;
+    if (!parsed) return [];
+    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed.cookies)) return parsed.cookies;
+    return [];
+}
+
+export function countGoogleLoginCookies(storageState) {
+    const cookies = extractCookiesArray(storageState);
+    let count = 0;
+    for (const c of cookies) {
+        const name = String(c?.name || '');
+        if (!name || !GOOGLE_LOGIN_COOKIE_NAMES.has(name)) continue;
+        if (c?.value === undefined || c?.value === null || String(c.value) === '') continue;
+        count += 1;
+    }
+    return count;
+}
+
+export function stripMachinePathsFromProfileSpec(profileSpec) {
+    if (!profileSpec || typeof profileSpec !== 'object' || Array.isArray(profileSpec)) {
+        throw makeError('profileSpec must be an object', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    const cloned = JSON.parse(JSON.stringify(profileSpec));
+    cloned.profileDir = '';
+    cloned.storageStatePath = '';
+    return cloned;
+}
+
+function sanitizeAuditDetail(detail) {
+    if (!detail || typeof detail !== 'object') return {};
+    const stripped = stripSecretKeys(detail);
+    return JSON.parse(redactText(JSON.stringify(stripped)));
+}
+
+export function createAccountVaultStore({
+    db,
+    kekRing,
+    blobStore,
+    nowFn = () => new Date(),
+    logger = null
+}) {
+    if (!db || typeof db.query !== 'function') {
+        throw new Error('createAccountVaultStore requires a db client with query()');
+    }
+    if (!kekRing || typeof kekRing !== 'object') {
+        throw new Error('createAccountVaultStore requires kekRing');
+    }
+    if (!blobStore || typeof blobStore.putBlob !== 'function' || typeof blobStore.getBlob !== 'function') {
+        throw new Error('createAccountVaultStore requires blobStore');
+    }
+
+    async function withTx(fn) {
+        if (typeof db.withTransaction === 'function') {
+            return db.withTransaction(fn);
+        }
+        if (typeof db.pool?.connect === 'function' || typeof db.connect === 'function') {
+            const connector = typeof db.connect === 'function' ? db : db.pool;
+            const client = await connector.connect();
+            try {
+                await client.query('BEGIN');
+                const res = await fn(client);
+                await client.query('COMMIT');
+                return res;
+            } catch (err) {
+                try { await client.query('ROLLBACK'); } catch { /* ignore */ }
+                throw err;
+            } finally {
+                client.release();
+            }
+        }
+        await db.query('BEGIN');
+        try {
+            const res = await fn(db);
+            await db.query('COMMIT');
+            return res;
+        } catch (err) {
+            try { await db.query('ROLLBACK'); } catch { /* ignore */ }
+            throw err;
+        }
+    }
+
+    async function writeAudit(client, {
+        action,
+        actor = 'system',
+        actorType = 'system',
+        tokenId = null,
+        machineId = null,
+        accountId = null,
+        deviceId = null,
+        ip = null,
+        ok = true,
+        detail = {}
+    }) {
+        const cleanDetail = sanitizeAuditDetail(detail);
+        const safeTokenId = tokenId && UUID_RE.test(String(tokenId)) ? String(tokenId) : null;
+        const safeAccountId = accountId && UUID_RE.test(String(accountId)) ? String(accountId) : null;
+        await client.query(
+            `INSERT INTO vault.audit_logs (
+                action, actor, actor_type, token_id, machine_id, account_id, device_id, ip, ok, detail_json
+            ) VALUES ($1, $2, $3, $4::uuid, $5, $6::uuid, $7, $8, $9, $10::jsonb)`,
+            [
+                String(action || 'unknown'),
+                redactText(String(actor || 'system')),
+                String(actorType || 'system'),
+                safeTokenId,
+                machineId ? String(machineId) : null,
+                safeAccountId,
+                deviceId ? String(deviceId) : null,
+                ip ? normalizeIp(ip) : null,
+                Boolean(ok),
+                JSON.stringify(cleanDetail)
+            ]
+        );
+    }
+
+    async function resolveAccountRow(client, accountIdOrEmail, { forUpdate = false } = {}) {
+        const raw = String(accountIdOrEmail || '').trim();
+        if (!raw) return null;
+        const lockSql = forUpdate ? ' FOR UPDATE' : '';
+        if (UUID_RE.test(raw)) {
+            const { rows } = await client.query(
+                `SELECT * FROM vault.accounts WHERE id = $1::uuid${lockSql}`,
+                [raw]
+            );
+            return rows[0] || null;
+        }
+        const lower = raw.toLowerCase();
+        if (lower.includes('@')) {
+            const { rows } = await client.query(
+                `SELECT * FROM vault.accounts WHERE lower(email) = $1${lockSql}`,
+                [lower]
+            );
+            return rows[0] || null;
+        }
+        const { rows } = await client.query(
+            `SELECT * FROM vault.accounts WHERE acct_id = $1 OR lower(email) = $2${lockSql}`,
+            [raw, lower]
+        );
+        return rows[0] || null;
+    }
+
+    async function runMigrations() {
+        const sql = fs.readFileSync(new URL('./migrations/001-account-vault.sql', import.meta.url), 'utf8');
+        await db.query(sql);
+        return { ok: true };
+    }
+
+    async function createMachineToken({
+        name,
+        machineId,
+        scopes,
+        ownerUserId = null,
+        allowedCidrs = null,
+        expiresAt = null,
+        actor = 'system',
+        ip = null
+    } = {}) {
+        const cleanName = String(name || '').trim();
+        const cleanMachineId = String(machineId || '').trim();
+        if (!cleanName) throw makeError('Token name is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        if (!cleanMachineId) throw makeError('machineId is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        if (!Array.isArray(scopes) || scopes.length === 0) {
+            throw makeError('At least one scope is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const normalizedScopes = [];
+        for (const s of scopes) {
+            const sc = String(s || '').trim();
+            if (!VALID_SCOPE_SET.has(sc)) {
+                throw makeError(`Invalid vault scope: ${sc}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            if (!normalizedScopes.includes(sc)) normalizedScopes.push(sc);
+        }
+        const normalizedCidrs = Array.isArray(allowedCidrs) && allowedCidrs.length > 0
+            ? allowedCidrs.map((c) => String(c).trim()).filter(Boolean)
+            : null;
+        const parsedExpires = expiresAt ? new Date(expiresAt) : null;
+        if (parsedExpires && !Number.isFinite(parsedExpires.getTime())) {
+            throw makeError('Invalid expiresAt timestamp', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const prefixHex = crypto.randomBytes(4).toString('hex');
+        const secret = crypto.randomBytes(32).toString('base64url');
+        const token = `${MACHINE_TOKEN_PREFIX}${prefixHex}_${secret}`;
+        const tokenPrefix = `${MACHINE_TOKEN_PREFIX}${prefixHex}`;
+        const tokenHash = sha256Hex(token);
+        const id = crypto.randomUUID();
+        const now = nowFn();
+
+        const record = await withTx(async (client) => {
+            const { rows } = await client.query(
+                `INSERT INTO vault.machine_tokens (
+                    id, name, machine_id, token_prefix, token_hash, scopes,
+                    owner_user_id, allowed_cidrs, expires_at, created_at
+                ) VALUES ($1::uuid, $2, $3, $4, $5, $6::text[], $7, $8::text[], $9::timestamptz, $10::timestamptz)
+                RETURNING id, name, machine_id, token_prefix, scopes, owner_user_id,
+                    allowed_cidrs, expires_at, revoked_at, last_used_at, last_used_ip, created_at`,
+                [
+                    id,
+                    cleanName,
+                    cleanMachineId,
+                    tokenPrefix,
+                    tokenHash,
+                    normalizedScopes,
+                    ownerUserId ? String(ownerUserId) : null,
+                    normalizedCidrs,
+                    parsedExpires ? parsedExpires.toISOString() : null,
+                    now.toISOString()
+                ]
+            );
+            const row = rows[0];
+            await writeAudit(client, {
+                action: 'machine_token.create',
+                actor,
+                actorType: 'admin',
+                tokenId: row.id,
+                machineId: cleanMachineId,
+                ip,
+                ok: true,
+                detail: { name: cleanName, scopes: normalizedScopes, tokenPrefix }
+            });
+            return {
+                id: row.id,
+                name: row.name,
+                machineId: row.machine_id,
+                tokenPrefix: row.token_prefix,
+                scopes: row.scopes,
+                ownerUserId: row.owner_user_id,
+                allowedCidrs: row.allowed_cidrs,
+                expiresAt: toIso(row.expires_at),
+                revokedAt: toIso(row.revoked_at),
+                lastUsedAt: toIso(row.last_used_at),
+                lastUsedIp: row.last_used_ip,
+                createdAt: toIso(row.created_at)
+            };
+        });
+
+        return { token, record };
+    }
+
+    async function verifyMachineToken(rawToken, { ip = null } = {}) {
+        const raw = String(rawToken || '').trim();
+        if (!raw || !raw.startsWith(MACHINE_TOKEN_PREFIX)) return null;
+        const tokenHash = sha256Hex(raw);
+        const { rows } = await db.query(
+            `SELECT id, name, machine_id, scopes, owner_user_id, allowed_cidrs, expires_at, revoked_at
+             FROM vault.machine_tokens
+             WHERE token_hash = $1`,
+            [tokenHash]
+        );
+        const row = rows[0];
+        if (!row) return null;
+        if (row.revoked_at !== null && row.revoked_at !== undefined) return null;
+        const now = nowFn();
+        if (row.expires_at && new Date(row.expires_at).getTime() <= now.getTime()) return null;
+        if (Array.isArray(row.allowed_cidrs) && row.allowed_cidrs.length > 0) {
+            if (!ip || !row.allowed_cidrs.some((cidr) => ipMatchesCidr(ip, cidr))) {
+                return null;
+            }
+        }
+        await db.query(
+            `UPDATE vault.machine_tokens
+             SET last_used_at = $2::timestamptz, last_used_ip = $3
+             WHERE id = $1::uuid`,
+            [row.id, now.toISOString(), ip ? normalizeIp(ip) : null]
+        );
+        return {
+            id: row.id,
+            name: row.name,
+            machineId: row.machine_id,
+            scopes: Array.isArray(row.scopes) ? row.scopes : [],
+            ownerUserId: row.owner_user_id || null
+        };
+    }
+
+    async function listMachineTokens() {
+        const { rows } = await db.query(
+            `SELECT id, name, machine_id, token_prefix, scopes, owner_user_id,
+                    allowed_cidrs, expires_at, revoked_at, last_used_at, last_used_ip, created_at
+             FROM vault.machine_tokens
+             ORDER BY created_at DESC`
+        );
+        return rows.map((row) => ({
+            id: row.id,
+            name: row.name,
+            machineId: row.machine_id,
+            tokenPrefix: row.token_prefix,
+            scopes: Array.isArray(row.scopes) ? row.scopes : [],
+            ownerUserId: row.owner_user_id || null,
+            allowedCidrs: row.allowed_cidrs || null,
+            expiresAt: toIso(row.expires_at),
+            revokedAt: toIso(row.revoked_at),
+            lastUsedAt: toIso(row.last_used_at),
+            lastUsedIp: row.last_used_ip || null,
+            createdAt: toIso(row.created_at)
+        }));
+    }
+
+    async function revokeMachineToken(id, { actor = 'system', ip = null } = {}) {
+        const cleanId = String(id || '').trim();
+        if (!UUID_RE.test(cleanId)) {
+            throw makeError('Invalid machine token id', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const now = nowFn();
+        return withTx(async (client) => {
+            const { rows } = await client.query(
+                `UPDATE vault.machine_tokens
+                 SET revoked_at = COALESCE(revoked_at, $2::timestamptz)
+                 WHERE id = $1::uuid
+                 RETURNING id, name, machine_id, revoked_at`,
+                [cleanId, now.toISOString()]
+            );
+            const row = rows[0];
+            if (!row) {
+                throw makeError('Machine token not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            await writeAudit(client, {
+                action: 'machine_token.revoke',
+                actor,
+                actorType: 'admin',
+                tokenId: row.id,
+                machineId: row.machine_id,
+                ip,
+                ok: true,
+                detail: { name: row.name }
+            });
+            return {
+                ok: true,
+                id: row.id,
+                revokedAt: toIso(row.revoked_at)
+            };
+        });
+    }
+
+    function mapAccountRowToItem(row, nowMs) {
+        const cooldownUntil = toIso(row.cooldown_until);
+        const cooldownTs = cooldownUntil ? Date.parse(cooldownUntil) : NaN;
+        const inCooldown = Boolean(Number.isFinite(cooldownTs) && cooldownTs > nowMs);
+        const cooldownRemainingMs = inCooldown ? Math.max(0, cooldownTs - nowMs) : 0;
+
+        const hasPassword = Boolean(row.has_password);
+        const has2fa = Boolean(row.has_2fa);
+        const hasRt = Boolean(row.has_rt);
+
+        let remoteLease = null;
+        let leaseStatus = 'idle';
+        let leasePid = null;
+        if (row.lease_status) {
+            const expiresAtIso = toIso(row.lease_expires_at);
+            const expiresAtMs = expiresAtIso ? Date.parse(expiresAtIso) : 0;
+            const effectiveStatus = (row.lease_status === 'active' && expiresAtMs <= nowMs)
+                ? 'expired'
+                : row.lease_status;
+            if (effectiveStatus === 'active') {
+                leaseStatus = 'active';
+                leasePid = row.lease_holder_pid ?? null;
+            }
+            remoteLease = {
+                status: effectiveStatus,
+                holderMachineId: row.lease_holder_machine_id,
+                holderHostname: row.lease_holder_hostname || null,
+                holderPid: row.lease_holder_pid ?? null,
+                holderActor: row.lease_holder_actor,
+                acquiredAt: toIso(row.lease_acquired_at),
+                lastHeartbeatAt: toIso(row.lease_last_heartbeat_at),
+                expiresAt: expiresAtIso,
+                fencingToken: Number(row.lease_fencing_token),
+                uncleanExitFlag: Boolean(row.lease_unclean_exit_flag)
+            };
+        }
+
+        const primaryDeviceId = row.effective_device_id || row.primary_device_id || null;
+        const hasDevice = Boolean(primaryDeviceId);
+        const canLaunch = Boolean(hasDevice || has2fa);
+        const launchDisabledReason = canLaunch
+            ? null
+            : '该账号既无本地浏览器设备也未绑定 2FA，暂不可直接启动';
+
+        const loginCookieCount = Number(row.latest_login_cookie_count || 0);
+        const goodCookieCount = Number(row.good_login_cookie_count || 0);
+        const hasGoodState = Boolean(row.good_snapshot_id);
+        const hasStorageState = Boolean(row.latest_snapshot_id || hasGoodState);
+
+        return {
+            id: row.id,
+            email: normalizeEmail(row.email),
+            acctId: row.acct_id,
+            stage: row.stage || null,
+            lastEvent: row.last_event || null,
+            gmailOk: row.gmail_ok === null || row.gmail_ok === undefined ? null : Boolean(row.gmail_ok),
+            hasPassword,
+            has2fa,
+            hasRt,
+            eligibility: row.eligibility || null,
+            validationRequired: Boolean(row.validation_required),
+            projectId: row.project_id || null,
+            modelsCount: row.models_count === null || row.models_count === undefined ? null : Number(row.models_count),
+            recoveryPhone: row.recovery_phone_mask || null,
+            recoveryEmail: row.recovery_email || null,
+            device: {
+                primaryNativeProfileId: primaryDeviceId,
+                matchedCount: hasDevice ? 1 : 0,
+                selectionSource: hasDevice ? 'server' : 'none',
+                hasProfileJson: hasDevice,
+                hasStorageState,
+                hasGoodState,
+                loginCookieCount,
+                goodCookieCount,
+                deviceModel: row.device_model || null,
+                leaseStatus,
+                leasePid,
+                activeJobId: null
+            },
+            remoteLease,
+            exit: {
+                sn: row.exit_sn || null,
+                ip: row.exit_ip || null,
+                org: row.exit_org || null,
+                city: row.exit_city || null,
+                country: row.exit_country || null,
+                tunnelLost: Boolean(row.tunnel_lost_since)
+            },
+            risk: row.risk || null,
+            riskFlags: Array.isArray(row.risk_flags) ? row.risk_flags : [],
+            cooldownUntil,
+            inCooldown,
+            cooldownRemainingMs,
+            requiresLaunchConfirm: Boolean(inCooldown || row.risk),
+            canLaunch,
+            launchDisabledReason,
+            lastCheckedAt: toIso(row.last_checked_at),
+            rowVersion: Number(row.row_version || 1)
+        };
+    }
+
+    const ACCOUNT_LIST_SQL = `
+        SELECT
+            a.id,
+            a.email,
+            a.acct_id,
+            a.stage,
+            a.last_event,
+            a.gmail_ok,
+            a.primary_device_id,
+            a.exit_sn,
+            a.exit_ip,
+            a.exit_org,
+            a.exit_city,
+            a.exit_country,
+            a.tunnel_lost_since,
+            a.recovery_phone_mask,
+            a.recovery_email,
+            COALESCE(ot.eligibility, a.eligibility) AS eligibility,
+            (a.validation_required OR COALESCE(ot.validation_required, FALSE)) AS validation_required,
+            COALESCE(ot.project_id, a.project_id) AS project_id,
+            COALESCE(ot.models_count, a.models_count) AS models_count,
+            a.risk,
+            a.risk_flags,
+            a.cooldown_until,
+            a.last_checked_at,
+            a.row_version,
+            EXISTS (
+                SELECT 1 FROM vault.account_credentials c
+                WHERE c.account_id = a.id AND c.cred_type = 'password' AND c.is_current
+            ) AS has_password,
+            EXISTS (
+                SELECT 1 FROM vault.account_credentials c
+                WHERE c.account_id = a.id AND c.cred_type IN ('totp_secret', 'otpauth_uri') AND c.is_current
+            ) AS has_2fa,
+            (ot.id IS NOT NULL) AS has_rt,
+            d.device_id AS effective_device_id,
+            d.device_model,
+            d.latest_snapshot_id,
+            d.good_snapshot_id,
+            ls.login_cookie_count AS latest_login_cookie_count,
+            gs.login_cookie_count AS good_login_cookie_count,
+            l.status AS lease_status,
+            l.holder_machine_id AS lease_holder_machine_id,
+            l.holder_hostname AS lease_holder_hostname,
+            l.holder_pid AS lease_holder_pid,
+            l.holder_actor AS lease_holder_actor,
+            l.acquired_at AS lease_acquired_at,
+            l.last_heartbeat_at AS lease_last_heartbeat_at,
+            l.expires_at AS lease_expires_at,
+            l.fencing_token AS lease_fencing_token,
+            l.unclean_exit_flag AS lease_unclean_exit_flag
+        FROM vault.accounts a
+        LEFT JOIN vault.account_oauth_tokens ot
+            ON ot.account_id = a.id AND ot.provider = 'antigravity' AND ot.is_current
+        LEFT JOIN vault.devices d
+            ON d.device_id = COALESCE(
+                a.primary_device_id,
+                (SELECT d2.device_id FROM vault.devices d2 WHERE d2.account_id = a.id ORDER BY d2.updated_at DESC LIMIT 1)
+            )
+        LEFT JOIN vault.device_snapshots ls ON ls.id = d.latest_snapshot_id
+        LEFT JOIN vault.device_snapshots gs ON gs.id = d.good_snapshot_id
+        LEFT JOIN vault.account_leases l ON l.account_id = a.id
+    `;
+
+    async function listAccounts({ stage = null, search = null, query = null, filter = null } = {}) {
+        const now = nowFn();
+        const nowMs = now.getTime();
+        const { rows } = await db.query(ACCOUNT_LIST_SQL);
+        const allItems = rows.map((row) => mapAccountRowToItem(row, nowMs));
+
+        allItems.sort((a, b) => {
+            const score = (x) =>
+                (x.device.leaseStatus === 'active' ? 1000 : 0) +
+                (x.hasRt ? 200 : 0) +
+                (x.device.hasGoodState || x.device.loginCookieCount >= 6 ? 100 : 0) +
+                (x.has2fa ? 50 : 0) +
+                (x.device.primaryNativeProfileId ? 20 : 0);
+            const diff = score(b) - score(a);
+            if (diff !== 0) return diff;
+            const ta = a.lastCheckedAt ? Date.parse(a.lastCheckedAt) : 0;
+            const tb = b.lastCheckedAt ? Date.parse(b.lastCheckedAt) : 0;
+            if (Number.isFinite(ta) && Number.isFinite(tb) && tb !== ta) return tb - ta;
+            return a.email.localeCompare(b.email);
+        });
+
+        const summary = {
+            total: allItems.length,
+            withPassword: allItems.filter((x) => x.hasPassword).length,
+            with2fa: allItems.filter((x) => x.has2fa).length,
+            withRt: allItems.filter((x) => x.hasRt).length,
+            readyCount: allItems.filter((x) => x.eligibility === 'ready' || x.gmailOk === true).length,
+            withDevice: allItems.filter((x) => Boolean(x.device.primaryNativeProfileId)).length,
+            withRisk: allItems.filter((x) => Boolean(x.risk || x.inCooldown)).length,
+            tunnelLost: allItems.filter((x) => x.exit.tunnelLost).length,
+            activeLeases: allItems.filter((x) => x.device.leaseStatus === 'active').length
+        };
+
+        let items = allItems;
+        const cleanStage = stage ? String(stage).trim().toLowerCase() : '';
+        if (cleanStage && cleanStage !== 'all') {
+            items = items.filter((x) => String(x.stage || '').toLowerCase() === cleanStage);
+        }
+
+        const f = filter ? String(filter).trim().toLowerCase() : '';
+        if (f && f !== 'all') {
+            if (f === 'has_2fa') items = items.filter((x) => x.has2fa);
+            else if (f === 'has_rt') items = items.filter((x) => x.hasRt);
+            else if (f === 'has_device') items = items.filter((x) => Boolean(x.device.primaryNativeProfileId));
+            else if (f === 'good_login') items = items.filter((x) => x.device.hasGoodState || x.device.loginCookieCount >= 6);
+            else if (f === 'risk') items = items.filter((x) => Boolean(x.risk || x.inCooldown));
+            else if (f === 'tunnel_lost') items = items.filter((x) => x.exit.tunnelLost);
+            else if (f === 'running') items = items.filter((x) => x.device.leaseStatus === 'active');
+        }
+
+        const q = String(search ?? query ?? '').trim().toLowerCase();
+        if (q) {
+            items = items.filter((x) =>
+                x.email.includes(q) ||
+                x.acctId.toLowerCase().includes(q) ||
+                String(x.device.primaryNativeProfileId || '').toLowerCase().includes(q) ||
+                String(x.exit.sn || '').toLowerCase().includes(q) ||
+                String(x.exit.ip || '').toLowerCase().includes(q) ||
+                String(x.exit.org || '').toLowerCase().includes(q) ||
+                String(x.exit.city || '').toLowerCase().includes(q) ||
+                String(x.recoveryPhone || '').toLowerCase().includes(q) ||
+                String(x.stage || '').toLowerCase().includes(q)
+            );
+        }
+
+        return {
+            configured: true,
+            mode: 'server',
+            generatedAt: now.toISOString(),
+            summary,
+            items
+        };
+    }
+
+    async function getAccount(accountIdOrEmail) {
+        const raw = String(accountIdOrEmail || '').trim();
+        if (!raw) return null;
+        const nowMs = nowFn().getTime();
+        let sql;
+        let params;
+        if (UUID_RE.test(raw)) {
+            sql = `${ACCOUNT_LIST_SQL} WHERE a.id = $1::uuid`;
+            params = [raw];
+        } else {
+            const lower = raw.toLowerCase();
+            sql = `${ACCOUNT_LIST_SQL} WHERE lower(a.email) = $1 OR a.acct_id = $2`;
+            params = [lower, raw];
+        }
+        const { rows } = await db.query(sql, params);
+        return rows[0] ? mapAccountRowToItem(rows[0], nowMs) : null;
+    }
+
+    async function ingestAccount({
+        email,
+        acctId = null,
+        credentials = null,
+        oauthToken = null,
+        event = null,
+        accountPatch = null,
+        phoneUsage = null,
+        rotate = false,
+        machineId = null,
+        actor = 'system',
+        ip = null
+    } = {}) {
+        const normEmail = normalizeEmail(email);
+        if (!normEmail || !normEmail.includes('@')) {
+            throw makeError('Valid email is required for ingestAccount', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        if (event !== null && event !== undefined) {
+            assertNoSecretKeys(event);
+        }
+        if (accountPatch !== null && accountPatch !== undefined) {
+            assertNoSecretKeys(accountPatch);
+        }
+        if (phoneUsage !== null && phoneUsage !== undefined) {
+            assertNoSecretKeys(phoneUsage);
+        }
+
+        const resolvedAcctId = String(acctId || '').trim() || profileIdForAccount(normEmail);
+        const now = nowFn();
+        const nowIso = now.toISOString();
+
+        return withTx(async (client) => {
+            let account = await resolveAccountRow(client, normEmail, { forUpdate: true });
+            const patch = (accountPatch && typeof accountPatch === 'object') ? accountPatch : {};
+            const evObj = (event && typeof event === 'object') ? event : null;
+
+            const patchStage = pickNonEmptyString(patch.stage ?? evObj?.stage, null);
+            const patchLastEvent = pickNonEmptyString(
+                patch.lastEvent ?? evObj?.eventType ?? evObj?.event_type ?? evObj?.event ?? patchStage,
+                null
+            );
+
+            if (!account) {
+                const newId = crypto.randomUUID();
+                const { rows } = await client.query(
+                    `INSERT INTO vault.accounts (
+                        id, email, acct_id, stage, last_event, created_at, updated_at
+                    ) VALUES ($1::uuid, $2, $3, $4, $5, $6::timestamptz, $6::timestamptz)
+                    RETURNING *`,
+                    [
+                        newId,
+                        normEmail,
+                        resolvedAcctId,
+                        patchStage || 'created',
+                        patchLastEvent,
+                        nowIso
+                    ]
+                );
+                account = rows[0];
+            }
+
+            // Build account projection update
+            const nextStage = pickNonEmptyString(patch.stage ?? evObj?.stage, account.stage);
+            const nextLastEvent = pickNonEmptyString(
+                patch.lastEvent ?? evObj?.eventType ?? evObj?.event_type ?? evObj?.event,
+                account.last_event
+            );
+            const gmailOkVal = typeof patch.gmailOk === 'boolean'
+                ? patch.gmailOk
+                : (typeof evObj?.gmailOk === 'boolean' ? evObj.gmailOk : account.gmail_ok);
+
+            const nextExitSn = pickNonEmptyString(patch.exitSn ?? patch.exit ?? evObj?.exit, account.exit_sn);
+            const nextExitIp = pickNonEmptyString(patch.exitIp ?? patch.exit_ip ?? evObj?.exitIp ?? evObj?.exit_ip, account.exit_ip);
+            const nextExitOrg = pickNonEmptyString(patch.exitOrg ?? patch.exit_org ?? evObj?.exitOrg ?? evObj?.exit_org, account.exit_org);
+            const nextExitCity = pickNonEmptyString(patch.exitCity ?? patch.exit_city ?? evObj?.exitCity ?? evObj?.exit_city, account.exit_city);
+            const nextExitCountry = pickNonEmptyString(patch.exitCountry ?? patch.exit_country ?? evObj?.exitCountry ?? evObj?.exit_country, account.exit_country);
+            const nextExitCarrier = pickNonEmptyString(patch.exitCarrier ?? patch.exit_carrier ?? evObj?.exitCarrier, account.exit_carrier);
+
+            let nextTunnelLostSince = account.tunnel_lost_since;
+            if (Object.prototype.hasOwnProperty.call(patch, 'tunnelLostSince')) {
+                nextTunnelLostSince = patch.tunnelLostSince ? new Date(patch.tunnelLostSince).toISOString() : null;
+            } else if (typeof patch.tunnelLost === 'boolean') {
+                nextTunnelLostSince = patch.tunnelLost ? (account.tunnel_lost_since || nowIso) : null;
+            }
+
+            const nextRecoveryEmail = pickNonEmptyString(patch.recoveryEmail ?? patch.recovery_email ?? evObj?.recoveryEmail, account.recovery_email);
+            const nextEligibility = pickNonEmptyString(
+                patch.eligibility ?? oauthToken?.eligibility ?? evObj?.eligibility,
+                account.eligibility
+            );
+            const nextValidationRequired = typeof patch.validationRequired === 'boolean'
+                ? patch.validationRequired
+                : (typeof oauthToken?.validationRequired === 'boolean'
+                    ? oauthToken.validationRequired
+                    : (typeof oauthToken?.validation_required === 'boolean'
+                        ? oauthToken.validation_required
+                        : account.validation_required));
+            const nextProjectId = pickNonEmptyString(
+                patch.projectId ?? patch.project_id ?? oauthToken?.projectId ?? oauthToken?.project_id ?? evObj?.projectId,
+                account.project_id
+            );
+            const nextModelsCount = typeof patch.modelsCount === 'number'
+                ? patch.modelsCount
+                : (typeof oauthToken?.modelsCount === 'number'
+                    ? oauthToken.modelsCount
+                    : (typeof oauthToken?.models_count === 'number' ? oauthToken.models_count : account.models_count));
+
+            let nextRisk = account.risk;
+            if (Object.prototype.hasOwnProperty.call(patch, 'risk')) {
+                nextRisk = patch.risk ? String(patch.risk).trim() : null;
+            } else if (evObj?.eventType === 'risk-cleared' || evObj?.event === 'risk-cleared') {
+                nextRisk = null;
+            } else if (evObj?.risk) {
+                nextRisk = String(evObj.risk).trim();
+            }
+
+            const nextRiskFlags = Array.isArray(patch.riskFlags)
+                ? patch.riskFlags
+                : (Array.isArray(account.risk_flags) ? account.risk_flags : []);
+
+            let nextCooldownUntil = account.cooldown_until;
+            if (Object.prototype.hasOwnProperty.call(patch, 'cooldownUntil')) {
+                nextCooldownUntil = patch.cooldownUntil ? new Date(patch.cooldownUntil).toISOString() : null;
+            } else if (evObj && Object.prototype.hasOwnProperty.call(evObj, 'cooldownUntil')) {
+                nextCooldownUntil = evObj.cooldownUntil ? new Date(evObj.cooldownUntil).toISOString() : null;
+            }
+
+            const nextLastCheckedAt = pickNonEmptyString(
+                patch.lastCheckedAt ?? evObj?.occurredAt ?? evObj?.occurred_at,
+                null
+            ) || nowIso;
+
+            let recoveryEnc = account.recovery_phone_enc;
+            let recoveryIv = account.recovery_phone_iv;
+            let recoveryTag = account.recovery_phone_auth_tag;
+            let recoveryDek = account.recovery_phone_wrapped_dek;
+            let recoveryKekVer = account.recovery_phone_kek_version;
+            let recoveryMask = account.recovery_phone_mask;
+            const rawRecoveryPhone = patch.recoveryPhone ?? patch.recovery_phone ?? phoneUsage?.phoneE164 ?? phoneUsage?.phone;
+            if (rawRecoveryPhone) {
+                const sealedPhone = sealField(kekRing, String(rawRecoveryPhone).trim(), {
+                    table: 'accounts',
+                    entityId: account.id,
+                    recordId: account.id
+                });
+                recoveryEnc = sealedPhone.ciphertext;
+                recoveryIv = sealedPhone.iv;
+                recoveryTag = sealedPhone.authTag;
+                recoveryDek = sealedPhone.wrappedDek;
+                recoveryKekVer = sealedPhone.kekVersion;
+                recoveryMask = maskPhone(rawRecoveryPhone);
+            }
+
+            let nextPrimaryDeviceId = account.primary_device_id;
+            const candidatePrimaryDev = pickNonEmptyString(patch.primaryDeviceId ?? patch.primary_device_id, null);
+            if (candidatePrimaryDev && DEVICE_ID_RE.test(candidatePrimaryDev)) {
+                const devCheck = await client.query(
+                    'SELECT device_id FROM vault.devices WHERE device_id = $1',
+                    [candidatePrimaryDev]
+                );
+                if (devCheck.rows[0]) {
+                    nextPrimaryDeviceId = candidatePrimaryDev;
+                }
+            }
+
+            await client.query(
+                `UPDATE vault.accounts SET
+                    stage = $2,
+                    last_event = $3,
+                    gmail_ok = $4,
+                    primary_device_id = $5,
+                    exit_sn = $6,
+                    exit_ip = $7,
+                    exit_org = $8,
+                    exit_city = $9,
+                    exit_country = $10,
+                    exit_carrier = $11,
+                    tunnel_lost_since = $12::timestamptz,
+                    recovery_phone_enc = $13,
+                    recovery_phone_iv = $14,
+                    recovery_phone_auth_tag = $15,
+                    recovery_phone_wrapped_dek = $16,
+                    recovery_phone_kek_version = $17,
+                    recovery_phone_mask = $18,
+                    recovery_email = $19,
+                    eligibility = $20,
+                    validation_required = $21,
+                    project_id = $22,
+                    models_count = $23,
+                    risk = $24,
+                    risk_flags = $25::jsonb,
+                    cooldown_until = $26::timestamptz,
+                    last_checked_at = $27::timestamptz,
+                    row_version = row_version + 1,
+                    updated_at = $28::timestamptz
+                 WHERE id = $1::uuid`,
+                [
+                    account.id,
+                    nextStage,
+                    nextLastEvent,
+                    gmailOkVal,
+                    nextPrimaryDeviceId,
+                    nextExitSn,
+                    nextExitIp,
+                    nextExitOrg,
+                    nextExitCity,
+                    nextExitCountry,
+                    nextExitCarrier,
+                    nextTunnelLostSince,
+                    recoveryEnc,
+                    recoveryIv,
+                    recoveryTag,
+                    recoveryDek,
+                    recoveryKekVer,
+                    recoveryMask,
+                    nextRecoveryEmail,
+                    nextEligibility,
+                    Boolean(nextValidationRequired),
+                    nextProjectId,
+                    nextModelsCount,
+                    nextRisk,
+                    JSON.stringify(nextRiskFlags),
+                    nextCooldownUntil,
+                    nextLastCheckedAt,
+                    nowIso
+                ]
+            );
+
+            let credentialsWritten = 0;
+            let idempotentReplay = false;
+            let sawCredInput = false;
+            let allCredsMatchedExisting = true;
+
+            if (credentials && typeof credentials === 'object') {
+                const sourceVia = pickNonEmptyString(credentials.via ?? credentials.sourceVia, null);
+                const credEntries = [
+                    ['password', credentials.password],
+                    ['totp_secret', credentials.totpSecret ?? credentials.totp_secret],
+                    ['otpauth_uri', credentials.otpauthUri ?? credentials.otpauth_uri]
+                ];
+                for (const [credType, rawVal] of credEntries) {
+                    if (!VAULT_CRED_TYPES.includes(credType)) continue;
+                    const val = rawVal !== undefined && rawVal !== null ? String(rawVal) : '';
+                    if (!val) continue;
+                    sawCredInput = true;
+                    const fp = hmacFingerprint(kekRing, val);
+                    const { rows: curRows } = await client.query(
+                        `SELECT id, version, fingerprint_sha256
+                         FROM vault.account_credentials
+                         WHERE account_id = $1::uuid AND cred_type = $2 AND is_current = TRUE
+                         FOR UPDATE`,
+                        [account.id, credType]
+                    );
+                    const cur = curRows[0];
+                    if (cur) {
+                        if (cur.fingerprint_sha256 === fp) {
+                            continue;
+                        }
+                        allCredsMatchedExisting = false;
+                        if (rotate === true) {
+                            await client.query(
+                                'UPDATE vault.account_credentials SET is_current = FALSE WHERE id = $1::uuid',
+                                [cur.id]
+                            );
+                            const newCredId = crypto.randomUUID();
+                            const sealed = sealField(kekRing, val, {
+                                table: 'account_credentials',
+                                entityId: account.id,
+                                recordId: newCredId
+                            });
+                            await client.query(
+                                `INSERT INTO vault.account_credentials (
+                                    id, account_id, cred_type, version, is_current,
+                                    ciphertext, iv, auth_tag, wrapped_dek, kek_version,
+                                    fingerprint_sha256, source_via, created_at
+                                ) VALUES ($1::uuid, $2::uuid, $3, $4, TRUE, $5, $6, $7, $8, $9, $10, $11, $12::timestamptz)`,
+                                [
+                                    newCredId,
+                                    account.id,
+                                    credType,
+                                    cur.version + 1,
+                                    sealed.ciphertext,
+                                    sealed.iv,
+                                    sealed.authTag,
+                                    sealed.wrappedDek,
+                                    sealed.kekVersion,
+                                    fp,
+                                    sourceVia,
+                                    nowIso
+                                ]
+                            );
+                            credentialsWritten += 1;
+                            await writeAudit(client, {
+                                action: 'cred.rotate',
+                                actor,
+                                actorType: machineId ? 'machine' : 'system',
+                                machineId,
+                                accountId: account.id,
+                                ip,
+                                ok: true,
+                                detail: { credType, version: cur.version + 1 }
+                            });
+                        }
+                        // Iron rule: if rotate !== true and existing credential is non-empty, do NOT silently overwrite
+                    } else {
+                        allCredsMatchedExisting = false;
+                        const { rows: maxRows } = await client.query(
+                            `SELECT COALESCE(MAX(version), 0) AS max_v
+                             FROM vault.account_credentials
+                             WHERE account_id = $1::uuid AND cred_type = $2`,
+                            [account.id, credType]
+                        );
+                        const nextVer = Number(maxRows[0]?.max_v || 0) + 1;
+                        const newCredId = crypto.randomUUID();
+                        const sealed = sealField(kekRing, val, {
+                            table: 'account_credentials',
+                            entityId: account.id,
+                            recordId: newCredId
+                        });
+                        await client.query(
+                            `INSERT INTO vault.account_credentials (
+                                id, account_id, cred_type, version, is_current,
+                                ciphertext, iv, auth_tag, wrapped_dek, kek_version,
+                                fingerprint_sha256, source_via, created_at
+                            ) VALUES ($1::uuid, $2::uuid, $3, $4, TRUE, $5, $6, $7, $8, $9, $10, $11, $12::timestamptz)`,
+                            [
+                                newCredId,
+                                account.id,
+                                credType,
+                                nextVer,
+                                sealed.ciphertext,
+                                sealed.iv,
+                                sealed.authTag,
+                                sealed.wrappedDek,
+                                sealed.kekVersion,
+                                fp,
+                                sourceVia,
+                                nowIso
+                            ]
+                        );
+                        credentialsWritten += 1;
+                        await writeAudit(client, {
+                            action: 'cred.write',
+                            actor,
+                            actorType: machineId ? 'machine' : 'system',
+                            machineId,
+                            accountId: account.id,
+                            ip,
+                            ok: true,
+                            detail: { credType, version: nextVer }
+                        });
+                    }
+                }
+            }
+
+            if (oauthToken && typeof oauthToken === 'object') {
+                const refreshToken = oauthToken.refresh_token ?? oauthToken.refreshToken ?? '';
+                const accessToken = oauthToken.access_token ?? oauthToken.accessToken ?? '';
+                const idToken = oauthToken.id_token ?? oauthToken.idToken ?? '';
+                if (refreshToken || accessToken || idToken) {
+                    const provider = String(oauthToken.provider || 'antigravity').trim();
+                    const payloadObj = {
+                        refresh_token: refreshToken ? String(refreshToken) : '',
+                        access_token: accessToken ? String(accessToken) : '',
+                        id_token: idToken ? String(idToken) : ''
+                    };
+                    const payloadJson = JSON.stringify(payloadObj);
+                    const fp = hmacFingerprint(kekRing, payloadJson);
+                    const { rows: tokRows } = await client.query(
+                        `SELECT id, version, fingerprint_sha256
+                         FROM vault.account_oauth_tokens
+                         WHERE account_id = $1::uuid AND provider = $2 AND is_current = TRUE
+                         FOR UPDATE`,
+                        [account.id, provider]
+                    );
+                    const curTok = tokRows[0];
+                    const tokMeta = [
+                        oauthToken.scope ? String(oauthToken.scope) : null,
+                        oauthToken.tier_id ?? oauthToken.tierId ?? null,
+                        oauthToken.project_id ?? oauthToken.projectId ?? null,
+                        oauthToken.eligibility ?? null,
+                        Boolean(oauthToken.validation_required ?? oauthToken.validationRequired ?? false),
+                        typeof (oauthToken.models_count ?? oauthToken.modelsCount) === 'number'
+                            ? (oauthToken.models_count ?? oauthToken.modelsCount)
+                            : null,
+                        (oauthToken.expires_at ?? oauthToken.expiresAt)
+                            ? new Date(oauthToken.expires_at ?? oauthToken.expiresAt).toISOString()
+                            : null
+                    ];
+                    if (curTok && curTok.fingerprint_sha256 === fp) {
+                        await client.query(
+                            `UPDATE vault.account_oauth_tokens
+                             SET scope = COALESCE($2, scope),
+                                 tier_id = COALESCE($3, tier_id),
+                                 project_id = COALESCE($4, project_id),
+                                 eligibility = COALESCE($5, eligibility),
+                                 validation_required = $6,
+                                 models_count = COALESCE($7, models_count),
+                                 expires_at = COALESCE($8::timestamptz, expires_at),
+                                 updated_at = $9::timestamptz
+                             WHERE id = $1::uuid`,
+                            [curTok.id, ...tokMeta, nowIso]
+                        );
+                    } else if (!curTok || rotate === true) {
+                        let nextVer = 1;
+                        if (curTok) {
+                            await client.query(
+                                'UPDATE vault.account_oauth_tokens SET is_current = FALSE WHERE id = $1::uuid',
+                                [curTok.id]
+                            );
+                            nextVer = curTok.version + 1;
+                        } else {
+                            const { rows: maxTok } = await client.query(
+                                `SELECT COALESCE(MAX(version), 0) AS max_v
+                                 FROM vault.account_oauth_tokens
+                                 WHERE account_id = $1::uuid AND provider = $2`,
+                                [account.id, provider]
+                            );
+                            nextVer = Number(maxTok[0]?.max_v || 0) + 1;
+                        }
+                        const tokId = crypto.randomUUID();
+                        const sealed = sealField(kekRing, payloadJson, {
+                            table: 'account_oauth_tokens',
+                            entityId: account.id,
+                            recordId: tokId
+                        });
+                        await client.query(
+                            `INSERT INTO vault.account_oauth_tokens (
+                                id, account_id, provider, version, is_current,
+                                payload_enc, iv, auth_tag, wrapped_dek, kek_version,
+                                fingerprint_sha256, scope, tier_id, project_id, eligibility,
+                                validation_required, models_count, expires_at, created_at, updated_at
+                            ) VALUES (
+                                $1::uuid, $2::uuid, $3, $4, TRUE,
+                                $5, $6, $7, $8, $9,
+                                $10, $11, $12, $13, $14,
+                                $15, $16, $17::timestamptz, $18::timestamptz, $18::timestamptz
+                            )`,
+                            [
+                                tokId,
+                                account.id,
+                                provider,
+                                nextVer,
+                                sealed.ciphertext,
+                                sealed.iv,
+                                sealed.authTag,
+                                sealed.wrappedDek,
+                                sealed.kekVersion,
+                                fp,
+                                ...tokMeta,
+                                nowIso
+                            ]
+                        );
+                        credentialsWritten += 1;
+                        await writeAudit(client, {
+                            action: curTok ? 'cred.rotate' : 'cred.write',
+                            actor,
+                            actorType: machineId ? 'machine' : 'system',
+                            machineId,
+                            accountId: account.id,
+                            ip,
+                            ok: true,
+                            detail: { credType: `oauth:${provider}`, version: nextVer }
+                        });
+                    }
+                }
+            }
+
+            let eventRecorded = false;
+            if (evObj) {
+                const clientEventId = pickNonEmptyString(evObj.clientEventId ?? evObj.client_event_id, null);
+                const eventType = String(evObj.eventType ?? evObj.event_type ?? evObj.event ?? 'account_event').trim();
+                const evStage = pickNonEmptyString(evObj.stage, nextStage);
+                const rawPayload = (evObj.payload && typeof evObj.payload === 'object') ? evObj.payload : evObj;
+                const cleanPayload = stripSecretKeys(rawPayload);
+                const occurredAt = pickNonEmptyString(evObj.occurredAt ?? evObj.occurred_at, null) || nowIso;
+
+                if (clientEventId) {
+                    const { rows: evRows } = await client.query(
+                        `INSERT INTO vault.account_events (
+                            account_id, client_event_id, event_type, stage, payload_json,
+                            machine_id, occurred_at, ingested_at
+                        ) VALUES ($1::uuid, $2, $3, $4, $5::jsonb, $6, $7::timestamptz, $8::timestamptz)
+                        ON CONFLICT (client_event_id) DO NOTHING
+                        RETURNING id`,
+                        [
+                            account.id,
+                            clientEventId,
+                            eventType,
+                            evStage,
+                            JSON.stringify(cleanPayload),
+                            machineId ? String(machineId) : null,
+                            occurredAt,
+                            nowIso
+                        ]
+                    );
+                    if (evRows.length > 0) {
+                        eventRecorded = true;
+                    } else if (credentialsWritten === 0) {
+                        idempotentReplay = true;
+                    }
+                } else {
+                    await client.query(
+                        `INSERT INTO vault.account_events (
+                            account_id, event_type, stage, payload_json, machine_id, occurred_at, ingested_at
+                        ) VALUES ($1::uuid, $2, $3, $4::jsonb, $5, $6::timestamptz, $7::timestamptz)`,
+                        [
+                            account.id,
+                            eventType,
+                            evStage,
+                            JSON.stringify(cleanPayload),
+                            machineId ? String(machineId) : null,
+                            occurredAt,
+                            nowIso
+                        ]
+                    );
+                    eventRecorded = true;
+                }
+            }
+
+            if (phoneUsage && typeof phoneUsage === 'object') {
+                const phoneE164 = String(phoneUsage.phoneE164 ?? phoneUsage.phone_e164 ?? phoneUsage.phone ?? '').trim();
+                if (phoneE164) {
+                    const puClientEventId = pickNonEmptyString(phoneUsage.clientEventId ?? phoneUsage.client_event_id, null);
+                    const puKind = String(phoneUsage.kind || 'recovery-phone').trim();
+                    const puDeviceId = pickNonEmptyString(phoneUsage.deviceId ?? phoneUsage.device_id, null);
+                    const puCarrier = pickNonEmptyString(phoneUsage.carrier, null);
+                    const puOk = phoneUsage.ok === undefined ? true : Boolean(phoneUsage.ok);
+                    const puDetail = stripSecretKeys(phoneUsage.detail ?? phoneUsage.detail_json ?? {});
+                    const puOccurred = pickNonEmptyString(phoneUsage.occurredAt ?? phoneUsage.occurred_at, null) || nowIso;
+                    if (puClientEventId) {
+                        await client.query(
+                            `INSERT INTO vault.phone_usage_events (
+                                client_event_id, phone_e164, account_id, kind, device_id,
+                                carrier, ok, detail_json, occurred_at, ingested_at
+                            ) VALUES ($1, $2, $3::uuid, $4, $5, $6, $7, $8::jsonb, $9::timestamptz, $10::timestamptz)
+                            ON CONFLICT (client_event_id) DO NOTHING`,
+                            [
+                                puClientEventId,
+                                phoneE164,
+                                account.id,
+                                puKind,
+                                puDeviceId,
+                                puCarrier,
+                                puOk,
+                                JSON.stringify(puDetail),
+                                puOccurred,
+                                nowIso
+                            ]
+                        );
+                    } else {
+                        await client.query(
+                            `INSERT INTO vault.phone_usage_events (
+                                phone_e164, account_id, kind, device_id, carrier,
+                                ok, detail_json, occurred_at, ingested_at
+                            ) VALUES ($1, $2::uuid, $3, $4, $5, $6, $7::jsonb, $8::timestamptz, $9::timestamptz)`,
+                            [
+                                phoneE164,
+                                account.id,
+                                puKind,
+                                puDeviceId,
+                                puCarrier,
+                                puOk,
+                                JSON.stringify(puDetail),
+                                puOccurred,
+                                nowIso
+                            ]
+                        );
+                    }
+                }
+            }
+
+            if (!evObj && sawCredInput && allCredsMatchedExisting && credentialsWritten === 0) {
+                idempotentReplay = true;
+            }
+
+            return {
+                accountId: account.id,
+                email: normEmail,
+                idempotentReplay,
+                credentialsWritten,
+                eventRecorded
+            };
+        });
+    }
+
+    async function revealSecret({
+        accountIdOrEmail,
+        field,
+        actor = 'system',
+        actorType = 'admin',
+        tokenId = null,
+        machineId = null,
+        ip = null
+    } = {}) {
+        const wantField = String(field || '').trim();
+        if (!VAULT_REVEAL_FIELDS.includes(wantField)) {
+            throw makeError(`Unsupported reveal field: ${wantField}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const account = await resolveAccountRow(db, accountIdOrEmail);
+        if (!account) {
+            throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+        }
+
+        const auditBase = {
+            action: 'cred.reveal',
+            actor,
+            actorType,
+            tokenId,
+            machineId,
+            accountId: account.id,
+            ip
+        };
+
+        try {
+            if (wantField === 'password') {
+                const { rows } = await db.query(
+                    `SELECT id, ciphertext, iv, auth_tag, wrapped_dek, kek_version
+                     FROM vault.account_credentials
+                     WHERE account_id = $1::uuid AND cred_type = 'password' AND is_current = TRUE`,
+                    [account.id]
+                );
+                const row = rows[0];
+                if (!row) {
+                    throw makeError('Password not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                }
+                const plain = openField(kekRing, row, {
+                    table: 'account_credentials',
+                    entityId: account.id,
+                    recordId: row.id
+                }).toString('utf8');
+                await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
+                return { email: normalizeEmail(account.email), field: wantField, value: plain };
+            }
+
+            if (wantField === 'otpauth_uri' || wantField === 'totp_secret' || wantField === 'totp_code') {
+                const credTypes = wantField === 'otpauth_uri'
+                    ? ['otpauth_uri']
+                    : ['totp_secret', 'otpauth_uri'];
+                const { rows } = await db.query(
+                    `SELECT id, cred_type, ciphertext, iv, auth_tag, wrapped_dek, kek_version
+                     FROM vault.account_credentials
+                     WHERE account_id = $1::uuid AND cred_type = ANY($2::text[]) AND is_current = TRUE
+                     ORDER BY CASE WHEN cred_type = 'totp_secret' THEN 0 ELSE 1 END
+                     LIMIT 1`,
+                    [account.id, credTypes]
+                );
+                const row = rows[0];
+                if (!row) {
+                    throw makeError('TOTP credential not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                }
+                const rawPlain = openField(kekRing, row, {
+                    table: 'account_credentials',
+                    entityId: account.id,
+                    recordId: row.id
+                }).toString('utf8');
+
+                if (wantField === 'otpauth_uri') {
+                    await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
+                    return { email: normalizeEmail(account.email), field: wantField, value: rawPlain };
+                }
+
+                const secret = extractTotpSecret(rawPlain);
+                if (!secret) {
+                    throw makeError('Empty TOTP secret', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                }
+                if (wantField === 'totp_secret') {
+                    await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
+                    return { email: normalizeEmail(account.email), field: wantField, value: secret };
+                }
+
+                const totp = generateTotpCode(secret, { nowMs: nowFn().getTime() });
+                await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
+                return {
+                    email: normalizeEmail(account.email),
+                    field: wantField,
+                    value: totp.code,
+                    remainingSec: totp.remainingSec,
+                    periodSec: totp.periodSec
+                };
+            }
+
+            // refresh_token or access_token
+            const { rows } = await db.query(
+                `SELECT id, payload_enc, iv, auth_tag, wrapped_dek, kek_version
+                 FROM vault.account_oauth_tokens
+                 WHERE account_id = $1::uuid AND provider = 'antigravity' AND is_current = TRUE`,
+                [account.id]
+            );
+            const tokRow = rows[0];
+            if (!tokRow) {
+                throw makeError('OAuth token not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            const jsonText = openField(kekRing, {
+                ciphertext: tokRow.payload_enc,
+                iv: tokRow.iv,
+                auth_tag: tokRow.auth_tag,
+                wrapped_dek: tokRow.wrapped_dek,
+                kek_version: tokRow.kek_version
+            }, {
+                table: 'account_oauth_tokens',
+                entityId: account.id,
+                recordId: tokRow.id
+            }).toString('utf8');
+            const parsed = JSON.parse(jsonText);
+            const value = String(parsed?.[wantField] || '');
+            if (!value) {
+                throw makeError(`${wantField} not present for account`, 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
+            return { email: normalizeEmail(account.email), field: wantField, value };
+        } catch (err) {
+            try {
+                await writeAudit(db, {
+                    ...auditBase,
+                    ok: false,
+                    detail: { field: wantField, code: err?.code || 'error' }
+                });
+            } catch (auditErr) {
+                logger?.warn?.('Audit write failed during revealSecret', auditErr?.message);
+            }
+            throw err;
+        }
+    }
+
+    async function acquireLease({
+        accountIdOrEmail,
+        deviceId = null,
+        machineId,
+        hostname = null,
+        pid = null,
+        actor = 'system',
+        ttlSec = DEFAULT_LEASE_TTL_SEC,
+        leaseToken = null,
+        ip = null
+    } = {}) {
+        const cleanMachineId = String(machineId || '').trim();
+        if (!cleanMachineId) {
+            throw makeError('machineId is required to acquire lease', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const ttl = Number(ttlSec);
+        if (!Number.isFinite(ttl) || ttl < MIN_LEASE_TTL_SEC || ttl > MAX_LEASE_TTL_SEC) {
+            throw makeError(
+                `ttlSec must be between ${MIN_LEASE_TTL_SEC} and ${MAX_LEASE_TTL_SEC}`,
+                400,
+                VAULT_ERROR_CODES.INVALID_INPUT
+            );
+        }
+
+        const now = nowFn();
+        const nowMs = now.getTime();
+        const expiresAt = new Date(nowMs + ttl * 1000);
+
+        return withTx(async (client) => {
+            const account = await resolveAccountRow(client, accountIdOrEmail, { forUpdate: true });
+            if (!account) {
+                throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+
+            const { rows: leaseRows } = await client.query(
+                'SELECT * FROM vault.account_leases WHERE account_id = $1::uuid FOR UPDATE',
+                [account.id]
+            );
+            const existing = leaseRows[0] || null;
+
+            if (existing && existing.status === 'active') {
+                const existingExpiresMs = new Date(existing.expires_at).getTime();
+                if (existingExpiresMs > nowMs) {
+                    if (
+                        leaseToken &&
+                        existing.lease_token_hash === sha256Hex(leaseToken) &&
+                        existing.holder_machine_id === cleanMachineId
+                    ) {
+                        await client.query(
+                            `UPDATE vault.account_leases
+                             SET last_heartbeat_at = $2::timestamptz,
+                                 expires_at = $3::timestamptz,
+                                 holder_pid = COALESCE($4, holder_pid)
+                             WHERE account_id = $1::uuid`,
+                            [
+                                account.id,
+                                now.toISOString(),
+                                expiresAt.toISOString(),
+                                Number.isInteger(Number(pid)) ? Number(pid) : null
+                            ]
+                        );
+                        return {
+                            leaseToken,
+                            fencingToken: Number(existing.fencing_token),
+                            accountId: account.id,
+                            deviceId: existing.device_id,
+                            expiresAt: expiresAt.toISOString(),
+                            previousLeaseExpiredUncleanly: Boolean(existing.unclean_exit_flag)
+                        };
+                    }
+
+                    throw makeError('账号正被其他机器占用', 409, VAULT_ERROR_CODES.LEASE_CONFLICT, {
+                        holder: {
+                            machineId: existing.holder_machine_id,
+                            hostname: existing.holder_hostname || null,
+                            pid: existing.holder_pid ?? null,
+                            actor: existing.holder_actor,
+                            acquiredAt: toIso(existing.acquired_at),
+                            lastHeartbeatAt: toIso(existing.last_heartbeat_at),
+                            expiresAt: toIso(existing.expires_at),
+                            fencingToken: Number(existing.fencing_token)
+                        }
+                    });
+                }
+            }
+
+            const previousLeaseExpiredUncleanly = Boolean(
+                existing &&
+                existing.status === 'active' &&
+                new Date(existing.expires_at).getTime() <= nowMs
+            );
+
+            const newLeaseToken = crypto.randomBytes(24).toString('base64url');
+            const newTokenHash = sha256Hex(newLeaseToken);
+            const nextFencing = existing ? Number(existing.fencing_token) + 1 : 1;
+            const resolvedDeviceId = pickNonEmptyString(
+                deviceId,
+                existing?.device_id || account.primary_device_id || account.acct_id
+            );
+            const cleanPid = (pid !== null && pid !== undefined && Number.isInteger(Number(pid)))
+                ? Number(pid)
+                : null;
+
+            await client.query(
+                `INSERT INTO vault.account_leases (
+                    account_id, device_id, lease_token_hash, fencing_token,
+                    holder_machine_id, holder_hostname, holder_pid, holder_actor,
+                    status, acquired_at, last_heartbeat_at, expires_at, released_at, unclean_exit_flag
+                ) VALUES (
+                    $1::uuid, $2, $3, $4,
+                    $5, $6, $7, $8,
+                    'active', $9::timestamptz, $9::timestamptz, $10::timestamptz, NULL, $11
+                )
+                ON CONFLICT (account_id) DO UPDATE SET
+                    device_id = EXCLUDED.device_id,
+                    lease_token_hash = EXCLUDED.lease_token_hash,
+                    fencing_token = EXCLUDED.fencing_token,
+                    holder_machine_id = EXCLUDED.holder_machine_id,
+                    holder_hostname = EXCLUDED.holder_hostname,
+                    holder_pid = EXCLUDED.holder_pid,
+                    holder_actor = EXCLUDED.holder_actor,
+                    status = 'active',
+                    acquired_at = EXCLUDED.acquired_at,
+                    last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+                    expires_at = EXCLUDED.expires_at,
+                    released_at = NULL,
+                    unclean_exit_flag = EXCLUDED.unclean_exit_flag`,
+                [
+                    account.id,
+                    resolvedDeviceId,
+                    newTokenHash,
+                    nextFencing,
+                    cleanMachineId,
+                    hostname ? String(hostname) : null,
+                    cleanPid,
+                    String(actor || 'system'),
+                    now.toISOString(),
+                    expiresAt.toISOString(),
+                    previousLeaseExpiredUncleanly
+                ]
+            );
+
+            await writeAudit(client, {
+                action: 'lease.acquire',
+                actor,
+                actorType: 'machine',
+                machineId: cleanMachineId,
+                accountId: account.id,
+                deviceId: resolvedDeviceId,
+                ip,
+                ok: true,
+                detail: { fencingToken: nextFencing, ttlSec: ttl, previousLeaseExpiredUncleanly }
+            });
+
+            return {
+                leaseToken: newLeaseToken,
+                fencingToken: nextFencing,
+                accountId: account.id,
+                deviceId: resolvedDeviceId,
+                expiresAt: expiresAt.toISOString(),
+                previousLeaseExpiredUncleanly
+            };
+        });
+    }
+
+    async function heartbeatLease({
+        accountIdOrEmail,
+        leaseToken,
+        fencingToken,
+        pid = null,
+        machineId = null,
+        ttlSec = DEFAULT_LEASE_TTL_SEC
+    } = {}) {
+        const ttl = Number(ttlSec);
+        if (!Number.isFinite(ttl) || ttl < MIN_LEASE_TTL_SEC || ttl > MAX_LEASE_TTL_SEC) {
+            throw makeError('Invalid ttlSec', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        if (!leaseToken) {
+            throw makeError('leaseToken is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const now = nowFn();
+        const nowMs = now.getTime();
+        const nextExpiresAt = new Date(nowMs + ttl * 1000);
+
+        return withTx(async (client) => {
+            const account = await resolveAccountRow(client, accountIdOrEmail);
+            if (!account) {
+                throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            const { rows } = await client.query(
+                'SELECT * FROM vault.account_leases WHERE account_id = $1::uuid FOR UPDATE',
+                [account.id]
+            );
+            const row = rows[0];
+            if (
+                !row ||
+                row.status !== 'active' ||
+                new Date(row.expires_at).getTime() <= nowMs ||
+                row.lease_token_hash !== sha256Hex(leaseToken) ||
+                Number(row.fencing_token) !== Number(fencingToken) ||
+                (machineId && row.holder_machine_id !== String(machineId).trim())
+            ) {
+                throw makeError('租约已失效或已被其他管理员接管', 409, VAULT_ERROR_CODES.LEASE_REVOKED);
+            }
+
+            const cleanPid = (pid !== null && pid !== undefined && Number.isInteger(Number(pid)))
+                ? Number(pid)
+                : null;
+            await client.query(
+                `UPDATE vault.account_leases
+                 SET last_heartbeat_at = $2::timestamptz,
+                     expires_at = $3::timestamptz,
+                     holder_pid = COALESCE($4, holder_pid)
+                 WHERE account_id = $1::uuid`,
+                [account.id, now.toISOString(), nextExpiresAt.toISOString(), cleanPid]
+            );
+
+            return {
+                ok: true,
+                expiresAt: nextExpiresAt.toISOString(),
+                fencingToken: Number(row.fencing_token)
+            };
+        });
+    }
+
+    async function releaseLease({
+        accountIdOrEmail,
+        leaseToken,
+        fencingToken,
+        machineId = null,
+        actor = 'system',
+        ip = null
+    } = {}) {
+        if (!leaseToken) {
+            throw makeError('leaseToken is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const now = nowFn();
+        const nowMs = now.getTime();
+
+        return withTx(async (client) => {
+            const account = await resolveAccountRow(client, accountIdOrEmail);
+            if (!account) {
+                throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            const { rows } = await client.query(
+                'SELECT * FROM vault.account_leases WHERE account_id = $1::uuid FOR UPDATE',
+                [account.id]
+            );
+            const row = rows[0];
+            if (
+                !row ||
+                row.status !== 'active' ||
+                row.lease_token_hash !== sha256Hex(leaseToken) ||
+                Number(row.fencing_token) !== Number(fencingToken) ||
+                (machineId && row.holder_machine_id !== String(machineId).trim())
+            ) {
+                throw makeError('租约已失效或已被接管', 409, VAULT_ERROR_CODES.LEASE_REVOKED);
+            }
+
+            await client.query(
+                `UPDATE vault.account_leases
+                 SET status = 'released',
+                     lease_token_hash = NULL,
+                     released_at = $2::timestamptz,
+                     unclean_exit_flag = FALSE
+                 WHERE account_id = $1::uuid`,
+                [account.id, now.toISOString()]
+            );
+
+            await writeAudit(client, {
+                action: 'lease.release',
+                actor,
+                actorType: machineId ? 'machine' : 'system',
+                machineId: machineId || row.holder_machine_id,
+                accountId: account.id,
+                deviceId: row.device_id,
+                ip,
+                ok: true,
+                detail: {
+                    fencingToken: Number(row.fencing_token),
+                    wasExpired: new Date(row.expires_at).getTime() <= nowMs
+                }
+            });
+
+            return { ok: true };
+        });
+    }
+
+    async function forceReleaseLease({
+        accountIdOrEmail,
+        reason,
+        actor = 'admin',
+        ip = null
+    } = {}) {
+        const cleanReason = String(reason || '').trim();
+        if (!cleanReason) {
+            throw makeError('强制释放租约必须提供原因 reason', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const now = nowFn();
+
+        return withTx(async (client) => {
+            const account = await resolveAccountRow(client, accountIdOrEmail);
+            if (!account) {
+                throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            const { rows } = await client.query(
+                'SELECT * FROM vault.account_leases WHERE account_id = $1::uuid FOR UPDATE',
+                [account.id]
+            );
+            const existing = rows[0];
+            const nextFencing = existing ? Number(existing.fencing_token) + 1 : 1;
+            const targetDeviceId = existing?.device_id || account.primary_device_id || account.acct_id;
+
+            await client.query(
+                `INSERT INTO vault.account_leases (
+                    account_id, device_id, lease_token_hash, fencing_token,
+                    holder_machine_id, holder_hostname, holder_pid, holder_actor,
+                    status, acquired_at, last_heartbeat_at, expires_at, released_at, unclean_exit_flag
+                ) VALUES (
+                    $1::uuid, $2, NULL, $3,
+                    'admin-force-release', NULL, NULL, $4,
+                    'force_released', $5::timestamptz, $5::timestamptz, $5::timestamptz, $5::timestamptz, FALSE
+                )
+                ON CONFLICT (account_id) DO UPDATE SET
+                    status = 'force_released',
+                    fencing_token = $3,
+                    lease_token_hash = NULL,
+                    released_at = $5::timestamptz,
+                    unclean_exit_flag = FALSE`,
+                [account.id, targetDeviceId, nextFencing, String(actor || 'admin'), now.toISOString()]
+            );
+
+            await writeAudit(client, {
+                action: 'lease.force_release',
+                actor,
+                actorType: 'admin',
+                machineId: existing?.holder_machine_id || null,
+                accountId: account.id,
+                deviceId: targetDeviceId,
+                ip,
+                ok: true,
+                detail: {
+                    reason: cleanReason,
+                    fencingToken: nextFencing,
+                    previousStatus: existing?.status || null,
+                    previousHolderMachineId: existing?.holder_machine_id || null
+                }
+            });
+
+            return {
+                ok: true,
+                fencingToken: nextFencing
+            };
+        });
+    }
+
+    async function pushDeviceBundle({
+        accountIdOrEmail = null,
+        deviceId,
+        profileSpec = null,
+        storageState = null,
+        goodStorageState = null,
+        storageMode = 'snapshot',
+        leaseToken = null,
+        fencingToken = null,
+        baseRevision = null,
+        forceOverwrite = false,
+        requireLease = false,
+        machineId = 'unknown',
+        actor = 'system',
+        ip = null
+    } = {}) {
+        const cleanDeviceId = String(deviceId || '').trim();
+        if (!DEVICE_ID_RE.test(cleanDeviceId)) {
+            throw makeError('Invalid deviceId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const cleanMode = String(storageMode || 'snapshot').trim();
+        if (!VAULT_STORAGE_MODES.includes(cleanMode)) {
+            throw makeError(`Invalid storageMode: ${cleanMode}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const now = nowFn();
+        const nowMs = now.getTime();
+        const nowIso = now.toISOString();
+
+        const parsedStorage = parseStorageStateInput(storageState);
+        const parsedGoodStorage = parseStorageStateInput(goodStorageState);
+
+        return withTx(async (client) => {
+            let account = null;
+            if (accountIdOrEmail) {
+                account = await resolveAccountRow(client, accountIdOrEmail, { forUpdate: true });
+                if (!account) {
+                    throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                }
+            }
+
+            const { rows: devRows } = await client.query(
+                'SELECT * FROM vault.devices WHERE device_id = $1 FOR UPDATE',
+                [cleanDeviceId]
+            );
+            const existingDevice = devRows[0] || null;
+
+            const effectiveAccountId = account?.id || existingDevice?.account_id || null;
+
+            // Lease + fencing enforcement
+            const hasLeaseCredentials = (
+                (leaseToken !== null && leaseToken !== undefined && String(leaseToken) !== '') ||
+                (fencingToken !== null && fencingToken !== undefined)
+            );
+            if (effectiveAccountId) {
+                const { rows: leaseRows } = await client.query(
+                    'SELECT * FROM vault.account_leases WHERE account_id = $1::uuid FOR UPDATE',
+                    [effectiveAccountId]
+                );
+                const lease = leaseRows[0] || null;
+                const activeLease = Boolean(
+                    lease &&
+                    lease.status === 'active' &&
+                    new Date(lease.expires_at).getTime() > nowMs
+                );
+
+                if (hasLeaseCredentials) {
+                    if (
+                        !activeLease ||
+                        !leaseToken ||
+                        lease.lease_token_hash !== sha256Hex(leaseToken) ||
+                        Number(lease.fencing_token) !== Number(fencingToken)
+                    ) {
+                        throw makeError('租约或 fencing_token 已失效，拒绝覆盖上传', 409, VAULT_ERROR_CODES.LEASE_REVOKED);
+                    }
+                } else if (activeLease) {
+                    throw makeError('账号当前持有活跃租约，上传必须携带匹配的 leaseToken 与 fencingToken', 409, VAULT_ERROR_CODES.LEASE_CONFLICT, {
+                        holder: {
+                            machineId: lease.holder_machine_id,
+                            hostname: lease.holder_hostname || null,
+                            pid: lease.holder_pid ?? null,
+                            actor: lease.holder_actor,
+                            expiresAt: toIso(lease.expires_at),
+                            fencingToken: Number(lease.fencing_token)
+                        }
+                    });
+                } else if (requireLease) {
+                    throw makeError('上传快照需要有效租约', 409, VAULT_ERROR_CODES.LEASE_REQUIRED);
+                }
+            } else if (requireLease) {
+                throw makeError('上传快照需要关联账号并持有有效租约', 409, VAULT_ERROR_CODES.LEASE_REQUIRED);
+            }
+
+            const { rows: revRows } = await client.query(
+                'SELECT COALESCE(MAX(revision), 0) AS max_rev FROM vault.device_snapshots WHERE device_id = $1',
+                [cleanDeviceId]
+            );
+            const currentMaxRev = Number(revRows[0]?.max_rev || 0);
+
+            if (baseRevision !== null && baseRevision !== undefined && !forceOverwrite) {
+                if (Number(baseRevision) !== currentMaxRev) {
+                    throw makeError(
+                        `Device revision conflict: expected ${baseRevision}, current ${currentMaxRev}`,
+                        409,
+                        VAULT_ERROR_CODES.VERSION_CONFLICT
+                    );
+                }
+            }
+
+            if (!existingDevice && (!profileSpec || typeof profileSpec !== 'object')) {
+                throw makeError('profileSpec is required when creating a new device', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+
+            let specSha256 = existingDevice?.spec_sha256 || null;
+            if (profileSpec && typeof profileSpec === 'object') {
+                const cleanSpec = stripMachinePathsFromProfileSpec(profileSpec);
+                const specJson = JSON.stringify(cleanSpec);
+                specSha256 = sha256Hex(specJson);
+                const sealedSpec = sealField(kekRing, specJson, {
+                    table: 'devices',
+                    entityId: cleanDeviceId,
+                    recordId: cleanDeviceId
+                });
+                const deviceModel = cleanSpec.deviceModel || cleanSpec.hardwareProfile?.model || null;
+                const osName = cleanSpec.os || null;
+                const resolvedLocale = cleanSpec.resolvedLocale
+                    || (Array.isArray(cleanSpec.locale) ? cleanSpec.locale[0] : cleanSpec.locale)
+                    || null;
+                const resolvedTimezone = cleanSpec.resolvedTimezoneId || cleanSpec.timezoneId || null;
+                const exitSnOrigin = parseSignupSnFromProxyUsername(cleanSpec.proxy?.username) || null;
+                const camoufoxVersion = cleanSpec.camoufoxVersion || null;
+
+                if (existingDevice) {
+                    await client.query(
+                        `UPDATE vault.devices
+                         SET account_id = COALESCE(account_id, $2::uuid),
+                             storage_mode = $3,
+                             device_model = COALESCE($4, device_model),
+                             os = COALESCE($5, os),
+                             resolved_locale = COALESCE($6, resolved_locale),
+                             resolved_timezone = COALESCE($7, resolved_timezone),
+                             exit_sn_origin = COALESCE($8, exit_sn_origin),
+                             camoufox_version = COALESCE($9, camoufox_version),
+                             profile_spec_enc = $10,
+                             iv = $11,
+                             auth_tag = $12,
+                             wrapped_dek = $13,
+                             kek_version = $14,
+                             spec_sha256 = $15,
+                             spec_version = spec_version + 1,
+                             updated_at = $16::timestamptz
+                         WHERE device_id = $1`,
+                        [
+                            cleanDeviceId,
+                            effectiveAccountId,
+                            cleanMode,
+                            deviceModel,
+                            osName,
+                            resolvedLocale ? String(resolvedLocale) : null,
+                            resolvedTimezone ? String(resolvedTimezone) : null,
+                            exitSnOrigin,
+                            camoufoxVersion ? String(camoufoxVersion) : null,
+                            sealedSpec.ciphertext,
+                            sealedSpec.iv,
+                            sealedSpec.authTag,
+                            sealedSpec.wrappedDek,
+                            sealedSpec.kekVersion,
+                            specSha256,
+                            nowIso
+                        ]
+                    );
+                } else {
+                    await client.query(
+                        `INSERT INTO vault.devices (
+                            device_id, account_id, storage_mode, device_model, os,
+                            resolved_locale, resolved_timezone, exit_sn_origin, camoufox_version,
+                            profile_spec_enc, iv, auth_tag, wrapped_dek, kek_version,
+                            spec_sha256, spec_version, created_at, updated_at
+                        ) VALUES (
+                            $1, $2::uuid, $3, $4, $5,
+                            $6, $7, $8, $9,
+                            $10, $11, $12, $13, $14,
+                            $15, 1, $16::timestamptz, $16::timestamptz
+                        )`,
+                        [
+                            cleanDeviceId,
+                            effectiveAccountId,
+                            cleanMode,
+                            deviceModel,
+                            osName,
+                            resolvedLocale ? String(resolvedLocale) : null,
+                            resolvedTimezone ? String(resolvedTimezone) : null,
+                            exitSnOrigin,
+                            camoufoxVersion ? String(camoufoxVersion) : null,
+                            sealedSpec.ciphertext,
+                            sealedSpec.iv,
+                            sealedSpec.authTag,
+                            sealedSpec.wrappedDek,
+                            sealedSpec.kekVersion,
+                            specSha256,
+                            nowIso
+                        ]
+                    );
+                }
+            }
+
+            if (effectiveAccountId) {
+                await client.query(
+                    `UPDATE vault.accounts
+                     SET primary_device_id = COALESCE(primary_device_id, $2),
+                         updated_at = $3::timestamptz
+                     WHERE id = $1::uuid`,
+                    [effectiveAccountId, cleanDeviceId, nowIso]
+                );
+            }
+
+            let existingGoodCount = 0;
+            if (existingDevice?.good_snapshot_id) {
+                const { rows: gsRows } = await client.query(
+                    'SELECT id, login_cookie_count FROM vault.device_snapshots WHERE id = $1::uuid',
+                    [existingDevice.good_snapshot_id]
+                );
+                existingGoodCount = Number(gsRows[0]?.login_cookie_count || 0);
+            }
+
+            let nextRevision = currentMaxRev;
+            let latestSnapshotId = existingDevice?.latest_snapshot_id || null;
+            let goodSnapshotId = existingDevice?.good_snapshot_id || null;
+            let snapshotSha256 = null;
+            let loginCookieCount = 0;
+            let goodCookieCount = existingGoodCount;
+            let goodPromoted = false;
+            let warning = null;
+
+            async function persistSnapshot(stateObj, kind, stateLoginCookies) {
+                const rawJson = JSON.stringify(stateObj);
+                const rawBuf = Buffer.from(rawJson, 'utf8');
+                const totalCookies = extractCookiesArray(stateObj).length;
+                const snapId = crypto.randomUUID();
+                const sealed = sealBlobBuffer(kekRing, rawBuf, {
+                    table: 'device_snapshots',
+                    entityId: cleanDeviceId,
+                    recordId: snapId
+                });
+                const blobSha = sha256Hex(sealed.cipherBuf);
+                const { blobKey } = blobStore.putBlob(blobSha, sealed.cipherBuf);
+                nextRevision += 1;
+
+                await client.query(
+                    `INSERT INTO vault.device_snapshots (
+                        id, device_id, revision, snapshot_kind, blob_key,
+                        content_sha256, raw_bytes, cipher_bytes,
+                        wrapped_dek, iv, auth_tag, kek_version,
+                        total_cookie_count, login_cookie_count,
+                        uploaded_by_machine_id, lease_fencing_token, created_at
+                    ) VALUES (
+                        $1::uuid, $2, $3, $4, $5,
+                        $6, $7, $8,
+                        $9, $10, $11, $12,
+                        $13, $14,
+                        $15, $16, $17::timestamptz
+                    )`,
+                    [
+                        snapId,
+                        cleanDeviceId,
+                        nextRevision,
+                        kind,
+                        blobKey,
+                        sealed.contentSha256,
+                        sealed.rawBytes,
+                        sealed.cipherBytes,
+                        sealed.wrappedDek,
+                        sealed.iv,
+                        sealed.authTag,
+                        sealed.kekVersion,
+                        totalCookies,
+                        stateLoginCookies,
+                        String(machineId || 'unknown'),
+                        fencingToken !== null && fencingToken !== undefined ? Number(fencingToken) : null,
+                        nowIso
+                    ]
+                );
+                return { snapId, contentSha256: sealed.contentSha256 };
+            }
+
+            if (parsedStorage) {
+                loginCookieCount = countGoogleLoginCookies(parsedStorage);
+                const saved = await persistSnapshot(parsedStorage, 'storage_state', loginCookieCount);
+                latestSnapshotId = saved.snapId;
+                snapshotSha256 = saved.contentSha256;
+
+                if (!parsedGoodStorage) {
+                    if (
+                        loginCookieCount >= GOOD_STATE_MIN_LOGIN_COOKIES &&
+                        (!goodSnapshotId || loginCookieCount >= existingGoodCount)
+                    ) {
+                        goodSnapshotId = saved.snapId;
+                        goodCookieCount = loginCookieCount;
+                        goodPromoted = true;
+                    } else if (goodSnapshotId && loginCookieCount < existingGoodCount) {
+                        warning = 'preserved_previous_good_snapshot';
+                    }
+                }
+            }
+
+            if (parsedGoodStorage) {
+                const candidateGoodCount = countGoogleLoginCookies(parsedGoodStorage);
+                if (
+                    candidateGoodCount >= GOOD_STATE_MIN_LOGIN_COOKIES &&
+                    (!goodSnapshotId || candidateGoodCount >= existingGoodCount)
+                ) {
+                    const candidateSha = sha256Hex(JSON.stringify(parsedGoodStorage));
+                    if (latestSnapshotId && snapshotSha256 === candidateSha) {
+                        goodSnapshotId = latestSnapshotId;
+                    } else {
+                        const savedGood = await persistSnapshot(parsedGoodStorage, 'good_storage_state', candidateGoodCount);
+                        goodSnapshotId = savedGood.snapId;
+                        if (!latestSnapshotId) {
+                            latestSnapshotId = savedGood.snapId;
+                            snapshotSha256 = savedGood.contentSha256;
+                            loginCookieCount = candidateGoodCount;
+                        }
+                    }
+                    goodCookieCount = candidateGoodCount;
+                    goodPromoted = true;
+                } else if (goodSnapshotId) {
+                    warning = 'preserved_previous_good_snapshot';
+                }
+            }
+
+            await client.query(
+                `UPDATE vault.devices
+                 SET latest_snapshot_id = $2::uuid,
+                     good_snapshot_id = $3::uuid,
+                     updated_at = $4::timestamptz
+                 WHERE device_id = $1`,
+                [cleanDeviceId, latestSnapshotId, goodSnapshotId, nowIso]
+            );
+
+            await writeAudit(client, {
+                action: 'device.push',
+                actor,
+                actorType: 'machine',
+                machineId,
+                accountId: effectiveAccountId,
+                deviceId: cleanDeviceId,
+                ip,
+                ok: true,
+                detail: {
+                    revision: nextRevision,
+                    loginCookieCount,
+                    goodCookieCount,
+                    goodPromoted,
+                    warning
+                }
+            });
+
+            return {
+                ok: true,
+                deviceId: cleanDeviceId,
+                revision: nextRevision,
+                specSha256,
+                snapshotSha256,
+                loginCookieCount,
+                goodCookieCount,
+                goodPromoted,
+                warning
+            };
+        });
+    }
+
+    async function pullDeviceBundle({
+        accountIdOrEmail = null,
+        deviceId = null,
+        ifNoneMatch = null,
+        machineId = 'unknown',
+        actor = 'system',
+        ip = null
+    } = {}) {
+        let device = null;
+        if (deviceId) {
+            const cleanDev = String(deviceId).trim();
+            const { rows } = await db.query('SELECT * FROM vault.devices WHERE device_id = $1', [cleanDev]);
+            device = rows[0] || null;
+        } else if (accountIdOrEmail) {
+            const account = await resolveAccountRow(db, accountIdOrEmail);
+            if (!account) {
+                throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            if (account.primary_device_id) {
+                const { rows } = await db.query(
+                    'SELECT * FROM vault.devices WHERE device_id = $1',
+                    [account.primary_device_id]
+                );
+                device = rows[0] || null;
+            }
+            if (!device) {
+                const { rows } = await db.query(
+                    'SELECT * FROM vault.devices WHERE account_id = $1::uuid ORDER BY updated_at DESC LIMIT 1',
+                    [account.id]
+                );
+                device = rows[0] || null;
+            }
+        }
+
+        if (!device) {
+            throw makeError('Device not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+        }
+
+        let latestSnap = null;
+        let goodSnap = null;
+        if (device.latest_snapshot_id) {
+            const { rows } = await db.query(
+                'SELECT * FROM vault.device_snapshots WHERE id = $1::uuid',
+                [device.latest_snapshot_id]
+            );
+            latestSnap = rows[0] || null;
+        }
+        if (device.good_snapshot_id) {
+            if (latestSnap && device.good_snapshot_id === latestSnap.id) {
+                goodSnap = latestSnap;
+            } else {
+                const { rows } = await db.query(
+                    'SELECT * FROM vault.device_snapshots WHERE id = $1::uuid',
+                    [device.good_snapshot_id]
+                );
+                goodSnap = rows[0] || null;
+            }
+        }
+
+        const revision = Math.max(
+            Number(latestSnap?.revision || 0),
+            Number(goodSnap?.revision || 0)
+        );
+        const snapshotSha256 = latestSnap?.content_sha256 || goodSnap?.content_sha256 || null;
+        const goodSha = goodSnap?.content_sha256 || '';
+        const etag = `"${device.device_id}:${revision}:${device.spec_sha256}:${snapshotSha256 || ''}:${goodSha}"`;
+
+        if (ifNoneMatch) {
+            const normHeader = String(ifNoneMatch).trim().replace(/^W\//, '').replace(/^"|"$/g, '');
+            const normEtag = etag.replace(/^"|"$/g, '');
+            if (ifNoneMatch === etag || normHeader === normEtag) {
+                return { notModified: true, etag };
+            }
+        }
+
+        const specBuf = openField(kekRing, {
+            ciphertext: device.profile_spec_enc,
+            iv: device.iv,
+            auth_tag: device.auth_tag,
+            wrapped_dek: device.wrapped_dek,
+            kek_version: device.kek_version
+        }, {
+            table: 'devices',
+            entityId: device.device_id,
+            recordId: device.device_id
+        });
+        const profileSpec = JSON.parse(specBuf.toString('utf8'));
+
+        function decryptSnapshot(snap) {
+            if (!snap) return null;
+            const cipherBuf = blobStore.getBlob(snap.blob_key);
+            const rawBuf = openBlobBuffer(kekRing, {
+                cipherBuf,
+                iv: snap.iv,
+                auth_tag: snap.auth_tag,
+                wrapped_dek: snap.wrapped_dek,
+                kek_version: snap.kek_version,
+                content_sha256: snap.content_sha256
+            }, {
+                table: 'device_snapshots',
+                entityId: device.device_id,
+                recordId: snap.id
+            });
+            return JSON.parse(rawBuf.toString('utf8'));
+        }
+
+        const storageState = decryptSnapshot(latestSnap);
+        const goodStorageState = (goodSnap && latestSnap && goodSnap.id === latestSnap.id)
+            ? storageState
+            : decryptSnapshot(goodSnap);
+
+        const loginCookieCount = latestSnap ? Number(latestSnap.login_cookie_count) : 0;
+        const goodCookieCount = goodSnap ? Number(goodSnap.login_cookie_count) : 0;
+
+        await writeAudit(db, {
+            action: 'device.pull',
+            actor,
+            actorType: 'machine',
+            machineId,
+            accountId: device.account_id,
+            deviceId: device.device_id,
+            ip,
+            ok: true,
+            detail: { revision, loginCookieCount, goodCookieCount }
+        });
+
+        return {
+            notModified: false,
+            etag,
+            deviceId: device.device_id,
+            revision,
+            specSha256: device.spec_sha256,
+            snapshotSha256,
+            storageMode: device.storage_mode,
+            profileSpec,
+            storageState,
+            goodStorageState,
+            loginCookieCount,
+            goodCookieCount
+        };
+    }
+
+    async function reconcileDigest() {
+        const { rows } = await db.query(`
+            SELECT
+                a.id AS account_id,
+                lower(a.email) AS email,
+                a.primary_device_id,
+                a.last_checked_at,
+                pw.fingerprint_sha256 AS password_fp,
+                COALESCE(totp.fingerprint_sha256, otp.fingerprint_sha256) AS totp_fp,
+                ot.fingerprint_sha256 AS rt_fp,
+                (
+                    SELECT COALESCE(MAX(ds.revision), 0)
+                    FROM vault.device_snapshots ds
+                    WHERE ds.device_id = a.primary_device_id
+                ) AS latest_revision
+            FROM vault.accounts a
+            LEFT JOIN vault.account_credentials pw
+                ON pw.account_id = a.id AND pw.cred_type = 'password' AND pw.is_current
+            LEFT JOIN vault.account_credentials totp
+                ON totp.account_id = a.id AND totp.cred_type = 'totp_secret' AND totp.is_current
+            LEFT JOIN vault.account_credentials otp
+                ON otp.account_id = a.id AND otp.cred_type = 'otpauth_uri' AND otp.is_current
+            LEFT JOIN vault.account_oauth_tokens ot
+                ON ot.account_id = a.id AND ot.provider = 'antigravity' AND ot.is_current
+            ORDER BY lower(a.email) ASC
+        `);
+
+        const items = {};
+        for (const row of rows) {
+            items[row.email] = {
+                accountId: row.account_id,
+                passwordFp: row.password_fp || null,
+                totpFp: row.totp_fp || null,
+                rtFp: row.rt_fp || null,
+                primaryDeviceId: row.primary_device_id || null,
+                latestRevision: Number(row.latest_revision || 0),
+                lastCheckedAt: toIso(row.last_checked_at)
+            };
+        }
+        return { items };
+    }
+
+    async function rotateKek({ targetKekVersion = null, actor = 'system', ip = null } = {}) {
+        const targetVer = Number(targetKekVersion ?? kekRing.activeVersion);
+        if (!Number.isInteger(targetVer) || !kekRing.keys?.[targetVer]) {
+            throw makeError(`Target KEK version ${targetVer} not found in key ring`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        return withTx(async (client) => {
+            let rewrappedCount = 0;
+
+            const { rows: acctRows } = await client.query(
+                `SELECT id, recovery_phone_wrapped_dek, recovery_phone_kek_version
+                 FROM vault.accounts
+                 WHERE recovery_phone_wrapped_dek IS NOT NULL AND recovery_phone_kek_version <> $1
+                 FOR UPDATE`,
+                [targetVer]
+            );
+            for (const row of acctRows) {
+                const next = rewrapDek(kekRing, row.recovery_phone_wrapped_dek, row.recovery_phone_kek_version, targetVer, {
+                    table: 'accounts',
+                    entityId: row.id,
+                    recordId: row.id
+                });
+                await client.query(
+                    `UPDATE vault.accounts
+                     SET recovery_phone_wrapped_dek = $2, recovery_phone_kek_version = $3
+                     WHERE id = $1::uuid`,
+                    [row.id, next.wrappedDek, next.kekVersion]
+                );
+                rewrappedCount += 1;
+            }
+
+            const { rows: credRows } = await client.query(
+                `SELECT id, account_id, wrapped_dek, kek_version
+                 FROM vault.account_credentials
+                 WHERE kek_version <> $1
+                 FOR UPDATE`,
+                [targetVer]
+            );
+            for (const row of credRows) {
+                const next = rewrapDek(kekRing, row.wrapped_dek, row.kek_version, targetVer, {
+                    table: 'account_credentials',
+                    entityId: row.account_id,
+                    recordId: row.id
+                });
+                await client.query(
+                    `UPDATE vault.account_credentials
+                     SET wrapped_dek = $2, kek_version = $3
+                     WHERE id = $1::uuid`,
+                    [row.id, next.wrappedDek, next.kekVersion]
+                );
+                rewrappedCount += 1;
+            }
+
+            const { rows: tokRows } = await client.query(
+                `SELECT id, account_id, wrapped_dek, kek_version
+                 FROM vault.account_oauth_tokens
+                 WHERE kek_version <> $1
+                 FOR UPDATE`,
+                [targetVer]
+            );
+            for (const row of tokRows) {
+                const next = rewrapDek(kekRing, row.wrapped_dek, row.kek_version, targetVer, {
+                    table: 'account_oauth_tokens',
+                    entityId: row.account_id,
+                    recordId: row.id
+                });
+                await client.query(
+                    `UPDATE vault.account_oauth_tokens
+                     SET wrapped_dek = $2, kek_version = $3
+                     WHERE id = $1::uuid`,
+                    [row.id, next.wrappedDek, next.kekVersion]
+                );
+                rewrappedCount += 1;
+            }
+
+            const { rows: devRows } = await client.query(
+                `SELECT device_id, wrapped_dek, kek_version
+                 FROM vault.devices
+                 WHERE kek_version <> $1
+                 FOR UPDATE`,
+                [targetVer]
+            );
+            for (const row of devRows) {
+                const next = rewrapDek(kekRing, row.wrapped_dek, row.kek_version, targetVer, {
+                    table: 'devices',
+                    entityId: row.device_id,
+                    recordId: row.device_id
+                });
+                await client.query(
+                    `UPDATE vault.devices
+                     SET wrapped_dek = $2, kek_version = $3
+                     WHERE device_id = $1`,
+                    [row.device_id, next.wrappedDek, next.kekVersion]
+                );
+                rewrappedCount += 1;
+            }
+
+            // Rewrap snapshot DEKs in DB ONLY; never re-encrypt blobs on disk
+            const { rows: snapRows } = await client.query(
+                `SELECT id, device_id, wrapped_dek, kek_version
+                 FROM vault.device_snapshots
+                 WHERE kek_version <> $1
+                 FOR UPDATE`,
+                [targetVer]
+            );
+            for (const row of snapRows) {
+                const next = rewrapDek(kekRing, row.wrapped_dek, row.kek_version, targetVer, {
+                    table: 'device_snapshots',
+                    entityId: row.device_id,
+                    recordId: row.id
+                });
+                await client.query(
+                    `UPDATE vault.device_snapshots
+                     SET wrapped_dek = $2, kek_version = $3
+                     WHERE id = $1::uuid`,
+                    [row.id, next.wrappedDek, next.kekVersion]
+                );
+                rewrappedCount += 1;
+            }
+
+            await writeAudit(client, {
+                action: 'vault.rotate_kek',
+                actor,
+                actorType: 'admin',
+                ip,
+                ok: true,
+                detail: { targetKekVersion: targetVer, rewrappedCount }
+            });
+
+            return {
+                rewrappedCount,
+                targetKekVersion: targetVer
+            };
+        });
+    }
+
+    async function listAuditLogs({ limit = 100, action = null, accountId = null } = {}) {
+        const safeLimit = Math.max(1, Math.min(1000, Number(limit) || 100));
+        const conditions = [];
+        const params = [];
+
+        if (action) {
+            params.push(String(action).trim());
+            conditions.push(`action = $${params.length}`);
+        }
+        if (accountId) {
+            const rawAcct = String(accountId).trim();
+            if (UUID_RE.test(rawAcct)) {
+                params.push(rawAcct);
+                conditions.push(`account_id = $${params.length}::uuid`);
+            } else {
+                const resolved = await resolveAccountRow(db, rawAcct);
+                if (!resolved) return [];
+                params.push(resolved.id);
+                conditions.push(`account_id = $${params.length}::uuid`);
+            }
+        }
+
+        params.push(safeLimit);
+        const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        const { rows } = await db.query(
+            `SELECT id, action, actor, actor_type, token_id, machine_id,
+                    account_id, device_id, ip, ok, detail_json, created_at
+             FROM vault.audit_logs
+             ${whereSql}
+             ORDER BY id DESC
+             LIMIT $${params.length}`,
+            params
+        );
+
+        return rows.map((row) => ({
+            id: Number(row.id),
+            action: row.action,
+            actor: row.actor,
+            actorType: row.actor_type,
+            tokenId: row.token_id || null,
+            machineId: row.machine_id || null,
+            accountId: row.account_id || null,
+            deviceId: row.device_id || null,
+            ip: row.ip || null,
+            ok: Boolean(row.ok),
+            detail: row.detail_json || {},
+            createdAt: toIso(row.created_at)
+        }));
+    }
+
+    return {
+        runMigrations,
+        createMachineToken,
+        verifyMachineToken,
+        listMachineTokens,
+        revokeMachineToken,
+        listAccounts,
+        getAccount,
+        ingestAccount,
+        revealSecret,
+        acquireLease,
+        heartbeatLease,
+        releaseLease,
+        forceReleaseLease,
+        pushDeviceBundle,
+        pullDeviceBundle,
+        reconcileDigest,
+        rotateKek,
+        listAuditLogs
+    };
+}
