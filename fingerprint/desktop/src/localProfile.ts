@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import type { Profile } from "./api";
+import type { LocalProfileCommit, Profile } from "./api";
 
 export function managed(p: Profile) {
   return p.origin === "local" && !!(p.local_profile_managed || p.local_purge_allowed || p.local_purge_pending);
@@ -46,6 +46,18 @@ export function trashRefreshFailure(notice: string | null, zh: boolean) {
 
 export function validDisplayName(value: string) {
   return !!value.trim() && Array.from(value.trim()).length <= 80 && !/[\u0000-\u001f\u007f-\u009f]/u.test(value);
+}
+
+export function localCommitNotice(action: "edit" | "trash" | "restore" | "purge", result: LocalProfileCommit, zh: boolean) {
+  if (result?.ok !== true) throw new Error("Unconfirmed local profile result");
+  const text = {
+    edit: zh ? "名称和分组已保存到本机。" : "Name and project saved locally.",
+    trash: zh ? "环境已移入回收站。" : "Moved to Trash.",
+    restore: zh ? "本机环境已还原。" : "Local profile restored.",
+    purge: zh ? "已永久删除该本机环境。" : "Local profile permanently deleted.",
+  }[action];
+  if (!result.cleanup_pending) return text;
+  return text + (zh ? "更改已提交，但清理尚未完成。请勿重复操作，刷新后核对状态。" : " Changes committed, but cleanup is pending. Do not repeat the operation. Refresh to check status.");
 }
 
 export function localProfileFailure(error: unknown, zh: boolean) {

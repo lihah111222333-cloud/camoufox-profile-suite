@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { useState } from "react";
 import { api, type Profile, type Project } from "../api";
-import { canManage, localProfileFailure, singleLocalMutation, validDisplayName } from "../localProfile";
+import { canManage, localCommitNotice, localProfileFailure, singleLocalMutation, validDisplayName } from "../localProfile";
 import { useI18n } from "../i18n";
 
 type Display = Pick<Profile, "id" | "name" | "project_id">;
 
 export function LocalProfileDisplay({ initial, current, projects, starting, onClose, onSaved }: {
   initial: Display; current?: Profile; projects: Project[]; starting: boolean;
-  onClose: () => void; onSaved: () => void;
+  onClose: () => void; onSaved: (notice: string, name: string, projectId: string | null) => void;
 }) {
   const { resolved, t } = useI18n();
   const zh = resolved === "zh";
@@ -32,8 +32,8 @@ export function LocalProfileDisplay({ initial, current, projects, starting, onCl
         await submit(async () => {
           setSaving(true); setError("");
           try {
-            await api.updateLocalProfileDisplay(initial.id, name.trim(), project || null);
-            onSaved();
+            const result = await api.updateLocalProfileDisplay(initial.id, name.trim(), project || null);
+            onSaved(localCommitNotice("edit", result, zh), name.trim(), project || null);
           } catch (err) { setError(localProfileFailure(err, zh)); setSaving(false); }
         });
       }}>

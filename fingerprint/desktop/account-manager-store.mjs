@@ -1,0 +1,1014 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Camoufox Studio Admin Edition — Read-only Account Manager Store
+//
+// Aggregates farm/state files (credentials vault, event ledger, Antigravity tokens,
+// phone usage, tunnel-lost) with ~/.local/state/gmail-account-creator/profiles/
+// by normalized email. Strictly read-only, zero secrets in list responses,
+// and credentials are ONLY read through farm/core/credentials.mjs.
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+
+export const LOGIN_COOKIE_PREFIXES = Object.freeze([
+    'SID',
+    'HSID',
+    'SSID',
+    'APISID',
+    'SAPISID',
+    '__Secure-1PSID',
+    '__Secure-3PSID',
+    '__Secure-1PSIDTS',
+    'LSID'
+]);
+
+export const STRIPPED_LEDGER_SECRET_KEYS = Object.freeze([
+    'password',
+    'totpSecret',
+    'otpauthUri',
+    'token',
+    'refresh_token',
+    'access_token',
+    'id_token'
+]);
+
+export const DEFAULT_REVEAL_TTL_MS = 18_000;
+export const DEFAULT_CACHE_TTL_MS = 5_000;
+
+export function normalizeEmail(raw) {
+    return String(raw || '').trim().toLowerCase();
+}
+
+/** Deterministic account profile id matching farm/core/account-profile.mjs:profileIdForAccount */
+export function profileIdForAccount(email) {
+    const h = crypto.createHash('sha1').update(String(email || '')).digest('hex').slice(0, 12);
+    return `acct-${h}`;
+}
+
+/** Strip any historical plaintext secret fields from an accounts-qr.jsonl row immediately upon read. */
+export function stripLedgerSecrets(row) {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return {};
+    const clean = { ...row };
+    for (const key of STRIPPED_LEDGER_SECRET_KEYS) {
+        if (Object.prototype.hasOwnProperty.call(clean, key)) {
+            delete clean[key];
+        }
+    }
+    return clean;
+}
+
+export function countLoginCookies(statePath) {
+    try {
+        if (!fs.existsSync(statePath)) return 0;
+        const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+        const cookies = Array.isArray(parsed?.cookies) ? parsed.cookies : [];
+        return cookies.filter((c) =>
+            LOGIN_COOKIE_PREFIXES.some((prefix) => String(c?.name || '').startsWith(prefix))
+        ).length;
+    } catch {
+        return 0;
+    }
+}
+
+export function isProcessAlive(pid) {
+    const num = Number(pid);
+    if (!Number.isInteger(num) || num <= 0) return false;
+    try {
+        process.kill(num, 0);
+        return true;
+    } catch (err) {
+        return err?.code === 'EPERM';
+    }
+}
+
+/**
+ * Inspect .camoufox-leases~/<profileId> for live/stale/unconfirmed lease state.
+ * Matches farm/core/account-profile.mjs:clearStaleLease marker convention (`<pid>-*`).
+ */
+export function inspectProfileLease(profileId, profilesDir) {
+    if (!profileId || !profilesDir) {
+        return { status: 'idle', pid: null, markers: [] };
+    }
+    const leaseDir = path.join(profilesDir, '.camoufox-leases~', String(profileId));
+    if (!fs.existsSync(leaseDir)) {
+        return { status: 'idle', pid: null, markers: [] };
+    }
+    let entries = [];
+    try {
+        entries = fs.readdirSync(leaseDir);
+    } catch {
+        return { status: 'idle', pid: null, markers: [] };
+    }
+    const markers = entries.filter((f) => /^\d+-/.test(f));
+    let deadPid = null;
+    for (const marker of markers) {
+        const pid = Number(marker.split('-')[0]);
+        if (!Number.isInteger(pid) || pid <= 0) continue;
+        if (isProcessAlive(pid)) {
+            return { status: 'active', pid, markers };
+        }
+        if (deadPid === null) deadPid = pid;
+    }
+    if (entries.some((f) => f.includes('native-exit-unconfirmed'))) {
+        return { status: 'unconfirmed', pid: deadPid, markers };
+    }
+    return { status: 'stale', pid: deadPid, markers };
+}
+
+function expandHomePath(rawPath) {
+    const s = String(rawPath || '').trim();
+    if (!s) return '';
+    if (s === '~') return os.homedir();
+    if (s.startsWith('~/') || s.startsWith('~\\')) {
+        return path.join(os.homedir(), s.slice(2));
+    }
+    return s;
+}
+
+function isExistingDir(dirPath) {
+    try {
+        return Boolean(dirPath) && fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory();
+    } catch {
+        return false;
+    }
+}
+
+function resolveStateAndFarmRootFromCandidate(rawCandidate) {
+    const expanded = expandHomePath(rawCandidate);
+    if (!expanded) return { farmRoot: null, farmStateDir: null };
+    const abs = path.resolve(expanded);
+    if (
+        path.basename(abs) === 'state' ||
+        fs.existsSync(path.join(abs, 'accounts-2fa.jsonl')) ||
+        fs.existsSync(path.join(abs, 'accounts-qr.jsonl'))
+    ) {
+        return { farmRoot: path.dirname(abs), farmStateDir: abs };
+    }
+    const nestedFarmState = path.join(abs, 'farm', 'state');
+    if (isExistingDir(nestedFarmState)) {
+        return { farmRoot: path.join(abs, 'farm'), farmStateDir: nestedFarmState };
+    }
+    const directState = path.join(abs, 'state');
+    return { farmRoot: abs, farmStateDir: directState };
+}
+
+/**
+ * Resolve farm paths in strict priority order:
+ * 1) CAMOUFOX_FARM_STATE_DIR
+ * 2) CAMOUFOX_FARM_ROOT/state
+ * 3) uiPrefs.farmRootPath
+ * 4) Dev fallback (<repo>/farm/state relative to fingerprint/desktop)
+ */
+export function resolveFarmPaths({
+    env = process.env,
+    uiPrefs = {},
+    moduleDir = HERE,
+    disableDevFallback = false
+} = {}) {
+    let source = null;
+    let farmRoot = null;
+    let farmStateDir = null;
+
+    const envStateDir = expandHomePath(env?.CAMOUFOX_FARM_STATE_DIR);
+    const envFarmRoot = expandHomePath(env?.CAMOUFOX_FARM_ROOT);
+    const prefFarmRoot = expandHomePath(uiPrefs?.farmRootPath);
+
+    if (envStateDir) {
+        farmStateDir = path.resolve(envStateDir);
+        farmRoot = path.basename(farmStateDir) === 'state' ? path.dirname(farmStateDir) : farmStateDir;
+        source = 'env:CAMOUFOX_FARM_STATE_DIR';
+    } else if (envFarmRoot) {
+        const resolved = resolveStateAndFarmRootFromCandidate(envFarmRoot);
+        farmRoot = resolved.farmRoot;
+        farmStateDir = resolved.farmStateDir;
+        source = 'env:CAMOUFOX_FARM_ROOT';
+    } else if (prefFarmRoot) {
+        const resolved = resolveStateAndFarmRootFromCandidate(prefFarmRoot);
+        farmRoot = resolved.farmRoot;
+        farmStateDir = resolved.farmStateDir;
+        source = 'uiPrefs.farmRootPath';
+    } else if (!disableDevFallback) {
+        const devFarmRoot = path.resolve(moduleDir, '../../farm');
+        const devStateDir = path.join(devFarmRoot, 'state');
+        if (isExistingDir(devStateDir)) {
+            farmRoot = devFarmRoot;
+            farmStateDir = devStateDir;
+            source = 'dev-fallback';
+        }
+    }
+
+    const configured = isExistingDir(farmStateDir);
+
+    let repoRoot = null;
+    if (farmRoot) {
+        const parentOfFarm = path.resolve(farmRoot, '..');
+        if (fs.existsSync(path.join(parentOfFarm, 'ops', 'scripts', 'open-account.mjs'))) {
+            repoRoot = parentOfFarm;
+        }
+    }
+    if (!repoRoot) {
+        const devRepoRoot = path.resolve(moduleDir, '../..');
+        if (fs.existsSync(path.join(devRepoRoot, 'ops', 'scripts', 'open-account.mjs'))) {
+            repoRoot = devRepoRoot;
+        }
+    }
+
+    let credentialsModulePath = null;
+    const credCandidates = [
+        farmRoot ? path.join(farmRoot, 'core', 'credentials.mjs') : null,
+        repoRoot ? path.join(repoRoot, 'farm', 'core', 'credentials.mjs') : null,
+        path.resolve(moduleDir, '../../farm/core/credentials.mjs')
+    ].filter(Boolean);
+    for (const candidate of credCandidates) {
+        if (fs.existsSync(candidate)) {
+            credentialsModulePath = candidate;
+            break;
+        }
+    }
+
+    const openAccountScriptPath = repoRoot
+        ? path.join(repoRoot, 'ops', 'scripts', 'open-account.mjs')
+        : null;
+
+    return {
+        configured,
+        source,
+        farmRoot: configured ? farmRoot : (farmRoot || null),
+        farmStateDir: configured ? farmStateDir : (farmStateDir || null),
+        repoRoot,
+        credentialsModulePath,
+        openAccountScriptPath: openAccountScriptPath && fs.existsSync(openAccountScriptPath)
+            ? openAccountScriptPath
+            : null,
+        guide: configured
+            ? null
+            : '请配置仓库或 farm 路径（环境变量 CAMOUFOX_FARM_STATE_DIR / CAMOUFOX_FARM_ROOT，或在下方填写本地路径保存至 uiPrefs.farmRootPath，例如 /path/to/camoufox-profile-suite/farm）。'
+    };
+}
+
+function readJsonlRaw(filePath) {
+    if (!filePath || !fs.existsSync(filePath)) return [];
+    const out = [];
+    let content = '';
+    try {
+        content = fs.readFileSync(filePath, 'utf8');
+    } catch {
+        return out;
+    }
+    for (const line of content.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+            out.push(JSON.parse(line));
+        } catch {
+            // skip malformed lines
+        }
+    }
+    return out;
+}
+
+function readJsonObject(filePath) {
+    if (!filePath || !fs.existsSync(filePath)) return {};
+    try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+        return {};
+    }
+}
+
+function base32DecodeFallback(input) {
+    const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+    const clean = String(input || '').toUpperCase().replace(/[^A-Z2-7]/g, '');
+    let bits = '';
+    for (const ch of clean) {
+        const idx = alphabet.indexOf(ch);
+        if (idx >= 0) bits += idx.toString(2).padStart(5, '0');
+    }
+    const bytes = [];
+    for (let i = 0; i + 8 <= bits.length; i += 8) {
+        bytes.push(Number.parseInt(bits.slice(i, i + 8), 2));
+    }
+    return Buffer.from(bytes);
+}
+
+function extractTotpSecret(secretOrUri) {
+    let secret = String(secretOrUri || '').trim();
+    if (secret.startsWith('otpauth://')) {
+        try {
+            secret = new URL(secret).searchParams.get('secret') || '';
+        } catch {
+            secret = '';
+        }
+    }
+    return secret.trim();
+}
+
+function generateTotpFallback(secretOrUri, stepOffset = 0) {
+    const secret = extractTotpSecret(secretOrUri);
+    const key = base32DecodeFallback(secret);
+    if (!key.length) {
+        throw Object.assign(new Error('Invalid TOTP secret'), { status: 400, code: 'INVALID_TOTP_SECRET' });
+    }
+    const epoch = Math.floor(Date.now() / 1000);
+    const step = Math.floor(epoch / 30) + stepOffset;
+    const buf = Buffer.alloc(8);
+    buf.writeBigUInt64BE(BigInt(step));
+    const hmac = crypto.createHmac('sha1', key).update(buf).digest();
+    const offset = hmac[hmac.length - 1] & 0x0f;
+    const binary = ((hmac[offset] & 0x7f) << 24) |
+        ((hmac[offset + 1] & 0xff) << 16) |
+        ((hmac[offset + 2] & 0xff) << 8) |
+        (hmac[offset + 3] & 0xff);
+    return String(binary % 1_000_000).padStart(6, '0');
+}
+
+/**
+ * Single-pass scan of profilesDir that mirrors farm/core/account-profile.mjs:listNativeProfiles
+ * while also indexing direct acct-* directories without profile.json and storage-state stats.
+ */
+export function scanProfilesDirectory(profilesDir) {
+    const byAcctId = new Map(); // acctId -> listNativeProfiles-compatible array
+    const byDirName = new Map(); // dirName -> entry metadata
+
+    if (!profilesDir || !isExistingDir(profilesDir)) {
+        return { byAcctId, byDirName };
+    }
+
+    let names = [];
+    try {
+        names = fs.readdirSync(profilesDir);
+    } catch {
+        return { byAcctId, byDirName };
+    }
+
+    for (const name of names) {
+        if (!name || name.startsWith('.')) continue;
+        const fullDir = path.join(profilesDir, name);
+        let isDir = false;
+        try {
+            isDir = fs.statSync(fullDir).isDirectory();
+        } catch {
+            continue;
+        }
+        if (!isDir) continue;
+
+        const metaPath = path.join(fullDir, 'profile.json');
+        const hasProfileJson = fs.existsSync(metaPath);
+        let meta = null;
+        if (hasProfileJson) {
+            try {
+                meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+            } catch {
+                meta = null;
+            }
+        }
+
+        const statePath = path.join(fullDir, 'storage-state.json');
+        const goodPath = path.join(fullDir, 'storage-state.good.json');
+        const hasStorageState = fs.existsSync(statePath);
+        const hasGoodState = fs.existsSync(goodPath);
+
+        let stateBytes = 0;
+        let loginCookieCount = 0;
+        if (hasStorageState) {
+            try {
+                stateBytes = fs.statSync(statePath).size;
+            } catch {
+                stateBytes = 0;
+            }
+            loginCookieCount = countLoginCookies(statePath);
+        }
+        const goodCookieCount = hasGoodState ? countLoginCookies(goodPath) : 0;
+
+        const entry = {
+            id: name,
+            created: String(meta?.createdAt || ''),
+            stateBytes,
+            deviceModel: meta?.deviceModel || null,
+            hasProfileJson: Boolean(hasProfileJson && meta),
+            hasStorageState,
+            hasGoodState,
+            loginCookieCount,
+            goodCookieCount,
+            title: String(meta?.title || ''),
+            proxyUsername: String(meta?.proxy?.username || '')
+        };
+        byDirName.set(name, entry);
+
+        // Exact listNativeProfiles matching rule (requires readable profile.json)
+        if (meta) {
+            const keys = new Set();
+            if (name.startsWith('acct-')) keys.add(name);
+            if (entry.title && entry.title.startsWith('acct-')) keys.add(entry.title);
+            for (const key of keys) {
+                if (!byAcctId.has(key)) byAcctId.set(key, []);
+                byAcctId.get(key).push(entry);
+            }
+        }
+    }
+
+    for (const list of byAcctId.values()) {
+        list.sort((a, b) => (a.created < b.created ? -1 : a.created > b.created ? 1 : 0));
+    }
+
+    return { byAcctId, byDirName };
+}
+
+/**
+ * Select the primary native profile for an account using the exact same priority
+ * as farm/core/account-profile.mjs:openAccountBrowser (lines 791-796):
+ *   1. listNativeProfiles(acctId) sorted by createdAt asc, earliest with stateBytes > 100
+ *   2. else earliest in listNativeProfiles(acctId)
+ *   3. else direct acct-* directory on disk (even without profile.json)
+ *   4. else ledger.nativeProfile or token.native_profile if directory exists on disk
+ */
+export function selectPrimaryDevice({
+    acctId,
+    scan,
+    ledgerNativeProfile = null,
+    tokenNativeProfile = null,
+    profilesDir = null
+}) {
+    const existing = scan.byAcctId.get(acctId) || [];
+    const withState = existing.filter((x) => x.stateBytes > 100);
+    const openBrowserPick = withState[0] || existing[0] || null;
+
+    let selected = openBrowserPick;
+    let selectionSource = openBrowserPick ? 'listNativeProfiles' : 'none';
+
+    if (!selected && scan.byDirName.has(acctId)) {
+        selected = scan.byDirName.get(acctId);
+        selectionSource = 'direct_acct_dir';
+    }
+    if (!selected && ledgerNativeProfile && scan.byDirName.has(ledgerNativeProfile)) {
+        selected = scan.byDirName.get(ledgerNativeProfile);
+        selectionSource = 'ledger_native';
+    }
+    if (!selected && tokenNativeProfile && scan.byDirName.has(tokenNativeProfile)) {
+        selected = scan.byDirName.get(tokenNativeProfile);
+        selectionSource = 'token_native';
+    }
+
+    const leaseTargetId = selected ? selected.id : null;
+    const lease = leaseTargetId
+        ? inspectProfileLease(leaseTargetId, profilesDir)
+        : inspectProfileLease(acctId, profilesDir);
+
+    return {
+        primaryNativeProfileId: selected ? selected.id : null,
+        matchedCount: existing.length > 0 ? existing.length : (selected ? 1 : 0),
+        selectionSource,
+        hasProfileJson: Boolean(selected?.hasProfileJson),
+        hasStorageState: Boolean(selected?.hasStorageState),
+        hasGoodState: Boolean(selected?.hasGoodState),
+        loginCookieCount: selected ? selected.loginCookieCount : 0,
+        goodCookieCount: selected ? selected.goodCookieCount : 0,
+        deviceModel: selected?.deviceModel || null,
+        leaseStatus: lease.status,
+        leasePid: lease.pid,
+        activeJobId: null
+    };
+}
+
+function pickNonEmptyString(next, prev = null) {
+    if (next === null || next === undefined) return prev;
+    const s = String(next).trim();
+    return s ? s : prev;
+}
+
+function pickTimestamp(row) {
+    return (
+        pickNonEmptyString(row.ts) ||
+        pickNonEmptyString(row.checkedAt) ||
+        pickNonEmptyString(row.at) ||
+        pickNonEmptyString(row.updatedAt) ||
+        pickNonEmptyString(row.createdAt) ||
+        null
+    );
+}
+
+function latestIso(a, b) {
+    if (!a) return b || null;
+    if (!b) return a;
+    const ta = Date.parse(a);
+    const tb = Date.parse(b);
+    if (Number.isFinite(ta) && Number.isFinite(tb)) {
+        return tb >= ta ? b : a;
+    }
+    return b > a ? b : a;
+}
+
+function parseSignupSnFromProxyUsername(username) {
+    const m = /scanner\+([A-Z0-9]+)/i.exec(String(username || ''));
+    return m ? m[1] : null;
+}
+
+export function createAccountManagerStore({
+    getProfilesDir = () => process.env.CAMOUFOX_PROFILES_DIR
+        || (process.env.GMAIL_CREATOR_STATE_DIR
+            ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles')
+            : path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles')),
+    getUiPrefs = () => ({}),
+    generateTotp = generateTotpFallback,
+    env = process.env,
+    moduleDir = HERE,
+    cacheTtlMs = DEFAULT_CACHE_TTL_MS,
+    disableDevFallback = false
+} = {}) {
+    let cache = null; // { key, expiresAt, snapshot }
+    const credModCache = new Map();
+
+    async function loadCredentialsModule(paths) {
+        if (!paths.credentialsModulePath) {
+            throw Object.assign(
+                new Error('找不到 farm/core/credentials.mjs，无法读取凭据保险柜'),
+                { status: 500, code: 'CREDENTIALS_MODULE_MISSING' }
+            );
+        }
+        const key = paths.credentialsModulePath;
+        if (!credModCache.has(key)) {
+            const mod = await import(pathToFileURL(key).href);
+            credModCache.set(key, mod);
+        }
+        return credModCache.get(key);
+    }
+
+    function getResolvedPaths() {
+        const uiPrefs = typeof getUiPrefs === 'function' ? (getUiPrefs() || {}) : {};
+        return resolveFarmPaths({ env, uiPrefs, moduleDir, disableDevFallback });
+    }
+
+    function invalidateCache() {
+        cache = null;
+    }
+
+    async function buildSnapshot({ forceRefresh = false } = {}) {
+        const paths = getResolvedPaths();
+        const profilesDir = typeof getProfilesDir === 'function' ? getProfilesDir() : String(getProfilesDir || '');
+        const cacheKey = `${paths.farmStateDir || ''}|${profilesDir}`;
+        const nowMs = Date.now();
+
+        if (!forceRefresh && cache && cache.key === cacheKey && nowMs < cache.expiresAt) {
+            return cache.snapshot;
+        }
+
+        const emptySummary = {
+            total: 0,
+            withPassword: 0,
+            with2fa: 0,
+            withRt: 0,
+            readyCount: 0,
+            withDevice: 0,
+            withRisk: 0,
+            tunnelLost: 0,
+            activeLeases: 0
+        };
+
+        if (!paths.configured) {
+            const unconfigured = {
+                configured: false,
+                reason: 'FARM_STATE_DIR_NOT_FOUND',
+                guide: paths.guide,
+                farmRoot: paths.farmRoot,
+                farmStateDir: paths.farmStateDir,
+                repoRoot: paths.repoRoot,
+                profilesDir,
+                generatedAt: new Date(nowMs).toISOString(),
+                summary: emptySummary,
+                items: []
+            };
+            return unconfigured;
+        }
+
+        const credFile = path.join(paths.farmStateDir, 'accounts-2fa.jsonl');
+        const ledgerFile = path.join(paths.farmStateDir, 'accounts-qr.jsonl');
+        const tokensFile = path.join(paths.farmStateDir, 'antigravity-tokens.jsonl');
+        const phoneUsageFile = path.join(paths.farmStateDir, 'phone-usage.jsonl');
+        const tunnelLostFile = path.join(paths.farmStateDir, 'tunnel-lost.json');
+
+        // 1) Credentials vault — strictly via farm/core/credentials.mjs (booleans & metadata ONLY, zero secret retention)
+        const credMod = await loadCredentialsModule(paths);
+        const credRows = credMod.readAll(credFile);
+        const credsByEmail = new Map();
+        for (const raw of credRows) {
+            const email = normalizeEmail(raw?.email);
+            if (!email) continue;
+            let rec = credsByEmail.get(email);
+            if (!rec) {
+                rec = {
+                    hasPassword: false,
+                    has2fa: false,
+                    exit: null,
+                    profileId: null,
+                    createdAt: null,
+                    at: null,
+                    via: null
+                };
+                credsByEmail.set(email, rec);
+            }
+            // Match credentials.mjs iron rule: earlier non-empty credential is NEVER overwritten by later empty row.
+            if (!rec.hasPassword && Boolean(raw?.password)) rec.hasPassword = true;
+            if (!rec.has2fa && Boolean(raw?.totpSecret || raw?.otpauthUri)) rec.has2fa = true;
+            rec.exit = pickNonEmptyString(raw?.exit, rec.exit);
+            rec.profileId = pickNonEmptyString(raw?.profileId, rec.profileId);
+            rec.createdAt = rec.createdAt || pickNonEmptyString(raw?.createdAt);
+            rec.at = latestIso(rec.at, pickTimestamp(raw));
+            rec.via = pickNonEmptyString(raw?.via, rec.via);
+        }
+
+        // 2) Event ledger — strip all historical plaintext secret fields on read
+        const ledgerByEmail = new Map();
+        for (const raw of readJsonlRaw(ledgerFile)) {
+            const row = stripLedgerSecrets(raw);
+            const email = normalizeEmail(row.email);
+            if (!email) continue;
+            let rec = ledgerByEmail.get(email);
+            if (!rec) {
+                rec = {
+                    stage: null,
+                    lastEvent: null,
+                    gmailOk: null,
+                    nativeProfile: null,
+                    exit: null,
+                    exitIp: null,
+                    exitOrg: null,
+                    exitCity: null,
+                    exitCountry: null,
+                    eligibility: null,
+                    validationRequired: false,
+                    projectId: null,
+                    modelsCount: null,
+                    recoveryPhone: null,
+                    recoveryEmail: null,
+                    risk: null,
+                    cooldownUntil: null,
+                    lastCheckedAt: null
+                };
+                ledgerByEmail.set(email, rec);
+            }
+            rec.stage = pickNonEmptyString(row.stage, rec.stage);
+            rec.lastEvent = pickNonEmptyString(row.event || row.stage, rec.lastEvent);
+            if (typeof row.gmailOk === 'boolean') rec.gmailOk = row.gmailOk;
+            rec.nativeProfile = pickNonEmptyString(row.nativeProfile || row.native_profile, rec.nativeProfile);
+            rec.exit = pickNonEmptyString(row.exit, rec.exit);
+            rec.exitIp = pickNonEmptyString(row.exitIp || row.exit_ip, rec.exitIp);
+            rec.exitOrg = pickNonEmptyString(row.exitOrg || row.exit_org, rec.exitOrg);
+            rec.exitCity = pickNonEmptyString(row.exitCity || row.exit_city, rec.exitCity);
+            rec.exitCountry = pickNonEmptyString(row.exitCountry || row.exit_country, rec.exitCountry);
+            rec.eligibility = pickNonEmptyString(row.eligibility, rec.eligibility);
+            if (typeof row.validationRequired === 'boolean') rec.validationRequired = row.validationRequired;
+            if (typeof row.validation_required === 'boolean') rec.validationRequired = row.validation_required;
+            rec.projectId = pickNonEmptyString(row.projectId || row.project_id, rec.projectId);
+            if (typeof row.modelsCount === 'number') rec.modelsCount = row.modelsCount;
+            else if (typeof row.models_count === 'number') rec.modelsCount = row.models_count;
+            rec.recoveryPhone = pickNonEmptyString(row.recoveryPhone || row.recovery_phone, rec.recoveryPhone);
+            rec.recoveryEmail = pickNonEmptyString(row.recoveryEmail || row.recovery_email, rec.recoveryEmail);
+            if (row.event === 'risk-cleared' && !row.risk) {
+                rec.risk = null;
+            } else {
+                rec.risk = pickNonEmptyString(row.risk, rec.risk);
+            }
+            if (Object.prototype.hasOwnProperty.call(row, 'cooldownUntil') && row.cooldownUntil === null) {
+                rec.cooldownUntil = null;
+            } else {
+                rec.cooldownUntil = pickNonEmptyString(row.cooldownUntil || row.cooldown_until, rec.cooldownUntil);
+            }
+            rec.lastCheckedAt = latestIso(rec.lastCheckedAt, pickTimestamp(row));
+        }
+
+        // 3) Antigravity long-lived tokens — metadata ONLY (never copy token values into list)
+        const tokensByEmail = new Map();
+        for (const raw of readJsonlRaw(tokensFile)) {
+            const email = normalizeEmail(raw?.email);
+            if (!email) continue;
+            const prev = tokensByEmail.get(email) || {};
+            tokensByEmail.set(email, {
+                hasRt: Boolean(prev.hasRt || raw?.refresh_token),
+                eligibility: pickNonEmptyString(raw?.eligibility, prev.eligibility || null),
+                projectId: pickNonEmptyString(raw?.project_id || raw?.projectId, prev.projectId || null),
+                validationRequired: typeof raw?.validation_required === 'boolean'
+                    ? raw.validation_required
+                    : Boolean(prev.validationRequired),
+                modelsCount: typeof raw?.models_count === 'number'
+                    ? raw.models_count
+                    : (prev.modelsCount ?? null),
+                nativeProfile: pickNonEmptyString(raw?.native_profile || raw?.nativeProfile, prev.nativeProfile || null),
+                exit: pickNonEmptyString(raw?.exit, prev.exit || null),
+                expiresAt: pickNonEmptyString(raw?.expires_at, prev.expiresAt || null),
+                lastAt: latestIso(prev.lastAt, pickTimestamp(raw))
+            });
+        }
+
+        // 4) Phone usage (keyed by account)
+        const phoneByEmail = new Map();
+        for (const raw of readJsonlRaw(phoneUsageFile)) {
+            const email = normalizeEmail(raw?.account || raw?.email);
+            if (!email) continue;
+            const prev = phoneByEmail.get(email) || { phone: null, count: 0 };
+            prev.count += 1;
+            prev.phone = pickNonEmptyString(raw?.phone || raw?.number || raw?.recoveryPhone, prev.phone);
+            phoneByEmail.set(email, prev);
+        }
+
+        // 5) Tunnel lost map
+        const tunnelLostRaw = readJsonObject(tunnelLostFile);
+        const tunnelLostSet = new Set();
+        for (const key of Object.keys(tunnelLostRaw)) {
+            const email = normalizeEmail(key);
+            if (email) tunnelLostSet.add(email);
+        }
+
+        // 6) Scan profiles directory once
+        const scan = scanProfilesDirectory(profilesDir);
+
+        // Union of all emails across all authoritative sources
+        const allEmails = new Set([
+            ...credsByEmail.keys(),
+            ...ledgerByEmail.keys(),
+            ...tokensByEmail.keys(),
+            ...tunnelLostSet.keys()
+        ]);
+
+        const items = [];
+        for (const email of allEmails) {
+            const cred = credsByEmail.get(email) || null;
+            const ledger = ledgerByEmail.get(email) || null;
+            const tok = tokensByEmail.get(email) || null;
+            const phoneRec = phoneByEmail.get(email) || null;
+            const acctId = profileIdForAccount(email);
+
+            const device = selectPrimaryDevice({
+                acctId,
+                scan,
+                ledgerNativeProfile: ledger?.nativeProfile || null,
+                tokenNativeProfile: tok?.nativeProfile || null,
+                profilesDir
+            });
+
+            // Fallback exit SN from earliest matching profile.json proxy username (same as open-account.mjs:resolveSignupSn)
+            let profileFallbackSn = null;
+            const matchedProfiles = scan.byAcctId.get(acctId) || [];
+            for (const mp of matchedProfiles) {
+                const sn = parseSignupSnFromProxyUsername(mp.proxyUsername);
+                if (sn) {
+                    profileFallbackSn = sn;
+                    break;
+                }
+            }
+
+            const exitSn = ledger?.exit || tok?.exit || cred?.exit || profileFallbackSn || null;
+            const tunnelLost = tunnelLostSet.has(email);
+            const hasPassword = Boolean(cred?.hasPassword);
+            const has2fa = Boolean(cred?.has2fa);
+            const hasRt = Boolean(tok?.hasRt);
+            const eligibility = tok?.eligibility || ledger?.eligibility || null;
+            const validationRequired = Boolean(tok?.validationRequired || ledger?.validationRequired);
+            const projectId = tok?.projectId || ledger?.projectId || null;
+            const modelsCount = tok?.modelsCount ?? ledger?.modelsCount ?? null;
+            const recoveryPhone = ledger?.recoveryPhone || phoneRec?.phone || null;
+            const recoveryEmail = ledger?.recoveryEmail || null;
+            const risk = ledger?.risk || null;
+            const cooldownUntil = ledger?.cooldownUntil || null;
+            const cooldownTs = cooldownUntil ? Date.parse(cooldownUntil) : NaN;
+            const inCooldown = Boolean(Number.isFinite(cooldownTs) && cooldownTs > nowMs);
+            const cooldownRemainingMs = inCooldown ? Math.max(0, cooldownTs - nowMs) : 0;
+
+            const hasDevice = Boolean(device.primaryNativeProfileId);
+            const canLaunch = Boolean(hasDevice || has2fa);
+            const launchDisabledReason = canLaunch
+                ? null
+                : '该账号既无本地浏览器设备也未绑定 2FA，暂不可直接启动';
+
+            const lastCheckedAt = latestIso(
+                latestIso(ledger?.lastCheckedAt || null, tok?.lastAt || null),
+                cred?.at || cred?.createdAt || null
+            );
+
+            items.push({
+                email,
+                acctId,
+                stage: ledger?.stage || null,
+                lastEvent: ledger?.lastEvent || null,
+                gmailOk: ledger ? ledger.gmailOk : null,
+                hasPassword,
+                has2fa,
+                hasRt,
+                eligibility,
+                validationRequired,
+                projectId,
+                modelsCount,
+                recoveryPhone,
+                recoveryEmail,
+                device,
+                exit: {
+                    sn: exitSn,
+                    ip: ledger?.exitIp || null,
+                    org: ledger?.exitOrg || null,
+                    city: ledger?.exitCity || null,
+                    country: ledger?.exitCountry || null,
+                    tunnelLost
+                },
+                risk,
+                cooldownUntil,
+                inCooldown,
+                cooldownRemainingMs,
+                requiresLaunchConfirm: Boolean(inCooldown || risk),
+                canLaunch,
+                launchDisabledReason,
+                lastCheckedAt
+            });
+        }
+
+        // Deterministic sort: running/good-login/2FA/device accounts first, then by lastCheckedAt desc, then email asc
+        items.sort((a, b) => {
+            const score = (x) =>
+                (x.device.leaseStatus === 'active' ? 1000 : 0) +
+                (x.hasRt ? 200 : 0) +
+                (x.device.hasGoodState || x.device.loginCookieCount >= 6 ? 100 : 0) +
+                (x.has2fa ? 50 : 0) +
+                (x.device.primaryNativeProfileId ? 20 : 0);
+            const diff = score(b) - score(a);
+            if (diff !== 0) return diff;
+            const ta = a.lastCheckedAt ? Date.parse(a.lastCheckedAt) : 0;
+            const tb = b.lastCheckedAt ? Date.parse(b.lastCheckedAt) : 0;
+            if (Number.isFinite(ta) && Number.isFinite(tb) && tb !== ta) return tb - ta;
+            return a.email.localeCompare(b.email);
+        });
+
+        const summary = {
+            total: items.length,
+            withPassword: items.filter((x) => x.hasPassword).length,
+            with2fa: items.filter((x) => x.has2fa).length,
+            withRt: items.filter((x) => x.hasRt).length,
+            readyCount: items.filter((x) => x.eligibility === 'ready' || x.gmailOk === true).length,
+            withDevice: items.filter((x) => Boolean(x.device.primaryNativeProfileId)).length,
+            withRisk: items.filter((x) => Boolean(x.risk || x.inCooldown)).length,
+            tunnelLost: items.filter((x) => x.exit.tunnelLost).length,
+            activeLeases: items.filter((x) => x.device.leaseStatus === 'active').length
+        };
+
+        const snapshot = {
+            configured: true,
+            reason: null,
+            guide: null,
+            farmRoot: paths.farmRoot,
+            farmStateDir: paths.farmStateDir,
+            repoRoot: paths.repoRoot,
+            profilesDir,
+            generatedAt: new Date(nowMs).toISOString(),
+            summary,
+            items
+        };
+
+        cache = {
+            key: cacheKey,
+            expiresAt: nowMs + Math.max(0, Number(cacheTtlMs) || 0),
+            snapshot
+        };
+        return snapshot;
+    }
+
+    async function listAccounts({ query = '', filter = 'all', forceRefresh = false, activeJobsByEmail = null } = {}) {
+        const snapshot = await buildSnapshot({ forceRefresh });
+        if (!snapshot.configured) return snapshot;
+
+        // Clone items shallowly to attach live runner job ids without mutating cache
+        let items = snapshot.items.map((item) => {
+            const activeJobId = activeJobsByEmail instanceof Map
+                ? (activeJobsByEmail.get(item.email) || null)
+                : (activeJobsByEmail && activeJobsByEmail[item.email]) || null;
+            if (!activeJobId && !item.device.activeJobId) return item;
+            return {
+                ...item,
+                device: {
+                    ...item.device,
+                    activeJobId
+                }
+            };
+        });
+
+        const q = String(query || '').trim().toLowerCase();
+        if (q) {
+            items = items.filter((x) =>
+                x.email.includes(q) ||
+                x.acctId.includes(q) ||
+                String(x.device.primaryNativeProfileId || '').toLowerCase().includes(q) ||
+                String(x.exit.sn || '').toLowerCase().includes(q) ||
+                String(x.exit.ip || '').toLowerCase().includes(q) ||
+                String(x.exit.org || '').toLowerCase().includes(q) ||
+                String(x.exit.city || '').toLowerCase().includes(q) ||
+                String(x.recoveryPhone || '').toLowerCase().includes(q) ||
+                String(x.stage || '').toLowerCase().includes(q)
+            );
+        }
+
+        const f = String(filter || 'all').trim().toLowerCase();
+        if (f === 'has_2fa') items = items.filter((x) => x.has2fa);
+        else if (f === 'has_rt') items = items.filter((x) => x.hasRt);
+        else if (f === 'has_device') items = items.filter((x) => Boolean(x.device.primaryNativeProfileId));
+        else if (f === 'good_login') items = items.filter((x) => x.device.hasGoodState || x.device.loginCookieCount >= 6);
+        else if (f === 'risk') items = items.filter((x) => Boolean(x.risk || x.inCooldown));
+        else if (f === 'tunnel_lost') items = items.filter((x) => x.exit.tunnelLost);
+        else if (f === 'running') items = items.filter((x) => x.device.leaseStatus === 'active' || Boolean(x.device.activeJobId));
+
+        return {
+            ...snapshot,
+            items
+        };
+    }
+
+    async function revealSecret({ email, field, confirm = false } = {}) {
+        const wantEmail = normalizeEmail(email);
+        if (!wantEmail) {
+            throw Object.assign(new Error('缺少账号邮箱'), { status: 400, code: 'INVALID_EMAIL' });
+        }
+        if (confirm !== true) {
+            throw Object.assign(new Error('揭示敏感字段需要显式确认 confirm=true'), { status: 400, code: 'CONFIRM_REQUIRED' });
+        }
+        const allowedFields = new Set(['password', 'totp_code', 'totp_secret', 'refresh_token']);
+        const wantField = String(field || '').trim();
+        if (!allowedFields.has(wantField)) {
+            throw Object.assign(new Error(`不支持的敏感字段: ${wantField}`), { status: 400, code: 'INVALID_FIELD' });
+        }
+
+        const paths = getResolvedPaths();
+        if (!paths.configured) {
+            throw Object.assign(new Error('尚未配置 farm 数据目录'), { status: 400, code: 'FARM_STATE_DIR_NOT_FOUND' });
+        }
+
+        if (wantField === 'refresh_token') {
+            const tokensFile = path.join(paths.farmStateDir, 'antigravity-tokens.jsonl');
+            let latestRt = '';
+            for (const row of readJsonlRaw(tokensFile)) {
+                if (normalizeEmail(row?.email) !== wantEmail) continue;
+                if (row?.refresh_token) latestRt = String(row.refresh_token);
+            }
+            if (!latestRt) {
+                throw Object.assign(new Error('该账号未找到长期令牌（RT）'), { status: 404, code: 'RT_NOT_FOUND' });
+            }
+            return {
+                email: wantEmail,
+                field: 'refresh_token',
+                value: latestRt,
+                expiresInMs: DEFAULT_REVEAL_TTL_MS
+            };
+        }
+
+        // password / totp_code / totp_secret MUST read ONLY via farm/core/credentials.mjs
+        const credMod = await loadCredentialsModule(paths);
+        const credFile = path.join(paths.farmStateDir, 'accounts-2fa.jsonl');
+        const cred = credMod.loadCredentials(wantEmail, credFile);
+        if (!cred) {
+            throw Object.assign(new Error('凭据保险柜中未找到该账号'), { status: 404, code: 'CRED_NOT_FOUND' });
+        }
+
+        if (wantField === 'password') {
+            if (!cred.password) {
+                throw Object.assign(new Error('该账号未保存密码'), { status: 404, code: 'PASSWORD_NOT_FOUND' });
+            }
+            return {
+                email: wantEmail,
+                field: 'password',
+                value: cred.password,
+                expiresInMs: DEFAULT_REVEAL_TTL_MS
+            };
+        }
+
+        const secretSource = cred.totpSecret || cred.otpauthUri || '';
+        const rawSecret = extractTotpSecret(secretSource);
+        if (!rawSecret) {
+            throw Object.assign(new Error('该账号未绑定 2FA 密钥'), { status: 404, code: 'TOTP_NOT_FOUND' });
+        }
+
+        if (wantField === 'totp_secret') {
+            return {
+                email: wantEmail,
+                field: 'totp_secret',
+                value: rawSecret,
+                expiresInMs: DEFAULT_REVEAL_TTL_MS
+            };
+        }
+
+        // totp_code
+        const secondsRemaining = 30 - (Math.floor(Date.now() / 1000) % 30);
+        const code = generateTotp(secretSource, 0);
+        return {
+            email: wantEmail,
+            field: 'totp_code',
+            value: code,
+            secondsRemaining,
+            expiresInMs: DEFAULT_REVEAL_TTL_MS
+        };
+    }
+
+    return {
+        getResolvedPaths,
+        invalidateCache,
+        listAccounts,
+        revealSecret
+    };
+}

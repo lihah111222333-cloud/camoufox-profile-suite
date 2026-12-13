@@ -688,8 +688,10 @@ function getDefaultProfilesDirectory() {
 import {
     ensurePrivateDirectory,
     readPrivateFile,
+    removeCreatedPrivateFile,
     writePrivateFile
 } from '../src/utils/private-storage.js';
+import { describeProcessOwner, isSameProcessScope, processOwnerStatus, readProcessOwner } from '../src/utils/process-owner.js';
 import {
     listTrafficProfiles,
     queryProfileTraffic
@@ -885,6 +887,59 @@ import {
 } from './browser-branding.mjs';
 import { createLocalCloudSyncManager } from './local-cloud-sync.mjs';
 import { checkIpReputation, evaluateIpAdoption } from './ip-reputation.mjs';
+import { createAccountManagerStore } from './account-manager-store.mjs';
+import { createAccountOpsRunner, redactLogLine } from './account-ops-runner.mjs';
+
+let accountManagerStoreInstance = null;
+let accountOpsRunnerInstance = null;
+
+function getAccountManagerStore() {
+    if (!accountManagerStoreInstance) {
+        accountManagerStoreInstance = createAccountManagerStore({
+            getProfilesDir: () => cachedCanonicalProfilesDir || getDefaultProfilesDirectory(),
+            getUiPrefs: () => {
+                try {
+                    const st = loadState();
+                    return (st?.uiPrefs && typeof st.uiPrefs === 'object' && !Array.isArray(st.uiPrefs)) ? st.uiPrefs : {};
+                } catch {
+                    return {};
+                }
+            },
+            generateTotp
+        });
+    }
+    return accountManagerStoreInstance;
+}
+
+function getAccountOpsRunner() {
+    if (!accountOpsRunnerInstance) {
+        accountOpsRunnerInstance = createAccountOpsRunner({
+            getStateDir: () => cachedCanonicalStateDir || ensureStateDirectory(),
+            getProfilesDir: () => cachedCanonicalProfilesDir || getDefaultProfilesDirectory(),
+            resolveAccountDevice: async (email) => {
+                const snap = await getAccountManagerStore().listAccounts({ forceRefresh: false });
+                const found = snap.items.find((x) => x.email === email);
+                return found?.device || null;
+            },
+            listActiveLeasedAccounts: async () => {
+                const snap = await getAccountManagerStore().listAccounts({ forceRefresh: false });
+                return snap.items
+                    .filter((x) => x.device?.leaseStatus === 'active' && x.device?.primaryNativeProfileId)
+                    .map((x) => ({
+                        email: x.email,
+                        nativeProfileId: x.device.primaryNativeProfileId,
+                        leasePid: x.device.leasePid
+                    }));
+            },
+            onJobFinished: () => {
+                try {
+                    accountManagerStoreInstance?.invalidateCache?.();
+                } catch { /* ignore */ }
+            }
+        });
+    }
+    return accountOpsRunnerInstance;
+}
 
 const execFileAsync = promisify(execFile);
 const activeLocalProcesses = new Map();
@@ -12041,6 +12096,80 @@ function readFileStatSig(file) {
     }
 }
 
+// A receipt contains no state. Its name binds one writer and one exclusive
+// temporary inode; never infer ownership from a .tmp extension or age alone.
+const STATE_WRITE_RECEIPT = /^\.desktop-state\.json\.([1-9]\d{0,9})\.([a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12})\.(-?\d+)\.(-?\d+)\.(\d+)\.owner$/;
+
+function privateStateEntry(stat) {
+    return stat?.isFile() && stat.nlink === 1n && stat.uid === BigInt(process.geteuid())
+        && (stat.mode & 0o7777n) === 0o600n;
+}
+
+function recoverDesktopWrites(directory) {
+    // Never follow a redirected state root. Unknown platforms and process
+    // scopes retain their files rather than risk interrupting another writer.
+    if (!localProfileManagement || fs.realpathSync.native(directory) !== directory) return;
+    const root = ownedLocalDirectory(directory);
+    for (const name of fs.readdirSync(directory)) {
+        const match = STATE_WRITE_RECEIPT.exec(name);
+        if (!match) continue;
+        const [, pidText, nonce, dev, ino, born] = match;
+        const pid = Number(pidText);
+        if (pid === process.pid || pid > 0x7fff_ffff || dev !== String(root.dev)) continue;
+        const receipt = path.join(directory, name);
+        try {
+            const proof = fs.lstatSync(receipt, { bigint: true });
+            if (!privateStateEntry(proof) || proof.dev !== root.dev) continue;
+            const owner = readProcessOwner(receipt);
+            if (!owner?.host || owner.generation === '-' || !isSameProcessScope(owner)
+                || processOwnerStatus(pid, owner) !== 'dead') continue;
+            const temporary = path.join(directory, `.desktop-state.json.${pidText}.${nonce}.tmp`);
+            const stat = fs.lstatSync(temporary, { bigint: true, throwIfNoEntry: false });
+            if (stat && (!privateStateEntry(stat) || String(stat.dev) !== dev || String(stat.ino) !== ino
+                || String(stat.birthtimeNs) !== born || !removeCreatedPrivateFile(temporary, stat))) continue;
+            removeCreatedPrivateFile(receipt, proof);
+        } catch {
+            // Missing, ambiguous or concurrently changed entries are not ours to repair.
+        }
+    }
+}
+
+function writeDesktopState(file, state) {
+    const contents = JSON.stringify(state, null, 2) + '\n';
+    if (!localProfileManagement) {
+        writePrivateFile(file, contents, { requireOwner: true });
+        return false;
+    }
+    const base = path.join(path.dirname(file), `.desktop-state.json.${process.pid}.${crypto.randomUUID()}`);
+    const temporaryPath = `${base}.tmp`;
+    let receipt, proof;
+    let cleanupPending = false;
+    try {
+        writePrivateFile(file, contents, {
+            requireOwner: true, temporaryPath,
+            recordTemporaryFile(stat) {
+                // Register before writing any state bytes. A crash before the
+                // receipt is complete can at most leave an empty temporary file.
+                receipt = `${base}.${stat.dev}.${stat.ino}.${stat.birthtimeNs}.owner`;
+                const fd = fs.openSync(receipt, 'wx', 0o600);
+                try {
+                    proof = fs.fstatSync(fd, { bigint: true });
+                    fs.writeFileSync(fd, describeProcessOwner());
+                } finally { fs.closeSync(fd); }
+            }
+        });
+    } finally {
+        // A receipt cleanup failure after rename cannot undo publication.
+        if (proof) {
+            try {
+                cleanupPending = Boolean(fs.lstatSync(temporaryPath, { throwIfNoEntry: false }))
+                    || !removeCreatedPrivateFile(receipt, proof);
+            } catch { cleanupPending = true; }
+        }
+    }
+    return cleanupPending;
+}
+
 function flushPendingStateSync() {
     if (pendingStateWriteTimer) {
         clearTimeout(pendingStateWriteTimer);
@@ -12049,11 +12178,12 @@ function flushPendingStateSync() {
     if (!pendingStateSnapshot) return;
     const stateToWrite = pendingStateSnapshot;
     const file = stateFilePath();
-    writePrivateFile(file, JSON.stringify(stateToWrite, null, 2) + '\n', { requireOwner: true });
+    const cleanupPending = writeDesktopState(file, stateToWrite);
     // A failed atomic replacement must not let loadState evict unsaved changes.
     pendingStateSnapshot = null;
     cachedStateSingleton = stateToWrite;
     cachedStateFileSig = readFileStatSig(file);
+    return cleanupPending;
 }
 
 process.on('beforeExit', () => { try { flushPendingStateSync(); } catch {} });
@@ -12061,6 +12191,9 @@ process.on('exit', () => { try { flushPendingStateSync(); } catch {} });
 
 function loadState() {
     const file = stateFilePath();
+    if (!cachedStateSingleton) {
+        try { recoverDesktopWrites(path.dirname(file)); } catch { /* best-effort, never block state reads */ }
+    }
     if (cachedStateSingleton) {
         if (pendingStateSnapshot) {
             return cachedStateSingleton;
@@ -15450,7 +15583,8 @@ const ALLOWED_UI_PREF_KEYS = new Set([
     'update_auto',
     'update_dismissed',
     'server_update_dismissed',
-    'workspace_mode'
+    'workspace_mode',
+    'farmRootPath'
 ]);
 
 const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
@@ -15842,13 +15976,46 @@ function checkLocalDeletionTree(dir, device) {
 // Keep the existing state object alive for other in-flight RPCs. Publish the
 // new fields only after the complete replacement file has been written.
 function commitLocalProfile(state, changes, action, id) {
-    flushPendingStateSync();
+    const priorCleanup = flushPendingStateSync();
     const next = { ...state, ...changes, audit: [...state.audit] };
     appendAudit(next, action, id);
     const file = stateFilePath();
-    writePrivateFile(file, JSON.stringify(next, null, 2) + '\n', { requireOwner: true });
+    const cleanup = writeDesktopState(file, next);
     Object.assign(state, changes, { audit: next.audit });
     cachedStateFileSig = readFileStatSig(file);
+    return Boolean(priorCleanup || cleanup);
+}
+
+// Only completed synchronous management operations may enqueue their own
+// immutable lease handles. Never reconstruct a lease from a directory listing.
+const finishedLocalLeases = new Map();
+const transientLocalIO = error => ['EIO', 'EINTR', 'EBUSY', 'ENOSPC'].includes(error?.code);
+
+function localLeaseBinding(held) {
+    const directory = ownedLocalDirectory(held.directory);
+    const marker = fs.lstatSync(path.join(held.directory, held.owner), { bigint: true });
+    const owner = assertProfileLease(held);
+    if (!privateStateEntry(marker) || owner.pid !== process.pid || owner.nativeExitUnconfirmed
+        || !owner.identity.host || owner.identity.generation === '-') throw localProfileConflict();
+    return [directory.dev, directory.ino, directory.birthtimeNs, marker.dev, marker.ino,
+        marker.birthtimeNs, marker.ctimeNs, JSON.stringify(owner.identity)].join(':');
+}
+
+function retryFinishedLocalLeases(key) {
+    const entries = finishedLocalLeases.get(key);
+    if (!entries) return;
+    // One retry per retained handle per explicit request, only after the
+    // profile's idle check. Different owners and replaced inodes are untouched.
+    for (const entry of entries) {
+        try {
+            if (localLeaseBinding(entry.held) !== entry.binding) throw localProfileConflict();
+            releaseProfileLease(entry.held);
+            entries.delete(entry);
+        } catch (error) {
+            if (!transientLocalIO(error) || --entry.remaining === 0) entries.delete(entry);
+        }
+    }
+    if (!entries.size) finishedLocalLeases.delete(key);
 }
 
 function manageLocalProfile(state, profilesDir, method, params, desktopPage) {
@@ -15874,23 +16041,39 @@ function manageLocalProfile(state, profilesDir, method, params, desktopPage) {
     if ((purge || restore) && (!target || target.id !== id || (restore && target.pending))) throw localProfileConflict();
     let pending = Boolean(target?.pending);
     const leases = [];
+    const deferred = new Set();
+    const key = JSON.stringify([profilesDir, id]);
+    const hold = held => {
+        const entry = { held, binding: null, remaining: 3 };
+        leases.push(entry);
+        entry.binding = localLeaseBinding(held);
+        return held;
+    };
     const releaseAll = () => {
         let failed = false;
         while (leases.length) {
-            const held = leases.pop();
+            const entry = leases.pop();
             try {
-                releaseProfileLease(held);
+                releaseProfileLease(entry.held);
             } catch (error) {
-                // Retry transient I/O once with the same owner token. Never
-                // remove the lock by pathname or retry an ownership error.
-                if (!['EIO', 'EINTR', 'EBUSY', 'ENOSPC'].includes(error?.code)) {
+                if (!transientLocalIO(error) || !entry.binding) {
                     failed = true;
                     continue;
                 }
-                try { releaseProfileLease(held); } catch { failed = true; }
+                try {
+                    if (localLeaseBinding(entry.held) !== entry.binding) throw localProfileConflict();
+                    releaseProfileLease(entry.held);
+                } catch (retryError) {
+                    failed = true;
+                    if (transientLocalIO(retryError)) deferred.add(entry);
+                }
             }
         }
-        if (failed) throw localProfileConflict();
+        return failed;
+    };
+    let cleanupPending = false;
+    const commit = (changes, action) => {
+        cleanupPending = commitLocalProfile(state, changes, action, id) || cleanupPending;
     };
     try {
         const location = locateProfile(id, profilesDir);
@@ -15899,8 +16082,8 @@ function manageLocalProfile(state, profilesDir, method, params, desktopPage) {
         }
         const root = ownedLocalDirectory(profilesDir);
         checkLocalProfileIdle(location);
-        const lease = acquireProfileLease(location);
-        leases.push(lease);
+        retryFinishedLocalLeases(key);
+        const lease = hold(acquireProfileLease(location));
         const exists = fs.lstatSync(location.profileDir, { throwIfNoEntry: false });
         let identity;
         if (exists) {
@@ -15913,7 +16096,7 @@ function manageLocalProfile(state, profilesDir, method, params, desktopPage) {
                     || target.generation !== identity.generation))) throw localProfileConflict();
             if (!edit && !restore) {
                 checkLocalDeletionTree(location.profileDir, root.dev);
-                leases.push(acquireProfileTrafficDeletionLease(location.profileDir));
+                hold(acquireProfileTrafficDeletionLease(location.profileDir));
             }
         } else {
             if (!purge || !pending || !target.generation) throw localProfileConflict();
@@ -15923,20 +16106,20 @@ function manageLocalProfile(state, profilesDir, method, params, desktopPage) {
         assertProfileLease(lease);
         if (edit) {
             const updated = { ...profile, name: params.name.trim(), project_id: params.project_id };
-            commitLocalProfile(state, { profiles: state.profiles.map(p => p === profile ? updated : p) }, 'profile.display', id);
+            commit({ profiles: state.profiles.map(p => p === profile ? updated : p) }, 'profile.display');
         } else if (restore) {
             const { deleted_at, localDeletion, ...restored } = profile;
-            commitLocalProfile(state, { trash: state.trash.filter(p => p !== profile), profiles: [restored, ...state.profiles] }, 'profile.restore', id);
+            commit({ trash: state.trash.filter(p => p !== profile), profiles: [restored, ...state.profiles] }, 'profile.restore');
         } else if (!purge) {
             const localDeletion = { id, dev: String(identity.dev), ino: String(identity.ino), generation: identity.generation };
             const removed = { ...profile, deleted_at: new Date().toISOString(), localDeletion };
-            commitLocalProfile(state, { profiles: state.profiles.filter(p => p !== profile), trash: [removed, ...state.trash] }, 'profile.trash', id);
+            commit({ profiles: state.profiles.filter(p => p !== profile), trash: [removed, ...state.trash] }, 'profile.trash');
         } else {
             const staging = acquireProfileDeletionStaging(location);
-            leases.push(staging.lease);
-            const mark = (detached) => commitLocalProfile(state, {
+            hold(staging.lease);
+            const mark = (detached) => commit({
                 trash: state.trash.map(p => p.id !== id ? p : { ...p, localDeletion: { ...target, pending: true, detached } })
-            }, 'profile.purge.pending', id);
+            }, 'profile.purge.pending');
             if (exists) {
                 checkLocalProfileIdle(location);
                 assertProfileLease(lease);
@@ -15958,25 +16141,23 @@ function manageLocalProfile(state, profilesDir, method, params, desktopPage) {
             }
             if (fs.lstatSync(location.profileDir, { throwIfNoEntry: false })) throw localProfileConflict();
             // Keep the durable pending marker on any cleanup failure.
-            releaseAll();
+            if (releaseAll()) throw localProfileConflict();
             const credentials = { ...state.credentials };
             const cookies = { ...state.cookies };
             delete credentials[id];
             delete cookies[id];
-            commitLocalProfile(state, { trash: state.trash.filter(p => p.id !== id), credentials, cookies }, 'profile.purge', id);
+            commit({ trash: state.trash.filter(p => p.id !== id), credentials, cookies }, 'profile.purge');
         }
-        return { ok: true };
     } catch (error) {
         if (pending) throw new RpcError(409, 'Deletion incomplete. Refresh trash and retry this item.', 'local_profile_partial');
         if (error instanceof RpcError) throw error;
         if (error?.code === 'ERR_CAMOUFOX_PROFILE_BUSY') throw new RpcError(409, 'Profile is leased.', 'local_profile_busy');
         throw localProfileConflict();
     } finally {
-        try { releaseAll(); } catch (error) {
-            if (pending) throw new RpcError(409, 'Deletion incomplete. Refresh trash and retry this item.', 'local_profile_partial');
-            throw error;
-        }
+        cleanupPending = releaseAll() || cleanupPending;
+        if (deferred.size && finishedLocalLeases.size < 128) finishedLocalLeases.set(key, deferred);
     }
+    return cleanupPending ? { ok: true, cleanup_pending: true } : { ok: true };
 }
 
 async function handleRpc(method, params = {}, desktopPage = false) {
@@ -16376,6 +16557,7 @@ async function handleRpc(method, params = {}, desktopPage = false) {
                 let changed = false;
                 for (const [k, v] of Object.entries(patch)) {
                     if (!ALLOWED_UI_PREF_KEYS.has(k)) continue;
+                    if (k === 'farmRootPath' && IS_CLIENT_EDITION) continue;
                     if (v === null || v === undefined) {
                         if (Object.prototype.hasOwnProperty.call(state.uiPrefs, k)) {
                             delete state.uiPrefs[k];
@@ -16389,7 +16571,12 @@ async function handleRpc(method, params = {}, desktopPage = false) {
                         }
                     }
                 }
-                if (changed) saveState(state);
+                if (changed) {
+                    saveState(state);
+                    if (Object.prototype.hasOwnProperty.call(patch, 'farmRootPath')) {
+                        accountManagerStoreInstance?.invalidateCache?.();
+                    }
+                }
             }
             return state.uiPrefs;
         }
@@ -18112,6 +18299,118 @@ if res.returncode != 0:
                 seconds_remaining,
                 next: generateTotp(cred.totp, 1)
             };
+        }
+
+        // ---- Account Manager (Admin Edition read-only aggregation + controlled open_browser) ----
+        case 'accounts_list': {
+            const store = getAccountManagerStore();
+            const runner = getAccountOpsRunner();
+            return await store.listAccounts({
+                query: params?.query || '',
+                filter: params?.filter || 'all',
+                forceRefresh: Boolean(params?.forceRefresh),
+                activeJobsByEmail: runner.getActiveJobsMap()
+            });
+        }
+
+        case 'accounts_refresh': {
+            const store = getAccountManagerStore();
+            store.invalidateCache();
+            const refreshed = await store.listAccounts({
+                forceRefresh: true,
+                activeJobsByEmail: getAccountOpsRunner().getActiveJobsMap()
+            });
+            return {
+                ok: true,
+                configured: refreshed.configured,
+                refreshedAt: refreshed.generatedAt,
+                summary: refreshed.summary
+            };
+        }
+
+        case 'accounts_secret_reveal': {
+            const store = getAccountManagerStore();
+            try {
+                return await store.revealSecret({
+                    email: params?.email,
+                    field: params?.field,
+                    confirm: params?.confirm === true
+                });
+            } catch (err) {
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 400,
+                    err?.message || '读取敏感字段失败',
+                    err?.code || 'ACCOUNT_SECRET_REVEAL_FAILED'
+                );
+            }
+        }
+
+        case 'accounts_action_run': {
+            const store = getAccountManagerStore();
+            const runner = getAccountOpsRunner();
+            const paths = store.getResolvedPaths();
+            if (!paths.configured) {
+                throw new RpcError(400, paths.guide || '尚未配置 farm 数据目录', 'FARM_STATE_DIR_NOT_FOUND');
+            }
+            const wantEmail = String(params?.email || '').trim().toLowerCase();
+            let resolvedNativeId = params?.nativeProfileId ? String(params.nativeProfileId).trim() : null;
+            if (!resolvedNativeId && wantEmail) {
+                const snap = await store.listAccounts({ forceRefresh: false, activeJobsByEmail: runner.getActiveJobsMap() });
+                const found = snap.items.find((x) => x.email === wantEmail);
+                if (found?.device?.primaryNativeProfileId) {
+                    resolvedNativeId = found.device.primaryNativeProfileId;
+                }
+            }
+            try {
+                const result = await runner.runAction({
+                    email: wantEmail,
+                    action: params?.action || 'open_browser',
+                    nativeProfileId: resolvedNativeId,
+                    profilesDir,
+                    stateDir,
+                    repoRoot: paths.repoRoot,
+                    scriptPath: paths.openAccountScriptPath
+                });
+                store.invalidateCache();
+                return result;
+            } catch (err) {
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    err?.message || '启动账号动作失败',
+                    err?.code || 'ACCOUNT_ACTION_FAILED'
+                );
+            }
+        }
+
+        case 'accounts_action_status': {
+            const runner = getAccountOpsRunner();
+            return await runner.getStatus({
+                jobId: params?.jobId || null,
+                email: params?.email || null,
+                profilesDir,
+                stateDir
+            });
+        }
+
+        case 'accounts_action_stop': {
+            const store = getAccountManagerStore();
+            const runner = getAccountOpsRunner();
+            try {
+                const res = await runner.stopAction({
+                    jobId: params?.jobId || null,
+                    email: params?.email || null,
+                    nativeProfileId: params?.nativeProfileId || null,
+                    profilesDir
+                });
+                store.invalidateCache();
+                return res;
+            } catch (err) {
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    err?.message || '停止账号动作失败',
+                    err?.code || 'ACCOUNT_ACTION_STOP_FAILED'
+                );
+            }
         }
 
         case 'bookmarks_list':
@@ -22029,6 +22328,10 @@ const server = http.createServer(async (req, res) => {
                     extraHeaders['Set-Cookie'] = 'cfx_cloud_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
                 }
             }
+            if (method === 'accounts_secret_reveal') {
+                extraHeaders['Cache-Control'] = 'no-store';
+                extraHeaders['Pragma'] = 'no-cache';
+            }
             if (Object.keys(extraHeaders).length > 0) {
                 res.writeHead(200, {
                     'Content-Type': 'application/json; charset=utf-8',
@@ -22043,27 +22346,39 @@ const server = http.createServer(async (req, res) => {
             const status = typeof err?.status === 'number' ? err.status : 500;
             if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress') {
                 try {
+                    const isAccountRpc = String(rpcMethod || '').startsWith('accounts_');
                     const telemetryParams = (rpcMethod === 'cloud_sync_login' || rpcMethod === 'admin_gate_login')
                         ? { username: rpcParams?.username || null, password: '[redacted]' }
-                        : rpcMethod === 'import_profile_sync_bundle'
+                        : isAccountRpc
                             ? {
-                                mode: rpcParams?.mode || 'upsert',
-                                targetProjectId: rpcParams?.targetProjectId ?? null,
-                                profileId: rpcParams?.bundle?.profile?.id || null,
-                                dataArchiveBytes: rpcParams?.bundle?.dataArchiveBytes ?? null
+                                action: rpcParams?.action || null,
+                                field: rpcParams?.field || null,
+                                emailHash: rpcParams?.email
+                                    ? crypto.createHash('sha256').update(String(rpcParams.email).trim().toLowerCase()).digest('hex').slice(0, 12)
+                                    : null,
+                                redacted: true
                             }
-                            : rpcParams;
+                            : rpcMethod === 'import_profile_sync_bundle'
+                                ? {
+                                    mode: rpcParams?.mode || 'upsert',
+                                    targetProjectId: rpcParams?.targetProjectId ?? null,
+                                    profileId: rpcParams?.bundle?.profile?.id || null,
+                                    dataArchiveBytes: rpcParams?.bundle?.dataArchiveBytes ?? null
+                                }
+                                : rpcParams;
                     getAdminTelemetry().capture({
                         level: status >= 500 ? 'error' : 'warn',
                         category: 'rpc-error',
-                        message: err?.message || 'Internal bridge error',
-                        error: err instanceof Error ? err : null,
+                        message: isAccountRpc
+                            ? redactLogLine(err?.message || 'Internal bridge error')
+                            : (err?.message || 'Internal bridge error'),
+                        error: isAccountRpc ? null : (err instanceof Error ? err : null),
                         context: {
                             method: rpcMethod,
                             params: telemetryParams,
                             status,
                             code: err?.code || null,
-                            body: err?.body || null
+                            body: isAccountRpc ? null : (err?.body || null)
                         }
                     });
                 } catch {}

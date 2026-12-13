@@ -145,6 +145,8 @@ export interface TotpCode {
  *  on ONE existing profile passes it. */
 export type Origin = "local" | "team" | "shared";
 
+export type LocalProfileCommit = { ok: true; cleanup_pending?: boolean };
+
 export interface Profile {
   id: string;
   deleted_at?: string | null;
@@ -1478,11 +1480,11 @@ export const api = {
   saveProfile: (profile: unknown, origin?: Origin): Promise<{ id: string }> =>
     cmd<{ id: string }>("save_profile", { profile, origin: origin ?? null }),
   updateLocalProfileDisplay: (id: string, name: string, project_id: string | null) =>
-    cmd<{ ok: true }>("update_local_profile_display", { id, name, project_id }),
+    cmd<LocalProfileCommit>("update_local_profile_display", { id, name, project_id }),
   trashLocalProfile: (id: string, confirmation: string) =>
-    cmd<{ ok: true }>("delete_local_profile", { id, confirm_id: confirmation }),
+    cmd<LocalProfileCommit>("delete_local_profile", { id, confirm_id: confirmation }),
   purgeLocalProfile: (id: string, confirmation: string) =>
-    cmd<{ ok: true }>("purge_local_profile", { id, confirm_id: confirmation }),
+    cmd<LocalProfileCommit>("purge_local_profile", { id, confirm_id: confirmation }),
   deleteProfile: (id: string, origin?: Origin): Promise<unknown> =>
     cmd("delete_profile", { id, origin: origin ?? null }),
 
@@ -1671,7 +1673,7 @@ export const api = {
   trash: (): Promise<Profile[]> => cmd<Profile[]>("trash"),
   /** Both take the row's origin: the trash holds this machine's deletions and
    *  the server's side by side, and restoring is a different call in each. */
-  restoreProfile: (id: string, origin?: Origin): Promise<unknown> =>
+  restoreProfile: (id: string, origin?: Origin): Promise<LocalProfileCommit | null> =>
     cmd("restore_profile", { id, origin: origin ?? null }),
   purgeProfile: (id: string, origin?: Origin): Promise<unknown> =>
     cmd("purge_profile", { id, origin: origin ?? null }),
@@ -1795,6 +1797,37 @@ export const api = {
   getUiPrefs: (): Promise<UiPrefs> => cmd<UiPrefs>("get_ui_prefs", {}),
   setUiPrefs: (patch: Record<string, string | null>): Promise<UiPrefs> =>
     cmd<UiPrefs>("set_ui_prefs", { patch }),
+
+  // ---- Account Manager (Admin Edition) ------------------------------------
+  accountsList: (params?: {
+    query?: string;
+    filter?: string;
+    forceRefresh?: boolean;
+  }): Promise<AccountManagerListResult> => cmd<AccountManagerListResult>("accounts_list", params ?? {}),
+  accountsRefresh: (email?: string): Promise<AccountManagerRefreshResult> =>
+    cmd<AccountManagerRefreshResult>("accounts_refresh", email ? { email } : {}),
+  accountsSecretReveal: (
+    email: string,
+    field: AccountSecretField,
+    confirm = true,
+  ): Promise<AccountSecretRevealResult> =>
+    cmd<AccountSecretRevealResult>("accounts_secret_reveal", { email, field, confirm }),
+  accountsActionRun: (params: {
+    email: string;
+    action: "open_browser";
+    nativeProfileId?: string | null;
+  }): Promise<AccountActionRunResult> => cmd<AccountActionRunResult>("accounts_action_run", params),
+  accountsActionStatus: (params?: {
+    jobId?: string | null;
+    email?: string | null;
+  }): Promise<{ jobs: AccountActionJob[] }> =>
+    cmd<{ jobs: AccountActionJob[] }>("accounts_action_status", params ?? {}),
+  accountsActionStop: (params: {
+    jobId?: string | null;
+    email?: string | null;
+    nativeProfileId?: string | null;
+  }): Promise<AccountActionStopResult> =>
+    cmd<AccountActionStopResult>("accounts_action_stop", params),
 };
 
 export interface UiPrefs {
@@ -1806,6 +1839,7 @@ export interface UiPrefs {
   update_dismissed?: string;
   server_update_dismissed?: string;
   workspace_mode?: string;
+  farmRootPath?: string;
   [key: string]: string | undefined;
 }
 
@@ -2466,4 +2500,137 @@ export interface SuiteNetworkStatus {
   defaults: SuiteNetworkConfig;
   dns_presets: SuiteDnsPreset[];
   active_relays: SuiteActiveRelay[];
+}
+
+export type AccountSecretField = "password" | "totp_code" | "totp_secret" | "refresh_token";
+
+export interface AccountDeviceInfo {
+  primaryNativeProfileId: string | null;
+  matchedCount: number;
+  selectionSource?: string;
+  hasProfileJson: boolean;
+  hasStorageState: boolean;
+  hasGoodState: boolean;
+  loginCookieCount: number;
+  goodCookieCount: number;
+  deviceModel?: string | null;
+  leaseStatus: "idle" | "active" | "stale" | "unconfirmed";
+  leasePid: number | null;
+  activeJobId: string | null;
+}
+
+export interface AccountExitInfo {
+  sn: string | null;
+  ip: string | null;
+  org: string | null;
+  city: string | null;
+  country: string | null;
+  tunnelLost: boolean;
+}
+
+export interface AccountManagerItem {
+  email: string;
+  acctId: string;
+  stage: string | null;
+  lastEvent: string | null;
+  gmailOk: boolean | null;
+  hasPassword: boolean;
+  has2fa: boolean;
+  hasRt: boolean;
+  eligibility: string | null;
+  validationRequired: boolean;
+  projectId: string | null;
+  modelsCount: number | null;
+  recoveryPhone: string | null;
+  recoveryEmail: string | null;
+  device: AccountDeviceInfo;
+  exit: AccountExitInfo;
+  risk: string | null;
+  cooldownUntil: string | null;
+  inCooldown: boolean;
+  cooldownRemainingMs: number;
+  requiresLaunchConfirm: boolean;
+  canLaunch: boolean;
+  launchDisabledReason: string | null;
+  lastCheckedAt: string | null;
+}
+
+export interface AccountManagerSummary {
+  total: number;
+  withPassword: number;
+  with2fa: number;
+  withRt: number;
+  readyCount: number;
+  withDevice: number;
+  withRisk: number;
+  tunnelLost: number;
+  activeLeases: number;
+}
+
+export interface AccountManagerListResult {
+  configured: boolean;
+  reason: string | null;
+  guide: string | null;
+  farmRoot: string | null;
+  farmStateDir: string | null;
+  repoRoot: string | null;
+  profilesDir: string;
+  generatedAt: string;
+  summary: AccountManagerSummary;
+  items: AccountManagerItem[];
+}
+
+export interface AccountManagerRefreshResult {
+  ok: boolean;
+  configured: boolean;
+  refreshedAt: string;
+  summary: AccountManagerSummary;
+}
+
+export interface AccountSecretRevealResult {
+  email: string;
+  field: AccountSecretField;
+  value: string;
+  secondsRemaining?: number;
+  expiresInMs: number;
+}
+
+export interface AccountActionRunResult {
+  jobId: string;
+  email: string;
+  action: string;
+  nativeProfileId: string;
+  pid: number | null;
+  status: "running" | "succeeded" | "failed" | "stopped";
+  startedAt: string;
+}
+
+export interface AccountActionJob {
+  jobId: string;
+  email: string;
+  action: string;
+  nativeProfileId: string;
+  quitFile: string;
+  logFile?: string | null;
+  pid: number | null;
+  status: "running" | "succeeded" | "failed" | "stopped";
+  adoptedExternal?: boolean;
+  statusLabel?: string | null;
+  exitCode: number | null;
+  signal: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  stopMethod: string | null;
+  logTail: string[];
+}
+
+export interface AccountActionStopResult {
+  ok: boolean;
+  jobId: string;
+  alreadyStopped?: boolean;
+  adoptedExternal?: boolean;
+  method: string;
+  waitedMs?: number;
+  stillRunning?: boolean;
+  steps?: string[];
 }

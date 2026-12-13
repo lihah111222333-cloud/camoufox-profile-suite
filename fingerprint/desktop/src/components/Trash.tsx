@@ -6,7 +6,7 @@ import { api, type Profile } from "../api";
 import { useI18n } from "../i18n";
 import { useAsk } from "./Ask";
 import { withStepUp } from "../stepUp";
-import { canManage, deletionPrompt, latestLocalRefresh, localProfileFailure, managed, sameLocalTarget, singleLocalMutation, trashRefreshFailure } from "../localProfile";
+import { canManage, deletionPrompt, latestLocalRefresh, localCommitNotice, localProfileFailure, managed, sameLocalTarget, singleLocalMutation, trashRefreshFailure } from "../localProfile";
 import { useWhenStyle, when } from "../when";
 
 /** Deleted profiles, and the two things you can do with one.
@@ -176,7 +176,8 @@ export function Trash({ onChanged, localManagement }: { onChanged: () => void; l
                         if (busy || (managed(p) && (!localManagement || !canManage(p, "restore")))) return;
                         setBusy(true); setNotice(null);
                         try {
-                          await api.restoreProfile(p.id, p.origin);
+                          const result = await api.restoreProfile(p.id, p.origin);
+                          if (managed(p) && result) setNotice(localCommitNotice("restore", result, zh));
                         } catch (err) { setNotice(managed(p) ? localProfileFailure(err, zh) : say(err)); }
                         finally { await load(); setBusy(false); onChanged(); }
                       })}
@@ -201,7 +202,7 @@ export function Trash({ onChanged, localManagement }: { onChanged: () => void; l
                                 return;
                               }
                               const result = await withStepUp(ask, t, () => api.purgeLocalProfile(p.id, confirmation));
-                              if (result?.ok) setNotice(zh ? "已永久删除该本机环境。" : "Local profile permanently deleted.");
+                              if (result) setNotice(localCommitNotice("purge", result, zh));
                             } catch (err) { setNotice(localProfileFailure(err, zh)); }
                             finally { await load(); setBusy(false); onChanged(); }
                           });

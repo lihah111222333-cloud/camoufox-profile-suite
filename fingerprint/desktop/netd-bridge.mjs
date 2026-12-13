@@ -225,7 +225,8 @@ export const DNS_DISGUISE_PRESETS = {
         id: 'xfrpc-private-dns',
         label: '自建私有加密 DNS (xfrpc-ios DoH/DoT · 走代理出口)',
         sni: 'localhost',
-        servers: 'https://cloudflare-dns.com/dns-query,https://dns.google/dns-query',
+        // IP-bootstrapped DoH + DoT failover so encrypted DNS never depends on the exit node's plain DNS.
+        servers: 'https://1.1.1.1/dns-query,https://8.8.8.8/dns-query,1.0.0.1:853#cloudflare-dns.com,8.8.4.4:853#dns.google',
         mode: 'private-doh-tunnel'
     },
     'dot-private': {
@@ -1823,15 +1824,44 @@ async function startTcp2UdpBridge(socksHost, socksPort) {
     };
 }
 
-const PERSISTENT_DOH_QUERY_TIMEOUT_MS = 8000;
+const PERSISTENT_DOH_QUERY_TIMEOUT_MS = 12000;
+const PERSISTENT_DOH_HANDSHAKE_TIMEOUT_MS = 10000;
 const PERSISTENT_DOH_HEDGE_DELAY_MS = 1200;
 const PERSISTENT_DOH_PING_INTERVAL_MS = 25000;
 const PERSISTENT_DOH_MIN_POSITIVE_TTL_SEC = 30;
 const PERSISTENT_DOH_MAX_POSITIVE_TTL_SEC = 600;
 const PERSISTENT_DOH_STALE_GRACE_SEC = 300;
+const PERSISTENT_DOH_STALE_ON_ERROR_SEC = 3600;
 const PERSISTENT_DOH_MIN_NEGATIVE_TTL_SEC = 15;
 const PERSISTENT_DOH_MAX_NEGATIVE_TTL_SEC = 60;
 const PERSISTENT_DOH_MAX_CACHE_ENTRIES = 512;
+const PERSISTENT_DOH_DISK_FLUSH_DEBOUNCE_MS = 1200;
+
+function buildScopedDnsCacheFilePath(runtimeRoot, { profileId = '', proxy = null, endpoints = [] } = {}) {
+    if (!runtimeRoot || !proxy?.host || !proxy?.port) return null;
+    try {
+        const cacheDir = path.join(runtimeRoot, 'dns-cache');
+        ensurePrivateDirectory(cacheDir, { requireOwner: true });
+        if (process.platform === 'darwin') stripDarwinQuarantineAndAcl(cacheDir);
+        const epSig = (endpoints || [])
+            .map((e) => (e?.kind === 'doh' ? e.url : e?.netdSpec || `${e?.host}:${e?.port}`))
+            .join(',');
+        // Scope strictly by profile + exit proxy identity (hashed, never storing credentials)
+        // so different exits/countries never share GeoDNS answers.
+        const scopeKey = [
+            String(profileId || 'default'),
+            normalizeProxyKindForNetd(proxy.kind),
+            String(proxy.host || '').trim().toLowerCase(),
+            String(proxy.port || ''),
+            String(proxy.username || ''),
+            epSig
+        ].join('|');
+        const hash = crypto.createHash('sha256').update(scopeKey).digest('hex').slice(0, 24);
+        return path.join(cacheDir, `dns-${hash}.json`);
+    } catch {
+        return null;
+    }
+}
 
 export function parseDnsQuestionKey(wire) {
     if (!Buffer.isBuffer(wire) || wire.length < 17) return null;
@@ -2082,7 +2112,7 @@ function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, cust
         : null;
     pingTimer?.unref?.();
 
-    const dialVerifiedTlsThroughProxy = async (alpnProtocols, timeoutMs = 8000) => {
+    const dialVerifiedTlsThroughProxy = async (alpnProtocols, timeoutMs = PERSISTENT_DOH_HANDSHAKE_TIMEOUT_MS) => {
         const proxySock = await dialTargetThroughProxy(proxy, resolvedProxyHost, ep.host, ep.port, timeoutMs);
         proxySock.on('error', () => {});
         proxySock.setNoDelay?.(true);
@@ -2222,7 +2252,7 @@ function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, cust
         });
     };
 
-    const ensureH2Session = async (timeoutMs = 8000) => {
+    const ensureH2Session = async (timeoutMs = PERSISTENT_DOH_HANDSHAKE_TIMEOUT_MS) => {
         if (forceHttp1) return { session: null, reused: false, useH1: true };
         if (h2Session && !h2Session.closed && !h2Session.destroyed) {
             return { session: h2Session, reused: true, useH1: false };
@@ -2321,7 +2351,7 @@ function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, cust
         req.end(wire);
     });
 
-    const ensureDotSocket = async (timeoutMs = 8000) => {
+    const ensureDotSocket = async (timeoutMs = PERSISTENT_DOH_HANDSHAKE_TIMEOUT_MS) => {
         if (dotSock && !dotSock.destroyed && dotSock.writable) {
             return { sock: dotSock, reused: true };
         }
@@ -2466,9 +2496,9 @@ function createProxyTunnelledUpstreamClient(ep, { proxy, resolvedProxyHost, cust
         if (closed) return;
         try {
             if (ep.kind === 'doh') {
-                await ensureH2Session(8000);
+                await ensureH2Session(PERSISTENT_DOH_HANDSHAKE_TIMEOUT_MS);
             } else {
-                await ensureDotSocket(8000);
+                await ensureDotSocket(PERSISTENT_DOH_HANDSHAKE_TIMEOUT_MS);
             }
         } catch {
             // Non-blocking warmup; failures are handled cleanly on live queries
@@ -2518,6 +2548,11 @@ export async function startPersistentProxyEncryptedDnsStack({
     requireUpfrontProbe = false,
     queryTimeoutMs = PERSISTENT_DOH_QUERY_TIMEOUT_MS,
     hedgeDelayMs = PERSISTENT_DOH_HEDGE_DELAY_MS,
+    minPositiveTtlSec = PERSISTENT_DOH_MIN_POSITIVE_TTL_SEC,
+    maxPositiveTtlSec = PERSISTENT_DOH_MAX_POSITIVE_TTL_SEC,
+    staleGraceSec = PERSISTENT_DOH_STALE_GRACE_SEC,
+    staleOnErrorSec = PERSISTENT_DOH_STALE_ON_ERROR_SEC,
+    cacheFilePath = null,
     onUpstreamFailure = null,
     onUpstreamRecovered = null
 }) {
@@ -2570,6 +2605,100 @@ export async function startPersistentProxyEncryptedDnsStack({
     const cache = new Map();
     const inFlight = new Map();
     let closed = false;
+    let cacheDirty = false;
+    let cacheFlushTimer = null;
+    const cacheStats = {
+        loadedFromDisk: 0,
+        hits: 0,
+        staleHits: 0,
+        staleErrorFallbacks: 0,
+        misses: 0
+    };
+
+    const effectiveMinPosTtl = Number.isFinite(Number(minPositiveTtlSec)) && Number(minPositiveTtlSec) >= 0
+        ? Number(minPositiveTtlSec)
+        : PERSISTENT_DOH_MIN_POSITIVE_TTL_SEC;
+    const effectiveMaxPosTtl = Number.isFinite(Number(maxPositiveTtlSec)) && Number(maxPositiveTtlSec) >= effectiveMinPosTtl
+        ? Number(maxPositiveTtlSec)
+        : Math.max(effectiveMinPosTtl, PERSISTENT_DOH_MAX_POSITIVE_TTL_SEC);
+    const effectiveStaleGraceSec = Number.isFinite(Number(staleGraceSec)) && Number(staleGraceSec) >= 0
+        ? Number(staleGraceSec)
+        : PERSISTENT_DOH_STALE_GRACE_SEC;
+    const effectiveStaleOnErrorSec = Number.isFinite(Number(staleOnErrorSec)) && Number(staleOnErrorSec) >= effectiveStaleGraceSec
+        ? Number(staleOnErrorSec)
+        : Math.max(effectiveStaleGraceSec, PERSISTENT_DOH_STALE_ON_ERROR_SEC);
+
+    const flushCacheToDisk = () => {
+        if (!cacheFilePath || !cacheDirty) return;
+        cacheDirty = false;
+        if (cacheFlushTimer) {
+            clearTimeout(cacheFlushTimer);
+            cacheFlushTimer = null;
+        }
+        try {
+            const now = Date.now();
+            const entries = [];
+            for (const [key, entry] of cache.entries()) {
+                if (!entry?.isPositive || !Buffer.isBuffer(entry.reply) || entry.reply.length < 12) continue;
+                if (now >= entry.staleOnErrorUntil) continue;
+                entries.push({
+                    key,
+                    replyB64: entry.reply.toString('base64'),
+                    freshUntil: entry.freshUntil,
+                    staleUntil: entry.staleUntil,
+                    staleOnErrorUntil: entry.staleOnErrorUntil
+                });
+            }
+            const payload = JSON.stringify({ version: 1, savedAt: now, entries }) + '\n';
+            const tmpPath = `${cacheFilePath}.${process.pid}.${Date.now()}.tmp`;
+            fs.writeFileSync(tmpPath, payload, { mode: 0o600 });
+            fs.renameSync(tmpPath, cacheFilePath);
+            if (process.platform === 'darwin') stripDarwinQuarantineAndAcl(cacheFilePath);
+        } catch {
+            // Disk cache persistence is strictly best-effort
+        }
+    };
+
+    const scheduleCacheFlush = () => {
+        if (!cacheFilePath || closed) return;
+        cacheDirty = true;
+        if (cacheFlushTimer) return;
+        cacheFlushTimer = setTimeout(() => {
+            cacheFlushTimer = null;
+            flushCacheToDisk();
+        }, PERSISTENT_DOH_DISK_FLUSH_DEBOUNCE_MS);
+        cacheFlushTimer.unref?.();
+    };
+
+    if (cacheFilePath && fs.existsSync(cacheFilePath)) {
+        try {
+            const raw = JSON.parse(fs.readFileSync(cacheFilePath, 'utf8'));
+            const now = Date.now();
+            if (raw && raw.version === 1 && Array.isArray(raw.entries)) {
+                for (const item of raw.entries) {
+                    if (!item || typeof item.key !== 'string' || typeof item.replyB64 !== 'string') continue;
+                    const staleOnErrorUntil = Number(item.staleOnErrorUntil);
+                    const staleUntil = Number(item.staleUntil);
+                    const freshUntil = Number(item.freshUntil);
+                    if (!Number.isFinite(staleOnErrorUntil) || now >= staleOnErrorUntil) continue;
+                    const replyBuf = Buffer.from(item.replyB64, 'base64');
+                    const meta = parseDnsReplyMeta(replyBuf);
+                    if (!meta || meta.tc || meta.rcode !== 0 || meta.ancount <= 0) continue;
+                    cache.set(item.key, {
+                        reply: replyBuf,
+                        isPositive: true,
+                        freshUntil: Number.isFinite(freshUntil) ? freshUntil : now,
+                        staleUntil: Number.isFinite(staleUntil) ? staleUntil : now,
+                        staleOnErrorUntil
+                    });
+                    cacheStats.loadedFromDisk += 1;
+                    if (cache.size >= PERSISTENT_DOH_MAX_CACHE_ENTRIES) break;
+                }
+            }
+        } catch {
+            // Ignore corrupt or unreadable disk cache file
+        }
+    }
 
     const cachePut = (key, reply) => {
         const meta = parseDnsReplyMeta(reply);
@@ -2578,17 +2707,21 @@ export async function startPersistentProxyEncryptedDnsStack({
         const isPositive = meta.rcode === 0 && meta.ancount > 0;
         const rawTtl = Number.isFinite(meta.minTtlSec) ? meta.minTtlSec : (isPositive ? 60 : 30);
         const ttlSec = isPositive
-            ? Math.max(PERSISTENT_DOH_MIN_POSITIVE_TTL_SEC, Math.min(PERSISTENT_DOH_MAX_POSITIVE_TTL_SEC, rawTtl))
+            ? Math.max(effectiveMinPosTtl, Math.min(effectiveMaxPosTtl, rawTtl))
             : Math.max(PERSISTENT_DOH_MIN_NEGATIVE_TTL_SEC, Math.min(PERSISTENT_DOH_MAX_NEGATIVE_TTL_SEC, rawTtl));
         const freshUntil = now + ttlSec * 1000;
-        const staleUntil = isPositive ? freshUntil + PERSISTENT_DOH_STALE_GRACE_SEC * 1000 : freshUntil;
+        const staleUntil = isPositive ? freshUntil + effectiveStaleGraceSec * 1000 : freshUntil;
+        const staleOnErrorUntil = isPositive ? freshUntil + effectiveStaleOnErrorSec * 1000 : freshUntil;
 
         if (cache.has(key)) cache.delete(key);
-        cache.set(key, { reply: Buffer.from(reply), freshUntil, staleUntil });
+        cache.set(key, { reply: Buffer.from(reply), isPositive, freshUntil, staleUntil, staleOnErrorUntil });
         while (cache.size > PERSISTENT_DOH_MAX_CACHE_ENTRIES) {
             const oldestKey = cache.keys().next().value;
             if (oldestKey === undefined) break;
             cache.delete(oldestKey);
+        }
+        if (isPositive) {
+            scheduleCacheFlush();
         }
     };
 
@@ -2702,19 +2835,37 @@ export async function startPersistentProxyEncryptedDnsStack({
         }
         const now = Date.now();
         const cached = cache.get(parsed.key);
+        let staleFallbackEntry = null;
         if (cached) {
             if (now < cached.freshUntil) {
+                cacheStats.hits += 1;
                 return rewriteDnsTxid(cached.reply, parsed.txid);
             }
             if (now < cached.staleUntil) {
                 // Stale-while-revalidate: serve instantly and refresh in background
+                cacheStats.staleHits += 1;
                 void resolveUncached(parsed.key, Buffer.from(wire)).catch(() => {});
                 return rewriteDnsTxid(cached.reply, parsed.txid);
             }
-            cache.delete(parsed.key);
+            if (cached.isPositive && now < cached.staleOnErrorUntil) {
+                // Keep positive entry as stale-on-error fallback while attempting a fresh lookup
+                staleFallbackEntry = cached;
+            } else {
+                cache.delete(parsed.key);
+            }
         }
-        const reply = await resolveUncached(parsed.key, wire);
-        return rewriteDnsTxid(reply, parsed.txid);
+        cacheStats.misses += 1;
+        try {
+            const reply = await resolveUncached(parsed.key, wire);
+            return rewriteDnsTxid(reply, parsed.txid);
+        } catch (err) {
+            if (staleFallbackEntry && !closed) {
+                cacheStats.staleErrorFallbacks += 1;
+                logDnsUpstreamFailure('DoH-StaleFallback', err);
+                return rewriteDnsTxid(staleFallbackEntry.reply, parsed.txid);
+            }
+            throw err;
+        }
     };
 
     let lastDnsWarnAt = 0;
@@ -2945,12 +3096,19 @@ export async function startPersistentProxyEncryptedDnsStack({
         ),
         caPath,
         identityPath,
+        cacheFilePath: cacheFilePath || null,
+        getCacheStats: () => ({ ...cacheStats, size: cache.size, cacheFilePath: cacheFilePath || null }),
         serversSummary: endpoints.map((e) => (e.kind === 'doh' ? e.url : e.netdSpec)).join(','),
         tunnelledViaProxy: true,
         bridgeKind: 'persistent-proxy-doh-h2',
         close: () => {
             if (closed) return;
             closed = true;
+            if (cacheFlushTimer) {
+                clearTimeout(cacheFlushTimer);
+                cacheFlushTimer = null;
+            }
+            flushCacheToDisk();
             cache.clear();
             inFlight.clear();
             for (const s of activeDotSockets) {
@@ -2976,7 +3134,8 @@ async function startProxyTunnelledNodeDnsFallback({
     customCaFile,
     endpoints,
     proxy,
-    resolvedProxyHost
+    resolvedProxyHost,
+    cacheFilePath = null
 }) {
     const stack = await startPersistentProxyEncryptedDnsStack({
         identityPath,
@@ -2985,6 +3144,7 @@ async function startProxyTunnelledNodeDnsFallback({
         endpoints,
         proxy,
         resolvedProxyHost,
+        cacheFilePath,
         requireUpfrontProbe: true
     });
     return {
@@ -3017,12 +3177,14 @@ function assertLoopbackOnlyDotServers(dotServers) {
  * explicitly requested (`useNexusDoh`) or when Node DNS fallback is disabled (`disableNodeDnsFallback`).
  */
 async function startPrivateEncryptedDnsStack({
+    profileId = '',
     dohBin,
     runtimeRoot,
     proxy,
     resolvedProxyHost,
     cfg,
     disableNodeDnsFallback = false,
+    disableDiskDnsCache = false,
     useNexusDoh = false,
     onUpstreamFailure = null,
     onUpstreamRecovered = null
@@ -3043,6 +3205,9 @@ async function startPrivateEncryptedDnsStack({
 
     const { identityPath, caPath } = ensurePrivateDnsIdentity(runtimeRoot);
     const hasCustomCa = Boolean(cfg.dns_custom_ca_file && fs.existsSync(cfg.dns_custom_ca_file));
+    const cacheFilePath = (!disableDiskDnsCache && proxy)
+        ? buildScopedDnsCacheFilePath(runtimeRoot, { profileId, proxy, endpoints })
+        : null;
 
     // macOS Go crypto/x509 ignores SSL_CERT_FILE; when a private custom CA is supplied,
     // verify directly against `customCaFile` via Node TLS over the proxy tunnel.
@@ -3053,7 +3218,8 @@ async function startPrivateEncryptedDnsStack({
             customCaFile: cfg.dns_custom_ca_file,
             endpoints,
             proxy,
-            resolvedProxyHost
+            resolvedProxyHost,
+            cacheFilePath
         });
     }
 
@@ -3066,6 +3232,7 @@ async function startPrivateEncryptedDnsStack({
             endpoints,
             proxy,
             resolvedProxyHost,
+            cacheFilePath,
             requireUpfrontProbe: !hasDohBin,
             onUpstreamFailure,
             onUpstreamRecovered
@@ -3080,7 +3247,8 @@ async function startPrivateEncryptedDnsStack({
                 customCaFile: cfg.dns_custom_ca_file,
                 endpoints,
                 proxy,
-                resolvedProxyHost
+                resolvedProxyHost,
+                cacheFilePath
             });
         }
         throw new Error(`nexus-doh binary unavailable: ${dohBin || '<unset>'}`);
@@ -3414,12 +3582,14 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     if (needsPrivateDnsForNetd) {
         try {
             privateDns = await startPrivateEncryptedDnsStack({
+                profileId,
                 dohBin: effectiveDohExec,
                 runtimeRoot,
                 proxy,
                 resolvedProxyHost,
                 cfg,
                 disableNodeDnsFallback: Boolean(_internalOpts?.disableNodeDnsFallback),
+                disableDiskDnsCache: Boolean(_internalOpts?.disableDiskDnsCache),
                 useNexusDoh: Boolean(_internalOpts?.useNexusDoh),
                 onUpstreamFailure: (typeof _internalOpts?.onProxyRuntimeError === 'function' || emitNetAnomaly)
                     ? (info) => {
@@ -3550,7 +3720,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 ];
                 if (privateDns && attemptDnsPort) {
                     pluginLines.push(
-                        `plugin = dot|${path.join(pluginsDirPath, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${attemptDnsPort};timeout_ms=10000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
+                        `plugin = dot|${path.join(pluginsDirPath, 'libnetd_dot.dylib')}||servers=${dotServers}${dotTlsProfile};listen=127.0.0.1:${attemptDnsPort};timeout_ms=15000;fallback_plain=0;min_ttl=30;max_ttl=600;refresh_before=60;pool_idle_ms=120000${splitPart}`
                     );
                 }
                 pluginLines.push(
@@ -3776,6 +3946,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
                 dotBridgePort: privateDns?.dotBridgePort || null,
                 innerRelayPort: innerRelay?.port || null,
                 dnsCaPath: privateDns?.caPath || null,
+                dnsCacheFilePath: privateDns?.cacheFilePath || null,
+                getDnsCacheStats: privateDns?.getCacheStats || null,
                 dnsDisguise: cfg.dns_disguise,
                 dnsServers: privateDns ? privateDns.serversSummary : null,
                 dnsMode: privateDns

@@ -59,3 +59,18 @@ test('refresh failure retains the partial-deletion warning and hides raw service
     assert.match(ui.trashRefreshFailure(null, false), /refresh/i);
     assert.doesNotMatch(ui.localProfileFailure(new Error('internal detail'), false), /internal detail/);
 });
+
+test('committed changes with pending cleanup are not presented as retryable mutations', () => {
+    const messages = { edit: '已保存', trash: '已移入', restore: '已还原', purge: '已永久删除' };
+    for (const [action, phrase] of Object.entries(messages)) {
+        const result = { ok: true, cleanup_pending: true };
+        const notice = ui.localCommitNotice(action, result, true);
+        assert.ok(notice.includes(phrase));
+        assert.match(notice, /已提交.*清理尚未完成.*请勿重复操作/);
+        assert.match(ui.localCommitNotice(action, result, false), /committed.*cleanup is pending.*Do not repeat/);
+        assert.doesNotMatch(ui.localCommitNotice(action, { ok: true }, true), /清理尚未完成/);
+        assert.throws(() => ui.localCommitNotice(action, { ok: false, cleanup_pending: true }, true));
+        assert.match(ui.trashRefreshFailure(notice, true), /请勿重复操作.*刷新失败/);
+    }
+    assert.doesNotMatch(ui.localProfileFailure({ code: 'local_profile_partial' }, true), /已提交|已永久删除/);
+});

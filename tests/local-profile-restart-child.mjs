@@ -4,9 +4,10 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 
 const [phase, point] = process.argv.slice(2);
-assert.ok(['crash', 'recover'].includes(phase));
+assert.ok(['crash', 'recover', 'writer', 'observer'].includes(phase));
 assert.ok(['edit-before', 'edit-after', 'stage-before', 'stage-after', 'removed', 'final-before', 'final-after'].includes(point));
 const root = process.cwd();
 assert.equal(process.env.NODE_ENV, 'test');
@@ -40,7 +41,11 @@ const edit = () => rpc('update_local_profile_display', { id, name: 'new', projec
 const purge = () => rpc('purge_local_profile', { id, confirm_id: id });
 const state = H.loadState();
 const editing = point.startsWith('edit-');
-if (phase === 'crash') {
+if (phase === 'observer') {
+    // Loading state is sufficient to run startup recovery. Do not change the profile.
+    assert.equal(state.profiles.find(p => p.id === id)?.name, 'old');
+    assert.equal(state.audit.some(e => e.target_id === id && e.action === 'profile.display'), false);
+} else if (phase === 'crash' || phase === 'writer') {
     assert.equal(state.profiles.length, 0);
     for (const [index, key] of [id, sibling].entries()) {
         const folder = path.join(profiles, key);
@@ -69,6 +74,28 @@ if (phase === 'crash') {
             if (editing && commits === 1) at = 'edit';
             if (!editing && commits === 3) at = 'final';
         } else if (from === dir && path.dirname(to) === staging) at = 'stage';
+        if (phase === 'writer' && at === 'edit') {
+            // Freeze this live writer at publication, with a real receipt, while another
+            // isolated process runs startup cleanup against the exact same synthetic data.
+            const receipt = fs.readdirSync(stateDir).filter(file =>
+                file.startsWith(`${path.basename(from, '.tmp')}.`) && file.endsWith('.owner'));
+            assert.equal(receipt.length, 1);
+            const snapshots = [from, path.join(stateDir, receipt[0])].map(file => ({
+                file, inode: fs.statSync(file).ino, bytes: fs.readFileSync(file),
+            }));
+            const observer = spawnSync(process.execPath, [process.argv[1], 'observer', point], {
+                cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+                env: { HOME: root, TMPDIR: root, PATH: '/usr/bin:/bin', NODE_ENV: 'test', TEST_NONCE: process.env.TEST_NONCE },
+            });
+            assert.ifError(observer.error);
+            assert.equal(observer.status, 0, observer.stderr);
+            for (const { file, inode, bytes } of snapshots) {
+                assert.equal(fs.statSync(file).ino, inode);
+                assert.deepEqual(fs.readFileSync(file), bytes);
+            }
+            fs.writeFileSync('observed-live', 'ok', { flag: 'wx', mode: 0o600 });
+            return rename(from, to);
+        }
         if (point === `${at}-before`) interrupt();
         const result = rename(from, to);
         if (point === `${at}-after`) interrupt();
@@ -80,7 +107,8 @@ if (phase === 'crash') {
         return result;
     };
     await (editing ? edit() : purge());
-    assert.fail('interruption checkpoint not reached');
+    if (phase === 'crash') assert.fail('interruption checkpoint not reached');
+    assert.equal(fs.readFileSync('observed-live', 'utf8'), 'ok');
 } else {
     assert.equal(fs.readFileSync('checkpoint', 'utf8'), point);
     const count = (action) => state.audit.filter(e => e.action === action && e.target_id === id).length;
