@@ -285,7 +285,10 @@ export function parsePing0Geo(body) {
 
 export function parsePing0DetailHtml(body) {
     const html = String(body || '');
-    if (!html || isChallengeHtml(html, 200)) {
+    if (!html.trim()) {
+        return { challenge: false, parsed: false };
+    }
+    if (isChallengeHtml(html, 200)) {
         return { challenge: true };
     }
     // 1. Prefer Ping0's exact active risk bar DOM: <div class="riskitem riskcurrent"...><span class="value">8%</span><span class="lab"> 极度纯净</span></div>
@@ -364,7 +367,13 @@ export async function acquirePing0Session({ ip = null, proxy = null, sessionFn =
             return mod.ping0Session(args);
         });
         const session = await fn({ ip, proxy });
-        if (session && session.ok && session.token) return session;
+        const hasToken = typeof session?.token === 'string' && session.token.trim().length > 0;
+        const hasDirectHtml = typeof session?.html === 'string'
+            && session.html.trim().length > 0
+            && !isChallengeHtml(session.html, 200, '');
+        if (session && session.ok && (hasToken || hasDirectHtml)) {
+            return hasToken ? session : { ...session, token: null };
+        }
         return { ...(session || {}), ok: false, reason: session?.reason || 'no_cookie', ms: session?.ms ?? (Date.now() - started) };
     } catch (err) {
         return { ok: false, reason: 'launch_failed', error: err?.message || String(err), ms: Date.now() - started };
@@ -375,6 +384,7 @@ function mapPing0GateReason(session) {
     const reason = String(session?.reason || '').toLowerCase();
     if (reason === 'timeout') return 'timeout';
     if (reason === 'disabled' || reason === 'cooldown' || reason === 'no_cookie') return 'token_required';
+    if (session?.ok && !session?.token) return 'token_required';
     return 'solver_failed';
 }
 
@@ -416,8 +426,10 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
                     : parsePing0DetailHtml(session.html);
                 if (fromHtml?.parsed) {
                     detail = fromHtml;
+                } else if (!detail) {
+                    detail = fromHtml;
                 }
-            } else if (session.ok) {
+            } else if (session.ok && session.token) {
                 const retryRes = await fetchFn(detailUrl, {
                     proxy,
                     timeoutSec: Math.min(6, timeoutSec),
@@ -1102,25 +1114,30 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
     let overallScore = totalWeight > 0 ? clampScore(weightedSum / totalWeight, 50) : null;
 
     // Extract consolidated boolean flags
-    const confirmedResidential = ippure?.details?.isResidential === true || ping0?.details?.ipType === 'residential';
-    const isResidential = confirmedResidential
-        ? true
-        : (ippure?.details?.isResidential === false || ping0?.details?.ipType === 'datacenter' ? false : null);
+    const explicitDatacenter = Boolean(
+        ippure?.details?.isResidential === false ||
+        ping0?.details?.ipType === 'datacenter'
+    );
+    const hasResidentialClaim = Boolean(
+        ippure?.details?.isResidential === true ||
+        ping0?.details?.ipType === 'residential'
+    );
+    const confirmedResidential = hasResidentialClaim && !explicitDatacenter;
     const isNative = ippure?.details?.isNative ?? ping0?.details?.isNative ?? null;
     // Scamalytics frequently labels residential ISP fiber ranges (e.g. JP/KR/EU ISPs) as Server=Yes while giving Fraud Score 0.
     // Do not let a lone Scamalytics Server=Yes override confirmed residential evidence from IPPure/Ping0 when Scamalytics risk is low (<30).
     const scamServerOnlyFalsePositive = Boolean(
         confirmedResidential &&
         scamalytics?.details?.flags?.server === true &&
-        (typeof scamalytics?.riskScore !== 'number' || scamalytics.riskScore < 30) &&
-        ippure?.details?.isResidential !== false &&
-        ping0?.details?.ipType !== 'datacenter'
+        (typeof scamalytics?.riskScore !== 'number' || scamalytics.riskScore < 30)
     );
     const isDatacenter = Boolean(
-        ippure?.details?.isResidential === false ||
-        ping0?.details?.ipType === 'datacenter' ||
+        explicitDatacenter ||
         (scamalytics?.details?.flags?.server === true && !scamServerOnlyFalsePositive)
     );
+    const isResidential = isDatacenter
+        ? false
+        : (confirmedResidential ? true : null);
     const isProxyOrVpn = Boolean(
         scamalytics?.details?.flags?.vpn === true ||
         scamalytics?.details?.flags?.tor === true ||
@@ -1140,12 +1157,12 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         if (isBlacklisted) overallScore = Math.min(overallScore, 20);
         if (scamalytics?.details?.flags?.tor || scamalytics?.details?.flags?.publicProxy) overallScore = Math.min(overallScore, 15);
         if (googleReachable === false) overallScore = Math.min(overallScore, 35);
-        if (isResidential === true && isNative === true && !isBlacklisted && !isProxyOrVpn) {
-            overallScore = clampScore(overallScore + 4, overallScore);
-        } else if (isDatacenter && isNative === false) {
+        if (isDatacenter && isNative === false) {
             overallScore = Math.min(clampScore(overallScore - 15, overallScore), 78);
         } else if (isDatacenter) {
             overallScore = Math.min(clampScore(overallScore - 10, overallScore), 85);
+        } else if (isResidential === true && isNative === true && !isBlacklisted && !isProxyOrVpn) {
+            overallScore = clampScore(overallScore + 4, overallScore);
         } else if (isNative === false) {
             overallScore = Math.min(clampScore(overallScore - 8, overallScore), 86);
         }
@@ -1357,8 +1374,12 @@ export async function checkIpReputation({
     const cacheKey = cleanIp ? buildCacheKey(cleanIp, proxy) : null;
     if (!force && cacheKey) {
         const hit = reputationCache.get(cacheKey);
-        if (hit && Date.now() - hit.ts < cacheTtlMs) {
-            return hit.report;
+        if (hit) {
+            const elapsed = Date.now() - hit.ts;
+            if (elapsed >= 0 && elapsed < cacheTtlMs) {
+                return hit.report;
+            }
+            reputationCache.delete(cacheKey);
         }
     }
 

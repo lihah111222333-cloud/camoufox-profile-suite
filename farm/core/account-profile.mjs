@@ -13,9 +13,77 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { COUNTRY_MATRIX, normalizeLocaleList, resolveDefaultHeadless } from './env-matrix.js';
+import { COUNTRY_GEO_PROFILE_CATALOG } from '../../fingerprint/src/camoufox/device-presets.js';
 const require = createRequire(import.meta.url);
 
 const ROOT_IMPORT = '../../fingerprint/src/camoufox/profile.js';
+
+function isPlainObject(value) {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+export function isSafeProfileId(profileId) {
+    if (typeof profileId !== 'string') return false;
+    if (!profileId || profileId.trim() !== profileId) return false;
+    if (profileId === '.' || profileId === '..') return false;
+    if (
+        profileId.includes('/')
+        || profileId.includes('\\')
+        || profileId.includes('\0')
+        || profileId.includes('..')
+    ) {
+        return false;
+    }
+    return true;
+}
+
+function resolveSafeChildPath(rootDir, childSegment) {
+    if (!rootDir || typeof rootDir !== 'string' || !isSafeProfileId(childSegment)) return null;
+    const path = require('node:path');
+    const resolvedRoot = path.resolve(rootDir);
+    const resolvedTarget = path.resolve(resolvedRoot, childSegment);
+    const rel = path.relative(resolvedRoot, resolvedTarget);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep)) {
+        return null;
+    }
+    return resolvedTarget;
+}
+
+/**
+ * POSIX `kill(pid, 0)` 存活判定：
+ *   - 不抛异常 → 进程存活；
+ *   - `EPERM` → 进程存活但属于其他 UID，严禁误判为死进程删租约；
+ *   - `ESRCH` / 非法 PID → 进程不存在。
+ */
+export function isPidAlive(pid, killFn = process.kill) {
+    const n = Number(pid);
+    if (!Number.isInteger(n) || n <= 0) return false;
+    try {
+        killFn(n, 0);
+        return true;
+    } catch (err) {
+        return Boolean(err && err.code === 'EPERM');
+    }
+}
+
+let _atomicWriteSeq = 0;
+function atomicWriteFileSync(targetPath, content, mode = 0o600) {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const { threadId } = require('node:worker_threads');
+    const { randomBytes } = require('node:crypto');
+    fs.mkdirSync(path.dirname(targetPath), { recursive: true, mode: 0o700 });
+    _atomicWriteSeq = (_atomicWriteSeq + 1) >>> 0;
+    const tmpPath = `${targetPath}.tmp-${process.pid}-${threadId}-${Date.now()}-${_atomicWriteSeq}-${randomBytes(4).toString('hex')}`;
+    try {
+        fs.writeFileSync(tmpPath, content, { mode });
+        fs.chmodSync(tmpPath, mode);
+        fs.renameSync(tmpPath, targetPath);
+    } catch (err) {
+        try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+        throw err;
+    }
+}
 
 export const PROXY_HARDENING_PREFS = Object.freeze({
     'network.proxy.socks_remote_dns': true,
@@ -54,23 +122,208 @@ export const SESSION_KEEP_PREFS = Object.freeze({
 });
 
 export function mergeSessionKeepPrefs(options = {}) {
-    const base = options && typeof options === 'object' ? { ...options } : {};
+    const base = isPlainObject(options) ? { ...options } : {};
+    const callerPrefs = isPlainObject(base.firefox_user_prefs) ? base.firefox_user_prefs : {};
     base.firefox_user_prefs = {
+        ...callerPrefs,
         ...SESSION_KEEP_PREFS,
-        ...(base.firefox_user_prefs || {}),
     };
+    if (isPlainObject(base.launchOptions) && isPlainObject(base.launchOptions.firefox_user_prefs)) {
+        base.launchOptions = {
+            ...base.launchOptions,
+            firefox_user_prefs: {
+                ...base.launchOptions.firefox_user_prefs,
+                ...SESSION_KEEP_PREFS,
+            },
+        };
+    }
     return base;
 }
 
 /** 存在代理时强制合并防直连/防 DNS 泄漏 prefs，保留调用方其余 firefox_user_prefs */
 export function mergeProxyHardeningPrefs(options = {}, hasProxy = false) {
-    const base = options && typeof options === 'object' ? { ...options } : {};
+    const base = isPlainObject(options) ? { ...options } : {};
     if (!hasProxy) return base;
+    const callerPrefs = isPlainObject(base.firefox_user_prefs) ? base.firefox_user_prefs : {};
     base.firefox_user_prefs = {
-        ...(base.firefox_user_prefs || {}),
+        ...callerPrefs,
         ...PROXY_HARDENING_PREFS,
     };
+    if (isPlainObject(base.launchOptions) && isPlainObject(base.launchOptions.firefox_user_prefs)) {
+        base.launchOptions = {
+            ...base.launchOptions,
+            firefox_user_prefs: {
+                ...base.launchOptions.firefox_user_prefs,
+                ...PROXY_HARDENING_PREFS,
+            },
+        };
+    }
     return base;
+}
+
+const SESSION_KEEP_PREF_KEYS = new Set(Object.keys(SESSION_KEEP_PREFS));
+
+/**
+ * 语句级剥离 `prefs.js` 中残留冲突的 `privacy.purge_trackers.enabled` /
+ * `privacy.bounceTrackingProtection.mode` `(?:user_pref|pref)(...)` 调用：
+ *   - 支持跨多行折行的 `user_pref(\n "privacy.purge_trackers.enabled",\n true\n);`，不留残片；
+ *   - 正确跳过 `//` 单行注释、`/* ... * /` 块注释及字符串字面量，绝不误删注释或值内含同名子串的无关 `user_pref`。
+ */
+export function stripConflictingSessionKeepPrefsText(rawText) {
+    if (typeof rawText !== 'string' || !rawText) return rawText;
+    const n = rawText.length;
+
+    const skipString = (pos) => {
+        const quote = rawText[pos];
+        let p = pos + 1;
+        while (p < n) {
+            const ch = rawText[p];
+            if (ch === '\\') { p += 2; continue; }
+            if (ch === quote) return p + 1;
+            p += 1;
+        }
+        return n;
+    };
+
+    const skipLineComment = (pos) => {
+        let p = pos + 2;
+        while (p < n && rawText[p] !== '\n') p += 1;
+        return p;
+    };
+
+    const skipBlockComment = (pos) => {
+        const end = rawText.indexOf('*/', pos + 2);
+        return end === -1 ? n : end + 2;
+    };
+
+    const skipWsAndComments = (pos) => {
+        let p = pos;
+        while (p < n) {
+            const ch = rawText[p];
+            if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { p += 1; continue; }
+            if (ch === '/' && rawText[p + 1] === '/') { p = skipLineComment(p); continue; }
+            if (ch === '/' && rawText[p + 1] === '*') { p = skipBlockComment(p); continue; }
+            break;
+        }
+        return p;
+    };
+
+    const unescapeJsString = (lit) => {
+        if (lit.length < 2) return '';
+        const body = lit.slice(1, -1);
+        return body.replace(/\\(.)/gs, '$1');
+    };
+
+    let out = '';
+    let i = 0;
+
+    while (i < n) {
+        const ch = rawText[i];
+        if (ch === '/' && rawText[i + 1] === '/') {
+            const end = skipLineComment(i);
+            out += rawText.slice(i, end);
+            i = end;
+            continue;
+        }
+        if (ch === '/' && rawText[i + 1] === '*') {
+            const end = skipBlockComment(i);
+            out += rawText.slice(i, end);
+            i = end;
+            continue;
+        }
+        if (ch === '"' || ch === "'") {
+            const end = skipString(i);
+            out += rawText.slice(i, end);
+            i = end;
+            continue;
+        }
+
+        const prevChar = i > 0 ? rawText[i - 1] : '';
+        if (!/[A-Za-z0-9_.$]/.test(prevChar)) {
+            const kw = rawText.startsWith('user_pref', i)
+                ? 'user_pref'
+                : (rawText.startsWith('pref', i) ? 'pref' : null);
+            const afterKw = kw ? (rawText[i + kw.length] || '') : '';
+            if (kw && !/[A-Za-z0-9_.$]/.test(afterKw)) {
+                const openParen = skipWsAndComments(i + kw.length);
+                if (rawText[openParen] === '(') {
+                    const firstArg = skipWsAndComments(openParen + 1);
+                    if (rawText[firstArg] === '"' || rawText[firstArg] === "'") {
+                        const firstArgEnd = skipString(firstArg);
+                        const prefKey = unescapeJsString(rawText.slice(firstArg, firstArgEnd));
+                        let scan = firstArgEnd;
+                        let depth = 1;
+                        while (scan < n && depth > 0) {
+                            const c = rawText[scan];
+                            if (c === '"' || c === "'") { scan = skipString(scan); continue; }
+                            if (c === '/' && rawText[scan + 1] === '/') { scan = skipLineComment(scan); continue; }
+                            if (c === '/' && rawText[scan + 1] === '*') { scan = skipBlockComment(scan); continue; }
+                            if (c === '(') depth += 1;
+                            else if (c === ')') depth -= 1;
+                            scan += 1;
+                        }
+                        let afterStmt = scan;
+                        if (depth === 0) {
+                            while (afterStmt < n && (rawText[afterStmt] === ' ' || rawText[afterStmt] === '\t')) {
+                                afterStmt += 1;
+                            }
+                            if (rawText[afterStmt] === ';') afterStmt += 1;
+                        }
+                        if (SESSION_KEEP_PREF_KEYS.has(prefKey)) {
+                            // 若该语句独占所在行（前缀仅水平空白且后续至换行仅水平空白），连同整行缩进与末尾单个换行一并干净剥离
+                            let linePrefixStart = out.length;
+                            while (linePrefixStart > 0 && (out[linePrefixStart - 1] === ' ' || out[linePrefixStart - 1] === '\t')) {
+                                linePrefixStart -= 1;
+                            }
+                            const isAtLineStart = linePrefixStart === 0 || out[linePrefixStart - 1] === '\n';
+                            let trail = afterStmt;
+                            while (trail < n && (rawText[trail] === ' ' || rawText[trail] === '\t')) trail += 1;
+                            if (isAtLineStart && (trail >= n || rawText[trail] === '\n' || (rawText[trail] === '\r' && rawText[trail + 1] === '\n'))) {
+                                out = out.slice(0, linePrefixStart);
+                                if (rawText[trail] === '\r' && rawText[trail + 1] === '\n') trail += 2;
+                                else if (rawText[trail] === '\n') trail += 1;
+                                i = trail;
+                            } else {
+                                i = afterStmt;
+                            }
+                            continue;
+                        }
+                        out += rawText.slice(i, afterStmt);
+                        i = afterStmt;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        out += ch;
+        i += 1;
+    }
+    return out;
+}
+
+function sanitizeStaleSessionKeepPrefsInProfileDir(profileId, profilesDir = null) {
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const root = profilesDir || defaultAccountProfilesDir();
+    const profRoot = resolveSafeChildPath(root, profileId);
+    if (!profRoot || !fs.existsSync(profRoot)) return false;
+    let sanitizedAny = false;
+    for (const rel of ['prefs.js', path.join('browser-data', 'prefs.js'), path.join('native', 'prefs.js')]) {
+        const prefsPath = path.join(profRoot, rel);
+        if (!fs.existsSync(prefsPath)) continue;
+        try {
+            const raw = fs.readFileSync(prefsPath, 'utf8');
+            const filtered = stripConflictingSessionKeepPrefsText(raw);
+            if (filtered !== raw) {
+                atomicWriteFileSync(prefsPath, filtered, 0o600);
+                sanitizedAny = true;
+            }
+        } catch {
+            /* ignore unreadable prefs.js */
+        }
+    }
+    return sanitizedAny;
 }
 
 /**
@@ -114,17 +367,30 @@ export async function probeExit(proxyUrl, { log = () => {}, gapMs = 3000 } = {})
     return { state: second.state === 'DEAD' ? 'DEAD' : 'PROBE_ERROR', detail: second.detail };
 }
 
-/** 兜底：直接删掉该 profile 的租约目录（含 ~native-exit-unconfirmed 标记）。 */
-export function forceClearLeaseDir(profileId, log = () => {}) {
-    const fs = require('node:fs');
+function leaseCandidateDirs(profileId, profilesDir = null) {
+    if (!isSafeProfileId(profileId)) return [];
     const path = require('node:path');
     const os = require('node:os');
-    const dirs = [
-        process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~', profileId) : null,
-        process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~', profileId) : null,
-        path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~', profileId),
-        path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~', profileId),
+    const leaseRoots = [
+        profilesDir ? path.join(profilesDir, '.camoufox-leases~') : null,
+        process.env.CAMOUFOX_STORAGE_DIR ? path.join(process.env.CAMOUFOX_STORAGE_DIR, '.camoufox-leases~') : null,
+        process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~') : null,
+        process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~') : null,
+        path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~'),
+        path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~'),
     ].filter(Boolean);
+    const safeDirs = leaseRoots
+        .map((root) => resolveSafeChildPath(root, profileId))
+        .filter(Boolean);
+    return [...new Set(safeDirs)];
+}
+
+/** 兜底：直接删掉该 profile 的租约目录（含 ~native-exit-unconfirmed 标记）。 */
+export function forceClearLeaseDir(profileId, log = () => {}, rawOpts = {}) {
+    if (!isSafeProfileId(profileId)) return false;
+    const { profilesDir = null } = isPlainObject(rawOpts) ? rawOpts : {};
+    const fs = require('node:fs');
+    const dirs = leaseCandidateDirs(profileId, profilesDir);
     let any = false;
     for (const d of dirs) {
         if (!fs.existsSync(d)) continue;
@@ -177,22 +443,80 @@ function exitCountryFromTunnels({ group = null, proxy = null } = {}) {
     return null;
 }
 
+function resolveKnownCountryGeoSpec(countryCode) {
+    if (!countryCode) return null;
+    const code = String(countryCode).trim().toUpperCase();
+    if (!code) return null;
+    const matrix = COUNTRY_MATRIX[code];
+    if (matrix) {
+        return { country: code, timezone: matrix.timezone, languages: [...matrix.languages] };
+    }
+    const catalog = COUNTRY_GEO_PROFILE_CATALOG?.[code];
+    if (catalog) {
+        return {
+            country: code,
+            timezone: catalog.timeZone,
+            languages: normalizeLocaleList(catalog.primaryLang),
+        };
+    }
+    return null;
+}
+
+function isValidAcceptLanguageForLocales(rawAccept, expectedLocales) {
+    if (typeof rawAccept !== 'string' || !rawAccept || /\s/.test(rawAccept)) return false;
+    if (!Array.isArray(expectedLocales) || expectedLocales.length === 0) return false;
+    const rawParts = rawAccept.split(',');
+    if (rawParts.length !== expectedLocales.length) return false;
+    if (rawParts[0] !== expectedLocales[0]) return false;
+    let prevQ = 1.0;
+    for (let i = 1; i < expectedLocales.length; i += 1) {
+        const segs = rawParts[i].split(';');
+        if (segs.length !== 2) return false;
+        if (segs[0] !== expectedLocales[i]) return false;
+        if (!/^q=0\.\d{1,3}$/.test(segs[1])) return false;
+        const q = Number(segs[1].slice(2));
+        if (!(q > 0 && q < 1) || q > prevQ) return false;
+        prevQ = q;
+    }
+    return true;
+}
+
 /**
  * 复用已有 profile 时同步更新持久化 profile.json 的时区 / 语言 / 国家元数据，
  * 避免换出口或显式传入 timezoneId/locale 后继续沿用旧出口的 geo/locale。
  */
 export async function syncReusedProfileGeoMetadata(
     profileId,
-    { profilesDir = undefined, timezoneId = null, locale = null, country = null, exitGroup = null, proxy = null } = {},
+    rawOptions = {},
     clientMod = null,
 ) {
+    if (!isSafeProfileId(profileId)) {
+        return { updated: false, hasPersistedProxy: false };
+    }
+    const opts = isPlainObject(rawOptions) ? rawOptions : {};
+    const {
+        profilesDir = undefined,
+        timezoneId = null,
+        locale = null,
+        country = null,
+        exitGroup = null,
+        proxy = null,
+    } = opts;
+
     const fs = require('node:fs');
     const client = clientMod || await import('../../fingerprint/src/camoufox/client.js');
-    if (typeof client.getProfileMetadataPath !== 'function') return { updated: false, hasPersistedProxy: false };
+    if (!client || typeof client.getProfileMetadataPath !== 'function') {
+        return { updated: false, hasPersistedProxy: false };
+    }
 
-    const metaPath = profilesDir
-        ? client.getProfileMetadataPath(profileId, profilesDir)
-        : client.getProfileMetadataPath(profileId);
+    let metaPath = null;
+    try {
+        metaPath = profilesDir
+            ? client.getProfileMetadataPath(profileId, profilesDir)
+            : client.getProfileMetadataPath(profileId);
+    } catch {
+        return { updated: false, hasPersistedProxy: false };
+    }
     if (!metaPath || !fs.existsSync(metaPath)) return { updated: false, hasPersistedProxy: false };
 
     let existing;
@@ -201,21 +525,23 @@ export async function syncReusedProfileGeoMetadata(
     } catch {
         return { updated: false, hasPersistedProxy: false };
     }
-    if (!existing || typeof existing !== 'object') return { updated: false, hasPersistedProxy: false };
+    if (!isPlainObject(existing)) return { updated: false, hasPersistedProxy: false };
 
     const hasPersistedProxy = Boolean(existing.proxy);
-    const explicitCountry = country ? String(country).trim().toUpperCase() : null;
-    const inferredCountry = explicitCountry || exitCountryFromTunnels({ group: exitGroup, proxy });
-    const matrix = inferredCountry ? (COUNTRY_MATRIX[inferredCountry] || null) : null;
+    const explicitCountry = typeof country === 'string' && country.trim() ? country.trim().toUpperCase() : null;
+    const candidateCountry = explicitCountry || exitCountryFromTunnels({ group: exitGroup, proxy });
+    const geoSpec = resolveKnownCountryGeoSpec(candidateCountry);
+    const inferredCountry = geoSpec ? geoSpec.country : null;
 
     const existingCountry = existing.country ? String(existing.country).trim().toUpperCase() : null;
     const countryChanged = Boolean(inferredCountry && inferredCountry !== existingCountry);
 
-    const nextTimezone = timezoneId || (countryChanged && matrix ? matrix.timezone : null);
+    const cleanTimezoneId = typeof timezoneId === 'string' && timezoneId.trim() ? timezoneId.trim() : null;
+    const nextTimezone = cleanTimezoneId || (countryChanged && geoSpec ? geoSpec.timezone : null);
     const forcedLocales = normalizeLocaleList(locale);
     const nextLocales = forcedLocales.length
         ? forcedLocales
-        : (countryChanged && matrix ? [...matrix.languages] : []);
+        : (countryChanged && geoSpec ? [...geoSpec.languages] : []);
 
     if (!nextTimezone && !nextLocales.length && !countryChanged) {
         return { updated: false, hasPersistedProxy };
@@ -232,17 +558,14 @@ export async function syncReusedProfileGeoMetadata(
     if (nextLocales.length) {
         // 2026-12-12 的坑：这里以前拿「字符串」和「数组」直接比，每次复用都被判成变了，然后把 locale 改写成数组、
         // acceptLanguage 去掉 q 值写回去（'en-US,en;q=0.9' → 'en-US,en'）。同一台设备前后两次会话的 Accept-Language 不一样，
-        // yki539039 / kzw373718 复用打开后 15~18 分钟被 Google 登出。现在按语义比较：没变就一个字都不写；
-        // 已经被改坏过的（非首位的语言没有 q 值）在这里顺手按建号时的写法（0.9 起每次降 0.1）恢复。
+        // yki539039 / kzw373718 复用打开后 15~18 分钟被 Google 登出。现在按语义比较：没变且 acceptLanguage 规范合法就一个字都不写；
+        // 语言列表真变了（换出口国家）或旧 acceptLanguage 损坏（丢 q 值、q 值乱序/畸形、大小写/空白污染、截断失配）时按规范写法恢复。
         const lower = (arr) => arr.map((x) => String(x).toLowerCase());
         const sameLocales = (a, b) => JSON.stringify([...new Set(lower(normalizeLocaleList(a)))]) === JSON.stringify([...new Set(lower(b))]);
         const acceptLang = nextLocales.map((l, i) => (i === 0 ? l : l + ';q=' + Math.max(0.1, 0.9 - 0.1 * (i - 1)).toFixed(1))).join(',');
-        const normAcc = (v) => String(v || '').replace(/\s/g, '').toLowerCase();
-        const parts = normAcc(updated.acceptLanguage).split(',').filter(Boolean);
-        const acceptBroken = parts.length >= 2 && parts.slice(1).every((x) => !x.includes('q='));
+        const acceptBroken = !isValidAcceptLanguageForLocales(updated.acceptLanguage, nextLocales);
         const localeChanged = !sameLocales(updated.resolvedLanguages || updated.locale, nextLocales);
-        // 语言列表真变了（换出口国家）→ 按新语言重写；语言没变但旧值丢了 q 值 → 恢复成建号写法；其余情况一个字不动
-        const acceptChanged = localeChanged || (acceptBroken && normAcc(updated.acceptLanguage) !== normAcc(acceptLang));
+        const acceptChanged = localeChanged || (acceptBroken && updated.acceptLanguage !== acceptLang);
         if (localeChanged || updated.resolvedLocale !== nextLocales[0] || acceptChanged) {
             if (localeChanged) {
                 updated.locale = nextLocales.length > 1 ? nextLocales : nextLocales[0];
@@ -261,9 +584,7 @@ export async function syncReusedProfileGeoMetadata(
     if (!changed) return { updated: false, hasPersistedProxy };
 
     updated.updatedAt = new Date().toISOString();
-    const tmpPath = `${metaPath}.tmp-${process.pid}-${Date.now()}`;
-    fs.writeFileSync(tmpPath, JSON.stringify(updated, null, 2) + '\n', { mode: 0o600 });
-    fs.renameSync(tmpPath, metaPath);
+    atomicWriteFileSync(metaPath, JSON.stringify(updated, null, 2) + '\n', 0o600);
     return { updated: true, hasPersistedProxy, timezoneId: updated.timezoneId, locale: updated.locale, country: updated.country || null };
 }
 
@@ -286,28 +607,38 @@ export function exitGroupFromLedger(email) {
     return null;
 }
 
+function hasLiveLeaseOwner(profileId, profilesDir = null, killFn = process.kill) {
+    if (!isSafeProfileId(profileId)) return false;
+    const fs = require('node:fs');
+    for (const dir of leaseCandidateDirs(profileId, profilesDir)) {
+        if (!fs.existsSync(dir)) continue;
+        let entries = [];
+        try { entries = fs.readdirSync(dir); } catch { continue; }
+        for (const f of entries) {
+            if (!/^\d+-/.test(f)) continue;
+            const pid = Number(f.split('-')[0]);
+            if (isPidAlive(pid, killFn)) return true;
+        }
+    }
+    return false;
+}
+
 /**
  * 清掉死进程留下的 profile 租约（租约目录里标记文件名以 PID 开头）。
- * 只在 PID 确实不存在时删，避免误删正在跑的实例。
+ * 只在 PID 确实不存在（ESRCH）时删；跨 UID 活进程返回 EPERM 同样视为存活不清理。
  */
-export function clearStaleLease(profileId, log = () => {}) {
+export function clearStaleLease(profileId, log = () => {}, rawOpts = {}) {
+    if (!isSafeProfileId(profileId)) return false;
+    const { profilesDir = null, killFn = process.kill } = isPlainObject(rawOpts) ? rawOpts : {};
     try {
         const fs = require('node:fs');
-        const path = require('node:path');
-        const os = require('node:os');
-        const candidates = [
-            process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~', profileId) : null,
-            process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~', profileId) : null,
-            path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles', '.camoufox-leases~', profileId),
-            path.join(os.homedir(), '.camoufox-profiles', '.camoufox-leases~', profileId),
-        ].filter(Boolean);
+        const candidates = leaseCandidateDirs(profileId, profilesDir);
         for (const dir of candidates) {
             if (!fs.existsSync(dir)) continue;
             const markers = fs.readdirSync(dir).filter((f) => /^\d+-/.test(f));
             const alive = markers.some((f) => {
                 const pid = Number(f.split('-')[0]);
-                if (!pid) return false;
-                try { process.kill(pid, 0); return true; } catch { return false; }
+                return isPidAlive(pid, killFn);
             });
             if (alive) { log('租约仍被活进程持有，不清理'); return false; }
             fs.rmSync(dir, { recursive: true, force: true });
@@ -394,6 +725,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         ...(normalizedOptionProxy !== undefined ? { proxy: normalizedOptionProxy } : {}),
         ...(normalizedLocale.length ? { locale: normalizedLocale } : {}),
     }, Boolean(effectiveProxy)));
+    sanitizeStaleSessionKeepPrefsInProfileDir(profileId, baseLaunchOptions.profilesDir || null);
     log('已关闭浏览器的每日追踪者 cookie 清理（privacy.purge_trackers.enabled=false）');
 
     try {
@@ -439,10 +771,11 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         }
 
         const profilesDir = baseLaunchOptions.profilesDir || undefined;
-        const reuseOptions = mergeProxyHardeningPrefs(
+        sanitizeStaleSessionKeepPrefsInProfileDir(profileId, profilesDir || null);
+        const reuseOptions = mergeSessionKeepPrefs(mergeProxyHardeningPrefs(
             baseLaunchOptions,
             Boolean(effectiveProxy || geoSync.hasPersistedProxy),
-        );
+        ));
         const startOpts = profilesDir ? { ...reuseOptions, profilesDir } : { ...reuseOptions };
         const mgr = new CamoufoxProfile(profileId, startOpts);
         try {
@@ -454,10 +787,17 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
             // 两种都走"PID 已死才清"的自救，然后重试一次。
             const msg = String(startErr && startErr.message || '');
             const recoverable = /in use by an active owner/i.test(msg)
+                || /lease owner could not be verified/i.test(msg)
+                || /invalid camoufox profile lease/i.test(msg)
                 || startErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
                 || /native browser exit is unconfirmed/i.test(msg);
-            if (!recoverable) throw startErr;
-            if (!clearStaleLease(profileId, log) && !forceClearLeaseDir(profileId, log)) throw startErr;
+            if (!recoverable || hasLiveLeaseOwner(profileId, profilesDir || null)) throw startErr;
+            if (
+                !clearStaleLease(profileId, log, { profilesDir: profilesDir || null })
+                && !forceClearLeaseDir(profileId, log, { profilesDir: profilesDir || null })
+            ) {
+                throw startErr;
+            }
             const retry = new CamoufoxProfile(profileId, startOpts);
             await retry.start();
             return { session: retry, profileId, identityId: identity ? identity.identityId : null, reused: true, recovered: true };
@@ -466,10 +806,11 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
     }
 }
 
-/** 账号专属 profile 的存放目录（与 clearStaleLease 的默认候选一致） */
+/** 账号专属 profile 的存放目录（对齐 state-paths.js 的 CAMOUFOX_STORAGE_DIR / CAMOUFOX_PROFILES_DIR 优先级） */
 function defaultAccountProfilesDir() {
     const path = require('node:path');
     const os = require('node:os');
+    if (process.env.CAMOUFOX_STORAGE_DIR) return process.env.CAMOUFOX_STORAGE_DIR;
     if (process.env.CAMOUFOX_PROFILES_DIR) return process.env.CAMOUFOX_PROFILES_DIR;
     if (process.env.GMAIL_CREATOR_STATE_DIR) return path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles');
     return path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles');
@@ -479,11 +820,12 @@ function defaultAccountProfilesDir() {
  * 列出某个账号专属 profileId（acct-…）名下已有的原生 profile，按创建时间升序。
  * 两种都算：目录名本身就是这个 id（openAccountBrowser 新建的），或目录里 profile.json 的 title 等于它
  * （2026-12-12 之前的运维脚本每开一次浏览器就随机新建一个目录，标题写的就是 acct id）。
- * 返回 [{ id, created, stateBytes, cookies, deviceModel }]。
+ * 返回 [{ id, created, stateBytes, cookies, loginCookies, goodLoginCookies, deviceModel }]。
  */
-export function listNativeProfiles(acctProfileId, { profilesDir = null } = {}) {
+export function listNativeProfiles(acctProfileId, rawOpts = {}) {
     const fs = require('node:fs');
     const path = require('node:path');
+    const { profilesDir = null } = isPlainObject(rawOpts) ? rawOpts : {};
     const dir = profilesDir || defaultAccountProfilesDir();
     const out = [];
     let names = [];
@@ -493,40 +835,76 @@ export function listNativeProfiles(acctProfileId, { profilesDir = null } = {}) {
         if (!fs.existsSync(metaPath)) continue;
         let j;
         try { j = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch { continue; }
+        if (!isPlainObject(j)) continue;
         if (name !== String(acctProfileId) && String(j.title || '') !== String(acctProfileId)) continue;
         const st = path.join(dir, name, 'storage-state.json');
+        const goodSt = path.join(dir, name, 'storage-state.good.json');
         let stateBytes = 0, cookies = 0;
         try {
             stateBytes = fs.statSync(st).size;
-            cookies = (JSON.parse(fs.readFileSync(st, 'utf8')).cookies || []).length;
+            const parsed = JSON.parse(fs.readFileSync(st, 'utf8'));
+            cookies = Array.isArray(parsed?.cookies) ? parsed.cookies.length : 0;
         } catch { /* 还没有登录态文件 */ }
-        out.push({ id: name, created: String(j.createdAt || ''), stateBytes, cookies, deviceModel: j.deviceModel || null });
+        const loginCookies = countLoginCookies(st);
+        const goodLoginCookies = fs.existsSync(goodSt) ? countLoginCookies(goodSt) : 0;
+        out.push({
+            id: name,
+            created: String(j.createdAt || ''),
+            stateBytes,
+            cookies,
+            loginCookies,
+            goodLoginCookies,
+            deviceModel: j.deviceModel || null,
+        });
     }
     return out.sort((a, b) => (a.created < b.created ? -1 : a.created > b.created ? 1 : 0));
 }
 
 /**
  * 打开一个账号的浏览器，并保证「同一个账号永远是同一台设备、同一份登录态」。
- *   - 账号名下已有原生 profile（老脚本留下的随机目录）→ 认领最早那个带登录态的，走复用；
+ *   - 账号名下已有原生 profile（老脚本留下的随机目录）→ 认领最早那个带有效（或可从 .good.json 恢复）登录态的，走复用；
  *   - 名下还没有（新账号）→ 用账号推导的稳定 id 新建，之后每次打开都是复用。
  * 登录态不需要调用方保存或注入：启动时框架按 profile 自动加载 storage-state，正常 stop 时自动写回。
  * 返回 { session, profileId, nativeProfileId, reused, adopted }
  */
-export async function openAccountBrowser({ email, proxy = null, options = {}, log = () => {}, nativeProfileId = null, profilesDir = null }) {
+export async function openAccountBrowser(rawArgs = {}) {
+    const args = isPlainObject(rawArgs) ? rawArgs : {};
+    const {
+        email,
+        proxy = null,
+        options = {},
+        log = () => {},
+        nativeProfileId = null,
+        profilesDir = null,
+        skipProbe = false,
+    } = args;
     if (!email) throw new Error('openAccountBrowser 需要 email');
+    if (nativeProfileId !== null && nativeProfileId !== undefined && !isSafeProfileId(nativeProfileId)) {
+        throw Object.assign(new Error('非法 nativeProfileId: ' + String(nativeProfileId)), {
+            code: 'ERR_CAMOUFOX_PROFILE_ID_INVALID',
+        });
+    }
+    const safeOptions = isPlainObject(options) ? options : {};
+    const effectiveProfilesDir = profilesDir || safeOptions.profilesDir || null;
     const acctId = profileIdForAccount(email);
-    const existing = listNativeProfiles(acctId, { profilesDir });
+    const existing = listNativeProfiles(acctId, { profilesDir: effectiveProfilesDir });
     let pick = nativeProfileId || null;
     if (!pick) {
+        const withLogin = existing.filter((x) => (x.loginCookies || 0) > 0 || (x.goodLoginCookies || 0) > 0);
         const withState = existing.filter((x) => x.stateBytes > 100);
-        pick = (withState[0] || existing[0] || { id: acctId }).id;
+        pick = (withLogin[0] || withState[0] || existing[0] || { id: acctId }).id;
     }
     const adopted = pick !== acctId;
     if (adopted) log('账号 ' + acctId + ' 认领原生 profile ' + pick + '（名下已有 ' + existing.length + ' 个，取最早带登录态的那个）');
     else log('账号 ' + acctId + ' 用稳定 id 作为 profile，之后每次打开都复用');
     // 打开前先看看当前登录态是不是已经空了（被登出后又被落盘），是就用最后一份好的恢复
-    restoreGoodStorageState(pick, { log });
-    const r = await openAccountProfile({ key: email, proxy, options: { ...options, profileId: pick }, log });
+    restoreGoodStorageState(pick, { profilesDir: effectiveProfilesDir, log });
+    const mergedOptions = {
+        ...safeOptions,
+        ...(effectiveProfilesDir ? { profilesDir: effectiveProfilesDir } : {}),
+        profileId: pick,
+    };
+    const r = await openAccountProfile({ key: email, proxy, options: mergedOptions, log, skipProbe });
     return { ...r, nativeProfileId: pick, adopted };
 }
 
@@ -589,45 +967,93 @@ export async function judgeExit(record, current, log = () => {}) {
 }
 
 const LOGIN_COOKIE_PREFIXES = ['SID', 'HSID', 'SSID', 'APISID', 'SAPISID', '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PSIDTS', 'LSID'];
+const GOOGLE_AUTH_DOMAIN_RE = /(?:^|\.)(?:google\.com|google\.[a-z]{2,3}(?:\.[a-z]{2})?|youtube\.com|googleusercontent\.com)$/i;
 
-/** 一份登录态里「登录 cookie」的条数（SID 家族）；0 就是已经登出 */
+function countLoginCookiesFromRawText(rawText) {
+    try {
+        const parsed = JSON.parse(rawText);
+        const cookies = Array.isArray(parsed?.cookies) ? parsed.cookies : [];
+        let count = 0;
+        for (const c of cookies) {
+            if (!c || typeof c !== 'object') continue;
+            const name = String(c.name || '');
+            const value = c.value !== undefined && c.value !== null ? String(c.value) : '';
+            if (!name || !value) continue;
+            if (c.domain !== undefined && c.domain !== null && String(c.domain).trim() !== '') {
+                if (!GOOGLE_AUTH_DOMAIN_RE.test(String(c.domain).trim())) continue;
+            }
+            if (LOGIN_COOKIE_PREFIXES.some((p) => name.startsWith(p))) {
+                count += 1;
+            }
+        }
+        return count;
+    } catch {
+        return 0;
+    }
+}
+
+/** 一份登录态里「有效 Google 登录 cookie」的条数（SID 家族）；0 就是已经登出 */
 export function countLoginCookies(statePath) {
     try {
-        const cookies = JSON.parse(require('node:fs').readFileSync(statePath, 'utf8')).cookies || [];
-        return cookies.filter((c) => LOGIN_COOKIE_PREFIXES.some((p) => String(c.name || '').startsWith(p))).length;
-    } catch { return 0; }
+        return countLoginCookiesFromRawText(require('node:fs').readFileSync(statePath, 'utf8'));
+    } catch {
+        return 0;
+    }
 }
 
 function statePaths(nativeProfileId, profilesDir = null) {
     const path = require('node:path');
     const dir = profilesDir || defaultAccountProfilesDir();
-    return { dir, cur: path.join(dir, nativeProfileId, 'storage-state.json'), good: path.join(dir, nativeProfileId, 'storage-state.good.json') };
+    const profDir = resolveSafeChildPath(dir, nativeProfileId);
+    if (!profDir) return null;
+    return { dir, cur: path.join(profDir, 'storage-state.json'), good: path.join(profDir, 'storage-state.good.json') };
 }
 
 /**
  * 「最后一份好的」保护 —— 保存之后调用。
  * 2026-12-12 的教训：yki539039 在浏览器开着时被 Google 登出，周期落盘把 37 条登录 cookie 的那份直接覆盖成了 3 条登出态，
- * 关闭时那份好的再也找不回。所以：这一份还登录着（登录 cookie 够多）才更新 .good.json；已经登出就不动它。
+ * 关闭时那份好的再也找不回。所以：这一份还登录着（登录 cookie 够多）才原子更新 .good.json；已经登出就不动它。
  */
-export function trackGoodStorageState(nativeProfileId, { minSid = 6, profilesDir = null } = {}) {
+export function trackGoodStorageState(nativeProfileId, rawOpts = {}) {
     const fs = require('node:fs');
-    const { cur, good } = statePaths(nativeProfileId, profilesDir);
+    const { minSid = 6, profilesDir = null } = isPlainObject(rawOpts) ? rawOpts : {};
+    const paths = statePaths(nativeProfileId, profilesDir);
+    if (!paths) return { kept: false, sid: 0 };
+    const { cur, good } = paths;
     if (!fs.existsSync(cur)) return { kept: false, sid: 0 };
-    const sid = countLoginCookies(cur);
-    if (sid >= minSid) { fs.copyFileSync(cur, good); fs.chmodSync(good, 0o600); return { kept: true, sid }; }
+    let curBuf;
+    try {
+        curBuf = fs.readFileSync(cur);
+    } catch {
+        return { kept: false, sid: 0 };
+    }
+    const sid = countLoginCookiesFromRawText(curBuf.toString('utf8'));
+    if (sid >= minSid) {
+        atomicWriteFileSync(good, curBuf, 0o600);
+        return { kept: true, sid };
+    }
     return { kept: false, sid, goodSid: fs.existsSync(good) ? countLoginCookies(good) : 0 };
 }
 
-/** 打开之前调用：当前登录态已经空了、而 .good.json 还有一份好的，就用好的恢复 */
-export function restoreGoodStorageState(nativeProfileId, { minSid = 6, profilesDir = null, log = () => {} } = {}) {
+/** 打开之前调用：当前登录态已经空了、而 .good.json 还有一份好的，就原子用好的恢复 */
+export function restoreGoodStorageState(nativeProfileId, rawOpts = {}) {
     const fs = require('node:fs');
-    const { cur, good } = statePaths(nativeProfileId, profilesDir);
+    const { minSid = 6, profilesDir = null, log = () => {} } = isPlainObject(rawOpts) ? rawOpts : {};
+    const paths = statePaths(nativeProfileId, profilesDir);
+    if (!paths) return false;
+    const { cur, good } = paths;
     if (!fs.existsSync(good)) return false;
     const curSid = countLoginCookies(cur);
     if (curSid >= minSid) return false;
-    const goodSid = countLoginCookies(good);
+    let goodBuf;
+    try {
+        goodBuf = fs.readFileSync(good);
+    } catch {
+        return false;
+    }
+    const goodSid = countLoginCookiesFromRawText(goodBuf.toString('utf8'));
     if (goodSid < minSid) return false;
-    fs.copyFileSync(good, cur); fs.chmodSync(cur, 0o600);
+    atomicWriteFileSync(cur, goodBuf, 0o600);
     log('当前登录态只剩 ' + curSid + ' 条登录 cookie，用最后一份好的（' + goodSid + ' 条）恢复');
     return true;
 }
@@ -639,8 +1065,8 @@ export function restoreGoodStorageState(nativeProfileId, { minSid = 6, profilesD
  * 这里改成：cookie 用 context.cookies() 直接取，localStorage 从已经开着的页面里读，一个新标签页都不开。
  * 写出的文件格式和 Playwright 的 storageState 一致，框架下次启动照样能加载。
  */
-export async function saveLoginState(session, { page = null } = {}) {
-    const fs = require('node:fs');
+export async function saveLoginState(session, rawOpts = {}) {
+    const { page = null, profilesDir = null } = isPlainObject(rawOpts) ? rawOpts : {};
     const context = session && session.context;
     if (!context) throw new Error('saveLoginState: 浏览器上下文不存在');
     const cookies = await context.cookies();
@@ -663,9 +1089,21 @@ export async function saveLoginState(session, { page = null } = {}) {
             origins.push({ origin, localStorage });
         } catch { /* 页面正在跳转时读不到，下一次保存再读 */ }
     }
-    const { cur } = statePaths(session.profileId);
-    const tmp = cur + '.tmp';
-    fs.writeFileSync(tmp, JSON.stringify({ cookies, origins }, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, cur);
+    const sessionProfilesDir = profilesDir
+        || (isPlainObject(session.options) && session.options.profilesDir)
+        || null;
+    let cur = (typeof session.storageStatePath === 'string' && session.storageStatePath.trim() && !session.storageStatePath.includes('\0'))
+        ? session.storageStatePath.trim()
+        : null;
+    if (!cur) {
+        const resolvedPaths = statePaths(session.profileId, sessionProfilesDir);
+        if (!resolvedPaths) {
+            throw Object.assign(new Error('saveLoginState: 非法 profileId'), {
+                code: 'ERR_CAMOUFOX_PROFILE_ID_INVALID',
+            });
+        }
+        cur = resolvedPaths.cur;
+    }
+    atomicWriteFileSync(cur, JSON.stringify({ cookies, origins }, null, 2), 0o600);
     return { path: cur, cookies: cookies.length, origins: origins.length };
 }

@@ -775,53 +775,103 @@ function resolveProfileCameraOptions(profile) {
 }
 
 function sanitizeProxyForTelemetry(proxy) {
-    if (!proxy || typeof proxy !== 'object') return null;
-    const redactUrlCreds = (raw) => {
-        if (typeof raw !== 'string' || !raw) return raw ?? null;
-        return raw.replace(/([a-z][a-z0-9+.-]*:\/\/)([^/@\s]+)@/gi, '$1[redacted]@');
+    if (!proxy || typeof proxy !== 'object' || Array.isArray(proxy)) return null;
+    const proxySensitiveKeyRe = /^(?:(?:proxy[_-]?)?pass(?:word|wd)?|pwd|(?:proxy[_-]?)?user(?:name)?|(?:client[_-]?|app[_-]?)?secret(?:s)?|(?:(?:x[_-]?)?(?:access|refresh|id|auth|session|bearer|csrf|xsrf|api|proxy|client|sync)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|auth|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id|private[_-]?key)$/i;
+    const redactUrlField = (raw) => {
+        if (raw === null || raw === undefined) return null;
+        if (raw === '') return '';
+        return sanitizeTelemetryText(raw, 260);
     };
-    const out = { ...proxy };
-    if ('username' in out && out.username) out.username = '[redacted]';
-    if ('password' in out && out.password) out.password = '[redacted]';
-    if ('server' in out) out.server = redactUrlCreds(out.server);
-    if ('url' in out) out.url = redactUrlCreds(out.url);
-    if ('rotate_url' in out) out.rotate_url = redactUrlCreds(out.rotate_url);
-    if ('checker_url' in out) out.checker_url = redactUrlCreds(out.checker_url);
+    const out = {};
+    let keys = [];
+    try {
+        keys = Object.keys(proxy);
+    } catch {
+        return null;
+    }
+    for (const k of keys) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        let val;
+        try {
+            val = proxy[k];
+        } catch {
+            val = '[unserializable]';
+        }
+        if (proxySensitiveKeyRe.test(k)) {
+            val = val ? '[redacted]' : val;
+        }
+        Object.defineProperty(out, k, {
+            value: val,
+            enumerable: true,
+            writable: true,
+            configurable: true
+        });
+    }
+    if ('host' in out && out.host !== null && out.host !== undefined && out.host !== '') {
+        out.host = sanitizeTelemetryHost(out.host);
+    }
+    if ('name' in out && typeof out.name === 'string' && out.name) {
+        out.name = sanitizeTelemetryText(out.name, 160);
+    }
+    if ('server' in out) out.server = redactUrlField(out.server);
+    if ('url' in out) out.url = redactUrlField(out.url);
+    if ('rotate_url' in out) out.rotate_url = redactUrlField(out.rotate_url);
+    if ('checker_url' in out) out.checker_url = redactUrlField(out.checker_url);
     return out;
 }
 
 function sanitizeTelemetryProfileName(rawName) {
-    if (rawName === null || rawName === undefined) return '';
-    const stripped = String(rawName).replace(/(\b[a-z][a-z0-9+.-]{1,15}:\/\/[^\s'"<>?#]+)[?#][^\s'"<>)]*/gi, '$1');
-    return sanitizeTelemetryText(stripped, 120);
+    if (rawName === null || rawName === undefined || typeof rawName === 'symbol') return '';
+    return sanitizeTelemetryText(rawName, 120);
 }
 
 function sanitizeTelemetryHost(rawHost) {
-    if (rawHost === null || rawHost === undefined) return '';
-    const trimmed = String(rawHost).trim();
+    if (rawHost === null || rawHost === undefined || typeof rawHost === 'symbol') return '';
+    let rawStr = '';
+    if (typeof rawHost === 'string') {
+        rawStr = rawHost;
+    } else if (typeof rawHost === 'number') {
+        rawStr = Number.isFinite(rawHost) ? String(rawHost) : '';
+    } else if (typeof rawHost === 'boolean' || typeof rawHost === 'bigint') {
+        rawStr = String(rawHost);
+    } else if (typeof rawHost === 'object') {
+        try {
+            if (typeof URL !== 'undefined' && rawHost instanceof URL) {
+                rawStr = typeof rawHost.href === 'string' ? rawHost.href : '';
+            } else {
+                const s = String(rawHost);
+                rawStr = s === '[object Object]' ? '' : s;
+            }
+        } catch {
+            rawStr = '';
+        }
+    }
+    const trimmed = rawStr.trim();
     if (!trimmed) return '';
-    let candidate = trimmed;
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(candidate)) {
-        try {
-            const parsed = new URL(candidate);
-            candidate = parsed.hostname || '';
-        } catch {
-            candidate = candidate.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '');
-        }
-    } else if (candidate.includes('@') || candidate.includes('/') || candidate.includes('?') || candidate.includes('#')) {
-        try {
-            const parsed = new URL(`http://${candidate}`);
-            candidate = parsed.hostname || '';
-        } catch {
-            const atIdx = candidate.lastIndexOf('@');
-            if (atIdx !== -1) candidate = candidate.slice(atIdx + 1);
-            candidate = candidate.split(/[/?#]/)[0];
-        }
+    let candidate = trimmed.length > 16384 ? trimmed.slice(0, 16384) : trimmed;
+    const schemeSep = candidate.indexOf('://');
+    if (schemeSep !== -1 && !/[/?#@\s]/.test(candidate.slice(0, schemeSep))) {
+        candidate = candidate.slice(schemeSep + 3);
+    }
+    const authCut = candidate.search(/[/?#\\\s'"<>|,;)\}]/);
+    if (authCut !== -1) {
+        candidate = candidate.slice(0, authCut);
+    }
+    const atIdx = candidate.lastIndexOf('@');
+    if (atIdx !== -1) {
+        candidate = candidate.slice(atIdx + 1);
     }
     if (candidate.startsWith('[') && candidate.includes(']')) {
         candidate = candidate.slice(1, candidate.indexOf(']'));
     } else if (candidate.indexOf(':') !== -1 && candidate.indexOf(':') === candidate.lastIndexOf(':')) {
         candidate = candidate.slice(0, candidate.indexOf(':'));
+    }
+    const pctIdx = candidate.indexOf('%');
+    if (pctIdx !== -1) {
+        candidate = candidate.slice(0, pctIdx);
+    }
+    while (candidate.endsWith('.')) {
+        candidate = candidate.slice(0, -1);
     }
     return sanitizeTelemetryText(candidate, 120);
 }
@@ -2295,14 +2345,19 @@ async function ensureProxyIpReputationBeforeLaunch(
     }
     const exitIp = String(proxy.last_ip || '').trim();
     const cached = proxy.last_reputation;
+    const cachedCheckedAtMs = cached && typeof cached === 'object' && cached.checkedAt
+        ? Date.parse(cached.checkedAt)
+        : Number.NaN;
+    const cachedElapsedMs = Date.now() - cachedCheckedAtMs;
     if (
         !force &&
         cached &&
         typeof cached === 'object' &&
         (cached.schemaVersion ?? 1) >= 2 &&
         (!exitIp || cached.ip === exitIp) &&
-        cached.checkedAt &&
-        Date.now() - Date.parse(cached.checkedAt) < cacheTtlMs
+        Number.isFinite(cachedElapsedMs) &&
+        cachedElapsedMs >= 0 &&
+        cachedElapsedMs < cacheTtlMs
     ) {
         return cached;
     }
@@ -6382,7 +6437,7 @@ async function buildCamoufoxLaunchBundle({
         const allowedFonts = Array.isArray(OS_FONT_CATALOG[preset.os]) ? OS_FONT_CATALOG[preset.os].join(', ') : '';
         return {
             env: buildSanitizedDesktopBrowserEnv({}, { ...geoLocale, profileTmpDir, display, cloudMode }),
-            firefoxUserPrefs: {
+            firefoxUserPrefs: applyDeterministicCanvasNoisePrefs({
                 ...baseFirefoxPrefs,
                 ...interactiveHistoryAndSessionPrefs,
                 'general.cpu_identity': cpuIdentityCode,
@@ -6393,7 +6448,7 @@ async function buildCamoufoxLaunchBundle({
                 'general.useragent.override': fallbackUa,
                 'layout.css.devPixelsPerPx': fallbackGeometry.devPixelsPerPx,
                 ...(allowedFonts ? { 'font.system.whitelist': allowedFonts } : {})
-            },
+            }, Boolean(canvasNoiseOpt)),
             effectiveWebglVendor: donorTuple[0] || geoLocale.effectiveGpuVendor,
             effectiveWebglRenderer: donorTuple[1] || geoLocale.effectiveGpuRenderer,
             canvasNoiseActive: Boolean(canvasNoiseOpt),
@@ -7183,17 +7238,22 @@ function buildVpnEffectiveTelemetrySnapshot({
     ipReputation,
     ipv4OnlyProxy
 } = {}) {
-    const proxyBound = Boolean(proxy && proxy.host && proxy.port);
+    const safeProxyHost = proxy?.host ? (sanitizeTelemetryHost(proxy.host) || null) : null;
+    const proxyBound = Boolean(proxy && safeProxyHost && proxy.port);
     const expectedExitIp = isVerifiedPublicExitIpv4(proxy) ? String(proxy.last_ip).trim() : null;
     const observedExitIp = typeof ipReputation?.ip === 'string' && ipReputation.ip.trim()
-        ? ipReputation.ip.trim()
+        ? (sanitizeTelemetryHost(ipReputation.ip.trim()) || null)
         : null;
     const exitIpVerified = proxyBound
         ? Boolean(observedExitIp && (!expectedExitIp || observedExitIp === expectedExitIp))
         : null;
     const exitIpMismatch = Boolean(proxyBound && expectedExitIp && observedExitIp && observedExitIp !== expectedExitIp);
-    const activeEngine = relay?.engine || (proxyBound ? 'direct-proxy' : 'direct-no-proxy');
+    const cleanRelayEngine = relay?.engine ? sanitizeTelemetryText(relay.engine, 48) : '';
+    const activeEngine = cleanRelayEngine || (proxyBound ? 'direct-proxy' : 'direct-no-proxy');
     const fallbackFromNetd = Boolean(relay?.fallbackFromNetd);
+    const safeFallbackReason = relay?.fallbackReason
+        ? (sanitizeTelemetryText(relay.fallbackReason, 240) || null)
+        : null;
     const prefs = launchBundle?.firefoxUserPrefs || {};
     const failoverDirectDisabled = prefs['network.proxy.failover_direct'] === false;
     const socksRemoteDns = prefs['network.proxy.socks_remote_dns'] === true;
@@ -7205,28 +7265,36 @@ function buildVpnEffectiveTelemetrySnapshot({
         : (!relay || !relay.port || exitIpMismatch)
             ? 'error'
             : (fallbackFromNetd || !observedExitIp ? 'warn' : 'info');
+    const safePresetId = preset?.presetId ? (sanitizeTelemetryText(preset.presetId, 96) || null) : null;
+    const safeCountry = (ipReputation?.country || geoLocale?.country)
+        ? (sanitizeTelemetryText(ipReputation?.country || geoLocale?.country, 32) || null)
+        : null;
     return {
         level,
         message: !proxyBound
-            ? `VPN/Proxy direct mode (${preset?.presetId || 'unknown'})`
-            : `VPN/Proxy ${vpnEffective ? 'EFFECTIVE' : (fallbackFromNetd ? 'DEGRADED(fallback)' : 'UNVERIFIED')} engine=${activeEngine} exit=${observedExitIp || expectedExitIp || 'unknown'} country=${ipReputation?.country || geoLocale?.country || 'unknown'}`,
+            ? `VPN/Proxy direct mode (${safePresetId || 'unknown'})`
+            : `VPN/Proxy ${vpnEffective ? 'EFFECTIVE' : (fallbackFromNetd ? 'DEGRADED(fallback)' : 'UNVERIFIED')} engine=${activeEngine} exit=${observedExitIp || expectedExitIp || 'unknown'} country=${safeCountry || 'unknown'}`,
         context: {
-            profileId: profile?.id || null,
-            presetId: preset?.presetId || null,
-            os: preset?.os || null,
+            profileId: profile?.id ? (sanitizeTelemetryText(profile.id, 96) || null) : null,
+            presetId: safePresetId,
+            os: preset?.os ? (sanitizeTelemetryText(preset.os, 32) || null) : null,
             proxyBound,
-            proxyKind: proxy?.kind || null,
-            proxyHost: proxy?.host || null,
-            proxyPort: proxy?.port ?? null,
-            requestedEngine: effectiveNetworkConfig?.engine || null,
+            proxyKind: proxy?.kind ? (sanitizeTelemetryText(proxy.kind, 32) || null) : null,
+            proxyHost: safeProxyHost,
+            proxyPort: typeof proxy?.port === 'number' && Number.isFinite(proxy.port) ? proxy.port : (proxy?.port ?? null),
+            requestedEngine: effectiveNetworkConfig?.engine ? (sanitizeTelemetryText(effectiveNetworkConfig.engine, 48) || null) : null,
             activeEngine,
             fallbackFromNetd,
-            fallbackReason: relay?.fallbackReason || null,
-            dnsDisguise: relay?.dnsDisguise || effectiveNetworkConfig?.dns_disguise || null,
-            dnsMode: relay?.dnsMode || null,
+            fallbackReason: safeFallbackReason,
+            dnsDisguise: (relay?.dnsDisguise || effectiveNetworkConfig?.dns_disguise)
+                ? (sanitizeTelemetryText(relay?.dnsDisguise || effectiveNetworkConfig?.dns_disguise, 64) || null)
+                : null,
+            dnsMode: relay?.dnsMode ? (sanitizeTelemetryText(relay.dnsMode, 64) || null) : null,
             dnsStubActive: Boolean(relay?.dnsStubPort),
             dohActive: Boolean(relay?.dohPort),
-            udpMode: relay?.udpMode || effectiveNetworkConfig?.udp_mode || null,
+            udpMode: (relay?.udpMode || effectiveNetworkConfig?.udp_mode)
+                ? (sanitizeTelemetryText(relay?.udpMode || effectiveNetworkConfig?.udp_mode, 48) || null)
+                : null,
             udpSupported: Boolean(relay?.udpSupported),
             ipv4Only: Boolean(ipv4OnlyProxy),
             failoverDirectDisabled,
@@ -7235,10 +7303,12 @@ function buildVpnEffectiveTelemetrySnapshot({
             observedExitIp,
             exitIpVerified,
             exitIpMismatch,
-            exitCountry: ipReputation?.country || geoLocale?.country || null,
-            exitTimezone: ipReputation?.timezone || geoLocale?.timezone || null,
+            exitCountry: safeCountry,
+            exitTimezone: (ipReputation?.timezone || geoLocale?.timezone)
+                ? (sanitizeTelemetryText(ipReputation?.timezone || geoLocale?.timezone, 64) || null)
+                : null,
             ipScore: typeof ipReputation?.score === 'number' ? ipReputation.score : null,
-            ipVerdict: ipReputation?.verdict || null,
+            ipVerdict: ipReputation?.verdict ? (sanitizeTelemetryText(ipReputation.verdict, 48) || null) : null,
             vpnEffective
         }
     };
@@ -8553,8 +8623,11 @@ async function translateProfileActivePage(state, { profileId, targetLang = 'zh-C
     };
 }
 
-async function captureProfilePageDiagnostic(state, { profileId, source = 'hud', timeoutMs } = {}) {
-    const id = String(profileId || '').trim();
+async function captureProfilePageDiagnostic(state, rawParams = {}) {
+    const { profileId, source = 'hud', timeoutMs } = (rawParams && typeof rawParams === 'object') ? rawParams : {};
+    const id = typeof profileId === 'string'
+        ? profileId.trim()
+        : (typeof profileId === 'number' && Number.isFinite(profileId) ? String(profileId) : '');
     if (!id) throw new RpcError(400, '缺少环境 ID');
     const session = activeLocalProcesses.get(id);
     if (!session || session.closing) {
@@ -8567,12 +8640,15 @@ async function captureProfilePageDiagnostic(state, { profileId, source = 'hud', 
     const safeSource = sanitizeTelemetryText(source || 'hud', 40) || 'hud';
     const safeProfileName = sanitizeTelemetryProfileName(session.profileName);
     const safeProfileLabel = safeProfileName || sanitizeTelemetryText(id, 96);
-    const observer = session.telemetryObserver || createProfileTelemetryObserver({
-        profileId: session.profileId || id,
-        profileName: safeProfileName,
-        proxySummary: buildTelemetryProxySummary({ proxy: session.networkProxy, relay: session.relay }),
-        emitEvent: null
-    });
+    const existingObserver = session.telemetryObserver;
+    const observer = (existingObserver && typeof existingObserver.captureActivePageDiagnostic === 'function')
+        ? existingObserver
+        : createProfileTelemetryObserver({
+            profileId: session.profileId || id,
+            profileName: safeProfileName,
+            proxySummary: buildTelemetryProxySummary({ proxy: session.networkProxy, relay: session.relay }),
+            emitEvent: null
+        });
 
     let recentNetdLines = [];
     try {
@@ -8580,17 +8656,42 @@ async function captureProfilePageDiagnostic(state, { profileId, source = 'hud', 
         if (Array.isArray(lines)) recentNetdLines = lines;
     } catch { /* ignore */ }
 
-    const diagResult = await observer.captureActivePageDiagnostic(session.pwContext, {
-        vpnEffective: session.lastVpnTelemetry || null,
-        selfAudit: session.lastSelfAudit || null,
-        recentNetdLines,
-        source: safeSource,
-        ...(Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? { timeoutMs: Number(timeoutMs) } : {})
-    });
+    const parsedTimeoutMs = typeof timeoutMs === 'number'
+        ? timeoutMs
+        : (typeof timeoutMs === 'string' && timeoutMs.trim() ? Number(timeoutMs) : Number.NaN);
+
+    let diagResult = null;
+    if (typeof observer?.captureActivePageDiagnostic === 'function') {
+        try {
+            diagResult = await observer.captureActivePageDiagnostic(session.pwContext, {
+                vpnEffective: session.lastVpnTelemetry || null,
+                selfAudit: session.lastSelfAudit || null,
+                recentNetdLines,
+                source: safeSource,
+                ...(Number.isFinite(parsedTimeoutMs) && parsedTimeoutMs > 0 ? { timeoutMs: parsedTimeoutMs } : {})
+            });
+        } catch (err) {
+            diagResult = {
+                ok: false,
+                code: 'diagnostic_eval_failed',
+                error: sanitizeTelemetryText(err?.message || '页面只读抓拍失败', 200) || '页面只读抓拍失败'
+            };
+        }
+    } else {
+        diagResult = {
+            ok: false,
+            code: 'diagnostic_eval_failed',
+            error: '页面只读抓拍失败'
+        };
+    }
 
     if (!diagResult || !diagResult.ok) {
-        const code = diagResult?.code || 'diagnostic_eval_failed';
-        const message = diagResult?.error || (code === 'no_web_page' ? '当前窗口没有打开可诊断的网页标签' : '页面只读抓拍失败');
+        const rawCode = diagResult?.code;
+        const code = (typeof rawCode === 'string' && rawCode.trim())
+            ? sanitizeTelemetryText(rawCode, 64)
+            : 'diagnostic_eval_failed';
+        const cleanErr = diagResult?.error ? sanitizeTelemetryText(diagResult.error, 200) : '';
+        const message = cleanErr || (code === 'no_web_page' ? '当前窗口没有打开可诊断的网页标签' : '页面只读抓拍失败');
         return {
             ok: false,
             code,
@@ -8815,6 +8916,242 @@ async function launchLocalBrowserWindow(profile, preset, proxy, profilesDir, net
     return promise;
 }
 
+function stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex) {
+    if (typeof rawPrefs !== 'string' || rawPrefs.length === 0) return '';
+    const src = rawPrefs;
+    const len = src.length;
+    const isIdentChar = (c) =>
+        (c >= 48 && c <= 57) ||
+        (c >= 65 && c <= 90) ||
+        (c >= 97 && c <= 122) ||
+        c === 95 ||
+        c === 36;
+
+    const skipWsAndComments = (startPos) => {
+        let pos = startPos;
+        while (pos < len) {
+            const c = src.charCodeAt(pos);
+            if (c === 32 || c === 9 || c === 13 || c === 10) {
+                pos += 1;
+                continue;
+            }
+            if (c === 47 && src.charCodeAt(pos + 1) === 47) {
+                pos += 2;
+                while (pos < len && src.charCodeAt(pos) !== 10) pos += 1;
+                continue;
+            }
+            if (c === 47 && src.charCodeAt(pos + 1) === 42) {
+                const closeIdx = src.indexOf('*/', pos + 2);
+                pos = closeIdx === -1 ? len : closeIdx + 2;
+                continue;
+            }
+            break;
+        }
+        return pos;
+    };
+
+    const readQuotedString = (quotePos) => {
+        const quoteCode = src.charCodeAt(quotePos);
+        let p = quotePos + 1;
+        let outStr = '';
+        let chunkStart = p;
+        while (p < len) {
+            const c = src.charCodeAt(p);
+            if (c === 92) {
+                if (p > chunkStart) outStr += src.slice(chunkStart, p);
+                if (p + 1 >= len) {
+                    return { closed: false, end: len, value: outStr };
+                }
+                const esc = src.charAt(p + 1);
+                if (esc === 'n') outStr += '\n';
+                else if (esc === 'r') outStr += '\r';
+                else if (esc === 't') outStr += '\t';
+                else outStr += esc;
+                p += 2;
+                chunkStart = p;
+                continue;
+            }
+            if (c === quoteCode) {
+                if (p > chunkStart) outStr += src.slice(chunkStart, p);
+                return { closed: true, end: p + 1, value: outStr };
+            }
+            p += 1;
+        }
+        if (p > chunkStart) outStr += src.slice(chunkStart, p);
+        return { closed: false, end: len, value: outStr };
+    };
+
+    const out = [];
+    let cursor = 0;
+    let i = 0;
+
+    while (i < len) {
+        const ch = src.charCodeAt(i);
+
+        // Single-line // comments or Mozilla # header comment lines
+        if (
+            (ch === 47 && src.charCodeAt(i + 1) === 47) ||
+            (ch === 35 && (i === 0 || src.charCodeAt(i - 1) === 10 || src.charCodeAt(i - 1) === 13))
+        ) {
+            i += 1;
+            while (i < len && src.charCodeAt(i) !== 10) i += 1;
+            continue;
+        }
+
+        // Multi-line /* ... */ comments
+        if (ch === 47 && src.charCodeAt(i + 1) === 42) {
+            const closeIdx = src.indexOf('*/', i + 2);
+            i = closeIdx === -1 ? len : closeIdx + 2;
+            continue;
+        }
+
+        // String literals outside pref statements
+        if (ch === 34 || ch === 39) {
+            i = readQuotedString(i).end;
+            continue;
+        }
+
+        // Candidate pref call identifier
+        if (
+            ((ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch === 95) &&
+            (i === 0 || (!isIdentChar(src.charCodeAt(i - 1)) && src.charCodeAt(i - 1) !== 46))
+        ) {
+            let idEnd = i + 1;
+            while (idEnd < len && isIdentChar(src.charCodeAt(idEnd))) idEnd += 1;
+            const ident = src.slice(i, idEnd);
+            if (
+                ident === 'user_pref' ||
+                ident === 'pref' ||
+                ident === 'sticky_pref' ||
+                ident === 'lockPref'
+            ) {
+                const openParenPos = skipWsAndComments(idEnd);
+                if (openParenPos < len && src.charCodeAt(openParenPos) === 40) {
+                    const keyArgPos = skipWsAndComments(openParenPos + 1);
+                    if (
+                        keyArgPos < len &&
+                        (src.charCodeAt(keyArgPos) === 34 || src.charCodeAt(keyArgPos) === 39)
+                    ) {
+                        const keyParsed = readQuotedString(keyArgPos);
+                        let p = keyParsed.end;
+                        let depth = 1;
+                        while (p < len && depth > 0) {
+                            const pc = src.charCodeAt(p);
+                            if (pc === 34 || pc === 39) {
+                                p = readQuotedString(p).end;
+                                continue;
+                            }
+                            if (pc === 47 && src.charCodeAt(p + 1) === 47) {
+                                p += 2;
+                                while (p < len && src.charCodeAt(p) !== 10) p += 1;
+                                continue;
+                            }
+                            if (pc === 47 && src.charCodeAt(p + 1) === 42) {
+                                const ci = src.indexOf('*/', p + 2);
+                                p = ci === -1 ? len : ci + 2;
+                                continue;
+                            }
+                            if (pc === 40) {
+                                depth += 1;
+                                p += 1;
+                                continue;
+                            }
+                            if (pc === 41) {
+                                depth -= 1;
+                                p += 1;
+                                continue;
+                            }
+                            p += 1;
+                        }
+                        if (depth === 0) {
+                            let afterClose = p;
+                            while (
+                                afterClose < len &&
+                                (src.charCodeAt(afterClose) === 32 || src.charCodeAt(afterClose) === 9)
+                            ) {
+                                afterClose += 1;
+                            }
+                            if (afterClose < len && src.charCodeAt(afterClose) === 59) {
+                                afterClose += 1;
+                            }
+                            p = afterClose;
+                        }
+
+                        const isStaleKey = keyParsed.value.search(stalePrefRegex) === 0;
+                        if (!isStaleKey) {
+                            i = p;
+                            continue;
+                        }
+
+                        let wsBack = i;
+                        while (
+                            wsBack > cursor &&
+                            (src.charCodeAt(wsBack - 1) === 32 || src.charCodeAt(wsBack - 1) === 9)
+                        ) {
+                            wsBack -= 1;
+                        }
+                        const atLineStart =
+                            wsBack === 0 ||
+                            src.charCodeAt(wsBack - 1) === 10 ||
+                            src.charCodeAt(wsBack - 1) === 13;
+
+                        let q = p;
+                        while (q < len && (src.charCodeAt(q) === 32 || src.charCodeAt(q) === 9)) {
+                            q += 1;
+                        }
+                        if (q < len && src.charCodeAt(q) === 47 && src.charCodeAt(q + 1) === 47) {
+                            q += 2;
+                            while (q < len && src.charCodeAt(q) !== 13 && src.charCodeAt(q) !== 10) {
+                                q += 1;
+                            }
+                        }
+                        const isAtEol =
+                            q === len || src.charCodeAt(q) === 13 || src.charCodeAt(q) === 10;
+
+                        let removeStart = i;
+                        let removeEnd = p;
+                        if (atLineStart && isAtEol) {
+                            removeStart = wsBack;
+                            if (q < len) {
+                                removeEnd =
+                                    src.charCodeAt(q) === 13 && src.charCodeAt(q + 1) === 10
+                                        ? q + 2
+                                        : q + 1;
+                            } else {
+                                removeEnd = len;
+                                if (removeStart > cursor && src.charCodeAt(removeStart - 1) === 10) {
+                                    removeStart -=
+                                        removeStart - 2 >= cursor &&
+                                        src.charCodeAt(removeStart - 2) === 13
+                                            ? 2
+                                            : 1;
+                                }
+                            }
+                        } else if (removeEnd < len && src.charCodeAt(removeEnd) === 32) {
+                            removeEnd += 1;
+                        }
+
+                        if (removeStart > cursor) {
+                            out.push(src.slice(cursor, removeStart));
+                        }
+                        cursor = removeEnd;
+                        i = removeEnd;
+                        continue;
+                    }
+                }
+            }
+            i = idEnd;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    if (cursor === 0) return src;
+    if (cursor < len) out.push(src.slice(cursor));
+    return out.join('');
+}
+
 function clampXulStoreWindowBounds(browserDataDir, outerW, outerH) {
     if (!browserDataDir || !Number.isFinite(Number(outerW)) || !Number.isFinite(Number(outerH))) return false;
     try {
@@ -8907,10 +9244,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         if (fs.existsSync(prefsJsPath)) {
             const rawPrefs = fs.readFileSync(prefsJsPath, 'utf8');
             const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
-            const cleanedPrefs = rawPrefs
-                .split(/\r?\n/)
-                .filter((line) => !stalePrefRegex.test(line))
-                .join('\n');
+            const cleanedPrefs = stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex);
             if (cleanedPrefs !== rawPrefs) {
                 writePrivateFile(prefsJsPath, cleanedPrefs, { requireOwner: true });
             }

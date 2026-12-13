@@ -29,8 +29,35 @@ function normalizePortSet(ports) {
     return out;
 }
 
+function safeRelayString(value) {
+    if (value === null || value === undefined) return '';
+    const t = typeof value;
+    if (t === 'string') return value;
+    if (t === 'number') return Number.isFinite(value) ? String(value) : '';
+    if (t === 'boolean' || t === 'bigint') return String(value);
+    if (t === 'symbol' || t === 'function') return '';
+    if (t === 'object') {
+        if (value instanceof Error) {
+            try {
+                return typeof value.message === 'string' && value.message
+                    ? value.message
+                    : (typeof value.code === 'string' ? value.code : 'Error');
+            } catch {
+                return 'Error';
+            }
+        }
+        try {
+            const s = String(value);
+            return s === '[object Object]' ? '' : s;
+        } catch {
+            return '';
+        }
+    }
+    return '';
+}
+
 function stripHostFormatting(rawHost) {
-    let host = String(rawHost || '').trim().toLowerCase();
+    let host = safeRelayString(rawHost).trim().toLowerCase();
     if (host.startsWith('[') && host.endsWith(']')) {
         host = host.slice(1, -1);
     }
@@ -559,23 +586,129 @@ async function readLocalSocks5Request(clientSocket) {
     return { cmd, target };
 }
 
+function redactRelayEmbeddedUrls(input) {
+    if (!input || !input.includes('://')) return input;
+    const isAlpha = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+    const isScheme = (c) => isAlpha(c) || (c >= 48 && c <= 57) || c === 43 || c === 45 || c === 46;
+    const authEndRe = /[\s/?#'"<>\\|,;)`\}]/;
+    const tokEndRe = /[\s'"<>|\\)`\}]/;
+
+    let out = '';
+    let cursor = 0;
+    const len = input.length;
+
+    while (cursor < len) {
+        const sep = input.indexOf('://', cursor);
+        if (sep === -1) {
+            out += input.slice(cursor);
+            break;
+        }
+        let schemeStart = sep;
+        const minStart = Math.max(cursor, sep - 16);
+        while (schemeStart > minStart && isScheme(input.charCodeAt(schemeStart - 1))) {
+            schemeStart -= 1;
+        }
+        while (schemeStart < sep && !isAlpha(input.charCodeAt(schemeStart))) {
+            schemeStart += 1;
+        }
+        if (schemeStart >= sep) {
+            out += input.slice(cursor, sep + 3);
+            cursor = sep + 3;
+            continue;
+        }
+
+        const authStart = sep + 3;
+        out += input.slice(cursor, authStart);
+
+        let tokenBoundary = authStart;
+        let bracketDepth = 0;
+        while (tokenBoundary < len) {
+            const c = input[tokenBoundary];
+            if (tokEndRe.test(c)) break;
+            if (c === '[') {
+                bracketDepth += 1;
+            } else if (c === ']') {
+                if (bracketDepth <= 0) break;
+                bracketDepth -= 1;
+            }
+            tokenBoundary += 1;
+        }
+
+        let authEnd = authStart;
+        while (authEnd < tokenBoundary && !authEndRe.test(input[authEnd])) {
+            authEnd += 1;
+        }
+
+        let authority = input.slice(authStart, authEnd);
+        if (!authority.includes('@') && authority.includes(':') && !authority.startsWith('[')) {
+            if (!/^[^:\s]+:\d{1,5}$/.test(authority)) {
+                let slashIdx = authStart;
+                while (slashIdx < tokenBoundary && input[slashIdx] !== '/') {
+                    slashIdx += 1;
+                }
+                const preSlash = input.slice(authStart, slashIdx);
+                if (preSlash.includes('@')) {
+                    authEnd = slashIdx;
+                    authority = preSlash;
+                }
+            }
+        }
+
+        const lastAt = authority.lastIndexOf('@');
+        if (lastAt > 0) {
+            out += `[redacted]@${authority.slice(lastAt + 1)}`;
+        } else if (lastAt === 0) {
+            out += authority.slice(1);
+        } else if (
+            !authority.startsWith('[')
+            && (authority.startsWith(':') || (/^[^:\s]+:[^:\s]+$/.test(authority) && !/^[^:\s]+:\d{1,5}$/.test(authority)))
+        ) {
+            out += '[redacted]';
+        } else {
+            out += authority;
+        }
+
+        let tokenEnd = authEnd;
+        let qhStart = -1;
+        while (tokenEnd < tokenBoundary) {
+            const ch = input[tokenEnd];
+            if (qhStart === -1 && (ch === ',' || ch === ';')) break;
+            if (qhStart === -1 && (ch === '?' || ch === '#')) qhStart = tokenEnd;
+            tokenEnd += 1;
+        }
+        out += qhStart !== -1 ? input.slice(authEnd, qhStart) : input.slice(authEnd, tokenEnd);
+        cursor = tokenEnd;
+    }
+    return out;
+}
+
 function sanitizeRelayAnomalyError(err, upstream = null) {
-    let msg = String(err?.message || err?.code || err || '').replace(/\r?\n/g, ' ').trim();
-    if (upstream?.username) {
-        msg = msg.split(String(upstream.username)).join('[redacted]');
+    let raw = safeRelayString(err?.message) || safeRelayString(err?.code) || safeRelayString(err);
+    if (!raw) return '';
+    if (raw.length > 16384) raw = raw.slice(0, 16384);
+    let msg = raw.replace(/\r?\n/g, ' ').trim();
+    const rawUser = safeRelayString(upstream?.username);
+    if (rawUser) {
+        msg = msg.split(rawUser).join('[redacted]');
+        const encUser = encodeURIComponent(rawUser);
+        if (encUser !== rawUser) msg = msg.split(encUser).join('[redacted]');
     }
-    if (upstream?.password) {
-        msg = msg.split(String(upstream.password)).join('[redacted]');
+    const rawPass = safeRelayString(upstream?.password);
+    if (rawPass) {
+        msg = msg.split(rawPass).join('[redacted]');
+        const encPass = encodeURIComponent(rawPass);
+        if (encPass !== rawPass) msg = msg.split(encPass).join('[redacted]');
     }
-    msg = msg
-        .replace(/(\b[a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:@?#]+)(?::([^/\s@?#]*))?@/gi, '$1[redacted]@')
-        .replace(/\b(basic|bearer)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi, '$1 [redacted]');
+    msg = redactRelayEmbeddedUrls(msg)
+        .replace(/(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n|;'"}\]]+)/gi, '$1[redacted]')
+        .replace(/(?<![A-Za-z0-9-])((?:set[_-]?)?cookie(?:s)?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n|}"']+)/gi, '$1[redacted]')
+        .replace(/\b(basic|bearer|sapisid[0-9a-z]*hash)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi, '$1 [redacted]');
     return msg.slice(0, 240);
 }
 
 function inferRelayFailureReason(err) {
-    const msg = String(err?.message || '').toLowerCase();
-    const code = String(err?.code || '').toUpperCase();
+    const msg = safeRelayString(err?.message).slice(0, 4096).toLowerCase();
+    const code = safeRelayString(err?.code).slice(0, 128).toUpperCase();
     if (msg.includes('authentication failed') || msg.includes('rejected auth methods') || msg.includes('auth')) {
         return 'auth_failed';
     }
@@ -886,7 +1019,7 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
         } catch { /* ignore */ }
         cleanup();
     } catch (err) {
-        const errMsg = String(err?.message || '');
+        const errMsg = safeRelayString(err?.message);
         if (!closed && !clientSocket.destroyed && !errMsg.includes('Client cancelled')) {
             const reason = inferRelayFailureReason(err);
             const stage = currentStage === 'upstream_connect' && reason === 'auth_failed'

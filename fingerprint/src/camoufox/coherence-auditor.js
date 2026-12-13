@@ -1786,10 +1786,59 @@ export function summarizeCoherenceChecks(checks) {
  * @param {string} [expectedOs] Expected target OS ('win'/'windows', 'mac'/'macos', 'lin'/'linux')
  * @returns {{ passed: boolean, status: string, score: number | null, checks: Array<{ name: string, passed: boolean, status?: string, details: string }> }}
  */
-export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
-    if (!telemetry || typeof telemetry !== 'object') {
+function hasExoticTelemetryValue(val, seen = new WeakSet()) {
+    if (typeof val === 'symbol') return true;
+    if (!val || typeof val !== 'object') return false;
+    if (seen.has(val)) return false;
+    seen.add(val);
+    if (Object.getPrototypeOf(val) === null) return true;
+    if (Array.isArray(val)) {
+        return val.some((item) => hasExoticTelemetryValue(item, seen));
+    }
+    for (const k of Object.keys(val)) {
+        if (hasExoticTelemetryValue(val[k], seen)) return true;
+    }
+    return false;
+}
+
+function normalizeExoticTelemetryValue(val, seen = new WeakMap()) {
+    if (typeof val === 'symbol') {
+        return val.description ? `Symbol(${val.description})` : 'Symbol()';
+    }
+    if (!val || typeof val !== 'object') return val;
+    if (seen.has(val)) return seen.get(val);
+    if (Array.isArray(val)) {
+        const arr = [];
+        seen.set(val, arr);
+        for (let i = 0; i < val.length; i++) {
+            arr.push(normalizeExoticTelemetryValue(val[i], seen));
+        }
+        return arr;
+    }
+    if (
+        ArrayBuffer.isView(val) ||
+        val instanceof ArrayBuffer ||
+        val instanceof Date ||
+        val instanceof RegExp
+    ) {
+        return val;
+    }
+    const out = {};
+    seen.set(val, out);
+    for (const k of Object.keys(val)) {
+        if (k === '__proto__') continue;
+        out[k] = normalizeExoticTelemetryValue(val[k], seen);
+    }
+    return out;
+}
+
+export function evaluatePlatformCoherence(rawTelemetry, expectedOs, options = {}) {
+    if (!rawTelemetry || typeof rawTelemetry !== 'object') {
         throw new TypeError('evaluatePlatformCoherence requires a telemetry object');
     }
+    const telemetry = hasExoticTelemetryValue(rawTelemetry)
+        ? normalizeExoticTelemetryValue(rawTelemetry)
+        : rawTelemetry;
 
     const checks = [];
     const nav = telemetry.navigator || {};
@@ -2370,19 +2419,42 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         if (!canvas2d.available || !canvas2d.fnv1aHash || !(canvas2d.pixelSampleSum > 0)) {
             issues.push('Canvas 2D rendering failed or returned blank zero-filled buffer');
         }
-        if (enforceDeterministicGraphics && canvas2d.deterministicReadback === false) {
-            issues.push(
-                'Canvas 2D toDataURL() returned randomized non-deterministic noise across consecutive reads (RFP/BFP canvas poisoning active)'
-            );
-        }
-        if (enforceDeterministicGraphics && webgl.readPixelsDeterministic === false) {
-            issues.push(
-                'WebGL readPixels() returned randomized non-deterministic bytes across consecutive reads (RFP/BFP canvas poisoning active)'
-            );
-        } else if (enforceDeterministicGraphics && webgl.readPixelsMatchesClearColor === false) {
-            issues.push(
-                'WebGL readPixels() pixels/alpha diverged from solid clearColor(0.2, 0.4, 0.6, 1.0) (canvas noise corruption)'
-            );
+        let missingDeterministicReadbackEvidence = false;
+        if (enforceDeterministicGraphics) {
+            if (canvas2d.deterministicReadback === false) {
+                issues.push(
+                    'Canvas 2D toDataURL() returned randomized non-deterministic noise across consecutive reads (RFP/BFP canvas poisoning active)'
+                );
+            } else if (canvas2d.deterministicReadback === null) {
+                missingDeterministicReadbackEvidence = true;
+            } else if (
+                canvas2d.deterministicReadback !== undefined &&
+                canvas2d.deterministicReadback !== true
+            ) {
+                issues.push(
+                    `Canvas 2D deterministicReadback evidence is invalid (${typeof canvas2d.deterministicReadback})`
+                );
+            }
+
+            if (webgl.readPixelsDeterministic === false) {
+                issues.push(
+                    'WebGL readPixels() returned randomized non-deterministic bytes across consecutive reads (RFP/BFP canvas poisoning active)'
+                );
+            } else if (webgl.readPixelsMatchesClearColor === false) {
+                issues.push(
+                    'WebGL readPixels() pixels/alpha diverged from solid clearColor(0.2, 0.4, 0.6, 1.0) (canvas noise corruption)'
+                );
+            } else if (
+                webgl.readPixelsDeterministic === null ||
+                webgl.readPixelsMatchesClearColor === null
+            ) {
+                missingDeterministicReadbackEvidence = true;
+            } else if (
+                (webgl.readPixelsDeterministic !== undefined && webgl.readPixelsDeterministic !== true) ||
+                (webgl.readPixelsMatchesClearColor !== undefined && webgl.readPixelsMatchesClearColor !== true)
+            ) {
+                issues.push('WebGL deterministic readPixels evidence is invalid');
+            }
         }
         if (!audio.available || !(audio.sampleRate >= 8000 && audio.sampleRate <= 192000)) {
             issues.push(`AudioContext invalid or unavailable (sampleRate=${audio.sampleRate})`);
@@ -2450,14 +2522,26 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
             }
         }
 
-        const passed = issues.length === 0;
-        checks.push({
-            name: 'graphics-audio-math-integrity',
-            passed,
-            details: passed
-                ? `WebGL (${webgl.extensionsCount} exts), Canvas 2D (${canvas2d.fnv1aHash}), Audio (${audio.sampleRate}Hz), and IEEE-754 Math (${math.hex?.sin1e6}) verified`
-                : issues.join('; ')
-        });
+        if (issues.length === 0 && missingDeterministicReadbackEvidence) {
+            checks.push(
+                evidenceCheck('graphics-audio-math-integrity', {
+                    issues,
+                    observed: false,
+                    success: '',
+                    unavailable:
+                        'Canvas 2D or WebGL deterministic readback evidence is unavailable (probe returned null)'
+                })
+            );
+        } else {
+            const passed = issues.length === 0;
+            checks.push({
+                name: 'graphics-audio-math-integrity',
+                passed,
+                details: passed
+                    ? `WebGL (${webgl.extensionsCount} exts), Canvas 2D (${canvas2d.fnv1aHash}), Audio (${audio.sampleRate}Hz), and IEEE-754 Math (${math.hex?.sin1e6}) verified`
+                    : issues.join('; ')
+            });
+        }
     }
 
     // Check 7: Intl & Timezone Coherence
@@ -2702,8 +2786,15 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
         if (Array.isArray(voices) && voices.length > 0 && targetOs) {
             const defaultVoices = [];
             for (const v of voices) {
-                const name = typeof v === 'string' ? v : String(v?.name || '');
-                const uri = typeof v === 'string' ? v : String(v?.voiceURI || v?.voiceUri || '');
+                const name = typeof v === 'string' ? v : typeof v?.name === 'string' ? v.name : '';
+                const uri =
+                    typeof v === 'string'
+                        ? v
+                        : typeof v?.voiceURI === 'string'
+                          ? v.voiceURI
+                          : typeof v?.voiceUri === 'string'
+                            ? v.voiceUri
+                            : '';
                 const combined = `${name} ${uri}`;
                 if (!combined.trim()) continue;
                 observed = true;
@@ -2715,7 +2806,11 @@ export function evaluatePlatformCoherence(telemetry, expectedOs, options = {}) {
                             : v.isDefault === true
                         : false;
                 if (isDefaultVoice) {
-                    defaultVoices.push({ name: label, lang: String(v.lang || '').trim(), uri });
+                    defaultVoices.push({
+                        name: label,
+                        lang: typeof v.lang === 'string' ? v.lang.trim() : '',
+                        uri
+                    });
                 }
 
                 if (targetOs === 'win') {

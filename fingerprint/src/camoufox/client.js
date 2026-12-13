@@ -1476,11 +1476,14 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                   : null;
             const effectiveTimezoneId =
                 mergedOptions.timezoneId || (!geoip ? mergedOptions.resolvedTimezoneId : null) || null;
+            const toPlainPrefs = (obj) =>
+                obj && typeof obj === 'object' && !Array.isArray(obj) ? obj : {};
             const effectiveFirefoxUserPrefs = {
-                ...(mergedOptions.firefox_user_prefs || {}),
-                ...(launchOptions.firefox_user_prefs || {}),
-                ...(launchOptions.firefoxUserPrefs || {})
+                ...toPlainPrefs(mergedOptions.firefox_user_prefs),
+                ...toPlainPrefs(launchOptions.firefox_user_prefs),
+                ...toPlainPrefs(launchOptions.firefoxUserPrefs)
             };
+            const hasCallerFirefoxUserPrefs = Object.keys(effectiveFirefoxUserPrefs).length > 0;
             const geoPermissionPref = effectiveFirefoxUserPrefs['permissions.default.geo'];
             const explicitPermissions = Array.isArray(contextOptions.permissions)
                 ? contextOptions.permissions
@@ -1542,9 +1545,9 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
             })();
 
             const explicitCanvasNoiseOption =
-                mergedOptions.canvas_noise !== undefined
-                    ? mergedOptions.canvas_noise
-                    : launchOptions?.canvas_noise;
+                launchOptions?.canvas_noise !== undefined
+                    ? launchOptions.canvas_noise
+                    : mergedOptions.canvas_noise;
             let launchSpec = null;
             if (!useSharedBrowser && hardwareProfilePreset) {
                 launchSpec = buildCoherentLaunchSpec({
@@ -1565,17 +1568,17 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     geolocation: shouldInjectConfigGeolocation ? playwrightGeolocation : null,
                     canvas_noise: explicitCanvasNoiseOption,
                     config: mergedOptions.config || {},
-                    firefox_user_prefs: mergedOptions.firefox_user_prefs || {}
+                    firefox_user_prefs: effectiveFirefoxUserPrefs
                 });
             }
 
             const mergedFirefoxUserPrefs = launchSpec
                 ? {
                       ...launchSpec.firefox_user_prefs,
-                      ...(mergedOptions.firefox_user_prefs || {})
+                      ...effectiveFirefoxUserPrefs
                   }
-                : mergedOptions.firefox_user_prefs
-                  ? { ...mergedOptions.firefox_user_prefs }
+                : hasCallerFirefoxUserPrefs
+                  ? { ...effectiveFirefoxUserPrefs }
                   : null;
             const mergedLaunchConfig = launchSpec
                 ? { ...launchSpec.config }
@@ -1663,12 +1666,17 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     ? await newContextFn(browser, contextOpts)
                     : await browser.newContext(contextOpts);
             } else {
+                const {
+                    canvas_noise: _rawLaunchCanvasNoise,
+                    firefox_user_prefs: _rawLaunchPrefs,
+                    firefoxUserPrefs: _rawLaunchPrefsCamel,
+                    ...passthroughLaunchOptions
+                } = launchOptions || {};
                 const launchOpts = {
                     os: targetOs,
                     headless,
                     humanize,
                     geoip,
-                    canvas_noise: resolvedCanvasNoise,
                     ...(resolvedWebglConfig ? { webgl_config: resolvedWebglConfig } : {}),
                     ...(resolvedCpu ? { cpu: resolvedCpu } : {}),
                     ...(callerFingerprintPreset !== undefined ? { fingerprint_preset: callerFingerprintPreset } : {}),
@@ -1681,18 +1689,19 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     ...(mergedOptions.screen && !launchSpec ? { screen: mergedOptions.screen } : {}),
                     ...(mergedOptions.window && !launchSpec ? { window: mergedOptions.window } : {}),
                     ...(effectiveLaunchConfig ? { config: effectiveLaunchConfig } : {}),
+                    ...(effectiveLaunchConfig ? { i_know_what_im_doing: true } : {}),
+                    ...passthroughLaunchOptions,
+                    canvas_noise: resolvedCanvasNoise,
                     ...(mergedFirefoxUserPrefs
                         ? { firefox_user_prefs: mergedFirefoxUserPrefs }
                         : {}),
-                    ...(effectiveLaunchConfig ? { i_know_what_im_doing: true } : {}),
-                    ...launchOptions,
                     env: buildNativeLogEnvironment(env, {
                         sslKeyLogPath: trafficPaths.sslKeyLogPath,
                         neckoMozLogPath: trafficPaths.neckoMozLogPath,
                         neckoMozLogModules
                     })
                 };
-                if (launchOpts.canvas_noise) {
+                if (launchOpts.canvas_noise === true) {
                     launchOpts.firefox_user_prefs = applyDeterministicCanvasNoisePrefs(
                         launchOpts.firefox_user_prefs,
                         true

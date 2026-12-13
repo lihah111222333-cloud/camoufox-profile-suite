@@ -10,6 +10,8 @@
 //
 // Contract: ops/docs/PING0-GATE-RENDERING.md §2 (do not change the exports).
 
+import net from 'node:net';
+
 const SITE = 'https://ping0.cc';
 const COOKIE_NAME = 'token';
 const COOKIE_TYPE_NAME = 'tokentype';
@@ -28,11 +30,12 @@ export const PING0_GATE_ENABLED = gateEnabled();
 
 const stats = { solves: 0, hits: 0, misses: 0, failures: 0, lastReason: null, lastMs: null };
 
-let session = null;                 // { token, tokentype, ua, html, at }
+let session = null;                 // { token, tokentype, ua, html, ip, at }
 let browserPromise = null;
 let browserHandle = null;
 let idleTimer = null;
 let queueTail = Promise.resolve();
+let sessionQueueTail = Promise.resolve();
 let consecutiveFailures = 0;
 let cooldownUntil = 0;
 
@@ -59,6 +62,37 @@ function enqueue(task) {
     const run = queueTail.then(task, task);
     queueTail = run.then(() => undefined, () => undefined);
     return run;
+}
+
+function enqueueSession(task) {
+    const run = sessionQueueTail.then(task, task);
+    sessionQueueTail = run.then(() => undefined, () => undefined);
+    return run;
+}
+
+function normalizeTargetIp(ip) {
+    const trimmed = ip === null || ip === undefined ? '' : String(ip).trim();
+    return trimmed && net.isIP(trimmed) ? trimmed : null;
+}
+
+function isSessionFresh(candidate) {
+    if (!candidate || typeof candidate.token !== 'string' || !candidate.token.trim()) return false;
+    const elapsed = now() - candidate.at;
+    return elapsed >= 0 && elapsed < testHooks.ttlMs;
+}
+
+function formatCachedSession(candidate, cleanIp) {
+    const sameIp = Boolean(cleanIp && candidate.ip && candidate.ip === cleanIp);
+    return {
+        token: candidate.token,
+        tokentype: candidate.tokentype,
+        ua: candidate.ua,
+        html: sameIp ? candidate.html : null,
+        at: candidate.at,
+        ok: true,
+        cached: true,
+        ms: 0
+    };
 }
 
 function normalizeProxy(proxy) {
@@ -163,10 +197,16 @@ async function clickWidget(page, box) {
 }
 
 async function readSessionCookie(context, url) {
-    const cookies = await context.cookies(url).catch(() => []);
-    const hit = cookies.find((c) => c && c.name === COOKIE_NAME && c.value);
+    let cookies = [];
+    try {
+        const raw = await context?.cookies?.(url);
+        if (Array.isArray(raw)) cookies = raw;
+    } catch {
+        cookies = [];
+    }
+    const hit = cookies.find((c) => c && c.name === COOKIE_NAME && typeof c.value === 'string' && c.value.trim());
     if (!hit) return null;
-    const typeHit = cookies.find((c) => c && c.name === COOKIE_TYPE_NAME && c.value);
+    const typeHit = cookies.find((c) => c && c.name === COOKIE_TYPE_NAME && typeof c.value === 'string' && c.value.trim());
     return { token: hit.value, tokentype: typeHit?.value || 'cf' };
 }
 
@@ -178,31 +218,45 @@ export async function solvePing0Gate({ ip = null, proxy = null, timeoutMs = DEFA
     if (!gateEnabled()) return { ok: false, reason: 'disabled', ms: 0 };
     const started = now();
     const wallStarted = wallNow();
+    if (cooldownUntil > 0 && cooldownUntil - started > testHooks.cooldownMs) {
+        cooldownUntil = started + testHooks.cooldownMs;
+    }
     if (started < cooldownUntil) {
         return { ok: false, reason: 'cooldown', ms: 0, retryAfterMs: cooldownUntil - started };
     }
-    const cleanIp = ip && /^\d{1,3}(?:\.\d{1,3}){3}$/.test(String(ip).trim()) ? String(ip).trim() : null;
+    const cleanIp = normalizeTargetIp(ip);
     const url = cleanIp ? `${SITE}/ip/${encodeURIComponent(cleanIp)}` : `${SITE}/`;
 
     const result = await enqueue(async () => {
+        let browser = null;
+        let context = null;
         let page = null;
         let lastHtml = null;
         try {
-            const browser = await getBrowser(proxy);
-            const context = await (browser.newContext ? browser.newContext() : Promise.resolve(browser));
+            browser = await getBrowser(proxy);
+            context = await (browser.newContext ? browser.newContext() : Promise.resolve(browser));
             page = await context.newPage();
             await page.goto(url, { waitUntil: 'domcontentloaded', timeout: Math.min(timeoutMs, 20_000) });
 
             // The site only gates some requests (reputation + volume based). When it
-            // answers with the real page there is nothing to collect: return the DOM.
+            // answers with the real page, still harvest any visitor cookie issued alongside it.
             const looksReal = async () => {
                 const html = String(await page.content().catch(() => ''));
+                if (/captcha-element|cf-turnstile/i.test(html)) return null;
                 return /riskcurrent|riskbar/i.test(html) ? html : null;
             };
             const directHtml = await looksReal();
             if (directHtml) {
+                const directCookie = await readSessionCookie(context, url);
                 const uaDirect = await page.evaluate(() => navigator.userAgent).catch(() => '');
-                return { ok: true, token: null, tokentype: null, ua: uaDirect || null, html: directHtml.slice(0, 512 * 1024), ms: wallNow() - wallStarted };
+                return {
+                    ok: true,
+                    token: directCookie?.token || null,
+                    tokentype: directCookie ? directCookie.tokentype : null,
+                    ua: uaDirect || null,
+                    html: directHtml.slice(0, 512 * 1024),
+                    ms: Math.max(0, wallNow() - wallStarted)
+                };
             }
 
             const deadline = wallNow() + timeoutMs;
@@ -215,8 +269,16 @@ export async function solvePing0Gate({ ip = null, proxy = null, timeoutMs = DEFA
                 if (found) break;
                 const real = await looksReal();
                 if (real) {
+                    const lateCookie = await readSessionCookie(context, url);
                     const uaReal = await page.evaluate(() => navigator.userAgent).catch(() => '');
-                    return { ok: true, token: null, tokentype: null, ua: uaReal || null, html: real.slice(0, 512 * 1024), ms: wallNow() - wallStarted };
+                    return {
+                        ok: true,
+                        token: lateCookie?.token || null,
+                        tokentype: lateCookie ? lateCookie.tokentype : null,
+                        ua: uaReal || null,
+                        html: real.slice(0, 512 * 1024),
+                        ms: Math.max(0, wallNow() - wallStarted)
+                    };
                 }
                 if (clicks < 3 && wallNow() - lastClickAt >= 400) {
                     const box = await widgetBox(page);
@@ -229,7 +291,7 @@ export async function solvePing0Gate({ ip = null, proxy = null, timeoutMs = DEFA
             if (!found) {
                 lastHtml = String(await page.content().catch(() => '')).slice(0, 2048);
                 stats.lastUrl = String(page.url?.() || '');
-                return { ok: false, reason: 'no_cookie', ms: wallNow() - wallStarted, lastHtml };
+                return { ok: false, reason: 'no_cookie', ms: Math.max(0, wallNow() - wallStarted), lastHtml };
             }
             await page.waitForLoadState?.('load', { timeout: 10_000 }).catch(() => {});
             // The page reloads itself once the session exists; fetch the detail view
@@ -247,13 +309,16 @@ export async function solvePing0Gate({ ip = null, proxy = null, timeoutMs = DEFA
                 tokentype: found.tokentype,
                 ua: ua || null,
                 html,
-                ms: wallNow() - wallStarted
+                ms: Math.max(0, wallNow() - wallStarted)
             };
         } catch (err) {
             const reason = err?.name === 'TimeoutError' || /timeout/i.test(String(err?.message || '')) ? 'timeout' : 'launch_failed';
-            return { ok: false, reason, error: err?.message || String(err), ms: wallNow() - wallStarted, lastHtml };
+            return { ok: false, reason, error: err?.message || String(err), ms: Math.max(0, wallNow() - wallStarted), lastHtml };
         } finally {
-            await page?.close?.().catch(() => {});
+            try { await page?.close?.(); } catch {}
+            if (context && context !== browser) {
+                try { await context.close?.(); } catch {}
+            }
             scheduleIdleClose();
         }
     });
@@ -273,34 +338,73 @@ export async function solvePing0Gate({ ip = null, proxy = null, timeoutMs = DEFA
 }
 
 /**
- * Session accessor used by the reputation probe: cached for SESSION_TTL_MS,
- * otherwise performs one serialized page load.
+ * Session accessor used by the reputation probe: cached for SESSION_TTL_MS when
+ * a reusable visitor token cookie is issued, otherwise performs one serialized page load.
  */
 export async function ping0Session({ ip = null, proxy = null } = {}) {
     if (!gateEnabled()) return { ok: false, reason: 'disabled', ms: 0 };
-    if (session && now() - session.at < testHooks.ttlMs) {
+    const cleanIp = normalizeTargetIp(ip);
+    if (isSessionFresh(session)) {
         stats.hits += 1;
-        return { ...session, ok: true, cached: true, ms: 0 };
+        return formatCachedSession(session, cleanIp);
     }
-    stats.misses += 1;
-    const solved = await solvePing0Gate({ ip, proxy });
-    if (!solved.ok) {
-        stats.failures += 1;
-        return solved;
-    }
-    stats.solves += 1;
-    session = {
-        token: solved.token,
-        tokentype: solved.tokentype,
-        ua: solved.ua,
-        html: solved.html,
-        at: now()
-    };
-    return { ...session, ok: true, cached: false, ms: solved.ms };
+    return enqueueSession(async () => {
+        if (!gateEnabled()) return { ok: false, reason: 'disabled', ms: 0 };
+        if (isSessionFresh(session)) {
+            stats.hits += 1;
+            return formatCachedSession(session, cleanIp);
+        }
+        session = null;
+        stats.misses += 1;
+        const solved = await solvePing0Gate({ ip, proxy });
+        if (!solved.ok) {
+            stats.failures += 1;
+            return solved;
+        }
+        stats.solves += 1;
+        const solvedAt = now();
+        const hasReusableToken = typeof solved.token === 'string' && solved.token.trim().length > 0;
+        if (!hasReusableToken) {
+            // Single-IP rendered HTML without a reusable visitor cookie must NEVER
+            // be stored in the cross-IP global session cache.
+            return {
+                token: null,
+                tokentype: null,
+                ua: solved.ua,
+                html: solved.html,
+                at: solvedAt,
+                ok: true,
+                cached: false,
+                ms: solved.ms
+            };
+        }
+        session = {
+            token: solved.token,
+            tokentype: solved.tokentype,
+            ua: solved.ua,
+            html: solved.html,
+            ip: cleanIp,
+            at: solvedAt
+        };
+        return {
+            token: session.token,
+            tokentype: session.tokentype,
+            ua: session.ua,
+            html: session.html,
+            at: session.at,
+            ok: true,
+            cached: false,
+            ms: solved.ms
+        };
+    });
 }
 
 export function ping0GateStats() {
-    return { ...stats, cooldownRemainingMs: Math.max(0, cooldownUntil - now()) };
+    const current = now();
+    if (cooldownUntil > 0 && cooldownUntil - current > testHooks.cooldownMs) {
+        cooldownUntil = current + testHooks.cooldownMs;
+    }
+    return { ...stats, cooldownRemainingMs: Math.max(0, cooldownUntil - current) };
 }
 
 export function resetPing0Gate({ clearCooldown = true } = {}) {

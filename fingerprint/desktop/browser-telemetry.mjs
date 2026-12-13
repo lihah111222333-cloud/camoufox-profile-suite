@@ -94,9 +94,71 @@ const HTTP_STATUS_LABELS = Object.freeze({
 });
 
 const BROWSER_NET_ERROR_CODE_RE = /^(?:NS_ERROR_[A-Z0-9_]{2,64}|NS_BINDING_[A-Z0-9_]{2,64}|net::ERR_[A-Z0-9_]{2,64}|ERR_[A-Z0-9_]{2,64})$/;
+const MAX_SANITIZE_PRE_WINDOW_CAP = 262_144;
+
+function safeToString(value) {
+    if (value === null || value === undefined) return '';
+    const t = typeof value;
+    if (t === 'string') return value;
+    if (t === 'number') return Number.isFinite(value) ? String(value) : '';
+    if (t === 'boolean' || t === 'bigint') return String(value);
+    if (t === 'symbol' || t === 'function') return '';
+    if (t === 'object') {
+        if (value instanceof Error) {
+            try {
+                const name = typeof value.name === 'string' && value.name ? value.name : 'Error';
+                const msg = typeof value.message === 'string' ? value.message : '';
+                return msg ? `${name}: ${msg}` : name;
+            } catch {
+                return 'Error';
+            }
+        }
+        try {
+            if (typeof URL !== 'undefined' && value instanceof URL) {
+                return typeof value.href === 'string' ? value.href : '';
+            }
+        } catch {
+            // ignore broken URL subclass
+        }
+        try {
+            const s = String(value);
+            return s === '[object Object]' ? '' : s;
+        } catch {
+            return '';
+        }
+    }
+    return '';
+}
+
+function safeToNumber(value) {
+    if (typeof value === 'number') return value;
+    if (typeof value === 'bigint') {
+        const n = Number(value);
+        return Number.isFinite(n) ? n : Number.NaN;
+    }
+    if (typeof value === 'string') {
+        const trimmed = value.trim();
+        return trimmed ? Number(trimmed) : Number.NaN;
+    }
+    if (typeof value === 'boolean') return value ? 1 : 0;
+    return Number.NaN;
+}
+
+function safeIsoTimestamp(ms) {
+    try {
+        const num = safeToNumber(ms);
+        if (Number.isFinite(num)) {
+            const d = new Date(num);
+            if (!Number.isNaN(d.getTime())) return d.toISOString();
+        }
+    } catch {
+        // fallback below
+    }
+    return new Date().toISOString();
+}
 
 function normalizeAllowedButtonLabel(rawLabel, rawTag = 'button') {
-    const tag = String(rawTag || 'button').trim().toLowerCase();
+    const tag = (safeToString(rawTag) || 'button').trim().toLowerCase();
     const fallback = tag === 'input'
         ? 'input_submit'
         : (tag === 'a' ? 'link_button' : (tag === 'button' ? 'button' : 'role_button'));
@@ -120,13 +182,13 @@ function normalizeAllowedButtonLabel(rawLabel, rawTag = 'button') {
 }
 
 function normalizeAllowedErrorName(rawName) {
-    const clean = String(rawName || '').trim();
+    const clean = safeToString(rawName).trim();
     if (ALLOWED_ERROR_NAMES.has(clean)) return clean;
     return 'UnknownError';
 }
 
 function classifyBrowserErrorCategory(rawName, rawText, defaultCategory = 'runtime_error') {
-    const combined = `${String(rawName || '')} ${String(rawText || '')}`.toLowerCase();
+    const combined = `${safeToString(rawName)} ${safeToString(rawText)}`.slice(0, 8192).toLowerCase();
     if (/turnstile|cloudflare|cf-chl|challenge-platform|captcha/.test(combined)) {
         return 'turnstile_challenge_error';
     }
@@ -158,7 +220,7 @@ function classifyBrowserErrorCategory(rawName, rawText, defaultCategory = 'runti
 }
 
 function normalizeBrowserNetFailureCode(rawErrorText) {
-    const clean = String(rawErrorText || '').trim();
+    const clean = safeToString(rawErrorText).trim();
     if (BROWSER_NET_ERROR_CODE_RE.test(clean)) return clean;
     return 'request_failed';
 }
@@ -211,30 +273,176 @@ const CRITICAL_DOMAIN_SUFFIXES = [
     'login.microsoftonline.com'
 ];
 
-const SENSITIVE_KEY_RE = /^(?:pass(?:word|wd)?|pwd|user(?:name)?|secret|client_secret|token|access_token|refresh_token|id_token|auth_token|api[_-]?key|cookie|set-cookie|authorization|proxy-authorization|auth|credential|credentials|jwt|csrf|session[_-]?id)$/i;
+const SENSITIVE_KEY_RE = /^(?:(?:proxy[_-]?)?pass(?:word|wd)?|pwd|(?:proxy[_-]?)?user(?:name)?|(?:client[_-]?|app[_-]?)?secret(?:s)?|(?:(?:x[_-]?)?(?:access|refresh|id|auth|session|bearer|csrf|xsrf|api|proxy|client|sync)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|auth|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id|private[_-]?key)$/i;
 
-const EMAIL_RAW_RE = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
-const EMAIL_ENCODED_RE = /[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi;
-const JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}\b/g;
-const URL_USERINFO_RE = /(\b[a-z][a-z0-9+.-]{1,15}:\/\/)([^/\s:@?#]+)(?::([^/\s@?#]*))?@/gi;
-const EMBEDDED_HTTP_URL_QS_RE = /(\bhttps?:\/\/[^\s'"<>?#]+)[?#][^\s'"<>)]*/gi;
-const AUTH_HEADER_RE = /\b((?:proxy-)?authorization\s*[:=]\s*)(?:basic|bearer|digest|token)\s+[^\s,;'"}\]]+/gi;
-const BEARER_OR_BASIC_RE = /\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi;
-const COOKIE_HEADER_RE = /\b((?:set-)?cookie\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\r\n]+)/gi;
-const JSON_SECRET_RE = /("(?:password|passwd|pwd|pass|access_token|refresh_token|id_token|auth_token|token|api[_-]?key|secret|client_secret|session[_-]?id|csrf[_-]?token|cookie|authorization|proxy-authorization)"\s*:\s*)"(?:[^"\\]|\\.)*"/gi;
-const KV_SECRET_RE = /(\b(?:password|passwd|pwd|pass|access_token|refresh_token|id_token|auth_token|token|api[_-]?key|secret|client_secret|session[_-]?id|csrf[_-]?token|cookie|authorization)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;'"}\]]+)/gi;
+const EMAIL_RAW_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+const EMAIL_ENCODED_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+%40[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gi;
+const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g;
+const AUTH_HEADER_RE = /(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[A-Za-z0-9._~+/=-]+(?:\s+(?:(?:credential|signedheaders|signature|username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|token|auth|sig)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n]+)|(?![A-Za-z_][A-Za-z0-9_.-]*=[^=\s])[^\s,;|'"}\]\r\n]+)|,\s*[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n]+))*)/gi;
+const BEARER_OR_BASIC_RE = /\b(bearer|basic|sapisid[0-9a-z]*hash)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi;
+const COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])((?:set[_-]?)?cookie(?:s)?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n|}"']+)/gi;
+const JSON_SECRET_RE = /("(?:(?:proxy[_-]?)?pass(?:word|wd)?|pwd|(?:proxy[_-]?)?user(?:name)?|(?:client[_-]?|app[_-]?)?secret(?:s)?|(?:(?:x[_-]?)?(?:access|refresh|id|auth|session|bearer|csrf|xsrf|api|proxy|client|sync)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id|private[_-]?key)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)/gi;
+const KV_SECRET_RE = /(?<![A-Za-z0-9-])((?:(?:proxy[_-]?)?pass(?:word|wd)?|pwd|(?:client[_-]?|app[_-]?)?secret(?:s)?|(?:(?:x[_-]?)?(?:access|refresh|id|auth|session|bearer|csrf|xsrf|api|proxy|client|sync)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id|private[_-]?key)\s*[=:]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s&,;|'"}\]\r\n]+)/gi;
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
+const AUTHORITY_END_CHAR_RE = /[\s/?#'"<>\\|,;)`\}]/;
+const URL_TOKEN_END_CHAR_RE = /[\s'"<>|\\)`\}]/;
+
+function isAsciiAlphaCode(code) {
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
+}
+
+function isRfc3986SchemeCode(code) {
+    return (
+        isAsciiAlphaCode(code)
+        || (code >= 48 && code <= 57)
+        || code === 43 // +
+        || code === 45 // -
+        || code === 46 // .
+    );
+}
+
+/**
+ * Linear-time O(N) scanner that redacts URL inline userinfo credentials (including
+ * unencoded '@' in passwords, empty usernames ':pass@host', underscore-prefixed
+ * tokens like 'cfg_socks5h://u:p@host', and truncated userinfo) and optionally
+ * strips '?query' / '#fragment' across all URL schemes (http/https/ws/wss/socks5/socks5h/...).
+ */
+function sanitizeEmbeddedUrlsLinear(input, {
+    userinfoReplacement = '[redacted]@',
+    stripQueryHash = true
+} = {}) {
+    if (!input || !input.includes('://')) return input;
+    let out = '';
+    let cursor = 0;
+    const len = input.length;
+
+    while (cursor < len) {
+        const sep = input.indexOf('://', cursor);
+        if (sep === -1) {
+            out += input.slice(cursor);
+            break;
+        }
+
+        let schemeStart = sep;
+        const minStart = Math.max(cursor, sep - 16);
+        while (schemeStart > minStart && isRfc3986SchemeCode(input.charCodeAt(schemeStart - 1))) {
+            schemeStart -= 1;
+        }
+        while (schemeStart < sep && !isAsciiAlphaCode(input.charCodeAt(schemeStart))) {
+            schemeStart += 1;
+        }
+
+        if (schemeStart >= sep) {
+            out += input.slice(cursor, sep + 3);
+            cursor = sep + 3;
+            continue;
+        }
+
+        const authStart = sep + 3;
+        out += input.slice(cursor, authStart);
+
+        let tokenBoundary = authStart;
+        let bracketDepth = 0;
+        while (tokenBoundary < len) {
+            const c = input[tokenBoundary];
+            if (URL_TOKEN_END_CHAR_RE.test(c)) break;
+            if (c === '[') {
+                bracketDepth += 1;
+            } else if (c === ']') {
+                if (bracketDepth <= 0) break;
+                bracketDepth -= 1;
+            }
+            tokenBoundary += 1;
+        }
+
+        let authEnd = authStart;
+        while (authEnd < tokenBoundary && !AUTHORITY_END_CHAR_RE.test(input[authEnd])) {
+            authEnd += 1;
+        }
+
+        let authority = input.slice(authStart, authEnd);
+        if (!authority.includes('@') && authority.includes(':') && !authority.startsWith('[')) {
+            const isCleanHostPort = /^[^:\s]+:\d{1,5}$/.test(authority);
+            if (!isCleanHostPort) {
+                let slashIdx = authStart;
+                while (slashIdx < tokenBoundary && input[slashIdx] !== '/') {
+                    slashIdx += 1;
+                }
+                const preSlash = input.slice(authStart, slashIdx);
+                if (preSlash.includes('@')) {
+                    authEnd = slashIdx;
+                    authority = preSlash;
+                }
+            }
+        }
+
+        const lastAt = authority.lastIndexOf('@');
+        if (lastAt > 0) {
+            out += userinfoReplacement + authority.slice(lastAt + 1);
+        } else if (lastAt === 0) {
+            out += authority.slice(1);
+        } else if (
+            !authority.startsWith('[')
+            && (authority.startsWith(':') || (/^[^:\s]+:[^:\s]+$/.test(authority) && !/^[^:\s]+:\d{1,5}$/.test(authority)))
+        ) {
+            out += '[redacted]';
+        } else {
+            out += authority;
+        }
+
+        if (!stripQueryHash) {
+            cursor = authEnd;
+            continue;
+        }
+
+        let tokenEnd = authEnd;
+        let qhStart = -1;
+        while (tokenEnd < tokenBoundary) {
+            const ch = input[tokenEnd];
+            if (qhStart === -1 && (ch === ',' || ch === ';')) {
+                break;
+            }
+            if (qhStart === -1 && (ch === '?' || ch === '#')) {
+                qhStart = tokenEnd;
+            }
+            tokenEnd += 1;
+        }
+
+        if (qhStart !== -1) {
+            out += input.slice(authEnd, qhStart);
+        } else {
+            out += input.slice(authEnd, tokenEnd);
+        }
+        cursor = tokenEnd;
+    }
+
+    return out;
+}
 
 function normalizeHostName(rawHost) {
-    let host = String(rawHost || '').trim().toLowerCase();
+    if (rawHost === null || rawHost === undefined || typeof rawHost === 'symbol') return '';
+    let host = safeToString(rawHost).trim();
     if (!host) return '';
-    if (host.startsWith('[') && host.endsWith(']')) {
-        host = host.slice(1, -1);
+    if (host.length > 4096) host = host.slice(0, 4096);
+    const schemeSep = host.indexOf('://');
+    if (schemeSep !== -1 && !/[/?#@\s]/.test(host.slice(0, schemeSep))) {
+        host = host.slice(schemeSep + 3);
+    }
+    const authCut = host.search(/[/?#\\\s'"<>|,;)\}]/);
+    if (authCut !== -1) host = host.slice(0, authCut);
+    const lastAt = host.lastIndexOf('@');
+    if (lastAt !== -1) host = host.slice(lastAt + 1);
+    host = host.trim().toLowerCase();
+    if (!host) return '';
+    if (host.startsWith('[') && host.includes(']')) {
+        host = host.slice(1, host.indexOf(']'));
+    } else if (host.indexOf(':') !== -1 && host.indexOf(':') === host.lastIndexOf(':')) {
+        host = host.slice(0, host.indexOf(':'));
     }
     const pct = host.indexOf('%');
     if (pct !== -1) host = host.slice(0, pct);
     while (host.endsWith('.')) host = host.slice(0, -1);
-    return host;
+    return sanitizeTelemetryText(host, 120).toLowerCase();
 }
 
 function isIpv6HostLiteral(rawHost) {
@@ -263,18 +471,19 @@ function isCriticalHost(rawHost) {
 }
 
 function maskEmailSegmentsInPath(pathname) {
-    const raw = String(pathname || '');
+    const raw = safeToString(pathname);
     if (!raw) return '';
-    return raw
-        .replace(EMAIL_RAW_RE, '[email]')
-        .replace(EMAIL_ENCODED_RE, '[email]')
-        .slice(0, 220);
+    let out = raw.length > 2048 ? raw.slice(0, 2048) : raw;
+    if (out.includes('@')) out = out.replace(EMAIL_RAW_RE, '[email]');
+    if (out.includes('%')) out = out.replace(EMAIL_ENCODED_RE, '[email]');
+    return out.slice(0, 220);
 }
 
 export function isInternalTelemetryUrl(rawUrl) {
-    const s = String(rawUrl || '').trim();
+    if (rawUrl === null || rawUrl === undefined || typeof rawUrl === 'symbol') return true;
+    const s = safeToString(rawUrl).trim();
     if (!s) return true;
-    const lower = s.toLowerCase();
+    const lower = s.slice(0, 32).toLowerCase();
     for (const scheme of INTERNAL_URL_SCHEMES) {
         if (lower.startsWith(scheme)) return true;
     }
@@ -283,18 +492,21 @@ export function isInternalTelemetryUrl(rawUrl) {
 
 /**
  * Strips ALL query strings, hashes, userinfo/credentials, and masks email-like
- * segments from a URL. Never throws on invalid URLs.
+ * segments from a URL. Never throws on invalid URLs or null-prototype/Symbol objects.
  */
 export function sanitizeTelemetryUrl(rawUrl) {
-    if (rawUrl === null || rawUrl === undefined) {
+    if (rawUrl === null || rawUrl === undefined || typeof rawUrl === 'symbol') {
         return { origin: '', host: '', pathname: '', sanitized: '' };
     }
-    const input = String(rawUrl).trim();
+    let input = safeToString(rawUrl).trim();
     if (!input) {
         return { origin: '', host: '', pathname: '', sanitized: '' };
     }
+    if (input.length > 16384) {
+        input = sanitizeEmbeddedUrlsLinear(input, { userinfoReplacement: '', stripQueryHash: true }).slice(0, 4096);
+    }
 
-    const lower = input.toLowerCase();
+    const lower = input.slice(0, 32).toLowerCase();
     if (lower.startsWith('data:')) {
         return { origin: '', host: '', pathname: '', sanitized: 'data:[redacted]' };
     }
@@ -322,8 +534,13 @@ export function sanitizeTelemetryUrl(rawUrl) {
         return { origin: '', host: '', pathname: '', sanitized: 'blob:[redacted]' };
     }
 
+    const preCleaned = sanitizeEmbeddedUrlsLinear(input, {
+        userinfoReplacement: '',
+        stripQueryHash: true
+    });
+
     try {
-        const parsed = new URL(input);
+        const parsed = new URL(preCleaned);
         const host = parsed.host || '';
         const protocol = parsed.protocol || '';
         const origin = host ? `${protocol}//${host}` : '';
@@ -339,12 +556,10 @@ export function sanitizeTelemetryUrl(rawUrl) {
         };
     } catch {
         // Fallback for malformed URLs: strip query/hash/userinfo/emails safely
-        const withoutQueryHash = input.split(/[?#]/)[0];
-        const withoutCreds = withoutQueryHash
-            .replace(URL_USERINFO_RE, '$1')
-            .replace(EMAIL_RAW_RE, '[email]')
-            .replace(EMAIL_ENCODED_RE, '[email]')
-            .slice(0, 220);
+        let withoutCreds = preCleaned.split(/[?#]/)[0];
+        if (withoutCreds.includes('@')) withoutCreds = withoutCreds.replace(EMAIL_RAW_RE, '[email]');
+        if (withoutCreds.includes('%')) withoutCreds = withoutCreds.replace(EMAIL_ENCODED_RE, '[email]');
+        withoutCreds = sanitizeTelemetryText(withoutCreds, 220);
         return {
             origin: '',
             host: '',
@@ -355,30 +570,68 @@ export function sanitizeTelemetryUrl(rawUrl) {
 }
 
 /**
- * Strips credentials, Bearer/Basic tokens, cookies, passwords, JWTs, emails,
- * basic-auth URLs, and embedded URL query strings, then truncates safely.
+ * Strips credentials, Bearer/Basic/SAPISIDHASH/arbitrary Authorization headers,
+ * Cookie/Set-Cookie values, tokens, passwords, JWTs, emails, basic-auth URLs,
+ * and embedded URL query strings/fragments in O(N) time, then truncates safely.
  */
 export function sanitizeTelemetryText(str, maxLen = 400) {
     if (str === null || str === undefined) return '';
-    const limit = Number.isInteger(maxLen) && maxLen > 0 ? maxLen : 400;
-    let out = String(str)
-        .replace(ANSI_ESCAPE_RE, '')
+    const raw = safeToString(str);
+    if (!raw) return '';
+    const parsedMax = typeof maxLen === 'number' && Number.isInteger(maxLen) && maxLen > 0 ? maxLen : 400;
+    const limit = Math.min(parsedMax, 65_536);
+
+    const preWindow = Math.min(MAX_SANITIZE_PRE_WINDOW_CAP, Math.max(limit * 4 + 4096, 16_384));
+    let out = raw;
+    if (out.includes('://')) {
+        const urlScanSlice = out.length > MAX_SANITIZE_PRE_WINDOW_CAP
+            ? out.slice(0, MAX_SANITIZE_PRE_WINDOW_CAP)
+            : out;
+        out = sanitizeEmbeddedUrlsLinear(urlScanSlice, {
+            userinfoReplacement: '[redacted]@',
+            stripQueryHash: true
+        });
+    }
+    if (out.length > preWindow) {
+        out = out.slice(0, preWindow);
+    }
+
+    if (out.includes('\x1b')) {
+        out = out.replace(ANSI_ESCAPE_RE, '');
+    }
+
+    // Run JSON & line-oriented header redactors BEFORE flattening newlines into spaces
+    if (out.includes('"') && out.includes(':')) {
+        out = out.replace(JSON_SECRET_RE, '$1"[redacted]"');
+    }
+    if (/authorization/i.test(out)) {
+        out = out.replace(AUTH_HEADER_RE, '$1[redacted]');
+    }
+    if (/cookie/i.test(out)) {
+        out = out.replace(COOKIE_HEADER_RE, '$1[redacted]');
+    }
+
+    out = out
         .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
         .replace(/\r?\n/g, ' ');
 
-    out = out
-        .replace(URL_USERINFO_RE, '$1[redacted]@')
-        .replace(EMBEDDED_HTTP_URL_QS_RE, '$1')
-        .replace(AUTH_HEADER_RE, '$1[redacted]')
-        .replace(COOKIE_HEADER_RE, '$1[redacted]')
-        .replace(JSON_SECRET_RE, '$1"[redacted]"')
-        .replace(KV_SECRET_RE, '$1[redacted]')
-        .replace(BEARER_OR_BASIC_RE, '$1 [redacted]')
-        .replace(JWT_RE, '[jwt-redacted]')
-        .replace(EMAIL_RAW_RE, '[email]')
-        .replace(EMAIL_ENCODED_RE, '[email]')
-        .replace(/\s+/g, ' ')
-        .trim();
+    if (out.includes('=') || out.includes(':')) {
+        out = out.replace(KV_SECRET_RE, '$1[redacted]');
+    }
+    if (/(?:bearer|basic|sapisid)/i.test(out)) {
+        out = out.replace(BEARER_OR_BASIC_RE, '$1 [redacted]');
+    }
+    if (out.includes('eyJ')) {
+        out = out.replace(JWT_RE, '[jwt-redacted]');
+    }
+    if (out.includes('@')) {
+        out = out.replace(EMAIL_RAW_RE, '[email]');
+    }
+    if (out.includes('%')) {
+        out = out.replace(EMAIL_ENCODED_RE, '[email]');
+    }
+
+    out = out.replace(/\s+/g, ' ').trim();
 
     if (out.length <= limit) return out;
     if (limit <= 3) return out.slice(0, limit);
@@ -391,41 +644,128 @@ function sanitizeStructuredValue(value, depth = 0, seen = new WeakSet()) {
     if (t === 'string') return sanitizeTelemetryText(value, 320);
     if (t === 'number') return Number.isFinite(value) ? value : null;
     if (t === 'boolean') return value;
-    if (t === 'bigint') return value.toString();
+    if (t === 'bigint') return sanitizeTelemetryText(value.toString(), 64);
+    if (t === 'symbol') return '[Symbol]';
+    if (t === 'function') return '[Function]';
     if (depth > 4) return '[max-depth]';
     if (Array.isArray(value)) {
         if (seen.has(value)) return '[circular]';
         seen.add(value);
-        return value.slice(0, 50).map((item) => sanitizeStructuredValue(item, depth + 1, seen));
+        try {
+            return value.slice(0, 50).map((item) => sanitizeStructuredValue(item, depth + 1, seen));
+        } finally {
+            seen.delete(value);
+        }
     }
     if (t === 'object') {
         if (seen.has(value)) return '[circular]';
         seen.add(value);
-        const out = {};
-        const keys = Object.keys(value);
-        for (let i = 0; i < keys.length && i < 60; i += 1) {
-            const k = keys[i];
-            if (SENSITIVE_KEY_RE.test(k)) continue;
+        try {
+            const out = {};
+            let keys;
             try {
-                out[k] = sanitizeStructuredValue(value[k], depth + 1, seen);
+                keys = Object.keys(value);
             } catch {
-                out[k] = '[unserializable]';
+                return '[unserializable]';
             }
+            for (let i = 0; i < keys.length && i < 60; i += 1) {
+                const k = keys[i];
+                if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+                if (SENSITIVE_KEY_RE.test(k)) continue;
+                let cleanVal;
+                try {
+                    cleanVal = sanitizeStructuredValue(value[k], depth + 1, seen);
+                } catch {
+                    cleanVal = '[unserializable]';
+                }
+                Object.defineProperty(out, k, {
+                    value: cleanVal,
+                    enumerable: true,
+                    writable: true,
+                    configurable: true
+                });
+            }
+            return out;
+        } finally {
+            seen.delete(value);
         }
-        return out;
     }
-    return sanitizeTelemetryText(String(value), 200);
+    return sanitizeTelemetryText(safeToString(value), 200);
+}
+
+function normalizeTelemetryErrno(rawErrno) {
+    if (rawErrno === null || rawErrno === undefined) return null;
+    const t = typeof rawErrno;
+    if (t === 'number') {
+        return Number.isFinite(rawErrno) ? Math.trunc(rawErrno) : null;
+    }
+    if (t === 'bigint') {
+        if (rawErrno >= BigInt(Number.MIN_SAFE_INTEGER) && rawErrno <= BigInt(Number.MAX_SAFE_INTEGER)) {
+            return Number(rawErrno);
+        }
+        return sanitizeTelemetryText(rawErrno.toString(), 48) || null;
+    }
+    if (t === 'string') {
+        const trimmed = rawErrno.trim();
+        if (!trimmed) return null;
+        if (/^-?\d{1,12}$/.test(trimmed)) {
+            const parsed = Number.parseInt(trimmed, 10);
+            if (Number.isSafeInteger(parsed)) return parsed;
+        }
+        return sanitizeTelemetryText(trimmed, 48) || null;
+    }
+    if (t === 'boolean') return rawErrno ? 1 : 0;
+    if (t === 'object') {
+        try {
+            if (Object.prototype.hasOwnProperty.call(rawErrno, 'errno')) {
+                const innerErrno = rawErrno.errno;
+                if (typeof innerErrno === 'number' && Number.isFinite(innerErrno)) {
+                    return Math.trunc(innerErrno);
+                }
+                if (typeof innerErrno === 'bigint') {
+                    return normalizeTelemetryErrno(innerErrno);
+                }
+                if (typeof innerErrno === 'string' && innerErrno.trim()) {
+                    return sanitizeTelemetryText(innerErrno, 48) || null;
+                }
+            }
+            if (Object.prototype.hasOwnProperty.call(rawErrno, 'code')) {
+                const innerCode = rawErrno.code;
+                if (typeof innerCode === 'number' && Number.isFinite(innerCode)) {
+                    return Math.trunc(innerCode);
+                }
+                if (typeof innerCode === 'string' && innerCode.trim()) {
+                    return sanitizeTelemetryText(innerCode, 48) || null;
+                }
+            }
+        } catch {
+            return null;
+        }
+        return null;
+    }
+    return null;
 }
 
 function sanitizeProxySummary(proxySummary) {
     if (!proxySummary || typeof proxySummary !== 'object') return null;
     const out = {};
     for (const key of ['id', 'kind', 'host', 'port', 'country', 'egress', 'engine', 'ipv4Only', 'udpMode', 'dnsMode', 'dnsDisguise', 'name']) {
-        if (proxySummary[key] === undefined || proxySummary[key] === null) continue;
-        if (typeof proxySummary[key] === 'string') {
-            out[key] = sanitizeTelemetryText(proxySummary[key], 120);
-        } else if (typeof proxySummary[key] === 'number' || typeof proxySummary[key] === 'boolean') {
-            out[key] = proxySummary[key];
+        let val;
+        try {
+            val = proxySummary[key];
+        } catch {
+            continue;
+        }
+        if (val === undefined || val === null) continue;
+        if (key === 'host' || key === 'egress') {
+            const cleanHost = normalizeHostName(val);
+            if (cleanHost) out[key] = cleanHost;
+        } else if (typeof val === 'string') {
+            out[key] = sanitizeTelemetryText(val, 120);
+        } else if (typeof val === 'number') {
+            if (Number.isFinite(val)) out[key] = val;
+        } else if (typeof val === 'boolean') {
+            out[key] = val;
         }
     }
     return Object.keys(out).length > 0 ? out : null;
@@ -445,13 +785,13 @@ export function classifyNetAnomaly({
     proxyKind = null
 } = {}) {
     const cleanHost = normalizeHostName(targetHost) || null;
-    const parsedPort = Number(targetPort);
+    const parsedPort = safeToNumber(targetPort);
     const cleanPort = Number.isInteger(parsedPort) && parsedPort > 0 && parsedPort <= 65535 ? parsedPort : null;
-    const cleanStage = stage ? sanitizeTelemetryText(stage, 48).toLowerCase() : null;
-    const cleanReason = reason ? sanitizeTelemetryText(reason, 96).toLowerCase() : null;
-    const cleanProxyKind = proxyKind ? sanitizeTelemetryText(proxyKind, 32).toLowerCase() : null;
+    const cleanStage = stage ? (sanitizeTelemetryText(stage, 48).toLowerCase() || null) : null;
+    const cleanReason = reason ? (sanitizeTelemetryText(reason, 96).toLowerCase() || null) : null;
+    const cleanProxyKind = proxyKind ? (sanitizeTelemetryText(proxyKind, 32).toLowerCase() || null) : null;
 
-    const rawRep = repCode === null || repCode === undefined || repCode === '' ? null : Number(repCode);
+    const rawRep = repCode === null || repCode === undefined || repCode === '' ? null : safeToNumber(repCode);
     const repCodeNum = Number.isInteger(rawRep) && rawRep >= 1 && rawRep <= 255 ? rawRep : null;
     const repMeta = repCodeNum !== null && SOCKS5_REP_CODES[repCodeNum] ? SOCKS5_REP_CODES[repCodeNum] : null;
     const repName = repMeta ? repMeta.name : null;
@@ -567,7 +907,16 @@ export function classifyNetAnomaly({
 }
 
 function parseHostPortToken(rawTarget) {
-    const token = String(rawTarget || '').trim().replace(/[,;)]+$/, '');
+    let token = safeToString(rawTarget).trim().replace(/[,;)]+$/, '');
+    if (!token) return { host: null, port: null };
+    const schemeSep = token.indexOf('://');
+    if (schemeSep !== -1 && !/[/?#@\s]/.test(token.slice(0, schemeSep))) {
+        token = token.slice(schemeSep + 3);
+    }
+    const pathCut = token.search(/[/?#\\\s]/);
+    if (pathCut !== -1) token = token.slice(0, pathCut);
+    const lastAt = token.lastIndexOf('@');
+    if (lastAt !== -1) token = token.slice(lastAt + 1);
     if (!token) return { host: null, port: null };
 
     if (token.startsWith('[')) {
@@ -606,7 +955,8 @@ function parseHostPortToken(rawTarget) {
  */
 export function parseNetdLogLine(line) {
     if (typeof line !== 'string') return null;
-    const cleaned = line.replace(ANSI_ESCAPE_RE, '').trim();
+    const bounded = line.length > 16_384 ? line.slice(0, 16_384) : line;
+    const cleaned = (bounded.includes('\x1b') ? bounded.replace(ANSI_ESCAPE_RE, '') : bounded).trim();
     if (!cleaned) return null;
 
     const hasSk5Fail = /\bsk5_upstream_fail\b/i.test(cleaned);
@@ -1043,11 +1393,13 @@ function sanitizeDomDiagnosticResult(rawDom, fallbackUrl) {
     const iframes = Array.isArray(rawDom?.iframes)
         ? rawDom.iframes.slice(0, 15).map((item) => {
             const frameUrl = sanitizeTelemetryUrl(item?.src || '');
+            const w = safeToNumber(item?.width);
+            const h = safeToNumber(item?.height);
             return {
                 src: frameUrl.sanitized,
                 host: frameUrl.host,
-                width: Number.isFinite(Number(item?.width)) ? Math.round(Number(item.width)) : 0,
-                height: Number.isFinite(Number(item?.height)) ? Math.round(Number(item.height)) : 0,
+                width: Number.isFinite(w) ? Math.round(w) : 0,
+                height: Number.isFinite(h) ? Math.round(h) : 0,
                 visible: Boolean(item?.visible),
                 isCloudflareChallenge: Boolean(item?.isCloudflareChallenge),
                 isGoogleGsi: Boolean(item?.isGoogleGsi)
@@ -1058,18 +1410,22 @@ function sanitizeDomDiagnosticResult(rawDom, fallbackUrl) {
     const interactiveButtons = Array.isArray(rawDom?.interactiveButtons)
         ? rawDom.interactiveButtons.slice(0, 25).map((btn) => {
             const cleanTag = sanitizeTelemetryText(btn?.tag || '', 24).toLowerCase();
+            const rx = safeToNumber(btn?.rect?.x);
+            const ry = safeToNumber(btn?.rect?.y);
+            const rw = safeToNumber(btn?.rect?.width);
+            const rh = safeToNumber(btn?.rect?.height);
             return {
                 label: normalizeAllowedButtonLabel(btn?.label, cleanTag),
                 tag: cleanTag,
                 disabled: Boolean(btn?.disabled),
                 ariaDisabled: Boolean(btn?.ariaDisabled),
                 pointerEvents: btn?.pointerEvents ? sanitizeTelemetryText(btn.pointerEvents, 24) : null,
-                opacity: btn?.opacity !== undefined && btn?.opacity !== null ? sanitizeTelemetryText(String(btn.opacity), 16) : null,
+                opacity: btn?.opacity !== undefined && btn?.opacity !== null ? sanitizeTelemetryText(btn.opacity, 16) : null,
                 rect: btn?.rect && typeof btn.rect === 'object' ? {
-                    x: Number.isFinite(Number(btn.rect.x)) ? Math.round(Number(btn.rect.x)) : 0,
-                    y: Number.isFinite(Number(btn.rect.y)) ? Math.round(Number(btn.rect.y)) : 0,
-                    width: Number.isFinite(Number(btn.rect.width)) ? Math.round(Number(btn.rect.width)) : 0,
-                    height: Number.isFinite(Number(btn.rect.height)) ? Math.round(Number(btn.rect.height)) : 0
+                    x: Number.isFinite(rx) ? Math.round(rx) : 0,
+                    y: Number.isFinite(ry) ? Math.round(ry) : 0,
+                    width: Number.isFinite(rw) ? Math.round(rw) : 0,
+                    height: Number.isFinite(rh) ? Math.round(rh) : 0
                 } : null,
                 occluded: Boolean(btn?.occluded),
                 topHitTag: btn?.topHitTag ? sanitizeTelemetryText(btn.topHitTag, 24).toLowerCase() : null,
@@ -1082,23 +1438,31 @@ function sanitizeDomDiagnosticResult(rawDom, fallbackUrl) {
         : [];
 
     const fixedOverlays = Array.isArray(rawDom?.fixedOverlays)
-        ? rawDom.fixedOverlays.slice(0, 10).map((ov) => ({
-            tag: sanitizeTelemetryText(ov?.tag || '', 24).toLowerCase(),
-            id: ov?.id ? sanitizeTelemetryText(ov.id, 80) : null,
-            className: ov?.className ? sanitizeTelemetryText(ov.className, 120) : null,
-            position: ov?.position ? sanitizeTelemetryText(ov.position, 16) : null,
-            zIndex: Number.isFinite(Number(ov?.zIndex)) ? Math.trunc(Number(ov.zIndex)) : 0,
-            pointerEvents: ov?.pointerEvents ? sanitizeTelemetryText(ov.pointerEvents, 24) : null,
-            opacity: ov?.opacity !== undefined && ov?.opacity !== null ? sanitizeTelemetryText(String(ov.opacity), 16) : null,
-            rect: ov?.rect && typeof ov.rect === 'object' ? {
-                x: Number.isFinite(Number(ov.rect.x)) ? Math.round(Number(ov.rect.x)) : 0,
-                y: Number.isFinite(Number(ov.rect.y)) ? Math.round(Number(ov.rect.y)) : 0,
-                width: Number.isFinite(Number(ov.rect.width)) ? Math.round(Number(ov.rect.width)) : 0,
-                height: Number.isFinite(Number(ov.rect.height)) ? Math.round(Number(ov.rect.height)) : 0
-            } : null,
-            isIframe: Boolean(ov?.isIframe),
-            coversViewportRatio: Number.isFinite(Number(ov?.coversViewportRatio)) ? Number(ov.coversViewportRatio) : 0
-        }))
+        ? rawDom.fixedOverlays.slice(0, 10).map((ov) => {
+            const zNum = safeToNumber(ov?.zIndex);
+            const ox = safeToNumber(ov?.rect?.x);
+            const oy = safeToNumber(ov?.rect?.y);
+            const ow = safeToNumber(ov?.rect?.width);
+            const oh = safeToNumber(ov?.rect?.height);
+            const cov = safeToNumber(ov?.coversViewportRatio);
+            return {
+                tag: sanitizeTelemetryText(ov?.tag || '', 24).toLowerCase(),
+                id: ov?.id ? sanitizeTelemetryText(ov.id, 80) : null,
+                className: ov?.className ? sanitizeTelemetryText(ov.className, 120) : null,
+                position: ov?.position ? sanitizeTelemetryText(ov.position, 16) : null,
+                zIndex: Number.isFinite(zNum) ? Math.trunc(zNum) : 0,
+                pointerEvents: ov?.pointerEvents ? sanitizeTelemetryText(ov.pointerEvents, 24) : null,
+                opacity: ov?.opacity !== undefined && ov?.opacity !== null ? sanitizeTelemetryText(ov.opacity, 16) : null,
+                rect: ov?.rect && typeof ov.rect === 'object' ? {
+                    x: Number.isFinite(ox) ? Math.round(ox) : 0,
+                    y: Number.isFinite(oy) ? Math.round(oy) : 0,
+                    width: Number.isFinite(ow) ? Math.round(ow) : 0,
+                    height: Number.isFinite(oh) ? Math.round(oh) : 0
+                } : null,
+                isIframe: Boolean(ov?.isIframe),
+                coversViewportRatio: Number.isFinite(cov) ? cov : 0
+            };
+        })
         : [];
 
     const rawSignals = rawDom?.challengeSignals || {};
@@ -1122,10 +1486,13 @@ function sanitizeDomDiagnosticResult(rawDom, fallbackUrl) {
     } : null;
 
     const rawVp = rawDom?.viewport && typeof rawDom.viewport === 'object' ? rawDom.viewport : {};
+    const vpW = safeToNumber(rawVp.innerWidth);
+    const vpH = safeToNumber(rawVp.innerHeight);
+    const vpDpr = safeToNumber(rawVp.devicePixelRatio);
     const viewport = {
-        innerWidth: Number.isFinite(Number(rawVp.innerWidth)) ? Math.round(Number(rawVp.innerWidth)) : 0,
-        innerHeight: Number.isFinite(Number(rawVp.innerHeight)) ? Math.round(Number(rawVp.innerHeight)) : 0,
-        devicePixelRatio: Number.isFinite(Number(rawVp.devicePixelRatio)) ? Number(rawVp.devicePixelRatio) : 1
+        innerWidth: Number.isFinite(vpW) ? Math.round(vpW) : 0,
+        innerHeight: Number.isFinite(vpH) ? Math.round(vpH) : 0,
+        devicePixelRatio: Number.isFinite(vpDpr) ? vpDpr : 1
     };
 
     return {
@@ -1149,12 +1516,42 @@ function sanitizeDomDiagnosticResult(rawDom, fallbackUrl) {
     };
 }
 
+function safeStringifySnapshot(obj) {
+    try {
+        return JSON.stringify(obj);
+    } catch {
+        const seen = new WeakSet();
+        return JSON.stringify(obj, (key, val) => {
+            if (key && SENSITIVE_KEY_RE.test(key)) return undefined;
+            if (typeof val === 'bigint') return sanitizeTelemetryText(val.toString(), 64);
+            if (typeof val === 'symbol') return '[Symbol]';
+            if (typeof val === 'function') return undefined;
+            if (val && typeof val === 'object') {
+                if (seen.has(val)) return '[circular]';
+                seen.add(val);
+            }
+            return val;
+        }) || '{}';
+    }
+}
+
 function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTES) {
-    const measure = (obj) => Buffer.byteLength(JSON.stringify(obj), 'utf8');
-    let bytes = measure(snapshot);
+    const measure = (obj) => Buffer.byteLength(safeStringifySnapshot(obj), 'utf8');
+    const syncPayloadBytes = (obj) => {
+        let b = measure(obj);
+        obj.payloadBytes = b;
+        let next = measure(obj);
+        if (next !== b) {
+            obj.payloadBytes = next;
+            next = measure(obj);
+            obj.payloadBytes = next;
+        }
+        return obj.payloadBytes;
+    };
+
+    snapshot.truncated = false;
+    let bytes = syncPayloadBytes(snapshot);
     if (bytes <= maxBytes) {
-        snapshot.truncated = false;
-        snapshot.payloadBytes = bytes;
         return snapshot;
     }
 
@@ -1224,7 +1621,7 @@ function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTE
 
     for (const step of trimSteps) {
         step();
-        bytes = measure(snapshot);
+        bytes = syncPayloadBytes(snapshot);
         if (bytes <= maxBytes) break;
     }
 
@@ -1240,10 +1637,9 @@ function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTE
         snapshot.selfAudit = null;
         snapshot.vpnEffective = null;
         snapshot.extraContext = null;
-        bytes = measure(snapshot);
+        bytes = syncPayloadBytes(snapshot);
     }
 
-    snapshot.payloadBytes = measure(snapshot);
     return snapshot;
 }
 
@@ -1266,8 +1662,9 @@ export function createProfileTelemetryObserver({
     const cleanProfileId = sanitizeTelemetryText(profileId || '', 96);
     const cleanProfileName = sanitizeTelemetryText(profileName || '', 120);
     const cap = Number.isInteger(maxRecent) && maxRecent > 0 ? Math.min(200, Math.max(5, maxRecent)) : DEFAULT_MAX_RECENT;
-    const windowMs = Number.isFinite(Number(burstWindowMs)) && Number(burstWindowMs) >= 100
-        ? Number(burstWindowMs)
+    const parsedBurstWin = safeToNumber(burstWindowMs);
+    const windowMs = Number.isFinite(parsedBurstWin) && parsedBurstWin >= 100
+        ? parsedBurstWin
         : DEFAULT_BURST_WINDOW_MS;
     const profileEmitCap = Number.isInteger(maxEmitsPerWindow) && maxEmitsPerWindow > 0
         ? Math.min(100, Math.max(1, maxEmitsPerWindow))
@@ -1378,20 +1775,23 @@ export function createProfileTelemetryObserver({
                 proxyKind: inferredProxyKind
             });
 
+            const parsedElapsedMs = raw?.elapsedMs === null || raw?.elapsedMs === undefined || raw?.elapsedMs === ''
+                ? Number.NaN
+                : safeToNumber(raw.elapsedMs);
             const entry = {
-                ts: new Date(now).toISOString(),
+                ts: safeIsoTimestamp(now),
                 source: sanitizeTelemetryText(raw?.source || 'netd', 40) || 'netd',
                 profileId: cleanProfileId,
                 profileName: cleanProfileName,
-                component: raw?.component ? sanitizeTelemetryText(raw.component, 32) : null,
+                component: raw?.component ? (sanitizeTelemetryText(raw.component, 32) || null) : null,
                 targetHost: classified.targetHost,
                 targetPort: classified.targetPort,
                 stage: classified.stage,
                 reason: classified.reason,
                 repCode: classified.repCode,
                 repName: classified.repName,
-                elapsedMs: Number.isFinite(Number(raw?.elapsedMs)) ? Number(raw.elapsedMs) : null,
-                errno: raw?.errno ?? null,
+                elapsedMs: Number.isFinite(parsedElapsedMs) && parsedElapsedMs >= 0 ? parsedElapsedMs : null,
+                errno: normalizeTelemetryErrno(raw?.errno),
                 expectedIpv6Probe: classified.expectedIpv6Probe,
                 isCriticalDomain: classified.isCriticalDomain,
                 severity: classified.severity,
@@ -1473,7 +1873,7 @@ export function createProfileTelemetryObserver({
     }) {
         const now = getNow();
         const entry = {
-            ts: new Date(now).toISOString(),
+            ts: safeIsoTimestamp(now),
             kind,
             url: urlInfo.sanitized,
             origin: urlInfo.origin,
@@ -1579,7 +1979,7 @@ export function createProfileTelemetryObserver({
         const onResponse = (response) => {
             try {
                 if (detached || !response) return;
-                const status = Number(typeof response.status === 'function' ? response.status() : 0);
+                const status = safeToNumber(typeof response.status === 'function' ? response.status() : 0);
                 if (!Number.isInteger(status) || status < 400) return;
 
                 const rawUrl = typeof response.url === 'function' ? response.url() : '';
@@ -1621,7 +2021,7 @@ export function createProfileTelemetryObserver({
                 const errorName = normalizeAllowedErrorName(err?.name || 'Error');
                 const errorCategory = classifyBrowserErrorCategory(
                     err?.name,
-                    err?.message || String(err || ''),
+                    err?.message ?? safeToString(err),
                     'runtime_error'
                 );
                 const stackFrameCount = typeof err?.stack === 'string'
@@ -1647,11 +2047,11 @@ export function createProfileTelemetryObserver({
         const onConsole = (msg) => {
             try {
                 if (detached || !msg) return;
-                const type = typeof msg.type === 'function' ? String(msg.type()).toLowerCase() : '';
+                const type = typeof msg.type === 'function' ? safeToString(msg.type()).toLowerCase() : '';
                 if (type !== 'error') return;
                 const urlInfo = safePageUrlInfo();
                 if (!urlInfo) return;
-                const rawText = typeof msg.text === 'function' ? String(msg.text() || '') : '';
+                const rawText = typeof msg.text === 'function' ? safeToString(msg.text()) : '';
                 if (!rawText.trim()) return;
                 const errorCategory = classifyBrowserErrorCategory('', rawText, 'console_error');
 
@@ -1787,8 +2187,9 @@ export function createProfileTelemetryObserver({
         // Probe most-recently-opened tabs first with bounded concurrency and a strict total time budget
         // so hung tabs can never exhaust the HUD RPC timeout.
         const probeList = candidates.slice(-MAX_FOCUS_PROBE_TABS).reverse();
-        const totalBudgetMs = Number.isFinite(Number(budgetMs)) && Number(budgetMs) > 0
-            ? Math.min(3_000, Math.max(40, Number(budgetMs)))
+        const parsedBudget = safeToNumber(budgetMs);
+        const totalBudgetMs = Number.isFinite(parsedBudget) && parsedBudget > 0
+            ? Math.min(3_000, Math.max(40, parsedBudget))
             : DEFAULT_PICK_PAGE_BUDGET_MS;
         const batchSize = Number.isInteger(concurrency) && concurrency > 0
             ? Math.min(8, concurrency)
@@ -1832,11 +2233,14 @@ export function createProfileTelemetryObserver({
      * combined with bounded ring buffers and extraContext (< 64 KB).
      */
     async function captureActivePageDiagnostic(pwContext, extraContext = {}) {
-        const evalTimeoutMs = Number.isFinite(Number(extraContext?.timeoutMs)) && Number(extraContext.timeoutMs) > 0
-            ? Math.min(15_000, Math.max(50, Number(extraContext.timeoutMs)))
+        const safeExtra = extraContext && typeof extraContext === 'object' ? extraContext : {};
+        const parsedEvalTimeout = safeToNumber(safeExtra.timeoutMs);
+        const evalTimeoutMs = Number.isFinite(parsedEvalTimeout) && parsedEvalTimeout > 0
+            ? Math.min(15_000, Math.max(50, parsedEvalTimeout))
             : DEFAULT_DIAGNOSTIC_TIMEOUT_MS;
-        const pickBudgetMs = Number.isFinite(Number(extraContext?.pickPageBudgetMs)) && Number(extraContext.pickPageBudgetMs) > 0
-            ? Number(extraContext.pickPageBudgetMs)
+        const parsedPickBudget = safeToNumber(safeExtra.pickPageBudgetMs);
+        const pickBudgetMs = Number.isFinite(parsedPickBudget) && parsedPickBudget > 0
+            ? parsedPickBudget
             : Math.min(DEFAULT_PICK_PAGE_BUDGET_MS, Math.max(150, Math.floor(evalTimeoutMs * 0.4)));
 
         const page = await pickActiveWebPage(pwContext, { budgetMs: pickBudgetMs });
@@ -1852,6 +2256,9 @@ export function createProfileTelemetryObserver({
 
         let rawDom;
         try {
+            if (typeof page.evaluate !== 'function') {
+                throw new Error('page.evaluate unavailable');
+            }
             rawDom = await withTimeout(
                 page.evaluate(readOnlyDomDiagnosticProbe),
                 evalTimeoutMs,
@@ -1870,7 +2277,7 @@ export function createProfileTelemetryObserver({
             return {
                 ok: false,
                 code: 'diagnostic_eval_failed',
-                error: sanitizeTelemetryText(err?.message || String(err || 'evaluate failed'), 200),
+                error: sanitizeTelemetryText(err?.message || safeToString(err) || 'evaluate failed', 200) || 'evaluate failed',
                 snapshot: null,
                 summary: null
             };
@@ -1897,29 +2304,45 @@ export function createProfileTelemetryObserver({
             urlHost: dom.page.host || ''
         };
 
-        const safeRecentNetdLines = Array.isArray(extraContext?.recentNetdLines)
-            ? extraContext.recentNetdLines.slice(-cap).map((l) => sanitizeTelemetryText(l, 260)).filter(Boolean)
+        const safeRecentNetdLines = Array.isArray(safeExtra.recentNetdLines)
+            ? safeExtra.recentNetdLines.slice(-cap).map((l) => sanitizeTelemetryText(l, 260)).filter(Boolean)
             : [];
-        const safeVpnEffective = extraContext?.vpnEffective
-            ? sanitizeStructuredValue(extraContext.vpnEffective)
+        const safeVpnEffective = safeExtra.vpnEffective
+            ? sanitizeStructuredValue(safeExtra.vpnEffective)
             : null;
-        const safeSelfAudit = extraContext?.selfAudit
-            ? sanitizeStructuredValue(extraContext.selfAudit)
+        const safeSelfAudit = safeExtra.selfAudit
+            ? sanitizeStructuredValue(safeExtra.selfAudit)
             : null;
-        const safeSource = sanitizeTelemetryText(extraContext?.source || 'hud', 40) || 'hud';
+        const safeSource = sanitizeTelemetryText(safeExtra.source || 'hud', 40) || 'hud';
 
-        // Include any additional non-sensitive extraContext keys cleanly
+        // Include any additional non-sensitive extraContext keys cleanly without prototype pollution
         const knownExtraKeys = new Set(['vpnEffective', 'selfAudit', 'recentNetdLines', 'source', 'timeoutMs', 'pickPageBudgetMs']);
         const remainingExtra = {};
-        if (extraContext && typeof extraContext === 'object') {
-            for (const k of Object.keys(extraContext)) {
-                if (knownExtraKeys.has(k) || SENSITIVE_KEY_RE.test(k)) continue;
-                remainingExtra[k] = sanitizeStructuredValue(extraContext[k]);
+        let extraKeys = [];
+        try {
+            extraKeys = Object.keys(safeExtra);
+        } catch {
+            extraKeys = [];
+        }
+        for (const k of extraKeys) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            if (knownExtraKeys.has(k) || SENSITIVE_KEY_RE.test(k)) continue;
+            let cleanExtraVal;
+            try {
+                cleanExtraVal = sanitizeStructuredValue(safeExtra[k]);
+            } catch {
+                cleanExtraVal = '[unserializable]';
             }
+            Object.defineProperty(remainingExtra, k, {
+                value: cleanExtraVal,
+                enumerable: true,
+                writable: true,
+                configurable: true
+            });
         }
 
         const snapshot = {
-            capturedAt: new Date(getNow()).toISOString(),
+            capturedAt: safeIsoTimestamp(getNow()),
             source: safeSource,
             profileId: cleanProfileId,
             profileName: cleanProfileName,
