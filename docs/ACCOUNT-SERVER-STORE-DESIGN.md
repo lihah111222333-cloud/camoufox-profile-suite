@@ -733,4 +733,18 @@ sequenceDiagram
 
 ### 16.5 合入 `main`、远端推送回读与工作树回收
 
-（待主分支合并与回收完成后回填）
+- **特性分支合并提交**：`611b10a0150394f8703ad16f3de5a837a13028a4`（`v1.0.118`，将 `origin/main` `154eb748bdb1fe4f5e537e05df163325fe00f8df` 合入 `feat/account-server-store`）。
+- **主分支 `--no-ff` 合并提交**：`aac44f3f4279b6552cc8a94a2e9000492ec97340`（主仓版本 `v1.0.118`，由 `.githooks` 自动校验绑定；内容与 `feat/account-server-store` 末端 `611b10a` 逐文件一致，`git diff --stat` 为空）。
+- **主工作树旧稿与同事未提交文件核对**：
+  - 主工作树原未跟踪旧稿已先备份至 `/tmp/ACCOUNT-SERVER-STORE-DESIGN.old.md` 后移走；
+  - 合并前后同事未提交的 3 个文件均未被触碰、SHA-256 完全一致：
+    - `fingerprint/desktop/vendor/extensions/gemini-auth-helper.xpi`：`b674ae8866935acdd3436973481ed574cf4214a2c305c9cc677b8e572a69333a`
+    - `fingerprint/desktop/vendor/extensions/google-qr-sms-helper.xpi`：`cd1e696e23545fc45eb26337d4084cfc7b0b7c3313e16de48058879ec0c1a6b0`
+    - `23:12:10`（0 字节）：`e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855`
+- **远端推送回读**：`git push origin main` 成功（`154eb74..aac44f3`），`git ls-remote origin refs/heads/main` 返回 `aac44f3f4279b6552cc8a94a2e9000492ec97340`，与合并提交完全一致。
+- **工作树与分支回收**：
+  - `git merge-base --is-ancestor feat/account-server-store main` 确认已完全合入；
+  - 已执行 `git worktree remove /Users/rich/Desktop/develop/work/pg/.worktrees/camoufox-account-server-store`、`git worktree prune`、`git branch -d feat/account-server-store`；
+  - `git worktree list` 核验仅余主工作树 `/Users/rich/Desktop/develop/work/pg/camoufox-profile-suite`；
+  - 远端特性分支 `origin/feat/account-server-store`（`3e231aad9f171221a8f5a3693019d91c00ff3389`）按要求保留未动。
+- **上线范围说明**：本轮仅完成代码合并、测试复验、推送与工作树回收；未安装生产 PostgreSQL、未生成生产主密钥、未发布网关到 `/opt/camoufox-cloud`、未签发令牌、未迁移真实 10 个账号、未同步进本机 App、未修改 `farm/state` 或设备目录，未启动任何真实账号浏览器。
