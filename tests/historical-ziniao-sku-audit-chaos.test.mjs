@@ -5,8 +5,6 @@
 // Targets historical commits:
 //   6c70a06, 0e15b37, c113825, e93c19d, f60c59a, 4f72a08, 6676140, 340993c, c3d8ded, 904e900, 7e9d5ee, db9c337
 
-process.env.PING0_GATE = 'off';
-
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';

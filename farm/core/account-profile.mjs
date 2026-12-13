@@ -13,8 +13,12 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
-import { COUNTRY_MATRIX, normalizeLocaleList, resolveDefaultHeadless } from './env-matrix.js';
-import { COUNTRY_GEO_PROFILE_CATALOG } from '../../fingerprint/src/camoufox/device-presets.js';
+import { COUNTRY_MATRIX, resolveDefaultHeadless } from './env-matrix.js';
+import {
+    COUNTRY_GEO_PROFILE_CATALOG,
+    expandCompatibleLanguages,
+    buildAcceptLanguageHeader,
+} from '../../fingerprint/src/camoufox/device-presets.js';
 const require = createRequire(import.meta.url);
 
 const ROOT_IMPORT = '../../fingerprint/src/camoufox/profile.js';
@@ -41,6 +45,7 @@ export function isSafeProfileId(profileId) {
 
 function resolveSafeChildPath(rootDir, childSegment) {
     if (!rootDir || typeof rootDir !== 'string' || !isSafeProfileId(childSegment)) return null;
+    const fs = require('node:fs');
     const path = require('node:path');
     const resolvedRoot = path.resolve(rootDir);
     const resolvedTarget = path.resolve(resolvedRoot, childSegment);
@@ -48,7 +53,72 @@ function resolveSafeChildPath(rootDir, childSegment) {
     if (!rel || rel.startsWith('..') || path.isAbsolute(rel) || rel.includes(path.sep)) {
         return null;
     }
+    try {
+        let probeAncestor = resolvedRoot;
+        while (probeAncestor && !fs.existsSync(probeAncestor)) {
+            const parent = path.dirname(probeAncestor);
+            if (parent === probeAncestor) break;
+            probeAncestor = parent;
+        }
+        const realRoot = fs.existsSync(resolvedRoot)
+            ? fs.realpathSync(resolvedRoot)
+            : (fs.existsSync(probeAncestor)
+                ? path.resolve(fs.realpathSync(probeAncestor), path.relative(probeAncestor, resolvedRoot))
+                : resolvedRoot);
+        let st = null;
+        try {
+            st = fs.lstatSync(resolvedTarget);
+        } catch (err) {
+            if (err && err.code === 'ENOENT') return resolvedTarget;
+            return null;
+        }
+        if (st) {
+            const realTarget = fs.realpathSync(resolvedTarget);
+            const relReal = path.relative(realRoot, realTarget);
+            if (!relReal || relReal.startsWith('..') || path.isAbsolute(relReal) || relReal.includes(path.sep)) {
+                return null;
+            }
+        }
+    } catch {
+        return null;
+    }
     return resolvedTarget;
+}
+
+export function canonicalizeBcp47Tag(rawTag) {
+    const tag = String(rawTag || '').trim().replace(/_/g, '-');
+    if (!tag) return '';
+    const parts = tag.split('-').filter(Boolean);
+    if (parts.length === 0) return '';
+    return parts.map((p, idx) => {
+        if (idx === 0) return p.toLowerCase();
+        if (/^[a-zA-Z]{4}$/.test(p)) return p[0].toUpperCase() + p.slice(1).toLowerCase();
+        if (/^(?:[a-zA-Z]{2}|\d{3})$/.test(p)) return p.toUpperCase();
+        return p.toLowerCase();
+    }).join('-');
+}
+
+export function canonicalizeLocaleList(localeInput) {
+    if (!localeInput) return [];
+    const raw = Array.isArray(localeInput)
+        ? localeInput
+        : String(localeInput).split(',');
+    const cleaned = [];
+    for (const item of raw) {
+        const norm = canonicalizeBcp47Tag(item);
+        if (!norm) continue;
+        if (!cleaned.includes(norm)) cleaned.push(norm);
+    }
+    if (cleaned.length === 1) {
+        const first = cleaned[0];
+        if (first.includes('-')) {
+            const base = first.split('-')[0];
+            if (base && !cleaned.includes(base)) cleaned.push(base);
+        } else if (first === 'en') {
+            return ['en-US', 'en'];
+        }
+    }
+    return cleaned;
 }
 
 /**
@@ -518,7 +588,7 @@ export function probeExitOnce(proxyUrl, { timeoutSec = 12 } = {}) {
             '-x', curlProxy,
             'https://ipinfo.io/ip',
         ], { encoding: 'utf8', timeout: (timeoutSec + 3) * 1000 }).trim();
-        if (/^\d{1,3}(\.\d{1,3}){3}$/.test(out) || /^[0-9a-f:]{6,}$/i.test(out)) return { state: 'ALIVE', ip: out };
+        if (isIP(out) !== 0) return { state: 'ALIVE', ip: out };
         return { state: 'PROBE_ERROR', detail: '非 IP 输出: ' + out.slice(0, 40) };
     } catch (err) {
         const code = err && err.status;
@@ -542,9 +612,12 @@ export async function probeExit(proxyUrl, { log = () => {}, gapMs = 3000 } = {})
 function leaseCandidateDirs(profileId, profilesDir = null) {
     if (!isSafeProfileId(profileId)) return [];
     const path = require('node:path');
+    if (typeof profilesDir === 'string' && profilesDir.trim()) {
+        const single = resolveSafeChildPath(path.join(profilesDir.trim(), '.camoufox-leases~'), profileId);
+        return single ? [single] : [];
+    }
     const os = require('node:os');
     const leaseRoots = [
-        profilesDir ? path.join(profilesDir, '.camoufox-leases~') : null,
         process.env.CAMOUFOX_STORAGE_DIR ? path.join(process.env.CAMOUFOX_STORAGE_DIR, '.camoufox-leases~') : null,
         process.env.CAMOUFOX_PROFILES_DIR ? path.join(process.env.CAMOUFOX_PROFILES_DIR, '.camoufox-leases~') : null,
         process.env.GMAIL_CREATOR_STATE_DIR ? path.join(process.env.GMAIL_CREATOR_STATE_DIR, 'profiles', '.camoufox-leases~') : null,
@@ -620,37 +693,87 @@ function resolveKnownCountryGeoSpec(countryCode) {
     const code = String(countryCode).trim().toUpperCase();
     if (!code) return null;
     const matrix = COUNTRY_MATRIX[code];
+    const catalog = COUNTRY_GEO_PROFILE_CATALOG?.[code] || null;
     if (matrix) {
-        return { country: code, timezone: matrix.timezone, languages: [...matrix.languages] };
+        const allTimeZones = [
+            matrix.timezone,
+            ...(Array.isArray(catalog?.allTimeZones) ? catalog.allTimeZones : []),
+        ].filter(Boolean);
+        return {
+            country: code,
+            timezone: matrix.timezone,
+            allTimeZones: [...new Set(allTimeZones)],
+            languages: canonicalizeLocaleList(matrix.languages),
+        };
     }
-    const catalog = COUNTRY_GEO_PROFILE_CATALOG?.[code];
     if (catalog) {
+        const allTimeZones = [
+            catalog.timeZone,
+            ...(Array.isArray(catalog.allTimeZones) ? catalog.allTimeZones : []),
+        ].filter(Boolean);
         return {
             country: code,
             timezone: catalog.timeZone,
-            languages: normalizeLocaleList(catalog.primaryLang),
+            allTimeZones: [...new Set(allTimeZones)],
+            languages: canonicalizeLocaleList(catalog.primaryLang),
         };
     }
     return null;
 }
 
-function isValidAcceptLanguageForLocales(rawAccept, expectedLocales) {
+function isValidAcceptLanguageSequence(rawAccept, expectedTags) {
     if (typeof rawAccept !== 'string' || !rawAccept || /\s/.test(rawAccept)) return false;
-    if (!Array.isArray(expectedLocales) || expectedLocales.length === 0) return false;
+    if (!Array.isArray(expectedTags) || expectedTags.length === 0) return false;
     const rawParts = rawAccept.split(',');
-    if (rawParts.length !== expectedLocales.length) return false;
-    if (rawParts[0] !== expectedLocales[0]) return false;
+    if (rawParts.length !== expectedTags.length) return false;
     let prevQ = 1.0;
-    for (let i = 1; i < expectedLocales.length; i += 1) {
+    for (let i = 0; i < expectedTags.length; i += 1) {
         const segs = rawParts[i].split(';');
+        if (i === 0) {
+            if (segs.length !== 1 && segs.length !== 2) return false;
+            if (segs[0] !== expectedTags[0]) return false;
+            if (segs.length === 2 && !/^q=1(?:\.0{1,3})?$/.test(segs[1])) return false;
+            continue;
+        }
         if (segs.length !== 2) return false;
-        if (segs[0] !== expectedLocales[i]) return false;
-        if (!/^q=0\.\d{1,3}$/.test(segs[1])) return false;
+        if (segs[0] !== expectedTags[i]) return false;
+        if (!/^q=(?:0\.\d{1,3}|1(?:\.0{1,3})?)$/.test(segs[1])) return false;
         const q = Number(segs[1].slice(2));
-        if (!(q > 0 && q < 1) || q > prevQ) return false;
+        if (!(q > 0 && q <= 1) || q > prevQ) return false;
         prevQ = q;
     }
     return true;
+}
+
+function extractHeaderTagSequence(locales) {
+    const canon = canonicalizeLocaleList(locales);
+    if (!canon.length) return [];
+    const expanded = canonicalizeLocaleList(expandCompatibleLanguages(canon));
+    const built = buildAcceptLanguageHeader(expanded);
+    return built
+        .split(',')
+        .map((part) => part.split(';')[0])
+        .filter(Boolean);
+}
+
+function isValidAcceptLanguageForLocales(rawAccept, expectedLocales, existingLocales = null) {
+    if (typeof rawAccept !== 'string' || !rawAccept || /\s/.test(rawAccept)) return false;
+    const canonExpected = canonicalizeLocaleList(expectedLocales);
+    if (!canonExpected.length) return false;
+    const expandedExpected = canonicalizeLocaleList(expandCompatibleLanguages(canonExpected));
+    const candidateTagLists = [
+        canonExpected,
+        expandedExpected,
+        extractHeaderTagSequence(canonExpected),
+    ];
+    if (existingLocales) {
+        const canonExisting = canonicalizeLocaleList(existingLocales);
+        if (canonExisting.length) {
+            candidateTagLists.push(canonExisting);
+            candidateTagLists.push(extractHeaderTagSequence(canonExisting));
+        }
+    }
+    return candidateTagLists.some((tags) => isValidAcceptLanguageSequence(rawAccept, tags));
 }
 
 /**
@@ -706,11 +829,35 @@ export async function syncReusedProfileGeoMetadata(
     const inferredCountry = geoSpec ? geoSpec.country : null;
 
     const existingCountry = existing.country ? String(existing.country).trim().toUpperCase() : null;
-    const countryChanged = Boolean(inferredCountry && inferredCountry !== existingCountry);
-
     const cleanTimezoneId = typeof timezoneId === 'string' && timezoneId.trim() ? timezoneId.trim() : null;
+    const forcedLocales = canonicalizeLocaleList(locale);
+
+    // 防御 `updateProfileProxy(..., { country })` 先一步只把 `profile.json.country` 改掉、
+    // 却留下旧国时区与语言的半同步撕裂态（split-brain）：此时即使 existingCountry === inferredCountry，
+    // 只要未显式传 timezoneId/locale 且现有时区和主语言均与该国目录失配，同样触发完整同步。
+    let countrySplitBrain = false;
+    if (geoSpec && inferredCountry && existingCountry === inferredCountry && !cleanTimezoneId && !forcedLocales.length) {
+        const curTz = String(existing.timezoneId || existing.resolvedTimezoneId || '').trim();
+        const curPrimary = canonicalizeBcp47Tag(
+            existing.resolvedLocale
+            || (Array.isArray(existing.locale) ? existing.locale[0] : existing.locale)
+            || ''
+        );
+        const tzMismatch = Boolean(curTz && !geoSpec.allTimeZones.includes(curTz));
+        const langMismatch = Boolean(
+            curPrimary
+            && geoSpec.languages.length
+            && curPrimary.split('-')[0] !== geoSpec.languages[0].split('-')[0]
+            && curPrimary.toLowerCase() !== geoSpec.languages[0].toLowerCase()
+        );
+        if (tzMismatch && (langMismatch || curPrimary.toLowerCase() !== geoSpec.languages[0].toLowerCase())) {
+            countrySplitBrain = true;
+        }
+    }
+
+    const countryChanged = Boolean(inferredCountry && (inferredCountry !== existingCountry || countrySplitBrain));
+
     const nextTimezone = cleanTimezoneId || (countryChanged && geoSpec ? geoSpec.timezone : null);
-    const forcedLocales = normalizeLocaleList(locale);
     const nextLocales = forcedLocales.length
         ? forcedLocales
         : (countryChanged && geoSpec ? [...geoSpec.languages] : []);
@@ -728,17 +875,40 @@ export async function syncReusedProfileGeoMetadata(
         changed = true;
     }
     if (nextLocales.length) {
-        // 2026-12-12 的坑：这里以前拿「字符串」和「数组」直接比，每次复用都被判成变了，然后把 locale 改写成数组、
-        // acceptLanguage 去掉 q 值写回去（'en-US,en;q=0.9' → 'en-US,en'）。同一台设备前后两次会话的 Accept-Language 不一样，
-        // yki539039 / kzw373718 复用打开后 15~18 分钟被 Google 登出。现在按语义比较：没变且 acceptLanguage 规范合法就一个字都不写；
-        // 语言列表真变了（换出口国家）或旧 acceptLanguage 损坏（丢 q 值、q 值乱序/畸形、大小写/空白污染、截断失配）时按规范写法恢复。
-        const lower = (arr) => arr.map((x) => String(x).toLowerCase());
-        const sameLocales = (a, b) => JSON.stringify([...new Set(lower(normalizeLocaleList(a)))]) === JSON.stringify([...new Set(lower(b))]);
-        const acceptLang = nextLocales.map((l, i) => (i === 0 ? l : l + ';q=' + Math.max(0.1, 0.9 - 0.1 * (i - 1)).toFixed(1))).join(',');
-        const acceptBroken = !isValidAcceptLanguageForLocales(updated.acceptLanguage, nextLocales);
-        const localeChanged = !sameLocales(updated.resolvedLanguages || updated.locale, nextLocales);
+        const normLowerKey = (val) => JSON.stringify(
+            [...new Set(canonicalizeLocaleList(val).map((x) => x.toLowerCase()))]
+        );
+        const expandedNext = canonicalizeLocaleList(expandCompatibleLanguages(nextLocales));
+        const nextKey = normLowerKey(nextLocales);
+        const expandedNextKey = normLowerKey(expandedNext);
+        const primaryExpandedKey = normLowerKey(expandCompatibleLanguages(nextLocales[0]));
+
+        const hasExistingLocale = Boolean(
+            (Array.isArray(updated.resolvedLanguages) && updated.resolvedLanguages.length > 0)
+            || (typeof updated.locale === 'string' && updated.locale.trim())
+            || (Array.isArray(updated.locale) && updated.locale.length > 0)
+        );
+        const rawKey = updated.locale ? normLowerKey(updated.locale) : '';
+        const resKey = Array.isArray(updated.resolvedLanguages) && updated.resolvedLanguages.length
+            ? normLowerKey(updated.resolvedLanguages)
+            : '';
+
+        const sameLocaleSemantics = hasExistingLocale && (
+            (rawKey && (rawKey === nextKey || rawKey === expandedNextKey))
+            || (resKey && (resKey === nextKey || resKey === expandedNextKey || (nextLocales.length <= 2 && resKey === primaryExpandedKey)))
+        );
+        const localeChanged = !sameLocaleSemantics;
+        const acceptLang = nextLocales
+            .map((l, i) => (i === 0 ? l : `${l};q=${Math.max(0.1, 0.9 - 0.1 * (i - 1)).toFixed(1)}`))
+            .join(',');
+        const acceptBroken = !isValidAcceptLanguageForLocales(
+            updated.acceptLanguage,
+            nextLocales,
+            !localeChanged ? updated.resolvedLanguages : null,
+        );
         const acceptChanged = localeChanged || (acceptBroken && updated.acceptLanguage !== acceptLang);
-        if (localeChanged || updated.resolvedLocale !== nextLocales[0] || acceptChanged) {
+        const resolvedPrimaryMismatch = updated.resolvedLocale !== nextLocales[0];
+        if (localeChanged || resolvedPrimaryMismatch || acceptChanged) {
             if (localeChanged) {
                 updated.locale = nextLocales.length > 1 ? nextLocales : nextLocales[0];
                 updated.resolvedLanguages = nextLocales;
@@ -805,18 +975,28 @@ export function clearStaleLease(profileId, log = () => {}, rawOpts = {}) {
     try {
         const fs = require('node:fs');
         const candidates = leaseCandidateDirs(profileId, profilesDir);
+        const existingDirs = [];
         for (const dir of candidates) {
             if (!fs.existsSync(dir)) continue;
-            const markers = fs.readdirSync(dir).filter((f) => /^\d+-/.test(f));
+            const entries = fs.readdirSync(dir);
+            const markers = entries.filter((f) => /^\d+-/.test(f));
             const alive = markers.some((f) => {
                 const pid = Number(f.split('-')[0]);
                 return isPidAlive(pid, killFn);
             });
-            if (alive) { log('租约仍被活进程持有，不清理'); return false; }
+            if (alive) {
+                log('租约仍被活进程持有，不清理');
+                return false;
+            }
+            existingDirs.push(dir);
+        }
+        let clearedAny = false;
+        for (const dir of existingDirs) {
             fs.rmSync(dir, { recursive: true, force: true });
             log('已清理死进程留下的租约: ' + dir);
-            return true;
+            clearedAny = true;
         }
+        return clearedAny;
     } catch (e) { log('清理租约失败: ' + String(e.message).slice(0, 80)); }
     return false;
 }
@@ -887,7 +1067,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
     const camoufoxProxy = normalizeCamoufoxProxy(proxy);
     const normalizedOptionProxy = options.proxy ? normalizeCamoufoxProxy(options.proxy) : undefined;
     const effectiveProxy = camoufoxProxy || normalizedOptionProxy || null;
-    const normalizedLocale = options.locale ? normalizeLocaleList(options.locale) : [];
+    const normalizedLocale = options.locale ? canonicalizeLocaleList(options.locale) : [];
     const effectiveHeadless = resolveDefaultHeadless(options.headless);
     const effectiveOs = options.os || process.env.FARM_OS || undefined;
     const {
@@ -991,10 +1171,17 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
     {
         log('profile ' + profileId + ' 已存在，复用（指纹与登录态都保留）');
 
-        // 复用前把出口更新到该 profile（换出口不该换指纹），且传规范化后的 socks5://
+        // 复用前把出口更新到该 profile（换出口不该换指纹），且传规范化后的 socks5://；
+        // 注意剥离 country/locale/timezoneId，交由下方 syncReusedProfileGeoMetadata 原子同步，避免提前单写 country 自废 countryChanged 判定。
         if (effectiveProxy && client && typeof client.updateProfileProxy === 'function') {
             try {
-                await client.updateProfileProxy([profileId], effectiveProxy, baseLaunchOptions);
+                const {
+                    country: _omitCountry,
+                    locale: _omitLocale,
+                    timezoneId: _omitTimezoneId,
+                    ...proxyOnlyOptions
+                } = baseLaunchOptions;
+                await client.updateProfileProxy([profileId], effectiveProxy, proxyOnlyOptions);
                 log('已把出口更新到该 profile');
             } catch (e) { log('更新出口失败（继续用旧出口）: ' + String(e.message).slice(0, 80)); }
         }
@@ -1031,49 +1218,49 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
             options,
             log,
         });
-        const runtimeProxy = formatNetdEngineProxyUrl(networkEngine);
-        const startOpts = {
-            ...reuseOptions,
-            ...(profilesDir ? { profilesDir } : {}),
-            ...(runtimeProxy ? { proxy: runtimeProxy } : {}),
-        };
-        const mgr = new CamoufoxProfile(profileId, startOpts);
+        let engineAttached = false;
         try {
-            await mgr.start();
-        } catch (startErr) {
-            // 复用时撞到的两种"上次没干净退出"的残留：
-            //  ① in use by an active owner —— 租约没释放（进程被 kill）
-            //  ② ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED —— 上次启动中途崩了，留下 ~native-exit-unconfirmed 标记
-            // 两种都走"PID 已死才清"的自救，然后重试一次。
-            const msg = String(startErr && startErr.message || '');
-            const recoverable = /in use by an active owner/i.test(msg)
-                || /lease owner could not be verified/i.test(msg)
-                || /invalid camoufox profile lease/i.test(msg)
-                || startErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
-                || /native browser exit is unconfirmed/i.test(msg);
-            if (!recoverable || hasLiveLeaseOwner(profileId, profilesDir || null)) {
-                try { await networkEngine?.close?.(); } catch { /* ignore */ }
-                throw startErr;
-            }
-            if (
-                !clearStaleLease(profileId, log, { profilesDir: profilesDir || null })
-                && !forceClearLeaseDir(profileId, log, { profilesDir: profilesDir || null })
-            ) {
-                try { await networkEngine?.close?.(); } catch { /* ignore */ }
-                throw startErr;
-            }
-            const retry = new CamoufoxProfile(profileId, startOpts);
+            const runtimeProxy = formatNetdEngineProxyUrl(networkEngine);
+            const startOpts = {
+                ...reuseOptions,
+                ...(profilesDir ? { profilesDir } : {}),
+                ...(runtimeProxy ? { proxy: runtimeProxy } : {}),
+            };
+            const mgr = new CamoufoxProfile(profileId, startOpts);
             try {
+                await mgr.start();
+            } catch (startErr) {
+                // 复用时撞到的两种"上次没干净退出"的残留：
+                //  ① in use by an active owner —— 租约没释放（进程被 kill）
+                //  ② ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED —— 上次启动中途崩了，留下 ~native-exit-unconfirmed 标记
+                // 两种都严格走"PID 已死才清"的自救，遇活进程或未知 I/O 异常立即停止，绝不回退强删活租约！
+                const msg = String(startErr && startErr.message || '');
+                const recoverable = /in use by an active owner/i.test(msg)
+                    || /lease owner could not be verified/i.test(msg)
+                    || /invalid camoufox profile lease/i.test(msg)
+                    || startErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+                    || /native browser exit is unconfirmed/i.test(msg);
+                if (!recoverable || hasLiveLeaseOwner(profileId, profilesDir || null)) {
+                    throw startErr;
+                }
+                if (!clearStaleLease(profileId, log, { profilesDir: profilesDir || null })) {
+                    throw startErr;
+                }
+                const retry = new CamoufoxProfile(profileId, startOpts);
                 await retry.start();
-            } catch (retryErr) {
-                try { await networkEngine?.close?.(); } catch { /* ignore */ }
-                throw retryErr;
+                attachNetworkEngineLifecycle(retry, networkEngine, log);
+                engineAttached = true;
+                return { session: retry, profileId, identityId: identity ? identity.identityId : null, reused: true, recovered: true, networkEngine };
             }
-            attachNetworkEngineLifecycle(retry, networkEngine, log);
-            return { session: retry, profileId, identityId: identity ? identity.identityId : null, reused: true, recovered: true, networkEngine };
+            attachNetworkEngineLifecycle(mgr, networkEngine, log);
+            engineAttached = true;
+            return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: true, networkEngine };
+        } catch (reuseErr) {
+            if (!engineAttached) {
+                try { await networkEngine?.close?.(); } catch { /* ignore */ }
+            }
+            throw reuseErr;
         }
-        attachNetworkEngineLifecycle(mgr, networkEngine, log);
-        return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: true, networkEngine };
     }
 }
 
@@ -1102,14 +1289,16 @@ export function listNativeProfiles(acctProfileId, rawOpts = {}) {
     let names = [];
     try { names = fs.readdirSync(dir); } catch { return out; }
     for (const name of names) {
-        const metaPath = path.join(dir, name, 'profile.json');
+        const profDir = resolveSafeChildPath(dir, name);
+        if (!profDir) continue;
+        const metaPath = path.join(profDir, 'profile.json');
         if (!fs.existsSync(metaPath)) continue;
         let j;
         try { j = JSON.parse(fs.readFileSync(metaPath, 'utf8')); } catch { continue; }
         if (!isPlainObject(j)) continue;
         if (name !== String(acctProfileId) && String(j.title || '') !== String(acctProfileId)) continue;
-        const st = path.join(dir, name, 'storage-state.json');
-        const goodSt = path.join(dir, name, 'storage-state.good.json');
+        const st = path.join(profDir, 'storage-state.json');
+        const goodSt = path.join(profDir, 'storage-state.good.json');
         let stateBytes = 0, cookies = 0;
         try {
             stateBytes = fs.statSync(st).size;
@@ -1228,6 +1417,37 @@ export async function exitMeta(ip, { timeoutSec = 10, tries = 3 } = {}) {
 
 const normKey = (v) => String(v || '').trim().toLowerCase();
 
+function normalizeComparableIp(rawIp) {
+    const s = String(rawIp || '').trim();
+    const ver = isIP(s);
+    if (ver === 4) {
+        return s.split('.').map((o) => String(Number(o))).join('.');
+    }
+    if (ver === 6) {
+        let addr = s.split('%')[0].toLowerCase();
+        const lastColon = addr.lastIndexOf(':');
+        if (lastColon >= 0) {
+            const tail = addr.slice(lastColon + 1);
+            if (isIP(tail) === 4) {
+                const octs = tail.split('.').map(Number);
+                const hi = ((octs[0] << 8) | octs[1]).toString(16);
+                const lo = ((octs[2] << 8) | octs[3]).toString(16);
+                addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+            }
+        }
+        const halves = addr.split('::');
+        const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+        const right = halves.length > 1 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+        const fillCount = Math.max(0, 8 - left.length - right.length);
+        const groups = [...left, ...Array(fillCount).fill('0'), ...right];
+        if (groups.length === 8) {
+            return groups.map((g) => g.padStart(4, '0')).join(':');
+        }
+        return addr;
+    }
+    return '';
+}
+
 /**
  * 判断「一个账号现在能不能用这条出口打开」。
  *   硬条件是隧道一致；地址允许在同一运营商、同一城市内漂移
@@ -1244,13 +1464,32 @@ export async function judgeExit(record, current, log = () => {}, { metaLookup = 
     const curSn = String(current.sn || '').trim();
     const curIp = String(current.ip || '').trim();
     if (!wantSn || !wantIp || !isIP(wantIp)) return { verdict: 'unknown', reason: '账本里没有建号隧道或建号 IP' };
-    if (!curSn || curSn !== wantSn) return { verdict: 'foreign', reason: '隧道变了（建号 ' + wantSn + '，现在 ' + (curSn || '缺失') + '）' };
+    if (!curSn || curSn.toLowerCase() !== wantSn.toLowerCase()) {
+        return { verdict: 'foreign', reason: '隧道变了（建号 ' + wantSn + '，现在 ' + (curSn || '缺失') + '）' };
+    }
     if (!curIp || !isIP(curIp)) return { verdict: 'dead', reason: '建号隧道 ' + wantSn + ' 此刻不通' };
-    if (curIp === wantIp) return { verdict: 'same', reason: '出口与建号一致', prevIp: wantIp };
+    if (normalizeComparableIp(curIp) === normalizeComparableIp(wantIp)) {
+        return { verdict: 'same', reason: '出口与建号一致', prevIp: wantIp };
+    }
     const lookup = typeof metaLookup === 'function' ? metaLookup : exitMeta;
-    const want = record.exitOrg || record.exitCity
-        ? { org: String(record.exitOrg || ''), city: String(record.exitCity || ''), region: String(record.exitRegion || ''), country: String(record.exitCountry || '') }
-        : await lookup(wantIp);
+    const recOrg = String(record.exitOrg || '').trim();
+    const recCity = String(record.exitCity || '').trim();
+    const recRegion = String(record.exitRegion || '').trim();
+    const recCountry = String(record.exitCountry || '').trim();
+    let want = null;
+    if (recOrg && recCity) {
+        want = { org: recOrg, city: recCity, region: recRegion, country: recCountry };
+    } else {
+        const looked = await lookup(wantIp);
+        if (looked) {
+            want = {
+                org: recOrg || String(looked.org || ''),
+                city: recCity || String(looked.city || ''),
+                region: recRegion || String(looked.region || ''),
+                country: recCountry || String(looked.country || ''),
+            };
+        }
+    }
     const now = await lookup(curIp);
     if (!want || !now) return { verdict: 'unknown', reason: '查不到运营商/城市，无法判断（建号 ' + wantIp + '，现在 ' + curIp + '）', prevIp: wantIp };
     const wantCountry = normKey(want.country);
@@ -1278,15 +1517,19 @@ function countLoginCookiesFromRawText(rawText) {
     try {
         const parsed = JSON.parse(rawText);
         const cookies = Array.isArray(parsed?.cookies) ? parsed.cookies : [];
+        const nowMs = Date.now();
         let count = 0;
         for (const c of cookies) {
             if (!c || typeof c !== 'object') continue;
             const name = String(c.name || '');
             const value = c.value !== undefined && c.value !== null ? String(c.value) : '';
             if (!name || !value) continue;
-            if (c.domain !== undefined && c.domain !== null && String(c.domain).trim() !== '') {
-                if (!GOOGLE_AUTH_DOMAIN_RE.test(String(c.domain).trim())) continue;
+            if (/SIDCC$/i.test(name) || /^SIDCC\b/i.test(name)) continue;
+            if (typeof c.expires === 'number' && Number.isFinite(c.expires) && c.expires > 0 && c.expires * 1000 <= nowMs) {
+                continue;
             }
+            const domain = c.domain !== undefined && c.domain !== null ? String(c.domain).trim() : '';
+            if (!domain || !GOOGLE_AUTH_DOMAIN_RE.test(domain)) continue;
             if (LOGIN_COOKIE_PREFIXES.some((p) => name.startsWith(p))) {
                 count += 1;
             }

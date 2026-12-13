@@ -15,22 +15,51 @@
  * @param {{rows?:number, cols?:number, gap?:number}} [opts] gap 是格子间距（像素，逐格两侧各让一点）
  * @returns {Array<{index:number,row:number,col:number,clip:{x,y,width,height}}>}
  */
+function normalizeGridDims(box, rows, cols) {
+    if (
+        !box
+        || !Number.isFinite(box.width)
+        || !Number.isFinite(box.height)
+        || !(box.width > 0)
+        || !(box.height > 0)
+        || (box.x !== undefined && !Number.isFinite(box.x))
+        || (box.y !== undefined && !Number.isFinite(box.y))
+    ) {
+        return null;
+    }
+    const r = Number(rows);
+    const c = Number(cols);
+    if (!Number.isFinite(r) || !Number.isFinite(c) || r < 1 || c < 1) return null;
+    const safeRows = Math.floor(r);
+    const safeCols = Math.floor(c);
+    return {
+        x: box.x ?? 0,
+        y: box.y ?? 0,
+        width: box.width,
+        height: box.height,
+        rows: safeRows,
+        cols: safeCols,
+    };
+}
+
 export function gridBoxes(box, { rows = 3, cols = 3, gap = 2 } = {}) {
-    if (!box || !(box.width > 0) || !(box.height > 0)) return [];
-    const cw = box.width / cols;
-    const ch = box.height / rows;
+    const dims = normalizeGridDims(box, rows, cols);
+    if (!dims) return [];
+    const safeGap = Number.isFinite(Number(gap)) && Number(gap) >= 0 ? Number(gap) : 0;
+    const cw = dims.width / dims.cols;
+    const ch = dims.height / dims.rows;
     const out = [];
-    for (let r = 0; r < rows; r += 1) {
-        for (let c = 0; c < cols; c += 1) {
+    for (let r = 0; r < dims.rows; r += 1) {
+        for (let c = 0; c < dims.cols; c += 1) {
             out.push({
-                index: r * cols + c,
+                index: r * dims.cols + c,
                 row: r,
                 col: c,
                 clip: {
-                    x: Math.round(box.x + c * cw + gap),
-                    y: Math.round(box.y + r * ch + gap),
-                    width: Math.max(1, Math.round(cw - gap * 2)),
-                    height: Math.max(1, Math.round(ch - gap * 2)),
+                    x: Math.round(dims.x + c * cw + safeGap),
+                    y: Math.round(dims.y + r * ch + safeGap),
+                    width: Math.max(1, Math.round(cw - safeGap * 2)),
+                    height: Math.max(1, Math.round(ch - safeGap * 2)),
                 },
             });
         }
@@ -61,14 +90,17 @@ export async function sliceGrid(page, box, opts = {}) {
  * @param {{rows?:number, cols?:number}} [opts]
  */
 export function cellCenters(box, indexes, { rows = 3, cols = 3 } = {}) {
-    if (!box || !(box.width > 0) || !(box.height > 0)) return [];
-    const cw = box.width / cols;
-    const ch = box.height / rows;
-    return indexes.map((i) => ({
-        index: i,
-        x: Math.round(box.x + (i % cols) * cw + cw / 2),
-        y: Math.round(box.y + Math.floor(i / cols) * ch + ch / 2),
-    }));
+    const dims = normalizeGridDims(box, rows, cols);
+    if (!dims || !Array.isArray(indexes)) return [];
+    const cw = dims.width / dims.cols;
+    const ch = dims.height / dims.rows;
+    return indexes
+        .filter((i) => Number.isInteger(i) && i >= 0 && i < dims.rows * dims.cols)
+        .map((i) => ({
+            index: i,
+            x: Math.round(dims.x + (i % dims.cols) * cw + cw / 2),
+            y: Math.round(dims.y + Math.floor(i / dims.cols) * ch + ch / 2),
+        }));
 }
 
 export default { gridBoxes, sliceGrid, cellCenters };

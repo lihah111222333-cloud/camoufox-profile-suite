@@ -1162,6 +1162,54 @@ test('Suite 2A: client.js dedicated-browser canvas_noise priority matrix (savedM
 
         await client.stopProfile(profileId, { profilesDir: suiteProfilesDir });
     }
+
+    // [P1-1 Regression] CamelCase `firefoxUserPrefs` (both in launchOptions and top-level) MUST NOT bypass assertFirefoxCoherence or shared-browser launch guards!
+    const forbiddenChromeUa =
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    assert.throws(
+        () =>
+            clientMod.assertFirefoxCoherence({
+                launchOptions: {
+                    firefoxUserPrefs: { 'general.useragent.override': forbiddenChromeUa }
+                }
+            }),
+        /Forbidden User-Agent override/
+    );
+    assert.throws(
+        () =>
+            clientMod.assertFirefoxCoherence({
+                firefoxUserPrefs: { 'general.useragent.override': forbiddenChromeUa }
+            }),
+        /Forbidden User-Agent override/
+    );
+    await assert.rejects(
+        () =>
+            client.startProfile('matrix-camel-ua-bypass', {
+                os: 'windows',
+                profilesDir: suiteProfilesDir,
+                useSharedBrowser: false,
+                headless: true,
+                geoip: false,
+                recordTraffic: false,
+                launchOptions: {
+                    firefoxUserPrefs: { 'general.useragent.override': forbiddenChromeUa }
+                }
+            }),
+        /Forbidden User-Agent override/
+    );
+    await assert.rejects(
+        () =>
+            client.startProfile('matrix-shared-camel-prefs-reject', {
+                os: 'windows',
+                profilesDir: suiteProfilesDir,
+                useSharedBrowser: true,
+                headless: true,
+                geoip: false,
+                recordTraffic: false,
+                firefoxUserPrefs: { 'custom.pref': 1 }
+            }),
+        /Shared Camoufox profiles require default process launch settings/
+    );
 });
 
 test('Suite 2B: client.js shared-browser concurrent launches strictly isolate canvas_noise=true vs false', async (t) => {
@@ -1840,7 +1888,79 @@ test('Suite 4B: evaluatePlatformCoherence & auditProfileCoherence secure vs inse
             false,
             `${nullLabel}: explicit null readback evidence must NEVER pass as fake-green!`
         );
+        assert.equal(chk6.status, 'not-tested', `${nullLabel}: pure null readback evidence must report not-tested`);
+        assert.equal(res.status, 'incomplete', `${nullLabel}: pure null readback evidence must report incomplete`);
         assert.equal(res.passed, false, `${nullLabel}: overall coherence must NEVER pass as fake-green!`);
+    }
+
+    // 2d-ii. [P1-5 Regression] Non-boolean corruption on one WebGL readback field MUST NOT be masked by `null` on its sibling field!
+    for (const [corruptLabel, corruptMutator, expectedRe] of [
+        [
+            'webgl-det-corrupt-with-clear-null',
+            (t) => {
+                t.webgl.readPixelsDeterministic = 'CORRUPT';
+                t.webgl.readPixelsMatchesClearColor = null;
+            },
+            /WebGL deterministic readPixels evidence is invalid/
+        ],
+        [
+            'webgl-clear-corrupt-with-det-null',
+            (t) => {
+                t.webgl.readPixelsDeterministic = null;
+                t.webgl.readPixelsMatchesClearColor = 12345;
+            },
+            /WebGL deterministic readPixels evidence is invalid/
+        ],
+        [
+            'canvas2d-det-corrupt-non-bool',
+            (t) => {
+                t.canvas2d.deterministicReadback = 'CORRUPT';
+            },
+            /Canvas 2D deterministicReadback evidence is invalid/
+        ]
+    ]) {
+        const fx = structuredClone(baseWin);
+        corruptMutator(fx);
+        const res = evaluatePlatformCoherence(fx, 'windows', { enforceDeterministicGraphics: true });
+        const chk6 = res.checks.find((c) => c.name === 'graphics-audio-math-integrity');
+        assert.equal(chk6.passed, false, `${corruptLabel}: must fail`);
+        assert.notEqual(chk6.status, 'not-tested', `${corruptLabel}: invalid evidence must NEVER downgrade to not-tested`);
+        assert.equal(res.status, 'failed', `${corruptLabel}: overall status must be failed`);
+        assert.match(chk6.details, expectedRe);
+    }
+
+    // 2d-iii. [P1-5 Regression] Explicit { enforceDeterministicGraphics: true } with undefined/omitted readback fields MUST NOT pass as fake-green!
+    {
+        const fx = structuredClone(baseWin);
+        delete fx.canvas2d.deterministicReadback;
+        delete fx.webgl.readPixelsDeterministic;
+        delete fx.webgl.readPixelsMatchesClearColor;
+        const res = evaluatePlatformCoherence(fx, 'windows', { enforceDeterministicGraphics: true });
+        const chk6 = res.checks.find((c) => c.name === 'graphics-audio-math-integrity');
+        assert.equal(chk6.passed, false, 'Explicit enforceDeterministicGraphics=true with omitted readback evidence must not pass');
+        assert.equal(chk6.status, 'not-tested');
+        assert.equal(res.status, 'incomplete');
+    }
+
+    // 2d-iv. [P1-5 Regression] Check 10 default voice with missing/null/invalid BCP-47 lang or malformed voice entries MUST fail!
+    {
+        const fx = structuredClone(baseWin);
+        fx.navigator.language = 'ja-JP';
+        fx.navigator.languages = ['ja-JP', 'ja'];
+        fx.intl.locale = 'ja-JP';
+        fx.worker.language = 'ja-JP';
+        fx.worker.languages = ['ja-JP', 'ja'];
+        fx.iframeParity.language = 'ja-JP';
+        fx.iframeParity.languages = ['ja-JP', 'ja'];
+        fx.speechVoices = [
+            { name: 'CustomVoice', voiceURI: 'urn:custom', lang: null, default: true },
+            { name: 123, default: true }
+        ];
+        const res = evaluatePlatformCoherence(fx, 'windows');
+        const chk10 = res.checks.find((c) => c.name === 'speech-voices-coherence');
+        assert.equal(chk10.passed, false, 'Default voice with null lang and malformed entry must fail Check 10');
+        assert.equal(res.status, 'failed');
+        assert.match(chk10.details, /missing or invalid BCP-47 lang|Malformed SpeechSynthesis/);
     }
 
     // 2e. Missing Canvas2D hash / zero pixelSampleSum / missing WebGL renderer / invalid audio / mismatched OS math hex -> MUST fail
@@ -1925,6 +2045,75 @@ test(`Suite 4C (seed=${CHAOS_SEED}): 200-trial extreme malformed telemetry paylo
         assert.equal(typeof exoticReport, 'object');
         assert.equal(exoticReport.checks.length, 17);
         assert.equal(exoticReport.passed, false);
+    }
+
+    // [P0-6a Regression] Shadowed `{ toString: null, valueOf: null }`, malicious throwing `toString()`,
+    // null-prototype TypedArray (`Object.setPrototypeOf(new Uint8Array([65]), null)`), stateful single-shot getters,
+    // throwing getters, and Map/Set preservation MUST NEVER throw `TypeError: Cannot convert object to primitive value`!
+    {
+        let getterReads = 0;
+        const p06aPayloads = [
+            {
+                label: 'shadowed-toString-valueOf-null',
+                mutate: (t) => {
+                    t.extra = Symbol('trigger');
+                    t.navigator.platform = { toString: null, valueOf: null };
+                }
+            },
+            {
+                label: 'throwing-toString-and-object-valueOf',
+                mutate: (t) => {
+                    t.navigator.platform = {
+                        toString() {
+                            throw new Error('hostile toString');
+                        },
+                        valueOf() {
+                            return {};
+                        }
+                    };
+                }
+            },
+            {
+                label: 'null-prototype-Uint8Array',
+                mutate: (t) => {
+                    const u = new Uint8Array([65, 66]);
+                    Object.setPrototypeOf(u, null);
+                    t.navigator.platform = u;
+                }
+            },
+            {
+                label: 'stateful-single-shot-getter-and-throwing-getter',
+                mutate: (t) => {
+                    Object.defineProperty(t.navigator, 'platform', {
+                        enumerable: true,
+                        configurable: true,
+                        get() {
+                            getterReads += 1;
+                            return getterReads === 1 ? 'MacIntel' : Object.create(null);
+                        }
+                    });
+                    Object.defineProperty(t, 'hostileGetter', {
+                        enumerable: true,
+                        configurable: true,
+                        get() {
+                            throw new Error('boom');
+                        }
+                    });
+                    t.extraMap = new Map([['k', Object.create(null)]]);
+                    t.extraSet = new Set([Symbol('s')]);
+                    t.fastStandardTypedArray = new Uint8Array(4096);
+                }
+            }
+        ];
+
+        for (const item of p06aPayloads) {
+            const fx = structuredClone(baseMac);
+            item.mutate(fx);
+            const rep = evaluatePlatformCoherence(fx, 'macos');
+            assert.equal(typeof rep, 'object', `${item.label}: must return structured coherence report without crashing`);
+            assert.equal(rep.checks.length, 17);
+        }
+        assert.equal(getterReads, 1, 'Single-pass snapshot normalizer must read stateful getter at most once');
     }
 
     for (let trial = 0; trial < 200; trial++) {

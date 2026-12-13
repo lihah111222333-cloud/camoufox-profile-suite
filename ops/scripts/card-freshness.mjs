@@ -14,12 +14,45 @@
 // 用法：node ops/scripts/card-freshness.mjs [--window 30] [--fast 90] [--limit 300]
 import fs from 'node:fs';
 import path from 'node:path';
+import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+export function parsePositiveCliNum(argv, flag, dflt) {
+  const arr = Array.isArray(argv) ? argv : [];
+  const i = arr.indexOf(flag);
+  if (i < 0) return dflt;
+  const raw = arr[i + 1];
+  if (raw === undefined || raw === null || String(raw).trim() === '' || String(raw).startsWith('--')) {
+    return dflt;
+  }
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : dflt;
+}
+
+export function atomicWriteJsonReportSync(targetPath, data, mode = 0o600) {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(targetPath)}.tmp-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`
+  );
+  try {
+    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), { mode });
+    try { fs.chmodSync(tmpPath, mode); } catch { /* ignore */ }
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try { fs.rmSync(tmpPath, { force: true }); } catch { /* ignore */ }
+    throw err;
+  }
+}
+
 export function evaluateCardFreshness(items, { nowMs = Date.now(), windowMin = 30, fastS = 90 } = {}) {
   const list = Array.isArray(items) ? items : [];
-  const since = nowMs - windowMin * 60 * 1000;
+  const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+  const safeWindowMin = Number.isFinite(Number(windowMin)) && Number(windowMin) > 0 ? Number(windowMin) : 30;
+  const safeFastS = Number.isFinite(Number(fastS)) && Number(fastS) > 0 ? Number(fastS) : 90;
+  const since = safeNowMs - safeWindowMin * 60 * 1000;
   const stat = new Map();
   const allTime = new Map();
 
@@ -35,7 +68,7 @@ export function evaluateCardFreshness(items, { nowMs = Date.now(), windowMin = 3
     const delivered = t.status === 'delivered' || /sent_sms/.test(rm);
     const failed = t.status === 'failed' || /smc_unreachable|not_transmitted|fail_sms/.test(rm);
     const latency = created > 0 && executed > 0 ? Math.round((executed - created) / 1000) : null;
-    const isFast = delivered && latency !== null && latency >= 0 && latency <= fastS;
+    const isFast = delivered && latency !== null && latency >= 0 && latency <= safeFastS;
 
     const a = allTime.get(dev) || { attempts: 0, fast: 0, lat: [] };
     a.attempts += 1;
@@ -65,9 +98,9 @@ export function evaluateCardFreshness(items, { nowMs = Date.now(), windowMin = 3
 
   const tierA = rows.filter((r) => r.tier === 'A');
   return {
-    windowMin,
-    fastS,
-    generatedAt: new Date(nowMs).toISOString(),
+    windowMin: safeWindowMin,
+    fastS: safeFastS,
+    generatedAt: new Date(safeNowMs).toISOString(),
     tierA: tierA.map((r) => r.dev),
     rows
   };
@@ -79,13 +112,21 @@ const isMainModule = Boolean(
 
 if (isMainModule) {
   const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
+  const REPORT_PATH = process.env.CARD_FRESHNESS_OUT || '/tmp/card_freshness.json';
   const argv = process.argv.slice(2);
-  const num = (flag, dflt) => { const i = argv.indexOf(flag); return i >= 0 ? Number(argv[i + 1]) : dflt; };
-  const WINDOW_MIN = num('--window', 30);
-  const FAST_S = num('--fast', 90);
-  const LIMIT = num('--limit', 300);
+  const WINDOW_MIN = parsePositiveCliNum(argv, '--window', 30);
+  const FAST_S = parsePositiveCliNum(argv, '--fast', 90);
+  const LIMIT = Math.floor(parsePositiveCliNum(argv, '--limit', 300));
 
-  const curl = (args) => new Promise((res) => { const p = spawn('curl', args); let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => res(s)); p.on('error', () => res('')); });
+  const curl = (args) => new Promise((res) => {
+    let settled = false;
+    const done = (val) => { if (!settled) { settled = true; res(val); } };
+    const p = spawn('curl', args);
+    let s = '';
+    p.stdout.on('data', (d) => { s += d; });
+    p.on('close', () => done(s));
+    p.on('error', () => done(''));
+  });
 
   const raw = await curl(['-s', '--max-time', '30', EDGE + '/api/v1/sms/tasks?limit=' + LIMIT]);
   let items = [];
@@ -98,7 +139,7 @@ if (isMainModule) {
   }
 
   const report = evaluateCardFreshness(items, { windowMin: WINDOW_MIN, fastS: FAST_S });
-  fs.writeFileSync('/tmp/card_freshness.json', JSON.stringify(report, null, 2));
+  atomicWriteJsonReportSync(REPORT_PATH, report, 0o600);
 
   console.log('窗口 ' + WINDOW_MIN + ' 分钟 | 快卡阈值 ' + FAST_S + ' 秒 | 任务样本 ' + items.length);
   console.log('档位\t设备\t窗口内任务\t窗口内快达\t窗口内失败\t中位秒');

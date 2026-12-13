@@ -106,6 +106,7 @@ const {
 } = await import('../camera/inject/camoufox-camera.mjs');
 const {
     buildCoherentLaunchSpec,
+    resolveDefaultCanvasNoise,
     resolveEffectiveHardwareSpec,
     resolveCanonicalWebglDonor,
     assertCoherentCamouConfig
@@ -1770,26 +1771,30 @@ test(`Suite 3A (seed=${CHAOS_SEED}): [8d0d9b6] cameraFirefoxPrefs(), buildCohere
 });
 
 test('Suite 3B: [8d0d9b6 + Bug 1 Fix] camoufox-camera.mjs buildInitSource & installCameraInjection execute cleanly across image/frames/pack/off modes without TDZ or enumerateDevices tampering', async () => {
-    function runCameraInitInVm(cfg, { documentStartNullRoot = false, xrayWrapped = false, strictCspNoFunction = false } = {}) {
+    function runCameraInitInVm(cfg, { documentStartNullRoot = false, xrayWrapped = false, strictCspNoFunction = false, separateXrayCanvas = false } = {}) {
         const src = buildInitSource(cfg);
         let nativeGumCalls = 0;
         let captureStreamCalls = 0;
+        let wrapperDrawCalls = 0;
+        let unwrappedDrawCalls = 0;
         const timers = [];
         const docListeners = new Map();
 
         class MockHTMLCanvasElement {
-            constructor() {
+            constructor(role = 'direct') {
                 this.width = 0;
                 this.height = 0;
                 this.isConnected = false;
                 this.style = {};
                 this.attrs = new Map();
+                this._role = role;
             }
             setAttribute(k, v) {
                 this.attrs.set(k, v);
             }
             getContext(kind) {
                 if (kind !== '2d') return null;
+                const role = this._role;
                 return {
                     fillStyle: '',
                     filter: '',
@@ -1801,7 +1806,10 @@ test('Suite 3B: [8d0d9b6 + Bug 1 Fix] camoufox-camera.mjs buildInitSource & inst
                     translate() {},
                     rotate() {},
                     scale() {},
-                    drawImage() {},
+                    drawImage() {
+                        if (role === 'xray-wrapper') wrapperDrawCalls += 1;
+                        if (role === 'xray-unwrapped') unwrappedDrawCalls += 1;
+                    },
                     beginPath() {},
                     ellipse() {},
                     fill() {},
@@ -1919,7 +1927,15 @@ test('Suite 3B: [8d0d9b6 + Bug 1 Fix] camoufox-camera.mjs buildInitSource & inst
                     docListeners.set(ev, fn);
                 },
                 createElement(tag) {
-                    if (String(tag).toLowerCase() === 'canvas') return new MockHTMLCanvasElement();
+                    if (String(tag).toLowerCase() === 'canvas') {
+                        if (separateXrayCanvas) {
+                            const unwrapped = new MockHTMLCanvasElement('xray-unwrapped');
+                            const wrapper = new MockHTMLCanvasElement('xray-wrapper');
+                            wrapper.wrappedJSObject = unwrapped;
+                            return wrapper;
+                        }
+                        return new MockHTMLCanvasElement('direct');
+                    }
                     return {};
                 }
             }
@@ -1950,7 +1966,9 @@ test('Suite 3B: [8d0d9b6 + Bug 1 Fix] camoufox-camera.mjs buildInitSource & inst
             hostNode,
             origProtoEnum,
             getNativeGumCalls: () => nativeGumCalls,
-            getCaptureStreamCalls: () => captureStreamCalls
+            getCaptureStreamCalls: () => captureStreamCalls,
+            getWrapperDrawCalls: () => wrapperDrawCalls,
+            getUnwrappedDrawCalls: () => unwrappedDrawCalls
         };
     }
 
@@ -2087,6 +2105,30 @@ test('Suite 3B: [8d0d9b6 + Bug 1 Fix] camoufox-camera.mjs buildInitSource & inst
     });
     assert.equal(armed2, true);
     assert.equal(exposeCount, 1, 'bridgedContexts WeakSet must prevent duplicate exposeFunction');
+
+    // 4. [P2-4 Regression] image mode under Xray (`xrayWrapped: true, separateXrayCanvas: true`) MUST draw onto unwrapped `uCtx`
+    //    (0 draws on Xray wrapper `ctx`) AND expose `__CAMERA_GESTURE__` on `pageWorld`, plus case-insensitive `mode` normalization!
+    const xrayImgRun = runCameraInitInVm(
+        { mode: '  IMAGE  ', image: 'data:image/jpeg;base64,/9j/4AAQ', fps: 24, width: 960, height: 720 },
+        { xrayWrapped: true, separateXrayCanvas: true }
+    );
+    assert.equal(xrayImgRun.pageWorld.__CAMERA_READY__, true);
+    assert.equal(typeof xrayImgRun.pageWorld.__CAMERA_GESTURE__, 'function', 'Xray image mode must export __CAMERA_GESTURE__ to pageWorld');
+    assert.equal(xrayImgRun.pageWorld.__CAMERA_GESTURE__('left', 500), true);
+    await Promise.resolve();
+    assert.equal(xrayImgRun.getWrapperDrawCalls(), 0, 'Xray image paintImage() must NOT draw onto sandbox wrapper ctx');
+    assert.ok(xrayImgRun.getUnwrappedDrawCalls() >= 1, 'Xray image paintImage() must draw onto unwrapped page uCtx');
+
+    assert.match(
+        buildInitSource({ mode: 'FRAMES', url: 'http://127.0.0.1:18888/frame.jpg' }),
+        /const MODE = "frames"/,
+        'Uppercase FRAMES mode must normalize to "frames", never "off"'
+    );
+    const upperCtx = makeContext();
+    assert.equal(await installCameraInjection(upperCtx, { mode: 'BOGUS_MODE' }), false);
+    assert.equal(await installCameraInjection(upperCtx, { mode: 'FRAMES', url: '' }), false);
+    assert.equal(await installCameraInjection(upperCtx, { mode: 'FRAMES', url: 'http://127.0.0.1:19998/frame.jpg' }), true);
+    assert.equal(upperCtx._exposedFns.has('__camoufoxPullCameraFrame__'), true);
 });
 
 // ===========================================================================
@@ -2661,6 +2703,79 @@ test(`Suite 6A (seed=${CHAOS_SEED}): [52388be + 9ce02fa + a46aa46 + Bug 2 Fix] w
         cpu: { arch: 'arm', manufacturer: 'apple' }
     });
     assert.equal(launches.length, 4, 'Explicitly distinct cpu option must not collide with cpu=null shared browser');
+
+    // 4d. [P1-2 Regression]
+    //   (i) Apple Silicon host running non-Apple AMD Mac donor preset defaults canvas_noise to true (presetWebglPair extracted before resolveDefaultCanvasNoise)
+    assert.equal(
+        resolveDefaultCanvasNoise({
+            targetOs: 'macos',
+            hostPlatform: 'darwin',
+            hostCpuModel: 'Apple M3 Max',
+            webglDonor: ['ATI Technologies Inc.', 'AMD Radeon Pro 5500M OpenGL Engine']
+        }),
+        true
+    );
+
+    //   (ii) `geoip: true` (where `effectiveLaunchConfig === null`) MUST STILL enforce `assertCoherentCamouConfig` fail-closed!
+    await assert.rejects(
+        () =>
+            client.startProfile('shared-mac-bad-cpu-geoip-true', {
+                os: 'macos',
+                profilesDir: profDir,
+                useSharedBrowser: true,
+                headless: false,
+                canvas_noise: false,
+                geoip: true,
+                recordTraffic: false,
+                webgl_config: ['Apple', 'Apple M1, or similar'],
+                cpu: { arch: 'arm', manufacturer: 'Apple' }
+            }),
+        /cpu-matches-hardware|CAMOUFOX_COHERENCE_VIOLATION/i
+    );
+    await assert.rejects(
+        () =>
+            client.startProfile('shared-win-apple-preset-geoip-true', {
+                os: 'windows',
+                profilesDir: profDir,
+                useSharedBrowser: true,
+                headless: false,
+                canvas_noise: false,
+                geoip: true,
+                recordTraffic: false,
+                fingerprint_preset: macPresetApple
+            }),
+        (err) => err?.code === 'CAMOUFOX_COHERENCE_VIOLATION' && /gpu-matches-os/i.test(err.message)
+    );
+
+    //   (iii) Shared-browser `env` & `cpu` key-order insensitivity + `undefined` filtering:
+    //         differently ordered keys and trailing `undefined` values MUST reuse the exact same shared browser!
+    const beforeEnvOrderLaunches = launches.length;
+    await client.startProfile('shared-env-order-a', {
+        os: 'macos',
+        profilesDir: profDir,
+        useSharedBrowser: true,
+        headless: false,
+        canvas_noise: false,
+        geoip: false,
+        recordTraffic: false,
+        fingerprint_preset: macPresetApple,
+        cpu: { arch: 'arm', manufacturer: 'apple', extraUndefined: undefined },
+        env: { TZ: 'America/Chicago', LANG: 'en_US.UTF-8' }
+    });
+    assert.equal(launches.length, beforeEnvOrderLaunches + 1);
+    await client.startProfile('shared-env-order-b', {
+        os: 'macos',
+        profilesDir: profDir,
+        useSharedBrowser: true,
+        headless: false,
+        canvas_noise: false,
+        geoip: false,
+        recordTraffic: false,
+        fingerprint_preset: macPresetApple,
+        cpu: { manufacturer: 'apple', arch: 'arm' },
+        env: { LANG: 'en_US.UTF-8', TZ: 'America/Chicago' }
+    });
+    assert.equal(launches.length, beforeEnvOrderLaunches + 1, 'Permuted env/cpu key order and undefined fields must hit identical shared-browser configKey');
 });
 
 test(`Suite 6B (seed=${CHAOS_SEED}): [1e4ce1a + 705bfe5] sanitizeAdsPowerProfileToCoherentPreset & sanitizeZiniaoProfileToCoherentPreset null-safe GPU limits, mediaDevices object shape & strictAppleSystemFont contract`, () => {

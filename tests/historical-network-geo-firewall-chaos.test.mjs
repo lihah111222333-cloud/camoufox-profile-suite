@@ -10,8 +10,6 @@
 //      RPC-id anti-forgery, chaotic CSV/seller-line/bulk-proxy parsing, stale proxy check clearing,
 //      and UI preferences hydration conflict determinism (commits b92ef12, 9f36633, ad6d286, aef9f5f, 1f3361f).
 
-process.env.PING0_GATE = 'off';
-
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
@@ -2350,4 +2348,65 @@ test('Chaos 13 [1f3361f, aef9f5f, cb93f19]: stale proxy check clearing, consiste
     assert.equal(persistedDiskState.uiPrefs.theme, 'system');
     assert.equal(persistedDiskState.uiPrefs.language, 'zh');
     assert.equal('update_auto' in persistedDiskState.uiPrefs, false);
+
+    // 4. [P2-1] save_proxy with a fresh last_ip (ipChanged=true) without passing last_country/last_timezone
+    // must clear stale last_country & last_timezone alongside last_lat/last_lon/last_reputation!
+    const pxGeoSeed = await H.handleRpc('save_proxy', {
+        proxy: {
+            name: 'Geo IP Drift Proxy',
+            kind: 'socks5',
+            host: '198.51.100.210',
+            port: 1080,
+            last_ip: '203.0.113.10',
+            last_country: 'DE',
+            last_timezone: 'Europe/Berlin',
+            last_lat: 52.52,
+            last_lon: 13.405,
+            last_reputation: { score: 95, risk: 'low' }
+        }
+    });
+    await H.handleRpc('save_proxy', {
+        proxy: {
+            id: pxGeoSeed.id,
+            name: 'Geo IP Drift Proxy',
+            kind: 'socks5',
+            host: '198.51.100.210',
+            port: 1080,
+            last_ip: '198.51.100.99'
+        }
+    });
+    const afterFreshIpOnly = (await H.handleRpc('proxies', {})).find((p) => p.id === pxGeoSeed.id);
+    assert.equal(afterFreshIpOnly.last_ip, '198.51.100.99');
+    assert.equal(afterFreshIpOnly.last_country, null, 'Stale last_country from old exit IP must be cleared when new last_ip omits country');
+    assert.equal(afterFreshIpOnly.last_timezone, null, 'Stale last_timezone from old exit IP must be cleared when new last_ip omits timezone');
+    assert.equal(afterFreshIpOnly.last_lat, null);
+    assert.equal(afterFreshIpOnly.last_lon, null);
+    assert.equal(afterFreshIpOnly.last_reputation, null);
+
+    // 5. [P0-6b] parseDeviceSmsChallenge across sms:// double-slash, iOS &body=/;body=/?&body=, sms://open?addresses=, and raw % URIError resilience
+    const { parseDeviceSmsChallenge } = await import('../fingerprint/desktop/server.mjs');
+    assert.deepEqual(
+        parseDeviceSmsChallenge({ links: ['sms://+16502530000?body=G-123456'] }),
+        { number: '+16502530000', message: 'G-123456', source: 'sms-link' }
+    );
+    assert.deepEqual(
+        parseDeviceSmsChallenge({ links: ['sms:+16502530000&body=G-654321'] }),
+        { number: '+16502530000', message: 'G-654321', source: 'sms-link' }
+    );
+    assert.deepEqual(
+        parseDeviceSmsChallenge({ links: ['sms:+16502530000;body=G-111222'] }),
+        { number: '+16502530000', message: 'G-111222', source: 'sms-link' }
+    );
+    assert.deepEqual(
+        parseDeviceSmsChallenge({ links: ['sms:+16502530000?&body=G-333444'] }),
+        { number: '+16502530000', message: 'G-333444', source: 'sms-link' }
+    );
+    assert.deepEqual(
+        parseDeviceSmsChallenge({ links: ['sms://open?addresses=%2B16502530000&body=G-777888'] }),
+        { number: '+16502530000', message: 'G-777888', source: 'sms-link' }
+    );
+    const malformedPctSms = parseDeviceSmsChallenge({ links: ['sms:+16502530000?body=Code%20G-999000%20(100%)'] });
+    assert.equal(malformedPctSms.number, '+16502530000');
+    assert.equal(malformedPctSms.message, 'Code G-999000 (100%)');
+    assert.equal(malformedPctSms.source, 'sms-link');
 });

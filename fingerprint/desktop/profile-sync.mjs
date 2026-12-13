@@ -831,7 +831,7 @@ function decodeAndVerifyArchiveBuffer(bundle, suppliedArchiveBuffer = null) {
     return verifyArchiveBufferIntegrity(archiveBuffer, bundle);
 }
 
-function resolveOrCreateProject(state, bundle, targetProjectId, { allowCreateProject = true } = {}) {
+function resolveOrCreateProject(state, bundle, targetProjectId, { allowCreateProject = true, onCreated = null } = {}) {
     if (!Array.isArray(state.projects)) state.projects = [];
 
     if (typeof targetProjectId === 'string' && targetProjectId.trim()) {
@@ -861,6 +861,7 @@ function resolveOrCreateProject(state, bundle, targetProjectId, { allowCreatePro
                 : crypto.randomUUID();
             const created = { id: newId, name: incomingName, origin: 'local' };
             state.projects.push(created);
+            if (typeof onCreated === 'function') onCreated(created);
             return created.id;
         }
     }
@@ -874,7 +875,7 @@ function resolveOrCreateProject(state, bundle, targetProjectId, { allowCreatePro
     return null;
 }
 
-function resolveOrCreateProxy(state, bundleProxy, { allowCreateProxy = true } = {}) {
+function resolveOrCreateProxy(state, bundleProxy, { allowCreateProxy = true, onCreated = null } = {}) {
     if (!Array.isArray(state.proxies)) state.proxies = [];
     if (!isPlainObject(bundleProxy)) return null;
 
@@ -921,7 +922,32 @@ function resolveOrCreateProxy(state, bundleProxy, { allowCreateProxy = true } = 
         checker_url: bundleProxy.checker_url ?? null
     };
     state.proxies.unshift(record);
+    if (typeof onCreated === 'function') onCreated(record);
     return record.id;
+}
+
+const stateCommitQueues = new WeakMap();
+
+async function withStateCommitLock(state, fn) {
+    if (!state || typeof state !== 'object') {
+        return await fn();
+    }
+    const prev = stateCommitQueues.get(state) || Promise.resolve();
+    let release;
+    const gate = new Promise((resolve) => {
+        release = resolve;
+    });
+    const tail = prev.then(() => gate, () => gate);
+    stateCommitQueues.set(state, tail);
+    await prev.catch(() => {});
+    try {
+        return await fn();
+    } finally {
+        if (stateCommitQueues.get(state) === tail) {
+            stateCommitQueues.delete(state);
+        }
+        release();
+    }
 }
 
 /**
@@ -1303,14 +1329,11 @@ export async function importProfileSyncBundle({
             try { fs.chmodSync(stagingDir, 0o700); } catch {}
         }
 
-        // Snapshot state arrays for rollback if swap or saveState fails
-        const prevProjectsLen = state.projects.length;
-        const prevProxies = state.proxies.slice();
-        const prevProfiles = state.profiles.slice();
-        const prevExistingSnapshot = existingProfile ? structuredClone(existingProfile) : null;
-
-        try {
-            // Re-verify live target existence right before commit to prevent TOCTOU across async tar extraction
+        return await withStateCommitLock(state, async () => {
+            // Re-verify live running status and live target existence inside serialized commit critical section
+            if (typeof isProfileRunning === 'function' && await Promise.resolve(isProfileRunning(targetId))) {
+                throw new ProfileSyncError(409, '请先关闭该浏览器环境再同步', 'profile_running');
+            }
             const liveExisting = mode === 'clone'
                 ? null
                 : (state.profiles.find((p) => p && p.id === targetId) || null);
@@ -1320,109 +1343,162 @@ export async function importProfileSyncBundle({
             if (mode === 'create' && liveExisting) {
                 throw new ProfileSyncError(409, '目标环境 ID 在同步期间已被占用，拒绝覆盖', 'profile_already_exists');
             }
-            const preserveLiveMetadata = Boolean(dataOnly && liveExisting && mode !== 'clone');
-            if (!preserveLiveMetadata) {
-                const resolvedProjectId = resolveOrCreateProject(state, bundle, targetProjectId, { allowCreateProject });
-                const resolvedProxyId = resolveOrCreateProxy(state, bundle.proxy, { allowCreateProxy });
 
-                provisionalProfile.project_id = resolvedProjectId;
-                provisionalProfile.proxy_id = resolvedProxyId;
+            if (liveExisting && mode !== 'clone') {
+                provisionalProfile.shared_with = liveExisting.shared_with ?? 0;
+                if (!rawName && liveExisting.name) {
+                    provisionalProfile.name = liveExisting.name;
+                }
+                if (bundle.profile.persona_id == null && liveExisting.persona_id != null) {
+                    provisionalProfile.persona_id = liveExisting.persona_id;
+                }
+                if (
+                    !(Number.isFinite(Number(bundle.profile.fp_seed)) && Number(bundle.profile.fp_seed) > 0)
+                    && liveExisting.fp_seed
+                ) {
+                    provisionalProfile.fp_seed = liveExisting.fp_seed;
+                }
+                provisionalProfile.created_at = bundle.profile.created_at ?? liveExisting.created_at ?? nowIso;
+                provisionalProfile.last_opened_at = liveExisting.last_opened_at ?? null;
                 if (bundle.profile.allow_no_proxy === undefined) {
-                    provisionalProfile.allow_no_proxy = existingProfile?.allow_no_proxy ?? !resolvedProxyId;
+                    provisionalProfile.allow_no_proxy = liveExisting.allow_no_proxy ?? true;
                 }
             }
 
-            // Perform atomic directory swap with backup/rollback
-            if (stagingDir && targetDir) {
-                const parentDir = path.dirname(targetDir);
-                backupDir = path.join(
-                    parentDir,
-                    `.sync-backup-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
-                );
-                if (fs.lstatSync(targetDir, { throwIfNoEntry: false })) {
-                    fs.renameSync(targetDir, backupDir);
-                    movedToBackup = true;
+            const prevLiveExistingSnapshot = liveExisting ? structuredClone(liveExisting) : null;
+            const createdProjects = [];
+            const createdProxies = [];
+            let insertedProfileRef = null;
+            let mutatedLiveExisting = false;
+
+            try {
+                const preserveLiveMetadata = Boolean(dataOnly && liveExisting && mode !== 'clone');
+                if (!preserveLiveMetadata) {
+                    const resolvedProjectId = resolveOrCreateProject(state, bundle, targetProjectId, {
+                        allowCreateProject,
+                        onCreated: (rec) => createdProjects.push(rec)
+                    });
+                    const resolvedProxyId = resolveOrCreateProxy(state, bundle.proxy, {
+                        allowCreateProxy,
+                        onCreated: (rec) => createdProxies.push(rec)
+                    });
+
+                    provisionalProfile.project_id = resolvedProjectId;
+                    provisionalProfile.proxy_id = resolvedProxyId;
+                    if (bundle.profile.allow_no_proxy === undefined) {
+                        provisionalProfile.allow_no_proxy = liveExisting?.allow_no_proxy ?? !resolvedProxyId;
+                    }
                 }
-                fs.renameSync(stagingDir, targetDir);
-                movedToTarget = true;
-                stagingDir = null;
-                try { fs.chmodSync(targetDir, 0o700); } catch {}
-            }
 
-            let action;
-            let committedProfile = provisionalProfile;
-            if (mode === 'clone') {
-                // Re-allocate serial_number synchronously against live state at commit time so
-                // concurrent clones never receive duplicate serial numbers across async tar extraction.
-                provisionalProfile.serial_number = allocateSerialNumber(state, null, null);
-                state.profiles.unshift(provisionalProfile);
-                action = 'cloned';
-            } else if (preserveLiveMetadata) {
-                // Local browser session close: keep server-authoritative proxy/project/name/fingerprint untouched!
-                liveExisting.updated_at = nowIso;
-                committedProfile = liveExisting;
-                action = 'updated';
-            } else if (liveExisting) {
-                provisionalProfile.serial_number = allocateSerialNumber(
-                    state,
-                    bundle.profile.serial_number,
-                    liveExisting.serial_number,
-                    targetId
-                );
-                Object.assign(liveExisting, provisionalProfile);
-                committedProfile = liveExisting;
-                action = 'updated';
-            } else {
-                provisionalProfile.serial_number = allocateSerialNumber(state, bundle.profile.serial_number, null);
-                state.profiles.unshift(provisionalProfile);
-                action = 'created';
-            }
-
-            if (typeof saveState === 'function') {
-                await Promise.resolve(saveState(state));
-            }
-
-            // Commit succeeded: remove backup directory
-            if (movedToBackup && backupDir && fs.existsSync(backupDir)) {
-                try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
-            }
-
-            const declaredRawBytes = Number(bundle.dataArchiveRawBytes);
-            const rawBytes = Number.isFinite(declaredRawBytes) && declaredRawBytes > 0
-                ? declaredRawBytes
-                : (auditStats?.rawTarBytes || 0);
-
-            return {
-                ok: true,
-                action,
-                profileId: committedProfile.id,
-                profileName: committedProfile.name,
-                proxyId: committedProfile.proxy_id,
-                projectId: committedProfile.project_id,
-                codec: detectedCodec,
-                rawBytes,
-                dataBytes
-            };
-        } catch (commitErr) {
-            // Rollback disk swap
-            if (movedToTarget && targetDir) {
-                try { fs.rmSync(targetDir, { recursive: true, force: true }); } catch {}
-            }
-            if (movedToBackup && backupDir && targetDir && fs.existsSync(backupDir)) {
-                try { fs.renameSync(backupDir, targetDir); } catch {}
-            }
-            // Rollback state mutations
-            state.projects.length = prevProjectsLen;
-            state.proxies.splice(0, state.proxies.length, ...prevProxies);
-            state.profiles.splice(0, state.profiles.length, ...prevProfiles);
-            if (existingProfile && prevExistingSnapshot) {
-                for (const key of Object.keys(existingProfile)) {
-                    if (!(key in prevExistingSnapshot)) delete existingProfile[key];
+                // Perform atomic directory swap with backup/rollback
+                if (stagingDir && targetDir) {
+                    const parentDir = path.dirname(targetDir);
+                    backupDir = path.join(
+                        parentDir,
+                        `.sync-backup-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
+                    );
+                    const curTargetStat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+                    if (curTargetStat) {
+                        if (curTargetStat.isSymbolicLink()) {
+                            throw new ProfileSyncError(400, '安全拒绝：目标环境路径为软链接', 'invalid_profile_dir');
+                        }
+                        fs.renameSync(targetDir, backupDir);
+                        movedToBackup = true;
+                    }
+                    fs.renameSync(stagingDir, targetDir);
+                    movedToTarget = true;
+                    stagingDir = null;
+                    try { fs.chmodSync(targetDir, 0o700); } catch {}
                 }
-                Object.assign(existingProfile, prevExistingSnapshot);
+
+                let action;
+                let committedProfile = provisionalProfile;
+                if (mode === 'clone') {
+                    // Re-allocate serial_number synchronously against live state at commit time so
+                    // concurrent clones never receive duplicate serial numbers across async tar extraction.
+                    provisionalProfile.serial_number = allocateSerialNumber(state, null, null);
+                    state.profiles.unshift(provisionalProfile);
+                    insertedProfileRef = provisionalProfile;
+                    action = 'cloned';
+                } else if (preserveLiveMetadata) {
+                    // Local browser session close: keep server-authoritative proxy/project/name/fingerprint untouched!
+                    mutatedLiveExisting = true;
+                    liveExisting.updated_at = nowIso;
+                    committedProfile = liveExisting;
+                    action = 'updated';
+                } else if (liveExisting) {
+                    provisionalProfile.serial_number = allocateSerialNumber(
+                        state,
+                        bundle.profile.serial_number,
+                        liveExisting.serial_number,
+                        targetId
+                    );
+                    mutatedLiveExisting = true;
+                    Object.assign(liveExisting, provisionalProfile);
+                    committedProfile = liveExisting;
+                    action = 'updated';
+                } else {
+                    provisionalProfile.serial_number = allocateSerialNumber(state, bundle.profile.serial_number, null);
+                    state.profiles.unshift(provisionalProfile);
+                    insertedProfileRef = provisionalProfile;
+                    action = 'created';
+                }
+
+                if (typeof saveState === 'function') {
+                    await Promise.resolve(saveState(state));
+                }
+
+                // Commit succeeded: remove backup directory
+                if (movedToBackup && backupDir && fs.existsSync(backupDir)) {
+                    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
+                }
+
+                const declaredRawBytes = Number(bundle.dataArchiveRawBytes);
+                const rawBytes = Number.isFinite(declaredRawBytes) && declaredRawBytes > 0
+                    ? declaredRawBytes
+                    : (auditStats?.rawTarBytes || 0);
+
+                return {
+                    ok: true,
+                    action,
+                    profileId: committedProfile.id,
+                    profileName: committedProfile.name,
+                    proxyId: committedProfile.proxy_id,
+                    projectId: committedProfile.project_id,
+                    codec: detectedCodec,
+                    rawBytes,
+                    dataBytes
+                };
+            } catch (commitErr) {
+                // Rollback disk swap
+                if (movedToTarget && targetDir) {
+                    try { fs.rmSync(targetDir, { recursive: true, force: true }); } catch {}
+                }
+                if (movedToBackup && backupDir && targetDir && fs.existsSync(backupDir)) {
+                    try { fs.renameSync(backupDir, targetDir); } catch {}
+                }
+                // Surgical delta-only state rollback so parallel/external commits to other profiles are never wiped
+                for (const proj of createdProjects) {
+                    const idx = state.projects.indexOf(proj);
+                    if (idx !== -1) state.projects.splice(idx, 1);
+                }
+                for (const px of createdProxies) {
+                    const idx = state.proxies.indexOf(px);
+                    if (idx !== -1) state.proxies.splice(idx, 1);
+                }
+                if (insertedProfileRef) {
+                    const idx = state.profiles.indexOf(insertedProfileRef);
+                    if (idx !== -1) state.profiles.splice(idx, 1);
+                }
+                if (mutatedLiveExisting && liveExisting && prevLiveExistingSnapshot) {
+                    for (const key of Object.keys(liveExisting)) {
+                        if (!(key in prevLiveExistingSnapshot)) delete liveExisting[key];
+                    }
+                    Object.assign(liveExisting, prevLiveExistingSnapshot);
+                }
+                throw commitErr;
             }
-            throw commitErr;
-        }
+        });
     } finally {
         if (stagingDir && fs.existsSync(stagingDir)) {
             try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}

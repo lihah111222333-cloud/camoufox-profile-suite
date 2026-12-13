@@ -9,6 +9,7 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
+import { types as utilTypes } from 'node:util';
 import { readCaptureFile } from './capture-io.js';
 import { captureEventTraceId } from './capture-export-policy.js';
 import {
@@ -1786,48 +1787,168 @@ export function summarizeCoherenceChecks(checks) {
  * @param {string} [expectedOs] Expected target OS ('win'/'windows', 'mac'/'macos', 'lin'/'linux')
  * @returns {{ passed: boolean, status: string, score: number | null, checks: Array<{ name: string, passed: boolean, status?: string, details: string }> }}
  */
-function hasExoticTelemetryValue(val, seen = new WeakSet()) {
-    if (typeof val === 'symbol') return true;
-    if (!val || typeof val !== 'object') return false;
-    if (seen.has(val)) return false;
-    seen.add(val);
-    if (Object.getPrototypeOf(val) === null) return true;
-    if (Array.isArray(val)) {
-        return val.some((item) => hasExoticTelemetryValue(item, seen));
+const TYPED_ARRAY_PROTO = Object.getPrototypeOf(Uint8Array.prototype);
+
+function isPrimitiveCoercionSafe(obj) {
+    try {
+        String(obj);
+        Number(obj);
+        return true;
+    } catch {
+        return false;
     }
-    for (const k of Object.keys(val)) {
-        if (hasExoticTelemetryValue(val[k], seen)) return true;
-    }
-    return false;
 }
 
-function normalizeExoticTelemetryValue(val, seen = new WeakMap()) {
+function isStandardArrayBufferView(val) {
+    if (!ArrayBuffer.isView(val)) return false;
+    const validProto =
+        TYPED_ARRAY_PROTO.isPrototypeOf(val) || DataView.prototype.isPrototypeOf(val);
+    if (!validProto) return false;
+    return (
+        !Object.hasOwn(val, 'toString') &&
+        !Object.hasOwn(val, 'valueOf') &&
+        !Object.hasOwn(val, Symbol.toPrimitive)
+    );
+}
+
+function rebuildStandardArrayBufferView(val) {
+    try {
+        const buf = val.buffer;
+        const off = val.byteOffset;
+        const len = val.byteLength;
+        if (utilTypes.isUint8Array(val)) return new Uint8Array(buf, off, len);
+        if (utilTypes.isUint8ClampedArray(val)) return new Uint8ClampedArray(buf, off, len);
+        if (utilTypes.isInt8Array(val)) return new Int8Array(buf, off, len);
+        if (utilTypes.isInt16Array(val)) return new Int16Array(buf, off, len / 2);
+        if (utilTypes.isUint16Array(val)) return new Uint16Array(buf, off, len / 2);
+        if (utilTypes.isInt32Array(val)) return new Int32Array(buf, off, len / 4);
+        if (utilTypes.isUint32Array(val)) return new Uint32Array(buf, off, len / 4);
+        if (utilTypes.isFloat32Array(val)) return new Float32Array(buf, off, len / 4);
+        if (utilTypes.isFloat64Array(val)) return new Float64Array(buf, off, len / 8);
+        if (utilTypes.isBigInt64Array(val)) return new BigInt64Array(buf, off, len / 8);
+        if (utilTypes.isBigUint64Array(val)) return new BigUint64Array(buf, off, len / 8);
+        if (utilTypes.isDataView(val)) return new DataView(buf, off, len);
+        return new Uint8Array(buf, off, len);
+    } catch {
+        return new Uint8Array(0);
+    }
+}
+
+function snapshotTelemetryValue(val, seen = new WeakMap()) {
     if (typeof val === 'symbol') {
         return val.description ? `Symbol(${val.description})` : 'Symbol()';
     }
+    if (typeof val === 'function') {
+        return isPrimitiveCoercionSafe(val) ? val : '[Function]';
+    }
     if (!val || typeof val !== 'object') return val;
     if (seen.has(val)) return seen.get(val);
+
+    if (ArrayBuffer.isView(val)) {
+        if (isStandardArrayBufferView(val)) return val;
+        const rebuilt = rebuildStandardArrayBufferView(val);
+        seen.set(val, rebuilt);
+        return rebuilt;
+    }
+    if (utilTypes.isAnyArrayBuffer(val)) {
+        if (isPrimitiveCoercionSafe(val)) return val;
+        try {
+            const copy = new Uint8Array(val).slice().buffer;
+            seen.set(val, copy);
+            return copy;
+        } catch {
+            return new ArrayBuffer(0);
+        }
+    }
+    if (utilTypes.isDate(val)) {
+        if (isPrimitiveCoercionSafe(val)) return val;
+        try {
+            return new Date(Date.prototype.getTime.call(val));
+        } catch {
+            return new Date(NaN);
+        }
+    }
+    if (utilTypes.isRegExp(val)) {
+        if (isPrimitiveCoercionSafe(val)) return val;
+        try {
+            return new RegExp(
+                RegExp.prototype.toString.call(val).replace(/^\/|\/[a-z]*$/g, ''),
+                val.flags || ''
+            );
+        } catch {
+            return /(?:)/;
+        }
+    }
+    if (utilTypes.isMap(val)) {
+        const clonedMap = new Map();
+        seen.set(val, clonedMap);
+        try {
+            Map.prototype.forEach.call(val, (v, k) => {
+                clonedMap.set(snapshotTelemetryValue(k, seen), snapshotTelemetryValue(v, seen));
+            });
+        } catch {
+            // ignore corrupted Map iteration
+        }
+        return clonedMap;
+    }
+    if (utilTypes.isSet(val)) {
+        const clonedSet = new Set();
+        seen.set(val, clonedSet);
+        try {
+            Set.prototype.forEach.call(val, (v) => {
+                clonedSet.add(snapshotTelemetryValue(v, seen));
+            });
+        } catch {
+            // ignore corrupted Set iteration
+        }
+        return clonedSet;
+    }
+    if (val instanceof Error || utilTypes.isNativeError(val)) {
+        if (isPrimitiveCoercionSafe(val)) return val;
+        const safeErr = new Error('TelemetryError');
+        seen.set(val, safeErr);
+        return safeErr;
+    }
     if (Array.isArray(val)) {
         const arr = [];
         seen.set(val, arr);
         for (let i = 0; i < val.length; i++) {
-            arr.push(normalizeExoticTelemetryValue(val[i], seen));
+            let item;
+            try {
+                item = val[i];
+            } catch {
+                item = undefined;
+            }
+            arr.push(snapshotTelemetryValue(item, seen));
         }
         return arr;
     }
-    if (
-        ArrayBuffer.isView(val) ||
-        val instanceof ArrayBuffer ||
-        val instanceof Date ||
-        val instanceof RegExp
-    ) {
-        return val;
-    }
+
     const out = {};
     seen.set(val, out);
-    for (const k of Object.keys(val)) {
+    let keys = [];
+    try {
+        keys = Object.keys(val);
+    } catch {
+        keys = [];
+    }
+    for (const k of keys) {
         if (k === '__proto__') continue;
-        out[k] = normalizeExoticTelemetryValue(val[k], seen);
+        let childVal;
+        try {
+            childVal = val[k];
+        } catch {
+            childVal = undefined;
+        }
+        if ((k === 'toString' || k === 'valueOf') && typeof childVal !== 'function') {
+            continue;
+        }
+        out[k] = snapshotTelemetryValue(childVal, seen);
+    }
+    if (!isPrimitiveCoercionSafe(out)) {
+        delete out.toString;
+        delete out.valueOf;
+        delete out[Symbol.toPrimitive];
     }
     return out;
 }
@@ -1836,9 +1957,7 @@ export function evaluatePlatformCoherence(rawTelemetry, expectedOs, options = {}
     if (!rawTelemetry || typeof rawTelemetry !== 'object') {
         throw new TypeError('evaluatePlatformCoherence requires a telemetry object');
     }
-    const telemetry = hasExoticTelemetryValue(rawTelemetry)
-        ? normalizeExoticTelemetryValue(rawTelemetry)
-        : rawTelemetry;
+    const telemetry = snapshotTelemetryValue(rawTelemetry);
 
     const checks = [];
     const nav = telemetry.navigator || {};
@@ -2420,40 +2539,46 @@ export function evaluatePlatformCoherence(rawTelemetry, expectedOs, options = {}
             issues.push('Canvas 2D rendering failed or returned blank zero-filled buffer');
         }
         let missingDeterministicReadbackEvidence = false;
+        const requireExplicitReadbackProof = explicitEnforce === true;
         if (enforceDeterministicGraphics) {
-            if (canvas2d.deterministicReadback === false) {
+            const c2dDet = canvas2d.deterministicReadback;
+            if (c2dDet === false) {
                 issues.push(
                     'Canvas 2D toDataURL() returned randomized non-deterministic noise across consecutive reads (RFP/BFP canvas poisoning active)'
                 );
-            } else if (canvas2d.deterministicReadback === null) {
+            } else if (c2dDet === null || (c2dDet === undefined && requireExplicitReadbackProof)) {
                 missingDeterministicReadbackEvidence = true;
-            } else if (
-                canvas2d.deterministicReadback !== undefined &&
-                canvas2d.deterministicReadback !== true
-            ) {
+            } else if (c2dDet !== undefined && c2dDet !== true) {
                 issues.push(
-                    `Canvas 2D deterministicReadback evidence is invalid (${typeof canvas2d.deterministicReadback})`
+                    `Canvas 2D deterministicReadback evidence is invalid (${typeof c2dDet})`
                 );
             }
 
-            if (webgl.readPixelsDeterministic === false) {
+            const wglDet = webgl.readPixelsDeterministic;
+            const wglClear = webgl.readPixelsMatchesClearColor;
+            const wglDetInvalid =
+                wglDet !== undefined && wglDet !== null && typeof wglDet !== 'boolean';
+            const wglClearInvalid =
+                wglClear !== undefined && wglClear !== null && typeof wglClear !== 'boolean';
+
+            if (wglDet === false) {
                 issues.push(
                     'WebGL readPixels() returned randomized non-deterministic bytes across consecutive reads (RFP/BFP canvas poisoning active)'
                 );
-            } else if (webgl.readPixelsMatchesClearColor === false) {
+            } else if (wglClear === false) {
                 issues.push(
                     'WebGL readPixels() pixels/alpha diverged from solid clearColor(0.2, 0.4, 0.6, 1.0) (canvas noise corruption)'
                 );
-            } else if (
-                webgl.readPixelsDeterministic === null ||
-                webgl.readPixelsMatchesClearColor === null
+            }
+            if (wglDetInvalid || wglClearInvalid) {
+                issues.push('WebGL deterministic readPixels evidence is invalid');
+            }
+            if (
+                wglDet === null ||
+                wglClear === null ||
+                (requireExplicitReadbackProof && (wglDet === undefined || wglClear === undefined))
             ) {
                 missingDeterministicReadbackEvidence = true;
-            } else if (
-                (webgl.readPixelsDeterministic !== undefined && webgl.readPixelsDeterministic !== true) ||
-                (webgl.readPixelsMatchesClearColor !== undefined && webgl.readPixelsMatchesClearColor !== true)
-            ) {
-                issues.push('WebGL deterministic readPixels evidence is invalid');
             }
         }
         if (!audio.available || !(audio.sampleRate >= 8000 && audio.sampleRate <= 192000)) {
@@ -2786,29 +2911,54 @@ export function evaluatePlatformCoherence(rawTelemetry, expectedOs, options = {}
         if (Array.isArray(voices) && voices.length > 0 && targetOs) {
             const defaultVoices = [];
             for (const v of voices) {
-                const name = typeof v === 'string' ? v : typeof v?.name === 'string' ? v.name : '';
+                if (
+                    v === null ||
+                    v === undefined ||
+                    (typeof v !== 'string' && typeof v !== 'object') ||
+                    Array.isArray(v)
+                ) {
+                    observed = true;
+                    issues.push('Malformed SpeechSynthesis voice entry (expected string or voice descriptor object)');
+                    continue;
+                }
+                const name = typeof v === 'string' ? v.trim() : typeof v?.name === 'string' ? v.name.trim() : '';
                 const uri =
                     typeof v === 'string'
-                        ? v
+                        ? v.trim()
                         : typeof v?.voiceURI === 'string'
-                          ? v.voiceURI
+                          ? v.voiceURI.trim()
                           : typeof v?.voiceUri === 'string'
-                            ? v.voiceUri
+                            ? v.voiceUri.trim()
                             : '';
-                const combined = `${name} ${uri}`;
-                if (!combined.trim()) continue;
-                observed = true;
-                const label = name || uri;
+                const combined = `${name} ${uri}`.trim();
                 const isDefaultVoice =
-                    v && typeof v === 'object'
+                    typeof v === 'object'
                         ? v.default !== undefined
                             ? v.default === true
                             : v.isDefault === true
                         : false;
+                if (!combined) {
+                    if (typeof v === 'object') {
+                        observed = true;
+                        issues.push(
+                            'Malformed SpeechSynthesis voice descriptor (missing non-empty string name/voiceURI)'
+                        );
+                        if (isDefaultVoice) {
+                            defaultVoices.push({
+                                name: '[invalid]',
+                                lang: typeof v.lang === 'string' ? v.lang.trim() : '',
+                                uri: ''
+                            });
+                        }
+                    }
+                    continue;
+                }
+                observed = true;
+                const label = name || uri;
                 if (isDefaultVoice) {
                     defaultVoices.push({
                         name: label,
-                        lang: typeof v.lang === 'string' ? v.lang.trim() : '',
+                        lang: typeof v === 'object' && typeof v.lang === 'string' ? v.lang.trim() : '',
                         uri
                     });
                 }
@@ -2844,8 +2994,15 @@ export function evaluatePlatformCoherence(rawTelemetry, expectedOs, options = {}
                 );
             }
             const navPrimaryLangFamily = String(nav.language || '').trim().replace(/_/g, '-').split('-')[0].toLowerCase();
-            if (navPrimaryLangFamily && defaultVoices.length > 0) {
+            if (defaultVoices.length > 0) {
                 for (const dv of defaultVoices) {
+                    if (!dv.lang || !/^[a-z]{2,3}(?:[-_][a-z0-9]{2,8})*$/i.test(dv.lang)) {
+                        issues.push(
+                            `SpeechSynthesis default voice "${dv.name}" has missing or invalid BCP-47 lang (${JSON.stringify(dv.lang)})`
+                        );
+                        continue;
+                    }
+                    if (!navPrimaryLangFamily) continue;
                     const dvFamily = dv.lang.replace(/_/g, '-').split('-')[0].toLowerCase();
                     // Stock macOS Camoufox `voice-manifests.json` always marks `Samantha (en-US)`
                     // as `isDefault: true` regardless of navigator.language; Windows/Linux stock

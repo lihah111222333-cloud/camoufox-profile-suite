@@ -1659,8 +1659,8 @@ export class CamInjChild extends JSWindowActorChild {
       // 与 bootstrap 的 CAP_MAX_* 保持一致（1280×720@30）
       const rawMaxW = safeNum(merged.maxWidth);
       const rawMaxH = safeNum(merged.maxHeight);
-      const capW = Math.max(160, Math.min(1280, Number.isFinite(rawMaxW) && rawMaxW > 0 ? Math.round(rawMaxW) : 1280));
-      const capH = Math.max(120, Math.min(720, Number.isFinite(rawMaxH) && rawMaxH > 0 ? Math.round(rawMaxH) : 720));
+      const capW = Math.max(160, Math.min(1280, Number.isFinite(rawMaxW) && rawMaxW >= 1 ? Math.round(rawMaxW) : 1280));
+      const capH = Math.max(120, Math.min(720, Number.isFinite(rawMaxH) && rawMaxH >= 1 ? Math.round(rawMaxH) : 720));
       const rawW = safeNum(merged.width);
       const rawH = safeNum(merged.height);
       const clampedW = Math.max(160, Math.min(capW, Number.isFinite(rawW) && rawW >= 1 ? Math.round(rawW) : 640));
@@ -4299,9 +4299,9 @@ export class CamInjChild extends JSWindowActorChild {
       const hasMin = raw.min !== undefined && raw.min !== null;
       const hasMax = raw.max !== undefined && raw.max !== null;
 
-      const minReq = hasMin ? safeNum(raw.min) : null;
-      const maxReq = hasMax ? safeNum(raw.max) : null;
-      if ((hasMin && (!Number.isFinite(minReq) || minReq <= 0)) ||
+      const minReq = hasMin ? (typeof raw.min === "boolean" ? NaN : safeNum(raw.min)) : null;
+      const maxReq = hasMax ? (typeof raw.max === "boolean" ? NaN : safeNum(raw.max)) : null;
+      if ((hasMin && (!Number.isFinite(minReq) || minReq < 0)) ||
           (hasMax && (!Number.isFinite(maxReq) || maxReq <= 0))) {
         return { error: { constraint: name, message: `Invalid ${name} range constraint` } };
       }
@@ -4320,7 +4320,7 @@ export class CamInjChild extends JSWindowActorChild {
       }
 
       if (hasExact) {
-        const exactVal = safeNum(raw.exact);
+        const exactVal = typeof raw.exact === "boolean" ? NaN : safeNum(raw.exact);
         if (!Number.isFinite(exactVal) || exactVal <= 0 || exactVal < lo - eps || exactVal > hi + eps) {
           return {
             error: {
@@ -4350,7 +4350,7 @@ export class CamInjChild extends JSWindowActorChild {
       }
 
       if (hasIdeal) {
-        const idealVal = safeNum(raw.ideal);
+        const idealVal = typeof raw.ideal === "boolean" ? NaN : safeNum(raw.ideal);
         if (Number.isFinite(idealVal) && idealVal > 0) {
           const clamped = Math.max(lo, Math.min(hi, idealVal));
           return {
@@ -4521,24 +4521,74 @@ export class CamInjChild extends JSWindowActorChild {
   }
 
   _checkStringExactConstraints(videoConstraint, cfg) {
+    const fmtExact = (v) =>
+      Array.isArray(v)
+        ? v.map((x) => safeStr(x) || "[invalid]").join(",")
+        : safeStr(v) || "[invalid]";
+
+    let fm;
     try {
-      const fm = videoConstraint.facingMode;
-      if (fm && typeof fm === "object" && fm.exact !== undefined) {
-        const exactFm = Array.isArray(fm.exact) ? fm.exact : [fm.exact];
-        if (!exactFm.includes("user")) {
-          return { ok: false, constraint: "facingMode", message: `Unsupported exact facingMode: ${String(fm.exact)}` };
-        }
-      }
-      const did = videoConstraint.deviceId;
-      if (did && typeof did === "object" && did.exact !== undefined) {
-        const exactDid = Array.isArray(did.exact) ? did.exact : [did.exact];
-        if (!exactDid.includes(cfg.deviceId)) {
-          return { ok: false, constraint: "deviceId", message: `Unknown exact deviceId: ${String(did.exact)}` };
-        }
-      }
+      fm = videoConstraint.facingMode;
     } catch {
-      // ignore unreadable optional fields
+      fm = undefined;
     }
+    if (fm && typeof fm === "object") {
+      let fmExact;
+      try {
+        fmExact = fm.exact;
+      } catch {
+        return { ok: false, constraint: "facingMode", message: "Unreadable exact facingMode constraint" };
+      }
+      if (fmExact !== undefined) {
+        const exactFm = Array.isArray(fmExact) ? fmExact : [fmExact];
+        if (!exactFm.includes("user")) {
+          return { ok: false, constraint: "facingMode", message: `Unsupported exact facingMode: ${fmtExact(fmExact)}` };
+        }
+      }
+    }
+
+    let did;
+    try {
+      did = videoConstraint.deviceId;
+    } catch {
+      did = undefined;
+    }
+    if (did && typeof did === "object") {
+      let didExact;
+      try {
+        didExact = did.exact;
+      } catch {
+        return { ok: false, constraint: "deviceId", message: "Unreadable exact deviceId constraint" };
+      }
+      if (didExact !== undefined) {
+        const exactDid = Array.isArray(didExact) ? didExact : [didExact];
+        if (!exactDid.includes(cfg.deviceId)) {
+          return { ok: false, constraint: "deviceId", message: `Unknown exact deviceId: ${fmtExact(didExact)}` };
+        }
+      }
+    }
+
+    let gid;
+    try {
+      gid = videoConstraint.groupId;
+    } catch {
+      gid = undefined;
+    }
+    if (gid && typeof gid === "object") {
+      let gidExact;
+      try {
+        gidExact = gid.exact;
+      } catch {
+        return { ok: false, constraint: "groupId", message: "Unreadable exact groupId constraint" };
+      }
+      if (gidExact !== undefined) {
+        const exactGid = Array.isArray(gidExact) ? gidExact : [gidExact];
+        if (!exactGid.includes(cfg.groupId)) {
+          return { ok: false, constraint: "groupId", message: `Unknown exact groupId: ${fmtExact(gidExact)}` };
+        }
+      }
+    }
+
     return { ok: true };
   }
 
@@ -4599,14 +4649,13 @@ export class CamInjChild extends JSWindowActorChild {
       let curArLo = arRes.lo, curArHi = arRes.hi;
       const toAdvExact = (v) => {
         if (v === undefined || v === null) return undefined;
-        if (typeof v === "number" || typeof v === "string") return { exact: v };
+        if (typeof v === "number" || typeof v === "string" || typeof v === "boolean") return { exact: v };
         if (typeof v === "object") {
           const out = {};
           if (v.exact !== undefined) out.exact = v.exact;
           if (v.min !== undefined) out.min = v.min;
           if (v.max !== undefined) out.max = v.max;
-          if (v.ideal !== undefined && out.exact === undefined) out.exact = v.ideal;
-          return out;
+          return Object.keys(out).length > 0 ? out : undefined;
         }
         return undefined;
       };
@@ -4614,7 +4663,11 @@ export class CamInjChild extends JSWindowActorChild {
         if (!adv || typeof adv !== "object") continue;
         try {
           const advStr = this._checkStringExactConstraints(
-            { facingMode: toAdvExact(adv.facingMode), deviceId: toAdvExact(adv.deviceId) },
+            {
+              facingMode: toAdvExact(adv.facingMode),
+              deviceId: toAdvExact(adv.deviceId),
+              groupId: toAdvExact(adv.groupId),
+            },
             cfg
           );
           if (!advStr.ok) continue;

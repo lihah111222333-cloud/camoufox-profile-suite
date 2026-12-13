@@ -456,6 +456,91 @@ test(`Historical Chaos 1B (seed=${CHAOS_SEED}) [b1d4415]: assertFingerprintCoher
         );
     }
 
+    // [P1-15] Positive desktop UA -> navigator.platform checks (block empty "", "iPhone", "FreeBSD", "Linux Android")
+    for (const badPlatProbe of [
+        { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0', platform: '', cores: 8 },
+        { ua: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:146.0) Gecko/20100101 Firefox/146.0', platform: 'iPhone', cores: 8 },
+        { ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14.5; rv:146.0) Gecko/20100101 Firefox/146.0', platform: '', cores: 8 },
+        { ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 14.5; rv:146.0) Gecko/20100101 Firefox/146.0', platform: 'FreeBSD amd64', cores: 8 },
+        { ua: 'Mozilla/5.0 (X11; Linux x86_64; rv:146.0) Gecko/20100101 Firefox/146.0', platform: 'Linux armv8l Android', cores: 8 }
+    ]) {
+        await assert.rejects(
+            () => assertFingerprintCoherent(mockProbePage(badPlatProbe)),
+            (err) => err && err.code === 'FINGERPRINT_INCOHERENT',
+            `[P1-15] Empty/mobile/foreign platform ${JSON.stringify(badPlatProbe.platform)} must throw FINGERPRINT_INCOHERENT`
+        );
+    }
+
+    // [P1-15] fillSignupForm: taken presetUsername MUST rotate to randomUsername() on retry,
+    //         and incomplete password stage MUST throw without writing fake 'form-done' to QR ledger!
+    {
+        const { fillSignupForm } = qrSignupMod;
+        const isolatedQrLedger = path.join(tmpRoot, `qr-ledger-${CHAOS_SEED}.jsonl`);
+        const makeSignupMockPage = ({ alwaysRejectUsername = false, recoverAfterFirstUsername = false, ConcurrentInterleave = false } = {}) => {
+            let stage = 'name';
+            const triedUsernames = [];
+            let pwFills = 0;
+            return {
+                triedUsernames,
+                getPwFills: () => pwFills,
+                waitForSelector: async () => {},
+                waitForTimeout: async () => {},
+                evaluate: async () => stage,
+                locator: (sel) => {
+                    const obj = {
+                        fill: async (val) => {
+                            if (sel === 'input[name="Username"]') triedUsernames.push(val);
+                            if (sel === 'input[type="password"]') pwFills += 1;
+                        },
+                        count: async () => (sel === 'input[type="password"]' ? 2 : 1),
+                        nth: () => ({
+                            click: async () => {},
+                            fill: async () => { pwFills += 1; }
+                        }),
+                        first: () => ({
+                            click: async () => {
+                                if (stage === 'name') stage = 'birthday';
+                                else if (stage === 'birthday') stage = 'username';
+                                else if (stage === 'username') {
+                                    if (!alwaysRejectUsername && (!recoverAfterFirstUsername || triedUsernames.length >= 2)) {
+                                        stage = 'password';
+                                    }
+                                } else if (stage === 'password') {
+                                    stage = null; // advanced to QR verification screen
+                                    if (ConcurrentInterleave) {
+                                        fs.mkdirSync(path.dirname(isolatedQrLedger), { recursive: true });
+                                        fs.appendFileSync(isolatedQrLedger, JSON.stringify({ email: 'other.worker@gmail.com', password: 'pw' }) + '\n');
+                                    }
+                                }
+                            }
+                        }),
+                        filter: () => obj
+                    };
+                    return obj;
+                }
+            };
+        };
+
+        // Case A: presetUsername is permanently taken across all 6 rounds -> rotates away from presetUsername AND throws USERNAME_TAKEN without writing ledger
+        const pBlocked = makeSignupMockPage({ alwaysRejectUsername: true });
+        await assert.rejects(
+            () => fillSignupForm(pBlocked, { username: 'takenpreset123', ledgerPath: isolatedQrLedger }),
+            (err) => err && err.code === 'USERNAME_TAKEN'
+        );
+        assert.equal(pBlocked.triedUsernames[0], 'takenpreset123');
+        assert.ok(pBlocked.triedUsernames.slice(1).every((u) => u !== 'takenpreset123'), '[P1-15] Retry rounds must rotate away from taken presetUsername');
+        assert.equal(pBlocked.getPwFills(), 0);
+        assert.equal(fs.existsSync(isolatedQrLedger), false, '[P1-15] Failed username stage MUST NEVER write fake form-done to ledger');
+
+        // Case B: presetUsername taken on round 1 -> rotates on round 2 -> fills password -> advances & persists real email
+        const pRecovered = makeSignupMockPage({ recoverAfterFirstUsername: true, ConcurrentInterleave: true });
+        const doneRes = await fillSignupForm(pRecovered, { username: 'takenpreset123', ledgerPath: isolatedQrLedger });
+        assert.notEqual(doneRes.email, 'takenpreset123@gmail.com');
+        assert.ok(pRecovered.getPwFills() >= 2);
+        const ledgerRows = fs.readFileSync(isolatedQrLedger, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+        assert.equal(ledgerRows.some((r) => r.email === doneRes.email && r.stage === 'form-done'), true);
+    }
+
     // 3. Identity / credential generator invariants across 100 samples
     for (let i = 0; i < 100; i += 1) {
         const u = randomUsername();
@@ -635,6 +720,25 @@ test(`Historical Chaos 2A (seed=${CHAOS_SEED}) [15d2aa6/b32875a/9003cc6]: judgeE
             { metaLookup: mockMetaLookup }
         );
         assert.equal(driftDiffCarrier.verdict, 'foreign');
+
+        // 7. [P1-13] Single-field partial ledger (only exitOrg OR only exitCity), case-insensitive SN, and equivalent IPv6 notation
+        const orgOnlyDrift = await judgeExit(
+            { exit: 'F2LVF9E5JCM4', exitIp: '116.97.109.204', exitOrg: 'AS45899 VNPT Corp' },
+            { sn: 'f2lvf9e5jcm4', ip: '116.97.110.55' },
+            () => {},
+            { metaLookup: mockMetaLookup }
+        );
+        assert.equal(orgOnlyDrift.verdict, 'drift', '[P1-13] Single-field exitOrg-only ledger + lowercase SN must lookup missing city and allow same-carrier drift');
+
+        const ipv6LookupsBefore = externalLookupCalls;
+        const ipv6Same = await judgeExit(
+            { exit: 'VN-IPV6-01', exitIp: '2001:DB8::1' },
+            { sn: 'vn-ipv6-01', ip: '2001:0db8:0000:0000:0000:0000:0000:0001' },
+            () => {},
+            { metaLookup: mockMetaLookup }
+        );
+        assert.equal(ipv6Same.verdict, 'same', '[P1-13] Equivalent compressed vs expanded IPv6 + mixed-case SN must return same');
+        assert.equal(externalLookupCalls, ipv6LookupsBefore, 'Equivalent IPv6 must short-circuit as same before external lookup');
         const finalCurlHits = fs.existsSync(curlHitsFile)
             ? fs.readFileSync(curlHitsFile, 'utf8').trim().split('\n').filter(Boolean).length
             : 0;
@@ -869,6 +973,32 @@ test(`Historical Chaos 3A (seed=${CHAOS_SEED}) [1f46de5]: vphone-gate tapDevice 
         fs.writeFileSync(contentPngPath, renderSolidOrPatternPng({ blankContent: false }));
         assert.equal(await vphoneMod.isMostlyBlank(blankPngPath), true, 'Uniform body with dark titlebar/toolbar must be detected as blank');
         assert.equal(await vphoneMod.isMostlyBlank(contentPngPath), false, 'Rendered body content must not be detected as blank');
+
+        // 5. [P2-6] Synchronous capture() must genuinely block settleMs before invoking screencapture,
+        //    and resolveNormalizedVisionTap must reject >1 pixel coordinates instead of clamping to (1, 1)
+        const tCapture0 = Date.now();
+        let capturedArgs = null;
+        vphoneMod.capture(path.join(tmpRoot, 'sync-cap.png'), {
+            settleMs: 35,
+            execFn: (_cmd, args) => { capturedArgs = args; }
+        });
+        const captureElapsed = Date.now() - tCapture0;
+        assert.ok(captureElapsed >= 25, `[P2-6] Synchronous capture(settleMs=35) must genuinely block before screencapture (elapsed=${captureElapsed}ms)`);
+        assert.ok(Array.isArray(capturedArgs));
+
+        assert.deepEqual(vphoneMod.resolveNormalizedVisionTap({ found: true, x: 0.5, y: 0.25 }), { devX: 197, devY: 213 });
+        for (const badVisionHit of [
+            { found: true, x: 196, y: 620 },
+            { found: true, x: -0.1, y: 0.5 },
+            { found: true, x: 0.5, y: 1.01 },
+            { found: true, x: Number.NaN, y: 0.5 }
+        ]) {
+            assert.throws(
+                () => vphoneMod.resolveNormalizedVisionTap(badVisionHit),
+                RangeError,
+                `[P2-6] Out-of-range vision tap ${JSON.stringify(badVisionHit)} must throw RangeError rather than clamping to (1, 1)`
+            );
+        }
     } finally {
         await mockVphone.close();
     }
@@ -963,6 +1093,24 @@ test(`Historical Chaos 3B (seed=${CHAOS_SEED}) [f9173fe]: card-freshness 30-min 
         { nowMs, windowMin: 30, fastS: 90 }
     );
     assert.deepEqual(stallReport.tierA, []);
+
+    // [P2-6] Missing/NaN --window CLI argument or NaN options MUST NEVER promote 2020 historical tasks into Tier A!
+    assert.equal(cardFreshnessMod.parsePositiveCliNum(['--window'], '--window', 30), 30);
+    assert.equal(cardFreshnessMod.parsePositiveCliNum(['--window', '--fast', '90'], '--window', 30), 30);
+    assert.equal(cardFreshnessMod.parsePositiveCliNum(['--window', '-5'], '--window', 30), 30);
+    const nanSafeReport = cardFreshnessMod.evaluateCardFreshness(
+        [{ sys_device_uid: 'OLD_2020_CARD', status: 'delivered', created_at: '2020-01-01T00:00:00Z', executed_at: '2020-01-01T00:00:10Z' }],
+        { nowMs, windowMin: Number.NaN, fastS: Number.NaN }
+    );
+    assert.deepEqual(nanSafeReport.tierA, [], '[P2-6] NaN windowMin must default to 30m and never promote 2020 historical card to Tier A');
+    assert.equal(nanSafeReport.rows[0]?.tier, 'B');
+    const atomicReportTarget = path.join(tmpRoot, 'atomic-card-freshness.json');
+    cardFreshnessMod.atomicWriteJsonReportSync(atomicReportTarget, nanSafeReport, 0o600);
+    assert.deepEqual(JSON.parse(fs.readFileSync(atomicReportTarget, 'utf8')).tierA, []);
+
+    // [P2-6] dpv-sms anchored hostname check (blocks query-param spoof) + 504 retry + >20 queue limit
+    assert.equal(dpvSmsMod.isDpvAccountHostUrl('https://accounts.google.com/v3/signin/challenge/dpv'), true);
+    assert.equal(dpvSmsMod.isDpvAccountHostUrl('https://evil.example.com/cb?continue=https://accounts.google.com'), false);
 
     // 2. dpv-sms.mjs parseSmsTargetFromBody + sendSmsViaEdge 502/503 retry + waitSmsResult polling
     const { parseSmsTargetFromBody, sendSmsViaEdge, waitSmsResult } = dpvSmsMod;

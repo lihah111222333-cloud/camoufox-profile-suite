@@ -4,8 +4,32 @@ import path from 'node:path';
 
 export const FACECAM_ROOT = '/tmp/facecam';
 
+const safeNum = (v) => {
+    if (typeof v === 'symbol') return NaN;
+    try {
+        return Number(v);
+    } catch {
+        return NaN;
+    }
+};
+
+const safeStr = (v) => {
+    if (v === null || v === undefined || typeof v === 'symbol') return '';
+    try {
+        return String(v);
+    } catch {
+        return '';
+    }
+};
+
+const safePositiveInt = (v, fallback, max = Infinity) => {
+    const n = safeNum(v);
+    if (!Number.isFinite(n) || n < 1) return fallback;
+    return Math.min(max, Math.round(n));
+};
+
 export const getFacecamDir = (profileId, facecamRoot = FACECAM_ROOT) => {
-    const safe = String(profileId || 'default').trim().replace(/[^a-zA-Z0-9._@-]/g, '_') || 'default';
+    const safe = safeStr(profileId).trim().replace(/[^a-zA-Z0-9._@-]/g, '_') || 'default';
     return path.join(facecamRoot, safe);
 };
 
@@ -22,7 +46,7 @@ export const writeFileAtomicSync = (filePath, content) => {
  * distinct profiles never collide.
  */
 export const deriveCameraIds = (profileKey) => {
-    const key = String(profileKey || 'default');
+    const key = safeStr(profileKey) || 'default';
     const b64 = (buf) => buf.toString('base64').replace(/\+/g, 'A').replace(/\//g, 'B').slice(0, 43) + '=';
     const hDev = crypto.createHash('sha256').update(key).digest();
     const hGrp = crypto.createHash('sha256').update(`${key}:grp`).digest();
@@ -33,7 +57,7 @@ export const deriveCameraIds = (profileKey) => {
 };
 
 const normalizeOsName = (raw) => {
-    const s = String(raw || '').trim().toLowerCase();
+    const s = safeStr(raw).trim().toLowerCase();
     if (!s) return 'unknown';
     if (s.includes('mac') || s.includes('darwin') || s.includes('osx')) return 'macos';
     if (s.includes('win')) return 'windows';
@@ -53,14 +77,14 @@ const parsePresetInput = (preset, opts = {}) => {
         if (trimmed) presetId = trimmed;
     } else if (preset && typeof preset === 'object') {
         const rawId = preset.presetId || preset.id || preset.preset || preset.name || '';
-        const trimmedId = String(rawId).trim();
+        const trimmedId = safeStr(rawId).trim();
         if (trimmedId) presetId = trimmedId;
         const rawModel = preset.deviceModel || preset.model || '';
-        const trimmedModel = String(rawModel).trim();
+        const trimmedModel = safeStr(rawModel).trim();
         if (trimmedModel) deviceModel = trimmedModel;
-        notes = String(preset.notes || '').trim();
-        labelHint = String(preset.label || '').trim();
-        presetOs = preset.os || '';
+        notes = safeStr(preset.notes).trim();
+        labelHint = safeStr(preset.label).trim();
+        presetOs = safeStr(preset.os);
     }
 
     const hasPreset = Boolean(presetId || deviceModel || notes || labelHint);
@@ -548,30 +572,6 @@ const readExistingFacecamConfig = (dir) => {
     }
 };
 
-const safeNum = (v) => {
-    if (typeof v === 'symbol') return NaN;
-    try {
-        return Number(v);
-    } catch {
-        return NaN;
-    }
-};
-
-const safeStr = (v) => {
-    if (v === null || v === undefined || typeof v === 'symbol') return '';
-    try {
-        return String(v);
-    } catch {
-        return '';
-    }
-};
-
-const safePositiveInt = (v, fallback, max = Infinity) => {
-    const n = safeNum(v);
-    if (!Number.isFinite(n) || n < 1) return fallback;
-    return Math.min(max, Math.round(n));
-};
-
 const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
     const profileKey = profileId;
     const facecamRoot = opts.facecamRoot || FACECAM_ROOT;
@@ -613,9 +613,9 @@ const resolveFacecamConfigState = (profileId, cameraOptions, opts = {}) => {
         label = cameraModel.label || explicitOptLabel || 'FaceTime HD Camera';
     }
 
-    const existingMaxW = safePositiveInt(existingCfg?.maxWidth, 0);
-    const existingMaxH = safePositiveInt(existingCfg?.maxHeight, 0);
-    const existingMaxFps = safePositiveInt(existingCfg?.maxFps, 0);
+    const existingMaxW = safePositiveInt(existingCfg?.maxWidth, 0, 1280);
+    const existingMaxH = safePositiveInt(existingCfg?.maxHeight, 0, 720);
+    const existingMaxFps = safePositiveInt(existingCfg?.maxFps, 0, 30);
 
     const maxWidth = videoInputCount === 0
         ? 0

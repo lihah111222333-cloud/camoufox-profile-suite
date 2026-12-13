@@ -1526,3 +1526,85 @@ test('Chaos #7: 6-platform full metrics contract & concurrent force:true recheck
         await new Promise((r) => mockCloudUpstream.close(() => r()));
     }
 });
+
+test('Chaos 11 [Red-Team Round 3]: stripStaleFirefoxPrefsSource template/regex/BOM/hex-escape resilience & ensureProxyIpReputationBeforeLaunch expectedTimezone cache isolation', async () => {
+    const staleRe = /privacy\.resistFingerprinting|network\.proxy\./;
+
+    // 1. [P1-8] Template literal containing apostrophe `It's` in stale pref must NEVER swallow subsequent valid user_pref
+    const tplSrc = [
+        'user_pref("privacy.resistFingerprinting", `It\'s stale`);',
+        'user_pref("custom.keep.after.template", 42);'
+    ].join('\n');
+    const tplCleaned = H.stripStaleFirefoxPrefsSource(tplSrc, staleRe);
+    assert.equal(tplCleaned.includes('privacy.resistFingerprinting'), false);
+    assert.ok(tplCleaned.includes('user_pref("custom.keep.after.template", 42);'), `Swallowed valid pref: ${tplCleaned}`);
+
+    // 2. [P1-8] Regex literals containing '"' or ')' must NEVER desynchronize string/paren depth
+    const regexSrc = [
+        'const guard = /"/;',
+        'user_pref("privacy.resistFingerprinting", /"/.test("x") || /)/.test("y"));',
+        'user_pref("custom.keep.after.regex", "ok");'
+    ].join('\n');
+    const regexCleaned = H.stripStaleFirefoxPrefsSource(regexSrc, staleRe);
+    assert.equal(regexCleaned.includes('privacy.resistFingerprinting'), false);
+    assert.ok(regexCleaned.includes('user_pref("custom.keep.after.regex", "ok");'), `Regex literal corrupted output: ${regexCleaned}`);
+
+    // 3. [P1-8] UTF-8 BOM (\uFEFF) + '#' Mozilla header comment with apostrophe & \x2e / \u002e key escapes
+    const bomAndHexSrc = [
+        '\uFEFF# User\'s custom Mozilla preferences\r',
+        'user_pref("privacy.resistFingerprinting", true);\r',
+        'user_pref("network\\x2eproxy\\x2etype", 1);\r',
+        'user_pref("network\\u002eproxy\\u{2e}socks_remote_dns", false);\r',
+        'user_pref("custom.keep.bom.survivor", true);\r'
+    ].join('\n');
+    const bomCleaned = H.stripStaleFirefoxPrefsSource(bomAndHexSrc, staleRe);
+    assert.equal(bomCleaned.includes('privacy.resistFingerprinting'), false, `BOM + # comment bypassed strip: ${bomCleaned}`);
+    assert.equal(bomCleaned.includes('network\\x2eproxy'), false, `\\x2e escape bypassed strip: ${bomCleaned}`);
+    assert.equal(bomCleaned.includes('socks_remote_dns'), false, `\\u002e/\\u{2e} escape bypassed strip: ${bomCleaned}`);
+    assert.ok(bomCleaned.includes('user_pref("custom.keep.bom.survivor", true);'));
+
+    // 4. [P2-1] ensureProxyIpReputationBeforeLaunch isolates cache across distinct expectedTimezone values
+    const sharedPx = {
+        id: 'px-tz-cache',
+        kind: 'socks5',
+        host: '198.51.100.55',
+        port: 1080,
+        last_ip: '203.0.113.55',
+        last_timezone: 'Asia/Tokyo',
+        last_reputation: null
+    };
+    const seenExpectedTzs = [];
+    const mockRepFn = async ({ expectedTimezone }) => {
+        seenExpectedTzs.push(expectedTimezone);
+        return {
+            schemaVersion: 2,
+            ip: '203.0.113.55',
+            overallScore: expectedTimezone === 'Asia/Tokyo' ? 92 : 64,
+            recommendation: expectedTimezone === 'Asia/Tokyo' ? 'adopt' : 'caution',
+            checkedAt: new Date().toISOString()
+        };
+    };
+
+    const repTokyo1 = await H.ensureProxyIpReputationBeforeLaunch(sharedPx, null, {
+        expectedTimezone: 'Asia/Tokyo',
+        reputationFn: mockRepFn
+    });
+    assert.equal(repTokyo1.recommendation, 'adopt');
+    assert.equal(seenExpectedTzs.length, 1);
+
+    // Same expectedTimezone hits cache
+    const repTokyo2 = await H.ensureProxyIpReputationBeforeLaunch(sharedPx, null, {
+        expectedTimezone: 'Asia/Tokyo',
+        reputationFn: mockRepFn
+    });
+    assert.equal(repTokyo2.recommendation, 'adopt');
+    assert.equal(seenExpectedTzs.length, 1);
+
+    // Different expectedTimezone MUST NOT reuse Asia/Tokyo 'adopt' cache!
+    const repNy = await H.ensureProxyIpReputationBeforeLaunch(sharedPx, null, {
+        expectedTimezone: 'America/New_York',
+        reputationFn: mockRepFn
+    });
+    assert.equal(seenExpectedTzs.length, 2);
+    assert.equal(repNy.recommendation, 'caution');
+});

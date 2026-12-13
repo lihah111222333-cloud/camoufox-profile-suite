@@ -17,6 +17,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 
 const require = createRequire(import.meta.url);
 let PNG = null;
@@ -73,13 +74,14 @@ export function randomIdentity() {
     };
 }
 
-export const QR_LEDGER = path.resolve(process.cwd(), 'farm/state/accounts-qr.jsonl');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+export const QR_LEDGER = path.resolve(__dirname, '../../state/accounts-qr.jsonl');
 export const QR_SCAN_TIMEOUT_MS = Number(process.env.QR_SCAN_TIMEOUT_MS || 600000);
 
-function appendLedger(rec) {
+function appendLedger(rec, ledgerFile = QR_LEDGER) {
     try {
-        fs.mkdirSync(path.dirname(QR_LEDGER), { recursive: true });
-        fs.appendFileSync(QR_LEDGER, JSON.stringify(rec) + '\n', { mode: 0o600 });
+        fs.mkdirSync(path.dirname(ledgerFile), { recursive: true });
+        fs.appendFileSync(ledgerFile, JSON.stringify(rec) + '\n', { mode: 0o600 });
         return true;
     } catch (e) { return false; }
 }
@@ -160,7 +162,7 @@ async function waitStage(page, prev, ms) {
  * 走完注册表单（姓名 → 生日性别 → 用户名 → 密码），返回 { email, password }
  * 注意：这里不碰手机验证，调用方拿到二维码后自己决定用扫码还是别的方式。
  */
-export async function fillSignupForm(page, { log = () => {}, firstName = null, lastName = null, gender = null, birthday = null, username: presetUsername = null, password: presetPassword = null } = {}) {
+export async function fillSignupForm(page, { log = () => {}, firstName = null, lastName = null, gender = null, birthday = null, username: presetUsername = null, password: presetPassword = null, ledgerPath = null } = {}) {
     // 允许调用方预先指定用户名/密码：这样能在启动浏览器前算出账号，
     // 从而用「按账号推导的 profileId」启动同一设备（同账号 = 同指纹 + 同 cookie）
     let username = presetUsername || randomUsername();
@@ -191,28 +193,56 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
 
     let st = await domStage(page);
     for (let i = 0; i < 6 && st === 'username'; i += 1) {
-        if (i > 0) username = presetUsername || randomUsername();
+        if (i > 0) {
+            // 首轮 presetUsername 已被拒（已被占用），重试必须换新随机名，禁止死循环重复提交同一占用名
+            username = randomUsername();
+        }
         await page.locator('input[name="Username"]').fill(username);
         await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
         st = (await waitStage(page, 'username', 9000)) || (await domStage(page));
     }
+    if (st === 'username') {
+        throw Object.assign(
+            new Error('用户名连续 6 轮冲突未能进入密码页: ' + username),
+            { code: 'USERNAME_TAKEN', username }
+        );
+    }
 
+    let passwordFilled = false;
     if (st === 'password') {
         const pw = page.locator('input[type="password"]');
         const n = await pw.count();
-        for (let i = 0; i < n; i += 1) await pw.nth(i).fill(password);
-        await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
-        await waitStage(page, 'password', 15000);
+        if (n > 0) {
+            for (let i = 0; i < n; i += 1) await pw.nth(i).fill(password);
+            passwordFilled = true;
+            await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
+            await waitStage(page, 'password', 15000);
+            st = await domStage(page);
+        }
+    }
+    if (!passwordFilled || st === 'name' || st === 'birthday' || st === 'username' || st === 'password') {
+        throw Object.assign(
+            new Error(`注册表单未完成密码提交（passwordFilled=${passwordFilled}, stage=${String(st)}），禁止伪造 form-done 落账`),
+            { code: 'SIGNUP_FORM_INCOMPLETE', stage: st }
+        );
     }
 
     const email = username + '@gmail.com';
-    // ★ 硬闸：先落盘并回读校验，验不过就抛错，绝不在无凭据情况下继续
-    appendLedger({ ts: new Date().toISOString(), email, password, stage: 'form-done', via: 'qr', ...identity });
+    const targetLedger = ledgerPath || QR_LEDGER;
+    // ★ 硬闸：先落盘并从尾部反向扫描回读校验（防多 worker 并发追加挤掉尾行），验不过就抛错
+    appendLedger({ ts: new Date().toISOString(), email, password, stage: 'form-done', via: 'qr', ...identity }, targetLedger);
     let readBack = false;
     try {
-        const all = fs.readFileSync(QR_LEDGER, 'utf8').trim().split('\n');
-        const last = JSON.parse(all[all.length - 1]);
-        readBack = last && last.email === email && last.password === password;
+        const all = fs.readFileSync(targetLedger, 'utf8').trim().split('\n').filter(Boolean);
+        for (let idx = all.length - 1; idx >= 0; idx -= 1) {
+            try {
+                const row = JSON.parse(all[idx]);
+                if (row && row.email === email && row.password === password) {
+                    readBack = true;
+                    break;
+                }
+            } catch { /* 忽略并发半行或坏行 */ }
+        }
     } catch (e) { readBack = false; }
     if (!readBack) throw new Error('密码回读校验失败，中止（不允许在无凭据情况下继续）');
     log('① 表单完成 ' + email + ' | 身份 ' + identity.firstName + ' ' + identity.lastName + ' · ' + identity.gender + ' · ' + identity.birthday.year + '-' + identity.birthday.month + '-' + identity.birthday.day + ' | 密码已落盘并回读校验 OK');
@@ -282,15 +312,15 @@ export async function assertFingerprintCoherent(page, { log = () => {} } = {}) {
     const uaIsLinux = /\bLinux\b/i.test(ua) && !/Android/i.test(ua);
     const platIsMac = /^Mac/i.test(plat);
     const platIsWin = /^Win/i.test(plat);
-    const platIsLinux = /^Linux/i.test(plat);
+    const platIsLinux = /^Linux/i.test(plat) && !/Android/i.test(plat);
 
     const problems = [];
     if (
-        (uaIsMac && (platIsWin || platIsLinux))
-        || (uaIsWin && (platIsMac || platIsLinux))
-        || (uaIsLinux && (platIsMac || platIsWin))
+        (uaIsMac && !platIsMac)
+        || (uaIsWin && !platIsWin)
+        || (uaIsLinux && !platIsLinux)
     ) {
-        problems.push('UA 与 navigator.platform 跨系统矛盾（platform=' + plat + '）');
+        problems.push('UA 与 navigator.platform 跨系统矛盾（platform=' + (plat || '<empty>') + '）');
     }
     if (typeof cores !== 'number' || !Number.isInteger(cores) || cores < 1) {
         problems.push('hardwareConcurrency=' + String(cores) + ' 非法（必须为正整数）');

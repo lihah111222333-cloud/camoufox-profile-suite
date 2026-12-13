@@ -1249,6 +1249,132 @@ test(`Suite 1A [seed=${CHAOS_SEED}] (11f263f, 32b6c43, fae14a5): Submit receipt 
         assert.equal(hc.isBusinessReceipt([{ status: 302, url: 'https://cloud.digitalocean.com/api/v1/registrations/email' }]), true);
         assert.equal(hc.isBusinessReceipt([{ status: 302, url: 'https://eb15f.digitalocean.com/friendly/pow' }]), false);
     }
+
+    // 4. [P1-14] Four second-order submit receipt races:
+    //    (a) Microtask blind window between clickWithEffectGate finally & await resumption + zero duplicate recording
+    //    (b) Early 429/403 non-challenge response MUST NOT break receiptWaitMs loop before real 200 arrives
+    //    (c) Cross-step stale lastEffectPosts MUST be cleared so verifyCaptchaCleared never false-positives
+    //    (d) Plain-click with requireSignupPost:true & requestsEmail:false MUST attach onResponse
+    {
+        // (a) Microtask window + deduplication
+        const handlers = new Set();
+        const microPage = {
+            url: () => 'https://x.example/signup',
+            on: (e, fn) => { if (e === 'response') handlers.add(fn); },
+            off: (e, fn) => { if (e === 'response') handlers.delete(fn); },
+            waitForTimeout: () => new Promise((r) => setTimeout(r, 10)),
+            locator: () => ({ count: async () => 0 })
+        };
+        const frMicro = new FlowRunner({
+            page: microPage,
+            target: { id: 'micro-race', selectors: { submitButton: ['#sub'] }, flow: [] },
+            env: { country: 'US' },
+            identity: makeBaseIdentity(),
+            deps: { log: () => {} }
+        });
+        frMicro.vars.lastEffectPosts = [{ status: 200, url: 'https://x.example/api/stale-step1' }];
+        const origGate = frMicro.clickWithEffectGate.bind(frMicro);
+        frMicro.find = async () => ({
+            el: {
+                evaluate: async () => ({ occluded: false }),
+                click: async () => {
+                    for (const fn of handlers) {
+                        // Emit one response DURING clickWithEffectGate (must not be duplicated by shared WeakSet)
+                        //Wait: only response listeners in handlers; also queue a microtask response right as clickWithEffectGate returns
+                        void fn;
+                    }
+                }
+            }
+        });
+        frMicro.clickWithEffectGate = async (k, s, internal) => {
+            const shared = internal?.effPosts || [];
+            frMicro.vars.lastEffectPosts = shared;
+            queueMicrotask(() => {
+                const respObj = {
+                    status: () => 302,
+                    url: () => 'https://x.example/api/signup',
+                    request: () => ({ method: () => 'POST', url: () => 'https://x.example/api/signup' })
+                };
+                for (const fn of handlers) {
+                    fn(respObj);
+                    fn(respObj); // duplicate emit of same Response object must be deduplicated by WeakSet
+                }
+            });
+            return { level: 'click', effect: 'network' };
+        };
+        await frMicro.dispatchStep({ kind: 'click', to: 'submitButton', effectGate: true, requireSignupPost: true, receiptWaitMs: 60 }, 'click');
+        assert.equal(frMicro.vars.submitBlocked, false, '[P1-14a] Response arriving in microtask window must be captured');
+        assert.equal(frMicro.vars.lastEffectPosts.length, 1, '[P1-14a] Shared WeakSet must deduplicate response & wipe stale step-1 posts');
+        frMicro.clickWithEffectGate = origGate;
+
+        // (b) Early 429 followed by 200 on poll 2 must NOT break prematurely on 429
+        let poll429 = 0;
+        const page429 = createMockPage({
+            onWaitForTimeout: async (ms, p) => {
+                if (ms === 120) {
+                    poll429 += 1;
+                    if (poll429 === 1) {
+                        p._emit('response', {
+                            request: () => ({ method: () => 'POST', url: () => 'https://x.example/api/signup' }),
+                            url: () => 'https://x.example/api/signup',
+                            status: () => 429
+                        });
+                    } else if (poll429 === 2) {
+                        p._emit('response', {
+                            request: () => ({ method: () => 'POST', url: () => 'https://x.example/api/signup' }),
+                            url: () => 'https://x.example/api/signup',
+                            status: () => 200
+                        });
+                    }
+                }
+            }
+        });
+        page429._setElement('button[type="submit"]', createMockElement({
+            tagName: 'BUTTON',
+            onClick: () => { page429._emit('request', { method: () => 'POST', url: () => 'https://x.example/api/signup' }); }
+        }));
+        const fr429 = new FlowRunner({
+            page: page429,
+            target: { id: 'retry-after-429', effectGateClick: true, flow: [] },
+            env: { country: 'US' },
+            identity: makeBaseIdentity(),
+            deps: { log: () => {} }
+        });
+        await fr429.step({ kind: 'click', to: 'submitButton', requireSignupPost: true, receiptWaitMs: 1000 });
+        assert.equal(fr429.vars.submitBlocked, false, '[P1-14b] Early 429 must not prematurely terminate receiptWaitMs before 200 arrives');
+
+        // (c) & (d) Plain click with requireSignupPost:true & requestsEmail:false clears stale lastEffectPosts and records receipt
+        const pagePlainNoMail = createMockPage();
+        let emitGoodOnPlain = false;
+        pagePlainNoMail._setElement('button[type="submit"]', createMockElement({
+            tagName: 'BUTTON',
+            onClick: () => {
+                if (emitGoodOnPlain) {
+                    pagePlainNoMail._emit('response', {
+                        request: () => ({ method: () => 'POST', url: () => 'https://x.example/submit-form' }),
+                        url: () => 'https://x.example/submit-form',
+                        status: () => 200
+                    });
+                }
+            }
+        }));
+        const frPlain = new FlowRunner({
+            page: pagePlainNoMail,
+            target: { id: 'plain-no-mail', flow: [] },
+            env: { country: 'US' },
+            identity: makeBaseIdentity(),
+            deps: { plainClick: true, log: () => {} }
+        });
+        frPlain.vars.lastEffectPosts = [{ status: 200, url: 'https://x.example/api/step1-email-check' }];
+        await frPlain.step({ kind: 'click', to: 'submitButton', requireSignupPost: true, receiptWaitMs: 10 });
+        assert.equal(frPlain.vars.submitBlocked, true);
+        assert.deepEqual(frPlain.vars.lastEffectPosts, [], '[P1-14c] Stale lastEffectPosts from earlier step must be wiped');
+        assert.equal(await frPlain.verifyCaptchaCleared({ verifyMs: 50 }), false, '[P1-14c] verifyCaptchaCleared must NOT false-positive on stale step-1 posts');
+
+        emitGoodOnPlain = true;
+        await frPlain.step({ kind: 'click', to: 'submitButton', requireSignupPost: true, receiptWaitMs: 10 });
+        assert.equal(frPlain.vars.submitBlocked, false, '[P1-14d] Plain-click requireSignupPost without requestsEmail must capture 200 receipt');
+    }
 });
 
 test(`Suite 1B [seed=${CHAOS_SEED}] (b8e43b3, 7344e25, 4299746): handleCaptcha "success-first", empty residual iframe filtering & Start puzzle DOM render gate`, async () => {
@@ -2169,9 +2295,32 @@ test(`Suite 2D [seed=${CHAOS_SEED}] (391fda7): detectRegionVariant matrix & REGI
         detectRegionVariant('https://notion.so/signup', 'https://www.notion.so/vi_vn/signup'),
         { region: null, samePage: false, crossHost: true }
     );
-    // Non-country 2-letter prefixes ('ai', 'go', 'v2') MUST NOT false-positive as regions
+    // Non-country 2-letter prefixes ('ai', 'go', 'v2') & [P1-14] colliding auth/account paths MUST NOT false-positive as regions
     assert.equal(detectRegionVariant('https://example.com/signup', 'https://example.com/ai/signup').region, null);
     assert.equal(detectRegionVariant('not-a-url', ':::bad:::').region, null);
+    assert.deepEqual(
+        detectRegionVariant('https://example.com/en-us/signup', 'https://example.com/en-us/signup'),
+        { region: null, samePage: true },
+        '[P1-14] Entry URL already carrying identical /en-us prefix with zero cross-region redirect must return region: null'
+    );
+    for (const collidingFinal of [
+        'https://example.com/re-auth/login',
+        'https://example.com/qr-code/verify',
+        'https://example.com/qr-auth',
+        'https://example.com/id-flow/start',
+        'https://example.com/in-app/signup',
+        'https://example.com/my/account',
+        'https://example.com/id/login',
+        'https://example.com/in/dashboard',
+        'https://example.com/it/support',
+        'https://example.com/no/thanks'
+    ]) {
+        assert.equal(
+            detectRegionVariant('https://example.com/signup', collidingFinal).region,
+            null,
+            `[P1-14] Colliding route ${collidingFinal} MUST NOT false-positive as REGION-VARIANT`
+        );
+    }
 
     // 2. probeTarget: regional redirect (/vi_vn/signup/) takes STRICT PRIORITY over selector misses or custom inputs!
     const pageRegion = createMockPage({
@@ -2944,4 +3093,69 @@ test(`Suite 3D [seed=${CHAOS_SEED}] (ef832d3): Zero-dependency reCAPTCHA 3x3/4x4
     assert.equal(solved.rounds[0].category, 'crosswalks');
     assert.equal(solved.rounds[0].totalClicked, 2, 'Out-of-range indices (-1, 99) must be filtered out');
     assert.equal(solved.rounds[0].selectedTotal, 2);
+
+    // 6. [P1-14 & P2-7b] classifyGrid serial fallback when primary throws/{ok:false}, compileSafeRegExp stateful g/y & trailing-pipe defense, and gridBoxes/cellCenters bad-dim safety
+    for (const badDims of [
+        [{ x: 0, y: 0, width: 300, height: 300 }, { rows: 0, cols: 3 }],
+        [{ x: 0, y: 0, width: 300, height: 300 }, { rows: 3, cols: -2 }],
+        [{ x: 0, y: 0, width: Number.POSITIVE_INFINITY, height: 300 }, { rows: 3, cols: 3 }],
+        [{ x: Number.NaN, y: 0, width: 300, height: 300 }, { rows: 3, cols: 3 }]
+    ]) {
+        assert.deepEqual(gridBoxes(badDims[0], badDims[1]), []);
+        assert.deepEqual(cellCenters(badDims[0], [0, 4], badDims[1]), []);
+    }
+
+    const statefulRePage = createMockPage({ url: 'https://app.example.com/dashboard', bodyText: 'Welcome aboard' });
+    const frRegex = new FlowRunner({
+        page: statefulRePage,
+        target: { id: 'regex-guard', flow: [] },
+        env: { country: 'US' },
+        identity: makeBaseIdentity(),
+        deps: { log: () => {} }
+    });
+    const globalFlagRe = /dashboard/gi;
+    for (let k = 0; k < 4; k += 1) {
+        const res = await frRegex.waitVisible({
+            ready: [{ urlPattern: globalFlagRe }],
+            errorText: 'taken|invalid|',
+            timeout: 150
+        });
+        assert.equal(res.matched, 'ready', '[P1-14] Stateful /g RegExp & trailing-pipe errorText must not toggle or vacuously match');
+    }
+
+    // Primary vision.classifyGrid throwing -> must serially degrade to visionFallback.classifyGrid
+    const gridFallbackPage = createMockPage({ url: 'https://accounts.google.com/signup' });
+    gridFallbackPage._setElement('#rc-grid-box', createMockElement({ tagName: 'DIV', x: 100, y: 200, width: 300, height: 300 }));
+    const fbVerifyBtn = createMockElement({ tagName: 'BUTTON', innerText: 'Verify', width: 80, height: 32 });
+    gridFallbackPage._setElement('button:has-text("Verify")', fbVerifyBtn);
+    gridFallbackPage._addFrame(createMockFrame({
+        url: 'https://www.google.com/recaptcha/api2/bframe',
+        bodyText: 'Select all images with crosswalks'
+    }));
+    let primaryGridCalls = 0;
+    let fallbackGridCalls = 0;
+    const frGridSerial = new FlowRunner({
+        page: gridFallbackPage,
+        target: { id: 'grid-serial-fb', captcha: 'recaptcha-v2', flow: [] },
+        env: { country: 'US' },
+        identity: makeBaseIdentity(),
+        deps: {
+            vision: {
+                async classifyGrid() {
+                    primaryGridCalls += 1;
+                    throw new Error('primary_vision_502');
+                }
+            },
+            visionFallback: {
+                async classifyGrid() {
+                    fallbackGridCalls += 1;
+                    return { ok: true, picked: [4] };
+                }
+            },
+            log: () => {}
+        }
+    });
+    assert.equal(await frGridSerial.trySolveWithVision({ gridSelector: '#rc-grid-box', verifyMs: 50 }), true);
+    assert.equal(primaryGridCalls, 1);
+    assert.equal(fallbackGridCalls, 1, '[P1-14] Throwing primary vision.classifyGrid must serially fall back to visionFallback.classifyGrid');
 });

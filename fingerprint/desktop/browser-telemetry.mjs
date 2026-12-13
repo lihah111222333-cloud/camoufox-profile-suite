@@ -273,19 +273,23 @@ const CRITICAL_DOMAIN_SUFFIXES = [
     'login.microsoftonline.com'
 ];
 
-const SENSITIVE_KEY_RE = /^(?:(?:proxy[_-]?)?pass(?:word|wd)?|pwd|(?:proxy[_-]?)?user(?:name)?|(?:client[_-]?|app[_-]?)?secret(?:s)?|(?:(?:x[_-]?)?(?:access|refresh|id|auth|session|bearer|csrf|xsrf|api|proxy|client|sync)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|auth|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id|private[_-]?key)$/i;
+const SENSITIVE_KEY_CORE_PATTERN = '(?:(?:proxy[_-]?|admin[_-]?|user[_-]?|master[_-]?|db[_-]?|login[_-]?)?pass(?:word|wd)?|pwd|(?:proxy[_-]?)?user(?:name)?|(?:client[_-]?|app[_-]?|totp[_-]?|otp[_-]?|webhook[_-]?|signing[_-]?)?secret(?:s)?|otpauth[_-]?uri|(?:(?:x[_-]?)?(?:access|refresh|id|auth|oauth|session|bearer|csrf|xsrf|api|proxy|client|sync|reset|verify|device|bot|magic|security)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:private|secret|recovery|encryption|session)[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|auth|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id)';
+const SENSITIVE_KEY_RE = new RegExp(`^${SENSITIVE_KEY_CORE_PATTERN}$`, 'i');
 
 const EMAIL_RAW_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/g;
+const EMAIL_DOUBLE_ENCODED_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+?%(?:25)+40[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gi;
 const EMAIL_ENCODED_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+%40[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gi;
 const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g;
-const AUTH_HEADER_RE = /(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[A-Za-z0-9._~+/=-]+(?:\s+(?:(?:credential|signedheaders|signature|username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|token|auth|sig)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n]+)|(?![A-Za-z_][A-Za-z0-9_.-]*=[^=\s])[^\s,;|'"}\]\r\n]+)|,\s*[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n]+))*)/gi;
+const AUTH_HEADER_RE = /(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[A-Za-z0-9._~+/=-]+(?:\s+(?:(?:credential|signedheaders|signature|username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|token|auth|sig)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n\u2028\u2029]+)|(?![A-Za-z_][A-Za-z0-9_.-]*=[^=\s])[^\s,;|'"}\]\r\n\u2028\u2029]+)|,\s*[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n\u2028\u2029]+))*)/gis;
 const BEARER_OR_BASIC_RE = /\b(bearer|basic|sapisid[0-9a-z]*hash)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi;
-const COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])((?:set[_-]?)?cookie(?:s)?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n|}"']+)/gi;
-const JSON_SECRET_RE = /("(?:(?:proxy[_-]?)?pass(?:word|wd)?|pwd|(?:proxy[_-]?)?user(?:name)?|(?:client[_-]?|app[_-]?)?secret(?:s)?|(?:(?:x[_-]?)?(?:access|refresh|id|auth|session|bearer|csrf|xsrf|api|proxy|client|sync)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id|private[_-]?key)"\s*:\s*)"(?:[^"\\]|\\.)*(?:"|$)/gi;
-const KV_SECRET_RE = /(?<![A-Za-z0-9-])((?:(?:proxy[_-]?)?pass(?:word|wd)?|pwd|(?:client[_-]?|app[_-]?)?secret(?:s)?|(?:(?:x[_-]?)?(?:access|refresh|id|auth|session|bearer|csrf|xsrf|api|proxy|client|sync)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id|private[_-]?key)\s*[=:]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\s&,;|'"}\]\r\n]+)/gi;
+const COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])((?:set[_-]?)?cookie(?:s)?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n\u2028\u2029|}"']+)/gis;
+const JSON_SECRET_RE = new RegExp(`("${SENSITIVE_KEY_CORE_PATTERN}"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*(?:"|$)`, 'gis');
+const KV_SECRET_RE = new RegExp(`(?<![A-Za-z0-9-])(${SENSITIVE_KEY_CORE_PATTERN.replace('\\|(?:proxy\\[_-\\]\\?)\\?user(?:name)\\?', '').replace('|(?:proxy[_-]?)?user(?:name)?', '')}\\s*[=:]\\s*)(?:"(?:[^"\\\\]|\\\\.)*(?:"|$)|'(?:[^'\\\\]|\\\\.)*(?:'|$)|[^\\s&,;|'"}\\]\\r\\n\\u2028\\u2029]+)`, 'gis');
 const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*[A-Za-z]/g;
-const AUTHORITY_END_CHAR_RE = /[\s/?#'"<>\\|,;)`\}]/;
+const AUTHORITY_END_CHAR_RE = /[\s/?#'"<>\\|,;)`\}\]]/;
 const URL_TOKEN_END_CHAR_RE = /[\s'"<>|\\)`\}]/;
+const MAX_TELEMETRY_URL_HOST_LEN = 256;
+const MAX_TELEMETRY_URL_ORIGIN_LEN = 260;
 
 function isAsciiAlphaCode(code) {
     return (code >= 65 && code <= 90) || (code >= 97 && code <= 122);
@@ -301,15 +305,52 @@ function isRfc3986SchemeCode(code) {
     );
 }
 
+function findValidIpv6BracketClose(str, openIdx) {
+    const cap = Math.min(str.length, openIdx + 128);
+    let seenPct = false;
+    for (let k = openIdx + 1; k < cap; k += 1) {
+        const ch = str[k];
+        if (ch === ']') {
+            if (k <= openIdx + 1) return -1;
+            let after = k + 1;
+            if (after < str.length && str[after] === ':') {
+                let p = after + 1;
+                let digits = 0;
+                while (p < str.length && digits < 6 && str.charCodeAt(p) >= 48 && str.charCodeAt(p) <= 57) {
+                    p += 1;
+                    digits += 1;
+                }
+                if (digits > 5) return -1;
+                after = p;
+            }
+            if (after >= str.length || AUTHORITY_END_CHAR_RE.test(str[after])) {
+                return k;
+            }
+            return -1;
+        }
+        if (!seenPct) {
+            if (ch === '%') {
+                seenPct = true;
+            } else if (!/^[0-9A-Fa-f:.]$/.test(ch)) {
+                return -1;
+            }
+        } else if (!/^[0-9A-Za-z._~%-]$/.test(ch)) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
 /**
  * Linear-time O(N) scanner that redacts URL inline userinfo credentials (including
  * unencoded '@' in passwords, empty usernames ':pass@host', underscore-prefixed
- * tokens like 'cfg_socks5h://u:p@host', and truncated userinfo) and optionally
- * strips '?query' / '#fragment' across all URL schemes (http/https/ws/wss/socks5/socks5h/...).
+ * tokens like 'cfg_socks5h://u:p@host', multi-colon truncated userinfo, and unclosed
+ * '[ipv6]' brackets) and optionally strips '?query' / '#fragment' across all URL schemes.
  */
 function sanitizeEmbeddedUrlsLinear(input, {
     userinfoReplacement = '[redacted]@',
-    stripQueryHash = true
+    stripQueryHash = true,
+    preTruncated = false
 } = {}) {
     if (!input || !input.includes('://')) return input;
     let out = '';
@@ -342,48 +383,78 @@ function sanitizeEmbeddedUrlsLinear(input, {
         out += input.slice(cursor, authStart);
 
         let tokenBoundary = authStart;
-        let bracketDepth = 0;
+        let inAuthRegion = true;
+        let ipv6CloseIdx = -1;
         while (tokenBoundary < len) {
             const c = input[tokenBoundary];
             if (URL_TOKEN_END_CHAR_RE.test(c)) break;
+            if (inAuthRegion && (c === '/' || c === '?' || c === '#' || c === ',' || c === ';')) {
+                inAuthRegion = false;
+            }
             if (c === '[') {
-                bracketDepth += 1;
+                if (inAuthRegion && ipv6CloseIdx === -1) {
+                    ipv6CloseIdx = findValidIpv6BracketClose(input, tokenBoundary);
+                }
             } else if (c === ']') {
-                if (bracketDepth <= 0) break;
-                bracketDepth -= 1;
+                if (tokenBoundary === ipv6CloseIdx) {
+                    ipv6CloseIdx = -1;
+                } else {
+                    break;
+                }
             }
             tokenBoundary += 1;
         }
 
         let authEnd = authStart;
-        while (authEnd < tokenBoundary && !AUTHORITY_END_CHAR_RE.test(input[authEnd])) {
+        let authIpv6Close = -1;
+        while (authEnd < tokenBoundary) {
+            const ch = input[authEnd];
+            if (ch === '[' && authIpv6Close === -1) {
+                authIpv6Close = findValidIpv6BracketClose(input, authEnd);
+            }
+            if (ch === ']' && authEnd === authIpv6Close) {
+                authEnd += 1;
+                authIpv6Close = -1;
+                continue;
+            }
+            if (AUTHORITY_END_CHAR_RE.test(ch)) break;
             authEnd += 1;
         }
 
         let authority = input.slice(authStart, authEnd);
         if (!authority.includes('@') && authority.includes(':') && !authority.startsWith('[')) {
-            const isCleanHostPort = /^[^:\s]+:\d{1,5}$/.test(authority);
+            const isCleanHostPort = /^[^:@/?#\s]+:\d{0,5}$/.test(authority);
             if (!isCleanHostPort) {
-                let slashIdx = authStart;
-                while (slashIdx < tokenBoundary && input[slashIdx] !== '/') {
-                    slashIdx += 1;
+                let stopIdx = authStart;
+                while (
+                    stopIdx < tokenBoundary
+                    && input[stopIdx] !== '/'
+                    && input[stopIdx] !== '?'
+                    && input[stopIdx] !== '#'
+                    && input[stopIdx] !== ']'
+                ) {
+                    stopIdx += 1;
                 }
-                const preSlash = input.slice(authStart, slashIdx);
-                if (preSlash.includes('@')) {
-                    authEnd = slashIdx;
-                    authority = preSlash;
+                const preStop = input.slice(authStart, stopIdx);
+                if (preStop.includes('@')) {
+                    authEnd = stopIdx;
+                    authority = preStop;
                 }
             }
         }
 
+        const cutAtPreWindow = preTruncated && authEnd === len;
         const lastAt = authority.lastIndexOf('@');
         if (lastAt > 0) {
             out += userinfoReplacement + authority.slice(lastAt + 1);
         } else if (lastAt === 0) {
             out += authority.slice(1);
         } else if (
-            !authority.startsWith('[')
-            && (authority.startsWith(':') || (/^[^:\s]+:[^:\s]+$/.test(authority) && !/^[^:\s]+:\d{1,5}$/.test(authority)))
+            cutAtPreWindow
+            || (
+                !authority.startsWith('[')
+                && (authority.startsWith(':') || (authority.includes(':') && !/^[^:@/?#\s]+:\d{0,5}$/.test(authority)))
+            )
         ) {
             out += '[redacted]';
         } else {
@@ -475,7 +546,9 @@ function maskEmailSegmentsInPath(pathname) {
     if (!raw) return '';
     let out = raw.length > 2048 ? raw.slice(0, 2048) : raw;
     if (out.includes('@')) out = out.replace(EMAIL_RAW_RE, '[email]');
-    if (out.includes('%')) out = out.replace(EMAIL_ENCODED_RE, '[email]');
+    if (out.includes('%')) {
+        out = out.replace(EMAIL_DOUBLE_ENCODED_RE, '[email]').replace(EMAIL_ENCODED_RE, '[email]');
+    }
     return out.slice(0, 220);
 }
 
@@ -541,9 +614,15 @@ export function sanitizeTelemetryUrl(rawUrl) {
 
     try {
         const parsed = new URL(preCleaned);
-        const host = parsed.host || '';
-        const protocol = parsed.protocol || '';
-        const origin = host ? `${protocol}//${host}` : '';
+        const rawHost = parsed.host || '';
+        const host = rawHost.length > MAX_TELEMETRY_URL_HOST_LEN
+            ? rawHost.slice(0, MAX_TELEMETRY_URL_HOST_LEN)
+            : rawHost;
+        const protocol = (parsed.protocol || '').slice(0, 32);
+        const rawOrigin = host ? `${protocol}//${host}` : '';
+        const origin = rawOrigin.length > MAX_TELEMETRY_URL_ORIGIN_LEN
+            ? rawOrigin.slice(0, MAX_TELEMETRY_URL_ORIGIN_LEN)
+            : rawOrigin;
         const pathname = maskEmailSegmentsInPath(parsed.pathname || '/');
         const sanitized = origin
             ? `${origin}${pathname}`.slice(0, 260)
@@ -558,7 +637,9 @@ export function sanitizeTelemetryUrl(rawUrl) {
         // Fallback for malformed URLs: strip query/hash/userinfo/emails safely
         let withoutCreds = preCleaned.split(/[?#]/)[0];
         if (withoutCreds.includes('@')) withoutCreds = withoutCreds.replace(EMAIL_RAW_RE, '[email]');
-        if (withoutCreds.includes('%')) withoutCreds = withoutCreds.replace(EMAIL_ENCODED_RE, '[email]');
+        if (withoutCreds.includes('%')) {
+            withoutCreds = withoutCreds.replace(EMAIL_DOUBLE_ENCODED_RE, '[email]').replace(EMAIL_ENCODED_RE, '[email]');
+        }
         withoutCreds = sanitizeTelemetryText(withoutCreds, 220);
         return {
             origin: '',
@@ -582,22 +663,32 @@ export function sanitizeTelemetryText(str, maxLen = 400) {
     const limit = Math.min(parsedMax, 65_536);
 
     const preWindow = Math.min(MAX_SANITIZE_PRE_WINDOW_CAP, Math.max(limit * 4 + 4096, 16_384));
-    let out = raw;
+    let out = raw.trimStart();
+    if (!out) return '';
+    if (out.includes('\x1b')) {
+        out = out.replace(ANSI_ESCAPE_RE, '');
+    }
+    if (out.length <= 1_048_576 && /[ \t]{2,}/.test(out)) {
+        out = out.replace(/[ \t]{2,}/g, ' ');
+    }
+    out = out.trimStart();
+    if (!out) return '';
+
+    let wasUrlPreTruncated = false;
     if (out.includes('://')) {
-        const urlScanSlice = out.length > MAX_SANITIZE_PRE_WINDOW_CAP
-            ? out.slice(0, MAX_SANITIZE_PRE_WINDOW_CAP)
-            : out;
+        let urlScanSlice = out;
+        if (out.length > MAX_SANITIZE_PRE_WINDOW_CAP) {
+            urlScanSlice = out.slice(0, MAX_SANITIZE_PRE_WINDOW_CAP);
+            wasUrlPreTruncated = true;
+        }
         out = sanitizeEmbeddedUrlsLinear(urlScanSlice, {
             userinfoReplacement: '[redacted]@',
-            stripQueryHash: true
+            stripQueryHash: true,
+            preTruncated: wasUrlPreTruncated
         });
     }
     if (out.length > preWindow) {
         out = out.slice(0, preWindow);
-    }
-
-    if (out.includes('\x1b')) {
-        out = out.replace(ANSI_ESCAPE_RE, '');
     }
 
     // Run JSON & line-oriented header redactors BEFORE flattening newlines into spaces
@@ -612,7 +703,7 @@ export function sanitizeTelemetryText(str, maxLen = 400) {
     }
 
     out = out
-        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
+        .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\u0085\u2028\u2029]/g, ' ')
         .replace(/\r?\n/g, ' ');
 
     if (out.includes('=') || out.includes(':')) {
@@ -628,7 +719,7 @@ export function sanitizeTelemetryText(str, maxLen = 400) {
         out = out.replace(EMAIL_RAW_RE, '[email]');
     }
     if (out.includes('%')) {
-        out = out.replace(EMAIL_ENCODED_RE, '[email]');
+        out = out.replace(EMAIL_DOUBLE_ENCODED_RE, '[email]').replace(EMAIL_ENCODED_RE, '[email]');
     }
 
     out = out.replace(/\s+/g, ' ').trim();
@@ -1637,6 +1728,31 @@ function enforceSnapshotSizeCap(snapshot, maxBytes = MAX_DIAGNOSTIC_PAYLOAD_BYTE
         snapshot.selfAudit = null;
         snapshot.vpnEffective = null;
         snapshot.extraContext = null;
+        bytes = syncPayloadBytes(snapshot);
+    }
+
+    if (bytes > maxBytes) {
+        snapshot.proxy = null;
+        if (snapshot.page && typeof snapshot.page === 'object') {
+            snapshot.page = {
+                url: safeToString(snapshot.page.url).slice(0, 260),
+                origin: safeToString(snapshot.page.origin).slice(0, MAX_TELEMETRY_URL_ORIGIN_LEN),
+                host: safeToString(snapshot.page.host).slice(0, MAX_TELEMETRY_URL_HOST_LEN),
+                pathname: safeToString(snapshot.page.pathname).slice(0, 220),
+                title: safeToString(snapshot.page.title).slice(0, 160),
+                readyState: safeToString(snapshot.page.readyState).slice(0, 24),
+                visibilityState: safeToString(snapshot.page.visibilityState).slice(0, 24),
+                hasFocus: Boolean(snapshot.page.hasFocus),
+                viewport: { innerWidth: 0, innerHeight: 0, devicePixelRatio: 1 },
+                activeElement: null
+            };
+        }
+        if (snapshot.summary && typeof snapshot.summary === 'object') {
+            snapshot.summary.urlHost = safeToString(snapshot.summary.urlHost).slice(0, MAX_TELEMETRY_URL_HOST_LEN);
+        }
+        snapshot.profileId = safeToString(snapshot.profileId).slice(0, 96);
+        snapshot.profileName = safeToString(snapshot.profileName).slice(0, 120);
+        snapshot.source = safeToString(snapshot.source).slice(0, 40);
         bytes = syncPayloadBytes(snapshot);
     }
 

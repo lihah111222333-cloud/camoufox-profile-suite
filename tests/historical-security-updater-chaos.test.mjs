@@ -32,9 +32,11 @@ const { createCloudGateway } = await import('../ops/cloud-server/gateway.mjs');
 const {
     compareSemver,
     createDesktopAppUpdater,
-    detectPlatformKey
+    detectPlatformKey,
+    validateAndApplyAppPatch
 } = await import('../fingerprint/desktop/app-updater.mjs');
 const {
+    extractCloudSessionCookieFromHeaders,
     proxyCloudHttpRequest,
     proxyCloudWebSocketUpgrade,
     requestCloudGatewayJson
@@ -2135,6 +2137,323 @@ test('Chaos 10 [ea4d480]: proxy-relay high-concurrency setUpstream hot-swap isol
         }
     } finally {
         tls.connect = origTlsConnect;
+        for (const r of relaysToClose) {
+            try { r.close(); } catch {}
+        }
+        for (const s of serversToClose) {
+            await closeServerAsync(s);
+        }
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test('Chaos 11 [Red-Team Round 3]: HTTP proxy Upgrade pipelining SSRF & bare-LF/Host fail-closed armor, ISATAP/Teredo/multicast/invalid-IPv4 guards, profile-sync parallel rollback isolation, app-updater nested rollback & Admin Gate clock-skew/Max-Age=-1', async () => {
+    const dir = fs.mkdtempSync(path.join(TMP_ROOT, 'chaos11-rt3-'));
+    const serversToClose = [];
+    const relaysToClose = [];
+
+    try {
+        // -------------------------------------------------------------------
+        // 1. [P0-1] & [P0-2]: HTTP proxy Upgrade Keep-Alive pipelining SSRF & malformed Host fail-closed
+        // -------------------------------------------------------------------
+        const upstreamSeenPayloads = [];
+        const mockHttpUpstream = net.createServer((sock) => {
+            sock.on('data', (chunk) => {
+                const str = chunk.toString('latin1');
+                upstreamSeenPayloads.push(str);
+                sock.end('HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK');
+            });
+        });
+        serversToClose.push(mockHttpUpstream);
+        await new Promise((r) => mockHttpUpstream.listen(0, '127.0.0.1', r));
+
+        const httpRelay = await startLocalProxyRelay({
+            kind: 'http',
+            host: '127.0.0.1',
+            port: mockHttpUpstream.address().port,
+            username: 'u/enc?test',
+            password: 'p@ss/enc?123'
+        }, {
+            blockPrivateTargets: true
+        });
+        relaysToClose.push(httpRelay);
+
+        const sendRawToHttpRelay = (rawPayload) => new Promise((resolve) => {
+            const c = net.createConnection({ host: '127.0.0.1', port: httpRelay.port }, () => {
+                c.write(rawPayload);
+            });
+            let resp = '';
+            c.on('data', (d) => { resp += d.toString('latin1'); });
+            c.on('end', () => resolve(resp));
+            c.on('close', () => resolve(resp));
+            c.on('error', () => resolve(resp));
+        });
+
+        // [P0-1] Pipelined 2nd request behind fake Upgrade: bogus + Connection: keep-alive
+        const pipeResp = await sendRawToHttpRelay(
+            'GET http://example.com/first HTTP/1.1\r\n'
+            + 'Host: example.com\r\n'
+            + 'Upgrade: bogus\r\n'
+            + 'Connection: keep-alive\r\n\r\n'
+            + 'GET http://169.254.169.254/latest/meta-data/ HTTP/1.1\r\n'
+            + 'Host: 169.254.169.254\r\n\r\n'
+        );
+        assert.match(pipeResp, /HTTP\/1\.1 200/);
+        const combinedUpstreamAfterPipe = upstreamSeenPayloads.join('');
+        assert.equal(
+            combinedUpstreamAfterPipe.includes('169.254.169.254'),
+            false,
+            `Pipelined 2nd SSRF request leaked to upstream: ${combinedUpstreamAfterPipe}`
+        );
+        assert.equal(/Upgrade:\s*bogus/i.test(combinedUpstreamAfterPipe), false);
+
+        // Valid POST with Content-Length forwards exact body while dropping trailing pipelined 2nd request
+        upstreamSeenPayloads.length = 0;
+        const postResp = await sendRawToHttpRelay(
+            'POST http://example.com/submit HTTP/1.1\r\n'
+            + 'Host: example.com\r\n'
+            + 'Content-Length: 11\r\n\r\n'
+            + 'HELLO_WORLD'
+            + 'GET http://127.0.0.1:6379/ HTTP/1.1\r\nHost: 127.0.0.1:6379\r\n\r\n'
+        );
+        assert.match(postResp, /HTTP\/1\.1 200/);
+        const postUpstreamSeen = upstreamSeenPayloads.join('');
+        assert.ok(postUpstreamSeen.includes('HELLO_WORLD'));
+        assert.equal(postUpstreamSeen.includes('127.0.0.1:6379'), false);
+
+        // [P0-2] Malformed / conflicting Host smuggling vectors MUST fail-closed with 400 and 0 upstream bytes
+        upstreamSeenPayloads.length = 0;
+        for (const smugglePayload of [
+            'GET /secret HTTP/1.1\nHost: 169.254.169.254\r\n\r\n',
+            'GET /secret HTTP/1.1\r\nHost : 169.254.169.254\r\n\r\n',
+            'GET //169.254.169.254/latest HTTP/1.1\r\n\r\n',
+            'GET http://example.com/ HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n',
+            'GET / HTTP/1.1\r\nHost: example.com\r\nHost: 127.0.0.1\r\n\r\n'
+        ]) {
+            const r = await sendRawToHttpRelay(smugglePayload);
+            assert.match(r, /^HTTP\/1\.1 40[03] /, `Expected 400/403 Fail-Closed for ${JSON.stringify(smugglePayload)}, got ${r}`);
+        }
+        // Dotted IPv4-mapped IPv6 in both URI and Host header must match canonically and be blocked by policy with 403 (not 400)
+        const v6MappedResp = await sendRawToHttpRelay(
+            'GET http://[::ffff:127.0.0.1]:33061/latest/meta-data/ HTTP/1.1\r\n'
+            + 'Host: [::ffff:127.0.0.1]:33061\r\n\r\n'
+        );
+        assert.match(v6MappedResp, /^HTTP\/1\.1 403 Forbidden/);
+        assert.equal(upstreamSeenPayloads.length, 0, 'Fail-closed malformed/private HTTP requests must NEVER touch upstream');
+
+        // Uncompressed public IPv6 in both URI and Host header must match canonically and forward cleanly (200 OK)
+        const pubV6Resp = await sendRawToHttpRelay(
+            'GET http://[2606:4700:4700:0:0:0:0:1111]:8080/ok HTTP/1.1\r\n'
+            + 'Host: [2606:4700:4700:0:0:0:0:1111]:8080\r\n\r\n'
+        );
+        assert.match(pubV6Resp, /^HTTP\/1\.1 200 OK/);
+
+        // -------------------------------------------------------------------
+        // 2. [P1-7]: ISATAP, Teredo, multicast/broadcast & invalid overflow IPv4 under allowLoopbackCallbacks
+        // -------------------------------------------------------------------
+        for (const vec of [
+            '::5efe:127.0.0.1',
+            '2001:db8::200:5efe:169.254.169.254',
+            '2001:0000:4136:e378:8000:63bf:80ff:fffe', // Teredo XOR 127.0.0.1
+            '2001:0000:4136:e378:8000:63bf:f5ff:fffe', // Teredo XOR 10.0.0.1
+            '224.0.0.251',
+            '239.255.255.250',
+            '240.0.0.1',
+            '255.255.255.255',
+            'ff02::1',
+            'ff02::fb'
+        ]) {
+            assert.notEqual(classifyPrivateOrLoopbackHost(vec), null, `Expected SSRF block classification for ${vec}`);
+            const pol = evaluateRelayTargetPolicy(vec, 3000, { blockPrivateTargets: true, allowLoopbackCallbacks: true });
+            assert.equal(pol.blocked, true, `Expected blocked=true under allowLoopbackCallbacks for ${vec}`);
+            assert.equal(pol.directLocalLoopback, false, `Expected directLocalLoopback=false for ${vec}`);
+        }
+
+        assert.equal(classifyPrivateOrLoopbackHost('999.999.999.999'), 'invalid');
+        assert.equal(classifyPrivateOrLoopbackHost('256.1.1.1'), 'invalid');
+        const invalidIpPol = evaluateRelayTargetPolicy('999.999.999.999', 3000, {
+            blockPrivateTargets: true,
+            allowLoopbackCallbacks: true,
+            allowedLoopbackPorts: new Set([3000])
+        });
+        assert.equal(invalidIpPol.blocked, true, 'Malformed overflow IPv4 must NEVER be rewritten to directLocalLoopback');
+        assert.equal(invalidIpPol.directLocalLoopback, false);
+
+        // -------------------------------------------------------------------
+        // 3. [P0-5]: profile-sync parallel saveState failure surgical rollback & liveExisting integrity
+        // -------------------------------------------------------------------
+        const sharedSyncState = {
+            profiles: [{ id: 'prof-live', name: 'LiveBeforeUpsert', shared_with: 3, serial_number: 1 }],
+            projects: [],
+            proxies: []
+        };
+        let saveCallIdx = 0;
+        const failFirstSave = async () => {
+            saveCallIdx += 1;
+            if (saveCallIdx === 1) {
+                await new Promise((r) => setTimeout(r, 60));
+                throw new Error('disk_io_fail_A');
+            }
+        };
+
+        const jobA = importProfileSyncBundle({
+            state: sharedSyncState,
+            saveState: failFirstSave,
+            bundle: {
+                format: 'camoufox-profile-sync-v1',
+                profile: { id: 'prof-A', name: 'Failed A' },
+                project: { id: 'proj-A', name: 'Rollback Project A' }
+            },
+            mode: 'upsert'
+        });
+        const jobB = importProfileSyncBundle({
+            state: sharedSyncState,
+            saveState: failFirstSave,
+            bundle: {
+                format: 'camoufox-profile-sync-v1',
+                profile: { id: 'prof-B', name: 'Committed B' }
+            },
+            mode: 'upsert'
+        });
+
+        const [resA, resB] = await Promise.allSettled([jobA, jobB]);
+        assert.equal(resA.status, 'rejected');
+        assert.equal(resB.status, 'fulfilled');
+        assert.deepEqual(
+            sharedSyncState.profiles.map((p) => p.id).sort(),
+            ['prof-B', 'prof-live'],
+            'Failed saveState on prof-A must NEVER wipe parallel committed prof-B'
+        );
+        assert.equal(sharedSyncState.projects.length, 0, 'Project created by failed prof-A must be rolled back');
+
+        // Also test liveExisting inserted concurrently while async archive extraction was running before saveState throws
+        const raceState = { profiles: [], projects: [], proxies: [] };
+        const srcProfileDir = path.join(dir, 'src-prof');
+        const dstProfilesDir = path.join(dir, 'dst-profs');
+        fs.mkdirSync(srcProfileDir, { recursive: true });
+        fs.mkdirSync(dstProfilesDir, { recursive: true });
+        fs.writeFileSync(path.join(srcProfileDir, 'prefs.js'), 'user_pref("a", 1);\n');
+        const exportedWithData = await exportProfileSyncBundle({
+            state: { profiles: [{ id: 'prof-race', name: 'FromBundle', serial_number: 1 }], projects: [], proxies: [] },
+            profileId: 'prof-race',
+            resolveProfileDir: () => srcProfileDir
+        });
+
+        const racePromise = importProfileSyncBundle({
+            state: raceState,
+            bundle: exportedWithData,
+            resolveProfileDir: (p) => path.join(dstProfilesDir, p.id),
+            mode: 'upsert',
+            saveState: async () => {
+                throw new Error('save_failed_after_concurrent_insert');
+            }
+        });
+        // Mutate raceState synchronously while async tar extraction of exportedWithData is in flight
+        raceState.profiles.push(
+            { id: 'prof-race', name: 'ConcurrentLive', shared_with: 7, serial_number: 5 },
+            { id: 'prof-external', name: 'ExternalKeep', serial_number: 6 }
+        );
+        await assert.rejects(racePromise, /save_failed_after_concurrent_insert/);
+        assert.equal(raceState.profiles.find((p) => p.id === 'prof-race')?.name, 'ConcurrentLive');
+        assert.equal(raceState.profiles.find((p) => p.id === 'prof-race')?.shared_with, 7);
+        assert.equal(raceState.profiles.find((p) => p.id === 'prof-external')?.name, 'ExternalKeep');
+
+        // -------------------------------------------------------------------
+        // 4. [P2-2]: app-updater trailing-slash suiteDir & nested directory zero-residue rollback
+        // -------------------------------------------------------------------
+        const updSuite = path.join(dir, 'upd-suite');
+        fs.mkdirSync(path.join(updSuite, 'desktop', 'dir_obstacle'), { recursive: true });
+        fs.writeFileSync(path.join(updSuite, 'desktop', 'package.json'), JSON.stringify({ name: 's', version: '1.0.0' }));
+
+        const goodPkgSrc = path.join(dir, 'good-pkg');
+        fs.mkdirSync(path.join(goodPkgSrc, 'desktop'), { recursive: true });
+        fs.writeFileSync(path.join(goodPkgSrc, 'desktop', 'package.json'), JSON.stringify({ name: 's', version: '1.0.1' }));
+        const goodTgz = path.join(dir, 'good.tar.gz');
+        execFileSync('tar', ['-czf', goodTgz, '-C', goodPkgSrc, 'desktop/package.json']);
+        const appliedOk = validateAndApplyAppPatch(goodTgz, `${updSuite}${path.sep}`);
+        assert.equal(appliedOk.appliedFiles, 1);
+
+        const failPkgSrc = path.join(dir, 'fail-pkg');
+        fs.mkdirSync(path.join(failPkgSrc, 'desktop', 'brand_new_nested', 'deep_sub'), { recursive: true });
+        fs.writeFileSync(path.join(failPkgSrc, 'desktop', 'package.json'), JSON.stringify({ name: 's', version: '1.0.2' }));
+        fs.writeFileSync(path.join(failPkgSrc, 'desktop', 'brand_new_nested', 'deep_sub', 'mod.mjs'), 'export const v = 2;\n');
+        fs.writeFileSync(path.join(failPkgSrc, 'desktop', 'dir_obstacle'), 'collide-with-dir');
+        const failTgz = path.join(dir, 'fail.tar.gz');
+        execFileSync('tar', [
+            '-czf', failTgz, '-C', failPkgSrc,
+            'desktop/package.json',
+            'desktop/brand_new_nested/deep_sub/mod.mjs',
+            'desktop/dir_obstacle'
+        ]);
+        assert.throws(() => validateAndApplyAppPatch(failTgz, updSuite), /目标路径与现有目录冲突/);
+        assert.equal(
+            fs.existsSync(path.join(updSuite, 'desktop', 'brand_new_nested')),
+            false,
+            'Mid-apply rollback MUST remove newly created empty nested directories'
+        );
+
+        // -------------------------------------------------------------------
+        // 5. [P2-3a/b]: extractCloudSessionCookieFromHeaders Max-Age=-1 & Admin Gate clock rollback
+        // -------------------------------------------------------------------
+        assert.equal(
+            extractCloudSessionCookieFromHeaders({ 'Set-Cookie': ['a=1', 'cfx_cloud_token=dead; Max-Age=-1; Path=/'] }),
+            '',
+            'Negative Max-Age=-1 must be treated as explicit cookie revocation'
+        );
+        assert.equal(
+            extractCloudSessionCookieFromHeaders({ 'set-cookie': 'cfx_cloud_token=dead; Expires=Wed, 01 Jan 2020 00:00:00 GMT; Path=/' }),
+            '',
+            'Past Expires date must be treated as explicit cookie revocation'
+        );
+
+        let meHits = 0;
+        let revokeViaNegativeMaxAge = false;
+        const gateCert = generateSelfSignedCert(path.join(dir, 'gate-cert'));
+        const unlockSrv = https.createServer({ key: gateCert.keyPem, cert: gateCert.certPem }, (req, res) => {
+            if (req.url === '/api/auth/login') {
+                res.writeHead(200, {
+                    'Content-Type': 'application/json',
+                    'Set-Cookie': 'cfx_cloud_token=tok_live_1; Path=/; HttpOnly'
+                });
+                res.end(JSON.stringify({ ok: true, user: { username: 'root', role: 'owner' }, isAdmin: true }));
+                return;
+            }
+            if (req.url === '/api/auth/me') {
+                meHits += 1;
+                const headers = { 'Content-Type': 'application/json' };
+                if (revokeViaNegativeMaxAge) {
+                    headers['Set-Cookie'] = 'cfx_cloud_token=deleted; Max-Age=-1; Path=/; HttpOnly';
+                }
+                res.writeHead(200, headers);
+                res.end(JSON.stringify({ ok: true, isAdmin: true, user: { username: 'root', role: 'owner' } }));
+                return;
+            }
+            res.writeHead(404);
+            res.end();
+        });
+        serversToClose.push(unlockSrv);
+        await new Promise((r) => unlockSrv.listen(0, '127.0.0.1', r));
+        const unlockUrl = `https://127.0.0.1:${unlockSrv.address().port}`;
+        H.resetAdminGateRateLimitForTests();
+        const st = H.loadState();
+        st.cloudConfig = { serverUrl: unlockUrl, serverUrlUserSet: true, tlsFingerprintSha256: gateCert.fingerprint256 };
+        H.saveState(st);
+
+        await H.handleRpc('admin_gate_login', {
+            serverUrl: unlockUrl,
+            username: 'root',
+            password: 'pw'
+        });
+        const hitsAfterUnlock = meHits;
+        // Simulate 2-hour wall-clock rollback (lastReverifiedAt appears in the future relative to Date.now())
+        H.adminGateRuntime.lastReverifiedAt = Date.now() + 2 * 3600_000;
+        revokeViaNegativeMaxAge = true;
+        const revAfterSkew = await H.reverifyAdminGateSessionOnline(H.loadState(), { force: false });
+        assert.equal(meHits, hitsAfterUnlock + 1, 'Clock rollback must trigger immediate online reverify instead of freezing');
+        assert.equal(revAfterSkew.checked, true);
+        assert.equal(revAfterSkew.valid, false, 'Explicit Max-Age=-1 clear directive must revoke local Admin Gate session');
+        assert.equal(revAfterSkew.revoked, true);
+    } finally {
         for (const r of relaysToClose) {
             try { r.close(); } catch {}
         }

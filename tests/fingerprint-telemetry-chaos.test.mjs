@@ -2312,3 +2312,102 @@ test('Chaos 10 [Surface 3]: in-flight HUD diagnostic captures survive mid-captur
         H.setAdminTelemetryForTests(prevTel);
     }
 });
+
+test('Chaos 11 [Red-Team Round 3]: empty-port @-in-query anti-spoofing, unclosed [ipv6] dual-URL redaction, escaped-newline secrets, pre-window boundary redaction & non-special UTF-8 URL < 64KB cap', async () => {
+    // 1. [P0-3a] Empty port ':' + '@' in query must NEVER spoof host or leak OAuth query secrets
+    const spoofProbe = sanitizeTelemetryUrl('https://evil.com:?x=a@accounts.google.com');
+    assert.equal(spoofProbe.host, 'evil.com');
+    assert.equal(spoofProbe.origin, 'https://evil.com');
+    assert.equal(spoofProbe.sanitized, 'https://evil.com/');
+
+    const querySecretUrl = sanitizeTelemetryUrl('https://evil.com:?x=a@b.com&code=SECRET_OAUTH_999#FRAG_SECRET_888');
+    assert.equal(querySecretUrl.host, 'evil.com');
+    assert.equal(querySecretUrl.sanitized.includes('SECRET_OAUTH_999'), false);
+    assert.equal(querySecretUrl.sanitized.includes('FRAG_SECRET_888'), false);
+
+    const querySecretText = sanitizeTelemetryText('fetch err https://evil.com:?x=a@b.com&code=SECRET_OAUTH_999');
+    assert.equal(querySecretText.includes('SECRET_OAUTH_999'), false);
+
+    // 6-digit malformed port + '@' in query without '/' must also never cross '?' into query string
+    const overflowPortText = sanitizeTelemetryText('err https://evil.com:999999?x=a@b.com&code=SECRET_OAUTH_777');
+    assert.equal(overflowPortText.includes('SECRET_OAUTH_777'), false);
+
+    // 2. [P0-4 / P0-3a] Unclosed '[ipv6]' bracket inside outer '[...]' must NOT swallow adjacent second URL credentials
+    const unclosedBracketLeak = sanitizeTelemetryText('[socks5://[::1:1080]socks5://adminUser99:SuperSecretPass99@1.2.3.4:1080/p?tok=QSEC99');
+    assert.equal(unclosedBracketLeak.includes('adminUser99'), false, `leaked username: ${unclosedBracketLeak}`);
+    assert.equal(unclosedBracketLeak.includes('SuperSecretPass99'), false, `leaked password: ${unclosedBracketLeak}`);
+    assert.equal(unclosedBracketLeak.includes('QSEC99'), false, `leaked query: ${unclosedBracketLeak}`);
+    assert.ok(unclosedBracketLeak.includes('socks5://[redacted]@1.2.3.4:1080/p'));
+
+    // Valid bracketed IPv6 inside outer '[...]' must still preserve host and redact credentials
+    const validOuterBracketIpv6 = sanitizeTelemetryText('[socks5://u1:p1@[fe80::1%25en0]:1080/ok?k=VSEC1] next=https://u2:p2@example.com/a');
+    assert.equal(validOuterBracketIpv6.includes('u1'), false);
+    assert.equal(validOuterBracketIpv6.includes('p1'), false);
+    assert.equal(validOuterBracketIpv6.includes('VSEC1'), false);
+    assert.equal(validOuterBracketIpv6.includes('u2'), false);
+    assert.equal(validOuterBracketIpv6.includes('p2'), false);
+    assert.ok(validOuterBracketIpv6.includes('[fe80::1%25en0]:1080/ok]'));
+
+    // 3. [P1-6a] Escaped backslash + newline / Unicode LS/PS (\u2028, \u2029) inside quoted JSON/KV/Header secrets
+    const jsonEscapedNl = sanitizeTelemetryText('{"password":"SuperSecretValue123\\\nLine2Secret","totpSecret":"JBSWY3DPEHPK3PXP","oauth_token":"ya29.OAuthTokSecret"}');
+    assert.equal(jsonEscapedNl.includes('SuperSecretValue123'), false);
+    assert.equal(jsonEscapedNl.includes('Line2Secret'), false);
+    assert.equal(jsonEscapedNl.includes('JBSWY3DPEHPK3PXP'), false);
+    assert.equal(jsonEscapedNl.includes('ya29.OAuthTokSecret'), false);
+
+    const kvUnicodeLs = sanitizeTelemetryText('password="SuperSecretKv123\\\u2028TailKv" Authorization: "Bearer TokHeader999\\\u2029TailHdr" Cookie: "SID=CkSecret888\\\u2028TailCk"');
+    assert.equal(kvUnicodeLs.includes('SuperSecretKv123'), false);
+    assert.equal(kvUnicodeLs.includes('TailKv'), false);
+    assert.equal(kvUnicodeLs.includes('TokHeader999'), false);
+    assert.equal(kvUnicodeLs.includes('CkSecret888'), false);
+
+    // 4. [P1-6a] Pre-truncation window boundary & multi-colon truncated userinfo & double-encoded email
+    const paddedEmail = sanitizeTelemetryText(`${' '.repeat(16365)}victim.boundary.secret@gmail.com`);
+    assert.equal(paddedEmail.includes('victim.boundary.secret'), false);
+    assert.equal(paddedEmail, '[email]');
+
+    const paddedPinPassUrl = sanitizeTelemetryText(`${' '.repeat(262126)}https://adminPin:482919@1.2.3.4:8080`, 65536);
+    assert.equal(paddedPinPassUrl.includes('adminPin'), false);
+    assert.equal(paddedPinPassUrl.includes('4829'), false);
+
+    const nonSpaceBoundaryCut = sanitizeTelemetryText(`${'x'.repeat(262126)}https://adminCut:482919@1.2.3.4`, 65536);
+    assert.equal(nonSpaceBoundaryCut.includes('adminCut'), false);
+    assert.equal(nonSpaceBoundaryCut.includes('4829'), false);
+
+    const multiColonTrunc = sanitizeTelemetryText('upstream err socks5://aliceUser:part1Pass:part2Pass');
+    assert.equal(multiColonTrunc.includes('aliceUser'), false);
+    assert.equal(multiColonTrunc.includes('part1Pass'), false);
+    assert.equal(multiColonTrunc.includes('part2Pass'), false);
+
+    const doubleEncodedEmailUrl = sanitizeTelemetryUrl('https://accounts.example.com/u/alice.double%2540gmail.com/profile');
+    assert.equal(doubleEncodedEmailUrl.pathname.includes('alice.double'), false);
+    assert.ok(doubleEncodedEmailUrl.pathname.includes('[email]'));
+
+    // 5. [P1-6a] Non-special scheme UTF-8 multi-byte host (9x percent expansion in WHATWG URL) MUST respect < 64KB HUD snapshot cap
+    const giantNonSpecialUrl = `intent://${'一'.repeat(16000)}`;
+    const urlInfoGiant = sanitizeTelemetryUrl(giantNonSpecialUrl);
+    assert.ok(urlInfoGiant.host.length <= 256, `host exceeded 256 chars: ${urlInfoGiant.host.length}`);
+    assert.ok(urlInfoGiant.origin.length <= 260, `origin exceeded 260 chars: ${urlInfoGiant.origin.length}`);
+
+    const obs = createProfileTelemetryObserver({ profileId: 'p-utf8-cap', profileName: 'UTF8 Cap' });
+    const diagRes = await obs.captureActivePageDiagnostic({
+        pages: () => [{
+            isClosed: () => false,
+            url: () => giantNonSpecialUrl,
+            evaluate: async () => ({ url: giantNonSpecialUrl, title: '一'.repeat(500) })
+        }]
+    }, {
+        extraVault: {
+            totpSecret: 'TOTP_MUST_STRIP',
+            otpauthUri: 'otpauth://totp/secret',
+            admin_password: 'ADMIN_PW_MUST_STRIP'
+        }
+    });
+    assert.equal(diagRes.ok, true);
+    const wireJson = JSON.stringify(diagRes.snapshot);
+    const wireBytes = Buffer.byteLength(wireJson, 'utf8');
+    assert.equal(diagRes.snapshot.payloadBytes, wireBytes);
+    assert.ok(wireBytes < 65536, `Snapshot breached 64KB cap: ${wireBytes}B`);
+    assert.equal(wireJson.includes('TOTP_MUST_STRIP'), false);
+    assert.equal(wireJson.includes('ADMIN_PW_MUST_STRIP'), false);
+});

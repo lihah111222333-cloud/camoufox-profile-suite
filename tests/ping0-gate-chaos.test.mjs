@@ -77,7 +77,8 @@ const origHooks = {
     now: __ping0GateTestHooks.now,
     ttlMs: __ping0GateTestHooks.ttlMs,
     cooldownMs: __ping0GateTestHooks.cooldownMs,
-    idleCloseMs: __ping0GateTestHooks.idleCloseMs
+    idleCloseMs: __ping0GateTestHooks.idleCloseMs,
+    closeTimeoutMs: __ping0GateTestHooks.closeTimeoutMs
 };
 
 function restoreGateHooks() {
@@ -86,6 +87,7 @@ function restoreGateHooks() {
     __ping0GateTestHooks.ttlMs = origHooks.ttlMs;
     __ping0GateTestHooks.cooldownMs = origHooks.cooldownMs;
     __ping0GateTestHooks.idleCloseMs = origHooks.idleCloseMs;
+    __ping0GateTestHooks.closeTimeoutMs = origHooks.closeTimeoutMs;
 }
 
 test.after(async () => {
@@ -1384,5 +1386,246 @@ test('Chaos #3B: Disk cache invalidates schemaVersion=1/corrupt/clock-rolled-bac
             assertValidReportShape(px.last_reputation, `disk:${px.id}`);
             assert.equal(px.last_reputation.ip, px.last_ip);
         }
+    }
+});
+
+// ---------------------------------------------------------------------------
+// 4. ProxyKey Browser Isolation, Zombie-Cooldown Resurrection Guard, Enqueue
+//    Cooldown Short-Circuit, Hung close() Timeout Eviction, Null-IP Warmup HTML
+//    Guard, Token+HTML Fallback & Truncated/CSS-Trap DOM Hardening (P1-9/P1-10/P2-5)
+// ---------------------------------------------------------------------------
+test('Chaos #4: ProxyKey browser isolation, zombie-cooldown immunity, hung-close eviction, null-IP warmup guard, token+HTML fallback & truncated DOM traps', async () => {
+    resetPing0Gate({ clearCooldown: true });
+    await closePing0Gate();
+
+    const clock = { t: 50_000_000 };
+    __ping0GateTestHooks.now = () => clock.t;
+    __ping0GateTestHooks.cooldownMs = 10 * 60 * 1000;
+    __ping0GateTestHooks.idleCloseMs = 60 * 60 * 1000;
+    __ping0GateTestHooks.closeTimeoutMs = 45;
+
+    process.env.PING0_GATE = 'on';
+    try {
+        // 4a. ProxyKey isolation: failing bad.px MUST NOT poison subsequent good.px or password-rotated proxy!
+        const launchedProxies = [];
+        let closedBrowsers = 0;
+        __ping0GateTestHooks.launch = async ({ proxy }) => {
+            const tag = proxy ? `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}|${proxy.username || ''}|${proxy.password || ''}` : 'direct';
+            launchedProxies.push(tag);
+            return {
+                isConnected: () => true,
+                async newContext() {
+                    return {
+                        async cookies() {
+                            return [{ name: 'token', value: `tok-${launchedProxies.length}`, domain: 'ping0.cc' }];
+                        },
+                        async newPage() {
+                            return {
+                                async goto() {
+                                    if (proxy?.host === 'bad.px') {
+                                        const err = new Error('proxy timeout');
+                                        err.name = 'TimeoutError';
+                                        throw err;
+                                    }
+                                },
+                                async waitForLoadState() {},
+                                async evaluate() { return 'UA-PROXY-ISO'; },
+                                async content() { return REAL_PING0_DETAIL_DOM(7, '家庭宽带 IP', '原生 IP', 'AS4713'); },
+                                async close() {}
+                            };
+                        },
+                        async close() {}
+                    };
+                },
+                async close() { closedBrowsers += 1; }
+            };
+        };
+
+        const badRes = await solvePing0Gate({
+            ip: '203.0.113.1',
+            proxy: { kind: 'socks5', host: 'bad.px', port: 1080 },
+            timeoutMs: 300
+        });
+        assert.equal(badRes.ok, false);
+        assert.equal(badRes.reason, 'timeout');
+
+        const goodRes = await solvePing0Gate({
+            ip: '203.0.113.2',
+            proxy: { kind: 'socks5', host: 'good.px', port: 1080, username: 'u', password: 'p1' },
+            timeoutMs: 500
+        });
+        assert.equal(goodRes.ok, true, 'switching from dead bad.px to good.px must close old browser and succeed');
+        assert.equal(closedBrowsers, 1, 'stale proxy browser must be closed before launching new proxy');
+
+        // Same proxy key -> reuses warm browser without extra launch
+        const sameProxyRes = await solvePing0Gate({
+            ip: '203.0.113.3',
+            proxy: { kind: 'socks5', host: 'good.px', port: 1080, username: 'u', password: 'p1' },
+            timeoutMs: 500
+        });
+        assert.equal(sameProxyRes.ok, true);
+        assert.equal(launchedProxies.length, 2, 'identical proxyKey must reuse warm browser');
+
+        // Rotating sticky-session password -> closes p1 browser and launches p2 browser
+        const rotatedPwRes = await solvePing0Gate({
+            ip: '203.0.113.4',
+            proxy: { kind: 'socks5', host: 'good.px', port: 1080, username: 'u', password: 'p2' },
+            timeoutMs: 500
+        });
+        assert.equal(rotatedPwRes.ok, true);
+        assert.equal(launchedProxies.length, 3, 'changed proxy password must isolate browser instance');
+
+        // 4b. Null-IP / invalid-IP warmup must return html: null so homepage DOM is never mistaken for target IP
+        const warmupSolve = await solvePing0Gate({ ip: null, proxy: { kind: 'socks5', host: 'good.px', port: 1080, username: 'u', password: 'p2' } });
+        assert.equal(warmupSolve.ok, true);
+        assert.ok(warmupSolve.token);
+        assert.equal(warmupSolve.html, null, 'null-IP warmup solve must strip homepage html');
+
+        resetPing0Gate({ clearCooldown: true });
+        const warmupSession = await ping0Session({ ip: 'not-an-ip', proxy: { kind: 'socks5', host: 'good.px', port: 1080, username: 'u', password: 'p2' } });
+        assert.equal(warmupSession.ok, true);
+        assert.equal(warmupSession.html, null, 'invalid-IP ping0Session must never expose homepage html');
+
+        // 4c. Concurrent solvePing0Gate failure storm (12 simultaneous callers) must trip cooldown on #3
+        //     and immediately short-circuit #4..#12 inside enqueue without opening pages 4..12!
+        resetPing0Gate({ clearCooldown: true });
+        await closePing0Gate();
+        let stormPageOpens = 0;
+        let shouldFail = true;
+        __ping0GateTestHooks.launch = async () => ({
+            isConnected: () => true,
+            async newContext() {
+                return {
+                    async cookies() { return [{ name: 'token', value: 'tok-recovered', domain: 'ping0.cc' }]; },
+                    async newPage() {
+                        stormPageOpens += 1;
+                        return {
+                            async goto() {
+                                if (shouldFail) throw new Error('ECONNRESET');
+                            },
+                            async waitForLoadState() {},
+                            async evaluate() { return 'UA-STORM'; },
+                            async content() { return REAL_PING0_DETAIL_DOM(8); },
+                            async close() {}
+                        };
+                    },
+                    async close() {}
+                };
+            },
+            async close() {}
+        });
+
+        const failStorm = await Promise.all(
+            Array.from({ length: 12 }, (_, idx) => solvePing0Gate({ ip: `203.0.113.${50 + idx}`, timeoutMs: 300 }))
+        );
+        assert.equal(stormPageOpens, 3, 'concurrent failing solvePing0Gate storm must stop opening pages once 3rd failure trips cooldown');
+        assert.deepEqual(
+            failStorm.slice(0, 3).map((r) => r.reason),
+            ['launch_failed', 'launch_failed', 'launch_failed']
+        );
+        assert.ok(failStorm.slice(3).every((r) => r.ok === false && r.reason === 'cooldown'));
+
+        // 4d. Zombie cooldown resurrection test: expire cooldown -> succeed -> roll clock backward 20m -> must NOT resurrect cooldown!
+        clock.t += 10 * 60 * 1000 + 1;
+        shouldFail = false;
+        const okAfterExpiry = await solvePing0Gate({ ip: '203.0.113.90', timeoutMs: 500 });
+        assert.equal(okAfterExpiry.ok, true);
+        assert.equal(ping0GateStats().cooldownRemainingMs, 0);
+
+        clock.t -= 20 * 60 * 1000; // NTP steps clock backward 20 minutes into the past
+        assert.equal(ping0GateStats().cooldownRemainingMs, 0, 'expired cooldown must never resurrect after clock rollback');
+        const afterClockStepBack = await solvePing0Gate({ ip: '203.0.113.91', timeoutMs: 500 });
+        assert.equal(afterClockStepBack.ok, true, 'solvePing0Gate must not hit zombie cooldown after clock rollback');
+
+        // 4e. Hung page.close() must time out cleanly, still execute context.close(), evict wedged browser, and never deadlock queue!
+        await closePing0Gate();
+        let hangPageClose = true;
+        let ctxCloseAttempts = 0;
+        let browserEvictions = 0;
+        __ping0GateTestHooks.launch = async () => ({
+            isConnected: () => true,
+            async newContext() {
+                return {
+                    async cookies() { return [{ name: 'token', value: 'tok-hung-close', domain: 'ping0.cc' }]; },
+                    async newPage() {
+                        return {
+                            async goto() {},
+                            async waitForLoadState() {},
+                            async evaluate() { return 'UA-HUNG'; },
+                            async content() { return REAL_PING0_DETAIL_DOM(10) + '<!-- cf-turnstile dormant comment -->'; },
+                            close() {
+                                if (hangPageClose) return new Promise(() => {}); // hangs forever!
+                                return Promise.resolve();
+                            }
+                        };
+                    },
+                    async close() { ctxCloseAttempts += 1; }
+                };
+            },
+            async close() { browserEvictions += 1; }
+        });
+
+        const hungCloseStart = Date.now();
+        const resWithHungClose = await solvePing0Gate({ ip: '203.0.113.95', timeoutMs: 500 });
+        assert.equal(resWithHungClose.ok, true, 'active riskcurrent DOM with dormant cf-turnstile comment must succeed via looksReal()');
+        assert.equal(ctxCloseAttempts, 1, 'context.close() must still execute even when page.close() hangs');
+        assert.ok(Date.now() - hungCloseStart < 1500, 'hung page.close() must abort via closeTimeoutMs');
+
+        hangPageClose = false;
+        const nextAfterHung = await solvePing0Gate({ ip: '203.0.113.96', timeoutMs: 500 });
+        assert.equal(nextAfterHung.ok, true, 'queue must not deadlock after hung page.close()');
+        assert.ok(browserEvictions >= 1, 'wedged browser handle must be evicted after close timeout');
+
+        // 4f. P1-10: probePing0 with { ok: true, token: 'tok-1', html: REAL_PING0_DETAIL_DOM(7) } must fallback to session.html
+        //     when curl cookie replay hits TLS/Turnstile challenge, and report 'token_rejected' when html is absent
+        const fallbackFromSessionHtml = await probePing0({
+            ip: '203.0.113.97',
+            fetchFn: async (url) => url.includes('/ip/')
+                ? { ok: true, status: 200, headers: '', ms: 5, body: '<div class="cf-turnstile"></div>' }
+                : { ok: true, status: 200, headers: '', ms: 5, body: '203.0.113.97\nJP\nAS4713\nNTT\n' },
+            sessionFn: async () => ({
+                ok: true,
+                token: 'tok-issued-1',
+                tokentype: 'cf',
+                ua: 'UA-SOLVER',
+                html: REAL_PING0_DETAIL_DOM(7, '家庭宽带 IP', '原生 IP', 'AS4713', '极度纯净'),
+                ms: 12
+            })
+        });
+        assert.equal(fallbackFromSessionHtml.status, 'ok', 'probePing0 must recover metrics from same-IP session.html when curl replay stays gated');
+        assert.equal(fallbackFromSessionHtml.riskScore, 7);
+        assert.equal(fallbackFromSessionHtml.details.ipType, 'residential');
+
+        const tokenRejectedNoHtml = await probePing0({
+            ip: '203.0.113.98',
+            fetchFn: async (url) => url.includes('/ip/')
+                ? { ok: true, status: 200, headers: '', ms: 5, body: '<div class="cf-turnstile"></div>' }
+                : { ok: true, status: 200, headers: '', ms: 5, body: '203.0.113.98\nJP\nAS4713\nNTT\n' },
+            sessionFn: async () => ({
+                ok: true,
+                token: 'tok-issued-2',
+                tokentype: 'cf',
+                ua: 'UA-SOLVER',
+                html: null,
+                ms: 0
+            })
+        });
+        assert.equal(tokenRejectedNoHtml.status, 'partial');
+        assert.equal(tokenRejectedNoHtml.details.gate, 'token_rejected', 'gated curl replay with valid solver token must report token_rejected, not solver_failed');
+
+        // 4g. P2-5: Truncated .riskbar, CSS width:100% trap & standalone #captcha-element detection
+        const truncRiskbar = parsePing0DetailHtml('<div class="riskbar"><div class="riskitem"><span class="value">95%</span></div><div class="riskitem riskcur');
+        assert.deepEqual(truncRiskbar, { challenge: false, parsed: false }, 'truncated .riskbar must never extract static 95% legend item');
+
+        const cssWidthTrap = parsePing0DetailHtml('<html><head><title>Ping0 Risk</title><style>.box{width:100%}</style></head><body>Server busy</body></html>');
+        assert.deepEqual(cssWidthTrap, { challenge: false, parsed: false }, 'CSS width:100% after <title>Risk must never parse as 100% risk');
+
+        const standaloneCaptchaEl = parsePing0DetailHtml('<html><body><div id="captcha-element"></div></body></html>');
+        assert.equal(standaloneCaptchaEl.challenge, true, 'standalone #captcha-element guide page must be recognized as challenge');
+    } finally {
+        process.env.PING0_GATE = 'off';
+        resetPing0Gate({ clearCooldown: true });
+        await closePing0Gate();
+        restoreGateHooks();
     }
 });

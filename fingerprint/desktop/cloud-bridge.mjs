@@ -486,19 +486,41 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
 
 export function extractCloudSessionCookieFromHeaders(headers, cookieName = 'cfx_cloud_token') {
     if (!headers || typeof headers !== 'object') return undefined;
-    const rawSetCookie = headers['set-cookie'];
+    let rawSetCookie = headers['set-cookie'];
+    if (rawSetCookie === undefined) {
+        for (const k of Object.keys(headers)) {
+            if (k.toLowerCase() === 'set-cookie') {
+                rawSetCookie = headers[k];
+                break;
+            }
+        }
+    }
     if (!rawSetCookie) return undefined;
     const list = Array.isArray(rawSetCookie) ? rawSetCookie : [rawSetCookie];
     const prefix = `${cookieName}=`;
     let found = undefined;
+    const nowMs = Date.now();
     for (const rawItem of list) {
         const str = String(rawItem || '').trim();
         if (!str.startsWith(prefix)) continue;
         const firstPart = str.split(';')[0].trim();
         const val = firstPart.slice(prefix.length).trim();
-        const isCleared = !val
-            || /;\s*Max-Age\s*=\s*0(?:\s*;|\s*$)/i.test(str)
-            || /;\s*Expires\s*=\s*Thu,\s*01\s+Jan\s+1970/i.test(str);
+        const maxAgeMatch = /;\s*Max-Age\s*=\s*(-?\d+)(?:\s*;|\s*$)/i.exec(str);
+        const maxAgeCleared = maxAgeMatch !== null && Number(maxAgeMatch[1]) <= 0;
+        const expiresMatch = /;\s*Expires\s*=\s*([^;]+)/i.exec(str);
+        let expiresCleared = false;
+        if (expiresMatch) {
+            const expRaw = expiresMatch[1].trim();
+            if (/^Thu,\s*01[\s-]+Jan[\s-]+1970/i.test(expRaw)) {
+                expiresCleared = true;
+            } else {
+                const expMs = Date.parse(expRaw);
+                if (Number.isFinite(expMs) && expMs <= nowMs) {
+                    expiresCleared = true;
+                }
+            }
+        }
+        const isCleared = !val || maxAgeCleared || expiresCleared;
         found = isCleared ? '' : `${cookieName}=${val}`;
     }
     return found;

@@ -58,6 +58,11 @@ function safeStr(v, fallback = '') {
     return fallback;
 }
 
+function normalizeCameraMode(v, fallback = DEFAULTS.mode) {
+    const m = safeStr(v, fallback).trim().toLowerCase();
+    return m || fallback;
+}
+
 const MOTION = `
   // 静态图也要"活"：呼吸缩放 + 两轴慢漂 + 曝光呼吸 + 逐帧噪声
   const t0 = performance.now();
@@ -90,6 +95,8 @@ const MOTION = `
     return true;
   };
   window.__CAMERA_GESTURE_STATE__ = G;
+  try { pw.__CAMERA_GESTURE__ = window.__CAMERA_GESTURE__; } catch (e) {}
+  try { pw.__CAMERA_GESTURE_STATE__ = G; } catch (e) {}
 
   function stepGesture() {
     const now = performance.now();
@@ -109,24 +116,33 @@ const MOTION = `
     const dy = 1.8 * Math.sin(2 * Math.PI * t / 9.1);
     const rot = 0.30 * Math.sin(2 * Math.PI * t / 11.7) * Math.PI / 180;
     const expo = 1 + 0.012 * Math.sin(2 * Math.PI * t / 5.9);
+    const drawTarget = uCtx || ctx;
+    const srcCanvas = uCanvas || canvas;
 
-    ctx.save();
-    ctx.fillStyle = '#000';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    drawTarget.save();
+    drawTarget.fillStyle = '#000';
+    drawTarget.fillRect(0, 0, canvas.width, canvas.height);
     stepGesture();
     const yaw = G.yaw, pitch = G.pitch;
 
     // 底图：只有轻微呼吸/漂移（镜头本身），不做左右平移——左右是"转头"不是"挪图"
-    ctx.translate(canvas.width / 2 + dx * 0.35, canvas.height / 2 + dy * 0.35);
-    ctx.rotate(rot * 0.35);
-    ctx.scale(breath, breath);
+    drawTarget.translate(canvas.width / 2 + dx * 0.35, canvas.height / 2 + dy * 0.35);
+    drawTarget.rotate(rot * 0.35);
+    drawTarget.scale(breath, breath);
     const s = Math.max(canvas.width / IMG.width, canvas.height / IMG.height);
     const w = IMG.width * s, h = IMG.height * s;
-    ctx.globalAlpha = Math.min(1, expo);
-    ctx.drawImage(IMG, -w / 2, -h / 2, w, h);
-    ctx.restore();
+    drawTarget.globalAlpha = Math.min(1, expo);
+    drawTarget.drawImage(IMG, -w / 2, -h / 2, w, h);
+    drawTarget.restore();
 
     // 人脸局部形变：以 CFG.face 框为中心做 yaw/pitch，羽化后融回底图
+    const mkCanvas = (cw, ch) => {
+      const raw = document.createElement('canvas');
+      const el = raw.wrappedJSObject || raw;
+      raw.width = cw; raw.height = ch;
+      if (el !== raw) { try { el.width = cw; el.height = ch; } catch (e) {} }
+      return el;
+    };
     if (Math.abs(yaw) > 0.01 || Math.abs(pitch) > 0.01) {
       const F = CFG.face;
       const fw = F.w * canvas.width, fh = F.h * canvas.height;
@@ -135,13 +151,12 @@ const MOTION = `
       const fx = Math.max(0, Math.min(canvas.width - sw, F.cx * canvas.width - sw / 2));
       const fy = Math.max(0, Math.min(canvas.height - sh, F.cy * canvas.height - sh / 2));
       if (sw > 8 && sh > 8) {
-        const patch = document.createElement('canvas');
-        patch.width = Math.round(sw); patch.height = Math.round(sh);
-        patch.getContext('2d').drawImage(canvas, fx, fy, sw, sh);
+        const pw0 = Math.round(sw), ph0 = Math.round(sh);
+        const patch = mkCanvas(pw0, ph0);
+        patch.getContext('2d').drawImage(srcCanvas, fx, fy, sw, sh);
 
         // 羽化权重（椭圆 + blur），只保留 alpha
-        const weight = document.createElement('canvas');
-        weight.width = patch.width; weight.height = patch.height;
+        const weight = mkCanvas(pw0, ph0);
         const wctx = weight.getContext('2d');
         wctx.filter = 'blur(14px)';
         wctx.fillStyle = '#fff';
@@ -154,8 +169,7 @@ const MOTION = `
         const gy = 1 - Math.abs(pitch) * 0.30;
         const ox = -yaw * fw * 0.16;
         const oy = pitch * fh * 0.14;
-        const warped = document.createElement('canvas');
-        warped.width = patch.width; warped.height = patch.height;
+        const warped = mkCanvas(pw0, ph0);
         const wp = warped.getContext('2d');
         wp.translate(patch.width / 2 + ox, patch.height / 2 + oy);
         wp.rotate(yaw * 0.10);
@@ -165,7 +179,7 @@ const MOTION = `
         wp.globalCompositeOperation = 'destination-in';
         wp.drawImage(weight, 0, 0);
 
-        ctx.drawImage(warped, fx, fy, sw, sh);
+        drawTarget.drawImage(warped, fx, fy, sw, sh);
       }
     }
 
@@ -176,19 +190,17 @@ const MOTION = `
       const mx = canvas.width / 2 - mw / 2;
       const my = canvas.height * 0.58;
       const open = 1 + G.mouth * 0.16;
-      const patch = document.createElement('canvas');
-      patch.width = Math.round(mw);
-      patch.height = Math.round(mh);
+      const patch = mkCanvas(Math.round(mw), Math.round(mh));
       const pctx = patch.getContext('2d');
       if (pctx) {
-        pctx.drawImage(canvas, mx, my, mw, mh, 0, 0, mw, mh);
-        ctx.save();
-        ctx.beginPath();
-        ctx.ellipse(mx + mw / 2, my + mh / 2, mw / 2, (mh * open) / 2, 0, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.drawImage(patch, 0, 0, patch.width, patch.height,
+        pctx.drawImage(srcCanvas, mx, my, mw, mh, 0, 0, mw, mh);
+        drawTarget.save();
+        drawTarget.beginPath();
+        drawTarget.ellipse(mx + mw / 2, my + mh / 2, mw / 2, (mh * open) / 2, 0, 0, Math.PI * 2);
+        drawTarget.clip();
+        drawTarget.drawImage(patch, 0, 0, patch.width, patch.height,
                       mx, my + (mh - mh * open) / 2, mw, mh * open);
-        ctx.restore();
+        drawTarget.restore();
       }
     }
 
@@ -202,7 +214,7 @@ const MOTION = `
 
 export function buildInitSource(cfg) {
     const c = cfg && typeof cfg === 'object' ? { ...DEFAULTS, ...cfg } : { ...DEFAULTS };
-    const safeMode = safeStr(c.mode, DEFAULTS.mode);
+    const safeMode = normalizeCameraMode(c.mode, DEFAULTS.mode);
     const safeFps = safePositiveInt(c.fps, DEFAULTS.fps, 30);
     const safeWidth = safePositiveInt(c.width, DEFAULTS.width, 1280);
     const safeHeight = safePositiveInt(c.height, DEFAULTS.height, 720);
@@ -298,6 +310,12 @@ export function buildInitSource(cfg) {
   //    用页面 realm 原生 bind(Promise.prototype.then, captureStream) 每次返回全新 live MediaStream，
   //    不依赖 eval/Function，不被 script-src 'none' 拦截，且永不回落原生 AVFoundation/TCC。
   const uCanvas = canvas.wrappedJSObject || canvas;
+  try {
+    if (uCanvas !== canvas) {
+      uCanvas.width = canvas.width;
+      uCanvas.height = canvas.height;
+    }
+  } catch (e) {}
   // Xray 关键：必须用解包后的画布取 2d 上下文，否则画在包装对象上、采集读页面对象 → 永远黑帧
   const uCtx = (() => {
     try {
@@ -574,7 +592,7 @@ function readSources() {
  */
 export function resolveCameraOptions(env = typeof process !== 'undefined' ? process.env : {}, profileName) {
     const pick = (src) => src && typeof src === 'object' && ({
-        mode: safeStr(src.mode, DEFAULTS.mode) || DEFAULTS.mode,
+        mode: normalizeCameraMode(src.mode, DEFAULTS.mode),
         url: typeof src.url === 'string' ? src.url : undefined,
         liveUrl: typeof src.liveUrl === 'string' ? src.liveUrl : undefined,
         swapUrl: typeof src.swapUrl === 'string' ? src.swapUrl : undefined,
@@ -624,8 +642,12 @@ const bridgedContexts = new WeakSet();
 export async function installCameraInjection(context, options) {
     if (!context || typeof context.addInitScript !== 'function') return false;
     const cfg = options || resolveCameraOptions();
-    const cfgMode = cfg && typeof cfg === 'object' ? safeStr(cfg.mode, 'off') : 'off';
+    const cfgMode = cfg && typeof cfg === 'object' ? normalizeCameraMode(cfg.mode, 'off') : 'off';
     if (!cfg || cfgMode === 'off') return false;
+    if (cfgMode !== 'image' && cfgMode !== 'frames' && cfgMode !== 'pack') return false;
+    if (cfgMode === 'image' && (typeof cfg.image !== 'string' || !cfg.image.length)) return false;
+    if (cfgMode === 'frames' && (typeof cfg.url !== 'string' || !cfg.url.length)) return false;
+    if (cfgMode === 'pack' && (!cfg.pack || !Array.isArray(cfg.pack.idle) || !cfg.pack.idle.length)) return false;
     if (cfgMode === 'frames' && typeof cfg.url === 'string' && cfg.url && typeof context.exposeFunction === 'function' && !bridgedContexts.has(context)) {
         bridgedContexts.add(context);
         const bridgeFps = safePositiveInt(cfg.fps, DEFAULTS.fps, 30);

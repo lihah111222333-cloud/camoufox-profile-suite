@@ -66,6 +66,8 @@ const {
     SESSION_KEEP_PREFS,
     isSafeProfileId,
     isPidAlive,
+    canonicalizeBcp47Tag,
+    canonicalizeLocaleList,
     stripConflictingSessionKeepPrefsText,
     mergeSessionKeepPrefs,
     mergeProxyHardeningPrefs,
@@ -84,12 +86,12 @@ const {
 
 const {
     COUNTRY_MATRIX,
-    SUPPORTED_COUNTRIES,
-    normalizeLocaleList
+    SUPPORTED_COUNTRIES
 } = await import('../farm/core/env-matrix.js');
 
 const {
     COUNTRY_GEO_PROFILE_CATALOG,
+    expandCompatibleLanguages,
     buildAcceptLanguageHeader
 } = await import('../fingerprint/src/camoufox/device-presets.js');
 
@@ -332,8 +334,8 @@ test(`Chaos Suite 1A (seed=${CHAOS_SEED}): syncReusedProfileGeoMetadata 60+ rapi
         assert.ok(matrixEntry || catalogEntry, `Test pool country ${country} must exist in matrix or geo catalog`);
         const expectedTz = matrixEntry ? matrixEntry.timezone : catalogEntry.timeZone;
         const expectedLangs = matrixEntry
-            ? [...matrixEntry.languages]
-            : normalizeLocaleList(catalogEntry.primaryLang);
+            ? canonicalizeLocaleList(matrixEntry.languages)
+            : canonicalizeLocaleList(catalogEntry.primaryLang);
 
         if (country === prevCountry) {
             assert.equal(res.updated, false, `Step ${stepIdx}: same-country (${country}) reuse must report updated=false`);
@@ -1670,4 +1672,297 @@ test(`Chaos Suite 3C (seed=${CHAOS_SEED}): saveLoginState opens 0 temporary tabs
 
     const leftoverTmpFiles = fs.readdirSync(profDir).filter((name) => name.includes('.tmp'));
     assert.deepEqual(leftoverTmpFiles, [], `Leftover temp files after concurrent saves: ${JSON.stringify(leftoverTmpFiles)}`);
+});
+
+// ---------------------------------------------------------------------------
+// Suite 4: Red-Team Regression Guards ([P0-4], [P1-12], [P2-7a])
+// ---------------------------------------------------------------------------
+test(`Chaos Suite 4 (seed=${CHAOS_SEED}): [P0-4/P1-12/P2-7a] explicit profilesDir lease isolation, zero live-lease forceClear nuke, netd close on failure, CA/SG/zh-Hant-TW/q=1.0 idempotency, split-brain country heal, symlink escape block & expired/SIDCC cookie filter`, async (t) => {
+    const suiteDir = path.join(tmpRoot, `suite-4-redteam-${CHAOS_SEED}`);
+    const wsA = path.join(suiteDir, 'ws-a');
+    const wsGlobal = isolatedProfilesDir;
+    fs.mkdirSync(wsA, { recursive: true, mode: 0o700 });
+    const harness = createMockCamoufoxHarness();
+
+    t.after(async () => {
+        await client.stopAllActiveProfiles('suite-4-cleanup');
+        client.setCamoufoxModule(null);
+    });
+
+    // 1. [P0-4a] Explicit profilesDir MUST NEVER cross-delete stale or live leases in CAMOUFOX_STORAGE_DIR / global roots
+    const sharedLeasePid = `cross-root-prof-${CHAOS_SEED}`;
+    const globalLeaseDir = path.join(wsGlobal, '.camoufox-leases~', sharedLeasePid);
+    const wsALeaseDir = path.join(wsA, '.camoufox-leases~', sharedLeasePid);
+    fs.mkdirSync(globalLeaseDir, { recursive: true });
+    fs.mkdirSync(wsALeaseDir, { recursive: true });
+    const globalCanaryLease = path.join(globalLeaseDir, '999991-global-lease.lock');
+    const wsAStaleLease = path.join(wsALeaseDir, '999991-wsa-stale.lock');
+    fs.writeFileSync(globalCanaryLease, 'global-must-survive\n');
+    fs.writeFileSync(wsAStaleLease, 'wsa-stale\n');
+
+    const esrchKill = () => { throw Object.assign(new Error('No such process'), { code: 'ESRCH' }); };
+    assert.equal(clearStaleLease(sharedLeasePid, () => {}, { profilesDir: wsA, killFn: esrchKill }), true);
+    assert.equal(fs.existsSync(wsALeaseDir), false, 'Target wsA stale lease must be cleaned');
+    assert.equal(
+        fs.existsSync(globalCanaryLease),
+        true,
+        '[P0-4] Explicit profilesDir clearStaleLease MUST NEVER touch global CAMOUFOX_STORAGE_DIR lease!'
+    );
+    assert.equal(forceClearLeaseDir(sharedLeasePid, () => {}, { profilesDir: wsA }), false);
+    assert.equal(
+        fs.existsSync(globalCanaryLease),
+        true,
+        '[P0-4] Explicit profilesDir forceClearLeaseDir MUST NEVER touch global CAMOUFOX_STORAGE_DIR lease!'
+    );
+    fs.rmSync(globalLeaseDir, { recursive: true, force: true });
+
+    // 2. [P0-4b & P0-4c] TOCTOU live lease appearing before clearStaleLease MUST NOT trigger forceClearLeaseDir,
+    //    AND any reuse failure MUST close started netd networkEngine (zero child process leak!)
+    const netdPid = `netd-live-guard-${CHAOS_SEED}`;
+    await client.createProfile('netd-guard', 'socks5://u:p@198.51.100.77:1080', {
+        profilesDir: wsA,
+        profileId: netdPid,
+        country: 'US',
+        os: 'windows',
+        headless: true
+    });
+    const netdLeaseDir = path.join(wsA, '.camoufox-leases~', netdPid);
+    fs.mkdirSync(netdLeaseDir, { recursive: true });
+    const liveSelfMarker = path.join(netdLeaseDir, `${process.pid}-active-owner.lock`);
+    fs.writeFileSync(liveSelfMarker, `pid=${process.pid}\n`);
+
+    let netdCloseCount = 0;
+    await assert.rejects(
+        () => openAccountProfile({
+            key: 'netd-guard@gmail.com',
+            proxy: 'socks5://u:p@198.51.100.77:1080',
+            skipProbe: true,
+            options: {
+                profileId: netdPid,
+                profilesDir: wsA,
+                os: 'windows',
+                headless: true,
+                useNetdEncryptedDns: true,
+                _detectNetdAvailability: () => ({ available: true }),
+                _startNetworkEngine: async () => ({
+                    engine: 'xfrpc-netd',
+                    kind: 'socks5',
+                    host: '127.0.0.1',
+                    port: 29876,
+                    close: async () => { netdCloseCount += 1; }
+                }),
+                _profileModule: {
+                    createAndStartProfile: async () => {
+                        throw Object.assign(new Error('already exists'), { code: 'EEXIST' });
+                    },
+                    CamoufoxProfile: class {
+                        async start() {
+                            throw new Error('Camoufox profile is in use by an active owner');
+                        }
+                    }
+                }
+            }
+        }),
+        /in use by an active owner/
+    );
+    assert.equal(fs.existsSync(liveSelfMarker), true, '[P0-4] Live PID lease MUST NEVER be nuked on reuse failure!');
+    assert.equal(netdCloseCount, 1, '[P0-4] networkEngine.close() MUST be called when reuse launch fails!');
+    fs.rmSync(netdLeaseDir, { recursive: true, force: true });
+
+    // Even if hasLiveLeaseOwner initially saw no marker (TOCTOU) and a live PID marker appeared right before clearStaleLease:
+    let startCall = 0;
+    let toctouNetdClosed = 0;
+    await assert.rejects(
+        () => openAccountProfile({
+            key: 'netd-guard@gmail.com',
+            proxy: 'socks5://u:p@198.51.100.77:1080',
+            skipProbe: true,
+            options: {
+                profileId: netdPid,
+                profilesDir: wsA,
+                os: 'windows',
+                headless: true,
+                useNetdEncryptedDns: true,
+                _detectNetdAvailability: () => ({ available: true }),
+                _startNetworkEngine: async () => ({
+                    engine: 'xfrpc-netd',
+                    kind: 'socks5',
+                    host: '127.0.0.1',
+                    port: 29877,
+                    close: async () => { toctouNetdClosed += 1; }
+                }),
+                _profileModule: {
+                    createAndStartProfile: async () => {
+                        throw Object.assign(new Error('already exists'), { code: 'EEXIST' });
+                    },
+                    CamoufoxProfile: class {
+                        async start() {
+                            startCall += 1;
+                            fs.mkdirSync(netdLeaseDir, { recursive: true });
+                            fs.writeFileSync(liveSelfMarker, `pid=${process.pid}\n`);
+                            throw Object.assign(new Error('native browser exit is unconfirmed'), {
+                                code: 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+                            });
+                        }
+                    }
+                }
+            }
+        }),
+        /native browser exit is unconfirmed/
+    );
+    assert.equal(startCall, 1, '[P0-4] Must NOT retry when clearStaleLease detects a live lease owner');
+    assert.equal(fs.existsSync(liveSelfMarker), true, '[P0-4] clearStaleLease -> false MUST NOT fall into forceClearLeaseDir!');
+    assert.equal(toctouNetdClosed, 1, '[P0-4] networkEngine.close() MUST run on TOCTOU abort');
+    fs.rmSync(netdLeaseDir, { recursive: true, force: true });
+
+    // 3. [P1-12a] openAccountProfile country switch + updateProfileProxy split-brain healing
+    const switchPid = `switch-us-jp-${CHAOS_SEED}`;
+    const createdUs = await openAccountProfile({
+        key: 'switch-us-jp@gmail.com',
+        proxy: 'socks5://1.1.1.1:1080',
+        skipProbe: true,
+        options: {
+            profileId: switchPid,
+            profilesDir: wsA,
+            os: 'windows',
+            headless: true,
+            country: 'US',
+            useNetdEncryptedDns: false
+        }
+    });
+    await createdUs.session.stop();
+
+    const reusedJp = await openAccountProfile({
+        key: 'switch-us-jp@gmail.com',
+        proxy: 'socks5://2.2.2.2:1080',
+        skipProbe: true,
+        options: {
+            profileId: switchPid,
+            profilesDir: wsA,
+            os: 'windows',
+            headless: true,
+            country: 'JP',
+            useNetdEncryptedDns: false
+        }
+    });
+    assert.equal(reusedJp.reused, true);
+    await reusedJp.session.stop();
+    const switchedMeta = JSON.parse(fs.readFileSync(client.getProfileMetadataPath(switchPid, wsA), 'utf8'));
+    assert.equal(switchedMeta.country, 'JP');
+    assert.equal(switchedMeta.timezoneId, 'Asia/Tokyo', '[P1-12] openAccountProfile reuse country switch must update timezoneId');
+    assert.ok(switchedMeta.acceptLanguage.startsWith('ja-JP,ja;q=0.9'), `[P1-12] acceptLanguage must sync to ja-JP, got ${switchedMeta.acceptLanguage}`);
+
+    // Direct updateProfileProxy(..., { country: 'DE' }) followed by syncReusedProfileGeoMetadata(..., { country: 'DE' })
+    await client.updateProfileProxy([switchPid], 'socks5://3.3.3.3:1080', { profilesDir: wsA, country: 'DE' });
+    const healSplit = await syncReusedProfileGeoMetadata(switchPid, {
+        profilesDir: wsA,
+        country: 'DE',
+        proxy: 'socks5://3.3.3.3:1080'
+    }, client);
+    assert.equal(healSplit.updated, true, '[P1-12] Split-brain country overwrite must still trigger timezone/locale sync');
+    const healedDe = JSON.parse(fs.readFileSync(client.getProfileMetadataPath(switchPid, wsA), 'utf8'));
+    assert.equal(healedDe.country, 'DE');
+    assert.equal(healedDe.timezoneId, 'Europe/Berlin');
+    assert.ok(healedDe.acceptLanguage.startsWith('de-DE,de;q=0.9'));
+
+    // 4. [P1-12b] CA / SG createProfile -> 10x same-param syncReusedProfileGeoMetadata 100% byte-level idempotency
+    for (const cc of ['CA', 'SG', 'DE', 'IT']) {
+        const id = `idem-create-${cc}-${CHAOS_SEED}`;
+        const langs = COUNTRY_MATRIX[cc]?.languages || COUNTRY_GEO_PROFILE_CATALOG[cc].primaryLang;
+        const createdMeta = await client.createProfile(`create-${cc}`, null, {
+            profilesDir: wsA,
+            profileId: id,
+            country: cc,
+            locale: langs,
+            os: 'windows',
+            headless: true
+        });
+        const mPath = client.getProfileMetadataPath(id, wsA);
+        const beforeBytes = fs.readFileSync(mPath);
+        for (let r = 0; r < 10; r += 1) {
+            const syncRes = await syncReusedProfileGeoMetadata(id, {
+                profilesDir: wsA,
+                country: cc,
+                locale: langs
+            }, client);
+            assert.equal(syncRes.updated, false, `[P1-12] ${cc} createProfile -> reuse round ${r} must be updated=false`);
+        }
+        const afterBytes = fs.readFileSync(mPath);
+        assert.equal(Buffer.compare(beforeBytes, afterBytes), 0, `[P1-12] ${cc} profile.json bytes must remain 100% identical!`);
+        assert.equal(JSON.parse(afterBytes.toString('utf8')).acceptLanguage, createdMeta.acceptLanguage);
+    }
+
+    // 5. [P1-12c] BCP-47 4-letter script subtag TitleCase ('zh-hant-tw' -> 'zh-Hant-TW') & explicit q=1 / q=1.0 preservation
+    assert.equal(canonicalizeBcp47Tag('zh-hant-tw'), 'zh-Hant-TW');
+    assert.equal(canonicalizeBcp47Tag('sr-latn-rs'), 'sr-Latn-RS');
+    assert.deepEqual(canonicalizeLocaleList('zh-hant-tw'), ['zh-Hant-TW', 'zh']);
+
+    const scriptPid = `script-tag-${CHAOS_SEED}`;
+    fs.mkdirSync(path.join(wsA, scriptPid), { recursive: true });
+    const scriptMetaPath = path.join(wsA, scriptPid, 'profile.json');
+    const scriptDoc = JSON.stringify({
+        id: scriptPid,
+        profileId: scriptPid,
+        country: 'TW',
+        timezoneId: 'Asia/Taipei',
+        resolvedTimezoneId: 'Asia/Taipei',
+        locale: ['zh-Hant-TW', 'zh'],
+        resolvedLocale: 'zh-Hant-TW',
+        resolvedLanguages: ['zh-Hant-TW', 'zh'],
+        acceptLanguage: 'zh-Hant-TW;q=1.0,zh;q=1'
+    }, null, 4) + '\n';
+    fs.writeFileSync(scriptMetaPath, scriptDoc);
+    const scriptRes = await syncReusedProfileGeoMetadata(scriptPid, {
+        profilesDir: wsA,
+        country: 'TW',
+        timezoneId: 'Asia/Taipei',
+        locale: 'zh-hant-tw'
+    });
+    assert.equal(scriptRes.updated, false, '[P1-12] Lowercase zh-hant-tw reuse against canonical zh-Hant-TW + q=1.0/q=1 must be idempotent');
+    assert.equal(fs.readFileSync(scriptMetaPath, 'utf8'), scriptDoc);
+
+    // 6. [P2-7a] Symlink subdirectory escape inside profilesDir & expired / SIDCC / empty-domain cookie filtering
+    const outsideTarget = path.join(suiteDir, 'outside-symlink-victim');
+    fs.mkdirSync(outsideTarget, { recursive: true });
+    fs.writeFileSync(
+        path.join(outsideTarget, 'profile.json'),
+        JSON.stringify({ id: 'sym-prof', title: `acct-sym-${CHAOS_SEED}`, createdAt: '2026-12-01T00:00:00Z' })
+    );
+    const outsideCur = path.join(outsideTarget, 'storage-state.json');
+    fs.writeFileSync(outsideCur, '{"cookies":[],"origins":[]}');
+    const outsideGood = path.join(outsideTarget, 'storage-state.good.json');
+    fs.writeFileSync(
+        outsideGood,
+        JSON.stringify({ cookies: buildGoogleLoginCookies({ count: 10, generation: 'outside' }), origins: [] })
+    );
+    const symlinkInsideWsA = path.join(wsA, 'sym-prof');
+    fs.symlinkSync(outsideTarget, symlinkInsideWsA);
+    const danglingSymlinkInsideWsA = path.join(wsA, 'dangling-sym-prof');
+    fs.symlinkSync(path.join(suiteDir, 'nonexistent-outside-target'), danglingSymlinkInsideWsA);
+
+    assert.equal(restoreGoodStorageState('sym-prof', { profilesDir: wsA }), false, '[P2-7a] Symlink profile escape must be rejected');
+    assert.deepEqual(trackGoodStorageState('sym-prof', { profilesDir: wsA }), { kept: false, sid: 0 });
+    assert.equal(restoreGoodStorageState('dangling-sym-prof', { profilesDir: wsA }), false);
+    assert.deepEqual(listNativeProfiles(`acct-sym-${CHAOS_SEED}`, { profilesDir: wsA }), [], '[P2-7a] listNativeProfiles must skip symlinked external profiles');
+    assert.equal(fs.readFileSync(outsideCur, 'utf8'), '{"cookies":[],"origins":[]}', 'External target file behind symlink must remain untouched');
+
+    // Expired SID cookies, SIDCC logged-out cookies, and empty-domain cookies must NOT count as live Google login cookies
+    const spoofCookiePath = path.join(suiteDir, 'expired-sidcc-state.json');
+    const pastEpochSec = Math.floor(Date.now() / 1000) - 3600;
+    fs.writeFileSync(
+        spoofCookiePath,
+        JSON.stringify({
+            cookies: [
+                ...buildGoogleLoginCookies({ count: 8, generation: 'expired' }).map((c) => ({ ...c, expires: pastEpochSec })),
+                { name: 'SIDCC', value: 'logged-out-sidcc-1', domain: '.google.com', path: '/', expires: -1 },
+                { name: '__Secure-1PSIDCC', value: 'logged-out-sidcc-2', domain: '.google.com', path: '/', expires: -1 },
+                { name: 'SID', value: 'domainless-sid', domain: '', path: '/', expires: -1 },
+                { name: 'HSID', value: 'missing-domain-hsid', path: '/', expires: -1 },
+                { name: 'SID', value: 'evil-suffix', domain: 'evilgoogle.com', path: '/', expires: -1 }
+            ],
+            origins: []
+        })
+    );
+    assert.equal(countLoginCookies(spoofCookiePath), 0, '[P2-7a] Expired SID, SIDCC, domainless, and evilgoogle.com cookies must all count as 0');
+    assert.ok(harness);
 });

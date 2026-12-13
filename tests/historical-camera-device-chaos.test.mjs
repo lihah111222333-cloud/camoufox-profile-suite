@@ -88,6 +88,7 @@ const {
     DIFFUSION_PACK_EXPECTED_IDLE,
     DIFFUSION_PACK_REQUIRED_ACTIONS,
     deriveCameraIds,
+    getFacecamDir,
     prepareFacecamDiskConfig,
     readVerifiedLocalDiffusionPack,
     resolveCameraModelForPreset,
@@ -984,6 +985,29 @@ test('Cluster 5.1 [36bb3f7/e461ee1]: extreme malformed fps/resolution/constraint
             assert.equal(actRes.ok, true);
         }
 
+        // 1b) [P2-4 Regression] Without opts.preset, polluted disk config.json maxWidth/maxHeight/maxFps MUST clamp <= 1280x720@30,
+        //     and Object.create(null) / Symbol profileId & preset fields MUST NEVER throw TypeError!
+        const pollutedNoPresetDir = path.join(tmpDir, 'prof-polluted-max');
+        fs.mkdirSync(pollutedNoPresetDir, { recursive: true });
+        fs.writeFileSync(
+            path.join(pollutedNoPresetDir, 'config.json'),
+            JSON.stringify({ maxWidth: 99999, maxHeight: 99999, maxFps: 999 }),
+            'utf8'
+        );
+        const clampedNoPreset = prepareFacecamDiskConfig('prof-polluted-max', {}, { facecamRoot: tmpDir });
+        assert.equal(clampedNoPreset.maxWidth, 1280);
+        assert.equal(clampedNoPreset.maxHeight, 720);
+        assert.equal(clampedNoPreset.maxFps, 30);
+        assert.equal(getFacecamDir(nullProto(), tmpDir), path.join(tmpDir, 'default'));
+        assert.equal(getFacecamDir(Symbol('p'), tmpDir), path.join(tmpDir, 'default'));
+        assert.ok(deriveCameraIds(nullProto()).deviceId.endsWith('='));
+        const nullProtoProfPrep = prepareFacecamDiskConfig(
+            nullProto(),
+            {},
+            { facecamRoot: tmpDir, preset: { presetId: nullProto(), deviceModel: nullProto(), notes: nullProto(), label: nullProto(), os: nullProto() } }
+        );
+        assert.ok(nullProtoProfPrep.width >= 1 && nullProtoProfPrep.width <= 1280);
+
         // 2) Isolated camera/inject/store.mjs + camoufox-camera.mjs normalization under hostile scalars & null-prototype
         const isoDir = path.join(tmpDir, 'inject-iso');
         const { store: isoStore, inject: isoInject } = await loadIsolatedInjectStore(isoDir);
@@ -1087,6 +1111,21 @@ test('Cluster 5.1 [36bb3f7/e461ee1]: extreme malformed fps/resolution/constraint
                 assert.ok(child._cfg.fps >= 1 && child._cfg.fps <= 30);
                 assert.equal(child._cfg.videoInputCount, 1);
 
+                // [P1-4 Regression] maxWidth: 0.4 / maxHeight: 0.4 MUST fall back to 1280x720 instead of rounding 0.4 -> 0 and collapsing cap to 160x120!
+                await child._applyPackPayload({
+                    config: {
+                        mode: 'pack',
+                        maxWidth: 0.4,
+                        maxHeight: 0.4,
+                        width: 1280,
+                        height: 720,
+                        fps: 30,
+                    },
+                });
+                child._cfg.realProbe = false;
+                assert.equal(child._cfg.maxWidth, 1280, 'maxWidth=0.4 must fall back to 1280, never collapse to 160');
+                assert.equal(child._cfg.maxHeight, 720, 'maxHeight=0.4 must fall back to 720, never collapse to 120');
+
                 // Pre-grant enumerateDevices hides deviceId/label while still listing 1 videoinput
                 const preDevices = await child._handleEnumerateDevices(realm.pageWin.navigator.mediaDevices, realm.pageWin.MediaDevices.prototype.enumerateDevices);
                 const preVideo = preDevices.filter((d) => d.kind === 'videoinput');
@@ -1153,7 +1192,38 @@ test('Cluster 5.1 [36bb3f7/e461ee1]: extreme malformed fps/resolution/constraint
                 assert.equal(postVideo[0].groupId, firstGroupId);
                 assert.ok(postVideo[0].label.length > 0);
 
-                // Hard invalid constraints MUST reject with OverconstrainedError (including exact: Object.create(null)) and preserve prior track settings
+                // [P1-4 Regression] Valid W3C zero-lower-bound ranges (`min: 0`) and `advanced` entries combining satisfiable `min` with out-of-range `ideal` MUST succeed!
+                const minZeroStream = await child._handleGetUserMedia({
+                    video: {
+                        width: { min: 0, max: 1280 },
+                        height: { min: 0, max: 720 },
+                        frameRate: { min: 0, max: 30 },
+                    },
+                });
+                assert.ok(minZeroStream.getVideoTracks()[0].getSettings().width >= 160);
+                minZeroStream.getTracks().forEach((t) => t.stop());
+
+                const advMinIdealStream = await child._handleGetUserMedia({
+                    video: {
+                        width: { ideal: 320 },
+                        height: { ideal: 240 },
+                        advanced: [{ width: { min: 640, ideal: 1920 } }],
+                    },
+                });
+                assert.ok(
+                    advMinIdealStream.getVideoTracks()[0].getSettings().width >= 640,
+                    'advanced [{ width: { min: 640, ideal: 1920 } }] must apply satisfiable min=640 instead of promoting ideal=1920 to exact'
+                );
+                advMinIdealStream.getTracks().forEach((t) => t.stop());
+
+                // Matching groupId.exact MUST succeed
+                const matchingGidStream = await child._handleGetUserMedia({
+                    video: { groupId: { exact: firstGroupId } },
+                });
+                assert.equal(matchingGidStream.getVideoTracks()[0].getSettings().groupId, firstGroupId);
+                matchingGidStream.getTracks().forEach((t) => t.stop());
+
+                // Hard invalid constraints MUST reject with OverconstrainedError (including exact: Object.create(null), boolean exact/min, and groupId.exact) and preserve prior track settings
                 const activeStream = await child._handleGetUserMedia({
                     video: { width: { exact: 1280 }, height: { exact: 720 }, frameRate: { exact: 25 } },
                 });
@@ -1163,13 +1233,20 @@ test('Cluster 5.1 [36bb3f7/e461ee1]: extreme malformed fps/resolution/constraint
                     [{ width: { exact: 0 } }, 'width'],
                     [{ width: { exact: -30 } }, 'width'],
                     [{ width: { exact: nullProto() } }, 'width'],
+                    [{ width: { min: true, max: 1280 } }, 'width'],
                     [{ frameRate: { exact: 60 } }, 'frameRate'],
                     [{ frameRate: { exact: '30fps' } }, 'frameRate'],
+                    [{ frameRate: { exact: true } }, 'frameRate'],
                     [{ frameRate: { min: -5, max: 30 } }, 'frameRate'],
                     [{ height: { min: 700, max: 400 } }, 'height'],
                     [{ width: { exact: 1280 }, height: { exact: 720 }, aspectRatio: { exact: 1.0 } }, 'aspectRatio'],
                     [{ facingMode: { exact: 'environment' } }, 'facingMode'],
+                    [{ facingMode: { exact: nullProto() } }, 'facingMode'],
                     [{ deviceId: { exact: '0'.repeat(64) } }, 'deviceId'],
+                    [{ deviceId: { exact: nullProto() } }, 'deviceId'],
+                    [{ deviceId: { exact: [nullProto()] } }, 'deviceId'],
+                    [{ groupId: { exact: '0'.repeat(64) } }, 'groupId'],
+                    [{ groupId: { exact: nullProto() } }, 'groupId'],
                 ];
                 for (const [badVc, expectedConstraint] of hardFailures) {
                     await assert.rejects(

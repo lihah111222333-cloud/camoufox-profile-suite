@@ -11,8 +11,28 @@ import os from 'node:os';
 import path from 'node:path';
 
 // ---------------------------------------------------------------------------
-// 0. Strict Temp Isolation BEFORE importing desktop/server.mjs
+// 0. Strict Temp & Environment Snapshot Isolation BEFORE importing server.mjs
 // ---------------------------------------------------------------------------
+const ENV_KEYS = [
+    'NODE_ENV',
+    'PING0_GATE',
+    'CAMOUFOX_DISABLE_AUTO_RESTART',
+    'CAMOUFOX_DISABLE_AUTO_IP_CHECK',
+    'GMAIL_CREATOR_STATE_DIR',
+    'CAMOUFOX_PROFILES_DIR'
+];
+const savedEnv = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
+
+function restoreEnvSnapshot() {
+    for (const key of ENV_KEYS) {
+        if (savedEnv[key] === undefined) {
+            delete process.env[key];
+        } else {
+            process.env[key] = savedEnv[key];
+        }
+    }
+}
+
 const tmpRoot = fs.realpathSync(
     fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-iprep-chaos-'))
 );
@@ -24,6 +44,7 @@ fs.mkdirSync(isolatedProfilesDir, { recursive: true, mode: 0o700 });
 process.env.NODE_ENV = 'test';
 process.env.PING0_GATE = 'off';
 process.env.CAMOUFOX_DISABLE_AUTO_RESTART = '1';
+delete process.env.CAMOUFOX_DISABLE_AUTO_IP_CHECK;
 process.env.GMAIL_CREATOR_STATE_DIR = isolatedStateDir;
 process.env.CAMOUFOX_PROFILES_DIR = isolatedProfilesDir;
 
@@ -51,7 +72,9 @@ const { writeProfileStartPage } = await import('../fingerprint/desktop/browser-b
 const { __serverTestHooks: H } = await import('../fingerprint/desktop/server.mjs');
 
 test.after(() => {
+    try { clearIpReputationCache(); } catch {}
     try { H.flushPendingStateSync(); } catch {}
+    restoreEnvSnapshot();
     try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch {}
 });
 
@@ -470,11 +493,27 @@ test('Chaos #4: All 64 provider failure subsets & 100 randomized chaos trials pr
 
         assertValidReportShape(report, `trial=${trial}`);
         // Hard safety invariants:
-        if (spamhausListed || tor || !googleOk || scamFraud >= 75) {
+        const ippureOkRisk = report.providers.ippure?.status === 'ok' ? report.providers.ippure.riskScore : null;
+        const ping0OkRisk = report.providers.ping0?.status === 'ok' ? report.providers.ping0.riskScore : null;
+        if (
+            spamhausListed ||
+            tor ||
+            !googleOk ||
+            scamFraud >= 75 ||
+            (typeof ippureOkRisk === 'number' && ippureOkRisk >= 75) ||
+            (typeof ping0OkRisk === 'number' && ping0OkRisk >= 85)
+        ) {
             assert.equal(report.recommendation, 'reject', `trial=${trial}: severe risk must force reject`);
         }
-        if (splitMismatch || tzMismatch) {
-            assert.notEqual(report.recommendation, 'adopt', `trial=${trial}: split/tz mismatch must not be adopt`);
+        if (
+            splitMismatch ||
+            tzMismatch ||
+            (scamFraud >= 40 && scamFraud < 75) ||
+            (typeof ippureOkRisk === 'number' && ippureOkRisk >= 45) ||
+            (typeof ping0OkRisk === 'number' && ping0OkRisk >= 65) ||
+            report.flags.isNative === false
+        ) {
+            assert.notEqual(report.recommendation, 'adopt', `trial=${trial}: elevated risk / broadcast / mismatch must never be adopt`);
         }
     }
 });
@@ -767,4 +806,189 @@ test('Chaos #10: Whoer & ip.skk.moe catch private-IP exit, Whoer IP drift, split
     assert.ok(messySkk.score <= 45, `split mismatch + WARP + 2900ms latency must drop score <= 45, got ${messySkk.score}`);
     assert.match(messySkk.summaryZh, /分流出口不一致/);
     assert.match(messySkk.summaryZh, /WARP=on/);
+});
+
+// ---------------------------------------------------------------------------
+// 11. 6-Source Scoring Dead-Zone Regressions, Whoer JSON Drift, Ping0 /geo
+//     Self-Exit Attribution & Cache Key / Cross-IP Stitching Hardening (P1-11 & P2-5)
+// ---------------------------------------------------------------------------
+test('Chaos #11: evaluateIpAdoption closes elevated-fraud/broadcast/Ping0-99%/blind-source dead zones & isolates cache/cross-IP/Whoer-JSON drift', async () => {
+    clearIpReputationCache();
+    const cleanBase = {
+        spamhaus: { id: 'spamhaus', name: 'Spamhaus', status: 'ok', score: 100, riskScore: 0, details: { listed: false } },
+        whoer: { id: 'whoer', name: 'Whoer', status: 'partial', score: 100, riskScore: 0, details: { tzMismatch: false } },
+        skk: { id: 'skk', name: 'ip.skk.moe', status: 'ok', score: 100, riskScore: 0, details: { googleReachable: true, splitRoutingMismatch: false } }
+    };
+
+    // 11a. Elevated Scamalytics fraud (68) + IPPure native=true vs Ping0 native=false (broadcast):
+    //      MUST resolve isNative=false, preserve caution reasons, and NEVER promote to 'adopt'
+    const scam68Broadcast = evaluateIpAdoption({
+        ip: '203.0.113.1',
+        providers: {
+            ...cleanBase,
+            ippure: { id: 'ippure', name: 'IPPure', status: 'ok', score: 96, riskScore: 4, details: { isResidential: true, isNative: true } },
+            ping0: { id: 'ping0', name: 'Ping0', status: 'ok', score: 95, riskScore: 5, details: { ipType: 'residential', isNative: false } },
+            scamalytics: { id: 'scamalytics', name: 'Scamalytics', status: 'ok', score: 32, riskScore: 68, details: { flags: { server: false } } }
+        }
+    });
+    assertValidReportShape(scam68Broadcast, 'scam68Broadcast');
+    assert.equal(scam68Broadcast.flags.isNative, false, 'any authoritative broadcast flag must win over conflicting native=true');
+    assert.equal(scam68Broadcast.recommendation, 'caution', 'Scamalytics fraud 68 must never be promoted to adopt');
+    assert.ok(scam68Broadcast.reasonsZh.some((r) => r.includes('Scamalytics 欺诈分偏高 (68)')));
+    assert.ok(scam68Broadcast.reasonsZh.some((r) => r.includes('广播 IP')));
+
+    // Even when native=true on both sources, IPPure moderate risk (70) or Scamalytics elevated risk (45) must stay 'caution'
+    const ippure70Native = evaluateIpAdoption({
+        ip: '203.0.113.2',
+        providers: {
+            ...cleanBase,
+            ippure: { id: 'ippure', name: 'IPPure', status: 'ok', score: 30, riskScore: 70, details: { isResidential: true, isNative: true } },
+            ping0: { id: 'ping0', name: 'Ping0', status: 'ok', score: 95, riskScore: 5, details: { ipType: 'residential', isNative: true } },
+            scamalytics: { id: 'scamalytics', name: 'Scamalytics', status: 'ok', score: 98, riskScore: 2, details: { flags: { server: false } } }
+        }
+    });
+    assert.equal(ippure70Native.recommendation, 'caution');
+    assert.ok(ippure70Native.reasonsZh.some((r) => r.includes('IPPure 风险值中等 (70)')));
+
+    // 11b. Ping0 extreme risk (>=85% -> reject, <=44 Grade D) & elevated risk (65..84% -> caution)
+    const ping99 = evaluateIpAdoption({
+        ip: '203.0.113.3',
+        providers: {
+            ...cleanBase,
+            ippure: { id: 'ippure', name: 'IPPure', status: 'challenge', score: null, riskScore: null },
+            scamalytics: { id: 'scamalytics', name: 'Scamalytics', status: 'challenge', score: null, riskScore: null },
+            ping0: { id: 'ping0', name: 'Ping0', status: 'ok', score: 1, riskScore: 99, details: { ipType: 'residential', isNative: true, riskPercent: 99 } }
+        }
+    });
+    assertValidReportShape(ping99, 'ping99');
+    assert.equal(ping99.recommendation, 'reject', 'Ping0 99% extreme risk must force reject');
+    assert.ok(ping99.overallScore <= 44 && ping99.grade === 'D', `reject verdict must not carry high score/grade, got ${ping99.overallScore}/${ping99.grade}`);
+    assert.match(ping99.shortReasonZh, /Ping0风控99%/);
+
+    const ping70 = evaluateIpAdoption({
+        ip: '203.0.113.4',
+        providers: {
+            ...cleanBase,
+            ippure: { id: 'ippure', name: 'IPPure', status: 'ok', score: 95, riskScore: 5, details: { isResidential: true, isNative: true } },
+            scamalytics: { id: 'scamalytics', name: 'Scamalytics', status: 'ok', score: 96, riskScore: 4, details: { flags: { server: false } } },
+            ping0: { id: 'ping0', name: 'Ping0', status: 'ok', score: 30, riskScore: 70, details: { ipType: 'residential', isNative: true, riskPercent: 70 } }
+        }
+    });
+    assert.equal(ping70.recommendation, 'caution', 'Ping0 70% risk must force caution');
+
+    // 11c. All 3 primary fraud sources (ippure, ping0, scamalytics) gated/error -> must cap at 'caution', never blind 'adopt'
+    const blindSources = evaluateIpAdoption({
+        ip: '198.51.100.9',
+        providers: {
+            ...cleanBase,
+            ippure: { id: 'ippure', name: 'IPPure', status: 'challenge', score: null, riskScore: null },
+            ping0: { id: 'ping0', name: 'Ping0', status: 'challenge', score: null, riskScore: null },
+            scamalytics: { id: 'scamalytics', name: 'Scamalytics', status: 'challenge', score: null, riskScore: null }
+        }
+    });
+    assertValidReportShape(blindSources, 'blindSources');
+    assert.equal(blindSources.recommendation, 'caution', 'zero primary fraud scores must never blindly recommend adopt');
+    assert.ok(blindSources.overallScore <= 89);
+
+    // 11d. probeWhoer JSON response branch exit-IP drift (-25) & private IPv4/IPv6 detection (-60)
+    const whoerJsonDrift = await probeWhoer({
+        ip: '203.0.113.1',
+        fetchFn: async () => ({ ok: true, status: 200, headers: '', ms: 10, body: '{"ip":"198.51.100.99"}' })
+    });
+    assert.equal(whoerJsonDrift.score, 75, 'Whoer JSON exit drift must deduct 25 points');
+    assert.ok(whoerJsonDrift.details.issuesZh.some((s) => s.includes('198.51.100.99')));
+
+    for (const privIp of ['100.64.12.1', '169.254.169.254', '0.0.0.0', '::1', 'fd12:3456::1', 'fe80::1', '::ffff:127.0.0.1']) {
+        const wPriv = await probeWhoer({
+            ip: privIp,
+            fetchFn: async () => ({ ok: false, status: 0, headers: '', ms: 5, body: '', error: 'offline' })
+        });
+        assert.ok(wPriv.score <= 40, `expected private/loopback deduction for ${privIp}, got ${wPriv.score}`);
+        assert.match(wPriv.summaryZh, /内网\/回环/);
+    }
+
+    // 11e. probePing0 explicit external target IP degrading to /geo must NOT misattribute self-exit IP/ASN
+    const ping0ExternalDegraded = await probePing0({
+        ip: '8.8.8.8',
+        sessionFn: async () => ({ ok: false, reason: 'disabled' }),
+        fetchFn: async (url) => url.includes('/ip/')
+            ? { ok: true, status: 200, headers: '', ms: 5, body: '<div id="captcha-element"></div>' }
+            : { ok: true, status: 200, headers: '', ms: 5, body: '156.240.236.16\nUS\nAS12345\nSelfHost\n' }
+    });
+    assert.equal(ping0ExternalDegraded.status, 'partial');
+    assert.equal(ping0ExternalDegraded.details.ip, '8.8.8.8', 'target IP must not be overwritten by self-exit /geo IP');
+    assert.equal(ping0ExternalDegraded.details.asn, null, 'target ASN must not inherit self-exit /geo ASN');
+    assert.equal(ping0ExternalDegraded.details.selfExitIp, '156.240.236.16');
+    assert.equal(ping0ExternalDegraded.details.geoIsSelf, true);
+
+    // 11f. checkIpReputation cache isolation across password & expectedTimezone + cross-IP stitching guard
+    clearIpReputationCache();
+    let calls = 0;
+    const mkFetch = (liveIp, fraud = 5) => async (url) => {
+        calls += 1;
+        if (url.includes('my.ippure.com')) {
+            return { ok: true, status: 200, headers: '', ms: 5, body: JSON.stringify({ ip: liveIp, fraudScore: fraud, isResidential: true, isBroadcast: false }) };
+        }
+        if (url.includes('scamalytics.com/ip/')) {
+            return { ok: true, status: 200, headers: '', ms: 5, body: '<pre>"ip":"203.0.113.77","score":"6","risk":"low","is_blacklisted_external":false</pre>' };
+        }
+        if (url.includes('ip.skk.moe/cdn-cgi/trace')) {
+            return { ok: true, status: 200, headers: '', ms: 5, body: `ip=${liveIp}\ncolo=NRT\nloc=JP\nwarp=off\n` };
+        }
+        if (url.includes('google.com/generate_204')) return { ok: true, status: 204, headers: '', ms: 5, body: '' };
+        if (url.includes('api-ipv4.ip.sb')) return { ok: true, status: 200, headers: '', ms: 5, body: liveIp };
+        return { ok: false, status: 404, headers: '', ms: 2, body: '', error: '404' };
+    };
+
+    const pxPw1 = { kind: 'socks5', host: '198.51.100.10', port: 1080, username: 'acct', password: 'session-jp-1' };
+    const pxPw2 = { kind: 'socks5', host: '198.51.100.10', port: 1080, username: 'acct', password: 'session-jp-2' };
+
+    const repTokyo = await checkIpReputation({
+        ip: '203.0.113.77',
+        proxy: pxPw1,
+        exitTimezone: 'Asia/Tokyo',
+        expectedTimezone: 'Asia/Tokyo',
+        fetchFn: mkFetch('203.0.113.77', 5),
+        resolve4Fn: async () => []
+    });
+    assert.equal(repTokyo.recommendation, 'adopt');
+    const callsAfterTokyo = calls;
+
+    // Same proxy & IP, different expectedTimezone -> MUST NOT hit Tokyo's cached 'adopt' report!
+    const repNyMismatch = await checkIpReputation({
+        ip: '203.0.113.77',
+        proxy: pxPw1,
+        exitTimezone: 'Asia/Tokyo',
+        expectedTimezone: 'America/New_York',
+        fetchFn: mkFetch('203.0.113.77', 5),
+        resolve4Fn: async () => []
+    });
+    assert.ok(calls > callsAfterTokyo, 'different expectedTimezone must not share cached adopt verdict');
+    assert.equal(repNyMismatch.flags.tzMismatch, true);
+    assert.equal(repNyMismatch.recommendation, 'caution');
+
+    // Different proxy password -> MUST NOT hit pxPw1 cache!
+    const callsBeforePw2 = calls;
+    await checkIpReputation({
+        ip: '203.0.113.77',
+        proxy: pxPw2,
+        exitTimezone: 'Asia/Tokyo',
+        expectedTimezone: 'Asia/Tokyo',
+        fetchFn: mkFetch('203.0.113.77', 20),
+        resolve4Fn: async () => []
+    });
+    assert.ok(calls > callsBeforePw2, 'different proxy.password must isolate reputation cache');
+
+    // Live exit IP rotated to 198.51.100.250 while checking 203.0.113.77 -> IPPure must NOT stitch mismatched IP score!
+    const drifted = await checkIpReputation({
+        ip: '203.0.113.77',
+        proxy: pxPw1,
+        force: true,
+        fetchFn: mkFetch('198.51.100.250', 1),
+        resolve4Fn: async () => []
+    });
+    assert.equal(drifted.providers.ippure.status, 'partial');
+    assert.equal(drifted.providers.ippure.score, null, 'mismatched live IPPure exit IP must not stitch score onto target IP');
+    assert.equal(drifted.providers.ippure.details.ipMismatch, true);
+    assert.equal(drifted.recommendation, 'caution');
 });

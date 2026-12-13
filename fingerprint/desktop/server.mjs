@@ -783,7 +783,7 @@ function resolveProfileCameraOptions(profile) {
 
 function sanitizeProxyForTelemetry(proxy) {
     if (!proxy || typeof proxy !== 'object' || Array.isArray(proxy)) return null;
-    const proxySensitiveKeyRe = /^(?:(?:proxy[_-]?)?pass(?:word|wd)?|pwd|(?:proxy[_-]?)?user(?:name)?|(?:client[_-]?|app[_-]?)?secret(?:s)?|(?:(?:x[_-]?)?(?:access|refresh|id|auth|session|bearer|csrf|xsrf|api|proxy|client|sync)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|auth|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id|private[_-]?key)$/i;
+    const proxySensitiveKeyRe = /^(?:(?:proxy[_-]?|admin[_-]?|user[_-]?|master[_-]?|db[_-]?|login[_-]?)?pass(?:word|wd)?|pwd|(?:proxy[_-]?)?user(?:name)?|(?:client[_-]?|app[_-]?|totp[_-]?|otp[_-]?|webhook[_-]?|signing[_-]?)?secret(?:s)?|otpauth[_-]?uri|(?:(?:x[_-]?)?(?:access|refresh|id|auth|oauth|session|bearer|csrf|xsrf|api|proxy|client|sync|reset|verify|device|bot|magic|security)[_-]?)?token(?:s)?|(?:x[_-]?)?api[_-]?key(?:s)?|(?:private|secret|recovery|encryption|session)[_-]?key(?:s)?|(?:set[_-]?)?cookie(?:s)?|(?:proxy[_-]?)?authorization|auth|credential(?:s)?|jwt|(?:x[_-]?)?(?:csrf|xsrf)|session[_-]?id)$/i;
     const redactUrlField = (raw) => {
         if (raw === null || raw === undefined) return null;
         if (raw === '') return '';
@@ -806,6 +806,8 @@ function sanitizeProxyForTelemetry(proxy) {
         }
         if (proxySensitiveKeyRe.test(k)) {
             val = val ? '[redacted]' : val;
+        } else if (typeof val === 'string' && val && !['id', 'kind', 'host', 'name', 'server', 'url', 'rotate_url', 'checker_url', 'last_ip', 'last_country', 'last_timezone'].includes(k)) {
+            val = sanitizeTelemetryText(val, 260);
         }
         Object.defineProperty(out, k, {
             value: val,
@@ -2404,7 +2406,12 @@ async function ensureProxyIpReputationBeforeLaunch(
         return proxy.last_reputation || null;
     }
     const exitIp = String(proxy.last_ip || '').trim();
+    const normExpectedTz = expectedTimezone ? (String(expectedTimezone).trim() || null) : null;
     const cached = proxy.last_reputation;
+    const rawCachedExpTz = cached && typeof cached === 'object'
+        ? (cached.expectedTimezone ?? cached.providers?.whoer?.details?.expectedTimezone ?? null)
+        : null;
+    const cachedExpectedTz = rawCachedExpTz ? (String(rawCachedExpTz).trim() || null) : null;
     const cachedCheckedAtMs = cached && typeof cached === 'object' && cached.checkedAt
         ? Date.parse(cached.checkedAt)
         : Number.NaN;
@@ -2415,6 +2422,7 @@ async function ensureProxyIpReputationBeforeLaunch(
         typeof cached === 'object' &&
         (cached.schemaVersion ?? 1) >= 2 &&
         (!exitIp || cached.ip === exitIp) &&
+        cachedExpectedTz === normExpectedTz &&
         Number.isFinite(cachedElapsedMs) &&
         cachedElapsedMs >= 0 &&
         cachedElapsedMs < cacheTtlMs
@@ -2423,12 +2431,12 @@ async function ensureProxyIpReputationBeforeLaunch(
     }
     const hardTimeoutMs = Math.max(2500, Math.min(9000, Math.round((Number(timeoutSec) || 5) * 1000) + 1500));
     try {
-        const report = await Promise.race([
+        let report = await Promise.race([
             reputationFn({
                 ip: exitIp || null,
                 proxy,
                 exitTimezone: proxy.last_timezone || null,
-                expectedTimezone: expectedTimezone || null,
+                expectedTimezone: normExpectedTz,
                 dohEnabled,
                 force,
                 cacheTtlMs,
@@ -2437,6 +2445,9 @@ async function ensureProxyIpReputationBeforeLaunch(
             new Promise((resolve) => setTimeout(() => resolve(null), hardTimeoutMs))
         ]);
         if (report && typeof report === 'object') {
+            if (normExpectedTz && report.expectedTimezone === undefined) {
+                report = { ...report, expectedTimezone: normExpectedTz };
+            }
             proxy.last_reputation = report;
             if (stateToPersist) saveState(stateToPersist);
             return report;
@@ -3032,7 +3043,8 @@ async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
 
     const cacheKey = `${proxy.host}:${proxy.port}:${proxy.username || ''}`;
     const cached = socks5UdpStunCache.get(cacheKey);
-    if (cached && Date.now() - cached.ts < SOCKS5_UDP_STUN_CACHE_TTL_MS) {
+    const stunElapsedMs = cached ? Date.now() - cached.ts : Number.NaN;
+    if (cached && stunElapsedMs >= 0 && stunElapsedMs < SOCKS5_UDP_STUN_CACHE_TTL_MS) {
         return cached.udpExitIpv4 ?? null;
     }
 
@@ -4800,14 +4812,59 @@ export function classifyQrOutcome(outcome = {}) {
  * pure so it can be unit-tested without a browser.
  */
 export function parseDeviceSmsChallenge({ text = '', links = [] } = {}) {
+    const safeDecodeSmsPart = (val, { plusAsSpace = false } = {}) => {
+        const rawPart = plusAsSpace ? String(val || '').replace(/\+/g, ' ') : String(val || '');
+        if (!rawPart) return '';
+        try {
+            return decodeURIComponent(rawPart);
+        } catch {
+            return rawPart.replace(/%[0-9A-Fa-f]{2}/g, (tok) => {
+                try {
+                    return decodeURIComponent(tok);
+                } catch {
+                    return tok;
+                }
+            });
+        }
+    };
+
     const rawText = String(text || '');
     for (const href of Array.isArray(links) ? links : []) {
-        const raw = String(href || '');
-        const m = /^sms(to)?:([^?]+)(?:\?(?:body=)?(.+))?$/i.exec(raw);
-        if (m) {
-            const number = decodeURIComponent(m[2] || '').trim();
-            const message = decodeURIComponent((m[3] || '').replace(/\+/g, ' ')).trim();
-            if (number) return { number, message, source: 'sms-link' };
+        const raw = String(href || '').trim();
+        const schemeMatch = /^sms(?:to)?:(.*)$/is.exec(raw);
+        if (!schemeMatch) continue;
+        let rest = (schemeMatch[1] || '').replace(/^\/\/+/, '');
+        const sepIdx = rest.search(/[?&;]/);
+        const rawAddrPart = (sepIdx === -1 ? rest : rest.slice(0, sepIdx)).replace(/\/+$/, '');
+        const rawParamPart = sepIdx === -1 ? '' : rest.slice(sepIdx).replace(/^[?&;]+/, '');
+        let number = safeDecodeSmsPart(rawAddrPart).trim();
+        let message = '';
+
+        if (rawParamPart) {
+            const segments = rawParamPart.split(/[&;]+/).filter(Boolean);
+            const hasKeyValue = segments.some((seg) => /^[a-zA-Z][a-zA-Z0-9_.-]*=/.test(seg));
+            if (hasKeyValue) {
+                for (const seg of segments) {
+                    const eqIdx = seg.indexOf('=');
+                    if (eqIdx <= 0) continue;
+                    const k = seg.slice(0, eqIdx).trim().toLowerCase();
+                    const v = seg.slice(eqIdx + 1);
+                    if ((k === 'body' || k === 'text' || k === 'message') && !message) {
+                        message = safeDecodeSmsPart(v, { plusAsSpace: true }).trim();
+                    } else if (
+                        (!number || number.toLowerCase() === 'open')
+                        && (k === 'addresses' || k === 'address' || k === 'phone' || k === 'to' || k === 'recipient')
+                    ) {
+                        number = safeDecodeSmsPart(v).trim();
+                    }
+                }
+            } else {
+                message = safeDecodeSmsPart(rawParamPart, { plusAsSpace: true }).trim();
+            }
+        }
+
+        if (number && number.toLowerCase() !== 'open') {
+            return { number, message, source: 'sms-link' };
         }
     }
     const numMatch = rawText.match(/(\+?\d[\d\s().-]{6,20}\d)/);
@@ -8978,20 +9035,26 @@ async function launchLocalBrowserWindow(profile, preset, proxy, profilesDir, net
 
 function stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex) {
     if (typeof rawPrefs !== 'string' || rawPrefs.length === 0) return '';
-    const src = rawPrefs;
+    const hasBom = rawPrefs.charCodeAt(0) === 0xfeff;
+    const src = hasBom ? rawPrefs.slice(1) : rawPrefs;
     const len = src.length;
+    if (len === 0) return '';
     const isIdentChar = (c) =>
         (c >= 48 && c <= 57) ||
         (c >= 65 && c <= 90) ||
         (c >= 97 && c <= 122) ||
         c === 95 ||
         c === 36;
+    const isHexCode = (c) =>
+        (c >= 48 && c <= 57) ||
+        (c >= 65 && c <= 70) ||
+        (c >= 97 && c <= 102);
 
     const skipWsAndComments = (startPos) => {
         let pos = startPos;
         while (pos < len) {
             const c = src.charCodeAt(pos);
-            if (c === 32 || c === 9 || c === 13 || c === 10) {
+            if (c === 32 || c === 9 || c === 13 || c === 10 || c === 0xfeff) {
                 pos += 1;
                 continue;
             }
@@ -9023,11 +9086,63 @@ function stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex) {
                     return { closed: false, end: len, value: outStr };
                 }
                 const esc = src.charAt(p + 1);
-                if (esc === 'n') outStr += '\n';
-                else if (esc === 'r') outStr += '\r';
-                else if (esc === 't') outStr += '\t';
-                else outStr += esc;
-                p += 2;
+                if (esc === 'n') {
+                    outStr += '\n';
+                    p += 2;
+                } else if (esc === 'r') {
+                    outStr += '\r';
+                    p += 2;
+                } else if (esc === 't') {
+                    outStr += '\t';
+                    p += 2;
+                } else if (
+                    esc === 'x'
+                    && p + 3 < len
+                    && isHexCode(src.charCodeAt(p + 2))
+                    && isHexCode(src.charCodeAt(p + 3))
+                ) {
+                    outStr += String.fromCharCode(Number.parseInt(src.slice(p + 2, p + 4), 16));
+                    p += 4;
+                } else if (esc === 'u') {
+                    if (src.charCodeAt(p + 2) === 123) {
+                        const closeBrace = src.indexOf('}', p + 3);
+                        const hexSlice = closeBrace !== -1 && closeBrace <= p + 9
+                            ? src.slice(p + 3, closeBrace)
+                            : '';
+                        if (/^[0-9A-Fa-f]{1,6}$/.test(hexSlice)) {
+                            const cp = Number.parseInt(hexSlice, 16);
+                            if (cp <= 0x10ffff) {
+                                outStr += String.fromCodePoint(cp);
+                                p = closeBrace + 1;
+                            } else {
+                                outStr += 'u';
+                                p += 2;
+                            }
+                        } else {
+                            outStr += 'u';
+                            p += 2;
+                        }
+                    } else if (
+                        p + 5 < len
+                        && isHexCode(src.charCodeAt(p + 2))
+                        && isHexCode(src.charCodeAt(p + 3))
+                        && isHexCode(src.charCodeAt(p + 4))
+                        && isHexCode(src.charCodeAt(p + 5))
+                    ) {
+                        outStr += String.fromCharCode(Number.parseInt(src.slice(p + 2, p + 6), 16));
+                        p += 6;
+                    } else {
+                        outStr += 'u';
+                        p += 2;
+                    }
+                } else if (esc === '\r' && src.charCodeAt(p + 2) === 10) {
+                    p += 3;
+                } else if (esc === '\n' || esc === '\r') {
+                    p += 2;
+                } else {
+                    outStr += esc;
+                    p += 2;
+                }
                 chunkStart = p;
                 continue;
             }
@@ -9039,6 +9154,142 @@ function stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex) {
         }
         if (p > chunkStart) outStr += src.slice(chunkStart, p);
         return { closed: false, end: len, value: outStr };
+    };
+
+    const REGEX_PRECEDING_KEYWORDS = new Set([
+        'return', 'typeof', 'void', 'delete', 'in', 'instanceof', 'case', 'throw', 'new', 'yield', 'await', 'else'
+    ]);
+
+    const isRegexContextAt = (slashPos) => {
+        let k = slashPos - 1;
+        while (k >= 0) {
+            const c = src.charCodeAt(k);
+            if (c === 32 || c === 9 || c === 13 || c === 10 || c === 0xfeff) {
+                k -= 1;
+                continue;
+            }
+            break;
+        }
+        if (k < 0) return true;
+        const prev = src.charCodeAt(k);
+        // After closing ')', ']', numeric/identifier (unless keyword), quotes, or '`' -> division operator
+        if (prev === 41 || prev === 93 || prev === 34 || prev === 39 || prev === 96) {
+            return false;
+        }
+        if (isIdentChar(prev)) {
+            let idStart = k;
+            while (idStart > 0 && isIdentChar(src.charCodeAt(idStart - 1))) {
+                idStart -= 1;
+            }
+            const word = src.slice(idStart, k + 1);
+            return REGEX_PRECEDING_KEYWORDS.has(word);
+        }
+        // After punctuation like '(', ',', '=', ':', ';', '[', '{', '!', '&', '|', '?', '+', '-', '*', '%', '^', '~', '<', '>'
+        return true;
+    };
+
+    const trySkipRegexLiteral = (slashPos) => {
+        if (!isRegexContextAt(slashPos)) return -1;
+        let p = slashPos + 1;
+        if (p >= len) return -1;
+        const first = src.charCodeAt(p);
+        if (first === 47 || first === 42 || first === 10 || first === 13) return -1;
+        let inCharClass = false;
+        while (p < len) {
+            const c = src.charCodeAt(p);
+            if (c === 10 || c === 13) return -1;
+            if (c === 92) {
+                if (p + 1 >= len || src.charCodeAt(p + 1) === 10 || src.charCodeAt(p + 1) === 13) {
+                    return -1;
+                }
+                p += 2;
+                continue;
+            }
+            if (!inCharClass && c === 91) {
+                inCharClass = true;
+                p += 1;
+                continue;
+            }
+            if (inCharClass && c === 93) {
+                inCharClass = false;
+                p += 1;
+                continue;
+            }
+            if (!inCharClass && c === 47) {
+                p += 1;
+                while (p < len) {
+                    const fc = src.charCodeAt(p);
+                    if ((fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122)) {
+                        p += 1;
+                    } else {
+                        break;
+                    }
+                }
+                return p;
+            }
+            p += 1;
+        }
+        return -1;
+    };
+
+    const skipTemplateLiteral = (backtickPos) => {
+        let p = backtickPos + 1;
+        while (p < len) {
+            const c = src.charCodeAt(p);
+            if (c === 92) {
+                p += 2;
+                continue;
+            }
+            if (c === 96) {
+                return p + 1;
+            }
+            if (c === 36 && src.charCodeAt(p + 1) === 123) {
+                p += 2;
+                let braceDepth = 1;
+                while (p < len && braceDepth > 0) {
+                    const ec = src.charCodeAt(p);
+                    if (ec === 34 || ec === 39) {
+                        p = readQuotedString(p).end;
+                        continue;
+                    }
+                    if (ec === 96) {
+                        p = skipTemplateLiteral(p);
+                        continue;
+                    }
+                    if (ec === 47 && src.charCodeAt(p + 1) === 47) {
+                        p += 2;
+                        while (p < len && src.charCodeAt(p) !== 10) p += 1;
+                        continue;
+                    }
+                    if (ec === 47 && src.charCodeAt(p + 1) === 42) {
+                        const ci = src.indexOf('*/', p + 2);
+                        p = ci === -1 ? len : ci + 2;
+                        continue;
+                    }
+                    if (ec === 47) {
+                        const rxEnd = trySkipRegexLiteral(p);
+                        if (rxEnd !== -1) {
+                            p = rxEnd;
+                            continue;
+                        }
+                    }
+                    if (ec === 123) {
+                        braceDepth += 1;
+                        p += 1;
+                        continue;
+                    }
+                    if (ec === 125) {
+                        braceDepth -= 1;
+                        p += 1;
+                        continue;
+                    }
+                    p += 1;
+                }
+                continue;
+            }
+            p += 1;
+        }
+        return len;
     };
 
     const out = [];
@@ -9065,10 +9316,21 @@ function stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex) {
             continue;
         }
 
-        // String literals outside pref statements
+        // String / template / regex literals outside pref statements
         if (ch === 34 || ch === 39) {
             i = readQuotedString(i).end;
             continue;
+        }
+        if (ch === 96) {
+            i = skipTemplateLiteral(i);
+            continue;
+        }
+        if (ch === 47) {
+            const rxEnd = trySkipRegexLiteral(i);
+            if (rxEnd !== -1) {
+                i = rxEnd;
+                continue;
+            }
         }
 
         // Candidate pref call identifier
@@ -9101,6 +9363,10 @@ function stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex) {
                                 p = readQuotedString(p).end;
                                 continue;
                             }
+                            if (pc === 96) {
+                                p = skipTemplateLiteral(p);
+                                continue;
+                            }
                             if (pc === 47 && src.charCodeAt(p + 1) === 47) {
                                 p += 2;
                                 while (p < len && src.charCodeAt(p) !== 10) p += 1;
@@ -9110,6 +9376,13 @@ function stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex) {
                                 const ci = src.indexOf('*/', p + 2);
                                 p = ci === -1 ? len : ci + 2;
                                 continue;
+                            }
+                            if (pc === 47) {
+                                const rxEnd = trySkipRegexLiteral(p);
+                                if (rxEnd !== -1) {
+                                    p = rxEnd;
+                                    continue;
+                                }
                             }
                             if (pc === 40) {
                                 depth += 1;
@@ -16195,7 +16468,13 @@ async function reverifyAdminGateSessionOnline(state, { force = false } = {}) {
     const session = getValidAdminGateSession(state);
     if (!session) return { checked: false, valid: false };
     const now = Date.now();
-    if (!force && now - adminGateRuntime.lastReverifiedAt < ADMIN_GATE_REVERIFY_INTERVAL_MS) {
+    const sinceLastReverifyMs = now - adminGateRuntime.lastReverifiedAt;
+    if (
+        !force &&
+        adminGateRuntime.lastReverifiedAt > 0 &&
+        sinceLastReverifyMs >= 0 &&
+        sinceLastReverifyMs < ADMIN_GATE_REVERIFY_INTERVAL_MS
+    ) {
         return { checked: false, valid: true };
     }
     if (adminGateRuntime.reverifyInFlight) {
@@ -16224,11 +16503,18 @@ async function reverifyAdminGateSessionOnline(state, { force = false } = {}) {
                 // Sliding renewal: refresh 7-day HMAC-bound local session whenever gateway confirms active admin session
                 const renewedAt = Date.now();
                 const nextExpiresAt = renewedAt + ADMIN_GATE_SESSION_TTL_MS;
-                const headerCookie = extractCloudSessionCookieFromHeaders(meRes.headers);
-                const fallbackSetCookie = !headerCookie && meRes.setCookie
-                    ? String(meRes.setCookie).split(';')[0].trim()
-                    : '';
-                const renewedCookie = headerCookie || fallbackSetCookie || session.cookie;
+                let headerCookie = extractCloudSessionCookieFromHeaders(meRes.headers);
+                if (headerCookie === undefined && meRes.setCookie) {
+                    headerCookie = extractCloudSessionCookieFromHeaders({ 'set-cookie': meRes.setCookie });
+                    if (headerCookie === undefined && typeof meRes.setCookie === 'string') {
+                        headerCookie = String(meRes.setCookie).split(';')[0].trim();
+                    }
+                }
+                if (headerCookie === '') {
+                    clearAdminGateSession(state, { persist: true });
+                    return { checked: true, valid: false, revoked: true };
+                }
+                const renewedCookie = headerCookie || session.cookie;
                 const nextSession = {
                     username: String(meRes.json?.user?.username || session.username).trim(),
                     role: String(meRes.json?.user?.role || session.role).trim().toLowerCase(),
@@ -18359,13 +18645,17 @@ if res.returncode != 0:
                 password: nextPassword,
                 last_country: clearStaleGeo
                     ? null
-                    : (incoming.last_country !== undefined ? incoming.last_country : (existing?.last_country ?? null)),
+                    : (ipChanged
+                        ? (incoming.last_country !== undefined ? incoming.last_country : null)
+                        : (incoming.last_country !== undefined ? incoming.last_country : (existing?.last_country ?? null))),
                 last_ip: clearStaleGeo
                     ? null
                     : (incoming.last_ip !== undefined ? incoming.last_ip : (existing?.last_ip ?? null)),
                 last_timezone: clearStaleGeo
                     ? null
-                    : (incoming.last_timezone !== undefined ? incoming.last_timezone : (existing?.last_timezone ?? null)),
+                    : (ipChanged
+                        ? (incoming.last_timezone !== undefined ? incoming.last_timezone : null)
+                        : (incoming.last_timezone !== undefined ? incoming.last_timezone : (existing?.last_timezone ?? null))),
                 last_lat: clearStaleGeo
                     ? null
                     : (ipChanged
@@ -23304,6 +23594,8 @@ export const __serverTestHooks = {
     resolveStudioCanvasNoise,
     buildCoherentStudioMediaDevices,
     clampXulStoreWindowBounds,
+    stripStaleFirefoxPrefsSource,
+    adminGateRuntime,
     getStudioUsablePresets,
     getStudioRandomPresetPool,
     findPreset,

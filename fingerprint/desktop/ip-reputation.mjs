@@ -33,16 +33,95 @@ function formatHostPort(host, port) {
     return `${bracketed}:${port}`;
 }
 
+function parseStrictIpv4Octets(ipStr) {
+    const s = String(ipStr || '').trim();
+    if (!net.isIPv4(s)) return null;
+    const parts = s.split('.').map((n) => Number.parseInt(n, 10));
+    return parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) ? parts : null;
+}
+
+function isPrivateOrLoopbackIpv4Octets(octets) {
+    if (!octets || octets.length !== 4) return false;
+    const [a, b] = octets;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // RFC 6598 CGNAT
+    if (a === 169 && b === 254) return true;           // RFC 3927 link-local
+    if (a === 172 && b >= 16 && b <= 31) return true;  // RFC 1918
+    if (a === 192 && b === 168) return true;           // RFC 1918
+    if (a >= 224) return true;                         // Multicast / reserved / broadcast
+    return false;
+}
+
+function expandIpv6Words(ipStr) {
+    const cleaned = String(ipStr || '').trim().replace(/^\[|\]$/g, '').split('%')[0];
+    if (!net.isIPv6(cleaned)) return null;
+    let normalized = cleaned.toLowerCase();
+    const lastColon = normalized.lastIndexOf(':');
+    if (lastColon !== -1 && normalized.slice(lastColon + 1).includes('.')) {
+        const v4 = parseStrictIpv4Octets(normalized.slice(lastColon + 1));
+        if (!v4) return null;
+        const hi = ((v4[0] << 8) | v4[1]).toString(16);
+        const lo = ((v4[2] << 8) | v4[3]).toString(16);
+        normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+    }
+    const halves = normalized.split('::');
+    if (halves.length > 2) return null;
+    const left = halves[0] ? halves[0].split(':') : [];
+    const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+    const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+    if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+    const words = [...left, ...Array(missing).fill('0'), ...right].map((w) => Number.parseInt(w, 16));
+    return words.length === 8 && words.every((n) => Number.isInteger(n) && n >= 0 && n <= 0xffff) ? words : null;
+}
+
+function normalizeIpForCompare(ip) {
+    const trimmed = String(ip || '').trim().replace(/^\[|\]$/g, '');
+    const v4 = parseStrictIpv4Octets(trimmed);
+    if (v4) return v4.join('.');
+    const v6 = expandIpv6Words(trimmed);
+    if (v6) return v6.map((w) => w.toString(16).padStart(4, '0')).join(':');
+    return trimmed.toLowerCase();
+}
+
+function isPrivateOrLoopbackExitIp(ip) {
+    const trimmed = String(ip || '').trim().replace(/^\[|\]$/g, '');
+    if (!trimmed) return false;
+    const v4 = parseStrictIpv4Octets(trimmed);
+    if (v4) return isPrivateOrLoopbackIpv4Octets(v4);
+    const w = expandIpv6Words(trimmed);
+    if (!w) return false;
+    const allZeroPrefix = w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0;
+    if (allZeroPrefix && w[5] === 0 && w[6] === 0 && (w[7] === 0 || w[7] === 1)) return true;
+    if ((w[0] & 0xfe00) === 0xfc00) return true;
+    if ((w[0] & 0xffc0) === 0xfe80) return true;
+    if ((w[0] & 0xff00) === 0xff00) return true;
+    if (w[0] === 0x0100 && w[1] === 0 && w[2] === 0 && w[3] === 0) return true;
+    if (allZeroPrefix && (w[5] === 0xffff || w[5] === 0)) {
+        return isPrivateOrLoopbackIpv4Octets([w[6] >> 8, w[6] & 0xff, w[7] >> 8, w[7] & 0xff]);
+    }
+    if (w[0] === 0 && w[1] === 0 && w[2] === 0 && w[3] === 0 && w[4] === 0xffff && w[5] === 0) {
+        return isPrivateOrLoopbackIpv4Octets([w[6] >> 8, w[6] & 0xff, w[7] >> 8, w[7] & 0xff]);
+    }
+    if (w[0] === 0x0064 && w[1] === 0xff9b && ((w[2] === 0 && w[3] === 0 && w[4] === 0 && w[5] === 0) || w[2] === 0x0001)) {
+        return isPrivateOrLoopbackIpv4Octets([w[6] >> 8, w[6] & 0xff, w[7] >> 8, w[7] & 0xff]);
+    }
+    if (w[0] === 0x2002) {
+        return isPrivateOrLoopbackIpv4Octets([w[1] >> 8, w[1] & 0xff, w[2] >> 8, w[2] & 0xff]);
+    }
+    return false;
+}
+
 export function isChallengeHtml(body, statusCode = 200, headersRaw = '') {
     const text = String(body || '');
     const headers = String(headersRaw || '').toLowerCase();
     if (headers.includes('cf-mitigated: challenge')) return true;
     if (statusCode === 403 || statusCode === 503) {
-        if (/just a moment|cf-turnstile|challenges\.cloudflare\.com|captcha\s*\|\s*sukka|aliyuncaptchaconfig/i.test(text)) {
+        if (/just a moment|cf-turnstile|captcha-element|challenges\.cloudflare\.com|captcha\s*\|\s*sukka|aliyuncaptchaconfig/i.test(text)) {
             return true;
         }
     }
-    if (/cf-turnstile|challenges\.cloudflare\.com\/turnstile|window\.AliyunCaptchaConfig|<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(text)) {
+    const hasRealPing0ActiveBar = /class=["'][^"']*\briskcurrent\b[^"']*["'][^>]*>[\s\S]{0,200}?<span[^>]*class=["'][^"']*\bvalue\b[^"']*["'][^>]*>\s*\d{1,3}\s*%/i.test(text);
+    if (!hasRealPing0ActiveBar && /cf-turnstile|captcha-element|challenges\.cloudflare\.com\/turnstile|aliyuncaptchaconfig|<title>\s*Just a moment\.\.\.\s*<\/title>/i.test(text)) {
         return true;
     }
     return false;
@@ -291,16 +370,25 @@ export function parsePing0DetailHtml(body) {
     if (isChallengeHtml(html, 200)) {
         return { challenge: true };
     }
+    // Strip non-content blocks (<head>/<title>/<style>/<script>/HTML comments, including unclosed blocks on truncation)
+    const cleanedHtml = html
+        .replace(/<!--[\s\S]*?(?:-->|$)/g, '')
+        .replace(/<(?:script|style|title|head)\b[^>]*>[\s\S]*?(?:<\/(?:script|style|title|head)>|$)/gi, '');
+    // Strip explanatory tooltip/inline-CSS attributes (including unclosed attributes at truncation boundary)
+    const stripped = cleanedHtml
+        .replace(/\b(?:title|style|alt|placeholder)=(?:"[^"]*"|'[^']*')/gi, '')
+        .replace(/\b(?:title|style|alt|placeholder)=(?:"[^"]*$|'[^']*$)/gi, '');
+    const hasRiskBarContainer = /class=["'][^"']*\b(?:riskbar|riskitem)\b/i.test(cleanedHtml);
+
     // 1. Prefer Ping0's exact active risk bar DOM: <div class="riskitem riskcurrent"...><span class="value">8%</span><span class="lab"> 极度纯净</span></div>
     let riskPercent = null;
     let riskLabel = null;
-    const riskCurMatch = html.match(/class=["'][^"']*\briskcurrent\b[^"']*["'][^>]*>[\s\S]{0,200}?<span[^>]*class=["'][^"']*\bvalue\b[^"']*["'][^>]*>\s*(\d{1,3})\s*%(?:[\s\S]{0,120}?<span[^>]*class=["'][^"']*\blab\b[^"']*["'][^>]*>([^<]+)<\/span>)?/i);
+    const riskCurMatch = cleanedHtml.match(/class=["'][^"']*\briskcurrent\b[^"']*["'][^>]*>[\s\S]{0,200}?<span[^>]*class=["'][^"']*\bvalue\b[^"']*["'][^>]*>\s*(\d{1,3})\s*%(?:[\s\S]{0,120}?<span[^>]*class=["'][^"']*\blab\b[^"']*["'][^>]*>([^<]+)<\/span>)?/i);
     if (riskCurMatch) {
         riskPercent = clampScore(riskCurMatch[1], null);
         if (riskCurMatch[2]) riskLabel = riskCurMatch[2].trim();
-    } else {
-        // Fallback for compact/test snippets (strip title="..." tooltips first so explanatory text never triggers false hits)
-        const stripped = html.replace(/\btitle=(?:"[^"]*"|'[^']*')/gi, '');
+    } else if (!hasRiskBarContainer) {
+        // Fallback ONLY for compact/test snippets that do not contain a partial/truncated .riskbar legend
         const pctMatch =
             stripped.match(/(?:风控值|风险值|risk)[\s\S]{0,180}?(\d{1,3})\s*%/i) ||
             stripped.match(/class=["'][^"']*\bvalue\b[^"']*["'][^>]*>\s*(\d{1,3})\s*%/i);
@@ -310,7 +398,7 @@ export function parsePing0DetailHtml(body) {
     }
 
     // 2. Parse actual badge spans (avoiding title="..." FAQ tooltips which mention all keywords)
-    const strippedForBadges = html.replace(/\btitle=(?:"[^"]*"|'[^']*')/gi, '');
+    const strippedForBadges = stripped;
     let ipType = null;
     const typeSpanMatch = strippedForBadges.match(/<span[^>]*class=["'][^"']*\blabel\b[^"']*["'][^>]*>\s*(家庭宽带\s*IP|家宽|住宅\s*IP|IDC\s*机房\s*IP|IDC\s*机房|机房\s*IP|商业宽带\s*IP|移动[^<]{0,12}IP)\s*<\/span>/i);
     if (typeSpanMatch) {
@@ -319,7 +407,7 @@ export function parsePing0DetailHtml(body) {
         else if (/IDC|机房/i.test(t)) ipType = 'datacenter';
         else if (/商业/i.test(t)) ipType = 'business';
         else if (/移动/i.test(t)) ipType = 'mobile';
-    } else if (!/class=["'][^"']*\briskbar\b/i.test(strippedForBadges)) {
+    } else if (!hasRiskBarContainer) {
         if (/家庭宽带|家宽|住宅\s*IP|Residential/i.test(strippedForBadges)) ipType = 'residential';
         else if (/IDC|机房|数据中心|Hosting|Datacenter/i.test(strippedForBadges)) ipType = 'datacenter';
         else if (/商业宽带|商业\s*IP|Business/i.test(strippedForBadges)) ipType = 'business';
@@ -330,12 +418,12 @@ export function parsePing0DetailHtml(body) {
     const nativeSpanMatch = strippedForBadges.match(/<span[^>]*class=["'][^"']*\blabel\b[^"']*["'][^>]*>\s*(原生\s*IP|广播\s*IP|Native\s*IP|Broadcast\s*IP)\s*<\/span>/i);
     if (nativeSpanMatch) {
         isNative = /原生|Native/i.test(nativeSpanMatch[1]);
-    } else if (!/class=["'][^"']*\briskbar\b/i.test(strippedForBadges)) {
+    } else if (!hasRiskBarContainer) {
         if (/原生\s*IP|Native\s*IP/i.test(strippedForBadges)) isNative = true;
         else if (/广播\s*IP|Broadcast\s*IP/i.test(strippedForBadges)) isNative = false;
     }
 
-    const asnMatch = html.match(/https?:\/\/ping0\.cc\/as\/(AS\d+)/i);
+    const asnMatch = cleanedHtml.match(/https?:\/\/ping0\.cc\/as\/(AS\d+)/i);
     const asn = asnMatch ? asnMatch[1].toUpperCase() : null;
 
     const hasAnyMetric = riskPercent !== null || ipType !== null || isNative !== null;
@@ -380,10 +468,11 @@ export async function acquirePing0Session({ ip = null, proxy = null, sessionFn =
     }
 }
 
-function mapPing0GateReason(session) {
+function mapPing0GateReason(session, { retryGated = false } = {}) {
     const reason = String(session?.reason || '').toLowerCase();
     if (reason === 'timeout') return 'timeout';
     if (reason === 'disabled' || reason === 'cooldown' || reason === 'no_cookie') return 'token_required';
+    if (session?.ok && session?.token) return retryGated ? 'token_rejected' : 'token_required';
     if (session?.ok && !session?.token) return 'token_required';
     return 'solver_failed';
 }
@@ -418,18 +507,9 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
         }
         // Guide page: obtain the visitor session the site itself issues, then retry with the same UA + cookie.
         if (!detail?.parsed) {
+            let retryGated = false;
             session = await acquirePing0Session({ ip: resolvedIp, proxy, sessionFn });
-            if (session.ok && !session.token && session.html) {
-                // The collector already received the rendered detail page.
-                const fromHtml = isChallengeHtml(session.html, 200, '')
-                    ? { challenge: true }
-                    : parsePing0DetailHtml(session.html);
-                if (fromHtml?.parsed) {
-                    detail = fromHtml;
-                } else if (!detail) {
-                    detail = fromHtml;
-                }
-            } else if (session.ok && session.token) {
+            if (session.ok && session.token) {
                 const retryRes = await fetchFn(detailUrl, {
                     proxy,
                     timeoutSec: Math.min(6, timeoutSec),
@@ -440,6 +520,7 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
                     const retryDetail = isChallengeHtml(retryRes.body, retryRes.status, retryRes.headers)
                         ? { challenge: true }
                         : parsePing0DetailHtml(retryRes.body);
+                    if (retryDetail?.challenge) retryGated = true;
                     if (retryDetail?.parsed) {
                         detailRes = retryRes;
                         detail = retryDetail;
@@ -448,7 +529,19 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
                     }
                 }
             }
-            if (!detail?.parsed) gateState = mapPing0GateReason(session);
+            // Fallback to rendered target-IP DOM collected during this session solve when tokenless
+            // OR when curl cookie replay encountered a challenge / transient network failure.
+            if (!detail?.parsed && session.ok && typeof session.html === 'string' && session.html.trim().length > 0) {
+                const fromHtml = isChallengeHtml(session.html, 200, '')
+                    ? { challenge: true }
+                    : parsePing0DetailHtml(session.html);
+                if (fromHtml?.parsed) {
+                    detail = fromHtml;
+                } else if (!detail) {
+                    detail = fromHtml;
+                }
+            }
+            if (!detail?.parsed) gateState = mapPing0GateReason(session, { retryGated });
         }
         // Fallback to direct query for this public IP when proxy route to ping0.cc times out, fails, or hits the guide page
         if ((!detailRes.ok || !detail?.parsed) && proxy) {
@@ -470,8 +563,14 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
         if (!detail?.parsed && !geo) {
             geoRes = await fetchFn('https://ping0.cc/geo', { proxy, timeoutSec: Math.min(5, timeoutSec) });
             geo = geoRes.ok ? parsePing0Geo(geoRes.body) : null;
+            geoIsSelf = true;
         }
     }
+
+    const geoMatchesTarget = Boolean(
+        geo && (!resolvedIp || normalizeIpForCompare(geo.ip) === normalizeIpForCompare(resolvedIp))
+    );
+    const matchedGeo = geoMatchesTarget ? geo : null;
 
     const totalMs = Date.now() - started;
     if (detail && detail.parsed) {
@@ -494,8 +593,8 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
             summaryEn: `${riskEn} · ${typeEn}${nativeEn}`,
             ms: totalMs || null,
             details: {
-                ...(geo || {}),
-                asn: detail.asn || geo?.asn || null,
+                ...(matchedGeo || (resolvedIp ? { ip: resolvedIp } : {})),
+                asn: detail.asn || matchedGeo?.asn || null,
                 ipType: detail.ipType,
                 isNative: detail.isNative,
                 riskPercent: riskScore,
@@ -507,8 +606,31 @@ export async function probePing0({ ip = null, proxy = null, fetchFn = curlFetchT
     }
 
     if (geo) {
-        const asnPart = [geo.asn, geo.org].filter(Boolean).join(' ');
         const gated = Boolean(detail?.challenge) || gateState !== 'none';
+        if (!geoMatchesTarget && resolvedIp) {
+            return {
+                id: 'ping0',
+                name: 'Ping0',
+                url: `https://ping0.cc/ip/${encodeURIComponent(resolvedIp)}`,
+                status: gated ? 'partial' : 'error',
+                score: null,
+                riskScore: null,
+                summaryZh: `${resolvedIp}${gated ? '（详情页需浏览器会话，已降级 /geo；当前出口与目标 IP 不同未复用出口 ASN）' : '（详情页未解析，/geo 仅返回当前出口）'}`,
+                summaryEn: `${resolvedIp}${gated ? ' (visitor session required; degraded to /geo; self-exit differs from target IP)' : ' (detail unparsed; /geo reflects self-exit only)'}`,
+                ms: totalMs || null,
+                details: {
+                    ip: resolvedIp,
+                    location: null,
+                    asn: null,
+                    org: null,
+                    selfExitIp: geo.ip,
+                    gate: gated ? (gateState !== 'none' ? gateState : 'token_required') : 'none',
+                    geoIsSelf: true,
+                    challenge: gated
+                }
+            };
+        }
+        const asnPart = [geo.asn, geo.org].filter(Boolean).join(' ');
         return {
             id: 'ping0',
             name: 'Ping0',
@@ -891,19 +1013,24 @@ export async function probeWhoer({
         if (net.isIP(trimmed)) {
             upstreamStatus = 'ok';
             upstreamIp = trimmed;
-            if (ip && upstreamIp !== ip) {
-                score -= 25;
-                issuesZh.push(`Whoer 出口与主出口不一致 (${upstreamIp})`);
-                issuesEn.push(`Whoer exit differs (${upstreamIp})`);
-            }
         } else if (trimmed.startsWith('{')) {
             try {
                 const j = JSON.parse(trimmed);
-                upstreamStatus = 'ok';
-                upstreamIp = j.ip || j.query || null;
+                const candidateIp = String(j?.ip || j?.query || j?.client_ip || '').trim();
+                if (candidateIp && net.isIP(candidateIp)) {
+                    upstreamStatus = 'ok';
+                    upstreamIp = candidateIp;
+                } else {
+                    upstreamStatus = 'partial';
+                }
             } catch {
                 upstreamStatus = 'partial';
             }
+        }
+        if (upstreamIp && ip && normalizeIpForCompare(upstreamIp) !== normalizeIpForCompare(ip)) {
+            score -= 25;
+            issuesZh.push(`Whoer 出口与主出口不一致 (${upstreamIp})`);
+            issuesEn.push(`Whoer exit differs (${upstreamIp})`);
         }
     } else if (isChallengeHtml(whoerRes.body, whoerRes.status, whoerRes.headers)) {
         upstreamStatus = 'challenge';
@@ -929,8 +1056,8 @@ export async function probeWhoer({
         issuesEn.push('Remote DNS protection unconfirmed');
     }
 
-    // 4. Local/private exit IP check
-    if (ip && (/^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(ip))) {
+    // 4. Local/private/loopback/reserved exit IP check (IPv4 & IPv6)
+    if (isPrivateOrLoopbackExitIp(ip) || (upstreamIp && isPrivateOrLoopbackExitIp(upstreamIp))) {
         score -= 60;
         issuesZh.push('检测到内网/回环出口 IP');
         issuesEn.push('Private/loopback exit IP');
@@ -1003,7 +1130,16 @@ export async function probeSkkConnectivity({ ip = null, proxy = null, fetchFn = 
     const altCandidate = altRes.ok ? String(altRes.body || '').trim().split(/\s+/)[0] : '';
     const altIp = net.isIP(altCandidate) ? altCandidate : null;
 
-    const observedIps = [...new Set([ip, skkIp, altIp].filter((v) => v && net.isIP(v)))];
+    const rawObservedIps = [ip, skkIp, altIp].filter((v) => v && net.isIP(String(v).trim()));
+    const seenCanonicalIps = new Set();
+    const observedIps = [];
+    for (const candidate of rawObservedIps) {
+        const key = normalizeIpForCompare(candidate);
+        if (!seenCanonicalIps.has(key)) {
+            seenCanonicalIps.add(key);
+            observedIps.push(String(candidate).trim());
+        }
+    }
     const splitRoutingMismatch = observedIps.length > 1;
 
     let score = 100;
@@ -1123,7 +1259,36 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         ping0?.details?.ipType === 'residential'
     );
     const confirmedResidential = hasResidentialClaim && !explicitDatacenter;
-    const isNative = ippure?.details?.isNative ?? ping0?.details?.isNative ?? null;
+    const explicitBroadcast = Boolean(
+        ippure?.details?.isNative === false ||
+        ping0?.details?.isNative === false
+    );
+    const explicitNative = Boolean(
+        ippure?.details?.isNative === true ||
+        ping0?.details?.isNative === true
+    );
+    const isNative = explicitBroadcast ? false : (explicitNative ? true : null);
+    const ping0Risk = typeof ping0?.riskScore === 'number' && Number.isFinite(ping0.riskScore)
+        ? ping0.riskScore
+        : (typeof ping0?.details?.riskPercent === 'number' && Number.isFinite(ping0.details.riskPercent)
+            ? ping0.details.riskPercent
+            : null);
+    const hasValidOkScore = (p) => Boolean(
+        p &&
+        p.status === 'ok' &&
+        typeof p.score === 'number' &&
+        Number.isFinite(p.score)
+    );
+    const hasPrimaryFraudScore = Boolean(
+        hasValidOkScore(ippure) ||
+        hasValidOkScore(scamalytics) ||
+        hasValidOkScore(ping0)
+    );
+    const hasElevatedFraudRisk = Boolean(
+        (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 40) ||
+        (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 45) ||
+        (ping0Risk !== null && ping0Risk >= 65)
+    );
     // Scamalytics frequently labels residential ISP fiber ranges (e.g. JP/KR/EU ISPs) as Server=Yes while giving Fraud Score 0.
     // Do not let a lone Scamalytics Server=Yes override confirmed residential evidence from IPPure/Ping0 when Scamalytics risk is low (<30).
     const scamServerOnlyFalsePositive = Boolean(
@@ -1161,7 +1326,7 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
             overallScore = Math.min(clampScore(overallScore - 15, overallScore), 78);
         } else if (isDatacenter) {
             overallScore = Math.min(clampScore(overallScore - 10, overallScore), 85);
-        } else if (isResidential === true && isNative === true && !isBlacklisted && !isProxyOrVpn) {
+        } else if (isResidential === true && isNative === true && !isBlacklisted && !isProxyOrVpn && !hasElevatedFraudRisk) {
             overallScore = clampScore(overallScore + 4, overallScore);
         } else if (isNative === false) {
             overallScore = Math.min(clampScore(overallScore - 8, overallScore), 86);
@@ -1205,6 +1370,13 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         cautionReasonsZh.push(`IPPure 风险值中等 (${ippure.riskScore})`);
         cautionReasonsEn.push(`Moderate IPPure risk (${ippure.riskScore})`);
     }
+    if (ping0Risk !== null && ping0Risk >= 85) {
+        rejectReasonsZh.push(`Ping0 风控值极高 (${ping0Risk}%)`);
+        rejectReasonsEn.push(`Ping0 risk score too high (${ping0Risk}%)`);
+    } else if (ping0Risk !== null && ping0Risk >= 65) {
+        cautionReasonsZh.push(`Ping0 风控值偏高 (${ping0Risk}%)`);
+        cautionReasonsEn.push(`Elevated Ping0 risk score (${ping0Risk}%)`);
+    }
     if (googleReachable === false) {
         rejectReasonsZh.push('Google 连通性失败');
         rejectReasonsEn.push('Google unreachable through proxy');
@@ -1229,6 +1401,10 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         cautionReasonsZh.push('环境时区与出口 IP 不一致');
         cautionReasonsEn.push('Profile timezone differs from exit IP');
     }
+    if (overallScore !== null && !hasPrimaryFraudScore) {
+        cautionReasonsZh.push('核心风控源（IPPure/Scamalytics/Ping0）均未返回有效评分');
+        cautionReasonsEn.push('No primary fraud score available (IPPure/Scamalytics/Ping0)');
+    }
 
     if (isResidential === true) { goodReasonsZh.push('住宅 IP'); goodReasonsEn.push('Residential IP'); }
     if (isNative === true) { goodReasonsZh.push('原生 IP'); goodReasonsEn.push('Native IP'); }
@@ -1240,15 +1416,25 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         recommendation = 'caution';
     } else if (rejectReasonsZh.length > 0 || overallScore < 45) {
         recommendation = 'reject';
-    } else if (overallScore >= 75 && cautionReasonsZh.length === 0) {
-        recommendation = 'adopt';
-    } else if (overallScore >= 78 && !isProxyOrVpn && !splitRoutingMismatch && !tzMismatch && !isDatacenter) {
+    } else if (
+        overallScore >= 75 &&
+        hasPrimaryFraudScore &&
+        cautionReasonsZh.length === 0 &&
+        !hasElevatedFraudRisk &&
+        isNative !== false &&
+        !isProxyOrVpn &&
+        !splitRoutingMismatch &&
+        !tzMismatch &&
+        !isDatacenter
+    ) {
         recommendation = 'adopt';
     } else {
         recommendation = 'caution';
     }
 
-    if (overallScore !== null && recommendation === 'caution' && cautionReasonsZh.length > 0) {
+    if (overallScore !== null && recommendation === 'reject' && rejectReasonsZh.length > 0) {
+        overallScore = Math.min(overallScore, 44);
+    } else if (overallScore !== null && recommendation === 'caution' && cautionReasonsZh.length > 0) {
         overallScore = Math.min(overallScore, 89);
     }
 
@@ -1271,6 +1457,7 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         if (googleReachable === false) { shortTagsZh.push('Google不通'); shortTagsEn.push('No Google'); }
         if (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 75) { shortTagsZh.push(`欺诈${scamalytics.riskScore}`); shortTagsEn.push(`Fraud ${scamalytics.riskScore}`); }
         if (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 75) { shortTagsZh.push(`风险${ippure.riskScore}`); shortTagsEn.push(`Risk ${ippure.riskScore}`); }
+        if (ping0Risk !== null && ping0Risk >= 85) { shortTagsZh.push(`Ping0风控${ping0Risk}%`); shortTagsEn.push(`Ping0 ${ping0Risk}%`); }
     } else if (recommendation === 'caution') {
         if (isDatacenter) { shortTagsZh.push('机房IP'); shortTagsEn.push('Datacenter'); }
         if (isNative === false) { shortTagsZh.push('广播IP'); shortTagsEn.push('Broadcast'); }
@@ -1279,6 +1466,8 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         if (tzMismatch) { shortTagsZh.push('时区偏差'); shortTagsEn.push('TZ mismatch'); }
         if (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 45) { shortTagsZh.push(`IPPure风险${ippure.riskScore}`); shortTagsEn.push(`IPPure ${ippure.riskScore}`); }
         if (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 40) { shortTagsZh.push(`欺诈${scamalytics.riskScore}`); shortTagsEn.push(`Fraud ${scamalytics.riskScore}`); }
+        if (ping0Risk !== null && ping0Risk >= 65) { shortTagsZh.push(`Ping0风控${ping0Risk}%`); shortTagsEn.push(`Ping0 ${ping0Risk}%`); }
+        if (!hasPrimaryFraudScore) { shortTagsZh.push('风控源受限'); shortTagsEn.push('Limited sources'); }
     } else {
         if (isResidential === true && isNative === true) { shortTagsZh.push('原生住宅'); shortTagsEn.push('Native Resi'); }
         else if (isResidential === true) { shortTagsZh.push('住宅IP'); shortTagsEn.push('Residential'); }
@@ -1349,9 +1538,15 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
 // Orchestrator with TTL Cache & Parallel Bounded Execution
 // ---------------------------------------------------------------------------
 
-function buildCacheKey(ip, proxy) {
-    const proxyKey = proxy?.host ? `${proxy.kind || 'socks5'}://${proxy.host}:${proxy.port}:${proxy.username || ''}` : 'direct';
-    return `${ip || 'unknown'}|${proxyKey}`;
+function buildCacheKey(ip, proxy, { exitTimezone = null, expectedTimezone = null, dohEnabled = null } = {}) {
+    const normIp = ip ? normalizeIpForCompare(ip) : 'unknown';
+    const proxyKey = proxy?.host
+        ? `${String(proxy.kind || 'socks5').trim().toLowerCase()}://${String(proxy.host).trim().toLowerCase()}:${proxy.port}:${proxy.username || ''}:${proxy.password || ''}`
+        : 'direct';
+    const exitTzKey = String(exitTimezone || '').trim();
+    const expTzKey = String(expectedTimezone || '').trim();
+    const dohKey = dohEnabled === true ? '1' : dohEnabled === false ? '0' : '';
+    return `${normIp}|${proxyKey}|${exitTzKey}|${expTzKey}|${dohKey}`;
 }
 
 export function clearIpReputationCache() {
@@ -1371,7 +1566,8 @@ export async function checkIpReputation({
     resolve4Fn = null
 } = {}) {
     const cleanIp = ip && net.isIP(String(ip).trim()) ? String(ip).trim() : null;
-    const cacheKey = cleanIp ? buildCacheKey(cleanIp, proxy) : null;
+    const cacheContext = { exitTimezone, expectedTimezone, dohEnabled };
+    const cacheKey = cleanIp ? buildCacheKey(cleanIp, proxy, cacheContext) : null;
     if (!force && cacheKey) {
         const hit = reputationCache.get(cacheKey);
         if (hit) {
@@ -1396,7 +1592,7 @@ export async function checkIpReputation({
         ippurePromise = probeIpPure({ proxy, fetchFn, timeoutSec });
     }
 
-    const [ippure, ping0, scamalytics, spamhaus, whoer, skk] = await Promise.all([
+    const [rawIppure, ping0, scamalytics, spamhaus, whoer, skk] = await Promise.all([
         ippurePromise,
         probePing0({ ip: resolvedIp, proxy, fetchFn, timeoutSec }),
         probeScamalytics({ ip: resolvedIp, proxy, fetchFn, timeoutSec }),
@@ -1413,6 +1609,31 @@ export async function checkIpReputation({
         probeSkkConnectivity({ ip: resolvedIp, proxy, fetchFn, timeoutSec })
     ]);
 
+    // Guard against cross-IP score/flag stitching when probeIpPure's live egress IP
+    // differs from an explicitly requested target IP (e.g. rotated proxy or direct lookup).
+    let ippure = rawIppure;
+    if (
+        resolvedIp &&
+        rawIppure?.details?.ip &&
+        net.isIP(String(rawIppure.details.ip).trim()) &&
+        normalizeIpForCompare(rawIppure.details.ip) !== normalizeIpForCompare(resolvedIp)
+    ) {
+        const observedExitIp = String(rawIppure.details.ip).trim();
+        ippure = {
+            ...rawIppure,
+            status: 'partial',
+            score: null,
+            riskScore: null,
+            summaryZh: `IPPure 仅返回实时出口 (${observedExitIp} ≠ 目标 ${resolvedIp})，未混入目标评分`,
+            summaryEn: `IPPure returned live exit (${observedExitIp} != target ${resolvedIp}); excluded from target score`,
+            details: {
+                ip: resolvedIp,
+                observedExitIp,
+                ipMismatch: true
+            }
+        };
+    }
+
     const finalIp = resolvedIp || ippure?.details?.ip || ping0?.details?.ip || skk?.details?.skkIp || null;
     const report = evaluateIpAdoption({
         ip: finalIp,
@@ -1420,7 +1641,7 @@ export async function checkIpReputation({
     });
 
     if (finalIp) {
-        reputationCache.set(buildCacheKey(finalIp, proxy), { ts: Date.now(), report });
+        reputationCache.set(buildCacheKey(finalIp, proxy, cacheContext), { ts: Date.now(), report });
         if (reputationCache.size > 500) {
             const oldestKey = reputationCache.keys().next().value;
             if (oldestKey) reputationCache.delete(oldestKey);

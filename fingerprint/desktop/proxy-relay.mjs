@@ -58,6 +58,7 @@ function safeRelayString(value) {
 
 function stripHostFormatting(rawHost) {
     let host = safeRelayString(rawHost)
+        .trim()
         .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/g, '')
         .replace(/[\t\r\n]/g, '')
         .toLowerCase();
@@ -171,6 +172,8 @@ function classifyIpv4Address(octets) {
     if (a === 100 && b >= 64 && b <= 127) return 'cgnat';
     if (a === 198 && (b === 18 || b === 19)) return 'rfc1918'; // RFC 2544 benchmark
     if (a === 192 && b === 0 && c === 0) return 'rfc1918'; // RFC 6890 IETF protocol assignments
+    if (a >= 224 && a <= 239) return 'multicast'; // 224.0.0.0/4 IPv4 multicast
+    if (a >= 240) return 'reserved'; // 240.0.0.0/4 Class E reserved + 255.255.255.255 broadcast
     return null;
 }
 
@@ -183,13 +186,47 @@ function classifyIpv6WordPairAsIpv4(hiWord, loWord) {
     ]);
 }
 
+function isTrueDirectLoopbackHost(rawHost) {
+    const host = stripHostFormatting(rawHost);
+    if (!host) return false;
+    if (
+        host === 'localhost'
+        || host.endsWith('.localhost')
+        || host === 'ip6-localhost'
+        || host.endsWith('.ip6-localhost')
+        || host === 'ip6-loopback'
+        || host.endsWith('.ip6-loopback')
+    ) {
+        return true;
+    }
+    const v4 = parseFlexibleIpv4Octets(host);
+    if (Array.isArray(v4)) {
+        return v4[0] === 127 || v4[0] === 0;
+    }
+    if (v4 === 'invalid') return false;
+    const v6 = expandIpv6Words(host);
+    if (!v6) return false;
+    const isZero = v6.every((w) => w === 0);
+    if (isZero) return true;
+    const isLoopback = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
+        && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1;
+    if (isLoopback) return true;
+    const isV4Mapped = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
+        && v6[4] === 0 && v6[5] === 0xffff;
+    if (isV4Mapped) {
+        const hi = (v6[6] >> 8) & 0xff;
+        return hi === 127 || hi === 0;
+    }
+    return false;
+}
+
 /**
- * Classifies whether a target host is loopback, RFC1918 private, link-local, or ULA.
- * Returns null for public/non-private targets, or a reason string ('loopback' | 'rfc1918' | 'link-local' | 'ula' | 'cgnat').
+ * Classifies whether a target host is loopback, RFC1918 private, link-local, ULA, CGNAT, multicast, reserved, or invalid.
+ * Returns null for public/non-private targets, or a reason string.
  */
 export function classifyPrivateOrLoopbackHost(rawHost) {
     const host = stripHostFormatting(rawHost);
-    if (!host) return 'loopback';
+    if (!host) return 'invalid';
     if (
         host === 'localhost'
         || host.endsWith('.localhost')
@@ -202,7 +239,7 @@ export function classifyPrivateOrLoopbackHost(rawHost) {
     }
     const v4 = parseFlexibleIpv4Octets(host);
     if (v4 === 'invalid') {
-        return 'loopback';
+        return 'invalid';
     }
     if (Array.isArray(v4)) {
         return classifyIpv4Address(v4);
@@ -214,6 +251,8 @@ export function classifyPrivateOrLoopbackHost(rawHost) {
         const isLoopback = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
             && v6[4] === 0 && v6[5] === 0 && v6[6] === 0 && v6[7] === 1;
         if (isLoopback) return 'loopback'; // ::1
+        // IPv6 Multicast ff00::/8
+        if ((v6[0] & 0xff00) === 0xff00) return 'multicast';
         // IPv4-mapped (::ffff:a.b.c.d)
         const isV4Mapped = v6[0] === 0 && v6[1] === 0 && v6[2] === 0 && v6[3] === 0
             && v6[4] === 0 && v6[5] === 0xffff;
@@ -231,6 +270,20 @@ export function classifyPrivateOrLoopbackHost(rawHost) {
             && v6[4] === 0xffff && v6[5] === 0;
         if (isSiit) {
             return classifyIpv6WordPairAsIpv4(v6[6], v6[7]);
+        }
+        // ISATAP (*:0000:5efe:a.b.c.d or *:0200:5efe:a.b.c.d, RFC 5214)
+        if ((v6[4] === 0x0000 || v6[4] === 0x0200) && v6[5] === 0x5efe) {
+            const isatapCat = classifyIpv6WordPairAsIpv4(v6[6], v6[7]);
+            if (isatapCat) return isatapCat;
+        }
+        // Teredo tunneling (2001:0000::/32, RFC 4380 — client IPv4 is XORed with 0xffff:0xffff in v6[6..7], server IPv4 in v6[2..3])
+        if (v6[0] === 0x2001 && v6[1] === 0x0000) {
+            const teredoXorCat = classifyIpv6WordPairAsIpv4((~v6[6]) & 0xffff, (~v6[7]) & 0xffff);
+            if (teredoXorCat) return teredoXorCat;
+            const teredoRawCat = classifyIpv6WordPairAsIpv4(v6[6], v6[7]);
+            if (teredoRawCat) return teredoRawCat;
+            const teredoSrvCat = classifyIpv6WordPairAsIpv4(v6[2], v6[3]);
+            if (teredoSrvCat) return teredoSrvCat;
         }
         // RFC 6052 Well-Known NAT64 (64:ff9b::/96)
         const isWellKnownNat64 = v6[0] === 0x0064 && v6[1] === 0xff9b
@@ -286,7 +339,7 @@ export function evaluateRelayTargetPolicy(rawHost, rawPort, {
     if (!category) return { blocked: false, reason: null, directLocalLoopback: false };
 
     const port = Number(rawPort);
-    if (category === 'loopback') {
+    if (category === 'loopback' && isTrueDirectLoopbackHost(rawHost)) {
         if (protectedPorts && Number.isInteger(port) && protectedPorts.has(port)) {
             return { blocked: true, reason: 'protected-loopback-port', directLocalLoopback: false };
         }
@@ -392,55 +445,196 @@ function parseSocks5UdpTarget(msg) {
     return { host, port };
 }
 
+function canonicalizeAuthorityHostForCompare(rawHost) {
+    const clean = stripHostFormatting(rawHost);
+    if (!clean) return '';
+    const v4 = parseFlexibleIpv4Octets(clean);
+    if (Array.isArray(v4)) {
+        return `v4:${v4[0]}.${v4[1]}.${v4[2]}.${v4[3]}`;
+    }
+    if (v4 === 'invalid') {
+        return `invalid:${clean}`;
+    }
+    const v6 = expandIpv6Words(clean);
+    if (v6) {
+        return `v6:${v6.map((w) => w.toString(16).padStart(4, '0')).join(':')}`;
+    }
+    try {
+        return `dns:${stripHostFormatting(new URL(`http://${clean}`).hostname)}`;
+    } catch {
+        return `dns:${clean}`;
+    }
+}
+
 function extractHttpProxyTarget(requestLine, headerLines) {
-    const parts = String(requestLine || '').trim().split(/\s+/);
+    const rawReqLine = String(requestLine || '');
+    if (!rawReqLine || /^\s/.test(rawReqLine)) {
+        return { invalid: true };
+    }
+    const parts = rawReqLine.trim().split(/\s+/);
+    if (parts.length !== 3) {
+        return { invalid: true };
+    }
     const method = (parts[0] || '').toUpperCase();
     const target = parts[1] || '';
+    const version = parts[2] || '';
+    if (!/^[A-Z!#$%&'*+.^_`|~0-9-]+$/.test(method) || !target || !/^HTTP\/\d+\.\d+$/i.test(version)) {
+        return { invalid: true };
+    }
 
-    const parseHostPort = (authority, defaultPort) => {
+    const parseHostPort = (authority, defaultPort, { requireExplicitPort = false } = {}) => {
         const trimmed = String(authority || '').trim();
-        if (!trimmed) return null;
+        if (!trimmed || /[\s/?#@\\]/.test(trimmed)) return null;
         if (trimmed.startsWith('[')) {
             const close = trimmed.indexOf(']');
-            if (close === -1) return null;
+            if (close <= 1) return null;
             const host = trimmed.slice(1, close);
             const rest = trimmed.slice(close + 1);
-            if (rest.startsWith(':')) {
-                const port = Number.parseInt(rest.slice(1), 10);
-                return { host, port: Number.isInteger(port) ? port : defaultPort };
+            if (!rest) {
+                return requireExplicitPort ? null : { host, port: defaultPort };
             }
-            return { host, port: defaultPort };
+            if (!rest.startsWith(':')) return null;
+            const portStr = rest.slice(1);
+            if (!portStr) {
+                return requireExplicitPort ? null : { host, port: defaultPort };
+            }
+            if (!/^\d{1,5}$/.test(portStr)) return null;
+            const port = Number(portStr);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+            return { host, port };
         }
-        const colon = trimmed.lastIndexOf(':');
-        if (colon !== -1 && trimmed.indexOf(':') === colon) {
-            const host = trimmed.slice(0, colon);
-            const port = Number.parseInt(trimmed.slice(colon + 1), 10);
-            return { host, port: Number.isInteger(port) ? port : defaultPort };
+        if (trimmed.includes(']')) return null;
+        const firstColon = trimmed.indexOf(':');
+        const lastColon = trimmed.lastIndexOf(':');
+        if (firstColon !== -1 && firstColon !== lastColon) {
+            // Unbracketed multi-colon authority is invalid in HTTP Host / CONNECT target
+            return null;
         }
-        return { host: trimmed, port: defaultPort };
+        if (lastColon !== -1) {
+            const host = trimmed.slice(0, lastColon);
+            const portStr = trimmed.slice(lastColon + 1);
+            if (!host) return null;
+            if (!portStr) {
+                return requireExplicitPort ? null : { host, port: defaultPort };
+            }
+            if (!/^\d{1,5}$/.test(portStr)) return null;
+            const port = Number(portStr);
+            if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+            return { host, port };
+        }
+        return requireExplicitPort ? null : { host: trimmed, port: defaultPort };
     };
 
-    if (method === 'CONNECT') {
-        return parseHostPort(target, 443);
+    const hostHeaders = [];
+    let hasTransferEncoding = false;
+    let contentLength = null;
+
+    for (let i = 1; i < (headerLines || []).length; i += 1) {
+        const line = headerLines[i];
+        if (!line) continue;
+        // Reject obs-fold or malformed header field-name (including whitespace before ':') per RFC 9112 §5.1
+        if (/^[ \t]/.test(line)) return { invalid: true };
+        const colonIdx = line.indexOf(':');
+        if (colonIdx <= 0) return { invalid: true };
+        const name = line.slice(0, colonIdx);
+        if (!/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(name)) {
+            return { invalid: true };
+        }
+        const lowerName = name.toLowerCase();
+        const rawVal = line.slice(colonIdx + 1).trim();
+        if (lowerName === 'host') {
+            hostHeaders.push(rawVal);
+        } else if (lowerName === 'transfer-encoding') {
+            hasTransferEncoding = true;
+            if (!/^chunked$/i.test(rawVal)) {
+                // Fail-closed against non-chunked / obfuscated TE smuggling on plain HTTP proxy
+                if (method !== 'CONNECT') return { invalid: true };
+            }
+        } else if (lowerName === 'content-length') {
+            if (!/^\d+$/.test(rawVal)) return { invalid: true };
+            const parsedLen = Number(rawVal);
+            if (!Number.isSafeInteger(parsedLen) || parsedLen < 0) return { invalid: true };
+            if (contentLength !== null && contentLength !== parsedLen) return { invalid: true };
+            contentLength = parsedLen;
+        }
     }
-    if (/^https?:\/\//i.test(target) || /^wss?:\/\//i.test(target)) {
+
+    if (hostHeaders.length > 1) {
+        return { invalid: true };
+    }
+    if (method !== 'CONNECT' && hasTransferEncoding && contentLength !== null) {
+        // Reject CL+TE conflict per RFC 9112 §6.3
+        return { invalid: true };
+    }
+
+    if (method === 'CONNECT') {
+        const connectTarget = parseHostPort(target, 443);
+        if (!connectTarget) return { invalid: true };
+        if (hostHeaders.length === 1 && hostHeaders[0]) {
+            const hostTarget = parseHostPort(hostHeaders[0], connectTarget.port);
+            if (!hostTarget) return { invalid: true };
+            if (
+                canonicalizeAuthorityHostForCompare(hostTarget.host)
+                !== canonicalizeAuthorityHostForCompare(connectTarget.host)
+            ) {
+                return { invalid: true };
+            }
+        }
+        return connectTarget;
+    }
+
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(target)) {
+        if (!/^(?:https?|wss?):\/\//i.test(target)) {
+            return { invalid: true };
+        }
         try {
             const u = new URL(target);
             const defaultPort = (u.protocol === 'https:' || u.protocol === 'wss:') ? 443 : 80;
-            const port = u.port ? Number.parseInt(u.port, 10) : defaultPort;
-            return { host: u.hostname, port: Number.isInteger(port) ? port : defaultPort };
+            const port = u.port ? Number(u.port) : defaultPort;
+            if (!u.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
+                return { invalid: true };
+            }
+            if (hostHeaders.length === 1 && hostHeaders[0]) {
+                const hostTarget = parseHostPort(hostHeaders[0], defaultPort);
+                if (!hostTarget) return { invalid: true };
+                if (
+                    canonicalizeAuthorityHostForCompare(hostTarget.host)
+                    !== canonicalizeAuthorityHostForCompare(u.hostname)
+                    || hostTarget.port !== port
+                ) {
+                    return { invalid: true };
+                }
+            }
+            return {
+                host: u.hostname,
+                port,
+                contentLength,
+                chunked: hasTransferEncoding
+            };
         } catch {
-            return null;
+            return { invalid: true };
         }
     }
-    // Fallback to Host header if origin-form HTTP request
-    for (let i = 1; i < (headerLines || []).length; i += 1) {
-        const line = headerLines[i];
-        if (/^host:/i.test(line)) {
-            return parseHostPort(line.slice(line.indexOf(':') + 1), 80);
-        }
+
+    // Origin-form (or OPTIONS *): reject scheme-relative '//host/...' smuggling!
+    if (target === '*') {
+        if (method !== 'OPTIONS') return { invalid: true };
+    } else if (!target.startsWith('/') || target.startsWith('//')) {
+        return { invalid: true };
     }
-    return null;
+
+    if (hostHeaders.length !== 1 || !hostHeaders[0]) {
+        return { invalid: true };
+    }
+    const originHostTarget = parseHostPort(hostHeaders[0], 80);
+    if (!originHostTarget) {
+        return { invalid: true };
+    }
+    return {
+        ...originHostTarget,
+        contentLength,
+        chunked: hasTransferEncoding
+    };
 }
 
 function configureRelaySocket(socket, onTimeout) {
@@ -464,19 +658,22 @@ function createCachedHostResolver(rawHost) {
         };
     }
     let cachedIp = null;
+    let cachedAt = 0;
     let expiresAt = 0;
     let inflight = null;
 
     return {
         async resolve() {
             const now = Date.now();
-            if (cachedIp && now < expiresAt) return cachedIp;
+            if (cachedIp && now >= cachedAt && now < expiresAt) return cachedIp;
             if (inflight) return inflight;
             inflight = dns.lookup(host)
                 .then((res) => {
                     if (res?.address) {
+                        const resolvedAt = Date.now();
                         cachedIp = res.address;
-                        expiresAt = Date.now() + DNS_CACHE_TTL_MS;
+                        cachedAt = resolvedAt;
+                        expiresAt = resolvedAt + DNS_CACHE_TTL_MS;
                         return res.address;
                     }
                     return host;
@@ -489,6 +686,7 @@ function createCachedHostResolver(rawHost) {
         },
         invalidate() {
             cachedIp = null;
+            cachedAt = 0;
             expiresAt = 0;
         }
     };
@@ -701,11 +899,47 @@ async function readLocalSocks5Request(clientSocket) {
     return { cmd, target };
 }
 
-function redactRelayEmbeddedUrls(input) {
+function findRelayValidIpv6BracketClose(str, openIdx, boundaryEndRe) {
+    const cap = Math.min(str.length, openIdx + 128);
+    let seenPct = false;
+    for (let k = openIdx + 1; k < cap; k += 1) {
+        const ch = str[k];
+        if (ch === ']') {
+            if (k <= openIdx + 1) return -1;
+            let after = k + 1;
+            if (after < str.length && str[after] === ':') {
+                let p = after + 1;
+                let digits = 0;
+                while (p < str.length && digits < 6 && str.charCodeAt(p) >= 48 && str.charCodeAt(p) <= 57) {
+                    p += 1;
+                    digits += 1;
+                }
+                if (digits > 5) return -1;
+                after = p;
+            }
+            if (after >= str.length || boundaryEndRe.test(str[after])) {
+                return k;
+            }
+            return -1;
+        }
+        if (!seenPct) {
+            if (ch === '%') {
+                seenPct = true;
+            } else if (!/^[0-9A-Fa-f:.]$/.test(ch)) {
+                return -1;
+            }
+        } else if (!/^[0-9A-Za-z._~%-]$/.test(ch)) {
+            return -1;
+        }
+    }
+    return -1;
+}
+
+function redactRelayEmbeddedUrls(input, { preTruncated = false } = {}) {
     if (!input || !input.includes('://')) return input;
     const isAlpha = (c) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
     const isScheme = (c) => isAlpha(c) || (c >= 48 && c <= 57) || c === 43 || c === 45 || c === 46;
-    const authEndRe = /[\s/?#'"<>\\|,;)`\}]/;
+    const authEndRe = /[\s/?#'"<>\\|,;)`\}\]]/;
     const tokEndRe = /[\s'"<>|\\)`\}]/;
 
     let out = '';
@@ -736,47 +970,77 @@ function redactRelayEmbeddedUrls(input) {
         out += input.slice(cursor, authStart);
 
         let tokenBoundary = authStart;
-        let bracketDepth = 0;
+        let inAuthRegion = true;
+        let ipv6CloseIdx = -1;
         while (tokenBoundary < len) {
             const c = input[tokenBoundary];
             if (tokEndRe.test(c)) break;
+            if (inAuthRegion && (c === '/' || c === '?' || c === '#' || c === ',' || c === ';')) {
+                inAuthRegion = false;
+            }
             if (c === '[') {
-                bracketDepth += 1;
+                if (inAuthRegion && ipv6CloseIdx === -1) {
+                    ipv6CloseIdx = findRelayValidIpv6BracketClose(input, tokenBoundary, authEndRe);
+                }
             } else if (c === ']') {
-                if (bracketDepth <= 0) break;
-                bracketDepth -= 1;
+                if (tokenBoundary === ipv6CloseIdx) {
+                    ipv6CloseIdx = -1;
+                } else {
+                    break;
+                }
             }
             tokenBoundary += 1;
         }
 
         let authEnd = authStart;
-        while (authEnd < tokenBoundary && !authEndRe.test(input[authEnd])) {
+        let authIpv6Close = -1;
+        while (authEnd < tokenBoundary) {
+            const ch = input[authEnd];
+            if (ch === '[' && authIpv6Close === -1) {
+                authIpv6Close = findRelayValidIpv6BracketClose(input, authEnd, authEndRe);
+            }
+            if (ch === ']' && authEnd === authIpv6Close) {
+                authEnd += 1;
+                authIpv6Close = -1;
+                continue;
+            }
+            if (authEndRe.test(ch)) break;
             authEnd += 1;
         }
 
         let authority = input.slice(authStart, authEnd);
         if (!authority.includes('@') && authority.includes(':') && !authority.startsWith('[')) {
-            if (!/^[^:\s]+:\d{1,5}$/.test(authority)) {
-                let slashIdx = authStart;
-                while (slashIdx < tokenBoundary && input[slashIdx] !== '/') {
-                    slashIdx += 1;
+            if (!/^[^:@/?#\s]+:\d{0,5}$/.test(authority)) {
+                let stopIdx = authStart;
+                while (
+                    stopIdx < tokenBoundary
+                    && input[stopIdx] !== '/'
+                    && input[stopIdx] !== '?'
+                    && input[stopIdx] !== '#'
+                    && input[stopIdx] !== ']'
+                ) {
+                    stopIdx += 1;
                 }
-                const preSlash = input.slice(authStart, slashIdx);
-                if (preSlash.includes('@')) {
-                    authEnd = slashIdx;
-                    authority = preSlash;
+                const preStop = input.slice(authStart, stopIdx);
+                if (preStop.includes('@')) {
+                    authEnd = stopIdx;
+                    authority = preStop;
                 }
             }
         }
 
+        const cutAtPreWindow = preTruncated && authEnd === len;
         const lastAt = authority.lastIndexOf('@');
         if (lastAt > 0) {
             out += `[redacted]@${authority.slice(lastAt + 1)}`;
         } else if (lastAt === 0) {
             out += authority.slice(1);
         } else if (
-            !authority.startsWith('[')
-            && (authority.startsWith(':') || (/^[^:\s]+:[^:\s]+$/.test(authority) && !/^[^:\s]+:\d{1,5}$/.test(authority)))
+            cutAtPreWindow
+            || (
+                !authority.startsWith('[')
+                && (authority.startsWith(':') || (authority.includes(':') && !/^[^:@/?#\s]+:\d{0,5}$/.test(authority)))
+            )
         ) {
             out += '[redacted]';
         } else {
@@ -797,26 +1061,43 @@ function redactRelayEmbeddedUrls(input) {
     return out;
 }
 
+function escapeRegExpLiteral(s) {
+    return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function redactSecretWithEncodings(msg, secret) {
+    if (!secret || !msg) return msg;
+    let out = msg.split(secret).join('[redacted]');
+    const enc1 = encodeURIComponent(secret);
+    if (enc1 !== secret) {
+        const ciPattern1 = escapeRegExpLiteral(enc1).replace(/%[0-9A-Fa-f]{2}/g, (m) => m);
+        out = out.replace(new RegExp(ciPattern1, 'gi'), '[redacted]');
+        const enc2 = encodeURIComponent(enc1);
+        if (enc2 !== enc1) {
+            out = out.replace(new RegExp(escapeRegExpLiteral(enc2), 'gi'), '[redacted]');
+        }
+    }
+    return out;
+}
+
 function sanitizeRelayAnomalyError(err, upstream = null) {
     let raw = safeRelayString(err?.message) || safeRelayString(err?.code) || safeRelayString(err);
     if (!raw) return '';
-    if (raw.length > 16384) raw = raw.slice(0, 16384);
-    let msg = raw.replace(/\r?\n/g, ' ').trim();
-    const rawUser = safeRelayString(upstream?.username);
-    if (rawUser) {
-        msg = msg.split(rawUser).join('[redacted]');
-        const encUser = encodeURIComponent(rawUser);
-        if (encUser !== rawUser) msg = msg.split(encUser).join('[redacted]');
+    let normalized = raw
+        .replace(/[\r\n\u2028\u2029]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    if (!normalized) return '';
+    let preTruncated = false;
+    if (normalized.length > 16384) {
+        normalized = normalized.slice(0, 16384);
+        preTruncated = true;
     }
-    const rawPass = safeRelayString(upstream?.password);
-    if (rawPass) {
-        msg = msg.split(rawPass).join('[redacted]');
-        const encPass = encodeURIComponent(rawPass);
-        if (encPass !== rawPass) msg = msg.split(encPass).join('[redacted]');
-    }
-    msg = redactRelayEmbeddedUrls(msg)
-        .replace(/(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n|;'"}\]]+)/gi, '$1[redacted]')
-        .replace(/(?<![A-Za-z0-9-])((?:set[_-]?)?cookie(?:s)?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n|}"']+)/gi, '$1[redacted]')
+    let msg = redactSecretWithEncodings(normalized, safeRelayString(upstream?.username));
+    msg = redactSecretWithEncodings(msg, safeRelayString(upstream?.password));
+    msg = redactRelayEmbeddedUrls(msg, { preTruncated })
+        .replace(/(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n\u2028\u2029|;'"}\]]+)/gis, '$1[redacted]')
+        .replace(/(?<![A-Za-z0-9-])((?:set[_-]?)?cookie(?:s)?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n\u2028\u2029|}"']+)/gis, '$1[redacted]')
         .replace(/\b(basic|bearer|sapisid[0-9a-z]*hash)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi, '$1 [redacted]');
     return msg.slice(0, 240);
 }
@@ -1226,29 +1507,146 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
     clientSocket.once('error', cleanup);
     clientSocket.once('close', cleanup);
 
+    const pipePlainHttpSingleRequest = (initialRest, { contentLength = null, chunked = false } = {}) => {
+        if (!chunked) {
+            let remainingBody = Number.isInteger(contentLength) && contentLength > 0 ? contentLength : 0;
+            if (remainingBody > 0 && initialRest.length > 0) {
+                const slice = initialRest.subarray(0, Math.min(initialRest.length, remainingBody));
+                remainingBody -= slice.length;
+                upstreamSocket.write(slice);
+            }
+            if (remainingBody > 0) {
+                clientSocket.on('data', (bodyChunk) => {
+                    if (closed || !upstreamSocket || upstreamSocket.destroyed || remainingBody <= 0) return;
+                    const slice = bodyChunk.subarray(0, Math.min(bodyChunk.length, remainingBody));
+                    remainingBody -= slice.length;
+                    if (slice.length > 0) {
+                        try { upstreamSocket.write(slice); } catch { cleanup(); }
+                    }
+                });
+            } else {
+                // Consume/discard any trailing pipelined bytes without forwarding uninspected requests upstream
+                clientSocket.on('data', () => {});
+            }
+            clientSocket.resume();
+            pipeline(upstreamSocket, clientSocket, cleanup);
+            return;
+        }
+
+        // Strict RFC 9112 chunked body framer: forward ONLY the single request's chunked body up to terminal 0-chunk + trailers
+        let chunkBuf = initialRest;
+        let state = 'size'; // 'size' | 'data' | 'crlf' | 'trailers' | 'done'
+        let bytesLeft = 0;
+
+        const processChunkBuf = () => {
+            while (chunkBuf.length > 0 && state !== 'done' && !closed && upstreamSocket && !upstreamSocket.destroyed) {
+                if (state === 'size') {
+                    const nl = chunkBuf.indexOf(0x0a);
+                    if (nl === -1) {
+                        if (chunkBuf.length > 4096) { cleanup(); return; }
+                        break;
+                    }
+                    const line = chunkBuf.subarray(0, nl + 1);
+                    const lineStr = line.toString('latin1').replace(/\r?\n$/, '');
+                    const sizeToken = lineStr.split(';')[0].trim();
+                    if (!/^[0-9a-fA-F]{1,12}$/.test(sizeToken)) {
+                        cleanup();
+                        return;
+                    }
+                    const chunkSize = Number.parseInt(sizeToken, 16);
+                    if (!Number.isSafeInteger(chunkSize) || chunkSize < 0) {
+                        cleanup();
+                        return;
+                    }
+                    upstreamSocket.write(line);
+                    chunkBuf = chunkBuf.subarray(nl + 1);
+                    if (chunkSize === 0) {
+                        state = 'trailers';
+                    } else {
+                        bytesLeft = chunkSize;
+                        state = 'data';
+                    }
+                } else if (state === 'data') {
+                    const take = Math.min(chunkBuf.length, bytesLeft);
+                    upstreamSocket.write(chunkBuf.subarray(0, take));
+                    chunkBuf = chunkBuf.subarray(take);
+                    bytesLeft -= take;
+                    if (bytesLeft === 0) state = 'crlf';
+                } else if (state === 'crlf') {
+                    const nl = chunkBuf.indexOf(0x0a);
+                    if (nl === -1) {
+                        if (chunkBuf.length > 2) { cleanup(); return; }
+                        break;
+                    }
+                    const crlfSlice = chunkBuf.subarray(0, nl + 1);
+                    if (crlfSlice.toString('latin1') !== '\r\n' && crlfSlice.toString('latin1') !== '\n') {
+                        cleanup();
+                        return;
+                    }
+                    upstreamSocket.write(crlfSlice);
+                    chunkBuf = chunkBuf.subarray(nl + 1);
+                    state = 'size';
+                } else if (state === 'trailers') {
+                    const nl = chunkBuf.indexOf(0x0a);
+                    if (nl === -1) {
+                        if (chunkBuf.length > 16384) { cleanup(); return; }
+                        break;
+                    }
+                    const trailerLine = chunkBuf.subarray(0, nl + 1);
+                    upstreamSocket.write(trailerLine);
+                    chunkBuf = chunkBuf.subarray(nl + 1);
+                    if (trailerLine.toString('latin1').replace(/\r?\n$/, '') === '') {
+                        state = 'done';
+                        chunkBuf = Buffer.alloc(0);
+                        break;
+                    }
+                }
+            }
+        };
+
+        processChunkBuf();
+        clientSocket.on('data', (more) => {
+            if (closed || state === 'done') return;
+            chunkBuf = Buffer.concat([chunkBuf, more]);
+            processChunkBuf();
+        });
+        clientSocket.resume();
+        pipeline(upstreamSocket, clientSocket, cleanup);
+    };
+
     const onData = (chunk) => {
         if (buffered.length + chunk.length > MAX_HANDSHAKE_BUFFER_BYTES) {
             cleanup();
             return;
         }
         buffered = Buffer.concat([buffered, chunk]);
-        const headerEnd = buffered.indexOf('\r\n\r\n');
-        if (headerEnd === -1) {
+        const bufStr = buffered.toString('latin1');
+        const sepMatch = /\r?\n\r?\n/.exec(bufStr);
+        if (!sepMatch) {
             return;
         }
+        const headerEnd = sepMatch.index;
+        const sepLen = sepMatch[0].length;
         clientSocket.off('data', onData);
         clientSocket.pause();
 
-        const rawHead = buffered.subarray(0, headerEnd).toString('latin1');
-        const rest = buffered.subarray(headerEnd + 4);
+        const rawHead = bufStr.slice(0, headerEnd);
+        const rest = buffered.subarray(headerEnd + sepLen);
         buffered = Buffer.alloc(0);
 
-        const lines = rawHead.split('\r\n');
+        const lines = rawHead.split(/\r?\n/);
         const httpTarget = extractHttpProxyTarget(lines[0], lines);
+        if (!httpTarget || httpTarget.invalid) {
+            // Fail-closed: reject unparseable, bare-LF/whitespace-smuggled, scheme-relative, or conflicting Host requests
+            try {
+                clientSocket.write('HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
+                clientSocket.end();
+            } catch { /* ignore */ }
+            cleanup();
+            return;
+        }
         httpTargetRef = httpTarget;
-        const httpPolicyCheck = httpTarget
-            ? evaluateRelayTargetPolicy(httpTarget.host, httpTarget.port, targetPolicy)
-            : { blocked: false, reason: null, directLocalLoopback: false };
+        const httpPolicyCheck = evaluateRelayTargetPolicy(httpTarget.host, httpTarget.port, targetPolicy);
         if (httpPolicyCheck.blocked) {
             try {
                 clientSocket.write('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n');
@@ -1258,12 +1656,12 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
             return;
         }
         const isConnectTunnel = /^CONNECT\s+/i.test(lines[0] || '');
-        const hasUpgrade = lines.some((l, i) => i > 0 && /^upgrade:/i.test(l));
-        const forceClosePlainHttp = !isConnectTunnel && !hasUpgrade;
+        // Never allow non-CONNECT plain HTTP proxy requests to bypass single-request policy auditing via Upgrade/Keep-Alive pipelining
+        const forceClosePlainHttp = !isConnectTunnel;
         const filtered = lines.filter((line, idx) => {
             if (idx === 0) return true;
-            if (/^proxy-authorization:/i.test(line)) return false;
-            if (forceClosePlainHttp && /^(?:connection|proxy-connection):/i.test(line)) return false;
+            if (/^proxy-authorization\s*:/i.test(line)) return false;
+            if (forceClosePlainHttp && /^(?:connection|proxy-connection|keep-alive|upgrade)\s*:/i.test(line)) return false;
             return true;
         });
         if (httpPolicyCheck.directLocalLoopback && httpTarget) {
@@ -1289,13 +1687,17 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
                 }
                 if (isConnectTunnel) {
                     clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+                    if (rest.length > 0) upstreamSocket.write(rest);
+                    clientSocket.resume();
+                    pipeline(clientSocket, upstreamSocket, cleanup);
+                    pipeline(upstreamSocket, clientSocket, cleanup);
                 } else {
                     upstreamSocket.write(Buffer.from(directPayload, 'latin1'));
+                    pipePlainHttpSingleRequest(rest, {
+                        contentLength: httpTarget.contentLength,
+                        chunked: httpTarget.chunked
+                    });
                 }
-                if (rest.length > 0) upstreamSocket.write(rest);
-                clientSocket.resume();
-                pipeline(clientSocket, upstreamSocket, cleanup);
-                pipeline(upstreamSocket, clientSocket, cleanup);
             });
             upstreamSocket.once('error', () => {
                 try {
@@ -1353,10 +1755,17 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
                     return;
                 }
                 upstreamSocket.write(Buffer.from(injected, 'latin1'));
-                if (rest.length > 0) upstreamSocket.write(rest);
-                clientSocket.resume();
-                pipeline(clientSocket, upstreamSocket, cleanup);
-                pipeline(upstreamSocket, clientSocket, cleanup);
+                if (isConnectTunnel) {
+                    if (rest.length > 0) upstreamSocket.write(rest);
+                    clientSocket.resume();
+                    pipeline(clientSocket, upstreamSocket, cleanup);
+                    pipeline(upstreamSocket, clientSocket, cleanup);
+                } else {
+                    pipePlainHttpSingleRequest(rest, {
+                        contentLength: httpTarget.contentLength,
+                        chunked: httpTarget.chunked
+                    });
+                }
             });
             upstreamSocket.once('error', (err) => {
                 if (!upstreamConnected && !closed) {
