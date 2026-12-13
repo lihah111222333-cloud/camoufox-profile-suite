@@ -1,0 +1,145 @@
+// antigravity-validate.mjs —— 用最新票据把反重力的资格校验走掉
+//
+// 用法：V_EMAIL=xxx@gmail.com [HOLD=1] node ops/scripts/antigravity-validate.mjs
+// 流程：读落盘令牌 → loadCodeAssist 取新 validationUrl → 打开账号浏览器 → goto →
+//       自动处理 sessionexpired（点 Try again）→ 等落点 →
+//       auth_success 则回读资格；要求密码则停手报人工（账本无密码）
+import fs from 'node:fs';
+const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
+const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
+const EMAIL = String(process.env.V_EMAIL || '').trim();
+if (!EMAIL) { console.error('用法: V_EMAIL=xxx@gmail.com node ops/scripts/antigravity-validate.mjs'); process.exit(2); }
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+
+import { spawn } from 'node:child_process';
+function curlGet(url, timeoutSec = 25) {
+    return new Promise((resolve) => {
+        const c = spawn('curl', ['-s', '--max-time', String(timeoutSec), url]);
+        let out = '';
+        c.stdout.on('data', (d) => { out += d; });
+        c.on('exit', () => resolve(out));
+        c.on('error', () => resolve(''));
+    });
+}
+
+const AP = await import(ROOT + '/farm/core/account-profile.mjs');
+const AO = await import(ROOT + '/farm/core/antigravity-oauth.mjs');
+
+// 1) 读令牌
+const recs = fs.readFileSync(AO.TOKEN_FILE, 'utf8').split('\n').filter((l) => l.includes(EMAIL));
+if (!recs.length) { console.error('令牌文件里没有这个账号'); process.exit(2); }
+const rec = JSON.parse(recs[recs.length - 1]);
+log('令牌就绪 | eligibility=' + rec.eligibility + ' | project=' + (rec.project_id || '(空)'));
+if (!rec.access_token) { console.error('令牌记录里没有 access_token'); process.exit(2); }
+
+// 2) 取新票据
+const st = await AO.ensureProject({ accessToken: rec.access_token, version: '1.5.30', proxy: '', log: () => {} });
+if (st.eligibility === 'ready') {
+    log('已经是 ready 状态 | project=' + st.projectId + '，不需要再验证');
+    process.exit(0);
+}
+if (!st.validationUrl) { log('后端没给 validationUrl，eligibility=' + st.eligibility); process.exit(3); }
+const url = String(st.validationUrl);
+log('新票据已生成 | 目标=' + (() => { const m = url.match(/continue=([^&]+)/); return m ? decodeURIComponent(m[1]) : '(未解析)'; })());
+
+// 3) 取绑定出口（走账号注册时那条隧道）
+const exitSn = String(rec.exit || '').trim();
+let entry = '';
+if (exitSn) {
+    const raw = await curlGet(EDGE + '/api/v1/frontend/tunnels?limit=400');
+    try {
+        const items = JSON.parse(raw).items || [];
+        const hit = items.find((x) => x && x.sn === exitSn);
+        entry = (hit && hit.scanner_entry) || '';
+    } catch { /* ignore */ }
+    log('出口 SN=' + exitSn + ' | 隧道=' + (entry ? '已取到' : '未取到'));
+}
+if (process.env.NO_EXIT_PROXY !== '1' && !entry) { console.error('取不到绑定出口，停止（避免用本机 IP 触发风控）'); process.exit(5); }
+const proxy = process.env.NO_EXIT_PROXY === '1' ? null : entry.replace('socks5h://', 'socks5://');
+const P = { headless: false, humanize: true, os: 'windows' };
+let out;
+try {
+    out = await AP.openAccountBrowser({
+        email: EMAIL,
+        proxy,
+        options: P,
+        log,
+        nativeProfileId: rec.native_profile || null
+    });
+} catch (e) {
+    console.error('打开浏览器失败:', String((e && e.message) || e).slice(0, 200));
+    process.exit(4);
+}
+const session = out.session;
+const page = await session.getPage();
+log('浏览器已开 | profile=' + out.profileId);
+
+const readState = async () => {
+    const u = String(page.url() || '');
+    const title = await page.title().catch(() => '');
+    return { u, title };
+};
+
+// 4) 打开票据页
+await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch((e) => log('goto 异常: ' + String((e && e.message) || e).slice(0, 90)));
+await sleep(4000);
+
+let triedAgain = 0;
+let landed = '';
+for (let i = 0; i < 24; i += 1) {
+    const { u, title } = await readState();
+    const low = u.toLowerCase();
+
+    if (low.includes('auth_success') || low.includes('code-assist') || low.includes('developers.google.com')) {
+        landed = 'auth_success';
+        log('落点 ' + u.slice(0, 120) + ' | ' + title.slice(0, 60));
+        break;
+    }
+    if (low.includes('sessionexpired') || /not signed in/i.test(title)) {
+        if (triedAgain === 0) {
+            const btn = page.getByRole('button', { name: /try again|再试一次/i }).first();
+            const n = await btn.count().catch(() => 0);
+            if (n > 0) {
+                await btn.click({ timeout: 8000 }).catch(async () => {
+                    await page.evaluate(() => {
+                        const b = Array.from(document.querySelectorAll('button')).find((x) => /try again|再试一次/i.test(x.innerText || ''));
+                        if (b) b.click();
+                    }).catch(() => {});
+                });
+                triedAgain += 1;
+                log('点了 Try again');
+                await sleep(5000);
+                continue;
+            }
+        }
+        landed = 'session-expired';
+        break;
+    }
+    if (low.includes('/v3/signin') || /sign in/i.test(title) || low.includes('challenge')) {
+        landed = 'login-required';
+        log('落点 ' + u.slice(0, 120) + ' | ' + title.slice(0, 60));
+        break;
+    }
+    await sleep(2500);
+}
+
+if (!landed) landed = 'unknown';
+log('阶段结果: ' + landed + ' | 点过 Try again 次数=' + triedAgain);
+
+// 5) 回读资格
+const again = await AO.ensureProject({ accessToken: rec.access_token, version: '1.5.30', proxy: '', log: () => {} }).catch(() => null);
+log('资格回读: eligibility=' + (again && again.eligibility) + ' | project=' + ((again && again.projectId) || '(空)'));
+
+if (process.env.HOLD === '1') {
+    log('浏览器保持打开；退出：touch /tmp/hold_quit_' + (out.nativeProfileId || '') );
+    const quitFile = '/tmp/hold_quit_' + (out.nativeProfileId || '');
+    for (let i = 0; i < 600; i += 1) {
+        if (fs.existsSync(quitFile)) { log('收到退出指令'); break; }
+        await sleep(2000);
+    }
+    try { if (fs.existsSync(quitFile)) fs.unlinkSync(quitFile); } catch { /* ignore */ }
+    try { await session.stop(); log('浏览器已关'); } catch { /* ignore */ }
+}
+process.exit(0);

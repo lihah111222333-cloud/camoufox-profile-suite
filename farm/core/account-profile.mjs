@@ -726,7 +726,12 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         ...(normalizedLocale.length ? { locale: normalizedLocale } : {}),
     }, Boolean(effectiveProxy)));
     sanitizeStaleSessionKeepPrefsInProfileDir(profileId, baseLaunchOptions.profilesDir || null);
-    log('已关闭浏览器的每日追踪者 cookie 清理（privacy.purge_trackers.enabled=false）');
+    {
+        const purge = baseLaunchOptions.firefox_user_prefs && baseLaunchOptions.firefox_user_prefs['privacy.purge_trackers.enabled'];
+        log(purge === false
+            ? '已关闭浏览器的每日追踪者 cookie 清理（privacy.purge_trackers.enabled=false）'
+            : '注意：调用方把 privacy.purge_trackers.enabled 设为 ' + JSON.stringify(purge === undefined ? null : purge) + '，每日清理仍可能清掉 Google 登录态');
+    }
 
     try {
         const session = await createAndStartProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
@@ -931,6 +936,25 @@ export async function exitMeta(ip, { timeoutSec = 10, tries = 3 } = {}) {
             }
         } catch { /* 不是 JSON，重试 */ }
         if (!info) await new Promise((r) => setTimeout(r, 2000));
+    }
+    // ipinfo 免费额度会限流（2026-12-12 21:41 实测返回 429，所有出口都会被判成「查不到」）：
+    // 限流时退到 ip-api，它的 as 字段和 ipinfo 的 org 是同一种写法（如 AS45899 VNPT Corp），账本里的运营商字段可以直接比。
+    // 注意两家的城市命名不完全一致（同一条 FPT 线路一家写 Phan Rang-Tháp Chàm、一家写 Hanoi），
+    // 不一致时 judgeExit 会判成 foreign 而拦下，宁可错拦不放过。
+    if (!info) {
+        try {
+            const out = await new Promise((resolve) => {
+                const c = spawn('curl', ['-s', '--max-time', String(timeoutSec), 'http://ip-api.com/json/' + ip + '?fields=status,message,countryCode,regionName,city,as,isp,org']);
+                let s = '';
+                c.stdout.on('data', (d) => { s += d; });
+                c.on('exit', () => resolve(s));
+                c.on('error', () => resolve(''));
+            });
+            const j = JSON.parse(out);
+            if (j && j.status === 'success' && (j.as || j.city || j.isp)) {
+                info = { org: String(j.as || j.org || j.isp || ''), city: String(j.city || ''), region: String(j.regionName || ''), country: String(j.countryCode || ''), source: 'ip-api' };
+            }
+        } catch { /* 备用来源也不通：返回 null，调用方按 unknown 处理 */ }
     }
     if (info) _ipInfoCache.set(ip, info);
     return info;

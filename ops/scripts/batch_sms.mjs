@@ -16,16 +16,22 @@
 //   SKIP_GMAIL=1      绑完 2FA 就优雅收尾（不开 Gmail），之后用 uplevel-receive2.mjs 补 Gmail
 //   RECEIVE_UPLEVEL=1 ★完整流程：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，
 //                     然后 graceful 收尾并把登录态导出到账号专属路径 + 备份（RECEIVE_MAX_NUMBERS 默认 3，RECEIVE_WAIT_S 默认 150）
+//   RECOVERY_PHONE=1  号建成（Gmail 可用）之后，从号池取一个和出口同运营商的越南号码绑成恢复手机号；
+//                     验证码从那台设备读回（RECOVERY_WAIT_S 默认 150）。绑成功的号码归该账号专用，以后不再分配
 //   HOLD_AFTER_DONE=1 跑完不关浏览器：登录态落盘并导出后停在收件箱，可远程驾驶；
 //                     退出时往 /tmp/hold_quit_<profileId> 写一个文件，由本进程自己优雅收尾（不要从外面发信号）
 //   驾驶指令：/tmp/acct_cmd_<profileId>.json → 结果写 /tmp/acct_out_<profileId>.json（cmd: st / shot / goto / quit）
 //   STEP_GATE=1       在无 token 的检查点停下，等 /tmp/go_<检查点名> 出现再继续
 //   FORCE_SN=<SN>     指定出口隧道；VPHONE_GATE=1 时默认跟随 /tmp/.cloudphone_exit.json
 import fs from 'node:fs';
+
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
+
+// 凭据权威源：建号后必须同步密码/2FA 并回读校验（防止号建好但凭据丢失）
+const CRED = await import(ROOT + '/farm/core/credentials.mjs');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
 const LEDGER = ROOT + '/farm/state/accounts-qr.jsonl';
 // 用过的号都记在这里（600，farm/state 已 gitignore）：收码独占号、发信的目标号与发信设备，带结果与耗时
@@ -42,6 +48,8 @@ const V = await import(ROOT + '/farm/core/gmail-phone-verify.mjs');
 const F = await import(ROOT + '/farm/core/gmail-2fa.mjs');
 const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
+const RP = await import(ROOT + '/farm/core/recovery-phone.mjs');  // 恢复手机号：取号 / 读码 / 绑定
+const { edgeJson, releaseNumber, allocateFreshNumber } = RP;
 
 function sh(cmd, args) {
   return new Promise((resolve) => {
@@ -312,56 +320,6 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
 // 原理：让 Google 把 6 位验证码下发到我们独占的号，再从 /api/v1/sms/messages 读回来填入。
 // 与 uplevel-receive2.mjs 的区别：这里不新开浏览器、不注入导出的 cookie，用的是注册时的同一个会话。
 const ACCT_STATE_DIR = path.join(process.env.HOME || '', '.local/state/gmail-account-creator/profiles');
-const POOL_COUNTRY = process.env.POOL_COUNTRY || 'VN';
-
-/** 走 EDGE 调接口；502/非 JSON 按时间预算重试（中继 502 窗口实测 55~90 秒）。预算用尽返回 null，窗口内的空结果不当事实。 */
-async function edgeJson(method, p, body = null, budgetMs = 110000) {
-  const t0 = Date.now();
-  for (;;) {
-    const args = ['-s', '--max-time', '25'];
-    if (method !== 'GET') args.push('-X', method, '-H', 'content-type: application/json', '-d', JSON.stringify(body || {}));
-    const out = await new Promise((resolve) => { const c = spawn('curl', [...args, EDGE + p]); let s = ''; c.stdout.on('data', (d) => { s += d; }); c.on('exit', () => resolve(s)); c.on('error', () => resolve('')); });
-    let j = null;
-    try { j = JSON.parse(out); } catch { /* 非 JSON：边缘 502 的伪装页 */ }
-    if (j && j.kind !== 'edge') return j;
-    if (Date.now() - t0 > budgetMs) return null;
-    await sleep(8000);
-  }
-}
-
-async function releaseNumber(lease, reason, log) {
-  if (!lease || !lease.lease_id) return null;
-  const j = await edgeJson('POST', '/api/v1/sms/pool/release', { lease_id: lease.lease_id, device_id: lease.device_id, phone: lease.phone, country: lease.country || POOL_COUNTRY, reason }, null, 60000);
-  log('  释放 ' + lease.phone + '（' + reason + '）: ' + JSON.stringify(j).slice(0, 90));
-  return j;
-}
-
-const pickLease = (j) => (j && j.phone) ? { lease_id: j.lease_id, device_id: j.device_id, phone: j.phone, country: j.country || POOL_COUNTRY, expires_at: j.expires_at } : null;
-
-/** 独占取号，先验「这个号最近真的收到过短信」（默认 48 小时内有来件才用），不新鲜就退掉重取 */
-async function allocateFreshNumber(log) {
-  const tries = Number(process.env.RECEIVE_ALLOC_TRIES || 5);
-  for (let i = 1; i <= tries; i += 1) {
-    const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
-    if (!lease) { log('  第 ' + i + ' 次取号失败'); await sleep(4000); continue; }
-    const m = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=10', null, 30000);
-    const msgs = (m && m.messages) || [];
-    const newest = msgs.map((x) => String(x.created_at || '')).sort().pop() || '';
-    const ageH = newest ? (Date.now() - Date.parse(newest)) / 3600000 : Infinity;
-    // 近期收过 Google 验证码的号要排除：一个号验证过一个 Google 账号后，Google 就不再让它验证别的号
-    // （2026-12-12 实测：昨晚收过码的两个号，今天在填号页都被直接拒）
-    const g = msgs.find((x) => /google/i.test(String(x.message_text || '') + ' ' + String(x.contact_number || '')));
-    const gAgeD = g ? (Date.now() - Date.parse(String(g.created_at || ''))) / 86400000 : Infinity;
-    const stale = !(Number.isFinite(ageH) && ageH <= Number(process.env.RECEIVE_FRESH_H || 48));
-    const burnt = Boolean(g) && gAgeD <= Number(process.env.RECEIVE_GOOGLE_COOLDOWN_D || 30);
-    log('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (burnt ? ' | ' + gAgeD.toFixed(1) + ' 天内收过 Google 验证码，排除' : ''));
-    recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : burnt ? 'skipped-google-used' : 'ok' });
-    if (!stale && !burnt) return lease;
-    await releaseNumber(lease, 'cancelled', log);
-  }
-  // 都不新鲜：再取一个直接用（取号是随机的，拿不回刚退掉的那个）
-  return pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
-}
 
 const bodyText = (page) => page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 400)).catch(() => '');
 
@@ -537,7 +495,14 @@ function holdUntilQuit(page, profileId, saveState, log) {
       if (c.cmd === 'quit') { askQuit(); writeOut({ done: 'quit' }); return; }
       if (c.cmd === 'shot') { await page.screenshot({ path: c.path || '/tmp/hold_shot.png' }).catch(() => {}); writeOut({ done: 'shot', ...(await st()) }); return; }
       if (c.cmd === 'goto') { await page.goto(c.url, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {}); await page.waitForTimeout(c.wait || 9000); writeOut({ done: 'goto', ...(await st()) }); return; }
-      writeOut({ done: c.cmd || 'st', ...(await st()) });
+      if (c.cmd === 'recovery-phone') {
+        // 驻留期间补绑恢复手机号：{ id, cmd: 'recovery-phone', account, exit: { org }, totp }
+        try {
+          const rec = await RP.bindRecoveryPhone(page, log, { account: c.account || null, exit: c.exit || null, totp: c.totp || null, ui: { typeInto, clickButton, waitPathSettled, pagePath, bodyText }, generateTotp: F.generateTotp });
+          writeOut({ done: 'recovery-phone', ok: rec.ok, result: rec.result, phone: rec.phone, carrier: rec.carrier, exitCarrier: rec.exitCarrier, pageText: rec.pageText || '', risk: rec.risk || '', steps: rec.steps.slice(-8) });
+        } catch (e) { writeOut({ done: 'recovery-phone', ok: false, error: String((e && e.message) || e).slice(0, 160) }); }
+        return;
+      }      writeOut({ done: c.cmd || 'st', ...(await st()) });
     } catch (e) { writeOut({ error: String((e && e.message) || e).slice(0, 140) }); }
   }, 1000);
   const saver = setInterval(() => { saveState().catch(() => null); }, 120000);
@@ -636,7 +601,21 @@ async function runOne(idx, exit) {
     // RECEIVE_UPLEVEL=1：绑完 2FA 不关浏览器，在同一窗口里开 Gmail，用「收码」过 upleveling，再优雅收尾
     if (process.env.RECEIVE_UPLEVEL === '1') {
       const up = await passUplevelByReceive(pa, (m) => log('#' + idx + ' ' + m), email);
-      fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+      // RECOVERY_PHONE=1：号建成后，从号池取一个和出口同运营商的号绑成恢复手机号（只发一次验证码，风控页即停）
+      let rec = null;
+      if (up.ok && process.env.RECOVERY_PHONE === '1') {
+        try { rec = await RP.bindRecoveryPhone(pa, (m) => log('#' + idx + ' ' + m), { account: email, exit, totp, ui: { typeInto, clickButton, waitPathSettled, pagePath, bodyText }, generateTotp: F.generateTotp }); }
+        catch (e) { rec = { ok: false, result: 'error', error: String((e && e.message) || e).slice(0, 160) }; }
+        log('#' + idx + ' === 恢复手机号 ' + ((rec && rec.ok) ? '已绑定 ✅ ' + (rec.phone || '') : '未绑定: ' + ((rec && rec.result) || '')) + ' ===');
+      }
+      fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, recoveryPhone: (rec && rec.phone) || '', recoveryPhoneDevice: (rec && rec.deviceId) || '', recoveryPhoneCarrier: (rec && rec.carrier) || '', recoveryPhoneResult: (rec && rec.result) || '', identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+      // 凭据硬闸门：号建好后立刻把密码/2FA 同步进权威源，并回读校验
+      try {
+        CRED.persistCredentials({ email, password, totpSecret: totp || '', exit: exit.sn, profileId: A.profileId || profileId });
+      } catch (e) {
+        log('#' + idx + ' ⚠ 凭据落盘失败 ' + email + ': ' + String((e && e.message) || e).slice(0, 100));
+        try { fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, stage: 'cred-persist-failed', error: String((e && e.message) || e).slice(0, 160) }) + '\n', { mode: 0o600 }); } catch { /* ignore */ }
+      }
       log('#' + idx + ' === ' + email + ' 收码过 upleveling ' + (up.ok ? '成功，Gmail 可用 ✅' : '未过: ' + (up.reason || '')) + ' ===');
       if (process.env.HOLD_AFTER_DONE === '1') {
         // 跑完不关浏览器：先把登录态落盘并导出，再停在当前页；退出指令到了才交回 finally 优雅收尾

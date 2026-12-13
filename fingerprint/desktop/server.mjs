@@ -610,6 +610,11 @@ import {
     writeProfileMetadata,
     prepareNativeLogs,
     acquireProfileLease,
+    acquireProfileDeletionStaging,
+    assertProfileLease,
+    inspectProfileForDeletion,
+    stageProfileDeletion,
+    removeStagedProfileDeletions,
     acquireProfileTrafficDeletionLease,
     PRIVATE_NATIVE_LOG,
     releaseProfileLease
@@ -11654,6 +11659,12 @@ const CLOUD_MODE = process.env.CAMOUFOX_CLOUD_MODE === '1';
 const IS_CLIENT_EDITION = !CLOUD_MODE && String(process.env.CAMOUFOX_EDITION || '').trim().toLowerCase() === 'client';
 const EFFECTIVE_EDITION = IS_CLIENT_EDITION ? 'client' : 'admin';
 const STRICT_NO_DIRECT_EGRESS = process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS === '1' || CLOUD_MODE;
+const localProfileManagement = !CLOUD_MODE && !IS_CLIENT_EDITION && HOST === '127.0.0.1'
+    && process.env.CAMOUFOX_UI_DESKTOP === '1' && ['darwin', 'linux'].includes(process.platform);
+const localBrowsingDesktop = !STRICT_NO_DIRECT_EGRESS && HOST === '127.0.0.1' && process.env.CAMOUFOX_UI_DESKTOP === '1';
+const browsingLabels = process.env.CAMOUFOX_BROWSING_SETTINGS_PG_URL
+    ? (await import('./browsing-labels.mjs')).createBrowsingLabels({ env: process.env, localDesktop: localBrowsingDesktop })
+    : null;
 const STUDIO_INTERNAL_TOKEN = String(process.env.STUDIO_INTERNAL_TOKEN || '').trim();
 
 let _localCloudSync = null;
@@ -12371,9 +12382,10 @@ function flushPendingStateSync() {
     }
     if (!pendingStateSnapshot) return;
     const stateToWrite = pendingStateSnapshot;
-    pendingStateSnapshot = null;
     const file = stateFilePath();
     writePrivateFile(file, JSON.stringify(stateToWrite, null, 2) + '\n', { requireOwner: true });
+    // A failed atomic replacement must not let loadState evict unsaved changes.
+    pendingStateSnapshot = null;
     cachedStateSingleton = stateToWrite;
     cachedStateFileSig = readFileStatSig(file);
 }
@@ -12971,6 +12983,7 @@ function serializeProfile(state, p, activeSet) {
         id: p.id,
         origin: 'local',
         shared_with: 0,
+        local_profile_managed: isManagedLocalProfile(p),
         project_id: project ? project.id : null,
         project_name: project ? project.name : null,
         serial_number: Number.isInteger(p.serial_number) ? p.serial_number : undefined,
@@ -15776,6 +15789,7 @@ const ALLOWED_UI_PREF_KEYS = new Set([
 
 const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
     'shell_state',
+    'browsing_labels',
     'check_update',
     'install_update',
     'update_progress',
@@ -16112,7 +16126,194 @@ function resetAdminGateRateLimitForTests() {
     adminGateRuntime.reverifyInFlight = null;
 }
 
-async function handleRpc(method, params = {}) {
+function isManagedLocalProfile(profile) {
+    return localProfileManagement && profile?.origin === 'local' && profile.shared_with === 0;
+}
+
+function localProfileConflict() {
+    return new RpcError(409, 'Cannot verify the local profile directory or its ownership.', 'local_profile_unverified');
+}
+
+function checkLocalProfileIdle(location) {
+    const { id, profileDir } = location;
+    if (activeLocalProcesses.has(id) || inFlightLaunches.has(id) || getActiveProfileIds().includes(id)) {
+        throw new RpcError(409, 'Close the profile first.', 'local_profile_busy');
+    }
+    // Do not use the cached UI status: failed process enumeration must block deletion.
+    const output = execFileSync('/bin/ps', ['-ww', '-axo', 'pid=,args='], {
+        encoding: 'utf8', timeout: 2000, maxBuffer: 4 * 1024 * 1024
+    });
+    if (!output.trim()) throw localProfileConflict();
+    if (output.includes(`${profileDir}/`) || output.includes(`/profiles/${id}/browser-data`)
+        || parsePsOutputToProfileMap(output).has(id)) {
+        throw new RpcError(409, 'Close the profile first.', 'local_profile_busy');
+    }
+}
+
+function ownedLocalDirectory(dir) {
+    const stat = fs.lstatSync(dir, { bigint: true });
+    if (!stat.isDirectory() || stat.uid !== BigInt(process.geteuid()) || (stat.mode & 0o022n)
+        || fs.realpathSync.native(dir) !== dir) throw localProfileConflict();
+    return stat;
+}
+
+function checkLocalDeletionTree(dir, device) {
+    const pending = [dir];
+    while (pending.length) {
+        const current = pending.pop();
+        const stat = fs.lstatSync(current, { bigint: true });
+        if (stat.dev !== device || stat.uid !== BigInt(process.geteuid()) || (stat.mode & 0o022n)) {
+            throw localProfileConflict();
+        }
+        if (stat.isDirectory()) {
+            for (const entry of fs.readdirSync(current)) pending.push(path.join(current, entry));
+        } else if (!stat.isFile() || stat.nlink !== 1n) {
+            throw localProfileConflict();
+        }
+    }
+}
+
+// Keep the existing state object alive for other in-flight RPCs. Publish the
+// new fields only after the complete replacement file has been written.
+function commitLocalProfile(state, changes, action, id) {
+    flushPendingStateSync();
+    const next = { ...state, ...changes, audit: [...state.audit] };
+    appendAudit(next, action, id);
+    const file = stateFilePath();
+    writePrivateFile(file, JSON.stringify(next, null, 2) + '\n', { requireOwner: true });
+    Object.assign(state, changes, { audit: next.audit });
+    cachedStateFileSig = readFileStatSig(file);
+}
+
+function manageLocalProfile(state, profilesDir, method, params, desktopPage) {
+    if (!localProfileManagement || !desktopPage) {
+        throw new RpcError(403, 'Local desktop only.', 'local_profile_invalid');
+    }
+    const edit = method === 'update_local_profile_display';
+    const restore = method === 'restore_profile';
+    const purge = method === 'purge_local_profile';
+    const allowed = edit ? ['id', 'name', 'project_id'] : restore ? ['id', 'origin'] : ['id', 'confirm_id'];
+    const { id } = params;
+    const invalid = () => new RpcError(400, 'Invalid local profile request.', 'local_profile_invalid');
+    if (typeof id !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/.test(id)
+        || Object.keys(params).some(key => !allowed.includes(key))
+        || (!edit && !restore && params.confirm_id !== id)) throw invalid();
+    const profile = (purge || restore ? state.trash : state.profiles).find(p => p.id === id);
+    if (!isManagedLocalProfile(profile) || profile.lock || profile.running
+        || [...state.profiles, ...state.trash].filter(p => p.id === id).length !== 1) throw localProfileConflict();
+    if (edit && (typeof params.name !== 'string' || !params.name.trim() || [...params.name.trim()].length > 80
+        || /\p{Cc}/u.test(params.name) || (params.project_id !== null && (typeof params.project_id !== 'string'
+            || !state.projects.some(p => p.id === params.project_id && p.origin === 'local'))))) throw invalid();
+    const target = profile.localDeletion;
+    if ((purge || restore) && (!target || target.id !== id || (restore && target.pending))) throw localProfileConflict();
+    let pending = Boolean(target?.pending);
+    const leases = [];
+    const releaseAll = () => {
+        let failed = false;
+        while (leases.length) {
+            const held = leases.pop();
+            try {
+                releaseProfileLease(held);
+            } catch (error) {
+                // Retry transient I/O once with the same owner token. Never
+                // remove the lock by pathname or retry an ownership error.
+                if (!['EIO', 'EINTR', 'EBUSY', 'ENOSPC'].includes(error?.code)) {
+                    failed = true;
+                    continue;
+                }
+                try { releaseProfileLease(held); } catch { failed = true; }
+            }
+        }
+        if (failed) throw localProfileConflict();
+    };
+    try {
+        const location = locateProfile(id, profilesDir);
+        if (location.profilesDir !== profilesDir || path.resolve(getRawDefaultProfilesDirectory()) !== profilesDir) {
+            throw localProfileConflict();
+        }
+        const root = ownedLocalDirectory(profilesDir);
+        checkLocalProfileIdle(location);
+        const lease = acquireProfileLease(location);
+        leases.push(lease);
+        const exists = fs.lstatSync(location.profileDir, { throwIfNoEntry: false });
+        let identity;
+        if (exists) {
+            const stat = ownedLocalDirectory(location.profileDir);
+            if (stat.dev !== root.dev || target?.detached) throw localProfileConflict();
+            identity = inspectProfileForDeletion(location);
+            if (!identity || identity.dev !== stat.dev || identity.ino !== stat.ino
+                || typeof identity.generation !== 'string' || !identity.generation
+                || (target && (target.dev !== String(identity.dev) || target.ino !== String(identity.ino)
+                    || target.generation !== identity.generation))) throw localProfileConflict();
+            if (!edit && !restore) {
+                checkLocalDeletionTree(location.profileDir, root.dev);
+                leases.push(acquireProfileTrafficDeletionLease(location.profileDir));
+            }
+        } else {
+            if (!purge || !pending || !target.generation) throw localProfileConflict();
+            identity = { dev: BigInt(target.dev), ino: BigInt(target.ino), generation: target.generation };
+            if (identity.dev !== root.dev) throw localProfileConflict();
+        }
+        assertProfileLease(lease);
+        if (edit) {
+            const updated = { ...profile, name: params.name.trim(), project_id: params.project_id };
+            commitLocalProfile(state, { profiles: state.profiles.map(p => p === profile ? updated : p) }, 'profile.display', id);
+        } else if (restore) {
+            const { deleted_at, localDeletion, ...restored } = profile;
+            commitLocalProfile(state, { trash: state.trash.filter(p => p !== profile), profiles: [restored, ...state.profiles] }, 'profile.restore', id);
+        } else if (!purge) {
+            const localDeletion = { id, dev: String(identity.dev), ino: String(identity.ino), generation: identity.generation };
+            const removed = { ...profile, deleted_at: new Date().toISOString(), localDeletion };
+            commitLocalProfile(state, { profiles: state.profiles.filter(p => p !== profile), trash: [removed, ...state.trash] }, 'profile.trash', id);
+        } else {
+            const staging = acquireProfileDeletionStaging(location);
+            leases.push(staging.lease);
+            const mark = (detached) => commitLocalProfile(state, {
+                trash: state.trash.map(p => p.id !== id ? p : { ...p, localDeletion: { ...target, pending: true, detached } })
+            }, 'profile.purge.pending', id);
+            if (exists) {
+                checkLocalProfileIdle(location);
+                assertProfileLease(lease);
+                if (!pending) mark(false);
+                pending = true;
+                stageProfileDeletion(location, staging, identity, lease);
+            }
+            // Only the exact captured inode may be removed. A failed recursive
+            // removal can be resumed even after its profile.json was removed.
+            const staged = fs.readdirSync(staging.directory).filter(name => name.startsWith(staging.prefix));
+            if (staged.length > 1 || (!staged.length && !target.detached)) throw localProfileConflict();
+            if (staged.length) {
+                const dir = path.join(staging.directory, staged[0]);
+                const stat = ownedLocalDirectory(dir);
+                if (stat.dev !== identity.dev || stat.ino !== identity.ino) throw localProfileConflict();
+                checkLocalDeletionTree(dir, root.dev);
+                if (!target.detached) mark(true);
+                if (!removeStagedProfileDeletions(staging, identity)) throw localProfileConflict();
+            }
+            if (fs.lstatSync(location.profileDir, { throwIfNoEntry: false })) throw localProfileConflict();
+            // Keep the durable pending marker on any cleanup failure.
+            releaseAll();
+            const credentials = { ...state.credentials };
+            const cookies = { ...state.cookies };
+            delete credentials[id];
+            delete cookies[id];
+            commitLocalProfile(state, { trash: state.trash.filter(p => p.id !== id), credentials, cookies }, 'profile.purge', id);
+        }
+        return { ok: true };
+    } catch (error) {
+        if (pending) throw new RpcError(409, 'Deletion incomplete. Refresh trash and retry this item.', 'local_profile_partial');
+        if (error instanceof RpcError) throw error;
+        if (error?.code === 'ERR_CAMOUFOX_PROFILE_BUSY') throw new RpcError(409, 'Profile is leased.', 'local_profile_busy');
+        throw localProfileConflict();
+    } finally {
+        try { releaseAll(); } catch (error) {
+            if (pending) throw new RpcError(409, 'Deletion incomplete. Refresh trash and retry this item.', 'local_profile_partial');
+            throw error;
+        }
+    }
+}
+
+async function handleRpc(method, params = {}, desktopPage = false) {
     if (IS_CLIENT_EDITION && !CLIENT_EDITION_ALLOWED_RPC_METHODS.has(method)) {
         throw new RpcError(403, `客户端版本不支持管理员本地 RPC: ${method}`, 'client_edition_rpc_forbidden');
     }
@@ -16121,6 +16322,10 @@ async function handleRpc(method, params = {}) {
     const adminGateSession = adminGateRequired ? getValidAdminGateSession(state) : null;
     if (adminGateRequired && !adminGateSession && !ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS.has(method)) {
         throw new RpcError(401, '请先使用管理员账号登录解锁管理端。', 'admin_gate_locked');
+    }
+    if (method === 'browsing_labels') {
+        if (!browsingLabels) throw new RpcError(403, 'Browsing labels disabled');
+        return browsingLabels.run(params, desktopPage);
     }
     if (adminGateRequired && adminGateSession && method === 'shell_state') {
         void reverifyAdminGateSessionOnline(state).catch(() => {});
@@ -16146,6 +16351,11 @@ async function handleRpc(method, params = {}) {
                 mode: 'local',
                 edition: EFFECTIVE_EDITION,
                 local_runner_ready: !CLOUD_MODE,
+                local_profile_management: Boolean(localProfileManagement && (!adminGateRequired || adminGateSession)),
+                local_browsing: localBrowsingDesktop,
+                browsing_labels: Boolean(browsingLabels?.enabled && (!adminGateRequired || adminGateSession)),
+                firefox_menu: localBrowsingDesktop && process.env.CAMOUFOX_FIREFOX_MENU === '1',
+                firefox_workspaces: localBrowsingDesktop && process.env.CAMOUFOX_FIREFOX_WORKSPACES === '1',
                 agent_ready: true,
                 core_ready: true,
                 core_problem: null,
@@ -16750,8 +16960,16 @@ async function handleRpc(method, params = {}) {
             return { created, failed: [] };
         }
 
+        case 'update_local_profile_display':
+        case 'delete_local_profile':
+        case 'purge_local_profile':
+            return manageLocalProfile(state, profilesDir, method, params, desktopPage);
+
         case 'delete_profile': {
             const idx = state.profiles.findIndex((p) => p.id === params.id);
+            if (desktopPage && isManagedLocalProfile(state.profiles[idx])) {
+                throw new RpcError(409, 'Use the individual local trash action.', 'local_profile_invalid');
+            }
             if (idx === -1) throw new RpcError(404, 'Profile not found.');
             if (activeSet.has(params.id)) {
                 throw new RpcError(409, 'Close the running profile before deleting it.');
@@ -16765,11 +16983,19 @@ async function handleRpc(method, params = {}) {
         }
 
         case 'trash':
-            return state.trash.map((p) => serializeProfile(state, p, activeSet));
+            return state.trash.map((p) => ({
+                ...serializeProfile(state, p, activeSet),
+                deleted_at: p.deleted_at ?? null,
+                local_purge_allowed: isManagedLocalProfile(p) && Boolean(p.localDeletion),
+                local_purge_pending: Boolean(p.localDeletion?.pending)
+            }));
 
         case 'restore_profile': {
             const idx = state.trash.findIndex((p) => p.id === params.id);
             if (idx === -1) throw new RpcError(404, 'Profile not found in trash.');
+            if (state.trash[idx].localDeletion) {
+                return manageLocalProfile(state, profilesDir, method, params, desktopPage);
+            }
             const [restored] = state.trash.splice(idx, 1);
             delete restored.deleted_at;
             state.profiles.unshift(restored);
@@ -16781,6 +17007,9 @@ async function handleRpc(method, params = {}) {
         case 'purge_profile': {
             const idx = state.trash.findIndex((p) => p.id === params.id);
             if (idx === -1) throw new RpcError(404, 'Profile not found in trash.');
+            if (state.trash[idx].localDeletion || (desktopPage && isManagedLocalProfile(state.trash[idx]))) {
+                throw new RpcError(409, 'Use the individual local purge action.', 'local_profile_invalid');
+            }
             const [purged] = state.trash.splice(idx, 1);
             try {
                 await deleteCamoufoxProfile(purged.id, { profilesDir });
@@ -22117,7 +22346,9 @@ const server = http.createServer(async (req, res) => {
             if (!method || typeof method !== 'string') {
                 throw new RpcError(400, 'Missing RPC method name.');
             }
-            const result = await handleRpc(method, rpcParams);
+            const desktopOrigin = `http://127.0.0.1:${getBoundServerPort()}`;
+            const desktopPage = req.headers.origin === desktopOrigin && req.headers.referer === `${desktopOrigin}/`;
+            const result = await handleRpc(method, rpcParams, desktopPage);
             const extraHeaders = {};
             let cleanResult = result;
             if (result && typeof result === 'object' && ('_setCloudCookie' in result || '_clearCloudCookie' in result)) {
@@ -22144,7 +22375,7 @@ const server = http.createServer(async (req, res) => {
             }
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
-            if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && err?.code !== 'update_in_progress') {
+            if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress') {
                 try {
                     const telemetryParams = (rpcMethod === 'cloud_sync_login' || rpcMethod === 'admin_gate_login')
                         ? { username: rpcParams?.username || null, password: '[redacted]' }

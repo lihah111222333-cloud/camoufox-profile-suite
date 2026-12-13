@@ -164,3 +164,15 @@ knock 502       → "upstream_knock_failed" "ttl_sec=600" "PartOf"
 - 修复：farm/core/account-profile.mjs 的 mergeSessionKeepPrefs，所有账号浏览器启动时带 privacy.purge_trackers.enabled=false 和 privacy.bounceTrackingProtection.mode=0。不改 cookieBehavior=5。
 - 验证：无账号对照（默认 → 空闲满 3 分钟被清；带修复 → 空闲任务照常触发、cookie 保住）；真实账号 yki539039 带修复打开，idle-daily 17:50:41 触发，登录态完好。
 - 完整分析：docs/COOKIE-PURGE-ANALYSIS.md。更彻底的做法是让 Firefox 数据目录按 id 持久化，未做。
+
+### 2026-12-12 追加：恢复手机号的尝试与规矩
+- 工具：farm/core/recovery-phone.mjs（取号 / 读码 / 绑定，绑成功的号码归账号专用，取号函数以后会跳过）；ops/scripts/recovery-phone.mjs（V_EMAIL=… [HOLD=1]，按 id 打开账号去绑）；batch_sms 加 RECOVERY_PHONE=1 在建号会话里绑，驻留期间可用驾驶指令 recovery-phone 补绑。
+- 实测 acak338369：注册流程里的恢复步骤只有「Add recovery email」，没有手机号。走账号页 myaccount.google.com/phone（入口按钮叫 Add now）属于敏感页，建号后十几分钟打开会被要求「Verify it's you」，这个新号直接给了 reCAPTCHA，按规矩即停，冷却 24 小时。
+- 规矩：刚建好的号不要立刻打开账号设置类敏感页；要绑恢复手机号，等号稳定以后再做，或者等 Google 在重登时主动让填恢复信息时填（zwh238729 就是那样过的）。
+
+### 2026-12-12 追加：反重力（Antigravity）RT 工具
+- farm/core/antigravity-oauth.mjs：Google OAuth 授权链接、本机回环回调（state 一次性 + 恒定时间比对，错 state 只拒当次）、换令牌 / 刷新 / userinfo、反重力后端 loadCodeAssist / onboardUser / fetchAvailableModels 与资格判断。参数照 cockpit-tools 的 oauth.rs、oauth_server.rs、unified_account_antigravity_provider.rs 移植。HTTP 走 curl，密钥与令牌经标准输入，不进进程参数和日志。
+- ops/scripts/antigravity-rt.mjs：V_EMAIL=… [HOLD=1] [NO_EXIT_PROXY=1] [GATEWAY_DIR=…]。出口判定 → 按 id 打开账号浏览器 → 在账号浏览器里过授权页 → 收授权码 → 换令牌 → 核对身份 → 开通项目 → 令牌写 farm/state/antigravity-tokens.jsonl（600，不含密码和 2FA）→ 账本记 antigravity-oauth 事件。
+- 客户端密钥不落仓库：运行时读环境变量 ANTIGRAVITY_OAUTH_CLIENT_SECRET，或读本机 cockpit-tools 源码（COCKPIT_TOOLS_DIR）。
+- 结果三态分开：token（拿到 rt）/ identity（userinfo 是目标账号）/ eligibility（ready / verification / ineligible / unknown）。风控页即停；身份不对不落库。
+- 状态：无账号自测通过；真号授权页（同意按钮文案、账号选择页）与资格尚未实测。

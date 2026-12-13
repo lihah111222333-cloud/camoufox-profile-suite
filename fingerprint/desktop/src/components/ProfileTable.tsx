@@ -3,6 +3,7 @@
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { flag } from "../flag";
+import { canManage, managed } from "../localProfile";
 import { useI18n } from "../i18n";
 import { Icon, IconButton } from "./Icon";
 import type { Me, Profile } from "../api";
@@ -117,6 +118,7 @@ export function ProfileTable({
   onLaunch,
   onStop,
   onEdit,
+  onEditDisplay,
   onEditProxy,
   onCheckProxy,
   onRotateProxy,
@@ -148,6 +150,7 @@ export function ProfileTable({
   /** Local mode only: with a server, editing belongs where the permissions
    *  live, and that screen does not exist yet. */
   onEdit?: (p: Profile) => void;
+  onEditDisplay?: (p: Profile) => void;
   /** Opens the profile editor on its saved-proxy tab. */
   onEditProxy?: (p: Profile) => void;
   /** Checks the proxy assigned to a visible profile. */
@@ -498,6 +501,14 @@ export function ProfileTable({
                     </span>
                   )}
                 </div>
+                {onEditDisplay && managed(p) && canEdit && (
+                  <button type="button" className="ghost" style={{ padding: "2px 0", fontSize: 12 }}
+                    disabled={busy || !canManage(p, "edit", starting)}
+                    title={starting || locked || open ? t("row.closeFirst") : undefined}
+                    onClick={() => onEditDisplay(p)}>
+                    {isZh ? "名称与分组" : "Name & project"}
+                  </button>
+                )}
                 {p.tags.length > 0 && (
                   <div className="tags">{p.tags.map((t) => <span key={t}>{t}</span>)}</div>
                 )}
@@ -860,8 +871,8 @@ export function ProfileTable({
                     icon="trash"
                     danger
                     label={t("row.delete")}
-                    title={open ? t("row.closeFirst") : t("row.delete")}
-                    disabled={busy || open}
+                    title={open || starting || locked ? t("row.closeFirst") : t("row.delete")}
+                    disabled={busy || open || (managed(p) && (!onEditDisplay || !canManage(p, "trash", starting)))}
                     onClick={() => onDelete(p)}
                   />
                 )}

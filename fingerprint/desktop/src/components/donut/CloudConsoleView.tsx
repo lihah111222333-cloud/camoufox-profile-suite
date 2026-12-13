@@ -6,18 +6,21 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, type CloudGatewayConfig, type CloudLocalStatus, type CloudProbeResult, type UpdateProgress } from "../../api";
 import { CloudSyncModal } from "./CloudSyncModal";
+import { LocalBrowsing } from "../LocalBrowsing";
 
 export function CloudConsoleView({
   isZh,
   fullScreen = false,
   version,
   workspaceMode,
+  localBrowsing,
   onSwitchWorkspaceMode,
 }: {
   isZh: boolean;
   fullScreen?: boolean;
   version?: string;
   workspaceMode?: "admin" | "user";
+  localBrowsing?: { labels: boolean; menu: boolean; workspaces: boolean };
   onSwitchWorkspaceMode?: (mode: "admin" | "user") => void;
 }) {
   const shortVersion = version ? `v${version.split(" ")[0].replace(/^v/i, "")}` : "";
@@ -520,6 +523,7 @@ export function CloudConsoleView({
                 ? (isZh ? "敲门放行中…" : "Knocking…")
                 : (isZh ? "🔔 5 秒敲门并连接" : "🔔 5s Knock & Connect")}
             </button>
+            {fullScreen && localBrowsing && <LocalBrowsing isZh={isZh} {...localBrowsing} />}
             {!fullScreen && (
               <button
                 type="button"

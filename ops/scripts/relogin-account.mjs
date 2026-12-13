@@ -3,6 +3,7 @@
 // 用法:
 //   V_EMAIL=xxx node ops/scripts/relogin-account.mjs            密码和 2FA 密钥从账本读，不进日志
 //   V_EMAIL=xxx HOLD=1 node ops/scripts/relogin-account.mjs     成功后不关浏览器；退出写 /tmp/hold_quit_<原生profile>
+//   加 HOLD_ANY=1：停在验证页时也不关浏览器，方便人看现场
 //
 // 规则:
 //   1) 出口先过判定：隧道必须和账本一致，地址可在同运营商同城市内漂移；不过就拒绝（V_ALLOW_IP_CHANGE=1 才放行）
@@ -67,49 +68,38 @@ try {
       if (risk) { out.result = 'stopped-before-login'; out.risk = risk; }
       else if (!PASS || !SECRET) { out.result = 'need-login-no-creds'; }
       else {
-        // 只登录这一次：点账号 → 密码 → TOTP
-        const chip = page.getByText(EMAIL, { exact: false }).first();
-        if (await chip.count().catch(() => 0)) { await chip.click().catch(() => {}); await page.waitForTimeout(6000); }
-        const idInput = page.locator('input[type="email"]').first();
-        if (!(await page.locator('input[type="password"]').count().catch(() => 0)) && await idInput.count().catch(() => 0)) {
-          await idInput.fill(EMAIL).catch(() => {});
-          await page.getByRole('button', { name: /^Next$/ }).first().click().catch(() => {});
-          await page.waitForTimeout(6000);
+        // 只登录这一次，按页面一步步走：账号选择页点账号 → 「确认账号」页点 Next → 密码 → 2FA。
+        // 人机验证页出现即停（不碰验证码），其余验证页（手机号 / 恢复邮箱 / 扫码）也停。每一步打一行日志。
+        let acted = 0, stale = 0;
+        for (let step = 0; step < 12 && acted < 5 && stale < 3; step += 1) {
+          const p = await path();
+          if (/mail\/u\//.test(p)) break;
+          const risk = await riskNow();
+          if (risk) { out.result = /recaptcha/i.test(risk) ? 'stopped-recaptcha' : 'stopped-risk'; out.risk = risk; break; }
+          let did = '';
+          const chip = page.getByText(EMAIL, { exact: false }).first();
+          if (/accountchooser/.test(p) && await chip.count().catch(() => 0)) { await chip.click().catch(() => {}); did = 'account'; }
+          const idInput = page.locator('input[type="email"]').first();
+          if (!did && await idInput.count().catch(() => 0)) { await idInput.fill(EMAIL).catch(() => {}); await page.getByRole('button', { name: /^Next$/ }).first().click().catch(() => {}); did = 'email'; }
+          const pw = page.locator('input[type="password"]').first();
+          if (!did && await pw.count().catch(() => 0)) { await pw.fill(PASS).catch(() => {}); await page.getByRole('button', { name: /^Next$/ }).first().click().catch(() => {}); did = 'password'; }
+          const ti = page.locator('input#totpPin, input[name="totpPin"], input[inputmode="numeric"]').first();
+          if (!did && await ti.count().catch(() => 0)) { await ti.fill(F.generateTotp(SECRET)).catch(() => {}); await page.getByRole('button', { name: /^(Next|Verify)$/ }).first().click().catch(() => {}); did = 'totp'; }
+          const nextBtn = page.getByRole('button', { name: /^Next$/ }).first();
+          if (!did && /confirmidentifier/.test(p) && await nextBtn.count().catch(() => 0)) { await nextBtn.click().catch(() => {}); did = 'next'; }
+          log('登录步骤 ' + (step + 1) + ' | ' + p + ' → ' + (did || '没有可操作项') + ' | ' + (await body()).slice(0, 90));
+          if (did) { acted += 1; stale = 0; await page.waitForTimeout(7000); } else { stale += 1; await page.waitForTimeout(4000); }
         }
-        const pw = page.locator('input[type="password"]').first();
-        if (!(await pw.count().catch(() => 0))) { const r2 = await riskNow(); out.result = 'stopped-no-password-field'; out.risk = r2 || ('@ ' + await path()); }
-        else {
-          await pw.fill(PASS).catch(() => {});
-          await page.getByRole('button', { name: /^Next$/ }).first().click().catch(() => {});
-          await page.waitForTimeout(9000);
-          const risk2 = await riskNow();
-          if (risk2) { out.result = 'stopped-after-password'; out.risk = risk2; }
-          else {
-            let totpOk = false;
-            for (let i = 0; i < 8 && !totpOk; i += 1) {
-              const ti = page.locator('input#totpPin, input[name="totpPin"], input[type="tel"]').first();
-              if (await ti.count().catch(() => 0)) {
-                await ti.fill(F.generateTotp(SECRET)).catch(() => {});
-                await page.getByRole('button', { name: /^(Next|Verify)$/ }).first().click().catch(() => {});
-                totpOk = true;
-              } else { await page.waitForTimeout(4000); }
-            }
-            if (!totpOk) { const r3 = await riskNow(); out.result = 'stopped-no-totp-field'; out.risk = r3 || ('@ ' + await path()); }
-            else {
-              await page.waitForTimeout(12000);
-              const p2 = await settle();
-              log('登录后: ' + p2);
-              const risk3 = await riskNow();
-              if (/mail\/u\//.test(p2)) { out.result = 'inbox-by-login'; out.path = p2; }
-              else { out.result = 'blocked'; out.risk = risk3 || ('@ ' + p2); }
-            }
-          }
-        }
+        const pEnd = await settle();
+        const riskEnd = await riskNow();
+        log('登录后: ' + pEnd + (riskEnd ? ' | ' + riskEnd : ''));
+        if (/mail\/u\//.test(pEnd)) { out.result = 'inbox-by-login'; out.risk = ''; }
+        else if (!out.result || out.result === 'unknown') { out.result = 'blocked'; out.risk = riskEnd || ('@ ' + pEnd); }
       }
     }
     out.path = await path(); out.title = String(await page.title().catch(() => ''));
     if (out.result !== 'inbox-by-cookies' && out.result !== 'inbox-by-login') { try { await page.screenshot({ path: '/tmp/relogin-' + EMAIL.replace(/[^a-zA-Z0-9]/g, '_') + '.png' }); } catch { /* ignore */ } }
-    if (HOLD && (out.result === 'inbox-by-cookies' || out.result === 'inbox-by-login')) {
+    if (HOLD && (out.result === 'inbox-by-cookies' || out.result === 'inbox-by-login' || process.env.HOLD_ANY === '1')) {
       try { await AP.saveLoginState(session, { page }).catch(() => null); } catch { /* ignore */ }
       AP.trackGoodStorageState(r.nativeProfileId);
       const QUIT = '/tmp/hold_quit_' + r.nativeProfileId;

@@ -9,6 +9,7 @@ interface Request {
   detail?: string;
   /** Present for a prompt; absent for a plain confirmation. */
   placeholder?: string;
+  requiredValue?: string;
   initial?: string;
   confirmLabel: string;
   danger?: boolean;
@@ -62,6 +63,7 @@ export function useAsk(): {
         aria-modal="true"
         onSubmit={(e) => {
           e.preventDefault();
+          if (request.requiredValue !== undefined && value.trim() !== request.requiredValue) return;
           // A prompt with nothing typed is a cancel, not an empty name.
           settle(request.placeholder !== undefined ? value.trim() || null : "");
         }}
@@ -70,7 +72,7 @@ export function useAsk(): {
           <div className="name" style={{ marginBottom: "var(--s-2)" }}>
             {request.title}
           </div>
-          {request.detail && <p className="hint" style={{ margin: 0 }}>{request.detail}</p>}
+          {request.detail && <p className="hint" style={{ margin: 0, whiteSpace: "pre-line", overflowWrap: "anywhere", userSelect: "text" }}>{request.detail}</p>}
           {request.placeholder !== undefined && (
             <input
               style={{ marginTop: "var(--s-3)" }}
@@ -93,7 +95,7 @@ export function useAsk(): {
             // Autofocus goes to the input when there is one; otherwise the
             // action gets it, so Enter and Escape both work with no mouse.
             autoFocus={request.placeholder === undefined}
-            disabled={request.placeholder !== undefined && !value.trim()}
+            disabled={(request.placeholder !== undefined && !value.trim()) || (request.requiredValue !== undefined && value.trim() !== request.requiredValue)}
           >
             {request.confirmLabel}
           </button>
