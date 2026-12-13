@@ -1,0 +1,889 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Camoufox Studio Admin Edition — Controlled Account Ops Runner (Phase 2: open_browser)
+//
+// Invariants:
+// - Per-account mutex (one active job per email)
+// - Pre-spawn active lease check (.camoufox-leases~/<deviceId> live PID => 409)
+// - Pre-spawn /tmp/hold_quit_<deviceId> cleanup (refuses launch if unremovable)
+// - Detached independent process group with stdout/stderr redirected to 0600 log file
+//   under <stateDir>/account-jobs/<deviceId>.log (NO pipes => zero EPIPE on parent exit)
+// - Log retention cap: max 3 files per device and max 7 days
+// - Strict environment whitelist matching CLI execution (zero CAMOUFOX_UI_* / CAMOUFOX_EDITION / DSH_*)
+// - App restart recovery: stop/status/log fallback to live lease + log file by email
+// - Graceful stop order: write hold_quit file -> wait >= 15s -> SIGTERM (NEVER SIGKILL)
+// - logTail read from log file on demand and sanitized (max 80 lines)
+
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn as defaultSpawn } from 'node:child_process';
+import {
+    inspectProfileLease,
+    isProcessAlive,
+    normalizeEmail,
+    profileIdForAccount
+} from './account-manager-store.mjs';
+
+export const DEFAULT_STOP_WAIT_MS = 15_000;
+export const DEFAULT_SIGTERM_WAIT_MS = 5_000;
+export const MAX_LOG_TAIL_LINES = 80;
+export const MAX_LOG_FILES_PER_DEVICE = 3;
+export const MAX_LOG_AGE_MS = 7 * 24 * 60 * 60 * 1000;
+export const LOG_TAIL_READ_BYTES = 64 * 1024;
+export const PRE_RESTART_STATUS_LABEL = '运行中（本次 App 启动前打开）';
+
+export const ENV_WHITELIST = Object.freeze([
+    'HOME',
+    'TMPDIR',
+    'USER',
+    'LOGNAME',
+    'LANG',
+    'SHELL',
+    'no_proxy',
+    'NO_PROXY'
+]);
+
+const SUPPORTED_ACTIONS = new Set(['open_browser']);
+
+const SECRET_PATTERNS = [
+    // Google OAuth refresh tokens (1//...)
+    /1\/\/[A-Za-z0-9_-]{12,}/g,
+    // Google OAuth access tokens (ya29....)
+    /ya29\.[A-Za-z0-9._-]{12,}/g,
+    // JWT / id_token
+    /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+    // otpauth URI
+    /otpauth:\/\/[^\s"'`]+/gi,
+    // key=value or "key":"value" secret fields
+    /((?:password|passwd|totpSecret|totp_secret|otpauthUri|refresh_token|access_token|id_token)\s*["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)/gi
+];
+
+export function redactLogLine(line) {
+    let out = String(line || '');
+    for (let i = 0; i < SECRET_PATTERNS.length; i += 1) {
+        const re = SECRET_PATTERNS[i];
+        if (i === SECRET_PATTERNS.length - 1) {
+            out = out.replace(re, '$1[REDACTED]');
+        } else {
+            out = out.replace(re, '[REDACTED]');
+        }
+    }
+    return out;
+}
+
+export function sanitizeDeviceId(deviceId) {
+    const safeId = String(deviceId || '').replace(/[^A-Za-z0-9._-]/g, '');
+    if (!safeId) {
+        throw Object.assign(new Error('无效的设备 ID'), {
+            status: 400,
+            code: 'INVALID_DEVICE_ID'
+        });
+    }
+    return safeId;
+}
+
+export function resolveHoldQuitPath(deviceId, quitDir = '/tmp') {
+    const safeId = sanitizeDeviceId(deviceId);
+    return path.join(quitDir, `hold_quit_${safeId}`);
+}
+
+export function resolveAccountJobsDir({ stateDir = null, profilesDir = null } = {}) {
+    const baseStateDir =
+        (stateDir && String(stateDir).trim()) ||
+        (profilesDir ? path.dirname(path.resolve(String(profilesDir))) : null) ||
+        (process.env.GMAIL_CREATOR_STATE_DIR && String(process.env.GMAIL_CREATOR_STATE_DIR).trim()) ||
+        path.join(os.homedir(), '.local', 'state', 'gmail-account-creator');
+    return path.join(path.resolve(baseStateDir), 'account-jobs');
+}
+
+export function resolveDeviceLogPath(deviceId, jobsDir) {
+    const safeId = sanitizeDeviceId(deviceId);
+    return path.join(jobsDir, `${safeId}.log`);
+}
+
+/**
+ * Rotate & prune logs under <stateDir>/account-jobs/:
+ * - Keep at most `maxFilesPerDevice` files per device (<id>.log, <id>.1.log, <id>.2.log)
+ * - Prune any log files older than `maxAgeMs` (default 7 days)
+ * - Open <id>.log in append mode with 0600 permissions
+ */
+export function prepareDeviceLogFile(
+    deviceId,
+    jobsDir,
+    {
+        maxFilesPerDevice = MAX_LOG_FILES_PER_DEVICE,
+        maxAgeMs = MAX_LOG_AGE_MS,
+        nowMs = Date.now()
+    } = {}
+) {
+    const safeId = sanitizeDeviceId(deviceId);
+    fs.mkdirSync(jobsDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(jobsDir, 0o700); } catch { /* ignore */ }
+
+    // Prune stale log files older than maxAgeMs
+    try {
+        for (const name of fs.readdirSync(jobsDir)) {
+            if (!name.endsWith('.log')) continue;
+            const full = path.join(jobsDir, name);
+            try {
+                const st = fs.statSync(full);
+                if (st.isFile() && nowMs - st.mtimeMs > maxAgeMs) {
+                    fs.rmSync(full, { force: true });
+                }
+            } catch { /* ignore */ }
+        }
+    } catch { /* ignore */ }
+
+    const activePath = path.join(jobsDir, `${safeId}.log`);
+    const keepSlots = Math.max(1, Number(maxFilesPerDevice) || MAX_LOG_FILES_PER_DEVICE);
+
+    // Rotate previous <id>.log before starting a new run (active lease check already passed)
+    try {
+        if (fs.existsSync(activePath) && fs.statSync(activePath).size > 0) {
+            const oldestIdx = keepSlots - 1;
+            const oldestPath = path.join(jobsDir, `${safeId}.${oldestIdx}.log`);
+            try { fs.rmSync(oldestPath, { force: true }); } catch { /* ignore */ }
+
+            for (let i = oldestIdx - 1; i >= 1; i -= 1) {
+                const src = path.join(jobsDir, `${safeId}.${i}.log`);
+                const dst = path.join(jobsDir, `${safeId}.${i + 1}.log`);
+                if (fs.existsSync(src)) {
+                    try { fs.renameSync(src, dst); } catch { /* ignore */ }
+                }
+            }
+            if (keepSlots > 1) {
+                try { fs.renameSync(activePath, path.join(jobsDir, `${safeId}.1.log`)); } catch { /* ignore */ }
+            } else {
+                try { fs.rmSync(activePath, { force: true }); } catch { /* ignore */ }
+            }
+        }
+    } catch { /* ignore */ }
+
+    // Clean any surplus rotated files beyond retention cap
+    try {
+        const prefix = `${safeId}.`;
+        for (const name of fs.readdirSync(jobsDir)) {
+            if (!name.startsWith(prefix) || !name.endsWith('.log')) continue;
+            const mid = name.slice(prefix.length, -4);
+            const idx = Number(mid);
+            if (Number.isInteger(idx) && idx >= keepSlots) {
+                try { fs.rmSync(path.join(jobsDir, name), { force: true }); } catch { /* ignore */ }
+            }
+        }
+    } catch { /* ignore */ }
+
+    const fd = fs.openSync(activePath, 'a', 0o600);
+    try { fs.chmodSync(activePath, 0o600); } catch { /* ignore */ }
+    return { logFile: activePath, fd };
+}
+
+/**
+ * Read the tail of a device log file from disk and redact every line.
+ */
+export function readSanitizedLogTail(logFile, maxLines = MAX_LOG_TAIL_LINES) {
+    if (!logFile || !fs.existsSync(logFile)) return [];
+    let fd = null;
+    try {
+        fd = fs.openSync(logFile, 'r');
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || st.size === 0) return [];
+        const readSize = Math.min(st.size, LOG_TAIL_READ_BYTES);
+        const startOffset = st.size - readSize;
+        const buf = Buffer.allocUnsafe(readSize);
+        const bytesRead = fs.readSync(fd, buf, 0, readSize, startOffset);
+        const raw = buf.subarray(0, bytesRead).toString('utf8');
+        let lines = raw.split(/\r?\n/);
+        if (startOffset > 0 && lines.length > 1) {
+            lines = lines.slice(1);
+        }
+        const nonEmpty = lines.map((l) => l.trimEnd()).filter(Boolean);
+        return nonEmpty.slice(-maxLines).map((l) => redactLogLine(l));
+    } catch {
+        return [];
+    } finally {
+        if (fd !== null) {
+            try { fs.closeSync(fd); } catch { /* ignore */ }
+        }
+    }
+}
+
+export function buildWhitelistedPath(rawPath, execPath = process.execPath) {
+    const sep = path.delimiter || ':';
+    const nodeDir = execPath ? path.dirname(String(execPath)) : '';
+    const candidates = [
+        nodeDir,
+        ...String(rawPath || '').split(sep),
+        '/usr/bin',
+        '/bin'
+    ].filter(Boolean);
+    const seen = new Set();
+    const out = [];
+    for (const dir of candidates) {
+        if (seen.has(dir)) continue;
+        seen.add(dir);
+        out.push(dir);
+    }
+    return out.join(sep);
+}
+
+/**
+ * Build strictly whitelisted child process environment for open-account.mjs.
+ * - Keeps ONLY: HOME, TMPDIR, USER, LOGNAME, LANG, SHELL, no_proxy, NO_PROXY
+ * - PATH = <dirname(execPath)> + <original PATH> + /usr/bin:/bin
+ * - Explicitly sets V_EMAIL, optional NATIVE_PROFILE_ID, optional CAMOUFOX_PROFILES_DIR
+ * - Drops everything else (CAMOUFOX_EDITION, CAMOUFOX_UI_*, DSH_*, mise, headless, V_ALLOW_IP_CHANGE, secrets)
+ */
+export function buildAccountBrowserEnv({
+    baseEnv = process.env,
+    email,
+    nativeProfileId = null,
+    profilesDir = null,
+    execPath = process.execPath
+} = {}) {
+    const env = {};
+    for (const key of ENV_WHITELIST) {
+        if (baseEnv && Object.prototype.hasOwnProperty.call(baseEnv, key) && baseEnv[key] !== undefined) {
+            env[key] = String(baseEnv[key]);
+        }
+    }
+    env.PATH = buildWhitelistedPath(baseEnv?.PATH, execPath);
+    env.V_EMAIL = normalizeEmail(email);
+    if (nativeProfileId) {
+        env.NATIVE_PROFILE_ID = String(nativeProfileId).trim();
+    }
+    if (profilesDir) {
+        env.CAMOUFOX_PROFILES_DIR = String(profilesDir);
+    }
+    return env;
+}
+
+/**
+ * Synchronously remove stale /tmp/hold_quit_<deviceId> before spawning open-account.mjs.
+ * Refuses launch if the file still exists or cannot be removed (prevents 1s auto-close bug).
+ */
+export function cleanHoldQuitFileOrThrow(deviceId, quitDir = '/tmp') {
+    const quitFile = resolveHoldQuitPath(deviceId, quitDir);
+    if (!fs.existsSync(quitFile)) {
+        return { quitFile, removed: false };
+    }
+    try {
+        fs.rmSync(quitFile, { force: false });
+    } catch (err) {
+        throw Object.assign(
+            new Error(`无法清理残留退出文件 ${quitFile}（${err?.code || err?.message || '权限不足'}），已拒绝启动以防浏览器 1 秒自动退出`),
+            { status: 409, code: 'HOLD_QUIT_FILE_LOCKED', quitFile }
+        );
+    }
+    if (fs.existsSync(quitFile)) {
+        throw Object.assign(
+            new Error(`残留退出文件 ${quitFile} 删除后仍然存在，已拒绝启动以防浏览器 1 秒自动退出`),
+            { status: 409, code: 'HOLD_QUIT_FILE_LOCKED', quitFile }
+        );
+    }
+    return { quitFile, removed: true };
+}
+
+function waitForJobExit(job, timeoutMs) {
+    if (job.status !== 'running') return Promise.resolve(true);
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = (exited) => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            const idx = job.exitWaiters.indexOf(onExit);
+            if (idx >= 0) job.exitWaiters.splice(idx, 1);
+            resolve(exited);
+        };
+        const onExit = () => finish(true);
+        job.exitWaiters.push(onExit);
+        const timer = setTimeout(() => finish(false), Math.max(0, timeoutMs));
+    });
+}
+
+async function waitForExternalLeaseExit({ pid, profileId, profilesDir, timeoutMs, pollMs = 100 }) {
+    const deadline = Date.now() + Math.max(0, timeoutMs);
+    while (true) {
+        const pidAlive = pid ? isProcessAlive(pid) : false;
+        const leaseActive = profilesDir
+            ? inspectProfileLease(profileId, profilesDir).status === 'active'
+            : false;
+        if (!pidAlive && !leaseActive) return true;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) return false;
+        await new Promise((r) => setTimeout(r, Math.min(pollMs, remaining)));
+    }
+}
+
+function readLogMtimeIso(logFile) {
+    try {
+        if (!logFile || !fs.existsSync(logFile)) return null;
+        return new Date(fs.statSync(logFile).mtimeMs).toISOString();
+    } catch {
+        return null;
+    }
+}
+
+function serializeJob(job) {
+    return {
+        jobId: job.jobId,
+        email: job.email,
+        action: job.action,
+        nativeProfileId: job.nativeProfileId,
+        quitFile: job.quitFile,
+        logFile: job.logFile,
+        pid: job.pid,
+        status: job.status,
+        adoptedExternal: false,
+        statusLabel: null,
+        exitCode: job.exitCode,
+        signal: job.signal,
+        startedAt: job.startedAt,
+        finishedAt: job.finishedAt,
+        stopMethod: job.stopMethod,
+        logTail: readSanitizedLogTail(job.logFile)
+    };
+}
+
+function buildExternalLeaseJob({ email, nativeProfileId, pid, quitDir, jobsDir }) {
+    const logFile = resolveDeviceLogPath(nativeProfileId, jobsDir);
+    return {
+        jobId: `external:${nativeProfileId}`,
+        email: email || '',
+        action: 'open_browser',
+        nativeProfileId,
+        quitFile: resolveHoldQuitPath(nativeProfileId, quitDir),
+        logFile,
+        pid: pid || null,
+        status: 'running',
+        adoptedExternal: true,
+        statusLabel: PRE_RESTART_STATUS_LABEL,
+        exitCode: null,
+        signal: null,
+        startedAt: readLogMtimeIso(logFile) || new Date().toISOString(),
+        finishedAt: null,
+        stopMethod: null,
+        logTail: readSanitizedLogTail(logFile)
+    };
+}
+
+export function createAccountOpsRunner({
+    spawnImpl = defaultSpawn,
+    quitDir = '/tmp',
+    stopWaitMs = DEFAULT_STOP_WAIT_MS,
+    sigtermWaitMs = DEFAULT_SIGTERM_WAIT_MS,
+    maxHistory = 100,
+    maxLogFilesPerDevice = MAX_LOG_FILES_PER_DEVICE,
+    maxLogAgeMs = MAX_LOG_AGE_MS,
+    getStateDir = null,
+    getProfilesDir = null,
+    resolveAccountDevice = null,
+    listActiveLeasedAccounts = null,
+    onJobFinished = null
+} = {}) {
+    const jobsById = new Map();
+    const activeJobByEmail = new Map();
+
+    function trimHistory() {
+        if (jobsById.size <= maxHistory) return;
+        for (const [id, job] of jobsById) {
+            if (jobsById.size <= maxHistory) break;
+            if (job.status !== 'running') {
+                jobsById.delete(id);
+            }
+        }
+    }
+
+    function resolveEffectiveProfilesDir(explicitProfilesDir = null) {
+        if (explicitProfilesDir) return String(explicitProfilesDir);
+        if (typeof getProfilesDir === 'function') return getProfilesDir() || null;
+        return null;
+    }
+
+    function resolveEffectiveJobsDir({ stateDir = null, profilesDir = null } = {}) {
+        const effStateDir = stateDir || (typeof getStateDir === 'function' ? getStateDir() : null);
+        const effProfilesDir = resolveEffectiveProfilesDir(profilesDir);
+        return resolveAccountJobsDir({ stateDir: effStateDir, profilesDir: effProfilesDir });
+    }
+
+    function getActiveJobsMap() {
+        const out = new Map();
+        for (const [email, job] of activeJobByEmail.entries()) {
+            if (job.status === 'running') {
+                out.set(email, job.jobId);
+            }
+        }
+        return out;
+    }
+
+    async function findActiveLeaseForAccount({ email = null, nativeProfileId = null, jobId = null, profilesDir = null }) {
+        const effProfilesDir = resolveEffectiveProfilesDir(profilesDir);
+        if (!effProfilesDir) return null;
+
+        const candidates = [];
+        const addCandidate = (id) => {
+            const clean = String(id || '').trim();
+            if (clean && !candidates.includes(clean)) candidates.push(clean);
+        };
+
+        if (jobId && String(jobId).startsWith('external:')) {
+            addCandidate(String(jobId).slice('external:'.length));
+        }
+        addCandidate(nativeProfileId);
+
+        const wantEmail = normalizeEmail(email);
+        if (wantEmail) {
+            if (typeof resolveAccountDevice === 'function') {
+                try {
+                    const dev = await resolveAccountDevice(wantEmail);
+                    addCandidate(dev?.primaryNativeProfileId || dev?.nativeProfileId || null);
+                } catch { /* ignore */ }
+            }
+            addCandidate(profileIdForAccount(wantEmail));
+        }
+
+        for (const id of candidates) {
+            const lease = inspectProfileLease(id, effProfilesDir);
+            if (lease.status === 'active') {
+                return { profileId: id, pid: lease.pid, profilesDir: effProfilesDir };
+            }
+        }
+        return null;
+    }
+
+    async function runAction({
+        email,
+        action = 'open_browser',
+        nativeProfileId = null,
+        profilesDir = null,
+        stateDir = null,
+        repoRoot = null,
+        scriptPath = null,
+        baseEnv = process.env
+    } = {}) {
+        const wantEmail = normalizeEmail(email);
+        if (!wantEmail) {
+            throw Object.assign(new Error('缺少账号邮箱'), { status: 400, code: 'INVALID_EMAIL' });
+        }
+        const wantAction = String(action || '').trim();
+        if (!SUPPORTED_ACTIONS.has(wantAction)) {
+            throw Object.assign(
+                new Error(`当前阶段仅支持 open_browser 动作，不支持: ${wantAction}`),
+                { status: 400, code: 'UNSUPPORTED_ACTION' }
+            );
+        }
+
+        // 1) Per-account mutex
+        const existingJob = activeJobByEmail.get(wantEmail);
+        if (existingJob && existingJob.status === 'running') {
+            throw Object.assign(
+                new Error(`该账号已有正在执行的任务（jobId=${existingJob.jobId}，请先停止后再启动）`),
+                { status: 409, code: 'ACCOUNT_ACTION_ALREADY_RUNNING', jobId: existingJob.jobId }
+            );
+        }
+
+        const effProfilesDir = resolveEffectiveProfilesDir(profilesDir);
+        const acctId = profileIdForAccount(wantEmail);
+        const targetProfileId = String(nativeProfileId || '').trim() || acctId;
+
+        // 2) Pre-spawn active lease check (guards against farm/core/account-profile.mjs:723 double-launch bug)
+        if (effProfilesDir) {
+            const checkIds = targetProfileId === acctId ? [targetProfileId] : [targetProfileId, acctId];
+            for (const checkId of checkIds) {
+                const lease = inspectProfileLease(checkId, effProfilesDir);
+                if (lease.status === 'active') {
+                    throw Object.assign(
+                        new Error(`该账号浏览器已在运行中（设备 ${checkId} 存在活跃租约，PID=${lease.pid}），请勿重复打开`),
+                        {
+                            status: 409,
+                            code: 'ACCOUNT_BROWSER_ALREADY_RUNNING',
+                            profileId: checkId,
+                            pid: lease.pid
+                        }
+                    );
+                }
+            }
+        }
+
+        // 3) Resolve open-account.mjs script path
+        const resolvedScript = scriptPath
+            || (repoRoot ? path.join(repoRoot, 'ops', 'scripts', 'open-account.mjs') : null);
+        if (!resolvedScript || !fs.existsSync(resolvedScript)) {
+            throw Object.assign(
+                new Error('未找到 ops/scripts/open-account.mjs，请先配置正确的 farm/仓库路径'),
+                { status: 400, code: 'OPEN_ACCOUNT_SCRIPT_NOT_FOUND' }
+            );
+        }
+
+        // 4) Pre-spawn /tmp/hold_quit_<deviceId> cleanup (fail closed if unremovable)
+        const { quitFile } = cleanHoldQuitFileOrThrow(targetProfileId, quitDir);
+        if (acctId !== targetProfileId) {
+            cleanHoldQuitFileOrThrow(acctId, quitDir);
+        }
+
+        // 5) Prepare 0600 log file under <stateDir>/account-jobs/<deviceId>.log (NO pipes -> zero EPIPE on parent exit)
+        const jobsDir = resolveEffectiveJobsDir({ stateDir, profilesDir: effProfilesDir });
+        const { logFile, fd } = prepareDeviceLogFile(targetProfileId, jobsDir, {
+            maxFilesPerDevice: maxLogFilesPerDevice,
+            maxAgeMs: maxLogAgeMs
+        });
+
+        const env = buildAccountBrowserEnv({
+            baseEnv,
+            email: wantEmail,
+            nativeProfileId: nativeProfileId ? targetProfileId : null,
+            profilesDir: effProfilesDir
+        });
+
+        const cwd = repoRoot && fs.existsSync(repoRoot) ? repoRoot : path.dirname(resolvedScript);
+        let child;
+        try {
+            child = spawnImpl(process.execPath, [resolvedScript], {
+                cwd,
+                env,
+                detached: true,
+                stdio: ['ignore', fd, fd]
+            });
+        } finally {
+            try { fs.closeSync(fd); } catch { /* ignore */ }
+        }
+
+        if (typeof child.unref === 'function') {
+            child.unref();
+        }
+
+        const jobId = `acctjob-${Date.now().toString(36)}-${crypto.randomBytes(4).toString('hex')}`;
+        const job = {
+            jobId,
+            email: wantEmail,
+            action: wantAction,
+            nativeProfileId: targetProfileId,
+            quitFile,
+            logFile,
+            pid: typeof child.pid === 'number' ? child.pid : null,
+            status: 'running',
+            exitCode: null,
+            signal: null,
+            startedAt: new Date().toISOString(),
+            finishedAt: null,
+            stopRequested: false,
+            stopMethod: null,
+            child,
+            exitWaiters: []
+        };
+
+        jobsById.set(jobId, job);
+        activeJobByEmail.set(wantEmail, job);
+        trimHistory();
+
+        const finalize = (code, signal, err) => {
+            if (job.status !== 'running') return;
+            if (err) {
+                try {
+                    fs.appendFileSync(job.logFile, `${redactLogLine(`spawn error: ${err.message || err}`)}\n`, { mode: 0o600 });
+                } catch { /* ignore */ }
+            }
+            job.exitCode = typeof code === 'number' ? code : null;
+            job.signal = signal || null;
+            job.finishedAt = new Date().toISOString();
+            if (job.stopRequested) {
+                job.status = 'stopped';
+            } else if (code === 0 && !err) {
+                job.status = 'succeeded';
+            } else {
+                job.status = 'failed';
+            }
+            if (activeJobByEmail.get(wantEmail) === job) {
+                activeJobByEmail.delete(wantEmail);
+            }
+            try {
+                if (fs.existsSync(job.quitFile)) fs.rmSync(job.quitFile, { force: true });
+            } catch {
+                // ignore cleanup failure after exit
+            }
+            const waiters = job.exitWaiters.splice(0, job.exitWaiters.length);
+            for (const fn of waiters) {
+                try { fn(); } catch { /* ignore */ }
+            }
+            if (typeof onJobFinished === 'function') {
+                try { onJobFinished(serializeJob(job)); } catch { /* ignore */ }
+            }
+        };
+
+        child.on('error', (err) => finalize(null, null, err));
+        child.on('exit', (code, signal) => finalize(code, signal, null));
+
+        return {
+            jobId: job.jobId,
+            email: job.email,
+            action: job.action,
+            nativeProfileId: job.nativeProfileId,
+            logFile: job.logFile,
+            pid: job.pid,
+            status: job.status,
+            startedAt: job.startedAt
+        };
+    }
+
+    async function getStatus({ jobId = null, email = null, profilesDir = null, stateDir = null } = {}) {
+        const wantJobId = String(jobId || '').trim();
+        const wantEmail = normalizeEmail(email);
+        const effProfilesDir = resolveEffectiveProfilesDir(profilesDir);
+        const jobsDir = resolveEffectiveJobsDir({ stateDir, profilesDir: effProfilesDir });
+
+        const list = [];
+        const runningEmails = new Set();
+
+        if (wantJobId) {
+            if (wantJobId.startsWith('external:')) {
+                const extId = wantJobId.slice('external:'.length);
+                const lease = effProfilesDir ? inspectProfileLease(extId, effProfilesDir) : { status: 'idle', pid: null };
+                if (lease.status === 'active') {
+                    list.push(buildExternalLeaseJob({
+                        email: wantEmail,
+                        nativeProfileId: extId,
+                        pid: lease.pid,
+                        quitDir,
+                        jobsDir
+                    }));
+                } else {
+                    const logFile = resolveDeviceLogPath(extId, jobsDir);
+                    if (fs.existsSync(logFile)) {
+                        list.push({
+                            ...buildExternalLeaseJob({
+                                email: wantEmail,
+                                nativeProfileId: extId,
+                                pid: null,
+                                quitDir,
+                                jobsDir
+                            }),
+                            status: 'stopped',
+                            statusLabel: null
+                        });
+                    }
+                }
+                return { jobs: list };
+            }
+            const job = jobsById.get(wantJobId);
+            if (job) list.push(serializeJob(job));
+            return { jobs: list };
+        }
+
+        for (const job of jobsById.values()) {
+            if (wantEmail && job.email !== wantEmail) continue;
+            const serialized = serializeJob(job);
+            list.push(serialized);
+            if (job.status === 'running') runningEmails.add(job.email);
+        }
+
+        // Synthesize pre-restart running jobs from live leases + persisted device log file
+        if (wantEmail) {
+            if (!runningEmails.has(wantEmail)) {
+                const active = await findActiveLeaseForAccount({ email: wantEmail, profilesDir: effProfilesDir });
+                if (active) {
+                    list.unshift(buildExternalLeaseJob({
+                        email: wantEmail,
+                        nativeProfileId: active.profileId,
+                        pid: active.pid,
+                        quitDir,
+                        jobsDir
+                    }));
+                }
+            }
+        } else if (typeof listActiveLeasedAccounts === 'function') {
+            try {
+                const leased = await listActiveLeasedAccounts();
+                for (const item of leased || []) {
+                    const e = normalizeEmail(item?.email);
+                    const devId = String(item?.nativeProfileId || '').trim();
+                    if (!e || !devId || runningEmails.has(e)) continue;
+                    list.unshift(buildExternalLeaseJob({
+                        email: e,
+                        nativeProfileId: devId,
+                        pid: item?.leasePid || null,
+                        quitDir,
+                        jobsDir
+                    }));
+                }
+            } catch { /* ignore */ }
+        }
+
+        list.sort((a, b) => {
+            if (a.status === 'running' && b.status !== 'running') return -1;
+            if (a.status !== 'running' && b.status === 'running') return 1;
+            return (b.startedAt || '').localeCompare(a.startedAt || '');
+        });
+        return { jobs: list };
+    }
+
+    /**
+     * Graceful stop order:
+     * 1. Write /tmp/hold_quit_<deviceId>
+     * 2. Wait at least stopWaitMs (default 15s) for graceful saveLoginState + stop
+     * 3. If still running, send SIGTERM ONLY (NEVER SIGKILL)
+     *
+     * App restart fallback: if no in-memory job exists, stop by email/device live lease.
+     */
+    async function stopAction({
+        jobId = null,
+        email = null,
+        nativeProfileId = null,
+        profilesDir = null
+    } = {}) {
+        const wantJobId = String(jobId || '').trim();
+        const wantEmail = normalizeEmail(email);
+
+        let job = null;
+        if (wantJobId && !wantJobId.startsWith('external:')) {
+            job = jobsById.get(wantJobId) || null;
+        } else if (wantEmail) {
+            job = activeJobByEmail.get(wantEmail) || null;
+        }
+
+        if (job) {
+            if (job.status !== 'running') {
+                return {
+                    ok: true,
+                    jobId: job.jobId,
+                    alreadyStopped: true,
+                    method: job.stopMethod || 'none',
+                    steps: []
+                };
+            }
+
+            job.stopRequested = true;
+            const steps = [];
+            const startedWait = Date.now();
+
+            // Step 1: Write hold_quit file
+            try {
+                fs.writeFileSync(job.quitFile, `stop:${job.jobId}:${new Date().toISOString()}\n`, { mode: 0o600 });
+                steps.push('hold_quit_file');
+            } catch (err) {
+                try {
+                    fs.appendFileSync(job.logFile, `${redactLogLine(`写入退出指令文件失败: ${err?.message || err}`)}\n`, { mode: 0o600 });
+                } catch { /* ignore */ }
+            }
+
+            // Step 2: Wait at least stopWaitMs (default 15_000ms) for clean saveLoginState + stop
+            const exitedAfterQuitFile = await waitForJobExit(job, stopWaitMs);
+            if (exitedAfterQuitFile) {
+                job.stopMethod = 'hold_quit_file';
+                return {
+                    ok: true,
+                    jobId: job.jobId,
+                    method: 'hold_quit_file',
+                    waitedMs: Date.now() - startedWait,
+                    steps
+                };
+            }
+
+            // Step 3: Send SIGTERM only — NEVER SIGKILL
+            steps.push('sigterm');
+            job.stopMethod = 'sigterm';
+            try {
+                if (job.child && typeof job.child.kill === 'function') {
+                    job.child.kill('SIGTERM');
+                } else if (job.pid && isProcessAlive(job.pid)) {
+                    process.kill(job.pid, 'SIGTERM');
+                }
+            } catch {
+                // process may have exited in the race window
+            }
+
+            const exitedAfterSigterm = await waitForJobExit(job, sigtermWaitMs);
+            return {
+                ok: true,
+                jobId: job.jobId,
+                method: 'sigterm',
+                waitedMs: Date.now() - startedWait,
+                stillRunning: !exitedAfterSigterm && job.status === 'running',
+                steps
+            };
+        }
+
+        // Fallback for pre-restart live lease (no in-memory job after App restart)
+        const activeLease = await findActiveLeaseForAccount({
+            email: wantEmail,
+            nativeProfileId,
+            jobId: wantJobId,
+            profilesDir
+        });
+        if (!activeLease) {
+            throw Object.assign(new Error('未找到对应的运行中任务或活跃设备租约'), {
+                status: 404,
+                code: 'JOB_NOT_FOUND'
+            });
+        }
+
+        const quitFile = resolveHoldQuitPath(activeLease.profileId, quitDir);
+        const steps = [];
+        const startedWait = Date.now();
+
+        // Step 1: Write hold_quit file for the active device
+        fs.writeFileSync(quitFile, `stop:external:${activeLease.profileId}:${new Date().toISOString()}\n`, { mode: 0o600 });
+        steps.push('hold_quit_file');
+
+        // Step 2: Wait at least stopWaitMs for graceful exit
+        const exitedAfterQuitFile = await waitForExternalLeaseExit({
+            pid: activeLease.pid,
+            profileId: activeLease.profileId,
+            profilesDir: activeLease.profilesDir,
+            timeoutMs: stopWaitMs
+        });
+        if (exitedAfterQuitFile) {
+            try { if (fs.existsSync(quitFile)) fs.rmSync(quitFile, { force: true }); } catch { /* ignore */ }
+            return {
+                ok: true,
+                jobId: `external:${activeLease.profileId}`,
+                email: wantEmail || null,
+                nativeProfileId: activeLease.profileId,
+                pid: activeLease.pid,
+                adoptedExternal: true,
+                method: 'hold_quit_file',
+                waitedMs: Date.now() - startedWait,
+                steps
+            };
+        }
+
+        // Step 3: Send SIGTERM only — NEVER SIGKILL
+        steps.push('sigterm');
+        try {
+            if (activeLease.pid && isProcessAlive(activeLease.pid)) {
+                process.kill(activeLease.pid, 'SIGTERM');
+            }
+        } catch {
+            // process may have exited in the race window
+        }
+
+        const exitedAfterSigterm = await waitForExternalLeaseExit({
+            pid: activeLease.pid,
+            profileId: activeLease.profileId,
+            profilesDir: activeLease.profilesDir,
+            timeoutMs: sigtermWaitMs
+        });
+        if (exitedAfterSigterm) {
+            try { if (fs.existsSync(quitFile)) fs.rmSync(quitFile, { force: true }); } catch { /* ignore */ }
+        }
+        return {
+            ok: true,
+            jobId: `external:${activeLease.profileId}`,
+            email: wantEmail || null,
+            nativeProfileId: activeLease.profileId,
+            pid: activeLease.pid,
+            adoptedExternal: true,
+            method: 'sigterm',
+            waitedMs: Date.now() - startedWait,
+            stillRunning: !exitedAfterSigterm,
+            steps
+        };
+    }
+
+    return {
+        runAction,
+        getStatus,
+        stopAction,
+        getActiveJobsMap
+    };
+}

@@ -7,7 +7,7 @@ import { useState } from "react";
 import type { Me, Project, Shell } from "../api";
 import { useTheme } from "../theme";
 
-export type View = "profiles" | "cloudConsole" | "suiteLab" | "apiCli" | "sharedWithMe" | "proxies" | "extensions" | "bookmarks" | "assistants" | "trash" | "users";
+export type View = "profiles" | "accounts" | "cloudConsole" | "suiteLab" | "apiCli" | "sharedWithMe" | "proxies" | "extensions" | "bookmarks" | "assistants" | "trash" | "users";
 
 function NavIcon({ view }: { view: View }) {
   const props = {
@@ -28,6 +28,14 @@ function NavIcon({ view }: { view: View }) {
         <svg {...props}>
           <rect x="3" y="4" width="18" height="14" rx="2.5" />
           <path d="M8 21h8M12 18v3M7 9h4M7 13h10" />
+        </svg>
+      );
+    case "accounts":
+      return (
+        <svg {...props}>
+          <circle cx="9" cy="8" r="3.2" />
+          <path d="M3.5 19a5.5 5.5 0 0 1 11 0" />
+          <path d="M16 11h5M18.5 8.5v5" />
         </svg>
       );
     case "cloudConsole":
@@ -143,7 +151,9 @@ export function Sidebar({
   const [menu, setMenu] = useState<string | null>(null);
 
   const labelFor = (v: View) =>
-    v === "cloudConsole"
+    v === "accounts"
+      ? (isZh ? "账号管理" : "Accounts")
+      : v === "cloudConsole"
       ? (isZh ? "云端控制台 · 敲门" : "Cloud Console")
       : v === "suiteLab"
         ? (isZh ? "Suite Lab · 审计" : "Suite Lab")
@@ -182,8 +192,8 @@ export function Sidebar({
 
       <nav>
         {((local
-          ? (["profiles", "cloudConsole", "suiteLab", "apiCli", "proxies", "extensions", "bookmarks", "trash"] as const)
-          : (["profiles", "cloudConsole", "suiteLab", "apiCli", "sharedWithMe", "proxies", "extensions", "bookmarks", "assistants", "users", "trash"] as const)) as readonly View[]
+          ? (["profiles", "accounts", "cloudConsole", "suiteLab", "apiCli", "proxies", "extensions", "bookmarks", "trash"] as const)
+          : (["profiles", "accounts", "cloudConsole", "suiteLab", "apiCli", "sharedWithMe", "proxies", "extensions", "bookmarks", "assistants", "users", "trash"] as const)) as readonly View[]
         ).map((v) => (
           <button
             key={v}

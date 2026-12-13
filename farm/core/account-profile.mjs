@@ -18,6 +18,7 @@ import { COUNTRY_GEO_PROFILE_CATALOG } from '../../fingerprint/src/camoufox/devi
 const require = createRequire(import.meta.url);
 
 const ROOT_IMPORT = '../../fingerprint/src/camoufox/profile.js';
+const NETD_BRIDGE_IMPORT = '../../fingerprint/desktop/netd-bridge.mjs';
 
 function isPlainObject(value) {
     return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -91,6 +92,176 @@ export const PROXY_HARDENING_PREFS = Object.freeze({
     'network.proxy.failover_direct': false,
     'network.trr.mode': 5,
 });
+
+function isLoopbackProxyHost(rawHost) {
+    const h = String(rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+    return h === 'localhost' || h.endsWith('.localhost') || h === '::1' || h === '0.0.0.0' || /^127\./.test(h);
+}
+
+/**
+ * 将字符串/Playwright 代理对象解析为 `netd-bridge.mjs` 需要的 `{ kind, host, port, username, password }`。
+ * 已指向本机回环（127.0.0.1 / localhost / ::1）的代理返回 null，避免套娃。
+ */
+export function parseProxyForNetdBridge(rawProxy) {
+    if (!rawProxy) return null;
+    if (typeof rawProxy === 'string') {
+        const trimmed = rawProxy.trim();
+        if (!trimmed) return null;
+        let parsed;
+        try {
+            parsed = new URL(trimmed);
+        } catch {
+            return null;
+        }
+        const rawScheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+        const kind = rawScheme === 'socks5h' ? 'socks5' : rawScheme;
+        if (!['socks5', 'http', 'https'].includes(kind)) return null;
+        const host = String(parsed.hostname || '').replace(/^\[|\]$/g, '');
+        const port = parsed.port ? Number(parsed.port) : (kind === 'https' ? 443 : kind === 'http' ? 80 : 1080);
+        if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || isLoopbackProxyHost(host)) return null;
+        let username = '';
+        let password = '';
+        try { username = parsed.username ? decodeURIComponent(parsed.username) : ''; } catch { username = parsed.username || ''; }
+        try { password = parsed.password ? decodeURIComponent(parsed.password) : ''; } catch { password = parsed.password || ''; }
+        return { kind, host, port, username, password };
+    }
+    if (typeof rawProxy === 'object') {
+        if (typeof rawProxy.server === 'string' && rawProxy.server.trim()) {
+            const fromServer = parseProxyForNetdBridge(rawProxy.server);
+            if (!fromServer) return null;
+            return {
+                ...fromServer,
+                username: rawProxy.username !== undefined && rawProxy.username !== null ? String(rawProxy.username) : fromServer.username,
+                password: rawProxy.password !== undefined && rawProxy.password !== null ? String(rawProxy.password) : fromServer.password,
+            };
+        }
+        const rawKind = String(rawProxy.kind || rawProxy.protocol || 'socks5').trim().toLowerCase();
+        const kind = rawKind === 'socks5h' ? 'socks5' : rawKind;
+        if (!['socks5', 'http', 'https'].includes(kind)) return null;
+        const host = String(rawProxy.host || '').trim().replace(/^\[|\]$/g, '');
+        const port = Number(rawProxy.port);
+        if (!host || !Number.isInteger(port) || port < 1 || port > 65535 || isLoopbackProxyHost(host)) return null;
+        return {
+            kind,
+            host,
+            port,
+            username: rawProxy.username ? String(rawProxy.username) : '',
+            password: rawProxy.password ? String(rawProxy.password) : '',
+        };
+    }
+    return null;
+}
+
+export function formatNetdEngineProxyUrl(engine) {
+    if (!engine || !engine.host || !engine.port) return null;
+    const host = String(engine.host).includes(':') ? `[${engine.host}]` : String(engine.host);
+    const kind = String(engine.kind || 'socks5').toLowerCase() === 'http' ? 'http' : 'socks5';
+    return `${kind}://${host}:${Number(engine.port)}`;
+}
+
+export function shouldUseNetdEncryptedDns(options = {}, env = process.env) {
+    if (options && options.useNetdEncryptedDns === false) return false;
+    const flag = String((env && env.FARM_NETD_ENCRYPTED_DNS) ?? '').trim().toLowerCase();
+    if (flag === '0' || flag === 'false' || flag === 'off') return false;
+    if (env && String(env.CAMOUFOX_MANAGED_EGRESS_ORIGIN || '').trim()) return false;
+    return true;
+}
+
+function attachNetworkEngineLifecycle(session, networkEngine, log = () => {}) {
+    if (!session || !networkEngine) return session;
+    let engineClosed = false;
+    const closeEngineOnce = async () => {
+        if (engineClosed) return;
+        engineClosed = true;
+        try {
+            await networkEngine.close?.();
+        } catch (err) {
+            log('关闭 netd 加密 DNS 引擎失败: ' + String(err?.message || err).slice(0, 80));
+        }
+    };
+    session.networkEngine = networkEngine;
+    if (typeof session.stop === 'function') {
+        const origStop = session.stop.bind(session);
+        session.stop = async (...args) => {
+            try {
+                return await origStop(...args);
+            } finally {
+                await closeEngineOnce();
+            }
+        };
+    }
+    if (typeof session.delete === 'function') {
+        const origDelete = session.delete.bind(session);
+        session.delete = async (...args) => {
+            try {
+                return await origDelete(...args);
+            } finally {
+                await closeEngineOnce();
+            }
+        };
+    }
+    return session;
+}
+
+function readPersistedProfileProxy(profileId, profilesDir, clientMod) {
+    try {
+        if (!clientMod || typeof clientMod.getProfileMetadataPath !== 'function') return null;
+        const metaPath = profilesDir
+            ? clientMod.getProfileMetadataPath(profileId, profilesDir)
+            : clientMod.getProfileMetadataPath(profileId);
+        if (!metaPath) return null;
+        const fs = require('node:fs');
+        if (!fs.existsSync(metaPath)) return null;
+        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        return meta && meta.proxy ? meta.proxy : null;
+    } catch {
+        return null;
+    }
+}
+
+async function startNetdEncryptedDnsForProfile({ profileId, safeName, upstreamProxy, options = {}, log = () => {} }) {
+    if (!shouldUseNetdEncryptedDns(options)) return null;
+    const parsedProxy = parseProxyForNetdBridge(upstreamProxy);
+    // 只有 SOCKS5 上游需要本地 netd + libnetd_dot 接管加密 DNS（HTTP/HTTPS 代理本身在远端 CONNECT 解析）
+    if (!parsedProxy || parsedProxy.kind !== 'socks5') return null;
+
+    const injectedStart = typeof options._startNetworkEngine === 'function' ? options._startNetworkEngine : null;
+    const injectedDetect = typeof options._detectNetdAvailability === 'function' ? options._detectNetdAvailability : null;
+
+    let startFn = injectedStart;
+    let detectFn = injectedDetect;
+    if (!startFn || !detectFn) {
+        const bridge = await import(NETD_BRIDGE_IMPORT);
+        if (!startFn) startFn = bridge.startProfileNetworkEngine;
+        if (!detectFn) detectFn = bridge.detectNetdAvailability;
+    }
+
+    if (!injectedStart) {
+        const avail = detectFn();
+        if (!avail || !avail.available) {
+            log('本机未检测到可用原生 netd 二进制，继续使用上游代理远程 DNS');
+            return null;
+        }
+    }
+
+    const netCfg = {
+        engine: 'xfrpc-netd',
+        dns_disguise: 'xfrpc-private-dns',
+        egress: 'v4',
+        udp_mode: 'socks5-udp',
+        tcp2udp_enable: false,
+        ...(options.netdNetworkConfig && typeof options.netdNetworkConfig === 'object' ? options.netdNetworkConfig : {}),
+    };
+    const engine = await startFn(profileId, parsedProxy, netCfg, {
+        profileName: safeName,
+        allowLoopbackCallbacks: true,
+    });
+    if (!engine || !engine.port) return null;
+    const stats = typeof engine.getDnsCacheStats === 'function' ? engine.getDnsCacheStats() : null;
+    const cacheInfo = stats && stats.loadedFromDisk > 0 ? `，已预热缓存 ${stats.loadedFromDisk} 条` : '';
+    log(`已启用 netd 加密 DNS 引擎 (${engine.engine} · ${engine.dnsMode || netCfg.dns_disguise} · 127.0.0.1:${engine.port}${cacheInfo})`);
+    return engine;
+}
 
 /** 将 socks5h:// 归一为 Camoufox socks5Auth 认可的 socks5://（不修改原对象） */
 export function normalizeCamoufoxProxy(proxy) {
@@ -664,7 +835,7 @@ export function profileIdForAccount(key) {
  * 返回 { session, profileId, reused }
  */
 export async function openAccountProfile({ key = null, identityId = null, proxy = null, options = {}, log = () => {}, skipProbe = false } = {}) {
-    const mod = await import(ROOT_IMPORT);
+    const mod = options._profileModule || await import(ROOT_IMPORT);
     const { createAndStartProfile, CamoufoxProfile } = mod;
 
     // —— profileId 的归属（2026-12-09 模型改动）——
@@ -719,8 +890,17 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
     const normalizedLocale = options.locale ? normalizeLocaleList(options.locale) : [];
     const effectiveHeadless = resolveDefaultHeadless(options.headless);
     const effectiveOs = options.os || process.env.FARM_OS || undefined;
+    const {
+        useNetdEncryptedDns: _useNetdEncryptedDns,
+        netdNetworkConfig: _netdNetworkConfig,
+        _startNetworkEngine,
+        _detectNetdAvailability,
+        _profileModule,
+        _clientModule,
+        ...cleanOptions
+    } = options;
     const baseLaunchOptions = mergeSessionKeepPrefs(mergeProxyHardeningPrefs({
-        ...options,
+        ...cleanOptions,
         headless: effectiveHeadless,
         ...(effectiveOs !== undefined ? { os: effectiveOs } : {}),
         ...(normalizedOptionProxy !== undefined ? { proxy: normalizedOptionProxy } : {}),
@@ -734,21 +914,82 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
             : '注意：调用方把 privacy.purge_trackers.enabled 设为 ' + JSON.stringify(purge === undefined ? null : purge) + '，每日清理仍可能清掉 Google 登录态');
     }
 
-    try {
-        const session = await createAndStartProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
-        log('新 profile ' + profileId);
-        return { session, profileId, identityId: identity ? identity.identityId : null, reused: false };
-    } catch (err) {
-        const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
-        if (!isExist) throw err;
-        log('profile ' + profileId + ' 已存在，复用（指纹与登录态都保留）');
-
-        let client = null;
+    let client = _clientModule || null;
+    if (!client) {
         try {
             client = await import('../../fingerprint/src/camoufox/client.js');
         } catch {
             client = null;
         }
+    }
+
+    const wantNetdOnCreate = Boolean(
+        effectiveProxy
+        && shouldUseNetdEncryptedDns(options)
+        && parseProxyForNetdBridge(effectiveProxy)?.kind === 'socks5'
+        && client
+        && typeof client.createProfile === 'function'
+    );
+
+    if (!wantNetdOnCreate) {
+        try {
+            const session = await createAndStartProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
+            log('新 profile ' + profileId);
+            return { session, profileId, identityId: identity ? identity.identityId : null, reused: false, networkEngine: null };
+        } catch (err) {
+            const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
+            if (!isExist) throw err;
+        }
+    } else {
+        // 新建 profile 时仍把真实上游隧道写入 profile.json（供后续复用和 IP 锁定反查），
+        // 再在运行期把本地 netd 加密 DNS 回环端口传给 CamoufoxProfile。
+        let profileData = null;
+        try {
+            profileData = await client.createProfile(safeName, camoufoxProxy, { ...baseLaunchOptions, profileId });
+        } catch (err) {
+            const isExist = err && (err.code === 'EEXIST' || /already exists/i.test(String(err.message || '')));
+            if (!isExist) throw err;
+        }
+        if (profileData) {
+            let networkEngine = null;
+            try {
+                networkEngine = await startNetdEncryptedDnsForProfile({
+                    profileId,
+                    safeName,
+                    upstreamProxy: effectiveProxy,
+                    options,
+                    log,
+                });
+                const runtimeProxy = formatNetdEngineProxyUrl(networkEngine);
+                const { proxy: _creationProxy, ...startBase } = baseLaunchOptions;
+                const path = require('node:path');
+                const newStartOpts = {
+                    ...startBase,
+                    profilesDir: profileData.profileDir ? path.dirname(profileData.profileDir) : startBase.profilesDir,
+                    os: profileData.os,
+                    geoip: profileData.geoip,
+                    humanize: profileData.humanize,
+                    ...(runtimeProxy ? { proxy: runtimeProxy } : {}),
+                };
+                const mgr = new CamoufoxProfile(profileData.id, newStartOpts);
+                await mgr.start(profileData._storageGeneration, profileData);
+                attachNetworkEngineLifecycle(mgr, networkEngine, log);
+                log('新 profile ' + profileId);
+                return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: false, networkEngine };
+            } catch (startErr) {
+                try { await networkEngine?.close?.(); } catch { /* ignore */ }
+                try {
+                    if (typeof client.deleteProfile === 'function') {
+                        await client.deleteProfile(profileData.id, { profilesDir: baseLaunchOptions.profilesDir });
+                    }
+                } catch { /* ignore */ }
+                throw startErr;
+            }
+        }
+    }
+
+    {
+        log('profile ' + profileId + ' 已存在，复用（指纹与登录态都保留）');
 
         // 复用前把出口更新到该 profile（换出口不该换指纹），且传规范化后的 socks5://
         if (effectiveProxy && client && typeof client.updateProfileProxy === 'function') {
@@ -778,11 +1019,24 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
 
         const profilesDir = baseLaunchOptions.profilesDir || undefined;
         sanitizeStaleSessionKeepPrefsInProfileDir(profileId, profilesDir || null);
+        const upstreamProxyForNetd = effectiveProxy || readPersistedProfileProxy(profileId, profilesDir, client);
         const reuseOptions = mergeSessionKeepPrefs(mergeProxyHardeningPrefs(
             baseLaunchOptions,
-            Boolean(effectiveProxy || geoSync.hasPersistedProxy),
+            Boolean(upstreamProxyForNetd || geoSync.hasPersistedProxy),
         ));
-        const startOpts = profilesDir ? { ...reuseOptions, profilesDir } : { ...reuseOptions };
+        const networkEngine = await startNetdEncryptedDnsForProfile({
+            profileId,
+            safeName,
+            upstreamProxy: upstreamProxyForNetd,
+            options,
+            log,
+        });
+        const runtimeProxy = formatNetdEngineProxyUrl(networkEngine);
+        const startOpts = {
+            ...reuseOptions,
+            ...(profilesDir ? { profilesDir } : {}),
+            ...(runtimeProxy ? { proxy: runtimeProxy } : {}),
+        };
         const mgr = new CamoufoxProfile(profileId, startOpts);
         try {
             await mgr.start();
@@ -797,18 +1051,29 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
                 || /invalid camoufox profile lease/i.test(msg)
                 || startErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
                 || /native browser exit is unconfirmed/i.test(msg);
-            if (!recoverable || hasLiveLeaseOwner(profileId, profilesDir || null)) throw startErr;
+            if (!recoverable || hasLiveLeaseOwner(profileId, profilesDir || null)) {
+                try { await networkEngine?.close?.(); } catch { /* ignore */ }
+                throw startErr;
+            }
             if (
                 !clearStaleLease(profileId, log, { profilesDir: profilesDir || null })
                 && !forceClearLeaseDir(profileId, log, { profilesDir: profilesDir || null })
             ) {
+                try { await networkEngine?.close?.(); } catch { /* ignore */ }
                 throw startErr;
             }
             const retry = new CamoufoxProfile(profileId, startOpts);
-            await retry.start();
-            return { session: retry, profileId, identityId: identity ? identity.identityId : null, reused: true, recovered: true };
+            try {
+                await retry.start();
+            } catch (retryErr) {
+                try { await networkEngine?.close?.(); } catch { /* ignore */ }
+                throw retryErr;
+            }
+            attachNetworkEngineLifecycle(retry, networkEngine, log);
+            return { session: retry, profileId, identityId: identity ? identity.identityId : null, reused: true, recovered: true, networkEngine };
         }
-        return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: true };
+        attachNetworkEngineLifecycle(mgr, networkEngine, log);
+        return { session: mgr, profileId, identityId: identity ? identity.identityId : null, reused: true, networkEngine };
     }
 }
 

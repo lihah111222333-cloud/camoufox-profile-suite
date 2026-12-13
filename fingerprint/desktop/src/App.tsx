@@ -10,7 +10,7 @@ import type { LabTab } from "./components/donut/SuiteLabView";
 import { RecoveryBanners } from "./components/RecoveryKey";
 import { useAsk } from "./components/Ask";
 import { LocalProfileDisplay } from "./components/LocalProfileDisplay";
-import { canManage, deletionPrompt, latestLocalRefresh, localProfileFailure, managed, sameLocalTarget, singleLocalMutation } from "./localProfile";
+import { canManage, deletionPrompt, latestLocalRefresh, localCommitNotice, localProfileFailure, managed, sameLocalTarget, singleLocalMutation } from "./localProfile";
 import type { Command } from "./components/CommandPalette";
 import { ProfileTable, isOpenHere } from "./components/ProfileTable";
 import { Sidebar, type View } from "./components/Sidebar";
@@ -52,6 +52,7 @@ const ShareDialog = lazy(() => import("./components/ShareDialog").then((m) => ({
 const CsvImport = lazy(() => import("./components/CsvImport").then((m) => ({ default: m.CsvImport })));
 const AntidetectImport = lazy(() => import("./components/AntidetectImport").then((m) => ({ default: m.AntidetectImport })));
 const AccountImportModal = lazy(() => import("./components/AccountImportModal").then((m) => ({ default: m.AccountImportModal })));
+const AccountsView = lazy(() => import("./components/AccountsView").then((m) => ({ default: m.AccountsView })));
 
 /** What the browser build the agent asks for changes, for the bar that offers
  *  it. One sentence for every build told a Mac being offered 0.3.8 about a
@@ -1242,10 +1243,11 @@ export function App() {
     }
     setBusy(true); setError(null); setNotice(null);
     try {
-      await api.trashLocalProfile(p.id, confirmation);
+      const result = await api.trashLocalProfile(p.id, confirmation);
+      const text = localCommitNotice("trash", result, isZh);
       setProfiles(prev => prev.filter(row => row.origin !== "local" || row.id !== p.id));
       setSelected(prev => { const next = new Set(prev); next.delete(p.id); return next; });
-      setNotice({ text: isZh ? "环境已移入回收站，仍可还原。" : "Moved to Trash. You can still restore it.", forProfile: null });
+      setNotice({ text, forProfile: null });
     } catch (err) { setError(localProfileFailure(err, isZh)); }
     finally { await refreshProfiles(undefined, true); setBusy(false); }
   });
@@ -1621,7 +1623,9 @@ export function App() {
       <main className="main">
         <header className="head">
           <h1>
-            {view === "cloudConsole"
+            {view === "accounts"
+              ? (isZh ? "账号管理 · Google 凭据与设备总览" : "Account Manager")
+              : view === "cloudConsole"
               ? (isZh ? "云端浏览器控制台 · 敲门与多用户管理" : "Cloud Browser Console")
               : view === "suiteLab"
               ? (isZh ? "Suite Lab · 指纹审计与流量归因" : "Camoufox Suite Lab")
@@ -2634,6 +2638,10 @@ export function App() {
           <ApiCliView isZh={isZh} profiles={profiles} />
         )}
 
+        {view === "accounts" && (
+          <AccountsView isZh={isZh} />
+        )}
+
         {view === "proxies" && (
           <Proxies
             profiles={profiles}
@@ -2821,10 +2829,17 @@ export function App() {
             projects={projects}
             starting={launching.has(displayTarget.id) || busy}
             onClose={() => setDisplayTarget(null)}
-            onSaved={() => {
+            onSaved={(text, name, project_id) => {
               setDisplayTarget(null);
+              // Reflect the committed edit even if the following list refresh fails.
+              const project_name = projects.find(p => p.origin === "local" && p.id === project_id)?.name ?? null;
+              setProfiles(prev => prev.flatMap(row => {
+                if (row.origin !== "local" || row.id !== displayTarget.id) return [row];
+                if (active && active.id !== project_id) return [];
+                return [{ ...row, name, project_id, project_name }];
+              }));
               setSelected(prev => { const next = new Set(prev); next.delete(displayTarget.id); return next; });
-              setNotice({ text: isZh ? "名称和分组已保存到本机。" : "Name and project saved locally.", forProfile: null });
+              setNotice({ text, forProfile: null });
               void refreshProfiles(undefined, true);
             }}
           />
