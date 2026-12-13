@@ -19,6 +19,7 @@
 7. [紧急回退方案（RTO < 2 分钟）](#7-紧急回退方案rto--2-分钟)
 8. [日常三分离备份与季度恢复演练](#8-日常三分离备份与季度恢复演练)
 9. [常见故障与应急排查](#9-常见故障与应急排查)
+10. [上线记录（2026-12-13）](#10-上线记录2026-12-13)
 
 ---
 
@@ -313,3 +314,90 @@ sudo bash ops/scripts/vault-ops/restore-vault-drill.sh \
 | 关闭浏览器后提示 `preserved_previous_good_snapshot` | 本次关闭时登录 Cookie 少于 3 条（疑似页面掉线） | 服务端已保留历史 `good_snapshot_id`，下次在任意机器启动仍会拉取最后一份有效登录态；排查当次掉线原因即可 |
 | 建号脚本运行期间服务端不可达 | 网络抖动或未及时敲门 | 凭据已优先通过 `credentials.mjs` 落盘 `0600` `accounts-2fa.jsonl` 并进入 `account-outbox` 退避队列；恢复联网后运行 `node ops/scripts/account-sync-reconcile.mjs` 自动幂等补推 |
 | 本机 `launchd` 启动 `com.pojia.edge-fwd` 报错 `Operation not permitted` | SSH 私钥误放在 `~/Desktop` 触发 macOS TCC 限制 | 把私钥移至 `~/.ssh/id_ed25519_tp5` 并 `chmod 600`，重跑 `bootstrap-workstation.mjs` |
+
+---
+
+## 10. 上线记录（2026-12-13）
+
+> 本节仅记录已实际观测的客观结果、版本号、发布标识、文件路径与 SHA-256 校验和，**不含任何密码、2FA 种子、RT、Cookie、KEK、分片内容或机器令牌明文**。
+
+### 10.1 变更与版本清单
+
+| 步骤 | 完成时间（CST / UTC） | 提交哈希 | 主仓版本 | 桌面端版本 | 说明 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| 1. 合并修复分支 | 2026-12-13 20:20:39 +0800 | `aa1f2f34a42ef2312d1de5845e80f5b019c66ed3` | `v1.0.120` | `1.1.60` | `--no-ff` 合入 `review/account-vault-fixes`（`b3bb28d`），推送 `main`；回收 `.worktrees/camoufox-account-vault-fixes` 与本地分支，删除远端已合入的 `feat/account-server-store` |
+| 2. 桌面端版本递增 | 2026-12-13 20:21:37 +0800 | `f09ec44c5e31fd5885a7e911f46a0d9e1e0608fe` | `v1.0.121` | `1.1.61` | 通过 `fingerprint/desktop/scripts/bump-version.mjs` 对齐 `package.json`、`tauri.conf.json`、`Cargo.toml` 三处为 `1.1.61` |
+| 3. 生产适配修复（3 笔） | 2026-12-13 20:24:25 ~ 20:33:25 +0800 | `b608e21` / `a38baca` / `8973857` | `v1.0.122` ~ `v1.0.124` | `1.1.61` | 适配 `camoufox-gw` 最小权限启动（建表探测 + `root:camoufox-gw 0440` KEK 读取）、PG 集群名改下划线 `camoufox_vault` + `conf.d` + `tmpfiles.d`、补齐 `fingerprint/desktop/account-vault-contract.mjs` 适配 `/opt/camoufox-cloud` 扁平目录 |
+
+主工作树中其他会话未提交的 3 个文件（`fingerprint/desktop/vendor/extensions/gemini-auth-helper.xpi`、`fingerprint/desktop/vendor/extensions/google-qr-sms-helper.xpi`、`23:12:10`）合并前后 SHA-256 校验完全一致，未被触碰；`git worktree list` 核验仅剩主工作树。
+
+### 10.2 `tp5` 生产基础设施准备（20:25 ~ 20:29 +0800）
+
+- **独立 PostgreSQL 16 集群**：
+  - 通过官方 PGDG 源安装 `postgresql-16`（`16.16-1.pgdg22.04+1`），由 `setup-postgres-tp5.sh --confirm-tp5-prod --port 15432` 初始化独立集群 `16/camoufox_vault`（systemd 单元 `postgresql@16-camoufox_vault.service`，状态 `active`）。
+  - 监听校验：仅绑定 `127.0.0.1:15432` 与私有 Unix Socket `/var/run/camoufox-vault-pg/.s.PGSQL.15432`（已配 `/etc/tmpfiles.d/camoufox-vault-pg.conf` 持久化重启目录）。
+  - 既有业务隔离：原有 Docker 容器 `artex-postgres-1` 全程未触碰，保持 `Up (healthy)`。
+  - 编码与最小权限验收：`server_encoding = UTF8`，`'中文' ~ '^[[:alnum:]]+$' = t`；10 张 `vault.*` 表创建完毕；`camoufox_vault_app` 与 `camoufox_vault_migrator` 均为 `rolsuper=f, rolcreatedb=f, rolcreaterole=f`；实测 `camoufox_vault_app` 执行 `CREATE TABLE` 与 `DELETE FROM vault.audit_logs` 均被拒绝。
+- **主密钥（KEK）与 2-of-3 离线分片**：
+  - 生产主密钥文件：`/etc/camoufox-vault/master.key`（`root:camoufox-gw`，`0440`，`activeVersion=1`，网关进程可读不可改）。
+  - 数据库环境文件：`/etc/camoufox-vault/pg-app.env`（`root:camoufox-gw`，`0440`）与 `/etc/camoufox-vault/pg-migrator.env`（`root:root`，`0400`，实测 `camoufox-gw` 无读取权限）。
+  - **留待用户取走的 2-of-3 Shamir 离线分片目录**：`tp5:/root/camoufox-vault-kek-shares-20261213`（`root:root`，`0700`），内含 `kek-v1-share-1-of-3.json`、`kek-v1-share-2-of-3.json`、`kek-v1-share-3-of-3.json`（均 `0600`）。请离线转移至物理隔离介质后手工安全删除 `tp5` 上的该目录。
+- **systemd 独立配置片段**：
+  - `/etc/systemd/system/camoufox-cloud-gateway.service.d/account-vault.conf`（`root:root`，`0600`），注入 `EnvironmentFile=/etc/camoufox-vault/pg-app.env`、`CAMOUFOX_VAULT_KEY_FILE=/etc/camoufox-vault/master.key`、`CAMOUFOX_VAULT_BLOB_DIR=/var/lib/camoufox-account-vault/blobs`，已 `daemon-reload`。
+
+### 10.3 `tp5` 生产网关发布与 7 项回读（20:33 +0800）
+
+- 发布前复验（均在独立工作区 `/root/build-workspaces/camoufox-profile-suite-acct-vault` 执行）：`npm run ui:build` 通过、`npm run remote:check` 通过、一次性 PG 端到端验收 `20/20` 通过、网关/更新器/账号库测试 `27/27` 与 `cloud-engine-chaos` `12/12` 全部通过。
+- 发布方式：在 `tp5` 通过 `ops/scripts/publish-cloud-release.mjs` 白名单发布（管理员凭据进程内自服务器凭据文件读取，不走命令行参数与日志）；生产 `/opt/camoufox-cloud/node_modules` 增量补齐 `pg@8.23.1` 依赖闭包（`camoufox-gw:camoufox-gw`）。
+- **最终生效发布标识**：`rel-20261213T123333Z-289526`（对应代码 `8973857` / 主仓 `v1.0.124` / 应用 `1.1.61`，制品 SHA-256：`a2278bb8c0c7c9280c0d75c3acf6788378ebf25cc229f082530cad7180554512`）。
+- 自动生成的回滚备份：`/opt/camoufox-cloud/cloud-server/data/backups/backup-20261213T123134Z-1.1.60-77c7.tar.gz`（上线前 `1.1.60` 基线）与 `backup-20261213T123332Z-1.1.61-2ea3.tar.gz`。
+- **7 项上线回读结果（全部通过）**：
+  1. 服务状态：`camoufox-cloud-gateway.service` 与 `camoufox-studio-backend.service` 均为 `active`。
+  2. 健康检查：`GET /api/health` 返回 `ok: true`、`version: "1.1.61"`、`backendOk: true`、`strictEgressVerified: true`。
+  3. 发布记录：`/opt/camoufox-cloud/cloud-server/data/backups/` 备份与发布元数据已更新。
+  4. `pg` 加载：`sudo -u camoufox-gw node` 在 `/opt/camoufox-cloud` 下成功 `import('pg')`。
+  5. 鉴权边界：无令牌访问 `GET /api/v1/accounts` 返回 `HTTP 401`（`vault_unauthorized`，非 `503` 未配置）。
+  6. 日志核查：journald 记录 `[Camoufox Cloud Gateway] Account Vault: enabled (PostgreSQL)`，无异常报错。
+  7. 生产数据保护：`cloud-gateway.sqlite`（inode `7489144`，17,584,128 B）与 `/etc/camoufox-cloud/gateway.env`（inode `3146094`，87 B）均未被改动。
+
+### 10.4 本机 Mac 管理机令牌签发（20:35 +0800）
+
+- 通过管理员会话签发日常管理机令牌 `mac-rich-studio-2`（记录 ID：`9c36b1d0-449c-4966-9d59-1b2cca880d46`，`machineId: "mac-rich-studio"`，8 项 `admin_workstation` 最小权限集合）。注：此前首签测试记录 `f3b5f4bc-2e2e-42ee-9319-c66d40448501` 因本地管道语法错误输出到 stderr，已于同分钟内通过 `DELETE /api/v1/admin/machine-tokens/f3b5f4bc-2e2e-42ee-9319-c66d40448501`（`HTTP 200`）立即吊销作废。
+- 拆分写入本机 `0600` 配置文件：
+  - `~/.local/state/gmail-account-creator/vault-client.json`（`0600`，`mode: "local"`，仅含网关地址、证书指纹与 `machineId`，不含令牌）。
+  - `~/.local/state/gmail-account-creator/vault-machine-auth.json`（`0600`，含机器令牌与敲门令牌）。
+- 连通回读：从本机 Mac 通过敲门 + TLS 指纹固定调用 `GET /api/v1/auth/whoami`，返回 `ok: true`、`actor: "mac-rich-studio-2"`、`machineId: "mac-rich-studio"`。
+- App 模式保持：`desktop-state.json` 与 `vault-client.json` 均保持 `local` 模式（灰度双跑起点）。
+
+### 10.5 10 个真实账号迁移、对账与回退演练（20:36 ~ 20:42 +0800）
+
+- **迁移前本机冷备**：
+  - 路径：`/Users/rich/.local/backups/camoufox-pre-vault/pre-vault-backup-20261213-203610.tar.gz`（`0600`，3,990,518 B，已排除 `traffic/` 与 `cache2/`）。
+  - SHA-256：`4b53471fe0ee7c15d930101cc0baefb17f1a5d10f3cf07784808f242f0065d71`。
+  - 迁移前确认活跃账号浏览器租约为 `0`。
+- **干跑计数核对**（`migrate-to-server.mjs --dry-run`）：`Accounts: 10 | Password: 10 | 2FA: 10 | RT: 1 | Devices: 8 | GoodSnapshots: 7 | ActiveLeases: 0 | CoreDeviceBytes: 222184 B | ExcludedTrafficBytes: 187086446 B | StrippedQrSecrets: 53`（其中 `yki539039` 本地仅有含 14 条登录 Cookie 的 `storage-state.json`，导入时按 `>= 3` 门槛晋升为有效快照）。
+- **正式导入与幂等双跑**（`migrate-to-server.mjs --apply --verify` 连续执行 2 次）：两次均返回 `Applied: 10 accounts, 8 devices`、`Verify: ok=true checked=10 mismatches=0`。
+- **本机源文件完整性校验**：迁移前后对 `farm/state`（63 个文件）与 `~/.local/state/gmail-account-creator/profiles`（2,018 个文件）逐文件计算 SHA-256 并比对，结果 `100%` 一致，零增删改。
+- **服务端密文与对账核验**：
+  - PG 库内审计：`accounts=10`、`account_credentials=30`（10 密码 + 10 TOTP + 10 otpauth，全部 `all_aead_ok=t`）、`account_oauth_tokens=1`（`all_aead_ok=t`）、`devices=8`（`all_aead_ok=t`）、`device_snapshots=9`（`all_aead_ok=t`）、`account_events=61`（`events_with_forbidden_keys=0`）、`phone_usage_events=19`、`account_leases=0`。
+  - Blob 落盘审计（`/var/lib/camoufox-account-vault/blobs`）：共 9 个加密对象文件，全部 `0600`，明文特征扫描 `0` 命中。
+  - 双端对账（`account-sync-reconcile.mjs --json`）：10/10 一致，`missingOnServer: []`、`conflicts: []`、`serverOnly: []`、`outboxFlush.totalPending: 0`。
+- **回退导出抽检**（`export-from-server.mjs` 至临时目录 `/tmp/camoufox-export-drill-*` 并于比对后自动销毁）：10/10 账号凭据（`password`/`totpSecret`/`otpauthUri`）、1/1 OAuth RT 全字段、8/8 设备 `profile.json`（路径正确改写 + 其余字段 100% 一致）与 `storage-state.json`、7/7 原有 `storage-state.good.json` 逐字段完全一致（`yki539039` 额外按预期导出晋升后的 `storage-state.good.json`）；导出 `accounts-qr.jsonl` 含 `0` 条明文凭据；全部导出文件权限 `0600`；临时目录已清理干净。
+
+### 10.6 `tp5` 每日只增不删备份任务（20:42 +0800）
+
+- 已安装脚本：`/usr/local/sbin/camoufox-vault-backup.sh`（`root:root`，`0700`），先执行 `--dry-run` 确认 KEK 路径严格隔离。
+- 已启用 systemd 定时任务：`camoufox-vault-backup.service` + `camoufox-vault-backup.timer`（状态 `active`，`OnCalendar=*-*-* 03:30:00` UTC，`RandomizedDelaySec=600`，`Persistent=true`）。
+- 只增不删保障：systemd 服务注入 `CAMOUFOX_VAULT_BACKUP_RETENTION_DAYS=36500`（不清理历史数据库 dump），Blob 同步使用 `rsync -a` 无 `--delete`。
+- **首份生产备份回读**（`systemctl start camoufox-vault-backup.service`，退出码 `0`）：
+  - 数据库备份路径：`tp5:/var/backups/camoufox-account-vault/db/camoufox-vault-20261213T124231Z.dump`（`0600`，81,644 B）。
+  - 数据库备份 SHA-256：`75f96ae8687fe73be73ada464942bf64f066d43720098c875819a81ff8fff7c5`（`pg_restore --list` 核验含全部 10 张 `vault.*` 表数据）。
+  - 加密 Blob 备份路径：`tp5:/var/backups/camoufox-account-vault/blobs/`（9 个加密对象，全 `0600`）。
+  - KEK 隔离核查：`find /var/backups/camoufox-account-vault -name '*key*'` 命中 `0` 个文件。
+
+### 10.7 本次明确未做事项与后续人工步骤
+
+1. **本机 Mac App 保持本地模式**：未切至 `server` 模式，也未向本机 `/Applications/Camoufox Studio.app` 同步或重打包 `1.1.61`（待灰度验证确认后再切换）。
+2. **`vpn1` 未发布与异地备份未接通**：本次仅发布 `tp5`；`tp5` 的 `/root/.ssh/config` 尚未配置 `vpn1` 别名，因此每日备份当前落在 `tp5` 本机 `/var/backups/camoufox-account-vault`，待配置 `vpn1` SSH 凭据或 `rclone` 目标后，在 `camoufox-vault-backup.service` 追加 `CAMOUFOX_VAULT_OFFSITE_RSYNC` 即可启用异地只增不删同步。
+3. **KEK 离线分片待人工取走**：`tp5:/root/camoufox-vault-kek-shares-20261213` 仍保留在 `tp5`（`0700`）待用户离线拷走并分存两处物理隔离介质，确认妥善保管后请手工删除该目录。
+4. **未启动任何真实账号浏览器**：全程零真实浏览器启动、零登录态改动、零本地 `farm/state` 改动。
