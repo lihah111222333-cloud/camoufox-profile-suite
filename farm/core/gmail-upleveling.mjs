@@ -12,6 +12,17 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const DEFAULT_CTRL = process.env.YTV_CTRL || 'http://127.0.0.1:19081';
 const DEFAULT_EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18082';
 const PLUGIN_QR_TIMEOUT_MS = Number(process.env.GMAIL_QR_TIMEOUT_MS || 900000);
+// phone-edge 的 sendable-devices 列表接口偶尔整段 502；此时仍可直接按已知 US 设备 UID 下发。
+const FALLBACK_SMS_UIDS = String(process.env.SMS_DEVICE_UIDS || [
+  '8f5b793b4c4f980a7ea50566dbcb5b5cc36babc0',
+  '301d3747c50a1a3c3c456213139942b418df981a',
+  '96593574f5cc7c63842578a7d9ddf5499a2caa10',
+  'cc0dfef9c26c5f88b9cba443c3b5b8f73c6a70fc',
+  '961e4b3c9b8b01e7ab1207bb017d2b2f94bc792a',
+  'd4ec15973612b8f879b14548471087ea02f037d7',
+  'd46029250de19ab73e20c42f1b9991d2603631c1',
+  'dd11af99d095954d2c4bd821b44c16a6b8d736b5',
+].join(',')).split(',').map((s) => s.trim()).filter(Boolean);
 
 async function readJson(url, opts = {}, timeout = 10000) {
   try {
@@ -83,6 +94,11 @@ async function sendSmsViaPool({ number, body, edgeBase, log }) {
     .map((d) => ({ ...d, _rank: rank(d) + (d.imessage_account_type === 'phone' || d.sim_phone_number ? 0 : 0.5) }))
     .sort((a, b) => a._rank - b._rank)
     .slice(0, 8);
+  for (const uid of FALLBACK_SMS_UIDS) {
+    if (!devices.some((d) => d.sys_device_uid === uid)) {
+      devices.push({ sys_device_uid: uid, country_code: 'US', device_number: uid.slice(0, 8), _rank: 9 });
+    }
+  }
   log('SMS 候选设备: ' + devices.map((d) => (d.country_code || '?') + '/' + (d.device_number || d.sys_device_uid.slice(0, 8))).join(', '));
   for (const dev of devices) {
     const j = await edgeRequest(edgeBase, '/api/v1/sms/tasks', {
