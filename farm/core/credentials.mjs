@@ -24,9 +24,14 @@ export const CRED_FILE = path.resolve(HERE, '..', 'state', 'accounts-2fa.jsonl')
 export function readAll(file = CRED_FILE) {
     if (!fs.existsSync(file)) return [];
     const out = [];
-    for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
-        if (!line.trim()) continue;
-        try { out.push(JSON.parse(line)); } catch { /* 坏行跳过，不中断 */ }
+    const raw = fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
+    for (const line of raw.split(/\r\n|\r|\n/)) {
+        const trimmed = line.trim().replace(/^\uFEFF/, '');
+        if (!trimmed) continue;
+        try {
+            const j = JSON.parse(trimmed);
+            if (j && typeof j === 'object' && !Array.isArray(j)) out.push(j);
+        } catch { /* 坏行跳过，不中断 */ }
     }
     return out;
 }
@@ -42,7 +47,7 @@ export function loadCredentials(email, file = CRED_FILE) {
     let rows = 0;
     const merged = { email: want, password: '', totpSecret: '', otpauthUri: '' };
     for (const j of readAll(file)) {
-        if (String(j.email || '').toLowerCase() !== want) continue;
+        if (String(j.email || '').toLowerCase().trim() !== want) continue;
         rows += 1;
         if (!merged.password && j.password) merged.password = String(j.password);
         if (!merged.totpSecret && j.totpSecret) merged.totpSecret = String(j.totpSecret);
@@ -88,7 +93,7 @@ export function assertPersisted(email, { requireTotp = false } = {}, file = CRED
 export function stats(file = CRED_FILE) {
     const byEmail = new Map();
     for (const j of readAll(file)) {
-        const e = String(j.email || '').toLowerCase();
+        const e = String(j.email || '').toLowerCase().trim();
         if (!e) continue;
         if (!byEmail.has(e)) byEmail.set(e, { password: false, totpSecret: false });
         const r = byEmail.get(e);

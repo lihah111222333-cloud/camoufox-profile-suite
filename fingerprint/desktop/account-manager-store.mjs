@@ -507,6 +507,29 @@ function parseSignupSnFromProxyUsername(username) {
     return m ? m[1] : null;
 }
 
+function redactStoreErrorText(msg) {
+    return String(msg || '')
+        .replace(/cfx_m_[A-Za-z0-9_-]+/gi, '[REDACTED_TOKEN]')
+        .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+        .replace(/1\/\/[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
+        .replace(/ya29\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]')
+        .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
+        .replace(/otpauth:\/\/[^\s"'`]+/gi, '[REDACTED]')
+        .replace(/((?:socks5h?|https?):\/\/[^:\s"'`/@]+:)([^@\s"'`]+)(@)/gi, '$1[REDACTED]$3')
+        .replace(
+            /(\b(?:SID|HSID|SSID|APISID|SAPISID|LSID|SIDCC|__Secure-[13]P(?:SID|APISID|SIDTS|SIDCC))\s*=\s*)([^\s"';,&}\]]+)/g,
+            '$1[REDACTED]'
+        )
+        .replace(
+            /(["']?(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)["']?\s*[:=]\s*["'])([^"']*)(["'])/gi,
+            '$1[REDACTED]$3'
+        )
+        .replace(
+            /(\b(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)\s*[:=]\s*)(?!["']|\[REDACTED)([^\s"',;}\]]+)/gi,
+            '$1[REDACTED]'
+        );
+}
+
 export function readOfflineDirtyMarker(deviceDir) {
     if (!deviceDir) return null;
     const markerPath = path.join(String(deviceDir), '.offline-dirty.json');
@@ -1131,15 +1154,16 @@ export function createAccountManagerStore({
             const cached = typeof vaultClient.getOfflineCachedAccounts === 'function'
                 ? vaultClient.getOfflineCachedAccounts()
                 : null;
+            const safeOfflineMsg = redactStoreErrorText(err?.message || '');
             if (!cached) {
                 return {
                     configured: false,
                     mode: 'server',
                     offline: true,
                     cachedAt: null,
-                    offlineError: err?.message || '无法连接服务端 Account Vault',
+                    offlineError: safeOfflineMsg || '无法连接服务端 Account Vault',
                     reason: 'VAULT_OFFLINE_NO_CACHE',
-                    guide: `当前无法连接服务端 Account Vault（${err?.message || '网络不可达'}），且本地尚无缓存快照。`,
+                    guide: `当前无法连接服务端 Account Vault（${safeOfflineMsg || '网络不可达'}），且本地尚无缓存快照。`,
                     farmRoot: paths.farmRoot,
                     farmStateDir: paths.farmStateDir,
                     repoRoot: paths.repoRoot,
@@ -1158,7 +1182,7 @@ export function createAccountManagerStore({
                 mode: 'server',
                 offline: true,
                 cachedAt: cached.cachedAt || cached.generatedAt || null,
-                offlineError: err?.message || '无法连接服务端 Account Vault',
+                offlineError: safeOfflineMsg || '无法连接服务端 Account Vault',
                 reason: null,
                 guide: null,
                 farmRoot: paths.farmRoot,

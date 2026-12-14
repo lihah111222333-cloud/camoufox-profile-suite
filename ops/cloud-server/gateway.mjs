@@ -104,17 +104,53 @@ const MIME_TYPES = {
     '.ogg': 'audio/ogg'
 };
 
+function parseClientIpHop(rawHop) {
+    if (typeof rawHop !== 'string') return null;
+    const token = rawHop.trim();
+    if (!token || token.length > 80) return null;
+    const direct = normalizeClientIp(token);
+    if (direct) return direct;
+    const bracketMatch = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(token);
+    if (bracketMatch) {
+        if (bracketMatch[2] !== undefined) {
+            const p = Number(bracketMatch[2]);
+            if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+        }
+        return normalizeClientIp(bracketMatch[1]);
+    }
+    const v4PortMatch = /^(\d{1,3}(?:\.\d{1,3}){3}):(\d{1,5})$/.exec(token);
+    if (v4PortMatch) {
+        const p = Number(v4PortMatch[2]);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) return null;
+        return normalizeClientIp(v4PortMatch[1]);
+    }
+    return null;
+}
+
 function getClientIp(req, trustProxy = TRUST_PROXY) {
-    let raw = '';
     if (trustProxy) {
-        const xff = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-        if (xff) raw = xff;
+        const rawXff = req.headers['x-forwarded-for'];
+        const xffStr = Array.isArray(rawXff) ? rawXff.join(',') : String(rawXff || '');
+        if (xffStr) {
+            const parts = xffStr.split(',');
+            const maxHops = Math.min(parts.length, 16);
+            for (let i = 0; i < maxHops; i++) {
+                const parsedHop = parseClientIpHop(parts[i]);
+                if (parsedHop) return parsedHop.ip;
+            }
+        }
     }
-    if (!raw) {
-        raw = req.socket?.remoteAddress || 'unknown';
+    const sockRaw = req.socket?.remoteAddress || '';
+    const parsedSock = normalizeClientIp(sockRaw);
+    return parsedSock ? parsedSock.ip : 'unknown';
+}
+
+function decodeRouteParam(raw, label = '路径参数') {
+    try {
+        return decodeURIComponent(raw);
+    } catch {
+        throw Object.assign(new Error(`无效的${label}编码`), { status: 400, code: 'INVALID_URI_ENCODING' });
     }
-    const parsed = normalizeClientIp(raw);
-    return parsed ? parsed.ip : raw;
 }
 
 function normalizeOrigin(rawOrigin) {
@@ -960,26 +996,41 @@ export function createCloudGateway({
         return bl;
     }
 
+    function extractAllCandidateSessionTokens(req) {
+        const tokens = [];
+        const auth = String(req.headers.authorization || '').trim();
+        const bearer = /^Bearer\s+(.+)$/i.exec(auth)?.[1]?.trim();
+        if (bearer) tokens.push(bearer);
+        const cookies = parseCookies(req);
+        const cookieTok = typeof cookies.cfx_cloud_token === 'string' ? cookies.cfx_cloud_token.trim() : '';
+        if (cookieTok && !tokens.includes(cookieTok)) {
+            tokens.push(cookieTok);
+        }
+        return tokens;
+    }
+
     function checkRequestFromBannedSessionToken(req, clientIp) {
-        const rawToken = extractSessionToken(req);
-        if (!rawToken) return null;
-        const owner = cloudDb.inspectSessionTokenOwner(rawToken);
-        if (!owner?.user?.banned) return null;
-        const bl = blacklistIpForBannedUser(
-            clientIp,
-            owner.user,
-            'banned_account_token',
-            `被封禁账号 (${owner.user.username}) 携带会话凭证再次请求`
-        );
-        cloudDb.appendAudit({
-            userId: owner.user.id,
-            username: owner.user.username,
-            ip: clientIp,
-            action: 'security.banned_user_request',
-            target: owner.sessionId || owner.user.id,
-            detail: { path: String(req.url || '').slice(0, 160), ipBlacklisted: Boolean(bl) }
-        });
-        return { user: owner.user, blacklisted: bl };
+        const candidates = extractAllCandidateSessionTokens(req);
+        for (const rawToken of candidates) {
+            const owner = cloudDb.inspectSessionTokenOwner(rawToken);
+            if (!owner?.user?.banned) continue;
+            const bl = blacklistIpForBannedUser(
+                clientIp,
+                owner.user,
+                'banned_account_token',
+                `被封禁账号 (${owner.user.username}) 携带会话凭证再次请求`
+            );
+            cloudDb.appendAudit({
+                userId: owner.user.id,
+                username: owner.user.username,
+                ip: clientIp,
+                action: 'security.banned_user_request',
+                target: owner.sessionId || owner.user.id,
+                detail: { path: String(req.url || '').slice(0, 160), ipBlacklisted: Boolean(bl) }
+            });
+            return { user: owner.user, blacklisted: bl };
+        }
+        return null;
     }
 
     function findBannedTelemetryUser(topUsername, items = []) {
@@ -2735,7 +2786,7 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '仅管理员可修改用户' });
                 return;
             }
-            const targetId = decodeURIComponent(adminUserMatch[1]);
+            const targetId = decodeRouteParam(adminUserMatch[1], '用户 ID');
             const targetUser = cloudDb.getUserById(targetId);
             if (!targetUser) {
                 sendJson(res, 404, { error: '用户不存在' });
@@ -2794,7 +2845,7 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '仅管理员可删除用户' });
                 return;
             }
-            const targetId = decodeURIComponent(adminUserMatch[1]);
+            const targetId = decodeRouteParam(adminUserMatch[1], '用户 ID');
             const targetUser = cloudDb.getUserById(targetId);
             if (!targetUser) {
                 sendJson(res, 404, { error: '用户不存在' });
@@ -2819,7 +2870,7 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '仅管理员可强制踢下线' });
                 return;
             }
-            const targetId = decodeURIComponent(kickMatch[1]);
+            const targetId = decodeRouteParam(kickMatch[1], '用户 ID');
             const targetUser = cloudDb.getUserById(targetId);
             if (!targetUser) {
                 sendJson(res, 404, { error: '用户不存在' });
@@ -2844,7 +2895,7 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '仅管理员可调整分组权限' });
                 return;
             }
-            const targetId = decodeURIComponent(projGrantMatch[1]);
+            const targetId = decodeRouteParam(projGrantMatch[1], '用户 ID');
             const body = await readJsonBody(req);
             const grant = cloudDb.setProjectGrant(targetId, body.project_id, body.perms, { actor: user, ip });
             const terminated = await enforceRevocationForUser(targetId, user, '管理员已变更分组权限');
@@ -2858,8 +2909,8 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '仅管理员可收回分组权限' });
                 return;
             }
-            const targetId = decodeURIComponent(projGrantDelMatch[1]);
-            const projectId = decodeURIComponent(projGrantDelMatch[2]);
+            const targetId = decodeRouteParam(projGrantDelMatch[1], '用户 ID');
+            const projectId = decodeRouteParam(projGrantDelMatch[2], '分组 ID');
             cloudDb.removeProjectGrant(targetId, projectId, { actor: user, ip });
             const terminated = await enforceRevocationForUser(targetId, user, '管理员已收回分组访问权限');
             sendJson(res, 200, { ok: true, terminatedStreams: terminated });
@@ -2935,7 +2986,7 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '仅管理员可调整单环境权限' });
                 return;
             }
-            const targetId = decodeURIComponent(profGrantMatch[1]);
+            const targetId = decodeRouteParam(profGrantMatch[1], '用户 ID');
             const body = await readJsonBody(req);
             const grant = cloudDb.setProfileGrant(targetId, body.profile_id, body.perms, { actor: user, ip });
             const terminated = await enforceRevocationForUser(targetId, user, '管理员已变更环境权限');
@@ -2949,8 +3000,8 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '仅管理员可收回单环境权限' });
                 return;
             }
-            const targetId = decodeURIComponent(profGrantDelMatch[1]);
-            const profileId = decodeURIComponent(profGrantDelMatch[2]);
+            const targetId = decodeRouteParam(profGrantDelMatch[1], '用户 ID');
+            const profileId = decodeRouteParam(profGrantDelMatch[2], '环境 ID');
             cloudDb.removeProfileGrant(targetId, profileId, { actor: user, ip });
             const terminated = await enforceRevocationForUser(targetId, user, '管理员已收回此环境访问权限');
             sendJson(res, 200, { ok: true, terminatedStreams: terminated });
@@ -4406,7 +4457,14 @@ export function createCloudGateway({
                 socket.destroy();
                 return;
             }
-            const profileId = decodeURIComponent(match[1]);
+            let profileId = '';
+            try {
+                profileId = decodeURIComponent(match[1]);
+            } catch {
+                socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+                socket.destroy();
+                return;
+            }
             const token = extractSessionToken(req);
             const session = cloudDb.verifySessionToken(token);
             if (!session) {

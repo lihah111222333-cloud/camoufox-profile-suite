@@ -1143,9 +1143,16 @@ export function createCloudUpdater(options = {}) {
             if (parsed.editions && typeof parsed.editions === 'object' && parsed.editions[ed]) {
                 return parsed.editions[ed];
             }
-            // Legacy manifest without editions map: fall back only if not explicitly tagged for another edition
-            if (!parsed.edition || normalizeEdition(parsed.edition) === ed) {
-                return parsed;
+            const hasExplicitEditionsMap = Boolean(
+                parsed.editions
+                && typeof parsed.editions === 'object'
+                && Object.keys(parsed.editions).length > 0
+            );
+            // Legacy manifest without editions map: fall back only if no editions map exists
+            // and top-level manifest is not explicitly tagged for another edition
+            if (!hasExplicitEditionsMap && (!parsed.edition || normalizeEdition(parsed.edition) === ed)) {
+                const { assets: _omitAssets, ...legacyView } = parsed;
+                return legacyView;
             }
             return null;
         }
@@ -1218,6 +1225,46 @@ export function createCloudUpdater(options = {}) {
             ? { ...existing.editions }
             : {};
 
+        const existingAssets = (existing && existing.assets && typeof existing.assets === 'object' && !Array.isArray(existing.assets))
+            ? { ...existing.assets }
+            : {};
+        if (existing && existing.editions && typeof existing.editions === 'object') {
+            for (const [edKey, ed] of Object.entries(existing.editions)) {
+                if (ed && ed.platforms && typeof ed.platforms === 'object') {
+                    const fbEd = normalizeEdition(ed.edition || edKey);
+                    for (const item of Object.values(ed.platforms)) {
+                        if (item && typeof item === 'object' && typeof item.filename === 'string' && item.filename) {
+                            existingAssets[item.filename] = {
+                                edition: normalizeEdition(item.edition || fbEd, item.filename) || null,
+                                sha256: typeof item.sha256 === 'string' ? item.sha256.trim().toLowerCase() : '',
+                                size: Number.isFinite(Number(item.size)) ? Number(item.size) : null,
+                                version: ed.version || existing.version || null
+                            };
+                        }
+                    }
+                }
+            }
+        }
+        if (existing && existing.platforms && typeof existing.platforms === 'object') {
+            const topEd = normalizeEdition(existing.edition || '');
+            for (const item of Object.values(existing.platforms)) {
+                if (item && typeof item === 'object' && typeof item.filename === 'string' && item.filename && !existingAssets[item.filename]) {
+                    existingAssets[item.filename] = {
+                        edition: normalizeEdition(item.edition || topEd, item.filename) || null,
+                        sha256: typeof item.sha256 === 'string' ? item.sha256.trim().toLowerCase() : '',
+                        size: Number.isFinite(Number(item.size)) ? Number(item.size) : null,
+                        version: existing.version || null
+                    };
+                }
+            }
+        }
+        existingAssets[cleanFilename] = {
+            edition: cleanEdition || null,
+            sha256: digest,
+            size,
+            version: cleanVersion
+        };
+
         if (cleanEdition) {
             const prevEd = existingEditions[cleanEdition];
             const edPlatforms = {
@@ -1242,7 +1289,8 @@ export function createCloudUpdater(options = {}) {
             publishedAt: now,
             publishedBy: String(actor || 'admin'),
             platforms: topPlatforms,
-            editions: existingEditions
+            editions: existingEditions,
+            assets: existingAssets
         };
         writeJsonAtomic(path.join(releasesDir, 'latest.json'), manifest);
         emitAudit('updater.client_release_published', {
@@ -1400,6 +1448,14 @@ export function createCloudUpdater(options = {}) {
                 const edition = normalizeEdition(item.edition || fallbackEdition, filename);
                 return { sha256, edition };
             }
+        }
+        const hist = manifest.assets && typeof manifest.assets === 'object' ? manifest.assets[filename] : null;
+        if (hist && typeof hist === 'object' && (!Number.isFinite(Number(hist.size)) || Number(hist.size) === size)) {
+            const sha256 = typeof hist.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(hist.sha256.trim())
+                ? hist.sha256.trim().toLowerCase()
+                : '';
+            const edition = normalizeEdition(hist.edition || '', filename);
+            return { sha256, edition };
         }
         return { sha256: '', edition: normalizeEdition('', filename) };
     }

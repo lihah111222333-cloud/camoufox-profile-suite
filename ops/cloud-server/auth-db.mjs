@@ -182,31 +182,62 @@ export function normalizeUsername(raw) {
 }
 
 const SAFE_IP_RE = /^[0-9a-fA-F:.]+$/;
+const SAFE_ZONE_RE = /^[A-Za-z0-9._-]{1,32}$/;
 
 export function normalizeClientIp(rawIp) {
     if (typeof rawIp !== 'string') return null;
     let trimmed = rawIp.trim();
     if (!trimmed || trimmed.length > 64) return null;
-    // Strip optional zone index on IPv6 link-local if present
+    // Strip optional zone index on IPv6 link-local if present (must be safe interface identifier)
     const zoneIdx = trimmed.indexOf('%');
-    if (zoneIdx > 0) {
+    if (zoneIdx >= 0) {
+        if (zoneIdx === 0) return null;
+        const zone = trimmed.slice(zoneIdx + 1);
+        if (!SAFE_ZONE_RE.test(zone)) return null;
         trimmed = trimmed.slice(0, zoneIdx);
     }
     if (!trimmed || trimmed.length > 45 || !SAFE_IP_RE.test(trimmed)) return null;
-    let candidate = trimmed;
-    if (candidate.toLowerCase().startsWith('::ffff:')) {
-        const mapped = candidate.slice(7);
-        if (net.isIPv4(mapped)) {
-            candidate = mapped;
+
+    const rawFamily = net.isIP(trimmed);
+    if (rawFamily === 4) {
+        const isLoopback = trimmed === '127.0.0.1' || trimmed.startsWith('127.');
+        return { ip: trimmed, family: 4, isLoopback };
+    }
+    if (rawFamily !== 6) return null;
+
+    // Canonicalize IPv6 per RFC 5952 via WHATWG URL parser so equivalent forms
+    // (e.g. 0:0:0:0:0:0:0:1, ::0001, 2001:0DB8:0:0::1, ::ffff:7f00:1, 0:0:0:0:0:ffff:203.0.113.55)
+    // collapse to a single canonical representation and cannot bypass loopback or blacklist checks.
+    let canonical6 = '';
+    try {
+        const host = new URL(`http://[${trimmed}]/`).hostname;
+        if (!host.startsWith('[') || !host.endsWith(']')) return null;
+        canonical6 = host.slice(1, -1).toLowerCase();
+    } catch {
+        return null;
+    }
+    if (!canonical6 || !SAFE_IP_RE.test(canonical6) || net.isIP(canonical6) !== 6) return null;
+
+    const mappedHexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical6);
+    if (mappedHexMatch) {
+        const hi = Number.parseInt(mappedHexMatch[1], 16);
+        const lo = Number.parseInt(mappedHexMatch[2], 16);
+        const mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        if (net.isIPv4(mappedV4)) {
+            const isLoopback = mappedV4 === '127.0.0.1' || mappedV4.startsWith('127.');
+            return { ip: mappedV4, family: 4, isLoopback };
         }
     }
-    const family = net.isIP(candidate);
-    if (family !== 4 && family !== 6) return null;
-    const normalized = family === 6 ? candidate.toLowerCase() : candidate;
-    const isLoopback = normalized === '127.0.0.1'
-        || normalized === '::1'
-        || normalized.startsWith('127.');
-    return { ip: normalized, family, isLoopback };
+    if (canonical6.startsWith('::ffff:')) {
+        const mappedTail = canonical6.slice(7);
+        if (net.isIPv4(mappedTail)) {
+            const isLoopback = mappedTail === '127.0.0.1' || mappedTail.startsWith('127.');
+            return { ip: mappedTail, family: 4, isLoopback };
+        }
+    }
+
+    const isLoopback = canonical6 === '::1';
+    return { ip: canonical6, family: 6, isLoopback };
 }
 
 export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, sessionRenewThresholdMs = 60 * 60 * 1000 } = {}) {
@@ -369,28 +400,73 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
     const HIT_FLUSH_INTERVAL_MS = 10_000;
 
     function hydrateBlacklistCache() {
+        const prevCounts = new Map();
+        for (const [k, v] of blacklistCache.entries()) {
+            prevCounts.set(k, { hit_count: v.hit_count, last_hit_at: v.last_hit_at });
+        }
         blacklistCache.clear();
         const rows = db.prepare('SELECT * FROM ip_blacklist').all();
         const now = Date.now();
         for (const r of rows) {
+            const parsed = normalizeClientIp(String(r.ip || ''));
+            if (!parsed) {
+                try { db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip); } catch {}
+                continue;
+            }
             if (r.expires_at) {
                 const expMs = Date.parse(r.expires_at);
-                if (Number.isFinite(expMs) && expMs <= now) continue;
+                if (Number.isFinite(expMs) && expMs <= now) {
+                    try { db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip); } catch {}
+                    continue;
+                }
             }
-            blacklistCache.set(r.ip, {
-                ip: r.ip,
-                family: Number(r.family) === 6 ? 6 : 4,
-                reason: r.reason || '',
-                source: r.source || 'auto_banned_user',
+            const canonicalIp = parsed.ip;
+            const prevMem = prevCounts.get(canonicalIp);
+            const rowHits = Math.max(1, Math.trunc(Number(r.hit_count) || 1));
+            const mergedHits = prevMem ? Math.max(rowHits, Number(prevMem.hit_count) || 1) : rowHits;
+            const entry = {
+                ip: canonicalIp,
+                family: parsed.family,
+                reason: typeof r.reason === 'string' ? r.reason : '',
+                source: typeof r.source === 'string' && r.source ? r.source : 'auto_banned_user',
                 triggered_user_id: r.triggered_user_id || null,
                 triggered_username: r.triggered_username || null,
-                hit_count: Number(r.hit_count) || 1,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-                last_hit_at: r.last_hit_at || null,
+                hit_count: mergedHits,
+                created_at: r.created_at || nowIso(),
+                updated_at: r.updated_at || nowIso(),
+                last_hit_at: prevMem?.last_hit_at || r.last_hit_at || null,
                 expires_at: r.expires_at || null,
                 created_by: r.created_by || null
-            });
+            };
+            const already = blacklistCache.get(canonicalIp);
+            if (already) {
+                entry.hit_count = already.hit_count + rowHits;
+            }
+            blacklistCache.set(canonicalIp, entry);
+            if (canonicalIp !== r.ip) {
+                try {
+                    db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip);
+                    db.prepare(`
+                        INSERT OR REPLACE INTO ip_blacklist (
+                            ip, family, reason, source, triggered_user_id, triggered_username,
+                            hit_count, created_at, updated_at, last_hit_at, expires_at, created_by
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    `).run(
+                        entry.ip,
+                        entry.family,
+                        entry.reason,
+                        entry.source,
+                        entry.triggered_user_id,
+                        entry.triggered_username,
+                        entry.hit_count,
+                        entry.created_at,
+                        entry.updated_at,
+                        entry.last_hit_at,
+                        entry.expires_at,
+                        entry.created_by
+                    );
+                } catch {}
+            }
         }
     }
     hydrateBlacklistCache();
@@ -1251,18 +1327,25 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         const rows = db.prepare('SELECT * FROM ip_blacklist ORDER BY updated_at DESC').all();
         const out = [];
         for (const r of rows) {
+            const parsed = normalizeClientIp(String(r.ip || ''));
+            if (!parsed) {
+                blacklistCache.delete(r.ip);
+                try { db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip); } catch {}
+                continue;
+            }
             if (r.expires_at) {
                 const expMs = Date.parse(r.expires_at);
                 if (Number.isFinite(expMs) && expMs <= now) {
+                    blacklistCache.delete(parsed.ip);
                     blacklistCache.delete(r.ip);
                     try { db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip); } catch {}
                     continue;
                 }
             }
-            const cached = blacklistCache.get(r.ip);
+            const cached = blacklistCache.get(parsed.ip) || blacklistCache.get(r.ip);
             out.push({
-                ip: r.ip,
-                family: Number(r.family) === 6 ? 6 : 4,
+                ip: parsed.ip,
+                family: parsed.family,
                 reason: r.reason || '',
                 source: r.source || 'auto_banned_user',
                 triggered_user_id: r.triggered_user_id || null,
@@ -1581,6 +1664,11 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         if (target.role === 'owner' && (disabled === true || banned === true || (role && role !== 'owner'))) {
             throw Object.assign(new Error('主管理员不可降级、禁用或封禁'), { status: 400 });
         }
+        if (actor && actor.id && actor.id === target.id) {
+            if (banned === true || disabled === true || (role !== undefined && role !== target.role)) {
+                throw Object.assign(new Error('不能封禁、禁用或降级当前登录的管理员自身账号'), { status: 400 });
+            }
+        }
         const ts = nowIso();
         const nextDisplay = displayName !== undefined ? String(displayName).trim().slice(0, 64) : target.display_name;
         const nextRole = (role !== undefined && target.role !== 'owner' && VALID_ROLES.includes(role) && role !== 'owner')
@@ -1669,6 +1757,9 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         assertCanManageTargetUser(target, actor, '删除');
         if (target.role === 'owner') {
             throw Object.assign(new Error('主管理员不可删除'), { status: 400 });
+        }
+        if (actor && actor.id && actor.id === target.id) {
+            throw Object.assign(new Error('不能删除当前登录的管理员自身账号'), { status: 400 });
         }
         revokeAllUserSessions(userId, { actor });
         db.prepare('DELETE FROM users WHERE id = ?').run(userId);

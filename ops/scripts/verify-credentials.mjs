@@ -10,16 +10,21 @@ const CRED = await import(ROOT + '/farm/core/credentials.mjs');
 
 const rows = [];
 if (fs.existsSync(QR)) {
-    for (const line of fs.readFileSync(QR, 'utf8').split('\n')) {
-        if (!line.trim()) continue;
-        try { rows.push(JSON.parse(line)); } catch { /* skip */ }
+    const raw = fs.readFileSync(QR, 'utf8').replace(/^\uFEFF/, '');
+    for (const line of raw.split(/\r\n|\r|\n/)) {
+        const trimmed = line.trim().replace(/^\uFEFF/, '');
+        if (!trimmed) continue;
+        try {
+            const j = JSON.parse(trimmed);
+            if (j && typeof j === 'object' && !Array.isArray(j)) rows.push(j);
+        } catch { /* skip */ }
     }
 }
 
 // 账本里"算建出来"的账号：有过 final 或 2fa-done 或 signup-done
 const built = new Map();
 for (const r of rows) {
-    const e = String(r.email || '').toLowerCase();
+    const e = String(r.email || '').toLowerCase().trim();
     if (!e) continue;
     const st = String(r.stage || r.event || '');
     if (!/final|2fa-done|signup-done/.test(st)) continue;

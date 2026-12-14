@@ -246,6 +246,17 @@ function parseContentRange(header) {
 
 function isRetriableDownloadError(err) {
     if (!err) return false;
+    const status = Number(err.status);
+    if (
+        Number.isInteger(status)
+        && status >= 400
+        && status < 500
+        && status !== 408
+        && status !== 416
+        && status !== 429
+    ) {
+        return false;
+    }
     const code = String(err.code || '').toUpperCase();
     if (
         code === 'ESTALL'

@@ -52,26 +52,59 @@ function clampInt(value, fallback, min, max) {
 
 /**
  * Normalize and strictly validate an IPv4 or IPv6 address.
- * Unwraps IPv4-mapped IPv6 addresses (::ffff:a.b.c.d -> a.b.c.d).
+ * Canonicalizes IPv6 to RFC 5952 lowercase compressed form and unwraps all
+ * IPv4-mapped IPv6 addresses (both dotted ::ffff:a.b.c.d and hex ::ffff:xxxx:yyyy -> a.b.c.d).
  * Returns { ip, family: 4 | 6 } or null if invalid.
  */
 export function normalizeAndValidateIp(rawIp) {
     if (typeof rawIp !== 'string') return null;
-    const trimmed = rawIp.trim();
+    let trimmed = rawIp.trim();
+    if (!trimmed || trimmed.length > 64) return null;
+    const zoneIdx = trimmed.indexOf('%');
+    if (zoneIdx >= 0) {
+        if (zoneIdx === 0) return null;
+        const zone = trimmed.slice(zoneIdx + 1);
+        if (!/^[A-Za-z0-9._-]{1,32}$/.test(zone)) return null;
+        trimmed = trimmed.slice(0, zoneIdx);
+    }
     if (!trimmed || trimmed.length > 45) return null;
     if (!SAFE_IP_CHARS_RE.test(trimmed)) return null;
 
-    let candidate = trimmed;
-    if (candidate.toLowerCase().startsWith('::ffff:')) {
-        const mapped = candidate.slice(7);
-        if (net.isIPv4(mapped)) {
-            candidate = mapped;
+    const rawFamily = net.isIP(trimmed);
+    if (rawFamily === 4) {
+        return { ip: trimmed, family: 4 };
+    }
+    if (rawFamily !== 6) return null;
+
+    let canonical6 = '';
+    try {
+        const host = new URL(`http://[${trimmed}]/`).hostname;
+        if (!host.startsWith('[') || !host.endsWith(']')) return null;
+        canonical6 = host.slice(1, -1).toLowerCase();
+    } catch {
+        return null;
+    }
+    if (!canonical6 || !SAFE_IP_CHARS_RE.test(canonical6) || net.isIP(canonical6) !== 6) {
+        return null;
+    }
+
+    const mappedHexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical6);
+    if (mappedHexMatch) {
+        const hi = Number.parseInt(mappedHexMatch[1], 16);
+        const lo = Number.parseInt(mappedHexMatch[2], 16);
+        const mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        if (net.isIPv4(mappedV4)) {
+            return { ip: mappedV4, family: 4 };
+        }
+    }
+    if (canonical6.startsWith('::ffff:')) {
+        const mappedTail = canonical6.slice(7);
+        if (net.isIPv4(mappedTail)) {
+            return { ip: mappedTail, family: 4 };
         }
     }
 
-    const family = net.isIP(candidate);
-    if (family !== 4 && family !== 6) return null;
-    return { ip: candidate, family };
+    return { ip: canonical6, family: 6 };
 }
 
 export function validateNftIdentifiers({
@@ -109,9 +142,18 @@ export function validateNftIdentifiers({
 }
 
 export function generateRandomPorts(count = 3, minPort = 30000, maxPort = 60000) {
+    const n = Number(count);
+    const lo = Number(minPort);
+    const hi = Number(maxPort);
+    if (!Number.isInteger(n) || n < 1 || n > 64) {
+        throw new Error(`Invalid port count: ${String(count)}`);
+    }
+    if (!Number.isInteger(lo) || !Number.isInteger(hi) || lo < 1 || hi > 65535 || hi - lo + 1 < n) {
+        throw new Error(`Invalid knock port range [${String(minPort)}..${String(maxPort)}] for ${n} distinct ports`);
+    }
     const chosen = new Set();
-    while (chosen.size < count) {
-        chosen.add(crypto.randomInt(minPort, maxPort + 1));
+    while (chosen.size < n) {
+        chosen.add(crypto.randomInt(lo, hi + 1));
     }
     return Array.from(chosen);
 }
@@ -279,9 +321,9 @@ export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CON
 }
 
 export function rotateKnockConfig(configPath = process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH, { minPort = 30000, maxPort = 60000 } = {}) {
+    let nextPorts = generateRandomPorts(3, minPort, maxPort);
     const { config: current, configPath: resolvedPath } = loadOrCreateKnockConfig(configPath);
     const oldPortSet = new Set(current.ports || []);
-    let nextPorts = generateRandomPorts(3, minPort, maxPort);
     let guard = 0;
     while (nextPorts.some((p) => oldPortSet.has(p)) && guard < 20) {
         nextPorts = generateRandomPorts(3, minPort, maxPort);

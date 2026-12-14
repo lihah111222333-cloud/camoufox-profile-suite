@@ -78,7 +78,13 @@ export function clientSecret() {
 
 // ---------------------------------------------------------------- HTTP（curl，配置走标准输入）
 
-const cfgStr = (v) => '"' + String(v).replace(/\\/g, '\\\\').replace(/"/g, '\\"') + '"';
+const cfgStr = (v) => '"' + String(v)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, '') + '"';
 
 /** 发一个请求：{ method, url, form | json, headers, proxy, timeoutMs } → { ok, status, body }。密钥与令牌只经标准输入。 */
 export function curlRequest({ method = 'GET', url, form = null, json = null, headers = {}, proxy = '', timeoutMs = 25 }) {
@@ -186,6 +192,15 @@ export async function startCallbackServer({ state, timeoutMs = 10 * 60 * 1000 })
     let finish = () => {};
     const result = new Promise((resolve) => { finish = resolve; });
     let settled = false;
+    let settledResult = null;
+    let server = null;
+    let timer = null;
+    const shutdown = () => {
+        clearTimeout(timer);
+        if (!server) return;
+        try { server.closeAllConnections?.(); } catch { /* ignore */ }
+        try { server.close(); } catch { /* ignore */ }
+    };
     const judge = (rawUrl) => {
         let u; try { u = new URL(String(rawUrl), 'http://127.0.0.1'); } catch { return { ok: false, error: '回调地址无法解析' }; }
         if (u.pathname !== '/oauth-callback') return { ok: false, error: '回调路径不对' };
@@ -195,31 +210,51 @@ export async function startCallbackServer({ state, timeoutMs = 10 * 60 * 1000 })
         if (codes.length !== 1 || !codes[0]) return { ok: false, error: '回调缺授权码' };
         return { ok: true, code: codes[0] };
     };
-    const settle = (r) => {
-        if (settled) return r;
+    const settle = (r, { closeImmediately = true } = {}) => {
+        if (settled) return settledResult;
         settled = true;
+        settledResult = r;
         clearTimeout(timer);
+        if (closeImmediately) shutdown();
         finish(r);
         return r;
     };
-    const server = http.createServer((req, res) => {
-        if (!String(req.url || '').startsWith('/oauth-callback')) { res.writeHead(404).end(); return; }
+    server = http.createServer((req, res) => {
+        if (!String(req.url || '').startsWith('/oauth-callback')) {
+            res.writeHead(404, { 'connection': 'close' }).end();
+            return;
+        }
+        if (settled) {
+            res.writeHead(409, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'connection': 'close' });
+            res.end(FAIL_HTML);
+            return;
+        }
         const r = judge(req.url);
         const final = r.ok || r.final;
         // state 不对或参数缺失：只拒掉这一次（403），继续等真正的回调，不把整次授权判死
-        res.writeHead(final ? 200 : 403, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' });
-        res.end(r.ok ? DONE_HTML : FAIL_HTML);
-        if (final) settle(r);
+        res.writeHead(final ? 200 : 403, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', 'connection': 'close' });
+        res.end(r.ok ? DONE_HTML : FAIL_HTML, () => {
+            if (final) shutdown();
+        });
+        if (final) {
+            settle(r, { closeImmediately: false });
+            try { server.close(); } catch { /* ignore */ }
+        }
     });
     await new Promise((res, rej) => { server.once('error', rej); server.listen(0, '127.0.0.1', res); });
     const port = server.address().port;
-    const timer = setTimeout(() => settle({ ok: false, error: '等待回调超时' }), timeoutMs);
+    timer = setTimeout(() => settle({ ok: false, error: '等待回调超时' }), timeoutMs);
     return {
         port,
         redirectUri: 'http://localhost:' + port + '/oauth-callback',
         waitForCode: () => result,
-        acceptFromBrowser: (url) => judge(url),
-        close: () => { clearTimeout(timer); try { server.close(); } catch { /* ignore */ } },
+        acceptFromBrowser: (url) => {
+            if (settled) return settledResult;
+            const r = judge(url);
+            if (r.ok || r.final) return settle(r);
+            return r;
+        },
+        close: () => shutdown(),
     };
 }
 
@@ -402,9 +437,16 @@ export function saveTokens(row) { append600(TOKEN_FILE, { ts: new Date().toISOSt
 export function latestTokens(email) {
     let out = null;
     try {
-        for (const line of fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')) {
-            if (!line.trim()) continue;
-            try { const j = JSON.parse(line); if (String(j.email || '').toLowerCase() === String(email || '').toLowerCase()) out = { ...(out || {}), ...j }; } catch { /* 坏行跳过 */ }
+        const raw = fs.readFileSync(TOKEN_FILE, 'utf8').replace(/^\uFEFF/, '');
+        for (const line of raw.split(/\r\n|\r|\n/)) {
+            const trimmed = line.trim().replace(/^\uFEFF/, '');
+            if (!trimmed) continue;
+            try {
+                const j = JSON.parse(trimmed);
+                if (j && typeof j === 'object' && !Array.isArray(j) && String(j.email || '').toLowerCase().trim() === String(email || '').toLowerCase().trim()) {
+                    out = { ...(out || {}), ...j };
+                }
+            } catch { /* 坏行跳过 */ }
         }
     } catch { /* 文件不存在 */ }
     return out;

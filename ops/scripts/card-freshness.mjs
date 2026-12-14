@@ -18,15 +18,42 @@ import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+const MAX_VALID_DATE_MS = 8.64e15;
+const MAX_FUTURE_CLOCK_SKEW_MS = 60 * 1000;
+
+function toSafeNum(val) {
+  if (val === null || val === undefined || typeof val === 'boolean' || typeof val === 'symbol') {
+    return Number.NaN;
+  }
+  if (typeof val === 'string' && val.trim() === '') {
+    return Number.NaN;
+  }
+  try {
+    return Number(val);
+  } catch {
+    return Number.NaN;
+  }
+}
+
+function toSafeStr(val) {
+  if (val === null || val === undefined || typeof val === 'symbol') return '';
+  try {
+    return String(val);
+  } catch {
+    return '';
+  }
+}
+
 export function parsePositiveCliNum(argv, flag, dflt) {
   const arr = Array.isArray(argv) ? argv : [];
   const i = arr.indexOf(flag);
   if (i < 0) return dflt;
   const raw = arr[i + 1];
-  if (raw === undefined || raw === null || String(raw).trim() === '' || String(raw).startsWith('--')) {
+  const rawStr = toSafeStr(raw).trim();
+  if (!rawStr || rawStr.startsWith('--')) {
     return dflt;
   }
-  const n = Number(raw);
+  const n = toSafeNum(raw);
   return Number.isFinite(n) && n > 0 ? n : dflt;
 }
 
@@ -47,27 +74,42 @@ export function atomicWriteJsonReportSync(targetPath, data, mode = 0o600) {
   }
 }
 
-export function evaluateCardFreshness(items, { nowMs = Date.now(), windowMin = 30, fastS = 90 } = {}) {
+export function evaluateCardFreshness(items, opts = {}) {
+  const { nowMs = Date.now(), windowMin = 30, fastS = 90 } =
+    opts && typeof opts === 'object' ? opts : {};
   const list = Array.isArray(items) ? items : [];
-  const safeNowMs = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
-  const safeWindowMin = Number.isFinite(Number(windowMin)) && Number(windowMin) > 0 ? Number(windowMin) : 30;
-  const safeFastS = Number.isFinite(Number(fastS)) && Number(fastS) > 0 ? Number(fastS) : 90;
+  const parsedNow = toSafeNum(nowMs);
+  const safeNowMs =
+    Number.isFinite(parsedNow) && parsedNow > 0 && parsedNow <= MAX_VALID_DATE_MS
+      ? Math.trunc(parsedNow)
+      : Date.now();
+  const parsedWin = toSafeNum(windowMin);
+  const safeWindowMin = Number.isFinite(parsedWin) && parsedWin > 0 ? parsedWin : 30;
+  const parsedFast = toSafeNum(fastS);
+  const safeFastS = Number.isFinite(parsedFast) && parsedFast > 0 ? parsedFast : 90;
   const since = safeNowMs - safeWindowMin * 60 * 1000;
+  const maxCreatedMs = safeNowMs + MAX_FUTURE_CLOCK_SKEW_MS;
   const stat = new Map();
   const allTime = new Map();
 
   for (const t of list) {
     if (!t || typeof t !== 'object') continue;
-    const dev = t.device_number || t.sys_device_uid;
+    const dev = toSafeStr(t.device_number || t.sys_device_uid).trim();
     if (!dev) continue;
-    const createdRaw = t.created_at ? Date.parse(t.created_at) : 0;
-    const executedRaw = t.executed_at ? Date.parse(t.executed_at) : 0;
-    const created = Number.isFinite(createdRaw) ? createdRaw : 0;
-    const executed = Number.isFinite(executedRaw) ? executedRaw : 0;
-    const rm = String(t.result_message || '');
+    const createdStr = toSafeStr(t.created_at);
+    const executedStr = toSafeStr(t.executed_at);
+    const createdRaw = createdStr ? Date.parse(createdStr) : 0;
+    const executedRaw = executedStr ? Date.parse(executedStr) : 0;
+    const created = Number.isFinite(createdRaw) && createdRaw > 0 ? createdRaw : 0;
+    const executed = Number.isFinite(executedRaw) && executedRaw > 0 ? executedRaw : 0;
+    const hasFutureClockSkew = created > maxCreatedMs;
+    const rm = toSafeStr(t.result_message);
     const delivered = t.status === 'delivered' || /sent_sms/.test(rm);
     const failed = t.status === 'failed' || /smc_unreachable|not_transmitted|fail_sms/.test(rm);
-    const latency = created > 0 && executed > 0 ? Math.round((executed - created) / 1000) : null;
+    const latency =
+      !hasFutureClockSkew && created > 0 && executed >= created
+        ? Math.max(0, Math.round((executed - created) / 1000))
+        : null;
     const isFast = delivered && latency !== null && latency >= 0 && latency <= safeFastS;
 
     const a = allTime.get(dev) || { attempts: 0, fast: 0, lat: [] };
@@ -75,7 +117,7 @@ export function evaluateCardFreshness(items, { nowMs = Date.now(), windowMin = 3
     if (isFast) { a.fast += 1; a.lat.push(latency); }
     allTime.set(dev, a);
 
-    if (!created || created < since) continue;
+    if (created <= 0 || created < since || hasFutureClockSkew) continue;
     const w = stat.get(dev) || { attempts: 0, fast: 0, failed: 0, lat: [] };
     w.attempts += 1;
     if (isFast) { w.fast += 1; w.lat.push(latency); }
