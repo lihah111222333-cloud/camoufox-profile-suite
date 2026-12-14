@@ -94,6 +94,31 @@ export async function finishSignup(page, { log = () => {}, maxSteps = 12 } = {})
         const path = await page.evaluate(() => location.pathname).catch(() => '');
         const txt = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 160)).catch(() => '');
         log(`${path} | ${txt}`);
+        // ★ 2026-12-14 关键修复：扫码后 Google 注册页会停在 "Waiting for verification"
+        //   等它自己的 crossflow 验证回调。而我们的扫码走的是 YouTube App 的 IOSGuard 链，
+        //   两条路不是同一个，页面可能要等很久才推进（或永远不推进）。
+        //   之前只等 3 秒就判 no-button 放弃，导致三个号都没建成。
+        if (/Waiting for verification|正在等待验证/i.test(txt)) {
+            log('页面在等待 Google 验证回调，轮询等待（最多 180 秒）');
+            const wDeadline = Date.now() + 180000;
+            let advancedPath = '';
+            while (Date.now() < wDeadline) {
+                await page.waitForTimeout(3000);
+                const wp = await page.evaluate(() => location.pathname).catch(() => '');
+                const wt = await page.evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 200)).catch(() => '');
+                if (/myaccount|welcome/i.test(wp)) { log('验证完成 → ' + wp); return { stage: wp, done: true }; }
+                if (!/Waiting for verification|正在等待验证/i.test(wt)) {
+                    advancedPath = wp;
+                    log('页面已离开等待态 → ' + wp + ' | ' + wt.slice(0, 100));
+                    break;
+                }
+            }
+            if (!advancedPath) {
+                log('180 秒仍在等待验证：Google 侧没有收到验证回调');
+                return { stage: path, done: false, reason: 'still-waiting-verification' };
+            }
+            // 离开等待态后继续本轮找按钮（不 return，往下走）
+        }
         if (/verification\/selfie|myaccount|welcome/i.test(path)) return { stage: path, done: true };
 
         // 条款页的按钮要滚到底才容易点；滚动容器不是 window，用真实滚轮

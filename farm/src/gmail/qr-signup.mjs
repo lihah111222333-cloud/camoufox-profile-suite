@@ -346,3 +346,31 @@ export async function assertFingerprintCoherent(page, { log = () => {} } = {}) {
     return { ok: true, cores, platform: plat };
 }
 
+// handleAccountChooser —— Google 选择账号页处理。
+// 触发场景：同出口 IP / 同设备在 Google 侧已有注册历史，直接访问 signup 会被拦到 chooser。
+// 策略：优先点 Create account（并处理二级菜单），否则按 pickIndex 点第 N 个账号项。
+export async function handleAccountChooser(page, { log = () => {}, pickIndex = 2 } = {}) {
+    const txt = String(await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => ''));
+    if (!/Use another account|Create account|Choose an account|choose an account/i.test(txt)) return false;
+    log('检测到 account chooser，尝试走创建账号');
+    const createBtn = page.locator('div[role="link"], li[role="link"], div[role="button"]').filter({ hasText: /Create account/i }).first();
+    if (await createBtn.count().catch(() => 0)) {
+        await createBtn.click({ timeout: 8000 }).catch(() => {});
+        await page.waitForTimeout(2000);
+        const sub = page.locator('li[role="option"], div[role="link"]').filter({ hasText: /personal|myself/i }).first();
+        if (await sub.count().catch(() => 0)) { await sub.click({ timeout: 8000 }).catch(() => {}); await page.waitForTimeout(2000); }
+        const after = String(await page.evaluate(() => location.pathname).catch(() => ''));
+        log('chooser 处理后 path=' + after);
+        return true;
+    }
+    const items = page.locator('div[data-identifier], div[role="link"][data-identifier]');
+    const n = await items.count().catch(() => 0);
+    if (n > pickIndex) {
+        await items.nth(pickIndex).click({ timeout: 8000 }).catch(() => {});
+        await page.waitForTimeout(2500);
+        log('chooser 按 index=' + pickIndex + ' 选择（共 ' + n + ' 项）');
+        return true;
+    }
+    log('chooser 未处理（createBtn=0, items=' + n + '）');
+    return false;
+}
