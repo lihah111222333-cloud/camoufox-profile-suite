@@ -210,6 +210,15 @@ const deadline = Date.now() + HOLD_MIN * 60 * 1000;
 while (Date.now() < deadline) {
   await pa.waitForTimeout(4000).catch(() => {});
   const path = String(await pa.evaluate(() => location.pathname).catch(() => ''));
+  const text = String(await pa.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => ''));
+  if (/used too many times for verification|Try using another device to verify/i.test(text)) {
+    log('设备验证次数达到 Google 上限：Try using another device to verify');
+    await graceful('device-quota', 6);
+  }
+  if (/couldn't verify your info|Something went wrong and we couldn't verify/i.test(text)) {
+    log('Google 验证页报错：无法验证身份');
+    await graceful('verify-failed', 7);
+  }
   if (path && !/crossflowverification/i.test(path)) { advanced = path; break; }
 }
 if (!advanced) {

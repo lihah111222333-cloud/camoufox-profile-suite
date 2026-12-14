@@ -223,7 +223,10 @@ export async function verifyGmailUpleveling(opts = {}) {
   while (Date.now() < inboxDeadline) {
     await page.waitForTimeout(3000);
     path = String(await page.evaluate(() => location.pathname).catch(() => ''));
+    const text = String(await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => ''));
     if (/\/mail\/u\//.test(path)) return { ok: true, reason: 'inbox', path, qrVerified: true };
+    if (/used too many times for verification|Try using another device to verify/i.test(text)) return { ok: false, reason: 'device-quota', path };
+    if (/couldn't verify your info|Something went wrong and we couldn't verify/i.test(text)) return { ok: false, reason: 'verify-failed', path };
     if (/devicephoneverification\/error/i.test(path)) return { ok: false, reason: 'verify-error', path };
   }
   return { ok: false, reason: 'inbox-not-reached', path };

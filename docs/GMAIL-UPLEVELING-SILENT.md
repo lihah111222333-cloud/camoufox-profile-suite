@@ -61,3 +61,6 @@ npm run gmail:upleveling
 - 插件需 v51 或以上，控制面开启。
 - 浏览器 profile 必须在正常关闭时保存登录态；脚本退出统一走
   `saveLoginState + session.stop()`。
+- 同一台用于扫码的 iPhone 有 Google 验证次数上限。达到后浏览器会显示
+  `Try using another device to verify`，脚本以 `device-quota` 退出；需要换设备或等冷却。
+  这不是二维码/插件链路错误。
