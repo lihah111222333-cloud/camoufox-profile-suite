@@ -64,3 +64,12 @@ test('Upgrade selects Studio, local-capable Cloud or legacy cloud-only state wit
     assert.equal(statePath(false, '/state', () => true), '/state/camoufox-cloud-client/desktop-state.json');
     assert.equal(statePath(false, '/state', () => false), '/state/camoufox-cloud-client/cloud-client-state.json');
 });
+
+test('VPN1: staged app suite ships desktop/package.json so the upgrader can read the installed version', async () => {
+    const fs = await import('node:fs');
+    const src = fs.readFileSync('fingerprint/desktop/scripts/stage-resources.mjs', 'utf8');
+    assert.match(
+        src,
+        /copyFileSync\(path\.join\(desktopDir, 'package\.json'\), path\.join\(stageRoot, 'desktop', 'package\.json'\)\)/
+    );
+});
