@@ -713,6 +713,7 @@ import { createEdgeClient, extractVerificationCode, normalizeTunnelEgress } from
 import {
     decodeKnockToken,
     extractCloudSessionCookieFromHeaders,
+    extractCookiePairFromCookieHeader,
     normalizeCloudConfig,
     probeCloudHealth,
     proxyCloudHttpRequest,
@@ -12123,9 +12124,6 @@ function hasAuthenticatedUpdateSession(state) {
     if (IS_CLIENT_EDITION) {
         return Boolean(getCloudSyncSessionCookie(cloudCfg.serverUrl));
     }
-    if (isAdminGateEnabled()) {
-        return Boolean(getValidAdminGateSession(state));
-    }
     return Boolean(getValidAdminGateSession(state) || getCloudSyncSessionCookie(cloudCfg.serverUrl));
 }
 
@@ -16338,6 +16336,7 @@ const ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS = new Set([
     'cloud_local_retry_pending',
     'cloud_local_release_lease',
     'check_update',
+    'install_update',
     'update_progress',
     'telemetry_report',
     'translate_profile_page',
@@ -17176,9 +17175,7 @@ async function handleRpc(method, params = {}, desktopPage = false) {
                     notes: null,
                     status: 'unauthenticated',
                     code: 'update_auth_required',
-                    message: IS_CLIENT_EDITION
-                        ? '未认证：请先登录云端账号后再检查与下载更新。'
-                        : '未认证：请先登录管理员账号解锁后再检查与下载更新。',
+                    message: '未认证：请先登录云端账号后再检查与下载更新。',
                     edition: EFFECTIVE_EDITION,
                     asset: null
                 };
@@ -17187,7 +17184,7 @@ async function handleRpc(method, params = {}, desktopPage = false) {
                 const res = await getAdminAppUpdater().checkUpdate({
                     allowAutoKnock: params?.allowAutoKnock !== false
                 });
-                if (res?.status === 'unreachable') {
+                if (res?.status === 'unreachable' || res?.httpStatus === 403) {
                     getAdminTelemetry().capture({
                         level: 'warn',
                         category: 'updater',
@@ -17220,9 +17217,7 @@ async function handleRpc(method, params = {}, desktopPage = false) {
             if (!hasAuthenticatedUpdateSession(state)) {
                 throw new RpcError(
                     401,
-                    IS_CLIENT_EDITION
-                        ? '未认证：请先登录云端账号后再下载安装更新。'
-                        : '未认证：请先登录管理员账号解锁后再下载安装更新。',
+                    '未认证：请先登录云端账号后再下载安装更新。',
                     'update_auth_required'
                 );
             }
@@ -23307,6 +23302,16 @@ const server = http.createServer(async (req, res) => {
             }
             const desktopOrigin = `http://127.0.0.1:${getBoundServerPort()}`;
             const desktopPage = req.headers.origin === desktopOrigin && req.headers.referer === `${desktopOrigin}/`;
+            if (desktopPage && (method === 'check_update' || method === 'install_update')) {
+                const st = loadState();
+                const cloudCfg = normalizeCloudConfig(st?.cloudConfig || {});
+                if (cloudCfg.serverUrl && !getCloudSyncSessionCookie(cloudCfg.serverUrl)) {
+                    const reqPair = extractCookiePairFromCookieHeader(String(req.headers.cookie || ''));
+                    if (reqPair && !staleCloudProxyCookies.has(reqPair)) {
+                        setCloudSyncSessionCookie(cloudCfg.serverUrl, reqPair);
+                    }
+                }
+            }
             const result = await handleRpc(method, rpcParams, desktopPage);
             const extraHeaders = {};
             let cleanResult = result;
@@ -23338,7 +23343,7 @@ const server = http.createServer(async (req, res) => {
             }
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
-            if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress') {
+            if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress' && err?.code !== 'admin_gate_locked') {
                 try {
                     const isAccountRpc = String(rpcMethod || '').startsWith('accounts_');
                     const telemetryParams = (rpcMethod === 'cloud_sync_login' || rpcMethod === 'admin_gate_login')

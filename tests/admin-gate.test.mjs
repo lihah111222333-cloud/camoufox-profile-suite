@@ -105,6 +105,34 @@ function createMockCloudGateway(cert) {
                 return;
             }
 
+            if (req.url?.startsWith('/api/releases/latest') && req.method === 'GET') {
+                if (!sess) {
+                    res.writeHead(401, { 'Content-Type': 'application/json' });
+                    res.end(JSON.stringify({ ok: false, error: 'Unauthorized', code: 'update_auth_required' }));
+                    return;
+                }
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({
+                    ok: true,
+                    release: {
+                        version: '9.9.9',
+                        edition: 'admin',
+                        notes: 'Studio member self-update test',
+                        platforms: {
+                            universal: {
+                                platform: 'universal',
+                                filename: 'Camoufox-Studio-patch-9.9.9.tar.gz',
+                                downloadPath: '/api/releases/download/Camoufox-Studio-patch-9.9.9.tar.gz',
+                                sha256: 'a'.repeat(64),
+                                size: 1234,
+                                kind: 'app-patch'
+                            }
+                        }
+                    }
+                }));
+                return;
+            }
+
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ ok: false, error: 'Not found' }));
         });
@@ -167,14 +195,21 @@ test('Admin Gate: locked by default, hides default server URL until user sets it
     assert.equal(status.unlocked, false);
     assert.equal(status.serverUrl, null);
 
-    // Protected RPCs (including install_update!) must fail closed with 401 admin_gate_locked
-    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config', 'install_update']) {
+    // Protected admin RPCs must fail closed with 401 admin_gate_locked
+    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config']) {
         await assert.rejects(
             () => H.handleRpc(method, {}),
             (err) => err?.status === 401 && err?.code === 'admin_gate_locked',
             `Expected ${method} to be blocked while Admin Gate is locked`
         );
     }
+
+    // install_update while completely unauthenticated fails closed with 401 update_auth_required
+    await assert.rejects(
+        () => H.handleRpc('install_update', {}),
+        (err) => err?.status === 401 && err?.code === 'update_auth_required',
+        'Expected install_update to require an authenticated cloud session'
+    );
 
     // check_update while locked returns status=unauthenticated without leaking server release info
     const lockedCheck = await H.handleRpc('check_update', {});
@@ -312,19 +347,21 @@ test('Admin Gate: dual-role login (allowUserMode=true) routes non-admin member t
     assert.equal(res.role, 'member');
     assert.ok(typeof res._setCloudCookie === 'string' && res._setCloudCookie.startsWith('cfx_cloud_token='));
 
-    // Admin Gate MUST remain strictly locked for local Admin RPCs (including install_update)
+    // Admin Gate MUST remain strictly locked for local Admin RPCs
     const status = await H.handleRpc('admin_gate_status', {});
     assert.equal(status.unlocked, false);
-    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config', 'install_update']) {
+    for (const method of ['profiles', 'projects', 'proxies', 'cloud_save_config']) {
         await assert.rejects(
             () => H.handleRpc(method, {}),
             (err) => err?.status === 401 && err?.code === 'admin_gate_locked',
             `Expected ${method} to remain blocked after non-admin user login`
         );
     }
-    const memberAdminCheck = await H.handleRpc('check_update', {});
-    assert.equal(memberAdminCheck.status, 'unauthenticated');
-    assert.equal(memberAdminCheck.code, 'update_auth_required');
+    // Authenticated member in User Mode CAN check for Studio updates using their cloud session cookie
+    const memberUserModeCheck = await H.handleRpc('check_update', { allowAutoKnock: false });
+    assert.equal(memberUserModeCheck.status, 'available');
+    assert.equal(memberUserModeCheck.latest, '9.9.9');
+    assert.equal(memberUserModeCheck.asset?.filename, 'Camoufox-Studio-patch-9.9.9.tar.gz');
 
     // User-mode Cloud Console read RPCs work while Admin Gate is locked
     const cloudCfg = await H.handleRpc('cloud_get_config', {});

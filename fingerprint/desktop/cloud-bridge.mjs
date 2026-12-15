@@ -547,7 +547,7 @@ export function extractCloudSessionCookieFromHeaders(headers, cookieName = 'cfx_
     return found;
 }
 
-function extractCookiePairFromCookieHeader(cookieHeader, cookieName = 'cfx_cloud_token') {
+export function extractCookiePairFromCookieHeader(cookieHeader, cookieName = 'cfx_cloud_token') {
     if (!cookieHeader || typeof cookieHeader !== 'string') return '';
     const prefix = `${cookieName}=`;
     for (const part of cookieHeader.split(';')) {
