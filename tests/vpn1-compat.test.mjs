@@ -57,3 +57,10 @@ test('VPN1 migration requires matching bundle, server, retired ports and TLS pin
     assert.equal(normalizeCloudConfig({...saved,serverUrl:'https://other.example'}).knockToken, saved.knockToken);
     assert.equal(normalizeCloudConfig({...saved,knockToken:''}).knockToken, '');
 });
+
+test('Upgrade selects Studio, local-capable Cloud or legacy cloud-only state without crossing editions', async () => {
+    const {statePath} = await import('../fingerprint/desktop/scripts/vpn1-upgrade.mjs');
+    assert.equal(statePath(true, '/state', () => false), '/state/gmail-account-creator/desktop-state.json');
+    assert.equal(statePath(false, '/state', () => true), '/state/camoufox-cloud-client/desktop-state.json');
+    assert.equal(statePath(false, '/state', () => false), '/state/camoufox-cloud-client/cloud-client-state.json');
+});
