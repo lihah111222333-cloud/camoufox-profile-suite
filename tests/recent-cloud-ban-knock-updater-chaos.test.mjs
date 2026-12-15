@@ -1607,6 +1607,32 @@ test('Chaos 11 [updater + gateway]: admin-only release manifest isolation & supe
         });
         assert.equal(memClientDl.status, 200);
         assert.deepEqual(Buffer.from(await memClientDl.arrayBuffer()), clientV2Buf);
+
+        // Optional rollout flag: an authenticated member running Studio (admin
+        // edition) in 用户端 mode must be able to self-update that app, while
+        // anonymous callers stay 401 and member/no-edition stays client-only.
+        process.env.CAMOUFOX_ALLOW_MEMBER_STUDIO_RELEASE = '1';
+        try {
+            const memAdminLatest = await fetch(`${base}/api/releases/latest?edition=admin`, {
+                headers: { Cookie: memberCookie }
+            });
+            assert.equal(memAdminLatest.status, 200);
+            assert.equal((await memAdminLatest.json()).release.version, '1.1.61');
+            const memAdminDl = await fetch(`${base}/api/releases/download/camoufox-hotpatch-1.1.61.tar.gz`, {
+                headers: { Cookie: memberCookie }
+            });
+            assert.equal(memAdminDl.status, 200);
+            const anonAdminLatest = await fetch(`${base}/api/releases/latest?edition=admin`);
+            assert.equal(anonAdminLatest.status, 401);
+            const memClientNoEdition = await fetch(`${base}/api/releases/latest`, {
+                headers: { Cookie: memberCookie }
+            });
+            const memClientNoEditionJson = await memClientNoEdition.json();
+            assert.equal(memClientNoEditionJson.release.version, '1.1.61');
+            assert.equal(memClientNoEditionJson.release.edition, 'client');
+        } finally {
+            delete process.env.CAMOUFOX_ALLOW_MEMBER_STUDIO_RELEASE;
+        }
     } finally {
         await gateway.close();
     }

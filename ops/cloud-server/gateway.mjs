@@ -689,6 +689,14 @@ function isLegacyUpdaterVersionAllowed(version) {
     return compareSemverVersions(version, maxVersion) <= 0;
 }
 
+// Studio (admin edition) is also installed on member machines that use the
+// 用户端 console. Role checks govern server-side admin actions, not the right of
+// an authenticated member to update the Studio app they already run.
+// Off by default; enable on a server to roll Studio updates out to members.
+function isMemberStudioReleaseEnabled() {
+    return parseBoolFlag(process.env.CAMOUFOX_ALLOW_MEMBER_STUDIO_RELEASE, false);
+}
+
 function parseCookies(req) {
     const out = {};
     const header = String(req.headers.cookie || '');
@@ -2057,11 +2065,12 @@ export function createCloudGateway({
                 sendJson(res, 200, { ok: true, release: legacyRelease, editions: legacyEditions });
                 return;
             }
-            if (isAdminReq && !isAdminUser) {
+            const memberCanFetchStudio = isAdminReq && !isAdminUser && isMemberStudioReleaseEnabled();
+            if (isAdminReq && !isAdminUser && !memberCanFetchStudio) {
                 sendJson(res, 403, { error: '仅管理员可检查管理端更新包', code: 'admin_role_required' });
                 return;
             }
-            if (!isAdminUser) {
+            if (!isAdminUser && !memberCanFetchStudio) {
                 const clientRelease = updater.getLatestClientRelease({ edition: 'client' });
                 const safeEditions = {};
                 if (fullManifest?.editions?.client) {
@@ -2102,7 +2111,7 @@ export function createCloudGateway({
                     sendJson(res, 401, { error: '更新包需要登录后再获取，请先登录云端账号。', code: 'update_auth_required' });
                     return;
                 }
-            } else if (asset.edition === 'admin' && !isAdminUser) {
+            } else if (asset.edition === 'admin' && !isAdminUser && !isMemberStudioReleaseEnabled()) {
                 sendJson(res, 403, { error: '仅管理员可下载管理端更新包', code: 'admin_role_required' });
                 return;
             }
