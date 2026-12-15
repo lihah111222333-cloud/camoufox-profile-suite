@@ -73,6 +73,15 @@ export function decodeKnockToken(rawToken) {
     }
 }
 
+export function selectVpn1Token(saved, bundled) {
+    for (const cfg of [saved, bundled]) {
+        const parsed = decodeKnockToken(cfg?.knockToken);
+        if (parsed?.host === '156.238.245.223' && parsed.url === 'https://156.238.245.223:9443' &&
+            parsed.ports.join(',') !== '43545,53182,49151') return cfg.knockToken;
+    }
+    return '';
+}
+
 export function normalizeCloudConfig(raw = {}) {
     const src = raw && typeof raw === 'object' ? raw : {};
     const explicitServerUrlRaw = typeof src.serverUrl === 'string' ? src.serverUrl.trim() : '';
@@ -93,13 +102,20 @@ export function normalizeCloudConfig(raw = {}) {
     const tlsFingerprintSha256 = src.tlsFingerprintSha256 !== undefined
         ? String(src.tlsFingerprintSha256).trim()
         : (isSameAsDefault ? DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256 : '');
+    // Only migrate the retired VPN1 sequence when the installed bundle pins the same endpoint.
+    const replacement = isSameAsDefault && finalServerUrl === 'https://156.238.245.223:9443'
+        && parsedToken?.url === finalServerUrl && parsedToken.host === '156.238.245.223'
+        && parsedToken.ports.join(',') === '43545,53182,49151'
+        && normalizeFingerprint(tlsFingerprintSha256).length === 64
+        && normalizeFingerprint(tlsFingerprintSha256) === normalizeFingerprint(DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256)
+        && selectVpn1Token(null, DEFAULT_CLOUD_CONFIG);
     return {
         serverUrl: finalServerUrl,
         serverUrlUserSet: Boolean(src.serverUrlUserSet),
-        knockToken: token,
+        knockToken: replacement || token,
         tlsFingerprintSha256,
         lastUsername: String(src.lastUsername || '').trim(),
-        lastKnockedAt: src.lastKnockedAt || null
+        lastKnockedAt: replacement ? null : src.lastKnockedAt || null
     };
 }
 

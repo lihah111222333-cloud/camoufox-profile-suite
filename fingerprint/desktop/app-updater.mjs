@@ -1611,12 +1611,19 @@ export function createDesktopAppUpdater({
                     }
                 );
             }
+            if (check.status === 'unreachable') {
+                throw Object.assign(new Error(check.message), { code: 'update_unreachable' });
+            }
             if (check.status !== 'available' || !check.asset || !check.download) {
                 setProgress({ stage: 'idle', message: check.message || '当前已是最新版本' });
                 return { ok: true, upToDate: true, message: check.message || '当前已是最新版本' };
             }
 
             const asset = check.asset;
+            if (requireAuth && (!/^\/api\/releases\/download\/[A-Za-z0-9._-]+$/.test(asset.downloadPath)
+                || !/^[a-f0-9]{64}$/i.test(asset.sha256 || ''))) {
+                throw new Error('更新清单缺少有效的受保护下载路径或 SHA-256。');
+            }
             const cfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
             const auth = resolveAuthContext(cfg.serverUrl);
             if (requireAuth && !auth.hasAuth) {
