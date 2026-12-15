@@ -7,6 +7,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import WebSocket from 'ws';
 import {
     createCloudDb,
@@ -1561,6 +1562,272 @@ test('banned account subsequent requests (token, login, telemetry, WS) automatic
             body: JSON.stringify({ username: subCreds.username, password: subCreds.password })
         });
         assert.equal(reloginAfterUnban.status, 200);
+    } finally {
+        await gateway.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('user-edition profile proxy check, 6-source diagnosis, and QR endpoint enforce per-profile permissions and public/index.html parses cleanly', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-user-ip-qr-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const credsPath = path.join(tmpDir, 'admin.json');
+
+    const mockReputation = {
+        schemaVersion: 2,
+        ip: '103.100.109.243',
+        overallScore: 91,
+        grade: 'A',
+        recommendation: 'adopt',
+        verdictLabelZh: '推荐采用',
+        verdictReasonZh: '原生住宅 IP，6 源未见黑名单',
+        shortReasonZh: '原生 · 住宅',
+        sourcesAvailable: 6,
+        sourcesTotal: 6,
+        checkedAt: new Date().toISOString(),
+        providers: {
+            ippure: { status: 'ok', score: 92, summaryZh: '原生住宅 · 风险 8/100', details: { isResidential: true, isNative: true, fraudScore: 8 } },
+            ping0: { status: 'ok', score: 90, summaryZh: '家庭宽带 · 风控 10%', details: { ipType: 'residential', isNative: true, riskPercent: 10 } }
+        }
+    };
+    const mockProxies = [
+        {
+            id: 'px-ph-1',
+            name: '103.100.109.243:9255',
+            kind: 'socks5',
+            host: '103.100.109.243',
+            port: 9255,
+            username: 'ph-user',
+            password: 'ph-secret-password',
+            last_country: 'PH',
+            last_ip: '103.100.109.243',
+            last_timezone: 'Asia/Manila',
+            last_reputation: mockReputation
+        }
+    ];
+    const mockProfiles = [
+        {
+            id: 'prof-ph-1',
+            serial_number: 1,
+            name: 'PH-运营01',
+            project_id: 'proj-a',
+            project_name: '东南亚组',
+            persona_id: 'win-desktop-i5-12400f-rtx3060-16g',
+            proxy_id: 'px-ph-1',
+            proxy: {
+                id: 'px-ph-1',
+                name: '103.100.109.243:9255',
+                kind: 'socks5',
+                display: 'socks5://103.100.109.243:9255',
+                country: 'PH',
+                last_ip: '103.100.109.243',
+                last_timezone: 'Asia/Manila',
+                last_reputation: null
+            },
+            allow_no_proxy: false
+        },
+        {
+            id: 'prof-no-px',
+            serial_number: 2,
+            name: '未绑代理环境',
+            project_id: 'proj-a',
+            project_name: '东南亚组',
+            persona_id: 'win-desktop-i5-12400f-rtx3060-16g',
+            proxy_id: null,
+            proxy: null,
+            allow_no_proxy: false
+        }
+    ];
+
+    const gateway = createCloudGateway({
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: {
+            getSession: () => null,
+            listSessions: () => [],
+            registerWsClient: () => true,
+            disconnectUserSockets: () => {},
+            startStreamSession: async () => { throw new Error('unused'); },
+            stopStreamSession: async () => ({ stopped: true }),
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        backendRpc: async (method, params) => {
+            if (method === 'projects') {
+                return [
+                    { id: 'proj-a', name: '东南亚组', profile_count: 2 },
+                    { id: 'proj-b', name: '其他组', profile_count: 0 }
+                ];
+            }
+            if (method === 'proxies') return mockProxies;
+            if (method === 'profiles') return mockProfiles;
+            if (method === 'check_proxy') {
+                assert.equal(params.proxyId, 'px-ph-1');
+                mockProfiles[0].proxy.last_reputation = mockReputation;
+                return {
+                    ok: true,
+                    ip: '103.100.109.243',
+                    country: 'PH',
+                    city: 'Manila',
+                    timezone: 'Asia/Manila',
+                    org: 'PLDT',
+                    ms: 128,
+                    reputation: mockReputation
+                };
+            }
+            if (method === 'diagnose_proxy') {
+                assert.equal(params.proxyId, 'px-ph-1');
+                return {
+                    ok: true,
+                    steps: [
+                        { step: 'connect', ok: true, detail: '103.100.109.243:9255', ms: 120 },
+                        { step: 'exit', ok: true, detail: '103.100.109.243 (PH)', ms: 210 },
+                        { step: 'reputation', ok: true, detail: '91/100 · A', ms: 420 }
+                    ],
+                    exit: {
+                        ip: '103.100.109.243',
+                        country: 'PH',
+                        region: 'NCR',
+                        city: 'Manila',
+                        timezone: 'Asia/Manila',
+                        org: 'AS9299 PLDT'
+                    },
+                    notes: [],
+                    reputation: mockReputation
+                };
+            }
+            return { ok: true };
+        }
+    });
+
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.server.address().port}`;
+
+    try {
+        const ownerCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        const login = async (creds) => {
+            const r = await fetch(`${base}/api/auth/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Origin: base },
+                body: JSON.stringify(creds)
+            });
+            assert.equal(r.status, 200);
+            return r.headers.get('set-cookie').split(';')[0];
+        };
+        const ownerCookie = await login(ownerCreds);
+        const createUser = async (payload) => {
+            const r = await fetch(`${base}/api/admin/users`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Origin: base, Cookie: ownerCookie },
+                body: JSON.stringify(payload)
+            });
+            assert.equal(r.status, 201);
+            return r.json();
+        };
+
+        // Operator (view + launch) in proj-a, strict viewer (view only) in proj-a, and outsider in proj-b
+        const operator = await createUser({
+            display_name: 'OperatorA',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-a', perms: ['view', 'launch'] }]
+        });
+        const strictViewer = await createUser({
+            display_name: 'StrictViewerA',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-a', perms: ['view'] }]
+        });
+        const outsider = await createUser({
+            display_name: 'OutsiderB',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-b', perms: ['view', 'launch'] }]
+        });
+
+        const operatorCookie = await login(operator.credentials);
+        const strictViewerCookie = await login(strictViewer.credentials);
+        const outsiderCookie = await login(outsider.credentials);
+
+        // 1. Operator can check profile proxy IP & 6-source reputation and run full diagnosis
+        const checkRes = await fetch(`${base}/api/profiles/prof-ph-1/check-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: operatorCookie }
+        });
+        assert.equal(checkRes.status, 200);
+        const checkJson = await checkRes.json();
+        assert.equal(checkJson.result.ip, '103.100.109.243');
+        assert.equal(checkJson.result.country, 'PH');
+        assert.equal(checkJson.result.reputation.overallScore, 91);
+
+        const diagRes = await fetch(`${base}/api/profiles/prof-ph-1/diagnose-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: operatorCookie }
+        });
+        assert.equal(diagRes.status, 200);
+        const diagJson = await diagRes.json();
+        assert.equal(diagJson.report.ok, true);
+        assert.equal(diagJson.report.exit.ip, '103.100.109.243');
+        assert.equal(diagJson.report.steps.length, 3);
+
+        // 2. Operator (with launch perm) can fetch profile's proxy QR payload & audit is recorded
+        const qrRes = await fetch(`${base}/api/profiles/prof-ph-1/proxy-qr`, {
+            headers: { Cookie: operatorCookie }
+        });
+        assert.equal(qrRes.status, 200);
+        const qrJson = await qrRes.json();
+        assert.equal(qrJson.proxy.kind, 'socks5');
+        assert.equal(qrJson.proxy.host, '103.100.109.243');
+        assert.equal(qrJson.proxy.port, 9255);
+        assert.equal(qrJson.proxy.username, 'ph-user');
+        assert.equal(qrJson.proxy.password, 'ph-secret-password');
+        assert.equal(qrJson.proxy.country, 'PH');
+
+        // 3. Profile without proxy returns 400
+        assert.equal((await fetch(`${base}/api/profiles/prof-no-px/check-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: operatorCookie }
+        })).status, 400);
+        assert.equal((await fetch(`${base}/api/profiles/prof-no-px/proxy-qr`, {
+            headers: { Cookie: operatorCookie }
+        })).status, 400);
+
+        // 4. Strict viewer (view only, NO launch/edit_proxy/reveal_secrets) CAN check IP (no creds leaked), but CANNOT export proxy QR (403)
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/check-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: strictViewerCookie }
+        })).status, 200);
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/proxy-qr`, {
+            headers: { Cookie: strictViewerCookie }
+        })).status, 403);
+
+        // 5. Outsider from another project gets 403 on check-proxy, diagnose-proxy, and proxy-qr
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/check-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: outsiderCookie }
+        })).status, 403);
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/diagnose-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: outsiderCookie }
+        })).status, 403);
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/proxy-qr`, {
+            headers: { Cookie: outsiderCookie }
+        })).status, 403);
+
+        // 6. Verify /shared/proxy-qr.mjs is served and public/index.html imports it cleanly
+        const sharedModRes = await fetch(`${base}/shared/proxy-qr.mjs`);
+        assert.equal(sharedModRes.status, 200);
+        const sharedModText = await sharedModRes.text();
+        assert.ok(sharedModText.includes('export function encodeQrMatrix'));
+        assert.ok(sharedModText.includes('export function buildProxyShareUri'));
+
+        const html = fs.readFileSync(path.resolve('ops/cloud-server/public/index.html'), 'utf8');
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch, 'Expected single inline <script> in public/index.html');
+        assert.doesNotThrow(() => new vm.Script(scriptMatch[1]));
+        assert.ok(html.includes('/shared/proxy-qr.mjs'));
+        assert.ok(html.includes('data-action="check-profile-proxy"'));
+        assert.ok(html.includes('data-action="open-profile-proxy-qr"'));
+        assert.ok(html.includes('data-action="open-profile-net-report"'));
     } finally {
         await gateway.close();
         fs.rmSync(tmpDir, { recursive: true, force: true });

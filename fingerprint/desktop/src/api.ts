@@ -82,6 +82,9 @@ export interface IpReputationReport {
     ippure?: IpReputationProviderResult | null;
     ping0?: IpReputationProviderResult | null;
     scamalytics?: IpReputationProviderResult | null;
+    ipqs?: IpReputationProviderResult | null;
+    trustip?: IpReputationProviderResult | null;
+    browserleaks?: IpReputationProviderResult | null;
     spamhaus?: IpReputationProviderResult | null;
     whoer?: IpReputationProviderResult | null;
     skk?: IpReputationProviderResult | null;

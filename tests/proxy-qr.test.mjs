@@ -47,7 +47,11 @@ async function importTsModule(relPath) {
     });
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'camoufox-qr-test-'));
     const outPath = path.join(tmpDir, `${path.basename(relPath, '.ts')}.mjs`);
-    fs.writeFileSync(outPath, transpiled.outputText, 'utf8');
+    const resolvedOutput = transpiled.outputText.replace(
+        /from\s+(['"])(\.\.?\/[^'"]+)\1/g,
+        (_, q, rel) => `from ${q}${pathToFileURL(path.resolve(path.dirname(absPath), rel)).href}${q}`
+    );
+    fs.writeFileSync(outPath, resolvedOutput, 'utf8');
     try {
         return await import(pathToFileURL(outPath).href);
     } finally {

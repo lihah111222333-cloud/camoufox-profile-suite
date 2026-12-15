@@ -60,6 +60,11 @@ const TLS_CERT_PATH = process.env.CLOUD_TLS_CERT || '';
 const TLS_KEY_PATH = process.env.CLOUD_TLS_KEY || '';
 const NOVNC_DIR = process.env.CLOUD_NOVNC_DIR || '/usr/share/novnc';
 const PUBLIC_DIR = path.join(__dirname, 'public');
+const SHARED_DIR = [
+    path.resolve(__dirname, '..', 'shared'),
+    path.resolve(__dirname, '..', '..', 'shared'),
+    path.resolve(__dirname, '..', '..', 'fingerprint', 'shared')
+].find((d) => fs.existsSync(d)) || path.resolve(__dirname, '..', 'shared');
 const DISABLE_DIRECT_EGRESS = process.env.CAMOUFOX_DISABLE_DIRECT_EGRESS !== '0';
 const TRUST_PROXY = process.env.CLOUD_TRUST_PROXY === '1';
 const STUDIO_INTERNAL_TOKEN = String(process.env.STUDIO_INTERNAL_TOKEN || '').trim();
@@ -2483,8 +2488,9 @@ export function createCloudGateway({
                 sendJson(res, 403, { error: '无权检测代理（需要「更换代理」权限）' });
                 return;
             }
-            const id = decodeURIComponent(proxyCheckMatch[1]);
+            const id = decodeRouteParam(proxyCheckMatch[1], '代理 ID');
             const result = await callStudioRpc('check_proxy', { proxyId: id });
+            invalidateProfileCache();
             sendJson(res, 200, { ok: true, result });
             return;
         }
@@ -2782,6 +2788,69 @@ export function createCloudGateway({
             const cookies = await callStudioRpc('export_cookies', { id: profileId });
             cloudDb.appendAudit({ userId: user.id, username: user.username, ip, action: 'profile.export_cookies', target: profileId });
             sendJson(res, 200, { ok: true, cookies });
+            return;
+        }
+
+        const profileProxyOpMatch = pathname.match(/^\/api\/profiles\/([^/]+)\/(check-proxy|diagnose-proxy|proxy-qr)$/);
+        if (profileProxyOpMatch) {
+            const op = profileProxyOpMatch[2];
+            if (req.method !== (op === 'proxy-qr' ? 'GET' : 'POST')) {
+                sendJson(res, 405, { error: 'Method Not Allowed' });
+                return;
+            }
+            const profileId = decodeRouteParam(profileProxyOpMatch[1], '环境 ID');
+            const allProfiles = await callStudioRpc('profiles', {});
+            updateProfileCacheFromList(allProfiles);
+            const target = (Array.isArray(allProfiles) ? allProfiles : []).find((p) => p && p.id === profileId);
+            if (!target) {
+                sendJson(res, 404, { error: '环境不存在' });
+                return;
+            }
+            const perms = cloudDb.resolveProfilePerms(user, target);
+            const allowed = op === 'proxy-qr'
+                ? (isAdminUser || canReadProxies || perms.some((k) => k === 'launch' || k === 'edit_proxy' || k === 'reveal_secrets'))
+                : (isAdminUser || perms.length > 0);
+            if (!allowed) {
+                sendJson(res, 403, { error: '无权操作此环境的代理' });
+                return;
+            }
+            const proxyId = target.proxy_id || target.proxy?.id || '';
+            if (!proxyId) {
+                sendJson(res, 400, { error: '该环境未绑定代理' });
+                return;
+            }
+            if (op === 'proxy-qr') {
+                const allProxies = await callStudioRpc('proxies', {}).catch(() => []);
+                const found = (Array.isArray(allProxies) ? allProxies : []).find((px) => px && px.id === proxyId)
+                    || (target.proxy?.host && target.proxy?.port ? target.proxy : null);
+                if (!found) {
+                    sendJson(res, 404, { error: '未在代理池中找到该代理' });
+                    return;
+                }
+                cloudDb.appendAudit({ userId: user.id, username: user.username, ip, action: 'profile.proxy_qr', target: profileId, detail: { proxyId } });
+                sendJson(res, 200, {
+                    ok: true,
+                    proxy: {
+                        id: found.id || proxyId,
+                        name: found.name || target.proxy?.name || '',
+                        kind: found.kind || target.proxy?.kind || 'socks5',
+                        host: found.host || '',
+                        port: Number(found.port) || 0,
+                        username: found.username || '',
+                        password: found.password || '',
+                        sealed: Boolean(found.sealed),
+                        country: found.last_country ?? found.country ?? target.proxy?.country ?? null,
+                        last_ip: found.last_ip ?? target.proxy?.last_ip ?? null,
+                        last_timezone: found.last_timezone ?? target.proxy?.last_timezone ?? null
+                    }
+                });
+                return;
+            }
+            const rpcRes = await callStudioRpc(op === 'diagnose-proxy' ? 'diagnose_proxy' : 'check_proxy', { proxyId });
+            invalidateProfileCache();
+            sendJson(res, 200, op === 'diagnose-proxy'
+                ? { ok: true, profileId, proxyId, report: rpcRes }
+                : { ok: true, profileId, proxyId, result: rpcRes });
             return;
         }
 
@@ -4465,6 +4534,10 @@ export function createCloudGateway({
                     return;
                 }
                 serveStaticFile(req, res, novncDir, reqUrl.pathname.slice('/novnc/'.length));
+                return;
+            }
+            if (reqUrl.pathname === '/shared/proxy-qr.mjs') {
+                serveStaticFile(req, res, SHARED_DIR, 'proxy-qr.mjs');
                 return;
             }
             const targetFile = reqUrl.pathname === '/' ? 'index.html' : reqUrl.pathname.slice(1);

@@ -3,93 +3,14 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { api, type IpReputationProviderResult, type IpReputationReport } from "../api";
+import {
+  PROVIDER_ORDER,
+  deriveShortReason,
+  providerBadgeMeta,
+  recommendationTone,
+} from "../../../shared/proxy-qr.mjs";
 
-const PROVIDER_ORDER: Array<{
-  id: keyof IpReputationReport["providers"];
-  name: string;
-  descZh: string;
-  descEn: string;
-  fallbackUrl: (ip?: string | null) => string;
-}> = [
-  {
-    id: "ippure",
-    name: "IPPure",
-    descZh: "纯净度 · 原生 · 住宅",
-    descEn: "Purity · Native · Residential",
-    fallbackUrl: () => "https://ippure.com/",
-  },
-  {
-    id: "ping0",
-    name: "Ping0",
-    descZh: "住宅/机房 · 风控值",
-    descEn: "Residential/IDC · Risk",
-    fallbackUrl: (ip) => (ip ? `https://ping0.cc/ip/${encodeURIComponent(ip)}` : "https://ping0.cc/"),
-  },
-  {
-    id: "scamalytics",
-    name: "Scamalytics",
-    descZh: "欺诈风险评分",
-    descEn: "Fraud Risk Score",
-    fallbackUrl: (ip) => (ip ? `https://scamalytics.com/ip/${encodeURIComponent(ip)}` : "https://scamalytics.com/"),
-  },
-  {
-    id: "spamhaus",
-    name: "Spamhaus",
-    descZh: "ZEN 黑名单",
-    descEn: "ZEN Blacklist",
-    fallbackUrl: (ip) =>
-      ip ? `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(ip)}` : "https://check.spamhaus.org/",
-  },
-  {
-    id: "whoer",
-    name: "Whoer",
-    descZh: "环境 · DNS/WebRTC",
-    descEn: "Env · DNS/WebRTC",
-    fallbackUrl: () => "https://whoer.net/",
-  },
-  {
-    id: "skk",
-    name: "ip.skk.moe",
-    descZh: "分流 · 出口连通性",
-    descEn: "Split-Routing · Egress",
-    fallbackUrl: () => "https://ip.skk.moe/",
-  },
-];
-
-export function recommendationTone(rec?: IpReputationReport["recommendation"] | null): "adopt" | "caution" | "reject" {
-  if (rec === "adopt") return "adopt";
-  if (rec === "reject") return "reject";
-  return "caution";
-}
-
-export function deriveShortReason(rep: IpReputationReport, isZh: boolean): string {
-  const direct = isZh ? rep.shortReasonZh : rep.shortReasonEn;
-  if (direct && direct.trim()) return direct.trim();
-  const reasons = isZh ? rep.reasonsZh : rep.reasonsEn;
-  if (Array.isArray(reasons) && reasons.length > 0) {
-    const compact = reasons.slice(0, 2).map((r) =>
-      isZh
-        ? r
-            .replace(/机房\/非住宅 IP/g, "机房IP")
-            .replace(/广播 IP（非原生）/g, "广播IP")
-            .replace(/分流出口 IP 不一致/g, "分流不一致")
-            .replace(/环境时区与出口 IP 不一致/g, "时区偏差")
-            .replace(/Google 连通性失败/g, "Google不通")
-            .replace(/Google 连通正常/g, "连通正常")
-            .replace(/Spamhaus 干净/g, "干净")
-            .replace(/命中 Spamhaus 黑名单.*/g, "黑名单")
-        : r,
-    );
-    return compact.join(" · ");
-  }
-  const full = isZh ? rep.verdictReasonZh : rep.verdictReasonEn;
-  if (full && full.trim()) {
-    return full.length > 22 ? `${full.slice(0, 22)}…` : full;
-  }
-  if (rep.recommendation === "adopt") return isZh ? "纯净度良好" : "Clean";
-  if (rep.recommendation === "reject") return isZh ? "风险过高" : "High risk";
-  return isZh ? "存在风控提示" : "Caution";
-}
+export { deriveShortReason, recommendationTone };
 
 export function formatReputationTooltip(rep: IpReputationReport, isZh: boolean): string {
   const head = isZh
@@ -102,28 +23,6 @@ export function formatReputationTooltip(rep: IpReputationReport, isZh: boolean):
     return `${def.name}: ${summary}`;
   }).filter(Boolean);
   return [head, ...lines].join("\n");
-}
-
-function providerBadgeMeta(p: IpReputationProviderResult | null | undefined, isZh: boolean) {
-  if (!p) return { text: isZh ? "未检" : "N/A", cls: "idle" };
-  if (p.status === "ok" && typeof p.score === "number") {
-    return {
-      text: isZh ? `${p.score} 分` : `${p.score}/100`,
-      cls: p.score >= 75 ? "adopt" : p.score >= 45 ? "caution" : "reject",
-    };
-  }
-  if (p.status === "ok") return { text: isZh ? "通过" : "OK", cls: "adopt" };
-  if (p.status === "partial") {
-    if (typeof p.score === "number") {
-      return {
-        text: isZh ? `${p.score} 分` : `${p.score}/100`,
-        cls: p.score >= 75 ? "adopt" : p.score >= 45 ? "caution" : "reject",
-      };
-    }
-    return { text: isZh ? "部分" : "Partial", cls: "caution" };
-  }
-  if (p.status === "challenge") return { text: isZh ? "需验证" : "Challenge", cls: "caution" };
-  return { text: isZh ? "失败" : "Error", cls: "reject" };
 }
 
 /** Compact inline badge shown in ProfileTable & Proxies rows:
@@ -388,6 +287,22 @@ function renderProviderDetailChips(
     });
     if (d.warp && d.warp !== "off") chips.push({ label: `WARP: ${d.warp}`, tone: "warn" });
     if (d.tls) chips.push({ label: String(d.tls), tone: "neutral" });
+  } else if (id === "ipqs") {
+    if (typeof d.fraudScore === "number") chips.push({ label: isZh ? `欺诈分 ${d.fraudScore}/100` : `Fraud ${d.fraudScore}/100`, tone: d.fraudScore < 25 ? "ok" : d.fraudScore < 65 ? "warn" : "bad" });
+    if (d.vpn === true) chips.push({ label: "VPN: Yes", tone: "warn" });
+    if (d.proxy === true) chips.push({ label: "Proxy: Yes", tone: "warn" });
+    if (d.tor === true) chips.push({ label: "Tor: Yes", tone: "bad" });
+    if (d.recentAbuse === true) chips.push({ label: isZh ? "近期滥用" : "Recent Abuse", tone: "bad" });
+  } else if (id === "trustip") {
+    if (d.asn) chips.push({ label: String(d.asn), tone: "neutral" });
+    if (d.hosting === true) chips.push({ label: isZh ? "机房托管" : "Hosting", tone: "warn" });
+    else if (d.hosting === false && d.proxy === false) chips.push({ label: isZh ? "非托管/代理" : "Clean Network", tone: "ok" });
+    if (d.torListed === true) chips.push({ label: "Tor: Yes", tone: "bad" });
+    if (typeof d.blacklistedCount === "number") chips.push({ label: d.blacklistedCount > 0 ? `DNSBL ${d.blacklistedCount}` : (isZh ? "DNSBL 干净" : "DNSBL Clean"), tone: d.blacklistedCount > 0 ? "bad" : "ok" });
+  } else if (id === "browserleaks") {
+    if (d.asn) chips.push({ label: String(d.asn), tone: "neutral" });
+    if (d.usageType) chips.push({ label: String(d.usageType), tone: d.isHosting ? "warn" : "ok" });
+    if (Array.isArray(d.tags)) d.tags.slice(0, 3).forEach((t: string) => chips.push({ label: t, tone: /TOR|PROXY/i.test(t) ? "bad" : /VPN|VPSH/i.test(t) ? "warn" : "neutral" }));
   }
   if (typeof d.gate === "string" && d.gate !== "none") {
     chips.push({

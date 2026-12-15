@@ -390,6 +390,13 @@
       background: #0d121b;
       border: 1px solid var(--border);
     }
+    .px-row { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+    .px-icon-btn { width: 23px; height: 23px; padding: 0; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: var(--muted); flex-shrink: 0; }
+    .px-icon-btn:hover:not(:disabled) { color: #fff; border-color: var(--accent); }
+    .px-icon-btn.ok { color: #86efac; border-color: rgba(34,197,94,.4); }
+    .px-icon-btn.err { color: #fca5a5; border-color: rgba(239,68,68,.45); }
+    .px-icon-btn.pending { color: #93c5fd; border-color: rgba(59,130,246,.5); opacity: .75; }
+    .qr-card { background: #fff; padding: 10px; border-radius: 12px; display: inline-flex; margin: 10px auto; }
   </style>
 </head>
 <body>
@@ -980,6 +987,11 @@
       const launchingIds = new Set();
       const localBusyIds = new Set();
       const leaseReleaseInFlight = new Set();
+      const proxyChecks = new Map();
+      const autoCheckedAt = new Map();
+      let autoCheckInFlight = 0;
+      let sharedQr = null;
+      let sharedQrPromise = null;
       let localSyncPollTimer = null;
       let localSyncPollInFlight = false;
       let localSyncFailStreak = 0;
@@ -1095,6 +1107,17 @@
         if (p === '/cloud-proxy' || p.startsWith('/cloud-proxy/')) return '/cloud-proxy';
         return '';
       }
+
+      function ensureSharedQr() {
+        if (sharedQr) return Promise.resolve(sharedQr);
+        if (!sharedQrPromise) {
+          sharedQrPromise = import(`${resolveCloudBasePath()}/shared/proxy-qr.mjs`)
+            .then((m) => { sharedQr = m; return m; })
+            .catch((err) => { sharedQrPromise = null; throw err; });
+        }
+        return sharedQrPromise;
+      }
+      ensureSharedQr().catch(() => {});
 
       function normalizeViewerUrl(rawUrl) {
         const s = String(rawUrl || '').trim();
@@ -1302,6 +1325,8 @@
         closeViewerOverlay({ refresh: false });
         closeModal();
         showNotice('');
+        proxyChecks.clear();
+        autoCheckedAt.clear();
         state.me = null;
         state.isAdmin = false;
         state.projectGrants = [];
@@ -1441,10 +1466,12 @@
         if (!state.me || profilesRefreshInFlight) return;
         profilesRefreshInFlight = true;
         try {
+          await ensureSharedQr().catch(() => {});
           const profs = await api('/api/profiles');
           state.profiles = profs.profiles || [];
           lastProfilesLoadedAt = Date.now();
           renderProfiles();
+          scheduleAutoProxyChecks();
         } finally {
           profilesRefreshInFlight = false;
         }
@@ -2497,7 +2524,9 @@
           if (upd) state.updateStatus = upd.status || upd;
           if (rels) state.appReleases = rels;
         }
+        await ensureSharedQr().catch(() => {});
         renderAll();
+        scheduleAutoProxyChecks();
       }
 
       function renderAll() {
@@ -2587,9 +2616,7 @@
             statusHtml = `<span class="pill">已停止</span><div class="muted" style="font-size:11px;margin-top:2px;">✓ 本地无变更</div>`;
           }
 
-          const proxyHtml = p.proxy
-            ? `<span class="mono">${esc(p.proxy.name || p.proxy.display)}</span><div class="muted" style="font-size:11px;">${esc(p.proxy.country || '')} ${esc(p.proxy.last_ip || '')}</div>`
-            : `<span class="pill danger">未绑定代理（禁止启动）</span>`;
+          const proxyHtml = renderProfileProxyCell(p, perms, isProfileBusy);
           const canLaunch = perms.has('launch') && Boolean(p.proxy_id);
           const canShowAdminLocalPull = Boolean(state.isAdmin);
           const canShowCloudLaunch = Boolean(state.isAdmin) || !localReady || Boolean(cs?.active && cs.user_id === state.me?.id);
@@ -2653,6 +2680,7 @@
                 <td class="muted">${esc(px.country || '-')} / ${esc(px.last_ip || '-')} / ${esc(px.last_timezone || '-')}</td>
                 <td class="actions">
                   <button type="button" class="sm" data-action="check-proxy" data-id="${esc(px.id)}">检测出口</button>
+                  <button type="button" class="sm" data-action="open-proxy-qr" data-id="${esc(px.id)}">二维码</button>
                   <button type="button" class="danger sm" data-action="delete-proxy" data-id="${esc(px.id)}">删除</button>
                 </td>
               </tr>`;
@@ -3497,6 +3525,191 @@
         }
       }
 
+      const ICON_PROBE = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h12M12 3l4 4-4 4M20 17H8M12 13l-4 4 4 4"/></svg>';
+      const ICON_QR = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h6v6H4ZM14 4h6v6h-6ZM4 14h6v6H4ZM14 14h2v2h-2ZM19 14h1M14 20h2M19 19h1v1"/></svg>';
+
+      function renderRepPill(rep, profileId) {
+        if (!rep) return '';
+        const tone = sharedQr ? sharedQr.recommendationTone(rep.recommendation) : 'caution';
+        const cls = tone === 'adopt' ? 'ok' : tone === 'reject' ? 'danger' : 'warn';
+        const mark = tone === 'adopt' ? '✓' : tone === 'reject' ? '✕' : '!';
+        const score = rep.overallScore != null ? Math.round(rep.overallScore) : '?';
+        const reason = sharedQr ? sharedQr.deriveShortReason(rep, true) : (rep.verdictLabelZh || '');
+        return `<button type="button" class="pill ${cls}" style="cursor:pointer;padding:1px 8px;margin-top:3px;" data-action="open-profile-net-report" data-id="${esc(profileId)}" title="${esc(rep.verdictReasonZh || '点击查看 6 源详细评测')}">${mark} ${score} · ${esc(rep.verdictLabelZh || '')}${reason ? ` · ${esc(reason)}` : ''}</button>`;
+      }
+
+      function renderProfileProxyCell(p, perms, isProfileBusy) {
+        if (!p.proxy) return `<span class="pill danger">未绑定代理（禁止启动）</span>`;
+        const pxId = p.proxy.id || p.proxy_id || '';
+        const chk = proxyChecks.get(pxId);
+        const pending = chk?.status === 'pending';
+        const country = chk?.country || p.proxy.country || '';
+        const ip = chk?.ip || p.proxy.last_ip || '';
+        const rep = chk?.reputation || p.proxy.last_reputation || null;
+        const fl = sharedQr ? sharedQr.flag(country) : '';
+        const canQr = (sharedQr ? sharedQr.isQrSupportedProxyKind(p.proxy.kind) : /^(socks5h?|socks|https?)$/i.test(p.proxy.kind || 'socks5'))
+          && (state.isAdmin || canAccessProxies() || perms.has('launch') || perms.has('edit_proxy') || perms.has('reveal_secrets'));
+        const btnCls = pending ? 'pending' : (chk?.status === 'error' ? 'err' : (chk?.status === 'ok' ? 'ok' : ''));
+        const title = pending ? '检测中…' : (chk?.error ? `${chk.error}（点击重检）` : '检测代理出口 IP 与 6 源纯净度');
+        return `<div>
+          <div class="px-row">
+            <button type="button" class="px-icon-btn ${btnCls}" data-action="check-profile-proxy" data-id="${esc(p.id)}" title="${esc(title)}" ${pending || isProfileBusy ? 'disabled' : ''}>${ICON_PROBE}</button>
+            <span class="mono" style="cursor:pointer;" data-action="open-profile-net-report" data-id="${esc(p.id)}" title="点击查看出口网络与 6 源评测">${esc(p.proxy.name || p.proxy.display)}</span>
+            ${canQr ? `<button type="button" class="px-icon-btn" data-action="open-profile-proxy-qr" data-id="${esc(p.id)}" title="手机扫码连接代理">${ICON_QR}</button>` : ''}
+          </div>
+          <div class="muted" style="font-size:11px;">${(country || ip) ? `${fl ? `${esc(fl)} ` : ''}${esc(country)} ${esc(ip)}` : (pending ? '⏳ 检测出口中…' : '未检测出口')}</div>
+          ${rep ? renderRepPill(rep, p.id) : ''}
+          ${chk?.status === 'error' ? `<div style="font-size:11px;color:#fca5a5;">⚠ ${esc(chk.error)}</div>` : ''}
+        </div>`;
+      }
+
+      async function checkProfileProxy(profileId, silent = false) {
+        const prof = state.profiles.find((x) => x?.id === profileId);
+        const pxId = prof?.proxy?.id || prof?.proxy_id;
+        if (!pxId || proxyChecks.get(pxId)?.status === 'pending') return;
+        proxyChecks.set(pxId, { ...(proxyChecks.get(pxId) || {}), status: 'pending', error: null });
+        renderProfiles();
+        try {
+          const { result: r = {} } = await api(`/api/profiles/${encodeURIComponent(profileId)}/check-proxy`, { method: 'POST' });
+          if (r.ok === false) throw new Error(r.error || '出口不可达或认证失败');
+          proxyChecks.set(pxId, { status: 'ok', ip: r.ip, country: r.country, timezone: r.timezone, ms: r.ms, reputation: r.reputation });
+          for (const item of state.profiles) {
+            if (item?.proxy && (item.proxy.id === pxId || item.proxy_id === pxId)) {
+              if (r.ip) item.proxy.last_ip = r.ip;
+              if (r.country) item.proxy.country = r.country;
+              if (r.reputation) item.proxy.last_reputation = r.reputation;
+            }
+          }
+          autoCheckedAt.set(pxId, Date.now() + 15 * 60 * 1000);
+          if (!silent) showNotice(`✅ 代理出口：${r.country || ''} ${r.ip || ''}${r.ms != null ? ` (${r.ms}ms)` : ''}`);
+        } catch (e) {
+          proxyChecks.set(pxId, { ...(proxyChecks.get(pxId) || {}), status: 'error', error: e.message || '检测失败' });
+          autoCheckedAt.set(pxId, Date.now() + 60 * 1000);
+          if (!silent) showAlert(e.message || '代理检测失败');
+        }
+        renderProfiles();
+      }
+
+      function scheduleAutoProxyChecks() {
+        if (!state.me) return;
+        const now = Date.now();
+        for (const p of state.profiles) {
+          if (autoCheckInFlight >= 3) break;
+          const pxId = p?.proxy?.id || p?.proxy_id;
+          if (!pxId || p?.proxy?.kind === 'wireguard') continue;
+          if (proxyChecks.get(pxId)?.status === 'pending' || (autoCheckedAt.get(pxId) || 0) > now) continue;
+          const rep = proxyChecks.get(pxId)?.reputation || p.proxy?.last_reputation;
+          if (p.proxy?.last_ip && rep?.checkedAt && (now - Date.parse(rep.checkedAt)) < 15 * 60 * 1000) continue;
+          autoCheckInFlight += 1;
+          autoCheckedAt.set(pxId, now + 60 * 1000);
+          checkProfileProxy(p.id, true).finally(() => {
+            autoCheckInFlight = Math.max(0, autoCheckInFlight - 1);
+            scheduleAutoProxyChecks();
+          });
+        }
+      }
+
+      async function openProfileNetReport(profileId) {
+        const prof = state.profiles.find((x) => x?.id === profileId);
+        if (!prof?.proxy) return;
+        const m = await ensureSharedQr();
+        const pxId = prof.proxy.id || prof.proxy_id;
+        let report = null, err = '', loading = false, closed = false;
+        const paint = () => {
+          const el = document.getElementById('mNetBody');
+          const btn = document.getElementById('mNetRun');
+          if (!el) return;
+          if (btn) { btn.disabled = loading; btn.textContent = loading ? '检测中…' : '重新实时检测'; }
+          const chk = proxyChecks.get(pxId);
+          const rep = report?.reputation || chk?.reputation || prof.proxy.last_reputation;
+          const ip = report?.exit?.ip || rep?.ip || chk?.ip || prof.proxy.last_ip || '-';
+          const country = report?.exit?.country || chk?.country || prof.proxy.country || '-';
+          const cards = m.PROVIDER_ORDER.map((d) => {
+            const pv = rep?.providers?.[d.id];
+            const b = m.providerBadgeMeta(pv, true);
+            const bCls = b.cls === 'adopt' ? 'ok' : b.cls === 'reject' ? 'danger' : b.cls === 'caution' ? 'warn' : '';
+            const rawUrl = String(pv?.url || d.fallbackUrl(ip !== '-' ? ip : '') || '');
+            const link = /^https?:\/\//i.test(rawUrl) ? `<a href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer" style="color:#93c5fd;text-decoration:none;margin-left:6px;">原站 ↗</a>` : '';
+            return `<div class="stat-box"><div class="stat-label" style="display:flex;justify-content:space-between;align-items:center;"><strong>${esc(d.name)}</strong><span><span class="pill ${bCls}">${esc(b.text)}</span>${link}</span></div><div style="font-size:12px;">${esc(pv?.summaryZh || pv?.summaryEn || (loading ? '检测中…' : '点击右上角原站查看或点下方检测'))}</div></div>`;
+          }).join('');
+          el.innerHTML = `${err ? `<div class="err-box">${esc(err)}</div>` : ''}
+            <div class="stat-grid">
+              <div class="stat-box"><div class="stat-label">出口 IP</div><div class="stat-val mono">${esc(ip)}</div></div>
+              <div class="stat-box"><div class="stat-label">国家 / 时区</div><div class="stat-val">${esc(m.flag(country))} ${esc(country)} · ${esc(report?.exit?.timezone || prof.proxy.last_timezone || '-')}</div></div>
+              <div class="stat-box"><div class="stat-label">综合评分</div><div class="stat-val">${rep?.overallScore != null ? `${Math.round(rep.overallScore)} / 100 (${esc(rep.verdictLabelZh || '')})` : (loading ? '检测中…' : '未检')}</div></div>
+            </div>
+            ${rep?.verdictReasonZh ? `<div class="info-box" style="margin-bottom:12px;"><div class="notice-body">${esc(rep.verdictReasonZh)}</div></div>` : ''}
+            ${cards ? `<div class="stat-grid">${cards}</div>` : (loading ? '<div class="muted">正在实时探测出口与 6 源纯净度…</div>' : '')}`;
+        };
+        const run = async () => {
+          loading = true; err = ''; paint();
+          try {
+            const res = await api(`/api/profiles/${encodeURIComponent(profileId)}/diagnose-proxy`, { method: 'POST' });
+            if (closed) return;
+            report = res?.report || null;
+            if (report && pxId) {
+              proxyChecks.set(pxId, { status: report.ok ? 'ok' : 'error', ip: report.exit?.ip, country: report.exit?.country, timezone: report.exit?.timezone, reputation: report.reputation, error: report.ok ? null : '出口探测未通过' });
+              renderProfiles();
+            }
+          } catch (e) { err = e.message || '诊断失败'; }
+          loading = false; if (!closed) paint();
+        };
+        openModal(`<h3>代理出口与 6 源 IP 检测 · <span class="mono">${esc(prof.proxy.name || prof.proxy.display)}</span></h3><div id="mNetBody"></div><div class="modal-foot"><button type="button" id="mNetRun">重新实时检测</button><button type="button" data-action="close-modal">关闭</button></div>`, { wide: true, onClose: () => { closed = true; } });
+        document.getElementById('mNetRun').onclick = run;
+        paint();
+        if (!(proxyChecks.get(pxId)?.reputation || prof.proxy.last_reputation)) void run();
+      }
+
+      async function openProfileProxyQr(profileId, directProxyId = '') {
+        let format = 'standard', showPass = false, closed = false, px = null, err = '';
+        openModal(`<h3>手机扫码连接代理</h3><div id="mQrBody" class="muted" style="text-align:center;padding:20px;">正在读取代理信息…</div><div class="modal-foot" id="mQrFoot"><button type="button" data-action="close-modal">关闭</button></div>`, { onClose: () => { closed = true; } });
+        try {
+          const [m, data] = await Promise.all([
+            ensureSharedQr(),
+            directProxyId
+              ? Promise.resolve({ proxy: state.proxies.find((x) => x?.id === directProxyId) })
+              : api(`/api/profiles/${encodeURIComponent(profileId)}/proxy-qr`)
+          ]);
+          if (closed) return;
+          px = data?.proxy;
+          if (!px || px.sealed) throw new Error(px?.sealed ? '该代理凭证由服务端加密托管，不支持导出二维码' : '未找到代理信息');
+          const paint = () => {
+            const body = document.getElementById('mQrBody'), foot = document.getElementById('mQrFoot');
+            if (!body || !foot) return;
+            const uri = m.buildProxyShareUri(px, format, px.name);
+            const plain = m.buildProxyPlainLine(px);
+            if (!uri) { body.innerHTML = `<div class="err-box">当前代理协议（${esc(px.kind)}）不支持生成二维码</div>`; return; }
+            const mat = m.encodeQrMatrix(uri, 'M');
+            const vs = mat.size + 8;
+            body.style.textAlign = 'left'; body.style.padding = '0';
+            body.innerHTML = `<div class="tel-subtabs" style="justify-content:center;">
+                <button type="button" class="tel-subtab ${format === 'standard' ? 'active' : ''}" id="mQrStd">通用 SOCKS5 / NekoBox</button>
+                <button type="button" class="tel-subtab ${format === 'shadowrocket' ? 'active' : ''}" id="mQrSr">小火箭 / v2rayNG</button>
+              </div>
+              <div style="text-align:center;"><div class="qr-card"><svg width="210" height="210" viewBox="0 0 ${vs} ${vs}" shape-rendering="crispEdges"><rect width="${vs}" height="${vs}" fill="#fff"/><path d="${m.qrMatrixToSvgPath(mat, 4)}" fill="#000"/></svg></div></div>
+              <div class="stat-grid" style="margin-top:8px;">
+                <div class="stat-box"><div class="stat-label">服务器 (${esc((px.kind || 'socks5').toUpperCase())})</div><div class="stat-val mono" style="font-size:13px;">${esc(m.formatProxyHostPort(px.host, px.port) || `${px.host}:${px.port}`)}</div></div>
+                <div class="stat-box"><div class="stat-label">出口</div><div class="stat-val" style="font-size:13px;">${esc(m.flag(px.country))} ${esc(px.country || '-')} ${esc(px.last_ip || '')}</div></div>
+                ${(px.username || px.password) ? `<div class="stat-box" style="grid-column:1/-1;"><div class="stat-label">账号 / 密码</div><div class="mono" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;"><span>${esc(px.username || '')}</span>${px.password ? `<span>: ${showPass ? esc(px.password) : '••••••••••'}</span><button type="button" class="sm" id="mQrPass">${showPass ? '隐藏' : '显示'}</button>` : ''}</div></div>` : ''}
+              </div>
+              <pre class="code-box">${esc(uri)}</pre>`;
+            foot.innerHTML = `<button type="button" id="mQrCpUri">复制扫码链接</button>${plain ? `<button type="button" id="mQrCpPlain">复制 host:port:user:pass</button>` : ''}<button type="button" data-action="close-modal">关闭</button>`;
+            document.getElementById('mQrStd').onclick = () => { format = 'standard'; paint(); };
+            document.getElementById('mQrSr').onclick = () => { format = 'shadowrocket'; paint(); };
+            const passBtn = document.getElementById('mQrPass');
+            if (passBtn) passBtn.onclick = () => { showPass = !showPass; paint(); };
+            document.getElementById('mQrCpUri').onclick = async (ev) => { if (await copyTextToClipboard(uri)) ev.target.textContent = '✓ 已复制'; };
+            const cpPlain = document.getElementById('mQrCpPlain');
+            if (cpPlain) cpPlain.onclick = async (ev) => { if (await copyTextToClipboard(plain)) ev.target.textContent = '✓ 已复制'; };
+          };
+          paint();
+        } catch (e) {
+          err = e.message || '加载失败';
+          const body = document.getElementById('mQrBody');
+          if (body) body.innerHTML = `<div class="err-box">${esc(err)}</div>`;
+        }
+      }
+
       async function checkProxy(id) {
         if (!id) return;
         try {
@@ -4290,6 +4503,18 @@
             break;
           case 'check-proxy':
             checkProxy(btn.dataset.id);
+            break;
+          case 'check-profile-proxy':
+            checkProfileProxy(btn.dataset.id);
+            break;
+          case 'open-profile-net-report':
+            openProfileNetReport(btn.dataset.id);
+            break;
+          case 'open-profile-proxy-qr':
+            openProfileProxyQr(btn.dataset.id);
+            break;
+          case 'open-proxy-qr':
+            openProfileProxyQr('', btn.dataset.id);
             break;
           case 'delete-proxy':
             deleteProxy(btn.dataset.id);

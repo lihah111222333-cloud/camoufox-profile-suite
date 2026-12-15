@@ -106,10 +106,10 @@ function assertValidReportShape(report, label = '') {
     assert.equal(typeof report.verdictLabelEn, 'string');
     assert.equal(typeof report.verdictReasonZh, 'string');
     assert.equal(typeof report.verdictReasonEn, 'string');
-    assert.ok(report.sourcesAvailable >= 0 && report.sourcesAvailable <= 6, `${label}: sourcesAvailable=${report.sourcesAvailable}`);
-    assert.equal(report.sourcesTotal, 6);
+    assert.ok(report.sourcesAvailable >= 0 && report.sourcesAvailable <= 9, `${label}: sourcesAvailable=${report.sourcesAvailable}`);
+    assert.equal(report.sourcesTotal, 9);
     assert.ok(Number.isFinite(Date.parse(report.checkedAt)), `${label}: checkedAt must be valid ISO date`);
-    for (const key of ['ippure', 'ping0', 'scamalytics', 'spamhaus', 'whoer', 'skk']) {
+    for (const key of ['ippure', 'ping0', 'scamalytics', 'ipqs', 'trustip', 'browserleaks', 'spamhaus', 'whoer', 'skk']) {
         const p = report.providers?.[key];
         if (!p) continue;
         assert.ok(['ok', 'partial', 'challenge', 'error'].includes(p.status), `${label}.${key}: invalid status ${p.status}`);

@@ -245,7 +245,11 @@ async function importTsModule(relPath) {
     });
     const dir = makeTempDir('ts-mod-');
     const outPath = path.join(dir, `${path.basename(relPath, '.ts')}.mjs`);
-    fs.writeFileSync(outPath, transpiled.outputText, 'utf8');
+    const resolvedOutput = transpiled.outputText.replace(
+        /from\s+(['"])(\.\.?\/[^'"]+)\1/g,
+        (_, q, rel) => `from ${q}${pathToFileURL(path.resolve(path.dirname(absPath), rel)).href}${q}`
+    );
+    fs.writeFileSync(outPath, resolvedOutput, 'utf8');
     return import(pathToFileURL(outPath).href);
 }
 

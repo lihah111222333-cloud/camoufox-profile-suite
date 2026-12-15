@@ -1212,6 +1212,224 @@ export async function probeSkkConnectivity({ ip = null, proxy = null, fetchFn = 
 }
 
 // ---------------------------------------------------------------------------
+// 7. IPQS (ipqualityscore.com), 8. TrustIP (trustip.org), 9. BrowserLeaks (browserleaks.com)
+// ---------------------------------------------------------------------------
+
+export function parseIpqsResponse(body, targetIp = null, ms = null) {
+    const url = targetIp
+        ? `https://www.ipqualityscore.com/free-ip-lookup-proxy-vpn-test/lookup/${encodeURIComponent(targetIp)}`
+        : 'https://www.ipqualityscore.com/ip-reputation-check';
+    try {
+        const data = typeof body === 'string' ? JSON.parse(body) : body;
+        if (data && typeof data === 'object' && data.success !== false && data.fraud_score !== undefined) {
+            const fraudScore = clampScore(data.fraud_score, 0);
+            const vpn = Boolean(data.vpn || data.active_vpn);
+            const proxy = Boolean(data.proxy);
+            const tor = Boolean(data.tor || data.active_tor);
+            const recentAbuse = Boolean(data.recent_abuse);
+            const tags = [
+                `欺诈分 ${fraudScore}/100`,
+                vpn ? 'VPN' : null,
+                proxy ? 'Proxy' : null,
+                tor ? 'Tor' : null,
+                recentAbuse ? '近期滥用' : null
+            ].filter(Boolean);
+            return {
+                id: 'ipqs',
+                name: 'IPQS',
+                url,
+                status: 'ok',
+                score: clampScore(100 - fraudScore, 50),
+                riskScore: fraudScore,
+                summaryZh: tags.join(' · '),
+                summaryEn: `Fraud ${fraudScore}/100${vpn ? ' · VPN' : ''}${proxy ? ' · Proxy' : ''}${tor ? ' · Tor' : ''}`,
+                ms,
+                details: { ip: targetIp, fraudScore, vpn, proxy, tor, recentAbuse, isp: data.ISP || null, asn: data.ASN ? `AS${data.ASN}` : null }
+            };
+        }
+    } catch {
+        // Fall through to public HTML lookup parsing
+    }
+    const html = String(body || '');
+    const scoreMatch = html.match(/Fraud\s*Score[^0-9]{0,60}(\d{1,3})\b/i);
+    if (!scoreMatch) return null;
+    const fraudScore = clampScore(Number.parseInt(scoreMatch[1], 10), null);
+    if (fraudScore === null) return null;
+    const flagYes = (label) => new RegExp(`${label}[\\s\\S]{0,140}?\\b(Yes|True|Detected)\\b`, 'i').test(html);
+    const vpn = flagYes('VPN');
+    const proxy = flagYes('Proxy');
+    const tor = flagYes('Tor');
+    const recentAbuse = flagYes('Recent\\s*Abuse');
+    return {
+        id: 'ipqs',
+        name: 'IPQS',
+        url,
+        status: 'ok',
+        score: clampScore(100 - fraudScore, 50),
+        riskScore: fraudScore,
+        summaryZh: [`欺诈分 ${fraudScore}/100`, vpn ? 'VPN' : null, proxy ? 'Proxy' : null, tor ? 'Tor' : null].filter(Boolean).join(' · '),
+        summaryEn: `Fraud ${fraudScore}/100`,
+        ms,
+        details: { ip: targetIp, fraudScore, vpn, proxy, tor, recentAbuse }
+    };
+}
+
+export async function probeIpqs({ ip, proxy = null, fetchFn = curlFetchText, timeoutSec = 6, apiKey = process.env.IPQS_API_KEY } = {}) {
+    const cleanIp = ip && net.isIP(String(ip).trim()) ? String(ip).trim() : null;
+    const pageUrl = cleanIp
+        ? `https://www.ipqualityscore.com/free-ip-lookup-proxy-vpn-test/lookup/${encodeURIComponent(cleanIp)}`
+        : 'https://www.ipqualityscore.com/ip-reputation-check';
+    if (!cleanIp) {
+        return { id: 'ipqs', name: 'IPQS', url: pageUrl, status: 'error', score: null, riskScore: null, summaryZh: '缺少出口 IP', summaryEn: 'Missing IP', ms: 0, details: {} };
+    }
+    const key = String(apiKey || '').trim();
+    const targetUrl = key
+        ? `https://ipqualityscore.com/api/json/ip/${encodeURIComponent(key)}/${encodeURIComponent(cleanIp)}?strictness=0&allow_public_access_points=true`
+        : pageUrl;
+    let res = await fetchFn(targetUrl, { proxy, timeoutSec });
+    if (proxy && (!res.ok || isChallengeHtml(res.body, res.status, res.headers))) {
+        res = await fetchFn(targetUrl, { proxy: null, timeoutSec });
+    }
+    if (isChallengeHtml(res.body, res.status, res.headers)) {
+        return {
+            id: 'ipqs', name: 'IPQS', url: pageUrl, status: 'challenge', score: null, riskScore: null,
+            summaryZh: '网页需人机验证（点击原站查看，或配置 IPQS_API_KEY）',
+            summaryEn: 'Challenge gated (open site or set IPQS_API_KEY)',
+            ms: res.ms ?? null, details: { ip: cleanIp }
+        };
+    }
+    const parsed = res.ok && res.status >= 200 && res.status < 300 ? parseIpqsResponse(res.body, cleanIp, res.ms) : null;
+    return parsed || {
+        id: 'ipqs', name: 'IPQS', url: pageUrl, status: 'error', score: null, riskScore: null,
+        summaryZh: `查询未返回评分 (${res.error || `HTTP ${res.status}`})`,
+        summaryEn: `Lookup unavailable (${res.error || `HTTP ${res.status}`})`,
+        ms: res.ms ?? null, details: { ip: cleanIp }
+    };
+}
+
+export function parseTrustIpResponse(body, targetIp = null, ms = null) {
+    let parsed;
+    try {
+        parsed = typeof body === 'string' ? JSON.parse(body) : body;
+    } catch {
+        return null;
+    }
+    const d = parsed?.data;
+    if (!d || typeof d !== 'object') return null;
+    const ip = d.ip || targetIp || null;
+    const url = ip ? `https://trustip.org/check/${encodeURIComponent(ip)}` : 'https://trustip.org/';
+    const netEv = d.evidence?.network || {};
+    const proxy = netEv.proxy === true;
+    const hosting = netEv.hosting === true || /^hosting$/i.test(String(d.basicInfo?.ipType || ''));
+    const torListed = d.evidence?.reputation?.tor?.listed === true;
+    const blCount = Number(d.mailServices?.blacklistCount?.blacklisted ?? (Array.isArray(d.blacklistChecks) ? d.blacklistChecks.filter((x) => x?.listed).length : 0)) || 0;
+    const asn = String(d.basicInfo?.asn || '').split(/\s+/)[0] || null;
+    const org = d.basicInfo?.organization || null;
+    const risk = clampScore((torListed ? 85 : 0) + Math.min(60, blCount * 25) + (proxy ? 40 : 0) + (hosting ? 28 : 0), 0);
+    const partsZh = [
+        hosting ? '机房托管' : (netEv.status === 'checked' ? '非机房托管' : null),
+        proxy ? '代理特征' : null,
+        torListed ? 'Tor 节点' : null,
+        blCount > 0 ? `DNSBL 命中 ${blCount}` : 'DNSBL 干净',
+        asn && asn !== 'Unknown' ? asn : null
+    ].filter(Boolean);
+    return {
+        id: 'trustip',
+        name: 'TrustIP',
+        url,
+        status: 'ok',
+        score: clampScore(100 - risk, 50),
+        riskScore: risk,
+        summaryZh: partsZh.join(' · ') || '网络归属正常',
+        summaryEn: `${hosting ? 'Hosting' : 'Clean network'} · DNSBL ${blCount}`,
+        ms,
+        details: { ip, asn: asn !== 'Unknown' ? asn : null, org, proxy, hosting, torListed, blacklistedCount: blCount, timezone: d.basicInfo?.timezone || null }
+    };
+}
+
+export async function probeTrustIp({ ip, proxy = null, fetchFn = curlFetchText, timeoutSec = 6 } = {}) {
+    const cleanIp = ip && net.isIP(String(ip).trim()) ? String(ip).trim() : null;
+    const pageUrl = cleanIp ? `https://trustip.org/check/${encodeURIComponent(cleanIp)}` : 'https://trustip.org/';
+    if (!cleanIp) {
+        return { id: 'trustip', name: 'TrustIP', url: pageUrl, status: 'error', score: null, riskScore: null, summaryZh: '缺少出口 IP', summaryEn: 'Missing IP', ms: 0, details: {} };
+    }
+    const apiUrl = `https://trustip.org/api/ip/check?ip=${encodeURIComponent(cleanIp)}`;
+    let res = await fetchFn(apiUrl, { proxy, timeoutSec });
+    if (proxy && (!res.ok || res.status >= 400 || isChallengeHtml(res.body, res.status, res.headers))) {
+        res = await fetchFn(apiUrl, { proxy: null, timeoutSec });
+    }
+    if (isChallengeHtml(res.body, res.status, res.headers)) {
+        return { id: 'trustip', name: 'TrustIP', url: pageUrl, status: 'challenge', score: null, riskScore: null, summaryZh: '需人机验证', summaryEn: 'Challenge gated', ms: res.ms ?? null, details: { ip: cleanIp } };
+    }
+    const parsed = res.ok && res.status >= 200 && res.status < 300 ? parseTrustIpResponse(res.body, cleanIp, res.ms) : null;
+    return parsed || {
+        id: 'trustip', name: 'TrustIP', url: pageUrl, status: 'error', score: null, riskScore: null,
+        summaryZh: `查询失败 (${res.error || `HTTP ${res.status}`})`,
+        summaryEn: `Lookup failed (${res.error || `HTTP ${res.status}`})`,
+        ms: res.ms ?? null, details: { ip: cleanIp }
+    };
+}
+
+export function parseBrowserLeaksHtml(body, targetIp = null, ms = null) {
+    const html = String(body || '');
+    const strip = (s) => String(s || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    const rowVal = (label) => {
+        const m = html.match(new RegExp(`<tr>\\s*<td>\\s*${label}\\s*<\\/td>\\s*<td[^>]*>([\\s\\S]*?)<\\/td>\\s*<\\/tr>`, 'i'));
+        return m ? m[1] : '';
+    };
+    const ipAttr = html.match(/id=["']client-ipv4["'][^>]*data-ip=["']([^"']+)["']/i)?.[1] || targetIp || null;
+    const isp = strip(rowVal('ISP')) || null;
+    const netRaw = rowVal('Network');
+    const usageType = strip(rowVal('Usage Type')) || null;
+    const tzRaw = strip(rowVal('Timezone'));
+    const timezone = tzRaw ? tzRaw.split(/\s+/)[0] : null;
+    if (!isp && !usageType && !netRaw) return null;
+
+    const asn = netRaw.match(/\b(AS\d+)\b/i)?.[1]?.toUpperCase() || null;
+    const tagSection = netRaw.match(/class=["']row-tag["'][^>]*>([\s\S]*?)<\/span>\s*$/i)?.[1] || '';
+    const tags = [...tagSection.matchAll(/title=["'][^"']+["'][^>]*>([A-Z0-9_-]+)<\/span>/gi)].map((m) => m[1].toUpperCase());
+    const isTor = tags.includes('TOR') || /\btor\b/i.test(usageType || '');
+    const isProxy = tags.includes('PROXY');
+    const isVpn = tags.includes('VPN');
+    const isHosting = tags.includes('VPSH') || /hosting|data\s*center|cdn/i.test(usageType || '');
+    const isResidential = !isHosting && /fixed\s*line\s*isp|residential|mobile\s*isp/i.test(usageType || '');
+    const risk = clampScore((isTor ? 85 : 0) + (isProxy ? 50 : 0) + (isVpn ? 35 : 0) + (isHosting ? 25 : 0), 0);
+    const url = ipAttr ? `https://browserleaks.com/ip/${encodeURIComponent(ipAttr)}` : 'https://browserleaks.com/ip';
+    const summaryParts = [usageType, asn, isp, tags.length ? `[${tags.slice(0, 3).join('/')}]` : null].filter(Boolean);
+    return {
+        id: 'browserleaks',
+        name: 'BrowserLeaks',
+        url,
+        status: 'ok',
+        score: clampScore(100 - risk, 50),
+        riskScore: risk,
+        summaryZh: summaryParts.join(' · '),
+        summaryEn: summaryParts.join(' · '),
+        ms,
+        details: { ip: ipAttr, isp, asn, usageType, timezone, tags, isHosting, isResidential, isVpn, isTor, isProxy }
+    };
+}
+
+export async function probeBrowserLeaks({ ip, proxy = null, fetchFn = curlFetchText, timeoutSec = 6 } = {}) {
+    const cleanIp = ip && net.isIP(String(ip).trim()) ? String(ip).trim() : null;
+    const targetUrl = cleanIp ? `https://browserleaks.com/ip/${encodeURIComponent(cleanIp)}` : 'https://browserleaks.com/ip';
+    let res = await fetchFn(targetUrl, { proxy, timeoutSec });
+    if (cleanIp && proxy && (!res.ok || res.status >= 400 || isChallengeHtml(res.body, res.status, res.headers))) {
+        res = await fetchFn(targetUrl, { proxy: null, timeoutSec });
+    }
+    if (isChallengeHtml(res.body, res.status, res.headers)) {
+        return { id: 'browserleaks', name: 'BrowserLeaks', url: targetUrl, status: 'challenge', score: null, riskScore: null, summaryZh: '需人机验证', summaryEn: 'Challenge gated', ms: res.ms ?? null, details: { ip: cleanIp } };
+    }
+    const parsed = res.ok && res.status >= 200 && res.status < 300 ? parseBrowserLeaksHtml(res.body, cleanIp, res.ms) : null;
+    return parsed || {
+        id: 'browserleaks', name: 'BrowserLeaks', url: targetUrl, status: 'error', score: null, riskScore: null,
+        summaryZh: `查询失败 (${res.error || `HTTP ${res.status}`})`,
+        summaryEn: `Lookup failed (${res.error || `HTTP ${res.status}`})`,
+        ms: res.ms ?? null, details: { ip: cleanIp }
+    };
+}
+
+// ---------------------------------------------------------------------------
 // Composite Scoring & Adoption Recommendation Engine
 // ---------------------------------------------------------------------------
 
@@ -1219,24 +1437,30 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
     const ippure = providers.ippure || null;
     const ping0 = providers.ping0 || null;
     const scamalytics = providers.scamalytics || null;
+    const ipqs = providers.ipqs || null;
+    const trustip = providers.trustip || null;
+    const browserleaks = providers.browserleaks || null;
     const spamhaus = providers.spamhaus || null;
     const whoer = providers.whoer || null;
     const skk = providers.skk || null;
 
     // Weighted purity score (higher = cleaner/safer)
     const weights = [
-        { p: ippure, w: 0.28 },
-        { p: scamalytics, w: 0.26 },
-        { p: spamhaus, w: 0.18 },
-        { p: skk, w: 0.12 },
-        { p: whoer, w: 0.10 },
-        { p: ping0, w: 0.06 }
+        { p: ippure, w: 0.24 },
+        { p: scamalytics, w: 0.22 },
+        { p: ipqs, w: 0.14 },
+        { p: spamhaus, w: 0.14 },
+        { p: trustip, w: 0.08 },
+        { p: browserleaks, w: 0.06 },
+        { p: skk, w: 0.05 },
+        { p: whoer, w: 0.04 },
+        { p: ping0, w: 0.03 }
     ];
 
     let weightedSum = 0;
     let totalWeight = 0;
     let sourcesAvailable = 0;
-    const allList = [ippure, ping0, scamalytics, spamhaus, whoer, skk].filter(Boolean);
+    const allList = [ippure, ping0, scamalytics, ipqs, trustip, browserleaks, spamhaus, whoer, skk].filter(Boolean);
     for (const p of allList) {
         if (p.status === 'ok' || p.status === 'partial') sourcesAvailable++;
     }
@@ -1282,11 +1506,13 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
     const hasPrimaryFraudScore = Boolean(
         hasValidOkScore(ippure) ||
         hasValidOkScore(scamalytics) ||
-        hasValidOkScore(ping0)
+        hasValidOkScore(ping0) ||
+        hasValidOkScore(ipqs)
     );
     const hasElevatedFraudRisk = Boolean(
         (typeof scamalytics?.riskScore === 'number' && scamalytics.riskScore >= 40) ||
         (typeof ippure?.riskScore === 'number' && ippure.riskScore >= 45) ||
+        (typeof ipqs?.riskScore === 'number' && ipqs.riskScore >= 65) ||
         (ping0Risk !== null && ping0Risk >= 65)
     );
     // Scamalytics frequently labels residential ISP fiber ranges (e.g. JP/KR/EU ISPs) as Server=Yes while giving Fraud Score 0.
@@ -1511,7 +1737,7 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
         reasonsZh: recommendation === 'reject' ? rejectReasonsZh : recommendation === 'caution' ? cautionReasonsZh : goodReasonsZh,
         reasonsEn: recommendation === 'reject' ? rejectReasonsEn : recommendation === 'caution' ? cautionReasonsEn : goodReasonsEn,
         sourcesAvailable,
-        sourcesTotal: 6,
+        sourcesTotal: 9,
         checkedAt: new Date().toISOString(),
         flags: {
             isResidential,
@@ -1527,6 +1753,9 @@ export function evaluateIpAdoption({ ip = null, providers = {} } = {}) {
             ippure,
             ping0,
             scamalytics,
+            ipqs,
+            trustip,
+            browserleaks,
             spamhaus,
             whoer,
             skk
@@ -1592,10 +1821,13 @@ export async function checkIpReputation({
         ippurePromise = probeIpPure({ proxy, fetchFn, timeoutSec });
     }
 
-    const [rawIppure, ping0, scamalytics, spamhaus, whoer, skk] = await Promise.all([
+    const [rawIppure, ping0, scamalytics, ipqs, trustip, browserleaks, spamhaus, whoer, skk] = await Promise.all([
         ippurePromise,
         probePing0({ ip: resolvedIp, proxy, fetchFn, timeoutSec }),
         probeScamalytics({ ip: resolvedIp, proxy, fetchFn, timeoutSec }),
+        probeIpqs({ ip: resolvedIp, proxy, fetchFn, timeoutSec: Math.min(6, timeoutSec) }),
+        probeTrustIp({ ip: resolvedIp, proxy, fetchFn, timeoutSec: Math.min(6, timeoutSec) }),
+        probeBrowserLeaks({ ip: resolvedIp, proxy, fetchFn, timeoutSec: Math.min(6, timeoutSec) }),
         querySpamhausZen(resolvedIp, { resolve4Fn, fetchFn, timeoutMs: Math.min(5500, timeoutSec * 1000) }),
         probeWhoer({
             ip: resolvedIp,
@@ -1637,7 +1869,7 @@ export async function checkIpReputation({
     const finalIp = resolvedIp || ippure?.details?.ip || ping0?.details?.ip || skk?.details?.skkIp || null;
     const report = evaluateIpAdoption({
         ip: finalIp,
-        providers: { ippure, ping0, scamalytics, spamhaus, whoer, skk }
+        providers: { ippure, ping0, scamalytics, ipqs, trustip, browserleaks, spamhaus, whoer, skk }
     });
 
     if (finalIp) {
