@@ -652,6 +652,43 @@ function parseBoolFlag(raw, defaultValue = false) {
     return defaultValue;
 }
 
+function parseSemverParts(version) {
+    const m = String(version || '').trim().replace(/^v/i, '').match(/^(\d+)\.(\d+)\.(\d+)/);
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+}
+
+function compareSemverVersions(a, b) {
+    const pa = parseSemverParts(a);
+    const pb = parseSemverParts(b);
+    if (!pa || !pb) return 1; // Unknown version is never treated as legacy-compatible.
+    for (let i = 0; i < 3; i++) {
+        if (pa[i] !== pb[i]) return pa[i] < pb[i] ? -1 : 1;
+    }
+    return 0;
+}
+
+// One-time upgrade bridge for apps <= 1.1.60, whose updater has no session
+// credentials. Off by default; enabled on a server only during fleet rollout,
+// and only for releases at or below CAMOUFOX_LEGACY_UPDATER_MAX_VERSION.
+function isLegacyUpdaterBootstrapEnabled() {
+    if (!parseBoolFlag(process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP, false)) return false;
+    const untilRaw = String(process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL || '').trim();
+    if (untilRaw) {
+        const untilMs = /^\d+$/.test(untilRaw) ? Number(untilRaw) : Date.parse(untilRaw);
+        // Malformed expiry fails closed: never keep the compatibility bridge open by mistake.
+        if (!Number.isFinite(untilMs)) return false;
+        if (Date.now() >= untilMs) return false;
+    }
+    return true;
+}
+
+function isLegacyUpdaterVersionAllowed(version) {
+    if (!isLegacyUpdaterBootstrapEnabled()) return false;
+    if (!parseSemverParts(version)) return false;
+    const maxVersion = String(process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION || '1.1.62').trim();
+    return compareSemverVersions(version, maxVersion) <= 0;
+}
+
 function parseCookies(req) {
     const out = {};
     const header = String(req.headers.cookie || '');
@@ -1980,11 +2017,14 @@ export function createCloudGateway({
         // ---- Authenticated endpoints ----
         const token = extractSessionToken(req);
         const session = cloudDb.verifySessionToken(token);
-        if (!session) {
+        const isReleaseReadRequest = (pathname === '/api/releases/latest' && req.method === 'GET')
+            || (/^\/api\/releases\/download\/[^/]+$/.test(pathname) && (req.method === 'GET' || req.method === 'HEAD'));
+        const legacyUpdaterBootstrap = !session && isReleaseReadRequest && isLegacyUpdaterBootstrapEnabled();
+        if (!session && !legacyUpdaterBootstrap) {
             sendJson(res, 401, { error: '未登录或会话已失效，请重新登录' });
             return;
         }
-        if (session.renewed && token) {
+        if (session && session.renewed && token) {
             const refreshedCookie = [
                 `cfx_cloud_token=${encodeURIComponent(token)}`,
                 'Path=/',
@@ -1995,20 +2035,32 @@ export function createCloudGateway({
             ].join('; ');
             res.setHeader('Set-Cookie', refreshedCookie);
         }
-        const user = session.user;
-        const isAdminUser = cloudDb.isAdmin(user);
-        const canManageProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy']);
-        const canReadProxies = isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy', 'create_profile']);
+        const user = session ? session.user : null;
+        const isAdminUser = session ? cloudDb.isAdmin(user) : false;
+        const canManageProxies = session ? (isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy'])) : false;
+        const canReadProxies = session ? (isAdminUser || cloudDb.hasAnyPerm(user, ['edit_proxy', 'create_profile'])) : false;
 
         // ---- Desktop Client Release Check & Download (strictly authenticated + role-scoped) ----
         if (pathname === '/api/releases/latest' && req.method === 'GET') {
             const rawEdition = String(reqUrl.searchParams.get('edition') || '').trim().toLowerCase();
             const isAdminReq = rawEdition === 'admin' || rawEdition === 'studio';
+            const fullManifest = updater.getLatestClientRelease();
+            if (legacyUpdaterBootstrap) {
+                const legacyRelease = rawEdition ? updater.getLatestClientRelease({ edition: rawEdition }) : fullManifest;
+                if (!isLegacyUpdaterVersionAllowed(legacyRelease?.version)) {
+                    sendJson(res, 401, { error: '更新包需要登录后再获取，请先登录云端账号。', code: 'update_auth_required' });
+                    return;
+                }
+                const legacyEditions = rawEdition
+                    ? { [rawEdition]: legacyRelease }
+                    : (fullManifest?.editions || {});
+                sendJson(res, 200, { ok: true, release: legacyRelease, editions: legacyEditions });
+                return;
+            }
             if (isAdminReq && !isAdminUser) {
                 sendJson(res, 403, { error: '仅管理员可检查管理端更新包', code: 'admin_role_required' });
                 return;
             }
-            const fullManifest = updater.getLatestClientRelease();
             if (!isAdminUser) {
                 const clientRelease = updater.getLatestClientRelease({ edition: 'client' });
                 const safeEditions = {};
@@ -2045,7 +2097,12 @@ export function createCloudGateway({
                 sendJson(res, 404, { error: '未找到指定的发布文件' });
                 return;
             }
-            if (asset.edition === 'admin' && !isAdminUser) {
+            if (legacyUpdaterBootstrap) {
+                if (!isLegacyUpdaterVersionAllowed(asset.version)) {
+                    sendJson(res, 401, { error: '更新包需要登录后再获取，请先登录云端账号。', code: 'update_auth_required' });
+                    return;
+                }
+            } else if (asset.edition === 'admin' && !isAdminUser) {
                 sendJson(res, 403, { error: '仅管理员可下载管理端更新包', code: 'admin_role_required' });
                 return;
             }

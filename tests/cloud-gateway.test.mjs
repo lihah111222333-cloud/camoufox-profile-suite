@@ -942,6 +942,141 @@ test('cloud gateway mounts admin hot-update endpoints and authenticated client r
     }
 });
 
+test('legacy updater bootstrap is off by default, version-capped, and does not open other authenticated endpoints', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-legacy-upd-'));
+    const appRoot = path.join(tmpDir, 'app');
+    const dataDir = path.join(tmpDir, 'data');
+    const dbPath = path.join(dataDir, 'cloud.sqlite');
+    const credsPath = path.join(dataDir, 'admin.json');
+    fs.mkdirSync(path.join(appRoot, 'cloud-server', 'public'), { recursive: true });
+    fs.mkdirSync(path.join(appRoot, 'desktop'), { recursive: true });
+    fs.writeFileSync(path.join(appRoot, 'desktop', 'package.json'), JSON.stringify({ name: 'desktop', version: '1.1.62' }));
+    fs.writeFileSync(path.join(appRoot, 'cloud-server', 'public', 'index.html'), '<h1>test</h1>\n');
+    const releasesDir = path.join(dataDir, 'releases');
+    fs.mkdirSync(releasesDir, { recursive: true });
+    const adminFile = 'Camoufox-Studio-patch-1.1.62.tar.gz';
+    const adminBuf = Buffer.from('ADMIN-PATCH-1.1.62-BYTES');
+    fs.writeFileSync(path.join(releasesDir, adminFile), adminBuf);
+    const adminSha = crypto.createHash('sha256').update(adminBuf).digest('hex');
+    const publishedAt = '2026-12-14T00:00:00.000Z';
+    const manifest = {
+        version: '1.1.62',
+        notes: 'bootstrap',
+        publishedAt,
+        publishedBy: 'test',
+        editions: {
+            admin: {
+                edition: 'admin',
+                version: '1.1.62',
+                notes: 'bootstrap',
+                publishedAt,
+                publishedBy: 'test',
+                platforms: {
+                    'macos-arm64': {
+                        filename: adminFile,
+                        edition: 'admin',
+                        platform: 'macos-arm64',
+                        kind: 'app-patch',
+                        size: adminBuf.length,
+                        sha256: adminSha,
+                        uploadedAt: publishedAt,
+                        uploadedBy: 'test',
+                        downloadPath: '/api/releases/download/' + adminFile
+                    }
+                }
+            },
+            client: {
+                edition: 'client',
+                version: '1.1.62',
+                notes: 'bootstrap',
+                publishedAt,
+                publishedBy: 'test',
+                platforms: {}
+            }
+        }
+    };
+    fs.writeFileSync(path.join(releasesDir, 'latest.json'), JSON.stringify(manifest));
+
+    const prevBootstrap = process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP;
+    const prevMax = process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION;
+    const prevUntil = process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL;
+    delete process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP;
+    delete process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION;
+    delete process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL;
+
+    const gateway = createCloudGateway({
+        appRoot,
+        dataDir,
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: {
+            getSession: () => null,
+            listSessions: () => [],
+            registerWsClient: () => true,
+            disconnectUserSockets: () => {},
+            startStreamSession: async () => { throw new Error('unused'); },
+            stopStreamSession: async () => ({ stopped: true }),
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        backendRpc: async () => []
+    });
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.server.address().port}`;
+    try {
+        // Default behavior stays strict: no session => 401 for releases.
+        let res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 401);
+
+        process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP = '1';
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 200);
+        const latestJson = await res.json();
+        assert.equal(latestJson.release.version, '1.1.62');
+
+        res = await fetch(`${base}/api/releases/download/${adminFile}`);
+        assert.equal(res.status, 200);
+        assert.deepEqual(Buffer.from(await res.arrayBuffer()), adminBuf);
+
+        res = await fetch(`${base}/api/admin/update/status`);
+        assert.equal(res.status, 401, 'legacy bootstrap must not open unrelated authenticated endpoints');
+
+        // A newer release than the cap stays strictly authenticated.
+        manifest.editions.admin.version = '1.1.63';
+        fs.writeFileSync(path.join(releasesDir, 'latest.json'), JSON.stringify(manifest));
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 401);
+        res = await fetch(`${base}/api/releases/download/${adminFile}`);
+        assert.equal(res.status, 401);
+
+        process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION = '1.1.63';
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 200);
+
+        // Expired or malformed expiry must close the bridge even while the flag is on.
+        process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL = new Date(Date.now() - 1000).toISOString();
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 401);
+        process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL = 'not-a-date';
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 401);
+        process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL = new Date(Date.now() + 60_000).toISOString();
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 200);
+    } finally {
+        await gateway.close();
+        if (prevBootstrap === undefined) delete process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP;
+        else process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP = prevBootstrap;
+        if (prevMax === undefined) delete process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION;
+        else process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION = prevMax;
+        if (prevUntil === undefined) delete process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL;
+        else process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL = prevUntil;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 test('sub-account with edit_proxy can manage proxies unredacted (GET/POST/batch/check/DELETE + 409 guard), while view-only sub-account gets 403', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-subproxy-'));
     const dbPath = path.join(tmpDir, 'cloud.sqlite');

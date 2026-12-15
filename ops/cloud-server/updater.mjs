@@ -1416,14 +1416,18 @@ export function createCloudUpdater(options = {}) {
 
     function findAssetMetadataInManifest(filename, size) {
         const manifest = getLatestClientRelease();
-        if (!manifest || typeof manifest !== 'object') return { sha256: '', edition: '' };
+        if (!manifest || typeof manifest !== 'object') return { sha256: '', edition: '', version: '' };
         const candidates = [];
         if (manifest.editions && typeof manifest.editions === 'object') {
             for (const [edKey, ed] of Object.entries(manifest.editions)) {
                 if (ed && ed.platforms && typeof ed.platforms === 'object') {
                     for (const item of Object.values(ed.platforms)) {
                         if (item && typeof item === 'object') {
-                            candidates.push({ item, fallbackEdition: normalizeEdition(ed.edition || edKey) });
+                            candidates.push({
+                                item,
+                                fallbackEdition: normalizeEdition(ed.edition || edKey),
+                                version: ed.version || item.version || ''
+                            });
                         }
                     }
                 }
@@ -1433,11 +1437,11 @@ export function createCloudUpdater(options = {}) {
             const topEdition = normalizeEdition(manifest.edition || '');
             for (const item of Object.values(manifest.platforms)) {
                 if (item && typeof item === 'object') {
-                    candidates.push({ item, fallbackEdition: topEdition });
+                    candidates.push({ item, fallbackEdition: topEdition, version: item.version || manifest.version || '' });
                 }
             }
         }
-        for (const { item, fallbackEdition } of candidates) {
+        for (const { item, fallbackEdition, version } of candidates) {
             if (
                 item.filename === filename
                 && (!Number.isFinite(Number(item.size)) || Number(item.size) === size)
@@ -1446,7 +1450,7 @@ export function createCloudUpdater(options = {}) {
                     ? item.sha256.trim().toLowerCase()
                     : '';
                 const edition = normalizeEdition(item.edition || fallbackEdition, filename);
-                return { sha256, edition };
+                return { sha256, edition, version: String(version || '').trim() };
             }
         }
         const hist = manifest.assets && typeof manifest.assets === 'object' ? manifest.assets[filename] : null;
@@ -1455,9 +1459,9 @@ export function createCloudUpdater(options = {}) {
                 ? hist.sha256.trim().toLowerCase()
                 : '';
             const edition = normalizeEdition(hist.edition || '', filename);
-            return { sha256, edition };
+            return { sha256, edition, version: String(hist.version || manifest.version || '').trim() };
         }
-        return { sha256: '', edition: normalizeEdition('', filename) };
+        return { sha256: '', edition: normalizeEdition('', filename), version: '' };
     }
 
     function resolveReleaseAsset(filename) {
@@ -1479,6 +1483,7 @@ export function createCloudUpdater(options = {}) {
             return {
                 filename: raw,
                 edition: meta.edition || null,
+                version: meta.version || '',
                 filePath: resolved,
                 size: st.size,
                 mtime: st.mtime,

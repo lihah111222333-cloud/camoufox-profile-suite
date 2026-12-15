@@ -31,6 +31,7 @@ export const MAX_PACKET_BYTES = 256;
 export const MAX_NONCE_CACHE = 10_000;
 export const MAX_TRACKED_IPS = 5_000;
 export const DEFAULT_MAX_PACKETS_PER_WINDOW = 60;
+export const DEFAULT_ROTATION_GRACE_MS = 72 * 60 * 60 * 1000;
 const REJECT_LOG_COOLDOWN_MS = 5_000;
 
 const NFT_TABLE_RE = /^(inet|ip|ip6)\s+([a-zA-Z_][a-zA-Z0-9_-]{0,63})$/;
@@ -257,6 +258,29 @@ export function parseAndVerifyKnockPacket(rawBufferOrString, { secret, expectedP
     };
 }
 
+/**
+ * A previous knock generation kept alive during the rotation grace window.
+ * Old clients keep knocking on the previous ports with the previous secret
+ * until `expiresAt`, so rotating never locks out installed apps immediately.
+ */
+export function normalizePreviousKnockGeneration(previous, { currentPorts } = {}) {
+    if (!previous || typeof previous !== 'object') return null;
+    try {
+        const ports = validatePorts(previous.ports, { allowEphemeralZero: false });
+        const secret = String(previous.secret || '');
+        const expiresAt = Number(previous.expiresAt);
+        if (!secret || secret.length < 32) return null;
+        if (!Number.isFinite(expiresAt) || expiresAt <= 0) return null;
+        if (Array.isArray(currentPorts)) {
+            const currentSet = new Set(currentPorts.map((p) => Number(p)));
+            if (ports.some((p) => currentSet.has(p))) return null;
+        }
+        return { ports, secret, expiresAt };
+    } catch {
+        return null;
+    }
+}
+
 export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH, overrides = {}) {
     const resolvedPath = path.resolve(configPath);
     let existing = null;
@@ -298,7 +322,8 @@ export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CON
         nftSet4: String(overrides.nftSet4 ?? existing.nftSet4 ?? DEFAULT_NFT_SET4),
         nftSet6: String(overrides.nftSet6 ?? existing.nftSet6 ?? DEFAULT_NFT_SET6),
         nftBlockSet4: String(overrides.nftBlockSet4 ?? existing.nftBlockSet4 ?? DEFAULT_NFT_BLOCK_SET4),
-        nftBlockSet6: String(overrides.nftBlockSet6 ?? existing.nftBlockSet6 ?? DEFAULT_NFT_BLOCK_SET6)
+        nftBlockSet6: String(overrides.nftBlockSet6 ?? existing.nftBlockSet6 ?? DEFAULT_NFT_BLOCK_SET6),
+        previous: normalizePreviousKnockGeneration(existing.previous, { currentPorts: overrides.ports ?? existing.ports })
     };
 
     if (!merged.secret || merged.secret.length < 32) {
@@ -320,7 +345,12 @@ export function loadOrCreateKnockConfig(configPath = process.env.CLOUD_KNOCK_CON
     return { config: merged, configPath: resolvedPath, created };
 }
 
-export function rotateKnockConfig(configPath = process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH, { minPort = 30000, maxPort = 60000 } = {}) {
+export function rotateKnockConfig(configPath = process.env.CLOUD_KNOCK_CONFIG || DEFAULT_CONFIG_PATH, {
+    minPort = 30000,
+    maxPort = 60000,
+    graceMs = DEFAULT_ROTATION_GRACE_MS,
+    nowMs = Date.now()
+} = {}) {
     let nextPorts = generateRandomPorts(3, minPort, maxPort);
     const { config: current, configPath: resolvedPath } = loadOrCreateKnockConfig(configPath);
     const oldPortSet = new Set(current.ports || []);
@@ -329,10 +359,15 @@ export function rotateKnockConfig(configPath = process.env.CLOUD_KNOCK_CONFIG ||
         nextPorts = generateRandomPorts(3, minPort, maxPort);
         guard += 1;
     }
+    const grace = Math.trunc(Number(graceMs));
+    const previous = Number.isFinite(grace) && grace > 0
+        ? { ports: [...current.ports], secret: current.secret, expiresAt: nowMs + grace }
+        : null;
     const nextConfig = {
         ...current,
         ports: nextPorts,
-        secret: crypto.randomBytes(32).toString('hex')
+        secret: crypto.randomBytes(32).toString('hex'),
+        previous
     };
     const dir = path.dirname(resolvedPath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -343,6 +378,7 @@ export function rotateKnockConfig(configPath = process.env.CLOUD_KNOCK_CONFIG ||
     fs.chmodSync(resolvedPath, 0o600);
     return {
         previousPorts: current.ports,
+        previousExpiresAt: previous ? previous.expiresAt : null,
         config: nextConfig,
         configPath: resolvedPath
     };
@@ -499,6 +535,19 @@ export function createKnockServer(options = {}) {
     const externalIsIpBlocked = typeof options.isIpBlocked === 'function' ? options.isIpBlocked : null;
     const logger = options.logger ?? null;
 
+    // Active knock generations. The current generation is always accepted; the
+    // previous one stays accepted until its grace expiry so that a config
+    // rotation never locks out already-installed clients immediately.
+    const generations = [{ key: 'current', ports: [...baseConfig.ports], secret: baseConfig.secret, expiresAt: null }];
+    if (baseConfig.previous && nowFn() < baseConfig.previous.expiresAt) {
+        generations.push({
+            key: 'previous',
+            ports: [...baseConfig.previous.ports],
+            secret: baseConfig.previous.secret,
+            expiresAt: baseConfig.previous.expiresAt
+        });
+    }
+
     const blockedIps = new Set();
     if (Array.isArray(options.blockedIps)) {
         for (const raw of options.blockedIps) {
@@ -560,6 +609,7 @@ export function createKnockServer(options = {}) {
     const tcpServers = [];
     const activeTcpSockets = new Set();
     let boundPorts = [...baseConfig.ports];
+    let boundMeta = [];
     let sweepTimer = null;
     let running = false;
 
@@ -816,10 +866,22 @@ export function createKnockServer(options = {}) {
             return;
         }
 
-        const expectedPort = boundPorts[socketIndex];
-        const expectedStep = socketIndex + 1;
+        const meta = boundMeta[socketIndex];
+        const gen = meta ? generations[meta.genIndex] : null;
+        if (!meta || !gen) {
+            emitEvent('reject', { ip, reason: 'unknown_socket', socketIndex, transport });
+            return;
+        }
+        if (gen.expiresAt && now >= gen.expiresAt) {
+            ipStates.delete(ip);
+            emitEvent('reject', { ip, reason: 'generation_expired', socketIndex, transport, generation: gen.key });
+            logReject(ip, socketIndex, 'generation_expired', transport);
+            return;
+        }
+        const expectedPort = meta.port;
+        const expectedStep = meta.step + 1;
         const verified = parseAndVerifyKnockPacket(msg, {
-            secret: baseConfig.secret,
+            secret: gen.secret,
             expectedPort
         });
 
@@ -858,6 +920,11 @@ export function createKnockServer(options = {}) {
         }
 
         let current = ipStates.get(ip);
+        if (current && current.gen !== gen.key) {
+            // Steps must stay inside one generation (current vs grace-previous).
+            ipStates.delete(ip);
+            current = undefined;
+        }
         if (current && now - current.startedAt > baseConfig.windowMs) {
             ipStates.delete(ip);
             current = undefined;
@@ -869,8 +936,8 @@ export function createKnockServer(options = {}) {
         }
 
         if (expectedStep === 1) {
-            setIpState(ip, { step: 1, startedAt: now, lastAt: now }, now);
-            emitEvent('step', { ip, step: 1, transport });
+            setIpState(ip, { gen: gen.key, step: 1, startedAt: now, lastAt: now }, now);
+            emitEvent('step', { ip, step: 1, transport, generation: gen.key });
             return;
         }
 
@@ -881,8 +948,8 @@ export function createKnockServer(options = {}) {
                 logReject(ip, socketIndex, 'out_of_order', transport);
                 return;
             }
-            setIpState(ip, { step: 2, startedAt: current.startedAt, lastAt: now }, now);
-            emitEvent('step', { ip, step: 2, transport });
+            setIpState(ip, { gen: gen.key, step: 2, startedAt: current.startedAt, lastAt: now }, now);
+            emitEvent('step', { ip, step: 2, transport, generation: gen.key });
             return;
         }
 
@@ -895,7 +962,7 @@ export function createKnockServer(options = {}) {
             }
             // Completed 3-step sequence within strict windowMs!
             ipStates.delete(ip);
-            emitEvent('step', { ip, step: 3, transport });
+            emitEvent('step', { ip, step: 3, transport, generation: gen.key });
             Promise.resolve()
                 .then(() => allowIp(ip, baseConfig.allowTtlSec, { transport }))
                 .catch((err) => {
@@ -1056,9 +1123,15 @@ export function createKnockServer(options = {}) {
         };
 
         try {
+            const bindPlan = [];
+            for (let g = 0; g < generations.length; g++) {
+                for (let step = 0; step < 3; step++) {
+                    bindPlan.push({ genIndex: g, step, port: generations[g].ports[step] });
+                }
+            }
             const actualPorts = [];
-            for (let i = 0; i < 3; i++) {
-                const portToBind = baseConfig.ports[i];
+            for (let i = 0; i < bindPlan.length; i++) {
+                const portToBind = bindPlan[i].port;
                 if (enableTcp && enableUdp) {
                     const maxAttempts = portToBind === 0 ? 10 : 1;
                     let bound = null;
@@ -1097,12 +1170,13 @@ export function createKnockServer(options = {}) {
                 }
             }
 
-            // Ensure ephemeral ports are distinct
-            if (new Set(actualPorts).size !== 3) {
+            // Ensure every bound port is distinct (current binds first, grace-previous after)
+            if (new Set(actualPorts).size !== actualPorts.length) {
                 throw new Error(`Bound knock ports are not distinct: ${actualPorts.join(',')}`);
             }
 
-            boundPorts = actualPorts;
+            boundPorts = actualPorts.slice(0, 3);
+            boundMeta = bindPlan.map((plan, i) => ({ genIndex: plan.genIndex, step: plan.step, port: actualPorts[i] }));
             sockets.length = 0;
             for (let i = 0; i < createdUdp.length; i++) {
                 const sock = createdUdp[i];
@@ -1131,8 +1205,12 @@ export function createKnockServer(options = {}) {
 
             running = true;
             const protoLabel = enableTcp && enableUdp ? 'TCP+UDP' : (enableTcp ? 'TCP' : 'UDP');
+            const previousGen = generations.find((g) => g.key === 'previous');
+            const graceLabel = previousGen
+                ? ` + grace-previous [${previousGen.ports.join(', ')}] until ${new Date(previousGen.expiresAt).toISOString()}`
+                : '';
             logInfo(
-                `[knockd] Listening on ${bindHost} ${protoLabel} ports [${boundPorts.join(', ')}] ` +
+                `[knockd] Listening on ${bindHost} ${protoLabel} ports [${boundPorts.join(', ')}]${graceLabel} ` +
                 `(window=${baseConfig.windowMs}ms, skew=±${effectiveClockSkewMs}ms, ttl=${baseConfig.allowTtlSec}s, target=${baseConfig.targetPort})`
             );
             return server;
@@ -1192,6 +1270,9 @@ export function createKnockServer(options = {}) {
         get ports() {
             return [...boundPorts];
         },
+        get activePorts() {
+            return boundMeta.map((m) => m.port);
+        },
         get running() {
             return running;
         },
@@ -1202,6 +1283,7 @@ export function createKnockServer(options = {}) {
             return {
                 ...baseConfig,
                 ports: [...boundPorts],
+                activePorts: boundMeta.map((m) => m.port),
                 bindHost,
                 protocol
             };
@@ -1228,6 +1310,9 @@ function parseDaemonArgs(argv) {
         printToken: false,
         initOnly: false,
         rotate: false,
+        graceMs: process.env.KNOCK_ROTATE_GRACE_MS !== undefined
+            ? Number(process.env.KNOCK_ROTATE_GRACE_MS)
+            : DEFAULT_ROTATION_GRACE_MS,
         banIp: '',
         unbanIp: '',
         host: process.env.KNOCK_PUBLIC_HOST || '',
@@ -1253,6 +1338,10 @@ function parseDaemonArgs(argv) {
             opts.initOnly = true;
         } else if (arg === '--rotate') {
             opts.rotate = true;
+        } else if (arg === '--grace-ms' && argv[i + 1]) {
+            opts.graceMs = Number(argv[++i]);
+        } else if (arg.startsWith('--grace-ms=')) {
+            opts.graceMs = Number(arg.slice('--grace-ms='.length));
         } else if (arg === '--ban-ip' && argv[i + 1]) {
             opts.banIp = argv[++i];
         } else if (arg.startsWith('--ban-ip=')) {
@@ -1278,10 +1367,16 @@ async function runMain() {
     const opts = parseDaemonArgs(process.argv.slice(2));
 
     if (opts.rotate) {
-        const rotated = rotateKnockConfig(opts.configPath);
+        const rotated = rotateKnockConfig(opts.configPath, { graceMs: opts.graceMs });
         console.log(
             `[knockd] Rotated knock config at ${rotated.configPath} ` +
-            `(previousPorts=[${rotated.previousPorts.join(', ')}] -> newPorts=[${rotated.config.ports.join(', ')}])`
+            `(previousPorts=[${rotated.previousPorts.join(', ')}] -> newPorts=[${rotated.config.ports.join(', ')}], ` +
+            `graceUntil=${rotated.previousExpiresAt ? new Date(rotated.previousExpiresAt).toISOString() : 'disabled'})`
+        );
+        console.log(
+            '[knockd] Restart camoufox-knockd now so the new ports/secret and grace-previous generation take effect; ' +
+            'installed apps keep working with the old token until graceUntil, then must switch to the new token. ' +
+            'Also add the new ports to camoufox-guard.nft dport lists so they stay rate-limited after grace.'
         );
         if (opts.host) {
             const url = opts.url || `https://${opts.host}:${rotated.config.targetPort}`;
@@ -1292,6 +1387,11 @@ async function runMain() {
                 url
             });
             console.log(token);
+        } else {
+            console.error(
+                '[knockd] --host not provided: the new Knock Token was NOT printed. ' +
+                'Run again with --print-token --host <public-ip-or-domain> (or --url) to get the token clients must paste.'
+            );
         }
         return;
     }

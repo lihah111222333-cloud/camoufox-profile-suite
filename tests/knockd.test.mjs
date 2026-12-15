@@ -625,6 +625,77 @@ test('loadOrCreateKnockConfig auto-generates 0600 config with 3 distinct high po
     }
 });
 
+test('rotateKnockConfig keeps the previous generation valid during the grace window, then rejects it', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'knockd-rotate-grace-'));
+    const cfgPath = path.join(tmpDir, 'knock-config.json');
+    const original = loadOrCreateKnockConfig(cfgPath).config;
+    const graceMs = 1500;
+    const rotated = rotateKnockConfig(cfgPath, { graceMs });
+    try {
+        assert.deepEqual(rotated.config.previous.ports, original.ports);
+        assert.equal(rotated.config.previous.secret, original.secret);
+        assert.ok(rotated.config.previous.expiresAt > Date.now(), 'previous generation must carry a future expiry');
+        assert.ok(rotated.config.ports.every((p) => !original.ports.includes(p)));
+
+        const reloaded = loadOrCreateKnockConfig(cfgPath).config;
+        assert.deepEqual(reloaded.previous.ports, original.ports, 'previous generation must survive daemon restart during grace');
+        assert.equal(reloaded.previous.secret, original.secret);
+
+        const allowed = [];
+        const rejected = [];
+        const server = createKnockServer({
+            configPath: cfgPath,
+            bindHost: '127.0.0.1',
+            protocol: 'udp',
+            onAllowIp: async (ip) => { allowed.push(ip); },
+            onEvent: (ev) => {
+                if (ev.type === 'reject') rejected.push(ev);
+            }
+        });
+        await server.start();
+        try {
+            assert.equal(server.ports.length, 3);
+            assert.equal(server.activePorts.length, 6, 'daemon must listen on current + grace-previous ports');
+
+            await sendKnockSequence({
+                host: '127.0.0.1',
+                ports: original.ports,
+                secret: original.secret,
+                delayMs: 10,
+                protocol: 'udp'
+            });
+            await waitFor(() => allowed.length === 1, 1500);
+            assert.equal(allowed.length, 1, 'old installed-app token must keep working during grace');
+
+            await sendKnockSequence({
+                host: '127.0.0.1',
+                ports: rotated.config.ports,
+                secret: rotated.config.secret,
+                delayMs: 10,
+                protocol: 'udp'
+            });
+            await waitFor(() => allowed.length === 2, 1500);
+            assert.equal(allowed.length, 2, 'new token must work immediately after rotation');
+
+            await sleep(graceMs + 300);
+            await sendKnockSequence({
+                host: '127.0.0.1',
+                ports: original.ports,
+                secret: original.secret,
+                delayMs: 10,
+                protocol: 'udp'
+            });
+            await sleep(120);
+            assert.equal(allowed.length, 2, 'expired previous generation must no longer be accepted');
+            assert.ok(rejected.some((r) => r.reason === 'generation_expired'), 'expired grace packets must be logged as generation_expired');
+        } finally {
+            await server.stop();
+        }
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 test('knockd rejects valid knocks from blacklisted IPs and applyNftIpBlock updates nftables allow/block sets', async () => {
     const secret = crypto.randomBytes(32).toString('hex');
     const allowed = [];
