@@ -32,6 +32,7 @@ const OUT = process.env.QR_OUT || '/tmp/qr-out';
 const HOLD_MIN = Number(process.env.HOLD_MIN || 12);
 const ENTRY = String(process.env.EXIT_ENTRY || '');
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+let tracker = null; // 可选建号追踪；SIGNUP_TRACKING=1 才初始化
 
 if (!ENTRY) { console.error('缺 EXIT_ENTRY'); process.exit(2); }
 fs.mkdirSync(OUT, { recursive: true });
@@ -84,6 +85,43 @@ const presetPass = S.randomPassword();
 const email = presetUser + '@gmail.com';
 log('账号预生成 ' + email);
 
+// 可选追踪：默认关闭；关闭时不探测、不发请求，原脚本行为不变。
+if (process.env.SIGNUP_TRACKING === '1') {
+  try {
+    const ST = await import(ROOT + '/farm/core/signup-tracker.mjs');
+    const msn = /scanner\+([A-Z0-9]+):/.exec(ENTRY);
+    const trackingExitSn = msn ? msn[1] : '';
+    let trackingExitIp = '';
+    try { trackingExitIp = await ST.probeSocksExitIp(ENTRY); } catch { /* best effort */ }
+    let scanSn = String(process.env.YTV_SCAN_SN || '').trim();
+    if (!scanSn) {
+      try {
+        const ctrl = process.env.YTV_CTRL || 'http://127.0.0.1:19081';
+        const pr = await fetch(ctrl + '/ping', { signal: AbortSignal.timeout(5000) });
+        const pj = await pr.json();
+        scanSn = String((pj && pj.sn) || '').trim();
+      } catch { /* ignore */ }
+    }
+    tracker = ST.createSignupTracker({
+      edgeBase: process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18082',
+      log,
+    });
+    if (tracker && tracker.enabled) {
+      tracker.start({
+        email,
+        profileId: AP.profileIdForAccount(email),
+        exitSn: trackingExitSn,
+        exitIp: trackingExitIp,
+        scanSn,
+        batchId: process.env.SIGNUP_BATCH_ID || '',
+      });
+    }
+  } catch (e) {
+    log('建号追踪初始化失败（继续）：' + String((e && e.message) || e).slice(0, 120));
+    tracker = null;
+  }
+}
+
 const { session } = await AP.openAccountBrowser({
   email,
   proxy: ENTRY.replace('socks5h://', 'socks5://'),
@@ -98,6 +136,13 @@ async function graceful(reason, code = 0) {
   if (closing) return;
   closing = true;
   log('收尾（' + reason + '）：保存登录态并关闭浏览器');
+  if (tracker) {
+    try {
+      const status = reason === 'done' ? 'succeeded' : ((code === 130 || code === 143) ? 'aborted' : 'failed');
+      tracker.finish(status, status === 'succeeded' ? {} : { errorCode: reason, errorMessage: reason });
+      await tracker.flush(1500);
+    } catch { /* 追踪失败不影响收尾 */ }
+  }
   try { await AP.saveLoginState(session, { page: pa }); } catch { /* ignore */ }
   try { await session.stop(); } catch { /* ignore */ }
   log('登录态已保存');
@@ -179,6 +224,7 @@ const bigPath = path.join(OUT, 'qr-' + stamp + '.png');
 const shot = await pa.screenshot({ type: 'png', path: shotPath });
 const dim = cropQr(shot, bigPath, 6);
 log('QR_READY ' + bigPath + ' ' + JSON.stringify(dim || {}));
+if (tracker) tracker.stage('qr_ready');
 fs.writeFileSync(path.join(OUT, 'status.json'), JSON.stringify({
   email, qrHost: host, qrPath: bigPath, shotPath, dim, at: new Date().toISOString(),
 }, null, 2));
@@ -192,6 +238,9 @@ try {
     edgeBase: process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18082',
     timeoutMs: Math.max(60000, HOLD_MIN * 60 * 1000 - 30000),
     log: (m) => log('  ' + m),
+    onSms: (m) => {
+      if (tracker) tracker.sms({ direction: 'sent', deviceId: m.deviceId, taskId: m.taskId, phoneNumber: m.phoneNumber, taskStatus: m.taskStatus, matchMethod: 'task_id' });
+    },
   });
   log('注册 QR 静默验证: ' + JSON.stringify(autoQr));
 } catch (e) {
@@ -251,6 +300,9 @@ try {
     ctrlBase: process.env.YTV_CTRL || 'http://127.0.0.1:19081',
     edgeBase: process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18082',
     log: (m) => log('  ' + m),
+    onSms: (m) => {
+      if (tracker) tracker.sms({ direction: 'sent', deviceId: m.deviceId, taskId: m.taskId, phoneNumber: m.phoneNumber, taskStatus: m.taskStatus, matchMethod: 'task_id' });
+    },
   });
 } catch (e) {
   log('Gmail upleveling 异常: ' + String((e && e.message) || e).slice(0, 160));

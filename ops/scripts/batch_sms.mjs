@@ -42,6 +42,29 @@ function recordPhone(row) {
 const N = Number(process.env.BATCH_N || 1);
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
+// 可选建号追踪（默认关闭）：只由运行器上报 phone-api 建号追踪接口，不改本脚本主流程。
+let activeTracker = null;
+async function startActiveSignupTracker(meta) {
+  if (process.env.SIGNUP_TRACKING !== '1') return;
+  try {
+    const ST = await import(ROOT + '/farm/core/signup-tracker.mjs');
+    activeTracker = ST.createSignupTracker({ edgeBase: EDGE, log });
+    if (activeTracker && activeTracker.enabled) activeTracker.start(meta);
+  } catch (e) {
+    log('建号追踪初始化失败（继续）: ' + String((e && e.message) || e).slice(0, 120));
+    activeTracker = null;
+  }
+}
+async function finishActiveSignupTracker(ok, reason = '') {
+  const tr = activeTracker;
+  activeTracker = null;
+  if (!tr) return;
+  try {
+    tr.finish(ok ? 'succeeded' : 'failed', ok ? {} : { errorCode: reason || 'failed', errorMessage: reason || 'failed' });
+    await tr.flush(1500);
+  } catch { /* 追踪失败不影响收尾 */ }
+}
+
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 const S = await import(ROOT + '/farm/src/gmail/qr-signup.mjs');
 const V = await import(ROOT + '/farm/core/gmail-phone-verify.mjs');
@@ -119,6 +142,20 @@ async function provisionExits(want = 3) {
       try { const j = JSON.parse(line); if (j.exitIp) usedIps.add(String(j.exitIp).trim()); } catch { /* 坏行跳过 */ }
     }
   } catch { /* 账本不存在 */ }
+  // 追踪开启时，把 iOS 后台的已用出口 IP 也并入去重集合；多运行器/历史批次不会重复用同一 IP。
+  // 只在 SIGNUP_TRACKING=1 时联网，追踪关闭时完全保持原有选路。
+  if (process.env.SIGNUP_TRACKING === '1') {
+    try {
+      const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
+      const usage = await curlJson(EDGE + '/api/v1/frontend/signup-runs/usage?hours=' + hours, 20);
+      let added = 0;
+      for (const row of (usage && Array.isArray(usage.exit_ip) ? usage.exit_ip : [])) {
+        const ip = String((row && row.key) || '').trim();
+        if (ip && !usedIps.has(ip)) { usedIps.add(ip); added += 1; }
+      }
+      if (added) log('服务端建号用量补充已用出口 IP ' + added + ' 个（窗口 ' + hours + 'h）');
+    } catch { /* 追踪接口不可用不阻塞选路 */ }
+  }
   const all = (list?.items || []).filter((x) => x.status === 'running' && x.scanner_entry && x.device_online === true
     && (!forceSn || x.sn === forceSn));
   if (forceSn) log('跟随云手机隧道 ' + forceSn + '（同出口要求）');
@@ -291,6 +328,12 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     const usage = { kind: 'send', purpose: label, account, target: target.number, device: sn };
     if (!r.ok) recordPhone({ ...usage, http: r.status, result: 'create-failed', error: JSON.stringify(r.data || {}).slice(0, 120) });
     if (r.ok) {
+      try {
+        if (activeTracker && activeTracker.enabled) {
+          const tid = r.data && (r.data.task_id || r.data.id);
+          if (tid) activeTracker.sms({ direction: 'sent', deviceId: dev.device_id || undefined, taskId: String(tid), phoneNumber: target.number, taskStatus: 'pending', matchMethod: 'task_id' });
+        }
+      } catch { /* 追踪失败不影响发信 */ }
       // ★ 成功判据取「先到者」：任务 delivered，或桌面页面已离开关卡。
       //   窗口 180 秒：实测同一号码会出现 delivered / sent / smc_unreachable 三种回执，
       //   75 秒太短会把已发出的那次误判成失败，白白换设备。
@@ -428,7 +471,7 @@ async function passUplevelByReceive(page, log, account = null) {
       const usage = { kind: 'receive', stage: 'submit', purpose: 'upleveling', account, phone: lease.phone, device_id: lease.device_id };
       if (!sent) { recordPhone({ ...usage, result: 'rejected-by-google', pageText: sentPageText }); await releaseNumber(lease, 'cancelled', log); lease = null; await sleep(3000); continue; }
       // 轮询来件：只认本次发送之后入库、含 google 的 6 位码；入口不通的「看不见」时间不计入 2 分钟
-      let code = '', blind = 0, lastTick = Date.now();
+      let code = '', blind = 0, lastTick = Date.now(), recvMsg = null;
       while ((Date.now() - sentAt) / 1000 < WAIT_S + blind / 1000 && blind < 90000) {
         await sleep(7000);
         const j = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=10', null, 15000);
@@ -440,7 +483,7 @@ async function passUplevelByReceive(page, log, account = null) {
           const txt = String(m.message_text || '');
           if (!(ing >= sentAt - 120000)) continue;
           log('[upleveling] 新来件 ' + m.created_at + ' 来自 ' + m.contact_number + ': ' + txt.slice(0, 70));
-          if (/google/i.test(txt + ' ' + String(m.contact_number || ''))) { const mm = /(\d{6})/.exec(txt); if (mm) code = mm[1]; }
+          if (/google/i.test(txt + ' ' + String(m.contact_number || ''))) { const mm = /(\d{6})/.exec(txt); if (mm) { code = mm[1]; recvMsg = m; } }
         }
         if (code) break;
       }
@@ -452,6 +495,11 @@ async function passUplevelByReceive(page, log, account = null) {
       }
       att.codeAfterS = Math.round((Date.now() - sentAt) / 1000);
       recordPhone({ ...usage, result: 'code', codeAfterS: att.codeAfterS });
+      try {
+        if (activeTracker && activeTracker.enabled && recvMsg) {
+          if (recvMsg.id) activeTracker.sms({ direction: 'received', deviceId: lease.device_id || undefined, messageId: recvMsg.id || undefined, phoneNumber: lease.phone, matchMethod: 'explicit_claim', eventTime: recvMsg.created_at || undefined });
+        }
+      } catch { /* 追踪失败不影响收码 */ }
       log('[upleveling] 收到验证码（发送后 ' + att.codeAfterS + ' 秒）');
       let typed = await typeInto(page, 'input[type="tel"]', code);
       for (const sel of ['input[name="Pin"]', 'input#idvPin', 'input[inputmode="numeric"]', 'input[type="text"]']) { if (typed) break; typed = await typeInto(page, sel, code); }
@@ -540,6 +588,15 @@ async function runOne(idx, exit) {
     // 事后再也查不到这个号当初用的是哪条隧道 —— 2026-12-11 就因此排查了两小时。
     fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: presetEmail, password: presetPass, stage: 'exit-bound', exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', profileId }) + String.fromCharCode(10), { mode: 0o600 });
     log('#' + idx + ' 出口已落账: ' + presetEmail + ' ← ' + exit.sn + ' / ' + exit.ip);
+    await startActiveSignupTracker({
+      email: presetEmail,
+      profileId,
+      exitSn: exit.sn,
+      exitIp: exit.ip,
+      scanSn: process.env.YTV_SCAN_SN || '',
+      flowType: 'browser_sms',
+      batchId: process.env.SIGNUP_BATCH_ID || '',
+    });
     // 新号直接用「按账号推导的稳定 id」建 profile：从建号这一刻起就是固定设备，之后每次打开都复用，不需要再导出 cookie
     A = (await AP.openAccountBrowser({ email: presetEmail, proxy: proxyOf(exit.entry), options: PROFILE_OPTS, log: (m) => log('#' + idx + ' ' + m) })).session;
     const pa = await A.getPage();
@@ -754,11 +811,14 @@ if (!exits.length) { log('没有可用出口，退出'); process.exit(2); }
 let done = 0;
 for (let i = 0; i < N; i += 1) {
   const exit = exits[i % exits.length];
+  let r = null;
+  let errMsg = '';
   try {
-    const r = await runOne(i + 1, exit);
+    r = await runOne(i + 1, exit);
     if (r && r.ok) done += 1;
     log('进度 ' + done + '/' + N);
-  } catch (e) { log('#' + (i + 1) + ' 失败: ' + String(e && e.message || e).slice(0, 140)); }
+  } catch (e) { errMsg = String(e && e.message || e).slice(0, 300); log('#' + (i + 1) + ' 失败: ' + String(e && e.message || e).slice(0, 140)); }
+  await finishActiveSignupTracker(Boolean(r && r.ok), (r && (r.reason || r.note)) || errMsg || 'failed');
 }
 log('=== 完成 ' + done + '/' + N + ' ===');
 if (proxyProc) { try { proxyProc.kill('SIGTERM'); } catch { /* ignore */ } }

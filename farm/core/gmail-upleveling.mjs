@@ -78,7 +78,7 @@ async function clickFirst(page, patterns) {
   return false;
 }
 
-async function sendSmsViaPool({ number, body, edgeBase, log }) {
+async function sendSmsViaPool({ number, body, edgeBase, log, onSms }) {
   if (!number || !body) return false;
   const devRes = await edgeRequest(edgeBase, '/api/v1/sms/sendable-devices?limit=300', { budgetMs: 60000 });
   const all = (devRes && (devRes.devices || devRes.items)) || [];
@@ -114,6 +114,16 @@ async function sendSmsViaPool({ number, body, edgeBase, log }) {
     const id = j && (j.task_id || j.id);
     if (id) {
       log('SMS 已下发 task=' + id + ' device=' + (dev.country_code || '?') + '/' + (dev.device_number || '?'));
+      try {
+        if (typeof onSms === 'function') onSms({
+          taskId: String(id),
+          deviceId: dev.device_id || undefined,
+          deviceNumber: dev.device_number || '',
+          deviceUid: dev.sys_device_uid || '',
+          phoneNumber: number,
+          taskStatus: 'pending',
+        });
+      } catch { /* 追踪失败不影响发信 */ }
       return true;
     }
   }
@@ -122,7 +132,7 @@ async function sendSmsViaPool({ number, body, edgeBase, log }) {
 
 /** 把任意 devicephoneverification QR 交给 YTVerify /sv2，并处理 SMS 分支。 */
 export async function verifyQrWithPlugin(opts = {}) {
-  const { qrUrl, log = () => {} } = opts;
+  const { qrUrl, log = () => {}, onSms } = opts;
   const ctrlBase = opts.ctrlBase || DEFAULT_CTRL;
   const edgeBase = opts.edgeBase || DEFAULT_EDGE;
   if (!qrUrl) return { ok: false, reason: 'no-qr' };
@@ -150,7 +160,7 @@ export async function verifyQrWithPlugin(opts = {}) {
     if (d.state === 'done') return { ok: true, state: 'done' };
     if (d.state === 'error') return { ok: false, reason: 'sv2-error', detail: d.detail || '' };
     if (d.state === 'sms_required' && !sentSms) {
-      sentSms = await sendSmsViaPool({ number: d.phone, body: d.sms_text, edgeBase, log });
+      sentSms = await sendSmsViaPool({ number: d.phone, body: d.sms_text, edgeBase, log, onSms });
       if (!sentSms) return { ok: false, reason: 'sms-send-failed', phone: d.phone || '' };
     }
   }
@@ -215,7 +225,7 @@ export async function verifyGmailUpleveling(opts = {}) {
   }
   log('QR 已解码，交给 YTVerify /sv2');
 
-  const pr = await verifyQrWithPlugin({ qrUrl, ctrlBase, edgeBase, log, timeoutMs: opts.pluginTimeoutMs });
+  const pr = await verifyQrWithPlugin({ qrUrl, ctrlBase, edgeBase, log, timeoutMs: opts.pluginTimeoutMs, onSms: opts.onSms });
   if (!pr.ok) return pr;
 
   log('sv2 done，等待 Gmail 进入收件箱');
