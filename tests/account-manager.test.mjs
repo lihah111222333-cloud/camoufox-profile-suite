@@ -157,6 +157,8 @@ test('store merges multi-row credentials without clobbering, strips ledger secre
     const tmp = makeTempDir('acct-mgr-store-');
     try {
         const { stateDir, profilesDir, sentinels } = createSyntheticFarm(tmp);
+        const appStateDir = path.join(tmp, 'app-state');
+        fs.mkdirSync(appStateDir, { recursive: true });
 
         const stripped = stripLedgerSecrets({
             email: 'beta@example.test',
@@ -174,6 +176,7 @@ test('store merges multi-row credentials without clobbering, strips ledger secre
 
         const store = createAccountManagerStore({
             getProfilesDir: () => profilesDir,
+            getStateDir: () => appStateDir,
             env: { CAMOUFOX_FARM_STATE_DIR: stateDir },
             disableDevFallback: true
         });
@@ -207,6 +210,8 @@ test('store merges multi-row credentials without clobbering, strips ledger secre
         assert.equal(alpha.inCooldown, true);
         assert.equal(alpha.requiresLaunchConfirm, true);
         assert.equal(alpha.canLaunch, true);
+        assert.equal(alpha.createdAt, '2026-12-10T01:00:00.000Z');
+        assert.equal(alpha.used, false);
 
         // Beta only had legacy ledger secrets: MUST NOT be treated as having credentials
         const beta = list.items.find((x) => x.email === 'beta@example.test');
@@ -217,6 +222,7 @@ test('store merges multi-row credentials without clobbering, strips ledger secre
         assert.equal(beta.recoveryPhone, '+84900000002');
         assert.equal(beta.canLaunch, false);
         assert.ok(beta.launchDisabledReason);
+        assert.equal(beta.createdAt, '2026-12-12T09:00:00.000Z');
 
         // Gamma has password only, no 2FA, no device -> launch disabled
         const gamma = list.items.find((x) => x.email === 'gamma@example.test');
@@ -239,6 +245,20 @@ test('store merges multi-row credentials without clobbering, strips ledger secre
             () => store.revealSecret({ email: 'beta@example.test', field: 'password', confirm: true }),
             (err) => err?.code === 'CRED_NOT_FOUND'
         );
+
+        // Marked-as-used is persisted outside the account ledger and survives list refresh.
+        const marked = await store.setUsed({ email: 'alpha@example.test', used: true });
+        assert.equal(marked.used, true);
+        assert.ok(marked.usedAt);
+        const marksFile = path.join(appStateDir, 'account-manager-marks.json');
+        assert.equal(fs.existsSync(marksFile), true);
+        assert.equal(fs.statSync(marksFile).mode & 0o777, 0o600);
+        const markedList = await store.listAccounts({ forceRefresh: true });
+        assert.equal(markedList.items.find((x) => x.email === 'alpha@example.test').used, true);
+        const unmarked = await store.setUsed({ email: 'alpha@example.test', used: false });
+        assert.equal(unmarked.used, false);
+        const unmarkedList = await store.listAccounts({ forceRefresh: true });
+        assert.equal(unmarkedList.items.find((x) => x.email === 'alpha@example.test').used, false);
     } finally {
         fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -904,6 +924,23 @@ test('HTTP /rpc enforces Cache-Control: no-store on reveal, redacts error teleme
             const rawList = JSON.stringify(listRes.json);
             assert.equal(rawList.includes(sentinels.alphaPass), false);
             assert.equal(rawList.includes(sentinels.alphaRt), false);
+            assert.equal(
+                listRes.json.result.items.find((x) => x.email === 'alpha@example.test').createdAt,
+                '2026-12-10T01:00:00.000Z'
+            );
+
+            const markRes = await adminSrv.callRpc('accounts_set_used', {
+                email: 'alpha@example.test',
+                used: true
+            });
+            assert.equal(markRes.status, 200);
+            assert.equal(markRes.json.result.used, true);
+            const afterMarkRes = await adminSrv.callRpc('accounts_list', { forceRefresh: true });
+            assert.equal(afterMarkRes.status, 200);
+            assert.equal(
+                afterMarkRes.json.result.items.find((x) => x.email === 'alpha@example.test').used,
+                true
+            );
 
             const revealRes = await adminSrv.callRpc('accounts_secret_reveal', {
                 email: 'alpha@example.test',
@@ -926,7 +963,7 @@ test('HTTP /rpc enforces Cache-Control: no-store on reveal, redacts error teleme
             await adminSrv.stop();
         }
 
-        // 2) Client Edition HTTP 403 checks on ALL 6 accounts_* RPCs
+        // 2) Client Edition HTTP 403 checks on ALL 7 accounts_* RPCs
         const clientSrv = await startIsolatedServerProcess({
             edition: 'client',
             farmStateDir,
@@ -938,6 +975,7 @@ test('HTTP /rpc enforces Cache-Control: no-store on reveal, redacts error teleme
                 'accounts_list',
                 'accounts_refresh',
                 'accounts_secret_reveal',
+                'accounts_set_used',
                 'accounts_action_run',
                 'accounts_action_status',
                 'accounts_action_stop'

@@ -70,21 +70,7 @@ const { OS_FONT_CATALOG } = await import('../fingerprint/src/camoufox/device-pre
 
 // Load real production QR matrix encoder from fingerprint/desktop/src/qrCode.ts using Node's stripTypeScriptTypes
 async function loadProductionQrEncoder() {
-    const qrTsPath = path.join(REPO_ROOT, 'fingerprint', 'desktop', 'src', 'qrCode.ts');
-    const tsSource = fs.readFileSync(qrTsPath, 'utf8');
-    if (typeof Module.stripTypeScriptTypes === 'function') {
-        const jsSource = Module.stripTypeScriptTypes(tsSource, { mode: 'transform', sourceUrl: qrTsPath });
-        const outMjs = path.join(tmpRoot, 'qrCode-transpiled.mjs');
-        fs.writeFileSync(outMjs, jsSource, 'utf8');
-        return import(pathToFileURL(outMjs).href);
-    }
-    const ts = require(path.join(REPO_ROOT, 'fingerprint', 'desktop', 'node_modules', 'typescript'));
-    const transpiled = ts.transpileModule(tsSource, {
-        compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 }
-    });
-    const outMjs = path.join(tmpRoot, 'qrCode-transpiled.mjs');
-    fs.writeFileSync(outMjs, transpiled.outputText, 'utf8');
-    return import(pathToFileURL(outMjs).href);
+    return import(pathToFileURL(path.join(REPO_ROOT, 'fingerprint', 'shared', 'proxy-qr.mjs')).href);
 }
 const { encodeQrMatrix } = await loadProductionQrEncoder();
 

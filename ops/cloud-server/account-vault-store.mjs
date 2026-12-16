@@ -277,6 +277,12 @@ function makeError(message, statusCode, code, extra = {}) {
     return Object.assign(new Error(redactText(message)), { statusCode, code, ...extra });
 }
 
+function assertNoNullByte(val, label = 'input') {
+    if (typeof val === 'string' && val.includes('\0')) {
+        throw makeError(`Invalid ${label}: null byte rejected`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+}
+
 function parseStorageStateInput(input) {
     if (input === null || input === undefined) return null;
     if (typeof input === 'string') {
@@ -479,6 +485,7 @@ export function createAccountVaultStore({
     }
 
     async function resolveAccountRow(client, accountIdOrEmail, { forUpdate = false } = {}) {
+        assertNoNullByte(accountIdOrEmail, 'accountIdOrEmail');
         const raw = String(accountIdOrEmail || '').trim();
         if (!raw) return null;
         const lockSql = forUpdate ? ' FOR UPDATE' : '';
@@ -538,13 +545,13 @@ export function createAccountVaultStore({
             );
             v1Ready = probe.rows[0]?.v1_ready === true;
             v2Ready = probe.rows[0]?.v2_ready === true;
-            if (v1Ready && v2Ready) {
-                await db.query('SELECT 1 FROM vault.accounts LIMIT 0');
-                await db.query('SELECT 1 FROM vault.resource_leases LIMIT 0');
-                return { ok: true, skippedExisting: true };
-            }
         } catch {
             // Fall through to full migration on fresh databases
+        }
+        if (v1Ready && v2Ready) {
+            await db.query('SELECT 1 FROM vault.accounts LIMIT 0');
+            await db.query('SELECT 1 FROM vault.resource_leases LIMIT 0');
+            return { ok: true, skippedExisting: true };
         }
         if (!v1Ready) {
             const sql001 = fs.readFileSync(new URL('./migrations/001-account-vault.sql', import.meta.url), 'utf8');
@@ -572,6 +579,8 @@ export function createAccountVaultStore({
     } = {}) {
         const cleanName = String(name || '').trim();
         const cleanMachineId = String(machineId || '').trim();
+        assertNoNullByte(cleanName, 'token name');
+        assertNoNullByte(cleanMachineId, 'machineId');
         if (!cleanName) throw makeError('Token name is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         if (!cleanMachineId) throw makeError('machineId is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         if (!Array.isArray(scopes) || scopes.length === 0) {
@@ -658,7 +667,7 @@ export function createAccountVaultStore({
 
     async function verifyMachineToken(rawToken, { ip = null } = {}) {
         const raw = String(rawToken || '').trim();
-        if (!raw || !raw.startsWith(MACHINE_TOKEN_PREFIX)) return null;
+        if (!raw || raw.includes('\0') || !raw.startsWith(MACHINE_TOKEN_PREFIX)) return null;
         const tokenHash = sha256Hex(raw);
         const { rows } = await db.query(
             `SELECT id, name, machine_id, scopes, owner_user_id, allowed_cidrs, expires_at, revoked_at
@@ -787,7 +796,7 @@ export function createAccountVaultStore({
             };
         }
 
-        const primaryDeviceId = row.effective_device_id || row.primary_device_id || null;
+        const primaryDeviceId = row.effective_device_id || null;
         const hasDevice = Boolean(primaryDeviceId);
         const canLaunch = Boolean(hasDevice || has2fa);
         const launchDisabledReason = canLaunch
@@ -920,6 +929,7 @@ export function createAccountVaultStore({
                 a.primary_device_id,
                 (SELECT d2.device_id FROM vault.devices d2 WHERE d2.account_id = a.id ORDER BY d2.updated_at DESC LIMIT 1)
             )
+            AND (d.account_id IS NULL OR d.account_id = a.id)
         LEFT JOIN vault.device_snapshots ls ON ls.id = d.latest_snapshot_id
         LEFT JOIN vault.device_snapshots gs ON gs.id = d.good_snapshot_id
         LEFT JOIN vault.account_leases l ON l.account_id = a.id
@@ -1000,6 +1010,7 @@ export function createAccountVaultStore({
     }
 
     async function getAccount(accountIdOrEmail) {
+        assertNoNullByte(accountIdOrEmail, 'accountIdOrEmail');
         const raw = String(accountIdOrEmail || '').trim();
         if (!raw) return null;
         const nowMs = (await resolveTxNow(db)).getTime();
@@ -1031,6 +1042,9 @@ export function createAccountVaultStore({
         actor = 'system',
         ip = null
     } = {}) {
+        assertNoNullByte(email, 'email');
+        assertNoNullByte(acctId, 'acctId');
+        assertNoNullByte(machineId, 'machineId');
         const normEmail = normalizeEmail(email);
         if (!normEmail || !normEmail.includes('@')) {
             throw makeError('Valid email is required for ingestAccount', 400, VAULT_ERROR_CODES.INVALID_INPUT);
@@ -1186,13 +1200,24 @@ export function createAccountVaultStore({
 
             let nextPrimaryDeviceId = account.primary_device_id;
             const candidatePrimaryDev = pickNonEmptyString(patch.primaryDeviceId ?? patch.primary_device_id, null);
-            if (candidatePrimaryDev && DEVICE_ID_RE.test(candidatePrimaryDev)) {
-                const devCheck = await client.query(
-                    'SELECT device_id FROM vault.devices WHERE device_id = $1',
-                    [candidatePrimaryDev]
-                );
-                if (devCheck.rows[0]) {
-                    nextPrimaryDeviceId = candidatePrimaryDev;
+            if (candidatePrimaryDev) {
+                assertNoNullByte(candidatePrimaryDev, 'primaryDeviceId');
+                if (DEVICE_ID_RE.test(candidatePrimaryDev)) {
+                    const devCheck = await client.query(
+                        'SELECT device_id, account_id FROM vault.devices WHERE device_id = $1',
+                        [candidatePrimaryDev]
+                    );
+                    const devRow = devCheck.rows[0];
+                    if (devRow) {
+                        if (devRow.account_id && devRow.account_id !== account.id) {
+                            throw makeError(
+                                '设备已归属其他账号，拒绝跨账号绑定 primaryDeviceId',
+                                409,
+                                VAULT_ERROR_CODES.LEASE_CONFLICT
+                            );
+                        }
+                        nextPrimaryDeviceId = candidatePrimaryDev;
+                    }
                 }
             }
 
@@ -1786,6 +1811,9 @@ export function createAccountVaultStore({
         ip = null
     } = {}) {
         const cleanMachineId = String(machineId || '').trim();
+        assertNoNullByte(cleanMachineId, 'machineId');
+        assertNoNullByte(deviceId, 'deviceId');
+        assertNoNullByte(hostname, 'hostname');
         if (!cleanMachineId) {
             throw makeError('machineId is required to acquire lease', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
@@ -1952,6 +1980,7 @@ export function createAccountVaultStore({
         if (!leaseToken) {
             throw makeError('leaseToken is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
+        assertNoNullByte(machineId, 'machineId');
 
         const cleanPid = parseOptionalPid(pid);
 
@@ -2007,6 +2036,7 @@ export function createAccountVaultStore({
         if (!leaseToken) {
             throw makeError('leaseToken is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
+        assertNoNullByte(machineId, 'machineId');
 
         return withTx(async (client) => {
             const account = await resolveAccountRow(client, accountIdOrEmail);
@@ -2066,6 +2096,7 @@ export function createAccountVaultStore({
         ip = null
     } = {}) {
         const cleanReason = String(reason || '').trim();
+        assertNoNullByte(cleanReason, 'reason');
         if (!cleanReason) {
             throw makeError('强制释放租约必须提供原因 reason', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
@@ -2753,20 +2784,36 @@ export function createAccountVaultStore({
         actor = 'system',
         ip = null
     } = {}) {
+        assertNoNullByte(deviceId, 'deviceId');
+        assertNoNullByte(accountIdOrEmail, 'accountIdOrEmail');
+
         let device = null;
-        if (deviceId) {
+        if (deviceId !== null && deviceId !== undefined && String(deviceId).trim() !== '') {
             const cleanDev = String(deviceId).trim();
+            if (!DEVICE_ID_RE.test(cleanDev)) {
+                throw makeError('Invalid deviceId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
             const { rows } = await db.query('SELECT * FROM vault.devices WHERE device_id = $1', [cleanDev]);
             device = rows[0] || null;
-        } else if (accountIdOrEmail) {
+            if (accountIdOrEmail !== null && accountIdOrEmail !== undefined && String(accountIdOrEmail).trim() !== '') {
+                const account = await resolveAccountRow(db, accountIdOrEmail);
+                if (device && device.account_id && (!account || device.account_id !== account.id)) {
+                    throw makeError(
+                        '设备已归属其他账号，拒绝跨账号拉取设备快照',
+                        409,
+                        VAULT_ERROR_CODES.LEASE_CONFLICT
+                    );
+                }
+            }
+        } else if (accountIdOrEmail !== null && accountIdOrEmail !== undefined && String(accountIdOrEmail).trim() !== '') {
             const account = await resolveAccountRow(db, accountIdOrEmail);
             if (!account) {
                 throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
             }
             if (account.primary_device_id) {
                 const { rows } = await db.query(
-                    'SELECT * FROM vault.devices WHERE device_id = $1',
-                    [account.primary_device_id]
+                    'SELECT * FROM vault.devices WHERE device_id = $1 AND (account_id IS NULL OR account_id = $2::uuid)',
+                    [account.primary_device_id, account.id]
                 );
                 device = rows[0] || null;
             }
@@ -3484,10 +3531,12 @@ export function createAccountVaultStore({
         const params = [];
 
         if (action) {
+            assertNoNullByte(action, 'action');
             params.push(String(action).trim());
             conditions.push(`action = $${params.length}`);
         }
         if (accountId) {
+            assertNoNullByte(accountId, 'accountId');
             const rawAcct = String(accountId).trim();
             if (UUID_RE.test(rawAcct)) {
                 params.push(rawAcct);

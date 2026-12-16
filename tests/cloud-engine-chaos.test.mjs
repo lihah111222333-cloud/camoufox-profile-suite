@@ -1737,6 +1737,11 @@ test(`Suite 5 [seed=${CHAOS_SEED}]: gateway.mjs RBAC, CSRF Origin, body limits, 
             ['GET', '/api/profiles'],
             ['GET', '/api/projects'],
             ['GET', '/api/auth/me'],
+            ['GET', '/api/releases/latest'],
+            ['GET', '/api/releases/latest?edition=client'],
+            ['GET', '/api/releases/latest?edition=admin'],
+            ['GET', '/api/releases/download/camoufox-client-1.0.99.dmg'],
+            ['HEAD', '/api/releases/download/camoufox-client-1.0.99.dmg'],
             ['GET', '/novnc/vnc.html']
         ];
         for (const [method, rawPath, body] of unauthChecks) {
@@ -2013,10 +2018,18 @@ test(`Suite 5 [seed=${CHAOS_SEED}]: gateway.mjs RBAC, CSRF Origin, body limits, 
         );
 
         // 5. Path traversal on /api/releases/download/... and static routes -> fail closed (zero leaks!)
-        const validDl = await rawHttpRequest({
+        const unauthDl = await rawHttpRequest({
             port,
             method: 'GET',
             rawPath: '/api/releases/download/camoufox-client-1.0.99.dmg'
+        });
+        assert.equal(unauthDl.status, 401);
+
+        const validDl = await rawHttpRequest({
+            port,
+            method: 'GET',
+            rawPath: '/api/releases/download/camoufox-client-1.0.99.dmg',
+            headers: { Cookie: memberCookie }
         });
         assert.equal(validDl.status, 200);
         assert.deepEqual(validDl.buf, validAssetBytes);
@@ -2026,7 +2039,7 @@ test(`Suite 5 [seed=${CHAOS_SEED}]: gateway.mjs RBAC, CSRF Origin, body limits, 
             port,
             method: 'GET',
             rawPath: '/api/releases/download/camoufox-client-1.0.99.dmg',
-            headers: { Range: 'bytes=0-7' }
+            headers: { Cookie: memberCookie, Range: 'bytes=0-7' }
         });
         assert.equal(partialDl.status, 206);
         assert.deepEqual(partialDl.buf, validAssetBytes.subarray(0, 8));
@@ -2035,7 +2048,7 @@ test(`Suite 5 [seed=${CHAOS_SEED}]: gateway.mjs RBAC, CSRF Origin, body limits, 
             port,
             method: 'GET',
             rawPath: '/api/releases/download/camoufox-client-1.0.99.dmg',
-            headers: { Range: 'bytes=999999-1000000' }
+            headers: { Cookie: memberCookie, Range: 'bytes=999999-1000000' }
         });
         assert.equal(badRangeDl.status, 416);
 

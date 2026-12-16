@@ -138,6 +138,10 @@ export function buildAppHotPatch(edition, version) {
         path.join(REPO_ROOT, 'fingerprint', 'shared', 'zstd-duplex-dict.mjs'),
         path.join(stage, 'shared', 'zstd-duplex-dict.mjs')
     );
+    fs.copyFileSync(
+        path.join(REPO_ROOT, 'fingerprint', 'shared', 'proxy-qr.mjs'),
+        path.join(stage, 'shared', 'proxy-qr.mjs')
+    );
     const pkg = JSON.parse(fs.readFileSync(path.join(desktopDir, 'package.json'), 'utf8'));
     pkg.version = version;
     fs.writeFileSync(path.join(stage, 'desktop', 'package.json'), JSON.stringify(pkg, null, 2) + '\n');

@@ -123,14 +123,31 @@ export function normalizeAndValidateTlsPin(rawPin) {
     return stripped;
 }
 
-function redactErrorText(msg) {
+export function redactVaultErrorText(msg) {
     return String(msg || '')
         .replace(/cfx_m_[A-Za-z0-9_-]+/gi, '[REDACTED_TOKEN]')
         .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
         .replace(/1\/\/[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
         .replace(/ya29\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]')
         .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
-        .replace(/otpauth:\/\/[^\s"'`]+/gi, '[REDACTED]');
+        .replace(/otpauth:\/\/[^\s"'`]+/gi, '[REDACTED]')
+        .replace(/((?:socks5h?|https?):\/\/[^:\s"'`/@]+:)([^@\s"'`]+)(@)/gi, '$1[REDACTED]$3')
+        .replace(
+            /(\b(?:SID|HSID|SSID|APISID|SAPISID|LSID|SIDCC|__Secure-[13]P(?:SID|APISID|SIDTS|SIDCC))\s*=\s*)([^\s"';,&}\]]+)/g,
+            '$1[REDACTED]'
+        )
+        .replace(
+            /(["']?(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)["']?\s*[:=]\s*["'])([^"']*)(["'])/gi,
+            '$1[REDACTED]$3'
+        )
+        .replace(
+            /(\b(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)\s*[:=]\s*)(?!["']|\[REDACTED)([^\s"',;}\]]+)/gi,
+            '$1[REDACTED]'
+        );
+}
+
+function redactErrorText(msg) {
+    return redactVaultErrorText(msg);
 }
 
 function stableSortValue(value) {
@@ -232,18 +249,59 @@ export function rewriteProfileSpecForLocalMachine(profileSpec, { profilesDir, de
  * - Returns { profileSpec, storageState, goodStorageState, contentSha256 }
  */
 export function packLocalDeviceForUpload(profileDir) {
-    if (!profileDir || !fs.existsSync(profileDir)) {
+    if (!profileDir || !String(profileDir).trim()) {
         throw Object.assign(new Error(`本地设备目录不存在: ${profileDir}`), {
             status: 404,
             code: VAULT_ERROR_CODES.NOT_FOUND
         });
     }
     const resolvedDir = path.resolve(String(profileDir));
+    const dirStat = fs.lstatSync(resolvedDir, { throwIfNoEntry: false });
+    if (!dirStat) {
+        throw Object.assign(new Error(`本地设备目录不存在: ${profileDir}`), {
+            status: 404,
+            code: VAULT_ERROR_CODES.NOT_FOUND
+        });
+    }
+    if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        throw Object.assign(new Error(`安全拒绝：本地设备路径为软链接或非目录: ${resolvedDir}`), {
+            status: 400,
+            code: VAULT_ERROR_CODES.INVALID_INPUT
+        });
+    }
+    const realProfileDir = fs.realpathSync(resolvedDir);
 
-    const profileJsonPath = path.join(resolvedDir, 'profile.json');
+    const readSafeDeviceJson = (fileName) => {
+        const filePath = path.join(resolvedDir, fileName);
+        const st = fs.lstatSync(filePath, { throwIfNoEntry: false });
+        if (!st) return { exists: false, value: null };
+        if (st.isSymbolicLink() || !st.isFile()) {
+            throw Object.assign(new Error(`安全拒绝：设备文件 ${fileName} 为软链接或非常规文件`), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+        const realFile = fs.realpathSync(filePath);
+        if (path.dirname(realFile) !== realProfileDir) {
+            throw Object.assign(new Error(`安全拒绝：设备文件 ${fileName} 路径越界`), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+        try {
+            return { exists: true, value: JSON.parse(fs.readFileSync(realFile, 'utf8')) };
+        } catch (parseErr) {
+            throw Object.assign(new Error(`设备文件 ${fileName} JSON 损坏: ${parseErr?.message || parseErr}`), {
+                status: 422,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+    };
+
     let profileSpec = null;
-    if (fs.existsSync(profileJsonPath)) {
-        const rawSpec = JSON.parse(fs.readFileSync(profileJsonPath, 'utf8'));
+    const parsedProfile = readSafeDeviceJson('profile.json');
+    if (parsedProfile.exists) {
+        const rawSpec = parsedProfile.value;
         if (rawSpec && typeof rawSpec === 'object' && !Array.isArray(rawSpec)) {
             profileSpec = JSON.parse(JSON.stringify(rawSpec));
             delete profileSpec.profileDir;
@@ -251,17 +309,11 @@ export function packLocalDeviceForUpload(profileDir) {
         }
     }
 
-    const storageStatePath = path.join(resolvedDir, 'storage-state.json');
-    let storageState = null;
-    if (fs.existsSync(storageStatePath)) {
-        storageState = JSON.parse(fs.readFileSync(storageStatePath, 'utf8'));
-    }
+    const parsedState = readSafeDeviceJson('storage-state.json');
+    const storageState = parsedState.exists ? parsedState.value : null;
 
-    const goodStatePath = path.join(resolvedDir, 'storage-state.good.json');
-    let goodStorageState = null;
-    if (fs.existsSync(goodStatePath)) {
-        goodStorageState = JSON.parse(fs.readFileSync(goodStatePath, 'utf8'));
-    }
+    const parsedGood = readSafeDeviceJson('storage-state.good.json');
+    const goodStorageState = parsedGood.exists ? parsedGood.value : null;
 
     // Explicitly verify we never traverse or pack excluded top dirs
     void EXCLUDED_TOP_DIRS_SET;
@@ -432,9 +484,48 @@ export function materializeDeviceBundle({ profilesDir, deviceId, bundle, forceOv
     const safeId = sanitizeDeviceIdOrThrow(deviceId);
     verifyBundleIntegrityOrThrow(bundle);
 
-    const targetDir = path.join(path.resolve(String(profilesDir)), safeId);
-    fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    const resolvedProfilesDir = path.resolve(String(profilesDir));
+    const rootStat = fs.lstatSync(resolvedProfilesDir, { throwIfNoEntry: false });
+    if (rootStat && (rootStat.isSymbolicLink() || !rootStat.isDirectory())) {
+        throw Object.assign(new Error('安全拒绝：profilesDir 为软链接或非目录'), {
+            status: 400,
+            code: VAULT_ERROR_CODES.INVALID_INPUT
+        });
+    }
+    fs.mkdirSync(resolvedProfilesDir, { recursive: true, mode: 0o700 });
+    const realProfilesRoot = fs.realpathSync(resolvedProfilesDir);
+
+    const targetDir = path.join(resolvedProfilesDir, safeId);
+    const existingTargetStat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+    if (existingTargetStat) {
+        if (existingTargetStat.isSymbolicLink() || !existingTargetStat.isDirectory()) {
+            throw Object.assign(new Error(`安全拒绝：目标设备路径 ${safeId} 为软链接或非目录`), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+    } else {
+        fs.mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+    }
     try { fs.chmodSync(targetDir, 0o700); } catch { /* ignore */ }
+    const realTargetDir = fs.realpathSync(targetDir);
+    if (path.dirname(realTargetDir) !== realProfilesRoot || path.basename(realTargetDir) !== safeId) {
+        throw Object.assign(new Error(`安全拒绝：目标设备路径 ${safeId} 发生越界解析`), {
+            status: 400,
+            code: VAULT_ERROR_CODES.INVALID_INPUT
+        });
+    }
+
+    for (const candidateName of ['profile.json', 'storage-state.json', 'storage-state.good.json', '.vault-meta.json']) {
+        const candidatePath = path.join(targetDir, candidateName);
+        const cst = fs.lstatSync(candidatePath, { throwIfNoEntry: false });
+        if (cst && (cst.isSymbolicLink() || !cst.isFile())) {
+            throw Object.assign(new Error(`安全拒绝：目标设备文件 ${candidateName} 为软链接或非常规文件`), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+    }
 
     const rewrittenSpec = bundle.profileSpec
         ? rewriteProfileSpecForLocalMachine(bundle.profileSpec, {
@@ -821,8 +912,23 @@ function performNodeHttpRequest({
                 }
                 const chunks = [];
                 res.on('data', (chunk) => chunks.push(chunk));
+                res.on('aborted', () => {
+                    const err = Object.assign(new Error('服务端响应流中途中断 (aborted)'), {
+                        code: 'ECONNRESET',
+                        isNetworkError: true
+                    });
+                    finishErr(err);
+                });
                 res.on('end', () => {
                     if (settled) return;
+                    if (!res.complete) {
+                        const err = Object.assign(new Error('服务端响应流未完整结束 (incomplete HTTP response)'), {
+                            code: 'ECONNRESET',
+                            isNetworkError: true
+                        });
+                        finishErr(err);
+                        return;
+                    }
                     settled = true;
                     const text = Buffer.concat(chunks).toString('utf8');
                     resolve({
@@ -830,6 +936,14 @@ function performNodeHttpRequest({
                         headers: res.headers || {},
                         text
                     });
+                });
+                res.on('close', () => {
+                    if (settled) return;
+                    const err = Object.assign(new Error('服务端连接在响应完成前意外关闭'), {
+                        code: 'ECONNRESET',
+                        isNetworkError: true
+                    });
+                    finishErr(err);
                 });
                 res.on('error', (err) => {
                     err.isNetworkError = true;
@@ -978,15 +1092,48 @@ export function createAccountVaultClient({
             });
         };
 
+        const runAndParseJsonOnce = async () => {
+            const rawResp = await runOnce();
+            if (allowNotModified && rawResp.status === 304) {
+                return { rawResp, parsed: null };
+            }
+            let parsedBody = null;
+            let parseFailed = false;
+            if (rawResp.text) {
+                try {
+                    parsedBody = JSON.parse(rawResp.text);
+                } catch {
+                    parsedBody = null;
+                    parseFailed = true;
+                }
+            }
+            // Fail closed on truncated/non-JSON 2xx responses (e.g. mid-stream TCP RST without Content-Length or proxy HTML page)
+            // so callers like Outbox NEVER mistake a half-closed socket for a successful ingest!
+            if (rawResp.status < 400 && rawResp.status !== 204) {
+                if (parseFailed || !parsedBody || typeof parsedBody !== 'object' || Array.isArray(parsedBody)) {
+                    throw Object.assign(
+                        new Error(`服务端返回了截断或非 JSON 响应 (HTTP ${rawResp.status})`),
+                        {
+                            status: 502,
+                            code: 'ECONNRESET',
+                            isNetworkError: true
+                        }
+                    );
+                }
+            }
+            return { rawResp, parsed: parsedBody };
+        };
+
         let resp;
+        let parsed = null;
         try {
-            resp = await runOnce();
+            ({ rawResp: resp, parsed } = await runAndParseJsonOnce());
         } catch (err) {
             if (isNetworkFailureError(err) && effectiveKnockToken) {
                 try {
                     const knocked = await maybeKnock({ force: true });
                     if (knocked) {
-                        resp = await runOnce();
+                        ({ rawResp: resp, parsed } = await runAndParseJsonOnce());
                     } else {
                         throw err;
                     }
@@ -1006,15 +1153,6 @@ export function createAccountVaultClient({
                 notModified: true,
                 etag: resp.headers?.etag || null
             };
-        }
-
-        let parsed = null;
-        if (resp.text) {
-            try {
-                parsed = JSON.parse(resp.text);
-            } catch {
-                parsed = null;
-            }
         }
 
         if (resp.status >= 400) {

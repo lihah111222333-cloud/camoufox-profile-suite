@@ -1842,6 +1842,7 @@ test(`Chaos Suite 4 (seed=${CHAOS_SEED}): [P0-4/P1-12/P2-7a] explicit profilesDi
             os: 'windows',
             headless: true,
             country: 'JP',
+            allowIdentityMigration: true,
             useNetdEncryptedDns: false
         }
     });

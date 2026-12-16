@@ -714,6 +714,7 @@ import { createEdgeClient, extractVerificationCode, normalizeTunnelEgress } from
 import {
     decodeKnockToken,
     extractCloudSessionCookieFromHeaders,
+    extractCookiePairFromCookieHeader,
     normalizeCloudConfig,
     probeCloudHealth,
     proxyCloudHttpRequest,
@@ -3101,48 +3102,82 @@ function parseStunMappedIpv4(pkt, txId) {
     return fallbackMapped;
 }
 
-async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
-    if (!proxy || !proxy.host || !proxy.port) return null;
+async function probeSocks5UdpStunExitIpv4(
+    proxy,
+    timeoutMs = 1200,
+    {
+        udpMode = 'socks5-udp',
+        returnDetail = false,
+        stunHost = 'stun.l.google.com',
+        stunPort = 19302
+    } = {}
+) {
+    const emptyResult = returnDetail ? { udpExitIpv4: null, assocRejected: false, repCode: null } : null;
+    if (!proxy || !proxy.host || !proxy.port) return emptyResult;
     const proxyKind = String(proxy.kind || 'socks5').toLowerCase();
-    if (proxyKind !== 'socks5' && proxyKind !== 'socks5h') return null;
+    if (proxyKind !== 'socks5' && proxyKind !== 'socks5h') return emptyResult;
 
-    const cacheKey = `${proxy.host}:${proxy.port}:${proxy.username || ''}`;
+    const cleanStunHost = String(stunHost || 'stun.l.google.com').trim() || 'stun.l.google.com';
+    const cleanStunPort = Number.isInteger(Number(stunPort)) && Number(stunPort) > 0 && Number(stunPort) <= 65535
+        ? Number(stunPort)
+        : 19302;
+    const effectiveProbeMode = udpMode === 'udp-over-tcp' ? 'udp-over-tcp' : 'socks5-udp';
+    const pwdDigest = proxy.password
+        ? crypto.createHash('sha256').update(String(proxy.password)).digest('hex').slice(0, 12)
+        : '';
+    const cacheKey = `${effectiveProbeMode}:${proxy.host}:${proxy.port}:${proxy.username || ''}:${pwdDigest}:${cleanStunHost}:${cleanStunPort}`;
     const cached = socks5UdpStunCache.get(cacheKey);
     const stunElapsedMs = cached ? Date.now() - cached.ts : Number.NaN;
     if (cached && stunElapsedMs >= 0 && stunElapsedMs < SOCKS5_UDP_STUN_CACHE_TTL_MS) {
+        if (returnDetail) {
+            return {
+                udpExitIpv4: cached.udpExitIpv4 ?? null,
+                assocRejected: Boolean(cached.assocRejected),
+                repCode: cached.repCode ?? null
+            };
+        }
         return cached.udpExitIpv4 ?? null;
     }
 
     if (inFlightSocks5UdpProbes.has(cacheKey)) {
-        return inFlightSocks5UdpProbes.get(cacheKey);
+        const shared = await inFlightSocks5UdpProbes.get(cacheKey);
+        return returnDetail ? shared : (shared?.udpExitIpv4 ?? null);
     }
 
     const probePromise = (async () => {
         let tempRelay = null;
         try {
-            tempRelay = await startLocalProxyRelay(proxy, { blockUdp: false });
+            tempRelay = await startLocalProxyRelay(proxy, {
+                blockUdp: false,
+                udpMode: effectiveProbeMode,
+                tcp2udpFallback: false
+            });
             if (!tempRelay || tempRelay.kind !== 'socks5') {
                 try { tempRelay?.close(); } catch {}
-                return null;
+                return { udpExitIpv4: null, assocRejected: false, repCode: null };
             }
         } catch {
-            return null;
+            return { udpExitIpv4: null, assocRejected: false, repCode: null };
         }
 
-        const udpExitIpv4 = await new Promise((resolve) => {
+        const detail = await new Promise((resolve) => {
             let settled = false;
             let ctrl = null;
             let udp = null;
-            const finish = (ip) => {
+            const finish = (ip, assocRejected = false, repCode = null) => {
                 if (settled) return;
                 settled = true;
                 clearTimeout(timer);
                 try { udp?.close(); } catch {}
                 try { ctrl?.destroy(); } catch {}
                 try { tempRelay?.close(); } catch {}
-                resolve(ip);
+                resolve({
+                    udpExitIpv4: ip || null,
+                    assocRejected: Boolean(assocRejected),
+                    repCode: Number.isInteger(repCode) ? repCode : null
+                });
             };
-            const timer = setTimeout(() => finish(null), timeoutMs);
+            const timer = setTimeout(() => finish(null, false, null), timeoutMs);
             timer.unref?.();
 
             try {
@@ -3157,7 +3192,7 @@ async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
                     if (stage === 0) {
                         if (rx.length < 2) return;
                         if (rx[0] !== 0x05 || rx[1] !== 0x00) {
-                            finish(null);
+                            finish(null, false, null);
                             return;
                         }
                         rx = rx.subarray(2);
@@ -3167,14 +3202,14 @@ async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
                     if (stage === 1) {
                         if (rx.length < 10) return;
                         if (rx[0] !== 0x05 || rx[1] !== 0x00 || rx[3] !== 0x01) {
-                            finish(null);
+                            finish(null, rx[0] === 0x05 && rx[1] !== 0x00, rx[0] === 0x05 ? rx[1] : null);
                             return;
                         }
                         const udpPort = rx.readUInt16BE(8);
                         rx = rx.subarray(10);
                         stage = 2;
                         if (!udpPort) {
-                            finish(null);
+                            finish(null, true, 0x01);
                             return;
                         }
                         const txId = crypto.randomBytes(12);
@@ -3183,16 +3218,16 @@ async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
                         stunReq.writeUInt16BE(0x0000, 2);
                         stunReq.writeUInt32BE(0x2112a442, 4);
                         txId.copy(stunReq, 8);
-                        // Send RFC 1928 ATYP=0x03 domain header (stun.l.google.com:19302) matching Firefox nICEr
-                        const dom = Buffer.from('stun.l.google.com', 'utf8');
+                        // Send RFC 1928 ATYP=0x03 domain header (default stun.l.google.com:19302) matching Firefox nICEr
+                        const dom = Buffer.from(cleanStunHost, 'utf8');
                         const hdrDom = Buffer.concat([
                             Buffer.from([0x00, 0x00, 0x00, 0x03, dom.length]),
                             dom,
-                            Buffer.from([(19302 >> 8) & 0xff, 19302 & 0xff])
+                            Buffer.from([(cleanStunPort >> 8) & 0xff, cleanStunPort & 0xff])
                         ]);
                         const pktDom = Buffer.concat([hdrDom, stunReq]);
                         udp = dgram.createSocket('udp4');
-                        udp.on('error', () => finish(null));
+                        udp.on('error', () => finish(null, false, null));
                         udp.on('message', (msg) => {
                             if (msg.length < 24 || msg[2] !== 0x00) return;
                             const rAtyp = msg[3];
@@ -3200,7 +3235,7 @@ async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
                             if (!hdrLen || msg.length < hdrLen + 20) return;
                             const mappedIp = parseStunMappedIpv4(msg.subarray(hdrLen), txId);
                             if (mappedIp && net.isIP(mappedIp) === 4) {
-                                finish(mappedIp);
+                                finish(mappedIp, false, 0x00);
                             }
                         });
                         udp.send(pktDom, udpPort, '127.0.0.1');
@@ -3213,18 +3248,23 @@ async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
                         retryTimer.unref?.();
                     }
                 });
-                ctrl.on('error', () => finish(null));
-                ctrl.on('close', () => { if (stage !== 2) finish(null); });
+                ctrl.on('error', () => finish(null, false, null));
+                ctrl.on('close', () => { if (stage !== 2) finish(null, false, null); });
             } catch {
-                finish(null);
+                finish(null, false, null);
             }
         });
 
         // Cache both positive and negative (`null`) UDP STUN results so proxies without
         // SOCKS5 UDP ASSOCIATE support do not re-block every subsequent browser launch.
         if (socks5UdpStunCache.size > 256) socks5UdpStunCache.clear();
-        socks5UdpStunCache.set(cacheKey, { udpExitIpv4: udpExitIpv4 || null, ts: Date.now() });
-        return udpExitIpv4;
+        socks5UdpStunCache.set(cacheKey, {
+            udpExitIpv4: detail.udpExitIpv4 || null,
+            assocRejected: Boolean(detail.assocRejected),
+            repCode: detail.repCode ?? null,
+            ts: Date.now()
+        });
+        return detail;
     })().finally(() => {
         if (inFlightSocks5UdpProbes.get(cacheKey) === probePromise) {
             inFlightSocks5UdpProbes.delete(cacheKey);
@@ -3232,23 +3272,99 @@ async function probeSocks5UdpStunExitIpv4(proxy, timeoutMs = 1200) {
     });
 
     inFlightSocks5UdpProbes.set(cacheKey, probePromise);
-    return probePromise;
+    const resolvedDetail = await probePromise;
+    return returnDetail ? resolvedDetail : (resolvedDetail?.udpExitIpv4 ?? null);
 }
 
-export async function resolveEffectiveNetworkConfigForProxy(proxy, rawNetworkConfig = {}) {
+export async function resolveEffectiveNetworkConfigForProxy(proxy, rawNetworkConfig = {}, probeOptions = {}) {
     const normalized = normalizeNetworkConfig(rawNetworkConfig);
     const proxyKind = String(proxy?.kind || 'socks5').toLowerCase();
+    const probeTimeoutMs = Number.isInteger(probeOptions?.timeoutMs) && probeOptions.timeoutMs > 0
+        ? probeOptions.timeoutMs
+        : 1200;
+    const sharedProbeOpts = {
+        ...(probeOptions?.stunHost ? { stunHost: probeOptions.stunHost } : {}),
+        ...(probeOptions?.stunPort ? { stunPort: probeOptions.stunPort } : {}),
+        returnDetail: true
+    };
     if (
-        normalized.udp_mode === 'socks5-udp' &&
+        (normalized.udp_mode === 'socks5-udp' || normalized.udp_mode === 'udp-over-tcp') &&
         isVerifiedPublicExitIpv4(proxy) &&
         (proxyKind === 'socks5' || proxyKind === 'socks5h')
     ) {
         const expectedIpv4 = String(proxy.last_ip).trim();
-        const udpExitIpv4 = await probeSocks5UdpStunExitIpv4(proxy, 1200);
-        if (udpExitIpv4 && udpExitIpv4 !== expectedIpv4) {
+        if (normalized.udp_mode === 'udp-over-tcp') {
+            const muxProbe = await probeSocks5UdpStunExitIpv4(proxy, probeTimeoutMs, {
+                ...sharedProbeOpts,
+                udpMode: 'udp-over-tcp'
+            });
+            if (muxProbe.udpExitIpv4 && muxProbe.udpExitIpv4 !== expectedIpv4) {
+                console.warn(
+                    `[Camoufox Studio] Multi-hop SOCKS5 UDP-over-TCP STUN exit IP (${muxProbe.udpExitIpv4}) !== verified TCP exit IP (${expectedIpv4}); auto-downgrading session udp_mode to "block-udp" to prevent WebRTC srflx mismatch.`
+                );
+                return {
+                    ...rawNetworkConfig,
+                    udp_mode: 'block-udp'
+                };
+            }
+            if (muxProbe.assocRejected) {
+                console.warn(
+                    `[Camoufox Studio] Upstream SOCKS5 rejected UDP-over-TCP (0xF2, rep=${muxProbe.repCode ?? 'n/a'}); auto-downgrading session udp_mode to "block-udp".`
+                );
+                return {
+                    ...rawNetworkConfig,
+                    udp_mode: 'block-udp'
+                };
+            }
+            return rawNetworkConfig;
+        }
+
+        const rawProbe = await probeSocks5UdpStunExitIpv4(proxy, probeTimeoutMs, {
+            ...sharedProbeOpts,
+            udpMode: 'socks5-udp'
+        });
+        if (rawProbe.udpExitIpv4 && rawProbe.udpExitIpv4 !== expectedIpv4) {
             console.warn(
-                `[Camoufox Studio] Multi-hop SOCKS5 UDP STUN exit IP (${udpExitIpv4}) !== verified TCP exit IP (${expectedIpv4}); auto-downgrading session udp_mode to "block-udp" to prevent WebRTC srflx mismatch.`
+                `[Camoufox Studio] Multi-hop SOCKS5 UDP STUN exit IP (${rawProbe.udpExitIpv4}) !== verified TCP exit IP (${expectedIpv4}); auto-downgrading session udp_mode to "block-udp" to prevent WebRTC srflx mismatch.`
             );
+            return {
+                ...rawNetworkConfig,
+                udp_mode: 'block-udp'
+            };
+        }
+        if (!rawProbe.udpExitIpv4 && normalized.tcp2udp_enable !== false) {
+            const muxProbe = await probeSocks5UdpStunExitIpv4(proxy, probeTimeoutMs, {
+                ...sharedProbeOpts,
+                udpMode: 'udp-over-tcp'
+            });
+            if (muxProbe.udpExitIpv4) {
+                if (muxProbe.udpExitIpv4 === expectedIpv4) {
+                    console.info(
+                        `[Camoufox Studio] Standard SOCKS5 UDP unreachable; xfrpc-ios 0xF2 UDP-over-TCP verified (${muxProbe.udpExitIpv4}) — auto-enabling session udp_mode="udp-over-tcp".`
+                    );
+                    return {
+                        ...rawNetworkConfig,
+                        udp_mode: 'udp-over-tcp'
+                    };
+                }
+                console.warn(
+                    `[Camoufox Studio] SOCKS5 UDP-over-TCP STUN exit IP (${muxProbe.udpExitIpv4}) !== verified TCP exit IP (${expectedIpv4}); auto-downgrading session udp_mode to "block-udp".`
+                );
+                return {
+                    ...rawNetworkConfig,
+                    udp_mode: 'block-udp'
+                };
+            }
+            if (rawProbe.assocRejected && muxProbe.assocRejected) {
+                console.info(
+                    `[Camoufox Studio] Upstream TCP-only SOCKS5 proxy does not support UDP ASSOCIATE (rep=${rawProbe.repCode ?? 'n/a'}) or 0xF2 UDP-over-TCP; auto-downgrading session udp_mode to "block-udp".`
+                );
+                return {
+                    ...rawNetworkConfig,
+                    udp_mode: 'block-udp'
+                };
+            }
+        } else if (!rawProbe.udpExitIpv4 && rawProbe.assocRejected) {
             return {
                 ...rawNetworkConfig,
                 udp_mode: 'block-udp'
@@ -6520,8 +6636,8 @@ async function buildCamoufoxLaunchBundle({
         'browser.urlbar.speculativeConnect.enabled': false,
         'browser.places.speculativeConnect.enabled': false,
         'browser.send_pings': false,
-        // Cross-site tracking & storage partitioning (native Firefox dFPI, keeps Google/OAuth seamless;
-        // preserve stock Firefox network.http.referer.XOriginTrimmingPolicy = 0)
+        // Cross-site tracking & storage partitioning (native Firefox Standard ETP / dFPI, keeps Google/OAuth seamless;
+        // preserve stock Firefox 159 Standard bounceTrackingProtection.mode = 0 and XOriginTrimmingPolicy = 0)
         'network.cookie.cookieBehavior': 5,
         'privacy.partition.network_state': true,
         'privacy.purge_trackers.enabled': false,
@@ -6596,6 +6712,18 @@ async function buildCamoufoxLaunchBundle({
             'browser.sessionstore.max_windows_undo': 5
         };
 
+    const osTaskbarReserve = Number(SDK_LAUNCHER_CONSTANTS.baselineTaskbarHeight?.[osShort] ?? (preset.os === 'macos' ? 76 : preset.os === 'windows' ? 48 : 0));
+    const baseAvailW = geoLocale.effectiveScreenW;
+    const baseAvailH = Math.max(600, geoLocale.effectiveScreenH - osTaskbarReserve);
+    // Reserve >=48px headroom below baseAvailH in headed desktop mode so live macOS/desktop chrome
+    // up to 124px (innerHeight = outerHeight - 88 + 124 real chrome = outerHeight + 36) never causes
+    // runtime window.outerHeight to exceed screen.availHeight (e.g. 1440x900 MBA13 availHeight=824).
+    const outerHeightHeadroom = (!headless && !cloudMode) ? 48 : 24;
+    let requestedOuterW = Math.min(baseAvailW, Math.max(960, baseAvailW - 40));
+    let requestedOuterH = Math.min(baseAvailH, Math.max(600, baseAvailH - outerHeightHeadroom));
+    let requestedScreenX = 20;
+    let requestedScreenY = 28;
+
     if (browserKind !== 'camoufox' || !isCamoufoxModuleResolvable()) {
         const fallbackGeometry = buildCoherentBfpGeometry({
             screen: {
@@ -6603,6 +6731,14 @@ async function buildCamoufoxLaunchBundle({
                 height: geoLocale.effectiveScreenH,
                 devicePixelRatio: geoLocale.effectiveDpr
             },
+            window: cloudMode
+                ? {}
+                : {
+                    outerWidth: requestedOuterW,
+                    outerHeight: requestedOuterH,
+                    screenX: requestedScreenX,
+                    screenY: requestedScreenY
+                },
             targetOs: osShort,
             dpr: geoLocale.effectiveDpr,
             cloudMode: Boolean(cloudMode),
@@ -6650,13 +6786,6 @@ async function buildCamoufoxLaunchBundle({
         await installPersistentHostGpuCache(stateDirForGpuCache, utilsMod);
     }
 
-    const osTaskbarReserve = Number(SDK_LAUNCHER_CONSTANTS.baselineTaskbarHeight?.[osShort] ?? (preset.os === 'macos' ? 76 : preset.os === 'windows' ? 48 : 0));
-    const baseAvailW = geoLocale.effectiveScreenW;
-    const baseAvailH = Math.max(600, geoLocale.effectiveScreenH - osTaskbarReserve);
-    let requestedOuterW = Math.min(baseAvailW, Math.max(960, baseAvailW - 40));
-    let requestedOuterH = Math.min(baseAvailH, Math.max(680, baseAvailH - 24));
-    let requestedScreenX = 20;
-    let requestedScreenY = 28;
     let hostScreenMaxKey = headless ? 'headless' : (cloudMode ? `cloud-vnc-${cloudDisplayW}x${cloudDisplayH}` : 'desktop');
     let hostScreenCons = null;
     if (!headless && !cloudMode) {
@@ -6666,7 +6795,7 @@ async function buildCamoufoxLaunchBundle({
                 hostScreenCons = screenCons;
                 hostScreenMaxKey = `${screenCons.maxWidth}x${screenCons.maxHeight}`;
                 const hostUsableMaxH = process.platform === 'darwin'
-                    ? Math.max(600, screenCons.maxHeight - 122)
+                    ? Math.max(600, screenCons.maxHeight - 124)
                     : screenCons.maxHeight;
                 // Avoid clamping window.outerWidth to the exact host display width (e.g. 1728 on a 16" MBP
                 // running a 1920x1200 Windows preset): choose a standard realistic desktop window width.
@@ -6714,7 +6843,7 @@ async function buildCamoufoxLaunchBundle({
         ? JSON.stringify(profile.overrides, Object.keys(profile.overrides).sort())
         : '';
     const bundleCoreCacheKey = JSON.stringify([
-        'v14',
+        'v15',
         process.platform,
         String(profile?.id || ''),
         String(executablePath || ''),
@@ -9937,10 +10066,14 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             if (existing && !existing.closed) {
                 existing.isPinnedRelay = true;
                 existing.setUpstream(px);
+                existing.setUdpMode?.(normalizedNetCfg.udp_mode);
                 existing.updateTargetPolicy?.({
                     protectedPorts: studioLocalProtectedPorts,
                     allowLoopbackCallbacks: allowLocalLoopbackCallbacks
                 });
+                telemetryObserver?.setProxySummary?.(
+                    buildTelemetryProxySummary({ proxy, relay: existing, effectiveNetworkConfig })
+                );
                 return existing;
             }
             if (existing && existing.closed) {
@@ -9948,6 +10081,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             }
             const created = await startLocalProxyRelay(px, {
                 blockUdp: shouldBlockUdp,
+                udpMode: normalizedNetCfg.udp_mode,
+                tcp2udpFallback: normalizedNetCfg.tcp2udp_enable,
+                protectedPorts: studioLocalProtectedPorts,
+                allowLoopbackCallbacks: allowLocalLoopbackCallbacks,
                 onAnomaly: forwardProfileNetAnomaly
             });
             if (created) {
@@ -9957,10 +10094,13 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                     allowLoopbackCallbacks: allowLocalLoopbackCallbacks
                 });
                 pinnedRelays.set(profile.id, created);
+                telemetryObserver?.setProxySummary?.(
+                    buildTelemetryProxySummary({ proxy, relay: created, effectiveNetworkConfig })
+                );
                 return created;
             }
         }
-        return startProfileNetworkEngine(
+        const engine = await startProfileNetworkEngine(
             profile.id,
             proxy,
             effectiveNetworkConfig,
@@ -9996,6 +10136,10 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 }
             }
         );
+        telemetryObserver?.setProxySummary?.(
+            buildTelemetryProxySummary({ proxy, relay: engine, effectiveNetworkConfig })
+        );
+        return engine;
     })();
     const dockTask = (browser.kind === 'firefox' || browser.kind === 'camoufox')
         ? ensureProfileDockExecutable(runtimeRoot, browser, profile)
@@ -12198,6 +12342,27 @@ function notifyLocalProfileSessionEnded(profileId) {
     });
 }
 
+function resolveDesktopUpdaterAuthCookie(serverUrl) {
+    const st = loadState();
+    const cleanTarget = String(serverUrl || normalizeCloudConfig(st?.cloudConfig || {}).serverUrl || '').trim().replace(/\/+$/, '');
+    if (!cleanTarget) return '';
+    if (!IS_CLIENT_EDITION) {
+        const adminSession = getValidAdminGateSession(st);
+        if (adminSession?.cookie && adminSession.serverUrl === cleanTarget) {
+            return adminSession.cookie;
+        }
+    }
+    return getCloudSyncSessionCookie(cleanTarget);
+}
+
+function hasAuthenticatedUpdateSession(state) {
+    const cloudCfg = normalizeCloudConfig(state?.cloudConfig || {});
+    if (IS_CLIENT_EDITION) {
+        return Boolean(getCloudSyncSessionCookie(cloudCfg.serverUrl));
+    }
+    return Boolean(getValidAdminGateSession(state) || getCloudSyncSessionCookie(cloudCfg.serverUrl));
+}
+
 let _adminAppUpdater = null;
 function getAdminAppUpdater() {
     if (!_adminAppUpdater) {
@@ -12205,6 +12370,10 @@ function getAdminAppUpdater() {
             edition: EFFECTIVE_EDITION,
             currentVersion: STUDIO_VERSION,
             getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
+            getAuthCredentials: (serverUrl) => ({
+                cookie: resolveDesktopUpdaterAuthCookie(serverUrl)
+            }),
+            requireAuth: true,
             baseDir: __dirname,
             getActiveProfilesCount: () => activeLocalProcesses.size
         });
@@ -17233,11 +17402,25 @@ async function handleRpc(method, params = {}, desktopPage = false) {
                     message: 'Cloud backend mode uses server hot-update.'
                 };
             }
+            if (!hasAuthenticatedUpdateSession(state)) {
+                return {
+                    current: STUDIO_VERSION,
+                    latest: null,
+                    url: null,
+                    download: null,
+                    notes: null,
+                    status: 'unauthenticated',
+                    code: 'update_auth_required',
+                    message: '未认证：请先登录云端账号后再检查与下载更新。',
+                    edition: EFFECTIVE_EDITION,
+                    asset: null
+                };
+            }
             try {
                 const res = await getAdminAppUpdater().checkUpdate({
                     allowAutoKnock: params?.allowAutoKnock !== false
                 });
-                if (res?.status === 'unreachable') {
+                if (res?.status === 'unreachable' || res?.httpStatus === 403) {
                     getAdminTelemetry().capture({
                         level: 'warn',
                         category: 'updater',
@@ -17266,6 +17449,13 @@ async function handleRpc(method, params = {}, desktopPage = false) {
         case 'install_update': {
             if (CLOUD_MODE) {
                 throw new RpcError(400, '云端后端模式请使用网关热更新接口。', 'cloud_mode_unsupported');
+            }
+            if (!hasAuthenticatedUpdateSession(state)) {
+                throw new RpcError(
+                    401,
+                    '未认证：请先登录云端账号后再下载安装更新。',
+                    'update_auth_required'
+                );
             }
             try {
                 return await getAdminAppUpdater().installUpdate();
@@ -19133,6 +19323,22 @@ if res.returncode != 0:
                     typeof err?.status === 'number' ? err.status : 400,
                     err?.message || '读取敏感字段失败',
                     err?.code || 'ACCOUNT_SECRET_REVEAL_FAILED'
+                );
+            }
+        }
+
+        case 'accounts_set_used': {
+            const store = getAccountManagerStore();
+            try {
+                return await store.setUsed({
+                    email: params?.email,
+                    used: params?.used !== false
+                });
+            } catch (err) {
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 400,
+                    err?.message || '设置账号已使用标记失败',
+                    err?.code || 'ACCOUNT_SET_USED_FAILED'
                 );
             }
         }
@@ -23348,6 +23554,16 @@ const server = http.createServer(async (req, res) => {
             }
             const desktopOrigin = `http://127.0.0.1:${getBoundServerPort()}`;
             const desktopPage = req.headers.origin === desktopOrigin && req.headers.referer === `${desktopOrigin}/`;
+            if (desktopPage && (method === 'check_update' || method === 'install_update')) {
+                const st = loadState();
+                const cloudCfg = normalizeCloudConfig(st?.cloudConfig || {});
+                if (cloudCfg.serverUrl && !getCloudSyncSessionCookie(cloudCfg.serverUrl)) {
+                    const reqPair = extractCookiePairFromCookieHeader(String(req.headers.cookie || ''));
+                    if (reqPair && !staleCloudProxyCookies.has(reqPair)) {
+                        setCloudSyncSessionCookie(cloudCfg.serverUrl, reqPair);
+                    }
+                }
+            }
             const result = await handleRpc(method, rpcParams, desktopPage);
             const extraHeaders = {};
             let cleanResult = result;
@@ -23379,7 +23595,7 @@ const server = http.createServer(async (req, res) => {
             }
         } catch (err) {
             const status = typeof err?.status === 'number' ? err.status : 500;
-            if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress') {
+            if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress' && err?.code !== 'admin_gate_locked') {
                 try {
                     const isAccountRpc = String(rpcMethod || '').startsWith('accounts_');
                     const telemetryParams = (rpcMethod === 'cloud_sync_login' || rpcMethod === 'admin_gate_login')
@@ -24024,6 +24240,8 @@ export const __serverTestHooks = {
     getProxyProbeProtocolOrder,
     proxyEndpointMatches,
     diagnoseProxyTarget,
+    probeSocks5UdpStunExitIpv4,
+    socks5UdpStunCache,
     shouldDisableAutoRestartWatcher,
     verifyInternalTokenHeader,
     assertPublicProxyHostForCloud,
@@ -24047,6 +24265,8 @@ export const __serverTestHooks = {
     clearAdminGateSession,
     resetAdminGateRateLimitForTests,
     ADMIN_GATE_SESSION_TTL_MS,
+    getCloudSyncSessionCookie,
+    setCloudSyncSessionCookie,
     loadState,
     saveState,
     flushPendingStateSync,

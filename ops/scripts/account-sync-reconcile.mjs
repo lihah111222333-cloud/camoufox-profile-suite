@@ -223,7 +223,32 @@ export async function reconcileAccounts({
             )
         );
 
-        if (missingAccount || missingCreds) {
+        if (srv && (localChangedSinceSync || serverChangedSinceSync)) {
+            // Priority 1: Existing server account has local or remote credential drift since last sync.
+            // NEVER auto-push or overwrite server credentials (even if another credential field is missing on server),
+            // and NEVER advance nextFps[email] baseline so subsequent runs keep alerting until operator resolves.
+            conflicts.push({
+                email,
+                reason: localChangedSinceSync && serverChangedSinceSync
+                    ? 'both_local_and_server_credentials_changed_since_last_sync'
+                    : (serverChangedSinceSync
+                        ? 'server_credentials_changed_since_last_sync'
+                        : 'local_credentials_changed_since_last_sync'),
+                passwordChanged: Boolean(
+                    (localPasswordFp && prev?.passwordFp && localPasswordFp !== prev.passwordFp)
+                    || (srv?.passwordFp && prev?.serverPasswordFp && srv.passwordFp !== prev.serverPasswordFp)
+                ),
+                totpChanged: Boolean(
+                    (localTotpFp && prev?.totpFp && localTotpFp !== prev.totpFp)
+                    || (srv?.totpFp && prev?.serverTotpFp && srv.totpFp !== prev.serverTotpFp)
+                ),
+                rtChanged: Boolean(
+                    (localRtFp && prev?.rtFp && localRtFp !== prev.rtFp)
+                    || (srv?.rtFp && prev?.serverRtFp && srv.rtFp !== prev.serverRtFp)
+                ),
+                hasUnsyncedMissingCreds: missingCreds,
+            });
+        } else if (missingAccount || missingCreds) {
             missingOnServer.push({
                 email,
                 missingAccount,
@@ -260,28 +285,6 @@ export async function reconcileAccounts({
                     };
                 }
             }
-        } else if (localChangedSinceSync || serverChangedSinceSync) {
-            // Do NOT auto-overwrite existing server credentials on silent local or remote drift; flag for operator review
-            conflicts.push({
-                email,
-                reason: localChangedSinceSync && serverChangedSinceSync
-                    ? 'both_local_and_server_credentials_changed_since_last_sync'
-                    : (serverChangedSinceSync
-                        ? 'server_credentials_changed_since_last_sync'
-                        : 'local_credentials_changed_since_last_sync'),
-                passwordChanged: Boolean(
-                    (localPasswordFp && prev?.passwordFp && localPasswordFp !== prev.passwordFp)
-                    || (srv?.passwordFp && prev?.serverPasswordFp && srv.passwordFp !== prev.serverPasswordFp)
-                ),
-                totpChanged: Boolean(
-                    (localTotpFp && prev?.totpFp && localTotpFp !== prev.totpFp)
-                    || (srv?.totpFp && prev?.serverTotpFp && srv.totpFp !== prev.serverTotpFp)
-                ),
-                rtChanged: Boolean(
-                    (localRtFp && prev?.rtFp && localRtFp !== prev.rtFp)
-                    || (srv?.rtFp && prev?.serverRtFp && srv.rtFp !== prev.serverRtFp)
-                ),
-            });
         } else {
             matched.push({ email, accountId: srv.accountId, primaryDeviceId: srv.primaryDeviceId });
             nextFps[email] = {

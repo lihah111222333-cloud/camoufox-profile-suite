@@ -48,10 +48,37 @@ function resolveAppVersion() {
 
 const APP_VERSION = resolveAppVersion();
 
+const clientSessionCookies = new Map();
+
+function normalizeClientServerKey(serverUrl) {
+    return String(serverUrl || '').trim().replace(/\/+$/, '');
+}
+
+export function getClientCloudSessionCookie(serverUrl) {
+    const key = normalizeClientServerKey(serverUrl);
+    if (!key) return '';
+    return clientSessionCookies.get(key) || '';
+}
+
+export function setClientCloudSessionCookie(serverUrl, cookiePair) {
+    const key = normalizeClientServerKey(serverUrl);
+    if (!key) return;
+    const trimmed = String(cookiePair || '').trim();
+    if (!trimmed) {
+        clientSessionCookies.delete(key);
+    } else {
+        clientSessionCookies.set(key, trimmed);
+    }
+}
+
 const clientAppUpdater = createDesktopAppUpdater({
     edition: 'client',
     currentVersion: APP_VERSION,
     getCloudConfig: () => loadClientState().cloudConfig,
+    getAuthCredentials: (serverUrl) => ({
+        cookie: getClientCloudSessionCookie(serverUrl || loadClientState().cloudConfig.serverUrl)
+    }),
+    requireAuth: true,
     baseDir: __dirname,
     getActiveProfilesCount: () => 0
 });
@@ -344,6 +371,20 @@ async function handleClientRpc(method, params = {}) {
             };
 
         case 'check_update': {
+            if (!getClientCloudSessionCookie(state.cloudConfig.serverUrl)) {
+                return {
+                    current: APP_VERSION,
+                    latest: null,
+                    url: null,
+                    download: null,
+                    notes: null,
+                    status: 'unauthenticated',
+                    code: 'update_auth_required',
+                    message: '未认证：请先登录云端账号后再检查与下载更新。',
+                    edition: 'client',
+                    asset: null
+                };
+            }
             try {
                 const res = await clientAppUpdater.checkUpdate({
                     allowAutoKnock: params?.allowAutoKnock !== false
@@ -373,6 +414,12 @@ async function handleClientRpc(method, params = {}) {
         }
 
         case 'install_update': {
+            if (!getClientCloudSessionCookie(state.cloudConfig.serverUrl)) {
+                throw Object.assign(
+                    new Error('未认证：请先登录云端账号后再下载安装更新。'),
+                    { status: 401, code: 'update_auth_required' }
+                );
+            }
             try {
                 return await clientAppUpdater.installUpdate();
             } catch (err) {
@@ -444,10 +491,14 @@ async function handleClientRpc(method, params = {}) {
         }
 
         case 'cloud_save_config': {
+            const prevServerUrl = state.cloudConfig.serverUrl;
             const next = normalizeCloudConfig({
                 ...state.cloudConfig,
                 ...(params?.config && typeof params.config === 'object' ? params.config : params)
             });
+            if (prevServerUrl && normalizeClientServerKey(prevServerUrl) !== normalizeClientServerKey(next.serverUrl)) {
+                setClientCloudSessionCookie(prevServerUrl, '');
+            }
             state.cloudConfig = next;
             saveClientState(state);
             const parsed = decodeKnockToken(next.knockToken);
@@ -618,7 +669,10 @@ export const server = http.createServer(async (req, res) => {
         proxyCloudHttpRequest(req, res, {
             serverUrl: state.cloudConfig.serverUrl,
             tlsFingerprintSha256: state.cloudConfig.tlsFingerprintSha256,
-            proxyPrefix: '/cloud-proxy'
+            proxyPrefix: '/cloud-proxy',
+            onCloudSessionCookie: (cookiePair) => {
+                setClientCloudSessionCookie(state.cloudConfig.serverUrl, cookiePair);
+            }
         });
         return;
     }

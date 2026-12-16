@@ -7,6 +7,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import WebSocket from 'ws';
 import {
     createCloudDb,
@@ -942,6 +943,141 @@ test('cloud gateway mounts admin hot-update endpoints and authenticated client r
     }
 });
 
+test('legacy updater bootstrap is off by default, version-capped, and does not open other authenticated endpoints', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-legacy-upd-'));
+    const appRoot = path.join(tmpDir, 'app');
+    const dataDir = path.join(tmpDir, 'data');
+    const dbPath = path.join(dataDir, 'cloud.sqlite');
+    const credsPath = path.join(dataDir, 'admin.json');
+    fs.mkdirSync(path.join(appRoot, 'cloud-server', 'public'), { recursive: true });
+    fs.mkdirSync(path.join(appRoot, 'desktop'), { recursive: true });
+    fs.writeFileSync(path.join(appRoot, 'desktop', 'package.json'), JSON.stringify({ name: 'desktop', version: '1.1.62' }));
+    fs.writeFileSync(path.join(appRoot, 'cloud-server', 'public', 'index.html'), '<h1>test</h1>\n');
+    const releasesDir = path.join(dataDir, 'releases');
+    fs.mkdirSync(releasesDir, { recursive: true });
+    const adminFile = 'Camoufox-Studio-patch-1.1.62.tar.gz';
+    const adminBuf = Buffer.from('ADMIN-PATCH-1.1.62-BYTES');
+    fs.writeFileSync(path.join(releasesDir, adminFile), adminBuf);
+    const adminSha = crypto.createHash('sha256').update(adminBuf).digest('hex');
+    const publishedAt = '2026-12-14T00:00:00.000Z';
+    const manifest = {
+        version: '1.1.62',
+        notes: 'bootstrap',
+        publishedAt,
+        publishedBy: 'test',
+        editions: {
+            admin: {
+                edition: 'admin',
+                version: '1.1.62',
+                notes: 'bootstrap',
+                publishedAt,
+                publishedBy: 'test',
+                platforms: {
+                    'macos-arm64': {
+                        filename: adminFile,
+                        edition: 'admin',
+                        platform: 'macos-arm64',
+                        kind: 'app-patch',
+                        size: adminBuf.length,
+                        sha256: adminSha,
+                        uploadedAt: publishedAt,
+                        uploadedBy: 'test',
+                        downloadPath: '/api/releases/download/' + adminFile
+                    }
+                }
+            },
+            client: {
+                edition: 'client',
+                version: '1.1.62',
+                notes: 'bootstrap',
+                publishedAt,
+                publishedBy: 'test',
+                platforms: {}
+            }
+        }
+    };
+    fs.writeFileSync(path.join(releasesDir, 'latest.json'), JSON.stringify(manifest));
+
+    const prevBootstrap = process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP;
+    const prevMax = process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION;
+    const prevUntil = process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL;
+    delete process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP;
+    delete process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION;
+    delete process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL;
+
+    const gateway = createCloudGateway({
+        appRoot,
+        dataDir,
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: {
+            getSession: () => null,
+            listSessions: () => [],
+            registerWsClient: () => true,
+            disconnectUserSockets: () => {},
+            startStreamSession: async () => { throw new Error('unused'); },
+            stopStreamSession: async () => ({ stopped: true }),
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        backendRpc: async () => []
+    });
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.server.address().port}`;
+    try {
+        // Default behavior stays strict: no session => 401 for releases.
+        let res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 401);
+
+        process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP = '1';
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 200);
+        const latestJson = await res.json();
+        assert.equal(latestJson.release.version, '1.1.62');
+
+        res = await fetch(`${base}/api/releases/download/${adminFile}`);
+        assert.equal(res.status, 200);
+        assert.deepEqual(Buffer.from(await res.arrayBuffer()), adminBuf);
+
+        res = await fetch(`${base}/api/admin/update/status`);
+        assert.equal(res.status, 401, 'legacy bootstrap must not open unrelated authenticated endpoints');
+
+        // A newer release than the cap stays strictly authenticated.
+        manifest.editions.admin.version = '1.1.63';
+        fs.writeFileSync(path.join(releasesDir, 'latest.json'), JSON.stringify(manifest));
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 401);
+        res = await fetch(`${base}/api/releases/download/${adminFile}`);
+        assert.equal(res.status, 401);
+
+        process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION = '1.1.63';
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 200);
+
+        // Expired or malformed expiry must close the bridge even while the flag is on.
+        process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL = new Date(Date.now() - 1000).toISOString();
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 401);
+        process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL = 'not-a-date';
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 401);
+        process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL = new Date(Date.now() + 60_000).toISOString();
+        res = await fetch(`${base}/api/releases/latest?edition=admin`);
+        assert.equal(res.status, 200);
+    } finally {
+        await gateway.close();
+        if (prevBootstrap === undefined) delete process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP;
+        else process.env.CAMOUFOX_LEGACY_UPDATER_BOOTSTRAP = prevBootstrap;
+        if (prevMax === undefined) delete process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION;
+        else process.env.CAMOUFOX_LEGACY_UPDATER_MAX_VERSION = prevMax;
+        if (prevUntil === undefined) delete process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL;
+        else process.env.CAMOUFOX_LEGACY_UPDATER_UNTIL = prevUntil;
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
 test('sub-account with edit_proxy can manage proxies unredacted (GET/POST/batch/check/DELETE + 409 guard), while view-only sub-account gets 403', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-cloud-subproxy-'));
     const dbPath = path.join(tmpDir, 'cloud.sqlite');
@@ -1170,6 +1306,528 @@ test('sub-account with edit_proxy can manage proxies unredacted (GET/POST/batch/
             headers: { 'Content-Type': 'application/json', Origin: base, Cookie: creatorCookie },
             body: JSON.stringify({ name: 'NoPerm', kind: 'socks5', host: '1.1.1.2', port: 1080 })
         })).status, 403);
+    } finally {
+        await gateway.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('banned account subsequent requests (token, login, telemetry, WS) automatically blacklist client IP and invoke firewall hook', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-ban-ip-test-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const credsPath = path.join(tmpDir, 'admin.json');
+    const firewallEvents = [];
+
+    const gateway = createCloudGateway({
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        trustProxy: true,
+        backendRpc: async (method) => {
+            if (method === 'projects') return [{ id: 'proj-1', name: 'VN', profile_count: 0 }];
+            if (method === 'profiles') return [];
+            if (method === 'proxies') return [];
+            if (method === 'presets') return [];
+            return {};
+        },
+        streamManager: {
+            listSessions: () => [],
+            getSession: () => null,
+            hasPendingStarts: () => false,
+            disconnectUserSockets: () => {},
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        onIpBlacklistChange: ({ action, ip, family }) => {
+            firewallEvents.push({ action, ip, family });
+        }
+    });
+
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const port = gateway.server.address().port;
+    const base = `http://127.0.0.1:${port}`;
+    const adminCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+
+    try {
+        const adminIp = '198.51.100.1';
+        const adminLogin = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ username: adminCreds.username, password: adminCreds.password })
+        });
+        assert.equal(adminLogin.status, 200);
+        const adminCookie = adminLogin.headers.get('set-cookie').split(';')[0];
+
+        // Owner cannot be banned
+        const banOwnerRes = await fetch(`${base}/api/admin/users/${gateway.boot.user.id}`, {
+            method: 'PATCH',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ banned: true })
+        });
+        assert.equal(banOwnerRes.status, 400);
+
+        // Create sub-account ("越南") and log in to obtain a valid session cookie
+        const subCreateRes = await fetch(`${base}/api/admin/users`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ display_name: '越南' })
+        });
+        assert.equal(subCreateRes.status, 201);
+        const subCreated = await subCreateRes.json();
+        const subUser = subCreated.user;
+        const subCreds = subCreated.credentials;
+
+        const subLogin1 = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': '203.0.113.10'
+            },
+            body: JSON.stringify({ username: subCreds.username, password: subCreds.password })
+        });
+        assert.equal(subLogin1.status, 200);
+        const subCookie = subLogin1.headers.get('set-cookie').split(';')[0];
+
+        // Admin bans the sub-account
+        const banSubRes = await fetch(`${base}/api/admin/users/${subUser.id}`, {
+            method: 'PATCH',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ banned: true, banReason: '违规操作封禁' })
+        });
+        assert.equal(banSubRes.status, 200);
+        const bannedJson = await banSubRes.json();
+        assert.equal(bannedJson.user.banned, 1);
+        assert.equal(bannedJson.user.disabled, 1);
+
+        // 1) Banned user sends a request with their old saved cookie from IP A -> IP A gets auto-blacklisted!
+        const ipA = '203.0.113.55';
+        const staleReq = await fetch(`${base}/api/auth/me`, {
+            headers: {
+                Cookie: subCookie,
+                'X-Forwarded-For': ipA
+            }
+        });
+        assert.equal(staleReq.status, 403);
+        const staleJson = await staleReq.json();
+        assert.equal(staleJson.code, 'ACCOUNT_BANNED');
+        assert.equal(staleJson.ipBlacklisted, true);
+        assert.ok(firewallEvents.some((e) => e.action === 'ban' && e.ip === ipA));
+
+        // Subsequent request from IP A (even without any cookie, e.g. GET /api/health or GET /) is immediately blocked with 403 IP_BLACKLISTED
+        const healthFromIpA = await fetch(`${base}/api/health`, {
+            headers: { 'X-Forwarded-For': ipA }
+        });
+        assert.equal(healthFromIpA.status, 403);
+        assert.equal((await healthFromIpA.json()).code, 'IP_BLACKLISTED');
+
+        // 2) Banned user tries to log in from a new IP B (even with wrong password!) -> IP B gets auto-blacklisted!
+        const ipB = '198.51.100.77';
+        const reloginRes = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': ipB
+            },
+            body: JSON.stringify({ username: subCreds.username, password: 'WrongPassword999!' })
+        });
+        assert.equal(reloginRes.status, 403);
+        const reloginJson = await reloginRes.json();
+        assert.equal(reloginJson.code, 'ACCOUNT_BANNED');
+        assert.equal(reloginJson.ipBlacklisted, true);
+        assert.ok(firewallEvents.some((e) => e.action === 'ban' && e.ip === ipB));
+
+        const indexFromIpB = await fetch(`${base}/`, {
+            headers: { 'X-Forwarded-For': ipB }
+        });
+        assert.equal(indexFromIpB.status, 403);
+
+        // 3) Banned user's desktop client uploads telemetry logs from IP C -> IP C gets auto-blacklisted!
+        const ipC = '203.0.113.99';
+        const telRes = await fetch(`${base}/api/telemetry/logs`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': ipC
+            },
+            body: JSON.stringify({
+                username: subCreds.username,
+                edition: 'client',
+                logs: [{ source: 'client', content: 'boot check' }]
+            })
+        });
+        assert.equal(telRes.status, 403);
+        assert.ok(firewallEvents.some((e) => e.action === 'ban' && e.ip === ipC));
+
+        // 4) WebSocket upgrade from blacklisted IP A or carrying banned subCookie from IP D -> rejected & IP D blacklisted
+        const ipD = '203.0.113.120';
+        await new Promise((resolve) => {
+            const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/vnc/prof-1`, {
+                headers: {
+                    Origin: base,
+                    Cookie: subCookie,
+                    'X-Forwarded-For': ipD
+                }
+            });
+            ws.on('unexpected-response', (_req, res) => {
+                assert.equal(res.statusCode, 403);
+                ws.terminate();
+                resolve();
+            });
+            ws.on('error', () => resolve());
+        });
+        assert.ok(firewallEvents.some((e) => e.action === 'ban' && e.ip === ipD));
+
+        // 5) Admin inspects blacklist, cannot blacklist own IP, can unban IP A, and can unban sub-account
+        const listRes = await fetch(`${base}/api/admin/ip-blacklist`, {
+            headers: { Cookie: adminCookie, 'X-Forwarded-For': adminIp }
+        });
+        assert.equal(listRes.status, 200);
+        const listJson = await listRes.json();
+        const blockedSet = new Set(listJson.items.map((x) => x.ip));
+        assert.ok(blockedSet.has(ipA));
+        assert.ok(blockedSet.has(ipB));
+        assert.ok(blockedSet.has(ipC));
+        assert.ok(blockedSet.has(ipD));
+
+        const selfBanRes = await fetch(`${base}/api/admin/ip-blacklist`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ ip: adminIp })
+        });
+        assert.equal(selfBanRes.status, 400);
+
+        const unbanIpARes = await fetch(`${base}/api/admin/ip-blacklist/${encodeURIComponent(ipA)}`, {
+            method: 'DELETE',
+            headers: {
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            }
+        });
+        assert.equal(unbanIpARes.status, 200);
+        assert.ok(firewallEvents.some((e) => e.action === 'unban' && e.ip === ipA));
+
+        const healthAfterUnban = await fetch(`${base}/api/health`, {
+            headers: { 'X-Forwarded-For': ipA }
+        });
+        assert.equal(healthAfterUnban.status, 200);
+
+        // Unban sub-account -> can log in again from unbanned IP A
+        const unbanUserRes = await fetch(`${base}/api/admin/users/${subUser.id}`, {
+            method: 'PATCH',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                Cookie: adminCookie,
+                'X-Forwarded-For': adminIp
+            },
+            body: JSON.stringify({ banned: false })
+        });
+        assert.equal(unbanUserRes.status, 200);
+        const reloginAfterUnban = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Origin: base,
+                'X-Forwarded-For': ipA
+            },
+            body: JSON.stringify({ username: subCreds.username, password: subCreds.password })
+        });
+        assert.equal(reloginAfterUnban.status, 200);
+    } finally {
+        await gateway.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('user-edition profile proxy check, 6-source diagnosis, and QR endpoint enforce per-profile permissions and public/index.html parses cleanly', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-user-ip-qr-'));
+    const dbPath = path.join(tmpDir, 'cloud.sqlite');
+    const credsPath = path.join(tmpDir, 'admin.json');
+
+    const mockReputation = {
+        schemaVersion: 2,
+        ip: '103.100.109.243',
+        overallScore: 91,
+        grade: 'A',
+        recommendation: 'adopt',
+        verdictLabelZh: '推荐采用',
+        verdictReasonZh: '原生住宅 IP，6 源未见黑名单',
+        shortReasonZh: '原生 · 住宅',
+        sourcesAvailable: 6,
+        sourcesTotal: 6,
+        checkedAt: new Date().toISOString(),
+        providers: {
+            ippure: { status: 'ok', score: 92, summaryZh: '原生住宅 · 风险 8/100', details: { isResidential: true, isNative: true, fraudScore: 8 } },
+            ping0: { status: 'ok', score: 90, summaryZh: '家庭宽带 · 风控 10%', details: { ipType: 'residential', isNative: true, riskPercent: 10 } }
+        }
+    };
+    const mockProxies = [
+        {
+            id: 'px-ph-1',
+            name: '103.100.109.243:9255',
+            kind: 'socks5',
+            host: '103.100.109.243',
+            port: 9255,
+            username: 'ph-user',
+            password: 'ph-secret-password',
+            last_country: 'PH',
+            last_ip: '103.100.109.243',
+            last_timezone: 'Asia/Manila',
+            last_reputation: mockReputation
+        }
+    ];
+    const mockProfiles = [
+        {
+            id: 'prof-ph-1',
+            serial_number: 1,
+            name: 'PH-运营01',
+            project_id: 'proj-a',
+            project_name: '东南亚组',
+            persona_id: 'win-desktop-i5-12400f-rtx3060-16g',
+            proxy_id: 'px-ph-1',
+            proxy: {
+                id: 'px-ph-1',
+                name: '103.100.109.243:9255',
+                kind: 'socks5',
+                display: 'socks5://103.100.109.243:9255',
+                country: 'PH',
+                last_ip: '103.100.109.243',
+                last_timezone: 'Asia/Manila',
+                last_reputation: null
+            },
+            allow_no_proxy: false
+        },
+        {
+            id: 'prof-no-px',
+            serial_number: 2,
+            name: '未绑代理环境',
+            project_id: 'proj-a',
+            project_name: '东南亚组',
+            persona_id: 'win-desktop-i5-12400f-rtx3060-16g',
+            proxy_id: null,
+            proxy: null,
+            allow_no_proxy: false
+        }
+    ];
+
+    const gateway = createCloudGateway({
+        dbPath,
+        credentialsFile: credsPath,
+        useTls: false,
+        disableDirectEgress: true,
+        streamManager: {
+            getSession: () => null,
+            listSessions: () => [],
+            registerWsClient: () => true,
+            disconnectUserSockets: () => {},
+            startStreamSession: async () => { throw new Error('unused'); },
+            stopStreamSession: async () => ({ stopped: true }),
+            terminateUserSessions: async () => [],
+            shutdownAll: async () => {}
+        },
+        backendRpc: async (method, params) => {
+            if (method === 'projects') {
+                return [
+                    { id: 'proj-a', name: '东南亚组', profile_count: 2 },
+                    { id: 'proj-b', name: '其他组', profile_count: 0 }
+                ];
+            }
+            if (method === 'proxies') return mockProxies;
+            if (method === 'profiles') return mockProfiles;
+            if (method === 'check_proxy') {
+                assert.equal(params.proxyId, 'px-ph-1');
+                mockProfiles[0].proxy.last_reputation = mockReputation;
+                return {
+                    ok: true,
+                    ip: '103.100.109.243',
+                    country: 'PH',
+                    city: 'Manila',
+                    timezone: 'Asia/Manila',
+                    org: 'PLDT',
+                    ms: 128,
+                    reputation: mockReputation
+                };
+            }
+            if (method === 'diagnose_proxy') {
+                assert.equal(params.proxyId, 'px-ph-1');
+                return {
+                    ok: true,
+                    steps: [
+                        { step: 'connect', ok: true, detail: '103.100.109.243:9255', ms: 120 },
+                        { step: 'exit', ok: true, detail: '103.100.109.243 (PH)', ms: 210 },
+                        { step: 'reputation', ok: true, detail: '91/100 · A', ms: 420 }
+                    ],
+                    exit: {
+                        ip: '103.100.109.243',
+                        country: 'PH',
+                        region: 'NCR',
+                        city: 'Manila',
+                        timezone: 'Asia/Manila',
+                        org: 'AS9299 PLDT'
+                    },
+                    notes: [],
+                    reputation: mockReputation
+                };
+            }
+            return { ok: true };
+        }
+    });
+
+    await new Promise((resolve) => gateway.server.listen(0, '127.0.0.1', resolve));
+    const base = `http://127.0.0.1:${gateway.server.address().port}`;
+
+    try {
+        const ownerCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        const login = async (creds) => {
+            const r = await fetch(`${base}/api/auth/login`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Origin: base },
+                body: JSON.stringify(creds)
+            });
+            assert.equal(r.status, 200);
+            return r.headers.get('set-cookie').split(';')[0];
+        };
+        const ownerCookie = await login(ownerCreds);
+        const createUser = async (payload) => {
+            const r = await fetch(`${base}/api/admin/users`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', Origin: base, Cookie: ownerCookie },
+                body: JSON.stringify(payload)
+            });
+            assert.equal(r.status, 201);
+            return r.json();
+        };
+
+        // Operator (view + launch) in proj-a, strict viewer (view only) in proj-a, and outsider in proj-b
+        const operator = await createUser({
+            display_name: 'OperatorA',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-a', perms: ['view', 'launch'] }]
+        });
+        const strictViewer = await createUser({
+            display_name: 'StrictViewerA',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-a', perms: ['view'] }]
+        });
+        const outsider = await createUser({
+            display_name: 'OutsiderB',
+            role: 'member',
+            project_grants: [{ project_id: 'proj-b', perms: ['view', 'launch'] }]
+        });
+
+        const operatorCookie = await login(operator.credentials);
+        const strictViewerCookie = await login(strictViewer.credentials);
+        const outsiderCookie = await login(outsider.credentials);
+
+        // 1. Operator can check profile proxy IP & 6-source reputation and run full diagnosis
+        const checkRes = await fetch(`${base}/api/profiles/prof-ph-1/check-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: operatorCookie }
+        });
+        assert.equal(checkRes.status, 200);
+        const checkJson = await checkRes.json();
+        assert.equal(checkJson.result.ip, '103.100.109.243');
+        assert.equal(checkJson.result.country, 'PH');
+        assert.equal(checkJson.result.reputation.overallScore, 91);
+
+        const diagRes = await fetch(`${base}/api/profiles/prof-ph-1/diagnose-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: operatorCookie }
+        });
+        assert.equal(diagRes.status, 200);
+        const diagJson = await diagRes.json();
+        assert.equal(diagJson.report.ok, true);
+        assert.equal(diagJson.report.exit.ip, '103.100.109.243');
+        assert.equal(diagJson.report.steps.length, 3);
+
+        // 2. Operator (with launch perm) can fetch profile's proxy QR payload & audit is recorded
+        const qrRes = await fetch(`${base}/api/profiles/prof-ph-1/proxy-qr`, {
+            headers: { Cookie: operatorCookie }
+        });
+        assert.equal(qrRes.status, 200);
+        const qrJson = await qrRes.json();
+        assert.equal(qrJson.proxy.kind, 'socks5');
+        assert.equal(qrJson.proxy.host, '103.100.109.243');
+        assert.equal(qrJson.proxy.port, 9255);
+        assert.equal(qrJson.proxy.username, 'ph-user');
+        assert.equal(qrJson.proxy.password, 'ph-secret-password');
+        assert.equal(qrJson.proxy.country, 'PH');
+
+        // 3. Profile without proxy returns 400
+        assert.equal((await fetch(`${base}/api/profiles/prof-no-px/check-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: operatorCookie }
+        })).status, 400);
+        assert.equal((await fetch(`${base}/api/profiles/prof-no-px/proxy-qr`, {
+            headers: { Cookie: operatorCookie }
+        })).status, 400);
+
+        // 4. Strict viewer (view only, NO launch/edit_proxy/reveal_secrets) CAN check IP (no creds leaked), but CANNOT export proxy QR (403)
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/check-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: strictViewerCookie }
+        })).status, 200);
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/proxy-qr`, {
+            headers: { Cookie: strictViewerCookie }
+        })).status, 403);
+
+        // 5. Outsider from another project gets 403 on check-proxy, diagnose-proxy, and proxy-qr
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/check-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: outsiderCookie }
+        })).status, 403);
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/diagnose-proxy`, {
+            method: 'POST',
+            headers: { Origin: base, Cookie: outsiderCookie }
+        })).status, 403);
+        assert.equal((await fetch(`${base}/api/profiles/prof-ph-1/proxy-qr`, {
+            headers: { Cookie: outsiderCookie }
+        })).status, 403);
+
+        // 6. Verify /shared/proxy-qr.mjs is served and public/index.html imports it cleanly
+        const sharedModRes = await fetch(`${base}/shared/proxy-qr.mjs`);
+        assert.equal(sharedModRes.status, 200);
+        const sharedModText = await sharedModRes.text();
+        assert.ok(sharedModText.includes('export function encodeQrMatrix'));
+        assert.ok(sharedModText.includes('export function buildProxyShareUri'));
+
+        const html = fs.readFileSync(path.resolve('ops/cloud-server/public/index.html'), 'utf8');
+        const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
+        assert.ok(scriptMatch, 'Expected single inline <script> in public/index.html');
+        assert.doesNotThrow(() => new vm.Script(scriptMatch[1]));
+        assert.ok(html.includes('/shared/proxy-qr.mjs'));
+        assert.ok(html.includes('data-action="check-profile-proxy"'));
+        assert.ok(html.includes('data-action="open-profile-proxy-qr"'));
+        assert.ok(html.includes('data-action="open-profile-net-report"'));
     } finally {
         await gateway.close();
         fs.rmSync(tmpDir, { recursive: true, force: true });

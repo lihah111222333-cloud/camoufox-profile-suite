@@ -38,7 +38,22 @@ function redactMessage(msg) {
         .replace(/cfx_m_[A-Za-z0-9_-]+/gi, '[REDACTED_TOKEN]')
         .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
         .replace(/1\/\/[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
-        .replace(/ya29\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]');
+        .replace(/ya29\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]')
+        .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
+        .replace(/otpauth:\/\/[^\s"'`]+/gi, '[REDACTED]')
+        .replace(/((?:socks5h?|https?):\/\/[^:\s"'`/@]+:)([^@\s"'`]+)(@)/gi, '$1[REDACTED]$3')
+        .replace(
+            /(\b(?:SID|HSID|SSID|APISID|SAPISID|LSID|SIDCC|__Secure-[13]P(?:SID|APISID|SIDTS|SIDCC))\s*=\s*)([^\s"';,&}\]]+)/g,
+            '$1[REDACTED]'
+        )
+        .replace(
+            /(["']?(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)["']?\s*[:=]\s*["'])([^"']*)(["'])/gi,
+            '$1[REDACTED]$3'
+        )
+        .replace(
+            /(\b(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)\s*[:=]\s*)(?!["']|\[REDACTED)([^\s"',;}\]]+)/gi,
+            '$1[REDACTED]'
+        );
 }
 
 function writeLeaseGuardFile(guardFile, payload) {
@@ -259,7 +274,11 @@ export async function runSessionKeeper(jobConfig, { vaultClient = null } = {}) {
                 const isRevoked =
                     err?.code === VAULT_ERROR_CODES.LEASE_REVOKED ||
                     err?.code === 'lease_revoked' ||
+                    err?.code === VAULT_ERROR_CODES.TOKEN_REVOKED ||
+                    err?.code === VAULT_ERROR_CODES.FORBIDDEN_SCOPE ||
+                    err?.code === VAULT_ERROR_CODES.FORBIDDEN_EDITION ||
                     err?.status === 401 ||
+                    err?.status === 403 ||
                     err?.status === 404 ||
                     err?.status === 410 ||
                     (err?.status === 409 && /revoked|fencing/i.test(String(err?.code || err?.message || '')));

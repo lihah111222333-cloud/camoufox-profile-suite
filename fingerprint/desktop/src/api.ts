@@ -82,6 +82,9 @@ export interface IpReputationReport {
     ippure?: IpReputationProviderResult | null;
     ping0?: IpReputationProviderResult | null;
     scamalytics?: IpReputationProviderResult | null;
+    ipqs?: IpReputationProviderResult | null;
+    trustip?: IpReputationProviderResult | null;
+    browserleaks?: IpReputationProviderResult | null;
     spamhaus?: IpReputationProviderResult | null;
     whoer?: IpReputationProviderResult | null;
     skk?: IpReputationProviderResult | null;
@@ -1291,7 +1294,8 @@ export const api = {
     url: string | null;
     download: string | null;
     notes: string | null;
-    status: "current" | "available" | "unpublished" | "unreachable";
+    status: "current" | "available" | "unpublished" | "unreachable" | "unauthenticated";
+    code?: string | null;
     message: string | null;
   }> =>
     isDesktop
@@ -1812,6 +1816,8 @@ export const api = {
     confirm = true,
   ): Promise<AccountSecretRevealResult> =>
     cmd<AccountSecretRevealResult>("accounts_secret_reveal", { email, field, confirm }),
+  accountsSetUsed: (email: string, used: boolean): Promise<AccountUsedResult> =>
+    cmd<AccountUsedResult>("accounts_set_used", { email, used }),
   accountsActionRun: (params: {
     email: string;
     action: "open_browser";
@@ -2609,6 +2615,9 @@ export interface AccountManagerItem {
   requiresLaunchConfirm: boolean;
   canLaunch: boolean;
   launchDisabledReason: string | null;
+  createdAt?: string | null;
+  used?: boolean;
+  usedAt?: string | null;
   lastCheckedAt: string | null;
   remoteLease?: AccountRemoteLeaseInfo | null;
   dirtyOffline?: AccountOfflineDirtyInfo | null;
@@ -2662,6 +2671,12 @@ export interface AccountSecretRevealResult {
   value: string;
   secondsRemaining?: number;
   expiresInMs: number;
+}
+
+export interface AccountUsedResult {
+  email: string;
+  used: boolean;
+  usedAt: string | null;
 }
 
 export interface AccountActionRunResult {

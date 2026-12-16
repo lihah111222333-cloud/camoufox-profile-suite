@@ -110,6 +110,15 @@ export function CloudConsoleView({
             kind: "ok",
             text: res.message || (isZh ? `当前已是最新版本 (v${res.current})` : `Up to date (v${res.current})`),
           });
+        } else if (res.status === "unauthenticated") {
+          setMessage({
+            kind: "err",
+            text:
+              res.message ||
+              (isZh
+                ? "未认证：请先在下方云端控制台登录账号后再检查与下载更新。"
+                : "Authentication required: please sign in to the Cloud Console first to check or install updates."),
+          });
         } else {
           setMessage({
             kind: "err",
@@ -229,6 +238,20 @@ export function CloudConsoleView({
       // ignore if backend does not support cloud_local_status
     }
   }, []);
+
+  useEffect(() => {
+    const onMessage = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return;
+      const data = ev.data as { type?: string } | null;
+      if (data?.type === "camoufox:cloud-auth-ready") {
+        void runUpdateCheck(true);
+      } else if (data?.type === "camoufox:cloud-auth-logout") {
+        setAppUpdate(null);
+      }
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
+  }, [runUpdateCheck]);
 
   useEffect(() => {
     void refreshLocalStatus();

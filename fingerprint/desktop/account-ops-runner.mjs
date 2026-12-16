@@ -155,34 +155,27 @@ export const ENV_WHITELIST = Object.freeze([
 
 const SUPPORTED_ACTIONS = new Set(['open_browser']);
 
-const SECRET_PATTERNS = [
-    // Vault machine tokens (cfx_m_...)
-    /cfx_m_[A-Za-z0-9_-]+/gi,
-    // Authorization Bearer tokens
-    /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
-    // Google OAuth refresh tokens (1//...)
-    /1\/\/[A-Za-z0-9_-]{12,}/g,
-    // Google OAuth access tokens (ya29....)
-    /ya29\.[A-Za-z0-9._-]{12,}/g,
-    // JWT / id_token
-    /eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
-    // otpauth URI
-    /otpauth:\/\/[^\s"'`]+/gi,
-    // key=value or "key":"value" secret fields
-    /((?:password|passwd|totpSecret|totp_secret|otpauthUri|refresh_token|access_token|id_token|leaseToken|lease_token)\s*["']?\s*[:=]\s*["']?)([^\s"',;}\]]+)/gi
-];
-
 export function redactLogLine(line) {
-    let out = String(line || '');
-    for (let i = 0; i < SECRET_PATTERNS.length; i += 1) {
-        const re = SECRET_PATTERNS[i];
-        if (i === SECRET_PATTERNS.length - 1) {
-            out = out.replace(re, '$1[REDACTED]');
-        } else {
-            out = out.replace(re, '[REDACTED]');
-        }
-    }
-    return out;
+    return String(line || '')
+        .replace(/cfx_m_[A-Za-z0-9_-]+/gi, '[REDACTED]')
+        .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, '[REDACTED]')
+        .replace(/1\/\/[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
+        .replace(/ya29\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]')
+        .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
+        .replace(/otpauth:\/\/[^\s"'`]+/gi, '[REDACTED]')
+        .replace(/((?:socks5h?|https?):\/\/[^:\s"'`/@]+:)([^@\s"'`]+)(@)/gi, '$1[REDACTED]$3')
+        .replace(
+            /(\b(?:SID|HSID|SSID|APISID|SAPISID|LSID|SIDCC|__Secure-[13]P(?:SID|APISID|SIDTS|SIDCC))\s*=\s*)([^\s"';,&}\]]+)/g,
+            '$1[REDACTED]'
+        )
+        .replace(
+            /(["']?(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)["']?\s*[:=]\s*["'])([^"']*)(["'])/gi,
+            '$1[REDACTED]$3'
+        )
+        .replace(
+            /(\b(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)\s*[:=]\s*)(?!["']|\[REDACTED\])([^\s"',;}\]]+)/gi,
+            '$1[REDACTED]'
+        );
 }
 
 export function sanitizeDeviceId(deviceId) {

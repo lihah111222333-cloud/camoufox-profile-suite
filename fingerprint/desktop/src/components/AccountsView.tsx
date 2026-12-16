@@ -5,7 +5,7 @@
 // provides masked on-demand secret reveal (password / 2FA code & seed / RT),
 // and controlled open_browser launch/stop via account-ops-runner.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   api,
   ApiError,
@@ -104,6 +104,34 @@ function eligibilityBadge(item: AccountManagerItem): { text: string; color: stri
   return null;
 }
 
+function formatDateTime(iso: string | null | undefined): string {
+  if (!iso) return "—";
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return iso;
+  try {
+    return new Date(ts).toLocaleString("zh-CN", {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    return iso;
+  }
+}
+
+const CREDENTIAL_EXPORT_DELIMITER = "----";
+
+function canExportFullCredentials(item: AccountManagerItem): boolean {
+  return Boolean(item.hasPassword && item.has2fa && item.hasRt);
+}
+
+function credentialExportLine(item: AccountManagerItem, password: string, twoFaSecret: string, refreshToken: string): string {
+  return [item.email, password, twoFaSecret, refreshToken].join(CREDENTIAL_EXPORT_DELIMITER);
+}
+
 export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   const [data, setData] = useState<AccountManagerListResult | null>(null);
   const [jobs, setJobs] = useState<AccountActionJob[]>([]);
@@ -115,6 +143,11 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
   const [busyEmails, setBusyEmails] = useState<Set<string>>(new Set());
+  const [selectedEmails, setSelectedEmails] = useState<Set<string>>(new Set());
+  const [exportingEmails, setExportingEmails] = useState<Set<string>>(new Set());
+  const [batchExporting, setBatchExporting] = useState(false);
+  const [markingEmails, setMarkingEmails] = useState<Set<string>>(new Set());
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   const [farmPathDraft, setFarmPathDraft] = useState("");
   const [showPathConfig, setShowPathConfig] = useState(false);
@@ -253,6 +286,22 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
     });
   }, [data, query, filter]);
 
+  const selectedItems = useMemo(
+    () => filteredItems.filter((item) => selectedEmails.has(item.email)),
+    [filteredItems, selectedEmails],
+  );
+  const allVisibleSelected = filteredItems.length > 0 && selectedItems.length === filteredItems.length;
+  const someVisibleSelected = selectedItems.length > 0 && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) selectAllRef.current.indeterminate = someVisibleSelected;
+  }, [someVisibleSelected]);
+
+  // 搜索/筛选变化时清空跨筛选选择，避免不可见账号被一起导出。
+  useEffect(() => {
+    setSelectedEmails(new Set());
+  }, [query, filter]);
+
   const handleRefresh = async () => {
     setRefreshing(true);
     setNotice(null);
@@ -289,6 +338,152 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       else next.delete(email);
       return next;
     });
+  };
+
+  const toggleEmailSelection = (email: string) => {
+    setSelectedEmails((prev) => {
+      const next = new Set(prev);
+      if (next.has(email)) next.delete(email);
+      else next.add(email);
+      return next;
+    });
+  };
+
+  const toggleSelectAllVisible = () => {
+    setSelectedEmails((prev) => {
+      const next = new Set(prev);
+      for (const item of filteredItems) {
+        if (allVisibleSelected) next.delete(item.email);
+        else next.add(item.email);
+      }
+      return next;
+    });
+  };
+
+  const fetchFullCredentialLine = async (item: AccountManagerItem): Promise<string> => {
+    const [password, twoFa, refreshToken] = await Promise.all([
+      api.accountsSecretReveal(item.email, "password", true),
+      api.accountsSecretReveal(item.email, "totp_secret", true),
+      api.accountsSecretReveal(item.email, "refresh_token", true),
+    ]);
+    if (!password.value || !twoFa.value || !refreshToken.value) {
+      throw new Error("缺少完整的密码 / 2FA种子 / RT");
+    }
+    return credentialExportLine(item, password.value, twoFa.value, refreshToken.value);
+  };
+
+  const collectCredentialLines = async (items: AccountManagerItem[]) => {
+    const lines: string[] = [];
+    const skipped: string[] = [];
+    const failed: string[] = [];
+    for (const item of items) {
+      if (!canExportFullCredentials(item)) {
+        skipped.push(item.email);
+        continue;
+      }
+      try {
+        lines.push(await fetchFullCredentialLine(item));
+      } catch {
+        failed.push(item.email);
+      }
+    }
+    return { lines, skipped, failed };
+  };
+
+  const handleCopyFullCredentials = async (item: AccountManagerItem) => {
+    if (!canExportFullCredentials(item) || exportingEmails.has(item.email) || batchExporting) return;
+    setExportingEmails((prev) => new Set(prev).add(item.email));
+    setError(null);
+    setNotice(null);
+    try {
+      const line = await fetchFullCredentialLine(item);
+      await navigator.clipboard.writeText(line);
+      setNotice(`已复制 ${item.email} 的账号----密码----2FA种子----RT`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExportingEmails((prev) => {
+        const next = new Set(prev);
+        next.delete(item.email);
+        return next;
+      });
+    }
+  };
+
+  const handleCopySelected = async () => {
+    if (!selectedItems.length || batchExporting) return;
+    setBatchExporting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const { lines, skipped, failed } = await collectCredentialLines(selectedItems);
+      if (!lines.length) throw new Error("所选账号缺少完整的密码 / 2FA种子 / RT，未生成导出内容");
+      await navigator.clipboard.writeText(lines.join("\n"));
+      const extras = [
+        skipped.length ? `跳过 ${skipped.length} 个缺少完整凭据` : "",
+        failed.length ? `失败 ${failed.length} 个` : "",
+      ].filter(Boolean).join("，");
+      setNotice(`已复制 ${lines.length} 个账号的账密 + 2FA种子 + RT${extras ? `（${extras}）` : ""}`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBatchExporting(false);
+    }
+  };
+
+  const handleExportSelected = async () => {
+    if (!selectedItems.length || batchExporting) return;
+    setBatchExporting(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const { lines, skipped, failed } = await collectCredentialLines(selectedItems);
+      if (!lines.length) throw new Error("所选账号缺少完整的密码 / 2FA种子 / RT，未生成导出内容");
+      const blob = new Blob([lines.join("\n") + "\n"], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      const stamp = new Date().toISOString().replace(/[-:T]/g, "").slice(0, 14);
+      anchor.href = url;
+      anchor.download = `gmail-accounts-${stamp}.txt`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const extras = [
+        skipped.length ? `跳过 ${skipped.length} 个缺少完整凭据` : "",
+        failed.length ? `失败 ${failed.length} 个` : "",
+      ].filter(Boolean).join("，");
+      setNotice(`已导出 ${lines.length} 个账号到 TXT${extras ? `（${extras}）` : ""}`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBatchExporting(false);
+    }
+  };
+
+  const handleToggleUsed = async (item: AccountManagerItem) => {
+    if (markingEmails.has(item.email)) return;
+    setMarkingEmails((prev) => new Set(prev).add(item.email));
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await api.accountsSetUsed(item.email, !item.used);
+      setData((prev) => prev ? {
+        ...prev,
+        items: prev.items.map((entry) => entry.email === item.email
+          ? { ...entry, used: res.used, usedAt: res.usedAt }
+          : entry),
+      } : prev);
+      setNotice(res.used ? `已标记 ${item.email} 为已使用` : `已取消 ${item.email} 的已使用标记`);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMarkingEmails((prev) => {
+        const next = new Set(prev);
+        next.delete(item.email);
+        return next;
+      });
+    }
   };
 
   const dirtyItems = useMemo(
@@ -1052,6 +1247,44 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         </div>
       )}
 
+      {data?.configured && (
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", fontSize: 12 }}>
+          <span style={{ color: "var(--text-faint)" }}>已选 {selectedItems.length} 个</span>
+          <button
+            type="button"
+            className="ghost"
+            style={{ padding: "4px 9px", fontSize: 12 }}
+            disabled={!filteredItems.length}
+            onClick={toggleSelectAllVisible}
+          >
+            {allVisibleSelected ? "取消全选当前" : "全选当前"}
+          </button>
+          <button
+            type="button"
+            className="primary"
+            style={{ padding: "4px 10px", fontSize: 12 }}
+            disabled={!selectedItems.length || batchExporting}
+            onClick={() => void handleCopySelected()}
+            title="复制所选账号：账号----密码----2FA种子----RT"
+          >
+            {batchExporting ? "导出处理中…" : `复制所选 (${selectedItems.length})`}
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            style={{ padding: "4px 10px", fontSize: 12 }}
+            disabled={!selectedItems.length || batchExporting}
+            onClick={() => void handleExportSelected()}
+            title="导出所选账号到 TXT：账号----密码----2FA种子----RT"
+          >
+            导出所选 TXT
+          </button>
+          <span style={{ color: "var(--text-faint)" }}>
+            导出格式：账号----密码----2FA种子----RT
+          </span>
+        </div>
+      )}
+
       {/* Main table */}
       {loading ? (
         <div style={{ padding: 24, color: "var(--text-dim)" }}>正在只读加载账号与设备状态…</div>
@@ -1079,7 +1312,19 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                   zIndex: 1,
                 }}
               >
+                <th style={{ padding: "8px 4px", width: 28 }}>
+                  <input
+                    ref={selectAllRef}
+                    type="checkbox"
+                    aria-label="全选当前筛选账号"
+                    title="全选当前筛选结果"
+                    checked={allVisibleSelected}
+                    disabled={!filteredItems.length}
+                    onChange={toggleSelectAllVisible}
+                  />
+                </th>
                 <th style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>邮箱 / 阶段</th>
+                <th style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>创建时间</th>
                 <th style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>凭据（密码 / 2FA）</th>
                 <th style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>RT 与资格</th>
                 <th style={{ padding: "8px 10px", whiteSpace: "nowrap" }}>恢复手机</th>
@@ -1098,6 +1343,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                 const lease = leaseLabel(item.device.leaseStatus, item.device.leasePid, isActiveExternal);
                 const elig = eligibilityBadge(item);
                 const isBusy = busyEmails.has(item.email);
+                const canCopyFull = canExportFullCredentials(item);
                 const isRunningAny = Boolean(activeJobId) || isActiveExternal;
                 const logJobId = job?.jobId || (isActiveExternal && item.device.primaryNativeProfileId ? `external:${item.device.primaryNativeProfileId}` : null);
 
@@ -1109,6 +1355,16 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                       verticalAlign: "top",
                     }}
                   >
+                    {/* Selection */}
+                    <td style={{ padding: "8px 4px", verticalAlign: "top" }}>
+                      <input
+                        type="checkbox"
+                        aria-label={`选择 ${item.email}`}
+                        checked={selectedEmails.has(item.email)}
+                        onChange={() => toggleEmailSelection(item.email)}
+                      />
+                    </td>
+
                     {/* Email & stage */}
                     <td style={{ padding: "8px 10px", minWidth: 200 }}>
                       <div style={{ fontWeight: 600, fontFamily: "var(--mono)", fontSize: 12 }}>
@@ -1154,7 +1410,20 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                         {item.gmailOk === false && (
                           <span style={{ fontSize: 11, color: "var(--warn)" }}>Gmail 未就绪</span>
                         )}
+                        {item.used && (
+                          <span
+                            title={item.usedAt ? `已使用于 ${formatDateTime(item.usedAt)}` : "已标记已使用"}
+                            style={{ fontSize: 11, color: "var(--ok)", fontWeight: 600 }}
+                          >
+                            已使用
+                          </span>
+                        )}
                       </div>
+                    </td>
+
+                    {/* Created at */}
+                    <td style={{ padding: "8px 10px", whiteSpace: "nowrap", fontFamily: "var(--mono)", color: "var(--text-dim)" }} title={item.createdAt || ""}>
+                      {formatDateTime(item.createdAt)}
                     </td>
 
                     {/* Password & 2FA masked controls */}
@@ -1428,6 +1697,26 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                           type="button"
                           className="ghost"
                           style={{ padding: "4px 8px", fontSize: 11 }}
+                          disabled={!canCopyFull || exportingEmails.has(item.email) || batchExporting}
+                          onClick={() => void handleCopyFullCredentials(item)}
+                          title={canCopyFull ? "复制 账号----密码----2FA种子----RT" : "缺少密码 / 2FA种子 / RT，无法复制全套"}
+                        >
+                          {exportingEmails.has(item.email) ? "复制中…" : "复制全套"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          style={{ padding: "4px 8px", fontSize: 11 }}
+                          disabled={markingEmails.has(item.email)}
+                          onClick={() => void handleToggleUsed(item)}
+                          title={item.used ? "取消该账号的已使用标记" : "将该账号标记为已使用"}
+                        >
+                          {markingEmails.has(item.email) ? "处理中…" : item.used ? "取消已使用" : "标记已使用"}
+                        </button>
+                        <button
+                          type="button"
+                          className="ghost"
+                          style={{ padding: "4px 8px", fontSize: 11 }}
                           disabled={refreshing}
                           onClick={() => void handleRefresh()}
                           title="刷新账号与租约状态"
@@ -1479,7 +1768,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               })}
               {filteredItems.length === 0 && (
                 <tr>
-                  <td colSpan={9} style={{ padding: 24, textAlign: "center", color: "var(--text-faint)" }}>
+                  <td colSpan={11} style={{ padding: 24, textAlign: "center", color: "var(--text-faint)" }}>
                     没有匹配的账号记录
                   </td>
                 </tr>

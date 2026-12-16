@@ -320,20 +320,6 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    let off = false;
-    try {
-      off = localStorage.getItem("fury.update.auto") === "off";
-    } catch {
-      /* default: on */
-    }
-    if (off) return;
-    const check = () => api.checkUpdate().then(setUpdate, () => {});
-    void check();
-    const every = setInterval(check, 6 * 60 * 60 * 1000);
-    return () => clearInterval(every);
-  }, []);
-
-  useEffect(() => {
     return () => {
       if (updateFeedbackTimerRef.current) {
         clearTimeout(updateFeedbackTimerRef.current);
@@ -521,6 +507,12 @@ export function App() {
           text: isZh ? `已是最新 v${res.current}` : `Up to date v${res.current}`,
         });
         updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 5000);
+      } else if (res.status === "unauthenticated") {
+        setUpdateCheckFeedback({
+          kind: "err",
+          text: res.message || (isZh ? "请先登录认证账号后再检查与下载更新。" : "Sign in first to check and install updates."),
+        });
+        updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 6000);
       } else {
         setUpdateCheckFeedback({
           kind: "err",
@@ -604,6 +596,21 @@ export function App() {
   // Local mode has nobody to sign in as. Team mode does, and until it happens
   // there is nothing to show.
   const ready = shell !== null && !adminGateLocked && !inUserWorkspace && (local || shell.signed_in);
+
+  useEffect(() => {
+    if (!shell || adminGateLocked || inUserWorkspace) return;
+    let off = false;
+    try {
+      off = localStorage.getItem("fury.update.auto") === "off";
+    } catch {
+      /* default: on */
+    }
+    if (off) return;
+    const check = () => api.checkUpdate().then(setUpdate, () => {});
+    void check();
+    const every = setInterval(check, 6 * 60 * 60 * 1000);
+    return () => clearInterval(every);
+  }, [shell?.admin_gate_unlocked, shell?.edition, adminGateLocked, inUserWorkspace]);
 
   useEffect(() => {
     const onLocked = () => {
@@ -1996,12 +2003,12 @@ export function App() {
                 </div>
               )}
             </div>
-            {update.url && (
+            {update.url && !update.url.includes("/api/releases/download/") && (
               <button className="ghost" onClick={() => void api.openUrl(update.url!)}>
                 {t("app.updateNotes")}
               </button>
             )}
-            {installError && (update.download ?? update.url) && (
+            {installError && (update.download ?? update.url) && !(update.download ?? update.url ?? "").includes("/api/releases/download/") && (
               <button className="ghost" onClick={() => void api.openUrl(update.download ?? update.url!)}>
                 {t("app.updateDownload")}
               </button>

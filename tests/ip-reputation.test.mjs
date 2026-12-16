@@ -9,6 +9,9 @@ import {
     parsePing0Geo,
     parsePing0DetailHtml,
     parseScamalyticsHtml,
+    parseIpqsResponse,
+    parseTrustIpResponse,
+    parseBrowserLeaksHtml,
     decodeSpamhausRecords,
     parseCloudflareTrace,
     evaluateIpAdoption,
@@ -321,12 +324,63 @@ test('diagnoseProxyTarget persists reputation and writeProfileStartPage renders 
         assert.match(html, /id="ip-provider-ippure"/);
         assert.match(html, /id="ip-provider-ping0"/);
         assert.match(html, /id="ip-provider-scamalytics"/);
+        assert.match(html, /id="ip-provider-ipqs"/);
+        assert.match(html, /id="ip-provider-trustip"/);
+        assert.match(html, /id="ip-provider-browserleaks"/);
         assert.match(html, /id="ip-provider-spamhaus"/);
         assert.match(html, /id="ip-provider-whoer"/);
         assert.match(html, /id="ip-provider-skk"/);
     } finally {
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+});
+
+test('parseIpqsResponse, parseTrustIpResponse and parseBrowserLeaksHtml parse clean and risky signals accurately', () => {
+    const ipqs = parseIpqsResponse(JSON.stringify({
+        success: true,
+        fraud_score: 15,
+        vpn: false,
+        proxy: false,
+        tor: false,
+        recent_abuse: false,
+        ISP: 'PLDT',
+        ASN: 9299
+    }), '103.100.109.243', 120);
+    assert.equal(ipqs.id, 'ipqs');
+    assert.equal(ipqs.status, 'ok');
+    assert.equal(ipqs.score, 85);
+    assert.equal(ipqs.riskScore, 15);
+
+    const trustip = parseTrustIpResponse(JSON.stringify({
+        success: true,
+        data: {
+            ip: '103.100.109.243',
+            evidence: {
+                network: { status: 'checked', proxy: false, hosting: false, mobile: false },
+                reputation: { tor: { listed: false } }
+            },
+            basicInfo: { asn: 'AS32043 NeoFiber', organization: 'BIG BEAR', timezone: 'Asia/Manila' },
+            mailServices: { blacklistCount: { blacklisted: 0 } }
+        }
+    }), '103.100.109.243', 140);
+    assert.equal(trustip.id, 'trustip');
+    assert.equal(trustip.status, 'ok');
+    assert.equal(trustip.score, 100);
+    assert.equal(trustip.details.blacklistedCount, 0);
+
+    const bl = parseBrowserLeaksHtml(`
+      <table>
+        <tr><td>IP Address</td><td><span id="client-ipv4" data-ip="103.100.109.243">103.100.109.243</span></td></tr>
+        <tr><td>ISP</td><td>PLDT Home Fiber</td></tr>
+        <tr><td>Network</td><td><a href="https://bgp.tools/as/9299">AS9299</a> PLDT <span class="row-tag">(<span title="Eyeball">EYEBALL</span>)</span></td></tr>
+        <tr><td>Usage Type</td><td>Fixed Line ISP</td></tr>
+        <tr><td>Timezone</td><td>Asia/Manila</td></tr>
+      </table>
+    `, '103.100.109.243', 95);
+    assert.equal(bl.id, 'browserleaks');
+    assert.equal(bl.status, 'ok');
+    assert.equal(bl.score, 100);
+    assert.equal(bl.details.isResidential, true);
 });
 
 

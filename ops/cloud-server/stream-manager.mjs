@@ -48,7 +48,6 @@ export function waitForEndpointOpen(target, timeoutMs = 8000, attemptTimeoutMs =
             }
             const remaining = Math.max(10, Math.min(120, deadline - Date.now()));
             retryTimer = setTimeout(tryConnect, remaining);
-            retryTimer.unref?.();
         };
 
         const tryConnect = () => {
@@ -195,9 +194,7 @@ export async function terminateChildProcess(proc, timeoutMs = DEFAULT_TERMINATE_
             killGraceTimer = setTimeout(() => {
                 done({ exited: !isProcessAlive(proc), forced: true });
             }, 300);
-            killGraceTimer.unref?.();
         }, Math.max(10, timeoutMs));
-        timer.unref?.();
     });
 }
 

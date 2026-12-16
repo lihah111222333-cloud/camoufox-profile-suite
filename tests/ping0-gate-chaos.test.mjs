@@ -123,8 +123,8 @@ function assertValidReportShape(report, label = '') {
     } else {
         assert.equal(report.riskScore, null);
     }
-    assert.ok(report.sourcesAvailable >= 0 && report.sourcesAvailable <= 6);
-    assert.equal(report.sourcesTotal, 6);
+    assert.ok(report.sourcesAvailable >= 0 && report.sourcesAvailable <= 9);
+    assert.equal(report.sourcesTotal, 9);
     assert.ok(Number.isFinite(Date.parse(report.checkedAt)), `${label}: invalid checkedAt ${report.checkedAt}`);
 }
 
@@ -1100,8 +1100,8 @@ test('Chaos #3B: Disk cache invalidates schemaVersion=1/corrupt/clock-rolled-bac
         shortReasonEn: 'Native Resi · Clean',
         verdictReasonZh: '原生住宅，适合采用',
         verdictReasonEn: 'Clean residential IP',
-        sourcesAvailable: 6,
-        sourcesTotal: 6,
+        sourcesAvailable: 9,
+        sourcesTotal: 9,
         checkedAt: new Date().toISOString(),
         providers: {}
     });

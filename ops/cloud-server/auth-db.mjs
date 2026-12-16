@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -180,6 +181,65 @@ export function normalizeUsername(raw) {
     return u;
 }
 
+const SAFE_IP_RE = /^[0-9a-fA-F:.]+$/;
+const SAFE_ZONE_RE = /^[A-Za-z0-9._-]{1,32}$/;
+
+export function normalizeClientIp(rawIp) {
+    if (typeof rawIp !== 'string') return null;
+    let trimmed = rawIp.trim();
+    if (!trimmed || trimmed.length > 64) return null;
+    // Strip optional zone index on IPv6 link-local if present (must be safe interface identifier)
+    const zoneIdx = trimmed.indexOf('%');
+    if (zoneIdx >= 0) {
+        if (zoneIdx === 0) return null;
+        const zone = trimmed.slice(zoneIdx + 1);
+        if (!SAFE_ZONE_RE.test(zone)) return null;
+        trimmed = trimmed.slice(0, zoneIdx);
+    }
+    if (!trimmed || trimmed.length > 45 || !SAFE_IP_RE.test(trimmed)) return null;
+
+    const rawFamily = net.isIP(trimmed);
+    if (rawFamily === 4) {
+        const isLoopback = trimmed === '127.0.0.1' || trimmed.startsWith('127.');
+        return { ip: trimmed, family: 4, isLoopback };
+    }
+    if (rawFamily !== 6) return null;
+
+    // Canonicalize IPv6 per RFC 5952 via WHATWG URL parser so equivalent forms
+    // (e.g. 0:0:0:0:0:0:0:1, ::0001, 2001:0DB8:0:0::1, ::ffff:7f00:1, 0:0:0:0:0:ffff:203.0.113.55)
+    // collapse to a single canonical representation and cannot bypass loopback or blacklist checks.
+    let canonical6 = '';
+    try {
+        const host = new URL(`http://[${trimmed}]/`).hostname;
+        if (!host.startsWith('[') || !host.endsWith(']')) return null;
+        canonical6 = host.slice(1, -1).toLowerCase();
+    } catch {
+        return null;
+    }
+    if (!canonical6 || !SAFE_IP_RE.test(canonical6) || net.isIP(canonical6) !== 6) return null;
+
+    const mappedHexMatch = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(canonical6);
+    if (mappedHexMatch) {
+        const hi = Number.parseInt(mappedHexMatch[1], 16);
+        const lo = Number.parseInt(mappedHexMatch[2], 16);
+        const mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+        if (net.isIPv4(mappedV4)) {
+            const isLoopback = mappedV4 === '127.0.0.1' || mappedV4.startsWith('127.');
+            return { ip: mappedV4, family: 4, isLoopback };
+        }
+    }
+    if (canonical6.startsWith('::ffff:')) {
+        const mappedTail = canonical6.slice(7);
+        if (net.isIPv4(mappedTail)) {
+            const isLoopback = mappedTail === '127.0.0.1' || mappedTail.startsWith('127.');
+            return { ip: mappedTail, family: 4, isLoopback };
+        }
+    }
+
+    const isLoopback = canonical6 === '::1';
+    return { ip: canonical6, family: 6, isLoopback };
+}
+
 export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, sessionRenewThresholdMs = 60 * 60 * 1000 } = {}) {
     fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     const db = new DatabaseSync(dbPath);
@@ -300,9 +360,116 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         CREATE INDEX IF NOT EXISTS idx_telemetry_logs_source ON telemetry_logs(source);
         CREATE INDEX IF NOT EXISTS idx_telemetry_logs_edition ON telemetry_logs(edition);
         CREATE INDEX IF NOT EXISTS idx_telemetry_logs_hostname ON telemetry_logs(hostname);
+
+        CREATE TABLE IF NOT EXISTS ip_blacklist (
+            ip TEXT PRIMARY KEY,
+            family INTEGER NOT NULL DEFAULT 4,
+            reason TEXT NOT NULL DEFAULT '',
+            source TEXT NOT NULL DEFAULT 'auto_banned_user',
+            triggered_user_id TEXT,
+            triggered_username TEXT,
+            hit_count INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            last_hit_at TEXT,
+            expires_at TEXT,
+            created_by TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_ip_blacklist_updated ON ip_blacklist(updated_at DESC);
     `);
 
+    // Idempotent schema migration for account ban columns on existing SQLite DBs
+    const userCols = new Set(
+        db.prepare('PRAGMA table_info(users)').all().map((c) => String(c.name || '').toLowerCase())
+    );
+    if (!userCols.has('banned')) {
+        db.exec('ALTER TABLE users ADD COLUMN banned INTEGER NOT NULL DEFAULT 0;');
+    }
+    if (!userCols.has('banned_at')) {
+        db.exec('ALTER TABLE users ADD COLUMN banned_at TEXT;');
+    }
+    if (!userCols.has('ban_reason')) {
+        db.exec('ALTER TABLE users ADD COLUMN ban_reason TEXT;');
+    }
+
     const nowIso = () => new Date().toISOString();
+
+    // O(1) in-memory cache of blacklisted IPs to avoid SQLite overhead on every request/WS upgrade
+    const blacklistCache = new Map();
+    const blacklistHitFlushAt = new Map();
+    const HIT_FLUSH_INTERVAL_MS = 10_000;
+
+    function hydrateBlacklistCache() {
+        const prevCounts = new Map();
+        for (const [k, v] of blacklistCache.entries()) {
+            prevCounts.set(k, { hit_count: v.hit_count, last_hit_at: v.last_hit_at });
+        }
+        blacklistCache.clear();
+        const rows = db.prepare('SELECT * FROM ip_blacklist').all();
+        const now = Date.now();
+        for (const r of rows) {
+            const parsed = normalizeClientIp(String(r.ip || ''));
+            if (!parsed) {
+                try { db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip); } catch {}
+                continue;
+            }
+            if (r.expires_at) {
+                const expMs = Date.parse(r.expires_at);
+                if (Number.isFinite(expMs) && expMs <= now) {
+                    try { db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip); } catch {}
+                    continue;
+                }
+            }
+            const canonicalIp = parsed.ip;
+            const prevMem = prevCounts.get(canonicalIp);
+            const rowHits = Math.max(1, Math.trunc(Number(r.hit_count) || 1));
+            const mergedHits = prevMem ? Math.max(rowHits, Number(prevMem.hit_count) || 1) : rowHits;
+            const entry = {
+                ip: canonicalIp,
+                family: parsed.family,
+                reason: typeof r.reason === 'string' ? r.reason : '',
+                source: typeof r.source === 'string' && r.source ? r.source : 'auto_banned_user',
+                triggered_user_id: r.triggered_user_id || null,
+                triggered_username: r.triggered_username || null,
+                hit_count: mergedHits,
+                created_at: r.created_at || nowIso(),
+                updated_at: r.updated_at || nowIso(),
+                last_hit_at: prevMem?.last_hit_at || r.last_hit_at || null,
+                expires_at: r.expires_at || null,
+                created_by: r.created_by || null
+            };
+            const already = blacklistCache.get(canonicalIp);
+            if (already) {
+                entry.hit_count = already.hit_count + rowHits;
+            }
+            blacklistCache.set(canonicalIp, entry);
+            if (canonicalIp !== r.ip) {
+                try {
+                    db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip);
+                    db.prepare(`
+                        INSERT OR REPLACE INTO ip_blacklist (
+                            ip, family, reason, source, triggered_user_id, triggered_username,
+                            hit_count, created_at, updated_at, last_hit_at, expires_at, created_by
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    `).run(
+                        entry.ip,
+                        entry.family,
+                        entry.reason,
+                        entry.source,
+                        entry.triggered_user_id,
+                        entry.triggered_username,
+                        entry.hit_count,
+                        entry.created_at,
+                        entry.updated_at,
+                        entry.last_hit_at,
+                        entry.expires_at,
+                        entry.created_by
+                    );
+                } catch {}
+            }
+        }
+    }
+    hydrateBlacklistCache();
 
     function bootstrapAdmin({ credentialsFile = null, username = null, password = null } = {}) {
         const existing = db.prepare("SELECT id, username, role FROM users WHERE role = 'owner' LIMIT 1").get();
@@ -946,23 +1113,252 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
 
     function getUserById(id) {
         return db.prepare(`
-            SELECT id, username, display_name, role, disabled, token_version, created_at, updated_at, last_login_at, last_login_ip
+            SELECT id, username, display_name, role, disabled, banned, banned_at, ban_reason,
+                   token_version, created_at, updated_at, last_login_at, last_login_ip
             FROM users WHERE id = ?
         `).get(id) || null;
     }
 
     function getUserWithHashByUsername(username) {
         return db.prepare(`
-            SELECT id, username, display_name, password_hash, role, disabled, token_version, created_at, updated_at, last_login_at, last_login_ip
+            SELECT id, username, display_name, password_hash, role, disabled, banned, banned_at, ban_reason,
+                   token_version, created_at, updated_at, last_login_at, last_login_ip
             FROM users WHERE username = ? COLLATE NOCASE
         `).get(String(username || '').trim()) || null;
     }
 
     function getUserWithHashById(id) {
         return db.prepare(`
-            SELECT id, username, display_name, password_hash, role, disabled, token_version, created_at, updated_at, last_login_at, last_login_ip
+            SELECT id, username, display_name, password_hash, role, disabled, banned, banned_at, ban_reason,
+                   token_version, created_at, updated_at, last_login_at, last_login_ip
             FROM users WHERE id = ?
         `).get(id) || null;
+    }
+
+    function isIpBlacklisted(rawIp, { recordHit = false } = {}) {
+        const parsed = normalizeClientIp(rawIp);
+        if (!parsed) return null;
+        const entry = blacklistCache.get(parsed.ip);
+        if (!entry) return null;
+        const now = Date.now();
+        if (entry.expires_at) {
+            const expMs = Date.parse(entry.expires_at);
+            if (Number.isFinite(expMs) && expMs <= now) {
+                blacklistCache.delete(parsed.ip);
+                blacklistHitFlushAt.delete(parsed.ip);
+                try {
+                    db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(parsed.ip);
+                } catch {}
+                return null;
+            }
+        }
+        if (recordHit) {
+            entry.hit_count = (Number(entry.hit_count) || 0) + 1;
+            const ts = new Date(now).toISOString();
+            entry.last_hit_at = ts;
+            const lastFlushed = blacklistHitFlushAt.get(parsed.ip) || 0;
+            if (now - lastFlushed >= HIT_FLUSH_INTERVAL_MS) {
+                blacklistHitFlushAt.set(parsed.ip, now);
+                try {
+                    db.prepare(`
+                        UPDATE ip_blacklist
+                        SET hit_count = ?, last_hit_at = ?
+                        WHERE ip = ?
+                    `).run(entry.hit_count, ts, parsed.ip);
+                } catch {}
+            }
+        }
+        return { ...entry };
+    }
+
+    function blacklistIp(rawIp, {
+        reason = '',
+        source = 'auto_banned_user',
+        triggeredUserId = null,
+        triggeredUsername = null,
+        expiresAt = null,
+        actor = null,
+        actorIp = null,
+        allowLoopback = false
+    } = {}) {
+        const parsed = normalizeClientIp(rawIp);
+        if (!parsed) {
+            if (source === 'manual_admin') {
+                throw Object.assign(new Error('IP 地址格式无效（仅支持标准 IPv4 或 IPv6 地址）'), { status: 400 });
+            }
+            return null;
+        }
+        if (parsed.isLoopback && !allowLoopback) {
+            if (source === 'manual_admin') {
+                throw Object.assign(new Error('禁止拉黑本机回环地址 (127.0.0.1 / ::1)'), { status: 400 });
+            }
+            return null;
+        }
+        let cleanExpiresAt = null;
+        if (expiresAt !== null && expiresAt !== undefined && String(expiresAt).trim() !== '') {
+            const expMs = Date.parse(String(expiresAt));
+            if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+                throw Object.assign(new Error('过期时间无效，必须晚于当前时间'), { status: 400 });
+            }
+            cleanExpiresAt = new Date(expMs).toISOString();
+        }
+        const ts = nowIso();
+        const cleanReason = String(reason || '违规请求自动拉黑').trim().slice(0, 240);
+        const cleanSource = String(source || 'auto_banned_user').trim().slice(0, 64);
+        const createdBy = actor?.username || actor?.id || null;
+        const existing = blacklistCache.get(parsed.ip);
+
+        if (existing) {
+            const nextHits = (Number(existing.hit_count) || 1) + 1;
+            const nextReason = cleanReason || existing.reason;
+            const nextTrigUserId = triggeredUserId || existing.triggered_user_id || null;
+            const nextTrigUsername = triggeredUsername || existing.triggered_username || null;
+            const nextExpires = expiresAt !== undefined ? cleanExpiresAt : existing.expires_at;
+            db.prepare(`
+                UPDATE ip_blacklist
+                SET reason = ?, source = ?, triggered_user_id = ?, triggered_username = ?,
+                    hit_count = ?, updated_at = ?, last_hit_at = ?, expires_at = ?
+                WHERE ip = ?
+            `).run(
+                nextReason,
+                cleanSource || existing.source,
+                nextTrigUserId,
+                nextTrigUsername,
+                nextHits,
+                ts,
+                ts,
+                nextExpires,
+                parsed.ip
+            );
+            const updatedEntry = {
+                ...existing,
+                reason: nextReason,
+                source: cleanSource || existing.source,
+                triggered_user_id: nextTrigUserId,
+                triggered_username: nextTrigUsername,
+                hit_count: nextHits,
+                updated_at: ts,
+                last_hit_at: ts,
+                expires_at: nextExpires
+            };
+            blacklistCache.set(parsed.ip, updatedEntry);
+            blacklistHitFlushAt.set(parsed.ip, Date.now());
+            return { ...updatedEntry, newlyAdded: false };
+        }
+
+        db.prepare(`
+            INSERT INTO ip_blacklist (
+                ip, family, reason, source, triggered_user_id, triggered_username,
+                hit_count, created_at, updated_at, last_hit_at, expires_at, created_by
+            ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+        `).run(
+            parsed.ip,
+            parsed.family,
+            cleanReason,
+            cleanSource,
+            triggeredUserId || null,
+            triggeredUsername || null,
+            ts,
+            ts,
+            ts,
+            cleanExpiresAt,
+            createdBy
+        );
+        const entry = {
+            ip: parsed.ip,
+            family: parsed.family,
+            reason: cleanReason,
+            source: cleanSource,
+            triggered_user_id: triggeredUserId || null,
+            triggered_username: triggeredUsername || null,
+            hit_count: 1,
+            created_at: ts,
+            updated_at: ts,
+            last_hit_at: ts,
+            expires_at: cleanExpiresAt,
+            created_by: createdBy
+        };
+        blacklistCache.set(parsed.ip, entry);
+        blacklistHitFlushAt.set(parsed.ip, Date.now());
+        appendAudit({
+            userId: actor?.id || triggeredUserId || null,
+            username: actor?.username || triggeredUsername || null,
+            ip: actorIp || parsed.ip,
+            action: 'security.ip_blacklisted',
+            target: parsed.ip,
+            detail: {
+                ip: parsed.ip,
+                family: parsed.family,
+                source: cleanSource,
+                reason: cleanReason,
+                triggeredUsername: triggeredUsername || null,
+                expiresAt: cleanExpiresAt
+            }
+        });
+        return { ...entry, newlyAdded: true };
+    }
+
+    function unblacklistIp(rawIp, { actor = null, actorIp = null } = {}) {
+        const parsed = normalizeClientIp(rawIp);
+        const key = parsed ? parsed.ip : String(rawIp || '').trim();
+        if (!key) {
+            throw Object.assign(new Error('IP 地址不能为空'), { status: 400 });
+        }
+        const existing = blacklistCache.get(key);
+        blacklistCache.delete(key);
+        blacklistHitFlushAt.delete(key);
+        const res = db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(key);
+        const removed = Number(res?.changes || 0) > 0 || Boolean(existing);
+        if (removed) {
+            appendAudit({
+                userId: actor?.id || null,
+                username: actor?.username || null,
+                ip: actorIp || null,
+                action: 'security.ip_unblacklisted',
+                target: key,
+                detail: { ip: key, previousReason: existing?.reason || null }
+            });
+        }
+        return { ip: key, family: parsed?.family || existing?.family || 4, removed };
+    }
+
+    function listBlacklistedIps() {
+        const now = Date.now();
+        const rows = db.prepare('SELECT * FROM ip_blacklist ORDER BY updated_at DESC').all();
+        const out = [];
+        for (const r of rows) {
+            const parsed = normalizeClientIp(String(r.ip || ''));
+            if (!parsed) {
+                blacklistCache.delete(r.ip);
+                try { db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip); } catch {}
+                continue;
+            }
+            if (r.expires_at) {
+                const expMs = Date.parse(r.expires_at);
+                if (Number.isFinite(expMs) && expMs <= now) {
+                    blacklistCache.delete(parsed.ip);
+                    blacklistCache.delete(r.ip);
+                    try { db.prepare('DELETE FROM ip_blacklist WHERE ip = ?').run(r.ip); } catch {}
+                    continue;
+                }
+            }
+            const cached = blacklistCache.get(parsed.ip) || blacklistCache.get(r.ip);
+            out.push({
+                ip: parsed.ip,
+                family: parsed.family,
+                reason: r.reason || '',
+                source: r.source || 'auto_banned_user',
+                triggered_user_id: r.triggered_user_id || null,
+                triggered_username: r.triggered_username || null,
+                hit_count: cached ? cached.hit_count : (Number(r.hit_count) || 1),
+                created_at: r.created_at,
+                updated_at: r.updated_at,
+                last_hit_at: cached?.last_hit_at || r.last_hit_at || null,
+                expires_at: r.expires_at || null,
+                created_by: r.created_by || null
+            });
+        }
+        return out;
     }
 
     function issueSessionForUser(user, { ip = null, userAgent = null, auditAction = 'auth.login' } = {}) {
@@ -997,13 +1393,38 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
                 username: user.username,
                 display_name: user.display_name,
                 role: user.role,
-                disabled: Boolean(user.disabled)
+                disabled: Boolean(user.disabled),
+                banned: Boolean(user.banned)
             }
         };
     }
 
     async function authenticate(username, password, { ip = null, userAgent = null } = {}) {
         const user = getUserWithHashByUsername(username);
+        if (user && user.banned) {
+            const bl = blacklistIp(ip, {
+                reason: `被封禁账号 (${user.username}) 再次尝试登录`,
+                source: 'banned_account_login',
+                triggeredUserId: user.id,
+                triggeredUsername: user.username
+            });
+            appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: 'auth.login_banned',
+                detail: { reason: 'banned', ipBlacklisted: Boolean(bl) }
+            });
+            return {
+                ok: false,
+                error: bl ? '该账号已被封禁，当前 IP 已被拉黑' : '该账号已被管理员封禁',
+                status: 403,
+                banned: true,
+                ipBlacklisted: Boolean(bl),
+                blacklistedEntry: bl,
+                user: { id: user.id, username: user.username }
+            };
+        }
         const valid = user ? await verifyPasswordAsync(password, user.password_hash) : false;
         if (!user || !valid) {
             appendAudit({ username: String(username || ''), ip, action: 'auth.login_failed', detail: { reason: 'bad_credentials' } });
@@ -1058,12 +1479,40 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         return session;
     }
 
+    function inspectSessionTokenOwner(rawToken) {
+        if (!rawToken || typeof rawToken !== 'string') return null;
+        const tokenHash = sha256Hex(rawToken);
+        const row = db.prepare(`
+            SELECT s.id AS session_id, s.revoked_at, s.expires_at,
+                   u.id, u.username, u.display_name, u.role, u.disabled, u.banned, u.ban_reason
+            FROM sessions s
+            JOIN users u ON u.id = s.user_id
+            WHERE s.token_hash = ?
+            LIMIT 1
+        `).get(tokenHash);
+        if (!row) return null;
+        return {
+            sessionId: row.session_id,
+            revokedAt: row.revoked_at || null,
+            expiresAt: row.expires_at || null,
+            user: {
+                id: row.id,
+                username: row.username,
+                display_name: row.display_name,
+                role: row.role,
+                disabled: Boolean(row.disabled),
+                banned: Boolean(row.banned),
+                ban_reason: row.ban_reason || null
+            }
+        };
+    }
+
     function verifySessionToken(rawToken, { autoRenew = true } = {}) {
         if (!rawToken || typeof rawToken !== 'string') return null;
         const tokenHash = sha256Hex(rawToken);
         const row = db.prepare(`
             SELECT s.id AS session_id, s.token_version AS session_tv, s.expires_at, s.revoked_at,
-                   u.id, u.username, u.display_name, u.role, u.disabled, u.token_version AS user_tv
+                   u.id, u.username, u.display_name, u.role, u.disabled, u.banned, u.token_version AS user_tv
             FROM sessions s
             JOIN users u ON u.id = s.user_id
             WHERE s.token_hash = ?
@@ -1071,7 +1520,7 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         `).get(tokenHash);
         if (!row) return null;
         if (row.revoked_at) return null;
-        if (row.disabled) return null;
+        if (row.disabled || row.banned) return null;
         if (row.session_tv !== row.user_tv) return null;
         const now = Date.now();
         const currentExpiresMs = Date.parse(row.expires_at);
@@ -1098,7 +1547,8 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
                 username: row.username,
                 display_name: row.display_name,
                 role: row.role,
-                disabled: Boolean(row.disabled)
+                disabled: Boolean(row.disabled),
+                banned: Boolean(row.banned)
             }
         };
     }
@@ -1134,7 +1584,8 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
 
     function listUsers() {
         const users = db.prepare(`
-            SELECT id, username, display_name, role, disabled, created_at, updated_at, last_login_at, last_login_ip
+            SELECT id, username, display_name, role, disabled, banned, banned_at, ban_reason,
+                   created_at, updated_at, last_login_at, last_login_ip
             FROM users
             ORDER BY CASE role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 WHEN 'manager' THEN 2 ELSE 3 END, created_at ASC
         `).all();
@@ -1158,6 +1609,9 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
             display_name: u.display_name,
             role: u.role,
             disabled: Boolean(u.disabled),
+            banned: Boolean(u.banned),
+            banned_at: u.banned_at || null,
+            ban_reason: u.ban_reason || null,
             created_at: u.created_at,
             updated_at: u.updated_at,
             last_login_at: u.last_login_at,
@@ -1201,21 +1655,53 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         return getUserById(id);
     }
 
-    async function updateUser(userId, { displayName, role, disabled, password }, { actor = null, ip = null } = {}) {
+    async function updateUser(userId, { displayName, role, disabled, banned, banReason, password }, { actor = null, ip = null } = {}) {
         const target = getUserById(userId);
         if (!target) {
             throw Object.assign(new Error('用户不存在'), { status: 404 });
         }
         assertCanManageTargetUser(target, actor, '修改或重置');
-        if (target.role === 'owner' && (disabled === true || (role && role !== 'owner'))) {
-            throw Object.assign(new Error('主管理员不可降级或禁用'), { status: 400 });
+        if (target.role === 'owner' && (disabled === true || banned === true || (role && role !== 'owner'))) {
+            throw Object.assign(new Error('主管理员不可降级、禁用或封禁'), { status: 400 });
+        }
+        if (actor && actor.id && actor.id === target.id) {
+            if (banned === true || disabled === true || (role !== undefined && role !== target.role)) {
+                throw Object.assign(new Error('不能封禁、禁用或降级当前登录的管理员自身账号'), { status: 400 });
+            }
         }
         const ts = nowIso();
         const nextDisplay = displayName !== undefined ? String(displayName).trim().slice(0, 64) : target.display_name;
         const nextRole = (role !== undefined && target.role !== 'owner' && VALID_ROLES.includes(role) && role !== 'owner')
             ? role
             : target.role;
-        const nextDisabled = disabled !== undefined ? (disabled ? 1 : 0) : target.disabled;
+
+        let nextBanned = target.banned ? 1 : 0;
+        let nextBannedAt = target.banned_at || null;
+        let nextBanReason = target.ban_reason || null;
+        let nextDisabled = disabled !== undefined ? (disabled ? 1 : 0) : (target.disabled ? 1 : 0);
+
+        if (banned === true) {
+            nextBanned = 1;
+            nextDisabled = 1;
+            nextBannedAt = target.banned ? (target.banned_at || ts) : ts;
+            nextBanReason = banReason !== undefined
+                ? String(banReason || '管理员封禁').trim().slice(0, 200)
+                : (target.ban_reason || '管理员封禁');
+        } else if (banned === false) {
+            nextBanned = 0;
+            nextBannedAt = null;
+            nextBanReason = null;
+            if (disabled === undefined) {
+                nextDisabled = 0;
+            }
+        } else if (disabled === false && target.banned) {
+            // Re-enabling a banned user also clears the ban flag
+            nextBanned = 0;
+            nextBannedAt = null;
+            nextBanReason = null;
+        } else if (banReason !== undefined && nextBanned === 1) {
+            nextBanReason = String(banReason || '').trim().slice(0, 200);
+        }
 
         if (password !== undefined && String(password).length > 0) {
             if (String(password).length < 8) {
@@ -1224,31 +1710,38 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
             const passwordHash = await hashPasswordAsync(password);
             db.prepare(`
                 UPDATE users
-                SET display_name = ?, role = ?, disabled = ?, password_hash = ?, token_version = token_version + 1, updated_at = ?
+                SET display_name = ?, role = ?, disabled = ?, banned = ?, banned_at = ?, ban_reason = ?,
+                    password_hash = ?, token_version = token_version + 1, updated_at = ?
                 WHERE id = ?
-            `).run(nextDisplay, nextRole, nextDisabled, passwordHash, ts, userId);
+            `).run(nextDisplay, nextRole, nextDisabled, nextBanned, nextBannedAt, nextBanReason, passwordHash, ts, userId);
             db.prepare('UPDATE sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at IS NULL').run(ts, userId);
         } else {
             db.prepare(`
                 UPDATE users
-                SET display_name = ?, role = ?, disabled = ?, updated_at = ?
+                SET display_name = ?, role = ?, disabled = ?, banned = ?, banned_at = ?, ban_reason = ?, updated_at = ?
                 WHERE id = ?
-            `).run(nextDisplay, nextRole, nextDisabled, ts, userId);
-            if (nextDisabled === 1 || nextRole !== target.role) {
+            `).run(nextDisplay, nextRole, nextDisabled, nextBanned, nextBannedAt, nextBanReason, ts, userId);
+            if (nextDisabled === 1 || nextBanned === 1 || nextRole !== target.role) {
                 revokeAllUserSessions(userId, { actor });
             }
         }
+
+        const actionName = (banned === true && !target.banned)
+            ? 'user.ban'
+            : ((banned === false && target.banned) ? 'user.unban' : 'user.update');
 
         appendAudit({
             userId: actor?.id,
             username: actor?.username,
             ip,
-            action: 'user.update',
+            action: actionName,
             target: userId,
             detail: {
                 username: target.username,
                 role: nextRole,
                 disabled: Boolean(nextDisabled),
+                banned: Boolean(nextBanned),
+                banReason: nextBanReason,
                 passwordReset: Boolean(password)
             }
         });
@@ -1264,6 +1757,9 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         assertCanManageTargetUser(target, actor, '删除');
         if (target.role === 'owner') {
             throw Object.assign(new Error('主管理员不可删除'), { status: 400 });
+        }
+        if (actor && actor.id && actor.id === target.id) {
+            throw Object.assign(new Error('不能删除当前登录的管理员自身账号'), { status: 400 });
         }
         revokeAllUserSessions(userId, { actor });
         db.prepare('DELETE FROM users WHERE id = ?').run(userId);
@@ -1439,11 +1935,22 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
     }
 
     function cleanupExpired({ sessionRetentionMs = 7 * 24 * 60 * 60 * 1000, maxAuditRows = 20000 } = {}) {
+        const now = nowIso();
         const cutoffIso = new Date(Date.now() - Math.max(0, Number(sessionRetentionMs) || 0)).toISOString();
+        // Retain revoked session rows of banned users so stale cookies/tokens from banned clients still attribute and trigger IP blacklisting
         const delSessions = db.prepare(`
             DELETE FROM sessions
-            WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)
+            WHERE (expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?))
+              AND user_id NOT IN (SELECT id FROM users WHERE banned = 1)
         `).run(cutoffIso, cutoffIso);
+
+        const delExpiredBlacklist = db.prepare(`
+            DELETE FROM ip_blacklist
+            WHERE expires_at IS NOT NULL AND expires_at <= ?
+        `).run(now);
+        if (Number(delExpiredBlacklist?.changes || 0) > 0) {
+            hydrateBlacklistCache();
+        }
 
         let prunedAudit = 0;
         const keepRows = Math.max(100, Number(maxAuditRows) || 20000);
@@ -1482,12 +1989,17 @@ export function createCloudDb(dbPath, { sessionTtlMs = 7 * 24 * 60 * 60 * 1000, 
         authenticate,
         changeOwnPassword,
         verifySessionToken,
+        inspectSessionTokenOwner,
         revokeSession,
         revokeAllUserSessions,
         listUsers,
         createUser,
         updateUser,
         deleteUser,
+        isIpBlacklisted,
+        blacklistIp,
+        unblacklistIp,
+        listBlacklistedIps,
         setProjectGrant,
         removeProjectGrant,
         removeAllGrantsForProject,

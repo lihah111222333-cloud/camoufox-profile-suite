@@ -280,7 +280,7 @@ const EMAIL_RAW_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[
 const EMAIL_DOUBLE_ENCODED_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+?%(?:25)+40[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gi;
 const EMAIL_ENCODED_RE = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+%40[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}/gi;
 const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{6,}(?![A-Za-z0-9_-])/g;
-const AUTH_HEADER_RE = /(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[A-Za-z0-9._~+/=-]+(?:\s+(?:(?:credential|signedheaders|signature|username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|token|auth|sig)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n\u2028\u2029]+)|(?![A-Za-z_][A-Za-z0-9_.-]*=[^=\s])[^\s,;|'"}\]\r\n\u2028\u2029]+)|,\s*[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n\u2028\u2029]+))*)/gis;
+const AUTH_HEADER_RE = /(?<![A-Za-z0-9-])((?:proxy[_-]?)?authorization\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[A-Za-z0-9._~+/=-]+(?:\s+(?:(?:credential|signedheaders|signature|username|realm|nonce|uri|response|opaque|qop|nc|cnonce|algorithm|token|auth|sig)\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n\u2028\u2029]+)|(?![A-Za-z_][A-Za-z0-9_.-]*\s*(?:=[^=\s]|:))[^\s,;|'"}\]\r\n\u2028\u2029]+)|,\s*[A-Za-z_][A-Za-z0-9_.-]*\s*=\s*(?:"[^"]*"|'[^']*'|[^\s,;|'"}\]\r\n\u2028\u2029]+))*)/gis;
 const BEARER_OR_BASIC_RE = /\b(bearer|basic|sapisid[0-9a-z]*hash)\s+[A-Za-z0-9._~+/=-]{6,}\b/gi;
 const COOKIE_HEADER_RE = /(?<![A-Za-z0-9-])((?:set[_-]?)?cookie(?:s)?\s*[:=]\s*)(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[^\r\n\u2028\u2029|}"']+)/gis;
 const JSON_SECRET_RE = new RegExp(`("${SENSITIVE_KEY_CORE_PATTERN}"\\s*:\\s*)"(?:[^"\\\\]|\\\\.)*(?:"|$)`, 'gis');
@@ -912,9 +912,24 @@ export function classifyNetAnomaly({
 
     const reasonText = `${cleanReason || ''} ${cleanStage || ''}`.trim();
 
+    const isUdpAssociateUnsupported = Boolean(
+        cleanStage === 'udp_associate'
+        && (
+            reasonText.includes('upstream_udp_unsupported')
+            || repCodeNum === 7
+            || ((repCodeNum === 1 || repCodeNum === 2) && (!cleanHost || cleanHost === '0.0.0.0' || cleanHost === '::'))
+        )
+    );
+
     if (expectedIpv6Probe) {
         severity = 'noise';
         classification = 'expected_ipv6_probe';
+        suppressAlert = true;
+    } else if (isUdpAssociateUnsupported) {
+        // TCP-only commercial SOCKS5 proxies reject RFC 1928 UDP ASSOCIATE while TCP traffic and
+        // WebRTC ICE-TCP fallback remain intact; record locally without firing false error alerts.
+        severity = 'noise';
+        classification = 'udp_associate_unsupported';
         suppressAlert = true;
     } else if (
         reasonText.includes('auth_failed')
@@ -1921,7 +1936,10 @@ export function createProfileTelemetryObserver({
 
             if (classified.expectedIpv6Probe || classified.severity === 'noise' || classified.suppressAlert) {
                 counts.netAnomalyNoise += 1;
-                return { emitted: false, suppressed: true, suppressReason: 'expected_ipv6_probe', entry };
+                const suppressReason = classified.expectedIpv6Probe
+                    ? 'expected_ipv6_probe'
+                    : (classified.classification || 'benign_noise');
+                return { emitted: false, suppressed: true, suppressReason, entry };
             }
 
             counts.netAnomalies += 1;
@@ -1991,6 +2009,7 @@ export function createProfileTelemetryObserver({
         const entry = {
             ts: safeIsoTimestamp(now),
             kind,
+            ...(level ? { level } : {}),
             url: urlInfo.sanitized,
             origin: urlInfo.origin,
             host: urlInfo.host,
@@ -2008,10 +2027,10 @@ export function createProfileTelemetryObserver({
 
         if (ring === 'page') {
             pushBounded(recentPageErrors, entry);
-            counts.pageErrors += 1;
+            if (!suppressEmit) counts.pageErrors += 1;
         } else {
             pushBounded(recentBrowserNetErrors, entry);
-            counts.browserNetErrors += 1;
+            if (!suppressEmit) counts.browserNetErrors += 1;
         }
 
         if (suppressEmit) {
@@ -2073,9 +2092,15 @@ export function createProfileTelemetryObserver({
                 const failureObj = typeof request.failure === 'function' ? request.failure() : null;
                 const failureText = normalizeBrowserNetFailureCode(failureObj?.errorText);
 
-                const isBenignAbort = resourceType !== 'document' && /NS_BINDING_ABORTED|ERR_ABORTED/i.test(failureText);
-                const critical = isCriticalHost(urlInfo.host);
-                const level = (critical || resourceType === 'document') ? 'error' : 'warn';
+                // Stock Firefox 159 Standard ETP blocks known fingerprinters/trackers (e.g. m.stripe.network/inner.html)
+                // with NS_ERROR_FINGERPRINTING_URI / NS_ERROR_TRACKING_URI even on iframe ('document'/'subframe') loads.
+                const isBenignEtpBlock = /NS_ERROR_(?:FINGERPRINTING|TRACKING|CRYPTOMINING|SOCIALTRACKING)_URI/i.test(failureText);
+                const isBenignAbort = (resourceType !== 'document' && /NS_BINDING_ABORTED|ERR_ABORTED/i.test(failureText))
+                    || isBenignEtpBlock;
+                const critical = !isBenignEtpBlock && isCriticalHost(urlInfo.host);
+                const level = isBenignEtpBlock
+                    ? 'info'
+                    : ((critical || resourceType === 'document') ? 'error' : 'warn');
 
                 recordBrowserEvent('requestfailed', {
                     level,
@@ -2083,6 +2108,7 @@ export function createProfileTelemetryObserver({
                     method,
                     resourceType,
                     failureText,
+                    ...(isBenignEtpBlock ? { errorCategory: 'etp_content_blocking' } : {}),
                     ring: 'net',
                     suppressEmit: isBenignAbort,
                     dedupExtra: failureText.slice(0, 64)

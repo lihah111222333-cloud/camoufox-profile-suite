@@ -54,11 +54,18 @@ export function redactOutboxText(input) {
         .replace(/eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, 'jwt.<redacted>')
         .replace(/1\/\/[A-Za-z0-9_-]+/g, '1//<redacted>')
         .replace(/ya29\.[A-Za-z0-9_.-]+/g, 'ya29.<redacted>')
-        .replace(/otpauth:\/\/[^\s"']+/gi, 'otpauth://<redacted>');
+        .replace(/otpauth:\/\/[^\s"']+/gi, 'otpauth://<redacted>')
+        .replace(/((?:socks5h?|https?):\/\/[^:\s"'`/@]+:)([^@\s"'`]+)(@)/gi, '$1<redacted>$3')
+        .replace(
+            /(\b(?:SID|HSID|SSID|APISID|SAPISID|LSID|SIDCC|__Secure-[13]P(?:SID|APISID|SIDTS|SIDCC))\s*=\s*)([^\s"';,&}\]]+)/g,
+            '$1<redacted>'
+        );
     for (const key of FORBIDDEN_EVENT_SECRET_KEYS) {
         const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const re = new RegExp(`(["']?${escaped}["']?\\s*[:=]\\s*["']?)([^"',\\s}]+)`, 'gi');
-        text = text.replace(re, '$1<redacted>');
+        const quotedRe = new RegExp(`(["']?${escaped}["']?\\s*[:=]\\s*["'])([^"']*)(["'])`, 'gi');
+        text = text.replace(quotedRe, '$1<redacted>$3');
+        const unquotedRe = new RegExp(`(\\b${escaped}\\s*[:=]\\s*)(?!["']|<redacted>)([^"',\\s;}]+)`, 'gi');
+        text = text.replace(unquotedRe, '$1<redacted>');
     }
     return text.slice(0, 500);
 }
@@ -230,7 +237,26 @@ export function enqueueAccountIngest(payload, {
     return { queued: true, alreadySynced: false, duplicate: false, idempotencyKey: key, filePath: pendingPath };
 }
 
-function readJsonDir(dirPath) {
+function isValidOutboxEntryObject(parsed, { requirePayload = false } = {}) {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false;
+    if (typeof parsed.idempotencyKey !== 'string') return false;
+    const rawKey = parsed.idempotencyKey.trim();
+    if (!rawKey || rawKey === '.' || rawKey === '..' || !/[A-Za-z0-9]/.test(rawKey)) return false;
+    const safeKey = sanitizeSafeFileName(rawKey);
+    if (!safeKey || safeKey === '.' || safeKey === '..' || !/[A-Za-z0-9]/.test(safeKey)) return false;
+    if (requirePayload) {
+        if (!parsed.payload || typeof parsed.payload !== 'object' || Array.isArray(parsed.payload)) {
+            return false;
+        }
+        const email = String(parsed.payload.email || parsed.email || '').trim();
+        if (!email) return false;
+    } else if (typeof parsed.email !== 'string' || !parsed.email.trim()) {
+        return false;
+    }
+    return true;
+}
+
+function readJsonDir(dirPath, { requirePayload = false } = {}) {
     if (!fs.existsSync(dirPath)) return [];
     const out = [];
     for (const name of fs.readdirSync(dirPath)) {
@@ -238,7 +264,7 @@ function readJsonDir(dirPath) {
         const fp = path.join(dirPath, name);
         try {
             const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
-            if (parsed && typeof parsed === 'object') {
+            if (isValidOutboxEntryObject(parsed, { requirePayload })) {
                 out.push({ filePath: fp, entry: parsed });
             }
         } catch {
@@ -257,7 +283,7 @@ export function listOutboxEntries({
     env = process.env,
 } = {}) {
     const dirs = resolveOutboxDirs({ outboxDir, stateDir, env });
-    const pending = readJsonDir(dirs.pendingDir).map(({ filePath, entry }) => ({
+    const pending = readJsonDir(dirs.pendingDir, { requirePayload: true }).map(({ filePath, entry }) => ({
         filePath,
         ...(redactPayloads
             ? {
@@ -274,7 +300,7 @@ export function listOutboxEntries({
             : entry),
     }));
     const synced = includeSynced
-        ? readJsonDir(dirs.syncedDir).map(({ filePath, entry }) => ({ filePath, ...entry }))
+        ? readJsonDir(dirs.syncedDir, { requirePayload: false }).map(({ filePath, entry }) => ({ filePath, ...entry }))
         : [];
     return { pending, synced, dirs };
 }
@@ -301,7 +327,7 @@ export async function flushOutbox({
     ensurePrivateDir(dirs.pendingDir);
     ensurePrivateDir(dirs.syncedDir);
 
-    const items = readJsonDir(dirs.pendingDir);
+    const items = readJsonDir(dirs.pendingDir, { requirePayload: true });
     const filtered = onlyKey
         ? items.filter((x) => x.entry.idempotencyKey === sanitizeSafeFileName(onlyKey))
         : items;

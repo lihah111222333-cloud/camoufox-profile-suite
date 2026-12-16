@@ -121,7 +121,7 @@ try {
             authTag: row.recovery_phone_auth_tag,
             wrappedDek: row.recovery_phone_wrapped_dek,
             kekVersion: row.recovery_phone_kek_version
-        }, { table: 'accounts', entityId: row.id, recordId: `${row.id}:recovery_phone`, kekVersion: row.recovery_phone_kek_version });
+        }, { table: 'accounts', entityId: row.id, recordId: row.id, kekVersion: row.recovery_phone_kek_version });
         if (!pt || pt.length === 0) throw new Error('Empty decrypted recovery_phone: ' + row.id);
         phonesDecrypted += 1;
     }

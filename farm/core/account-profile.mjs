@@ -1416,12 +1416,12 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         const frozenIdentity = hasFrozenProfileIdentity(persistedSpec);
         const allowMigration = allowIdentityMigration === true;
 
-        // 2) Fail-closed pre-launch validation (identitySha256 + Camoufox version + parity when embedded)
+        // 2) Fail-closed pre-launch validation (identitySha256 + Camoufox version + parity when ProfileSpecV2)
         if (persistedSpec) {
             const hasEmbeddedPrefs = Boolean(
-                persistedSpec?.immutable?.sessionPrefs
-                || persistedSpec?.sessionPrefs
-                || persistedSpec?.firefox_user_prefs
+                Number(persistedSpec?.schemaVersion || 0) >= 2
+                || persistedSpec?.specVersion === 2
+                || persistedSpec?.immutable?.sessionPrefs
             );
             const effectiveInstalledVersion = enforceCamoufoxVersion === false
                 ? null

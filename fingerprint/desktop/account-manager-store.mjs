@@ -502,9 +502,43 @@ function latestIso(a, b) {
     return b > a ? b : a;
 }
 
+function earliestIso(a, b) {
+    if (!a) return b || null;
+    if (!b) return a;
+    const ta = Date.parse(a);
+    const tb = Date.parse(b);
+    if (Number.isFinite(ta) && Number.isFinite(tb)) {
+        return tb <= ta ? b : a;
+    }
+    return b < a ? b : a;
+}
+
 function parseSignupSnFromProxyUsername(username) {
     const m = /scanner\+([A-Z0-9]+)/i.exec(String(username || ''));
     return m ? m[1] : null;
+}
+
+function redactStoreErrorText(msg) {
+    return String(msg || '')
+        .replace(/cfx_m_[A-Za-z0-9_-]+/gi, '[REDACTED_TOKEN]')
+        .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+        .replace(/1\/\/[A-Za-z0-9_-]{12,}/g, '[REDACTED]')
+        .replace(/ya29\.[A-Za-z0-9._-]{12,}/g, '[REDACTED]')
+        .replace(/eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
+        .replace(/otpauth:\/\/[^\s"'`]+/gi, '[REDACTED]')
+        .replace(/((?:socks5h?|https?):\/\/[^:\s"'`/@]+:)([^@\s"'`]+)(@)/gi, '$1[REDACTED]$3')
+        .replace(
+            /(\b(?:SID|HSID|SSID|APISID|SAPISID|LSID|SIDCC|__Secure-[13]P(?:SID|APISID|SIDTS|SIDCC))\s*=\s*)([^\s"';,&}\]]+)/g,
+            '$1[REDACTED]'
+        )
+        .replace(
+            /(["']?(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)["']?\s*[:=]\s*["'])([^"']*)(["'])/gi,
+            '$1[REDACTED]$3'
+        )
+        .replace(
+            /(\b(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)\s*[:=]\s*)(?!["']|\[REDACTED)([^\s"',;}\]]+)/gi,
+            '$1[REDACTED]'
+        );
 }
 
 export function readOfflineDirtyMarker(deviceDir) {
@@ -589,6 +623,83 @@ export function createAccountManagerStore({
 
     function invalidateCache() {
         cache = null;
+    }
+
+    function getMarksFilePath() {
+        let stateDir = typeof getStateDir === 'function' ? getStateDir() : null;
+        if (!stateDir) {
+            try {
+                const pdir = typeof getProfilesDir === 'function' ? getProfilesDir() : getProfilesDir;
+                if (pdir) stateDir = path.dirname(String(pdir));
+            } catch { /* ignore */ }
+        }
+        const raw = String(stateDir || '').trim();
+        return raw ? path.join(path.resolve(raw), 'account-manager-marks.json') : null;
+    }
+
+    // 账号管理 UI 的人工标记（目前仅“已使用”），与账号账本/凭据分离，文件内不含任何密钥。
+    function readUsedMarks() {
+        const filePath = getMarksFilePath();
+        if (!filePath || !fs.existsSync(filePath)) return new Map();
+        try {
+            const raw = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+            const accounts = raw && typeof raw === 'object' && !Array.isArray(raw) && raw.accounts && typeof raw.accounts === 'object'
+                ? raw.accounts
+                : (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {});
+            const marks = new Map();
+            for (const [rawEmail, mark] of Object.entries(accounts)) {
+                const email = normalizeEmail(rawEmail);
+                if (!email || !mark) continue;
+                if (mark && typeof mark === 'object') {
+                    if (mark.used === false) continue;
+                    marks.set(email, { usedAt: pickNonEmptyString(mark.usedAt) || null });
+                } else if (mark === true) {
+                    marks.set(email, { usedAt: null });
+                }
+            }
+            return marks;
+        } catch {
+            return new Map();
+        }
+    }
+
+    function writeUsedMarks(marks) {
+        const filePath = getMarksFilePath();
+        if (!filePath) {
+            throw Object.assign(new Error('未配置应用状态目录，无法保存已使用标记'), {
+                status: 500,
+                code: 'STATE_DIR_UNAVAILABLE'
+            });
+        }
+        const accounts = {};
+        for (const [email, mark] of [...marks.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+            if (!email) continue;
+            accounts[email] = { used: true, usedAt: mark?.usedAt || null };
+        }
+        const payload = JSON.stringify({ version: 1, accounts }, null, 2) + '\n';
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+        fs.writeFileSync(tmp, payload, { mode: 0o600 });
+        fs.renameSync(tmp, filePath);
+        try { fs.chmodSync(filePath, 0o600); } catch { /* ignore */ }
+    }
+
+    async function setUsed({ email, used = true } = {}) {
+        const wantEmail = normalizeEmail(email);
+        if (!wantEmail) {
+            throw Object.assign(new Error('缺少账号邮箱'), { status: 400, code: 'INVALID_EMAIL' });
+        }
+        const marks = readUsedMarks();
+        const wantUsed = used !== false && used !== 'false';
+        if (wantUsed) {
+            if (!marks.has(wantEmail)) marks.set(wantEmail, { usedAt: new Date().toISOString() });
+        } else {
+            marks.delete(wantEmail);
+        }
+        writeUsedMarks(marks);
+        invalidateCache();
+        const mark = marks.get(wantEmail) || null;
+        return { email: wantEmail, used: Boolean(mark), usedAt: mark?.usedAt || null };
     }
 
     async function buildSnapshot({ forceRefresh = false } = {}) {
@@ -691,6 +802,7 @@ export function createAccountManagerStore({
                     recoveryEmail: null,
                     risk: null,
                     cooldownUntil: null,
+                    firstSeenAt: null,
                     lastCheckedAt: null
                 };
                 ledgerByEmail.set(email, rec);
@@ -722,7 +834,9 @@ export function createAccountManagerStore({
             } else {
                 rec.cooldownUntil = pickNonEmptyString(row.cooldownUntil || row.cooldown_until, rec.cooldownUntil);
             }
-            rec.lastCheckedAt = latestIso(rec.lastCheckedAt, pickTimestamp(row));
+            const rowTs = pickTimestamp(row);
+            rec.firstSeenAt = earliestIso(rec.firstSeenAt, rowTs);
+            rec.lastCheckedAt = latestIso(rec.lastCheckedAt, rowTs);
         }
 
         // 3) Antigravity long-lived tokens — metadata ONLY (never copy token values into list)
@@ -744,6 +858,7 @@ export function createAccountManagerStore({
                 nativeProfile: pickNonEmptyString(raw?.native_profile || raw?.nativeProfile, prev.nativeProfile || null),
                 exit: pickNonEmptyString(raw?.exit, prev.exit || null),
                 expiresAt: pickNonEmptyString(raw?.expires_at, prev.expiresAt || null),
+                firstAt: earliestIso(prev.firstAt, pickTimestamp(raw)),
                 lastAt: latestIso(prev.lastAt, pickTimestamp(raw))
             });
         }
@@ -766,6 +881,8 @@ export function createAccountManagerStore({
             const email = normalizeEmail(key);
             if (email) tunnelLostSet.add(email);
         }
+
+        const usedMarks = readUsedMarks();
 
         // 6) Scan profiles directory once
         const scan = scanProfilesDirectory(profilesDir);
@@ -821,6 +938,8 @@ export function createAccountManagerStore({
             const cooldownTs = cooldownUntil ? Date.parse(cooldownUntil) : NaN;
             const inCooldown = Boolean(Number.isFinite(cooldownTs) && cooldownTs > nowMs);
             const cooldownRemainingMs = inCooldown ? Math.max(0, cooldownTs - nowMs) : 0;
+            const createdAt = cred?.createdAt || cred?.at || ledger?.firstSeenAt || tok?.firstAt || null;
+            const usedMark = usedMarks.get(email) || null;
 
             const hasDevice = Boolean(device.primaryNativeProfileId);
             const canLaunch = Boolean(hasDevice || has2fa);
@@ -864,6 +983,9 @@ export function createAccountManagerStore({
                 requiresLaunchConfirm: Boolean(inCooldown || risk),
                 canLaunch,
                 launchDisabledReason,
+                createdAt,
+                used: Boolean(usedMark),
+                usedAt: usedMark?.usedAt || null,
                 lastCheckedAt
             });
         }
@@ -966,6 +1088,7 @@ export function createAccountManagerStore({
     }
 
     function enrichServerItemsWithLocalState(rawItems, { profilesDir, pendingUploads = [] } = {}) {
+        const usedMarks = readUsedMarks();
         const pendingMap = new Map();
         for (const p of pendingUploads) {
             if (p?.deviceId) pendingMap.set(p.deviceId, p);
@@ -1001,6 +1124,13 @@ export function createAccountManagerStore({
             const hasDevice = Boolean(devId);
             const has2fa = Boolean(raw?.has2fa);
             const canLaunch = raw?.canLaunch !== undefined ? Boolean(raw.canLaunch) : Boolean(hasDevice || has2fa);
+            const usedMark = usedMarks.get(email) || null;
+            const createdAt = pickNonEmptyString(raw?.createdAt)
+                || pickNonEmptyString(raw?.created_at)
+                || pickNonEmptyString(raw?.credentialCreatedAt)
+                || null;
+            const used = Boolean(raw?.used || usedMark);
+            const usedAt = usedMark?.usedAt || pickNonEmptyString(raw?.usedAt) || null;
 
             return {
                 id: raw?.id || null,
@@ -1051,6 +1181,9 @@ export function createAccountManagerStore({
                 requiresLaunchConfirm: Boolean(raw?.requiresLaunchConfirm || inCooldown || raw?.risk),
                 canLaunch,
                 launchDisabledReason: canLaunch ? null : (raw?.launchDisabledReason || '该账号既无设备也未绑定 2FA，暂不可直接启动'),
+                createdAt,
+                used,
+                usedAt,
                 lastCheckedAt: raw?.lastCheckedAt || null,
                 remoteLease,
                 dirtyOffline,
@@ -1131,15 +1264,16 @@ export function createAccountManagerStore({
             const cached = typeof vaultClient.getOfflineCachedAccounts === 'function'
                 ? vaultClient.getOfflineCachedAccounts()
                 : null;
+            const safeOfflineMsg = redactStoreErrorText(err?.message || '');
             if (!cached) {
                 return {
                     configured: false,
                     mode: 'server',
                     offline: true,
                     cachedAt: null,
-                    offlineError: err?.message || '无法连接服务端 Account Vault',
+                    offlineError: safeOfflineMsg || '无法连接服务端 Account Vault',
                     reason: 'VAULT_OFFLINE_NO_CACHE',
-                    guide: `当前无法连接服务端 Account Vault（${err?.message || '网络不可达'}），且本地尚无缓存快照。`,
+                    guide: `当前无法连接服务端 Account Vault（${safeOfflineMsg || '网络不可达'}），且本地尚无缓存快照。`,
                     farmRoot: paths.farmRoot,
                     farmStateDir: paths.farmStateDir,
                     repoRoot: paths.repoRoot,
@@ -1158,7 +1292,7 @@ export function createAccountManagerStore({
                 mode: 'server',
                 offline: true,
                 cachedAt: cached.cachedAt || cached.generatedAt || null,
-                offlineError: err?.message || '无法连接服务端 Account Vault',
+                offlineError: safeOfflineMsg || '无法连接服务端 Account Vault',
                 reason: null,
                 guide: null,
                 farmRoot: paths.farmRoot,
@@ -1304,6 +1438,7 @@ export function createAccountManagerStore({
         getResolvedPaths,
         invalidateCache,
         listAccounts,
-        revealSecret
+        revealSecret,
+        setUsed
     };
 }

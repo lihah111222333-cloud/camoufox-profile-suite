@@ -8,6 +8,7 @@
 //   · 只发一次验证码：页面明确报错就不重发、不换号；遇到风控页立即停
 //   · 页面操作函数由调用方注入（ui）；不注入时用本文件的默认实现，独立驱动 ops/scripts/recovery-phone.mjs 就是这样用的
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
@@ -18,16 +19,27 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /** 用过的号都记在这里（600，farm/state 已 gitignore） */
 export function recordPhone(row) {
-    try { fs.appendFileSync(PHONE_USAGE, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 }); } catch { /* ignore */ }
+    try {
+        fs.mkdirSync(path.dirname(PHONE_USAGE), { recursive: true, mode: 0o700 });
+        fs.appendFileSync(PHONE_USAGE, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 });
+        try { fs.chmodSync(PHONE_USAGE, 0o600); } catch { /* ignore */ }
+    } catch { /* ignore */ }
 }
 
 /** 已经绑成某个账号恢复手机号的号码（专号专用，不再分配） */
 export function recoveryPhones() {
     const set = new Set();
     try {
-        for (const line of fs.readFileSync(PHONE_USAGE, 'utf8').split(String.fromCharCode(10))) {
-            if (!line.includes('recovery-phone')) continue;
-            try { const j = JSON.parse(line); if (j.kind === 'recovery-phone' && j.ok === true && j.phone) set.add(String(j.phone)); } catch { /* 坏行跳过 */ }
+        const raw = fs.readFileSync(PHONE_USAGE, 'utf8').replace(/^\uFEFF/, '');
+        for (const line of raw.split(/\r\n|\r|\n/)) {
+            const trimmed = line.trim().replace(/^\uFEFF/, '');
+            if (!trimmed || !trimmed.includes('recovery-phone')) continue;
+            try {
+                const j = JSON.parse(trimmed);
+                if (j && typeof j === 'object' && !Array.isArray(j) && j.kind === 'recovery-phone' && j.ok === true && j.phone) {
+                    set.add(String(j.phone));
+                }
+            } catch { /* 坏行跳过 */ }
         }
     } catch { /* 文件不存在 */ }
     return set;

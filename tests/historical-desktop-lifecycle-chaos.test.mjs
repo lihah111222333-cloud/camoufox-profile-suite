@@ -1361,15 +1361,24 @@ test('Chaos #7: 6-platform full metrics contract & concurrent force:true recheck
         if (url.includes('api-ipv4.ip.sb')) {
             return { ok: true, status: 200, headers: '', ms: 6, body: ip };
         }
+        if (url.includes('trustip.org/api/ip/check')) {
+            return { ok: true, status: 200, headers: '', ms: 8, body: JSON.stringify({ success: true, data: { ip, evidence: { network: { status: 'checked', proxy: false, hosting: curFraud >= 50 }, reputation: { tor: { listed: false } } }, mailServices: { blacklistCount: { blacklisted: 0 } } } }) };
+        }
+        if (url.includes('browserleaks.com/ip/')) {
+            return { ok: true, status: 200, headers: '', ms: 8, body: `<tr><td>ISP</td><td>NTT</td></tr><tr><td>Usage Type</td><td>${curFraud < 50 ? 'Fixed Line ISP' : 'Data Center'}</td></tr>` };
+        }
+        if (url.includes('ipqualityscore.com/')) {
+            return { ok: true, status: 200, headers: '', ms: 9, body: JSON.stringify({ success: true, fraud_score: curFraud, vpn: false, proxy: false, tor: false }) };
+        }
         return { ok: false, status: 404, headers: '', ms: 2, body: '', error: '404' };
     };
 
     const initialRep = await checkIpReputation({ ip, proxy, fetchFn: dynamicFetch, resolve4Fn: async () => [] });
     assert.equal(initialRep.schemaVersion, IP_REPUTATION_SCHEMA_VERSION);
-    assert.equal(initialRep.sourcesAvailable, 6);
-    assert.equal(initialRep.sourcesTotal, 6);
+    assert.equal(initialRep.sourcesAvailable, 9);
+    assert.equal(initialRep.sourcesTotal, 9);
     assert.equal(initialRep.recommendation, 'adopt');
-    for (const providerKey of ['ippure', 'ping0', 'scamalytics', 'spamhaus', 'whoer', 'skk']) {
+    for (const providerKey of ['ippure', 'ping0', 'scamalytics', 'ipqs', 'trustip', 'browserleaks', 'spamhaus', 'whoer', 'skk']) {
         const p = initialRep.providers[providerKey];
         assert.ok(p && typeof p === 'object', `missing provider ${providerKey} in 6-platform modal contract`);
         assert.equal(p.id, providerKey);

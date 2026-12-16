@@ -112,10 +112,81 @@ test('both admin and client editions check, verify SHA-256, and apply online app
             fs.writeFileSync(path.join(s, 'desktop', 'server.mjs'), 'export const OLD = true;\n');
         }
 
+        // Create a non-admin member user to verify role-scoped release RBAC
+        const createMemRes = await fetch(`${base}/api/admin/users`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base, Cookie: adminCookie },
+            body: JSON.stringify({ username: 'client_member_1', password: 'ClientPassword#2026', role: 'member' })
+        });
+        assert.equal(createMemRes.status, 201);
+        const memLoginRes = await fetch(`${base}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Origin: base },
+            body: JSON.stringify({ username: 'client_member_1', password: 'ClientPassword#2026' })
+        });
+        assert.equal(memLoginRes.status, 200);
+        const memberCookie = memLoginRes.headers.get('set-cookie').split(';')[0];
+
+        // 1) Unauthenticated check & download MUST be strictly blocked (401 / status=unauthenticated)
+        const unauthLatest = await fetch(`${base}/api/releases/latest?edition=client`);
+        assert.equal(unauthLatest.status, 401);
+        const unauthDl = await fetch(`${base}/api/releases/download/Camoufox-Cloud-patch-1.1.6.tar.gz`);
+        assert.equal(unauthDl.status, 401);
+        const unauthHead = await fetch(`${base}/api/releases/download/Camoufox-Cloud-patch-1.1.6.tar.gz`, { method: 'HEAD' });
+        assert.equal(unauthHead.status, 401);
+
+        const unauthUpd = createDesktopAppUpdater({
+            edition: 'client',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            requireAuth: true,
+            baseDir: path.join(clientSuite, 'desktop'),
+            parentPid: 0
+        });
+        const unauthCheck = await unauthUpd.checkUpdate({ allowAutoKnock: false });
+        assert.equal(unauthCheck.status, 'unauthenticated');
+        assert.equal(unauthCheck.code, 'update_auth_required');
+        await assert.rejects(
+            () => unauthUpd.installUpdate(),
+            (err) => err?.status === 401 && err?.code === 'update_auth_required'
+        );
+        assert.equal(fs.readFileSync(path.join(clientSuite, 'desktop', 'server.mjs'), 'utf8'), 'export const OLD = true;\n');
+
+        // 2) Non-admin member attempting to check or download Admin edition release MUST be rejected with 403
+        const memberAdminLatest = await fetch(`${base}/api/releases/latest?edition=admin`, {
+            headers: { Cookie: memberCookie }
+        });
+        assert.equal(memberAdminLatest.status, 403);
+        const memberAdminDl = await fetch(`${base}/api/releases/download/Camoufox-Studio-patch-1.1.6.tar.gz`, {
+            headers: { Cookie: memberCookie }
+        });
+        assert.equal(memberAdminDl.status, 403);
+
+        const memberAsAdminUpd = createDesktopAppUpdater({
+            edition: 'admin',
+            currentVersion: '1.1.5',
+            getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            getAuthCredentials: () => ({ cookie: memberCookie }),
+            requireAuth: true,
+            baseDir: path.join(adminSuite, 'desktop'),
+            parentPid: 0
+        });
+        const memberAdminCheck = await memberAsAdminUpd.checkUpdate({ allowAutoKnock: false });
+        assert.equal(memberAdminCheck.status, 'unauthenticated');
+        assert.equal(memberAdminCheck.code, 'admin_role_required');
+        await assert.rejects(
+            () => memberAsAdminUpd.installUpdate(),
+            (err) => err?.status === 403 && err?.code === 'admin_role_required'
+        );
+        assert.equal(fs.readFileSync(path.join(adminSuite, 'desktop', 'server.mjs'), 'utf8'), 'export const OLD = true;\n');
+
+        // 3) Authenticated admin & authenticated client member detect and install their respective v1.1.6 updates
         const adminUpd = createDesktopAppUpdater({
             edition: 'admin',
             currentVersion: '1.1.5',
             getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            getAuthCredentials: () => ({ cookie: adminCookie }),
+            requireAuth: true,
             baseDir: path.join(adminSuite, 'desktop'),
             parentPid: 0
         });
@@ -123,11 +194,12 @@ test('both admin and client editions check, verify SHA-256, and apply online app
             edition: 'client',
             currentVersion: '1.1.5',
             getCloudConfig: () => ({ serverUrl: base, tlsFingerprintSha256: '', knockToken: '' }),
+            getAuthCredentials: () => ({ cookie: memberCookie }),
+            requireAuth: true,
             baseDir: path.join(clientSuite, 'desktop'),
             parentPid: 0
         });
 
-        // Both detect their own edition's v1.1.6 update without login cookie
         const aCheck = await adminUpd.checkUpdate({ allowAutoKnock: false });
         assert.equal(aCheck.status, 'available');
         assert.equal(aCheck.latest, '1.1.6');
@@ -208,9 +280,15 @@ test('cloud gateway /api/releases/download supports Accept-Ranges, ETag, If-Rang
         assert.equal(pubRes.status, 200);
 
         const dlUrl = `${base}/api/releases/download/${filename}`;
+        const authHdr = { Cookie: adminCookie };
+
+        // 0. Unauthenticated GET / HEAD / Range MUST be rejected with 401
+        assert.equal((await fetch(dlUrl)).status, 401);
+        assert.equal((await fetch(dlUrl, { method: 'HEAD' })).status, 401);
+        assert.equal((await fetch(dlUrl, { headers: { Range: 'bytes=0-63' } })).status, 401);
 
         // 1. Full GET returns 200, Accept-Ranges: bytes, strong ETag
-        const fullRes = await fetch(dlUrl);
+        const fullRes = await fetch(dlUrl, { headers: authHdr });
         assert.equal(fullRes.status, 200);
         assert.equal(fullRes.headers.get('accept-ranges'), 'bytes');
         const etag = fullRes.headers.get('etag');
@@ -219,40 +297,40 @@ test('cloud gateway /api/releases/download supports Accept-Ranges, ETag, If-Rang
         assert.equal(Buffer.compare(fullBuf, payload), 0);
 
         // 2. HEAD returns Accept-Ranges + ETag + Content-Length
-        const headRes = await fetch(dlUrl, { method: 'HEAD' });
+        const headRes = await fetch(dlUrl, { method: 'HEAD', headers: authHdr });
         assert.equal(headRes.status, 200);
         assert.equal(headRes.headers.get('accept-ranges'), 'bytes');
         assert.equal(headRes.headers.get('etag'), etag);
         assert.equal(headRes.headers.get('content-length'), String(payload.length));
 
         // 3. Explicit bytes=0-63 -> 206
-        const r1 = await fetch(dlUrl, { headers: { Range: 'bytes=0-63' } });
+        const r1 = await fetch(dlUrl, { headers: { ...authHdr, Range: 'bytes=0-63' } });
         assert.equal(r1.status, 206);
         assert.equal(r1.headers.get('content-range'), `bytes 0-63/${payload.length}`);
         assert.equal(r1.headers.get('content-length'), '64');
         assert.equal(Buffer.compare(Buffer.from(await r1.arrayBuffer()), payload.subarray(0, 64)), 0);
 
         // 4. Open-ended bytes=1000- with matching If-Range -> 206
-        const r2 = await fetch(dlUrl, { headers: { Range: 'bytes=1000-', 'If-Range': etag } });
+        const r2 = await fetch(dlUrl, { headers: { ...authHdr, Range: 'bytes=1000-', 'If-Range': etag } });
         assert.equal(r2.status, 206);
         assert.equal(r2.headers.get('content-range'), `bytes 1000-${payload.length - 1}/${payload.length}`);
         assert.equal(Buffer.compare(Buffer.from(await r2.arrayBuffer()), payload.subarray(1000)), 0);
 
         // 5. Suffix bytes=-128 -> 206
-        const r3 = await fetch(dlUrl, { headers: { Range: 'bytes=-128' } });
+        const r3 = await fetch(dlUrl, { headers: { ...authHdr, Range: 'bytes=-128' } });
         assert.equal(r3.status, 206);
         assert.equal(r3.headers.get('content-range'), `bytes ${payload.length - 128}-${payload.length - 1}/${payload.length}`);
         assert.equal(Buffer.compare(Buffer.from(await r3.arrayBuffer()), payload.subarray(payload.length - 128)), 0);
 
         // 6. Mismatched If-Range falls back to 200 full body
-        const r4 = await fetch(dlUrl, { headers: { Range: 'bytes=0-63', 'If-Range': '"stale-etag"' } });
+        const r4 = await fetch(dlUrl, { headers: { ...authHdr, Range: 'bytes=0-63', 'If-Range': '"stale-etag"' } });
         assert.equal(r4.status, 200);
         assert.equal(r4.headers.get('content-length'), String(payload.length));
         assert.equal(Buffer.compare(Buffer.from(await r4.arrayBuffer()), payload), 0);
 
         // 7. Out-of-bounds / invalid range -> 416 with Content-Range: bytes */<size>
         for (const badRange of ['bytes=4096-', 'bytes=99999-100000', 'bytes=500-100', 'bytes=abc-def']) {
-            const rBad = await fetch(dlUrl, { headers: { Range: badRange } });
+            const rBad = await fetch(dlUrl, { headers: { ...authHdr, Range: badRange } });
             assert.equal(rBad.status, 416, `expected 416 for ${badRange}`);
             assert.equal(rBad.headers.get('content-range'), `bytes */${payload.length}`);
         }

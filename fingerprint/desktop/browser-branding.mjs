@@ -19,6 +19,7 @@ import {
     writePrivateFile
 } from '../src/utils/private-storage.js';
 import { ensureStateDirectory } from '../src/utils/state-paths.js';
+import { PROVIDER_ORDER } from '../shared/proxy-qr.mjs';
 import {
     APPLE_SILICON_SKU_CATALOG,
     parseAppleSiliconSkuName,
@@ -442,14 +443,12 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
                 : 'ℹ️ 尚未获取该出口 IP 的六维风控评分（可在 Camoufox Studio 点击代理检测）';
     const repBannerReason = effectiveRep?.verdictReasonZh || '点击下方 6 个检测站点或回到 Studio 触发自动检测。';
     const repBannerClass = repRec === 'adopt' ? 'adopt' : repRec === 'reject' ? 'reject' : repRec === 'caution' ? 'caution' : 'idle';
-    const repProviderDefs = [
-        { id: 'ippure', name: 'IPPure', desc: '纯净度 · 原生 · 住宅', fallbackUrl: 'https://ippure.com/' },
-        { id: 'ping0', name: 'Ping0', desc: '住宅/机房 · 风控值', fallbackUrl: repIp ? `https://ping0.cc/ip/${encodeURIComponent(repIp)}` : 'https://ping0.cc/' },
-        { id: 'scamalytics', name: 'Scamalytics', desc: '欺诈风险评分', fallbackUrl: repIp ? `https://scamalytics.com/ip/${encodeURIComponent(repIp)}` : 'https://scamalytics.com/' },
-        { id: 'spamhaus', name: 'Spamhaus', desc: 'ZEN 黑名单查询', fallbackUrl: repIp ? `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(repIp)}` : 'https://check.spamhaus.org/' },
-        { id: 'whoer', name: 'Whoer', desc: '浏览器环境 · DNS/WebRTC', fallbackUrl: 'https://whoer.net/' },
-        { id: 'skk', name: 'ip.skk.moe', desc: '分流 · 出口连通性', fallbackUrl: 'https://ip.skk.moe/' }
-    ];
+    const repProviderDefs = PROVIDER_ORDER.map((def) => ({
+        id: def.id,
+        name: def.name,
+        desc: def.descZh,
+        fallbackUrl: def.fallbackUrl(repIp)
+    }));
     const renderRepProviderCard = (def) => {
         const p = effectiveRep?.providers?.[def.id] || null;
         const rawUrl = typeof p?.url === 'string' ? p.url.trim() : '';
@@ -779,15 +778,17 @@ export function writeProfileStartPage(profileRoot, { profile, preset, proxy, rel
         <a href="https://ippure.com/" target="_blank" rel="noopener noreferrer">IPPure</a>
         <a href="${escapeHtml(repIp ? `https://ping0.cc/ip/${encodeURIComponent(repIp)}` : 'https://ping0.cc/')}" target="_blank" rel="noopener noreferrer">Ping0</a>
         <a href="${escapeHtml(repIp ? `https://scamalytics.com/ip/${encodeURIComponent(repIp)}` : 'https://scamalytics.com/')}" target="_blank" rel="noopener noreferrer">Scamalytics</a>
+        <a href="${escapeHtml(repIp ? `https://www.ipqualityscore.com/free-ip-lookup-proxy-vpn-test/lookup/${encodeURIComponent(repIp)}` : 'https://www.ipqualityscore.com/ip-reputation-check')}" target="_blank" rel="noopener noreferrer">IPQS</a>
+        <a href="${escapeHtml(repIp ? `https://trustip.org/check/${encodeURIComponent(repIp)}` : 'https://trustip.org/')}" target="_blank" rel="noopener noreferrer">TrustIP</a>
         <a href="${escapeHtml(repIp ? `https://check.spamhaus.org/listed/?searchterm=${encodeURIComponent(repIp)}` : 'https://check.spamhaus.org/')}" target="_blank" rel="noopener noreferrer">Spamhaus</a>
         <a href="https://whoer.net/" target="_blank" rel="noopener noreferrer">Whoer</a>
         <a href="https://ip.skk.moe/" target="_blank" rel="noopener noreferrer">ip.skk.moe</a>
         <a href="https://www.browserscan.net/" target="_blank" rel="noopener noreferrer">BrowserScan</a>
-        <a href="https://browserleaks.com/ip" target="_blank" rel="noopener noreferrer">BrowserLeaks</a>
+        <a href="${escapeHtml(repIp ? `https://browserleaks.com/ip/${encodeURIComponent(repIp)}` : 'https://browserleaks.com/ip')}" target="_blank" rel="noopener noreferrer">BrowserLeaks</a>
         <a href="https://www.ip2location.com/" target="_blank" rel="noopener noreferrer">IP2Location</a>
       </div>
 
-      <div class="sec-title">IP 质量与风控六维检测（IPPure · Ping0 · Scamalytics · Spamhaus · Whoer · ip.skk.moe）</div>
+      <div class="sec-title">IP 质量与风控多源检测（IPPure · Ping0 · Scamalytics · IPQS · TrustIP · BrowserLeaks · Spamhaus · Whoer · ip.skk.moe）</div>
       <div class="ip-banner ${repBannerClass}" id="ip-verdict-banner">
         <div>
           <div class="ip-banner-title" id="ip-verdict-title">${escapeHtml(repBannerTitle)}</div>
