@@ -294,7 +294,7 @@ function createChaosPgSimulator({
             return { rows: [{ db_now: nowFn() }] };
         }
 
-        // Migration readiness probe (b608e21 + a38baca + 002 v2_ready + 003 v3_ready)
+        // Migration readiness probe (b608e21 + a38baca + 002 v2_ready + 003 v3_ready + 004 v4_ready)
         if (norm.includes('to_regclass(') && (norm.includes('AS ready') || norm.includes('AS v1_ready'))) {
             if (norm.includes('AS v1_ready')) {
                 const v1Tables = ['vault.accounts', 'vault.account_leases', 'vault.audit_logs', 'vault.machine_tokens'];
@@ -303,7 +303,8 @@ function createChaosPgSimulator({
                 const v3Ready =
                     state.tables.has('vault.account_grants') &&
                     state.tables.has('vault.cloud_stream_sessions');
-                return { rows: [{ v1_ready: v1Ready, v2_ready: v2Ready, v3_ready: v3Ready }] };
+                const v4Ready = v3Ready;
+                return { rows: [{ v1_ready: v1Ready, v2_ready: v2Ready, v3_ready: v3Ready, v4_ready: v4Ready }] };
             }
             const regMatches = [...norm.matchAll(/to_regclass\('([^']+)'\)\s+IS\s+NOT\s+NULL/gi)];
             const ready = regMatches.length > 0 && regMatches.every((m) => state.tables.has(m[1]));
@@ -330,7 +331,7 @@ function createChaosPgSimulator({
             return { rows: [] };
         }
 
-        if (norm === 'SELECT 1 FROM vault.account_grants LIMIT 0') {
+        if (norm === 'SELECT 1 FROM vault.account_grants LIMIT 0' || norm === 'SELECT proxy_override_meta_json FROM vault.account_grants LIMIT 0') {
             if (!state.tables.has('vault.account_grants')) {
                 throw makePgError('relation "vault.account_grants" does not exist', '42P01');
             }
@@ -350,12 +351,13 @@ function createChaosPgSimulator({
             return { rows: [] };
         }
 
-        // Full DDL migration scripts (001, 002 & 003)
+        // Full DDL migration scripts (001, 002, 003 & 004)
         if (
             norm.includes('CREATE SCHEMA IF NOT EXISTS vault') ||
             norm.includes('CREATE TABLE IF NOT EXISTS vault.resource_leases') ||
             norm.includes('CREATE TABLE IF NOT EXISTS vault.account_grants') ||
-            norm.includes('CREATE TABLE IF NOT EXISTS vault.cloud_stream_sessions')
+            norm.includes('CREATE TABLE IF NOT EXISTS vault.cloud_stream_sessions') ||
+            norm.includes('ALTER TABLE vault.account_grants')
         ) {
             stats.ddlAttempts += 1;
             if (!allowDdl) {

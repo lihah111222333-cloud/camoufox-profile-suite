@@ -1876,6 +1876,14 @@ export const api = {
     grantId: string,
   ): Promise<{ ok: boolean; revoked: AccountGrantItem[] }> =>
     cmd<{ ok: boolean; revoked: AccountGrantItem[] }>("account_grants_revoke", { grantId }),
+  accountGrantsClearProxy: (
+    grantId: string,
+  ): Promise<{ ok: boolean; cleared?: boolean; grantId?: string }> =>
+    cmd<{ ok: boolean; cleared?: boolean; grantId?: string }>("account_grants_clear_proxy", { grantId }),
+  accountGrantsRotateProxy: (
+    grantId: string,
+  ): Promise<AccountGrantProxyRotateResult> =>
+    cmd<AccountGrantProxyRotateResult>("account_grants_rotate_proxy", { grantId }),
 };
 
 export interface UiPrefs {
@@ -2815,6 +2823,60 @@ export interface CloudMemberSummary {
   last_login_at?: string | null;
 }
 
+export interface AccountGrantProxyProbeResult {
+  ok?: boolean;
+  ip?: string | null;
+  country?: string | null;
+  city?: string | null;
+  region?: string | null;
+  timezone?: string | null;
+  org?: string | null;
+  latencyMs?: number | null;
+  checkedAt?: string | null;
+  error?: string | null;
+}
+
+export interface AccountGrantProxyRotationStatus {
+  ok?: boolean;
+  status?: number | null;
+  rotatedAt?: string | null;
+  error?: string | null;
+}
+
+export interface AccountGrantProxyOverrideMeta {
+  enabled?: boolean;
+  type?: string;
+  host?: string | null;
+  port?: number | null;
+  hasAuth?: boolean;
+  usernamePreview?: string | null;
+  hasPassword?: boolean;
+  hasWireguardConfig?: boolean;
+  ipRotationUrl?: string | null;
+  ipCheckUrl?: string | null;
+  label?: string | null;
+  lastProbe?: AccountGrantProxyProbeResult | null;
+  lastRotatedAt?: string | null;
+  lastRotationStatus?: AccountGrantProxyRotationStatus | null;
+  updatedAt?: string | null;
+  updatedBy?: string | null;
+}
+
+export interface AccountGrantProxyRotateResult {
+  ok: boolean;
+  rotated?: boolean;
+  grantId?: string;
+  accountId?: string;
+  previousIp?: string | null;
+  rotation?: AccountGrantProxyRotationStatus | null;
+  probe?: AccountGrantProxyProbeResult | null;
+  geoCompatible?: boolean | null;
+  expectedCountry?: string | null;
+  actualCountry?: string | null;
+  allowProxyGeoMismatch?: boolean;
+  proxyOverride?: AccountGrantProxyOverrideMeta | null;
+}
+
 export interface AccountGrantItem {
   id: string;
   userId: string;
@@ -2830,6 +2892,8 @@ export interface AccountGrantItem {
   perms: string[];
   executionMode: string;
   maxSessionMinutes: number;
+  allowProxyGeoMismatch?: boolean;
+  proxyOverride?: AccountGrantProxyOverrideMeta | null;
   expiresAt: string | null;
   revokedAt: string | null;
   revokedBy?: string | null;
@@ -2839,11 +2903,14 @@ export interface AccountGrantItem {
   updatedAt: string;
 }
 
+export type AccountGrantRecord = AccountGrantItem;
+
 export interface AccountGrantsAssignRequest {
   userId: string;
   accountIds: string[];
   perms?: string[];
   maxSessionMinutes?: number;
+  allowProxyGeoMismatch?: boolean;
   expiresAt?: string | null;
   note?: string | null;
 }

@@ -28,7 +28,7 @@
       min-height: 100vh;
     }
     .hidden { display: none !important; }
-    button, input, select {
+    button, input, select, textarea {
       font: inherit;
       color: var(--text);
     }
@@ -47,14 +47,14 @@
     button.danger { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.4); color: #fecaca; }
     button.danger:hover:not(:disabled) { background: rgba(239,68,68,.28); }
     button.sm { padding: 4px 9px; font-size: 12px; }
-    input, select {
+    input, select, textarea {
       background: #0d121b;
       border: 1px solid var(--border);
       border-radius: 7px;
       padding: 7px 10px;
       width: 100%;
     }
-    input:focus, select:focus { outline: none; border-color: var(--accent); }
+    input:focus, select:focus, textarea:focus { outline: none; border-color: var(--accent); }
 
     /* Login screen */
     .login-wrap {
@@ -417,6 +417,60 @@
       font-size: 13px;
       margin-bottom: 14px;
     }
+    .ok-box {
+      background: rgba(34,197,94,.12);
+      border: 1px solid rgba(34,197,94,.4);
+      color: #bbf7d0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      font-size: 12px;
+      margin-bottom: 12px;
+    }
+    .vault-cred-cell {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      min-width: 220px;
+    }
+    .vault-cred-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+    .vault-secret-box {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 5px;
+      padding: 3px 6px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: #0d121b;
+      max-width: 360px;
+    }
+    .vault-secret-val {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      color: #e6edf3;
+      user-select: all;
+      word-break: break-all;
+    }
+    .vault-secret-rt {
+      display: block;
+      width: 100%;
+      max-height: 78px;
+      overflow-y: auto;
+      padding: 3px 4px;
+      border-radius: 4px;
+      background: rgba(15,23,42,.65);
+    }
+    .vault-totp-code {
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      color: #93c5fd;
+      font-size: 13px;
+    }
     .code-box {
       background: #0d121b;
       border: 1px solid var(--border);
@@ -542,14 +596,16 @@
               <span>已分配的账号环境 (Account Vault)</span>
               <span class="pill ok" id="vaultWorkspacesCount">0</span>
             </div>
-            <span class="muted" style="font-size:12px;">通过云端浏览器安全隔离运行，不暴露账号凭据</span>
+            <span class="muted" style="font-size:12px;">云端安全隔离运行 · 支持按需查看完整凭据（记入审计）与自助配置代理覆盖</span>
           </div>
+          <div id="vaultRotateBanner" class="hidden" style="margin:0 14px 10px;"></div>
           <div style="overflow-x:auto;">
             <table>
               <thead>
                 <tr>
                   <th>账号邮箱 / ID</th>
                   <th>状态与资格</th>
+                  <th>凭据（按需查看）</th>
                   <th>设备与出口</th>
                   <th>授权期限</th>
                   <th>运行状态</th>
@@ -1076,6 +1132,9 @@
       const launchingIds = new Set();
       const vaultLaunchingIds = new Set();
       const vaultStoppingIds = new Set();
+      const vaultRotatingIds = new Set();
+      const vaultRevealedSecrets = new Map();
+      let vaultTotpTickTimer = null;
       const localBusyIds = new Set();
       const leaseReleaseInFlight = new Set();
       const proxyChecks = new Map();
@@ -1368,9 +1427,10 @@
           if (res.status === 401 && url !== '/api/auth/login') {
             showLogin();
           }
-          const err = new Error(data.error || `请求失败 (${res.status})`);
+          const err = new Error(data.message || data.error || `请求失败 (${res.status})`);
           err.status = res.status;
           err.code = data?.code || null;
+          err.data = data;
           throw err;
         }
         return data;
@@ -1437,6 +1497,13 @@
         launchingIds.clear();
         vaultLaunchingIds.clear();
         vaultStoppingIds.clear();
+        vaultRotatingIds.clear();
+        const rotateBannerEl = document.getElementById('vaultRotateBanner');
+        if (rotateBannerEl) {
+          rotateBannerEl.innerHTML = '';
+          rotateBannerEl.classList.add('hidden');
+        }
+        clearVaultRevealedSecrets();
         localBusyIds.clear();
         leaseReleaseInFlight.clear();
         localSyncGen += 1;
@@ -2682,6 +2749,476 @@
         return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
       }
 
+      function clearVaultRevealedSecrets() {
+        vaultRevealedSecrets.clear();
+        if (vaultTotpTickTimer) {
+          clearInterval(vaultTotpTickTimer);
+          vaultTotpTickTimer = null;
+        }
+      }
+
+      window.addEventListener('beforeunload', () => {
+        clearVaultRevealedSecrets();
+      });
+
+      function hasActiveProxyOverride(po) {
+        return Boolean(po && po.enabled !== false && (po.type || po.host));
+      }
+
+      function formatProxyOverrideEndpoint(po) {
+        if (!hasActiveProxyOverride(po)) return '';
+        const type = String(po.type || 'socks5').trim().toLowerCase() || 'socks5';
+        if (po.host && po.port) return `${type}://${po.host}:${po.port}`;
+        if (po.host) return `${type}://${po.host}`;
+        return type;
+      }
+
+      function formatProxyProbeSummary(probe) {
+        if (!probe || typeof probe !== 'object') return '';
+        const geo = [probe.country, probe.city].filter(Boolean).join(' / ');
+        const parts = [
+          probe.ip || '',
+          geo,
+          probe.latencyMs !== null && probe.latencyMs !== undefined && Number.isFinite(Number(probe.latencyMs))
+            ? `${Math.round(Number(probe.latencyMs))}ms`
+            : ''
+        ].filter(Boolean);
+        return parts.join(' · ');
+      }
+
+      function formatVaultProxyError(err, fallback) {
+        const status = Number(err?.status || 0);
+        const code = String(err?.code || err?.data?.code || '').trim();
+        const rawMsg = String(err?.data?.message || err?.message || '').trim();
+        if (code === 'vault_session_running') {
+          return rawMsg || '该账号云端会话运行中，请先停止云端会话后再操作；修改或轮换将在下次启动生效';
+        }
+        if (code === 'vault_no_rotate_url') {
+          return rawMsg || '未配置 IP 轮换 URL，请先填写并保存 IP 轮换 URL 后再轮换';
+        }
+        if (code === 'vault_ssrf_blocked') {
+          return rawMsg || 'IP 轮换 URL 触发安全拦截（禁止本机/内网地址或重定向）';
+        }
+        if (code === 'vault_proxy_rotate_failed') {
+          return rawMsg || 'IP 轮换请求失败，请检查代理商轮换链接或稍后重试';
+        }
+        if (code === 'vault_wireguard_unsupported') {
+          return rawMsg || '当前云端节点暂不支持 WireGuard 代理，请改用 SOCKS5 / HTTP / HTTPS';
+        }
+        if (code === 'vault_proxy_unreachable' || status === 422) {
+          const probeErr = err?.data?.probe?.error ? `（${err.data.probe.error}）` : '';
+          return rawMsg ? `${rawMsg}${probeErr && !rawMsg.includes(err.data.probe.error) ? probeErr : ''}` : `代理连通性探测失败${probeErr}`;
+        }
+        if (code === 'vault_proxy_geo_mismatch') {
+          const exp = err?.data?.expectedCountry || '';
+          const act = err?.data?.actualCountry || err?.data?.probe?.country || '';
+          const suffix = (exp || act) ? `（账号要求 ${exp || '未知'}，代理实际为 ${act || '未知'}）` : '';
+          return rawMsg ? `${rawMsg}${suffix && !rawMsg.includes(act || '___') ? suffix : ''}` : `代理出口国家与账号地区不一致${suffix}`;
+        }
+        if (code === 'vault_proxy_invalid') {
+          return rawMsg || '代理参数无效或触发安全拦截（禁止本机/内网地址）';
+        }
+        if (status === 400) {
+          return rawMsg || '代理参数或轮换 URL 无效';
+        }
+        if (status === 403) {
+          return rawMsg || '请求被拒绝或触发安全拦截（禁止本机/内网地址或重定向）';
+        }
+        if (status === 409) {
+          return rawMsg || '该账号云端会话运行中或发生状态冲突，请先停止会话后重试';
+        }
+        if (status === 502) {
+          return rawMsg || 'IP 轮换上游请求失败，请检查轮换链接或稍后重试';
+        }
+        return rawMsg || fallback || '操作失败';
+      }
+
+      function formatVaultRotateResult(res, opts = {}) {
+        const prevIp = String(res?.previousIp || res?.oldIp || '-');
+        const probe = (res?.probe && typeof res.probe === 'object')
+          ? res.probe
+          : (res?.proxyOverride?.lastProbe && typeof res.proxyOverride.lastProbe === 'object' ? res.proxyOverride.lastProbe : null);
+        const probeOk = probe ? probe.ok !== false : true;
+        const newIp = String(probe?.ip || '-');
+        const geo = [probe?.country, probe?.city].filter(Boolean).join(' / ') || '-';
+        const tz = String(probe?.timezone || '-');
+        const lat = (probe?.latencyMs !== null && probe?.latencyMs !== undefined && Number.isFinite(Number(probe.latencyMs)))
+          ? `${Math.round(Number(probe.latencyMs))} ms`
+          : '-';
+        const expCty = String(res?.expectedCountry ?? opts.expectedCountry ?? '').trim().toUpperCase();
+        const actCty = String(res?.actualCountry || probe?.country || '').trim().toUpperCase();
+        const allowCross = Boolean(res?.allowProxyGeoMismatch ?? opts.allowGeoMismatch);
+        const geoCompatible = res?.geoCompatible !== undefined && res?.geoCompatible !== null
+          ? Boolean(res.geoCompatible)
+          : (!expCty || !actCty || expCty === actCty);
+        const rotatedAt = res?.rotation?.rotatedAt || res?.proxyOverride?.lastRotatedAt || '';
+        const geoWarnText = !geoCompatible
+          ? (allowCross
+            ? `轮换后出口国家（${actCty || '未知'}）与账号要求（${expCty || '未知'}）不一致（当前授权允许跨国家，ProfileSpecV2 指纹仍锁定）`
+            : `轮换后出口国家与账号指纹不一致，下次启动将被拦截（账号要求 ${expCty || '未知'}，实际为 ${actCty || '未知'}）`)
+          : '';
+        const probeErrText = !probeOk
+          ? `轮换已触发，但重测新出口失败：${probe?.error || '无法连通公网检测目标'}`
+          : '';
+        const isWarn = !geoCompatible || !probeOk;
+        const boxClass = isWarn ? 'warn-box' : 'ok-box';
+        const titlePrefix = opts.label ? `「${opts.label}」` : '';
+        const headline = !probeOk
+          ? `⚠ ${titlePrefix}IP 轮换已触发，但出口重测失败`
+          : (!geoCompatible
+            ? `⚠ ${titlePrefix}IP 已轮换，但出口国家不一致`
+            : `✓ ${titlePrefix}IP 轮换并探测成功`);
+        const html = `<div class="${boxClass}" style="margin-bottom:0;">
+          <div><strong>${esc(headline)}</strong></div>
+          <div class="mono" style="margin-top:4px;font-size:12px;">
+            IP 变更: ${esc(prevIp)} → ${esc(newIp)} · 地区: ${esc(geo)} · 时区: ${esc(tz)} · 延迟: ${esc(lat)}${rotatedAt ? ` · 轮换时间: ${esc(formatShortIsoTime(rotatedAt))}` : ''}
+          </div>
+          ${geoWarnText ? `<div style="margin-top:4px;font-size:12px;">⚠ ${esc(geoWarnText)}</div>` : ''}
+          ${probeErrText ? `<div style="margin-top:4px;font-size:12px;">⚠ ${esc(probeErrText)}</div>` : ''}
+          <div class="muted" style="margin-top:4px;font-size:11px;">新出口将在下次启动云端浏览器时生效。</div>
+        </div>`;
+        const plainParts = [
+          `${prevIp} → ${newIp}`,
+          geo !== '-' ? geo : '',
+          tz !== '-' ? tz : '',
+          lat !== '-' ? lat : ''
+        ].filter(Boolean);
+        let text = `${titlePrefix}IP 已轮换（${plainParts.join(' · ')}），将在下次启动云端浏览器时生效`;
+        if (geoWarnText) text += `；⚠ ${geoWarnText}`;
+        if (probeErrText) text += `；⚠ ${probeErrText}`;
+        return { html, text, isWarn, geoCompatible, probeOk, prevIp, newIp, rotatedAt };
+      }
+
+      function setVaultRotateBanner(html, isVisible = true) {
+        const el = document.getElementById('vaultRotateBanner');
+        if (!el) return;
+        if (!isVisible || !html) {
+          el.innerHTML = '';
+          el.classList.add('hidden');
+          return;
+        }
+        el.innerHTML = html;
+        el.classList.remove('hidden');
+      }
+
+      const VAULT_REVEAL_SLOTS = {
+        pw: { fields: ['password'], btnLabel: '查看密码', label: '密码' },
+        totp_code: { fields: ['totp_code'], btnLabel: '动态码', label: '2FA动态码' },
+        totp_seed: { fields: ['totp_secret', 'otpauth_uri'], btnLabel: '查看种子', label: '2FA种子' },
+        rt: { fields: ['refresh_token'], btnLabel: '查看 RT', label: 'RT' },
+        phone: { fields: ['recovery_phone'], btnLabel: '查看手机', label: '恢复手机' }
+      };
+
+      function vaultSecretKey(accountId, slot) {
+        return `${String(accountId || '')}::${String(slot || '')}`;
+      }
+
+      function syncVaultTotpTicker() {
+        let hasActiveTotp = false;
+        for (const entry of vaultRevealedSecrets.values()) {
+          if (entry && entry.slot === 'totp_code' && entry.value && !entry.loading && !entry.expired) {
+            hasActiveTotp = true;
+            break;
+          }
+        }
+        if (!hasActiveTotp) {
+          if (vaultTotpTickTimer) {
+            clearInterval(vaultTotpTickTimer);
+            vaultTotpTickTimer = null;
+          }
+          return;
+        }
+        if (vaultTotpTickTimer) return;
+        vaultTotpTickTimer = setInterval(() => {
+          const now = Date.now();
+          let anyActive = false;
+          let needsRender = false;
+          const autoRefreshTargets = [];
+          for (const entry of vaultRevealedSecrets.values()) {
+            if (!entry || entry.slot !== 'totp_code' || !entry.value || entry.loading || entry.expired) continue;
+            const left = Math.ceil((entry.expiresAt - now) / 1000);
+            if (left <= 0) {
+              if (!entry.autoRefreshed) {
+                entry.autoRefreshed = true;
+                autoRefreshTargets.push(entry.accountId);
+              } else {
+                entry.expired = true;
+                needsRender = true;
+              }
+            } else {
+              anyActive = true;
+              const badge = document.querySelector(`[data-totp-countdown="${CSS.escape(entry.accountId)}"]`);
+              if (badge) {
+                badge.textContent = `${left}s`;
+                badge.className = left <= 5 ? 'pill danger' : 'pill warn';
+              }
+            }
+          }
+          if (needsRender) {
+            renderVaultWorkspaces();
+          }
+          for (const aid of autoRefreshTargets) {
+            void revealVaultCredential(aid, 'totp_code', { isAutoRefresh: true });
+          }
+          if (!anyActive && autoRefreshTargets.length === 0) {
+            syncVaultTotpTicker();
+          }
+        }, 1000);
+      }
+
+      async function revealVaultCredential(accountId, slot, { isAutoRefresh = false } = {}) {
+        const cfg = VAULT_REVEAL_SLOTS[slot];
+        if (!accountId || !cfg) return;
+        const key = vaultSecretKey(accountId, slot);
+        const existing = vaultRevealedSecrets.get(key);
+        if (existing?.loading) return;
+        vaultRevealedSecrets.set(key, {
+          accountId,
+          slot,
+          loading: true,
+          value: existing?.value || '',
+          uri: existing?.uri || '',
+          expiresAt: 0,
+          expired: false,
+          autoRefreshed: Boolean(isAutoRefresh),
+          error: ''
+        });
+        renderVaultWorkspaces();
+        try {
+          const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/reveal`, {
+            method: 'POST',
+            body: { fields: cfg.fields }
+          });
+          const f = (res && typeof res.fields === 'object' && res.fields) ? res.fields : (res || {});
+          let value = '';
+          let uri = '';
+          let expiresAt = 0;
+          if (slot === 'pw') {
+            value = String(f.password ?? '');
+          } else if (slot === 'totp_code') {
+            value = String(f.totp_code ?? f.totpCode ?? '');
+            const secRaw = Number(res?.totpSecondsRemaining ?? f.totpSecondsRemaining ?? res?.secondsRemaining);
+            const sec = Number.isFinite(secRaw) && secRaw > 0
+              ? secRaw
+              : (30 - (Math.floor(Date.now() / 1000) % 30));
+            expiresAt = Date.now() + sec * 1000;
+          } else if (slot === 'totp_seed') {
+            value = String(f.totp_secret ?? f.totpSecret ?? '');
+            uri = String(f.otpauth_uri ?? f.otpauthUri ?? '');
+          } else if (slot === 'rt') {
+            value = String(f.refresh_token ?? f.refreshToken ?? '');
+          } else if (slot === 'phone') {
+            value = String(f.recovery_phone ?? f.recoveryPhone ?? '');
+          }
+          if (!value && !uri) {
+            throw new Error(`该账号未保存${cfg.label}`);
+          }
+          vaultRevealedSecrets.set(key, {
+            accountId,
+            slot,
+            loading: false,
+            value,
+            uri,
+            expiresAt,
+            expired: false,
+            autoRefreshed: Boolean(isAutoRefresh),
+            error: ''
+          });
+        } catch (e) {
+          vaultRevealedSecrets.set(key, {
+            accountId,
+            slot,
+            loading: false,
+            value: '',
+            uri: '',
+            expiresAt: 0,
+            expired: false,
+            autoRefreshed: Boolean(isAutoRefresh),
+            error: e.message || `读取${cfg.label}失败`
+          });
+          showAlert(e.message || `读取${cfg.label}失败`);
+        } finally {
+          renderVaultWorkspaces();
+          syncVaultTotpTicker();
+        }
+      }
+
+      function hideVaultCredential(accountId, slot) {
+        if (!accountId || !slot) return;
+        vaultRevealedSecrets.delete(vaultSecretKey(accountId, slot));
+        syncVaultTotpTicker();
+        renderVaultWorkspaces();
+      }
+
+      async function copyVaultCredential(accountId, slot, part = 'value', triggerBtn = null) {
+        const entry = vaultRevealedSecrets.get(vaultSecretKey(accountId, slot));
+        if (!entry) return;
+        const text = part === 'uri' ? entry.uri : entry.value;
+        if (!text) return;
+        const ok = await copyTextToClipboard(text);
+        if (ok) {
+          if (triggerBtn) {
+            const prev = triggerBtn.textContent;
+            triggerBtn.textContent = '已复制';
+            setTimeout(() => { if (triggerBtn) triggerBtn.textContent = prev; }, 1600);
+          }
+        } else {
+          showAlert('复制失败，请手动选中复制');
+        }
+      }
+
+      function renderVaultCredentialControls(w) {
+        const accountId = String(w.accountId || '');
+        const perms = Array.isArray(w.perms) ? w.perms : ['view', 'launch_cloud', 'reveal_credentials'];
+        const canReveal = state.isAdmin || perms.includes('reveal_credentials');
+        const hasPassword = Boolean(w.hasPassword);
+        const hasTotp = Boolean(w.hasTotp ?? w.has2fa);
+        const hasRefreshToken = Boolean(w.hasRefreshToken ?? w.hasRt);
+        const hasRecoveryPhone = Boolean(w.hasRecoveryPhone);
+
+        if (!hasPassword && !hasTotp && !hasRefreshToken && !hasRecoveryPhone) {
+          return '<span class="muted" style="font-size:12px;">暂无已存凭据</span>';
+        }
+
+        const badges = [];
+        if (hasPassword) badges.push('<span class="pill">密码</span>');
+        if (hasTotp) badges.push('<span class="pill">2FA</span>');
+        if (hasRefreshToken) badges.push('<span class="pill">RT</span>');
+        if (hasRecoveryPhone) badges.push('<span class="pill">恢复手机</span>');
+
+        if (!canReveal) {
+          return `<div class="vault-cred-cell">
+            <div class="vault-cred-row">${badges.join('')}</div>
+            <div class="muted" style="font-size:11px;">当前授权未开放凭据查看</div>
+          </div>`;
+        }
+
+        const sections = [];
+
+        const renderSimpleSlot = (slot, btnLabel, copyLabel, isLong = false) => {
+          const entry = vaultRevealedSecrets.get(vaultSecretKey(accountId, slot));
+          if (entry?.loading) {
+            return `<button type="button" class="sm" disabled>读取中…</button>`;
+          }
+          if (entry?.value) {
+            return `<div class="vault-secret-box">
+              <code class="vault-secret-val${isLong ? ' vault-secret-rt' : ''}">${esc(entry.value)}</code>
+              <button type="button" class="sm" data-action="vault-copy-secret" data-account-id="${esc(accountId)}" data-slot="${esc(slot)}" data-part="value">${esc(copyLabel)}</button>
+              <button type="button" class="sm" data-action="vault-hide-secret" data-account-id="${esc(accountId)}" data-slot="${esc(slot)}">隐藏</button>
+            </div>`;
+          }
+          return `<button type="button" class="sm" data-action="vault-reveal-secret" data-account-id="${esc(accountId)}" data-slot="${esc(slot)}"${entry?.error ? ` title="${esc(entry.error)}"` : ''}>${esc(btnLabel)}</button>`;
+        };
+
+        if (hasPassword) {
+          sections.push(`<div class="vault-cred-row">${renderSimpleSlot('pw', '查看密码', '复制', false)}</div>`);
+        }
+
+        if (hasTotp) {
+          const codeEntry = vaultRevealedSecrets.get(vaultSecretKey(accountId, 'totp_code'));
+          let codeHtml = '';
+          if (codeEntry?.loading) {
+            codeHtml = '<button type="button" class="sm" disabled>动态码…</button>';
+          } else if (codeEntry?.value) {
+            const left = Math.max(0, Math.ceil((codeEntry.expiresAt - Date.now()) / 1000));
+            const countBadge = codeEntry.expired || left <= 0
+              ? '<span class="pill danger">已过期</span>'
+              : `<span class="pill ${left <= 5 ? 'danger' : 'warn'}" data-totp-countdown="${esc(accountId)}">${esc(left)}s</span>`;
+            codeHtml = `<div class="vault-secret-box">
+              <code class="vault-secret-val vault-totp-code">${esc(codeEntry.value)}</code>
+              ${countBadge}
+              <button type="button" class="sm" data-action="vault-copy-secret" data-account-id="${esc(accountId)}" data-slot="totp_code" data-part="value">复制</button>
+              <button type="button" class="sm" data-action="vault-reveal-secret" data-account-id="${esc(accountId)}" data-slot="totp_code">刷新</button>
+              <button type="button" class="sm" data-action="vault-hide-secret" data-account-id="${esc(accountId)}" data-slot="totp_code">隐藏</button>
+            </div>`;
+          } else {
+            codeHtml = `<button type="button" class="sm" data-action="vault-reveal-secret" data-account-id="${esc(accountId)}" data-slot="totp_code"${codeEntry?.error ? ` title="${esc(codeEntry.error)}"` : ''}>动态码</button>`;
+          }
+
+          const seedEntry = vaultRevealedSecrets.get(vaultSecretKey(accountId, 'totp_seed'));
+          let seedHtml = '';
+          if (seedEntry?.loading) {
+            seedHtml = '<button type="button" class="sm" disabled>种子…</button>';
+          } else if (seedEntry?.value || seedEntry?.uri) {
+            seedHtml = `<div class="vault-secret-box" style="flex-direction:column;align-items:flex-start;">
+              ${seedEntry.value ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%;">
+                <span class="muted" style="font-size:11px;">种子:</span>
+                <code class="vault-secret-val">${esc(seedEntry.value)}</code>
+                <button type="button" class="sm" data-action="vault-copy-secret" data-account-id="${esc(accountId)}" data-slot="totp_seed" data-part="value">复制种子</button>
+              </div>` : ''}
+              ${seedEntry.uri ? `<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%;">
+                <span class="muted" style="font-size:11px;">URI:</span>
+                <code class="vault-secret-val vault-secret-rt">${esc(seedEntry.uri)}</code>
+                <button type="button" class="sm" data-action="vault-copy-secret" data-account-id="${esc(accountId)}" data-slot="totp_seed" data-part="uri">复制 URI</button>
+              </div>` : ''}
+              <button type="button" class="sm" data-action="vault-hide-secret" data-account-id="${esc(accountId)}" data-slot="totp_seed">收起</button>
+            </div>`;
+          } else {
+            seedHtml = `<button type="button" class="sm" data-action="vault-reveal-secret" data-account-id="${esc(accountId)}" data-slot="totp_seed"${seedEntry?.error ? ` title="${esc(seedEntry.error)}"` : ''}>查看种子</button>`;
+          }
+
+          sections.push(`<div class="vault-cred-row">${codeHtml}${seedHtml}</div>`);
+        }
+
+        if (hasRefreshToken) {
+          sections.push(`<div class="vault-cred-row">${renderSimpleSlot('rt', '查看 RT', '复制 RT', true)}</div>`);
+        }
+
+        if (hasRecoveryPhone) {
+          sections.push(`<div class="vault-cred-row">${renderSimpleSlot('phone', '查看手机', '复制', false)}</div>`);
+        }
+
+        return `<div class="vault-cred-cell">
+          <div class="vault-cred-row">${badges.join('')}</div>
+          ${sections.join('')}
+        </div>`;
+      }
+
+      function renderVaultExitCell(w) {
+        const deviceLine = [w.os, w.deviceModel].filter(Boolean).join(' · ') || '-';
+        const exitParts = [];
+        if (w.exitRegion) {
+          exitParts.push(w.exitRegion);
+        } else {
+          const geo = [w.exitCountry, w.exitCity].filter(Boolean).join(' / ');
+          if (geo) exitParts.push(geo);
+        }
+        if (w.exitIp) exitParts.push(w.exitIp);
+        if (w.exitOrg) exitParts.push(w.exitOrg);
+        const defaultExitLine = exitParts.join(' · ') || (w.exitSn ? `出口 ${w.exitSn}` : '未绑定出口');
+        const localeTz = [w.resolvedLocale, w.resolvedTimezone].filter(Boolean).join(' / ');
+
+        const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
+        let exitBlockHtml = '';
+        if (po) {
+          const endpoint = formatProxyOverrideEndpoint(po);
+          const probeLine = formatProxyProbeSummary(po.lastProbe);
+          const rotatedLine = po.lastRotatedAt ? formatShortIsoTime(po.lastRotatedAt) : '';
+          exitBlockHtml = `
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:3px;">
+              <span class="pill accent"${po.label ? ` title="备注: ${esc(po.label)}"` : ''}>自定义代理</span>
+              <span class="mono" style="font-size:11px;word-break:break-all;">${esc(endpoint)}</span>
+            </div>
+            ${probeLine ? `<div class="muted mono" style="font-size:11px;margin-top:2px;">出口: ${esc(probeLine)}</div>` : ''}
+            ${rotatedLine ? `<div class="muted" style="font-size:11px;margin-top:1px;">上次轮换: ${esc(rotatedLine)}</div>` : ''}
+            <div class="muted" style="font-size:11px;margin-top:1px;">原出口: ${esc(defaultExitLine)}</div>
+          `;
+        } else {
+          exitBlockHtml = `
+            <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;margin-top:3px;">
+              <span class="pill">默认出口</span>
+              <span class="muted" style="font-size:11px;">${esc(defaultExitLine)}</span>
+            </div>
+          `;
+        }
+
+        return `
+          <div>${esc(deviceLine)}</div>
+          ${exitBlockHtml}
+          ${localeTz ? `<div class="muted" style="font-size:11px;margin-top:2px;">${esc(localeTz)}</div>` : ''}
+        `;
+      }
+
       function renderVaultWorkspaces() {
         const card = document.getElementById('vaultWorkspacesCard');
         const tbody = document.getElementById('vaultWorkspacesBody');
@@ -2700,10 +3237,21 @@
           const email = String(w.email || accountId);
           const isLaunching = vaultLaunchingIds.has(accountId);
           const isStopping = vaultStoppingIds.has(accountId);
-          const isBusy = isLaunching || isStopping;
-          const perms = Array.isArray(w.perms) ? w.perms : ['view', 'launch_cloud'];
+          const isRotating = vaultRotatingIds.has(accountId);
+          const isBusy = isLaunching || isStopping || isRotating;
+          const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
+          const hasSavedRotateUrl = Boolean(po && String(po.ipRotationUrl || '').trim());
+          const perms = Array.isArray(w.perms) ? w.perms : ['view', 'launch_cloud', 'reveal_credentials'];
           const canLaunch = perms.includes('launch_cloud');
           const status = String(w.status || 'idle');
+          const activeStatus = String(w.activeSession?.status || '').toLowerCase();
+          const isRunningOrStarting =
+            status === 'running_by_me' ||
+            status === 'occupied_by_other' ||
+            activeStatus === 'running' ||
+            activeStatus === 'starting' ||
+            isLaunching ||
+            isStopping;
 
           // Stage / Gmail / Eligibility / Models / Risk (non-credential only)
           const stageBadges = [];
@@ -2737,19 +3285,6 @@
           if (Array.isArray(w.riskFlags) && w.riskFlags.length > 0) {
             subMeta.push(`标记: ${w.riskFlags.join(', ')}`);
           }
-
-          // Device & Exit info
-          const deviceLine = [w.os, w.deviceModel].filter(Boolean).join(' · ') || '-';
-          const exitParts = [];
-          if (w.exitRegion) {
-            exitParts.push(w.exitRegion);
-          } else {
-            const geo = [w.exitCountry, w.exitCity].filter(Boolean).join(' / ');
-            if (geo) exitParts.push(geo);
-          }
-          if (w.exitOrg) exitParts.push(w.exitOrg);
-          const exitLine = exitParts.join(' · ') || (w.exitSn ? `出口 ${w.exitSn}` : '未绑定出口');
-          const localeTz = [w.resolvedLocale, w.resolvedTimezone].filter(Boolean).join(' / ');
 
           // Grant expiry / session cap / note
           const expiryText = w.grantExpiresAt ? `到期: ${formatShortIsoTime(w.grantExpiresAt)}` : '长期有效';
@@ -2790,6 +3325,20 @@
           } else {
             actionsHtml = `<button type="button" class="primary sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '启动云端浏览器'}</button>`;
           }
+          if (canLaunch) {
+            actionsHtml += `<button type="button" class="sm" data-action="open-vault-proxy-modal" data-account-id="${esc(accountId)}" ${isRunningOrStarting ? 'disabled title="运行中不可修改代理，请先停止会话；修改将在下次启动生效"' : (isRotating ? 'disabled title="轮换并探测中…"' : 'title="为当前分配配置自定义代理覆盖"')}>编辑代理</button>`;
+            if (po) {
+              const rotateDisabled = isRotating || isRunningOrStarting || !hasSavedRotateUrl;
+              const rotateTitle = isRotating
+                ? '轮换并探测中…'
+                : (isRunningOrStarting
+                  ? '运行中不可轮换 IP，请先停止云端会话；轮换后下次启动生效'
+                  : (!hasSavedRotateUrl
+                    ? '未配置 IP 轮换 URL，请先填写并保存 IP 轮换 URL 后再轮换'
+                    : '手动轮换代理 IP 并立即探测新出口（下次启动云端浏览器时生效）'));
+              actionsHtml += `<button type="button" class="sm" data-action="rotate-vault-proxy" data-account-id="${esc(accountId)}" ${rotateDisabled ? 'disabled' : ''} title="${esc(rotateTitle)}">${isRotating ? '轮换并探测中…' : '轮换 IP'}</button>`;
+            }
+          }
 
           return `<tr>
             <td>
@@ -2802,11 +3351,8 @@
               <div style="display:flex;flex-wrap:wrap;gap:4px;">${stageBadges.join('') || '<span class="muted">-</span>'}</div>
               ${subMeta.length ? `<div class="muted" style="font-size:11px;margin-top:3px;">${esc(subMeta.join(' · '))}</div>` : ''}
             </td>
-            <td>
-              <div>${esc(deviceLine)}</div>
-              <div class="muted" style="font-size:11px;margin-top:2px;">${esc(exitLine)}</div>
-              ${localeTz ? `<div class="muted" style="font-size:11px;">${esc(localeTz)}</div>` : ''}
-            </td>
+            <td>${renderVaultCredentialControls(w)}</td>
+            <td>${renderVaultExitCell(w)}</td>
             <td>
               <div>${esc(expiryText)}</div>
               <div class="muted" style="font-size:11px;margin-top:2px;">单次上限 ${esc(maxMin)} 分钟</div>
@@ -2834,7 +3380,7 @@
         if (filterSel) filterSel.classList.toggle('hidden', hideEmptyLineA);
         if (hideEmptyLineA) {
           if (localBar) localBar.classList.add('hidden');
-          if (subEl) subEl.textContent = '已分配的 Account Vault 账号仅在云端隔离浏览器运行，不暴露账号凭据，支持同时打开多个已分配账号。';
+          if (subEl) subEl.textContent = '已分配的 Account Vault 账号在云端隔离浏览器运行，支持按需查看完整凭据与自助配置代理覆盖，支持同时打开多个已分配账号。';
         }
         const filter = filterSel ? filterSel.value : '';
         const rows = state.profiles.filter((p) => !filter || p.project_id === filter);
@@ -3094,7 +3640,7 @@
         if (isVaultOnlyMember) {
           bar.classList.add('hidden');
           if (sub) {
-            sub.textContent = '已分配的 Account Vault 账号仅在云端隔离浏览器运行，不暴露账号凭据，支持同时打开多个已分配账号。';
+            sub.textContent = '已分配的 Account Vault 账号在云端隔离浏览器运行，支持按需查看完整凭据与自助配置代理覆盖，支持同时打开多个已分配账号。';
           }
           return;
         }
@@ -3510,6 +4056,504 @@
         } finally {
           vaultStoppingIds.delete(accountId);
           renderVaultWorkspaces();
+        }
+      }
+
+      async function rotateVaultWorkspaceProxy(accountId) {
+        if (!accountId || vaultRotatingIds.has(accountId)) return;
+        const w = (state.vaultWorkspaces || []).find((x) => String(x.accountId) === String(accountId));
+        if (!w) return;
+        const label = String(w.email || accountId);
+        const status = String(w.status || 'idle');
+        const activeStatus = String(w.activeSession?.status || '').toLowerCase();
+        const isRunningOrStarting =
+          status === 'running_by_me' ||
+          status === 'occupied_by_other' ||
+          activeStatus === 'running' ||
+          activeStatus === 'starting' ||
+          vaultLaunchingIds.has(accountId) ||
+          vaultStoppingIds.has(accountId);
+        if (isRunningOrStarting) {
+          const msg = '运行中不可轮换 IP，请先停止云端会话；轮换后下次启动生效';
+          setVaultRotateBanner(`<div class="err-box" style="margin-bottom:0;">${esc(msg)}</div>`, true);
+          showAlert(msg);
+          return;
+        }
+        const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
+        if (!po || !String(po.ipRotationUrl || '').trim()) {
+          const msg = '未配置 IP 轮换 URL，请先填写并保存 IP 轮换 URL 后再轮换';
+          setVaultRotateBanner(`<div class="err-box" style="margin-bottom:0;">${esc(msg)}</div>`, true);
+          showAlert(msg);
+          return;
+        }
+        vaultRotatingIds.add(accountId);
+        renderVaultWorkspaces();
+        setVaultRotateBanner(
+          `<div class="info-box" style="margin-bottom:0;"><div class="notice-body">正在为账号 <strong class="mono">${esc(label)}</strong> 触发 IP 轮换并从云端宿主探测新出口…</div></div>`,
+          true
+        );
+        try {
+          const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/proxy/rotate`, {
+            method: 'POST'
+          });
+          const formatted = formatVaultRotateResult(res, {
+            label,
+            expectedCountry: String(w.exitCountry || '').trim().toUpperCase(),
+            allowGeoMismatch: Boolean(w.allowProxyGeoMismatch)
+          });
+          setVaultRotateBanner(formatted.html, true);
+          if (formatted.isWarn) {
+            showAlert(formatted.text);
+          } else {
+            showNotice(formatted.text);
+          }
+          await loadProfilesOnly();
+        } catch (e) {
+          const msg = formatVaultProxyError(e, '轮换 IP 失败');
+          setVaultRotateBanner(
+            `<div class="err-box" style="margin-bottom:0;"><strong>✕ 「${esc(label)}」轮换 IP 失败</strong><div style="margin-top:4px;">${esc(msg)}</div></div>`,
+            true
+          );
+          showAlert(msg);
+        } finally {
+          vaultRotatingIds.delete(accountId);
+          renderVaultWorkspaces();
+        }
+      }
+
+      function openVaultProxyOverrideModal(accountId) {
+        if (!accountId) return;
+        const w = (state.vaultWorkspaces || []).find((x) => String(x.accountId) === String(accountId));
+        if (!w) return;
+        const status = String(w.status || 'idle');
+        const activeStatus = String(w.activeSession?.status || '').toLowerCase();
+        const isRunningOrStarting =
+          status === 'running_by_me' ||
+          status === 'occupied_by_other' ||
+          activeStatus === 'running' ||
+          activeStatus === 'starting' ||
+          vaultLaunchingIds.has(accountId) ||
+          vaultStoppingIds.has(accountId);
+        if (isRunningOrStarting) {
+          showAlert('运行中不可修改代理，请先停止会话；修改将在下次启动生效');
+          return;
+        }
+
+        const existingPo = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
+        const hasExisting = Boolean(existingPo);
+        const existingTypeRaw = String(existingPo?.type || 'socks5').trim().toLowerCase();
+        const existingIsLegacyWireguard = existingTypeRaw === 'wireguard';
+        const initialType = ['socks5', 'http', 'https'].includes(existingTypeRaw) ? existingTypeRaw : 'socks5';
+        const existingUserPreview = String(existingPo?.usernamePreview || '').trim();
+        const existingUserIsMasked = Boolean(existingUserPreview && /[*•]/.test(existingUserPreview));
+        const initialUsername = String(existingPo?.username || (!existingUserIsMasked ? existingUserPreview : '') || '');
+        const existingHasPassword = Boolean(existingPo?.hasPassword);
+        const savedRotateUrl = String(existingPo?.ipRotationUrl || '').trim();
+        let currentLastRotatedAt = existingPo?.lastRotatedAt || '';
+        const expectedCountry = String(w.exitCountry || '').trim().toUpperCase();
+        const allowGeoMismatch = Boolean(w.allowProxyGeoMismatch);
+        const defaultExitSummary = [
+          w.exitRegion || [w.exitCountry, w.exitCity].filter(Boolean).join(' / '),
+          w.exitIp || '',
+          w.exitOrg || ''
+        ].filter(Boolean).join(' · ') || '默认绑定出口';
+
+        const formatProbeResultHtml = (probe, expectedCty, allowMismatch) => {
+          if (!probe || typeof probe !== 'object') return '';
+          const ok = probe.ok !== false;
+          const ip = probe.ip || '-';
+          const geo = [probe.country, probe.city].filter(Boolean).join(' / ') || '-';
+          const tz = probe.timezone || '-';
+          const org = probe.org || '-';
+          const lat = (probe.latencyMs !== null && probe.latencyMs !== undefined && Number.isFinite(Number(probe.latencyMs)))
+            ? `${Math.round(Number(probe.latencyMs))} ms`
+            : '-';
+          const expCty = String(probe.expectedCountry || expectedCty || '').trim().toUpperCase();
+          const actCty = String(probe.country || '').trim().toUpperCase();
+          const allowCross = Boolean(probe.allowProxyGeoMismatch ?? allowMismatch);
+          const geoCompatible = probe.geoCompatible !== undefined && probe.geoCompatible !== null
+            ? Boolean(probe.geoCompatible)
+            : (!expCty || !actCty || expCty === actCty);
+          if (!ok) {
+            return `<div class="err-box" style="margin-bottom:0;">
+              <div><strong>✕ 代理探测失败</strong></div>
+              <div style="margin-top:4px;">${esc(probe.error || '无法通过该代理连通公网检测目标')}</div>
+            </div>`;
+          }
+          const boxClass = geoCompatible ? 'ok-box' : (allowCross ? 'warn-box' : 'err-box');
+          const geoLine = !expCty
+            ? '账号未限定出口国家'
+            : (geoCompatible
+              ? `✓ 与账号 ProfileSpecV2 国家一致（${expCty}）`
+              : (allowCross
+                ? `⚠ 跨国家出口（账号要求 ${expCty}，代理实际为 ${actCty || '未知'}；管理员已允许跨国家覆盖，ProfileSpecV2 指纹仍锁定）`
+                : `✕ 国家冲突（账号要求 ${expCty}，代理实际为 ${actCty || '未知'}；当前授权禁止跨国家覆盖，保存将被拦截）`));
+          return `<div class="${boxClass}" style="margin-bottom:0;">
+            <div><strong>${geoCompatible ? '✓ 代理连通性正常' : (allowCross ? '⚠ 代理连通但跨国家' : '✕ 代理连通但国家不匹配')}</strong></div>
+            <div class="mono" style="margin-top:4px;font-size:12px;">
+              出口 IP: ${esc(ip)} · 地区: ${esc(geo)} · 时区: ${esc(tz)} · 运营商: ${esc(org)} · 延迟: ${esc(lat)}
+            </div>
+            <div style="margin-top:4px;font-size:12px;">${esc(geoLine)}</div>
+          </div>`;
+        };
+
+        openModal(`
+          <h3>编辑自定义代理覆盖 · <span class="mono">${esc(w.email || accountId)}</span></h3>
+          <div class="info-box" style="margin-bottom:12px;">
+            <div class="notice-body">
+              <div><strong>账号默认出口：</strong><span class="mono">${esc(defaultExitSummary)}</span>${expectedCountry ? ` <span class="pill" style="margin-left:4px;">目标国家 ${esc(expectedCountry)}</span>` : ''}${allowGeoMismatch ? ' <span class="pill warn" style="margin-left:4px;">允许跨国家</span>' : ''}</div>
+              <div class="muted" style="font-size:11px;margin-top:4px;">自定义代理仅对当前子账号授权生效，账号硬件指纹与 ProfileSpecV2 保持锁定；修改保存后将在下次启动云端浏览器时生效。</div>
+            </div>
+          </div>
+          ${existingIsLegacyWireguard ? '<div class="warn-box" style="margin-bottom:12px;">该授权此前保存了 WireGuard 配置，当前云端节点暂不支持 WireGuard，请改用 SOCKS5 / HTTP / HTTPS 重新保存或恢复默认出口。</div>' : ''}
+          <div class="field">
+            <label for="vpType">代理类型</label>
+            <select id="vpType">
+              <option value="socks5" ${initialType === 'socks5' ? 'selected' : ''}>SOCKS5</option>
+              <option value="http" ${initialType === 'http' ? 'selected' : ''}>HTTP</option>
+              <option value="https" ${initialType === 'https' ? 'selected' : ''}>HTTPS</option>
+              <option value="wireguard" disabled>WireGuard（云端暂不支持，请改用 SOCKS5/HTTP/HTTPS）</option>
+            </select>
+            <div class="muted" style="font-size:11px;margin-top:4px;">云端节点当前仅支持 SOCKS5 / HTTP / HTTPS 代理协议，暂不支持 WireGuard。</div>
+          </div>
+          <div id="vpStandardFields">
+            <div class="field">
+              <label for="vpQuickPaste">快捷粘贴（自动拆分协议 / 主机 / 端口 / 认证）</label>
+              <input id="vpQuickPaste" type="text" class="mono" placeholder="socks5://user:pass@host:port 或 host:port:user:pass" autocomplete="off" />
+              <div id="vpQuickPasteHint" class="muted" style="font-size:11px;margin-top:4px;">粘贴一行代理可自动填充下方字段</div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="vpHost">主机 Host *</label>
+                <input id="vpHost" type="text" class="mono" value="${esc(existingPo?.host || '')}" placeholder="例如 1.2.3.4 或 proxy.example.com" autocomplete="off" />
+              </div>
+              <div class="field">
+                <label for="vpPort">端口 Port *</label>
+                <input id="vpPort" type="number" min="1" max="65535" class="mono" value="${esc(existingPo?.port ? String(existingPo.port) : '')}" placeholder="1 - 65535" />
+              </div>
+            </div>
+            <div class="grid-2">
+              <div class="field">
+                <label for="vpUsername">用户名（可选）</label>
+                <input id="vpUsername" type="text" class="mono" value="${esc(initialUsername)}" placeholder="${existingHasPassword || existingPo?.hasAuth ? esc(existingUserPreview ? `留空保留已保存用户名 (${existingUserPreview})` : '留空保留已保存用户名') : '代理用户名（可选）'}" autocomplete="off" />
+              </div>
+              <div class="field">
+                <label for="vpPassword">密码（可选）</label>
+                <input id="vpPassword" type="password" class="mono" value="" placeholder="${hasExisting && existingHasPassword ? '留空保留已保存密码' : '代理密码（可选）'}" autocomplete="new-password" />
+              </div>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="vpIpRotationUrl">IP 轮换 URL（可选）</label>
+              <input id="vpIpRotationUrl" type="url" class="mono" value="${esc(existingPo?.ipRotationUrl || '')}" placeholder="https://..." autocomplete="off" />
+              <div id="vpLastRotatedHint" class="muted" style="font-size:11px;margin-top:4px;">${currentLastRotatedAt ? `上次轮换时间：${esc(formatShortIsoTime(currentLastRotatedAt))}（手动触发，下次启动生效）` : '仅在点击「轮换 IP」时手动触发，启动云端浏览器不会自动轮换。'}</div>
+            </div>
+            <div class="field">
+              <label for="vpIpCheckUrl">IP 检测 URL（可选）</label>
+              <input id="vpIpCheckUrl" type="url" class="mono" value="${esc(existingPo?.ipCheckUrl || '')}" placeholder="https://..." autocomplete="off" />
+            </div>
+          </div>
+          <div class="field">
+            <label for="vpLabel">备注 Label（可选）</label>
+            <input id="vpLabel" type="text" value="${esc(existingPo?.label || '')}" placeholder="例如：美国洛杉矶独享静态代理" maxlength="100" />
+          </div>
+          <div id="vpProbeBox" style="margin-bottom:10px;">${existingPo?.lastProbe ? formatProbeResultHtml(existingPo.lastProbe, expectedCountry, allowGeoMismatch) : ''}</div>
+          <div id="vpErrBox" class="err-box hidden" style="margin-bottom:10px;"></div>
+          <div class="modal-foot" style="justify-content:space-between;flex-wrap:wrap;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="vpTestBtn">测试连通性</button>
+              ${hasExisting ? `<button type="button" id="vpRotateBtn" ${(!savedRotateUrl || isRunningOrStarting) ? 'disabled' : ''} title="${esc(isRunningOrStarting ? '运行中不可轮换 IP，请先停止云端会话；轮换后下次启动生效' : (!savedRotateUrl ? '未配置 IP 轮换 URL，请先填写并保存 IP 轮换 URL 后再轮换' : '手动触发 IP 轮换并立即探测新出口（下次启动生效）'))}">轮换 IP</button>` : ''}
+              ${hasExisting ? '<button type="button" class="danger" id="vpClearBtn">恢复默认出口</button>' : ''}
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <button type="button" data-action="close-modal">取消</button>
+              <button type="button" class="primary" id="vpSaveBtn">保存代理覆盖</button>
+            </div>
+          </div>
+        `, { wide: true });
+
+        const typeEl = document.getElementById('vpType');
+        const quickPasteEl = document.getElementById('vpQuickPaste');
+        const quickPasteHintEl = document.getElementById('vpQuickPasteHint');
+        const hostEl = document.getElementById('vpHost');
+        const portEl = document.getElementById('vpPort');
+        const userEl = document.getElementById('vpUsername');
+        const passEl = document.getElementById('vpPassword');
+        const rotEl = document.getElementById('vpIpRotationUrl');
+        const lastRotatedHintEl = document.getElementById('vpLastRotatedHint');
+        const chkEl = document.getElementById('vpIpCheckUrl');
+        const labelEl = document.getElementById('vpLabel');
+        const probeBox = document.getElementById('vpProbeBox');
+        const errBox = document.getElementById('vpErrBox');
+        const testBtn = document.getElementById('vpTestBtn');
+        const rotateBtn = document.getElementById('vpRotateBtn');
+        const saveBtn = document.getElementById('vpSaveBtn');
+        const clearBtn = document.getElementById('vpClearBtn');
+
+        const setErr = (msg) => {
+          if (!errBox) return;
+          if (!msg) {
+            errBox.textContent = '';
+            errBox.classList.add('hidden');
+          } else {
+            errBox.textContent = String(msg);
+            errBox.classList.remove('hidden');
+          }
+        };
+
+        if (typeEl) {
+          typeEl.onchange = () => {
+            setErr('');
+            if (!['socks5', 'http', 'https'].includes(String(typeEl.value || '').trim().toLowerCase())) {
+              typeEl.value = 'socks5';
+              setErr('当前云端节点暂不支持 WireGuard 代理，请改用 SOCKS5 / HTTP / HTTPS');
+            }
+          };
+        }
+
+        if (quickPasteEl) {
+          quickPasteEl.addEventListener('input', () => {
+            const raw = quickPasteEl.value.trim();
+            if (!raw) {
+              if (quickPasteHintEl) {
+                quickPasteHintEl.className = 'muted';
+                quickPasteHintEl.style.color = '';
+                quickPasteHintEl.textContent = '粘贴一行代理可自动填充下方字段';
+              }
+              return;
+            }
+            const parsed = parseProxyLineSmart(raw, typeEl?.value || 'socks5');
+            if (!parsed) {
+              if (quickPasteHintEl) {
+                quickPasteHintEl.className = 'mono';
+                quickPasteHintEl.style.color = '#fca5a5';
+                quickPasteHintEl.textContent = '✕ 无法识别格式，支持 socks5://user:pass@host:port 或 host:port:user:pass';
+              }
+              return;
+            }
+            if (parsed.explicitScheme && typeEl && ['socks5', 'http', 'https'].includes(parsed.kind)) {
+              typeEl.value = parsed.kind;
+            }
+            if (hostEl) hostEl.value = parsed.host || '';
+            if (portEl) portEl.value = parsed.port ? String(parsed.port) : '';
+            if (userEl) userEl.value = parsed.username || '';
+            if (passEl) passEl.value = parsed.password || '';
+            setErr('');
+            if (quickPasteHintEl) {
+              quickPasteHintEl.className = 'mono';
+              quickPasteHintEl.style.color = '#86efac';
+              quickPasteHintEl.textContent = `✓ 已解析并填充：${parsed.kind}://${parsed.host}:${parsed.port}`;
+            }
+          });
+        }
+
+        const buildPayload = () => {
+          const type = String(typeEl?.value || 'socks5').trim().toLowerCase();
+          if (type === 'wireguard' || !['socks5', 'http', 'https'].includes(type)) {
+            throw new Error('当前云端节点暂不支持 WireGuard 代理，请改用 SOCKS5 / HTTP / HTTPS');
+          }
+          const ipRotationUrl = String(rotEl?.value || '').trim();
+          const ipCheckUrl = String(chkEl?.value || '').trim();
+          const label = String(labelEl?.value || '').trim();
+          const common = {
+            type,
+            ...(ipRotationUrl ? { ipRotationUrl } : { ipRotationUrl: '' }),
+            ...(ipCheckUrl ? { ipCheckUrl } : { ipCheckUrl: '' }),
+            ...(label ? { label } : { label: '' })
+          };
+          const host = String(hostEl?.value || '').trim();
+          const portRaw = String(portEl?.value || '').trim();
+          const port = Number(portRaw);
+          if (!host) throw new Error('请输入代理主机 Host');
+          if (!portRaw || !Number.isInteger(port) || port < 1 || port > 65535) {
+            throw new Error('请输入有效的代理端口（1 - 65535）');
+          }
+          const username = String(userEl?.value || '').trim();
+          const password = String(passEl?.value || '');
+          const keepExistingPassword = Boolean(hasExisting && existingHasPassword && !password);
+          const payload = {
+            ...common,
+            host,
+            port
+          };
+          if (username) {
+            payload.username = username;
+          } else if (!existingUserIsMasked || !existingPo?.hasAuth) {
+            payload.username = '';
+          }
+          if (password) {
+            payload.password = password;
+          } else if (keepExistingPassword) {
+            payload.keepExistingPassword = true;
+          }
+          return payload;
+        };
+
+        let busy = false;
+        const canRotateSaved = () => Boolean(hasExisting && savedRotateUrl && !isRunningOrStarting);
+        const setBusy = (next, activeLabel = '') => {
+          busy = next;
+          if (testBtn) testBtn.disabled = next;
+          if (saveBtn) saveBtn.disabled = next;
+          if (clearBtn) clearBtn.disabled = next;
+          if (rotateBtn) {
+            rotateBtn.disabled = next || !canRotateSaved();
+            if (!next) {
+              rotateBtn.textContent = '轮换 IP';
+              rotateBtn.title = isRunningOrStarting
+                ? '运行中不可轮换 IP，请先停止云端会话；轮换后下次启动生效'
+                : (!savedRotateUrl
+                  ? '未配置 IP 轮换 URL，请先填写并保存 IP 轮换 URL 后再轮换'
+                  : '手动触发 IP 轮换并立即探测新出口（下次启动生效）');
+            } else if (activeLabel === 'rotate') {
+              rotateBtn.textContent = '轮换并探测中…';
+              rotateBtn.title = '轮换并探测中…';
+            }
+          }
+          if (testBtn && !next) testBtn.textContent = '测试连通性';
+          if (saveBtn && !next) saveBtn.textContent = '保存代理覆盖';
+          if (clearBtn && !next) clearBtn.textContent = '恢复默认出口';
+          if (next && activeLabel === 'test' && testBtn) testBtn.textContent = '探测中…';
+          if (next && activeLabel === 'save' && saveBtn) saveBtn.textContent = '验证并保存中…';
+          if (next && activeLabel === 'clear' && clearBtn) clearBtn.textContent = '恢复中…';
+        };
+
+        if (testBtn) {
+          testBtn.onclick = async () => {
+            if (busy) return;
+            setErr('');
+            let payload;
+            try {
+              payload = buildPayload();
+            } catch (e) {
+              setErr(e.message || '代理参数无效');
+              return;
+            }
+            setBusy(true, 'test');
+            if (probeBox) {
+              probeBox.innerHTML = '<div class="muted" style="font-size:12px;">正在从云端宿主实时探测代理出口 IP 与地理位置…</div>';
+            }
+            try {
+              const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/proxy/test`, {
+                method: 'POST',
+                body: payload
+              });
+              const probe = res?.probe && typeof res.probe === 'object' ? { ...res, ...res.probe } : res;
+              if (probeBox) {
+                probeBox.innerHTML = formatProbeResultHtml(probe, expectedCountry, allowGeoMismatch);
+              }
+            } catch (e) {
+              if (probeBox) {
+                if (e?.data?.probe) {
+                  probeBox.innerHTML = formatProbeResultHtml({ ...e.data, ...e.data.probe }, expectedCountry, allowGeoMismatch);
+                } else {
+                  probeBox.innerHTML = '';
+                }
+              }
+              setErr(formatVaultProxyError(e, '代理连通性探测失败'));
+            } finally {
+              setBusy(false);
+            }
+          };
+        }
+
+        if (saveBtn) {
+          saveBtn.onclick = async () => {
+            if (busy) return;
+            setErr('');
+            let payload;
+            try {
+              payload = buildPayload();
+            } catch (e) {
+              setErr(e.message || '代理参数无效');
+              return;
+            }
+            setBusy(true, 'save');
+            try {
+              await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/proxy`, {
+                method: 'PUT',
+                body: payload
+              });
+              closeModal();
+              showNotice('已保存，下次启动云端浏览器时生效。');
+              await loadProfilesOnly();
+            } catch (e) {
+              if (probeBox && e?.data?.probe) {
+                probeBox.innerHTML = formatProbeResultHtml({ ...e.data, ...e.data.probe }, expectedCountry, allowGeoMismatch);
+              }
+              setErr(formatVaultProxyError(e, '保存代理覆盖失败'));
+              setBusy(false);
+            }
+          };
+        }
+
+        if (rotateBtn) {
+          rotateBtn.onclick = async () => {
+            if (busy || !canRotateSaved()) return;
+            setErr('');
+            setBusy(true, 'rotate');
+            if (probeBox) {
+              probeBox.innerHTML = '<div class="muted" style="font-size:12px;">正在触发 IP 轮换并从云端宿主实时重新探测出口 IP 与地理位置…</div>';
+            }
+            try {
+              const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/proxy/rotate`, {
+                method: 'POST'
+              });
+              const formatted = formatVaultRotateResult(res, {
+                expectedCountry,
+                allowGeoMismatch
+              });
+              if (probeBox) {
+                probeBox.innerHTML = formatted.html;
+              }
+              if (formatted.rotatedAt) {
+                currentLastRotatedAt = formatted.rotatedAt;
+                if (lastRotatedHintEl) {
+                  lastRotatedHintEl.textContent = `上次轮换时间：${formatShortIsoTime(currentLastRotatedAt)}（手动触发，下次启动生效）`;
+                }
+              }
+              setVaultRotateBanner(
+                formatVaultRotateResult(res, {
+                  label: w.email || accountId,
+                  expectedCountry,
+                  allowGeoMismatch
+                }).html,
+                true
+              );
+              await loadProfilesOnly();
+            } catch (e) {
+              if (probeBox) {
+                if (e?.data?.probe) {
+                  probeBox.innerHTML = formatProbeResultHtml({ ...e.data, ...e.data.probe }, expectedCountry, allowGeoMismatch);
+                } else {
+                  probeBox.innerHTML = '';
+                }
+              }
+              setErr(formatVaultProxyError(e, '轮换 IP 失败'));
+            } finally {
+              setBusy(false);
+            }
+          };
+        }
+
+        if (clearBtn) {
+          clearBtn.onclick = async () => {
+            if (busy) return;
+            setErr('');
+            setBusy(true, 'clear');
+            try {
+              await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/proxy`, {
+                method: 'DELETE'
+              });
+              closeModal();
+              showNotice('已恢复默认出口，下次启动云端浏览器时生效。');
+              await loadProfilesOnly();
+            } catch (e) {
+              setErr(formatVaultProxyError(e, '恢复默认出口失败'));
+              setBusy(false);
+            }
+          };
         }
       }
 
@@ -4623,7 +5667,7 @@
 
       let activeVaultGrantModalUserId = '';
 
-      async function openVaultGrantsModal(userId) {
+      async function openVaultGrantsModal(userId, banner = null) {
         const u = state.users.find((x) => x.id === userId);
         if (!u) return;
         activeVaultGrantModalUserId = u.id;
@@ -4659,6 +5703,43 @@
 
         const selectedAccountIds = new Set();
         const activeGrantedAccountIds = new Set(grants.map((g) => String(g.accountId || '')));
+        const accountById = new Map();
+        accounts.forEach((a) => {
+          if (a?.id) accountById.set(String(a.id), a);
+          if (a?.email) accountById.set(String(a.email).toLowerCase(), a);
+        });
+        const workspaceByAccountId = new Map();
+        (state.vaultWorkspaces || []).forEach((w) => {
+          if (w?.accountId) workspaceByAccountId.set(String(w.accountId), w);
+        });
+
+        const isGrantSessionRunning = (g) => {
+          const gActive = String(g?.activeSession?.status || '').toLowerCase();
+          const gStatus = String(g?.status || '').toLowerCase();
+          if (
+            g?.sessionRunning === true ||
+            gActive === 'running' ||
+            gActive === 'starting' ||
+            gStatus === 'running' ||
+            gStatus === 'starting' ||
+            gStatus === 'running_by_me' ||
+            gStatus === 'occupied_by_other'
+          ) {
+            return true;
+          }
+          const acct = accountById.get(String(g?.accountId || '')) || accountById.get(String(g?.email || '').toLowerCase()) || null;
+          const acctActive = String(acct?.activeSession?.status || '').toLowerCase();
+          if (acct?.running === true || acct?.sessionRunning === true || acctActive === 'running' || acctActive === 'starting') {
+            return true;
+          }
+          const ws = workspaceByAccountId.get(String(g?.accountId || '')) || null;
+          const wsActive = String(ws?.activeSession?.status || '').toLowerCase();
+          const wsStatus = String(ws?.status || '').toLowerCase();
+          if (wsStatus === 'running_by_me' || wsStatus === 'occupied_by_other' || wsActive === 'running' || wsActive === 'starting') {
+            return true;
+          }
+          return false;
+        };
 
         const renderGrantRowsHtml = () => {
           if (!grants.length) {
@@ -4667,24 +5748,56 @@
           return `<div class="vault-grant-list">${grants.map((g) => {
             const expiryStr = g.expiresAt ? `到期: ${formatShortIsoTime(g.expiresAt)}` : '长期有效';
             const maxMin = Number(g.maxSessionMinutes) > 0 ? Number(g.maxSessionMinutes) : 240;
+            const po = hasActiveProxyOverride(g.proxyOverride) ? g.proxyOverride : null;
+            const poEndpoint = po ? formatProxyOverrideEndpoint(po) : '';
+            const poExitBits = po?.lastProbe
+              ? [po.lastProbe.ip, po.lastProbe.country].filter(Boolean).join(' · ')
+              : '';
+            const hasRotateUrl = Boolean(po && String(po.ipRotationUrl || '').trim());
+            const grantRunning = isGrantSessionRunning(g);
+            const rotateDisabled = !hasRotateUrl || grantRunning;
+            const rotateTitle = grantRunning
+              ? '运行中不可轮换 IP，请先停止云端会话；轮换后下次启动生效'
+              : (!hasRotateUrl
+                ? '该代理覆盖未配置 IP 轮换 URL'
+                : '手动触发 IP 轮换并立即探测新出口（下次启动生效）');
+            const proxyBadgeHtml = po
+              ? `<span class="pill accent">自定义代理: ${esc(poEndpoint)}${poExitBits ? ` · ${esc(poExitBits)}` : ''}</span>`
+              : '<span class="pill">默认出口</span>';
+            const geoPillHtml = g.allowProxyGeoMismatch
+              ? '<span class="pill warn" title="该授权允许成员配置与账号国家不一致的代理覆盖">允许跨国家</span>'
+              : '';
             return `<div class="vault-grant-row">
               <div style="min-width:0;">
-                <div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                   <strong class="mono" style="word-break:break-all;">${esc(g.email || g.accountId)}</strong>
-                  ${g.acctId ? `<span class="pill" style="margin-left:6px;">${esc(g.acctId)}</span>` : ''}
+                  ${g.acctId ? `<span class="pill">${esc(g.acctId)}</span>` : ''}
+                  ${proxyBadgeHtml}
+                  ${geoPillHtml}
                 </div>
                 <div class="muted" style="font-size:11px;margin-top:3px;">
-                  ${g.primaryDeviceId ? `设备: ${esc(g.primaryDeviceId)} · ` : ''}单次上限 ${esc(maxMin)} 分钟 · ${esc(expiryStr)}${g.note ? ` · 备注: ${esc(g.note)}` : ''}
+                  ${g.primaryDeviceId ? `设备: ${esc(g.primaryDeviceId)} · ` : ''}单次上限 ${esc(maxMin)} 分钟 · ${esc(expiryStr)}${po?.lastRotatedAt ? ` · 上次轮换: ${esc(formatShortIsoTime(po.lastRotatedAt))}` : ''}${g.note ? ` · 备注: ${esc(g.note)}` : ''}
                 </div>
               </div>
-              <button type="button" class="danger sm" data-action="revoke-vault-grant" data-grant-id="${esc(g.id)}" data-user-id="${esc(u.id)}" style="flex:0 0 auto;">回收</button>
+              <div style="display:flex;gap:6px;flex:0 0 auto;align-items:center;">
+                ${po ? `<button type="button" class="sm" data-action="rotate-vault-grant-proxy" data-grant-id="${esc(g.id)}" data-user-id="${esc(u.id)}" data-label="${esc(g.email || g.accountId)}" ${rotateDisabled ? 'disabled' : ''} title="${esc(rotateTitle)}">轮换 IP</button>` : ''}
+                ${po ? `<button type="button" class="sm" data-action="clear-vault-grant-proxy" data-grant-id="${esc(g.id)}" data-user-id="${esc(u.id)}">清空代理覆盖</button>` : ''}
+                <button type="button" class="danger sm" data-action="revoke-vault-grant" data-grant-id="${esc(g.id)}" data-user-id="${esc(u.id)}">回收</button>
+              </div>
             </div>`;
           }).join('')}</div>`;
         };
 
+        const bannerHtml = banner && banner.html
+          ? `<div id="vgResultBox" style="margin-bottom:10px;">${banner.html}</div>`
+          : (banner && banner.text
+            ? `<div id="vgResultBox" class="${banner.type === 'warn' ? 'warn-box' : 'ok-box'}" style="margin-bottom:10px;">${esc(banner.text)}</div>`
+            : '<div id="vgResultBox" class="hidden" style="margin-bottom:10px;"></div>');
+
         openModal(`
           <h3>分配 Vault 账号：${esc(u.username)} ${u.display_name ? `<span class="muted" style="font-size:13px;font-weight:400;">(${esc(u.display_name)})</span>` : ''}</h3>
           ${loadError ? `<div class="err-box" style="margin-bottom:12px;">${esc(loadError)}</div>` : ''}
+          ${bannerHtml}
           <div id="vgErrBox" class="err-box hidden" style="margin-bottom:10px;"></div>
           <div class="tel-section-label" style="margin-top:0;">当前已分配账号（${grants.length}）</div>
           <div id="vgExistingWrap">${renderGrantRowsHtml()}</div>
@@ -4720,6 +5833,12 @@
           <div class="field" style="margin-top:10px;margin-bottom:0;">
             <label for="vgNote">分配备注（可选）</label>
             <input id="vgNote" type="text" placeholder="例如：运营测试组、限定 7 天使用..." maxlength="200" />
+          </div>
+          <div style="margin-top:10px;">
+            <label class="check-label" title="默认要求成员自定义代理与账号地区国家一致；勾选后允许跨国家代理覆盖（可能增加风控风险，账号 ProfileSpecV2 硬件指纹仍保持锁定）">
+              <input type="checkbox" id="vgAllowProxyGeoMismatch" />
+              <span>允许跨国家代理覆盖 (<span class="mono">allowProxyGeoMismatch</span>)</span>
+            </label>
           </div>
           <div class="modal-foot">
             <button type="button" data-action="close-modal">关闭</button>
@@ -4878,6 +5997,7 @@
               return;
             }
             const note = String(document.getElementById('vgNote')?.value || '').trim();
+            const allowProxyGeoMismatch = Boolean(document.getElementById('vgAllowProxyGeoMismatch')?.checked);
             submitBtn.disabled = true;
             submitBtn.textContent = '分配中...';
             try {
@@ -4886,10 +6006,11 @@
                 body: {
                   userId: u.id,
                   accountIds,
-                  perms: ['view', 'launch_cloud'],
+                  perms: ['view', 'launch_cloud', 'reveal_credentials'],
                   maxSessionMinutes: Math.round(maxMinRaw),
                   expiresAt,
-                  note
+                  note,
+                  allowProxyGeoMismatch
                 }
               });
               showNotice(`已为 ${u.username} 分配 ${accountIds.length} 个 Vault 账号。`);
@@ -4900,6 +6021,84 @@
               submitBtn.textContent = '确认分配所选账号';
             }
           };
+        }
+      }
+
+      async function rotateVaultGrantProxy(grantId, userId, triggerBtn = null, label = '') {
+        if (!grantId) return;
+        const errBox = document.getElementById('vgErrBox');
+        if (errBox) {
+          errBox.textContent = '';
+          errBox.classList.add('hidden');
+        }
+        if (triggerBtn) {
+          triggerBtn.disabled = true;
+          triggerBtn.textContent = '轮换并探测中…';
+          triggerBtn.title = '轮换并探测中…';
+        }
+        try {
+          const res = await api(`/api/admin/account-grants/${encodeURIComponent(grantId)}/proxy/rotate`, {
+            method: 'POST'
+          });
+          const formatted = formatVaultRotateResult(res, { label });
+          if (formatted.isWarn) {
+            showAlert(formatted.text);
+          } else {
+            showNotice(formatted.text);
+          }
+          if (userId) {
+            await openVaultGrantsModal(userId, {
+              type: formatted.isWarn ? 'warn' : 'ok',
+              html: formatted.html,
+              text: formatted.text
+            });
+          }
+        } catch (e) {
+          const msg = formatVaultProxyError(e, '轮换 IP 失败');
+          const curErrBox = document.getElementById('vgErrBox');
+          if (curErrBox) {
+            curErrBox.textContent = msg;
+            curErrBox.classList.remove('hidden');
+          } else {
+            showAlert(msg);
+          }
+          if (e?.status === 404 && userId) {
+            await openVaultGrantsModal(userId);
+          } else if (triggerBtn) {
+            triggerBtn.disabled = false;
+            triggerBtn.textContent = '轮换 IP';
+            triggerBtn.title = '手动触发 IP 轮换并立即探测新出口（下次启动生效）';
+          }
+        }
+      }
+
+      async function clearVaultGrantProxy(grantId, userId, triggerBtn = null) {
+        if (!grantId) return;
+        if (triggerBtn) {
+          triggerBtn.disabled = true;
+          triggerBtn.textContent = '清空中...';
+        }
+        try {
+          await api(`/api/admin/account-grants/${encodeURIComponent(grantId)}/proxy`, { method: 'DELETE' });
+          showNotice('已清空该授权的自定义代理覆盖，下次启动将恢复账号默认出口。');
+          if (userId) {
+            await openVaultGrantsModal(userId);
+          }
+        } catch (e) {
+          const msg = formatVaultProxyError(e, '清空代理覆盖失败');
+          const errBox = document.getElementById('vgErrBox');
+          if (errBox) {
+            errBox.textContent = msg;
+            errBox.classList.remove('hidden');
+          } else {
+            showAlert(msg);
+          }
+          if (e?.status === 404 && userId) {
+            await openVaultGrantsModal(userId);
+          } else if (triggerBtn) {
+            triggerBtn.disabled = false;
+            triggerBtn.textContent = '清空代理覆盖';
+          }
         }
       }
 
@@ -5247,8 +6446,29 @@
           case 'stop-vault-workspace':
             stopVaultWorkspace(btn.dataset.accountId, btn.dataset.email);
             break;
+          case 'open-vault-proxy-modal':
+            openVaultProxyOverrideModal(btn.dataset.accountId);
+            break;
+          case 'rotate-vault-proxy':
+            rotateVaultWorkspaceProxy(btn.dataset.accountId);
+            break;
+          case 'vault-reveal-secret':
+            revealVaultCredential(btn.dataset.accountId, btn.dataset.slot);
+            break;
+          case 'vault-hide-secret':
+            hideVaultCredential(btn.dataset.accountId, btn.dataset.slot);
+            break;
+          case 'vault-copy-secret':
+            copyVaultCredential(btn.dataset.accountId, btn.dataset.slot, btn.dataset.part || 'value', btn);
+            break;
           case 'open-vault-grants':
             openVaultGrantsModal(btn.dataset.userId);
+            break;
+          case 'rotate-vault-grant-proxy':
+            rotateVaultGrantProxy(btn.dataset.grantId, btn.dataset.userId, btn, btn.dataset.label || '');
+            break;
+          case 'clear-vault-grant-proxy':
+            clearVaultGrantProxy(btn.dataset.grantId, btn.dataset.userId, btn);
             break;
           case 'revoke-vault-grant':
             revokeVaultGrant(btn.dataset.grantId, btn.dataset.userId, btn);

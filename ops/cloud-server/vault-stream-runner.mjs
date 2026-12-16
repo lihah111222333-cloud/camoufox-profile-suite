@@ -16,6 +16,7 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -105,11 +106,14 @@ const DEFAULT_TERMINATE_TIMEOUT_MS = 1500;
 const DEFAULT_OPENBOX_SETTLE_MS = 250;
 const DEFAULT_WAIT_TIMEOUT_MS = 8000;
 const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+const PROBE_RPC_TIMEOUT_MS = 20_000;
+const ROTATE_RPC_TIMEOUT_MS = 15_000;
 const LAUNCH_RPC_TIMEOUT_MS = 60_000;
 const STOP_RPC_TIMEOUT_MS = 30_000;
 const DEFAULT_MACHINE_ID = 'cloud-stream';
 const DEFAULT_LINUX_WORK_ROOT = '/var/lib/camoufox-vault-sessions';
 const GOOD_STATE_MIN_COOKIES = 3;
+const VAULT_WIREGUARD_UNSUPPORTED_MESSAGE = '当前云端节点暂不支持 WireGuard 代理（缺少 Linux WireGuard 桥接与 CAP_NET_ADMIN），请将 WireGuard 转为 SOCKS5/HTTP/HTTPS 入口后再填写';
 
 function isPlainObject(value) {
     return Boolean(value && typeof value === 'object' && !Array.isArray(value));
@@ -121,6 +125,156 @@ function makeVaultError(message, status, code, extra = {}) {
     err.statusCode = status;
     err.code = code;
     return Object.assign(err, extra);
+}
+
+function isPrivateOrBlockedRotateIpv4(ip) {
+    const parts = String(ip || '').split('.').map((p) => Number(p));
+    if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+    const [a, b] = parts;
+    if (a === 0) return true; // 0.0.0.0/8
+    if (a === 10) return true; // 10.0.0.0/8 RFC1918
+    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    if (a === 127) return true; // 127.0.0.0/8 loopback
+    if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 RFC1918
+    if (a === 192 && b === 168) return true; // 192.168.0.0/16 RFC1918
+    if (a >= 224) return true; // multicast & reserved
+    return false;
+}
+
+function isPrivateOrBlockedRotateIpv6(rawIp) {
+    const clean = String(rawIp || '').trim().toLowerCase().split('%')[0];
+    if (!net.isIPv6(clean)) return true;
+    const halves = clean.split('::');
+    if (halves.length > 2) return true;
+    const parseGroups = (part) => {
+        if (!part) return [];
+        const segs = part.split(':');
+        const out = [];
+        for (let i = 0; i < segs.length; i += 1) {
+            const s = segs[i];
+            if (s.includes('.') && i === segs.length - 1) {
+                const v4 = s.split('.').map((p) => Number(p));
+                if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+                const v4Int = (((v4[0] << 24) | (v4[1] << 16) | (v4[2] << 8) | v4[3]) >>> 0);
+                out.push((v4Int >>> 16) & 0xffff, v4Int & 0xffff);
+            } else {
+                if (!/^[0-9a-f]{1,4}$/.test(s)) return null;
+                out.push(parseInt(s, 16));
+            }
+        }
+        return out;
+    };
+    const left = parseGroups(halves[0]);
+    const right = halves.length === 2 ? parseGroups(halves[1]) : [];
+    if (!left || !right) return true;
+    let groups;
+    if (halves.length === 2) {
+        const missing = 8 - (left.length + right.length);
+        if (missing < 0) return true;
+        groups = [...left, ...new Array(missing).fill(0), ...right];
+    } else {
+        if (left.length !== 8) return true;
+        groups = left;
+    }
+    let val = 0n;
+    for (const g of groups) {
+        val = (val << 16n) | BigInt(g);
+    }
+    if (val === 0n || val === 1n) return true; // :: and ::1
+    const upper96 = val >> 32n;
+    if (upper96 === 0xffffn || upper96 === 0n || upper96 === 0x0064ff9b0000000000000000n) {
+        const low32 = Number(val & 0xffffffffn);
+        const mappedV4 = `${(low32 >>> 24) & 0xff}.${(low32 >>> 16) & 0xff}.${(low32 >>> 8) & 0xff}.${low32 & 0xff}`;
+        return isPrivateOrBlockedRotateIpv4(mappedV4);
+    }
+    if ((val >> 121n) === 0x7en) return true; // fc00::/7 ULA
+    if ((val >> 118n) === 0x3fan) return true; // fe80::/10 link-local
+    if ((val >> 120n) === 0xffn) return true; // ff00::/8 multicast
+    return false;
+}
+
+function assertValidRotateUrl(rawUrl, { allowPrivateHosts = false } = {}) {
+    const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!trimmed) {
+        throw makeVaultError(
+            '当前代理覆盖未配置 IP 轮换 URL',
+            400,
+            VAULT_ERROR_CODES.NO_ROTATE_URL || 'vault_no_rotate_url'
+        );
+    }
+    if (/[\r\n\0]/.test(trimmed) || trimmed.length > 2048) {
+        throw makeVaultError(
+            'IP 轮换 URL 格式无效',
+            400,
+            VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid'
+        );
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw makeVaultError(
+            'IP 轮换 URL 必须是合法的 http:// 或 https:// 地址',
+            400,
+            VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid'
+        );
+    }
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw makeVaultError(
+            `IP 轮换 URL 协议 "${parsed.protocol}" 被禁止，仅允许 http(s)`,
+            403,
+            VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked'
+        );
+    }
+    if (!allowPrivateHosts) {
+        let host = String(parsed.hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+        if (host.startsWith('[') && host.endsWith(']')) {
+            host = host.slice(1, -1);
+        }
+        if (!host) {
+            throw makeVaultError(
+                'IP 轮换 URL 缺少有效主机名',
+                400,
+                VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid'
+            );
+        }
+        if (net.isIPv4(host)) {
+            if (isPrivateOrBlockedRotateIpv4(host)) {
+                throw makeVaultError(
+                    'IP 轮换 URL 指向私有/回环/保留 IPv4 地址，已拦截以防 SSRF',
+                    403,
+                    VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked'
+                );
+            }
+        } else if (net.isIPv6(host)) {
+            if (isPrivateOrBlockedRotateIpv6(host)) {
+                throw makeVaultError(
+                    'IP 轮换 URL 指向私有/回环/保留 IPv6 地址，已拦截以防 SSRF',
+                    403,
+                    VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked'
+                );
+            }
+        } else if (
+            host === 'localhost'
+            || host.endsWith('.localhost')
+            || host === 'localhost.localdomain'
+            || host.endsWith('.localhost.localdomain')
+            || host === 'ip6-localhost'
+            || host === 'ip6-loopback'
+            || host === 'metadata'
+            || host === 'metadata.google.internal'
+            || host.endsWith('.local')
+            || host.endsWith('.internal')
+        ) {
+            throw makeVaultError(
+                'IP 轮换 URL 指向本地或内网域名，已拦截以防 SSRF',
+                403,
+                VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked'
+            );
+        }
+    }
+    return trimmed;
 }
 
 function isSafeDeviceId(deviceId) {
@@ -286,6 +440,66 @@ function readTunnelsJsonReadOnly() {
     return {};
 }
 
+function extractExpectedCountryFromSpec(profileSpec, account) {
+    const candidates = [
+        profileSpec?.immutable?.country,
+        profileSpec?.country,
+        profileSpec?.resolvedGeolocation?.country,
+        account?.exitCountry
+    ];
+    for (const c of candidates) {
+        const norm = typeof c === 'string' ? c.trim().toUpperCase() : '';
+        if (/^[A-Z]{2}$/.test(norm)) return norm;
+    }
+    return null;
+}
+
+function normalizeIsoCountryCode(raw) {
+    const norm = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+    return /^[A-Z]{2}$/.test(norm) ? norm : null;
+}
+
+function formatProxyEndpointLabel(proxyCfg) {
+    if (!isPlainObject(proxyCfg)) return null;
+    const rawType = String(proxyCfg.type || proxyCfg.kind || '').trim().toLowerCase();
+    const scheme = rawType === 'socks5h' ? 'socks5' : rawType;
+    if (!scheme) return null;
+    const host = typeof proxyCfg.host === 'string' ? proxyCfg.host.trim().replace(/^\[|\]$/g, '') : '';
+    const port = Number(proxyCfg.port);
+    if (host && Number.isInteger(port) && port >= 1 && port <= 65535) {
+        const bracketed = host.includes(':') ? `[${host}]` : host;
+        return `${scheme}://${bracketed}:${port}`;
+    }
+    return scheme === 'wireguard' ? 'wireguard://config' : null;
+}
+
+function formatProxyForLaunch(proxyCfg) {
+    if (!isPlainObject(proxyCfg)) return null;
+    const rawType = String(proxyCfg.type || proxyCfg.kind || '').trim().toLowerCase();
+    if (rawType === 'wireguard') {
+        return {
+            type: 'wireguard',
+            host: typeof proxyCfg.host === 'string' && proxyCfg.host.trim() ? proxyCfg.host.trim() : null,
+            port: Number.isInteger(Number(proxyCfg.port)) && Number(proxyCfg.port) > 0 ? Number(proxyCfg.port) : null,
+            wireguardConfig: typeof proxyCfg.wireguardConfig === 'string' ? proxyCfg.wireguardConfig : ''
+        };
+    }
+    const scheme = rawType === 'socks5h' ? 'socks5' : rawType;
+    if (!['socks5', 'http', 'https'].includes(scheme)) return null;
+    const host = typeof proxyCfg.host === 'string' ? proxyCfg.host.trim().replace(/^\[|\]$/g, '') : '';
+    const port = Number(proxyCfg.port);
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    const bracketed = host.includes(':') ? `[${host}]` : host;
+    const hasUser = proxyCfg.username !== undefined && proxyCfg.username !== null && String(proxyCfg.username) !== '';
+    const hasPass = proxyCfg.password !== undefined && proxyCfg.password !== null && String(proxyCfg.password) !== '';
+    if (hasUser || hasPass) {
+        const u = encodeURIComponent(String(proxyCfg.username ?? ''));
+        const p = encodeURIComponent(String(proxyCfg.password ?? ''));
+        return `${scheme}://${u}:${p}@${bracketed}:${port}`;
+    }
+    return `${scheme}://${bracketed}:${port}`;
+}
+
 function defaultResolveExitProxy({ account, profileSpec } = {}) {
     let proxy = profileSpec?.proxy || null;
     let exitSn = account?.exitSn || profileSpec?.exitSn || profileSpec?.exit || parseExitSnFromProxy(proxy) || null;
@@ -392,6 +606,7 @@ async function defaultLaunchBrowser(ctx) {
             profileId: ctx.deviceId,
             profilesDir: ctx.profilesDir,
             headless: false,
+            geoip: false,
             expectedIdentitySha256: ctx.expectedIdentitySha256 || null,
             enforceCamoufoxVersion: true,
             allowIdentityMigration: false,
@@ -485,6 +700,9 @@ export function createVaultStreamRunner({
     openboxSettleMs = DEFAULT_OPENBOX_SETTLE_MS,
     waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
     resolveExitProxy = null,
+    probeProxyImpl = null,
+    rotateProxyImpl = null,
+    allowPrivateProxyHosts = false,
     launchBrowserImpl = null,
     validateSpecImpl = defaultValidateSpecBeforeLaunch,
     installedCamoufoxVersion = null,
@@ -516,10 +734,16 @@ export function createVaultStreamRunner({
     let reaperRunning = false;
     let isShuttingDown = false;
 
-    async function callBackendRpc(method, params = {}) {
-        const timeoutMs = method === 'vault_session_launch'
-            ? LAUNCH_RPC_TIMEOUT_MS
-            : (method === 'vault_session_stop' ? STOP_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS);
+    async function callBackendRpc(method, params = {}, customTimeoutMs = null) {
+        const timeoutMs = Number.isFinite(Number(customTimeoutMs)) && Number(customTimeoutMs) > 0
+            ? Number(customTimeoutMs)
+            : (method === 'vault_session_launch'
+                ? LAUNCH_RPC_TIMEOUT_MS
+                : (method === 'vault_session_stop'
+                    ? STOP_RPC_TIMEOUT_MS
+                    : (method === 'vault_proxy_probe'
+                        ? PROBE_RPC_TIMEOUT_MS
+                        : (method === 'vault_proxy_rotate' ? ROTATE_RPC_TIMEOUT_MS : DEFAULT_RPC_TIMEOUT_MS))));
         if (typeof backendRpc === 'function') {
             return backendRpc(method, params, { timeoutMs });
         }
@@ -545,6 +769,55 @@ export function createVaultStreamRunner({
             throw err;
         }
         return data?.result;
+    }
+
+    async function probeProxy(proxyConfig) {
+        if (!isPlainObject(proxyConfig)) {
+            throw makeVaultError('代理配置无效', 400, VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid');
+        }
+        const rawType = String(proxyConfig.type || proxyConfig.kind || '').trim().toLowerCase();
+        if (rawType === 'wireguard') {
+            throw makeVaultError(
+                VAULT_WIREGUARD_UNSUPPORTED_MESSAGE,
+                422,
+                VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported'
+            );
+        }
+        if (typeof probeProxyImpl === 'function') {
+            return probeProxyImpl(proxyConfig, { allowPrivateHosts: Boolean(allowPrivateProxyHosts) });
+        }
+        if (!hasBackendRpcDelegate) {
+            throw makeVaultError('未配置代理探测后端', 503, VAULT_ERROR_CODES.NOT_CONFIGURED);
+        }
+        return callBackendRpc(
+            'vault_proxy_probe',
+            { proxy: proxyConfig, allowPrivateHosts: Boolean(allowPrivateProxyHosts) },
+            PROBE_RPC_TIMEOUT_MS
+        );
+    }
+
+    async function rotateProxy(ipRotationUrl, { timeoutMs = 8000 } = {}) {
+        const cleanUrl = assertValidRotateUrl(ipRotationUrl, {
+            allowPrivateHosts: Boolean(allowPrivateProxyHosts)
+        });
+        if (typeof rotateProxyImpl === 'function') {
+            return rotateProxyImpl(cleanUrl, {
+                allowPrivateHosts: Boolean(allowPrivateProxyHosts),
+                timeoutMs
+            });
+        }
+        if (!hasBackendRpcDelegate) {
+            throw makeVaultError('未配置代理 IP 轮换后端', 503, VAULT_ERROR_CODES.NOT_CONFIGURED);
+        }
+        return callBackendRpc(
+            'vault_proxy_rotate',
+            {
+                ipRotationUrl: cleanUrl,
+                allowPrivateHosts: Boolean(allowPrivateProxyHosts),
+                timeoutMs
+            },
+            ROTATE_RPC_TIMEOUT_MS
+        );
     }
 
     async function launchBrowserViaBackendRpc(ctx) {
@@ -649,8 +922,26 @@ export function createVaultStreamRunner({
             height: s.height,
             startedAt: s.startedAt,
             expiresAt: s.expiresAt,
+            proxySource: s.proxySource || 'account_default',
+            proxyEndpoint: s.proxyEndpoint || null,
+            exitIp: s.exitIp || null,
+            exitCountry: s.exitCountry || null,
             viewers: s.wsClients.size
         };
+    }
+
+    function isAccountBusy(accountId) {
+        if (!accountId) return false;
+        const key = String(accountId).trim();
+        if (!key) return false;
+        if (sessions.has(key) || pendingStarts.has(key)) return true;
+        const lower = key.toLowerCase();
+        for (const s of sessions.values()) {
+            if (s.email && s.email.toLowerCase() === lower) {
+                return true;
+            }
+        }
+        return false;
     }
 
     function getSession(accountId) {
@@ -1138,21 +1429,125 @@ export function createVaultStreamRunner({
 
                 assertNotCancelled();
 
-                // 7) Resolve exit proxy & acquire PG resource leases (tunnel:<SN>, exit-ip:<IP>)
-                const exitInfo = typeof resolveExitProxy === 'function'
-                    ? await resolveExitProxy({ account, profileSpec })
-                    : defaultResolveExitProxy({ account, profileSpec });
-                const proxy = exitInfo?.proxy || null;
-                const exitSn = exitInfo?.exitSn || account.exitSn || null;
-                const exitIp = exitInfo?.exitIp || account.exitIp || null;
+                // 7) Resolve exit proxy (per-grant override OR account default) & acquire PG resource leases
+                let overrideRecord = null;
+                if (!isAdmin && typeof store.getGrantProxyOverrideDecrypted === 'function') {
+                    overrideRecord = await store.getGrantProxyOverrideDecrypted({
+                        userId: user.id,
+                        accountId: canonicalAccountId,
+                        grantId: grant?.id || null
+                    });
+                }
+                const overrideProxy = isPlainObject(overrideRecord?.proxy)
+                    ? overrideRecord.proxy
+                    : (isPlainObject(overrideRecord) && (overrideRecord.type || overrideRecord.kind) ? overrideRecord : null);
 
-                if (disableDirectEgress && !proxy) {
-                    throw makeVaultError('禁止直连出口：该账号未配置可用代理出口', 409, 'vault_proxy_required');
+                let proxy = null;
+                let exitSn = null;
+                let exitIp = null;
+                let exitCountry = null;
+                let proxySource = 'account_default';
+                let proxyEndpoint = null;
+                const resourceKeys = [];
+
+                if (overrideProxy) {
+                    const overrideType = String(overrideProxy.type || overrideProxy.kind || '').trim().toLowerCase();
+                    if (overrideType === 'wireguard') {
+                        throw makeVaultError(
+                            VAULT_WIREGUARD_UNSUPPORTED_MESSAGE,
+                            422,
+                            VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported'
+                        );
+                    }
+
+                    const allowGeoMismatch = Boolean(
+                        overrideRecord?.allowProxyGeoMismatch
+                        ?? grant?.allowProxyGeoMismatch
+                        ?? false
+                    );
+
+                    // Strictly manual IP rotation (NEVER auto-rotate ipRotationUrl on launch!).
+                    // Always probe the proxy before launch so after any manual rotation the next launch
+                    // picks up and locks exit-ip:<new_ip> in PG resource_leases.
+                    let probeResult = null;
+                    try {
+                        probeResult = await probeProxy(overrideProxy);
+                    } catch (probeErr) {
+                        if (
+                            probeErr?.status === 503
+                            || probeErr?.code === VAULT_ERROR_CODES.NOT_CONFIGURED
+                            || probeErr?.code === (VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported')
+                        ) {
+                            throw probeErr;
+                        }
+                        throw makeVaultError(
+                            probeErr?.message || '自定义代理连通性探测失败，已阻止启动浏览器',
+                            422,
+                            VAULT_ERROR_CODES.PROXY_UNREACHABLE || 'vault_proxy_unreachable',
+                            { probe: null }
+                        );
+                    }
+                    if (!probeResult?.ok || !probeResult?.ip) {
+                        throw makeVaultError(
+                            probeResult?.error || '自定义代理不可达或未返回出口 IP，已阻止启动浏览器',
+                            422,
+                            VAULT_ERROR_CODES.PROXY_UNREACHABLE || 'vault_proxy_unreachable',
+                            { probe: probeResult || null }
+                        );
+                    }
+
+                    // Fail-closed geo/region consistency check (ProfileSpecV2 stays 100% immutable)
+                    const expectedCountry = extractExpectedCountryFromSpec(profileSpec, account);
+                    const actualCountry = normalizeIsoCountryCode(probeResult.country);
+                    if (expectedCountry && actualCountry && actualCountry !== expectedCountry && !allowGeoMismatch) {
+                        throw makeVaultError(
+                            `自定义代理出口国家 (${actualCountry}) 与账号归属国家 (${expectedCountry}) 不一致，已阻止启动`,
+                            409,
+                            VAULT_ERROR_CODES.PROXY_GEO_MISMATCH || 'vault_proxy_geo_mismatch',
+                            {
+                                expectedCountry,
+                                actualCountry,
+                                actualIp: String(probeResult.ip).trim(),
+                                probe: probeResult
+                            }
+                        );
+                    }
+
+                    proxy = formatProxyForLaunch(overrideProxy);
+                    if (!proxy) {
+                        throw makeVaultError(
+                            '自定义代理配置格式无效，无法构建启动参数',
+                            400,
+                            VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid'
+                        );
+                    }
+                    exitSn = null;
+                    exitIp = String(probeResult.ip).trim();
+                    exitCountry = actualCountry || null;
+                    proxySource = 'grant_override';
+                    proxyEndpoint = formatProxyEndpointLabel(overrideProxy);
+
+                    if (exitIp) resourceKeys.push(`exit-ip:${exitIp}`);
+                    if (proxyEndpoint && proxyEndpoint !== 'wireguard://config') {
+                        resourceKeys.push(`proxy-endpoint:${proxyEndpoint}`);
+                    }
+                } else {
+                    const exitInfo = typeof resolveExitProxy === 'function'
+                        ? await resolveExitProxy({ account, profileSpec })
+                        : defaultResolveExitProxy({ account, profileSpec });
+                    proxy = exitInfo?.proxy || null;
+                    exitSn = exitInfo?.exitSn || account.exitSn || null;
+                    exitIp = exitInfo?.exitIp || account.exitIp || null;
+                    exitCountry = normalizeIsoCountryCode(account.exitCountry) || extractExpectedCountryFromSpec(profileSpec, account);
+
+                    if (disableDirectEgress && !proxy) {
+                        throw makeVaultError('禁止直连出口：该账号未配置可用代理出口', 409, 'vault_proxy_required');
+                    }
+
+                    if (exitSn) resourceKeys.push(`tunnel:${String(exitSn).trim()}`);
+                    if (exitIp) resourceKeys.push(`exit-ip:${String(exitIp).trim()}`);
                 }
 
-                const resourceKeys = [];
-                if (exitSn) resourceKeys.push(`tunnel:${String(exitSn).trim()}`);
-                if (exitIp) resourceKeys.push(`exit-ip:${String(exitIp).trim()}`);
                 if (resourceKeys.length > 0 && typeof store.acquireResourceLeases === 'function') {
                     const resLeaseOut = await store.acquireResourceLeases({
                         keys: resourceKeys,
@@ -1168,7 +1563,8 @@ export function createVaultStreamRunner({
                         meta: {
                             accountId: canonicalAccountId,
                             sessionId,
-                            userId: user.id
+                            userId: user.id,
+                            proxySource
                         },
                         ip
                     });
@@ -1333,13 +1729,17 @@ export function createVaultStreamRunner({
                     goodStorageState: bundle?.goodStorageState || null,
                     expectedIdentitySha256,
                     proxy,
+                    proxySource,
+                    proxyEndpoint,
                     exitSn,
                     exitIp,
+                    exitCountry,
                     user: { id: user.id, username: user.username || '' },
                     browserOptions: {
                         profileId: deviceId,
                         profilesDir,
                         headless: false,
+                        geoip: false,
                         expectedIdentitySha256,
                         enforceCamoufoxVersion: true,
                         allowIdentityMigration: false,
@@ -1400,8 +1800,11 @@ export function createVaultStreamRunner({
                     fencingToken: lease.fencingToken,
                     leaseExpiresAt: lease.expiresAt || null,
                     resourceLeases,
+                    proxySource,
+                    proxyEndpoint,
                     exitSn,
                     exitIp,
+                    exitCountry,
                     snapshotRevisionIn,
                     workDir,
                     profilesDir,
@@ -1446,8 +1849,11 @@ export function createVaultStreamRunner({
                         display: slot.display,
                         width,
                         height,
+                        proxySource,
+                        proxyEndpoint,
                         exitSn,
                         exitIp,
+                        exitCountry,
                         transport: useUnixSocket ? 'unix' : 'tcp'
                     }
                 });
@@ -1790,6 +2196,9 @@ export function createVaultStreamRunner({
     return {
         startAccountSession,
         stopAccountSession,
+        probeProxy,
+        rotateProxy,
+        isAccountBusy,
         getSession,
         getSessionById,
         listSessions,

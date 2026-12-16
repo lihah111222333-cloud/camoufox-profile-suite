@@ -283,21 +283,25 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             return { rows: [{ db_now: nowFn() }] };
         }
 
-        // Migration readiness probes (v1 / v2 / v3)
+        // Migration readiness probes (v1 / v2 / v3 / v4)
         if (norm.includes('to_regclass(') && norm.includes('AS v1_ready')) {
             const v1Ready = ['vault.accounts', 'vault.account_leases', 'vault.audit_logs', 'vault.machine_tokens']
                 .every((t) => state.tables.has(t));
             const v2Ready = state.tables.has('vault.resource_leases');
             const v3Ready = state.tables.has('vault.account_grants') && state.tables.has('vault.cloud_stream_sessions');
-            return { rows: [{ v1_ready: v1Ready, v2_ready: v2Ready, v3_ready: v3Ready }] };
+            return { rows: [{ v1_ready: v1Ready, v2_ready: v2Ready, v3_ready: v3Ready, v4_ready: v3Ready }] };
         }
-        if (norm.startsWith('SELECT 1 FROM vault.') && norm.endsWith('LIMIT 0')) {
+        if (
+            (norm.startsWith('SELECT 1 FROM vault.') || norm.startsWith('SELECT proxy_override_meta_json FROM vault.account_grants')) &&
+            norm.endsWith('LIMIT 0')
+        ) {
             return { rows: [] };
         }
         if (
             norm.includes('CREATE SCHEMA IF NOT EXISTS vault')
             || norm.includes('CREATE TABLE IF NOT EXISTS vault.resource_leases')
             || norm.includes('CREATE TABLE IF NOT EXISTS vault.account_grants')
+            || norm.includes('ALTER TABLE vault.account_grants')
         ) {
             for (const tbl of ALL_TABLES) state.tables.add(tbl);
             return { rows: [] };
@@ -890,12 +894,41 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             return { rows: [] };
         }
 
-        // Account Grants (v3)
+        // Account Grants (v3 + v4 proxy override columns)
+        if (norm.startsWith('SELECT * FROM vault.account_grants WHERE id = $1::uuid')) {
+            const mustBeActive = norm.includes('revoked_at IS NULL');
+            const row = state.account_grants.find(
+                (g) => g.id === params[0] && (!mustBeActive || g.revoked_at === null)
+            );
+            return { rows: row ? [cloneValue(row)] : [] };
+        }
         if (norm.startsWith('SELECT * FROM vault.account_grants WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL')) {
             const row = state.account_grants.find(
                 (g) => g.user_id === params[0] && g.account_id === params[1] && g.revoked_at === null
             );
             return { rows: row ? [cloneValue(row)] : [] };
+        }
+        if (norm.startsWith('UPDATE vault.account_grants SET proxy_override_enc = NULL')) {
+            const row = state.account_grants.find((g) => g.id === params[0]);
+            if (!row) return { rows: [] };
+            row.proxy_override_enc = null;
+            row.proxy_override_meta_json = null;
+            row.proxy_override_kek_version = null;
+            row.proxy_override_updated_at = null;
+            row.proxy_override_updated_by = null;
+            if (params[1]) row.updated_at = params[1];
+            return { rows: [cloneValue(row)] };
+        }
+        if (norm.startsWith('UPDATE vault.account_grants SET proxy_override_enc = $2')) {
+            const row = state.account_grants.find((g) => g.id === params[0]);
+            if (!row) return { rows: [] };
+            row.proxy_override_enc = cloneValue(params[1]);
+            row.proxy_override_meta_json = typeof params[2] === 'string' ? JSON.parse(params[2]) : cloneValue(params[2]);
+            row.proxy_override_kek_version = params[3] !== null && params[3] !== undefined ? Number(params[3]) : null;
+            row.proxy_override_updated_at = params[4];
+            row.proxy_override_updated_by = params[5];
+            row.updated_at = params[4];
+            return { rows: [cloneValue(row)] };
         }
         if (norm.startsWith('UPDATE vault.account_grants SET username_snapshot = $2,')) {
             const row = state.account_grants.find((g) => g.id === params[0]);
@@ -908,12 +941,13 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
             row.note = params[6];
             row.granted_by = params[7];
             row.updated_at = params[8];
+            if (params.length >= 10) row.allow_proxy_geo_mismatch = Boolean(params[9]);
             return { rows: [cloneValue(row)] };
         }
         if (norm.startsWith('INSERT INTO vault.account_grants (')) {
             const [
                 id, userId, usernameSnapshot, accountId, perms, executionMode,
-                maxSessionMinutes, expiresAt, grantedBy, note, nowIso
+                maxSessionMinutes, expiresAt, grantedBy, note, nowIso, allowProxyGeoMismatch
             ] = params;
             if (state.account_grants.some((g) => g.user_id === userId && g.account_id === accountId && g.revoked_at === null)) {
                 throw makePgError('duplicate active account grant', '23505');
@@ -931,6 +965,12 @@ function createWorkspacePgSimulator({ nowFn = () => new Date() } = {}) {
                 revoked_by: null,
                 granted_by: grantedBy,
                 note,
+                allow_proxy_geo_mismatch: Boolean(allowProxyGeoMismatch),
+                proxy_override_enc: null,
+                proxy_override_meta_json: null,
+                proxy_override_kek_version: null,
+                proxy_override_updated_at: null,
+                proxy_override_updated_by: null,
                 created_at: nowIso,
                 updated_at: nowIso
             };
@@ -1663,6 +1703,12 @@ async function createWorkspaceTestHarness({ disableDirectEgress = false } = {}) 
 }
 
 function assertNoSecretFieldsOrValues(payload, forbiddenValues = []) {
+    const SAFE_AVAILABILITY_FLAGS = new Set([
+        'hasPassword',
+        'hasTotp',
+        'hasRefreshToken',
+        'hasRecoveryPhone'
+    ]);
     const FORBIDDEN_KEY_RE = /(password|totp|otpauth|refresh_token|refreshtoken|recovery_phone|recoveryphone|profile_spec|profilespec|proxy_pass|proxypass|wrapped_dek|ciphertext|auth_tag)/i;
 
     function walk(node, keyPath) {
@@ -1673,6 +1719,10 @@ function assertNoSecretFieldsOrValues(payload, forbiddenValues = []) {
         }
         if (typeof node === 'object') {
             for (const [k, v] of Object.entries(node)) {
+                if (SAFE_AVAILABILITY_FLAGS.has(k)) {
+                    assert.equal(typeof v, 'boolean', `Safe availability flag "${k}" must be boolean at ${keyPath}.${k}`);
+                    continue;
+                }
                 assert.equal(
                     FORBIDDEN_KEY_RE.test(k),
                     false,

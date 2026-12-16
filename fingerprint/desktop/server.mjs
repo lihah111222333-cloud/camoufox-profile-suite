@@ -14080,7 +14080,7 @@ function buildCurlProxyConfigLines(parsedProxy, proto, endpointUrl, timeoutSec =
         'show-error',
         `max-time = "${Number(timeoutSec) || 8}"`,
         proxyLine,
-        `url = "${endpointUrl}"`
+        `url = "${escapeCurlConfigString(endpointUrl)}"`
     ];
     if (parsedProxy.username || parsedProxy.password) {
         cfgLines.push(`proxy-user = "${escapeCurlConfigString(`${parsedProxy.username || ''}:${parsedProxy.password || ''}`)}"`);
@@ -14110,7 +14110,7 @@ function proxyEndpointMatches(a, b) {
     );
 }
 
-async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
+async function probeExitThroughProxy(parsedProxy, timeoutSec = 8, { checkerUrl = null } = {}) {
     if (!parsedProxy || !parsedProxy.host || !parsedProxy.port || parsedProxy.kind === 'wireguard') {
         return null;
     }
@@ -14197,6 +14197,46 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
         }
     ];
 
+    if (checkerUrl && typeof checkerUrl === 'string' && /^https?:\/\//i.test(checkerUrl.trim())) {
+        endpoints.unshift({
+            url: checkerUrl.trim(),
+            parse: (raw, proto) => {
+                const text = String(raw || '').trim();
+                if (!text) return null;
+                if (text.startsWith('{')) {
+                    const j = JSON.parse(text);
+                    const ip = j.ip || j.query || j.origin || null;
+                    if (ip && net.isIP(String(ip).trim())) {
+                        const tz = typeof j.timezone === 'object' ? j.timezone?.id : j.timezone;
+                        return {
+                            kind: proto,
+                            ip: String(ip).trim(),
+                            country: j.countryCode || j.country_code || (typeof j.country === 'string' && j.country.length === 2 ? j.country : null) || null,
+                            region: j.regionName || j.region || null,
+                            city: j.city || null,
+                            timezone: tz || null,
+                            org: j.asOrganization || j.org || j.isp || j.connection?.org || j.connection?.isp || null
+                        };
+                    }
+                    return null;
+                }
+                const firstToken = text.split(/[\s,]+/)[0]?.trim() || '';
+                if (firstToken && net.isIP(firstToken)) {
+                    return {
+                        kind: proto,
+                        ip: firstToken,
+                        country: null,
+                        region: null,
+                        city: null,
+                        timezone: null,
+                        org: null
+                    };
+                }
+                return null;
+            }
+        });
+    }
+
     const runCurlOnce = (proto, endpoint) => new Promise((resolve) => {
         const cfgLines = buildCurlProxyConfigLines(parsedProxy, proto, endpoint.url, timeoutSec);
         const c = spawn('curl', ['--config', '-'], { stdio: ['pipe', 'pipe', 'ignore'] });
@@ -14240,8 +14280,15 @@ async function probeExitThroughProxy(parsedProxy, timeoutSec = 8) {
     return null;
 }
 
-async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup, reputationFn = undefined, strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE } = {}) {
+async function diagnoseProxyTarget(state, { url, proxyId, checkerUrl = null }, { probeFn = probeExitThroughProxy, mmdbFn = lookupIpInLocalMmdb, tcpProbeFn = tcpProbe, dnsLookupFn = dns.lookup, reputationFn = undefined, strictMode = STRICT_NO_DIRECT_EGRESS || CLOUD_MODE } = {}) {
     const rawUrl = String(url || '').trim();
+    const cleanCheckerUrl = typeof checkerUrl === 'string' && checkerUrl.trim() ? checkerUrl.trim() : null;
+    if (cleanCheckerUrl && strictMode) {
+        await assertPublicHttpUrlForCloud(cleanCheckerUrl, {
+            strictMode: true,
+            label: 'Proxy ipCheckUrl'
+        });
+    }
     const saved = proxyId ? state.proxies.find((p) => p.id === proxyId) : null;
     let target = null;
     // When non-empty url is supplied (e.g. edited proxy form), parse & probe url FIRST so edited fields are tested
@@ -14345,7 +14392,9 @@ async function diagnoseProxyTarget(state, { url, proxyId }, { probeFn = probeExi
     }
 
     const exitStart = Date.now();
-    const exitGeo = await probeFn(target);
+    const exitGeo = cleanCheckerUrl
+        ? await probeFn(target, 8, { checkerUrl: cleanCheckerUrl })
+        : await probeFn(target);
     const mmdbGeo = exitGeo?.ip ? await mmdbFn(exitGeo.ip) : null;
     const mergedCountry = exitGeo?.country || mmdbGeo?.country || null;
     const mergedTimezone = exitGeo?.timezone || mmdbGeo?.timezone || null;
@@ -17165,8 +17214,11 @@ function assertAdminEdition(method) {
 const INTERNAL_VAULT_RPC_METHODS = new Set([
     'vault_session_launch',
     'vault_session_stop',
-    'vault_session_status'
+    'vault_session_status',
+    'vault_proxy_probe',
+    'vault_proxy_rotate'
 ]);
+const VAULT_WIREGUARD_UNSUPPORTED_MESSAGE = '当前云端节点暂不支持 WireGuard 代理（缺少 Linux WireGuard 桥接与 CAP_NET_ADMIN），请将 WireGuard 转为 SOCKS5/HTTP/HTTPS 入口后再填写';
 const VAULT_SESSION_KEEP_PREFS = Object.freeze({
     'privacy.purge_trackers.enabled': false,
     'privacy.bounceTrackingProtection.mode': 0
@@ -17231,18 +17283,315 @@ function normalizeVaultCamoufoxProxy(proxy) {
     if (typeof proxy === 'string') {
         const trimmed = proxy.trim();
         if (!trimmed) return null;
+        if (/^wireguard:\/\//i.test(trimmed)) {
+            return { type: 'wireguard', server: trimmed };
+        }
         return trimmed.replace(/^socks5h:\/\//i, 'socks5://');
     }
     if (isPlainObjectVault(proxy)) {
-        const out = { ...proxy };
-        if (typeof out.server === 'string') {
-            const trimmed = out.server.trim();
-            if (!trimmed) return null;
-            out.server = trimmed.replace(/^socks5h:\/\//i, 'socks5://');
+        const rawType = String(proxy.type || proxy.kind || '').trim().toLowerCase();
+        if (rawType === 'wireguard' || (typeof proxy.server === 'string' && /^wireguard:\/\//i.test(proxy.server.trim()))) {
+            return {
+                type: 'wireguard',
+                host: proxy.host ? String(proxy.host).trim() : null,
+                port: proxy.port ? Number(proxy.port) : null,
+                wireguardConfig: typeof proxy.wireguardConfig === 'string' ? proxy.wireguardConfig : null
+            };
         }
-        return out;
+        if (typeof proxy.server === 'string') {
+            const trimmed = proxy.server.trim();
+            if (!trimmed) return null;
+            const out = { ...proxy, server: trimmed.replace(/^socks5h:\/\//i, 'socks5://') };
+            return out;
+        }
+        const host = typeof proxy.host === 'string' ? proxy.host.trim() : '';
+        const port = Number(proxy.port);
+        if (host && Number.isInteger(port) && port >= 1 && port <= 65535) {
+            const scheme = (rawType === 'http' || rawType === 'https' || rawType === 'socks5' || rawType === 'socks5h')
+                ? (rawType === 'socks5h' ? 'socks5' : rawType)
+                : 'socks5';
+            const out = {
+                server: `${scheme}://${formatHostPortForProxyUrl(host, port)}`
+            };
+            if (proxy.username !== undefined && proxy.username !== null && String(proxy.username) !== '') {
+                out.username = String(proxy.username);
+            }
+            if (proxy.password !== undefined && proxy.password !== null && String(proxy.password) !== '') {
+                out.password = String(proxy.password);
+            }
+            return out;
+        }
+        return null;
     }
     return null;
+}
+
+function validateVaultWireguardConfigStructure(rawConfig) {
+    const text = typeof rawConfig === 'string' ? rawConfig : '';
+    if (!text.trim()) {
+        return { ok: false, error: 'WireGuard 配置不能为空', endpointHost: null };
+    }
+    const sections = {};
+    let currentSection = null;
+    for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.replace(/[#;].*$/, '').trim();
+        if (!line) continue;
+        const secMatch = /^\[([^\]]+)\]$/.exec(line);
+        if (secMatch) {
+            currentSection = secMatch[1].trim().toLowerCase();
+            if (!sections[currentSection]) sections[currentSection] = {};
+            continue;
+        }
+        if (!currentSection) continue;
+        const eqIdx = line.indexOf('=');
+        if (eqIdx <= 0) continue;
+        const key = line.slice(0, eqIdx).trim().toLowerCase();
+        const val = line.slice(eqIdx + 1).trim();
+        if (key && val) {
+            sections[currentSection][key] = val;
+        }
+    }
+    if (!sections.interface || !sections.interface.privatekey) {
+        return { ok: false, error: 'WireGuard 配置缺少 [Interface] 或 PrivateKey', endpointHost: null };
+    }
+    if (!sections.peer || !sections.peer.publickey || !sections.peer.endpoint) {
+        return { ok: false, error: 'WireGuard 配置缺少 [Peer]、PublicKey 或 Endpoint', endpointHost: null };
+    }
+    const endpoint = sections.peer.endpoint;
+    const epMatch = /^(\[[^\]]+\]|[^:\s]+):(\d+)$/.exec(endpoint);
+    if (!epMatch) {
+        return { ok: false, error: 'WireGuard [Peer] Endpoint 格式无效（应为 host:port）', endpointHost: null };
+    }
+    const epPort = Number(epMatch[2]);
+    if (!Number.isInteger(epPort) || epPort < 1 || epPort > 65535) {
+        return { ok: false, error: 'WireGuard [Peer] Endpoint 端口无效', endpointHost: null };
+    }
+    const endpointHost = epMatch[1].replace(/^\[|\]$/g, '').trim();
+    return { ok: true, error: null, endpointHost, endpointPort: epPort };
+}
+
+function buildSafeVaultProxyUrl(proxy) {
+    const rawType = String(proxy?.type || proxy?.kind || 'socks5').trim().toLowerCase();
+    const scheme = rawType === 'socks5h' ? 'socks5' : rawType;
+    const hostPort = formatHostPortForProxyUrl(proxy.host, Number(proxy.port));
+    const hasUser = proxy.username !== null && proxy.username !== undefined && String(proxy.username) !== '';
+    const hasPass = proxy.password !== null && proxy.password !== undefined && String(proxy.password) !== '';
+    if (hasUser || hasPass) {
+        const u = encodeURIComponent(String(proxy.username ?? ''));
+        const p = encodeURIComponent(String(proxy.password ?? ''));
+        return `${scheme}://${u}:${p}@${hostPort}`;
+    }
+    return `${scheme}://${hostPort}`;
+}
+
+async function probeVaultProxy(params = {}) {
+    const startedAt = Date.now();
+    const rawProxy = isPlainObjectVault(params?.proxy) ? params.proxy : (isPlainObjectVault(params) ? params : null);
+    if (!rawProxy) {
+        throw new RpcError(400, '缺少代理配置 proxy', 'vault_proxy_invalid');
+    }
+    const rawType = String(rawProxy.type || rawProxy.kind || '').trim().toLowerCase();
+    const type = rawType === 'socks5h' ? 'socks5' : rawType;
+    const allowPrivateHosts = Boolean(params?.allowPrivateHosts);
+    const strictMode = !allowPrivateHosts && (STRICT_NO_DIRECT_EGRESS || CLOUD_MODE);
+
+    if (type === 'wireguard') {
+        throw new RpcError(
+            422,
+            VAULT_WIREGUARD_UNSUPPORTED_MESSAGE,
+            'vault_wireguard_unsupported'
+        );
+    }
+
+    if (!['socks5', 'http', 'https'].includes(type)) {
+        return {
+            ok: false,
+            ip: null,
+            country: null,
+            city: null,
+            region: null,
+            timezone: null,
+            org: null,
+            latencyMs: Date.now() - startedAt,
+            checkedAt: new Date().toISOString(),
+            error: `不支持的代理协议类型: ${rawType || '(empty)'}`,
+            errorCode: 'vault_proxy_invalid'
+        };
+    }
+
+    const host = typeof rawProxy.host === 'string' ? rawProxy.host.trim() : '';
+    const port = Number(rawProxy.port);
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+        return {
+            ok: false,
+            ip: null,
+            country: null,
+            city: null,
+            region: null,
+            timezone: null,
+            org: null,
+            latencyMs: Date.now() - startedAt,
+            checkedAt: new Date().toISOString(),
+            error: '代理主机地址或端口无效',
+            errorCode: 'vault_proxy_invalid'
+        };
+    }
+
+    const checkerUrl = typeof rawProxy.ipCheckUrl === 'string' && rawProxy.ipCheckUrl.trim()
+        ? rawProxy.ipCheckUrl.trim()
+        : null;
+    const proxyUrl = buildSafeVaultProxyUrl({
+        type,
+        host,
+        port,
+        username: rawProxy.username ?? null,
+        password: rawProxy.password ?? null
+    });
+
+    try {
+        const diag = await diagnoseProxyTarget(
+            { proxies: [] },
+            { url: proxyUrl, checkerUrl },
+            { reputationFn: null, strictMode }
+        );
+        const connectStep = Array.isArray(diag?.steps) ? diag.steps.find((s) => s.step === 'connect') : null;
+        const ok = Boolean(diag?.ok && diag?.exit?.ip);
+        return {
+            ok,
+            ip: diag?.exit?.ip || null,
+            country: diag?.exit?.country ? String(diag.exit.country).trim().toUpperCase() : null,
+            city: diag?.exit?.city || null,
+            region: diag?.exit?.region || null,
+            timezone: diag?.exit?.timezone || null,
+            org: diag?.exit?.org || null,
+            latencyMs: Number.isFinite(connectStep?.ms) ? connectStep.ms : (Date.now() - startedAt),
+            checkedAt: new Date().toISOString(),
+            error: ok ? null : (diag?.notes?.[0]?.detail || '代理连通性探测失败')
+        };
+    } catch (err) {
+        const isSsrf = err?.code === 'ssrf_blocked';
+        return {
+            ok: false,
+            ip: null,
+            country: null,
+            city: null,
+            region: null,
+            timezone: null,
+            org: null,
+            latencyMs: Date.now() - startedAt,
+            checkedAt: new Date().toISOString(),
+            error: isSsrf
+                ? (err?.message || '代理地址被 SSRF 策略拦截')
+                : '代理连通性探测失败',
+            errorCode: isSsrf ? 'vault_proxy_invalid' : (err?.code || 'vault_proxy_unreachable')
+        };
+    }
+}
+
+async function rotateVaultProxy(params = {}) {
+    const rawUrl = params?.ipRotationUrl;
+    const trimmedUrl = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+    if (!trimmedUrl) {
+        throw new RpcError(400, '当前代理覆盖未配置 IP 轮换 URL', 'vault_no_rotate_url');
+    }
+    if (/[\r\n\0]/.test(trimmedUrl) || trimmedUrl.length > 2048) {
+        throw new RpcError(400, 'IP 轮换 URL 格式无效', 'vault_proxy_invalid');
+    }
+
+    const allowPrivateHosts = Boolean(params?.allowPrivateHosts);
+    let parsedUrl;
+    try {
+        parsedUrl = new URL(trimmedUrl);
+    } catch {
+        throw new RpcError(403, 'IP 轮换 URL 必须是合法的 http:// 或 https:// 地址', 'vault_ssrf_blocked');
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new RpcError(
+            403,
+            `IP 轮换 URL 协议 "${parsedUrl.protocol}" 被禁止，仅允许 http(s)`,
+            'vault_ssrf_blocked'
+        );
+    }
+
+    if (!allowPrivateHosts) {
+        try {
+            await assertPublicHttpUrlForCloud(trimmedUrl, {
+                strictMode: true,
+                label: 'Vault proxy ipRotationUrl'
+            });
+        } catch (err) {
+            if (err?.code === 'dns_failed') {
+                return {
+                    ok: false,
+                    status: null,
+                    error: '无法解析 IP 轮换 URL 域名',
+                    code: 'vault_proxy_rotate_failed',
+                    rotatedAt: new Date().toISOString()
+                };
+            }
+            throw new RpcError(
+                403,
+                err?.message || 'IP 轮换 URL 命中 SSRF 安全策略，已拦截',
+                'vault_ssrf_blocked'
+            );
+        }
+    }
+
+    const rawTimeout = Number(params?.timeoutMs);
+    const clampedTimeout = Number.isFinite(rawTimeout) && rawTimeout > 0
+        ? Math.max(1000, Math.min(15000, Math.trunc(rawTimeout)))
+        : 8000;
+
+    let resp;
+    try {
+        resp = await fetch(trimmedUrl, {
+            method: 'GET',
+            redirect: 'manual',
+            signal: AbortSignal.timeout(clampedTimeout)
+        });
+    } catch (err) {
+        if (err instanceof RpcError) throw err;
+        const rotatedAt = new Date().toISOString();
+        const isTimeout = err?.name === 'TimeoutError'
+            || err?.name === 'AbortError'
+            || /timed? ?out/i.test(String(err?.message || ''));
+        return {
+            ok: false,
+            status: null,
+            error: isTimeout ? `IP 轮换请求超时 (${clampedTimeout}ms)` : 'IP 轮换网络请求失败',
+            code: 'vault_proxy_rotate_failed',
+            rotatedAt
+        };
+    }
+
+    try {
+        await resp.body?.cancel?.();
+    } catch {}
+
+    if (resp.status >= 300 && resp.status < 400) {
+        throw new RpcError(
+            403,
+            'IP 轮换 URL 返回了重定向，云端严格模式已拦截以防 SSRF',
+            'vault_ssrf_blocked'
+        );
+    }
+
+    const rotatedAt = new Date().toISOString();
+    if (!resp.ok) {
+        return {
+            ok: false,
+            status: resp.status,
+            error: `IP 轮换接口返回 HTTP ${resp.status}`,
+            code: 'vault_proxy_rotate_failed',
+            rotatedAt
+        };
+    }
+
+    return {
+        ok: true,
+        status: resp.status,
+        rotatedAt
+    };
 }
 
 function normalizeVaultStorageState(raw) {
@@ -17375,6 +17724,7 @@ function buildVaultEphemeralProfileLaunchConfig({
         title: cleanSpec.title || email || accountId || deviceId,
         profileDir,
         storageStatePath,
+        geoip: false,
         ...(targetOs ? { os: targetOs } : {}),
         ...(presetId ? { presetId } : {}),
         ...(hardwareProfile ? { hardwareProfile } : {}),
@@ -17414,6 +17764,7 @@ function buildVaultEphemeralProfileLaunchConfig({
     const launchOptions = {
         profilesDir,
         headless: false,
+        geoip: false,
         useSharedBrowser: false,
         recordTraffic: false,
         recordWireLog: false,
@@ -17562,6 +17913,15 @@ async function launchEphemeralVaultSession(params = {}) {
             storageStatePath
         });
 
+        // Fail closed for WireGuard proxy (cloud nodes lack Linux WireGuard bridge & CAP_NET_ADMIN; NEVER direct egress!)
+        if (profileData?.proxy?.type === 'wireguard' || launchOptions?.proxy?.type === 'wireguard') {
+            throw new RpcError(
+                422,
+                VAULT_WIREGUARD_UNSUPPORTED_MESSAGE,
+                'vault_wireguard_unsupported'
+            );
+        }
+
         fs.writeFileSync(profileJsonPath, JSON.stringify(profileData, null, 2), { mode: 0o600 });
         fs.chmodSync(profileJsonPath, 0o600);
 
@@ -17665,6 +18025,11 @@ async function stopEphemeralVaultSession(sessionId) {
             const diskState = readJsonFileBestEffort(targetStatePath);
             storageState = diskState || fallbackState || null;
         } finally {
+            if (entry.netdHandle && typeof entry.netdHandle.stop === 'function') {
+                try {
+                    await entry.netdHandle.stop();
+                } catch {}
+            }
             if (entry.sessionDir) {
                 try {
                     fs.rmSync(entry.sessionDir, { recursive: true, force: true });
@@ -17729,6 +18094,10 @@ async function handleVaultSessionRpc(method, params = {}) {
             return stopEphemeralVaultSession(params?.sessionId);
         case 'vault_session_status':
             return getEphemeralVaultSessionStatus(params);
+        case 'vault_proxy_probe':
+            return probeVaultProxy(params);
+        case 'vault_proxy_rotate':
+            return rotateVaultProxy(params);
         default:
             throw new RpcError(404, `Unknown vault RPC method: ${method}`);
     }
@@ -20351,10 +20720,15 @@ if res.returncode != 0:
                 const res = await client.grantAccounts({
                     userId: params?.userId,
                     accountIds: params?.accountIds,
-                    perms: Array.isArray(params?.perms) && params.perms.length > 0 ? params.perms : ['view', 'launch_cloud'],
+                    perms: Array.isArray(params?.perms) && params.perms.length > 0
+                        ? params.perms
+                        : ['view', 'launch_cloud', 'reveal_credentials'],
                     maxSessionMinutes: params?.maxSessionMinutes,
                     expiresAt: params?.expiresAt ?? null,
-                    note: params?.note ?? null
+                    note: params?.note ?? null,
+                    ...(params?.allowProxyGeoMismatch !== undefined
+                        ? { allowProxyGeoMismatch: Boolean(params.allowProxyGeoMismatch) }
+                        : {})
                 });
                 return {
                     ok: true,
@@ -20388,6 +20762,60 @@ if res.returncode != 0:
                     typeof err?.status === 'number' ? err.status : 500,
                     redactLogLine(err?.message || '回收账号授权失败'),
                     err?.code || 'account_grants_revoke_failed'
+                );
+            }
+        }
+
+        case 'account_grants_clear_proxy': {
+            assertAdminEdition('account_grants_clear_proxy');
+            const client = getAccountVaultClient();
+            if (!client.isConfigured()) {
+                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
+            }
+            const grantId = String(params?.grantId || '').trim();
+            if (!grantId) {
+                throw new RpcError(400, '缺少授权记录 ID (grantId)', 'vault_invalid_input');
+            }
+            try {
+                const res = await client.clearAccountGrantProxy(grantId);
+                return {
+                    ok: true,
+                    cleared: res?.cleared !== false,
+                    grantId
+                };
+            } catch (err) {
+                if (err instanceof RpcError) throw err;
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    redactLogLine(err?.message || '清除账号授权代理覆写失败'),
+                    err?.code || 'account_grants_clear_proxy_failed'
+                );
+            }
+        }
+
+        case 'account_grants_rotate_proxy': {
+            assertAdminEdition('account_grants_rotate_proxy');
+            const client = getAccountVaultClient();
+            if (!client.isConfigured()) {
+                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
+            }
+            const grantId = String(params?.grantId || '').trim();
+            if (!grantId) {
+                throw new RpcError(400, '缺少授权记录 ID (grantId)', 'vault_invalid_input');
+            }
+            try {
+                const res = await client.rotateAccountGrantProxy(grantId);
+                return {
+                    ok: true,
+                    grantId,
+                    ...(res && typeof res === 'object' ? res : {})
+                };
+            } catch (err) {
+                if (err instanceof RpcError) throw err;
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    redactLogLine(err?.message || '轮换账号授权代理 IP 失败'),
+                    err?.code || 'account_grants_rotate_proxy_failed'
                 );
             }
         }
@@ -24321,7 +24749,14 @@ const server = http.createServer(async (req, res) => {
                     extraHeaders['Set-Cookie'] = 'cfx_cloud_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
                 }
             }
-            if (method === 'accounts_secret_reveal' || method === 'accounts_vault_config' || method === 'vault_session_stop') {
+            if (
+                method === 'accounts_secret_reveal'
+                || method === 'accounts_vault_config'
+                || method === 'vault_session_stop'
+                || method === 'vault_proxy_probe'
+                || method === 'vault_proxy_rotate'
+                || method === 'account_grants_rotate_proxy'
+            ) {
                 extraHeaders['Cache-Control'] = 'no-store';
                 extraHeaders['Pragma'] = 'no-cache';
             }
@@ -24339,10 +24774,21 @@ const server = http.createServer(async (req, res) => {
             const status = typeof err?.status === 'number' ? err.status : 500;
             if (!err?.__telemetryCaptured && rpcMethod !== 'telemetry_report' && rpcMethod !== 'browsing_labels' && err?.code !== 'update_in_progress' && err?.code !== 'admin_gate_locked') {
                 try {
-                    const isAccountRpc = String(rpcMethod || '').startsWith('accounts_');
+                    const isAccountRpc = String(rpcMethod || '').startsWith('accounts_')
+                        || INTERNAL_VAULT_RPC_METHODS.has(rpcMethod);
                     const telemetryParams = (rpcMethod === 'cloud_sync_login' || rpcMethod === 'admin_gate_login')
                         ? { username: rpcParams?.username || null, password: '[redacted]' }
-                        : isAccountRpc
+                        : INTERNAL_VAULT_RPC_METHODS.has(rpcMethod)
+                            ? {
+                                sessionId: rpcParams?.sessionId || null,
+                                accountId: rpcParams?.accountId || null,
+                                deviceId: rpcParams?.deviceId || null,
+                                proxyType: rpcParams?.proxy?.type || rpcParams?.proxy?.kind || null,
+                                proxyHost: rpcParams?.proxy?.host ? sanitizeTelemetryHost(rpcParams.proxy.host) : null,
+                                proxyPort: rpcParams?.proxy?.port ?? null,
+                                redacted: true
+                            }
+                            : isAccountRpc
                             ? {
                                 action: rpcParams?.action || null,
                                 field: rpcParams?.field || null,
@@ -25004,6 +25450,8 @@ export const __serverTestHooks = {
     INTERNAL_VAULT_RPC_METHODS,
     ephemeralVaultSessions,
     buildVaultEphemeralProfileLaunchConfig,
+    probeVaultProxy,
+    rotateVaultProxy,
     handleVaultSessionRpc,
     stopAllEphemeralVaultSessions,
     setVaultProfileFactoryForTests,

@@ -20,6 +20,11 @@ import {
 import { createCloudStreamManager } from './stream-manager.mjs';
 import { createVaultStreamRunner } from './vault-stream-runner.mjs';
 import {
+    VAULT_ERROR_CODES,
+    normalizeAndValidateProxyOverride,
+    redactUrlForAudit
+} from './account-vault-contract.mjs';
+import {
     DEFAULT_MAX_ARCHIVE_BYTES,
     DEFAULT_MAX_CLIENT_ASSET_BYTES,
     createCloudUpdater
@@ -997,6 +1002,9 @@ export function createCloudGateway({
     enableHostNicMeter = true,
     accountVaultStore = null,
     vaultStreamRunner = null,
+    probeProxyImpl = null,
+    rotateProxyImpl = null,
+    allowPrivateProxyHosts = false,
     onIpBlacklistChange = null,
     knockConfigPath = process.env.CLOUD_KNOCK_CONFIG || ''
 } = {}) {
@@ -1172,7 +1180,17 @@ export function createCloudGateway({
         return resolvedVaultStore;
     }
 
+    const VAULT_WIREGUARD_UNSUPPORTED_MESSAGE = '当前云端节点暂不支持 WireGuard 代理（缺少 Linux WireGuard 桥接与 CAP_NET_ADMIN），请将 WireGuard 转为 SOCKS5/HTTP/HTTPS 入口后再填写';
+
     function sendVaultApiError(res, err) {
+        if (err?.code === (VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported')) {
+            sendJson(res, 422, {
+                error: 'wireguard_unsupported',
+                code: VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported',
+                message: String(err?.message || VAULT_WIREGUARD_UNSUPPORTED_MESSAGE)
+            });
+            return;
+        }
         const status = Number.isInteger(err?.statusCode)
             ? err.statusCode
             : (Number.isInteger(err?.status) ? err.status : 500);
@@ -1187,8 +1205,651 @@ export function createCloudGateway({
             if (err?.expectedIdentitySha256 !== undefined) payload.expectedIdentitySha256 = err.expectedIdentitySha256;
             if (err?.incomingIdentitySha256 !== undefined) payload.incomingIdentitySha256 = err.incomingIdentitySha256;
             if (err?.reason !== undefined) payload.reason = err.reason;
+            if (err?.expectedCountry !== undefined) payload.expectedCountry = err.expectedCountry;
+            if (err?.actualCountry !== undefined) payload.actualCountry = err.actualCountry;
+            if (err?.actualIp !== undefined) payload.actualIp = err.actualIp;
+            if (err?.probe !== undefined) payload.probe = sanitizeGatewayProbeResult(err.probe);
         }
         sendJson(res, status, payload);
+    }
+
+    function sanitizeRotateErrorMessage(rawErr) {
+        if (!rawErr) return null;
+        return String(rawErr)
+            .replace(/((?:socks5h?|https?):\/\/[^:@\s/]+:)([^@\s/]+)(@)/gi, '$1[REDACTED]$3')
+            .replace(/(https?:\/\/[^\s"'`?]+)\?[^\s"'`#]+/gi, '$1?[REDACTED]')
+            .slice(0, 300);
+    }
+
+    function isPrivateOrBlockedGatewayRotateIpv4(ipStr) {
+        const parts = String(ipStr || '').split('.').map((p) => Number(p));
+        if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+        const [a, b] = parts;
+        if (a === 0) return true;
+        if (a === 10) return true;
+        if (a === 100 && b >= 64 && b <= 127) return true;
+        if (a === 127) return true;
+        if (a === 169 && b === 254) return true;
+        if (a === 172 && b >= 16 && b <= 31) return true;
+        if (a === 192 && b === 168) return true;
+        if (a >= 224) return true;
+        return false;
+    }
+
+    function isPrivateOrBlockedGatewayRotateIpv6(rawIp) {
+        const clean = String(rawIp || '').trim().toLowerCase().split('%')[0];
+        if (!net.isIPv6(clean)) return true;
+        const halves = clean.split('::');
+        if (halves.length > 2) return true;
+        const parseGroups = (part) => {
+            if (!part) return [];
+            const segs = part.split(':');
+            const out = [];
+            for (let i = 0; i < segs.length; i += 1) {
+                const s = segs[i];
+                if (s.includes('.') && i === segs.length - 1) {
+                    const v4 = s.split('.').map((p) => Number(p));
+                    if (v4.length !== 4 || v4.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+                    const v4Int = (((v4[0] << 24) | (v4[1] << 16) | (v4[2] << 8) | v4[3]) >>> 0);
+                    out.push((v4Int >>> 16) & 0xffff, v4Int & 0xffff);
+                } else {
+                    if (!/^[0-9a-f]{1,4}$/.test(s)) return null;
+                    out.push(parseInt(s, 16));
+                }
+            }
+            return out;
+        };
+        const left = parseGroups(halves[0]);
+        const right = halves.length === 2 ? parseGroups(halves[1]) : [];
+        if (!left || !right) return true;
+        let groups;
+        if (halves.length === 2) {
+            const missing = 8 - (left.length + right.length);
+            if (missing < 0) return true;
+            groups = [...left, ...new Array(missing).fill(0), ...right];
+        } else {
+            if (left.length !== 8) return true;
+            groups = left;
+        }
+        let val = 0n;
+        for (const g of groups) {
+            val = (val << 16n) | BigInt(g);
+        }
+        if (val === 0n || val === 1n) return true;
+        const upper96 = val >> 32n;
+        if (upper96 === 0xffffn || upper96 === 0n || upper96 === 0x0064ff9b0000000000000000n) {
+            const low32 = Number(val & 0xffffffffn);
+            const mappedV4 = `${(low32 >>> 24) & 0xff}.${(low32 >>> 16) & 0xff}.${(low32 >>> 8) & 0xff}.${low32 & 0xff}`;
+            return isPrivateOrBlockedGatewayRotateIpv4(mappedV4);
+        }
+        if ((val >> 121n) === 0x7en) return true;
+        if ((val >> 118n) === 0x3fan) return true;
+        if ((val >> 120n) === 0xffn) return true;
+        return false;
+    }
+
+    function assertRotateUrlAllowedForGateway(rawUrl, { allowPrivateHosts = false } = {}) {
+        const trimmed = typeof rawUrl === 'string' ? rawUrl.trim() : '';
+        if (!trimmed) {
+            throw Object.assign(new Error('当前代理覆盖未配置 IP 轮换 URL'), {
+                status: 400,
+                statusCode: 400,
+                code: VAULT_ERROR_CODES.NO_ROTATE_URL || 'vault_no_rotate_url'
+            });
+        }
+        if (/[\r\n\0]/.test(trimmed) || trimmed.length > 2048) {
+            throw Object.assign(new Error('IP 轮换 URL 格式无效'), {
+                status: 400,
+                statusCode: 400,
+                code: VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid'
+            });
+        }
+        let parsed;
+        try {
+            parsed = new URL(trimmed);
+        } catch {
+            throw Object.assign(new Error('IP 轮换 URL 必须是合法的 http:// 或 https:// 地址'), {
+                status: 400,
+                statusCode: 400,
+                code: VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid'
+            });
+        }
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            throw Object.assign(new Error(`IP 轮换 URL 协议 "${parsed.protocol}" 被禁止，仅允许 http(s)`), {
+                status: 403,
+                statusCode: 403,
+                code: VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked'
+            });
+        }
+        if (!allowPrivateHosts) {
+            let host = String(parsed.hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+            if (host.startsWith('[') && host.endsWith(']')) {
+                host = host.slice(1, -1);
+            }
+            if (!host) {
+                throw Object.assign(new Error('IP 轮换 URL 缺少有效主机名'), {
+                    status: 400,
+                    statusCode: 400,
+                    code: VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid'
+                });
+            }
+            if (net.isIPv4(host)) {
+                if (isPrivateOrBlockedGatewayRotateIpv4(host)) {
+                    throw Object.assign(new Error('IP 轮换 URL 指向私有/回环/保留 IPv4 地址，已拦截以防 SSRF'), {
+                        status: 403,
+                        statusCode: 403,
+                        code: VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked'
+                    });
+                }
+            } else if (net.isIPv6(host)) {
+                if (isPrivateOrBlockedGatewayRotateIpv6(host)) {
+                    throw Object.assign(new Error('IP 轮换 URL 指向私有/回环/保留 IPv6 地址，已拦截以防 SSRF'), {
+                        status: 403,
+                        statusCode: 403,
+                        code: VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked'
+                    });
+                }
+            } else if (
+                host === 'localhost'
+                || host.endsWith('.localhost')
+                || host === 'localhost.localdomain'
+                || host.endsWith('.localhost.localdomain')
+                || host === 'ip6-localhost'
+                || host === 'ip6-loopback'
+                || host === 'metadata'
+                || host === 'metadata.google.internal'
+                || host.endsWith('.local')
+                || host.endsWith('.internal')
+            ) {
+                throw Object.assign(new Error('IP 轮换 URL 指向本地或内网域名，已拦截以防 SSRF'), {
+                    status: 403,
+                    statusCode: 403,
+                    code: VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked'
+                });
+            }
+        }
+        return trimmed;
+    }
+
+    async function executeGrantProxyRotation({
+        res,
+        vaultStore,
+        vaultRunner,
+        user,
+        ip,
+        isAdmin = false,
+        grantId = null,
+        targetUserId = null,
+        canonicalAccountId,
+        accountSummary = null,
+        grant = null,
+        auditAction
+    }) {
+        // 1) Running-session guard (pre-rotate)
+        if (canonicalAccountId && typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(canonicalAccountId)) {
+            sendJson(res, 409, {
+                error: 'session_running',
+                code: VAULT_ERROR_CODES.SESSION_RUNNING,
+                message: '该账号云端会话运行中，请先停止后再轮换 IP；轮换后将在下次启动生效'
+            });
+            return;
+        }
+
+        // 2) Load decrypted override
+        if (typeof vaultStore.getGrantProxyOverrideDecrypted !== 'function') {
+            sendJson(res, 503, { error: 'Account Vault 代理覆写读取接口未就绪', code: VAULT_ERROR_CODES.NOT_CONFIGURED });
+            return;
+        }
+        const overrideRec = await vaultStore.getGrantProxyOverrideDecrypted({
+            userId: targetUserId,
+            accountId: canonicalAccountId,
+            grantId: grantId || grant?.id || null
+        });
+        const overrideProxy = extractOverrideProxyFromRecord(overrideRec);
+        const effectiveGrantId = grantId || overrideRec?.grantId || grant?.id || null;
+        const effectiveAccountId = overrideRec?.accountId || canonicalAccountId;
+        const effectiveUserId = overrideRec?.userId || targetUserId;
+        const previousIp = overrideRec?.meta?.lastProbe?.ip
+            || grant?.proxyOverride?.lastProbe?.ip
+            || null;
+
+        if (overrideProxy && String(overrideProxy.type || overrideProxy.kind || '').trim().toLowerCase() === 'wireguard') {
+            sendJson(res, 422, {
+                error: 'wireguard_unsupported',
+                code: VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported',
+                message: VAULT_WIREGUARD_UNSUPPORTED_MESSAGE
+            });
+            return;
+        }
+
+        const rawRotateUrl = typeof overrideProxy?.ipRotationUrl === 'string'
+            ? overrideProxy.ipRotationUrl.trim()
+            : '';
+        if (!overrideProxy || !rawRotateUrl) {
+            sendJson(res, 400, {
+                error: 'no_rotate_url',
+                code: VAULT_ERROR_CODES.NO_ROTATE_URL || 'vault_no_rotate_url',
+                message: '当前代理覆盖未配置 IP 轮换 URL'
+            });
+            return;
+        }
+
+        const redactedRotateUrl = redactUrlForAudit(rawRotateUrl);
+        const auditTarget = isAdmin ? (effectiveGrantId || effectiveAccountId) : effectiveAccountId;
+
+        const recordFailedRotationBestEffort = async (httpStatus, errorMsg) => {
+            if (typeof vaultStore.recordGrantProxyRotation !== 'function') return;
+            try {
+                await vaultStore.recordGrantProxyRotation({
+                    userId: effectiveUserId,
+                    accountId: effectiveAccountId,
+                    grantId: effectiveGrantId,
+                    probeResult: null,
+                    rotationResult: {
+                        ok: false,
+                        status: httpStatus,
+                        rotatedAt: new Date().toISOString(),
+                        previousIp,
+                        error: sanitizeRotateErrorMessage(errorMsg)
+                    },
+                    geoCompatible: null,
+                    actor: user.username || user.id,
+                    ip,
+                    isAdmin
+                });
+            } catch {
+                // Never mask the rotation failure HTTP response
+            }
+        };
+
+        // 3) Strict SSRF check on ipRotationUrl
+        try {
+            assertRotateUrlAllowedForGateway(rawRotateUrl, {
+                allowPrivateHosts: Boolean(allowPrivateProxyHosts)
+            });
+        } catch (ssrfErr) {
+            const isSsrf = ssrfErr?.status === 403 || ssrfErr?.code === (VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked');
+            const errMsg = sanitizeRotateErrorMessage(ssrfErr?.message || (isSsrf ? 'IP 轮换 URL 命中 SSRF 安全策略，已拦截' : 'IP 轮换 URL 格式无效'));
+            const errCode = isSsrf
+                ? (VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked')
+                : (VAULT_ERROR_CODES.PROXY_INVALID || 'vault_proxy_invalid');
+            await recordFailedRotationBestEffort(isSsrf ? 403 : 400, errMsg);
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: auditAction,
+                target: auditTarget,
+                detail: {
+                    grantId: effectiveGrantId,
+                    userId: effectiveUserId,
+                    accountId: effectiveAccountId,
+                    previousIp,
+                    newIp: null,
+                    newCountry: null,
+                    ok: false,
+                    httpStatus: isSsrf ? 403 : 400,
+                    geoCompatible: null,
+                    errorCode: errCode,
+                    redactedRotateUrl
+                }
+            });
+            sendJson(res, isSsrf ? 403 : 400, {
+                error: isSsrf ? 'ssrf_blocked' : 'proxy_invalid',
+                code: errCode,
+                message: errMsg
+            });
+            return;
+        }
+
+        // 4) Execute manual proxy IP rotation via runner
+        if (typeof vaultRunner?.rotateProxy !== 'function') {
+            sendJson(res, 503, { error: 'Account Vault IP 轮换运行器未就绪', code: VAULT_ERROR_CODES.NOT_CONFIGURED });
+            return;
+        }
+        let rawRot = null;
+        try {
+            rawRot = await vaultRunner.rotateProxy(rawRotateUrl);
+        } catch (rotErr) {
+            if (rotErr?.status === 503 || rotErr?.code === VAULT_ERROR_CODES.NOT_CONFIGURED) {
+                sendVaultApiError(res, rotErr);
+                return;
+            }
+            const isSsrf = (
+                rotErr?.status === 403
+                || rotErr?.statusCode === 403
+                || rotErr?.code === (VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked')
+                || rotErr?.code === 'ssrf_blocked'
+            );
+            const rotHttpStatus = Number.isInteger(rotErr?.httpStatus)
+                ? rotErr.httpStatus
+                : (isSsrf ? 403 : null);
+            const sanitizedMsg = sanitizeRotateErrorMessage(
+                rotErr?.message || (isSsrf ? 'IP 轮换 URL 命中 SSRF 安全策略，已拦截' : 'IP 轮换请求失败')
+            );
+            const errCode = isSsrf
+                ? (VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked')
+                : (VAULT_ERROR_CODES.PROXY_ROTATE_FAILED || 'vault_proxy_rotate_failed');
+            await recordFailedRotationBestEffort(rotHttpStatus, sanitizedMsg);
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: auditAction,
+                target: auditTarget,
+                detail: {
+                    grantId: effectiveGrantId,
+                    userId: effectiveUserId,
+                    accountId: effectiveAccountId,
+                    previousIp,
+                    newIp: null,
+                    newCountry: null,
+                    ok: false,
+                    httpStatus: rotHttpStatus,
+                    geoCompatible: null,
+                    errorCode: errCode,
+                    redactedRotateUrl
+                }
+            });
+            if (isSsrf) {
+                sendJson(res, 403, {
+                    error: 'ssrf_blocked',
+                    code: errCode,
+                    message: sanitizedMsg
+                });
+                return;
+            }
+            sendJson(res, 502, {
+                error: 'proxy_rotate_failed',
+                code: errCode,
+                status: rotHttpStatus,
+                message: sanitizedMsg
+            });
+            return;
+        }
+
+        if (
+            rawRot?.code === (VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked')
+            || rawRot?.code === 'ssrf_blocked'
+            || rawRot?.errorCode === (VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked')
+            || rawRot?.errorCode === 'ssrf_blocked'
+        ) {
+            const sanitizedMsg = sanitizeRotateErrorMessage(rawRot?.error || rawRot?.message || 'IP 轮换 URL 命中 SSRF 安全策略，已拦截');
+            const errCode = VAULT_ERROR_CODES.SSRF_BLOCKED || 'vault_ssrf_blocked';
+            await recordFailedRotationBestEffort(403, sanitizedMsg);
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: auditAction,
+                target: auditTarget,
+                detail: {
+                    grantId: effectiveGrantId,
+                    userId: effectiveUserId,
+                    accountId: effectiveAccountId,
+                    previousIp,
+                    newIp: null,
+                    newCountry: null,
+                    ok: false,
+                    httpStatus: 403,
+                    geoCompatible: null,
+                    errorCode: errCode,
+                    redactedRotateUrl
+                }
+            });
+            sendJson(res, 403, {
+                error: 'ssrf_blocked',
+                code: errCode,
+                message: sanitizedMsg
+            });
+            return;
+        }
+
+        if (!rawRot?.ok) {
+            const rotHttpStatus = Number.isInteger(rawRot?.status) ? rawRot.status : null;
+            const sanitizedMsg = sanitizeRotateErrorMessage(rawRot?.error || rawRot?.message || 'IP 轮换请求失败');
+            const errCode = VAULT_ERROR_CODES.PROXY_ROTATE_FAILED || 'vault_proxy_rotate_failed';
+            await recordFailedRotationBestEffort(rotHttpStatus, sanitizedMsg);
+            cloudDb.appendAudit({
+                userId: user.id,
+                username: user.username,
+                ip,
+                action: auditAction,
+                target: auditTarget,
+                detail: {
+                    grantId: effectiveGrantId,
+                    userId: effectiveUserId,
+                    accountId: effectiveAccountId,
+                    previousIp,
+                    newIp: null,
+                    newCountry: null,
+                    ok: false,
+                    httpStatus: rotHttpStatus,
+                    geoCompatible: null,
+                    errorCode: errCode,
+                    redactedRotateUrl
+                }
+            });
+            sendJson(res, 502, {
+                error: 'proxy_rotate_failed',
+                code: errCode,
+                status: rotHttpStatus,
+                message: sanitizedMsg
+            });
+            return;
+        }
+
+        // 5) Post-rotate TOCTOU running-session guard
+        if (effectiveAccountId && typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(effectiveAccountId)) {
+            sendJson(res, 409, {
+                error: 'session_running',
+                code: VAULT_ERROR_CODES.SESSION_RUNNING,
+                message: '该账号云端会话运行中，请先停止后再轮换 IP；轮换后将在下次启动生效'
+            });
+            return;
+        }
+
+        // 6) Mandatory post-rotation exit re-probe
+        let rawProbe = null;
+        try {
+            rawProbe = await vaultRunner.probeProxy(overrideProxy);
+        } catch (probeErr) {
+            if (probeErr?.status === 503 || probeErr?.code === VAULT_ERROR_CODES.NOT_CONFIGURED) {
+                sendVaultApiError(res, probeErr);
+                return;
+            }
+            if (probeErr?.code === (VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported')) {
+                sendVaultApiError(res, probeErr);
+                return;
+            }
+            rawProbe = {
+                ok: false,
+                ip: null,
+                country: null,
+                city: null,
+                region: null,
+                timezone: null,
+                org: null,
+                latencyMs: null,
+                checkedAt: new Date().toISOString(),
+                error: sanitizeRotateErrorMessage(probeErr?.message || '轮换后代理出口探测失败')
+            };
+        }
+        const probe = sanitizeGatewayProbeResult(rawProbe) || {
+            ok: false,
+            ip: null,
+            country: null,
+            city: null,
+            region: null,
+            timezone: null,
+            org: null,
+            latencyMs: null,
+            checkedAt: new Date().toISOString(),
+            error: '轮换后代理出口探测失败'
+        };
+
+        // 7) Check geo compatibility against account ProfileSpecV2 / exitCountry
+        let resolvedAccountSummary = accountSummary;
+        if (!resolvedAccountSummary && effectiveAccountId && typeof vaultStore.getAccount === 'function') {
+            try {
+                resolvedAccountSummary = await vaultStore.getAccount(effectiveAccountId);
+            } catch {}
+        }
+        const expectedCountry = await resolveExpectedCountryForAccount(
+            vaultStore,
+            effectiveAccountId,
+            resolvedAccountSummary
+        );
+        const actualCountry = normalizeIsoCountry2(probe.country);
+        const allowProxyGeoMismatch = Boolean(
+            overrideRec?.allowProxyGeoMismatch
+            ?? grant?.allowProxyGeoMismatch
+            ?? false
+        );
+        const geoCompatible = Boolean(
+            !expectedCountry
+            || !actualCountry
+            || actualCountry === expectedCountry
+        );
+
+        // 8) Persist updated lastProbe + lastRotatedAt + lastRotationStatus (NEVER wiping encrypted password)
+        const rotatedAt = rawRot?.rotatedAt ? String(rawRot.rotatedAt) : new Date().toISOString();
+        const rotHttpStatus = Number.isInteger(rawRot?.status) ? rawRot.status : 200;
+        let updatedOverrideMeta = overrideRec?.meta || null;
+        if (typeof vaultStore.recordGrantProxyRotation === 'function') {
+            const recorded = await vaultStore.recordGrantProxyRotation({
+                userId: effectiveUserId,
+                accountId: effectiveAccountId,
+                grantId: effectiveGrantId,
+                probeResult: probe,
+                rotationResult: {
+                    ok: true,
+                    status: rotHttpStatus,
+                    rotatedAt,
+                    previousIp,
+                    newIp: probe.ip || null,
+                    newCountry: actualCountry || null,
+                    geoCompatible,
+                    error: null
+                },
+                geoCompatible,
+                actor: user.username || user.id,
+                ip,
+                isAdmin
+            });
+            if (recorded?.proxyOverride) {
+                updatedOverrideMeta = recorded.proxyOverride;
+            }
+        }
+
+        // 9) Write redacted gateway audit log
+        cloudDb.appendAudit({
+            userId: user.id,
+            username: user.username,
+            ip,
+            action: auditAction,
+            target: auditTarget,
+            detail: {
+                grantId: effectiveGrantId,
+                userId: effectiveUserId,
+                accountId: effectiveAccountId,
+                previousIp,
+                newIp: probe.ip || null,
+                newCountry: actualCountry || null,
+                ok: true,
+                httpStatus: rotHttpStatus,
+                geoCompatible,
+                redactedRotateUrl
+            }
+        });
+
+        // 10) Return structured rotation + re-probe response (no-store)
+        sendJson(
+            res,
+            200,
+            {
+                ok: true,
+                rotated: true,
+                rotation: {
+                    ok: true,
+                    status: rotHttpStatus,
+                    rotatedAt
+                },
+                previousIp,
+                probe,
+                geoCompatible,
+                expectedCountry,
+                actualCountry,
+                allowProxyGeoMismatch,
+                proxyOverride: updatedOverrideMeta
+            },
+            { 'Cache-Control': 'no-store', Pragma: 'no-cache' }
+        );
+    }
+
+    function normalizeIsoCountry2(raw) {
+        const s = typeof raw === 'string' ? raw.trim().toUpperCase() : '';
+        return /^[A-Z]{2}$/.test(s) ? s : null;
+    }
+
+    function sanitizeGatewayProbeResult(probe) {
+        if (!probe || typeof probe !== 'object' || Array.isArray(probe)) return null;
+        const latencyMs = Number(probe.latencyMs);
+        const rawErr = probe.error ? String(probe.error).replace(/((?:socks5h?|https?):\/\/[^:@\s/]+:)([^@\s/]+)(@)/gi, '$1[REDACTED]$3').slice(0, 300) : null;
+        return {
+            ok: Boolean(probe.ok),
+            ip: probe.ip ? String(probe.ip).trim() : null,
+            country: normalizeIsoCountry2(probe.country),
+            city: probe.city ? String(probe.city).trim() : null,
+            region: probe.region ? String(probe.region).trim() : null,
+            timezone: probe.timezone ? String(probe.timezone).trim() : null,
+            org: probe.org ? String(probe.org).trim() : null,
+            latencyMs: Number.isFinite(latencyMs) ? latencyMs : null,
+            checkedAt: probe.checkedAt ? String(probe.checkedAt) : new Date().toISOString(),
+            error: probe.ok ? null : rawErr
+        };
+    }
+
+    async function resolveExpectedCountryForAccount(vaultStore, canonicalAccountId, accountSummary) {
+        const primaryDeviceId = accountSummary?.primaryDeviceId
+            || accountSummary?.primary_device_id
+            || accountSummary?.device?.primaryNativeProfileId
+            || null;
+        if (primaryDeviceId && typeof vaultStore?.pullDeviceBundle === 'function') {
+            try {
+                const bundle = await vaultStore.pullDeviceBundle({
+                    accountIdOrEmail: canonicalAccountId,
+                    deviceId: primaryDeviceId,
+                    machineId: 'cloud-gateway-probe',
+                    actor: 'system'
+                });
+                const spec = bundle?.profileSpec || bundle?.device?.profileSpec || null;
+                const specCountry = normalizeIsoCountry2(
+                    spec?.immutable?.country
+                    || spec?.country
+                    || spec?.resolvedGeolocation?.country
+                );
+                if (specCountry) return specCountry;
+            } catch {
+                // Fall back to accountSummary.exitCountry if device bundle is unavailable
+            }
+        }
+        return normalizeIsoCountry2(
+            accountSummary?.exitCountry
+            || accountSummary?.exit_country
+            || accountSummary?.exit?.country
+        );
+    }
+
+    function extractOverrideProxyFromRecord(record) {
+        if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+        if (record.proxy && typeof record.proxy === 'object' && !Array.isArray(record.proxy)) {
+            return record.proxy;
+        }
+        if (record.type || record.kind) {
+            return record;
+        }
+        return null;
     }
 
     async function requireVaultStore(res) {
@@ -1666,6 +2327,9 @@ export function createCloudGateway({
         internalToken: effectiveInternalToken,
         usedDisplays,
         disableDirectEgress,
+        probeProxyImpl,
+        rotateProxyImpl,
+        allowPrivateProxyHosts,
         onAudit: (ev) => cloudDb.appendAudit(ev),
         onSessionCountChange: () => {
             try { updater?.notifyStreamCountChanged?.(getTotalActiveStreamCount()); } catch {}
@@ -2391,6 +3055,504 @@ export function createCloudGateway({
                 });
                 const items = Array.isArray(result?.items) ? result.items : (Array.isArray(result) ? result : []);
                 sendJson(res, 200, { ok: true, items });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const wsAccountRevealMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/reveal$/);
+        if (wsAccountRevealMatch && req.method === 'POST') {
+            const accountId = decodeRouteParam(wsAccountRevealMatch[1], '账号 ID');
+            const body = await readJsonBody(req).catch(() => ({}));
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            if (typeof vaultStore.revealWorkspaceCredentials !== 'function') {
+                sendJson(res, 503, { error: 'Account Vault 凭据查看接口未就绪', code: VAULT_ERROR_CODES.NOT_CONFIGURED });
+                return;
+            }
+            try {
+                const reason = body?.reason !== undefined && body?.reason !== null
+                    ? String(body.reason).trim().slice(0, 200)
+                    : null;
+                const revealed = await vaultStore.revealWorkspaceCredentials({
+                    userId: user.id,
+                    accountId,
+                    fields: body?.fields,
+                    reason,
+                    actor: user.username || user.id,
+                    ip,
+                    isAdmin: isAdminUser
+                });
+                const auditFields = revealed?.fields && typeof revealed.fields === 'object'
+                    ? Object.keys(revealed.fields).map((f) => String(f).slice(0, 32))
+                    : [];
+                cloudDb.appendAudit({
+                    userId: user.id,
+                    username: user.username,
+                    ip,
+                    action: 'workspace.credentials.reveal',
+                    target: revealed?.accountId || accountId,
+                    detail: {
+                        fields: auditFields,
+                        reason
+                    }
+                });
+                sendJson(
+                    res,
+                    200,
+                    { ok: true, ...revealed },
+                    { 'Cache-Control': 'no-store', Pragma: 'no-cache' }
+                );
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const wsAccountProxyTestMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/proxy\/test$/);
+        if (wsAccountProxyTestMatch && req.method === 'POST') {
+            const accountId = decodeRouteParam(wsAccountProxyTestMatch[1], '账号 ID');
+            const body = await readJsonBody(req).catch(() => ({}));
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            try {
+                const grantCheck = typeof vaultStore.checkUserAccountGrant === 'function'
+                    ? await vaultStore.checkUserAccountGrant({
+                        userId: user.id,
+                        accountId,
+                        requiredPerm: 'view'
+                    })
+                    : null;
+                let accountSummary = grantCheck?.account || null;
+                let grant = grantCheck?.grant || null;
+                if (!grantCheck?.allowed) {
+                    if (isAdminUser && typeof vaultStore.getAccount === 'function') {
+                        accountSummary = await vaultStore.getAccount(accountId);
+                        if (!accountSummary) {
+                            sendJson(res, 404, { error: '账号不存在', code: VAULT_ERROR_CODES.NOT_FOUND });
+                            return;
+                        }
+                    } else {
+                        const isExpired = grantCheck?.code === VAULT_ERROR_CODES.GRANT_EXPIRED || grantCheck?.reason === 'expired';
+                        sendJson(res, isExpired ? 410 : 403, {
+                            error: isExpired ? '该账号的授权已过期' : '无权测试该账号的代理配置',
+                            code: grantCheck?.code || (isExpired ? VAULT_ERROR_CODES.GRANT_EXPIRED : VAULT_ERROR_CODES.GRANT_FORBIDDEN)
+                        });
+                        return;
+                    }
+                }
+                const canonicalAccountId = accountSummary?.id || accountId;
+                const existingRec = typeof vaultStore.getGrantProxyOverrideDecrypted === 'function'
+                    ? await vaultStore.getGrantProxyOverrideDecrypted({
+                        userId: user.id,
+                        accountId: canonicalAccountId,
+                        grantId: grant?.id || null
+                    })
+                    : null;
+                const existingProxy = extractOverrideProxyFromRecord(existingRec);
+
+                let resolvedProxy = null;
+                if (body?.useSaved === true) {
+                    if (!existingProxy) {
+                        sendJson(res, 404, { error: '该账号尚未保存自定义代理配置', code: VAULT_ERROR_CODES.NOT_FOUND });
+                        return;
+                    }
+                    if (String(existingProxy.type || existingProxy.kind || '').trim().toLowerCase() === 'wireguard') {
+                        sendJson(res, 422, {
+                            error: 'wireguard_unsupported',
+                            code: VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported',
+                            message: VAULT_WIREGUARD_UNSUPPORTED_MESSAGE
+                        });
+                        return;
+                    }
+                    resolvedProxy = existingProxy;
+                } else {
+                    const normalized = normalizeAndValidateProxyOverride(body, {
+                        allowPrivateHosts: Boolean(allowPrivateProxyHosts)
+                    });
+                    resolvedProxy = { ...normalized };
+                    if (normalized.type !== 'wireguard' && normalized.keepExistingPassword && !normalized.password) {
+                        if (existingProxy?.password) {
+                            resolvedProxy.password = existingProxy.password;
+                        }
+                    }
+                    if (normalized.type === 'wireguard' && normalized.keepExistingWireguardConfig && !normalized.wireguardConfig) {
+                        if (!existingProxy?.wireguardConfig) {
+                            sendJson(res, 400, {
+                                error: '没有可复用的已保存 WireGuard 配置，请重新填写',
+                                code: VAULT_ERROR_CODES.PROXY_INVALID
+                            });
+                            return;
+                        }
+                        resolvedProxy.wireguardConfig = existingProxy.wireguardConfig;
+                        resolvedProxy.host = existingProxy.host || normalized.host;
+                        resolvedProxy.port = existingProxy.port || normalized.port;
+                    }
+                }
+
+                const vaultRunner = getVaultStreamRunner();
+                const expectedCountry = await resolveExpectedCountryForAccount(vaultStore, canonicalAccountId, accountSummary);
+                const allowProxyGeoMismatch = Boolean(grant?.allowProxyGeoMismatch ?? existingRec?.allowProxyGeoMismatch ?? false);
+
+                let rawProbe = null;
+                try {
+                    rawProbe = await vaultRunner.probeProxy(resolvedProxy);
+                } catch (probeErr) {
+                    if (
+                        probeErr?.status === 503
+                        || probeErr?.code === VAULT_ERROR_CODES.NOT_CONFIGURED
+                        || probeErr?.code === (VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported')
+                    ) {
+                        sendVaultApiError(res, probeErr);
+                        return;
+                    }
+                    rawProbe = {
+                        ok: false,
+                        ip: null,
+                        country: null,
+                        city: null,
+                        region: null,
+                        timezone: null,
+                        org: null,
+                        latencyMs: null,
+                        checkedAt: new Date().toISOString(),
+                        error: probeErr?.message || '代理连通性探测失败'
+                    };
+                }
+                if (rawProbe?.errorCode === (VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported')) {
+                    sendJson(res, 422, {
+                        error: 'wireguard_unsupported',
+                        code: VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported',
+                        message: rawProbe?.error || VAULT_WIREGUARD_UNSUPPORTED_MESSAGE
+                    });
+                    return;
+                }
+                const probe = sanitizeGatewayProbeResult(rawProbe) || {
+                    ok: false,
+                    ip: null,
+                    country: null,
+                    city: null,
+                    region: null,
+                    timezone: null,
+                    org: null,
+                    latencyMs: null,
+                    checkedAt: new Date().toISOString(),
+                    error: '代理连通性探测失败'
+                };
+                const actualCountry = normalizeIsoCountry2(probe.country);
+                const geoCompatible = Boolean(
+                    !expectedCountry
+                    || !actualCountry
+                    || actualCountry === expectedCountry
+                );
+
+                sendJson(
+                    res,
+                    200,
+                    {
+                        ok: Boolean(probe.ok),
+                        ip: probe.ip,
+                        country: actualCountry,
+                        city: probe.city,
+                        region: probe.region,
+                        timezone: probe.timezone,
+                        org: probe.org,
+                        latencyMs: probe.latencyMs,
+                        checkedAt: probe.checkedAt,
+                        geoCompatible,
+                        expectedCountry,
+                        allowProxyGeoMismatch,
+                        error: probe.ok ? null : (probe.error || '代理连通性探测失败')
+                    },
+                    { 'Cache-Control': 'no-store', Pragma: 'no-cache' }
+                );
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const wsAccountProxyRotateMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/proxy\/rotate$/);
+        if (wsAccountProxyRotateMatch && req.method === 'POST') {
+            const accountId = decodeRouteParam(wsAccountProxyRotateMatch[1], '账号 ID');
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            try {
+                const grantCheck = await vaultStore.checkUserAccountGrant({
+                    userId: user.id,
+                    accountId,
+                    requiredPerm: 'launch_cloud'
+                });
+                if (!grantCheck?.allowed) {
+                    const isExpired = grantCheck?.code === VAULT_ERROR_CODES.GRANT_EXPIRED || grantCheck?.reason === 'expired';
+                    sendJson(res, isExpired ? 410 : 403, {
+                        error: isExpired ? '该账号的授权已过期' : '无权轮换该账号的代理 IP',
+                        code: grantCheck?.code || (isExpired ? VAULT_ERROR_CODES.GRANT_EXPIRED : VAULT_ERROR_CODES.GRANT_FORBIDDEN)
+                    });
+                    return;
+                }
+                const canonicalAccountId = grantCheck.account?.id || accountId;
+                const vaultRunner = getVaultStreamRunner();
+                await executeGrantProxyRotation({
+                    res,
+                    vaultStore,
+                    vaultRunner,
+                    user,
+                    ip,
+                    isAdmin: false,
+                    grantId: grantCheck.grant?.id || null,
+                    targetUserId: user.id,
+                    canonicalAccountId,
+                    accountSummary: grantCheck.account || null,
+                    grant: grantCheck.grant || null,
+                    auditAction: 'workspace.proxy_override.rotate'
+                });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const wsAccountProxyMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/proxy$/);
+        if (wsAccountProxyMatch && req.method === 'PUT') {
+            const accountId = decodeRouteParam(wsAccountProxyMatch[1], '账号 ID');
+            const body = await readJsonBody(req).catch(() => ({}));
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            if (typeof vaultStore.setGrantProxyOverride !== 'function') {
+                sendJson(res, 503, { error: 'Account Vault 代理覆写接口未就绪', code: VAULT_ERROR_CODES.NOT_CONFIGURED });
+                return;
+            }
+            try {
+                const grantCheck = await vaultStore.checkUserAccountGrant({
+                    userId: user.id,
+                    accountId,
+                    requiredPerm: 'launch_cloud'
+                });
+                if (!grantCheck?.allowed) {
+                    const isExpired = grantCheck?.code === VAULT_ERROR_CODES.GRANT_EXPIRED || grantCheck?.reason === 'expired';
+                    sendJson(res, isExpired ? 410 : 403, {
+                        error: isExpired ? '该账号的授权已过期' : '无权修改该账号的代理配置',
+                        code: grantCheck?.code || (isExpired ? VAULT_ERROR_CODES.GRANT_EXPIRED : VAULT_ERROR_CODES.GRANT_FORBIDDEN)
+                    });
+                    return;
+                }
+                const canonicalAccountId = grantCheck.account?.id || accountId;
+                const vaultRunner = getVaultStreamRunner();
+                if (typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(canonicalAccountId)) {
+                    sendJson(res, 409, {
+                        error: 'session_running',
+                        code: VAULT_ERROR_CODES.SESSION_RUNNING,
+                        message: '该账号云端会话运行中，请先停止后再修改代理；修改将在下次启动生效'
+                    });
+                    return;
+                }
+
+                const normalized = normalizeAndValidateProxyOverride(body, {
+                    allowPrivateHosts: Boolean(allowPrivateProxyHosts)
+                });
+                const existingRec = typeof vaultStore.getGrantProxyOverrideDecrypted === 'function'
+                    ? await vaultStore.getGrantProxyOverrideDecrypted({
+                        userId: user.id,
+                        accountId: canonicalAccountId,
+                        grantId: grantCheck.grant?.id || null
+                    })
+                    : null;
+                const existingProxy = extractOverrideProxyFromRecord(existingRec);
+
+                const probeTarget = { ...normalized };
+                if (normalized.type !== 'wireguard' && normalized.keepExistingPassword && !normalized.password) {
+                    if (existingProxy?.password) {
+                        probeTarget.password = existingProxy.password;
+                    }
+                }
+                if (normalized.type === 'wireguard' && normalized.keepExistingWireguardConfig && !normalized.wireguardConfig) {
+                    if (!existingProxy?.wireguardConfig) {
+                        sendJson(res, 400, {
+                            error: '没有可复用的已保存 WireGuard 配置，请重新填写',
+                            code: VAULT_ERROR_CODES.PROXY_INVALID
+                        });
+                        return;
+                    }
+                    probeTarget.wireguardConfig = existingProxy.wireguardConfig;
+                    probeTarget.host = existingProxy.host || normalized.host;
+                    probeTarget.port = existingProxy.port || normalized.port;
+                }
+
+                // Mandatory tp5 connectivity probe before saving
+                let rawProbe = null;
+                try {
+                    rawProbe = await vaultRunner.probeProxy(probeTarget);
+                } catch (probeErr) {
+                    if (
+                        probeErr?.status === 503
+                        || probeErr?.code === VAULT_ERROR_CODES.NOT_CONFIGURED
+                        || probeErr?.code === (VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported')
+                    ) {
+                        sendVaultApiError(res, probeErr);
+                        return;
+                    }
+                    sendJson(res, 422, {
+                        error: 'proxy_unreachable',
+                        code: VAULT_ERROR_CODES.PROXY_UNREACHABLE,
+                        message: probeErr?.message || '代理连通性探测失败，未保存',
+                        probe: null
+                    });
+                    return;
+                }
+
+                if (rawProbe?.errorCode === (VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported')) {
+                    sendJson(res, 422, {
+                        error: 'wireguard_unsupported',
+                        code: VAULT_ERROR_CODES.WIREGUARD_UNSUPPORTED || 'vault_wireguard_unsupported',
+                        message: rawProbe?.error || VAULT_WIREGUARD_UNSUPPORTED_MESSAGE
+                    });
+                    return;
+                }
+                const safeProbe = sanitizeGatewayProbeResult(rawProbe);
+                if (rawProbe?.errorCode === VAULT_ERROR_CODES.PROXY_INVALID) {
+                    sendJson(res, 400, {
+                        error: 'proxy_invalid',
+                        code: VAULT_ERROR_CODES.PROXY_INVALID,
+                        message: safeProbe?.error || '代理地址无效或命中安全限制',
+                        probe: safeProbe
+                    });
+                    return;
+                }
+                if (!safeProbe?.ok || !safeProbe?.ip) {
+                    sendJson(res, 422, {
+                        error: 'proxy_unreachable',
+                        code: VAULT_ERROR_CODES.PROXY_UNREACHABLE,
+                        message: safeProbe?.error || '代理连通性探测失败，未保存',
+                        probe: safeProbe
+                    });
+                    return;
+                }
+
+                // Fail-closed geo consistency check at save time
+                const expectedCountry = await resolveExpectedCountryForAccount(vaultStore, canonicalAccountId, grantCheck.account);
+                const actualCountry = normalizeIsoCountry2(safeProbe.country);
+                const allowProxyGeoMismatch = Boolean(grantCheck.grant?.allowProxyGeoMismatch ?? existingRec?.allowProxyGeoMismatch ?? false);
+                if (expectedCountry && actualCountry && actualCountry !== expectedCountry && !allowProxyGeoMismatch) {
+                    sendJson(res, 409, {
+                        error: 'proxy_geo_mismatch',
+                        code: VAULT_ERROR_CODES.PROXY_GEO_MISMATCH,
+                        message: `代理出口国家 (${actualCountry}) 与账号归属国家 (${expectedCountry}) 不一致，未保存；如需跨区请联系管理员放行`,
+                        expectedCountry,
+                        actualCountry,
+                        probe: safeProbe
+                    });
+                    return;
+                }
+
+                // Re-check running session guard after probe (TOCTOU protection)
+                if (typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(canonicalAccountId)) {
+                    sendJson(res, 409, {
+                        error: 'session_running',
+                        code: VAULT_ERROR_CODES.SESSION_RUNNING,
+                        message: '该账号云端会话运行中，请先停止后再修改代理；修改将在下次启动生效'
+                    });
+                    return;
+                }
+
+                const saved = await vaultStore.setGrantProxyOverride({
+                    userId: user.id,
+                    accountId: canonicalAccountId,
+                    grantId: grantCheck.grant?.id || null,
+                    proxyConfig: normalized,
+                    probeResult: safeProbe,
+                    keepExistingPassword: Boolean(normalized.keepExistingPassword),
+                    keepExistingWireguardConfig: Boolean(normalized.keepExistingWireguardConfig),
+                    allowPrivateHosts: Boolean(allowPrivateProxyHosts),
+                    actor: user.username || user.id,
+                    ip,
+                    isAdmin: isAdminUser
+                });
+
+                cloudDb.appendAudit({
+                    userId: user.id,
+                    username: user.username,
+                    ip,
+                    action: 'workspace.proxy_override.set',
+                    target: canonicalAccountId,
+                    detail: {
+                        grantId: grantCheck.grant?.id || saved?.grantId || null,
+                        type: normalized.type,
+                        host: probeTarget.host || null,
+                        port: probeTarget.port || null,
+                        exitIp: safeProbe.ip || null,
+                        exitCountry: actualCountry || null,
+                        ipRotationUrl: normalized.ipRotationUrl ? redactUrlForAudit(normalized.ipRotationUrl) : null,
+                        ipCheckUrl: normalized.ipCheckUrl ? redactUrlForAudit(normalized.ipCheckUrl) : null
+                    }
+                });
+
+                sendJson(res, 200, {
+                    ok: true,
+                    proxyOverride: saved?.proxyOverride ?? saved,
+                    probe: safeProbe
+                });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        if (wsAccountProxyMatch && req.method === 'DELETE') {
+            const accountId = decodeRouteParam(wsAccountProxyMatch[1], '账号 ID');
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            if (typeof vaultStore.clearGrantProxyOverride !== 'function') {
+                sendJson(res, 503, { error: 'Account Vault 代理清除接口未就绪', code: VAULT_ERROR_CODES.NOT_CONFIGURED });
+                return;
+            }
+            try {
+                const grantCheck = await vaultStore.checkUserAccountGrant({
+                    userId: user.id,
+                    accountId,
+                    requiredPerm: 'view'
+                });
+                if (!grantCheck?.allowed) {
+                    const isExpired = grantCheck?.code === VAULT_ERROR_CODES.GRANT_EXPIRED || grantCheck?.reason === 'expired';
+                    sendJson(res, isExpired ? 410 : 403, {
+                        error: isExpired ? '该账号的授权已过期' : '无权清除该账号的代理配置',
+                        code: grantCheck?.code || (isExpired ? VAULT_ERROR_CODES.GRANT_EXPIRED : VAULT_ERROR_CODES.GRANT_FORBIDDEN)
+                    });
+                    return;
+                }
+                const canonicalAccountId = grantCheck.account?.id || accountId;
+                const vaultRunner = getVaultStreamRunner();
+                if (typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(canonicalAccountId)) {
+                    sendJson(res, 409, {
+                        error: 'session_running',
+                        code: VAULT_ERROR_CODES.SESSION_RUNNING,
+                        message: '该账号云端会话运行中，请先停止后再修改代理；修改将在下次启动生效'
+                    });
+                    return;
+                }
+
+                await vaultStore.clearGrantProxyOverride({
+                    userId: user.id,
+                    accountId: canonicalAccountId,
+                    grantId: grantCheck.grant?.id || null,
+                    actor: user.username || user.id,
+                    ip,
+                    isAdmin: false
+                });
+
+                cloudDb.appendAudit({
+                    userId: user.id,
+                    username: user.username,
+                    ip,
+                    action: 'workspace.proxy_override.clear',
+                    target: canonicalAccountId,
+                    detail: {
+                        grantId: grantCheck.grant?.id || null
+                    }
+                });
+
+                sendJson(res, 200, { ok: true, cleared: true });
             } catch (err) {
                 sendVaultApiError(res, err);
             }
@@ -3430,6 +4592,7 @@ export function createCloudGateway({
                     ...(body.maxSessionMinutes !== undefined ? { maxSessionMinutes: body.maxSessionMinutes } : {}),
                     ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt } : {}),
                     ...(body.note !== undefined ? { note: body.note } : {}),
+                    ...(body.allowProxyGeoMismatch !== undefined ? { allowProxyGeoMismatch: Boolean(body.allowProxyGeoMismatch) } : {}),
                     actor: user.username || user.id,
                     ip
                 });
@@ -3446,10 +4609,120 @@ export function createCloudGateway({
                         accountIds: grants.map((g) => g.accountId),
                         count: grants.length,
                         maxSessionMinutes: body.maxSessionMinutes ?? null,
-                        expiresAt: body.expiresAt ?? null
+                        expiresAt: body.expiresAt ?? null,
+                        allowProxyGeoMismatch: body.allowProxyGeoMismatch !== undefined ? Boolean(body.allowProxyGeoMismatch) : undefined
                     }
                 });
                 sendJson(res, 200, { ok: true, grants });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const adminAccountGrantProxyRotateMatch = pathname.match(/^\/api\/admin\/account-grants\/([^/]+)\/proxy\/rotate$/);
+        if (adminAccountGrantProxyRotateMatch && req.method === 'POST') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可轮换账号授权代理 IP' });
+                return;
+            }
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            const grantId = decodeRouteParam(adminAccountGrantProxyRotateMatch[1], '授权 ID');
+            try {
+                let targetGrant = null;
+                if (typeof vaultStore.getAccountGrantById === 'function') {
+                    targetGrant = await vaultStore.getAccountGrantById(grantId);
+                } else if (typeof vaultStore.listAccountGrants === 'function') {
+                    const listed = await vaultStore.listAccountGrants({ includeRevoked: false, limit: 1000 });
+                    const grants = Array.isArray(listed?.grants) ? listed.grants : (Array.isArray(listed) ? listed : []);
+                    targetGrant = grants.find((g) => g && g.id === grantId) || null;
+                }
+                if (!targetGrant) {
+                    sendJson(res, 404, { error: '授权记录不存在或已回收', code: VAULT_ERROR_CODES.GRANT_NOT_FOUND });
+                    return;
+                }
+                if (targetGrant.expiresAt && Date.parse(targetGrant.expiresAt) <= Date.now()) {
+                    sendJson(res, 410, { error: '该账号的授权已过期', code: VAULT_ERROR_CODES.GRANT_EXPIRED });
+                    return;
+                }
+                const vaultRunner = getVaultStreamRunner();
+                await executeGrantProxyRotation({
+                    res,
+                    vaultStore,
+                    vaultRunner,
+                    user,
+                    ip,
+                    isAdmin: true,
+                    grantId,
+                    targetUserId: targetGrant.userId || null,
+                    canonicalAccountId: targetGrant.accountId || null,
+                    accountSummary: null,
+                    grant: targetGrant,
+                    auditAction: 'vault.account_grant.proxy_rotate'
+                });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const adminAccountGrantProxyDelMatch = pathname.match(/^\/api\/admin\/account-grants\/([^/]+)\/proxy$/);
+        if (adminAccountGrantProxyDelMatch && req.method === 'DELETE') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可清除账号授权代理覆写' });
+                return;
+            }
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            if (typeof vaultStore.clearGrantProxyOverride !== 'function') {
+                sendJson(res, 503, { error: 'Account Vault 代理清除接口未就绪', code: VAULT_ERROR_CODES.NOT_CONFIGURED });
+                return;
+            }
+            const grantId = decodeRouteParam(adminAccountGrantProxyDelMatch[1], '授权 ID');
+            try {
+                let targetGrant = null;
+                if (typeof vaultStore.getAccountGrantById === 'function') {
+                    targetGrant = await vaultStore.getAccountGrantById(grantId);
+                } else if (typeof vaultStore.listAccountGrants === 'function') {
+                    const listed = await vaultStore.listAccountGrants({ includeRevoked: false, limit: 1000 });
+                    const grants = Array.isArray(listed?.grants) ? listed.grants : (Array.isArray(listed) ? listed : []);
+                    targetGrant = grants.find((g) => g && g.id === grantId) || null;
+                }
+                if (!targetGrant) {
+                    sendJson(res, 404, { error: '授权记录不存在或已回收', code: VAULT_ERROR_CODES.GRANT_NOT_FOUND });
+                    return;
+                }
+                const vaultRunner = getVaultStreamRunner();
+                if (targetGrant.accountId && typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(targetGrant.accountId)) {
+                    sendJson(res, 409, {
+                        error: 'session_running',
+                        code: VAULT_ERROR_CODES.SESSION_RUNNING,
+                        message: '该账号云端会话运行中，请先停止后再清除代理覆写'
+                    });
+                    return;
+                }
+                await vaultStore.clearGrantProxyOverride({
+                    grantId,
+                    userId: targetGrant.userId || null,
+                    accountId: targetGrant.accountId || null,
+                    actor: user.username || user.id,
+                    ip,
+                    isAdmin: true
+                });
+                cloudDb.appendAudit({
+                    userId: user.id,
+                    username: user.username,
+                    ip,
+                    action: 'vault.account_grant.proxy_clear',
+                    target: grantId,
+                    detail: {
+                        grantId,
+                        userId: targetGrant.userId || null,
+                        accountId: targetGrant.accountId || null
+                    }
+                });
+                sendJson(res, 200, { ok: true, cleared: true, grantId });
             } catch (err) {
                 sendVaultApiError(res, err);
             }

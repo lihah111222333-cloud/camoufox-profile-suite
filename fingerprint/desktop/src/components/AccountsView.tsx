@@ -196,12 +196,16 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   const [grantLoadingList, setGrantLoadingList] = useState(false);
   const [grantSubmitting, setGrantSubmitting] = useState(false);
   const [grantRevokingId, setGrantRevokingId] = useState<string | null>(null);
+  const [grantClearingProxyId, setGrantClearingProxyId] = useState<string | null>(null);
+  const [grantRotatingProxyId, setGrantRotatingProxyId] = useState<string | null>(null);
   const [grantError, setGrantError] = useState<string | null>(null);
   const [grantNeedsAdminLogin, setGrantNeedsAdminLogin] = useState(false);
   const [grantSuccess, setGrantSuccess] = useState<string | null>(null);
+  const [grantWarning, setGrantWarning] = useState<string | null>(null);
   const [grantMaxSessionMinutes, setGrantMaxSessionMinutes] = useState("240");
   const [grantExpiresPreset, setGrantExpiresPreset] = useState<"never" | "24h" | "7d" | "30d" | "custom">("never");
   const [grantExpiresCustom, setGrantExpiresCustom] = useState("");
+  const [grantAllowProxyGeoMismatch, setGrantAllowProxyGeoMismatch] = useState(false);
   const [grantNote, setGrantNote] = useState("");
   const [grantPickerQuery, setGrantPickerQuery] = useState("");
   const grantLoadSeqRef = useRef(0);
@@ -791,7 +795,9 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       setGrantError(null);
       setGrantNeedsAdminLogin(false);
       setGrantSuccess(null);
+      setGrantWarning(null);
       setGrantPickerQuery("");
+      setGrantAllowProxyGeoMismatch(false);
       setShowGrantModal(true);
       await loadGrantMembersAndActive(grantSelectedUserId);
     },
@@ -802,6 +808,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
     setGrantSelectedUserId(nextUserId);
     setGrantError(null);
     setGrantSuccess(null);
+    setGrantWarning(null);
     void loadMemberGrants(nextUserId);
   };
 
@@ -814,6 +821,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   const handleGrantSubmit = async () => {
     setGrantError(null);
     setGrantSuccess(null);
+    setGrantWarning(null);
     if (!grantSelectedUserId) {
       setGrantError("请先选择目标成员子账户");
       return;
@@ -856,8 +864,9 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       const res = await api.accountGrantsAssign({
         userId: grantSelectedUserId,
         accountIds: grantSelectedAccountIds,
-        perms: ["view", "launch_cloud"],
+        perms: ["view", "launch_cloud", "reveal_credentials"],
         maxSessionMinutes: Math.round(maxMin),
+        allowProxyGeoMismatch: grantAllowProxyGeoMismatch,
         expiresAt,
         note: grantNote.trim() || undefined,
       });
@@ -876,10 +885,11 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   };
 
   const handleGrantRevoke = async (grantId: string) => {
-    if (!grantId || grantRevokingId) return;
+    if (!grantId || grantRevokingId || grantRotatingProxyId) return;
     setGrantRevokingId(grantId);
     setGrantError(null);
     setGrantSuccess(null);
+    setGrantWarning(null);
     try {
       await api.accountGrantsRevoke(grantId);
       setGrantSuccess("已回收该账号授权（如成员正在运行云端会话将自动切断并保存登录态）");
@@ -890,6 +900,90 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       setGrantError(e instanceof Error ? e.message : String(e));
     } finally {
       setGrantRevokingId(null);
+    }
+  };
+
+  const handleGrantClearProxy = async (grantId: string) => {
+    if (!grantId || grantClearingProxyId || grantRotatingProxyId) return;
+    setGrantClearingProxyId(grantId);
+    setGrantError(null);
+    setGrantSuccess(null);
+    setGrantWarning(null);
+    try {
+      await api.accountGrantsClearProxy(grantId);
+      setGrantSuccess("已清空该账号授权的自定义代理覆盖（下次启动将恢复默认出口）");
+      if (grantSelectedUserId) {
+        await loadMemberGrants(grantSelectedUserId);
+      }
+    } catch (e: unknown) {
+      if (e instanceof ApiError && (e.code === "vault_session_running" || e.status === 409)) {
+        setGrantError(e.message || "该账号云端会话运行中，无法清空代理覆盖，请先停止会话后再操作");
+      } else {
+        setGrantError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setGrantClearingProxyId(null);
+    }
+  };
+
+  const handleGrantRotateProxy = async (grantId: string) => {
+    if (!grantId || grantRotatingProxyId || grantClearingProxyId || grantRevokingId) return;
+    setGrantRotatingProxyId(grantId);
+    setGrantError(null);
+    setGrantSuccess(null);
+    setGrantWarning(null);
+    try {
+      const res = await api.accountGrantsRotateProxy(grantId);
+      const prevIp = res.previousIp || "-";
+      const probe = res.probe || res.proxyOverride?.lastProbe || null;
+      const newIp = probe?.ip || "-";
+      const geo = [probe?.country, probe?.city].filter(Boolean).join(" / ");
+      const lat =
+        probe?.latencyMs !== null &&
+        probe?.latencyMs !== undefined &&
+        Number.isFinite(Number(probe.latencyMs))
+          ? `${Math.round(Number(probe.latencyMs))}ms`
+          : "";
+      const summaryBits = [
+        `${prevIp} → ${newIp}`,
+        geo,
+        probe?.timezone || "",
+        lat,
+      ].filter(Boolean);
+      const summary = `已轮换 IP（${summaryBits.join(" · ")}），将在下次启动云端浏览器时生效`;
+      if (res.geoCompatible === false) {
+        const exp = res.expectedCountry || "未知";
+        const act = res.actualCountry || probe?.country || "未知";
+        const warnTail = res.allowProxyGeoMismatch
+          ? `出口国家（${act}）与账号要求（${exp}）不一致（当前授权允许跨国家，ProfileSpecV2 指纹仍锁定）`
+          : `轮换后出口国家与账号指纹不一致（要求 ${exp}，实际 ${act}），下次启动将被拦截`;
+        setGrantWarning(`${summary}；⚠ ${warnTail}`);
+      } else if (probe && probe.ok === false) {
+        setGrantWarning(`${summary}；⚠ 轮换后重测失败：${probe.error || "出口不可达"}`);
+      } else {
+        setGrantSuccess(summary);
+      }
+      if (grantSelectedUserId) {
+        await loadMemberGrants(grantSelectedUserId);
+      }
+    } catch (e: unknown) {
+      if (e instanceof ApiError) {
+        if (e.code === "vault_session_running" || e.status === 409) {
+          setGrantError(e.message || "该账号云端会话运行中，无法轮换 IP，请先停止云端会话；轮换后下次启动生效");
+        } else if (e.code === "vault_no_rotate_url" || e.status === 400) {
+          setGrantError(e.message || "该代理覆盖未配置 IP 轮换 URL");
+        } else if (e.code === "vault_ssrf_blocked" || e.status === 403) {
+          setGrantError(e.message || "IP 轮换 URL 触发安全拦截（禁止内网地址或重定向）");
+        } else if (e.code === "vault_proxy_rotate_failed" || e.status === 502) {
+          setGrantError(e.message || "IP 轮换请求失败，请检查代理商轮换链接或稍后重试");
+        } else {
+          setGrantError(e.message || "轮换 IP 失败");
+        }
+      } else {
+        setGrantError(e instanceof Error ? e.message : String(e));
+      }
+    } finally {
+      setGrantRotatingProxyId(null);
     }
   };
 
@@ -2349,7 +2443,9 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         <div
           className="scrim"
           onClick={() => {
-            if (!grantSubmitting && !grantRevokingId) setShowGrantModal(false);
+            if (!grantSubmitting && !grantRevokingId && !grantClearingProxyId && !grantRotatingProxyId) {
+              setShowGrantModal(false);
+            }
           }}
         >
           <div
@@ -2363,7 +2459,12 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                 type="button"
                 className="ghost"
                 style={{ padding: "4px 10px", fontSize: 12 }}
-                disabled={grantSubmitting || Boolean(grantRevokingId)}
+                disabled={
+                  grantSubmitting ||
+                  Boolean(grantRevokingId) ||
+                  Boolean(grantClearingProxyId) ||
+                  Boolean(grantRotatingProxyId)
+                }
                 onClick={() => setShowGrantModal(false)}
               >
                 关闭
@@ -2413,6 +2514,20 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                   }}
                 >
                   {grantSuccess}
+                </div>
+              )}
+              {grantWarning && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--warn)",
+                    background: "rgba(245, 158, 11, 0.12)",
+                    color: "var(--warn)",
+                    fontSize: 12,
+                  }}
+                >
+                  {grantWarning}
                 </div>
               )}
 
@@ -2689,6 +2804,29 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                 />
               </label>
 
+              <label
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  gap: 8,
+                  fontSize: 12,
+                  cursor: "pointer",
+                  color: "var(--text-dim)",
+                }}
+                title="默认强制要求成员自定义代理与账号所属国家一致以降低风控；勾选后允许跨国家代理覆盖，但 ProfileSpecV2 不可变指纹仍保持锁定"
+              >
+                <input
+                  type="checkbox"
+                  style={{ width: 14, height: 14, padding: 0, margin: 0, flex: "0 0 auto" }}
+                  checked={grantAllowProxyGeoMismatch}
+                  onChange={(e) => setGrantAllowProxyGeoMismatch(e.target.checked)}
+                />
+                <span>允许跨国家代理覆盖</span>
+                <span style={{ fontSize: 11, color: "var(--text-faint)" }}>
+                  （默认关闭；跨国家出口可能触发目标站点风控）
+                </span>
+              </label>
+
               <div style={{ display: "flex", justifyContent: "flex-end" }}>
                 <button
                   type="button"
@@ -2719,48 +2857,160 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                   <div style={{ fontSize: 12, color: "var(--text-faint)" }}>该成员当前没有活跃的 Vault 账号分配。</div>
                 ) : (
                   <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200, overflowY: "auto" }}>
-                    {grantActiveGrants.map((g) => (
-                      <div
-                        key={g.id}
-                        style={{
-                          display: "flex",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                          gap: 10,
-                          padding: "7px 10px",
-                          borderRadius: "var(--r-sm)",
-                          border: "1px solid var(--line-strong)",
-                          background: "var(--bg)",
-                          fontSize: 12,
-                        }}
-                      >
-                        <div style={{ minWidth: 0 }}>
-                          <div style={{ fontFamily: "var(--mono)", fontWeight: 600, wordBreak: "break-all" }}>
-                            {g.email || g.accountId}
+                    {grantActiveGrants.map((g) => {
+                      const po =
+                        g.proxyOverride &&
+                        g.proxyOverride.enabled !== false &&
+                        (g.proxyOverride.type || g.proxyOverride.host)
+                          ? g.proxyOverride
+                          : null;
+                      const poType = String(po?.type || "socks5").toLowerCase();
+                      const poEndpoint = po
+                        ? po.host && po.port
+                          ? `${poType}://${po.host}:${po.port}`
+                          : po.host
+                            ? `${poType}://${po.host}`
+                            : poType
+                        : "";
+                      const poProbe = [po?.lastProbe?.ip, po?.lastProbe?.country].filter(Boolean).join(" · ");
+                      const hasRotateUrl = Boolean(po && String(po.ipRotationUrl || "").trim());
+                      const isRowBusy =
+                        grantRotatingProxyId === g.id ||
+                        grantClearingProxyId === g.id ||
+                        grantRevokingId === g.id;
+                      return (
+                        <div
+                          key={g.id}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 10,
+                            padding: "7px 10px",
+                            borderRadius: "var(--r-sm)",
+                            border: "1px solid var(--line-strong)",
+                            background: "var(--bg)",
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div
+                              style={{
+                                display: "flex",
+                                alignItems: "center",
+                                gap: 6,
+                                flexWrap: "wrap",
+                              }}
+                            >
+                              <span style={{ fontFamily: "var(--mono)", fontWeight: 600, wordBreak: "break-all" }}>
+                                {g.email || g.accountId}
+                              </span>
+                              {po ? (
+                                <span
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    padding: "1px 6px",
+                                    borderRadius: 999,
+                                    fontSize: 10,
+                                    fontFamily: "var(--mono)",
+                                    border: "1px solid var(--accent)",
+                                    background: "var(--accent-dim)",
+                                    color: "var(--accent)",
+                                  }}
+                                  title={po.label ? `备注: ${po.label}` : "成员已配置自定义代理覆盖"}
+                                >
+                                  自定义代理: {poEndpoint}
+                                  {poProbe ? ` (${poProbe})` : ""}
+                                </span>
+                              ) : (
+                                <span
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    padding: "1px 6px",
+                                    borderRadius: 999,
+                                    fontSize: 10,
+                                    border: "1px solid var(--line-strong)",
+                                    color: "var(--text-faint)",
+                                  }}
+                                >
+                                  默认出口
+                                </span>
+                              )}
+                              {g.allowProxyGeoMismatch && (
+                                <span
+                                  style={{
+                                    display: "inline-flex",
+                                    alignItems: "center",
+                                    padding: "1px 6px",
+                                    borderRadius: 999,
+                                    fontSize: 10,
+                                    border: "1px solid var(--warn)",
+                                    color: "var(--warn)",
+                                  }}
+                                >
+                                  允许跨国家
+                                </span>
+                              )}
+                            </div>
+                            <div style={{ fontSize: 11, color: "var(--text-faint)", marginTop: 2 }}>
+                              {[
+                                g.acctId ? `ACCT: ${g.acctId}` : "",
+                                g.primaryDeviceId ? `设备: ${g.primaryDeviceId}` : "",
+                                `单次上限 ${g.maxSessionMinutes} 分钟`,
+                                g.expiresAt ? `到期: ${formatTime(g.expiresAt)}` : "长期有效",
+                                po?.lastRotatedAt ? `上次轮换: ${formatTime(po.lastRotatedAt)}` : "",
+                                g.note ? `备注: ${g.note}` : "",
+                              ]
+                                .filter(Boolean)
+                                .join(" · ")}
+                            </div>
                           </div>
-                          <div style={{ fontSize: 11, color: "var(--text-faint)", marginTop: 2 }}>
-                            {[
-                              g.acctId ? `ACCT: ${g.acctId}` : "",
-                              g.primaryDeviceId ? `设备: ${g.primaryDeviceId}` : "",
-                              `单次上限 ${g.maxSessionMinutes} 分钟`,
-                              g.expiresAt ? `到期: ${formatTime(g.expiresAt)}` : "长期有效",
-                              g.note ? `备注: ${g.note}` : "",
-                            ]
-                              .filter(Boolean)
-                              .join(" · ")}
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flex: "0 0 auto" }}>
+                            {po && (
+                              <button
+                                type="button"
+                                className="ghost"
+                                style={{ padding: "3px 9px", fontSize: 11 }}
+                                disabled={!hasRotateUrl || isRowBusy}
+                                onClick={() => void handleGrantRotateProxy(g.id)}
+                                title={
+                                  grantRotatingProxyId === g.id
+                                    ? "轮换并探测中…"
+                                    : !hasRotateUrl
+                                      ? "该代理覆盖未配置 IP 轮换 URL"
+                                      : "手动触发 IP 轮换并立即探测新出口（下次启动生效）"
+                                }
+                              >
+                                {grantRotatingProxyId === g.id ? "轮换并探测中…" : "轮换 IP"}
+                              </button>
+                            )}
+                            {po && (
+                              <button
+                                type="button"
+                                className="ghost"
+                                style={{ padding: "3px 9px", fontSize: 11 }}
+                                disabled={isRowBusy}
+                                onClick={() => void handleGrantClearProxy(g.id)}
+                                title="清空该成员为此账号设置的代理覆盖，恢复默认出口"
+                              >
+                                {grantClearingProxyId === g.id ? "清空中…" : "清空代理"}
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="danger"
+                              style={{ padding: "3px 9px", fontSize: 11 }}
+                              disabled={isRowBusy}
+                              onClick={() => void handleGrantRevoke(g.id)}
+                            >
+                              {grantRevokingId === g.id ? "回收中…" : "回收"}
+                            </button>
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          className="danger"
-                          style={{ padding: "3px 9px", fontSize: 11, flex: "0 0 auto" }}
-                          disabled={grantRevokingId === g.id}
-                          onClick={() => void handleGrantRevoke(g.id)}
-                        >
-                          {grantRevokingId === g.id ? "回收中…" : "回收"}
-                        </button>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -2769,7 +3019,12 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               <button
                 type="button"
                 className="ghost"
-                disabled={grantSubmitting || Boolean(grantRevokingId)}
+                disabled={
+                  grantSubmitting ||
+                  Boolean(grantRevokingId) ||
+                  Boolean(grantClearingProxyId) ||
+                  Boolean(grantRotatingProxyId)
+                }
                 onClick={() => setShowGrantModal(false)}
               >
                 关闭

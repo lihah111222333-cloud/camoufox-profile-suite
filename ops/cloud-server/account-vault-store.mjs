@@ -21,7 +21,12 @@ import {
     VAULT_GRANT_PERMS,
     VAULT_REVEAL_FIELDS,
     VAULT_STORAGE_MODES,
-    computeProfileIdentitySha256
+    VAULT_WORKSPACE_REVEAL_FIELDS,
+    buildSafeProxyOverrideMeta,
+    buildVaultAad,
+    computeProfileIdentitySha256,
+    normalizeAndValidateProxyOverride,
+    redactUrlForAudit
 } from './account-vault-contract.mjs';
 import {
     assertNoSecretKeys,
@@ -64,7 +69,10 @@ const GOOGLE_LOGIN_COOKIE_NAMES = new Set([
 const VALID_SCOPE_SET = new Set(ALL_VAULT_SCOPES);
 const VALID_GRANT_PERM_SET = new Set(VAULT_GRANT_PERMS);
 const VALID_GRANT_EXECUTION_MODE_SET = new Set(VAULT_GRANT_EXECUTION_MODES);
+const VALID_WORKSPACE_REVEAL_FIELD_SET = new Set(VAULT_WORKSPACE_REVEAL_FIELDS);
 const VALID_CLOUD_STREAM_STATUS_SET = new Set(['starting', 'running', 'stopping', 'stopped', 'failed']);
+const PROXY_GCM_IV_LEN = 12;
+const PROXY_GCM_TAG_LEN = 16;
 
 function sha256Hex(input) {
     const data = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
@@ -391,6 +399,96 @@ function sanitizeAuditDetail(detail) {
     return redactStringsDeep(stripped);
 }
 
+function getGrantProxyKekBuffer(kekRing, version) {
+    const ver = Number(version);
+    const hex = kekRing?.keys?.[ver];
+    if (!Number.isInteger(ver) || ver < 1 || !hex || !/^[a-f0-9]{64}$/i.test(String(hex).trim())) {
+        throw makeError(`KEK version ${ver} not found in key ring`, 500, 'vault_kek_version_missing');
+    }
+    return Buffer.from(String(hex).trim(), 'hex');
+}
+
+function encryptGrantProxyOverride(kekRing, proxyObj, { accountId, grantId }) {
+    const kekVersion = Number(kekRing?.activeVersion);
+    const kekBuf = getGrantProxyKekBuffer(kekRing, kekVersion);
+    const iv = crypto.randomBytes(PROXY_GCM_IV_LEN);
+    const aad = buildVaultAad({
+        table: 'account_grants_proxy',
+        entityId: accountId,
+        recordId: grantId,
+        kekVersion
+    });
+    const plainBuf = Buffer.from(JSON.stringify(proxyObj), 'utf8');
+    const cipher = crypto.createCipheriv('aes-256-gcm', kekBuf, iv);
+    cipher.setAAD(aad);
+    const ciphertext = Buffer.concat([cipher.update(plainBuf), cipher.final()]);
+    const authTag = cipher.getAuthTag();
+    return {
+        encBuf: Buffer.concat([iv, authTag, ciphertext]),
+        kekVersion
+    };
+}
+
+function decryptGrantProxyOverride(kekRing, encRaw, { accountId, grantId, kekVersion }) {
+    const buf = Buffer.isBuffer(encRaw) ? encRaw : Buffer.from(encRaw || '');
+    if (buf.length < PROXY_GCM_IV_LEN + PROXY_GCM_TAG_LEN) {
+        throw makeError('Corrupted proxy override ciphertext', 500, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    const ver = Number(kekVersion);
+    const kekBuf = getGrantProxyKekBuffer(kekRing, ver);
+    const iv = buf.subarray(0, PROXY_GCM_IV_LEN);
+    const authTag = buf.subarray(PROXY_GCM_IV_LEN, PROXY_GCM_IV_LEN + PROXY_GCM_TAG_LEN);
+    const ciphertext = buf.subarray(PROXY_GCM_IV_LEN + PROXY_GCM_TAG_LEN);
+    const aad = buildVaultAad({
+        table: 'account_grants_proxy',
+        entityId: accountId,
+        recordId: grantId,
+        kekVersion: ver
+    });
+    const decipher = crypto.createDecipheriv('aes-256-gcm', kekBuf, iv);
+    decipher.setAAD(aad);
+    decipher.setAuthTag(authTag);
+    const plainJson = Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString('utf8');
+    return JSON.parse(plainJson);
+}
+
+function sanitizeSafeRotationError(rawErr) {
+    if (!rawErr) return null;
+    return redactText(String(rawErr))
+        .replace(/(https?:\/\/[^\s"'`?]+)\?[^\s"'`#]+/gi, '$1?[REDACTED]')
+        .slice(0, 300);
+}
+
+function mapSafeProxyOverrideSummary(metaJson, updatedAt = null, updatedBy = null) {
+    if (!metaJson || typeof metaJson !== 'object' || Array.isArray(metaJson)) {
+        return null;
+    }
+    const clean = stripSecretKeys(metaJson);
+    const rawRot = clean.lastRotationStatus && typeof clean.lastRotationStatus === 'object' && !Array.isArray(clean.lastRotationStatus)
+        ? stripSecretKeys(clean.lastRotationStatus)
+        : null;
+    const rawRotStatus = rawRot ? (rawRot.status ?? rawRot.httpStatus) : null;
+    const rotStatusNum = rawRotStatus !== null && rawRotStatus !== undefined && rawRotStatus !== ''
+        ? Number(rawRotStatus)
+        : null;
+    const safeLastRotationStatus = rawRot
+        ? {
+            ok: Boolean(rawRot.ok),
+            status: Number.isFinite(rotStatusNum) ? Math.trunc(rotStatusNum) : null,
+            rotatedAt: toIso(rawRot.rotatedAt) ?? (rawRot.rotatedAt ? String(rawRot.rotatedAt).trim() || null : null),
+            error: sanitizeSafeRotationError(rawRot.error)
+        }
+        : null;
+    return {
+        ...clean,
+        enabled: clean.enabled !== false,
+        lastRotatedAt: toIso(clean.lastRotatedAt) ?? (clean.lastRotatedAt ? String(clean.lastRotatedAt).trim() || null : null),
+        lastRotationStatus: safeLastRotationStatus,
+        updatedAt: toIso(updatedAt) ?? clean.updatedAt ?? null,
+        updatedBy: updatedBy || clean.updatedBy || null
+    };
+}
+
 export function createAccountVaultStore({
     db,
     kekRing,
@@ -523,6 +621,7 @@ export function createAccountVaultStore({
         let v1Ready = false;
         let v2Ready = false;
         let v3Ready = false;
+        let v4Ready = false;
         try {
             const probe = await db.query(
                 `SELECT
@@ -554,18 +653,29 @@ export function createAccountVaultStore({
                     (
                         to_regclass('vault.account_grants') IS NOT NULL
                         AND to_regclass('vault.cloud_stream_sessions') IS NOT NULL
-                    ) AS v3_ready`
+                    ) AS v3_ready,
+                    (
+                        EXISTS (
+                            SELECT 1
+                            FROM information_schema.columns
+                            WHERE table_schema = 'vault'
+                              AND table_name = 'account_grants'
+                              AND column_name = 'proxy_override_meta_json'
+                        )
+                    ) AS v4_ready`
             );
             v1Ready = probe.rows[0]?.v1_ready === true;
             v2Ready = probe.rows[0]?.v2_ready === true;
             v3Ready = probe.rows[0]?.v3_ready === true;
+            v4Ready = probe.rows[0]?.v4_ready === true;
         } catch {
             // Fall through to full migration on fresh databases
         }
-        if (v1Ready && v2Ready && v3Ready) {
+        if (v1Ready && v2Ready && v3Ready && v4Ready) {
             await db.query('SELECT 1 FROM vault.accounts LIMIT 0');
             await db.query('SELECT 1 FROM vault.resource_leases LIMIT 0');
             await db.query('SELECT 1 FROM vault.account_grants LIMIT 0');
+            await db.query('SELECT proxy_override_meta_json FROM vault.account_grants LIMIT 0');
             await db.query('SELECT 1 FROM vault.cloud_stream_sessions LIMIT 0');
             return { ok: true, skippedExisting: true };
         }
@@ -586,6 +696,13 @@ export function createAccountVaultStore({
                 'utf8'
             );
             await db.query(sql003);
+        }
+        if (!v4Ready) {
+            const sql004 = fs.readFileSync(
+                new URL('./migrations/004-grant-proxy-overrides.sql', import.meta.url),
+                'utf8'
+            );
+            await db.query(sql004);
         }
         return { ok: true };
     }
@@ -1663,6 +1780,118 @@ export function createAccountVaultStore({
         });
     }
 
+    async function decryptAccountField(account, wantField) {
+        if (wantField === 'password') {
+            const { rows } = await db.query(
+                `SELECT id, ciphertext, iv, auth_tag, wrapped_dek, kek_version
+                 FROM vault.account_credentials
+                 WHERE account_id = $1::uuid AND cred_type = 'password' AND is_current = TRUE`,
+                [account.id]
+            );
+            const row = rows[0];
+            if (!row) {
+                throw makeError('Password not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            const plain = openField(kekRing, row, {
+                table: 'account_credentials',
+                entityId: account.id,
+                recordId: row.id
+            }).toString('utf8');
+            return { email: normalizeEmail(account.email), field: wantField, value: plain };
+        }
+
+        if (wantField === 'otpauth_uri' || wantField === 'totp_secret' || wantField === 'totp_code') {
+            const credTypes = wantField === 'otpauth_uri'
+                ? ['otpauth_uri']
+                : ['totp_secret', 'otpauth_uri'];
+            const { rows } = await db.query(
+                `SELECT id, cred_type, ciphertext, iv, auth_tag, wrapped_dek, kek_version
+                 FROM vault.account_credentials
+                 WHERE account_id = $1::uuid AND cred_type = ANY($2::text[]) AND is_current = TRUE
+                 ORDER BY CASE WHEN cred_type = 'totp_secret' THEN 0 ELSE 1 END
+                 LIMIT 1`,
+                [account.id, credTypes]
+            );
+            const row = rows[0];
+            if (!row) {
+                throw makeError('TOTP credential not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            const rawPlain = openField(kekRing, row, {
+                table: 'account_credentials',
+                entityId: account.id,
+                recordId: row.id
+            }).toString('utf8');
+
+            if (wantField === 'otpauth_uri') {
+                return { email: normalizeEmail(account.email), field: wantField, value: rawPlain };
+            }
+
+            const secret = extractTotpSecret(rawPlain);
+            if (!secret) {
+                throw makeError('Empty TOTP secret', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            if (wantField === 'totp_secret') {
+                return { email: normalizeEmail(account.email), field: wantField, value: secret };
+            }
+
+            const totp = generateTotpCode(secret, { nowMs: clockFn().getTime() });
+            return {
+                email: normalizeEmail(account.email),
+                field: wantField,
+                value: totp.code,
+                remainingSec: totp.remainingSec,
+                periodSec: totp.periodSec
+            };
+        }
+
+        if (wantField === 'recovery_phone') {
+            if (!account.recovery_phone_enc || !account.recovery_phone_iv || !account.recovery_phone_auth_tag || !account.recovery_phone_wrapped_dek) {
+                throw makeError('Recovery phone not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            const plainPhone = openField(kekRing, {
+                ciphertext: account.recovery_phone_enc,
+                iv: account.recovery_phone_iv,
+                auth_tag: account.recovery_phone_auth_tag,
+                wrapped_dek: account.recovery_phone_wrapped_dek,
+                kek_version: account.recovery_phone_kek_version
+            }, {
+                table: 'accounts',
+                entityId: account.id,
+                recordId: account.id
+            }).toString('utf8');
+            return { email: normalizeEmail(account.email), field: wantField, value: plainPhone };
+        }
+
+        // refresh_token, access_token, or id_token
+        const { rows } = await db.query(
+            `SELECT id, payload_enc, iv, auth_tag, wrapped_dek, kek_version
+             FROM vault.account_oauth_tokens
+             WHERE account_id = $1::uuid AND provider = 'antigravity' AND is_current = TRUE`,
+            [account.id]
+        );
+        const tokRow = rows[0];
+        if (!tokRow) {
+            throw makeError('OAuth token not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
+        }
+        const jsonText = openField(kekRing, {
+            ciphertext: tokRow.payload_enc,
+            iv: tokRow.iv,
+            auth_tag: tokRow.auth_tag,
+            wrapped_dek: tokRow.wrapped_dek,
+            kek_version: tokRow.kek_version
+        }, {
+            table: 'account_oauth_tokens',
+            entityId: account.id,
+            recordId: tokRow.id
+        }).toString('utf8');
+        const parsed = JSON.parse(jsonText);
+        const value = String(parsed?.[wantField] || '');
+        if (!value) {
+            throw makeError(`${wantField} not present for account`, 404, VAULT_ERROR_CODES.NOT_FOUND);
+        }
+        return { email: normalizeEmail(account.email), field: wantField, value };
+    }
+
     async function revealSecret({
         accountIdOrEmail,
         field,
@@ -1693,121 +1922,9 @@ export function createAccountVaultStore({
         };
 
         try {
-            if (wantField === 'password') {
-                const { rows } = await db.query(
-                    `SELECT id, ciphertext, iv, auth_tag, wrapped_dek, kek_version
-                     FROM vault.account_credentials
-                     WHERE account_id = $1::uuid AND cred_type = 'password' AND is_current = TRUE`,
-                    [account.id]
-                );
-                const row = rows[0];
-                if (!row) {
-                    throw makeError('Password not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
-                }
-                const plain = openField(kekRing, row, {
-                    table: 'account_credentials',
-                    entityId: account.id,
-                    recordId: row.id
-                }).toString('utf8');
-                await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
-                return { email: normalizeEmail(account.email), field: wantField, value: plain };
-            }
-
-            if (wantField === 'otpauth_uri' || wantField === 'totp_secret' || wantField === 'totp_code') {
-                const credTypes = wantField === 'otpauth_uri'
-                    ? ['otpauth_uri']
-                    : ['totp_secret', 'otpauth_uri'];
-                const { rows } = await db.query(
-                    `SELECT id, cred_type, ciphertext, iv, auth_tag, wrapped_dek, kek_version
-                     FROM vault.account_credentials
-                     WHERE account_id = $1::uuid AND cred_type = ANY($2::text[]) AND is_current = TRUE
-                     ORDER BY CASE WHEN cred_type = 'totp_secret' THEN 0 ELSE 1 END
-                     LIMIT 1`,
-                    [account.id, credTypes]
-                );
-                const row = rows[0];
-                if (!row) {
-                    throw makeError('TOTP credential not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
-                }
-                const rawPlain = openField(kekRing, row, {
-                    table: 'account_credentials',
-                    entityId: account.id,
-                    recordId: row.id
-                }).toString('utf8');
-
-                if (wantField === 'otpauth_uri') {
-                    await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
-                    return { email: normalizeEmail(account.email), field: wantField, value: rawPlain };
-                }
-
-                const secret = extractTotpSecret(rawPlain);
-                if (!secret) {
-                    throw makeError('Empty TOTP secret', 404, VAULT_ERROR_CODES.NOT_FOUND);
-                }
-                if (wantField === 'totp_secret') {
-                    await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
-                    return { email: normalizeEmail(account.email), field: wantField, value: secret };
-                }
-
-                const totp = generateTotpCode(secret, { nowMs: clockFn().getTime() });
-                await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
-                return {
-                    email: normalizeEmail(account.email),
-                    field: wantField,
-                    value: totp.code,
-                    remainingSec: totp.remainingSec,
-                    periodSec: totp.periodSec
-                };
-            }
-
-            if (wantField === 'recovery_phone') {
-                if (!account.recovery_phone_enc || !account.recovery_phone_iv || !account.recovery_phone_auth_tag || !account.recovery_phone_wrapped_dek) {
-                    throw makeError('Recovery phone not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
-                }
-                const plainPhone = openField(kekRing, {
-                    ciphertext: account.recovery_phone_enc,
-                    iv: account.recovery_phone_iv,
-                    auth_tag: account.recovery_phone_auth_tag,
-                    wrapped_dek: account.recovery_phone_wrapped_dek,
-                    kek_version: account.recovery_phone_kek_version
-                }, {
-                    table: 'accounts',
-                    entityId: account.id,
-                    recordId: account.id
-                }).toString('utf8');
-                await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
-                return { email: normalizeEmail(account.email), field: wantField, value: plainPhone };
-            }
-
-            // refresh_token, access_token, or id_token
-            const { rows } = await db.query(
-                `SELECT id, payload_enc, iv, auth_tag, wrapped_dek, kek_version
-                 FROM vault.account_oauth_tokens
-                 WHERE account_id = $1::uuid AND provider = 'antigravity' AND is_current = TRUE`,
-                [account.id]
-            );
-            const tokRow = rows[0];
-            if (!tokRow) {
-                throw makeError('OAuth token not found for account', 404, VAULT_ERROR_CODES.NOT_FOUND);
-            }
-            const jsonText = openField(kekRing, {
-                ciphertext: tokRow.payload_enc,
-                iv: tokRow.iv,
-                auth_tag: tokRow.auth_tag,
-                wrapped_dek: tokRow.wrapped_dek,
-                kek_version: tokRow.kek_version
-            }, {
-                table: 'account_oauth_tokens',
-                entityId: account.id,
-                recordId: tokRow.id
-            }).toString('utf8');
-            const parsed = JSON.parse(jsonText);
-            const value = String(parsed?.[wantField] || '');
-            if (!value) {
-                throw makeError(`${wantField} not present for account`, 404, VAULT_ERROR_CODES.NOT_FOUND);
-            }
+            const revealed = await decryptAccountField(account, wantField);
             await writeAudit(db, { ...auditBase, ok: true, detail: { field: wantField } });
-            return { email: normalizeEmail(account.email), field: wantField, value };
+            return revealed;
         } catch (err) {
             try {
                 await writeAudit(db, {
@@ -1817,6 +1934,148 @@ export function createAccountVaultStore({
                 });
             } catch (auditErr) {
                 logger?.warn?.('Audit write failed during revealSecret', redactText(String(auditErr?.message || '')));
+            }
+            throw err;
+        }
+    }
+
+    async function revealWorkspaceCredentials({
+        userId = null,
+        accountId,
+        fields,
+        reason = '',
+        actor = null,
+        ip = null,
+        isAdmin = false
+    } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(reason, 'reason');
+        assertNoNullByte(actor, 'actor');
+
+        const cleanAccountId = String(accountId || '').trim();
+        if (!cleanAccountId) {
+            throw makeError('accountId is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        if (!Array.isArray(fields) || fields.length === 0) {
+            throw makeError('fields must be a non-empty array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const normalizedFields = [];
+        for (const rawField of fields) {
+            assertNoNullByte(rawField, 'field');
+            const f = String(rawField || '').trim();
+            if (!VALID_WORKSPACE_REVEAL_FIELD_SET.has(f)) {
+                throw makeError(`Unsupported workspace reveal field: ${f}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            if (!normalizedFields.includes(f)) {
+                normalizedFields.push(f);
+            }
+        }
+
+        const cleanUserId = userId !== null && userId !== undefined ? String(userId).trim() : '';
+        const cleanReason = String(reason || '').trim().slice(0, 200);
+        const cleanActor = String(actor || (isAdmin ? 'admin' : cleanUserId) || 'system').trim() || 'system';
+
+        let account = null;
+        if (!isAdmin) {
+            if (!cleanUserId) {
+                throw makeError('Account grant required', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+            }
+            const check = await checkUserAccountGrant({
+                userId: cleanUserId,
+                accountId: cleanAccountId,
+                requiredPerm: 'reveal_credentials'
+            });
+            if (!check.allowed) {
+                if (check.code === VAULT_ERROR_CODES.GRANT_EXPIRED) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+                throw makeError(
+                    'Account grant does not permit credential reveal',
+                    403,
+                    check.code || VAULT_ERROR_CODES.GRANT_FORBIDDEN
+                );
+            }
+            account = await resolveAccountRow(db, check.account.id);
+        } else {
+            account = await resolveAccountRow(db, cleanAccountId);
+        }
+
+        if (!account) {
+            throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+        }
+
+        const auditBase = {
+            action: 'workspace.credentials.reveal',
+            actor: cleanActor,
+            actorType: isAdmin ? 'admin' : 'user',
+            accountId: account.id,
+            ip
+        };
+
+        try {
+            const revealedFields = {};
+            let totpSecondsRemaining = null;
+            let totpPeriodSec = null;
+
+            for (const wantField of normalizedFields) {
+                try {
+                    const decrypted = await decryptAccountField(account, wantField);
+                    revealedFields[wantField] = decrypted.value;
+                    if (wantField === 'totp_code') {
+                        totpSecondsRemaining = decrypted.remainingSec;
+                        totpPeriodSec = decrypted.periodSec;
+                    }
+                } catch (fieldErr) {
+                    if (fieldErr?.statusCode === 404 || fieldErr?.code === VAULT_ERROR_CODES.NOT_FOUND) {
+                        revealedFields[wantField] = null;
+                    } else {
+                        throw fieldErr;
+                    }
+                }
+            }
+
+            await writeAudit(db, {
+                ...auditBase,
+                ok: true,
+                detail: {
+                    targetType: 'account',
+                    targetId: account.id,
+                    userId: cleanUserId || null,
+                    fields: normalizedFields,
+                    reason: cleanReason
+                }
+            });
+
+            const out = {
+                accountId: account.id,
+                email: normalizeEmail(account.email),
+                fields: revealedFields
+            };
+            if (totpSecondsRemaining !== null) {
+                out.totpSecondsRemaining = totpSecondsRemaining;
+                out.totpPeriodSec = totpPeriodSec;
+            }
+            return out;
+        } catch (err) {
+            try {
+                await writeAudit(db, {
+                    ...auditBase,
+                    ok: false,
+                    detail: {
+                        targetType: 'account',
+                        targetId: account.id,
+                        userId: cleanUserId || null,
+                        fields: normalizedFields,
+                        reason: cleanReason,
+                        code: err?.code || 'error'
+                    }
+                });
+            } catch (auditErr) {
+                logger?.warn?.(
+                    'Audit write failed during revealWorkspaceCredentials',
+                    redactText(String(auditErr?.message || ''))
+                );
             }
             throw err;
         }
@@ -3613,9 +3872,15 @@ export function createAccountVaultStore({
             exitSn: row.exit_sn || null,
             exitCity: row.exit_city || null,
             exitCountry: row.exit_country || null,
-            perms: Array.isArray(row.perms) ? [...row.perms] : ['view', 'launch_cloud'],
+            perms: Array.isArray(row.perms) ? [...row.perms] : [...VAULT_GRANT_PERMS],
             executionMode: row.execution_mode || 'cloud_stream',
             maxSessionMinutes: Number(row.max_session_minutes || DEFAULT_GRANT_MAX_SESSION_MINUTES),
+            allowProxyGeoMismatch: Boolean(row.allow_proxy_geo_mismatch),
+            proxyOverride: mapSafeProxyOverrideSummary(
+                row.proxy_override_meta_json,
+                row.proxy_override_updated_at,
+                row.proxy_override_updated_by
+            ),
             expiresAt: toIso(row.expires_at),
             revokedAt: toIso(row.revoked_at),
             revokedBy: row.revoked_by || null,
@@ -3669,11 +3934,12 @@ export function createAccountVaultStore({
         userId,
         usernameSnapshot = '',
         accountIds = [],
-        perms = ['view', 'launch_cloud'],
+        perms = ['view', 'launch_cloud', 'reveal_credentials'],
         executionMode = 'cloud_stream',
         maxSessionMinutes = DEFAULT_GRANT_MAX_SESSION_MINUTES,
         expiresAt = null,
         note = null,
+        allowProxyGeoMismatch = false,
         actor = 'system',
         ip = null
     } = {}) {
@@ -3689,6 +3955,7 @@ export function createAccountVaultStore({
         }
         const cleanUsernameSnapshot = String(usernameSnapshot || '').trim();
         const cleanActor = String(actor || 'system').trim() || 'system';
+        const allowGeoMismatch = Boolean(allowProxyGeoMismatch);
 
         if (!Array.isArray(accountIds) || accountIds.length === 0) {
             throw makeError('accountIds must be a non-empty array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
@@ -3703,7 +3970,9 @@ export function createAccountVaultStore({
             rawAccountIds.push(trimmed);
         }
 
-        const rawPerms = perms === null || perms === undefined ? ['view', 'launch_cloud'] : perms;
+        const rawPerms = perms === null || perms === undefined
+            ? ['view', 'launch_cloud', 'reveal_credentials']
+            : perms;
         if (!Array.isArray(rawPerms)) {
             throw makeError('perms must be an array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
@@ -3786,7 +4055,8 @@ export function createAccountVaultStore({
                              expires_at = $6::timestamptz,
                              note = $7,
                              granted_by = $8,
-                             updated_at = $9::timestamptz
+                             updated_at = $9::timestamptz,
+                             allow_proxy_geo_mismatch = $10
                          WHERE id = $1::uuid
                          RETURNING *`,
                         [
@@ -3798,7 +4068,8 @@ export function createAccountVaultStore({
                             parsedExpiresIso,
                             cleanNote,
                             cleanActor,
-                            nowIso
+                            nowIso,
+                            allowGeoMismatch
                         ]
                     );
                     grantRow = updatedRows[0];
@@ -3807,10 +4078,12 @@ export function createAccountVaultStore({
                     const { rows: insertedRows } = await client.query(
                         `INSERT INTO vault.account_grants (
                             id, user_id, username_snapshot, account_id, perms, execution_mode,
-                            max_session_minutes, expires_at, granted_by, note, created_at, updated_at
+                            max_session_minutes, expires_at, granted_by, note, created_at, updated_at,
+                            allow_proxy_geo_mismatch
                         ) VALUES (
                             $1::uuid, $2, $3, $4::uuid, $5::text[], $6,
-                            $7, $8::timestamptz, $9, $10, $11::timestamptz, $11::timestamptz
+                            $7, $8::timestamptz, $9, $10, $11::timestamptz, $11::timestamptz,
+                            $12
                         )
                         RETURNING *`,
                         [
@@ -3824,7 +4097,8 @@ export function createAccountVaultStore({
                             parsedExpiresIso,
                             cleanActor,
                             cleanNote,
-                            nowIso
+                            nowIso,
+                            allowGeoMismatch
                         ]
                     );
                     grantRow = insertedRows[0];
@@ -3845,6 +4119,7 @@ export function createAccountVaultStore({
                         perms: normalizedPerms,
                         executionMode: cleanExecutionMode,
                         maxSessionMinutes: rawMinutes,
+                        allowProxyGeoMismatch: allowGeoMismatch,
                         expiresAt: parsedExpiresIso
                     }
                 });
@@ -3907,6 +4182,8 @@ export function createAccountVaultStore({
                 g.id, g.user_id, g.username_snapshot, g.account_id, g.perms, g.execution_mode,
                 g.max_session_minutes, g.expires_at, g.revoked_at, g.revoked_by, g.granted_by,
                 g.note, g.created_at, g.updated_at,
+                g.allow_proxy_geo_mismatch, g.proxy_override_meta_json,
+                g.proxy_override_updated_at, g.proxy_override_updated_by,
                 a.email, a.acct_id, a.stage, a.primary_device_id,
                 a.exit_sn, a.exit_city, a.exit_country
              FROM vault.account_grants g
@@ -3920,6 +4197,31 @@ export function createAccountVaultStore({
         return {
             grants: rows.map(mapGrantRow)
         };
+    }
+
+    async function getAccountGrantById(grantId, { includeRevoked = false } = {}) {
+        assertNoNullByte(grantId, 'grantId');
+        const cleanGrantId = String(grantId || '').trim();
+        if (!UUID_RE.test(cleanGrantId)) {
+            throw makeError('Invalid grantId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const revokedClause = includeRevoked ? '' : 'AND g.revoked_at IS NULL';
+        const { rows } = await db.query(
+            `SELECT
+                g.id, g.user_id, g.username_snapshot, g.account_id, g.perms, g.execution_mode,
+                g.max_session_minutes, g.expires_at, g.revoked_at, g.revoked_by, g.granted_by,
+                g.note, g.created_at, g.updated_at,
+                g.allow_proxy_geo_mismatch, g.proxy_override_meta_json,
+                g.proxy_override_updated_at, g.proxy_override_updated_by,
+                a.email, a.acct_id, a.stage, a.primary_device_id,
+                a.exit_sn, a.exit_city, a.exit_country
+             FROM vault.account_grants g
+             JOIN vault.accounts a ON a.id = g.account_id
+             WHERE g.id = $1::uuid ${revokedClause}
+             LIMIT 1`,
+            [cleanGrantId]
+        );
+        return rows[0] ? mapGrantRow(rows[0]) : null;
     }
 
     async function revokeAccountGrant({
@@ -4121,8 +4423,9 @@ export function createAccountVaultStore({
         const nowMs = now.getTime();
         const nowIso = now.toISOString();
 
-        // Strictly NEVER joins vault.account_credentials or vault.account_oauth_tokens
-        // and NEVER selects recovery_phone_* or profile_spec_enc.
+        // Strictly NEVER selects plaintext credentials, recovery_phone_enc bytes,
+        // proxy_override_enc, or profile_spec_enc — only safe boolean availability flags
+        // and non-secret proxy_override_meta_json summary.
         const { rows } = await db.query(
             `SELECT
                 g.id AS grant_id,
@@ -4132,6 +4435,10 @@ export function createAccountVaultStore({
                 g.max_session_minutes,
                 g.expires_at AS grant_expires_at,
                 g.note AS grant_note,
+                g.allow_proxy_geo_mismatch,
+                g.proxy_override_meta_json,
+                g.proxy_override_updated_at,
+                g.proxy_override_updated_by,
                 a.email,
                 a.acct_id,
                 a.stage,
@@ -4149,9 +4456,23 @@ export function createAccountVaultStore({
                 a.created_at,
                 a.updated_at,
                 a.exit_sn,
+                a.exit_ip,
                 a.exit_country,
                 a.exit_city,
                 a.exit_org,
+                (a.recovery_phone_enc IS NOT NULL) AS has_recovery_phone,
+                EXISTS (
+                    SELECT 1 FROM vault.account_credentials c
+                    WHERE c.account_id = a.id AND c.cred_type = 'password' AND c.is_current
+                ) AS has_password,
+                EXISTS (
+                    SELECT 1 FROM vault.account_credentials c
+                    WHERE c.account_id = a.id AND c.cred_type IN ('totp_secret', 'otpauth_uri') AND c.is_current
+                ) AS has_totp,
+                EXISTS (
+                    SELECT 1 FROM vault.account_oauth_tokens ot
+                    WHERE ot.account_id = a.id AND ot.provider = 'antigravity' AND ot.is_current
+                ) AS has_refresh_token,
                 d.device_id,
                 d.os,
                 d.device_model,
@@ -4274,12 +4595,23 @@ export function createAccountVaultStore({
                 resolvedLocale: row.resolved_locale || null,
                 resolvedTimezone: row.resolved_timezone || null,
                 exitSn: row.exit_sn || null,
+                exitIp: row.exit_ip || null,
                 exitCountry,
                 exitCity,
                 exitOrg: row.exit_org || null,
                 exitRegion,
+                hasPassword: Boolean(row.has_password),
+                hasTotp: Boolean(row.has_totp),
+                hasRefreshToken: Boolean(row.has_refresh_token),
+                hasRecoveryPhone: Boolean(row.has_recovery_phone),
+                allowProxyGeoMismatch: Boolean(row.allow_proxy_geo_mismatch),
+                proxyOverride: mapSafeProxyOverrideSummary(
+                    row.proxy_override_meta_json,
+                    row.proxy_override_updated_at,
+                    row.proxy_override_updated_by
+                ),
                 executionMode: row.execution_mode || 'cloud_stream',
-                perms: Array.isArray(row.perms) ? [...row.perms] : ['view', 'launch_cloud'],
+                perms: Array.isArray(row.perms) ? [...row.perms] : [...VAULT_GRANT_PERMS],
                 maxSessionMinutes: Number(row.max_session_minutes || DEFAULT_GRANT_MAX_SESSION_MINUTES),
                 grantExpiresAt: toIso(row.grant_expires_at),
                 grantNote: row.grant_note ?? null,
@@ -4289,6 +4621,632 @@ export function createAccountVaultStore({
         });
 
         return { items };
+    }
+
+    async function getGrantProxyOverrideDecrypted({
+        userId = null,
+        accountId = null,
+        grantId = null
+    } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(grantId, 'grantId');
+
+        const cleanGrantId = grantId !== null && grantId !== undefined ? String(grantId).trim() : '';
+        const cleanUserId = userId !== null && userId !== undefined ? String(userId).trim() : '';
+        const cleanAccountId = accountId !== null && accountId !== undefined ? String(accountId).trim() : '';
+
+        let grantRow = null;
+        if (cleanGrantId) {
+            if (!UUID_RE.test(cleanGrantId)) {
+                throw makeError('Invalid grantId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            const { rows } = await db.query(
+                `SELECT *
+                 FROM vault.account_grants
+                 WHERE id = $1::uuid AND revoked_at IS NULL
+                 LIMIT 1`,
+                [cleanGrantId]
+            );
+            grantRow = rows[0] || null;
+        } else {
+            if (!cleanUserId || !cleanAccountId) {
+                return null;
+            }
+            let targetAccountUuid = cleanAccountId;
+            if (!UUID_RE.test(cleanAccountId)) {
+                const resolved = await resolveAccountRow(db, cleanAccountId);
+                if (!resolved) return null;
+                targetAccountUuid = resolved.id;
+            }
+            const { rows } = await db.query(
+                `SELECT *
+                 FROM vault.account_grants
+                 WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                 LIMIT 1`,
+                [cleanUserId, targetAccountUuid]
+            );
+            grantRow = rows[0] || null;
+        }
+
+        if (!grantRow) return null;
+
+        const now = await resolveTxNow(db);
+        const expiresIso = toIso(grantRow.expires_at);
+        if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+            return null;
+        }
+
+        if (!grantRow.proxy_override_enc) {
+            return null;
+        }
+
+        const decrypted = decryptGrantProxyOverride(kekRing, grantRow.proxy_override_enc, {
+            accountId: grantRow.account_id,
+            grantId: grantRow.id,
+            kekVersion: grantRow.proxy_override_kek_version
+        });
+
+        return {
+            grantId: grantRow.id,
+            accountId: grantRow.account_id,
+            userId: grantRow.user_id,
+            allowProxyGeoMismatch: Boolean(grantRow.allow_proxy_geo_mismatch),
+            proxy: decrypted,
+            meta: mapSafeProxyOverrideSummary(
+                grantRow.proxy_override_meta_json,
+                grantRow.proxy_override_updated_at,
+                grantRow.proxy_override_updated_by
+            )
+        };
+    }
+
+    async function setGrantProxyOverride({
+        userId = null,
+        accountId = null,
+        grantId = null,
+        proxyConfig,
+        probeResult = null,
+        keepExistingPassword = false,
+        keepExistingWireguardConfig = false,
+        allowPrivateHosts = false,
+        actor = null,
+        ip = null,
+        isAdmin = false
+    } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(grantId, 'grantId');
+        assertNoNullByte(actor, 'actor');
+
+        const cleanGrantId = grantId !== null && grantId !== undefined ? String(grantId).trim() : '';
+        const cleanUserId = userId !== null && userId !== undefined ? String(userId).trim() : '';
+        const cleanAccountId = accountId !== null && accountId !== undefined ? String(accountId).trim() : '';
+
+        return withTx(async (client) => {
+            const now = await resolveTxNow(client);
+            const nowIso = now.toISOString();
+
+            let grantRow = null;
+            if (!isAdmin) {
+                if (!cleanUserId || !cleanAccountId) {
+                    throw makeError('Account grant required', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const acct = await resolveAccountRow(client, cleanAccountId);
+                if (!acct) {
+                    throw makeError('Account grant not found', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const { rows } = await client.query(
+                    `SELECT *
+                     FROM vault.account_grants
+                     WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                     FOR UPDATE`,
+                    [cleanUserId, acct.id]
+                );
+                grantRow = rows[0] || null;
+                if (!grantRow) {
+                    throw makeError('Account grant not found', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                if (cleanGrantId && grantRow.id !== cleanGrantId) {
+                    throw makeError('Account grant mismatch', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const expiresIso = toIso(grantRow.expires_at);
+                if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+                const grantPerms = Array.isArray(grantRow.perms) ? grantRow.perms : [];
+                if (!grantPerms.includes('launch_cloud')) {
+                    throw makeError('Account grant lacks launch_cloud permission', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+            } else {
+                if (cleanGrantId) {
+                    if (!UUID_RE.test(cleanGrantId)) {
+                        throw makeError('Invalid grantId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                    }
+                    const { rows } = await client.query(
+                        `SELECT *
+                         FROM vault.account_grants
+                         WHERE id = $1::uuid AND revoked_at IS NULL
+                         FOR UPDATE`,
+                        [cleanGrantId]
+                    );
+                    grantRow = rows[0] || null;
+                } else if (cleanUserId && cleanAccountId) {
+                    const acct = await resolveAccountRow(client, cleanAccountId);
+                    if (!acct) {
+                        throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                    }
+                    const { rows } = await client.query(
+                        `SELECT *
+                         FROM vault.account_grants
+                         WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                         FOR UPDATE`,
+                        [cleanUserId, acct.id]
+                    );
+                    grantRow = rows[0] || null;
+                } else {
+                    throw makeError('grantId or (userId, accountId) is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                }
+                if (!grantRow) {
+                    throw makeError('Account grant not found', 404, VAULT_ERROR_CODES.GRANT_NOT_FOUND);
+                }
+                const expiresIso = toIso(grantRow.expires_at);
+                if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+            }
+
+            if (!proxyConfig || typeof proxyConfig !== 'object' || Array.isArray(proxyConfig)) {
+                throw makeError('proxyConfig must be an object', 400, VAULT_ERROR_CODES.PROXY_INVALID);
+            }
+
+            const wantKeepPwd = Boolean(keepExistingPassword || proxyConfig.keepExistingPassword);
+            const wantKeepWg = Boolean(keepExistingWireguardConfig || proxyConfig.keepExistingWireguardConfig);
+            const mergedInput = { ...proxyConfig };
+
+            if ((wantKeepPwd || wantKeepWg) && grantRow.proxy_override_enc) {
+                const existingProxy = decryptGrantProxyOverride(kekRing, grantRow.proxy_override_enc, {
+                    accountId: grantRow.account_id,
+                    grantId: grantRow.id,
+                    kekVersion: grantRow.proxy_override_kek_version
+                });
+                if (
+                    wantKeepPwd
+                    && (mergedInput.password === null || mergedInput.password === undefined || String(mergedInput.password) === '')
+                    && existingProxy?.password
+                ) {
+                    mergedInput.password = existingProxy.password;
+                }
+                if (
+                    wantKeepWg
+                    && (mergedInput.wireguardConfig === null || mergedInput.wireguardConfig === undefined || !String(mergedInput.wireguardConfig).trim())
+                    && existingProxy?.wireguardConfig
+                ) {
+                    mergedInput.wireguardConfig = existingProxy.wireguardConfig;
+                }
+            }
+
+            mergedInput.keepExistingPassword = false;
+            mergedInput.keepExistingWireguardConfig = false;
+
+            const normalized = normalizeAndValidateProxyOverride(mergedInput, { allowPrivateHosts });
+            const secretPayload = {
+                type: normalized.type,
+                host: normalized.host,
+                port: normalized.port,
+                username: normalized.username,
+                password: normalized.password,
+                wireguardConfig: normalized.wireguardConfig,
+                ipRotationUrl: normalized.ipRotationUrl,
+                ipCheckUrl: normalized.ipCheckUrl,
+                label: normalized.label
+            };
+
+            const { encBuf, kekVersion } = encryptGrantProxyOverride(kekRing, secretPayload, {
+                accountId: grantRow.account_id,
+                grantId: grantRow.id
+            });
+            const meta = buildSafeProxyOverrideMeta(normalized, probeResult);
+            const cleanActor = String(actor || (isAdmin ? 'admin' : grantRow.user_id) || 'system').trim() || 'system';
+
+            const { rows: updatedRows } = await client.query(
+                `UPDATE vault.account_grants
+                 SET proxy_override_enc = $2,
+                     proxy_override_meta_json = $3::jsonb,
+                     proxy_override_kek_version = $4,
+                     proxy_override_updated_at = $5::timestamptz,
+                     proxy_override_updated_by = $6,
+                     updated_at = $5::timestamptz
+                 WHERE id = $1::uuid
+                 RETURNING *`,
+                [
+                    grantRow.id,
+                    encBuf,
+                    JSON.stringify(meta),
+                    kekVersion,
+                    nowIso,
+                    cleanActor
+                ]
+            );
+            const updatedRow = updatedRows[0] || grantRow;
+
+            await writeAudit(client, {
+                action: 'grant.proxy_override.set',
+                actor: cleanActor,
+                actorType: isAdmin ? 'admin' : 'user',
+                accountId: grantRow.account_id,
+                ip,
+                ok: true,
+                detail: {
+                    grantId: grantRow.id,
+                    userId: grantRow.user_id,
+                    proxyOverride: {
+                        ...meta,
+                        ipRotationUrl: redactUrlForAudit(meta.ipRotationUrl),
+                        ipCheckUrl: redactUrlForAudit(meta.ipCheckUrl)
+                    }
+                }
+            });
+
+            return {
+                grantId: grantRow.id,
+                accountId: grantRow.account_id,
+                userId: grantRow.user_id,
+                proxyOverride: mapSafeProxyOverrideSummary(
+                    updatedRow.proxy_override_meta_json ?? meta,
+                    updatedRow.proxy_override_updated_at ?? nowIso,
+                    updatedRow.proxy_override_updated_by ?? cleanActor
+                )
+            };
+        });
+    }
+
+    async function clearGrantProxyOverride({
+        userId = null,
+        accountId = null,
+        grantId = null,
+        actor = null,
+        ip = null,
+        isAdmin = false
+    } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(grantId, 'grantId');
+        assertNoNullByte(actor, 'actor');
+
+        const cleanGrantId = grantId !== null && grantId !== undefined ? String(grantId).trim() : '';
+        const cleanUserId = userId !== null && userId !== undefined ? String(userId).trim() : '';
+        const cleanAccountId = accountId !== null && accountId !== undefined ? String(accountId).trim() : '';
+
+        return withTx(async (client) => {
+            const now = await resolveTxNow(client);
+            const nowIso = now.toISOString();
+
+            let grantRow = null;
+            if (!isAdmin) {
+                if (!cleanUserId || !cleanAccountId) {
+                    throw makeError('Account grant required', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const acct = await resolveAccountRow(client, cleanAccountId);
+                if (!acct) {
+                    throw makeError('Account grant not found', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const { rows } = await client.query(
+                    `SELECT *
+                     FROM vault.account_grants
+                     WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                     FOR UPDATE`,
+                    [cleanUserId, acct.id]
+                );
+                grantRow = rows[0] || null;
+                if (!grantRow) {
+                    throw makeError('Account grant not found', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                if (cleanGrantId && grantRow.id !== cleanGrantId) {
+                    throw makeError('Account grant mismatch', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const expiresIso = toIso(grantRow.expires_at);
+                if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+            } else {
+                if (cleanGrantId) {
+                    if (!UUID_RE.test(cleanGrantId)) {
+                        throw makeError('Invalid grantId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                    }
+                    const { rows } = await client.query(
+                        `SELECT *
+                         FROM vault.account_grants
+                         WHERE id = $1::uuid AND revoked_at IS NULL
+                         FOR UPDATE`,
+                        [cleanGrantId]
+                    );
+                    grantRow = rows[0] || null;
+                } else if (cleanUserId && cleanAccountId) {
+                    const acct = await resolveAccountRow(client, cleanAccountId);
+                    if (!acct) {
+                        throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                    }
+                    const { rows } = await client.query(
+                        `SELECT *
+                         FROM vault.account_grants
+                         WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                         FOR UPDATE`,
+                        [cleanUserId, acct.id]
+                    );
+                    grantRow = rows[0] || null;
+                } else {
+                    throw makeError('grantId or (userId, accountId) is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                }
+                if (!grantRow) {
+                    throw makeError('Account grant not found', 404, VAULT_ERROR_CODES.GRANT_NOT_FOUND);
+                }
+            }
+
+            const hadOverride = Boolean(grantRow.proxy_override_enc || grantRow.proxy_override_meta_json);
+            const cleanActor = String(actor || (isAdmin ? 'admin' : grantRow.user_id) || 'system').trim() || 'system';
+
+            await client.query(
+                `UPDATE vault.account_grants
+                 SET proxy_override_enc = NULL,
+                     proxy_override_meta_json = NULL,
+                     proxy_override_kek_version = NULL,
+                     proxy_override_updated_at = NULL,
+                     proxy_override_updated_by = NULL,
+                     updated_at = $2::timestamptz
+                 WHERE id = $1::uuid`,
+                [grantRow.id, nowIso]
+            );
+
+            await writeAudit(client, {
+                action: 'grant.proxy_override.clear',
+                actor: cleanActor,
+                actorType: isAdmin ? 'admin' : 'user',
+                accountId: grantRow.account_id,
+                ip,
+                ok: true,
+                detail: {
+                    grantId: grantRow.id,
+                    userId: grantRow.user_id,
+                    hadOverride
+                }
+            });
+
+            return {
+                cleared: true,
+                grantId: grantRow.id,
+                accountId: grantRow.account_id,
+                userId: grantRow.user_id
+            };
+        });
+    }
+
+    async function recordGrantProxyRotation({
+        userId = null,
+        accountId = null,
+        grantId = null,
+        probeResult = null,
+        rotationResult = null,
+        geoCompatible = null,
+        actor = null,
+        ip = null,
+        isAdmin = false
+    } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(grantId, 'grantId');
+        assertNoNullByte(actor, 'actor');
+
+        const cleanGrantId = grantId !== null && grantId !== undefined ? String(grantId).trim() : '';
+        const cleanUserId = userId !== null && userId !== undefined ? String(userId).trim() : '';
+        const cleanAccountId = accountId !== null && accountId !== undefined ? String(accountId).trim() : '';
+
+        return withTx(async (client) => {
+            const now = await resolveTxNow(client);
+            const nowIso = now.toISOString();
+
+            let grantRow = null;
+            if (!isAdmin) {
+                if (!cleanUserId || !cleanAccountId) {
+                    throw makeError('Account grant required', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const acct = await resolveAccountRow(client, cleanAccountId);
+                if (!acct) {
+                    throw makeError('Account grant not found', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const { rows } = await client.query(
+                    `SELECT *
+                     FROM vault.account_grants
+                     WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                     FOR UPDATE`,
+                    [cleanUserId, acct.id]
+                );
+                grantRow = rows[0] || null;
+                if (!grantRow) {
+                    throw makeError('Account grant not found', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                if (cleanGrantId && grantRow.id !== cleanGrantId) {
+                    throw makeError('Account grant mismatch', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+                const expiresIso = toIso(grantRow.expires_at);
+                if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+                const grantPerms = Array.isArray(grantRow.perms) ? grantRow.perms : [];
+                if (!grantPerms.includes('launch_cloud')) {
+                    throw makeError('Account grant lacks launch_cloud permission', 403, VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                }
+            } else {
+                if (cleanGrantId) {
+                    if (!UUID_RE.test(cleanGrantId)) {
+                        throw makeError('Invalid grantId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                    }
+                    const { rows } = await client.query(
+                        `SELECT *
+                         FROM vault.account_grants
+                         WHERE id = $1::uuid AND revoked_at IS NULL
+                         FOR UPDATE`,
+                        [cleanGrantId]
+                    );
+                    grantRow = rows[0] || null;
+                } else if (cleanUserId && cleanAccountId) {
+                    const acct = await resolveAccountRow(client, cleanAccountId);
+                    if (!acct) {
+                        throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+                    }
+                    const { rows } = await client.query(
+                        `SELECT *
+                         FROM vault.account_grants
+                         WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                         FOR UPDATE`,
+                        [cleanUserId, acct.id]
+                    );
+                    grantRow = rows[0] || null;
+                } else {
+                    throw makeError('grantId or (userId, accountId) is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                }
+                if (!grantRow) {
+                    throw makeError('Account grant not found', 404, VAULT_ERROR_CODES.GRANT_NOT_FOUND);
+                }
+                const expiresIso = toIso(grantRow.expires_at);
+                if (expiresIso && Date.parse(expiresIso) <= now.getTime()) {
+                    throw makeError('Account grant has expired', 410, VAULT_ERROR_CODES.GRANT_EXPIRED);
+                }
+            }
+
+            if (
+                !grantRow.proxy_override_enc ||
+                !grantRow.proxy_override_meta_json ||
+                typeof grantRow.proxy_override_meta_json !== 'object' ||
+                Array.isArray(grantRow.proxy_override_meta_json)
+            ) {
+                throw makeError(
+                    '当前授权未配置有效的代理覆盖或 IP 轮换 URL',
+                    400,
+                    VAULT_ERROR_CODES.NO_ROTATE_URL
+                );
+            }
+
+            const existingMeta = stripSecretKeys(grantRow.proxy_override_meta_json);
+            const rotObj = (rotationResult && typeof rotationResult === 'object' && !Array.isArray(rotationResult))
+                ? rotationResult
+                : {};
+            const rotOk = rotObj.ok !== undefined ? Boolean(rotObj.ok) : true;
+            const rawHttpStatus = rotObj.httpStatus ?? rotObj.status;
+            const httpStatusNum = rawHttpStatus !== null && rawHttpStatus !== undefined && rawHttpStatus !== ''
+                ? Number(rawHttpStatus)
+                : null;
+            const httpStatus = Number.isFinite(httpStatusNum) ? Math.trunc(httpStatusNum) : null;
+            const rotatedAtIso = parseOptionalTimestamp(rotObj.rotatedAt, 'rotatedAt') || nowIso;
+            const safeRotError = sanitizeSafeRotationError(rotObj.error);
+
+            const previousIp = (rotObj.previousIp ? String(rotObj.previousIp).trim() : null)
+                || (existingMeta.lastProbe?.ip ? String(existingMeta.lastProbe.ip).trim() : null)
+                || null;
+
+            const hasProbeResult = Boolean(probeResult && typeof probeResult === 'object' && !Array.isArray(probeResult));
+            const nextLastRotationStatus = {
+                ok: rotOk,
+                status: httpStatus,
+                rotatedAt: rotatedAtIso,
+                error: safeRotError
+            };
+            const nextLastRotatedAt = rotOk
+                ? rotatedAtIso
+                : (toIso(existingMeta.lastRotatedAt) ?? (existingMeta.lastRotatedAt ? String(existingMeta.lastRotatedAt).trim() || null : null));
+
+            const builtMeta = buildSafeProxyOverrideMeta(
+                {
+                    type: existingMeta.type,
+                    host: existingMeta.host,
+                    port: existingMeta.port,
+                    username: existingMeta.usernamePreview,
+                    password: existingMeta.hasPassword ? '__PRESERVED__' : null,
+                    wireguardConfig: existingMeta.hasWireguardConfig ? '__PRESERVED__' : null,
+                    ipRotationUrl: existingMeta.ipRotationUrl,
+                    ipCheckUrl: existingMeta.ipCheckUrl,
+                    label: existingMeta.label
+                },
+                hasProbeResult ? probeResult : null,
+                {
+                    lastRotatedAt: nextLastRotatedAt,
+                    lastRotationStatus: nextLastRotationStatus
+                }
+            );
+
+            const updatedMeta = stripSecretKeys({
+                ...existingMeta,
+                enabled: existingMeta.enabled !== false,
+                lastProbe: hasProbeResult ? builtMeta.lastProbe : (existingMeta.lastProbe ?? null),
+                lastRotatedAt: builtMeta.lastRotatedAt,
+                lastRotationStatus: builtMeta.lastRotationStatus
+            });
+
+            const cleanActor = String(actor || (isAdmin ? 'admin' : grantRow.user_id) || 'system').trim() || 'system';
+
+            // Strictly updates ONLY metadata & timestamps; NEVER touches proxy_override_enc or proxy_override_kek_version
+            const { rows: updatedRows } = await client.query(
+                `UPDATE vault.account_grants
+                 SET proxy_override_meta_json = $2::jsonb,
+                     proxy_override_updated_at = $3::timestamptz,
+                     proxy_override_updated_by = $4,
+                     updated_at = $3::timestamptz
+                 WHERE id = $1::uuid
+                 RETURNING *`,
+                [
+                    grantRow.id,
+                    JSON.stringify(updatedMeta),
+                    nowIso,
+                    cleanActor
+                ]
+            );
+            const updatedRow = updatedRows[0] || grantRow;
+
+            const resolvedGeoCompatible = geoCompatible !== null && geoCompatible !== undefined
+                ? Boolean(geoCompatible)
+                : (rotObj.geoCompatible !== null && rotObj.geoCompatible !== undefined
+                    ? Boolean(rotObj.geoCompatible)
+                    : (hasProbeResult && probeResult.geoCompatible !== null && probeResult.geoCompatible !== undefined
+                        ? Boolean(probeResult.geoCompatible)
+                        : null));
+            const newIp = updatedMeta.lastProbe?.ip || null;
+            const newCountry = updatedMeta.lastProbe?.country || null;
+            const auditError = safeRotError || updatedMeta.lastProbe?.error || null;
+            const redactedRotateUrl = redactUrlForAudit(existingMeta.ipRotationUrl);
+
+            await writeAudit(client, {
+                action: 'grant.proxy_override.rotate',
+                actor: cleanActor,
+                actorType: isAdmin ? 'admin' : 'user',
+                accountId: grantRow.account_id,
+                ip,
+                ok: rotOk,
+                detail: {
+                    grantId: grantRow.id,
+                    accountId: grantRow.account_id,
+                    userId: grantRow.user_id,
+                    ok: rotOk,
+                    httpStatus,
+                    previousIp,
+                    newIp,
+                    newCountry,
+                    geoCompatible: resolvedGeoCompatible,
+                    redactedRotateUrl,
+                    error: auditError
+                }
+            });
+
+            return {
+                grantId: grantRow.id,
+                accountId: grantRow.account_id,
+                userId: grantRow.user_id,
+                proxyOverride: mapSafeProxyOverrideSummary(
+                    updatedRow.proxy_override_meta_json ?? updatedMeta,
+                    updatedRow.proxy_override_updated_at ?? nowIso,
+                    updatedRow.proxy_override_updated_by ?? cleanActor
+                )
+            };
+        });
     }
 
     async function createCloudStreamSession({
@@ -4486,6 +5444,7 @@ export function createAccountVaultStore({
         getAccount,
         ingestAccount,
         revealSecret,
+        revealWorkspaceCredentials,
         acquireLease,
         heartbeatLease,
         releaseLease,
@@ -4501,10 +5460,15 @@ export function createAccountVaultStore({
         listPhoneUsage,
         grantAccounts,
         listAccountGrants,
+        getAccountGrantById,
         revokeAccountGrant,
         revokeAllGrantsForUser,
         checkUserAccountGrant,
         listWorkspaceAccountsForUser,
+        getGrantProxyOverrideDecrypted,
+        setGrantProxyOverride,
+        clearGrantProxyOverride,
+        recordGrantProxyRotation,
         createCloudStreamSession,
         updateCloudStreamSession,
         listActiveCloudStreamSessions

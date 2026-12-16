@@ -137,11 +137,11 @@ export function redactVaultErrorText(msg) {
             '$1[REDACTED]'
         )
         .replace(
-            /(["']?(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)["']?\s*[:=]\s*["'])([^"']*)(["'])/gi,
+            /(["']?(?:password|passwd|proxyPassword|proxy_password|wireguardConfig|wireguard_config|privateKey|private_key|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)["']?\s*[:=]\s*["'])([^"']*)(["'])/gi,
             '$1[REDACTED]$3'
         )
         .replace(
-            /(\b(?:password|passwd|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)\s*[:=]\s*)(?!["']|\[REDACTED)([^\s"',;}\]]+)/gi,
+            /(\b(?:password|passwd|proxyPassword|proxy_password|wireguardConfig|wireguard_config|privateKey|private_key|totpSecret|totp_secret|totp_code|otpauthUri|otpauth_uri|refresh_token|refreshToken|access_token|accessToken|id_token|idToken|leaseToken|lease_token|secret|apiKey|api_key)\s*[:=]\s*)(?!["']|\[REDACTED)([^\s"',;}\]]+)/gi,
             '$1[REDACTED]'
         );
 }
@@ -1239,10 +1239,11 @@ export function createAccountVaultClient({
     async function grantAccounts({
         userId,
         accountIds = [],
-        perms = ['view', 'launch_cloud'],
+        perms = ['view', 'launch_cloud', 'reveal_credentials'],
         maxSessionMinutes = 240,
         expiresAt = null,
-        note = null
+        note = null,
+        allowProxyGeoMismatch = false
     } = {}) {
         const cleanUserId = String(userId || '').trim();
         const cleanIds = Array.isArray(accountIds)
@@ -1265,10 +1266,11 @@ export function createAccountVaultClient({
             body: {
                 userId: cleanUserId,
                 accountIds: cleanIds,
-                perms: Array.isArray(perms) && perms.length > 0 ? perms : ['view', 'launch_cloud'],
+                perms: Array.isArray(perms) && perms.length > 0 ? perms : ['view', 'launch_cloud', 'reveal_credentials'],
                 maxSessionMinutes: Number.isFinite(Number(maxSessionMinutes)) ? Number(maxSessionMinutes) : 240,
                 expiresAt: expiresAt || null,
-                note: note !== undefined && note !== null && String(note).trim() !== '' ? String(note).trim() : null
+                note: note !== undefined && note !== null && String(note).trim() !== '' ? String(note).trim() : null,
+                allowProxyGeoMismatch: Boolean(allowProxyGeoMismatch)
             }
         });
         return {
@@ -1293,6 +1295,45 @@ export function createAccountVaultClient({
             ...res,
             ok: res?.ok !== false,
             revoked: res?.revoked ?? []
+        };
+    }
+
+    async function clearAccountGrantProxy(grantId) {
+        const cleanId = String(grantId || '').trim();
+        if (!cleanId) {
+            throw Object.assign(new Error('缺少授权记录 ID (grantId)'), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+        const res = await doAdminRequest(`/api/admin/account-grants/${encodeURIComponent(cleanId)}/proxy`, {
+            method: 'DELETE'
+        });
+        return {
+            ...res,
+            ok: res?.ok !== false,
+            cleared: res?.cleared !== false,
+            grantId: res?.grantId || cleanId
+        };
+    }
+
+    async function rotateAccountGrantProxy(grantId) {
+        const cleanId = String(grantId || '').trim();
+        if (!cleanId) {
+            throw Object.assign(new Error('缺少授权记录 ID (grantId)'), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+        const res = await doAdminRequest(`/api/admin/account-grants/${encodeURIComponent(cleanId)}/proxy/rotate`, {
+            method: 'POST',
+            body: {}
+        });
+        return {
+            ...res,
+            ok: res?.ok !== false,
+            rotated: res?.rotated !== false,
+            grantId: res?.grantId || cleanId
         };
     }
 
@@ -1819,6 +1860,8 @@ export function createAccountVaultClient({
         listAccountGrants,
         grantAccounts,
         revokeAccountGrant,
+        clearAccountGrantProxy,
+        rotateAccountGrantProxy,
         getOfflineCachedAccounts,
         ingestAccount,
         reconcileDigest,
