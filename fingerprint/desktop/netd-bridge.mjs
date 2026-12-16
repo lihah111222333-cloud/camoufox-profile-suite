@@ -1507,8 +1507,8 @@ async function startDotToDohBridge({ identityPath, caPath, dohPort }) {
     };
 }
 
-function canPassProxyDirectlyToNetdRouter(proxy, blockUdp, { enforceTargetFirewall = true } = {}) {
-    if (!proxy || blockUdp) return false;
+function canPassProxyDirectlyToNetdRouter(proxy, blockUdp, { enforceTargetFirewall = true, udpMode = 'socks5-udp' } = {}) {
+    if (!proxy || blockUdp || udpMode === 'udp-over-tcp') return false;
     // Always route netd's upstream through innerRelay (proxy-relay.mjs) when the transport-layer
     // loopback/RFC1918 destination firewall is enabled so even unauthenticated upstream proxies
     // cannot be used to reach localhost, RFC1918, link-local, ULA, or protected loopback ports.
@@ -1658,16 +1658,19 @@ async function openUpstreamUdpAssociate(socksHost, socksPort) {
     }
 }
 
-async function startTcp2UdpBridge(socksHost, socksPort) {
+export async function startTcp2UdpBridge(socksHost, socksPort) {
     const activeSockets = new Set();
     const server = net.createServer((client) => {
         activeSockets.add(client);
         let closed = false;
+        let upSock = null;
         let upAssoc = null;
         const cleanup = () => {
             if (closed) return;
             closed = true;
             activeSockets.delete(client);
+            if (upSock) activeSockets.delete(upSock);
+            try { upSock?.destroy(); } catch { /* ignore */ }
             try { upAssoc?.udp?.close(); } catch { /* ignore */ }
             try { upAssoc?.ctrl?.destroy(); } catch { /* ignore */ }
             try { client.destroy(); } catch { /* ignore */ }
@@ -1695,7 +1698,10 @@ async function startTcp2UdpBridge(socksHost, socksPort) {
                 const dst = await readSocksAddr(client);
 
                 if (cmd === 0x01) {
-                    const up = net.createConnection({ host: socksHost, port: socksPort });
+                    const up = net.createConnection({ host: socksHost, port: socksPort, noDelay: true });
+                    upSock = up;
+                    activeSockets.add(up);
+                    up.once('close', () => activeSockets.delete(up));
                     up.once('connect', () => {
                         up.write(Buffer.from([0x05, 0x01, 0x00]));
                     });
@@ -1737,25 +1743,36 @@ async function startTcp2UdpBridge(socksHost, socksPort) {
                 }
 
                 upAssoc = await openUpstreamUdpAssociate(socksHost, socksPort);
+                if (closed || client.destroyed) {
+                    cleanup();
+                    return;
+                }
                 client.write(buildSocks5Reply(0x00));
                 upAssoc.ctrl.on('close', cleanup);
                 upAssoc.ctrl.on('error', cleanup);
+                upAssoc.udp.on('error', cleanup);
 
                 upAssoc.udp.on('message', (msg) => {
-                    if (closed) return;
+                    if (closed || client.destroyed) return;
                     const decoded = decodeSocks5UdpPacket(msg);
                     if (!decoded) return;
-                    if (cmd === 0xf1) {
-                        const frame = Buffer.alloc(2 + decoded.payload.length);
-                        frame.writeUInt16BE(decoded.payload.length, 0);
-                        decoded.payload.copy(frame, 2);
-                        client.write(frame);
-                    } else {
-                        const s5 = encodeSocks5UdpPacket(decoded.host, decoded.port, decoded.payload);
-                        const frame = Buffer.alloc(2 + s5.length);
-                        frame.writeUInt16BE(s5.length, 0);
-                        s5.copy(frame, 2);
-                        client.write(frame);
+                    try {
+                        if (cmd === 0xf1) {
+                            const frame = Buffer.allocUnsafe(2 + decoded.payload.length);
+                            frame.writeUInt16BE(decoded.payload.length, 0);
+                            decoded.payload.copy(frame, 2);
+                            client.write(frame);
+                        } else {
+                            // xfrpc-ios 0xF2 (S5_UDP_MUX) inner body is ATYP + ADDR + PORT + PAYLOAD (no 3-byte RSV/FRAG prefix)
+                            const s5 = encodeSocks5UdpPacket(decoded.host, decoded.port, decoded.payload);
+                            const muxBody = s5.subarray(3);
+                            const frame = Buffer.allocUnsafe(2 + muxBody.length);
+                            frame.writeUInt16BE(muxBody.length, 0);
+                            muxBody.copy(frame, 2);
+                            client.write(frame);
+                        }
+                    } catch {
+                        cleanup();
                     }
                 });
 
@@ -1771,22 +1788,38 @@ async function startTcp2UdpBridge(socksHost, socksPort) {
                         if (rxBuf.length < 2 + len) break;
                         const body = rxBuf.subarray(2, 2 + len);
                         rxBuf = rxBuf.subarray(2 + len);
-                        if (cmd === 0xf1) {
-                            const pkt = encodeSocks5UdpPacket(dst.host, dst.port, body);
-                            upAssoc.udp.send(pkt, upAssoc.relayPort, upAssoc.relayHost);
-                        } else {
-                            upAssoc.udp.send(body, upAssoc.relayPort, upAssoc.relayHost);
+                        if (closed) return;
+                        try {
+                            if (cmd === 0xf1) {
+                                if (!dst.port) continue;
+                                const pkt = encodeSocks5UdpPacket(dst.host, dst.port, body);
+                                upAssoc.udp.send(pkt, upAssoc.relayPort, upAssoc.relayHost);
+                            } else {
+                                const hasRfc1928Prefix = body.length >= 10
+                                    && body[0] === 0x00
+                                    && body[1] === 0x00
+                                    && body[2] === 0x00
+                                    && (body[3] === 0x01 || body[3] === 0x03 || body[3] === 0x04);
+                                const pkt = hasRfc1928Prefix
+                                    ? body
+                                    : Buffer.concat([Buffer.from([0x00, 0x00, 0x00]), body]);
+                                const parsed = decodeSocks5UdpPacket(pkt);
+                                if (!parsed || !parsed.port) continue;
+                                upAssoc.udp.send(pkt, upAssoc.relayPort, upAssoc.relayHost);
+                            }
+                        } catch {
+                            // ignore transient send errors on closing UDP socket
                         }
                     }
                 };
                 flushFrames();
                 client.on('data', (chunk) => {
-                    if (rxBuf.length + chunk.length > 262144) {
+                    if (closed) return;
+                    if (rxBuf.length + chunk.length > 1048576) {
                         cleanup();
-                        client.destroy();
                         return;
                     }
-                    rxBuf = Buffer.concat([rxBuf, chunk]);
+                    rxBuf = rxBuf.length > 0 ? Buffer.concat([rxBuf, chunk]) : chunk;
                     flushFrames();
                 });
             } catch {
@@ -3649,7 +3682,7 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             // Determine upstream router target for libnetd_router
             let upstreamUri;
             let effectiveKind = normalizedProxyKind;
-            if (canPassProxyDirectlyToNetdRouter(proxy, blockUdp, { enforceTargetFirewall: blockPrivateTargets })) {
+            if (canPassProxyDirectlyToNetdRouter(proxy, blockUdp, { enforceTargetFirewall: blockPrivateTargets, udpMode: cfg.udp_mode })) {
                 const authPrefix = (proxy.username || proxy.password)
                     ? `${proxy.username || ''}:${proxy.password || ''}@`
                     : '';
@@ -3658,6 +3691,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
             } else {
                 innerRelay = await startLocalProxyRelay(proxy, {
                     blockUdp,
+                    udpMode: cfg.udp_mode,
+                    tcp2udpFallback: cfg.tcp2udp_enable,
                     blockPrivateTargets,
                     protectedPorts: initialProtectedPorts,
                     allowedLoopbackPorts,
@@ -4004,6 +4039,8 @@ export async function startProfileNetworkEngine(profileId, proxy, rawNetConfig =
     // 3. Fallback: pure Node.js SOCKS5/HTTP relay (DNS resolved remotely by upstream proxy)
     const fallback = await startLocalProxyRelay(proxy, {
         blockUdp,
+        udpMode: cfg.udp_mode,
+        tcp2udpFallback: cfg.tcp2udp_enable,
         blockPrivateTargets,
         protectedPorts: initialProtectedPorts,
         allowedLoopbackPorts,

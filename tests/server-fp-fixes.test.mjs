@@ -338,7 +338,9 @@ test('P1 #12: CAMOUFOX_PINNED_RELAY avoids leaking networkTask, respects blockUd
     );
     assert.ok(launchFn.includes('if (usePinnedRelayForProfile) {'));
     assert.ok(launchFn.includes('const shouldBlockUdp = normalizedNetCfg.udp_mode === \'block-udp\';'));
-    assert.ok(launchFn.includes('startLocalProxyRelay(px, { blockUdp: shouldBlockUdp })'));
+    assert.ok(launchFn.includes('startLocalProxyRelay(px, {'));
+    assert.ok(launchFn.includes('blockUdp: shouldBlockUdp'));
+    assert.ok(launchFn.includes('udpMode: normalizedNetCfg.udp_mode'));
     assert.ok(launchFn.includes('pinnedRelays.delete(profile.id);'));
     const shutdownFn = serverSource.slice(
         serverSource.indexOf('const closeAllBridgeResources = async'),
@@ -398,7 +400,7 @@ test('P1 #14: launchLocalBrowserWindow wires AbortController cancellation, bound
     assert.ok(implFn.includes('timeout: 40_000'));
     assert.ok(implFn.includes("abortSignal.addEventListener('abort'"));
     const catchBlock = implFn.slice(implFn.indexOf('} catch (pwErr) {'), implFn.indexOf('if (requiresProxyIsolation)'));
-    assert.ok(catchBlock.includes('await session.closeAsync();'), 'Cancelled Playwright catch path must close session before rethrowing');
+    assert.ok(catchBlock.includes('await session.closeAsync('), 'Cancelled Playwright catch path must close session before rethrowing');
 });
 
 test('P1 #15 & #16 / P0-1: STUDIO_WIN_ARM_REMAPPED_PRESET_ID maps to Windows Lunar Lake, Qualcomm fails closed, and Apple Silicon aligns strictly with SDK cores (no 9 or 18)', () => {

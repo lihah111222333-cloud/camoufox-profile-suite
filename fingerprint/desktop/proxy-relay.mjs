@@ -366,6 +366,21 @@ export function evaluateRelayTargetPolicy(rawHost, rawPort, {
     return { blocked: true, reason: category, directLocalLoopback: false };
 }
 
+/**
+ * UDP targets (RFC 1928 0x03, xfrpc-ios 0xF1 S5_UDP_CONN, and 0xF2 S5_UDP_MUX)
+ * must NEVER treat `allowLoopbackCallbacks` (`directLocalLoopback: true`, which is
+ * exclusively for local HTTP/TCP OAuth loopback callbacks) as permitted to forward
+ * to a remote upstream SOCKS5 proxy, and must always require a valid port (1..65535).
+ */
+function isUdpRelayTargetBlocked(rawHost, rawPort, targetPolicy = {}) {
+    const port = Number(rawPort);
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+        return true;
+    }
+    const check = evaluateRelayTargetPolicy(rawHost, port, targetPolicy);
+    return Boolean(check.blocked || check.directLocalLoopback);
+}
+
 function resolveDirectLoopbackConnectHost(rawHost) {
     const clean = stripHostFormatting(rawHost);
     if (!clean || clean === 'localhost' || clean.endsWith('.localhost') || clean === '0.0.0.0') {
@@ -417,32 +432,56 @@ function rewriteProxyRequestToOriginForm(requestLine) {
 
 function parseSocks5UdpTarget(msg) {
     if (!Buffer.isBuffer(msg) || msg.length < 10) return null;
-    const atyp = msg[3];
+    // RFC 1928 §7: RSV must be 0x0000 and FRAG must be 0x00 (fragmented UDP frames unsupported)
+    if (msg[0] !== 0x00 || msg[1] !== 0x00 || msg[2] !== 0x00) return null;
+    const parsed = parseSocks5MuxFrameBody(msg.subarray(3));
+    if (!parsed) return null;
+    return {
+        host: parsed.host,
+        port: parsed.port,
+        headerLen: 3 + parsed.headerLen
+    };
+}
+
+/**
+ * Parse an `xfrpc-ios` `0xF2` (`S5_UDP_MUX`) inner frame body:
+ * `[ATYP(1), DST.ADDR(...), DST.PORT(2), PAYLOAD(...)]` (no 3-byte RSV/FRAG prefix).
+ */
+function parseSocks5MuxFrameBody(buf) {
+    if (!Buffer.isBuffer(buf) || buf.length < 7) return null;
+    const atyp = buf[0];
     let host = '';
-    let off = 4;
+    let off = 1;
     if (atyp === 0x01) {
-        if (msg.length < off + 6) return null;
-        host = `${msg[off]}.${msg[off + 1]}.${msg[off + 2]}.${msg[off + 3]}`;
+        if (buf.length < off + 6) return null;
+        host = `${buf[off]}.${buf[off + 1]}.${buf[off + 2]}.${buf[off + 3]}`;
         off += 4;
     } else if (atyp === 0x03) {
-        const len = msg[off];
+        const len = buf[off];
         off += 1;
-        if (msg.length < off + len + 2) return null;
-        host = msg.subarray(off, off + len).toString('utf8');
+        if (len === 0 || buf.length < off + len + 2) return null;
+        host = buf.subarray(off, off + len).toString('utf8');
         off += len;
     } else if (atyp === 0x04) {
-        if (msg.length < off + 18) return null;
+        if (buf.length < off + 18) return null;
         const parts = [];
         for (let i = 0; i < 16; i += 2) {
-            parts.push(msg.readUInt16BE(off + i).toString(16));
+            parts.push(buf.readUInt16BE(off + i).toString(16));
         }
         host = parts.join(':');
         off += 16;
     } else {
         return null;
     }
-    const port = msg.readUInt16BE(off);
-    return { host, port };
+    const port = buf.readUInt16BE(off);
+    off += 2;
+    return {
+        atyp,
+        host,
+        port,
+        headerLen: off,
+        payload: buf.subarray(off)
+    };
 }
 
 function canonicalizeAuthorityHostForCompare(rawHost) {
@@ -1126,7 +1165,17 @@ function inferRelayFailureReason(err) {
     return 'upstream_connect_failed';
 }
 
-async function handleSocks5Client(clientSocket, upstream, { activeSockets, activeClosers, hostResolver, blockUdp = false, targetPolicy = {}, reportAnomaly = null }) {
+async function handleSocks5Client(clientSocket, upstream, {
+    activeSockets,
+    activeClosers,
+    hostResolver,
+    blockUdp = false,
+    udpMode = 'socks5-udp',
+    tcp2udpFallback = true,
+    udpCapabilityBox = null,
+    targetPolicy = {},
+    reportAnomaly = null
+}) {
     activeSockets.add(clientSocket);
     clientSocket.on('error', () => {});
 
@@ -1137,6 +1186,9 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
     let reqTarget = null;
     let currentStage = 'local_handshake';
     let anomalyReported = false;
+    const effectiveUdpMode = blockUdp
+        ? 'block-udp'
+        : (udpMode === 'udp-over-tcp' || udpMode === 'block-udp' ? udpMode : 'socks5-udp');
 
     const emitSocksAnomaly = (payload) => {
         if (anomalyReported || typeof reportAnomaly !== 'function') return;
@@ -1247,6 +1299,55 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
                 return;
             }
         }
+        if (cmd === 0xf1 || cmd === 0xf2) {
+            if (effectiveUdpMode === 'block-udp') {
+                await settleDroppedUpstream(upstreamPromise);
+                try {
+                    clientSocket.write(buildSocks5Reply(0x07));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
+            if (cmd === 0xf1) {
+                if (isUdpRelayTargetBlocked(target.host, target.port, targetPolicy)) {
+                    await settleDroppedUpstream(upstreamPromise);
+                    try {
+                        clientSocket.write(buildSocks5Reply(0x02));
+                        clientSocket.end();
+                    } catch { /* ignore */ }
+                    cleanup();
+                    return;
+                }
+            } else if (udpCapabilityBox?.muxUdpRejected) {
+                await settleDroppedUpstream(upstreamPromise);
+                try {
+                    clientSocket.write(buildSocks5Reply(0x07));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
+        }
+        if (cmd === 0x03) {
+            if (
+                effectiveUdpMode === 'block-udp'
+                || (effectiveUdpMode === 'udp-over-tcp' && udpCapabilityBox?.muxUdpRejected)
+                || (
+                    effectiveUdpMode === 'socks5-udp'
+                    && udpCapabilityBox?.rawUdpRejected
+                    && (!tcp2udpFallback || udpCapabilityBox?.muxUdpRejected)
+                )
+            ) {
+                await settleDroppedUpstream(upstreamPromise);
+                try {
+                    clientSocket.write(buildSocks5Reply(0x07));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
+        }
         upstreamSocket = await upstreamPromise;
         if (closed || clientSocket.destroyed) {
             cleanup();
@@ -1290,8 +1391,117 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
             return;
         }
 
+        if (cmd === 0xf1) {
+            // ---- xfrpc-ios 0xF1 S5_UDP_CONN (single-destination length-prefixed UDP-over-TCP) ----
+            upstreamSocket.off('close', cleanup);
+            upstreamSocket.off('error', cleanup);
+            upstreamSocket.on('error', () => {});
+            const upstreamReq = Buffer.concat([Buffer.from([SOCKS_VER, 0xf1, 0x00]), target.raw]);
+            let respHead = null;
+            let bound = null;
+            try {
+                upstreamSocket.write(upstreamReq);
+                respHead = await readExact(upstreamSocket, 3);
+                bound = await readSocks5Address(upstreamSocket);
+            } catch {
+                respHead = Buffer.from([SOCKS_VER, 0x07, 0x00]);
+            }
+            if (!respHead || respHead[1] !== 0x00 || !bound || upstreamSocket.destroyed) {
+                try {
+                    clientSocket.write(buildSocks5Reply(respHead?.[1] || 0x07));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
+            upstreamSocket.once('error', cleanup);
+            upstreamSocket.once('close', cleanup);
+
+            clientSocket.write(Buffer.concat([Buffer.from([SOCKS_VER, 0x00, 0x00]), bound.raw]));
+            const leftC = drainBuffered(clientSocket);
+            const leftU = drainBuffered(upstreamSocket);
+            if (leftC) upstreamSocket.write(leftC);
+            if (leftU) clientSocket.write(leftU);
+            pipeline(clientSocket, upstreamSocket, cleanup);
+            pipeline(upstreamSocket, clientSocket, cleanup);
+            return;
+        }
+
+        if (cmd === 0xf2) {
+            // ---- xfrpc-ios 0xF2 S5_UDP_MUX (multiplexed UDP-over-TCP with per-packet target firewall!) ----
+            upstreamSocket.off('close', cleanup);
+            upstreamSocket.off('error', cleanup);
+            upstreamSocket.on('error', () => {});
+            const muxReq = Buffer.from([SOCKS_VER, 0xf2, 0x00, 0x01, 0, 0, 0, 0, 0, 0]);
+            let respHead = null;
+            let bound = null;
+            try {
+                upstreamSocket.write(muxReq);
+                respHead = await readExact(upstreamSocket, 3);
+                bound = await readSocks5Address(upstreamSocket);
+            } catch {
+                respHead = Buffer.from([SOCKS_VER, 0x07, 0x00]);
+            }
+            if (!respHead || respHead[1] !== 0x00 || !bound || upstreamSocket.destroyed) {
+                if (udpCapabilityBox) udpCapabilityBox.muxUdpRejected = true;
+                try {
+                    clientSocket.write(buildSocks5Reply(respHead?.[1] || 0x07));
+                    clientSocket.end();
+                } catch { /* ignore */ }
+                cleanup();
+                return;
+            }
+            upstreamSocket.once('error', cleanup);
+            upstreamSocket.once('close', cleanup);
+
+            clientSocket.write(Buffer.concat([Buffer.from([SOCKS_VER, 0x00, 0x00]), bound.raw]));
+            const leftU = drainBuffered(upstreamSocket);
+            if (leftU) clientSocket.write(leftU);
+            let uplinkBuf = drainBuffered(clientSocket) || Buffer.alloc(0);
+
+            const flushClientMuxFrames = () => {
+                while (uplinkBuf.length >= 2) {
+                    const frameLen = uplinkBuf.readUInt16BE(0);
+                    if (frameLen === 0 || frameLen > 65507) {
+                        cleanup();
+                        return;
+                    }
+                    if (uplinkBuf.length < 2 + frameLen) break;
+                    const fullFrame = uplinkBuf.subarray(0, 2 + frameLen);
+                    const frameBody = uplinkBuf.subarray(2, 2 + frameLen);
+                    uplinkBuf = uplinkBuf.subarray(2 + frameLen);
+                    const muxTarget = parseSocks5MuxFrameBody(frameBody);
+                    if (!muxTarget || isUdpRelayTargetBlocked(muxTarget.host, muxTarget.port, targetPolicy)) {
+                        continue;
+                    }
+                    try {
+                        upstreamSocket.write(fullFrame);
+                    } catch {
+                        cleanup();
+                        return;
+                    }
+                }
+            };
+
+            flushClientMuxFrames();
+            clientSocket.on('data', (chunk) => {
+                if (closed) return;
+                if (uplinkBuf.length + chunk.length > 1048576) {
+                    cleanup();
+                    return;
+                }
+                uplinkBuf = uplinkBuf.length > 0 ? Buffer.concat([uplinkBuf, chunk]) : chunk;
+                flushClientMuxFrames();
+            });
+            clientSocket.on('end', () => {
+                try { upstreamSocket?.end(); } catch { /* ignore */ }
+            });
+            pipeline(upstreamSocket, clientSocket, cleanup);
+            return;
+        }
+
         if (cmd === 0x03) {
-            if (blockUdp) {
+            if (effectiveUdpMode === 'block-udp') {
                 try {
                     clientSocket.write(buildSocks5Reply(0x07));
                     clientSocket.end();
@@ -1299,21 +1509,200 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
                 cleanup();
                 return;
             }
-            // ---- UDP ASSOCIATE (RFC 1928 §7) ----
+
+            const startUdpOverTcpMuxSession = async (muxSock) => {
+                muxSock.off('close', cleanup);
+                muxSock.off('error', cleanup);
+                muxSock.on('error', () => {});
+                const muxReq = Buffer.from([
+                    SOCKS_VER, 0xf2, 0x00,
+                    0x01, 0, 0, 0, 0,
+                    0, 0
+                ]);
+                let muxHead = null;
+                try {
+                    muxSock.write(muxReq);
+                    muxHead = await readExact(muxSock, 3);
+                    await readSocks5Address(muxSock);
+                } catch {
+                    if (udpCapabilityBox) udpCapabilityBox.muxUdpRejected = true;
+                    return { ok: false, repCode: 0x07 };
+                }
+                if (!muxHead || muxHead[1] !== 0x00 || muxSock.destroyed) {
+                    if (udpCapabilityBox) udpCapabilityBox.muxUdpRejected = true;
+                    return { ok: false, repCode: muxHead?.[1] || 0x07 };
+                }
+                muxSock.once('error', cleanup);
+                muxSock.once('close', cleanup);
+
+                const muxLocalUdp = dgram.createSocket('udp4');
+                localUdp = muxLocalUdp;
+                await new Promise((resolve, reject) => {
+                    muxLocalUdp.once('error', reject);
+                    muxLocalUdp.bind(0, '127.0.0.1', () => {
+                        muxLocalUdp.off('error', reject);
+                        resolve();
+                    });
+                });
+
+                if (closed || clientSocket.destroyed) {
+                    return { ok: false, cancelled: true, repCode: 0x01 };
+                }
+
+                let clientUdpEndpoint = null;
+                muxLocalUdp.on('message', (msg, rinfo) => {
+                    if (closed || rinfo.address !== '127.0.0.1') return;
+                    if (!clientUdpEndpoint) {
+                        clientUdpEndpoint = { address: rinfo.address, port: rinfo.port };
+                    } else if (clientUdpEndpoint.port !== rinfo.port) {
+                        return;
+                    }
+                    const udpTarget = parseSocks5UdpTarget(msg);
+                    if (!udpTarget || isUdpRelayTargetBlocked(udpTarget.host, udpTarget.port, targetPolicy)) {
+                        return;
+                    }
+                    const muxBody = msg.subarray(3);
+                    if (muxBody.length === 0 || muxBody.length > 65507) return;
+                    const frame = Buffer.allocUnsafe(2 + muxBody.length);
+                    frame.writeUInt16BE(muxBody.length, 0);
+                    muxBody.copy(frame, 2);
+                    try {
+                        muxSock.write(frame);
+                    } catch {
+                        // ignore transient write errors on closing socket
+                    }
+                });
+
+                let downlinkBuf = drainBuffered(muxSock) || Buffer.alloc(0);
+                const flushDownlinkMuxFrames = () => {
+                    while (downlinkBuf.length >= 2) {
+                        const frameLen = downlinkBuf.readUInt16BE(0);
+                        if (frameLen === 0 || frameLen > 65507) {
+                            cleanup();
+                            return;
+                        }
+                        if (downlinkBuf.length < 2 + frameLen) break;
+                        const muxBody = downlinkBuf.subarray(2, 2 + frameLen);
+                        downlinkBuf = downlinkBuf.subarray(2 + frameLen);
+                        if (!clientUdpEndpoint) continue;
+                        const parsed = parseSocks5MuxFrameBody(muxBody);
+                        if (!parsed || !parsed.port) continue;
+                        const udpPkt = Buffer.allocUnsafe(3 + muxBody.length);
+                        udpPkt[0] = 0x00;
+                        udpPkt[1] = 0x00;
+                        udpPkt[2] = 0x00;
+                        muxBody.copy(udpPkt, 3);
+                        try {
+                            muxLocalUdp.send(udpPkt, clientUdpEndpoint.port, clientUdpEndpoint.address);
+                        } catch {
+                            // ignore transient send errors
+                        }
+                    }
+                };
+
+                flushDownlinkMuxFrames();
+                muxSock.on('data', (chunk) => {
+                    if (closed) return;
+                    if (downlinkBuf.length + chunk.length > 1048576) {
+                        cleanup();
+                        return;
+                    }
+                    downlinkBuf = downlinkBuf.length > 0 ? Buffer.concat([downlinkBuf, chunk]) : chunk;
+                    flushDownlinkMuxFrames();
+                });
+
+                muxLocalUdp.on('error', cleanup);
+                const localUdpPort = muxLocalUdp.address().port;
+                clientSocket.write(buildSocks5Reply(0x00, '127.0.0.1', localUdpPort));
+                clientSocket.on('data', () => {});
+                return { ok: true, repCode: 0x00 };
+            };
+
+            if (
+                effectiveUdpMode === 'udp-over-tcp'
+                || (effectiveUdpMode === 'socks5-udp' && udpCapabilityBox?.rawUdpRejected && tcp2udpFallback)
+            ) {
+                const muxRes = await startUdpOverTcpMuxSession(upstreamSocket);
+                if (!muxRes.ok) {
+                    if (!muxRes.cancelled) {
+                        emitSocksAnomaly({
+                            stage: 'udp_associate',
+                            reason: 'upstream_udp_unsupported',
+                            targetHost: target.host,
+                            targetPort: target.port,
+                            repCode: muxRes.repCode,
+                            error: `SOCKS5 upstream UDP-over-TCP (0xF2) unsupported (rep=${muxRes.repCode})`
+                        });
+                        try {
+                            clientSocket.write(buildSocks5Reply(muxRes.repCode));
+                            clientSocket.end();
+                        } catch { /* ignore */ }
+                    }
+                    cleanup();
+                }
+                return;
+            }
+
+            // ---- UDP ASSOCIATE (RFC 1928 §7) with automatic xfrpc-ios 0xF2 UDP-over-TCP fallback ----
+            // Detach session-wide cleanup from upstreamSocket during the 0x03 probe so an upstream
+            // that sends rep!=0x00 + immediate FIN/EOF does not tear down clientSocket before 0xF2 fallback.
+            upstreamSocket.off('close', cleanup);
+            upstreamSocket.off('error', cleanup);
+            upstreamSocket.on('error', () => {});
             const udpAssocReq = Buffer.from([
                 SOCKS_VER, 0x03, 0x00,
                 0x01, 0, 0, 0, 0,
                 0, 0
             ]);
-            upstreamSocket.write(udpAssocReq);
+            let respHead = null;
+            let upstreamBound = null;
+            try {
+                upstreamSocket.write(udpAssocReq);
+                respHead = await readExact(upstreamSocket, 3);
+                upstreamBound = await readSocks5Address(upstreamSocket);
+            } catch {
+                respHead = Buffer.from([SOCKS_VER, 0x07, 0x00]);
+                upstreamBound = { host: '0.0.0.0', port: 0 };
+            }
+            if (!respHead || respHead[1] !== 0x00 || !upstreamBound?.port || upstreamSocket.destroyed) {
+                const failRep = respHead?.[1] || 0x01;
+                if (udpCapabilityBox) udpCapabilityBox.rawUdpRejected = true;
+                try {
+                    upstreamSocket.destroy();
+                } catch { /* ignore */ }
+                upstreamSocket = null;
 
-            const respHead = await readExact(upstreamSocket, 3);
-            const upstreamBound = await readSocks5Address(upstreamSocket);
-            if (respHead[1] !== 0x00 || !upstreamBound.port) {
-                const failRep = respHead[1] || 0x01;
+                if (tcp2udpFallback && !udpCapabilityBox?.muxUdpRejected && !closed && !clientSocket.destroyed) {
+                    let fallbackSock = null;
+                    try {
+                        fallbackSock = await connectUpstreamSocks5(upstream, {
+                            hostResolver,
+                            activeSockets,
+                            isCancelled: () => closed || clientSocket.destroyed
+                        });
+                        if (!closed && !clientSocket.destroyed) {
+                            upstreamSocket = fallbackSock;
+                            configureRelaySocket(upstreamSocket, cleanup);
+                            upstreamSocket.once('error', cleanup);
+                            upstreamSocket.once('close', cleanup);
+                            const muxRes = await startUdpOverTcpMuxSession(upstreamSocket);
+                            if (muxRes.ok) {
+                                return;
+                            }
+                        } else {
+                            try { fallbackSock.destroy(); } catch { /* ignore */ }
+                            cleanup();
+                            return;
+                        }
+                    } catch {
+                        if (udpCapabilityBox) udpCapabilityBox.muxUdpRejected = true;
+                        try { fallbackSock?.destroy(); } catch { /* ignore */ }
+                    }
+                }
+
                 emitSocksAnomaly({
                     stage: 'udp_associate',
-                    reason: 'upstream_socks_rejected',
+                    reason: 'upstream_udp_unsupported',
                     targetHost: target.host,
                     targetPort: target.port,
                     repCode: failRep,
@@ -1326,6 +1715,8 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
                 cleanup();
                 return;
             }
+            upstreamSocket.once('error', cleanup);
+            upstreamSocket.once('close', cleanup);
 
             const rawUdpHost = (!upstreamBound.host || upstreamBound.host === '0.0.0.0' || upstreamBound.host === '::' || upstreamBound.host === '0:0:0:0:0:0:0:0')
                 ? upstream.host
@@ -1344,21 +1735,23 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
             }
             const upstreamUdpPort = upstreamBound.port;
 
-            localUdp = dgram.createSocket('udp4');
-            upstreamUdp = dgram.createSocket(net.isIP(upstreamUdpHost) === 6 ? 'udp6' : 'udp4');
+            const rawLocalUdp = dgram.createSocket('udp4');
+            const rawUpstreamUdp = dgram.createSocket(net.isIP(upstreamUdpHost) === 6 ? 'udp6' : 'udp4');
+            localUdp = rawLocalUdp;
+            upstreamUdp = rawUpstreamUdp;
 
             await new Promise((resolve, reject) => {
-                localUdp.once('error', reject);
-                localUdp.bind(0, '127.0.0.1', () => {
-                    localUdp.off('error', reject);
+                rawLocalUdp.once('error', reject);
+                rawLocalUdp.bind(0, '127.0.0.1', () => {
+                    rawLocalUdp.off('error', reject);
                     resolve();
                 });
             });
 
             await new Promise((resolve, reject) => {
-                upstreamUdp.once('error', reject);
-                upstreamUdp.connect(upstreamUdpPort, upstreamUdpHost, () => {
-                    upstreamUdp.off('error', reject);
+                rawUpstreamUdp.once('error', reject);
+                rawUpstreamUdp.connect(upstreamUdpPort, upstreamUdpHost, () => {
+                    rawUpstreamUdp.off('error', reject);
                     resolve();
                 });
             });
@@ -1370,38 +1763,37 @@ async function handleSocks5Client(clientSocket, upstream, { activeSockets, activ
 
             let clientUdpEndpoint = null;
 
-            localUdp.on('message', (msg, rinfo) => {
-                if (rinfo.address !== '127.0.0.1') return;
+            rawLocalUdp.on('message', (msg, rinfo) => {
+                if (closed || rinfo.address !== '127.0.0.1') return;
                 if (!clientUdpEndpoint) {
                     clientUdpEndpoint = { address: rinfo.address, port: rinfo.port };
                 } else if (clientUdpEndpoint.port !== rinfo.port) {
                     return;
                 }
                 const udpTarget = parseSocks5UdpTarget(msg);
-                if (!udpTarget) return;
-                if (evaluateRelayTargetPolicy(udpTarget.host, udpTarget.port, targetPolicy).blocked) {
+                if (!udpTarget || isUdpRelayTargetBlocked(udpTarget.host, udpTarget.port, targetPolicy)) {
                     return;
                 }
                 try {
-                    upstreamUdp?.send(msg);
+                    rawUpstreamUdp.send(msg);
                 } catch {
                     // ignore transient send errors
                 }
             });
 
-            upstreamUdp.on('message', (msg) => {
-                if (!clientUdpEndpoint) return;
+            rawUpstreamUdp.on('message', (msg) => {
+                if (closed || !clientUdpEndpoint) return;
                 try {
-                    localUdp?.send(msg, clientUdpEndpoint.port, clientUdpEndpoint.address);
+                    rawLocalUdp.send(msg, clientUdpEndpoint.port, clientUdpEndpoint.address);
                 } catch {
                     // ignore transient send errors
                 }
             });
 
-            localUdp.on('error', cleanup);
-            upstreamUdp.on('error', cleanup);
+            rawLocalUdp.on('error', cleanup);
+            rawUpstreamUdp.on('error', cleanup);
 
-            const localUdpPort = localUdp.address().port;
+            const localUdpPort = rawLocalUdp.address().port;
             clientSocket.write(buildSocks5Reply(0x00, '127.0.0.1', localUdpPort));
 
             clientSocket.on('data', () => {});
@@ -1794,6 +2186,8 @@ function handleHttpProxyClient(clientSocket, upstream, { activeSockets, activeCl
  */
 export async function startLocalProxyRelay(proxy, {
     blockUdp = false,
+    udpMode = null,
+    tcp2udpFallback = true,
     blockPrivateTargets = true,
     protectedPorts = null,
     allowedLoopbackPorts = null,
@@ -1832,6 +2226,10 @@ export async function startLocalProxyRelay(proxy, {
     });
     let currentHostResolver = createCachedHostResolver(currentUpstream.host);
     let currentTlsSessionBox = { session: null };
+    let currentUdpMode = blockUdp
+        ? 'block-udp'
+        : (udpMode === 'udp-over-tcp' || udpMode === 'block-udp' ? udpMode : 'socks5-udp');
+    let currentUdpCapabilityBox = { rawUdpRejected: false, muxUdpRejected: false };
 
     // Pre-warm DNS resolution of upstream gateway asynchronously on relay creation
     void currentHostResolver.resolve();
@@ -1855,12 +2253,17 @@ export async function startLocalProxyRelay(proxy, {
         const connUpstream = currentUpstream;
         const connHostResolver = currentHostResolver;
         const connTlsSessionBox = currentTlsSessionBox;
+        const connUdpMode = currentUdpMode;
+        const connUdpCapabilityBox = currentUdpCapabilityBox;
         if (isSocks5) {
             void handleSocks5Client(socket, connUpstream, {
                 activeSockets,
                 activeClosers,
                 hostResolver: connHostResolver,
-                blockUdp,
+                blockUdp: connUdpMode === 'block-udp',
+                udpMode: connUdpMode,
+                tcp2udpFallback: tcp2udpFallback !== false,
+                udpCapabilityBox: connUdpCapabilityBox,
                 targetPolicy,
                 reportAnomaly
             });
@@ -1895,7 +2298,19 @@ export async function startLocalProxyRelay(proxy, {
         host: '127.0.0.1',
         port,
         kind: isSocks5 ? 'socks5' : 'http',
-        udpSupported: isSocks5 && !blockUdp,
+        get udpMode() {
+            return currentUdpMode;
+        },
+        get udpSupported() {
+            return isSocks5 && currentUdpMode !== 'block-udp';
+        },
+        setUdpMode: (nextMode) => {
+            if (nextMode === 'block-udp' || nextMode === 'udp-over-tcp' || nextMode === 'socks5-udp') {
+                currentUdpMode = nextMode;
+                return true;
+            }
+            return false;
+        },
         updateTargetPolicy: (next = {}) => {
             if (next.blockPrivateTargets !== undefined) {
                 targetPolicy.blockPrivateTargets = Boolean(next.blockPrivateTargets);
@@ -1930,6 +2345,7 @@ export async function startLocalProxyRelay(proxy, {
             // Isolate TLS session box per upstream generation so in-flight connections to the old upstream
             // can never overwrite the new upstream's session ticket.
             currentTlsSessionBox = { session: null };
+            currentUdpCapabilityBox = { rawUdpRejected: false, muxUdpRejected: false };
             currentHostResolver = createCachedHostResolver(currentUpstream.host);
             void currentHostResolver.resolve();
             return true;
