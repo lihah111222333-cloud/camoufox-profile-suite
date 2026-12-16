@@ -53,7 +53,17 @@ if (process.env.NO_EXIT_PROXY !== '1') {
 const version = await AO.fetchHubVersion({ proxy, log });
 log('反重力客户端版本号 ' + version + ' | UA: ' + AO.antigravityUserAgent(version));
 
-const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
+// 本机回调监听先起（随机端口），并把该端口放进浏览器的本地端口白名单（allowedLocalPorts）。
+// 端口扫描守卫默认把网页对 localhost 的请求当探测拦掉，回调页会显示 Unable to connect（2026-12-13 实测）；
+// 放行后回调页正常落到「授权成功」。授权码另有请求层截获兜底，两条通道谁先到算谁。
+// managed-proxy 模式（托管出口）禁止本地端口例外：那种环境不带白名单，维持请求层截获。
+const state = AO.newState();
+const cb = await AO.startCallbackServer({ state });
+const portScanMode = String(process.env.CAMOUFOX_PORT_SCAN_MODE || '').trim().toLowerCase();
+const managedEgress = Boolean(String(process.env.CAMOUFOX_MANAGED_EGRESS_ORIGIN || '').trim()) || (portScanMode !== '' && portScanMode !== 'url-only');
+if (managedEgress) log('托管出口模式：不放开本地回调端口，回调页仍会被守卫拦，授权码走请求层截获');
+else log('回调监听 127.0.0.1:' + cb.port + ' 已起，该端口已加入浏览器本地端口白名单');
+const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true }, ...(managedEgress ? {} : { allowedLocalPorts: [cb.port] }) };
 const r = await AP.openAccountBrowser({ email: EMAIL, proxy: t.scanner_entry.replace('socks5h://', 'socks5://'), options: P, log, nativeProfileId: process.env.NATIVE_PROFILE_ID || acct.nativeProfile || null });
 const session = r.session;
 const nativeId = r.nativeProfileId;
@@ -79,7 +89,6 @@ async function clickButton(page, name, wait = 9000) {
 }
 
 const out = { ok: false, stage: '', token: false, identity: false, eligibility: '', projectId: '', reasons: [], validationRequired: false, modelsCount: 0 };
-let cb = null;
 let holding = false;
 try {
     const page = await session.getPage();
@@ -95,8 +104,6 @@ try {
         if (/confirmidentifier|challenge|recaptcha/i.test(wherePath)) { out.risk = '登录态已失效，Google 要求重新验证'; process.exitCode = 7; }
     }
     else {
-        const state = AO.newState();
-        cb = await AO.startCallbackServer({ state });
         let fromBrowser = null;
         let serverRes = null;
         cb.waitForCode().then((x) => { serverRes = x; });   // 本机监听先收到时，页面循环要立刻停
@@ -118,6 +125,15 @@ try {
             const b = await bodyText(page);
             let tag = p;
             if (/challenge\/recaptcha/i.test(p) || /unusual traffic|not a robot|couldn.t verify/i.test(b)) { out.stage = 'risk-page'; out.risk = 'reCAPTCHA @ ' + p; log('遇到风控页，停: ' + out.risk); break; }
+            if (process.env.STOP_ON_VERIFY === '1') {
+                const verifyPathRe = /\/challenge\/(pwd|totp|iap|dp|ipp|sdk|bsq|ood)|signin\/identifier|ServiceLogin/i;
+                const verifyTextRe = /verify it['’]s you|verify your identity|2-step verification|two-step verification|verification code|enter (your |the )?code|enter your password|security check|confirm your identity|authentication code|not a robot|unusual traffic|captcha|get a verification code/i;
+                if (verifyPathRe.test(p) || verifyTextRe.test(b)) {
+                    out.stage = 'verify-hold'; out.risk = '需要人工验证 @ ' + p;
+                    log('⏸ 遇到需要人工处理的验证页，停止自动操作，浏览器保持打开: ' + p + ' | ' + b.slice(0, 180));
+                    break;
+                }
+            }
             if (/downloaded this app from Google/i.test(b) || /\/signin\/oauth\/[^/]+\/(nativeapp|firstparty)/i.test(p)) {
                 // Google 给第一方原生应用加的防钓鱼提示页（2026-12-12 实测）：卡片标题 Make sure that you downloaded this app from
                 // Google，下面 Cancel / Sign in 两个按钮，要点 Sign in 才进授权同意页
@@ -158,7 +174,7 @@ try {
         }
         // 收授权码：本机监听或浏览器截获，谁先到算谁
         const codeRes = fromBrowser || serverRes || await Promise.race([cb.waitForCode(), sleep(20000).then(() => ({ ok: false, error: '回调没来' }))]);
-        if (!codeRes.ok) { out.stage = 'no-code'; out.error = codeRes.error; log('没拿到授权码: ' + codeRes.error); }
+        if (!codeRes.ok) { if (out.stage !== 'verify-hold') out.stage = 'no-code'; out.error = codeRes.error; log('没拿到授权码: ' + codeRes.error); }
         else {
             out.stage = 'code';
             log('拿到授权码，换令牌');

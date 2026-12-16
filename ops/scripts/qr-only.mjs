@@ -30,9 +30,12 @@ const UP = await import(ROOT + '/farm/core/gmail-upleveling.mjs');
 
 const OUT = process.env.QR_OUT || '/tmp/qr-out';
 const HOLD_MIN = Number(process.env.HOLD_MIN || 12);
+const KEEP_OPEN = process.env.KEEP_OPEN === '1';
 const ENTRY = String(process.env.EXIT_ENTRY || '');
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 let tracker = null; // 可选建号追踪；SIGNUP_TRACKING=1 才初始化
+let lastSms = null;
+let currentFlow = 'qr_outbound_sms';
 
 if (!ENTRY) { console.error('缺 EXIT_ENTRY'); process.exit(2); }
 fs.mkdirSync(OUT, { recursive: true });
@@ -144,6 +147,10 @@ async function graceful(reason, code = 0) {
     } catch { /* 追踪失败不影响收尾 */ }
   }
   try { await AP.saveLoginState(session, { page: pa }); } catch { /* ignore */ }
+  if (KEEP_OPEN && code !== 130 && code !== 143) {
+    log('KEEP_OPEN=1：登录态已保存，浏览器保持打开，不退出');
+    await new Promise(() => {});
+  }
   try { await session.stop(); } catch { /* ignore */ }
   log('登录态已保存');
   process.exit(code);
@@ -231,20 +238,26 @@ fs.writeFileSync(path.join(OUT, 'status.json'), JSON.stringify({
 
 // 静默扫码：把二维码直接交给手机上的 YTVerify /sv2；插件不可用时保留手动扫码窗口。
 let autoQr = null;
+if (process.env.NO_AUTO_SV2 === '1') {
+  log('NO_AUTO_SV2=1：跳过自动 /sv2，停在二维码页等手动扫码');
+} else {
 try {
   autoQr = await UP.verifyQrWithPlugin({
     qrUrl: qr,
     ctrlBase: process.env.YTV_CTRL || 'http://127.0.0.1:19081',
     edgeBase: process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18082',
+    sv2Query: process.env.SV2_EXP || '',
     timeoutMs: Math.max(60000, HOLD_MIN * 60 * 1000 - 30000),
     log: (m) => log('  ' + m),
     onSms: (m) => {
+      lastSms = m;
       if (tracker) tracker.sms({ direction: 'sent', deviceId: m.deviceId, taskId: m.taskId, phoneNumber: m.phoneNumber, taskStatus: m.taskStatus, matchMethod: 'task_id' });
     },
   });
   log('注册 QR 静默验证: ' + JSON.stringify(autoQr));
 } catch (e) {
   log('注册 QR 静默验证异常: ' + String((e && e.message) || e).slice(0, 160));
+}
 }
 if (autoQr && autoQr.reason === 'plugin_unavailable') {
   log('手机插件不可用，保留手动扫码窗口');
@@ -262,9 +275,10 @@ while (Date.now() < deadline) {
   const text = String(await pa.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => ''));
   if (/used too many times for verification|Try using another device to verify/i.test(text)) {
     log('设备验证次数达到 Google 上限：Try using another device to verify');
+    if (tracker) tracker.quota({ deviceId: lastSms && lastSms.deviceId, targetNumber: lastSms && lastSms.phoneNumber, reason: 'device_quota', flowType: currentFlow, evidenceExcerpt: text.slice(0, 500), occurredAt: new Date().toISOString() });
     await graceful('device-quota', 6);
   }
-  if (/couldn't verify your info|Something went wrong and we couldn't verify/i.test(text)) {
+  if (/couldn['’]t verify your info|Something went wrong and we couldn['’]t verify/i.test(text)) {
     log('Google 验证页报错：无法验证身份');
     await graceful('verify-failed', 7);
   }
@@ -294,13 +308,16 @@ try {
 
 // 3) 确认 Gmail 可用（含 upleveling 静默扫码）
 let gmailMeta = null;
+currentFlow = 'gmail_upleveling';
 try {
   gmailMeta = await UP.verifyGmailUpleveling({
     page: pa,
     ctrlBase: process.env.YTV_CTRL || 'http://127.0.0.1:19081',
     edgeBase: process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18082',
+    sv2Query: process.env.SV2_EXP || '',
     log: (m) => log('  ' + m),
     onSms: (m) => {
+      lastSms = m;
       if (tracker) tracker.sms({ direction: 'sent', deviceId: m.deviceId, taskId: m.taskId, phoneNumber: m.phoneNumber, taskStatus: m.taskStatus, matchMethod: 'task_id' });
     },
   });
@@ -308,7 +325,10 @@ try {
   log('Gmail upleveling 异常: ' + String((e && e.message) || e).slice(0, 160));
 }
 gmailOk = Boolean(gmailMeta && gmailMeta.ok);
-if (gmailMeta) log('Gmail 静默验证: ' + JSON.stringify(gmailMeta));
+if (gmailMeta) {
+  log('Gmail 静默验证: ' + JSON.stringify(gmailMeta));
+  if (gmailMeta.reason === 'device-quota' && tracker) tracker.quota({ deviceId: lastSms && lastSms.deviceId, targetNumber: lastSms && lastSms.phoneNumber, reason: 'device_quota', flowType: 'gmail_upleveling', evidenceExcerpt: 'Gmail upleveling device quota', occurredAt: new Date().toISOString() });
+}
 if (!gmailOk) {
   const p2 = String(await pa.evaluate(() => location.pathname).catch(() => ''));
   if (/\/mail\/u\//.test(p2)) gmailOk = true;

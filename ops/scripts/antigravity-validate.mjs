@@ -26,6 +26,7 @@ function curlGet(url, timeoutSec = 25) {
 
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
 const AO = await import(ROOT + '/farm/core/antigravity-oauth.mjs');
+const { passUplevelingGate } = await import(ROOT + '/farm/core/gmail-phone-verify.mjs');
 
 // 1) 读令牌
 const recs = fs.readFileSync(AO.TOKEN_FILE, 'utf8').split('\n').filter((l) => l.includes(EMAIL));
@@ -58,7 +59,7 @@ if (exitSn) {
 }
 if (process.env.NO_EXIT_PROXY !== '1' && !entry) { console.error('取不到绑定出口，停止（避免用本机 IP 触发风控）'); process.exit(5); }
 const proxy = process.env.NO_EXIT_PROXY === '1' ? null : entry.replace('socks5h://', 'socks5://');
-const P = { headless: false, humanize: true, os: 'windows' };
+const P = { headless: false, humanize: true, os: 'windows', window: [1360, 900] }; // 窗口尺寸与 antigravity-rt.mjs 一致：本机显示器宽 1728，默认窗口 2560 起不来（2026-12-13 实测 exit 4）
 let out;
 try {
     out = await AP.openAccountBrowser({
@@ -91,8 +92,10 @@ let landed = '';
 for (let i = 0; i < 24; i += 1) {
     const { u, title } = await readState();
     const low = u.toLowerCase();
+    const pathname = (() => { try { return new URL(u).pathname; } catch { return ''; } })();
+    const lowPath = pathname.toLowerCase();
 
-    if (low.includes('auth_success') || low.includes('code-assist') || low.includes('developers.google.com')) {
+    if (lowPath.includes('auth_success') || lowPath.includes('code-assist') || lowPath.includes('/gemini-code-assist/')) {
         landed = 'auth_success';
         log('落点 ' + u.slice(0, 120) + ' | ' + title.slice(0, 60));
         break;
@@ -117,6 +120,18 @@ for (let i = 0; i < 24; i += 1) {
         landed = 'session-expired';
         break;
     }
+    if (lowPath.includes('uplevelingstep') || lowPath.includes('/challenge/iap')) {
+        log('检测到 Google upleveling，开始 QR 自动验证: ' + u.slice(0, 120));
+        try {
+            const gate = await passUplevelingGate(page, { mode: 'qr', log });
+            log('upleveling QR 结果: ' + JSON.stringify({ ok: Boolean(gate && gate.ok), landing: (gate && gate.landing) || '' }));
+            if (gate && gate.ok) { await sleep(3000); landed = 'auth_success'; break; }
+            landed = 'upleveling-failed'; break;
+        } catch (e) {
+            log('upleveling QR 异常: ' + String((e && e.message) || e).slice(0, 160));
+            landed = 'upleveling-error'; break;
+        }
+    }
     if (low.includes('/v3/signin') || /sign in/i.test(title) || low.includes('challenge')) {
         landed = 'login-required';
         log('落点 ' + u.slice(0, 120) + ' | ' + title.slice(0, 60));
@@ -128,9 +143,14 @@ for (let i = 0; i < 24; i += 1) {
 if (!landed) landed = 'unknown';
 log('阶段结果: ' + landed + ' | 点过 Try again 次数=' + triedAgain);
 
-// 5) 回读资格
-const again = await AO.ensureProject({ accessToken: rec.access_token, version: '1.5.30', proxy: '', log: () => {} }).catch(() => null);
-log('资格回读: eligibility=' + (again && again.eligibility) + ' | project=' + ((again && again.projectId) || '(空)'));
+// 5) 回读资格并统一回写 Token 记录，避免界面继续显示旧 verification / 0 模型
+let finalized = null;
+try {
+    finalized = await AO.finalizeAccountEligibility({ email: EMAIL, version: rec.hub_version || '1.5.31', proxy: '', log: (m) => log(m) });
+} catch (e) {
+    log('资格回读失败: ' + String((e && e.message) || e).slice(0, 140));
+}
+if (finalized) log('资格回读并落账: eligibility=' + finalized.eligibility + ' | project=' + (finalized.projectId || '(空)') + (finalized.eligibility === 'ready' ? ' | models=' + finalized.modelsCount : ''));
 
 if (process.env.HOLD === '1') {
     log('浏览器保持打开；退出：touch /tmp/hold_quit_' + (out.nativeProfileId || '') );

@@ -40,10 +40,18 @@ function recordPhone(row) {
   try { fs.appendFileSync(PHONE_USAGE, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 }); } catch { /* ignore */ }
 }
 const N = Number(process.env.BATCH_N || 1);
+const PROXY_PORT = Number(process.env.BATCH_PROXY_PORT || 8888);
+const PROBE_PORT = Number(process.env.BATCH_PROBE_PORT || 8899);
+const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
+const B_HEADLESS = process.env.BATCH_B_HEADLESS === undefined ? resolveDefaultHeadless() : /^(1|true|yes)$/i.test(String(process.env.BATCH_B_HEADLESS));
+const SEND_CONFIRM_MS = Number(process.env.SEND_CONFIRM_MS || 180000);
+const MAX_SMS_DEVICES = Number(process.env.SMS_MAX_DEVICES || 6);
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+console.log('STATE_PATH=' + LEDGER + ' CWD=' + process.cwd());
 
 // 可选建号追踪（默认关闭）：只由运行器上报 phone-api 建号追踪接口，不改本脚本主流程。
 let activeTracker = null;
+let serverSmsDeviceUsage = new Map();
 async function startActiveSignupTracker(meta) {
   if (process.env.SIGNUP_TRACKING !== '1') return;
   try {
@@ -134,7 +142,8 @@ async function provisionExits(want = 3) {
   if (!forceSn && process.env.VPHONE_GATE === '1') {
     try { forceSn = JSON.parse(fs.readFileSync('/tmp/.cloudphone_exit.json', 'utf8')).sn; } catch { /* 自由选 */ }
   }
-  // 账本里已经用过的出口 IP 不再使用（一 IP 一号）
+  // 账本里已经用过的出口 IP 不再使用（一 IP 一号）；用户明确要求复用时可用 ALLOW_USED_EXIT=1 放行
+  const allowUsedExit = process.env.ALLOW_USED_EXIT === '1';
   const usedIps = new Set();
   try {
     for (const line of fs.readFileSync(LEDGER, 'utf8').split(String.fromCharCode(10))) {
@@ -154,6 +163,17 @@ async function provisionExits(want = 3) {
         if (ip && !usedIps.has(ip)) { usedIps.add(ip); added += 1; }
       }
       if (added) log('服务端建号用量补充已用出口 IP ' + added + ' 个（窗口 ' + hours + 'h）');
+      const du = await curlJson(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000', 20);
+      if (du && Array.isArray(du.items)) {
+        serverSmsDeviceUsage = new Map();
+        for (const item of du.items) {
+          const rec = { sent: Number(item.sent || 0), received: Number(item.received || 0), quota: Number(item.quota || 0), by_flow: item.by_flow || [] };
+          for (const k of [item.device_number, item.sys_device_uid, item.device_id]) {
+            if (k !== undefined && k !== null && String(k).trim()) serverSmsDeviceUsage.set(String(k).trim(), rec);
+          }
+        }
+        log('服务端设备验证用量: ' + serverSmsDeviceUsage.size + ' 个键（窗口 ' + hours + 'h）');
+      }
     } catch { /* 追踪接口不可用不阻塞选路 */ }
   }
   const all = (list?.items || []).filter((x) => x.status === 'running' && x.scanner_entry && x.device_online === true
@@ -164,7 +184,7 @@ async function provisionExits(want = 3) {
   const found = [];
   for (const t of run.slice(0, 24)) { // 探到想要的条数就停
     if (found.length >= want) break;
-    const probePort = 8899;
+    const probePort = PROBE_PORT;
     const pid = spawn('node', [ROOT + '/ops/scripts/http2socks.mjs', '--upstream', t.scanner_entry, '--port', String(probePort)], { stdio: 'ignore' });
     await new Promise((r) => setTimeout(r, 4500));
     const ip = await new Promise((resolve) => {
@@ -173,7 +193,8 @@ async function provisionExits(want = 3) {
     });
     try { pid.kill('SIGTERM'); } catch { /* ignore */ }
     if (!ip) continue;
-    if (usedIps.has(ip)) { log('出口 ' + t.sn + ' → ' + ip + ' 已被用过，跳过'); continue; }
+    if (!allowUsedExit && usedIps.has(ip)) { log('出口 ' + t.sn + ' → ' + ip + ' 已被用过，跳过'); continue; }
+    if (allowUsedExit && usedIps.has(ip)) log('ALLOW_USED_EXIT=1：明确允许复用已用出口 ' + t.sn + ' → ' + ip);
     // PREFER_VN_EXIT：实测越南出口 + 越南卡是唯一成功过 crossflow 的组合，
     // 所以越南优先；其他国家只作为兜底候选。
     let ctry = '', org = '', city = '', region = '';
@@ -211,7 +232,7 @@ async function killByPort(port) {
 
 async function exitIpVia8888() {
   const out = await new Promise((resolve) => {
-    const p = spawn('curl', ['-s', '--max-time', '12', '-x', 'http://127.0.0.1:8888', 'https://ipinfo.io/ip']);
+    const p = spawn('curl', ['-s', '--max-time', '12', '-x', 'http://127.0.0.1:' + PROXY_PORT, 'https://ipinfo.io/ip']);
     let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => resolve(s.trim())); p.on('error', () => resolve(''));
   });
   return out;
@@ -219,9 +240,9 @@ async function exitIpVia8888() {
 
 async function switchProxy(entry) {
   if (proxyProc) { try { proxyProc.kill('SIGTERM'); } catch { /* ignore */ } proxyProc = null; }
-  await killByPort(8888);
+  await killByPort(PROXY_PORT);
   await sleep(2500);
-  proxyProc = spawn('node', [ROOT + '/ops/scripts/http2socks.mjs', '--upstream', entry, '--port', '8888'], { stdio: 'ignore' });
+  proxyProc = spawn('node', [ROOT + '/ops/scripts/http2socks.mjs', '--upstream', entry, '--port', String(PROXY_PORT)], { stdio: 'ignore' });
   for (let i = 0; i < 6; i += 1) {
     await sleep(2500);
     const ip = await exitIpVia8888();
@@ -247,7 +268,9 @@ async function gate(name, info = {}) {
   }
   log('⚠ 检查点 [' + name + '] 等待超时，按原流程继续');
 }
-const PROFILE_OPTS = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
+const SIGNUP_WINDOW_W = Number(process.env.SIGNUP_WINDOW_W || 1360);
+const SIGNUP_WINDOW_H = Number(process.env.SIGNUP_WINDOW_H || 900);
+const PROFILE_OPTS = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [SIGNUP_WINDOW_W, SIGNUP_WINDOW_H], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
 
 /** 用 DPV 机制过一道验证：打开 url → 点 Send SMS → 抓号码正文 → 发短信 */
 async function pagePath(pa) {
@@ -258,6 +281,16 @@ async function pagePath(pa) {
 async function pageAdvanced(pa, re) {
   const p = await pagePath(pa);
   return p && !re.test(p) ? p : null;
+}
+
+/** Google 设备验证配额页：当前二维码/会话已作废，需要 Try another device 重新出码。 */
+async function pageQuota(pa) {
+  try {
+    const p = await pagePath(pa);
+    const text = String(await pa.evaluate(() => (document.body && document.body.innerText) || '').catch(() => '')).replace(/\s+/g, ' ');
+    const quota = /used too many times for verification|try using another device to verify/i.test(text) || /crossflowverification\/error/i.test(p);
+    return { quota, path: p, text: text.slice(0, 260) };
+  } catch { return { quota: false, path: '', text: '' }; }
 }
 
 async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceRe = null, account = null } = {}) {
@@ -285,17 +318,36 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   // 先看最近的发送记录：把 smc_unreachable / not_transmitted 的设备暂时排除，
   // 并把最近有 delivered / sent 的设备排到前面。这些卡是时段性的，不做永久拉黑。
   await ensureEdge();
-  const recent = await curlJson(EDGE + '/api/v1/sms/tasks?limit=60', 30);
+  const recent = await curlJson(EDGE + '/api/v1/sms/tasks?limit=300', 30);
   const badDevs = new Set(), goodDevs = new Set();
+  const usageCount = new Map();
   for (const t of (recent?.items || recent?.tasks || [])) {
     const key = t.device_number || t.sys_device_uid;
     if (!key) continue;
+    usageCount.set(String(key), (usageCount.get(String(key)) || 0) + 1);
     const rm = String(t.result_message || '');
     if (/smc_unreachable|not_transmitted/.test(rm)) badDevs.add(key);
-    if (t.status === 'delivered' || t.status === 'sent') goodDevs.add(key);
+    if (t.status === 'delivered') goodDevs.add(key);
   }
+  try {
+    for (const line of fs.readFileSync(PHONE_USAGE, 'utf8').split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const j = JSON.parse(line);
+        if (j.kind === 'send' && j.device) usageCount.set(String(j.device), (usageCount.get(String(j.device)) || 0) + 1);
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  const MAX_SMS_USES = Number(process.env.SMS_MAX_USES || 3);
+  if (serverSmsDeviceUsage.size) {
+    for (const [key, rec] of serverSmsDeviceUsage) {
+      usageCount.set(key, Math.max(usageCount.get(key) || 0, Number(rec.sent || 0) + Number(rec.received || 0)));
+    }
+    log('[' + label + '] 已合并服务端设备验证用量（含限额事件）');
+  }
+  log('[' + label + '] 设备历史使用次数已统计；上限 ' + MAX_SMS_USES + ' 次');
   log('[' + label + '] 近期坏卡 ' + badDevs.size + ' 台 / 好卡 ' + goodDevs.size + ' 台（仅本时段）');
-  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?limit=120', 30);
+  const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?limit=400', 30);
   // 按用户要求：不做快卡评分。规则三条 —— 在线、有真实号码能发 SMS、国家与出口 IP 一致；
   // 然后在符合条件的池子里随机打散，避免反复打同一批卡。
   let exitCountry = process.env.EXIT_COUNTRY || '';
@@ -304,10 +356,15 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     exitCountry = String((info && info.country) || '').toUpperCase();
     log('[' + label + '] 出口 ' + exitIp + ' 国家=' + (exitCountry || '未知'));
   }
+  const devKey = (x) => String(x.device_number || x.sys_device_uid || x.sn || '');
   const all = (devs && (devs.devices || devs.items) || []).filter((x) => {
     if (x.online === false) return false;
-    const acct = String(x.imessage_account || '');
-    if (String(x.imessage_account_type) === 'email' && acct.indexOf('+') !== 0) return false;
+    if (!String(x.sim_phone_number || '').trim()) return false; // 必须有 SIM 号码，但不再按 iMessage 类型排除
+    if (x.frozen === true) return false;
+    if (badDevs.has(devKey(x))) return false;
+    const srvUse = serverSmsDeviceUsage.get(devKey(x));
+    if (srvUse && Number(srvUse.quota || 0) > 0) return false;
+    if (usageCount.get(devKey(x)) >= MAX_SMS_USES) return false;
     if (exitCountry && String(x.country_code || '').toUpperCase() !== exitCountry) return false;
     return true;
   });
@@ -315,13 +372,15 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     const j = Math.floor(Math.random() * (i + 1));
     const t = all[i]; all[i] = all[j]; all[j] = t;
   }
-  log('[' + label + '] 同国家在线可发设备 ' + all.length + ' 台（随机打散）');
+  // 优先从未使用/少使用的设备开始，不再偏向最近频繁投递的卡。
+  all.sort((a, b) => (usageCount.get(devKey(a)) || 0) - (usageCount.get(devKey(b)) || 0));
+  log('[' + label + '] 同国家在线可发设备 ' + all.length + ' 台（按历史使用次数升序）');
   const list = all;
   log('[' + label + '] 可发设备 ' + list.length + ' 台（phone 型优先，不做 imessage 过滤）');
   if (!list.length) return { ok: false, reason: 'no-device', number: target.number };
   let lastErr = '';
   // 同一号码最多用 2 台设备：多台重复投递同一内容会被 Google 判无效，越跑越差
-  for (const dev of list.slice(0, 6)) { // SKIP_BAD_IN_RUN：同一单里遇到废卡就换下一台，最多试 6 台
+  for (const dev of list.slice(0, MAX_SMS_DEVICES)) { // SKIP_BAD_IN_RUN：最多尝试 MAX_SMS_DEVICES 台
     const sn = dev.device_number || dev.sn;
     const r = await D.sendSmsViaEdge(EDGE, { sn, number: target.number, body: target.body });
     log('[' + label + '] 发信 ' + sn + ' → http=' + r.status + ' ' + (r.ok ? 'created' : JSON.stringify(r.data).slice(0, 80)));
@@ -334,14 +393,39 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
           if (tid) activeTracker.sms({ direction: 'sent', deviceId: dev.device_id || undefined, taskId: String(tid), phoneNumber: target.number, taskStatus: 'pending', matchMethod: 'task_id' });
         }
       } catch { /* 追踪失败不影响发信 */ }
+      if (process.env.PAUSE_AFTER_SMS === '1') {
+        const gateFile = process.env.SMS_GATE_FILE || '/tmp/sms_sent_gate.json';
+        const goFile = process.env.SMS_GO_FILE || '/tmp/go_after_sms';
+        fs.writeFileSync(gateFile, JSON.stringify({ at: new Date().toISOString(), label, sn, number: target.number, task_id: r.data?.task_id || r.data?.id || '', account: account || '', http: r.status, status: 'sms_sent' }, null, 2), { mode: 0o600 });
+        log('⏸ 短信已发出，暂停等确认（不判定成功/失败）: ' + gateFile + ' → ' + goFile);
+        const gateEnd = Date.now() + 30 * 60 * 1000;
+        while (Date.now() < gateEnd) {
+          if (fs.existsSync(goFile)) { fs.rmSync(goFile, { force: true }); break; }
+          await new Promise((res) => setTimeout(res, 1000));
+        }
+        if (Date.now() >= gateEnd) log('短信暂停等待超时，继续执行');
+      }
       // ★ 成功判据取「先到者」：任务 delivered，或桌面页面已离开关卡。
       //   窗口 180 秒：实测同一号码会出现 delivered / sent / smc_unreachable 三种回执，
       //   75 秒太短会把已发出的那次误判成失败，白白换设备。
       // 300 秒：实测 delivered 常在 180 秒后才回执，等太短会误判失败并重复投递
-      const deadline = Date.now() + 90000;
+      const deadline = Date.now() + SEND_CONFIRM_MS;
       let st = 'pending';
       while (Date.now() < deadline) {
         await new Promise((rr) => setTimeout(rr, 4000));
+        if (pageA) {
+          const q = await pageQuota(pageA);
+          if (q.quota) {
+            log('[' + label + '] Google 设备配额错误: ' + q.path + ' | ' + q.text);
+            recordPhone({ ...usage, http: r.status, taskStatus: st, result: 'device-quota' });
+            try {
+              if (activeTracker && activeTracker.enabled) {
+                activeTracker.quota({ deviceId: dev.device_id || undefined, senderDeviceId: dev.device_id || undefined, targetNumber: target.number, scope: 'unknown', reason: 'device_quota', flowType: /uplevel/i.test(label) ? 'gmail_upleveling' : 'browser_sms', exitIp: exitIp, taskId: r.data?.task_id || r.data?.id || undefined, evidenceExcerpt: String(q.text || '').slice(0, 500), occurredAt: new Date().toISOString() });
+              }
+            } catch { /* 追踪失败不影响主流程 */ }
+            return { ok: false, quota: true, reason: 'device-quota', pagePath: q.path };
+          }
+        }
         const t = await D.waitSmsResult(EDGE, r.data.task_id, { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
         if (t) st = t.status;
         if (st === 'delivered') { log('[' + label + '] ' + sn + ' delivered'); recordPhone({ ...usage, http: r.status, taskStatus: st, result: 'delivered' }); return { ok: true, number: target.number, sn, taskStatus: st }; }
@@ -351,8 +435,15 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
           if (adv) { log('[' + label + '] ' + sn + ' 页面已推进 → ' + adv); recordPhone({ ...usage, http: r.status, taskStatus: st, result: 'page-advanced' }); return { ok: true, number: target.number, sn, taskStatus: st, advanced: adv }; }
         }
       }
-      log('[' + label + '] ' + sn + ' 90 秒内未确认（status=' + st + '）' + (list.indexOf(dev) < 1 ? '，换一台' : '，不再重发同一号码'));
-      recordPhone({ ...usage, http: r.status, taskStatus: st, result: st === 'failed' ? 'failed' : 'timeout-90s' });
+      if (pageA) {
+        try {
+          const diag = await pageA.evaluate(() => ({ href: location.href, text: ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 240) })).catch(() => null);
+          if (diag) log('[' + label + '] 页面未推进: ' + diag.href + ' | ' + diag.text);
+          await pageA.screenshot({ path: '/tmp/sms_stuck_' + label + '_' + Date.now() + '.png' }).catch(() => {});
+        } catch { /* ignore */ }
+      }
+      log('[' + label + '] ' + sn + ' ' + Math.round(SEND_CONFIRM_MS / 1000) + ' 秒内未确认（status=' + st + '）' + (list.indexOf(dev) < 1 ? '，换一台' : '，不再重发同一号码'));
+      recordPhone({ ...usage, http: r.status, taskStatus: st, result: st === 'failed' ? 'failed' : 'timeout' });
     }
     lastErr = JSON.stringify(r.data).slice(0, 120);
   }
@@ -630,13 +721,67 @@ async function runOne(idx, exit) {
     }
     if (!url) throw new Error('没拿到 crossflow URL');
     log('#' + idx + ' 出码 ' + email);
+    // ── YT_DIRECT（2026-12-13）：出码 URL 直接投给设备内 YouTube 插件，不走短信 ──
+    // 目的：验证 YouTube 进程内 IOSGuard 能否被插件驱动。默认关闭，不影响短信路径。
+    if (process.env.YT_DIRECT === '1') {
+      const base = process.env.YT_PLUGIN_BASE || 'http://127.0.0.1:19081';
+      const j = async (p) => {
+        try { const r = await fetch(base + p); return await r.text(); }
+        catch (e) { return 'ERR ' + String((e && e.message) || e); }
+      };
+      log('#' + idx + ' YT_DIRECT 投插件: ' + url);
+      log('#' + idx + ' /open → ' + (await j('/open?url=' + encodeURIComponent(url))));
+      let hit = false;
+      for (let k = 0; k < 25; k += 1) {
+        const p = await j('/provider');
+        log('#' + idx + ' provider[' + k + '] ' + p);
+        if (p.indexOf('"ok":1') >= 0 || p.indexOf('"ok":true') >= 0) { hit = true; break; }
+        await new Promise((r) => setTimeout(r, 2000));
+      }
+      if (hit) {
+        log('#' + idx + ' provider 已捕获 → attest');
+        log('#' + idx + ' /attest → ' + (await j('/attest')));
+      } else {
+        log('#' + idx + ' provider 未捕获（约 50s 轮询）');
+      }
+      if (process.env.YT_HOLD === '1') {
+        log('#' + idx + ' YT_HOLD 保活中，Ctrl+C 退出');
+        await new Promise(() => {});
+      }
+      return { ok: false, email, gmailOk: false, note: 'yt-direct' };
+    }
     // 注意：这里已经产生了 token，不再设闸门——一次性链接窗口只有 1~2 分钟，
     // 等人工确认会把 token 等死。闸门放在「表单之前」（无 token）与「发信之后」。
 
-    B = await createAndStartProfile('bsmsB' + Date.now(), proxyOf(exit.entry), PROFILE_OPTS);
-    const pb = await B.getPage();
-    const g1 = await passGateBySms(pb, url, { label: 'crossflow', exitIp: ip, pageA: pa, advanceRe: /crossflowverification/, account: presetEmail });
-    if (!g1.ok) throw new Error('crossflow 短信未通过: ' + g1.reason);
+    let g1 = null;
+    for (let cAttempt = 1; cAttempt <= 3; cAttempt += 1) {
+      if (B) { try { await B.stop(); } catch { /* ignore */ } B = null; }
+      B = await createAndStartProfile('bsmsB' + Date.now() + '-' + process.pid, proxyOf(exit.entry), { ...PROFILE_OPTS, headless: B_HEADLESS });
+      const pb = await B.getPage();
+      g1 = await passGateBySms(pb, url, { label: cAttempt === 1 ? 'crossflow' : 'crossflow-' + cAttempt, exitIp: ip, pageA: pa, advanceRe: /crossflowverification/, account: presetEmail });
+      if (g1.ok || !g1.quota) break;
+      log('#' + idx + ' Google 设备配额限制，准备点击 Try another device 重新出码');
+      let clicked = false;
+      const tryTargets = [
+        pa.getByRole('link', { name: /^Try another device$/i }).last(),
+        pa.getByRole('button', { name: /^Try another device$/i }).last(),
+        pa.getByText('Try another device', { exact: true }).last(),
+        pa.getByRole('link', { name: /^Try again$/i }).last(),
+        pa.getByRole('button', { name: /^Try again$/i }).last(),
+        pa.getByText('Try again', { exact: true }).last(),
+      ];
+      for (const target of tryTargets) {
+        try {
+          if (await target.count() > 0) { await target.click({ timeout: 10000 }); clicked = true; break; }
+        } catch { /* try next selector */ }
+      }
+      if (!clicked) throw new Error('Google 设备配额页未找到 Try another device / Try again');
+      await pa.waitForTimeout(8000);
+      url = await QRm.waitForQr(pa, { log });
+      if (!url) throw new Error('点击 Try another device 后没拿到新二维码');
+      log('#' + idx + ' 已重新获取二维码，换新发送设备继续');
+    }
+    if (!g1 || !g1.ok) throw new Error('crossflow 短信未通过: ' + (g1 && g1.reason));
 
     await gate('3-crossflow已发信', { sn: g1.sn, number: g1.number, taskStatus: g1.taskStatus, advanced: g1.advanced || '' });
     const advanced = await V.waitUntilPathLeaves(pa, /crossflowverification/, { timeoutMs: 180000, log });

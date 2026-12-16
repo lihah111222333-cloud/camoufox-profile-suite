@@ -10,7 +10,10 @@
 //   - 事件按顺序串行发送；失败保留在内存队列，flush() 在收尾时尽力发送，最多等 timeoutMs。
 //   - 关闭时不创建 HTTP 请求、不写任何文件。
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import os from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 
 function noopTracker() {
@@ -20,6 +23,8 @@ function noopTracker() {
     start() { return ''; },
     stage() {},
     sms() {},
+    event() {},
+    quota() {},
     finish() {},
     async flush() {},
   };
@@ -80,6 +85,15 @@ export function createSignupTracker(opts = {}) {
 
   const log = typeof opts.log === 'function' ? opts.log : () => {};
   const runId = crypto.randomUUID();
+  const initialFlowType = String(opts.flowType || process.env.SIGNUP_FLOW_TYPE || 'qr_outbound_sms').slice(0, 32);
+  const spoolPath = String(process.env.SIGNUP_EVENT_SPOOL || '').trim() || fileURLToPath(new URL('../state/verification-events.jsonl', import.meta.url));
+
+  function localEvent(kind, body) {
+    try {
+      fs.mkdirSync(path.dirname(spoolPath), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(spoolPath, JSON.stringify({ ts: new Date().toISOString(), kind, run_id: runId, ...body }) + '\n', { mode: 0o600 });
+    } catch { /* 本地审计写失败不改变主流程 */ }
+  }
   const queue = [];
   let draining = false;
   let lastWarnAt = 0;
@@ -154,7 +168,7 @@ export function createSignupTracker(opts = {}) {
       runner_id: runnerID(),
       batch_id: String(meta.batchId || process.env.SIGNUP_BATCH_ID || '').slice(0, 128) || undefined,
       provider: 'gmail',
-      flow_type: String(meta.flowType || process.env.SIGNUP_FLOW_TYPE || 'qr_outbound_sms').slice(0, 32),
+      flow_type: String(meta.flowType || process.env.SIGNUP_FLOW_TYPE || initialFlowType).slice(0, 32),
       account_email: meta.email || undefined,
       profile_id: meta.profileId || undefined,
       exit_tunnel_sn: meta.exitSn || undefined,
@@ -186,7 +200,37 @@ export function createSignupTracker(opts = {}) {
       match_method: meta.matchMethod || undefined,
       event_time: meta.eventTime || undefined,
     };
+    localEvent('sms', body);
     enqueue('POST', '/api/v1/frontend/signup-runs/' + encodeURIComponent(runId) + '/sms', body);
+  }
+
+  function event(meta = {}) {
+    const eventType = String(meta.eventType || meta.event_type || '').trim().slice(0, 32);
+    if (!eventType) return '';
+    const eventId = String(meta.eventId || meta.event_id || crypto.randomUUID()).slice(0, 64);
+    const body = {
+      event_id: eventId,
+      event_type: eventType,
+      flow_type: String(meta.flowType || meta.flow_type || initialFlowType).slice(0, 32),
+      device_id: meta.deviceId !== undefined ? meta.deviceId : undefined,
+      sender_device_id: meta.senderDeviceId !== undefined ? meta.senderDeviceId : undefined,
+      sms_task_id: meta.taskId || meta.smsTaskId || undefined,
+      sms_message_id: meta.messageId || meta.smsMessageId || undefined,
+      target_number: meta.targetNumber || meta.target || undefined,
+      scope: meta.scope || undefined,
+      reason: meta.reason || undefined,
+      exit_ip: meta.exitIp || undefined,
+      scan_device_sn: meta.scanSn || meta.scanDeviceSn || undefined,
+      evidence_excerpt: meta.evidenceExcerpt || meta.evidence || undefined,
+      occurred_at: meta.occurredAt || meta.eventTime || new Date().toISOString(),
+    };
+    localEvent('event', body);
+    enqueue('POST', '/api/v1/frontend/signup-runs/' + encodeURIComponent(runId) + '/events', body);
+    return eventId;
+  }
+
+  function quota(meta = {}) {
+    return event({ ...meta, eventType: 'quota', reason: meta.reason || 'device_quota' });
   }
 
   function finish(status, details = {}) {
@@ -206,5 +250,5 @@ export function createSignupTracker(opts = {}) {
     }
   }
 
-  return { enabled: true, runId, start, stage, sms, finish, flush };
+  return { enabled: true, runId, start, stage, sms, event, quota, finish, flush };
 }

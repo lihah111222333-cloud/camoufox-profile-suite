@@ -413,6 +413,65 @@ export function latestTokens(email) {
 /** 账本事件：不带令牌 */
 export function recordLedgerEvent(row) { append600(LEDGER, { ts: new Date().toISOString(), event: 'antigravity-oauth', ...row }); }
 
+/**
+ * 验证完成后把实时资格统一回写到最新令牌记录。
+ *
+ * 背景：OAuth 阶段先落盘的是 verification 快照；后续人工验证走完、
+ * ensureProject 已经变成 ready 时，如果只打印不复写，账号管理界面就会继续
+ * 显示旧的 verification / 0 模型。这里把 ready、项目、模型数一起回写，
+ * 所有验证入口共用这条收尾逻辑。
+ */
+export async function finalizeAccountEligibility({ email, version = '1.5.31', proxy = '', log = () => {}, tokenRecord = null } = {}) {
+    const base = tokenRecord || latestTokens(email);
+    if (!base || !base.email) throw new Error('没有可回写的 Antigravity 令牌记录: ' + String(email || ''));
+    let accessToken = String(base.access_token || '');
+    let refreshed = null;
+    const now = Math.floor(Date.now() / 1000);
+    if ((!accessToken || (Number(base.expires_at || 0) > 0 && Number(base.expires_at) <= now + 60)) && base.refresh_token) {
+        refreshed = await refreshAccessToken({ refreshToken: base.refresh_token, proxy });
+        accessToken = refreshed.access_token;
+    }
+    if (!accessToken) throw new Error('令牌没有可用的 access_token');
+    const pr = await ensureProject({ accessToken, version, proxy, log });
+    if (pr.eligibility !== 'ready') {
+        return { ok: false, eligibility: pr.eligibility, projectId: pr.projectId || '', validationRequired: Boolean(pr.validationUrl), reasons: pr.reasons || [] };
+    }
+    let models = null;
+    try {
+        const cat = await fetchAvailableModels({ accessToken, version, projectId: pr.projectId, proxy });
+        models = cat.models || [];
+    } catch (e) {
+        log('模型列表读取失败，保留已有模型数: ' + String((e && e.message) || e).slice(0, 120));
+    }
+    const refreshedFields = refreshed ? {
+        access_token: refreshed.access_token,
+        refresh_token: refreshed.refresh_token || base.refresh_token,
+        id_token: refreshed.id_token || base.id_token,
+        token_type: refreshed.token_type || base.token_type,
+        scope: refreshed.scope || base.scope,
+        expires_at: now + Number(refreshed.expires_in || 3600),
+    } : {};
+    const row = {
+        ...base,
+        ...refreshedFields,
+        ts: new Date().toISOString(),
+        eligibility: 'ready',
+        project_id: pr.projectId || '',
+        validation_required: false,
+        reasons: pr.reasons || [],
+        tier_id: pr.tierId || base.tier_id || '',
+        is_gcp_tos: pr.isGcpTos ?? base.is_gcp_tos,
+        models_count: models ? models.length : (Number(base.models_count) || 0),
+        hub_version: version || base.hub_version || '1.5.31',
+        via: 'antigravity-validate-finalize',
+    };
+    saveTokens(row);
+    try {
+        recordLedgerEvent({ email: base.email, ok: true, stage: 'done', token: true, identity: true, eligibility: 'ready', projectId: pr.projectId || '', validationRequired: false, reasons: [], modelsCount: row.models_count });
+    } catch { /* 事件写入失败不影响令牌状态 */ }
+    return { ok: true, eligibility: 'ready', projectId: pr.projectId || '', modelsCount: row.models_count, validationRequired: false };
+}
+
 /** 给 CLIProxyAPI 网关用的凭据文件内容（文件名 antigravity-<邮箱>.json） */
 export function gatewayAuthJson({ email, tokens, expiresAt, projectId }) {
     return {
