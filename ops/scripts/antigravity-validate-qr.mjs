@@ -203,7 +203,7 @@ try {
     if (!sent) throw new Error('发送设备都未能建单');
     log('短信任务已建，等待页面推进（浏览器 B 保持打开）');
     let landed = '', stopReason = '';
-    const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 300000);
+    const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 150000);
     for (let i = 1; Date.now() < deadline; i += 1) {
         await pa.waitForTimeout(4000);
         info = await readPage();

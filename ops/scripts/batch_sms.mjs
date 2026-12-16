@@ -44,7 +44,7 @@ const PROXY_PORT = Number(process.env.BATCH_PROXY_PORT || 8888);
 const PROBE_PORT = Number(process.env.BATCH_PROBE_PORT || 8899);
 const { resolveDefaultHeadless } = await import(ROOT + '/farm/core/env-matrix.js');
 const B_HEADLESS = process.env.BATCH_B_HEADLESS === undefined ? resolveDefaultHeadless() : /^(1|true|yes)$/i.test(String(process.env.BATCH_B_HEADLESS));
-const SEND_CONFIRM_MS = Number(process.env.SEND_CONFIRM_MS || 180000);
+const SEND_CONFIRM_MS = Number(process.env.SEND_CONFIRM_MS || 150000);
 const MAX_SMS_DEVICES = Number(process.env.SMS_MAX_DEVICES || 6);
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 console.log('STATE_PATH=' + LEDGER + ' CWD=' + process.cwd());
@@ -406,9 +406,7 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
         if (Date.now() >= gateEnd) log('短信暂停等待超时，继续执行');
       }
       // ★ 成功判据取「先到者」：任务 delivered，或桌面页面已离开关卡。
-      //   窗口 180 秒：实测同一号码会出现 delivered / sent / smc_unreachable 三种回执，
-      //   75 秒太短会把已发出的那次误判成失败，白白换设备。
-      // 300 秒：实测 delivered 常在 180 秒后才回执，等太短会误判失败并重复投递
+      //   窗口 150 秒：150 秒页面仍未推进就换下一台设备（2026-12-16 用户定）。
       const deadline = Date.now() + SEND_CONFIRM_MS;
       let st = 'pending';
       while (Date.now() < deadline) {
