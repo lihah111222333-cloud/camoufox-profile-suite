@@ -690,7 +690,7 @@ test(`Historical Chaos 2A (seed=${CHAOS_SEED}) [15d2aa6/b32875a/9003cc6]: judgeE
             `Same-SN same-carrier same-city drift with omitted exitCountry must be allowed as 'drift', got ${JSON.stringify(driftSameCarrier)}`
         );
 
-        // 6. Same SN + different city (Hanoi) or different carrier (Viettel) -> 'foreign'
+        // 6. Same SN + different city -> 'foreign'; different carrier (Viettel) in the same city -> allowed 'drift' with carrierChanged
         const driftDiffCity = await judgeExit(
             partialLedgerRecord,
             { sn: 'F2LVF9E5JCM4', ip: '14.161.22.88' },
@@ -705,7 +705,8 @@ test(`Historical Chaos 2A (seed=${CHAOS_SEED}) [15d2aa6/b32875a/9003cc6]: judgeE
             () => {},
             { metaLookup: mockMetaLookup }
         );
-        assert.equal(driftDiffCarrier.verdict, 'foreign');
+        assert.equal(driftDiffCarrier.verdict, 'drift');
+        assert.equal(driftDiffCarrier.carrierChanged, true);
 
         // 7. [P1-13] Single-field partial ledger (only exitOrg OR only exitCity), case-insensitive SN, and equivalent IPv6 notation
         const orgOnlyDrift = await judgeExit(

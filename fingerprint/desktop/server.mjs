@@ -17675,6 +17675,12 @@ function buildVaultEphemeralProfileLaunchConfig({
         const h = Number.isFinite(Number(height)) ? Math.trunc(Number(height)) : 0;
         if (w > 0 && h > 0) {
             windowSpec = [w, h];
+        } else if (!screen && !hardwareProfile?.screen) {
+            const originId = String(deviceId || cleanSpec.id || cleanSpec.profileId || '').trim();
+            const originTitle = String(cleanSpec.title || '').trim();
+            if (/^acct-/i.test(originId) || /^acct_/i.test(originTitle)) {
+                windowSpec = [1360, 900];
+            }
         }
     }
 

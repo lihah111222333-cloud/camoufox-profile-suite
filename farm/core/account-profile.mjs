@@ -310,6 +310,109 @@ function readPersistedProfileProxy(profileId, profilesDir, clientMod) {
     return meta && meta.proxy ? meta.proxy : null;
 }
 
+export const DEFAULT_LEGACY_ACCOUNT_WINDOW = Object.freeze([1360, 900]);
+
+function normalizeWindowSpecTupleOrObject(raw) {
+    if (Array.isArray(raw) && raw.length >= 2) {
+        const w = Math.trunc(Number(raw[0]));
+        const h = Math.trunc(Number(raw[1]));
+        if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+            return [w, h];
+        }
+        return null;
+    }
+    if (isPlainObject(raw)) {
+        const ow = Math.trunc(Number(raw.outerWidth ?? raw.width));
+        const oh = Math.trunc(Number(raw.outerHeight ?? raw.height));
+        if (Number.isFinite(ow) && Number.isFinite(oh) && ow > 0 && oh > 0) {
+            const out = { ...raw };
+            if (!(Number(out.outerWidth) > 0)) out.outerWidth = ow;
+            if (!(Number(out.outerHeight) > 0)) out.outerHeight = oh;
+            return out;
+        }
+        return null;
+    }
+    return null;
+}
+
+export function extractPersistedWindowSpec(spec) {
+    if (!isPlainObject(spec)) return null;
+    return normalizeWindowSpecTupleOrObject(spec.immutable?.window)
+        || normalizeWindowSpecTupleOrObject(spec.window)
+        || null;
+}
+
+export function extractPersistedScreenSpec(spec) {
+    if (!isPlainObject(spec)) return null;
+    const raw = isPlainObject(spec.immutable?.screen)
+        ? spec.immutable.screen
+        : (isPlainObject(spec.screen) ? spec.screen : null);
+    if (!raw) return null;
+    const w = Number(raw.width);
+    const h = Number(raw.height);
+    return (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) ? raw : null;
+}
+
+function isLegacyAccountOriginProfile(profileId, persistedSpec = null) {
+    const id = String(profileId || persistedSpec?.id || persistedSpec?.profileId || '').trim();
+    if (/^acct-/i.test(id)) return true;
+    const title = String(persistedSpec?.title || '').trim();
+    if (/^acct_/i.test(title)) return true;
+    return false;
+}
+
+/**
+ * 解析已有 profile 复用时的窗口参数：
+ *  1. profile.json 已有持久化 window 时严格沿用（除非 allowIdentityMigration=true），绝不被调用方覆写；
+ *  2. 存量老 profile 缺少 window 时，不改写 profile.json（保护既有 Vault identitySha256 不漂移），
+ *     在运行期优先使用显式 legacyFallbackWindow / 调用方传入的 window，否则仅对无显式 screen 的
+ *     账号建号来源老 profile 回退到历史建号默认窗口 1360x900。
+ */
+export function resolveAccountReuseWindow({
+    profileId = null,
+    persistedSpec = null,
+    callerWindow = undefined,
+    legacyFallbackWindow = undefined,
+    allowIdentityMigration = false,
+} = {}) {
+    const persistedWindow = extractPersistedWindowSpec(persistedSpec);
+    if (persistedWindow) {
+        if (allowIdentityMigration === true) {
+            const override = normalizeWindowSpecTupleOrObject(callerWindow);
+            if (override) {
+                return { window: override, source: 'migration-override', persisted: true };
+            }
+        }
+        return { window: persistedWindow, source: 'persisted', persisted: true };
+    }
+
+    const explicitFallback = normalizeWindowSpecTupleOrObject(legacyFallbackWindow);
+    if (explicitFallback) {
+        return { window: explicitFallback, source: 'legacy-fallback-explicit', persisted: false };
+    }
+    const normalizedCaller = normalizeWindowSpecTupleOrObject(callerWindow);
+    if (normalizedCaller) {
+        return { window: normalizedCaller, source: 'legacy-caller-window', persisted: false };
+    }
+
+    const persistedScreen = extractPersistedScreenSpec(persistedSpec);
+    if (!persistedScreen && isLegacyAccountOriginProfile(profileId, persistedSpec)) {
+        return {
+            window: [...DEFAULT_LEGACY_ACCOUNT_WINDOW],
+            source: 'legacy-account-default',
+            persisted: false,
+        };
+    }
+    if (!persistedScreen && !persistedSpec?.hardwareProfile?.screen) {
+        return {
+            window: [...DEFAULT_LEGACY_ACCOUNT_WINDOW],
+            source: 'legacy-signup-default',
+            persisted: false,
+        };
+    }
+    return { window: null, source: 'none', persisted: false };
+}
+
 export function hasFrozenProfileIdentity(spec) {
     if (!isPlainObject(spec)) return false;
     if (Number(spec.schemaVersion || 0) >= 2) return true;
@@ -1307,6 +1410,7 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         allowVersionMinorDrift = false,
         enforceCamoufoxVersion = true,
         enforceCrossHostParity = true,
+        legacyFallbackWindow = undefined,
         _startNetworkEngine,
         _detectNetdAvailability,
         _profileModule,
@@ -1482,6 +1586,8 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
         sanitizeStaleSessionKeepPrefsInProfileDir(profileId, profilesDir || null);
         const upstreamProxyForNetd = effectiveProxy || persistedSpec?.proxy || readPersistedProfileProxy(profileId, profilesDir, client);
         let reuseBase = { ...baseLaunchOptions };
+        const callerReuseWindow = baseLaunchOptions.window;
+        const persistedWindow = extractPersistedWindowSpec(persistedSpec);
         if (frozenIdentity && !allowMigration) {
             delete reuseBase.timezoneId;
             delete reuseBase.locale;
@@ -1490,6 +1596,25 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
             delete reuseBase.screen;
             delete reuseBase.country;
             delete reuseBase.geolocation;
+        }
+        if (!persistedWindow) {
+            const resolvedLegacyWindow = resolveAccountReuseWindow({
+                profileId,
+                persistedSpec,
+                callerWindow: callerReuseWindow,
+                legacyFallbackWindow,
+                allowIdentityMigration: allowMigration,
+            });
+            if (resolvedLegacyWindow.window) {
+                reuseBase.window = resolvedLegacyWindow.window;
+                const label = Array.isArray(resolvedLegacyWindow.window)
+                    ? resolvedLegacyWindow.window.join('x')
+                    : `${resolvedLegacyWindow.window.outerWidth}x${resolvedLegacyWindow.window.outerHeight}`;
+                log(
+                    'profile ' + profileId + ' 缺少持久化 window，运行期回退窗口 ' + label
+                    + '（source=' + resolvedLegacyWindow.source + '，不改写 profile.json）'
+                );
+            }
         }
         const reuseOptions = applyCrossHostParityLaunchOptions(
             mergeSessionKeepPrefs(mergeProxyHardeningPrefs(reuseBase, true)),
@@ -1787,19 +1912,27 @@ export async function judgeExit(record, current, log = () => {}, { metaLookup = 
     const wantCountry = normKey(want.country);
     const nowCountry = normKey(now.country);
     const countryMatches = (!wantCountry || !nowCountry) ? true : wantCountry === nowCountry;
-    const sameCarrier = Boolean(
-        normKey(want.org)
-        && normKey(now.org)
-        && normKey(want.org) === normKey(now.org)
-        && normKey(want.city)
+    const cityMatches = Boolean(
+        normKey(want.city)
+        && normKey(now.city)
         && normKey(want.city) === normKey(now.city)
         && countryMatches
     );
-    if (sameCarrier) {
-        log('出口地址漂移：' + wantIp + ' → ' + curIp + '，' + now.org + ' / ' + now.city + ' 没变，放行');
-        return { verdict: 'drift', reason: '同运营商同城市内漂移', prevIp: wantIp, ...now };
+    const sameCarrier = Boolean(
+        cityMatches
+        && normKey(want.org)
+        && normKey(now.org)
+        && normKey(want.org) === normKey(now.org)
+    );
+    if (cityMatches) {
+        if (sameCarrier) {
+            log('出口地址漂移：' + wantIp + ' → ' + curIp + '，' + now.org + ' / ' + now.city + ' 没变，放行');
+            return { verdict: 'drift', reason: '同运营商同城市内漂移', prevIp: wantIp, carrierChanged: false, ...now };
+        }
+        log('同城换运营商：' + wantIp + ' → ' + curIp + '，城市 ' + now.city + ' 未变，放行（建号 ' + (want.org || '?') + '，现在 ' + (now.org || '?') + '）');
+        return { verdict: 'drift', reason: '同城换运营商（建号 ' + want.org + ' / ' + want.city + '，现在 ' + now.org + ' / ' + now.city + '）', prevIp: wantIp, carrierChanged: true, ...now };
     }
-    return { verdict: 'foreign', reason: '运营商或城市变了（建号 ' + wantIp + ' ' + want.org + ' / ' + want.city + '，现在 ' + curIp + ' ' + now.org + ' / ' + now.city + '）', prevIp: wantIp, ...now };
+    return { verdict: 'foreign', reason: '城市变了（建号 ' + wantIp + ' ' + want.org + ' / ' + want.city + '，现在 ' + curIp + ' ' + now.org + ' / ' + now.city + '）', prevIp: wantIp, ...now };
 }
 
 const LOGIN_COOKIE_PREFIXES = ['SID', 'HSID', 'SSID', 'APISID', 'SAPISID', '__Secure-1PSID', '__Secure-3PSID', '__Secure-1PSIDTS', 'LSID'];

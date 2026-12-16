@@ -93,6 +93,8 @@ const DEFAULT_DISPLAY_START = 40;
 const DEFAULT_DISPLAY_END = 199;
 const DEFAULT_VIEWPORT_WIDTH = 1440;
 const DEFAULT_VIEWPORT_HEIGHT = 900;
+const LEGACY_ACCOUNT_VIEWPORT_WIDTH = 1360;
+const LEGACY_ACCOUNT_VIEWPORT_HEIGHT = 900;
 const MIN_VIEWPORT_WIDTH = 800;
 const MAX_VIEWPORT_WIDTH = 3840;
 const MIN_VIEWPORT_HEIGHT = 600;
@@ -341,10 +343,15 @@ function extractRawDimensions(candidate) {
  * Extraction priority:
  *   spec.immutable.screen -> spec.immutable.window -> spec.screen -> spec.window
  *   -> spec.immutable.hardwareProfile.screen -> spec.hardwareProfile.screen
+ *   -> legacy acct-* signup default 1360x900 (matches Mac/tp5 account reuse fallback)
  *   -> fallback 1440x900
  */
-export function resolveLockedViewportFromSpec(profileSpec) {
+export function resolveLockedViewportFromSpec(profileSpec, options = {}) {
     if (!isPlainObject(profileSpec)) {
+        const devId = typeof options?.deviceId === 'string' ? options.deviceId.trim() : '';
+        if (/^acct-/i.test(devId)) {
+            return { width: LEGACY_ACCOUNT_VIEWPORT_WIDTH, height: LEGACY_ACCOUNT_VIEWPORT_HEIGHT };
+        }
         return { width: DEFAULT_VIEWPORT_WIDTH, height: DEFAULT_VIEWPORT_HEIGHT };
     }
     const candidates = [
@@ -364,6 +371,11 @@ export function resolveLockedViewportFromSpec(profileSpec) {
                 return { width, height };
             }
         }
+    }
+    const specId = String(profileSpec.id || profileSpec.profileId || options?.deviceId || '').trim();
+    const specTitle = String(profileSpec.title || '').trim();
+    if (/^acct-/i.test(specId) || /^acct_/i.test(specTitle)) {
+        return { width: LEGACY_ACCOUNT_VIEWPORT_WIDTH, height: LEGACY_ACCOUNT_VIEWPORT_HEIGHT };
     }
     return { width: DEFAULT_VIEWPORT_WIDTH, height: DEFAULT_VIEWPORT_HEIGHT };
 }
@@ -1574,7 +1586,7 @@ export function createVaultStreamRunner({
                 assertNotCancelled();
 
                 // 8) Lock Xvnc viewport strictly to ProfileSpecV2 screen/window dimensions
-                const { width, height } = resolveLockedViewportFromSpec(profileSpec);
+                const { width, height } = resolveLockedViewportFromSpec(profileSpec, { deviceId });
 
                 // 9) Allocate display slot, create isolated 0700 workdir, spawn Xvnc + openbox
                 slot = await allocateDisplaySlot(displayPool, {

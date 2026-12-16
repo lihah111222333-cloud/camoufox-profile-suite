@@ -11,7 +11,7 @@
 //       NATIVE_PROFILE_ID=<原生 profile id> 可指定要认领的那个原生 profile
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
 const PROCESS_START_MS = Date.now();
 const LEASE_GUARD_FILE = String(process.env.CAMOUFOX_VAULT_LEASE_GUARD_FILE || '').trim();
@@ -114,6 +114,52 @@ function ledgerRow(email) {
   return row;
 }
 
+function tunnelEntryForSn(raw, sn) {
+  try {
+    const it = JSON.parse(String(raw || '')).items || [];
+    return (it.find((x) => x.sn === sn) || {}).scanner_entry || '';
+  } catch { return ''; }
+}
+
+async function promptSwitchSameCityTunnel() {
+  const flag = String(process.env.V_SWITCH_SAME_CITY_TUNNEL || '').trim();
+  if (flag === '1') return true;
+  if (flag === '0') return false;
+  if (!process.stdin.isTTY) {
+    log('同城换运营商已放行；如需改走其他同城隧道，可在终端运行 V_EMAIL=' + EMAIL + ' node ops/scripts/rebind-exit.mjs --apply --force');
+    return false;
+  }
+  const { createInterface } = await import('node:readline/promises');
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  try {
+    const answer = await rl.question('同城运营商/ASN 已变化，是否切换到其他同城隧道 IP？[y/N] ');
+    return /^(y|yes)$/i.test(answer.trim());
+  } finally {
+    rl.close();
+  }
+}
+
+function switchToSameCityTunnel() {
+  log('开始查找其他同城隧道（rebind-exit --apply --force）...');
+  const res = spawnSync(process.execPath, [ROOT + '/ops/scripts/rebind-exit.mjs', '--apply', '--force'], {
+    env: { ...process.env, V_EMAIL: EMAIL },
+    stdio: ['ignore', 'inherit', 'inherit'],
+    timeout: 10 * 60 * 1000,
+  });
+  if (res.error || res.status !== 0) {
+    log('同城其他隧道切换未完成（' + (res.error ? String(res.error.message || res.error) : 'exit=' + res.status) + '），继续使用当前隧道');
+    return false;
+  }
+  const next = ledgerRow(EMAIL);
+  if (!next.exit || next.exit === process.env.V_SN) {
+    log('同城其他隧道切换未改变当前隧道，继续使用当前隧道');
+    return false;
+  }
+  log('已选定同城隧道：' + next.exit + ' / ' + (next.exitIp || '?') + '（' + (next.exitOrg || '?') + ' / ' + (next.exitCity || '?') + '）');
+  process.env.V_SN = next.exit;
+  return true;
+}
+
 // AUTO_RESOLVE_SN：从 profile 元数据里反查「建号时用的那条隧道」。
 // 之前靠人工传 V_SN，结果两次传错/没传，导致同一个号换了 IP —— 这是人为失误，不是系统行为。
 // 现在改成自动解析：扫描 profiles/*/profile.json，找 title == profileId 的记录，
@@ -212,16 +258,39 @@ try {
         const raw = rawTunnels;
         try { const it = JSON.parse(raw).items || []; const t = it.find((x) => x.sn === process.env.V_SN); entry = (t && t.scanner_entry) || ''; } catch { /* ignore */ }
       }
-      // 用之前先判出口：隧道必须一致；地址可以漂，但运营商和城市必须和建号时一致（一致就放行，并把新地址记回账本）
+      // 用之前先判出口：隧道必须一致；同城市内 IP/运营商可漂移并放行；城市或国家变化仍拒绝（可用 V_ALLOW_IP_CHANGE=1 显式放行）
       let curIp = '';
       if (process.env.V_SN) {
         curIp = (await curl(['-s', '--max-time', '12', '-x', entry || '', 'https://api.ipify.org'])).trim();
         if (entry) log('隧道当前出口: ' + (curIp || 'FAIL'));
       }
-      const verdict = await AP.judgeExit(ledger, { sn: process.env.V_SN || '', ip: curIp }, log);
+      let verdict = await AP.judgeExit(ledger, { sn: process.env.V_SN || '', ip: curIp }, log);
       if (verdict.verdict === 'same') {
         log('出口判定：与建号一致');
       } else if (verdict.verdict === 'drift') {
+        let switched = false;
+        if (verdict.carrierChanged) {
+          log('同城换运营商/ASN，按新策略放行：' + verdict.reason);
+          const shouldSwitch = await promptSwitchSameCityTunnel();
+          if (shouldSwitch && switchToSameCityTunnel()) {
+            rawTunnels = await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400']);
+            entry = tunnelEntryForSn(rawTunnels, process.env.V_SN || '');
+            curIp = entry ? (await curl(['-s', '--max-time', '12', '-x', entry, 'https://api.ipify.org'])).trim() : '';
+            verdict = await AP.judgeExit(ledgerRow(EMAIL), { sn: process.env.V_SN || '', ip: curIp }, log);
+            if (verdict.verdict !== 'same' && verdict.verdict !== 'drift') {
+              log('拒绝打开：切换同城隧道后出口校验失败：' + verdict.reason);
+              exitCode = 3;
+              return;
+            }
+            switched = true;
+            log('出口判定：已切换到同城其他隧道 ' + process.env.V_SN + '（' + curIp + '）');
+          } else if (!shouldSwitch) {
+            log('继续使用当前隧道 ' + process.env.V_SN + '（' + curIp + '）');
+          }
+        }
+        if (switched) {
+          // 新的同名同城出口已由 rebind-exit 记入 exit-rebind，不再追加当前旧出口的 drift。
+        } else {
         const driftTs = new Date().toISOString();
         appendLedgerRow({ email: EMAIL, event: 'exit-drift', exit: process.env.V_SN, exitIp: curIp, exitOrg: verdict.org, exitCity: verdict.city, exitRegion: verdict.region, prevIp: verdict.prevIp });
         if (ctx?.vaultClient || isVaultServerMode()) {
@@ -252,6 +321,7 @@ try {
           }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
             log('Vault 同步 exit-drift 失败: ' + String(e?.message || e).slice(0, 120));
           });
+        }
         }
       } else {
         if (process.env.V_ALLOW_IP_CHANGE !== '1') {

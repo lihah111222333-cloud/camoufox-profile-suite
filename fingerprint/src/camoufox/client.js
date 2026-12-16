@@ -710,6 +710,103 @@ export async function createProfile(profileName, proxy = null, options = {}) {
     }
 }
 
+function normalizePersistedWindowOption(raw) {
+    if (Array.isArray(raw) && raw.length >= 2) {
+        const w = Math.trunc(Number(raw[0]));
+        const h = Math.trunc(Number(raw[1]));
+        if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
+            return [w, h];
+        }
+        return null;
+    }
+    if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+        const out = {};
+        const keys = [
+            'outerWidth',
+            'outerHeight',
+            'innerWidth',
+            'innerHeight',
+            'screenX',
+            'screenY',
+            'chromeHeight',
+            'devicePixelRatio'
+        ];
+        for (const key of keys) {
+            if (raw[key] === undefined || raw[key] === null) continue;
+            const n = Number(raw[key]);
+            if (Number.isFinite(n)) {
+                out[key] = key === 'devicePixelRatio' ? n : Math.trunc(n);
+            }
+        }
+        if (!(out.outerWidth > 0) && raw.width !== undefined && raw.width !== null) {
+            const w = Math.trunc(Number(raw.width));
+            if (Number.isFinite(w) && w > 0) out.outerWidth = w;
+        }
+        if (!(out.outerHeight > 0) && raw.height !== undefined && raw.height !== null) {
+            const h = Math.trunc(Number(raw.height));
+            if (Number.isFinite(h) && h > 0) out.outerHeight = h;
+        }
+        return out.outerWidth > 0 && out.outerHeight > 0 ? out : null;
+    }
+    return null;
+}
+
+function normalizePersistedScreenOption(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    const keys = [
+        'width',
+        'height',
+        'availWidth',
+        'availHeight',
+        'availTop',
+        'availLeft',
+        'colorDepth',
+        'pixelDepth',
+        'devicePixelRatio',
+        'device_pixel_ratio'
+    ];
+    for (const key of keys) {
+        if (raw[key] === undefined || raw[key] === null) continue;
+        const n = Number(raw[key]);
+        if (Number.isFinite(n)) {
+            const targetKey = key === 'device_pixel_ratio' ? 'devicePixelRatio' : key;
+            out[targetKey] = targetKey === 'devicePixelRatio' ? n : Math.trunc(n);
+        }
+    }
+    return out.width > 0 && out.height > 0 ? out : null;
+}
+
+const CAMOUFOX_MONITOR_FIT_ERROR_RE =
+    /window\.outer(Width|Height)\s+(\d+(?:\.\d+)?)\s+at display scale\s+(\d+(?:\.\d+)?)\s+needs\s+(\d+(?:\.\d+)?)\s+pixels,\s*but this monitor has\s+(\d+(?:\.\d+)?)/i;
+
+function annotateMonitorConstraintError(error, { profileId, effectiveWindow, effectiveScreen } = {}) {
+    const rawMsg = String(error?.message || '');
+    const match = CAMOUFOX_MONITOR_FIT_ERROR_RE.exec(rawMsg);
+    if (!match) return error;
+    const axis = match[1];
+    const requiredWindowSize = Number(match[2]);
+    const displayScale = Number(match[3]);
+    const requiredPixels = Number(match[4]);
+    const monitorPixels = Number(match[5]);
+    const guidance =
+        ' Refusing to silently shrink screen/window fingerprint; use headless/cloud stream or increase display resolution.';
+    const nextMessage = rawMsg.includes('Refusing to silently shrink') ? rawMsg : `${rawMsg}${guidance}`;
+    const wrapped = error instanceof Error ? new Error(nextMessage, { cause: error }) : new Error(nextMessage);
+    wrapped.code = 'ERR_CAMOUFOX_MONITOR_TOO_SMALL';
+    wrapped.monitorConstraint = {
+        axis,
+        requiredWindowSize,
+        displayScale,
+        requiredPixels,
+        monitorPixels,
+        profileId: profileId || null,
+        window: effectiveWindow ?? null,
+        screen: effectiveScreen ?? null
+    };
+    return wrapped;
+}
+
 function createProfileAt(location, cleanName, requestedProxy, options, managedProxyBinding) {
     const { id: profileId } = location;
     const targetOs = normalizeTargetOs(options.os);
@@ -718,6 +815,8 @@ function createProfileAt(location, cleanName, requestedProxy, options, managedPr
     const humanize = options.humanize !== undefined ? options.humanize : true;
     const headless = options.headless ?? (process.env.CAMOUFOX_HEADLESS === 'true' ? true : false);
     const useSharedBrowser = Boolean(options.useSharedBrowser);
+    const persistedWindow = normalizePersistedWindowOption(options.window);
+    const persistedScreen = normalizePersistedScreenOption(options.screen);
 
     const { profileDir, profilesDir } = location;
     const storageStatePath = getStorageStatePath(profileId, profilesDir);
@@ -766,6 +865,8 @@ function createProfileAt(location, cleanName, requestedProxy, options, managedPr
         webrtc_ip: options.webrtc_ip || null,
         geolocation: options.geolocation || null,
         ff_version: options.ff_version || null,
+        ...(persistedWindow ? { window: persistedWindow } : {}),
+        ...(persistedScreen ? { screen: persistedScreen } : {}),
         preset: options.preset || null,
         presetId: deviceProfile.presetId,
         deviceModel: deviceProfile.hardwareProfile.deviceModel,
@@ -1581,6 +1682,10 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 launchOptions?.canvas_noise !== undefined
                     ? launchOptions.canvas_noise
                     : mergedOptions.canvas_noise;
+            const effectiveScreenOption =
+                mergedOptions.screen ?? mergedOptions.immutable?.screen ?? undefined;
+            const effectiveWindowOption =
+                mergedOptions.window ?? mergedOptions.immutable?.window ?? undefined;
             let launchSpec = null;
             if (!useSharedBrowser && hardwareProfilePreset) {
                 launchSpec = buildCoherentLaunchSpec({
@@ -1588,14 +1693,14 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     overrides: {
                         ...(mergedOptions.overrides || {}),
                         ...(mergedOptions.webgl_config ? { gpu: mergedOptions.webgl_config } : {}),
-                        ...(mergedOptions.screen ? { screen: mergedOptions.screen } : {}),
-                        ...(mergedOptions.window ? { window: mergedOptions.window } : {})
+                        ...(effectiveScreenOption ? { screen: effectiveScreenOption } : {}),
+                        ...(effectiveWindowOption ? { window: effectiveWindowOption } : {})
                     },
                     targetOs,
                     headless,
                     cloudMode,
                     ...resolvedDisplayBounds,
-                    window: mergedOptions.window,
+                    window: effectiveWindowOption,
                     locale: effectiveLocale,
                     timezoneId: effectiveTimezoneId,
                     geolocation: shouldInjectConfigGeolocation ? playwrightGeolocation : null,
@@ -1735,8 +1840,8 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                     ...(mergedOptions.ff_version ? { ff_version: mergedOptions.ff_version } : {}),
                     ...(mergedOptions.addons ? { addons: mergedOptions.addons } : {}),
                     ...(mergedOptions.fonts ? { fonts: mergedOptions.fonts } : {}),
-                    ...(mergedOptions.screen && !launchSpec ? { screen: mergedOptions.screen } : {}),
-                    ...(mergedOptions.window && !launchSpec ? { window: mergedOptions.window } : {}),
+                    ...(effectiveScreenOption && !launchSpec ? { screen: effectiveScreenOption } : {}),
+                    ...(effectiveWindowOption && !launchSpec ? { window: effectiveWindowOption } : {}),
                     ...(effectiveLaunchConfig ? { config: effectiveLaunchConfig } : {}),
                     ...(effectiveLaunchConfig ? { i_know_what_im_doing: true } : {}),
                     ...passthroughLaunchOptions,
@@ -1773,7 +1878,15 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 nativeExitGuarded = true;
                 retainProfileLeaseForNativeExit(lease);
                 nativeLaunchAttempted = true;
-                browser = await launchFn(launchOpts);
+                try {
+                    browser = await launchFn(launchOpts);
+                } catch (launchError) {
+                    throw annotateMonitorConstraintError(launchError, {
+                        profileId,
+                        effectiveWindow: effectiveWindowOption,
+                        effectiveScreen: effectiveScreenOption
+                    });
+                }
                 ownsBrowser = true;
                 signal?.throwIfAborted();
 

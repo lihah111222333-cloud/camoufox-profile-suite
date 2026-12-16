@@ -26,6 +26,8 @@ type FilterKey =
   | "good_login"
   | "has_2fa"
   | "has_rt"
+  | "unused"
+  | "has_rt_unused"
   | "has_device"
   | "risk"
   | "tunnel_lost";
@@ -294,6 +296,8 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       }
       if (filter === "has_2fa" && !item.has2fa) return false;
       if (filter === "has_rt" && !item.hasRt) return false;
+      if (filter === "unused" && item.used) return false;
+      if (filter === "has_rt_unused" && (!item.hasRt || item.used)) return false;
       if (filter === "has_device" && !item.device.primaryNativeProfileId) return false;
       if (filter === "risk" && !item.risk && !item.inCooldown) return false;
       if (filter === "tunnel_lost" && !item.exit.tunnelLost) return false;
@@ -1555,6 +1559,8 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               ["good_login", "有登录态"],
               ["has_2fa", `有 2FA (${summary?.with2fa ?? 0})`],
               ["has_rt", `有 RT (${summary?.withRt ?? 0})`],
+              ["unused", `未使用 (${(data?.items ?? []).filter((item) => !item.used).length})`],
+              ["has_rt_unused", `有 RT 且未使用 (${(data?.items ?? []).filter((item) => item.hasRt && !item.used).length})`],
               ["has_device", `有设备 (${summary?.withDevice ?? 0})`],
               ["risk", `风控/冷却 (${summary?.withRisk ?? 0})`],
               ["tunnel_lost", `失联隧道 (${summary?.tunnelLost ?? 0})`],
@@ -1765,9 +1771,21 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                         {item.used && (
                           <span
                             title={item.usedAt ? `已使用于 ${formatDateTime(item.usedAt)}` : "已标记已使用"}
-                            style={{ fontSize: 11, color: "var(--ok)", fontWeight: 600 }}
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 4,
+                              padding: "2px 9px",
+                              borderRadius: 999,
+                              fontSize: 12,
+                              fontWeight: 700,
+                              color: "var(--accent)",
+                              background: "var(--accent-dim)",
+                              border: "1px solid var(--accent)",
+                              whiteSpace: "nowrap",
+                            }}
                           >
-                            已使用
+                            ● 已使用
                           </span>
                         )}
                       </div>
