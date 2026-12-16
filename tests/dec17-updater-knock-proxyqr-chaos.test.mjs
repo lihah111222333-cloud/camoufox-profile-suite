@@ -779,15 +779,34 @@ test('Chaos 2 [gateway+updater 7b7702f]: legacy updater bootstrap version ceilin
         const cappedAdminDl = await fetch(`${base}/api/releases/download/Camoufox-Studio-patch-1.1.90.tar.gz`);
         assert.equal(cappedAdminDl.status, 401);
 
-        // [BUG-FOUND] ops/cloud-server/gateway.mjs (7b7702f lines 2802-2812):
-        // When an unauthenticated caller requests GET /api/releases/latest WITHOUT `?edition=`,
-        // gateway checks `isLegacyUpdaterVersionAllowed(fullManifest.version)` (here '1.1.62' <= '1.1.62')
-        // and returns `editions: fullManifest.editions` unfiltered, exposing metadata for `editions.admin` ('1.1.90')
-        // even though '1.1.90' exceeds CAMOUFOX_LEGACY_UPDATER_MAX_VERSION (download remains blocked with 401 above).
+        // Bare GET /api/releases/latest (without ?edition=) MUST filter editions & release assets so
+        // editions.admin ('1.1.90' > maxVersion '1.1.62') NEVER leaks to unauthenticated callers!
         const bareLatest = await fetch(`${base}/api/releases/latest`);
         assert.equal(bareLatest.status, 200);
         const bareJson = await bareLatest.json();
-        assert.equal(bareJson.editions?.admin?.version, '1.1.90');
+        assert.equal(bareJson.release?.version, '1.1.62');
+        assert.equal(bareJson.editions?.client?.version, '1.1.62');
+        assert.equal(bareJson.editions?.admin, undefined, 'editions.admin above maxVersion must be filtered out');
+        assert.equal(bareJson.release?.editions?.admin, undefined, 'release.editions.admin above maxVersion must be filtered out');
+        assert.equal(JSON.stringify(bareJson).includes('1.1.90'), false, 'No metadata for 1.1.90 (> maxVersion) may leak');
+
+        // Reverse publish order: even if admin 1.1.91 is published AFTER client 1.1.62 (making top-level fullManifest.version '1.1.91'),
+        // bare GET /api/releases/latest still serves only allowed client 1.1.62 without leaking 1.1.91!
+        updater.publishClientRelease({
+            version: '1.1.91',
+            edition: 'admin',
+            platform: 'universal',
+            filename: 'Camoufox-Studio-patch-1.1.91.tar.gz',
+            buffer: payload90
+        });
+        const bareAfterAdmin91 = await fetch(`${base}/api/releases/latest`);
+        assert.equal(bareAfterAdmin91.status, 200);
+        const bareAfterAdmin91Json = await bareAfterAdmin91.json();
+        assert.equal(bareAfterAdmin91Json.release?.version, '1.1.62');
+        assert.equal(bareAfterAdmin91Json.editions?.client?.version, '1.1.62');
+        assert.equal(bareAfterAdmin91Json.editions?.admin, undefined);
+        assert.equal(JSON.stringify(bareAfterAdmin91Json).includes('1.1.91'), false);
+        assert.equal(JSON.stringify(bareAfterAdmin91Json).includes('1.1.90'), false);
 
         // Once client also advances to 1.1.63 (> maxVersion 1.1.62), bare /api/releases/latest & client download both close (401)
         updater.publishClientRelease({
@@ -1640,15 +1659,14 @@ test('Chaos 5 [shared/proxy-qr a91a6ed]: 325 seeded URI/SVG/jsQR round-trip tria
                 assert.equal(parsedUrl.username ? decodeURIComponent(parsedUrl.username) : '', username);
                 assert.equal(parsedUrl.password ? decodeURIComponent(parsedUrl.password) : '', password);
 
-                // Authenticated or non-digit-2nd-hextet URIs also round-trip through server.mjs parseSingleProxyLine
-                if (hasAuth || !cleanIpv6Unwrapped.includes(':')) {
-                    const parsedBack = H.parseSingleProxyLine(uri);
-                    assert.ok(parsedBack, `server.mjs parseSingleProxyLine failed on ${uri}`);
-                    assert.equal(parsedBack.host.toLowerCase(), cleanIpv6Unwrapped.toLowerCase());
-                    assert.equal(parsedBack.port, port);
-                    assert.equal(parsedBack.username || '', username);
-                    assert.equal(parsedBack.password || '', password);
-                }
+                // All standard URIs (including unauthenticated IPv6 digit-hextet hosts) MUST round-trip cleanly through server.mjs parseSingleProxyLine
+                const parsedBack = H.parseSingleProxyLine(uri);
+                assert.ok(parsedBack, `server.mjs parseSingleProxyLine failed on ${uri}`);
+                assert.equal(parsedBack.kind, normalizeQrProxyKind(subKind));
+                assert.equal(parsedBack.host.toLowerCase(), cleanIpv6Unwrapped.toLowerCase());
+                assert.equal(parsedBack.port, port);
+                assert.equal(parsedBack.username || '', username);
+                assert.equal(parsedBack.password || '', password);
             }
         } else if (proto === 'ss') {
             const method = rng.pick(['aes-256-gcm', 'chacha20-ietf-poly1305', '2022-blake3-aes-128-gcm']);
@@ -1715,6 +1733,21 @@ test('Chaos 5 [shared/proxy-qr a91a6ed]: 325 seeded URI/SVG/jsQR round-trip tria
         assert.ok(decoded, `jsQR failed to decode trial ${t} (${proto}, len=${uri.length}, ecl=${ecl}, v=${matrix.version})`);
         assert.equal(decoded.data, uri, `jsQR payload mismatch on trial ${t} (${proto})`);
 
+        // 3) Every single trial (0..324) must also round-trip a standard SOCKS5/HTTP share URI through server.mjs parseSingleProxyLine
+        const roundTripKind = t % 3 === 0 ? 'socks5' : (t % 3 === 1 ? 'http' : 'https');
+        const roundTripUri = buildProxyShareUri(
+            { kind: roundTripKind, host: rawHost, port, username, password, name: remark },
+            'standard'
+        );
+        assert.ok(roundTripUri, `Expected standard share URI on trial ${t}`);
+        const roundTripParsed = H.parseSingleProxyLine(roundTripUri);
+        assert.ok(roundTripParsed, `parseSingleProxyLine returned null on trial ${t}: ${roundTripUri}`);
+        assert.equal(roundTripParsed.kind, roundTripKind);
+        assert.equal(roundTripParsed.host.toLowerCase(), cleanIpv6Unwrapped.toLowerCase(), `IPv6/host mismatch on trial ${t}: ${roundTripUri}`);
+        assert.equal(roundTripParsed.port, port, `Port mismatch on trial ${t}: ${roundTripUri}`);
+        assert.equal(roundTripParsed.username || '', username);
+        assert.equal(roundTripParsed.password || '', password);
+
         totalTrials++;
     }
 
@@ -1724,22 +1757,30 @@ test('Chaos 5 [shared/proxy-qr a91a6ed]: 325 seeded URI/SVG/jsQR round-trip tria
     assert.ok([...seenVersions].some((v) => v >= 7 && v <= 9), 'Expected Version 7..9 (18-bit version info) QR coverage');
     assert.ok([...seenVersions].some((v) => v >= 10), 'Expected Version >= 10 (16-bit byte count) QR coverage');
 
-    // [BUG-FOUND] fingerprint/desktop/server.mjs (parseSingleProxyLine line 13870):
-    // Unauthenticated IPv6 standard URI produced by `buildProxyShareUri({ kind: 'socks5', host: '2606:4700:12e4::fe39', port: 12345 }, 'standard')`
-    // (`socks5://[2606:4700:12e4::fe39]:12345`) triggers regex backtracking in `compactScheme`:
-    // `/^(\[[^\]]+\]|[^/:?#\\\s]+):(\d+):([^:\s]+):(.+)$/` because `[^/:?#\\\s]+` does not exclude `[` or `]`,
-    // causing `[2606` to match group 1 and decimal hextet `4700` to match port group 2 (`host: '2606', port: 4700, username: '12e4'`).
+    // Explicit regression check for unauthenticated IPv6 digit-hextet standard URIs & compact IPv6 host:port:user:pass URIs
     const ipv6NoAuthUri = buildProxyShareUri({ kind: 'socks5', host: '2606:4700:12e4::fe39', port: 12345 }, 'standard');
     assert.equal(ipv6NoAuthUri, 'socks5://[2606:4700:12e4::fe39]:12345');
-    const backtrackedIpv6 = H.parseSingleProxyLine(ipv6NoAuthUri);
-    assert.equal(backtrackedIpv6?.host, '2606');
-    assert.equal(backtrackedIpv6?.port, 4700);
+    const parsedIpv6NoAuth = H.parseSingleProxyLine(ipv6NoAuthUri);
+    assert.ok(parsedIpv6NoAuth);
+    assert.equal(parsedIpv6NoAuth.kind, 'socks5');
+    assert.equal(parsedIpv6NoAuth.host, '2606:4700:12e4::fe39');
+    assert.equal(parsedIpv6NoAuth.port, 12345);
+    assert.equal(parsedIpv6NoAuth.username || '', '');
+    assert.equal(parsedIpv6NoAuth.password || '', '');
+
+    const ipv6CompactAuth = H.parseSingleProxyLine('socks5://[2606:4700:12e4::fe39]:12345:edge_user:edge_pass');
+    assert.ok(ipv6CompactAuth);
+    assert.equal(ipv6CompactAuth.kind, 'socks5');
+    assert.equal(ipv6CompactAuth.host, '2606:4700:12e4::fe39');
+    assert.equal(ipv6CompactAuth.port, 12345);
+    assert.equal(ipv6CompactAuth.username, 'edge_user');
+    assert.equal(ipv6CompactAuth.password, 'edge_pass');
 });
 
 // ===========================================================================
 // Subtest 6: Client-synced 9-source IP reputation scoring & gateway proxy-qr parity chaos (a91a6ed)
 // ===========================================================================
-test('Chaos 6 [ip-reputation+shared/proxy-qr a91a6ed]: 9-source scoring invariants, cross-IP stitching guard, start-page/gateway parity & [BUG-FOUND] Secondary Tor/IPQS audit', async () => {
+test('Chaos 6 [ip-reputation+shared/proxy-qr a91a6ed]: 9-source scoring invariants, cross-IP stitching guard, start-page/gateway parity & secondary Tor/IPQS/TrustIP/BrowserLeaks integration', async () => {
     const rng = createPrng(INITIAL_SEED_U32 ^ 0x60606060);
     const tmpDir = makeSubTmpDir('iprep-9source-chaos');
     clearIpReputationCache();
@@ -1897,28 +1938,80 @@ test('Chaos 6 [ip-reputation+shared/proxy-qr a91a6ed]: 9-source scoring invarian
             assert.equal(rep.riskScore, null);
             assert.equal(rep.grade, '?');
             assert.equal(rep.recommendation, 'caution');
+            assert.ok(rep.reasonsZh.length > 0, 'Null-score caution must still populate descriptive reasonsZh');
         } else {
             assert.ok(Number.isInteger(rep.overallScore) && rep.overallScore >= 0 && rep.overallScore <= 100);
             assert.equal(rep.riskScore, 100 - rep.overallScore);
-            const expectedGrade = rep.overallScore >= 85 ? 'A' : rep.overallScore >= 70 ? 'B' : rep.overallScore >= 45 ? 'C' : 'D';
+            const rawGrade = rep.overallScore >= 85 ? 'A' : rep.overallScore >= 70 ? 'B' : rep.overallScore >= 45 ? 'C' : 'D';
+            const expectedGrade = (rawGrade === 'A' && rep.recommendation !== 'adopt') ? 'B' : rawGrade;
             assert.equal(rep.grade, expectedGrade);
         }
 
-        // Hard rejection invariants
+        // Consolidated 9-source boolean flag invariants
+        const expectProxyOrVpn = Boolean(
+            providers.scamalytics?.details?.flags?.vpn ||
+            providers.scamalytics?.details?.flags?.tor ||
+            providers.scamalytics?.details?.flags?.publicProxy ||
+            providers.scamalytics?.details?.flags?.webProxy ||
+            providers.ipqs?.details?.vpn ||
+            providers.ipqs?.details?.proxy ||
+            providers.ipqs?.details?.tor ||
+            providers.trustip?.details?.proxy ||
+            providers.trustip?.details?.torListed ||
+            providers.browserleaks?.details?.isVpn ||
+            providers.browserleaks?.details?.isProxy ||
+            providers.browserleaks?.details?.isTor
+        );
+        assert.equal(rep.flags.isProxyOrVpn, expectProxyOrVpn, `9-source isProxyOrVpn mismatch on trial ${i}`);
+
+        const expectBlacklisted = Boolean(
+            providers.spamhaus?.details?.listed ||
+            providers.scamalytics?.details?.isBlacklistedExternal ||
+            (Number(providers.trustip?.details?.blacklistedCount) || 0) > 0
+        );
+        assert.equal(rep.flags.isBlacklisted, expectBlacklisted, `9-source isBlacklisted mismatch on trial ${i}`);
+
+        if (
+            providers.ippure?.details?.isResidential === false ||
+            providers.ping0?.details?.ipType === 'datacenter' ||
+            providers.trustip?.details?.hosting === true ||
+            providers.browserleaks?.details?.isHosting === true
+        ) {
+            assert.equal(rep.flags.isDatacenter, true, `9-source explicit datacenter must set isDatacenter=true on trial ${i}`);
+        }
+
+        // Hard rejection invariants across all 9 sources
         const hardReject = Boolean(
             providers.spamhaus?.details?.listed ||
             providers.scamalytics?.details?.isBlacklistedExternal ||
+            (Number(providers.trustip?.details?.blacklistedCount) || 0) > 0 ||
             providers.scamalytics?.details?.flags?.tor ||
+            providers.ipqs?.details?.tor ||
+            providers.trustip?.details?.torListed ||
+            providers.browserleaks?.details?.isTor ||
             providers.scamalytics?.details?.flags?.publicProxy ||
             providers.scamalytics?.details?.flags?.webProxy ||
             (typeof providers.scamalytics?.riskScore === 'number' && providers.scamalytics.riskScore >= 75) ||
             (typeof providers.ippure?.riskScore === 'number' && providers.ippure.riskScore >= 75) ||
+            (typeof providers.ipqs?.riskScore === 'number' && providers.ipqs.riskScore >= 85) ||
             (typeof providers.ping0?.riskScore === 'number' && providers.ping0.riskScore >= 85) ||
             providers.skk?.details?.googleReachable === false
         );
         if (hardReject && rep.overallScore !== null) {
             assert.equal(rep.recommendation, 'reject');
             assert.ok(rep.overallScore <= 44, `Hard-rejected IP must cap score <= 44, got ${rep.overallScore}`);
+            assert.equal(rep.grade, 'D');
+            assert.ok(rep.reasonsZh.length > 0);
+        }
+
+        // Caution invariants: never empty reasonsZh, always <= 89 cap, never Grade A
+        if (rep.recommendation === 'caution') {
+            assert.ok(rep.reasonsZh.length > 0, `Caution verdict on trial ${i} must never return empty reasonsZh`);
+            assert.ok(rep.reasonsEn.length > 0, `Caution verdict on trial ${i} must never return empty reasonsEn`);
+            if (rep.overallScore !== null) {
+                assert.ok(rep.overallScore <= 89, `Caution verdict must cap score <= 89, got ${rep.overallScore}`);
+                assert.notEqual(rep.grade, 'A', 'Caution verdict must never receive Grade A');
+            }
         }
 
         // Adopt purity invariants
@@ -1986,29 +2079,87 @@ test('Chaos 6 [ip-reputation+shared/proxy-qr a91a6ed]: 9-source scoring invarian
         assert.ok(startHtml.includes(`id="ip-provider-${id}"`), `Start page missing provider card ${id}`);
     }
 
-    // [BUG-FOUND] fingerprint/desktop/ip-reputation.mjs (a91a6ed lines 1512-1697):
-    // 1. `ipqs.riskScore >= 65` sets `hasElevatedFraudRisk = true` (forcing `recommendation = 'caution'`),
-    //    but IPQS was omitted from `cautionReasonsZh` / `rejectReasonsZh` / `shortTagsZh`, leaving `reasonsZh: []`
-    //    and skipping the `cautionReasonsZh.length > 0` score cap (`overallScore <= 89`), so an IP can get Grade A (>=90) + `caution`.
-    // 2. `trustip` (`torListed: true, blacklistedCount > 0`) and `browserleaks` (`isTor: true, isProxy: true`)
-    //    are omitted from `flags.isProxyOrVpn` and `flags.isBlacklisted`.
-    const ipqsUncappedCaution = evaluateIpAdoption({
+    // 6) Targeted 9-source regressions: IPQS elevated risk/flags cap & reasons, plus TrustIP/BrowserLeaks Tor/Proxy/Datacenter/DNSBL folding
+    const clean9Base = {
+        ippure: { id: 'ippure', status: 'ok', score: 98, riskScore: 2, details: { isResidential: true, isNative: true } },
+        scamalytics: { id: 'scamalytics', status: 'ok', score: 98, riskScore: 2, details: { isBlacklistedExternal: false, flags: {} } },
+        ipqs: { id: 'ipqs', status: 'ok', score: 98, riskScore: 2, details: {} },
+        spamhaus: decodeSpamhausRecords([], '203.0.113.77', 10),
+        trustip: { id: 'trustip', status: 'ok', score: 100, riskScore: 0, details: {} },
+        browserleaks: { id: 'browserleaks', status: 'ok', score: 100, riskScore: 0, details: {} },
+        skk: { id: 'skk', status: 'ok', score: 100, riskScore: 0, details: { googleReachable: true, splitRoutingMismatch: false } },
+        whoer: { id: 'whoer', status: 'ok', score: 100, riskScore: 0, details: { tzMismatch: false } },
+        ping0: { id: 'ping0', status: 'ok', score: 98, riskScore: 2, details: { ipType: 'residential', isNative: true, riskPercent: 2 } }
+    };
+
+    const ipqsCappedCaution = evaluateIpAdoption({
         ip: '203.0.113.77',
         providers: {
-            ippure: { id: 'ippure', status: 'ok', score: 98, riskScore: 2, details: { isResidential: true, isNative: true } },
-            scamalytics: { id: 'scamalytics', status: 'ok', score: 98, riskScore: 2, details: { isBlacklistedExternal: false, flags: {} } },
-            ipqs: parseIpqsResponse(JSON.stringify({ success: true, fraud_score: 65, vpn: true, proxy: true, tor: false }), '203.0.113.77', 30),
-            spamhaus: decodeSpamhausRecords([], '203.0.113.77', 10),
-            trustip: { id: 'trustip', status: 'ok', score: 100, riskScore: 0, details: {} },
-            browserleaks: { id: 'browserleaks', status: 'ok', score: 100, riskScore: 0, details: {} },
-            skk: { id: 'skk', status: 'ok', score: 100, riskScore: 0, details: { googleReachable: true, splitRoutingMismatch: false } },
-            whoer: { id: 'whoer', status: 'ok', score: 100, riskScore: 0, details: { tzMismatch: false } },
-            ping0: { id: 'ping0', status: 'ok', score: 98, riskScore: 2, details: { ipType: 'residential', isNative: true, riskPercent: 2 } }
+            ...clean9Base,
+            ipqs: parseIpqsResponse(JSON.stringify({ success: true, fraud_score: 65, vpn: true, proxy: true, tor: false }), '203.0.113.77', 30)
         }
     });
-    assert.equal(ipqsUncappedCaution.recommendation, 'caution');
-    assert.equal(ipqsUncappedCaution.reasonsZh.length, 0);
-    assert.ok(ipqsUncappedCaution.overallScore >= 90);
+    assert.equal(ipqsCappedCaution.recommendation, 'caution');
+    assert.equal(ipqsCappedCaution.flags.isProxyOrVpn, true);
+    assert.ok(ipqsCappedCaution.reasonsZh.length >= 2, 'IPQS elevated risk + VPN/proxy must populate descriptive cautionReasonsZh');
+    assert.ok(ipqsCappedCaution.reasonsZh.some((r) => r.includes('IPQS 欺诈分偏高 (65)')));
+    assert.ok(ipqsCappedCaution.overallScore <= 89, `Caution score must be capped <= 89, got ${ipqsCappedCaution.overallScore}`);
+    assert.notEqual(ipqsCappedCaution.grade, 'A', 'Caution verdict must never receive Grade A');
+
+    const ipqsBotAbuseCaution = evaluateIpAdoption({
+        ip: '203.0.113.78',
+        providers: {
+            ...clean9Base,
+            ipqs: parseIpqsResponse(JSON.stringify({ success: true, fraud_score: 30, recent_abuse: true, bot_status: true }), '203.0.113.78', 25)
+        }
+    });
+    assert.equal(ipqsBotAbuseCaution.recommendation, 'caution');
+    assert.ok(ipqsBotAbuseCaution.reasonsZh.some((r) => r.includes('近期滥用')));
+    assert.ok(ipqsBotAbuseCaution.reasonsZh.some((r) => r.includes('Bot')));
+    assert.ok(ipqsBotAbuseCaution.overallScore <= 89);
+    assert.notEqual(ipqsBotAbuseCaution.grade, 'A');
+
+    const trustipTorDnsblReject = evaluateIpAdoption({
+        ip: '203.0.113.79',
+        providers: {
+            ...clean9Base,
+            trustip: parseTrustIpResponse({
+                data: {
+                    ip: '203.0.113.79',
+                    evidence: {
+                        network: { status: 'checked', proxy: true, hosting: true },
+                        reputation: { tor: { listed: true } }
+                    },
+                    mailServices: { blacklistCount: { blacklisted: 2 } }
+                }
+            }, '203.0.113.79', 35)
+        }
+    });
+    assert.equal(trustipTorDnsblReject.recommendation, 'reject');
+    assert.equal(trustipTorDnsblReject.flags.isProxyOrVpn, true);
+    assert.equal(trustipTorDnsblReject.flags.isBlacklisted, true);
+    assert.equal(trustipTorDnsblReject.flags.isDatacenter, true);
+    assert.ok(trustipTorDnsblReject.overallScore <= 20);
+    assert.equal(trustipTorDnsblReject.grade, 'D');
+    assert.ok(trustipTorDnsblReject.reasonsZh.some((r) => r.includes('TrustIP DNSBL')));
+    assert.ok(trustipTorDnsblReject.reasonsZh.some((r) => r.includes('Tor')));
+
+    const browserleaksTorProxy = evaluateIpAdoption({
+        ip: '203.0.113.80',
+        providers: {
+            ...clean9Base,
+            browserleaks: parseBrowserLeaksHtml(
+                '<table><tr><td>ISP</td><td>ExitISP</td></tr><tr><td>Network</td><td>AS9999 <span class="row-tag"><span title="Tor">TOR</span><span title="Proxy">PROXY</span><span title="VPS">VPSH</span></span></td></tr><tr><td>Usage Type</td><td>Data Center/Web Hosting/Transit</td></tr></table>',
+                '203.0.113.80',
+                30
+            )
+        }
+    });
+    assert.equal(browserleaksTorProxy.recommendation, 'reject');
+    assert.equal(browserleaksTorProxy.flags.isProxyOrVpn, true);
+    assert.equal(browserleaksTorProxy.flags.isDatacenter, true);
+    assert.ok(browserleaksTorProxy.overallScore <= 15);
+    assert.equal(browserleaksTorProxy.grade, 'D');
 
     // Verify Cloud Gateway serves /shared/proxy-qr.mjs byte-identically to fingerprint/shared/proxy-qr.mjs
     const gwDir = path.join(tmpDir, 'qr-gw');
@@ -2031,5 +2182,112 @@ test('Chaos 6 [ip-reputation+shared/proxy-qr a91a6ed]: 9-source scoring invarian
         assert.equal(servedText, diskText);
     } finally {
         await gateway.close();
+    }
+});
+
+// ===========================================================================
+// Subtest 7: server.mjs migrated acct-* ephemeral window geometry & accounts_set_used boolean coercion chaos
+// ===========================================================================
+test('Chaos 7 [server.mjs]: buildVaultEphemeralProfileLaunchConfig migrated profile-<uuid>/acct-<12hex> 1360x900 geometry & accounts_set_used string/numeric boolean parsing', async () => {
+    const rng = createPrng(INITIAL_SEED_U32 ^ 0x70707070);
+    const profBase = makeSubTmpDir('ephemeral-acct-geom');
+
+    // 1) Seeded trials over migrated pre-Dec-12 adopted profiles (`deviceId: "profile-<uuid>"`, `title: "acct-<12hex>"` / `acct_<email>`)
+    for (let i = 0; i < 40; i++) {
+        const uuid = `${rng.hex(4)}-${rng.hex(2)}-${rng.hex(2)}-${rng.hex(2)}-${rng.hex(6)}`;
+        const acctHex = rng.hex(6);
+        const migratedDeviceId = `profile-${uuid}`;
+        const migratedTitle = i % 2 === 0 ? `acct-${acctHex}` : `acct_user_${acctHex}@gmail.com`;
+        const profDir = path.join(profBase, migratedDeviceId);
+
+        const builtMigrated = H.buildVaultEphemeralProfileLaunchConfig({
+            deviceId: migratedDeviceId,
+            profileSpec: {
+                id: migratedDeviceId,
+                title: migratedTitle,
+                os: 'windows',
+                presetId: 'win-dell-xps16-9640-rtx4070-32g'
+            },
+            profilesDir: profBase,
+            profileDir: profDir,
+            storageStatePath: path.join(profDir, 'storage-state.json')
+        });
+        assert.deepEqual(
+            builtMigrated.profileData.window,
+            [1360, 900],
+            `Migrated ${migratedDeviceId} (${migratedTitle}) without persisted window/screen must default to [1360, 900]`
+        );
+
+        // Direct acct-* or acct_* deviceId without title also preserves [1360, 900]
+        const directId = i % 2 === 0 ? `acct-${acctHex}` : `acct_${acctHex}`;
+        const builtDirect = H.buildVaultEphemeralProfileLaunchConfig({
+            deviceId: directId,
+            profileSpec: { id: directId, os: 'windows' },
+            profilesDir: profBase,
+            profileDir: path.join(profBase, directId),
+            storageStatePath: path.join(profBase, directId, 'storage-state.json')
+        });
+        assert.deepEqual(builtDirect.profileData.window, [1360, 900]);
+
+        // Persisted window tuple still takes precedence over legacy 1360x900 fallback
+        const customWin = [rng.int(1100, 1920), rng.int(720, 1080)];
+        const builtCustom = H.buildVaultEphemeralProfileLaunchConfig({
+            deviceId: migratedDeviceId,
+            profileSpec: {
+                id: migratedDeviceId,
+                title: migratedTitle,
+                window: customWin
+            },
+            profilesDir: profBase,
+            profileDir: profDir,
+            storageStatePath: path.join(profDir, 'storage-state.json')
+        });
+        assert.deepEqual(builtCustom.profileData.window, customWin);
+
+        // Non-account general Studio profile without window/screen leaves window undefined
+        const builtGeneral = H.buildVaultEphemeralProfileLaunchConfig({
+            deviceId: migratedDeviceId,
+            profileSpec: { id: migratedDeviceId, title: `General Studio #${i}` },
+            profilesDir: profBase,
+            profileDir: profDir,
+            storageStatePath: path.join(profDir, 'storage-state.json')
+        });
+        assert.equal(builtGeneral.profileData.window, undefined);
+    }
+
+    // 2) accounts_set_used RPC boolean normalization across truthy and falsy string/number/nullish payloads
+    // First verify locked Admin Gate still rejects accounts_set_used fail-closed
+    await assert.rejects(
+        () => H.handleRpc('accounts_set_used', { email: 'locked_gate@gmail.com', used: 'false' }),
+        { code: 'admin_gate_locked' }
+    );
+
+    const prevEnforce = process.env.CAMOUFOX_ADMIN_GATE_ENFORCE;
+    process.env.CAMOUFOX_ADMIN_GATE_ENFORCE = '0';
+    try {
+        const truthyInputs = [true, 1, 'true', 'TRUE', ' 1 ', 'yes', 'ON'];
+        const falsyInputs = ['false', 'FALSE', ' false ', '0', 0, false, null, undefined, '', 'no', 'off'];
+
+        for (let i = 0; i < falsyInputs.length; i++) {
+            const email = `bool_check_${i}_${rng.hex(3)}@gmail.com`;
+            const truthyVal = truthyInputs[i % truthyInputs.length];
+            const setTrueRes = await H.handleRpc('accounts_set_used', { email, used: truthyVal });
+            assert.equal(setTrueRes.email, email);
+            assert.equal(setTrueRes.used, true, `Expected truthy used=${JSON.stringify(truthyVal)} to set used=true`);
+            assert.ok(setTrueRes.usedAt);
+
+            const falsyVal = falsyInputs[i];
+            const setFalseRes = await H.handleRpc('accounts_set_used', { email, used: falsyVal });
+            assert.equal(setFalseRes.email, email);
+            assert.equal(
+                setFalseRes.used,
+                false,
+                `Expected falsy used=${JSON.stringify(falsyVal)} (${typeof falsyVal}) to clear used=false`
+            );
+            assert.equal(setFalseRes.usedAt, null);
+        }
+    } finally {
+        if (prevEnforce === undefined) delete process.env.CAMOUFOX_ADMIN_GATE_ENFORCE;
+        else process.env.CAMOUFOX_ADMIN_GATE_ENFORCE = prevEnforce;
     }
 });

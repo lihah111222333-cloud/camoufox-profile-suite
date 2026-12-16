@@ -376,6 +376,9 @@ globalThis.__TEST_BATCH_SMS_SPAWN__ = (cmd, args = []) => {
         };
         return proc;
     }
+    if (cmd === 'lsof') {
+        return makeFakeChildProcess(async () => ({ code: 0, stdout: '' }));
+    }
     if (cmd === 'curl') {
         return makeFakeChildProcess(async () => {
             const targetUrl = argv[argv.length - 1] || '';
@@ -429,12 +432,20 @@ async function loadLiveBatchSmsHarness() {
             `const ROOT = ${JSON.stringify(REPO_ROOT)};`
         )
         .replace(
+            'const sleep = (ms) => new Promise((r) => setTimeout(r, ms));',
+            'const sleep = (ms) => globalThis.__TEST_BATCH_SMS_SLEEP__(ms);'
+        )
+        .replace(
             'await new Promise((r) => setTimeout(r, 4500));',
             'await globalThis.__TEST_BATCH_SMS_SLEEP__(4500);'
         )
         .replace(
             'await new Promise((rr) => setTimeout(rr, 4000));',
             'await globalThis.__TEST_BATCH_SMS_POLL_SLEEP__(4000);'
+        )
+        .replace(
+            'A = (await AP.openAccountBrowser({',
+            'const __openAccountBrowser = globalThis.__TEST_BATCH_SMS_OPEN_BROWSER__ || AP.openAccountBrowser;\n    A = (await __openAccountBrowser({'
         )
         + `\nexport function __resetBatchSmsState() {
   serverSmsDeviceUsage = new Map();
@@ -448,6 +459,10 @@ export function __setActiveSignupTracker(tr) {
 }
 export {
   provisionExits,
+  collectRollingExitIpAccountSets,
+  guardAndAdoptExitIpDrift,
+  switchProxy,
+  runOne,
   passGateBySms,
   recordPhone,
   drainPendingPhoneUsage,
@@ -467,25 +482,84 @@ export {
     return import(pathToFileURL(harnessFile).href);
 }
 
-// Also compile live cropQr helper from ops/scripts/qr-only.mjs (lines 49..83)
-async function loadLiveQrOnlyCropHelper() {
+// Compile live cropQr + emitQrPageAdvanced helpers from ops/scripts/qr-only.mjs
+async function loadLiveQrOnlyHelper() {
     const srcPath = path.join(REPO_ROOT, 'ops', 'scripts', 'qr-only.mjs');
     const rawSource = rawReadFileSync(srcPath, 'utf8');
     const startIdx = rawSource.indexOf('function cropQr(');
     const endIdx = rawSource.indexOf('\nconst stamp = Date.now();');
-    assert.ok(startIdx > 0 && endIdx > startIdx, 'Expected to locate cropQr in ops/scripts/qr-only.mjs');
+    assert.ok(startIdx > 0 && endIdx > startIdx, 'Expected to locate cropQr/emitQrPageAdvanced in ops/scripts/qr-only.mjs');
+    assert.ok(
+        rawSource.includes("emitQrPageAdvanced({ advancedPath: advanced, flowType: currentFlow"),
+        'Expected ops/scripts/qr-only.mjs to invoke emitQrPageAdvanced when QR crossflow advances'
+    );
     const fnSource = rawSource.slice(startIdx, endIdx);
-    const harnessFile = path.join(tmpRoot, 'qr_only_crop.live-harness.mjs');
+    const stateDirHref = pathToFileURL(path.join(REPO_ROOT, 'farm', 'core', 'state-dir.mjs')).href;
+    const harnessFile = path.join(tmpRoot, 'qr_only.live-harness.mjs');
     rawWriteFileSync(
         harnessFile,
-        `import fs from 'node:fs';\nimport { createRequire } from 'node:module';\nconst require = createRequire(${JSON.stringify(pathToFileURL(srcPath).href)});\nconst jsQR = require('jsqr');\nconst { PNG } = require('pngjs');\nexport ${fnSource}\n`,
+        `import fs from 'node:fs';\nimport path from 'node:path';\nimport { createRequire } from 'node:module';\nimport { resolveFarmStateFile } from ${JSON.stringify(stateDirHref)};\nconst require = createRequire(${JSON.stringify(pathToFileURL(srcPath).href)});\nconst jsQR = require('jsqr');\nconst { PNG } = require('pngjs');\nlet tracker = null;\nlet lastSms = null;\nlet currentFlow = 'qr_outbound_sms';\nlet trackingScanSn = '';\nlet trackingExitIp = '';\n${fnSource}\nexport { cropQr, resolveQrSpoolFile, emitQrPageAdvanced };\n`,
+        { mode: 0o600 }
+    );
+    return import(pathToFileURL(harnessFile).href);
+}
+
+// Compile live 168h device-usage + 7d 2-verification selector from ops/scripts/antigravity-validate-qr.mjs
+async function loadLiveAntigravityQrHelper() {
+    const srcPath = path.join(REPO_ROOT, 'ops', 'scripts', 'antigravity-validate-qr.mjs');
+    const rawSource = rawReadFileSync(srcPath, 'utf8');
+    const fnStart = rawSource.indexOf('function appendLocalVerificationEvent(');
+    const fnEnd = rawSource.indexOf('\nfunction readLatestTokenFromStateDir(');
+    assert.ok(fnStart > 0 && fnEnd > fnStart, 'Expected to locate selectAntigravitySmsDevices in antigravity-validate-qr.mjs');
+    const fnBlock = rawSource.slice(fnStart, fnEnd);
+
+    const liveStartMarker = 'const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 168) || 168));';
+    const liveEndMarker = "if (!ordered.length) throw new Error('没有可用发送设备');";
+    const liveStart = rawSource.indexOf(liveStartMarker);
+    const liveEnd = rawSource.indexOf(liveEndMarker, liveStart);
+    assert.ok(liveStart > 0 && liveEnd > liveStart, 'Expected to locate live 168h device-usage fetch block in antigravity-validate-qr.mjs');
+    const liveBlock = rawSource.slice(liveStart, liveEnd);
+
+    const stateDirHref = pathToFileURL(path.join(REPO_ROOT, 'farm', 'core', 'state-dir.mjs')).href;
+    const harnessFile = path.join(tmpRoot, 'antigravity_validate_qr.live-harness.mjs');
+    rawWriteFileSync(
+        harnessFile,
+        `import fs from 'node:fs';\nimport path from 'node:path';\nimport { resolveFarmStateFile } from ${JSON.stringify(stateDirHref)};\n${fnBlock}\nexport async function runLiveDeviceSelection({ edgeBase, log = () => {} }) {\n  const EDGE = edgeBase;\n  const sleep = async () => {};\n  const jsonFetch = async (u) => { try { const r = await globalThis.fetch(u); return await r.json(); } catch { return null; } };\n  ${liveBlock}\n  return { hours, ordered, serverUsage, devVerifyLimit };\n}\nexport { appendLocalVerificationEvent, selectAntigravitySmsDevices };\n`,
+        { mode: 0o600 }
+    );
+    return import(pathToFileURL(harnessFile).href);
+}
+
+// Compile live 168h device-usage + 7d 2-verification selector from ops/scripts/gmail-upleveling-qr.mjs
+async function loadLiveGmailUplevelingQrHelper() {
+    const srcPath = path.join(REPO_ROOT, 'ops', 'scripts', 'gmail-upleveling-qr.mjs');
+    const rawSource = rawReadFileSync(srcPath, 'utf8');
+    const fnStart = rawSource.indexOf('function appendLocalVerificationEvent(');
+    const fnEnd = rawSource.indexOf('\nconst rec = {};');
+    assert.ok(fnStart > 0 && fnEnd > fnStart, 'Expected to locate selectUplevelingSmsDevices in gmail-upleveling-qr.mjs');
+    const fnBlock = rawSource.slice(fnStart, fnEnd);
+
+    const liveStartMarker = 'const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 168) || 168));';
+    const liveEndMarker = "if (!ordered.length) throw new Error('没有可用发送设备');";
+    const liveStart = rawSource.indexOf(liveStartMarker);
+    const liveEnd = rawSource.indexOf(liveEndMarker, liveStart);
+    assert.ok(liveStart > 0 && liveEnd > liveStart, 'Expected to locate live 168h device-usage fetch block in gmail-upleveling-qr.mjs');
+    const liveBlock = rawSource.slice(liveStart, liveEnd);
+
+    const stateDirHref = pathToFileURL(path.join(REPO_ROOT, 'farm', 'core', 'state-dir.mjs')).href;
+    const harnessFile = path.join(tmpRoot, 'gmail_upleveling_qr.live-harness.mjs');
+    rawWriteFileSync(
+        harnessFile,
+        `import fs from 'node:fs';\nimport * as nodePath from 'node:path';\nimport { resolveFarmStateFile } from ${JSON.stringify(stateDirHref)};\n${fnBlock}\nexport async function runLiveDeviceSelection({ edgeBase, log = () => {} }) {\n  const EDGE = edgeBase;\n  const sleep = async () => {};\n  const jsonFetch = async (u) => { try { const r = await globalThis.fetch(u); return await r.json(); } catch { return null; } };\n  ${liveBlock}\n  return { hours, ordered, devVerifyLimit };\n}\nexport { appendLocalVerificationEvent, selectUplevelingSmsDevices };\n`,
         { mode: 0o600 }
     );
     return import(pathToFileURL(harnessFile).href);
 }
 
 const batchSmsLive = await loadLiveBatchSmsHarness();
-const qrOnlyLive = await loadLiveQrOnlyCropHelper();
+const qrOnlyLive = await loadLiveQrOnlyHelper();
+const agQrLive = await loadLiveAntigravityQrHelper();
+const gmailUpQrLive = await loadLiveGmailUplevelingQrHelper();
 
 // ---------------------------------------------------------------------------
 // 3. Shared Helpers: Real QR PNG Builder, Accelerated Sleep Scope & Sekiro Runner
@@ -831,6 +905,7 @@ test.after(async () => {
     delete globalThis.__TEST_BATCH_SMS_SPAWN__;
     delete globalThis.__TEST_BATCH_SMS_SLEEP__;
     delete globalThis.__TEST_BATCH_SMS_POLL_SLEEP__;
+    delete globalThis.__TEST_BATCH_SMS_OPEN_BROWSER__;
 
     fs.mkdirSync = rawMkDirSync;
     fs.writeFileSync = rawWriteFileSync;
@@ -1220,15 +1295,251 @@ test(`Dec17 Signup Chaos 1 (seed=${CHAOS_SEED}) [14be00c, 49738d7, AGENTS.md §8
             await fakeCtrl.close();
         }
 
-        // [BUG-FOUND] Static audit assertion: antigravity-validate-qr.mjs & gmail-upleveling-qr.mjs
-        // omit the rolling 7-day 2-verification (verified7d >= 2) filter when selecting SMS devices,
-        // checking only server quota > 0 and local send count >= SMS_MAX_USES (default 5) over 24h.
-        const agValSrc = rawReadFileSync(path.join(REPO_ROOT, 'ops', 'scripts', 'antigravity-validate-qr.mjs'), 'utf8');
-        assert.equal(
-            agValSrc.includes('SMS_DEVICE_VERIFY_LIMIT'),
-            false,
-            '[BUG-FOUND] antigravity-validate-qr.mjs still lacks SMS_DEVICE_VERIFY_LIMIT (7d max 2 page_advanced check)'
+        // 1E. Live qr-only.mjs page_advanced emission + antigravity-validate-qr.mjs & gmail-upleveling-qr.mjs
+        //     168h (7d) SMS_DEVICE_VERIFY_LIMIT=2 runtime enforcement (AGENTS.md §8)
+        const spool1E = path.join(tmpRoot, 'spool', 'subtest1e-qr-events.jsonl');
+        const usage1E = path.join(tmpRoot, 'spool', 'subtest1e-phone-usage.jsonl');
+        rawWriteFileSync(spool1E, '', { mode: 0o600 });
+        rawWriteFileSync(usage1E, '', { mode: 0o600 });
+        process.env.SIGNUP_EVENT_SPOOL = spool1E;
+        process.env.PHONE_USAGE_FILE = usage1E;
+        delete process.env.SIGNUP_USAGE_HOURS;
+        delete process.env.SMS_DEVICE_WINDOW_HOURS;
+        delete process.env.SMS_DEVICE_VERIFY_LIMIT;
+
+        try {
+
+        // Step 1: qr-only.mjs advances crossflow verification on F2MTV20PHG03 (with SIGNUP_TRACKING=1)
+        process.env.SIGNUP_TRACKING = '1';
+        const qrTracker = signupTrackerMod.createSignupTracker({ edgeBase: collector.baseUrl, flowType: 'qr_outbound_sms' });
+        qrTracker.start({ email: 'qr_user1@gmail.com', exitSn: 'SN_QR_1', exitIp: '116.97.109.204', scanSn: 'F2MTV20PHG03' });
+        const t1Iso = new Date(Date.now() - 3 * 3600_000).toISOString();
+        const qrEvId = qrOnlyLive.emitQrPageAdvanced({
+            tracker: qrTracker,
+            spoolFile: spool1E,
+            lastSms: { deviceId: 'uuid-f2mtv', deviceNumber: 'F2MTV20PHG03', taskId: 'qr-sms-1', phoneNumber: '+84909990001' },
+            scanSn: 'F2MTV20PHG03',
+            exitIp: '116.97.109.204',
+            flowType: 'qr_outbound_sms',
+            advancedPath: '/signup/v2/webgradsidvphone',
+            occurredAt: t1Iso,
+        });
+        assert.ok(qrEvId.length > 0, 'qr-only.mjs emitQrPageAdvanced must emit tracker event_id when SIGNUP_TRACKING=1');
+        qrTracker.finish('succeeded');
+        await qrTracker.flush(1500);
+
+        const qrIngested = ingestedEvents.find((e) => e.event_id === qrEvId);
+        assert.ok(qrIngested, 'qr-only.mjs page_advanced event must be ingested by signup-runs collector');
+        assert.equal(qrIngested.event_type, 'page_advanced');
+        assert.equal(qrIngested.reason, 'verified');
+        assert.equal(qrIngested.flow_type, 'qr_outbound_sms');
+        assert.equal(qrIngested.device_id, 'uuid-f2mtv');
+
+        // Step 2: Second verification on the SAME physical device (keyed only by SN F2MTV20PHG03, SIGNUP_TRACKING=0 local spool)
+        process.env.SIGNUP_TRACKING = '0';
+        const t2Iso = new Date(Date.now() - 1 * 3600_000).toISOString();
+        qrOnlyLive.emitQrPageAdvanced({
+            tracker: null,
+            spoolFile: spool1E,
+            lastSms: null,
+            scanSn: 'F2MTV20PHG03',
+            exitIp: '116.97.109.204',
+            flowType: 'gmail_upleveling',
+            advancedPath: '/mail/u/0/',
+            occurredAt: t2Iso,
+        });
+
+        // Also seed:
+        // - DEV_ONE_SYNCED: 1 verification written simultaneously to BOTH spool1E & usage1E (as batch_sms.mjs does) -> must dedupe to 1 (<2, ALLOWED!)
+        // - DEV_AGED_170H: 2 verifications 170h (>168h) ago -> aged out to 0 (ALLOWED!)
+        // - DEV_SRV_2X: 2 verifications reported by server device-usage?hours=168 -> (>=2, EXCLUDED!)
+        const syncTs = new Date(Date.now() - 2 * 3600_000).toISOString();
+        agQrLive.appendLocalVerificationEvent(spool1E, {
+            event_type: 'page_advanced',
+            flow_type: 'browser_sms',
+            device_id: 'DEV_ONE_SYNCED',
+            sms_task_id: 'sync-task-77',
+            target_number: '+84908887766',
+            reason: 'verified',
+            occurred_at: syncTs,
+        });
+        const aged1 = new Date(Date.now() - 170 * 3600_000).toISOString();
+        const aged2 = new Date(Date.now() - 180 * 3600_000).toISOString();
+        agQrLive.appendLocalVerificationEvent(spool1E, {
+            event_type: 'page_advanced',
+            flow_type: 'antigravity_validation',
+            device_id: 'DEV_AGED_170H',
+            reason: 'verified',
+            occurred_at: aged1,
+        });
+        gmailUpQrLive.appendLocalVerificationEvent(spool1E, {
+            event_type: 'page_advanced',
+            flow_type: 'gmail_upleveling',
+            device_id: 'DEV_AGED_170H',
+            reason: 'verified',
+            occurred_at: aged2,
+        });
+        rawWriteFileSync(
+            usage1E,
+            JSON.stringify({
+                ts: syncTs,
+                kind: 'send',
+                device: 'DEV_ONE_SYNCED',
+                device_id: 'DEV_ONE_SYNCED',
+                task_id: 'sync-task-77',
+                target: '+84908887766',
+                result: 'page-advanced',
+            }) + '\n',
+            { mode: 0o600 }
         );
+
+        const observedDeviceUsageHours = [];
+        const liveQrCandidateDevs = [
+            { device_id: 'uuid-f2mtv', device_number: 'F2MTV20PHG03', sys_device_uid: 'uid-f2mtv', sim_phone_number: '+84901119001', country_code: 'VN', online: true },
+            { device_id: 'DEV_SRV_2X', device_number: 'DEV_SRV_2X', sys_device_uid: 'uid-srv2x', sim_phone_number: '+84901119002', country_code: 'VN', online: true },
+            { device_id: 'DEV_ONE_SYNCED', device_number: 'DEV_ONE_SYNCED', sys_device_uid: 'uid-one', sim_phone_number: '+84901119003', country_code: 'VN', online: true },
+            { device_id: 'DEV_AGED_170H', device_number: 'DEV_AGED_170H', sys_device_uid: 'uid-aged', sim_phone_number: '+84901119004', country_code: 'VN', online: true },
+        ];
+
+        activeEdgeRouteHandler = async ({ res, url }) => {
+            if (url.pathname === '/api/v1/frontend/device-usage') {
+                observedDeviceUsageHours.push(url.searchParams.get('hours'));
+                return sendJson(res, 200, {
+                    items: [
+                        {
+                            device_id: 'DEV_SRV_2X',
+                            device_number: 'DEV_SRV_2X',
+                            sent: 2,
+                            received: 0,
+                            quota: 0,
+                            by_flow: [
+                                { flow_type: 'browser_sms', sent: 1, verified: 1 },
+                                { flow_type: 'antigravity_validation', sent: 1, verified: 1 },
+                            ],
+                        },
+                    ],
+                });
+            }
+            if (url.pathname === '/api/v1/sms/tasks') {
+                return sendJson(res, 200, { items: [] });
+            }
+            if (url.pathname === '/api/v1/sms/sendable-devices') {
+                return sendJson(res, 200, { devices: liveQrCandidateDevs });
+            }
+            return sendJson(res, 404, { ok: false });
+        };
+
+        // Even when AG_PREFERRED_SIM asks for capped F2MTV20PHG03 & DEV_SRV_2X, BOTH scripts must exclude them!
+        process.env.AG_PREFERRED_SIM = 'F2MTV20PHG03,DEV_SRV_2X';
+        try {
+            const agSel = await agQrLive.runLiveDeviceSelection({ edgeBase: sharedEdgeServer.baseUrl });
+            const upSel = await gmailUpQrLive.runLiveDeviceSelection({ edgeBase: sharedEdgeServer.baseUrl });
+
+            assert.deepEqual(
+                observedDeviceUsageHours,
+                ['168', '168'],
+                'antigravity-validate-qr.mjs & gmail-upleveling-qr.mjs must query device-usage?hours=168 by default'
+            );
+            assert.equal(agSel.devVerifyLimit, 2);
+            assert.equal(upSel.devVerifyLimit, 2);
+            assert.deepEqual(
+                agSel.ordered.map((d) => d.device_number).sort(),
+                ['DEV_AGED_170H', 'DEV_ONE_SYNCED'],
+                'antigravity-validate-qr.mjs must exclude 2x-verified local & server devices while keeping 1x-deduped & >168h aged devices'
+            );
+            assert.deepEqual(
+                upSel.ordered.map((d) => d.device_number).sort(),
+                ['DEV_AGED_170H', 'DEV_ONE_SYNCED'],
+                'gmail-upleveling-qr.mjs must exclude 2x-verified local & server devices while keeping 1x-deduped & >168h aged devices'
+            );
+            // 0-verified aged device must sort ahead of 1-verified device
+            assert.equal(agSel.ordered[0].device_number, 'DEV_AGED_170H');
+            assert.equal(upSel.ordered[0].device_number, 'DEV_AGED_170H');
+        } finally {
+            delete process.env.AG_PREFERRED_SIM;
+        }
+
+        // Seeded 45-round randomized chaos equivalence against createDeviceQuotaOracle() for BOTH QR scripts
+        for (let round = 0; round < 45; round += 1) {
+            const roundNow = Date.parse('2026-12-17T12:00:00Z') + round * 3600_000;
+            const roundOracle = createDeviceQuotaOracle();
+            const devs = Array.from({ length: 7 }, (_, i) => ({
+                device_id: `QR_DEV_ID_${round}_${i}`,
+                device_number: `QR_SN_${round}_${i}`,
+                sys_device_uid: `QR_UID_${round}_${i}`,
+                sim_phone_number: `+8490777${String(1000 + i)}`,
+                country_code: 'VN',
+                online: true,
+            }));
+            const spoolRows = [];
+            const evCount = randInt(rng, 8, 22);
+            for (let e = 0; e < evCount; e += 1) {
+                const d = pick(rng, devs);
+                const ageHours = rng() < 0.28 ? randInt(rng, 169, 320) : randInt(rng, 1, 167);
+                const occurredAt = new Date(roundNow - ageHours * 3600_000).toISOString();
+                const isQuota = rng() < 0.16;
+                const isNonVerifiedAdvance = !isQuota && rng() < 0.12;
+                const eventType = isQuota ? 'quota' : 'page_advanced';
+                const reason = isQuota ? 'device_quota' : (isNonVerifiedAdvance ? 'manual_skip' : 'verified');
+                const flowType = pick(rng, flows);
+                // Randomly key the spool row by either device_id or device_number to exercise cross-key union
+                const recordedKey = rng() < 0.5 ? d.device_id : d.device_number;
+                spoolRows.push({
+                    ts: occurredAt,
+                    kind: 'event',
+                    event_id: `ev-${round}-${e}`,
+                    event_type: eventType,
+                    flow_type: flowType,
+                    device_id: recordedKey,
+                    reason,
+                    occurred_at: occurredAt,
+                });
+                roundOracle.recordEvent({
+                    device_id: d.device_id,
+                    event_type: eventType,
+                    reason,
+                    occurred_at: occurredAt,
+                });
+            }
+            rawWriteFileSync(spool1E, spoolRows.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+            rawWriteFileSync(usage1E, '', { mode: 0o600 });
+
+            const expectedUsable = devs
+                .filter((d) => roundOracle.canVerify(d.device_id, roundNow))
+                .map((d) => d.device_id)
+                .sort();
+            const agRes = agQrLive.selectAntigravitySmsDevices({
+                devs,
+                duItems: [],
+                recentItems: [],
+                phoneUsageFile: usage1E,
+                verifyEventsFile: spool1E,
+                nowMs: roundNow,
+            });
+            const upRes = gmailUpQrLive.selectUplevelingSmsDevices({
+                devs,
+                duItems: [],
+                recentItems: [],
+                phoneUsageFile: usage1E,
+                verifyEventsFile: spool1E,
+                nowMs: roundNow,
+            });
+            assert.deepEqual(
+                agRes.ordered.map((d) => d.device_id).sort(),
+                expectedUsable,
+                `Round ${round}: antigravity-validate-qr.mjs 7d device quota mismatch vs AGENTS.md §8 oracle`
+            );
+            assert.deepEqual(
+                upRes.ordered.map((d) => d.device_id).sort(),
+                expectedUsable,
+                `Round ${round}: gmail-upleveling-qr.mjs 7d device quota mismatch vs AGENTS.md §8 oracle`
+            );
+        }
+        } finally {
+            process.env.PHONE_USAGE_FILE = path.join(isolatedFarmStateDir, 'phone-usage.jsonl');
+            process.env.SIGNUP_EVENT_SPOOL = isolatedSpoolPath;
+            delete process.env.AG_PREFERRED_SIM;
+        }
     } finally {
         await collector.close();
     }
@@ -1407,16 +1718,221 @@ test(`Dec17 Signup Chaos 2 (seed=${CHAOS_SEED}) [AGENTS.md §7]: rolling 7-day m
         }
     }
 
-    // [BUG-FOUND] Static audit assertion: in batch_sms.mjs runOne(), when switchProxy() drifts
-    // to a different IP (if (ip !== exit.ip) { exit.ip = ip; }), it does NOT re-verify ipAccountSets
-    // against the 7-day 2-account exitIp cap.
-    const batchSrc = rawReadFileSync(path.join(REPO_ROOT, 'ops', 'scripts', 'batch_sms.mjs'), 'utf8');
-    const driftSlice = batchSrc.slice(batchSrc.indexOf('if (ip !== exit.ip)'), batchSrc.indexOf('if (ip !== exit.ip)') + 600);
-    assert.equal(
-        driftSlice.includes('ipAccountLimit') || driftSlice.includes('ipAccountSets'),
-        false,
-        '[BUG-FOUND] batch_sms.mjs runOne() updates exit.ip on tunnel drift without re-checking ipAccountLimit'
-    );
+    // 2C. Live batch_sms.mjs runOne() Dynamic Tunnel IP Drift Guard & Atomic exit-ip:<ip> Lock Swap
+    //     (AGENTS.md §7 rolling 7d 2-account cap + AGENTS.md §10 exclusive resource-lock swap)
+    {
+        const driftNow = Date.now();
+        const DRIFT_CAPPED_IP = '116.97.210.99';   // 2 distinct final accounts within 7d -> MUST reject on drift!
+        const DRIFT_LOCKED_IP = '116.97.210.100';  // 0 accounts, but exit-ip lock held by sibling runner -> MUST reject on drift!
+        const DRIFT_CLEAN_OLD = '116.97.210.10';   // Initial probe IP
+        const DRIFT_CLEAN_NEW = '116.97.210.11';   // 1 final account within 7d (<2) and unlocked -> MUST swap lock & adopt!
+
+        const driftLedger = [
+            { ts: new Date(driftNow - 24 * 3600_000).toISOString(), email: 'cap1@gmail.com', stage: 'final', exit: 'SN_OLD_A', exitIp: DRIFT_CAPPED_IP },
+            { ts: new Date(driftNow - 12 * 3600_000).toISOString(), email: 'cap2@gmail.com', stage: 'final', exit: 'SN_OLD_B', exitIp: DRIFT_CAPPED_IP },
+            { ts: new Date(driftNow - 6 * 3600_000).toISOString(), email: 'one_ok@gmail.com', stage: 'final', exit: 'SN_OLD_C', exitIp: DRIFT_CLEAN_NEW },
+        ];
+        rawWriteFileSync(batchSmsLive.LEDGER, driftLedger.map((r) => JSON.stringify(r)).join('\n') + '\n', { mode: 0o600 });
+
+        const driftEntry = 'socks5h://scanner+SN_DRIFT_LIVE:pass@127.0.0.1:13001';
+        activeEdgeRouteHandler = async ({ res, url }) => {
+            if (url.pathname === '/healthz') {
+                res.writeHead(200);
+                return res.end('ok');
+            }
+            if (url.pathname === '/api/v1/frontend/tunnels') {
+                return sendJson(res, 200, {
+                    items: [{ sn: 'SN_DRIFT_LIVE', status: 'running', device_online: true, scanner_entry: driftEntry }],
+                });
+            }
+            return sendJson(res, 200, { items: [] });
+        };
+
+        let browserLaunchCalls = 0;
+        process.env.ALLOW_USED_EXIT = '1'; // Even with ALLOW_USED_EXIT=1, drifted capped IP MUST be rejected!
+
+        try {
+            // Case 1: Tunnel initially probes DRIFT_CLEAN_OLD, then drifts to DRIFT_CAPPED_IP (>=2 final accounts in 7d)
+            batchSmsState.entryToIp.set(driftEntry, DRIFT_CLEAN_OLD);
+            const [exit1] = await batchSmsLive.provisionExits(1);
+            assert.ok(exit1, 'Initial clean exit must be provisioned');
+            assert.equal(exit1.ip, DRIFT_CLEAN_OLD);
+
+            globalThis.__TEST_BATCH_SMS_OPEN_BROWSER__ = async () => {
+                browserLaunchCalls += 1;
+                throw new Error('UNEXPECTED_BROWSER_OPEN_ON_CAPPED_DRIFT');
+            };
+            batchSmsState.entryToIp.set(driftEntry, DRIFT_CAPPED_IP);
+            const cappedDriftRes = await batchSmsLive.runOne(1, exit1);
+            assert.equal(cappedDriftRes.ok, false);
+            assert.equal(cappedDriftRes.reason, 'exit-ip-cap-exceeded');
+            assert.equal(browserLaunchCalls, 0, 'runOne must never open browser or bind account when drifted exitIp hits 7d 2-account cap');
+            assert.equal(exit1.ip, DRIFT_CLEAN_OLD, 'exit.ip must not silently adopt capped drifted IP');
+            assert.equal(exit1.locks.length, 0, 'runOne finally must release initial tunnel + old exit-ip locks on drift cap rejection');
+
+            // Verify both tunnel:SN_DRIFT_LIVE and exit-ip:DRIFT_CLEAN_OLD are completely free
+            const verifyFree1 = await resourceLockMod.acquireResources([
+                resourceLockMod.lockKeys.tunnel('SN_DRIFT_LIVE'),
+                resourceLockMod.lockKeys.exitIp(DRIFT_CLEAN_OLD),
+            ]);
+            assert.ok(verifyFree1, 'Initial tunnel and old exit-ip locks must be free after drift cap rejection');
+            await resourceLockMod.releaseResources(verifyFree1);
+
+            // Case 2: Tunnel initially probes DRIFT_CLEAN_OLD, then drifts to DRIFT_LOCKED_IP held by another runner
+            batchSmsState.entryToIp.set(driftEntry, DRIFT_CLEAN_OLD);
+            const [exit2] = await batchSmsLive.provisionExits(1);
+            assert.ok(exit2);
+            const siblingIpLock = await resourceLockMod.acquireResource(
+                resourceLockMod.lockKeys.exitIp(DRIFT_LOCKED_IP),
+                { ttlMs: 60_000, meta: { role: 'sibling-runner' } }
+            );
+            assert.ok(siblingIpLock);
+            try {
+                batchSmsState.entryToIp.set(driftEntry, DRIFT_LOCKED_IP);
+                const lockedDriftRes = await batchSmsLive.runOne(2, exit2);
+                assert.equal(lockedDriftRes.ok, false);
+                assert.equal(lockedDriftRes.reason, 'exit-ip-locked');
+                assert.equal(browserLaunchCalls, 0, 'runOne must never open browser when drifted exitIp lock is held by another runner');
+                assert.equal(exit2.locks.length, 0, 'runOne finally must release its own locks on drift lock conflict');
+
+                // Sibling runner's lock on DRIFT_LOCKED_IP MUST still be held!
+                const contendSibling = await resourceLockMod.acquireResource(resourceLockMod.lockKeys.exitIp(DRIFT_LOCKED_IP));
+                assert.equal(contendSibling, null, 'Sibling runner lock on drifted exitIp must remain intact');
+
+                // While our own tunnel + old exit-ip locks MUST be released!
+                const verifyFree2 = await resourceLockMod.acquireResources([
+                    resourceLockMod.lockKeys.tunnel('SN_DRIFT_LIVE'),
+                    resourceLockMod.lockKeys.exitIp(DRIFT_CLEAN_OLD),
+                ]);
+                assert.ok(verifyFree2, 'Rejected runner tunnel and old exit-ip locks must be released');
+                await resourceLockMod.releaseResources(verifyFree2);
+            } finally {
+                await siblingIpLock.release();
+            }
+
+            // Case 3: Tunnel initially probes DRIFT_CLEAN_OLD, then drifts to DRIFT_CLEAN_NEW (1 final account < 2, unlocked)
+            //         -> Atomically acquires exit-ip:DRIFT_CLEAN_NEW, releases exit-ip:DRIFT_CLEAN_OLD mid-run, updates geo, and cleans up in finally!
+            batchSmsState.entryToIp.set(driftEntry, DRIFT_CLEAN_OLD);
+            batchSmsState.ipToGeo.set(DRIFT_CLEAN_NEW, {
+                ip: DRIFT_CLEAN_NEW,
+                country: 'VN',
+                city: 'Da Nang',
+                region: 'Da Nang',
+                org: 'AS45899 VNPT Corp',
+            });
+            const [exit3] = await batchSmsLive.provisionExits(1);
+            assert.ok(exit3);
+
+            let midFlightChecked = false;
+            globalThis.__TEST_BATCH_SMS_OPEN_BROWSER__ = async () => {
+                browserLaunchCalls += 1;
+                // Mid-flight lock assertions while runOne is actively executing!
+                const oldIpFreeNow = await resourceLockMod.acquireResource(resourceLockMod.lockKeys.exitIp(DRIFT_CLEAN_OLD));
+                assert.ok(oldIpFreeNow, 'Old exit-ip lock MUST be released immediately upon successful drift lock swap');
+                await oldIpFreeNow.release();
+
+                const newIpHeldNow = await resourceLockMod.acquireResource(resourceLockMod.lockKeys.exitIp(DRIFT_CLEAN_NEW));
+                assert.equal(newIpHeldNow, null, 'Drifted new exit-ip lock MUST be held while runOne is active');
+
+                const tunnelHeldNow = await resourceLockMod.acquireResource(resourceLockMod.lockKeys.tunnel('SN_DRIFT_LIVE'));
+                assert.equal(tunnelHeldNow, null, 'Tunnel SN lock MUST remain held across exit-ip drift lock swap');
+
+                assert.equal(exit3.ip, DRIFT_CLEAN_NEW);
+                assert.equal(exit3.city, 'Da Nang');
+                assert.equal(exit3.org, 'AS45899 VNPT Corp');
+                midFlightChecked = true;
+                throw new Error('STOP_AFTER_DRIFT_SWAP_VERIFIED');
+            };
+
+            batchSmsState.entryToIp.set(driftEntry, DRIFT_CLEAN_NEW);
+            await assert.rejects(
+                () => batchSmsLive.runOne(3, exit3),
+                /STOP_AFTER_DRIFT_SWAP_VERIFIED/
+            );
+            assert.equal(midFlightChecked, true);
+            assert.equal(browserLaunchCalls, 1);
+
+            // Verify exit-bound ledger row recorded the actual drifted IP & geo
+            const postDriftLedger = rawReadFileSync(batchSmsLive.LEDGER, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+            const exitBoundRow = postDriftLedger.find((r) => r.stage === 'exit-bound');
+            assert.ok(exitBoundRow);
+            assert.equal(exitBoundRow.exitIp, DRIFT_CLEAN_NEW);
+            assert.equal(exitBoundRow.exitCity, 'Da Nang');
+
+            // Verify runOne finally released BOTH tunnel:SN_DRIFT_LIVE and exit-ip:DRIFT_CLEAN_NEW
+            const verifyFree3 = await resourceLockMod.acquireResources([
+                resourceLockMod.lockKeys.tunnel('SN_DRIFT_LIVE'),
+                resourceLockMod.lockKeys.exitIp(DRIFT_CLEAN_NEW),
+            ]);
+            assert.ok(verifyFree3, 'runOne finally must release tunnel and swapped new exit-ip locks even on mid-run error');
+            await resourceLockMod.releaseResources(verifyFree3);
+
+            // Case 4: Seeded 30-round chaos fuzzing of dynamic tunnel IP drift under randomized 7d counts & lock contention
+            for (let dRound = 0; dRound < 30; dRound += 1) {
+                const startIp = `116.98.${dRound}.1`;
+                const driftedIp = `116.98.${dRound}.2`;
+                const priorFinalAccounts = randInt(rng, 0, 3);
+                const contendedByPeer = rng() < 0.35;
+                const rNow = Date.now();
+
+                const rows = Array.from({ length: priorFinalAccounts }, (_, k) => ({
+                    ts: new Date(rNow - (k + 1) * 3600_000).toISOString(),
+                    email: `drift_r${dRound}_u${k}@gmail.com`,
+                    stage: 'final',
+                    exit: `SN_HIST_${k}`,
+                    exitIp: driftedIp,
+                }));
+                rawWriteFileSync(batchSmsLive.LEDGER, rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length ? '\n' : ''), { mode: 0o600 });
+
+                batchSmsState.entryToIp.set(driftEntry, startIp);
+                const [ex] = await batchSmsLive.provisionExits(1);
+                assert.ok(ex);
+
+                const peerLock = contendedByPeer
+                    ? await resourceLockMod.acquireResource(resourceLockMod.lockKeys.exitIp(driftedIp), { ttlMs: 60_000 })
+                    : null;
+
+                let opened = false;
+                globalThis.__TEST_BATCH_SMS_OPEN_BROWSER__ = async () => {
+                    opened = true;
+                    throw new Error('DRIFT_CHAOS_SHORT_CIRCUIT');
+                };
+                batchSmsState.entryToIp.set(driftEntry, driftedIp);
+
+                try {
+                    if (priorFinalAccounts >= 2) {
+                        const res = await batchSmsLive.runOne(dRound + 10, ex);
+                        assert.equal(res.ok, false);
+                        assert.equal(res.reason, 'exit-ip-cap-exceeded');
+                        assert.equal(opened, false);
+                    } else if (contendedByPeer) {
+                        const res = await batchSmsLive.runOne(dRound + 10, ex);
+                        assert.equal(res.ok, false);
+                        assert.equal(res.reason, 'exit-ip-locked');
+                        assert.equal(opened, false);
+                    } else {
+                        await assert.rejects(() => batchSmsLive.runOne(dRound + 10, ex), /DRIFT_CHAOS_SHORT_CIRCUIT/);
+                        assert.equal(opened, true);
+                        assert.equal(ex.ip, driftedIp);
+                    }
+                } finally {
+                    if (peerLock) await peerLock.release();
+                }
+
+                // Zero lock leak invariant after every round
+                const postLocks = await resourceLockMod.acquireResources([
+                    resourceLockMod.lockKeys.tunnel('SN_DRIFT_LIVE'),
+                    resourceLockMod.lockKeys.exitIp(startIp),
+                    resourceLockMod.lockKeys.exitIp(driftedIp),
+                ]);
+                assert.ok(postLocks, `Drift round ${dRound} leaked a tunnel or exit-ip lock`);
+                await resourceLockMod.releaseResources(postLocks);
+            }
+        } finally {
+            delete globalThis.__TEST_BATCH_SMS_OPEN_BROWSER__;
+            delete process.env.ALLOW_USED_EXIT;
+        }
+    }
 });
 
 // ===========================================================================
@@ -1783,11 +2299,96 @@ test(`Dec17 Signup Chaos 3 (seed=${CHAOS_SEED}) [f98747e, 49b30bf, AGENTS.md §4
         assert.equal(cands[0].phone, freshWithGoogleOtpPhone);
     }
 
-    // Confirm our fs redirect firewall caught recovery-phone.mjs's hardcoded ROOT + '/farm/state/phone-usage.jsonl' ([BUG-FOUND])
-    assert.ok(
-        hardcodedStateHits.some((p) => p.endsWith(path.join('farm', 'state', 'phone-usage.jsonl'))),
-        '[BUG-FOUND] recovery-phone.mjs hardcodes ROOT/farm/state/phone-usage.jsonl instead of resolveFarmStateFile()'
+    // 3D. Dynamic state-dir resolution (zero hardcoded farm/state hits!) & fail-closed exhaustion in allocateFreshNumber / bindRecoveryPhone
+    assert.equal(
+        hardcodedStateHits.filter((p) => p.endsWith('phone-usage.jsonl')).length,
+        0,
+        'recovery-phone.mjs must resolve phone-usage.jsonl via PHONE_USAGE_FILE / resolveFarmStateFile with 0 hardcoded farm/state hits'
     );
+    assert.equal(
+        hardcodedStateHits.length,
+        0,
+        `Expected 0 hardcoded farm/state accesses across signup/phone modules, got: ${hardcodedStateHits.join(', ')}`
+    );
+
+    // Verify dynamic CAMOUFOX_FARM_STATE_DIR fallback when PHONE_USAGE_FILE is unset at runtime
+    const savedPhoneUsageEnv = process.env.PHONE_USAGE_FILE;
+    const savedFarmStateEnv = process.env.CAMOUFOX_FARM_STATE_DIR;
+    const altFarmStateDir = path.join(tmpRoot, 'alt-farm-state-dynamic');
+    try {
+        delete process.env.PHONE_USAGE_FILE;
+        process.env.CAMOUFOX_FARM_STATE_DIR = altFarmStateDir;
+        const expectedAltUsage = path.join(altFarmStateDir, 'phone-usage.jsonl');
+        assert.equal(recoveryPhoneMod.resolvePhoneUsageFile(), expectedAltUsage);
+
+        recoveryPhoneMod.recordPhone({ kind: 'recovery-phone', ok: true, phone: '+84905559999' });
+        assert.equal(rawExistsSync(expectedAltUsage), true, 'recordPhone must dynamically write to CAMOUFOX_FARM_STATE_DIR/phone-usage.jsonl');
+        assert.equal(recoveryPhoneMod.recoveryPhones().has('+84905559999'), true);
+        assert.equal(hardcodedStateHits.length, 0, 'Dynamic CAMOUFOX_FARM_STATE_DIR lookup must produce 0 hardcoded firewall hits');
+
+        // Exhaustion fail-closed test: all RECEIVE_ALLOC_TRIES candidates violate 48h freshness or recovery-phone dedupe
+        process.env.RECEIVE_ALLOC_TRIES = '4';
+        let exhaustedAllocCalls = 0;
+        const exhaustedReleased = [];
+        const badCandidates = [
+            { lease_id: 'L-bad-1', device_id: 'D-bad-1', phone: '+84905559999', country: 'VN' }, // reserved recovery-phone!
+            { lease_id: 'L-bad-2', device_id: 'D-bad-2', phone: '+84905550002', country: 'VN' }, // stale (72h old)
+            { lease_id: 'L-bad-3', device_id: 'D-bad-3', phone: '+84905550003', country: 'VN' }, // 0 inbound messages (Infinity age)
+            { lease_id: 'L-bad-4', device_id: 'D-bad-4', phone: '+84905559999', country: 'VN' }, // reserved recovery-phone again!
+            { lease_id: 'L-UNSAFE-5', device_id: 'D-UNSAFE-5', phone: '+84905559999', country: 'VN' }, // trap if extra blind allocate existed!
+        ];
+
+        activeEdgeRouteHandler = async ({ req, res, url, bodyJson }) => {
+            if (url.pathname === '/api/v1/sms/pool/allocate' && req.method === 'POST') {
+                const pickNext = badCandidates[exhaustedAllocCalls] || badCandidates[0];
+                exhaustedAllocCalls += 1;
+                return sendJson(res, 200, pickNext);
+            }
+            if (url.pathname === '/api/v1/sms/pool/release' && req.method === 'POST') {
+                exhaustedReleased.push(bodyJson);
+                return sendJson(res, 200, { ok: true });
+            }
+            if (url.pathname === '/api/v1/sms/messages' && req.method === 'GET') {
+                const devId = url.searchParams.get('device_id') || '';
+                if (devId === '+84905559999') {
+                    return sendJson(res, 200, {
+                        messages: [{ id: 'm1', created_at: new Date(Date.now() - 3600_000).toISOString(), message_text: 'fresh but reserved' }],
+                    });
+                }
+                if (devId === '+84905550002') {
+                    return sendJson(res, 200, {
+                        messages: [{ id: 'm2', created_at: new Date(Date.now() - 72 * 3600_000).toISOString(), message_text: 'stale >48h' }],
+                    });
+                }
+                return sendJson(res, 200, { messages: [] });
+            }
+            return sendJson(res, 404, { ok: false });
+        };
+
+        const exhaustedLease = await recoveryPhoneMod.allocateFreshNumber(() => {});
+        assert.equal(exhaustedLease, null, 'allocateFreshNumber MUST fail closed (null) instead of returning unvalidated fallback lease');
+        assert.equal(exhaustedAllocCalls, 4, 'allocateFreshNumber must stop after RECEIVE_ALLOC_TRIES without an unvalidated (tries+1)th allocate call');
+        assert.equal(exhaustedReleased.length, 4, 'Every rejected stale/reserved lease across RECEIVE_ALLOC_TRIES must be released');
+
+        // Verify bindRecoveryPhone cleanly propagates fail-closed allocate-failed without touching browser navigation
+        exhaustedAllocCalls = 0;
+        let navigatedOnFailClosed = false;
+        const untouchedPage = {
+            async goto() { navigatedOnFailClosed = true; },
+        };
+        const bindFailClosed = await recoveryPhoneMod.bindRecoveryPhone(untouchedPage, () => {}, {
+            account: 'failclosed@gmail.com',
+            exit: { org: 'Viettel Group' },
+        });
+        assert.equal(bindFailClosed.ok, false);
+        assert.equal(bindFailClosed.result, 'allocate-failed');
+        assert.equal(bindFailClosed.phone, '');
+        assert.equal(navigatedOnFailClosed, false, 'bindRecoveryPhone must halt before navigating when allocateFreshNumber fails closed');
+    } finally {
+        process.env.CAMOUFOX_FARM_STATE_DIR = savedFarmStateEnv;
+        process.env.PHONE_USAGE_FILE = savedPhoneUsageEnv;
+        process.env.RECEIVE_ALLOC_TRIES = '5';
+    }
 });
 
 // ===========================================================================
@@ -1955,9 +2556,10 @@ test(`Dec17 Signup Chaos 4 (seed=${CHAOS_SEED}) [41f9cce, 0f9749e]: signup-track
 
     // 4C. Real ops/scripts/sekiro-bridge.mjs subprocess chaos:
     //     SN binding lookup, idle ~5s disconnect/reconnect wait, ambiguous multi-client 503,
-    //     upstream 500, malformed HTML, literal JSON `null` ([BUG-FOUND]), and end-to-end verifyQrWithPlugin!
+    //     upstream 500, malformed HTML, literal JSON `null` / non-object JSON reconnect recovery, and end-to-end verifyQrWithPlugin!
     let sekiroMode = 'online_binding';
     let sekiroClientChecks = 0;
+    let sekiroInvokeChecks = 0;
     const mockSekiroMgmt = await startLoopbackServer(async ({ res, url }) => {
         if (url.pathname === '/clients') {
             sekiroClientChecks += 1;
@@ -1971,7 +2573,22 @@ test(`Dec17 Signup Chaos 4 (seed=${CHAOS_SEED}) [41f9cce, 0f9749e]: signup-track
                     bindings: { b1: { sn: 'F2MTV20PHG03', client_id: 'ios-custom-bind-01' } },
                 });
             }
-            if (sekiroMode === 'json_null') {
+            if (sekiroMode === 'json_null_reconnect') {
+                // Return literal JSON `null` on check 1 and non-object JSON `[]` on check 2, then reconnect on check >= 3!
+                if (sekiroClientChecks === 1) {
+                    res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+                    return res.end('null');
+                }
+                if (sekiroClientChecks === 2) {
+                    res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+                    return res.end('[]');
+                }
+                return sendJson(res, 200, {
+                    clients: [null, { client_id: 'ios-null-recovered-01', group: 'youtube-iosguard' }],
+                    bindings: { broken: null, b1: { sn: 'F2MTV20PHG03', client_id: 'ios-null-recovered-01' } },
+                });
+            }
+            if (sekiroMode === 'json_null_persistent') {
                 res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
                 return res.end('null');
             }
@@ -1993,9 +2610,14 @@ test(`Dec17 Signup Chaos 4 (seed=${CHAOS_SEED}) [41f9cce, 0f9749e]: signup-track
             });
         }
         if (url.pathname === '/business/invoke') {
+            sekiroInvokeChecks += 1;
             const action = url.searchParams.get('action');
             if (sekiroMode === 'invoke_500') {
                 return sendJson(res, 500, { ok: false, error: 'sekiro_upstream_500' });
+            }
+            if (sekiroMode === 'invoke_json_null_reconnect' && sekiroInvokeChecks === 1) {
+                res.writeHead(200, { 'content-type': 'application/json', connection: 'close' });
+                return res.end('null');
             }
             if (action === 'sv2') {
                 return sendJson(res, 200, { ok: true, started: true, bind: url.searchParams.get('bind_client') });
@@ -2011,7 +2633,7 @@ test(`Dec17 Signup Chaos 4 (seed=${CHAOS_SEED}) [41f9cce, 0f9749e]: signup-track
     const bridgeSn = await spawnRealSekiroBridge({
         mgmtUrl: mockSekiroMgmt.baseUrl,
         wantSn: 'F2MTV20PHG03',
-        waitMs: 2200,
+        waitMs: 2600,
     });
     const bridgeUnpinned = await spawnRealSekiroBridge({
         mgmtUrl: mockSekiroMgmt.baseUrl,
@@ -2026,6 +2648,30 @@ test(`Dec17 Signup Chaos 4 (seed=${CHAOS_SEED}) [41f9cce, 0f9749e]: signup-track
         const pingResp = await (await globalThis.fetch(`${bridgeSn.baseUrl}/ping`)).json();
         assert.equal(pingResp.ok, true);
         assert.equal(pingResp.client_id, 'ios-custom-bind-01', 'sekiro-bridge must resolve SN via bindings after reconnect');
+
+        // Literal JSON `null` & array `[]` during SEKIRO_WAIT_MS polling on /clients:
+        // MUST keep retrying without TypeError and recover cleanly when client reconnects on check 3!
+        sekiroMode = 'json_null_reconnect';
+        sekiroClientChecks = 0;
+        const nullReconnectResp = await globalThis.fetch(`${bridgeSn.baseUrl}/ping`);
+        assert.equal(nullReconnectResp.status, 200, 'sekiro-bridge must survive literal JSON null/[] during SEKIRO_WAIT_MS and succeed on reconnect');
+        const nullReconnectJson = await nullReconnectResp.json();
+        assert.equal(nullReconnectJson.ok, true);
+        assert.equal(nullReconnectJson.client_id, 'ios-null-recovered-01');
+        assert.ok(sekiroClientChecks >= 3, `Expected >=3 /clients polls across null/[] reconnect window, got ${sekiroClientChecks}`);
+
+        // Literal JSON `null` on /business/invoke transient reconnect -> retries within SEKIRO_WAIT_MS and completes sv2!
+        sekiroMode = 'invoke_json_null_reconnect';
+        sekiroInvokeChecks = 0;
+        const pluginNullRecovered = await withFastPollingTimers(new Set([2500]), () =>
+            gmailUplevelingMod.verifyQrWithPlugin({
+                qrUrl: 'https://accounts.google.com/devicephoneverification/begin?sekiro=invoke_null_recover',
+                ctrlBase: bridgeSn.baseUrl,
+                edgeBase: sharedEdgeServer.baseUrl,
+            })
+        );
+        assert.deepEqual(pluginNullRecovered, { ok: true, state: 'done' });
+        assert.ok(sekiroInvokeChecks >= 2, 'sekiro-bridge invoke() must retry transient JSON null response within SEKIRO_WAIT_MS');
 
         // End-to-end verifyQrWithPlugin -> real sekiro-bridge.mjs -> mock Sekiro /business/invoke
         sekiroMode = 'online_binding';
@@ -2056,13 +2702,16 @@ test(`Dec17 Signup Chaos 4 (seed=${CHAOS_SEED}) [41f9cce, 0f9749e]: signup-track
         assert.equal(ambJson.ok, false);
         assert.match(ambJson.error, /multiple clients online/);
 
-        // [BUG-FOUND] Literal JSON `null` from Sekiro /clients triggers TypeError on `data.clients`
-        // (returning 503 immediately without crashing the bridge HTTP server process!)
-        sekiroMode = 'json_null';
-        const nullRes = await globalThis.fetch(`${bridgeSn.baseUrl}/ping`);
-        assert.equal(nullRes.status, 503);
-        const nullJson = await nullRes.json();
-        assert.equal(nullJson.ok, false);
+        // Persistent literal JSON `null` past SEKIRO_WAIT_MS (300ms on bridgeUnpinned):
+        // polls until deadline and fails cleanly with 'no client online' (never TypeError: Cannot read properties of null)
+        sekiroMode = 'json_null_persistent';
+        sekiroClientChecks = 0;
+        const persistentNullRes = await globalThis.fetch(`${bridgeUnpinned.baseUrl}/ping`);
+        assert.equal(persistentNullRes.status, 503);
+        const persistentNullJson = await persistentNullRes.json();
+        assert.equal(persistentNullJson.ok, false);
+        assert.match(persistentNullJson.error, /no client online/);
+        assert.equal(/Cannot read properties of null/i.test(persistentNullJson.error), false);
 
         // Bridge daemon MUST still be alive and recover immediately when Sekiro returns valid JSON again!
         sekiroMode = 'online_binding';

@@ -34,6 +34,7 @@ const REPO_ROOT = fs.realpathSync(path.resolve(__dirname, '..'));
 const CRED_MOD_REALPATH = fs.realpathSync(path.join(REPO_ROOT, 'farm', 'core', 'credentials.mjs'));
 const CLIENT_JS_REALPATH = fs.realpathSync(path.join(REPO_ROOT, 'fingerprint', 'src', 'camoufox', 'client.js'));
 const OPEN_ACCOUNT_REALPATH = fs.realpathSync(path.join(REPO_ROOT, 'ops', 'scripts', 'open-account.mjs'));
+const REBIND_EXIT_REALPATH = fs.realpathSync(path.join(REPO_ROOT, 'ops', 'scripts', 'rebind-exit.mjs'));
 
 // Snapshot pre-test existence of repo runtime directories to prove zero touches at teardown.
 const REPO_FARM_STATE_PATH = path.join(REPO_ROOT, 'farm', 'state');
@@ -135,6 +136,7 @@ const {
     listNativeProfiles,
     openAccountProfile,
     openAccountBrowser,
+    inspectProfileLease,
     judgeExit
 } = accountProfileMod;
 const {
@@ -341,22 +343,34 @@ test(`Chaos 1A (seed=${CHAOS_SEED}) [285cae8]: Creation window geometry persiste
     for (let i = 0; i < 24; i += 1) {
         const preset = pick(rng, presets);
         const maxOuterH = preset.screenH - 120; // stays cleanly within OS availHeight so outer dimensions are unclamped
-        const w = randInt(rng, 1024, Math.min(1680, preset.screenW - 80));
-        const h = randInt(rng, 680, Math.min(1020, maxOuterH));
-        const useObjectForm = rng() < 0.4;
-        const useFloatTuple = !useObjectForm && rng() < 0.35;
+        const w = randInt(rng, 1024, Math.min(1680, preset.screenW - 82));
+        const h = randInt(rng, 680, Math.min(1020, maxOuterH - 2));
+        const fracModes = [
+            { useObjectForm: false, dx: 0, dy: 0 },
+            { useObjectForm: false, dx: 0.4, dy: 0.25 },
+            { useObjectForm: false, dx: 0.5, dy: 0.7 },
+            { useObjectForm: false, dx: 0.7, dy: 0.5 },
+            { useObjectForm: true, dx: 0.35, dy: 0.25 },
+            { useObjectForm: true, dx: 0.5, dy: 0.7 }
+        ];
+        const fracMode = fracModes[i % fracModes.length];
+        const useObjectForm = fracMode.useObjectForm;
+        const rawOuterW = w + fracMode.dx;
+        const rawOuterH = h + fracMode.dy;
+        const expectedW = Math.round(rawOuterW);
+        const expectedH = Math.round(rawOuterH);
         const withExplicitScreen = rng() < 0.3;
         const explicitDpr = withExplicitScreen ? pick(rng, [1, 1.25, 1.5, 2]) : null;
 
         const inputWindow = useObjectForm
             ? {
-                  outerWidth: w + (rng() < 0.5 ? 0.35 : 0),
-                  outerHeight: h + (rng() < 0.5 ? 0.25 : 0),
-                  screenX: randInt(rng, 0, 40),
-                  screenY: randInt(rng, 0, 30),
+                  outerWidth: rawOuterW,
+                  outerHeight: rawOuterH,
+                  screenX: randInt(rng, 0, 40) + (i % 2 === 1 ? 0.5 : 0),
+                  screenY: randInt(rng, 0, 30) + (i % 2 === 1 ? 0.7 : 0),
                   ...(explicitDpr ? { devicePixelRatio: explicitDpr } : {})
               }
-            : (useFloatTuple ? [w + 0.4, h + 0.25] : [w, h]);
+            : [rawOuterW, rawOuterH];
 
         const inputScreen = withExplicitScreen
             ? {
@@ -398,10 +412,12 @@ test(`Chaos 1A (seed=${CHAOS_SEED}) [285cae8]: Creation window geometry persiste
         assert.equal(hasFrozenProfileIdentity(diskSpec), true);
 
         if (useObjectForm) {
-            assert.equal(diskSpec.window.outerWidth, w);
-            assert.equal(diskSpec.window.outerHeight, h);
+            assert.equal(diskSpec.window.outerWidth, expectedW);
+            assert.equal(diskSpec.window.outerHeight, expectedH);
+            assert.equal(diskSpec.window.screenX, Math.round(inputWindow.screenX));
+            assert.equal(diskSpec.window.screenY, Math.round(inputWindow.screenY));
         } else {
-            assert.deepEqual(diskSpec.window, [w, h]);
+            assert.deepEqual(diskSpec.window, [expectedW, expectedH]);
         }
         if (!withExplicitScreen) {
             assert.equal(diskSpec.screen, undefined, 'createProfile must not synthesize diskSpec.screen when omitted');
@@ -416,8 +432,8 @@ test(`Chaos 1A (seed=${CHAOS_SEED}) [285cae8]: Creation window geometry persiste
         assert.equal(v2.hashes.identitySha256, frozenSha);
 
         const createLaunch = launches[launches.length - 1];
-        assert.equal(createLaunch.config['window.outerWidth'], w);
-        assert.equal(createLaunch.config['window.outerHeight'], h);
+        assert.equal(createLaunch.config['window.outerWidth'], expectedW);
+        assert.equal(createLaunch.config['window.outerHeight'], expectedH);
         assert.equal(createLaunch.config['screen.width'], preset.screenW);
         assert.equal(createLaunch.config['screen.height'], preset.screenH);
         assert.ok(
@@ -434,7 +450,7 @@ test(`Chaos 1A (seed=${CHAOS_SEED}) [285cae8]: Creation window geometry persiste
         assert.equal(coherence.ok, true, `Coherence oracle failed on create: ${JSON.stringify(coherence.violations)}`);
         await created.session.stop();
 
-        // Reuse #1: open-account style (NO window/os/locale/timezoneId passed)
+        // Reuse #1: open-account style (NO window/os/locale/timezoneId passed) -> 0px outer/inner discrepancy even for .5/.7 creation floats
         const reusedPlain = await openAccountBrowser({
             email,
             profilesDir: dir,
@@ -446,18 +462,20 @@ test(`Chaos 1A (seed=${CHAOS_SEED}) [285cae8]: Creation window geometry persiste
         });
         assert.equal(reusedPlain.reused, true);
         const reuseLaunch1 = launches[launches.length - 1];
-        assert.equal(reuseLaunch1.config['window.outerWidth'], w, 'Reuse without window must match creation outerWidth');
-        assert.equal(reuseLaunch1.config['window.outerHeight'], h, 'Reuse without window must match creation outerHeight');
+        assert.equal(reuseLaunch1.config['window.outerWidth'], expectedW, 'Reuse without window must match creation outerWidth with 0px discrepancy');
+        assert.equal(reuseLaunch1.config['window.outerHeight'], expectedH, 'Reuse without window must match creation outerHeight with 0px discrepancy');
         assert.equal(reuseLaunch1.config['window.innerWidth'], createLaunch.config['window.innerWidth']);
         assert.equal(reuseLaunch1.config['window.innerHeight'], createLaunch.config['window.innerHeight']);
+        assert.equal(reuseLaunch1.config['window.screenX'], createLaunch.config['window.screenX']);
+        assert.equal(reuseLaunch1.config['window.screenY'], createLaunch.config['window.screenY']);
         assert.equal(reuseLaunch1.config['screen.width'], preset.screenW);
         assert.equal(reuseLaunch1.config['screen.height'], preset.screenH);
         assert.equal(reuseLaunch1.config['window.devicePixelRatio'], createLaunch.config['window.devicePixelRatio']);
         await reusedPlain.session.stop();
 
         // Reuse #2: conflicting caller window/locale/timezoneId/os override MUST be ignored (frozen identity wins)
-        const conflictW = w === 1440 ? 1280 : 1440;
-        const conflictH = h === 860 ? 760 : 860;
+        const conflictW = expectedW === 1440 ? 1280 : 1440;
+        const conflictH = expectedH === 860 ? 760 : 860;
         const reusedConflict = await openAccountBrowser({
             email,
             profilesDir: dir,
@@ -473,8 +491,8 @@ test(`Chaos 1A (seed=${CHAOS_SEED}) [285cae8]: Creation window geometry persiste
         });
         assert.equal(reusedConflict.reused, true);
         const reuseLaunch2 = launches[launches.length - 1];
-        assert.equal(reuseLaunch2.config['window.outerWidth'], w, 'Conflicting caller window override must be ignored');
-        assert.equal(reuseLaunch2.config['window.outerHeight'], h);
+        assert.equal(reuseLaunch2.config['window.outerWidth'], expectedW, 'Conflicting caller window override must be ignored');
+        assert.equal(reuseLaunch2.config['window.outerHeight'], expectedH);
         const diskAfterConflict = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
         assert.equal(
             computeIdentitySha256(diskAfterConflict),
@@ -560,26 +578,73 @@ test(`Chaos 1A (seed=${CHAOS_SEED}) [285cae8]: Creation window geometry persiste
         );
         assert.equal(launches.length, 1, 'Monitor fit failure MUST fail closed without retrying a shrunk fingerprint');
 
-        // Headless launch of an identical frozen-window profile MUST succeed at full frozen geometry
-        const headlessProfileId = `${profileId}h`;
-        const headlessProfDir = path.join(dir, headlessProfileId);
-        fs.mkdirSync(headlessProfDir, { recursive: true, mode: 0o700 });
-        fs.writeFileSync(
-            path.join(headlessProfDir, 'profile.json'),
-            JSON.stringify({ ...spec, id: headlessProfileId, profileId: headlessProfileId }, null, 2),
-            { mode: 0o600 }
+        // Pre-spawn validation failure MUST roll back ~native-exit-unconfirmed & lease so SAME profileId can immediately launch headless: true in the SAME process!
+        const leaseStateAfterPreSpawnFail = inspectProfileLease(profileId, { profilesDir: dir });
+        assert.equal(
+            leaseStateAfterPreSpawnFail.status,
+            'missing',
+            'Pre-spawn ERR_CAMOUFOX_MONITOR_TOO_SMALL must release lease and clear ~native-exit-unconfirmed'
         );
-        fs.writeFileSync(path.join(headlessProfDir, 'storage-state.json'), JSON.stringify({ cookies: [], origins: [] }), { mode: 0o600 });
+        assert.equal(
+            fs.existsSync(path.join(dir, '.camoufox-leases~', profileId, '~native-exit-unconfirmed')),
+            false
+        );
 
         const headlessOpened = await openAccountProfile({
-            key: `mon_hl_${mIdx}@example.test`,
+            key: `mon_${mIdx}@example.test`,
             skipProbe: true,
-            options: { profileId: headlessProfileId, profilesDir: dir, headless: true }
+            options: { profileId, profilesDir: dir, headless: true }
         });
         assert.equal(headlessOpened.reused, true);
+        assert.equal(headlessOpened.profileId, profileId);
+        assert.equal(headlessOpened.session.profileId, profileId);
+        assert.equal(launches[launches.length - 1].headless, true);
         assert.equal(launches[launches.length - 1].config['window.outerWidth'], mc.window[0]);
         assert.equal(launches[launches.length - 1].config['window.outerHeight'], mc.window[1]);
         await headlessOpened.session.stop();
+    }
+
+    // Brand-new createAndStartProfile pre-spawn ERR_CAMOUFOX_MONITOR_TOO_SMALL rollback + immediate same-email headless: true retry
+    {
+        const { launches } = installMockCamoufox({ monitorMaxWidth: 1728, monitorMaxHeight: 1117 });
+        const newMonEmail = `mon.brandnew.${CHAOS_SEED}@example.test`;
+        const newMonProfId = profileIdForAccount(newMonEmail);
+        await assert.rejects(
+            () => openAccountBrowser({
+                email: newMonEmail,
+                profilesDir: dir,
+                skipProbe: true,
+                options: {
+                    os: 'windows',
+                    presetId: 'win-desktop-i7-13700k-rtx4070-32g',
+                    geoip: false,
+                    headless: false,
+                    window: [1920, 1040]
+                }
+            }),
+            (err) => {
+                assert.equal(err?.code, 'ERR_CAMOUFOX_MONITOR_TOO_SMALL');
+                assert.equal(err?.profileCleanup, 'deleted');
+                return true;
+            }
+        );
+        assert.equal(inspectProfileLease(newMonProfId, { profilesDir: dir }).status, 'missing');
+        const createdHeadless = await openAccountBrowser({
+            email: newMonEmail,
+            profilesDir: dir,
+            skipProbe: true,
+            options: {
+                os: 'windows',
+                presetId: 'win-desktop-i7-13700k-rtx4070-32g',
+                geoip: false,
+                headless: true,
+                window: [1920, 1040]
+            }
+        });
+        assert.equal(createdHeadless.reused, false);
+        assert.equal(launches[launches.length - 1].config['window.outerWidth'], 1920);
+        assert.equal(launches[launches.length - 1].config['window.outerHeight'], 1040);
+        await createdHeadless.session.stop();
     }
 });
 
@@ -652,6 +717,11 @@ test(`Chaos 1B (seed=${CHAOS_SEED}) [285cae8]: Legacy 1360x900 reuse parity (acc
         assert.deepEqual(resolved.window, [1360, 900]);
         assert.equal(resolved.source, 'legacy-account-default');
         assert.equal(resolved.persisted, false);
+        assert.deepEqual(
+            resolveLockedViewportFromSpec(legacySpec, { deviceId: dirId }),
+            { width: 1360, height: 900 },
+            'Cloud vault-stream-runner must preserve 1360x900 viewport for both acct-* and migrated profile-<uuid> (title: acct-<12hex>)'
+        );
 
         const opened = await openAccountBrowser({
             email,
@@ -834,7 +904,7 @@ test(`Chaos 1C (seed=${CHAOS_SEED}) [285cae8]: Cross-launcher parity across loca
 
     // 1) 120-trial cross-launcher viewport & window parity matrix
     for (let i = 0; i < 120; i += 1) {
-        const kind = i % 5;
+        const kind = i % 6;
         const deviceId = `acct-${crypto.createHash('sha1').update(`parity:${CHAOS_SEED}:${i}`).digest('hex').slice(0, 12)}`;
         if (kind === 0) {
             // Persisted window tuple [w, h] within [800..3840] x [600..2160] (no explicit screen)
@@ -883,6 +953,23 @@ test(`Chaos 1C (seed=${CHAOS_SEED}) [285cae8]: Cross-launcher parity across loca
             assert.deepEqual(cloudVp, { width: 1360, height: 900 });
             assert.deepEqual(ephemeral.profileData.window, [1360, 900]);
         } else if (kind === 2) {
+            // Migrated pre-Dec-12 adopted profile (`deviceId: "profile-<uuid>"`, `title: "acct-<12hex>"`, no window/screen) -> 1360x900 parity
+            const adoptedDeviceId = `profile-${crypto.randomUUID()}`;
+            const adoptedSpec = {
+                id: adoptedDeviceId,
+                profileId: adoptedDeviceId,
+                title: i % 2 === 0 ? deviceId : deviceId.toUpperCase(),
+                os: 'windows',
+                presetId: 'win-dell-xps16-9640-rtx4070-32g',
+                resolvedLocale: 'en-US',
+                resolvedTimezoneId: 'Asia/Ho_Chi_Minh'
+            };
+            const localWin = resolveAccountReuseWindow({ profileId: adoptedDeviceId, persistedSpec: adoptedSpec });
+            const cloudVp = resolveLockedViewportFromSpec(adoptedSpec, { deviceId: adoptedDeviceId });
+            assert.deepEqual(localWin.window, [...DEFAULT_LEGACY_ACCOUNT_WINDOW]);
+            assert.equal(localWin.source, 'legacy-account-default');
+            assert.deepEqual(cloudVp, { width: 1360, height: 900 });
+        } else if (kind === 3) {
             // Explicit persisted screen takes priority in cloud viewport; non-windowed explicit screen does not force 1360x900
             const sw = randInt(rng, 1280, 2560);
             const sh = randInt(rng, 720, 1440);
@@ -895,7 +982,7 @@ test(`Chaos 1C (seed=${CHAOS_SEED}) [285cae8]: Cross-launcher parity across loca
             const cloudVp = resolveLockedViewportFromSpec(screenSpec, { deviceId });
             assert.equal(localWin.window, null);
             assert.deepEqual(cloudVp, { width: sw, height: sh });
-        } else if (kind === 3) {
+        } else if (kind === 4) {
             // Clamping boundary check on resolveLockedViewportFromSpec ([800..3840] x [600..2160])
             const rawW = rng() < 0.5 ? randInt(rng, 200, 799) : randInt(rng, 3841, 6000);
             const rawH = rng() < 0.5 ? randInt(rng, 200, 599) : randInt(rng, 2161, 4000);
@@ -1947,6 +2034,204 @@ test(`Chaos 2B (seed=${CHAOS_SEED}) [AGENTS.md §7, §9, §10]: Rolling 7-day <=
     assert.equal(heroItem.exit.city, 'Ho Chi Minh City');
     assert.equal(heroItem.exit.tunnelLost, false);
     assert.equal(heroItem.lastEvent, 'exit-rebind');
+
+    // 3) End-to-end loopback subprocess verification of real `ops/scripts/rebind-exit.mjs`:
+    //    - Isolated CAMOUFOX_FARM_STATE_DIR via `resolveFarmStateFile(...)` (zero repo `farm/state` touches)
+    //    - Case-insensitive `trim().toLowerCase()` email matching across ledger, tokens, and tunnel-lost.json
+    //    - Same-carrier priority over different-carrier same-city candidate, rejecting dead/occupied/flapping/foreign
+    //    - Strict max-1 `exit-rebind` enforcement (2nd attempt rejected even with `--apply --force`)
+    const cliBox = makeIsolatedSubdir('p2b-rebind-cli');
+    const cliHome = path.join(cliBox, 'home');
+    const cliStateDir = path.join(cliBox, 'isolated-farm-state');
+    const cliBinDir = path.join(cliBox, 'bin');
+    for (const d of [cliHome, cliStateDir, cliBinDir]) fs.mkdirSync(d, { recursive: true, mode: 0o700 });
+
+    const cliFlapCount = new Map();
+    const rebindEdge = http.createServer((req, res) => {
+        if (req.url?.startsWith('/api/v1/frontend/tunnels')) {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({
+                items: [
+                    { sn: 'SN_CLI_DEAD', status: 'running', device_online: true, scanner_entry: 'socks5h://scanner+SN_CLI_DEAD:pw@127.0.0.1:1080' },
+                    { sn: 'SN_CLI_OCCUPIED', status: 'running', device_online: true, scanner_entry: 'socks5h://scanner+SN_CLI_OCCUPIED:pw@127.0.0.1:1080' },
+                    { sn: 'SN_CLI_FLAP', status: 'running', device_online: true, scanner_entry: 'socks5h://scanner+SN_CLI_FLAP:pw@127.0.0.1:1080' },
+                    { sn: 'SN_CLI_HANOI', status: 'running', device_online: true, scanner_entry: 'socks5h://scanner+SN_CLI_HANOI:pw@127.0.0.1:1080' },
+                    { sn: 'SN_CLI_VIETTEL', status: 'running', device_online: true, scanner_entry: 'socks5h://scanner+SN_CLI_VIETTEL:pw@127.0.0.1:1080' },
+                    { sn: 'SN_CLI_VNPT', status: 'running', device_online: true, scanner_entry: 'socks5h://scanner+SN_CLI_VNPT:pw@127.0.0.1:1080' }
+                ]
+            }));
+            return;
+        }
+        if (req.url?.startsWith('/probe-by-sn/')) {
+            const sn = decodeURIComponent(req.url.slice('/probe-by-sn/'.length));
+            res.writeHead(200, { 'Content-Type': 'text/plain' });
+            if (sn === 'SN_CLI_DEAD') {
+                res.end('');
+            } else if (sn === 'SN_CLI_OCCUPIED') {
+                res.end('203.0.113.10');
+            } else if (sn === 'SN_CLI_FLAP') {
+                const c = (cliFlapCount.get(sn) || 0) + 1;
+                cliFlapCount.set(sn, c);
+                res.end(c % 2 === 1 ? '203.0.113.40' : '203.0.113.50');
+            } else if (sn === 'SN_CLI_HANOI') {
+                res.end('203.0.113.20');
+            } else if (sn === 'SN_CLI_VIETTEL') {
+                res.end('203.0.113.40');
+            } else if (sn === 'SN_CLI_VNPT') {
+                res.end('203.0.113.50');
+            } else {
+                res.end('');
+            }
+            return;
+        }
+        res.writeHead(404);
+        res.end();
+    });
+    await new Promise((resolve) => rebindEdge.listen(0, '127.0.0.1', resolve));
+    const rebindEdgePort = rebindEdge.address().port;
+    trackCleanup(() => new Promise((resolve) => rebindEdge.close(() => resolve())));
+
+    const cliMetaPath = path.join(cliBox, 'ip-meta.json');
+    fs.writeFileSync(cliMetaPath, JSON.stringify(Object.fromEntries(ipGeo.entries())), { mode: 0o600 });
+    fs.writeFileSync(
+        path.join(cliBinDir, 'curl'),
+        `#!${process.execPath}
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+const url = args.find((a) => /^https?:\\/\\//i.test(a)) || '';
+const xIdx = args.indexOf('-x');
+const proxyArg = xIdx >= 0 ? (args[xIdx + 1] || '') : '';
+if (url.startsWith('http://127.0.0.1:${rebindEdgePort}/')) {
+    const r = await fetch(url);
+    process.stdout.write(await r.text());
+    process.exit(0);
+}
+if (url.includes('api.ipify.org')) {
+    const mSn = /scanner\\+([A-Za-z0-9._-]+)/.exec(proxyArg);
+    const sn = mSn ? mSn[1] : '';
+    const r = await fetch('http://127.0.0.1:${rebindEdgePort}/probe-by-sn/' + encodeURIComponent(sn));
+    process.stdout.write(await r.text());
+    process.exit(0);
+}
+const m = /ipinfo\\.io\\/([^/]+)\\/json/.exec(url);
+if (m) {
+    const table = JSON.parse(fs.readFileSync(${JSON.stringify(cliMetaPath)}, 'utf8'));
+    if (table[m[1]]) process.stdout.write(JSON.stringify(table[m[1]]));
+    process.exit(0);
+}
+process.exit(22);
+`,
+        { mode: 0o755 }
+    );
+
+    const cliCanonicalEmail = `rebind.cli.${CHAOS_SEED}@gmail.com`;
+    const cliLedgerPath = path.join(cliStateDir, 'accounts-qr.jsonl');
+    const cliTokensPath = path.join(cliStateDir, 'antigravity-tokens.jsonl');
+    const cliLostPath = path.join(cliStateDir, 'tunnel-lost.json');
+
+    fs.writeFileSync(
+        cliLedgerPath,
+        [
+            JSON.stringify({
+                ts: '2026-12-14T00:00:00.000Z',
+                email: 'other.occupant@gmail.com',
+                stage: 'final',
+                exit: 'SN_CLI_OCCUPIED',
+                exitIp: '203.0.113.10',
+                exitOrg: 'AS45899 VNPT Corp',
+                exitCity: 'Ho Chi Minh City',
+                exitCountry: 'VN'
+            }),
+            JSON.stringify({
+                ts: '2026-12-14T02:00:00.000Z',
+                email: `Rebind.Cli.${CHAOS_SEED}@Gmail.Com`,
+                stage: 'final',
+                exit: 'SN_CLI_DEAD',
+                exitIp: '192.0.2.99',
+                exitOrg: 'AS45899 VNPT Corp',
+                exitCity: 'Ho Chi Minh City',
+                exitCountry: 'VN'
+            })
+        ].join('\n') + '\n',
+        { mode: 0o600 }
+    );
+    fs.writeFileSync(
+        cliTokensPath,
+        JSON.stringify({
+            email: `  REBIND.CLI.${CHAOS_SEED}@GMAIL.COM `,
+            refresh_token: `1//0gCliRebindTok_${CHAOS_SEED}`,
+            eligibility: 'ready',
+            exit: 'SN_CLI_DEAD',
+            ts: '2026-12-14T02:05:00.000Z'
+        }) + '\n',
+        { mode: 0o600 }
+    );
+    fs.writeFileSync(
+        cliLostPath,
+        JSON.stringify({
+            [`REBIND.CLI.${CHAOS_SEED}@gmail.com`]: Date.now() - 28 * 3600 * 1000,
+            'untouched.lost@gmail.com': Date.now() - 30 * 3600 * 1000
+        }),
+        { mode: 0o600 }
+    );
+
+    const runRebindCli = (cliArgs, vEmail) =>
+        new Promise((resolve, reject) => {
+            const child = spawn(process.execPath, [REBIND_EXIT_REALPATH, ...cliArgs], {
+                cwd: cliBox,
+                env: {
+                    HOME: cliHome,
+                    PATH: `${cliBinDir}${path.delimiter}${path.dirname(process.execPath)}${path.delimiter}/usr/bin:/bin`,
+                    NODE_ENV: 'test',
+                    PING0_GATE: 'off',
+                    CAMOUFOX_FARM_STATE_DIR: cliStateDir,
+                    PHONE_EDGE_BASE: `http://127.0.0.1:${rebindEdgePort}`,
+                    V_EMAIL: vEmail
+                },
+                stdio: ['ignore', 'pipe', 'pipe']
+            });
+            let stdout = '';
+            let stderr = '';
+            child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
+            child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
+            child.on('error', reject);
+            child.on('exit', (code) => resolve({ code, stdout, stderr }));
+        });
+
+    const cliRun1 = await runRebindCli(['--apply'], `  Rebind.Cli.${CHAOS_SEED}@GMAIL.com  `);
+    assert.equal(cliRun1.code, 0, `rebind-exit.mjs 1st --apply failed: ${cliRun1.stdout}\n${cliRun1.stderr}`);
+    const cliLedgerAfter1 = fs.readFileSync(cliLedgerPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const cliRebindRows1 = cliLedgerAfter1.filter((r) => r.event === 'exit-rebind');
+    assert.equal(cliRebindRows1.length, 1);
+    assert.equal(cliRebindRows1[0].email, cliCanonicalEmail);
+    assert.equal(cliRebindRows1[0].exit, 'SN_CLI_VNPT', 'Same-carrier candidate SN_CLI_VNPT must win priority over Viettel');
+    assert.equal(cliRebindRows1[0].exitIp, '203.0.113.50');
+    assert.equal(cliRebindRows1[0].prevExit, 'SN_CLI_DEAD');
+    assert.equal(cliRebindRows1[0].prevIp, '192.0.2.99');
+    assert.equal(cliRebindRows1[0].prevOrg, 'AS45899 VNPT Corp');
+    assert.equal(cliRebindRows1[0].prevCity, 'Ho Chi Minh City');
+
+    const cliTokenAfter1 = JSON.parse(fs.readFileSync(cliTokensPath, 'utf8').trim());
+    assert.equal(cliTokenAfter1.exit, 'SN_CLI_VNPT', 'antigravity-tokens.jsonl exit must sync under case-insensitive email match');
+
+    const cliLostAfter1 = JSON.parse(fs.readFileSync(cliLostPath, 'utf8'));
+    assert.equal(
+        Object.keys(cliLostAfter1).some((k) => normalizeEmail(k) === cliCanonicalEmail),
+        false,
+        'tunnel-lost.json entry must be cleared case-insensitively after exit-rebind'
+    );
+    assert.ok(cliLostAfter1['untouched.lost@gmail.com']);
+
+    // Second rebind attempt MUST fail closed even with `--apply --force` and mixed-case email
+    const cliRun2 = await runRebindCli(['--apply', '--force'], cliCanonicalEmail.toUpperCase());
+    assert.notEqual(cliRun2.code, 0, '2nd exit-rebind attempt MUST be rejected with non-zero exit code');
+    assert.match(cliRun2.stdout, /exit-rebind|换绑一次/);
+    const cliLedgerAfter2 = fs.readFileSync(cliLedgerPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    assert.equal(
+        cliLedgerAfter2.filter((r) => r.event === 'exit-rebind').length,
+        1,
+        'Ledger must still contain strictly 1 exit-rebind row after rejected 2nd attempt'
+    );
 });
 
 // ===========================================================================
@@ -2020,8 +2305,34 @@ test(`Chaos 3A & 3B (seed=${CHAOS_SEED}) [3158b38]: createdAt multi-source fallb
             hasPw = true; has2fa = true; hasRt = true; validTotpCode = true;
             [pass, totpSeed, rt1, rt2, legacyTok, legacyJwt].forEach((s) => secretCanaries.add(s));
         } else if (topology === 1) {
-            // Full credentials where 2FA is stored ONLY in otpauthUri (no raw totpSecret field) and cred row uses `at` (no `createdAt`)
-            credLines.push(JSON.stringify({ email: mixedEmail, password: pass, totpSecret: '', otpauthUri: otpUri, at: tCredAt }));
+            // Multi-row credentials lacking explicit `createdAt` (including later mutation row + corrupt non-ISO `at` row):
+            // `createdAt` MUST resolve to earliest valid timestamp (`tCredAt`), while latest mutation fields (`exit`, `lastCheckedAt`) stay intact!
+            const earlyRow = JSON.stringify({
+                email: mixedEmail,
+                password: pass,
+                totpSecret: '',
+                otpauthUri: otpUri,
+                exit: 'SN_CRED_EARLY',
+                at: tCredAt
+            });
+            const corruptTsRow = JSON.stringify({
+                email,
+                password: '',
+                totpSecret: '',
+                at: 'not-a-valid-iso-timestamp'
+            });
+            const lateMutationRow = JSON.stringify({
+                email,
+                password: '',
+                totpSecret: '',
+                exit: 'SN_CRED_LATE',
+                at: tLedgerLate
+            });
+            if (i % 2 === 0) {
+                credLines.push(earlyRow, corruptTsRow, lateMutationRow);
+            } else {
+                credLines.push(lateMutationRow, corruptTsRow, earlyRow);
+            }
             tokenLines.push(JSON.stringify({ email, refresh_token: rt2, ts: tTokLate }));
             expectedCreatedAt = tCredAt;
             hasPw = true; has2fa = true; hasRt = true; validTotpCode = true;
@@ -2089,7 +2400,10 @@ test(`Chaos 3A & 3B (seed=${CHAOS_SEED}) [3158b38]: createdAt multi-source fallb
 
         expectedOracles.set(email, {
             topology,
+            index: i,
             expectedCreatedAt,
+            expectedExitSn: topology === 1 ? (i % 2 === 0 ? 'SN_CRED_LATE' : 'SN_CRED_EARLY') : null,
+            expectedLastCheckedAt: topology === 1 ? tTokLate : null,
             hasPw,
             has2fa,
             hasRt,
@@ -2173,6 +2487,12 @@ test(`Chaos 3A & 3B (seed=${CHAOS_SEED}) [3158b38]: createdAt multi-source fallb
         const oracle = expectedOracles.get(item.email);
         assert.ok(oracle, `Unexpected item ${item.email}`);
         assert.equal(item.createdAt, oracle.expectedCreatedAt, `createdAt mismatch for ${item.email} (topology=${oracle.topology})`);
+        if (oracle.expectedExitSn) {
+            assert.equal(item.exit.sn, oracle.expectedExitSn, `Latest cred exit mutation mismatch for ${item.email}`);
+        }
+        if (oracle.expectedLastCheckedAt) {
+            assert.equal(item.lastCheckedAt, oracle.expectedLastCheckedAt, `Latest lastCheckedAt mismatch for ${item.email}`);
+        }
         assert.equal(item.hasPassword, oracle.hasPw);
         assert.equal(item.has2fa, oracle.has2fa);
         assert.equal(item.hasRt, oracle.hasRt);
@@ -2397,6 +2717,18 @@ test(`Chaos 3C (seed=${CHAOS_SEED}) [3158b38 & 285cae8]: Randomized concurrent/i
             const actualRtUnused = filterViewItems(snap.items, 'has_rt_unused').map((x) => x.email).sort();
             assert.deepEqual(actualUnused, expectedUnused);
             assert.deepEqual(actualRtUnused, expectedRtUnused);
+
+            // Directly verify store.listAccounts({ filter: 'unused' | 'has_rt_unused' }) in applyQueryAndFilter
+            const storeUnused = await store.listAccounts({
+                filter: step % 2 === 0 ? 'unused' : '  UNUSED ',
+                forceRefresh: false
+            });
+            const storeRtUnused = await store.listAccounts({
+                filter: step % 2 === 0 ? 'has_rt_unused' : ' HAS_RT_UNUSED ',
+                forceRefresh: false
+            });
+            assert.deepEqual(storeUnused.items.map((x) => x.email).sort(), expectedUnused);
+            assert.deepEqual(storeRtUnused.items.map((x) => x.email).sort(), expectedRtUnused);
         }
     }
 
@@ -2440,4 +2772,14 @@ test(`Chaos 3C (seed=${CHAOS_SEED}) [3158b38 & 285cae8]: Randomized concurrent/i
         const item = mergedServerList.items.find((x) => x.email === email);
         assert.equal(item.used, Boolean(localOracle.used || idx === 0));
     }
+    const expectedSrvUnused = emails
+        .filter((email, idx) => !Boolean(oracleUsed.get(email).used || idx === 0))
+        .sort();
+    const expectedSrvRtUnused = emails
+        .filter((email, idx) => hasRtByEmail.get(email) && !Boolean(oracleUsed.get(email).used || idx === 0))
+        .sort();
+    const srvUnusedList = await restartedStore.listAccounts({ filter: 'unused' });
+    const srvRtUnusedList = await restartedStore.listAccounts({ filter: 'has_rt_unused' });
+    assert.deepEqual(srvUnusedList.items.map((x) => x.email).sort(), expectedSrvUnused);
+    assert.deepEqual(srvRtUnusedList.items.map((x) => x.email).sort(), expectedSrvRtUnused);
 });

@@ -11,7 +11,7 @@
 //   - Zero leaked sockets, timers, child processes, or unhandled rejections.
 
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1967,13 +1967,16 @@ test(`Chaos 3 (seed=${CHAOS_SEED}): ProfileSpecV2 canonical digest stability, Ma
         { canonical: 'linux', aliases: ['lin', 'ubuntu', 'Linux'] },
     ];
     const secretKeysPool = [
-        'password', 'passwd', 'totpSecret', 'totp_secret', 'otpauthUri', 'refresh_token',
-        'accessToken', 'id_token', 'cookies', 'storageState', 'apiKey', 'leaseToken',
-        'machineToken', 'knockToken', 'kek', 'dek', 'proxyPassword', 'privateKey',
+        'password', 'passwd', 'PASSWD', 'totpSecret', 'totp_secret', 'otpauthUri', 'otpauth_uri',
+        'refresh_token', 'refreshToken', 'access_token', 'accessToken', 'id_token', 'idToken',
+        'token', 'cookies', 'storageState', 'storage_state', 'secret', 'apiKey', 'API_KEY',
+        'leaseToken', 'lease_token', 'machineToken', 'knockToken', 'kek', 'dek',
+        'proxyPassword', 'proxy_password', 'wireguardConfig', 'wireguard_config', 'privateKey', 'private_key',
     ];
     const localPathKeysPool = ['profileDir', 'storageStatePath', 'userDataDir', 'nativeDir', 'trafficDir'];
 
-    // 200 seeded trials: key-order permutations, OS aliases, legacy V1 -> V2 equivalence, Mac <-> tp5 path rewriting
+    // 200 seeded trials: key-order permutations, OS aliases, nested forbidden/local-path stripping,
+    // legacy V1 -> V2 equivalence, and Mac <-> tp5 path rewriting across both contracts
     for (let trial = 0; trial < 200; trial += 1) {
         const osGroup = pick(rng, osAliasGroups);
         const aliasA = pick(rng, osGroup.aliases);
@@ -1985,19 +1988,30 @@ test(`Chaos 3 (seed=${CHAOS_SEED}): ProfileSpecV2 canonical digest stability, Ma
         const tz = pick(rng, ['America/New_York', 'Europe/London', 'Europe/Berlin', 'Asia/Tokyo']);
         const loc = pick(rng, ['en-US', 'en-GB', 'de-DE', 'ja-JP']);
 
-        // Construct legacy V1 flat representation (top-level volatile/secret keys + nested hardware/geo specs)
-        const legacyV1 = {
+        const nestedCanary = `NESTED_SECRET_CANARY_${trial}`;
+        const nestedPathCanary = `/var/tmp/nested-local-only-${trial}`;
+
+        // Clean baseline V1 spec (zero nested forbidden/local-path keys) as ground-truth digest oracle
+        const cleanLegacyV1 = {
             id: `acct-fuzz${String(trial).padStart(6, '0')}`,
             os: aliasA,
             devicePreset: `preset-${osGroup.canonical}-${trial % 7}`,
             camoufoxVersion: `${major}.0.${trial % 5}-beta.24`,
             ff_version: `${major}.0`,
             config: { 'navigator.userAgent': `Mozilla/5.0 (rv:${major}.0) Trial/${trial}` },
-            hardwareProfile: { cores: 8 + (trial % 8), ramGb: 16, model: `Model-${trial % 5}` },
+            hardwareProfile: {
+                cores: 8 + (trial % 8),
+                ramGb: 16,
+                model: `Model-${trial % 5}`,
+                gpuMeta: { renderer: `ANGLE-${trial % 3}` },
+                adapters: [{ slot: 0, vendor: '0x10de' }],
+            },
             screen: { width: 1920, height: 1080, devicePixelRatio: osGroup.canonical === 'macos' ? 2 : 1 },
             window: [winW + 0.9, winH + 0.1], // fractional floats should truncate identically
             seeds: { canvas: trial * 17 + 1, audio: trial * 31 + 2, webgl: trial * 43 + 3 },
-            canvas_noise: true,
+            ...(trial % 4 === 0
+                ? { renderingPolicy: { canvasNoise: true, blockWebgpu: true } }
+                : { canvas_noise: true }),
             firefox_user_prefs: {
                 ...REQUIRED_SESSION_KEEP_PREFS,
                 ...REQUIRED_PROXY_HARDENING_PREFS,
@@ -2007,6 +2021,55 @@ test(`Chaos 3 (seed=${CHAOS_SEED}): ProfileSpecV2 canonical digest stability, Ma
             resolvedTimezoneId: `  ${tz} `,
             resolvedGeolocation: { latitude: 35.68 + (trial % 10), longitude: 139.76 },
             country,
+        };
+        const cleanSha = computeIdentitySha256(cleanLegacyV1);
+
+        // Construct adversarial legacy V1 flat representation with top-level + multi-depth nested
+        // forbidden secret keys and local host path keys across sub-objects
+        const legacyV1 = {
+            ...cleanLegacyV1,
+            hardwareProfile: {
+                ...cleanLegacyV1.hardwareProfile,
+                [pick(rng, secretKeysPool)]: `${nestedCanary}_HW1`,
+                [pick(rng, localPathKeysPool)]: `${nestedPathCanary}/hw`,
+                gpuMeta: {
+                    ...cleanLegacyV1.hardwareProfile.gpuMeta,
+                    [pick(rng, secretKeysPool)]: `${nestedCanary}_GPU2`,
+                    [pick(rng, localPathKeysPool)]: `${nestedPathCanary}/gpu`,
+                },
+                adapters: [
+                    {
+                        ...cleanLegacyV1.hardwareProfile.adapters[0],
+                        [pick(rng, secretKeysPool)]: `${nestedCanary}_ARR3`,
+                        [pick(rng, localPathKeysPool)]: `${nestedPathCanary}/arr`,
+                    },
+                ],
+            },
+            screen: {
+                ...cleanLegacyV1.screen,
+                [pick(rng, secretKeysPool)]: `${nestedCanary}_SCR`,
+                [pick(rng, localPathKeysPool)]: `${nestedPathCanary}/screen`,
+            },
+            seeds: {
+                ...cleanLegacyV1.seeds,
+                [pick(rng, secretKeysPool)]: `${nestedCanary}_SEED`,
+                [pick(rng, localPathKeysPool)]: `${nestedPathCanary}/seeds`,
+            },
+            ...(trial % 4 === 0
+                ? {
+                    renderingPolicy: {
+                        canvasNoise: true,
+                        blockWebgpu: true,
+                        [pick(rng, secretKeysPool)]: `${nestedCanary}_RP`,
+                        [pick(rng, localPathKeysPool)]: `${nestedPathCanary}/rp`,
+                    },
+                }
+                : {}),
+            resolvedGeolocation: {
+                ...cleanLegacyV1.resolvedGeolocation,
+                [pick(rng, secretKeysPool)]: `${nestedCanary}_GEO`,
+                [pick(rng, localPathKeysPool)]: `${nestedPathCanary}/geo`,
+            },
             profileDir: `/Users/mac-host/profiles/acct-fuzz-${trial}`,
             storageStatePath: `/Users/mac-host/profiles/acct-fuzz-${trial}/storage-state.json`,
             [pick(rng, localPathKeysPool)]: '/var/tmp/local-only',
@@ -2019,22 +2082,42 @@ test(`Chaos 3 (seed=${CHAOS_SEED}): ProfileSpecV2 canonical digest stability, Ma
         permutedV1.os = aliasB;
         permutedV1.profileDir = `/root/.local/state/gmail-account-creator/profiles/acct-fuzz-${trial}`;
         permutedV1.storageStatePath = `/root/.local/state/gmail-account-creator/profiles/acct-fuzz-${trial}/storage-state.json`;
+        permutedV1.hardwareProfile = {
+            ...permutedV1.hardwareProfile,
+            [pick(rng, secretKeysPool)]: `${nestedCanary}_TP5_ALT`,
+            [pick(rng, localPathKeysPool)]: `/root/tp5-local/${trial}`,
+        };
         permutedV1.updatedAt = '2026-12-17T23:59:59.000Z';
 
         const shaA = computeIdentitySha256(legacyV1);
         const shaB = computeIdentitySha256(permutedV1);
         assert.match(shaA, /^[0-9a-f]{64}$/);
+        assert.equal(shaA, cleanSha, `Trial ${trial}: nested forbidden/local-path keys must be stripped identically to clean V1`);
         assert.equal(shaA, shaB, `Trial ${trial}: key permutation, OS alias & Mac/tp5 paths must not alter identitySha256`);
         assert.equal(shaA, cloudContract.computeProfileIdentitySha256(legacyV1));
+        assert.equal(shaA, desktopContract.computeProfileIdentitySha256(legacyV1));
+        assert.equal(shaA, cloudContract.computeProfileIdentitySha256(permutedV1));
         assert.equal(shaA, desktopContract.computeProfileIdentitySha256(permutedV1));
 
         const v2 = buildProfileSpecV2(legacyV1, { exitSn: `SN_${trial}`, apiKey: 'RUNTIME_SECRET_MUST_STRIP' });
         assert.equal(v2.schemaVersion, PROFILE_SPEC_V2_VERSION);
-        assert.equal(v2.hashes.identitySha256, shaA);
+        assert.equal(v2.hashes.identitySha256, shaA, `Trial ${trial}: computeIdentitySha256(rawV1) must equal buildProfileSpecV2(rawV1).hashes.identitySha256`);
         assert.equal(computeIdentitySha256(v2), shaA);
+        assert.equal(cloudContract.computeProfileIdentitySha256(v2), shaA);
+        assert.equal(desktopContract.computeProfileIdentitySha256(v2), shaA);
+        assert.deepEqual(
+            cloudContract.extractImmutableProfileIdentity(legacyV1),
+            desktopContract.extractImmutableProfileIdentity(v2)
+        );
         assert.equal(v2.hashes.specSha256, computeSpecSha256(v2));
 
         const serializedV2 = JSON.stringify(v2);
+        const serializedCloudId = JSON.stringify(cloudContract.extractImmutableProfileIdentity(legacyV1));
+        const serializedDesktopId = JSON.stringify(desktopContract.extractImmutableProfileIdentity(legacyV1));
+        for (const blob of [serializedV2, serializedCloudId, serializedDesktopId]) {
+            assert.equal(blob.includes(nestedCanary), false, `Trial ${trial}: nested secret canary leaked`);
+            assert.equal(blob.includes(nestedPathCanary), false, `Trial ${trial}: nested local path canary leaked`);
+        }
         assert.equal(serializedV2.includes(`TOP_SECRET_CANARY_${trial}`), false);
         assert.equal(serializedV2.includes('PROXY_SECRET_MUST_STRIP'), false);
         assert.equal(serializedV2.includes('RUNTIME_SECRET_MUST_STRIP'), false);
@@ -2084,19 +2167,41 @@ test(`Chaos 3 (seed=${CHAOS_SEED}): ProfileSpecV2 canonical digest stability, Ma
         assert.equal(check.errors[0].code, SPEC_ERROR_CODES.INVALID_INPUT);
     }
 
-    // Circular object & deep nested secret stripping safety in buildProfileSpecV2
+    // Circular object & deep nested secret/local-path stripping parity across raw V1 and built V2
+    const circularHw = {
+        model: 'Dell XPS',
+        apiKey: 'DEEP_NESTED_SECRET_CANARY',
+        userDataDir: '/Users/synth/nested-user-data',
+        nativeDir: '/Users/synth/nested-native',
+        trafficDir: '/Users/synth/nested-traffic',
+    };
+    circularHw.selfHw = circularHw;
     const circularSpec = makeBaseProfileSpec({
-        hardwareProfile: { model: 'Dell XPS', apiKey: 'DEEP_NESTED_SECRET_CANARY' },
+        hardwareProfile: circularHw,
+        seeds: {
+            canvas: 202612,
+            audio: 170001,
+            webgl: 998877,
+            totpSecret: 'SEED_NESTED_TOTP_CANARY',
+            trafficDir: '/Users/synth/seed-traffic',
+        },
     });
     circularSpec.selfRef = circularSpec;
+    const rawCircularSha = computeIdentitySha256(circularSpec);
+    assert.equal(rawCircularSha, cloudContract.computeProfileIdentitySha256(circularSpec));
+    assert.equal(rawCircularSha, desktopContract.computeProfileIdentitySha256(circularSpec));
+
     const builtFromCircular = buildProfileSpecV2(circularSpec);
     assert.equal(builtFromCircular.schemaVersion, 2);
     assert.equal(builtFromCircular.selfRef, null);
+    assert.equal(builtFromCircular.immutable.hardwareProfile.selfHw, null);
+    assert.equal(builtFromCircular.hashes.identitySha256, rawCircularSha);
+    assert.equal(computeIdentitySha256(builtFromCircular), rawCircularSha);
+    assert.equal(cloudContract.computeProfileIdentitySha256(builtFromCircular), rawCircularSha);
+    assert.equal(desktopContract.computeProfileIdentitySha256(builtFromCircular), rawCircularSha);
     assert.equal(JSON.stringify(builtFromCircular).includes('DEEP_NESTED_SECRET_CANARY'), false);
-    assert.equal(
-        computeIdentitySha256(builtFromCircular),
-        cloudContract.computeProfileIdentitySha256(builtFromCircular)
-    );
+    assert.equal(JSON.stringify(builtFromCircular).includes('SEED_NESTED_TOTP_CANARY'), false);
+    assert.equal(JSON.stringify(builtFromCircular).includes('/Users/synth/nested-'), false);
 
     // Embedded hashes.identitySha256 tampering detection
     const cleanV2 = buildProfileSpecV2(makeBaseProfileSpec());
@@ -2995,7 +3100,8 @@ test(`Chaos 5 (seed=${CHAOS_SEED}): account-vault-store runMigrations fail-close
         const alg = pick(rng, ['SHA1', 'SHA256', 'SHA512']);
         const digits = pick(rng, [6, 8]);
         const period = pick(rng, [30, 60]);
-        const uri = `otpauth://totp/Google:chaos${i}%40example.test?secret=${rawSecret.toLowerCase()}&issuer=Google&algorithm=${alg.toLowerCase()}&digits=${digits}&period=${period}`;
+        const padSuffix = rng() < 0.5 ? pick(rng, ['=', '==', '===', '====', '%3D%3D%3D', '%20===']) : '';
+        const uri = `otpauth://totp/Google:chaos${i}%40example.test?secret=${rawSecret.toLowerCase()}${padSuffix}&issuer=Google&algorithm=${alg.toLowerCase()}&digits=${digits}&period=${period}`;
         const parsedUri = parseSeed(uri);
         assert.ok(parsedUri);
         assert.equal(parsedUri.kind, 'otpauth');
@@ -3023,29 +3129,112 @@ test(`Chaos 5 (seed=${CHAOS_SEED}): account-vault-store runMigrations fail-close
         'javascript:alert(1)',
         'otpauth://totp/Google?issuer=Google', // missing secret
         'otpauth://totp/Google?secret=SHORT', // < 10 chars
+        'otpauth://totp/Google?secret=JBSWY3DP====', // < 10 chars after stripping '=' padding
+        'otpauth://totp/Google?secret=JBSWY===3DPEHPK3PXP', // interior '=' forbidden
         'otpauth://totp/Google?secret=001188990011', // non-base32 digits 0/1/8/9
     ]) {
         assert.equal(parseSeed(rejectedSeed), null, `Adversarial seed must be rejected: ${rejectedSeed}`);
     }
 
-    // Adversarial malformed otpauth:// edge cases (flagged as [BUG-FOUND] in scripts/totp-from-qr.mjs:
-    // parseSeed currently throws ERR_INVALID_URL / URIError on malformed URL/percent-encoding and returns
-    // null on RFC 4648 '=' padded otpauth secret query params — verify deterministic behavior either way
-    // without crashing the process)
-    for (const edgeUri of [
+    // RFC 4648 '='-padded otpauth:// URIs succeed in both parseSeed() and CLI (--secret -)
+    const totpCliPath = path.join(REPO_ROOT, 'scripts', 'totp-from-qr.mjs');
+    for (const paddedUri of [
+        'otpauth://totp/Google:pad@example.test?secret=JBSWY3DPEHPK3PXP===&issuer=Google',
+        'otpauth://totp/Google?secret=JBSWY3DPEHPK3PXP====',
+        'otpauth://totp/Google:enc@example.test?secret=jbswy3dpehpk3pxp%3D%3D%3D&issuer=Google',
+    ]) {
+        const parsedPadded = parseSeed(paddedUri);
+        assert.ok(parsedPadded, `RFC 4648 '='-padded otpauth URI must parse: ${paddedUri}`);
+        assert.equal(parsedPadded.kind, 'otpauth');
+        assert.equal(parsedPadded.secret, 'JBSWY3DPEHPK3PXP');
+        assert.equal(
+            totp(parsedPadded.secret, { at: 1_700_000_000_000 }),
+            generateTotpCode('JBSWY3DPEHPK3PXP', { nowMs: 1_700_000_000_000 }).code
+        );
+    }
+
+    const paddedCliJson = spawnSync(
+        process.execPath,
+        [totpCliPath, '--json', '--email', 'PadUser@Example.Test', '--secret', '-'],
+        {
+            input: 'otpauth://totp/Google:pad@example.test?secret=JBSWY3DPEHPK3PXP===&issuer=Google\n',
+            encoding: 'utf8',
+            timeout: 10_000,
+        }
+    );
+    assert.equal(paddedCliJson.status, 0, `CLI must succeed on '='-padded otpauth URI: ${paddedCliJson.stderr}`);
+    assert.equal(paddedCliJson.signal, null);
+    assert.equal(paddedCliJson.stderr, '');
+    const paddedPayload = JSON.parse(paddedCliJson.stdout.trim());
+    assert.equal(paddedPayload.totpSecret, 'JBSWY3DPEHPK3PXP');
+    assert.equal(paddedPayload.email, 'paduser@example.test');
+    assert.equal(paddedPayload.issuer, 'Google');
+    assert.equal(paddedPayload.label, 'Google:pad@example.test');
+    assert.match(paddedPayload.code, /^\d{6}$/);
+
+    const paddedCliQuiet = spawnSync(
+        process.execPath,
+        [totpCliPath, '--quiet', '--secret', '-'],
+        {
+            input: 'otpauth://totp/Google?secret=jbswy3dpehpk3pxp====',
+            encoding: 'utf8',
+            timeout: 10_000,
+        }
+    );
+    assert.equal(paddedCliQuiet.status, 0);
+    assert.equal(paddedCliQuiet.stderr, '');
+    assert.equal(paddedCliQuiet.stdout.trim(), 'JBSWY3DPEHPK3PXP');
+
+    // Malformed otpauth:// URLs & invalid percent-encoded label paths fail cleanly with controlled
+    // validation errors (zero uncaught ERR_INVALID_URL / TypeError / URIError, zero secret echo)
+    const malformedOtpauthCanary = 'JBSWY3DPEHPK3PXP777777';
+    for (const malformedUri of [
         'otpauth://[::1',
         'otpauth://',
-        'otpauth://totp/Google%ZZbad?secret=JBSWY3DPEHPK3PXP',
-        'otpauth://totp/Google?secret=JBSWY3DPEHPK3PXP====',
+        'otpauth://[unclosed-v6/Google?secret=JBSWY3DPEHPK3PXP',
+        'otpauth://totp:badport/Google?secret=JBSWY3DPEHPK3PXP',
+        `otpauth://totp/bad%ZZ?secret=${malformedOtpauthCanary}`,
+        `otpauth://totp/Google%ZZbad?secret=${malformedOtpauthCanary}`,
+        'otpauth://totp/trailing%?secret=JBSWY3DPEHPK3PXP',
     ]) {
-        let outcome = null;
-        try {
-            outcome = parseSeed(edgeUri);
-        } catch (err) {
-            assert.ok(err instanceof TypeError || err instanceof URIError, `Unexpected error type for ${edgeUri}: ${err}`);
-        }
-        if (outcome !== null) {
-            assert.equal(outcome.secret, 'JBSWY3DPEHPK3PXP');
-        }
+        assert.throws(
+            () => parseSeed(malformedUri),
+            (err) => {
+                assert.ok(err instanceof Error);
+                assert.equal(err instanceof TypeError, false, `Must not throw raw TypeError on ${malformedUri}`);
+                assert.equal(err instanceof URIError, false, `Must not throw raw URIError on ${malformedUri}`);
+                assert.notEqual(err.code, 'ERR_INVALID_URL');
+                assert.equal(err.code, 'ERR_INVALID_OTPAUTH_URI');
+                assert.match(err.message, /otpauth/i);
+                assert.equal(err.message.includes(malformedOtpauthCanary), false, 'Validation error must not echo secret');
+                return true;
+            },
+            `Expected controlled validation Error for ${malformedUri}`
+        );
+    }
+
+    for (const cliBadUri of [
+        'otpauth://[::1',
+        'otpauth://',
+        `otpauth://totp/bad%ZZ?secret=${malformedOtpauthCanary}`,
+    ]) {
+        const badCli = spawnSync(
+            process.execPath,
+            [totpCliPath, '--secret', '-'],
+            {
+                input: `${cliBadUri}\n`,
+                encoding: 'utf8',
+                timeout: 10_000,
+            }
+        );
+        assert.notEqual(badCli.status, 0, `CLI must exit non-zero on malformed URI ${cliBadUri}`);
+        assert.equal(badCli.status, 1);
+        assert.equal(badCli.signal, null);
+        assert.equal(badCli.stdout, '');
+        assert.match(badCli.stderr, /otpauth/i);
+        assert.equal(badCli.stderr.includes('ERR_INVALID_URL'), false);
+        assert.equal(badCli.stderr.includes('TypeError'), false);
+        assert.equal(badCli.stderr.includes('URIError'), false);
+        assert.equal(badCli.stderr.includes(malformedOtpauthCanary), false);
     }
 });

@@ -86,17 +86,36 @@ export function totp(secret, { algorithm = 'SHA1', digits = 6, period = 30, at =
     return String(bin % 10 ** digits).padStart(digits, '0');
 }
 
+function makeInvalidOtpauthError(detail) {
+    const err = new Error('无效的 otpauth URI (' + detail + ')');
+    err.code = 'ERR_INVALID_OTPAUTH_URI';
+    return err;
+}
+
 /**
  * 解析二维码文本或手抄密钥 → { secret, otpauthUri, issuer, label, algorithm, digits, period, kind }
- * 识别两类：otpauth:// URI；裸 base32 密钥（允许空格/换行/小写）。
+ * 识别两类：otpauth:// URI；裸 base32 密钥（允许空格/换行/小写/RFC 4648 '=' 填充）。
  */
 export function parseSeed(text) {
     const t = String(text || '').trim();
     if (/^otpauth:\/\//i.test(t)) {
-        const u = new URL(t);
-        const secret = (u.searchParams.get('secret') || '').replace(/\s+/g, '').toUpperCase();
+        let u;
+        try {
+            u = new URL(t);
+        } catch {
+            throw makeInvalidOtpauthError('malformed otpauth URL');
+        }
+        if (!u.hostname) {
+            throw makeInvalidOtpauthError('missing otpauth type');
+        }
+        let label;
+        try {
+            label = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
+        } catch {
+            throw makeInvalidOtpauthError('invalid percent-encoding in label');
+        }
+        const secret = (u.searchParams.get('secret') || '').replace(/\s+/g, '').toUpperCase().replace(/=+$/, '');
         if (!/^[A-Z2-7]{10,}$/.test(secret)) return null;
-        const label = decodeURIComponent(u.pathname.replace(/^\/+/, ''));
         const issuer = u.searchParams.get('issuer') || (label.includes(':') ? label.split(':')[0] : '');
         return {
             kind: 'otpauth', secret, otpauthUri: t, issuer, label,
@@ -168,12 +187,25 @@ function selfTest() {
     check('parse otpauth label', p1 && p1.label, 'Google:test@example.com');
     const p2 = parseSeed('  jbsw y3dp ehpk 3pxp\n');
     check('parse bare key', p2 && p2.secret, 'JBSWY3DPEHPK3PXP');
+    const p3 = parseSeed('otpauth://totp/Google:pad@example.com?secret=jbswy3dpehpk3pxp====&issuer=Google');
+    check('parse padded otpauth secret', p3 && p3.secret, 'JBSWY3DPEHPK3PXP');
     check('parse junk rejected', parseSeed('https://example.com/x?y=1'), null);
+    for (const badUri of ['otpauth://[::1', 'otpauth://totp/bad%ZZ?secret=JBSWY3DPEHPK3PXP']) {
+        let caught = null;
+        try { parseSeed(badUri); } catch (e) { caught = e; }
+        const cleanErr = Boolean(
+            caught instanceof Error
+            && !(caught instanceof TypeError)
+            && !(caught instanceof URIError)
+            && caught.code === 'ERR_INVALID_OTPAUTH_URI'
+        );
+        check('parse malformed ' + badUri, cleanErr, true);
+    }
     if (fails.length) {
         console.error('self-test FAILED (' + fails.length + '/' + checks + '):\n  ' + fails.join('\n  '));
         return 1;
     }
-    console.log('self-test OK (' + checks + ' checks: base32 x3, RFC 6238 x6, parseSeed x5)');
+    console.log('self-test OK (' + checks + ' checks: base32 x3, RFC 6238 x6, parseSeed x8)');
     return 0;
 }
 
@@ -210,7 +242,13 @@ export function main(argv) {
     };
 
     if (opts.secretStdin) {
-        const seed = parseSeed(fs.readFileSync(0, 'utf8'));
+        let seed;
+        try {
+            seed = parseSeed(fs.readFileSync(0, 'utf8'));
+        } catch (e) {
+            console.error(e.message);
+            return 1;
+        }
         if (!seed) {
             console.error('stdin 内容不是 base32 密钥或 otpauth URI');
             return 1;

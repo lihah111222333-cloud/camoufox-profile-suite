@@ -27,6 +27,7 @@ const V = await import(ROOT + '/farm/core/gmail-phone-verify.mjs');
 const F = await import(ROOT + '/farm/core/gmail-2fa.mjs');
 const CRED = await import(ROOT + '/farm/core/credentials.mjs');
 const UP = await import(ROOT + '/farm/core/gmail-upleveling.mjs');
+const { resolveFarmStateFile } = await import(ROOT + '/farm/core/state-dir.mjs');
 
 const OUT = process.env.QR_OUT || '/tmp/qr-out';
 const HOLD_MIN = Number(process.env.HOLD_MIN || 12);
@@ -36,6 +37,9 @@ const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 let tracker = null; // 可选建号追踪；SIGNUP_TRACKING=1 才初始化
 let lastSms = null;
 let currentFlow = 'qr_outbound_sms';
+let trackingExitSn = '';
+let trackingExitIp = '';
+let trackingScanSn = String(process.env.YTV_SCAN_SN || '').trim();
 
 if (!ENTRY) { console.error('缺 EXIT_ENTRY'); process.exit(2); }
 fs.mkdirSync(OUT, { recursive: true });
@@ -82,6 +86,67 @@ function cropQr(shotBuf, outPath, scale = 6) {
   return { width: dst.width, height: dst.height };
 }
 
+function resolveQrSpoolFile(env = process.env) {
+  const explicit = String(env?.SIGNUP_EVENT_SPOOL || '').trim();
+  return explicit ? path.resolve(explicit) : resolveFarmStateFile('verification-events.jsonl', env);
+}
+
+/** 验证通过必须写入 page_advanced (reason=verified) 事件（AGENTS.md §8） */
+function emitQrPageAdvanced({
+  tracker: tr = tracker,
+  spoolFile = resolveQrSpoolFile(),
+  lastSms: sms = lastSms,
+  scanSn = trackingScanSn,
+  exitIp = trackingExitIp,
+  flowType = currentFlow,
+  advancedPath = '',
+  occurredAt = new Date().toISOString(),
+  env = process.env,
+} = {}) {
+  const senderId = (sms && (sms.deviceId || sms.deviceNumber || sms.deviceUid)) || undefined;
+  const fallbackSn = String(scanSn || env?.YTV_SCAN_SN || '').trim();
+  const deviceId = senderId || fallbackSn || undefined;
+  const resolvedFlow = String(flowType || 'qr_outbound_sms').slice(0, 32);
+  const excerpt = advancedPath ? ('page advanced: ' + advancedPath).slice(0, 500) : undefined;
+  if (tr && tr.enabled) {
+    return tr.event({
+      eventType: 'page_advanced',
+      deviceId,
+      senderDeviceId: senderId,
+      targetNumber: (sms && sms.phoneNumber) || undefined,
+      taskId: (sms && sms.taskId) ? String(sms.taskId) : undefined,
+      scanSn: fallbackSn || undefined,
+      exitIp: exitIp || undefined,
+      scope: 'target',
+      reason: 'verified',
+      flowType: resolvedFlow,
+      evidenceExcerpt: excerpt,
+      occurredAt,
+    });
+  }
+  try {
+    fs.mkdirSync(path.dirname(spoolFile), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(spoolFile, JSON.stringify({
+      ts: occurredAt,
+      kind: 'event',
+      run_id: '',
+      event_type: 'page_advanced',
+      flow_type: resolvedFlow,
+      device_id: deviceId,
+      sender_device_id: senderId,
+      sms_task_id: (sms && sms.taskId) ? String(sms.taskId) : undefined,
+      target_number: (sms && sms.phoneNumber) || undefined,
+      scope: 'target',
+      reason: 'verified',
+      exit_ip: exitIp || undefined,
+      scan_device_sn: fallbackSn || undefined,
+      evidence_excerpt: excerpt,
+      occurred_at: occurredAt,
+    }) + '\n', { mode: 0o600 });
+  } catch { /* 本地审计写失败不改变主流程 */ }
+  return '';
+}
+
 const stamp = Date.now();
 const presetUser = S.randomUsername();
 const presetPass = S.randomPassword();
@@ -93,16 +158,16 @@ if (process.env.SIGNUP_TRACKING === '1') {
   try {
     const ST = await import(ROOT + '/farm/core/signup-tracker.mjs');
     const msn = /scanner\+([A-Z0-9]+):/.exec(ENTRY);
-    const trackingExitSn = msn ? msn[1] : '';
-    let trackingExitIp = '';
+    trackingExitSn = msn ? msn[1] : '';
+    trackingExitIp = '';
     try { trackingExitIp = await ST.probeSocksExitIp(ENTRY); } catch { /* best effort */ }
-    let scanSn = String(process.env.YTV_SCAN_SN || '').trim();
-    if (!scanSn) {
+    trackingScanSn = String(process.env.YTV_SCAN_SN || '').trim();
+    if (!trackingScanSn) {
       try {
         const ctrl = process.env.YTV_CTRL || 'http://127.0.0.1:19081';
         const pr = await fetch(ctrl + '/ping', { signal: AbortSignal.timeout(5000) });
         const pj = await pr.json();
-        scanSn = String((pj && pj.sn) || '').trim();
+        trackingScanSn = String((pj && pj.sn) || '').trim();
       } catch { /* ignore */ }
     }
     tracker = ST.createSignupTracker({
@@ -115,7 +180,7 @@ if (process.env.SIGNUP_TRACKING === '1') {
         profileId: AP.profileIdForAccount(email),
         exitSn: trackingExitSn,
         exitIp: trackingExitIp,
-        scanSn,
+        scanSn: trackingScanSn,
         batchId: process.env.SIGNUP_BATCH_ID || '',
       });
     }
@@ -190,7 +255,7 @@ if (filled.email !== email) {
 }
 // 建号落账：填表成功即把凭据写进账本。
 // 2026-12-13 上一单的教训：只记了邮箱、丢了 password/identity，号即使建成也拿不回来。
-const LEDGER = ROOT + '/farm/state/accounts-qr.jsonl';
+const LEDGER = resolveFarmStateFile('accounts-qr.jsonl');
 try {
   fs.appendFileSync(LEDGER, JSON.stringify({
     ts: new Date().toISOString(),
@@ -289,6 +354,7 @@ if (!advanced) {
   await graceful('scan-timeout', 0);
 }
 log('页面已推进 → ' + advanced + '，开始走完注册');
+emitQrPageAdvanced({ advancedPath: advanced, flowType: currentFlow, occurredAt: new Date().toISOString() });
 
 // 1) 完成注册（这一步才真正创建账号）
 let totpSecret = '';
@@ -308,6 +374,7 @@ try {
 
 // 3) 确认 Gmail 可用（含 upleveling 静默扫码）
 let gmailMeta = null;
+lastSms = null;
 currentFlow = 'gmail_upleveling';
 try {
   gmailMeta = await UP.verifyGmailUpleveling({
@@ -328,6 +395,9 @@ gmailOk = Boolean(gmailMeta && gmailMeta.ok);
 if (gmailMeta) {
   log('Gmail 静默验证: ' + JSON.stringify(gmailMeta));
   if (gmailMeta.reason === 'device-quota' && tracker) tracker.quota({ deviceId: lastSms && lastSms.deviceId, targetNumber: lastSms && lastSms.phoneNumber, reason: 'device_quota', flowType: 'gmail_upleveling', evidenceExcerpt: 'Gmail upleveling device quota', occurredAt: new Date().toISOString() });
+  if (gmailMeta.ok && gmailMeta.qrVerified) {
+    emitQrPageAdvanced({ advancedPath: gmailMeta.path || '/mail/u/0/', flowType: 'gmail_upleveling', occurredAt: new Date().toISOString() });
+  }
 }
 if (!gmailOk) {
   const p2 = String(await pa.evaluate(() => location.pathname).catch(() => ''));

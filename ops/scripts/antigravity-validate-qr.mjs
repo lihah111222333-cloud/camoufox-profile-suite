@@ -41,9 +41,223 @@ const { withVaultAccountSession, isVaultServerMode } = await import(ROOT + '/far
 const { pushOrEnqueueIngest } = await import(ROOT + '/farm/core/vault-outbox.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 
-const PHONE_USAGE_FILE = resolveFarmStateFile('phone-usage.jsonl');
+const PHONE_USAGE_FILE = String(process.env.PHONE_USAGE_FILE || '').trim()
+    ? path.resolve(String(process.env.PHONE_USAGE_FILE).trim())
+    : resolveFarmStateFile('phone-usage.jsonl');
+const VERIFY_EVENTS_FILE = String(process.env.SIGNUP_EVENT_SPOOL || '').trim()
+    ? path.resolve(String(process.env.SIGNUP_EVENT_SPOOL).trim())
+    : resolveFarmStateFile('verification-events.jsonl');
 const TOKEN_FILE = resolveFarmStateFile('antigravity-tokens.jsonl');
 const ACCT_PROFILE_ID = AP.profileIdForAccount(EMAIL);
+
+function appendLocalVerificationEvent(spoolFile, body) {
+    try {
+        const occurredAt = body?.occurred_at || new Date().toISOString();
+        fs.mkdirSync(path.dirname(spoolFile), { recursive: true, mode: 0o700 });
+        fs.appendFileSync(spoolFile, JSON.stringify({ ts: occurredAt, kind: 'event', run_id: '', ...body, occurred_at: occurredAt }) + '\n', { mode: 0o600 });
+    } catch { /* 本地审计写失败不改变主流程 */ }
+}
+
+function selectAntigravitySmsDevices({
+    devs = [],
+    duItems = [],
+    recentItems = [],
+    env = process.env,
+    phoneUsageFile = String(env?.PHONE_USAGE_FILE || '').trim()
+        ? path.resolve(String(env.PHONE_USAGE_FILE).trim())
+        : resolveFarmStateFile('phone-usage.jsonl', env),
+    verifyEventsFile = String(env?.SIGNUP_EVENT_SPOOL || '').trim()
+        ? path.resolve(String(env.SIGNUP_EVENT_SPOOL).trim())
+        : resolveFarmStateFile('verification-events.jsonl', env),
+    nowMs = Date.now(),
+} = {}) {
+    const devWindowHours = Math.max(1, Math.min(24 * 365, Number(env.SMS_DEVICE_WINDOW_HOURS || env.SIGNUP_USAGE_HOURS || 168) || 168));
+    const devVerifyLimit = Math.max(1, Number(env.SMS_DEVICE_VERIFY_LIMIT || 2) || 2);
+    const devCutoff = nowMs - devWindowHours * 3600 * 1000;
+
+    const serverUsage = new Map();
+    if (Array.isArray(duItems)) {
+        const add = (key, rec) => {
+            if (key !== undefined && key !== null && String(key).trim()) {
+                serverUsage.set(String(key).trim(), rec);
+            }
+        };
+        for (const item of duItems) {
+            if (!item || typeof item !== 'object') continue;
+            const byFlow = Array.isArray(item.by_flow) ? item.by_flow : [];
+            const flowVerified = byFlow.reduce((sum, z) => sum + Number(z?.verified ?? z?.page_advanced ?? z?.verified_count ?? 0), 0);
+            const flowQuota = byFlow.reduce((sum, z) => sum + Number(z?.quota || 0), 0);
+            const topVerified = Number(item.verified ?? item.page_advanced ?? item.verified_count ?? 0);
+            const rec = {
+                sent: Number(item.sent || 0),
+                received: Number(item.received || 0),
+                quota: Math.max(Number(item.quota || 0), flowQuota),
+                verified: Math.max(topVerified, flowVerified),
+                by_flow: byFlow,
+            };
+            add(item.device_number, rec);
+            add(item.sys_device_uid, rec);
+            add(item.device_id, rec);
+            add(item.sn, rec);
+        }
+    }
+
+    const localUsage = new Map();
+    const badDevs = new Set();
+    for (const x of (Array.isArray(recentItems) ? recentItems : [])) {
+        if (!x || typeof x !== 'object') continue;
+        const key = String(x.device_number || x.sys_device_uid || '');
+        if (!key) continue;
+        localUsage.set(key, (localUsage.get(key) || 0) + 1);
+        if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
+    }
+
+    const quota7d = new Set();
+    const spoolEventsByKey = new Map();
+    const usageEventsByKey = new Map();
+    const seenEventIds = new Set();
+
+    try {
+        for (const line of fs.readFileSync(verifyEventsFile, 'utf8').split('\n')) {
+            if (!line.trim()) continue;
+            try {
+                const j = JSON.parse(line);
+                if (!j || typeof j !== 'object' || Array.isArray(j)) continue;
+                const evId = String(j.event_id || j.eventId || '').trim();
+                if (evId) {
+                    if (seenEventIds.has(evId)) continue;
+                    seenEventIds.add(evId);
+                }
+                const ts = Date.parse(String(j.occurred_at || j.occurredAt || j.ts || ''));
+                if (!Number.isFinite(ts) || ts < devCutoff || ts > nowMs + 60_000) continue;
+                const keys = [...new Set(
+                    [j.device_id, j.deviceId, j.sender_device_id, j.senderDeviceId, j.scan_device_sn, j.scanDeviceSn, j.device]
+                        .map((v) => String(v || '').trim())
+                        .filter(Boolean)
+                )];
+                if (!keys.length) continue;
+                const evType = String(j.event_type || j.eventType || '').trim();
+                const reason = String(j.reason || '').trim();
+                if (evType === 'quota') {
+                    for (const k of keys) quota7d.add(k);
+                } else if (evType === 'page_advanced' && reason === 'verified') {
+                    const evObj = {
+                        tsMs: ts,
+                        taskId: String(j.sms_task_id || j.taskId || '').trim(),
+                        target: String(j.target_number || j.targetNumber || '').trim(),
+                    };
+                    for (const k of keys) {
+                        if (!spoolEventsByKey.has(k)) spoolEventsByKey.set(k, []);
+                        spoolEventsByKey.get(k).push(evObj);
+                    }
+                }
+            } catch { /* ignore */ }
+        }
+    } catch { /* ignore */ }
+
+    try {
+        for (const line of fs.readFileSync(phoneUsageFile, 'utf8').split('\n')) {
+            if (!line.trim()) continue;
+            try {
+                const j = JSON.parse(line);
+                if (!j || typeof j !== 'object' || Array.isArray(j)) continue;
+                if (j.kind === 'send' && j.device) {
+                    localUsage.set(String(j.device), (localUsage.get(String(j.device)) || 0) + 1);
+                }
+                const keys = [...new Set(
+                    [j.device_id, j.deviceId, j.device]
+                        .map((v) => String(v || '').trim())
+                        .filter(Boolean)
+                )];
+                if (!keys.length) continue;
+                const ts = Date.parse(String(j.occurred_at || j.occurredAt || j.ts || ''));
+                if (Number.isFinite(ts) && (ts < devCutoff || ts > nowMs + 60_000)) continue;
+                const kind = String(j.kind || '').trim();
+                const resStr = String(j.result || '').trim();
+                if (kind === 'quota' || resStr === 'device-quota') {
+                    for (const k of keys) quota7d.add(k);
+                } else if (
+                    (kind === 'page_advanced' && (!j.reason || String(j.reason) === 'verified'))
+                    || resStr === 'page-advanced'
+                    || resStr === 'delivered'
+                ) {
+                    const taskId = String(j.task_id || j.taskId || '').trim();
+                    const target = String(j.target || j.phone || j.phoneE164 || '').trim();
+                    const isDup = keys.some((k) => (spoolEventsByKey.get(k) || []).some((sp) => {
+                        if (taskId && sp.taskId && taskId === sp.taskId) return true;
+                        if (Number.isFinite(ts) && Math.abs(ts - sp.tsMs) <= 5000) {
+                            if (!target || !sp.target || target === sp.target) return true;
+                        }
+                        return false;
+                    }));
+                    if (!isDup) {
+                        const evObj = { tsMs: ts, taskId, target };
+                        for (const k of keys) {
+                            if (!usageEventsByKey.has(k)) usageEventsByKey.set(k, []);
+                            usageEventsByKey.get(k).push(evObj);
+                        }
+                    }
+                }
+            } catch { /* ignore */ }
+        }
+    } catch { /* ignore */ }
+
+    const keyOf = (x) => String(x.device_number || x.sys_device_uid || x.sn || x.device_id || '');
+    const devKeysOf = (x) => [...new Set([x.device_id, x.device_number, x.sys_device_uid, x.sn].map((v) => String(v || '').trim()).filter(Boolean))];
+    const verifiedCountOf = (x) => {
+        const distinctLocal = new Set();
+        let maxSrv = 0;
+        for (const k of devKeysOf(x)) {
+            for (const ev of (spoolEventsByKey.get(k) || [])) distinctLocal.add(ev);
+            for (const ev of (usageEventsByKey.get(k) || [])) distinctLocal.add(ev);
+            const s = serverUsage.get(k);
+            if (s && Number(s.verified || 0) > maxSrv) maxSrv = Number(s.verified || 0);
+        }
+        return Math.max(distinctLocal.size, maxSrv);
+    };
+
+    const preferred = String(env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
+    const excluded = new Set(String(env.AG_EXCLUDE_SIM || '').split(',').map((x) => x.trim()).filter(Boolean));
+    const country = String(env.AG_SIM_COUNTRY || 'VN').toUpperCase();
+    const maxUses = Number(env.SMS_MAX_USES || 5);
+
+    const usable = (Array.isArray(devs) ? devs : []).filter((x) => {
+        if (!x || typeof x !== 'object') return false;
+        const k = keyOf(x);
+        const keys = devKeysOf(x);
+        if (!k || keys.some((dk) => excluded.has(dk)) || x.online === false || x.frozen === true) return false;
+        if (!String(x.sim_phone_number || '').trim()) return false;
+        if (country && String(x.country_code || '').toUpperCase() !== country) return false;
+        if (keys.some((dk) => badDevs.has(dk) || quota7d.has(dk))) return false;
+        if (keys.some((dk) => Number(serverUsage.get(dk)?.quota || 0) > 0)) return false;
+        if (verifiedCountOf(x) >= devVerifyLimit) return false;
+        const localCnt = Math.max(0, ...keys.map((dk) => localUsage.get(dk) || 0));
+        if (localCnt >= maxUses) return false;
+        return true;
+    });
+
+    const useScore = (x) => {
+        const keys = devKeysOf(x);
+        const s = keys.map((dk) => serverUsage.get(dk)).find(Boolean) || null;
+        const f = (s && s.by_flow ? s.by_flow.find((z) => z.flow_type === 'antigravity_validation') : null) || {};
+        const localCnt = Math.max(0, ...keys.map((dk) => localUsage.get(dk) || 0));
+        return [
+            Number(f.quota || 0) + Number((s && s.quota) || 0),
+            verifiedCountOf(x),
+            Number(f.sent || 0) + Number(f.received || 0),
+            Number((s && s.sent) || 0) + Number((s && s.received) || 0),
+            localCnt,
+        ];
+    };
+    usable.sort((a, b) => {
+        const aa = useScore(a), bb = useScore(b);
+        for (let i = 0; i < aa.length; i += 1) { if (aa[i] !== bb[i]) return aa[i] - bb[i]; }
+        return Math.random() - 0.5;
+    });
+    const pref = preferred.map((sn) => usable.find((x) => devKeysOf(x).includes(sn))).filter(Boolean);
+    const ordered = [...pref, ...usable.filter((x) => !pref.includes(x))];
+    return { ordered, serverUsage, verifiedCountOf, keyOf, country, preferred, devWindowHours, devVerifyLimit };
+}
 
 function readLatestTokenFromStateDir(email) {
     let out = null;
@@ -277,33 +491,10 @@ try {
                 log('抓到目标号码 ' + target.number + ' | 正文长度 ' + target.body.length);
                 if (tracker && tracker.enabled) tracker.stage('qr_target_captured');
 
-                // 读取服务端设备验证用量：quota 设备排除；当前 flow 少用优先。
-                const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
-                const serverUsage = new Map();
+                // 读取服务端设备验证用量（默认 168h = 7 天）与本地 page_advanced(reason=verified)：quota 及 7d >= 2 次成功验证设备排除。
+                const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 168) || 168));
                 const du = await jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000');
-                if (du && Array.isArray(du.items)) {
-                    const add = (key, rec) => { if (key !== undefined && key !== null && String(key).trim()) serverUsage.set(String(key).trim(), rec); };
-                    for (const item of du.items) {
-                        const rec = { sent: Number(item.sent || 0), received: Number(item.received || 0), quota: Number(item.quota || 0), by_flow: item.by_flow || [] };
-                        add(item.device_number, rec); add(item.sys_device_uid, rec); add(item.device_id, rec);
-                    }
-                    log('服务端设备验证用量 ' + serverUsage.size + ' 个键');
-                }
                 const recent = (await jsonFetch(EDGE + '/api/v1/sms/tasks?limit=300')) || {};
-                const localUsage = new Map();
-                const badDevs = new Set();
-                for (const x of (recent.items || recent.tasks || [])) {
-                    const key = String(x.device_number || x.sys_device_uid || '');
-                    if (!key) continue;
-                    localUsage.set(key, (localUsage.get(key) || 0) + 1);
-                    if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
-                }
-                try {
-                    for (const line of fs.readFileSync(PHONE_USAGE_FILE, 'utf8').split('\n')) {
-                        if (!line.trim()) continue;
-                        try { const j = JSON.parse(line); if (j.kind === 'send' && j.device) localUsage.set(String(j.device), (localUsage.get(String(j.device)) || 0) + 1); } catch {}
-                    }
-                } catch {}
                 let devs = [];
                 for (let attempt = 1; attempt <= 6; attempt += 1) {
                     const sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400');
@@ -312,36 +503,13 @@ try {
                     log('设备列表为空（edge 502/抖动），5 秒后重试 ' + attempt + '/6');
                     await sleep(5000);
                 }
-                const keyOf = (x) => String(x.device_number || x.sys_device_uid || x.sn || '');
-                const preferred = String(process.env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
-                const excluded = new Set(String(process.env.AG_EXCLUDE_SIM || '').split(',').map((x) => x.trim()).filter(Boolean));
-                const country = String(process.env.AG_SIM_COUNTRY || 'VN').toUpperCase();
-                const maxUses = Number(process.env.SMS_MAX_USES || 5);
-                const usable = devs.filter((x) => {
-                    const k = keyOf(x);
-                    if (!k || excluded.has(k) || x.online === false || x.frozen === true) return false;
-                    if (!String(x.sim_phone_number || '').trim()) return false;
-                    if (country && String(x.country_code || '').toUpperCase() !== country) return false;
-                    if (badDevs.has(k)) return false;
-                    const s = serverUsage.get(k);
-                    if (s && Number(s.quota || 0) > 0) return false;
-                    const localCnt = localUsage.get(k) || 0;
-                    if (localCnt >= maxUses) return false;
-                    return true;
+                const { ordered, serverUsage, keyOf, country, preferred, devVerifyLimit } = selectAntigravitySmsDevices({
+                    devs,
+                    duItems: du && Array.isArray(du.items) ? du.items : [],
+                    recentItems: recent.items || recent.tasks || [],
                 });
-                const useScore = (x) => {
-                    const s = serverUsage.get(keyOf(x));
-                    const f = (s && s.by_flow ? s.by_flow.find((z) => z.flow_type === 'antigravity_validation') : null) || {};
-                    return [Number(f.quota || 0) + Number((s && s.quota) || 0), Number(f.sent || 0) + Number(f.received || 0), Number((s && s.sent) || 0) + Number((s && s.received) || 0), localUsage.get(keyOf(x)) || 0];
-                };
-                usable.sort((a, b) => {
-                    const aa = useScore(a), bb = useScore(b);
-                    for (let i = 0; i < aa.length; i += 1) { if (aa[i] !== bb[i]) return aa[i] - bb[i]; }
-                    return Math.random() - 0.5;
-                });
-                const pref = preferred.map((sn) => usable.find((x) => keyOf(x) === sn)).filter(Boolean);
-                const ordered = [...pref, ...usable.filter((x) => !pref.includes(x))];
-                log('可用设备 ' + ordered.length + ' 台（国家 ' + country + '，配额设备已排除，优先 ' + preferred.join(',') + '）');
+                if (serverUsage.size) log('服务端设备验证用量 ' + serverUsage.size + ' 个键（窗口 ' + hours + 'h，7d 成功验证上限 ' + devVerifyLimit + ' 次）');
+                log('可用设备 ' + ordered.length + ' 台（国家 ' + country + '，配额与 7d>=' + devVerifyLimit + ' 验证设备已排除，优先 ' + preferred.join(',') + '）');
                 if (!ordered.length) throw new Error('没有可用发送设备');
                 let sent = null;
                 for (const dev of ordered.slice(0, 4)) {
@@ -378,7 +546,24 @@ try {
                 const vaultPhoneUsage = [];
                 const occurredAt = new Date().toISOString();
                 if (stopReason === 'device-quota') {
-                    if (tracker && tracker.enabled) tracker.quota({ deviceId: sent.dev.device_id || undefined, senderDeviceId: sent.dev.device_id || undefined, targetNumber: target.number, scope: 'unknown', reason: 'device_quota', flowType: 'antigravity_validation', exitIp, taskId: tid ? String(tid) : undefined, evidenceExcerpt: info.text.slice(0, 500), occurredAt });
+                    const quotaDevId = sent.dev.device_id || sent.sn;
+                    if (tracker && tracker.enabled) {
+                        tracker.quota({ deviceId: quotaDevId || undefined, senderDeviceId: quotaDevId || undefined, targetNumber: target.number, scope: 'unknown', reason: 'device_quota', flowType: 'antigravity_validation', exitIp, taskId: tid ? String(tid) : undefined, evidenceExcerpt: info.text.slice(0, 500), occurredAt });
+                    } else {
+                        appendLocalVerificationEvent(VERIFY_EVENTS_FILE, {
+                            event_type: 'quota',
+                            flow_type: 'antigravity_validation',
+                            device_id: quotaDevId || undefined,
+                            sender_device_id: quotaDevId || undefined,
+                            sms_task_id: tid ? String(tid) : undefined,
+                            target_number: target.number,
+                            scope: 'unknown',
+                            reason: 'device_quota',
+                            exit_ip: exitIp,
+                            evidence_excerpt: info.text.slice(0, 500),
+                            occurred_at: occurredAt,
+                        });
+                    }
                     vaultEvents.push({
                         eventType: 'quota',
                         occurredAt,
@@ -417,8 +602,23 @@ try {
                 }
                 if (landed && fin && fin.eligibility === 'ready') {
                     const verifiedAt = new Date().toISOString();
+                    const verifiedDevId = sent.dev.device_id || sent.sn;
                     if (tracker && tracker.enabled) {
-                        tracker.event({ eventType: 'page_advanced', deviceId: sent.dev.device_id || undefined, senderDeviceId: sent.dev.device_id || undefined, targetNumber: target.number, scope: 'target', reason: 'verified', flowType: 'antigravity_validation', exitIp, taskId: tid ? String(tid) : undefined, evidenceExcerpt: ('landed: ' + landed).slice(0, 500), occurredAt: verifiedAt });
+                        tracker.event({ eventType: 'page_advanced', deviceId: verifiedDevId || undefined, senderDeviceId: verifiedDevId || undefined, targetNumber: target.number, scope: 'target', reason: 'verified', flowType: 'antigravity_validation', exitIp, taskId: tid ? String(tid) : undefined, evidenceExcerpt: ('landed: ' + landed).slice(0, 500), occurredAt: verifiedAt });
+                    } else {
+                        appendLocalVerificationEvent(VERIFY_EVENTS_FILE, {
+                            event_type: 'page_advanced',
+                            flow_type: 'antigravity_validation',
+                            device_id: verifiedDevId || undefined,
+                            sender_device_id: verifiedDevId || undefined,
+                            sms_task_id: tid ? String(tid) : undefined,
+                            target_number: target.number,
+                            scope: 'target',
+                            reason: 'verified',
+                            exit_ip: exitIp,
+                            evidence_excerpt: ('landed: ' + landed).slice(0, 500),
+                            occurred_at: verifiedAt,
+                        });
                     }
                     vaultEvents.push({
                         eventType: 'page_advanced',
