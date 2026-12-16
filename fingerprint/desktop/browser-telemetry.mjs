@@ -262,6 +262,9 @@ const CRITICAL_DOMAIN_SUFFIXES = [
     'claude.ai',
     'anthropic.com',
     'challenges.cloudflare.com',
+    'stripe.com',
+    'stripe.network',
+    'withpersona.com',
     'accounts.google.com',
     'google.com',
     'googleapis.com',
@@ -530,6 +533,15 @@ function isKnownIpv6ProbeHost(rawHost) {
     return false;
 }
 
+const PAYMENT_OR_VERIFICATION_ANTIFRAUD_SUFFIXES = [
+    'stripe.network',
+    'stripe.com',
+    'withpersona.com',
+    'challenges.cloudflare.com',
+    'hcaptcha.com',
+    'arkoselabs.com'
+];
+
 function isCriticalHost(rawHost) {
     const clean = normalizeHostName(rawHost);
     if (!clean) return false;
@@ -539,6 +551,37 @@ function isCriticalHost(rawHost) {
         }
     }
     return false;
+}
+
+function isPaymentOrVerificationAntiFraudHost(rawHost) {
+    const clean = normalizeHostName(rawHost);
+    if (!clean) return false;
+    for (const suffix of PAYMENT_OR_VERIFICATION_ANTIFRAUD_SUFFIXES) {
+        if (clean === suffix || clean.endsWith(`.${suffix}`)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function classifyAccountRiskHttpCategory(urlInfo, status) {
+    const host = normalizeHostName(urlInfo?.host || '');
+    const pathname = safeToString(urlInfo?.pathname || '').toLowerCase();
+    if (!host) return null;
+    if (host === 'withpersona.com' || host.endsWith('.withpersona.com')) {
+        return 'account_risk_or_kyc_gate';
+    }
+    if ((host === 'claude.ai' || host.endsWith('.claude.ai') || host === 'anthropic.com' || host.endsWith('.anthropic.com')) && status === 403) {
+        if (
+            pathname.includes('/edge-api/bootstrap/')
+            || pathname.includes('/app_start')
+            || pathname.includes('/subscription/checkout_session/')
+            || pathname.includes('/checkout_session/')
+        ) {
+            return 'account_risk_or_kyc_gate';
+        }
+    }
+    return null;
 }
 
 function maskEmailSegmentsInPath(pathname) {
@@ -894,10 +937,13 @@ export function classifyNetAnomaly({
     const isIpv6Target = Boolean(cleanHost && (isKnownIpv6ProbeHost(cleanHost) || isIpv6HostLiteral(cleanHost)));
     const isUnreachableIpv6Rep = (
         repCodeNum === 3
+        || repCodeNum === 4
         || repCodeNum === 8
         || (cleanReason && (
             cleanReason.includes('enetunreach')
+            || cleanReason.includes('ehostunreach')
             || cleanReason.includes('network_unreachable')
+            || cleanReason.includes('host_unreachable')
             || cleanReason.includes('ipv6_unreachable')
         ))
     );
@@ -2092,15 +2138,24 @@ export function createProfileTelemetryObserver({
                 const failureObj = typeof request.failure === 'function' ? request.failure() : null;
                 const failureText = normalizeBrowserNetFailureCode(failureObj?.errorText);
 
-                // Stock Firefox 159 Standard ETP blocks known fingerprinters/trackers (e.g. m.stripe.network/inner.html)
-                // with NS_ERROR_FINGERPRINTING_URI / NS_ERROR_TRACKING_URI even on iframe ('document'/'subframe') loads.
-                const isBenignEtpBlock = /NS_ERROR_(?:FINGERPRINTING|TRACKING|CRYPTOMINING|SOCIALTRACKING)_URI/i.test(failureText);
+                // Stock Firefox 159 Standard ETP blocks third-party trackers/fingerprinters with
+                // NS_ERROR_FINGERPRINTING_URI / NS_ERROR_TRACKING_URI. Payment & KYC anti-fraud frames
+                // (e.g. m.stripe.network/inner.html, withpersona.com) are exempted via urlclassifier skipURLs;
+                // if one is ever still blocked, surface it as 'etp_antifraud_blocked' warning rather than silencing it.
+                const isEtpClassifierBlock = /NS_ERROR_(?:FINGERPRINTING|TRACKING|CRYPTOMINING|SOCIALTRACKING)_URI/i.test(failureText);
+                const isAntiFraudEtpBlocked = isEtpClassifierBlock && isPaymentOrVerificationAntiFraudHost(urlInfo.host);
+                const isBenignEtpBlock = isEtpClassifierBlock && !isAntiFraudEtpBlocked;
                 const isBenignAbort = (resourceType !== 'document' && /NS_BINDING_ABORTED|ERR_ABORTED/i.test(failureText))
                     || isBenignEtpBlock;
                 const critical = !isBenignEtpBlock && isCriticalHost(urlInfo.host);
                 const level = isBenignEtpBlock
                     ? 'info'
-                    : ((critical || resourceType === 'document') ? 'error' : 'warn');
+                    : (isAntiFraudEtpBlocked
+                        ? 'warn'
+                        : ((critical || resourceType === 'document') ? 'error' : 'warn'));
+                const etpCategory = isAntiFraudEtpBlocked
+                    ? 'etp_antifraud_blocked'
+                    : (isBenignEtpBlock ? 'etp_content_blocking' : null);
 
                 recordBrowserEvent('requestfailed', {
                     level,
@@ -2108,7 +2163,7 @@ export function createProfileTelemetryObserver({
                     method,
                     resourceType,
                     failureText,
-                    ...(isBenignEtpBlock ? { errorCategory: 'etp_content_blocking' } : {}),
+                    ...(etpCategory ? { errorCategory: etpCategory } : {}),
                     ring: 'net',
                     suppressEmit: isBenignAbort,
                     dedupExtra: failureText.slice(0, 64)
@@ -2134,8 +2189,9 @@ export function createProfileTelemetryObserver({
                 const statusText = HTTP_STATUS_LABELS[status] || 'HTTP Error';
 
                 const critical = isCriticalHost(urlInfo.host);
+                const accountRiskCategory = classifyAccountRiskHttpCategory(urlInfo, status);
                 const isBenignAsset404 = status === 404 && !critical && ['image', 'font', 'media'].includes(resourceType);
-                const level = (status >= 500 || status === 407 || (critical && (status === 401 || status === 403 || status === 429)))
+                const level = (status >= 500 || status === 407 || accountRiskCategory || (critical && (status === 401 || status === 403 || status === 429)))
                     ? 'error'
                     : 'warn';
 
@@ -2146,6 +2202,7 @@ export function createProfileTelemetryObserver({
                     resourceType,
                     status,
                     statusText,
+                    ...(accountRiskCategory ? { errorCategory: accountRiskCategory } : {}),
                     ring: 'net',
                     suppressEmit: isBenignAsset404,
                     dedupExtra: String(status)

@@ -655,7 +655,8 @@ test('Firefox 159 Standard ETP self-consistency & telemetry classification suppr
     assert.equal(tcpError.severity, 'error');
     assert.equal(tcpError.suppressAlert, false);
 
-    // 2. ProfileTelemetryObserver suppresses stock Firefox ETP content-blocking errors (e.g. Stripe m.stripe.network NS_ERROR_FINGERPRINTING_URI)
+    // 2. ProfileTelemetryObserver suppresses stock Firefox ETP content-blocking on general 3rd-party trackers,
+    //    while surfacing unexpected ETP blocks on critical payment/KYC anti-fraud hosts (e.g. m.stripe.network)
     const emitted = [];
     const observer = createProfileTelemetryObserver({
         profileId: 'prof-etp-1',
@@ -679,7 +680,7 @@ test('Firefox 159 Standard ETP self-consistency & telemetry classification suppr
         'NS_ERROR_SOCIALTRACKING_URI'
     ]) {
         page.emit('requestfailed', {
-            url: () => 'https://m.stripe.network/inner.html#secret=tok_123',
+            url: () => 'https://fp-tracker.example.net/probe.js#secret=tok_123',
             method: () => 'GET',
             resourceType: () => 'document',
             isNavigationRequest: () => true,
@@ -687,13 +688,26 @@ test('Firefox 159 Standard ETP self-consistency & telemetry classification suppr
         });
     }
 
-    assert.equal(emitted.length, 0, 'Stock Firefox ETP content-blocking must NOT emit browser-net-error error alerts');
+    assert.equal(emitted.length, 0, 'Stock Firefox ETP content-blocking on non-payment 3rd-party trackers must NOT emit error alerts');
     assert.equal(observer.getAnomalyCounts().browserNetErrors, 0);
     const recentAfterEtp = observer.getRecentBuffers().recentBrowserNetErrors;
     assert.equal(recentAfterEtp.length, 4);
     assert.equal(recentAfterEtp[0].level, 'info');
     assert.equal(recentAfterEtp[0].errorCategory, 'etp_content_blocking');
     assert.equal(recentAfterEtp[0].url.includes('tok_123'), false, 'Fragment secrets must still be stripped');
+
+    // If a critical payment/KYC anti-fraud frame (m.stripe.network) is ever blocked by ETP, it MUST surface as a warning!
+    page.emit('requestfailed', {
+        url: () => 'https://m.stripe.network/inner.html#secret=tok_123',
+        method: () => 'GET',
+        resourceType: () => 'document',
+        isNavigationRequest: () => true,
+        failure: () => ({ errorText: 'NS_ERROR_FINGERPRINTING_URI' })
+    });
+    assert.equal(emitted.length, 1);
+    assert.equal(emitted[0].level, 'warn');
+    assert.equal(emitted[0].context.errorCategory, 'etp_antifraud_blocked');
+    assert.equal(emitted[0].context.url.includes('tok_123'), false);
 
     // Genuine document proxy/network failure MUST still emit level='error' alert!
     page.emit('requestfailed', {
@@ -703,10 +717,21 @@ test('Firefox 159 Standard ETP self-consistency & telemetry classification suppr
         isNavigationRequest: () => true,
         failure: () => ({ errorText: 'NS_ERROR_PROXY_CONNECTION_REFUSED' })
     });
-    assert.equal(emitted.length, 1);
-    assert.equal(emitted[0].level, 'error');
-    assert.equal(emitted[0].category, 'browser-net-error');
-    assert.equal(observer.getAnomalyCounts().browserNetErrors, 1);
+    assert.equal(emitted.length, 2);
+    assert.equal(emitted[1].level, 'error');
+    assert.equal(emitted[1].category, 'browser-net-error');
+    assert.equal(observer.getAnomalyCounts().browserNetErrors, 2);
+
+    // Account ban / checkout fraud-reject / Persona KYC HTTP 403 signals carry 'account_risk_or_kyc_gate'
+    page.emit('response', {
+        status: () => 403,
+        url: () => 'https://claude.ai/api/organizations/cc92bcae/subscription/checkout_session/cs_1/approve?token=tok_secret',
+        request: () => ({ method: () => 'POST', resourceType: () => 'fetch' })
+    });
+    assert.equal(emitted.length, 3);
+    assert.equal(emitted[2].level, 'error');
+    assert.equal(emitted[2].context.errorCategory, 'account_risk_or_kyc_gate');
+    assert.equal(emitted[2].context.url.includes('tok_secret'), false);
 
     observer.detach();
 });
@@ -737,9 +762,17 @@ test('macOS headed 1440x900 (mac-mba13-m1-8c-16g) window geometry reserves >=48p
         cloudMode: false
     });
 
-    // 1. Standard ETP parity: bounceTrackingProtection.mode === 0 and fingerprinting protection is NOT force-disabled
+    // 1. Standard ETP parity + Stripe Radar / Persona KYC URLClassifier MatchPattern exemption
     assert.equal(bundle.firefoxUserPrefs['privacy.bounceTrackingProtection.mode'], 0);
     assert.notEqual(bundle.firefoxUserPrefs['privacy.trackingprotection.fingerprinting.enabled'], false);
+    assert.match(
+        String(bundle.firefoxUserPrefs['urlclassifier.features.fingerprinting.skipURLs'] || ''),
+        /\*:\/\/\*\.stripe\.network\/\*/
+    );
+    assert.match(
+        String(bundle.firefoxUserPrefs['urlclassifier.features.fingerprinting.annotate.skipURLs'] || ''),
+        /\*:\/\/\*\.stripe\.network\/\*/
+    );
 
     // 2. Geometry headroom on 1440x900 MBA13: availHeight = 824, outerHeight <= 776, innerHeight + 124 <= 824
     const { screen, window: win } = bundle.geometry;
@@ -758,4 +791,105 @@ test('macOS headed 1440x900 (mac-mba13-m1-8c-16g) window geometry reserves >=48p
         win.innerHeight + 124 <= screen.availHeight,
         `Even with 124px live macOS tabs+navbar+bookmarks chrome, innerHeight + 124 (${win.innerHeight + 124}) must stay <= availHeight (${screen.availHeight})`
     );
+});
+
+test('vpn1 remaining telemetry gaps: IPv6 rep=4 probe noise, all 18 real self-audit check titles -> 14 non-null vectors, and evaluateIpAdoption ipScore/ipVerdict mapping', async () => {
+    // 1. IPv6 probe rep=4 (host_unreachable) on brunhild.challenges.cloudflare.com & IPv6 literal
+    const cfIpv6Probe = classifyNetAnomaly({
+        stage: 'connect',
+        reason: 'socks5_host_unreachable',
+        targetHost: 'brunhild.challenges.cloudflare.com',
+        targetPort: 443,
+        repCode: 4
+    });
+    assert.equal(cfIpv6Probe.expectedIpv6Probe, true);
+    assert.equal(cfIpv6Probe.severity, 'noise');
+    assert.equal(cfIpv6Probe.suppressAlert, true);
+    assert.equal(cfIpv6Probe.isCriticalDomain, false);
+
+    const literalIpv6Probe = classifyNetAnomaly({
+        stage: 'connect',
+        reason: 'socks5_host_unreachable',
+        targetHost: '2606:4700:0:0:0:0:6812:1192',
+        targetPort: 443,
+        repCode: 4
+    });
+    assert.equal(literalIpv6Probe.expectedIpv6Probe, true);
+    assert.equal(literalIpv6Probe.severity, 'noise');
+    assert.equal(literalIpv6Probe.suppressAlert, true);
+
+    // 2. All 18 real browser-branding.mjs check titles resolve 14/14 non-null vectors (including browserEngine & webdriverHidden)
+    const real18Titles = [
+        '1. 内核·UA·appVersion 隔离',
+        '2. WebIDL 原型链完整性',
+        '3. CPU 逻辑核心隔离',
+        '4. WebGL & WebGPU 硬件隔离',
+        '5. 屏幕几何·DPR·媒体查询',
+        '6. Intl 时区与系统时钟对齐',
+        '7. 语言区域链与 Intl 对齐',
+        '8. Worker 跨线程一致性',
+        '9. 动态 iframe 沙箱一致性',
+        '10. Canvas 2D · WebGL 像素与浮点指纹',
+        '11. AudioContext 与语音库隔离',
+        '12. 跨系统与宿主机字体隔离',
+        '13. WebRTC 局域网 IP 防泄漏',
+        '14. WebIDL 构造器与权限状态',
+        '15. 摄像头与媒体设备伪装',
+        '16. 隐私外设与音频延迟一致性',
+        '17. 硬件 SKU 与跨维硬件自洽',
+        '18. Gecko 引擎面·时钟栈与环境自洽'
+    ];
+    const allPassAudit = hooks.summarizeFingerprintAndVpnAudit({
+        passedCount: 18,
+        totalCount: 18,
+        allPassed: true,
+        failedChecks: [],
+        checks: real18Titles.map((name) => ({ name, ok: true, detail: 'ok' }))
+    }, { proxyBound: true, activeEngine: 'xfrpc-netd', observedExitIp: '149.119.186.14', exitIpVerified: true });
+    assert.equal(allPassAudit.status, 'pass');
+    for (const [key, val] of Object.entries(allPassAudit.vectors)) {
+        assert.equal(val, true, `Expected vector ${key} === true for real 18-check titles, got ${val}`);
+    }
+
+    // Secondary check failure (#11 AudioContext fails while #10 Canvas passes) must NOT be masked by #10!
+    const audioFailChecks = real18Titles.map((name) => ({
+        name,
+        ok: !name.startsWith('11.')
+    }));
+    const audioFailAudit = hooks.summarizeFingerprintAndVpnAudit({
+        passedCount: 17,
+        totalCount: 18,
+        allPassed: false,
+        failedChecks: [{ name: '11. AudioContext 与语音库隔离', detail: 'voice leak' }],
+        checks: audioFailChecks
+    }, {});
+    assert.equal(audioFailAudit.vectors.canvasAudio, false);
+
+    // 3. buildVpnEffectiveTelemetrySnapshot maps evaluateIpAdoption() overallScore/recommendation/flags and warns on rejected datacenter IP
+    const dcRejectSnap = hooks.buildVpnEffectiveTelemetrySnapshot({
+        profile: { id: 'us-test' },
+        preset: { presetId: 'mac-mbp16-m4-max-16c-128g', os: 'macos' },
+        proxy: { kind: 'socks5', host: '149.119.186.14', port: 1080, last_ip: '149.119.186.14', last_country: 'US', last_timezone: 'America/Chicago' },
+        relay: { engine: 'xfrpc-netd', port: 53100, fallbackFromNetd: false },
+        launchBundle: { firefoxUserPrefs: { 'network.proxy.failover_direct': false, 'network.proxy.socks_remote_dns': true } },
+        geoLocale: { country: 'US', timezone: 'America/Chicago' },
+        ipReputation: {
+            schemaVersion: 2,
+            ip: '149.119.186.14',
+            overallScore: 22,
+            riskScore: 78,
+            grade: 'D',
+            recommendation: 'reject',
+            shortReasonEn: 'Datacenter · Fraud 78',
+            flags: { isDatacenter: true, isResidential: false, isBlacklisted: false }
+        },
+        ipv4OnlyProxy: true
+    });
+    assert.equal(dcRejectSnap.level, 'warn', 'Rejected high-risk datacenter IP must elevate vpn-effective telemetry level to warn');
+    assert.equal(dcRejectSnap.context.ipScore, 22);
+    assert.equal(dcRejectSnap.context.ipRiskScore, 78);
+    assert.equal(dcRejectSnap.context.ipVerdict, 'reject');
+    assert.equal(dcRejectSnap.context.ipGrade, 'D');
+    assert.equal(dcRejectSnap.context.ipDatacenter, true);
+    assert.equal(dcRejectSnap.context.ipResidential, false);
 });

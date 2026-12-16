@@ -3355,9 +3355,9 @@ export async function resolveEffectiveNetworkConfigForProxy(proxy, rawNetworkCon
                     udp_mode: 'block-udp'
                 };
             }
-            if (rawProbe.assocRejected && muxProbe.assocRejected) {
+            if (rawProbe.assocRejected || muxProbe.assocRejected) {
                 console.info(
-                    `[Camoufox Studio] Upstream TCP-only SOCKS5 proxy does not support UDP ASSOCIATE (rep=${rawProbe.repCode ?? 'n/a'}) or 0xF2 UDP-over-TCP; auto-downgrading session udp_mode to "block-udp".`
+                    `[Camoufox Studio] Upstream SOCKS5 proxy failed UDP reachability (0x03 rep=${rawProbe.repCode ?? 'timeout'}, 0xF2 rep=${muxProbe.repCode ?? 'timeout'}); auto-downgrading session udp_mode to "block-udp".`
                 );
                 return {
                     ...rawNetworkConfig,
@@ -6642,6 +6642,12 @@ async function buildCamoufoxLaunchBundle({
         'privacy.partition.network_state': true,
         'privacy.purge_trackers.enabled': false,
         'privacy.bounceTrackingProtection.mode': 0,
+        // Exempt payment & KYC anti-fraud frames (Stripe Radar m.stripe.network / Persona KYC) from
+        // Shavar fingerprinting URLClassifier blocking (camoufox.cfg sets services.settings.server = ""
+        // disabling live Remote Settings exceptions) while preserving stock Firefox 159 Standard ETP
+        // (privacy.trackingprotection.fingerprinting.enabled = true) across all other domains.
+        'urlclassifier.features.fingerprinting.skipURLs': '*://*.stripe.network/*,*://*.stripe.com/*,*://*.withpersona.com/*',
+        'urlclassifier.features.fingerprinting.annotate.skipURLs': '*://*.stripe.network/*,*://*.stripe.com/*,*://*.withpersona.com/*',
         'network.http.referer.defaultPolicy': 2,
         'network.http.referer.defaultPolicy.pbmode': 2,
         // Peripheral & host screen-capture isolation (keep stock Firefox 159 WebIDL for Gamepad, Sensors, WebMIDI)
@@ -6843,7 +6849,7 @@ async function buildCamoufoxLaunchBundle({
         ? JSON.stringify(profile.overrides, Object.keys(profile.overrides).sort())
         : '';
     const bundleCoreCacheKey = JSON.stringify([
-        'v15',
+        'v16',
         process.platform,
         String(profile?.id || ''),
         String(executablePath || ''),
@@ -7508,14 +7514,14 @@ function summarizeFingerprintAndVpnAudit(auditPayload, meta = {}) {
     const checks = Array.isArray(auditPayload?.checks) ? auditPayload.checks : [];
     const failedChecks = Array.isArray(auditPayload?.failedChecks) ? auditPayload.failedChecks : [];
     const findVectorOk = (re) => {
-        const hit = checks.find((c) => c && typeof c.name === 'string' && re.test(c.name));
-        return hit ? Boolean(hit.ok) : null;
+        const hits = checks.filter((c) => c && typeof c.name === 'string' && re.test(c.name));
+        return hits.length > 0 ? hits.every((c) => Boolean(c.ok)) : null;
     };
     const vectors = {
-        browserEngine: findVectorOk(/浏览器内核|Engine|Camoufox/i),
-        uaPlatform: findVectorOk(/UA|User-Agent|Navigator|平台/i),
+        browserEngine: findVectorOk(/浏览器内核|内核·UA|Gecko\s*引擎面|Engine|Camoufox/i),
+        uaPlatform: findVectorOk(/UA|User-Agent|appVersion|Navigator|平台/i),
         hardware: findVectorOk(/CPU|内存|硬件|Hardware|并发/i),
-        webgl: findVectorOk(/WebGL|GPU|渲染器/i),
+        webgl: findVectorOk(/WebGL|WebGPU|GPU|渲染器/i),
         screenGeometry: findVectorOk(/屏幕几何|DPR|媒体查询/i),
         timezoneLocale: findVectorOk(/时区|Timezone|语言|Locale/i),
         webrtcNoLeak: findVectorOk(/WebRTC/i),
@@ -7525,7 +7531,7 @@ function summarizeFingerprintAndVpnAudit(auditPayload, meta = {}) {
         iframeParity: findVectorOk(/iframe/i),
         prototypeClean: findVectorOk(/原型链|Prototype|toString/i),
         mediaDevices: findVectorOk(/摄像头|媒体设备|Media/i),
-        webdriverHidden: findVectorOk(/WebDriver|自动化|Automation/i)
+        webdriverHidden: findVectorOk(/WebDriver|WebIDL\s*构造器|自动化|Automation/i)
     };
     const webrtcLeakDetected = vectors.webrtcNoLeak === false;
     const passedCount = Number(auditPayload?.passedCount ?? 0);
@@ -7593,11 +7599,26 @@ function buildVpnEffectiveTelemetrySnapshot({
     const vpnEffective = proxyBound
         ? Boolean(relay && relay.port && !fallbackFromNetd && !exitIpMismatch && (observedExitIp || expectedExitIp))
         : null;
+    const rawIpScore = typeof ipReputation?.overallScore === 'number' && Number.isFinite(ipReputation.overallScore)
+        ? ipReputation.overallScore
+        : (typeof ipReputation?.score === 'number' && Number.isFinite(ipReputation.score) ? ipReputation.score : null);
+    const rawIpRiskScore = typeof ipReputation?.riskScore === 'number' && Number.isFinite(ipReputation.riskScore)
+        ? ipReputation.riskScore
+        : null;
+    const rawIpVerdictStr = ipReputation?.recommendation || ipReputation?.verdict || '';
+    const ipVerdict = rawIpVerdictStr ? (sanitizeTelemetryText(rawIpVerdictStr, 48) || null) : null;
+    const ipGrade = ipReputation?.grade ? (sanitizeTelemetryText(ipReputation.grade, 16) || null) : null;
+    const rawIpReason = ipReputation?.shortReasonEn || ipReputation?.shortReasonZh || '';
+    const ipReason = rawIpReason ? (sanitizeTelemetryText(rawIpReason, 96) || null) : null;
+    const ipDatacenter = typeof ipReputation?.flags?.isDatacenter === 'boolean' ? ipReputation.flags.isDatacenter : null;
+    const ipResidential = typeof ipReputation?.flags?.isResidential === 'boolean' ? ipReputation.flags.isResidential : null;
+    const ipBlacklisted = typeof ipReputation?.flags?.isBlacklisted === 'boolean' ? ipReputation.flags.isBlacklisted : null;
+    const highRiskExitIp = ipVerdict === 'reject' || ipBlacklisted === true;
     const level = !proxyBound
         ? 'info'
         : (!relay || !relay.port || exitIpMismatch)
             ? 'error'
-            : (fallbackFromNetd || !observedExitIp ? 'warn' : 'info');
+            : (fallbackFromNetd || !observedExitIp || highRiskExitIp ? 'warn' : 'info');
     const safePresetId = preset?.presetId ? (sanitizeTelemetryText(preset.presetId, 96) || null) : null;
     const safeCountry = (ipReputation?.country || geoLocale?.country)
         ? (sanitizeTelemetryText(ipReputation?.country || geoLocale?.country, 32) || null)
@@ -7606,7 +7627,7 @@ function buildVpnEffectiveTelemetrySnapshot({
         level,
         message: !proxyBound
             ? `VPN/Proxy direct mode (${safePresetId || 'unknown'})`
-            : `VPN/Proxy ${vpnEffective ? 'EFFECTIVE' : (fallbackFromNetd ? 'DEGRADED(fallback)' : 'UNVERIFIED')} engine=${activeEngine} exit=${observedExitIp || expectedExitIp || 'unknown'} country=${safeCountry || 'unknown'}`,
+            : `VPN/Proxy ${vpnEffective ? 'EFFECTIVE' : (fallbackFromNetd ? 'DEGRADED(fallback)' : 'UNVERIFIED')} engine=${activeEngine} exit=${observedExitIp || expectedExitIp || 'unknown'} country=${safeCountry || 'unknown'}${ipVerdict ? ` ip=${rawIpScore ?? 'n/a'}(${ipVerdict})` : ''}`,
         context: {
             profileId: profile?.id ? (sanitizeTelemetryText(profile.id, 96) || null) : null,
             presetId: safePresetId,
@@ -7640,8 +7661,14 @@ function buildVpnEffectiveTelemetrySnapshot({
             exitTimezone: (ipReputation?.timezone || geoLocale?.timezone)
                 ? (sanitizeTelemetryText(ipReputation?.timezone || geoLocale?.timezone, 64) || null)
                 : null,
-            ipScore: typeof ipReputation?.score === 'number' ? ipReputation.score : null,
-            ipVerdict: ipReputation?.verdict ? (sanitizeTelemetryText(ipReputation.verdict, 48) || null) : null,
+            ipScore: rawIpScore,
+            ipRiskScore: rawIpRiskScore,
+            ipVerdict,
+            ipGrade,
+            ipReason,
+            ipDatacenter,
+            ipResidential,
+            ipBlacklisted,
             vpnEffective
         }
     };
@@ -9832,7 +9859,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const prefsJsPath = path.join(browserDataDir, 'prefs.js');
         if (fs.existsSync(prefsJsPath)) {
             const rawPrefs = fs.readFileSync(prefsJsPath, 'utf8');
-            const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|purge_trackers\.|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
+            const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|purge_trackers\.|bounceTrackingProtection\.)|urlclassifier\.features\.fingerprinting\.|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
             const cleanedPrefs = stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex);
             if (cleanedPrefs !== rawPrefs) {
                 writePrivateFile(prefsJsPath, cleanedPrefs, { requireOwner: true });

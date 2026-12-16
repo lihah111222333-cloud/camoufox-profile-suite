@@ -41,6 +41,9 @@ test('buildRsyncPushArgs excludes local artifacts/secrets and includes .env.exam
     assert.ok(args.includes('**/account-outbox/'));
     assert.ok(args.includes('**/account-upload-queue/'));
     assert.ok(args.includes('*.vault-meta.json'));
+    assert.ok(args.includes('.venv/'));
+    assert.ok(args.includes('camera/assets/'));
+    assert.ok(args.includes('camera/inject/sources.json'));
 
     const includeIdx = args.indexOf('.env.example');
     const excludeEnvWildcardIdx = args.indexOf('.env.*');

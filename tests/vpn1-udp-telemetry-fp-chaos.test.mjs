@@ -1033,6 +1033,16 @@ test(`Chaos 3 [seed=${CHAOS_SEED}]: probeSocks5UdpStunExitIpv4 & resolveEffectiv
             expectedMode: 'block-udp'
         },
         {
+            name: 'fake-0x03-udp-blackhole-plus-0xf2-rejected-downgrades-block-udp',
+            cmd03Mode: 'ok',
+            cmdF2Mode: 'rep7-fin',
+            dropFirstUdpStunPacket: false,
+            stunIp: null,
+            lastIp: '203.0.113.18',
+            initMode: 'socks5-udp',
+            expectedMode: 'block-udp'
+        },
+        {
             name: 'explicit-udp-over-tcp-rejected-downgrades-block-udp',
             cmd03Mode: 'rep7-fin',
             cmdF2Mode: 'rep7-fin',
@@ -1248,27 +1258,27 @@ test(`Chaos 4 [seed=${CHAOS_SEED}]: passive telemetry storm enforces ETP/UDP-uns
         const roll = rng();
 
         if (roll < 0.30) {
-            // Stock Firefox 159 Standard ETP block (must NEVER emit alert or increment browserNetErrors)
+            // Stock Firefox 159 Standard ETP block on general 3rd-party tracker (must NEVER emit alert or increment browserNetErrors)
             const code = pick(rng, etpCodes);
             const rType = pick(rng, ['document', 'subframe', 'script', 'xhr']);
             page.emit('requestfailed', {
-                url: () => `https://admin:${secretCanaries[0]}@m.stripe.network/inner.html?token=${secretCanaries[1]}#${secretCanaries[2]}`,
+                url: () => `https://admin:${secretCanaries[0]}@fp-tracker.example.net/probe.js?token=${secretCanaries[1]}#${secretCanaries[2]}`,
                 method: () => 'GET',
                 resourceType: () => rType,
                 failure: () => ({ errorText: code })
             });
         } else if (roll < 0.50) {
-            // Benign UDP ASSOCIATE unsupported or IPv6 probe net anomaly
+            // Benign UDP ASSOCIATE unsupported or IPv6 probe (including rep=4 host_unreachable) net anomaly
             injectedNoiseAnomalies += 1;
-            const isIpv6Probe = rng() < 0.4;
+            const isIpv6Probe = rng() < 0.45;
             const res = observer.recordNetAnomaly(
                 isIpv6Probe
                     ? {
                         source: 'netd',
                         stage: 'connect',
-                        targetHost: 'ipv6.google.com',
+                        targetHost: pick(rng, ['ipv6.google.com', 'brunhild.challenges.cloudflare.com', '2606:4700:0:0:0:0:6812:1192']),
                         targetPort: 443,
-                        repCode: pick(rng, [3, 8]),
+                        repCode: pick(rng, [3, 4, 8]),
                         error: `Authorization: Bearer ${secretCanaries[2]} Cookie: SID=${secretCanaries[4]}`
                     }
                     : {
@@ -1414,6 +1424,11 @@ test(`Chaos 5 [seed=${CHAOS_SEED}]: cross-preset headed/headless/cloud window ge
                 bundle.firefoxUserPrefs['privacy.trackingprotection.fingerprinting.enabled'],
                 false,
                 `Stock ETP fingerprinting protection must not be force-disabled for ${preset.presetId}`
+            );
+            assert.match(
+                String(bundle.firefoxUserPrefs['urlclassifier.features.fingerprinting.skipURLs'] || ''),
+                /\*:\/\/\*\.stripe\.network\/\*/,
+                `Expected Stripe Radar MatchPattern exemption in skipURLs for ${preset.presetId}`
             );
 
             // Invariant B: Screen & window geometry bounds self-consistency
