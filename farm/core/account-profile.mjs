@@ -314,6 +314,7 @@ export const DEFAULT_LEGACY_ACCOUNT_WINDOW = Object.freeze([1360, 900]);
 
 function normalizeWindowSpecTupleOrObject(raw) {
     if (Array.isArray(raw) && raw.length >= 2) {
+        if (typeof raw[0] === 'boolean' || typeof raw[1] === 'boolean') return null;
         const w = Math.trunc(Number(raw[0]));
         const h = Math.trunc(Number(raw[1]));
         if (Number.isFinite(w) && Number.isFinite(h) && w > 0 && h > 0) {
@@ -322,12 +323,15 @@ function normalizeWindowSpecTupleOrObject(raw) {
         return null;
     }
     if (isPlainObject(raw)) {
-        const ow = Math.trunc(Number(raw.outerWidth ?? raw.width));
-        const oh = Math.trunc(Number(raw.outerHeight ?? raw.height));
+        const rawW = raw.outerWidth ?? raw.width;
+        const rawH = raw.outerHeight ?? raw.height;
+        if (typeof rawW === 'boolean' || typeof rawH === 'boolean') return null;
+        const ow = Math.trunc(Number(rawW));
+        const oh = Math.trunc(Number(rawH));
         if (Number.isFinite(ow) && Number.isFinite(oh) && ow > 0 && oh > 0) {
             const out = { ...raw };
-            if (!(Number(out.outerWidth) > 0)) out.outerWidth = ow;
-            if (!(Number(out.outerHeight) > 0)) out.outerHeight = oh;
+            out.outerWidth = ow;
+            out.outerHeight = oh;
             return out;
         }
         return null;
@@ -342,22 +346,26 @@ export function extractPersistedWindowSpec(spec) {
         || null;
 }
 
-export function extractPersistedScreenSpec(spec) {
-    if (!isPlainObject(spec)) return null;
-    const raw = isPlainObject(spec.immutable?.screen)
-        ? spec.immutable.screen
-        : (isPlainObject(spec.screen) ? spec.screen : null);
-    if (!raw) return null;
+function normalizeValidScreenObject(raw) {
+    if (!isPlainObject(raw)) return null;
+    if (typeof raw.width === 'boolean' || typeof raw.height === 'boolean') return null;
     const w = Number(raw.width);
     const h = Number(raw.height);
     return (Number.isFinite(w) && w > 0 && Number.isFinite(h) && h > 0) ? raw : null;
+}
+
+export function extractPersistedScreenSpec(spec) {
+    if (!isPlainObject(spec)) return null;
+    return normalizeValidScreenObject(spec.immutable?.screen)
+        || normalizeValidScreenObject(spec.screen)
+        || null;
 }
 
 function isLegacyAccountOriginProfile(profileId, persistedSpec = null) {
     const id = String(profileId || persistedSpec?.id || persistedSpec?.profileId || '').trim();
     if (/^acct-/i.test(id)) return true;
     const title = String(persistedSpec?.title || '').trim();
-    if (/^acct_/i.test(title)) return true;
+    if (/^acct[-_]/i.test(title)) return true;
     return false;
 }
 
@@ -403,7 +411,9 @@ export function resolveAccountReuseWindow({
             persisted: false,
         };
     }
-    if (!persistedScreen && !persistedSpec?.hardwareProfile?.screen) {
+    const persistedHardwareScreen = normalizeValidScreenObject(persistedSpec?.immutable?.hardwareProfile?.screen)
+        || normalizeValidScreenObject(persistedSpec?.hardwareProfile?.screen);
+    if (!persistedScreen && !persistedHardwareScreen) {
         return {
             window: [...DEFAULT_LEGACY_ACCOUNT_WINDOW],
             source: 'legacy-signup-default',

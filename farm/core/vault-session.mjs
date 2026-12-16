@@ -18,7 +18,7 @@ import {
 import { VAULT_ERROR_CODES } from '../../fingerprint/desktop/account-vault-contract.mjs';
 import { resolveAccountProfilesDir, resolveVaultClientStateDir } from './state-dir.mjs';
 import { assertNoIdentityDrift, computeIdentitySha256 } from './profile-spec-v2.mjs';
-import { pushOrEnqueueDeviceSnapshot } from './vault-outbox.mjs';
+import { pushOrEnqueueDeviceSnapshot, redactVaultOutboxError } from './vault-outbox.mjs';
 
 function normalizeEmail(raw) {
     return String(raw || '').trim().toLowerCase();
@@ -289,7 +289,7 @@ export async function withVaultAccountSession(rawOpts = {}, fn) {
                 machineId: activeClient.machineId
             });
         } catch (relErr) {
-            log?.(`[vault-session] release lease warning (${resolvedDeviceId}): ${relErr?.message || relErr}`);
+            log?.(`[vault-session] release lease warning (${resolvedDeviceId}): ${redactVaultOutboxError(relErr?.message || relErr)}`);
         }
     };
 
@@ -357,14 +357,14 @@ export async function withVaultAccountSession(rawOpts = {}, fn) {
                         clearInterval(heartbeatTimer);
                         heartbeatTimer = null;
                     }
-                    log?.(`[vault-session] remote lease revoked for ${resolvedDeviceId}: ${hbErr?.message || hbErr}`);
+                    log?.(`[vault-session] remote lease revoked for ${resolvedDeviceId}: ${redactVaultOutboxError(hbErr?.message || hbErr)}`);
                     try {
                         onLeaseRevoked?.(hbErr);
                     } catch {
                         // callback errors must not crash timer
                     }
                 } else {
-                    log?.(`[vault-session] lease heartbeat transient error (${resolvedDeviceId}): ${hbErr?.message || hbErr}`);
+                    log?.(`[vault-session] lease heartbeat transient error (${resolvedDeviceId}): ${redactVaultOutboxError(hbErr?.message || hbErr)}`);
                 }
             } finally {
                 beatInFlight = false;
@@ -440,7 +440,7 @@ export async function withVaultAccountSession(rawOpts = {}, fn) {
         } catch (err) {
             postRunError = err;
             if (!fnSucceeded) {
-                log?.(`[vault-session] post-run sync skipped/failed after callback error: ${err?.message || err}`);
+                log?.(`[vault-session] post-run sync skipped/failed after callback error: ${redactVaultOutboxError(err?.message || err)}`);
             }
         } finally {
             await releaseLeaseBestEffort();
