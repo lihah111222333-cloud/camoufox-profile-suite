@@ -19091,6 +19091,22 @@ if res.returncode != 0:
             }
         }
 
+        case 'accounts_set_used': {
+            const store = getAccountManagerStore();
+            try {
+                return await store.setUsed({
+                    email: params?.email,
+                    used: params?.used !== false
+                });
+            } catch (err) {
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 400,
+                    err?.message || '设置账号已使用标记失败',
+                    err?.code || 'ACCOUNT_SET_USED_FAILED'
+                );
+            }
+        }
+
         case 'accounts_action_run': {
             const store = getAccountManagerStore();
             const runner = getAccountOpsRunner();
