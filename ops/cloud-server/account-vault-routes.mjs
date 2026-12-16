@@ -101,6 +101,21 @@ export function createAccountVaultRouteHandler({
         if (err?.actualRevision !== undefined) {
             payload.actualRevision = err.actualRevision;
         }
+        if (err?.conflictKey !== undefined) {
+            payload.conflictKey = err.conflictKey;
+        }
+        if (err?.expectedIdentitySha256 !== undefined) {
+            payload.expectedIdentitySha256 = err.expectedIdentitySha256;
+        }
+        if (err?.incomingIdentitySha256 !== undefined) {
+            payload.incomingIdentitySha256 = err.incomingIdentitySha256;
+        }
+        if (err?.existingGoodCookieCount !== undefined) {
+            payload.existingGoodCookieCount = err.existingGoodCookieCount;
+        }
+        if (err?.incomingCookieCount !== undefined) {
+            payload.incomingCookieCount = err.incomingCookieCount;
+        }
         sendJson(res, status, payload);
     }
 
@@ -432,7 +447,58 @@ export function createAccountVaultRouteHandler({
                 return true;
             }
 
-            // 10 & 11. GET/POST /api/v1/devices/:deviceId/bundle
+            // 9b. POST /api/v1/resources/acquire
+            if (pathname === '/api/v1/resources/acquire' && method === 'POST') {
+                if (!hasScope(actor, VAULT_SCOPES.LEASES_ACQUIRE)) {
+                    return sendForbiddenScope(req, res, ip, actor, pathname, VAULT_SCOPES.LEASES_ACQUIRE);
+                }
+                const body = await readJsonBody(req);
+                const result = await vaultStore.acquireResourceLeases({
+                    keys: body?.keys,
+                    ttlSec: body?.ttlSec,
+                    holderMachineId: resolveMachineId(actor, body?.holderMachineId ?? body?.machineId),
+                    holderHostname: body?.holderHostname ?? body?.hostname,
+                    holderPid: body?.holderPid ?? body?.pid,
+                    holderActor: body?.holderActor ?? actor.actor,
+                    meta: body?.meta,
+                    ip
+                });
+                sendJson(res, 200, { ok: true, ...result });
+                return true;
+            }
+
+            // 9c. POST /api/v1/resources/heartbeat
+            if (pathname === '/api/v1/resources/heartbeat' && method === 'POST') {
+                if (!hasScope(actor, VAULT_SCOPES.LEASES_ACQUIRE)) {
+                    return sendForbiddenScope(req, res, ip, actor, pathname, VAULT_SCOPES.LEASES_ACQUIRE);
+                }
+                const body = await readJsonBody(req);
+                const result = await vaultStore.heartbeatResourceLeases({
+                    leases: body?.leases,
+                    ttlSec: body?.ttlSec,
+                    holderMachineId: resolveMachineId(actor, body?.holderMachineId ?? body?.machineId)
+                });
+                sendJson(res, 200, { ok: true, ...result });
+                return true;
+            }
+
+            // 9d. POST /api/v1/resources/release
+            if (pathname === '/api/v1/resources/release' && method === 'POST') {
+                if (!hasScope(actor, VAULT_SCOPES.LEASES_ACQUIRE)) {
+                    return sendForbiddenScope(req, res, ip, actor, pathname, VAULT_SCOPES.LEASES_ACQUIRE);
+                }
+                const body = await readJsonBody(req);
+                const result = await vaultStore.releaseResourceLeases({
+                    leases: body?.leases,
+                    holderMachineId: resolveMachineId(actor, body?.holderMachineId ?? body?.machineId),
+                    holderActor: actor.actor,
+                    ip
+                });
+                sendJson(res, 200, { ok: true, ...result });
+                return true;
+            }
+
+            // 10 & 11. GET/POST/PUT /api/v1/devices/:deviceId/bundle
             const deviceBundleMatch = pathname.match(/^\/api\/v1\/devices\/([^/]+)\/bundle$/);
             if (deviceBundleMatch && method === 'GET') {
                 if (!hasScope(actor, VAULT_SCOPES.DEVICES_PULL)) {
@@ -476,7 +542,7 @@ export function createAccountVaultRouteHandler({
                 return true;
             }
 
-            if (deviceBundleMatch && method === 'POST') {
+            if (deviceBundleMatch && (method === 'POST' || method === 'PUT')) {
                 if (!hasScope(actor, VAULT_SCOPES.DEVICES_PUSH)) {
                     return sendForbiddenScope(req, res, ip, actor, pathname, VAULT_SCOPES.DEVICES_PUSH);
                 }
@@ -504,6 +570,10 @@ export function createAccountVaultRouteHandler({
                     fencingToken: body?.fencingToken,
                     baseRevision: body?.baseRevision,
                     forceOverwrite: wantForceOverwrite,
+                    allowIdentityMigration: Boolean(body?.allowIdentityMigration),
+                    identitySha256: body?.identitySha256,
+                    camoufoxVersion: body?.camoufoxVersion,
+                    rejectOnGoodDowngrade: Boolean(body?.rejectOnGoodDowngrade),
                     machineId: resolveMachineId(actor, body?.machineId),
                     actor: actor.actor,
                     ip

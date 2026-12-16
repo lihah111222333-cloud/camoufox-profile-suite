@@ -15,6 +15,10 @@ import { createRequire } from 'node:module';
 import { isIP } from 'node:net';
 import { COUNTRY_MATRIX, resolveDefaultHeadless } from './env-matrix.js';
 import {
+    detectInstalledCamoufoxVersion,
+    validateSpecBeforeLaunch,
+} from './profile-spec-v2.mjs';
+import {
     COUNTRY_GEO_PROFILE_CATALOG,
     expandCompatibleLanguages,
     buildAcceptLanguageHeader,
@@ -273,20 +277,116 @@ function attachNetworkEngineLifecycle(session, networkEngine, log = () => {}) {
     return session;
 }
 
-function readPersistedProfileProxy(profileId, profilesDir, clientMod) {
+function readPersistedProfileSpec(profileId, profilesDir, clientMod) {
+    if (!isSafeProfileId(profileId)) return null;
     try {
-        if (!clientMod || typeof clientMod.getProfileMetadataPath !== 'function') return null;
-        const metaPath = profilesDir
-            ? clientMod.getProfileMetadataPath(profileId, profilesDir)
-            : clientMod.getProfileMetadataPath(profileId);
-        if (!metaPath) return null;
         const fs = require('node:fs');
-        if (!fs.existsSync(metaPath)) return null;
-        const meta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
-        return meta && meta.proxy ? meta.proxy : null;
+        const path = require('node:path');
+        let metaPath = null;
+        if (clientMod && typeof clientMod.getProfileMetadataPath === 'function') {
+            try {
+                metaPath = profilesDir
+                    ? clientMod.getProfileMetadataPath(profileId, profilesDir)
+                    : clientMod.getProfileMetadataPath(profileId);
+            } catch {
+                metaPath = null;
+            }
+        }
+        if (!metaPath) {
+            const root = profilesDir || defaultAccountProfilesDir();
+            const profDir = resolveSafeChildPath(root, profileId);
+            metaPath = profDir ? path.join(profDir, 'profile.json') : null;
+        }
+        if (!metaPath || !fs.existsSync(metaPath)) return null;
+        const parsed = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
+        return isPlainObject(parsed) ? parsed : null;
     } catch {
         return null;
     }
+}
+
+function readPersistedProfileProxy(profileId, profilesDir, clientMod) {
+    const meta = readPersistedProfileSpec(profileId, profilesDir, clientMod);
+    return meta && meta.proxy ? meta.proxy : null;
+}
+
+export function hasFrozenProfileIdentity(spec) {
+    if (!isPlainObject(spec)) return false;
+    if (Number(spec.schemaVersion || 0) >= 2) return true;
+    if (isPlainObject(spec.immutable) && Object.keys(spec.immutable).length > 0) return true;
+    return Boolean(
+        spec.presetId
+        || spec.resolvedTimezoneId
+        || spec.resolvedLocale
+        || spec.os
+        || spec.window
+        || spec.screen
+    );
+}
+
+function normalizeParityTargetOs(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (s === 'win' || s === 'win32' || s === 'windows') return 'windows';
+    if (s === 'mac' || s === 'macos' || s === 'darwin' || s === 'osx') return 'macos';
+    if (s === 'lin' || s === 'linux' || s === 'ubuntu') return 'linux';
+    return s;
+}
+
+function applyCrossHostParityLaunchOptions(launchOptions = {}, {
+    persistedSpec = null,
+    explicitCanvasNoise = undefined,
+    env = process.env,
+} = {}) {
+    const out = isPlainObject(launchOptions) ? { ...launchOptions } : {};
+    const targetOs = normalizeParityTargetOs(
+        persistedSpec?.immutable?.targetOs
+        ?? persistedSpec?.os
+        ?? out.os
+    );
+    const renderingPolicy = isPlainObject(persistedSpec?.immutable?.renderingPolicy)
+        ? persistedSpec.immutable.renderingPolicy
+        : (isPlainObject(persistedSpec?.renderingPolicy) ? persistedSpec.renderingPolicy : null);
+    const needCrossHostRendering = Boolean(
+        targetOs === 'windows'
+        || renderingPolicy?.canvasNoise === true
+        || renderingPolicy?.blockWebgpu === true
+    );
+
+    if (needCrossHostRendering) {
+        if (explicitCanvasNoise !== false) {
+            out.canvas_noise = true;
+        }
+        const existingPrefs = isPlainObject(out.firefox_user_prefs) ? out.firefox_user_prefs : {};
+        out.firefox_user_prefs = {
+            ...existingPrefs,
+            'gfx.blacklist.webgpu': 4,
+        };
+        if (isPlainObject(out.launchOptions)) {
+            const nestedPrefs = isPlainObject(out.launchOptions.firefox_user_prefs)
+                ? out.launchOptions.firefox_user_prefs
+                : {};
+            out.launchOptions = {
+                ...out.launchOptions,
+                ...(explicitCanvasNoise !== false ? { canvas_noise: true } : {}),
+                firefox_user_prefs: {
+                    ...nestedPrefs,
+                    'gfx.blacklist.webgpu': 4,
+                },
+            };
+        }
+    }
+
+    const fontConfigFile = String(env?.CAMOUFOX_FONTCONFIG_FILE || env?.FONTCONFIG_FILE || '').trim();
+    const fontConfigPath = String(env?.CAMOUFOX_FONTCONFIG_PATH || env?.FONTCONFIG_PATH || '').trim();
+    if (fontConfigFile || fontConfigPath) {
+        out.env = {
+            ...(isPlainObject(out.env) ? out.env : {}),
+            ...(fontConfigFile ? { FONTCONFIG_FILE: fontConfigFile } : {}),
+            ...(fontConfigPath ? { FONTCONFIG_PATH: fontConfigPath } : {}),
+        };
+    }
+
+    return out;
 }
 
 async function startNetdEncryptedDnsForProfile({ profileId, safeName, upstreamProxy, options = {}, log = () => {} }) {
@@ -886,6 +986,7 @@ export async function syncReusedProfileGeoMetadata(
         country = null,
         exitGroup = null,
         proxy = null,
+        allowIdentityMigration = false,
     } = opts;
 
     const fs = require('node:fs');
@@ -913,6 +1014,9 @@ export async function syncReusedProfileGeoMetadata(
     if (!isPlainObject(existing)) return { updated: false, hasPersistedProxy: false };
 
     const hasPersistedProxy = Boolean(existing.proxy);
+    if ((Number(existing.schemaVersion || 0) >= 2 || isPlainObject(existing.immutable)) && allowIdentityMigration !== true) {
+        return { updated: false, hasPersistedProxy, frozen: true };
+    }
     const explicitCountry = typeof country === 'string' && country.trim() ? country.trim().toUpperCase() : null;
     const candidateCountry = explicitCountry || exitCountryFromTunnels({ group: exitGroup, proxy });
     const geoSpec = resolveKnownCountryGeoSpec(candidateCountry);
@@ -1196,19 +1300,31 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
     const {
         useNetdEncryptedDns: _useNetdEncryptedDns,
         netdNetworkConfig: _netdNetworkConfig,
+        allowIdentityMigration = false,
+        expectedIdentitySha256 = null,
+        expectedCamoufoxVersion = null,
+        installedCamoufoxVersion = null,
+        allowVersionMinorDrift = false,
+        enforceCamoufoxVersion = true,
+        enforceCrossHostParity = true,
         _startNetworkEngine,
         _detectNetdAvailability,
         _profileModule,
         _clientModule,
         ...cleanOptions
     } = options;
-    const baseLaunchOptions = mergeSessionKeepPrefs(mergeProxyHardeningPrefs({
-        ...cleanOptions,
-        headless: effectiveHeadless,
-        ...(effectiveOs !== undefined ? { os: effectiveOs } : {}),
-        ...(normalizedOptionProxy !== undefined ? { proxy: normalizedOptionProxy } : {}),
-        ...(normalizedLocale.length ? { locale: normalizedLocale } : {}),
-    }, Boolean(effectiveProxy)));
+    const baseLaunchOptions = applyCrossHostParityLaunchOptions(
+        mergeSessionKeepPrefs(mergeProxyHardeningPrefs({
+            ...cleanOptions,
+            headless: effectiveHeadless,
+            ...(effectiveOs !== undefined ? { os: effectiveOs } : {}),
+            ...(normalizedOptionProxy !== undefined ? { proxy: normalizedOptionProxy } : {}),
+            ...(normalizedLocale.length ? { locale: normalizedLocale } : {}),
+        }, true)),
+        {
+            explicitCanvasNoise: options.canvas_noise,
+        }
+    );
     sanitizeStaleSessionKeepPrefsInProfileDir(profileId, baseLaunchOptions.profilesDir || null);
     {
         const purge = baseLaunchOptions.firefox_user_prefs && baseLaunchOptions.firefox_user_prefs['privacy.purge_trackers.enabled'];
@@ -1294,14 +1410,44 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
     {
         log('profile ' + profileId + ' 已存在，复用（指纹与登录态都保留）');
 
+        // 1) Read persisted profile.json FIRST before any launch or mutation
+        const profilesDir = baseLaunchOptions.profilesDir || undefined;
+        const persistedSpec = readPersistedProfileSpec(profileId, profilesDir || null, client);
+        const frozenIdentity = hasFrozenProfileIdentity(persistedSpec);
+        const allowMigration = allowIdentityMigration === true;
+
+        // 2) Fail-closed pre-launch validation (identitySha256 + Camoufox version + parity when embedded)
+        if (persistedSpec) {
+            const hasEmbeddedPrefs = Boolean(
+                persistedSpec?.immutable?.sessionPrefs
+                || persistedSpec?.sessionPrefs
+                || persistedSpec?.firefox_user_prefs
+            );
+            const effectiveInstalledVersion = enforceCamoufoxVersion === false
+                ? null
+                : (installedCamoufoxVersion ?? detectInstalledCamoufoxVersion().version);
+            validateSpecBeforeLaunch({
+                profileSpec: persistedSpec,
+                expectedIdentitySha256: allowMigration ? null : (expectedIdentitySha256 || null),
+                expectedCamoufoxVersion: expectedCamoufoxVersion || null,
+                installedCamoufoxVersion: effectiveInstalledVersion,
+                allowVersionMinorDrift: Boolean(allowVersionMinorDrift),
+                enforceCrossHostParity: enforceCrossHostParity === false ? false : hasEmbeddedPrefs,
+                throwOnError: true,
+            });
+        }
+
         // 复用前把出口更新到该 profile（换出口不该换指纹），且传规范化后的 socks5://；
-        // 注意剥离 country/locale/timezoneId，交由下方 syncReusedProfileGeoMetadata 原子同步，避免提前单写 country 自废 countryChanged 判定。
+        // 注意剥离 country/locale/timezoneId/os/window/screen，绝不覆写已冻结指纹字段。
         if (effectiveProxy && client && typeof client.updateProfileProxy === 'function') {
             try {
                 const {
                     country: _omitCountry,
                     locale: _omitLocale,
                     timezoneId: _omitTimezoneId,
+                    os: _omitOs,
+                    window: _omitWindow,
+                    screen: _omitScreen,
                     ...proxyOnlyOptions
                 } = baseLaunchOptions;
                 await client.updateProfileProxy([profileId], effectiveProxy, proxyOnlyOptions);
@@ -1309,31 +1455,49 @@ export async function openAccountProfile({ key = null, identityId = null, proxy 
             } catch (e) { log('更新出口失败（继续用旧出口）: ' + String(e.message).slice(0, 80)); }
         }
 
-        // 若换了出口国家或调用方显式传了 timezoneId/locale，同步刷新持久化 profile.json 的时区/语言元数据
-        let geoSync = { updated: false, hasPersistedProxy: false };
-        try {
-            geoSync = await syncReusedProfileGeoMetadata(profileId, {
-                profilesDir: baseLaunchOptions.profilesDir,
-                timezoneId: options.timezoneId || null,
-                locale: options.locale || null,
-                country: options.country || null,
-                exitGroup: resolvedExitGroup || (identity && identity.exit) || null,
-                proxy: effectiveProxy,
-            }, client);
-            if (geoSync.updated) {
-                log('已同步复用 profile 的时区/语言元数据: tz=' + (geoSync.timezoneId || '-') + ' locale=' + JSON.stringify(geoSync.locale || null));
+        // 3) 冻结指纹保护：若持久化 profile.json 已有冻结身份字段，禁止调用方 timezoneId/locale/os/window 覆写，
+        // 仅在显式 allowIdentityMigration === true 或未冻结时才允许同步刷新。
+        let geoSync = { updated: false, hasPersistedProxy: Boolean(persistedSpec?.proxy) };
+        if (frozenIdentity && !allowMigration) {
+            log('profile ' + profileId + ' 已冻结指纹/地域元数据，忽略调用方 timezoneId/locale/os/window 覆写');
+        } else {
+            try {
+                geoSync = await syncReusedProfileGeoMetadata(profileId, {
+                    profilesDir: baseLaunchOptions.profilesDir,
+                    timezoneId: options.timezoneId || null,
+                    locale: options.locale || null,
+                    country: options.country || null,
+                    exitGroup: resolvedExitGroup || (identity && identity.exit) || null,
+                    proxy: effectiveProxy,
+                    allowIdentityMigration: allowMigration,
+                }, client);
+                if (geoSync.updated) {
+                    log('已同步复用 profile 的时区/语言元数据: tz=' + (geoSync.timezoneId || '-') + ' locale=' + JSON.stringify(geoSync.locale || null));
+                }
+            } catch (e) {
+                log('同步复用 profile 时区/语言元数据失败: ' + String(e.message).slice(0, 80));
             }
-        } catch (e) {
-            log('同步复用 profile 时区/语言元数据失败: ' + String(e.message).slice(0, 80));
         }
 
-        const profilesDir = baseLaunchOptions.profilesDir || undefined;
         sanitizeStaleSessionKeepPrefsInProfileDir(profileId, profilesDir || null);
-        const upstreamProxyForNetd = effectiveProxy || readPersistedProfileProxy(profileId, profilesDir, client);
-        const reuseOptions = mergeSessionKeepPrefs(mergeProxyHardeningPrefs(
-            baseLaunchOptions,
-            Boolean(upstreamProxyForNetd || geoSync.hasPersistedProxy),
-        ));
+        const upstreamProxyForNetd = effectiveProxy || persistedSpec?.proxy || readPersistedProfileProxy(profileId, profilesDir, client);
+        let reuseBase = { ...baseLaunchOptions };
+        if (frozenIdentity && !allowMigration) {
+            delete reuseBase.timezoneId;
+            delete reuseBase.locale;
+            delete reuseBase.os;
+            delete reuseBase.window;
+            delete reuseBase.screen;
+            delete reuseBase.country;
+            delete reuseBase.geolocation;
+        }
+        const reuseOptions = applyCrossHostParityLaunchOptions(
+            mergeSessionKeepPrefs(mergeProxyHardeningPrefs(reuseBase, true)),
+            {
+                persistedSpec,
+                explicitCanvasNoise: options.canvas_noise,
+            }
+        );
         const networkEngine = await startNetdEncryptedDnsForProfile({
             profileId,
             safeName,

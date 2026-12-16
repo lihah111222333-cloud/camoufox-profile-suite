@@ -46,6 +46,11 @@ export const RSYNC_EXCLUDES = [
     'fingerprint/desktop/src-tauri/resources/',
     'fingerprint/desktop/vendor/netd/',
     'ops/cloud-server/data/',
+    'farm/state/',
+    'farm/state/**',
+    '**/account-outbox/',
+    '**/account-upload-queue/',
+    '*.vault-meta.json',
     'logs/',
     'accounts/',
     '*.moz_log',
@@ -111,9 +116,14 @@ export function shouldExecuteDirectly(env = process.env, platform = process.plat
 }
 
 export function getControlPath() {
-    const dir = path.join(os.tmpdir(), 'camoufox-remote-ssh');
+    const baseTmp = process.platform === 'win32'
+        ? os.tmpdir()
+        : (os.tmpdir().length > 32 && fs.existsSync('/tmp') ? '/tmp' : os.tmpdir());
+    const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'u';
+    const dir = path.join(baseTmp, `cfx-ssh-${uid}`);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return path.join(dir, 'ctrl-%r@%h:%p');
+    try { fs.chmodSync(dir, 0o700); } catch { /* ignore */ }
+    return path.join(dir, 'c-%C');
 }
 
 export function buildSshBaseArgs({ controlPersist = '10m', connectTimeout = 15 } = {}) {

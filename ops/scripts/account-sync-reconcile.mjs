@@ -1,17 +1,23 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: AGPL-3.0-or-later
-// Flush local 0600 Outbox and reconcile local credentials/tokens against
-// GET /api/v1/accounts/reconcile-digest without ever exposing secrets or silently overwriting conflicts.
+// Flush local 0600 Outbox (vault-outbox + legacy account-outbox) and account-upload-queue,
+// surface quarantined conflicts/ without deleting them, and reconcile local credentials/tokens
+// against GET /api/v1/accounts/reconcile-digest without ever exposing secrets.
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { loadCredentials, readAll as readAllCreds } from '../../farm/core/credentials.mjs';
 import { profileIdForAccount } from '../../farm/core/account-profile.mjs';
-import { enqueueAccountIngest, flushOutbox } from '../../farm/core/account-outbox.mjs';
+import { enqueueAccountIngest, flushOutbox, listOutboxEntries } from '../../farm/core/account-outbox.mjs';
+import { flushVaultOutbox, listOutboxItems } from '../../farm/core/vault-outbox.mjs';
+import {
+    resolveAccountProfilesDir,
+    resolveFarmStateDir,
+    resolveVaultClientStateDir,
+} from '../../farm/core/state-dir.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../..');
@@ -81,20 +87,78 @@ export async function reconcileAccounts({
     stateDir,
     outboxDir = null,
     vaultStateDir = null,
+    profilesDir = null,
     autoPushMissing = true,
     forceFlush = false,
+    dryRun = false,
 } = {}) {
     if (!vaultClient) throw new Error('reconcileAccounts requires vaultClient');
-    const absStateDir = path.resolve(stateDir || path.join(REPO_ROOT, 'farm', 'state'));
-    const absVaultStateDir = path.resolve(vaultStateDir || path.join(os.homedir(), '.local', 'state', 'gmail-account-creator'));
+    const absStateDir = path.resolve(stateDir || resolveFarmStateDir());
+    const absVaultStateDir = path.resolve(vaultStateDir || resolveVaultClientStateDir());
+    const absProfilesDir = path.resolve(profilesDir || resolveAccountProfilesDir());
+    const effectiveAutoPush = dryRun ? false : autoPushMissing;
 
-    // 1. Flush any pending Outbox items first
-    const outboxFlush = await flushOutbox({
-        outboxDir,
+    // 1a. Flush unified vault-outbox (account-outbox/*.json) in FIFO order
+    const vaultOutboxFlush = await flushVaultOutbox({
         stateDir: absVaultStateDir,
         vaultClient,
-        force: forceFlush,
+        dryRun,
     });
+
+    // 1b. Flush any legacy account-outbox/pending/*.json items
+    let outboxFlush;
+    if (dryRun) {
+        const listedLegacy = listOutboxEntries({
+            outboxDir,
+            stateDir: absVaultStateDir,
+        });
+        outboxFlush = {
+            totalPending: listedLegacy.pending.length,
+            remainingPending: listedLegacy.pending.length,
+            attempted: 0,
+            synced: 0,
+            failed: 0,
+            skippedBackoff: 0,
+            results: [],
+            dryRun: true,
+        };
+    } else {
+        outboxFlush = await flushOutbox({
+            outboxDir,
+            stateDir: absVaultStateDir,
+            vaultClient,
+            force: forceFlush,
+        });
+    }
+
+    // 1c. Flush account-upload-queue/ (device bundle retries) when supported by vaultClient
+    let uploadQueueFlush = {
+        ok: true,
+        flushed: 0,
+        remaining: 0,
+        conflicts: [],
+        errors: [],
+        skipped: true,
+    };
+    if (dryRun) {
+        if (typeof vaultClient.listPendingUploads === 'function') {
+            const pendingUploads = vaultClient.listPendingUploads();
+            uploadQueueFlush = {
+                ok: true,
+                dryRun: true,
+                flushed: 0,
+                remaining: pendingUploads.length,
+                conflicts: pendingUploads.filter((item) => item.conflict),
+                errors: [],
+            };
+        }
+    } else if (typeof vaultClient.flushPendingUploads === 'function') {
+        uploadQueueFlush = await vaultClient.flushPendingUploads({ profilesDir: absProfilesDir });
+    }
+
+    // 1d. Surface quarantined conflicts/ without ever deleting them
+    const outboxListing = listOutboxItems({ stateDir: absVaultStateDir, includeConflicts: true });
+    const outboxConflicts = outboxListing.conflicts;
 
     // 2. Fetch server digest
     const digestResp = await vaultClient.reconcileDigest();
@@ -167,7 +231,7 @@ export async function reconcileAccounts({
                 missingTotp: Boolean(localTotpFp && !srv?.totpFp),
                 missingRt: Boolean(localRtFp && !srv?.rtFp),
             });
-            if (autoPushMissing) {
+            if (effectiveAutoPush) {
                 const payload = {
                     email,
                     acctId: profileIdForAccount(email),
@@ -238,10 +302,16 @@ export async function reconcileAccounts({
         }
     }
 
-    writePrivateJsonAtomic(fpCachePath, nextFps);
+    if (!dryRun) {
+        writePrivateJsonAtomic(fpCachePath, nextFps);
+    }
 
     return {
+        dryRun: Boolean(dryRun),
         outboxFlush,
+        vaultOutboxFlush,
+        uploadQueueFlush,
+        outboxConflicts,
         missingOnServer,
         pushedMissing,
         conflicts,
@@ -250,11 +320,14 @@ export async function reconcileAccounts({
     };
 }
 
-function parseCliArgs(argv = process.argv.slice(2)) {
+export function parseCliArgs(argv = process.argv.slice(2)) {
     const opts = {
         stateDir: null,
         vaultStateDir: null,
+        profilesDir: null,
         outboxDir: null,
+        dryRun: false,
+        apply: false,
         noAutoPush: false,
         force: false,
         vaultConfigPath: null,
@@ -267,8 +340,11 @@ function parseCliArgs(argv = process.argv.slice(2)) {
     for (let i = 0; i < argv.length; i += 1) {
         const arg = argv[i];
         if (arg === '--help' || arg === '-h') opts.help = true;
+        else if (arg === '--dry-run') opts.dryRun = true;
+        else if (arg === '--apply') opts.apply = true;
         else if (arg === '--state-dir' && argv[i + 1]) opts.stateDir = argv[++i];
         else if (arg === '--vault-state-dir' && argv[i + 1]) opts.vaultStateDir = argv[++i];
+        else if (arg === '--profiles-dir' && argv[i + 1]) opts.profilesDir = argv[++i];
         else if (arg === '--outbox-dir' && argv[i + 1]) opts.outboxDir = argv[++i];
         else if (arg === '--no-auto-push') opts.noAutoPush = true;
         else if (arg === '--force') opts.force = true;
@@ -278,6 +354,7 @@ function parseCliArgs(argv = process.argv.slice(2)) {
         else if (arg === '--insecure') opts.insecure = true;
         else if (arg === '--json') opts.json = true;
     }
+    if (!opts.apply) opts.dryRun = true;
     return opts;
 }
 
@@ -286,10 +363,7 @@ async function resolveVaultClientFromCli(opts) {
     const mod = await import(pathToFileURL(clientModPath).href);
     const defaultVaultStateDir = opts.vaultConfigPath
         ? path.dirname(path.resolve(opts.vaultConfigPath))
-        : (opts.vaultStateDir
-            || process.env.CAMOUFOX_VAULT_STATE_DIR
-            || process.env.GMAIL_CREATOR_STATE_DIR
-            || path.join(os.homedir(), '.local', 'state', 'gmail-account-creator'));
+        : (opts.vaultStateDir || resolveVaultClientStateDir());
     return mod.createAccountVaultClient({
         stateDir: defaultVaultStateDir,
         ...(opts.vaultConfigPath ? { configFilePath: path.resolve(opts.vaultConfigPath) } : {}),
@@ -302,37 +376,68 @@ async function resolveVaultClientFromCli(opts) {
 async function main() {
     const opts = parseCliArgs();
     if (opts.help) {
-        console.log(`Usage: node ops/scripts/account-sync-reconcile.mjs [options]
+        console.log(`Usage: node ops/scripts/account-sync-reconcile.mjs [--dry-run] [--apply] [options]
 Options:
+  --dry-run                  Safe read-only report of pending outbox/upload-queue/conflicts/drift (default)
+  --apply                    Flush account-outbox & account-upload-queue and push missing credentials
   --state-dir <path>         Local farm/state dir
   --vault-state-dir <path>   Local vault client state dir
-  --outbox-dir <path>        Override outbox dir
-  --no-auto-push             Report missing-on-server without pushing
+  --profiles-dir <path>      Local account profiles dir
+  --outbox-dir <path>        Override legacy outbox dir
+  --no-auto-push             Report missing-on-server without pushing even under --apply
   --force                    Ignore outbox retry backoff timers
+  --vault-config <path>      Path to vault-client.json
+  --server <url>             Override Vault gateway URL
+  --token <token>            Override machine token
+  --insecure                 Skip TLS verification (dev/test only)
   --json                     Output JSON report`);
         return;
     }
     const vaultClient = await resolveVaultClientFromCli(opts);
     const report = await reconcileAccounts({
         vaultClient,
-        stateDir: opts.stateDir || process.env.CAMOUFOX_FARM_STATE_DIR || path.join(REPO_ROOT, 'farm', 'state'),
-        vaultStateDir: opts.vaultStateDir,
+        stateDir: opts.stateDir || resolveFarmStateDir(),
+        vaultStateDir: opts.vaultStateDir || resolveVaultClientStateDir(),
+        profilesDir: opts.profilesDir || resolveAccountProfilesDir(),
         outboxDir: opts.outboxDir,
         autoPushMissing: !opts.noAutoPush,
         forceFlush: opts.force,
+        dryRun: opts.dryRun,
     });
+
+    const hasConflicts = report.conflicts.length > 0
+        || report.outboxConflicts.length > 0
+        || (report.uploadQueueFlush?.conflicts?.length || 0) > 0;
+    const hasFlushErrors = (report.outboxFlush?.failed || 0) > 0
+        || (report.vaultOutboxFlush?.errors?.length || 0) > 0
+        || (report.uploadQueueFlush?.errors?.length || 0) > 0;
+
     if (opts.json) {
         console.log(JSON.stringify(report, null, 2));
-        if (report.conflicts.length > 0) process.exitCode = 3;
-        else if (report.outboxFlush.failed > 0) process.exitCode = 4;
+        if (hasConflicts) process.exitCode = 3;
+        else if (hasFlushErrors) process.exitCode = 4;
     } else {
-        console.log(`Outbox flushed: synced=${report.outboxFlush.synced} failed=${report.outboxFlush.failed} remaining=${report.outboxFlush.remainingPending}`);
-        console.log(`Reconcile: matched=${report.matched.length} missingOnServer=${report.missingOnServer.length} pushed=${report.pushedMissing.length} conflicts=${report.conflicts.length} serverOnly=${report.serverOnly.length}`);
+        const modeLabel = report.dryRun ? 'DRY-RUN' : 'APPLY';
+        console.log(`[${modeLabel}] Vault Outbox: flushed=${report.vaultOutboxFlush.flushed} pending=${report.vaultOutboxFlush.pending} conflicts=${report.vaultOutboxFlush.conflicts} skipped=${report.vaultOutboxFlush.skipped}`);
+        console.log(`[${modeLabel}] Legacy Outbox: synced=${report.outboxFlush.synced} failed=${report.outboxFlush.failed} remaining=${report.outboxFlush.remainingPending}`);
+        console.log(`[${modeLabel}] Upload Queue: flushed=${report.uploadQueueFlush.flushed} remaining=${report.uploadQueueFlush.remaining} conflicts=${report.uploadQueueFlush.conflicts?.length || 0}`);
+        console.log(`[${modeLabel}] Reconcile: matched=${report.matched.length} missingOnServer=${report.missingOnServer.length} pushed=${report.pushedMissing.length} conflicts=${report.conflicts.length} serverOnly=${report.serverOnly.length}`);
+        if (report.outboxConflicts.length > 0) {
+            console.error(`Quarantined outbox conflicts (${report.outboxConflicts.length}, NOT deleted — manual review required):`);
+            for (const c of report.outboxConflicts) {
+                console.error(`  - [${c.kind}] key=${c.idempotencyKey} email=${c.email || '-'} dev=${c.deviceId || '-'} code=${c.conflictCode || '-'} err=${c.lastError || '-'}`);
+            }
+        }
         if (report.conflicts.length > 0) {
-            console.error('Conflicts detected (manual review required, NOT auto-overwritten):', JSON.stringify(report.conflicts));
+            console.error('Credential drift conflicts detected (manual review required, NOT auto-overwritten):', JSON.stringify(report.conflicts));
+        }
+        if ((report.uploadQueueFlush?.conflicts?.length || 0) > 0) {
+            console.error('Device upload queue conflicts detected (NOT deleted):', JSON.stringify(report.uploadQueueFlush.conflicts));
+        }
+        if (hasConflicts) {
             process.exitCode = 3;
-        } else if (report.outboxFlush.failed > 0) {
-            console.error(`Outbox flush failed for ${report.outboxFlush.failed} item(s).`);
+        } else if (hasFlushErrors) {
+            console.error('One or more outbox/upload-queue items failed to flush.');
             process.exitCode = 4;
         }
     }

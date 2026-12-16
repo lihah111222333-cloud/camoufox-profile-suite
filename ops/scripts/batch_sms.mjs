@@ -32,12 +32,193 @@ const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  //
 
 // 凭据权威源：建号后必须同步密码/2FA 并回读校验（防止号建好但凭据丢失）
 const CRED = await import(ROOT + '/farm/core/credentials.mjs');
+const L = await import(ROOT + '/farm/core/resource-lock.mjs');
+const SD = await import(ROOT + '/farm/core/state-dir.mjs');
+const VS = await import(ROOT + '/farm/core/vault-session.mjs');
+const VO = await import(ROOT + '/farm/core/vault-outbox.mjs');
+const AVC = await import(ROOT + '/fingerprint/desktop/account-vault-client.mjs');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
-const LEDGER = ROOT + '/farm/state/accounts-qr.jsonl';
+const LEDGER = SD.resolveFarmStateFile('accounts-qr.jsonl');
 // 用过的号都记在这里（600，farm/state 已 gitignore）：收码独占号、发信的目标号与发信设备，带结果与耗时
-const PHONE_USAGE = ROOT + '/farm/state/phone-usage.jsonl';
+const PHONE_USAGE = SD.resolveFarmStateFile('phone-usage.jsonl');
+const ACCT_STATE_DIR = SD.resolveAccountProfilesDir();
+const pendingPhoneUsageByEmail = new Map();
+function appendLedgerRow(row) {
+  try {
+    fs.mkdirSync(path.dirname(LEDGER), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 });
+  } catch { /* ignore */ }
+}
 function recordPhone(row) {
-  try { fs.appendFileSync(PHONE_USAGE, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 }); } catch { /* ignore */ }
+  const rec = { ts: new Date().toISOString(), ...row };
+  try {
+    fs.mkdirSync(path.dirname(PHONE_USAGE), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(PHONE_USAGE, JSON.stringify(rec) + '\n', { mode: 0o600 });
+  } catch { /* ignore */ }
+  try {
+    const mail = String(rec.account || '').trim().toLowerCase();
+    if (mail && VS.isVaultServerMode()) {
+      const phoneE164 = String(rec.phone || rec.target || '').trim();
+      if (phoneE164) {
+        if (!pendingPhoneUsageByEmail.has(mail)) pendingPhoneUsageByEmail.set(mail, []);
+        const resultStr = String(rec.result || '').trim();
+        const isOk = resultStr === 'page-advanced' || resultStr === 'delivered' || resultStr === 'code';
+        const kind = resultStr === 'device-quota'
+          ? 'quota'
+          : (resultStr === 'page-advanced' ? 'page_advanced' : String(rec.kind || 'send'));
+        pendingPhoneUsageByEmail.get(mail).push({
+          phoneE164,
+          kind,
+          deviceId: String(rec.device_id || rec.device || '').trim() || null,
+          carrier: rec.carrier ? String(rec.carrier).trim() : null,
+          ok: isOk,
+          detail: {
+            purpose: rec.purpose || null,
+            stage: rec.stage || null,
+            result: resultStr || null,
+            taskStatus: rec.taskStatus || null,
+            device: rec.device || null,
+            http: rec.http ?? null,
+            waitedS: rec.waitedS ?? null,
+            codeAfterS: rec.codeAfterS ?? null,
+          },
+          occurredAt: rec.ts,
+        });
+      }
+    }
+  } catch { /* ignore */ }
+}
+function drainPendingPhoneUsage(email) {
+  const mail = String(email || '').trim().toLowerCase();
+  if (!mail || !pendingPhoneUsageByEmail.has(mail)) return [];
+  const list = pendingPhoneUsageByEmail.get(mail) || [];
+  pendingPhoneUsageByEmail.delete(mail);
+  return list;
+}
+async function syncAccountIngestToVault({
+  email,
+  password = '',
+  totpSecret = '',
+  exit = null,
+  stage = 'final',
+  gmailOk = null,
+  via = 'sms-dpv',
+  profileId = '',
+  recoveryPhone = '',
+  recoveryPhoneDevice = '',
+  recoveryPhoneCarrier = '',
+  recoveryPhoneResult = '',
+  eventType = '',
+  eventDetail = null,
+  ms = null,
+} = {}) {
+  if (!email || !VS.isVaultServerMode()) return null;
+  try {
+    const mail = String(email).trim().toLowerCase();
+    const phoneUsage = drainPendingPhoneUsage(mail);
+    const accountPatch = {
+      stage,
+      ...(gmailOk !== null && gmailOk !== undefined ? { gmailOk: Boolean(gmailOk) } : {}),
+      ...(profileId ? { primaryDeviceId: profileId } : {}),
+      ...(exit?.sn ? { exitSn: exit.sn } : {}),
+      ...(exit?.ip ? { exitIp: exit.ip } : {}),
+      ...(exit?.org ? { exitOrg: exit.org } : {}),
+      ...(exit?.city ? { exitCity: exit.city } : {}),
+      ...(exit?.country ? { exitCountry: exit.country } : {}),
+      ...(recoveryPhone ? { recoveryPhone } : {}),
+      lastCheckedAt: new Date().toISOString(),
+    };
+    const credentials = (password || totpSecret)
+      ? {
+          ...(password ? { password } : {}),
+          ...(totpSecret ? { totpSecret } : {}),
+          sourceVia: via || 'batch_sms',
+        }
+      : undefined;
+    const events = eventType
+      ? [{
+          eventType,
+          stage,
+          result: gmailOk === true ? 'ok' : (gmailOk === false ? 'pending' : stage),
+          exitSn: exit?.sn || null,
+          exitIp: exit?.ip || null,
+          detail: {
+            via,
+            profileId: profileId || null,
+            recoveryPhone: recoveryPhone || null,
+            recoveryPhoneDevice: recoveryPhoneDevice || null,
+            recoveryPhoneCarrier: recoveryPhoneCarrier || null,
+            recoveryPhoneResult: recoveryPhoneResult || null,
+            ms: ms ?? null,
+            ...(eventDetail && typeof eventDetail === 'object' ? eventDetail : {}),
+          },
+          occurredAt: new Date().toISOString(),
+        }]
+      : undefined;
+    const res = await VO.pushOrEnqueueIngest({
+      email: mail,
+      rotate: Boolean(credentials),
+      accountPatch,
+      ...(credentials ? { credentials } : {}),
+      ...(events ? { events } : {}),
+      ...(phoneUsage.length ? { phoneUsage } : {}),
+    }, { log });
+    log('[vault] ingest sync ' + mail + ' (' + stage + '): ' + (res?.pushed ? 'pushed' : (res?.queued ? 'queued' : (res?.conflict ? ('conflict:' + res.code) : 'skipped'))));
+    return res;
+  } catch (e) {
+    log('[vault] ingest sync failed (' + email + '): ' + String((e && e.message) || e).slice(0, 120));
+    return null;
+  }
+}
+async function syncPendingPhoneUsageToVault(email, exit = null) {
+  if (!email || !VS.isVaultServerMode()) return null;
+  const mail = String(email).trim().toLowerCase();
+  const phoneUsage = drainPendingPhoneUsage(mail);
+  if (!phoneUsage.length) return null;
+  try {
+    return await VO.pushOrEnqueueIngest({
+      email: mail,
+      accountPatch: {
+        ...(exit?.sn ? { exitSn: exit.sn } : {}),
+        ...(exit?.ip ? { exitIp: exit.ip } : {}),
+        ...(exit?.org ? { exitOrg: exit.org } : {}),
+        ...(exit?.city ? { exitCity: exit.city } : {}),
+        ...(exit?.country ? { exitCountry: exit.country } : {}),
+      },
+      phoneUsage,
+    }, { log });
+  } catch (e) {
+    log('[vault] phoneUsage sync failed (' + mail + '): ' + String((e && e.message) || e).slice(0, 120));
+    return null;
+  }
+}
+async function syncDeviceSnapshotToVault(email, deviceId) {
+  if (!email || !deviceId || !VS.isVaultServerMode()) return null;
+  try {
+    const profileDir = path.join(ACCT_STATE_DIR, deviceId);
+    if (!fs.existsSync(profileDir)) return null;
+    const packed = AVC.packLocalDeviceForUpload(profileDir);
+    if (!packed.profileSpec && !packed.storageState && !packed.goodStorageState) return null;
+    const res = await VO.pushOrEnqueueDeviceSnapshot({
+      deviceId,
+      accountIdOrEmail: String(email).trim().toLowerCase(),
+      email: String(email).trim().toLowerCase(),
+      profileDir,
+      profilesDir: ACCT_STATE_DIR,
+      profileSpec: packed.profileSpec,
+      storageState: packed.storageState,
+      goodStorageState: packed.goodStorageState,
+      storageMode: 'snapshot',
+      identitySha256: packed.identitySha256,
+      specSchemaVersion: packed.specSchemaVersion,
+      camoufoxVersion: packed.camoufoxVersion,
+    }, { log });
+    log('[vault] snapshot sync ' + deviceId + ': ' + (res?.pushed ? 'pushed' : (res?.queued ? 'queued' : (res?.conflict ? ('conflict:' + res.code) : 'skipped'))));
+    return res;
+  } catch (e) {
+    log('[vault] snapshot sync failed (' + deviceId + '): ' + String((e && e.message) || e).slice(0, 120));
+    return null;
+  }
 }
 const N = Number(process.env.BATCH_N || 1);
 const PROXY_PORT = Number(process.env.BATCH_PROXY_PORT || 8888);
@@ -52,6 +233,7 @@ console.log('STATE_PATH=' + LEDGER + ' CWD=' + process.cwd());
 // 可选建号追踪（默认关闭）：只由运行器上报 phone-api 建号追踪接口，不改本脚本主流程。
 let activeTracker = null;
 let serverSmsDeviceUsage = new Map();
+let vaultSmsDeviceUsage = new Map();
 async function startActiveSignupTracker(meta) {
   if (process.env.SIGNUP_TRACKING !== '1') return;
   try {
@@ -142,27 +324,44 @@ async function provisionExits(want = 3) {
   if (!forceSn && process.env.VPHONE_GATE === '1') {
     try { forceSn = JSON.parse(fs.readFileSync('/tmp/.cloudphone_exit.json', 'utf8')).sn; } catch { /* 自由选 */ }
   }
-  // 账本里已经用过的出口 IP 不再使用（一 IP 一号）；用户明确要求复用时可用 ALLOW_USED_EXIT=1 放行
-  const allowUsedExit = process.env.ALLOW_USED_EXIT === '1';
-  const usedIps = new Set();
+  // 同一实际出口 IP，滚动 7 天内最多成功创建 2 个账号（2026-12-16 用户定）。
+  // 计数按账号邮箱去重，来源：本地账本 final/2fa-done + 服务端 browser_sms succeeded。
+  const ipWindowHours = Math.max(1, Math.min(24 * 365, Number(process.env.IP_ACCOUNT_WINDOW_HOURS || 168) || 168));
+  const ipAccountLimit = Math.max(1, Number(process.env.IP_ACCOUNT_LIMIT || 2) || 2);
+  const ipCutoff = Date.now() - ipWindowHours * 3600 * 1000;
+  const ipAccountSets = new Map();
+  const addIpAccount = (ip, email, when) => {
+    const key = String(ip || '').trim();
+    const mail = String(email || '').trim().toLowerCase();
+    if (!key || !mail) return false;
+    const t = Date.parse(when || '');
+    if (!Number.isFinite(t) || t < ipCutoff) return false;
+    if (!ipAccountSets.has(key)) ipAccountSets.set(key, new Set());
+    const set = ipAccountSets.get(key);
+    if (set.has(mail)) return false;
+    set.add(mail);
+    return true;
+  };
   try {
     for (const line of fs.readFileSync(LEDGER, 'utf8').split(String.fromCharCode(10))) {
       if (!line.trim()) continue;
-      try { const j = JSON.parse(line); if (j.exitIp) usedIps.add(String(j.exitIp).trim()); } catch { /* 坏行跳过 */ }
+      try {
+        const j = JSON.parse(line);
+        if ((j.stage === 'final' || j.stage === '2fa-done') && j.exitIp) addIpAccount(j.exitIp, j.email, j.ts);
+      } catch { /* 坏行跳过 */ }
     }
   } catch { /* 账本不存在 */ }
-  // 追踪开启时，把 iOS 后台的已用出口 IP 也并入去重集合；多运行器/历史批次不会重复用同一 IP。
+  // 追踪开启时，把服务端其他运行器已成功的账号也纳入同 IP 计数。
   // 只在 SIGNUP_TRACKING=1 时联网，追踪关闭时完全保持原有选路。
   if (process.env.SIGNUP_TRACKING === '1') {
     try {
-      const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
-      const usage = await curlJson(EDGE + '/api/v1/frontend/signup-runs/usage?hours=' + hours, 20);
+      const runs = await curlJson(EDGE + '/api/v1/frontend/signup-runs?flow_type=browser_sms&status=succeeded&limit=200', 20);
       let added = 0;
-      for (const row of (usage && Array.isArray(usage.exit_ip) ? usage.exit_ip : [])) {
-        const ip = String((row && row.key) || '').trim();
-        if (ip && !usedIps.has(ip)) { usedIps.add(ip); added += 1; }
+      for (const row of (runs && Array.isArray(runs.items) ? runs.items : [])) {
+        if (row && row.exit_ip && row.account_email && addIpAccount(row.exit_ip, row.account_email, row.started_at)) added += 1;
       }
-      if (added) log('服务端建号用量补充已用出口 IP ' + added + ' 个（窗口 ' + hours + 'h）');
+      if (added) log('服务端补充同 IP 账号 ' + added + ' 个（窗口 ' + ipWindowHours + 'h）');
+      const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
       const du = await curlJson(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000', 20);
       if (du && Array.isArray(du.items)) {
         serverSmsDeviceUsage = new Map();
@@ -176,15 +375,83 @@ async function provisionExits(want = 3) {
       }
     } catch { /* 追踪接口不可用不阻塞选路 */ }
   }
+  // Vault 服务端模式：补充 7 天同 IP 账号计数与 7 天设备验证/配额用量（离线时降级到本地状态，不阻塞）
+  if (VS.isVaultServerMode()) {
+    try {
+      const vaultClient = VS.loadVaultClientIfConfigured();
+      if (vaultClient) {
+        if (typeof vaultClient.listAccounts === 'function') {
+          try {
+            const snap = await vaultClient.listAccounts();
+            const items = Array.isArray(snap?.items) ? snap.items : [];
+            let vAdded = 0;
+            for (const item of items) {
+              const stg = String(item?.stage || '').trim();
+              const ip = String(item?.exit?.ip || item?.exit_ip || item?.exitIp || '').trim();
+              const mail = String(item?.email || '').trim();
+              const when = item?.createdAt || item?.created_at || item?.updatedAt || item?.updated_at || item?.lastCheckedAt || item?.last_checked_at || new Date().toISOString();
+              if ((stg === 'final' || stg === '2fa-done') && ip && mail && addIpAccount(ip, mail, when)) vAdded += 1;
+            }
+            if (vAdded) log('Vault 补充同 IP 账号 ' + vAdded + ' 个（窗口 ' + ipWindowHours + 'h）');
+          } catch (e) {
+            log('Vault listAccounts 不可用，沿用本地同 IP 计数: ' + String((e && e.message) || e).slice(0, 100));
+          }
+        }
+        if (typeof vaultClient.listPhoneUsage === 'function') {
+          try {
+            const devWinHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 168) || 168));
+            const devCutoff = Date.now() - devWinHours * 3600 * 1000;
+            const puRes = await vaultClient.listPhoneUsage();
+            const puItems = Array.isArray(puRes) ? puRes : (Array.isArray(puRes?.items) ? puRes.items : []);
+            vaultSmsDeviceUsage = new Map();
+            const bumpDev = (key, field) => {
+              const k = String(key || '').trim();
+              if (!k) return;
+              const cur = vaultSmsDeviceUsage.get(k) || { sent: 0, received: 0, verified: 0, quota: 0 };
+              cur[field] = Number(cur[field] || 0) + 1;
+              vaultSmsDeviceUsage.set(k, cur);
+            };
+            for (const row of puItems) {
+              const ts = Date.parse(row?.occurredAt || row?.occurred_at || row?.ingestedAt || '');
+              if (Number.isFinite(ts) && ts < devCutoff) continue;
+              const detail = row?.detail && typeof row.detail === 'object' ? row.detail : {};
+              const kind = String(row?.kind || '').trim();
+              const resStr = String(detail.result || '').trim();
+              const keys = new Set(
+                [row?.deviceId, row?.device_id, detail.device, detail.sn, detail.device_number]
+                  .map((v) => String(v || '').trim())
+                  .filter(Boolean)
+              );
+              for (const k of keys) {
+                if (kind === 'send') bumpDev(k, 'sent');
+                if (kind === 'receive') bumpDev(k, 'received');
+                if (kind === 'quota' || resStr === 'device-quota') bumpDev(k, 'quota');
+                if (kind === 'page_advanced' || resStr === 'page-advanced' || resStr === 'delivered' || (kind === 'send' && row?.ok === true)) {
+                  bumpDev(k, 'verified');
+                }
+              }
+            }
+            if (vaultSmsDeviceUsage.size) log('Vault 补充设备验证用量: ' + vaultSmsDeviceUsage.size + ' 个键（窗口 ' + devWinHours + 'h）');
+          } catch (e) {
+            log('Vault listPhoneUsage 不可用，沿用本地设备用量: ' + String((e && e.message) || e).slice(0, 100));
+          }
+        }
+      }
+    } catch { /* Vault 离线不阻塞选路 */ }
+  }
   const all = (list?.items || []).filter((x) => x.status === 'running' && x.scanner_entry && x.device_online === true
     && (!forceSn || x.sn === forceSn));
   if (forceSn) log('跟随云手机隧道 ' + forceSn + '（同出口要求）');
   log('设备在线的 running 隧道 ' + all.length + ' 条（已排除设备离线）');
   const run = all;
   const found = [];
-  for (const t of run.slice(0, 24)) { // 探到想要的条数就停
-    if (found.length >= want) break;
-    const probePort = PROBE_PORT;
+  let probeIdx = 0;
+  let vnFound = 0;
+  for (const t of run.slice(0, 24)) { // 优先凑够 VN 出口；非 VN 先留着兜底
+    if (vnFound >= want) break;
+    // 每个候选使用独立探测端口，避免旧 http2socks 未及时退出导致后续候选都被同一个出口 IP 污染。
+    const probePort = PROBE_PORT + 100 + probeIdx;
+    probeIdx += 1;
     const pid = spawn('node', [ROOT + '/ops/scripts/http2socks.mjs', '--upstream', t.scanner_entry, '--port', String(probePort)], { stdio: 'ignore' });
     await new Promise((r) => setTimeout(r, 4500));
     const ip = await new Promise((resolve) => {
@@ -193,8 +460,12 @@ async function provisionExits(want = 3) {
     });
     try { pid.kill('SIGTERM'); } catch { /* ignore */ }
     if (!ip) continue;
-    if (!allowUsedExit && usedIps.has(ip)) { log('出口 ' + t.sn + ' → ' + ip + ' 已被用过，跳过'); continue; }
-    if (allowUsedExit && usedIps.has(ip)) log('ALLOW_USED_EXIT=1：明确允许复用已用出口 ' + t.sn + ' → ' + ip);
+    const ipCount = ipAccountSets.get(ip)?.size || 0;
+    if (ipCount >= ipAccountLimit) {
+      log('出口 ' + t.sn + ' → ' + ip + '：' + ipWindowHours + 'h 内已有 ' + ipCount + ' 个账号，达到上限 ' + ipAccountLimit + '，跳过');
+      continue;
+    }
+    if (ipCount > 0) log('出口 ' + t.sn + ' → ' + ip + '：' + ipWindowHours + 'h 内已有 ' + ipCount + ' 个账号，本次可使用');
     // PREFER_VN_EXIT：实测越南出口 + 越南卡是唯一成功过 crossflow 的组合，
     // 所以越南优先；其他国家只作为兜底候选。
     let ctry = '', org = '', city = '', region = '';
@@ -204,14 +475,27 @@ async function provisionExits(want = 3) {
       // 运营商和城市跟着出口一起落账：以后判断「地址漂了还能不能用」靠的是它们，不是 IP 本身
       org = String((info && info.org) || ''); city = String((info && info.city) || ''); region = String((info && info.region) || '');
     } catch { /* 忽略 */ }
-    found.push({ sn: t.sn, entry: t.scanner_entry, ip, country: ctry, org, city, region });
+    const locks = await L.acquireResources([L.lockKeys.tunnel(t.sn), L.lockKeys.exitIp(ip)], {
+      ttlMs: 2 * 60 * 60 * 1000,
+      meta: { role: 'exit', sn: t.sn, ip, country: ctry, city, account: 'batch' },
+    });
+    if (!locks) {
+      log('出口 ' + t.sn + ' → ' + ip + ' 正被其他并发任务占用，跳过');
+      continue;
+    }
+    found.push({ sn: t.sn, entry: t.scanner_entry, ip, country: ctry, org, city, region, locks });
+    if (ctry === 'VN') vnFound += 1;
     log('  候选 ' + t.sn + ' → ' + ip + (ctry ? '（' + ctry + '）' : ''));
-    log('出口可用 ' + t.sn + ' → ' + ip);
+    log('出口可用 ' + t.sn + ' → ' + ip + '（已加锁）');
   }
-  // 越南优先：有 VN 就只返回 VN
+  // 越南优先：有 VN 就只返回 VN（超出 want 的也只取 want 条），并释放未选中的候选锁。
   const vn = found.filter((f) => f.country === 'VN');
-  if (vn.length) { log('越南出口 ' + vn.length + ' 条，优先使用'); return vn; }
-  return found;
+  const chosen = (vn.length ? vn : found).slice(0, want);
+  for (const f of found) {
+    if (!chosen.includes(f)) await L.releaseResources(f.locks);
+  }
+  if (vn.length) log('越南出口 ' + vn.length + ' 条，优先使用');
+  return chosen;
 }
 
 /** 把 8888 的代理切到指定出口，返回是否有网 */
@@ -329,12 +613,25 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     if (/smc_unreachable|not_transmitted/.test(rm)) badDevs.add(key);
     if (t.status === 'delivered') goodDevs.add(key);
   }
+  const devWindowHours = Math.max(1, Math.min(24 * 365, Number(process.env.SMS_DEVICE_WINDOW_HOURS || 168) || 168));
+  const devVerifyLimit = Math.max(1, Number(process.env.SMS_DEVICE_VERIFY_LIMIT || 2) || 2);
+  const devCutoff = Date.now() - devWindowHours * 3600 * 1000;
+  const verified7d = new Map();
+  const quota7d = new Set();
   try {
     for (const line of fs.readFileSync(PHONE_USAGE, 'utf8').split('\n')) {
       if (!line.trim()) continue;
       try {
         const j = JSON.parse(line);
-        if (j.kind === 'send' && j.device) usageCount.set(String(j.device), (usageCount.get(String(j.device)) || 0) + 1);
+        const dKey = String(j.device || j.device_id || '').trim();
+        if (j.kind === 'send' && dKey) usageCount.set(dKey, (usageCount.get(dKey) || 0) + 1);
+        const ts = Date.parse(j.ts || '');
+        if (dKey && (!Number.isFinite(ts) || ts >= devCutoff)) {
+          if (j.result === 'device-quota' || j.kind === 'quota') quota7d.add(dKey);
+          if (j.result === 'page-advanced' || j.result === 'delivered' || j.kind === 'page_advanced') {
+            verified7d.set(dKey, (verified7d.get(dKey) || 0) + 1);
+          }
+        }
       } catch { /* ignore */ }
     }
   } catch { /* ignore */ }
@@ -345,7 +642,15 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     }
     log('[' + label + '] 已合并服务端设备验证用量（含限额事件）');
   }
-  log('[' + label + '] 设备历史使用次数已统计；上限 ' + MAX_SMS_USES + ' 次');
+  if (vaultSmsDeviceUsage.size) {
+    for (const [key, rec] of vaultSmsDeviceUsage) {
+      usageCount.set(key, Math.max(usageCount.get(key) || 0, Number(rec.sent || 0) + Number(rec.received || 0)));
+      if (Number(rec.quota || 0) > 0) quota7d.add(key);
+      if (Number(rec.verified || 0) > 0) verified7d.set(key, Math.max(verified7d.get(key) || 0, Number(rec.verified || 0)));
+    }
+    log('[' + label + '] 已合并 Vault 设备验证用量（7d 上限 ' + devVerifyLimit + ' 次）');
+  }
+  log('[' + label + '] 设备历史使用次数已统计；上限 ' + MAX_SMS_USES + ' 次（7d 成功验证上限 ' + devVerifyLimit + ' 次）');
   log('[' + label + '] 近期坏卡 ' + badDevs.size + ' 台 / 好卡 ' + goodDevs.size + ' 台（仅本时段）');
   const devs = await curlJson(EDGE + '/api/v1/sms/sendable-devices?limit=400', 30);
   // 按用户要求：不做快卡评分。规则三条 —— 在线、有真实号码能发 SMS、国家与出口 IP 一致；
@@ -357,13 +662,16 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
     log('[' + label + '] 出口 ' + exitIp + ' 国家=' + (exitCountry || '未知'));
   }
   const devKey = (x) => String(x.device_number || x.sys_device_uid || x.sn || '');
+  const devKeysOf = (x) => [x.device_number, x.sys_device_uid, x.sn, x.device_id].map((v) => String(v || '').trim()).filter(Boolean);
   const all = (devs && (devs.devices || devs.items) || []).filter((x) => {
     if (x.online === false) return false;
     if (!String(x.sim_phone_number || '').trim()) return false; // 必须有 SIM 号码，但不再按 iMessage 类型排除
     if (x.frozen === true) return false;
-    if (badDevs.has(devKey(x))) return false;
+    const keys = devKeysOf(x);
+    if (keys.some((k) => badDevs.has(k) || quota7d.has(k))) return false;
     const srvUse = serverSmsDeviceUsage.get(devKey(x));
     if (srvUse && Number(srvUse.quota || 0) > 0) return false;
+    if (keys.some((k) => (verified7d.get(k) || 0) >= devVerifyLimit)) return false;
     if (usageCount.get(devKey(x)) >= MAX_SMS_USES) return false;
     if (exitCountry && String(x.country_code || '').toUpperCase() !== exitCountry) return false;
     return true;
@@ -374,6 +682,15 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   }
   // 优先从未使用/少使用的设备开始，不再偏向最近频繁投递的卡。
   all.sort((a, b) => (usageCount.get(devKey(a)) || 0) - (usageCount.get(devKey(b)) || 0));
+  // 复用指定设备（跨账号复用测试）：仍然经过在线、国家、坏卡、配额、使用上限过滤。
+  const preferred = String(process.env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
+  if (preferred.length) {
+    const pref = preferred.map((sn) => all.find((x) => devKey(x) === sn)).filter(Boolean);
+    const prefSet = new Set(pref);
+    const rest = all.filter((x) => !prefSet.has(x));
+    all.splice(0, all.length, ...pref, ...rest);
+    log('[' + label + '] 优先设备 ' + (pref.length ? preferred.filter((sn) => pref.some((x) => devKey(x) === sn)).join(',') : '无可用命中'));
+  }
   log('[' + label + '] 同国家在线可发设备 ' + all.length + ' 台（按历史使用次数升序）');
   const list = all;
   log('[' + label + '] 可发设备 ' + list.length + ' 台（phone 型优先，不做 imessage 过滤）');
@@ -382,9 +699,18 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
   // 同一号码最多用 2 台设备：多台重复投递同一内容会被 Google 判无效，越跑越差
   for (const dev of list.slice(0, MAX_SMS_DEVICES)) { // SKIP_BAD_IN_RUN：最多尝试 MAX_SMS_DEVICES 台
     const sn = dev.device_number || dev.sn;
+    const sendLock = await L.acquireResource(L.lockKeys.smsDevice(dev.device_id || devKey(dev)), {
+      ttlMs: 10 * 60 * 1000,
+      meta: { role: 'send', label, account, target: target.number, device: devKey(dev) },
+    });
+    if (!sendLock) {
+      log('[' + label + '] 设备 ' + devKey(dev) + ' 正被其他并发任务占用，跳过');
+      continue;
+    }
+    try {
     const r = await D.sendSmsViaEdge(EDGE, { sn, number: target.number, body: target.body });
     log('[' + label + '] 发信 ' + sn + ' → http=' + r.status + ' ' + (r.ok ? 'created' : JSON.stringify(r.data).slice(0, 80)));
-    const usage = { kind: 'send', purpose: label, account, target: target.number, device: sn };
+    const usage = { kind: 'send', purpose: label, account, target: target.number, device: sn, device_id: dev.device_id || sn };
     if (!r.ok) recordPhone({ ...usage, http: r.status, result: 'create-failed', error: JSON.stringify(r.data || {}).slice(0, 120) });
     if (r.ok) {
       try {
@@ -421,16 +747,48 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
                 activeTracker.quota({ deviceId: dev.device_id || undefined, senderDeviceId: dev.device_id || undefined, targetNumber: target.number, scope: 'unknown', reason: 'device_quota', flowType: /uplevel/i.test(label) ? 'gmail_upleveling' : 'browser_sms', exitIp: exitIp, taskId: r.data?.task_id || r.data?.id || undefined, evidenceExcerpt: String(q.text || '').slice(0, 500), occurredAt: new Date().toISOString() });
               }
             } catch { /* 追踪失败不影响主流程 */ }
+            // 本进程立即把该设备标记为配额设备，避免服务端上报延迟时下一轮继续选到同一台。
+            try {
+              const qk = devKey(dev);
+              const prev = serverSmsDeviceUsage.get(qk) || {};
+              serverSmsDeviceUsage.set(qk, { ...prev, quota: Math.max(1, Number(prev.quota || 0)) });
+              const vPrev = vaultSmsDeviceUsage.get(qk) || { sent: 0, received: 0, verified: 0, quota: 0 };
+              vaultSmsDeviceUsage.set(qk, { ...vPrev, quota: Math.max(1, Number(vPrev.quota || 0)) });
+              badDevs.add(qk);
+            } catch { /* ignore */ }
             return { ok: false, quota: true, reason: 'device-quota', pagePath: q.path };
           }
         }
         const t = await D.waitSmsResult(EDGE, r.data.task_id, { timeoutMs: 5000, stepMs: 2000 }).catch(() => null);
         if (t) st = t.status;
-        if (st === 'delivered') { log('[' + label + '] ' + sn + ' delivered'); recordPhone({ ...usage, http: r.status, taskStatus: st, result: 'delivered' }); return { ok: true, number: target.number, sn, taskStatus: st }; }
+        if (st === 'delivered') {
+          log('[' + label + '] ' + sn + ' delivered');
+          recordPhone({ ...usage, device_id: dev.device_id || sn, http: r.status, taskStatus: st, result: 'delivered' });
+          try {
+            const dk = devKey(dev);
+            const vp = vaultSmsDeviceUsage.get(dk) || { sent: 0, received: 0, verified: 0, quota: 0 };
+            vaultSmsDeviceUsage.set(dk, { ...vp, verified: Number(vp.verified || 0) + 1 });
+          } catch { /* ignore */ }
+          return { ok: true, number: target.number, sn, taskStatus: st };
+        }
         if (st === 'failed') break;
         if (pageA && advanceRe) {
           const adv = await pageAdvanced(pageA, advanceRe);
-          if (adv) { log('[' + label + '] ' + sn + ' 页面已推进 → ' + adv); recordPhone({ ...usage, http: r.status, taskStatus: st, result: 'page-advanced' }); return { ok: true, number: target.number, sn, taskStatus: st, advanced: adv }; }
+          if (adv) {
+            log('[' + label + '] ' + sn + ' 页面已推进 → ' + adv);
+            recordPhone({ ...usage, device_id: dev.device_id || sn, http: r.status, taskStatus: st, result: 'page-advanced' });
+            try {
+              const dk = devKey(dev);
+              const vp = vaultSmsDeviceUsage.get(dk) || { sent: 0, received: 0, verified: 0, quota: 0 };
+              vaultSmsDeviceUsage.set(dk, { ...vp, verified: Number(vp.verified || 0) + 1 });
+            } catch { /* ignore */ }
+            try {
+              if (activeTracker && activeTracker.enabled) {
+                activeTracker.event({ eventType: 'page_advanced', deviceId: dev.device_id || undefined, senderDeviceId: dev.device_id || undefined, targetNumber: target.number, scope: 'target', reason: 'verified', flowType: /uplevel/i.test(label) ? 'gmail_upleveling' : 'browser_sms', exitIp, taskId: r.data && (r.data.task_id || r.data.id) ? String(r.data.task_id || r.data.id) : undefined, evidenceExcerpt: ('page advanced: ' + adv).slice(0, 500), occurredAt: new Date().toISOString() });
+              }
+            } catch { /* 追踪失败不影响主流程 */ }
+            return { ok: true, number: target.number, sn, taskStatus: st, advanced: adv };
+          }
         }
       }
       if (pageA) {
@@ -443,7 +801,10 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
       log('[' + label + '] ' + sn + ' ' + Math.round(SEND_CONFIRM_MS / 1000) + ' 秒内未确认（status=' + st + '）' + (list.indexOf(dev) < 1 ? '，换一台' : '，不再重发同一号码'));
       recordPhone({ ...usage, http: r.status, taskStatus: st, result: st === 'failed' ? 'failed' : 'timeout' });
     }
-    lastErr = JSON.stringify(r.data).slice(0, 120);
+      lastErr = JSON.stringify(r.data).slice(0, 120);
+    } finally {
+      await sendLock.release();
+    }
   }
   return { ok: false, reason: 'send-failed: ' + lastErr, number: target.number };
 }
@@ -451,7 +812,6 @@ async function passGateBySms(pageB, url, { label, exitIp, pageA = null, advanceR
 // ===================== 收码段（RECEIVE_UPLEVEL=1）：2FA 之后在同一窗口里过 upleveling =====================
 // 原理：让 Google 把 6 位验证码下发到我们独占的号，再从 /api/v1/sms/messages 读回来填入。
 // 与 uplevel-receive2.mjs 的区别：这里不新开浏览器、不注入导出的 cookie，用的是注册时的同一个会话。
-const ACCT_STATE_DIR = path.join(process.env.HOME || '', '.local/state/gmail-account-creator/profiles');
 
 const bodyText = (page) => page.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 400)).catch(() => '');
 
@@ -515,6 +875,11 @@ async function passUplevelByReceive(page, log, account = null) {
   const WAIT_S = Number(process.env.RECEIVE_WAIT_S || 150);  // 默认 150 秒：6 次收码实测 4~18 秒到 5 次、132 秒到 1 次，120 秒会漏掉慢的那次
   const res = { ok: false, attempts: [] };
   let lease = null;
+  let recvLock = null;
+  const dropLease = async (reason) => {
+    if (lease) { try { await releaseNumber(lease, reason, log); } catch { /* ignore */ } lease = null; }
+    if (recvLock) { try { await recvLock.release(); } catch { /* ignore */ } recvLock = null; }
+  };
   const openGmail = async () => {
     await page.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
     return waitPathSettled(page);
@@ -541,6 +906,16 @@ async function passUplevelByReceive(page, log, account = null) {
       if (where !== 'form') { res.reason = where; break; }
       lease = await allocateFreshNumber(log);
       if (!lease) { res.reason = 'allocate-failed'; break; }
+      recvLock = await L.acquireResource(L.lockKeys.smsDevice(lease.device_id || lease.phone), {
+        ttlMs: 10 * 60 * 1000,
+        meta: { role: 'receive', account, phone: lease.phone, device_id: lease.device_id },
+      });
+      if (!recvLock) {
+        log('[upleveling] 接码设备 ' + (lease.device_id || lease.phone) + ' 正被其他并发任务占用，换号');
+        await dropLease('cancelled');
+        await sleep(2000);
+        continue;
+      }
       if (!(await typeInto(page, 'input[type="tel"]', lease.phone))) { res.reason = 'no-tel-input'; break; }
       const sentAt = Date.now();
       await clickButton(page, '^Next$', 9000);
@@ -558,7 +933,7 @@ async function passUplevelByReceive(page, log, account = null) {
       const att = { phone: lease.phone, sent, pageText: sentPageText };
       res.attempts.push(att);
       const usage = { kind: 'receive', stage: 'submit', purpose: 'upleveling', account, phone: lease.phone, device_id: lease.device_id };
-      if (!sent) { recordPhone({ ...usage, result: 'rejected-by-google', pageText: sentPageText }); await releaseNumber(lease, 'cancelled', log); lease = null; await sleep(3000); continue; }
+      if (!sent) { recordPhone({ ...usage, result: 'rejected-by-google', pageText: sentPageText }); await dropLease('cancelled'); await sleep(3000); continue; }
       // 轮询来件：只认本次发送之后入库、含 google 的 6 位码；入口不通的「看不见」时间不计入 2 分钟
       let code = '', blind = 0, lastTick = Date.now(), recvMsg = null;
       while ((Date.now() - sentAt) / 1000 < WAIT_S + blind / 1000 && blind < 90000) {
@@ -579,7 +954,7 @@ async function passUplevelByReceive(page, log, account = null) {
       if (!code) {
         log('[upleveling] ' + Math.round((Date.now() - sentAt) / 1000) + ' 秒内没收到验证码（其中入口不通 ' + Math.round(blind / 1000) + ' 秒）→ 回选项页换号');
         recordPhone({ ...usage, result: 'no-code', waitedS: Math.round((Date.now() - sentAt) / 1000), blindS: Math.round(blind / 1000) });
-        await releaseNumber(lease, 'cancelled', log); lease = null;
+        await dropLease('cancelled');
         continue;
       }
       att.codeAfterS = Math.round((Date.now() - sentAt) / 1000);
@@ -600,13 +975,13 @@ async function passUplevelByReceive(page, log, account = null) {
       }
       const p2 = await openGmail();
       log('[upleveling] 落地 ' + p2);
-      if (/mail\/u\//.test(p2)) { res.ok = true; res.phone = lease.phone; await releaseNumber(lease, 'completed', log); }
-      else { res.reason = 'code-entered-but-no-inbox'; await releaseNumber(lease, 'cancelled', log); } // 填过码就不再换号重发
+      if (/mail\/u\//.test(p2)) { res.ok = true; res.phone = lease.phone; await dropLease('completed'); }
+      else { res.reason = 'code-entered-but-no-inbox'; await dropLease('cancelled'); } // 填过码就不再换号重发
       lease = null;
       break;
     }
   } finally {
-    if (lease) await releaseNumber(lease, 'cancelled', log).catch(() => null);
+    if (lease || recvLock) await dropLease('cancelled').catch(() => null);
   }
   return res;
 }
@@ -658,10 +1033,21 @@ async function runOne(idx, exit) {
   const started = Date.now();
   const ip = await switchProxy(exit.entry);
   if (!ip) { log('出口不可用，跳过：' + exit.sn); return { ok: false, reason: 'exit-dead' }; }
+  // 入口探测时使用的出口 IP 可能与真正切代理后拿到的 IP 不同（同一隧道会漂移）。
+  // 建号账号必须落实际建号 IP，否则后续 Antigravity 的 judgeExit 会把同一隧道的城市漂移误判成 foreign。
+  if (ip !== exit.ip) {
+    try {
+      const info = await AP.exitMeta(ip);
+      exit.ip = ip;
+      if (info) { exit.org = info.org || exit.org || ''; exit.city = info.city || exit.city || ''; exit.region = info.region || exit.region || ''; exit.country = info.country || exit.country || ''; }
+      log('#' + idx + ' 出口探活 IP 更新: ' + exit.ip + '（' + (exit.org || '') + ' / ' + (exit.city || '') + '）');
+    } catch { exit.ip = ip; }
+  }
   log('#' + idx + ' 出口 ' + exit.sn + ' → ' + ip);
 
   let A = null, B = null;
   let acctProfileId = null;  // 账号专属 profileId（acct-…）；finally 里导出登录态要用
+  let acctEmail = '';        // 账号邮箱；finally 里同步设备快照与未落账 phoneUsage 要用
   let exportWanted = false;  // 只有走到 2FA 之后的号才导出登录态（没建成的号导出的是空壳）
   try {
     // 先算账号再开浏览器：profileId 由账号推导，保证「同一账号永远同一设备」
@@ -671,11 +1057,12 @@ async function runOne(idx, exit) {
     const presetEmail = presetUser + '@gmail.com';
     const profileId = AP.profileIdForAccount(presetEmail);
     acctProfileId = profileId;
+    acctEmail = presetEmail;
     log('#' + idx + ' 账号预生成 ' + presetEmail + ' | profile=' + String(profileId).slice(0, 16) + '...');
     // LEDGER_EARLY_EXIT：开浏览器之前就把「账号 + 出口 SN + 出口 IP + profileId」落账。
     // 之前只在收尾时写，一旦中途抛错（如 savedProfileDir 未定义）账本里就没有出口记录，
     // 事后再也查不到这个号当初用的是哪条隧道 —— 2026-12-11 就因此排查了两小时。
-    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: presetEmail, password: presetPass, stage: 'exit-bound', exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', profileId }) + String.fromCharCode(10), { mode: 0o600 });
+    appendLedgerRow({ email: presetEmail, password: presetPass, stage: 'exit-bound', exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', profileId });
     log('#' + idx + ' 出口已落账: ' + presetEmail + ' ← ' + exit.sn + ' / ' + exit.ip);
     await startActiveSignupTracker({
       email: presetEmail,
@@ -687,7 +1074,7 @@ async function runOne(idx, exit) {
       batchId: process.env.SIGNUP_BATCH_ID || '',
     });
     // 新号直接用「按账号推导的稳定 id」建 profile：从建号这一刻起就是固定设备，之后每次打开都复用，不需要再导出 cookie
-    A = (await AP.openAccountBrowser({ email: presetEmail, proxy: proxyOf(exit.entry), options: PROFILE_OPTS, log: (m) => log('#' + idx + ' ' + m) })).session;
+    A = (await AP.openAccountBrowser({ email: presetEmail, proxy: proxyOf(exit.entry), options: PROFILE_OPTS, profilesDir: ACCT_STATE_DIR, log: (m) => log('#' + idx + ' ' + m) })).session;
     const pa = await A.getPage();
     await S.assertFingerprintCoherent(pa, { log });
     await gate('0-出口与指纹就绪', { exitSn: exit.sn, exitIp: ip });
@@ -808,20 +1195,39 @@ async function runOne(idx, exit) {
         catch (e) { rec = { ok: false, result: 'error', error: String((e && e.message) || e).slice(0, 160) }; }
         log('#' + idx + ' === 恢复手机号 ' + ((rec && rec.ok) ? '已绑定 ✅ ' + (rec.phone || '') : '未绑定: ' + ((rec && rec.result) || '')) + ' ===');
       }
-      fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, recoveryPhone: (rec && rec.phone) || '', recoveryPhoneDevice: (rec && rec.deviceId) || '', recoveryPhoneCarrier: (rec && rec.carrier) || '', recoveryPhoneResult: (rec && rec.result) || '', identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+      appendLedgerRow({ email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: up.ok, gmailPending: !up.ok, totpSecret: totp || '', via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv', profileId, nativeProfile: A.profileId, upleveling: up, recoveryPhone: (rec && rec.phone) || '', recoveryPhoneDevice: (rec && rec.deviceId) || '', recoveryPhoneCarrier: (rec && rec.carrier) || '', recoveryPhoneResult: (rec && rec.result) || '', identity, ms: Date.now() - started });
       // 凭据硬闸门：号建好后立刻把密码/2FA 同步进权威源，并回读校验
       try {
         CRED.persistCredentials({ email, password, totpSecret: totp || '', exit: exit.sn, profileId: A.profileId || profileId });
       } catch (e) {
         log('#' + idx + ' ⚠ 凭据落盘失败 ' + email + ': ' + String((e && e.message) || e).slice(0, 100));
-        try { fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, stage: 'cred-persist-failed', error: String((e && e.message) || e).slice(0, 160) }) + '\n', { mode: 0o600 }); } catch { /* ignore */ }
+        appendLedgerRow({ email, stage: 'cred-persist-failed', error: String((e && e.message) || e).slice(0, 160) });
       }
+      await syncAccountIngestToVault({
+        email,
+        password,
+        totpSecret: totp || '',
+        exit,
+        stage: 'final',
+        gmailOk: up.ok,
+        via: up.ok ? 'sms-dpv+pool-receive-code' : 'sms-dpv',
+        profileId: A.profileId || profileId,
+        recoveryPhone: (rec && rec.phone) || '',
+        recoveryPhoneDevice: (rec && rec.deviceId) || '',
+        recoveryPhoneCarrier: (rec && rec.carrier) || '',
+        recoveryPhoneResult: (rec && rec.result) || '',
+        eventType: 'final',
+        eventDetail: { uplevelOk: Boolean(up && up.ok), uplevelReason: (up && up.reason) || '' },
+        ms: Date.now() - started,
+      });
       log('#' + idx + ' === ' + email + ' 收码过 upleveling ' + (up.ok ? '成功，Gmail 可用 ✅' : '未过: ' + (up.reason || '')) + ' ===');
       if (process.env.HOLD_AFTER_DONE === '1') {
         // 跑完不关浏览器：先把登录态落盘并导出，再停在当前页；退出指令到了才交回 finally 优雅收尾
-        try { await AP.saveLoginState(A, { page: pa }).catch(() => null); } catch { /* ignore */ }
+        try { await AP.saveLoginState(A, { page: pa, profilesDir: ACCT_STATE_DIR }).catch(() => null); } catch { /* ignore */ }
+        AP.trackGoodStorageState(A.profileId, { profilesDir: ACCT_STATE_DIR });
         exportLoginState(profileId, A.profileId, log);
-        await holdUntilQuit(pa, profileId, () => AP.saveLoginState(A, { page: pa }).then(() => AP.trackGoodStorageState(A.profileId)), (m) => log('#' + idx + ' ' + m));
+        await syncDeviceSnapshotToVault(email, A.profileId || profileId);
+        await holdUntilQuit(pa, profileId, () => AP.saveLoginState(A, { page: pa, profilesDir: ACCT_STATE_DIR }).then(() => AP.trackGoodStorageState(A.profileId, { profilesDir: ACCT_STATE_DIR })), (m) => log('#' + idx + ' ' + m));
       }
       return { ok: up.ok, email, gmailOk: up.ok };
     }
@@ -829,8 +1235,24 @@ async function runOne(idx, exit) {
     // HOLD_AFTER_2FA=1：2FA 完成后停住，**不关浏览器、不访问 Gmail**。
     // 用途：让用户在「同一 IP、同一会话」下自己打开 Gmail，观察 upleveling 到底由什么触发。
     if (process.env.HOLD_AFTER_2FA === '1') {
-      const rowH = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: '2fa-done', gmailOk: false, gmailPending: true, totpSecret: totp || '', profileId, via: 'sms-dpv', identity };
-      fs.appendFileSync(LEDGER, JSON.stringify(rowH) + String.fromCharCode(10), { mode: 0o600 });
+      const rowH = { email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: '2fa-done', gmailOk: false, gmailPending: true, totpSecret: totp || '', profileId, via: 'sms-dpv', identity };
+      appendLedgerRow(rowH);
+      try {
+        CRED.persistCredentials({ email, password, totpSecret: totp || '', exit: exit.sn, profileId: A.profileId || profileId });
+      } catch (e) {
+        log('#' + idx + ' ⚠ 凭据落盘失败 ' + email + ': ' + String((e && e.message) || e).slice(0, 100));
+      }
+      await syncAccountIngestToVault({
+        email,
+        password,
+        totpSecret: totp || '',
+        exit,
+        stage: '2fa-done',
+        gmailOk: false,
+        via: 'sms-dpv',
+        profileId: A.profileId || profileId,
+        eventType: '2fa-done',
+      });
       log('=== 已停在 2FA 之后（HOLD_AFTER_2FA=1）===');
       log('账号      : ' + email);
       log('密码      : ' + password);
@@ -871,7 +1293,10 @@ async function runOne(idx, exit) {
       log('已进入可驾驶模式：指令 /tmp/acct_cmd.json，结果 /tmp/acct_out.json');
       const stopAll = async (sig) => {
         log('收到 ' + sig + '，优雅退出中…');
+        try { await AP.saveLoginState(A, { page: pa, profilesDir: ACCT_STATE_DIR }).catch(() => null); } catch { /* ignore */ }
         try { await A.stop(); } catch { /* ignore */ }
+        try { AP.trackGoodStorageState(A.profileId, { profilesDir: ACCT_STATE_DIR }); } catch { /* ignore */ }
+        try { await syncDeviceSnapshotToVault(email, A.profileId || profileId); } catch { /* ignore */ }
         try { if (B) await B.stop(); } catch { /* ignore */ }
         process.exit(0);
       };
@@ -885,8 +1310,26 @@ async function runOne(idx, exit) {
     // 留到需要时用「同一 profile + 密码 + TOTP」单独补更可控。
     if (process.env.SKIP_GMAIL === '1') {
       log('#' + idx + ' SKIP_GMAIL=1：跳过 Gmail，账号收尾（Gmail 待补）');
-      const row0 = { ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: false, totpSecret: totp || '', via: 'sms-dpv', profileId, profileDir: null, gmailPending: true, identity };
-      fs.appendFileSync(LEDGER, JSON.stringify(row0) + String.fromCharCode(10), { mode: 0o600 });
+      const row0 = { email, password, exit: exit.sn, exitIp: exit.ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk: false, totpSecret: totp || '', via: 'sms-dpv', profileId, profileDir: null, gmailPending: true, identity };
+      appendLedgerRow(row0);
+      try {
+        CRED.persistCredentials({ email, password, totpSecret: totp || '', exit: exit.sn, profileId: A.profileId || profileId });
+      } catch (e) {
+        log('#' + idx + ' ⚠ 凭据落盘失败 ' + email + ': ' + String((e && e.message) || e).slice(0, 100));
+      }
+      await syncAccountIngestToVault({
+        email,
+        password,
+        totpSecret: totp || '',
+        exit,
+        stage: 'final',
+        gmailOk: false,
+        via: 'sms-dpv',
+        profileId: A.profileId || profileId,
+        eventType: 'final',
+        eventDetail: { gmailPending: true },
+        ms: Date.now() - started,
+      });
       return { ok: false, reason: 'gmail-pending' };
     }
     // Gmail / upleveling
@@ -901,7 +1344,7 @@ async function runOne(idx, exit) {
       if (await qrOpt.count().catch(() => 0)) { await qrOpt.click().catch(() => {}); await pa.waitForTimeout(6000); }
       const uurl = await QRm.waitForQr(pa, { log });
       if (uurl) {
-        const g2 = await passGateBySms(pb, uurl, { label: 'upleveling', exitIp: ip, pageA: pa, advanceRe: /uplevelingstep|challenge\/iap/ });
+        const g2 = await passGateBySms(pb, uurl, { label: 'upleveling', exitIp: ip, pageA: pa, advanceRe: /uplevelingstep|challenge\/iap/, account: email });
         if (!g2.ok) log('#' + idx + ' upleveling 短信未过: ' + g2.reason);
         const advanced2 = await QRm.waitForPhoneScan(pa, { log, blockedRe: /uplevelingstep|challenge\/iap|termsofservice/, shotPath: '/tmp/uplevel_final.png' });
         log('#' + idx + ' upleveling 推进: ' + (advanced2 || '超时'));
@@ -919,7 +1362,7 @@ async function runOne(idx, exit) {
     let savedProfileDir = null;
     try {
       const srcId = A?.profileId || null;
-      const baseDir = (process.env.HOME || '') + '/.local/state/gmail-account-creator/profiles';
+      const baseDir = ACCT_STATE_DIR;
       const candidates = srcId ? [baseDir + '/profile-' + srcId] : [];
       if (!candidates.length || !fs.existsSync(candidates[0])) {
         const all = fs.existsSync(baseDir) ? fs.readdirSync(baseDir).map((d) => baseDir + '/' + d) : [];
@@ -936,14 +1379,33 @@ async function runOne(idx, exit) {
       }
     } catch (e) { log('#' + idx + ' profile 保存失败: ' + String(e.message).slice(0, 80)); }
 
-    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email, password, exit: exit.sn, exitIp: ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk, totpSecret: totp, via: 'sms-dpv', profileId, profileDir: savedProfileDir, identity, ms: Date.now() - started }) + '\n', { mode: 0o600 });
+    appendLedgerRow({ email, password, exit: exit.sn, exitIp: ip, exitOrg: exit.org || '', exitCity: exit.city || '', exitRegion: exit.region || '', stage: 'final', gmailOk, totpSecret: totp, via: 'sms-dpv', profileId, profileDir: savedProfileDir, identity, ms: Date.now() - started });
+    try {
+      CRED.persistCredentials({ email, password, totpSecret: totp || '', exit: exit.sn, profileId: A.profileId || profileId });
+    } catch (e) {
+      log('#' + idx + ' ⚠ 凭据落盘失败 ' + email + ': ' + String((e && e.message) || e).slice(0, 100));
+    }
+    await syncAccountIngestToVault({
+      email,
+      password,
+      totpSecret: totp || '',
+      exit: { ...exit, ip },
+      stage: 'final',
+      gmailOk,
+      via: 'sms-dpv',
+      profileId: A.profileId || profileId,
+      eventType: 'final',
+      ms: Date.now() - started,
+    });
     log('#' + idx + ' === ' + email + ' Gmail=' + (gmailOk ? '可用' : '未进') + ' 2FA=' + (totp ? '已绑' : '未绑') + ' ===');
     return { ok: gmailOk, email, gmailOk };
   } finally {
     // 优雅收尾：先落盘登录态再关浏览器（由持有它的进程自己执行，不靠外部信号）
-    try { if (A) { await AP.saveLoginState(A).catch(() => null); await A.stop(); AP.trackGoodStorageState(A.profileId); } } catch { /* ignore */ }
+    try { if (A) { await AP.saveLoginState(A, { profilesDir: ACCT_STATE_DIR }).catch(() => null); await A.stop(); AP.trackGoodStorageState(A.profileId, { profilesDir: ACCT_STATE_DIR }); } } catch { /* ignore */ }
     try { if (B) await B.stop(); } catch { /* ignore */ }
     if (exportWanted && acctProfileId && A) exportLoginState(acctProfileId, A.profileId, log);
+    if (exportWanted && acctEmail && A) await syncDeviceSnapshotToVault(acctEmail, A.profileId || acctProfileId);
+    if (acctEmail) await syncPendingPhoneUsageToVault(acctEmail, exit);
   }
 }
 
@@ -962,7 +1424,10 @@ for (let i = 0; i < N; i += 1) {
     log('进度 ' + done + '/' + N);
   } catch (e) { errMsg = String(e && e.message || e).slice(0, 300); log('#' + (i + 1) + ' 失败: ' + String(e && e.message || e).slice(0, 140)); }
   await finishActiveSignupTracker(Boolean(r && r.ok), (r && (r.reason || r.note)) || errMsg || 'failed');
+  await L.releaseResources(exit.locks);
+  exit.locks = [];
 }
+for (const ex of exits) { await L.releaseResources(ex.locks); ex.locks = []; }
 log('=== 完成 ' + done + '/' + N + ' ===');
 if (proxyProc) { try { proxyProc.kill('SIGTERM'); } catch { /* ignore */ } }
 

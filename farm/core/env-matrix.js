@@ -79,29 +79,49 @@ export function normalizeLocaleList(localeInput) {
     return cleaned;
 }
 
+function parseHeadlessValue(raw) {
+    if (raw === undefined || raw === null) return undefined;
+    const cleaned = String(raw).trim().toLowerCase();
+    if (!cleaned) return undefined;
+    if (cleaned === 'virtual') return 'virtual';
+    if (/^(1|true|yes)$/.test(cleaned)) return true;
+    if (/^(0|false|no)$/.test(cleaned)) return false;
+    return undefined;
+}
+
 /**
- * 解析默认 headless 策略（支持跨设备 macOS <-> tp5 Linux 无头服务器）：
- * 1. 调用方显式传 boolean（options.headless）优先；
- * 2. 环境变量 FARM_HEADLESS / CAMOUFOX_HEADLESS（1/true/yes vs 0/false/no）；
- * 3. Linux 无 DISPLAY 且无 WAYLAND_DISPLAY 时自动开启 headless: true，避免 tp5 等无图形服务器启动崩溃；
- * 4. 其余默认 false。
+ * 解析默认 headless 策略（支持跨设备 macOS <-> tp5 Linux Xvfb 虚拟显示）：
+ * 1. 调用方显式传 boolean 或 'virtual'（options.headless）优先；
+ * 2. 环境变量 FARM_HEADLESS_MODE / CAMOUFOX_HEADLESS_MODE（'virtual' | 'true' | 'false'）；
+ * 3. 兼容环境变量 FARM_HEADLESS / CAMOUFOX_HEADLESS（'virtual' | 1/true/yes | 0/false/no）；
+ * 4. Linux 无 DISPLAY 且无 WAYLAND_DISPLAY 时默认返回 'virtual'（Xvfb 虚拟显示，保证与 macOS 渲染/尺寸一致），
+ *    仅当显式指定 FARM_HEADLESS_MODE=true / CAMOUFOX_HEADLESS_MODE=true 或 CAMOUFOX_NO_XVFB=1 时退回裸 headless: true；
+ * 5. 其余默认 false。
  */
 export function resolveDefaultHeadless(explicitHeadless = undefined, env = process.env, platform = process.platform) {
     if (explicitHeadless !== undefined && explicitHeadless !== null) {
+        if (typeof explicitHeadless === 'boolean') return explicitHeadless;
+        if (typeof explicitHeadless === 'string') {
+            const parsed = parseHeadlessValue(explicitHeadless);
+            if (parsed !== undefined) return parsed;
+        }
         return Boolean(explicitHeadless);
     }
-    const rawFarm = env && env.FARM_HEADLESS !== undefined ? String(env.FARM_HEADLESS).trim() : '';
-    if (rawFarm) {
-        if (/^(1|true|yes)$/i.test(rawFarm)) return true;
-        if (/^(0|false|no)$/i.test(rawFarm)) return false;
+
+    const modeVars = ['FARM_HEADLESS_MODE', 'CAMOUFOX_HEADLESS_MODE', 'FARM_HEADLESS', 'CAMOUFOX_HEADLESS'];
+    if (env && typeof env === 'object') {
+        for (const key of modeVars) {
+            if (env[key] === undefined) continue;
+            const parsed = parseHeadlessValue(env[key]);
+            if (parsed !== undefined) return parsed;
+        }
     }
-    const rawCamou = env && env.CAMOUFOX_HEADLESS !== undefined ? String(env.CAMOUFOX_HEADLESS).trim() : '';
-    if (rawCamou) {
-        if (/^(1|true|yes)$/i.test(rawCamou)) return true;
-        if (/^(0|false|no)$/i.test(rawCamou)) return false;
-    }
+
     if (platform === 'linux' && !(env && (env.DISPLAY || env.WAYLAND_DISPLAY))) {
-        return true;
+        const noXvfb = env && env.CAMOUFOX_NO_XVFB !== undefined
+            ? /^(1|true|yes)$/i.test(String(env.CAMOUFOX_NO_XVFB).trim())
+            : false;
+        return noXvfb ? true : 'virtual';
     }
     return false;
 }

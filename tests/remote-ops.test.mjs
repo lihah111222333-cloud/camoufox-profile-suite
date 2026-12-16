@@ -36,6 +36,11 @@ test('buildRsyncPushArgs excludes local artifacts/secrets and includes .env.exam
     assert.ok(args.includes('fingerprint/desktop/src-tauri/target/'));
     assert.ok(args.includes('ops/cloud-server/data/'));
     assert.ok(args.includes('fingerprint/desktop/dist/'));
+    assert.ok(args.includes('farm/state/'));
+    assert.ok(args.includes('farm/state/**'));
+    assert.ok(args.includes('**/account-outbox/'));
+    assert.ok(args.includes('**/account-upload-queue/'));
+    assert.ok(args.includes('*.vault-meta.json'));
 
     const includeIdx = args.indexOf('.env.example');
     const excludeEnvWildcardIdx = args.indexOf('.env.*');

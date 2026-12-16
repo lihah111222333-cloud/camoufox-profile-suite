@@ -572,8 +572,10 @@ test('Phase 3 Contract 5: Farm coherence (all 20 countries pass Camoufox handleL
     assert.equal(forcedEnv.locale, 'en-US');
     assert.equal(forcedEnv.languages[0], 'en-US');
 
-    // Headless auto-default on tp5 Linux without DISPLAY
-    assert.equal(resolveDefaultHeadless(undefined, {}, 'linux'), true);
+    // Headless auto-default on tp5 Linux without DISPLAY (Xvfb 'virtual' by default; bare true via explicit opt-in)
+    assert.equal(resolveDefaultHeadless(undefined, {}, 'linux'), 'virtual');
+    assert.equal(resolveDefaultHeadless(undefined, { FARM_HEADLESS_MODE: 'true' }, 'linux'), true);
+    assert.equal(resolveDefaultHeadless(undefined, { CAMOUFOX_NO_XVFB: '1' }, 'linux'), true);
     assert.equal(resolveDefaultHeadless(undefined, { DISPLAY: ':0' }, 'linux'), false);
     assert.equal(resolveDefaultHeadless(false, {}, 'linux'), false);
     assert.equal(resolveDefaultHeadless(true, { DISPLAY: ':0' }, 'darwin'), true);

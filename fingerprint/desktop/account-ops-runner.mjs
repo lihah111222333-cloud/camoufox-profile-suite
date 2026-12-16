@@ -35,8 +35,102 @@ import {
 import {
     DEFAULT_LEASE_HEARTBEAT_MS,
     DEFAULT_LEASE_TTL_SEC,
-    VAULT_ERROR_CODES
+    VAULT_ERROR_CODES,
+    computeProfileIdentitySha256
 } from './account-vault-contract.mjs';
+
+let profileSpecV2Mod = null;
+try {
+    profileSpecV2Mod = await import('../../farm/core/profile-spec-v2.mjs');
+} catch {
+    profileSpecV2Mod = null;
+}
+
+const VAULT_ACCOUNT_META_ALLOWLIST = Object.freeze([
+    'email',
+    'accountId',
+    'exit_sn',
+    'exit_ip',
+    'exit_org',
+    'exit_city',
+    'exit_country',
+    'primary_device_id',
+    'identitySha256',
+    'camoufoxVersion'
+]);
+
+function readJsonFileIfExists(filePath) {
+    if (!filePath || !fs.existsSync(filePath)) return null;
+    try {
+        const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+function buildSafeVaultAccountMeta(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const out = {};
+    let hasAny = false;
+    for (const key of VAULT_ACCOUNT_META_ALLOWLIST) {
+        if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+        const val = raw[key];
+        if (val === undefined) continue;
+        if (val === null) {
+            out[key] = null;
+            hasAny = true;
+        } else if (typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') {
+            out[key] = val;
+            hasAny = true;
+        }
+    }
+    return hasAny ? out : null;
+}
+
+function validatePulledProfileSpecOrThrow({
+    profileSpec,
+    expectedIdentitySha256 = null,
+    expectedCamoufoxVersion = null,
+    installedCamoufoxVersion = null,
+    allowVersionMinorDrift = false
+}) {
+    if (!profileSpec || typeof profileSpec !== 'object') return;
+    if (profileSpecV2Mod && typeof profileSpecV2Mod.validateSpecBeforeLaunch === 'function') {
+        const effInstalled = installedCamoufoxVersion
+            ?? profileSpecV2Mod.detectInstalledCamoufoxVersion?.()?.version
+            ?? null;
+        const hasEmbeddedV2Prefs = Boolean(
+            Number(profileSpec.schemaVersion || 0) >= 2 && profileSpec.immutable?.sessionPrefs
+        );
+        profileSpecV2Mod.validateSpecBeforeLaunch({
+            profileSpec,
+            expectedIdentitySha256,
+            expectedCamoufoxVersion,
+            installedCamoufoxVersion: effInstalled,
+            allowVersionMinorDrift: Boolean(allowVersionMinorDrift),
+            enforceCrossHostParity: hasEmbeddedV2Prefs,
+            throwOnError: true
+        });
+        return;
+    }
+    // Fallback when running in flat desktop-only deployment without farm/core/profile-spec-v2.mjs
+    if (expectedIdentitySha256) {
+        const expected = String(expectedIdentitySha256).trim().toLowerCase();
+        const actual = computeProfileIdentitySha256(profileSpec);
+        if (!actual || actual !== expected) {
+            throw Object.assign(
+                new Error(`Profile identitySha256 mismatch (expected=${expected}, actual=${actual || 'null'})`),
+                {
+                    status: 409,
+                    code: VAULT_ERROR_CODES.IDENTITY_DRIFT || 'vault_identity_drift',
+                    expectedIdentitySha256: expected,
+                    actualIdentitySha256: actual
+                }
+            );
+        }
+    }
+}
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 
@@ -259,6 +353,7 @@ export function buildAccountBrowserEnv({
     nativeProfileId = null,
     profilesDir = null,
     leaseGuardFile = null,
+    vaultAccountMeta = null,
     execPath = process.execPath
 } = {}) {
     const env = {};
@@ -277,6 +372,10 @@ export function buildAccountBrowserEnv({
     }
     if (leaseGuardFile) {
         env.CAMOUFOX_VAULT_LEASE_GUARD_FILE = String(leaseGuardFile);
+    }
+    const safeVaultMeta = buildSafeVaultAccountMeta(vaultAccountMeta);
+    if (safeVaultMeta) {
+        env.CAMOUFOX_VAULT_ACCOUNT_JSON = JSON.stringify(safeVaultMeta);
     }
     return env;
 }
@@ -533,7 +632,10 @@ export function createAccountOpsRunner({
         scriptPath = null,
         baseEnv = process.env,
         mode = null,
-        offlineEmergencyConfirm = false
+        offlineEmergencyConfirm = false,
+        vaultAccount = null,
+        installedCamoufoxVersion = null,
+        allowVersionMinorDrift = false
     } = {}) {
         const wantEmail = normalizeEmail(email);
         if (!wantEmail) {
@@ -602,6 +704,7 @@ export function createAccountOpsRunner({
         const effectiveMode = resolveEffectiveMode(mode);
         let remoteLease = null;
         let pulledMeta = null;
+        let resolvedVaultAccount = vaultAccount && typeof vaultAccount === 'object' ? vaultAccount : null;
         let offlineEmergencyUsed = false;
         let uncleanExitWarning = null;
         const vaultClient = effectiveMode === 'server' && typeof getVaultClient === 'function'
@@ -760,16 +863,35 @@ export function createAccountOpsRunner({
                         ifNoneMatch: localMeta?.etag || null,
                         accountIdOrEmail: resolvedAccountId
                     });
+                    let materializedSpec = null;
+                    let effectiveIdentitySha = bundle?.identitySha256 ?? localMeta?.identitySha256 ?? null;
+                    let effectiveCamoufoxVer = bundle?.camoufoxVersion ?? localMeta?.camoufoxVersion ?? null;
                     if (!bundle.notModified) {
-                        materializeDeviceBundle({
+                        const mat = materializeDeviceBundle({
                             profilesDir: effProfilesDir,
                             deviceId: resolvedDeviceId,
                             bundle
+                        });
+                        materializedSpec = bundle.profileSpec || mat?.profileSpec || null;
+                        effectiveIdentitySha = mat?.identitySha256 ?? effectiveIdentitySha;
+                        effectiveCamoufoxVer = mat?.camoufoxVersion ?? effectiveCamoufoxVer;
+                    } else {
+                        materializedSpec = readJsonFileIfExists(path.join(localDevDir, 'profile.json'));
+                    }
+                    if (materializedSpec) {
+                        validatePulledProfileSpecOrThrow({
+                            profileSpec: materializedSpec,
+                            expectedIdentitySha256: effectiveIdentitySha,
+                            expectedCamoufoxVersion: effectiveCamoufoxVer,
+                            installedCamoufoxVersion,
+                            allowVersionMinorDrift
                         });
                     }
                     pulledMeta = {
                         revision: bundle?.revision ?? localMeta?.revision ?? null,
                         etag: bundle?.etag ?? localMeta?.etag ?? null,
+                        identitySha256: effectiveIdentitySha,
+                        camoufoxVersion: effectiveCamoufoxVer,
                         notModified: Boolean(bundle?.notModified)
                     };
                 } catch (pullErr) {
@@ -777,6 +899,8 @@ export function createAccountOpsRunner({
                         pulledMeta = {
                             revision: 0,
                             etag: null,
+                            identitySha256: null,
+                            camoufoxVersion: null,
                             notModified: false,
                             missingOnServer: true
                         };
@@ -787,6 +911,20 @@ export function createAccountOpsRunner({
                             machineId: vaultClient.machineId
                         }).catch(() => {});
                         throw pullErr;
+                    }
+                }
+
+                // Best-effort fetch of non-secret Vault account exit metadata for open-account.mjs SSOT
+                if (!resolvedVaultAccount && typeof vaultClient.getAccount === 'function') {
+                    try {
+                        const acctRes = await vaultClient.getAccount(remoteLease.accountId || wantEmail);
+                        if (acctRes?.account && typeof acctRes.account === 'object') {
+                            resolvedVaultAccount = acctRes.account;
+                        } else if (acctRes && (acctRes.email || acctRes.id)) {
+                            resolvedVaultAccount = acctRes;
+                        }
+                    } catch {
+                        // Non-fatal: proceed with pulledMeta / lease device metadata
                     }
                 }
             }
@@ -847,12 +985,31 @@ export function createAccountOpsRunner({
             }
         }
 
+        const vaultAccountMeta = effectiveMode === 'server' && (remoteLease || resolvedVaultAccount || pulledMeta)
+            ? {
+                email: wantEmail,
+                accountId: remoteLease?.accountId || accountId || resolvedVaultAccount?.id || null,
+                exit_sn: resolvedVaultAccount?.exit?.sn ?? resolvedVaultAccount?.exit_sn ?? null,
+                exit_ip: resolvedVaultAccount?.exit?.ip ?? resolvedVaultAccount?.exit_ip ?? null,
+                exit_org: resolvedVaultAccount?.exit?.org ?? resolvedVaultAccount?.exit_org ?? null,
+                exit_city: resolvedVaultAccount?.exit?.city ?? resolvedVaultAccount?.exit_city ?? null,
+                exit_country: resolvedVaultAccount?.exit?.country ?? resolvedVaultAccount?.exit_country ?? null,
+                primary_device_id: targetProfileId
+                    || resolvedVaultAccount?.device?.primaryNativeProfileId
+                    || resolvedVaultAccount?.primary_device_id
+                    || null,
+                identitySha256: pulledMeta?.identitySha256 ?? null,
+                camoufoxVersion: pulledMeta?.camoufoxVersion ?? null
+            }
+            : null;
+
         const env = buildAccountBrowserEnv({
             baseEnv,
             email: wantEmail,
             nativeProfileId: (nativeProfileId || remoteLease) ? targetProfileId : null,
             profilesDir: effProfilesDir,
-            leaseGuardFile
+            leaseGuardFile,
+            vaultAccountMeta
         });
 
         const cwd = repoRoot && fs.existsSync(repoRoot) ? repoRoot : path.dirname(resolvedScript);

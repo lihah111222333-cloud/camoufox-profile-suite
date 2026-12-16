@@ -45,3 +45,57 @@
 - 任何代码提交自动经 `.githooks/`（`ops/scripts/version-guard.mjs`）递增并绑定主仓唯一版本号 `VERSION`（`1.0.XX`），严禁在子仓内创建嵌套 `.git` 或使用 `--no-verify` 绕过门禁。
 - **工作树回收铁律**：任务提交合并到主分支（`main` / `origin/main`）后，必须立即回收已合并的临时工作树与临时本地分支：核验提交已合入主分支 → `git worktree remove <path>` → `git worktree prune` → `git branch -d <branch>` 删除已合并本地分支 → `git worktree list` 核验仅留主工作树；跨会话联合发布由最后使用者回收，严禁遗留已合并工作树。
 - 生产云端服务运行在 `tp5` `/opt/camoufox-cloud`（`camoufox-cloud-gateway.service`、`camoufox-studio-backend.service`、`camoufox-knockd.service`），更新一律走 `publish-cloud-release.mjs`（含白名单校验、自动备份、语法预检与优雅重启），严禁手工覆盖 `/opt/camoufox-cloud/cloud-server/data/` 或 `.env`。
+
+## 4. 设备验证入口选择（2026-12-15 定）
+
+- 相机扫码/URL 唤起能否进 YouTube 由「YouTube 安装包 associated-domains（`applinks:accounts.google.com`）+ `accounts.google.com/apple-app-site-association`」决定，不由 iOS 版本单独决定。
+- 已核对：YouTube **21.33.6**（MinimumOSVersion 16.0）带 `applinks:accounts.google.com`；AASA 只把 `/devicephoneverification/begin` 给 YouTube appID，Gmail 不在名单且 Gmail app 无该域名。YouTube **20.21.6**（iOS 15 能装的旧版）不接管，相机扫码进 Safari。阈值暂按「iOS 16+ 且 YouTube ≥21.33.6」；更早的 21.x 是否接管未验证。
+- 入口选择：满足上面阈值走 YouTube 内静默验证；其余走浏览器第二 tab 取短信目标——`farm/core/dpv-sms.mjs` 的 `captureSmsTarget`（打开一次性验证 URL → 点 Send SMS → 从 `MTflnb` 响应取 `[目标号码, 正文]`）→ phone-edge 设备池 `sendSmsViaEdge`/`waitSmsResult`。
+- 第二 tab 必须与注册页同浏览器 context、同出口 IP；一次性验证 URL 不要先给相机/Safari 消耗。
+
+## 5. 浏览器会话安全（2026-12-16 定）
+
+- **禁止在 Camoufox / 账号流程仍持有浏览器会话时直接 kill 进程（job kill、SIGKILL）来切换验证方式或中止流程。** 直接 kill 会让浏览器来不及把登录态写回 `storage-state.json`；2026-12-16 实测：`xfhq449311@gmail.com` 的 Gmail upleveling 收码分支被 kill 后，用正确的原生 profile `acct-de1425c59c0b` 重开也变成登录页（storage-state 0 cookie）。
+- 需要中途切换验证方式（收码 → 扫码）时，先让当前步骤正常收尾并执行 `session.stop()` / `AP.saveLoginState`，或使用脚本自带的 HOLD / quit 文件 / gate 优雅退出；不要从外部终止持有浏览器的后台任务。
+- 只有在确认没有活跃浏览器进程、且登录态已保存或可恢复时，才允许关闭或重启 profile。
+
+## 6. reCAPTCHA 图片题的两种形态（2026-12-16 用户确认）
+
+- **静态题**：按题干选出所有含目标物的格子，选完后直接点 Next / Verify（无匹配可点 Skip）；点击格子不会换图。
+- **动态题**：点击匹配格后该格会换新图，需要继续识别并点新出现的匹配格，直到没有匹配格，再点 Next / Verify；不能按最初截图一次性点完。
+- 自动解题前先判断题型：静态题不要循环点同一批格子，动态题不能只按第一张图一次点选。页面提示和图片是否刷新是判据。
+
+## 7. 同一出口 IP 建号上限（2026-12-16 用户定）
+
+- **同一实际出口 IP，滚动 7 天内最多成功创建 2 个 Google 账号**；第 3 个必须换出口 IP。按 `exitIp` 判断，不按隧道 SN 判断。
+- 计数口径：成功进入 `final` 的账号；同一账号多行只算一次。失败、未 final 的尝试不算账号数。
+- 已达到 2 个的 IP，不能用 `ALLOW_USED_EXIT=1` 或换隧道 SN 绕过；换 SN 后仍看实际出口 IP。
+- 记录在 `ops/docs/ACCOUNT-IP-LOCK.md`；`batch_sms.mjs` 在选出口时执行该上限。
+
+## 8. 同一手机设备成功验证上限（2026-12-16 实测校正）
+
+- **同一实际手机设备，滚动 7 天内最多 2 次成功验证**；第 3 次必须换设备。计数按成功验证次数，不按不同账号数；同一账号的注册 crossflow 和 Antigravity 验证各算 1 次。
+- 实测：`F2MTV20PHG03` 对 `bisn555623` 成功 2 次（注册 crossflow + Antigravity），第 3 次用于 `ixiz774116` 时 Google 报设备验证次数过多。因此按「最多 2 次成功验证」执行，不按「最多 2 个不同账号」执行。
+- 验证通过必须写入 `page_advanced` 事件，带 `device_id`、`run_id`、`flow_type`、`reason=verified`、`occurred_at`；失败/配额继续写 `quota`。
+- 一个 run 可能中途换过设备，设备成功数以 `page_advanced` 事件为准，不以 run 的最终状态推断。
+
+## 9. 原出口丢失后的换绑（2026-12-16 用户定）
+
+- 账号原隧道/IP 已经不可用时，允许换到**同国家、同城市**的活跃出口；运营商可以不同，同运营商优先。原隧道仍可用时不换。
+- 候选优先从已有活跃隧道中找；没有时可以从**在线且未开隧道**的设备里找，必要时新开隧道。必须实际探测出口 ISP/城市，不以设备 SIM 运营商代替。
+- 换绑只换一次；账本写 `exit-rebind`，保留旧 `prevExit/prevIp/prevOrg/prevCity`。换绑后该账号后续统一走新出口。
+- 换绑的新 IP 仍要遵守「同一出口 IP 滚动 7 天最多 2 个账号」；同城不等于可以复用该 IP。
+- 新出口必须在线、真实出口稳定、且未被其他账号占用；换绑后同步更新该账号的 Antigravity token 记录里的 `exit`。
+
+## 10. 并行运行资源排他锁（2026-12-16 用户定）
+
+- 同一主机上并行跑多个建号/验证任务时，统一使用 `farm/core/resource-lock.mjs` 的原子文件租约锁；当前主机没有 Redis 依赖，单机用文件锁即可，锁目录默认 `farm/state/locks`。
+- 出口锁必须同时覆盖 `tunnel:<SN>` 和 `exit-ip:<实际 IP>`，并行任务不能共用同一隧道或同一实际出口 IP。
+- SMS 设备锁使用同一命名空间 `sms-device:<device_id>`，发码和接码路径共用；同一设备不能同时被两个任务占用，也不能同时用于发码和接码。
+- 锁有 TTL，持有进程异常退出后按 TTL 或本机 PID 存活检查回收；正常结束在 `finally` 释放。
+- 多主机部署时保留 `acquireResource / acquireResources / releaseResources` 接口，把存储层替换为 Redis `SET NX PX` 或等价实现。
+
+## 11. Gmail 收码号码筛选（2026-12-16 用户定）
+
+- 号码只要求过去 48 小时内有真实来件（`RECEIVE_FRESH_H`，默认 48）。
+- 不把「30 天内收过 Google 验证码」作为排除条件；Google 验证码历史只记录，不用于淘汰号码。

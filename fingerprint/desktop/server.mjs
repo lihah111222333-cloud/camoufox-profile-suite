@@ -612,6 +612,7 @@ import {
     acquireProfileLease,
     acquireProfileDeletionStaging,
     assertProfileLease,
+    assertProfileLeaseIdle,
     inspectProfileForDeletion,
     stageProfileDeletion,
     removeStagedProfileDeletions,
@@ -6523,7 +6524,8 @@ async function buildCamoufoxLaunchBundle({
         // preserve stock Firefox network.http.referer.XOriginTrimmingPolicy = 0)
         'network.cookie.cookieBehavior': 5,
         'privacy.partition.network_state': true,
-        'privacy.bounceTrackingProtection.mode': 1,
+        'privacy.purge_trackers.enabled': false,
+        'privacy.bounceTrackingProtection.mode': 0,
         'network.http.referer.defaultPolicy': 2,
         'network.http.referer.defaultPolicy.pbmode': 2,
         // Peripheral & host screen-capture isolation (keep stock Firefox 159 WebIDL for Gamepad, Sensors, WebMIDI)
@@ -7206,6 +7208,27 @@ function syncDiskProfileMetadata(profilesDir, profile, preset, geoLocale, proxy 
         ensureProfileStorage(profile.id, profilesDir);
         const current = readProfileMetadata(location);
         if (current) {
+            const isImmutableLocked = Boolean(
+                Number(current.schemaVersion || 0) >= 2
+                || (current.immutable && typeof current.immutable === 'object' && !Array.isArray(current.immutable))
+                || current.vaultManaged === true
+            );
+            if (isImmutableLocked) {
+                if (proxy === undefined) return;
+                const nextMeta = {
+                    ...current,
+                    proxy: proxy && proxy.kind !== 'wireguard' && proxy.host && proxy.port
+                        ? {
+                            server: `${proxy.kind}://${proxy.host}:${proxy.port}`,
+                            username: proxy.username || undefined,
+                            password: proxy.password || undefined
+                        }
+                        : null,
+                    updatedAt: new Date().toISOString()
+                };
+                writeProfileMetadata(path.join(location.profileDir, 'profile.json'), nextMeta);
+                return;
+            }
             const nextMeta = {
                 ...current,
                 os: preset.os,
@@ -9585,6 +9608,46 @@ function clampXulStoreWindowBounds(browserDataDir, outerW, outerH) {
 }
 
 async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir, networkConfig = {}, projectName = '', options = {}) {
+    // Line A safety guardrail: never launch Account Vault managed (`acct-*` / `vaultManaged: true`)
+    // profiles directly through Line A `browser-data` — route through Account Manager / unified launcher.
+    const rawProfileId = String(profile?.id || '').trim();
+    let diskProfileMeta = null;
+    if (rawProfileId && profilesDir) {
+        try {
+            const loc = locateProfile(rawProfileId, profilesDir, true);
+            diskProfileMeta = readProfileMetadata(loc);
+        } catch {
+            diskProfileMeta = null;
+        }
+    }
+    if (
+        rawProfileId.startsWith('acct-')
+        || profile?.vaultManaged === true
+        || diskProfileMeta?.vaultManaged === true
+    ) {
+        throw new RpcError(
+            409,
+            `环境 ${rawProfileId || profile?.name || ''} 属于 Account Vault 托管账号设备，禁止通过 Line A browser-data 直接启动；请前往「账号管理 (Account Manager)」或使用统一启动器打开。`,
+            'vault_managed_profile_blocked'
+        );
+    }
+    // Fail-fast lease check if caller has not already acquired a profile lease
+    if (!options?.profileLease && rawProfileId && profilesDir) {
+        try {
+            assertProfileLeaseIdle(locateProfile(rawProfileId, profilesDir, true));
+        } catch (leaseErr) {
+            if (
+                leaseErr?.code === 'ERR_CAMOUFOX_PROFILE_BUSY'
+                || leaseErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+            ) {
+                throw new RpcError(
+                    409,
+                    `环境 #${profile?.serial_number || profile?.name || rawProfileId} 正在被其他会话占用（${leaseErr.message}），已阻止双开。`,
+                    'profile_lease_busy'
+                );
+            }
+        }
+    }
     const effectiveStrictNoDirect = options?.strictNoDirectEgress !== undefined
         ? Boolean(options.strictNoDirectEgress)
         : STRICT_NO_DIRECT_EGRESS;
@@ -9640,7 +9703,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         const prefsJsPath = path.join(browserDataDir, 'prefs.js');
         if (fs.existsSync(prefsJsPath)) {
             const rawPrefs = fs.readFileSync(prefsJsPath, 'utf8');
-            const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
+            const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|purge_trackers\.|bounceTrackingProtection\.)|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
             const cleanedPrefs = stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex);
             if (cleanedPrefs !== rawPrefs) {
                 writePrivateFile(prefsJsPath, cleanedPrefs, { requireOwner: true });
@@ -10018,6 +10081,15 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         ? brandedSettled.value
         : { executable: browser.executable, appPath: null, icnsPath: null };
     let sessionRegistered = false;
+    let ownedProfileLease = null;
+    const releaseOwnedProfileLease = () => {
+        if (!ownedProfileLease) return;
+        const leaseToRelease = ownedProfileLease;
+        ownedProfileLease = null;
+        try {
+            releaseProfileLease(leaseToRelease);
+        } catch { /* ignore */ }
+    };
     try {
         // Fail-closed: if this profile is configured with a proxy, NEVER allow a direct fallback that leaks local IP!
         if (proxy && proxy.host && proxy.port && !relay) {
@@ -10311,6 +10383,25 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             trafficRecorder = null;
         }
 
+        // Acquire profile lease after traffic rotation (which transiently acquires it) if not already held by caller
+        if (!options?.profileLease && rawProfileId && profilesDir) {
+            try {
+                ownedProfileLease = acquireProfileLease(locateProfile(rawProfileId, profilesDir, true));
+            } catch (leaseErr) {
+                if (
+                    leaseErr?.code === 'ERR_CAMOUFOX_PROFILE_BUSY'
+                    || leaseErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+                ) {
+                    throw new RpcError(
+                        409,
+                        `环境 #${profile?.serial_number || profile?.name || rawProfileId} 租约已被占用（${leaseErr.message}），已阻止双开。`,
+                        'profile_lease_busy'
+                    );
+                }
+                throw leaseErr;
+            }
+        }
+
         const effectiveDisplay = typeof options?.display === 'string' && /^:[0-9]+(?:\.[0-9]+)?$/.test(options.display.trim())
             ? options.display.trim()
             : null;
@@ -10504,6 +10595,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
                 pinnedRelays.delete(profile.id);
             }
             try { relay?.close(); } catch { /* ignore */ }
+            releaseOwnedProfileLease();
         };
 
         session.flushLiveSessionTabsNow = flushLiveSessionTabsNow;
@@ -11926,6 +12018,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         if (!sessionRegistered) {
             try { telemetryObserver?.detach?.(); } catch { /* ignore */ }
             try { relay?.close(); } catch { /* ignore */ }
+            releaseOwnedProfileLease();
         }
         throw err;
     }

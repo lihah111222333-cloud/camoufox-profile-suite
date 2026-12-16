@@ -136,12 +136,14 @@ export async function verifyQrWithPlugin(opts = {}) {
   const ctrlBase = opts.ctrlBase || DEFAULT_CTRL;
   const edgeBase = opts.edgeBase || DEFAULT_EDGE;
   if (!qrUrl) return { ok: false, reason: 'no-qr' };
+  let sv2Url = ctrlBase + '/sv2?url=' + encodeURIComponent(qrUrl);
+  if (opts.sv2Query) sv2Url += '&' + opts.sv2Query;
   const ping = await readJson(ctrlBase + '/ping', {}, 5000);
   if (!ping.json || ping.json.ok !== true) {
     log('YTVerify 控制面不可用: ' + (ping.text || '').slice(0, 80));
     return { ok: false, reason: 'plugin_unavailable' };
   }
-  const started = await readJson(ctrlBase + '/sv2?url=' + encodeURIComponent(qrUrl), {}, 15000);
+  const started = await readJson(sv2Url, {}, 15000);
   if (!started.json || started.json.ok !== true) {
     log('sv2 启动失败: ' + (started.text || '').slice(0, 120));
     return { ok: false, reason: 'sv2-start-failed' };
@@ -202,7 +204,7 @@ export async function verifyGmailUpleveling(opts = {}) {
 
   if (atSelection) {
     log('Gmail upleveling selection，点击手机验证入口');
-    const clicked = await clickFirst(page, [/Verify your phone number/i, /Scan QR code/i]);
+    const clicked = await clickFirst(page, [/Scan QR code/i, /Verify your phone number/i]);
     if (!clicked) return { ok: false, reason: 'no-verify-option', path };
     const qrDeadline = Date.now() + 60000;
     while (Date.now() < qrDeadline) {
@@ -225,7 +227,7 @@ export async function verifyGmailUpleveling(opts = {}) {
   }
   log('QR 已解码，交给 YTVerify /sv2');
 
-  const pr = await verifyQrWithPlugin({ qrUrl, ctrlBase, edgeBase, log, timeoutMs: opts.pluginTimeoutMs, onSms: opts.onSms });
+  const pr = await verifyQrWithPlugin({ qrUrl, ctrlBase, edgeBase, log, timeoutMs: opts.pluginTimeoutMs, sv2Query: opts.sv2Query, onSms: opts.onSms });
   if (!pr.ok) return pr;
 
   log('sv2 done，等待 Gmail 进入收件箱');
@@ -236,7 +238,7 @@ export async function verifyGmailUpleveling(opts = {}) {
     const text = String(await page.evaluate(() => (document.body ? document.body.innerText : '')).catch(() => ''));
     if (/\/mail\/u\//.test(path)) return { ok: true, reason: 'inbox', path, qrVerified: true };
     if (/used too many times for verification|Try using another device to verify/i.test(text)) return { ok: false, reason: 'device-quota', path };
-    if (/couldn't verify your info|Something went wrong and we couldn't verify/i.test(text)) return { ok: false, reason: 'verify-failed', path };
+    if (/couldn['’]t verify your info|Something went wrong and we couldn['’]t verify/i.test(text)) return { ok: false, reason: 'verify-failed', path };
     if (/devicephoneverification\/error/i.test(path)) return { ok: false, reason: 'verify-error', path };
   }
   return { ok: false, reason: 'inbox-not-reached', path };

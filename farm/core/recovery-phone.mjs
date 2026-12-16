@@ -63,20 +63,19 @@ export async function allocateFreshNumber(log) {
     for (let i = 1; i <= tries; i += 1) {
         const lease = pickLease(await edgeJson('POST', '/api/v1/sms/pool/allocate', { country: POOL_COUNTRY, ttl_seconds: 900 }));
         if (!lease) { log('  第 ' + i + ' 次取号失败'); await sleep(4000); continue; }
-        const m = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=10', null, 30000);
+        const m = await edgeJson('GET', '/api/v1/sms/messages?device_id=' + encodeURIComponent(lease.phone) + '&message_type=received&limit=100', null, 30000);
         const msgs = (m && m.messages) || [];
         const newest = msgs.map((x) => String(x.created_at || '')).sort().pop() || '';
         const ageH = newest ? (Date.now() - Date.parse(newest)) / 3600000 : Infinity;
-        // 近期收过 Google 验证码的号要排除：一个号验证过一个 Google 账号后，Google 就不再让它验证别的号
+        // 只要求号码在 RECEIVE_FRESH_H 小时内有真实来件；不再把「近期收过 Google 验证码」作为排除条件。
         const g = msgs.find((x) => /google/i.test(String(x.message_text || '') + ' ' + String(x.contact_number || '')));
         const gAgeD = g ? (Date.now() - Date.parse(String(g.created_at || ''))) / 86400000 : Infinity;
         const stale = !(Number.isFinite(ageH) && ageH <= Number(process.env.RECEIVE_FRESH_H || 48));
-        const burnt = Boolean(g) && gAgeD <= Number(process.env.RECEIVE_GOOGLE_COOLDOWN_D || 30);
         // 已经绑成某个账号「恢复手机号」的号码专号专用，不再分配给别的账号
         const reserved = recoveryPhones().has(String(lease.phone));
-        log('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (burnt ? ' | ' + gAgeD.toFixed(1) + ' 天内收过 Google 验证码，排除' : '') + (reserved ? ' | 已是别的账号的恢复手机号，排除' : ''));
-        recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : burnt ? 'skipped-google-used' : reserved ? 'skipped-recovery-phone' : 'ok' });
-        if (!stale && !burnt && !reserved) return lease;
+        log('  取到 ' + lease.phone + ' | 历史来件 ' + msgs.length + ' 条 | 最近一条 ' + (newest || '无') + (Number.isFinite(ageH) ? '（' + ageH.toFixed(1) + ' 小时前）' : '') + (Number.isFinite(gAgeD) ? ' | 最近 Google 验证码 ' + gAgeD.toFixed(1) + ' 天前' : '') + (reserved ? ' | 已是别的账号的恢复手机号，排除' : ''));
+        recordPhone({ kind: 'receive', stage: 'allocate', phone: lease.phone, device_id: lease.device_id, lastInbound: newest || '', googleCodeDaysAgo: Number.isFinite(gAgeD) ? Number(gAgeD.toFixed(1)) : null, result: stale ? 'skipped-stale' : reserved ? 'skipped-recovery-phone' : 'ok' });
+        if (!stale && !reserved) return lease;
         await releaseNumber(lease, 'cancelled', log);
     }
     // 都不新鲜：再取一个直接用（取号是随机的，拿不回刚退掉的那个）

@@ -7,6 +7,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -19,9 +20,31 @@ import {
     DEFAULT_LEASE_TTL_SEC,
     DEVICE_SYNC_EXCLUDED_TOP_DIRS,
     FORBIDDEN_EVENT_SECRET_KEYS,
+    PROFILE_SPEC_SCHEMA_VERSION,
     VAULT_API_PREFIX,
-    VAULT_ERROR_CODES
+    VAULT_ERROR_CODES,
+    computeProfileIdentitySha256
 } from './account-vault-contract.mjs';
+
+const require = createRequire(import.meta.url);
+
+let cachedCamoufoxVersionSafe = undefined;
+function detectInstalledCamoufoxVersionSafe() {
+    const envVer = String(process.env.CAMOUFOX_INSTALLED_VERSION || '').trim();
+    if (envVer) return envVer;
+    if (cachedCamoufoxVersionSafe !== undefined) return cachedCamoufoxVersionSafe;
+    let found = null;
+    try {
+        const pinPath = require.resolve('camoufox/dist/data-files/browser-pin.json');
+        const pin = JSON.parse(fs.readFileSync(pinPath, 'utf8'));
+        const v = String(pin?.version || pin?.tag || '').trim().replace(/^v/i, '');
+        if (v) found = v;
+    } catch {
+        // optional in minimal environments
+    }
+    cachedCamoufoxVersionSafe = found;
+    return found;
+}
 
 const SAFE_DEVICE_ID_RE = /^[a-zA-Z0-9._-]{3,128}$/;
 const EXCLUDED_TOP_DIRS_SET = new Set(DEVICE_SYNC_EXCLUDED_TOP_DIRS.map((d) => String(d)));
@@ -250,15 +273,32 @@ export function packLocalDeviceForUpload(profileDir) {
     };
     const contentSha256 = sha256Hex(canonicalJsonStringify(payload));
     const specSha256 = profileSpec ? sha256Hex(canonicalJsonStringify(profileSpec)) : null;
+    const identitySha256 = profileSpec ? computeProfileIdentitySha256(profileSpec) : null;
+    const specSchemaVersion = profileSpec
+        ? (Number(profileSpec.schemaVersion) || (profileSpec.immutable && typeof profileSpec.immutable === 'object' ? PROFILE_SPEC_SCHEMA_VERSION : 1))
+        : null;
+    const rawCamoufoxVersion = profileSpec?.immutable?.camoufoxRelease
+        ?? profileSpec?.camoufoxVersion
+        ?? profileSpec?.camoufoxRelease
+        ?? (profileSpec?.immutable?.firefoxMajor !== undefined && profileSpec?.immutable?.firefoxMajor !== null
+            ? String(profileSpec.immutable.firefoxMajor)
+            : null)
+        ?? detectInstalledCamoufoxVersionSafe();
+    const camoufoxVersion = rawCamoufoxVersion ? String(rawCamoufoxVersion).trim() : null;
 
     return {
         profileSpec,
         storageState,
         goodStorageState,
         contentSha256,
-        specSha256
+        specSha256,
+        identitySha256,
+        specSchemaVersion,
+        camoufoxVersion
     };
 }
+
+export const packageDeviceForUpload = packLocalDeviceForUpload;
 
 export function verifyBundleIntegrityOrThrow(bundle) {
     if (!bundle || typeof bundle !== 'object') {
@@ -316,6 +356,8 @@ export function verifyBundleIntegrityOrThrow(bundle) {
         const deletedSpec = JSON.parse(JSON.stringify(profileSpec));
         delete deletedSpec.profileDir;
         delete deletedSpec.storageStatePath;
+        const deletedNoHashes = JSON.parse(JSON.stringify(deletedSpec));
+        delete deletedNoHashes.hashes;
         const emptyPathSpec = JSON.parse(JSON.stringify(profileSpec));
         emptyPathSpec.profileDir = '';
         emptyPathSpec.storageStatePath = '';
@@ -324,6 +366,8 @@ export function verifyBundleIntegrityOrThrow(bundle) {
             sha256Hex(JSON.stringify(profileSpec)),
             sha256Hex(canonicalJsonStringify(deletedSpec)),
             sha256Hex(JSON.stringify(deletedSpec)),
+            sha256Hex(canonicalJsonStringify(deletedNoHashes)),
+            sha256Hex(JSON.stringify(deletedNoHashes)),
             sha256Hex(canonicalJsonStringify(emptyPathSpec)),
             sha256Hex(JSON.stringify(emptyPathSpec))
         ]);
@@ -331,6 +375,18 @@ export function verifyBundleIntegrityOrThrow(bundle) {
             throw Object.assign(new Error('设备包完整性校验失败 (specSha256 mismatch)'), {
                 status: 422,
                 code: 'vault_bundle_integrity_failed'
+            });
+        }
+    }
+    if (profileSpec && bundle.identitySha256 !== undefined && bundle.identitySha256 !== null && bundle.identitySha256 !== '') {
+        const expectedIdentity = assertValidHexSha(bundle.identitySha256, 'identitySha256');
+        const computedIdentity = computeProfileIdentitySha256(profileSpec);
+        if (!computedIdentity || computedIdentity !== expectedIdentity) {
+            throw Object.assign(new Error('设备包完整性校验失败 (identitySha256 mismatch)'), {
+                status: 422,
+                code: 'vault_bundle_integrity_failed',
+                expectedIdentitySha256: expectedIdentity,
+                actualIdentitySha256: computedIdentity
             });
         }
     }
@@ -403,11 +459,26 @@ export function materializeDeviceBundle({ profilesDir, deviceId, bundle, forceOv
         }
     }
 
+    const resolvedIdentitySha256 = bundle.identitySha256
+        ?? (bundle.profileSpec ? computeProfileIdentitySha256(bundle.profileSpec) : null);
+    const resolvedSpecSchemaVersion = bundle.specSchemaVersion
+        ?? (bundle.profileSpec
+            ? (Number(bundle.profileSpec.schemaVersion) || (bundle.profileSpec.immutable && typeof bundle.profileSpec.immutable === 'object' ? PROFILE_SPEC_SCHEMA_VERSION : 1))
+            : null);
+    const resolvedCamoufoxVersion = bundle.camoufoxVersion
+        ?? bundle.profileSpec?.immutable?.camoufoxRelease
+        ?? bundle.profileSpec?.camoufoxVersion
+        ?? bundle.profileSpec?.camoufoxRelease
+        ?? null;
+
     const meta = {
         deviceId: safeId,
         revision: bundle.revision ?? null,
         etag: bundle.etag ?? null,
         specSha256: bundle.specSha256 ?? null,
+        identitySha256: resolvedIdentitySha256 ?? null,
+        specSchemaVersion: resolvedSpecSchemaVersion ?? null,
+        camoufoxVersion: resolvedCamoufoxVersion ?? null,
         snapshotSha256: bundle.snapshotSha256 ?? null,
         goodSnapshotSha256: bundle.goodSnapshotSha256 ?? null,
         materializedAt: new Date().toISOString()
@@ -478,6 +549,9 @@ export function materializeDeviceBundle({ profilesDir, deviceId, bundle, forceOv
         profileSpec: rewrittenSpec,
         revision: meta.revision,
         etag: meta.etag,
+        identitySha256: meta.identitySha256,
+        specSchemaVersion: meta.specSchemaVersion,
+        camoufoxVersion: meta.camoufoxVersion,
         preservedLocalGoodState
     };
 }
@@ -949,9 +1023,18 @@ export function createAccountVaultClient({
             err.status = resp.status;
             err.code = parsed?.code || (resp.status === 401 ? VAULT_ERROR_CODES.UNAUTHORIZED : 'vault_request_failed');
             if (parsed?.holder !== undefined) err.holder = parsed.holder;
+            if (parsed?.conflictKey !== undefined) err.conflictKey = parsed.conflictKey;
             if (parsed?.warning !== undefined) err.warning = parsed.warning;
             if (parsed?.expectedRevision !== undefined) err.expectedRevision = parsed.expectedRevision;
             if (parsed?.actualRevision !== undefined) err.actualRevision = parsed.actualRevision;
+            if (parsed?.expectedIdentitySha256 !== undefined) err.expectedIdentitySha256 = parsed.expectedIdentitySha256;
+            if (parsed?.incomingIdentitySha256 !== undefined) err.incomingIdentitySha256 = parsed.incomingIdentitySha256;
+            if (parsed?.expectedCamoufoxVersion !== undefined) err.expectedCamoufoxVersion = parsed.expectedCamoufoxVersion;
+            if (parsed?.installedCamoufoxVersion !== undefined) err.installedCamoufoxVersion = parsed.installedCamoufoxVersion;
+            if (parsed?.prevGoodCount !== undefined) err.prevGoodCount = parsed.prevGoodCount;
+            if (parsed?.existingGoodCookieCount !== undefined) err.existingGoodCookieCount = parsed.existingGoodCookieCount;
+            if (parsed?.incomingGoodCount !== undefined) err.incomingGoodCount = parsed.incomingGoodCount;
+            if (parsed?.incomingCookieCount !== undefined) err.incomingCookieCount = parsed.incomingCookieCount;
             if (resp.status === 502 || resp.status === 504) {
                 err.isNetworkError = true;
             }
@@ -1054,6 +1137,11 @@ export function createAccountVaultClient({
         return normalized;
     }
 
+    async function getAccount(accountIdOrEmail) {
+        const id = encodeURIComponent(String(accountIdOrEmail || '').trim());
+        return doRawRequest(`/accounts/${id}`, { method: 'GET' });
+    }
+
     async function ingestAccount(payload = {}) {
         return doRawRequest('/accounts/ingest', {
             method: 'POST',
@@ -1134,6 +1222,69 @@ export function createAccountVaultClient({
         });
     }
 
+    async function acquireResourceLeases({
+        keys = [],
+        ttlSec = 600,
+        holderPid = process.pid,
+        meta = {},
+        holderActor = undefined,
+        actor = undefined,
+        holderHostname = undefined,
+        hostname = undefined,
+        machineId = undefined
+    } = {}) {
+        const resolvedMachineId = machineId || effectiveMachineId;
+        const resolvedHostname = holderHostname || hostname || os.hostname();
+        const resolvedActor = holderActor || actor;
+        return doRawRequest('/resources/acquire', {
+            method: 'POST',
+            body: {
+                keys: Array.isArray(keys) ? keys : [keys].filter(Boolean),
+                ttlSec,
+                holderPid,
+                pid: holderPid,
+                holderMachineId: resolvedMachineId,
+                machineId: resolvedMachineId,
+                holderHostname: resolvedHostname,
+                hostname: resolvedHostname,
+                ...(resolvedActor ? { holderActor: resolvedActor, actor: resolvedActor } : {}),
+                meta: meta && typeof meta === 'object' ? meta : {}
+            }
+        });
+    }
+
+    async function heartbeatResourceLeases({
+        leases = [],
+        ttlSec = 600,
+        machineId = undefined
+    } = {}) {
+        const resolvedMachineId = machineId || effectiveMachineId;
+        return doRawRequest('/resources/heartbeat', {
+            method: 'POST',
+            body: {
+                leases: Array.isArray(leases) ? leases : [],
+                ttlSec,
+                holderMachineId: resolvedMachineId,
+                machineId: resolvedMachineId
+            }
+        });
+    }
+
+    async function releaseResourceLeases({
+        leases = [],
+        machineId = undefined
+    } = {}) {
+        const resolvedMachineId = machineId || effectiveMachineId;
+        return doRawRequest('/resources/release', {
+            method: 'POST',
+            body: {
+                leases: Array.isArray(leases) ? leases : [],
+                holderMachineId: resolvedMachineId,
+                machineId: resolvedMachineId
+            }
+        });
+    }
+
     async function pullDeviceBundle(deviceId, { ifNoneMatch = null, accountIdOrEmail = null } = {}) {
         const safeId = sanitizeDeviceIdOrThrow(deviceId);
         const qs = new URLSearchParams();
@@ -1164,13 +1315,21 @@ export function createAccountVaultClient({
 
     async function pushDeviceBundle(deviceId, payload = {}) {
         const safeId = sanitizeDeviceIdOrThrow(deviceId);
+        const computedIdentitySha = payload.identitySha256 !== undefined
+            ? payload.identitySha256
+            : (payload.profileSpec ? computeProfileIdentitySha256(payload.profileSpec) : undefined);
+        const body = {
+            ...payload,
+            deviceId: safeId,
+            machineId: payload.machineId || effectiveMachineId,
+            ...(computedIdentitySha !== undefined ? { identitySha256: computedIdentitySha } : {}),
+            ...(payload.allowIdentityMigration !== undefined ? { allowIdentityMigration: Boolean(payload.allowIdentityMigration) } : {}),
+            ...(payload.camoufoxVersion !== undefined ? { camoufoxVersion: payload.camoufoxVersion } : {}),
+            ...(payload.rejectOnGoodDowngrade !== undefined ? { rejectOnGoodDowngrade: Boolean(payload.rejectOnGoodDowngrade) } : {})
+        };
         return doRawRequest(`/devices/${encodeURIComponent(safeId)}/bundle`, {
             method: 'POST',
-            body: {
-                ...payload,
-                deviceId: safeId,
-                machineId: payload.machineId || effectiveMachineId
-            }
+            body
         });
     }
 
@@ -1404,6 +1563,7 @@ export function createAccountVaultClient({
         serverUrl: effectiveServerUrl,
         isConfigured: () => Boolean(effectiveServerUrl),
         whoami,
+        getAccount,
         listAccounts,
         getOfflineCachedAccounts,
         ingestAccount,
@@ -1414,6 +1574,9 @@ export function createAccountVaultClient({
         heartbeatLease,
         releaseLease,
         forceReleaseLease,
+        acquireResourceLeases,
+        heartbeatResourceLeases,
+        releaseResourceLeases,
         pullDeviceBundle,
         pushDeviceBundle,
         enqueuePendingUpload,

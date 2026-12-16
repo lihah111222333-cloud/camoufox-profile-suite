@@ -741,6 +741,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               <input
                 type="radio"
                 name="vaultMode"
+                style={{ width: 14, height: 14, padding: 0, margin: 0, flex: "0 0 auto" }}
                 checked={vaultModeDraft === "local"}
                 onChange={() => setVaultModeDraft("local")}
               />
@@ -750,6 +751,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               <input
                 type="radio"
                 name="vaultMode"
+                style={{ width: 14, height: 14, padding: 0, margin: 0, flex: "0 0 auto" }}
                 checked={vaultModeDraft === "server"}
                 onChange={() => setVaultModeDraft("server")}
               />

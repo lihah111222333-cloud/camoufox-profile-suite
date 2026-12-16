@@ -1,4 +1,4 @@
-// rebind-exit.mjs —— 原隧道长时间不可用时，给账号换一条「同运营商、同城市」的新隧道（只换一次、单独记账）
+// rebind-exit.mjs —— 原隧道长时间不可用时，给账号换一条「同城市、同国家」的新隧道；运营商可以不同，同运营商优先（只换一次、单独记账）
 //
 // 用法:
 //   V_EMAIL=xxx node ops/scripts/rebind-exit.mjs            只列出候选，不改账本
@@ -8,7 +8,7 @@
 // 规则:
 //   1) 原隧道现在「可用」就不换：可用 = 通，且出口还是建号时的运营商和城市。同一台设备可能自己换了运营商
 //      （kzw373718 实测 Viettel → VNPT），那种情况和不通一样，按换出口处理
-//   2) 候选必须同时满足：设备在线、真连两次出口一致、没被别的账号用过、运营商 / 城市 / 国家和建号时一致
+//   2) 候选必须同时满足：设备在线、真连两次出口一致、没被别的账号用过、城市 / 国家和建号时一致（运营商可不同）
 //   3) 换完之后账本里的 exit / exitIp / exitOrg / exitCity 指向新隧道，旧值留在同一行的 prev 字段里；
 //      之后 open-account / keepalive 按新隧道走。一个号只建议换一次 —— 昨天两个号出事都是短时间反复换出口。
 //   4) 原隧道失联不满 24 小时、或者原隧道其实还可用（比如地址一直在跳），要换都得加 --force
@@ -85,13 +85,33 @@ for (const t of cands.slice(0, 40)) {
   if (b !== a) continue;
   const meta = await AP.exitMeta(a);
   if (!meta) continue;
-  const same = String(meta.org).toLowerCase() === want.org.toLowerCase() && String(meta.city).toLowerCase() === want.city.toLowerCase() && String(meta.country).toLowerCase() === want.country.toLowerCase();
-  log('  ' + (same ? '候选' : '不符') + ' ' + t.sn + ' → ' + a + ' | ' + meta.org + ' / ' + meta.city);
-  if (same) { ok.push({ sn: t.sn, ip: a, ...meta }); if (ok.length >= 3) break; }
+  const sameCity = String(meta.city).toLowerCase() === want.city.toLowerCase() && String(meta.country).toLowerCase() === want.country.toLowerCase();
+  const sameOrg = sameCity && String(meta.org).toLowerCase() === want.org.toLowerCase();
+  log('  ' + (sameCity ? ('候选' + (sameOrg ? '(同运营商)' : '(同城不同运营商)')) : '不符') + ' ' + t.sn + ' → ' + a + ' | ' + meta.org + ' / ' + meta.city);
+  if (sameCity) { ok.push({ sn: t.sn, ip: a, ...meta, sameOrg }); if (ok.length >= 6) break; }
 }
-if (!ok.length) { log('没有找到同运营商同城市的可用出口，不换'); process.exit(4); }
-if (!APPLY) { log('以上为候选（未改账本）。确认换就加 --apply，会取第一条'); process.exit(0); }
+if (!ok.length) { log('没有找到同城市可用出口，不换'); process.exit(4); }
+ok.sort((a, b) => Number(Boolean(b.sameOrg)) - Number(Boolean(a.sameOrg)));
+if (!APPLY) { log('以上为候选（未改账本）。确认换就加 --apply，会取第一条（同运营商优先）'); process.exit(0); }
 const pick = ok[0];
-fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: EMAIL, event: 'exit-rebind', exit: pick.sn, exitIp: pick.ip, exitOrg: pick.org, exitCity: pick.city, exitRegion: pick.region, exitCountry: pick.country, prevExit: acct.exit, prevIp: acct.exitIp, prevOrg: want.org, prevCity: want.city, note: '原隧道失联' + (lostH !== null ? ' ' + lostH.toFixed(1) + ' 小时' : '') + '，人工决定换同运营商同城市出口' }) + '\n', { mode: 0o600 });
+fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: EMAIL, event: 'exit-rebind', exit: pick.sn, exitIp: pick.ip, exitOrg: pick.org, exitCity: pick.city, exitRegion: pick.region, exitCountry: pick.country, prevExit: acct.exit, prevIp: acct.exitIp, prevOrg: want.org, prevCity: want.city, note: '原隧道失联' + (lostH !== null ? ' ' + lostH.toFixed(1) + ' 小时' : '') + '，人工决定换同城市出口（同运营商优先）' }) + '\n', { mode: 0o600 });
+// 同步最新 Antigravity token 的 exit，后续验证/OAuth 才能按新隧道打开。
+try {
+  const TFILE = ROOT + '/farm/state/antigravity-tokens.jsonl';
+  if (fs.existsSync(TFILE)) {
+    const lines = fs.readFileSync(TFILE, 'utf8').split('\n');
+    let lastIdx = -1;
+    for (let i = 0; i < lines.length; i += 1) {
+      try { const j = JSON.parse(lines[i]); if (j && String(j.email || '').toLowerCase() === EMAIL.toLowerCase()) lastIdx = i; } catch { /* skip */ }
+    }
+    if (lastIdx >= 0) {
+      const j = JSON.parse(lines[lastIdx]);
+      j.exit = pick.sn;
+      lines[lastIdx] = JSON.stringify(j);
+      fs.writeFileSync(TFILE, lines.join('\n'), { mode: 0o600 });
+      log('已同步最新 Antigravity token 的 exit → ' + pick.sn);
+    }
+  }
+} catch (e) { log('同步 Antigravity token exit 失败: ' + String((e && e.message) || e).slice(0, 120)); }
 if (lost[EMAIL]) { delete lost[EMAIL]; try { fs.writeFileSync(LOST_FILE, JSON.stringify(lost, null, 1), { mode: 0o600 }); } catch { /* ignore */ } }
 log('已换：' + acct.exit + ' / ' + acct.exitIp + ' → ' + pick.sn + ' / ' + pick.ip + '（' + pick.org + ' / ' + pick.city + '），账本已记 exit-rebind');

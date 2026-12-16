@@ -11,6 +11,7 @@
 // 追踪（SIGNUP_TRACKING=1）：以 flow_type=antigravity_validation 建 run，上传发送与限额事件。
 // 本脚本不依赖手机真机扫码；浏览器 B 使用独立新 profile，与账号 A 共用出口 IP。
 import fs from 'node:fs';
+import path from 'node:path';
 import { spawn } from 'node:child_process';
 
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');
@@ -34,223 +35,508 @@ const AO = await import(ROOT + '/farm/core/antigravity-oauth.mjs');
 const QR = await import(ROOT + '/farm/core/qr-verify.mjs');
 const D = await import(ROOT + '/farm/core/dpv-sms.mjs');
 const ST = await import(ROOT + '/farm/core/signup-tracker.mjs');
+const L = await import(ROOT + '/farm/core/resource-lock.mjs');
+const { resolveFarmStateFile, resolveAccountProfilesDir } = await import(ROOT + '/farm/core/state-dir.mjs');
+const { withVaultAccountSession, isVaultServerMode } = await import(ROOT + '/farm/core/vault-session.mjs');
+const { pushOrEnqueueIngest } = await import(ROOT + '/farm/core/vault-outbox.mjs');
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 
-const tok = AO.latestTokens(EMAIL);
-if (!tok || !tok.access_token) { console.error('没有该账号的 Antigravity token，先跑 antigravity-rt.mjs'); process.exit(2); }
-let tunnels = [];
-for (let i = 0; i < 6 && !tunnels.length; i += 1) {
-    tunnels = (await jsonFetch(EDGE + '/api/v1/frontend/tunnels?limit=400'))?.items || [];
-    if (!tunnels.length) await sleep(3000);
-}
-let t = tunnels.find((x) => x.sn === (tok.exit || ''));
-if (!t || !t.scanner_entry) {
-    const one = await jsonFetch(EDGE + '/api/v1/frontend/tunnels/' + encodeURIComponent(tok.exit || ''));
-    if (one && one.scanner_entry) t = one;
-}
-if (!t || !t.scanner_entry) { console.error('账号出口不可用: ' + (tok.exit || '(空)')); process.exit(3); }
-const proxy = t.scanner_entry.replace('socks5h://', 'socks5://');
-const exitIp = (await curl(['-s', '--max-time', '10', '-x', proxy, 'https://api.ipify.org'])).trim();
-const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
+const PHONE_USAGE_FILE = resolveFarmStateFile('phone-usage.jsonl');
+const TOKEN_FILE = resolveFarmStateFile('antigravity-tokens.jsonl');
+const ACCT_PROFILE_ID = AP.profileIdForAccount(EMAIL);
 
-let tracker = null;
-try {
-    if (process.env.SIGNUP_TRACKING === '1') {
-        tracker = ST.createSignupTracker({ edgeBase: EDGE, log, flowType: 'antigravity_validation' });
-        if (tracker && tracker.enabled) {
-            tracker.start({ flowType: 'antigravity_validation', email: EMAIL, profileId: tok.native_profile || '', exitSn: t.sn, exitIp, scanSn: process.env.AG_SCAN_DEVICE_SN || '', scanClientId: 'browser-b' });
-        }
-    }
-} catch (e) { log('追踪初始化失败（继续）: ' + String((e && e.message) || e).slice(0, 120)); tracker = null; }
-
-let local = null;
-try { local = await AO.startLocalProxy(t.scanner_entry, { log }); } catch { /* use direct */ }
-const apiProxy = local ? local.url : '';
-let pr = null;
-try {
-    pr = await AO.ensureProject({ accessToken: tok.access_token, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log(m) });
-} catch (e) {
-    log('ensureProject 失败: ' + String((e && e.message) || e).slice(0, 160));
-    process.exit(4);
-}
-if (pr.eligibility === 'ready') {
-    const fin = await AO.finalizeAccountEligibility({ email: EMAIL, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log(m) }).catch((e) => ({ ok: false, error: String(e.message || e).slice(0, 120) }));
-    log('已经是 ready，已回写 token 状态: ' + JSON.stringify(fin));
-    if (tracker && tracker.enabled) { tracker.finish('succeeded'); await tracker.flush(1500); }
-    if (local) try { local.stop(); } catch {}
-    process.exit(0);
-}
-if (!pr.validationUrl) { log('后端没有返回 validationUrl | eligibility=' + pr.eligibility); process.exit(5); }
-
-let session = null;
-let hold = false;
-try {
-    const r = await AP.openAccountBrowser({ email: EMAIL, proxy, options: P, log, nativeProfileId: tok.native_profile || null });
-    session = r.session;
-    let pa = await session.getPage();
-    await pa.goto(pr.validationUrl, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
-    await pa.waitForTimeout(10000);
-    const readPage = async () => ({
-        path: await pa.evaluate(() => location.pathname).catch(() => ''),
-        text: await pa.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ')).catch(() => ''),
-    });
-    let info = await readPage();
-    log('验证页: ' + info.path + ' | ' + info.text.slice(0, 220));
-    if (/used too many times|Try using another device/i.test(info.text)) {
-        // 配额页的返回入口在当前 URL 历史里，先点 Go back 再观察是否回到选择/二维码页。
-        const gb = pa.getByText('Go back', { exact: true }).last();
-        if (await gb.count().catch(() => 0)) { await gb.click().catch(() => {}); log('点了 Go back'); await pa.waitForTimeout(8000); info = await readPage(); }
-    }
-    if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) throw new Error('不是预期的验证选择页: ' + info.path);
-    const scan = pa.getByText('Scan QR code', { exact: false }).first();
-    if (!(await scan.count().catch(() => 0))) throw new Error('找不到 Scan QR code');
-    await scan.click().catch(() => {});
-    log('已点 Scan QR code');
-    await pa.waitForTimeout(7000);
-    const qrUrl = await QR.waitForQr(pa, { log });
-    if (!qrUrl) throw new Error('没有解出验证二维码');
-    log('二维码已解出，准备用浏览器 B 打开');
-    let B = null;
-    let target = null;
-    for (let attempt = 1; attempt <= 2 && !target; attempt += 1) {
-        B = await createAndStartProfile('agvcB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P, headless: true });
-        try {
-            const pb = await B.getPage();
-            target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('[B] ' + m) });
-            if (!target) {
-                const bt = await pb.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 400)).catch(() => '');
-                log('[B] 未抓到目标；页面: ' + bt);
-            }
-        } catch (e) { log('[B] 异常: ' + String((e && e.message) || e).slice(0, 120)); }
-        if (!target) { try { if (B) await B.stop(); } catch {} B = null; }
-    }
-    if (!target) throw new Error('浏览器 B 没有抓到目标号码/正文');
-    log('抓到目标号码 ' + target.number + ' | 正文长度 ' + target.body.length);
-    if (tracker && tracker.enabled) tracker.stage('qr_target_captured');
-
-    // 读取服务端设备验证用量：quota 设备排除；当前 flow 少用优先。
-    const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
-    const serverUsage = new Map();
-    const du = await jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000');
-    if (du && Array.isArray(du.items)) {
-        const add = (key, rec) => { if (key !== undefined && key !== null && String(key).trim()) serverUsage.set(String(key).trim(), rec); };
-        for (const item of du.items) {
-            const rec = { sent: Number(item.sent || 0), received: Number(item.received || 0), quota: Number(item.quota || 0), by_flow: item.by_flow || [] };
-            add(item.device_number, rec); add(item.sys_device_uid, rec); add(item.device_id, rec);
-        }
-        log('服务端设备验证用量 ' + serverUsage.size + ' 个键');
-    }
-    const recent = (await jsonFetch(EDGE + '/api/v1/sms/tasks?limit=300')) || {};
-    const localUsage = new Map();
-    const badDevs = new Set();
-    for (const x of (recent.items || recent.tasks || [])) {
-        const key = String(x.device_number || x.sys_device_uid || '');
-        if (!key) continue;
-        localUsage.set(key, (localUsage.get(key) || 0) + 1);
-        if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
-    }
+function readLatestTokenFromStateDir(email) {
+    let out = null;
     try {
-        for (const line of fs.readFileSync(ROOT + '/farm/state/phone-usage.jsonl', 'utf8').split('\n')) {
+        for (const line of fs.readFileSync(TOKEN_FILE, 'utf8').split('\n')) {
             if (!line.trim()) continue;
-            try { const j = JSON.parse(line); if (j.kind === 'send' && j.device) localUsage.set(String(j.device), (localUsage.get(String(j.device)) || 0) + 1); } catch {}
+            try {
+                const j = JSON.parse(line);
+                if (String(j.email || '').toLowerCase() === String(email || '').toLowerCase()) out = { ...(out || {}), ...j };
+            } catch { /* 坏行跳过 */ }
         }
-    } catch {}
-    const devs = (await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400') || {}).devices || [];
-    const keyOf = (x) => String(x.device_number || x.sys_device_uid || x.sn || '');
-    const preferred = String(process.env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
-    const excluded = new Set(String(process.env.AG_EXCLUDE_SIM || '').split(',').map((x) => x.trim()).filter(Boolean));
-    const country = String(process.env.AG_SIM_COUNTRY || 'VN').toUpperCase();
-    const maxUses = Number(process.env.SMS_MAX_USES || 5);
-    const usable = devs.filter((x) => {
-        const k = keyOf(x);
-        if (!k || excluded.has(k) || x.online === false || x.frozen === true) return false;
-        if (!String(x.sim_phone_number || '').trim()) return false;
-        if (country && String(x.country_code || '').toUpperCase() !== country) return false;
-        if (badDevs.has(k)) return false;
-        const s = serverUsage.get(k);
-        if (s && Number(s.quota || 0) > 0) return false;
-        const local = localUsage.get(k) || 0;
-        if (local >= maxUses) return false;
-        return true;
-    });
-    const useScore = (x) => {
-        const s = serverUsage.get(keyOf(x));
-        const f = (s && s.by_flow ? s.by_flow.find((z) => z.flow_type === 'antigravity_validation') : null) || {};
-        return [Number(f.quota || 0) + Number((s && s.quota) || 0), Number(f.sent || 0) + Number(f.received || 0), Number((s && s.sent) || 0) + Number((s && s.received) || 0), localUsage.get(keyOf(x)) || 0];
-    };
-    usable.sort((a, b) => {
-        const aa = useScore(a), bb = useScore(b);
-        for (let i = 0; i < aa.length; i += 1) { if (aa[i] !== bb[i]) return aa[i] - bb[i]; }
-        return Math.random() - 0.5;
-    });
-    const pref = preferred.map((sn) => usable.find((x) => keyOf(x) === sn)).filter(Boolean);
-    const ordered = [...pref, ...usable.filter((x) => !pref.includes(x))];
-    log('可用设备 ' + ordered.length + ' 台（国家 ' + country + '，配额设备已排除，优先 ' + preferred.join(',') + '）');
-    if (!ordered.length) throw new Error('没有可用发送设备');
-    let sent = null;
-    for (const dev of ordered.slice(0, 4)) {
-        const sn = keyOf(dev);
-        const rr = await D.sendSmsViaEdge(EDGE, { sn, number: target.number, body: target.body });
-        log('发信 ' + sn + ' → http=' + rr.status);
-        if (!rr.ok) continue;
-        sent = { dev, sn, rr };
-        if (tracker && tracker.enabled) {
-            const tid = rr.data && (rr.data.task_id || rr.data.id);
-            if (tid) tracker.sms({ direction: 'sent', deviceId: dev.device_id || undefined, taskId: String(tid), phoneNumber: target.number, taskStatus: 'pending', matchMethod: 'task_id' });
-        }
-        break;
-    }
-    if (!sent) throw new Error('发送设备都未能建单');
-    log('短信任务已建，等待页面推进（浏览器 B 保持打开）');
-    let landed = '', stopReason = '';
-    const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 150000);
-    for (let i = 1; Date.now() < deadline; i += 1) {
-        await pa.waitForTimeout(4000);
-        info = await readPage();
-        if (/used too many times for verification|Try using another device to verify/i.test(info.text)) { stopReason = 'device-quota'; break; }
-        if (/Take a selfie with your phone/i.test(info.text) && /Verify your info/i.test(info.text)) { stopReason = 'selfie-required'; break; }
-        if (/couldn't verify|Something went wrong and we couldn't verify/i.test(info.text)) { stopReason = 'verify-failed'; break; }
-        if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) { landed = info.path; break; }
-        if (i % 5 === 0) log('等待页面推进... ' + info.path);
-    }
-    if (stopReason === 'device-quota') {
-        const tid = sent.rr.data && (sent.rr.data.task_id || sent.rr.data.id);
-        if (tracker && tracker.enabled) tracker.quota({ deviceId: sent.dev.device_id || undefined, senderDeviceId: sent.dev.device_id || undefined, targetNumber: target.number, scope: 'unknown', reason: 'device_quota', flowType: 'antigravity_validation', exitIp, taskId: tid ? String(tid) : undefined, evidenceExcerpt: info.text.slice(0, 500), occurredAt: new Date().toISOString() });
-        log('验证页报告设备配额');
-    } else if (stopReason) {
-        log('验证停止: ' + stopReason + ' | ' + info.path);
-    } else if (landed) {
-        log('页面已推进: ' + landed);
-    } else {
-        log('页面等待超时: ' + info.path);
-    }
-    let fin = null;
-    if (landed) {
-        try { fin = await AO.finalizeAccountEligibility({ email: EMAIL, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log('复核: ' + m) }); } catch (e) { fin = { ok: false, error: String(e.message || e).slice(0, 140) }; }
-        log('复核并回写资格: ' + JSON.stringify(fin));
-    }
-    if (tracker && tracker.enabled) {
-        tracker.stage(landed ? 'auth_success' : (stopReason || 'timeout'));
-        tracker.finish(landed && fin && fin.eligibility === 'ready' ? 'succeeded' : 'failed', landed ? {} : { errorCode: stopReason || 'validation-not-landed' });
-        await tracker.flush(2000);
-    }
-    if (process.env.HOLD === '1') {
-        hold = true;
-        const quit = '/tmp/hold_quit_' + r.nativeProfileId;
-        log('浏览器保持打开；退出：touch ' + quit);
-        while (!fs.existsSync(quit)) await sleep(4000);
-        try { fs.rmSync(quit, { force: true }); } catch {}
-    }
-    try { if (B) await B.stop(); } catch {}
-    session = r.session;
-} catch (e) {
-    log('验证失败: ' + String((e && e.message) || e).slice(0, 200));
-    if (tracker && tracker.enabled) {
-        try { tracker.finish('failed', { errorCode: 'validation-error', errorMessage: String((e && e.message) || e).slice(0, 400) }); await tracker.flush(1500); } catch {}
-    }
-    process.exitCode = 6;
-} finally {
-    if (session) { try { await AP.saveLoginState(session).catch(() => null); } catch {} try { await session.stop(); } catch {} }
-    if (local) { try { local.stop(); } catch {} }
-    log('结束');
+    } catch { /* 文件不存在 */ }
+    return out || AO.latestTokens(email);
 }
+
+function buildOAuthTokenPayload(tokRow, fin = null) {
+    if (!tokRow || (!tokRow.refresh_token && !tokRow.access_token)) return null;
+    return {
+        provider: 'antigravity',
+        refresh_token: tokRow.refresh_token || '',
+        access_token: tokRow.access_token || '',
+        id_token: tokRow.id_token || '',
+        scope: tokRow.scope || '',
+        tier_id: tokRow.tier_id || null,
+        project_id: (fin && fin.projectId) || tokRow.project_id || null,
+        eligibility: (fin && fin.eligibility) || tokRow.eligibility || null,
+        validation_required: fin ? Boolean(fin.validationRequired) : Boolean(tokRow.validation_required),
+        models_count: typeof (fin?.modelsCount) === 'number'
+            ? fin.modelsCount
+            : (typeof tokRow.models_count === 'number' ? tokRow.models_count : null),
+        expires_at: tokRow.expires_at || null,
+    };
+}
+
+let leaseRevoked = false;
+try {
+    await withVaultAccountSession(
+        {
+            email: EMAIL,
+            actor: 'antigravity-validate-qr',
+            deviceId: process.env.NATIVE_PROFILE_ID || null,
+            log,
+            onLeaseRevoked: () => {
+                leaseRevoked = true;
+                log('⚠ Vault 租约被吊销，准备优雅收尾');
+            },
+        },
+        async (ctx) => {
+            let tok = readLatestTokenFromStateDir(EMAIL);
+            if ((!tok || !tok.access_token) && ctx?.vaultClient && typeof ctx.vaultClient.revealSecret === 'function') {
+                try {
+                    const sec = await ctx.vaultClient.revealSecret(EMAIL, 'oauth_rt');
+                    const rt = String(sec?.value || sec?.secret || sec?.refresh_token || '').trim();
+                    if (rt) {
+                        const vaultExitSn = String(ctx?.account?.exit_sn || ctx?.account?.exitSn || ctx?.account?.exit?.sn || '').trim();
+                        const vaultNative = String(ctx?.account?.primary_device_id || ctx?.account?.primaryDeviceId || ctx?.account?.device?.primaryNativeProfileId || ctx?.deviceId || '').trim();
+                        tok = {
+                            ...(tok || {}),
+                            email: EMAIL,
+                            refresh_token: rt,
+                            exit: (tok && tok.exit) || vaultExitSn,
+                            native_profile: (tok && tok.native_profile) || vaultNative,
+                        };
+                    }
+                } catch { /* ignore */ }
+            }
+            if (!tok || (!tok.access_token && !tok.refresh_token)) {
+                console.error('没有该账号的 Antigravity token，先跑 antigravity-rt.mjs');
+                process.exitCode = 2;
+                return;
+            }
+
+            const vaultExitSn = String(ctx?.account?.exit_sn || ctx?.account?.exitSn || ctx?.account?.exit?.sn || '').trim();
+            const exitSn = vaultExitSn || tok.exit || '';
+            let tunnels = [];
+            for (let i = 0; i < 6 && !tunnels.length; i += 1) {
+                tunnels = (await jsonFetch(EDGE + '/api/v1/frontend/tunnels?limit=400'))?.items || [];
+                if (!tunnels.length) await sleep(3000);
+            }
+            let t = tunnels.find((x) => x.sn === exitSn);
+            if (!t || !t.scanner_entry) {
+                const one = await jsonFetch(EDGE + '/api/v1/frontend/tunnels/' + encodeURIComponent(exitSn));
+                if (one && one.scanner_entry) t = one;
+            }
+            if (!t || !t.scanner_entry) { console.error('账号出口不可用: ' + (exitSn || '(空)')); process.exitCode = 3; return; }
+            const proxy = t.scanner_entry.replace('socks5h://', 'socks5://');
+            const exitIp = (await curl(['-s', '--max-time', '10', '-x', proxy, 'https://api.ipify.org'])).trim();
+
+            const profilesDir = ctx?.profileDir ? path.dirname(ctx.profileDir) : resolveAccountProfilesDir();
+            const vaultPrimaryDev = String(ctx?.account?.primary_device_id || ctx?.account?.primaryDeviceId || ctx?.account?.device?.primaryNativeProfileId || '').trim();
+            const targetNativeId = process.env.NATIVE_PROFILE_ID || vaultPrimaryDev || tok.native_profile || ctx?.deviceId || null;
+            const existingProfiles = AP.listNativeProfiles(ACCT_PROFILE_ID, { profilesDir });
+            const hasExistingProfile = Boolean(
+                (targetNativeId && fs.existsSync(path.join(profilesDir, targetNativeId, 'profile.json')))
+                || existingProfiles.length > 0
+            );
+            const expectedIdentitySha256 = ctx?.expectedIdentitySha256 || ctx?.bundle?.identitySha256 || null;
+            // 账号 A 复用已有 profile 时绝不传硬编码 locale/timezoneId/os/window 覆盖冻结指纹
+            const P_A = hasExistingProfile
+                ? {
+                    firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
+                    ...(expectedIdentitySha256 ? { expectedIdentitySha256 } : {}),
+                }
+                : {
+                    os: 'windows',
+                    geoip: false,
+                    humanize: false,
+                    window: [1360, 900],
+                    firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
+                    ...(expectedIdentitySha256 ? { expectedIdentitySha256 } : {}),
+                };
+            // 浏览器 B 是一次性独立读码器，使用默认配置
+            const P_B = { os: 'windows', geoip: false, humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
+
+            let tracker = null;
+            try {
+                if (process.env.SIGNUP_TRACKING === '1') {
+                    tracker = ST.createSignupTracker({ edgeBase: EDGE, log, flowType: 'antigravity_validation' });
+                    if (tracker && tracker.enabled) {
+                        tracker.start({ flowType: 'antigravity_validation', email: EMAIL, profileId: targetNativeId || '', exitSn: t.sn, exitIp, scanSn: process.env.AG_SCAN_DEVICE_SN || '', scanClientId: 'browser-b' });
+                    }
+                }
+            } catch (e) { log('追踪初始化失败（继续）: ' + String((e && e.message) || e).slice(0, 120)); tracker = null; }
+
+            let local = null;
+            try { local = await AO.startLocalProxy(t.scanner_entry, { log }); } catch { /* use direct */ }
+            const apiProxy = local ? local.url : '';
+            let session = null;
+            let pa = null;
+            let nativeId = targetNativeId || ACCT_PROFILE_ID;
+            let sendLock = null;
+            try {
+                if (!tok.access_token && tok.refresh_token) {
+                    const refreshed = await AO.refreshAccessToken({ refreshToken: tok.refresh_token, proxy: apiProxy });
+                    tok = {
+                        ...tok,
+                        access_token: refreshed.access_token,
+                        refresh_token: refreshed.refresh_token || tok.refresh_token,
+                        id_token: refreshed.id_token || tok.id_token || '',
+                        scope: refreshed.scope || tok.scope || '',
+                        expires_at: Math.floor(Date.now() / 1000) + Number(refreshed.expires_in || 3600),
+                    };
+                }
+                let pr = null;
+                try {
+                    pr = await AO.ensureProject({ accessToken: tok.access_token, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log(m) });
+                } catch (e) {
+                    log('ensureProject 失败: ' + String((e && e.message) || e).slice(0, 160));
+                    process.exitCode = 4;
+                    return;
+                }
+                if (pr.eligibility === 'ready') {
+                    const fin = await AO.finalizeAccountEligibility({ email: EMAIL, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log(m), tokenRecord: tok }).catch((e) => ({ ok: false, error: String(e.message || e).slice(0, 120) }));
+                    log('已经是 ready，已回写 token 状态: ' + JSON.stringify(fin));
+                    const updatedTok = readLatestTokenFromStateDir(EMAIL) || tok;
+                    const nowIso = new Date().toISOString();
+                    if (ctx?.vaultClient || isVaultServerMode()) {
+                        await pushOrEnqueueIngest({
+                            email: EMAIL,
+                            acctId: ACCT_PROFILE_ID,
+                            rotate: true,
+                            accountPatch: {
+                                lastEvent: 'antigravity-validation-ready',
+                                eligibility: 'ready',
+                                validationRequired: false,
+                                projectId: fin?.projectId || pr.projectId || undefined,
+                                modelsCount: typeof fin?.modelsCount === 'number' ? fin.modelsCount : undefined,
+                                lastCheckedAt: nowIso,
+                            },
+                            oauthToken: buildOAuthTokenPayload(updatedTok, fin) || undefined,
+                            events: [{
+                                eventType: 'antigravity-validation',
+                                occurredAt: nowIso,
+                                payload: { status: 'already_ready', eligibility: 'ready', projectId: fin?.projectId || pr.projectId || '', modelsCount: fin?.modelsCount ?? null, exitSn: t.sn, exitIp },
+                            }],
+                        }, { vaultClient: ctx?.vaultClient || null, log }).catch(() => {});
+                    }
+                    if (tracker && tracker.enabled) { tracker.finish('succeeded'); await tracker.flush(1500); }
+                    return;
+                }
+                if (!pr.validationUrl) { log('后端没有返回 validationUrl | eligibility=' + pr.eligibility); process.exitCode = 5; return; }
+
+                const r = await AP.openAccountBrowser({
+                    email: EMAIL,
+                    proxy,
+                    options: P_A,
+                    log,
+                    nativeProfileId: targetNativeId,
+                    profilesDir,
+                });
+                session = r.session;
+                nativeId = r.nativeProfileId;
+                pa = await session.getPage();
+                await pa.goto(pr.validationUrl, { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
+                await pa.waitForTimeout(10000);
+                const readPage = async () => ({
+                    path: await pa.evaluate(() => location.pathname).catch(() => ''),
+                    text: await pa.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ')).catch(() => ''),
+                });
+                let info = await readPage();
+                log('验证页: ' + info.path + ' | ' + info.text.slice(0, 220));
+                if (/used too many times|Try using another device/i.test(info.text)) {
+                    // 配额页的返回入口在当前 URL 历史里，先点 Go back 再观察是否回到选择/二维码页。
+                    const gb = pa.getByText('Go back', { exact: true }).last();
+                    if (await gb.count().catch(() => 0)) { await gb.click().catch(() => {}); log('点了 Go back'); await pa.waitForTimeout(8000); info = await readPage(); }
+                }
+                if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) throw new Error('不是预期的验证选择页: ' + info.path);
+                const scan = pa.getByText('Scan QR code', { exact: false }).first();
+                if (!(await scan.count().catch(() => 0))) throw new Error('找不到 Scan QR code');
+                await scan.click().catch(() => {});
+                log('已点 Scan QR code');
+                await pa.waitForTimeout(7000);
+                const qrUrl = await QR.waitForQr(pa, { log });
+                if (!qrUrl) throw new Error('没有解出验证二维码');
+                log('二维码已解出，准备用浏览器 B 打开');
+                let B = null;
+                let target = null;
+                for (let attempt = 1; attempt <= 2 && !target; attempt += 1) {
+                    B = await createAndStartProfile('agvcB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P_B, headless: true });
+                    try {
+                        const pb = await B.getPage();
+                        target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('[B] ' + m) });
+                        if (!target) {
+                            const bt = await pb.evaluate(() => ((document.body && document.body.innerText) || '').replace(/\s+/g, ' ').slice(0, 400)).catch(() => '');
+                            log('[B] 未抓到目标；页面: ' + bt);
+                        }
+                    } catch (e) { log('[B] 异常: ' + String((e && e.message) || e).slice(0, 120)); }
+                    if (!target) { try { if (B) await B.stop(); } catch {} B = null; }
+                }
+                if (!target) throw new Error('浏览器 B 没有抓到目标号码/正文');
+                log('抓到目标号码 ' + target.number + ' | 正文长度 ' + target.body.length);
+                if (tracker && tracker.enabled) tracker.stage('qr_target_captured');
+
+                // 读取服务端设备验证用量：quota 设备排除；当前 flow 少用优先。
+                const hours = Math.max(1, Math.min(2160, Number(process.env.SIGNUP_USAGE_HOURS || 24) || 24));
+                const serverUsage = new Map();
+                const du = await jsonFetch(EDGE + '/api/v1/frontend/device-usage?hours=' + hours + '&limit=1000');
+                if (du && Array.isArray(du.items)) {
+                    const add = (key, rec) => { if (key !== undefined && key !== null && String(key).trim()) serverUsage.set(String(key).trim(), rec); };
+                    for (const item of du.items) {
+                        const rec = { sent: Number(item.sent || 0), received: Number(item.received || 0), quota: Number(item.quota || 0), by_flow: item.by_flow || [] };
+                        add(item.device_number, rec); add(item.sys_device_uid, rec); add(item.device_id, rec);
+                    }
+                    log('服务端设备验证用量 ' + serverUsage.size + ' 个键');
+                }
+                const recent = (await jsonFetch(EDGE + '/api/v1/sms/tasks?limit=300')) || {};
+                const localUsage = new Map();
+                const badDevs = new Set();
+                for (const x of (recent.items || recent.tasks || [])) {
+                    const key = String(x.device_number || x.sys_device_uid || '');
+                    if (!key) continue;
+                    localUsage.set(key, (localUsage.get(key) || 0) + 1);
+                    if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
+                }
+                try {
+                    for (const line of fs.readFileSync(PHONE_USAGE_FILE, 'utf8').split('\n')) {
+                        if (!line.trim()) continue;
+                        try { const j = JSON.parse(line); if (j.kind === 'send' && j.device) localUsage.set(String(j.device), (localUsage.get(String(j.device)) || 0) + 1); } catch {}
+                    }
+                } catch {}
+                let devs = [];
+                for (let attempt = 1; attempt <= 6; attempt += 1) {
+                    const sj = await jsonFetch(EDGE + '/api/v1/sms/sendable-devices?limit=400');
+                    devs = (sj && sj.devices) || [];
+                    if (devs.length) break;
+                    log('设备列表为空（edge 502/抖动），5 秒后重试 ' + attempt + '/6');
+                    await sleep(5000);
+                }
+                const keyOf = (x) => String(x.device_number || x.sys_device_uid || x.sn || '');
+                const preferred = String(process.env.AG_PREFERRED_SIM || '').split(',').map((x) => x.trim()).filter(Boolean);
+                const excluded = new Set(String(process.env.AG_EXCLUDE_SIM || '').split(',').map((x) => x.trim()).filter(Boolean));
+                const country = String(process.env.AG_SIM_COUNTRY || 'VN').toUpperCase();
+                const maxUses = Number(process.env.SMS_MAX_USES || 5);
+                const usable = devs.filter((x) => {
+                    const k = keyOf(x);
+                    if (!k || excluded.has(k) || x.online === false || x.frozen === true) return false;
+                    if (!String(x.sim_phone_number || '').trim()) return false;
+                    if (country && String(x.country_code || '').toUpperCase() !== country) return false;
+                    if (badDevs.has(k)) return false;
+                    const s = serverUsage.get(k);
+                    if (s && Number(s.quota || 0) > 0) return false;
+                    const localCnt = localUsage.get(k) || 0;
+                    if (localCnt >= maxUses) return false;
+                    return true;
+                });
+                const useScore = (x) => {
+                    const s = serverUsage.get(keyOf(x));
+                    const f = (s && s.by_flow ? s.by_flow.find((z) => z.flow_type === 'antigravity_validation') : null) || {};
+                    return [Number(f.quota || 0) + Number((s && s.quota) || 0), Number(f.sent || 0) + Number(f.received || 0), Number((s && s.sent) || 0) + Number((s && s.received) || 0), localUsage.get(keyOf(x)) || 0];
+                };
+                usable.sort((a, b) => {
+                    const aa = useScore(a), bb = useScore(b);
+                    for (let i = 0; i < aa.length; i += 1) { if (aa[i] !== bb[i]) return aa[i] - bb[i]; }
+                    return Math.random() - 0.5;
+                });
+                const pref = preferred.map((sn) => usable.find((x) => keyOf(x) === sn)).filter(Boolean);
+                const ordered = [...pref, ...usable.filter((x) => !pref.includes(x))];
+                log('可用设备 ' + ordered.length + ' 台（国家 ' + country + '，配额设备已排除，优先 ' + preferred.join(',') + '）');
+                if (!ordered.length) throw new Error('没有可用发送设备');
+                let sent = null;
+                for (const dev of ordered.slice(0, 4)) {
+                    const sn = keyOf(dev);
+                    const lk = await L.acquireResource(L.lockKeys.smsDevice(dev.device_id || sn), { ttlMs: 10 * 60 * 1000, meta: { role: 'send', flow: 'antigravity_validation', account: EMAIL, device: sn } });
+                    if (!lk) { log('设备 ' + sn + ' 正被其他并发任务占用，跳过'); continue; }
+                    const rr = await D.sendSmsViaEdge(EDGE, { sn, number: target.number, body: target.body });
+                    log('发信 ' + sn + ' → http=' + rr.status);
+                    if (!rr.ok) { await lk.release(); continue; }
+                    sent = { dev, sn, rr };
+                    sendLock = lk;
+                    if (tracker && tracker.enabled) {
+                        const tid = rr.data && (rr.data.task_id || rr.data.id);
+                        if (tid) tracker.sms({ direction: 'sent', deviceId: dev.device_id || undefined, taskId: String(tid), phoneNumber: target.number, taskStatus: 'pending', matchMethod: 'task_id' });
+                    }
+                    break;
+                }
+                if (!sent) throw new Error('发送设备都未能建单');
+                log('短信任务已建，等待页面推进（浏览器 B 保持打开）');
+                let landed = '', stopReason = '';
+                const deadline = Date.now() + Number(process.env.SEND_CONFIRM_MS || 150000);
+                for (let i = 1; Date.now() < deadline && !leaseRevoked; i += 1) {
+                    await pa.waitForTimeout(4000);
+                    info = await readPage();
+                    if (/used too many times for verification|Try using another device to verify/i.test(info.text)) { stopReason = 'device-quota'; break; }
+                    if (/Take a selfie with your phone/i.test(info.text) && /Verify your info/i.test(info.text)) { stopReason = 'selfie-required'; break; }
+                    if (/couldn't verify|Something went wrong and we couldn't verify/i.test(info.text)) { stopReason = 'verify-failed'; break; }
+                    if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) { landed = info.path; break; }
+                    if (i % 5 === 0) log('等待页面推进... ' + info.path);
+                }
+
+                const tid = sent.rr.data && (sent.rr.data.task_id || sent.rr.data.id);
+                const vaultEvents = [];
+                const vaultPhoneUsage = [];
+                const occurredAt = new Date().toISOString();
+                if (stopReason === 'device-quota') {
+                    if (tracker && tracker.enabled) tracker.quota({ deviceId: sent.dev.device_id || undefined, senderDeviceId: sent.dev.device_id || undefined, targetNumber: target.number, scope: 'unknown', reason: 'device_quota', flowType: 'antigravity_validation', exitIp, taskId: tid ? String(tid) : undefined, evidenceExcerpt: info.text.slice(0, 500), occurredAt });
+                    vaultEvents.push({
+                        eventType: 'quota',
+                        occurredAt,
+                        payload: {
+                            device_id: sent.dev.device_id || sent.sn,
+                            sender_device_id: sent.dev.device_id || sent.sn,
+                            target_number: target.number,
+                            reason: 'device_quota',
+                            flow_type: 'antigravity_validation',
+                            exit_ip: exitIp,
+                            task_id: tid ? String(tid) : null,
+                            evidence_excerpt: info.text.slice(0, 500),
+                        },
+                    });
+                    vaultPhoneUsage.push({
+                        phoneE164: target.number,
+                        kind: 'quota',
+                        deviceId: String(sent.dev.device_id || sent.sn || ''),
+                        ok: false,
+                        detail: { result: 'device-quota', device: sent.sn, flow_type: 'antigravity_validation', exit_ip: exitIp },
+                        occurredAt,
+                    });
+                    log('验证页报告设备配额');
+                } else if (stopReason) {
+                    log('验证停止: ' + stopReason + ' | ' + info.path);
+                } else if (landed) {
+                    log('页面已推进: ' + landed);
+                } else {
+                    log('页面等待超时: ' + info.path);
+                }
+
+                let fin = null;
+                if (landed) {
+                    try { fin = await AO.finalizeAccountEligibility({ email: EMAIL, version: tok.hub_version || '1.5.31', proxy: apiProxy, log: (m) => log('复核: ' + m), tokenRecord: tok }); } catch (e) { fin = { ok: false, error: String(e.message || e).slice(0, 140) }; }
+                    log('复核并回写资格: ' + JSON.stringify(fin));
+                }
+                if (landed && fin && fin.eligibility === 'ready') {
+                    const verifiedAt = new Date().toISOString();
+                    if (tracker && tracker.enabled) {
+                        tracker.event({ eventType: 'page_advanced', deviceId: sent.dev.device_id || undefined, senderDeviceId: sent.dev.device_id || undefined, targetNumber: target.number, scope: 'target', reason: 'verified', flowType: 'antigravity_validation', exitIp, taskId: tid ? String(tid) : undefined, evidenceExcerpt: ('landed: ' + landed).slice(0, 500), occurredAt: verifiedAt });
+                    }
+                    vaultEvents.push({
+                        eventType: 'page_advanced',
+                        occurredAt: verifiedAt,
+                        payload: {
+                            device_id: sent.dev.device_id || sent.sn,
+                            sender_device_id: sent.dev.device_id || sent.sn,
+                            target_number: target.number,
+                            scope: 'target',
+                            reason: 'verified',
+                            flow_type: 'antigravity_validation',
+                            exit_ip: exitIp,
+                            task_id: tid ? String(tid) : null,
+                            evidence_excerpt: ('landed: ' + landed).slice(0, 500),
+                        },
+                    });
+                    vaultPhoneUsage.push({
+                        phoneE164: target.number,
+                        kind: 'page_advanced',
+                        deviceId: String(sent.dev.device_id || sent.sn || ''),
+                        ok: true,
+                        detail: { result: 'page-advanced', device: sent.sn, flow_type: 'antigravity_validation', exit_ip: exitIp, landed },
+                        occurredAt: verifiedAt,
+                    });
+                }
+
+                const outcomeAt = new Date().toISOString();
+                vaultEvents.push({
+                    eventType: 'antigravity-validation',
+                    occurredAt: outcomeAt,
+                    payload: {
+                        ok: Boolean(landed && fin && fin.eligibility === 'ready'),
+                        landed: landed || '',
+                        stopReason: stopReason || '',
+                        eligibility: (fin && fin.eligibility) || pr.eligibility || '',
+                        projectId: (fin && fin.projectId) || '',
+                        modelsCount: typeof (fin && fin.modelsCount) === 'number' ? fin.modelsCount : null,
+                        device: sent.sn,
+                        deviceId: sent.dev.device_id || sent.sn,
+                        exitSn: t.sn,
+                        exitIp,
+                        nativeProfile: nativeId,
+                    },
+                });
+                const latestTokAfter = readLatestTokenFromStateDir(EMAIL) || tok;
+                const isReady = Boolean(landed && fin && fin.eligibility === 'ready');
+                if (ctx?.vaultClient || isVaultServerMode()) {
+                    await pushOrEnqueueIngest({
+                        email: EMAIL,
+                        acctId: ACCT_PROFILE_ID,
+                        rotate: isReady,
+                        accountPatch: {
+                            lastEvent: isReady ? 'page_advanced' : (stopReason || 'antigravity-validation'),
+                            primaryDeviceId: nativeId,
+                            exitSn: t.sn,
+                            exitIp: exitIp || undefined,
+                            ...(isReady ? {
+                                eligibility: 'ready',
+                                validationRequired: false,
+                                projectId: fin.projectId || undefined,
+                                modelsCount: typeof fin.modelsCount === 'number' ? fin.modelsCount : undefined,
+                            } : {}),
+                            lastCheckedAt: outcomeAt,
+                        },
+                        ...(isReady ? { oauthToken: buildOAuthTokenPayload(latestTokAfter, fin) || undefined } : {}),
+                        events: vaultEvents,
+                        ...(vaultPhoneUsage.length ? { phoneUsage: vaultPhoneUsage } : {}),
+                    }, { vaultClient: ctx?.vaultClient || null, log }).catch((e) => {
+                        log('Vault 同步验证结果失败（已入队/忽略）: ' + String(e?.message || e).slice(0, 120));
+                    });
+                }
+
+                if (tracker && tracker.enabled) {
+                    tracker.stage(landed ? 'auth_success' : (stopReason || 'timeout'));
+                    tracker.finish(isReady ? 'succeeded' : 'failed', landed ? {} : { errorCode: stopReason || 'validation-not-landed' });
+                    await tracker.flush(2000);
+                }
+                if (process.env.HOLD === '1' && !leaseRevoked) {
+                    const quit = '/tmp/hold_quit_' + r.nativeProfileId;
+                    log('浏览器保持打开；退出：touch ' + quit);
+                    while (!fs.existsSync(quit) && !leaseRevoked) await sleep(4000);
+                    try { fs.rmSync(quit, { force: true }); } catch {}
+                }
+                try { if (B) await B.stop(); } catch {}
+                session = r.session;
+            } catch (e) {
+                log('验证失败: ' + String((e && e.message) || e).slice(0, 200));
+                if (tracker && tracker.enabled) {
+                    try { tracker.finish('failed', { errorCode: 'validation-error', errorMessage: String((e && e.message) || e).slice(0, 400) }); await tracker.flush(1500); } catch {}
+                }
+                const errAt = new Date().toISOString();
+                if (ctx?.vaultClient || isVaultServerMode()) {
+                    await pushOrEnqueueIngest({
+                        email: EMAIL,
+                        acctId: ACCT_PROFILE_ID,
+                        accountPatch: { lastEvent: 'antigravity-validation-error', lastCheckedAt: errAt },
+                        events: [{
+                            eventType: 'antigravity-validation',
+                            occurredAt: errAt,
+                            payload: { ok: false, error: String((e && e.message) || e).slice(0, 200), exitSn: t.sn, exitIp, nativeProfile: nativeId },
+                        }],
+                    }, { vaultClient: ctx?.vaultClient || null, log }).catch(() => {});
+                }
+                process.exitCode = 6;
+            } finally {
+                if (sendLock) { try { await sendLock.release(); } catch {} sendLock = null; }
+                if (session) {
+                    try { await AP.saveLoginState(session, { page: pa, profilesDir }).catch(() => null); } catch {}
+                    AP.trackGoodStorageState(nativeId, { profilesDir });
+                    try { await session.stop(); } catch {}
+                }
+                if (local) { try { local.stop(); } catch {} }
+                log('结束');
+            }
+        }
+    );
+} catch (err) {
+    log('Vault 会话失败: ' + String(err?.message || err).slice(0, 200));
+    process.exitCode = err?.status === 409 ? 4 : 6;
+}
+process.exit(process.exitCode || 0);

@@ -136,7 +136,7 @@ export async function waitForPhoneScan(page, { log = () => {}, blockedRe = /cros
     return '';
 }
 
-async function domStage(page) {
+export async function domStage(page) {
     try {
         return await page.evaluate(() => {
             if (document.querySelector('input#day')) return 'birthday';
@@ -167,39 +167,65 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
     // 从而用「按账号推导的 profileId」启动同一设备（同账号 = 同指纹 + 同 cookie）
     let username = presetUsername || randomUsername();
     const password = presetPassword || randomPassword();
+    const slowMs = Number(process.env.SLOW_SIGNUP_MS || 0);
+    const pause = async (ms = slowMs) => { if (ms > 0) await page.waitForTimeout(ms); };
+    if (slowMs > 0) log('注册表单慢速模式：字段间隔 ' + slowMs + 'ms');
 
     await page.waitForSelector('input[name="firstName"]', { timeout: 30000 });
     // 没指定的字段随机取；最终这套身份随表单完成一起落账（以后找回账号时要用同一套）
     const base = randomIdentity();
     const identity = { firstName: firstName || base.firstName, lastName: lastName || base.lastName, gender: gender || base.gender, birthday: birthday || base.birthday };
     await page.locator('input[name="firstName"]').fill(identity.firstName);
+    await pause();
     await page.locator('input[name="lastName"]').fill(identity.lastName);
+    await pause();
+    log('姓名已填，下一步');
     await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
     await waitStage(page, 'name', 15000);
+    await pause();
 
     // 生日页可能因代理/渲染延迟晚出现：先等它就绪再填，避免 locator 30s 超时直接判失败
     await page.waitForSelector('input#day', { timeout: 45000 });
     await page.locator('input#day').fill(String(identity.birthday.day));
+    await pause();
     await page.locator('input#year').fill(String(identity.birthday.year));
+    await pause();
     await page.locator('div[role="combobox"]').nth(0).click();
     await page.waitForTimeout(600);
     await page.locator('ul[aria-label="Month"] li[role="option"]').filter({ hasText: identity.birthday.month }).first().click();
+    await pause();
     await page.locator('div[role="combobox"]').nth(1).click();
     await page.waitForTimeout(600);
     // hasText 传字符串是不分大小写的子串匹配，'Male' 会同时命中 Female；这里用整词匹配
     await page.locator('ul[aria-label="Gender"] li[role="option"]').filter({ hasText: new RegExp('^' + identity.gender + '$', 'i') }).first().click();
+    await pause();
+    log('生日/性别已填，下一步');
     await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
     await waitStage(page, 'birthday', 15000);
+    await pause();
 
     let st = await domStage(page);
+    // Google 有时先弹 Gmail 用户名候选页；必须先选「Create your own Gmail address」，
+    // 否则 input[name=Username] 处于隐藏状态，直接 fill 会 30 秒超时。
+    if (st === 'username') {
+        const custom = page.getByText('Create your own Gmail address', { exact: true }).first();
+        if (await custom.count().catch(() => 0)) {
+            await custom.click({ timeout: 8000 }).catch(() => {});
+            await page.waitForTimeout(1500);
+        }
+    }
     for (let i = 0; i < 6 && st === 'username'; i += 1) {
         if (i > 0) {
             // 首轮 presetUsername 已被拒（已被占用），重试必须换新随机名，禁止死循环重复提交同一占用名
             username = randomUsername();
         }
         await page.locator('input[name="Username"]').fill(username);
+        await pause();
+        log('账号已填，下一步');
         await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
-        st = (await waitStage(page, 'username', 9000)) || (await domStage(page));
+        await pause();
+        const unameWaitMs = Number(process.env.USERNAME_NEXT_WAIT_MS || 30000);
+        st = (await waitStage(page, 'username', unameWaitMs)) || (await domStage(page));
     }
     if (st === 'username') {
         throw Object.assign(
@@ -213,8 +239,9 @@ export async function fillSignupForm(page, { log = () => {}, firstName = null, l
         const pw = page.locator('input[type="password"]');
         const n = await pw.count();
         if (n > 0) {
-            for (let i = 0; i < n; i += 1) await pw.nth(i).fill(password);
+            for (let i = 0; i < n; i += 1) { await pw.nth(i).fill(password); await pause(); }
             passwordFilled = true;
+            log('密码已填，下一步');
             await page.locator('button').filter({ hasText: /^Next$/ }).first().click();
             await waitStage(page, 'password', 15000);
             st = await domStage(page);

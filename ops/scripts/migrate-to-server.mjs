@@ -18,9 +18,17 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { loadCredentials, readAll as readAllCreds } from '../../farm/core/credentials.mjs';
 import { inspectProfileLease, profileIdForAccount } from '../../farm/core/account-profile.mjs';
 import {
+    resolveAccountProfilesDir,
+    resolveFarmStateDir,
+    resolveVaultClientStateDir,
+} from '../../farm/core/state-dir.mjs';
+import {
     DEVICE_SYNC_EXCLUDED_TOP_DIRS,
     FORBIDDEN_EVENT_SECRET_KEYS,
-    GOOD_STATE_MIN_LOGIN_COOKIES
+    GOOD_STATE_MIN_LOGIN_COOKIES,
+    PROFILE_SPEC_SCHEMA_VERSION,
+    computeProfileIdentitySha256,
+    extractImmutableProfileIdentity,
 } from '../cloud-server/account-vault-contract.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -168,13 +176,66 @@ function directoryByteSize(dirPath) {
 function resolveDefaultStateDir(env = process.env) {
     if (env.CAMOUFOX_FARM_STATE_DIR) return path.resolve(env.CAMOUFOX_FARM_STATE_DIR);
     if (env.CAMOUFOX_FARM_ROOT) return path.join(path.resolve(env.CAMOUFOX_FARM_ROOT), 'state');
-    return path.join(REPO_ROOT, 'farm', 'state');
+    return resolveFarmStateDir(env);
 }
 
 function resolveDefaultProfilesDir(env = process.env) {
-    if (env.CAMOUFOX_PROFILES_DIR) return path.resolve(env.CAMOUFOX_PROFILES_DIR);
-    if (env.GMAIL_CREATOR_STATE_DIR) return path.join(path.resolve(env.GMAIL_CREATOR_STATE_DIR), 'profiles');
-    return path.join(os.homedir(), '.local', 'state', 'gmail-account-creator', 'profiles');
+    return resolveAccountProfilesDir(env);
+}
+
+let cachedInstalledCamoufoxVersion;
+function detectInstalledCamoufoxVersion() {
+    if (cachedInstalledCamoufoxVersion !== undefined) return cachedInstalledCamoufoxVersion;
+    const envVer = pickStr(process.env.CAMOUFOX_VERSION || process.env.CAMOUFOX_RELEASE);
+    if (envVer) {
+        cachedInstalledCamoufoxVersion = envVer;
+        return envVer;
+    }
+    const pinCandidates = [
+        path.join(REPO_ROOT, 'node_modules', 'camoufox', 'dist', 'data-files', 'browser-pin.json'),
+        path.join(REPO_ROOT, 'fingerprint', 'node_modules', 'camoufox', 'dist', 'data-files', 'browser-pin.json'),
+    ];
+    for (const pinPath of pinCandidates) {
+        if (!fs.existsSync(pinPath)) continue;
+        try {
+            const parsed = JSON.parse(fs.readFileSync(pinPath, 'utf8'));
+            const ver = pickStr(parsed?.version);
+            const rel = pickStr(parsed?.release);
+            if (ver) {
+                cachedInstalledCamoufoxVersion = rel ? `${ver}-${rel}` : ver;
+                return cachedInstalledCamoufoxVersion;
+            }
+        } catch {
+            // ignore malformed pin
+        }
+    }
+    cachedInstalledCamoufoxVersion = null;
+    return null;
+}
+
+function detectSpecCamoufoxVersion(profileSpec, immutableIdentity) {
+    const explicit = pickStr(
+        immutableIdentity?.camoufoxRelease
+        || profileSpec?.immutable?.camoufoxRelease
+        || profileSpec?.immutable?.camoufoxVersion
+        || profileSpec?.camoufoxRelease
+        || profileSpec?.camoufoxVersion
+    );
+    if (explicit) return explicit;
+    if (immutableIdentity?.firefoxMajor !== null && immutableIdentity?.firefoxMajor !== undefined) {
+        return String(immutableIdentity.firefoxMajor);
+    }
+    return detectInstalledCamoufoxVersion();
+}
+
+function detectSpecSchemaVersion(profileSpec) {
+    if (!profileSpec || typeof profileSpec !== 'object') return 1;
+    const explicit = Number(profileSpec.schemaVersion ?? profileSpec.specSchemaVersion);
+    if (Number.isInteger(explicit) && explicit >= 1) return explicit;
+    if (profileSpec.immutable && typeof profileSpec.immutable === 'object' && !Array.isArray(profileSpec.immutable)) {
+        return PROFILE_SPEC_SCHEMA_VERSION;
+    }
+    return 1;
 }
 
 function pickStr(v, fallback = null) {
@@ -261,11 +322,19 @@ export function packDeviceDirectoryClean(deviceDir) {
     const goodPath = path.join(deviceDir, 'storage-state.good.json');
 
     let rawMeta = null;
-    if (fs.existsSync(metaPath)) {
+    const hasProfileJson = fs.existsSync(metaPath);
+    if (hasProfileJson) {
         rawMeta = JSON.parse(fs.readFileSync(metaPath, 'utf8'));
     }
     const profileSpec = rawMeta ? stripLocalPathsFromProfileSpec(rawMeta) : null;
     const specSha256 = profileSpec ? sha256Hex(JSON.stringify(profileSpec)) : null;
+    const immutableIdentity = profileSpec ? extractImmutableProfileIdentity(profileSpec) : null;
+    const identitySha256 = profileSpec ? computeProfileIdentitySha256(profileSpec) : null;
+    const schemaVersion = detectSpecSchemaVersion(profileSpec);
+    const camoufoxVersion = detectSpecCamoufoxVersion(profileSpec, immutableIdentity);
+    const presetId = immutableIdentity?.presetId || pickStr(profileSpec?.presetId || profileSpec?.devicePreset) || null;
+    const missingProfileJson = !profileSpec;
+    const missingPresetId = Boolean(profileSpec && !presetId);
 
     let storageState = null;
     if (fs.existsSync(statePath)) {
@@ -292,6 +361,14 @@ export function packDeviceDirectoryClean(deviceDir) {
     return {
         profileSpec,
         specSha256,
+        identitySha256,
+        immutableIdentity,
+        schemaVersion,
+        camoufoxVersion,
+        presetId,
+        hasProfileJson,
+        missingProfileJson,
+        missingPresetId,
         storageState,
         goodStorageState,
         loginCookieCount,
@@ -586,6 +663,15 @@ export function buildLocalMigrationPlan({
         });
     }
 
+    const legacyProfileGaps = accounts
+        .filter((a) => a.device && (a.device.missingProfileJson || a.device.missingPresetId))
+        .map((a) => ({
+            email: a.email,
+            deviceId: a.device.deviceId,
+            missingProfileJson: Boolean(a.device.missingProfileJson),
+            missingPresetId: Boolean(a.device.missingPresetId),
+        }));
+
     const summary = {
         stateDir: absStateDir,
         profilesDir: absProfilesDir,
@@ -603,6 +689,9 @@ export function buildLocalMigrationPlan({
         strippedSecretFieldsFromQr: strippedSecretCount,
         totalCoreDeviceBytes: accounts.reduce((sum, a) => sum + (a.device?.coreBytes || 0), 0),
         excludedTrafficBytes: accounts.reduce((sum, a) => sum + (a.device?.excludedBytes || 0), 0),
+        missingProfileJsonCount: legacyProfileGaps.filter((g) => g.missingProfileJson).length,
+        missingPresetIdCount: legacyProfileGaps.filter((g) => g.missingPresetId).length,
+        legacyProfileGaps,
     };
 
     const redactedAccounts = accounts.map((a) => ({
@@ -619,6 +708,12 @@ export function buildLocalMigrationPlan({
         phoneEventsCount: a.phoneEvents.length,
         deviceId: a.device?.deviceId || null,
         specSha256: a.device?.specSha256 || null,
+        identitySha256: a.device?.identitySha256 || null,
+        schemaVersion: a.device?.schemaVersion ?? null,
+        camoufoxVersion: a.device?.camoufoxVersion || null,
+        presetId: a.device?.presetId || null,
+        missingProfileJson: Boolean(a.device?.missingProfileJson),
+        missingPresetId: Boolean(a.device?.missingPresetId),
         loginCookieCount: a.device?.loginCookieCount || 0,
         goodCookieCount: a.device?.goodCookieCount || 0,
         coreBytes: a.device?.coreBytes || 0,
@@ -688,12 +783,15 @@ export async function applyMigration({
             });
         }
 
-        // 3. Push device profileSpec + storageState/goodStorageState (never traffic/)
+        // 3. Push device profileSpec + identitySha256/camoufoxVersion/schemaVersion + storageState/goodStorageState (never traffic/)
         let devicePush = null;
         if (acct.device && (acct.device.profileSpec || acct.device.storageState || acct.device.goodStorageState)) {
             devicePush = await vaultClient.pushDeviceBundle(acct.device.deviceId, {
                 accountIdOrEmail: acct.email,
                 profileSpec: acct.device.profileSpec,
+                identitySha256: acct.device.identitySha256,
+                specSchemaVersion: acct.device.schemaVersion,
+                camoufoxVersion: acct.device.camoufoxVersion,
                 storageState: acct.device.storageState,
                 goodStorageState: acct.device.goodStorageState,
                 storageMode: 'snapshot',
@@ -708,6 +806,9 @@ export async function applyMigration({
             idempotentReplay: Boolean(baseIngest?.idempotentReplay),
             extraEventsSynced,
             deviceId: acct.device?.deviceId || null,
+            identitySha256: acct.device?.identitySha256 || null,
+            schemaVersion: acct.device?.schemaVersion ?? null,
+            camoufoxVersion: acct.device?.camoufoxVersion || null,
             deviceRevision: devicePush?.revision ?? null,
             goodPromoted: Boolean(devicePush?.goodPromoted),
         });
@@ -768,6 +869,9 @@ export async function verifyMigration({
                 if (local.device.specSha256 && bundle?.specSha256 && local.device.specSha256 !== bundle.specSha256) {
                     issues.push('profile_spec_sha256_mismatch');
                 }
+                if (local.device.identitySha256 && bundle?.identitySha256 && local.device.identitySha256 !== bundle.identitySha256) {
+                    issues.push('profile_identity_sha256_mismatch');
+                }
                 if (local.device.loginCookieCount > 0 && (bundle?.loginCookieCount ?? 0) === 0) {
                     issues.push('login_cookies_lost');
                 }
@@ -808,6 +912,7 @@ function parseCliArgs(argv = process.argv.slice(2)) {
         serverUrl: null,
         machineToken: process.env.CAMOUFOX_VAULT_MACHINE_TOKEN || '',
         insecure: false,
+        email: null,
         help: false,
     };
     for (let i = 0; i < argv.length; i += 1) {
@@ -824,6 +929,7 @@ function parseCliArgs(argv = process.argv.slice(2)) {
         else if (arg === '--vault-config' && argv[i + 1]) opts.vaultConfigPath = argv[++i];
         else if (arg === '--server' && argv[i + 1]) opts.serverUrl = argv[++i];
         else if (arg === '--token' && argv[i + 1]) opts.machineToken = argv[++i];
+        else if (arg === '--email' && argv[i + 1]) opts.email = argv[++i];
     }
     if (!opts.apply && !opts.verify) opts.dryRun = true;
     return opts;
@@ -834,9 +940,7 @@ async function resolveVaultClientFromCli(opts) {
     const mod = await import(pathToFileURL(clientModPath).href);
     const defaultVaultStateDir = opts.vaultConfigPath
         ? path.dirname(path.resolve(opts.vaultConfigPath))
-        : (process.env.CAMOUFOX_VAULT_STATE_DIR
-            || process.env.GMAIL_CREATOR_STATE_DIR
-            || path.join(os.homedir(), '.local', 'state', 'gmail-account-creator'));
+        : resolveVaultClientStateDir();
     return mod.createAccountVaultClient({
         stateDir: defaultVaultStateDir,
         ...(opts.vaultConfigPath ? { configFilePath: path.resolve(opts.vaultConfigPath) } : {}),
@@ -858,6 +962,7 @@ Options:
   --profiles-dir <path>    Override local profiles directory
   --vault-config <path>    Path to vault-client.json (0600)
   --server <url>           Override gateway URL
+  --email <email>          Sync only one account (case-insensitive)
   --allow-active-lease     Proceed even if a local .camoufox-leases~ PID is active
   --insecure               Skip TLS verification (dev/test only)
   --json                   Output redacted JSON summary`);
@@ -868,6 +973,40 @@ Options:
         stateDir: opts.stateDir || resolveDefaultStateDir(),
         profilesDir: opts.profilesDir || resolveDefaultProfilesDir(),
     });
+    if (opts.email) {
+        const want = normalizeEmail(opts.email);
+        plan.accounts = plan.accounts.filter((a) => a.email === want);
+        plan.redactedAccounts = plan.redactedAccounts.filter((a) => normalizeEmail(a.email) === want);
+        if (!plan.accounts.length) throw new Error('账号不在本地迁移计划中: ' + want);
+        const accts = plan.accounts;
+        const filteredGaps = accts
+            .filter((a) => a.device && (a.device.missingProfileJson || a.device.missingPresetId))
+            .map((a) => ({
+                email: a.email,
+                deviceId: a.device.deviceId,
+                missingProfileJson: Boolean(a.device.missingProfileJson),
+                missingPresetId: Boolean(a.device.missingPresetId),
+            }));
+        plan.summary = {
+            ...plan.summary,
+            totalAccounts: accts.length,
+            withPassword: accts.filter((a) => a.hasPassword).length,
+            with2fa: accts.filter((a) => a.has2fa).length,
+            withRt: accts.filter((a) => a.hasRt).length,
+            withDevice: accts.filter((a) => Boolean(a.device)).length,
+            withGoodSnapshot: accts.filter((a) => (a.device?.goodCookieCount || 0) >= GOOD_STATE_MIN_LOGIN_COOKIES).length,
+            withStorageState: accts.filter((a) => Boolean(a.device?.storageState)).length,
+            activeLocalLeases: accts.filter((a) => a.device?.leaseStatus === 'active').length,
+            totalEvents: accts.reduce((sum, a) => sum + a.events.length, 0),
+            totalPhoneEvents: accts.reduce((sum, a) => sum + a.phoneEvents.length, 0),
+            unlinkedPhoneEventsCount: 0,
+            totalCoreDeviceBytes: accts.reduce((sum, a) => sum + (a.device?.coreBytes || 0), 0),
+            excludedTrafficBytes: accts.reduce((sum, a) => sum + (a.device?.excludedBytes || 0), 0),
+            missingProfileJsonCount: filteredGaps.filter((g) => g.missingProfileJson).length,
+            missingPresetIdCount: filteredGaps.filter((g) => g.missingPresetId).length,
+            legacyProfileGaps: filteredGaps,
+        };
+    }
 
     const out = {
         summary: plan.summary,
@@ -903,8 +1042,20 @@ Options:
     console.log(`Accounts: ${plan.summary.totalAccounts} | Password: ${plan.summary.withPassword} | 2FA: ${plan.summary.with2fa} | RT: ${plan.summary.withRt}`);
     console.log(`Devices: ${plan.summary.withDevice} | GoodSnapshots: ${plan.summary.withGoodSnapshot} | ActiveLeases: ${plan.summary.activeLocalLeases}`);
     console.log(`CoreDeviceBytes: ${plan.summary.totalCoreDeviceBytes} B | ExcludedTrafficBytes: ${plan.summary.excludedTrafficBytes} B | StrippedQrSecrets: ${plan.summary.strippedSecretFieldsFromQr}`);
+    console.log(`LegacyProfileGaps: missingProfileJson=${plan.summary.missingProfileJsonCount} | missingPresetId=${plan.summary.missingPresetIdCount}`);
+    if (plan.summary.legacyProfileGaps.length > 0) {
+        console.log('Legacy Profile Gaps (review before --apply):');
+        for (const gap of plan.summary.legacyProfileGaps) {
+            const reasons = [
+                gap.missingProfileJson ? 'missing_profile_json' : null,
+                gap.missingPresetId ? 'missing_preset_id' : null,
+            ].filter(Boolean).join(',');
+            console.log(`  ! ${gap.email} dev=${gap.deviceId} [${reasons}]`);
+        }
+    }
     for (const a of plan.redactedAccounts) {
-        console.log(`  - ${a.email} [${a.acctId}] pwd=${a.hasPassword} 2fa=${a.has2fa} rt=${a.hasRt} dev=${a.deviceId || '-'} sid=${a.loginCookieCount} good=${a.goodCookieCount} exit=${a.exitSn || '-'}`);
+        const idShort = a.identitySha256 ? a.identitySha256.slice(0, 12) : '-';
+        console.log(`  - ${a.email} [${a.acctId}] pwd=${a.hasPassword} 2fa=${a.has2fa} rt=${a.hasRt} dev=${a.deviceId || '-'} schema=v${a.schemaVersion || 1} id=${idShort} cfx=${a.camoufoxVersion || '-'} sid=${a.loginCookieCount} good=${a.goodCookieCount} exit=${a.exitSn || '-'}`);
     }
     if (out.apply) {
         console.log(`Applied: ${out.apply.appliedAccounts} accounts, ${out.apply.appliedDevices} devices`);

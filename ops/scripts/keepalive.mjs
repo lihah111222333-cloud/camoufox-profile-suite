@@ -24,22 +24,32 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 const ROOT = new URL('../../', import.meta.url).pathname.replace(/\/$/, '');  // 自动推导仓库根，搬目录不用改
-const LEDGER = ROOT + '/farm/state/accounts-qr.jsonl';
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
-const LOST_FILE = ROOT + '/farm/state/tunnel-lost.json';   // 账号 → 建号隧道首次探活不通的时间；超过 24 小时仍在 → 标为「隧道失联」
+const { resolveFarmStateFile, resolveAccountProfilesDir } = await import(ROOT + '/farm/core/state-dir.mjs');
+const { withVaultAccountSession, loadVaultClientIfConfigured, isVaultServerMode } = await import(ROOT + '/farm/core/vault-session.mjs');
+const { pushOrEnqueueIngest } = await import(ROOT + '/farm/core/vault-outbox.mjs');
+const LEDGER = resolveFarmStateFile('accounts-qr.jsonl');
+const LOST_FILE = resolveFarmStateFile('tunnel-lost.json');   // 账号 → 建号隧道首次探活不通的时间；超过 24 小时仍在 → 标为「隧道失联」
 function appendLedgerRow(row) {
-  try { fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n'); fs.chmodSync(LEDGER, 0o600); } catch { /* ignore */ }
+  try {
+    fs.mkdirSync(path.dirname(LEDGER), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), ...row }) + '\n', { mode: 0o600 });
+    fs.chmodSync(LEDGER, 0o600);
+  } catch { /* ignore */ }
 }
 function markTunnelLost(email, dead, log) {
   let m = {};
   try { m = JSON.parse(fs.readFileSync(LOST_FILE, 'utf8')); } catch { /* 首次 */ }
   if (!dead) {
-    if (m[email]) { delete m[email]; try { fs.writeFileSync(LOST_FILE, JSON.stringify(m, null, 1), { mode: 0o600 }); } catch { /* ignore */ } }
+    if (m[email]) {
+      delete m[email];
+      try { fs.mkdirSync(path.dirname(LOST_FILE), { recursive: true, mode: 0o700 }); fs.writeFileSync(LOST_FILE, JSON.stringify(m, null, 1), { mode: 0o600 }); } catch { /* ignore */ }
+    }
     return false;
   }
   if (!m[email]) {
     m[email] = Date.now();
-    try { fs.writeFileSync(LOST_FILE, JSON.stringify(m, null, 1), { mode: 0o600 }); } catch { /* ignore */ }
+    try { fs.mkdirSync(path.dirname(LOST_FILE), { recursive: true, mode: 0o700 }); fs.writeFileSync(LOST_FILE, JSON.stringify(m, null, 1), { mode: 0o600 }); } catch { /* ignore */ }
     return false;
   }
   const hours = (Date.now() - Number(m[email])) / 3600000;
@@ -47,7 +57,7 @@ function markTunnelLost(email, dead, log) {
   log(email + ' | 隧道失联 ' + Math.round(hours * 10) / 10 + ' 小时（满 24 小时报警）');
   return false;
 }
-const LOG = ROOT + '/farm/state/keepalive.log';
+const LOG = resolveFarmStateFile('keepalive.log');
 const EDGE = process.env.PHONE_EDGE_BASE || 'http://127.0.0.1:18083';
 const STAY_MS = Number(process.env.STAY_MS || 90000);
 const DRY = process.argv.includes('--dry-run');
@@ -55,17 +65,65 @@ const NL = String.fromCharCode(10);
 const log = (...a) => {
   const line = new Date().toISOString() + ' ' + a.join(' ');
   console.log(line);
-  try { fs.appendFileSync(LOG, line + NL, { mode: 0o600 }); } catch { /* ignore */ }
+  try {
+    fs.mkdirSync(path.dirname(LOG), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(LOG, line + NL, { mode: 0o600 });
+  } catch { /* ignore */ }
 };
 const curl = (a) => new Promise((res) => { const p = spawn('curl', a); let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => res(s)); p.on('error', () => res('')); });
 
-function loadAccounts() {
+function mergeVaultAccountMeta(baseAcct, vaultAccount) {
+  const out = { ...(baseAcct || {}) };
+  if (!vaultAccount || typeof vaultAccount !== 'object') return out;
+  const pick = (...vals) => {
+    for (const v of vals) {
+      if (v !== undefined && v !== null && String(v).trim()) return String(v).trim();
+    }
+    return '';
+  };
+  const exitSn = pick(vaultAccount.exit_sn, vaultAccount.exitSn, vaultAccount.exit?.sn);
+  const exitIp = pick(vaultAccount.exit_ip, vaultAccount.exitIp, vaultAccount.exit?.ip);
+  const exitOrg = pick(vaultAccount.exit_org, vaultAccount.exitOrg, vaultAccount.exit?.org);
+  const exitCity = pick(vaultAccount.exit_city, vaultAccount.exitCity, vaultAccount.exit?.city);
+  const exitRegion = pick(vaultAccount.exit_region, vaultAccount.exitRegion, vaultAccount.exit?.region);
+  const exitCountry = pick(vaultAccount.exit_country, vaultAccount.exitCountry, vaultAccount.exit?.country);
+  const nativeProfile = pick(vaultAccount.primary_device_id, vaultAccount.primaryDeviceId, vaultAccount.device?.primaryNativeProfileId);
+  if (exitSn) out.exit = exitSn;
+  if (exitIp) out.exitIp = exitIp;
+  if (exitOrg) out.exitOrg = exitOrg;
+  if (exitCity) out.exitCity = exitCity;
+  if (exitRegion) out.exitRegion = exitRegion;
+  if (exitCountry) out.exitCountry = exitCountry;
+  if (nativeProfile) out.nativeProfile = nativeProfile;
+  if (typeof vaultAccount.gmailOk === 'boolean') out.gmailOk = vaultAccount.gmailOk;
+  return out;
+}
+
+async function loadAccounts() {
   const byEmail = new Map();
-  for (const line of fs.readFileSync(LEDGER, 'utf8').split(NL)) {
-    if (!line.trim()) continue;
-    let r; try { r = JSON.parse(line); } catch { continue; }
-    const cur = byEmail.get(r.email) || {};
-    byEmail.set(r.email, { ...cur, ...r });
+  try {
+    for (const line of fs.readFileSync(LEDGER, 'utf8').split(NL)) {
+      if (!line.trim()) continue;
+      let r; try { r = JSON.parse(line); } catch { continue; }
+      if (!r.email) continue;
+      const key = String(r.email).trim().toLowerCase();
+      const cur = byEmail.get(key) || {};
+      byEmail.set(key, { ...cur, ...r, email: key });
+    }
+  } catch { /* 本地账本可能不存在 */ }
+  try {
+    const vc = await loadVaultClientIfConfigured();
+    if (vc && typeof vc.listAccounts === 'function') {
+      const res = await vc.listAccounts();
+      for (const item of (Array.isArray(res?.items) ? res.items : [])) {
+        const key = String(item?.email || '').trim().toLowerCase();
+        if (!key) continue;
+        const cur = byEmail.get(key) || { email: key };
+        byEmail.set(key, mergeVaultAccountMeta(cur, item));
+      }
+    }
+  } catch (e) {
+    log('Vault 账号列表读取失败，回退本地账本: ' + String(e?.message || e).slice(0, 120));
   }
   return [...byEmail.values()].filter((r) => r.gmailOk === true && r.email);
 }
@@ -81,62 +139,234 @@ async function tunnelsWithRetry() {
 
 async function keepOne(acct, items) {
   const email = acct.email;
-  const wantSn = acct.exit || '';
-  const wantIp = acct.exitIp || '';
-  const t = items.find((x) => x.sn === wantSn);
-  if (!t || !t.scanner_entry) { log(email + ' | SKIP | 建号隧道不可用（' + (wantSn || '未记录') + '）'); if (markTunnelLost(email, true, log)) return 'lost'; return 'skip'; }
-  const ip = (await curl(['-s', '--max-time', '12', '-x', t.scanner_entry, 'https://api.ipify.org'])).trim();
-  // PROBE_REQUIRED：探活拿不到出口 IP = 这条隧道此刻不通（设备离线/租约失效），
-  // 绝不能当成"与建号一致"就往下开浏览器 —— 那会变成用别的出口登录，等于把号废掉。
-  if (!ip) { log(email + ' | SKIP | 隧道探活失败（' + wantSn + ' 此刻不通，设备可能离线），不打开浏览器'); if (markTunnelLost(email, true, log)) return 'lost'; return 'skip'; }
-  markTunnelLost(email, false, log);
-  // 出口判据：隧道一致是硬条件；地址可以在同一运营商、同一城市内漂移，漂了就放行并把新地址记回账本
-  const exitVerdict = await AP.judgeExit(acct, { sn: wantSn, ip }, (m) => log(email + ' | ' + m));
-  if (exitVerdict.verdict === 'same') log(email + ' | 出口 ' + wantSn + ' → ' + ip + '（与建号一致）');
-  else if (exitVerdict.verdict === 'drift') {
-    appendLedgerRow({ email, event: 'exit-drift', exit: wantSn, exitIp: ip, exitOrg: exitVerdict.org, exitCity: exitVerdict.city, exitRegion: exitVerdict.region, prevIp: exitVerdict.prevIp });
-    log(email + ' | 出口 ' + wantSn + ' → ' + ip + '（' + exitVerdict.reason + '，已记回账本）');
-  } else { log(email + ' | SKIP | ' + exitVerdict.reason + '，不打开浏览器'); return 'skip'; }
-  if (DRY) { log(email + ' | DRY-RUN 到此为止'); return 'dry'; }
+  const acctLog = (m) => log(email + ' | ' + m);
 
-  const P = { os: 'windows', geoip: false, locale: 'en-US', timezoneId: 'Asia/Ho_Chi_Minh', humanize: false, window: [1360, 900], firefox_user_prefs: { 'network.proxy.socks_remote_dns': true } };
-  // 同设备同登录态：复用账号名下已有的原生 profile，登录态由框架按 profile 自动加载
-  const r = await AP.openAccountBrowser({ email, proxy: t.scanner_entry.replace('socks5h://', 'socks5://'), options: P, log: (m) => log(email + ' | ' + m) });
-  const A = r.session;
-  let verdict = 'unknown';
-  try {
-    const pa = await A.getPage();
-    await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
-    // 等路径落稳（Gmail 打开后实测 18 秒左右才跳转，固定等 9 秒会误判成需要重登）
-    let p1 = '', lastP = '', stable = 0;
-    for (let i = 0; i < 30; i += 1) {
-      await pa.waitForTimeout(3000);
-      p1 = String(await pa.evaluate(() => location.pathname).catch(() => ''));
-      if (p1 === lastP && p1 && p1 !== '/') stable += 1; else stable = 0;
-      lastP = p1;
-      if (stable >= 2) break;
+  const checkExitAndProbe = async (effectiveAcct, vaultClient = null) => {
+    const wantSn = effectiveAcct.exit || '';
+    const t = items.find((x) => x.sn === wantSn);
+    if (!t || !t.scanner_entry) {
+      log(email + ' | SKIP | 建号隧道不可用（' + (wantSn || '未记录') + '）');
+      const lost = markTunnelLost(email, true, log);
+      return { ok: false, verdict: lost ? 'lost' : 'skip' };
     }
-    if (/recaptcha/i.test(p1)) { log(email + ' | RISK | 撞到 recaptcha，立即停止并冷却'); verdict = 'risk'; }
-    else if (/mail\/u\//.test(p1)) {
-      log(email + ' | OK | 已登录，停留 ' + Math.round(STAY_MS / 1000) + ' 秒');
-      await pa.waitForTimeout(STAY_MS);
-      verdict = 'ok';
+    const ip = (await curl(['-s', '--max-time', '12', '-x', t.scanner_entry, 'https://api.ipify.org'])).trim();
+    // PROBE_REQUIRED：探活拿不到出口 IP = 这条隧道此刻不通（设备离线/租约失效），
+    // 绝不能当成"与建号一致"就往下开浏览器 —— 那会变成用别的出口登录，等于把号废掉。
+    if (!ip) {
+      log(email + ' | SKIP | 隧道探活失败（' + wantSn + ' 此刻不通，设备可能离线），不打开浏览器');
+      const lost = markTunnelLost(email, true, log);
+      return { ok: false, verdict: lost ? 'lost' : 'skip' };
+    }
+    markTunnelLost(email, false, log);
+    // 出口判据：隧道一致是硬条件；地址可以在同一运营商、同一城市内漂移，漂了就放行并把新地址记回账本
+    const exitVerdict = await AP.judgeExit(effectiveAcct, { sn: wantSn, ip }, acctLog);
+    if (exitVerdict.verdict === 'same') {
+      log(email + ' | 出口 ' + wantSn + ' → ' + ip + '（与建号一致）');
+    } else if (exitVerdict.verdict === 'drift') {
+      const driftTs = new Date().toISOString();
+      appendLedgerRow({ email, event: 'exit-drift', exit: wantSn, exitIp: ip, exitOrg: exitVerdict.org, exitCity: exitVerdict.city, exitRegion: exitVerdict.region, prevIp: exitVerdict.prevIp });
+      log(email + ' | 出口 ' + wantSn + ' → ' + ip + '（' + exitVerdict.reason + '，已记回账本）');
+      if (!DRY && (vaultClient || isVaultServerMode())) {
+        await pushOrEnqueueIngest({
+          email,
+          acctId: AP.profileIdForAccount(email),
+          accountPatch: {
+            lastEvent: 'exit-drift',
+            exitSn: wantSn,
+            exitIp: ip,
+            exitOrg: exitVerdict.org || '',
+            exitCity: exitVerdict.city || '',
+            exitCountry: exitVerdict.country || '',
+            tunnelLost: false,
+            lastCheckedAt: driftTs,
+          },
+          event: {
+            eventType: 'exit-drift',
+            occurredAt: driftTs,
+            payload: {
+              exit: wantSn,
+              exitIp: ip,
+              exitOrg: exitVerdict.org || '',
+              exitCity: exitVerdict.city || '',
+              exitRegion: exitVerdict.region || '',
+              prevIp: exitVerdict.prevIp || '',
+            },
+          },
+        }, { vaultClient, log: acctLog }).catch(() => {});
+      }
     } else {
-      log(email + ' | RELOGIN | 落在 ' + p1 + '（需要重新登录，不在养号流程里做）');
-      verdict = 'relogin';
+      log(email + ' | SKIP | ' + exitVerdict.reason + '，不打开浏览器');
+      return { ok: false, verdict: 'skip' };
     }
-    // 登录态不用手工存：下面 A.stop() 会按 profile 自动写回
-  } catch (e) {
-    log(email + ' | ERR | ' + String((e && e.message) || e).slice(0, 120));
-    verdict = 'error';
-  } finally {
-    try { await A.stop(); AP.trackGoodStorageState(r.nativeProfileId); } catch { /* ignore */ }
+    return { ok: true, t, wantSn, ip };
+  };
+
+  if (DRY) {
+    const chk = await checkExitAndProbe(acct, null);
+    if (!chk.ok) return chk.verdict;
+    log(email + ' | DRY-RUN 到此为止');
+    return 'dry';
   }
-  return verdict;
+
+  let leaseRevoked = false;
+  try {
+    return await withVaultAccountSession(
+      {
+        email,
+        actor: 'keepalive',
+        deviceId: acct.nativeProfile || null,
+        log: acctLog,
+        onLeaseRevoked: () => {
+          leaseRevoked = true;
+          log(email + ' | ⚠ Vault 租约被吊销，准备优雅结束养号会话');
+        },
+      },
+      async (ctx) => {
+        const effectiveAcct = mergeVaultAccountMeta(acct, ctx?.account);
+        const chk = await checkExitAndProbe(effectiveAcct, ctx?.vaultClient || null);
+        if (!chk.ok) return chk.verdict;
+        const { t, wantSn, ip } = chk;
+
+        const profilesDir = ctx?.profileDir ? path.dirname(ctx.profileDir) : resolveAccountProfilesDir();
+        const acctProfileId = AP.profileIdForAccount(email);
+        const targetNativeId = effectiveAcct.nativeProfile || ctx?.deviceId || null;
+        const existingProfiles = AP.listNativeProfiles(acctProfileId, { profilesDir });
+        const hasExistingProfile = Boolean(
+          (targetNativeId && fs.existsSync(path.join(profilesDir, targetNativeId, 'profile.json')))
+          || existingProfiles.length > 0
+        );
+        const expectedIdentitySha256 = ctx?.expectedIdentitySha256 || ctx?.bundle?.identitySha256 || null;
+        // 复用已有 profile 时绝不传硬编码 locale/timezoneId/os/window 覆盖冻结指纹
+        const P = hasExistingProfile
+          ? {
+              firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
+              ...(expectedIdentitySha256 ? { expectedIdentitySha256 } : {}),
+            }
+          : {
+              os: 'windows',
+              geoip: false,
+              humanize: false,
+              window: [1360, 900],
+              firefox_user_prefs: { 'network.proxy.socks_remote_dns': true },
+              ...(expectedIdentitySha256 ? { expectedIdentitySha256 } : {}),
+            };
+
+        // 同设备同登录态：复用账号名下已有的原生 profile，登录态由框架按 profile 自动加载
+        const r = await AP.openAccountBrowser({
+          email,
+          proxy: t.scanner_entry.replace('socks5h://', 'socks5://'),
+          options: P,
+          log: acctLog,
+          nativeProfileId: targetNativeId,
+          profilesDir,
+        });
+        const A = r.session;
+        let pa = null;
+        let p1 = '';
+        let verdict = 'unknown';
+        try {
+          pa = await A.getPage();
+          await pa.goto('https://mail.google.com/', { waitUntil: 'domcontentloaded', timeout: 90000 }).catch(() => {});
+          // 等路径落稳（Gmail 打开后实测 18 秒左右才跳转，固定等 9 秒会误判成需要重登）
+          let lastP = '', stable = 0;
+          for (let i = 0; i < 30 && !leaseRevoked; i += 1) {
+            await pa.waitForTimeout(3000);
+            p1 = String(await pa.evaluate(() => location.pathname).catch(() => ''));
+            if (p1 === lastP && p1 && p1 !== '/') stable += 1; else stable = 0;
+            lastP = p1;
+            if (stable >= 2) break;
+          }
+          if (leaseRevoked) {
+            log(email + ' | SKIP | 租约在养号途中失效，已提前优雅退出');
+            verdict = 'skip';
+          } else if (/recaptcha/i.test(p1)) {
+            log(email + ' | RISK | 撞到 recaptcha，立即停止并冷却');
+            verdict = 'risk';
+          } else if (/mail\/u\//.test(p1)) {
+            log(email + ' | OK | 已登录，停留 ' + Math.round(STAY_MS / 1000) + ' 秒');
+            const stayEnd = Date.now() + STAY_MS;
+            while (Date.now() < stayEnd && !leaseRevoked) {
+              await pa.waitForTimeout(Math.min(5000, Math.max(200, stayEnd - Date.now())));
+            }
+            verdict = 'ok';
+          } else {
+            log(email + ' | RELOGIN | 落在 ' + p1 + '（需要重新登录，不在养号流程里做）');
+            verdict = 'relogin';
+          }
+        } catch (e) {
+          log(email + ' | ERR | ' + String((e && e.message) || e).slice(0, 120));
+          verdict = 'error';
+        } finally {
+          try {
+            await AP.saveLoginState(A, { page: pa, profilesDir }).catch(() => null);
+            await A.stop();
+            AP.trackGoodStorageState(r.nativeProfileId, { profilesDir });
+          } catch { /* ignore */ }
+        }
+
+        const checkedAt = new Date().toISOString();
+        const accountPatch = {
+          lastEvent: 'keepalive',
+          exitSn: wantSn,
+          exitIp: ip,
+          tunnelLost: false,
+          lastCheckedAt: checkedAt,
+          ...(verdict === 'ok' ? { gmailOk: true } : {}),
+          ...(verdict === 'risk' ? { risk: 'keepalive-recaptcha' } : {}),
+        };
+        if (ctx?.vaultClient || isVaultServerMode()) {
+          await pushOrEnqueueIngest({
+            email,
+            acctId: acctProfileId,
+            accountPatch,
+            event: {
+              eventType: 'keepalive',
+              occurredAt: checkedAt,
+              payload: {
+                verdict,
+                path: p1,
+                exit: wantSn,
+                exitIp: ip,
+                nativeProfile: r.nativeProfileId,
+              },
+            },
+          }, { vaultClient: ctx?.vaultClient || null, log: acctLog }).catch((e) => {
+            log(email + ' | Vault 同步 keepalive 事件失败: ' + String(e?.message || e).slice(0, 120));
+          });
+        }
+
+        return verdict;
+      }
+    );
+  } catch (err) {
+    const status = Number(err?.status ?? err?.statusCode ?? 0);
+    const code = String(err?.code || '');
+    if (status === 409 || code === 'vault_lease_conflict' || code === 'vault_offline_dirty_conflict') {
+      log(email + ' | SKIP | 账号正由其他机器持有活跃租约或存在未同步冲突 (' + (code || status) + ')，跳过养号');
+      return 'skip';
+    }
+    log(email + ' | ERR | Vault 会话失败: ' + String(err?.message || err).slice(0, 160));
+    return 'error';
+  }
 }
 
 const all = process.argv.includes('--all');
-const accounts = all ? loadAccounts() : (process.env.V_EMAIL ? [{ email: process.env.V_EMAIL, exit: process.env.EXIT_SN || '', exitIp: process.env.EXIT_IP || '' }] : []);
+let accounts = [];
+if (all) {
+  accounts = await loadAccounts();
+} else if (process.env.V_EMAIL) {
+  const wantEmail = String(process.env.V_EMAIL).trim().toLowerCase();
+  const base = { email: wantEmail };
+  try {
+    for (const line of fs.readFileSync(LEDGER, 'utf8').split(NL)) {
+      if (!line.trim()) continue;
+      try { const r = JSON.parse(line); if (String(r.email || '').trim().toLowerCase() === wantEmail) Object.assign(base, r); } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  if (process.env.EXIT_SN) base.exit = process.env.EXIT_SN;
+  if (process.env.EXIT_IP) base.exitIp = process.env.EXIT_IP;
+  accounts = [base];
+}
 if (!accounts.length) { log('没有要养号的账号（用 --all 或 V_EMAIL）'); process.exit(1); }
 log('=== 养号开始，共 ' + accounts.length + ' 个，DRY=' + DRY + ' ===');
 const items = await tunnelsWithRetry();

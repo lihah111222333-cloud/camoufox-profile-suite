@@ -57,8 +57,17 @@ if (!ip || (wantIp && ip !== wantIp)) { log('拒绝继续：出口不通或与�
 
 // 独占取号
 log('① 独占取号（' + COUNTRY + '）');
-const lease = await S.allocateNumber(COUNTRY, 900);
-if (!lease || !lease.phone) { log('取号失败: ' + JSON.stringify(lease).slice(0, 120)); process.exit(1); }
+let lease = null;
+for (let i = 0; i < Number(process.env.RECEIVE_ALLOC_TRIES || 20) && !lease; i += 1) {
+  const cand = await S.allocateNumber(COUNTRY, 900);
+  if (!cand || !cand.phone) continue;
+  const msgs = await S.receivedMessages(cand.phone, { limit: 100 }).catch(() => []);
+  const newestTs = msgs.reduce((mx, m) => Math.max(mx, Date.parse(String(m.message_date || m.created_at || '')) || 0), 0);
+  const fresh = newestTs && Date.now() - newestTs <= 48 * 3600 * 1000;
+  if (!fresh) { await S.releaseNumber(cand); continue; }
+  lease = cand;
+}
+if (!lease || !lease.phone) { log('取号失败：没有找到未验证 Google 的可用号'); process.exit(1); }
 log('   号码 ' + lease.phone + '（device_id=' + lease.device_id + '）');
 const NATIONAL = String(lease.phone).replace(/^\+84/, '');  // 越南：去掉 +84 前缀（备用，当前直接用完整国际号）
 
@@ -121,7 +130,11 @@ try {
       await opt.click().catch(() => {});
       await pa.waitForTimeout(7000);
       log('③ 已选手机验证，填号（逐字敲）');
-      const filled = await typeInto(pa, 'input[type="tel"]', lease.phone);
+      let phoneReady = false;
+      for (let i = 0; i < 10; i += 1) { if (await pa.locator('input[type="tel"]').count().catch(() => 0)) { phoneReady = true; break; } await pa.waitForTimeout(3000); }
+      log('   手机输入框 ' + (phoneReady ? '已出现' : '未出现'));
+      let filled = await typeInto(pa, 'input[type="tel"]', lease.phone);
+      if (!filled) filled = await typeInto(pa, 'input[type="text"]', lease.phone);
       log('   填号 ' + (filled ? '成功' : '失败'));
       const sent = await clickButton(pa, 'Next', 12000);
       log('   点 Next ' + (sent ? '成功' : '失败'));
@@ -169,6 +182,7 @@ finally {
     fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: EMAIL, password: PASS, stage: 'final', gmailOk: true, totpSecret: SECRET, exit: sn, exitIp: ip, profileId, via: 'pool-receive-code' }) + String.fromCharCode(10), { mode: 0o600 });
     log('已落账 final/gmailOk=true');
   }
+  try { await AP.saveLoginState(A).catch(() => null); } catch { /* ignore */ }
   try { await A.stop(); } catch { /* ignore */ }
   log('done ok=' + ok);
 }

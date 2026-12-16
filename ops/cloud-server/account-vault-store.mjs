@@ -11,10 +11,12 @@ import {
     MACHINE_TOKEN_PREFIX,
     MAX_LEASE_TTL_SEC,
     MIN_LEASE_TTL_SEC,
+    PROFILE_SPEC_SCHEMA_VERSION,
     VAULT_CRED_TYPES,
     VAULT_ERROR_CODES,
     VAULT_REVEAL_FIELDS,
-    VAULT_STORAGE_MODES
+    VAULT_STORAGE_MODES,
+    computeProfileIdentitySha256
 } from './account-vault-contract.mjs';
 import {
     assertNoSecretKeys,
@@ -31,6 +33,11 @@ import {
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEVICE_ID_RE = /^[a-zA-Z0-9._-]{3,128}$/;
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/i;
+const DEFAULT_RESOURCE_LEASE_TTL_SEC = 600;
+const MAX_RESOURCE_LEASE_KEYS = 64;
+const MAX_RESOURCE_KEY_LEN = 256;
+const RELEASED_LEASE_TOKEN_HASH = '0'.repeat(64);
 
 const GOOGLE_LOGIN_COOKIE_NAMES = new Set([
     'SID',
@@ -320,6 +327,26 @@ export function countGoogleLoginCookies(storageState, nowMs = Date.now()) {
     return seen.size;
 }
 
+function resolveSpecSchemaVersion(spec) {
+    if (!spec || typeof spec !== 'object' || Array.isArray(spec)) return 1;
+    const explicit = Number(spec.schemaVersion);
+    if (Number.isInteger(explicit) && explicit >= 1) return explicit;
+    if (spec.immutable && typeof spec.immutable === 'object' && !Array.isArray(spec.immutable)) {
+        return PROFILE_SPEC_SCHEMA_VERSION;
+    }
+    return 1;
+}
+
+function normalizeOptionalSha256(raw, fieldName = 'sha256') {
+    if (raw === null || raw === undefined) return null;
+    const s = String(raw).trim().toLowerCase();
+    if (!s) return null;
+    if (!SHA256_HEX_RE.test(s)) {
+        throw makeError(`Invalid ${fieldName} format`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+    }
+    return s;
+}
+
 export function stripMachinePathsFromProfileSpec(profileSpec) {
     if (!profileSpec || typeof profileSpec !== 'object' || Array.isArray(profileSpec)) {
         throw makeError('profileSpec must be an object', 400, VAULT_ERROR_CODES.INVALID_INPUT);
@@ -478,24 +505,58 @@ export function createAccountVaultStore({
     }
 
     async function runMigrations() {
+        let v1Ready = false;
+        let v2Ready = false;
         try {
             const probe = await db.query(
-                `SELECT (
-                    to_regclass('vault.accounts') IS NOT NULL
-                    AND to_regclass('vault.account_leases') IS NOT NULL
-                    AND to_regclass('vault.audit_logs') IS NOT NULL
-                    AND to_regclass('vault.machine_tokens') IS NOT NULL
-                ) AS ready`
+                `SELECT
+                    (
+                        to_regclass('vault.accounts') IS NOT NULL
+                        AND to_regclass('vault.account_leases') IS NOT NULL
+                        AND to_regclass('vault.audit_logs') IS NOT NULL
+                        AND to_regclass('vault.machine_tokens') IS NOT NULL
+                    ) AS v1_ready,
+                    (
+                        to_regclass('vault.resource_leases') IS NOT NULL
+                        AND EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_attribute
+                            WHERE attrelid = to_regclass('vault.devices')
+                              AND attname = 'identity_sha256'
+                              AND attnum > 0
+                              AND NOT attisdropped
+                        )
+                        AND EXISTS (
+                            SELECT 1
+                            FROM pg_catalog.pg_attribute
+                            WHERE attrelid = to_regclass('vault.devices')
+                              AND attname = 'spec_schema_version'
+                              AND attnum > 0
+                              AND NOT attisdropped
+                        )
+                    ) AS v2_ready`
             );
-            if (probe.rows[0]?.ready === true) {
+            v1Ready = probe.rows[0]?.v1_ready === true;
+            v2Ready = probe.rows[0]?.v2_ready === true;
+            if (v1Ready && v2Ready) {
                 await db.query('SELECT 1 FROM vault.accounts LIMIT 0');
+                await db.query('SELECT 1 FROM vault.resource_leases LIMIT 0');
                 return { ok: true, skippedExisting: true };
             }
         } catch {
             // Fall through to full migration on fresh databases
         }
-        const sql = fs.readFileSync(new URL('./migrations/001-account-vault.sql', import.meta.url), 'utf8');
-        await db.query(sql);
+        if (!v1Ready) {
+            const sql001 = fs.readFileSync(new URL('./migrations/001-account-vault.sql', import.meta.url), 'utf8');
+            await db.query(sql001);
+        }
+        if (!v2Ready) {
+            const sql002 = fs.readFileSync(
+                new URL('./migrations/002-device-identity-and-resource-leases.sql', import.meta.url),
+                'utf8'
+            );
+            await db.query(sql002);
+        }
         return { ok: true };
     }
 
@@ -2078,6 +2139,10 @@ export function createAccountVaultStore({
         baseRevision = null,
         forceOverwrite = false,
         requireLease = false,
+        allowIdentityMigration = false,
+        identitySha256 = null,
+        camoufoxVersion = null,
+        rejectOnGoodDowngrade = false,
         machineId = 'unknown',
         actor = 'system',
         ip = null
@@ -2091,6 +2156,8 @@ export function createAccountVaultStore({
             throw makeError(`Invalid storageMode: ${cleanMode}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
         }
 
+        const explicitIdentitySha = normalizeOptionalSha256(identitySha256, 'identitySha256');
+        const explicitCamoufoxVersion = pickNonEmptyString(camoufoxVersion, null);
         const parsedStorage = parseStorageStateInput(storageState);
         const parsedGoodStorage = parseStorageStateInput(goodStorageState);
         const createdBlobKeys = [];
@@ -2216,7 +2283,11 @@ export function createAccountVaultStore({
                         throw makeError(
                             `Device revision conflict: expected ${baseRevision}, current ${currentMaxRev}`,
                             409,
-                            VAULT_ERROR_CODES.VERSION_CONFLICT
+                            VAULT_ERROR_CODES.VERSION_CONFLICT,
+                            {
+                                expectedRevision: Number(baseRevision),
+                                actualRevision: currentMaxRev
+                            }
                         );
                     }
                 }
@@ -2225,10 +2296,54 @@ export function createAccountVaultStore({
                     throw makeError('profileSpec is required when creating a new device', 400, VAULT_ERROR_CODES.INVALID_INPUT);
                 }
 
-                // F6: Idempotent dedup for migration/resume when spec & snapshot hashes are already identical
-                const candidateSpecJson = (profileSpec && typeof profileSpec === 'object')
-                    ? JSON.stringify(stripMachinePathsFromProfileSpec(profileSpec))
+                // Immutable identity drift enforcement
+                const hasProfileSpec = Boolean(profileSpec && typeof profileSpec === 'object' && !Array.isArray(profileSpec));
+                const cleanSpec = hasProfileSpec ? stripMachinePathsFromProfileSpec(profileSpec) : null;
+                const incomingIdentitySha = explicitIdentitySha || (cleanSpec ? computeProfileIdentitySha256(cleanSpec) : null);
+
+                let expectedIdentitySha = existingDevice?.identity_sha256
+                    ? String(existingDevice.identity_sha256).trim().toLowerCase()
                     : null;
+                if (existingDevice && !expectedIdentitySha && existingDevice.profile_spec_enc) {
+                    try {
+                        const existingSpecBuf = openField(kekRing, {
+                            ciphertext: existingDevice.profile_spec_enc,
+                            iv: existingDevice.iv,
+                            auth_tag: existingDevice.auth_tag,
+                            wrapped_dek: existingDevice.wrapped_dek,
+                            kek_version: existingDevice.kek_version
+                        }, {
+                            table: 'devices',
+                            entityId: existingDevice.device_id,
+                            recordId: existingDevice.device_id
+                        });
+                        const existingStoredSpec = JSON.parse(existingSpecBuf.toString('utf8'));
+                        expectedIdentitySha = computeProfileIdentitySha256(existingStoredSpec);
+                    } catch {
+                        // Fall through if legacy spec could not be parsed
+                    }
+                }
+
+                if (
+                    existingDevice &&
+                    incomingIdentitySha &&
+                    expectedIdentitySha &&
+                    incomingIdentitySha !== expectedIdentitySha &&
+                    allowIdentityMigration !== true
+                ) {
+                    throw makeError(
+                        '设备指纹身份发生漂移，拒绝静默覆盖（需显式 allowIdentityMigration=true）',
+                        409,
+                        VAULT_ERROR_CODES.IDENTITY_DRIFT,
+                        {
+                            expectedIdentitySha256: expectedIdentitySha,
+                            incomingIdentitySha256: incomingIdentitySha
+                        }
+                    );
+                }
+
+                // F6: Idempotent dedup for migration/resume when spec & snapshot hashes are already identical
+                const candidateSpecJson = cleanSpec ? JSON.stringify(cleanSpec) : null;
                 const candidateSpecSha = candidateSpecJson ? sha256Hex(candidateSpecJson) : (existingDevice?.spec_sha256 || null);
                 const candidateStorageSha = parsedStorage ? sha256Hex(JSON.stringify(parsedStorage)) : null;
                 const candidateGoodSha = parsedGoodStorage ? sha256Hex(JSON.stringify(parsedGoodStorage)) : null;
@@ -2254,8 +2369,40 @@ export function createAccountVaultStore({
                     }
                 }
 
+                const existingGoodCount = Number(existingGoodSnap?.login_cookie_count || 0);
+                const incomingStorageCount = parsedStorage ? countGoogleLoginCookies(parsedStorage, nowMs) : null;
+                const incomingGoodCount = parsedGoodStorage ? countGoogleLoginCookies(parsedGoodStorage, nowMs) : null;
+
+                if (existingDevice?.good_snapshot_id && rejectOnGoodDowngrade === true) {
+                    const candidateCountForGuard = parsedGoodStorage
+                        ? incomingGoodCount
+                        : (parsedStorage ? incomingStorageCount : null);
+                    if (
+                        candidateCountForGuard !== null &&
+                        (candidateCountForGuard === 0 || candidateCountForGuard < existingGoodCount)
+                    ) {
+                        throw makeError(
+                            '拒绝用更弱登录态覆盖有效 good_snapshot',
+                            409,
+                            VAULT_ERROR_CODES.GOOD_STATE_DOWNGRADE,
+                            {
+                                existingGoodCookieCount: existingGoodCount,
+                                incomingCookieCount: candidateCountForGuard
+                            }
+                        );
+                    }
+                }
+
+                const identityChangedExplicitly = Boolean(
+                    existingDevice &&
+                    incomingIdentitySha &&
+                    expectedIdentitySha &&
+                    incomingIdentitySha !== expectedIdentitySha
+                );
+
                 if (
                     existingDevice &&
+                    !identityChangedExplicitly &&
                     (!candidateSpecJson || candidateSpecSha === existingDevice.spec_sha256) &&
                     (!candidateStorageSha || candidateStorageSha === existingLatestSnap?.content_sha256) &&
                     (!candidateGoodSha || candidateGoodSha === existingGoodSnap?.content_sha256) &&
@@ -2267,32 +2414,58 @@ export function createAccountVaultStore({
                         deviceId: cleanDeviceId,
                         revision: currentMaxRev,
                         specSha256: existingDevice.spec_sha256 || null,
+                        identitySha256: existingDevice.identity_sha256
+                            ? String(existingDevice.identity_sha256).trim().toLowerCase()
+                            : (expectedIdentitySha || incomingIdentitySha || null),
+                        specSchemaVersion: Number(existingDevice.spec_schema_version || 1),
+                        camoufoxVersion: existingDevice.camoufox_version || null,
                         snapshotSha256: existingLatestSnap?.content_sha256 || existingGoodSnap?.content_sha256 || null,
                         loginCookieCount: Number(existingLatestSnap?.login_cookie_count || 0),
-                        goodCookieCount: Number(existingGoodSnap?.login_cookie_count || 0),
+                        goodCookieCount: existingGoodCount,
                         goodPromoted: false,
+                        preservedGoodSnapshot: false,
                         warning: null
                     };
                 }
 
                 let specSha256 = existingDevice?.spec_sha256 || null;
-                if (profileSpec && typeof profileSpec === 'object') {
-                    const cleanSpec = stripMachinePathsFromProfileSpec(profileSpec);
-                    const specJson = JSON.stringify(cleanSpec);
+                let effectiveIdentitySha = incomingIdentitySha || expectedIdentitySha || null;
+                let effectiveSpecSchemaVersion = Number(existingDevice?.spec_schema_version || 1);
+                let effectiveCamoufoxVersion = explicitCamoufoxVersion || existingDevice?.camoufox_version || null;
+
+                if (cleanSpec) {
+                    const specJson = candidateSpecJson;
                     specSha256 = sha256Hex(specJson);
+                    effectiveSpecSchemaVersion = resolveSpecSchemaVersion(cleanSpec);
                     const sealedSpec = sealField(kekRing, specJson, {
                         table: 'devices',
                         entityId: cleanDeviceId,
                         recordId: cleanDeviceId
                     });
-                    const deviceModel = cleanSpec.deviceModel || cleanSpec.hardwareProfile?.model || null;
-                    const osName = cleanSpec.os || null;
+                    const deviceModel = cleanSpec.deviceModel
+                        || cleanSpec.hardwareProfile?.deviceModel
+                        || cleanSpec.hardwareProfile?.model
+                        || null;
+                    const osName = cleanSpec.os || cleanSpec.targetOs || cleanSpec.immutable?.targetOs || null;
                     const resolvedLocale = cleanSpec.resolvedLocale
+                        || cleanSpec.immutable?.locale
                         || (Array.isArray(cleanSpec.locale) ? cleanSpec.locale[0] : cleanSpec.locale)
                         || null;
-                    const resolvedTimezone = cleanSpec.resolvedTimezoneId || cleanSpec.timezoneId || null;
+                    const resolvedTimezone = cleanSpec.resolvedTimezoneId
+                        || cleanSpec.immutable?.timezoneId
+                        || cleanSpec.timezoneId
+                        || null;
                     const exitSnOrigin = parseSignupSnFromProxyUsername(cleanSpec.proxy?.username) || null;
-                    const camoufoxVersion = cleanSpec.camoufoxVersion || null;
+                    const specCamoufoxVersion = pickNonEmptyString(
+                        explicitCamoufoxVersion,
+                        pickNonEmptyString(
+                            cleanSpec.camoufoxVersion
+                            ?? cleanSpec.camoufoxRelease
+                            ?? cleanSpec.immutable?.camoufoxRelease,
+                            null
+                        )
+                    );
+                    effectiveCamoufoxVersion = specCamoufoxVersion || effectiveCamoufoxVersion;
 
                     if (existingDevice) {
                         await client.query(
@@ -2312,6 +2485,8 @@ export function createAccountVaultStore({
                                  kek_version = $14,
                                  spec_sha256 = $15,
                                  spec_version = spec_version + 1,
+                                 identity_sha256 = COALESCE($17, identity_sha256),
+                                 spec_schema_version = $18,
                                  updated_at = $16::timestamptz
                              WHERE device_id = $1`,
                             [
@@ -2320,17 +2495,19 @@ export function createAccountVaultStore({
                                 cleanMode,
                                 deviceModel,
                                 osName,
-                                resolvedLocale ? String(resolvedLocale) : null,
+                                Array.isArray(resolvedLocale) ? String(resolvedLocale[0] || '') || null : (resolvedLocale ? String(resolvedLocale) : null),
                                 resolvedTimezone ? String(resolvedTimezone) : null,
                                 exitSnOrigin,
-                                camoufoxVersion ? String(camoufoxVersion) : null,
+                                specCamoufoxVersion,
                                 sealedSpec.ciphertext,
                                 sealedSpec.iv,
                                 sealedSpec.authTag,
                                 sealedSpec.wrappedDek,
                                 sealedSpec.kekVersion,
                                 specSha256,
-                                nowIso
+                                nowIso,
+                                effectiveIdentitySha,
+                                effectiveSpecSchemaVersion
                             ]
                         );
                     } else {
@@ -2339,12 +2516,14 @@ export function createAccountVaultStore({
                                 device_id, account_id, storage_mode, device_model, os,
                                 resolved_locale, resolved_timezone, exit_sn_origin, camoufox_version,
                                 profile_spec_enc, iv, auth_tag, wrapped_dek, kek_version,
-                                spec_sha256, spec_version, created_at, updated_at
+                                spec_sha256, spec_version, identity_sha256, spec_schema_version,
+                                created_at, updated_at
                             ) VALUES (
                                 $1, $2::uuid, $3, $4, $5,
                                 $6, $7, $8, $9,
                                 $10, $11, $12, $13, $14,
-                                $15, 1, $16::timestamptz, $16::timestamptz
+                                $15, 1, $17, $18,
+                                $16::timestamptz, $16::timestamptz
                             )`,
                             [
                                 cleanDeviceId,
@@ -2352,17 +2531,19 @@ export function createAccountVaultStore({
                                 cleanMode,
                                 deviceModel,
                                 osName,
-                                resolvedLocale ? String(resolvedLocale) : null,
+                                Array.isArray(resolvedLocale) ? String(resolvedLocale[0] || '') || null : (resolvedLocale ? String(resolvedLocale) : null),
                                 resolvedTimezone ? String(resolvedTimezone) : null,
                                 exitSnOrigin,
-                                camoufoxVersion ? String(camoufoxVersion) : null,
+                                specCamoufoxVersion,
                                 sealedSpec.ciphertext,
                                 sealedSpec.iv,
                                 sealedSpec.authTag,
                                 sealedSpec.wrappedDek,
                                 sealedSpec.kekVersion,
                                 specSha256,
-                                nowIso
+                                nowIso,
+                                effectiveIdentitySha,
+                                effectiveSpecSchemaVersion
                             ]
                         );
                     }
@@ -2378,8 +2559,6 @@ export function createAccountVaultStore({
                     );
                 }
 
-                const existingGoodCount = Number(existingGoodSnap?.login_cookie_count || 0);
-
                 let nextRevision = currentMaxRev;
                 let latestSnapshotId = existingDevice?.latest_snapshot_id || null;
                 let goodSnapshotId = existingDevice?.good_snapshot_id || null;
@@ -2387,6 +2566,7 @@ export function createAccountVaultStore({
                 let loginCookieCount = Number(existingLatestSnap?.login_cookie_count || 0);
                 let goodCookieCount = existingGoodCount;
                 let goodPromoted = false;
+                let preservedGoodSnapshot = false;
                 let warning = null;
 
                 async function persistSnapshot(stateObj, kind, stateLoginCookies) {
@@ -2445,34 +2625,39 @@ export function createAccountVaultStore({
                 }
 
                 if (parsedStorage) {
-                    loginCookieCount = countGoogleLoginCookies(parsedStorage, nowMs);
+                    loginCookieCount = incomingStorageCount;
                     const saved = await persistSnapshot(parsedStorage, 'storage_state', loginCookieCount);
                     latestSnapshotId = saved.snapId;
                     snapshotSha256 = saved.contentSha256;
 
                     if (!parsedGoodStorage) {
                         if (
+                            loginCookieCount > 0 &&
                             loginCookieCount >= GOOD_STATE_MIN_LOGIN_COOKIES &&
                             (!goodSnapshotId || loginCookieCount >= existingGoodCount)
                         ) {
                             goodSnapshotId = saved.snapId;
                             goodCookieCount = loginCookieCount;
                             goodPromoted = true;
-                        } else if (goodSnapshotId && loginCookieCount < existingGoodCount) {
+                        } else if (goodSnapshotId && (loginCookieCount === 0 || loginCookieCount < existingGoodCount)) {
+                            preservedGoodSnapshot = true;
                             warning = 'preserved_previous_good_snapshot';
                         }
                     }
                 }
 
                 if (parsedGoodStorage) {
-                    const candidateGoodCount = countGoogleLoginCookies(parsedGoodStorage, nowMs);
+                    const candidateGoodCount = incomingGoodCount;
                     if (
+                        candidateGoodCount > 0 &&
                         candidateGoodCount >= GOOD_STATE_MIN_LOGIN_COOKIES &&
                         (!goodSnapshotId || candidateGoodCount >= existingGoodCount)
                     ) {
                         const candidateSha = sha256Hex(JSON.stringify(parsedGoodStorage));
                         if (latestSnapshotId && snapshotSha256 === candidateSha) {
                             goodSnapshotId = latestSnapshotId;
+                        } else if (existingGoodSnap && existingGoodSnap.content_sha256 === candidateSha) {
+                            goodSnapshotId = existingGoodSnap.id;
                         } else {
                             const savedGood = await persistSnapshot(parsedGoodStorage, 'good_storage_state', candidateGoodCount);
                             goodSnapshotId = savedGood.snapId;
@@ -2485,6 +2670,7 @@ export function createAccountVaultStore({
                         goodCookieCount = candidateGoodCount;
                         goodPromoted = true;
                     } else if (goodSnapshotId) {
+                        preservedGoodSnapshot = true;
                         warning = 'preserved_previous_good_snapshot';
                     }
                 }
@@ -2493,9 +2679,18 @@ export function createAccountVaultStore({
                     `UPDATE vault.devices
                      SET latest_snapshot_id = $2::uuid,
                          good_snapshot_id = $3::uuid,
+                         identity_sha256 = COALESCE($5, identity_sha256),
+                         camoufox_version = COALESCE($6, camoufox_version),
                          updated_at = $4::timestamptz
                      WHERE device_id = $1`,
-                    [cleanDeviceId, latestSnapshotId, goodSnapshotId, nowIso]
+                    [
+                        cleanDeviceId,
+                        latestSnapshotId,
+                        goodSnapshotId,
+                        nowIso,
+                        effectiveIdentitySha,
+                        explicitCamoufoxVersion
+                    ]
                 );
 
                 await writeAudit(client, {
@@ -2512,6 +2707,9 @@ export function createAccountVaultStore({
                         loginCookieCount,
                         goodCookieCount,
                         goodPromoted,
+                        preservedGoodSnapshot,
+                        identitySha256: effectiveIdentitySha,
+                        specSchemaVersion: effectiveSpecSchemaVersion,
                         warning
                     }
                 });
@@ -2521,10 +2719,14 @@ export function createAccountVaultStore({
                     deviceId: cleanDeviceId,
                     revision: nextRevision,
                     specSha256,
+                    identitySha256: effectiveIdentitySha,
+                    specSchemaVersion: effectiveSpecSchemaVersion,
+                    camoufoxVersion: effectiveCamoufoxVersion,
                     snapshotSha256,
                     loginCookieCount,
                     goodCookieCount,
                     goodPromoted,
+                    preservedGoodSnapshot,
                     warning
                 };
             });
@@ -2657,6 +2859,16 @@ export function createAccountVaultStore({
         const loginCookieCount = latestSnap ? Number(latestSnap.login_cookie_count) : 0;
         const goodCookieCount = goodSnap ? Number(goodSnap.login_cookie_count) : 0;
 
+        const computedIdentitySha = device.identity_sha256
+            ? String(device.identity_sha256).trim().toLowerCase()
+            : computeProfileIdentitySha256(profileSpec);
+        const specSchemaVersion = Number(device.spec_schema_version || resolveSpecSchemaVersion(profileSpec));
+        const camoufoxVersion = device.camoufox_version
+            || profileSpec?.camoufoxVersion
+            || profileSpec?.camoufoxRelease
+            || profileSpec?.immutable?.camoufoxRelease
+            || null;
+
         await writeAudit(db, {
             action: 'device.pull',
             actor,
@@ -2675,6 +2887,9 @@ export function createAccountVaultStore({
             deviceId: device.device_id,
             revision,
             specSha256: device.spec_sha256,
+            identitySha256: computedIdentitySha,
+            specSchemaVersion,
+            camoufoxVersion,
             snapshotSha256,
             goodSnapshotSha256: goodSnap?.content_sha256 || null,
             storageMode: device.storage_mode,
@@ -2684,6 +2899,369 @@ export function createAccountVaultStore({
             loginCookieCount,
             goodCookieCount
         };
+    }
+
+    function normalizeResourceKeysOrThrow(keys) {
+        if (!Array.isArray(keys) || keys.length === 0) {
+            throw makeError('keys must be a non-empty array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const unique = new Set();
+        for (const raw of keys) {
+            const key = String(raw || '').trim();
+            if (!key || key.length > MAX_RESOURCE_KEY_LEN) {
+                throw makeError('Invalid resource key', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            unique.add(key);
+        }
+        if (unique.size === 0 || unique.size > MAX_RESOURCE_LEASE_KEYS) {
+            throw makeError(
+                `Resource key count must be between 1 and ${MAX_RESOURCE_LEASE_KEYS}`,
+                400,
+                VAULT_ERROR_CODES.INVALID_INPUT
+            );
+        }
+        return [...unique].sort();
+    }
+
+    function normalizeResourceLeaseEntriesOrThrow(leases, { allowEmpty = false } = {}) {
+        if (!Array.isArray(leases)) {
+            throw makeError('leases must be an array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        if (leases.length === 0) {
+            if (allowEmpty) return [];
+            throw makeError('leases must be a non-empty array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        if (leases.length > MAX_RESOURCE_LEASE_KEYS) {
+            throw makeError(`Too many leases (max ${MAX_RESOURCE_LEASE_KEYS})`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const byKey = new Map();
+        for (const entry of leases) {
+            if (!entry || typeof entry !== 'object') {
+                throw makeError('Invalid resource lease entry', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            const resourceKey = String(entry.resourceKey ?? entry.key ?? '').trim();
+            const leaseToken = String(entry.leaseToken ?? '').trim();
+            if (!resourceKey || resourceKey.length > MAX_RESOURCE_KEY_LEN || !leaseToken) {
+                throw makeError('Each lease entry requires resourceKey and leaseToken', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            const rawFencing = entry.fencingToken;
+            let fencingToken = null;
+            if (rawFencing !== null && rawFencing !== undefined && rawFencing !== '') {
+                const n = Number(rawFencing);
+                if (!Number.isInteger(n) || n <= 0) {
+                    throw makeError('Invalid fencingToken', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+                }
+                fencingToken = n;
+            }
+            const prev = byKey.get(resourceKey);
+            if (prev && (prev.leaseToken !== leaseToken || prev.fencingToken !== fencingToken)) {
+                throw makeError(`Duplicate conflicting lease entry for ${resourceKey}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            byKey.set(resourceKey, { resourceKey, leaseToken, fencingToken });
+        }
+        return [...byKey.values()].sort((a, b) => a.resourceKey.localeCompare(b.resourceKey));
+    }
+
+    async function acquireResourceLeases({
+        keys,
+        ttlSec = DEFAULT_RESOURCE_LEASE_TTL_SEC,
+        holderMachineId = null,
+        machineId = null,
+        holderHostname = null,
+        hostname = null,
+        holderPid = null,
+        pid = null,
+        holderActor = null,
+        actor = null,
+        meta = {},
+        ip = null
+    } = {}) {
+        const sortedKeys = normalizeResourceKeysOrThrow(keys);
+        const cleanMachineId = String(holderMachineId ?? machineId ?? '').trim();
+        if (!cleanMachineId) {
+            throw makeError('holderMachineId is required to acquire resource leases', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const ttl = Number(ttlSec);
+        if (!Number.isFinite(ttl) || ttl < MIN_LEASE_TTL_SEC || ttl > MAX_LEASE_TTL_SEC) {
+            throw makeError(
+                `ttlSec must be between ${MIN_LEASE_TTL_SEC} and ${MAX_LEASE_TTL_SEC}`,
+                400,
+                VAULT_ERROR_CODES.INVALID_INPUT
+            );
+        }
+        if (meta !== null && meta !== undefined) {
+            if (typeof meta !== 'object' || Array.isArray(meta)) {
+                throw makeError('meta must be a plain object', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            assertNoSecretKeys(meta);
+        }
+        const cleanMetaJson = JSON.stringify(sanitizeAuditDetail(meta || {}));
+        const cleanHostname = pickNonEmptyString(holderHostname ?? hostname, null);
+        const cleanPid = parseOptionalPid(holderPid ?? pid);
+        const cleanActor = pickNonEmptyString(holderActor ?? actor, 'system');
+
+        return withTx(async (client) => {
+            const txNow = useDbClock ? null : await resolveTxNow(client);
+            const txNowIso = txNow ? txNow.toISOString() : null;
+            const txExpiresIso = txNow ? new Date(txNow.getTime() + ttl * 1000).toISOString() : null;
+            const acquired = [];
+
+            for (const key of sortedKeys) {
+                const newLeaseToken = crypto.randomBytes(24).toString('base64url');
+                const newTokenHash = sha256Hex(newLeaseToken);
+
+                const upsertRes = useDbClock
+                    ? await client.query(
+                        `INSERT INTO vault.resource_leases (
+                            resource_key, lease_token_hash, fencing_token,
+                            holder_machine_id, holder_hostname, holder_pid, holder_actor,
+                            meta_json, acquired_at, last_heartbeat_at, expires_at
+                        ) VALUES (
+                            $1, $2, 1,
+                            $3, $4, $5, $6,
+                            $7::jsonb, NOW(), NOW(), NOW() + make_interval(secs => $8::double precision)
+                        )
+                        ON CONFLICT (resource_key) DO UPDATE SET
+                            lease_token_hash = EXCLUDED.lease_token_hash,
+                            fencing_token = vault.resource_leases.fencing_token + 1,
+                            holder_machine_id = EXCLUDED.holder_machine_id,
+                            holder_hostname = EXCLUDED.holder_hostname,
+                            holder_pid = EXCLUDED.holder_pid,
+                            holder_actor = EXCLUDED.holder_actor,
+                            meta_json = EXCLUDED.meta_json,
+                            acquired_at = NOW(),
+                            last_heartbeat_at = NOW(),
+                            expires_at = NOW() + make_interval(secs => $8::double precision)
+                        WHERE vault.resource_leases.expires_at <= NOW()
+                        RETURNING resource_key, fencing_token, expires_at, holder_machine_id`,
+                        [key, newTokenHash, cleanMachineId, cleanHostname, cleanPid, cleanActor, cleanMetaJson, ttl]
+                    )
+                    : await client.query(
+                        `INSERT INTO vault.resource_leases (
+                            resource_key, lease_token_hash, fencing_token,
+                            holder_machine_id, holder_hostname, holder_pid, holder_actor,
+                            meta_json, acquired_at, last_heartbeat_at, expires_at
+                        ) VALUES (
+                            $1, $2, 1,
+                            $3, $4, $5, $6,
+                            $7::jsonb, $8::timestamptz, $8::timestamptz, $9::timestamptz
+                        )
+                        ON CONFLICT (resource_key) DO UPDATE SET
+                            lease_token_hash = EXCLUDED.lease_token_hash,
+                            fencing_token = vault.resource_leases.fencing_token + 1,
+                            holder_machine_id = EXCLUDED.holder_machine_id,
+                            holder_hostname = EXCLUDED.holder_hostname,
+                            holder_pid = EXCLUDED.holder_pid,
+                            holder_actor = EXCLUDED.holder_actor,
+                            meta_json = EXCLUDED.meta_json,
+                            acquired_at = EXCLUDED.acquired_at,
+                            last_heartbeat_at = EXCLUDED.last_heartbeat_at,
+                            expires_at = EXCLUDED.expires_at
+                        WHERE vault.resource_leases.expires_at <= $8::timestamptz
+                        RETURNING resource_key, fencing_token, expires_at, holder_machine_id`,
+                        [key, newTokenHash, cleanMachineId, cleanHostname, cleanPid, cleanActor, cleanMetaJson, txNowIso, txExpiresIso]
+                    );
+
+                const row = upsertRes.rows[0];
+                if (!row) {
+                    const { rows: curRows } = await client.query(
+                        'SELECT * FROM vault.resource_leases WHERE resource_key = $1',
+                        [key]
+                    );
+                    const existing = curRows[0] || null;
+                    throw makeError(
+                        `资源租约冲突：${key} 正被其他进程占用`,
+                        409,
+                        VAULT_ERROR_CODES.RESOURCE_LEASE_CONFLICT,
+                        {
+                            conflictKey: key,
+                            holder: existing ? {
+                                machineId: existing.holder_machine_id,
+                                hostname: existing.holder_hostname || null,
+                                pid: existing.holder_pid ?? null,
+                                actor: existing.holder_actor,
+                                acquiredAt: toIso(existing.acquired_at),
+                                lastHeartbeatAt: toIso(existing.last_heartbeat_at),
+                                expiresAt: toIso(existing.expires_at),
+                                fencingToken: Number(existing.fencing_token),
+                                meta: existing.meta_json || {}
+                            } : null
+                        }
+                    );
+                }
+
+                acquired.push({
+                    resourceKey: row.resource_key,
+                    leaseToken: newLeaseToken,
+                    fencingToken: Number(row.fencing_token),
+                    expiresAt: toIso(row.expires_at),
+                    holderMachineId: row.holder_machine_id
+                });
+            }
+
+            await writeAudit(client, {
+                action: 'resource_lease.acquire',
+                actor: cleanActor,
+                actorType: 'machine',
+                machineId: cleanMachineId,
+                ip,
+                ok: true,
+                detail: { keys: sortedKeys, ttlSec: ttl }
+            });
+
+            return {
+                ok: true,
+                leases: acquired
+            };
+        });
+    }
+
+    async function heartbeatResourceLeases({
+        leases,
+        ttlSec = DEFAULT_RESOURCE_LEASE_TTL_SEC,
+        holderMachineId = null,
+        machineId = null
+    } = {}) {
+        const normalized = normalizeResourceLeaseEntriesOrThrow(leases);
+        const ttl = Number(ttlSec);
+        if (!Number.isFinite(ttl) || ttl < MIN_LEASE_TTL_SEC || ttl > MAX_LEASE_TTL_SEC) {
+            throw makeError(
+                `ttlSec must be between ${MIN_LEASE_TTL_SEC} and ${MAX_LEASE_TTL_SEC}`,
+                400,
+                VAULT_ERROR_CODES.INVALID_INPUT
+            );
+        }
+        const cleanMachineId = pickNonEmptyString(holderMachineId ?? machineId, null);
+
+        return withTx(async (client) => {
+            const txNow = useDbClock ? null : await resolveTxNow(client);
+            const txNowIso = txNow ? txNow.toISOString() : null;
+            const txExpiresIso = txNow ? new Date(txNow.getTime() + ttl * 1000).toISOString() : null;
+            const updated = [];
+
+            for (const entry of normalized) {
+                const tokenHash = sha256Hex(entry.leaseToken);
+                const { rows } = useDbClock
+                    ? await client.query(
+                        `UPDATE vault.resource_leases
+                         SET last_heartbeat_at = NOW(),
+                             expires_at = NOW() + make_interval(secs => $5::double precision)
+                         WHERE resource_key = $1
+                           AND lease_token_hash = $2
+                           AND expires_at > NOW()
+                           AND ($3::bigint IS NULL OR fencing_token = $3::bigint)
+                           AND ($4::text IS NULL OR holder_machine_id = $4::text)
+                         RETURNING resource_key, fencing_token, expires_at, holder_machine_id`,
+                        [entry.resourceKey, tokenHash, entry.fencingToken, cleanMachineId, ttl]
+                    )
+                    : await client.query(
+                        `UPDATE vault.resource_leases
+                         SET last_heartbeat_at = $5::timestamptz,
+                             expires_at = $6::timestamptz
+                         WHERE resource_key = $1
+                           AND lease_token_hash = $2
+                           AND expires_at > $5::timestamptz
+                           AND ($3::bigint IS NULL OR fencing_token = $3::bigint)
+                           AND ($4::text IS NULL OR holder_machine_id = $4::text)
+                         RETURNING resource_key, fencing_token, expires_at, holder_machine_id`,
+                        [entry.resourceKey, tokenHash, entry.fencingToken, cleanMachineId, txNowIso, txExpiresIso]
+                    );
+
+                const row = rows[0];
+                if (!row) {
+                    throw makeError(
+                        `资源租约续期失败：${entry.resourceKey} 已过期或被接管`,
+                        409,
+                        VAULT_ERROR_CODES.LEASE_REVOKED,
+                        { conflictKey: entry.resourceKey }
+                    );
+                }
+
+                updated.push({
+                    resourceKey: row.resource_key,
+                    fencingToken: Number(row.fencing_token),
+                    expiresAt: toIso(row.expires_at),
+                    holderMachineId: row.holder_machine_id
+                });
+            }
+
+            return {
+                ok: true,
+                leases: updated
+            };
+        });
+    }
+
+    async function releaseResourceLeases({
+        leases,
+        holderMachineId = null,
+        machineId = null,
+        holderActor = null,
+        actor = null,
+        ip = null
+    } = {}) {
+        const normalized = normalizeResourceLeaseEntriesOrThrow(leases, { allowEmpty: true });
+        if (normalized.length === 0) {
+            return { ok: true, released: 0, releasedKeys: [] };
+        }
+        const cleanMachineId = pickNonEmptyString(holderMachineId ?? machineId, null);
+        const cleanActor = pickNonEmptyString(holderActor ?? actor, 'system');
+
+        return withTx(async (client) => {
+            const txNow = useDbClock ? null : await resolveTxNow(client);
+            const expiredPastIso = txNow ? new Date(txNow.getTime() - 1000).toISOString() : null;
+            const releasedKeys = [];
+
+            for (const entry of normalized) {
+                const tokenHash = sha256Hex(entry.leaseToken);
+                // Keep row with expired timestamp + scrubbed hash so fencing_token remains strictly monotonic
+                const { rows } = useDbClock
+                    ? await client.query(
+                        `UPDATE vault.resource_leases
+                         SET lease_token_hash = $5,
+                             expires_at = to_timestamp(0)
+                         WHERE resource_key = $1
+                           AND lease_token_hash = $2
+                           AND ($3::bigint IS NULL OR fencing_token = $3::bigint)
+                           AND ($4::text IS NULL OR holder_machine_id = $4::text)
+                         RETURNING resource_key`,
+                        [entry.resourceKey, tokenHash, entry.fencingToken, cleanMachineId, RELEASED_LEASE_TOKEN_HASH]
+                    )
+                    : await client.query(
+                        `UPDATE vault.resource_leases
+                         SET lease_token_hash = $5,
+                             expires_at = $6::timestamptz
+                         WHERE resource_key = $1
+                           AND lease_token_hash = $2
+                           AND ($3::bigint IS NULL OR fencing_token = $3::bigint)
+                           AND ($4::text IS NULL OR holder_machine_id = $4::text)
+                         RETURNING resource_key`,
+                        [entry.resourceKey, tokenHash, entry.fencingToken, cleanMachineId, RELEASED_LEASE_TOKEN_HASH, expiredPastIso]
+                    );
+
+                if (rows[0]?.resource_key) {
+                    releasedKeys.push(rows[0].resource_key);
+                }
+            }
+
+            if (releasedKeys.length > 0) {
+                await writeAudit(client, {
+                    action: 'resource_lease.release',
+                    actor: cleanActor,
+                    actorType: cleanMachineId ? 'machine' : 'system',
+                    machineId: cleanMachineId,
+                    ip,
+                    ok: true,
+                    detail: { keys: releasedKeys }
+                });
+            }
+
+            return {
+                ok: true,
+                released: releasedKeys.length,
+                releasedKeys
+            };
+        });
     }
 
     async function reconcileDigest() {
@@ -2964,6 +3542,9 @@ export function createAccountVaultStore({
         heartbeatLease,
         releaseLease,
         forceReleaseLease,
+        acquireResourceLeases,
+        heartbeatResourceLeases,
+        releaseResourceLeases,
         pushDeviceBundle,
         pullDeviceBundle,
         reconcileDigest,

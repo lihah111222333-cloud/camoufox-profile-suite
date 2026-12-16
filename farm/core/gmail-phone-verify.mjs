@@ -12,6 +12,7 @@
  */
 import { createRequire } from 'node:module';
 import { createCloudphone } from './cloudphone.mjs';
+import { readPhoneUsage, isPhoneBlocked } from './phone-dedupe.mjs';
 
 const require = createRequire(import.meta.url + '/../../');
 let PNG = null; let jsQR = null;
@@ -181,9 +182,12 @@ export async function pickReceiveCapableDevice(peer, { log = () => {}, maxAgeHou
         }
         // 关键：只出现 1 条消息的设备「能收」是假象（2026-12-09 实测 +84969822397 只有 1 条，
         // Google 的码根本没到）。要求窗口内至少 minMessages 条，才算收码链路稳定。
-        const cands = [...byUid.values()]
-            .filter((c) => c.at >= since && c.count >= minMessages)
+        const usage = readPhoneUsage();
+        const stable = [...byUid.values()].filter((c) => c.at >= since && c.count >= minMessages);
+        const cands = stable
+            .filter((c) => !isPhoneBlocked(c.phone, { records: usage }))
             .sort((a, b) => (b.count - a.count) || (a.at < b.at ? 1 : -1));
+        if (stable.length > cands.length) log('设备挑选: 跳过 ' + (stable.length - cands.length) + ' 个近期被拒绝或已过用的号码');
         if (cands.length) { log('设备挑选: 找到 ' + cands.length + ' 台近期稳定收码设备（每条均 ≥' + minMessages + ' 条）'); return cands; }
         log('设备挑选: 近 ' + maxAgeHours + ' 小时内没有可收码设备，放宽时间窗重试');
         await sleep(4000);

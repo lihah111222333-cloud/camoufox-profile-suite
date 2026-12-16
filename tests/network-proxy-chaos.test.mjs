@@ -2015,7 +2015,9 @@ test(`Chaos Suite 2D (seed=${CHAOS_SEED}): 20-country x headless x OS matrix cha
         if (farmVal !== null) return farmVal;
         const camouVal = parseEnvTriState(env.CAMOUFOX_HEADLESS);
         if (camouVal !== null) return camouVal;
-        if (platform === 'linux' && !(env.DISPLAY || env.WAYLAND_DISPLAY)) return true;
+        if (platform === 'linux' && !(env.DISPLAY || env.WAYLAND_DISPLAY)) {
+            return /^(1|true|yes)$/i.test(String(env.CAMOUFOX_NO_XVFB || '').trim()) ? true : 'virtual';
+        }
         return false;
     };
 
@@ -2111,7 +2113,10 @@ test(`Chaos Suite 2D (seed=${CHAOS_SEED}): 20-country x headless x OS matrix cha
     assert.equal(resolveDefaultHeadless(undefined, { FARM_HEADLESS: '0', CAMOUFOX_HEADLESS: '1' }, 'linux'), false);
     assert.equal(resolveDefaultHeadless(undefined, { FARM_HEADLESS: 'invalid', CAMOUFOX_HEADLESS: 'yes' }, 'darwin'), true);
     assert.equal(resolveDefaultHeadless(undefined, { DISPLAY: '', WAYLAND_DISPLAY: 'wayland-0' }, 'linux'), false);
-    assert.equal(resolveDefaultHeadless(undefined, { DISPLAY: '', WAYLAND_DISPLAY: '' }, 'linux'), true);
+    assert.equal(resolveDefaultHeadless(undefined, { DISPLAY: '', WAYLAND_DISPLAY: '' }, 'linux'), 'virtual');
+    assert.equal(resolveDefaultHeadless(undefined, { DISPLAY: '', WAYLAND_DISPLAY: '', FARM_HEADLESS_MODE: 'true' }, 'linux'), true);
+    assert.equal(resolveDefaultHeadless(undefined, { DISPLAY: '', WAYLAND_DISPLAY: '', CAMOUFOX_NO_XVFB: '1' }, 'linux'), true);
+    assert.equal(resolveDefaultHeadless('virtual', { DISPLAY: ':0' }, 'linux'), 'virtual');
     assert.equal(resolveDefaultHeadless(undefined, {}, 'darwin'), false);
     assert.equal(resolveDefaultHeadless(undefined, {}, 'win32'), false);
 
