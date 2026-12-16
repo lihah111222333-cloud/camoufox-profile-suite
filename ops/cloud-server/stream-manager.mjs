@@ -88,7 +88,7 @@ export function waitForEndpointOpen(target, timeoutMs = 8000, attemptTimeoutMs =
     });
 }
 
-function isTcpPortFree(port) {
+export function isTcpPortFree(port) {
     return new Promise((resolve) => {
         const srv = net.createServer();
         srv.once('error', () => resolve(false));
@@ -295,6 +295,7 @@ export function createCloudStreamManager({
     waitForEndpointImpl = waitForEndpointOpen,
     checkPortFreeImpl = isTcpPortFree,
     pathExistsImpl = fs.existsSync,
+    usedDisplays: providedUsedDisplays = null,
     nowImpl = () => Date.now()
 } = {}) {
     // profileId -> {
@@ -307,7 +308,7 @@ export function createCloudStreamManager({
     const sessions = new Map();
     // profileId -> { promise, userId, username, cancelled, cancelReason, actor }
     const pendingStarts = new Map();
-    const usedDisplays = new Set();
+    const usedDisplays = providedUsedDisplays instanceof Set ? providedUsedDisplays : new Set();
 
     let reaperTimer = null;
     let reaperRunning = false;

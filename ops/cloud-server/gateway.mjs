@@ -18,6 +18,7 @@ import {
     normalizeClientIp
 } from './auth-db.mjs';
 import { createCloudStreamManager } from './stream-manager.mjs';
+import { createVaultStreamRunner } from './vault-stream-runner.mjs';
 import {
     DEFAULT_MAX_ARCHIVE_BYTES,
     DEFAULT_MAX_CLIENT_ASSET_BYTES,
@@ -995,6 +996,7 @@ export function createCloudGateway({
     bandwidthCriticalWatermark = DEFAULT_BANDWIDTH_CRITICAL_WATERMARK,
     enableHostNicMeter = true,
     accountVaultStore = null,
+    vaultStreamRunner = null,
     onIpBlacklistChange = null,
     knockConfigPath = process.env.CLOUD_KNOCK_CONFIG || ''
 } = {}) {
@@ -1162,6 +1164,46 @@ export function createCloudGateway({
                 });
         }
         return await vaultInitPromise;
+    }
+
+    async function getVaultStore() {
+        if (resolvedVaultStore) return resolvedVaultStore;
+        await getAccountVaultHandler();
+        return resolvedVaultStore;
+    }
+
+    function sendVaultApiError(res, err) {
+        const status = Number.isInteger(err?.statusCode)
+            ? err.statusCode
+            : (Number.isInteger(err?.status) ? err.status : 500);
+        const isServerErr = status >= 500 && status !== 503;
+        const payload = {
+            error: isServerErr ? 'Account Vault 内部错误' : String(err?.message || '请求失败'),
+            code: isServerErr ? 'vault_internal_error' : (err?.code || null)
+        };
+        if (!isServerErr) {
+            if (err?.holder !== undefined) payload.holder = err.holder;
+            if (err?.conflictKey !== undefined) payload.conflictKey = err.conflictKey;
+            if (err?.expectedIdentitySha256 !== undefined) payload.expectedIdentitySha256 = err.expectedIdentitySha256;
+            if (err?.incomingIdentitySha256 !== undefined) payload.incomingIdentitySha256 = err.incomingIdentitySha256;
+            if (err?.reason !== undefined) payload.reason = err.reason;
+        }
+        sendJson(res, status, payload);
+    }
+
+    async function requireVaultStore(res) {
+        let store = null;
+        try {
+            store = await getVaultStore();
+        } catch {
+            sendJson(res, 503, { error: 'Account Vault 初始化失败', code: 'vault_not_configured' });
+            return null;
+        }
+        if (!store) {
+            sendJson(res, 503, { error: 'Account Vault 未配置', code: 'vault_not_configured' });
+            return null;
+        }
+        return store;
     }
 
     function buildBackendHeaders(extra = {}) {
@@ -1380,9 +1422,7 @@ export function createCloudGateway({
         const nic = sampleHostNicRates(now);
         const rxBps = Math.max(gwRxBps, nic.rxBps);
         const txBps = Math.max(gwTxBps, nic.txBps);
-        const activeStreamsCount = typeof streams.listSessions === 'function'
-            ? (streams.listSessions() || []).length
-            : 0;
+        const activeStreamsCount = getTotalActiveStreamCount();
         const totalDownloads = activeSyncDownloads + activeReleaseDownloads;
         const policy = computeBandwidthWatermarkPolicy({
             upMbps: configuredUpMbps,
@@ -1569,7 +1609,9 @@ export function createCloudGateway({
         const hasCustomTimeout = Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0;
         const timeoutMs = hasCustomTimeout
             ? Number(rawTimeout)
-            : (method === 'launch' ? 60_000 : 15_000);
+            : (method === 'launch' || method === 'vault_session_launch'
+                ? 60_000
+                : (method === 'vault_session_stop' ? 30_000 : 15_000));
         if (typeof backendRpc === 'function') {
             return hasCustomTimeout
                 ? backendRpc(method, params, { timeoutMs })
@@ -1592,20 +1634,52 @@ export function createCloudGateway({
     }
 
     let updater = null;
+    const usedDisplays = new Set();
+    let vaultRunnerInstance = null;
+
+    function getTotalActiveStreamCount() {
+        const lineACount = typeof streams.listSessions === 'function'
+            ? (streams.listSessions() || []).length
+            : 0;
+        const vaultCount = vaultRunnerInstance && typeof vaultRunnerInstance.listSessions === 'function'
+            ? (vaultRunnerInstance.listSessions() || []).length
+            : 0;
+        return lineACount + vaultCount;
+    }
+
     const streams = streamManager || createCloudStreamManager({
         backendBaseUrl: backendUrl,
         backendRpc: backendRpc || callStudioRpc,
         internalToken: effectiveInternalToken,
+        usedDisplays,
         onAudit: (ev) => cloudDb.appendAudit(ev),
-        onSessionCountChange: (count) => {
-            try { updater?.notifyStreamCountChanged?.(count); } catch {}
+        onSessionCountChange: () => {
+            try { updater?.notifyStreamCountChanged?.(getTotalActiveStreamCount()); } catch {}
         }
     });
+
+    vaultRunnerInstance = vaultStreamRunner || createVaultStreamRunner({
+        vaultStore: resolvedVaultStore,
+        getVaultStore: () => resolvedVaultStore,
+        backendBaseUrl: backendUrl,
+        backendRpc: backendRpc || callStudioRpc,
+        internalToken: effectiveInternalToken,
+        usedDisplays,
+        disableDirectEgress,
+        onAudit: (ev) => cloudDb.appendAudit(ev),
+        onSessionCountChange: () => {
+            try { updater?.notifyStreamCountChanged?.(getTotalActiveStreamCount()); } catch {}
+        }
+    });
+
+    function getVaultStreamRunner() {
+        return vaultRunnerInstance;
+    }
 
     updater = injectedUpdater || createCloudUpdater({
         appRoot,
         dataDir: effectiveDataDir,
-        getActiveStreamCount: () => streams.listSessions().length,
+        getActiveStreamCount: () => getTotalActiveStreamCount(),
         onAudit: (action, detail) => {
             if (action && typeof action === 'object') {
                 cloudDb.appendAudit(action);
@@ -1750,7 +1824,7 @@ export function createCloudGateway({
                 backendOk: health.backendOk,
                 strictNoDirectEgress: health.strictNoDirectEgress,
                 strictEgressVerified: health.strictEgressVerified,
-                activeStreams: streams.listSessions().length
+                activeStreams: getTotalActiveStreamCount()
             });
             return;
         }
@@ -1999,6 +2073,7 @@ export function createCloudGateway({
             const verified = cloudDb.verifySessionToken(token);
             if (verified?.user) {
                 streams.disconnectUserSockets(verified.user.id, null, '已退出登录');
+                vaultRunnerInstance?.disconnectUserSockets?.(verified.user.id, null, '已退出登录');
             }
             cloudDb.revokeSession(token, { ip });
             const clearCookie = [
@@ -2025,6 +2100,8 @@ export function createCloudGateway({
             }
             const handled = await vaultHandler(req, res, pathname, ip);
             if (handled) return;
+            sendJson(res, 404, { error: 'Not Found', code: 'vault_not_found' });
+            return;
         }
 
         // ---- Authenticated endpoints ----
@@ -2278,6 +2355,7 @@ export function createCloudGateway({
             }
             // Disconnect any other devices/sessions watching VNC streams for this user
             streams.disconnectUserSockets(user.id, null, '密码已修改，旧会话已断开', { excludeSessionId: relogin.sessionId });
+            vaultRunnerInstance?.disconnectUserSockets?.(user.id, null, '密码已修改，旧会话已断开', { excludeSessionId: relogin.sessionId });
             // Remove plaintext initial owner credentials file once owner rotates password
             if (user.role === 'owner' && credentialsFile) {
                 try {
@@ -2295,6 +2373,105 @@ export function createCloudGateway({
                 'Max-Age=604800'
             ].join('; ');
             sendJson(res, 200, { ok: true }, { 'Set-Cookie': cookieFlags });
+            return;
+        }
+
+        // ---- Subaccount Account Vault Workspaces ----
+        if (pathname === '/api/workspaces/accounts' && req.method === 'GET') {
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            try {
+                const vaultRunner = getVaultStreamRunner();
+                const activeStreamsByAccountId = typeof vaultRunner?.getActiveStreamsMap === 'function'
+                    ? vaultRunner.getActiveStreamsMap()
+                    : null;
+                const result = await vaultStore.listWorkspaceAccountsForUser({
+                    userId: user.id,
+                    activeStreamsByAccountId
+                });
+                const items = Array.isArray(result?.items) ? result.items : (Array.isArray(result) ? result : []);
+                sendJson(res, 200, { ok: true, items });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const wsAccountLaunchMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/launch$/);
+        if (wsAccountLaunchMatch && req.method === 'POST') {
+            const accountId = decodeRouteParam(wsAccountLaunchMatch[1], '账号 ID');
+            await readJsonBody(req).catch(() => ({}));
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            try {
+                const vaultRunner = getVaultStreamRunner();
+                const sess = await vaultRunner.startAccountSession({
+                    accountId,
+                    user,
+                    isAdmin: isAdminUser,
+                    ip
+                });
+                const resolvedAccountId = sess.accountId || accountId;
+                // Post-launch TOCTOU re-check: verify session & account grant were not revoked while launching
+                const postSession = cloudDb.verifySessionToken(token);
+                let postAllowed = Boolean(postSession);
+                if (postAllowed && !cloudDb.isAdmin(postSession.user)) {
+                    const grantCheck = await vaultStore.checkUserAccountGrant({
+                        userId: postSession.user.id,
+                        accountId: resolvedAccountId,
+                        requiredPerm: 'launch_cloud'
+                    });
+                    postAllowed = Boolean(grantCheck?.allowed);
+                }
+                if (!postAllowed) {
+                    await vaultRunner.stopAccountSession(resolvedAccountId, {
+                        reason: 'revoked_during_launch',
+                        actor: user
+                    });
+                    sendJson(res, 403, { error: '启动期间会话失效或账号权限已被收回', code: 'vault_grant_forbidden' });
+                    return;
+                }
+                sendJson(res, 200, {
+                    ok: true,
+                    stream: {
+                        sessionId: sess.sessionId,
+                        accountId: resolvedAccountId,
+                        deviceId: sess.deviceId,
+                        email: sess.email,
+                        display: sess.display,
+                        width: sess.width,
+                        height: sess.height,
+                        expiresAt: sess.expiresAt || null,
+                        wsPath: `/ws/vault-vnc/${encodeURIComponent(sess.sessionId)}`,
+                        viewerUrl: `/viewer.html?vaultSession=${encodeURIComponent(sess.sessionId)}&accountId=${encodeURIComponent(resolvedAccountId)}&name=${encodeURIComponent(sess.email || resolvedAccountId)}`
+                    }
+                });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const wsAccountStopMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/stop$/);
+        if (wsAccountStopMatch && req.method === 'POST') {
+            const accountId = decodeRouteParam(wsAccountStopMatch[1], '账号 ID');
+            await readJsonBody(req).catch(() => ({}));
+            try {
+                const vaultRunner = getVaultStreamRunner();
+                const active = vaultRunner?.getSession?.(accountId) || vaultRunner?.getSessionById?.(accountId) || null;
+                if (!active) {
+                    sendJson(res, 200, { ok: true, alreadyStopped: true });
+                    return;
+                }
+                if (active.userId !== user.id && !isAdminUser) {
+                    sendJson(res, 403, { error: '仅管理员或当前会话启动者可关闭此浏览器会话' });
+                    return;
+                }
+                await vaultRunner.stopAccountSession(active.accountId, { reason: 'user_stopped', actor: user });
+                sendJson(res, 200, { ok: true });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
             return;
         }
 
@@ -2966,10 +3143,25 @@ export function createCloudGateway({
                     body.banned === true ? '您的账号已被管理员封禁' : '管理员已修改或禁用您的账号'
                 );
             }
+            let terminatedVault = [];
+            const roleDemotedToNonAdmin = Boolean(body.role && updated && !cloudDb.isAdmin(updated));
+            if (body.disabled === true || body.banned === true || body.password || roleDemotedToNonAdmin) {
+                const vaultRunner = getVaultStreamRunner();
+                if (vaultRunner && typeof vaultRunner.revokeUserSessions === 'function') {
+                    const vaultReason = body.banned === true
+                        ? 'user_banned'
+                        : (body.disabled === true ? 'user_disabled' : (body.password ? 'password_reset' : 'role_changed'));
+                    terminatedVault = await vaultRunner.revokeUserSessions(targetId, {
+                        reason: vaultReason,
+                        actor: user
+                    }) || [];
+                }
+            }
             sendJson(res, 200, {
                 ok: true,
                 user: updated,
                 terminatedStreams: terminated,
+                terminatedVaultSessions: terminatedVault,
                 blacklistedLastIp: blacklistedLastIp ? blacklistedLastIp.ip : null
             });
             return;
@@ -2992,10 +3184,38 @@ export function createCloudGateway({
             }
             // Revoke and delete user in DB FIRST so no concurrent launch/WS upgrade can slip in while stopping streams
             const deleted = cloudDb.deleteUser(targetId, { actor: user, ip });
+            let revokedVaultGrants = [];
+            try {
+                const vaultStore = await getVaultStore();
+                if (vaultStore && typeof vaultStore.revokeAllGrantsForUser === 'function') {
+                    const revRes = await vaultStore.revokeAllGrantsForUser({
+                        userId: targetId,
+                        actor: user.username || user.id,
+                        ip
+                    });
+                    if (Array.isArray(revRes?.revoked)) revokedVaultGrants = revRes.revoked;
+                }
+            } catch {
+                // Do not block user deletion if Account Vault is unconfigured or unavailable
+            }
             clearLocalLeasesForUser(targetId);
             streams.disconnectUserSockets(targetId, null, '账号已被管理员删除');
             const terminated = await streams.terminateUserSessions(targetId, { reason: 'user_deleted', actor: user });
-            sendJson(res, 200, { ok: true, deleted, terminatedStreams: terminated });
+            let terminatedVault = [];
+            const vaultRunner = getVaultStreamRunner();
+            if (vaultRunner && typeof vaultRunner.revokeUserSessions === 'function') {
+                terminatedVault = await vaultRunner.revokeUserSessions(targetId, {
+                    reason: 'user_deleted',
+                    actor: user
+                }) || [];
+            }
+            sendJson(res, 200, {
+                ok: true,
+                deleted,
+                terminatedStreams: terminated,
+                terminatedVaultSessions: terminatedVault,
+                revokedVaultGrants
+            });
             return;
         }
 
@@ -3019,8 +3239,16 @@ export function createCloudGateway({
             clearLocalLeasesForUser(targetId);
             streams.disconnectUserSockets(targetId, null, '已被管理员强制下线');
             const terminated = await streams.terminateUserSessions(targetId, { reason: 'admin_kicked', actor: user });
-            cloudDb.appendAudit({ userId: user.id, username: user.username, ip, action: 'user.kick', target: targetId, detail: { terminated } });
-            sendJson(res, 200, { ok: true, terminatedStreams: terminated });
+            let terminatedVault = [];
+            const vaultRunner = getVaultStreamRunner();
+            if (vaultRunner && typeof vaultRunner.revokeUserSessions === 'function') {
+                terminatedVault = await vaultRunner.revokeUserSessions(targetId, {
+                    reason: 'admin_kicked',
+                    actor: user
+                }) || [];
+            }
+            cloudDb.appendAudit({ userId: user.id, username: user.username, ip, action: 'user.kick', target: targetId, detail: { terminated, terminatedVault } });
+            sendJson(res, 200, { ok: true, terminatedStreams: terminated, terminatedVaultSessions: terminatedVault });
             return;
         }
 
@@ -3143,12 +3371,155 @@ export function createCloudGateway({
             return;
         }
 
+        // ---- Admin: Account Vault Grant Management ----
+        if (pathname === '/api/admin/account-grants' && req.method === 'GET') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可查看账号授权记录' });
+                return;
+            }
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            try {
+                const userId = String(reqUrl.searchParams.get('userId') || '').trim() || null;
+                const accountId = String(reqUrl.searchParams.get('accountId') || '').trim() || null;
+                const includeRevoked = parseBoolFlag(reqUrl.searchParams.get('includeRevoked'), false);
+                const limitParam = reqUrl.searchParams.get('limit');
+                const limit = limitParam ? Number(limitParam) : undefined;
+                const result = await vaultStore.listAccountGrants({
+                    userId,
+                    accountId,
+                    includeRevoked,
+                    ...(Number.isFinite(limit) ? { limit } : {})
+                });
+                const grants = Array.isArray(result?.grants) ? result.grants : (Array.isArray(result) ? result : []);
+                sendJson(res, 200, { ok: true, grants });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        if (pathname === '/api/admin/account-grants' && req.method === 'POST') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可分配账号权限' });
+                return;
+            }
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            const body = await readJsonBody(req);
+            const targetUserId = String(body?.userId || '').trim();
+            if (!targetUserId) {
+                sendJson(res, 400, { error: '请提供有效的 userId', code: 'vault_invalid_input' });
+                return;
+            }
+            const targetUser = cloudDb.getUserById(targetUserId);
+            if (!targetUser) {
+                sendJson(res, 404, { error: '目标用户不存在', code: 'user_not_found' });
+                return;
+            }
+            const accountIds = Array.isArray(body?.accountIds)
+                ? body.accountIds
+                : (body?.accountId ? [body.accountId] : []);
+            try {
+                const granted = await vaultStore.grantAccounts({
+                    userId: targetUserId,
+                    usernameSnapshot: targetUser.username || '',
+                    accountIds,
+                    ...(body.perms !== undefined ? { perms: body.perms } : {}),
+                    ...(body.executionMode !== undefined ? { executionMode: body.executionMode } : {}),
+                    ...(body.maxSessionMinutes !== undefined ? { maxSessionMinutes: body.maxSessionMinutes } : {}),
+                    ...(body.expiresAt !== undefined ? { expiresAt: body.expiresAt } : {}),
+                    ...(body.note !== undefined ? { note: body.note } : {}),
+                    actor: user.username || user.id,
+                    ip
+                });
+                const grants = Array.isArray(granted?.grants) ? granted.grants : (Array.isArray(granted) ? granted : []);
+                cloudDb.appendAudit({
+                    userId: user.id,
+                    username: user.username,
+                    ip,
+                    action: 'vault.account_grant.assign',
+                    target: targetUserId,
+                    detail: {
+                        targetUserId,
+                        targetUsername: targetUser.username,
+                        accountIds: grants.map((g) => g.accountId),
+                        count: grants.length,
+                        maxSessionMinutes: body.maxSessionMinutes ?? null,
+                        expiresAt: body.expiresAt ?? null
+                    }
+                });
+                sendJson(res, 200, { ok: true, grants });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
+        const adminAccountGrantDelMatch = pathname.match(/^\/api\/admin\/account-grants\/([^/]+)$/);
+        if (adminAccountGrantDelMatch && req.method === 'DELETE') {
+            if (!isAdminUser) {
+                sendJson(res, 403, { error: '仅管理员可回收账号权限' });
+                return;
+            }
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+            const grantId = decodeRouteParam(adminAccountGrantDelMatch[1], '授权 ID');
+            try {
+                const result = await vaultStore.revokeAccountGrant({
+                    grantId,
+                    actor: user.username || user.id,
+                    ip
+                });
+                const revoked = Array.isArray(result?.revoked)
+                    ? result.revoked
+                    : (result?.revoked ? [result.revoked] : []);
+                const vaultRunner = getVaultStreamRunner();
+                const terminatedSessions = [];
+                for (const rev of revoked) {
+                    if (rev?.userId && vaultRunner && typeof vaultRunner.revokeUserSessions === 'function') {
+                        try {
+                            const stopped = await vaultRunner.revokeUserSessions(rev.userId, {
+                                accountId: rev.accountId || null,
+                                reason: 'grant_revoked',
+                                actor: user
+                            });
+                            if (Array.isArray(stopped)) terminatedSessions.push(...stopped);
+                        } catch {
+                            // Keep revoke response resilient even if session cleanup had a transient issue
+                        }
+                    }
+                }
+                cloudDb.appendAudit({
+                    userId: user.id,
+                    username: user.username,
+                    ip,
+                    action: 'vault.account_grant.revoke',
+                    target: grantId,
+                    detail: {
+                        grantId,
+                        revokedCount: revoked.length,
+                        revoked: revoked.map((r) => ({ id: r.id, userId: r.userId, accountId: r.accountId })),
+                        terminatedSessions
+                    }
+                });
+                sendJson(res, 200, { ok: true, revoked, terminatedSessions });
+            } catch (err) {
+                sendVaultApiError(res, err);
+            }
+            return;
+        }
+
         if (pathname === '/api/admin/streams' && req.method === 'GET') {
             if (!isAdminUser) {
                 sendJson(res, 403, { error: '仅管理员可查看活跃云端流' });
                 return;
             }
-            sendJson(res, 200, { ok: true, streams: streams.listSessions() });
+            sendJson(res, 200, {
+                ok: true,
+                streams: streams.listSessions(),
+                vaultStreams: typeof vaultRunnerInstance?.listSessions === 'function' ? vaultRunnerInstance.listSessions() : []
+            });
             return;
         }
 
@@ -4585,7 +4956,8 @@ export function createCloudGateway({
             }
             const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
             const match = reqUrl.pathname.match(/^\/ws\/vnc\/([^/]+)$/);
-            if (!match) {
+            const vaultVncMatch = reqUrl.pathname.match(/^\/ws\/vault-vnc\/([^/]+)$/);
+            if (!match && !vaultVncMatch) {
                 socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
                 socket.destroy();
                 return;
@@ -4594,6 +4966,186 @@ export function createCloudGateway({
             if (!isOriginAllowed(req, { requireOrigin: true, allowedOrigins: normalizedAllowedOrigins })) {
                 socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
                 socket.destroy();
+                return;
+            }
+            if (vaultVncMatch) {
+                let vaultSessionId = '';
+                try {
+                    vaultSessionId = decodeURIComponent(vaultVncMatch[1]);
+                } catch {
+                    socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+                    socket.destroy();
+                    return;
+                }
+                const token = extractSessionToken(req);
+                const session = cloudDb.verifySessionToken(token);
+                if (!session) {
+                    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                    socket.destroy();
+                    return;
+                }
+                const user = session.user;
+                const vaultRunner = getVaultStreamRunner();
+                const activeStream = vaultRunner?.getSessionById?.(vaultSessionId) || null;
+                if (!activeStream) {
+                    socket.write('HTTP/1.1 409 Conflict\r\n\r\n');
+                    socket.destroy();
+                    return;
+                }
+                if (activeStream.userId !== user.id && !cloudDb.isAdmin(user)) {
+                    socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+                    socket.destroy();
+                    return;
+                }
+                if (!cloudDb.isAdmin(user)) {
+                    let vaultStore = null;
+                    try {
+                        vaultStore = await getVaultStore();
+                    } catch {
+                        vaultStore = null;
+                    }
+                    if (!vaultStore) {
+                        socket.write('HTTP/1.1 503 Service Unavailable\r\n\r\n');
+                        socket.destroy();
+                        return;
+                    }
+                    const grantCheck = await vaultStore.checkUserAccountGrant({
+                        userId: user.id,
+                        accountId: activeStream.accountId,
+                        requiredPerm: 'launch_cloud'
+                    });
+                    if (!grantCheck?.allowed) {
+                        socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
+                        socket.destroy();
+                        return;
+                    }
+                }
+
+                wss.handleUpgrade(req, socket, head, (ws) => {
+                    try { ws._socket?.setNoDelay?.(true); } catch {}
+                    const registered = vaultRunner.registerWsClient(vaultSessionId, { ws, userId: user.id, sessionId: session.sessionId });
+                    if (!registered) {
+                        try { ws.close(4003, '会话已结束'); } catch {}
+                        return;
+                    }
+
+                    const vncSock = activeStream.rfbUnixPath
+                        ? net.createConnection({ path: activeStream.rfbUnixPath })
+                        : net.createConnection({ host: '127.0.0.1', port: activeStream.rfbPort, noDelay: true });
+                    try { vncSock.setNoDelay?.(true); } catch {}
+
+                    let vncPaused = false;
+                    let wsPaused = false;
+                    let wsAlive = true;
+                    let permCheckInFlight = false;
+
+                    ws.on('pong', () => {
+                        wsAlive = true;
+                    });
+
+                    const heartbeatTimer = setInterval(() => {
+                        if (ws.readyState !== ws.OPEN) return;
+                        if (!wsAlive) {
+                            try { ws.terminate(); } catch {}
+                            if (!vncSock.destroyed) vncSock.destroy();
+                            return;
+                        }
+                        wsAlive = false;
+                        try { ws.ping(); } catch {}
+                    }, WS_HEARTBEAT_INTERVAL_MS);
+                    heartbeatTimer.unref?.();
+
+                    const permCheckTimer = setInterval(async () => {
+                        if (permCheckInFlight) return;
+                        permCheckInFlight = true;
+                        try {
+                            if (cloudDb.isIpBlacklisted(upgradeIp)) {
+                                ws.close(4003, 'IP 已被安全策略封禁');
+                                vncSock.destroy();
+                                return;
+                            }
+                            const stillAuthed = cloudDb.verifySessionToken(token);
+                            if (!stillAuthed) {
+                                ws.close(4001, '会话已过期或被踢下线');
+                                vncSock.destroy();
+                                return;
+                            }
+                            if (!cloudDb.isAdmin(stillAuthed.user)) {
+                                const store = await getVaultStore();
+                                const check = store
+                                    ? await store.checkUserAccountGrant({
+                                        userId: stillAuthed.user.id,
+                                        accountId: activeStream.accountId,
+                                        requiredPerm: 'launch_cloud'
+                                    })
+                                    : { allowed: false };
+                                if (!check?.allowed) {
+                                    ws.close(4003, '管理员已收回此账号访问权限或授权已过期');
+                                    vncSock.destroy();
+                                    vaultRunner.stopAccountSession(activeStream.accountId, {
+                                        reason: check?.reason === 'expired' ? 'grant_expired' : 'grant_revoked'
+                                    }).catch(() => {});
+                                }
+                            }
+                        } catch {
+                            // Ignore transient errors on periodic check
+                        } finally {
+                            permCheckInFlight = false;
+                        }
+                    }, 5000);
+                    permCheckTimer.unref?.();
+
+                    const cleanupTimers = () => {
+                        clearInterval(permCheckTimer);
+                        clearInterval(heartbeatTimer);
+                    };
+
+                    vncSock.on('data', (chunk) => {
+                        if (ws.readyState !== ws.OPEN) return;
+                        if (ws.bufferedAmount > WS_HIGH_WATERMARK && !vncPaused) {
+                            vncPaused = true;
+                            vncSock.pause();
+                        }
+                        ws.send(chunk, { binary: true }, () => {
+                            if (vncPaused && ws.bufferedAmount < WS_LOW_WATERMARK && !vncSock.destroyed) {
+                                vncPaused = false;
+                                vncSock.resume();
+                            }
+                        });
+                    });
+                    vncSock.on('error', () => {
+                        cleanupTimers();
+                        try { ws.close(1011, 'VNC backend error'); } catch {}
+                    });
+                    vncSock.on('close', () => {
+                        cleanupTimers();
+                        try { ws.close(1000, 'VNC session closed'); } catch {}
+                    });
+
+                    ws.on('message', (data) => {
+                        if (vncSock.destroyed) return;
+                        const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
+                        const ok = vncSock.write(buf);
+                        if (!ok && !wsPaused) {
+                            wsPaused = true;
+                            try { ws.pause?.(); } catch {}
+                            vncSock.once('drain', () => {
+                                wsPaused = false;
+                                if (ws.readyState === ws.OPEN) {
+                                    try { ws.resume?.(); } catch {}
+                                }
+                            });
+                        }
+                    });
+                    ws.on('close', () => {
+                        cleanupTimers();
+                        if (!vncSock.destroyed) vncSock.destroy();
+                    });
+                    ws.on('error', () => {
+                        cleanupTimers();
+                        if (!vncSock.destroyed) vncSock.destroy();
+                    });
+                });
                 return;
             }
             let profileId = '';
@@ -4753,6 +5305,9 @@ export function createCloudGateway({
     async function close() {
         clearInterval(maintenanceTimer);
         await streams.shutdownAll();
+        if (vaultRunnerInstance && typeof vaultRunnerInstance.shutdownAll === 'function') {
+            await vaultRunnerInstance.shutdownAll();
+        }
         try { server.closeIdleConnections?.(); } catch {}
         try { server.closeAllConnections?.(); } catch {}
         await new Promise((resolve) => server.close(() => resolve()));
@@ -4771,6 +5326,7 @@ export function createCloudGateway({
         wss,
         cloudDb,
         streams,
+        vaultStreamRunner: vaultRunnerInstance,
         updater,
         telemetryDuplex,
         boot,

@@ -65,6 +65,12 @@ export const VAULT_SNAPSHOT_KINDS = Object.freeze([
 
 export const VAULT_STORAGE_MODES = Object.freeze(['snapshot', 'persistent_bundle']);
 
+export const VAULT_GRANT_PERMS = Object.freeze(['view', 'launch_cloud']);
+export const VAULT_GRANT_EXECUTION_MODES = Object.freeze(['cloud_stream']);
+export const DEFAULT_GRANT_MAX_SESSION_MINUTES = 240;
+export const MIN_GRANT_MAX_SESSION_MINUTES = 5;
+export const MAX_GRANT_MAX_SESSION_MINUTES = 1440;
+
 export const DEFAULT_LEASE_TTL_SEC = 180;
 export const MIN_LEASE_TTL_SEC = 1;
 export const MAX_LEASE_TTL_SEC = 3600;
@@ -128,7 +134,12 @@ export const VAULT_ERROR_CODES = Object.freeze({
     IDENTITY_DRIFT: 'vault_identity_drift',
     CAMOUFOX_VERSION_MISMATCH: 'vault_camoufox_version_mismatch',
     RESOURCE_LEASE_CONFLICT: 'vault_resource_lease_conflict',
-    GOOD_STATE_DOWNGRADE: 'vault_good_state_downgrade'
+    GOOD_STATE_DOWNGRADE: 'vault_good_state_downgrade',
+    GRANT_NOT_FOUND: 'vault_grant_not_found',
+    GRANT_FORBIDDEN: 'vault_grant_forbidden',
+    GRANT_EXPIRED: 'vault_grant_expired',
+    STREAM_NOT_FOUND: 'vault_stream_not_found',
+    STREAM_BUSY: 'vault_stream_busy'
 });
 
 export function buildVaultAad({ table, entityId, recordId, kekVersion }) {

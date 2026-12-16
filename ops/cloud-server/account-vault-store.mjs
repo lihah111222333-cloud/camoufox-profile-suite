@@ -6,14 +6,19 @@ import fs from 'node:fs';
 import net from 'node:net';
 import {
     ALL_VAULT_SCOPES,
+    DEFAULT_GRANT_MAX_SESSION_MINUTES,
     DEFAULT_LEASE_TTL_SEC,
     GOOD_STATE_MIN_LOGIN_COOKIES,
     MACHINE_TOKEN_PREFIX,
+    MAX_GRANT_MAX_SESSION_MINUTES,
     MAX_LEASE_TTL_SEC,
+    MIN_GRANT_MAX_SESSION_MINUTES,
     MIN_LEASE_TTL_SEC,
     PROFILE_SPEC_SCHEMA_VERSION,
     VAULT_CRED_TYPES,
     VAULT_ERROR_CODES,
+    VAULT_GRANT_EXECUTION_MODES,
+    VAULT_GRANT_PERMS,
     VAULT_REVEAL_FIELDS,
     VAULT_STORAGE_MODES,
     computeProfileIdentitySha256
@@ -57,6 +62,9 @@ const GOOGLE_LOGIN_COOKIE_NAMES = new Set([
 ]);
 
 const VALID_SCOPE_SET = new Set(ALL_VAULT_SCOPES);
+const VALID_GRANT_PERM_SET = new Set(VAULT_GRANT_PERMS);
+const VALID_GRANT_EXECUTION_MODE_SET = new Set(VAULT_GRANT_EXECUTION_MODES);
+const VALID_CLOUD_STREAM_STATUS_SET = new Set(['starting', 'running', 'stopping', 'stopped', 'failed']);
 
 function sha256Hex(input) {
     const data = Buffer.isBuffer(input) ? input : Buffer.from(String(input ?? ''), 'utf8');
@@ -514,6 +522,7 @@ export function createAccountVaultStore({
     async function runMigrations() {
         let v1Ready = false;
         let v2Ready = false;
+        let v3Ready = false;
         try {
             const probe = await db.query(
                 `SELECT
@@ -541,16 +550,23 @@ export function createAccountVaultStore({
                               AND attnum > 0
                               AND NOT attisdropped
                         )
-                    ) AS v2_ready`
+                    ) AS v2_ready,
+                    (
+                        to_regclass('vault.account_grants') IS NOT NULL
+                        AND to_regclass('vault.cloud_stream_sessions') IS NOT NULL
+                    ) AS v3_ready`
             );
             v1Ready = probe.rows[0]?.v1_ready === true;
             v2Ready = probe.rows[0]?.v2_ready === true;
+            v3Ready = probe.rows[0]?.v3_ready === true;
         } catch {
             // Fall through to full migration on fresh databases
         }
-        if (v1Ready && v2Ready) {
+        if (v1Ready && v2Ready && v3Ready) {
             await db.query('SELECT 1 FROM vault.accounts LIMIT 0');
             await db.query('SELECT 1 FROM vault.resource_leases LIMIT 0');
+            await db.query('SELECT 1 FROM vault.account_grants LIMIT 0');
+            await db.query('SELECT 1 FROM vault.cloud_stream_sessions LIMIT 0');
             return { ok: true, skippedExisting: true };
         }
         if (!v1Ready) {
@@ -563,6 +579,13 @@ export function createAccountVaultStore({
                 'utf8'
             );
             await db.query(sql002);
+        }
+        if (!v3Ready) {
+            const sql003 = fs.readFileSync(
+                new URL('./migrations/003-account-grants-and-cloud-sessions.sql', import.meta.url),
+                'utf8'
+            );
+            await db.query(sql003);
         }
         return { ok: true };
     }
@@ -3577,6 +3600,882 @@ export function createAccountVaultStore({
         }));
     }
 
+    function mapGrantRow(row) {
+        return {
+            id: row.id,
+            userId: row.user_id,
+            usernameSnapshot: row.username_snapshot || '',
+            accountId: row.account_id,
+            email: row.email ? normalizeEmail(row.email) : null,
+            acctId: row.acct_id || null,
+            stage: row.stage || null,
+            primaryDeviceId: row.primary_device_id || null,
+            exitSn: row.exit_sn || null,
+            exitCity: row.exit_city || null,
+            exitCountry: row.exit_country || null,
+            perms: Array.isArray(row.perms) ? [...row.perms] : ['view', 'launch_cloud'],
+            executionMode: row.execution_mode || 'cloud_stream',
+            maxSessionMinutes: Number(row.max_session_minutes || DEFAULT_GRANT_MAX_SESSION_MINUTES),
+            expiresAt: toIso(row.expires_at),
+            revokedAt: toIso(row.revoked_at),
+            revokedBy: row.revoked_by || null,
+            grantedBy: row.granted_by || 'system',
+            note: row.note ?? null,
+            createdAt: toIso(row.created_at),
+            updatedAt: toIso(row.updated_at)
+        };
+    }
+
+    function mapAccountSummaryForGrant(acctRow) {
+        if (!acctRow) return null;
+        return {
+            id: acctRow.id,
+            email: normalizeEmail(acctRow.email),
+            acctId: acctRow.acct_id || null,
+            primaryDeviceId: acctRow.primary_device_id || null,
+            exitSn: acctRow.exit_sn || null,
+            exitIp: acctRow.exit_ip || null,
+            exitCountry: acctRow.exit_country || null,
+            exitCity: acctRow.exit_city || null,
+            exitOrg: acctRow.exit_org || null,
+            stage: acctRow.stage || null,
+            cooldownUntil: toIso(acctRow.cooldown_until)
+        };
+    }
+
+    function mapCloudStreamSessionRow(row) {
+        return {
+            sessionId: row.session_id,
+            accountId: row.account_id,
+            deviceId: row.device_id,
+            userId: row.user_id,
+            username: row.username || '',
+            displayNum: Number(row.display_num),
+            leaseFencingToken: Number(row.lease_fencing_token),
+            status: row.status,
+            startedAt: toIso(row.started_at),
+            stoppedAt: toIso(row.stopped_at),
+            stopReason: row.stop_reason || null,
+            snapshotRevisionIn: row.snapshot_revision_in === null || row.snapshot_revision_in === undefined
+                ? null
+                : Number(row.snapshot_revision_in),
+            snapshotRevisionOut: row.snapshot_revision_out === null || row.snapshot_revision_out === undefined
+                ? null
+                : Number(row.snapshot_revision_out)
+        };
+    }
+
+    async function grantAccounts({
+        userId,
+        usernameSnapshot = '',
+        accountIds = [],
+        perms = ['view', 'launch_cloud'],
+        executionMode = 'cloud_stream',
+        maxSessionMinutes = DEFAULT_GRANT_MAX_SESSION_MINUTES,
+        expiresAt = null,
+        note = null,
+        actor = 'system',
+        ip = null
+    } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(usernameSnapshot, 'usernameSnapshot');
+        assertNoNullByte(executionMode, 'executionMode');
+        assertNoNullByte(note, 'note');
+        assertNoNullByte(actor, 'actor');
+
+        const cleanUserId = String(userId || '').trim();
+        if (!cleanUserId) {
+            throw makeError('userId is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const cleanUsernameSnapshot = String(usernameSnapshot || '').trim();
+        const cleanActor = String(actor || 'system').trim() || 'system';
+
+        if (!Array.isArray(accountIds) || accountIds.length === 0) {
+            throw makeError('accountIds must be a non-empty array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const rawAccountIds = [];
+        for (const rawId of accountIds) {
+            assertNoNullByte(rawId, 'accountId');
+            const trimmed = String(rawId || '').trim();
+            if (!trimmed) {
+                throw makeError('accountIds contains an empty value', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            rawAccountIds.push(trimmed);
+        }
+
+        const rawPerms = perms === null || perms === undefined ? ['view', 'launch_cloud'] : perms;
+        if (!Array.isArray(rawPerms)) {
+            throw makeError('perms must be an array', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const normalizedPerms = ['view'];
+        for (const rawPerm of rawPerms) {
+            assertNoNullByte(rawPerm, 'perm');
+            const p = String(rawPerm || '').trim();
+            if (!VALID_GRANT_PERM_SET.has(p)) {
+                throw makeError(`Invalid grant permission: ${p}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+            if (!normalizedPerms.includes(p)) {
+                normalizedPerms.push(p);
+            }
+        }
+
+        const cleanExecutionMode = String(executionMode || 'cloud_stream').trim();
+        if (!VALID_GRANT_EXECUTION_MODE_SET.has(cleanExecutionMode)) {
+            throw makeError(`Invalid executionMode: ${cleanExecutionMode}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const rawMinutes = (maxSessionMinutes === null || maxSessionMinutes === undefined || maxSessionMinutes === '')
+            ? DEFAULT_GRANT_MAX_SESSION_MINUTES
+            : Number(maxSessionMinutes);
+        if (
+            !Number.isInteger(rawMinutes) ||
+            rawMinutes < MIN_GRANT_MAX_SESSION_MINUTES ||
+            rawMinutes > MAX_GRANT_MAX_SESSION_MINUTES
+        ) {
+            throw makeError(
+                `maxSessionMinutes must be an integer between ${MIN_GRANT_MAX_SESSION_MINUTES} and ${MAX_GRANT_MAX_SESSION_MINUTES}`,
+                400,
+                VAULT_ERROR_CODES.INVALID_INPUT
+            );
+        }
+
+        const parsedExpiresIso = parseOptionalTimestamp(expiresAt, 'expiresAt');
+        const cleanNote = (note === null || note === undefined)
+            ? null
+            : (String(note).trim().slice(0, 1000) || null);
+
+        const grants = await withTx(async (client) => {
+            const now = await resolveTxNow(client);
+            const nowIso = now.toISOString();
+
+            if (parsedExpiresIso && Date.parse(parsedExpiresIso) <= now.getTime()) {
+                throw makeError('expiresAt must be in the future', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+
+            const resolvedAccounts = [];
+            const seenAccountIds = new Set();
+            for (const rawId of rawAccountIds) {
+                const acct = await resolveAccountRow(client, rawId);
+                if (!acct) {
+                    throw makeError(`Account not found: ${rawId}`, 404, VAULT_ERROR_CODES.NOT_FOUND);
+                }
+                if (!seenAccountIds.has(acct.id)) {
+                    seenAccountIds.add(acct.id);
+                    resolvedAccounts.push(acct);
+                }
+            }
+
+            const out = [];
+            for (const acct of resolvedAccounts) {
+                const { rows: existingRows } = await client.query(
+                    `SELECT *
+                     FROM vault.account_grants
+                     WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+                     FOR UPDATE`,
+                    [cleanUserId, acct.id]
+                );
+
+                let grantRow;
+                if (existingRows[0]) {
+                    const { rows: updatedRows } = await client.query(
+                        `UPDATE vault.account_grants
+                         SET username_snapshot = $2,
+                             perms = $3::text[],
+                             execution_mode = $4,
+                             max_session_minutes = $5,
+                             expires_at = $6::timestamptz,
+                             note = $7,
+                             granted_by = $8,
+                             updated_at = $9::timestamptz
+                         WHERE id = $1::uuid
+                         RETURNING *`,
+                        [
+                            existingRows[0].id,
+                            cleanUsernameSnapshot,
+                            normalizedPerms,
+                            cleanExecutionMode,
+                            rawMinutes,
+                            parsedExpiresIso,
+                            cleanNote,
+                            cleanActor,
+                            nowIso
+                        ]
+                    );
+                    grantRow = updatedRows[0];
+                } else {
+                    const grantId = crypto.randomUUID();
+                    const { rows: insertedRows } = await client.query(
+                        `INSERT INTO vault.account_grants (
+                            id, user_id, username_snapshot, account_id, perms, execution_mode,
+                            max_session_minutes, expires_at, granted_by, note, created_at, updated_at
+                        ) VALUES (
+                            $1::uuid, $2, $3, $4::uuid, $5::text[], $6,
+                            $7, $8::timestamptz, $9, $10, $11::timestamptz, $11::timestamptz
+                        )
+                        RETURNING *`,
+                        [
+                            grantId,
+                            cleanUserId,
+                            cleanUsernameSnapshot,
+                            acct.id,
+                            normalizedPerms,
+                            cleanExecutionMode,
+                            rawMinutes,
+                            parsedExpiresIso,
+                            cleanActor,
+                            cleanNote,
+                            nowIso
+                        ]
+                    );
+                    grantRow = insertedRows[0];
+                }
+
+                await writeAudit(client, {
+                    action: 'vault.grant.upsert',
+                    actor: cleanActor,
+                    actorType: 'admin',
+                    accountId: acct.id,
+                    deviceId: acct.primary_device_id || null,
+                    ip,
+                    ok: true,
+                    detail: {
+                        grantId: grantRow.id,
+                        userId: cleanUserId,
+                        usernameSnapshot: cleanUsernameSnapshot,
+                        perms: normalizedPerms,
+                        executionMode: cleanExecutionMode,
+                        maxSessionMinutes: rawMinutes,
+                        expiresAt: parsedExpiresIso
+                    }
+                });
+
+                out.push(mapGrantRow({
+                    ...grantRow,
+                    email: acct.email,
+                    acct_id: acct.acct_id,
+                    stage: acct.stage,
+                    primary_device_id: acct.primary_device_id,
+                    exit_sn: acct.exit_sn,
+                    exit_city: acct.exit_city,
+                    exit_country: acct.exit_country
+                }));
+            }
+
+            return out;
+        });
+
+        return { ok: true, grants };
+    }
+
+    async function listAccountGrants({
+        userId = null,
+        accountId = null,
+        includeRevoked = false,
+        limit = 500
+    } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+        const safeLimit = Math.max(1, Math.min(2000, Number(limit) || 500));
+
+        const conditions = [];
+        const params = [];
+
+        if (!includeRevoked) {
+            conditions.push('g.revoked_at IS NULL');
+        }
+        if (userId !== null && userId !== undefined && String(userId).trim() !== '') {
+            params.push(String(userId).trim());
+            conditions.push(`g.user_id = $${params.length}`);
+        }
+        if (accountId !== null && accountId !== undefined && String(accountId).trim() !== '') {
+            const rawAcct = String(accountId).trim();
+            if (UUID_RE.test(rawAcct)) {
+                params.push(rawAcct);
+                conditions.push(`g.account_id = $${params.length}::uuid`);
+            } else {
+                const resolved = await resolveAccountRow(db, rawAcct);
+                if (!resolved) return { grants: [] };
+                params.push(resolved.id);
+                conditions.push(`g.account_id = $${params.length}::uuid`);
+            }
+        }
+
+        params.push(safeLimit);
+        const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+        const { rows } = await db.query(
+            `SELECT
+                g.id, g.user_id, g.username_snapshot, g.account_id, g.perms, g.execution_mode,
+                g.max_session_minutes, g.expires_at, g.revoked_at, g.revoked_by, g.granted_by,
+                g.note, g.created_at, g.updated_at,
+                a.email, a.acct_id, a.stage, a.primary_device_id,
+                a.exit_sn, a.exit_city, a.exit_country
+             FROM vault.account_grants g
+             JOIN vault.accounts a ON a.id = g.account_id
+             ${whereSql}
+             ORDER BY g.created_at DESC, g.id DESC
+             LIMIT $${params.length}`,
+            params
+        );
+
+        return {
+            grants: rows.map(mapGrantRow)
+        };
+    }
+
+    async function revokeAccountGrant({
+        grantId = null,
+        userId = null,
+        accountId = null,
+        actor = 'system',
+        ip = null
+    } = {}) {
+        assertNoNullByte(grantId, 'grantId');
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(actor, 'actor');
+
+        const cleanGrantId = grantId !== null && grantId !== undefined ? String(grantId).trim() : '';
+        const cleanUserId = userId !== null && userId !== undefined ? String(userId).trim() : '';
+        const cleanAccountId = accountId !== null && accountId !== undefined ? String(accountId).trim() : '';
+        const cleanActor = String(actor || 'system').trim() || 'system';
+
+        if (!cleanGrantId && !cleanUserId && !cleanAccountId) {
+            throw makeError('grantId, userId, or accountId is required to revoke grant', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        if (cleanGrantId && !UUID_RE.test(cleanGrantId)) {
+            throw makeError('Invalid grantId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const revoked = await withTx(async (client) => {
+            const now = await resolveTxNow(client);
+            const nowIso = now.toISOString();
+
+            const conditions = ['revoked_at IS NULL'];
+            const params = [nowIso, cleanActor];
+
+            if (cleanGrantId) {
+                params.push(cleanGrantId);
+                conditions.push(`id = $${params.length}::uuid`);
+            }
+            if (cleanUserId) {
+                params.push(cleanUserId);
+                conditions.push(`user_id = $${params.length}`);
+            }
+            if (cleanAccountId) {
+                let targetAccountUuid = cleanAccountId;
+                if (!UUID_RE.test(cleanAccountId)) {
+                    const resolved = await resolveAccountRow(client, cleanAccountId);
+                    if (!resolved) {
+                        if (cleanGrantId) {
+                            throw makeError('Account grant not found', 404, VAULT_ERROR_CODES.GRANT_NOT_FOUND);
+                        }
+                        return [];
+                    }
+                    targetAccountUuid = resolved.id;
+                }
+                params.push(targetAccountUuid);
+                conditions.push(`account_id = $${params.length}::uuid`);
+            }
+
+            const { rows } = await client.query(
+                `UPDATE vault.account_grants
+                 SET revoked_at = $1::timestamptz,
+                     revoked_by = $2,
+                     updated_at = $1::timestamptz
+                 WHERE ${conditions.join(' AND ')}
+                 RETURNING *`,
+                params
+            );
+
+            if (cleanGrantId && rows.length === 0) {
+                throw makeError('Account grant not found', 404, VAULT_ERROR_CODES.GRANT_NOT_FOUND);
+            }
+
+            for (const row of rows) {
+                await writeAudit(client, {
+                    action: 'vault.grant.revoke',
+                    actor: cleanActor,
+                    actorType: 'admin',
+                    accountId: row.account_id,
+                    ip,
+                    ok: true,
+                    detail: {
+                        grantId: row.id,
+                        userId: row.user_id,
+                        revokedBy: cleanActor
+                    }
+                });
+            }
+
+            return rows.map(mapGrantRow);
+        });
+
+        return { ok: true, revoked };
+    }
+
+    async function revokeAllGrantsForUser({ userId, actor = 'system', ip = null } = {}) {
+        assertNoNullByte(userId, 'userId');
+        const cleanUserId = String(userId || '').trim();
+        if (!cleanUserId) {
+            throw makeError('userId is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        return revokeAccountGrant({ userId: cleanUserId, actor, ip });
+    }
+
+    async function checkUserAccountGrant({ userId, accountId, requiredPerm = 'launch_cloud' } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+
+        const cleanUserId = String(userId || '').trim();
+        const cleanAccountId = String(accountId || '').trim();
+        if (!cleanUserId || !cleanAccountId) {
+            return {
+                allowed: false,
+                code: VAULT_ERROR_CODES.GRANT_FORBIDDEN,
+                reason: 'not_granted',
+                grant: null,
+                account: null
+            };
+        }
+
+        const acctRow = await resolveAccountRow(db, cleanAccountId);
+        if (!acctRow) {
+            return {
+                allowed: false,
+                code: VAULT_ERROR_CODES.GRANT_FORBIDDEN,
+                reason: 'not_granted',
+                grant: null,
+                account: null
+            };
+        }
+
+        const { rows } = await db.query(
+            `SELECT *
+             FROM vault.account_grants
+             WHERE user_id = $1 AND account_id = $2::uuid AND revoked_at IS NULL
+             LIMIT 1`,
+            [cleanUserId, acctRow.id]
+        );
+        const grantRow = rows[0];
+        if (!grantRow) {
+            return {
+                allowed: false,
+                code: VAULT_ERROR_CODES.GRANT_FORBIDDEN,
+                reason: 'not_granted',
+                grant: null,
+                account: null
+            };
+        }
+
+        const grant = mapGrantRow({
+            ...grantRow,
+            email: acctRow.email,
+            acct_id: acctRow.acct_id,
+            stage: acctRow.stage,
+            primary_device_id: acctRow.primary_device_id,
+            exit_sn: acctRow.exit_sn,
+            exit_city: acctRow.exit_city,
+            exit_country: acctRow.exit_country
+        });
+        const account = mapAccountSummaryForGrant(acctRow);
+
+        const now = await resolveTxNow(db);
+        if (grant.expiresAt && Date.parse(grant.expiresAt) <= now.getTime()) {
+            return {
+                allowed: false,
+                code: VAULT_ERROR_CODES.GRANT_EXPIRED,
+                reason: 'expired',
+                grant,
+                account
+            };
+        }
+
+        const cleanPerm = requiredPerm ? String(requiredPerm).trim() : '';
+        if (cleanPerm && !grant.perms.includes(cleanPerm)) {
+            return {
+                allowed: false,
+                code: VAULT_ERROR_CODES.GRANT_FORBIDDEN,
+                reason: 'missing_perm',
+                grant,
+                account
+            };
+        }
+
+        return {
+            allowed: true,
+            code: null,
+            reason: null,
+            grant,
+            account
+        };
+    }
+
+    async function listWorkspaceAccountsForUser({ userId, activeStreamsByAccountId = null } = {}) {
+        assertNoNullByte(userId, 'userId');
+        const cleanUserId = String(userId || '').trim();
+        if (!cleanUserId) {
+            return { items: [] };
+        }
+
+        const now = await resolveTxNow(db);
+        const nowMs = now.getTime();
+        const nowIso = now.toISOString();
+
+        // Strictly NEVER joins vault.account_credentials or vault.account_oauth_tokens
+        // and NEVER selects recovery_phone_* or profile_spec_enc.
+        const { rows } = await db.query(
+            `SELECT
+                g.id AS grant_id,
+                g.account_id,
+                g.perms,
+                g.execution_mode,
+                g.max_session_minutes,
+                g.expires_at AS grant_expires_at,
+                g.note AS grant_note,
+                a.email,
+                a.acct_id,
+                a.stage,
+                a.last_event,
+                a.gmail_ok,
+                a.primary_device_id,
+                a.eligibility,
+                a.validation_required,
+                a.project_id,
+                a.models_count,
+                a.risk,
+                a.risk_flags,
+                a.cooldown_until,
+                a.last_checked_at,
+                a.created_at,
+                a.updated_at,
+                a.exit_sn,
+                a.exit_country,
+                a.exit_city,
+                a.exit_org,
+                d.device_id,
+                d.os,
+                d.device_model,
+                d.resolved_locale,
+                d.resolved_timezone,
+                l.status AS lease_status,
+                l.expires_at AS lease_expires_at,
+                cs.session_id AS stream_session_id,
+                cs.user_id AS stream_user_id,
+                cs.display_num AS stream_display_num,
+                cs.status AS stream_status,
+                cs.started_at AS stream_started_at
+             FROM vault.account_grants g
+             JOIN vault.accounts a ON a.id = g.account_id
+             LEFT JOIN vault.devices d
+                 ON d.device_id = a.primary_device_id
+                 AND (d.account_id IS NULL OR d.account_id = a.id)
+             LEFT JOIN vault.account_leases l ON l.account_id = a.id
+             LEFT JOIN LATERAL (
+                 SELECT s.session_id, s.user_id, s.display_num, s.status, s.started_at
+                 FROM vault.cloud_stream_sessions s
+                 WHERE s.account_id = a.id
+                   AND s.status IN ('starting', 'running', 'stopping')
+                 ORDER BY s.started_at DESC
+                 LIMIT 1
+             ) cs ON TRUE
+             WHERE g.user_id = $1
+               AND g.revoked_at IS NULL
+               AND (g.expires_at IS NULL OR g.expires_at > $2::timestamptz)
+             ORDER BY g.created_at ASC, a.email ASC`,
+            [cleanUserId, nowIso]
+        );
+
+        const items = rows.map((row) => {
+            const memStream = activeStreamsByAccountId instanceof Map
+                ? (activeStreamsByAccountId.get(row.account_id) || null)
+                : (activeStreamsByAccountId && typeof activeStreamsByAccountId === 'object'
+                    ? (activeStreamsByAccountId[row.account_id] || null)
+                    : null);
+
+            let activeSession = null;
+            if (memStream) {
+                const mine = String(memStream.userId || '') === cleanUserId;
+                const display = memStream.display ?? (
+                    memStream.displayNum !== null && memStream.displayNum !== undefined
+                        ? `:${memStream.displayNum}`
+                        : null
+                );
+                activeSession = {
+                    sessionId: memStream.sessionId || null,
+                    startedAt: toIso(memStream.startedAt),
+                    mine,
+                    display,
+                    width: memStream.width ?? null,
+                    height: memStream.height ?? null
+                };
+            } else if (row.stream_session_id) {
+                const mine = String(row.stream_user_id || '') === cleanUserId;
+                activeSession = {
+                    sessionId: row.stream_session_id,
+                    startedAt: toIso(row.stream_started_at),
+                    mine,
+                    display: row.stream_display_num !== null && row.stream_display_num !== undefined
+                        ? `:${row.stream_display_num}`
+                        : null,
+                    width: null,
+                    height: null
+                };
+            }
+
+            const leaseExpiresIso = toIso(row.lease_expires_at);
+            const leaseExpiresMs = leaseExpiresIso ? Date.parse(leaseExpiresIso) : 0;
+            const hasActiveLease = Boolean(
+                row.lease_status === 'active' &&
+                Number.isFinite(leaseExpiresMs) &&
+                leaseExpiresMs > nowMs
+            );
+
+            const cooldownUntil = toIso(row.cooldown_until);
+            const cooldownTs = cooldownUntil ? Date.parse(cooldownUntil) : NaN;
+            const inCooldown = Boolean(Number.isFinite(cooldownTs) && cooldownTs > nowMs);
+            const deviceId = row.device_id || null;
+
+            let status = 'idle';
+            if (activeSession) {
+                status = activeSession.mine ? 'running_by_me' : 'occupied_by_other';
+            } else if (hasActiveLease) {
+                status = 'occupied_by_other';
+            } else if (!deviceId) {
+                status = 'device_missing';
+            } else if (inCooldown) {
+                status = 'cooldown';
+            }
+
+            const exitCountry = row.exit_country || null;
+            const exitCity = row.exit_city || null;
+            const exitRegion = [exitCountry, exitCity].filter(Boolean).join(' / ') || null;
+
+            return {
+                grantId: row.grant_id,
+                accountId: row.account_id,
+                email: normalizeEmail(row.email),
+                acctId: row.acct_id || null,
+                stage: row.stage || null,
+                lastEvent: row.last_event || null,
+                gmailOk: row.gmail_ok === null || row.gmail_ok === undefined ? null : Boolean(row.gmail_ok),
+                eligibility: row.eligibility || null,
+                validationRequired: Boolean(row.validation_required),
+                projectId: row.project_id || null,
+                modelsCount: row.models_count === null || row.models_count === undefined ? null : Number(row.models_count),
+                risk: row.risk || null,
+                riskFlags: Array.isArray(row.risk_flags) ? row.risk_flags : [],
+                cooldownUntil,
+                lastCheckedAt: toIso(row.last_checked_at),
+                createdAt: toIso(row.created_at),
+                updatedAt: toIso(row.updated_at),
+                deviceId,
+                os: row.os || null,
+                deviceModel: row.device_model || null,
+                resolvedLocale: row.resolved_locale || null,
+                resolvedTimezone: row.resolved_timezone || null,
+                exitSn: row.exit_sn || null,
+                exitCountry,
+                exitCity,
+                exitOrg: row.exit_org || null,
+                exitRegion,
+                executionMode: row.execution_mode || 'cloud_stream',
+                perms: Array.isArray(row.perms) ? [...row.perms] : ['view', 'launch_cloud'],
+                maxSessionMinutes: Number(row.max_session_minutes || DEFAULT_GRANT_MAX_SESSION_MINUTES),
+                grantExpiresAt: toIso(row.grant_expires_at),
+                grantNote: row.grant_note ?? null,
+                status,
+                activeSession
+            };
+        });
+
+        return { items };
+    }
+
+    async function createCloudStreamSession({
+        sessionId = null,
+        accountId,
+        deviceId,
+        userId,
+        username = '',
+        displayNum,
+        leaseFencingToken,
+        snapshotRevisionIn = null
+    } = {}) {
+        assertNoNullByte(sessionId, 'sessionId');
+        assertNoNullByte(accountId, 'accountId');
+        assertNoNullByte(deviceId, 'deviceId');
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(username, 'username');
+
+        const cleanSessionId = sessionId ? String(sessionId).trim() : crypto.randomUUID();
+        if (!UUID_RE.test(cleanSessionId)) {
+            throw makeError('Invalid sessionId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const rawAccountId = String(accountId || '').trim();
+        if (!rawAccountId) {
+            throw makeError('accountId is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        let targetAccountUuid = rawAccountId;
+        if (!UUID_RE.test(rawAccountId)) {
+            const resolved = await resolveAccountRow(db, rawAccountId);
+            if (!resolved) {
+                throw makeError('Account not found', 404, VAULT_ERROR_CODES.NOT_FOUND);
+            }
+            targetAccountUuid = resolved.id;
+        }
+
+        const cleanDeviceId = String(deviceId || '').trim();
+        if (!DEVICE_ID_RE.test(cleanDeviceId)) {
+            throw makeError('Invalid deviceId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const cleanUserId = String(userId || '').trim();
+        if (!cleanUserId) {
+            throw makeError('userId is required', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const cleanUsername = String(username || '').trim();
+
+        const numDisplay = Number(displayNum);
+        if (!Number.isInteger(numDisplay) || numDisplay < 0) {
+            throw makeError('displayNum must be a non-negative integer', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const numFencing = Number(leaseFencingToken);
+        if (!Number.isInteger(numFencing) || numFencing < 0) {
+            throw makeError('leaseFencingToken must be a non-negative integer', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        let revIn = null;
+        if (snapshotRevisionIn !== null && snapshotRevisionIn !== undefined && snapshotRevisionIn !== '') {
+            revIn = Number(snapshotRevisionIn);
+            if (!Number.isInteger(revIn) || revIn < 0) {
+                throw makeError('snapshotRevisionIn must be a non-negative integer', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+        }
+
+        const nowIso = (await resolveTxNow(db)).toISOString();
+        const { rows } = await db.query(
+            `INSERT INTO vault.cloud_stream_sessions (
+                session_id, account_id, device_id, user_id, username, display_num,
+                lease_fencing_token, status, started_at, snapshot_revision_in
+            ) VALUES (
+                $1::uuid, $2::uuid, $3, $4, $5, $6,
+                $7, 'starting', $8::timestamptz, $9
+            )
+            RETURNING *`,
+            [
+                cleanSessionId,
+                targetAccountUuid,
+                cleanDeviceId,
+                cleanUserId,
+                cleanUsername,
+                numDisplay,
+                numFencing,
+                nowIso,
+                revIn
+            ]
+        );
+        return mapCloudStreamSessionRow(rows[0]);
+    }
+
+    async function updateCloudStreamSession({
+        sessionId,
+        status,
+        stopReason = null,
+        snapshotRevisionOut = null,
+        stoppedAt = null
+    } = {}) {
+        assertNoNullByte(sessionId, 'sessionId');
+        assertNoNullByte(status, 'status');
+        assertNoNullByte(stopReason, 'stopReason');
+
+        const cleanSessionId = String(sessionId || '').trim();
+        if (!UUID_RE.test(cleanSessionId)) {
+            throw makeError('Invalid sessionId format', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+        const cleanStatus = String(status || '').trim();
+        if (!VALID_CLOUD_STREAM_STATUS_SET.has(cleanStatus)) {
+            throw makeError(`Invalid cloud stream status: ${cleanStatus}`, 400, VAULT_ERROR_CODES.INVALID_INPUT);
+        }
+
+        const cleanStopReason = (stopReason === null || stopReason === undefined)
+            ? null
+            : (String(stopReason).trim() || null);
+
+        let revOut = null;
+        if (snapshotRevisionOut !== null && snapshotRevisionOut !== undefined && snapshotRevisionOut !== '') {
+            revOut = Number(snapshotRevisionOut);
+            if (!Number.isInteger(revOut) || revOut < 0) {
+                throw makeError('snapshotRevisionOut must be a non-negative integer', 400, VAULT_ERROR_CODES.INVALID_INPUT);
+            }
+        }
+
+        let parsedStoppedAt = parseOptionalTimestamp(stoppedAt, 'stoppedAt');
+        if (!parsedStoppedAt && (cleanStatus === 'stopped' || cleanStatus === 'failed')) {
+            parsedStoppedAt = (await resolveTxNow(db)).toISOString();
+        }
+
+        const { rows } = await db.query(
+            `UPDATE vault.cloud_stream_sessions
+             SET status = $2,
+                 stop_reason = COALESCE($3, stop_reason),
+                 snapshot_revision_out = COALESCE($4, snapshot_revision_out),
+                 stopped_at = COALESCE($5::timestamptz, stopped_at)
+             WHERE session_id = $1::uuid
+             RETURNING *`,
+            [
+                cleanSessionId,
+                cleanStatus,
+                cleanStopReason,
+                revOut,
+                parsedStoppedAt
+            ]
+        );
+
+        if (!rows[0]) {
+            throw makeError('Cloud stream session not found', 404, VAULT_ERROR_CODES.STREAM_NOT_FOUND);
+        }
+        return mapCloudStreamSessionRow(rows[0]);
+    }
+
+    async function listActiveCloudStreamSessions({ userId = null, accountId = null } = {}) {
+        assertNoNullByte(userId, 'userId');
+        assertNoNullByte(accountId, 'accountId');
+
+        const conditions = [`status IN ('starting', 'running', 'stopping')`];
+        const params = [];
+
+        if (userId !== null && userId !== undefined && String(userId).trim() !== '') {
+            params.push(String(userId).trim());
+            conditions.push(`user_id = $${params.length}`);
+        }
+        if (accountId !== null && accountId !== undefined && String(accountId).trim() !== '') {
+            const rawAcct = String(accountId).trim();
+            if (UUID_RE.test(rawAcct)) {
+                params.push(rawAcct);
+                conditions.push(`account_id = $${params.length}::uuid`);
+            } else {
+                const resolved = await resolveAccountRow(db, rawAcct);
+                if (!resolved) return { sessions: [] };
+                params.push(resolved.id);
+                conditions.push(`account_id = $${params.length}::uuid`);
+            }
+        }
+
+        const { rows } = await db.query(
+            `SELECT *
+             FROM vault.cloud_stream_sessions
+             WHERE ${conditions.join(' AND ')}
+             ORDER BY started_at DESC`,
+            params
+        );
+
+        return {
+            sessions: rows.map(mapCloudStreamSessionRow)
+        };
+    }
+
     return {
         runMigrations,
         createMachineToken,
@@ -3599,6 +4498,15 @@ export function createAccountVaultStore({
         reconcileDigest,
         rotateKek,
         listAuditLogs,
-        listPhoneUsage
+        listPhoneUsage,
+        grantAccounts,
+        listAccountGrants,
+        revokeAccountGrant,
+        revokeAllGrantsForUser,
+        checkUserAccountGrant,
+        listWorkspaceAccountsForUser,
+        createCloudStreamSession,
+        updateCloudStreamSession,
+        listActiveCloudStreamSessions
     };
 }

@@ -1851,8 +1851,31 @@ export const api = {
       decision: "discard" | "overwrite_server";
       accountIdOrEmail?: string;
     };
+    resolvePendingUpload?: {
+      deviceId: string;
+      decision: "discard" | "force_overwrite";
+    };
   }): Promise<AccountSyncFlushResult> =>
     cmd<AccountSyncFlushResult>("accounts_sync_flush", params ?? {}),
+  accountGrantsMembers: (): Promise<{ ok: boolean; users: CloudMemberSummary[] }> =>
+    cmd<{ ok: boolean; users: CloudMemberSummary[] }>("account_grants_members", {}),
+  accountGrantsList: (params?: {
+    userId?: string;
+    accountId?: string;
+    includeRevoked?: boolean;
+  }): Promise<{ ok: boolean; grants: AccountGrantItem[] }> =>
+    cmd<{ ok: boolean; grants: AccountGrantItem[] }>("account_grants_list", params ?? {}),
+  accountGrantsAssign: (
+    params: AccountGrantsAssignRequest,
+  ): Promise<{ ok: boolean; grants: AccountGrantItem[] }> =>
+    cmd<{ ok: boolean; grants: AccountGrantItem[] }>(
+      "account_grants_assign",
+      params as unknown as Record<string, unknown>,
+    ),
+  accountGrantsRevoke: (
+    grantId: string,
+  ): Promise<{ ok: boolean; revoked: AccountGrantItem[] }> =>
+    cmd<{ ok: boolean; revoked: AccountGrantItem[] }>("account_grants_revoke", { grantId }),
 };
 
 export interface UiPrefs {
@@ -2542,6 +2565,9 @@ export interface AccountDeviceInfo {
   revision?: number | null;
   leaseStatus: "idle" | "active" | "stale" | "unconfirmed";
   leasePid: number | null;
+  localLeaseStatus?: "idle" | "active" | "stale" | "unconfirmed";
+  localLeasePid?: number | null;
+  isLocalActive?: boolean;
   activeJobId: string | null;
 }
 
@@ -2777,4 +2803,47 @@ export interface AccountSyncFlushResult {
     error: string;
   }>;
   dirtyDevices?: Array<AccountOfflineDirtyInfo & { deviceId: string }>;
+}
+
+export interface CloudMemberSummary {
+  id: string;
+  username: string;
+  display_name?: string | null;
+  role: "owner" | "admin" | "manager" | "member" | string;
+  disabled?: boolean;
+  banned?: boolean;
+  last_login_at?: string | null;
+}
+
+export interface AccountGrantItem {
+  id: string;
+  userId: string;
+  usernameSnapshot?: string;
+  accountId: string;
+  email?: string | null;
+  acctId?: string | null;
+  stage?: string | null;
+  primaryDeviceId?: string | null;
+  exitSn?: string | null;
+  exitCity?: string | null;
+  exitCountry?: string | null;
+  perms: string[];
+  executionMode: string;
+  maxSessionMinutes: number;
+  expiresAt: string | null;
+  revokedAt: string | null;
+  revokedBy?: string | null;
+  grantedBy: string;
+  note: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AccountGrantsAssignRequest {
+  userId: string;
+  accountIds: string[];
+  perms?: string[];
+  maxSessionMinutes?: number;
+  expiresAt?: string | null;
+  note?: string | null;
 }

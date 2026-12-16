@@ -603,6 +603,7 @@ import {
     getActiveProfileIds,
     ensureProfileStorage
 } from '../src/camoufox/client.js';
+import { CamoufoxProfile } from '../src/camoufox/profile.js';
 import {
     locateProfile,
     resolveProfilesRoot,
@@ -956,11 +957,27 @@ import {
 let accountManagerStoreInstance = null;
 let accountOpsRunnerInstance = null;
 
+function resolveVaultAdminSessionCookie(serverUrl) {
+    const cleanUrl = normalizeCloudServerKey(serverUrl);
+    if (!cleanUrl) return '';
+    let cookie = getCloudSyncSessionCookie(cleanUrl) || '';
+    if (!cookie) {
+        try {
+            const st = loadState();
+            const gateSess = getValidAdminGateSession(st, { hydrateCookie: true });
+            if (gateSess?.cookie && (!gateSess.serverUrl || normalizeCloudServerKey(gateSess.serverUrl) === cleanUrl)) {
+                cookie = gateSess.cookie;
+            }
+        } catch { /* ignore */ }
+    }
+    return cookie;
+}
+
 function getAccountVaultRawConfig() {
     const stateDir = cachedCanonicalStateDir || ensureStateDirectory();
     const cfg = loadVaultClientConfig(stateDir);
-    const sessionCookie = !cfg._machineToken && cfg.serverUrl
-        ? (getCloudSyncSessionCookie(cfg.serverUrl) || '')
+    const sessionCookie = cfg.serverUrl
+        ? resolveVaultAdminSessionCookie(cfg.serverUrl)
         : '';
     return {
         ...cfg,
@@ -17135,9 +17152,604 @@ function manageLocalProfile(state, profilesDir, method, params, desktopPage) {
     return cleanupPending ? { ok: true, cleanup_pending: true } : { ok: true };
 }
 
-async function handleRpc(method, params = {}, desktopPage = false) {
+function assertAdminEdition(method) {
+    if (IS_CLIENT_EDITION) {
+        throw new RpcError(403, `客户端版本不支持管理员本地 RPC: ${method}`, 'client_edition_rpc_forbidden');
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Internal-only Ephemeral Account Vault Browser Sessions (Line B)
+// Strictly isolated from desktop-state.json (Line A) and farm/state/.
+// ---------------------------------------------------------------------------
+const INTERNAL_VAULT_RPC_METHODS = new Set([
+    'vault_session_launch',
+    'vault_session_stop',
+    'vault_session_status'
+]);
+const VAULT_SESSION_KEEP_PREFS = Object.freeze({
+    'privacy.purge_trackers.enabled': false,
+    'privacy.bounceTrackingProtection.mode': 0
+});
+const VAULT_PROXY_HARDENING_PREFS = Object.freeze({
+    'network.proxy.socks_remote_dns': true,
+    'network.proxy.failover_direct': false,
+    'network.trr.mode': 5
+});
+const VAULT_LOCAL_PATH_KEYS = new Set([
+    'profileDir',
+    'storageStatePath',
+    'userDataDir',
+    'nativeDir',
+    'trafficDir',
+    '_storageGeneration'
+]);
+const SAFE_VAULT_ID_RE = /^[A-Za-z0-9._-]+$/;
+const VALID_X11_DISPLAY_RE = /^:[0-9]+(?:\.[0-9]+)?$/;
+
+// sessionId -> {
+//   sessionId, accountId, deviceId, email, display, expectedIdentitySha256,
+//   sessionDir, profilesDir, profileDir, storageStatePath,
+//   profileMgr, startedAt, stoppingPromise
+// }
+const ephemeralVaultSessions = new Map();
+let _vaultProfileFactoryForTests = null;
+
+function setVaultProfileFactoryForTests(factory) {
+    if (process.env.NODE_ENV !== 'test' && process.env.CAMOUFOX_TEST_MODE !== '1') {
+        throw new Error('setVaultProfileFactoryForTests is only available in test mode');
+    }
+    const prev = _vaultProfileFactoryForTests;
+    _vaultProfileFactoryForTests = typeof factory === 'function' ? factory : null;
+    return prev;
+}
+
+function isPlainObjectVault(value) {
+    return Boolean(value && typeof value === 'object' && !Array.isArray(value));
+}
+
+function isSafeVaultId(raw) {
+    if (typeof raw !== 'string') return false;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed !== raw || trimmed.length > 128) return false;
+    if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) return false;
+    if (trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('\0')) return false;
+    return SAFE_VAULT_ID_RE.test(trimmed);
+}
+
+function normalizeVaultTargetOs(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) return undefined;
+    if (s === 'win' || s === 'win32' || s === 'windows') return 'windows';
+    if (s === 'mac' || s === 'macos' || s === 'darwin' || s === 'osx') return 'macos';
+    if (s === 'lin' || s === 'linux' || s === 'ubuntu') return 'linux';
+    return s;
+}
+
+function normalizeVaultCamoufoxProxy(proxy) {
+    if (!proxy) return null;
+    if (typeof proxy === 'string') {
+        const trimmed = proxy.trim();
+        if (!trimmed) return null;
+        return trimmed.replace(/^socks5h:\/\//i, 'socks5://');
+    }
+    if (isPlainObjectVault(proxy)) {
+        const out = { ...proxy };
+        if (typeof out.server === 'string') {
+            const trimmed = out.server.trim();
+            if (!trimmed) return null;
+            out.server = trimmed.replace(/^socks5h:\/\//i, 'socks5://');
+        }
+        return out;
+    }
+    return null;
+}
+
+function normalizeVaultStorageState(raw) {
+    if (!raw) return null;
+    if (Array.isArray(raw)) {
+        return { cookies: raw, origins: [] };
+    }
+    if (isPlainObjectVault(raw)) {
+        return {
+            cookies: Array.isArray(raw.cookies) ? raw.cookies : [],
+            origins: Array.isArray(raw.origins) ? raw.origins : []
+        };
+    }
+    return null;
+}
+
+function countStorageStateCookies(state) {
+    if (!state) return 0;
+    if (Array.isArray(state)) return state.length;
+    if (Array.isArray(state.cookies)) return state.cookies.length;
+    return 0;
+}
+
+function resolveEphemeralVaultBaseDir() {
+    const xdgStateHome = typeof process.env.XDG_STATE_HOME === 'string' && process.env.XDG_STATE_HOME.trim()
+        ? process.env.XDG_STATE_HOME.trim()
+        : '';
+    return path.resolve(xdgStateHome || os.tmpdir(), 'camoufox-vault-ephemeral');
+}
+
+function readJsonFileBestEffort(filePath) {
+    if (!filePath) return null;
+    try {
+        if (!fs.existsSync(filePath)) return null;
+        const text = fs.readFileSync(filePath, 'utf8').trim();
+        if (!text) return null;
+        const parsed = JSON.parse(text);
+        return isPlainObjectVault(parsed) || Array.isArray(parsed) ? parsed : null;
+    } catch {
+        return null;
+    }
+}
+
+function buildVaultEphemeralProfileLaunchConfig({
+    deviceId,
+    accountId = null,
+    email = null,
+    display = null,
+    profileSpec = null,
+    proxy = null,
+    width = null,
+    height = null,
+    profilesDir,
+    profileDir,
+    storageStatePath
+}) {
+    const rawSpec = isPlainObjectVault(profileSpec) ? profileSpec : {};
+    const imm = isPlainObjectVault(rawSpec.immutable) ? rawSpec.immutable : null;
+
+    // Clone spec while stripping stale local filesystem paths from source host
+    const cleanSpec = {};
+    for (const [k, v] of Object.entries(rawSpec)) {
+        if (v === undefined || VAULT_LOCAL_PATH_KEYS.has(k)) continue;
+        cleanSpec[k] = structuredClone(v);
+    }
+
+    const targetOs = normalizeVaultTargetOs(imm?.targetOs ?? imm?.os ?? cleanSpec.targetOs ?? cleanSpec.os);
+    const presetId = imm?.presetId ?? cleanSpec.presetId ?? cleanSpec.devicePreset ?? (typeof cleanSpec.preset === 'string' ? cleanSpec.preset : undefined);
+    const hardwareProfile = isPlainObjectVault(imm?.hardwareProfile)
+        ? structuredClone(imm.hardwareProfile)
+        : (isPlainObjectVault(cleanSpec.hardwareProfile) ? structuredClone(cleanSpec.hardwareProfile) : undefined);
+    const screen = isPlainObjectVault(imm?.screen)
+        ? structuredClone(imm.screen)
+        : (isPlainObjectVault(cleanSpec.screen) ? structuredClone(cleanSpec.screen) : undefined);
+
+    let windowSpec = imm?.window ?? cleanSpec.window;
+    if (windowSpec !== undefined && windowSpec !== null) {
+        windowSpec = structuredClone(windowSpec);
+    } else {
+        const w = Number.isFinite(Number(width)) ? Math.trunc(Number(width)) : 0;
+        const h = Number.isFinite(Number(height)) ? Math.trunc(Number(height)) : 0;
+        if (w > 0 && h > 0) {
+            windowSpec = [w, h];
+        }
+    }
+
+    const timezoneId = imm?.timezoneId ?? cleanSpec.resolvedTimezoneId ?? cleanSpec.timezoneId ?? undefined;
+    const rawLocale = imm?.locale ?? cleanSpec.resolvedLocale ?? cleanSpec.locale
+        ?? (Array.isArray(cleanSpec.resolvedLanguages) && cleanSpec.resolvedLanguages.length > 0
+            ? cleanSpec.resolvedLanguages
+            : undefined);
+    const fonts = cleanSpec.fonts ?? imm?.fonts ?? undefined;
+    const userAgent = imm?.userAgent ?? cleanSpec.userAgent ?? cleanSpec.user_agent ?? hardwareProfile?.userAgent ?? undefined;
+    const ffVersion = imm?.firefoxMajor ?? imm?.ff_version ?? cleanSpec.ff_version ?? cleanSpec.firefoxMajor ?? undefined;
+    const country = imm?.country ?? cleanSpec.country ?? undefined;
+    const geolocation = isPlainObjectVault(imm?.geolocation)
+        ? structuredClone(imm.geolocation)
+        : (isPlainObjectVault(cleanSpec.geolocation) ? structuredClone(cleanSpec.geolocation) : undefined);
+    const resolvedGeolocation = isPlainObjectVault(cleanSpec.resolvedGeolocation)
+        ? structuredClone(cleanSpec.resolvedGeolocation)
+        : undefined;
+
+    const effectiveProxy = normalizeVaultCamoufoxProxy(proxy ?? cleanSpec.proxy ?? null);
+
+    // Cross-host rendering parity (matches farm/core/account-profile.mjs applyCrossHostParityLaunchOptions)
+    const renderingPolicy = isPlainObjectVault(imm?.renderingPolicy)
+        ? imm.renderingPolicy
+        : (isPlainObjectVault(cleanSpec.renderingPolicy) ? cleanSpec.renderingPolicy : null);
+    const explicitCanvasNoise = cleanSpec.canvas_noise ?? cleanSpec.canvasNoise ?? imm?.canvasNoise ?? imm?.canvas_noise;
+    const needCrossHostRendering = Boolean(
+        targetOs === 'windows'
+        || renderingPolicy?.canvasNoise === true
+        || renderingPolicy?.blockWebgpu === true
+    );
+
+    const mergedFirefoxUserPrefs = {
+        ...(isPlainObjectVault(imm?.sessionPrefs) ? imm.sessionPrefs : {}),
+        ...(isPlainObjectVault(cleanSpec.firefoxUserPrefs) ? cleanSpec.firefoxUserPrefs : {}),
+        ...(isPlainObjectVault(cleanSpec.firefox_user_prefs) ? cleanSpec.firefox_user_prefs : {}),
+        ...(needCrossHostRendering ? { 'gfx.blacklist.webgpu': 4 } : {}),
+        // Always enforce session-keep prefs (AGENTS.md / farm/core/account-profile.mjs parity)
+        ...VAULT_SESSION_KEEP_PREFS,
+        // Enforce proxy hardening prefs whenever proxy is configured
+        ...(effectiveProxy ? VAULT_PROXY_HARDENING_PREFS : {})
+    };
+
+    const profileData = {
+        ...cleanSpec,
+        id: deviceId,
+        title: cleanSpec.title || email || accountId || deviceId,
+        profileDir,
+        storageStatePath,
+        ...(targetOs ? { os: targetOs } : {}),
+        ...(presetId ? { presetId } : {}),
+        ...(hardwareProfile ? { hardwareProfile } : {}),
+        ...(screen ? { screen } : {}),
+        ...(windowSpec ? { window: windowSpec } : {}),
+        ...(timezoneId ? { resolvedTimezoneId: timezoneId, timezoneId } : {}),
+        ...(rawLocale ? { locale: structuredClone(rawLocale), ...(typeof rawLocale === 'string' ? { resolvedLocale: rawLocale } : {}) } : {}),
+        ...(fonts ? { fonts: structuredClone(fonts) } : {}),
+        ...(userAgent ? { userAgent } : {}),
+        ...(ffVersion !== undefined ? { ff_version: ffVersion } : {}),
+        ...(country ? { country } : {}),
+        ...(geolocation ? { geolocation } : {}),
+        ...(resolvedGeolocation ? { resolvedGeolocation } : {}),
+        ...(effectiveProxy ? { proxy: effectiveProxy } : {}),
+        firefox_user_prefs: mergedFirefoxUserPrefs
+    };
+    if (needCrossHostRendering && explicitCanvasNoise !== false) {
+        profileData.canvas_noise = true;
+    }
+
+    const launchEnv = {
+        ...process.env,
+        ...(display ? { DISPLAY: display } : {}),
+        GDK_BACKEND: 'x11',
+        MOZ_ENABLE_WAYLAND: '0',
+        MOZ_CRASHREPORTER_DISABLE: '1',
+        MOZ_DISABLE_AUTO_SAFE_MODE: '1'
+    };
+    delete launchEnv.WAYLAND_DISPLAY;
+    const fontConfigFile = String(process.env.CAMOUFOX_FONTCONFIG_FILE || process.env.FONTCONFIG_FILE || '').trim();
+    const fontConfigPath = String(process.env.CAMOUFOX_FONTCONFIG_PATH || process.env.FONTCONFIG_PATH || '').trim();
+    if (fontConfigFile) launchEnv.FONTCONFIG_FILE = fontConfigFile;
+    if (fontConfigPath) launchEnv.FONTCONFIG_PATH = fontConfigPath;
+
+    // Launch with full user browser permissions (NO DevTools/download/page/clipboard restrictions)
+    // and do NOT pass cloudMode:true so ProfileSpecV2 screen/window dimensions are preserved verbatim.
+    const launchOptions = {
+        profilesDir,
+        headless: false,
+        useSharedBrowser: false,
+        recordTraffic: false,
+        recordWireLog: false,
+        accountId: accountId || null,
+        accountEmail: email || null,
+        ...(effectiveProxy ? { proxy: effectiveProxy } : {}),
+        ...(needCrossHostRendering && explicitCanvasNoise !== false ? { canvas_noise: true } : {}),
+        firefox_user_prefs: mergedFirefoxUserPrefs,
+        contextOptions: {
+            ...(isPlainObjectVault(cleanSpec.contextOptions) ? cleanSpec.contextOptions : {}),
+            acceptDownloads: true
+        },
+        env: launchEnv
+    };
+
+    return { profileData, launchOptions };
+}
+
+function isEphemeralVaultSessionAlive(entry) {
+    if (!entry || !entry.profileMgr || entry.stoppingPromise) return false;
+    const mgr = entry.profileMgr;
+    if (typeof mgr.isRunning === 'function') {
+        try { return Boolean(mgr.isRunning()); } catch { return false; }
+    }
+    if (mgr.browser && typeof mgr.browser.isConnected === 'function') {
+        try {
+            if (mgr.browser.isConnected() === false) return false;
+        } catch {
+            return false;
+        }
+    }
+    if (mgr.context && typeof mgr.context.isClosed === 'function') {
+        try {
+            if (mgr.context.isClosed() === true) return false;
+        } catch {
+            return false;
+        }
+    }
+    return Boolean(mgr.browser || mgr.context);
+}
+
+async function captureVaultContextFallbackState(profileMgr) {
+    const context = profileMgr?.context;
+    if (!context) return null;
+    if (typeof context.isClosed === 'function' && context.isClosed()) return null;
+    try {
+        const cookies = typeof context.cookies === 'function' ? await context.cookies() : [];
+        const origins = [];
+        const pages = typeof context.pages === 'function' ? context.pages() : [];
+        const seenOrigins = new Set();
+        for (const pg of pages) {
+            if (!pg || (typeof pg.isClosed === 'function' && pg.isClosed())) continue;
+            const url = typeof pg.url === 'function' ? String(pg.url() || '') : '';
+            if (!/^https?:/i.test(url)) continue;
+            let origin = '';
+            try { origin = new URL(url).origin; } catch { continue; }
+            if (!origin || seenOrigins.has(origin)) continue;
+            seenOrigins.add(origin);
+            try {
+                const localStorage = await pg.evaluate(() => {
+                    const out = [];
+                    for (let i = 0; i < window.localStorage.length; i += 1) {
+                        const name = window.localStorage.key(i);
+                        out.push({ name, value: window.localStorage.getItem(name) });
+                    }
+                    return out;
+                });
+                origins.push({ origin, localStorage });
+            } catch {
+                // ignore navigating page
+            }
+        }
+        return { cookies: Array.isArray(cookies) ? cookies : [], origins };
+    } catch {
+        return null;
+    }
+}
+
+async function launchEphemeralVaultSession(params = {}) {
+    const sessionId = typeof params?.sessionId === 'string' ? params.sessionId.trim() : '';
+    const deviceId = typeof params?.deviceId === 'string' ? params.deviceId.trim() : '';
+    const accountId = params?.accountId != null ? String(params.accountId).trim() : null;
+    const email = params?.email != null ? String(params.email).trim() : null;
+    const rawDisplay = params?.display != null ? String(params.display).trim() : '';
+
+    if (!isSafeVaultId(sessionId)) {
+        throw new RpcError(400, 'Invalid or missing sessionId.', 'vault_invalid_input');
+    }
+    if (!isSafeVaultId(deviceId)) {
+        throw new RpcError(400, 'Invalid or missing deviceId.', 'vault_invalid_input');
+    }
+    if (rawDisplay && !VALID_X11_DISPLAY_RE.test(rawDisplay)) {
+        throw new RpcError(400, 'Invalid X11 display format.', 'vault_invalid_input');
+    }
+    const display = rawDisplay || null;
+
+    const existing = ephemeralVaultSessions.get(sessionId);
+    if (existing) {
+        if (existing.stoppingPromise) {
+            await existing.stoppingPromise.catch(() => {});
+        } else if (existing.deviceId === deviceId && isEphemeralVaultSessionAlive(existing)) {
+            return { ok: true, sessionId, deviceId, running: true };
+        } else if (existing.deviceId !== deviceId) {
+            throw new RpcError(409, `Vault session ${sessionId} already active for another device.`, 'vault_session_conflict');
+        } else {
+            // Stale dead entry: clean up before relaunch
+            await stopEphemeralVaultSession(sessionId).catch(() => {});
+        }
+    }
+
+    const baseDir = resolveEphemeralVaultBaseDir();
+    fs.mkdirSync(baseDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(baseDir, 0o700); } catch {}
+
+    const sessionDir = path.resolve(baseDir, sessionId);
+    const relSession = path.relative(baseDir, sessionDir);
+    if (!relSession || relSession !== sessionId || relSession.includes(path.sep)) {
+        throw new RpcError(400, 'Unsafe ephemeral session path.', 'vault_invalid_input');
+    }
+
+    const profilesDir = path.join(sessionDir, 'profiles');
+    const profileDir = path.join(profilesDir, deviceId);
+    const profileJsonPath = path.join(profileDir, 'profile.json');
+    const storageStatePath = path.join(profileDir, 'storage-state.json');
+    const goodStorageStatePath = path.join(profileDir, 'storage-state.good.json');
+
+    try {
+        fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+        fs.chmodSync(sessionDir, 0o700);
+        fs.mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
+        fs.chmodSync(profilesDir, 0o700);
+        fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+        fs.chmodSync(profileDir, 0o700);
+
+        const { profileData, launchOptions } = buildVaultEphemeralProfileLaunchConfig({
+            deviceId,
+            accountId,
+            email,
+            display,
+            profileSpec: params?.profileSpec,
+            proxy: params?.proxy ?? null,
+            width: params?.width ?? null,
+            height: params?.height ?? null,
+            profilesDir,
+            profileDir,
+            storageStatePath
+        });
+
+        fs.writeFileSync(profileJsonPath, JSON.stringify(profileData, null, 2), { mode: 0o600 });
+        fs.chmodSync(profileJsonPath, 0o600);
+
+        const normLatest = normalizeVaultStorageState(params?.storageState);
+        const normGood = normalizeVaultStorageState(params?.goodStorageState);
+        const initialStorageState = (normLatest && countStorageStateCookies(normLatest) > 0)
+            ? normLatest
+            : (normGood || normLatest || { cookies: [], origins: [] });
+
+        fs.writeFileSync(storageStatePath, JSON.stringify(initialStorageState, null, 2), { mode: 0o600 });
+        fs.chmodSync(storageStatePath, 0o600);
+
+        if (normGood) {
+            fs.writeFileSync(goodStorageStatePath, JSON.stringify(normGood, null, 2), { mode: 0o600 });
+            fs.chmodSync(goodStorageStatePath, 0o600);
+        }
+
+        const profileMgr = typeof _vaultProfileFactoryForTests === 'function'
+            ? _vaultProfileFactoryForTests(deviceId, launchOptions, { sessionId, profileData, storageStatePath })
+            : new CamoufoxProfile(deviceId, launchOptions);
+
+        await profileMgr.start();
+
+        const entry = {
+            sessionId,
+            accountId,
+            deviceId,
+            email,
+            display,
+            expectedIdentitySha256: params?.expectedIdentitySha256 || null,
+            sessionDir,
+            profilesDir,
+            profileDir,
+            storageStatePath: profileMgr.storageStatePath || storageStatePath,
+            profileMgr,
+            startedAt: new Date().toISOString(),
+            stoppingPromise: null
+        };
+        ephemeralVaultSessions.set(sessionId, entry);
+
+        return {
+            ok: true,
+            sessionId,
+            deviceId,
+            running: true
+        };
+    } catch (err) {
+        try {
+            fs.rmSync(sessionDir, { recursive: true, force: true });
+        } catch {}
+        throw err;
+    }
+}
+
+async function stopEphemeralVaultSession(sessionId) {
+    const cleanId = typeof sessionId === 'string' ? sessionId.trim() : '';
+    if (!isSafeVaultId(cleanId)) {
+        throw new RpcError(400, 'Invalid or missing sessionId.', 'vault_invalid_input');
+    }
+
+    const entry = ephemeralVaultSessions.get(cleanId);
+    if (!entry) {
+        return {
+            ok: true,
+            stopped: true,
+            hadSession: false,
+            storageState: null,
+            cookieCount: 0
+        };
+    }
+
+    if (entry.stoppingPromise) {
+        return entry.stoppingPromise;
+    }
+
+    entry.stoppingPromise = (async () => {
+        let fallbackState = null;
+        let storageState = null;
+        try {
+            const mgr = entry.profileMgr;
+            // Graceful flush BEFORE closing browser (NEVER SIGKILL per AGENTS.md §5)
+            if (mgr) {
+                fallbackState = await captureVaultContextFallbackState(mgr);
+                if (typeof mgr.saveStorageState === 'function') {
+                    try {
+                        await mgr.saveStorageState();
+                    } catch {
+                        // Best-effort pre-stop flush; mgr.stop() also persists final snapshot
+                    }
+                }
+                if (typeof mgr.stop === 'function') {
+                    try {
+                        await mgr.stop();
+                    } catch {
+                        // Continue reading persisted snapshot and cleaning ephemeral directory
+                    }
+                }
+            }
+
+            const targetStatePath = entry.profileMgr?.storageStatePath || entry.storageStatePath;
+            const diskState = readJsonFileBestEffort(targetStatePath);
+            storageState = diskState || fallbackState || null;
+        } finally {
+            if (entry.sessionDir) {
+                try {
+                    fs.rmSync(entry.sessionDir, { recursive: true, force: true });
+                } catch {}
+            }
+            if (ephemeralVaultSessions.get(cleanId) === entry) {
+                ephemeralVaultSessions.delete(cleanId);
+            }
+        }
+
+        const cookieCount = countStorageStateCookies(storageState);
+        return {
+            ok: true,
+            stopped: true,
+            hadSession: true,
+            storageState,
+            cookieCount
+        };
+    })();
+
+    return entry.stoppingPromise;
+}
+
+function getEphemeralVaultSessionStatus(params = {}) {
+    if (params?.sessionId !== undefined && params?.sessionId !== null && String(params.sessionId).trim() !== '') {
+        const sessionId = String(params.sessionId).trim();
+        if (!isSafeVaultId(sessionId)) {
+            throw new RpcError(400, 'Invalid sessionId.', 'vault_invalid_input');
+        }
+        const entry = ephemeralVaultSessions.get(sessionId);
+        return {
+            ok: true,
+            sessionId,
+            running: isEphemeralVaultSessionAlive(entry)
+        };
+    }
+
+    const runningSessionIds = [];
+    for (const [sid, entry] of ephemeralVaultSessions.entries()) {
+        if (isEphemeralVaultSessionAlive(entry)) {
+            runningSessionIds.push(sid);
+        }
+    }
+    return {
+        ok: true,
+        running: runningSessionIds.length > 0,
+        runningSessionIds
+    };
+}
+
+async function stopAllEphemeralVaultSessions() {
+    const ids = [...ephemeralVaultSessions.keys()];
+    if (ids.length === 0) return;
+    await Promise.allSettled(ids.map((sid) => stopEphemeralVaultSession(sid)));
+}
+
+async function handleVaultSessionRpc(method, params = {}) {
+    switch (method) {
+        case 'vault_session_launch':
+            return launchEphemeralVaultSession(params);
+        case 'vault_session_stop':
+            return stopEphemeralVaultSession(params?.sessionId);
+        case 'vault_session_status':
+            return getEphemeralVaultSessionStatus(params);
+        default:
+            throw new RpcError(404, `Unknown vault RPC method: ${method}`);
+    }
+}
+
+async function handleRpc(method, params = {}, desktopPage = false, rpcContext = {}) {
     if (IS_CLIENT_EDITION && !CLIENT_EDITION_ALLOWED_RPC_METHODS.has(method)) {
         throw new RpcError(403, `客户端版本不支持管理员本地 RPC: ${method}`, 'client_edition_rpc_forbidden');
+    }
+    if (INTERNAL_VAULT_RPC_METHODS.has(method)) {
+        if (desktopPage) {
+            throw new RpcError(403, `Vault session RPC "${method}" is internal-only.`, 'internal_rpc_only');
+        }
+        if (CLOUD_MODE) {
+            if (!STUDIO_INTERNAL_TOKEN || rpcContext?.internalTokenVerified !== true) {
+                throw new RpcError(401, 'Invalid or missing internal studio token.', 'internal_token_required');
+            }
+        } else if (STUDIO_INTERNAL_TOKEN && rpcContext?.internalTokenVerified === false) {
+            throw new RpcError(401, 'Invalid or missing internal studio token.', 'internal_token_required');
+        }
+        return handleVaultSessionRpc(method, params || {});
     }
     const state = loadState();
     const adminGateRequired = isAdminGateEnabled();
@@ -19681,6 +20293,105 @@ if res.returncode != 0:
             }
         }
 
+        case 'account_grants_members': {
+            assertAdminEdition('account_grants_members');
+            const client = getAccountVaultClient();
+            if (!client.isConfigured()) {
+                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
+            }
+            try {
+                const res = await client.listCloudMembers();
+                return {
+                    ok: true,
+                    users: Array.isArray(res?.users) ? res.users : []
+                };
+            } catch (err) {
+                if (err instanceof RpcError) throw err;
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    redactLogLine(err?.message || '获取云端成员列表失败'),
+                    err?.code || 'account_grants_members_failed'
+                );
+            }
+        }
+
+        case 'account_grants_list': {
+            assertAdminEdition('account_grants_list');
+            const client = getAccountVaultClient();
+            if (!client.isConfigured()) {
+                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
+            }
+            try {
+                const res = await client.listAccountGrants({
+                    userId: params?.userId ? String(params.userId).trim() : '',
+                    accountId: params?.accountId ? String(params.accountId).trim() : '',
+                    includeRevoked: Boolean(params?.includeRevoked)
+                });
+                return {
+                    ok: true,
+                    grants: Array.isArray(res?.grants) ? res.grants : []
+                };
+            } catch (err) {
+                if (err instanceof RpcError) throw err;
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    redactLogLine(err?.message || '获取账号授权列表失败'),
+                    err?.code || 'account_grants_list_failed'
+                );
+            }
+        }
+
+        case 'account_grants_assign': {
+            assertAdminEdition('account_grants_assign');
+            const client = getAccountVaultClient();
+            if (!client.isConfigured()) {
+                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
+            }
+            try {
+                const res = await client.grantAccounts({
+                    userId: params?.userId,
+                    accountIds: params?.accountIds,
+                    perms: Array.isArray(params?.perms) && params.perms.length > 0 ? params.perms : ['view', 'launch_cloud'],
+                    maxSessionMinutes: params?.maxSessionMinutes,
+                    expiresAt: params?.expiresAt ?? null,
+                    note: params?.note ?? null
+                });
+                return {
+                    ok: true,
+                    grants: Array.isArray(res?.grants) ? res.grants : []
+                };
+            } catch (err) {
+                if (err instanceof RpcError) throw err;
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    redactLogLine(err?.message || '分配账号授权失败'),
+                    err?.code || 'account_grants_assign_failed'
+                );
+            }
+        }
+
+        case 'account_grants_revoke': {
+            assertAdminEdition('account_grants_revoke');
+            const client = getAccountVaultClient();
+            if (!client.isConfigured()) {
+                throw new RpcError(400, '尚未配置 Account Vault 服务端地址', 'vault_not_configured');
+            }
+            try {
+                const res = await client.revokeAccountGrant(params?.grantId);
+                return {
+                    ok: true,
+                    revoked: res?.revoked ?? []
+                };
+            } catch (err) {
+                if (err instanceof RpcError) throw err;
+                throw new RpcError(
+                    typeof err?.status === 'number' ? err.status : 500,
+                    redactLogLine(err?.message || '回收账号授权失败'),
+                    err?.code || 'account_grants_revoke_failed'
+                );
+            }
+        }
+
         case 'bookmarks_list':
             return { sets: state.bookmarks };
 
@@ -21310,6 +22021,9 @@ async function handleApiV1(req, res, pathname) {
         if (pathname === '/api/v1/rpc' && req.method === 'POST') {
             const { method, params } = await readJsonBody(req);
             if (!method || typeof method !== 'string') throw new RpcError(400, 'Missing RPC method name.');
+            if (INTERNAL_VAULT_RPC_METHODS.has(method)) {
+                throw new RpcError(403, `Vault session RPC "${method}" is internal-only.`, 'internal_rpc_only');
+            }
             sendJson(res, 200, { ok: true, result: await handleRpc(method, params || {}) });
             return;
         }
@@ -21380,7 +22094,7 @@ function isAllowedLoopbackRequest(req) {
 }
 
 const LARGE_RPC_MAX_BODY_BYTES = 192 * 1024 * 1024;
-const LARGE_RPC_METHODS = new Set(['import_profile_sync_bundle']);
+const LARGE_RPC_METHODS = new Set(['import_profile_sync_bundle', 'vault_session_launch']);
 
 function readRawBody(req, maxBytes = 48 * 1024 * 1024) {
     return new Promise((resolve, reject) => {
@@ -23559,7 +24273,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (reqUrl.pathname === '/rpc' && req.method === 'POST') {
-        if (STUDIO_INTERNAL_TOKEN && !verifyInternalTokenHeader(req, STUDIO_INTERNAL_TOKEN)) {
+        const internalTokenVerified = Boolean(STUDIO_INTERNAL_TOKEN) && verifyInternalTokenHeader(req, STUDIO_INTERNAL_TOKEN);
+        if (STUDIO_INTERNAL_TOKEN && !internalTokenVerified) {
             sendJson(res, 401, { ok: false, status: 401, message: 'Invalid or missing internal studio token.' });
             return;
         }
@@ -23591,7 +24306,7 @@ const server = http.createServer(async (req, res) => {
                     }
                 }
             }
-            const result = await handleRpc(method, rpcParams, desktopPage);
+            const result = await handleRpc(method, rpcParams, desktopPage, { internalTokenVerified });
             const extraHeaders = {};
             let cleanResult = result;
             if (result && typeof result === 'object' && ('_setCloudCookie' in result || '_clearCloudCookie' in result)) {
@@ -23606,7 +24321,7 @@ const server = http.createServer(async (req, res) => {
                     extraHeaders['Set-Cookie'] = 'cfx_cloud_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax';
                 }
             }
-            if (method === 'accounts_secret_reveal' || method === 'accounts_vault_config') {
+            if (method === 'accounts_secret_reveal' || method === 'accounts_vault_config' || method === 'vault_session_stop') {
                 extraHeaders['Cache-Control'] = 'no-store';
                 extraHeaders['Pragma'] = 'no-cache';
             }
@@ -23864,6 +24579,10 @@ const closeAllBridgeResources = async () => {
             try { await entry?.relay?.close?.(); } catch {}
         })
     );
+    // Gracefully stop any active ephemeral Account Vault browser sessions (flush cookies, never SIGKILL)
+    try {
+        await stopAllEphemeralVaultSessions();
+    } catch {}
     // Close any remaining pinned relays not referenced by an active session
     const remainingPinned = [...pinnedRelays.entries()];
     pinnedRelays.clear();
@@ -24282,6 +25001,12 @@ export const __serverTestHooks = {
     captureProfilePageDiagnostic,
     CLIENT_EDITION_ALLOWED_RPC_METHODS,
     ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS,
+    INTERNAL_VAULT_RPC_METHODS,
+    ephemeralVaultSessions,
+    buildVaultEphemeralProfileLaunchConfig,
+    handleVaultSessionRpc,
+    stopAllEphemeralVaultSessions,
+    setVaultProfileFactoryForTests,
     activeLocalProcesses,
     setAdminTelemetryForTests,
     handleRpc,

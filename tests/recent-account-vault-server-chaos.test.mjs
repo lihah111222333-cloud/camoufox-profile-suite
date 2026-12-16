@@ -147,7 +147,10 @@ function createChaosPgSimulator({
         'vault.devices',
         'vault.device_snapshots',
         'vault.account_events',
-        'vault.phone_usage_events'
+        'vault.phone_usage_events',
+        'vault.resource_leases',
+        'vault.account_grants',
+        'vault.cloud_stream_sessions'
     ],
     allowDdl = true,
     allowSelectAccounts = true,
@@ -291,13 +294,16 @@ function createChaosPgSimulator({
             return { rows: [{ db_now: nowFn() }] };
         }
 
-        // Migration readiness probe (b608e21 + a38baca + 002 v2_ready)
+        // Migration readiness probe (b608e21 + a38baca + 002 v2_ready + 003 v3_ready)
         if (norm.includes('to_regclass(') && (norm.includes('AS ready') || norm.includes('AS v1_ready'))) {
             if (norm.includes('AS v1_ready')) {
                 const v1Tables = ['vault.accounts', 'vault.account_leases', 'vault.audit_logs', 'vault.machine_tokens'];
                 const v1Ready = v1Tables.every((t) => state.tables.has(t));
                 const v2Ready = state.tables.has('vault.resource_leases');
-                return { rows: [{ v1_ready: v1Ready, v2_ready: v2Ready }] };
+                const v3Ready =
+                    state.tables.has('vault.account_grants') &&
+                    state.tables.has('vault.cloud_stream_sessions');
+                return { rows: [{ v1_ready: v1Ready, v2_ready: v2Ready, v3_ready: v3Ready }] };
             }
             const regMatches = [...norm.matchAll(/to_regclass\('([^']+)'\)\s+IS\s+NOT\s+NULL/gi)];
             const ready = regMatches.length > 0 && regMatches.every((m) => state.tables.has(m[1]));
@@ -324,8 +330,33 @@ function createChaosPgSimulator({
             return { rows: [] };
         }
 
-        // Full DDL migration scripts (001 & 002)
-        if (norm.includes('CREATE SCHEMA IF NOT EXISTS vault') || norm.includes('CREATE TABLE IF NOT EXISTS vault.resource_leases')) {
+        if (norm === 'SELECT 1 FROM vault.account_grants LIMIT 0') {
+            if (!state.tables.has('vault.account_grants')) {
+                throw makePgError('relation "vault.account_grants" does not exist', '42P01');
+            }
+            if (!allowSelectAccounts) {
+                throw makePgError('permission denied for table account_grants', '42501');
+            }
+            return { rows: [] };
+        }
+
+        if (norm === 'SELECT 1 FROM vault.cloud_stream_sessions LIMIT 0') {
+            if (!state.tables.has('vault.cloud_stream_sessions')) {
+                throw makePgError('relation "vault.cloud_stream_sessions" does not exist', '42P01');
+            }
+            if (!allowSelectAccounts) {
+                throw makePgError('permission denied for table cloud_stream_sessions', '42501');
+            }
+            return { rows: [] };
+        }
+
+        // Full DDL migration scripts (001, 002 & 003)
+        if (
+            norm.includes('CREATE SCHEMA IF NOT EXISTS vault') ||
+            norm.includes('CREATE TABLE IF NOT EXISTS vault.resource_leases') ||
+            norm.includes('CREATE TABLE IF NOT EXISTS vault.account_grants') ||
+            norm.includes('CREATE TABLE IF NOT EXISTS vault.cloud_stream_sessions')
+        ) {
             stats.ddlAttempts += 1;
             if (!allowDdl) {
                 throw makePgError('permission denied for database camoufox_vault', '42501');
@@ -348,6 +379,12 @@ function createChaosPgSimulator({
             }
             if (norm.includes('CREATE TABLE IF NOT EXISTS vault.resource_leases')) {
                 state.tables.add('vault.resource_leases');
+            }
+            if (norm.includes('CREATE TABLE IF NOT EXISTS vault.account_grants')) {
+                state.tables.add('vault.account_grants');
+            }
+            if (norm.includes('CREATE TABLE IF NOT EXISTS vault.cloud_stream_sessions')) {
+                state.tables.add('vault.cloud_stream_sessions');
             }
             return { rows: [] };
         }
@@ -1474,14 +1511,16 @@ test('Chaos 2.2: b608e21 minimal-privilege app startup vs a38baca missing vault.
         const ring = generateKekRing({ version: 1 });
         const blobStore = createAccountVaultBlobStore({ blobDir: path.join(tmp, 'blobs') });
 
-        // Case A (b608e21 + 002): Schema ready (v1 sentinel tables + v2 vault.resource_leases), app role has NO DDL privileges
+        // Case A (b608e21 + 002 + 003): Schema ready (v1 sentinel tables + v2 resource_leases + v3 grants/sessions), app role has NO DDL privileges
         const readyMinimalDb = createChaosPgSimulator({
             existingTables: [
                 'vault.accounts',
                 'vault.account_leases',
                 'vault.audit_logs',
                 'vault.machine_tokens',
-                'vault.resource_leases'
+                'vault.resource_leases',
+                'vault.account_grants',
+                'vault.cloud_stream_sessions'
             ],
             allowDdl: false, // CREATE SCHEMA / CREATE TABLE throws 42501
             allowSelectAccounts: true
@@ -1522,7 +1561,9 @@ test('Chaos 2.2: b608e21 minimal-privilege app startup vs a38baca missing vault.
                 'vault.account_leases',
                 'vault.audit_logs',
                 'vault.machine_tokens',
-                'vault.resource_leases'
+                'vault.resource_leases',
+                'vault.account_grants',
+                'vault.cloud_stream_sessions'
             ],
             allowDdl: false,
             allowSelectAccounts: false
@@ -1533,7 +1574,7 @@ test('Chaos 2.2: b608e21 minimal-privilege app startup vs a38baca missing vault.
             (err) => err?.code === '42501'
         );
 
-        // Case D: Fresh DB with migrator role (allowDdl: true) executes full 001-account-vault.sql migration cleanly
+        // Case D: Fresh DB with migrator role (allowDdl: true) executes full 001 + 002 + 003 migrations cleanly
         const freshMigratorDb = createChaosPgSimulator({
             existingTables: [],
             allowDdl: true
@@ -1542,6 +1583,8 @@ test('Chaos 2.2: b608e21 minimal-privilege app startup vs a38baca missing vault.
         const freshRes = await storeMigrator.runMigrations();
         assert.deepEqual(freshRes, { ok: true });
         assert.equal(freshMigratorDb.getState().tables.has('vault.account_leases'), true);
+        assert.equal(freshMigratorDb.getState().tables.has('vault.account_grants'), true);
+        assert.equal(freshMigratorDb.getState().tables.has('vault.cloud_stream_sessions'), true);
     } finally {
         cleanupTempDir(tmp);
     }

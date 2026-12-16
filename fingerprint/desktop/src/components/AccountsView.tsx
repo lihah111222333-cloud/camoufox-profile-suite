@@ -10,11 +10,13 @@ import {
   api,
   ApiError,
   type AccountActionJob,
+  type AccountGrantItem,
   type AccountManagerItem,
   type AccountManagerListResult,
   type AccountRemoteLeaseInfo,
   type AccountSyncFlushResult,
   type AccountVaultConfigStatus,
+  type CloudMemberSummary,
 } from "../api";
 import { MaskedSecretCell } from "./MaskedSecretCell";
 
@@ -183,6 +185,26 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
 
   const [dirtyResolveTarget, setDirtyResolveTarget] = useState<AccountManagerItem | null>(null);
   const [resolvingDirty, setResolvingDirty] = useState(false);
+
+  // Subaccount Vault Workspace Grants modal state (Admin + server vault mode)
+  const [showGrantModal, setShowGrantModal] = useState(false);
+  const [grantMembers, setGrantMembers] = useState<CloudMemberSummary[]>([]);
+  const [grantSelectedUserId, setGrantSelectedUserId] = useState("");
+  const [grantSelectedAccountIds, setGrantSelectedAccountIds] = useState<string[]>([]);
+  const [grantActiveGrants, setGrantActiveGrants] = useState<AccountGrantItem[]>([]);
+  const [grantLoadingMembers, setGrantLoadingMembers] = useState(false);
+  const [grantLoadingList, setGrantLoadingList] = useState(false);
+  const [grantSubmitting, setGrantSubmitting] = useState(false);
+  const [grantRevokingId, setGrantRevokingId] = useState<string | null>(null);
+  const [grantError, setGrantError] = useState<string | null>(null);
+  const [grantNeedsAdminLogin, setGrantNeedsAdminLogin] = useState(false);
+  const [grantSuccess, setGrantSuccess] = useState<string | null>(null);
+  const [grantMaxSessionMinutes, setGrantMaxSessionMinutes] = useState("240");
+  const [grantExpiresPreset, setGrantExpiresPreset] = useState<"never" | "24h" | "7d" | "30d" | "custom">("never");
+  const [grantExpiresCustom, setGrantExpiresCustom] = useState("");
+  const [grantNote, setGrantNote] = useState("");
+  const [grantPickerQuery, setGrantPickerQuery] = useState("");
+  const grantLoadSeqRef = useRef(0);
 
   const fetchVaultConfig = useCallback(async (probe = false) => {
     try {
@@ -656,6 +678,219 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
       return;
     }
     void executeLaunch(item);
+  };
+
+  const accountKeyForGrant = (item: AccountManagerItem): string => item.id || item.email;
+
+  const accountLookupByGrantKey = useMemo(() => {
+    const map = new Map<string, AccountManagerItem>();
+    for (const item of data?.items || []) {
+      if (item.id) map.set(item.id, item);
+      map.set(item.email, item);
+    }
+    return map;
+  }, [data?.items]);
+
+  const grantPickerItems = useMemo(() => {
+    const items = data?.items || [];
+    const q = grantPickerQuery.trim().toLowerCase();
+    if (!q) return items;
+    return items.filter((item) => {
+      const hay = [
+        item.email,
+        item.id || "",
+        item.acctId || "",
+        item.device.primaryNativeProfileId || "",
+        item.stage || "",
+        item.exit.country || "",
+        item.exit.city || "",
+        item.exit.sn || "",
+      ]
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [data?.items, grantPickerQuery]);
+
+  const loadMemberGrants = useCallback(async (userId: string) => {
+    const seq = ++grantLoadSeqRef.current;
+    if (!userId) {
+      setGrantActiveGrants([]);
+      setGrantLoadingList(false);
+      return;
+    }
+    setGrantLoadingList(true);
+    try {
+      const res = await api.accountGrantsList({ userId });
+      if (grantLoadSeqRef.current !== seq) return;
+      setGrantActiveGrants(Array.isArray(res.grants) ? res.grants : []);
+      setGrantNeedsAdminLogin(false);
+    } catch (e: unknown) {
+      if (grantLoadSeqRef.current !== seq) return;
+      const isAuthErr =
+        e instanceof ApiError &&
+        (e.code === "admin_session_required" || e.status === 401 || e.status === 403);
+      if (isAuthErr) setGrantNeedsAdminLogin(true);
+      setGrantError(e instanceof Error ? e.message : String(e));
+      setGrantActiveGrants([]);
+    } finally {
+      if (grantLoadSeqRef.current === seq) {
+        setGrantLoadingList(false);
+      }
+    }
+  }, []);
+
+  const loadGrantMembersAndActive = useCallback(
+    async (preferredUserId: string) => {
+      setGrantError(null);
+      setGrantNeedsAdminLogin(false);
+      setGrantLoadingMembers(true);
+      try {
+        const res = await api.accountGrantsMembers();
+        const nonOwnerMembers = (Array.isArray(res.users) ? res.users : [])
+          .filter((u) => u && u.role !== "owner")
+          .sort((a, b) => {
+            const aIsMember = a.role === "member" ? 0 : 1;
+            const bIsMember = b.role === "member" ? 0 : 1;
+            if (aIsMember !== bIsMember) return aIsMember - bIsMember;
+            return String(a.username || "").localeCompare(String(b.username || ""));
+          });
+        setGrantMembers(nonOwnerMembers);
+        const preferred =
+          nonOwnerMembers.find((u) => u.id === preferredUserId) ||
+          nonOwnerMembers.find((u) => u.role === "member" && !u.disabled && !u.banned) ||
+          nonOwnerMembers[0] ||
+          null;
+        const nextUserId = preferred ? preferred.id : "";
+        setGrantSelectedUserId(nextUserId);
+        if (nextUserId) {
+          await loadMemberGrants(nextUserId);
+        } else {
+          setGrantActiveGrants([]);
+        }
+      } catch (e: unknown) {
+        setGrantMembers([]);
+        setGrantActiveGrants([]);
+        const isAuthErr =
+          e instanceof ApiError &&
+          (e.code === "admin_session_required" || e.status === 401 || e.status === 403);
+        setGrantNeedsAdminLogin(isAuthErr);
+        setGrantError(e instanceof Error ? e.message : String(e));
+      } finally {
+        setGrantLoadingMembers(false);
+      }
+    },
+    [loadMemberGrants],
+  );
+
+  const openGrantModal = useCallback(
+    async (initialItems?: AccountManagerItem[]) => {
+      const sourceItems = initialItems ?? selectedItems;
+      const initialIds = Array.from(new Set(sourceItems.map((it) => accountKeyForGrant(it)).filter(Boolean)));
+      setGrantSelectedAccountIds(initialIds);
+      setGrantError(null);
+      setGrantNeedsAdminLogin(false);
+      setGrantSuccess(null);
+      setGrantPickerQuery("");
+      setShowGrantModal(true);
+      await loadGrantMembersAndActive(grantSelectedUserId);
+    },
+    [selectedItems, grantSelectedUserId, loadGrantMembersAndActive],
+  );
+
+  const handleGrantUserChange = (nextUserId: string) => {
+    setGrantSelectedUserId(nextUserId);
+    setGrantError(null);
+    setGrantSuccess(null);
+    void loadMemberGrants(nextUserId);
+  };
+
+  const toggleGrantAccountId = (accountKey: string) => {
+    setGrantSelectedAccountIds((prev) =>
+      prev.includes(accountKey) ? prev.filter((id) => id !== accountKey) : [...prev, accountKey],
+    );
+  };
+
+  const handleGrantSubmit = async () => {
+    setGrantError(null);
+    setGrantSuccess(null);
+    if (!grantSelectedUserId) {
+      setGrantError("请先选择目标成员子账户");
+      return;
+    }
+    if (!grantSelectedAccountIds.length) {
+      setGrantError("请至少选择 1 个要分配的 Vault 账号");
+      return;
+    }
+    const maxMin = Number(grantMaxSessionMinutes);
+    if (!Number.isFinite(maxMin) || maxMin < 5 || maxMin > 1440) {
+      setGrantError("单次会话时长上限必须在 5 到 1440 分钟之间");
+      return;
+    }
+    let expiresAt: string | null = null;
+    if (grantExpiresPreset === "24h") {
+      expiresAt = new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+    } else if (grantExpiresPreset === "7d") {
+      expiresAt = new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+    } else if (grantExpiresPreset === "30d") {
+      expiresAt = new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
+    } else if (grantExpiresPreset === "custom") {
+      if (!grantExpiresCustom.trim()) {
+        setGrantError("请选择自定义到期时间");
+        return;
+      }
+      const parsed = new Date(grantExpiresCustom);
+      if (Number.isNaN(parsed.getTime())) {
+        setGrantError("自定义到期时间格式无效");
+        return;
+      }
+      if (parsed.getTime() <= Date.now()) {
+        setGrantError("自定义到期时间必须晚于当前时间");
+        return;
+      }
+      expiresAt = parsed.toISOString();
+    }
+
+    setGrantSubmitting(true);
+    try {
+      const res = await api.accountGrantsAssign({
+        userId: grantSelectedUserId,
+        accountIds: grantSelectedAccountIds,
+        perms: ["view", "launch_cloud"],
+        maxSessionMinutes: Math.round(maxMin),
+        expiresAt,
+        note: grantNote.trim() || undefined,
+      });
+      const memberName =
+        grantMembers.find((m) => m.id === grantSelectedUserId)?.username || grantSelectedUserId;
+      const grantedCount = Array.isArray(res.grants) ? res.grants.length : grantSelectedAccountIds.length;
+      const msg = `已为成员 ${memberName} 分配 ${grantedCount} 个 Vault 账号`;
+      setGrantSuccess(msg);
+      setNotice(msg);
+      await loadMemberGrants(grantSelectedUserId);
+    } catch (e: unknown) {
+      setGrantError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGrantSubmitting(false);
+    }
+  };
+
+  const handleGrantRevoke = async (grantId: string) => {
+    if (!grantId || grantRevokingId) return;
+    setGrantRevokingId(grantId);
+    setGrantError(null);
+    setGrantSuccess(null);
+    try {
+      await api.accountGrantsRevoke(grantId);
+      setGrantSuccess("已回收该账号授权（如成员正在运行云端会话将自动切断并保存登录态）");
+      if (grantSelectedUserId) {
+        await loadMemberGrants(grantSelectedUserId);
+      }
+    } catch (e: unknown) {
+      setGrantError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setGrantRevokingId(null);
+    }
   };
 
   const handleStop = async (item: AccountManagerItem, jobId: string | null) => {
@@ -1279,6 +1514,18 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
           >
             导出所选 TXT
           </button>
+          {effectiveMode === "server" && (
+            <button
+              type="button"
+              className={selectedItems.length ? "primary" : "ghost"}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              disabled={Boolean(data?.offline)}
+              onClick={() => void openGrantModal()}
+              title="将所选 Vault 账号分配给云端成员子账户，或查看/回收已有分配"
+            >
+              {selectedItems.length ? `分配给成员 (${selectedItems.length})` : "分配给成员"}
+            </button>
+          )}
           <span style={{ color: "var(--text-faint)" }}>
             导出格式：账号----密码----2FA种子----RT
           </span>
@@ -1339,8 +1586,19 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               {filteredItems.map((item) => {
                 const job = jobsByEmail.get(item.email) || null;
                 const activeJobId = item.device.activeJobId || (job?.status === "running" && !job.adoptedExternal ? job.jobId : null);
-                const isActiveExternal = item.device.leaseStatus === "active" && !activeJobId;
-                const lease = leaseLabel(item.device.leaseStatus, item.device.leasePid, isActiveExternal);
+                const hasLocalLeaseInfo =
+                  item.device.isLocalActive !== undefined || item.device.localLeaseStatus !== undefined;
+                const isLocalLeaseActive =
+                  item.device.isLocalActive === true || item.device.localLeaseStatus === "active";
+                const isRemoteOccupiedOnly =
+                  item.remoteLease?.status === "active" &&
+                  !activeJobId &&
+                  (hasLocalLeaseInfo ? !isLocalLeaseActive : false);
+                const isActiveExternal =
+                  item.device.leaseStatus === "active" && !activeJobId && !isRemoteOccupiedOnly;
+                const lease = isRemoteOccupiedOnly
+                  ? { text: "远端占用中", color: "var(--warn)" }
+                  : leaseLabel(item.device.leaseStatus, item.device.leasePid, isActiveExternal);
                 const elig = eligibilityBadge(item);
                 const isBusy = busyEmails.has(item.email);
                 const canCopyFull = canExportFullCredentials(item);
@@ -1723,6 +1981,18 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                         >
                           刷新
                         </button>
+                        {effectiveMode === "server" && (
+                          <button
+                            type="button"
+                            className="ghost"
+                            style={{ padding: "4px 8px", fontSize: 11 }}
+                            disabled={Boolean(data?.offline)}
+                            onClick={() => void openGrantModal([item])}
+                            title="将该 Vault 账号分配给云端子账户"
+                          >
+                            分配
+                          </button>
+                        )}
                         {logJobId && (
                           <button
                             type="button"
@@ -2070,6 +2340,440 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
                   用本机覆盖服务端
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+      {/* Subaccount Vault Workspace Grant Management Modal */}
+      {showGrantModal && (
+        <div
+          className="scrim"
+          onClick={() => {
+            if (!grantSubmitting && !grantRevokingId) setShowGrantModal(false);
+          }}
+        >
+          <div
+            className="modal"
+            style={{ maxWidth: 780, width: "92vw", maxHeight: "90vh", display: "flex", flexDirection: "column" }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modalHead">
+              <h2>分配 Vault 账号给子账户</h2>
+              <button
+                type="button"
+                className="ghost"
+                style={{ padding: "4px 10px", fontSize: 12 }}
+                disabled={grantSubmitting || Boolean(grantRevokingId)}
+                onClick={() => setShowGrantModal(false)}
+              >
+                关闭
+              </button>
+            </div>
+            <div
+              className="modalBody"
+              style={{ display: "flex", flexDirection: "column", gap: 12, overflowY: "auto" }}
+            >
+              {grantError && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--danger)",
+                    background: "rgba(239, 68, 68, 0.12)",
+                    color: "var(--danger)",
+                    fontSize: 12,
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 10,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span>{grantError}</span>
+                  <button
+                    type="button"
+                    className="ghost"
+                    style={{ padding: "2px 8px", fontSize: 11 }}
+                    disabled={grantLoadingMembers || grantLoadingList}
+                    onClick={() => void loadGrantMembersAndActive(grantSelectedUserId)}
+                  >
+                    重试加载
+                  </button>
+                </div>
+              )}
+              {grantSuccess && (
+                <div
+                  style={{
+                    padding: "8px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--ok)",
+                    background: "rgba(34, 197, 94, 0.12)",
+                    color: "var(--ok)",
+                    fontSize: 12,
+                  }}
+                >
+                  {grantSuccess}
+                </div>
+              )}
+
+              {/* Member selector */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)" }}>
+                  1. 选择目标成员子账户（子成员 role=member 优先高亮）
+                </div>
+                {grantLoadingMembers ? (
+                  <div style={{ fontSize: 12, color: "var(--text-faint)" }}>正在加载云端成员列表…</div>
+                ) : grantMembers.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-faint)" }}>
+                    {grantNeedsAdminLogin
+                      ? "请先在桌面管理端登录/解锁云端管理员会话，然后点击上方「重试加载」。"
+                      : grantError
+                        ? "成员列表加载失败，请排查错误后点击「重试加载」。"
+                        : "暂无可分配的非 Owner 子账户，请先在云端控制台创建子账号。"}
+                  </div>
+                ) : (
+                  <>
+                    <select
+                      value={grantSelectedUserId}
+                      onChange={(e) => handleGrantUserChange(e.target.value)}
+                      style={{
+                        padding: "6px 10px",
+                        borderRadius: "var(--r-sm)",
+                        border: "1px solid var(--line-strong)",
+                        background: "var(--surface)",
+                        fontSize: 12,
+                      }}
+                    >
+                      {grantMembers.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.role === "member" ? "[成员] " : `[${m.role}] `}
+                          {m.username}
+                          {m.display_name ? ` (${m.display_name})` : ""}
+                          {m.banned ? " [已封禁]" : m.disabled ? " [已禁用]" : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {grantMembers.slice(0, 12).map((m) => {
+                        const isSelected = m.id === grantSelectedUserId;
+                        const isMember = m.role === "member";
+                        return (
+                          <button
+                            key={m.id}
+                            type="button"
+                            className={isSelected ? "primary" : "ghost"}
+                            style={{
+                              padding: "3px 9px",
+                              fontSize: 11,
+                              borderColor: !isSelected && isMember ? "var(--accent)" : undefined,
+                            }}
+                            onClick={() => handleGrantUserChange(m.id)}
+                          >
+                            <span style={{ fontFamily: "var(--mono)" }}>{m.username}</span>
+                            {isMember ? " · 成员" : ` · ${m.role}`}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {/* Selected accounts + quick picker */}
+              <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                <div
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    justifyContent: "space-between",
+                    gap: 8,
+                    flexWrap: "wrap",
+                  }}
+                >
+                  <span style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)" }}>
+                    2. 待分配的 Vault 账号（已选 {grantSelectedAccountIds.length} 个，显示完整邮箱）
+                  </span>
+                  {grantSelectedAccountIds.length > 0 && (
+                    <button
+                      type="button"
+                      className="ghost"
+                      style={{ padding: "2px 8px", fontSize: 11 }}
+                      onClick={() => setGrantSelectedAccountIds([])}
+                    >
+                      清空已选
+                    </button>
+                  )}
+                </div>
+                {grantSelectedAccountIds.length > 0 && (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    {grantSelectedAccountIds.map((aid) => {
+                      const matched = accountLookupByGrantKey.get(aid);
+                      const label = matched?.email || aid;
+                      return (
+                        <span
+                          key={aid}
+                          style={{
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 6,
+                            padding: "3px 8px",
+                            borderRadius: 999,
+                            border: "1px solid var(--line-strong)",
+                            background: "var(--raised)",
+                            fontSize: 11,
+                            fontFamily: "var(--mono)",
+                          }}
+                        >
+                          <span>{label}</span>
+                          <button
+                            type="button"
+                            className="ghost"
+                            style={{ padding: "0 4px", fontSize: 11, lineHeight: 1 }}
+                            onClick={() => toggleGrantAccountId(aid)}
+                            title="移除该账号"
+                          >
+                            ×
+                          </button>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+                <input
+                  type="search"
+                  placeholder="搜索并勾选更多 Vault 账号（邮箱 / acctId / 设备 ID / 出口）…"
+                  value={grantPickerQuery}
+                  onChange={(e) => setGrantPickerQuery(e.target.value)}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--line-strong)",
+                    background: "var(--surface)",
+                    fontSize: 12,
+                  }}
+                />
+                <div
+                  style={{
+                    maxHeight: 160,
+                    overflowY: "auto",
+                    border: "1px solid var(--line-strong)",
+                    borderRadius: "var(--r-sm)",
+                    background: "var(--bg)",
+                  }}
+                >
+                  {grantPickerItems.length === 0 ? (
+                    <div style={{ padding: 10, fontSize: 12, color: "var(--text-faint)", textAlign: "center" }}>
+                      暂无匹配账号
+                    </div>
+                  ) : (
+                    grantPickerItems.map((it) => {
+                      const key = accountKeyForGrant(it);
+                      const checked = grantSelectedAccountIds.includes(key);
+                      const alreadyGranted = grantActiveGrants.some(
+                        (g) => g.accountId === it.id || g.email === it.email,
+                      );
+                      return (
+                        <label
+                          key={key}
+                          style={{
+                            display: "flex",
+                            alignItems: "center",
+                            gap: 8,
+                            padding: "6px 10px",
+                            borderBottom: "1px solid var(--line)",
+                            cursor: "pointer",
+                            fontSize: 12,
+                          }}
+                        >
+                          <input
+                            type="checkbox"
+                            style={{ width: 14, height: 14, padding: 0, margin: 0, flex: "0 0 auto" }}
+                            checked={checked}
+                            onChange={() => toggleGrantAccountId(key)}
+                          />
+                          <span style={{ fontFamily: "var(--mono)", wordBreak: "break-all" }}>{it.email}</span>
+                          {alreadyGranted && (
+                            <span style={{ fontSize: 10, color: "var(--ok)", fontWeight: 600 }}>已分配</span>
+                          )}
+                          <span style={{ marginLeft: "auto", fontSize: 11, color: "var(--text-faint)" }}>
+                            {[it.stage, it.device.primaryNativeProfileId, it.exit.country].filter(Boolean).join(" · ")}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Grant parameters */}
+              <div
+                style={{
+                  display: "grid",
+                  gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))",
+                  gap: 10,
+                }}
+              >
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                  <span style={{ color: "var(--text-dim)" }}>单次会话时长上限（5-1440 分钟）</span>
+                  <input
+                    type="number"
+                    min={5}
+                    max={1440}
+                    value={grantMaxSessionMinutes}
+                    onChange={(e) => setGrantMaxSessionMinutes(e.target.value)}
+                    style={{
+                      padding: "6px 10px",
+                      borderRadius: "var(--r-sm)",
+                      border: "1px solid var(--line-strong)",
+                      background: "var(--surface)",
+                      fontSize: 12,
+                    }}
+                  />
+                </label>
+                <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                  <span style={{ color: "var(--text-dim)" }}>授权有效期</span>
+                  <select
+                    value={grantExpiresPreset}
+                    onChange={(e) =>
+                      setGrantExpiresPreset(e.target.value as "never" | "24h" | "7d" | "30d" | "custom")
+                    }
+                    style={{
+                      padding: "6px 10px",
+                      borderRadius: "var(--r-sm)",
+                      border: "1px solid var(--line-strong)",
+                      background: "var(--surface)",
+                      fontSize: 12,
+                    }}
+                  >
+                    <option value="never">永久有效</option>
+                    <option value="24h">24 小时后过期</option>
+                    <option value="7d">7 天后过期</option>
+                    <option value="30d">30 天后过期</option>
+                    <option value="custom">自定义过期时间</option>
+                  </select>
+                </label>
+                {grantExpiresPreset === "custom" && (
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                    <span style={{ color: "var(--text-dim)" }}>自定义到期时间</span>
+                    <input
+                      type="datetime-local"
+                      value={grantExpiresCustom}
+                      onChange={(e) => setGrantExpiresCustom(e.target.value)}
+                      style={{
+                        padding: "6px 10px",
+                        borderRadius: "var(--r-sm)",
+                        border: "1px solid var(--line-strong)",
+                        background: "var(--surface)",
+                        fontSize: 12,
+                      }}
+                    />
+                  </label>
+                )}
+              </div>
+
+              <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+                <span style={{ color: "var(--text-dim)" }}>分配备注（可选）</span>
+                <input
+                  type="text"
+                  placeholder="例如：项目测试、限制一周使用…"
+                  value={grantNote}
+                  onChange={(e) => setGrantNote(e.target.value)}
+                  maxLength={200}
+                  style={{
+                    padding: "6px 10px",
+                    borderRadius: "var(--r-sm)",
+                    border: "1px solid var(--line-strong)",
+                    background: "var(--surface)",
+                    fontSize: 12,
+                  }}
+                />
+              </label>
+
+              <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <button
+                  type="button"
+                  className="primary"
+                  disabled={grantSubmitting || !grantSelectedUserId || !grantSelectedAccountIds.length}
+                  onClick={() => void handleGrantSubmit()}
+                >
+                  {grantSubmitting ? "正在分配…" : `确认分配 (${grantSelectedAccountIds.length})`}
+                </button>
+              </div>
+
+              {/* Existing active grants for selected member */}
+              <div
+                style={{
+                  borderTop: "1px solid var(--line-strong)",
+                  paddingTop: 10,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                }}
+              >
+                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-dim)" }}>
+                  该成员当前已分配账号（{grantActiveGrants.length}）
+                </div>
+                {grantLoadingList ? (
+                  <div style={{ fontSize: 12, color: "var(--text-faint)" }}>正在加载已有分配记录…</div>
+                ) : grantActiveGrants.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-faint)" }}>该成员当前没有活跃的 Vault 账号分配。</div>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6, maxHeight: 200, overflowY: "auto" }}>
+                    {grantActiveGrants.map((g) => (
+                      <div
+                        key={g.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          padding: "7px 10px",
+                          borderRadius: "var(--r-sm)",
+                          border: "1px solid var(--line-strong)",
+                          background: "var(--bg)",
+                          fontSize: 12,
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ fontFamily: "var(--mono)", fontWeight: 600, wordBreak: "break-all" }}>
+                            {g.email || g.accountId}
+                          </div>
+                          <div style={{ fontSize: 11, color: "var(--text-faint)", marginTop: 2 }}>
+                            {[
+                              g.acctId ? `ACCT: ${g.acctId}` : "",
+                              g.primaryDeviceId ? `设备: ${g.primaryDeviceId}` : "",
+                              `单次上限 ${g.maxSessionMinutes} 分钟`,
+                              g.expiresAt ? `到期: ${formatTime(g.expiresAt)}` : "长期有效",
+                              g.note ? `备注: ${g.note}` : "",
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className="danger"
+                          style={{ padding: "3px 9px", fontSize: 11, flex: "0 0 auto" }}
+                          disabled={grantRevokingId === g.id}
+                          onClick={() => void handleGrantRevoke(g.id)}
+                        >
+                          {grantRevokingId === g.id ? "回收中…" : "回收"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+            <div className="modalFoot">
+              <button
+                type="button"
+                className="ghost"
+                disabled={grantSubmitting || Boolean(grantRevokingId)}
+                onClick={() => setShowGrantModal(false)}
+              >
+                关闭
+              </button>
             </div>
           </div>
         </div>

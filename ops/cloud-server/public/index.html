@@ -330,6 +330,70 @@
     }
     .modal h3 { margin-bottom: 14px; font-size: 16px; }
     .modal-foot { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+    .vault-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 10px;
+      margin-bottom: 12px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--border);
+    }
+    .vault-card-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .vault-grant-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 220px;
+      overflow-y: auto;
+      margin-bottom: 12px;
+    }
+    .vault-grant-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0d121b;
+    }
+    .vault-picker-list {
+      max-height: 240px;
+      overflow-y: auto;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: #0d121b;
+      margin-bottom: 12px;
+    }
+    .vault-picker-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      padding: 8px 10px;
+      border-bottom: 1px solid rgba(255,255,255,.05);
+      cursor: pointer;
+    }
+    .vault-picker-item:last-child { border-bottom: none; }
+    .vault-picker-item:hover { background: rgba(59,130,246,.08); }
+    .vault-picker-item input[type="checkbox"] {
+      width: 15px;
+      height: 15px;
+      margin: 2px 0 0;
+      flex: 0 0 auto;
+    }
+    .vault-form-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+      gap: 10px;
+    }
     .stat-grid {
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
@@ -472,7 +536,31 @@
             <button type="button" id="btnRetryAllPendingSync" class="primary sm hidden">⬆ 立即同步待上传</button>
           </div>
         </div>
-        <div class="card">
+        <div id="vaultWorkspacesCard" class="card hidden" style="margin-bottom:14px;">
+          <div class="vault-card-head">
+            <div class="vault-card-title">
+              <span>已分配的账号环境 (Account Vault)</span>
+              <span class="pill ok" id="vaultWorkspacesCount">0</span>
+            </div>
+            <span class="muted" style="font-size:12px;">通过云端浏览器安全隔离运行，不暴露账号凭据</span>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>账号邮箱 / ID</th>
+                  <th>状态与资格</th>
+                  <th>设备与出口</th>
+                  <th>授权期限</th>
+                  <th>运行状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="vaultWorkspacesBody"></tbody>
+            </table>
+          </div>
+        </div>
+        <div id="lineAProfilesCard" class="card">
           <table>
             <thead>
               <tr>
@@ -958,6 +1046,7 @@
         proxies: [],
         presets: [],
         profiles: [],
+        vaultWorkspaces: [],
         users: [],
         ipBlacklist: [],
         audit: [],
@@ -985,6 +1074,8 @@
       };
 
       const launchingIds = new Set();
+      const vaultLaunchingIds = new Set();
+      const vaultStoppingIds = new Set();
       const localBusyIds = new Set();
       const leaseReleaseInFlight = new Set();
       const proxyChecks = new Map();
@@ -1190,14 +1281,14 @@
           const isViewerLink = opts.link.href.includes('viewer.html');
           const resolvedHref = isViewerLink ? normalizeViewerUrl(opts.link.href) : opts.link.href;
           a.href = resolvedHref;
-          if (isViewerLink) {
+          if (isViewerLink && !opts.link.target) {
             a.addEventListener('click', (ev) => {
               ev.preventDefault();
               openViewerOverlay(resolvedHref, opts.link.label || '');
             });
           } else {
-            a.target = '_blank';
-            a.rel = 'noopener noreferrer';
+            a.target = opts.link.target || '_blank';
+            if (a.target === '_blank') a.rel = 'noopener noreferrer';
           }
           a.textContent = String(opts.link.label || '打开链接');
           body.appendChild(a);
@@ -1277,7 +1368,10 @@
           if (res.status === 401 && url !== '/api/auth/login') {
             showLogin();
           }
-          throw new Error(data.error || `请求失败 (${res.status})`);
+          const err = new Error(data.error || `请求失败 (${res.status})`);
+          err.status = res.status;
+          err.code = data?.code || null;
+          throw err;
         }
         return data;
       }
@@ -1331,6 +1425,7 @@
         state.isAdmin = false;
         state.projectGrants = [];
         state.profileGrants = [];
+        state.vaultWorkspaces = [];
         state.updateStatus = null;
         state.gitCheck = null;
         state.telemetryEvents = [];
@@ -1340,6 +1435,8 @@
         state.telemetryCompression = null;
         setTelemetrySubView('events', { load: false });
         launchingIds.clear();
+        vaultLaunchingIds.clear();
+        vaultStoppingIds.clear();
         localBusyIds.clear();
         leaseReleaseInFlight.clear();
         localSyncGen += 1;
@@ -1462,13 +1559,33 @@
         });
       }
 
+      async function fetchVaultWorkspacesSafe() {
+        try {
+          const res = await fetch('/api/workspaces/accounts', {
+            method: 'GET',
+            headers: { 'Content-Type': 'application/json' }
+          });
+          if (!res.ok) {
+            return [];
+          }
+          const data = await res.json().catch(() => ({}));
+          return Array.isArray(data?.items) ? data.items : [];
+        } catch {
+          return [];
+        }
+      }
+
       async function loadProfilesOnly() {
         if (!state.me || profilesRefreshInFlight) return;
         profilesRefreshInFlight = true;
         try {
           await ensureSharedQr().catch(() => {});
-          const profs = await api('/api/profiles');
+          const [profs, vaultItems] = await Promise.all([
+            api('/api/profiles'),
+            fetchVaultWorkspacesSafe()
+          ]);
           state.profiles = profs.profiles || [];
+          state.vaultWorkspaces = vaultItems;
           lastProfilesLoadedAt = Date.now();
           renderProfiles();
           scheduleAutoProxyChecks();
@@ -2481,15 +2598,17 @@
       }
 
       async function loadAll() {
-        const [projs, prox, profs, pres] = await Promise.all([
+        const [projs, prox, profs, pres, vaultItems] = await Promise.all([
           api('/api/projects'),
           canAccessProxies() ? api('/api/proxies').catch(() => ({ proxies: [] })) : Promise.resolve({ proxies: [] }),
           api('/api/profiles'),
-          api('/api/presets').catch(() => ({ presets: [] }))
+          api('/api/presets').catch(() => ({ presets: [] })),
+          fetchVaultWorkspacesSafe()
         ]);
         state.projects = projs.projects || [];
         state.proxies = prox.proxies || [];
         state.profiles = profs.profiles || [];
+        state.vaultWorkspaces = vaultItems;
         state.presets = Array.isArray(pres.presets) ? pres.presets : (pres.presets?.presets || []);
         lastProfilesLoadedAt = Date.now();
 
@@ -2555,8 +2674,169 @@
         sel.value = cur;
       }
 
+      function formatShortIsoTime(iso) {
+        if (!iso) return '';
+        const d = new Date(iso);
+        if (Number.isNaN(d.getTime())) return String(iso).replace('T', ' ').slice(0, 16);
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+      }
+
+      function renderVaultWorkspaces() {
+        const card = document.getElementById('vaultWorkspacesCard');
+        const tbody = document.getElementById('vaultWorkspacesBody');
+        const countEl = document.getElementById('vaultWorkspacesCount');
+        if (!card || !tbody) return;
+        const items = Array.isArray(state.vaultWorkspaces) ? state.vaultWorkspaces : [];
+        if (countEl) countEl.textContent = String(items.length);
+        if (items.length === 0) {
+          card.classList.add('hidden');
+          tbody.innerHTML = '';
+          return;
+        }
+        card.classList.remove('hidden');
+        tbody.innerHTML = items.map((w) => {
+          const accountId = String(w.accountId || '');
+          const email = String(w.email || accountId);
+          const isLaunching = vaultLaunchingIds.has(accountId);
+          const isStopping = vaultStoppingIds.has(accountId);
+          const isBusy = isLaunching || isStopping;
+          const perms = Array.isArray(w.perms) ? w.perms : ['view', 'launch_cloud'];
+          const canLaunch = perms.includes('launch_cloud');
+          const status = String(w.status || 'idle');
+
+          // Stage / Gmail / Eligibility / Models / Risk (non-credential only)
+          const stageBadges = [];
+          if (w.stage) {
+            const stageCls = w.stage === 'final' || w.stage === 'ready' ? 'ok' : (w.stage === 'failed' || w.stage === 'banned' ? 'danger' : '');
+            stageBadges.push(`<span class="pill ${stageCls}">${esc(w.stage)}</span>`);
+          }
+          if (w.gmailOk === true) {
+            stageBadges.push('<span class="pill ok">Gmail 正常</span>');
+          } else if (w.gmailOk === false) {
+            stageBadges.push('<span class="pill warn">Gmail 未就绪</span>');
+          }
+          if (w.eligibility) {
+            const eligStr = String(w.eligibility);
+            const eligCls = /eligible|pro|ultra|ok|active/i.test(eligStr) ? 'ok' : (/ineligible|blocked|denied/i.test(eligStr) ? 'danger' : '');
+            stageBadges.push(`<span class="pill ${eligCls}">${esc(eligStr)}</span>`);
+          }
+          if (w.validationRequired) {
+            stageBadges.push('<span class="pill warn">需验证</span>');
+          }
+          const subMeta = [];
+          if (w.modelsCount !== null && w.modelsCount !== undefined && Number(w.modelsCount) >= 0) {
+            subMeta.push(`模型: ${Number(w.modelsCount)}`);
+          }
+          if (w.projectId) {
+            subMeta.push(`Project: ${w.projectId}`);
+          }
+          if (w.risk && w.risk !== 'none' && w.risk !== 'low') {
+            subMeta.push(`风险: ${w.risk}`);
+          }
+          if (Array.isArray(w.riskFlags) && w.riskFlags.length > 0) {
+            subMeta.push(`标记: ${w.riskFlags.join(', ')}`);
+          }
+
+          // Device & Exit info
+          const deviceLine = [w.os, w.deviceModel].filter(Boolean).join(' · ') || '-';
+          const exitParts = [];
+          if (w.exitRegion) {
+            exitParts.push(w.exitRegion);
+          } else {
+            const geo = [w.exitCountry, w.exitCity].filter(Boolean).join(' / ');
+            if (geo) exitParts.push(geo);
+          }
+          if (w.exitOrg) exitParts.push(w.exitOrg);
+          const exitLine = exitParts.join(' · ') || (w.exitSn ? `出口 ${w.exitSn}` : '未绑定出口');
+          const localeTz = [w.resolvedLocale, w.resolvedTimezone].filter(Boolean).join(' / ');
+
+          // Grant expiry / session cap / note
+          const expiryText = w.grantExpiresAt ? `到期: ${formatShortIsoTime(w.grantExpiresAt)}` : '长期有效';
+          const maxMin = Number(w.maxSessionMinutes) > 0 ? Number(w.maxSessionMinutes) : 240;
+
+          // Status pill
+          let statusHtml = '<span class="pill">空闲</span>';
+          if (status === 'running_by_me') {
+            const startedText = w.activeSession?.startedAt ? formatShortIsoTime(w.activeSession.startedAt) : '';
+            const geomText = w.activeSession?.width && w.activeSession?.height
+              ? `${w.activeSession.width}×${w.activeSession.height}`
+              : '';
+            const sessionSub = [startedText ? `启动于 ${startedText}` : '', geomText].filter(Boolean).join(' · ');
+            statusHtml = `<span class="pill ok">运行中（我）</span>${sessionSub ? `<div class="muted" style="font-size:11px;margin-top:3px;">${esc(sessionSub)}</div>` : ''}`;
+          } else if (status === 'occupied_by_other') {
+            statusHtml = '<span class="pill warn">使用中（已被占用）</span>';
+          } else if (status === 'cooldown') {
+            statusHtml = `<span class="pill warn">冷却中</span>${w.cooldownUntil ? `<div class="muted" style="font-size:11px;margin-top:3px;">至 ${esc(formatShortIsoTime(w.cooldownUntil))}</div>` : ''}`;
+          } else if (status === 'device_missing') {
+            statusHtml = '<span class="pill danger">未绑定设备</span>';
+          }
+
+          // Actions
+          let actionsHtml = '';
+          if (status === 'running_by_me') {
+            actionsHtml = `
+              <button type="button" class="primary sm" data-action="open-vault-viewer" data-account-id="${esc(accountId)}" ${isBusy ? 'disabled' : ''}>打开画面</button>
+              <button type="button" class="danger sm" data-action="stop-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isStopping ? '关闭中...' : '关闭'}</button>
+            `;
+          } else if (status === 'occupied_by_other') {
+            actionsHtml = '<button type="button" class="sm" disabled>使用中（已被占用）</button>';
+          } else if (status === 'cooldown') {
+            actionsHtml = '<button type="button" class="sm" disabled>冷却中</button>';
+          } else if (status === 'device_missing') {
+            actionsHtml = '<button type="button" class="sm" disabled>未绑定设备</button>';
+          } else if (!canLaunch) {
+            actionsHtml = '<button type="button" class="sm" disabled>仅查看权限</button>';
+          } else {
+            actionsHtml = `<button type="button" class="primary sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '启动云端浏览器'}</button>`;
+          }
+
+          return `<tr>
+            <td>
+              <strong class="mono" style="word-break:break-all;">${esc(email)}</strong>
+              <div class="muted mono" style="font-size:11px;margin-top:2px;">
+                ${w.acctId ? `ACCT: ${esc(w.acctId)}` : ''}${w.acctId && w.deviceId ? ' · ' : ''}${w.deviceId ? `DEV: ${esc(w.deviceId)}` : ''}
+              </div>
+            </td>
+            <td>
+              <div style="display:flex;flex-wrap:wrap;gap:4px;">${stageBadges.join('') || '<span class="muted">-</span>'}</div>
+              ${subMeta.length ? `<div class="muted" style="font-size:11px;margin-top:3px;">${esc(subMeta.join(' · '))}</div>` : ''}
+            </td>
+            <td>
+              <div>${esc(deviceLine)}</div>
+              <div class="muted" style="font-size:11px;margin-top:2px;">${esc(exitLine)}</div>
+              ${localeTz ? `<div class="muted" style="font-size:11px;">${esc(localeTz)}</div>` : ''}
+            </td>
+            <td>
+              <div>${esc(expiryText)}</div>
+              <div class="muted" style="font-size:11px;margin-top:2px;">单次上限 ${esc(maxMin)} 分钟</div>
+              ${w.grantNote ? `<div class="muted" style="font-size:11px;margin-top:2px;">备注: ${esc(w.grantNote)}</div>` : ''}
+            </td>
+            <td>${statusHtml}</td>
+            <td class="actions">${actionsHtml}</td>
+          </tr>`;
+        }).join('');
+      }
+
       function renderProfiles() {
-        const filter = document.getElementById('filterProject').value;
+        renderVaultWorkspaces();
+        const hideEmptyLineA =
+          Array.isArray(state.vaultWorkspaces) &&
+          state.vaultWorkspaces.length > 0 &&
+          (!Array.isArray(state.profiles) || state.profiles.length === 0) &&
+          !state.isAdmin &&
+          !canCreateProfile();
+        const lineACard = document.getElementById('lineAProfilesCard');
+        const filterSel = document.getElementById('filterProject');
+        const localBar = document.getElementById('localSyncBar');
+        const subEl = document.getElementById('profilesSubtitle');
+        if (lineACard) lineACard.classList.toggle('hidden', hideEmptyLineA);
+        if (filterSel) filterSel.classList.toggle('hidden', hideEmptyLineA);
+        if (hideEmptyLineA) {
+          if (localBar) localBar.classList.add('hidden');
+          if (subEl) subEl.textContent = '已分配的 Account Vault 账号仅在云端隔离浏览器运行，不暴露账号凭据，支持同时打开多个已分配账号。';
+        }
+        const filter = filterSel ? filterSel.value : '';
         const rows = state.profiles.filter((p) => !filter || p.project_id === filter);
         const tbody = document.getElementById('profilesBody');
         if (!rows.length) {
@@ -2709,6 +2989,7 @@
             <td>${grantsHtml}</td>
             <td class="muted" style="font-size:12px;">${u.last_login_at ? esc(String(u.last_login_at).replace('T',' ').slice(0,19)) + '<br>' + esc(u.last_login_ip || '') : '从未登录'}</td>
             <td class="actions">
+              ${!isOwner ? `<button type="button" class="sm" data-action="open-vault-grants" data-user-id="${esc(u.id)}">分配账号</button>` : ''}
               ${!isOwner ? `<button type="button" class="sm" data-action="open-grants" data-user-id="${esc(u.id)}">配置权限</button>` : ''}
               ${!isOwner ? `<button type="button" class="sm" data-action="reset-user-pw" data-user-id="${esc(u.id)}" data-username="${esc(u.username)}">重置密码</button>` : ''}
               ${!isOwner ? `<button type="button" class="${u.banned ? 'sm' : 'danger sm'}" data-action="toggle-ban-user" data-user-id="${esc(u.id)}" data-username="${esc(u.username)}" data-display-name="${esc(u.display_name || '')}" data-banned="${u.banned ? 'false' : 'true'}">${u.banned ? '解除封禁' : '封禁账号'}</button>` : ''}
@@ -2804,6 +3085,19 @@
         if (!bar) return;
 
         const ls = state.localSync;
+        const isVaultOnlyMember =
+          Array.isArray(state.vaultWorkspaces) &&
+          state.vaultWorkspaces.length > 0 &&
+          (!Array.isArray(state.profiles) || state.profiles.length === 0) &&
+          !state.isAdmin &&
+          !canCreateProfile();
+        if (isVaultOnlyMember) {
+          bar.classList.add('hidden');
+          if (sub) {
+            sub.textContent = '已分配的 Account Vault 账号仅在云端隔离浏览器运行，不暴露账号凭据，支持同时打开多个已分配账号。';
+          }
+          return;
+        }
         if (!ls?.localRunnerReady) {
           bar.classList.add('hidden');
           if (sub) {
@@ -3107,6 +3401,118 @@
         }
       }
 
+      function makeVaultViewerWindowName(accountId) {
+        const clean = String(accountId || '').replace(/[^a-zA-Z0-9_-]/g, '_');
+        return clean ? `cfx_vault_${clean}` : '_blank';
+      }
+
+      function openCloudViewerUrl(rawUrl, title, opts = {}) {
+        const viewerUrl = normalizeViewerUrl(rawUrl || '');
+        if (!viewerUrl) {
+          showNotice('');
+          return;
+        }
+        const label = title || '云端浏览器';
+        const windowTarget = opts?.windowName
+          ? String(opts.windowName)
+          : (opts?.accountId ? makeVaultViewerWindowName(opts.accountId) : '_blank');
+        const isEmbedded = (window.self !== window.top) || Boolean(resolveCloudBasePath());
+        if (isEmbedded) {
+          if (!openViewerOverlay(viewerUrl, label)) {
+            showNotice(`环境「${label}」已启动：`, {
+              link: { href: viewerUrl, label: '点击打开云端画面' }
+            });
+          } else {
+            showNotice('');
+          }
+        } else {
+          // For same-origin per-account named windows, omit 'noopener' so multiple accounts
+          // open concurrently in independent named tabs without overwriting each other and
+          // without window.open() returning null per HTML spec.
+          const win = windowTarget === '_blank'
+            ? window.open(viewerUrl, '_blank', 'noopener')
+            : window.open(viewerUrl, windowTarget);
+          if (win) {
+            try { win.focus(); } catch {}
+            showNotice('');
+          } else if (windowTarget === '_blank') {
+            showNotice('');
+          } else {
+            if (!openViewerOverlay(viewerUrl, label)) {
+              showNotice(`环境「${label}」已启动，但浏览器拦截了弹窗：`, {
+                link: { href: viewerUrl, label: '点击打开云端画面', target: windowTarget }
+              });
+            } else {
+              showNotice('');
+            }
+          }
+        }
+      }
+
+      async function launchVaultWorkspace(accountId, email) {
+        if (!accountId || vaultLaunchingIds.has(accountId) || vaultStoppingIds.has(accountId)) return;
+        vaultLaunchingIds.add(accountId);
+        renderVaultWorkspaces();
+        const label = email || accountId;
+        try {
+          showNotice(`正在启动账号「${label}」的云端浏览器，请稍候...`);
+          const res = await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/launch`, {
+            method: 'POST',
+            body: {}
+          });
+          const resolvedAccountId = res?.stream?.accountId || accountId;
+          const sid = res?.stream?.sessionId || '';
+          const viewerUrl = res?.stream?.viewerUrl || (sid
+            ? `/viewer.html?vaultSession=${encodeURIComponent(sid)}&accountId=${encodeURIComponent(resolvedAccountId)}&name=${encodeURIComponent(res?.stream?.email || label)}`
+            : '');
+          openCloudViewerUrl(viewerUrl, label, { accountId: resolvedAccountId });
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(e.message || '启动账号云端浏览器失败');
+          await loadProfilesOnly().catch(() => {});
+        } finally {
+          vaultLaunchingIds.delete(accountId);
+          renderVaultWorkspaces();
+        }
+      }
+
+      function openVaultWorkspaceViewer(accountId) {
+        if (!accountId) return;
+        const item = (state.vaultWorkspaces || []).find((w) => String(w.accountId) === String(accountId));
+        if (!item) return;
+        const label = item.email || accountId;
+        const directUrl = item.activeSession?.viewerUrl || '';
+        if (directUrl) {
+          openCloudViewerUrl(directUrl, label, { accountId });
+          return;
+        }
+        const sid = item.activeSession?.sessionId || '';
+        if (sid) {
+          const fallbackUrl = `/viewer.html?vaultSession=${encodeURIComponent(sid)}&accountId=${encodeURIComponent(accountId)}&name=${encodeURIComponent(label)}`;
+          openCloudViewerUrl(fallbackUrl, label, { accountId });
+          return;
+        }
+        void launchVaultWorkspace(accountId, label);
+      }
+
+      async function stopVaultWorkspace(accountId, email) {
+        if (!accountId || vaultStoppingIds.has(accountId)) return;
+        vaultStoppingIds.add(accountId);
+        renderVaultWorkspaces();
+        const label = email || accountId;
+        try {
+          await api(`/api/workspaces/accounts/${encodeURIComponent(accountId)}/stop`, { method: 'POST' });
+          showNotice(`已关闭账号「${label}」的云端浏览器会话。`);
+          await loadProfilesOnly();
+        } catch (e) {
+          showAlert(e.message || '关闭云端浏览器失败');
+        } finally {
+          vaultStoppingIds.delete(accountId);
+          renderVaultWorkspaces();
+        }
+      }
+
       // Actions
       async function launchProfile(id, name) {
         if (!id || launchingIds.has(id) || localBusyIds.has(id)) return;
@@ -3118,34 +3524,7 @@
             method: 'POST',
             body: { width: 1440, height: 900 }
           });
-          const viewerUrl = normalizeViewerUrl(res?.stream?.viewerUrl || '');
-          const isEmbedded = (window.self !== window.top) || Boolean(resolveCloudBasePath());
-          if (viewerUrl) {
-            if (isEmbedded) {
-              if (!openViewerOverlay(viewerUrl, name || id)) {
-                showNotice(`环境「${name || id}」已启动：`, {
-                  link: { href: viewerUrl, label: '点击打开云端画面' }
-                });
-              } else {
-                showNotice('');
-              }
-            } else {
-              const win = window.open(viewerUrl, '_blank', 'noopener');
-              if (!win) {
-                if (!openViewerOverlay(viewerUrl, name || id)) {
-                  showNotice(`环境「${name || id}」已启动，但浏览器拦截了弹窗：`, {
-                    link: { href: viewerUrl, label: '点击打开云端画面' }
-                  });
-                } else {
-                  showNotice('');
-                }
-              } else {
-                showNotice('');
-              }
-            }
-          } else {
-            showNotice('');
-          }
+          openCloudViewerUrl(res?.stream?.viewerUrl || '', name || id);
           await loadProfilesOnly();
         } catch (e) {
           showNotice('');
@@ -4215,6 +4594,346 @@
         }
       }
 
+      function computeGrantExpiresIso(preset, customValue) {
+        if (!preset || preset === 'never') return null;
+        if (preset === '24h') return new Date(Date.now() + 24 * 3600 * 1000).toISOString();
+        if (preset === '7d') return new Date(Date.now() + 7 * 24 * 3600 * 1000).toISOString();
+        if (preset === '30d') return new Date(Date.now() + 30 * 24 * 3600 * 1000).toISOString();
+        if (preset === 'custom') {
+          if (!customValue || !String(customValue).trim()) {
+            throw new Error('请选择自定义过期时间');
+          }
+          const d = new Date(customValue);
+          if (Number.isNaN(d.getTime())) throw new Error('自定义过期时间格式无效');
+          if (d.getTime() <= Date.now()) throw new Error('自定义过期时间必须晚于当前时间');
+          return d.toISOString();
+        }
+        return null;
+      }
+
+      function formatVaultGrantError(err, fallback) {
+        const status = Number(err?.status || 0);
+        const rawMsg = String(err?.message || '').trim();
+        if (status === 401) return rawMsg || '登录会话已失效，请重新登录管理员账号';
+        if (status === 403) return rawMsg || '权限不足，仅管理员可执行此操作';
+        if (status === 404) return rawMsg || '目标用户、账号或授权记录不存在';
+        if (status === 409) return rawMsg || '操作发生状态冲突，请刷新后重试';
+        return rawMsg || fallback || '操作失败';
+      }
+
+      let activeVaultGrantModalUserId = '';
+
+      async function openVaultGrantsModal(userId) {
+        const u = state.users.find((x) => x.id === userId);
+        if (!u) return;
+        activeVaultGrantModalUserId = u.id;
+        openModal(`
+          <h3>分配 Vault 账号：${esc(u.username)} ${u.display_name ? `<span class="muted" style="font-size:13px;font-weight:400;">(${esc(u.display_name)})</span>` : ''}</h3>
+          <div class="muted" style="padding:18px 0;">正在加载已分配记录与 Account Vault 账号列表...</div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">关闭</button>
+          </div>
+        `, {
+          wide: true,
+          onClose: () => {
+            if (activeVaultGrantModalUserId === u.id) activeVaultGrantModalUserId = '';
+          }
+        });
+
+        let grants = [];
+        let accounts = [];
+        let loadError = '';
+        try {
+          const [gRes, aRes] = await Promise.all([
+            api(`/api/admin/account-grants?userId=${encodeURIComponent(u.id)}`),
+            api('/api/v1/accounts?limit=500')
+          ]);
+          grants = Array.isArray(gRes?.grants) ? gRes.grants : [];
+          accounts = Array.isArray(aRes?.items)
+            ? aRes.items
+            : (Array.isArray(aRes?.accounts) ? aRes.accounts : []);
+        } catch (e) {
+          loadError = formatVaultGrantError(e, '加载 Vault 账号数据失败');
+        }
+        if (activeVaultGrantModalUserId !== u.id) return;
+
+        const selectedAccountIds = new Set();
+        const activeGrantedAccountIds = new Set(grants.map((g) => String(g.accountId || '')));
+
+        const renderGrantRowsHtml = () => {
+          if (!grants.length) {
+            return '<div class="muted" style="padding:8px 2px 12px;font-size:12px;">当前暂未分配任何 Account Vault 账号。</div>';
+          }
+          return `<div class="vault-grant-list">${grants.map((g) => {
+            const expiryStr = g.expiresAt ? `到期: ${formatShortIsoTime(g.expiresAt)}` : '长期有效';
+            const maxMin = Number(g.maxSessionMinutes) > 0 ? Number(g.maxSessionMinutes) : 240;
+            return `<div class="vault-grant-row">
+              <div style="min-width:0;">
+                <div>
+                  <strong class="mono" style="word-break:break-all;">${esc(g.email || g.accountId)}</strong>
+                  ${g.acctId ? `<span class="pill" style="margin-left:6px;">${esc(g.acctId)}</span>` : ''}
+                </div>
+                <div class="muted" style="font-size:11px;margin-top:3px;">
+                  ${g.primaryDeviceId ? `设备: ${esc(g.primaryDeviceId)} · ` : ''}单次上限 ${esc(maxMin)} 分钟 · ${esc(expiryStr)}${g.note ? ` · 备注: ${esc(g.note)}` : ''}
+                </div>
+              </div>
+              <button type="button" class="danger sm" data-action="revoke-vault-grant" data-grant-id="${esc(g.id)}" data-user-id="${esc(u.id)}" style="flex:0 0 auto;">回收</button>
+            </div>`;
+          }).join('')}</div>`;
+        };
+
+        openModal(`
+          <h3>分配 Vault 账号：${esc(u.username)} ${u.display_name ? `<span class="muted" style="font-size:13px;font-weight:400;">(${esc(u.display_name)})</span>` : ''}</h3>
+          ${loadError ? `<div class="err-box" style="margin-bottom:12px;">${esc(loadError)}</div>` : ''}
+          <div id="vgErrBox" class="err-box hidden" style="margin-bottom:10px;"></div>
+          <div class="tel-section-label" style="margin-top:0;">当前已分配账号（${grants.length}）</div>
+          <div id="vgExistingWrap">${renderGrantRowsHtml()}</div>
+          <hr style="border:none;border-top:1px solid var(--border);margin:12px 0;" />
+          <div class="tel-section-label" style="margin-top:0;">选择要分配 / 更新的 Vault 账号（显示完整邮箱）</div>
+          <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;flex-wrap:wrap;">
+            <input id="vgSearchInput" type="search" placeholder="搜索完整邮箱、acctId、设备 ID、阶段或出口..." style="flex:1;min-width:220px;" />
+            <button type="button" id="vgSelectVisibleBtn" class="sm">全选当前</button>
+            <button type="button" id="vgClearSelectionBtn" class="sm">清空勾选</button>
+            <span class="pill" id="vgSelectedCount">已选 0 个</span>
+          </div>
+          <div id="vgAccountPicker" class="vault-picker-list"></div>
+          <div class="vault-form-grid">
+            <div class="field" style="margin-bottom:0;">
+              <label for="vgMaxMinutes">单次会话上限（分钟，5-1440）</label>
+              <input id="vgMaxMinutes" type="number" min="5" max="1440" value="240" />
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label for="vgExpiresPreset">授权过期时间</label>
+              <select id="vgExpiresPreset">
+                <option value="never" selected>永久有效</option>
+                <option value="24h">24 小时后</option>
+                <option value="7d">7 天后</option>
+                <option value="30d">30 天后</option>
+                <option value="custom">自定义时间</option>
+              </select>
+            </div>
+            <div class="field hidden" id="vgExpiresCustomWrap" style="margin-bottom:0;">
+              <label for="vgExpiresCustom">自定义到期时间</label>
+              <input id="vgExpiresCustom" type="datetime-local" />
+            </div>
+          </div>
+          <div class="field" style="margin-top:10px;margin-bottom:0;">
+            <label for="vgNote">分配备注（可选）</label>
+            <input id="vgNote" type="text" placeholder="例如：运营测试组、限定 7 天使用..." maxlength="200" />
+          </div>
+          <div class="modal-foot">
+            <button type="button" data-action="close-modal">关闭</button>
+            <button type="button" class="primary" id="vgSubmitBtn" ${loadError ? 'disabled' : ''}>确认分配所选账号</button>
+          </div>
+        `, {
+          wide: true,
+          onClose: () => {
+            if (activeVaultGrantModalUserId === u.id) activeVaultGrantModalUserId = '';
+          }
+        });
+
+        const pickerEl = document.getElementById('vgAccountPicker');
+        const searchEl = document.getElementById('vgSearchInput');
+        const countEl = document.getElementById('vgSelectedCount');
+        const errBox = document.getElementById('vgErrBox');
+        const presetEl = document.getElementById('vgExpiresPreset');
+        const customWrap = document.getElementById('vgExpiresCustomWrap');
+        const customEl = document.getElementById('vgExpiresCustom');
+        const submitBtn = document.getElementById('vgSubmitBtn');
+
+        const setErr = (msg) => {
+          if (!errBox) return;
+          if (!msg) {
+            errBox.textContent = '';
+            errBox.classList.add('hidden');
+          } else {
+            errBox.textContent = String(msg);
+            errBox.classList.remove('hidden');
+          }
+        };
+
+        const updateSelectedCount = () => {
+          if (countEl) countEl.textContent = `已选 ${selectedAccountIds.size} 个`;
+        };
+
+        const getFilteredAccounts = () => {
+          const q = (searchEl?.value || '').trim().toLowerCase();
+          if (!q) return accounts;
+          return accounts.filter((a) => {
+            const devId = a.device?.primaryNativeProfileId || a.primaryDeviceId || a.deviceId || '';
+            const exitObj = a.exit && typeof a.exit === 'object' ? a.exit : {};
+            const hay = [
+              a.email,
+              a.acctId,
+              a.id,
+              devId,
+              a.stage,
+              a.exitRegion,
+              exitObj.country || a.exitCountry,
+              exitObj.city || a.exitCity,
+              exitObj.sn || a.exitSn,
+              exitObj.org || a.exitOrg,
+              exitObj.ip || a.exitIp
+            ].filter(Boolean).join(' ').toLowerCase();
+            return hay.includes(q);
+          });
+        };
+
+        const renderPicker = () => {
+          if (!pickerEl) return;
+          const visible = getFilteredAccounts();
+          if (!visible.length) {
+            pickerEl.innerHTML = `<div class="muted" style="padding:14px;text-align:center;font-size:12px;">${accounts.length ? '没有匹配的 Vault 账号' : '暂无可分配的 Account Vault 账号'}</div>`;
+            return;
+          }
+          pickerEl.innerHTML = visible.map((a) => {
+            const aid = String(a.id || a.email || '');
+            const checked = selectedAccountIds.has(aid);
+            const already = activeGrantedAccountIds.has(aid);
+            const devId = a.device?.primaryNativeProfileId || a.primaryDeviceId || a.deviceId || '';
+            const exitObj = a.exit && typeof a.exit === 'object' ? a.exit : {};
+            const exitCountry = exitObj.country || a.exitCountry || '';
+            const exitCity = exitObj.city || a.exitCity || '';
+            const exitSn = exitObj.sn || a.exitSn || '';
+            const exitOrg = exitObj.org || a.exitOrg || '';
+            const exitGeo = a.exitRegion || [exitCountry, exitCity].filter(Boolean).join('/');
+            const exitStr = [exitGeo, exitOrg, !exitGeo && !exitOrg ? exitSn : ''].filter(Boolean).join(' · ');
+            const metaParts = [
+              a.stage ? `阶段: ${a.stage}` : '',
+              a.acctId ? `ACCT: ${a.acctId}` : '',
+              devId ? `设备: ${devId}` : '未绑定设备',
+              exitStr ? `出口: ${exitStr}` : ''
+            ].filter(Boolean);
+            return `<label class="vault-picker-item">
+              <input type="checkbox" class="vg-account-cb" value="${esc(aid)}" ${checked ? 'checked' : ''} />
+              <div style="min-width:0;flex:1;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <strong class="mono" style="word-break:break-all;">${esc(a.email || aid)}</strong>
+                  ${already ? '<span class="pill ok">已分配</span>' : ''}
+                  ${a.gmailOk === true ? '<span class="pill">Gmail✓</span>' : ''}
+                </div>
+                <div class="muted" style="font-size:11px;margin-top:2px;">${esc(metaParts.join(' · '))}</div>
+              </div>
+            </label>`;
+          }).join('');
+        };
+
+        renderPicker();
+        updateSelectedCount();
+
+        if (pickerEl) {
+          pickerEl.onchange = (ev) => {
+            const target = ev.target;
+            if (target instanceof HTMLInputElement && target.classList.contains('vg-account-cb')) {
+              if (target.checked) selectedAccountIds.add(target.value);
+              else selectedAccountIds.delete(target.value);
+              updateSelectedCount();
+            }
+          };
+        }
+        if (searchEl) searchEl.oninput = () => renderPicker();
+        const selectVisibleBtn = document.getElementById('vgSelectVisibleBtn');
+        if (selectVisibleBtn) {
+          selectVisibleBtn.onclick = () => {
+            getFilteredAccounts().forEach((a) => {
+              const aid = String(a.id || a.email || '');
+              if (aid) selectedAccountIds.add(aid);
+            });
+            renderPicker();
+            updateSelectedCount();
+          };
+        }
+        const clearBtn = document.getElementById('vgClearSelectionBtn');
+        if (clearBtn) {
+          clearBtn.onclick = () => {
+            selectedAccountIds.clear();
+            renderPicker();
+            updateSelectedCount();
+          };
+        }
+        if (presetEl) {
+          presetEl.onchange = () => {
+            const isCustom = presetEl.value === 'custom';
+            if (customWrap) customWrap.classList.toggle('hidden', !isCustom);
+          };
+        }
+        if (submitBtn) {
+          submitBtn.onclick = async () => {
+            setErr('');
+            const accountIds = Array.from(selectedAccountIds);
+            if (!accountIds.length) {
+              setErr('请至少勾选 1 个要分配的 Vault 账号');
+              return;
+            }
+            const maxMinRaw = Number(document.getElementById('vgMaxMinutes')?.value);
+            if (!Number.isFinite(maxMinRaw) || maxMinRaw < 5 || maxMinRaw > 1440) {
+              setErr('单次会话上限必须在 5 到 1440 分钟之间');
+              return;
+            }
+            let expiresAt = null;
+            try {
+              expiresAt = computeGrantExpiresIso(presetEl?.value || 'never', customEl?.value || '');
+            } catch (e) {
+              setErr(e.message || '过期时间无效');
+              return;
+            }
+            const note = String(document.getElementById('vgNote')?.value || '').trim();
+            submitBtn.disabled = true;
+            submitBtn.textContent = '分配中...';
+            try {
+              await api('/api/admin/account-grants', {
+                method: 'POST',
+                body: {
+                  userId: u.id,
+                  accountIds,
+                  perms: ['view', 'launch_cloud'],
+                  maxSessionMinutes: Math.round(maxMinRaw),
+                  expiresAt,
+                  note
+                }
+              });
+              showNotice(`已为 ${u.username} 分配 ${accountIds.length} 个 Vault 账号。`);
+              await openVaultGrantsModal(u.id);
+            } catch (e) {
+              setErr(formatVaultGrantError(e, '分配账号失败'));
+              submitBtn.disabled = false;
+              submitBtn.textContent = '确认分配所选账号';
+            }
+          };
+        }
+      }
+
+      async function revokeVaultGrant(grantId, userId, triggerBtn = null) {
+        if (!grantId) return;
+        if (triggerBtn) {
+          triggerBtn.disabled = true;
+          triggerBtn.textContent = '回收中...';
+        }
+        try {
+          const r = await api(`/api/admin/account-grants/${encodeURIComponent(grantId)}`, { method: 'DELETE' });
+          const stoppedCount = Array.isArray(r?.terminatedSessions) ? r.terminatedSessions.length : 0;
+          showNotice(stoppedCount > 0 ? `已回收该账号分配权限，并安全停止 ${stoppedCount} 个运行中会话。` : '已回收该账号分配权限。');
+          if (userId) {
+            await openVaultGrantsModal(userId);
+          }
+        } catch (e) {
+          const msg = formatVaultGrantError(e, '回收账号权限失败');
+          const errBox = document.getElementById('vgErrBox');
+          if (errBox) {
+            errBox.textContent = msg;
+            errBox.classList.remove('hidden');
+          } else {
+            showAlert(msg);
+          }
+          if (e?.status === 404 && userId) {
+            await openVaultGrantsModal(userId);
+          } else if (triggerBtn) {
+            triggerBtn.disabled = false;
+            triggerBtn.textContent = '回收';
+          }
+        }
+      }
+
       async function openResetPasswordModal(id, username) {
         if (!id) return;
         const displayUser = username || id;
@@ -4518,6 +5237,21 @@
             break;
           case 'delete-proxy':
             deleteProxy(btn.dataset.id);
+            break;
+          case 'launch-vault-workspace':
+            launchVaultWorkspace(btn.dataset.accountId, btn.dataset.email);
+            break;
+          case 'open-vault-viewer':
+            openVaultWorkspaceViewer(btn.dataset.accountId);
+            break;
+          case 'stop-vault-workspace':
+            stopVaultWorkspace(btn.dataset.accountId, btn.dataset.email);
+            break;
+          case 'open-vault-grants':
+            openVaultGrantsModal(btn.dataset.userId);
+            break;
+          case 'revoke-vault-grant':
+            revokeVaultGrant(btn.dataset.grantId, btn.dataset.userId, btn);
             break;
           case 'open-grants':
             openGrantsModal(btn.dataset.userId);

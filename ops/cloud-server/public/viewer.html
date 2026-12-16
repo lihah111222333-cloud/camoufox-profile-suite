@@ -214,7 +214,10 @@
 
     const params = new URLSearchParams(location.search);
     const profileId = params.get('profile') || '';
-    const profileName = params.get('name') || profileId;
+    const vaultSession = params.get('vaultSession') || '';
+    const accountId = params.get('accountId') || '';
+    const isVaultSession = Boolean(vaultSession);
+    const profileName = params.get('name') || (isVaultSession ? (accountId || vaultSession) : profileId);
     const basePrefix = location.pathname.replace(/\/viewer\.html(?:\/.*)?$/i, '').replace(/\/+$/, '');
     const isFramed = window.self !== window.top;
 
@@ -245,7 +248,7 @@
       btnBackToConsole.classList.remove('hidden');
     }
 
-    titleEl.textContent = `环境：${profileName}`;
+    titleEl.textContent = isVaultSession ? `账号：${profileName}` : `环境：${profileName}`;
     document.title = `${profileName} — Camoufox 云端浏览器`;
 
     let rfb = null;
@@ -253,6 +256,42 @@
     let resizeSessionOn = false;
     let stopping = false;
     let toastTimer = null;
+    let lastWsClose = null;
+
+    // Capture exact WebSocket close code & reason (e.g. 4003 grant revoked / session stopped,
+    // 4001 auth expired) before noVNC's onclose handler dispatches its generic disconnect event.
+    const OriginalWebSocket = window.WebSocket;
+    if (typeof OriginalWebSocket === 'function') {
+      class TrackedWebSocket extends OriginalWebSocket {
+        constructor(wsUrl, protocols) {
+          if (protocols !== undefined) super(wsUrl, protocols);
+          else super(wsUrl);
+          this.addEventListener('close', (ev) => {
+            lastWsClose = {
+              code: Number(ev?.code || 0),
+              reason: String(ev?.reason || ''),
+              wasClean: Boolean(ev?.wasClean)
+            };
+          });
+        }
+      }
+      window.WebSocket = TrackedWebSocket;
+    }
+
+    if (isVaultSession) {
+      scaleOn = true;
+      resizeSessionOn = false;
+      if (btnScale) {
+        btnScale.disabled = true;
+        btnScale.textContent = '自适应缩放: 已锁定';
+        btnScale.title = 'Account Vault 环境已锁定等比自适应缩放（不改远程窗口尺寸）';
+      }
+      if (btnResize) {
+        btnResize.disabled = true;
+        btnResize.textContent = '分辨率: 已锁定';
+        btnResize.title = 'Account Vault 环境已锁定固定分辨率（仅缩放，不改指纹）';
+      }
+    }
 
     function showToast(message, kind = 'info', durationMs = 4500) {
       if (toastTimer) {
@@ -330,7 +369,8 @@
 
     function connect() {
       teardownRfb();
-      if (!profileId) {
+      lastWsClose = null;
+      if (!isVaultSession && !profileId) {
         showOverlay('参数缺失', '未指定浏览器环境 ID');
         return;
       }
@@ -339,7 +379,10 @@
       statusEl.textContent = '正在建立加密画面通道...';
 
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const wsPath = `${basePrefix}/ws/vnc/${encodeURIComponent(profileId)}`.replace(/^(\/cloud-proxy)\1\//, '$1/');
+      const rawWsPath = isVaultSession
+        ? `${basePrefix}/ws/vault-vnc/${encodeURIComponent(vaultSession)}`
+        : `${basePrefix}/ws/vnc/${encodeURIComponent(profileId)}`;
+      const wsPath = rawWsPath.replace(/^(\/cloud-proxy)\1\//, '$1/');
       const url = `${proto}//${location.host}${wsPath}`;
       let nextRfb;
       try {
@@ -351,9 +394,10 @@
       }
       rfb = nextRfb;
 
-      // Only use properties verified supported on noVNC 1.0.0
-      nextRfb.scaleViewport = scaleOn;
-      nextRfb.resizeSession = resizeSessionOn;
+      // Only use properties verified supported on noVNC 1.0.0.
+      // Vault sessions strictly lock scaleViewport = true and resizeSession = false so remote Xvnc geometry never drifts.
+      nextRfb.scaleViewport = isVaultSession ? true : scaleOn;
+      nextRfb.resizeSession = isVaultSession ? false : resizeSessionOn;
       nextRfb.clipViewport = false;
       nextRfb.background = '#0b0e14';
 
@@ -366,13 +410,33 @@
       nextRfb.addEventListener('disconnect', (ev) => {
         if (rfb !== nextRfb) return;
         dot.className = 'dot err';
+        const closeCode = Number(lastWsClose?.code || 0);
+        const closeReason = String(lastWsClose?.reason || '').trim();
+        if (closeCode === 4003) {
+          statusEl.textContent = '访问权限已收回或会话已停止 (4003)';
+          showOverlay(
+            '访问权限已收回或会话已停止 (4003)',
+            closeReason || '管理员已收回此账号的访问权限、授权已过期，或云端会话已被停止。'
+          );
+          return;
+        }
+        if (closeCode === 4001) {
+          statusEl.textContent = '登录会话已失效 (4001)';
+          showOverlay(
+            '登录会话已失效 (4001)',
+            closeReason || '您的登录会话已过期或被踢下线，请返回控制台重新登录。'
+          );
+          return;
+        }
         statusEl.textContent = '连接已断开';
         const clean = ev?.detail?.clean;
         showOverlay(
           clean ? '会话已结束' : '连接已中断',
-          clean
-            ? '云端浏览器已关闭，或管理员已回收访问权限。'
-            : '画面连接中断（可能是权限被管理员收回、会话被停止或网络波动）。'
+          closeReason || (
+            clean
+              ? '云端浏览器已关闭，或管理员已回收访问权限。'
+              : '画面连接中断（可能是权限被管理员收回、会话被停止或网络波动）。'
+          )
         );
       });
 
@@ -386,12 +450,16 @@
     }
 
     async function performStopProfile() {
-      if (!profileId || stopping) return;
+      const stopTargetId = isVaultSession ? (accountId || vaultSession) : profileId;
+      if (!stopTargetId || stopping) return;
       closeStopModal();
       stopping = true;
       btnStop.disabled = true;
       statusEl.textContent = '正在关闭云端浏览器...';
-      const apiStopUrl = `${basePrefix}/api/profiles/${encodeURIComponent(profileId)}/stop`.replace(/^(\/cloud-proxy)\1\//, '$1/');
+      const rawStopUrl = isVaultSession
+        ? `${basePrefix}/api/workspaces/accounts/${encodeURIComponent(stopTargetId)}/stop`
+        : `${basePrefix}/api/profiles/${encodeURIComponent(profileId)}/stop`;
+      const apiStopUrl = rawStopUrl.replace(/^(\/cloud-proxy)\1\//, '$1/');
       try {
         const res = await fetch(apiStopUrl, {
           method: 'POST',
@@ -422,12 +490,22 @@
     btnBackToConsole.addEventListener('click', () => requestCloseViewer());
 
     btnScale.addEventListener('click', () => {
+      if (isVaultSession) {
+        scaleOn = true;
+        if (rfb) rfb.scaleViewport = true;
+        return;
+      }
       scaleOn = !scaleOn;
       if (rfb) rfb.scaleViewport = scaleOn;
       btnScale.textContent = `自适应缩放: ${scaleOn ? '开' : '关'}`;
     });
 
     btnResize.addEventListener('click', () => {
+      if (isVaultSession) {
+        resizeSessionOn = false;
+        if (rfb) rfb.resizeSession = false;
+        return;
+      }
       resizeSessionOn = !resizeSessionOn;
       if (rfb) rfb.resizeSession = resizeSessionOn;
       btnResize.textContent = `同步分辨率: ${resizeSessionOn ? '开' : '关'}`;
@@ -473,7 +551,8 @@
     });
 
     btnStop.addEventListener('click', () => {
-      if (!profileId || stopping) return;
+      const stopTargetId = isVaultSession ? (accountId || vaultSession) : profileId;
+      if (!stopTargetId || stopping) return;
       openStopModal();
     });
     btnStopCancel.addEventListener('click', () => closeStopModal());

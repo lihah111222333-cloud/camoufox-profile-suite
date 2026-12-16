@@ -1035,15 +1035,26 @@ export function createAccountVaultClient({
         return true;
     }
 
-    async function doRawRequest(routePath, { method = 'GET', body = null, headers = {}, allowNotModified = false } = {}) {
+    async function doGatewayRequest(fullPath, { method = 'GET', body = null, headers = {}, allowNotModified = false, authMode = 'vault' } = {}) {
         assertConfigured();
-        const url = `${effectiveServerUrl}${VAULT_API_PREFIX}${routePath}`;
+        const url = `${effectiveServerUrl}${fullPath}`;
         const reqHeaders = {
             Accept: 'application/json',
             'X-Camoufox-Machine-Id': effectiveMachineId,
             ...headers
         };
-        if (effectiveMachineToken) {
+        if (authMode === 'admin_cookie') {
+            if (!effectiveSessionCookie) {
+                const msg = effectiveMachineToken
+                    ? '当前仅配置了机器令牌，缺少云端管理员登录会话。请先在管理端登录云端管理员账号后再管理成员授权。'
+                    : '尚未登录云端管理员会话，请先登录管理员账号后再管理成员授权。';
+                throw Object.assign(new Error(msg), {
+                    status: 401,
+                    code: 'admin_session_required'
+                });
+            }
+            reqHeaders.Cookie = effectiveSessionCookie;
+        } else if (effectiveMachineToken) {
             reqHeaders.Authorization = `Bearer ${effectiveMachineToken}`;
         } else if (effectiveSessionCookie) {
             reqHeaders.Cookie = effectiveSessionCookie;
@@ -1156,10 +1167,19 @@ export function createAccountVaultClient({
         }
 
         if (resp.status >= 400) {
-            const errMsg = parsed?.error || parsed?.message || `Vault 请求失败 (${resp.status})`;
+            const defaultErrMsg = authMode === 'admin_cookie' && resp.status === 401
+                ? '云端管理员登录会话已过期或未登录，请重新登录云端管理员账号后再操作'
+                : (authMode === 'admin_cookie' && resp.status === 403
+                    ? '当前云端会话无管理员权限，无法管理成员授权'
+                    : `Vault 请求失败 (${resp.status})`);
+            const errMsg = parsed?.error || parsed?.message || defaultErrMsg;
             const err = new Error(errMsg);
             err.status = resp.status;
-            err.code = parsed?.code || (resp.status === 401 ? VAULT_ERROR_CODES.UNAUTHORIZED : 'vault_request_failed');
+            err.code = parsed?.code || (
+                resp.status === 401
+                    ? (authMode === 'admin_cookie' ? 'admin_session_required' : VAULT_ERROR_CODES.UNAUTHORIZED)
+                    : 'vault_request_failed'
+            );
             if (parsed?.holder !== undefined) err.holder = parsed.holder;
             if (parsed?.conflictKey !== undefined) err.conflictKey = parsed.conflictKey;
             if (parsed?.warning !== undefined) err.warning = parsed.warning;
@@ -1182,6 +1202,97 @@ export function createAccountVaultClient({
         return {
             ...(parsed && typeof parsed === 'object' ? parsed : {}),
             _etag: resp.headers?.etag || parsed?.etag || null
+        };
+    }
+
+    async function doRawRequest(routePath, opts = {}) {
+        return doGatewayRequest(`${VAULT_API_PREFIX}${routePath}`, { ...opts, authMode: 'vault' });
+    }
+
+    async function doAdminRequest(adminPath, opts = {}) {
+        return doGatewayRequest(adminPath, { ...opts, authMode: 'admin_cookie' });
+    }
+
+    async function listCloudMembers() {
+        const res = await doAdminRequest('/api/admin/users', { method: 'GET' });
+        return {
+            ...res,
+            ok: res?.ok !== false,
+            users: Array.isArray(res?.users) ? res.users : []
+        };
+    }
+
+    async function listAccountGrants({ userId = '', accountId = '', includeRevoked = false } = {}) {
+        const qs = new URLSearchParams();
+        if (userId) qs.set('userId', String(userId).trim());
+        if (accountId) qs.set('accountId', String(accountId).trim());
+        if (includeRevoked) qs.set('includeRevoked', '1');
+        const suffix = qs.toString() ? `?${qs.toString()}` : '';
+        const res = await doAdminRequest(`/api/admin/account-grants${suffix}`, { method: 'GET' });
+        return {
+            ...res,
+            ok: res?.ok !== false,
+            grants: Array.isArray(res?.grants) ? res.grants : []
+        };
+    }
+
+    async function grantAccounts({
+        userId,
+        accountIds = [],
+        perms = ['view', 'launch_cloud'],
+        maxSessionMinutes = 240,
+        expiresAt = null,
+        note = null
+    } = {}) {
+        const cleanUserId = String(userId || '').trim();
+        const cleanIds = Array.isArray(accountIds)
+            ? accountIds.map((x) => String(x || '').trim()).filter(Boolean)
+            : [];
+        if (!cleanUserId) {
+            throw Object.assign(new Error('缺少目标成员 userId'), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+        if (cleanIds.length === 0) {
+            throw Object.assign(new Error('请至少选择一个要分配的账号'), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+        const res = await doAdminRequest('/api/admin/account-grants', {
+            method: 'POST',
+            body: {
+                userId: cleanUserId,
+                accountIds: cleanIds,
+                perms: Array.isArray(perms) && perms.length > 0 ? perms : ['view', 'launch_cloud'],
+                maxSessionMinutes: Number.isFinite(Number(maxSessionMinutes)) ? Number(maxSessionMinutes) : 240,
+                expiresAt: expiresAt || null,
+                note: note !== undefined && note !== null && String(note).trim() !== '' ? String(note).trim() : null
+            }
+        });
+        return {
+            ...res,
+            ok: res?.ok !== false,
+            grants: Array.isArray(res?.grants) ? res.grants : []
+        };
+    }
+
+    async function revokeAccountGrant(grantId) {
+        const cleanId = String(grantId || '').trim();
+        if (!cleanId) {
+            throw Object.assign(new Error('缺少授权记录 ID (grantId)'), {
+                status: 400,
+                code: VAULT_ERROR_CODES.INVALID_INPUT
+            });
+        }
+        const res = await doAdminRequest(`/api/admin/account-grants/${encodeURIComponent(cleanId)}`, {
+            method: 'DELETE'
+        });
+        return {
+            ...res,
+            ok: res?.ok !== false,
+            revoked: res?.revoked ?? []
         };
     }
 
@@ -1700,9 +1811,14 @@ export function createAccountVaultClient({
         machineId: effectiveMachineId,
         serverUrl: effectiveServerUrl,
         isConfigured: () => Boolean(effectiveServerUrl),
+        hasAdminSession: () => Boolean(effectiveSessionCookie),
         whoami,
         getAccount,
         listAccounts,
+        listCloudMembers,
+        listAccountGrants,
+        grantAccounts,
+        revokeAccountGrant,
         getOfflineCachedAccounts,
         ingestAccount,
         reconcileDigest,
