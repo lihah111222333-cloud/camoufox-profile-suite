@@ -10444,13 +10444,26 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
         try {
             assertProfileLeaseIdle(locateProfile(rawProfileId, profilesDir, true));
         } catch (leaseErr) {
+            let unrecoveredErr = leaseErr;
             if (
-                leaseErr?.code === 'ERR_CAMOUFOX_PROFILE_BUSY'
-                || leaseErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+                !activeLocalProcesses.has(rawProfileId)
+                && isRecoverableVaultLeaseLaunchError(leaseErr)
+                && recoverDeadVaultProfileLease(rawProfileId, profilesDir).recovered
+            ) {
+                try {
+                    assertProfileLeaseIdle(locateProfile(rawProfileId, profilesDir, true));
+                    unrecoveredErr = null;
+                } catch (retryLeaseErr) {
+                    unrecoveredErr = retryLeaseErr;
+                }
+            }
+            if (
+                unrecoveredErr?.code === 'ERR_CAMOUFOX_PROFILE_BUSY'
+                || unrecoveredErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
             ) {
                 throw new RpcError(
                     409,
-                    `环境 #${profile?.serial_number || profile?.name || rawProfileId} 正在被其他会话占用（${leaseErr.message}），已阻止双开。`,
+                    `环境 #${profile?.serial_number || profile?.name || rawProfileId} 正在被其他会话占用（${unrecoveredErr.message}），已阻止双开。`,
                     'profile_lease_busy'
                 );
             }
@@ -11226,17 +11239,32 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
             try {
                 ownedProfileLease = acquireProfileLease(locateProfile(rawProfileId, profilesDir, true));
             } catch (leaseErr) {
+                let unrecoveredErr = leaseErr;
                 if (
-                    leaseErr?.code === 'ERR_CAMOUFOX_PROFILE_BUSY'
-                    || leaseErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+                    !activeLocalProcesses.has(rawProfileId)
+                    && isRecoverableVaultLeaseLaunchError(leaseErr)
+                    && recoverDeadVaultProfileLease(rawProfileId, profilesDir).recovered
                 ) {
-                    throw new RpcError(
-                        409,
-                        `环境 #${profile?.serial_number || profile?.name || rawProfileId} 租约已被占用（${leaseErr.message}），已阻止双开。`,
-                        'profile_lease_busy'
-                    );
+                    try {
+                        ownedProfileLease = acquireProfileLease(locateProfile(rawProfileId, profilesDir, true));
+                        unrecoveredErr = null;
+                    } catch (retryLeaseErr) {
+                        unrecoveredErr = retryLeaseErr;
+                    }
                 }
-                throw leaseErr;
+                if (unrecoveredErr) {
+                    if (
+                        unrecoveredErr?.code === 'ERR_CAMOUFOX_PROFILE_BUSY'
+                        || unrecoveredErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+                    ) {
+                        throw new RpcError(
+                            409,
+                            `环境 #${profile?.serial_number || profile?.name || rawProfileId} 租约已被占用（${unrecoveredErr.message}），已阻止双开。`,
+                            'profile_lease_busy'
+                        );
+                    }
+                    throw unrecoveredErr;
+                }
             }
         }
 
@@ -18747,20 +18775,66 @@ function recoverDeadVaultProfileLease(deviceId, profilesDir) {
     if (!rel || rel !== deviceId || rel.includes(path.sep)) {
         return { recovered: false, reason: 'unsafe_path' };
     }
-    if (!fs.existsSync(leaseDir)) {
-        return { recovered: false, reason: 'missing' };
+    let realRoot;
+    let realDir;
+    try {
+        const rootStat = fs.lstatSync(leaseRoot, { throwIfNoEntry: false });
+        if (!rootStat) return { recovered: false, reason: 'missing' };
+        if (!rootStat.isDirectory() || rootStat.isSymbolicLink()) {
+            return { recovered: false, reason: 'unsafe_path' };
+        }
+        const dirStat = fs.lstatSync(leaseDir, { throwIfNoEntry: false });
+        if (!dirStat) return { recovered: false, reason: 'missing' };
+        if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
+            return { recovered: false, reason: 'unsafe_path' };
+        }
+        realRoot = fs.realpathSync.native(leaseRoot);
+        realDir = fs.realpathSync.native(leaseDir);
+        if (path.dirname(realDir) !== realRoot || path.basename(realDir) !== deviceId) {
+            return { recovered: false, reason: 'unsafe_path' };
+        }
+    } catch {
+        return { recovered: false, reason: 'unsafe_path' };
     }
     let entries = [];
     try {
-        entries = fs.readdirSync(leaseDir);
+        entries = fs.readdirSync(realDir, { withFileTypes: true });
     } catch {
         return { recovered: false, reason: 'unreadable' };
     }
+    for (const entry of entries) {
+        if (!entry.isFile() || entry.isSymbolicLink()) {
+            return { recovered: false, reason: 'unexpected_entry' };
+        }
+    }
     const activePids = [];
-    for (const name of entries) {
+    for (const entry of entries) {
+        const name = entry.name;
         const m = /^([1-9]\d*)-/.exec(name);
         if (!m) continue;
         const pid = Number(m[1]);
+        const markerPath = path.join(realDir, name);
+        let identity = null;
+        try {
+            identity = readProcessOwner(markerPath);
+        } catch {
+            identity = null;
+        }
+        if (identity) {
+            let ownerStatus = 'unverified';
+            try {
+                ownerStatus = processOwnerStatus(pid, identity);
+            } catch {
+                ownerStatus = 'unverified';
+            }
+            if (ownerStatus === 'dead') {
+                continue;
+            }
+            if (ownerStatus === 'active') {
+                activePids.push(pid);
+                continue;
+            }
+        }
         if (isVaultPidAlive(pid)) {
             activePids.push(pid);
         }
@@ -18769,7 +18843,10 @@ function recoverDeadVaultProfileLease(deviceId, profilesDir) {
         return { recovered: false, reason: 'active_owner', activePids };
     }
     try {
-        fs.rmSync(leaseDir, { recursive: true, force: true });
+        for (const entry of entries) {
+            fs.unlinkSync(path.join(realDir, entry.name));
+        }
+        fs.rmdirSync(realDir);
         return { recovered: true, reason: 'cleared_dead_lease' };
     } catch {
         return { recovered: false, reason: 'remove_failed' };

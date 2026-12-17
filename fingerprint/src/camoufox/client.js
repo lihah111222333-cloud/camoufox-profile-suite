@@ -373,6 +373,81 @@ function assertProfileOwner(session) {
     assertProfileIdentity(session.location, session.identity);
 }
 
+function extractSpawnedBrowserProcessHandle(handle, fallbackContext = null) {
+    for (const candidate of [handle, fallbackContext]) {
+        if (!candidate || typeof candidate !== 'object') continue;
+        try {
+            const impl = candidate._connection?.toImpl?.(candidate);
+            const bp = impl?.options?.browserProcess || impl?._browser?.options?.browserProcess;
+            const proc = bp?.process;
+            if (
+                proc &&
+                typeof proc === 'object' &&
+                Number.isInteger(proc.pid) &&
+                proc.pid > 0 &&
+                typeof proc.once === 'function'
+            ) {
+                return { browserProcess: bp, process: proc };
+            }
+        } catch {
+            // Ignore mock or remote handles without a local Playwright BrowserProcess
+        }
+    }
+    return null;
+}
+
+function isSpawnedProcessExited(proc) {
+    return Boolean(proc && (proc.exitCode !== null || proc.signalCode !== null));
+}
+
+async function waitForSpawnedBrowserProcessExit(session, timeoutMs = 2_500) {
+    const proc = session?.spawnedProcess;
+    if (!proc) return false;
+    if (isSpawnedProcessExited(proc)) return true;
+    const waitMs = Math.max(0, Number(timeoutMs) || 0);
+    if (waitMs === 0) return false;
+    return new Promise((resolve) => {
+        let settled = false;
+        let timer = null;
+        const finish = (exited) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            proc.removeListener?.('exit', onExit);
+            proc.removeListener?.('close', onExit);
+            resolve(exited);
+        };
+        const onExit = () => finish(true);
+        proc.once('exit', onExit);
+        proc.once('close', onExit);
+        if (isSpawnedProcessExited(proc)) {
+            finish(true);
+            return;
+        }
+        timer = setTimeout(() => {
+            finish(isSpawnedProcessExited(proc));
+        }, waitMs);
+    });
+}
+
+function reconcileConfirmedSpawnedExit(session) {
+    if (!session?.nativeExitUnconfirmed) return false;
+    if (!isSpawnedProcessExited(session.spawnedProcess)) return false;
+    session.browserClosed = true;
+    session.contextClosed = true;
+    session.nativeExitUnconfirmed = false;
+    if (session.nativeExitGuarded) {
+        try {
+            confirmProfileLeaseNativeExit(session.lease);
+            session.nativeExitGuarded = false;
+        } catch {
+            session.nativeExitUnconfirmed = true;
+            return false;
+        }
+    }
+    return true;
+}
+
 // Synchronous storage updates can use the lease of this process's active session.
 function leaseForStorageUpdate(location) {
     const { key } = location;
@@ -383,6 +458,7 @@ function leaseForStorageUpdate(location) {
     }
     const session = activeProfiles.get(key);
     if (session) {
+        reconcileConfirmedSpawnedExit(session);
         if (session.nativeExitUnconfirmed) throw nativeExitUnconfirmedError();
         assertProfileOwner(session);
         return null;
@@ -438,8 +514,176 @@ export function loadStorageState(profileId, profilesDir = getConfiguredProfilesD
     }
 }
 
+async function captureNonIntrusiveStorageState(session) {
+    const { context, storageStatePath } = session;
+    const rawCookies = typeof context?.cookies === 'function' ? await context.cookies() : [];
+    const cookies = Array.isArray(rawCookies) ? structuredClone(rawCookies) : [];
+
+    const originsMap = new Map();
+    if (storageStatePath) {
+        try {
+            const previous = readStorageState(storageStatePath);
+            if (Array.isArray(previous?.origins)) {
+                for (const entry of previous.origins) {
+                    if (
+                        entry &&
+                        typeof entry.origin === 'string' &&
+                        /^https?:\/\//i.test(entry.origin) &&
+                        Array.isArray(entry.localStorage) &&
+                        entry.localStorage.length > 0
+                    ) {
+                        originsMap.set(entry.origin, structuredClone({
+                            origin: entry.origin,
+                            localStorage: entry.localStorage
+                        }));
+                    }
+                }
+            }
+        } catch (err) {
+            if (err?.code !== 'ENOENT') {
+                logger.debug('Could not read previous storage state during non-intrusive capture', {
+                    profileId: session.profileId
+                });
+            }
+        }
+    }
+
+    const openPages = typeof context?.pages === 'function' ? context.pages() : [];
+    for (const pg of openPages) {
+        if (!pg || pg.isClosed?.() === true) continue;
+        const pageUrl = typeof pg.url === 'function' ? String(pg.url() || '') : '';
+        if (!/^https?:\/\//i.test(pageUrl)) continue;
+        let origin = '';
+        try {
+            origin = new URL(pageUrl).origin;
+        } catch {
+            continue;
+        }
+        if (!origin) continue;
+        try {
+            const items = await pg.evaluate(() => {
+                const out = [];
+                for (let i = 0; i < window.localStorage.length; i += 1) {
+                    const name = window.localStorage.key(i);
+                    if (name !== null) {
+                        out.push({ name, value: String(window.localStorage.getItem(name) ?? '') });
+                    }
+                }
+                return out;
+            });
+            if (Array.isArray(items)) {
+                if (items.length > 0) {
+                    originsMap.set(origin, { origin, localStorage: items });
+                } else {
+                    originsMap.delete(origin);
+                }
+            }
+        } catch {
+            // Ignore pages mid-navigation
+        }
+    }
+
+    return {
+        cookies,
+        origins: [...originsMap.values()]
+    };
+}
+
+function buildJugglerSocks5AuthInitScript(proxy) {
+    if (!proxy || typeof proxy !== 'object' || !(proxy.username || proxy.password)) {
+        return null;
+    }
+    const server = String(proxy.server || '').trim();
+    if (!server) return null;
+    let parsed;
+    try {
+        parsed = new URL(server.includes('://') ? server : `http://${server}`);
+    } catch {
+        return null;
+    }
+    if (parsed.protocol.toLowerCase() !== 'socks5:' || !parsed.hostname) {
+        return null;
+    }
+    const authPayload = {
+        host: parsed.hostname.replace(/^\[(.*)\]$/, '$1'),
+        port: parsed.port ? Number(parsed.port) : null,
+        username: String(proxy.username || ''),
+        password: String(proxy.password || '')
+    };
+    return `camoufoxProxyAuth: (${JSON.stringify(authPayload)});`;
+}
+
+async function seedPersistentContextStorageState(context, storageStateInput) {
+    if (!context || !storageStateInput) return;
+    let initialState = null;
+    if (typeof storageStateInput === 'string') {
+        try {
+            initialState = readStorageState(storageStateInput);
+        } catch (err) {
+            if (err?.code === 'ENOENT') return;
+            throw err;
+        }
+    } else if (typeof storageStateInput === 'object') {
+        initialState = storageStateInput;
+    }
+    if (!initialState || typeof initialState !== 'object') return;
+
+    if (typeof context.clearCookies === 'function') {
+        await context.clearCookies();
+    }
+    if (Array.isArray(initialState.cookies) && initialState.cookies.length > 0 && typeof context.addCookies === 'function') {
+        await context.addCookies(initialState.cookies);
+    }
+
+    const originsToSeed = (Array.isArray(initialState.origins) ? initialState.origins : []).filter(
+        (entry) =>
+            entry &&
+            typeof entry.origin === 'string' &&
+            /^https?:\/\//i.test(entry.origin) &&
+            Array.isArray(entry.localStorage) &&
+            entry.localStorage.length > 0
+    );
+    if (originsToSeed.length === 0) return;
+
+    // Hydrate localStorage inside the single existing about:blank tab (never call context.newPage(),
+    // which in Juggler spawns a separate top-level OS window).
+    const existingPages = typeof context.pages === 'function' ? context.pages() : [];
+    const seedPage = existingPages[0] || null;
+    if (!seedPage || typeof seedPage.route !== 'function') return;
+
+    const fulfillBlankHtml = (route) => {
+        route.fulfill({
+            status: 200,
+            contentType: 'text/html; charset=utf-8',
+            body: '<!doctype html><html><head></head><body></body></html>'
+        }).catch(() => {});
+    };
+    await seedPage.route('**/*', fulfillBlankHtml);
+    try {
+        for (const entry of originsToSeed) {
+            await seedPage.goto(entry.origin, { waitUntil: 'domcontentloaded', timeout: 5000 }).catch(() => {});
+            await seedPage.evaluate((pairs) => {
+                try {
+                    window.localStorage.clear();
+                    for (const item of pairs) {
+                        if (item && typeof item.name === 'string') {
+                            window.localStorage.setItem(item.name, String(item.value ?? ''));
+                        }
+                    }
+                } catch {}
+            }, entry.localStorage).catch(() => {});
+        }
+    } finally {
+        await seedPage.unroute('**/*', fulfillBlankHtml).catch(() => {});
+        await seedPage.goto('about:blank').catch(() => {});
+    }
+}
+
 async function captureProfileStorageState(session) {
     assertProfileOwner(session);
+    if (session.persistentContext) {
+        return captureNonIntrusiveStorageState(session);
+    }
     const state = await session.context.storageState();
     if (!Array.isArray(state?.cookies) || !Array.isArray(state?.origins)) {
         throw new TypeError('Invalid Camoufox storage state');
@@ -1430,6 +1674,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
     if (stopping) {
         const previous = activeProfiles.get(key);
         const stopped = await waitForCamoufoxStartup(stopping, signal);
+        reconcileConfirmedSpawnedExit(previous);
         if (!stopped && !previous?.reopenFromSavedSnapshot) {
             if (previous?.nativeExitUnconfirmed) throw nativeExitUnconfirmedError();
             throw new Error('Previous Camoufox profile session could not be stopped');
@@ -1443,24 +1688,37 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
     }
     const existing = activeProfiles.get(key);
     if (existing) {
-        if (existing.nativeExitUnconfirmed) throw nativeExitUnconfirmedError();
-        if (existing.harExportPending) throw pendingHarExportError(existing.harTemporaryDir);
-        if (existing.view?.browser.isConnected()) {
-            if (!canReuseProfile(existing)) {
-                throw new Error('Finish stopping this Camoufox profile before starting it again');
-            }
-            assertProfileOwner(existing);
-            checkProfileReuse(existing, startSettings.reuseSettings);
-            await waitForCamoufoxStartup(getPrimaryPage(existing), signal);
-            logger.info('Reusing active Camoufox profile session', { profileId });
-            return existing.view;
-        }
-        const stopped = await waitForCamoufoxStartup(stopProfileAt(location), signal);
-        if (!stopped && !existing.reopenFromSavedSnapshot) {
+        reconcileConfirmedSpawnedExit(existing);
+        if (
+            existing.nativeExitUnconfirmed &&
+            options.recoverUnconfirmedExit === true &&
+            (!existing.browser || existing.browser?.isConnected?.() === false) &&
+            (!existing.spawnedProcess || isSpawnedProcessExited(existing.spawnedProcess))
+        ) {
+            try { confirmProfileLeaseNativeExit(existing.lease); } catch {}
+            try { releaseProfileLease(existing.lease); } catch {}
+            activeProfiles.delete(key);
+        } else {
             if (existing.nativeExitUnconfirmed) throw nativeExitUnconfirmedError();
-            throw new Error('Previous Camoufox profile session could not be stopped');
+            if (existing.harExportPending) throw pendingHarExportError(existing.harTemporaryDir);
+            if (existing.view?.browser.isConnected()) {
+                if (!canReuseProfile(existing)) {
+                    throw new Error('Finish stopping this Camoufox profile before starting it again');
+                }
+                assertProfileOwner(existing);
+                checkProfileReuse(existing, startSettings.reuseSettings);
+                await waitForCamoufoxStartup(getPrimaryPage(existing), signal);
+                logger.info('Reusing active Camoufox profile session', { profileId });
+                return existing.view;
+            }
+            const stopped = await waitForCamoufoxStartup(stopProfileAt(location), signal);
+            reconcileConfirmedSpawnedExit(existing);
+            if (!stopped && !existing.reopenFromSavedSnapshot) {
+                if (existing.nativeExitUnconfirmed) throw nativeExitUnconfirmedError();
+                throw new Error('Previous Camoufox profile session could not be stopped');
+            }
+            return startProfile(profileId, { ...options, profilesDir }, expectedStorageGeneration, attempt);
         }
-        return startProfile(profileId, { ...options, profilesDir }, expectedStorageGeneration, attempt);
     }
 
     const starting = pendingProfileStarts.get(key);
@@ -1475,7 +1733,26 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
         return startProfile(profileId, { ...options, profilesDir }, expectedStorageGeneration, attempt);
     }
 
-    const lease = acquireProfileLease(location);
+    let lease;
+    try {
+        lease = acquireProfileLease(location);
+    } catch (leaseErr) {
+        if (leaseErr?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED' && options.recoverUnconfirmedExit === true) {
+            // acquireProfileLease already verified the previous owner PID is dead; clear stale unconfirmed marker safely
+            const leaseDir = path.join(location.profilesDir, PROFILE_LEASE_DIRECTORY, location.id);
+            const leaseDirStat = fs.lstatSync(leaseDir, { throwIfNoEntry: false });
+            if (leaseDirStat && leaseDirStat.isDirectory() && !leaseDirStat.isSymbolicLink()) {
+                const staleMarker = path.join(leaseDir, '~native-exit-unconfirmed');
+                const markerStat = fs.lstatSync(staleMarker, { throwIfNoEntry: false });
+                if (markerStat && markerStat.isFile() && !markerStat.isSymbolicLink()) {
+                    try { fs.unlinkSync(staleMarker); } catch {}
+                }
+            }
+            lease = acquireProfileLease(location);
+        } else {
+            throw leaseErr;
+        }
+    }
     try {
         // Another process could have updated the profile before this process acquired it.
         if (creation) assertProfileIdentity(location, creation.identity);
@@ -1499,6 +1776,9 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
         let browser = null;
         let context = null;
         let ownsBrowser = false;
+        let sessionPersistentContext = false;
+        let sessionUserDataDir = null;
+        let spawnedBrowserHandle = null;
         let nativeExitGuarded = false;
         let nativeLaunchAttempted = false;
         let securityGuards = null;
@@ -1936,12 +2216,43 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 });
 
                 if (typeof launchFn !== 'function') throw new TypeError('Camoufox dedicated launcher is unavailable');
+                const isPersistentContext = Boolean(
+                    options.persistentContext ||
+                    mergedOptions.persistentContext ||
+                    launchOpts.persistent_context ||
+                    launchOpts.user_data_dir !== undefined
+                );
+                let resolvedUserDataDir = null;
+                if (isPersistentContext) {
+                    const rawDir =
+                        launchOpts.user_data_dir ||
+                        options.userDataDir ||
+                        mergedOptions.userDataDir ||
+                        path.join(storageInfo.profileDir, 'browser-profile');
+                    resolvedUserDataDir = path.resolve(String(rawDir));
+                    ensurePrivateDirectory(resolvedUserDataDir);
+                    launchOpts.persistent_context = true;
+                    launchOpts.user_data_dir = resolvedUserDataDir;
+                    if (effectiveTimezoneId && launchOpts.timezoneId === undefined) {
+                        launchOpts.timezoneId = effectiveTimezoneId;
+                    }
+                    if (shouldPassPlaywrightGeolocation && launchOpts.geolocation === undefined) {
+                        launchOpts.geolocation = playwrightGeolocation;
+                    }
+                    for (const [ctxKey, ctxVal] of Object.entries(contextOptions || {})) {
+                        if (ctxVal !== undefined && launchOpts[ctxKey] === undefined) {
+                            launchOpts[ctxKey] = ctxVal;
+                        }
+                    }
+                }
+
                 // Reserve the exit guard before the resource can outlive its controller.
                 nativeExitGuarded = true;
                 retainProfileLeaseForNativeExit(lease);
                 nativeLaunchAttempted = true;
+                let launchedHandle = null;
                 try {
-                    browser = await launchFn(launchOpts);
+                    launchedHandle = await launchFn(launchOpts);
                 } catch (launchError) {
                     const annotatedError = annotateMonitorConstraintError(launchError, {
                         profileId,
@@ -1958,16 +2269,46 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 ownsBrowser = true;
                 signal?.throwIfAborted();
 
-                const contextOpts = {
-                    ...(effectiveTimezoneId ? { timezoneId: effectiveTimezoneId } : {}),
-                    ...(shouldPassPlaywrightGeolocation
-                        ? { geolocation: playwrightGeolocation }
-                        : {}),
-                    ...contextOptions,
-                    storageState
-                };
+                if (isPersistentContext) {
+                    context = launchedHandle;
+                    const nativePersistentBrowser =
+                        typeof context?.browser === 'function' ? context.browser() : null;
+                    let persistentClosed = false;
+                    context?.once?.('close', () => {
+                        persistentClosed = true;
+                    });
+                    browser = nativePersistentBrowser || {
+                        isConnected: () => !persistentClosed,
+                        close: async () => {
+                            if (!persistentClosed) {
+                                await context.close();
+                                persistentClosed = true;
+                            }
+                        }
+                    };
+                    const socks5AuthScript = buildJugglerSocks5AuthInitScript(normalizedProxy);
+                    if (socks5AuthScript && typeof context?.addInitScript === 'function') {
+                        await context.addInitScript(socks5AuthScript);
+                    }
+                    await seedPersistentContextStorageState(context, storageState);
+                } else {
+                    browser = launchedHandle;
+                    const contextOpts = {
+                        ...(effectiveTimezoneId ? { timezoneId: effectiveTimezoneId } : {}),
+                        ...(shouldPassPlaywrightGeolocation
+                            ? { geolocation: playwrightGeolocation }
+                            : {}),
+                        ...contextOptions,
+                        storageState
+                    };
 
-                context = await browser.newContext(contextOpts);
+                    context = await browser.newContext(contextOpts);
+                }
+                sessionPersistentContext = isPersistentContext;
+                sessionUserDataDir = resolvedUserDataDir;
+                spawnedBrowserHandle =
+                    extractSpawnedBrowserProcessHandle(launchedHandle, context) ||
+                    extractSpawnedBrowserProcessHandle(browser, context);
             }
 
             hasClosedContext = observeContextClosure(context, browser);
@@ -2048,6 +2389,8 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 context,
                 page,
                 ownsBrowser,
+                persistentContext: sessionPersistentContext,
+                userDataDir: sessionUserDataDir,
                 profilesDir,
                 storageStatePath,
                 trafficRecorder: recordTraffic ? trafficRecorder : null,
@@ -2066,7 +2409,11 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
 
             const active = openedSession = {
                 ...session,
-                allowUserWindowClose: Boolean(options.allowUserWindowClose ?? mergedOptions.allowUserWindowClose),
+                allowUserWindowClose: Boolean(
+                    options.allowUserWindowClose ?? definedOptions?.allowUserWindowClose ?? savedMetadata?.allowUserWindowClose
+                ),
+                spawnedBrowserProcess: spawnedBrowserHandle?.browserProcess || null,
+                spawnedProcess: spawnedBrowserHandle?.process || null,
                 location,
                 lease,
                 identity,
@@ -2111,6 +2458,12 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
                 location,
                 browser,
                 ownsBrowser,
+                persistentContext: sessionPersistentContext,
+                allowUserWindowClose: Boolean(
+                    options.allowUserWindowClose ?? definedOptions?.allowUserWindowClose ?? savedMetadata?.allowUserWindowClose
+                ),
+                spawnedBrowserProcess: spawnedBrowserHandle?.browserProcess || null,
+                spawnedProcess: spawnedBrowserHandle?.process || null,
                 nativeExitGuarded,
                 nativeExitUnconfirmed: nativeLaunchAttempted && !browser,
                 context,
@@ -2257,13 +2610,36 @@ async function closeProfileContext(session, close) {
 
 async function closeNativeProfile(session) {
     const { profileId, context, browser } = session;
-    session.contextClosed ||= !context || session.hasClosedContext();
+    const allowCleanUserExit = Boolean(
+        session.persistentContext ||
+        (session.allowUserWindowClose && !session.recording && !session.harPath)
+    );
+    const ensureInteractiveSpawnedExit = async () => {
+        if (!session.spawnedProcess) return;
+        const exited = await waitForSpawnedBrowserProcessExit(session, 1_500);
+        if (!exited && session.spawnedBrowserProcess?.close) {
+            try { await session.spawnedBrowserProcess.close(); } catch {}
+            await waitForSpawnedBrowserProcessExit(session, 1_500);
+        }
+    };
+
+    const wasAlreadyClosed = !context || session.contextClosed || session.hasClosedContext();
+    session.contextClosed ||= wasAlreadyClosed;
     if (!session.contextClosed) {
         try {
             await context.close();
             session.contextClosed = true;
+            if (session.persistentContext) {
+                // In Playwright persistent_context mode, context.close() gracefully terminates the browser process.
+                await waitForSpawnedBrowserProcessExit(session, 2_500);
+                session.browserClosed = true;
+            }
         } catch (error) {
             session.contextClosed = session.hasClosedContext();
+            if (session.persistentContext && session.contextClosed) {
+                await ensureInteractiveSpawnedExit();
+                session.browserClosed = true;
+            }
             if (!session.contextClosed) {
                 logger.warn('Could not close Camoufox context', {
                     profileId,
@@ -2271,20 +2647,21 @@ async function closeNativeProfile(session) {
                 });
             }
         }
-    } else if (
-        session.allowUserWindowClose &&
-        !session.recording &&
-        !session.harPath &&
-        !session.trafficPaths?.sslKeyLogPath &&
-        !session.trafficPaths?.neckoMozLogPath &&
-        (!browser || browser.isConnected?.() === false)
-    ) {
-        // Interactive desktop window closed directly by the user via OS window controls (no native log capture active).
-        session.browserClosed = true;
+    } else if (allowCleanUserExit && (!browser || browser.isConnected?.() === false)) {
+        // User closed the interactive desktop browser window directly via OS window controls.
+        await ensureInteractiveSpawnedExit();
+        if (!session.spawnedProcess || isSpawnedProcessExited(session.spawnedProcess)) {
+            session.browserClosed = true;
+        }
     }
 
     if (session.ownsBrowser && !session.browserClosed && browser?.isConnected?.() === false) {
-        session.nativeExitUnconfirmed = true;
+        if (await waitForSpawnedBrowserProcessExit(session, 2_500)) {
+            session.browserClosed = true;
+            try { await browser.close?.(); } catch {}
+        } else {
+            session.nativeExitUnconfirmed = true;
+        }
     }
     session.browserClosed ||= !session.ownsBrowser || !browser || browser.isConnected?.() === false;
     if (!session.browserClosed) {
@@ -2294,7 +2671,15 @@ async function closeNativeProfile(session) {
             session.browserClosed = true;
         } catch (error) {
             session.browserClosed = browser.isConnected?.() === false;
-            if (session.browserClosed) session.nativeExitUnconfirmed = true;
+            if (session.browserClosed) {
+                if (allowCleanUserExit) {
+                    await ensureInteractiveSpawnedExit();
+                }
+                const osProcessExited = await waitForSpawnedBrowserProcessExit(session, 2_500);
+                if (!osProcessExited && !(allowCleanUserExit && !session.spawnedProcess)) {
+                    session.nativeExitUnconfirmed = true;
+                }
+            }
             if (!session.browserClosed) {
                 logger.warn('Could not close Camoufox browser', {
                     profileId,
@@ -2423,7 +2808,9 @@ function stopProfileAt(location, expected = null, deletionIdentity) {
             session.closingSnapshot = null;
         }
         await saveFinalProfileSnapshot(session);
+        reconcileConfirmedSpawnedExit(session);
         if (!(await closeNativeProfile(session))) return false;
+        reconcileConfirmedSpawnedExit(session);
         const finalized = await cleanClosedProfile(session);
         session.cleanupConfirmed = finalized && !session.nativeExitUnconfirmed;
         if (session.nativeExitUnconfirmed) {
@@ -2534,6 +2921,7 @@ function deleteProfileAt(location, expected = null, stop, deletionIdentity = nul
 
             await Promise.allSettled([pendingProfileStarts.get(key)?.promise, pendingProfileSaves.get(key)?.promise]);
             if (stop && !(await stop())) {
+                reconcileConfirmedSpawnedExit(expected);
                 if (expected.nativeExitUnconfirmed) throw nativeExitUnconfirmedError();
                 if (!expected.cleanupConfirmed || !matchesProfileSession(expected)) {
                     throw new Error('Could not stop Camoufox profile before deletion');
@@ -2550,6 +2938,7 @@ function deleteProfileAt(location, expected = null, stop, deletionIdentity = nul
             const session = activeProfiles.get(key) ?? expected;
             if (!stop && checked && (pendingProfileStops.has(key) || !session?.cleanupConfirmed)) {
                 const stopped = await stopProfileAt(location, expected, deletionIdentity);
+                reconcileConfirmedSpawnedExit(session);
                 if (session?.nativeExitUnconfirmed) throw nativeExitUnconfirmedError();
                 if (!stopped && !session?.cleanupConfirmed) {
                     throw new Error('Could not stop Camoufox profile before deletion');

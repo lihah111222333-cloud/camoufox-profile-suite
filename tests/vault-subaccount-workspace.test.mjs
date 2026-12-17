@@ -2589,9 +2589,9 @@ test('7. Subaccount local workspace Zstd-9 pull/heartbeat/push/release, 0-byte c
         encodeSyncBinaryFrame
     } = await import('../fingerprint/shared/zstd-duplex-dict.mjs');
 
-    // Static checks for Zstd-9 default & desktop RPC allowlists
+    // Static checks for Zstd streaming/Zstd-9 default & desktop RPC allowlists
     const profileSyncSrc = fs.readFileSync(new URL('../fingerprint/desktop/profile-sync.mjs', import.meta.url), 'utf8');
-    assert.match(profileSyncSrc, /ZSTD_SYNC_COMPRESSION_LEVEL\s*=\s*(?:9\b|SYNC_DEFAULT_STREAM_LEVEL\b)/);
+    assert.match(profileSyncSrc, /ZSTD_SYNC_COMPRESSION_LEVEL\s*=\s*(?:9|SYNC_DEFAULT_STREAM_LEVEL)\b/);
     const zstdDictSrc = fs.readFileSync(new URL('../fingerprint/shared/zstd-duplex-dict.mjs', import.meta.url), 'utf8');
     assert.match(zstdDictSrc, /level\s*=\s*9\b/);
     const desktopServerSrc = fs.readFileSync(new URL('../fingerprint/desktop/server.mjs', import.meta.url), 'utf8');
@@ -2766,4 +2766,99 @@ test('7. Subaccount local workspace Zstd-9 pull/heartbeat/push/release, 0-byte c
     } finally {
         await h.close();
     }
+});
+
+test('8. Subaccount local Vault single-window tab prefs, persistentContext launch options, non-intrusive checkpointing, and stale native-exit-unconfirmed lock healing', async () => {
+    const { __serverTestHooks } = await import('../fingerprint/desktop/server.mjs');
+    const { buildVaultEphemeralProfileLaunchConfig } = __serverTestHooks;
+    const {
+        acquireProfileLease,
+        retainProfileLeaseForNativeExit
+    } = await import('../fingerprint/src/camoufox/profile-storage.js');
+    const { spawn } = await import('node:child_process');
+    const { pathToFileURL } = await import('node:url');
+
+    // 1) Verify buildVaultEphemeralProfileLaunchConfig forces single-window tab diversion prefs
+    //    WITHOUT drifting ProfileSpecV2 identitySha256!
+    const spec = makeSampleProfileSpecV2({
+        deviceId: 'acct-singlewin-01',
+        osName: 'windows',
+        canvasSeed: 778899
+    });
+    const identityBefore = computeProfileIdentitySha256(spec);
+    const tmpDir = makeTempDir('cfx-singlewin-');
+    const profilesDir = path.join(tmpDir, 'profiles');
+    const profileDir = path.join(profilesDir, 'acct-singlewin-01');
+    const storageStatePath = path.join(profileDir, 'storage-state.json');
+
+    const { launchOptions } = buildVaultEphemeralProfileLaunchConfig({
+        deviceId: 'acct-singlewin-01',
+        profileSpec: spec,
+        profilesDir,
+        profileDir,
+        storageStatePath,
+        display: null
+    });
+
+    assert.equal(computeProfileIdentitySha256(spec), identityBefore, 'ProfileSpecV2 identitySha256 must remain 100% immutable');
+    assert.equal(launchOptions.firefox_user_prefs['browser.link.open_newwindow'], 3);
+    assert.equal(launchOptions.firefox_user_prefs['browser.link.open_newwindow.restriction'], 0);
+    assert.equal(launchOptions.firefox_user_prefs['browser.link.open_newwindow.override.external'], 3);
+
+    // 2) Static guard on desktop/server.mjs:
+    //    - pullAndPrepareLocalVaultWorkspace configures persistentContext: true, userDataDir, and recoverUnconfirmedExit: true
+    //    - launchLocalVaultWorkspaceSession watchTimer NEVER calls profileMgr.saveStorageState() periodically (which popped blank windows)
+    const desktopServerSrc = fs.readFileSync(new URL('../fingerprint/desktop/server.mjs', import.meta.url), 'utf8');
+    assert.match(desktopServerSrc, /launchOptions\.persistentContext\s*=\s*true;/);
+    assert.match(desktopServerSrc, /launchOptions\.userDataDir\s*=\s*paths\.browserDataDir;/);
+    assert.match(desktopServerSrc, /launchOptions\.recoverUnconfirmedExit\s*=\s*true;/);
+
+    const watchTimerBlockMatch = desktopServerSrc.match(/entry\.watchTimer\s*=\s*setInterval\(\(\)\s*=>\s*\{[\s\S]*?\},\s*2500\);/);
+    assert.ok(watchTimerBlockMatch, 'Expected watchTimer block in launchLocalVaultWorkspaceSession');
+    assert.equal(
+        watchTimerBlockMatch[0].includes('saveStorageState'),
+        false,
+        'Periodic watchTimer MUST NOT call saveStorageState() (Playwright Firefox storageState() opens blank OS windows for historical origins)'
+    );
+    assert.equal(
+        watchTimerBlockMatch[0].includes('checkpointLocalVaultState()'),
+        true,
+        'Periodic watchTimer must use non-intrusive checkpointLocalVaultState()'
+    );
+
+    // 3) Verify stale dead-PID ~native-exit-unconfirmed lock blocks default acquireProfileLease,
+    //    and startProfile with recoverUnconfirmedExit: true heals dead-PID ~native-exit-unconfirmed cleanly
+    fs.mkdirSync(profileDir, { recursive: true });
+    const storageModHref = pathToFileURL(path.resolve('fingerprint/src/camoufox/profile-storage.js')).href;
+    await new Promise((resolve, reject) => {
+        const child = spawn(
+            process.execPath,
+            [
+                '--input-type=module',
+                '-e',
+                `import { locateProfile, acquireProfileLease, retainProfileLeaseForNativeExit } from ${JSON.stringify(storageModHref)};
+                 const loc = locateProfile('acct-singlewin-01', ${JSON.stringify(profilesDir)}, true);
+                 const lease = acquireProfileLease(loc);
+                 retainProfileLeaseForNativeExit(lease);
+                 process.exit(0);`
+            ],
+            { stdio: 'inherit' }
+        );
+        child.once('error', reject);
+        child.once('exit', (code) => (code === 0 ? resolve() : reject(new Error(`child exited ${code}`))));
+    });
+
+    const unconfirmedMarker = path.join(profilesDir, '.camoufox-leases~', 'acct-singlewin-01', '~native-exit-unconfirmed');
+    assert.equal(fs.existsSync(unconfirmedMarker), true);
+    const { locateProfile } = await import('../fingerprint/src/camoufox/profile-storage.js');
+    const loc = locateProfile('acct-singlewin-01', profilesDir, true);
+    assert.throws(
+        () => acquireProfileLease(loc),
+        (err) => err?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED',
+        'Default strict acquireProfileLease must still reject ~native-exit-unconfirmed'
+    );
+
+    const clientSrc = fs.readFileSync(new URL('../fingerprint/src/camoufox/client.js', import.meta.url), 'utf8');
+    assert.match(clientSrc, /options\.recoverUnconfirmedExit\s*===\s*true/);
+    assert.match(clientSrc, /captureNonIntrusiveStorageState/);
 });

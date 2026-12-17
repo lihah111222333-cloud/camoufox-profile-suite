@@ -3219,6 +3219,18 @@
         `;
       }
 
+      function setHtmlIfChanged(el, nextHtml) {
+        if (!el) return;
+        const html = String(nextHtml ?? '');
+        if (el._lastRenderedHtml === html && el.innerHTML !== '') return;
+        if (html === '' && el.innerHTML === '') {
+          el._lastRenderedHtml = '';
+          return;
+        }
+        el._lastRenderedHtml = html;
+        el.innerHTML = html;
+      }
+
       function renderVaultWorkspaces() {
         const card = document.getElementById('vaultWorkspacesCard');
         const tbody = document.getElementById('vaultWorkspacesBody');
@@ -3228,11 +3240,11 @@
         if (countEl) countEl.textContent = String(items.length);
         if (items.length === 0) {
           card.classList.add('hidden');
-          tbody.innerHTML = '';
+          setHtmlIfChanged(tbody, '');
           return;
         }
         card.classList.remove('hidden');
-        tbody.innerHTML = items.map((w) => {
+        const nextVaultHtml = items.map((w) => {
           const accountId = String(w.accountId || '');
           const email = String(w.email || accountId);
           const isLaunching = vaultLaunchingIds.has(accountId);
@@ -3410,6 +3422,7 @@
             <td class="actions">${actionsHtml}</td>
           </tr>`;
         }).join('');
+        setHtmlIfChanged(tbody, nextVaultHtml);
       }
 
       function renderProfiles() {
@@ -3440,10 +3453,10 @@
         const rows = state.profiles.filter((p) => !filter || p.project_id === filter);
         const tbody = document.getElementById('profilesBody');
         if (!rows.length) {
-          tbody.innerHTML = `<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">暂无可见的浏览器环境（请先在代理池添加代理，再新建环境或联系管理员授权）</td></tr>`;
+          setHtmlIfChanged(tbody, `<tr><td colspan="5" class="muted" style="text-align:center;padding:24px;">暂无可见的浏览器环境（请先在代理池添加代理，再新建环境或联系管理员授权）</td></tr>`);
           return;
         }
-        tbody.innerHTML = rows.map((p) => {
+        const nextProfilesHtml = rows.map((p) => {
           const perms = new Set(p.permissions || []);
           const cs = p.cloud_session;
           const ls = p.local_session;
@@ -3529,6 +3542,7 @@
             </td>
           </tr>`;
         }).join('');
+        setHtmlIfChanged(tbody, nextProfilesHtml);
       }
 
       function renderProjects() {
