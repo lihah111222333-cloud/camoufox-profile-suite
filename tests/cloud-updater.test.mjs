@@ -480,3 +480,48 @@ test('publish-cloud-release CLI packager excludes cloud-server/data/ and produce
         fs.rmSync(targetRoot, { recursive: true, force: true });
     }
 });
+
+test('regression: multi-platform universal hot-patch overwrite synchronizes SHA-256 across all platform slots', () => {
+    const appRoot = createMockAppRoot();
+    try {
+        const updater = createCloudUpdater({ appRoot });
+        const buf1 = Buffer.from('UNIVERSAL_PATCH_BUILD_1');
+        const buf2 = Buffer.from('UNIVERSAL_PATCH_BUILD_2_NEW_GZIP_HEADER');
+        const expectedSha2 = sha256(buf2);
+
+        updater.publishClientRelease({
+            version: '1.1.76',
+            edition: 'admin',
+            platform: 'macos-arm64',
+            filename: 'Camoufox-Studio-patch-1.1.76.tar.gz',
+            kind: 'app-patch',
+            buffer: buf1
+        });
+        updater.publishClientRelease({
+            version: '1.1.76',
+            edition: 'admin',
+            platform: 'windows-x64',
+            filename: 'Camoufox-Studio-patch-1.1.76.tar.gz',
+            kind: 'app-patch',
+            buffer: buf2
+        });
+        // Even after publishing client edition, admin platforms & assets must match disk SHA-256
+        updater.publishClientRelease({
+            version: '1.1.76',
+            edition: 'client',
+            platform: 'macos-arm64',
+            filename: 'Camoufox-Cloud-patch-1.1.76.tar.gz',
+            kind: 'app-patch',
+            buffer: Buffer.from('CLIENT_PATCH')
+        });
+
+        const latest = updater.getLatestClientRelease();
+        assert.equal(latest.editions.admin.platforms['macos-arm64'].sha256, expectedSha2);
+        assert.equal(latest.editions.admin.platforms['windows-x64'].sha256, expectedSha2);
+        assert.equal(latest.assets['Camoufox-Studio-patch-1.1.76.tar.gz'].sha256, expectedSha2);
+        const diskFile = updater.resolveReleaseAsset('Camoufox-Studio-patch-1.1.76.tar.gz');
+        assert.equal(sha256(fs.readFileSync(diskFile.filePath)), expectedSha2);
+    } finally {
+        fs.rmSync(appRoot, { recursive: true, force: true });
+    }
+});

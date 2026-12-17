@@ -146,6 +146,10 @@ export function buildAppHotPatch(edition, version) {
         path.join(REPO_ROOT, 'fingerprint', 'shared', 'proxy-qr.mjs'),
         path.join(stage, 'shared', 'proxy-qr.mjs')
     );
+    fs.copyFileSync(
+        path.join(REPO_ROOT, 'fingerprint', 'shared', 'zstd-stream-sync.mjs'),
+        path.join(stage, 'shared', 'zstd-stream-sync.mjs')
+    );
     const pkg = JSON.parse(fs.readFileSync(path.join(desktopDir, 'package.json'), 'utf8'));
     pkg.version = version;
     fs.writeFileSync(path.join(stage, 'desktop', 'package.json'), JSON.stringify(pkg, null, 2) + '\n');
@@ -217,7 +221,7 @@ export function buildAppHotPatch(edition, version) {
     }
 
     execFileSync('tar', ['-czf', outPath, '-C', stage, '.'], {
-        env: { ...process.env, COPYFILE_DISABLE: '1' },
+        env: { ...process.env, COPYFILE_DISABLE: '1', GZIP: '-n' },
         stdio: 'pipe'
     });
     // Auto-verify universal legacy patch allowlist (desktop/ src/ shared/) so old installed
@@ -363,6 +367,15 @@ async function main() {
     const cookie = (Array.isArray(setCookies) ? setCookies[0] : String(setCookies || '')).split(';')[0];
     if (!cookie) throw new Error('No session cookie returned by /api/auth/login');
 
+    const rawPlatformArg = String(opts.platform || 'macos-arm64').trim();
+    const targetPlatforms = rawPlatformArg.toLowerCase() === 'all'
+        ? ['macos-arm64', 'macos-x64', 'windows-x64']
+        : rawPlatformArg.split(',').map((s) => s.trim()).filter(Boolean);
+    if (opts.file && targetPlatforms.length > 1) {
+        console.error('Refusing to upload a single binary --file to multiple platforms. Specify one --platform per binary.');
+        process.exit(1);
+    }
+
     const editions = opts.edition === 'both' ? ['admin', 'client'] : [opts.edition];
     for (const ed of editions) {
         let tmpRoot = '';
@@ -381,27 +394,29 @@ async function main() {
             } else {
                 sha256 = await computeFileSha256(filePath);
             }
-            const qs = new URLSearchParams({
-                edition: ed,
-                version: opts.version,
-                platform: opts.platform,
-                filename,
-                notes: opts.notes || `v${opts.version} 在线更新`,
-                ...(kind ? { kind } : {})
-            });
-            console.log(`[publish-app-release] Uploading ${ed.toUpperCase()} v${opts.version}: ${filename} (${(fs.statSync(filePath).size / 1048576).toFixed(2)} MB)...`);
-            const pubRes = await uploadFileStreaming(`${opts.server}/api/admin/releases/publish?${qs.toString()}`, filePath, {
-                insecure: opts.insecure,
-                headers: {
-                    Cookie: cookie,
-                    Origin: origin,
-                    'X-Release-SHA256': sha256
+            for (const plat of targetPlatforms) {
+                const qs = new URLSearchParams({
+                    edition: ed,
+                    version: opts.version,
+                    platform: plat,
+                    filename,
+                    notes: opts.notes || `v${opts.version} 在线更新`,
+                    ...(kind ? { kind } : {})
+                });
+                console.log(`[publish-app-release] Uploading ${ed.toUpperCase()} v${opts.version} [${plat}]: ${filename} (${(fs.statSync(filePath).size / 1048576).toFixed(2)} MB)...`);
+                const pubRes = await uploadFileStreaming(`${opts.server}/api/admin/releases/publish?${qs.toString()}`, filePath, {
+                    insecure: opts.insecure,
+                    headers: {
+                        Cookie: cookie,
+                        Origin: origin,
+                        'X-Release-SHA256': sha256
+                    }
+                });
+                if (pubRes.status !== 200 || !pubRes.json?.ok) {
+                    throw new Error(`Publish ${ed} (${plat}) failed (${pubRes.status}): ${pubRes.text}`);
                 }
-            });
-            if (pubRes.status !== 200 || !pubRes.json?.ok) {
-                throw new Error(`Publish ${ed} failed (${pubRes.status}): ${pubRes.text}`);
+                console.log(`[publish-app-release] OK ${ed.toUpperCase()} v${opts.version} [${plat}] -> ${pubRes.json.asset.downloadPath} (sha256=${pubRes.json.asset.sha256.slice(0, 16)}...)`);
             }
-            console.log(`[publish-app-release] OK ${ed.toUpperCase()} v${opts.version} -> ${pubRes.json.asset.downloadPath} (sha256=${pubRes.json.asset.sha256.slice(0, 16)}...)`);
         } finally {
             if (tmpRoot) fs.rmSync(tmpRoot, { recursive: true, force: true });
         }

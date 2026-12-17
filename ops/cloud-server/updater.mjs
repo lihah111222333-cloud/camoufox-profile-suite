@@ -1283,6 +1283,33 @@ export function createCloudUpdater(options = {}) {
             };
         }
 
+        // Keep SHA-256 & size synchronized on every platform slot pointing to the same universal asset filename
+        for (const [platKey, item] of Object.entries(topPlatforms)) {
+            if (item && typeof item === 'object' && item.filename === cleanFilename) {
+                topPlatforms[platKey] = { ...item, sha256: digest, size };
+            }
+        }
+        for (const [edKey, edObj] of Object.entries(existingEditions)) {
+            if (!edObj || !edObj.platforms || typeof edObj.platforms !== 'object') continue;
+            const syncedPlats = { ...edObj.platforms };
+            let touched = false;
+            for (const [platKey, item] of Object.entries(syncedPlats)) {
+                if (item && typeof item === 'object' && item.filename === cleanFilename) {
+                    syncedPlats[platKey] = { ...item, sha256: digest, size };
+                    touched = true;
+                }
+            }
+            if (touched) {
+                existingEditions[edKey] = { ...edObj, platforms: syncedPlats };
+            }
+        }
+        existingAssets[cleanFilename] = {
+            edition: cleanEdition || existingAssets[cleanFilename]?.edition || null,
+            sha256: digest,
+            size,
+            version: cleanVersion
+        };
+
         const manifest = {
             version: cleanVersion,
             notes: String(notes || '').slice(0, 8000),
