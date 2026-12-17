@@ -71,6 +71,10 @@ function parseArgs(argv) {
         opts.server = CLOUD_SERVER_PRESETS[opts.tag];
         opts.insecure = true;
     }
+    if (!opts.server) {
+        opts.server = CLOUD_SERVER_PRESETS.tp5;
+        opts.insecure = true;
+    }
     opts.server = String(opts.server || '').replace(/\/+$/, '');
     if (!opts.version) {
         try {

@@ -58,6 +58,11 @@ const {
 
 const LISTEN_HOST = process.env.CLOUD_HOST || '0.0.0.0';
 const LISTEN_PORT = Number(process.env.CLOUD_PORT || 8443);
+const DEFAULT_UPDATE_PORT = LISTEN_PORT === 8443 ? 8444 : (LISTEN_PORT === 9443 ? 9444 : 0);
+const UPDATE_LISTEN_PORT = process.env.CLOUD_UPDATE_PORT !== undefined
+    ? Number(process.env.CLOUD_UPDATE_PORT)
+    : DEFAULT_UPDATE_PORT;
+const RELEASE_UPDATE_TOKEN_TTL_MS = 30 * 60 * 1000;
 const BACKEND_URL = process.env.STUDIO_BACKEND_URL || 'http://127.0.0.1:5274';
 const DATA_DIR = process.env.CLOUD_DATA_DIR || path.join(__dirname, 'data');
 const DB_PATH = process.env.CLOUD_DB_PATH || path.join(DATA_DIR, 'cloud-gateway.sqlite');
@@ -1006,11 +1011,66 @@ export function createCloudGateway({
     rotateProxyImpl = null,
     allowPrivateProxyHosts = false,
     onIpBlacklistChange = null,
-    knockConfigPath = process.env.CLOUD_KNOCK_CONFIG || ''
+    knockConfigPath = process.env.CLOUD_KNOCK_CONFIG || '',
+    enableUpdateServer = false
 } = {}) {
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
     const boot = cloudDb.bootstrapAdmin({ credentialsFile });
+    const releaseUpdateHmacKey = crypto.randomBytes(32);
+
+    function signReleaseUpdateToken(userRow) {
+        const expiresAtMs = Date.now() + RELEASE_UPDATE_TOKEN_TTL_MS;
+        const payloadB64 = Buffer.from(JSON.stringify({
+            scope: 'release-update',
+            sub: String(userRow.id),
+            tv: Number(userRow.token_version ?? userRow.tokenVersion ?? 1),
+            exp: expiresAtMs
+        }), 'utf8').toString('base64url');
+        const sig = crypto
+            .createHmac('sha256', releaseUpdateHmacKey)
+            .update(`cfx_upd_v1.${payloadB64}`)
+            .digest('base64url');
+        return {
+            token: `cfx_upd_v1.${payloadB64}.${sig}`,
+            expiresAt: new Date(expiresAtMs).toISOString()
+        };
+    }
+
+    function verifyReleaseUpdateToken(rawToken, clientIp) {
+        if (typeof rawToken !== 'string' || !rawToken.startsWith('cfx_upd_v1.')) return null;
+        const parts = rawToken.split('.');
+        if (parts.length !== 3 || !parts[1] || !parts[2]) return null;
+        const expectedSig = crypto
+            .createHmac('sha256', releaseUpdateHmacKey)
+            .update(`cfx_upd_v1.${parts[1]}`)
+            .digest('base64url');
+        const a = Buffer.from(parts[2], 'utf8');
+        const b = Buffer.from(expectedSig, 'utf8');
+        if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+        let payload;
+        try {
+            payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        } catch {
+            return null;
+        }
+        if (!payload || payload.scope !== 'release-update' || !payload.sub) return null;
+        if (!Number.isFinite(payload.exp) || Date.now() >= payload.exp) return null;
+        const liveUser = cloudDb.getUserById(String(payload.sub));
+        if (!liveUser) return null;
+        if (liveUser.banned) {
+            const bl = blacklistIpForBannedUser(
+                clientIp,
+                liveUser,
+                'banned_account_update_token',
+                `被封禁账号 (${liveUser.username}) 携带更新凭证再次请求`
+            );
+            return { banned: true, user: liveUser, blacklisted: bl };
+        }
+        if (liveUser.disabled) return null;
+        if (Number(liveUser.token_version ?? 1) !== Number(payload.tv)) return null;
+        return { user: liveUser, scope: 'release-update' };
+    }
 
     function notifyFirewallIpBlock(action, targetIp, entry = null) {
         const parsed = normalizeClientIp(targetIp);
@@ -2677,6 +2737,64 @@ export function createCloudGateway({
             return;
         }
 
+        // ---- Scoped Knock-Free Update Auth (issues short-lived release-only token, NEVER unlocks console/streams) ----
+        if (pathname === '/api/releases/auth' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const username = String(body.username || '').trim();
+            const password = String(body.password || '');
+            const rateKeyIpUser = `${ip}:${username.toLowerCase()}`;
+            const rateKeyUser = `user:${username.toLowerCase()}`;
+            const preLookup = username ? cloudDb.getUserWithHashByUsername(username) : null;
+            if (!preLookup?.banned) {
+                const rlIp = checkLoginRateLimit(rateKeyIpUser);
+                if (!rlIp.ok) {
+                    sendJson(res, 429, { error: `尝试过于频繁，请 ${rlIp.retryAfterSec} 秒后重试` });
+                    return;
+                }
+                const rlUser = username ? checkLoginRateLimit(rateKeyUser) : { ok: true };
+                if (!rlUser.ok) {
+                    sendJson(res, 429, { error: `账号尝试过于频繁，请 ${rlUser.retryAfterSec} 秒后重试` });
+                    return;
+                }
+            }
+            const authRes = await cloudDb.authenticate(username, password, {
+                ip,
+                userAgent: req.headers['user-agent']
+            });
+            if (!authRes.ok) {
+                if (authRes.ipBlacklisted && authRes.blacklistedEntry) {
+                    notifyFirewallIpBlock('ban', authRes.blacklistedEntry.ip, authRes.blacklistedEntry);
+                }
+                recordLoginFailure(rateKeyIpUser, 8);
+                if (username) recordLoginFailure(rateKeyUser, 16);
+                sendJson(res, authRes.status || 401, {
+                    error: authRes.error,
+                    ...(authRes.banned ? { code: 'ACCOUNT_BANNED', ipBlacklisted: Boolean(authRes.ipBlacklisted) } : {})
+                });
+                return;
+            }
+            clearLoginFailure(rateKeyIpUser);
+            if (username) clearLoginFailure(rateKeyUser);
+            // Immediately revoke the full DB session so knock-free update auth NEVER mints a console/stream session
+            if (authRes.token) {
+                try { cloudDb.revokeSession(authRes.token, { ip }); } catch {}
+            }
+            const liveUser = cloudDb.getUserById(authRes.user.id) || authRes.user;
+            const signed = signReleaseUpdateToken(liveUser);
+            sendJson(res, 200, {
+                ok: true,
+                scope: 'release-update',
+                updateToken: signed.token,
+                expiresAt: signed.expiresAt,
+                user: {
+                    id: authRes.user.id,
+                    username: authRes.user.username,
+                    role: authRes.user.role
+                }
+            });
+            return;
+        }
+
         // ---- Auth endpoints (unauthenticated) ----
         if (pathname === '/api/auth/login' && req.method === 'POST') {
             const body = await readJsonBody(req);
@@ -2770,9 +2888,23 @@ export function createCloudGateway({
 
         // ---- Authenticated endpoints ----
         const token = extractSessionToken(req);
-        const session = cloudDb.verifySessionToken(token);
+        let session = cloudDb.verifySessionToken(token);
         const isReleaseReadRequest = (pathname === '/api/releases/latest' && req.method === 'GET')
             || (/^\/api\/releases\/download\/[^/]+$/.test(pathname) && (req.method === 'GET' || req.method === 'HEAD'));
+        if (!session && isReleaseReadRequest && token && token.startsWith('cfx_upd_v1.')) {
+            const scopedUpd = verifyReleaseUpdateToken(token, ip);
+            if (scopedUpd?.banned) {
+                sendJson(res, 403, {
+                    error: scopedUpd.blacklisted ? '该账号已被封禁，当前 IP 已被拉黑' : '该账号已被管理员封禁',
+                    code: 'ACCOUNT_BANNED',
+                    ipBlacklisted: Boolean(scopedUpd.blacklisted)
+                });
+                return;
+            }
+            if (scopedUpd?.user) {
+                session = { user: scopedUpd.user, renewed: false, scopedReleaseOnly: true };
+            }
+        }
         const legacyUpdaterBootstrap = !session && isReleaseReadRequest && isLegacyUpdaterBootstrapEnabled();
         if (!session && !legacyUpdaterBootstrap) {
             sendJson(res, 401, { error: '未登录或会话已失效，请重新登录' });
@@ -6254,6 +6386,69 @@ export function createCloudGateway({
     server.headersTimeout = 15_000;
     server.keepAliveTimeout = 65_000;
 
+    // Dedicated Knock-Free Update-Only Server:
+    // Hard-jailed strictly to /api/releases/auth, /api/releases/latest, and /api/releases/download/*
+    // so desktop clients can verify credentials and download updates without port knocking while
+    // keeping the main Cloud Gateway (console, profiles, VNC streams, admin APIs, vault) 100% stealth-locked.
+    const updateOnlyRequestHandler = async (req, res) => {
+        try {
+            const clientIp = getClientIp(req, trustProxy);
+            if (cloudDb.isIpBlacklisted(clientIp, { recordHit: true })) {
+                sendJson(res, 403, {
+                    error: '当前 IP 已被安全策略封禁',
+                    code: 'IP_BLACKLISTED'
+                }, { Connection: 'close' });
+                try { req.socket?.destroySoon?.(); } catch {}
+                return;
+            }
+            const bannedTokenHit = checkRequestFromBannedSessionToken(req, clientIp);
+            if (bannedTokenHit) {
+                sendJson(res, 403, {
+                    error: bannedTokenHit.blacklisted ? '该账号已被封禁，当前 IP 已被拉黑' : '该账号已被管理员封禁',
+                    code: 'ACCOUNT_BANNED',
+                    ipBlacklisted: Boolean(bannedTokenHit.blacklisted)
+                }, { Connection: 'close' });
+                try { req.socket?.destroySoon?.(); } catch {}
+                return;
+            }
+            const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+            const p = reqUrl.pathname;
+            const isAllowedUpdateRoute =
+                (p === '/api/releases/auth' && req.method === 'POST')
+                || (p === '/api/releases/latest' && req.method === 'GET')
+                || (/^\/api\/releases\/download\/[^/]+$/.test(p) && (req.method === 'GET' || req.method === 'HEAD'));
+            if (!isAllowedUpdateRoute) {
+                req.resume?.();
+                sendJson(res, 404, { error: 'Not Found' }, { Connection: 'close' });
+                return;
+            }
+            await handleApi(req, res, reqUrl);
+        } catch (err) {
+            const status = typeof err?.status === 'number' ? err.status : 500;
+            sendJson(res, status, { error: err?.message || 'Internal Server Error', code: err?.code || null });
+        }
+    };
+
+    const updateServer = enableUpdateServer
+        ? (useTls
+            ? https.createServer({
+                cert: fs.readFileSync(tlsCertPath),
+                key: fs.readFileSync(tlsKeyPath)
+            }, updateOnlyRequestHandler)
+            : http.createServer(updateOnlyRequestHandler))
+        : null;
+    if (updateServer) {
+        updateServer.requestTimeout = 300_000;
+        updateServer.headersTimeout = 15_000;
+        updateServer.keepAliveTimeout = 30_000;
+        updateServer.on('upgrade', (_req, socket) => {
+            try {
+                socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+                socket.destroy();
+            } catch {}
+        });
+    }
+
     const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false });
 
     server.on('upgrade', async (req, socket, head) => {
@@ -6627,6 +6822,17 @@ export function createCloudGateway({
         try { server.closeIdleConnections?.(); } catch {}
         try { server.closeAllConnections?.(); } catch {}
         await new Promise((resolve) => server.close(() => resolve()));
+        if (updateServer) {
+            try { updateServer.closeIdleConnections?.(); } catch {}
+            try { updateServer.closeAllConnections?.(); } catch {}
+            await new Promise((resolve) => {
+                if (!updateServer.listening) {
+                    resolve();
+                    return;
+                }
+                updateServer.close(() => resolve());
+            });
+        }
         if (vaultInitPromise) {
             try { await vaultInitPromise; } catch {}
         }
@@ -6639,6 +6845,7 @@ export function createCloudGateway({
 
     return {
         server,
+        updateServer,
         wss,
         cloudDb,
         streams,
@@ -6656,8 +6863,13 @@ if (isMain) {
     if (hasAccountVaultEnvConfig()) {
         envVault = await initAccountVaultFromEnv();
     }
+    const enableKnockFreeUpdatePort = Number.isInteger(UPDATE_LISTEN_PORT)
+        && UPDATE_LISTEN_PORT > 0
+        && UPDATE_LISTEN_PORT <= 65535
+        && UPDATE_LISTEN_PORT !== LISTEN_PORT;
     const gateway = createCloudGateway({
-        accountVaultStore: envVault?.store || null
+        accountVaultStore: envVault?.store || null,
+        enableUpdateServer: enableKnockFreeUpdatePort
     });
     gateway.server.listen(LISTEN_PORT, LISTEN_HOST, () => {
         const proto = (TLS_CERT_PATH && TLS_KEY_PATH && fs.existsSync(TLS_CERT_PATH) && fs.existsSync(TLS_KEY_PATH)) ? 'https' : 'http';
@@ -6670,6 +6882,12 @@ if (isMain) {
             console.log(`[Camoufox Cloud Gateway] Initialized owner account "${gateway.boot.user.username}" (credentials saved to ${CREDENTIALS_FILE} with 0600 permissions)`);
         }
     });
+    if (gateway.updateServer && enableKnockFreeUpdatePort) {
+        gateway.updateServer.listen(UPDATE_LISTEN_PORT, LISTEN_HOST, () => {
+            const proto = (TLS_CERT_PATH && TLS_KEY_PATH && fs.existsSync(TLS_CERT_PATH) && fs.existsSync(TLS_KEY_PATH)) ? 'https' : 'http';
+            console.log(`[Camoufox Cloud Gateway] Knock-free Auth Update Server listening on ${proto}://${LISTEN_HOST}:${UPDATE_LISTEN_PORT}`);
+        });
+    }
 
     const shutdown = async () => {
         console.log('[Camoufox Cloud Gateway] Shutting down...');

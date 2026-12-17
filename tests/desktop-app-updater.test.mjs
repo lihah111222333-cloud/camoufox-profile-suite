@@ -8,7 +8,12 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createCloudGateway } from '../ops/cloud-server/gateway.mjs';
-import { compareSemver, createDesktopAppUpdater } from '../fingerprint/desktop/app-updater.mjs';
+import {
+    authenticateCloudUpdateCredentials,
+    compareSemver,
+    createDesktopAppUpdater,
+    deriveKnockFreeUpdateServerUrl
+} from '../fingerprint/desktop/app-updater.mjs';
 import { buildAppHotPatch, stageCameraInjectModules } from '../ops/scripts/publish-app-release.mjs';
 import { buildReleaseTarball, collectReleaseEntries, isCloudPatchPath } from '../ops/scripts/publish-cloud-release.mjs';
 
@@ -983,5 +988,147 @@ test('regression: client applyAppHotPatch rejects patch with missing static rela
     } finally {
         await new Promise((r) => srv.close(r));
         fs.rmSync(tmp, { recursive: true, force: true });
+    }
+});
+
+test('knock-free updateServer authenticates valid credentials without port knocking, isolates non-release routes, and blocks wrong passwords', async () => {
+    assert.equal(deriveKnockFreeUpdateServerUrl('https://156.240.236.16:8443'), 'https://156.240.236.16:8444');
+    assert.equal(deriveKnockFreeUpdateServerUrl('https://156.238.245.223:9443'), 'https://156.238.245.223:9444');
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-knockfree-upd-'));
+    const serverRoot = path.join(tmpRoot, 'server');
+    const dataDir = path.join(serverRoot, 'cloud-server', 'data');
+    fs.mkdirSync(path.join(serverRoot, 'cloud-server', 'public'), { recursive: true });
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.writeFileSync(path.join(serverRoot, 'package.json'), JSON.stringify({ version: '1.1.0' }));
+    fs.writeFileSync(path.join(serverRoot, 'cloud-server', 'public', 'index.html'), '<h1>stealth</h1>');
+    const credsPath = path.join(dataDir, 'initial-admin.json');
+
+    const prevMemberFlag = process.env.CAMOUFOX_ALLOW_MEMBER_STUDIO_RELEASE;
+    process.env.CAMOUFOX_ALLOW_MEMBER_STUDIO_RELEASE = '1';
+
+    const gw = createCloudGateway({
+        appRoot: serverRoot,
+        dataDir,
+        dbPath: path.join(dataDir, 'gw.sqlite'),
+        credentialsFile: credsPath,
+        tlsCertPath: '',
+        tlsKeyPath: '',
+        enableHostNicMeter: false,
+        enableUpdateServer: true,
+        backendRpc: async () => [],
+        streamManager: {
+            getActiveCount: () => 0,
+            listStreams: () => [],
+            disconnectUserSockets() {},
+            async shutdownAll() {}
+        }
+    });
+
+    // Listen ONLY updateServer (leave main gw.server listening on a different port to test token isolation,
+    // while pointing updater's main serverUrl at a closed port to simulate stealth-dropped :8443 without knock!)
+    await new Promise((r) => gw.server.listen(0, '127.0.0.1', r));
+    await new Promise((r) => gw.updateServer.listen(0, '127.0.0.1', r));
+    const mainUrl = `http://127.0.0.1:${gw.server.address().port}`;
+    const updateUrl = `http://127.0.0.1:${gw.updateServer.address().port}`;
+    const stealthBlockedUrl = 'http://127.0.0.1:1'; // simulates un-knocked stealth port
+
+    try {
+        const adminCreds = JSON.parse(fs.readFileSync(credsPath, 'utf8'));
+        const memberUser = await gw.cloudDb.createUser({
+            username: 'member_upd_ok',
+            password: 'Correct#Password!2026',
+            role: 'member'
+        });
+        assert.equal(memberUser.username, 'member_upd_ok');
+
+        const studioPatch = buildPatchTarGz({
+            'desktop/package.json': JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.99', type: 'module' }, null, 2),
+            'desktop/server.mjs': 'export const KNOCK_FREE_UPDATED = "1.1.99";\n'
+        });
+        gw.updater.publishClientRelease({
+            version: '1.1.99',
+            edition: 'admin',
+            platform: 'macos-arm64',
+            filename: 'Camoufox-Studio-patch-1.1.99.tar.gz',
+            kind: 'app-patch',
+            buffer: studioPatch,
+            notes: 'Knock-free update 1.1.99',
+            actor: adminCreds.username
+        });
+
+        // 1) updateServer strictly jails all non-release paths -> 404
+        for (const forbiddenPath of ['/', '/api/health', '/api/profiles', '/api/admin/users']) {
+            const r = await fetch(`${updateUrl}${forbiddenPath}`);
+            assert.equal(r.status, 404, `updateServer must return 404 on ${forbiddenPath}`);
+        }
+        const loginOnUpdatePort = await fetch(`${updateUrl}/api/auth/login`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: 'member_upd_ok', password: 'Correct#Password!2026' })
+        });
+        assert.equal(loginOnUpdatePort.status, 404, 'updateServer must forbid general /api/auth/login');
+
+        // 2) Wrong password on /api/releases/auth -> 401 rejected
+        await assert.rejects(
+            () => authenticateCloudUpdateCredentials(stealthBlockedUrl, {
+                username: 'member_upd_ok',
+                password: 'WrongPassword!',
+                updateServerUrl: updateUrl
+            }),
+            (err) => err.status === 401
+        );
+
+        // 3) Valid member credentials succeed via updateServer even when main serverUrl is unreachable (un-knocked!)
+        const authOk = await authenticateCloudUpdateCredentials(stealthBlockedUrl, {
+            username: 'member_upd_ok',
+            password: 'Correct#Password!2026',
+            updateServerUrl: updateUrl
+        });
+        assert.equal(authOk.ok, true);
+        assert.ok(authOk.updateToken.startsWith('cfx_upd_v1.'));
+
+        // 4) Scoped updateToken CANNOT access main gateway authenticated routes (/api/auth/me, /api/profiles)
+        const replayMe = await fetch(`${mainUrl}/api/auth/me`, {
+            headers: { Authorization: `Bearer ${authOk.updateToken}` }
+        });
+        assert.equal(replayMe.status, 401, 'Scoped update token must never unlock general gateway APIs');
+
+        // 5) Full checkUpdate + installUpdate succeeds without knock token while main serverUrl is unreachable
+        const suiteDir = path.join(tmpRoot, 'client-suite');
+        fs.mkdirSync(path.join(suiteDir, 'desktop'), { recursive: true });
+        fs.writeFileSync(path.join(suiteDir, 'desktop', 'package.json'), JSON.stringify({ name: 'camoufox-studio-ui', version: '1.1.70' }));
+        fs.writeFileSync(path.join(suiteDir, 'desktop', 'server.mjs'), 'export const KNOCK_FREE_UPDATED = "1.1.70";\n');
+
+        const updater = createDesktopAppUpdater({
+            edition: 'admin',
+            currentVersion: '1.1.70',
+            platform: 'macos-arm64',
+            requireAuth: true,
+            parentPid: 0,
+            baseDir: path.join(suiteDir, 'desktop'),
+            cacheDir: path.join(tmpRoot, 'cache'),
+            getCloudConfig: () => ({
+                serverUrl: stealthBlockedUrl,
+                updateServerUrl: updateUrl,
+                knockToken: '',
+                tlsFingerprintSha256: ''
+            }),
+            getAuthCredentials: () => ({ bearerToken: authOk.updateToken })
+        });
+
+        const checkRes = await updater.checkUpdate({ allowAutoKnock: false });
+        assert.equal(checkRes.status, 'available');
+        assert.equal(checkRes.latest, '1.1.99');
+        assert.ok(checkRes.download.startsWith(updateUrl));
+
+        const instRes = await updater.installUpdate({ allowAutoKnock: false });
+        assert.equal(instRes.ok, true);
+        assert.match(fs.readFileSync(path.join(suiteDir, 'desktop', 'server.mjs'), 'utf8'), /1\.1\.99/);
+    } finally {
+        if (prevMemberFlag === undefined) delete process.env.CAMOUFOX_ALLOW_MEMBER_STUDIO_RELEASE;
+        else process.env.CAMOUFOX_ALLOW_MEMBER_STUDIO_RELEASE = prevMemberFlag;
+        await gw.close();
+        fs.rmSync(tmpRoot, { recursive: true, force: true });
     }
 });

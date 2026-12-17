@@ -48,8 +48,60 @@ export const DEFAULT_CLOUD_CONFIG = Object.freeze({
     lastKnockedAt: null
 });
 
+export const OFFICIAL_CLOUD_GATEWAY_PINS = Object.freeze({
+    'https://156.240.236.16:8443': 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
+    'https://156.238.245.223:9443': '9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD'
+});
+
 export function normalizeFingerprint(fp) {
     return String(fp || '').replace(/[^0-9a-fA-F]/g, '').toUpperCase();
+}
+
+export function resolveCloudTlsPinForServer(
+    serverUrl,
+    candidatePin = '',
+    { previousServerUrl = '', previousPin = '', bundledDefaults = DEFAULT_CLOUD_CONFIG } = {}
+) {
+    const targetKey = String(serverUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+    const prevKey = String(previousServerUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+    const bundledKey = String(bundledDefaults?.serverUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+    const bundledPin = String(bundledDefaults?.tlsFingerprintSha256 || '').trim();
+
+    const knownTargetPin = (targetKey && targetKey === bundledKey && bundledPin)
+        ? bundledPin
+        : (OFFICIAL_CLOUD_GATEWAY_PINS[targetKey] || '');
+    const knownTargetNorm = normalizeFingerprint(knownTargetPin);
+
+    const foreignOfficialNorms = new Set();
+    for (const [originKey, pin] of Object.entries(OFFICIAL_CLOUD_GATEWAY_PINS)) {
+        if (originKey !== targetKey) {
+            const n = normalizeFingerprint(pin);
+            if (n && n !== knownTargetNorm) foreignOfficialNorms.add(n);
+        }
+    }
+    if (bundledKey && bundledKey !== targetKey && bundledPin) {
+        const n = normalizeFingerprint(bundledPin);
+        if (n && n !== knownTargetNorm) foreignOfficialNorms.add(n);
+    }
+
+    const trimmedCandidate = String(candidatePin || '').trim();
+    const candidateNorm = normalizeFingerprint(trimmedCandidate);
+    const prevNorm = normalizeFingerprint(previousPin);
+    const isStaleFromPrevServer = Boolean(
+        prevKey && targetKey && prevKey !== targetKey && prevNorm && candidateNorm === prevNorm
+    );
+    const isForeignOfficialPin = Boolean(candidateNorm && foreignOfficialNorms.has(candidateNorm));
+
+    if (knownTargetPin) {
+        if (!trimmedCandidate || isForeignOfficialPin || isStaleFromPrevServer) {
+            return knownTargetPin;
+        }
+        return trimmedCandidate;
+    }
+    if (isForeignOfficialPin || isStaleFromPrevServer) {
+        return '';
+    }
+    return trimmedCandidate;
 }
 
 export function decodeKnockToken(rawToken) {
@@ -415,12 +467,10 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
             headers: { Accept: 'application/json' }
         };
         if (isHttps) {
-            opts.rejectUnauthorized = !pinnedFp;
-            if (pinnedFp) {
-                opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp, {
-                    timeoutMs: effectiveTimeoutMs
-                });
-            }
+            opts.rejectUnauthorized = false;
+            opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp, {
+                timeoutMs: effectiveTimeoutMs
+            });
         }
 
         const req = mod.request(opts, (res) => {
@@ -647,12 +697,10 @@ export async function requestCloudGatewayBinary(
             timeout: Number(timeoutMs) > 0 ? Number(timeoutMs) : 180_000
         };
         if (isHttps) {
-            opts.rejectUnauthorized = !pinnedFp;
-            if (pinnedFp) {
-                opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp, {
-                    timeoutMs: opts.timeout
-                });
-            }
+            opts.rejectUnauthorized = false;
+            opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp, {
+                timeoutMs: opts.timeout
+            });
         }
 
         let settled = false;
@@ -964,12 +1012,10 @@ export function proxyCloudHttpRequest(
         timeout: 120_000
     };
     if (isHttps) {
-        opts.rejectUnauthorized = !pinnedFp;
-        if (pinnedFp) {
-            opts.agent = createPinnedHttpsAgent(parsedTarget.hostname, opts.port, pinnedFp, {
-                timeoutMs: opts.timeout
-            });
-        }
+        opts.rejectUnauthorized = false;
+        opts.agent = createPinnedHttpsAgent(parsedTarget.hostname, opts.port, pinnedFp, {
+            timeoutMs: opts.timeout
+        });
     }
 
     const upstreamReq = mod.request(opts, (upstreamRes) => {
@@ -1109,7 +1155,7 @@ export function proxyCloudWebSocketUpgrade(req, clientSocket, head, { serverUrl,
             host: parsedTarget.hostname,
             port: targetPort,
             servername: net.isIP(parsedTarget.hostname) ? undefined : parsedTarget.hostname,
-            rejectUnauthorized: !pinnedFp
+            rejectUnauthorized: false
         };
         const upstreamSocket = tls.connect(tlsOpts, () => {
             if (pinnedFp) {

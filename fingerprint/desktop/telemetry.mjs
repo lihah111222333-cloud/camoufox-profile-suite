@@ -213,7 +213,7 @@ async function sendTelemetryHttpRequest(
     const port = Number(parsed.port || (isHttps ? 443 : 80));
 
     let pinnedSocket = null;
-    if (isHttps && pinnedFp) {
+    if (isHttps) {
         pinnedSocket = await connectPinnedTlsSocket({
             host: parsed.hostname,
             port,

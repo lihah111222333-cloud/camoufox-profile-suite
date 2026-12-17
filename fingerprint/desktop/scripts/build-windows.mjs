@@ -101,6 +101,30 @@ function parseArgs(argv) {
     if (!opts.knockToken && opts.knockTokenFile && fs.existsSync(opts.knockTokenFile)) {
         opts.knockToken = fs.readFileSync(opts.knockTokenFile, 'utf8').trim();
     }
+    if (
+        !opts.knockToken
+        && !opts.dryRun
+        && process.env.CAMOUFOX_AUTO_KNOCK_TOKEN !== '0'
+        && opts.serverUrl === CLOUD_TARGET_PRESETS.tp5.serverUrl
+        && fs.existsSync('/etc/camoufox-cloud/knock-config.json')
+    ) {
+        try {
+            const kc = JSON.parse(fs.readFileSync('/etc/camoufox-cloud/knock-config.json', 'utf8'));
+            if (Array.isArray(kc?.ports) && kc.ports.length === 3 && kc.secret) {
+                opts.knockToken = Buffer.from(
+                    JSON.stringify({
+                        host: CLOUD_TARGET_PRESETS.tp5.host,
+                        ports: kc.ports,
+                        secret: kc.secret,
+                        url: CLOUD_TARGET_PRESETS.tp5.serverUrl
+                    }),
+                    'utf8'
+                ).toString('base64url');
+            }
+        } catch {
+            // ignore unreadable local knock-config.json
+        }
+    }
     return opts;
 }
 

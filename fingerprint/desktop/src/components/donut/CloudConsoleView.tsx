@@ -8,6 +8,47 @@ import { api, type CloudGatewayConfig, type CloudLocalStatus, type CloudProbeRes
 import { CloudSyncModal } from "./CloudSyncModal";
 import { LocalBrowsing } from "../LocalBrowsing";
 
+const OFFICIAL_GATEWAY_PINS: Record<string, string> = {
+  "https://156.240.236.16:8443":
+    "F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57",
+  "https://156.238.245.223:9443":
+    "9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD",
+};
+
+function normalizeHexFp(fp: string): string {
+  return String(fp || "").replace(/[^0-9a-fA-F]/g, "").toUpperCase();
+}
+
+function tryExtractUrlFromKnockToken(rawToken: string): string {
+  const trimmed = rawToken.trim();
+  if (!trimmed) return "";
+  try {
+    const b64 = trimmed.replace(/-/g, "+").replace(/_/g, "/");
+    const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
+    const parsed = JSON.parse(atob(b64 + pad)) as { host?: string; url?: string; ports?: unknown[]; secret?: string };
+    if (!parsed || typeof parsed !== "object" || !parsed.host || !parsed.secret || !Array.isArray(parsed.ports) || parsed.ports.length !== 3) {
+      return "";
+    }
+    return String(parsed.url || `https://${parsed.host}:8443`).trim().replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+function autoResolvePinForUrlChange(nextUrl: string, currentPin: string): string {
+  const cleanKey = nextUrl.trim().replace(/\/+$/, "").toLowerCase();
+  const known = OFFICIAL_GATEWAY_PINS[cleanKey] || "";
+  const curNorm = normalizeHexFp(currentPin);
+  const isAnyOfficialPin = Object.values(OFFICIAL_GATEWAY_PINS).some((p) => normalizeHexFp(p) === curNorm);
+  if (known && (!curNorm || isAnyOfficialPin)) {
+    return known;
+  }
+  if (!known && isAnyOfficialPin) {
+    return "";
+  }
+  return currentPin;
+}
+
 export function CloudConsoleView({
   isZh,
   fullScreen = false,
@@ -331,6 +372,20 @@ export function CloudConsoleView({
       setProbe(pr);
       if (pr.ok) setFrameKey((k) => k + 1);
     } catch (e) {
+      const errCode = (e as { code?: string })?.code ?? null;
+      if (errCode === "admin_gate_locked") {
+        if (knockToken.trim()) {
+          await handleKnockAndConnect();
+          return;
+        }
+        setMessage({
+          kind: "err",
+          text: isZh
+            ? "未解锁管理端时，请粘贴敲门 Token 后点击「5 秒敲门并连接」（会自动保存网关地址与 TLS 证书指纹）。"
+            : "While Admin Gate is locked, paste a Knock Token and click '5s Knock & Connect' to save and connect.",
+        });
+        return;
+      }
       setMessage({ kind: "err", text: String((e as Error)?.message || e) });
     } finally {
       setBusy("idle");
@@ -351,6 +406,9 @@ export function CloudConsoleView({
       });
       const refreshed = await api.cloudGetConfig();
       setCfg(refreshed);
+      setServerUrl(refreshed.serverUrl || serverUrl.trim());
+      setKnockToken(refreshed.knockToken || knockToken.trim());
+      setTlsPin(refreshed.tlsFingerprintSha256 || "");
       setProbe(res.probe);
       if (res.ok) {
         setMessage({
@@ -734,7 +792,15 @@ export function CloudConsoleView({
               <input
                 type="password"
                 value={knockToken}
-                onChange={(e) => setKnockToken(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setKnockToken(val);
+                  const extractedUrl = tryExtractUrlFromKnockToken(val);
+                  if (extractedUrl) {
+                    setServerUrl(extractedUrl);
+                    setTlsPin((prevPin) => autoResolvePinForUrlChange(extractedUrl, prevPin));
+                  }
+                }}
                 placeholder="eyJob3N0Ijoi..."
                 spellCheck={false}
                 style={{ width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }}
@@ -747,7 +813,11 @@ export function CloudConsoleView({
               <input
                 type="text"
                 value={serverUrl}
-                onChange={(e) => setServerUrl(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setServerUrl(val);
+                  setTlsPin((prevPin) => autoResolvePinForUrlChange(val, prevPin));
+                }}
                 placeholder="https://host:port"
                 spellCheck={false}
                 style={{ width: "100%", fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace", fontSize: 12 }}

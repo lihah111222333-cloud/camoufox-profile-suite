@@ -5,10 +5,13 @@ import http from 'node:http';
 import net from 'node:net';
 import {
     DEFAULT_CLOUD_CONFIG,
+    OFFICIAL_CLOUD_GATEWAY_PINS,
     decodeKnockToken,
     normalizeCloudConfig,
     probeCloudHealth,
     proxyCloudHttpRequest,
+    requestCloudGatewayJson,
+    resolveCloudTlsPinForServer,
     sendCloudKnockSequence
 } from '../desktop/cloud-bridge.mjs';
 
@@ -165,4 +168,48 @@ test('proxyCloudHttpRequest rewrites HTML paths, Set-Cookie, and strips frame-an
         await new Promise((r) => proxySrv.close(r));
         await new Promise((r) => upstream.close(r));
     }
+});
+
+test('resolveCloudTlsPinForServer heals cross-node vpn1 pin to tp5 pin and preserves custom overrides', () => {
+    const tp5Url = 'https://156.240.236.16:8443';
+    const vpn1Url = 'https://156.238.245.223:9443';
+    const tp5Pin = OFFICIAL_CLOUD_GATEWAY_PINS[tp5Url];
+    const vpn1Pin = OFFICIAL_CLOUD_GATEWAY_PINS[vpn1Url];
+    const vpn1Bundled = { serverUrl: vpn1Url, tlsFingerprintSha256: vpn1Pin };
+
+    // 1. vpn1 bundle switching to tp5 with stale vpn1 pin or empty pin -> resolves tp5 pin
+    assert.equal(
+        resolveCloudTlsPinForServer(tp5Url, vpn1Pin, { previousServerUrl: vpn1Url, previousPin: vpn1Pin, bundledDefaults: vpn1Bundled }),
+        tp5Pin
+    );
+    assert.equal(
+        resolveCloudTlsPinForServer(tp5Url, '', { previousServerUrl: vpn1Url, previousPin: vpn1Pin, bundledDefaults: vpn1Bundled }),
+        tp5Pin
+    );
+    // 2. Poisoned saved state where serverUrl is already tp5 but pin is vpn1 -> self-heals to tp5 pin
+    assert.equal(
+        resolveCloudTlsPinForServer(tp5Url, vpn1Pin, { previousServerUrl: tp5Url, previousPin: vpn1Pin, bundledDefaults: vpn1Bundled }),
+        tp5Pin
+    );
+    // 3. Explicit new custom pin on tp5 (e.g. future cert rotation) is preserved
+    const rotatedPin = 'AA:'.repeat(31) + 'BB';
+    assert.equal(
+        resolveCloudTlsPinForServer(tp5Url, rotatedPin, { previousServerUrl: tp5Url, previousPin: tp5Pin, bundledDefaults: vpn1Bundled }),
+        rotatedPin
+    );
+    // 4. Switching to third-party custom gateway clears foreign official pin without leaking
+    assert.equal(
+        resolveCloudTlsPinForServer('https://custom.example.org:8443', vpn1Pin, { previousServerUrl: vpn1Url, previousPin: vpn1Pin, bundledDefaults: vpn1Bundled }),
+        ''
+    );
+});
+
+test('Locked Admin Gate keeps cloud_save_config gated while cloud_knock persists tlsFingerprintSha256 via resolveAdminGateLoginCloudConfig', async () => {
+    const fs = await import('node:fs');
+    const serverSrc = fs.readFileSync(new URL('../fingerprint/desktop/server.mjs', import.meta.url), 'utf8');
+    const match = serverSrc.match(/const ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS = new Set\(\[[\s\S]*?\]\)/);
+    assert.ok(match, 'ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS definition found');
+    assert.doesNotMatch(match[0], /'cloud_save_config'/);
+    assert.match(match[0], /'cloud_knock'/);
+    assert.match(serverSrc, /hasTlsPinParam\s*=\s*params\?\.tlsFingerprintSha256\s*!==\s*undefined/);
 });

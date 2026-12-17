@@ -1288,7 +1288,12 @@ export const api = {
 
   /** Ask the release feed whether there is a newer build. Installing is
    *  installUpdate, below. */
-  checkUpdate: (): Promise<{
+  checkUpdate: (params?: {
+    serverUrl?: string;
+    username?: string;
+    password?: string;
+    allowAutoKnock?: boolean;
+  }): Promise<{
     current: string;
     latest: string | null;
     url: string | null;
@@ -1299,7 +1304,7 @@ export const api = {
     message: string | null;
   }> =>
     isDesktop
-      ? cmd("check_update")
+      ? cmd("check_update", params)
       : Promise.resolve({
           current: "dev",
           latest: null,
@@ -1385,7 +1390,17 @@ export const api = {
    *  0.3.0; src-tauri/update.rs). Rejects with code `profiles_open`,
    *  `no_signed_update` or `update_failed`; on success the application
    *  restarts and the promise never settles. */
-  installUpdate: (): Promise<void> => cmd<void>("install_update"),
+  installUpdate: (params?: {
+    serverUrl?: string;
+    username?: string;
+    password?: string;
+  }): Promise<{
+    ok?: boolean;
+    restarting?: boolean;
+    upToDate?: boolean;
+    version?: string;
+    message?: string;
+  } | void> => cmd("install_update", params),
   updateProgress: (): Promise<UpdateProgress> => cmd<UpdateProgress>("update_progress"),
   reportTelemetry: async (payload: TelemetryPayload): Promise<void> => {
     try {

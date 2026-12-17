@@ -3,20 +3,23 @@
 // and standard Cloud User accounts (enters User Cloud Console while keeping Admin Studio locked).
 // Server address is hidden by default until entered by the user, then remembered persistently.
 
-import { useState, type FormEvent } from "react";
-import { api, ApiError } from "../api";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+import { api, ApiError, type UpdateProgress } from "../api";
 import { useI18n } from "../i18n";
 
 const SAVED_SERVER_KEY = "camoufox.login.serverUrl";
+const DEFAULT_TP5_SERVER_URL = "https://156.240.236.16:8443";
 
 function loadSavedServerUrl(fromShell?: string | null): string {
   const backendVal = String(fromShell || "").trim();
   if (backendVal) return backendVal;
   try {
-    return (localStorage.getItem(SAVED_SERVER_KEY) || "").trim();
+    const saved = (localStorage.getItem(SAVED_SERVER_KEY) || "").trim();
+    if (saved) return saved;
   } catch {
-    return "";
+    // ignore storage read error
   }
+  return DEFAULT_TP5_SERVER_URL;
 }
 
 function persistSavedServerUrl(val: string) {
@@ -58,8 +61,58 @@ export function AdminGateLogin({
   const [knockBusy, setKnockBusy] = useState(false);
   const [updateChecking, setUpdateChecking] = useState(false);
   const [updateMsg, setUpdateMsg] = useState<string | null>(null);
+  const [availableUpdate, setAvailableUpdate] = useState<{
+    latest: string;
+    current: string;
+    notes: string | null;
+  } | null>(null);
+  const [installingUpdate, setInstallingUpdate] = useState<UpdateProgress | null>(null);
+  const updatePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (updatePollRef.current) {
+        clearInterval(updatePollRef.current);
+        updatePollRef.current = null;
+      }
+    };
+  }, []);
+
+  const stopUpdatePoll = () => {
+    if (updatePollRef.current) {
+      clearInterval(updatePollRef.current);
+      updatePollRef.current = null;
+    }
+  };
+
+  const startUpdatePoll = () => {
+    stopUpdatePoll();
+    updatePollRef.current = setInterval(async () => {
+      try {
+        const prog = await api.updateProgress();
+        if (
+          prog.stage === "checking" ||
+          prog.stage === "downloading" ||
+          prog.stage === "stopping" ||
+          prog.stage === "installing" ||
+          prog.stage === "restarting"
+        ) {
+          setInstallingUpdate(prog);
+        } else if (prog.stage === "failed") {
+          stopUpdatePoll();
+          setInstallingUpdate(null);
+          setUpdateMsg(prog.error || prog.message || (isZh ? "更新失败，请重试。" : "Update failed."));
+        } else if (prog.stage === "idle") {
+          stopUpdatePoll();
+          setInstallingUpdate(null);
+        }
+      } catch {
+        // backend may be restarting after applying hot-patch
+      }
+    }, 500);
+  };
 
   const shortVersion = version ? `v${version.split(" ")[0].replace(/^v/i, "")}` : "";
 
@@ -167,15 +220,32 @@ export function AdminGateLogin({
   };
 
   const handleCheckUpdate = async () => {
+    const s = serverInput.trim();
+    const u = username.trim();
     setUpdateChecking(true);
     setUpdateMsg(null);
+    setAvailableUpdate(null);
     try {
-      const res = await api.checkUpdate();
+      const res = await api.checkUpdate({
+        serverUrl: s || undefined,
+        username: u || undefined,
+        password: password || undefined,
+        allowAutoKnock: false,
+      });
+      if (s) {
+        persistSavedServerUrl(s);
+      }
       if (res.status === "available" && res.latest) {
+        const cleanLatest = res.latest.replace(/^v/i, "");
+        setAvailableUpdate({
+          latest: cleanLatest,
+          current: res.current,
+          notes: res.notes,
+        });
         setUpdateMsg(
           isZh
-            ? `发现新版本 v${res.latest.replace(/^v/i, "")}（当前 v${res.current}），登录后可一键更新`
-            : `Update v${res.latest.replace(/^v/i, "")} available (current v${res.current})`
+            ? `发现新版本 v${cleanLatest}（当前 v${res.current}），可直接免敲门在线更新`
+            : `Update v${cleanLatest} available (current v${res.current})`
         );
       } else if (res.status === "current") {
         setUpdateMsg(
@@ -185,18 +255,66 @@ export function AdminGateLogin({
         );
       } else if (res.status === "unauthenticated") {
         setUpdateMsg(
-          res.message ||
-            (isZh
-              ? "安全策略已启用：未登录认证账号不允许检测与下载更新，请先登录。"
-              : "Authentication required: please sign in first before checking or downloading updates.")
+          (!u || !password)
+            ? (isZh
+              ? "请输入正确的账号和密码后再点击「检测更新」（验证通过即可免敲门直接更新）。"
+              : "Enter valid username and password to check and install updates without port knocking.")
+            : (res.message ||
+              (isZh
+                ? "账号或密码错误，无法检测与下载更新。"
+                : "Invalid username or password."))
         );
       } else {
-        setUpdateMsg(res.message || (isZh ? "暂时无法检测更新，请先敲门放行。" : "Unable to check updates."));
+        setUpdateMsg(res.message || (isZh ? "暂时无法连接更新服务，请检查服务器地址或网络。" : "Unable to check updates."));
       }
     } catch (err: unknown) {
       setUpdateMsg(String((err as { message?: string } | null)?.message || err));
     } finally {
       setUpdateChecking(false);
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    if (installingUpdate) return;
+    const s = serverInput.trim();
+    const u = username.trim();
+    setInstallingUpdate({
+      stage: "checking",
+      received: 0,
+      total: null,
+      error: null,
+      message: isZh ? "正在验证账号并准备下载更新…" : "Verifying credentials and preparing update…",
+    });
+    startUpdatePoll();
+    try {
+      const res = await api.installUpdate({
+        serverUrl: s || undefined,
+        username: u || undefined,
+        password: password || undefined,
+      });
+      if (res && typeof res === "object" && res.restarting) {
+        setInstallingUpdate({
+          stage: "restarting",
+          received: 1,
+          total: 1,
+          error: null,
+          message: isZh
+            ? `已校验并安装 v${res.version || availableUpdate?.latest || ""}，正在自动重启…`
+            : "Update installed, restarting…",
+        });
+      } else {
+        stopUpdatePoll();
+        setInstallingUpdate(null);
+        setAvailableUpdate(null);
+        setUpdateMsg(
+          (res && typeof res === "object" && res.message) ||
+            (isZh ? "更新已完成，请重启应用生效。" : "Update installed. Please restart the app.")
+        );
+      }
+    } catch (err: unknown) {
+      stopUpdatePoll();
+      setInstallingUpdate(null);
+      setUpdateMsg(String((err as { message?: string } | null)?.message || err));
     }
   };
 
@@ -489,19 +607,43 @@ export function AdminGateLogin({
           </div>
         )}
 
-        {updateMsg && (
+        {(updateMsg || availableUpdate || installingUpdate) && (
           <div
-            className="muted small"
+            className="small"
             style={{
               marginTop: "12px",
-              padding: "7px 10px",
+              padding: "9px 11px",
               borderRadius: "8px",
-              background: "var(--bg)",
-              border: "1px solid var(--line)",
+              background: availableUpdate ? "rgba(34, 197, 94, 0.1)" : "var(--bg)",
+              border: availableUpdate ? "1px solid rgba(34, 197, 94, 0.35)" : "1px solid var(--line)",
+              color: availableUpdate ? "#bbf7d0" : "var(--text-dim)",
               fontSize: "12px",
+              display: "grid",
+              gap: "8px",
             }}
           >
-            {updateMsg}
+            <div>
+              {installingUpdate
+                ? installingUpdate.stage === "downloading" && installingUpdate.total
+                  ? isZh
+                    ? `正在下载更新包：${Math.min(100, Math.round((installingUpdate.received / installingUpdate.total) * 100))}%（${(installingUpdate.received / 1048576).toFixed(1)} / ${(installingUpdate.total / 1048576).toFixed(1)} MB）`
+                    : `Downloading update: ${Math.min(100, Math.round((installingUpdate.received / installingUpdate.total) * 100))}%`
+                  : installingUpdate.message || (isZh ? `正在处理 (${installingUpdate.stage})…` : `Updating (${installingUpdate.stage})…`)
+                : updateMsg}
+            </div>
+            {availableUpdate && (
+              <button
+                type="button"
+                className="primary"
+                disabled={Boolean(installingUpdate)}
+                onClick={() => void handleInstallUpdate()}
+                style={{ width: "100%", padding: "7px 12px", fontSize: "12px", fontWeight: 600 }}
+              >
+                {installingUpdate
+                  ? (isZh ? "正在在线更新…" : "Updating…")
+                  : (isZh ? `⬆ 立即在线更新至 v${availableUpdate.latest}（免敲门）` : `⬆ Update to v${availableUpdate.latest} Now`)}
+              </button>
+            )}
           </div>
         )}
 
@@ -520,13 +662,13 @@ export function AdminGateLogin({
         >
           <span>
             {isZh
-              ? "填写后自动记住节点；管理员进管理端，普通用户进用户端"
-              : "Server address is remembered once entered"}
+              ? "输入正确账号密码即可免敲门检测并更新；登录控制台需敲门"
+              : "Valid credentials can check & install updates without port knocking"}
           </span>
           <button
             type="button"
             className="ghost"
-            disabled={updateChecking}
+            disabled={updateChecking || Boolean(installingUpdate)}
             onClick={() => void handleCheckUpdate()}
             style={{ padding: "3px 8px", fontSize: "11.5px", flexShrink: 0 }}
           >

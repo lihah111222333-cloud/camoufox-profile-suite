@@ -725,6 +725,7 @@ import {
     proxyCloudWebSocketUpgrade,
     requestCloudGatewayBinary,
     requestCloudGatewayJson,
+    resolveCloudTlsPinForServer,
     sendCloudKnockSequence
 } from './cloud-bridge.mjs';
 import {
@@ -736,7 +737,7 @@ import {
     decodeSyncBinaryFrame,
     encodeSyncBinaryFrame
 } from '../shared/zstd-duplex-dict.mjs';
-import { createDesktopAppUpdater } from './app-updater.mjs';
+import { authenticateCloudUpdateCredentials, createDesktopAppUpdater } from './app-updater.mjs';
 import { createDesktopTelemetry } from './telemetry.mjs';
 import { createCameraTelemetry, normalizeErrCode } from './camera-telemetry.mjs';
 import {
@@ -1184,12 +1185,40 @@ function getCloudSyncSessionCookie(serverUrl) {
     return cloudSyncSessionCookies.get(key) || '';
 }
 
+const scopedUpdateTokensByServer = new Map();
+
+function getScopedUpdateToken(serverUrl) {
+    const key = normalizeCloudServerKey(serverUrl);
+    if (!key) return '';
+    const entry = scopedUpdateTokensByServer.get(key);
+    if (!entry) return '';
+    if (Date.now() >= entry.expiresAtMs - 15_000) {
+        scopedUpdateTokensByServer.delete(key);
+        return '';
+    }
+    return entry.token || '';
+}
+
+function setScopedUpdateToken(serverUrl, token, expiresAtIso) {
+    const key = normalizeCloudServerKey(serverUrl);
+    if (!key) return;
+    const cleanTok = String(token || '').trim();
+    if (!cleanTok) {
+        scopedUpdateTokensByServer.delete(key);
+        return;
+    }
+    const parsedExp = expiresAtIso ? Date.parse(String(expiresAtIso)) : NaN;
+    const expiresAtMs = Number.isFinite(parsedExp) ? parsedExp : (Date.now() + 25 * 60 * 1000);
+    scopedUpdateTokensByServer.set(key, { token: cleanTok, expiresAtMs });
+}
+
 function setCloudSyncSessionCookie(serverUrl, cookiePair) {
     const key = normalizeCloudServerKey(serverUrl);
     if (!key) return;
     const trimmed = String(cookiePair || '').trim();
     if (!trimmed) {
         cloudSyncSessionCookies.delete(key);
+        scopedUpdateTokensByServer.delete(key);
     } else {
         cloudSyncSessionCookies.set(key, trimmed);
     }
@@ -12848,6 +12877,38 @@ const browsingLabels = process.env.CAMOUFOX_BROWSING_SETTINGS_PG_URL
     : null;
 const STUDIO_INTERNAL_TOKEN = String(process.env.STUDIO_INTERNAL_TOKEN || '').trim();
 
+function normalizeServerCloudConfig(raw = {}, { previousServerUrl = '', previousPin = '' } = {}) {
+    const base = normalizeCloudConfig(raw || {});
+    const healedPin = resolveCloudTlsPinForServer(base.serverUrl, base.tlsFingerprintSha256, {
+        previousServerUrl,
+        previousPin
+    });
+    let healedToken = base.knockToken;
+    if (healedToken && base.serverUrl) {
+        try {
+            const targetHost = new URL(base.serverUrl).hostname.toLowerCase();
+            const parsedTok = decodeKnockToken(healedToken);
+            const tokHost = String(parsedTok?.host || '').toLowerCase();
+            if (
+                (tokHost === '156.238.245.223' && targetHost === '156.240.236.16')
+                || (tokHost === '156.240.236.16' && targetHost === '156.238.245.223')
+            ) {
+                healedToken = '';
+            }
+        } catch {
+            // ignore URL parse failure
+        }
+    }
+    if (healedPin === base.tlsFingerprintSha256 && healedToken === base.knockToken) {
+        return base;
+    }
+    return {
+        ...base,
+        knockToken: healedToken,
+        tlsFingerprintSha256: healedPin
+    };
+}
+
 let _localCloudSync = null;
 function getLocalCloudSyncManager() {
     if (!_localCloudSync) {
@@ -12859,7 +12920,7 @@ function getLocalCloudSyncManager() {
         }
         _localCloudSync = createLocalCloudSyncManager({
             stateDir: resolvedStateDir,
-            getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
+            getCloudConfig: () => normalizeServerCloudConfig(loadState().cloudConfig || {}),
             getSessionCookie: (serverUrl) => getCloudSyncSessionCookie(serverUrl),
             setSessionCookie: (serverUrl, cookiePair) => setCloudSyncSessionCookie(serverUrl, cookiePair),
             loadStudioState: () => loadState(),
@@ -12911,12 +12972,66 @@ function resolveDesktopUpdaterAuthCookie(serverUrl) {
     return getCloudSyncSessionCookie(cleanTarget);
 }
 
-function hasAuthenticatedUpdateSession(state) {
-    const cloudCfg = normalizeCloudConfig(state?.cloudConfig || {});
+function resolveDesktopUpdaterAuthCredentials(serverUrl) {
+    const st = loadState();
+    const cleanTarget = String(serverUrl || normalizeServerCloudConfig(st?.cloudConfig || {}).serverUrl || '').trim().replace(/\/+$/, '');
+    if (!cleanTarget) return { cookie: '', bearerToken: '' };
+    const cookie = resolveDesktopUpdaterAuthCookie(cleanTarget);
+    if (cookie) return { cookie, bearerToken: '' };
+    const bearerToken = getScopedUpdateToken(cleanTarget);
+    return { cookie: '', bearerToken };
+}
+
+function hasAuthenticatedUpdateSession(state, targetServerUrl = '') {
+    const cloudCfg = normalizeServerCloudConfig(state?.cloudConfig || {});
+    const target = String(targetServerUrl || cloudCfg.serverUrl || '').trim().replace(/\/+$/, '');
     if (IS_CLIENT_EDITION) {
-        return Boolean(getCloudSyncSessionCookie(cloudCfg.serverUrl));
+        return Boolean(getCloudSyncSessionCookie(target) || getScopedUpdateToken(target));
     }
-    return Boolean(getValidAdminGateSession(state) || getCloudSyncSessionCookie(cloudCfg.serverUrl));
+    return Boolean(
+        getValidAdminGateSession(state)
+        || getCloudSyncSessionCookie(target)
+        || getScopedUpdateToken(target)
+    );
+}
+
+async function resolveDirectCredentialUpdateContext(state, params = {}) {
+    const rawUser = typeof params?.username === 'string' ? params.username.trim() : '';
+    const rawPass = typeof params?.password === 'string' ? params.password : '';
+    const hasExplicitTarget = Boolean(
+        (typeof params?.serverUrl === 'string' && params.serverUrl.trim())
+        || params?.tlsFingerprintSha256 !== undefined
+    );
+    const { cfg } = hasExplicitTarget
+        ? resolveAdminGateLoginCloudConfig(state, {
+            serverUrl: params?.serverUrl,
+            tlsFingerprintSha256: params?.tlsFingerprintSha256
+        })
+        : { cfg: normalizeServerCloudConfig(state?.cloudConfig || {}) };
+    const effectiveCfg = params?.updateServerUrl
+        ? { ...cfg, updateServerUrl: String(params.updateServerUrl).trim() }
+        : cfg;
+
+    if (!rawUser || !rawPass) {
+        return { cfg: effectiveCfg, authOverride: null };
+    }
+
+    const authRes = await authenticateCloudUpdateCredentials(effectiveCfg.serverUrl, {
+        username: rawUser,
+        password: rawPass,
+        tlsFingerprintSha256: effectiveCfg.tlsFingerprintSha256,
+        updateServerUrl: effectiveCfg.updateServerUrl || ''
+    });
+    setScopedUpdateToken(effectiveCfg.serverUrl, authRes.updateToken, authRes.expiresAt);
+    state.cloudConfig = {
+        ...cfg,
+        lastUsername: String(authRes.user?.username || rawUser).trim()
+    };
+    saveState(state);
+    return {
+        cfg: effectiveCfg,
+        authOverride: { bearerToken: authRes.updateToken }
+    };
 }
 
 let _adminAppUpdater = null;
@@ -12925,10 +13040,8 @@ function getAdminAppUpdater() {
         _adminAppUpdater = createDesktopAppUpdater({
             edition: EFFECTIVE_EDITION,
             currentVersion: STUDIO_VERSION,
-            getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
-            getAuthCredentials: (serverUrl) => ({
-                cookie: resolveDesktopUpdaterAuthCookie(serverUrl)
-            }),
+            getCloudConfig: () => normalizeServerCloudConfig(loadState().cloudConfig || {}),
+            getAuthCredentials: (serverUrl) => resolveDesktopUpdaterAuthCredentials(serverUrl),
             requireAuth: true,
             baseDir: __dirname,
             getActiveProfilesCount: () => activeLocalProcesses.size
@@ -12961,7 +13074,7 @@ function getAdminTelemetry() {
         _adminTelemetry = createDesktopTelemetry({
             edition: EFFECTIVE_EDITION,
             appVersion: STUDIO_VERSION,
-            getCloudConfig: () => normalizeCloudConfig(loadState().cloudConfig || {}),
+            getCloudConfig: () => normalizeServerCloudConfig(loadState().cloudConfig || {}),
             baseDir: __dirname,
             stateDir: resolvedStateDir,
             collectLogs: enabled,
@@ -17206,7 +17319,7 @@ function isAdminRole(role) {
 }
 
 function resolveTrustedAdminGateCloudConfig(state) {
-    return normalizeCloudConfig(state?.cloudConfig || {});
+    return normalizeServerCloudConfig(state?.cloudConfig || {});
 }
 
 function normalizeUserServerInput(rawInput) {
@@ -17240,8 +17353,10 @@ function resolveAdminGateLoginCloudConfig(state, params = {}) {
     const existing = resolveTrustedAdminGateCloudConfig(state);
     const rawServerInput = typeof params?.serverUrl === 'string' ? params.serverUrl.trim() : '';
     const rawKnockInput = typeof params?.knockToken === 'string' ? params.knockToken.trim() : '';
+    const hasTlsPinParam = params?.tlsFingerprintSha256 !== undefined;
+    const rawTlsPinInput = hasTlsPinParam ? String(params.tlsFingerprintSha256 || '').trim() : '';
 
-    if (!rawServerInput && !rawKnockInput) {
+    if (!rawServerInput && !rawKnockInput && !hasTlsPinParam) {
         return { cfg: existing, userSpecified: false };
     }
 
@@ -17270,14 +17385,19 @@ function resolveAdminGateLoginCloudConfig(state, params = {}) {
         // let normalizeCloudConfig use default only if it matches bundled default, else empty.
         delete mergedRaw.knockToken;
     }
-    if (!sameAsExisting) {
+    if (hasTlsPinParam) {
+        mergedRaw.tlsFingerprintSha256 = rawTlsPinInput;
+    } else if (!sameAsExisting) {
         // Switching to a different server: clear previous host's TLS pin so self-signed gateways
-        // (e.g. vpn1) do not fail with tp5's pinned fingerprint.
+        // resolve their own known pin (e.g. tp5) or connect cleanly without stale cross-node pins.
         delete mergedRaw.tlsFingerprintSha256;
     }
 
     return {
-        cfg: normalizeCloudConfig(mergedRaw),
+        cfg: normalizeServerCloudConfig(mergedRaw, {
+            previousServerUrl: existing.serverUrl,
+            previousPin: existing.tlsFingerprintSha256
+        }),
         userSpecified: true
     };
 }
@@ -18933,7 +19053,43 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                     message: 'Cloud backend mode uses server hot-update.'
                 };
             }
-            if (!hasAuthenticatedUpdateSession(state)) {
+            let directCtx = { cfg: normalizeServerCloudConfig(state?.cloudConfig || {}), authOverride: null };
+            const hasInlineCreds = typeof params?.username === 'string' && params.username.trim().length > 0
+                && typeof params?.password === 'string' && params.password.length > 0;
+            if (hasInlineCreds || params?.serverUrl || params?.updateServerUrl) {
+                try {
+                    directCtx = await resolveDirectCredentialUpdateContext(state, params);
+                } catch (credErr) {
+                    if (credErr?.authRejected || credErr?.status === 401 || credErr?.status === 403) {
+                        return {
+                            current: STUDIO_VERSION,
+                            latest: null,
+                            url: null,
+                            download: null,
+                            notes: null,
+                            status: 'unauthenticated',
+                            code: credErr.code || 'invalid_credentials',
+                            httpStatus: credErr.status || 401,
+                            message: credErr.message || '账号或密码错误，无法检查或下载更新。',
+                            edition: EFFECTIVE_EDITION,
+                            asset: null
+                        };
+                    }
+                    return {
+                        current: STUDIO_VERSION,
+                        latest: null,
+                        url: null,
+                        download: null,
+                        notes: null,
+                        status: 'unreachable',
+                        code: credErr?.code || 'update_unreachable',
+                        message: credErr?.message || '无法连接更新服务器',
+                        edition: EFFECTIVE_EDITION,
+                        asset: null
+                    };
+                }
+            }
+            if (!directCtx.authOverride && !hasAuthenticatedUpdateSession(state, directCtx.cfg?.serverUrl)) {
                 return {
                     current: STUDIO_VERSION,
                     latest: null,
@@ -18942,14 +19098,16 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                     notes: null,
                     status: 'unauthenticated',
                     code: 'update_auth_required',
-                    message: '未认证：请先登录云端账号后再检查与下载更新。',
+                    message: '未认证：请先登录云端账号（或输入正确账号密码免敲门）后再检查与下载更新。',
                     edition: EFFECTIVE_EDITION,
                     asset: null
                 };
             }
             try {
                 const res = await getAdminAppUpdater().checkUpdate({
-                    allowAutoKnock: params?.allowAutoKnock !== false
+                    allowAutoKnock: hasInlineCreds ? false : params?.allowAutoKnock !== false,
+                    authOverride: directCtx.authOverride,
+                    configOverride: directCtx.cfg
                 });
                 if (res?.status === 'unreachable' || res?.httpStatus === 403) {
                     getAdminTelemetry().capture({
@@ -18981,15 +19139,38 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
             if (CLOUD_MODE) {
                 throw new RpcError(400, '云端后端模式请使用网关热更新接口。', 'cloud_mode_unsupported');
             }
-            if (!hasAuthenticatedUpdateSession(state)) {
+            let directCtx = { cfg: normalizeServerCloudConfig(state?.cloudConfig || {}), authOverride: null };
+            const hasInlineCreds = typeof params?.username === 'string' && params.username.trim().length > 0
+                && typeof params?.password === 'string' && params.password.length > 0;
+            if (hasInlineCreds || params?.serverUrl || params?.updateServerUrl) {
+                try {
+                    directCtx = await resolveDirectCredentialUpdateContext(state, params);
+                } catch (credErr) {
+                    const errStatus = credErr?.status || (credErr?.authRejected ? 401 : 502);
+                    const rpcErr = new RpcError(
+                        errStatus,
+                        credErr?.message || '账号或密码错误，无法下载安装更新。',
+                        credErr?.code || 'invalid_credentials'
+                    );
+                    if (errStatus === 401 || errStatus === 403) {
+                        rpcErr.__telemetryCaptured = true;
+                    }
+                    throw rpcErr;
+                }
+            }
+            if (!directCtx.authOverride && !hasAuthenticatedUpdateSession(state, directCtx.cfg?.serverUrl)) {
                 throw new RpcError(
                     401,
-                    '未认证：请先登录云端账号后再下载安装更新。',
+                    '未认证：请先登录云端账号（或输入正确账号密码免敲门）后再下载安装更新。',
                     'update_auth_required'
                 );
             }
             try {
-                return await getAdminAppUpdater().installUpdate();
+                return await getAdminAppUpdater().installUpdate({
+                    allowAutoKnock: hasInlineCreds ? false : true,
+                    authOverride: directCtx.authOverride,
+                    configOverride: directCtx.cfg
+                });
             } catch (err) {
                 if (err?.code === 'update_in_progress') {
                     if (err && typeof err === 'object') {
@@ -21905,7 +22086,7 @@ if res.returncode != 0:
         }
 
         case 'cloud_get_config': {
-            const cfg = normalizeCloudConfig(state.cloudConfig || {});
+            const cfg = normalizeServerCloudConfig(state.cloudConfig || {});
             const parsed = decodeKnockToken(cfg.knockToken);
             return {
                 ...cfg,
@@ -21917,12 +22098,27 @@ if res.returncode != 0:
         }
 
         case 'cloud_save_config': {
-            const prev = normalizeCloudConfig(state.cloudConfig || {});
-            const next = normalizeCloudConfig({
-                ...prev,
-                ...(params?.config && typeof params.config === 'object' ? params.config : params),
-                serverUrlUserSet: true
-            });
+            const prev = normalizeServerCloudConfig(state.cloudConfig || {});
+            const incoming = (params?.config && typeof params.config === 'object') ? params.config : (params || {});
+            const rawPatch = { ...incoming };
+            if (typeof rawPatch.serverUrl === 'string' && rawPatch.serverUrl.trim()) {
+                const parsedInput = normalizeUserServerInput(rawPatch.serverUrl);
+                rawPatch.serverUrl = parsedInput.serverUrl;
+                if (parsedInput.knockToken && !rawPatch.knockToken) {
+                    rawPatch.knockToken = parsedInput.knockToken;
+                }
+            }
+            const next = normalizeServerCloudConfig(
+                {
+                    ...prev,
+                    ...rawPatch,
+                    serverUrlUserSet: true
+                },
+                {
+                    previousServerUrl: prev.serverUrl,
+                    previousPin: prev.tlsFingerprintSha256
+                }
+            );
             if (prev.serverUrl && next.serverUrl && prev.serverUrl !== next.serverUrl) {
                 const prevCookie = getCloudSyncSessionCookie(prev.serverUrl);
                 if (prevCookie) {
@@ -21943,11 +22139,18 @@ if res.returncode != 0:
         }
 
         case 'cloud_probe': {
-            const cfg = normalizeCloudConfig({
-                ...(state.cloudConfig || {}),
-                ...(params?.serverUrl ? { serverUrl: params.serverUrl } : {}),
-                ...(params?.tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256: params.tlsFingerprintSha256 } : {})
-            });
+            const prev = normalizeServerCloudConfig(state.cloudConfig || {});
+            const cfg = normalizeServerCloudConfig(
+                {
+                    ...prev,
+                    ...(params?.serverUrl ? { serverUrl: params.serverUrl } : {}),
+                    ...(params?.tlsFingerprintSha256 !== undefined ? { tlsFingerprintSha256: params.tlsFingerprintSha256 } : {})
+                },
+                {
+                    previousServerUrl: prev.serverUrl,
+                    previousPin: prev.tlsFingerprintSha256
+                }
+            );
             const health = await probeCloudHealth(cfg.serverUrl, {
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256
             });
@@ -21960,6 +22163,7 @@ if res.returncode != 0:
             if (lockedByAdminGate) {
                 cfg = resolveAdminGateLoginCloudConfig(state, params).cfg;
             } else {
+                const prev = normalizeServerCloudConfig(state.cloudConfig || {});
                 const rawOverride = {};
                 if (params?.serverUrl) {
                     const parsedInput = normalizeUserServerInput(params.serverUrl);
@@ -21976,10 +22180,16 @@ if res.returncode != 0:
                 if (params?.tlsFingerprintSha256 !== undefined) {
                     rawOverride.tlsFingerprintSha256 = params.tlsFingerprintSha256;
                 }
-                cfg = normalizeCloudConfig({
-                    ...(state.cloudConfig || {}),
-                    ...rawOverride
-                });
+                cfg = normalizeServerCloudConfig(
+                    {
+                        ...prev,
+                        ...rawOverride
+                    },
+                    {
+                        previousServerUrl: prev.serverUrl,
+                        previousPin: prev.tlsFingerprintSha256
+                    }
+                );
             }
             const parsed = decodeKnockToken(cfg.knockToken);
             const host = parsed?.host || (!lockedByAdminGate ? String(params?.host || '').trim() : '');
@@ -25190,7 +25400,7 @@ const server = http.createServer(async (req, res) => {
         // and the Cloud Gateway itself enforces full user/admin RBAC on every request — so both
         // User Mode (non-admin accounts) and Admin Mode can authenticate through it.
         const state = loadState();
-        const cloudCfg = normalizeCloudConfig(state.cloudConfig || {});
+        const cloudCfg = normalizeServerCloudConfig(state.cloudConfig || {});
         proxyCloudHttpRequest(req, res, {
             serverUrl: cloudCfg.serverUrl,
             tlsFingerprintSha256: cloudCfg.tlsFingerprintSha256,
@@ -25307,8 +25517,17 @@ const server = http.createServer(async (req, res) => {
                 try {
                     const isAccountRpc = String(rpcMethod || '').startsWith('accounts_')
                         || INTERNAL_VAULT_RPC_METHODS.has(rpcMethod);
-                    const telemetryParams = (rpcMethod === 'cloud_sync_login' || rpcMethod === 'admin_gate_login')
-                        ? { username: rpcParams?.username || null, password: '[redacted]' }
+                    const telemetryParams = (
+                        rpcMethod === 'cloud_sync_login'
+                        || rpcMethod === 'admin_gate_login'
+                        || rpcMethod === 'check_update'
+                        || rpcMethod === 'install_update'
+                    )
+                        ? {
+                            serverUrl: rpcParams?.serverUrl || null,
+                            username: rpcParams?.username || null,
+                            password: rpcParams?.password ? '[redacted]' : null
+                        }
                         : INTERNAL_VAULT_RPC_METHODS.has(rpcMethod)
                             ? {
                                 sessionId: rpcParams?.sessionId || null,
@@ -25386,12 +25605,19 @@ server.on('upgrade', (req, socket, head) => {
         const reqUrl = new URL(req.url || '/', `http://${HOST}:${activePort}`);
         if (reqUrl.pathname.startsWith('/cloud-proxy/')) {
             const state = loadState();
+            const cloudCfg = normalizeServerCloudConfig(state.cloudConfig || {});
             if (isAdminGateEnabled() && !getValidAdminGateSession(state)) {
-                socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
-                socket.destroy();
-                return;
+                const storedUserCookie = getCloudSyncSessionCookie(cloudCfg.serverUrl);
+                const reqCookiePair = extractCookiePairFromCookieHeader(String(req.headers.cookie || ''));
+                const hasValidUserCookie = Boolean(
+                    storedUserCookie || (reqCookiePair && !staleCloudProxyCookies.has(reqCookiePair))
+                );
+                if (!hasValidUserCookie) {
+                    socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+                    socket.destroy();
+                    return;
+                }
             }
-            const cloudCfg = normalizeCloudConfig(state.cloudConfig || {});
             proxyCloudWebSocketUpgrade(req, socket, head, {
                 serverUrl: cloudCfg.serverUrl,
                 tlsFingerprintSha256: cloudCfg.tlsFingerprintSha256,

@@ -24,6 +24,11 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const desktopDir = path.resolve(__dirname, '..');
 const tauriDir = path.join(desktopDir, 'src-tauri');
+if (process.env.CAMOUFOX_CARGO_TARGET_DIR) {
+    process.env.CARGO_TARGET_DIR = process.env.CAMOUFOX_CARGO_TARGET_DIR;
+} else if (!process.env.CARGO_TARGET_DIR || process.env.CARGO_TARGET_DIR.includes('super-ai-tools')) {
+    process.env.CARGO_TARGET_DIR = path.join(tauriDir, 'target');
+}
 const ADMIN_BUNDLE_SPEC = Object.freeze({
     productName: 'Camoufox Studio',
     identifier: 'dev.camoufox.studio',
@@ -110,12 +115,13 @@ function parseArgs(argv) {
     if (!opts.profileTag && preset) opts.profileTag = preset.tag;
     opts.resolvedPreset = preset ? preset.tag : (opts.serverUrl === CLOUD_TARGET_PRESETS.vpn1.serverUrl ? 'vpn1' : 'tp5');
 
-    if (!opts.knockToken && preset && opts.autoKnockToken) {
+    const autoKnockPreset = preset || (opts.serverUrl === CLOUD_TARGET_PRESETS.tp5.serverUrl ? CLOUD_TARGET_PRESETS.tp5 : null);
+    if (!opts.knockToken && autoKnockPreset && opts.autoKnockToken && !opts.dryRun) {
         try {
-            opts.knockToken = fetchKnockTokenFromPreset(preset);
-            opts.knockTokenSource = `ssh:${preset.tag}`;
+            opts.knockToken = fetchKnockTokenFromPreset(autoKnockPreset);
+            opts.knockTokenSource = `ssh:${autoKnockPreset.tag}`;
         } catch (err) {
-            console.warn(`[build-editions] Warning: could not auto-fetch knock token from ${preset.tag} via SSH (${err?.message || err}); pass --knock-token explicitly if needed.`);
+            console.warn(`[build-editions] Warning: could not auto-fetch knock token from ${autoKnockPreset.tag} via SSH (${err?.message || err}); pass --knock-token explicitly if needed.`);
         }
     } else if (opts.knockToken) {
         opts.knockTokenSource = 'arg/env';

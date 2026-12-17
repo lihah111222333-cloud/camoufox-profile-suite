@@ -155,6 +155,154 @@ function buildAuthHeaders(auth = {}) {
     return out;
 }
 
+export function deriveKnockFreeUpdateServerUrl(serverUrl, explicitUpdateUrl = '') {
+    const explicit = String(explicitUpdateUrl || process.env.CAMOUFOX_CLOUD_UPDATE_URL || '').trim().replace(/\/+$/, '');
+    if (explicit) return explicit;
+    const trimmed = String(serverUrl || '').trim().replace(/\/+$/, '');
+    if (!trimmed) return '';
+    try {
+        const parsed = new URL(trimmed);
+        if (parsed.port === '8443') {
+            parsed.port = '8444';
+            return parsed.origin;
+        }
+        if (parsed.port === '9443') {
+            parsed.port = '9444';
+            return parsed.origin;
+        }
+    } catch {
+        // ignore invalid URL
+    }
+    return '';
+}
+
+function postCloudJson(urlString, bodyObj, { tlsFingerprintSha256 = '', timeoutMs = 8_000, auth = null } = {}) {
+    return new Promise((resolve, reject) => {
+        let parsed;
+        try {
+            parsed = new URL(urlString);
+        } catch (err) {
+            reject(err);
+            return;
+        }
+        const payloadBuf = Buffer.from(JSON.stringify(bodyObj || {}), 'utf8');
+        const effectiveTimeoutMs = Math.max(100, Number(timeoutMs) || 8_000);
+        const { opts, transport } = buildTlsRequestOptions(parsed, {
+            tlsFingerprintSha256,
+            method: 'POST',
+            timeoutMs: effectiveTimeoutMs,
+            headers: {
+                ...buildAuthHeaders(auth),
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': String(payloadBuf.length)
+            }
+        });
+        let settled = false;
+        let hardTimer = null;
+        const finish = (fn, val) => {
+            if (settled) return;
+            settled = true;
+            if (hardTimer) {
+                clearTimeout(hardTimer);
+                hardTimer = null;
+            }
+            fn(val);
+        };
+        const req = transport.request(opts, (res) => {
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+                const text = Buffer.concat(chunks).toString('utf8');
+                let json = null;
+                try { json = JSON.parse(text); } catch {}
+                finish(resolve, { status: res.statusCode || 0, json, text });
+            });
+            res.on('error', (err) => finish(reject, err));
+        });
+        const triggerTimeout = () => {
+            const toErr = Object.assign(new Error('连接云端更新服务器超时'), {
+                code: 'ETIMEDOUT',
+                stage: 'updater-auth',
+                timeoutMs: effectiveTimeoutMs
+            });
+            try { req.destroy(toErr); } catch {}
+            finish(reject, toErr);
+        };
+        hardTimer = setTimeout(triggerTimeout, effectiveTimeoutMs + 50);
+        hardTimer.unref?.();
+        req.on('timeout', triggerTimeout);
+        req.on('error', (err) => finish(reject, err));
+        req.write(payloadBuf);
+        req.end();
+    });
+}
+
+export async function authenticateCloudUpdateCredentials(
+    serverUrl,
+    {
+        username,
+        password,
+        tlsFingerprintSha256 = '',
+        updateServerUrl = '',
+        timeoutMs = 6_000
+    } = {}
+) {
+    const cleanServer = String(serverUrl || '').trim().replace(/\/+$/, '');
+    if (!cleanServer) {
+        throw Object.assign(new Error('未配置云端更新服务器地址。'), { status: 400, code: 'invalid_server_url' });
+    }
+    const cleanUser = String(username || '').trim();
+    const rawPass = String(password ?? '');
+    if (!cleanUser || !rawPass) {
+        throw Object.assign(new Error('请输入账号和密码。'), { status: 400, code: 'missing_credentials' });
+    }
+    const knockFreeBase = deriveKnockFreeUpdateServerUrl(cleanServer, updateServerUrl);
+    const candidates = knockFreeBase && knockFreeBase !== cleanServer
+        ? [knockFreeBase, cleanServer]
+        : [cleanServer];
+
+    let lastNetErr = null;
+    for (const baseUrl of candidates) {
+        try {
+            const resp = await postCloudJson(
+                `${baseUrl}/api/releases/auth`,
+                { username: cleanUser, password: rawPass },
+                { tlsFingerprintSha256, timeoutMs }
+            );
+            if (resp.status === 404 && baseUrl !== cleanServer) {
+                continue;
+            }
+            if (resp.status === 200 && resp.json?.ok && resp.json?.updateToken) {
+                return {
+                    ok: true,
+                    baseUrl,
+                    updateToken: String(resp.json.updateToken),
+                    expiresAt: resp.json.expiresAt || null,
+                    user: resp.json.user || { username: cleanUser }
+                };
+            }
+            const errMsg = resp.json?.error
+                || (resp.status === 401
+                    ? '账号或密码错误，无法检查或下载更新。'
+                    : `更新认证失败 (HTTP ${resp.status || 0})`);
+            throw Object.assign(new Error(errMsg), {
+                status: resp.status || 401,
+                code: resp.json?.code || (resp.status === 401 ? 'invalid_credentials' : 'update_auth_failed'),
+                authRejected: true
+            });
+        } catch (err) {
+            if (err?.authRejected || err?.code === 'ERR_TLS_PIN_MISMATCH' || err?.code === 'ERR_INVALID_TLS_FINGERPRINT') {
+                throw err;
+            }
+            lastNetErr = err;
+        }
+    }
+    throw Object.assign(
+        new Error(`无法连接更新服务器：${lastNetErr?.message || '网络不可达'}`),
+        { status: 502, code: 'update_unreachable', cause: lastNetErr }
+    );
+}
+
 function fetchCloudJson(urlString, { tlsFingerprintSha256 = '', timeoutMs = 8_000, auth = null } = {}) {
     return new Promise((resolve, reject) => {
         let parsed;
@@ -1403,11 +1551,10 @@ export function createDesktopAppUpdater({
         return { ...progress };
     }
 
-    function resolveAuthContext(serverUrl = '') {
-        let raw = null;
-        if (typeof getAuthCredentials === 'function') {
-            raw = getAuthCredentials(serverUrl);
-        }
+    function resolveAuthContext(serverUrl = '', authOverride = null) {
+        const raw = (authOverride && typeof authOverride === 'object')
+            ? authOverride
+            : (typeof getAuthCredentials === 'function' ? getAuthCredentials(serverUrl) : null);
         const cookie = typeof raw === 'string'
             ? raw.trim()
             : (typeof raw?.cookie === 'string' ? raw.cookie.trim() : '');
@@ -1416,8 +1563,12 @@ export function createDesktopAppUpdater({
         return { cookie, bearerToken, hasAuth };
     }
 
-    async function checkUpdate({ allowAutoKnock = true } = {}) {
-        const cfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
+    async function checkUpdate({ allowAutoKnock = true, authOverride = null, configOverride = null } = {}) {
+        const rawCfg = configOverride || (getCloudConfig ? getCloudConfig() : {});
+        const cfg = {
+            ...normalizeCloudConfig(rawCfg),
+            ...(rawCfg?.updateServerUrl ? { updateServerUrl: String(rawCfg.updateServerUrl).trim() } : {})
+        };
         const serverUrl = cfg.serverUrl;
         if (!serverUrl) {
             return {
@@ -1433,7 +1584,7 @@ export function createDesktopAppUpdater({
             };
         }
 
-        const auth = resolveAuthContext(serverUrl);
+        const auth = resolveAuthContext(serverUrl, authOverride);
         if (requireAuth && !auth.hasAuth) {
             cachedCheck = null;
             return {
@@ -1450,32 +1601,29 @@ export function createDesktopAppUpdater({
             };
         }
 
-        const latestUrl = `${serverUrl}/api/releases/latest?edition=${encodeURIComponent(cleanEdition)}`;
+        const knockFreeBaseUrl = deriveKnockFreeUpdateServerUrl(serverUrl, cfg.updateServerUrl);
+        let effectiveBaseUrl = serverUrl;
         let resp = null;
-        try {
-            resp = await fetchCloudJson(latestUrl, {
-                tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                timeoutMs: 6_000,
-                auth
-            });
-        } catch (err) {
-            // If stealth-locked and we have a knock token, knock once automatically and retry
-            const parsedToken = allowAutoKnock ? decodeKnockToken(cfg.knockToken) : null;
-            if (parsedToken) {
-                try {
-                    await sendCloudKnockSequence({
-                        host: parsedToken.host,
-                        ports: parsedToken.ports,
-                        secret: parsedToken.secret,
-                        delayMs: 100
-                    });
-                    await new Promise((r) => setTimeout(r, 200));
-                    resp = await fetchCloudJson(latestUrl, {
+        let primaryErr = null;
+
+        // 1) Prefer the knock-free authenticated update listener (:8444) so valid credentials/sessions
+        //    never require port knocking even when :8443 is stealth-locked.
+        if (knockFreeBaseUrl && knockFreeBaseUrl !== serverUrl) {
+            try {
+                const kfResp = await fetchCloudJson(
+                    `${knockFreeBaseUrl}/api/releases/latest?edition=${encodeURIComponent(cleanEdition)}`,
+                    {
                         tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                        timeoutMs: 6_000,
+                        timeoutMs: 5_000,
                         auth
-                    });
-                } catch (retryErr) {
+                    }
+                );
+                if (kfResp && kfResp.status !== 404) {
+                    resp = kfResp;
+                    effectiveBaseUrl = knockFreeBaseUrl;
+                }
+            } catch (kfErr) {
+                if (kfErr?.code === 'ERR_TLS_PIN_MISMATCH' || kfErr?.code === 'ERR_INVALID_TLS_FINGERPRINT') {
                     return {
                         current: currentVersion,
                         latest: null,
@@ -1483,23 +1631,68 @@ export function createDesktopAppUpdater({
                         download: null,
                         notes: null,
                         status: 'unreachable',
-                        message: `无法连接更新服务器：${retryErr?.message || err?.message || '网络不可达'}`,
+                        message: `无法连接更新服务器：${kfErr.message}`,
                         edition: cleanEdition,
                         asset: null
                     };
                 }
-            } else {
-                return {
-                    current: currentVersion,
-                    latest: null,
-                    url: null,
-                    download: null,
-                    notes: null,
-                    status: 'unreachable',
-                    message: `无法连接更新服务器（可能尚未敲门放行）：${err?.message || '超时'}`,
-                    edition: cleanEdition,
-                    asset: null
-                };
+                primaryErr = kfErr;
+            }
+        }
+
+        // 2) Fallback to main gateway URL (:8443) for single-port gateways / tests
+        if (!resp) {
+            const latestUrl = `${serverUrl}/api/releases/latest?edition=${encodeURIComponent(cleanEdition)}`;
+            try {
+                resp = await fetchCloudJson(latestUrl, {
+                    tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                    timeoutMs: 6_000,
+                    auth
+                });
+                effectiveBaseUrl = serverUrl;
+            } catch (err) {
+                const parsedToken = allowAutoKnock ? decodeKnockToken(cfg.knockToken) : null;
+                if (parsedToken) {
+                    try {
+                        await sendCloudKnockSequence({
+                            host: parsedToken.host,
+                            ports: parsedToken.ports,
+                            secret: parsedToken.secret,
+                            delayMs: 100
+                        });
+                        await new Promise((r) => setTimeout(r, 200));
+                        resp = await fetchCloudJson(latestUrl, {
+                            tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                            timeoutMs: 6_000,
+                            auth
+                        });
+                        effectiveBaseUrl = serverUrl;
+                    } catch (retryErr) {
+                        return {
+                            current: currentVersion,
+                            latest: null,
+                            url: null,
+                            download: null,
+                            notes: null,
+                            status: 'unreachable',
+                            message: `无法连接更新服务器：${retryErr?.message || err?.message || primaryErr?.message || '网络不可达'}`,
+                            edition: cleanEdition,
+                            asset: null
+                        };
+                    }
+                } else {
+                    return {
+                        current: currentVersion,
+                        latest: null,
+                        url: null,
+                        download: null,
+                        notes: null,
+                        status: 'unreachable',
+                        message: `无法连接更新服务器：${err?.message || primaryErr?.message || '超时'}`,
+                        edition: cleanEdition,
+                        asset: null
+                    };
+                }
             }
         }
 
@@ -1556,7 +1749,7 @@ export function createDesktopAppUpdater({
 
         const asset = selectAssetFromRelease(release, platformKey);
         const newer = compareSemver(release.version, currentVersion) > 0;
-        const downloadUrl = asset?.downloadPath ? `${serverUrl}${asset.downloadPath}` : null;
+        const downloadUrl = asset?.downloadPath ? `${effectiveBaseUrl}${asset.downloadPath}` : null;
         const result = {
             current: currentVersion,
             latest: release.version,
@@ -1579,7 +1772,7 @@ export function createDesktopAppUpdater({
         return result;
     }
 
-    async function runInstallUpdate() {
+    async function runInstallUpdate({ authOverride = null, configOverride = null, allowAutoKnock = true } = {}) {
         setProgress({
             stage: 'checking',
             received: 0,
@@ -1593,15 +1786,19 @@ export function createDesktopAppUpdater({
         let partPath = '';
         let mountedPoint = '';
         try {
-            const preCfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
-            const preAuth = resolveAuthContext(preCfg.serverUrl);
+            const rawPreCfg = configOverride || (getCloudConfig ? getCloudConfig() : {});
+            const preCfg = {
+                ...normalizeCloudConfig(rawPreCfg),
+                ...(rawPreCfg?.updateServerUrl ? { updateServerUrl: String(rawPreCfg.updateServerUrl).trim() } : {})
+            };
+            const preAuth = resolveAuthContext(preCfg.serverUrl, authOverride);
             if (requireAuth && !preAuth.hasAuth) {
                 throw Object.assign(
                     new Error('未认证：请先登录云端账号后再下载安装更新。'),
                     { status: 401, code: 'update_auth_required' }
                 );
             }
-            const check = await checkUpdate({ allowAutoKnock: true });
+            const check = await checkUpdate({ allowAutoKnock, authOverride, configOverride: preCfg });
             if (check.status === 'unauthenticated') {
                 throw Object.assign(
                     new Error(check.message || '未登录或认证已失效，请先登录账号后再更新。'),
@@ -1624,8 +1821,12 @@ export function createDesktopAppUpdater({
                 || !/^[a-f0-9]{64}$/i.test(asset.sha256 || ''))) {
                 throw new Error('更新清单缺少有效的受保护下载路径或 SHA-256。');
             }
-            const cfg = normalizeCloudConfig(getCloudConfig ? getCloudConfig() : {});
-            const auth = resolveAuthContext(cfg.serverUrl);
+            const rawCfg = configOverride || (getCloudConfig ? getCloudConfig() : {});
+            const cfg = {
+                ...normalizeCloudConfig(rawCfg),
+                ...(rawCfg?.updateServerUrl ? { updateServerUrl: String(rawCfg.updateServerUrl).trim() } : {})
+            };
+            const auth = resolveAuthContext(cfg.serverUrl, authOverride);
             if (requireAuth && !auth.hasAuth) {
                 throw Object.assign(
                     new Error('未认证：请先登录云端账号后再下载安装更新。'),
@@ -1876,7 +2077,7 @@ export function createDesktopAppUpdater({
         }
     }
 
-    async function installUpdate() {
+    async function installUpdate(installOpts = {}) {
         if (inFlightPromise) {
             if (
                 progress.stage === 'downloading'
@@ -1896,7 +2097,7 @@ export function createDesktopAppUpdater({
             );
         }
 
-        const promise = runInstallUpdate().finally(() => {
+        const promise = runInstallUpdate(installOpts).finally(() => {
             if (inFlightPromise === promise) {
                 inFlightPromise = null;
             }
