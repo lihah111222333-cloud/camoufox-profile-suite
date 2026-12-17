@@ -1,0 +1,367 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+process.env.NODE_ENV = 'test';
+process.env.CAMOUFOX_TEST_MODE = '1';
+
+const { __serverTestHooks } = await import('../fingerprint/desktop/server.mjs');
+const {
+    createProfile,
+    setCamoufoxModule,
+    startProfile,
+    stopAllActiveProfiles,
+    stopProfile,
+    unregisterProcessCleanupHooks
+} = await import('../fingerprint/src/camoufox/client.js');
+
+const {
+    buildVaultEphemeralProfileLaunchConfig,
+    parseVaultProxyForNetd,
+    resolveVaultEffectiveExitGeo,
+    recoverDeadVaultProfileLease,
+    handleVaultSessionRpc,
+    stopAllEphemeralVaultSessions,
+    setVaultProfileFactoryForTests,
+    setVaultNetworkEngineFactoryForTests,
+    setAdminTelemetryForTests
+} = __serverTestHooks;
+
+test('Vault proxy override follows exit IP timezone/country/locale/WebRTC while keeping geoip: false', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-vault-ip-follow-'));
+    try {
+        const vietnamSignupSpec = {
+            id: 'acct-ec9db017ab7a',
+            profileId: 'acct-ec9db017ab7a',
+            os: 'windows',
+            presetId: 'win-lunar-lake-ultra7-258v-32g',
+            timezoneId: 'Asia/Ho_Chi_Minh',
+            resolvedTimezoneId: 'Asia/Ho_Chi_Minh',
+            locale: ['vi-VN', 'vi'],
+            resolvedLocale: 'vi-VN',
+            resolvedLanguages: ['vi-VN', 'vi'],
+            country: 'VN',
+            webrtc_ip: '171.225.193.140',
+            resolvedGeolocation: {
+                country: 'VN',
+                city: 'Ho Chi Minh City',
+                latitude: 10.8231,
+                longitude: 106.6297,
+                accuracy: 35
+            },
+            proxy: {
+                server: 'socks5://relay.cnetios.cc:11001',
+                username: 'scanner+F2LSD9YZHFXY',
+                password: 'secret'
+            }
+        };
+
+        const usProxyOverride = {
+            server: 'socks5://128.241.28.197:35701',
+            username: 'FRjTbtkD',
+            password: 'pw'
+        };
+        const usExitGeo = await resolveVaultEffectiveExitGeo({
+            effectiveProxy: usProxyOverride,
+            proxyGeoHint: {
+                ip: '128.241.28.197',
+                country: 'US',
+                timezone: 'America/Los_Angeles',
+                city: 'Los Angeles',
+                region: 'California'
+            },
+            skipNetworkProbe: true
+        });
+
+        const { profileData, launchOptions } = buildVaultEphemeralProfileLaunchConfig({
+            deviceId: 'acct-ec9db017ab7a',
+            accountId: '3c06003f-7c6e-44e7-aedf-fbfed8d717fa',
+            email: 'hhwa743483@gmail.com',
+            profileSpec: vietnamSignupSpec,
+            proxy: usProxyOverride,
+            proxyGeo: usExitGeo,
+            profilesDir: path.join(tmpDir, 'profiles'),
+            profileDir: path.join(tmpDir, 'profiles', 'acct-ec9db017ab7a'),
+            storageStatePath: path.join(tmpDir, 'profiles', 'acct-ec9db017ab7a', 'storage-state.json')
+        });
+
+        assert.equal(launchOptions.geoip, false, 'geoip auto-probe must stay false');
+        assert.equal(profileData.timezoneId, 'America/Los_Angeles', 'timezoneId must follow US proxy exit IP');
+        assert.equal(profileData.resolvedTimezoneId, 'America/Los_Angeles');
+        assert.equal(launchOptions.timezoneId, 'America/Los_Angeles');
+        assert.equal(launchOptions.env.TZ, 'America/Los_Angeles');
+        assert.equal(profileData.country, 'US');
+        assert.deepEqual(profileData.locale, ['en-US', 'en'], 'locale must switch from vi-VN to US English');
+        assert.equal(profileData.webrtc_ip, '128.241.28.197');
+        assert.equal(profileData.config?.['webrtc:ipv4'], '128.241.28.197');
+        assert.equal(profileData.config?.['network:ipv4Only'], true);
+        assert.equal(profileData.config?.timezone, 'America/Los_Angeles');
+        assert.equal(profileData.resolvedGeolocation?.country, 'US');
+        assert.ok(
+            Math.abs(profileData.resolvedGeolocation.latitude - 34.0522) < 5,
+            `resolvedGeolocation latitude should move from Vietnam to Los Angeles area, got ${profileData.resolvedGeolocation.latitude}`
+        );
+    } finally {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});
+
+test('Vault session routes traffic through local netd (handling UDP + IPv6) and attaches passive browser telemetry', async () => {
+    const tmpStateHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-vault-netd-tel-'));
+    const prevXdg = process.env.XDG_STATE_HOME;
+    process.env.XDG_STATE_HOME = tmpStateHome;
+
+    const netdCalls = [];
+    let netdClosed = 0;
+    const capturedTelemetry = [];
+    const createdProfiles = [];
+
+    const prevTelemetry = setAdminTelemetryForTests({
+        capture(ev) {
+            capturedTelemetry.push(ev);
+        }
+    });
+    const prevNetdFactory = setVaultNetworkEngineFactoryForTests(async (profileId, proxy, netCfg, opts) => {
+        netdCalls.push({ profileId, proxy, netCfg, opts });
+        return {
+            engine: 'xfrpc-netd',
+            kind: 'socks5',
+            host: '127.0.0.1',
+            port: 54321,
+            udpMode: netCfg.udp_mode,
+            dnsMode: 'xfrpc-private-doh+dot-local',
+            async close() {
+                netdClosed += 1;
+            }
+        };
+    });
+
+    let mockContext = null;
+    let mockPage = null;
+    const prevProfileFactory = setVaultProfileFactoryForTests((deviceId, launchOptions, meta) => {
+        mockPage = new EventEmitter();
+        mockPage.url = () => 'https://claude.ai/login';
+        mockPage.isClosed = () => false;
+        mockContext = Object.assign(new EventEmitter(), {
+            pages: () => [mockPage],
+            isClosed: () => false,
+            cookies: async () => [{ name: 'SID', value: 'cookie1', domain: '.google.com', path: '/' }]
+        });
+        const inst = {
+            deviceId,
+            launchOptions,
+            meta,
+            context: mockContext,
+            storageStatePath: meta.storageStatePath,
+            isRunning: () => true,
+            async start() {},
+            async saveStorageState() {},
+            async stop() {}
+        };
+        createdProfiles.push(inst);
+        return inst;
+    });
+
+    try {
+        const parsed = parseVaultProxyForNetd({
+            server: 'socks5h://149.119.186.184:46184',
+            username: 't6Y8Vqxi',
+            password: 'secret'
+        });
+        assert.equal(parsed.kind, 'socks5');
+        assert.equal(parsed.host, '149.119.186.184');
+        assert.equal(parsed.port, 46184);
+        assert.equal(parseVaultProxyForNetd('socks5://127.0.0.1:1080'), null, 'Loopback proxy must not wrap in netd');
+
+        const launchRes = await handleVaultSessionRpc('vault_session_launch', {
+            sessionId: 'vs-netd-claude-1',
+            accountId: '662565f1-15c7-4196-8889-0ae2083c31cd',
+            deviceId: 'acct-c6649525b98c',
+            email: 'bzkx291798@gmail.com',
+            display: ':61',
+            profileSpec: {
+                id: 'acct-c6649525b98c',
+                os: 'windows',
+                timezoneId: 'Asia/Ho_Chi_Minh'
+            },
+            storageState: { cookies: [{ name: 'SID', value: 'v1', domain: '.google.com', path: '/' }], origins: [] },
+            proxy: {
+                type: 'socks5',
+                host: '149.119.186.184',
+                port: 46184,
+                username: 't6Y8Vqxi',
+                password: 'secret'
+            },
+            proxyGeo: {
+                ip: '149.119.186.184',
+                country: 'US',
+                timezone: 'America/Chicago',
+                city: 'Houston'
+            }
+        });
+
+        assert.equal(launchRes.ok, true);
+        assert.equal(netdCalls.length, 1, 'Vault session MUST start local netd engine');
+        assert.equal(netdCalls[0].netCfg.engine, 'xfrpc-netd');
+        assert.equal(netdCalls[0].netCfg.egress, 'v4', 'netd MUST enforce IPv4-only egress');
+        assert.equal(netdCalls[0].netCfg.ipv4_only, true);
+        assert.equal(netdCalls[0].netCfg.udp_mode, 'socks5-udp', 'netd MUST handle SOCKS5 UDP');
+        assert.equal(
+            createdProfiles[0].launchOptions.proxy.server,
+            'socks5://127.0.0.1:54321',
+            'Browser MUST connect exclusively to local netd loopback endpoint'
+        );
+        assert.equal(createdProfiles[0].launchOptions.timezoneId, 'America/Chicago');
+
+        // Emit passive HTTP 403 on claude.ai page and netd anomaly -> verify telemetry observer captures both
+        mockPage.emit('response', {
+            url: () => 'https://claude.ai/login?secret=should_strip',
+            status: () => 403,
+            statusText: () => 'Forbidden',
+            request: () => ({
+                method: () => 'GET',
+                resourceType: () => 'document'
+            })
+        });
+        netdCalls[0].opts.onNetAnomaly({
+            source: 'netd',
+            stage: 'socks5',
+            reason: 'udp_associate_rejected',
+            message: 'SOCKS5 UDP associate rejected'
+        });
+
+        assert.ok(
+            capturedTelemetry.some((e) => e.category === 'browser-net-error' && e.message.includes('403') && e.message.includes('claude.ai/login')),
+            'Passive telemetry observer must report claude.ai HTTP 403 without query secrets'
+        );
+        assert.ok(
+            capturedTelemetry.some((e) => e.category === 'net-anomaly'),
+            'netd anomalies must forward to telemetry observer'
+        );
+
+        await handleVaultSessionRpc('vault_session_stop', { sessionId: 'vs-netd-claude-1' });
+        assert.equal(netdClosed, 1, 'Stopping vault session MUST close local netd engine');
+    } finally {
+        await stopAllEphemeralVaultSessions();
+        setVaultProfileFactoryForTests(prevProfileFactory);
+        setVaultNetworkEngineFactoryForTests(prevNetdFactory);
+        if (typeof prevTelemetry === 'function') prevTelemetry();
+        else setAdminTelemetryForTests(prevTelemetry);
+        if (prevXdg === undefined) delete process.env.XDG_STATE_HOME;
+        else process.env.XDG_STATE_HOME = prevXdg;
+        fs.rmSync(tmpStateHome, { recursive: true, force: true });
+    }
+});
+
+test('Interactive window close with allowUserWindowClose: true releases lease cleanly & dead PID lease auto-recovers', async (t) => {
+    const tmpDir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'cfx-vault-close-lease-'));
+    const profilesDir = path.join(tmpDir, 'profiles');
+    fs.mkdirSync(profilesDir, { recursive: true, mode: 0o700 });
+
+    const browsers = [];
+    setCamoufoxModule({
+        async Camoufox() {
+            let connected = true;
+            let ctx = null;
+            const browser = Object.assign(new EventEmitter(), {
+                isConnected: () => connected,
+                simulateUserWindowClose() {
+                    connected = false;
+                    browser.emit('disconnected');
+                },
+                async close() {
+                    connected = false;
+                    await ctx?.close();
+                    browser.emit('disconnected');
+                },
+                async newContext() {
+                    let closed = false;
+                    const page = Object.assign(new EventEmitter(), {
+                        context: () => ctx,
+                        isClosed: () => closed,
+                        url: () => 'about:blank'
+                    });
+                    ctx = Object.assign(new EventEmitter(), {
+                        browser: () => browser,
+                        pages: () => [page],
+                        isClosed: () => closed,
+                        storageState: async () => ({ cookies: [], origins: [] }),
+                        async close() {
+                            if (closed) return;
+                            closed = true;
+                            ctx.emit('close');
+                        }
+                    });
+                    return ctx;
+                }
+            });
+            browsers.push(browser);
+            return browser;
+        }
+    });
+
+    t.after(async () => {
+        await stopAllActiveProfiles();
+        unregisterProcessCleanupHooks();
+        setCamoufoxModule();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    const profileId = 'acct-close-reopen-01';
+    await createProfile('fixture', null, {
+        profilesDir,
+        profileId,
+        enablePortScanProtection: false
+    });
+
+    const opts = {
+        profilesDir,
+        enablePortScanProtection: false,
+        useSharedBrowser: false,
+        recordTraffic: false,
+        recordHar: false,
+        sslKeyLog: false,
+        neckoMozLog: false,
+        allowUserWindowClose: true
+    };
+
+    // 1. Launch, simulate OS window close (disconnect before stop), stop, and immediately relaunch in same process
+    await startProfile(profileId, opts);
+    browsers[0].simulateUserWindowClose();
+    await stopProfile(profileId, opts);
+    assert.equal(
+        fs.existsSync(path.join(profilesDir, '.camoufox-leases~', profileId)),
+        false,
+        'Interactive window close without native log capture must release profile lease cleanly'
+    );
+
+    // Immediate relaunch in the same long-lived Studio daemon process MUST NOT throw ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED
+    const relaunched = await startProfile(profileId, opts);
+    assert.ok(relaunched?.context, 'Immediate relaunch must succeed without ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED');
+    assert.equal(await stopProfile(profileId, opts), true);
+
+    // 2. Dead PID lease directory with ~native-exit-unconfirmed is recovered safely, while live PID is preserved
+    const exited = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' });
+    const deadPid = Number(exited.stdout.trim());
+    const leaseDir = path.join(profilesDir, '.camoufox-leases~', profileId);
+    fs.mkdirSync(leaseDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leaseDir, `${deadPid}-11111111-1111-1111-1111-111111111111`), 'dead\n', { mode: 0o600 });
+    fs.writeFileSync(path.join(leaseDir, '~native-exit-unconfirmed'), '', { mode: 0o600 });
+
+    const deadRecovery = recoverDeadVaultProfileLease(profileId, profilesDir);
+    assert.equal(deadRecovery.recovered, true);
+    assert.equal(fs.existsSync(leaseDir), false);
+
+    // Live PID must never be forcibly removed
+    fs.mkdirSync(leaseDir, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(leaseDir, `${process.pid}-22222222-2222-2222-2222-222222222222`), 'live\n', { mode: 0o600 });
+    const liveCheck = recoverDeadVaultProfileLease(profileId, profilesDir);
+    assert.equal(liveCheck.recovered, false);
+    assert.equal(liveCheck.reason, 'active_owner');
+    assert.equal(fs.existsSync(leaseDir), true);
+    fs.rmSync(leaseDir, { recursive: true, force: true });
+});

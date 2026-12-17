@@ -2066,6 +2066,7 @@ export async function startProfile(requestedProfileId, options = {}, expectedSto
 
             const active = openedSession = {
                 ...session,
+                allowUserWindowClose: Boolean(options.allowUserWindowClose ?? mergedOptions.allowUserWindowClose),
                 location,
                 lease,
                 identity,
@@ -2270,6 +2271,16 @@ async function closeNativeProfile(session) {
                 });
             }
         }
+    } else if (
+        session.allowUserWindowClose &&
+        !session.recording &&
+        !session.harPath &&
+        !session.trafficPaths?.sslKeyLogPath &&
+        !session.trafficPaths?.neckoMozLogPath &&
+        (!browser || browser.isConnected?.() === false)
+    ) {
+        // Interactive desktop window closed directly by the user via OS window controls (no native log capture active).
+        session.browserClosed = true;
     }
 
     if (session.ownsBrowser && !session.browserClosed && browser?.isConnected?.() === false) {

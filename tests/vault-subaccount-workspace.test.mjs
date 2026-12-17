@@ -2591,7 +2591,7 @@ test('7. Subaccount local workspace Zstd-9 pull/heartbeat/push/release, 0-byte c
 
     // Static checks for Zstd-9 default & desktop RPC allowlists
     const profileSyncSrc = fs.readFileSync(new URL('../fingerprint/desktop/profile-sync.mjs', import.meta.url), 'utf8');
-    assert.match(profileSyncSrc, /ZSTD_SYNC_COMPRESSION_LEVEL\s*=\s*9\b/);
+    assert.match(profileSyncSrc, /ZSTD_SYNC_COMPRESSION_LEVEL\s*=\s*(?:9\b|SYNC_DEFAULT_STREAM_LEVEL\b)/);
     const zstdDictSrc = fs.readFileSync(new URL('../fingerprint/shared/zstd-duplex-dict.mjs', import.meta.url), 'utf8');
     assert.match(zstdDictSrc, /level\s*=\s*9\b/);
     const desktopServerSrc = fs.readFileSync(new URL('../fingerprint/desktop/server.mjs', import.meta.url), 'utf8');

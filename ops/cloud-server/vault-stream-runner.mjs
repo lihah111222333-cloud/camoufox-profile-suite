@@ -844,6 +844,7 @@ export function createVaultStreamRunner({
             goodStorageState: ctx.goodStorageState,
             expectedIdentitySha256: ctx.expectedIdentitySha256,
             proxy: ctx.proxy,
+            ...(ctx.proxyGeo ? { proxyGeo: ctx.proxyGeo } : {}),
             width: ctx.width,
             height: ctx.height
         });
@@ -1455,6 +1456,7 @@ export function createVaultStreamRunner({
                     : (isPlainObject(overrideRecord) && (overrideRecord.type || overrideRecord.kind) ? overrideRecord : null);
 
                 let proxy = null;
+                let proxyGeo = null;
                 let exitSn = null;
                 let exitIp = null;
                 let exitCountry = null;
@@ -1536,6 +1538,14 @@ export function createVaultStreamRunner({
                     exitSn = null;
                     exitIp = String(probeResult.ip).trim();
                     exitCountry = actualCountry || null;
+                    proxyGeo = {
+                        ip: exitIp,
+                        country: exitCountry,
+                        timezone: probeResult.timezone ? String(probeResult.timezone).trim() : null,
+                        city: probeResult.city ? String(probeResult.city).trim() : null,
+                        region: probeResult.region ? String(probeResult.region).trim() : null,
+                        org: probeResult.org ? String(probeResult.org).trim() : null
+                    };
                     proxySource = 'grant_override';
                     proxyEndpoint = formatProxyEndpointLabel(overrideProxy);
 
@@ -1741,6 +1751,7 @@ export function createVaultStreamRunner({
                     goodStorageState: bundle?.goodStorageState || null,
                     expectedIdentitySha256,
                     proxy,
+                    proxyGeo,
                     proxySource,
                     proxyEndpoint,
                     exitSn,
