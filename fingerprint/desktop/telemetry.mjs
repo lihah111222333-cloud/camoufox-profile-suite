@@ -662,18 +662,19 @@ export function createDesktopTelemetry({
     }
 
     async function sendWithKnockRetry(urlString, reqOpts, cfg, knockState) {
+        const effectiveTimeoutMs = Number(reqOpts?.timeoutMs) > 0 ? Number(reqOpts.timeoutMs) : requestTimeoutMs;
         if (reqOpts?.bodyStream) {
             return await sendTelemetryHttpRequest(urlString, {
                 ...reqOpts,
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                timeoutMs: Math.max(requestTimeoutMs, 30_000)
+                timeoutMs: Math.max(effectiveTimeoutMs, 30_000)
             });
         }
         try {
             return await sendTelemetryHttpRequest(urlString, {
                 ...reqOpts,
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                timeoutMs: requestTimeoutMs
+                timeoutMs: effectiveTimeoutMs
             });
         } catch (err) {
             const parsedToken = !knockState.knocked && !isTlsPinError(err) ? decodeKnockToken(cfg.knockToken) : null;
@@ -691,7 +692,7 @@ export function createDesktopTelemetry({
                 return sendTelemetryHttpRequest(urlString, {
                     ...reqOpts,
                     tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                    timeoutMs: requestTimeoutMs
+                    timeoutMs: effectiveTimeoutMs
                 });
             }
             throw err;
@@ -707,14 +708,14 @@ export function createDesktopTelemetry({
         }
 
         const p = (async () => {
+            const dictKnockState = { knocked: false };
             try {
                 if (!cleanSha) {
-                    const manResp = await sendTelemetryHttpRequest(`${serverUrl}/api/telemetry/sync-dict/manifest`, {
+                    const manResp = await sendWithKnockRetry(`${serverUrl}/api/telemetry/sync-dict/manifest`, {
                         method: 'GET',
                         headers: { Accept: 'application/json' },
-                        tlsFingerprintSha256: cfg.tlsFingerprintSha256,
                         timeoutMs: Math.max(requestTimeoutMs, 15_000)
-                    });
+                    }, cfg, dictKnockState);
                     if (manResp.status !== 200 || !manResp.rawBody) {
                         return { ok: false, status: manResp.status };
                     }
@@ -729,13 +730,12 @@ export function createDesktopTelemetry({
                 if (cached) {
                     return { ok: true, cached: true, sha256: cached.sha256, size: cached.size };
                 }
-                const objResp = await sendTelemetryHttpRequest(`${serverUrl}/api/telemetry/sync-dict/objects/${cleanSha}`, {
+                const objResp = await sendWithKnockRetry(`${serverUrl}/api/telemetry/sync-dict/objects/${cleanSha}`, {
                     method: 'GET',
                     streamResponse: true,
                     headers: { Accept: 'application/zstd, application/octet-stream' },
-                    tlsFingerprintSha256: cfg.tlsFingerprintSha256,
                     timeoutMs: Math.max(requestTimeoutMs * 10, 120_000)
-                });
+                }, cfg, dictKnockState);
                 if (objResp.status !== 200 || !objResp.stream) {
                     return { ok: false, status: objResp.status };
                 }

@@ -199,14 +199,20 @@ export function collectReleaseEntries(repoRoot = DEFAULT_REPO_ROOT) {
         add(rel);
     }
 
-    // 2. desktop/*.mjs, desktop/package.json (top-level backend modules), and desktop/dist/ (if present)
+    // 2. desktop/*.mjs, desktop/*.py, desktop/package.json, desktop/vendor/extensions/**, and desktop/dist/ (if present)
     const desktopDir = path.join(repoRoot, 'desktop');
     if (fs.existsSync(desktopDir) && resolveSafeIntraRepoTarget(realRepoRoot, desktopDir)) {
         for (const ent of fs.readdirSync(desktopDir, { withFileTypes: true })) {
             if (!ent.isFile()) continue;
-            if (ent.name.endsWith('.mjs') || ent.name === 'package.json') {
+            if (ent.name.startsWith('.') || ent.name.includes('.sync-')) continue;
+            if (ent.name.endsWith('.mjs') || ent.name.endsWith('.py') || ent.name === 'package.json') {
                 add(`desktop/${ent.name}`);
             }
+        }
+        for (const rel of walkAllowlistedFiles(repoRoot, 'desktop/vendor/extensions', {
+            _realRepoRoot: realRepoRoot
+        })) {
+            add(rel);
         }
         for (const rel of walkAllowlistedFiles(repoRoot, 'desktop/dist', {
             allowDist: true,
@@ -236,7 +242,32 @@ export function collectReleaseEntries(repoRoot = DEFAULT_REPO_ROOT) {
         }
     }
 
-    // 3.6 Server-side 16 MiB Zstd streaming sync dictionary trainer
+    // 3.6 Fingerprint runtime diagnostic/attribution scripts + 16 MiB Zstd streaming sync dictionary trainer
+    const runtimeScripts = [
+        'audit-adspower-profiles.js',
+        'ensure-camoufox-baseline.js',
+        'query-traffic-attribution.js',
+        'verify-camoufox-coherence.js'
+    ];
+    for (const scriptName of runtimeScripts) {
+        const candFp = path.join('fingerprint', 'scripts', scriptName);
+        const candOps = path.join('ops', 'scripts', scriptName);
+        const candRoot = path.join('scripts', scriptName);
+        if (fs.existsSync(path.join(repoRoot, candFp))) {
+            add(candFp, `scripts/${scriptName}`);
+        } else if (fs.existsSync(path.join(repoRoot, candOps))) {
+            add(candOps, `scripts/${scriptName}`);
+        } else if (fs.existsSync(path.join(repoRoot, candRoot))) {
+            add(candRoot, `scripts/${scriptName}`);
+        }
+    }
+    const queryAttrSrc = fs.existsSync(path.join(repoRoot, 'fingerprint', 'scripts', 'query-traffic-attribution.js'))
+        ? 'fingerprint/scripts/query-traffic-attribution.js'
+        : (fs.existsSync(path.join(repoRoot, 'scripts', 'query-traffic-attribution.js')) ? 'scripts/query-traffic-attribution.js' : '');
+    if (queryAttrSrc) {
+        add(queryAttrSrc, 'shared/query-traffic-attribution.js');
+    }
+
     const trainDictSrc = fs.existsSync(path.join(repoRoot, 'ops', 'scripts', 'train-sync-dict.mjs'))
         ? 'ops/scripts/train-sync-dict.mjs'
         : (fs.existsSync(path.join(repoRoot, 'scripts', 'train-sync-dict.mjs')) ? 'scripts/train-sync-dict.mjs' : '');
@@ -309,6 +340,38 @@ export function buildReleaseTarball(repoRoot = DEFAULT_REPO_ROOT, { outPath = ''
             const dstAbs = path.join(stageDir, entry.dst);
             fs.mkdirSync(path.dirname(dstAbs), { recursive: true });
             fs.copyFileSync(srcAbs, dstAbs);
+        }
+        // Static relative-import completeness preflight across staged Cloud + Studio runtime modules:
+        // prevents ever shipping a cloud release tarball that fails cold-boot in a clean directory!
+        const runtimeImportCheckPrefixes = [
+            'cloud-server/',
+            'desktop/',
+            'src/camoufox/',
+            'src/utils/',
+            'shared/',
+            'scripts/'
+        ];
+        const staticImportRe = /(?:^|\n)\s*import\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+        const missingImports = [];
+        for (const entry of entries) {
+            if (!/\.(?:mjs|js)$/i.test(entry.dst)) continue;
+            if (!runtimeImportCheckPrefixes.some((p) => entry.dst.startsWith(p))) continue;
+            if (entry.dst.startsWith('desktop/dist/') || entry.dst.startsWith('cloud-server/public/')) continue;
+            const fileAbs = path.join(stageDir, entry.dst);
+            const srcText = fs.readFileSync(fileAbs, 'utf8');
+            let m;
+            staticImportRe.lastIndex = 0;
+            while ((m = staticImportRe.exec(srcText)) !== null) {
+                const spec = m[1];
+                const resolved = path.resolve(path.dirname(fileAbs), spec);
+                if (!fs.existsSync(resolved)) {
+                    const relTarget = path.relative(stageDir, resolved).replace(/\\/g, '/');
+                    missingImports.push(`${entry.dst} -> ${spec} (missing ${relTarget})`);
+                }
+            }
+        }
+        if (missingImports.length > 0) {
+            throw new Error(`Cloud release tarball failed static import completeness preflight:\n  - ${missingImports.join('\n  - ')}`);
         }
         fs.mkdirSync(path.dirname(tarPath), { recursive: true });
         fs.writeFileSync(listPath, `${files.join('\n')}\n`, 'utf8');

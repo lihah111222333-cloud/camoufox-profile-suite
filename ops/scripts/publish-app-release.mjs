@@ -171,16 +171,24 @@ export function buildAppHotPatch(edition, version) {
         if (editionEntryFiles.has(entry.name)) continue;
         fs.copyFileSync(path.join(desktopDir, entry.name), path.join(stage, 'desktop', entry.name));
     }
-    // Include qr-ua-rules.js imported statically by desktop/server.mjs so hot-patches are 100% self-contained
-    const qrUaRulesRel = path.join('vendor', 'extensions', 'google-qr-sms-helper', 'qr-ua-rules.js');
-    const qrUaRulesSrc = path.join(desktopDir, qrUaRulesRel);
-    if (fs.existsSync(qrUaRulesSrc)) {
-        const qrUaRulesDst = path.join(stage, 'desktop', qrUaRulesRel);
-        fs.mkdirSync(path.dirname(qrUaRulesDst), { recursive: true });
-        fs.copyFileSync(qrUaRulesSrc, qrUaRulesDst);
+    // Include bundled extensions (including qr-ua-rules.js & google-qr-sms-helper.xpi) so hot-patches are 100% self-contained
+    const vendorExtRel = path.join('vendor', 'extensions');
+    const vendorExtSrc = path.join(desktopDir, vendorExtRel);
+    if (fs.existsSync(vendorExtSrc)) {
+        copyCleanDir(vendorExtSrc, path.join(stage, 'desktop', vendorExtRel));
     }
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'src'), path.join(stage, 'src'));
     copyCleanDir(path.join(REPO_ROOT, 'fingerprint', 'shared'), path.join(stage, 'shared'));
+    // Stage query-traffic-attribution.js inside canonical universal shared/ allowlist so OTA hot-patches
+    // boot cleanly even in an empty isolated .app directory or legacy client-edition DMG!
+    const queryTrafficSrc = path.join(REPO_ROOT, 'fingerprint', 'scripts', 'query-traffic-attribution.js');
+    if (fs.existsSync(queryTrafficSrc)) {
+        fs.copyFileSync(queryTrafficSrc, path.join(stage, 'shared', 'query-traffic-attribution.js'));
+    }
+    const baselineSrc = path.join(REPO_ROOT, 'ops', 'scripts', 'ensure-camoufox-baseline.js');
+    if (fs.existsSync(baselineSrc)) {
+        fs.copyFileSync(baselineSrc, path.join(stage, 'shared', 'ensure-camoufox-baseline.js'));
+    }
     // 摄像头接入模块落到 shared/camera-inject/（唯一口径，兼容所有旧版客户端白名单 desktop/ src/ shared/），
     // 跳过本地 sources.json，避免把开发者测试图打入补丁或覆盖用户已配置的摄像头来源。
     const stagedCameraModules = stageCameraInjectModules(
@@ -196,25 +204,35 @@ export function buildAppHotPatch(edition, version) {
         fs.copyFileSync(path.join(desktopDir, 'server.mjs'), path.join(stage, 'desktop', 'server.mjs'));
     }
 
-    // Static relative-import completeness preflight: prevent shipping ERR_MODULE_NOT_FOUND patches
+    // Static relative-import completeness preflight across ALL staged runtime modules (desktop/, src/, shared/):
+    // prevents shipping ERR_MODULE_NOT_FOUND patches even when extracted into a brand-new empty directory!
     const staticImportRe = /(?:^|\n)\s*import\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
     const missingImports = [];
-    for (const entry of fs.readdirSync(path.join(stage, 'desktop'), { withFileTypes: true })) {
-        if (!entry.isFile() || !entry.name.endsWith('.mjs')) continue;
-        const fileAbs = path.join(stage, 'desktop', entry.name);
-        const srcText = fs.readFileSync(fileAbs, 'utf8');
-        let m;
-        while ((m = staticImportRe.exec(srcText)) !== null) {
-            const spec = m[1];
-            const resolved = path.resolve(path.dirname(fileAbs), spec);
-            const relFromStage = path.relative(stage, resolved).replace(/\\/g, '/');
-            // Only enforce imports that live inside the patch tree (desktop/, src/, shared/)
-            if (relFromStage.startsWith('desktop/') || relFromStage.startsWith('src/') || relFromStage.startsWith('shared/')) {
-                if (!fs.existsSync(resolved)) {
-                    missingImports.push(`desktop/${entry.name} -> ${spec} (missing ${relFromStage})`);
+    const checkStageDir = (dirAbs) => {
+        if (!fs.existsSync(dirAbs)) return;
+        for (const entry of fs.readdirSync(dirAbs, { withFileTypes: true })) {
+            const childAbs = path.join(dirAbs, entry.name);
+            const relChild = path.relative(stage, childAbs).replace(/\\/g, '/');
+            if (relChild === 'desktop/dist' || relChild.startsWith('desktop/dist/')) continue;
+            if (entry.isDirectory()) {
+                checkStageDir(childAbs);
+            } else if (entry.isFile() && /\.(?:mjs|js)$/i.test(entry.name)) {
+                const srcText = fs.readFileSync(childAbs, 'utf8');
+                let m;
+                staticImportRe.lastIndex = 0;
+                while ((m = staticImportRe.exec(srcText)) !== null) {
+                    const spec = m[1];
+                    const resolved = path.resolve(path.dirname(childAbs), spec);
+                    const relFromStage = path.relative(stage, resolved).replace(/\\/g, '/');
+                    if (!fs.existsSync(resolved)) {
+                        missingImports.push(`${relChild} -> ${spec} (missing ${relFromStage})`);
+                    }
                 }
             }
         }
+    };
+    for (const top of ['desktop', 'src', 'shared']) {
+        checkStageDir(path.join(stage, top));
     }
     if (missingImports.length > 0) {
         throw new Error(`Hot-patch failed static import completeness check:\n  - ${missingImports.join('\n  - ')}`);

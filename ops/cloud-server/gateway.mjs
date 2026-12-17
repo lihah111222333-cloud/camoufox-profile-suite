@@ -5,7 +5,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
-import { Readable, Transform, pipeline } from 'node:stream';
+import { PassThrough, Readable, Transform, pipeline } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import zlib from 'node:zlib';
 import { WebSocketServer } from 'ws';
@@ -2654,6 +2654,7 @@ export function createCloudGateway({
                     headers: buildBackendHeaders(),
                     signal: AbortSignal.timeout(5_000)
                 });
+                try { await headRes.arrayBuffer(); } catch {}
                 if (headRes.status === 200) {
                     backendVerifiedDicts.set(cleanSha, now);
                     return dictEntry;
@@ -2679,6 +2680,7 @@ export function createCloudGateway({
                 { status: 502 }
             );
         }
+        try { await putRes.arrayBuffer(); } catch {}
         backendVerifiedDicts.set(cleanSha, Date.now());
         return dictEntry;
     }
@@ -2809,7 +2811,7 @@ export function createCloudGateway({
         const parsedHdr = await readSyncStreamHeader(backendRes);
         return {
             bundle: parsedHdr.meta?.bundle || null,
-            archiveUnchanged: Boolean(parsedHdr.meta?.archiveUnchanged || !parsedHdr.hasPayloadStream),
+            archiveUnchanged: Boolean(parsedHdr.meta?.archiveUnchanged || parsedHdr.meta?.bundle?.archiveUnchanged),
             hasPayloadStream: parsedHdr.hasPayloadStream,
             dictSha256: parsedHdr.dictSha256,
             ldm: parsedHdr.ldm,
@@ -5180,12 +5182,12 @@ export function createCloudGateway({
                                 errorMessage: 'storageState 解压后超过 32 MiB 安全上限'
                             });
                             const jsonChunks = [];
+                            limitGuard.on('data', (c) => jsonChunks.push(c));
                             await new Promise((resolve, reject) => {
                                 pipeline(parsedStream.payloadStream, decomp, limitGuard, (err) => {
                                     if (err) reject(err);
                                     else resolve();
                                 });
-                                limitGuard.on('data', (c) => jsonChunks.push(c));
                             });
                             const parsedDynamic = JSON.parse(Buffer.concat(jsonChunks).toString('utf8'));
                             body.storageState = parsedDynamic?.storageState ?? parsedDynamic;
@@ -7148,6 +7150,7 @@ export function createCloudGateway({
                     : undefined;
                 const trainRes = await trainAndPublishSyncDictionary({
                     ...(profilesDirs.length > 0 ? { profilesDirs } : {}),
+                    telemetryDbPath: dbPath,
                     outDir: path.join(effectiveDataDir, 'sync-dicts'),
                     ...(dictBytes ? { dictBytes } : {}),
                     ...(level !== undefined ? { level } : {})
@@ -7581,7 +7584,15 @@ export function createCloudGateway({
                     const pacer = createRatePacedTransform({
                         getRateBps: () => getSyncLoadSnapshot().recommendedUploadBps
                     });
-                    pipedPayload = streamPayload.pipe(limiter).pipe(pacer);
+                    const relayed = new PassThrough({ highWaterMark: 64 * 1024 });
+                    relayed.on('error', () => {});
+                    pipeline(streamPayload, limiter, pacer, relayed, (err) => {
+                        if (err) {
+                            relayed.__prematureError = err;
+                            if (!relayed.destroyed) relayed.destroy(err);
+                        }
+                    });
+                    pipedPayload = relayed;
                 }
                 result = await pipeBackendProfileImportStream({
                     bundle: sanitizedBundle,
@@ -7960,7 +7971,15 @@ export function createCloudGateway({
                         errorStatus: 413,
                         errorMessage: `环境同步归档超过 ${Math.round(SYNC_MAX_ARCHIVE_BYTES / (1024 * 1024))} MB 上限`
                     });
-                    pipedPayload = streamPayload.pipe(limiter);
+                    const relayed = new PassThrough({ highWaterMark: 64 * 1024 });
+                    relayed.on('error', () => {});
+                    pipeline(streamPayload, limiter, relayed, (err) => {
+                        if (err) {
+                            relayed.__prematureError = err;
+                            if (!relayed.destroyed) relayed.destroy(err);
+                        }
+                    });
+                    pipedPayload = relayed;
                 }
                 result = await pipeBackendProfileImportStream({
                     bundle,
@@ -8551,6 +8570,10 @@ export function createCloudGateway({
             }
             await handleApi(req, res, reqUrl);
         } catch (err) {
+            if (res.headersSent || res.writableEnded || res.destroyed) {
+                try { res.destroy(); } catch {}
+                return;
+            }
             const status = typeof err?.status === 'number' ? err.status : 500;
             sendJson(res, status, { error: err?.message || 'Internal Server Error', code: err?.code || null });
         }

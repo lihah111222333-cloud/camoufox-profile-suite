@@ -1171,11 +1171,13 @@ export async function exportProfileSyncBundle({
 export function createTarSecurityAuditTransform() {
     let pending = Buffer.alloc(0);
     let passthroughDataBytes = 0;
-    let captureType = null; // 'x' | 'L' | null
+    let captureType = null; // 'x' | 'g' | 'L' | null
     let captureHeaderBuf = null;
     let captureTargetSize = 0;
     let captureChunks = [];
     let captureRemaining = 0;
+    let pendingOverridePath = null;
+    let pendingOverrideSize = null;
     let entryCount = 0;
     let totalUncompressed = 0;
     let rawTarBytes = 0;
@@ -1221,10 +1223,34 @@ export function createTarSecurityAuditTransform() {
                                 }
                                 if (pax.path !== undefined) {
                                     validateArchiveEntryPath(pax.path);
+                                    pendingOverridePath = pax.path;
+                                }
+                                if (pax.size !== undefined) {
+                                    const paxSizeStr = String(pax.size).trim();
+                                    if (!/^\d+$/.test(paxSizeStr)) {
+                                        throw new ProfileSyncError(400, '安全拒绝：同步包 PAX size 字段无效', 'archive_corrupt');
+                                    }
+                                    const paxSizeNum = Number(paxSizeStr);
+                                    if (!Number.isSafeInteger(paxSizeNum) || paxSizeNum < 0) {
+                                        throw new ProfileSyncError(400, '安全拒绝：同步包 PAX size 超出安全整数范围', 'archive_corrupt');
+                                    }
+                                    if (paxSizeNum > MAX_SYNC_UNCOMPRESSED_BYTES) {
+                                        throw new ProfileSyncError(413, '安全拒绝：同步包解压后体积超过安全上限', 'archive_uncompressed_limit');
+                                    }
+                                    pendingOverrideSize = paxSizeNum;
+                                }
+                            } else if (kind === 'g') {
+                                const pax = parsePaxRecords(rawPayload);
+                                if (pax.linkpath !== undefined) {
+                                    throw new ProfileSyncError(400, '安全拒绝：同步包全局 PAX 头包含链接路径', 'archive_symlink_rejected');
+                                }
+                                if (pax.path !== undefined || pax.size !== undefined) {
+                                    throw new ProfileSyncError(400, '安全拒绝：同步包全局 PAX 头不允许覆写 path 或 size', 'archive_unsupported_entry');
                                 }
                             } else if (kind === 'L') {
                                 const longName = readCString(rawPayload, 0, rawPayload.length);
                                 validateArchiveEntryPath(longName);
+                                pendingOverridePath = longName;
                             }
                             this.push(hdrToPush);
                             this.push(fullExtData);
@@ -1252,6 +1278,9 @@ export function createTarSecurityAuditTransform() {
                         }
                     }
                     if (allZero) {
+                        if (pendingOverridePath !== null || pendingOverrideSize !== null) {
+                            throw new ProfileSyncError(400, '同步包扩展头缺少对应的文件条目', 'archive_corrupt');
+                        }
                         sawZeroBlocks += 1;
                         this.push(header);
                         if (sawZeroBlocks >= 2) {
@@ -1274,8 +1303,7 @@ export function createTarSecurityAuditTransform() {
                         throw new ProfileSyncError(400, `安全拒绝：同步包包含不支持的文件类型 (${typeFlag})`, 'archive_unsupported_entry');
                     }
 
-                    const size = parseTarSizeField(header);
-                    const paddedSize = Math.ceil(size / 512) * 512;
+                    const headerSize = parseTarSizeField(header);
 
                     entryCount += 1;
                     if (entryCount > MAX_SYNC_ARCHIVE_ENTRIES) {
@@ -1287,31 +1315,34 @@ export function createTarSecurityAuditTransform() {
                         const magic = header.subarray(257, 263).toString('ascii');
                         const prefix = magic.startsWith('ustar') ? readCString(header, 345, 500) : '';
                         const fullName = prefix ? `${prefix}/${name}` : name;
-                        validateArchiveEntryPath(fullName);
+                        const effectivePath = pendingOverridePath !== null ? pendingOverridePath : fullName;
+                        const effectiveSize = pendingOverrideSize !== null ? pendingOverrideSize : headerSize;
+                        const effectivePaddedSize = Math.ceil(effectiveSize / 512) * 512;
+                        pendingOverridePath = null;
+                        pendingOverrideSize = null;
 
-                        totalUncompressed += size;
+                        validateArchiveEntryPath(effectivePath);
+
+                        totalUncompressed += effectiveSize;
                         if (totalUncompressed > MAX_SYNC_UNCOMPRESSED_BYTES) {
                             throw new ProfileSyncError(413, '安全拒绝：同步包解压后体积超过安全上限', 'archive_uncompressed_limit');
                         }
                         this.push(header);
-                        passthroughDataBytes = paddedSize;
-                    } else if (typeFlag === 'x' || typeFlag === 'L') {
-                        if (paddedSize > 1024 * 1024) {
+                        passthroughDataBytes = typeFlag === '5' ? 0 : effectivePaddedSize;
+                    } else if (typeFlag === 'x' || typeFlag === 'g' || typeFlag === 'L') {
+                        const extPaddedSize = Math.ceil(headerSize / 512) * 512;
+                        if (extPaddedSize > 1024 * 1024) {
                             throw new ProfileSyncError(400, '安全拒绝：同步包扩展头体积异常', 'archive_corrupt');
                         }
-                        if (paddedSize === 0) {
+                        if (extPaddedSize === 0) {
                             this.push(header);
                         } else {
                             captureHeaderBuf = header;
                             captureType = typeFlag;
-                            captureTargetSize = size;
-                            captureRemaining = paddedSize;
+                            captureTargetSize = headerSize;
+                            captureRemaining = extPaddedSize;
                             captureChunks = [];
                         }
-                    } else {
-                        // Global PAX header ('g')
-                        this.push(header);
-                        passthroughDataBytes = paddedSize;
                     }
                 }
                 cb();
@@ -1320,7 +1351,11 @@ export function createTarSecurityAuditTransform() {
             }
         },
         flush(cb) {
-            if (!eofReached && (pending.length > 0 || passthroughDataBytes > 0 || captureRemaining > 0)) {
+            if (
+                pendingOverridePath !== null
+                || pendingOverrideSize !== null
+                || (!eofReached && (pending.length > 0 || passthroughDataBytes > 0 || captureRemaining > 0))
+            ) {
                 cb(new ProfileSyncError(400, '同步包 tar 数据流不完整或提前截断', 'archive_corrupt'));
                 return;
             }
@@ -1644,15 +1679,14 @@ async function extractCompressedStreamToStagingDir(
         let tarExitCode = null;
         let tarExitSignal = null;
         let auditEnded = false;
+        let pendingRejectErr = null;
+        let killWaitTimer = null;
 
-        const fail = (err) => {
-            if (settled) return;
-            settled = true;
-            try { compressedStream.destroy(); } catch {}
-            try { compressedCounter.destroy(); } catch {}
-            try { decompressor.destroy(); } catch {}
-            try { auditTransform.destroy(); } catch {}
-            try { tarProc.kill('SIGKILL'); } catch {}
+        const finalizeReject = (err) => {
+            if (killWaitTimer) {
+                clearTimeout(killWaitTimer);
+                killWaitTimer = null;
+            }
             if (err instanceof ProfileSyncError) {
                 reject(err);
             } else {
@@ -1660,8 +1694,56 @@ async function extractCompressedStreamToStagingDir(
             }
         };
 
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            pendingRejectErr = err;
+            try { compressedStream.destroy(); } catch {}
+            try { compressedCounter.destroy(); } catch {}
+            try { decompressor.destroy(); } catch {}
+            try { auditTransform.destroy(); } catch {}
+            try { tarProc.stdin.destroy(); } catch {}
+            try { tarProc.kill('SIGKILL'); } catch {}
+            if (tarClosed) {
+                finalizeReject(err);
+            } else {
+                // Wait for tarProc to exit so it cannot write into stagingDir after finally rmSync
+                killWaitTimer = setTimeout(() => {
+                    killWaitTimer = null;
+                    if (pendingRejectErr !== null) {
+                        const e = pendingRejectErr;
+                        pendingRejectErr = null;
+                        finalizeReject(e);
+                    }
+                }, 1000);
+                killWaitTimer.unref?.();
+            }
+        };
+
+        const preErr = compressedStream?.__prematureError || compressedStream?.errored || null;
+        if (preErr || (compressedStream?.destroyed && !compressedStream?.readableEnded)) {
+            tarProc.on('close', () => {
+                tarClosed = true;
+                if (pendingRejectErr !== null) {
+                    const e = pendingRejectErr;
+                    pendingRejectErr = null;
+                    finalizeReject(e);
+                }
+            });
+            fail(preErr || new ProfileSyncError(400, '同步数据流在解压前已中断', 'archive_corrupt'));
+            return;
+        }
+
         const maybeFinish = () => {
-            if (settled || !tarClosed) return;
+            if (settled) {
+                if (tarClosed && pendingRejectErr !== null) {
+                    const e = pendingRejectErr;
+                    pendingRejectErr = null;
+                    finalizeReject(e);
+                }
+                return;
+            }
+            if (!tarClosed) return;
             if (tarExitCode !== 0 || tarExitSignal) {
                 const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
                 fail(new ProfileSyncError(

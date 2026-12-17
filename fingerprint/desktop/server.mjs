@@ -578,6 +578,8 @@ import { validateHardwareModelSpec } from '../src/camoufox/hardware-models.js';
 import {
     SDK_LAUNCHER_CONSTANTS,
     BROWSER_CHROME_HEIGHT,
+    ANTIFRAUD_ETP_EXEMPTION_PREFS,
+    CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
     QUOTA_FIXED_LIMIT_PREF,
     computeSpoofedQuotaFixedLimitKb,
     getInstalledCamoufoxMajorVersion,
@@ -697,10 +699,22 @@ import {
     writePrivateFile
 } from '../src/utils/private-storage.js';
 import { describeProcessOwner, isSameProcessScope, processOwnerStatus, readProcessOwner } from '../src/utils/process-owner.js';
-import {
+const {
     listTrafficProfiles,
     queryProfileTraffic
-} from '../scripts/query-traffic-attribution.js';
+} = await (async () => {
+    for (const spec of [
+        '../shared/query-traffic-attribution.js',
+        '../scripts/query-traffic-attribution.js'
+    ]) {
+        try {
+            return await import(new URL(spec, import.meta.url).href);
+        } catch {
+            /* try next canonical location */
+        }
+    }
+    throw new Error('Missing required runtime module query-traffic-attribution.js');
+})();
 import {
     DEFAULT_NETWORK_CONFIG,
     DNS_DISGUISE_PRESETS,
@@ -2179,6 +2193,15 @@ const baselineInstallState = {
     executablePath: null
 };
 let pendingBaselineInstall = null;
+let pendingBaselineInstallChild = null;
+
+function isBrowserAutoInstallDisabled() {
+    return (
+        String(process.env.CAMOUFOX_DISABLE_BROWSER_AUTOINSTALL || '').trim() === '1'
+        || String(process.env.CAMOUFOX_SKIP_BASELINE || '').trim() === '1'
+        || String(process.env.CAMOUFOX_SKIP_POSTINSTALL || '').trim() === '1'
+    );
+}
 
 function ensureCamoufoxEngineInstalledBackground() {
     const existing = detectLocalBrowser({ allowStockFallback: false });
@@ -2187,6 +2210,10 @@ function ensureCamoufoxEngineInstalledBackground() {
         baselineInstallState.error = null;
         baselineInstallState.executablePath = existing.executable;
         return Promise.resolve(existing);
+    }
+    if (isBrowserAutoInstallDisabled()) {
+        baselineInstallState.status = 'skipped';
+        return Promise.resolve(null);
     }
     if (pendingBaselineInstall) return pendingBaselineInstall;
     baselineInstallState.status = 'installing';
@@ -2204,12 +2231,47 @@ function ensureCamoufoxEngineInstalledBackground() {
         } catch {}
     };
     emitDepTelemetry('info', 'Auto-downloading missing Camoufox browser engine & baseline assets');
-    const baselineModPath = [
+    const baselineScriptAbs = [
+        '../shared/ensure-camoufox-baseline.js',
         '../scripts/ensure-camoufox-baseline.js',
         '../../ops/scripts/ensure-camoufox-baseline.js'
-    ].find((rel) => fs.existsSync(path.resolve(__dirname, rel))) || '../scripts/ensure-camoufox-baseline.js';
-    pendingBaselineInstall = import(baselineModPath)
-        .then(({ ensureCamoufoxBaseline }) => ensureCamoufoxBaseline({ quiet: false, allowSkipInCi: false }))
+    ]
+        .map((rel) => path.resolve(__dirname, rel))
+        .find((abs) => fs.existsSync(abs));
+
+    // Run baseline download + 1.3 GB zip extraction in an isolated child process so synchronous
+    // AdmZip extraction NEVER blocks server.mjs HTTP / RPC / Login / Sync event loop!
+    const runBaselineOffMainThread = () => new Promise((resolve, reject) => {
+        if (!baselineScriptAbs) {
+            reject(new Error('Missing ensure-camoufox-baseline.js installer script'));
+            return;
+        }
+        const child = spawn(process.execPath, [baselineScriptAbs], {
+            cwd: path.dirname(baselineScriptAbs),
+            env: { ...process.env },
+            stdio: ['ignore', 'ignore', 'pipe']
+        });
+        pendingBaselineInstallChild = child;
+        const errChunks = [];
+        child.stderr.on('data', (c) => {
+            if (errChunks.length < 32) errChunks.push(c);
+        });
+        child.once('error', (err) => {
+            if (pendingBaselineInstallChild === child) pendingBaselineInstallChild = null;
+            reject(err);
+        });
+        child.once('close', (code, signal) => {
+            if (pendingBaselineInstallChild === child) pendingBaselineInstallChild = null;
+            if (code === 0) {
+                resolve({ skipped: false });
+            } else {
+                const tail = Buffer.concat(errChunks).toString('utf8').trim().slice(-400);
+                reject(new Error(tail || `Camoufox baseline installer exited (${code ?? signal})`));
+            }
+        });
+    });
+
+    pendingBaselineInstall = runBaselineOffMainThread()
         .then((res) => {
             cachedLocalBrowsers.clear();
             const detected = detectLocalBrowser({ allowStockFallback: false, force: true });
@@ -6961,18 +7023,11 @@ async function buildCamoufoxLaunchBundle({
         // Shavar fingerprinting URLClassifier blocking (camoufox.cfg sets services.settings.server = ""
         // disabling live Remote Settings exceptions) while preserving stock Firefox 159 Standard ETP
         // (privacy.trackingprotection.fingerprinting.enabled = true) across all other domains.
-        'urlclassifier.features.fingerprinting.skipURLs': '*://*.stripe.network/*,*://*.stripe.com/*,*://*.withpersona.com/*',
-        'urlclassifier.features.fingerprinting.annotate.skipURLs': '*://*.stripe.network/*,*://*.stripe.com/*,*://*.withpersona.com/*',
+        ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
         'network.http.referer.defaultPolicy': 2,
         'network.http.referer.defaultPolicy.pbmode': 2,
         // Peripheral & host screen-capture isolation (keep stock Firefox 159 WebIDL for Gamepad, Sensors, WebMIDI)
-        'dom.webserial.enabled': false,
-        'dom.battery.enabled': false,
-        'dom.vibrator.enabled': false,
-        'dom.vr.enabled': false,
-        'dom.webxr.enabled': false,
-        'media.getdisplaymedia.screencapturekit.enabled': false,
-        'media.getdisplaymedia.screencapturekit.picker.enabled': false,
+        ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
         'media.navigator.permission.disabled': false,
         'permissions.default.camera': 0,
         'permissions.default.microphone': 0,
@@ -10528,19 +10583,7 @@ async function launchLocalBrowserWindowImpl(profile, preset, proxy, profilesDir,
     ensurePrivateDirectory(browserDataDir, { requireOwner: true });
     ensurePrivateDirectory(profileTmpDir, { requireOwner: true });
     // Clear any stale prefs.js overrides that could conflict with fresh user.js UA/geo/proxy/WebGPU/DPR/CPU/history settings
-    try {
-        const prefsJsPath = path.join(browserDataDir, 'prefs.js');
-        if (fs.existsSync(prefsJsPath)) {
-            const rawPrefs = fs.readFileSync(prefsJsPath, 'utf8');
-            const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|purge_trackers\.|bounceTrackingProtection\.)|urlclassifier\.features\.fingerprinting\.|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
-            const cleanedPrefs = stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex);
-            if (cleanedPrefs !== rawPrefs) {
-                writePrivateFile(prefsJsPath, cleanedPrefs, { requireOwner: true });
-            }
-        }
-    } catch {
-        // ignore prefs cleanup error
-    }
+    scrubStaleManagedFirefoxPrefsInDir(browserDataDir, { requireOwner: true });
     // Purge legacy pre-granted geolocation permissions (`geo=1`) from permissions.sqlite so
     // navigator.permissions.query({ name: 'geolocation' }) stays at natural "prompt" instead of "granted"
     try {
@@ -18102,15 +18145,47 @@ const INTERNAL_VAULT_RPC_METHODS = new Set([
     'vault_proxy_rotate'
 ]);
 const VAULT_WIREGUARD_UNSUPPORTED_MESSAGE = '当前云端节点暂不支持 WireGuard 代理（缺少 Linux WireGuard 桥接与 CAP_NET_ADMIN），请将 WireGuard 转为 SOCKS5/HTTP/HTTPS 入口后再填写';
-const ETP_ANTIFRAUD_FINGERPRINTING_SKIP_URLS = '*://*.stripe.network/*,*://*.stripe.com/*,*://*.withpersona.com/*';
+const stalePrefRegex = /general\.(?:useragent\.override|cpu_identity|autoScroll)|devtools\.policy\.disabled|media\.libvpx\.realtime_only|media\.navigator\.streams\.fake|media\.navigator\.permission\.disabled|media\.getdisplaymedia\.screencapturekit\.|intl\.locale\.requested|intl\.accept_languages|geo\.(?:enabled|provider\.)|permissions\.default\.(?:geo|camera|microphone)|dom\.(?:enable_performance|reporting\.enabled|webgpu\.enabled|webserial\.enabled|gamepad\.enabled|battery\.enabled|vibrator\.enabled|webmidi\.enabled|vr\.enabled|webxr\.enabled|push\.|private-attribution\.)|device\.sensors\.enabled|layout\.css\.(?:devPixelsPerPx|prefers-color-scheme\.content-override)|layout\.word_select\.eat_space_to_next_word|layout\.scrollbars\.click_and_hold_track\.continue_to_end|gfx\.(?:blacklist\.webgpu|font_rendering\.fallback\.async)|webgl\.(?:force-enabled|forbid-software|enable-webgl2|disabled)|font\.system\.whitelist|javascript\.options\.use_ucrt_math|widget\.non-native-theme\.|layout\.scrollbar\.|ui\.(?:scrollToClick|systemUsesDarkTheme|useOverlayScrollbars)|mousewheel\.system_scroll_override\.enabled|middlemouse\.(?:paste|scrollbarPosition)|full-screen-api\.transition-duration\.(?:enter|leave)|slider\.snapMultiplier|dom\.quotaManager\.temporaryStorage\.fixedLimit|privacy\.(?:resistFingerprinting|reduceTimerPrecision|baselineFingerprintingProtection\.overrides|fingerprintingProtection(?:\.overrides)?|clearOnShutdown|sanitize\.sanitizeOnShutdown|partition\.network_state|purge_trackers\.|bounceTrackingProtection\.)|urlclassifier\.features\.fingerprinting\.|places\.history\.enabled|browser\.(?:places\.|urlbar\.|formfill\.enable|startup\.page|startup\.homepage|sessionstore\.|send_pings|discovery\.enabled|ping-centre\.telemetry|safebrowsing\.downloads\.remote\.enabled|tabs\.crashReporting\.sendReport|newtabpage\.activity-stream\..*telemetry)|app\.(?:normandy\.enabled|shield\.optoutstudies\.enabled)|toolkit\.telemetry\.|breakpad\.reportURL|network\.(?:sslkeylog_warning|protocol-handler\.|dns\.disableIPv6|dns\.disablePrefetch|trr\.mode|http\.http3\.|http\.connection-retry-timeout|http\.speculative-parallel-limit|http\.referer\.|prefetch-next|predictor\.|cookie\.cookieBehavior|proxy\.)|media\.peerconnection\.ice\.|extensions\.(?:autoDisableScopes|enabledScopes|startupScanScopes|install\.requireSecureURI|installDistroAddons|experiments\.enabled|webextensions\.restrictedDomains|installedDistroAddon\.)|xpinstall\.signatures\.required/;
+
+function scrubStaleManagedFirefoxPrefsInDir(browserDataDir, { requireOwner = false } = {}) {
+    if (!browserDataDir || typeof browserDataDir !== 'string') return false;
+    try {
+        const prefsJsPath = path.join(browserDataDir, 'prefs.js');
+        if (!fs.existsSync(prefsJsPath)) return false;
+        const rawPrefs = fs.readFileSync(prefsJsPath, 'utf8');
+        const cleanedPrefs = stripStaleFirefoxPrefsSource(rawPrefs, stalePrefRegex);
+        if (cleanedPrefs !== rawPrefs) {
+            writePrivateFile(prefsJsPath, cleanedPrefs, { requireOwner });
+            return true;
+        }
+    } catch {
+        // ignore prefs cleanup error
+    }
+    return false;
+}
+
+const VAULT_ANTI_DETECT_BASE_PREFS = Object.freeze({
+    ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
+    ...CROSS_PLATFORM_PERIPHERAL_ISOLATION_PREFS,
+    'ui.systemUsesDarkTheme': 0,
+    'layout.css.prefers-color-scheme.content-override': 1,
+    'permissions.default.geo': 0,
+    'network.cookie.cookieBehavior': 5,
+    'privacy.partition.network_state': true,
+    'network.predictor.enabled': false,
+    'network.predictor.enable-prefetch': false,
+    'browser.urlbar.speculativeConnect.enabled': false,
+    'browser.places.speculativeConnect.enabled': false,
+    'browser.send_pings': false
+});
+
 const VAULT_SESSION_KEEP_PREFS = Object.freeze({
     'privacy.purge_trackers.enabled': false,
     'privacy.bounceTrackingProtection.mode': 0,
     // Exempt payment & KYC anti-fraud frames (Stripe Radar m.stripe.network / Persona KYC) from
     // Shavar fingerprinting URLClassifier blocking (camoufox.cfg sets services.settings.server = ""
     // disabling live Remote Settings exceptions) while preserving stock Firefox 159 Standard ETP.
-    'urlclassifier.features.fingerprinting.skipURLs': ETP_ANTIFRAUD_FINGERPRINTING_SKIP_URLS,
-    'urlclassifier.features.fingerprinting.annotate.skipURLs': ETP_ANTIFRAUD_FINGERPRINTING_SKIP_URLS
+    ...ANTIFRAUD_ETP_EXEMPTION_PREFS
 });
 const VAULT_INTERACTIVE_TAB_PREFS = Object.freeze({
     // Divert all target="_blank" links, external opens, and JS window.open(..., "width=...,height=...")
@@ -18122,7 +18197,19 @@ const VAULT_INTERACTIVE_TAB_PREFS = Object.freeze({
 const VAULT_PROXY_HARDENING_PREFS = Object.freeze({
     'network.proxy.socks_remote_dns': true,
     'network.proxy.failover_direct': false,
-    'network.trr.mode': 5
+    'network.proxy.no_proxies_on': '',
+    'network.proxy.allow_hijacking_localhost': true,
+    'network.trr.mode': 5,
+    'network.dns.disableIPv6': true,
+    'network.dns.disablePrefetch': true,
+    'network.dns.disablePrefetchFromHTTPS': true,
+    'network.http.http3.enable': false,
+    'network.http.connection-retry-timeout': 3000,
+    'media.peerconnection.ice.default_address_only': true,
+    'media.peerconnection.ice.proxy_only_if_behind_proxy': true,
+    'media.peerconnection.ice.obfuscate_host_addresses': true,
+    'media.peerconnection.ice.no_host': false,
+    'media.peerconnection.ice.tcp': true
 });
 const VAULT_LOCAL_PATH_KEYS = new Set([
     'profileDir',
@@ -18998,7 +19085,12 @@ function createVaultTelemetryObserverForSession({
             profileId: deviceId,
             profileName: safeProfileName,
             proxySummary: proxyWithGeo
-                ? buildTelemetryProxySummary({ proxy: proxyWithGeo, relay, effectiveNetworkConfig: netConfig })
+                ? buildTelemetryProxySummary({
+                    proxy: proxyWithGeo,
+                    relay,
+                    effectiveNetworkConfig: netConfig,
+                    ipv4Only: Boolean(netConfig?.ipv4_only ?? true)
+                })
                 : null,
             emitEvent
         });
@@ -19178,14 +19270,16 @@ function buildVaultEphemeralProfileLaunchConfig({
 
     const vaultStorageGb = Number(hardwareProfile?.storageGb ?? cleanSpec.storageGb);
     const mergedFirefoxUserPrefs = {
+        ...VAULT_ANTI_DETECT_BASE_PREFS,
         ...(Number.isFinite(vaultStorageGb) && vaultStorageGb > 0
             ? { [QUOTA_FIXED_LIMIT_PREF]: computeSpoofedQuotaFixedLimitKb(vaultStorageGb) }
             : {}),
         ...(isPlainObjectVault(imm?.sessionPrefs) ? imm.sessionPrefs : {}),
         ...(isPlainObjectVault(cleanSpec.firefoxUserPrefs) ? cleanSpec.firefoxUserPrefs : {}),
         ...(isPlainObjectVault(cleanSpec.firefox_user_prefs) ? cleanSpec.firefox_user_prefs : {}),
-        ...(needCrossHostRendering ? { 'gfx.blacklist.webgpu': 4 } : {}),
-        // Always enforce single-window tab diversion & session-keep prefs
+        ...(needCrossHostRendering ? { 'dom.webgpu.enabled': false, 'gfx.blacklist.webgpu': 4 } : {}),
+        // Always enforce payment/KYC anti-fraud ETP exemptions, single-window tab diversion & session-keep prefs
+        ...ANTIFRAUD_ETP_EXEMPTION_PREFS,
         ...VAULT_INTERACTIVE_TAB_PREFS,
         ...VAULT_SESSION_KEEP_PREFS,
         // Enforce proxy hardening prefs whenever proxy is configured
@@ -19511,7 +19605,8 @@ async function launchEphemeralVaultSession(params = {}) {
                 buildTelemetryProxySummary({
                     proxy: netdBundle.proxyWithGeo,
                     relay: netdBundle.engine,
-                    effectiveNetworkConfig: netdBundle.netConfig
+                    effectiveNetworkConfig: netdBundle.netConfig,
+                    ipv4Only: Boolean(netdBundle.netConfig?.ipv4_only ?? true)
                 })
             );
         }
@@ -19520,8 +19615,16 @@ async function launchEphemeralVaultSession(params = {}) {
             fs.writeFileSync(profileJsonPath, JSON.stringify(profileData, null, 2), { mode: 0o600 });
             try { fs.chmodSync(profileJsonPath, 0o600); } catch {}
         }
+        // When local xfrpc-netd bridges all traffic (with no_proxies_on='' + allow_hijacking_localhost=true),
+        // transport-layer destination filtering already blocks loopback/RFC1918/protectedPorts, so omit
+        // redundant Juggler context.route('**/*') to preserve native Firefox HTTP caching & request timing.
         const runtimeLaunchOptions = netdBundle?.loopbackServerUrl
-            ? { ...launchOptions, proxy: { server: netdBundle.loopbackServerUrl } }
+            ? {
+                ...launchOptions,
+                proxy: { server: netdBundle.loopbackServerUrl },
+                enablePortScanProtection: false,
+                portScanProtection: false
+            }
             : launchOptions;
 
         const profileMgr = typeof _vaultProfileFactoryForTests === 'function'
@@ -20128,6 +20231,7 @@ async function pullAndPrepareLocalVaultWorkspace({
         launchOptions.persistentContext = true;
         launchOptions.userDataDir = paths.browserDataDir;
         launchOptions.recoverUnconfirmedExit = true;
+        scrubStaleManagedFirefoxPrefsInDir(paths.browserDataDir, { requireOwner: false });
 
         // Clamp persisted xulstore.json window bounds against resolved outerWidth/outerHeight so reopened
         // persistent windows never retain an oversized/maximized OS frame around the pinned Camoufox viewport.
@@ -20707,7 +20811,8 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
                 buildTelemetryProxySummary({
                     proxy: netdBundle.proxyWithGeo,
                     relay: netdBundle.engine,
-                    effectiveNetworkConfig: netdBundle.netConfig
+                    effectiveNetworkConfig: netdBundle.netConfig,
+                    ipv4Only: Boolean(netdBundle.netConfig?.ipv4_only ?? true)
                 })
             );
         }
@@ -20716,8 +20821,16 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
             fs.writeFileSync(paths.profileJsonPath, JSON.stringify(profileData, null, 2), { mode: 0o600 });
             try { fs.chmodSync(paths.profileJsonPath, 0o600); } catch {}
         }
+        // When local xfrpc-netd bridges all traffic (with no_proxies_on='' + allow_hijacking_localhost=true),
+        // transport-layer destination filtering already blocks loopback/RFC1918/protectedPorts, so omit
+        // redundant Juggler context.route('**/*') to preserve native Firefox HTTP caching & request timing.
         const runtimeLaunchOptions = netdBundle?.loopbackServerUrl
-            ? { ...launchOptions, proxy: { server: netdBundle.loopbackServerUrl } }
+            ? {
+                ...launchOptions,
+                proxy: { server: netdBundle.loopbackServerUrl },
+                enablePortScanProtection: false,
+                portScanProtection: false
+            }
             : launchOptions;
 
         const createMgr = () => (typeof _vaultProfileFactoryForTests === 'function'
@@ -20765,11 +20878,57 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
                     hasWebrtcIp: Boolean(profileData?.webrtc_ip),
                     netEngine: netdBundle?.engine?.engine || null,
                     udpMode: netdBundle?.engine?.udpMode || netdBundle?.netConfig?.udp_mode || null,
-                    ipv4Only: true,
+                    ipv4Only: Boolean(netdBundle?.netConfig?.ipv4_only ?? true),
                     dnsMode: netdBundle?.engine?.dnsMode || netdBundle?.netConfig?.dns_disguise || null
                 }
             });
         } catch {}
+
+        // Non-blocking background IP reputation check for vault-local exit IP so high-risk datacenter /
+        // Tor-flagged overrides (e.g. riskScore >= 70 or recommendation === 'reject') emit an explicit warning.
+        const exitIpForRep = resolvedExitGeo?.ip || netdBundle?.proxyWithGeo?.last_ip || null;
+        if (
+            exitIpForRep &&
+            net.isIP(String(exitIpForRep).trim()) &&
+            process.env.CAMOUFOX_TEST_MODE !== '1' &&
+            typeof _vaultProfileFactoryForTests !== 'function'
+        ) {
+            const upstreamProxyForRep = netdBundle?.proxyWithGeo || null;
+            void checkIpReputation({
+                ip: String(exitIpForRep).trim(),
+                proxy: upstreamProxyForRep,
+                expectedTimezone: profileData?.timezoneId || null
+            })
+                .then((rep) => {
+                    if (!rep || typeof rep !== 'object') return;
+                    const isHighRisk =
+                        rep.recommendation === 'reject' ||
+                        rep.flags?.isDatacenter === true ||
+                        (Number.isFinite(rep.riskScore) && rep.riskScore >= 70);
+                    if (!isHighRisk) return;
+                    try {
+                        getAdminTelemetry()?.capture?.({
+                            level: 'warn',
+                            category: 'vpn-effective',
+                            message: `[vault-local] High-risk exit IP ${rep.ip} (${rep.grade || 'D'}, risk=${rep.riskScore ?? 'n/a'}, ${rep.shortReasonEn || 'datacenter/proxy'}) on ${sanitizeTelemetryProfileName(resolvedEmail || deviceId)}`,
+                            context: {
+                                mode: 'vault-local',
+                                deviceId,
+                                exitIp: rep.ip,
+                                ipScore: rep.overallScore ?? null,
+                                ipRiskScore: rep.riskScore ?? null,
+                                ipGrade: rep.grade || null,
+                                ipVerdict: rep.recommendation || null,
+                                ipDatacenter: Boolean(rep.flags?.isDatacenter),
+                                ipResidential: Boolean(rep.flags?.isResidential),
+                                ipProxyOrVpn: Boolean(rep.flags?.isProxyOrVpn),
+                                shortReason: rep.shortReasonEn || rep.shortReasonZh || null
+                            }
+                        });
+                    } catch {}
+                })
+                .catch(() => {});
+        }
     } catch (launchErr) {
         try { telemetryObserver?.detach?.(); } catch {}
         try { await netdBundle?.engine?.close?.(); } catch {}
@@ -28319,6 +28478,7 @@ const BRIDGE_REEXEC_GENERATION = Number.parseInt(String(process.env.CAMOUFOX_REE
 const BRIDGE_RESTART_EXIT_CODE = 75;
 const BRIDGE_WATCHED_DIRS = [
     { dir: 'desktop', extRe: /\.mjs$/i },
+    { dir: 'shared', extRe: /\.mjs$/i },
     { dir: 'src/camoufox', extRe: /\.js$/i },
     { dir: 'src/utils', extRe: /\.js$/i }
 ];
@@ -28470,6 +28630,10 @@ const closeAllBridgeResources = async () => {
     try {
         await stopAllEphemeralVaultSessions();
     } catch {}
+    if (pendingBaselineInstallChild && pendingBaselineInstallChild.exitCode === null) {
+        try { pendingBaselineInstallChild.kill('SIGTERM'); } catch {}
+        pendingBaselineInstallChild = null;
+    }
     // Close any remaining pinned relays not referenced by an active session
     const remainingPinned = [...pinnedRelays.entries()];
     pinnedRelays.clear();
@@ -28845,7 +29009,6 @@ export const __serverTestHooks = {
     resolveHostWebgpuBlacklistPolicy,
     resolveStudioCanvasNoise,
     buildCoherentStudioMediaDevices,
-    buildTelemetryProxySummary,
     clampXulStoreWindowBounds,
     resolveVaultTargetOuterWindowBounds,
     clampVaultPersistentWindowBounds,
@@ -28901,6 +29064,9 @@ export const __serverTestHooks = {
     ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS,
     INTERNAL_VAULT_RPC_METHODS,
     ephemeralVaultSessions,
+    VAULT_ANTI_DETECT_BASE_PREFS,
+    VAULT_PROXY_HARDENING_PREFS,
+    scrubStaleManagedFirefoxPrefsInDir,
     buildVaultEphemeralProfileLaunchConfig,
     parseVaultProxyForNetd,
     normalizeVaultIanaTimezone,
@@ -28958,7 +29124,7 @@ if (isDirectEntry || process.env.CAMOUFOX_STUDIO_FORCE_LISTEN === '1') {
             if (detected?.kind === 'camoufox' && !process.env.CAMOUFOX_EXECUTABLE_PATH) {
                 process.env.CAMOUFOX_EXECUTABLE_PATH = detected.executable;
             }
-            if (!detected && isCamoufoxModuleResolvable()) {
+            if (!detected && !isBrowserAutoInstallDisabled() && isCamoufoxModuleResolvable()) {
                 void ensureCamoufoxEngineInstalledBackground().catch(() => {});
             }
             const pyobjcBinAtBoot = (!CLOUD_MODE && process.platform === 'darwin')

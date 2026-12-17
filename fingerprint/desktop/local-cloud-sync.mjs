@@ -1076,9 +1076,9 @@ export function createLocalCloudSyncManager({
                     });
                     bundle = parsedHdr.meta?.bundle || null;
                     leaseInfo = parsedHdr.meta?.lease || null;
-                    archiveUnchanged = Boolean(parsedHdr.meta?.archiveUnchanged || bundle?.archiveUnchanged || !parsedHdr.hasPayloadStream);
+                    archiveUnchanged = Boolean(parsedHdr.meta?.archiveUnchanged || bundle?.archiveUnchanged);
                     compressedStream = (!archiveUnchanged && parsedHdr.hasPayloadStream) ? parsedHdr.payloadStream : null;
-                    if (archiveUnchanged && parsedHdr.payloadStream && !parsedHdr.payloadStream.destroyed) {
+                    if (!compressedStream && parsedHdr.payloadStream && !parsedHdr.payloadStream.destroyed) {
                         try { parsedHdr.payloadStream.destroy(); } catch {}
                     }
                     if (compressedStream && parsedHdr.dictSha256) {
@@ -1092,10 +1092,8 @@ export function createLocalCloudSyncManager({
                             );
                         }
                     }
-                    // Track remaining compressed stream bytes as they pipe into importStreamFn
-                    if (compressedStream) {
-                        compressedStream.on('data', (chunk) => { rxWire += chunk.length; });
-                    }
+                    // rxWire is already tracked passively for both header and all payload chunks via readSyncStreamHeader({ onBytes });
+                    // never attach a premature .on('data') here before importStreamFn pipes compressedStream!
                     wireBytes = rxWire;
                     // Attach getter so post-import wireBytes reflects total streamed bytes
                     pullRes._getStreamWireBytes = () => rxWire;
@@ -1697,7 +1695,7 @@ export function createLocalCloudSyncManager({
                 let pushRes = null;
 
                 if (streamCap.streamSupported) {
-                    const runStreamPushAttempt = async (dictEntry) => {
+                    const runStreamPushOnce = async (dictEntry) => {
                         const exported = await exportStreamFn({
                             state: currentState,
                             profileId: id,
@@ -1728,23 +1726,42 @@ export function createLocalCloudSyncManager({
                             headerBuf,
                             payloadStream: exported.stream
                         });
-                        const res = await streamWithReknock(effectiveTargetCfg, {
-                            path: '/api/sync/push-profile',
-                            method: 'POST',
-                            cookie,
-                            contentType: SYNC_STREAM_CONTENT_TYPE,
-                            accept: 'application/json',
-                            headers: {
-                                'Accept-Encoding': 'zstd, gzip',
-                                'X-Camoufox-Sync-Priority': syncPriorityHeader
-                            },
-                            bodyStream: envelopeStream,
-                            duplex: syncDuplex,
-                            signal: uploadCtrl.signal,
-                            maxBytesPerSec: effectiveUploadBps,
-                            timeoutMs: 300_000
-                        });
-                        return { exported, res };
+                        try {
+                            const res = await streamWithReknock(effectiveTargetCfg, {
+                                path: '/api/sync/push-profile',
+                                method: 'POST',
+                                cookie,
+                                contentType: SYNC_STREAM_CONTENT_TYPE,
+                                accept: 'application/json',
+                                headers: {
+                                    'Accept-Encoding': 'zstd, gzip',
+                                    'X-Camoufox-Sync-Priority': syncPriorityHeader
+                                },
+                                bodyStream: envelopeStream,
+                                duplex: syncDuplex,
+                                signal: uploadCtrl.signal,
+                                maxBytesPerSec: effectiveUploadBps,
+                                timeoutMs: 300_000
+                            });
+                            if (res.status >= 400) {
+                                try { exported.abortArchive(); } catch {}
+                            }
+                            return { exported, res };
+                        } catch (err) {
+                            try { exported.abortArchive(err); } catch {}
+                            throw err;
+                        }
+                    };
+
+                    const runStreamPushAttempt = async (dictEntry) => {
+                        try {
+                            return await runStreamPushOnce(dictEntry);
+                        } catch (err) {
+                            if (!isAbortError(err) && isTransientNetworkError(err) && await maybeAutoReknock(effectiveTargetCfg)) {
+                                return await runStreamPushOnce(dictEntry);
+                            }
+                            throw err;
+                        }
                     };
 
                     let { exported: streamExport, res } = await runStreamPushAttempt(streamCap.dictEntry);

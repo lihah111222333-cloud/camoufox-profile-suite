@@ -252,6 +252,19 @@ export function createSyncEnvelopeReadStream({ headerBuf, payloadStream = null, 
     }
 
     const out = new PassThrough({ highWaterMark: 64 * 1024 });
+    const preErr = payloadStream.__prematureError || payloadStream.errored || null;
+    if (preErr || (payloadStream.destroyed && !payloadStream.readableEnded)) {
+        queueMicrotask(() => {
+            if (!out.destroyed) {
+                out.destroy(preErr || Object.assign(
+                    new Error('Sync envelope payload stream closed prematurely'),
+                    { code: 'ERR_STREAM_PREMATURE_CLOSE', status: 400 }
+                ));
+            }
+        });
+        return out;
+    }
+
     let payloadBytes = 0;
     let cleanedUp = false;
 
@@ -292,6 +305,15 @@ export function createSyncEnvelopeReadStream({ headerBuf, payloadStream = null, 
         cleanedUp = true;
         out.destroy(err);
     });
+    payloadStream.once('close', () => {
+        if (!cleanedUp && !payloadStream.readableEnded) {
+            cleanedUp = true;
+            out.destroy(payloadStream.__prematureError || payloadStream.errored || Object.assign(
+                new Error('Sync envelope payload stream closed prematurely'),
+                { code: 'ERR_STREAM_PREMATURE_CLOSE', status: 400 }
+            ));
+        }
+    });
 
     // Write prefix header first; if backpressured, pause payloadStream until drained
     if (!out.write(headerBuf)) {
@@ -326,6 +348,7 @@ export function readSyncStreamHeader(
             readable.removeListener('end', onEnd);
             readable.removeListener('error', onError);
             readable.removeListener('aborted', onAborted);
+            readable.removeListener('close', onClose);
         };
 
         const fail = (err) => {
@@ -445,14 +468,30 @@ export function readSyncStreamHeader(
 
             readable.pause();
             const payloadStream = new PassThrough({ highWaterMark: 64 * 1024 });
-            let sourceEnded = Boolean(readable.readableEnded);
+            const sourceComplete = 'complete' in readable ? readable.complete !== false : true;
+            let sourceEnded = Boolean(readable.readableEnded && sourceComplete);
+            let endedNormally = false;
+
+            const safeDestroyPayload = (err) => {
+                payloadStream.__prematureError = err;
+                if (payloadStream.listenerCount('error') === 0) {
+                    payloadStream.on('error', () => {});
+                }
+                payloadStream.destroy(err);
+            };
 
             if (remainder.length > 0) {
                 payloadStream.write(remainder);
             }
 
             if (sourceEnded) {
+                endedNormally = true;
                 payloadStream.end();
+            } else if (readable.destroyed) {
+                safeDestroyPayload(Object.assign(
+                    new Error('Sync stream closed prematurely before payload completion'),
+                    { code: 'ERR_STREAM_PREMATURE_CLOSE', status: 400 }
+                ));
             } else {
                 const forwardData = (chunk) => {
                     if (typeof onBytes === 'function') {
@@ -463,17 +502,39 @@ export function readSyncStreamHeader(
                     }
                 };
                 const forwardEnd = () => {
+                    endedNormally = true;
                     cleanupForward();
+                    if ('complete' in readable && readable.complete === false) {
+                        safeDestroyPayload(Object.assign(
+                            new Error('Sync stream HTTP message truncated before completion'),
+                            { code: 'ERR_STREAM_PREMATURE_CLOSE', status: 400 }
+                        ));
+                        return;
+                    }
                     payloadStream.end();
                 };
                 const forwardErr = (err) => {
                     cleanupForward();
-                    payloadStream.destroy(err);
+                    safeDestroyPayload(err);
                 };
                 const forwardAborted = () => {
                     cleanupForward();
-                    payloadStream.destroy(Object.assign(
+                    safeDestroyPayload(Object.assign(
                         new Error('Sync stream aborted before completion'),
+                        { code: 'ERR_STREAM_PREMATURE_CLOSE', status: 400 }
+                    ));
+                };
+                const forwardClose = () => {
+                    if (endedNormally) return;
+                    cleanupForward();
+                    const isComplete = Boolean(readable.readableEnded) && ('complete' in readable ? readable.complete !== false : true);
+                    if (isComplete) {
+                        endedNormally = true;
+                        payloadStream.end();
+                        return;
+                    }
+                    safeDestroyPayload(Object.assign(
+                        new Error('Sync stream closed prematurely before completion'),
                         { code: 'ERR_STREAM_PREMATURE_CLOSE', status: 400 }
                     ));
                 };
@@ -491,6 +552,7 @@ export function readSyncStreamHeader(
                     readable.removeListener('end', forwardEnd);
                     readable.removeListener('error', forwardErr);
                     readable.removeListener('aborted', forwardAborted);
+                    readable.removeListener('close', forwardClose);
                     payloadStream.removeListener('drain', onPayloadDrain);
                     payloadStream.removeListener('close', onPayloadClose);
                 }
@@ -499,6 +561,7 @@ export function readSyncStreamHeader(
                 readable.once('end', forwardEnd);
                 readable.once('error', forwardErr);
                 readable.once('aborted', forwardAborted);
+                readable.once('close', forwardClose);
                 payloadStream.on('drain', onPayloadDrain);
                 payloadStream.once('close', onPayloadClose);
                 readable.resume();
@@ -547,10 +610,21 @@ export function readSyncStreamHeader(
             ));
         }
 
+        function onClose() {
+            if (settled) return;
+            const isComplete = Boolean(readable.readableEnded) && ('complete' in readable ? readable.complete !== false : true);
+            if (isComplete && tryParse()) return;
+            fail(Object.assign(
+                new Error(`CFX2 sync stream closed prematurely while reading header (${buffered} bytes)`),
+                { code: 'ERR_STREAM_PREMATURE_CLOSE', status: 400 }
+            ));
+        }
+
         readable.on('data', onData);
         readable.once('end', onEnd);
         readable.once('error', onError);
         readable.once('aborted', onAborted);
+        readable.once('close', onClose);
     });
 }
 
