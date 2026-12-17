@@ -22,7 +22,7 @@ export const MAX_SYNC_BUNDLE_BYTES = 128 * 1024 * 1024; // 128 MB compressed arc
 export const MAX_SYNC_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024; // 1 GB decompressed guard against tar bombs
 export const MAX_SYNC_ARCHIVE_ENTRIES = 100_000;
 
-const ZSTD_SYNC_COMPRESSION_LEVEL = 6;
+const ZSTD_SYNC_COMPRESSION_LEVEL = 9;
 const ZSTD_SYNC_WINDOW_LOG = 23; // 8 MiB LDM window for SQLite / IndexedDB cross-file dedup
 const MAX_TAR_STREAM_RAW_BYTES = MAX_SYNC_UNCOMPRESSED_BYTES + 128 * 1024 * 1024;
 

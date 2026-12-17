@@ -1318,7 +1318,7 @@ export function encodeSyncBinaryFrame({
     preferredDictSha256 = null,
     allowDict = true,
     feedToTrainer = true,
-    level = 3,
+    level = 9,
     forceDict = false
 } = {}) {
     if (meta === undefined || meta === null || typeof meta !== 'object') {

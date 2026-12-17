@@ -2526,7 +2526,8 @@ export function createCloudGateway({
                     || pathname === '/api/admin/releases/publish'
                     || pathname === '/api/telemetry/dict';
                 const isSyncBinaryPath = pathname === '/api/admin/sync/push-profile'
-                    || pathname === '/api/sync/push-profile';
+                    || pathname === '/api/sync/push-profile'
+                    || /^\/api\/workspaces\/accounts\/[^/]+\/local\/push$/.test(pathname);
                 if (hasBody) {
                     const ctOk = isBinaryUploadPath
                         ? hasBinaryUploadContentType(req)
@@ -3860,6 +3861,680 @@ export function createCloudGateway({
                 sendVaultApiError(res, err);
             }
             return;
+        }
+
+        const wsAccountLocalActionMatch = pathname.match(/^\/api\/workspaces\/accounts\/([^/]+)\/local\/(pull|heartbeat|push|release)$/);
+        if (wsAccountLocalActionMatch && req.method === 'POST') {
+            const accountId = decodeRouteParam(wsAccountLocalActionMatch[1], '账号 ID');
+            const localAction = wsAccountLocalActionMatch[2];
+            const vaultStore = await requireVaultStore(res);
+            if (!vaultStore) return;
+
+            const resolveAuthorizedWorkspaceAccount = async (requiredPerm = 'launch_cloud') => {
+                let grant = null;
+                let accountSummary = null;
+                if (!isAdminUser) {
+                    const check = await vaultStore.checkUserAccountGrant({
+                        userId: user.id,
+                        accountId,
+                        requiredPerm
+                    });
+                    if (!check?.allowed) {
+                        const isExpired = check?.code === VAULT_ERROR_CODES.GRANT_EXPIRED || check?.reason === 'expired';
+                        const err = new Error(isExpired ? '该账号的授权已过期' : '无权在本地运行或同步该账号');
+                        err.status = isExpired ? 410 : 403;
+                        err.code = check?.code || (isExpired ? VAULT_ERROR_CODES.GRANT_EXPIRED : VAULT_ERROR_CODES.GRANT_FORBIDDEN);
+                        throw err;
+                    }
+                    grant = check.grant || null;
+                    accountSummary = check.account || null;
+                } else {
+                    if (typeof vaultStore.checkUserAccountGrant === 'function') {
+                        const check = await vaultStore.checkUserAccountGrant({
+                            userId: user.id,
+                            accountId,
+                            requiredPerm
+                        }).catch(() => null);
+                        if (check?.allowed) {
+                            grant = check.grant || null;
+                            accountSummary = check.account || null;
+                        }
+                    }
+                    if (!accountSummary && typeof vaultStore.getAccount === 'function') {
+                        accountSummary = await vaultStore.getAccount(accountId);
+                    }
+                }
+                if (!accountSummary || !accountSummary.id) {
+                    const err = new Error('账号不存在');
+                    err.status = 404;
+                    err.code = VAULT_ERROR_CODES.NOT_FOUND;
+                    throw err;
+                }
+                const deviceId = String(
+                    accountSummary.primaryDeviceId
+                    || accountSummary.primary_device_id
+                    || accountSummary.device?.primaryNativeProfileId
+                    || ''
+                ).trim();
+                return {
+                    grant,
+                    accountSummary,
+                    canonicalAccountId: String(accountSummary.id),
+                    deviceId,
+                    email: String(accountSummary.email || '')
+                };
+            };
+
+            const releaseWorkspaceLocalLeasesBestEffort = async ({ canonicalAccountId, leaseToken, fencingToken, resourceLeases, machineId, actorName }) => {
+                if (Array.isArray(resourceLeases) && resourceLeases.length > 0 && typeof vaultStore.releaseResourceLeases === 'function') {
+                    try {
+                        await vaultStore.releaseResourceLeases({
+                            leases: resourceLeases.map((r) => ({
+                                resourceKey: r.resourceKey,
+                                leaseToken: r.leaseToken,
+                                fencingToken: r.fencingToken
+                            })),
+                            holderMachineId: machineId,
+                            machineId,
+                            holderActor: actorName,
+                            actor: actorName,
+                            ip
+                        });
+                    } catch {
+                        // Best-effort resource lease cleanup
+                    }
+                }
+                if (leaseToken && typeof vaultStore.releaseLease === 'function') {
+                    try {
+                        await vaultStore.releaseLease({
+                            accountIdOrEmail: canonicalAccountId,
+                            accountId: canonicalAccountId,
+                            leaseToken,
+                            fencingToken,
+                            machineId,
+                            actor: actorName,
+                            ip
+                        });
+                    } catch {
+                        // Best-effort account lease cleanup
+                    }
+                }
+            };
+
+            try {
+                if (localAction === 'pull') {
+                    const body = await readJsonBody(req).catch(() => ({}));
+                    const { grant, accountSummary, canonicalAccountId, deviceId, email } = await resolveAuthorizedWorkspaceAccount('launch_cloud');
+                    if (!deviceId) {
+                        sendJson(res, 409, {
+                            error: '该账号尚未绑定有效的浏览器设备，无法同步到本地',
+                            code: 'device_missing'
+                        });
+                        return;
+                    }
+                    const cooldownRaw = accountSummary.cooldownUntil || accountSummary.cooldown_until || null;
+                    const cooldownMs = cooldownRaw ? Date.parse(String(cooldownRaw)) : NaN;
+                    if (!isAdminUser && Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
+                        sendJson(res, 409, {
+                            error: `该账号处于冷却期（至 ${new Date(cooldownMs).toISOString()}），暂不可启动`,
+                            code: 'account_cooldown'
+                        });
+                        return;
+                    }
+
+                    const vaultRunner = getVaultStreamRunner();
+                    const activeCloud = vaultRunner?.getSession?.(canonicalAccountId) || null;
+                    if (activeCloud) {
+                        if (body?.forceStopCloud === true && (isAdminUser || activeCloud.userId === user.id)) {
+                            await vaultRunner.stopAccountSession(canonicalAccountId, {
+                                reason: 'switched_to_local',
+                                actor: user
+                            });
+                        } else {
+                            sendJson(res, 409, {
+                                error: `该账号正在云端浏览器运行中（${activeCloud.username || '云端会话'}），请先关闭云端会话后再本地打开`,
+                                code: 'cloud_session_active'
+                            });
+                            return;
+                        }
+                    } else if (typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(canonicalAccountId)) {
+                        sendJson(res, 409, {
+                            error: '该账号正在云端启动或关闭中，请稍候数秒再试',
+                            code: 'cloud_session_starting'
+                        });
+                        return;
+                    }
+
+                    const cleanMachineId = String(body?.machineId || `local-user:${user.id}`).trim().slice(0, 128) || `local-user:${user.id}`;
+                    const cleanHostname = body?.hostname ? String(body.hostname).trim().slice(0, 128) : null;
+                    const cleanPid = Number.isInteger(Number(body?.pid)) && Number(body.pid) > 0 ? Number(body.pid) : null;
+                    const rawTtl = Number(body?.ttlSec);
+                    const cleanTtlSec = Number.isFinite(rawTtl) && rawTtl >= 30 && rawTtl <= 3600 ? Math.trunc(rawTtl) : 180;
+                    const actorName = String(user.username || user.id);
+                    const acquireLeaseFlag = body?.acquireLease !== false;
+
+                    const bundle = await vaultStore.pullDeviceBundle({
+                        accountIdOrEmail: canonicalAccountId,
+                        deviceId,
+                        includeGoodState: true,
+                        machineId: cleanMachineId,
+                        actor: actorName,
+                        ip
+                    });
+                    const profileSpec = bundle?.profileSpec || bundle?.device?.profileSpec || null;
+                    if (!profileSpec || typeof profileSpec !== 'object' || Array.isArray(profileSpec)) {
+                        sendJson(res, 409, {
+                            error: '设备缺少有效的 ProfileSpec 指纹配置',
+                            code: 'device_missing'
+                        });
+                        return;
+                    }
+
+                    // Resolve effective proxy (grant proxy override -> account default profileSpec.proxy)
+                    let overrideRec = null;
+                    if (typeof vaultStore.getGrantProxyOverrideDecrypted === 'function' && (!isAdminUser || grant?.id)) {
+                        overrideRec = await vaultStore.getGrantProxyOverrideDecrypted({
+                            userId: user.id,
+                            accountId: canonicalAccountId,
+                            grantId: grant?.id || null
+                        }).catch(() => null);
+                    }
+                    const overrideProxy = extractOverrideProxyFromRecord(overrideRec);
+
+                    let effectiveProxy = null;
+                    let proxySource = 'account_default';
+                    const resourceKeys = [];
+
+                    if (overrideProxy) {
+                        const ovType = String(overrideProxy.type || overrideProxy.kind || '').trim().toLowerCase();
+                        if (ovType === 'wireguard') {
+                            effectiveProxy = {
+                                type: 'wireguard',
+                                host: overrideProxy.host ? String(overrideProxy.host).trim() : null,
+                                port: Number.isInteger(Number(overrideProxy.port)) ? Number(overrideProxy.port) : null,
+                                wireguardConfig: typeof overrideProxy.wireguardConfig === 'string' ? overrideProxy.wireguardConfig : ''
+                            };
+                            proxySource = 'grant_override';
+                        } else {
+                            const scheme = ovType === 'socks5h' ? 'socks5' : (['socks5', 'http', 'https'].includes(ovType) ? ovType : 'socks5');
+                            const host = String(overrideProxy.host || '').trim().replace(/^\[|\]$/g, '');
+                            const port = Number(overrideProxy.port);
+                            if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
+                                sendJson(res, 400, {
+                                    error: '自定义代理配置无效，请重新编辑代理',
+                                    code: VAULT_ERROR_CODES.PROXY_INVALID
+                                });
+                                return;
+                            }
+                            const hostPort = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+                            effectiveProxy = {
+                                server: `${scheme}://${hostPort}`,
+                                ...(overrideProxy.username !== undefined && overrideProxy.username !== null && String(overrideProxy.username) !== ''
+                                    ? { username: String(overrideProxy.username) }
+                                    : {}),
+                                ...(overrideProxy.password !== undefined && overrideProxy.password !== null && String(overrideProxy.password) !== ''
+                                    ? { password: String(overrideProxy.password) }
+                                    : {})
+                            };
+                            proxySource = 'grant_override';
+                            resourceKeys.push(`proxy-endpoint:${scheme}://${hostPort}`);
+
+                            if (acquireLeaseFlag && typeof vaultRunner?.probeProxy === 'function') {
+                                let probeRes = null;
+                                try {
+                                    probeRes = await vaultRunner.probeProxy(overrideProxy);
+                                } catch (probeErr) {
+                                    if (probeErr?.status !== 503 && probeErr?.code !== VAULT_ERROR_CODES.NOT_CONFIGURED) {
+                                        sendJson(res, 422, {
+                                            error: probeErr?.message || '自定义代理连通性探测失败，已阻止启动',
+                                            code: VAULT_ERROR_CODES.PROXY_UNREACHABLE
+                                        });
+                                        return;
+                                    }
+                                }
+                                if (probeRes) {
+                                    if (!probeRes.ok || !probeRes.ip) {
+                                        sendJson(res, 422, {
+                                            error: probeRes.error || '自定义代理不可达或未返回出口 IP，已阻止启动',
+                                            code: VAULT_ERROR_CODES.PROXY_UNREACHABLE
+                                        });
+                                        return;
+                                    }
+                                    const expectedCountry = await resolveExpectedCountryForAccount(vaultStore, canonicalAccountId, accountSummary);
+                                    const actualCountry = normalizeIsoCountry2(probeRes.country);
+                                    const allowGeoMismatch = Boolean(grant?.allowProxyGeoMismatch ?? overrideRec?.allowProxyGeoMismatch ?? false);
+                                    if (expectedCountry && actualCountry && actualCountry !== expectedCountry && !allowGeoMismatch) {
+                                        sendJson(res, 409, {
+                                            error: `自定义代理出口国家 (${actualCountry}) 与账号归属国家 (${expectedCountry}) 不一致，已阻止启动`,
+                                            code: VAULT_ERROR_CODES.PROXY_GEO_MISMATCH,
+                                            expectedCountry,
+                                            actualCountry
+                                        });
+                                        return;
+                                    }
+                                    resourceKeys.push(`exit-ip:${String(probeRes.ip).trim()}`);
+                                }
+                            }
+                        }
+                    } else {
+                        effectiveProxy = profileSpec.proxy || null;
+                        const exitSn = String(
+                            accountSummary.exitSn
+                            || accountSummary.exit_sn
+                            || accountSummary.exit?.sn
+                            || profileSpec.exitSn
+                            || profileSpec.exit
+                            || ''
+                        ).trim();
+                        const exitIp = String(
+                            accountSummary.exitIp
+                            || accountSummary.exit_ip
+                            || accountSummary.exit?.ip
+                            || profileSpec.exitIp
+                            || ''
+                        ).trim();
+                        if (disableDirectEgress && !effectiveProxy) {
+                            sendJson(res, 409, {
+                                error: '服务器已禁用直连出口：该账号未绑定可用代理，请先点击「编辑代理」配置代理后再本地打开',
+                                code: 'vault_proxy_required'
+                            });
+                            return;
+                        }
+                        if (exitSn) resourceKeys.push(`tunnel:${exitSn}`);
+                        if (exitIp) resourceKeys.push(`exit-ip:${exitIp}`);
+                    }
+
+                    let lease = null;
+                    let resourceLeases = [];
+                    if (acquireLeaseFlag) {
+                        lease = await vaultStore.acquireLease({
+                            accountIdOrEmail: canonicalAccountId,
+                            accountId: canonicalAccountId,
+                            deviceId,
+                            machineId: cleanMachineId,
+                            hostname: cleanHostname,
+                            pid: cleanPid,
+                            actor: actorName,
+                            ttlSec: cleanTtlSec,
+                            leaseToken: body?.leaseToken ? String(body.leaseToken) : null,
+                            ip
+                        });
+                        if (resourceKeys.length > 0 && typeof vaultStore.acquireResourceLeases === 'function') {
+                            try {
+                                const resOut = await vaultStore.acquireResourceLeases({
+                                    keys: [...new Set(resourceKeys)],
+                                    ttlSec: cleanTtlSec,
+                                    holderMachineId: cleanMachineId,
+                                    machineId: cleanMachineId,
+                                    holderHostname: cleanHostname,
+                                    hostname: cleanHostname,
+                                    holderPid: cleanPid,
+                                    pid: cleanPid,
+                                    holderActor: actorName,
+                                    actor: actorName,
+                                    meta: {
+                                        accountId: canonicalAccountId,
+                                        userId: user.id,
+                                        mode: 'local_workspace',
+                                        proxySource
+                                    },
+                                    ip
+                                });
+                                resourceLeases = Array.isArray(resOut?.leases) ? resOut.leases : [];
+                            } catch (resErr) {
+                                await releaseWorkspaceLocalLeasesBestEffort({
+                                    canonicalAccountId,
+                                    leaseToken: lease?.leaseToken,
+                                    fencingToken: lease?.fencingToken,
+                                    resourceLeases: [],
+                                    machineId: cleanMachineId,
+                                    actorName
+                                });
+                                throw resErr;
+                            }
+                        }
+
+                        // Post-acquire TOCTOU check: ensure grant/session was not revoked during pull
+                        const postSession = cloudDb.verifySessionToken(token);
+                        let postAllowed = Boolean(postSession);
+                        if (postAllowed && !cloudDb.isAdmin(postSession.user)) {
+                            const recheck = await vaultStore.checkUserAccountGrant({
+                                userId: postSession.user.id,
+                                accountId: canonicalAccountId,
+                                requiredPerm: 'launch_cloud'
+                            });
+                            postAllowed = Boolean(recheck?.allowed);
+                        }
+                        if (!postAllowed || (typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(canonicalAccountId))) {
+                            await releaseWorkspaceLocalLeasesBestEffort({
+                                canonicalAccountId,
+                                leaseToken: lease?.leaseToken,
+                                fencingToken: lease?.fencingToken,
+                                resourceLeases,
+                                machineId: cleanMachineId,
+                                actorName
+                            });
+                            sendJson(
+                                res,
+                                !postAllowed ? 403 : 409,
+                                {
+                                    error: !postAllowed ? '拉取期间会话失效或账号权限已被收回' : '拉取期间该账号已在云端启动，请先关闭云端会话',
+                                    code: !postAllowed ? 'vault_grant_forbidden' : 'cloud_session_active'
+                                }
+                            );
+                            return;
+                        }
+                    }
+
+                    const expectedIdentitySha256 = bundle?.identitySha256 || bundle?.device?.identitySha256 || null;
+                    const revision = bundle?.revision !== undefined && bundle?.revision !== null ? Number(bundle.revision) : null;
+                    const digestSource = JSON.stringify({
+                        revision,
+                        identitySha256: expectedIdentitySha256,
+                        profileSpec,
+                        effectiveProxy,
+                        storageState: bundle?.storageState || null,
+                        goodStorageState: bundle?.goodStorageState || null
+                    });
+                    const rawBytes = Buffer.byteLength(digestSource, 'utf8');
+                    const contentSha256 = crypto.createHash('sha256').update(digestSource).digest('hex');
+                    const clientContentSha256 = String(body?.clientContentSha256 || '').trim().toLowerCase();
+                    const archiveUnchanged = Boolean(
+                        /^[0-9a-f]{64}$/.test(clientContentSha256) && clientContentSha256 === contentSha256
+                    );
+
+                    const leasePayload = lease
+                        ? {
+                            leaseToken: lease.leaseToken,
+                            fencingToken: lease.fencingToken,
+                            expiresAt: lease.expiresAt || null,
+                            machineId: cleanMachineId
+                        }
+                        : null;
+
+                    const responsePayload = {
+                        ok: true,
+                        accountId: canonicalAccountId,
+                        email,
+                        deviceId,
+                        revision,
+                        identitySha256: expectedIdentitySha256,
+                        contentSha256,
+                        archiveUnchanged,
+                        rawBytes: archiveUnchanged ? 0 : rawBytes,
+                        proxySource,
+                        effectiveProxy,
+                        profileSpec: archiveUnchanged ? null : profileSpec,
+                        storageState: archiveUnchanged ? null : (bundle?.storageState || null),
+                        goodStorageState: archiveUnchanged ? null : (bundle?.goodStorageState || null),
+                        loginCookieCount: Number(bundle?.loginCookieCount || 0),
+                        goodCookieCount: Number(bundle?.goodCookieCount || 0),
+                        lease: leasePayload,
+                        resourceLeases
+                    };
+
+                    cloudDb.appendAudit({
+                        userId: user.id,
+                        username: user.username,
+                        ip,
+                        action: 'workspace.local.pull',
+                        target: canonicalAccountId,
+                        detail: {
+                            deviceId,
+                            acquireLease: acquireLeaseFlag,
+                            archiveUnchanged,
+                            rawBytes: archiveUnchanged ? 0 : rawBytes,
+                            proxySource,
+                            revision
+                        }
+                    });
+
+                    const acceptHeader = String(req.headers.accept || '').toLowerCase();
+                    const acceptsSyncBinary = acceptHeader
+                        .split(',')
+                        .some((part) => part.split(';')[0].trim() === SYNC_FRAME_CONTENT_TYPE);
+                    if (acceptsSyncBinary) {
+                        const encoded = encodeSyncBinaryFrame({
+                            meta: responsePayload,
+                            archiveBuffer: null,
+                            duplex: null,
+                            allowDict: false,
+                            feedToTrainer: false,
+                            level: 9
+                        });
+                        res.writeHead(200, {
+                            'Content-Type': SYNC_FRAME_CONTENT_TYPE,
+                            'Content-Length': String(encoded.frame.length),
+                            'Cache-Control': 'no-store',
+                            'X-Sync-Wire-Bytes': String(encoded.frame.length),
+                            'X-Sync-Raw-Bytes': String(archiveUnchanged ? 0 : rawBytes),
+                            'X-Sync-Archive-Unchanged': archiveUnchanged ? '1' : '0'
+                        });
+                        recordGatewayTxBytes(encoded.frame.length);
+                        res.end(encoded.frame);
+                        return;
+                    }
+
+                    sendJson(res, 200, responsePayload, { 'Cache-Control': 'no-store', Pragma: 'no-cache' });
+                    return;
+                }
+
+                if (localAction === 'heartbeat') {
+                    const body = await readJsonBody(req).catch(() => ({}));
+                    const { canonicalAccountId } = await resolveAuthorizedWorkspaceAccount('launch_cloud');
+                    const leaseToken = String(body?.leaseToken || '').trim();
+                    if (!leaseToken) {
+                        sendJson(res, 400, { error: '缺少 leaseToken', code: VAULT_ERROR_CODES.INVALID_INPUT });
+                        return;
+                    }
+                    const cleanMachineId = String(body?.machineId || `local-user:${user.id}`).trim().slice(0, 128) || `local-user:${user.id}`;
+                    const rawTtl = Number(body?.ttlSec);
+                    const cleanTtlSec = Number.isFinite(rawTtl) && rawTtl >= 30 && rawTtl <= 3600 ? Math.trunc(rawTtl) : 180;
+                    const renewed = await vaultStore.heartbeatLease({
+                        accountIdOrEmail: canonicalAccountId,
+                        accountId: canonicalAccountId,
+                        leaseToken,
+                        fencingToken: body?.fencingToken ?? null,
+                        pid: Number.isInteger(Number(body?.pid)) && Number(body.pid) > 0 ? Number(body.pid) : null,
+                        machineId: cleanMachineId,
+                        ttlSec: cleanTtlSec
+                    });
+                    if (Array.isArray(body?.resourceLeases) && body.resourceLeases.length > 0 && typeof vaultStore.heartbeatResourceLeases === 'function') {
+                        await vaultStore.heartbeatResourceLeases({
+                            leases: body.resourceLeases.map((r) => ({
+                                resourceKey: r.resourceKey,
+                                leaseToken: r.leaseToken,
+                                fencingToken: r.fencingToken
+                            })),
+                            ttlSec: cleanTtlSec,
+                            holderMachineId: cleanMachineId,
+                            machineId: cleanMachineId
+                        }).catch(() => {});
+                    }
+                    sendJson(res, 200, { ok: true, expiresAt: renewed?.expiresAt || null });
+                    return;
+                }
+
+                if (localAction === 'push') {
+                    let body = null;
+                    let wireBytes = 0;
+                    if (hasSyncBinaryContentType(req)) {
+                        const wireBuf = await readRawBody(req, SYNC_MAX_BODY_BYTES, {
+                            onBytes: recordGatewayRxBytes
+                        });
+                        wireBytes = wireBuf.length;
+                        const decoded = decodeSyncBinaryFrame(wireBuf, {
+                            duplex: null,
+                            maxArchiveBytes: SYNC_MAX_ARCHIVE_BYTES
+                        });
+                        body = decoded.meta || {};
+                        if (decoded.archiveBuffer && decoded.archiveBuffer.length > 0 && !body.storageState) {
+                            body.storageState = JSON.parse(decoded.archiveBuffer.toString('utf8'));
+                        }
+                    } else {
+                        body = await readJsonBody(req, 16 * 1024 * 1024);
+                    }
+
+                    const { canonicalAccountId, deviceId } = await resolveAuthorizedWorkspaceAccount('launch_cloud');
+                    if (!deviceId) {
+                        sendJson(res, 409, { error: '该账号尚未绑定浏览器设备', code: 'device_missing' });
+                        return;
+                    }
+                    const storageState = body?.storageState;
+                    if (!storageState || (typeof storageState !== 'object' && !Array.isArray(storageState))) {
+                        sendJson(res, 400, { error: '缺少有效的 storageState 数据', code: VAULT_ERROR_CODES.INVALID_INPUT });
+                        return;
+                    }
+                    const rawBytes = Buffer.byteLength(JSON.stringify(storageState), 'utf8');
+                    const cleanMachineId = String(body?.machineId || `local-user:${user.id}`).trim().slice(0, 128) || `local-user:${user.id}`;
+                    const actorName = String(user.username || user.id);
+                    const suppliedLeaseToken = String(body?.leaseToken || '').trim();
+                    const suppliedFencingToken = body?.fencingToken ?? null;
+                    const resourceLeases = Array.isArray(body?.resourceLeases) ? body.resourceLeases : [];
+                    const releaseAfterPush = body?.releaseLease !== false;
+                    const baseRevision = body?.baseRevision !== undefined && body?.baseRevision !== null ? Number(body.baseRevision) : null;
+
+                    let effectiveLeaseToken = suppliedLeaseToken;
+                    let effectiveFencingToken = suppliedFencingToken;
+                    let tempLeaseAcquired = false;
+
+                    if (!effectiveLeaseToken) {
+                        const vaultRunner = getVaultStreamRunner();
+                        if (typeof vaultRunner?.isAccountBusy === 'function' && vaultRunner.isAccountBusy(canonicalAccountId)) {
+                            sendJson(res, 409, {
+                                error: '该账号当前正在云端运行中，无法无租约覆盖回传',
+                                code: 'cloud_session_active'
+                            });
+                            return;
+                        }
+                        const tempLease = await vaultStore.acquireLease({
+                            accountIdOrEmail: canonicalAccountId,
+                            accountId: canonicalAccountId,
+                            deviceId,
+                            machineId: cleanMachineId,
+                            hostname: body?.hostname ? String(body.hostname).trim().slice(0, 128) : null,
+                            pid: Number.isInteger(Number(body?.pid)) && Number(body.pid) > 0 ? Number(body.pid) : null,
+                            actor: actorName,
+                            ttlSec: 60,
+                            ip
+                        });
+                        effectiveLeaseToken = tempLease.leaseToken;
+                        effectiveFencingToken = tempLease.fencingToken;
+                        tempLeaseAcquired = true;
+                    }
+
+                    let pushResult = null;
+                    try {
+                        pushResult = await vaultStore.pushDeviceBundle({
+                            accountIdOrEmail: canonicalAccountId,
+                            deviceId,
+                            profileSpec: null,
+                            storageState,
+                            leaseToken: effectiveLeaseToken,
+                            fencingToken: effectiveFencingToken,
+                            requireLease: true,
+                            rejectOnGoodDowngrade: false,
+                            ...(tempLeaseAcquired && baseRevision !== null && Number.isFinite(baseRevision) && !body?.forceOverwrite
+                                ? { baseRevision }
+                                : {}),
+                            machineId: cleanMachineId,
+                            actor: actorName,
+                            ip
+                        });
+                    } finally {
+                        if (tempLeaseAcquired || releaseAfterPush) {
+                            await releaseWorkspaceLocalLeasesBestEffort({
+                                canonicalAccountId,
+                                leaseToken: effectiveLeaseToken,
+                                fencingToken: effectiveFencingToken,
+                                resourceLeases,
+                                machineId: cleanMachineId,
+                                actorName
+                            });
+                        }
+                    }
+
+                    cloudDb.appendAudit({
+                        userId: user.id,
+                        username: user.username,
+                        ip,
+                        action: 'workspace.local.push',
+                        target: canonicalAccountId,
+                        detail: {
+                            deviceId,
+                            revision: pushResult?.revision ?? null,
+                            deduplicated: Boolean(pushResult?.deduplicated),
+                            loginCookieCount: pushResult?.loginCookieCount ?? null,
+                            preservedGoodSnapshot: Boolean(pushResult?.preservedGoodSnapshot),
+                            rawBytes,
+                            wireBytes: wireBytes || rawBytes,
+                            releasedLease: Boolean(tempLeaseAcquired || releaseAfterPush)
+                        }
+                    });
+
+                    sendJson(res, 200, {
+                        ok: true,
+                        accountId: canonicalAccountId,
+                        deviceId,
+                        revision: pushResult?.revision ?? null,
+                        deduplicated: Boolean(pushResult?.deduplicated),
+                        loginCookieCount: pushResult?.loginCookieCount ?? 0,
+                        goodCookieCount: pushResult?.goodCookieCount ?? 0,
+                        preservedGoodSnapshot: Boolean(pushResult?.preservedGoodSnapshot),
+                        rawBytes,
+                        wireBytes: wireBytes || rawBytes,
+                        released: Boolean(tempLeaseAcquired || releaseAfterPush)
+                    });
+                    return;
+                }
+
+                if (localAction === 'release') {
+                    const body = await readJsonBody(req).catch(() => ({}));
+                    const { canonicalAccountId } = await resolveAuthorizedWorkspaceAccount('launch_cloud');
+                    const cleanMachineId = String(body?.machineId || `local-user:${user.id}`).trim().slice(0, 128) || `local-user:${user.id}`;
+                    const actorName = String(user.username || user.id);
+                    const leaseToken = String(body?.leaseToken || '').trim();
+                    const resourceLeases = Array.isArray(body?.resourceLeases) ? body.resourceLeases : [];
+
+                    if (leaseToken) {
+                        await releaseWorkspaceLocalLeasesBestEffort({
+                            canonicalAccountId,
+                            leaseToken,
+                            fencingToken: body?.fencingToken ?? null,
+                            resourceLeases,
+                            machineId: cleanMachineId,
+                            actorName
+                        });
+                    } else if (isAdminUser && typeof vaultStore.forceReleaseLease === 'function') {
+                        await vaultStore.forceReleaseLease({
+                            accountIdOrEmail: canonicalAccountId,
+                            reason: 'admin_release_local_workspace',
+                            actor: actorName,
+                            ip
+                        });
+                    } else {
+                        sendJson(res, 409, {
+                            error: '非本机持有的活跃租约，请联系管理员释放或等待租约到期自动回收',
+                            code: VAULT_ERROR_CODES.LEASE_CONFLICT
+                        });
+                        return;
+                    }
+
+                    cloudDb.appendAudit({
+                        userId: user.id,
+                        username: user.username,
+                        ip,
+                        action: 'workspace.local.release',
+                        target: canonicalAccountId,
+                        detail: { hadLeaseToken: Boolean(leaseToken) }
+                    });
+                    sendJson(res, 200, { ok: true, released: true });
+                    return;
+                }
+            } catch (err) {
+                sendVaultApiError(res, err);
+                return;
+            }
         }
 
         // ---- Projects ----

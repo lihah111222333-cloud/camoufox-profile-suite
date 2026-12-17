@@ -18895,9 +18895,11 @@ function computeVaultSavedPct(rawBytes, wireBytes) {
 
 function recordLocalVaultSyncHistory(entry) {
     const st = loadLocalVaultPersistedState();
+    const nowIso = new Date().toISOString();
     const rec = {
         id: crypto.randomUUID(),
-        timestamp: new Date().toISOString(),
+        at: nowIso,
+        timestamp: nowIso,
         ...entry
     };
     st.recentSyncs = [rec, ...(st.recentSyncs || [])].slice(0, 30);
@@ -23362,7 +23364,7 @@ if res.returncode != 0:
             const detectedLocalBrowser = detectLocalBrowser({ allowStockFallback: false });
             const localRunnerReady = Boolean(detectedLocalBrowser);
             const mergedRecentSyncs = [...(vaultLocal.recentSyncs || []), ...(status.recentSyncs || [])]
-                .sort((a, b) => String(b?.timestamp || '').localeCompare(String(a?.timestamp || '')))
+                .sort((a, b) => String(b?.at || b?.timestamp || '').localeCompare(String(a?.at || a?.timestamp || '')))
                 .slice(0, 40);
             return {
                 ...status,

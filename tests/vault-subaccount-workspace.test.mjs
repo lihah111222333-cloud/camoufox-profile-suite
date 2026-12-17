@@ -2581,3 +2581,189 @@ test('6. Grant expiry, instant admin revocation (WS close + graceful flush), and
         await h.close();
     }
 });
+
+test('7. Subaccount local workspace Zstd-9 pull/heartbeat/push/release, 0-byte cache hit, lease conflict, and desktop RPC allowlists', async () => {
+    const {
+        SYNC_FRAME_CONTENT_TYPE,
+        decodeSyncBinaryFrame,
+        encodeSyncBinaryFrame
+    } = await import('../fingerprint/shared/zstd-duplex-dict.mjs');
+
+    // Static checks for Zstd-9 default & desktop RPC allowlists
+    const profileSyncSrc = fs.readFileSync(new URL('../fingerprint/desktop/profile-sync.mjs', import.meta.url), 'utf8');
+    assert.match(profileSyncSrc, /ZSTD_SYNC_COMPRESSION_LEVEL\s*=\s*9\b/);
+    const zstdDictSrc = fs.readFileSync(new URL('../fingerprint/shared/zstd-duplex-dict.mjs', import.meta.url), 'utf8');
+    assert.match(zstdDictSrc, /level\s*=\s*9\b/);
+    const desktopServerSrc = fs.readFileSync(new URL('../fingerprint/desktop/server.mjs', import.meta.url), 'utf8');
+    for (const rpcName of [
+        'cloud_local_pull',
+        'cloud_vault_local_pull',
+        'cloud_vault_local_launch',
+        'cloud_vault_local_stop',
+        'cloud_vault_local_sync_now',
+        'cloud_vault_local_release_lease'
+    ]) {
+        assert.equal(
+            desktopServerSrc.split(rpcName).length >= 4,
+            true,
+            `desktop/server.mjs must register "${rpcName}" in CLIENT_EDITION, ADMIN_GATE_LOCKED, and handleRpc`
+        );
+    }
+
+    const h = await createWorkspaceTestHarness();
+    try {
+        const memberA = await h.createMember('local_op_a');
+        const memberB = await h.createMember('local_op_b');
+        const acc = await h.seedVaultAccount({
+            email: 'local.zstd9@example.test',
+            deviceId: 'acct-localzstd9',
+            exitSn: 'SN_LOCAL9',
+            exitIp: '198.51.100.99',
+            exitCountry: 'VN',
+            loginCookieCount: 8
+        });
+
+        // Ungranted pull rejected (403)
+        const ungranted = await h.api('POST', `/api/workspaces/accounts/${acc.accountId}/local/pull`, {
+            cookie: memberA.cookie,
+            body: { acquireLease: false, machineId: 'mac-a' }
+        });
+        assert.equal(ungranted.status, 403);
+
+        // Grant acc to memberA & memberB
+        await h.api('POST', '/api/admin/account-grants', {
+            body: { userId: memberA.id, accountIds: [acc.accountId], perms: [...VAULT_GRANT_PERMS] }
+        });
+        await h.api('POST', '/api/admin/account-grants', {
+            body: { userId: memberB.id, accountIds: [acc.accountId], perms: [...VAULT_GRANT_PERMS] }
+        });
+
+        // 1) Zstd-9 CFXS binary pull without lease (⬇ 同步到本地) + 0-byte cache hit on repeat
+        const rawPullRes = await fetch(`${h.base}/api/workspaces/accounts/${acc.accountId}/local/pull`, {
+            method: 'POST',
+            headers: {
+                Cookie: memberA.cookie,
+                Origin: h.base,
+                'Content-Type': 'application/json',
+                Accept: SYNC_FRAME_CONTENT_TYPE
+            },
+            body: JSON.stringify({ acquireLease: false, machineId: 'mac-a' })
+        });
+        assert.equal(rawPullRes.status, 200);
+        assert.equal(rawPullRes.headers.get('content-type'), SYNC_FRAME_CONTENT_TYPE);
+        const pullBuf = Buffer.from(await rawPullRes.arrayBuffer());
+        const decodedPull = decodeSyncBinaryFrame(pullBuf);
+        assert.equal(decodedPull.metaEncoding, 'zstd');
+        assert.equal(decodedPull.meta.ok, true);
+        assert.equal(decodedPull.meta.archiveUnchanged, false);
+        assert.equal(decodedPull.meta.deviceId, 'acct-localzstd9');
+        assert.equal(decodedPull.meta.lease, null);
+        assert.ok(decodedPull.meta.contentSha256);
+
+        // Repeat with clientContentSha256 -> 0-byte cache hit (archiveUnchanged: true)
+        const cachedPull = await h.api('POST', `/api/workspaces/accounts/${acc.accountId}/local/pull`, {
+            cookie: memberA.cookie,
+            body: {
+                acquireLease: false,
+                machineId: 'mac-a',
+                clientContentSha256: decodedPull.meta.contentSha256
+            }
+        });
+        assert.equal(cachedPull.status, 200);
+        assert.equal(cachedPull.json.archiveUnchanged, true);
+        assert.equal(cachedPull.json.profileSpec, null);
+
+        // 2) Pull WITH lease (⚡ 本地打开) locks account against memberB local & cloud launch
+        const leasedPull = await h.api('POST', `/api/workspaces/accounts/${acc.accountId}/local/pull`, {
+            cookie: memberA.cookie,
+            body: { acquireLease: true, machineId: 'mac-a', hostname: 'MacBook-A', pid: 12345, ttlSec: 180 }
+        });
+        assert.equal(leasedPull.status, 200);
+        assert.ok(leasedPull.json.lease?.leaseToken);
+
+        const conflictLocalB = await h.api('POST', `/api/workspaces/accounts/${acc.accountId}/local/pull`, {
+            cookie: memberB.cookie,
+            body: { acquireLease: true, machineId: 'mac-b' }
+        });
+        assert.equal(conflictLocalB.status, 409);
+
+        const conflictCloudB = await h.api('POST', `/api/workspaces/accounts/${acc.accountId}/launch`, {
+            cookie: memberB.cookie,
+            body: {}
+        });
+        assert.equal(conflictCloudB.status, 409);
+
+        // 3) Heartbeat succeeds
+        const hbRes = await h.api('POST', `/api/workspaces/accounts/${acc.accountId}/local/heartbeat`, {
+            cookie: memberA.cookie,
+            body: {
+                leaseToken: leasedPull.json.lease.leaseToken,
+                fencingToken: leasedPull.json.lease.fencingToken,
+                resourceLeases: leasedPull.json.resourceLeases,
+                machineId: 'mac-a'
+            }
+        });
+        assert.equal(hbRes.status, 200);
+        assert.equal(hbRes.json.ok, true);
+
+        // 4) Zstd-9 CFXS binary push updates storageState, preserves immutable ProfileSpecV2, and releases lease
+        const updatedCookies = makeGoogleStorageState(11, 'LOCAL_ZSTD9_PUSH_', h.clock.nowMs);
+        const pushFrame = encodeSyncBinaryFrame({
+            meta: {
+                deviceId: acc.deviceId,
+                storageState: updatedCookies,
+                leaseToken: leasedPull.json.lease.leaseToken,
+                fencingToken: leasedPull.json.lease.fencingToken,
+                resourceLeases: leasedPull.json.resourceLeases,
+                machineId: 'mac-a',
+                releaseLease: true
+            },
+            allowDict: false,
+            feedToTrainer: false,
+            level: 9
+        });
+
+        const rawPushRes = await fetch(`${h.base}/api/workspaces/accounts/${acc.accountId}/local/push`, {
+            method: 'POST',
+            headers: {
+                Cookie: memberA.cookie,
+                Origin: h.base,
+                'Content-Type': SYNC_FRAME_CONTENT_TYPE,
+                Accept: 'application/json'
+            },
+            body: pushFrame.frame
+        });
+        assert.equal(rawPushRes.status, 200);
+        const pushJson = await rawPushRes.json();
+        assert.equal(pushJson.ok, true);
+        assert.equal(pushJson.released, true);
+        assert.equal(pushJson.loginCookieCount, 11);
+
+        // Verify stored snapshot updated, identity unchanged, and lease released so memberB can now acquire
+        const afterPushBundle = await h.vaultStore.pullDeviceBundle({
+            accountIdOrEmail: acc.accountId,
+            deviceId: acc.deviceId
+        });
+        assert.equal(afterPushBundle.loginCookieCount, 11);
+        assert.equal(afterPushBundle.storageState.cookies[0].value.startsWith('LOCAL_ZSTD9_PUSH_'), true);
+        assert.equal(afterPushBundle.identitySha256, decodedPull.meta.identitySha256);
+
+        const memberBAcquireAfter = await h.api('POST', `/api/workspaces/accounts/${acc.accountId}/local/pull`, {
+            cookie: memberB.cookie,
+            body: { acquireLease: true, machineId: 'mac-b' }
+        });
+        assert.equal(memberBAcquireAfter.status, 200);
+        const releaseB = await h.api('POST', `/api/workspaces/accounts/${acc.accountId}/local/release`, {
+            cookie: memberB.cookie,
+            body: {
+                leaseToken: memberBAcquireAfter.json.lease.leaseToken,
+                fencingToken: memberBAcquireAfter.json.lease.fencingToken,
+                resourceLeases: memberBAcquireAfter.json.resourceLeases,
+                machineId: 'mac-b'
+            }
+        });
+        assert.equal(releaseB.status, 200);
+    } finally {
+        await h.close();
+    }
+});

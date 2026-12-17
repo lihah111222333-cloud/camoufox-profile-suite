@@ -596,7 +596,7 @@
               <span>已分配的账号环境 (Account Vault)</span>
               <span class="pill ok" id="vaultWorkspacesCount">0</span>
             </div>
-            <span class="muted" style="font-size:12px;">云端安全隔离运行 · 支持按需查看完整凭据（记入审计）与自助配置代理覆盖</span>
+            <span class="muted" style="font-size:12px;">支持「⚡ 本地打开」（关闭后自动 Zstd-9 压缩同步回云端）及云端安全隔离运行 · 支持按需查看完整凭据与自助配置代理</span>
           </div>
           <div id="vaultRotateBanner" class="hidden" style="margin:0 14px 10px;"></div>
           <div style="overflow-x:auto;">
@@ -3238,7 +3238,21 @@
           const isLaunching = vaultLaunchingIds.has(accountId);
           const isStopping = vaultStoppingIds.has(accountId);
           const isRotating = vaultRotatingIds.has(accountId);
-          const isBusy = isLaunching || isStopping || isRotating;
+          const localReady = Boolean(state.localSync?.localRunnerReady);
+          const vLocal = state.localSync?.vaultLocal || {};
+          const activeLocalVault = (vLocal.activeSessions || []).find((s) => s && String(s.accountId) === accountId) || null;
+          const isRunningLocallyHere = Boolean(
+            activeLocalVault ||
+            (vLocal.runningAccountIds || []).includes(accountId)
+          );
+          const vaultInFlight = (vLocal.inFlight || []).find((op) => op && String(op.accountId) === accountId) || null;
+          const isLocalPulling = vaultInFlight?.phase === 'pulling';
+          const isLocalPushing = vaultInFlight?.phase === 'pushing';
+          const vaultPendingItem = (vLocal.pendingQueue || []).find((q) => q && String(q.accountId) === accountId) || null;
+          const isVaultManualSyncable = (vLocal.manualSyncableIds || []).includes(accountId);
+          const lastVaultPush = (state.localSync?.recentSyncs || []).find((r) => r && String(r.accountId || r.profileId) === accountId && r.direction === 'push') || null;
+          const isLocalBusy = localBusyIds.has(accountId) || isLocalPulling;
+          const isBusy = isLaunching || isStopping || isRotating || isLocalBusy;
           const po = hasActiveProxyOverride(w.proxyOverride) ? w.proxyOverride : null;
           const hasSavedRotateUrl = Boolean(po && String(po.ipRotationUrl || '').trim());
           const perms = Array.isArray(w.perms) ? w.perms : ['view', 'launch_cloud', 'reveal_credentials'];
@@ -3246,12 +3260,14 @@
           const status = String(w.status || 'idle');
           const activeStatus = String(w.activeSession?.status || '').toLowerCase();
           const isRunningOrStarting =
+            isRunningLocallyHere ||
             status === 'running_by_me' ||
             status === 'occupied_by_other' ||
             activeStatus === 'running' ||
             activeStatus === 'starting' ||
             isLaunching ||
-            isStopping;
+            isStopping ||
+            isLocalBusy;
 
           // Stage / Gmail / Eligibility / Models / Risk (non-credential only)
           const stageBadges = [];
@@ -3292,24 +3308,45 @@
 
           // Status pill
           let statusHtml = '<span class="pill">空闲</span>';
-          if (status === 'running_by_me') {
+          if (isLocalPulling) {
+            statusHtml = '<span class="pill warn">⬇ Zstd-9 压缩拉取中…</span>';
+          } else if (isLocalPushing) {
+            statusHtml = '<span class="pill warn">⬆ 后台压缩回传中…</span>';
+          } else if (isRunningLocallyHere) {
+            const leaseWarn = activeLocalVault?.leaseLost
+              ? `<div class="muted" style="font-size:11px;margin-top:2px;color:#fca5a5;">⚠ 云端租约已失效（${esc(activeLocalVault.leaseLostReason || '请核对授权或重新同步')}）</div>`
+              : `<div class="muted" style="font-size:11px;margin-top:2px;">${state.localSync?.autoSyncOnClose !== false ? '关闭后自动 Zstd-9 压缩同步到云端' : '已关闭自动同步（关闭后可手动同步）'}</div>`;
+            statusHtml = `<span class="pill ok">⚡ 本地运行中</span>${leaseWarn}`;
+          } else if (vaultPendingItem) {
+            statusHtml = `<span class="pill danger" title="${esc(vaultPendingItem.lastError || '')}">⚠ 待同步云端</span><div class="muted" style="font-size:11px;margin-top:2px;">${esc((vaultPendingItem.lastError || '等待回传登录态').slice(0, 36))}</div>`;
+          } else if (status === 'running_by_me') {
             const startedText = w.activeSession?.startedAt ? formatShortIsoTime(w.activeSession.startedAt) : '';
             const geomText = w.activeSession?.width && w.activeSession?.height
               ? `${w.activeSession.width}×${w.activeSession.height}`
               : '';
             const sessionSub = [startedText ? `启动于 ${startedText}` : '', geomText].filter(Boolean).join(' · ');
-            statusHtml = `<span class="pill ok">运行中（我）</span>${sessionSub ? `<div class="muted" style="font-size:11px;margin-top:3px;">${esc(sessionSub)}</div>` : ''}`;
+            statusHtml = `<span class="pill ok">云端运行中（我）</span>${sessionSub ? `<div class="muted" style="font-size:11px;margin-top:3px;">${esc(sessionSub)}</div>` : ''}`;
           } else if (status === 'occupied_by_other') {
             statusHtml = '<span class="pill warn">使用中（已被占用）</span>';
           } else if (status === 'cooldown') {
             statusHtml = `<span class="pill warn">冷却中</span>${w.cooldownUntil ? `<div class="muted" style="font-size:11px;margin-top:3px;">至 ${esc(formatShortIsoTime(w.cooldownUntil))}</div>` : ''}`;
           } else if (status === 'device_missing') {
             statusHtml = '<span class="pill danger">未绑定设备</span>';
+          } else if (isVaultManualSyncable) {
+            statusHtml = '<span class="pill warn">待手动同步</span><div class="muted" style="font-size:11px;margin-top:2px;">本地已关闭，点击右侧同步到云端</div>';
+          } else if (lastVaultPush?.status === 'ok') {
+            const pct = lastVaultPush.savedPct > 0 ? ` · 省 ${lastVaultPush.savedPct}%` : '';
+            statusHtml = `<span class="pill">空闲</span><div class="muted" style="font-size:11px;margin-top:2px;color:#86efac;">✓ 已压缩同步 (${esc(formatSyncBytes(lastVaultPush.wireBytes || lastVaultPush.compressedBytes))}${pct})</div>`;
+          } else if (lastVaultPush?.status === 'unchanged') {
+            statusHtml = '<span class="pill">空闲</span><div class="muted" style="font-size:11px;margin-top:2px;">✓ 本地无变更</div>';
           }
 
           // Actions
+          const localBtnLabel = isLocalPulling ? '拉取中…' : (isLocalBusy ? '启动中…' : '⚡ 本地打开');
           let actionsHtml = '';
-          if (status === 'running_by_me') {
+          if (isRunningLocallyHere) {
+            actionsHtml = `<button type="button" class="danger sm" data-action="stop-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>关闭并同步</button>`;
+          } else if (status === 'running_by_me') {
             actionsHtml = `
               <button type="button" class="primary sm" data-action="open-vault-viewer" data-account-id="${esc(accountId)}" ${isBusy ? 'disabled' : ''}>打开画面</button>
               <button type="button" class="danger sm" data-action="stop-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isStopping ? '关闭中...' : '关闭'}</button>
@@ -3323,7 +3360,18 @@
           } else if (!canLaunch) {
             actionsHtml = '<button type="button" class="sm" disabled>仅查看权限</button>';
           } else {
-            actionsHtml = `<button type="button" class="primary sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '启动云端浏览器'}</button>`;
+            if (localReady) {
+              actionsHtml += `<button type="button" class="primary sm" data-action="launch-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${esc(localBtnLabel)}</button>`;
+              if (vaultPendingItem && !isLocalPushing) {
+                actionsHtml += `<button type="button" class="sm" data-action="sync-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>⬆ 立即同步</button>`;
+              } else if (isVaultManualSyncable) {
+                actionsHtml += `<button type="button" class="primary sm" data-action="sync-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>⬆ 同步到云端</button>`;
+              }
+              actionsHtml += `<button type="button" class="sm" data-action="pull-local-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>⬇ 同步到本地</button>`;
+              actionsHtml += `<button type="button" class="sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '☁️ 云端打开'}</button>`;
+            } else {
+              actionsHtml = `<button type="button" class="primary sm" data-action="launch-vault-workspace" data-account-id="${esc(accountId)}" data-email="${esc(email)}" ${isBusy ? 'disabled' : ''}>${isLaunching ? '启动中...' : '启动云端浏览器'}</button>`;
+            }
           }
           if (canLaunch) {
             actionsHtml += `<button type="button" class="sm" data-action="open-vault-proxy-modal" data-account-id="${esc(accountId)}" ${isRunningOrStarting ? 'disabled title="运行中不可修改代理，请先停止会话；修改将在下次启动生效"' : (isRotating ? 'disabled title="轮换并探测中…"' : 'title="为当前分配配置自定义代理覆盖"')}>编辑代理</button>`;
@@ -3379,8 +3427,14 @@
         if (lineACard) lineACard.classList.toggle('hidden', hideEmptyLineA);
         if (filterSel) filterSel.classList.toggle('hidden', hideEmptyLineA);
         if (hideEmptyLineA) {
-          if (localBar) localBar.classList.add('hidden');
-          if (subEl) subEl.textContent = '已分配的 Account Vault 账号在云端隔离浏览器运行，支持按需查看完整凭据与自助配置代理覆盖，支持同时打开多个已分配账号。';
+          if (!state.localSync?.localRunnerReady && localBar) {
+            localBar.classList.add('hidden');
+          }
+          if (subEl) {
+            subEl.textContent = state.localSync?.localRunnerReady
+              ? '支持点击「⚡ 本地打开」零延迟本地运行（关闭浏览器后自动 Zstd-9 压缩同步回云端），也支持云端隔离画面模式。'
+              : '已分配的 Account Vault 账号在云端隔离浏览器运行，支持按需查看完整凭据与自助配置代理覆盖，支持同时打开多个已分配账号。';
+          }
         }
         const filter = filterSel ? filterSel.value : '';
         const rows = state.profiles.filter((p) => !filter || p.project_id === filter);
@@ -3444,7 +3498,7 @@
 
           const proxyHtml = renderProfileProxyCell(p, perms, isProfileBusy);
           const canLaunch = perms.has('launch') && Boolean(p.proxy_id);
-          const canShowAdminLocalPull = Boolean(state.isAdmin);
+          const canShowAdminLocalPull = Boolean(state.isAdmin || perms.has('launch'));
           const canShowCloudLaunch = Boolean(state.isAdmin) || !localReady || Boolean(cs?.active && cs.user_id === state.me?.id);
           const canStop = cs?.active && (state.isAdmin || cs.user_id === state.me?.id);
           const canReleaseLease = ls?.active && !isRunningLocallyHere && (state.isAdmin || ls.user_id === state.me?.id);
@@ -3736,16 +3790,35 @@
           const res = await callDesktopRpc('cloud_local_status', {});
           if (gen !== localSyncGen || !state.me) return;
           localSyncFailStreak = 0;
+          const vaultLocal = (res?.vaultLocal && typeof res.vaultLocal === 'object') ? res.vaultLocal : {
+            activeSessions: [],
+            runningAccountIds: [],
+            inFlight: [],
+            pendingQueue: [],
+            manualSyncableIds: [],
+            recentSyncs: []
+          };
           state.localSync = {
             supported: Boolean(res?.supported),
             localRunnerReady: Boolean(res?.localRunnerReady),
+            vaultLocalReady: Boolean(res?.vaultLocalReady),
+            vaultLocal,
             reason: res?.reason || null,
             autoSyncOnClose: res?.autoSyncOnClose !== false,
             serverLoad: res?.serverLoad || null,
-            activeSessions: Array.isArray(res?.activeSessions) ? res.activeSessions : [],
+            activeSessions: [
+              ...(Array.isArray(res?.activeSessions) ? res.activeSessions : []),
+              ...(Array.isArray(vaultLocal.activeSessions) ? vaultLocal.activeSessions : [])
+            ],
             runningLocalIds: Array.isArray(res?.runningLocalIds) ? res.runningLocalIds : [],
-            inFlight: Array.isArray(res?.inFlight) ? res.inFlight : [],
-            pendingQueue: Array.isArray(res?.pendingQueue) ? res.pendingQueue : [],
+            inFlight: [
+              ...(Array.isArray(res?.inFlight) ? res.inFlight : []),
+              ...(Array.isArray(vaultLocal.inFlight) ? vaultLocal.inFlight : [])
+            ],
+            pendingQueue: [
+              ...(Array.isArray(res?.pendingQueue) ? res.pendingQueue : []),
+              ...(Array.isArray(vaultLocal.pendingQueue) ? vaultLocal.pendingQueue : [])
+            ],
             manualSyncableIds: Array.isArray(res?.manualSyncableIds) ? res.manualSyncableIds : [],
             recentSyncs: Array.isArray(res?.recentSyncs) ? res.recentSyncs : [],
             proxyAlerts: (res?.proxyAlerts && typeof res.proxyAlerts === 'object') ? res.proxyAlerts : {}
@@ -3944,6 +4017,145 @@
         } finally {
           leaseReleaseInFlight.delete(id);
           renderProfiles();
+        }
+      }
+
+      function formatVaultLocalRpcError(err, fallbackMsg) {
+        const msg = String(err?.message || err || fallbackMsg || '操作失败');
+        if (/Unknown RPC method|client_edition_rpc_forbidden|admin_gate_locked|404|不支持.*cloud_vault_local/i.test(msg)) {
+          return '当前桌面客户端版本较旧，请先点击顶部或登录页「检测更新」在线升级客户端至最新版后，即可零延迟本地打开并同步金库账号。';
+        }
+        return msg;
+      }
+
+      async function pullLocalVaultWorkspaceOnly(accountId, email) {
+        if (!accountId || localBusyIds.has(accountId) || vaultLaunchingIds.has(accountId)) return;
+        const label = email || accountId;
+        localBusyIds.add(accountId);
+        renderVaultWorkspaces();
+        try {
+          showNotice(`正在将云端金库账号「${label}」Zstd-9 压缩下载并同步到本地…`);
+          const res = await callDesktopRpc('cloud_vault_local_pull', {
+            accountId,
+            email: label
+          });
+          const pull = res?.pull;
+          if (pull?.reusedLocalPending) {
+            showNotice(`✓ 本地已保留「${res?.email || label}」未上传的最新登录态，并已刷新代理与指纹元数据。`);
+          } else if (pull?.cacheHit) {
+            showNotice(`✅ 本地账号「${res?.email || label}」已是最新（0 字节缓存命中）。`);
+          } else if (pull) {
+            const pct = pull.savedPct > 0 ? `，省 ${pull.savedPct}%` : '';
+            showNotice(`✅ 已将云端账号「${res?.email || label}」Zstd-9 同步到本地（${formatSyncBytes(pull.wireBytes || pull.compressedBytes)}${pct}）。`);
+          } else {
+            showNotice(`✅ 已同步「${label}」到本地。`);
+          }
+          await refreshLocalSyncStatus();
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(formatVaultLocalRpcError(e, '下载同步到本地失败'));
+        } finally {
+          localBusyIds.delete(accountId);
+          renderVaultWorkspaces();
+        }
+      }
+
+      async function launchLocalVaultWorkspace(accountId, email) {
+        if (!accountId || localBusyIds.has(accountId) || vaultLaunchingIds.has(accountId)) return;
+        const label = email || accountId;
+        localBusyIds.add(accountId);
+        renderVaultWorkspaces();
+        try {
+          showNotice(`正在 Zstd-9 压缩拉取并在本地启动「${label}」…`);
+          const res = await callDesktopRpc('cloud_vault_local_launch', {
+            accountId,
+            email: label
+          });
+          const pull = res?.pull;
+          if (res?.alreadyRunning) {
+            showNotice(`账号「${label}」已在本地运行中。`);
+          } else if (pull?.reusedLocalPending) {
+            showNotice(`⚡ 已复用本地最新登录态秒开「${res?.email || label}」，关闭浏览器后将自动 Zstd-9 压缩同步到云端。`);
+          } else if (pull?.cacheHit) {
+            showNotice(`⚡ 已秒开本地账号「${res?.email || label}」（命中本地缓存），关闭浏览器后将自动 Zstd-9 压缩同步到云端。`);
+          } else if (pull) {
+            const pct = pull.savedPct > 0 ? `，省 ${pull.savedPct}%` : '';
+            showNotice(`⚡ 本地账号「${res?.email || label}」已打开（拉取 ${formatSyncBytes(pull.wireBytes || pull.compressedBytes)}${pct}），关闭浏览器后将自动 Zstd-9 压缩同步到云端。`);
+          } else {
+            showNotice(`⚡ 本地账号「${label}」已打开，关闭浏览器后将自动 Zstd-9 压缩同步到云端。`);
+          }
+          await refreshLocalSyncStatus();
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(formatVaultLocalRpcError(e, '本地打开失败'));
+        } finally {
+          localBusyIds.delete(accountId);
+          renderVaultWorkspaces();
+        }
+      }
+
+      async function stopLocalVaultWorkspace(accountId, email) {
+        if (!accountId || localBusyIds.has(accountId)) return;
+        const label = email || accountId;
+        localBusyIds.add(accountId);
+        renderVaultWorkspaces();
+        try {
+          showNotice(`正在优雅关闭本地浏览器并 Zstd-9 同步「${label}」…`);
+          const res = await callDesktopRpc('cloud_vault_local_stop', {
+            accountId,
+            sync: true,
+            async: false
+          });
+          const sync = res?.sync;
+          if (sync?.unchanged) {
+            showNotice(`✓ 账号「${label}」已关闭（登录态无变更，已释放云端租约）。`);
+          } else if (sync?.ok && !sync?.skippedAutoSync) {
+            const pct = sync.savedPct > 0 ? `，省 ${sync.savedPct}%` : '';
+            showNotice(`✅ 账号「${label}」已关闭并 Zstd-9 压缩同步到云端（${formatSyncBytes(sync.rawBytes)} → ${formatSyncBytes(sync.wireBytes || sync.compressedBytes)}${pct}）。`);
+          } else {
+            showNotice(`账号「${label}」已关闭。`);
+          }
+          await refreshLocalSyncStatus();
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(formatVaultLocalRpcError(e, '关闭或同步失败，数据已保留在本地待同步队列'));
+          await refreshLocalSyncStatus();
+        } finally {
+          localBusyIds.delete(accountId);
+          renderVaultWorkspaces();
+        }
+      }
+
+      async function syncLocalVaultWorkspaceNow(accountId, email) {
+        if (!accountId || localBusyIds.has(accountId)) return;
+        const label = email || accountId;
+        localBusyIds.add(accountId);
+        renderVaultWorkspaces();
+        try {
+          showNotice(`正在 Zstd-9 压缩同步「${label}」到云端金库…`);
+          const res = await callDesktopRpc('cloud_vault_local_sync_now', {
+            accountId,
+            email: label
+          });
+          const r = res?.result;
+          if (r?.unchanged) {
+            showNotice(`✓ 账号「${label}」与云端一致，无需重复上传。`);
+          } else if (r?.ok) {
+            const pct = r.savedPct > 0 ? `，省 ${r.savedPct}%` : '';
+            showNotice(`✅ 账号「${label}」已 Zstd-9 压缩同步到云端（${formatSyncBytes(r.rawBytes)} → ${formatSyncBytes(r.wireBytes || r.compressedBytes)}${pct}）。`);
+          }
+          await refreshLocalSyncStatus();
+          await loadProfilesOnly();
+        } catch (e) {
+          showNotice('');
+          showAlert(formatVaultLocalRpcError(e, '同步失败'));
+          await refreshLocalSyncStatus();
+        } finally {
+          localBusyIds.delete(accountId);
+          renderVaultWorkspaces();
         }
       }
 
@@ -6439,6 +6651,18 @@
             break;
           case 'launch-vault-workspace':
             launchVaultWorkspace(btn.dataset.accountId, btn.dataset.email);
+            break;
+          case 'launch-local-vault-workspace':
+            launchLocalVaultWorkspace(btn.dataset.accountId, btn.dataset.email);
+            break;
+          case 'pull-local-vault-workspace':
+            pullLocalVaultWorkspaceOnly(btn.dataset.accountId, btn.dataset.email);
+            break;
+          case 'stop-local-vault-workspace':
+            stopLocalVaultWorkspace(btn.dataset.accountId, btn.dataset.email);
+            break;
+          case 'sync-local-vault-workspace':
+            syncLocalVaultWorkspaceNow(btn.dataset.accountId, btn.dataset.email);
             break;
           case 'open-vault-viewer':
             openVaultWorkspaceViewer(btn.dataset.accountId);
