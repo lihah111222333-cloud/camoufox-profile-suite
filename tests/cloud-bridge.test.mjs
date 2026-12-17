@@ -213,3 +213,99 @@ test('Locked Admin Gate keeps cloud_save_config gated while cloud_knock persists
     assert.match(match[0], /'cloud_knock'/);
     assert.match(serverSrc, /hasTlsPinParam\s*=\s*params\?\.tlsFingerprintSha256\s*!==\s*undefined/);
 });
+
+test('desktop server.mjs cold-boots cleanly and migrates legacy vpn1 desktop-state.json to tp5 without ReferenceError', async () => {
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const net = await import('node:net');
+    const { spawn } = await import('node:child_process');
+    const { fileURLToPath } = await import('node:url');
+
+    const tmpStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-vpn1-boot-mig-'));
+    const freePort = await new Promise((resolve, reject) => {
+        const srv = net.createServer();
+        srv.listen(0, '127.0.0.1', () => {
+            const p = srv.address().port;
+            srv.close(() => resolve(p));
+        });
+        srv.on('error', reject);
+    });
+    fs.writeFileSync(
+        path.join(tmpStateDir, 'desktop-state.json'),
+        JSON.stringify({
+            cloudConfig: {
+                serverUrl: 'https://156.238.245.223:9443',
+                serverUrlUserSet: true,
+                knockToken: '',
+                tlsFingerprintSha256: OFFICIAL_CLOUD_GATEWAY_PINS['https://156.238.245.223:9443']
+            },
+            adminGateSession: {
+                username: 'legacy_admin',
+                role: 'admin',
+                serverUrl: 'https://156.238.245.223:9443',
+                expiresAt: Date.now() + 3600_000
+            }
+        }, null, 2),
+        'utf8'
+    );
+
+    const serverScript = fileURLToPath(new URL('../fingerprint/desktop/server.mjs', import.meta.url));
+    const child = spawn(process.execPath, [serverScript], {
+        env: {
+            ...process.env,
+            CAMOUFOX_STUDIO_FORCE_LISTEN: '1',
+            STUDIO_INTERNAL_TOKEN: '',
+            CAMOUFOX_UI_HOST: '127.0.0.1',
+            CAMOUFOX_UI_PORT: String(freePort),
+            CAMOUFOX_UI_DESKTOP: '1',
+            CAMOUFOX_ADMIN_GATE: '1',
+            CAMOUFOX_TELEMETRY_DISABLED: '1',
+            GMAIL_CREATOR_STATE_DIR: tmpStateDir
+        },
+        stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    let stderrText = '';
+    let lastHttpDiag = '';
+    child.stderr.on('data', (c) => { stderrText += c.toString('utf8'); });
+
+    try {
+        let ready = false;
+        for (let i = 0; i < 60; i += 1) {
+            try {
+                const r = await fetch(`http://127.0.0.1:${freePort}/rpc`, {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        Origin: `http://127.0.0.1:${freePort}`,
+                        Referer: `http://127.0.0.1:${freePort}/`
+                    },
+                    body: JSON.stringify({ method: 'shell_state', params: {} })
+                });
+                if (r.status === 200) {
+                    const body = await r.json();
+                    assert.equal(body.error, undefined, `shell_state returned error: ${JSON.stringify(body)} | stderr: ${stderrText}`);
+                    assert.equal(body.result.admin_gate_server_url, 'https://156.240.236.16:8443');
+                    assert.equal(body.result.admin_gate_unlocked, false, 'legacy vpn1 adminGateSession must be cleared');
+                    ready = true;
+                    break;
+                }
+                lastHttpDiag = `HTTP ${r.status}: ${await r.text()}`;
+            } catch (e) {
+                lastHttpDiag = e?.message || String(e);
+            }
+            await new Promise((r) => setTimeout(r, 150));
+        }
+        assert.ok(ready, `server.mjs failed to respond 200 on shell_state (${lastHttpDiag}); stderr=${stderrText}`);
+
+        const migrated = JSON.parse(fs.readFileSync(path.join(tmpStateDir, 'desktop-state.json'), 'utf8'));
+        assert.equal(migrated.vpn1ToTp5DefaultMigrated, true);
+        assert.equal(migrated.cloudConfig.serverUrl, 'https://156.240.236.16:8443');
+        assert.equal(migrated.adminGateSession, null);
+    } finally {
+        child.kill('SIGTERM');
+        await new Promise((r) => child.once('exit', r));
+        fs.rmSync(tmpStateDir, { recursive: true, force: true });
+    }
+});

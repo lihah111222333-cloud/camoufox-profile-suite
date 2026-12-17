@@ -14,7 +14,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const DEFAULT_CONFIG_PATH = path.join(__dirname, 'data', 'knock-config.json');
-export const DEFAULT_WINDOW_MS = 5000;
+export const DEFAULT_WINDOW_MS = 30_000;
 export const DEFAULT_CLOCK_SKEW_MS = 60_000;
 export const MIN_CLOCK_SKEW_MS = 500;
 export const MAX_CLOCK_SKEW_MS = 300_000;

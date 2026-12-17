@@ -1392,8 +1392,10 @@ export const api = {
    *  restarts and the promise never settles. */
   installUpdate: (params?: {
     serverUrl?: string;
+    updateServerUrl?: string;
     username?: string;
     password?: string;
+    allowAutoKnock?: boolean;
   }): Promise<{
     ok?: boolean;
     restarting?: boolean;

@@ -716,6 +716,7 @@ import { classifyPrivateOrLoopbackHost, startLocalProxyRelay } from './proxy-rel
 const pinnedRelays = new Map();
 import { createEdgeClient, extractVerificationCode, normalizeTunnelEgress } from './edge-client.mjs';
 import {
+    DEFAULT_CLOUD_CONFIG,
     decodeKnockToken,
     extractCloudSessionCookieFromHeaders,
     extractCookiePairFromCookieHeader,
@@ -12959,8 +12960,16 @@ function notifyLocalProfileSessionEnded(profileId) {
     });
 }
 
+function safeLoadStateForInfra() {
+    try {
+        return loadState();
+    } catch {
+        return { cloudConfig: { ...DEFAULT_CLOUD_CONFIG } };
+    }
+}
+
 function resolveDesktopUpdaterAuthCookie(serverUrl) {
-    const st = loadState();
+    const st = safeLoadStateForInfra();
     const cleanTarget = String(serverUrl || normalizeCloudConfig(st?.cloudConfig || {}).serverUrl || '').trim().replace(/\/+$/, '');
     if (!cleanTarget) return '';
     if (!IS_CLIENT_EDITION) {
@@ -12973,7 +12982,7 @@ function resolveDesktopUpdaterAuthCookie(serverUrl) {
 }
 
 function resolveDesktopUpdaterAuthCredentials(serverUrl) {
-    const st = loadState();
+    const st = safeLoadStateForInfra();
     const cleanTarget = String(serverUrl || normalizeServerCloudConfig(st?.cloudConfig || {}).serverUrl || '').trim().replace(/\/+$/, '');
     if (!cleanTarget) return { cookie: '', bearerToken: '' };
     const cookie = resolveDesktopUpdaterAuthCookie(cleanTarget);
@@ -13023,11 +13032,15 @@ async function resolveDirectCredentialUpdateContext(state, params = {}) {
         updateServerUrl: effectiveCfg.updateServerUrl || ''
     });
     setScopedUpdateToken(effectiveCfg.serverUrl, authRes.updateToken, authRes.expiresAt);
-    state.cloudConfig = {
-        ...cfg,
-        lastUsername: String(authRes.user?.username || rawUser).trim()
-    };
-    saveState(state);
+    try {
+        state.cloudConfig = {
+            ...cfg,
+            lastUsername: String(authRes.user?.username || rawUser).trim()
+        };
+        saveState(state);
+    } catch {
+        // Never block emergency self-healing updates if state persistence fails
+    }
     return {
         cfg: effectiveCfg,
         authOverride: { bearerToken: authRes.updateToken }
@@ -13040,7 +13053,7 @@ function getAdminAppUpdater() {
         _adminAppUpdater = createDesktopAppUpdater({
             edition: EFFECTIVE_EDITION,
             currentVersion: STUDIO_VERSION,
-            getCloudConfig: () => normalizeServerCloudConfig(loadState().cloudConfig || {}),
+            getCloudConfig: () => normalizeServerCloudConfig(safeLoadStateForInfra().cloudConfig || {}),
             getAuthCredentials: (serverUrl) => resolveDesktopUpdaterAuthCredentials(serverUrl),
             requireAuth: true,
             baseDir: __dirname,
@@ -13074,7 +13087,7 @@ function getAdminTelemetry() {
         _adminTelemetry = createDesktopTelemetry({
             edition: EFFECTIVE_EDITION,
             appVersion: STUDIO_VERSION,
-            getCloudConfig: () => normalizeServerCloudConfig(loadState().cloudConfig || {}),
+            getCloudConfig: () => normalizeServerCloudConfig(safeLoadStateForInfra().cloudConfig || {}),
             baseDir: __dirname,
             stateDir: resolvedStateDir,
             collectLogs: enabled,
@@ -13834,6 +13847,39 @@ function loadState() {
             dirty = true;
         } else if (!merged.privateDnsDefaultMigrated) {
             merged.privateDnsDefaultMigrated = true;
+            dirty = true;
+        }
+        // One-time migration: retire legacy vpn1 (156.238.245.223) saved cloudConfig/session -> tp5 (156.240.236.16:8443)
+        if (!merged.vpn1ToTp5DefaultMigrated && DEFAULT_CLOUD_CONFIG.serverUrl === 'https://156.240.236.16:8443') {
+            const curCloudUrl = String(merged.cloudConfig?.serverUrl || '').trim().toLowerCase();
+            const curKnockHost = String(decodeKnockToken(merged.cloudConfig?.knockToken || '')?.host || '').toLowerCase();
+            if (curCloudUrl.includes('156.238.245.223') || curKnockHost === '156.238.245.223') {
+                merged.cloudConfig = {
+                    serverUrl: DEFAULT_CLOUD_CONFIG.serverUrl,
+                    serverUrlUserSet: true,
+                    knockToken: DEFAULT_CLOUD_CONFIG.knockToken,
+                    tlsFingerprintSha256: DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256,
+                    lastUsername: String(merged.cloudConfig?.lastUsername || '').trim(),
+                    lastKnockedAt: null
+                };
+            }
+            if (String(merged.adminGateSession?.serverUrl || '').toLowerCase().includes('156.238.245.223')) {
+                merged.adminGateSession = null;
+            }
+            merged.vpn1ToTp5DefaultMigrated = true;
+            dirty = true;
+        }
+        if (
+            DEFAULT_CLOUD_CONFIG.knockToken
+            && merged.cloudConfig
+            && String(merged.cloudConfig.serverUrl || '').trim().toLowerCase() === DEFAULT_CLOUD_CONFIG.serverUrl.toLowerCase()
+            && !decodeKnockToken(merged.cloudConfig.knockToken || '')
+        ) {
+            merged.cloudConfig = {
+                ...merged.cloudConfig,
+                knockToken: DEFAULT_CLOUD_CONFIG.knockToken,
+                tlsFingerprintSha256: merged.cloudConfig.tlsFingerprintSha256 || DEFAULT_CLOUD_CONFIG.tlsFingerprintSha256
+            };
             dirty = true;
         }
         // Backfill account_totp from profile credential vault if already stored there
@@ -17254,11 +17300,17 @@ const CLIENT_EDITION_ALLOWED_RPC_METHODS = new Set([
     'cloud_knock',
     'cloud_local_status',
     'cloud_local_set_prefs',
+    'cloud_local_pull',
     'cloud_local_launch',
     'cloud_local_stop',
     'cloud_local_sync_now',
     'cloud_local_retry_pending',
     'cloud_local_release_lease',
+    'cloud_vault_local_pull',
+    'cloud_vault_local_launch',
+    'cloud_vault_local_stop',
+    'cloud_vault_local_sync_now',
+    'cloud_vault_local_release_lease',
     'translate_profile_page',
     'capture_page_diagnostic',
     'profile.verifyAccount'
@@ -17285,11 +17337,17 @@ const ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS = new Set([
     'cloud_knock',
     'cloud_local_status',
     'cloud_local_set_prefs',
+    'cloud_local_pull',
     'cloud_local_launch',
     'cloud_local_stop',
     'cloud_local_sync_now',
     'cloud_local_retry_pending',
     'cloud_local_release_lease',
+    'cloud_vault_local_pull',
+    'cloud_vault_local_launch',
+    'cloud_vault_local_stop',
+    'cloud_vault_local_sync_now',
+    'cloud_vault_local_release_lease',
     'check_update',
     'install_update',
     'update_progress',
@@ -18725,8 +18783,959 @@ function getEphemeralVaultSessionStatus(params = {}) {
 
 async function stopAllEphemeralVaultSessions() {
     const ids = [...ephemeralVaultSessions.keys()];
+    if (ids.length > 0) {
+        await Promise.allSettled(ids.map((sid) => stopEphemeralVaultSession(sid)));
+    }
+    await stopAllLocalVaultWorkspaceSessions();
+}
+
+// ---- Subaccount Account Vault Local Workspace Runner (Zstd-9 pull/push + PG lease + auto-sync on close) ----
+const localVaultWorkspaceSessions = new Map(); // accountId -> session entry
+const localVaultInFlightOps = new Map(); // accountId -> { accountId, email, phase, startedAt }
+let localVaultPersistedLoaded = false;
+let localVaultPersistedState = {
+    pendingQueue: [],
+    manualSyncableIds: [],
+    recentSyncs: []
+};
+let localVaultRetryTimer = null;
+
+function resolveLocalVaultWorkspacesRoot() {
+    let base = null;
+    try {
+        base = ensureStateDirectory();
+    } catch {
+        try { base = getStateDirectory(); } catch {}
+    }
+    const root = path.join(base || path.join(os.tmpdir(), 'camoufox-studio-state'), 'vault-local-workspaces');
+    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(root, 0o700); } catch {}
+    return root;
+}
+
+function loadLocalVaultPersistedState() {
+    if (localVaultPersistedLoaded) return localVaultPersistedState;
+    localVaultPersistedLoaded = true;
+    try {
+        const fp = path.join(resolveLocalVaultWorkspacesRoot(), 'vault-local-state.json');
+        if (fs.existsSync(fp)) {
+            const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
+            if (parsed && typeof parsed === 'object') {
+                localVaultPersistedState = {
+                    pendingQueue: Array.isArray(parsed.pendingQueue) ? parsed.pendingQueue : [],
+                    manualSyncableIds: Array.isArray(parsed.manualSyncableIds) ? parsed.manualSyncableIds : [],
+                    recentSyncs: Array.isArray(parsed.recentSyncs) ? parsed.recentSyncs.slice(0, 30) : []
+                };
+            }
+        }
+    } catch {
+        // start clean
+    }
+    return localVaultPersistedState;
+}
+
+function saveLocalVaultPersistedState() {
+    try {
+        const root = resolveLocalVaultWorkspacesRoot();
+        const fp = path.join(root, 'vault-local-state.json');
+        const tmp = `${fp}.${process.pid}.tmp`;
+        fs.writeFileSync(tmp, JSON.stringify(localVaultPersistedState, null, 2), { mode: 0o600 });
+        try { fs.chmodSync(tmp, 0o600); } catch {}
+        fs.renameSync(tmp, fp);
+    } catch {
+        // best-effort persistence
+    }
+}
+
+function resolveLocalVaultMachineId() {
+    try {
+        const root = resolveLocalVaultWorkspacesRoot();
+        const fp = path.join(root, 'machine-id');
+        if (fs.existsSync(fp)) {
+            const existing = fs.readFileSync(fp, 'utf8').trim();
+            if (existing && isSafeVaultId(existing)) return existing;
+        }
+        const generated = `cfx-local-${crypto.randomBytes(8).toString('hex')}`;
+        fs.writeFileSync(fp, generated, { mode: 0o600 });
+        return generated;
+    } catch {
+        return `cfx-local-${os.hostname().replace(/[^A-Za-z0-9._-]/g, '-').slice(0, 32) || 'host'}`;
+    }
+}
+
+function resolveLocalVaultDevicePaths(serverUrl, deviceId) {
+    if (!isSafeVaultId(deviceId)) {
+        throw new RpcError(400, `无效的金库设备 ID: ${deviceId}`, 'vault_invalid_input');
+    }
+    const originHash = crypto.createHash('sha256').update(String(serverUrl || '').trim().toLowerCase()).digest('hex').slice(0, 16);
+    const scopeDir = path.join(resolveLocalVaultWorkspacesRoot(), originHash);
+    const profilesRoot = path.join(scopeDir, 'profiles');
+    const profileDir = path.join(profilesRoot, deviceId);
+    fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    try { fs.chmodSync(scopeDir, 0o700); } catch {}
+    try { fs.chmodSync(profilesRoot, 0o700); } catch {}
+    try { fs.chmodSync(profileDir, 0o700); } catch {}
+    return {
+        scopeDir,
+        profilesDir: profilesRoot,
+        profileDir,
+        profileJsonPath: path.join(profileDir, 'profile.json'),
+        storageStatePath: path.join(profileDir, 'storage-state.json'),
+        goodStorageStatePath: path.join(profileDir, 'storage-state.good.json'),
+        metaPath: path.join(profileDir, 'vault-workspace-meta.json')
+    };
+}
+
+function computeVaultSavedPct(rawBytes, wireBytes) {
+    const raw = Number(rawBytes) || 0;
+    const wire = Number(wireBytes) || 0;
+    if (raw <= 0 || wire <= 0 || wire >= raw) return 0;
+    return Math.round(((raw - wire) / raw) * 1000) / 10;
+}
+
+function recordLocalVaultSyncHistory(entry) {
+    const st = loadLocalVaultPersistedState();
+    const rec = {
+        id: crypto.randomUUID(),
+        timestamp: new Date().toISOString(),
+        ...entry
+    };
+    st.recentSyncs = [rec, ...(st.recentSyncs || [])].slice(0, 30);
+    saveLocalVaultPersistedState();
+    return rec;
+}
+
+function setLocalVaultManualSyncable(accountId, add = true) {
+    const id = String(accountId || '').trim();
+    if (!id) return;
+    const st = loadLocalVaultPersistedState();
+    const set = new Set(st.manualSyncableIds || []);
+    if (add) set.add(id);
+    else set.delete(id);
+    st.manualSyncableIds = [...set];
+    saveLocalVaultPersistedState();
+}
+
+function upsertLocalVaultPendingItem(item) {
+    const st = loadLocalVaultPersistedState();
+    const idx = st.pendingQueue.findIndex((q) => q && q.accountId === item.accountId);
+    const merged = {
+        ...(idx >= 0 ? st.pendingQueue[idx] : {}),
+        ...item,
+        updatedAt: new Date().toISOString()
+    };
+    if (idx >= 0) st.pendingQueue[idx] = merged;
+    else st.pendingQueue.push(merged);
+    saveLocalVaultPersistedState();
+    scheduleLocalVaultPendingRetry();
+}
+
+function removeLocalVaultPendingItem(accountId) {
+    const st = loadLocalVaultPersistedState();
+    const next = (st.pendingQueue || []).filter((q) => q && q.accountId !== accountId);
+    if (next.length !== (st.pendingQueue || []).length) {
+        st.pendingQueue = next;
+        saveLocalVaultPersistedState();
+    }
+}
+
+function scheduleLocalVaultPendingRetry(delayMs = 12_000) {
+    if (localVaultRetryTimer) return;
+    const st = loadLocalVaultPersistedState();
+    if (!Array.isArray(st.pendingQueue) || st.pendingQueue.length === 0) return;
+    localVaultRetryTimer = setTimeout(() => {
+        localVaultRetryTimer = null;
+        void retryPendingLocalVaultUploads().catch(() => {});
+    }, delayMs);
+    localVaultRetryTimer.unref?.();
+}
+
+function resolveAuthenticatedCloudContextForVault() {
+    const cfg = normalizeServerCloudConfig(loadState().cloudConfig || {});
+    if (!cfg.serverUrl) {
+        throw new RpcError(400, '尚未配置云服务器地址，请先连接云服务器并登录账号。', 'cloud_not_configured');
+    }
+    const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+    if (!cookie) {
+        throw new RpcError(401, '云端登录会话已失效，请重新登录账号后再执行本地打开或同步。', 'cloud_auth_required');
+    }
+    return { cfg, cookie };
+}
+
+function getLocalVaultWorkspaceStatusSnapshot() {
+    const st = loadLocalVaultPersistedState();
+    const activeSessions = [];
+    const runningAccountIds = [];
+    for (const [acctId, sess] of localVaultWorkspaceSessions.entries()) {
+        if (sess.stoppingPromise) continue;
+        runningAccountIds.push(acctId);
+        activeSessions.push({
+            accountId: acctId,
+            profileId: acctId,
+            email: sess.email || acctId,
+            deviceId: sess.deviceId,
+            startedAt: sess.startedAt,
+            leaseLost: Boolean(sess.leaseLost),
+            leaseLostReason: sess.leaseLostReason || null
+        });
+    }
+    return {
+        activeSessions,
+        runningAccountIds,
+        inFlight: [...localVaultInFlightOps.values()],
+        pendingQueue: [...(st.pendingQueue || [])],
+        manualSyncableIds: [...(st.manualSyncableIds || [])],
+        recentSyncs: [...(st.recentSyncs || [])]
+    };
+}
+
+async function pullAndPrepareLocalVaultWorkspace({
+    accountId,
+    email = '',
+    acquireLease = false,
+    forceStopCloud = false,
+    forceDiscardLocal = false
+} = {}) {
+    const cleanAccountId = String(accountId || '').trim();
+    if (!cleanAccountId) {
+        throw new RpcError(400, '缺少目标金库账号 ID (accountId)', 'vault_invalid_input');
+    }
+    const { cfg, cookie } = resolveAuthenticatedCloudContextForVault();
+    const machineId = resolveLocalVaultMachineId();
+    const st = loadLocalVaultPersistedState();
+    const pendingEntry = (st.pendingQueue || []).find((q) => q && q.accountId === cleanAccountId) || null;
+    let cachedContentSha = '';
+    if (!pendingEntry && !forceDiscardLocal && pendingEntry?.deviceId === undefined) {
+        // Look up cached contentSha256 if we previously pulled this accountId
+        try {
+            const indexFp = path.join(resolveLocalVaultWorkspacesRoot(), 'account-device-index.json');
+            const idxMap = readJsonFileBestEffort(indexFp) || {};
+            const knownDev = idxMap[cleanAccountId];
+            if (knownDev && isSafeVaultId(knownDev)) {
+                const paths = resolveLocalVaultDevicePaths(cfg.serverUrl, knownDev);
+                const meta = readJsonFileBestEffort(paths.metaPath);
+                if (meta && !meta.pendingPush && fs.existsSync(paths.profileJsonPath) && fs.existsSync(paths.storageStatePath)) {
+                    cachedContentSha = String(meta.contentSha256 || '').trim().toLowerCase();
+                }
+            }
+        } catch {
+            cachedContentSha = '';
+        }
+    }
+
+    localVaultInFlightOps.set(cleanAccountId, {
+        accountId: cleanAccountId,
+        profileId: cleanAccountId,
+        email: email || cleanAccountId,
+        phase: 'pulling',
+        startedAt: new Date().toISOString()
+    });
+
+    try {
+        const reqBody = JSON.stringify({
+            acquireLease: Boolean(acquireLease),
+            forceStopCloud: Boolean(forceStopCloud),
+            machineId,
+            hostname: os.hostname(),
+            pid: process.pid,
+            ttlSec: 180,
+            ...(cachedContentSha ? { clientContentSha256: cachedContentSha } : {})
+        });
+
+        const pullRes = await requestCloudSyncGatewayBinary(cfg, {
+            path: `/api/workspaces/accounts/${encodeURIComponent(cleanAccountId)}/local/pull`,
+            method: 'POST',
+            cookie,
+            contentType: 'application/json',
+            accept: `${SYNC_FRAME_CONTENT_TYPE}, application/json`,
+            body: Buffer.from(reqBody, 'utf8'),
+            timeoutMs: 60_000
+        });
+
+        let payload = pullRes.json;
+        let wireBytes = Number(pullRes.wireBytes) || 0;
+        if (!payload && String(pullRes.contentType || '').includes(SYNC_FRAME_CONTENT_TYPE)) {
+            const decoded = decodeSyncBinaryFrame(pullRes.body || pullRes.rawBody, { duplex: null });
+            payload = decoded.meta;
+            wireBytes = decoded.wireBytes;
+        }
+        if (pullRes.status !== 200 || !payload?.ok) {
+            throw new RpcError(
+                pullRes.status || 500,
+                payload?.error || payload?.message || `拉取金库账号失败 (HTTP ${pullRes.status})`,
+                payload?.code || 'vault_local_pull_failed'
+            );
+        }
+
+        const resolvedAccountId = String(payload.accountId || cleanAccountId);
+        const resolvedEmail = String(payload.email || email || resolvedAccountId);
+        const deviceId = String(payload.deviceId || '').trim();
+        if (!isSafeVaultId(deviceId)) {
+            throw new RpcError(409, '金库账号未返回有效设备 ID', 'device_missing');
+        }
+
+        try {
+            const indexFp = path.join(resolveLocalVaultWorkspacesRoot(), 'account-device-index.json');
+            const idxMap = readJsonFileBestEffort(indexFp) || {};
+            idxMap[resolvedAccountId] = deviceId;
+            fs.writeFileSync(indexFp, JSON.stringify(idxMap, null, 2), { mode: 0o600 });
+        } catch {}
+
+        const paths = resolveLocalVaultDevicePaths(cfg.serverUrl, deviceId);
+        const existingMeta = readJsonFileBestEffort(paths.metaPath) || {};
+        const hasLocalPending = Boolean(
+            !forceDiscardLocal
+            && (pendingEntry || existingMeta.pendingPush)
+            && fs.existsSync(paths.storageStatePath)
+        );
+        const archiveUnchanged = Boolean(payload.archiveUnchanged && fs.existsSync(paths.profileJsonPath) && fs.existsSync(paths.storageStatePath));
+
+        const profileSpecToUse = (!archiveUnchanged && isPlainObjectVault(payload.profileSpec))
+            ? payload.profileSpec
+            : (readJsonFileBestEffort(paths.profileJsonPath) || payload.profileSpec || {});
+
+        const { profileData, launchOptions } = buildVaultEphemeralProfileLaunchConfig({
+            deviceId,
+            accountId: resolvedAccountId,
+            email: resolvedEmail,
+            display: null,
+            profileSpec: profileSpecToUse,
+            proxy: payload.effectiveProxy ?? profileSpecToUse?.proxy ?? null,
+            profilesDir: paths.profilesDir,
+            profileDir: paths.profileDir,
+            storageStatePath: paths.storageStatePath
+        });
+
+        // On non-Linux desktop hosts, keep native windowing instead of X11 env vars
+        if (process.platform !== 'linux' && launchOptions?.env) {
+            delete launchOptions.env.GDK_BACKEND;
+            delete launchOptions.env.MOZ_ENABLE_WAYLAND;
+        }
+
+        fs.writeFileSync(paths.profileJsonPath, JSON.stringify(profileData, null, 2), { mode: 0o600 });
+        try { fs.chmodSync(paths.profileJsonPath, 0o600); } catch {}
+
+        if (!hasLocalPending && !archiveUnchanged) {
+            const normLatest = normalizeVaultStorageState(payload.storageState);
+            const normGood = normalizeVaultStorageState(payload.goodStorageState);
+            const latestCookies = Number(payload.loginCookieCount || countStorageStateCookies(normLatest));
+            const goodCookies = Number(payload.goodCookieCount || countStorageStateCookies(normGood));
+            const chosenState = (normGood && (!normLatest || (goodCookies >= 3 && latestCookies < goodCookies)))
+                ? normGood
+                : (normLatest || normGood || { cookies: [], origins: [] });
+
+            fs.writeFileSync(paths.storageStatePath, JSON.stringify(chosenState, null, 2), { mode: 0o600 });
+            try { fs.chmodSync(paths.storageStatePath, 0o600); } catch {}
+            if (normGood) {
+                fs.writeFileSync(paths.goodStorageStatePath, JSON.stringify(normGood, null, 2), { mode: 0o600 });
+                try { fs.chmodSync(paths.goodStorageStatePath, 0o600); } catch {}
+            }
+        }
+
+        const nextMeta = {
+            ...existingMeta,
+            accountId: resolvedAccountId,
+            email: resolvedEmail,
+            deviceId,
+            serverUrl: cfg.serverUrl,
+            revision: payload.revision ?? existingMeta.revision ?? null,
+            contentSha256: payload.contentSha256 || existingMeta.contentSha256 || null,
+            identitySha256: payload.identitySha256 || existingMeta.identitySha256 || null,
+            proxySource: payload.proxySource || 'account_default',
+            effectiveProxy: payload.effectiveProxy ?? existingMeta.effectiveProxy ?? null,
+            pendingPush: hasLocalPending,
+            lastPulledAt: new Date().toISOString()
+        };
+        fs.writeFileSync(paths.metaPath, JSON.stringify(nextMeta, null, 2), { mode: 0o600 });
+        try { fs.chmodSync(paths.metaPath, 0o600); } catch {}
+
+        const rawBytes = archiveUnchanged ? 0 : (Number(payload.rawBytes) || wireBytes);
+        const savedPct = archiveUnchanged ? 0 : computeVaultSavedPct(rawBytes, wireBytes);
+
+        return {
+            ok: true,
+            accountId: resolvedAccountId,
+            email: resolvedEmail,
+            deviceId,
+            serverUrl: cfg.serverUrl,
+            machineId,
+            paths,
+            launchOptions,
+            profileData,
+            lease: payload.lease || null,
+            resourceLeases: Array.isArray(payload.resourceLeases) ? payload.resourceLeases : [],
+            revision: nextMeta.revision,
+            pullStats: {
+                cacheHit: archiveUnchanged,
+                reusedLocalPending: hasLocalPending,
+                rawBytes,
+                wireBytes: archiveUnchanged ? 0 : wireBytes,
+                compressedBytes: archiveUnchanged ? 0 : wireBytes,
+                savedPct
+            }
+        };
+    } finally {
+        localVaultInFlightOps.delete(cleanAccountId);
+    }
+}
+
+async function pushLocalVaultWorkspaceToCloud({
+    accountId,
+    deviceId = null,
+    email = '',
+    serverUrl = null,
+    storageState = null,
+    leaseToken = '',
+    fencingToken = null,
+    resourceLeases = [],
+    machineId = null,
+    baseRevision = null,
+    releaseLease = true,
+    forceOverwrite = false
+} = {}) {
+    const cleanAccountId = String(accountId || '').trim();
+    if (!cleanAccountId) {
+        throw new RpcError(400, '缺少目标金库账号 ID (accountId)', 'vault_invalid_input');
+    }
+    const baseCfg = normalizeServerCloudConfig(loadState().cloudConfig || {});
+    const cfg = serverUrl ? normalizeServerCloudConfig({ ...baseCfg, serverUrl }) : baseCfg;
+    const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+    if (!cookie) {
+        throw Object.assign(new Error('云端登录会话已失效，请重新登录后点击立即同步'), {
+            status: 401,
+            code: 'auth_required'
+        });
+    }
+
+    let resolvedDeviceId = deviceId ? String(deviceId).trim() : '';
+    if (!resolvedDeviceId) {
+        const indexFp = path.join(resolveLocalVaultWorkspacesRoot(), 'account-device-index.json');
+        const idxMap = readJsonFileBestEffort(indexFp) || {};
+        resolvedDeviceId = String(idxMap[cleanAccountId] || '').trim();
+    }
+    if (!isSafeVaultId(resolvedDeviceId)) {
+        throw new RpcError(404, '未找到该金库账号的本地缓存数据，请先同步到本地或本地打开', 'local_cache_not_found');
+    }
+
+    const paths = resolveLocalVaultDevicePaths(cfg.serverUrl, resolvedDeviceId);
+    const meta = readJsonFileBestEffort(paths.metaPath) || {};
+    const effectiveEmail = String(email || meta.email || cleanAccountId);
+    const stateToPush = storageState || readJsonFileBestEffort(paths.storageStatePath);
+    if (!stateToPush) {
+        throw new RpcError(404, '本地缺少 storage-state.json 登录态文件，无法同步', 'storage_state_missing');
+    }
+
+    localVaultInFlightOps.set(cleanAccountId, {
+        accountId: cleanAccountId,
+        profileId: cleanAccountId,
+        email: effectiveEmail,
+        phase: 'pushing',
+        startedAt: new Date().toISOString()
+    });
+
+    try {
+        const effMachineId = machineId || resolveLocalVaultMachineId();
+        const rawJson = JSON.stringify(stateToPush);
+        const rawBytes = Buffer.byteLength(rawJson, 'utf8');
+
+        // Encode with Zstd level 9 CFXS binary sync frame
+        const encoded = encodeSyncBinaryFrame({
+            meta: {
+                deviceId: resolvedDeviceId,
+                storageState: stateToPush,
+                leaseToken: leaseToken || null,
+                fencingToken: fencingToken ?? null,
+                resourceLeases: Array.isArray(resourceLeases) ? resourceLeases : [],
+                machineId: effMachineId,
+                hostname: os.hostname(),
+                pid: process.pid,
+                releaseLease: Boolean(releaseLease),
+                baseRevision: baseRevision ?? meta.revision ?? null,
+                forceOverwrite: Boolean(forceOverwrite)
+            },
+            archiveBuffer: null,
+            duplex: null,
+            allowDict: false,
+            feedToTrainer: false,
+            level: 9
+        });
+
+        const pushRes = await requestCloudSyncGatewayBinary(cfg, {
+            path: `/api/workspaces/accounts/${encodeURIComponent(cleanAccountId)}/local/push`,
+            method: 'POST',
+            cookie,
+            contentType: SYNC_FRAME_CONTENT_TYPE,
+            accept: 'application/json',
+            body: encoded.frame,
+            timeoutMs: 90_000
+        });
+
+        const resJson = pushRes.json || (() => {
+            try { return JSON.parse((pushRes.body || pushRes.rawBody || Buffer.alloc(0)).toString('utf8')); } catch { return null; }
+        })();
+
+        if (pushRes.status !== 200 || !resJson?.ok) {
+            throw Object.assign(
+                new Error(resJson?.error || resJson?.message || `金库账号回传失败 (HTTP ${pushRes.status})`),
+                { status: pushRes.status || 500, code: resJson?.code || 'vault_local_push_failed' }
+            );
+        }
+
+        const wireBytes = encoded.wireBytes;
+        const savedPct = computeVaultSavedPct(rawBytes, wireBytes);
+
+        const nextMeta = {
+            ...meta,
+            accountId: cleanAccountId,
+            email: effectiveEmail,
+            deviceId: resolvedDeviceId,
+            revision: resJson.revision ?? meta.revision ?? null,
+            contentSha256: null, // force fresh check on next pull if revision bumped
+            pendingPush: false,
+            lastPushedAt: new Date().toISOString(),
+            lastError: null
+        };
+        fs.writeFileSync(paths.metaPath, JSON.stringify(nextMeta, null, 2), { mode: 0o600 });
+        try { fs.chmodSync(paths.metaPath, 0o600); } catch {}
+
+        removeLocalVaultPendingItem(cleanAccountId);
+        setLocalVaultManualSyncable(cleanAccountId, false);
+
+        const status = resJson.deduplicated ? 'unchanged' : 'ok';
+        recordLocalVaultSyncHistory({
+            profileId: cleanAccountId,
+            accountId: cleanAccountId,
+            profileName: effectiveEmail,
+            email: effectiveEmail,
+            isVault: true,
+            direction: 'push',
+            status,
+            rawBytes,
+            wireBytes,
+            compressedBytes: wireBytes,
+            savedPct
+        });
+
+        return {
+            ok: true,
+            unchanged: Boolean(resJson.deduplicated),
+            accountId: cleanAccountId,
+            profileName: effectiveEmail,
+            deviceId: resolvedDeviceId,
+            revision: resJson.revision ?? null,
+            rawBytes,
+            wireBytes,
+            compressedBytes: wireBytes,
+            savedPct
+        };
+    } catch (err) {
+        const errMsg = String(err?.message || err || '回传云端金库失败');
+        try {
+            const curMeta = readJsonFileBestEffort(paths.metaPath) || {};
+            fs.writeFileSync(paths.metaPath, JSON.stringify({
+                ...curMeta,
+                accountId: cleanAccountId,
+                email: effectiveEmail,
+                deviceId: resolvedDeviceId,
+                pendingPush: true,
+                lastError: errMsg
+            }, null, 2), { mode: 0o600 });
+        } catch {}
+
+        upsertLocalVaultPendingItem({
+            accountId: cleanAccountId,
+            profileId: cleanAccountId,
+            email: effectiveEmail,
+            profileName: effectiveEmail,
+            deviceId: resolvedDeviceId,
+            serverUrl: cfg.serverUrl,
+            baseRevision: baseRevision ?? meta.revision ?? null,
+            lastError: errMsg,
+            isVault: true
+        });
+        recordLocalVaultSyncHistory({
+            profileId: cleanAccountId,
+            accountId: cleanAccountId,
+            profileName: effectiveEmail,
+            email: effectiveEmail,
+            isVault: true,
+            direction: 'push',
+            status: err?.status === 401 ? 'auth_required' : 'error',
+            error: errMsg
+        });
+        throw err;
+    } finally {
+        localVaultInFlightOps.delete(cleanAccountId);
+    }
+}
+
+async function releaseLocalVaultCloudLeaseBestEffort({
+    accountId,
+    serverUrl = null,
+    leaseToken = '',
+    fencingToken = null,
+    resourceLeases = [],
+    machineId = null
+} = {}) {
+    const cleanAccountId = String(accountId || '').trim();
+    if (!cleanAccountId) return { ok: true, released: false };
+    const baseCfg = normalizeServerCloudConfig(loadState().cloudConfig || {});
+    const cfg = serverUrl ? normalizeServerCloudConfig({ ...baseCfg, serverUrl }) : baseCfg;
+    const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+    if (!cookie) return { ok: false, released: false };
+    const res = await requestCloudSyncGatewayJson(cfg, {
+        path: `/api/workspaces/accounts/${encodeURIComponent(cleanAccountId)}/local/release`,
+        method: 'POST',
+        cookie,
+        body: {
+            leaseToken: leaseToken || null,
+            fencingToken: fencingToken ?? null,
+            resourceLeases: Array.isArray(resourceLeases) ? resourceLeases : [],
+            machineId: machineId || resolveLocalVaultMachineId()
+        },
+        timeoutMs: 15_000
+    });
+    if (res.status !== 200) {
+        throw new RpcError(res.status || 409, res.json?.error || '释放金库账号租约失败', res.json?.code || 'vault_release_failed');
+    }
+    return { ok: true, released: true };
+}
+
+async function finalizeLocalVaultWorkspaceSession(accountId, {
+    reason = 'user_stopped',
+    shouldSync = undefined,
+    asyncUpload = false
+} = {}) {
+    const cleanAccountId = String(accountId || '').trim();
+    const entry = localVaultWorkspaceSessions.get(cleanAccountId);
+    if (!entry) {
+        return { ok: true, stopped: true, hadSession: false };
+    }
+    if (entry.stoppingPromise) {
+        return entry.stoppingPromise;
+    }
+
+    entry.stoppingPromise = (async () => {
+        if (entry.heartbeatTimer) {
+            clearInterval(entry.heartbeatTimer);
+            entry.heartbeatTimer = null;
+        }
+        if (entry.watchTimer) {
+            clearInterval(entry.watchTimer);
+            entry.watchTimer = null;
+        }
+
+        let fallbackState = null;
+        let finalStorageState = null;
+        try {
+            const mgr = entry.profileMgr;
+            // Graceful flush BEFORE closing browser (NEVER SIGKILL per AGENTS.md §5)
+            if (mgr) {
+                fallbackState = await captureVaultContextFallbackState(mgr);
+                if (typeof mgr.saveStorageState === 'function') {
+                    try { await mgr.saveStorageState(); } catch {}
+                }
+                if (typeof mgr.stop === 'function') {
+                    try { await mgr.stop(); } catch {}
+                }
+            }
+            const targetStatePath = entry.profileMgr?.storageStatePath || entry.storageStatePath;
+            const diskState = readJsonFileBestEffort(targetStatePath);
+            finalStorageState = (diskState && countStorageStateCookies(diskState) > 0)
+                ? diskState
+                : (fallbackState || diskState || null);
+            if (finalStorageState && targetStatePath) {
+                try {
+                    fs.writeFileSync(targetStatePath, JSON.stringify(finalStorageState, null, 2), { mode: 0o600 });
+                } catch {}
+            }
+        } finally {
+            if (localVaultWorkspaceSessions.get(cleanAccountId) === entry) {
+                localVaultWorkspaceSessions.delete(cleanAccountId);
+            }
+        }
+
+        const autoSyncPref = getLocalCloudSyncManager().getStatus()?.autoSyncOnClose !== false;
+        const doSync = shouldSync !== undefined ? Boolean(shouldSync) : autoSyncPref;
+
+        if (!doSync) {
+            setLocalVaultManualSyncable(cleanAccountId, true);
+            await releaseLocalVaultCloudLeaseBestEffort({
+                accountId: cleanAccountId,
+                serverUrl: entry.serverUrl,
+                leaseToken: entry.leaseToken,
+                fencingToken: entry.fencingToken,
+                resourceLeases: entry.resourceLeases,
+                machineId: entry.machineId
+            }).catch(() => {});
+            return {
+                ok: true,
+                stopped: true,
+                hadSession: true,
+                sync: { ok: true, skippedAutoSync: true }
+            };
+        }
+
+        const runPush = () => pushLocalVaultWorkspaceToCloud({
+            accountId: cleanAccountId,
+            deviceId: entry.deviceId,
+            email: entry.email,
+            serverUrl: entry.serverUrl,
+            storageState: finalStorageState,
+            leaseToken: entry.leaseToken,
+            fencingToken: entry.fencingToken,
+            resourceLeases: entry.resourceLeases,
+            machineId: entry.machineId,
+            baseRevision: entry.revision,
+            releaseLease: true
+        });
+
+        if (asyncUpload) {
+            void runPush().catch(() => {});
+            return {
+                ok: true,
+                stopped: true,
+                hadSession: true,
+                sync: { ok: true, queuedAsync: true }
+            };
+        }
+
+        const syncRes = await runPush();
+        return {
+            ok: true,
+            stopped: true,
+            hadSession: true,
+            sync: syncRes
+        };
+    })();
+
+    return entry.stoppingPromise;
+}
+
+async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceStopCloud = false } = {}) {
+    const cleanAccountId = String(accountId || '').trim();
+    if (!cleanAccountId) {
+        throw new RpcError(400, '缺少目标金库账号 ID (accountId)', 'vault_invalid_input');
+    }
+
+    const existing = localVaultWorkspaceSessions.get(cleanAccountId);
+    if (existing && !existing.stoppingPromise && isEphemeralVaultSessionAlive(existing)) {
+        return {
+            ok: true,
+            accountId: cleanAccountId,
+            email: existing.email || email || cleanAccountId,
+            deviceId: existing.deviceId,
+            launched: true,
+            alreadyRunning: true
+        };
+    }
+    if (existing) {
+        await finalizeLocalVaultWorkspaceSession(cleanAccountId, { reason: 'relaunch_cleanup', shouldSync: false }).catch(() => {});
+    }
+
+    let browser = detectLocalBrowser({ allowStockFallback: false });
+    if (!browser) {
+        try {
+            browser = await ensureCamoufoxEngineInstalledBackground();
+        } catch (err) {
+            throw new RpcError(
+                503,
+                `本机 Camoufox 反检测内核尚未就绪（${err?.message || err}）。`,
+                'no_browser_binary'
+            );
+        }
+    }
+
+    const prepared = await pullAndPrepareLocalVaultWorkspace({
+        accountId: cleanAccountId,
+        email,
+        acquireLease: true,
+        forceStopCloud
+    });
+
+    const {
+        accountId: resolvedAccountId,
+        email: resolvedEmail,
+        deviceId,
+        serverUrl,
+        machineId,
+        paths,
+        launchOptions,
+        profileData,
+        lease,
+        resourceLeases,
+        revision,
+        pullStats
+    } = prepared;
+
+    if (profileData?.proxy?.type === 'wireguard' || launchOptions?.proxy?.type === 'wireguard') {
+        await releaseLocalVaultCloudLeaseBestEffort({
+            accountId: resolvedAccountId,
+            serverUrl,
+            leaseToken: lease?.leaseToken || '',
+            fencingToken: lease?.fencingToken ?? null,
+            resourceLeases,
+            machineId
+        }).catch(() => {});
+        throw new RpcError(422, VAULT_WIREGUARD_UNSUPPORTED_MESSAGE, 'vault_wireguard_unsupported');
+    }
+
+    let profileMgr = null;
+    try {
+        profileMgr = typeof _vaultProfileFactoryForTests === 'function'
+            ? _vaultProfileFactoryForTests(deviceId, launchOptions, {
+                sessionId: `local-${resolvedAccountId}`,
+                profileData,
+                storageStatePath: paths.storageStatePath
+            })
+            : new CamoufoxProfile(deviceId, launchOptions);
+
+        await profileMgr.start();
+    } catch (launchErr) {
+        await releaseLocalVaultCloudLeaseBestEffort({
+            accountId: resolvedAccountId,
+            serverUrl,
+            leaseToken: lease?.leaseToken || '',
+            fencingToken: lease?.fencingToken ?? null,
+            resourceLeases,
+            machineId
+        }).catch(() => {});
+        throw new RpcError(
+            typeof launchErr?.status === 'number' ? launchErr.status : 500,
+            launchErr?.message || '启动本地金库浏览器失败',
+            launchErr?.code || 'vault_local_launch_failed'
+        );
+    }
+
+    const entry = {
+        accountId: resolvedAccountId,
+        email: resolvedEmail,
+        deviceId,
+        serverUrl,
+        machineId,
+        storageStatePath: profileMgr.storageStatePath || paths.storageStatePath,
+        profileMgr,
+        leaseToken: lease?.leaseToken || '',
+        fencingToken: lease?.fencingToken ?? null,
+        resourceLeases,
+        revision,
+        startedAt: new Date().toISOString(),
+        leaseLost: false,
+        leaseLostReason: null,
+        heartbeatTimer: null,
+        watchTimer: null,
+        flushingState: false,
+        stoppingPromise: null
+    };
+    localVaultWorkspaceSessions.set(resolvedAccountId, entry);
+    removeLocalVaultPendingItem(resolvedAccountId);
+    setLocalVaultManualSyncable(resolvedAccountId, false);
+
+    // Hook browser context close event for instant auto-sync when user closes window directly
+    try {
+        profileMgr.context?.once?.('close', () => {
+            if (localVaultWorkspaceSessions.get(resolvedAccountId) === entry && !entry.stoppingPromise) {
+                void finalizeLocalVaultWorkspaceSession(resolvedAccountId, { reason: 'window_closed' }).catch(() => {});
+            }
+        });
+    } catch {}
+
+    // 2.5s liveness check + periodic non-blocking cookie checkpoint so closing window via OS never loses fresh cookies
+    let tickCount = 0;
+    entry.watchTimer = setInterval(() => {
+        if (localVaultWorkspaceSessions.get(resolvedAccountId) !== entry || entry.stoppingPromise) return;
+        if (!isEphemeralVaultSessionAlive(entry)) {
+            void finalizeLocalVaultWorkspaceSession(resolvedAccountId, { reason: 'window_closed' }).catch(() => {});
+            return;
+        }
+        tickCount += 1;
+        if (tickCount % 6 === 0 && !entry.flushingState && typeof entry.profileMgr?.saveStorageState === 'function') {
+            entry.flushingState = true;
+            Promise.resolve(entry.profileMgr.saveStorageState())
+                .catch(() => {})
+                .finally(() => { entry.flushingState = false; });
+        }
+    }, 2500);
+    entry.watchTimer.unref?.();
+
+    // 30s PG account + resource lease heartbeat
+    if (entry.leaseToken) {
+        entry.heartbeatTimer = setInterval(async () => {
+            if (localVaultWorkspaceSessions.get(resolvedAccountId) !== entry || entry.stoppingPromise) return;
+            try {
+                const cfg = normalizeServerCloudConfig({ ...(loadState().cloudConfig || {}), serverUrl: entry.serverUrl });
+                const cookie = getCloudSyncSessionCookie(cfg.serverUrl);
+                if (!cookie) return;
+                const hb = await requestCloudSyncGatewayJson(cfg, {
+                    path: `/api/workspaces/accounts/${encodeURIComponent(resolvedAccountId)}/local/heartbeat`,
+                    method: 'POST',
+                    cookie,
+                    body: {
+                        leaseToken: entry.leaseToken,
+                        fencingToken: entry.fencingToken,
+                        resourceLeases: entry.resourceLeases,
+                        machineId: entry.machineId,
+                        pid: process.pid,
+                        ttlSec: 180
+                    },
+                    timeoutMs: 12_000
+                });
+                if (hb.status === 403 || hb.status === 409 || hb.status === 410) {
+                    entry.leaseLost = true;
+                    entry.leaseLostReason = hb.json?.error || `HTTP ${hb.status}`;
+                } else if (hb.status === 200) {
+                    entry.leaseLost = false;
+                    entry.leaseLostReason = null;
+                }
+            } catch {
+                // transient network jitter tolerated until TTL
+            }
+        }, 30_000);
+        entry.heartbeatTimer.unref?.();
+    }
+
+    return {
+        ok: true,
+        accountId: resolvedAccountId,
+        email: resolvedEmail,
+        deviceId,
+        launched: true,
+        pull: pullStats
+    };
+}
+
+async function retryPendingLocalVaultUploads() {
+    const st = loadLocalVaultPersistedState();
+    const snapshot = [...(st.pendingQueue || [])];
+    const results = [];
+    for (const item of snapshot) {
+        if (!item?.accountId) continue;
+        if (localVaultWorkspaceSessions.has(item.accountId) || localVaultInFlightOps.has(item.accountId)) continue;
+        try {
+            const res = await pushLocalVaultWorkspaceToCloud({
+                accountId: item.accountId,
+                deviceId: item.deviceId || null,
+                email: item.email || item.profileName || '',
+                serverUrl: item.serverUrl || null,
+                baseRevision: item.baseRevision ?? null,
+                releaseLease: true
+            });
+            results.push({ accountId: item.accountId, ok: true, result: res });
+        } catch (err) {
+            results.push({ accountId: item.accountId, ok: false, error: err?.message || String(err) });
+        }
+    }
+    return {
+        ok: true,
+        results,
+        remaining: (loadLocalVaultPersistedState().pendingQueue || []).length
+    };
+}
+
+async function stopAllLocalVaultWorkspaceSessions() {
+    const ids = [...localVaultWorkspaceSessions.keys()];
     if (ids.length === 0) return;
-    await Promise.allSettled(ids.map((sid) => stopEphemeralVaultSession(sid)));
+    await Promise.allSettled(ids.map((id) => finalizeLocalVaultWorkspaceSession(id, { reason: 'app_shutdown' })));
 }
 
 async function handleVaultSessionRpc(method, params = {}) {
@@ -18746,6 +19755,8 @@ async function handleVaultSessionRpc(method, params = {}) {
     }
 }
 
+let cachedDirectUpdateCtx = null;
+
 async function handleRpc(method, params = {}, desktopPage = false, rpcContext = {}) {
     if (IS_CLIENT_EDITION && !CLIENT_EDITION_ALLOWED_RPC_METHODS.has(method)) {
         throw new RpcError(403, `客户端版本不支持管理员本地 RPC: ${method}`, 'client_edition_rpc_forbidden');
@@ -18763,7 +19774,12 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
         }
         return handleVaultSessionRpc(method, params || {});
     }
-    const state = loadState();
+    const isSelfHealInfraMethod =
+        method === 'check_update'
+        || method === 'install_update'
+        || method === 'update_progress'
+        || method === 'telemetry_report';
+    const state = isSelfHealInfraMethod ? safeLoadStateForInfra() : loadState();
     const adminGateRequired = isAdminGateEnabled();
     const adminGateSession = adminGateRequired ? getValidAdminGateSession(state) : null;
     if (adminGateRequired && !adminGateSession && !ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS.has(method)) {
@@ -19059,6 +20075,13 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
             if (hasInlineCreds || params?.serverUrl || params?.updateServerUrl) {
                 try {
                     directCtx = await resolveDirectCredentialUpdateContext(state, params);
+                    if (directCtx.authOverride) {
+                        cachedDirectUpdateCtx = {
+                            cfg: directCtx.cfg,
+                            authOverride: directCtx.authOverride,
+                            expiresAtMs: Date.now() + 25 * 60 * 1000
+                        };
+                    }
                 } catch (credErr) {
                     if (credErr?.authRejected || credErr?.status === 401 || credErr?.status === 403) {
                         return {
@@ -19089,6 +20112,12 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                     };
                 }
             }
+            if (!directCtx.authOverride && cachedDirectUpdateCtx && Date.now() < cachedDirectUpdateCtx.expiresAtMs) {
+                directCtx = {
+                    cfg: cachedDirectUpdateCtx.cfg || directCtx.cfg,
+                    authOverride: cachedDirectUpdateCtx.authOverride
+                };
+            }
             if (!directCtx.authOverride && !hasAuthenticatedUpdateSession(state, directCtx.cfg?.serverUrl)) {
                 return {
                     current: STUDIO_VERSION,
@@ -19105,7 +20134,7 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
             }
             try {
                 const res = await getAdminAppUpdater().checkUpdate({
-                    allowAutoKnock: hasInlineCreds ? false : params?.allowAutoKnock !== false,
+                    allowAutoKnock: hasInlineCreds ? false : Boolean(params?.allowAutoKnock),
                     authOverride: directCtx.authOverride,
                     configOverride: directCtx.cfg
                 });
@@ -19158,6 +20187,12 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
                     throw rpcErr;
                 }
             }
+            if (!directCtx.authOverride && cachedDirectUpdateCtx && Date.now() < cachedDirectUpdateCtx.expiresAtMs) {
+                directCtx = {
+                    cfg: cachedDirectUpdateCtx.cfg || directCtx.cfg,
+                    authOverride: cachedDirectUpdateCtx.authOverride
+                };
+            }
             if (!directCtx.authOverride && !hasAuthenticatedUpdateSession(state, directCtx.cfg?.serverUrl)) {
                 throw new RpcError(
                     401,
@@ -19167,7 +20202,7 @@ async function handleRpc(method, params = {}, desktopPage = false, rpcContext = 
             }
             try {
                 return await getAdminAppUpdater().installUpdate({
-                    allowAutoKnock: hasInlineCreds ? false : true,
+                    allowAutoKnock: hasInlineCreds ? false : Boolean(params?.allowAutoKnock),
                     authOverride: directCtx.authOverride,
                     configOverride: directCtx.cfg
                 });
@@ -22240,11 +23275,18 @@ if res.returncode != 0:
             state.cloudConfig = cfg;
             saveState(state);
             // Brief settle for nftables element insertion then verify gateway reachability
-            await new Promise((r) => setTimeout(r, 180));
-            const probe = await probeCloudHealth(cfg.serverUrl, {
+            await new Promise((r) => setTimeout(r, 200));
+            let probe = await probeCloudHealth(cfg.serverUrl, {
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                timeoutMs: 5000
+                timeoutMs: 15_000
             });
+            if (!probe.ok && probe.code === 'ETIMEDOUT') {
+                await new Promise((r) => setTimeout(r, 500));
+                probe = await probeCloudHealth(cfg.serverUrl, {
+                    tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                    timeoutMs: 15_000
+                });
+            }
             if (!probe.ok) {
                 getAdminTelemetry().capture({
                     level: 'error',
@@ -22316,11 +23358,18 @@ if res.returncode != 0:
                 };
             }
             const status = getLocalCloudSyncManager().getStatus();
+            const vaultLocal = getLocalVaultWorkspaceStatusSnapshot();
             const detectedLocalBrowser = detectLocalBrowser({ allowStockFallback: false });
             const localRunnerReady = Boolean(detectedLocalBrowser);
+            const mergedRecentSyncs = [...(vaultLocal.recentSyncs || []), ...(status.recentSyncs || [])]
+                .sort((a, b) => String(b?.timestamp || '').localeCompare(String(a?.timestamp || '')))
+                .slice(0, 40);
             return {
                 ...status,
+                recentSyncs: mergedRecentSyncs,
                 localRunnerReady,
+                vaultLocalReady: localRunnerReady,
+                vaultLocal,
                 browserDetected: localRunnerReady,
                 browserLabel: detectedLocalBrowser?.label || null,
                 reason: localRunnerReady ? null : 'browser_not_installed',
@@ -22518,7 +23567,15 @@ if res.returncode != 0:
             if (CLOUD_MODE) {
                 throw new RpcError(403, '云端后端模式不支持本地同步。', 'cloud_mode_forbidden');
             }
-            return await getLocalCloudSyncManager().retryPendingQueue();
+            const [lineARes, vaultRes] = await Promise.all([
+                getLocalCloudSyncManager().retryPendingQueue(),
+                retryPendingLocalVaultUploads()
+            ]);
+            return {
+                ...lineARes,
+                results: [...(lineARes?.results || []), ...(vaultRes?.results || [])],
+                remaining: Number(lineARes?.remaining || 0) + Number(vaultRes?.remaining || 0)
+            };
         }
 
         case 'cloud_local_release_lease': {
@@ -22528,6 +23585,74 @@ if res.returncode != 0:
             const profileId = String(params?.profileId || '').trim();
             if (!profileId) throw new RpcError(400, '请提供有效的 profileId。', 'missing_profile_id');
             return await getLocalCloudSyncManager().releaseCloudLease(profileId);
+        }
+
+        case 'cloud_vault_local_pull': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持下载到本地。', 'cloud_mode_forbidden');
+            }
+            const res = await pullAndPrepareLocalVaultWorkspace({
+                accountId: params?.accountId,
+                email: params?.email || '',
+                acquireLease: false,
+                forceStopCloud: Boolean(params?.forceStopCloud),
+                forceDiscardLocal: Boolean(params?.forceDiscardLocal)
+            });
+            return {
+                ok: true,
+                accountId: res.accountId,
+                email: res.email,
+                deviceId: res.deviceId,
+                pull: res.pullStats
+            };
+        }
+
+        case 'cloud_vault_local_launch': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地启动。', 'cloud_mode_forbidden');
+            }
+            return await launchLocalVaultWorkspaceSession({
+                accountId: params?.accountId,
+                email: params?.email || '',
+                forceStopCloud: Boolean(params?.forceStopCloud)
+            });
+        }
+
+        case 'cloud_vault_local_stop': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地关闭。', 'cloud_mode_forbidden');
+            }
+            return await finalizeLocalVaultWorkspaceSession(params?.accountId, {
+                reason: 'user_stopped',
+                shouldSync: params?.sync !== false,
+                asyncUpload: params?.async === true
+            });
+        }
+
+        case 'cloud_vault_local_sync_now': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地同步。', 'cloud_mode_forbidden');
+            }
+            const accountId = String(params?.accountId || '').trim();
+            if (accountId) {
+                const res = await pushLocalVaultWorkspaceToCloud({
+                    accountId,
+                    email: params?.email || '',
+                    forceOverwrite: Boolean(params?.forceOverwrite),
+                    releaseLease: true
+                });
+                return { ok: true, result: res };
+            }
+            return await retryPendingLocalVaultUploads();
+        }
+
+        case 'cloud_vault_local_release_lease': {
+            if (CLOUD_MODE) {
+                throw new RpcError(403, '云端后端模式不支持本地占用释放。', 'cloud_mode_forbidden');
+            }
+            return await releaseLocalVaultCloudLeaseBestEffort({
+                accountId: params?.accountId
+            });
         }
 
         case 'cloud_sync_status': {
@@ -25466,7 +26591,7 @@ const server = http.createServer(async (req, res) => {
             const desktopOrigin = `http://127.0.0.1:${getBoundServerPort()}`;
             const desktopPage = req.headers.origin === desktopOrigin && req.headers.referer === `${desktopOrigin}/`;
             if (desktopPage && (method === 'check_update' || method === 'install_update')) {
-                const st = loadState();
+                const st = safeLoadStateForInfra();
                 const cloudCfg = normalizeCloudConfig(st?.cloudConfig || {});
                 if (cloudCfg.serverUrl && !getCloudSyncSessionCookie(cloudCfg.serverUrl)) {
                     const reqPair = extractCookiePairFromCookieHeader(String(req.headers.cookie || ''));

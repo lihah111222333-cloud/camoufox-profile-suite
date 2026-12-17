@@ -12,10 +12,16 @@ const DEFAULT_TP5_SERVER_URL = "https://156.240.236.16:8443";
 
 function loadSavedServerUrl(fromShell?: string | null): string {
   const backendVal = String(fromShell || "").trim();
-  if (backendVal) return backendVal;
+  if (backendVal && !backendVal.includes("156.238.245.223")) return backendVal;
   try {
     const saved = (localStorage.getItem(SAVED_SERVER_KEY) || "").trim();
-    if (saved) return saved;
+    if (saved) {
+      if (saved.includes("156.238.245.223")) {
+        localStorage.setItem(SAVED_SERVER_KEY, DEFAULT_TP5_SERVER_URL);
+        return DEFAULT_TP5_SERVER_URL;
+      }
+      return saved;
+    }
   } catch {
     // ignore storage read error
   }
@@ -495,7 +501,7 @@ export function AdminGateLogin({
                 disabled={busy || knockBusy || (!serverInput.trim() && !knockTokenInput.trim())}
                 onClick={() => void handleManualKnock()}
                 style={{ padding: "0 10px", fontSize: "12px", flexShrink: 0 }}
-                title={isZh ? "向目标节点发送 5 秒隐身敲门包" : "Send 5s UDP knock sequence"}
+                title={isZh ? "向目标节点发送 30 秒隐身敲门包" : "Send 30s knock sequence"}
               >
                 {knockBusy ? (isZh ? "敲门中…" : "Knocking…") : isZh ? "敲门" : "Knock"}
               </button>

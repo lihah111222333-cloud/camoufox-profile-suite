@@ -757,8 +757,8 @@ export function CloudSyncModal({ isZh, onClose, onSynced }: CloudSyncModalProps)
                   {status?.error
                     ? status.error
                     : isZh
-                      ? "当前未连接到云端网关，请先关闭弹窗并点击「5 秒敲门并连接」放行。"
-                      : "Cloud gateway is not reachable. Please run 5s Knock & Connect first."}
+                      ? "当前未连接到云端网关，请先关闭弹窗并点击「30 秒敲门并连接」放行。"
+                      : "Cloud gateway is not reachable. Please run 30s Knock & Connect first."}
                 </div>
               )}
 

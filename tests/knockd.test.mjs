@@ -599,7 +599,7 @@ test('loadOrCreateKnockConfig auto-generates 0600 config with 3 distinct high po
             assert.ok(p >= 30000 && p <= 60000, `port ${p} should be in 30000..60000`);
         }
         assert.equal(first.config.secret.length, 64);
-        assert.equal(first.config.windowMs, 5000);
+        assert.equal(first.config.windowMs, 30_000);
         assert.equal(first.config.clockSkewMs, 60_000);
         assert.equal(first.config.allowTtlSec, 3600);
         assert.equal(first.config.targetPort, 8443);

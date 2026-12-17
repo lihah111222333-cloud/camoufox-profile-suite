@@ -79,6 +79,11 @@ export function CloudConsoleView({
   const [appUpdate, setAppUpdate] = useState<Awaited<ReturnType<typeof api.checkUpdate>> | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState<UpdateProgress | null>(null);
+  const [updAuthOpen, setUpdAuthOpen] = useState(false);
+  const [updAuthUser, setUpdAuthUser] = useState("");
+  const [updAuthPass, setUpdAuthPass] = useState("");
+  const [updAuthBusy, setUpdAuthBusy] = useState(false);
+  const [updAuthErr, setUpdAuthErr] = useState<string | null>(null);
   const [localStatus, setLocalStatus] = useState<CloudLocalStatus | null>(null);
   const [syncingPending, setSyncingPending] = useState(false);
   const updatePollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -136,14 +141,14 @@ export function CloudConsoleView({
   const runUpdateCheck = useCallback(async (silent = true) => {
     setCheckingUpdate(true);
     try {
-      const res = await api.checkUpdate();
+      const res = await api.checkUpdate({ allowAutoKnock: false });
       setAppUpdate(res);
       if (!silent) {
         if (res.status === "available") {
           setMessage({
             kind: "info",
             text: isZh
-              ? `发现客户端新版本 v${res.latest}（当前 v${res.current}），点击上方「立即在线更新」即可升级。`
+              ? `发现客户端新版本 v${res.latest}（当前 v${res.current}），点击上方「立即在线更新」即可免敲门升级。`
               : `New desktop version v${res.latest} available (current v${res.current}).`,
           });
         } else if (res.status === "current") {
@@ -152,18 +157,12 @@ export function CloudConsoleView({
             text: res.message || (isZh ? `当前已是最新版本 (v${res.current})` : `Up to date (v${res.current})`),
           });
         } else if (res.status === "unauthenticated") {
-          setMessage({
-            kind: "err",
-            text:
-              res.message ||
-              (isZh
-                ? "未认证：请先在下方云端控制台登录账号后再检查与下载更新。"
-                : "Authentication required: please sign in to the Cloud Console first to check or install updates."),
-          });
+          setUpdAuthErr(null);
+          setUpdAuthOpen(true);
         } else {
           setMessage({
             kind: "err",
-            text: res.message || (isZh ? "暂时无法检查更新，请先敲门放行。" : "Unable to check for updates."),
+            text: res.message || (isZh ? "暂时无法连接免敲门更新服务。" : "Unable to check for updates."),
           });
         }
       }
@@ -184,7 +183,7 @@ export function CloudConsoleView({
     setInstallingUpdate({ stage: "checking", received: 0, total: null, error: null, message: isZh ? "正在准备在线更新…" : "Preparing update…" });
     startUpdatePolling();
     try {
-      const res = await api.installUpdate() as unknown as { ok?: boolean; restarting?: boolean; message?: string; version?: string } | undefined;
+      const res = await api.installUpdate({ allowAutoKnock: false }) as unknown as { ok?: boolean; restarting?: boolean; message?: string; version?: string } | undefined;
       if (res && res.restarting) {
         setMessage({
           kind: "ok",
@@ -231,7 +230,7 @@ export function CloudConsoleView({
         setBusy("knocking");
         setMessage({
           kind: "info",
-          text: isZh ? "检测到服务器处于敲门隐身状态，正在自动执行 5 秒敲门放行…" : "Auto-knocking cloud gateway…",
+          text: isZh ? "检测到服务器处于敲门隐身状态，正在自动执行 30 秒敲门放行…" : "Auto-knocking cloud gateway…",
         });
         const kr = await api.cloudKnock({
           serverUrl: loaded.serverUrl,
@@ -381,8 +380,8 @@ export function CloudConsoleView({
         setMessage({
           kind: "err",
           text: isZh
-            ? "未解锁管理端时，请粘贴敲门 Token 后点击「5 秒敲门并连接」（会自动保存网关地址与 TLS 证书指纹）。"
-            : "While Admin Gate is locked, paste a Knock Token and click '5s Knock & Connect' to save and connect.",
+            ? "未解锁管理端时，请粘贴敲门 Token 后点击「30 秒敲门并连接」（会自动保存网关地址与 TLS 证书指纹）。"
+            : "While Admin Gate is locked, paste a Knock Token and click '30s Knock & Connect' to save and connect.",
         });
         return;
       }
@@ -396,7 +395,7 @@ export function CloudConsoleView({
     setBusy("knocking");
     setMessage({
       kind: "info",
-      text: isZh ? "正在发送 3 端口有序加密敲门包（5 秒窗口）…" : "Sending 3-port HMAC knock sequence...",
+      text: isZh ? "正在发送 3 端口有序加密敲门包（30 秒窗口）…" : "Sending 3-port HMAC knock sequence (30s window)...",
     });
     try {
       const res = await api.cloudKnock({
@@ -602,7 +601,7 @@ export function CloudConsoleView({
             >
               {busy === "knocking"
                 ? (isZh ? "敲门放行中…" : "Knocking…")
-                : (isZh ? "🔔 5 秒敲门并连接" : "🔔 5s Knock & Connect")}
+                : (isZh ? "🔔 30 秒敲门并连接" : "🔔 30s Knock & Connect")}
             </button>
             {fullScreen && localBrowsing && <LocalBrowsing isZh={isZh} {...localBrowsing} />}
             {!fullScreen && (
@@ -840,9 +839,9 @@ export function CloudConsoleView({
               <span className="muted" style={{ fontSize: 11 }}>
                 {cfg?.tokenValid
                   ? (isZh
-                    ? `当前已保存敲门参数：${cfg.knockHost}（端口 ${cfg.knockPorts?.join(" → ")}，5 秒窗口放行 1 小时）`
+                    ? `当前已保存敲门参数：${cfg.knockHost}（端口 ${cfg.knockPorts?.join(" → ")}，30 秒窗口放行 1 小时）`
                     : `Saved knock target: ${cfg.knockHost} (${cfg.knockPorts?.join(" -> ")})`)
-                  : (isZh ? "提示：首次使用请先粘贴敲门 Token 并点击「保存配置」或直接点「5 秒敲门并连接」。" : "Paste your Knock Token to enable one-click knocking.")}
+                  : (isZh ? "提示：首次使用请先粘贴敲门 Token 并点击「保存配置」或直接点「30 秒敲门并连接」。" : "Paste your Knock Token to enable one-click knocking.")}
               </span>
               <button type="button" disabled={busy !== "idle"} onClick={() => void handleSave()}>
                 {busy === "saving" ? (isZh ? "保存中…" : "Saving…") : (isZh ? "保存配置" : "Save Config")}
@@ -888,13 +887,13 @@ export function CloudConsoleView({
             }}
           >
             <div style={{ fontSize: 18, fontWeight: 600 }}>
-              {isZh ? "云端控制台处于 5 秒敲门隐身保护状态" : "Cloud Console is Protected by 5s Stealth Knock"}
+              {isZh ? "云端控制台处于 30 秒敲门隐身保护状态" : "Cloud Console is Protected by 30s Stealth Knock"}
             </div>
             <div className="muted" style={{ maxWidth: 480, fontSize: 13 }}>
               {probe?.error ||
                 (isZh
                   ? "未敲门前服务器 8443 端口对公网完全隐身。粘贴管理员发放的敲门 Token 后，点击下方按钮一键敲门并进入登录界面。"
-                  : "Port 8443 is hidden until a valid 5-second knock succeeds. Paste your Knock Token and click below.")}
+                  : "Port 8443 is hidden until a valid 30-second knock succeeds. Paste your Knock Token and click below.")}
             </div>
             <button
               type="button"
@@ -904,7 +903,7 @@ export function CloudConsoleView({
             >
               {busy === "knocking"
                 ? (isZh ? "正在敲门…" : "Knocking…")
-                : (isZh ? "🔔 立即 5 秒敲门并打开登录界面" : "🔔 Knock & Open Cloud Login")}
+                : (isZh ? "🔔 立即 30 秒敲门并打开登录界面" : "🔔 Knock & Open Cloud Login")}
             </button>
           </div>
         )}
@@ -916,6 +915,119 @@ export function CloudConsoleView({
           onClose={() => setShowSyncModal(false)}
           onSynced={() => setFrameKey((k) => k + 1)}
         />
+      )}
+
+      {updAuthOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.62)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 9999,
+            padding: 20,
+          }}
+          onClick={() => { if (!updAuthBusy) setUpdAuthOpen(false); }}
+        >
+          <div
+            className="card"
+            style={{ width: "100%", maxWidth: 400, padding: 22 }}
+            onClick={(ev) => ev.stopPropagation()}
+          >
+            <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 4 }}>
+              {isZh ? "免敲门在线更新" : "Knock-Free Update"}
+            </div>
+            <div className="muted small" style={{ marginBottom: 14 }}>
+              {isZh ? "仅校验云端账号密码即可检测并下载更新，无需敲门。" : "Verify your cloud username and password to check and install updates without port knocking."}
+            </div>
+            <form
+              onSubmit={async (ev) => {
+                ev.preventDefault();
+                if (!updAuthUser.trim() || !updAuthPass) {
+                  setUpdAuthErr(isZh ? "请输入账号和密码。" : "Enter username and password.");
+                  return;
+                }
+                setUpdAuthBusy(true);
+                setUpdAuthErr(null);
+                try {
+                  const targetSrv = (serverUrl || "https://156.240.236.16:8443").includes("156.238.245.223")
+                    ? "https://156.240.236.16:8443"
+                    : (serverUrl || "https://156.240.236.16:8443");
+                  const res = await api.checkUpdate({
+                    serverUrl: targetSrv,
+                    username: updAuthUser.trim(),
+                    password: updAuthPass,
+                    allowAutoKnock: false,
+                  });
+                  if (res.status === "unauthenticated") {
+                    setUpdAuthErr(res.message || (isZh ? "账号或密码错误。" : "Invalid username or password."));
+                    return;
+                  }
+                  if (res.status === "unreachable") {
+                    setUpdAuthErr(res.message || (isZh ? "无法连接免敲门更新服务。" : "Update server unreachable."));
+                    return;
+                  }
+                  setAppUpdate(res);
+                  setUpdAuthOpen(false);
+                  setUpdAuthPass("");
+                  if (res.status === "available") {
+                    setMessage({
+                      kind: "info",
+                      text: isZh
+                        ? `发现客户端新版本 v${res.latest}（当前 v${res.current}），点击上方「立即在线更新」即可免敲门升级。`
+                        : `New desktop version v${res.latest} available.`,
+                    });
+                  } else if (res.status === "current") {
+                    setMessage({
+                      kind: "ok",
+                      text: isZh ? `当前已是最新版本 (v${res.current})` : `Up to date (v${res.current})`,
+                    });
+                  }
+                } catch (err: unknown) {
+                  setUpdAuthErr(String((err as { message?: string } | null)?.message || err));
+                } finally {
+                  setUpdAuthBusy(false);
+                }
+              }}
+            >
+              <label className="small muted" style={{ display: "block", marginBottom: 4 }}>
+                {isZh ? "账号" : "Username"}
+              </label>
+              <input
+                value={updAuthUser}
+                onChange={(ev) => setUpdAuthUser(ev.target.value)}
+                autoFocus
+                style={{ width: "100%", marginBottom: 10 }}
+              />
+              <label className="small muted" style={{ display: "block", marginBottom: 4 }}>
+                {isZh ? "密码" : "Password"}
+              </label>
+              <input
+                type="password"
+                value={updAuthPass}
+                onChange={(ev) => setUpdAuthPass(ev.target.value)}
+                style={{ width: "100%", marginBottom: 12 }}
+              />
+              {updAuthErr && (
+                <div style={{ color: "#f87171", fontSize: 12.5, marginBottom: 10 }}>
+                  {updAuthErr}
+                </div>
+              )}
+              <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                <button type="button" className="ghost" disabled={updAuthBusy} onClick={() => setUpdAuthOpen(false)}>
+                  {isZh ? "取消" : "Cancel"}
+                </button>
+                <button type="submit" className="primary" disabled={updAuthBusy}>
+                  {updAuthBusy ? (isZh ? "检测中…" : "Checking…") : (isZh ? "免敲门检测更新" : "Check Update")}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
       )}
     </div>
   );

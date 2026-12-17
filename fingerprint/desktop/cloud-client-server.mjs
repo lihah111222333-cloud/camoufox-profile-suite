@@ -208,24 +208,47 @@ function loadClientState() {
     } catch {
         stored = {};
     }
-    const storedCloud = (stored.cloudConfig && typeof stored.cloudConfig === 'object') ? stored.cloudConfig : {};
+    let storedCloud = (stored.cloudConfig && typeof stored.cloudConfig === 'object') ? stored.cloudConfig : {};
+    let migratedDirty = false;
+    if (
+        !stored.vpn1ToTp5DefaultMigrated
+        && (BUNDLED_DEFAULTS.serverUrl || 'https://156.240.236.16:8443') === 'https://156.240.236.16:8443'
+    ) {
+        const curUrl = String(storedCloud.serverUrl || '').trim().toLowerCase();
+        const curHost = String(decodeKnockToken(storedCloud.knockToken || '')?.host || '').toLowerCase();
+        if (curUrl.includes('156.238.245.223') || curHost === '156.238.245.223') {
+            storedCloud = {
+                serverUrl: BUNDLED_DEFAULTS.serverUrl || 'https://156.240.236.16:8443',
+                knockToken: BUNDLED_DEFAULTS.knockToken || '',
+                tlsFingerprintSha256: BUNDLED_DEFAULTS.tlsFingerprintSha256 || '',
+                lastUsername: String(storedCloud.lastUsername || '').trim(),
+                lastKnockedAt: null
+            };
+        }
+        migratedDirty = true;
+    }
     const mergedCloud = normalizeClientCloudConfig(
         {
             ...BUNDLED_DEFAULTS,
             ...storedCloud,
-            knockToken: storedCloud.knockToken !== undefined ? storedCloud.knockToken : (BUNDLED_DEFAULTS.knockToken || '')
+            knockToken: storedCloud.knockToken ? storedCloud.knockToken : (BUNDLED_DEFAULTS.knockToken || '')
         },
         {
             previousServerUrl: BUNDLED_DEFAULTS.serverUrl || '',
             previousPin: BUNDLED_DEFAULTS.tlsFingerprintSha256 || ''
         }
     );
-    return {
+    const loadedState = {
         uiPrefs: (stored.uiPrefs && typeof stored.uiPrefs === 'object' && !Array.isArray(stored.uiPrefs))
             ? stored.uiPrefs
             : {},
-        cloudConfig: mergedCloud
+        cloudConfig: mergedCloud,
+        vpn1ToTp5DefaultMigrated: true
     };
+    if (migratedDirty) {
+        try { saveClientState(loadedState); } catch {}
+    }
+    return loadedState;
 }
 
 function saveClientState(state) {
@@ -513,7 +536,7 @@ async function handleClientRpc(method, params = {}) {
             }
             try {
                 const res = await clientAppUpdater.checkUpdate({
-                    allowAutoKnock: hasInlineCreds ? false : params?.allowAutoKnock !== false,
+                    allowAutoKnock: hasInlineCreds ? false : Boolean(params?.allowAutoKnock),
                     authOverride,
                     configOverride: effectiveCfg
                 });
@@ -577,7 +600,7 @@ async function handleClientRpc(method, params = {}) {
             }
             try {
                 return await clientAppUpdater.installUpdate({
-                    allowAutoKnock: hasInlineCreds ? false : true,
+                    allowAutoKnock: hasInlineCreds ? false : Boolean(params?.allowAutoKnock),
                     authOverride,
                     configOverride: effectiveCfg
                 });
@@ -766,11 +789,18 @@ async function handleClientRpc(method, params = {}) {
             if (!cfg.serverUrl && parsed?.url) cfg.serverUrl = parsed.url;
             state.cloudConfig = cfg;
             saveClientState(state);
-            await new Promise((r) => setTimeout(r, 180));
-            const probe = await probeCloudHealth(cfg.serverUrl, {
+            await new Promise((r) => setTimeout(r, 200));
+            let probe = await probeCloudHealth(cfg.serverUrl, {
                 tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                timeoutMs: 5000
+                timeoutMs: 15_000
             });
+            if (!probe.ok && probe.code === 'ETIMEDOUT') {
+                await new Promise((r) => setTimeout(r, 500));
+                probe = await probeCloudHealth(cfg.serverUrl, {
+                    tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                    timeoutMs: 15_000
+                });
+            }
             if (!probe.ok) {
                 clientTelemetry.capture({
                     level: 'error',

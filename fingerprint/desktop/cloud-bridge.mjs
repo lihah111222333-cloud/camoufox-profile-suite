@@ -50,7 +50,9 @@ export const DEFAULT_CLOUD_CONFIG = Object.freeze({
 
 export const OFFICIAL_CLOUD_GATEWAY_PINS = Object.freeze({
     'https://156.240.236.16:8443': 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
-    'https://156.238.245.223:9443': '9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD'
+    'https://156.240.236.16:8444': 'F9:52:BB:91:08:EC:B8:B4:09:AF:7E:F6:11:F7:47:8B:7A:E7:BE:AD:98:7B:3E:9A:DC:B4:DB:81:AC:88:8E:57',
+    'https://156.238.245.223:9443': '9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD',
+    'https://156.238.245.223:9444': '9A:00:7B:26:06:33:F6:DD:53:15:C7:E7:A8:3D:52:04:BA:C6:62:E9:95:59:F6:0F:16:BA:92:2C:52:C2:57:FD'
 });
 
 export function normalizeFingerprint(fp) {
@@ -177,7 +179,7 @@ export function buildKnockPacket({ step, port, secret, timestampMs = Date.now(),
     return Buffer.from(`v1:${step}:${timestampMs}:${nonce}:${hmac}`, 'utf8');
 }
 
-function sendTcpKnockPacket(host, port, packetBuf, timeoutMs = 3500) {
+function sendTcpKnockPacket(host, port, packetBuf, timeoutMs = 8000) {
     return new Promise((resolve, reject) => {
         const ipVersion = net.isIP(host);
         const connOpts = { host, port };
@@ -436,12 +438,12 @@ export function createPinnedHttpsAgent(hostname, port, expectedFingerprintSha256
     return agent;
 }
 
-export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', timeoutMs = 4500 } = {}) {
+export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', timeoutMs = 12_000 } = {}) {
     const parsed = new URL(serverUrl);
     const isHttps = parsed.protocol === 'https:';
     const mod = isHttps ? https : http;
     const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
-    const effectiveTimeoutMs = Math.max(100, Number(timeoutMs) || 4500);
+    const effectiveTimeoutMs = Math.max(100, Number(timeoutMs) || 12_000);
 
     return new Promise((resolve) => {
         const startedAt = Date.now();
@@ -527,7 +529,7 @@ export async function probeCloudHealth(serverUrl, { tlsFingerprintSha256 = '', t
                 stage: timeoutStage,
                 code: 'ETIMEDOUT',
                 health: null,
-                error: '连接超时（端口可能处于敲门隐身锁定状态，请先点击「5 秒敲门放行」）'
+                error: '连接超时（端口可能处于敲门隐身锁定状态，请先点击「30 秒敲门放行」）'
             });
         };
         hardTimer = setTimeout(() => finishTimeout(stage), effectiveTimeoutMs + 50);
@@ -774,7 +776,7 @@ export async function requestCloudGatewayBinary(
         });
 
         req.on('timeout', () => {
-            req.destroy(new Error('云服务器响应超时（若尚未敲门，请先执行 5 秒敲门放行）'));
+            req.destroy(new Error('云服务器响应超时（若尚未敲门，请先执行 30 秒敲门放行）'));
         });
         req.on('error', finishReject);
 
@@ -1075,7 +1077,7 @@ export function proxyCloudHttpRequest(
     });
 
     upstreamReq.on('timeout', () => {
-        upstreamReq.destroy(new Error('云服务器响应超时（若尚未敲门，请先执行 5 秒敲门放行）'));
+        upstreamReq.destroy(new Error('云服务器响应超时（若尚未敲门，请先执行 30 秒敲门放行）'));
     });
 
     upstreamReq.on('error', (err) => {

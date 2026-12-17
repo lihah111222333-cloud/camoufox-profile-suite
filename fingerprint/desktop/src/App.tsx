@@ -220,7 +220,7 @@ export function App() {
     setInstalling({ stage: "checking", received: 0, total: null, error: null });
     startUpdatePolling();
     try {
-      const res = await api.installUpdate() as unknown as {
+      const res = await api.installUpdate({ allowAutoKnock: false }) as unknown as {
         ok?: boolean;
         restarting?: boolean;
         upToDate?: boolean;
@@ -477,6 +477,13 @@ export function App() {
   const isZh = resolved === "zh";
   const { ask, dialog: askDialog } = useAsk();
 
+  const [updAuthModalOpen, setUpdAuthModalOpen] = useState(false);
+  const [updAuthServer, setUpdAuthServer] = useState("https://156.240.236.16:8443");
+  const [updAuthUser, setUpdAuthUser] = useState("");
+  const [updAuthPass, setUpdAuthPass] = useState("");
+  const [updAuthBusy, setUpdAuthBusy] = useState(false);
+  const [updAuthErr, setUpdAuthErr] = useState<string | null>(null);
+
   const handleManualCheckUpdate = useCallback(async () => {
     if (manualCheckingUpdate) return;
     setManualCheckingUpdate(true);
@@ -486,7 +493,7 @@ export function App() {
       updateFeedbackTimerRef.current = null;
     }
     try {
-      const res = await api.checkUpdate();
+      const res = await api.checkUpdate({ allowAutoKnock: false });
       setUpdate(res);
       if (res.status === "available" && res.latest) {
         try {
@@ -508,11 +515,14 @@ export function App() {
         });
         updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 5000);
       } else if (res.status === "unauthenticated") {
-        setUpdateCheckFeedback({
-          kind: "err",
-          text: res.message || (isZh ? "请先登录认证账号后再检查与下载更新。" : "Sign in first to check and install updates."),
-        });
-        updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 6000);
+        const currentSrv = shell?.admin_gate_server_url?.trim() || "https://156.240.236.16:8443";
+        setUpdAuthServer(currentSrv.includes("156.238.245.223") ? "https://156.240.236.16:8443" : currentSrv);
+        const defaultUser = shell?.admin_gate_user?.username || shell?.admin_gate_last_username || "";
+        if (!updAuthUser && defaultUser) {
+          setUpdAuthUser(defaultUser);
+        }
+        setUpdAuthErr(null);
+        setUpdAuthModalOpen(true);
       } else {
         setUpdateCheckFeedback({
           kind: "err",
@@ -853,13 +863,133 @@ export function App() {
   if (fatal) {
     return (
       <div className="splash">
-        <div>Fury</div>
+        <div>Camoufox Studio</div>
         <p className="error" style={{ maxWidth: 460, marginTop: "var(--s-4)" }}>
           {fatal}
         </p>
-        <button className="ghost" onClick={() => window.location.reload()}>
-          {t("app.retry")}
-        </button>
+        <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
+          <button className="ghost" onClick={() => window.location.reload()}>
+            {t("app.retry")}
+          </button>
+          <button
+            className="primary"
+            onClick={() => {
+              setUpdAuthErr(null);
+              setUpdAuthModalOpen(true);
+            }}
+          >
+            {isZh ? "免敲门在线修复更新" : "Knock-Free Repair Update"}
+          </button>
+        </div>
+        {updAuthModalOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            style={{
+              position: "fixed",
+              inset: 0,
+              background: "rgba(0,0,0,0.7)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              zIndex: 9999,
+              padding: 20,
+            }}
+            onClick={() => { if (!updAuthBusy) setUpdAuthModalOpen(false); }}
+          >
+            <div
+              className="card"
+              style={{ width: "100%", maxWidth: 400, padding: 22, textAlign: "left" }}
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 4 }}>
+                {isZh ? "免敲门在线修复更新" : "Knock-Free Repair Update"}
+              </div>
+              <div className="muted small" style={{ marginBottom: 14 }}>
+                {isZh ? "输入云端账号密码即可免敲门下载并安装最新修复补丁。" : "Enter cloud credentials to download and install the latest hot-patch without port knocking."}
+              </div>
+              <form
+                onSubmit={async (ev) => {
+                  ev.preventDefault();
+                  if (!updAuthUser.trim() || !updAuthPass) {
+                    setUpdAuthErr(isZh ? "请输入账号和密码。" : "Enter username and password.");
+                    return;
+                  }
+                  setUpdAuthBusy(true);
+                  setUpdAuthErr(null);
+                  try {
+                    const targetSrv = updAuthServer.trim() || "https://156.240.236.16:8443";
+                    const chk = await api.checkUpdate({
+                      serverUrl: targetSrv,
+                      username: updAuthUser.trim(),
+                      password: updAuthPass,
+                      allowAutoKnock: false,
+                    });
+                    if (chk.status === "unauthenticated") {
+                      setUpdAuthErr(chk.message || (isZh ? "账号或密码错误。" : "Invalid credentials."));
+                      return;
+                    }
+                    if (chk.status === "unreachable") {
+                      setUpdAuthErr(chk.message || (isZh ? "无法连接免敲门更新服务。" : "Update server unreachable."));
+                      return;
+                    }
+                    await api.installUpdate({
+                      serverUrl: targetSrv,
+                      username: updAuthUser.trim(),
+                      password: updAuthPass,
+                      allowAutoKnock: false,
+                    });
+                    window.location.reload();
+                  } catch (err: unknown) {
+                    setUpdAuthErr(String((err as { message?: string } | null)?.message || err));
+                  } finally {
+                    setUpdAuthBusy(false);
+                  }
+                }}
+              >
+                <label className="small muted" style={{ display: "block", marginBottom: 4 }}>
+                  {isZh ? "更新服务器" : "Server URL"}
+                </label>
+                <input
+                  value={updAuthServer}
+                  onChange={(ev) => setUpdAuthServer(ev.target.value)}
+                  style={{ width: "100%", marginBottom: 10 }}
+                />
+                <label className="small muted" style={{ display: "block", marginBottom: 4 }}>
+                  {isZh ? "账号" : "Username"}
+                </label>
+                <input
+                  value={updAuthUser}
+                  onChange={(ev) => setUpdAuthUser(ev.target.value)}
+                  autoFocus
+                  style={{ width: "100%", marginBottom: 10 }}
+                />
+                <label className="small muted" style={{ display: "block", marginBottom: 4 }}>
+                  {isZh ? "密码" : "Password"}
+                </label>
+                <input
+                  type="password"
+                  value={updAuthPass}
+                  onChange={(ev) => setUpdAuthPass(ev.target.value)}
+                  style={{ width: "100%", marginBottom: 12 }}
+                />
+                {updAuthErr && (
+                  <div style={{ color: "#f87171", fontSize: 12.5, marginBottom: 10 }}>
+                    {updAuthErr}
+                  </div>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button type="button" className="ghost" disabled={updAuthBusy} onClick={() => setUpdAuthModalOpen(false)}>
+                    {isZh ? "取消" : "Cancel"}
+                  </button>
+                  <button type="submit" className="primary" disabled={updAuthBusy}>
+                    {updAuthBusy ? (isZh ? "修复安装中…" : "Updating…") : (isZh ? "立即下载并修复" : "Download & Repair")}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -2959,6 +3089,123 @@ export function App() {
             running={isOpenHere(extFor, { local, userId: me?.user_id, machine: shell.machine_name })}
             onClose={() => setExtFor(null)}
           />
+        )}
+        {updAuthModalOpen && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            style={{
+              position: "fixed",
+              inset: 0,
+              background: "rgba(0,0,0,0.62)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              zIndex: 9999,
+              padding: 20,
+            }}
+            onClick={() => { if (!updAuthBusy) setUpdAuthModalOpen(false); }}
+          >
+            <div
+              className="card"
+              style={{ width: "100%", maxWidth: 400, padding: 22 }}
+              onClick={(ev) => ev.stopPropagation()}
+            >
+              <div style={{ fontSize: 16, fontWeight: 700, marginBottom: 4 }}>
+                {isZh ? "免敲门在线更新" : "Knock-Free Update"}
+              </div>
+              <div className="muted small" style={{ marginBottom: 14 }}>
+                {isZh ? "仅校验云端账号密码即可检测并下载更新，无需敲门。" : "Verify your cloud username and password to check and install updates without port knocking."}
+              </div>
+              <form
+                onSubmit={async (ev) => {
+                  ev.preventDefault();
+                  if (!updAuthUser.trim() || !updAuthPass) {
+                    setUpdAuthErr(isZh ? "请输入账号和密码。" : "Enter username and password.");
+                    return;
+                  }
+                  setUpdAuthBusy(true);
+                  setUpdAuthErr(null);
+                  try {
+                    const res = await api.checkUpdate({
+                      serverUrl: updAuthServer.trim() || "https://156.240.236.16:8443",
+                      username: updAuthUser.trim(),
+                      password: updAuthPass,
+                      allowAutoKnock: false,
+                    });
+                    if (res.status === "unauthenticated") {
+                      setUpdAuthErr(res.message || (isZh ? "账号或密码错误。" : "Invalid username or password."));
+                      return;
+                    }
+                    if (res.status === "unreachable") {
+                      setUpdAuthErr(res.message || (isZh ? "无法连接免敲门更新服务。" : "Update server unreachable."));
+                      return;
+                    }
+                    setUpdate(res);
+                    setUpdAuthModalOpen(false);
+                    setUpdAuthPass("");
+                    if (res.status === "available" && res.latest) {
+                      setDismissedUpdate(null);
+                      setUpdateCheckFeedback({
+                        kind: "info",
+                        text: isZh ? `发现新版本 v${res.latest.replace(/^v/i, "")}（点击上方更新）` : `Update v${res.latest} available`,
+                      });
+                    } else if (res.status === "current") {
+                      setUpdateCheckFeedback({
+                        kind: "ok",
+                        text: isZh ? `已是最新 v${res.current}` : `Up to date v${res.current}`,
+                      });
+                      updateFeedbackTimerRef.current = setTimeout(() => setUpdateCheckFeedback(null), 5000);
+                    }
+                  } catch (err: unknown) {
+                    setUpdAuthErr(String((err as { message?: string } | null)?.message || err));
+                  } finally {
+                    setUpdAuthBusy(false);
+                  }
+                }}
+              >
+                <label className="small muted" style={{ display: "block", marginBottom: 4 }}>
+                  {isZh ? "更新服务器" : "Server URL"}
+                </label>
+                <input
+                  value={updAuthServer}
+                  onChange={(ev) => setUpdAuthServer(ev.target.value)}
+                  style={{ width: "100%", marginBottom: 10 }}
+                />
+                <label className="small muted" style={{ display: "block", marginBottom: 4 }}>
+                  {isZh ? "账号" : "Username"}
+                </label>
+                <input
+                  value={updAuthUser}
+                  onChange={(ev) => setUpdAuthUser(ev.target.value)}
+                  autoFocus
+                  style={{ width: "100%", marginBottom: 10 }}
+                />
+                <label className="small muted" style={{ display: "block", marginBottom: 4 }}>
+                  {isZh ? "密码" : "Password"}
+                </label>
+                <input
+                  type="password"
+                  value={updAuthPass}
+                  onChange={(ev) => setUpdAuthPass(ev.target.value)}
+                  style={{ width: "100%", marginBottom: 12 }}
+                />
+                {updAuthErr && (
+                  <div style={{ color: "#f87171", fontSize: 12.5, marginBottom: 10 }}>
+                    {updAuthErr}
+                  </div>
+                )}
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  <button type="button" className="ghost" disabled={updAuthBusy} onClick={() => setUpdAuthModalOpen(false)}>
+                    {isZh ? "取消" : "Cancel"}
+                  </button>
+                  <button type="submit" className="primary" disabled={updAuthBusy}>
+                    {updAuthBusy ? (isZh ? "检测中…" : "Checking…") : (isZh ? "免敲门检测更新" : "Check Update")}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>
         )}
         </Suspense>
       </main>

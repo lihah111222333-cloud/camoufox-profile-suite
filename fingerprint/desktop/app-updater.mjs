@@ -26,6 +26,7 @@ import path from 'node:path';
 import { execFile, execFileSync, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
+    OFFICIAL_CLOUD_GATEWAY_PINS,
     checkCloudPeerCertificate,
     createPinnedHttpsAgent,
     decodeKnockToken,
@@ -244,7 +245,7 @@ export async function authenticateCloudUpdateCredentials(
         password,
         tlsFingerprintSha256 = '',
         updateServerUrl = '',
-        timeoutMs = 6_000
+        timeoutMs = 15_000
     } = {}
 ) {
     const cleanServer = String(serverUrl || '').trim().replace(/\/+$/, '');
@@ -257,25 +258,51 @@ export async function authenticateCloudUpdateCredentials(
         throw Object.assign(new Error('请输入账号和密码。'), { status: 400, code: 'missing_credentials' });
     }
     const knockFreeBase = deriveKnockFreeUpdateServerUrl(cleanServer, updateServerUrl);
-    const candidates = knockFreeBase && knockFreeBase !== cleanServer
-        ? [knockFreeBase, cleanServer]
-        : [cleanServer];
+    const candidateSpecs = [];
+    if (knockFreeBase && knockFreeBase !== cleanServer) {
+        candidateSpecs.push({ baseUrl: knockFreeBase, pin: tlsFingerprintSha256 });
+        if (cleanServer.includes('156.238.245.223')) {
+            candidateSpecs.push({
+                baseUrl: 'https://156.240.236.16:8444',
+                pin: OFFICIAL_CLOUD_GATEWAY_PINS['https://156.240.236.16:8444'] || OFFICIAL_CLOUD_GATEWAY_PINS['https://156.240.236.16:8443'] || ''
+            });
+        }
+    } else {
+        candidateSpecs.push({ baseUrl: cleanServer, pin: tlsFingerprintSha256 });
+    }
 
     let lastNetErr = null;
-    for (const baseUrl of candidates) {
+    for (const { baseUrl, pin } of candidateSpecs) {
         try {
             const resp = await postCloudJson(
                 `${baseUrl}/api/releases/auth`,
                 { username: cleanUser, password: rawPass },
-                { tlsFingerprintSha256, timeoutMs }
+                { tlsFingerprintSha256: pin, timeoutMs }
             );
             if (resp.status === 404 && baseUrl !== cleanServer) {
+                // Single-port gateway without dedicated updateServer
+                const singleResp = await postCloudJson(
+                    `${cleanServer}/api/releases/auth`,
+                    { username: cleanUser, password: rawPass },
+                    { tlsFingerprintSha256, timeoutMs }
+                );
+                if (singleResp.status === 200 && singleResp.json?.ok && singleResp.json?.updateToken) {
+                    return {
+                        ok: true,
+                        baseUrl: cleanServer,
+                        tlsFingerprintSha256,
+                        updateToken: String(singleResp.json.updateToken),
+                        expiresAt: singleResp.json.expiresAt || null,
+                        user: singleResp.json.user || { username: cleanUser }
+                    };
+                }
                 continue;
             }
             if (resp.status === 200 && resp.json?.ok && resp.json?.updateToken) {
                 return {
                     ok: true,
                     baseUrl,
+                    tlsFingerprintSha256: pin,
                     updateToken: String(resp.json.updateToken),
                     expiresAt: resp.json.expiresAt || null,
                     user: resp.json.user || { username: cleanUser }
@@ -1563,7 +1590,7 @@ export function createDesktopAppUpdater({
         return { cookie, bearerToken, hasAuth };
     }
 
-    async function checkUpdate({ allowAutoKnock = true, authOverride = null, configOverride = null } = {}) {
+    async function checkUpdate({ allowAutoKnock = false, authOverride = null, configOverride = null } = {}) {
         const rawCfg = configOverride || (getCloudConfig ? getCloudConfig() : {});
         const cfg = {
             ...normalizeCloudConfig(rawCfg),
@@ -1603,44 +1630,75 @@ export function createDesktopAppUpdater({
 
         const knockFreeBaseUrl = deriveKnockFreeUpdateServerUrl(serverUrl, cfg.updateServerUrl);
         let effectiveBaseUrl = serverUrl;
+        let effectiveTlsPin = cfg.tlsFingerprintSha256;
         let resp = null;
         let primaryErr = null;
+        let knockFreeEndpointUnsupported = false;
 
-        // 1) Prefer the knock-free authenticated update listener (:8444) so valid credentials/sessions
-        //    never require port knocking even when :8443 is stealth-locked.
+        // 1) Always use the knock-free authenticated update listener (:8444 / :9444) without port knocking!
         if (knockFreeBaseUrl && knockFreeBaseUrl !== serverUrl) {
-            try {
-                const kfResp = await fetchCloudJson(
-                    `${knockFreeBaseUrl}/api/releases/latest?edition=${encodeURIComponent(cleanEdition)}`,
-                    {
-                        tlsFingerprintSha256: cfg.tlsFingerprintSha256,
-                        timeoutMs: 5_000,
-                        auth
+            const kfCandidates = [{ baseUrl: knockFreeBaseUrl, pin: cfg.tlsFingerprintSha256 }];
+            if (serverUrl.includes('156.238.245.223')) {
+                kfCandidates.push({
+                    baseUrl: 'https://156.240.236.16:8444',
+                    pin: OFFICIAL_CLOUD_GATEWAY_PINS['https://156.240.236.16:8444'] || OFFICIAL_CLOUD_GATEWAY_PINS['https://156.240.236.16:8443'] || ''
+                });
+            }
+            for (const cand of kfCandidates) {
+                try {
+                    const kfResp = await fetchCloudJson(
+                        `${cand.baseUrl}/api/releases/latest?edition=${encodeURIComponent(cleanEdition)}`,
+                        {
+                            tlsFingerprintSha256: cand.pin,
+                            timeoutMs: 15_000,
+                            auth
+                        }
+                    );
+                    if (kfResp && kfResp.status === 404) {
+                        knockFreeEndpointUnsupported = true;
+                        continue;
                     }
-                );
-                if (kfResp && kfResp.status !== 404) {
-                    resp = kfResp;
-                    effectiveBaseUrl = knockFreeBaseUrl;
+                    if (kfResp) {
+                        resp = kfResp;
+                        effectiveBaseUrl = cand.baseUrl;
+                        effectiveTlsPin = cand.pin;
+                        break;
+                    }
+                } catch (kfErr) {
+                    if (kfErr?.code === 'ERR_TLS_PIN_MISMATCH' || kfErr?.code === 'ERR_INVALID_TLS_FINGERPRINT') {
+                        return {
+                            current: currentVersion,
+                            latest: null,
+                            url: null,
+                            download: null,
+                            notes: null,
+                            status: 'unreachable',
+                            message: `无法连接更新服务器：${kfErr.message}`,
+                            edition: cleanEdition,
+                            asset: null
+                        };
+                    }
+                    primaryErr = kfErr;
                 }
-            } catch (kfErr) {
-                if (kfErr?.code === 'ERR_TLS_PIN_MISMATCH' || kfErr?.code === 'ERR_INVALID_TLS_FINGERPRINT') {
-                    return {
-                        current: currentVersion,
-                        latest: null,
-                        url: null,
-                        download: null,
-                        notes: null,
-                        status: 'unreachable',
-                        message: `无法连接更新服务器：${kfErr.message}`,
-                        edition: cleanEdition,
-                        asset: null
-                    };
-                }
-                primaryErr = kfErr;
             }
         }
 
-        // 2) Fallback to main gateway URL (:8443) for single-port gateways / tests
+        // 2) Fallback to main gateway URL ONLY for single-port local test servers (or if :8444 returned 404).
+        //    When a dedicated knock-free update port (:8444 / :9444) is configured, NEVER knock :8443 / :9443!
+        const hasDedicatedKnockFreePort = Boolean(knockFreeBaseUrl && knockFreeBaseUrl !== serverUrl && !knockFreeEndpointUnsupported);
+        if (!resp && hasDedicatedKnockFreePort) {
+            return {
+                current: currentVersion,
+                latest: null,
+                url: null,
+                download: null,
+                notes: null,
+                status: 'unreachable',
+                message: `无法连接免敲门更新服务器：${primaryErr?.message || '连接超时'}`,
+                edition: cleanEdition,
+                asset: null
+            };
+        }
         if (!resp) {
             const latestUrl = `${serverUrl}/api/releases/latest?edition=${encodeURIComponent(cleanEdition)}`;
             try {
@@ -1766,13 +1824,16 @@ export function createDesktopAppUpdater({
         };
         cachedCheck = {
             ...result,
-            serverUrl,
-            tlsFingerprintSha256: cfg.tlsFingerprintSha256
+            serverUrl: effectiveBaseUrl,
+            tlsFingerprintSha256: effectiveTlsPin
         };
-        return result;
+        return {
+            ...result,
+            tlsFingerprintSha256: effectiveTlsPin
+        };
     }
 
-    async function runInstallUpdate({ authOverride = null, configOverride = null, allowAutoKnock = true } = {}) {
+    async function runInstallUpdate({ authOverride = null, configOverride = null, allowAutoKnock = false } = {}) {
         setProgress({
             stage: 'checking',
             received: 0,
@@ -1862,12 +1923,13 @@ export function createDesktopAppUpdater({
                     : `正在下载 v${check.latest} (${asset.filename})…`
             });
 
+            const dlKnockFree = Boolean(deriveKnockFreeUpdateServerUrl(cfg.serverUrl, cfg.updateServerUrl));
             const dl = await downloadCloudFileResumable(check.download, partPath, {
-                tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                tlsFingerprintSha256: check.tlsFingerprintSha256 || cfg.tlsFingerprintSha256,
                 auth,
                 expectedSize: Number(asset.size) > 0 ? Number(asset.size) : 0,
                 expectedSha256: asset.sha256 || '',
-                knockToken: cfg.knockToken || '',
+                knockToken: (!allowAutoKnock || dlKnockFree) ? '' : (cfg.knockToken || ''),
                 connectTimeoutMs: resolvedConnectTimeoutMs,
                 stallTimeoutMs: resolvedWatchdogMs,
                 maxResumeAttempts: resolvedMaxResumeAttempts,
