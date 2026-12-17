@@ -9,8 +9,14 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { execFile, spawn } from 'node:child_process';
-import { Transform } from 'node:stream';
+import { PassThrough, Transform } from 'node:stream';
 import { promisify } from 'node:util';
+import {
+    SYNC_DEFAULT_STREAM_LEVEL,
+    SYNC_LDM_WINDOW_LOG,
+    createSyncZstdCompressStream,
+    createSyncZstdDecompressStream
+} from '../shared/zstd-stream-sync.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -22,8 +28,8 @@ export const MAX_SYNC_BUNDLE_BYTES = 128 * 1024 * 1024; // 128 MB compressed arc
 export const MAX_SYNC_UNCOMPRESSED_BYTES = 1024 * 1024 * 1024; // 1 GB decompressed guard against tar bombs
 export const MAX_SYNC_ARCHIVE_ENTRIES = 100_000;
 
-const ZSTD_SYNC_COMPRESSION_LEVEL = 9;
-const ZSTD_SYNC_WINDOW_LOG = 23; // 8 MiB LDM window for SQLite / IndexedDB cross-file dedup
+const ZSTD_SYNC_COMPRESSION_LEVEL = SYNC_DEFAULT_STREAM_LEVEL;
+const ZSTD_SYNC_WINDOW_LOG = SYNC_LDM_WINDOW_LOG; // 32 MiB LDM window (> 16 MiB dict + 16 MiB live history)
 const MAX_TAR_STREAM_RAW_BYTES = MAX_SYNC_UNCOMPRESSED_BYTES + 128 * 1024 * 1024;
 
 export const SYNC_EXCLUDED_PATTERNS = Object.freeze([
@@ -191,9 +197,9 @@ export function detectArchiveCodecFromMagic(buf) {
     throw new ProfileSyncError(400, '同步包压缩格式无效（仅支持 Zstd tar.zst 或 Gzip tar.gz）', 'archive_corrupt');
 }
 
-function createArchiveDecompressor(codec) {
+function createArchiveDecompressor(codec, { dict = null } = {}) {
     if (codec === SYNC_ARCHIVE_CODEC_ZSTD) {
-        return zlib.createZstdDecompress();
+        return createSyncZstdDecompressStream({ dict, windowLogMax: ZSTD_SYNC_WINDOW_LOG });
     }
     if (codec === SYNC_ARCHIVE_CODEC_GZIP) {
         return zlib.createGunzip();
@@ -201,14 +207,9 @@ function createArchiveDecompressor(codec) {
     throw new ProfileSyncError(400, `不支持的同步包压缩格式: ${String(codec)}`, 'archive_corrupt');
 }
 
-function createArchiveCompressor(codec) {
+function createArchiveCompressor(codec, { dict = null, level = ZSTD_SYNC_COMPRESSION_LEVEL, windowLog = ZSTD_SYNC_WINDOW_LOG, ldm = true } = {}) {
     if (codec === SYNC_ARCHIVE_CODEC_ZSTD) {
-        const params = {
-            [zlib.constants?.ZSTD_c_compressionLevel ?? 100]: ZSTD_SYNC_COMPRESSION_LEVEL,
-            [zlib.constants?.ZSTD_c_enableLongDistanceMatching ?? 160]: 1,
-            [zlib.constants?.ZSTD_c_windowLog ?? 101]: ZSTD_SYNC_WINDOW_LOG
-        };
-        return zlib.createZstdCompress({ params });
+        return createSyncZstdCompressStream({ dict, level, windowLog, ldm });
     }
     if (codec === SYNC_ARCHIVE_CODEC_GZIP) {
         return zlib.createGzip();
@@ -332,7 +333,7 @@ async function extractZstdTarArchive(archivePath, stagingDir) {
             stdio: ['pipe', 'ignore', 'pipe']
         });
         const fileStream = fs.createReadStream(archivePath);
-        const decompressor = zlib.createZstdDecompress();
+        const decompressor = createSyncZstdDecompressStream({ windowLogMax: ZSTD_SYNC_WINDOW_LOG });
         const stderrChunks = [];
 
         let settled = false;
@@ -1159,6 +1160,879 @@ export async function exportProfileSyncBundle({
     }
 
     return bundle;
+}
+
+/**
+ * Inline single-pass Tar Security Gate Transform:
+ * Audits every 512B tar header and PAX/GNU longname block BEFORE forwarding bytes
+ * downstream to `tar -xf -`, so symlinks, hardlinks, path traversal, and zip/tar bombs
+ * are rejected on the fly with zero intermediate archive file on disk.
+ */
+export function createTarSecurityAuditTransform() {
+    let pending = Buffer.alloc(0);
+    let passthroughDataBytes = 0;
+    let captureType = null; // 'x' | 'L' | null
+    let captureHeaderBuf = null;
+    let captureTargetSize = 0;
+    let captureChunks = [];
+    let captureRemaining = 0;
+    let entryCount = 0;
+    let totalUncompressed = 0;
+    let rawTarBytes = 0;
+    let sawZeroBlocks = 0;
+    let eofReached = false;
+
+    const stream = new Transform({
+        highWaterMark: 64 * 1024,
+        transform(chunk, _enc, cb) {
+            try {
+                rawTarBytes += chunk.length;
+                if (rawTarBytes > MAX_TAR_STREAM_RAW_BYTES) {
+                    cb(new ProfileSyncError(413, '安全拒绝：同步包解压流体积超过安全上限', 'archive_uncompressed_limit'));
+                    return;
+                }
+                if (eofReached) {
+                    // Drain trailing tar block padding after two 512B zero EOF blocks without forwarding garbage
+                    cb();
+                    return;
+                }
+                pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+
+                while (pending.length > 0 && !eofReached) {
+                    if (captureRemaining > 0) {
+                        const take = Math.min(pending.length, captureRemaining);
+                        captureChunks.push(pending.subarray(0, take));
+                        pending = pending.subarray(take);
+                        captureRemaining -= take;
+                        if (captureRemaining === 0) {
+                            const fullExtData = Buffer.concat(captureChunks);
+                            const rawPayload = fullExtData.subarray(0, captureTargetSize);
+                            const hdrToPush = captureHeaderBuf;
+                            const kind = captureType;
+                            captureChunks = [];
+                            captureHeaderBuf = null;
+                            captureType = null;
+                            captureTargetSize = 0;
+
+                            if (kind === 'x') {
+                                const pax = parsePaxRecords(rawPayload);
+                                if (pax.linkpath !== undefined) {
+                                    throw new ProfileSyncError(400, '安全拒绝：同步包 PAX 头包含链接路径', 'archive_symlink_rejected');
+                                }
+                                if (pax.path !== undefined) {
+                                    validateArchiveEntryPath(pax.path);
+                                }
+                            } else if (kind === 'L') {
+                                const longName = readCString(rawPayload, 0, rawPayload.length);
+                                validateArchiveEntryPath(longName);
+                            }
+                            this.push(hdrToPush);
+                            this.push(fullExtData);
+                        }
+                        continue;
+                    }
+
+                    if (passthroughDataBytes > 0) {
+                        const take = Math.min(pending.length, passthroughDataBytes);
+                        this.push(pending.subarray(0, take));
+                        pending = pending.subarray(take);
+                        passthroughDataBytes -= take;
+                        continue;
+                    }
+
+                    if (pending.length < 512) break;
+                    const header = Buffer.from(pending.subarray(0, 512));
+                    pending = pending.subarray(512);
+
+                    let allZero = true;
+                    for (let i = 0; i < 512; i += 1) {
+                        if (header[i] !== 0) {
+                            allZero = false;
+                            break;
+                        }
+                    }
+                    if (allZero) {
+                        sawZeroBlocks += 1;
+                        this.push(header);
+                        if (sawZeroBlocks >= 2) {
+                            eofReached = true;
+                            pending = Buffer.alloc(0);
+                            break;
+                        }
+                        continue;
+                    }
+                    sawZeroBlocks = 0;
+
+                    const typeFlag = String.fromCharCode(header[156]);
+                    if (typeFlag === '2') {
+                        throw new ProfileSyncError(400, '安全拒绝：同步包不允许包含软链接 (symlink)', 'archive_symlink_rejected');
+                    }
+                    if (typeFlag === '1' || typeFlag === 'K') {
+                        throw new ProfileSyncError(400, '安全拒绝：同步包不允许包含硬链接 (hardlink)', 'archive_hardlink_rejected');
+                    }
+                    if (!ALLOWED_TAR_TYPEFLAGS.has(typeFlag)) {
+                        throw new ProfileSyncError(400, `安全拒绝：同步包包含不支持的文件类型 (${typeFlag})`, 'archive_unsupported_entry');
+                    }
+
+                    const size = parseTarSizeField(header);
+                    const paddedSize = Math.ceil(size / 512) * 512;
+
+                    entryCount += 1;
+                    if (entryCount > MAX_SYNC_ARCHIVE_ENTRIES) {
+                        throw new ProfileSyncError(400, '安全拒绝：同步包内文件数量超过上限', 'archive_too_many_entries');
+                    }
+
+                    if (typeFlag === '0' || typeFlag === '\0' || typeFlag === '5') {
+                        const name = readCString(header, 0, 100);
+                        const magic = header.subarray(257, 263).toString('ascii');
+                        const prefix = magic.startsWith('ustar') ? readCString(header, 345, 500) : '';
+                        const fullName = prefix ? `${prefix}/${name}` : name;
+                        validateArchiveEntryPath(fullName);
+
+                        totalUncompressed += size;
+                        if (totalUncompressed > MAX_SYNC_UNCOMPRESSED_BYTES) {
+                            throw new ProfileSyncError(413, '安全拒绝：同步包解压后体积超过安全上限', 'archive_uncompressed_limit');
+                        }
+                        this.push(header);
+                        passthroughDataBytes = paddedSize;
+                    } else if (typeFlag === 'x' || typeFlag === 'L') {
+                        if (paddedSize > 1024 * 1024) {
+                            throw new ProfileSyncError(400, '安全拒绝：同步包扩展头体积异常', 'archive_corrupt');
+                        }
+                        if (paddedSize === 0) {
+                            this.push(header);
+                        } else {
+                            captureHeaderBuf = header;
+                            captureType = typeFlag;
+                            captureTargetSize = size;
+                            captureRemaining = paddedSize;
+                            captureChunks = [];
+                        }
+                    } else {
+                        // Global PAX header ('g')
+                        this.push(header);
+                        passthroughDataBytes = paddedSize;
+                    }
+                }
+                cb();
+            } catch (err) {
+                cb(err);
+            }
+        },
+        flush(cb) {
+            if (!eofReached && (pending.length > 0 || passthroughDataBytes > 0 || captureRemaining > 0)) {
+                cb(new ProfileSyncError(400, '同步包 tar 数据流不完整或提前截断', 'archive_corrupt'));
+                return;
+            }
+            cb();
+        }
+    });
+
+    stream.getAuditStats = () => ({ entryCount, totalUncompressed, rawTarBytes });
+    return stream;
+}
+
+/**
+ * Live zero-buffer streaming tar + Zstd (16 MiB dict + LDM) encoder for a browser profile directory.
+ * Never writes a temporary .tar.zst file on disk and never loads the full archive into RAM.
+ */
+export function createProfileArchiveReadStream(
+    profileDir,
+    {
+        codec = SYNC_ARCHIVE_CODEC_ZSTD,
+        dict = null,
+        level = ZSTD_SYNC_COMPRESSION_LEVEL,
+        windowLog = ZSTD_SYNC_WINDOW_LOG,
+        ldm = true
+    } = {}
+) {
+    const tarArgs = [
+        '-cf',
+        '-',
+        ...buildTarExcludeArgs(),
+        '-C',
+        profileDir,
+        '.'
+    ];
+    const tarProc = spawn('tar', tarArgs, {
+        env: { ...process.env, COPYFILE_DISABLE: '1' },
+        stdio: ['ignore', 'pipe', 'pipe']
+    });
+
+    const compressor = createArchiveCompressor(codec, { dict, level, windowLog, ldm });
+    const outStream = new PassThrough({ highWaterMark: 64 * 1024 });
+    const compressedHasher = crypto.createHash('sha256');
+    const stderrChunks = [];
+
+    let rawTarBytes = 0;
+    let compressedBytes = 0;
+    let compressedSha256 = '';
+    let settled = false;
+    let tarClosed = false;
+    let tarExitCode = null;
+    let tarExitSignal = null;
+    let outFinished = false;
+
+    let resolveDone;
+    let rejectDone;
+    const donePromise = new Promise((resolve, reject) => {
+        resolveDone = resolve;
+        rejectDone = reject;
+    });
+    // Prevent unhandledRejection when caller only consumes stream errors
+    donePromise.catch(() => {});
+
+    const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        try { tarProc.kill('SIGKILL'); } catch {}
+        try { compressor.destroy(); } catch {}
+        if (!outStream.destroyed) {
+            outStream.destroy(err);
+        }
+        rejectDone(err);
+    };
+
+    const maybeFinish = () => {
+        if (settled || !tarClosed || !outFinished) return;
+        if (tarExitCode !== 0 || tarExitSignal) {
+            const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
+            fail(new ProfileSyncError(
+                500,
+                `流式打包浏览器环境失败 (exit=${tarExitCode ?? tarExitSignal}): ${stderrText || 'tar error'}`,
+                'archive_pack_failed'
+            ));
+            return;
+        }
+        settled = true;
+        resolveDone({ rawTarBytes, compressedBytes, compressedSha256 });
+    };
+
+    const rawCounter = new Transform({
+        highWaterMark: 64 * 1024,
+        transform(chunk, _enc, cb) {
+            rawTarBytes += chunk.length;
+            cb(null, chunk);
+        }
+    });
+
+    const compressedGuard = new Transform({
+        highWaterMark: 64 * 1024,
+        transform(chunk, _enc, cb) {
+            compressedBytes += chunk.length;
+            if (compressedBytes > MAX_SYNC_BUNDLE_BYTES) {
+                cb(new ProfileSyncError(
+                    413,
+                    `环境数据流超过 ${Math.round(MAX_SYNC_BUNDLE_BYTES / (1024 * 1024))} MB 上限`,
+                    'bundle_too_large'
+                ));
+                return;
+            }
+            compressedHasher.update(chunk);
+            cb(null, chunk);
+        },
+        flush(cb) {
+            compressedSha256 = compressedHasher.digest('hex');
+            cb();
+        }
+    });
+
+    tarProc.stderr.on('data', (c) => {
+        if (stderrChunks.length < 64) stderrChunks.push(c);
+    });
+    tarProc.on('error', (err) => {
+        fail(new ProfileSyncError(500, `启动 tar 流式打包失败: ${err?.message || err}`, 'archive_pack_failed'));
+    });
+    tarProc.on('close', (code, signal) => {
+        tarClosed = true;
+        tarExitCode = code;
+        tarExitSignal = signal;
+        maybeFinish();
+    });
+
+    rawCounter.on('error', fail);
+    compressor.on('error', (err) => {
+        fail(new ProfileSyncError(500, `Zstd 流压缩失败: ${err?.message || err}`, 'archive_pack_failed'));
+    });
+    compressedGuard.on('error', fail);
+    outStream.on('error', fail);
+    outStream.on('close', () => {
+        if (!settled && !outFinished) {
+            try { tarProc.kill('SIGKILL'); } catch {}
+            try { compressor.destroy(); } catch {}
+        }
+    });
+    compressedGuard.on('end', () => {
+        outFinished = true;
+        maybeFinish();
+    });
+
+    tarProc.stdout.pipe(rawCounter).pipe(compressor).pipe(compressedGuard).pipe(outStream);
+
+    return {
+        stream: outStream,
+        waitDone: () => donePromise,
+        getStats: () => ({ rawTarBytes, compressedBytes, compressedSha256 }),
+        abort: (reasonErr = null) => {
+            fail(reasonErr || new ProfileSyncError(499, '环境流式打包已取消', 'sync_aborted'));
+        }
+    };
+}
+
+/**
+ * Dynamic streaming export of a Camoufox profile: returns portable metadata immediately
+ * plus a live Zstd (16 MiB dict + LDM) compressed stream without whole-package buffering.
+ */
+export async function exportProfileSyncStream({
+    state,
+    profileId,
+    resolveProfileDir,
+    isProfileRunning,
+    archiveCodec = DEFAULT_SYNC_ARCHIVE_CODEC,
+    clientContentDigest = '',
+    metadataOnly = false,
+    dict = null,
+    dictSha256 = null,
+    level = ZSTD_SYNC_COMPRESSION_LEVEL,
+    windowLog = ZSTD_SYNC_WINDOW_LOG,
+    ldm = true
+} = {}) {
+    if (!isPlainObject(state) || !Array.isArray(state.profiles)) {
+        throw new ProfileSyncError(404, '未找到指定的浏览器环境', 'profile_not_found');
+    }
+    const normalizedCodec = String(archiveCodec || DEFAULT_SYNC_ARCHIVE_CODEC).trim().toLowerCase();
+    if (normalizedCodec !== SYNC_ARCHIVE_CODEC_ZSTD && normalizedCodec !== SYNC_ARCHIVE_CODEC_GZIP) {
+        throw new ProfileSyncError(400, `不支持的归档压缩格式: ${String(archiveCodec)}`, 'invalid_archive_codec');
+    }
+
+    const id = typeof profileId === 'string' ? profileId.trim() : '';
+    const profile = id ? state.profiles.find((p) => p && p.id === id) : null;
+    if (!profile) {
+        throw new ProfileSyncError(404, '未找到指定的浏览器环境', 'profile_not_found');
+    }
+    if (typeof isProfileRunning === 'function' && await Promise.resolve(isProfileRunning(id))) {
+        throw new ProfileSyncError(409, '请先关闭该浏览器环境再同步', 'profile_running');
+    }
+
+    const portableProfile = extractPortableProfileMetadata(profile);
+    const matchedProject = profile.project_id && Array.isArray(state.projects)
+        ? state.projects.find((proj) => proj && proj.id === profile.project_id)
+        : null;
+    const resolvedProject = matchedProject ? { id: matchedProject.id, name: matchedProject.name } : null;
+    const matchedProxy = profile.proxy_id && Array.isArray(state.proxies)
+        ? state.proxies.find((px) => px && px.id === profile.proxy_id)
+        : null;
+    const resolvedProxy = matchedProxy ? structuredClone(matchedProxy) : null;
+
+    let dataContentDigest = null;
+    let archiveUnchanged = false;
+    let streamHandle = null;
+    let hasDataStream = false;
+
+    const cleanClientDigest = String(clientContentDigest || '').trim().toLowerCase();
+    const rawProfileDir = typeof resolveProfileDir === 'function'
+        ? await Promise.resolve(resolveProfileDir(profile))
+        : null;
+
+    if (rawProfileDir) {
+        const profileDir = path.resolve(String(rawProfileDir));
+        const st = fs.lstatSync(profileDir, { throwIfNoEntry: false });
+        if (st) {
+            if (st.isSymbolicLink() || !st.isDirectory()) {
+                throw new ProfileSyncError(400, '环境数据目录不是有效的独立目录', 'invalid_profile_dir');
+            }
+            const computedDigest = await computeProfileDirContentDigestAsync(profileDir);
+            if (computedDigest) {
+                dataContentDigest = computedDigest;
+            }
+            if (metadataOnly || (/^[0-9a-f]{64}$/.test(cleanClientDigest) && dataContentDigest && cleanClientDigest === dataContentDigest)) {
+                archiveUnchanged = true;
+            } else if (computedDigest) {
+                streamHandle = createProfileArchiveReadStream(profileDir, {
+                    codec: normalizedCodec,
+                    dict: normalizedCodec === SYNC_ARCHIVE_CODEC_ZSTD ? dict : null,
+                    level,
+                    windowLog,
+                    ldm
+                });
+                hasDataStream = true;
+            }
+        }
+    }
+
+    const bundle = {
+        format: PROFILE_SYNC_FORMAT,
+        exportedAt: new Date().toISOString(),
+        profile: portableProfile,
+        project: resolvedProject,
+        proxy: resolvedProxy,
+        dataContentDigest,
+        archiveUnchanged,
+        dataArchiveCodec: hasDataStream ? normalizedCodec : null,
+        dataArchiveDictSha256: (hasDataStream && normalizedCodec === SYNC_ARCHIVE_CODEC_ZSTD && dict && dictSha256) ? dictSha256 : null,
+        dataArchiveLdm: Boolean(hasDataStream && normalizedCodec === SYNC_ARCHIVE_CODEC_ZSTD && ldm),
+        dataArchiveRawBytes: 0,
+        dataArchiveBase64: null,
+        dataArchiveSha256: null,
+        dataArchiveBytes: 0
+    };
+
+    const outStream = streamHandle ? streamHandle.stream : null;
+    return {
+        bundle,
+        archiveUnchanged,
+        hasDataStream,
+        dictSha256: bundle.dataArchiveDictSha256,
+        ldm: bundle.dataArchiveLdm,
+        stream: outStream,
+        archiveStream: outStream,
+        waitArchiveDone: streamHandle ? streamHandle.waitDone : async () => ({ rawTarBytes: 0, compressedBytes: 0, compressedSha256: '' }),
+        getArchiveStats: streamHandle ? streamHandle.getStats : () => ({ rawTarBytes: 0, compressedBytes: 0, compressedSha256: '' }),
+        abortArchive: streamHandle ? streamHandle.abort : () => {}
+    };
+}
+
+async function extractCompressedStreamToStagingDir(
+    compressedStream,
+    stagingDir,
+    {
+        codec = SYNC_ARCHIVE_CODEC_ZSTD,
+        dict = null
+    } = {}
+) {
+    return new Promise((resolve, reject) => {
+        const tarProc = spawn('tar', ['-xf', '-', '-C', stagingDir, '--no-same-owner'], {
+            stdio: ['pipe', 'ignore', 'pipe']
+        });
+        let decompressor;
+        try {
+            decompressor = createArchiveDecompressor(codec, { dict });
+        } catch (err) {
+            try { tarProc.kill('SIGKILL'); } catch {}
+            reject(err);
+            return;
+        }
+        const auditTransform = createTarSecurityAuditTransform();
+        const compressedHasher = crypto.createHash('sha256');
+        let compressedBytes = 0;
+        let compressedSha256 = '';
+        const stderrChunks = [];
+
+        const compressedCounter = new Transform({
+            highWaterMark: 64 * 1024,
+            transform(chunk, _enc, cb) {
+                compressedBytes += chunk.length;
+                if (compressedBytes > MAX_SYNC_BUNDLE_BYTES) {
+                    cb(new ProfileSyncError(
+                        413,
+                        `同步数据流超过 ${Math.round(MAX_SYNC_BUNDLE_BYTES / (1024 * 1024))} MB 上限`,
+                        'bundle_too_large'
+                    ));
+                    return;
+                }
+                compressedHasher.update(chunk);
+                cb(null, chunk);
+            },
+            flush(cb) {
+                compressedSha256 = compressedHasher.digest('hex');
+                cb();
+            }
+        });
+
+        let settled = false;
+        let tarClosed = false;
+        let tarExitCode = null;
+        let tarExitSignal = null;
+        let auditEnded = false;
+
+        const fail = (err) => {
+            if (settled) return;
+            settled = true;
+            try { compressedStream.destroy(); } catch {}
+            try { compressedCounter.destroy(); } catch {}
+            try { decompressor.destroy(); } catch {}
+            try { auditTransform.destroy(); } catch {}
+            try { tarProc.kill('SIGKILL'); } catch {}
+            if (err instanceof ProfileSyncError) {
+                reject(err);
+            } else {
+                reject(new ProfileSyncError(400, `流式解压校验失败: ${err?.message || err}`, 'archive_corrupt'));
+            }
+        };
+
+        const maybeFinish = () => {
+            if (settled || !tarClosed) return;
+            if (tarExitCode !== 0 || tarExitSignal) {
+                const stderrText = Buffer.concat(stderrChunks).toString('utf8').trim();
+                fail(new ProfileSyncError(
+                    400,
+                    `流式解压同步包失败 (exit=${tarExitCode ?? tarExitSignal}): ${stderrText || 'tar extract error'}`,
+                    'archive_corrupt'
+                ));
+                return;
+            }
+            if (!auditEnded) {
+                try { compressedStream.destroy(); } catch {}
+                try { decompressor.destroy(); } catch {}
+            }
+            settled = true;
+            resolve({
+                ...auditTransform.getAuditStats(),
+                compressedBytes,
+                compressedSha256
+            });
+        };
+
+        tarProc.stderr.on('data', (c) => {
+            if (stderrChunks.length < 64) stderrChunks.push(c);
+        });
+        tarProc.on('error', (err) => {
+            fail(new ProfileSyncError(500, `启动 tar 流式解压进程失败: ${err?.message || err}`, 'archive_extract_failed'));
+        });
+        tarProc.stdin.on('error', (err) => {
+            if (err?.code === 'EPIPE' || err?.code === 'ERR_STREAM_DESTROYED') return;
+            fail(new ProfileSyncError(400, `写入 tar 解压流失败: ${err?.message || err}`, 'archive_corrupt'));
+        });
+        tarProc.on('close', (code, signal) => {
+            tarClosed = true;
+            tarExitCode = code;
+            tarExitSignal = signal;
+            maybeFinish();
+        });
+
+        compressedStream.on('error', fail);
+        compressedCounter.on('error', fail);
+        decompressor.on('error', (err) => {
+            fail(new ProfileSyncError(400, `Zstd 流解压失败: ${err?.message || err}`, 'archive_corrupt'));
+        });
+        auditTransform.on('error', fail);
+        auditTransform.on('end', () => {
+            auditEnded = true;
+        });
+
+        compressedStream.pipe(compressedCounter).pipe(decompressor).pipe(auditTransform).pipe(tarProc.stdin);
+    });
+}
+
+/**
+ * Single-pass dynamic streaming import of a Camoufox profile:
+ * Decompresses Zstd (16 MiB dict + LDM), audits tar headers inline, extracts directly into
+ * a sibling staging directory, verifies the extracted tree, and atomically swaps into place
+ * with zero intermediate .tar.zst disk file and zero full-archive RAM buffering.
+ */
+export async function importProfileSyncStream({
+    state,
+    saveState,
+    bundle,
+    compressedStream = null,
+    dict = null,
+    codec = SYNC_ARCHIVE_CODEC_ZSTD,
+    resolveProfileDir,
+    isProfileRunning,
+    mode = 'upsert',
+    targetProjectId = null,
+    allowCreateProject = true,
+    allowCreateProxy = true,
+    dataOnly = false
+} = {}) {
+    if (!isPlainObject(state)) {
+        throw new ProfileSyncError(400, '无效的状态对象', 'invalid_state');
+    }
+    if (!Array.isArray(state.profiles)) state.profiles = [];
+    if (!Array.isArray(state.projects)) state.projects = [];
+    if (!Array.isArray(state.proxies)) state.proxies = [];
+
+    if (mode !== 'upsert' && mode !== 'clone' && mode !== 'create' && mode !== 'update') {
+        throw new ProfileSyncError(400, `不支持的导入模式: ${String(mode)}`, 'invalid_sync_mode');
+    }
+    if (!isPlainObject(bundle) || bundle.format !== PROFILE_SYNC_FORMAT) {
+        throw new ProfileSyncError(400, '不支持的同步包格式', 'invalid_bundle_format');
+    }
+    if (!isPlainObject(bundle.profile)) {
+        throw new ProfileSyncError(400, '同步包缺少有效的 profile 元数据', 'invalid_bundle_profile');
+    }
+
+    const targetId = mode === 'clone'
+        ? generateClonedProfileId(state)
+        : validateSafeProfileId(bundle.profile.id);
+
+    if (typeof isProfileRunning === 'function' && await Promise.resolve(isProfileRunning(targetId))) {
+        if (compressedStream) { try { compressedStream.destroy(); } catch {} }
+        throw new ProfileSyncError(409, '请先关闭该浏览器环境再同步', 'profile_running');
+    }
+
+    const existingProfile = mode === 'clone'
+        ? null
+        : (state.profiles.find((p) => p && p.id === targetId) || null);
+    if (mode === 'update' && !existingProfile) {
+        if (compressedStream) { try { compressedStream.destroy(); } catch {} }
+        throw new ProfileSyncError(404, '目标环境已不存在，拒绝重建已删除环境', 'profile_not_found');
+    }
+    if (mode === 'create' && existingProfile) {
+        if (compressedStream) { try { compressedStream.destroy(); } catch {} }
+        throw new ProfileSyncError(409, '目标环境 ID 已存在，拒绝覆盖', 'profile_already_exists');
+    }
+
+    const normalizedCodec = String(codec || bundle.dataArchiveCodec || SYNC_ARCHIVE_CODEC_ZSTD).trim().toLowerCase() === SYNC_ARCHIVE_CODEC_GZIP
+        ? SYNC_ARCHIVE_CODEC_GZIP
+        : SYNC_ARCHIVE_CODEC_ZSTD;
+
+    const nowIso = new Date().toISOString();
+    const rawName = String(bundle.profile.name ?? '').trim();
+    const provisionalProfile = {
+        id: targetId,
+        origin: 'local',
+        shared_with: existingProfile?.shared_with ?? 0,
+        project_id: null,
+        serial_number: mode === 'clone'
+            ? allocateSerialNumber(state, null, null)
+            : allocateSerialNumber(state, bundle.profile.serial_number, existingProfile?.serial_number),
+        name: rawName || existingProfile?.name || targetId,
+        notes: bundle.profile.notes ?? '',
+        status: bundle.profile.status ?? '',
+        tags: Array.isArray(bundle.profile.tags) ? structuredClone(bundle.profile.tags) : [],
+        persona_id: bundle.profile.persona_id ?? existingProfile?.persona_id ?? null,
+        overrides: isPlainObject(bundle.profile.overrides) ? structuredClone(bundle.profile.overrides) : {},
+        fp_seed: Number.isFinite(Number(bundle.profile.fp_seed)) && Number(bundle.profile.fp_seed) > 0
+            ? Number(bundle.profile.fp_seed)
+            : (existingProfile?.fp_seed || seedFromId(targetId)),
+        timezone: bundle.profile.timezone ?? null,
+        languages: Array.isArray(bundle.profile.languages) && bundle.profile.languages.length > 0
+            ? structuredClone(bundle.profile.languages)
+            : null,
+        start_urls: Array.isArray(bundle.profile.start_urls) ? structuredClone(bundle.profile.start_urls) : [],
+        blocklists: Array.isArray(bundle.profile.blocklists) ? structuredClone(bundle.profile.blocklists) : [],
+        account_email: bundle.profile.account_email ?? '',
+        account_password: bundle.profile.account_password ?? '',
+        account_totp: bundle.profile.account_totp ?? '',
+        network: isPlainObject(bundle.profile.network) ? structuredClone(bundle.profile.network) : null,
+        proxy_id: null,
+        allow_no_proxy: bundle.profile.allow_no_proxy !== undefined
+            ? Boolean(bundle.profile.allow_no_proxy)
+            : (existingProfile?.allow_no_proxy ?? true),
+        created_at: mode === 'clone'
+            ? nowIso
+            : (bundle.profile.created_at ?? existingProfile?.created_at ?? nowIso),
+        updated_at: nowIso,
+        last_opened_at: existingProfile?.last_opened_at ?? null
+    };
+
+    let targetDir = null;
+    let stagingDir = null;
+    let backupDir = null;
+    let movedToBackup = false;
+    let movedToTarget = false;
+    let streamStats = null;
+
+    try {
+        if (compressedStream) {
+            if (typeof resolveProfileDir !== 'function') {
+                throw new ProfileSyncError(500, '缺少 resolveProfileDir 解析器', 'missing_profile_dir_resolver');
+            }
+            const rawTargetDir = await Promise.resolve(resolveProfileDir(provisionalProfile));
+            if (!rawTargetDir || typeof rawTargetDir !== 'string') {
+                throw new ProfileSyncError(400, '无法解析目标环境数据目录', 'invalid_profile_dir');
+            }
+            targetDir = path.resolve(rawTargetDir);
+            const parentDir = path.dirname(targetDir);
+            fs.mkdirSync(parentDir, { recursive: true, mode: 0o700 });
+
+            const existingStat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+            if (existingStat && existingStat.isSymbolicLink()) {
+                throw new ProfileSyncError(400, '安全拒绝：目标环境路径为软链接', 'invalid_profile_dir');
+            }
+
+            stagingDir = fs.mkdtempSync(path.join(parentDir, `.sync-stage-${process.pid}-`));
+            try { fs.chmodSync(stagingDir, 0o700); } catch {}
+
+            streamStats = await extractCompressedStreamToStagingDir(compressedStream, stagingDir, {
+                codec: normalizedCodec,
+                dict: normalizedCodec === SYNC_ARCHIVE_CODEC_ZSTD ? dict : null
+            });
+
+            if (streamStats.compressedBytes === 0) {
+                throw new ProfileSyncError(400, '同步数据流为空', 'invalid_archive');
+            }
+
+            assertExtractedTreeSafe(stagingDir);
+
+            if (mode === 'clone') {
+                rewriteClonedDiskProfileMetadata(stagingDir, targetId);
+            }
+            try { fs.chmodSync(stagingDir, 0o700); } catch {}
+        }
+
+        return await withStateCommitLock(state, async () => {
+            if (typeof isProfileRunning === 'function' && await Promise.resolve(isProfileRunning(targetId))) {
+                throw new ProfileSyncError(409, '请先关闭该浏览器环境再同步', 'profile_running');
+            }
+            const liveExisting = mode === 'clone'
+                ? null
+                : (state.profiles.find((p) => p && p.id === targetId) || null);
+            if (mode === 'update' && !liveExisting) {
+                throw new ProfileSyncError(404, '目标环境在同步期间已被删除，拒绝重新插入', 'profile_not_found');
+            }
+            if (mode === 'create' && liveExisting) {
+                throw new ProfileSyncError(409, '目标环境 ID 在同步期间已被占用，拒绝覆盖', 'profile_already_exists');
+            }
+
+            if (liveExisting && mode !== 'clone') {
+                provisionalProfile.shared_with = liveExisting.shared_with ?? 0;
+                if (!rawName && liveExisting.name) {
+                    provisionalProfile.name = liveExisting.name;
+                }
+                if (bundle.profile.persona_id == null && liveExisting.persona_id != null) {
+                    provisionalProfile.persona_id = liveExisting.persona_id;
+                }
+                if (
+                    !(Number.isFinite(Number(bundle.profile.fp_seed)) && Number(bundle.profile.fp_seed) > 0)
+                    && liveExisting.fp_seed
+                ) {
+                    provisionalProfile.fp_seed = liveExisting.fp_seed;
+                }
+                provisionalProfile.created_at = bundle.profile.created_at ?? liveExisting.created_at ?? nowIso;
+                provisionalProfile.last_opened_at = liveExisting.last_opened_at ?? null;
+                if (bundle.profile.allow_no_proxy === undefined) {
+                    provisionalProfile.allow_no_proxy = liveExisting.allow_no_proxy ?? true;
+                }
+            }
+
+            const prevLiveExistingSnapshot = liveExisting ? structuredClone(liveExisting) : null;
+            const createdProjects = [];
+            const createdProxies = [];
+            let insertedProfileRef = null;
+            let mutatedLiveExisting = false;
+
+            try {
+                const preserveLiveMetadata = Boolean(dataOnly && liveExisting && mode !== 'clone');
+                if (!preserveLiveMetadata) {
+                    const resolvedProjectId = resolveOrCreateProject(state, bundle, targetProjectId, {
+                        allowCreateProject,
+                        onCreated: (rec) => createdProjects.push(rec)
+                    });
+                    const resolvedProxyId = resolveOrCreateProxy(state, bundle.proxy, {
+                        allowCreateProxy,
+                        onCreated: (rec) => createdProxies.push(rec)
+                    });
+
+                    provisionalProfile.project_id = resolvedProjectId;
+                    provisionalProfile.proxy_id = resolvedProxyId;
+                    if (bundle.profile.allow_no_proxy === undefined) {
+                        provisionalProfile.allow_no_proxy = liveExisting?.allow_no_proxy ?? !resolvedProxyId;
+                    }
+                }
+
+                if (stagingDir && targetDir) {
+                    const parentDir = path.dirname(targetDir);
+                    backupDir = path.join(
+                        parentDir,
+                        `.sync-backup-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`
+                    );
+                    const curTargetStat = fs.lstatSync(targetDir, { throwIfNoEntry: false });
+                    if (curTargetStat) {
+                        if (curTargetStat.isSymbolicLink()) {
+                            throw new ProfileSyncError(400, '安全拒绝：目标环境路径为软链接', 'invalid_profile_dir');
+                        }
+                        fs.renameSync(targetDir, backupDir);
+                        movedToBackup = true;
+                    }
+                    fs.renameSync(stagingDir, targetDir);
+                    movedToTarget = true;
+                    stagingDir = null;
+                    try { fs.chmodSync(targetDir, 0o700); } catch {}
+                }
+
+                let action;
+                let committedProfile = provisionalProfile;
+                if (mode === 'clone') {
+                    provisionalProfile.serial_number = allocateSerialNumber(state, null, null);
+                    state.profiles.unshift(provisionalProfile);
+                    insertedProfileRef = provisionalProfile;
+                    action = 'cloned';
+                } else if (preserveLiveMetadata) {
+                    mutatedLiveExisting = true;
+                    liveExisting.updated_at = nowIso;
+                    committedProfile = liveExisting;
+                    action = 'updated';
+                } else if (liveExisting) {
+                    provisionalProfile.serial_number = allocateSerialNumber(
+                        state,
+                        bundle.profile.serial_number,
+                        liveExisting.serial_number,
+                        targetId
+                    );
+                    mutatedLiveExisting = true;
+                    Object.assign(liveExisting, provisionalProfile);
+                    committedProfile = liveExisting;
+                    action = 'updated';
+                } else {
+                    provisionalProfile.serial_number = allocateSerialNumber(state, bundle.profile.serial_number, null);
+                    state.profiles.unshift(provisionalProfile);
+                    insertedProfileRef = provisionalProfile;
+                    action = 'created';
+                }
+
+                if (typeof saveState === 'function') {
+                    await Promise.resolve(saveState(state));
+                }
+
+                if (movedToBackup && backupDir && fs.existsSync(backupDir)) {
+                    try { fs.rmSync(backupDir, { recursive: true, force: true }); } catch {}
+                }
+
+                let contentDigest = bundle.dataContentDigest || null;
+                if (targetDir && streamStats) {
+                    try {
+                        contentDigest = await computeProfileDirContentDigestAsync(targetDir) || contentDigest;
+                    } catch {}
+                }
+
+                return {
+                    ok: true,
+                    action,
+                    profileId: committedProfile.id,
+                    profileName: committedProfile.name,
+                    proxyId: committedProfile.proxy_id,
+                    projectId: committedProfile.project_id,
+                    codec: compressedStream ? normalizedCodec : null,
+                    rawBytes: streamStats?.rawTarBytes || Number(bundle.dataArchiveRawBytes) || 0,
+                    dataBytes: streamStats?.compressedBytes || 0,
+                    archiveSha256: streamStats?.compressedSha256 || null,
+                    contentDigest
+                };
+            } catch (commitErr) {
+                if (movedToTarget && targetDir) {
+                    try { fs.rmSync(targetDir, { recursive: true, force: true }); } catch {}
+                }
+                if (movedToBackup && backupDir && targetDir && fs.existsSync(backupDir)) {
+                    try { fs.renameSync(backupDir, targetDir); } catch {}
+                }
+                for (const proj of createdProjects) {
+                    const idx = state.projects.indexOf(proj);
+                    if (idx !== -1) state.projects.splice(idx, 1);
+                }
+                for (const px of createdProxies) {
+                    const idx = state.proxies.indexOf(px);
+                    if (idx !== -1) state.proxies.splice(idx, 1);
+                }
+                if (insertedProfileRef) {
+                    const idx = state.profiles.indexOf(insertedProfileRef);
+                    if (idx !== -1) state.profiles.splice(idx, 1);
+                }
+                if (mutatedLiveExisting && liveExisting && prevLiveExistingSnapshot) {
+                    for (const key of Object.keys(liveExisting)) {
+                        if (!(key in prevLiveExistingSnapshot)) delete liveExisting[key];
+                    }
+                    Object.assign(liveExisting, prevLiveExistingSnapshot);
+                }
+                throw commitErr;
+            }
+        });
+    } finally {
+        if (stagingDir && fs.existsSync(stagingDir)) {
+            try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch {}
+        }
+    }
 }
 
 /**

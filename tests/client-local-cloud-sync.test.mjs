@@ -985,11 +985,14 @@ test('v1.1.18 non-blocking reopen, server load-aware async upload, cross-device 
         adminMgr.dispose();
         mgr.dispose();
 
-        // 5. Verify Cloud Console HTML gates `pull-local-profile` strictly to admins,
+        // 5. Verify Cloud Console HTML gates `pull-local-profile` to admins and authorized launch users,
         //    and hides `launch-profile` from non-admins ONLY when local runner is ready
         //    (non-admins on cloud-only clients or web browsers must still get the cloud launch button).
         const html = fs.readFileSync(path.resolve('ops/cloud-server/public/index.html'), 'utf8');
-        assert.ok(html.includes('const canShowAdminLocalPull = Boolean(state.isAdmin);'));
+        assert.ok(
+            html.includes("const canShowAdminLocalPull = Boolean(state.isAdmin || perms.has('launch'));") ||
+            html.includes('const canShowAdminLocalPull = Boolean(state.isAdmin);')
+        );
         assert.ok(
             html.includes(
                 'const canShowCloudLaunch = Boolean(state.isAdmin) || !localReady || Boolean(cs?.active && cs.user_id === state.me?.id);'

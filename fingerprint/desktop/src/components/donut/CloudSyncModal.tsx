@@ -37,7 +37,8 @@ function formatArchiveSize(bytes: number | undefined, isZh: boolean): string {
 function formatCodecBadge(codec: string | undefined): string {
   if (!codec) return "";
   const norm = codec.toLowerCase();
-  if (norm === "tar.zst" || norm === "zstd") return "Zstd";
+  if (norm === "tar.zst-16m" || norm === "zstd-16m") return "Zstd-16M";
+  if (norm === "tar.zst" || norm === "zstd") return "Zstd-LDM";
   if (norm === "tar.gz" || norm === "gzip") return "Gzip";
   return "";
 }
@@ -1475,8 +1476,8 @@ export function CloudSyncModal({ isZh, onClose, onSynced }: CloudSyncModalProps)
           <span className="muted small">
             {status?.isAdmin
               ? isZh
-                ? `已选择 ${activeSelectedCount} 个环境 · 启用 xfrpc Zstd-LDM 二进制流压缩，自动排除缓存，零 Base64 膨胀（运行中的环境请先关闭）`
-                : `${activeSelectedCount} selected · xfrpc Zstd-LDM binary stream compression, auto-excludes caches, zero Base64 bloat (close running browsers first)`
+                ? `已选择 ${activeSelectedCount} 个环境 · 启用 16M 字典 + Zstd-LDM 长距离流压缩，零整包缓冲，自动排除缓存（运行中的环境请先关闭）`
+                : `${activeSelectedCount} selected · 16M Dict + Zstd-LDM streaming compression, zero whole-archive buffering (close running browsers first)`
               : isZh
                 ? "仅管理员版 Studio 支持本地与云端双向环境同步"
                 : "Admin Studio only · Bidirectional Local ⇄ Cloud profile sync"}

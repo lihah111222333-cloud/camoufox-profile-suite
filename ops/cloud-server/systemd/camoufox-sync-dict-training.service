@@ -1,0 +1,18 @@
+[Unit]
+Description=Camoufox 16 MiB Zstd Dictionary Training & Atomic Publication (super-ai-tools profile)
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=30%
+MemoryAccounting=yes
+MemoryHigh=384M
+MemoryMax=512M
+TimeoutStartSec=10min
+ExecStart=/usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin node /opt/camoufox-cloud/scripts/train-sync-dict.mjs --out-dir /opt/camoufox-cloud/cloud-server/data/sync-dicts
+ExecStartPost=/bin/chown -R camoufox-gw:camoufox-gw /opt/camoufox-cloud/cloud-server/data/sync-dicts

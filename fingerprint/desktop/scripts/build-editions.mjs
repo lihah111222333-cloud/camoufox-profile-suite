@@ -333,6 +333,12 @@ function buildClientEdition({ adminAppPath = null, keepVersion = true, cloudOnly
                 path.join(suiteDir, 'shared', 'proxy-qr.mjs')
             );
         }
+        if (fs.existsSync(path.join(repoRoot, 'shared', 'zstd-stream-sync.mjs'))) {
+            fs.copyFileSync(
+                path.join(repoRoot, 'shared', 'zstd-stream-sync.mjs'),
+                path.join(suiteDir, 'shared', 'zstd-stream-sync.mjs')
+            );
+        }
         fs.copyFileSync(
             path.join(desktopDir, 'package.json'),
             path.join(suiteDir, 'desktop', 'package.json')

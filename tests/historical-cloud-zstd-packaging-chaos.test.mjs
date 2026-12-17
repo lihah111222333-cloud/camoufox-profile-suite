@@ -1322,12 +1322,12 @@ test('[1b872b1] Desktop Cloud RBAC Admin Gate fail-closed chaos: locked RPC matr
         ServerHooks.flushPendingStateSync();
         ServerHooks.resetAdminGateRateLimitForTests();
 
-        // 1. Admin-only local RPCs (including cloud_local_pull!) MUST fail closed (401 admin_gate_locked) while locked
+        // 1. Admin-only local RPCs (cloud_sync_pull / cloud_sync_push) MUST fail closed (401 admin_gate_locked) while locked
         assert.equal(ServerHooks.isAdminGateEnabled(), true);
-        assert.equal(ServerHooks.CLIENT_EDITION_ALLOWED_RPC_METHODS.has('cloud_local_pull'), false, 'Client edition must forbid admin-only cloud_local_pull');
-        assert.equal(ServerHooks.ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS.has('cloud_local_pull'), false, 'Locked Admin Gate must forbid admin-only cloud_local_pull');
+        assert.equal(ServerHooks.CLIENT_EDITION_ALLOWED_RPC_METHODS.has('cloud_sync_pull'), false, 'Client edition must forbid admin-only cloud_sync_pull');
+        assert.equal(ServerHooks.ADMIN_GATE_LOCKED_ALLOWED_RPC_METHODS.has('cloud_sync_pull'), false, 'Locked Admin Gate must forbid admin-only cloud_sync_pull');
 
-        for (const protectedRpc of ['profiles', 'projects', 'proxies', 'cloud_save_config', 'cloud_local_pull']) {
+        for (const protectedRpc of ['profiles', 'projects', 'proxies', 'cloud_save_config', 'cloud_sync_pull', 'cloud_sync_push']) {
             await assert.rejects(
                 () => ServerHooks.handleRpc(protectedRpc, { profileId: 'prof-1' }),
                 (err) => err?.status === 401 && err?.code === 'admin_gate_locked'
@@ -1351,7 +1351,7 @@ test('[1b872b1] Desktop Cloud RBAC Admin Gate fail-closed chaos: locked RPC matr
         assert.equal(dualLogin.unlocked, false);
         assert.equal(dualLogin.workspaceMode, 'user');
         await assert.rejects(
-            () => ServerHooks.handleRpc('cloud_local_pull', { profileId: 'prof-1' }),
+            () => ServerHooks.handleRpc('cloud_sync_pull', { profileIds: ['prof-1'] }),
             (err) => err?.status === 401 && err?.code === 'admin_gate_locked'
         );
 

@@ -12,6 +12,7 @@ import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
 import tls from 'node:tls';
 import zlib from 'node:zlib';
 import {
@@ -23,6 +24,12 @@ import {
 } from './cloud-bridge.mjs';
 import { createDesktopLogCollector } from './log-collector.mjs';
 import { createZstdDuplexManager } from '../shared/zstd-duplex-dict.mjs';
+import {
+    SYNC_LDM_WINDOW_LOG,
+    createSyncDictCatalog,
+    createSyncZstdCompressStream,
+    normalizeDictSha256
+} from '../shared/zstd-stream-sync.mjs';
 
 const VALID_LEVELS = new Set(['debug', 'info', 'warn', 'error', 'fatal']);
 const MAX_BATCH_SIZE = 50;
@@ -202,6 +209,8 @@ async function sendTelemetryHttpRequest(
     {
         method = 'POST',
         bodyBuf = null,
+        bodyStream = null,
+        streamResponse = false,
         headers: extraHeaders = {},
         tlsFingerprintSha256 = '',
         timeoutMs = 6000
@@ -224,6 +233,8 @@ async function sendTelemetryHttpRequest(
 
     return new Promise((resolve, reject) => {
         let settled = false;
+        let earlyRejected = false;
+        let txWireBytes = bodyBuf ? bodyBuf.length : 0;
         const finishOk = (val) => {
             if (settled) return;
             settled = true;
@@ -232,6 +243,9 @@ async function sendTelemetryHttpRequest(
         const finishErr = (err) => {
             if (settled) return;
             settled = true;
+            if (bodyStream && !bodyStream.destroyed) {
+                try { bodyStream.destroy(err); } catch {}
+            }
             if (pinnedSocket && !pinnedSocket.destroyed) {
                 try { pinnedSocket.destroy(); } catch {}
             }
@@ -243,7 +257,11 @@ async function sendTelemetryHttpRequest(
             Connection: 'close',
             ...extraHeaders
         };
-        if (bodyBuf !== null && method !== 'GET' && method !== 'HEAD') {
+        if (bodyStream && method !== 'GET' && method !== 'HEAD') {
+            headers['Transfer-Encoding'] = 'chunked';
+            delete headers['Content-Length'];
+            delete headers['content-length'];
+        } else if (bodyBuf !== null && method !== 'GET' && method !== 'HEAD') {
             headers['Content-Length'] = String(bodyBuf.length);
         }
 
@@ -273,13 +291,32 @@ async function sendTelemetryHttpRequest(
         }
 
         const req = transport.request(opts, (res) => {
+            const status = res.statusCode || 0;
+            if (streamResponse && status === 200) {
+                finishOk({
+                    status,
+                    headers: res.headers || {},
+                    stream: res,
+                    rawBody: null,
+                    txWireBytes
+                });
+                return;
+            }
+            if (status >= 400) {
+                earlyRejected = true;
+                if (bodyStream && !bodyStream.destroyed) {
+                    try { bodyStream.destroy(); } catch {}
+                }
+            }
             const chunks = [];
             res.on('data', (chunk) => chunks.push(chunk));
             res.on('end', () => {
                 finishOk({
-                    status: res.statusCode || 0,
+                    status,
                     headers: res.headers || {},
-                    rawBody: Buffer.concat(chunks)
+                    stream: null,
+                    rawBody: Buffer.concat(chunks),
+                    txWireBytes
                 });
             });
             res.on('error', finishErr);
@@ -288,11 +325,47 @@ async function sendTelemetryHttpRequest(
         req.on('timeout', () => {
             req.destroy(Object.assign(new Error('Telemetry request timed out'), { code: 'ETIMEDOUT' }));
         });
-        req.on('error', finishErr);
-        if (bodyBuf !== null && method !== 'GET' && method !== 'HEAD') {
-            req.write(bodyBuf);
+        req.on('error', (err) => {
+            if (settled || earlyRejected) return;
+            finishErr(err);
+        });
+
+        if (bodyStream && method !== 'GET' && method !== 'HEAD') {
+            void (async () => {
+                for await (const chunk of bodyStream) {
+                    if (settled || earlyRejected || req.destroyed) return;
+                    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                    txWireBytes += buf.length;
+                    const ok = req.write(buf);
+                    if (!ok && !settled && !earlyRejected && !req.destroyed) {
+                        await new Promise((r) => {
+                            const done = () => {
+                                req.removeListener('drain', done);
+                                req.removeListener('close', done);
+                                req.removeListener('error', done);
+                                r();
+                            };
+                            req.once('drain', done);
+                            req.once('close', done);
+                            req.once('error', done);
+                        });
+                    }
+                }
+                if (!settled && !earlyRejected && !req.destroyed) {
+                    req.end();
+                }
+            })().catch((streamErr) => {
+                if (!settled && !earlyRejected) {
+                    try { req.destroy(streamErr); } catch {}
+                    finishErr(streamErr);
+                }
+            });
+        } else {
+            if (bodyBuf !== null && method !== 'GET' && method !== 'HEAD') {
+                req.write(bodyBuf);
+            }
+            req.end();
         }
-        req.end();
     });
 }
 
@@ -364,6 +437,9 @@ export function createDesktopTelemetry({
     const dictPersistDir = cleanStateDir
         ? path.join(cleanStateDir, 'telemetry-dicts', cleanEdition)
         : null;
+    const sharedLargeDictDir = cleanStateDir
+        ? path.join(cleanStateDir, 'sync-dicts')
+        : null;
     const spoolFilePath = cleanStateDir
         ? path.join(cleanStateDir, `telemetry-spool-${cleanEdition}.json`)
         : null;
@@ -377,6 +453,11 @@ export function createDesktopTelemetry({
         refreshMs: dictRefreshMs,
         compressionLevel: dictCompressionLevel,
         preferNativeTrain
+    });
+    // Shares the exact 16 MiB server-trained Zstd dictionary store on disk with profile sync
+    const largeSyncDictCatalog = createSyncDictCatalog({
+        dir: sharedLargeDictDir,
+        maxPrevious: 2
     });
 
     const queue = [];
@@ -400,7 +481,9 @@ export function createDesktopTelemetry({
     const pushedTxDictShas = new Set();
     let serverSupportsDict = true;
     let serverSupportsZstd = true;
-    const inFlightServerDictFetches = new Map(); // sha256 -> Promise
+    let serverSupportsLargeStreamDict = true;
+    let serverAdvertisedLargeDictSha = null;
+    const inFlightServerDictFetches = new Map(); // key -> Promise
 
     function resetServerSyncStateIfChanged(serverUrl) {
         if (serverUrl !== lastServerUrl) {
@@ -408,6 +491,8 @@ export function createDesktopTelemetry({
             pushedTxDictShas.clear();
             serverSupportsDict = true;
             serverSupportsZstd = true;
+            serverSupportsLargeStreamDict = true;
+            serverAdvertisedLargeDictSha = null;
         }
     }
 
@@ -577,6 +662,13 @@ export function createDesktopTelemetry({
     }
 
     async function sendWithKnockRetry(urlString, reqOpts, cfg, knockState) {
+        if (reqOpts?.bodyStream) {
+            return await sendTelemetryHttpRequest(urlString, {
+                ...reqOpts,
+                tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                timeoutMs: Math.max(requestTimeoutMs, 30_000)
+            });
+        }
         try {
             return await sendTelemetryHttpRequest(urlString, {
                 ...reqOpts,
@@ -604,6 +696,60 @@ export function createDesktopTelemetry({
             }
             throw err;
         }
+    }
+
+    async function fetchAndCacheLargeSyncDict(serverUrl, sha256, cfg) {
+        if (!enabled || disposed || !serverUrl || !sharedLargeDictDir) return { ok: false, skipped: true };
+        let cleanSha = normalizeDictSha256(sha256);
+        const key = `${serverUrl}|large|${cleanSha || 'manifest'}`;
+        if (inFlightServerDictFetches.has(key)) {
+            return inFlightServerDictFetches.get(key);
+        }
+
+        const p = (async () => {
+            try {
+                if (!cleanSha) {
+                    const manResp = await sendTelemetryHttpRequest(`${serverUrl}/api/telemetry/sync-dict/manifest`, {
+                        method: 'GET',
+                        headers: { Accept: 'application/json' },
+                        tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                        timeoutMs: Math.max(requestTimeoutMs, 15_000)
+                    });
+                    if (manResp.status !== 200 || !manResp.rawBody) {
+                        return { ok: false, status: manResp.status };
+                    }
+                    const manJson = JSON.parse(manResp.rawBody.toString('utf8'));
+                    cleanSha = normalizeDictSha256(manJson?.current?.sha256);
+                    if (!cleanSha) {
+                        return { ok: false, empty: true };
+                    }
+                }
+                serverAdvertisedLargeDictSha = cleanSha;
+                const cached = largeSyncDictCatalog.getDict(cleanSha);
+                if (cached) {
+                    return { ok: true, cached: true, sha256: cached.sha256, size: cached.size };
+                }
+                const objResp = await sendTelemetryHttpRequest(`${serverUrl}/api/telemetry/sync-dict/objects/${cleanSha}`, {
+                    method: 'GET',
+                    streamResponse: true,
+                    headers: { Accept: 'application/zstd, application/octet-stream' },
+                    tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                    timeoutMs: Math.max(requestTimeoutMs * 10, 120_000)
+                });
+                if (objResp.status !== 200 || !objResp.stream) {
+                    return { ok: false, status: objResp.status };
+                }
+                const stored = await largeSyncDictCatalog.storeClientFetchedDictStream(cleanSha, objResp.stream);
+                return { ok: true, sha256: stored.sha256, size: stored.size, dictId: stored.dictId };
+            } catch (err) {
+                return { ok: false, error: err?.message || String(err) };
+            } finally {
+                inFlightServerDictFetches.delete(key);
+            }
+        })();
+
+        inFlightServerDictFetches.set(key, p);
+        return p;
     }
 
     async function fetchAndCacheServerDict(serverUrl, sha256, cfg) {
@@ -663,7 +809,24 @@ export function createDesktopTelemetry({
 
         let bodyBuf = resp.rawBody || Buffer.alloc(0);
         let decodedEncoding = ce;
-        if (bodyBuf.length > 0 && (ce === 'zstd' || ce === 'zstd-dict')) {
+        if (bodyBuf.length > 0 && ce === 'zstd-16m-ldm') {
+            try {
+                const largeSha = normalizeDictSha256(
+                    resp.headers?.['x-sync-payload-dict-sha256'] || respDictSha
+                );
+                const largeEntry = largeSha ? largeSyncDictCatalog.getDict(largeSha) : null;
+                if (!largeEntry) throw new Error('missing_large_dict');
+                bodyBuf = zlib.zstdDecompressSync(bodyBuf, {
+                    dictionary: largeEntry.dict,
+                    params: {
+                        [zlib.constants?.ZSTD_d_windowLogMax ?? 100]: SYNC_LDM_WINDOW_LOG
+                    },
+                    maxOutputLength: 4 * 1024 * 1024
+                });
+            } catch {
+                decodedEncoding = 'error';
+            }
+        } else if (bodyBuf.length > 0 && (ce === 'zstd' || ce === 'zstd-dict')) {
             try {
                 const dec = duplex.decompressPayload(bodyBuf, {
                     encoding: ce,
@@ -682,6 +845,15 @@ export function createDesktopTelemetry({
             json = JSON.parse(text);
         } catch {
             // non-JSON response
+        }
+
+        // Discover server's advertised 16 MiB sync dictionary and stream-cache it into <stateDir>/sync-dicts
+        const advertisedLargeSha = normalizeDictSha256(resp.headers?.['x-sync-dict-sha256']);
+        if (compression && serverSupportsLargeStreamDict && advertisedLargeSha) {
+            serverAdvertisedLargeDictSha = advertisedLargeSha;
+            if (sharedLargeDictDir && !largeSyncDictCatalog.getDict(advertisedLargeSha)) {
+                void fetchAndCacheLargeSyncDict(serverUrl, advertisedLargeSha, cfg);
+            }
         }
 
         // Discover server's advertised downlink dictionary and fetch asynchronously if not cached yet
@@ -754,7 +926,15 @@ export function createDesktopTelemetry({
             Accept: 'application/json'
         };
         if (compression) {
-            headers['Accept-Encoding'] = 'zstd-dict, zstd';
+            const activeLarge = serverAdvertisedLargeDictSha
+                ? largeSyncDictCatalog.getDict(serverAdvertisedLargeDictSha)
+                : largeSyncDictCatalog.getCurrent();
+            if (activeLarge?.sha256 && serverSupportsLargeStreamDict) {
+                headers['Accept-Encoding'] = 'zstd-16m-ldm, zstd-dict, zstd';
+                headers['X-Sync-Accept-Dict-Sha256'] = activeLarge.sha256;
+            } else {
+                headers['Accept-Encoding'] = 'zstd-dict, zstd';
+            }
             const activeRx = duplex.getActiveRxDict();
             if (activeRx?.sha256) {
                 headers['X-Zstd-Accept-Dict-Sha256'] = activeRx.sha256;
@@ -764,17 +944,128 @@ export function createDesktopTelemetry({
             headers['Content-Encoding'] = comp.encoding;
             headers['X-Zstd-Raw-Bytes'] = String(comp.rawBytes);
         }
-        if (comp.encoding === 'zstd-dict' && comp.dictSha256) {
+        if (comp.encoding === 'zstd-16m-ldm' && comp.dictSha256) {
+            headers['X-Sync-Dict-Sha256'] = comp.dictSha256;
+            headers['X-Zstd-Dict-Sha256'] = comp.dictSha256;
+            headers['X-Sync-Window-Log'] = String(SYNC_LDM_WINDOW_LOG);
+        } else if (comp.encoding === 'zstd-dict' && comp.dictSha256) {
             headers['X-Zstd-Dict-Sha256'] = comp.dictSha256;
             headers['X-Zstd-Dict-Gen'] = String(comp.dictGen || 1);
         }
         return headers;
     }
 
+    async function postStreamingLargeDictTelemetry(endpoint, rawBuf, largeDictEntry, cfg, knockState, serverUrl) {
+        const compMeta = {
+            body: null,
+            encoding: 'zstd-16m-ldm',
+            dictSha256: largeDictEntry.sha256,
+            dictGen: 1,
+            rawBytes: rawBuf.length,
+            compressedBytes: 0
+        };
+        const headers = buildTelemetryPostHeaders(compMeta);
+        const buildUploadStream = () => {
+            const zstdStream = createSyncZstdCompressStream({
+                dict: largeDictEntry.dict,
+                level: dictCompressionLevel,
+                windowLog: SYNC_LDM_WINDOW_LOG,
+                ldm: true
+            });
+            Readable.from([rawBuf]).pipe(zstdStream);
+            return zstdStream;
+        };
+
+        let rawResp;
+        try {
+            rawResp = await sendTelemetryHttpRequest(endpoint, {
+                method: 'POST',
+                bodyStream: buildUploadStream(),
+                headers,
+                tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                timeoutMs: Math.max(requestTimeoutMs, 30_000)
+            });
+        } catch (err) {
+            const parsedToken = !knockState.knocked && !isTlsPinError(err) ? decodeKnockToken(cfg.knockToken) : null;
+            if (!parsedToken || typeof sendKnockFn !== 'function') throw err;
+            await sendKnockFn({
+                host: parsedToken.host,
+                ports: parsedToken.ports,
+                secret: parsedToken.secret,
+                delayMs: knockDelayMs
+            });
+            knockState.knocked = true;
+            if (postKnockWaitMs > 0) {
+                await new Promise((r) => setTimeout(r, postKnockWaitMs));
+            }
+            rawResp = await sendTelemetryHttpRequest(endpoint, {
+                method: 'POST',
+                bodyStream: buildUploadStream(),
+                headers,
+                tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+                timeoutMs: Math.max(requestTimeoutMs, 30_000)
+            });
+        }
+
+        compMeta.compressedBytes = Number(rawResp.txWireBytes) || 0;
+        const decoded = decodeTelemetryResponse(rawResp, { serverUrl, cfg });
+        return { resp: decoded, comp: compMeta };
+    }
+
     async function postCompressedTelemetry(serverUrl, pathname, payloadObj, cfg, knockState) {
         resetServerSyncStateIfChanged(serverUrl);
         const endpoint = `${serverUrl}${pathname}`;
         const rawBuf = Buffer.from(JSON.stringify(payloadObj), 'utf8');
+
+        // Primary path: 16 MiB server-trained Zstd dictionary + windowLog=25 LDM chunked streaming upload!
+        if (compression && serverSupportsZstd && serverSupportsLargeStreamDict) {
+            const candidateLargeDict = serverAdvertisedLargeDictSha
+                ? largeSyncDictCatalog.getDict(serverAdvertisedLargeDictSha)
+                : largeSyncDictCatalog.getCurrent();
+            if (candidateLargeDict?.dict) {
+                const streamAttempt = await postStreamingLargeDictTelemetry(
+                    endpoint,
+                    rawBuf,
+                    candidateLargeDict,
+                    cfg,
+                    knockState,
+                    serverUrl
+                );
+                if (streamAttempt.resp.status >= 200 && streamAttempt.resp.status < 300) {
+                    return streamAttempt;
+                }
+                if (streamAttempt.resp.status === 428) {
+                    // Server rotated/pruned the 16 MiB dictionary: fetch the new currentSyncDict if advertised, else fall back cleanly
+                    const nextSha = normalizeDictSha256(
+                        streamAttempt.resp.json?.currentSyncDict?.sha256 || streamAttempt.resp.headers?.['x-sync-dict-sha256']
+                    );
+                    if (nextSha && nextSha !== candidateLargeDict.sha256) {
+                        const fetched = await fetchAndCacheLargeSyncDict(serverUrl, nextSha, cfg);
+                        const refreshedDict = fetched.ok ? largeSyncDictCatalog.getDict(nextSha) : null;
+                        if (refreshedDict?.dict) {
+                            const retryAttempt = await postStreamingLargeDictTelemetry(
+                                endpoint,
+                                rawBuf,
+                                refreshedDict,
+                                cfg,
+                                knockState,
+                                serverUrl
+                            );
+                            if (retryAttempt.resp.status >= 200 && retryAttempt.resp.status < 300) {
+                                return retryAttempt;
+                            }
+                        }
+                    } else {
+                        serverAdvertisedLargeDictSha = null;
+                    }
+                } else if (streamAttempt.resp.status === 415) {
+                    // Talking to an older pre-v1.1.78 gateway that doesn't accept Content-Encoding: zstd-16m-ldm
+                    serverSupportsLargeStreamDict = false;
+                } else {
+                    return streamAttempt;
+                }
+            }
+        }
 
         let comp;
         if (compression && serverSupportsZstd) {
@@ -1214,6 +1505,12 @@ export function createDesktopTelemetry({
         }
     }
 
+    async function syncLargeServerDict(sha256 = null) {
+        const { cfg, serverUrl, error } = resolveCloudCfg();
+        if (error || !serverUrl) return { ok: false, error: error || 'missing_server_url' };
+        return fetchAndCacheLargeSyncDict(serverUrl, sha256, cfg);
+    }
+
     async function syncServerDict(sha256 = 'latest') {
         const { cfg, serverUrl, error } = resolveCloudCfg();
         if (error || !serverUrl) return { ok: false, error: error || 'missing_server_url' };
@@ -1296,6 +1593,7 @@ export function createDesktopTelemetry({
         flush,
         flushLogs,
         syncServerDict,
+        syncLargeServerDict,
         waitForPendingDictSync,
         installGlobalHooks,
         dispose,
@@ -1304,6 +1602,7 @@ export function createDesktopTelemetry({
         getLogQueueSize: () => logQueue.length,
         getCompressionStats: () => duplex.getStats(),
         getDuplexManager: () => duplex,
+        getLargeSyncDictCatalog: () => largeSyncDictCatalog,
         getLogCollector: () => logCollector,
         isEnabled: () => Boolean(enabled && !disposed)
     };

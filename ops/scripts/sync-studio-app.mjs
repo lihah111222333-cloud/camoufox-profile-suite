@@ -38,7 +38,8 @@ export const REQUIRED_DESKTOP_MODULES = [
     'desktop/netd-bridge.mjs',
     'desktop/camera-fingerprint.mjs',
     'shared/proxy-qr.mjs',
-    'shared/zstd-duplex-dict.mjs'
+    'shared/zstd-duplex-dict.mjs',
+    'shared/zstd-stream-sync.mjs'
 ];
 
 export function collectSyncRelPaths() {

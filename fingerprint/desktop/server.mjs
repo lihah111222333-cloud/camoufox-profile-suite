@@ -553,7 +553,7 @@ import zlib from 'node:zlib';
 import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { pipeline } from 'node:stream';
+import { Readable, pipeline } from 'node:stream';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -727,17 +727,32 @@ import {
     requestCloudGatewayBinary,
     requestCloudGatewayJson,
     resolveCloudTlsPinForServer,
-    sendCloudKnockSequence
+    sendCloudKnockSequence,
+    streamCloudGatewayRequest
 } from './cloud-bridge.mjs';
 import {
     exportProfileSyncBundle,
-    importProfileSyncBundle
+    exportProfileSyncStream,
+    importProfileSyncBundle,
+    importProfileSyncStream
 } from './profile-sync.mjs';
 import {
     SYNC_FRAME_CONTENT_TYPE,
     decodeSyncBinaryFrame,
     encodeSyncBinaryFrame
 } from '../shared/zstd-duplex-dict.mjs';
+import {
+    SYNC_LDM_WINDOW_LOG,
+    SYNC_STREAM_CONTENT_TYPE,
+    createByteLimitTransform,
+    createSyncDictCatalog,
+    createSyncEnvelopeReadStream,
+    createSyncZstdCompressStream,
+    createSyncZstdDecompressStream,
+    encodeSyncStreamHeader,
+    normalizeDictSha256,
+    readSyncStreamHeader
+} from '../shared/zstd-stream-sync.mjs';
 import { authenticateCloudUpdateCredentials, createDesktopAppUpdater } from './app-updater.mjs';
 import { createDesktopTelemetry } from './telemetry.mjs';
 import { createCameraTelemetry, normalizeErrCode } from './camera-telemetry.mjs';
@@ -1262,6 +1277,147 @@ async function isProfileRunningForSync(profileId) {
         // ignore
     }
     return false;
+}
+
+async function streamCloudSyncGatewayRequest(cfg, reqOpts = {}) {
+    const requestOnce = () => streamCloudGatewayRequest(cfg.serverUrl, {
+        ...reqOpts,
+        tlsFingerprintSha256: cfg.tlsFingerprintSha256
+    });
+    if (reqOpts?.bodyStream) {
+        // Live Readable bodyStream cannot be rewound once piped; pre-flight dict/manifest calls handle re-knock
+        return await requestOnce();
+    }
+    try {
+        return await requestOnce();
+    } catch (firstErr) {
+        const parsed = decodeKnockToken(cfg.knockToken);
+        if (!parsed) throw firstErr;
+        try {
+            await sendCloudKnockSequence({
+                host: parsed.host,
+                ports: parsed.ports,
+                secret: parsed.secret,
+                delayMs: 120
+            });
+            await new Promise((r) => setTimeout(r, 180));
+        } catch {
+            throw firstErr;
+        }
+        return await requestOnce();
+    }
+}
+
+let _studioSyncDictCatalog = null;
+const _serverAdvertisedSyncDict = new Map(); // serverKey -> { sha256, checkedAt }
+const _inFlightSyncDictFetches = new Map(); // `${serverKey}:${sha256}` -> Promise<entry|null>
+
+function getStudioSyncDictCatalog() {
+    if (_studioSyncDictCatalog) return _studioSyncDictCatalog;
+    let baseDir = null;
+    try {
+        baseDir = ensureStateDirectory();
+    } catch {
+        try { baseDir = getStateDirectory(); } catch {}
+    }
+    const dictDir = path.join(baseDir || path.join(os.tmpdir(), 'camoufox-studio-state'), 'sync-dicts');
+    _studioSyncDictCatalog = createSyncDictCatalog({
+        dir: dictDir,
+        maxPrevious: 2
+    });
+    return _studioSyncDictCatalog;
+}
+
+function normalizeSyncServerKey(serverUrl) {
+    return String(serverUrl || '').trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function noteServerAdvertisedSyncDict(cfg, cookie, resHeaders = {}) {
+    const serverKey = normalizeSyncServerKey(cfg?.serverUrl);
+    if (!serverKey) return null;
+    const rawHeader = resHeaders?.['x-sync-dict-sha256'];
+    const advSha = normalizeDictSha256(Array.isArray(rawHeader) ? rawHeader[0] : rawHeader);
+    if (!advSha) return null;
+    _serverAdvertisedSyncDict.set(serverKey, { sha256: advSha, checkedAt: Date.now() });
+    const catalog = getStudioSyncDictCatalog();
+    if (!catalog.getDict(advSha) && cookie) {
+        void fetchSyncDictObjectFromServer(cfg, cookie, advSha).catch(() => {});
+    }
+    return advSha;
+}
+
+async function fetchSyncDictObjectFromServer(cfg, cookie, targetSha256) {
+    const cleanSha = normalizeDictSha256(targetSha256);
+    const serverKey = normalizeSyncServerKey(cfg?.serverUrl);
+    if (!cleanSha || !serverKey || !cookie) return null;
+    const catalog = getStudioSyncDictCatalog();
+    const cached = catalog.getDict(cleanSha);
+    if (cached) return cached;
+
+    const lockKey = `${serverKey}:${cleanSha}`;
+    if (_inFlightSyncDictFetches.has(lockKey)) {
+        return await _inFlightSyncDictFetches.get(lockKey);
+    }
+    const task = (async () => {
+        try {
+            const res = await streamCloudSyncGatewayRequest(cfg, {
+                path: `/api/sync/dict/objects/${cleanSha}`,
+                method: 'GET',
+                cookie,
+                accept: 'application/zstd, application/octet-stream',
+                streamResponse: true,
+                timeoutMs: 120_000
+            });
+            if (res.status !== 200 || !res.stream) {
+                return null;
+            }
+            return await catalog.storeClientFetchedDictStream(cleanSha, res.stream);
+        } catch {
+            return null;
+        } finally {
+            _inFlightSyncDictFetches.delete(lockKey);
+        }
+    })();
+    _inFlightSyncDictFetches.set(lockKey, task);
+    return await task;
+}
+
+async function ensureClientSyncDictFromServer(cfg, cookie, { advertisedSha = null, forceManifest = false } = {}) {
+    const serverKey = normalizeSyncServerKey(cfg?.serverUrl);
+    if (!serverKey || !cookie) return null;
+    const catalog = getStudioSyncDictCatalog();
+
+    const explicitSha = normalizeDictSha256(advertisedSha);
+    if (explicitSha) {
+        _serverAdvertisedSyncDict.set(serverKey, { sha256: explicitSha, checkedAt: Date.now() });
+        return catalog.getDict(explicitSha) || await fetchSyncDictObjectFromServer(cfg, cookie, explicitSha);
+    }
+
+    const now = Date.now();
+    const known = _serverAdvertisedSyncDict.get(serverKey);
+    if (!forceManifest && known && (now - known.checkedAt) < 60_000) {
+        if (!known.sha256) return null;
+        return catalog.getDict(known.sha256) || await fetchSyncDictObjectFromServer(cfg, cookie, known.sha256);
+    }
+
+    try {
+        const manRes = await requestCloudSyncGatewayJson(cfg, {
+            path: '/api/sync/dict/manifest',
+            method: 'GET',
+            cookie,
+            timeoutMs: 15_000
+        });
+        if (manRes.status === 200 && manRes.json?.ok) {
+            const curSha = normalizeDictSha256(manRes.json?.current?.sha256);
+            _serverAdvertisedSyncDict.set(serverKey, { sha256: curSha || null, checkedAt: Date.now() });
+            if (!curSha) return null;
+            return catalog.getDict(curSha) || await fetchSyncDictObjectFromServer(cfg, cookie, curSha);
+        }
+    } catch {
+        // Older gateway without /api/sync/dict/manifest or transient error -> stream without dictionary
+    }
+    _serverAdvertisedSyncDict.set(serverKey, { sha256: null, checkedAt: Date.now() });
+    return null;
 }
 
 async function requestCloudSyncGatewayBinary(cfg, reqOpts = {}) {
@@ -17367,7 +17523,7 @@ const adminGateRuntime = {
 function isAdminGateEnabled() {
     if (CLOUD_MODE || IS_CLIENT_EDITION) return false;
     if (process.env.CAMOUFOX_ADMIN_GATE_ENFORCE === '1') return true;
-    if (process.env.NODE_ENV === 'test') return false;
+    if (process.env.NODE_ENV === 'test' || Boolean(process.env.NODE_TEST_CONTEXT)) return false;
     return true;
 }
 
@@ -17914,6 +18070,13 @@ const VAULT_SESSION_KEEP_PREFS = Object.freeze({
     'privacy.purge_trackers.enabled': false,
     'privacy.bounceTrackingProtection.mode': 0
 });
+const VAULT_INTERACTIVE_TAB_PREFS = Object.freeze({
+    // Divert all target="_blank" links, external opens, and JS window.open(..., "width=...,height=...")
+    // (such as Google/Claude OAuth sign-in popups) into tabs in the same browser window instead of new OS windows
+    'browser.link.open_newwindow': 3,
+    'browser.link.open_newwindow.restriction': 0,
+    'browser.link.open_newwindow.override.external': 3
+});
 const VAULT_PROXY_HARDENING_PREFS = Object.freeze({
     'network.proxy.socks_remote_dns': true,
     'network.proxy.failover_direct': false,
@@ -17937,6 +18100,7 @@ const VALID_X11_DISPLAY_RE = /^:[0-9]+(?:\.[0-9]+)?$/;
 // }
 const ephemeralVaultSessions = new Map();
 let _vaultProfileFactoryForTests = null;
+let _vaultNetworkEngineFactoryForTests = null;
 
 function setVaultProfileFactoryForTests(factory) {
     if (process.env.NODE_ENV !== 'test' && process.env.CAMOUFOX_TEST_MODE !== '1') {
@@ -17944,6 +18108,15 @@ function setVaultProfileFactoryForTests(factory) {
     }
     const prev = _vaultProfileFactoryForTests;
     _vaultProfileFactoryForTests = typeof factory === 'function' ? factory : null;
+    return prev;
+}
+
+function setVaultNetworkEngineFactoryForTests(factory) {
+    if (process.env.NODE_ENV !== 'test' && process.env.CAMOUFOX_TEST_MODE !== '1') {
+        throw new Error('setVaultNetworkEngineFactoryForTests is only available in test mode');
+    }
+    const prev = _vaultNetworkEngineFactoryForTests;
+    _vaultNetworkEngineFactoryForTests = typeof factory === 'function' ? factory : null;
     return prev;
 }
 
@@ -18326,6 +18499,326 @@ function readJsonFileBestEffort(filePath) {
     }
 }
 
+function parseVaultProxyForNetd(rawProxy) {
+    const normalized = normalizeVaultCamoufoxProxy(rawProxy);
+    if (!normalized) return null;
+    if (typeof normalized === 'object' && normalized.type === 'wireguard') return null;
+
+    const serverStr = typeof normalized === 'string'
+        ? normalized
+        : (typeof normalized.server === 'string' ? normalized.server.trim() : '');
+    if (!serverStr) return null;
+
+    let parsed;
+    try {
+        parsed = new URL(serverStr);
+    } catch {
+        return null;
+    }
+    const rawScheme = parsed.protocol.replace(/:$/, '').toLowerCase();
+    const kind = rawScheme === 'socks5h' ? 'socks5' : rawScheme;
+    if (!['socks5', 'http', 'https'].includes(kind)) return null;
+
+    const host = String(parsed.hostname || '').trim().replace(/^\[|\]$/g, '');
+    const port = parsed.port
+        ? Number(parsed.port)
+        : (kind === 'https' ? 443 : kind === 'http' ? 80 : 1080);
+    if (!host || !Number.isInteger(port) || port < 1 || port > 65535) return null;
+    if (isLoopbackHostname(host)) return null;
+
+    let urlUser = '';
+    let urlPass = '';
+    try { urlUser = parsed.username ? decodeURIComponent(parsed.username) : ''; } catch { urlUser = parsed.username || ''; }
+    try { urlPass = parsed.password ? decodeURIComponent(parsed.password) : ''; } catch { urlPass = parsed.password || ''; }
+
+    const objUser = typeof normalized === 'object' && normalized.username !== undefined && normalized.username !== null
+        ? String(normalized.username)
+        : urlUser;
+    const objPass = typeof normalized === 'object' && normalized.password !== undefined && normalized.password !== null
+        ? String(normalized.password)
+        : urlPass;
+    const rotateUrl = (typeof rawProxy === 'object' && rawProxy?.ipRotationUrl)
+        ? String(rawProxy.ipRotationUrl).trim()
+        : ((typeof normalized === 'object' && normalized?.ipRotationUrl) ? String(normalized.ipRotationUrl).trim() : null);
+
+    return {
+        kind,
+        host,
+        port,
+        username: objUser,
+        password: objPass,
+        ...(rotateUrl ? { rotate_url: rotateUrl } : {})
+    };
+}
+
+function normalizeVaultProxyGeoHint(rawGeo) {
+    if (!isPlainObjectVault(rawGeo)) return null;
+    const ip = typeof rawGeo.ip === 'string' && rawGeo.ip.trim() && net.isIP(rawGeo.ip.trim())
+        ? rawGeo.ip.trim()
+        : null;
+    const rawCountry = typeof rawGeo.country === 'string' ? rawGeo.country.trim().toUpperCase() : '';
+    const country = /^[A-Z]{2}$/.test(rawCountry) ? rawCountry : null;
+    const timezone = typeof rawGeo.timezone === 'string' && rawGeo.timezone.trim()
+        ? rawGeo.timezone.trim()
+        : null;
+    const lat = Number(rawGeo.latitude ?? rawGeo.lat);
+    const lon = Number(rawGeo.longitude ?? rawGeo.lon ?? rawGeo.lng);
+    const hasCoords = Number.isFinite(lat) && Number.isFinite(lon) && (lat !== 0 || lon !== 0);
+    const city = typeof rawGeo.city === 'string' && rawGeo.city.trim() ? rawGeo.city.trim() : null;
+    const region = typeof rawGeo.region === 'string' && rawGeo.region.trim() ? rawGeo.region.trim() : null;
+    const org = typeof rawGeo.org === 'string' && rawGeo.org.trim() ? rawGeo.org.trim() : null;
+
+    if (!ip && !country && !timezone && !hasCoords) return null;
+    return {
+        ip,
+        country,
+        timezone,
+        latitude: hasCoords ? lat : null,
+        longitude: hasCoords ? lon : null,
+        city,
+        region,
+        org
+    };
+}
+
+async function resolveVaultEffectiveExitGeo({
+    effectiveProxy = null,
+    proxyGeoHint = null,
+    skipNetworkProbe = false
+} = {}) {
+    const parsedProxy = parseVaultProxyForNetd(effectiveProxy);
+    const hint = normalizeVaultProxyGeoHint(proxyGeoHint);
+    if (!parsedProxy && !hint) return null;
+
+    let ip = hint?.ip || null;
+    let country = hint?.country || null;
+    let timezone = hint?.timezone || null;
+    let latitude = hint?.latitude ?? null;
+    let longitude = hint?.longitude ?? null;
+    const city = hint?.city || null;
+    const region = hint?.region || null;
+    const org = hint?.org || null;
+
+    if (parsedProxy && !skipNetworkProbe && (!ip || !country || !timezone)) {
+        try {
+            const probed = await probeExitThroughProxy(parsedProxy, 6);
+            if (probed?.ip && net.isIP(String(probed.ip).trim())) {
+                ip = String(probed.ip).trim();
+            }
+            if (!country && probed?.country) {
+                const normC = String(probed.country).trim().toUpperCase();
+                if (/^[A-Z]{2}$/.test(normC)) country = normC;
+            }
+            if (!timezone && probed?.timezone) {
+                timezone = String(probed.timezone).trim() || null;
+            }
+        } catch {
+            // Best-effort live probe; fall through to local MMDB lookup if exit IP is known
+        }
+    }
+
+    if (ip && (!country || !timezone || latitude === null || longitude === null)) {
+        try {
+            const mmdbGeo = await lookupIpInLocalMmdb(ip);
+            if (mmdbGeo) {
+                if (!country && mmdbGeo.country) {
+                    const normC = String(mmdbGeo.country).trim().toUpperCase();
+                    if (/^[A-Z]{2}$/.test(normC)) country = normC;
+                }
+                if (!timezone && mmdbGeo.timezone) {
+                    timezone = String(mmdbGeo.timezone).trim() || null;
+                }
+                if ((latitude === null || longitude === null) && mmdbGeo.latitude !== null && mmdbGeo.longitude !== null) {
+                    latitude = mmdbGeo.latitude;
+                    longitude = mmdbGeo.longitude;
+                }
+            }
+        } catch {
+            // Non-fatal MMDB lookup
+        }
+    }
+
+    if (!country && timezone && TZ_COUNTRY_MAP[timezone]) {
+        country = TZ_COUNTRY_MAP[timezone];
+    }
+    if (!timezone && country) {
+        const countryGeo = resolveCountryGeoProfile(country, null);
+        if (countryGeo?.timeZone) timezone = countryGeo.timeZone;
+    }
+
+    if (!ip && !country && !timezone && (latitude === null || longitude === null)) {
+        return null;
+    }
+
+    return {
+        ip,
+        country,
+        timezone,
+        latitude,
+        longitude,
+        city,
+        region,
+        org
+    };
+}
+
+function formatVaultNetdLoopbackProxyUrl(engine) {
+    if (!engine || !engine.host || !engine.port) return null;
+    const rawHost = String(engine.host).trim().replace(/^\[|\]$/g, '');
+    const formattedHost = rawHost.includes(':') ? `[${rawHost}]` : rawHost;
+    const scheme = String(engine.kind || 'socks5').trim().toLowerCase() === 'http' ? 'http' : 'socks5';
+    return `${scheme}://${formattedHost}:${Number(engine.port)}`;
+}
+
+async function startVaultSessionNetworkEngine({
+    deviceId,
+    profileLabel,
+    effectiveProxy,
+    proxyGeo = null,
+    onNetAnomaly = null
+} = {}) {
+    const parsedProxy = parseVaultProxyForNetd(effectiveProxy);
+    if (!parsedProxy) return null;
+
+    if (typeof _vaultProfileFactoryForTests === 'function' && typeof _vaultNetworkEngineFactoryForTests !== 'function') {
+        // Offline unit tests that mock CamoufoxProfile with RFC 5737 test proxies skip spawning real netd
+        return null;
+    }
+
+    const proxyWithGeo = {
+        ...parsedProxy,
+        name: `${parsedProxy.host}:${parsedProxy.port}`,
+        ...(proxyGeo?.ip ? { last_ip: proxyGeo.ip } : {}),
+        ...(proxyGeo?.country ? { last_country: proxyGeo.country } : {}),
+        ...(proxyGeo?.timezone ? { last_timezone: proxyGeo.timezone } : {})
+    };
+    const vaultNetCfg = {
+        engine: 'xfrpc-netd',
+        dns_disguise: 'xfrpc-private-dns',
+        egress: 'v4',
+        ipv4_only: true,
+        udp_mode: 'socks5-udp',
+        tcp2udp_enable: false
+    };
+    const activePort = getBoundServerPort();
+    const startFn = typeof _vaultNetworkEngineFactoryForTests === 'function'
+        ? _vaultNetworkEngineFactoryForTests
+        : startProfileNetworkEngine;
+
+    const engine = await startFn(deviceId, proxyWithGeo, vaultNetCfg, {
+        profileName: sanitizeTelemetryProfileName(profileLabel || deviceId),
+        allowLoopbackCallbacks: true,
+        extraProtectedPorts: Number.isInteger(activePort) && activePort > 0 ? [activePort] : [],
+        onNetAnomaly
+    });
+    if (!engine || !engine.host || !Number.isInteger(Number(engine.port)) || Number(engine.port) <= 0) {
+        throw new RpcError(
+            502,
+            `本地 netd 代理桥接引擎启动失败（${parsedProxy.host}:${parsedProxy.port}），已阻止直连防泄漏`,
+            'vault_netd_unavailable'
+        );
+    }
+    return {
+        engine,
+        netConfig: vaultNetCfg,
+        proxyWithGeo,
+        loopbackServerUrl: formatVaultNetdLoopbackProxyUrl(engine)
+    };
+}
+
+function isVaultPidAlive(pid) {
+    const n = Number(pid);
+    if (!Number.isInteger(n) || n <= 0) return false;
+    try {
+        process.kill(n, 0);
+        return true;
+    } catch (err) {
+        return Boolean(err && err.code === 'EPERM');
+    }
+}
+
+function recoverDeadVaultProfileLease(deviceId, profilesDir) {
+    if (!isSafeVaultId(deviceId) || !profilesDir || typeof profilesDir !== 'string') {
+        return { recovered: false, reason: 'invalid_args' };
+    }
+    const leaseRoot = path.resolve(profilesDir, '.camoufox-leases~');
+    const leaseDir = path.resolve(leaseRoot, deviceId);
+    const rel = path.relative(leaseRoot, leaseDir);
+    if (!rel || rel !== deviceId || rel.includes(path.sep)) {
+        return { recovered: false, reason: 'unsafe_path' };
+    }
+    if (!fs.existsSync(leaseDir)) {
+        return { recovered: false, reason: 'missing' };
+    }
+    let entries = [];
+    try {
+        entries = fs.readdirSync(leaseDir);
+    } catch {
+        return { recovered: false, reason: 'unreadable' };
+    }
+    const activePids = [];
+    for (const name of entries) {
+        const m = /^([1-9]\d*)-/.exec(name);
+        if (!m) continue;
+        const pid = Number(m[1]);
+        if (isVaultPidAlive(pid)) {
+            activePids.push(pid);
+        }
+    }
+    if (activePids.length > 0) {
+        return { recovered: false, reason: 'active_owner', activePids };
+    }
+    try {
+        fs.rmSync(leaseDir, { recursive: true, force: true });
+        return { recovered: true, reason: 'cleared_dead_lease' };
+    } catch {
+        return { recovered: false, reason: 'remove_failed' };
+    }
+}
+
+function isRecoverableVaultLeaseLaunchError(err) {
+    const msg = String(err?.message || '');
+    return err?.code === 'ERR_CAMOUFOX_NATIVE_EXIT_UNCONFIRMED'
+        || /native browser exit is unconfirmed/i.test(msg)
+        || /in use by an active owner/i.test(msg)
+        || /lease owner could not be verified/i.test(msg)
+        || /invalid camoufox profile lease/i.test(msg);
+}
+
+function createVaultTelemetryObserverForSession({
+    deviceId,
+    profileLabel,
+    proxyWithGeo = null,
+    relay = null,
+    netConfig = null
+} = {}) {
+    const safeProfileName = sanitizeTelemetryProfileName(profileLabel || deviceId);
+    const emitEvent = (ev) => {
+        if (!ev) return;
+        try {
+            const tel = getAdminTelemetry();
+            tel?.capture?.({
+                level: ev.level || 'info',
+                category: ev.category || 'general',
+                message: ev.message || '',
+                context: ev.context || null
+            });
+        } catch { /* ignore */ }
+    };
+    try {
+        return createProfileTelemetryObserver({
+            profileId: deviceId,
+            profileName: safeProfileName,
+            proxySummary: proxyWithGeo
+                ? buildTelemetryProxySummary({ proxy: proxyWithGeo, relay, effectiveNetworkConfig: netConfig })
+                : null,
+            emitEvent
+        });
+    } catch {
+        return null;
+    }
+}
+
 function buildVaultEphemeralProfileLaunchConfig({
     deviceId,
     accountId = null,
@@ -18333,6 +18826,7 @@ function buildVaultEphemeralProfileLaunchConfig({
     display = null,
     profileSpec = null,
     proxy = null,
+    proxyGeo = null,
     width = null,
     height = null,
     profilesDir,
@@ -18375,23 +18869,96 @@ function buildVaultEphemeralProfileLaunchConfig({
         }
     }
 
-    const timezoneId = imm?.timezoneId ?? cleanSpec.resolvedTimezoneId ?? cleanSpec.timezoneId ?? undefined;
-    const rawLocale = imm?.locale ?? cleanSpec.resolvedLocale ?? cleanSpec.locale
+    const specTimezoneId = imm?.timezoneId ?? cleanSpec.resolvedTimezoneId ?? cleanSpec.timezoneId ?? undefined;
+    const specRawLocale = imm?.locale ?? cleanSpec.resolvedLocale ?? cleanSpec.locale
         ?? (Array.isArray(cleanSpec.resolvedLanguages) && cleanSpec.resolvedLanguages.length > 0
             ? cleanSpec.resolvedLanguages
             : undefined);
     const fonts = cleanSpec.fonts ?? imm?.fonts ?? undefined;
     const userAgent = imm?.userAgent ?? cleanSpec.userAgent ?? cleanSpec.user_agent ?? hardwareProfile?.userAgent ?? undefined;
     const ffVersion = imm?.firefoxMajor ?? imm?.ff_version ?? cleanSpec.ff_version ?? cleanSpec.firefoxMajor ?? undefined;
-    const country = imm?.country ?? cleanSpec.country ?? undefined;
-    const geolocation = isPlainObjectVault(imm?.geolocation)
+    const specCountry = imm?.country ?? cleanSpec.country ?? (specTimezoneId ? TZ_COUNTRY_MAP[specTimezoneId] : undefined) ?? undefined;
+    const specGeolocation = isPlainObjectVault(imm?.geolocation)
         ? structuredClone(imm.geolocation)
         : (isPlainObjectVault(cleanSpec.geolocation) ? structuredClone(cleanSpec.geolocation) : undefined);
-    const resolvedGeolocation = isPlainObjectVault(cleanSpec.resolvedGeolocation)
+    const specResolvedGeolocation = isPlainObjectVault(cleanSpec.resolvedGeolocation)
         ? structuredClone(cleanSpec.resolvedGeolocation)
         : undefined;
 
     const effectiveProxy = normalizeVaultCamoufoxProxy(proxy ?? cleanSpec.proxy ?? null);
+    const normExitGeo = normalizeVaultProxyGeoHint(proxyGeo);
+    const exitCountry = normExitGeo?.country || undefined;
+    const exitCountryProfile = exitCountry
+        ? resolveCountryGeoProfile(exitCountry, normExitGeo?.timezone || null)
+        : null;
+    const exitTimezoneId = normExitGeo?.timezone || exitCountryProfile?.timeZone || undefined;
+
+    // Follow actual proxy exit IP timezone/country/locale/WebRTC when proxy exit geo is known
+    const timezoneId = exitTimezoneId ?? specTimezoneId;
+    const country = exitCountry ?? (timezoneId ? TZ_COUNTRY_MAP[timezoneId] : undefined) ?? specCountry;
+    const countryChanged = Boolean(
+        exitCountry
+        && specCountry
+        && String(exitCountry).toUpperCase() !== String(specCountry).toUpperCase()
+    ) || Boolean(
+        exitTimezoneId
+        && specTimezoneId
+        && TZ_COUNTRY_MAP[exitTimezoneId]
+        && TZ_COUNTRY_MAP[specTimezoneId]
+        && TZ_COUNTRY_MAP[exitTimezoneId] !== TZ_COUNTRY_MAP[specTimezoneId]
+    );
+
+    let rawLocale = specRawLocale;
+    if (exitCountryProfile?.primaryLang && (countryChanged || !rawLocale)) {
+        rawLocale = expandCompatibleLanguages(exitCountryProfile.primaryLang);
+    }
+    const normalizedLangList = Array.isArray(rawLocale)
+        ? rawLocale.map((l) => String(l || '').trim()).filter(Boolean)
+        : (typeof rawLocale === 'string' && rawLocale.trim() ? expandCompatibleLanguages(rawLocale.trim()) : []);
+    const primaryLang = normalizedLangList[0] || exitCountryProfile?.primaryLang || 'en-US';
+    const posixLocale = toPosixUtf8Locale(primaryLang, country || null);
+
+    let geolocation = specGeolocation;
+    let resolvedGeolocation = specResolvedGeolocation;
+    if (normExitGeo) {
+        let computedExitCoords = null;
+        if (normExitGeo.latitude !== null && normExitGeo.longitude !== null) {
+            computedExitCoords = deterministicCoordJitter(deviceId || 'vault-device', normExitGeo.latitude, normExitGeo.longitude);
+        } else if (timezoneId && TIMEZONE_METRO_COORDINATES[timezoneId]) {
+            const metro = TIMEZONE_METRO_COORDINATES[timezoneId];
+            computedExitCoords = deterministicCoordJitter(deviceId || 'vault-device', metro.latitude, metro.longitude);
+        } else if (country) {
+            const fallbackCoords = resolveGeoCoordinatesWithDeterministicJitter(deviceId || 'vault-device', country);
+            if (fallbackCoords && Number.isFinite(Number(fallbackCoords.latitude))) {
+                computedExitCoords = {
+                    latitude: Number(fallbackCoords.latitude),
+                    longitude: Number(fallbackCoords.longitude),
+                    accuracy: Number(fallbackCoords.accuracy) || 35
+                };
+            }
+        }
+        if (computedExitCoords) {
+            resolvedGeolocation = {
+                ...(country ? { country } : {}),
+                ...(normExitGeo.city ? { city: normExitGeo.city } : {}),
+                ...computedExitCoords
+            };
+            if (geolocation) {
+                geolocation = { ...computedExitCoords };
+            }
+        }
+    }
+
+    const verifiedExitIpv4 = (normExitGeo?.ip && net.isIP(normExitGeo.ip) === 4)
+        ? normExitGeo.ip
+        : null;
+    const isDynamicRotatingProxy = Boolean(
+        (typeof proxy === 'object' && proxy?.ipRotationUrl)
+        || (typeof effectiveProxy === 'object' && effectiveProxy?.ipRotationUrl)
+    );
+    const effectiveWebrtcIpv4 = (verifiedExitIpv4 && !isDynamicRotatingProxy)
+        ? verifiedExitIpv4
+        : (cleanSpec.webrtc_ip && !countryChanged ? cleanSpec.webrtc_ip : null);
 
     // Cross-host rendering parity (matches farm/core/account-profile.mjs applyCrossHostParityLaunchOptions)
     const renderingPolicy = isPlainObjectVault(imm?.renderingPolicy)
@@ -18413,11 +18980,22 @@ function buildVaultEphemeralProfileLaunchConfig({
         ...(isPlainObjectVault(cleanSpec.firefoxUserPrefs) ? cleanSpec.firefoxUserPrefs : {}),
         ...(isPlainObjectVault(cleanSpec.firefox_user_prefs) ? cleanSpec.firefox_user_prefs : {}),
         ...(needCrossHostRendering ? { 'gfx.blacklist.webgpu': 4 } : {}),
-        // Always enforce session-keep prefs (AGENTS.md / farm/core/account-profile.mjs parity)
+        // Always enforce single-window tab diversion & session-keep prefs
+        ...VAULT_INTERACTIVE_TAB_PREFS,
         ...VAULT_SESSION_KEEP_PREFS,
         // Enforce proxy hardening prefs whenever proxy is configured
         ...(effectiveProxy ? VAULT_PROXY_HARDENING_PREFS : {})
     };
+
+    const mergedExtraConfig = {
+        ...(isPlainObjectVault(cleanSpec.config) ? structuredClone(cleanSpec.config) : {}),
+        ...(timezoneId ? { timezone: timezoneId } : {}),
+        ...(effectiveProxy ? { 'network:ipv4Only': true } : {}),
+        ...(effectiveWebrtcIpv4 ? { 'webrtc:ipv4': effectiveWebrtcIpv4 } : {})
+    };
+    if (!effectiveWebrtcIpv4 && countryChanged) {
+        delete mergedExtraConfig['webrtc:ipv4'];
+    }
 
     const profileData = {
         ...cleanSpec,
@@ -18432,13 +19010,22 @@ function buildVaultEphemeralProfileLaunchConfig({
         ...(screen ? { screen } : {}),
         ...(windowSpec ? { window: windowSpec } : {}),
         ...(timezoneId ? { resolvedTimezoneId: timezoneId, timezoneId } : {}),
-        ...(rawLocale ? { locale: structuredClone(rawLocale), ...(typeof rawLocale === 'string' ? { resolvedLocale: rawLocale } : {}) } : {}),
+        ...(normalizedLangList.length > 0
+            ? {
+                locale: [...normalizedLangList],
+                resolvedLocale: primaryLang,
+                resolvedLanguages: [...normalizedLangList],
+                acceptLanguage: normalizedLangList.join(', ')
+            }
+            : (rawLocale ? { locale: structuredClone(rawLocale), ...(typeof rawLocale === 'string' ? { resolvedLocale: rawLocale } : {}) } : {})),
         ...(fonts ? { fonts: structuredClone(fonts) } : {}),
         ...(userAgent ? { userAgent } : {}),
         ...(ffVersion !== undefined ? { ff_version: ffVersion } : {}),
         ...(country ? { country } : {}),
         ...(geolocation ? { geolocation } : {}),
         ...(resolvedGeolocation ? { resolvedGeolocation } : {}),
+        webrtc_ip: effectiveWebrtcIpv4 || null,
+        ...(Object.keys(mergedExtraConfig).length > 0 ? { config: mergedExtraConfig } : {}),
         ...(effectiveProxy ? { proxy: effectiveProxy } : {}),
         firefox_user_prefs: mergedFirefoxUserPrefs
     };
@@ -18449,6 +19036,8 @@ function buildVaultEphemeralProfileLaunchConfig({
     const launchEnv = {
         ...process.env,
         ...(display ? { DISPLAY: display } : {}),
+        ...(timezoneId ? { TZ: timezoneId } : {}),
+        ...(posixLocale ? { LANG: posixLocale, LC_ALL: posixLocale, LC_CTYPE: posixLocale } : {}),
         GDK_BACKEND: 'x11',
         MOZ_ENABLE_WAYLAND: '0',
         MOZ_CRASHREPORTER_DISABLE: '1',
@@ -18466,11 +19055,17 @@ function buildVaultEphemeralProfileLaunchConfig({
         profilesDir,
         headless: false,
         geoip: false,
+        allowUserWindowClose: true,
         useSharedBrowser: false,
         recordTraffic: false,
         recordWireLog: false,
         accountId: accountId || null,
         accountEmail: email || null,
+        ...(timezoneId ? { timezoneId } : {}),
+        ...(normalizedLangList.length > 0 ? { locale: [...normalizedLangList] } : {}),
+        ...(country ? { country } : {}),
+        ...(effectiveWebrtcIpv4 ? { webrtc_ip: effectiveWebrtcIpv4 } : {}),
+        ...(Object.keys(mergedExtraConfig).length > 0 ? { config: mergedExtraConfig } : {}),
         ...(effectiveProxy ? { proxy: effectiveProxy } : {}),
         ...(needCrossHostRendering && explicitCanvasNoise !== false ? { canvas_noise: true } : {}),
         firefox_user_prefs: mergedFirefoxUserPrefs,
@@ -18507,13 +19102,33 @@ function isEphemeralVaultSessionAlive(entry) {
     return Boolean(mgr.browser || mgr.context);
 }
 
-async function captureVaultContextFallbackState(profileMgr) {
+async function captureVaultContextFallbackState(profileMgr, existingStatePath = null) {
     const context = profileMgr?.context;
     if (!context) return null;
     if (typeof context.isClosed === 'function' && context.isClosed()) return null;
     try {
         const cookies = typeof context.cookies === 'function' ? await context.cookies() : [];
-        const origins = [];
+        const originsMap = new Map();
+        const diskPath = existingStatePath || profileMgr?.storageStatePath || null;
+        if (diskPath) {
+            const diskState = readJsonFileBestEffort(diskPath);
+            if (Array.isArray(diskState?.origins)) {
+                for (const prev of diskState.origins) {
+                    if (
+                        prev &&
+                        typeof prev.origin === 'string' &&
+                        /^https?:/i.test(prev.origin) &&
+                        Array.isArray(prev.localStorage) &&
+                        prev.localStorage.length > 0
+                    ) {
+                        originsMap.set(prev.origin, {
+                            origin: prev.origin,
+                            localStorage: prev.localStorage
+                        });
+                    }
+                }
+            }
+        }
         const pages = typeof context.pages === 'function' ? context.pages() : [];
         const seenOrigins = new Set();
         for (const pg of pages) {
@@ -18529,16 +19144,27 @@ async function captureVaultContextFallbackState(profileMgr) {
                     const out = [];
                     for (let i = 0; i < window.localStorage.length; i += 1) {
                         const name = window.localStorage.key(i);
-                        out.push({ name, value: window.localStorage.getItem(name) });
+                        if (name !== null) {
+                            out.push({ name, value: String(window.localStorage.getItem(name) ?? '') });
+                        }
                     }
                     return out;
                 });
-                origins.push({ origin, localStorage });
+                if (Array.isArray(localStorage)) {
+                    if (localStorage.length > 0) {
+                        originsMap.set(origin, { origin, localStorage });
+                    } else {
+                        originsMap.delete(origin);
+                    }
+                }
             } catch {
                 // ignore navigating page
             }
         }
-        return { cookies: Array.isArray(cookies) ? cookies : [], origins };
+        return {
+            cookies: Array.isArray(cookies) ? cookies : [],
+            origins: [...originsMap.values()]
+        };
     } catch {
         return null;
     }
@@ -18592,6 +19218,8 @@ async function launchEphemeralVaultSession(params = {}) {
     const storageStatePath = path.join(profileDir, 'storage-state.json');
     const goodStorageStatePath = path.join(profileDir, 'storage-state.good.json');
 
+    let netdBundle = null;
+    let telemetryObserver = null;
     try {
         fs.mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
         fs.chmodSync(sessionDir, 0o700);
@@ -18600,6 +19228,13 @@ async function launchEphemeralVaultSession(params = {}) {
         fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
         fs.chmodSync(profileDir, 0o700);
 
+        const rawProxy = params?.proxy ?? params?.profileSpec?.proxy ?? null;
+        const resolvedExitGeo = await resolveVaultEffectiveExitGeo({
+            effectiveProxy: rawProxy,
+            proxyGeoHint: params?.proxyGeo ?? null,
+            skipNetworkProbe: typeof _vaultProfileFactoryForTests === 'function'
+        });
+
         const { profileData, launchOptions } = buildVaultEphemeralProfileLaunchConfig({
             deviceId,
             accountId,
@@ -18607,6 +19242,7 @@ async function launchEphemeralVaultSession(params = {}) {
             display,
             profileSpec: params?.profileSpec,
             proxy: params?.proxy ?? null,
+            proxyGeo: resolvedExitGeo,
             width: params?.width ?? null,
             height: params?.height ?? null,
             profilesDir,
@@ -18640,11 +19276,40 @@ async function launchEphemeralVaultSession(params = {}) {
             fs.chmodSync(goodStorageStatePath, 0o600);
         }
 
+        telemetryObserver = createVaultTelemetryObserverForSession({
+            deviceId,
+            profileLabel: email || accountId || deviceId
+        });
+        netdBundle = await startVaultSessionNetworkEngine({
+            deviceId,
+            profileLabel: email || accountId || deviceId,
+            effectiveProxy: launchOptions.proxy || profileData.proxy || null,
+            proxyGeo: resolvedExitGeo,
+            onNetAnomaly: (anomaly) => {
+                try { telemetryObserver?.recordNetAnomaly?.(anomaly); } catch {}
+            }
+        });
+        if (netdBundle) {
+            telemetryObserver?.setProxySummary?.(
+                buildTelemetryProxySummary({
+                    proxy: netdBundle.proxyWithGeo,
+                    relay: netdBundle.engine,
+                    effectiveNetworkConfig: netdBundle.netConfig
+                })
+            );
+        }
+        const runtimeLaunchOptions = netdBundle?.loopbackServerUrl
+            ? { ...launchOptions, proxy: { server: netdBundle.loopbackServerUrl } }
+            : launchOptions;
+
         const profileMgr = typeof _vaultProfileFactoryForTests === 'function'
-            ? _vaultProfileFactoryForTests(deviceId, launchOptions, { sessionId, profileData, storageStatePath })
-            : new CamoufoxProfile(deviceId, launchOptions);
+            ? _vaultProfileFactoryForTests(deviceId, runtimeLaunchOptions, { sessionId, profileData, storageStatePath })
+            : new CamoufoxProfile(deviceId, runtimeLaunchOptions);
 
         await profileMgr.start();
+        try {
+            telemetryObserver?.attachPwContext?.(profileMgr.context);
+        } catch {}
 
         const entry = {
             sessionId,
@@ -18658,6 +19323,8 @@ async function launchEphemeralVaultSession(params = {}) {
             profileDir,
             storageStatePath: profileMgr.storageStatePath || storageStatePath,
             profileMgr,
+            networkEngine: netdBundle?.engine || null,
+            telemetryObserver,
             startedAt: new Date().toISOString(),
             stoppingPromise: null
         };
@@ -18670,6 +19337,8 @@ async function launchEphemeralVaultSession(params = {}) {
             running: true
         };
     } catch (err) {
+        try { telemetryObserver?.detach?.(); } catch {}
+        try { await netdBundle?.engine?.close?.(); } catch {}
         try {
             fs.rmSync(sessionDir, { recursive: true, force: true });
         } catch {}
@@ -18726,6 +19395,12 @@ async function stopEphemeralVaultSession(sessionId) {
             const diskState = readJsonFileBestEffort(targetStatePath);
             storageState = diskState || fallbackState || null;
         } finally {
+            try { entry.telemetryObserver?.detach?.(); } catch {}
+            if (entry.networkEngine && typeof entry.networkEngine.close === 'function') {
+                try {
+                    await entry.networkEngine.close();
+                } catch {}
+            }
             if (entry.netdHandle && typeof entry.netdHandle.stop === 'function') {
                 try {
                     await entry.netdHandle.stop();
@@ -18871,14 +19546,20 @@ function resolveLocalVaultDevicePaths(serverUrl, deviceId) {
     const scopeDir = path.join(resolveLocalVaultWorkspacesRoot(), originHash);
     const profilesRoot = path.join(scopeDir, 'profiles');
     const profileDir = path.join(profilesRoot, deviceId);
+    const browserDataRoot = path.join(scopeDir, 'browser-data');
+    const browserDataDir = path.join(browserDataRoot, deviceId);
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(browserDataDir, { recursive: true, mode: 0o700 });
     try { fs.chmodSync(scopeDir, 0o700); } catch {}
     try { fs.chmodSync(profilesRoot, 0o700); } catch {}
     try { fs.chmodSync(profileDir, 0o700); } catch {}
+    try { fs.chmodSync(browserDataRoot, 0o700); } catch {}
+    try { fs.chmodSync(browserDataDir, 0o700); } catch {}
     return {
         scopeDir,
         profilesDir: profilesRoot,
         profileDir,
+        browserDataDir,
         profileJsonPath: path.join(profileDir, 'profile.json'),
         storageStatePath: path.join(profileDir, 'storage-state.json'),
         goodStorageStatePath: path.join(profileDir, 'storage-state.good.json'),
@@ -19034,6 +19715,7 @@ async function pullAndPrepareLocalVaultWorkspace({
     });
 
     try {
+        const activeDict = await ensureClientSyncDictFromServer(cfg, cookie).catch(() => null);
         const reqBody = JSON.stringify({
             acquireLease: Boolean(acquireLease),
             forceStopCloud: Boolean(forceStopCloud),
@@ -19044,19 +19726,63 @@ async function pullAndPrepareLocalVaultWorkspace({
             ...(cachedContentSha ? { clientContentSha256: cachedContentSha } : {})
         });
 
-        const pullRes = await requestCloudSyncGatewayBinary(cfg, {
+        const pullRes = await streamCloudSyncGatewayRequest(cfg, {
             path: `/api/workspaces/accounts/${encodeURIComponent(cleanAccountId)}/local/pull`,
             method: 'POST',
             cookie,
             contentType: 'application/json',
-            accept: `${SYNC_FRAME_CONTENT_TYPE}, application/json`,
+            accept: `${SYNC_STREAM_CONTENT_TYPE}, ${SYNC_FRAME_CONTENT_TYPE}, application/json`,
+            headers: activeDict ? { 'X-Sync-Accept-Dict-Sha256': activeDict.sha256 } : {},
             body: Buffer.from(reqBody, 'utf8'),
-            timeoutMs: 60_000
+            streamResponse: true,
+            timeoutMs: 90_000
         });
+        noteServerAdvertisedSyncDict(cfg, cookie, pullRes.headers);
 
         let payload = pullRes.json;
         let wireBytes = Number(pullRes.wireBytes) || 0;
-        if (!payload && String(pullRes.contentType || '').includes(SYNC_FRAME_CONTENT_TYPE)) {
+        if (pullRes.status === 200 && pullRes.stream && String(pullRes.contentType || '').includes(SYNC_STREAM_CONTENT_TYPE)) {
+            let rxWire = 0;
+            const parsedHdr = await readSyncStreamHeader(pullRes.stream, {
+                onBytes: (n) => { rxWire += n; }
+            });
+            payload = parsedHdr.meta || null;
+            if (parsedHdr.hasPayloadStream && parsedHdr.payloadStream) {
+                let payloadDict = null;
+                if (parsedHdr.dictSha256) {
+                    payloadDict = getStudioSyncDictCatalog().getDict(parsedHdr.dictSha256)
+                        || await ensureClientSyncDictFromServer(cfg, cookie, { advertisedSha: parsedHdr.dictSha256 });
+                    if (!payloadDict) {
+                        try { parsedHdr.payloadStream.destroy(); } catch {}
+                        throw new RpcError(428, `缺少服务端 16M 同步字典 (${parsedHdr.dictSha256.slice(0, 12)})`, 'dict_missing');
+                    }
+                }
+                const decomp = createSyncZstdDecompressStream({
+                    dict: payloadDict?.dict || null,
+                    windowLogMax: SYNC_LDM_WINDOW_LOG
+                });
+                const limiter = createByteLimitTransform({
+                    maxBytes: 64 * 1024 * 1024,
+                    errorStatus: 413,
+                    errorMessage: '金库账号登录态解压体积超过上限'
+                });
+                const dynamicChunks = [];
+                await new Promise((resolve, reject) => {
+                    pipeline(parsedHdr.payloadStream, decomp, limiter, (err) => {
+                        if (err) reject(err);
+                        else resolve();
+                    });
+                    limiter.on('data', (c) => dynamicChunks.push(c));
+                });
+                const dynamicPayload = JSON.parse(Buffer.concat(dynamicChunks).toString('utf8'));
+                payload = {
+                    ...payload,
+                    storageState: dynamicPayload?.storageState ?? payload?.storageState ?? null,
+                    goodStorageState: dynamicPayload?.goodStorageState ?? payload?.goodStorageState ?? null
+                };
+            }
+            wireBytes = rxWire;
+        } else if (!payload && String(pullRes.contentType || '').includes(SYNC_FRAME_CONTENT_TYPE)) {
             const decoded = decodeSyncBinaryFrame(pullRes.body || pullRes.rawBody, { duplex: null });
             payload = decoded.meta;
             wireBytes = decoded.wireBytes;
@@ -19095,6 +19821,13 @@ async function pullAndPrepareLocalVaultWorkspace({
         const profileSpecToUse = (!archiveUnchanged && isPlainObjectVault(payload.profileSpec))
             ? payload.profileSpec
             : (readJsonFileBestEffort(paths.profileJsonPath) || payload.profileSpec || {});
+        const effectiveProxyToUse = payload.effectiveProxy ?? existingMeta.effectiveProxy ?? profileSpecToUse?.proxy ?? null;
+        const proxyGeoHintToUse = payload.effectiveProxyGeo ?? existingMeta.effectiveProxyGeo ?? null;
+        const resolvedExitGeo = await resolveVaultEffectiveExitGeo({
+            effectiveProxy: effectiveProxyToUse,
+            proxyGeoHint: proxyGeoHintToUse,
+            skipNetworkProbe: typeof _vaultProfileFactoryForTests === 'function'
+        });
 
         const { profileData, launchOptions } = buildVaultEphemeralProfileLaunchConfig({
             deviceId,
@@ -19102,11 +19835,19 @@ async function pullAndPrepareLocalVaultWorkspace({
             email: resolvedEmail,
             display: null,
             profileSpec: profileSpecToUse,
-            proxy: payload.effectiveProxy ?? profileSpecToUse?.proxy ?? null,
+            proxy: effectiveProxyToUse,
+            proxyGeo: resolvedExitGeo,
             profilesDir: paths.profilesDir,
             profileDir: paths.profileDir,
             storageStatePath: paths.storageStatePath
         });
+
+        // Interactive local desktop launch MUST attach to Firefox's default persistent context (userContextId=0)
+        // so all '+' / Cmd+T new tabs, OAuth popups, cookies, and proxy bindings live inside a single browser window,
+        // and automatically heal any stale ~native-exit-unconfirmed marker left by a previously closed OS window.
+        launchOptions.persistentContext = true;
+        launchOptions.userDataDir = paths.browserDataDir;
+        launchOptions.recoverUnconfirmedExit = true;
 
         // On non-Linux desktop hosts, keep native windowing instead of X11 env vars
         if (process.platform !== 'linux' && launchOptions?.env) {
@@ -19145,6 +19886,7 @@ async function pullAndPrepareLocalVaultWorkspace({
             identitySha256: payload.identitySha256 || existingMeta.identitySha256 || null,
             proxySource: payload.proxySource || 'account_default',
             effectiveProxy: payload.effectiveProxy ?? existingMeta.effectiveProxy ?? null,
+            effectiveProxyGeo: resolvedExitGeo || proxyGeoHintToUse || null,
             pendingPush: hasLocalPending,
             lastPulledAt: new Date().toISOString()
         };
@@ -19164,6 +19906,8 @@ async function pullAndPrepareLocalVaultWorkspace({
             paths,
             launchOptions,
             profileData,
+            resolvedExitGeo,
+            proxySource: nextMeta.proxySource,
             lease: payload.lease || null,
             resourceLeases: Array.isArray(payload.resourceLeases) ? payload.resourceLeases : [],
             revision: nextMeta.revision,
@@ -19238,39 +19982,84 @@ async function pushLocalVaultWorkspaceToCloud({
     try {
         const effMachineId = machineId || resolveLocalVaultMachineId();
         const rawJson = JSON.stringify(stateToPush);
-        const rawBytes = Buffer.byteLength(rawJson, 'utf8');
+        const rawPayloadBuf = Buffer.from(rawJson, 'utf8');
+        const rawBytes = rawPayloadBuf.length;
 
-        // Encode with Zstd level 9 CFXS binary sync frame
-        const encoded = encodeSyncBinaryFrame({
-            meta: {
-                deviceId: resolvedDeviceId,
-                storageState: stateToPush,
-                leaseToken: leaseToken || null,
-                fencingToken: fencingToken ?? null,
-                resourceLeases: Array.isArray(resourceLeases) ? resourceLeases : [],
-                machineId: effMachineId,
-                hostname: os.hostname(),
-                pid: process.pid,
-                releaseLease: Boolean(releaseLease),
-                baseRevision: baseRevision ?? meta.revision ?? null,
-                forceOverwrite: Boolean(forceOverwrite)
-            },
-            archiveBuffer: null,
-            duplex: null,
-            allowDict: false,
-            feedToTrainer: false,
-            level: 9
-        });
+        const streamMeta = {
+            deviceId: resolvedDeviceId,
+            leaseToken: leaseToken || null,
+            fencingToken: fencingToken ?? null,
+            resourceLeases: Array.isArray(resourceLeases) ? resourceLeases : [],
+            machineId: effMachineId,
+            hostname: os.hostname(),
+            pid: process.pid,
+            releaseLease: Boolean(releaseLease),
+            baseRevision: baseRevision ?? meta.revision ?? null,
+            forceOverwrite: Boolean(forceOverwrite)
+        };
 
-        const pushRes = await requestCloudSyncGatewayBinary(cfg, {
-            path: `/api/workspaces/accounts/${encodeURIComponent(cleanAccountId)}/local/push`,
-            method: 'POST',
-            cookie,
-            contentType: SYNC_FRAME_CONTENT_TYPE,
-            accept: 'application/json',
-            body: encoded.frame,
-            timeoutMs: 90_000
-        });
+        const runVaultStreamPush = async (dictEntry) => {
+            const zstdStream = createSyncZstdCompressStream({
+                dict: dictEntry?.dict || null,
+                windowLog: SYNC_LDM_WINDOW_LOG,
+                ldm: true
+            });
+            Readable.from([rawPayloadBuf]).pipe(zstdStream);
+            const { headerBuf } = encodeSyncStreamHeader({
+                meta: streamMeta,
+                hasPayloadStream: true,
+                dictSha256: dictEntry?.sha256 || null,
+                ldm: true
+            });
+            const envelopeStream = createSyncEnvelopeReadStream({
+                headerBuf,
+                payloadStream: zstdStream
+            });
+            return await streamCloudSyncGatewayRequest(cfg, {
+                path: `/api/workspaces/accounts/${encodeURIComponent(cleanAccountId)}/local/push`,
+                method: 'POST',
+                cookie,
+                contentType: SYNC_STREAM_CONTENT_TYPE,
+                accept: 'application/json',
+                bodyStream: envelopeStream,
+                timeoutMs: 120_000
+            });
+        };
+
+        let activeDict = await ensureClientSyncDictFromServer(cfg, cookie).catch(() => null);
+        let pushRes = await runVaultStreamPush(activeDict);
+        noteServerAdvertisedSyncDict(cfg, cookie, pushRes.headers);
+        let wireBytes = Number(pushRes.txWireBytes || pushRes.getTxWireBytes?.() || 0);
+
+        if (pushRes.status === 428) {
+            activeDict = await ensureClientSyncDictFromServer(cfg, cookie, { forceManifest: true }).catch(() => null);
+            pushRes = await runVaultStreamPush(activeDict);
+            wireBytes = Number(pushRes.txWireBytes || pushRes.getTxWireBytes?.() || 0);
+        }
+
+        if (pushRes.status === 415) {
+            const encoded = encodeSyncBinaryFrame({
+                meta: {
+                    ...streamMeta,
+                    storageState: stateToPush
+                },
+                archiveBuffer: null,
+                duplex: null,
+                allowDict: false,
+                feedToTrainer: false,
+                level: 9
+            });
+            wireBytes = encoded.wireBytes;
+            pushRes = await requestCloudSyncGatewayBinary(cfg, {
+                path: `/api/workspaces/accounts/${encodeURIComponent(cleanAccountId)}/local/push`,
+                method: 'POST',
+                cookie,
+                contentType: SYNC_FRAME_CONTENT_TYPE,
+                accept: 'application/json',
+                body: encoded.frame,
+                timeoutMs: 90_000
+            });
+        }
 
         const resJson = pushRes.json || (() => {
             try { return JSON.parse((pushRes.body || pushRes.rawBody || Buffer.alloc(0)).toString('utf8')); } catch { return null; }
@@ -19283,7 +20072,6 @@ async function pushLocalVaultWorkspaceToCloud({
             );
         }
 
-        const wireBytes = encoded.wireBytes;
         const savedPct = computeVaultSavedPct(rawBytes, wireBytes);
 
         const nextMeta = {
@@ -19431,9 +20219,15 @@ async function finalizeLocalVaultWorkspaceSession(accountId, {
         let finalStorageState = null;
         try {
             const mgr = entry.profileMgr;
+            const targetStatePath = entry.profileMgr?.storageStatePath || entry.storageStatePath;
             // Graceful flush BEFORE closing browser (NEVER SIGKILL per AGENTS.md §5)
             if (mgr) {
-                fallbackState = await captureVaultContextFallbackState(mgr);
+                fallbackState = await captureVaultContextFallbackState(mgr, targetStatePath);
+                if (fallbackState && countStorageStateCookies(fallbackState) > 0 && targetStatePath) {
+                    try {
+                        fs.writeFileSync(targetStatePath, JSON.stringify(fallbackState, null, 2), { mode: 0o600 });
+                    } catch {}
+                }
                 if (typeof mgr.saveStorageState === 'function') {
                     try { await mgr.saveStorageState(); } catch {}
                 }
@@ -19441,7 +20235,6 @@ async function finalizeLocalVaultWorkspaceSession(accountId, {
                     try { await mgr.stop(); } catch {}
                 }
             }
-            const targetStatePath = entry.profileMgr?.storageStatePath || entry.storageStatePath;
             const diskState = readJsonFileBestEffort(targetStatePath);
             finalStorageState = (diskState && countStorageStateCookies(diskState) > 0)
                 ? diskState
@@ -19452,6 +20245,12 @@ async function finalizeLocalVaultWorkspaceSession(accountId, {
                 } catch {}
             }
         } finally {
+            try { entry.telemetryObserver?.detach?.(); } catch {}
+            if (entry.networkEngine && typeof entry.networkEngine.close === 'function') {
+                try {
+                    await entry.networkEngine.close();
+                } catch {}
+            }
             if (localVaultWorkspaceSessions.get(cleanAccountId) === entry) {
                 localVaultWorkspaceSessions.delete(cleanAccountId);
             }
@@ -19564,6 +20363,8 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
         paths,
         launchOptions,
         profileData,
+        resolvedExitGeo,
+        proxySource,
         lease,
         resourceLeases,
         revision,
@@ -19583,17 +20384,88 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
     }
 
     let profileMgr = null;
+    let netdBundle = null;
+    let telemetryObserver = null;
     try {
-        profileMgr = typeof _vaultProfileFactoryForTests === 'function'
-            ? _vaultProfileFactoryForTests(deviceId, launchOptions, {
+        telemetryObserver = createVaultTelemetryObserverForSession({
+            deviceId,
+            profileLabel: resolvedEmail || deviceId
+        });
+        netdBundle = await startVaultSessionNetworkEngine({
+            deviceId,
+            profileLabel: resolvedEmail || deviceId,
+            effectiveProxy: launchOptions.proxy || profileData.proxy || null,
+            proxyGeo: resolvedExitGeo,
+            onNetAnomaly: (anomaly) => {
+                try { telemetryObserver?.recordNetAnomaly?.(anomaly); } catch {}
+            }
+        });
+        if (netdBundle) {
+            telemetryObserver?.setProxySummary?.(
+                buildTelemetryProxySummary({
+                    proxy: netdBundle.proxyWithGeo,
+                    relay: netdBundle.engine,
+                    effectiveNetworkConfig: netdBundle.netConfig
+                })
+            );
+        }
+        const runtimeLaunchOptions = netdBundle?.loopbackServerUrl
+            ? { ...launchOptions, proxy: { server: netdBundle.loopbackServerUrl } }
+            : launchOptions;
+
+        const createMgr = () => (typeof _vaultProfileFactoryForTests === 'function'
+            ? _vaultProfileFactoryForTests(deviceId, runtimeLaunchOptions, {
                 sessionId: `local-${resolvedAccountId}`,
                 profileData,
                 storageStatePath: paths.storageStatePath
             })
-            : new CamoufoxProfile(deviceId, launchOptions);
+            : new CamoufoxProfile(deviceId, runtimeLaunchOptions));
 
-        await profileMgr.start();
+        profileMgr = createMgr();
+        try {
+            await profileMgr.start();
+        } catch (firstStartErr) {
+            if (isRecoverableVaultLeaseLaunchError(firstStartErr)) {
+                const recovered = recoverDeadVaultProfileLease(deviceId, paths.profilesDir);
+                if (recovered.recovered) {
+                    profileMgr = createMgr();
+                    await profileMgr.start();
+                } else {
+                    throw firstStartErr;
+                }
+            } else {
+                throw firstStartErr;
+            }
+        }
+
+        try {
+            telemetryObserver?.attachPwContext?.(profileMgr.context);
+        } catch {}
+        try {
+            getAdminTelemetry()?.capture?.({
+                level: 'info',
+                category: 'profile-session',
+                message: `[vault-local] Launched ${sanitizeTelemetryProfileName(resolvedEmail || deviceId)} (${profileData?.os || 'windows'}, tz=${profileData?.timezoneId || 'unknown'}, net=${netdBundle?.engine?.engine || 'direct'})`,
+                context: {
+                    mode: 'vault-local',
+                    deviceId,
+                    os: profileData?.os || null,
+                    presetId: profileData?.presetId || null,
+                    proxySource: proxySource || 'account_default',
+                    exitCountry: resolvedExitGeo?.country || profileData?.country || null,
+                    timezoneId: profileData?.timezoneId || null,
+                    locale: profileData?.locale || null,
+                    hasWebrtcIp: Boolean(profileData?.webrtc_ip),
+                    netEngine: netdBundle?.engine?.engine || null,
+                    udpMode: netdBundle?.engine?.udpMode || netdBundle?.netConfig?.udp_mode || null,
+                    ipv4Only: true,
+                    dnsMode: netdBundle?.engine?.dnsMode || netdBundle?.netConfig?.dns_disguise || null
+                }
+            });
+        } catch {}
     } catch (launchErr) {
+        try { telemetryObserver?.detach?.(); } catch {}
+        try { await netdBundle?.engine?.close?.(); } catch {}
         await releaseLocalVaultCloudLeaseBestEffort({
             accountId: resolvedAccountId,
             serverUrl,
@@ -19617,6 +20489,8 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
         machineId,
         storageStatePath: profileMgr.storageStatePath || paths.storageStatePath,
         profileMgr,
+        networkEngine: netdBundle?.engine || null,
+        telemetryObserver,
         leaseToken: lease?.leaseToken || '',
         fencingToken: lease?.fencingToken ?? null,
         resourceLeases,
@@ -19633,29 +20507,106 @@ async function launchLocalVaultWorkspaceSession({ accountId, email = '', forceSt
     removeLocalVaultPendingItem(resolvedAccountId);
     setLocalVaultManualSyncable(resolvedAccountId, false);
 
-    // Hook browser context close event for instant auto-sync when user closes window directly
+    // Non-intrusive cookie/localStorage checkpoint that NEVER invokes Playwright context.storageState()
+    // (Playwright's Firefox storageState() calls context.newPage() -> Services.ww.openWindow whenever historical
+    // origins are not open in a tab, which would pop a blank OS window in front of the user!).
+    const checkpointLocalVaultState = () => {
+        if (localVaultWorkspaceSessions.get(resolvedAccountId) !== entry || entry.stoppingPromise || entry.flushingState) {
+            return;
+        }
+        entry.flushingState = true;
+        captureVaultContextFallbackState(entry.profileMgr, entry.storageStatePath)
+            .then((snap) => {
+                if (!snap || !entry.storageStatePath) return;
+                if (countStorageStateCookies(snap) === 0) {
+                    const prev = readJsonFileBestEffort(entry.storageStatePath);
+                    if (prev && countStorageStateCookies(prev) > 0) return;
+                }
+                const tmpFp = `${entry.storageStatePath}.${process.pid}.ckpt.tmp`;
+                fs.writeFileSync(tmpFp, JSON.stringify(snap, null, 2), { mode: 0o600 });
+                try { fs.chmodSync(tmpFp, 0o600); } catch {}
+                fs.renameSync(tmpFp, entry.storageStatePath);
+            })
+            .catch(() => {})
+            .finally(() => {
+                entry.flushingState = false;
+            });
+    };
+
+    // Hook browser context & page lifecycle for single-window tab tracking, post-navigation checkpointing,
+    // and macOS red-button window close (which closes all pages while leaving Firefox windowless in Dock).
+    let navCheckpointDebounce = null;
+    const scheduleNavCheckpoint = () => {
+        if (navCheckpointDebounce) clearTimeout(navCheckpointDebounce);
+        navCheckpointDebounce = setTimeout(() => {
+            navCheckpointDebounce = null;
+            checkpointLocalVaultState();
+        }, 1500);
+        navCheckpointDebounce.unref?.();
+    };
+    const wiredVaultPages = new WeakSet();
+    const wireVaultPage = (pg) => {
+        if (!pg || typeof pg.on !== 'function' || wiredVaultPages.has(pg)) return;
+        wiredVaultPages.add(pg);
+        try {
+            pg.on('framenavigated', (frame) => {
+                try {
+                    if (typeof pg.mainFrame === 'function' && frame !== pg.mainFrame()) return;
+                    const navUrl = typeof frame?.url === 'function' ? String(frame.url() || '') : '';
+                    if (!navUrl || navUrl.startsWith('about:')) return;
+                    scheduleNavCheckpoint();
+                } catch {}
+            });
+            pg.on('close', () => {
+                if (localVaultWorkspaceSessions.get(resolvedAccountId) !== entry || entry.stoppingPromise) return;
+                setTimeout(() => {
+                    try {
+                        if (localVaultWorkspaceSessions.get(resolvedAccountId) !== entry || entry.stoppingPromise) return;
+                        const ctx = entry.profileMgr?.context;
+                        if (!ctx || typeof ctx.pages !== 'function') return;
+                        const remaining = ctx.pages().filter((p) => p && p.isClosed?.() !== true);
+                        if (remaining.length === 0) {
+                            void finalizeLocalVaultWorkspaceSession(resolvedAccountId, { reason: 'window_closed' }).catch(() => {});
+                        }
+                    } catch {}
+                }, 450).unref?.();
+            });
+        } catch {}
+    };
     try {
-        profileMgr.context?.once?.('close', () => {
-            if (localVaultWorkspaceSessions.get(resolvedAccountId) === entry && !entry.stoppingPromise) {
-                void finalizeLocalVaultWorkspaceSession(resolvedAccountId, { reason: 'window_closed' }).catch(() => {});
+        const ctx = profileMgr.context;
+        if (ctx) {
+            if (typeof ctx.pages === 'function') {
+                for (const ep of ctx.pages()) wireVaultPage(ep);
             }
-        });
+            ctx.on?.('page', (np) => wireVaultPage(np));
+            ctx.once?.('close', () => {
+                if (navCheckpointDebounce) {
+                    clearTimeout(navCheckpointDebounce);
+                    navCheckpointDebounce = null;
+                }
+                if (localVaultWorkspaceSessions.get(resolvedAccountId) === entry && !entry.stoppingPromise) {
+                    void finalizeLocalVaultWorkspaceSession(resolvedAccountId, { reason: 'window_closed' }).catch(() => {});
+                }
+            });
+        }
     } catch {}
 
-    // 2.5s liveness check + periodic non-blocking cookie checkpoint so closing window via OS never loses fresh cookies
+    // 2.5s liveness check + 15s periodic non-intrusive cookie/localStorage checkpoint (zero newPage window pops)
     let tickCount = 0;
     entry.watchTimer = setInterval(() => {
         if (localVaultWorkspaceSessions.get(resolvedAccountId) !== entry || entry.stoppingPromise) return;
         if (!isEphemeralVaultSessionAlive(entry)) {
+            if (navCheckpointDebounce) {
+                clearTimeout(navCheckpointDebounce);
+                navCheckpointDebounce = null;
+            }
             void finalizeLocalVaultWorkspaceSession(resolvedAccountId, { reason: 'window_closed' }).catch(() => {});
             return;
         }
         tickCount += 1;
-        if (tickCount % 6 === 0 && !entry.flushingState && typeof entry.profileMgr?.saveStorageState === 'function') {
-            entry.flushingState = true;
-            Promise.resolve(entry.profileMgr.saveStorageState())
-                .catch(() => {})
-                .finally(() => { entry.flushingState = false; });
+        if (tickCount % 6 === 0) {
+            checkpointLocalVaultState();
         }
     }, 2500);
     entry.watchTimer.unref?.();
@@ -23833,64 +24784,81 @@ if res.returncode != 0:
                 throw new RpcError(401, '请先登录云端管理员账号。', 'cloud_sync_unauthenticated');
             }
             const syncDuplex = getSyncDuplexManager();
+            let activeSyncDict = await ensureClientSyncDictFromServer(cfg, cookie).catch(() => null);
             const results = [];
             for (const profileId of profileIds) {
                 const currentState = loadState();
                 const localMeta = (currentState.profiles || []).find((p) => p && p.id === profileId);
                 const fallbackName = localMeta?.name || profileId;
                 try {
-                    const bundle = await exportProfileSyncBundle({
-                        state: currentState,
-                        profileId,
-                        resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: true }),
-                        isProfileRunning: isProfileRunningForSync,
-                        archiveCodec: 'tar.zst',
-                        returnBinaryBuffer: true
-                    });
-                    const archiveBuffer = bundle.archiveBuffer || null;
-                    let encoded = encodeSyncBinaryFrame({
-                        meta: { bundle, mode, targetProjectId },
-                        archiveBuffer,
-                        duplex: syncDuplex
-                    });
-                    let usedWireBytes = encoded.wireBytes;
-                    let pushRes = await requestCloudSyncGatewayBinary(cfg, {
-                        path: '/api/admin/sync/push-profile',
-                        method: 'POST',
-                        cookie,
-                        contentType: SYNC_FRAME_CONTENT_TYPE,
-                        accept: 'application/json',
-                        headers: buildSyncZstdAcceptHeaders(syncDuplex),
-                        body: encoded.frame,
-                        duplex: syncDuplex,
-                        timeoutMs: 180_000
-                    });
+                    const runAdminStreamUpload = async (dictEntry) => {
+                        const exported = await exportProfileSyncStream({
+                            state: currentState,
+                            profileId,
+                            resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: true }),
+                            isProfileRunning: isProfileRunningForSync,
+                            dict: dictEntry?.dict || null,
+                            dictSha256: dictEntry?.sha256 || null,
+                            ldm: true
+                        });
+                        const { headerBuf } = encodeSyncStreamHeader({
+                            meta: { bundle: exported.bundle, mode, targetProjectId },
+                            hasPayloadStream: Boolean(exported.stream),
+                            dictSha256: exported.stream ? exported.dictSha256 : null,
+                            ldm: exported.ldm
+                        });
+                        const envelopeStream = createSyncEnvelopeReadStream({
+                            headerBuf,
+                            payloadStream: exported.stream
+                        });
+                        const res = await streamCloudSyncGatewayRequest(cfg, {
+                            path: '/api/admin/sync/push-profile',
+                            method: 'POST',
+                            cookie,
+                            contentType: SYNC_STREAM_CONTENT_TYPE,
+                            accept: 'application/json',
+                            headers: buildSyncZstdAcceptHeaders(syncDuplex),
+                            bodyStream: envelopeStream,
+                            duplex: syncDuplex,
+                            timeoutMs: 300_000
+                        });
+                        return { exported, res };
+                    };
 
-                    // Handle 428 Precondition Required when server does not yet hold our client TX dictionary
-                    if (pushRes.status === 428 && encoded.metaEncoding === 'zstd-dict') {
-                        const missingSha = String(pushRes.json?.dictSha256 || encoded.metaDictSha256 || '').trim().toLowerCase();
-                        const dictEntry = syncDuplex?.getDict?.(missingSha) || syncDuplex?.getTxDict?.() || null;
-                        const pushedDict = dictEntry ? await pushClientTxDictForSync(cfg, dictEntry, syncDuplex) : false;
-                        if (pushedDict && dictEntry.sha256 !== encoded.metaDictSha256) {
-                            encoded = encodeSyncBinaryFrame({
-                                meta: { bundle, mode, targetProjectId },
-                                archiveBuffer,
-                                duplex: syncDuplex,
-                                preferredDictSha256: dictEntry.sha256,
-                                allowDict: true,
-                                feedToTrainer: false
-                            });
-                            usedWireBytes = encoded.wireBytes;
-                        } else if (!pushedDict) {
-                            encoded = encodeSyncBinaryFrame({
-                                meta: { bundle, mode, targetProjectId },
-                                archiveBuffer,
-                                duplex: syncDuplex,
-                                allowDict: false,
-                                feedToTrainer: false
-                            });
-                            usedWireBytes = encoded.wireBytes;
-                        }
+                    let { exported: streamExport, res: pushRes } = await runAdminStreamUpload(activeSyncDict);
+                    let bundle = streamExport.bundle;
+                    let usedWireBytes = Number(pushRes.txWireBytes || pushRes.getTxWireBytes?.() || 0);
+                    noteServerAdvertisedSyncDict(cfg, cookie, pushRes.headers);
+
+                    // Handle 428 Precondition Required if server rotated/pruned 16 MiB dictionary
+                    if (pushRes.status === 428) {
+                        activeSyncDict = await ensureClientSyncDictFromServer(cfg, cookie, { forceManifest: true }).catch(() => null);
+                        ({ exported: streamExport, res: pushRes } = await runAdminStreamUpload(activeSyncDict));
+                        bundle = streamExport.bundle;
+                        usedWireBytes = Number(pushRes.txWireBytes || pushRes.getTxWireBytes?.() || 0);
+                        noteServerAdvertisedSyncDict(cfg, cookie, pushRes.headers);
+                    }
+
+                    // Automatic fallback to legacy CFXS / JSON if talking to an older pre-CFX2 gateway (415)
+                    if (pushRes.status === 415) {
+                        const legacyExported = await exportProfileSyncBundle({
+                            state: currentState,
+                            profileId,
+                            resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: true }),
+                            isProfileRunning: isProfileRunningForSync,
+                            archiveCodec: 'tar.zst',
+                            returnBinaryBuffer: true
+                        });
+                        bundle = legacyExported;
+                        const archiveBuffer = legacyExported.archiveBuffer || null;
+                        const encoded = encodeSyncBinaryFrame({
+                            meta: { bundle: legacyExported, mode, targetProjectId },
+                            archiveBuffer,
+                            duplex: syncDuplex,
+                            allowDict: false,
+                            feedToTrainer: false
+                        });
+                        usedWireBytes = encoded.wireBytes;
                         pushRes = await requestCloudSyncGatewayBinary(cfg, {
                             path: '/api/admin/sync/push-profile',
                             method: 'POST',
@@ -23902,26 +24870,24 @@ if res.returncode != 0:
                             duplex: syncDuplex,
                             timeoutMs: 180_000
                         });
-                    }
-
-                    // Automatic fallback to legacy application/json if talking to an older gateway (415)
-                    if (pushRes.status === 415) {
-                        const legacyBundle = {
-                            ...bundle,
-                            dataArchiveBase64: archiveBuffer ? archiveBuffer.toString('base64') : null
-                        };
-                        const legacyBody = Buffer.from(JSON.stringify({ bundle: legacyBundle, mode, targetProjectId }), 'utf8');
-                        usedWireBytes = legacyBody.length;
-                        pushRes = await requestCloudSyncGatewayBinary(cfg, {
-                            path: '/api/admin/sync/push-profile',
-                            method: 'POST',
-                            cookie,
-                            contentType: 'application/json; charset=utf-8',
-                            accept: 'application/json',
-                            body: legacyBody,
-                            duplex: syncDuplex,
-                            timeoutMs: 180_000
-                        });
+                        if (pushRes.status === 415) {
+                            const legacyBundle = {
+                                ...legacyExported,
+                                dataArchiveBase64: archiveBuffer ? archiveBuffer.toString('base64') : null
+                            };
+                            const legacyBody = Buffer.from(JSON.stringify({ bundle: legacyBundle, mode, targetProjectId }), 'utf8');
+                            usedWireBytes = legacyBody.length;
+                            pushRes = await requestCloudSyncGatewayBinary(cfg, {
+                                path: '/api/admin/sync/push-profile',
+                                method: 'POST',
+                                cookie,
+                                contentType: 'application/json; charset=utf-8',
+                                accept: 'application/json',
+                                body: legacyBody,
+                                duplex: syncDuplex,
+                                timeoutMs: 180_000
+                            });
+                        }
                     }
 
                     maybeSyncServerDictFromSyncHeaders(pushRes.headers, syncDuplex);
@@ -23986,24 +24952,98 @@ if res.returncode != 0:
                 throw new RpcError(401, '请先登录云端管理员账号。', 'cloud_sync_unauthenticated');
             }
             const syncDuplex = getSyncDuplexManager();
+            const activeSyncDict = await ensureClientSyncDictFromServer(cfg, cookie).catch(() => null);
             const results = [];
             for (const profileId of profileIds) {
                 let profileName = profileId;
                 try {
-                    const pullRes = await requestCloudSyncGatewayBinary(cfg, {
+                    const pullRes = await streamCloudSyncGatewayRequest(cfg, {
                         path: '/api/admin/sync/pull-profile',
                         method: 'POST',
                         cookie,
                         contentType: 'application/json; charset=utf-8',
-                        accept: `${SYNC_FRAME_CONTENT_TYPE}, application/json`,
-                        headers: buildSyncZstdAcceptHeaders(syncDuplex),
+                        accept: `${SYNC_STREAM_CONTENT_TYPE}, ${SYNC_FRAME_CONTENT_TYPE}, application/json`,
+                        headers: {
+                            ...buildSyncZstdAcceptHeaders(syncDuplex),
+                            ...(activeSyncDict ? { 'X-Sync-Accept-Dict-Sha256': activeSyncDict.sha256 } : {})
+                        },
                         body: Buffer.from(JSON.stringify({ profileId }), 'utf8'),
+                        streamResponse: true,
                         duplex: syncDuplex,
-                        timeoutMs: 180_000
+                        timeoutMs: 300_000
                     });
                     maybeSyncServerDictFromSyncHeaders(pullRes.headers, syncDuplex);
+                    noteServerAdvertisedSyncDict(cfg, cookie, pullRes.headers);
                     if (pullRes.status === 401) {
                         setCloudSyncSessionCookie(cfg.serverUrl, '');
+                    }
+
+                    if (pullRes.status === 200 && pullRes.stream && pullRes.contentType.includes(SYNC_STREAM_CONTENT_TYPE)) {
+                        let rxWireBytes = 0;
+                        const parsedHdr = await readSyncStreamHeader(pullRes.stream, {
+                            onBytes: (n) => { rxWireBytes += n; }
+                        });
+                        const bundle = parsedHdr.meta?.bundle || null;
+                        if (!bundle || typeof bundle !== 'object') {
+                            if (parsedHdr.payloadStream && !parsedHdr.payloadStream.destroyed) {
+                                try { parsedHdr.payloadStream.destroy(); } catch {}
+                            }
+                            results.push({
+                                profileId,
+                                profileName,
+                                ok: false,
+                                error: '拉取流缺少有效的环境数据包'
+                            });
+                            continue;
+                        }
+                        profileName = bundle.profile?.name || profileId;
+                        let payloadDict = null;
+                        if (parsedHdr.hasPayloadStream && parsedHdr.dictSha256) {
+                            payloadDict = getStudioSyncDictCatalog().getDict(parsedHdr.dictSha256)
+                                || await ensureClientSyncDictFromServer(cfg, cookie, { advertisedSha: parsedHdr.dictSha256 });
+                            if (!payloadDict) {
+                                if (parsedHdr.payloadStream && !parsedHdr.payloadStream.destroyed) {
+                                    try { parsedHdr.payloadStream.destroy(); } catch {}
+                                }
+                                throw new Error(`本地未持有服务端 16M 字典 (${parsedHdr.dictSha256.slice(0, 12)})`);
+                            }
+                        }
+                        const imported = await importProfileSyncStream({
+                            state: loadState(),
+                            saveState: (nextState) => saveState(nextState, { immediate: true }),
+                            bundle,
+                            compressedStream: parsedHdr.hasPayloadStream ? parsedHdr.payloadStream : null,
+                            dict: payloadDict?.dict || null,
+                            dictSha256: payloadDict?.sha256 || null,
+                            resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: false }),
+                            isProfileRunning: isProfileRunningForSync,
+                            mode,
+                            targetProjectId
+                        });
+                        const compressedBytes = Number(imported.dataBytes ?? bundle.dataArchiveBytes ?? 0);
+                        const wireBytes = rxWireBytes || compressedBytes;
+                        const rawBytes = Number(
+                            imported.rawBytes
+                            || bundle.dataArchiveRawBytes
+                            || Number(pullRes.headers['x-sync-raw-bytes'])
+                            || 0
+                        );
+                        const codec = imported.codec
+                            || bundle.dataArchiveCodec
+                            || (String(pullRes.headers['x-sync-codec'] || '').trim() || (compressedBytes > 0 ? 'tar.zst' : 'none'));
+                        results.push({
+                            profileId: imported.profileId || profileId,
+                            profileName: imported.profileName || profileName,
+                            ok: true,
+                            action: imported.action,
+                            dataBytes: compressedBytes,
+                            codec,
+                            rawBytes,
+                            compressedBytes,
+                            wireBytes,
+                            savedPct: computeSyncSavedPct(rawBytes, wireBytes)
+                        });
+                        continue;
                     }
 
                     let bundle = null;
@@ -26568,6 +27608,201 @@ const server = http.createServer(async (req, res) => {
         return;
     }
 
+    if (reqUrl.pathname.startsWith('/internal/sync/')) {
+        if (IS_CLIENT_EDITION) {
+            req.resume();
+            sendJson(res, 403, { ok: false, status: 403, error: 'Client edition does not expose internal sync endpoints.' });
+            return;
+        }
+        if (req.headers.origin || req.headers.referer) {
+            req.resume();
+            sendJson(res, 403, { ok: false, status: 403, error: 'Browser origin is forbidden on internal sync endpoints.' });
+            return;
+        }
+        const remoteAddr = String(req.socket?.remoteAddress || '').trim();
+        const isLoopback = remoteAddr === '127.0.0.1' || remoteAddr === '::1' || remoteAddr === '::ffff:127.0.0.1';
+        const internalTokenVerified = Boolean(STUDIO_INTERNAL_TOKEN) && verifyInternalTokenHeader(req, STUDIO_INTERNAL_TOKEN);
+        if (STUDIO_INTERNAL_TOKEN && !internalTokenVerified) {
+            req.resume();
+            sendJson(res, 401, { ok: false, status: 401, error: 'Invalid or missing internal studio token.' });
+            return;
+        }
+        if (!STUDIO_INTERNAL_TOKEN && !isLoopback) {
+            req.resume();
+            sendJson(res, 403, { ok: false, status: 403, error: 'Internal sync endpoints require loopback or internal token.' });
+            return;
+        }
+        if (!STUDIO_INTERNAL_TOKEN && isAdminGateEnabled() && !getValidAdminGateSession(loadState())) {
+            req.resume();
+            sendJson(res, 401, { ok: false, status: 401, code: 'admin_gate_locked', error: 'Admin gate is locked.' });
+            return;
+        }
+
+        const dictMatch = reqUrl.pathname.match(/^\/internal\/sync\/dict\/([0-9a-fA-F]{64})$/);
+        if (dictMatch && (req.method === 'HEAD' || req.method === 'PUT')) {
+            const targetSha = normalizeDictSha256(dictMatch[1]);
+            const catalog = getStudioSyncDictCatalog();
+            if (req.method === 'HEAD') {
+                const entry = targetSha ? catalog.getDict(targetSha) : null;
+                res.writeHead(entry ? 200 : 404, { 'Cache-Control': 'no-store' });
+                res.end();
+                return;
+            }
+            try {
+                const stored = await catalog.storeClientFetchedDictStream(targetSha, req);
+                sendJson(res, 200, {
+                    ok: true,
+                    sha256: stored.sha256,
+                    size: stored.size,
+                    dictId: stored.dictId
+                });
+            } catch (err) {
+                sendJson(res, err?.status || 400, {
+                    ok: false,
+                    error: err?.message || 'Failed to store sync dictionary',
+                    code: err?.code || null
+                });
+            }
+            return;
+        }
+
+        if (reqUrl.pathname === '/internal/sync/export-stream' && req.method === 'POST') {
+            try {
+                const body = await readJsonBody(req, 256 * 1024);
+                const reqDictSha = normalizeDictSha256(body?.dictSha256);
+                let dictEntry = null;
+                if (reqDictSha) {
+                    dictEntry = getStudioSyncDictCatalog().getDict(reqDictSha);
+                    if (!dictEntry) {
+                        sendJson(res, 428, {
+                            ok: false,
+                            error: 'dict_missing',
+                            code: 'ERR_ZSTD_DICT_MISSING',
+                            dictSha256: reqDictSha
+                        });
+                        return;
+                    }
+                }
+                const exported = await exportProfileSyncStream({
+                    state: loadState(),
+                    profileId: body?.profileId,
+                    resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: true }),
+                    isProfileRunning: isProfileRunningForSync,
+                    clientContentDigest: body?.clientContentDigest || '',
+                    metadataOnly: Boolean(body?.metadataOnly),
+                    dict: dictEntry?.dict || null,
+                    dictSha256: dictEntry?.sha256 || null,
+                    ldm: true
+                });
+                const { headerBuf } = encodeSyncStreamHeader({
+                    meta: {
+                        bundle: exported.bundle,
+                        archiveUnchanged: exported.archiveUnchanged
+                    },
+                    hasPayloadStream: Boolean(exported.stream),
+                    dictSha256: exported.stream ? exported.dictSha256 : null,
+                    ldm: exported.ldm
+                });
+                const envelopeStream = createSyncEnvelopeReadStream({
+                    headerBuf,
+                    payloadStream: exported.stream
+                });
+                res.writeHead(200, {
+                    'Content-Type': SYNC_STREAM_CONTENT_TYPE,
+                    'Transfer-Encoding': 'chunked',
+                    'Cache-Control': 'no-store'
+                });
+                await new Promise((resolve, reject) => {
+                    pipeline(envelopeStream, res, (err) => {
+                        if (err && !res.writableEnded) reject(err);
+                        else resolve();
+                    });
+                });
+            } catch (err) {
+                if (!res.headersSent) {
+                    sendJson(res, err?.status || 500, {
+                        ok: false,
+                        error: err?.message || 'Internal export-stream failed',
+                        code: err?.code || null
+                    });
+                } else {
+                    try { res.destroy(err); } catch {}
+                }
+            }
+            return;
+        }
+
+        if (reqUrl.pathname === '/internal/sync/import-stream' && req.method === 'POST') {
+            let parsedHdr = null;
+            try {
+                parsedHdr = await readSyncStreamHeader(req);
+                const meta = parsedHdr.meta || {};
+                let dictEntry = null;
+                if (parsedHdr.hasPayloadStream && parsedHdr.dictSha256) {
+                    dictEntry = getStudioSyncDictCatalog().getDict(parsedHdr.dictSha256);
+                    if (!dictEntry) {
+                        res.setHeader('Connection', 'close');
+                        res.once('finish', () => {
+                            if (parsedHdr?.payloadStream && !parsedHdr.payloadStream.destroyed) {
+                                try { parsedHdr.payloadStream.destroy(); } catch {}
+                            }
+                            if (!req.destroyed) {
+                                try { req.destroy(); } catch {}
+                            }
+                        });
+                        sendJson(res, 428, {
+                            ok: false,
+                            error: 'dict_missing',
+                            code: 'ERR_ZSTD_DICT_MISSING',
+                            dictSha256: parsedHdr.dictSha256
+                        });
+                        return;
+                    }
+                }
+                const result = await importProfileSyncStream({
+                    state: loadState(),
+                    saveState: (nextState) => saveState(nextState, { immediate: true }),
+                    bundle: meta.bundle,
+                    compressedStream: parsedHdr.hasPayloadStream ? parsedHdr.payloadStream : null,
+                    dict: dictEntry?.dict || null,
+                    dictSha256: dictEntry?.sha256 || null,
+                    resolveProfileDir: (profile) => resolveProfileDataDir(profile, { forExport: false }),
+                    isProfileRunning: isProfileRunningForSync,
+                    mode: meta.mode || 'upsert',
+                    targetProjectId: meta.targetProjectId ?? null,
+                    allowCreateProject: meta.allowCreateProject !== false,
+                    allowCreateProxy: meta.allowCreateProxy !== false,
+                    dataOnly: Boolean(meta.dataOnly)
+                });
+                sendJson(res, 200, { ok: true, result });
+            } catch (err) {
+                if (parsedHdr?.payloadStream && !parsedHdr.payloadStream.destroyed) {
+                    try { parsedHdr.payloadStream.destroy(); } catch {}
+                }
+                if (!res.headersSent) {
+                    res.setHeader('Connection', 'close');
+                    res.once('finish', () => {
+                        if (!req.destroyed) {
+                            try { req.destroy(); } catch {}
+                        }
+                    });
+                    sendJson(res, err?.status || 500, {
+                        ok: false,
+                        error: err?.message || 'Internal import-stream failed',
+                        code: err?.code || null
+                    });
+                } else {
+                    try { res.destroy(err); } catch {}
+                }
+            }
+            return;
+        }
+
+        req.resume();
+        sendJson(res, 404, { ok: false, status: 404, error: 'Unknown internal sync endpoint.' });
+        return;
+    }
+
     if (reqUrl.pathname === '/rpc' && req.method === 'POST') {
         const internalTokenVerified = Boolean(STUDIO_INTERNAL_TOKEN) && verifyInternalTokenHeader(req, STUDIO_INTERNAL_TOKEN);
         if (STUDIO_INTERNAL_TOKEN && !internalTokenVerified) {
@@ -27344,11 +28579,17 @@ export const __serverTestHooks = {
     INTERNAL_VAULT_RPC_METHODS,
     ephemeralVaultSessions,
     buildVaultEphemeralProfileLaunchConfig,
+    parseVaultProxyForNetd,
+    normalizeVaultProxyGeoHint,
+    resolveVaultEffectiveExitGeo,
+    startVaultSessionNetworkEngine,
+    recoverDeadVaultProfileLease,
     probeVaultProxy,
     rotateVaultProxy,
     handleVaultSessionRpc,
     stopAllEphemeralVaultSessions,
     setVaultProfileFactoryForTests,
+    setVaultNetworkEngineFactoryForTests,
     activeLocalProcesses,
     setAdminTelemetryForTests,
     handleRpc,

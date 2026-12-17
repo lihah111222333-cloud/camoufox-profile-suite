@@ -1,0 +1,11 @@
+[Unit]
+Description=Periodic Camoufox 16 MiB Streaming Sync Dictionary Re-Training
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

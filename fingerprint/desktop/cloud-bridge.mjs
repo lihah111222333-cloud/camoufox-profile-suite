@@ -866,6 +866,306 @@ export async function requestCloudGatewayBinary(
     });
 }
 
+/**
+ * Full-duplex streaming HTTP/HTTPS request to the Cloud Gateway with TLS SHA-256 certificate pinning:
+ * - Upload (`bodyStream`): streams chunks directly over HTTP chunked encoding with backpressure and
+ *   optional token-bucket bandwidth pacing (`maxBytesPerSec`) — zero whole-payload RAM buffering.
+ * - Download (`streamResponse = true`): when HTTP 200 returns a binary sync/dict stream, resolves
+ *   immediately with `{ status, headers, contentType, stream: res }` without `Buffer.concat`.
+ */
+export async function streamCloudGatewayRequest(
+    serverUrl,
+    {
+        path: reqPath = '/',
+        method = 'POST',
+        tlsFingerprintSha256 = '',
+        cookie = '',
+        body = null,
+        bodyStream = null,
+        contentType = 'application/x-camoufox-sync-stream',
+        accept = 'application/x-camoufox-sync-stream, application/x-camoufox-sync, application/json',
+        headers: extraHeaders = {},
+        duplex = null,
+        streamResponse = true,
+        timeoutMs = 300_000,
+        signal = null,
+        maxBytesPerSec = 0
+    } = {}
+) {
+    const parsed = new URL(serverUrl);
+    const isHttps = parsed.protocol === 'https:';
+    const mod = isHttps ? https : http;
+    const pinnedFp = normalizeFingerprint(tlsFingerprintSha256);
+
+    const normalizedPath = String(reqPath || '/').startsWith('/')
+        ? String(reqPath || '/')
+        : `/${String(reqPath || '')}`;
+
+    const headers = {
+        Accept: accept,
+        Host: parsed.host,
+        Origin: parsed.origin,
+        ...extraHeaders
+    };
+    if (cookie) {
+        headers.Cookie = String(cookie);
+    }
+
+    let payloadBuf = null;
+    if (bodyStream) {
+        if (!headers['Content-Type'] && !headers['content-type']) {
+            headers['Content-Type'] = contentType;
+        }
+        headers['Transfer-Encoding'] = 'chunked';
+    } else if (body !== null && body !== undefined) {
+        payloadBuf = Buffer.isBuffer(body)
+            ? body
+            : (body instanceof Uint8Array
+                ? Buffer.from(body.buffer, body.byteOffset, body.byteLength)
+                : Buffer.from(typeof body === 'string' ? body : JSON.stringify(body), 'utf8'));
+        if (!headers['Content-Type'] && !headers['content-type']) {
+            headers['Content-Type'] = contentType;
+        }
+        headers['Content-Length'] = String(payloadBuf.length);
+    }
+
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+            if (bodyStream && !bodyStream.destroyed) {
+                try { bodyStream.destroy(); } catch {}
+            }
+            const abortErr = Object.assign(new Error(String(signal.reason || '同步请求已取消')), {
+                name: 'AbortError',
+                code: 'ABORT_ERR'
+            });
+            reject(abortErr);
+            return;
+        }
+
+        const opts = {
+            protocol: parsed.protocol,
+            hostname: parsed.hostname,
+            port: parsed.port || (isHttps ? 443 : 80),
+            path: normalizedPath,
+            method: String(method || 'POST').toUpperCase(),
+            headers,
+            timeout: Number(timeoutMs) > 0 ? Number(timeoutMs) : 300_000
+        };
+        if (isHttps) {
+            opts.rejectUnauthorized = false;
+            opts.agent = createPinnedHttpsAgent(parsed.hostname, opts.port, pinnedFp, {
+                timeoutMs: opts.timeout
+            });
+        }
+
+        let settled = false;
+        let earlyRejected = false;
+        let onAbort = null;
+        let txWireBytes = payloadBuf ? payloadBuf.length : 0;
+
+        const cleanupSignal = () => {
+            if (signal && onAbort) {
+                try { signal.removeEventListener('abort', onAbort); } catch {}
+                onAbort = null;
+            }
+        };
+        const finishResolve = (val) => {
+            if (settled) return;
+            settled = true;
+            cleanupSignal();
+            resolve(val);
+        };
+        const finishReject = (err) => {
+            if (settled) return;
+            settled = true;
+            cleanupSignal();
+            if (bodyStream && !bodyStream.destroyed) {
+                try { bodyStream.destroy(err); } catch {}
+            }
+            reject(err);
+        };
+
+        const req = mod.request(opts, (res) => {
+            if (isHttps && pinnedFp) {
+                const pinErr = checkCloudPeerCertificate(res.socket?.getPeerCertificate?.(false), pinnedFp);
+                if (pinErr) {
+                    res.resume();
+                    req.destroy(pinErr);
+                    finishReject(pinErr);
+                    return;
+                }
+            }
+
+            const status = res.statusCode || 0;
+            const resContentType = String(res.headers['content-type'] || '').toLowerCase();
+            const isLiveStream = streamResponse
+                && status === 200
+                && (
+                    resContentType.includes('application/x-camoufox-sync-stream')
+                    || resContentType.includes('application/zstd')
+                    || resContentType.includes('application/octet-stream')
+                );
+
+            if (isLiveStream) {
+                if (signal && typeof signal.addEventListener === 'function') {
+                    const onResAbort = () => {
+                        try { res.destroy(new Error('同步下载流已取消')); } catch {}
+                    };
+                    signal.addEventListener('abort', onResAbort, { once: true });
+                    res.once('close', () => {
+                        try { signal.removeEventListener('abort', onResAbort); } catch {}
+                    });
+                }
+                finishResolve({
+                    status,
+                    headers: res.headers,
+                    contentType: resContentType,
+                    stream: res,
+                    rawBody: null,
+                    body: null,
+                    wireBytes: 0,
+                    txWireBytes,
+                    getTxWireBytes: () => txWireBytes,
+                    json: null,
+                    text: null
+                });
+                return;
+            }
+
+            // If server rejected early (401/403/409/428/503) while bodyStream is still uploading, stop bodyStream cleanly
+            if (status >= 400) {
+                earlyRejected = true;
+                if (bodyStream && !bodyStream.destroyed) {
+                    try { bodyStream.destroy(); } catch {}
+                }
+            }
+
+            const chunks = [];
+            res.on('data', (c) => chunks.push(c));
+            res.on('end', () => {
+                const rawBody = Buffer.concat(chunks);
+                let decoded;
+                try {
+                    decoded = decodeCloudResponseBody(rawBody, res.headers, duplex);
+                } catch (err) {
+                    finishReject(err);
+                    return;
+                }
+                const isLegacyBinaryFrame = resContentType.includes('application/x-camoufox-sync')
+                    && !resContentType.includes('application/x-camoufox-sync-stream');
+                let text = null;
+                let json = null;
+                if (!isLegacyBinaryFrame) {
+                    text = decoded.body.toString('utf8');
+                    try {
+                        json = text ? JSON.parse(text) : null;
+                    } catch {
+                        json = null;
+                    }
+                }
+                finishResolve({
+                    status,
+                    headers: res.headers,
+                    contentType: resContentType,
+                    encoding: decoded.encoding,
+                    stream: null,
+                    rawBody,
+                    body: decoded.body,
+                    wireBytes: rawBody.length,
+                    txWireBytes,
+                    getTxWireBytes: () => txWireBytes,
+                    json,
+                    text
+                });
+            });
+            res.on('error', finishReject);
+        });
+
+        req.on('timeout', () => {
+            req.destroy(new Error('云服务器流式同步超时（若尚未敲门，请先执行 30 秒敲门放行）'));
+        });
+        req.on('error', (err) => {
+            // If server sent an early HTTP error response and closed socket, let res handler resolve it
+            if (settled || earlyRejected) return;
+            finishReject(err);
+        });
+
+        if (signal && typeof signal.addEventListener === 'function') {
+            onAbort = () => {
+                const abortErr = Object.assign(new Error(String(signal.reason || '同步请求已取消')), {
+                    name: 'AbortError',
+                    code: 'ABORT_ERR'
+                });
+                try { req.destroy(abortErr); } catch {}
+                finishReject(abortErr);
+            };
+            signal.addEventListener('abort', onAbort, { once: true });
+        }
+
+        if (bodyStream) {
+            const resolveRateBps = () => {
+                const raw = typeof maxBytesPerSec === 'function' ? Number(maxBytesPerSec()) : Number(maxBytesPerSec);
+                return Number.isFinite(raw) && raw > 0 ? raw : 0;
+            };
+            const sliceBytes = 32 * 1024;
+            void (async () => {
+                let windowStartMs = Date.now();
+                let windowBytes = 0;
+                for await (const chunk of bodyStream) {
+                    if (settled || earlyRejected || signal?.aborted || req.destroyed) return;
+                    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+                    for (let offset = 0; offset < buf.length; offset += sliceBytes) {
+                        if (settled || earlyRejected || signal?.aborted || req.destroyed) return;
+                        const slice = buf.subarray(offset, Math.min(buf.length, offset + sliceBytes));
+                        txWireBytes += slice.length;
+                        const ok = req.write(slice);
+                        if (!ok && !settled && !req.destroyed) {
+                            await new Promise((r) => {
+                                const done = () => {
+                                    req.removeListener('drain', done);
+                                    req.removeListener('close', done);
+                                    req.removeListener('error', done);
+                                    r();
+                                };
+                                req.once('drain', done);
+                                req.once('close', done);
+                                req.once('error', done);
+                            });
+                        }
+                        const rateBps = resolveRateBps();
+                        if (rateBps > 0) {
+                            const now = Date.now();
+                            if (now - windowStartMs > 2000) {
+                                windowStartMs = now;
+                                windowBytes = 0;
+                            }
+                            windowBytes += slice.length;
+                            const expectedMs = (windowBytes * 1000) / rateBps;
+                            const waitMs = Math.min(500, Math.max(0, Math.round(expectedMs - (now - windowStartMs))));
+                            if (waitMs >= 10) {
+                                await new Promise((r) => setTimeout(r, waitMs));
+                            }
+                        }
+                    }
+                }
+                if (!settled && !earlyRejected && !signal?.aborted && !req.destroyed) {
+                    req.end();
+                }
+            })().catch((streamErr) => {
+                if (!settled && !earlyRejected) {
+                    try { req.destroy(streamErr); } catch {}
+                    finishReject(streamErr);
+                }
+            });
+        } else if (payloadBuf) {
+            req.write(payloadBuf);
+            req.end();
+        } else {
+            req.end();
+        }
+    });
+}
+
 export async function requestCloudGatewayJson(
     serverUrl,
     {

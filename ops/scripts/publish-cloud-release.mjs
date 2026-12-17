@@ -236,6 +236,14 @@ export function collectReleaseEntries(repoRoot = DEFAULT_REPO_ROOT) {
         }
     }
 
+    // 3.6 Server-side 16 MiB Zstd streaming sync dictionary trainer
+    const trainDictSrc = fs.existsSync(path.join(repoRoot, 'ops', 'scripts', 'train-sync-dict.mjs'))
+        ? 'ops/scripts/train-sync-dict.mjs'
+        : (fs.existsSync(path.join(repoRoot, 'scripts', 'train-sync-dict.mjs')) ? 'scripts/train-sync-dict.mjs' : '');
+    if (trainDictSrc) {
+        add(trainDictSrc, 'scripts/train-sync-dict.mjs');
+    }
+
     // 4. Root package.json and package-lock.json
     for (const rootFile of ['package.json', 'package-lock.json']) {
         const abs = path.join(repoRoot, rootFile);

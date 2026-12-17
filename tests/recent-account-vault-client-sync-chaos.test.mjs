@@ -230,6 +230,7 @@ test('Chaos 1.1: flat cloud release isolation — dynamic import & execution wit
         fs.copyFileSync(path.join(DESKTOP_DIR, fileName), path.join(flatCloudDesktop, fileName));
     }
     fs.copyFileSync(path.join(SHARED_DIR, 'zstd-duplex-dict.mjs'), path.join(flatCloudShared, 'zstd-duplex-dict.mjs'));
+    fs.copyFileSync(path.join(SHARED_DIR, 'zstd-stream-sync.mjs'), path.join(flatCloudShared, 'zstd-stream-sync.mjs'));
 
     assert.equal(fs.existsSync(path.resolve(flatCloudDesktop, '../../ops/cloud-server/account-vault-contract.mjs')), false);
 

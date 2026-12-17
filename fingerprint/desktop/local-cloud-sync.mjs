@@ -17,16 +17,28 @@ import {
     encodeSyncBinaryFrame
 } from '../shared/zstd-duplex-dict.mjs';
 import {
+    SYNC_LDM_WINDOW_LOG,
+    SYNC_STREAM_CONTENT_TYPE,
+    createSyncDictCatalog,
+    createSyncEnvelopeReadStream,
+    encodeSyncStreamHeader,
+    normalizeDictSha256,
+    readSyncStreamHeader
+} from '../shared/zstd-stream-sync.mjs';
+import {
     decodeKnockToken,
     normalizeCloudConfig,
     requestCloudGatewayBinary,
-    sendCloudKnockSequence
+    sendCloudKnockSequence,
+    streamCloudGatewayRequest
 } from './cloud-bridge.mjs';
 import {
     SYNC_EXCLUDED_PATTERNS,
     computeProfileDirContentDigestAsync,
     exportProfileSyncBundle,
-    importProfileSyncBundle
+    exportProfileSyncStream,
+    importProfileSyncBundle,
+    importProfileSyncStream
 } from './profile-sync.mjs';
 
 export { computeProfileDirContentDigestAsync };
@@ -271,9 +283,12 @@ export function createLocalCloudSyncManager({
     syncServerDictFromHeaders,
     pushClientTxDict,
     requestGatewayBinary = requestCloudGatewayBinary,
+    streamGatewayRequest = streamCloudGatewayRequest,
     sendKnockSequence = sendCloudKnockSequence,
     exportBundleFn = exportProfileSyncBundle,
+    exportStreamFn = exportProfileSyncStream,
     importBundleFn = importProfileSyncBundle,
+    importStreamFn = importProfileSyncStream,
     machineName = os.hostname(),
     sleep = defaultSleep,
     heartbeatIntervalMs = LEASE_HEARTBEAT_INTERVAL_MS,
@@ -287,6 +302,15 @@ export function createLocalCloudSyncManager({
     onEvent = null
 } = {}) {
     const persistFile = stateDir ? path.join(stateDir, 'local-cloud-sync-state.json') : null;
+    const syncDictCatalog = createSyncDictCatalog({
+        dir: stateDir ? path.join(stateDir, 'sync-dicts') : path.join(os.tmpdir(), 'camoufox-client-sync-dicts'),
+        maxPrevious: 2
+    });
+    const serverStreamCaps = new Map(); // origin -> { streamSupported: boolean, dictSha256: string|null, checkedAt: number }
+    const inFlightDictFetches = new Map(); // `${origin}:${sha256}` -> Promise<entry|null>
+    const usesCustomBinaryTransport = requestGatewayBinary !== requestCloudGatewayBinary && streamGatewayRequest === streamCloudGatewayRequest;
+    const usesCustomBundleCodecs = (exportBundleFn !== exportProfileSyncBundle && exportStreamFn === exportProfileSyncStream)
+        || (importBundleFn !== importProfileSyncBundle && importStreamFn === importProfileSyncStream);
 
     let persisted = {
         autoSyncOnClose: true,
@@ -520,6 +544,137 @@ export function createLocalCloudSyncManager({
         }
     }
 
+    async function streamWithReknock(cfg, opts) {
+        const invokeOnce = () => streamGatewayRequest(cfg.serverUrl, {
+            tlsFingerprintSha256: cfg.tlsFingerprintSha256,
+            ...opts
+        });
+        if (opts?.bodyStream) {
+            return await invokeOnce();
+        }
+        try {
+            return await invokeOnce();
+        } catch (err) {
+            if (isAbortError(err)) throw err;
+            if (isTransientNetworkError(err) && await maybeAutoReknock(cfg)) {
+                return await invokeOnce();
+            }
+            throw err;
+        }
+    }
+
+    function noteServerStreamHeaders(serverUrl, cookie, headers = {}) {
+        const origin = normalizeServerOrigin(serverUrl);
+        if (!origin || !headers || typeof headers !== 'object') return;
+        const streamSup = String(headers['x-sync-stream-supported'] || '').trim() === '1';
+        const rawSha = headers['x-sync-dict-sha256'];
+        const advSha = normalizeDictSha256(Array.isArray(rawSha) ? rawSha[0] : rawSha);
+        if (streamSup || advSha) {
+            const prev = serverStreamCaps.get(origin);
+            serverStreamCaps.set(origin, {
+                streamSupported: true,
+                dictSha256: advSha || prev?.dictSha256 || null,
+                checkedAt: Date.now()
+            });
+            if (advSha && cookie && !syncDictCatalog.getDict(advSha)) {
+                void fetchServerSyncDict({ ...resolveCfg(), serverUrl }, cookie, advSha).catch(() => {});
+            }
+        }
+    }
+
+    async function fetchServerSyncDict(cfg, cookie, targetSha256) {
+        const cleanSha = normalizeDictSha256(targetSha256);
+        const origin = normalizeServerOrigin(cfg?.serverUrl);
+        if (!cleanSha || !origin || !cookie) return null;
+        const cached = syncDictCatalog.getDict(cleanSha);
+        if (cached) return cached;
+
+        const lockKey = `${origin}:${cleanSha}`;
+        if (inFlightDictFetches.has(lockKey)) {
+            return await inFlightDictFetches.get(lockKey);
+        }
+        const task = (async () => {
+            try {
+                const res = await streamWithReknock(cfg, {
+                    path: `/api/sync/dict/objects/${cleanSha}`,
+                    method: 'GET',
+                    cookie,
+                    accept: 'application/zstd, application/octet-stream',
+                    streamResponse: true,
+                    timeoutMs: 120_000
+                });
+                if (res.status !== 200 || !res.stream) return null;
+                return await syncDictCatalog.storeClientFetchedDictStream(cleanSha, res.stream);
+            } catch {
+                return null;
+            } finally {
+                inFlightDictFetches.delete(lockKey);
+            }
+        })();
+        inFlightDictFetches.set(lockKey, task);
+        return await task;
+    }
+
+    async function resolveServerStreamCapabilities(cfg, cookie, { forceManifest = false, signal = null } = {}) {
+        if (usesCustomBinaryTransport || usesCustomBundleCodecs) {
+            return { streamSupported: false, dictEntry: null };
+        }
+        const origin = normalizeServerOrigin(cfg?.serverUrl);
+        if (!origin || !cookie) {
+            return { streamSupported: false, dictEntry: null };
+        }
+        const now = Date.now();
+        const cachedCap = serverStreamCaps.get(origin);
+        if (!forceManifest && cachedCap && (now - cachedCap.checkedAt) < 60_000) {
+            if (!cachedCap.streamSupported) {
+                return { streamSupported: false, dictEntry: null };
+            }
+            const dictEntry = cachedCap.dictSha256
+                ? (syncDictCatalog.getDict(cachedCap.dictSha256) || await fetchServerSyncDict(cfg, cookie, cachedCap.dictSha256))
+                : null;
+            return { streamSupported: true, dictEntry };
+        }
+
+        try {
+            const manRes = await requestWithReknock(cfg, {
+                path: '/api/sync/dict/manifest',
+                method: 'GET',
+                cookie,
+                accept: 'application/json',
+                signal,
+                timeoutMs: 15_000
+            });
+            if (manRes.status === 200 && manRes.json?.ok) {
+                const curSha = normalizeDictSha256(manRes.json?.current?.sha256);
+                serverStreamCaps.set(origin, {
+                    streamSupported: true,
+                    dictSha256: curSha || null,
+                    checkedAt: Date.now()
+                });
+                const dictEntry = curSha
+                    ? (syncDictCatalog.getDict(curSha) || await fetchServerSyncDict(cfg, cookie, curSha))
+                    : null;
+                return { streamSupported: true, dictEntry };
+            }
+            if (manRes.status === 404) {
+                serverStreamCaps.set(origin, {
+                    streamSupported: false,
+                    dictSha256: null,
+                    checkedAt: Date.now()
+                });
+                return { streamSupported: false, dictEntry: null };
+            }
+        } catch (err) {
+            if (isAbortError(err)) throw err;
+            // If we previously confirmed stream support on this origin, keep it; otherwise probe failed
+            if (cachedCap?.streamSupported) {
+                const dictEntry = cachedCap.dictSha256 ? syncDictCatalog.getDict(cachedCap.dictSha256) : null;
+                return { streamSupported: true, dictEntry };
+            }
+        }
+        return { streamSupported: Boolean(cachedCap?.streamSupported), dictEntry: null };
+    }
+
     async function requestWithReknock(cfg, opts) {
         try {
             return await requestGatewayBinary(cfg.serverUrl, {
@@ -616,6 +771,7 @@ export function createLocalCloudSyncManager({
                 accept: 'application/json',
                 timeoutMs: Math.max(500, Number(loadProbeTimeoutMs) || DEFAULT_LOAD_PROBE_TIMEOUT_MS)
             });
+            noteServerStreamHeaders(cfg.serverUrl, cookie, res.headers);
             const rttMs = Date.now() - startedAt;
             if (res.status === 200 && res.json?.ok) {
                 const srvLevel = String(res.json.level || 'idle');
@@ -847,27 +1003,53 @@ export function createLocalCloudSyncManager({
             const syncDuplex = typeof getSyncDuplex === 'function' ? getSyncDuplex() : null;
 
             try {
-                const pullRes = await requestWithReknock(cfg, {
-                    path: '/api/sync/pull-profile',
-                    method: 'POST',
-                    cookie,
-                    contentType: 'application/json; charset=utf-8',
-                    accept: `${SYNC_FRAME_CONTENT_TYPE}, application/json`,
-                    headers: { 'Accept-Encoding': 'zstd, gzip' },
-                    body: Buffer.from(JSON.stringify({
-                        profileId: id,
-                        metadataOnly: reuseLocalPending ? true : undefined,
-                        leaseToken: reuseLocalPending && pending?.leaseToken ? pending.leaseToken : undefined,
-                        clientContentDigest: (!reuseLocalPending && verifiedLocalDigest) ? verifiedLocalDigest : undefined,
-                        clientArchiveSha256: (!reuseLocalPending && clientArchiveSha256) ? clientArchiveSha256 : undefined,
-                        machineName,
-                        acquireLease: acquireLease !== false,
-                        forceStopCloud: Boolean(forceStopCloud),
-                        forceTakeover: Boolean(forceTakeover)
-                    }), 'utf8'),
-                    duplex: syncDuplex,
-                    timeoutMs: 180_000
-                });
+                const pullReqPayload = Buffer.from(JSON.stringify({
+                    profileId: id,
+                    metadataOnly: reuseLocalPending ? true : undefined,
+                    leaseToken: reuseLocalPending && pending?.leaseToken ? pending.leaseToken : undefined,
+                    clientContentDigest: (!reuseLocalPending && verifiedLocalDigest) ? verifiedLocalDigest : undefined,
+                    clientArchiveSha256: (!reuseLocalPending && clientArchiveSha256) ? clientArchiveSha256 : undefined,
+                    machineName,
+                    acquireLease: acquireLease !== false,
+                    forceStopCloud: Boolean(forceStopCloud),
+                    forceTakeover: Boolean(forceTakeover)
+                }), 'utf8');
+
+                let activeDict = null;
+                if (!usesCustomBinaryTransport && !usesCustomBundleCodecs && !reuseLocalPending) {
+                    const cap = await resolveServerStreamCapabilities(cfg, cookie).catch(() => ({ streamSupported: false, dictEntry: null }));
+                    activeDict = cap.dictEntry || null;
+                }
+
+                const pullRes = (usesCustomBinaryTransport || usesCustomBundleCodecs)
+                    ? await requestWithReknock(cfg, {
+                        path: '/api/sync/pull-profile',
+                        method: 'POST',
+                        cookie,
+                        contentType: 'application/json; charset=utf-8',
+                        accept: `${SYNC_FRAME_CONTENT_TYPE}, application/json`,
+                        headers: { 'Accept-Encoding': 'zstd, gzip' },
+                        body: pullReqPayload,
+                        duplex: syncDuplex,
+                        timeoutMs: 180_000
+                    })
+                    : await streamWithReknock(cfg, {
+                        path: '/api/sync/pull-profile',
+                        method: 'POST',
+                        cookie,
+                        contentType: 'application/json; charset=utf-8',
+                        accept: `${SYNC_STREAM_CONTENT_TYPE}, ${SYNC_FRAME_CONTENT_TYPE}, application/json`,
+                        headers: {
+                            'Accept-Encoding': 'zstd, gzip',
+                            ...(activeDict ? { 'X-Sync-Accept-Dict-Sha256': activeDict.sha256 } : {})
+                        },
+                        body: pullReqPayload,
+                        streamResponse: true,
+                        duplex: syncDuplex,
+                        timeoutMs: 300_000
+                    });
+
+                noteServerStreamHeaders(cfg.serverUrl, cookie, pullRes.headers);
 
                 if (pullRes.status === 401) {
                     if (typeof setSessionCookie === 'function') setSessionCookie(cfg.serverUrl, '');
@@ -879,11 +1061,45 @@ export function createLocalCloudSyncManager({
 
                 let bundle = null;
                 let archiveBuffer = null;
+                let compressedStream = null;
+                let streamDictEntry = null;
+                let isLiveSyncStream = false;
                 let leaseInfo = null;
                 let wireBytes = pullRes.wireBytes || 0;
                 let archiveUnchanged = false;
 
-                if (pullRes.status === 200 && pullRes.contentType.includes(SYNC_FRAME_CONTENT_TYPE)) {
+                if (pullRes.status === 200 && pullRes.stream && String(pullRes.contentType || '').includes(SYNC_STREAM_CONTENT_TYPE)) {
+                    isLiveSyncStream = true;
+                    let rxWire = 0;
+                    const parsedHdr = await readSyncStreamHeader(pullRes.stream, {
+                        onBytes: (n) => { rxWire += n; }
+                    });
+                    bundle = parsedHdr.meta?.bundle || null;
+                    leaseInfo = parsedHdr.meta?.lease || null;
+                    archiveUnchanged = Boolean(parsedHdr.meta?.archiveUnchanged || bundle?.archiveUnchanged || !parsedHdr.hasPayloadStream);
+                    compressedStream = (!archiveUnchanged && parsedHdr.hasPayloadStream) ? parsedHdr.payloadStream : null;
+                    if (archiveUnchanged && parsedHdr.payloadStream && !parsedHdr.payloadStream.destroyed) {
+                        try { parsedHdr.payloadStream.destroy(); } catch {}
+                    }
+                    if (compressedStream && parsedHdr.dictSha256) {
+                        streamDictEntry = syncDictCatalog.getDict(parsedHdr.dictSha256)
+                            || await fetchServerSyncDict(cfg, cookie, parsedHdr.dictSha256);
+                        if (!streamDictEntry) {
+                            try { compressedStream.destroy(); } catch {}
+                            throw Object.assign(
+                                new Error(`缺少服务端 16M 同步字典 (${parsedHdr.dictSha256.slice(0, 12)})`),
+                                { status: 428, code: 'dict_missing' }
+                            );
+                        }
+                    }
+                    // Track remaining compressed stream bytes as they pipe into importStreamFn
+                    if (compressedStream) {
+                        compressedStream.on('data', (chunk) => { rxWire += chunk.length; });
+                    }
+                    wireBytes = rxWire;
+                    // Attach getter so post-import wireBytes reflects total streamed bytes
+                    pullRes._getStreamWireBytes = () => rxWire;
+                } else if (pullRes.status === 200 && String(pullRes.contentType || '').includes(SYNC_FRAME_CONTENT_TYPE)) {
                     const decoded = decodeSyncBinaryFrame(pullRes.rawBody, { duplex: syncDuplex });
                     bundle = decoded.meta?.bundle || null;
                     leaseInfo = decoded.meta?.lease || null;
@@ -902,6 +1118,9 @@ export function createLocalCloudSyncManager({
                 }
 
                 if (!bundle || typeof bundle !== 'object') {
+                    if (compressedStream && !compressedStream.destroyed) {
+                        try { compressedStream.destroy(); } catch {}
+                    }
                     throw Object.assign(new Error('云端返回的环境同步包无效'), { status: 502, code: 'invalid_bundle' });
                 }
 
@@ -919,6 +1138,9 @@ export function createLocalCloudSyncManager({
                         || (serverContent && serverContent === pendingBase)
                         || (serverSha && serverSha === pendingBase);
                     if (!baseMatchesServer) {
+                        if (compressedStream && !compressedStream.destroyed) {
+                            try { compressedStream.destroy(); } catch {}
+                        }
                         if (leaseInfo?.leaseToken && leaseInfo.leaseToken !== pending?.leaseToken) {
                             await releaseCloudLease(id, { leaseToken: leaseInfo.leaseToken, serverUrl: cfg.serverUrl }).catch(() => {});
                         }
@@ -930,20 +1152,41 @@ export function createLocalCloudSyncManager({
                     // Preserve local browser-data untouched; only refresh authoritative cloud metadata (proxy/name/project)
                     archiveUnchanged = true;
                     archiveBuffer = null;
+                    if (compressedStream && !compressedStream.destroyed) {
+                        try { compressedStream.destroy(); } catch {}
+                    }
+                    compressedStream = null;
                     bundle = { ...bundle, archiveUnchanged: true, dataArchiveBase64: null };
                 }
 
                 const resolvedName = bundle.profile?.name || profileName || id;
-                const imported = await importBundleFn({
-                    state: loadStudioState(),
-                    saveState: (nextState) => saveStudioState(nextState, { immediate: true }),
-                    bundle,
-                    archiveBuffer,
-                    resolveProfileDir: (profile) => resolveProfileDir(profile, { forExport: false }),
-                    isProfileRunning,
-                    mode: 'upsert',
-                    targetProjectId: bundle.project?.id ?? bundle.profile?.project_id ?? null
-                });
+                const imported = isLiveSyncStream
+                    ? await importStreamFn({
+                        state: loadStudioState(),
+                        saveState: (nextState) => saveStudioState(nextState, { immediate: true }),
+                        bundle,
+                        compressedStream,
+                        dict: streamDictEntry?.dict || null,
+                        dictSha256: streamDictEntry?.sha256 || null,
+                        windowLogMax: SYNC_LDM_WINDOW_LOG,
+                        resolveProfileDir: (profile) => resolveProfileDir(profile, { forExport: false }),
+                        isProfileRunning,
+                        mode: 'upsert',
+                        targetProjectId: bundle.project?.id ?? bundle.profile?.project_id ?? null
+                    })
+                    : await importBundleFn({
+                        state: loadStudioState(),
+                        saveState: (nextState) => saveStudioState(nextState, { immediate: true }),
+                        bundle,
+                        archiveBuffer,
+                        resolveProfileDir: (profile) => resolveProfileDir(profile, { forExport: false }),
+                        isProfileRunning,
+                        mode: 'upsert',
+                        targetProjectId: bundle.project?.id ?? bundle.profile?.project_id ?? null
+                    });
+                if (typeof pullRes._getStreamWireBytes === 'function') {
+                    wireBytes = pullRes._getStreamWireBytes();
+                }
 
                 // Only recompute & overwrite cached sync digest when NOT reusing dirty local pending changes
                 let localDigestAfterPull = verifiedLocalDigest;
@@ -960,9 +1203,10 @@ export function createLocalCloudSyncManager({
                     }
                 }
                 const accountUser = normalizeAccountUser(leaseInfo?.username || resolveCurrentAccountUser());
-                if (!reuseLocalPending && (bundle.dataArchiveSha256 || localDigestAfterPull)) {
+                const effectivePulledSha = imported.archiveSha256 || bundle.dataArchiveSha256 || '';
+                if (!reuseLocalPending && (effectivePulledSha || localDigestAfterPull)) {
                     setCachedSyncState(cfg.serverUrl, id, {
-                        sha256: bundle.dataArchiveSha256 || '',
+                        sha256: effectivePulledSha,
                         localDigest: localDigestAfterPull,
                         profileName: resolvedName,
                         accountUser
@@ -1431,134 +1675,212 @@ export function createLocalCloudSyncManager({
                     };
                 }
 
-                const bundle = await exportBundleFn({
-                    state: currentState,
-                    profileId: id,
-                    resolveProfileDir: (profile) => resolveProfileDir(profile, { forExport: true }),
-                    isProfileRunning,
-                    archiveCodec: 'tar.zst',
-                    returnBinaryBuffer: true
-                });
-
-                const cachedSha = getCachedCloudSha256(targetServerUrl, id);
-                const currentSha = String(bundle?.dataArchiveSha256 || '').trim().toLowerCase();
-
-                if (!forcePush && cachedSha && currentSha && cachedSha === currentSha) {
-                    const releaseRes = await releaseCloudLease(id, { leaseToken, serverUrl: targetServerUrl });
-                    removeFromPendingQueue(id, targetServerUrl);
-                    markManualSyncable(id, false);
-                    const durationMs = Date.now() - startedAt;
-                    recordRecentSync({
-                        profileId: id,
-                        profileName: bundle.profile?.name || resolvedName,
-                        direction: 'push',
-                        status: 'unchanged',
-                        codec: 'unchanged',
-                        rawBytes: 0,
-                        compressedBytes: 0,
-                        wireBytes: 0,
-                        savedPct: 0,
-                        cacheHit: true,
-                        leaseReleased: Boolean(releaseRes.ok),
-                        durationMs,
-                        error: null
-                    });
-                    return {
-                        ok: true,
-                        profileId: id,
-                        profileName: bundle.profile?.name || resolvedName,
-                        unchanged: true,
-                        leaseReleased: Boolean(releaseRes.ok),
-                        codec: 'unchanged',
-                        rawBytes: 0,
-                        compressedBytes: 0,
-                        wireBytes: 0,
-                        savedPct: 0,
-                        durationMs
-                    };
-                }
-
-                const archiveBuffer = bundle.archiveBuffer || null;
-                const frameMeta = {
-                    bundle,
-                    mode: 'upsert',
-                    dataOnly: true,
-                    targetProjectId: bundle.project?.id ?? bundle.profile?.project_id ?? null,
-                    releaseLease: true,
-                    leaseToken: leaseToken || undefined,
-                    baseArchiveSha256: baseArchiveSha256 || undefined,
-                    forceOverwrite: Boolean(forceOverwrite)
-                };
-                // Never feed credential-bearing sync metadata into shared Zstd dictionary; use plain Zstd metadata + tar.zst archive!
-                const encoded = encodeSyncBinaryFrame({
-                    meta: frameMeta,
-                    archiveBuffer,
-                    duplex: null,
-                    allowDict: false,
-                    feedToTrainer: false
-                });
-                let usedWireBytes = encoded.wireBytes;
-
+                const effectiveTargetCfg = { ...cfg, serverUrl: targetServerUrl };
                 const syncPriorityHeader = priority === 'background' ? 'background' : 'user';
-                // Resolve dynamic upload rate limit from server watermark guidance (always leaving headroom on 12M links)
                 let effectiveUploadBps = Number(maxUploadBps) || Number(lastServerLoad?.recommendedUploadBps) || 0;
-                if (effectiveUploadBps <= 0 && encoded.frame.length > 64 * 1024) {
-                    const freshLoad = await probeServerSyncLoad({ ...cfg, serverUrl: targetServerUrl }, cookie);
+                if (effectiveUploadBps <= 0) {
+                    const freshLoad = await probeServerSyncLoad(effectiveTargetCfg, cookie);
                     effectiveUploadBps = Number(freshLoad?.recommendedUploadBps) || (960 * 1024);
                 }
                 const inFlightEntry = inFlightOps.get(id);
                 if (inFlightEntry) {
                     inFlightEntry.maxUploadBps = effectiveUploadBps;
                 }
-                let pushRes = await requestWithReknock({ ...cfg, serverUrl: targetServerUrl }, {
-                    path: '/api/sync/push-profile',
-                    method: 'POST',
-                    cookie,
-                    contentType: SYNC_FRAME_CONTENT_TYPE,
-                    accept: 'application/json',
-                    headers: {
-                        'Accept-Encoding': 'zstd, gzip',
-                        'X-Camoufox-Sync-Priority': syncPriorityHeader
-                    },
-                    body: encoded.frame,
-                    duplex: syncDuplex,
-                    signal: uploadCtrl.signal,
-                    maxBytesPerSec: effectiveUploadBps,
-                    timeoutMs: 180_000
+
+                const streamCap = await resolveServerStreamCapabilities(effectiveTargetCfg, cookie, {
+                    signal: uploadCtrl.signal
                 });
 
-                // Fallback to JSON if an older gateway rejects binary frame with 415
-                if (pushRes.status === 415) {
-                    const legacyBundle = {
-                        ...bundle,
-                        dataArchiveBase64: archiveBuffer ? archiveBuffer.toString('base64') : null
+                let bundle = null;
+                let currentSha = '';
+                let usedWireBytes = 0;
+                let pushRes = null;
+
+                if (streamCap.streamSupported) {
+                    const runStreamPushAttempt = async (dictEntry) => {
+                        const exported = await exportStreamFn({
+                            state: currentState,
+                            profileId: id,
+                            resolveProfileDir: (profile) => resolveProfileDir(profile, { forExport: true }),
+                            isProfileRunning,
+                            dict: dictEntry?.dict || null,
+                            dictSha256: dictEntry?.sha256 || null,
+                            windowLog: SYNC_LDM_WINDOW_LOG,
+                            ldm: true
+                        });
+                        const streamMeta = {
+                            bundle: exported.bundle,
+                            mode: 'upsert',
+                            dataOnly: true,
+                            targetProjectId: exported.bundle.project?.id ?? exported.bundle.profile?.project_id ?? null,
+                            releaseLease: true,
+                            leaseToken: leaseToken || undefined,
+                            baseArchiveSha256: baseArchiveSha256 || undefined,
+                            forceOverwrite: Boolean(forceOverwrite)
+                        };
+                        const { headerBuf } = encodeSyncStreamHeader({
+                            meta: streamMeta,
+                            hasPayloadStream: Boolean(exported.stream),
+                            dictSha256: exported.stream ? exported.dictSha256 : null,
+                            ldm: exported.ldm
+                        });
+                        const envelopeStream = createSyncEnvelopeReadStream({
+                            headerBuf,
+                            payloadStream: exported.stream
+                        });
+                        const res = await streamWithReknock(effectiveTargetCfg, {
+                            path: '/api/sync/push-profile',
+                            method: 'POST',
+                            cookie,
+                            contentType: SYNC_STREAM_CONTENT_TYPE,
+                            accept: 'application/json',
+                            headers: {
+                                'Accept-Encoding': 'zstd, gzip',
+                                'X-Camoufox-Sync-Priority': syncPriorityHeader
+                            },
+                            bodyStream: envelopeStream,
+                            duplex: syncDuplex,
+                            signal: uploadCtrl.signal,
+                            maxBytesPerSec: effectiveUploadBps,
+                            timeoutMs: 300_000
+                        });
+                        return { exported, res };
                     };
-                    const legacyBody = Buffer.from(JSON.stringify({
-                        bundle: legacyBundle,
+
+                    let { exported: streamExport, res } = await runStreamPushAttempt(streamCap.dictEntry);
+                    noteServerStreamHeaders(targetServerUrl, cookie, res.headers);
+
+                    if (res.status === 428) {
+                        const refreshed = await resolveServerStreamCapabilities(effectiveTargetCfg, cookie, {
+                            forceManifest: true,
+                            signal: uploadCtrl.signal
+                        });
+                        ({ exported: streamExport, res } = await runStreamPushAttempt(refreshed.dictEntry));
+                        noteServerStreamHeaders(targetServerUrl, cookie, res.headers);
+                    }
+
+                    bundle = streamExport.bundle;
+                    pushRes = res;
+                    usedWireBytes = Number(res.txWireBytes || res.getTxWireBytes?.() || 0);
+                }
+
+                // Legacy fallback path (only triggered when talking to an older pre-CFX2 gateway or legacy test mock)
+                if (!streamCap.streamSupported || pushRes?.status === 415) {
+                    bundle = await exportBundleFn({
+                        state: currentState,
+                        profileId: id,
+                        resolveProfileDir: (profile) => resolveProfileDir(profile, { forExport: true }),
+                        isProfileRunning,
+                        archiveCodec: 'tar.zst',
+                        returnBinaryBuffer: true
+                    });
+
+                    const cachedSha = getCachedCloudSha256(targetServerUrl, id);
+                    currentSha = String(bundle?.dataArchiveSha256 || '').trim().toLowerCase();
+
+                    if (!forcePush && cachedSha && currentSha && cachedSha === currentSha) {
+                        const releaseRes = await releaseCloudLease(id, { leaseToken, serverUrl: targetServerUrl });
+                        removeFromPendingQueue(id, targetServerUrl);
+                        markManualSyncable(id, false);
+                        const durationMs = Date.now() - startedAt;
+                        recordRecentSync({
+                            profileId: id,
+                            profileName: bundle.profile?.name || resolvedName,
+                            direction: 'push',
+                            status: 'unchanged',
+                            codec: 'unchanged',
+                            rawBytes: 0,
+                            compressedBytes: 0,
+                            wireBytes: 0,
+                            savedPct: 0,
+                            cacheHit: true,
+                            leaseReleased: Boolean(releaseRes.ok),
+                            durationMs,
+                            error: null
+                        });
+                        return {
+                            ok: true,
+                            profileId: id,
+                            profileName: bundle.profile?.name || resolvedName,
+                            unchanged: true,
+                            leaseReleased: Boolean(releaseRes.ok),
+                            codec: 'unchanged',
+                            rawBytes: 0,
+                            compressedBytes: 0,
+                            wireBytes: 0,
+                            savedPct: 0,
+                            durationMs
+                        };
+                    }
+
+                    const archiveBuffer = bundle.archiveBuffer || null;
+                    const frameMeta = {
+                        bundle,
                         mode: 'upsert',
                         dataOnly: true,
-                        targetProjectId: frameMeta.targetProjectId,
+                        targetProjectId: bundle.project?.id ?? bundle.profile?.project_id ?? null,
                         releaseLease: true,
                         leaseToken: leaseToken || undefined,
                         baseArchiveSha256: baseArchiveSha256 || undefined,
                         forceOverwrite: Boolean(forceOverwrite)
-                    }), 'utf8');
-                    usedWireBytes = legacyBody.length;
-                    pushRes = await requestWithReknock({ ...cfg, serverUrl: targetServerUrl }, {
+                    };
+                    const encoded = encodeSyncBinaryFrame({
+                        meta: frameMeta,
+                        archiveBuffer,
+                        duplex: null,
+                        allowDict: false,
+                        feedToTrainer: false
+                    });
+                    usedWireBytes = encoded.wireBytes;
+                    pushRes = await requestWithReknock(effectiveTargetCfg, {
                         path: '/api/sync/push-profile',
                         method: 'POST',
                         cookie,
-                        contentType: 'application/json; charset=utf-8',
+                        contentType: SYNC_FRAME_CONTENT_TYPE,
                         accept: 'application/json',
                         headers: {
+                            'Accept-Encoding': 'zstd, gzip',
                             'X-Camoufox-Sync-Priority': syncPriorityHeader
                         },
-                        body: legacyBody,
+                        body: encoded.frame,
                         duplex: syncDuplex,
                         signal: uploadCtrl.signal,
                         maxBytesPerSec: effectiveUploadBps,
                         timeoutMs: 180_000
                     });
+
+                    if (pushRes.status === 415) {
+                        const legacyBundle = {
+                            ...bundle,
+                            dataArchiveBase64: archiveBuffer ? archiveBuffer.toString('base64') : null
+                        };
+                        const legacyBody = Buffer.from(JSON.stringify({
+                            bundle: legacyBundle,
+                            mode: 'upsert',
+                            dataOnly: true,
+                            targetProjectId: frameMeta.targetProjectId,
+                            releaseLease: true,
+                            leaseToken: leaseToken || undefined,
+                            baseArchiveSha256: baseArchiveSha256 || undefined,
+                            forceOverwrite: Boolean(forceOverwrite)
+                        }), 'utf8');
+                        usedWireBytes = legacyBody.length;
+                        pushRes = await requestWithReknock(effectiveTargetCfg, {
+                            path: '/api/sync/push-profile',
+                            method: 'POST',
+                            cookie,
+                            contentType: 'application/json; charset=utf-8',
+                            accept: 'application/json',
+                            headers: {
+                                'X-Camoufox-Sync-Priority': syncPriorityHeader
+                            },
+                            body: legacyBody,
+                            duplex: syncDuplex,
+                            signal: uploadCtrl.signal,
+                            maxBytesPerSec: effectiveUploadBps,
+                            timeoutMs: 180_000
+                        });
+                    }
                 }
 
                 if (pushRes.json?.load && typeof pushRes.json.load === 'object') {
@@ -1621,9 +1943,10 @@ export function createLocalCloudSyncManager({
                     );
                 }
 
-                if (currentSha || currentLocalDigest) {
+                const resolvedArchiveSha = String(pushRes.json?.dataArchiveSha256 || currentSha || '').trim().toLowerCase();
+                if (resolvedArchiveSha || currentLocalDigest) {
                     setCachedSyncState(targetServerUrl, id, {
-                        sha256: currentSha,
+                        sha256: resolvedArchiveSha,
                         localDigest: currentLocalDigest,
                         profileName: bundle.profile?.name || resolvedName,
                         accountUser: targetUser
