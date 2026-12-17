@@ -18,7 +18,7 @@
   2. 统一通过 [ops/scripts/remote-ops.mjs](ops/scripts/remote-ops.mjs)（或根 `package.json` 已接管的 `npm run ...` 脚本）执行：每次自动通过 `rsync -az --delete`（复用 SSH ControlMaster）仅增量同步变更文件，按 `package-lock.json` SHA-256 按需增量安装依赖，在 `tp5` 执行并返回结果。
   3. **前端 UI 构建（`tsc --noEmit && vite build`）**也必须在 `tp5` 远端增量编译，完成后自动增量回传 `fingerprint/desktop/dist/` 到本机；严禁在本机 macOS 启动 Vite/tsc 全量编译。
   4. **唯一允许在本机 macOS 执行的构建**：
-     - `npm run desktop:build` / `npm run desktop:build:both` / `npm run desktop:build:client`（Tauri macOS 原生壳、`xfrpc-ios` macOS Mach-O 链接、Apple `codesign`、`hdiutil` 生成 `.dmg`）。
+     - `npm run desktop:build:tp5` / `npm run desktop:build`（Tauri macOS 原生壳、`xfrpc-ios` macOS Mach-O 链接、Apple `codesign`、`hdiutil` 生成 `.dmg`）。**安装包一律只打包融合版（`Camoufox Studio`，`--edition admin`，统一登录自动按角色分流管理端与普通用户端），不再打包独立 `Camoufox Cloud` 安装包。**
      - 上述命令已接入远端增量 UI 构建：先在 `tp5` 增量编译并回传 `fingerprint/desktop/dist/`，再以 `CAMOUFOX_SKIP_UI_BUILD=1` 仅在本机完成 macOS `.app` / `.dmg` 封装与签名。
   5. **禁止本机直跑测试与浏览器**：严禁在本机 macOS 直接执行 `node --test`、`npm --prefix desktop run build:local`、Camoufox 浏览器批量启动或压测（仅当 `tp5` 确证不可达且用户明确授权时，方可使用 `CAMOUFOX_FORCE_LOCAL=1` / `--local-ui` 应急兜底）。
 
@@ -36,7 +36,7 @@
 | 清理远端临时文件/日志 | `npm run remote:prune` | 清理远端 `tmp` 与旧 npm 日志，保留可复用缓存（`-- --all` 可清 `tsc/vite` 缓存） |
 | 远端执行任意命令 | `node ops/scripts/remote-ops.mjs exec -- <cmd...>` | 增量同步后在 `tp5` 隔离工作区执行任意构建/脚本/诊断命令 |
 | 远端构建并热发布云端网关 | `npm run remote:deploy:cloud -- --server https://156.240.236.16:8443 --insecure ...` | 在 `tp5` 增量编译 UI + 预检并通过 `publish-cloud-release.mjs` 安全发布到 `/opt/camoufox-cloud` |
-| 本机仅打苹果 DMG（双版本） | `npm run desktop:build:both` | 先远端增量编译 UI 并拉回 `dist/`，再仅本机打包并签名 macOS `.app` / `.dmg` |
+| 本机仅打苹果融合版 DMG | `npm run desktop:build:tp5` | 先远端增量编译 UI 并拉回 `dist/`，再仅本机打包并签名 `Camoufox Studio` 融合版 `.dmg` |
 | 同步热改到本机 Studio App | `node ops/scripts/sync-studio-app.mjs [--build-ui]` | 可选 `--build-ui` 先远端增量编 UI 再原子同步到本地 `.app` |
 
 ## 3. 1+3 仓内分仓、工作树回收与主仓版本治理

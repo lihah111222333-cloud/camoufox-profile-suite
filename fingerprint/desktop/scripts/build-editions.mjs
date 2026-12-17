@@ -74,7 +74,7 @@ function fetchKnockTokenFromPreset(preset) {
 
 function parseArgs(argv) {
     const opts = {
-        edition: 'both', // 'admin' | 'client' | 'both'
+        edition: 'admin', // unified dual-role Camoufox Studio (auto-routes Admin vs Sub-Account on login)
         target: (process.env.CAMOUFOX_CLOUD_TARGET || '').trim().toLowerCase(),
         knockToken: process.env.CAMOUFOX_CLOUD_KNOCK_TOKEN || '',
         serverUrl: process.env.CAMOUFOX_CLOUD_SERVER_URL || '',
@@ -89,7 +89,10 @@ function parseArgs(argv) {
     };
     for (let i = 0; i < argv.length; i++) {
         const a = argv[i];
-        if (a === '--edition' && argv[i + 1]) opts.edition = argv[++i];
+        if (a === '--edition' && argv[i + 1]) {
+            const rawEdition = argv[++i].trim().toLowerCase();
+            opts.edition = rawEdition === 'unified' ? 'admin' : rawEdition;
+        }
         else if ((a === '--target' || a === '--env') && argv[i + 1]) opts.target = argv[++i].trim().toLowerCase();
         else if (a === '--knock-token' && argv[i + 1]) opts.knockToken = argv[++i];
         else if (a === '--server-url' && argv[i + 1]) opts.serverUrl = argv[++i];
