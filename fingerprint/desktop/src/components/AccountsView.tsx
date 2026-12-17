@@ -26,11 +26,11 @@ type FilterKey =
   | "good_login"
   | "has_2fa"
   | "has_rt"
-  | "unused"
-  | "has_rt_unused"
   | "has_device"
   | "risk"
   | "tunnel_lost";
+
+type UsedFilter = "all" | "unused" | "used";
 
 function formatTime(iso: string | null): string {
   if (!iso) return "—";
@@ -146,6 +146,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
+  const [usedFilter, setUsedFilter] = useState<UsedFilter>("all");
   const [busyEmails, setBusyEmails] = useState<Set<string>>(new Set());
   const [selectedEmails, setSelectedEmails] = useState<Set<string>>(new Set());
   const [exportingEmails, setExportingEmails] = useState<Set<string>>(new Set());
@@ -295,9 +296,9 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         return false;
       }
       if (filter === "has_2fa" && !item.has2fa) return false;
-      if (filter === "has_rt" && !item.hasRt) return false;
-      if (filter === "unused" && item.used) return false;
-      if (filter === "has_rt_unused" && (!item.hasRt || item.used)) return false;
+      if (filter === "has_rt" && !(item.hasRt && item.eligibility === "ready" && !item.validationRequired)) return false;
+      if (usedFilter === "unused" && item.used) return false;
+      if (usedFilter === "used" && !item.used) return false;
       if (filter === "has_device" && !item.device.primaryNativeProfileId) return false;
       if (filter === "risk" && !item.risk && !item.inCooldown) return false;
       if (filter === "tunnel_lost" && !item.exit.tunnelLost) return false;
@@ -314,7 +315,12 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
         String(item.stage || "").toLowerCase().includes(q)
       );
     });
-  }, [data, query, filter]);
+  }, [data, query, filter, usedFilter]);
+
+  const validRtCount = useMemo(
+    () => (data?.items ?? []).filter((item) => item.hasRt && item.eligibility === "ready" && !item.validationRequired).length,
+    [data],
+  );
 
   const selectedItems = useMemo(
     () => filteredItems.filter((item) => selectedEmails.has(item.email)),
@@ -330,7 +336,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
   // 搜索/筛选变化时清空跨筛选选择，避免不可见账号被一起导出。
   useEffect(() => {
     setSelectedEmails(new Set());
-  }, [query, filter]);
+  }, [query, filter, usedFilter]);
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -1518,7 +1524,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
             { label: "账号总数", value: summary.total, tone: "var(--text)" },
             { label: "有密码", value: summary.withPassword, tone: "var(--text)" },
             { label: "有 2FA", value: summary.with2fa, tone: "var(--ok)" },
-            { label: "有 RT", value: summary.withRt, tone: "var(--ok)" },
+            { label: "有效 RT", value: validRtCount, tone: "var(--ok)" },
             { label: "已关联设备", value: summary.withDevice, tone: "var(--text)" },
             { label: "活跃租约", value: summary.activeLeases, tone: summary.activeLeases > 0 ? "var(--ok)" : "var(--text-dim)" },
             { label: "风控/冷却", value: summary.withRisk, tone: summary.withRisk > 0 ? "var(--warn)" : "var(--text-dim)" },
@@ -1558,9 +1564,7 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
               ["running", `运行中 (${summary?.activeLeases ?? 0})`],
               ["good_login", "有登录态"],
               ["has_2fa", `有 2FA (${summary?.with2fa ?? 0})`],
-              ["has_rt", `有 RT (${summary?.withRt ?? 0})`],
-              ["unused", `未使用 (${(data?.items ?? []).filter((item) => !item.used).length})`],
-              ["has_rt_unused", `有 RT 且未使用 (${(data?.items ?? []).filter((item) => item.hasRt && !item.used).length})`],
+              ["has_rt", `有验证 RT (${validRtCount})`],
               ["has_device", `有设备 (${summary?.withDevice ?? 0})`],
               ["risk", `风控/冷却 (${summary?.withRisk ?? 0})`],
               ["tunnel_lost", `失联隧道 (${summary?.tunnelLost ?? 0})`],
@@ -1579,6 +1583,30 @@ export function AccountsView({ isZh = true }: { isZh?: boolean }) {
           <span style={{ marginLeft: "auto", fontSize: 12, color: "var(--text-faint)" }}>
             当前显示 {filteredItems.length} / {data.items.length}
           </span>
+        </div>
+      )}
+
+      {/* Independent used-state filter: combines with the pills above */}
+      {data?.configured && (
+        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+          <span style={{ fontSize: 12, color: "var(--text-faint)" }}>是否使用</span>
+          {(
+            [
+              ["all", "全部", data.items.length],
+              ["unused", "未使用", data.items.filter((item) => !item.used).length],
+              ["used", "已使用", data.items.filter((item) => item.used).length],
+            ] as const
+          ).map(([key, label, count]) => (
+            <button
+              key={key}
+              type="button"
+              className={usedFilter === key ? "primary" : "ghost"}
+              style={{ padding: "4px 10px", fontSize: 12 }}
+              onClick={() => setUsedFilter(key)}
+            >
+              {label} ({count})
+            </button>
+          ))}
         </div>
       )}
 

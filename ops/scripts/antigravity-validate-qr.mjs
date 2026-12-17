@@ -42,6 +42,7 @@ const { pushOrEnqueueIngest } = await import(ROOT + '/farm/core/vault-outbox.mjs
 const { createAndStartProfile } = await import(ROOT + '/fingerprint/src/camoufox/profile.js');
 
 const PHONE_USAGE_FILE = resolveFarmStateFile('phone-usage.jsonl');
+const VERIFICATION_EVENTS_FILE = resolveFarmStateFile('verification-events.jsonl');
 const TOKEN_FILE = resolveFarmStateFile('antigravity-tokens.jsonl');
 const ACCT_PROFILE_ID = AP.profileIdForAccount(EMAIL);
 
@@ -120,7 +121,7 @@ try {
             const exitSn = vaultExitSn || tok.exit || '';
             let tunnels = [];
             for (let i = 0; i < 6 && !tunnels.length; i += 1) {
-                tunnels = (await jsonFetch(EDGE + '/api/v1/frontend/tunnels?limit=400'))?.items || [];
+                tunnels = (await jsonFetch(EDGE + '/api/v1/frontend/tunnels?limit=1000'))?.items || [];
                 if (!tunnels.length) await sleep(3000);
             }
             let t = tunnels.find((x) => x.sn === exitSn);
@@ -130,7 +131,7 @@ try {
             }
             if (!t || !t.scanner_entry) { console.error('账号出口不可用: ' + (exitSn || '(空)')); process.exitCode = 3; return; }
             const proxy = t.scanner_entry.replace('socks5h://', 'socks5://');
-            const exitIp = (await curl(['-s', '--max-time', '10', '-x', proxy, 'https://api.ipify.org'])).trim();
+            const exitIp = (await curl(['-s', '--max-time', '10', '-x', t.scanner_entry, 'https://api.ipify.org'])).trim();
 
             const profilesDir = ctx?.profileDir ? path.dirname(ctx.profileDir) : resolveAccountProfilesDir();
             const vaultPrimaryDev = String(ctx?.account?.primary_device_id || ctx?.account?.primaryDeviceId || ctx?.account?.device?.primaryNativeProfileId || '').trim();
@@ -171,12 +172,14 @@ try {
             let local = null;
             try { local = await AO.startLocalProxy(t.scanner_entry, { log }); } catch { /* use direct */ }
             const apiProxy = local ? local.url : '';
+            const browserProxy = proxy;
             let session = null;
             let pa = null;
             let nativeId = targetNativeId || ACCT_PROFILE_ID;
             let sendLock = null;
             try {
-                if (!tok.access_token && tok.refresh_token) {
+                const nowSec = Math.floor(Date.now() / 1000);
+                if (tok.refresh_token && (!tok.access_token || (Number(tok.expires_at || 0) > 0 && Number(tok.expires_at) <= nowSec + 60))) {
                     const refreshed = await AO.refreshAccessToken({ refreshToken: tok.refresh_token, proxy: apiProxy });
                     tok = {
                         ...tok,
@@ -228,7 +231,7 @@ try {
 
                 const r = await AP.openAccountBrowser({
                     email: EMAIL,
-                    proxy,
+                    proxy: browserProxy,
                     options: P_A,
                     log,
                     nativeProfileId: targetNativeId,
@@ -252,17 +255,23 @@ try {
                 }
                 if (!/uplevelingstep|challenge\/iap|devicephoneverification/i.test(info.path)) throw new Error('不是预期的验证选择页: ' + info.path);
                 const scan = pa.getByText('Scan QR code', { exact: false }).first();
-                if (!(await scan.count().catch(() => 0))) throw new Error('找不到 Scan QR code');
-                await scan.click().catch(() => {});
-                log('已点 Scan QR code');
-                await pa.waitForTimeout(7000);
+                const atQr = /challenge\/iap\/qrcode/i.test(info.path);
+                if (await scan.count().catch(() => 0)) {
+                    await scan.click().catch(() => {});
+                    log('已点 Scan QR code');
+                    await pa.waitForTimeout(7000);
+                } else if (atQr) {
+                    log('已在二维码页，直接提取二维码');
+                } else {
+                    throw new Error('找不到 Scan QR code');
+                }
                 const qrUrl = await QR.waitForQr(pa, { log });
                 if (!qrUrl) throw new Error('没有解出验证二维码');
                 log('二维码已解出，准备用浏览器 B 打开');
                 let B = null;
                 let target = null;
                 for (let attempt = 1; attempt <= 2 && !target; attempt += 1) {
-                    B = await createAndStartProfile('agvcB' + Date.now() + '-' + process.pid + '-' + attempt, proxy, { ...P_B, headless: true });
+                    B = await createAndStartProfile('agvcB' + Date.now() + '-' + process.pid + '-' + attempt, browserProxy, { ...P_B, headless: true });
                     try {
                         const pb = await B.getPage();
                         target = await D.captureSmsTarget(pb, qrUrl, { log: (m) => log('[B] ' + m) });
@@ -298,10 +307,37 @@ try {
                     localUsage.set(key, (localUsage.get(key) || 0) + 1);
                     if (/smc_unreachable|not_transmitted|device_no_sim/i.test(String(x.result_message || ''))) badDevs.add(key);
                 }
+                // 7 天内每台设备的成功验证次数（page_advanced 事件）。
+                // 包含注册 crossflow、Gmail upleveling 和 Antigravity 验证；同一设备最多 2 次。
+                const successUsage = new Map();
+                const bumpSuccess = (key) => {
+                    const k = String(key || '').trim();
+                    if (k) successUsage.set(k, (successUsage.get(k) || 0) + 1);
+                };
+                const cutoff7d = Date.now() - 7 * 24 * 3600 * 1000;
                 try {
                     for (const line of fs.readFileSync(PHONE_USAGE_FILE, 'utf8').split('\n')) {
                         if (!line.trim()) continue;
-                        try { const j = JSON.parse(line); if (j.kind === 'send' && j.device) localUsage.set(String(j.device), (localUsage.get(String(j.device)) || 0) + 1); } catch {}
+                        try {
+                            const j = JSON.parse(line);
+                            if (j.kind === 'send' && j.device) localUsage.set(String(j.device), (localUsage.get(String(j.device)) || 0) + 1);
+                            if (j.kind === 'send' && (j.result === 'page-advanced' || j.result === 'page_advanced')) {
+                                const ts = Date.parse(j.ts || j.occurred_at || j.occurredAt || '');
+                                if (!Number.isFinite(ts) || ts >= cutoff7d) { bumpSuccess(j.device_id); bumpSuccess(j.device); }
+                            }
+                        } catch {}
+                    }
+                } catch {}
+                try {
+                    for (const line of fs.readFileSync(VERIFICATION_EVENTS_FILE, 'utf8').split('\n')) {
+                        if (!line.trim()) continue;
+                        try {
+                            const j = JSON.parse(line);
+                            if (j.kind !== 'event' || j.event_type !== 'page_advanced') continue;
+                            const ts = Date.parse(j.occurred_at || j.ts || '');
+                            if (Number.isFinite(ts) && ts < cutoff7d) continue;
+                            for (const id of new Set([j.device_id, j.sender_device_id].filter(Boolean))) bumpSuccess(id);
+                        } catch {}
                     }
                 } catch {}
                 let devs = [];
@@ -323,6 +359,8 @@ try {
                     if (!String(x.sim_phone_number || '').trim()) return false;
                     if (country && String(x.country_code || '').toUpperCase() !== country) return false;
                     if (badDevs.has(k)) return false;
+                    const successCount = (successUsage.get(String(x.device_id || '')) || 0) || (successUsage.get(k) || 0);
+                    if (successCount >= 2) return false;
                     const s = serverUsage.get(k);
                     if (s && Number(s.quota || 0) > 0) return false;
                     const localCnt = localUsage.get(k) || 0;

@@ -99,3 +99,20 @@
 
 - 号码只要求过去 48 小时内有真实来件（`RECEIVE_FRESH_H`，默认 48）。
 - 不把「30 天内收过 Google 验证码」作为排除条件；Google 验证码历史只记录，不用于淘汰号码。
+
+## 12. 跨仓库职责（2026-12-17 用户要求，勿混淆）
+
+- 网络引擎和隧道插件在 `../xfrpc-mobile/`：手机反向隧道的 `fwd_local`、nat1 的 `netd-relay`、`phone-edge` 底层的 `tls/knock/router/fwd_local` 都来自这里。
+- 管理面网关和 phone-edge deb 在 `../netd-edge/`：`phone-edge` 是 systemd 服务包，不是 CLI；TP5 的 phone-edge 是管理 API 网关，不是手机隧道中继。
+- YouTube IOSGuard / App Attest / Sekiro RPC 在 `../yt-iosguard-rpc/`；不做网络隧道，也不是 phone-edge 的来源。
+- 业务后端、设备控制和隧道租约在 `../phone-stack/`：`phone-api`、`server1/server2`、`admin-web`、设备侧 [locd_v55.m](../phone-stack/services/server1/web-ui/sms_module/locd_v55.m)。
+- 节点职责：`TP4` 只做 `xfrpc-mobile` 的重型 C 构建/回归测试；`TP5` 跑 `phone-edge` 客户端；`central2` 跑生产 `phone-api` 和 `netd-edge` 服务端；TP4 不参与生产链路。
+- `xfrpc-mobile` 的 knock in-band renewal 修复单独维护在 `fix/knock-inband-renewal` 分支；与 `origin/main` 无共同祖先，禁止强推 `origin/main`。central2 `netd-edge` 已部署该修复，备份 `/opt/netd-edge/backup-knockfix-20261217-040020`。
+- `camoufox-profile-suite` 本仓库日常直接在 `main` 分支维护并跟踪 `origin/main`，不另建长期分支。
+
+链路速记：
+
+```text
+手机反向隧道：locd_v55.m（静态编入 xfrpc-mobile fwd_local）→ nat1:11446 netd-relay → 扫描器 11001
+账号/管理接口：batch_sms → 127.0.0.1:18083 phone-edge（netd-edge deb）→ admin.g484...:8443 netd-edge → nginx → phone-api（phone-stack）
+```

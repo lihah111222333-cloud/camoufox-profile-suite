@@ -23,8 +23,11 @@ const LOST_FILE = ROOT + '/farm/state/tunnel-lost.json';
 const EMAIL = process.env.V_EMAIL || '';
 const APPLY = process.argv.includes('--apply');
 const FORCE = process.argv.includes('--force');
+const ALLOW_COUNTRY = process.env.REBIND_ALLOW_COUNTRY === '1';
 const curl = (a) => new Promise((res) => { const p = spawn('curl', a); let s = ''; p.stdout.on('data', (d) => { s += d; }); p.on('exit', () => res(s)); p.on('error', () => res('')); });
 const AP = await import(ROOT + '/farm/core/account-profile.mjs');
+const { isVaultServerMode } = await import(ROOT + '/farm/core/vault-session.mjs');
+const { pushOrEnqueueIngest } = await import(ROOT + '/farm/core/vault-outbox.mjs');
 if (!EMAIL) { log('用法: V_EMAIL=xxx node ops/scripts/rebind-exit.mjs [--apply] [--force]'); process.exit(2); }
 
 const rows = [];
@@ -35,12 +38,19 @@ for (const line of fs.readFileSync(LEDGER, 'utf8').split('\n')) {
 const acct = Object.assign({}, ...rows);
 if (!acct.exit || !acct.exitIp) { log('账本里没有这个号的建号隧道 / 建号 IP'); process.exit(2); }
 const want = { org: String(acct.exitOrg || ''), city: String(acct.exitCity || ''), country: String(acct.exitCountry || '') };
-if (!want.org) Object.assign(want, await AP.exitMeta(acct.exitIp));
+if (!want.org || !want.city || !want.country) {
+  const meta = await AP.exitMeta(acct.exitIp);
+  if (meta) {
+    if (!want.org) want.org = meta.org || '';
+    if (!want.city) want.city = meta.city || '';
+    if (!want.country) want.country = meta.country || '';
+  }
+}
 log('账号 ' + EMAIL + ' | 建号隧道 ' + acct.exit + ' / ' + acct.exitIp + ' | ' + (want.org || '?') + ' / ' + (want.city || '?'));
 
 let items = [];
 for (let i = 0; i < 8 && !items.length; i += 1) {
-  try { items = JSON.parse(await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=400'])).items || []; } catch { /* retry */ }
+  try { items = JSON.parse(await curl(['-s', '--max-time', '25', EDGE + '/api/v1/frontend/tunnels?limit=1000'])).items || []; } catch { /* retry */ }
   if (!items.length) await sleep(8000);
 }
 if (!items.length) { log('隧道列表取不到'); process.exit(1); }
@@ -86,15 +96,19 @@ for (const t of cands.slice(0, 40)) {
   const meta = await AP.exitMeta(a);
   if (!meta) continue;
   const sameCity = String(meta.city).toLowerCase() === want.city.toLowerCase() && String(meta.country).toLowerCase() === want.country.toLowerCase();
+  const sameCountry = String(meta.country).toLowerCase() === want.country.toLowerCase();
   const sameOrg = sameCity && String(meta.org).toLowerCase() === want.org.toLowerCase();
-  log('  ' + (sameCity ? ('候选' + (sameOrg ? '(同运营商)' : '(同城不同运营商)')) : '不符') + ' ' + t.sn + ' → ' + a + ' | ' + meta.org + ' / ' + meta.city);
-  if (sameCity) { ok.push({ sn: t.sn, ip: a, ...meta, sameOrg }); if (ok.length >= 6) break; }
+  const tag = sameCity ? ('候选' + (sameOrg ? '(同运营商)' : '(同城不同运营商)')) : (ALLOW_COUNTRY && sameCountry ? '候选(同国家不同城市)' : '不符');
+  log('  ' + tag + ' ' + t.sn + ' → ' + a + ' | ' + meta.org + ' / ' + meta.city);
+  if (sameCity || (ALLOW_COUNTRY && sameCountry)) { ok.push({ sn: t.sn, ip: a, ...meta, sameOrg, sameCity }); if (ok.length >= 6) break; }
 }
-if (!ok.length) { log('没有找到同城市可用出口，不换'); process.exit(4); }
-ok.sort((a, b) => Number(Boolean(b.sameOrg)) - Number(Boolean(a.sameOrg)));
+if (!ok.length) { log('没有找到可用出口，不换'); process.exit(4); }
+ok.sort((a, b) => Number(Boolean(b.sameCity)) - Number(Boolean(a.sameCity)) || Number(Boolean(b.sameOrg)) - Number(Boolean(a.sameOrg)));
 if (!APPLY) { log('以上为候选（未改账本）。确认换就加 --apply，会取第一条（同运营商优先）'); process.exit(0); }
 const pick = ok[0];
-fs.appendFileSync(LEDGER, JSON.stringify({ ts: new Date().toISOString(), email: EMAIL, event: 'exit-rebind', exit: pick.sn, exitIp: pick.ip, exitOrg: pick.org, exitCity: pick.city, exitRegion: pick.region, exitCountry: pick.country, prevExit: acct.exit, prevIp: acct.exitIp, prevOrg: want.org, prevCity: want.city, note: '原隧道失联' + (lostH !== null ? ' ' + lostH.toFixed(1) + ' 小时' : '') + '，人工决定换同城市出口（同运营商优先）' }) + '\n', { mode: 0o600 });
+const nowIso = new Date().toISOString();
+const rebindNote = '原隧道失联' + (lostH !== null ? ' ' + lostH.toFixed(1) + ' 小时' : '') + (pick.sameCity ? '，人工决定换同城市出口（同运营商优先）' : '，人工决定换同国家出口');
+fs.appendFileSync(LEDGER, JSON.stringify({ ts: nowIso, email: EMAIL, event: 'exit-rebind', exit: pick.sn, exitIp: pick.ip, exitOrg: pick.org, exitCity: pick.city, exitRegion: pick.region, exitCountry: pick.country, prevExit: acct.exit, prevIp: acct.exitIp, prevOrg: want.org, prevCity: want.city, note: rebindNote }) + '\n', { mode: 0o600 });
 // 同步最新 Antigravity token 的 exit，后续验证/OAuth 才能按新隧道打开。
 try {
   const TFILE = ROOT + '/farm/state/antigravity-tokens.jsonl';
@@ -113,5 +127,47 @@ try {
     }
   }
 } catch (e) { log('同步 Antigravity token exit 失败: ' + String((e && e.message) || e).slice(0, 120)); }
+// 同步 Account Vault 出口字段（否则 antigravity-validate-qr 等脚本优先读 Vault 仍会落回旧隧道）。
+if (isVaultServerMode()) {
+  try {
+    const res = await pushOrEnqueueIngest({
+      email: EMAIL,
+      acctId: AP.profileIdForAccount(EMAIL),
+      accountPatch: {
+        exitSn: pick.sn,
+        exitIp: pick.ip || undefined,
+        exitOrg: pick.org || undefined,
+        exitCity: pick.city || undefined,
+        exitCountry: pick.country || undefined,
+        tunnelLost: false,
+      },
+      events: [{
+        ts: nowIso,
+        eventType: 'exit-rebind',
+        actor: 'rebind-exit',
+        payload: {
+          exit: pick.sn,
+          exitIp: pick.ip,
+          exitOrg: pick.org,
+          exitCity: pick.city,
+          exitRegion: pick.region,
+          exitCountry: pick.country,
+          prevExit: acct.exit,
+          prevIp: acct.exitIp,
+          prevOrg: want.org,
+          prevCity: want.city,
+          note: rebindNote,
+        },
+      }],
+    }, { log });
+    if (res && res.pushed) {
+      log('已同步 Account Vault 出口 → ' + pick.sn);
+    } else {
+      log('Account Vault 出口同步未立即落盘（状态: ' + JSON.stringify({ pushed: Boolean(res?.pushed), queued: Boolean(res?.queued), error: res?.error || null }) + '）');
+    }
+  } catch (e) {
+    log('同步 Account Vault 出口失败: ' + String((e && e.message) || e).slice(0, 120));
+  }
+}
 if (lost[EMAIL]) { delete lost[EMAIL]; try { fs.writeFileSync(LOST_FILE, JSON.stringify(lost, null, 1), { mode: 0o600 }); } catch { /* ignore */ } }
 log('已换：' + acct.exit + ' / ' + acct.exitIp + ' → ' + pick.sn + ' / ' + pick.ip + '（' + pick.org + ' / ' + pick.city + '），账本已记 exit-rebind');
