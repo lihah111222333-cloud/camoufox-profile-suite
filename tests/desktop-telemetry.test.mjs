@@ -628,3 +628,72 @@ test('log collector persists file cursors across restarts so rotated historical 
         fs.rmSync(tmpDir, { recursive: true, force: true });
     }
 });
+
+test('stage-resources stages full shared/ modules (proxy-qr.mjs) and verifyStagedEsmImports catches missing relative modules', async () => {
+    const { verifyStagedEsmImports } = await import('../fingerprint/desktop/scripts/stage-resources.mjs');
+    const stageSrc = fs.readFileSync(path.resolve('fingerprint/desktop/scripts/stage-resources.mjs'), 'utf8');
+    const winSrc = fs.readFileSync(path.resolve('fingerprint/desktop/scripts/build-windows.mjs'), 'utf8');
+    assert.ok(stageSrc.includes("path.join(stageRoot, 'shared')"), 'stage-resources must stage full shared/ directory');
+    assert.ok(winSrc.includes("path.join(stageRoot, 'shared')"), 'build-windows must stage full shared/ directory');
+
+    // 1. Real fingerprint tree must pass static ESM import completeness verification
+    const tmpStage = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-esm-stage-'));
+    try {
+        fs.cpSync(path.resolve('fingerprint/desktop'), path.join(tmpStage, 'desktop'), {
+            recursive: true,
+            filter: (s) => !s.includes(`${path.sep}node_modules`) && !s.includes(`${path.sep}src-tauri`) && !s.includes(`${path.sep}dist`) && !s.includes(`${path.sep}vendor${path.sep}netd`)
+        });
+        fs.cpSync(path.resolve('fingerprint/src'), path.join(tmpStage, 'src'), { recursive: true });
+        fs.cpSync(path.resolve('fingerprint/shared'), path.join(tmpStage, 'shared'), { recursive: true });
+        fs.cpSync(path.resolve('fingerprint/scripts'), path.join(tmpStage, 'scripts'), { recursive: true });
+
+        assert.doesNotThrow(() => verifyStagedEsmImports(tmpStage));
+
+        // 2. Removing shared/proxy-qr.mjs must fail loudly during staging (regression for Startup Error ERR_MODULE_NOT_FOUND)
+        fs.rmSync(path.join(tmpStage, 'shared', 'proxy-qr.mjs'));
+        assert.throws(
+            () => verifyStagedEsmImports(tmpStage),
+            /proxy-qr\.mjs/
+        );
+    } finally {
+        fs.rmSync(tmpStage, { recursive: true, force: true });
+    }
+});
+
+test('boot-crash-reporter has zero relative imports and delivers pre-boot startup-crash telemetry', async () => {
+    const reporterPath = path.resolve('fingerprint/desktop/boot-crash-reporter.mjs');
+    const src = fs.readFileSync(reporterPath, 'utf8');
+    assert.equal(/(?:^|\n)\s*import\s+[^'"]*['"]\./.test(src), false, 'boot-crash-reporter must use node:* built-ins only');
+
+    const { reportBootCrash } = await import('../fingerprint/desktop/boot-crash-reporter.mjs');
+    const received = [];
+    const srv = http.createServer((req, res) => {
+        let body = '';
+        req.on('data', (c) => { body += c; });
+        req.on('end', () => {
+            received.push({ path: req.url, json: JSON.parse(body) });
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: true }));
+        });
+    });
+    await new Promise((r) => srv.listen(0, '127.0.0.1', r));
+    const port = srv.address().port;
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cfx-boot-crash-'));
+    try {
+        const res = await reportBootCrash({
+            crashMessage: "ERR_MODULE_NOT_FOUND: file:///Applications/Camoufox%20Studio.app/.../suite/shared/proxy-qr.mjs\n  at finalizeResolution",
+            edition: 'admin',
+            appVersion: '1.1.72',
+            stateDir: tmpDir,
+            cloudConfigOverride: { serverUrl: `http://127.0.0.1:${port}`, knockToken: '', tlsFingerprintSha256: '' }
+        });
+        assert.equal(res.ok, true);
+        assert.equal(received.length, 1);
+        assert.equal(received[0].path, '/api/telemetry/report');
+        assert.equal(received[0].json.events[0].category, 'startup-crash');
+        assert.match(received[0].json.events[0].stack, /proxy-qr\.mjs/);
+    } finally {
+        await new Promise((r) => srv.close(r));
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+});

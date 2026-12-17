@@ -16,6 +16,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { packageGoogleQrSmsHelper } from './package-extensions.mjs';
+import { verifyStagedEsmImports } from './stage-resources.mjs';
 import { installIntoApp as installKernelCameraIntoApp } from '../../../camera/kernel/install.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -571,6 +572,7 @@ async function stageWindowsSuite({ opts, version, winNodeExe, winImpitDir, winCa
     copyRelFile('desktop/telemetry.mjs');
     copyRelFile('desktop/log-collector.mjs');
     copyRelFile('shared/zstd-duplex-dict.mjs');
+    copyDir(fs.realpathSync(path.join(repoRoot, 'shared')), path.join(stageRoot, 'shared'));
     for (const entry of fs.readdirSync(desktopDir, { withFileTypes: true })) {
         if (!entry.isFile()) continue;
         if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
@@ -604,6 +606,7 @@ async function stageWindowsSuite({ opts, version, winNodeExe, winImpitDir, winCa
     copyRelFile('scripts/query-traffic-attribution.js');
     copyRelFile('scripts/verify-camoufox-coherence.js');
     copyRelFile('config/names.json');
+    verifyStagedEsmImports(stageRoot);
 
     stageNodeModulesForWindows(path.join(stageRoot, 'node_modules'), winImpitDir);
 

@@ -65,7 +65,9 @@ export const CLOUD_TARGET_PRESETS = Object.freeze({
 
 function fetchKnockTokenFromPreset(preset) {
     const remoteScript = `/usr/local/bin/node -e 'const fs=require("node:fs");const c=JSON.parse(fs.readFileSync("/etc/camoufox-cloud/knock-config.json","utf8"));console.log(Buffer.from(JSON.stringify({host:${JSON.stringify(preset.host)},ports:c.ports,secret:c.secret,url:${JSON.stringify(preset.serverUrl)}}),"utf8").toString("base64url"));'`;
-    const out = execFileSync('ssh', ['-o', 'ConnectTimeout=8', ...preset.sshArgs, remoteScript], {
+    const bindIface = (process.env.CAMOUFOX_SSH_BIND_INTERFACE || '').trim();
+    const extraSshArgs = bindIface ? ['-o', `BindInterface=${bindIface}`] : [];
+    const out = execFileSync('ssh', ['-o', 'ConnectTimeout=8', ...extraSshArgs, ...preset.sshArgs, remoteScript], {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe']
     });
@@ -314,11 +316,23 @@ function buildClientEdition({ adminAppPath = null, keepVersion = true, cloudOnly
             path.join(desktopDir, 'log-collector.mjs'),
             path.join(suiteDir, 'desktop', 'log-collector.mjs')
         );
+        if (fs.existsSync(path.join(desktopDir, 'boot-crash-reporter.mjs'))) {
+            fs.copyFileSync(
+                path.join(desktopDir, 'boot-crash-reporter.mjs'),
+                path.join(suiteDir, 'desktop', 'boot-crash-reporter.mjs')
+            );
+        }
         fs.mkdirSync(path.join(suiteDir, 'shared'), { recursive: true });
         fs.copyFileSync(
             path.join(repoRoot, 'shared', 'zstd-duplex-dict.mjs'),
             path.join(suiteDir, 'shared', 'zstd-duplex-dict.mjs')
         );
+        if (fs.existsSync(path.join(repoRoot, 'shared', 'proxy-qr.mjs'))) {
+            fs.copyFileSync(
+                path.join(repoRoot, 'shared', 'proxy-qr.mjs'),
+                path.join(suiteDir, 'shared', 'proxy-qr.mjs')
+            );
+        }
         fs.copyFileSync(
             path.join(desktopDir, 'package.json'),
             path.join(suiteDir, 'desktop', 'package.json')

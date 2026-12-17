@@ -213,6 +213,55 @@ function verifyStagedMachOMinos(rootDir, maxMinos) {
     console.log(`[stage-resources] Verified ${checked.length} Mach-O binaries against macOS minos <= ${maxMinos}`);
 }
 
+export function verifyStagedEsmImports(targetStageRoot) {
+    const importExportRe = /(?:^|\n)\s*(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]/g;
+    const enforcedPrefixes = ['desktop/', 'src/', 'shared/'];
+    const skipDirNames = new Set(['node_modules', 'dist', 'vendor', 'runtime', 'target', 'src-tauri', 'scripts']);
+    const missing = [];
+
+    const walk = (dir) => {
+        if (!fs.existsSync(dir)) return;
+        for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+            if (skipDirNames.has(entry.name)) continue;
+            const full = path.join(dir, entry.name);
+            if (entry.isDirectory()) {
+                walk(full);
+                continue;
+            }
+            if (!entry.isFile() || !/\.(?:mjs|js)$/i.test(entry.name)) continue;
+            const relFile = path.relative(targetStageRoot, full).replace(/\\/g, '/');
+            // Root src/config.js is a legacy CLI wrapper pointing outside fingerprint/; desktop runtime uses src/camoufox & src/utils
+            if (relFile === 'src/config.js') continue;
+            const srcText = fs.readFileSync(full, 'utf8');
+            if (relFile === 'desktop/boot-crash-reporter.mjs' && /(?:^|\n)\s*import\s+[^'"]*['"]\./.test(srcText)) {
+                missing.push(`${relFile} must not contain relative ESM imports`);
+            }
+            importExportRe.lastIndex = 0;
+            let m;
+            while ((m = importExportRe.exec(srcText)) !== null) {
+                const spec = m[1];
+                const resolved = path.resolve(path.dirname(full), spec);
+                const relTarget = path.relative(targetStageRoot, resolved).replace(/\\/g, '/');
+                if (
+                    enforcedPrefixes.some((p) => relTarget.startsWith(p))
+                    || relTarget.startsWith('scripts/')
+                ) {
+                    if (!fs.existsSync(resolved)) {
+                        missing.push(`${relFile} -> ${spec} (missing ${relTarget})`);
+                    }
+                }
+            }
+        }
+    };
+
+    for (const sub of ['desktop', 'src', 'shared']) {
+        walk(path.join(targetStageRoot, sub));
+    }
+    if (missing.length > 0) {
+        throw new Error(`[stage-resources] Staged runtime failed static ESM import completeness check:\n  - ${missing.join('\n  - ')}`);
+    }
+}
+
 function copyFile(rel) {
     const src = path.join(repoRoot, rel);
     const dst = path.join(stageRoot, rel);
@@ -241,10 +290,11 @@ fs.writeFileSync(
     JSON.stringify({ name: 'camoufox-studio-runtime', version: studioVersion, private: true, type: 'module' }, null, 2) + '\n'
 );
 
-// Backend bridge & built frontend (explicit core modules + auto-copy all top-level *.mjs / *.py)
+// Backend bridge & built frontend (explicit core modules + auto-copy all top-level *.mjs / *.py + full shared/)
 copyFile('desktop/telemetry.mjs');
 copyFile('desktop/log-collector.mjs');
 copyFile('shared/zstd-duplex-dict.mjs');
+copyDir(fs.realpathSync(path.join(repoRoot, 'shared')), path.join(stageRoot, 'shared'));
 for (const entry of fs.readdirSync(desktopDir, { withFileTypes: true })) {
     if (!entry.isFile()) continue;
     if (entry.name.startsWith('.') || entry.name.includes('.sync-')) continue;
@@ -562,6 +612,9 @@ if (process.platform === 'darwin' && stagedCamoufoxApp) {
 
 // Verify every staged macOS Mach-O binary complies with tauri.conf.json minimumSystemVersion
 verifyStagedMachOMinos(stageRoot, getConfiguredMinSystemVersion());
+
+// Verify every static relative ESM import across desktop/, src/, shared/ exists inside stageRoot
+verifyStagedEsmImports(stageRoot);
 
 console.log(`Staged standalone runtime -> ${stageRoot}`);
 }

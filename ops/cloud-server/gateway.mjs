@@ -1017,10 +1017,26 @@ export function createCloudGateway({
     const effectiveDataDir = dataDir ? path.resolve(dataDir) : path.dirname(path.resolve(dbPath));
     const cloudDb = createCloudDb(dbPath);
     const boot = cloudDb.bootstrapAdmin({ credentialsFile });
-    const releaseUpdateHmacKey = crypto.randomBytes(32);
+    const releaseUpdateKeyPath = path.join(effectiveDataDir, 'release-token.key');
+    const releaseUpdateHmacKey = (() => {
+        try {
+            if (fs.existsSync(releaseUpdateKeyPath)) {
+                const existing = fs.readFileSync(releaseUpdateKeyPath);
+                if (existing.length >= 32) return existing.subarray(0, 32);
+            }
+            fs.mkdirSync(effectiveDataDir, { recursive: true });
+            const generated = crypto.randomBytes(32);
+            fs.writeFileSync(releaseUpdateKeyPath, generated, { mode: 0o600 });
+            return generated;
+        } catch {
+            return crypto.randomBytes(32);
+        }
+    })();
 
-    function signReleaseUpdateToken(userRow) {
-        const expiresAtMs = Date.now() + RELEASE_UPDATE_TOKEN_TTL_MS;
+    function signReleaseUpdateToken(userRow, { ttlMs = RELEASE_UPDATE_TOKEN_TTL_MS } = {}) {
+        const maxTtlMs = 7 * 24 * 60 * 60 * 1000;
+        const safeTtlMs = Math.min(maxTtlMs, Math.max(60_000, Number(ttlMs) || RELEASE_UPDATE_TOKEN_TTL_MS));
+        const expiresAtMs = Date.now() + safeTtlMs;
         const payloadB64 = Buffer.from(JSON.stringify({
             scope: 'release-update',
             sub: String(userRow.id),
@@ -2780,7 +2796,11 @@ export function createCloudGateway({
                 try { cloudDb.revokeSession(authRes.token, { ip }); } catch {}
             }
             const liveUser = cloudDb.getUserById(authRes.user.id) || authRes.user;
-            const signed = signReleaseUpdateToken(liveUser);
+            const reqTtlSec = Number(body.ttlSeconds);
+            const ttlMs = (cloudDb.isAdmin(liveUser) && Number.isFinite(reqTtlSec) && reqTtlSec > 0)
+                ? Math.round(reqTtlSec * 1000)
+                : RELEASE_UPDATE_TOKEN_TTL_MS;
+            const signed = signReleaseUpdateToken(liveUser, { ttlMs });
             sendJson(res, 200, {
                 ok: true,
                 scope: 'release-update',
@@ -2887,10 +2907,15 @@ export function createCloudGateway({
         }
 
         // ---- Authenticated endpoints ----
-        const token = extractSessionToken(req);
-        let session = cloudDb.verifySessionToken(token);
+        const isReleaseDownloadRequest = /^\/api\/releases\/download\/[^/]+$/.test(pathname) && (req.method === 'GET' || req.method === 'HEAD');
         const isReleaseReadRequest = (pathname === '/api/releases/latest' && req.method === 'GET')
-            || (/^\/api\/releases\/download\/[^/]+$/.test(pathname) && (req.method === 'GET' || req.method === 'HEAD'));
+            || (pathname === '/api/releases/installers' && req.method === 'GET')
+            || isReleaseDownloadRequest;
+        const queryReleaseToken = isReleaseDownloadRequest
+            ? String(reqUrl.searchParams.get('token') || '').trim()
+            : '';
+        const token = extractSessionToken(req) || (queryReleaseToken.startsWith('cfx_upd_v1.') ? queryReleaseToken : '');
+        let session = cloudDb.verifySessionToken(token);
         if (!session && isReleaseReadRequest && token && token.startsWith('cfx_upd_v1.')) {
             const scopedUpd = verifyReleaseUpdateToken(token, ip);
             if (scopedUpd?.banned) {
@@ -3010,6 +3035,31 @@ export function createCloudGateway({
                 release: editionRelease,
                 editions: fullManifest?.editions || {}
             });
+            return;
+        }
+
+        if (pathname === '/api/releases/installers' && req.method === 'GET') {
+            const relDir = path.join(effectiveDataDir, 'releases');
+            const items = [];
+            try {
+                if (fs.existsSync(relDir)) {
+                    for (const name of fs.readdirSync(relDir)) {
+                        if (!/\.(dmg|exe)$/i.test(name)) continue;
+                        if (/Camoufox[-_ ]Cloud/i.test(name)) continue;
+                        const resolved = updater.resolveReleaseAsset(name);
+                        if (!resolved) continue;
+                        if (resolved.edition === 'admin' && !isAdminUser && !isMemberStudioReleaseEnabled()) continue;
+                        items.push({
+                            filename: resolved.filename,
+                            size: resolved.size,
+                            platform: /\.dmg$/i.test(resolved.filename) ? 'macOS Apple Silicon (M1–M5)' : 'Windows x64',
+                            mtime: resolved.mtime?.toISOString?.() || null
+                        });
+                    }
+                }
+            } catch {}
+            items.sort((a, b) => String(b.mtime || '').localeCompare(String(a.mtime || '')));
+            sendJson(res, 200, { ok: true, installers: items });
             return;
         }
 
@@ -6413,9 +6463,20 @@ export function createCloudGateway({
             }
             const reqUrl = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
             const p = reqUrl.pathname;
+            if ((p === '/download' || p === '/download/') && req.method === 'GET') {
+                const html = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Camoufox Studio 融合版下载</title><style>body{margin:0;min-height:100vh;background:#0c0d10;color:#f3f4f6;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box}.card{width:100%;max-width:460px;background:#151821;border:1px solid #262b38;border-radius:14px;padding:26px;box-shadow:0 18px 48px rgba(0,0,0,.4)}h1{margin:0 0 6px;font-size:19px}.sub{color:#9ca3af;font-size:13px;margin-bottom:18px}label{display:block;font-size:12px;color:#9ca3af;margin:12px 0 6px}input{width:100%;box-sizing:border-box;padding:10px 12px;border-radius:8px;border:1px solid #2e3444;background:#0e1017;color:#f9fafb;font-size:14px}button{width:100%;margin-top:16px;padding:11px;border-radius:8px;border:none;background:#ef6640;color:#fff;font-weight:600;font-size:14px;cursor:pointer}button:disabled{opacity:.6;cursor:default}.err{margin-top:12px;padding:10px;border-radius:8px;background:rgba(239,68,68,.14);border:1px solid rgba(239,68,68,.35);color:#fca5a5;font-size:13px;display:none}.list{margin-top:16px;display:flex;flex-direction:column;gap:10px}a.dl{display:flex;justify-content:space-between;align-items:center;padding:12px 14px;border-radius:10px;background:rgba(34,197,94,.12);border:1px solid rgba(34,197,94,.35);color:#86efac;text-decoration:none;font-weight:600;font-size:13px}a.dl span.meta{color:#9ca3af;font-weight:400;font-size:12px}</style></head><body><div class="card"><h1>Camoufox Studio 融合版下载</h1><div class="sub">输入云端账号与密码（支持管理员与普通用户），免敲门直接下载最新融合版安装包</div><form id="f"><label>账号</label><input id="u" autocomplete="username" required><label>密码</label><input id="p" type="password" autocomplete="current-password" required><button id="b" type="submit">验证并获取下载链接</button></form><div id="e" class="err"></div><div id="l" class="list"></div></div><script>const f=document.getElementById("f"),b=document.getElementById("b"),e=document.getElementById("e"),l=document.getElementById("l");f.onsubmit=async(ev)=>{ev.preventDefault();e.style.display="none";l.innerHTML="";b.disabled=true;b.textContent="正在验证…";try{const r=await fetch("/api/releases/auth",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({username:document.getElementById("u").value.trim(),password:document.getElementById("p").value})});const j=await r.json();if(!r.ok||!j.updateToken)throw new Error(j.error||"认证失败");const ir=await fetch("/api/releases/installers",{headers:{Authorization:"Bearer "+j.updateToken}});const ij=await ir.json();const items=ij.installers||[];if(!items.length){e.textContent="当前暂无可下载的安装包";e.style.display="block";}for(const it of items){const a=document.createElement("a");a.className="dl";a.href="/api/releases/download/"+encodeURIComponent(it.filename)+"?token="+encodeURIComponent(j.updateToken);const mb=(it.size/1048576).toFixed(1)+" MB";a.innerHTML="<span>⬇ "+it.platform+"<br><small style=\\"font-weight:400;opacity:.8\\">"+it.filename+"</small></span><span class=\\"meta\\">"+mb+"</span>";l.appendChild(a);}}catch(err){e.textContent=err.message||String(err);e.style.display="block";}finally{b.disabled=false;b.textContent="验证并获取下载链接";}};</script></body></html>`;
+                res.writeHead(200, {
+                    'Content-Type': 'text/html; charset=utf-8',
+                    'Cache-Control': 'no-store',
+                    'X-Content-Type-Options': 'nosniff'
+                });
+                res.end(html);
+                return;
+            }
             const isAllowedUpdateRoute =
                 (p === '/api/releases/auth' && req.method === 'POST')
                 || (p === '/api/releases/latest' && req.method === 'GET')
+                || (p === '/api/releases/installers' && req.method === 'GET')
                 || (/^\/api\/releases\/download\/[^/]+$/.test(p) && (req.method === 'GET' || req.method === 'HEAD'));
             if (!isAllowedUpdateRoute) {
                 req.resume?.();

@@ -130,8 +130,8 @@ export function getControlPath() {
     return path.join(dir, 'c-%C');
 }
 
-export function buildSshBaseArgs({ controlPersist = '10m', connectTimeout = 15 } = {}) {
-    return [
+export function buildSshBaseArgs({ controlPersist = '10m', connectTimeout = 15, env = process.env } = {}) {
+    const args = [
         '-o', 'ControlMaster=auto',
         '-o', `ControlPersist=${controlPersist}`,
         '-o', `ControlPath=${getControlPath()}`,
@@ -139,6 +139,13 @@ export function buildSshBaseArgs({ controlPersist = '10m', connectTimeout = 15 }
         '-o', 'ServerAliveInterval=30',
         '-o', 'ServerAliveCountMax=3'
     ];
+    const bindIface = typeof env?.CAMOUFOX_SSH_BIND_INTERFACE === 'string'
+        ? env.CAMOUFOX_SSH_BIND_INTERFACE.trim()
+        : '';
+    if (bindIface) {
+        args.push('-o', `BindInterface=${bindIface}`);
+    }
+    return args;
 }
 
 export function buildRsyncPushArgs({

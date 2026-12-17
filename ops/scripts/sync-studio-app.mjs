@@ -27,14 +27,18 @@ const SYNC_EXTRA_FILES = [
     'desktop/package.json',
     'desktop/browser-hud.py',
     'desktop/scripts/package-extensions.mjs',
-    'scripts/query-traffic-attribution.js'
+    'scripts/query-traffic-attribution.js',
+    'shared/extensions/catalogue.json'
 ];
 export const REQUIRED_DESKTOP_MODULES = [
     'desktop/telemetry.mjs',
     'desktop/log-collector.mjs',
+    'desktop/boot-crash-reporter.mjs',
     'desktop/browser-telemetry.mjs',
     'desktop/netd-bridge.mjs',
-    'desktop/camera-fingerprint.mjs'
+    'desktop/camera-fingerprint.mjs',
+    'shared/proxy-qr.mjs',
+    'shared/zstd-duplex-dict.mjs'
 ];
 
 export function collectSyncRelPaths() {

@@ -721,6 +721,20 @@ fn main() {
                     Some(p) => (p, boot_nonce),
                     None => {
                         if !shutting_down.load(Ordering::Acquire) {
+                            let reporter = suite_root.join("desktop/boot-crash-reporter.mjs");
+                            if reporter.is_file() {
+                                let _ = Command::new(&node_bin)
+                                    .arg(&reporter)
+                                    .env("CAMOUFOX_BOOT_CRASH_MSG", &last_err)
+                                    .env(
+                                        "CAMOUFOX_BOOT_EDITION",
+                                        if is_client { "client" } else { "admin" },
+                                    )
+                                    .stdin(Stdio::null())
+                                    .stdout(Stdio::null())
+                                    .stderr(Stdio::null())
+                                    .spawn();
+                            }
                             show_fatal_startup_html(&handle, &product_name, &last_err);
                             ready.store(true, Ordering::Release);
                         }
